@@ -61,7 +61,9 @@ pub unsafe extern "C" fn shiki_provider_v1_free(out: *mut Buffer) {
             {
                 use zeroize::Zeroize;
                 let mut bytes = bytes;
-                bytes.zeroize();
+                // Use zeroize's bulk slice implementation for large replies.
+                // Box<[T]>::zeroize visits each element separately.
+                bytes.as_mut().zeroize();
             }
             #[cfg(not(feature = "crypto"))]
             drop(bytes);
@@ -90,12 +92,14 @@ mod abi {
     fn owned(bytes: Vec<u8>) -> Box<[u8]> {
         #[cfg(feature = "crypto")]
         if bytes.len() != bytes.capacity() {
-            // Shrinking may reallocate, leaving the old bytes behind. Vec's
-            // Zeroize implementation clears the entire allocation, including slack.
+            // Shrinking may reallocate, leaving the old bytes behind. Clear the
+            // entire allocation, including slack. Vec::zeroize would visit
+            // each element separately, unlike these slice implementations.
             use zeroize::Zeroize;
             let mut bytes = bytes;
             let result = Box::from(bytes.as_slice());
-            bytes.zeroize();
+            bytes.as_mut_slice().zeroize();
+            bytes.spare_capacity_mut().zeroize();
             return result;
         }
         bytes.into_boxed_slice()

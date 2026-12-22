@@ -1,0 +1,4 @@
+# Compared byte for byte.
+*.stdout -text
+# CRLF on purpose: 11_files must accept it.
+fixtures/settings.conf -text whitespace=cr-at-eol

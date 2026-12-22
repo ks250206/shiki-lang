@@ -180,6 +180,7 @@ fn diagnostics(stderr: &[u8]) -> String {
                 && !l.contains("retain_count=")
                 && !l.contains("async_workers=")
                 && !l.contains("host_open_count=")
+                && !l.starts_with("parallel_")
         })
         .map(|l| format!("{l}\n"))
         .collect()
@@ -1028,6 +1029,79 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         assert_eq!(text(&o.stdout), text(&expected.stdout), "{workers}: {o:?}");
         assert_eq!(o.status.code(), expected.status.code(), "{workers}");
         balanced("bounded", &text(&o.stderr));
+    }
+}
+
+/// Issue #614. Data-parallel sections inside tasks: siblings share one budget,
+/// a time limit stops every thread of a section, and the next section on the
+/// same worker starts clean.
+#[test]
+fn sections_in_tasks_share_the_cpus_and_stop_on_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = "
+fn spin(x: Int) -> Int {
+  while x >= 0 {}
+  x
+}
+fn work(x: Int) -> Int {
+  let mut v = x
+  for i in 0..<300 { v = (v * 1103515 + i) % 2147483647 }
+  v
+}
+async fn stuck() -> Int effects { Async } { (0..<4096).collect().par_map(spin).len() }
+async fn sum(n: Int) -> Int effects { Async } {
+  (0..<20000).collect().par_map(fn(x: Int) { work(x + n) }).par_reduce(n, fn(a: Int, b: Int) { (a * 31 + b) % 1000003 })
+}
+async fn nap(ms: Int) -> Int effects { Async, Clock } {
+  let _ = await Task.sleep(ms)
+  ms
+}
+async fn main() effects { Async, Clock, Console } {
+  for i in 0..<5 {
+    println(await Task.timeout(20, stuck()))
+    println(await Task.timeout(20, Task.join(stuck(), stuck(), nap(1))))
+    println(await sum(i))
+  }
+  println(await Task.join(sum(1), sum(2), sum(3), nap(2)))
+}
+";
+    fs::write(dir.join("sections.shiki"), source).unwrap();
+    build(dir, "sections", "sections.exe", None);
+    let checked = sanitizer(dir).map(|cc| {
+        build(dir, "sections", "sections-san.exe", Some(&cc));
+        "sections-san.exe"
+    });
+    let mut expected = None;
+    for exe in [Some("sections.exe"), checked].into_iter().flatten() {
+        for (workers, threads) in [(1, "1"), (1, "4"), (4, "2"), (4, "4")] {
+            let mut cmd = Command::new(dir.join(exe));
+            cmd.current_dir(dir)
+                .env("SHIKI_NATIVE_COUNTS", "1")
+                .env("SHIKI_ASYNC_WORKERS", workers.to_string())
+                .env("SHIKI_DATA_THREADS", threads);
+            let start = Instant::now();
+            let o = finish(cmd);
+            let label = format!("{exe}: {workers} workers, {threads} threads");
+            assert!(o.status.success(), "{label}: {o:?}");
+            assert!(start.elapsed() < Duration::from_secs(20), "{label}");
+            let out = text(&o.stdout);
+            assert_eq!(
+                out.matches("Err(\"timeout\")").count(),
+                10,
+                "{label}: {out}"
+            );
+            assert_eq!(expected.get_or_insert(out.clone()), &out, "{label}");
+            let stderr = text(&o.stderr);
+            balanced(&label, &stderr);
+            for line in stderr.lines() {
+                let Some(line) = line.strip_prefix("parallel_workers=") else {
+                    continue;
+                };
+                let used: u32 = line.split(' ').next().unwrap().parse().unwrap();
+                assert!(used <= threads.parse().unwrap(), "{label}: {stderr}");
+            }
+        }
     }
 }
 

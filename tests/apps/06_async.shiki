@@ -1,0 +1,27 @@
+// 並行パイプライン: Task.all、timeout、途中のエラー
+//
+// 期待値の根拠: tests/apps/oracle.py の app_06。
+// 手計算: 1 から 12 の平方和は 12 * 13 * 25 / 6 = 650。失敗する 5 と 10 の 25 + 100 を引いて 525。
+// 待ち時間は番号ごとに違うが、Task.all の結果は入力の順に並ぶ。
+async fn fetch(id: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep((7 - id % 7) * 3)
+  if id % 5 == 0 { Err(f"id {id} failed") } else { Ok(id * id) }
+}
+
+async fn slow() -> Int effects { Async, Clock } {
+  await Task.sleep(10000)
+  1
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let ids = Array.from_fn(12, fn(i: Int) { i + 1 })
+  let got = await Task.all(ids, 4, fetch)
+  let mut ok = 0
+  for r in got {
+    match r {
+      Ok(v) => { ok += v },
+      Err(e) => println(e),
+    }
+  }
+  println(ok)
+}

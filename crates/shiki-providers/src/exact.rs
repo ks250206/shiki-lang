@@ -1,13 +1,19 @@
-//! Text ABI for std.exact. Keep rounding in sync with standard/exact.rs.
+//! Text and packed BigInt ABI for std.exact. Keep rounding in sync with standard/exact.rs.
 //! All arithmetic before the final rounding step is exact.
 use super::abi::{Output, text};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational as Ratio;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use std::cmp::Ordering;
 
 const LIMIT: usize = 1 << 20;
 const LIMIT_BITS: u64 = 3_483_295;
 const MAX_SCALE: u32 = 1024;
+const OVER: &str = "exact number exceeds 1048576 bytes";
+const SCALE: &str = "expected scale in 0..1024";
+const PRECISION: &str = "expected BigFloat precision in 2..4096 bits";
+const ZERO_DIVISOR: &str = "division by zero";
+type Exact<T> = Result<T, &'static str>;
 
 fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
@@ -19,65 +25,340 @@ fn integer(s: &str) -> Option<BigInt> {
     s.parse().ok()
 }
 
-fn bigint(op: &str, x: BigInt, args: &[&str]) -> Option<String> {
-    let [s] = args else {
-        return match (op, args) {
-            ("parse" | "format", []) => Some(x.to_string()),
-            ("neg", []) => Some((-x).to_string()),
-            ("abs", []) => Some(x.abs().to_string()),
-            ("isqrt", []) if !x.is_negative() => Some(x.sqrt().to_string()),
-            _ => None,
-        };
-    };
-    let result = if op == "pow" {
-        let e = s.parse::<i64>().ok()?;
-        if e < 0 {
-            return None;
-        }
-        if x.bits() <= 1 {
-            if e == 0 || (x.is_negative() && e % 2 == 0) {
-                BigInt::one()
-            } else {
-                x
-            }
-        } else {
-            // |x|^e >= 2^((bits-1)*e). Check before allocating the power.
-            if (x.bits() - 1).saturating_mul(e as u64) > LIMIT_BITS {
-                return None;
-            }
-            x.pow(e as u32)
-        }
-    } else {
-        let y = integer(s)?;
-        match op {
-            "add" => x + y,
-            "sub" => x - y,
-            "mul" => x * y,
-            "div" if !y.is_zero() => x / y,
-            "rem" if !y.is_zero() => x % y,
-            "cmp" => BigInt::from(x.cmp(&y) as i8),
-            "gcd" => {
-                let (mut a, mut b) = (x.abs(), y.abs());
-                while !b.is_zero() {
-                    let r = a % &b;
-                    a = b;
-                    b = r;
-                }
-                a
-            }
-            _ => return None,
-        }
-    };
-    (result.bits() <= LIMIT_BITS).then(|| result.to_string())
+// Preserve the text ABI. The facade uses bigint-le for intermediate values:
+// Ints are canonical ASCII (including bigint_from_int), larger magnitudes
+// are a sign byte and little-endian words. No process-local handles.
+fn fits(x: &BigInt) -> bool {
+    // 10^1048576 and 10^1048575 have 3483295 and 3483291 bits.
+    let negative = x.is_negative();
+    let boundary = if negative { LIMIT_BITS - 4 } else { LIMIT_BITS };
+    if x.bits() != boundary {
+        return x.bits() < boundary;
+    }
+    x.magnitude() < &BigUint::from(10u8).pow((LIMIT - usize::from(negative)) as u32)
 }
 
-fn rational(s: &str) -> Option<Ratio> {
-    let (n, d) = s.split_once('/').unwrap_or((s, "1"));
-    let d = integer(d)?;
-    if d.is_zero() {
+fn unpack(bytes: &[u8]) -> Option<BigInt> {
+    match bytes.split_first()? {
+        (sign @ (0 | 1), words) if words.len().is_multiple_of(8) && !words.is_empty() => {
+            if words.ends_with(&[0; 8]) {
+                return None;
+            }
+            let sign = if *sign == 0 { Sign::Plus } else { Sign::Minus };
+            let digits = words
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect();
+            let x = BigInt::new(sign, digits);
+            (x.to_i64().is_none() && fits(&x)).then_some(x)
+        }
+        _ => text(bytes)?.parse::<i64>().ok().map(BigInt::from),
+    }
+}
+
+fn pack(x: BigInt) -> Vec<u8> {
+    if let Some(n) = x.to_i64() {
+        return n.to_string().into_bytes();
+    }
+    let mut bytes = vec![0; 1 + 8 * x.iter_u64_digits().len()];
+    bytes[0] = u8::from(x.is_negative());
+    for (dst, word) in bytes[1..]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(x.iter_u64_digits())
+    {
+        *dst = word.to_le_bytes();
+    }
+    bytes
+}
+
+// Spigot-style programs combine a large value with a small or similar one.
+// Work on the transfer words directly so these operations neither decode
+// their operands nor allocate anything but the reply. None selects BigInt.
+type Word = [u8; 8];
+struct Packed<'a> {
+    negative: bool,
+    small: [Word; 1],
+    large: &'a [Word],
+}
+
+impl<'a> Packed<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Self> {
+        if let (sign @ (0 | 1), words) = bytes.split_first()? {
+            let (large, rest) = words.as_chunks::<8>();
+            let bits = bit_len(large);
+            let canonical = rest.is_empty() && !words.ends_with(&[0; 8]);
+            // Leave malformed or boundary values to the complete checks.
+            return (canonical && bits > 64 && bits < LIMIT_BITS - 4).then_some(Self {
+                negative: *sign == 1,
+                small: [[0; 8]],
+                large,
+            });
+        }
+        let n = text(bytes)?.parse::<i64>().ok()?;
+        Some(Self {
+            negative: n < 0,
+            small: [n.unsigned_abs().to_le_bytes()],
+            large: &[],
+        })
+    }
+    /// Little-endian magnitude without leading zeros. Zero has no words.
+    fn words(&self) -> &[Word] {
+        if !self.large.is_empty() {
+            self.large
+        } else if self.small == [[0; 8]] {
+            &[]
+        } else {
+            &self.small
+        }
+    }
+}
+
+fn bit_len(words: &[Word]) -> u64 {
+    words.last().map_or(0, |w| {
+        64 * words.len() as u64 - u64::from(u64::from_le_bytes(*w).leading_zeros())
+    })
+}
+
+fn compare(a: &[Word], b: &[Word]) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| {
+        let word = |w: &Word| u64::from_le_bytes(*w);
+        a.iter().rev().map(word).cmp(b.iter().rev().map(word))
+    })
+}
+
+/// Fill the reply from the low word up. The last word may be zero.
+fn reply(negative: bool, len: usize, mut word: impl FnMut(usize) -> u64) -> Vec<u8> {
+    let mut bytes = vec![0; 1 + 8 * len];
+    bytes[0] = u8::from(negative);
+    for (i, dst) in bytes[1..].as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        *dst = word(i).to_le_bytes();
+    }
+    bytes
+}
+
+fn add(a: &[Word], b: &[Word], negative: bool) -> Vec<u8> {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    // Reserve a carry word only if the leading words can overflow.
+    let top = |s: &[Word]| {
+        let word = if s.len() == a.len() { s.last() } else { None };
+        word.map_or(0, |w| u64::from_le_bytes(*w))
+    };
+    let spill = top(a).checked_add(top(b)).is_none_or(|sum| sum == u64::MAX);
+    let mut carry = false;
+    reply(negative, a.len() + usize::from(spill), |i| {
+        let x = a.get(i).map_or(0, |w| u64::from_le_bytes(*w));
+        let y = b.get(i).map_or(0, |w| u64::from_le_bytes(*w));
+        let (sum, c) = x.overflowing_add(y);
+        let (sum, d) = sum.overflowing_add(u64::from(carry));
+        carry = c | d;
+        sum
+    })
+}
+
+/// Requires a >= b.
+fn subtract(a: &[Word], b: &[Word], negative: bool) -> Vec<u8> {
+    let mut borrow = false;
+    reply(negative, a.len(), |i| {
+        let y = b.get(i).map_or(0, |w| u64::from_le_bytes(*w));
+        let (rest, c) = u64::from_le_bytes(a[i]).overflowing_sub(y);
+        let (rest, d) = rest.overflowing_sub(u64::from(borrow));
+        borrow = c | d;
+        rest
+    })
+}
+
+fn scale_words(a: &[Word], n: u64, negative: bool) -> Vec<u8> {
+    // The product has either this many bits or one fewer.
+    let bits = bit_len(a) + u64::from(64 - n.leading_zeros());
+    let mut carry = 0;
+    reply(negative, bits.div_ceil(64) as usize, |i| {
+        let x = a.get(i).map_or(0, |w| u64::from_le_bytes(*w));
+        let product = u128::from(x) * u128::from(n) + u128::from(carry);
+        carry = (product >> 64) as u64;
+        product as u64
+    })
+}
+
+/// Truncated quotient below 2^61. Dividing the leading 64 bits of the divisor
+/// into the matching bits of the dividend overestimates it by at most one.
+fn short_quotient(a: &[Word], b: &[Word]) -> Option<u64> {
+    let (n, d) = (bit_len(a), bit_len(b));
+    if d <= 128 || n > d + 60 {
         return None;
     }
-    Some(Ratio::new(integer(n)?, d))
+    let shift = (d - 64) as usize;
+    let word = |s: &[Word], i: usize| s.get(i).map_or(0, |w| u64::from_le_bytes(*w));
+    let window = |s: &[Word], i: usize| {
+        let (at, bits) = (shift / 64 + i, shift % 64);
+        let pair = u128::from(word(s, at)) | (u128::from(word(s, at + 1)) << 64);
+        (pair >> bits) as u64
+    };
+    let top = u128::from(window(a, 0)) | (u128::from(window(a, 1)) << 64);
+    let q = (top / u128::from(window(b, 0))) as u64;
+    // Subtract b * q from a. A final borrow means that q is one too large.
+    let (mut carry, mut borrow) = (0, false);
+    for i in 0..a.len().max(b.len() + 1) {
+        let product = u128::from(word(b, i)) * u128::from(q) + u128::from(carry);
+        carry = (product >> 64) as u64;
+        let (rest, c) = word(a, i).overflowing_sub(product as u64);
+        borrow = c | rest.overflowing_sub(u64::from(borrow)).1;
+    }
+    Some(q - u64::from(borrow))
+}
+
+fn packed_binary(op: &str, x: &[u8], y: &[u8]) -> Option<Vec<u8>> {
+    let (x, y) = (Packed::new(x)?, Packed::new(y)?);
+    let (a, b) = (x.words(), y.words());
+    let mut bytes = match op {
+        "cmp" => {
+            let order = match (x.negative, y.negative) {
+                (false, true) => Ordering::Greater,
+                (true, false) => Ordering::Less,
+                (false, false) => compare(a, b),
+                (true, true) => compare(b, a),
+            };
+            return Some((order as i8).to_string().into_bytes());
+        }
+        "add" | "sub" => {
+            let flipped = y.negative != (op == "sub");
+            if x.negative == flipped {
+                add(a, b, x.negative)
+            } else if compare(a, b).is_ge() {
+                subtract(a, b, x.negative)
+            } else {
+                subtract(b, a, flipped)
+            }
+        }
+        "mul" => {
+            let negative = x.negative != y.negative;
+            match (a, b) {
+                ([n], other) | (other, [n]) => scale_words(other, u64::from_le_bytes(*n), negative),
+                _ => return None,
+            }
+        }
+        "div" => reply(x.negative != y.negative, 1, {
+            let q = short_quotient(a, b)?;
+            move |_| q
+        }),
+        _ => return None,
+    };
+    // Restore the canonical form: no zero words, and text within i64.
+    let words = bytes[1..].as_chunks::<8>().0;
+    let len = words
+        .iter()
+        .rposition(|w| *w != [0; 8])
+        .map_or(0, |i| i + 1);
+    let bits = bit_len(&words[..len]);
+    if bits >= LIMIT_BITS - 4 {
+        return None;
+    }
+    if bits <= 64 {
+        let n = words[..len].first().map_or(0, |w| u64::from_le_bytes(*w));
+        let n = if bytes[0] == 1 {
+            -i128::from(n)
+        } else {
+            i128::from(n)
+        };
+        if let Ok(n) = i64::try_from(n) {
+            return Some(n.to_string().into_bytes());
+        }
+    }
+    bytes.truncate(1 + 8 * len);
+    Some(bytes)
+}
+
+fn bigint(op: &str, packed: bool, bytes: &[u8], args: &[&[u8]]) -> Exact<Vec<u8>> {
+    if packed
+        && let [other] = args
+        && let Some(result) = packed_binary(op, bytes, other)
+    {
+        return Ok(result);
+    }
+    let parse = |s| {
+        if packed {
+            unpack(s)
+        } else {
+            text(s).and_then(integer)
+        }
+        .ok_or("invalid integer")
+    };
+    let x = if op == "parse" {
+        text(bytes).and_then(integer).ok_or("invalid integer")?
+    } else {
+        parse(bytes)?
+    };
+    let result = match (op, args) {
+        ("parse" | "format", []) => x,
+        ("neg", []) => -x,
+        ("abs", []) => x.abs(),
+        ("isqrt", []) if x.is_negative() => return Err("isqrt of a negative number"),
+        ("isqrt", []) => x.sqrt(),
+        ("pow", [s]) => {
+            let e = text(s)
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or("invalid integer")?;
+            if e < 0 {
+                return Err("negative exponent");
+            }
+            if x.bits() <= 1 {
+                if e == 0 || (x.is_negative() && e % 2 == 0) {
+                    BigInt::one()
+                } else {
+                    x
+                }
+            } else {
+                if (x.bits() - 1).saturating_mul(e as u64) > LIMIT_BITS {
+                    return Err(OVER);
+                }
+                x.pow(e as u32)
+            }
+        }
+        (_, [s]) => {
+            let y = parse(s)?;
+            match op {
+                "add" => x + y,
+                "sub" => x - y,
+                "mul" => x * y,
+                "div" | "rem" if y.is_zero() => return Err(ZERO_DIVISOR),
+                "div" => x / y,
+                "rem" => x % y,
+                "cmp" => BigInt::from(x.cmp(&y) as i8),
+                "gcd" => {
+                    let (mut a, mut b) = (x.abs(), y.abs());
+                    while !b.is_zero() {
+                        let r = a % &b;
+                        a = b;
+                        b = r;
+                    }
+                    a
+                }
+                _ => return Err("invalid BigInt operation"),
+            }
+        }
+        _ => return Err("invalid BigInt operation"),
+    };
+    if !fits(&result) {
+        return Err(OVER);
+    }
+    Ok(if packed && op != "format" {
+        pack(result)
+    } else {
+        result.to_string().into_bytes()
+    })
+}
+
+fn rational(s: &str) -> Exact<Ratio> {
+    let (n, d) = s.split_once('/').unwrap_or((s, "1"));
+    let d = integer(d).ok_or("invalid integer")?;
+    if d.is_zero() {
+        return Err("zero denominator");
+    }
+    Ok(Ratio::new(integer(n).ok_or("invalid integer")?, d))
 }
 
 fn decimal_parts(s: &str) -> Option<(BigInt, u32)> {
@@ -90,15 +371,15 @@ fn decimal_parts(s: &str) -> Option<(BigInt, u32)> {
     Some((format!("{whole}{frac}").parse().ok()?, frac.len() as u32))
 }
 
-fn scale(n: &str) -> Option<u32> {
-    n.parse().ok().filter(|n| *n <= MAX_SCALE)
+fn scale(n: &str) -> Exact<u32> {
+    n.parse().ok().filter(|n| *n <= MAX_SCALE).ok_or(SCALE)
 }
 fn power(n: u32) -> BigInt {
     BigInt::from(10).pow(n)
 }
 // Round once, after the exact operation. The remainder has the sign of the
 // numerator. This handles negative ties and avoids printing a negative zero.
-fn round_integer(units: BigInt, denom: &BigInt, mode: &str) -> Option<BigInt> {
+fn round_integer(units: BigInt, denom: &BigInt, mode: &str) -> Exact<BigInt> {
     let mut q = &units / denom;
     let rem = &units - &q * denom;
     let step = match mode {
@@ -109,12 +390,12 @@ fn round_integer(units: BigInt, denom: &BigInt, mode: &str) -> Option<BigInt> {
             let twice = rem.abs() * 2;
             twice > *denom || (twice == *denom && !(&q % 2u8).is_zero())
         }
-        _ => return None,
+        _ => return Err("unknown rounding mode"),
     };
     if step {
         q += units.signum();
     }
-    Some(q)
+    Ok(q)
 }
 
 fn format_decimal(q: BigInt, n: u32) -> String {
@@ -136,27 +417,28 @@ const FLOAT_LIMIT: usize = 16384;
 const MAX_BITS: i64 = 4096;
 const EXP_LIMIT: i32 = 8192;
 
-fn float_input(s: &str) -> Option<Ratio> {
+fn float_input(s: &str) -> Exact<Ratio> {
     if s.len() > FLOAT_LIMIT {
-        return None;
+        return Err("BigFloat input exceeds 16384 bytes");
     }
     let (mantissa, exponent) = s.split_once(['e', 'E']).unwrap_or((s, "0"));
     let exp = exponent
         .parse::<i32>()
         .ok()
-        .filter(|e| (-EXP_LIMIT..=EXP_LIMIT).contains(e))?;
-    let (n, places) = decimal_parts(mantissa)?;
+        .filter(|e| (-EXP_LIMIT..=EXP_LIMIT).contains(e))
+        .ok_or("invalid BigFloat decimal exponent")?;
+    let (n, places) = decimal_parts(mantissa).ok_or("invalid decimal")?;
     let shift = exp - places as i32;
-    Some(if shift >= 0 {
+    Ok(if shift >= 0 {
         Ratio::from_integer(n * power(shift as u32))
     } else {
         Ratio::new(n, power(shift.unsigned_abs()))
     })
 }
 
-fn round_float(value: Ratio, bits: i64, mode: &str) -> Option<String> {
+fn round_float(value: Ratio, bits: i64, mode: &str) -> Exact<String> {
     if !(2..=MAX_BITS).contains(&bits) {
-        return None;
+        return Err(PRECISION);
     }
     // Normalize the exact fraction to [1, 2) in magnitude using integer
     // comparisons. The bit-length estimate can be one too large.
@@ -174,25 +456,25 @@ fn round_float(value: Ratio, bits: i64, mode: &str) -> Option<String> {
     let places = bits as u32 - 1;
     let q = round_integer(n << places, &d, mode)?;
     if q.is_zero() {
-        return Some("0".into());
+        return Ok("0".into());
     }
 
     // Account for a carry into the next exponent *after* rounding.
     let shift = exp - places as i32;
     let rounded_exp = shift + q.bits() as i32 - 1;
     if !(-EXP_LIMIT..EXP_LIMIT).contains(&rounded_exp) {
-        return None;
+        return Err("BigFloat exponent out of range");
     }
     // Render q * 2^shift exactly. Cancel factors of two before converting
     // 1/2^k to 5^k/10^k so the canonical encoding has no trailing fraction zeros.
     if shift >= 0 {
-        return Some((q << shift as u32).to_string());
+        return Ok((q << shift as u32).to_string());
     }
     let k = shift.unsigned_abs();
     let cancel = (q.trailing_zeros().unwrap() as u32).min(k);
     let k = k - cancel;
     let digits = (q >> cancel) * BigInt::from(5).pow(k);
-    Some(format_decimal(digits, k))
+    Ok(format_decimal(digits, k))
 }
 
 // Convert the rounded binary value back to its exact fraction before deciding
@@ -210,14 +492,27 @@ fn outward(r: &Ratio, lower: bool) -> Option<f64> {
     bound.is_finite().then_some(bound)
 }
 
-fn interval(op: &str, args: &[&str]) -> Option<String> {
+// "interval" carries decimal text. "interval-bits" carries each endpoint as its
+// IEEE 754 word in a signed Int, for guests whose decimal conversions round.
+fn interval(op: &str, bits: bool, args: &[&str]) -> Exact<String> {
     let bounds = |a: &str, b: &str| {
-        let x = Ratio::from_float(a.parse::<f64>().ok()?)?;
-        let y = Ratio::from_float(b.parse::<f64>().ok()?)?;
-        (x <= y).then_some((x, y))
+        let endpoint = |s: &str| {
+            let value = if bits {
+                let word = s.parse::<i64>().map_err(|_| "invalid integer")?;
+                Some(f64::from_bits(word as u64))
+            } else {
+                s.parse().ok()
+            };
+            value
+                .and_then(Ratio::from_float)
+                .ok_or("non-finite interval endpoint")
+        };
+        let x = endpoint(a)?;
+        let y = endpoint(b)?;
+        (x <= y).then_some((x, y)).ok_or("reversed interval")
     };
     let [a, b, rest @ ..] = args else {
-        return None;
+        return Err("invalid interval operation");
     };
     let (x, y) = bounds(a, b)?;
     let (lo, hi) = match (op, rest) {
@@ -227,7 +522,9 @@ fn interval(op: &str, args: &[&str]) -> Option<String> {
             match op {
                 "add" => (x + u, y + v),
                 "sub" => (x - v, y - u),
-                "div" if !u.is_positive() && !v.is_negative() => return None,
+                "div" if !u.is_positive() && !v.is_negative() => {
+                    return Err("divisor interval contains zero");
+                }
                 "mul" | "div" => {
                     let f = |a: &Ratio, b: &Ratio| if op == "mul" { a * b } else { a / b };
                     let mut values = [f(&x, &u), f(&x, &v), f(&y, &u), f(&y, &v)];
@@ -235,51 +532,53 @@ fn interval(op: &str, args: &[&str]) -> Option<String> {
                     let [lo, _, _, hi] = values;
                     (lo, hi)
                 }
-                _ => return None,
+                _ => return Err("invalid interval operation"),
             }
         }
-        _ => return None,
+        _ => return Err("invalid interval operation"),
     };
-    Some(format!(
-        "[{},{}]",
-        outward(&lo, true)?,
-        outward(&hi, false)?
-    ))
+    let lo = outward(&lo, true).ok_or("interval has no finite enclosure")?;
+    let hi = outward(&hi, false).ok_or("interval has no finite enclosure")?;
+    Ok(if bits {
+        format!("{},{}", lo.to_bits() as i64, hi.to_bits() as i64)
+    } else {
+        format!("[{lo},{hi}]")
+    })
 }
 
-fn quantize(value: &Ratio, n: u32, mode: &str) -> Option<String> {
-    Some(format_decimal(
+fn quantize(value: &Ratio, n: u32, mode: &str) -> Exact<String> {
+    Ok(format_decimal(
         round_integer(value.numer() * power(n), value.denom(), mode)?,
         n,
     ))
 }
 
-fn number(kind: &str, s: &str) -> Option<(Ratio, u32)> {
+fn number(kind: &str, s: &str) -> Exact<(Ratio, u32)> {
     match kind {
         "decimal" => {
-            let (m, n) = decimal_parts(s)?;
+            let (m, n) = decimal_parts(s).ok_or("invalid decimal")?;
             if n > MAX_SCALE {
-                return None;
+                return Err(SCALE);
             }
-            Some((Ratio::new(m, power(n)), n))
+            Ok((Ratio::new(m, power(n)), n))
         }
-        "rational" => Some((rational(s)?, 0)),
-        "bigfloat" => Some((float_input(s)?, 0)),
-        _ => None,
+        "rational" => Ok((rational(s)?, 0)),
+        "bigfloat" => Ok((float_input(s)?, 0)),
+        _ => Err("invalid exact number kind"),
     }
 }
 
-fn arithmetic(op: &str, kind: &str, s: &str, args: &[&str]) -> Option<String> {
+fn arithmetic(op: &str, kind: &str, s: &str, args: &[&str]) -> Exact<String> {
     let (x, sx) = number(kind, s)?;
     match (op, args) {
         ("parse" | "format" | "to_bigfloat", [bits, mode])
             if kind == "bigfloat" || op == "to_bigfloat" =>
         {
-            return round_float(x, bits.parse().ok()?, mode);
+            return round_float(x, bits.parse().map_err(|_| PRECISION)?, mode);
         }
         ("round" | "to_decimal", [n, mode]) => return quantize(&x, scale(n)?, mode),
-        ("numer", []) if kind == "rational" => return Some(x.numer().to_string()),
-        ("denom", []) if kind == "rational" => return Some(x.denom().to_string()),
+        ("numer", []) if kind == "rational" => return Ok(x.numer().to_string()),
+        ("denom", []) if kind == "rational" => return Ok(x.denom().to_string()),
         _ => {}
     }
     let (value, n) = match (op, args) {
@@ -289,18 +588,19 @@ fn arithmetic(op: &str, kind: &str, s: &str, args: &[&str]) -> Option<String> {
         (_, [s, rest @ ..]) => {
             let (y, sy) = number(kind, s)?;
             if op == "cmp" && rest.is_empty() {
-                return Some((x.cmp(&y) as i8).to_string());
+                return Ok((x.cmp(&y) as i8).to_string());
             }
             let result = match op {
                 "add" => x + y,
                 "sub" => x - y,
                 "mul" => x * y,
-                "div" if !y.is_zero() => x / y,
-                _ => return None,
+                "div" if y.is_zero() => return Err(ZERO_DIVISOR),
+                "div" => x / y,
+                _ => return Err("invalid exact operation"),
             };
             match (kind, op, rest) {
                 ("bigfloat", _, [bits, mode]) => {
-                    return round_float(result, bits.parse().ok()?, mode);
+                    return round_float(result, bits.parse().map_err(|_| PRECISION)?, mode);
                 }
                 ("decimal", "div", [n, mode]) => return quantize(&result, scale(n)?, mode),
                 ("decimal", "div", []) => {
@@ -308,42 +608,61 @@ fn arithmetic(op: &str, kind: &str, s: &str, args: &[&str]) -> Option<String> {
                     let mut scaled = result;
                     for n in 0..=MAX_SCALE {
                         if scaled.is_integer() {
-                            return Some(format_decimal(scaled.to_integer(), n));
+                            return Ok(format_decimal(scaled.to_integer(), n));
                         }
                         scaled *= BigInt::from(10);
                     }
-                    return None;
+                    return Err(SCALE);
                 }
                 ("rational" | "decimal", _, []) => {
                     (result, if op == "mul" { sx + sy } else { sx.max(sy) })
                 }
-                _ => return None,
+                _ => return Err("invalid exact operation"),
             }
         }
-        _ => return None,
+        _ => return Err("invalid exact operation"),
     };
     match kind {
         "decimal" if n <= MAX_SCALE => quantize(&value, n, "toward_zero"),
-        "rational" => Some(value.to_string()),
-        _ => None,
+        "rational" => Ok(value.to_string()),
+        "decimal" => Err(SCALE),
+        _ => Err("invalid exact operation"),
     }
 }
 
-pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+fn execute(op: &str, args: &[&[u8]]) -> Exact<Vec<u8>> {
     if args.iter().any(|s| s.len() > LIMIT) {
-        return None;
+        return Err(OVER);
     }
-    let args = args.iter().map(|s| text(s)).collect::<Option<Vec<_>>>()?;
-    let [kind, x, rest @ ..] = args.as_slice() else {
-        return None;
+    let [kind, x, rest @ ..] = args else {
+        return Err("missing exact operand");
     };
     let op = if op == "compare" { "cmp" } else { op };
-    let out = match *kind {
-        "interval" => interval(op, &args[1..])?,
-        "bigint" => bigint(op, integer(x)?, rest)?,
-        _ => arithmetic(op, kind, x, rest)?,
+    if *kind == b"bigint" || *kind == b"bigint-le" {
+        return bigint(op, *kind == b"bigint-le", x, rest);
+    }
+    let args = args
+        .iter()
+        .map(|s| text(s))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("invalid UTF-8")?;
+    let out = match args[0] {
+        kind @ ("interval" | "interval-bits") => interval(op, kind != "interval", &args[1..])?,
+        kind => arithmetic(op, kind, args[1], &args[2..])?,
     };
-    (out.len() <= LIMIT).then(|| out.into_bytes())
+    (out.len() <= LIMIT).then(|| out.into_bytes()).ok_or(OVER)
+}
+
+pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+    // As in pattern, the v1 error status has no payload. Only failed
+    // facade calls request a diagnostic, leaving the success path unchanged.
+    if op == "error" {
+        let (op, args) = args.split_first()?;
+        return execute(text(op)?, args)
+            .err()
+            .map(|e| e.as_bytes().to_vec());
+    }
+    execute(op, args).ok()
 }
 
 #[cfg(test)]
@@ -375,6 +694,113 @@ mod tests {
         assert!(run("parse", &[b"bigint", &vec![b'0'; LIMIT + 1]]).is_none());
         assert!(run("rem", &[b"bigint", b"1", b"0"]).is_none());
     }
+    #[test]
+    fn packed_integers() {
+        for n in [
+            BigInt::from(i64::MIN) - 1,
+            BigInt::from(i64::MIN),
+            BigInt::zero(),
+            BigInt::from(i64::MAX),
+            BigInt::from(i64::MAX) + 1,
+            -(BigInt::one() << 8192usize),
+        ] {
+            let decimal = n.to_string();
+            let bytes = run("parse", &[b"bigint-le", decimal.as_bytes()]).unwrap();
+            assert_eq!(bytes[0] > 1, n.to_i64().is_some());
+            assert_eq!(unpack(&bytes), Some(n));
+            assert_eq!(
+                run("format", &[b"bigint-le", &bytes]).unwrap(),
+                decimal.as_bytes()
+            );
+            assert_eq!(run("sub", &[b"bigint-le", &bytes, &bytes]).unwrap(), b"0");
+        }
+        assert!(run("parse", &[b"bigint-le", &[0; 9]]).is_none());
+        assert!(run("format", &[b"bigint-le", &[1; 8]]).is_none());
+        check("error", &["div", "bigint-le", "1", "0"], ZERO_DIVISOR);
+        check("error", &["parse", "rational", "x/0"], "zero denominator");
+        check("error", &["parse", "decimal", "1."], "invalid decimal");
+    }
+
+    #[test]
+    fn short_quotients() {
+        let divisor = (BigInt::one() << 4096usize) + 1u8;
+        for q in [0, 1, 7, (1u64 << 59) - 1, 1u64 << 61] {
+            for delta in [-1i64, 0, 1] {
+                let n = &divisor * q + delta;
+                for x in [&n, &-&n] {
+                    for y in [&divisor, &-&divisor] {
+                        let (a, b) = (pack(x.clone()), pack(y.clone()));
+                        // The last quotient lies outside the short window.
+                        assert_eq!(packed_binary("div", &a, &b).is_some(), q < 1 << 61);
+                        let want = Some(pack(x / y));
+                        assert_eq!(run("div", &[b"bigint-le", &a, &b]), want);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_words_match_bigint() {
+        // Boundaries of the text form, carries and borrows across words, and
+        // mixed operand lengths. Every pair runs in both orders and signs.
+        let mut values = vec![BigInt::zero(), BigInt::one(), BigInt::from(10)];
+        for bits in [63usize, 64, 65, 128, 129, 192, 4096, 4160] {
+            let power = BigInt::one() << bits;
+            values.extend([&power - 1, power.clone(), power + 1]);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for len in [2, 3, 7, 40] {
+            let words = (0..2 * len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u32
+                })
+                .collect();
+            values.push(BigInt::new(Sign::Plus, words));
+        }
+        let signed: Vec<_> = values.iter().flat_map(|x| [x.clone(), -x]).collect();
+        let mut direct = 0;
+        for x in &signed {
+            for y in &signed {
+                let (a, b) = (pack(x.clone()), pack(y.clone()));
+                for op in ["add", "sub", "mul", "div", "cmp"] {
+                    let want = match op {
+                        "add" => x + y,
+                        "sub" => x - y,
+                        "mul" => x * y,
+                        "div" if y.is_zero() => continue,
+                        "div" => x / y,
+                        _ => BigInt::from(x.cmp(y) as i8),
+                    };
+                    direct += usize::from(packed_binary(op, &a, &b).is_some());
+                    assert_eq!(
+                        run(op, &[b"bigint-le", &a, &b]),
+                        Some(pack(want)),
+                        "{op} {x} {y}"
+                    );
+                }
+            }
+        }
+        assert!(direct > 10_000, "{direct}");
+        // Not canonical, so neither path may accept them as numbers.
+        for bad in [
+            vec![0; 25],
+            [vec![1], vec![1; 16], vec![0; 8]].concat(),
+            vec![0, 1, 2],
+        ] {
+            assert!(run("add", &[b"bigint-le", &bad, b"1"]).is_none());
+        }
+        // One bit below the limit still falls back for the exact decimal test.
+        let edge = pack(BigInt::from(10).pow(LIMIT as u32) - 1);
+        assert!(packed_binary("add", &edge, b"1").is_none());
+        check("error", &["pow", "bigint-le", "10", "1048576"], OVER);
+        assert!(run("add", &[b"bigint-le", &edge, b"1"]).is_none());
+        assert_eq!(run("add", &[b"bigint-le", &edge, b"0"]), Some(edge));
+    }
+
     #[test]
     fn decimals() {
         for s in ["1.", ".5", "1_0.5", "--1", "-", "1.+5", "1.２"] {
@@ -421,5 +847,70 @@ mod tests {
         check("sub", &["interval", "1", "2", "3", "5"], "[-4,-1]");
         assert!(run("div", &[b"interval", b"1", b"2", b"-1", b"1"]).is_none());
         assert!(run("new", &[b"interval", b"2", b"1"]).is_none());
+    }
+
+    #[test]
+    fn interval_bits() {
+        let run_bits = |op: &str, values: &[f64]| {
+            let words: Vec<_> = values
+                .iter()
+                .map(|x| (x.to_bits() as i64).to_string())
+                .collect();
+            let mut args = vec![op.as_bytes(), b"interval-bits".as_slice()];
+            args.extend(words.iter().map(|s| s.as_bytes()));
+            let reply = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+            run(op, &args[1..])
+                .map(|bytes| {
+                    let text = reply(bytes);
+                    let (lo, hi) = text.split_once(',').unwrap();
+                    [lo, hi].map(|s| s.parse::<i64>().unwrap() as u64)
+                })
+                .ok_or_else(|| reply(run("error", &args).unwrap()))
+        };
+        let bits = |lo: f64, hi: f64| Ok([lo.to_bits(), hi.to_bits()]);
+        let tiny = f64::from_bits(1);
+        for (lo, hi) in [
+            (-1e308, f64::MAX),
+            (f64::MIN, f64::MAX),
+            (tiny, 1e-310),
+            (-tiny, tiny),
+            (0.1, 0.3),
+        ] {
+            assert_eq!(run_bits("new", &[lo, hi]), bits(lo, hi));
+        }
+        // The exact zero has no sign, as in the interpreter.
+        assert_eq!(run_bits("new", &[-0.0, -0.0]), bits(0.0, 0.0));
+        // Results still round outward, down to the subnormal range.
+        assert_eq!(
+            run_bits("div", &[1.0, 1.0, 3.0, 3.0]),
+            bits(1.0 / 3.0, (1.0f64 / 3.0).next_up())
+        );
+        assert_eq!(run_bits("mul", &[tiny, tiny, 0.1, 0.1]), bits(0.0, tiny));
+
+        let error = |message: &str| Err(message.to_owned());
+        for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let want = error("non-finite interval endpoint");
+            assert_eq!(run_bits("new", &[bad, 1.0]), want);
+            assert_eq!(run_bits("new", &[1.0, bad]), want);
+        }
+        assert_eq!(run_bits("new", &[2.0, 1.0]), error("reversed interval"));
+        assert_eq!(
+            run_bits("add", &[f64::MAX, f64::MAX, f64::MAX, f64::MAX]),
+            error("interval has no finite enclosure")
+        );
+        for bad in ["", "1.5", "0x1", "9223372036854775808"] {
+            check(
+                "error",
+                &["new", "interval-bits", bad, "0"],
+                "invalid integer",
+            );
+        }
+        // The decimal ABI is unchanged.
+        check("new", &["interval", "-0.5", "1e3"], "[-0.5,1000]");
+        check(
+            "error",
+            &["new", "interval", "x", "1"],
+            "non-finite interval endpoint",
+        );
     }
 }

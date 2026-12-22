@@ -122,7 +122,7 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     static const Site params = {4, {0, 0, 0}, 0, 0};
     Task *t = data, *outer = current;
     Pending outer_trap = pending;
-    int outer_failed = failed, outer_worker = in_worker, outer_stopped = task_stopped;
+    int outer_failed = failed, outer_stopped = task_stopped;
     int outer_resuming = task_resuming;
     U *outer_cancel = task_cancel, *saved = NULL;
     // Only a parent that could not get a thread runs a child on its own.
@@ -135,7 +135,10 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     current = t;
     pending = (Pending){0};
     failed = task_stopped = 0;
-    in_worker = serial != 0;
+    // Siblings share the CPUs by the budget of columnar.c, not by the shape
+    // of their group: a task next to sleeping ones may use the idle CPUs.
+    (void)serial;
+    (void)data_add(&data_polling, 1);
     task_resuming = t->started && mode != SHIKI_TASK_CANCEL;
     t->started = 1;
     task_cancel = &t->cancel;
@@ -180,7 +183,7 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     current = outer;
     pending = outer_trap;
     failed = outer_failed;
-    in_worker = outer_worker;
+    (void)data_add(&data_polling, (size_t)-1);
     task_cancel = outer_cancel;
     task_stopped = outer_stopped;
     task_resuming = outer_resuming;
@@ -509,7 +512,11 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         if (!t->count) break;
         if (task_group(t, a.word, b.word)) goto invalid;
         t->waiting = 1;
-        if (shiki_host_v2_task_block(t->id)) goto invalid;
+        // A blocked task leaves its CPU to its children.
+        if (t != &root_task) (void)data_add(&data_polling, (size_t)-1);
+        status = shiki_host_v2_task_block(t->id);
+        if (t != &root_task) (void)data_add(&data_polling, 1);
+        if (status) goto invalid;
         if (task_outcome(ctx, f, t)) return 1;
         result = t->number;
         // The group was cancelled together with this task.

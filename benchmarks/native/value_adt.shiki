@@ -1,0 +1,83 @@
+// Issue #611: records and enums with owned children. Projections, checked
+// indexing, construction and the calls between them dominate.
+enum Expr {
+  Num(Int),
+  Var(String),
+  Add(Expr, Expr),
+  Mul(Expr, Expr),
+  Let(String, Expr, Expr),
+}
+struct Point { x: Int, y: Int, label: String }
+struct Shape { name: String, points: Array[Point], origin: Point }
+struct Bound { name: String, value: Int }
+
+fn lookup(env: Array[Bound], name: String) -> Int {
+  let mut i = env.len() - 1
+  while i >= 0 {
+    let b = env[i]
+    if b.name == name {
+      return b.value
+    }
+    i -= 1
+  }
+  0
+}
+
+fn eval(e: Expr, env: Array[Bound]) -> Int {
+  match e {
+    Expr.Num(n) => n,
+    Expr.Var(name) => lookup(env, name),
+    Expr.Add(a, b) => (eval(a, env) + eval(b, env)) % 1000003,
+    Expr.Mul(a, b) => (eval(a, env) * eval(b, env)) % 1000003,
+    Expr.Let(name, value, body) => {
+      let v = eval(value, env)
+      eval(body, env.push(Bound { name, value: v }))
+    },
+  }
+}
+
+fn build(depth: Int, seed: Int) -> Expr {
+  if depth == 0 {
+    if seed % 3 == 0 { Expr.Var("x") } else { if seed % 3 == 1 { Expr.Var("y") } else { Expr.Num(seed % 17) } }
+  } else {
+    let a = build(depth - 1, seed * 2 + 1)
+    let b = build(depth - 1, seed * 2 + 2)
+    if seed % 5 == 0 { Expr.Let("x", a, b) } else { if seed % 2 == 0 { Expr.Add(a, b) } else { Expr.Mul(a, b) } }
+  }
+}
+
+fn dist(a: Int, b: Int) -> Int { if a < b { b - a } else { a - b } }
+
+fn perimeter(s: Shape) -> Int {
+  let mut total = 0
+  for i in 0..<s.points.len() {
+    let p = s.points[i]
+    let q = s.points[(i + 1) % s.points.len()]
+    total += dist(p.x, q.x) + dist(p.y, q.y) + p.label.len()
+  }
+  total + s.origin.x - s.origin.y + s.name.len()
+}
+
+fn shift(s: Shape, d: Int) -> Shape {
+  let mut points: Array[Point] = []
+  for p in s.points { points = points.push(Point { x: p.x + d, y: p.y - d, label: p.label }) }
+  Shape { name: s.name, points, origin: s.origin }
+}
+
+fn main() effects { Console } {
+  let tree = build(12, 1)
+  let mut total = 0
+  for i in 0..<40 {
+    total = (total + eval(tree, [Bound { name: "y", value: i }, Bound { name: "x", value: i * 3 }])) % 1000003
+  }
+  println(total)
+  let mut points: Array[Point] = []
+  for i in 0..<64 { points = points.push(Point { x: i * i % 97, y: i * 31 % 89, label: "p" + (i % 8).to_string() }) }
+  let mut shape = Shape { name: "outline", points, origin: Point { x: 1, y: 2, label: "o" } }
+  let mut sum = 0
+  for i in 0..<2000 {
+    shape = shift(shape, i % 3 - 1)
+    sum += perimeter(shape)
+  }
+  println(sum)
+}

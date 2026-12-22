@@ -495,9 +495,12 @@ fn native_workers_join_before_propagating_the_first_trap() {
     #[cfg(not(windows))]
     let _ = has_windows_thread_import;
     for _ in 0..5 {
+        // Issue #614. Half of the input would otherwise end before a thread pays.
         let out = Command::new(&app)
             .env("SHIKI_NATIVE_COUNTS", "1")
             .env("SHIKI_BACKTRACE", "full")
+            .env("SHIKI_DATA_GRAIN_NS", "0")
+            .env("SHIKI_DATA_THREADS", "4")
             .output()
             .unwrap();
         let error = String::from_utf8_lossy(&out.stderr);
@@ -598,8 +601,11 @@ fn native_kernels_read_owned_input_windows() {
         success(invoke(WINDOWS, &["run", "--target", "interpreter"])),
         expected.as_bytes()
     );
+    // The callbacks are too light to split unless the grain is zero (#614).
     let out = Command::new(&app)
         .env("SHIKI_NATIVE_COUNTS", "1")
+        .env("SHIKI_DATA_GRAIN_NS", "0")
+        .env("SHIKI_DATA_THREADS", "4")
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
@@ -622,18 +628,206 @@ fn native_kernels_read_owned_input_windows() {
         "{error}"
     );
     if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
-        // 511 elements stay serial. The other eleven calls split the input.
+        // Every map and filter splits its input.
         let inputs: Vec<_> = error
             .lines()
             .filter(|l| l.starts_with("parallel_input="))
             .collect();
-        assert_eq!(inputs.len(), 11, "{error}");
+        assert_eq!(inputs.len(), 12, "{error}");
         assert!(
             inputs
                 .iter()
                 .all(|l| *l == "parallel_input=window input_allocs=0 input_bytes=0"),
             "{error}"
         );
+    }
+}
+
+// Issues #613 and #614. Tensor kernels and SIMD stores produce contiguous F64
+// and F32 lanes. Each such array is the input of a map, a filter and a
+// reduction, and one map joins ranges of both widths. A reduction associates
+// by its fixed tree, so it only has to agree between the targets.
+const DENSE: &str = r#"
+fn reals(n: Int, scale: F64) -> Array[F64] {
+  let mut xs: Array[F64] = []
+  for i in 0..<n { xs = xs.push((i % 97).to_f64() * scale - 3.0) }
+  xs
+}
+fn show(name: String, xs: Array[F64]) effects { Console } {
+  let ys = xs.par_map(fn(x) { x * 2.0 + 1.0 })
+  let limit = xs[17]
+  let zs = xs.par_filter(fn(x) { x > limit })
+  let mut mapped = ys.len() == xs.len()
+  let mut n = 0
+  let mut kept = true
+  for i in 0..<xs.len() {
+    if ys[i] != xs[i] * 2.0 + 1.0 { mapped = false }
+    if xs[i] > limit {
+      if zs[n] != xs[i] { kept = false }
+      n += 1
+    }
+  }
+  println(name)
+  println(mapped && kept && n == zs.len() && n > 0 && n < xs.len())
+  println(xs.par_reduce(0.0, fn(a, b) { a + b }))
+  println(ys.par_reduce(0.0, fn(a, b) { if a > b { a } else { b } }))
+}
+fn main() effects { Console } {
+  let a = Tensor[F64, 64, 64](reals(4096, 0.5))
+  let b = Tensor[F64, 64, 64](reals(4096, 0.125))
+  let f = Tensor[F32, 64, 64](reals(4096, 0.1))
+  let wide = (a + b).data()
+  let narrow = (f * f).data()
+  show("add", wide)
+  show("matmul", a.matmul(b).data())
+  show("transpose", a.transpose().data())
+  show("narrow", narrow)
+  show("narrow matmul", f.matmul(f).data())
+  let lanes: Simd[F64, 4] = Simd.splat(7.25)
+  show("stored", Simd.store(wide, 1022, lanes))
+  let mut indices: Array[Int] = []
+  for i in 0..<4096 { indices = indices.push(i) }
+  show("mixed", indices.par_map(fn(i) { if i / 512 % 2 == 0 { narrow[i] } else { wide[i] } }))
+  // A callback which reads the array that its own section splits.
+  println(wide.par_map(fn(x) { x + wide[7] }) == wide.iter().map(fn(x) { x + wide[7] }).collect())
+  println(wide == (a + b).data() && narrow == (f * f).data())
+}
+"#;
+
+#[test]
+fn native_sections_split_dense_kernel_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("dense.shiki");
+    let app = dir.path().join("dense.exe");
+    std::fs::write(&entry, DENSE).unwrap();
+    success(
+        command(false)
+            .arg("build")
+            .arg(&entry)
+            .args(["--target", "native", "--pipeline", "core", "-o"])
+            .arg(&app)
+            .output()
+            .unwrap(),
+    );
+    let expected = success(invoke(DENSE, &["run", "--target", "interpreter"]));
+    let text = String::from_utf8_lossy(&expected);
+    assert_eq!(text.matches("\ntrue").count(), 9, "{text}");
+    assert!(!text.contains("false"), "{text}");
+    for (threads, grain) in [("1", "0"), ("4", "0"), ("4", ""), ("64", "0")] {
+        let mut run = Command::new(&app);
+        run.env("SHIKI_NATIVE_COUNTS", "1")
+            .env("SHIKI_DATA_THREADS", threads)
+            .env_remove("SHIKI_DATA_GRAIN_NS");
+        if !grain.is_empty() {
+            run.env("SHIKI_DATA_GRAIN_NS", grain);
+        }
+        let out = run.output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{threads} {grain}: {error}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            text,
+            "{threads} {grain}"
+        );
+        let (alloc, free) = error
+            .lines()
+            .find_map(|line| line.strip_prefix("alloc_count="))
+            .and_then(|line| line.split_once(" free_count="))
+            .unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(alloc, free, "{threads} {grain}: {error}");
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if threads != "1" && grain == "0" && cpus >= 2 {
+            // No kernel result falls back to a copy per range.
+            let inputs: Vec<_> = error
+                .lines()
+                .filter(|l| l.starts_with("parallel_input="))
+                .collect();
+            assert!(inputs.len() >= 16, "{error}");
+            assert!(
+                inputs
+                    .iter()
+                    .all(|l| *l == "parallel_input=window input_allocs=0 input_bytes=0"),
+                "{error}"
+            );
+        }
+    }
+}
+
+// Issue #614. A section over eight elements, each with a section of its own
+// and one of them failing. Results, the failure and the budget must not
+// depend on how many threads run or on how the input was split.
+const NESTED: &str = r#"fn work(x: Int) -> Int {
+  let mut v = x
+  for i in 0..<300 { v = (v * 1103515 + i) % 2147483647 }
+  v
+}
+fn upto(n: Int) -> Array[Int] {
+  let mut xs: Array[Int] = []
+  for i in 0..<n { xs = xs.push(i) }
+  xs
+}
+fn row(r: Int, bad: Int) -> Int {
+  let ys = upto(2048).par_map(fn(c: Int) { 100 / (r * 2048 + c - bad) + work(r + c) })
+  ys.par_filter(fn(v: Int) { v % 2 == 0 }).par_reduce(r, fn(a: Int, b: Int) { (a * 31 + b) % 1000003 })
+}
+fn main() effects { Console } {
+  for k in 0..<3 {
+    println(upto(8).par_map(fn(r: Int) { row(r, 0 - 1 - k) }).par_reduce(0, fn(a: Int, b: Int) { a * 7 + b }))
+  }
+  let light = upto(100000).par_map(fn(x: Int) { x + 1 })
+  println(light[99999])
+  println(upto(8).par_map(fn(r: Int) { row(r, 9000) }).len())
+}
+"#;
+
+#[test]
+fn native_sections_nest_within_the_thread_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("nested.shiki");
+    let app = dir.path().join("nested.exe");
+    std::fs::write(&entry, NESTED).unwrap();
+    success(
+        command(false)
+            .arg("build")
+            .arg(&entry)
+            .args(["--target", "native", "--pipeline", "core", "-o"])
+            .arg(&app)
+            .output()
+            .unwrap(),
+    );
+    let mut expected = None;
+    for threads in ["1", "2", "4", "64"] {
+        for grain in ["", "0", "1"] {
+            let mut run = Command::new(&app);
+            run.env("SHIKI_NATIVE_COUNTS", "1")
+                .env("SHIKI_DATA_THREADS", threads)
+                .env_remove("SHIKI_DATA_GRAIN_NS");
+            if !grain.is_empty() {
+                run.env("SHIKI_DATA_GRAIN_NS", grain);
+            }
+            let out = run.output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains("nested.shiki:12:44: error[SHK-R002]"),
+                "{threads} {grain}: {error}"
+            );
+            let first = expected.get_or_insert_with(|| out.stdout.clone());
+            assert_eq!(&out.stdout, first, "{threads} {grain}");
+            assert_eq!(first.iter().filter(|&&b| b == b'\n').count(), 4);
+            let (alloc, free) = error
+                .lines()
+                .find_map(|line| line.strip_prefix("alloc_count="))
+                .and_then(|line| line.split_once(" free_count="))
+                .unwrap_or_else(|| panic!("{error}"));
+            assert_eq!(alloc, free, "{threads} {grain}: {error}");
+            let widest = error
+                .lines()
+                .filter_map(|l| l.strip_prefix("parallel_workers="))
+                .filter_map(|l| l.split(' ').next()?.parse::<usize>().ok())
+                .max();
+            // The caller counts as one of the threads.
+            assert!(widest.unwrap_or(1) <= threads.parse().unwrap(), "{error}");
+        }
     }
 }
 
@@ -690,7 +884,8 @@ fn stage2_direct_builds() {
         .unwrap()
         .strip_prefix(shiki_interpreter::ir::prelude::SOURCE)
         .expect("full collection and parallel prelude");
-    assert!(format.starts_with("\npub fn format_zero("));
+    assert!(format.starts_with("\npub fn exact_unwrap["));
+    assert!(format.contains("\npub fn format_zero("));
     let core = String::from_utf8(success(
         command(false)
             .arg("build")

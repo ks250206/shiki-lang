@@ -390,6 +390,12 @@ pub(crate) fn exit_uses(kind: &Exit) -> Vec<ValueId> {
     }
 }
 
+/// Ordinary successors in exit order, then the cleanup handler.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn successors(block: &core::BasicBlock) -> Vec<super::BlockId> {
+    super::verify::successors(block)
+}
+
 /// Free logical IDs on entry, excluding explicit block parameters (ADR 0348).
 /// Restrict the domain to owners for native RC planning, or track every ID
 /// for a suspension boundary. Never reuse this across Core rewrites.

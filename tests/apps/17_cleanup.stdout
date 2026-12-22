@@ -1,0 +1,30 @@
+open A1
+keep A1
+close A1
+left 60
+open B7
+keep B7
+close B7
+left 25
+Ok(25)
+open A1
+keep A1
+close A1
+left 20
+open B7
+release B7
+close B7
+left 20
+rollback booking
+Err("too expensive: B7")
+paid fast
+disconnect fast
+Ok("fast")
+void slow
+disconnect slow
+Err("slow: timeout")
+void card
+disconnect card
+paid cash
+disconnect cash
+(1, Ok("cash"))

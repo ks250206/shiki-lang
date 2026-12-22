@@ -1,5 +1,6 @@
 //! Phase 14 passes on the same functions: scalar replacement (#615) feeds
 //! caller-pinned calls (#616) whose bodies are versioned array loops (#612).
+//! In-place reuse (#617) takes the ADTs that stay on the heap.
 #![cfg(not(target_family = "wasm"))]
 
 use shiki_interpreter::{
@@ -227,7 +228,10 @@ fn main() {{
         assert_eq!((case.counts.cow_count, case.counts.copy_bytes), (0, 0));
     }
     // Only the locally projected tuple disappears, never the captured one.
-    assert_eq!(scalar.counts.alloc_count + 1, boxed.counts.alloc_count);
+    // Boxed, the captured one is built in its storage (#617).
+    let built = |c: &Case| c.counts.alloc_count + c.counts.reuse_hit_count;
+    assert_eq!(built(&scalar) + 1, built(&boxed));
+    assert_eq!(boxed.counts.reuse_hit_count, 1);
 }
 
 /// A trap in the handler unwinds through the perform, whose cleanup still
@@ -261,5 +265,54 @@ fn main() {{
             "{:?}",
             case.reasons
         );
+    }
+}
+
+/// The matched node dies on its edge. Its array is pinned by a versioned
+/// loop, then moves into the node built in the same storage or, after a
+/// trap, is read by the cleanup while the storage is still a token.
+#[test]
+fn a_reused_node_keeps_its_pinned_children() {
+    let src = |next: &str, main: &str| {
+        format!(
+            r#"{TOTAL}
+enum Work {{ Done, Step(Array[Int], Int, Work) }}
+fn advance(w: Work) -> Work {{
+    match w {{
+        Done => Done,
+        Step(xs, k, rest) => {{
+            defer {{ assert xs[0] > 0 && total(xs, 1) > 0 }}
+            let n = total(xs, k)
+            Step(xs, {next}, advance(rest))
+        }}
+    }}
+}}
+fn read(w: Work) -> Int {{
+    match w {{ Done => 0, Step(xs, k, rest) => total(xs, k) + read(rest) }}
+}}
+fn main() {{
+    let mut w = Step([1, 2, 3], 1, Step([4, 5], 0, Done))
+    {main}
+}}
+"#
+        )
+    };
+    let shared = "for _ in 0..<10 { w = advance(w) }
+    assert read(w) == 6 * 11 + 9 * 10
+    let xs = [1, 2]
+    let kept = Step(xs, 5, Done)
+    assert read(advance(kept)) == 18 && read(kept) == 15 && xs[1] == 2";
+    for case in compile(&src("k + 1", shared), None) {
+        assert!(versioned(&case.clif, 0));
+        assert!(case.counts.reuse_hit_count > 20, "{:?}", case.counts);
+        // `kept` and its `Done`.
+        assert_eq!(case.counts.reuse_shared_count, 2);
+        assert_eq!(case.counts.cow_count, 0);
+    }
+    // The outer node holds `n == 6`, the inner one divides by zero.
+    for case in compile(&src("6 / n", "w = advance(w)"), Some("SHK-R002")) {
+        assert!(case.reasons.contains(&CallReason::UnwindPinnedRead));
+        assert_eq!(case.counts.reuse_hit_count, 0);
+        assert_eq!(case.counts.reuse_abandoned_count, 2);
     }
 }

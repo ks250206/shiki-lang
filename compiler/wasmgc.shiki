@@ -557,7 +557,7 @@ pub fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
 // import or helper; host-backed intrinsics stay outside the port.
 fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
   let infinity = [0x44].concat(le64(0x7ff0000000000000))
-  let unary = [("f64.neg", 0x9a), ("f64.abs", 0x99), ("f64.sqrt", 0x9f), ("f64.floor", 0x9c), ("f64.ceil", 0x9b), ("f64.trunc", 0x9d), ("int.to_f64", 0xb9), ("char.code", 0xad), ("char.from", 0xa7)]
+  let unary = [("f64.neg", 0x9a), ("f64.abs", 0x99), ("f64.sqrt", 0x9f), ("f64.floor", 0x9c), ("f64.ceil", 0x9b), ("f64.trunc", 0x9d), ("int.to_f64", 0xb9), ("char.code", 0xad), ("char.from", 0xa7), ("f64.bits", 0xbd), ("f64.from_bits", 0xbf)]
   for (n, op) in unary {
     if n == name {
       return Some(([0], [op]))
@@ -2034,6 +2034,42 @@ fn text(x: Extra, s: String) -> Array[Int] {
   out
 }
 
+fn exact_number(name: String) -> Bool {
+  ["std.exact::BigInt", "std.exact::Rational", "std.exact::Decimal", "std.exact::BigFloat"].contains(name)
+}
+
+// Print a BigInt of the std.exact facade. Int-sized values are ASCII. Larger
+// ones start with a sign byte of 0 or 1 and the provider renders their digits.
+// Only the provider creates those, so a module without its imports has no
+// second memory and prints ASCII alone.
+fn exact_digits(start: Body) -> (Body, Int) {
+  if let Some(id) = start.x.named.get("exact.digits") {
+    return (start, id)
+  }
+  let large = start.x.syscalls.contains("shiki_provider_v1_exchange")
+  let (b, exchange) = if large { provider_helper(start, "dense.exchange") } else { (start, 0) }
+  let t = index_of(b.t, ir.Ty.Octets)
+  let st = value_of(b.t, ir.Ty.Octets)
+  let (x, sig) = add_type(b.x, func_type([st], []))
+  let v = raw_get(0)
+  let packet = raw_get(1)
+  let i = raw_get(2)
+  let mut header: Array[Int] = []
+  for field in ["exact", "format", "bigint-le"] { header = header.concat([field.byte_len(), 0, 0, 0]).concat(bytes(field)) }
+  let size = header.len() + 4
+  let mut fill: Array[Int] = []
+  for (k, byte) in header.iter().enumerate() { fill = fill.concat(flat([packet, i32c(k), i32c(byte), array_set(t)])) }
+  for k in 0..<4 { fill = fill.concat(flat([packet, i32c(header.len() + k), v, ARRAY_LEN, i32c(8 * k), [0x76], array_set(t)])) }
+  let render = if large { flat([v, ARRAY_LEN, i32c(size), I32_ADD, array_new_default(t), lset(1), fill,
+    packet, i32c(size), v, i32c(0), v, ARRAY_LEN, array_copy(t),
+    // The first byte of the reply is its status.
+    packet, AS_NON_NULL, call(exchange), ltee(0), i32c(0), array_get_u(t), IF, UNREACHABLE, END, i32c(1), lset(2)]) } else { UNREACHABLE }
+  let code = flat([v, i32c(0), array_get_u(t), i32c(1), I32_GT_U, I32_EQZ, IF, render, END,
+    BLOCK, LOOP, i, v, ARRAY_LEN, I32_GE_U, br_if(1), i32c(0), i32c(3), v, i, array_get_u(t), I64_EXTEND_U, call(runtime_index(x, PRINT)), i, i32c(1), I32_ADD, lset(2), br(0), END, END, END])
+  let (next, id) = add_helper(x, sig, [(1, nullable(st)), (1, Val.I32)], code)
+  (Body { x: Extra { named: next.named.insert("exact.digits", id), ..next }, ..b }, id)
+}
+
 fn last_segment(name: String, sep: String) -> String {
   let parts = name.split(sep)
   parts[parts.len() - 1]
@@ -2286,6 +2322,18 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       }
       let adt = b.p.adts[a]
       match adt.shape {
+        // ADR 0086. Exact numbers print as numbers, also when nested.
+        ir.Shape.Record(fs) if exact_number(adt.item.name) => {
+          if fs[0].ty == ir.Ty.String {
+            let (next, show) = printer(b, ir.Ty.String, span)?
+            b = next
+            o = flat([raw_get(0), read(base, 1), i32c(0), call(show)])
+          } else {
+            let (next, show) = exact_digits(b)
+            b = next
+            o = flat([raw_get(0), read(base, 1), read(index_of(b.t, fs[0].ty), 1), call(show)])
+          }
+        },
         ir.Shape.Record(fs) => {
           let short = last_segment(last_segment(adt.item.name, "::"), "@")
           let tuple = adt.item.name == "@tuple"
@@ -3253,7 +3301,7 @@ fn assertion_prelude() -> String {
   source += " ".repeat(8988 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
   source += " ".repeat(9817 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
   source += " ".repeat(14592 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(49164 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(50129 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 
@@ -3277,18 +3325,29 @@ fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.P
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
 pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, false, [], [], disabled)
+  generate_mode(sources, false, [], [], disabled, false)
 }
 
 pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, true, files, trace_files, disabled)
+  generate_mode(sources, true, files, trace_files, disabled, false)
 }
 
-pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled)
+pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {
+  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled, bundled)
 }
 
-pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+// Whether the program can move whole arrays through std.science next to float
+// words. Appending takes tens of microseconds per element in this backend, so
+// the bundled runner is about ten times faster on long random streams.
+fn bulk_floats(p: ir.Program) -> Bool {
+  let calls = fn(names: Array[String]) -> Bool { p.functions.iter().any(fn(f: ir.Function) { names.contains(f.signature.item.name) }) }
+  calls(["std.wire::to_word", "std.wire::from_word"]) && calls(["std.science::floats", "std.science::ints", "std.science::Packet.floats"])
+}
+
+// `bundled` is set when the caller can run the program in the bundled runner
+// instead. It then keeps bulk float streams, which this backend compiles
+// correctly but slowly.
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {
   if wasi && !checked.g.functions.contains_key("main") && !checked.g.functions.contains_key("@::main") {
     if let Some(f) = checked.g.functions.get("handle") {
       let req = source_types.Ty.TyNamed("std.http.Request", [])
@@ -3317,6 +3376,9 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
       let pkg = portable(checked, false)?
       lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
     },
+  }
+  if bundled && bulk_floats(p) {
+    return Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported WASI bulk float streams"))
   }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
     Ok(bs) => Ok(bs),
@@ -3450,7 +3512,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   }
   let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(2, i)], env))
-  code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (2, i)], wasi_float(offset)))
+  code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (10, i), (3, Val.I64)], wasi_float(offset)))
   // The Component adapter reuses pages above the guest's highest reserved
   // page (zero-based, word 120). Its transient allocations can grow memory
   // before the guest reaches those pages, so memory.size alone is insufficient.
@@ -3491,6 +3553,67 @@ fn wasi_print(offset: Int) -> Array[Int] {
 
 fn double(bits: Int) -> Array[Int] { [0x44].concat(le64(bits)) }
 
+// The shortest decimal that reads back as a positive finite binary64, and the
+// one closest to it (Steele and White, Dragon4). Leaves the digits in local 2
+// and the number of decimal places in local 3. The value is R / S and half the
+// gaps to its neighbours are P / S and M / S. All four are integers of up to
+// 1152 bits in the free memory after the output, so no step rounds.
+fn shortest(offset: Int) -> Array[Int] {
+  let digits = raw_get(2)
+  let places = raw_get(3)
+  let up = raw_get(5)
+  let down = raw_get(6)
+  let width = raw_get(7)
+  let (r, p, m, s) = (8, 9, 10, 11)
+  let i = raw_get(12)
+  let odd = raw_get(13)
+  let edge = raw_get(14)
+  let sum = raw_get(15)
+  let rest = raw_get(16)
+  let f = raw_get(17)
+  let ten = i64c(10)
+  let load = fn(base: Int) -> Array[Int] { flat([raw_get(base), i, I32_ADD, LOAD32, I64_EXTEND_U]) }
+  let store = fn(base: Int) -> Array[Int] { flat([raw_get(base), i, I32_ADD, sum, I32_WRAP, STORE32]) }
+  let next = flat([i, i32c(4), I32_ADD, ltee(12)])
+  // Multiply `count` adjacent integers. Each has room for its own carry.
+  let times = fn(base: Int, count: Int, factor: Array[Int]) -> Array[Int] {
+    flat([i32c(0), lset(12), i64c(0), lset(15), LOOP, load(base), factor, I64_MUL, sum, I64_ADD, lset(15), store(base), sum, i64c(32), I64_SHR_U, lset(15), next, width, i32c(count), [0x6c], I32_LT_U, br_if(0), END])
+  }
+  // Add multiples of the integers, optionally into R. The final carry is 0 or
+  // -1, the sign. `rest` is zero exactly when all words of the sum are.
+  let total = fn(terms: Array[(Int, Int)], save: Bool) -> Array[Int] {
+    let mut out = flat([i32c(0), lset(12), i64c(0), lset(15), i64c(0), lset(16), LOOP, sum])
+    for (base, k) in terms { out = out.concat(flat([load(base), i64c(k), I64_MUL, I64_ADD])) }
+    out.concat(flat([lset(15), rest, sum, i64c(4294967295), [0x83, 0x84], lset(16), if save { store(r) } else { [] }, sum, i64c(32), [0x87], lset(15), next, width, I32_LT_U, br_if(0), END]))
+  }
+  // A decimal at the edge of the interval reads back only to an even mantissa.
+  let reaches = fn(terms: Array[(Int, Int)]) -> Array[Int] { flat([total(terms, false), sum, I64_EQZ, rest, I64_EQZ, odd, I32_AND, I32_EQZ, I32_AND]) }
+  let above = reaches([(r, 1), (p, 1), (s, -1)])
+  let below = reaches([(m, 1), (r, -1)])
+  let region = flat([width, i32c(4), [0x6c]])
+  let bit = fn(base: Int, shift: Array[Int]) -> Array[Int] { flat([raw_get(base), shift, i32c(5), [0x76], i32c(4), [0x6c], I32_ADD, i32c(1), shift, [0x74], STORE32]) }
+  let numerator = flat([up, i32c(1), I32_ADD, edge, I32_ADD])
+  let split = flat([raw_get(0), I64_REINTERPRET, ltee(17), I32_WRAP, i32c(1), I32_AND, lset(13), f, i64c(52), I64_SHR_U, I32_WRAP, lset(5), f, i64c(4503599627370495), [0x83], lset(17),
+    up, IF, f, i64c(4503599627370496), [0x84], lset(17), ELSE, i32c(1), lset(5), END,
+    // The gap below a power of two is half the gap above it.
+    f, i64c(4503599627370496), I64_EQ, up, i32c(1), I32_GT_U, I32_AND, lset(14),
+    up, i32c(1075), I32_SUB, ltee(5), i32c(0), [0x48], IF, i32c(0), up, I32_SUB, lset(6), i32c(0), lset(5), ELSE, i32c(0), lset(6), END])
+  let reserve = flat([up, down, I32_ADD, i32c(96), I32_ADD, i32c(5), [0x76], i32c(4), [0x6c], lset(7), word(16), region, I32_ADD, call(13 + offset),
+    word(16), ltee(r), width, I32_ADD, ltee(p), width, I32_ADD, ltee(m), width, I32_ADD, lset(s), raw_get(r), i32c(0), region, [0xfc, 11, 0]])
+  let setup = flat([raw_get(r), numerator, i32c(5), [0x76], i32c(4), [0x6c], I32_ADD, f, [0x37, 2, 0], times(r, 1, flat([i64c(1), numerator, i32c(31), I32_AND, I64_EXTEND_U, I64_SHL])),
+    bit(s, flat([down, i32c(1), I32_ADD, edge, I32_ADD])), bit(m, up), bit(p, flat([up, edge, I32_ADD]))])
+  let scale = flat([LOOP, above, IF, times(s, 1, ten), places, i32c(1), I32_SUB, lset(3), br(1), END, END,
+    LOOP, reaches([(r, 10), (p, 10), (s, -1)]), I32_EQZ, IF, times(r, 3, ten), places, i32c(1), I32_ADD, lset(3), br(1), END, END])
+  let generate = flat([LOOP, times(r, 3, ten), places, i32c(1), I32_ADD, lset(3), digits, ten, I64_MUL, lset(2),
+    BLOCK, LOOP, total([(r, 1), (s, -1)], true), sum, I64_EQZ, I32_EQZ, br_if(1), digits, i64c(1), I64_ADD, lset(2), br(0), END, END,
+    total([(r, 1), (s, 1)], true), below, lset(6), above, ltee(5), down, I32_OR, I32_EQZ, br_if(0), END,
+    // Round up if only that stays in the interval, or if it is not further.
+    total([(r, 2), (s, -1)], false), up, down, I32_EQZ, sum, I64_EQZ, I32_OR, I32_AND, IF, digits, i64c(1), I64_ADD, lset(2), END,
+    LOOP, digits, ten, [0x82], I64_EQZ, IF, digits, ten, [0x80], lset(2), places, i32c(1), I32_SUB, lset(3), br(1), END, END])
+  let whole = flat([raw_get(0), [0x9d], raw_get(0), [0x61], raw_get(0), fp(9007199254740992.0), [0x63], I32_AND])
+  flat([whole, IF, raw_get(0), [0xb0], lset(2), ELSE, split, reserve, setup, scale, generate, raw_get(r), i32c(0), region, [0xfc, 11, 0], i32c(0), lset(6), END])
+}
+
 fn wasi_float(offset: Int) -> Array[Int] {
   let v = raw_get(0)
   // -1 denotes F32, -2 and -3 are tensor debug formats (F64, F32).
@@ -3504,11 +3627,6 @@ fn wasi_float(offset: Int) -> Array[Int] {
   let scale = raw_get(4)
   let digits = raw_get(2)
   let places = raw_get(3)
-  let limit = fp(10000000000000000.0)
-  // Work in a bounded range. Find the first rounded decimal that
-  // converts back to the input, then place the decimal point.
-  let normalize = flat([LOOP, v, limit, [0x66], IF, v, ten, [0xa3], lset(0), places, i32c(1), I32_SUB, lset(3), br(1), END, v, fp(0.0001), [0x63], IF, v, ten, [0xa2], lset(0), places, i32c(1), I32_ADD, lset(3), br(1), END, END])
-  let rounded = flat([fp(1.0), lset(4), BLOCK, LOOP, v, scale, [0xa2, 0x9e, 0xb0], ltee(2), [0xb9], scale, [0xa3], v, [0x61], br_if(1), digits, i64c(1000000000000000), I64_GE_U, br_if(1), scale, ten, [0xa2], lset(4), places, i32c(1), I32_ADD, lset(3), br(0), END, END])
   // For binary32 test the decimal on the original binary32 grid.
   // Start at one significant digit, including for large integers. There
   // are at most nine digits, well inside the precision of the F64 scratch.
@@ -3536,7 +3654,7 @@ fn wasi_float(offset: Int) -> Array[Int] {
   let emit = flat([LOOP, pos, places, I32_EQ, IF, literal_bytes(offset, "."), END, pos, i32c(1), I32_SUB, ltee(5), i32c(64), I32_ADD, LOAD8, call(8 + offset), pos, br_if(0), END, BLOCK, LOOP, places, i32c(0), [0x4e], br_if(1), literal_bytes(offset, "0"), places, i32c(1), I32_ADD, lset(3), br(0), END, END])
   let exponent = flat([raw_get(6), IF, literal_bytes(offset, "e"), raw_get(6), [0xac], call(9 + offset), RETURN, END])
   flat([special, v, zero, [0x61], IF, literal_bytes(offset, "0"), suffix, RETURN, END,
-    narrow, IF, short, ELSE, normalize, rounded, END, reversed, scientific,
+    narrow, IF, short, ELSE, shortest(offset), END, reversed, scientific,
     debug, places, i32c(0), [0x4c], I32_AND, lset(1), prefix, emit, exponent, mode, IF,
     v, [0x9d], v, [0x61], IF, literal_bytes(offset, ".0"), END, END, END])
 }

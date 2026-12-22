@@ -35,8 +35,10 @@ pub use run::{
     CoreMain, Executable, compile, compile_with_config, has_async_main, prepare_main,
     prepare_main_with_config,
 };
+pub(crate) use verify::subst;
 pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
-pub(crate) use verify::{subst, successors};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use verify::{split_dominators_with, successors};
 
 /// Pure lowering or eligibility failure, before execution has begun.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]

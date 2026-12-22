@@ -1,0 +1,8 @@
+31/01/2026 [INFO] login <ada.l@hidden> in 120ms
+01/02/2026 [WARN] 連絡先 *******-5678 / ******-2222, 80ms
+28/02/2026 [INFO] mail <bob@hidden> -> <eve@hidden> took 1500ms
+[ERROR] user@ @host a@b 7ms; id=2026-1-1 12msec
+requests=4 sum=1707 max=1500
+[("ERROR", 1), ("INFO", 2), ("WARN", 1)]
+["a", "b", "c", "", "d"]
+true

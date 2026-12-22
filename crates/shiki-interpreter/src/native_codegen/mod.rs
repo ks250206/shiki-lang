@@ -38,6 +38,8 @@ fn optimize_native(
     })
 }
 
+pub use emit::slots::{Exclusion, SlotStats};
+
 mod ad;
 mod columnar;
 mod emit;
@@ -115,7 +117,12 @@ pub struct Generated {
     pub elided_bounds_checks: usize,
     /// Issue #607: loop increments emitted without an overflow branch.
     pub elided_overflow_checks: usize,
+    /// Issue #611: scalar Slot stores not emitted because a dominating block
+    /// already wrote the same value.
+    pub elided_syncs: usize,
     pub(crate) slots: bool,
+    /// Issue #609: static Slot layout per emitted function.
+    pub slot_frames: Vec<SlotStats>,
 }
 
 fn reject(span: Span, feature: &'static str) -> Error {
@@ -132,17 +139,40 @@ fn narrow(span: Span) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct Policy {
     rc_elision: bool,
+    /// Issue #617: build an ADT in the storage of a dead unique one.
+    reuse: bool,
     /// Issue #607: omit checks certified on the final verified Core by
     /// [`ir::opt::bounds::proven_in_bounds`] and
     /// [`ir::opt::bounds::proven_increments`]. Off with `bce`.
     bce: bool,
+    /// Issue #609: share physical Slots between values that never hold one
+    /// at the same time. Off with `slot-compression`, which keeps the Core
+    /// `ValueId` as the Slot index.
+    slot_compression: bool,
+    /// Issue #610: pass `Option` values of scalars between frameless
+    /// functions. Off with `composite-calls`, which leaves scalars only.
+    composite_calls: bool,
 }
 
 impl Policy {
     fn of(config: &ir::opt::OptConfig) -> Self {
         Self {
             rc_elision: config.rc_elision,
+            reuse: config.reuse,
             bce: config.is_enabled(ir::opt::OptPass::BoundsCheckElim),
+            slot_compression: config.slot_compression,
+            composite_calls: config.composite_calls,
+        }
+    }
+
+    /// The compiler and a deterministic capture have a fixed policy. For any
+    /// other program the producer verified the Core with `SHIKI_OPT_DISABLE`,
+    /// so emission follows the same switches.
+    fn bridge(fixed: bool) -> Result<Self, Error> {
+        if fixed {
+            Ok(Self::of(&ir::opt::OptConfig::default()))
+        } else {
+            ambient()
         }
     }
 }
@@ -722,7 +752,7 @@ fn scoped_operation(op: &ir::Operation) -> bool {
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
-    rc_elision: bool,
+    policy: Policy,
     bootstrap: bool,
     user_host: bool,
 ) -> Result<abi::Plan, Error> {
@@ -910,8 +940,11 @@ fn check_with(
     let mut plan =
         abi::lower_profile(program, config.option_repr, bootstrap).map_err(Error::Unsupported)?;
     abi::verify_plan(&plan).map_err(Error::Plan)?;
-    if rc_elision {
+    if policy.rc_elision {
         abi::elide_rc(&mut plan);
+        if policy.reuse {
+            abi::plan_reuse(program, &mut plan);
+        }
     }
     abi::verify_repr_plan(program, &plan, config.option_repr).map_err(Error::Plan)?;
     Ok(plan)
@@ -945,11 +978,18 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
 
 struct Runtime {
     adapters: ad::Adapters,
-    scalar_calls: Vec<bool>,
+    /// The convention of each frameless function, for both sides (#610).
+    direct: Vec<Option<emit::slots::DirectCall>>,
+    /// One result area per activation. Off with `composite-calls`.
+    share_results: bool,
+    /// For the audit only: why the others need a Slot frame.
+    exclusions: Vec<Option<Exclusion>>,
     instrument: bool,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
     slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
+    /// Offset of the variant names of `Option` in `slot_pool`.
+    option_names: Option<i64>,
     function_table: Option<cranelift_module::DataId>,
     messages: BTreeMap<String, cranelift_module::DataId>,
     layout: emit::RuntimeLayout,
@@ -1030,7 +1070,7 @@ fn generate_internal<M: Module>(
     let plan = check_with(
         program,
         config,
-        policy.rc_elision,
+        policy,
         bootstrap,
         ["shiki_rt_perform", "shiki_rt_task"]
             .iter()
@@ -1054,9 +1094,12 @@ fn generate_internal<M: Module>(
     };
     let mut rt = Runtime {
         adapters,
-        scalar_calls: vec![],
+        direct: vec![],
+        exclusions: vec![],
+        share_results: policy.composite_calls,
         instrument: !bootstrap && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1"),
         slot_pool: None,
+        option_names: None,
         function_table: None,
         messages: BTreeMap::new(),
         layout: emit::RuntimeLayout::new(width),
@@ -1099,26 +1142,31 @@ fn generate_internal<M: Module>(
         })
     });
     if out.slots {
-        emit::slots::imports(m)?;
-        rt.scalar_calls = if rt.adapters.is_empty() {
-            emit::slots::scalar_calls(funcs)
+        emit::slots::imports(m, config.value_ops)?;
+        if rt.adapters.is_empty() {
+            for call in emit::slots::direct_calls(funcs, &plan.functions, policy.composite_calls) {
+                rt.exclusions.push(call.as_ref().err().cloned());
+                rt.direct.push(call.ok());
+            }
         } else {
-            vec![false; funcs.len()]
-        };
+            // An adapter calls its callback by the ordinary boundary.
+            let why = Exclusion::Root("differentiation", None);
+            rt.direct.resize(funcs.len(), None);
+            rt.exclusions.resize(funcs.len(), Some(why));
+        }
     }
 
     for (n, f) in funcs.iter().enumerate() {
         let s = &f.signature;
         let mut sig = m.make_signature();
-        if out.slots && rt.scalar_calls[n] && !s.params.is_empty() {
-            // Private direct calls pass (context, result pointer, scalars...).
+        if out.slots
+            && let Some(call) = rt.direct[n].as_ref().filter(|call| !call.uniform())
+        {
+            // Private direct calls pass (context, result pointer, lanes...).
             // Zero-argument entries keep the external JIT/object signature.
             sig.params.extend([AbiParam::new(ptr); 2]);
-            for param in &f.blocks[0].params {
-                sig.params
-                    .push(AbiParam::new(if param.ty == IrTy::F64 { F64 } else { I64 }));
-            }
-            // Only private direct scalar calls lack a Counts argument.
+            sig.params.extend(call.lanes().map(AbiParam::new));
+            // Only private direct calls lack a Counts argument.
             if rt.instrument {
                 sig.params.push(AbiParam::new(ptr));
             }
@@ -1178,8 +1226,9 @@ fn generate_internal<M: Module>(
                 program.program(),
                 &plan.functions[n],
                 loop_mode,
-                config.option_repr,
+                config,
                 proofs,
+                policy.slot_compression,
             )?;
         } else {
             emit::translate(m, b, &mut rt, &mut out, n, f)?;
@@ -1212,6 +1261,12 @@ fn generate_internal<M: Module>(
         data.define(bytes.into_boxed_slice());
         data.set_align(8);
         m.define_data(id, &data)?;
+    }
+    // Audit of the static frame layouts (#609) at compile time, on every
+    // route including the Stage 2 bridge. `full` adds a line per function.
+    if let Some(mode) = std::env::var_os("SHIKI_NATIVE_SLOTS") {
+        let declarations = funcs.iter().filter(|f| f.declaration.is_some()).count();
+        emit::slots::report(&out.slot_frames, declarations, mode == "full");
     }
     Ok(out)
 }
@@ -1259,6 +1314,7 @@ pub fn object_with_scalar_clif_loop(
         NativeOptConfig {
             option_repr,
             simd: false,
+            ..NativeOptConfig::default()
         },
         ambient()?,
         emit::slots::LoopMode::ScalarClif,
@@ -1351,13 +1407,17 @@ fn bridge_object_with_isa(
     capture: bool,
     isa: OwnedTargetIsa,
 ) -> Result<Vec<u8>, Error> {
-    // The verified Core bridge has a fixed policy independent of the producer.
-    let config = NativeOptConfig::default();
-    let mut policy = Policy::of(&ir::opt::OptConfig::default());
-    // The producer verified this Core with SHIKI_OPT_DISABLE unless it built
-    // the compiler or a deterministic capture. Keep `bce` switchable there.
-    if !(bootstrap || capture) {
-        policy.bce = ambient()?.bce;
+    // The representation is fixed: it does not depend on the producer.
+    let mut config = NativeOptConfig::default();
+    let fixed = bootstrap || capture;
+    let policy = Policy::bridge(fixed)?;
+    // The emission-only passes of Issue #611 stay switchable for
+    // differential tests.
+    if !fixed {
+        let ambient = NativeOptConfig::from_env()
+            .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+        config.slot_sync = ambient.slot_sync;
+        config.value_ops = ambient.value_ops;
     }
     // The dense dot product does not enable ADR 0285's opt-in checked
     // integer reduction. Compiler bootstrap retains its original policy.

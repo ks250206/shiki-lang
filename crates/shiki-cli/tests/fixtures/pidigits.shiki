@@ -1,0 +1,48 @@
+// Uses Gibbons' unbounded spigot algorithm (Möbius linear fractional transformation).
+
+import std.exact
+
+fn pidigits(limit: Int) -> Result[String, String] {
+  let mut q = exact.bigint_from_int(1)
+  let mut r = exact.bigint_from_int(0)
+  let mut t = exact.bigint_from_int(1)
+  let mut k = 1
+  let mut n = 3
+  let mut l = 3
+
+  let three = exact.bigint_from_int(3)
+  let four = exact.bigint_from_int(4)
+  let ten = exact.bigint_from_int(10)
+
+  let mut digits: Array[String] = []
+  while digits.len() < limit {
+    let q4 = q.mul(four)?
+    let lhs = q4.add(r)?.sub(t)?
+    let nt = exact.bigint_from_int(n).mul(t)?
+    if lhs.compare(nt)? < 0 {
+      digits = digits.push(n.to_string())
+      let nr = r.sub(nt)?.mul(ten)?
+      let q3 = q.mul(three)?
+      let num = q3.add(r)?.mul(ten)?
+      let next_n = num.div(t)?.to_int().unwrap() - 10 * n
+      q = q.mul(ten)?
+      r = nr
+      n = next_n
+    } else {
+      let bk = exact.bigint_from_int(k)
+      let bl = exact.bigint_from_int(l)
+      let nr = q.add(q)?.add(r)?.mul(bl)?
+      let q7k = q.mul(exact.bigint_from_int(7 * k))?
+      let nn = q7k.add(exact.bigint_from_int(2))?.add(r.mul(bl)?)?.div(t.mul(bl)?)?.to_int().unwrap()
+      q = q.mul(bk)?
+      t = t.mul(bl)?
+      l += 2
+      k += 1
+      n = nn
+      r = nr
+    }
+  }
+  Ok(digits.join(""))
+}
+
+fn main() effects { Console } { println(pidigits(30).unwrap()) }

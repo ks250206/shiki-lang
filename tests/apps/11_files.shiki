@@ -1,0 +1,95 @@
+// 設定ファイルの正規化ツール: コマンドラインの引数、ファイルの読み書き、行単位の検証、終了コード
+//
+// 期待値の根拠: tests/apps/oracle.py の app_11。fixtures/settings.conf を Python の辞書で処理する。
+// 手計算: 12 行のうち空行 2、コメント 2、書式の誤り 2 (「broken」と「=empty」) を除く 6 行が有効で、
+// port の再定義 1 件を除いて 5 キーが残る。timeout は 30s + 2m の 150 秒。
+struct Options { strict: Bool, input: String, output: String }
+struct Parsed { values: Map[String, String], errors: Array[String], replaced: Int }
+
+fn parse_args(args: Array[String]) -> Result[Options, String] {
+  let mut strict = false
+  let mut paths: Array[String] = []
+  for arg in args {
+    if arg == "--strict" {
+      strict = true
+    } else if arg.starts_with("--") {
+      return Err("unknown option: " + arg)
+    } else {
+      paths = paths.push(arg)
+    }
+  }
+  if paths.len() != 2 {
+    return Err("usage: files [--strict] INPUT OUTPUT")
+  }
+  Ok(Options { strict, input: paths[0], output: paths[1] })
+}
+
+fn parse(text: String) -> Parsed {
+  let mut values: Map[String, String] = Map.new()
+  let mut errors: Array[String] = []
+  let mut replaced = 0
+  for (i, raw) in text.lines().iter().enumerate() {
+    let line = raw.trim()
+    if line == "" || line.starts_with("#") { continue }
+    match line.split_once("=") {
+      Some((key, value)) if key.trim() != "" => {
+        if values.contains_key(key.trim()) { replaced += 1 }
+        values = values.insert(key.trim(), value.trim())
+      },
+      _ => { errors = errors.push(f"line {i + 1}: {line}") },
+    }
+  }
+  Parsed { values, errors, replaced }
+}
+
+fn seconds(text: String) -> Option[Int] {
+  let mut total = 0
+  for part in text.split("+") {
+    let item = part.trim()
+    if let Some(n) = item.strip_suffix("s") {
+      total += n.to_int()?
+    } else if let Some(n) = item.strip_suffix("m") {
+      total += n.to_int()? * 60
+    } else {
+      return None
+    }
+  }
+  Some(total)
+}
+
+fn render(values: Map[String, String]) -> String {
+  let mut keys = values.keys().collect().sorted()
+  let mut out: Array[String] = []
+  for key in keys { out = out.push(key + "=" + values.get(key).unwrap_or("")) }
+  out.join("\n") + "\n"
+}
+
+async fn process(options: Options) -> Result[Int, String] effects { Async, Console, FileSystem } {
+  let parsed = parse(await Fs.read_text(options.input)?)
+  for error in parsed.errors { println("skip " + error) }
+  println(f"keys={parsed.values.len()} replaced={parsed.replaced}")
+  println(("timeout", parsed.values.get("timeout").and_then(seconds)))
+  await Fs.write_text(options.output, render(parsed.values))?
+  let written = await Fs.read_text(options.output)?
+  print(written)
+  println(f"bytes={written.byte_len()} chars={written.len()}")
+  println(await Fs.write_text(options.output, "again"))
+  println(await Fs.read_text("missing.conf"))
+  Ok(if options.strict { parsed.errors.len() } else { 0 })
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  match parse_args(await Cli.args()?) {
+    Err(message) => {
+      await Cli.stderr(message)?
+      await Cli.exit(2)
+    },
+    Ok(options) => {
+      let problems = await process(options)?
+      if problems > 0 {
+        return Err(f"{problems} invalid lines")
+      }
+    },
+  }
+  Ok(())
+}

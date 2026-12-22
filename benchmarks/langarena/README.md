@@ -57,6 +57,10 @@ Shiki many benchmarks take tens of seconds on it (see [Status](#status)).
 
 ## Status
 
+The current results are in [Phase 12](../native/phase-12.md): since then native
+builds use Stage 2 Native Core instead of the full runtime. The numbers and
+findings below describe the implementation of 2026-12-17.
+
 All 50 benchmarks match the `test.js` checksums in the interpreter and in the
 native build (2026-12-17: about 2.3 s and 0.5 s of measured time, against 5 s
 and 13 s before the fixes listed under [Findings](#findings)).

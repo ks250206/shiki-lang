@@ -1,0 +1,852 @@
+{
+  "schemaVersion": 2,
+  "seed": 663,
+  "count": 100,
+  "summary": {
+    "match": 95,
+    "position": 5
+  },
+  "compared": 100,
+  "minCompared": 0.9,
+  "problems": [],
+  "host": {
+    "gitSha": "e57a900321e912619e546efd6176eae1f201e0a6",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "cpu": "arm",
+    "cores": 14,
+    "profile": "release",
+    "flags": {
+      "SHIKI_OPT_DISABLE": null,
+      "SHIKI_NATIVE_OPT_ENABLE": null,
+      "SHIKI_NATIVE_OPT_DISABLE": null,
+      "SHIKI_CRANELIFT_OPT_LEVEL": null,
+      "CC": null,
+      "CFLAGS": null,
+      "RUSTFLAGS": null,
+      "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": null
+    },
+    "rssSource": "wait4",
+    "cliSha256": "beeba13098ecec3076d35da3d3fd8c374080e89a05d60720a82ab415ce53f65f",
+    "stage2Sha256": "802116523f9ba4c31711cba0740d20a304dd4541ce4ef19fb8577ef3926238f9"
+  },
+  "diagnostics": {
+    "SHK-R007": 20,
+    "SHK-R001": 26,
+    "SHK-R002": 8,
+    "none": 33,
+    "SHK-R003": 13
+  },
+  "rejections": {},
+  "programs": [
+    {
+      "index": 0,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 1,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 2,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 3,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 4,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 5,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 6,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 7,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 8,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 9,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 10,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 11,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 12,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 13,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 14,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 15,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 16,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 17,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 18,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 19,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "position",
+      "difference": "position",
+      "diagnostic": "SHK-R007",
+      "source": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  let v1: Item = Num((if (match Nothing { Num(x2) if x2 > -2 => (true && true), Num(_) => (if false { false } else { false }), Word(w3) => true, Nothing => (true || true) }) { (match none() { Some(x4) => \"式😀é\", None => \"abc\" }).len() } else { (if (if false { true } else { false }) { (match none() { Some(x5) => 15, None => id(2) }) } else { id(0) }) }))\n  println(no_map().insert(\" x \", 3).insert(\"ß\", ((-1) + id(1000003))).insert(\"42\"[1..<1].to_lower(), (if [2, 3, 8, -1, 5].contains(id(9)) { (match none() { Some(x6) => id(2147483648), None => id(-9223372036854775807) }) } else { (4611686018427387904 | (-9223372036854775808)) })).insert(f\"<{98}|{71}>\", (match none() { Some(x7) => [-6], None => [7, 0] }).concat((if true { [-8, 3, -9, -6] } else { [-4, -2] })).iter().fold(([1].iter().fold(id(-10), fn(a: Int, b: Int) { a + b }) / [0, -6, -9, 3, -8].iter().fold(id(7), fn(a: Int, b: Int) { a - b })), fn(a: Int, b: Int) { a + b })))\n  println((if (if \"a,b,,c\".contains(\"a,b,,c\") { \"ÀÉ\".starts_with(\"式😀é\") } else { \"abc\".starts_with(\"é\") }) { (match (if true { none() } else { none() }) { Some(x8) => \"-7\".split(\",\").join(\"日本語\"), None => (match none() { Some(x9) => \"é\", None => \"日本語\" }) }) } else { \"\" }).repeat(3))\n  println((if ((if false { \"Hello, world\" } else { \"ÀÉ\" }) == (match Nothing { Num(x10) if x10 > 4 => \"日本語\", Num(_) => \"é\", Word(w11) => \"é\", Nothing => \"ÀÉ\" })) { (match \"42\".to_int() { Some(x12) => \" x \".trim(), None => (if true { \" x \" } else { \"é\" }) }) } else { \"a,b,,c\".to_lower().repeat(1) }).split(\"l\").join(\"ß\"))\n  println(no_map().insert(\"\", 2).insert(\"a,b,,c\", (4611686018427387904 - (-15))).insert(f\"<{61}|{65}>\", (-no_map().get(\"式😀é\").unwrap_or((-1)))).insert((match (match \"ÀÉ\".to_int() { Some(x14) => [-6].get(x14), None => none().map(fn(x15: Int) -> Int { id(10) }) }) { Some(x13) => \" x \"[1..<1][1..<2], None => f\"<{55}|{41}>\" }), [(id(18) % (-5)), (id(-6) % (-3))][-1]))\n  println((match Nothing { Num(x16) if x16 > 2 => (if ((\"式😀é\" + \"-7\") < \"a,b,,c\".trim()) { no_set().remove(id(2147483648)).insert(1.checked_add(63).unwrap_or(id(9223372036854775807))) } else { no_set() }), Num(_) => (if none().is_some() { (if false { no_set() } else { no_set() }) } else { no_set().remove((-17)) }).insert(255), Word(w17) => (if (if (if false { true } else { true }) { (if true { false } else { true }) } else { (if false { true } else { true }) }) { (if (match none() { Some(x18) => false, None => true }) { no_set().remove(1000003) } else { no_set() }) } else { (if (w17 > w17) { no_set().remove(id(1000003)) } else { no_set() }) }), Nothing => no_set().insert((-3)).remove(id(-13)).insert([7, 7][-1]) }))\n  println([((id(-19) * (-1)) / 1.checked_mul(id(-19)).unwrap_or(id(-5))), (if (\"a\" >= \"ß\") { no_map().get(\"abc\").unwrap_or(id(9223372036854775807)) } else { no_map().len() })].len())\n  println((((-(-2147483648)) >= ((id(7) - 1) % (match none() { Some(x19) => id(-9223372036854775808), None => id(-13) }))) || true))\n}\n",
+      "shrunk": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println(no_map().insert(f\"<{0}|{0}>\", no_ints()[0]))\n}\n",
+      "shrinkRuns": 89,
+      "nodes": [
+        278,
+        8
+      ],
+      "interpreterResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R007",
+        "position": "8:97",
+        "detail": "case.shiki:8:97: error[SHK-R007]: index 0 out of bounds for length 0\n"
+      },
+      "nativeResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R007",
+        "position": "8:51",
+        "detail": "case.shiki:8:51: error[SHK-R007]: index 0 out of bounds for length 0\n"
+      }
+    },
+    {
+      "index": 20,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 21,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 22,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 23,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 24,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 25,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 26,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 27,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 28,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 29,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 30,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 31,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 32,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "position",
+      "difference": "position",
+      "diagnostic": "SHK-R001",
+      "source": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  let v1: Set[Int] = no_set().insert((-2)).insert(((-2) / id(2147483648))).insert((if false { [-9, -8] } else { [6, -9] }).iter().fold(\"-7\".byte_len(), fn(a: Int, b: Int) { a * b })).insert((((-2147483648).checked_sub(2).unwrap_or((-2147483648)) / 3) - ([-2].iter().fold(4611686018427387904, fn(a: Int, b: Int) { a - b }) - (match Nothing { Num(x2) if x2 > 2 => 7, Num(_) => 5, Word(w3) => id(2), Nothing => 10 }))))\n  println((if true { no_map().insert(\"ÀÉ\", id(-9223372036854775807)).insert((\"-7\" + \"式😀é\"), id(2)).insert(f\"<{1}|{93}>\".trim(), (\"a\".len() - id(7).wrapping_add(id(63)))) } else { no_map().insert(\"日本語\", (-17)).insert(f\"<{88}|{94}>\", id(-13).wrapping_sub(id(9))).remove(\" x \"[1..<1].trim()) }))\n  println((match Nothing { Num(x4) if x4 > -1 => f\"<{x4}|{x4}>\", Num(_) => \"a,b,,c\".to_lower(), Word(w5) => (\"\" + \" x \"), Nothing => (if false { \"日本語\" } else { \"ÀÉ\" }) }).repeat(1)[0..<1])\n  println((match (match (if true { none() } else { none() }) { Some(x7) => [8].get(id(19)), None => \"日本語\".to_int() }) { Some(x6) => no_set().insert(x6).insert((match none() { Some(x8) => id(-2147483648), None => x6 })), None => v1.insert(id(-2147483648)).insert((if true { id(255) } else { 63 })) }).contains((match [2, -4, 1].get(id(4611686018427387904)) { Some(x9) => [-8, 9, -4, 5].skip(3), None => [9, -2, -1, -6].iter().map(fn(x10: Int) -> Int { x10 }).collect() }).iter().fold(no_map().remove(\"Hello, world\").get(f\"<{77}|{49}>\").unwrap_or((match Nothing { Num(x11) if x11 > -1 => id(-6), Num(_) => (-19), Word(w12) => id(255), Nothing => 9223372036854775807 })), fn(a: Int, b: Int) { a + b })))\n  println((match none() { Some(x13) => (\"ÀÉ\".reverse()[0..<1] + (match (if true { Nothing } else { Nothing }) { Num(x14) if x14 > -2 => \"Hello, world\".split(\"l\").join(\"é\"), Num(_) => f\"<{x13}|{x13}>\", Word(w15) => 7.to_string(), Nothing => \"abc\".replace(\"l\", \" x \") })), None => (match (if no_set().contains(id(1)) { Num(4611686018427387904) } else { Num(0) }) { Num(x16) if x16 > -5 => (match none() { Some(x18) => \"Hello, world\", None => \"é\" }).split(\"l\").join(f\"<{x16}|{x16}>\"), Num(_) => (true && true).to_string(), Word(w17) => \"a,b,,c\", Nothing => (match Nothing { Num(x19) if x19 > -1 => \"é\", Num(_) => \"\", Word(w20) => w20, Nothing => \"-7\" }).to_lower() }) }))\n  let v21: Map[String, Int] = (match (match none() { Some(x23) => [7, -8, -3, 2, -9], None => [-5, 5] }).first().map(fn(x24: Int) -> Int { x24 }) { Some(x22) => (if (if (true && true) { (x22 > 3) } else { true }) { no_map().remove(\"\").insert(\"ÀÉ\", (id(13) / x22)) } else { no_map().remove(\"42\").remove(f\"<{x22}|{x22}>\") }), None => no_map() })\n  println((if (match no_map().remove(\"a\").get(f\"<{10}|{84}>\") { Some(x25) => (if (id(-9223372036854775807) <= id(255)) { (id(-1) == x25) } else { true }), None => (match Num(id(2147483648)) { Num(x26) if x26 > 5 => (true && true), Num(_) => [8, -6, 3].contains(id(10)), Word(w27) => none().is_some(), Nothing => \"日本語\".contains(\"é\") }) }) { (if false { (if (match Nothing { Num(x28) if x28 > -4 => false, Num(_) => true, Word(w29) => false, Nothing => true }) { (\"式😀é\" >= \"-7\") } else { (if false { true } else { true }) }) } else { (if [-9, -4, 7, 5, -9].contains(id(-20)) { false } else { false }) }) } else { ((((-1) >= id(63)) || (match Nothing { Num(x30) if x30 > 0 => true, Num(_) => true, Word(w31) => false, Nothing => false })) && ([1, -2, 4, -7].contains(16) && (id(255) == 3))) }))\n  println(10)\n}\n",
+      "shrunk": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println([2, -4, 1].iter().fold(no_map().get(f\"<{0}|{0}>\").unwrap_or(9223372036854775806), fn(a: Int, b: Int) { a + b }))\n}\n",
+      "shrinkRuns": 142,
+      "nodes": [
+        296,
+        8
+      ],
+      "interpreterResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R001",
+        "position": "8:160",
+        "detail": "case.shiki:8:160: error[SHK-R001]: integer overflow\n"
+      },
+      "nativeResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R001",
+        "position": "8:114",
+        "detail": "case.shiki:8:114: error[SHK-R001]: integer overflow\n"
+      }
+    },
+    {
+      "index": 33,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 34,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 35,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 36,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 37,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 38,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 39,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "position",
+      "difference": "position",
+      "diagnostic": "SHK-R003",
+      "source": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println(((if false { \"-7\" } else { \"ß\" }).split(\",\").join(f\"<{86}|{49}>\") + (match Num(id(1)) { Num(x1) if x1 > -5 => \"42\"[2..<3], Num(_) => (\"é\" + \" x \"), Word(w2) => \"-7\".trim(), Nothing => (\"\" + \"Hello, world\") })).ends_with(\"é\"[2..<4].split(\"語\").join(3.to_string()).split(\"l\").join(\"ÀÉ\")))\n  println(((-3) == (match Word((\"abc\" + \"\")) { Num(x3) if x3 > -1 => (-4611686018427387904.checked_add(255).unwrap_or(255)), Num(_) => ((-19).checked_add(2).unwrap_or(8) - (match none() { Some(x5) => id(8), None => id(6) })), Word(w4) => ((-10) % no_map().get(\"abc\").unwrap_or(id(2))), Nothing => (match none() { Some(x6) => x6, None => id(3) }) })))\n  let v7: Bool = (if ((match (if false { Nothing } else { Nothing }) { Num(x8) if x8 > 4 => 3, Num(_) => no_map().get(\"日本語\").unwrap_or(id(2147483648)), Word(w9) => id(2), Nothing => \"日本語\".len() }) <= (match Nothing { Num(x10) if x10 > 3 => no_map(), Num(_) => no_map(), Word(w11) => no_map(), Nothing => no_map() }).get((\"-7\" + \"a\")).unwrap_or((match Nothing { Num(x12) if x12 > -4 => x12, Num(_) => 1, Word(w13) => id(-13), Nothing => 16 }))) { (match no_map().get(\" x \").map(fn(x15: Int) -> Int { (match Nothing { Num(x16) if x16 > 4 => x16, Num(_) => 1000003, Word(w17) => (-2), Nothing => id(16) }) }) { Some(x14) => (match (match none() { Some(x20) => Nothing, None => Nothing }) { Num(x18) if x18 > 1 => (match none() { Some(x21) => false, None => false }), Num(_) => [-2, -6].contains(id(16)), Word(w19) => no_set().contains(x14), Nothing => (false || false) }), None => (if \" x \".starts_with(\" x \") { (1000003 != id(-2147483648)) } else { (true || false) }) }) } else { (match [-2, 3, -1, 4].concat([0]).get(4611686018427387904) { Some(x22) => (if (\"\" > \"日本語\") { (false && true) } else { (true || true) }), None => false }) })\n  println((if false { no_map() } else { no_map() }).insert(\"Hello, world\", id(-1)).insert((\"-7\" + \"a\").split(\"語\").join((\"日本語\" + \" x \")), no_map().insert(\"é\", id(7)).get((\"-7\" + \"Hello, world\")).unwrap_or([-3, 8].iter().fold(63, fn(a: Int, b: Int) { a * b }))).insert(v7.to_string().split(\"語\").join((id(7).to_string() + (match Nothing { Num(x23) if x23 > 0 => \"ß\", Num(_) => \"\", Word(w24) => \"a\", Nothing => \"-7\" }))), (no_map().insert(\"日本語\", 3).get(f\"<{26}|{17}>\").unwrap_or((id(9223372036854775807) - (-11))) - ((if true { id(11) } else { id(4611686018427387904) }) * (-5).wrapping_sub(id(10))))))\n  println(((if v7 { [-3, 0, -7] } else { [-9] }).iter().map(fn(x25: Int) -> Int { [-5, -5, -5, -1].iter().fold(id(-19), fn(a: Int, b: Int) { a * b }) }).collect().iter().fold([-5, -6, 6, 6].iter().map(fn(x26: Int) -> Int { 3 }).collect()[1], fn(a: Int, b: Int) { a - b }) / (if ((-19) > (-16)) { (if v7 { [8, -3] } else { [4, -5, -1, 7] }) } else { (match Nothing { Num(x27) if x27 > 0 => [-3, 0], Num(_) => [1], Word(w28) => [1, 7, 3], Nothing => [-7, 7, 0, 4, -9] }) }).len()))\n  println((match \"abc\".to_int().map(fn(x30: Int) -> Int { id(9223372036854775807).wrapping_sub((-9223372036854775807)) }) { Some(x29) => (if v7 { no_set() } else { no_set() }).len(), None => no_map().insert(\"a\", id(9223372036854775807)).len() }).checked_add((match [1, 8, 8].get(id(2147483648)) { Some(x31) => (match none() { Some(x32) => id(-9223372036854775807), None => id(4611686018427387904) }), None => (-id(-13)) }).wrapping_sub((((-1) + id(-12)) + no_map().get(\"é\").unwrap_or((-1))))).unwrap_or(((match no_map().get(\"é\") { Some(x33) => (if v7 { (-9223372036854775808) } else { (-15) }), None => (match none() { Some(x34) => (-1), None => (-9223372036854775807) }) }) | [-6, -4, 6, -1, 6].concat([-6, -5])[3])))\n  let v35: Array[Int] = (if (((id(3) / (-1)) & id(2147483648)) < \"42\".len()) { (match \"ß\".to_int() { Some(x36) => Array.from_fn(2, fn(x37: Int) -> Int { id(-13) }), None => [-1, 1, -4].iter().map(fn(x38: Int) -> Int { (-1) }).collect() }).iter().map(fn(x39: Int) -> Int { no_map().len() }).collect() } else { (if v7 { [-3, 6, -9].concat([6, 8]) } else { [-3, -7, 9, -6, -6].sorted() }).skip(2) })\n  println((if (match Word(\"-7\") { Num(x40) if x40 > -3 => v7, Num(_) => (if v7 { false } else { false }), Word(w41) => (id(2) >= id(-13)), Nothing => (id(7) < id(255)) }) { (match Word(\"式😀é\") { Num(x42) if x42 > 2 => x42, Num(_) => (match Nothing { Num(x44) if x44 > 3 => (-17), Num(_) => 2, Word(w45) => 63, Nothing => id(-2) }), Word(w43) => (id(16) % id(10)), Nothing => (-id(-1)) }) } else { (if ((-13) > 5) { no_map().len() } else { [6].iter().fold(id(4), fn(a: Int, b: Int) { a - b }) }) }).checked_sub((no_map().insert(\"a\", id(14)).get((if false { \"日本語\" } else { \"abc\" })).unwrap_or((match Nothing { Num(x46) if x46 > 3 => 5, Num(_) => id(13), Word(w47) => id(-1), Nothing => id(-4) })) * (match v35.last() { Some(x48) => 10, None => (if true { (-7) } else { (-1) }) }))).unwrap_or(id(14)))\n}\n",
+      "shrunk": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println((f\"<{0}|{0}>\" + \"\"[2..<3]))\n}\n",
+      "shrinkRuns": 67,
+      "nodes": [
+        391,
+        6
+      ],
+      "interpreterResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R003",
+        "position": "8:73",
+        "detail": "case.shiki:8:73: error[SHK-R003]: slice range out of bounds\n"
+      },
+      "nativeResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R003",
+        "position": "8:27",
+        "detail": "case.shiki:8:27: error[SHK-R003]: slice range out of bounds\n"
+      }
+    },
+    {
+      "index": 40,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 41,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 42,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 43,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 44,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 45,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 46,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 47,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 48,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 49,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 50,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 51,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 52,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 53,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 54,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "position",
+      "difference": "position",
+      "diagnostic": "SHK-R001",
+      "source": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println((match none() { Some(x1) => Some((match (match none() { Some(x3) => none(), None => none() }) { Some(x2) => x1, None => no_map().get(\"a\").unwrap_or((-2147483648)) })), None => \"ß\".to_int() }))\n  println(((!(if (!false) { true } else { [-4].contains(14) })) || (!(!(!true)))))\n  let v4: Item = Num((match Nothing { Num(x5) if x5 > 5 => no_set(), Num(_) => no_set(), Word(w6) => no_set(), Nothing => no_set() }).len().wrapping_sub([id(12), 0].iter().fold((1 | id(3)), fn(a: Int, b: Int) { a * b })))\n  let v7: Array[Int] = [(match Nothing { Num(x8) if x8 > 0 => no_map(), Num(_) => no_map(), Word(w9) => no_map(), Nothing => no_map() }).remove((\"ÀÉ\" + \"日本語\")).get(f\"<{77}|{27}>\").unwrap_or((no_map().len() % ((-9223372036854775808) * id(-1)))), (((id(10) / id(0)) + id(7)) * (match v4 { Num(x10) if x10 > 5 => (match Nothing { Num(x12) if x12 > 0 => 4611686018427387904, Num(_) => id(1), Word(w13) => x10, Nothing => x10 }), Num(_) => no_map().get(\"ÀÉ\").unwrap_or(id(3)), Word(w11) => id(1), Nothing => (if true { id(2147483648) } else { id(9) }) }))]\n  let v14: Bool = ((if ([-8, 6, 2][-1] > id(10)) { (id(10).wrapping_mul(id(-9223372036854775808)) | (id(2) % id(4))) } else { no_map().get(\"a,b,,c\").unwrap_or(id(1)).checked_mul((10 % id(63))).unwrap_or([3][-1]) }) == (match none().map(fn(x16: Int) -> Int { x16 }) { Some(x15) => \"ÀÉ\".split(\"l\").join(\"a,b,,c\"), None => (\"é\" + \"ß\") }).byte_len())\n  println((if (if v14 { true } else { (true && false) }) { no_set().insert(9223372036854775807).insert((id(2147483648) % (-14))) } else { no_set().insert(id(-14)).insert((if false { id(-20) } else { 13 })) }).insert(((0 ^ 0) % (if true { id(2147483648) } else { (-11) })).checked_add((no_map().get(\"a,b,,c\").unwrap_or(2) + (-2147483648))).unwrap_or(\"é\".len())))\n  println(Array.from_fn(1, fn(x17: Int) -> Int { x17 }))\n  let v18: Int = (match Num(id(0).checked_mul(2147483648).unwrap_or((-20)).wrapping_sub([-7, -6, -4, 9].iter().fold(id(19), fn(a: Int, b: Int) { a - b }))) { Num(x19) if x19 > -5 => (match (if false { none() } else { none() }) { Some(x21) => no_map().remove(\"-7\"), None => (if false { no_map() } else { no_map() }) }).len(), Num(_) => id(0), Word(w20) => [-2, -5, -5, 8, -5].concat([6, -7, -5, -9, -4].iter().map(fn(x22: Int) -> Int { id(-4) }).collect()).iter().fold((-(-17).wrapping_mul(id(4611686018427387904))), fn(a: Int, b: Int) { a * b }), Nothing => (v7.iter().fold((match v4 { Num(x23) if x23 > -1 => id(1), Num(_) => (-13), Word(w24) => id(-9), Nothing => id(-2147483648) }), fn(a: Int, b: Int) { a + b }) + (match v7.first() { Some(x25) => x25, None => id(9223372036854775807).wrapping_add(11) })) })\n}\n",
+      "shrunk": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println(no_map().get(f\"<{0}|{0}>\").unwrap_or(((-9223372036854775808) * (-1))))\n}\n",
+      "shrinkRuns": 102,
+      "nodes": [
+        217,
+        8
+      ],
+      "interpreterResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R001",
+        "position": "8:94",
+        "detail": "case.shiki:8:94: error[SHK-R001]: integer overflow\n"
+      },
+      "nativeResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R001",
+        "position": "8:48",
+        "detail": "case.shiki:8:48: error[SHK-R001]: integer overflow\n"
+      }
+    },
+    {
+      "index": 55,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 56,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 57,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 58,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 59,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 60,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 61,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 62,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 63,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 64,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 65,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 66,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 67,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 68,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 69,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 70,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 71,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 72,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 73,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 74,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 75,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 76,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 77,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 78,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 79,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 80,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "position",
+      "difference": "position",
+      "diagnostic": "SHK-R007",
+      "source": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println((match (match Some((if false { id(-9223372036854775808) } else { (-8) })) { Some(x2) => (match Some(id(7)) { Some(x3) => (if false { none() } else { none() }), None => (if false { none() } else { none() }) }), None => no_map().insert(\"a,b,,c\", 12).get((\"日本語\" + \"-7\")) }) { Some(x1) => ((match none() { Some(x4) => \"é\", None => \"42\" }).repeat(0) != (\"Hello, world\"[1..<1] + (if true { \"a\" } else { \"日本語\" }))), None => (((-(-6)) % [2].len()) != (match Num(id(10)) { Num(x5) if x5 > 1 => 14, Num(_) => ((-2147483648) / id(-13)), Word(w6) => id(-12).checked_add(id(1000003)).unwrap_or(63), Nothing => [4, 5, -1].len() })) }))\n  println(Array.from_fn(4, fn(x7: Int) -> Int { 4611686018427387904 }).concat([(-9223372036854775808), id(-9223372036854775807)]).concat([id(14), 10].reverse()).last())\n  let v8: Set[Int] = no_set()\n  let v9: Array[Int] = Array.from_fn(2, fn(x10: Int) -> Int { no_map().get(\"\").unwrap_or(id(9)) })\n  println((match Some(v9.push(id(2147483648)).iter().fold([9, 1].iter().fold(id(3), fn(a: Int, b: Int) { a * b }), fn(a: Int, b: Int) { a + b })) { Some(x11) => no_map().remove(\"式😀é\").insert((match Nothing { Num(x12) if x12 > -1 => \"-7\", Num(_) => \"42\", Word(w13) => \"式😀é\", Nothing => \"式😀é\" }), 1).remove((\"ß\".split(\"語\").join(\"Hello, world\") + (if false { \"abc\" } else { \"日本語\" }))), None => no_map() }))\n  println((match Num(13.checked_sub(17).unwrap_or(id(-2147483648))) { Num(x14) if x14 > -4 => no_map().remove(\"a,b,,c\"), Num(_) => no_map().remove(\"式😀é\").insert(\"-7\".split(\"l\").join(\"é\"), (match none() { Some(x16) => x16, None => 1 })), Word(w15) => no_map().insert(w15, (-9223372036854775807)).insert(w15, (if false { 12 } else { 63 })), Nothing => no_map().insert(\"日本語\", id(-13)).remove(\"-7\") }).insert((((\"é\" + \"abc\") + (\"ß\" + \"-7\")) + \"é\"), (match Word(f\"<{31}|{86}>\") { Num(x17) if x17 > -2 => x17, Num(_) => ((id(4611686018427387904) % 1) % (-9223372036854775807)), Word(w18) => v9[3], Nothing => (-id(-3)) })))\n  let v19: Int = ([-1, 8, -8, 2, 8].iter().fold((-(if true { id(4611686018427387904) } else { id(9223372036854775807) })), fn(a: Int, b: Int) { a + b }) + ((match none() { Some(x20) => (-2147483648), None => 2 }).wrapping_add([-8].iter().fold(id(1000003), fn(a: Int, b: Int) { a - b })) / ((if false { (-10) } else { 4611686018427387904 }) + 1.wrapping_sub(2))))\n  println((if \"\".contains(\"ÀÉ\".repeat(1)) { no_map().insert(\"ß\", id(-9223372036854775808)).insert((match Nothing { Num(x21) if x21 > 5 => \"ß\", Num(_) => \"a,b,,c\", Word(w22) => w22, Nothing => \"ÀÉ\" }), id(2)) } else { (if false { no_map() } else { no_map() }).insert((if false { \"Hello, world\" } else { \"式😀é\" }), v19) }).insert(((if (match Nothing { Num(x23) if x23 > 3 => true, Num(_) => false, Word(w24) => true, Nothing => false }) { \"abc\".replace(\"a\", \"a,b,,c\") } else { id(-3).to_string() }) + \"ÀÉ\"), v19))\n}\n",
+      "shrunk": "enum Item { Num(Int), Word(String), Nothing }\nfn id(x: Int) -> Int { x }\nfn none() -> Option[Int] { None }\nfn no_ints() -> Array[Int] { [] }\nfn no_map() -> Map[String, Int] { Map.new() }\nfn no_set() -> Set[Int] { Set.new() }\nfn main() effects { Console } {\n  println((match Word(f\"<{0}|{0}>\") { Num(x17) if x17 > -2 => 0, Num(_) => 0, Word(w18) => no_ints()[0], Nothing => 0 }))\n}\n",
+      "shrinkRuns": 106,
+      "nodes": [
+        239,
+        11
+      ],
+      "interpreterResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R007",
+        "position": "8:148",
+        "detail": "case.shiki:8:148: error[SHK-R007]: index 0 out of bounds for length 0\n"
+      },
+      "nativeResult": {
+        "kind": "ran",
+        "code": 1,
+        "diagnostic": "SHK-R007",
+        "position": "8:102",
+        "detail": "case.shiki:8:102: error[SHK-R007]: index 0 out of bounds for length 0\n"
+      }
+    },
+    {
+      "index": 81,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 82,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 83,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 84,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 85,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 86,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R007"
+    },
+    {
+      "index": 87,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 88,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 89,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 90,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 91,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 92,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 93,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 94,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R003"
+    },
+    {
+      "index": 95,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R002"
+    },
+    {
+      "index": 96,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 97,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    },
+    {
+      "index": 98,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": "SHK-R001"
+    },
+    {
+      "index": 99,
+      "interpreter": "ran",
+      "native": "ran",
+      "status": "match",
+      "diagnostic": null
+    }
+  ]
+}

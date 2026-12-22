@@ -1,0 +1,17 @@
+// Issue #610: an owned option of which the callee only asks for the variant.
+fn seen(o: Option[String]) -> Bool {
+  match o { Some(_) => true, None => false }
+}
+
+fn name(n: Int, base: String) -> Option[String] {
+  if n % 3 == 0 { None } else { Some(base + "!") }
+}
+
+fn main() effects { Console } {
+  let names = [name(1, "n1"), name(2, "n2"), name(3, "n3"), name(4, "n4")]
+  let mut total = 0
+  for i in 0..<4000000 {
+    if seen(names[i % 4]) { total = total + 1 }
+  }
+  println(total)
+}

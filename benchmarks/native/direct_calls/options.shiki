@@ -1,0 +1,28 @@
+// Issue #610: recursion over Option values of scalars. No owner is involved.
+fn root(n: Int, lo: Int, hi: Int) -> Option[Int] {
+  if lo > hi {
+    return None
+  }
+  let mid = (lo + hi) / 2
+  if mid * mid == n { Some(mid) } else if mid * mid < n { root(n, mid + 1, hi) } else { root(n, lo, mid - 1) }
+}
+
+fn chain(n: Int, seen: Option[Int]) -> Option[Int] {
+  if n == 0 {
+    return seen
+  }
+  let rest = chain(n - 1, match seen { Some(x) => if x % 3 == 0 { None } else { Some(x + n) }, None => Some(n) })
+  match rest { Some(x) => Some((x * 31 + n) % 1000003), None => Some(n) }
+}
+
+fn score(o: Option[Int]) -> Int {
+  match o { Some(x) => x, None => 1 }
+}
+
+fn main() effects { Console } {
+  let mut total = 0
+  for n in 0..<60000 { total = total + score(root(n, 0, 300)) }
+  println(total)
+  for n in 0..<2000 { total = (total + score(chain(200, Some(n)))) % 1000003 }
+  println(total)
+}

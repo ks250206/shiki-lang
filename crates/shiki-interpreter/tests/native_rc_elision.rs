@@ -120,23 +120,37 @@ fn plan_of(src: &str) -> abi::Plan {
 }
 
 fn jit_counts(src: &str) -> jit::Counts {
+    jit_run(src).1
+}
+
+/// Counts of a program that must not trap.
+fn ok_counts(src: &str) -> jit::Counts {
+    let (result, counts) = jit_run(src);
+    result.unwrap();
+    counts
+}
+
+fn jit_run(src: &str) -> (Result<(), String>, jit::Counts) {
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
     let jit = jit::compile_verified(&ir::verify(&core).unwrap()).unwrap();
     let mut counts = jit::Counts::default();
-    let _ = jit.call_counted(jit.function("main").unwrap(), None, &mut counts);
+    let result = jit
+        .call_counted(jit.function("main").unwrap(), None, &mut counts)
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"));
     assert_eq!(counts.alloc_count, counts.free_count);
     assert_eq!(
         counts.alloc_count + counts.retain_count,
         counts.release_count
     );
-    counts
+    (result, counts)
 }
 
 #[test]
 fn last_projection_unpins_arrays_before_updates() {
-    let counts = jit_counts(
+    let counts = ok_counts(
         r#"
         struct Buffers { data: Array[Int], temp: Array[Int] }
         fn buffers() -> Buffers { Buffers { data: [1], temp: [2] } }
@@ -152,6 +166,226 @@ fn last_projection_unpins_arrays_before_updates() {
     );
     // Two arrays and the containing record, with no CoW allocations.
     assert_eq!(counts.alloc_count, 3);
+}
+
+#[test]
+fn last_reads_unpin_arrays_before_updates() {
+    let counts = ok_counts(
+        r#"
+        struct Buffer { data: Array[Int], size: Int }
+        fn buffer() -> Buffer { Buffer { data: [1, 2], size: 2 } }
+        fn main() {
+            let buffer = buffer()
+            let mut a = buffer.data
+            let first = buffer.data[0]
+            a[1] = first + buffer.size
+            assert a[0] == 1 && a[1] == 3
+        }
+        "#,
+    );
+    // The inline reads of the element and of the last field end the second
+    // reference and the record, so the write happens in place.
+    assert_eq!(counts.alloc_count, 2);
+}
+
+#[test]
+fn dead_ranges_keep_their_buffer() {
+    let counts = |n: usize| {
+        ok_counts(&format!(
+            r#"
+            struct Item {{ name: String, at: Int }}
+            fn pop(xs: Array[Item]) -> Option[(Item, Array[Item])] {{
+                let n = xs.len()
+                if n == 0 {{ None }} else {{ Some((xs[n - 1], xs.view(0, n - 1).to_array())) }}
+            }}
+            fn main() {{
+                let names = ["even" + " item", "odd" + " item"]
+                let mut stack: Array[Item] = []
+                for i in 0..<{n} {{ stack = stack.push(Item {{ name: names[i % 2], at: i }}) }}
+                let mut left = {n}
+                while left > 0 {{
+                    match pop(stack) {{
+                        Some((item, rest)) => {{
+                            stack = rest
+                            left = left - 1
+                            assert item.at == left && item.name == names[left % 2]
+                        }},
+                        None => {{ return }},
+                    }}
+                }}
+                assert left == 0
+            }}
+            "#
+        ))
+    };
+    let (small, large) = (counts(64), counts(1024));
+    // Linear, not quadratic: 16 times the elements, 16 times the copies.
+    assert!(
+        large.copy_bytes < 20 * small.copy_bytes,
+        "{small:?} {large:?}"
+    );
+    assert!(large.retain_count < 20 * small.retain_count);
+}
+
+#[test]
+fn shared_ranges_leave_other_owners_alone() {
+    ok_counts(
+        r#"
+        fn main() {
+            let words = ["a", "b", "c", "d"]
+            assert words.view(0, 3).to_array() == ["a", "b", "c"]
+            assert words == ["a", "b", "c", "d"]
+            let part = words.view(1, 3)
+            assert part.to_array() == ["b", "c"] && part.len() == 2
+            assert words.view(2, 4).to_array() == ["c", "d"]
+            let mut xs = [1, 2, 3, 4]
+            let ys = xs
+            xs = xs.view(1, 4).to_array()
+            xs[0] = 9
+            assert xs == [9, 3, 4] && ys == [1, 2, 3, 4]
+            let names = ["p", "q", "r"]
+            assert names.view(1, 3).to_array().push("s") == ["q", "r", "s"]
+            let reals = [1.5, 2.5, 3.5]
+            assert reals.view(1, 3).to_array().push(4.5) == [2.5, 3.5, 4.5]
+        }
+        "#,
+    );
+}
+
+/// A range has the depth of the elements it keeps, not of those it drops.
+#[test]
+fn dropped_elements_do_not_count_toward_the_depth_limit() {
+    let run = |body: &str| {
+        jit_run(&format!(
+            r#"
+            enum Tree {{ Leaf, Node(Array[Tree]) }}
+            fn pop(xs: Array[Tree]) -> Array[Tree] {{ xs.view(0, xs.len() - 1).to_array() }}
+            fn wrap(n: Int) -> Array[Tree] {{
+                let mut xs: Array[Tree] = []
+                for i in 0..<n {{ xs = [Tree.Node(xs)] }}
+                xs
+            }}
+            fn main() {{
+                let mut xs: Array[Tree] = []
+                {body}
+            }}
+            "#
+        ))
+    };
+    for (body, limit) in [
+        // The buffer is unique, or shared with `pair`.
+        (
+            "for i in 0..<60000 { xs = pop([Tree.Leaf, Tree.Node(xs)]) }
+             assert xs.len() == 1",
+            false,
+        ),
+        (
+            "for i in 0..<60000 {
+                 let pair = [Tree.Leaf, Tree.Node(xs)]
+                 xs = pair.view(0, 1).to_array()
+                 assert pair.len() == 2
+             }
+             assert xs.len() == 1",
+            false,
+        ),
+        (
+            "for i in 0..<60000 { xs = [Tree.Node(xs), Tree.Leaf].view(1, 2).to_array() }
+             assert xs.len() == 1",
+            false,
+        ),
+        (
+            "xs = [Tree.Leaf, Tree.Leaf]
+             for i in 0..<60000 { xs = pop(xs.push(Tree.Node(xs))) }
+             assert xs.len() == 2",
+            false,
+        ),
+        // The kept element really is that deep.
+        (
+            "for i in 0..<60000 { xs = pop([Tree.Node(xs), Tree.Leaf]) }",
+            true,
+        ),
+        (
+            "for i in 0..<60000 {
+                 let pair = [Tree.Node(xs), Tree.Leaf]
+                 xs = pair.view(0, 1).to_array()
+                 assert pair.len() == 2
+             }",
+            true,
+        ),
+        // Exactly the limit is allowed, also after a deeper element is gone.
+        (
+            "xs = pop(wrap(49999).push(Tree.Leaf))
+             let top = [Tree.Node(xs)]
+             assert top.len() == 1",
+            true,
+        ),
+        (
+            "xs = pop(wrap(49997).push(Tree.Node(wrap(49998))))
+             xs = [Tree.Node([Tree.Node(xs)])]
+             assert xs.len() == 1",
+            false,
+        ),
+    ] {
+        let (result, counts) = run(body);
+        match result {
+            Ok(()) => assert!(!limit, "{body}"),
+            Err(e) => assert!(limit && e.contains("SHK-R005"), "{body}: {e}"),
+        }
+        assert!(counts.copy_bytes < 60_000 * 1024, "{body}: {counts:?}");
+    }
+}
+
+/// A deep element that comes and goes on a large array, and a stack of ever
+/// deeper elements, copy nothing. tests/hotpaths.c bounds the visits.
+#[test]
+fn dropping_deep_elements_stays_in_place() {
+    let counts = ok_counts(
+        r#"
+        enum Tree { Leaf, Node(Array[Tree]) }
+        fn pop(xs: Array[Tree]) -> Array[Tree] { xs.view(0, xs.len() - 1).to_array() }
+        fn main() {
+            let mut deep: Array[Tree] = []
+            for i in 0..<2000 { deep = [Tree.Node(deep)] }
+            let mut xs: Array[Tree] = []
+            for i in 0..<20000 { xs = xs.push(Tree.Leaf) }
+            for i in 0..<60000 { xs = pop(xs.push(Tree.Node(deep))) }
+            assert xs.len() == 20000
+            let mut stack: Array[Tree] = []
+            for i in 0..<20000 {
+                stack = stack.push(Tree.Node(deep))
+                deep = [Tree.Node(deep)]
+            }
+            for i in 0..<9000 { stack = pop(stack) }
+            assert stack.len() == 11000
+        }
+        "#,
+    );
+    assert_eq!(counts.cow_count, 0, "{counts:?}");
+    assert!(counts.copy_bytes < 1 << 20, "{counts:?}");
+}
+
+#[test]
+fn last_projection_unpins_arrays_before_calls() {
+    let counts = ok_counts(
+        r#"
+        fn grow(mut xs: Array[Int], depth: Int) -> (Array[Int], Int) {
+            let at = xs.len()
+            xs = xs.push(depth)
+            if depth > 0 {
+                let (left, l) = grow(xs, depth - 1)
+                let (right, r) = grow(left, depth - 1)
+                xs = right
+                xs[at] = l + r
+            }
+            (xs, at)
+        }
+        fn main() {
+            let (xs, _) = grow([], 7)
+            assert xs.len() == 255
+        }
+        "#,
+    );
+    assert_eq!(counts.cow_count, 0, "{counts:?}");
 }
 
 /// `M::mix` marks `a` local, the trait does not: a `dyn` caller transfers an
@@ -192,6 +426,8 @@ fn direct_entry_borrow_survives_callee_trap() {
         exits: vec![],
         unwind: None,
         selector: None,
+        tokens: vec![],
+        abandon: vec![],
     });
     assert_eq!(abi::verify_plan(&plan), Err("unsound entry borrow"));
     let counts = jit_counts(include_str!("rc/borrow_trap.shiki"));

@@ -1,0 +1,5 @@
+[Ok(()), Err("insufficient funds: bob"), Ok(())]
+Map{"alice": 70, "bob": 0, "carol": 35}
+moved alice->bob 30
+denied bob->carol 50
+moved bob->carol 35

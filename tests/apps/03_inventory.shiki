@@ -1,0 +1,61 @@
+// 在庫API風: 型付きJSON、バリデーション、トレイト
+//
+// 期待値の根拠: tests/apps/oracle.py の app_03。
+// 在庫を Python の辞書で更新し、json.dumps でキー順に書く。
+// 手計算: 注文 1 は 2.5 * 4 + 0.1 * 3 = 10.3。残りは A1 が 6、B2 が 0 なので注文 2 は不足する。
+// JSON の誤りの位置は入力のバイト数を数えた値で、閉じ括弧の直後の 29 と入力の終わりの 7。
+struct Item { sku: String, qty: Int, price: F64, tags: Array[String], note: Option[String] }
+struct Order { id: Int, lines: Array[Line] }
+struct Line { sku: String, qty: Int }
+enum Reject { UnknownSku(String), Short(String, Int, Int), BadJson(String) }
+
+trait Describe { fn describe(self: Self) -> String }
+impl Describe for Reject {
+  fn describe(self: Self) -> String {
+    match self {
+      UnknownSku(s) => "unknown sku " + s,
+      Short(s, want, have) => f"short {s}: want {want}, have {have}",
+      BadJson(m) => "bad json: " + m,
+    }
+  }
+}
+
+fn apply(stock: Map[String, Item], text: String) -> Result[(Map[String, Item], F64), Reject] {
+  let decoded: Result[Order, String] = Json.decode(text)
+  let order = decoded.map_err(fn(m: String) { BadJson(m) })?
+  let mut next = stock
+  let mut total = 0.0
+  for line in order.lines {
+    let item = next.get(line.sku).ok_or(UnknownSku(line.sku))?
+    if item.qty < line.qty {
+      return Err(Short(line.sku, line.qty, item.qty))
+    }
+    next = next.insert(line.sku, Item { qty: item.qty - line.qty, ..item })
+    total += item.price * line.qty.to_f64()
+  }
+  Ok((next, total))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let text = "[{\"sku\":\"A1\",\"qty\":10,\"price\":2.5,\"tags\":[\"電池\",\"x\"],\"note\":null},{\"sku\":\"B2\",\"qty\":3,\"price\":0.1,\"tags\":[],\"note\":\"q\\\"uote\\n\"}]"
+  let items: Array[Item] = Json.decode(text)?
+  let mut stock: Map[String, Item] = Map.new()
+  for i in items { stock = stock.insert(i.sku, i) }
+  let orders = [
+    "{\"id\":1,\"lines\":[{\"sku\":\"A1\",\"qty\":4},{\"sku\":\"B2\",\"qty\":3}]}",
+    "{\"id\":2,\"lines\":[{\"sku\":\"A1\",\"qty\":7}]}",
+    "{\"id\":3,\"lines\":[{\"sku\":\"ZZ\",\"qty\":1}]}",
+    "{\"id\":4,\"lines\":[{\"sku\":\"A1\"}]}",
+    "{\"id\":5",
+  ]
+  for o in orders {
+    match apply(stock, o) {
+      Ok((next, total)) => { stock = next;
+        println(f"ok total={total}")
+      },
+      Err(r) => println("reject " + r.describe()),
+    }
+  }
+  for (k, v) in stock.entries() { println(k + " " + Json.encode(v)?) }
+  Ok(())
+}

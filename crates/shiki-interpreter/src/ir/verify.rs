@@ -1631,6 +1631,15 @@ fn body(b: usize) -> usize {
 /// trap anywhere in `b` enters `h` before any of `b`'s results exist.
 /// `body(b)` leads to `entry(s)` for each ordinary successor `s`.
 fn split_dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
+    split_dominators_with(blocks, &[])
+}
+
+/// [`split_dominators`] for a backend whose block `from` can also enter the
+/// handler `to` before running its own instructions, as `(from, to)` edges.
+pub(crate) fn split_dominators_with(
+    blocks: &[BasicBlock],
+    handlers: &[(usize, usize)],
+) -> Vec<Option<usize>> {
     let n = blocks.len();
     let mut succ = vec![Vec::new(); 2 * n];
     for (b, block) in blocks.iter().enumerate() {
@@ -1643,6 +1652,9 @@ fn split_dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
             .filter(|t| t.0 < n)
             .map(|t| entry(t.0))
             .collect();
+    }
+    for &(from, to) in handlers {
+        succ[entry(from)].push(entry(to));
     }
     dominators_of(&succ)
 }

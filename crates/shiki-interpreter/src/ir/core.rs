@@ -326,6 +326,13 @@ impl Function {
             && matches!(s.result, IrTy::Array(_))
     }
 
+    /// Whether concatenating the results of any split of the input, not only
+    /// at multiples of 256, gives the result of the whole call (#614).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn parallel_elements(&self) -> bool {
+        self.parallel_leaf() && !self.signature.item.name.ends_with("::array_par_partials")
+    }
+
     /// Elide the synthetic forwarding frame for named function values. Check
     /// the complete adapter shape, since callers can also construct Core by hand.
     pub fn item_target(&self) -> Option<FnId> {

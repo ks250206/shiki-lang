@@ -120,7 +120,8 @@ static int simd_arg(Slot v, U kind, Slot *p, size_t *n) {
 /* The array in `slot`, uniquely owned and not a view, for an update in
    place: the caller moved it, so no alias can observe the change. */
 static int simd_unique(Slot v) {
-  return v.kind == ARRAY && !v.borrowed && v.owner && unique(v.owner) &&
+  return v.kind == ARRAY && !v.borrowed && v.owner &&
+         v.owner->layout == PAYLOAD_SEPARATE && unique(v.owner) &&
          v.ptr == v.owner->fields && lane_width(v) == sizeof(Slot) && v.owner->len == v.u.len;
 }
 
@@ -455,19 +456,25 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
     if (packed)
       return 0;
     if (simd_unique(*dst)) {
-      /* O(count): the depth stays an upper bound, as in place updates do. */
+      /* O(count), unless the deepest lanes are replaced by shallower ones. */
       Slot moved = take(dst);
       h = moved.owner;
-      U d = h->depth;
+      U d = 1, dropped = 1;
       for (size_t i = 0; i < count; ++i) {
         Slot item = retain(f, (op == SIMD_REPLACE ? src : logical_field(src, i)));
-        U k = depth(item) + 1;
+        U k = depth(item) + 1, old = depth(h->fields[(size_t)at + i]) + 1;
         if (k > d)
           d = k;
+        if (old > dropped)
+          dropped = old;
+        replace_child_depth(h, (size_t)at + i, k - 1);
         release(f, &h->fields[(size_t)at + i]);
         h->fields[(size_t)at + i] = item;
       }
-      h->depth = d;
+      if (d >= h->depth)
+        h->depth = d;
+      else if (dropped == h->depth)
+        update_array_depth(h);
       f->slots[s->dst] = moved;
       return 0;
     } else {

@@ -12,6 +12,9 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+// Generated programs build the runtime with NDEBUG. The checks below stay on.
+#undef NDEBUG
+#include <assert.h>
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;
@@ -19,13 +22,14 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
   abort();
 }
 
-static Slot text(Frame *f, const char *s) {
-  size_t n = strlen(s);
+static Slot bytes(Frame *f, const char *s, size_t n) {
   Header *h = allocate_text(f, n);
   assert(h);
   memcpy(h->fields, s, n);
   return (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
 }
+
+static Slot text(Frame *f, const char *s) { return bytes(f, s, strlen(s)); }
 
 static void dense_arrays(Context *ctx, Frame *f, U kind) {
   Slot *r = f->slots;
@@ -338,6 +342,145 @@ static double slot_f64(Slot v) {
   memcpy(&x, &v.word, sizeof x);
   return x;
 }
+
+// Issue #611. The entry points without a Site do what operations 11, 15 and
+// 42 do: result, source, reference counts and Counts.
+static void dedicated_projections(Context *ctx, Frame *f) {
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + 4 * sizeof(U));
+  assert(s && f->counts);
+  for (int last = 0; last < 2; ++last) {
+    for (int shared = 0; shared < 2; ++shared) {
+      Counts seen[2];
+      for (int direct = 0; direct < 2; ++direct) {
+        Counts before = *f->counts;
+        // A record {name, count} built by operation 5.
+        r[0] = text(f, "projected field, longer than a short text");
+        r[1] = number(7);
+        s->n = 2;
+        s->dst = 2;
+        s->imm = 0;
+        s->ids[0] = 0;
+        s->ids[1] = 1;
+        assert(!shiki_rt_value(ctx, f, s, RECORD));
+        Header *name = r[0].owner;
+        release(f, &r[0]);
+        if (shared) r[1] = retain(f, r[2]);
+        size_t base = f->counts->opcode_count;
+        if (direct) {
+          shiki_rt_project(f, &r[3], (const Slot *)r[2].ptr, last ? &r[2] : NULL);
+          assert(f->counts->opcode_count == base);
+        } else {
+          s->n = 1;
+          s->dst = 3;
+          s->ids[0] = 2;
+          s->ids[1] = last; // The move mask follows the only operand.
+          assert(!shiki_rt_value(ctx, f, s, last ? 128 | 11 : 11));
+          assert(f->counts->opcode_count == base + 1);
+        }
+        assert(r[3].kind == TEXT && r[3].owner == name && !r[3].borrowed);
+        assert(!r[2].owner == last);
+        // The projected value outlives its aggregate.
+        assert(name->strong == (size_t)(last && !shared ? 1 : 2));
+        if (shared) release(f, &r[1]);
+        release(f, &r[2]);
+        assert(name->strong == 1 && !memcmp(r[3].ptr, "projected field", 15));
+        release(f, &r[3]);
+        memset(&r[1], 0, sizeof(Slot));
+        seen[direct] = *f->counts;
+        seen[direct].alloc_count -= before.alloc_count;
+        seen[direct].free_count -= before.free_count;
+        seen[direct].retain_count -= before.retain_count;
+        seen[direct].release_count -= before.release_count;
+      }
+      assert(seen[0].alloc_count == 2 && seen[0].free_count == 2);
+      assert(seen[1].alloc_count == 2 && seen[1].free_count == 2);
+      assert(seen[0].retain_count == seen[1].retain_count);
+      assert(seen[0].release_count == seen[1].release_count);
+    }
+  }
+  // Issue #606 keeps the children of a record or an environment inside the
+  // block of its header, while an array of Slots has a block of its own. The
+  // address in `ptr` serves both, also for a view and as the last owner.
+  static const U kinds[] = {RECORD, ENV, ARRAY};
+  for (size_t k = 0; k < 3; ++k) {
+    for (int view = 0; view < (kinds[k] == ARRAY ? 2 : 1); ++view) {
+      r[0] = text(f, "first");
+      r[1] = text(f, "second child, longer than a short text");
+      s->n = 2;
+      s->dst = 2;
+      s->imm = 0;
+      s->ids[0] = 0;
+      s->ids[1] = 1;
+      assert(!shiki_rt_value(ctx, f, s, kinds[k]));
+      Header *h = r[2].owner, *child = r[1].owner;
+      release(f, &r[0]);
+      release(f, &r[1]);
+      assert(sizeof(Header) == 80 && r[2].ptr == h->fields && h->len == 2);
+      if (kinds[k] == ARRAY)
+        assert(h->layout == PAYLOAD_SEPARATE && h->stride == sizeof(Slot));
+      else
+        assert(h->layout == PAYLOAD_INLINE && (char *)h->fields == (char *)h + 80);
+      if (view) {
+        r[2].ptr = h->fields + 1;
+        r[2].u.len = 1;
+      }
+      // A reused destination holds the bits of an earlier scalar (#609).
+      memset(&r[3], 0xa5, sizeof(Slot));
+      r[3].owner = NULL;
+      const Slot *src = (const Slot *)r[2].ptr + !view;
+      Slot whole = *src;
+      size_t freed = f->counts->free_count;
+      shiki_rt_project(f, &r[3], src, &r[2]);
+      // The aggregate and its other child.
+      assert(f->counts->free_count == freed + 2 && !r[2].owner);
+      assert(r[3].word == whole.word && r[3].kind == TEXT && !r[3].borrowed &&
+             r[3].inner == whole.inner && r[3].owner == child &&
+             r[3].ptr == whole.ptr && r[3].u.len == whole.u.len);
+      assert(child->strong == 1 && !memcmp(r[3].ptr, "second child", 12));
+      release(f, &r[3]);
+    }
+  }
+  // A borrowed aggregate is cleared, not released.
+  r[0] = text(f, "x");
+  r[1] = r[0];
+  r[1].borrowed = 1;
+  shiki_rt_project(f, &r[2], &r[1], &r[1]);
+  assert(!r[1].owner && !r[2].borrowed && r[0].owner->strong == 2);
+  release(f, &r[2]);
+  release(f, &r[0]);
+  // A NUL byte is ordinary content: the length alone ends a String.
+#define WORD(s) {s, sizeof(s) - 1}
+  static const struct {
+    const char *s;
+    size_t n;
+  } words[] = {WORD(""),     WORD("a"),     WORD("b"),     WORD("ab"),
+               WORD("雪"),   WORD("雪月"),  WORD("\0"),    WORD("\0\0"),
+               WORD("a\0"),  WORD("a\0b"),  WORD("a\0c"),  WORD("\0a")};
+#undef WORD
+  enum { WORDS = sizeof words / sizeof *words };
+  for (size_t i = 0; i < WORDS; ++i) {
+    for (size_t j = 0; j < WORDS; ++j) {
+      r[0] = bytes(f, words[i].s, words[i].n);
+      r[1] = bytes(f, words[j].s, words[j].n);
+      s->n = 2;
+      s->dst = 2;
+      s->ids[0] = 0;
+      s->ids[1] = 1;
+      assert(!shiki_rt_value(ctx, f, s, 42));
+      assert(shiki_rt_text_eq(&r[0], &r[1]) == r[2].word && r[2].word == (i == j));
+      assert(shiki_rt_text_eq(&r[0], &r[0]) == 1);
+      release(f, &r[0]);
+      release(f, &r[1]);
+    }
+  }
+  // An empty view may have no address at all.
+  Slot none = {.kind = TEXT};
+  assert(shiki_rt_text_eq(&none, &none) == 1);
+  free(s);
+  memset(r, 0, 4 * sizeof(Slot));
+}
+
 static void packed_simd(Context *ctx, Frame *f) {
   Slot *r = f->slots;
   Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
@@ -417,6 +560,213 @@ static void columnar_views(Frame *f) {
   release(f, &totals);
   release(f, &groups);
   release(f, &a);
+}
+
+// Arrays report the depth of the elements they still hold, whichever of
+// them were dropped or replaced, in place or by copying a shared buffer.
+static Header leaves[8];
+static Slot leaf(Frame *f, U depth) {
+  leaves[depth].depth = depth;
+  if (!leaves[depth].strong) leaves[depth].strong = 1;
+  return retain(f, (Slot){.kind = VARIANT, .owner = &leaves[depth]});
+}
+static U scan(Slot v) {
+  U d = 0;
+  for (size_t i = 0; i < v.u.len; ++i)
+    if (depth(logical_field(v, i)) > d) d = depth(logical_field(v, i));
+  return d + 1;
+}
+static void array_op(Context *ctx, Frame *f, Site *s, U op) {
+  s->n = op == 21 ? 1 : op == 18 ? 2 : 3;
+  s->imm = op != 21;
+  unsigned char *moves = (unsigned char *)(s->ids + s->n);
+  s->ids[0] = 0;
+  if (op == 18) s->ids[1] = 2;
+  if (op == 17) s->ids[1] = 1, s->ids[2] = 2;
+  moves[0] = 1;
+  if (s->n > 1) moves[s->n - 1] = 1;
+  if (s->n > 2) moves[1] = 0;
+  assert(!shiki_rt_value(ctx, f, s, 128 | op));
+  // The dispatcher releases an operand that the operation left in place.
+  release(f, &f->slots[0]);
+  f->slots[0] = take(&f->slots[3]);
+}
+static void array_range(Context *ctx, Frame *f, Site *s, size_t lo, size_t hi) {
+  Slot *xs = &f->slots[0];
+  xs->ptr = (const Slot *)xs->ptr + lo;
+  xs->u.len = hi - lo;
+  array_op(ctx, f, s, 21);
+}
+// store_at(xs, at, v) and replace(xs, at, x) take the array and borrow r[2].
+static void array_simd(Context *ctx, Frame *f, Site *s, size_t at, U op) {
+  Header *h = f->slots[0].owner;
+  s->n = 3;
+  for (U i = 0; i < 3; ++i) s->ids[i] = i;
+  f->slots[1] = number((int64_t)at);
+  assert(!shiki_rt_simd(ctx, f, s, op * 4) && f->slots[3].owner == h);
+  release(f, &f->slots[2]);
+  f->slots[0] = take(&f->slots[3]);
+}
+// A lane store below the known prefix must show in the depth after a pop.
+static void simd_depths(Context *ctx, Frame *f, Site *s, U op) {
+  Slot *r = f->slots;
+  Header *h = allocate(f, 302, sizeof(Slot));
+  assert(h);
+  h->len = 302;
+  h->depth = 8;
+  for (size_t i = 0; i < 302; ++i) h->fields[i] = leaf(f, i < 300 ? 1 : 7);
+  r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 302};
+  array_range(ctx, f, s, 0, 301);
+  assert(h->text_len == 237 && h->ascii_prefix == 1 && depth(r[0]) == 8);
+  for (U next = 6; next; next -= 5) { // deeper, then back to 1
+    r[2] = leaf(f, next);
+    if (op == SIMD_STORE_AT) {
+      Header *lane = allocate(f, 1, sizeof(Slot));
+      assert(lane);
+      lane->len = 1;
+      lane->depth = next + 1;
+      lane->fields[0] = take(&r[2]);
+      r[2] = (Slot){.kind = ARRAY, .owner = lane, .ptr = lane->fields, .u.len = 1};
+    }
+    array_simd(ctx, f, s, 0, op);
+    if (next == 6) {
+      assert(depth(r[0]) == 8);
+      array_range(ctx, f, s, 0, 300);
+    }
+    assert(depth(r[0]) == next + 1 && depth(r[0]) == scan(r[0]));
+    if (next == 1) break;
+  }
+  release(f, &r[0]);
+}
+// The depth cache uses the text fields of the array's own header. Inline
+// records and short texts (#606) held by that array keep theirs.
+static void inline_children(Context *ctx, Frame *f, Site *s) {
+  Slot *r = f->slots;
+  enum { N = 300 };
+  Header *h = allocate(f, N, sizeof(Slot));
+  assert(h && h->layout == PAYLOAD_SEPARATE);
+  h->len = N;
+  h->depth = 6;
+  for (size_t i = 0; i < N; ++i) {
+    if (i % 2 && i < N - 2) {
+      h->fields[i] = text(f, "a式");
+      continue;
+    }
+    Header *record = allocate_fixed(f, 1);
+    assert(record);
+    record->fields[0] = leaf(f, i < N - 2 ? 1 : 4);
+    record->len = 1;
+    record->depth = i < N - 2 ? 2 : 5;
+    h->fields[i] = (Slot){.kind = RECORD, .owner = record, .ptr = record->fields, .u.len = 1};
+  }
+  r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = N};
+  assert(depth(r[0]) == scan(r[0]));
+  array_range(ctx, f, s, 0, N - 1);
+  assert(depth(r[0]) == 6 && h->text_len && h->ascii_prefix == 2);
+  r[1] = number(0);
+  r[2] = retain(f, h->fields[N - 2]); // deeper, below the known prefix
+  array_op(ctx, f, s, 17);
+  array_range(ctx, f, s, 0, N - 2);
+  assert(r[0].owner == h && depth(r[0]) == 6 && depth(r[0]) == scan(r[0]));
+  r[1] = number(0);
+  r[2] = retain(f, h->fields[2]);
+  array_op(ctx, f, s, 17);
+  assert(r[0].owner == h && depth(r[0]) == 3 && depth(r[0]) == scan(r[0]));
+  for (size_t i = 0; i < r[0].u.len; ++i) {
+    Header *child = h->fields[i].owner;
+    assert(child->layout == PAYLOAD_INLINE);
+    if (h->fields[i].kind == TEXT)
+      assert(child->text_len == 4 && length(h->fields[i]) == 2);
+    else
+      assert(!child->text_len && !child->ascii_prefix && child->depth == 2);
+  }
+  release(f, &r[0]);
+}
+static void array_depths(Context *ctx, Frame *f) {
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + 4 * sizeof(U));
+  assert(s);
+  s->dst = 3;
+  simd_depths(ctx, f, s, SIMD_STORE_AT);
+  simd_depths(ctx, f, s, SIMD_REPLACE);
+  inline_children(ctx, f, s);
+  uint32_t seed = 1;
+#define RANDOM(n) ((seed = seed * 1103515245u + 12345u) >> 16) % (U)(n)
+  for (int round = 0; round < 64; ++round) {
+    U kinds = 1 + round % 8;
+    Slot shared = {0};
+    Header *h = allocate(f, 0, sizeof(Slot));
+    assert(h);
+    h->depth = 1;
+    r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields};
+    for (int i = 0; i < 4000; ++i) {
+      size_t n = r[0].u.len;
+      U op = RANDOM(16), grow = i / 500 % 2 ? 5 : 11;
+      if (!n || op < grow) {
+        U d = RANDOM(kinds);
+        r[2] = leaf(f, RANDOM(4) ? 0 : d);
+        array_op(ctx, f, s, 18);
+      } else if (op == 15) {
+        size_t at = RANDOM(n);
+        r[1] = number((int64_t)at);
+        r[2] = leaf(f, RANDOM(kinds));
+        if (n <= SIMD_LIMIT && (!shared.owner || shared.owner != r[0].owner) && RANDOM(2))
+          array_simd(ctx, f, s, at, SIMD_REPLACE);
+        else
+          array_op(ctx, f, s, 17);
+      } else if (op == 14 && RANDOM(16) == 0) {
+        size_t lo = RANDOM(n + 1), hi = lo + RANDOM(n - lo + 1);
+        array_range(ctx, f, s, lo, hi);
+      } else if (op == 13 && RANDOM(16) == 0) {
+        release(f, &shared);
+        shared = retain(f, r[0]);
+      } else {
+        array_range(ctx, f, s, 0, n - 1);
+      }
+      assert(depth(r[0]) == scan(r[0]));
+      assert(!shared.owner || depth(shared) == scan(shared));
+    }
+    release(f, &shared);
+    release(f, &r[0]);
+  }
+#undef RANDOM
+
+  // Count the elements each pop visits: the ones after the known prefix, or
+  // all of them when it starts over. Neither a deep element that comes and
+  // goes nor a stack of ever deeper elements makes pops linear.
+  enum { N = 50000 };
+  Header *stairs = calloc(N, sizeof(Header));
+  assert(stairs);
+  for (int deeper = 0; deeper < 2; ++deeper) {
+    r[2] = leaf(f, 1);
+    Header *h = allocate(f, 0, sizeof(Slot));
+    assert(h);
+    h->depth = 1;
+    r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields};
+    array_op(ctx, f, s, 18);
+    for (U i = 1; i < N; ++i) {
+      stairs[i] = (Header){.strong = 1, .depth = deeper ? i + 1 : 1};
+      r[2] = retain(f, (Slot){.kind = VARIANT, .owner = &stairs[i]});
+      array_op(ctx, f, s, 18);
+    }
+    size_t visits = 0;
+    for (U i = 0; i < N; ++i) {
+      if (!deeper) {
+        r[2] = leaf(f, 7);
+        array_op(ctx, f, s, 18);
+        assert(depth(r[0]) == 8);
+      }
+      size_t before = r[0].owner->text_len, n = r[0].u.len - 1;
+      array_range(ctx, f, s, 0, n);
+      assert(depth(r[0]) == (deeper ? n : n > 0) + 1);
+      size_t known = r[0].owner->text_len;
+      visits += known < before ? n : n - before;
+    }
+    assert(visits < (size_t)N * 2000);
+    release(f, &r[0]);
+  }
+  free(stairs);
+  free(s);
 }
 
 // Force a segment boundary and reuse it under different bindings.
@@ -565,12 +915,14 @@ int main(void) {
   parallel_maps();
 #endif
   text_views(&ctx, root);
+  dedicated_projections(&ctx, root);
   packed_simd(&ctx, root);
   columnar_views(root);
   effects(&ctx, root);
   cells(&ctx, root);
   dense_arrays(&ctx, root, INTEGER);
   dense_arrays(&ctx, root, BOOLEAN);
+  array_depths(&ctx, root);
   Slot *r = root->slots;
   Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
   assert(s);

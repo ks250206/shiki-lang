@@ -1,0 +1,4537 @@
+{
+  "schemaVersion": 2,
+  "host": {
+    "gitSha": "e57a900321e912619e546efd6176eae1f201e0a6",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "cpu": "arm",
+    "cores": 14,
+    "profile": "release",
+    "flags": {
+      "SHIKI_OPT_DISABLE": null,
+      "SHIKI_NATIVE_OPT_ENABLE": null,
+      "SHIKI_NATIVE_OPT_DISABLE": null,
+      "SHIKI_CRANELIFT_OPT_LEVEL": null,
+      "CC": null,
+      "CFLAGS": null,
+      "RUSTFLAGS": null,
+      "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": null
+    },
+    "rssSource": "wait4",
+    "tools": {
+      "node": "v26.13.0",
+      "wasmtime": "wasmtime 51.0.1 (af889753a 2026-12-04)"
+    },
+    "cliSha256": "beeba13098ecec3076d35da3d3fd8c374080e89a05d60720a82ab415ce53f65f",
+    "stage2Sha256": "802116523f9ba4c31711cba0740d20a304dd4541ce4ef19fb8577ef3926238f9"
+  },
+  "summary": {
+    "interpreter": {
+      "pass": 33,
+      "rejected": 1,
+      "runtime_mismatch": 1
+    },
+    "native": {
+      "pass": 22,
+      "rejected": 13
+    },
+    "js": {
+      "pass": 8,
+      "rejected": 27
+    },
+    "wasm-gc": {
+      "pass": 8,
+      "rejected": 27
+    },
+    "wasip2": {
+      "pass": 11,
+      "rejected": 24
+    }
+  },
+  "records": [
+    {
+      "app": "01_log",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 251.3,
+        "peakRssBytes": 63569920
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 506.7,
+        "peakRssBytes": 60801024
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "01_log",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 2068.8,
+        "peakRssBytes": 158629888
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method cmp",
+      "reason": "SHK-B001 unsupported Core method cmp",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "01_log",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1974.9,
+        "peakRssBytes": 157794304
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method cmp",
+      "reason": "SHK-B001 unsupported Core method cmp",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "01_log",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1963.3,
+        "peakRssBytes": 160268288
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method cmp",
+      "reason": "SHK-B001 unsupported Core method cmp",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "01_log",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2046.1,
+        "peakRssBytes": 157433856
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method cmp",
+      "reason": "SHK-B001 unsupported Core method cmp",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "02_calc",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 271.9,
+        "peakRssBytes": 64946176
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 334.7,
+        "peakRssBytes": 47316992
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "02_calc",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3581.0,
+        "peakRssBytes": 162103296
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 193.6,
+        "peakRssBytes": 4866048
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "02_calc",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "b71cbee14eb3720b4824fb9ee833c05e8a5ec5228f42acc62461c2064f9a76bf"
+      },
+      "build": {
+        "elapsedMs": 2457.3,
+        "peakRssBytes": 162955264
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 69.2,
+        "peakRssBytes": 89030656
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "02_calc",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "286796fd3a5dd1be130f90983d174198748423cf5db5931babbb555b19a38753"
+      },
+      "build": {
+        "elapsedMs": 2124.5,
+        "peakRssBytes": 159449088
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 139.7,
+        "peakRssBytes": 76005376
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "02_calc",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "28f376bdb45dd4a508f6b984a96c0bdf5e0f900b98b8e32202b23f1b1d5beb1a"
+      },
+      "build": {
+        "elapsedMs": 2313.9,
+        "peakRssBytes": 161579008
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 66.3,
+        "peakRssBytes": 40796160
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "03_inventory",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 214.9,
+        "peakRssBytes": 63340544
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 390.2,
+        "peakRssBytes": 60555264
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "03_inventory",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 7099.5,
+        "peakRssBytes": 237699072
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 205.9,
+        "peakRssBytes": 2506752
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "03_inventory",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1932.7,
+        "peakRssBytes": 158285824
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: Core JS operation",
+      "reason": "SHK-B001 unsupported on the js target: Core JS operation",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-json"
+      }
+    },
+    {
+      "app": "03_inventory",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1931.7,
+        "peakRssBytes": 159809536
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support intrinsic Json.decode (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support intrinsic Json.decode (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          644
+        ]
+      }
+    },
+    {
+      "app": "03_inventory",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1911.6,
+        "peakRssBytes": 158973952
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported WASI intrinsic Json.decode",
+      "reason": "SHK-B001 unsupported WASI intrinsic Json.decode",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          644
+        ]
+      }
+    },
+    {
+      "app": "04_graph",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 206.1,
+        "peakRssBytes": 63750144
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 126.7,
+        "peakRssBytes": 47316992
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "04_graph",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 1860.9,
+        "peakRssBytes": 160088064
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core prelude set_from",
+      "reason": "SHK-B001 unsupported Core prelude set_from",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "04_graph",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1903.7,
+        "peakRssBytes": 156680192
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call BinaryHeap.new",
+      "reason": "SHK-B001 unsupported Core call BinaryHeap.new",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "04_graph",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1885.2,
+        "peakRssBytes": 156336128
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core prelude set_from",
+      "reason": "SHK-B001 unsupported Core prelude set_from",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "04_graph",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1968.9,
+        "peakRssBytes": 159547392
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core prelude set_from",
+      "reason": "SHK-B001 unsupported Core prelude set_from",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "05_effects",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 233.1,
+        "peakRssBytes": 62537728
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 386.5,
+        "peakRssBytes": 59916288
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "05_effects",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 2019.8,
+        "peakRssBytes": 160301056
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core prelude map_from",
+      "reason": "SHK-B001 unsupported Core prelude map_from",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "05_effects",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 300.2,
+        "peakRssBytes": 65372160
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core effect State",
+      "reason": "SHK-B001 unsupported Core effect State",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "05_effects",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 330.0,
+        "peakRssBytes": 64208896
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core effect State",
+      "reason": "SHK-B001 unsupported Core effect State",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          640
+        ]
+      }
+    },
+    {
+      "app": "05_effects",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 384.2,
+        "peakRssBytes": 64110592
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core effect State",
+      "reason": "SHK-B001 unsupported Core effect State",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          640
+        ]
+      }
+    },
+    {
+      "app": "06_async",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 304.3,
+        "peakRssBytes": 60850176
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 419.7,
+        "peakRssBytes": 58507264
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "06_async",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 2036.4,
+        "peakRssBytes": 158580736
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core effectful Task.all worker",
+      "reason": "SHK-B001 unsupported Core effectful Task.all worker",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          589
+        ]
+      }
+    },
+    {
+      "app": "06_async",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 269.2,
+        "peakRssBytes": 61423616
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: async function",
+      "reason": "SHK-B001 unsupported on the js target: async function",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-async"
+      }
+    },
+    {
+      "app": "06_async",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 290.1,
+        "peakRssBytes": 61816832
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "06_async",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 298.8,
+        "peakRssBytes": 63209472
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "07_numeric",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 275.6,
+        "peakRssBytes": 64372736
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 435.6,
+        "peakRssBytes": 64126976
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "07_numeric",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3784.9,
+        "peakRssBytes": 165330944
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 210.5,
+        "peakRssBytes": 2211840
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "07_numeric",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2023.1,
+        "peakRssBytes": 159547392
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "07_numeric",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2003.8,
+        "peakRssBytes": 160940032
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "07_numeric",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1992.5,
+        "peakRssBytes": 159531008
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "08_markdown",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 259.6,
+        "peakRssBytes": 63258624
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 574.9,
+        "peakRssBytes": 60440576
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "08_markdown",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3898.5,
+        "peakRssBytes": 158711808
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 199.3,
+        "peakRssBytes": 2310144
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "08_markdown",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "a15f82701763e77963ad1f7836e6cdd3f2b09516a80516176eb7b966b387606e"
+      },
+      "build": {
+        "elapsedMs": 2521.9,
+        "peakRssBytes": 156352512
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 110.0,
+        "peakRssBytes": 73809920
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "08_markdown",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "a9e5b02bc2897ac5a8d6b9522e61c8610578084e87a4e8b77d16d2097e93fc41"
+      },
+      "build": {
+        "elapsedMs": 2218.0,
+        "peakRssBytes": 157630464
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 154.9,
+        "peakRssBytes": 69304320
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "08_markdown",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2155.9,
+        "peakRssBytes": 156319744
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported WASI Unicode character properties",
+      "reason": "SHK-B001 unsupported WASI Unicode character properties",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "09_vm",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 262.8,
+        "peakRssBytes": 63946752
+      },
+      "phase": "run",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-R001",
+      "run": {
+        "elapsedMs": 2072.2,
+        "peakRssBytes": 61276160
+      },
+      "status": "runtime_mismatch",
+      "reason": "stderr line 1: got '09_vm.shiki:30:47: error[SHK-R001]: integer overflow', expected '09_vm.shiki:30:42: error[SHK-R001]: integer overflow'",
+      "differences": {
+        "stderr": {
+          "expected": "09_vm.shiki:30:42: error[SHK-R001]: integer overflow\n",
+          "actual": "09_vm.shiki:30:47: error[SHK-R001]: integer overflow\n"
+        }
+      },
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          656
+        ]
+      }
+    },
+    {
+      "app": "09_vm",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3723.0,
+        "peakRssBytes": 160825344
+      },
+      "phase": "run",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-R001",
+      "run": {
+        "elapsedMs": 952.7,
+        "peakRssBytes": 2195456
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "09_vm",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "0ee3cc6540fd4ee7ab2001e0a6103048dc49212a6f48bf2b3aa22e07b28c3022"
+      },
+      "build": {
+        "elapsedMs": 2222.4,
+        "peakRssBytes": 161742848
+      },
+      "phase": "run",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-R001",
+      "run": {
+        "elapsedMs": 1666.5,
+        "peakRssBytes": 113803264
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "09_vm",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "003c602c2129c5099ccd28cc8cb958ffe6988d1d96eaf4558ef83cb8b4a39cdc"
+      },
+      "build": {
+        "elapsedMs": 2090.3,
+        "peakRssBytes": 157679616
+      },
+      "phase": "run",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-R001",
+      "run": {
+        "elapsedMs": 1043.9,
+        "peakRssBytes": 82788352
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "09_vm",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "f620498ce5c50b78eae91e04de8e590ccb88a149d3d9b6721685d073bbf0a75b"
+      },
+      "build": {
+        "elapsedMs": 2113.9,
+        "peakRssBytes": 158351360
+      },
+      "phase": "run",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-R001",
+      "run": {
+        "elapsedMs": 267.9,
+        "peakRssBytes": 33832960
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "10_generic",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 476.0,
+        "peakRssBytes": 64618496
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 434.0,
+        "peakRssBytes": 63586304
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "10_generic",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3745.3,
+        "peakRssBytes": 161153024
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 201.6,
+        "peakRssBytes": 2211840
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "10_generic",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2086.7,
+        "peakRssBytes": 158711808
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core expression",
+      "reason": "SHK-B001 unsupported Core expression",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "10_generic",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2134.7,
+        "peakRssBytes": 159498240
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core expression",
+      "reason": "SHK-B001 unsupported Core expression",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "10_generic",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2150.8,
+        "peakRssBytes": 158679040
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core expression",
+      "reason": "SHK-B001 unsupported Core expression",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "11_files",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 286.0,
+        "peakRssBytes": 64503808
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 323.1,
+        "peakRssBytes": 23461888
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "11_files",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 4182.6,
+        "peakRssBytes": 161529856
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 208.1,
+        "peakRssBytes": 2342912
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "11_files",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 358.9,
+        "peakRssBytes": 66043904
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: async function",
+      "reason": "SHK-B001 unsupported on the js target: async function",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-async"
+      }
+    },
+    {
+      "app": "11_files",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 381.5,
+        "peakRssBytes": 65667072
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "11_files",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2323.7,
+        "peakRssBytes": 160104448
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported WASI Unicode character properties",
+      "reason": "SHK-B001 unsupported WASI Unicode character properties",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "11_files_strict",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 302.2,
+        "peakRssBytes": 64552960
+      },
+      "phase": "run",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-R011",
+      "run": {
+        "elapsedMs": 318.4,
+        "peakRssBytes": 23248896
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "11_files_strict",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 4179.9,
+        "peakRssBytes": 159547392
+      },
+      "phase": "run",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-R011",
+      "run": {
+        "elapsedMs": 35.5,
+        "peakRssBytes": 2359296
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "11_files_strict",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 391.9,
+        "peakRssBytes": 66011136
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: async function",
+      "reason": "SHK-B001 unsupported on the js target: async function",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-async"
+      }
+    },
+    {
+      "app": "11_files_strict",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 389.2,
+        "peakRssBytes": 66240512
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "11_files_strict",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2225.6,
+        "peakRssBytes": 158760960
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported WASI Unicode character properties",
+      "reason": "SHK-B001 unsupported WASI Unicode character properties",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "11_files_usage",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 302.8,
+        "peakRssBytes": 64438272
+      },
+      "phase": "run",
+      "exitCode": 2,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 419.4,
+        "peakRssBytes": 61407232
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "11_files_usage",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3884.2,
+        "peakRssBytes": 159694848
+      },
+      "phase": "run",
+      "exitCode": 2,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 30.2,
+        "peakRssBytes": 2113536
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "11_files_usage",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 342.9,
+        "peakRssBytes": 66109440
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: async function",
+      "reason": "SHK-B001 unsupported on the js target: async function",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-async"
+      }
+    },
+    {
+      "app": "11_files_usage",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 397.3,
+        "peakRssBytes": 66191360
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "11_files_usage",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 2297.9,
+        "peakRssBytes": 157958144
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported WASI Unicode character properties",
+      "reason": "SHK-B001 unsupported WASI Unicode character properties",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "12_redact",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 581.5,
+        "peakRssBytes": 67190784
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 493.4,
+        "peakRssBytes": 64323584
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "12_redact",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3876.9,
+        "peakRssBytes": 193478656
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 234.1,
+        "peakRssBytes": 5079040
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "12_redact",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 364.1,
+        "peakRssBytes": 66830336
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown name 'Regex.escape'",
+      "reason": "SHK-N001 unknown name 'Regex.escape'",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-providers"
+      }
+    },
+    {
+      "app": "12_redact",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 375.0,
+        "peakRssBytes": 67158016
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown name 'Regex.escape'",
+      "reason": "SHK-N001 unknown name 'Regex.escape'",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          642
+        ]
+      }
+    },
+    {
+      "app": "12_redact",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "3b5261e98579a6d7c4b819f78a95561b24ff6412d13aad9c911325b6d7ef258f"
+      },
+      "build": {
+        "elapsedMs": 2917.5,
+        "peakRssBytes": 176865280
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 1174.8,
+        "peakRssBytes": 176259072
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "13_sales",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 1180.9,
+        "peakRssBytes": 123600896
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 2082.5,
+        "peakRssBytes": 112820224
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "13_sales",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 13315.1,
+        "peakRssBytes": 354369536
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core expression",
+      "reason": "SHK-B001 unsupported Core expression",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "13_sales",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 5298.2,
+        "peakRssBytes": 204079104
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call Csv.columns",
+      "reason": "SHK-B001 unsupported Core call Csv.columns",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "13_sales",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 5262.9,
+        "peakRssBytes": 203292672
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call Csv.columns",
+      "reason": "SHK-B001 unsupported Core call Csv.columns",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "13_sales",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 9694.1,
+        "peakRssBytes": 295878656
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call Csv.columns",
+      "reason": "SHK-B001 unsupported Core call Csv.columns",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "14_billing",
+      "target": "interpreter",
+      "route": {
+        "actualRoute": null
+      },
+      "build": {
+        "elapsedMs": 525.5,
+        "peakRssBytes": 72925184
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "reason": "SHK-N001 unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "14_billing",
+      "target": "native",
+      "route": {
+        "actualRoute": null
+      },
+      "build": {
+        "elapsedMs": 524.5,
+        "peakRssBytes": 73547776
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "reason": "SHK-N001 unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "14_billing",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 504.3,
+        "peakRssBytes": 73105408
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "reason": "SHK-N001 unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "14_billing",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 464.9,
+        "peakRssBytes": 73285632
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "reason": "SHK-N001 unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "14_billing",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 413.1,
+        "peakRssBytes": 72794112
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "reason": "SHK-N001 unknown value 'std.time.add_days'; did you mean 'std.time.add'?",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "15_bigint",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 568.4,
+        "peakRssBytes": 74383360
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 599.5,
+        "peakRssBytes": 69959680
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "15_bigint",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 4561.5,
+        "peakRssBytes": 199589888
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 207.3,
+        "peakRssBytes": 3047424
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "15_bigint",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 646.6,
+        "peakRssBytes": 75005952
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown name 'BigInt@parse'",
+      "reason": "SHK-N001 unknown name 'BigInt@parse'",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-providers"
+      }
+    },
+    {
+      "app": "15_bigint",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 628.2,
+        "peakRssBytes": 74481664
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown name 'BigInt@parse'",
+      "reason": "SHK-N001 unknown name 'BigInt@parse'",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          642
+        ]
+      }
+    },
+    {
+      "app": "15_bigint",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "f6e2a1aee131f0655598dcffaf93a10e4394ad8b79c0f2a8c9c67eb52bb63f15"
+      },
+      "build": {
+        "elapsedMs": 3183.0,
+        "peakRssBytes": 184057856
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 1204.4,
+        "peakRssBytes": 165969920
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "16_optimize",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 2629.9,
+        "peakRssBytes": 183730176
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 160.1,
+        "peakRssBytes": 48005120
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "16_optimize",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 8284.9,
+        "peakRssBytes": 296796160
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core constructor",
+      "reason": "SHK-B001 unsupported Core constructor",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "16_optimize",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 7284.4,
+        "peakRssBytes": 264962048
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core constructor",
+      "reason": "SHK-B001 unsupported Core constructor",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "16_optimize",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 7296.8,
+        "peakRssBytes": 260259840
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core constructor",
+      "reason": "SHK-B001 unsupported Core constructor",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "16_optimize",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 8208.2,
+        "peakRssBytes": 291160064
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core constructor",
+      "reason": "SHK-B001 unsupported Core constructor",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "17_cleanup",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 207.3,
+        "peakRssBytes": 61538304
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 367.7,
+        "peakRssBytes": 59654144
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "17_cleanup",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 339.2,
+        "peakRssBytes": 71483392
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core verification ShapeMismatch(enum, Unit)",
+      "reason": "SHK-B001 unsupported Core verification ShapeMismatch(enum, Unit)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          656
+        ]
+      }
+    },
+    {
+      "app": "17_cleanup",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 290.6,
+        "peakRssBytes": 63127552
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: async function",
+      "reason": "SHK-B001 unsupported on the js target: async function",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-async"
+      }
+    },
+    {
+      "app": "17_cleanup",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 288.5,
+        "peakRssBytes": 63094784
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "17_cleanup",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 279.8,
+        "peakRssBytes": 65011712
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "18_queue",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 213.8,
+        "peakRssBytes": 63799296
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 518.4,
+        "peakRssBytes": 61292544
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "18_queue",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 306.4,
+        "peakRssBytes": 65994752
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core type Channel",
+      "reason": "SHK-B001 unsupported Core type Channel",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          589
+        ]
+      }
+    },
+    {
+      "app": "18_queue",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 295.9,
+        "peakRssBytes": 65306624
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: async function",
+      "reason": "SHK-B001 unsupported on the js target: async function",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-async"
+      }
+    },
+    {
+      "app": "18_queue",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 291.0,
+        "peakRssBytes": 65372160
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "18_queue",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 286.1,
+        "peakRssBytes": 65159168
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core type Channel",
+      "reason": "SHK-B001 unsupported Core type Channel",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          647
+        ]
+      }
+    },
+    {
+      "app": "19_codec",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 232.7,
+        "peakRssBytes": 66125824
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 378.9,
+        "peakRssBytes": 62865408
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "19_codec",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3351.4,
+        "peakRssBytes": 164118528
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 193.3,
+        "peakRssBytes": 2539520
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "19_codec",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "96dc44c6a498b782c21949fa1b51f76c76642585118559d6548af490e3244fa0"
+      },
+      "build": {
+        "elapsedMs": 2449.5,
+        "peakRssBytes": 162496512
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 345.6,
+        "peakRssBytes": 96239616
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "19_codec",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "813c383c1c4f8ab60a15c73eaa4e7e478832089c1b4000d2414104553ff30fd8"
+      },
+      "build": {
+        "elapsedMs": 2113.9,
+        "peakRssBytes": 159334400
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 122.5,
+        "peakRssBytes": 76480512
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "19_codec",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "19f00392c09ef0049d249e0c51b11261555171ee444144b49e7a54cba87361a5"
+      },
+      "build": {
+        "elapsedMs": 2238.4,
+        "peakRssBytes": 159662080
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 67.8,
+        "peakRssBytes": 44056576
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "20_search",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 252.6,
+        "peakRssBytes": 66191360
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 421.9,
+        "peakRssBytes": 62881792
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "20_search",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3479.8,
+        "peakRssBytes": 161923072
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 226.3,
+        "peakRssBytes": 2801664
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "20_search",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1876.4,
+        "peakRssBytes": 157417472
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "20_search",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1892.8,
+        "peakRssBytes": 159891456
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "20_search",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1903.4,
+        "peakRssBytes": 157581312
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/generator",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 208.8,
+        "peakRssBytes": 59326464
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 199.3,
+        "peakRssBytes": 59064320
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/generator",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3143.9,
+        "peakRssBytes": 158285824
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 194.7,
+        "peakRssBytes": 2048000
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/generator",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1814.3,
+        "peakRssBytes": 153403392
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core expression",
+      "reason": "SHK-B001 unsupported Core expression",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/generator",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1810.7,
+        "peakRssBytes": 157941760
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core expression",
+      "reason": "SHK-B001 unsupported Core expression",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "examples/generator",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1816.5,
+        "peakRssBytes": 157335552
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core expression",
+      "reason": "SHK-B001 unsupported Core expression",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "examples/iterators",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 179.6,
+        "peakRssBytes": 59736064
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 114.4,
+        "peakRssBytes": 47316992
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/iterators",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 1740.1,
+        "peakRssBytes": 157368320
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method try_fold",
+      "reason": "SHK-B001 unsupported Core method try_fold",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "examples/iterators",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1723.6,
+        "peakRssBytes": 154927104
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method try_fold",
+      "reason": "SHK-B001 unsupported Core method try_fold",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/iterators",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1763.1,
+        "peakRssBytes": 156090368
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method try_fold",
+      "reason": "SHK-B001 unsupported Core method try_fold",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/iterators",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1783.3,
+        "peakRssBytes": 156385280
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core method try_fold",
+      "reason": "SHK-B001 unsupported Core method try_fold",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/queues",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 190.0,
+        "peakRssBytes": 59834368
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 108.6,
+        "peakRssBytes": 47284224
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/queues",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 271.2,
+        "peakRssBytes": 62357504
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core Deque[Int]",
+      "reason": "SHK-B001 unsupported Core Deque[Int]",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "examples/queues",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 272.1,
+        "peakRssBytes": 62226432
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core Deque[Int]",
+      "reason": "SHK-B001 unsupported Core Deque[Int]",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/queues",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 288.4,
+        "peakRssBytes": 61800448
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core Deque[Int]",
+      "reason": "SHK-B001 unsupported Core Deque[Int]",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/queues",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 273.5,
+        "peakRssBytes": 61865984
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core Deque[Int]",
+      "reason": "SHK-B001 unsupported Core Deque[Int]",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/dijkstra",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 209.4,
+        "peakRssBytes": 61554688
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 109.2,
+        "peakRssBytes": 47333376
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dijkstra",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3296.4,
+        "peakRssBytes": 157843456
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 203.0,
+        "peakRssBytes": 2113536
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dijkstra",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1866.6,
+        "peakRssBytes": 157515776
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/dijkstra",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1950.4,
+        "peakRssBytes": 158597120
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/dijkstra",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1953.3,
+        "peakRssBytes": 155025408
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core ..<",
+      "reason": "SHK-B001 unsupported Core ..<",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/dyn_shapes",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 194.7,
+        "peakRssBytes": 60833792
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 188.8,
+        "peakRssBytes": 47300608
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dyn_shapes",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 1585.1,
+        "peakRssBytes": 119455744
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 194.0,
+        "peakRssBytes": 1998848
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dyn_shapes",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 250.7,
+        "peakRssBytes": 65372160
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: bootstrap numeric intrinsic",
+      "reason": "SHK-B001 unsupported on the js target: bootstrap numeric intrinsic",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-numeric-intrinsics"
+      }
+    },
+    {
+      "app": "examples/dyn_shapes",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "d676e476bd500419dab95697a38fd67fbdb52da6b6ecf0f510a1f34548c42a61"
+      },
+      "build": {
+        "elapsedMs": 196.5,
+        "peakRssBytes": 67043328
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 93.3,
+        "peakRssBytes": 66781184
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dyn_shapes",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "c9cb587200f3f75653a500cda4151df7acbb6839c5d34bf88db41fac4a66fdd7"
+      },
+      "build": {
+        "elapsedMs": 206.0,
+        "peakRssBytes": 71598080
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 24.5,
+        "peakRssBytes": 19480576
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/collections",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 179.7,
+        "peakRssBytes": 59604992
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 106.3,
+        "peakRssBytes": 47316992
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/collections",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3243.6,
+        "peakRssBytes": 158629888
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 198.5,
+        "peakRssBytes": 2048000
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/collections",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "72dfbdf87ec27c5153617f991679c328ba7fa6312e385aae7fac50506174de36"
+      },
+      "build": {
+        "elapsedMs": 2008.9,
+        "peakRssBytes": 153157632
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 77.1,
+        "peakRssBytes": 66748416
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/collections",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1889.9,
+        "peakRssBytes": 153878528
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support intrinsic value.cmp (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support intrinsic value.cmp (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "examples/collections",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "b51dc07fb40c832db4ace83f0e550667cb28a48446927272a8ac594f695bb158"
+      },
+      "build": {
+        "elapsedMs": 1905.5,
+        "peakRssBytes": 153665536
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 41.8,
+        "peakRssBytes": 22069248
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/readings",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 200.6,
+        "peakRssBytes": 60719104
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 108.0,
+        "peakRssBytes": 47300608
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/readings",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3493.2,
+        "peakRssBytes": 158449664
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 225.2,
+        "peakRssBytes": 2080768
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/readings",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "f17e109d7ef34d994941a4827729a5337c566f3c90dd83d95ca35df5649684d1"
+      },
+      "build": {
+        "elapsedMs": 2181.0,
+        "peakRssBytes": 156745728
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 64.5,
+        "peakRssBytes": 66502656
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/readings",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "59e3d2229f82ce79586edfee5d1b700b9039edf28c38243f9dffd8a78d6e062a"
+      },
+      "build": {
+        "elapsedMs": 2005.5,
+        "peakRssBytes": 157827072
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 110.6,
+        "peakRssBytes": 66961408
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/readings",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "49e9c9f23b52ba95a68b4a93498085cae5f8e7e1233a3addad42c6e5970b8556"
+      },
+      "build": {
+        "elapsedMs": 2072.7,
+        "peakRssBytes": 158777344
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 33.5,
+        "peakRssBytes": 24952832
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/exact",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 513.2,
+        "peakRssBytes": 73859072
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 506.9,
+        "peakRssBytes": 67895296
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/exact",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3980.3,
+        "peakRssBytes": 195887104
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 220.2,
+        "peakRssBytes": 2473984
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/exact",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 476.2,
+        "peakRssBytes": 72564736
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown name 'BigInt@parse'",
+      "reason": "SHK-N001 unknown name 'BigInt@parse'",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-providers"
+      }
+    },
+    {
+      "app": "examples/exact",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 495.6,
+        "peakRssBytes": 72630272
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-N001",
+      "message": "unknown name 'BigInt@parse'",
+      "reason": "SHK-N001 unknown name 'BigInt@parse'",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          642
+        ]
+      }
+    },
+    {
+      "app": "examples/exact",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "76d9dc0e6f7f31d4065b588a516b4f5af8f26ac2b1f6364f037b0415638b23fe"
+      },
+      "build": {
+        "elapsedMs": 2839.7,
+        "peakRssBytes": 179716096
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 1175.6,
+        "peakRssBytes": 165543936
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/text",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 190.4,
+        "peakRssBytes": 59015168
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 115.9,
+        "peakRssBytes": 47284224
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/text",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 3251.8,
+        "peakRssBytes": 159186944
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 214.9,
+        "peakRssBytes": 2048000
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/text",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "e77e8447593a1e45e3a9aa2d9227379c7eb91aea23dcdaa4894de969f16d1486"
+      },
+      "build": {
+        "elapsedMs": 2004.1,
+        "peakRssBytes": 155303936
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 51.4,
+        "peakRssBytes": 68157440
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/text",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "53df860ebac343d5eac34914c94ae46fb5f38a0a206f0cda7b2b4631f4de5861"
+      },
+      "build": {
+        "elapsedMs": 1804.0,
+        "peakRssBytes": 154238976
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 104.4,
+        "peakRssBytes": 66764800
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/text",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 1878.5,
+        "peakRssBytes": 155729920
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported WASI Unicode character properties",
+      "reason": "SHK-B001 unsupported WASI Unicode character properties",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "examples/effects",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 213.3,
+        "peakRssBytes": 59277312
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 113.6,
+        "peakRssBytes": 47284224
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/effects",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 262.9,
+        "peakRssBytes": 62701568
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call Console.capture",
+      "reason": "SHK-B001 unsupported Core call Console.capture",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657
+        ]
+      }
+    },
+    {
+      "app": "examples/effects",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 260.3,
+        "peakRssBytes": 62210048
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call Console.capture",
+      "reason": "SHK-B001 unsupported Core call Console.capture",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/effects",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 331.5,
+        "peakRssBytes": 68517888
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call Console.capture",
+      "reason": "SHK-B001 unsupported Core call Console.capture",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/effects",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 339.2,
+        "peakRssBytes": 68960256
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core call Console.capture",
+      "reason": "SHK-B001 unsupported Core call Console.capture",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          657,
+          637
+        ]
+      }
+    },
+    {
+      "app": "examples/typed-channels",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 190.3,
+        "peakRssBytes": 60538880
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 113.3,
+        "peakRssBytes": 47890432
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/typed-channels",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "unsupported",
+        "frontend": "stage2",
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 277.7,
+        "peakRssBytes": 62373888
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core type Channel",
+      "reason": "SHK-B001 unsupported Core type Channel",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          589
+        ]
+      }
+    },
+    {
+      "app": "examples/typed-channels",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 274.6,
+        "peakRssBytes": 61538304
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: async function",
+      "reason": "SHK-B001 unsupported on the js target: async function",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-async"
+      }
+    },
+    {
+      "app": "examples/typed-channels",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 260.8,
+        "peakRssBytes": 61636608
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support async state machine subset (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support async state machine subset (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          638
+        ]
+      }
+    },
+    {
+      "app": "examples/typed-channels",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 274.6,
+        "peakRssBytes": 61685760
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported Core type Channel",
+      "reason": "SHK-B001 unsupported Core type Channel",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          647
+        ]
+      }
+    },
+    {
+      "app": "examples/dataframe",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 1187.8,
+        "peakRssBytes": 123715584
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 133.4,
+        "peakRssBytes": 47841280
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dataframe",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 11573.5,
+        "peakRssBytes": 352026624
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 200.4,
+        "peakRssBytes": 2310144
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dataframe",
+      "target": "js",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "877eafa622494b70d6b0924726885c27c78c3479a9decada527a2127cdadb094"
+      },
+      "build": {
+        "elapsedMs": 5480.9,
+        "peakRssBytes": 205586432
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 76.4,
+        "peakRssBytes": 70828032
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/dataframe",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 5434.2,
+        "peakRssBytes": 203702272
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "wasm-gc does not support intrinsic value.cmp (core_unsupported)",
+      "reason": "SHK-B001 wasm-gc does not support intrinsic value.cmp (core_unsupported)",
+      "verdict": "known",
+      "owner": {
+        "issues": [
+          643
+        ]
+      }
+    },
+    {
+      "app": "examples/dataframe",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "5f87585c3dc30b0e192aa9c82674682a6198a3272d3a5bc9531a4c7e908f6961"
+      },
+      "build": {
+        "elapsedMs": 7717.8,
+        "peakRssBytes": 293076992
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 100.9,
+        "peakRssBytes": 82198528
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/battery",
+      "target": "interpreter",
+      "route": {
+        "command": "run",
+        "target": "interpreter",
+        "actualRoute": "legacy_fallback",
+        "frontend": null,
+        "reason": "core_unsupported"
+      },
+      "build": {
+        "elapsedMs": 220.6,
+        "peakRssBytes": 64045056
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 107.8,
+        "peakRssBytes": 47382528
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/battery",
+      "target": "native",
+      "route": {
+        "command": "build",
+        "target": "native",
+        "requestedPipeline": "core",
+        "requestedRoute": "core",
+        "actualRoute": "core",
+        "frontend": "stage2",
+        "reason": null,
+        "executableFormat": "mach-o",
+        "bundledRunner": false
+      },
+      "build": {
+        "elapsedMs": 1679.1,
+        "peakRssBytes": 122421248
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 197.0,
+        "peakRssBytes": 2015232
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/battery",
+      "target": "js",
+      "route": {
+        "actualRoute": null,
+        "frontend": "stage2"
+      },
+      "build": {
+        "elapsedMs": 371.2,
+        "peakRssBytes": 70959104
+      },
+      "phase": "build",
+      "status": "rejected",
+      "exitCode": 1,
+      "diagnosticCode": "SHK-B001",
+      "message": "unsupported on the js target: bootstrap numeric intrinsic",
+      "reason": "SHK-B001 unsupported on the js target: bootstrap numeric intrinsic",
+      "verdict": "known",
+      "owner": {
+        "triage": "new-issue-candidate",
+        "epic_context": 654,
+        "group": "js-numeric-intrinsics"
+      }
+    },
+    {
+      "app": "examples/battery",
+      "target": "wasm-gc",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "6a7e81c0c4c72d33940e0d7b0b689b5b2ef2a054a0a41855d668516fddfef97d"
+      },
+      "build": {
+        "elapsedMs": 321.4,
+        "peakRssBytes": 70975488
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 133.6,
+        "peakRssBytes": 66240512
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    },
+    {
+      "app": "examples/battery",
+      "target": "wasip2",
+      "route": {
+        "actualRoute": "stage2_direct",
+        "frontend": "stage2",
+        "artifactSha256": "3ff85ef7054b64aebed196826b1c2027363051cba63c0503f6dac93dec61c21a"
+      },
+      "build": {
+        "elapsedMs": 357.0,
+        "peakRssBytes": 75628544
+      },
+      "phase": "run",
+      "exitCode": 0,
+      "diagnosticCode": null,
+      "run": {
+        "elapsedMs": 34.0,
+        "peakRssBytes": 21315584
+      },
+      "status": "pass",
+      "reason": null,
+      "verdict": "ok",
+      "owner": {}
+    }
+  ]
+}

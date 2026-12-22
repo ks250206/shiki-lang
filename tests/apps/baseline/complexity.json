@@ -1,0 +1,2004 @@
+{
+  "schemaVersion": 2,
+  "mode": "baseline",
+  "limit": 1.5,
+  "host": {
+    "gitSha": "e57a900321e912619e546efd6176eae1f201e0a6",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "cpu": "arm",
+    "cores": 14,
+    "profile": "release",
+    "flags": {
+      "SHIKI_OPT_DISABLE": null,
+      "SHIKI_NATIVE_OPT_ENABLE": null,
+      "SHIKI_NATIVE_OPT_DISABLE": null,
+      "SHIKI_CRANELIFT_OPT_LEVEL": null,
+      "CC": null,
+      "CFLAGS": null,
+      "RUSTFLAGS": null,
+      "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": null
+    },
+    "rssSource": "wait4",
+    "cliSha256": "beeba13098ecec3076d35da3d3fd8c374080e89a05d60720a82ab415ce53f65f",
+    "stage2Sha256": "802116523f9ba4c31711cba0740d20a304dd4541ce4ef19fb8577ef3926238f9"
+  },
+  "superlinear": [
+    "field_push",
+    "spread_push",
+    "method_push",
+    "destructure_push",
+    "take_field_push",
+    "field_index_set",
+    "field_string_append",
+    "tuple_push",
+    "option_push",
+    "nested_array_push",
+    "map_get_insert",
+    "map_upsert",
+    "map_update",
+    "cell_get_set",
+    "array_swap",
+    "array_pop",
+    "array_take_last",
+    "ascii_slice",
+    "utf8_slice",
+    "string_len_loop",
+    "interpolate_append",
+    "prepend",
+    "json_escaped_text"
+  ],
+  "linear": [
+    "control_local_push",
+    "control_single_field_push",
+    "control_cell_update",
+    "control_map_remove_insert",
+    "control_string_append",
+    "control_chars",
+    "control_split_join"
+  ],
+  "inconclusive": [],
+  "problems": [],
+  "workloads": [
+    {
+      "workload": "field_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.996,
+        "opcode_count": 0.999,
+        "time": 2.497
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25250292,
+          100500292,
+          401000293,
+          1602000293
+        ],
+        "opcode_count": [
+          7513,
+          15013,
+          30014,
+          60014
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        729000,
+        2864000,
+        20309000,
+        121577000
+      ],
+      "timeAttemptsNs": [
+        [
+          729000,
+          2864000,
+          20309000,
+          121577000
+        ]
+      ]
+    },
+    {
+      "workload": "spread_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.996,
+        "opcode_count": 0.999,
+        "time": 2.498
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25250292,
+          100500292,
+          401000293,
+          1602000293
+        ],
+        "opcode_count": [
+          7513,
+          15013,
+          30014,
+          60014
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        743000,
+        2889000,
+        20398000,
+        124479000
+      ],
+      "timeAttemptsNs": [
+        [
+          743000,
+          2889000,
+          20398000,
+          124479000
+        ]
+      ]
+    },
+    {
+      "workload": "method_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.996,
+        "opcode_count": 0.999,
+        "time": 2.465
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25250292,
+          100500292,
+          401000293,
+          1602000293
+        ],
+        "opcode_count": [
+          7513,
+          15013,
+          30014,
+          60014
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        760000,
+        2909000,
+        18790000,
+        121478000
+      ],
+      "timeAttemptsNs": [
+        [
+          760000,
+          2909000,
+          18790000,
+          121478000
+        ]
+      ]
+    },
+    {
+      "workload": "destructure_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.996,
+        "opcode_count": 0.999,
+        "time": 2.505
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25250292,
+          100500292,
+          401000293,
+          1602000293
+        ],
+        "opcode_count": [
+          7513,
+          15013,
+          30014,
+          60014
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        740000,
+        2873000,
+        20268000,
+        125770000
+      ],
+      "timeAttemptsNs": [
+        [
+          740000,
+          2873000,
+          20268000,
+          125770000
+        ]
+      ]
+    },
+    {
+      "workload": "take_field_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.996,
+        "opcode_count": 0.999,
+        "time": 2.417
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25250292,
+          100500292,
+          401000293,
+          1602000293
+        ],
+        "opcode_count": [
+          10013,
+          20013,
+          40014,
+          80014
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        863000,
+        3033000,
+        20436000,
+        121598000
+      ],
+      "timeAttemptsNs": [
+        [
+          863000,
+          3033000,
+          20436000,
+          121598000
+        ]
+      ]
+    },
+    {
+      "workload": "field_index_set",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.998,
+        "opcode_count": 0.998,
+        "time": 2.61
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          50000000,
+          200000000,
+          800000000,
+          3200000000
+        ],
+        "payload_bytes": [
+          50269092,
+          200523476,
+          801057421,
+          3202138797
+        ],
+        "opcode_count": [
+          7533,
+          15034,
+          30037,
+          60039
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        1131000,
+        6790000,
+        66684000,
+        219778000
+      ],
+      "timeAttemptsNs": [
+        [
+          1131000,
+          6790000,
+          66684000,
+          219778000
+        ]
+      ]
+    },
+    {
+      "workload": "field_string_append",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.98,
+        "opcode_count": 1.0,
+        "time": 1.588
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          12507500,
+          50015000,
+          200030000,
+          800060000
+        ],
+        "payload_bytes": [
+          13103092,
+          51205593,
+          202410593,
+          804820593
+        ],
+        "opcode_count": [
+          20014,
+          40015,
+          80015,
+          160015
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        831000,
+        2119000,
+        6114000,
+        22896000
+      ],
+      "timeAttemptsNs": [
+        [
+          831000,
+          2119000,
+          6114000,
+          22896000
+        ]
+      ]
+    },
+    {
+      "workload": "tuple_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.996,
+        "opcode_count": 0.999,
+        "time": 2.498
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25250292,
+          100500292,
+          401000293,
+          1602000293
+        ],
+        "opcode_count": [
+          7513,
+          15013,
+          30014,
+          60014
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        731000,
+        2779000,
+        18826000,
+        123895000
+      ],
+      "timeAttemptsNs": [
+        [
+          731000,
+          2779000,
+          18826000,
+          123895000
+        ]
+      ]
+    },
+    {
+      "workload": "option_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.996,
+        "opcode_count": 1.0,
+        "time": 2.354
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25250292,
+          100500292,
+          401000293,
+          1602000293
+        ],
+        "opcode_count": [
+          12514,
+          25014,
+          50015,
+          100015
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        956000,
+        3290000,
+        21698000,
+        117395000
+      ],
+      "timeAttemptsNs": [
+        [
+          956000,
+          3290000,
+          21698000,
+          117395000
+        ]
+      ]
+    },
+    {
+      "workload": "nested_array_push",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 2.0,
+        "opcode_count": 1.0,
+        "time": 2.415
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24980000,
+          99960000,
+          399920000,
+          1599840000
+        ],
+        "payload_bytes": [
+          25020532,
+          100040533,
+          400080533,
+          1600160533
+        ],
+        "opcode_count": [
+          20019,
+          40020,
+          80020,
+          160020
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        943000,
+        2843000,
+        23758000,
+        123027000
+      ],
+      "timeAttemptsNs": [
+        [
+          943000,
+          2843000,
+          23758000,
+          123027000
+        ]
+      ]
+    },
+    {
+      "workload": "map_get_insert",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.992,
+        "opcode_count": 1.0,
+        "time": 2.028
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24980096,
+          99960096,
+          399920096,
+          1599840096
+        ],
+        "payload_bytes": [
+          25501028,
+          101001029,
+          402001029,
+          1604001029
+        ],
+        "opcode_count": [
+          45015,
+          90016,
+          180016,
+          360016
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        2393000,
+        5846000,
+        28708000,
+        152534000
+      ],
+      "timeAttemptsNs": [
+        [
+          2393000,
+          5846000,
+          28708000,
+          152534000
+        ]
+      ]
+    },
+    {
+      "workload": "map_upsert",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.001,
+        "payload_bytes": 1.989,
+        "opcode_count": 1.0,
+        "time": 1.984
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24940128,
+          99880128,
+          399760128,
+          1599520128
+        ],
+        "payload_bytes": [
+          25701028,
+          101401029,
+          402801029,
+          1605601029
+        ],
+        "opcode_count": [
+          55011,
+          110012,
+          220012,
+          440012
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        2702000,
+        6479000,
+        30692000,
+        157494000
+      ],
+      "timeAttemptsNs": [
+        [
+          2702000,
+          6479000,
+          30692000,
+          157494000
+        ]
+      ]
+    },
+    {
+      "workload": "map_update",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.988,
+        "opcode_count": 1.0,
+        "time": 2.002
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24980096,
+          99960096,
+          399920096,
+          1599840096
+        ],
+        "payload_bytes": [
+          25741412,
+          101481413,
+          402961413,
+          1605921413
+        ],
+        "opcode_count": [
+          50039,
+          100040,
+          200040,
+          400040
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        2466000,
+        6005000,
+        29598000,
+        147793000
+      ],
+      "timeAttemptsNs": [
+        [
+          2466000,
+          6005000,
+          29598000,
+          147793000
+        ]
+      ]
+    },
+    {
+      "workload": "cell_get_set",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 2.0,
+        "opcode_count": 0.999,
+        "time": 2.536
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          24990000,
+          99980000,
+          399960000,
+          1599920000
+        ],
+        "payload_bytes": [
+          25010244,
+          100020244,
+          400040245,
+          1600080245
+        ],
+        "opcode_count": [
+          7513,
+          15013,
+          30014,
+          60014
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        650000,
+        2622000,
+        18862000,
+        118106000
+      ],
+      "timeAttemptsNs": [
+        [
+          650000,
+          2622000,
+          18862000,
+          118106000
+        ]
+      ]
+    },
+    {
+      "workload": "array_swap",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 2.0,
+        "opcode_count": 0.995,
+        "time": 2.571
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          49980000,
+          199960000,
+          799920000,
+          3199840000
+        ],
+        "payload_bytes": [
+          50008996,
+          200003380,
+          800017325,
+          3200058701
+        ],
+        "opcode_count": [
+          2531,
+          5032,
+          10035,
+          20037
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        1172000,
+        6651000,
+        58470000,
+        215926000
+      ],
+      "timeAttemptsNs": [
+        [
+          1172000,
+          6651000,
+          58470000,
+          215926000
+        ]
+      ]
+    },
+    {
+      "workload": "array_pop",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 0.0,
+        "payload_bytes": 1.991,
+        "opcode_count": 1.138,
+        "time": 1.901
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        500,
+        1000,
+        2000,
+        4000
+      ],
+      "counters": {
+        "copy_bytes": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "payload_bytes": [
+          1279235,
+          4988516,
+          20166252,
+          79913316
+        ],
+        "opcode_count": [
+          7633,
+          16926,
+          37267,
+          81278
+        ]
+      },
+      "timeSizes": [
+        500,
+        1000,
+        2000,
+        4000
+      ],
+      "timesNs": [
+        1889000,
+        6756000,
+        25398000,
+        98221000
+      ],
+      "timeAttemptsNs": [
+        [
+          1889000,
+          6756000,
+          25398000,
+          98221000
+        ]
+      ]
+    },
+    {
+      "workload": "array_take_last",
+      "issue": 659,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 0.0,
+        "payload_bytes": 1.999,
+        "opcode_count": 1.155,
+        "time": 1.893
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        500,
+        1000,
+        2000,
+        4000
+      ],
+      "counters": {
+        "copy_bytes": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "payload_bytes": [
+          1255235,
+          4940516,
+          20070252,
+          79721316
+        ],
+        "opcode_count": [
+          6632,
+          14925,
+          33266,
+          73277
+        ]
+      },
+      "timeSizes": [
+        500,
+        1000,
+        2000,
+        4000
+      ],
+      "timesNs": [
+        1927000,
+        6609000,
+        25683000,
+        97179000
+      ],
+      "timeAttemptsNs": [
+        [
+          1927000,
+          6609000,
+          25683000,
+          97179000
+        ]
+      ]
+    },
+    {
+      "workload": "ascii_slice",
+      "issue": 660,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "time"
+      ],
+      "exponents": {
+        "copy_bytes": 0.985,
+        "payload_bytes": 0.995,
+        "opcode_count": 0.995,
+        "time": 1.946
+      },
+      "timeScaling": "superlinear",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          72530,
+          142530,
+          282530,
+          562530
+        ],
+        "payload_bytes": [
+          308340,
+          613340,
+          1223341,
+          2443341
+        ],
+        "opcode_count": [
+          20265,
+          40266,
+          80269,
+          160273
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        5411000,
+        20344000,
+        78397000,
+        309253000
+      ],
+      "timeAttemptsNs": [
+        [
+          5355000,
+          20446000,
+          78718000,
+          307267000
+        ],
+        [
+          9974000,
+          20428000,
+          78174000,
+          311150000
+        ],
+        [
+          5411000,
+          20344000,
+          78397000,
+          309253000
+        ]
+      ]
+    },
+    {
+      "workload": "utf8_slice",
+      "issue": 660,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "time"
+      ],
+      "exponents": {
+        "copy_bytes": 0.986,
+        "payload_bytes": 0.996,
+        "opcode_count": 0.995,
+        "time": 1.898
+      },
+      "timeScaling": "superlinear",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          75038,
+          147538,
+          292538,
+          582538
+        ],
+        "payload_bytes": [
+          310843,
+          618343,
+          1233344,
+          2463344
+        ],
+        "opcode_count": [
+          20267,
+          40268,
+          80271,
+          160275
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        6055000,
+        21004000,
+        81169000,
+        309727000
+      ],
+      "timeAttemptsNs": [
+        [
+          5332000,
+          23974000,
+          78572000,
+          310311000
+        ],
+        [
+          5339000,
+          20215000,
+          78515000,
+          309524000
+        ],
+        [
+          6055000,
+          21004000,
+          81169000,
+          309727000
+        ]
+      ]
+    },
+    {
+      "workload": "string_len_loop",
+      "issue": 660,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "time"
+      ],
+      "exponents": {
+        "copy_bytes": 0.96,
+        "payload_bytes": 0.956,
+        "opcode_count": 0.979,
+        "time": 2.003
+      },
+      "timeScaling": "superlinear",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          11028,
+          21028,
+          41028,
+          81028
+        ],
+        "payload_bytes": [
+          17804,
+          33805,
+          65805,
+          129805
+        ],
+        "opcode_count": [
+          5275,
+          10286,
+          20306,
+          40346
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        6190000,
+        24951000,
+        99973000,
+        398640000
+      ],
+      "timeAttemptsNs": [
+        [
+          6218000,
+          24751000,
+          99905000,
+          397752000
+        ],
+        [
+          6196000,
+          24857000,
+          99374000,
+          397750000
+        ],
+        [
+          6190000,
+          24951000,
+          99973000,
+          398640000
+        ]
+      ]
+    },
+    {
+      "workload": "interpolate_append",
+      "issue": 660,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 1.995,
+        "opcode_count": 1.0,
+        "time": 1.657
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          37507524,
+          150015024,
+          600030024,
+          2400060024
+        ],
+        "payload_bytes": [
+          37972492,
+          150944993,
+          601889993,
+          2403779993
+        ],
+        "opcode_count": [
+          55012,
+          110013,
+          220013,
+          440013
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        2708000,
+        6631000,
+        20268000,
+        85823000
+      ],
+      "timeAttemptsNs": [
+        [
+          2708000,
+          6631000,
+          20268000,
+          85823000
+        ]
+      ]
+    },
+    {
+      "workload": "prepend",
+      "issue": 660,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "copy_bytes",
+        "payload_bytes"
+      ],
+      "exponents": {
+        "copy_bytes": 2.0,
+        "payload_bytes": 2.0,
+        "opcode_count": 1.0,
+        "time": 1.506
+      },
+      "timeScaling": "unconfirmed",
+      "sizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "counters": {
+        "copy_bytes": [
+          12507476,
+          50014976,
+          200029976,
+          800059976
+        ],
+        "payload_bytes": [
+          12503272,
+          50005773,
+          200010773,
+          800020773
+        ],
+        "opcode_count": [
+          10012,
+          20013,
+          40013,
+          80013
+        ]
+      },
+      "timeSizes": [
+        5000,
+        10000,
+        20000,
+        40000
+      ],
+      "timesNs": [
+        470000,
+        1126000,
+        3073000,
+        10912000
+      ],
+      "timeAttemptsNs": [
+        [
+          470000,
+          1126000,
+          3073000,
+          10912000
+        ]
+      ]
+    },
+    {
+      "workload": "json_escaped_text",
+      "issue": 660,
+      "control": false,
+      "status": "measured",
+      "scaling": "superlinear",
+      "exceeded": [
+        "time"
+      ],
+      "exponents": {
+        "copy_bytes": 0.997,
+        "payload_bytes": 0.999,
+        "opcode_count": 0.999,
+        "time": 1.882
+      },
+      "timeScaling": "superlinear",
+      "sizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "counters": {
+        "copy_bytes": [
+          114517,
+          228221,
+          455629,
+          910445
+        ],
+        "payload_bytes": [
+          1946602,
+          3954462,
+          8051111,
+          15443335
+        ],
+        "opcode_count": [
+          180379,
+          360389,
+          720410,
+          1440450
+        ]
+      },
+      "timeSizes": [
+        2500,
+        5000,
+        10000,
+        20000
+      ],
+      "timesNs": [
+        19128000,
+        66804000,
+        247903000,
+        955048000
+      ],
+      "timeAttemptsNs": [
+        [
+          18648000,
+          65350000,
+          246796000,
+          946353000
+        ],
+        [
+          18855000,
+          66025000,
+          243745000,
+          950278000
+        ],
+        [
+          19128000,
+          66804000,
+          247903000,
+          955048000
+        ]
+      ]
+    },
+    {
+      "workload": "control_local_push",
+      "issue": 659,
+      "control": true,
+      "status": "measured",
+      "scaling": "linear",
+      "exceeded": [],
+      "exponents": {
+        "copy_bytes": 0.0,
+        "payload_bytes": 0.994,
+        "opcode_count": 0.076,
+        "time": 0.998
+      },
+      "timeScaling": "linear",
+      "sizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "counters": {
+        "copy_bytes": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "payload_bytes": [
+          218653,
+          327893,
+          737533,
+          1659230
+        ],
+        "opcode_count": [
+          35,
+          36,
+          38,
+          41
+        ]
+      },
+      "timeSizes": [
+        160000,
+        320000,
+        640000,
+        1280000
+      ],
+      "timesNs": [
+        1805000,
+        3806000,
+        7377000,
+        14511000
+      ],
+      "timeAttemptsNs": [
+        [
+          1805000,
+          3806000,
+          7377000,
+          14511000
+        ]
+      ]
+    },
+    {
+      "workload": "control_single_field_push",
+      "issue": 659,
+      "control": true,
+      "status": "measured",
+      "scaling": "linear",
+      "exceeded": [],
+      "exponents": {
+        "copy_bytes": 0.0,
+        "payload_bytes": 0.998,
+        "opcode_count": 1.0,
+        "time": 0.991
+      },
+      "timeScaling": "linear",
+      "sizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "counters": {
+        "copy_bytes": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "payload_bytes": [
+          1178701,
+          2247941,
+          4577581,
+          9339278
+        ],
+        "opcode_count": [
+          40037,
+          80038,
+          160040,
+          320043
+        ]
+      },
+      "timeSizes": [
+        40000,
+        80000,
+        160000,
+        320000
+      ],
+      "timesNs": [
+        1740000,
+        3342000,
+        6757000,
+        13576000
+      ],
+      "timeAttemptsNs": [
+        [
+          1740000,
+          3342000,
+          6757000,
+          13576000
+        ]
+      ]
+    },
+    {
+      "workload": "control_cell_update",
+      "issue": 659,
+      "control": true,
+      "status": "measured",
+      "scaling": "linear",
+      "exceeded": [],
+      "exponents": {
+        "copy_bytes": 0.0,
+        "payload_bytes": 0.994,
+        "opcode_count": 1.0,
+        "time": 0.997
+      },
+      "timeScaling": "linear",
+      "sizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "counters": {
+        "copy_bytes": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "payload_bytes": [
+          218701,
+          327941,
+          737581,
+          1659278
+        ],
+        "opcode_count": [
+          40037,
+          80038,
+          160040,
+          320043
+        ]
+      },
+      "timeSizes": [
+        40000,
+        80000,
+        160000,
+        320000
+      ],
+      "timesNs": [
+        1308000,
+        2554000,
+        5159000,
+        10354000
+      ],
+      "timeAttemptsNs": [
+        [
+          1308000,
+          2554000,
+          5159000,
+          10354000
+        ]
+      ]
+    },
+    {
+      "workload": "control_map_remove_insert",
+      "issue": 659,
+      "control": true,
+      "status": "measured",
+      "scaling": "linear",
+      "exceeded": [],
+      "exponents": {
+        "copy_bytes": 1.0,
+        "payload_bytes": 1.0,
+        "opcode_count": 1.0,
+        "time": 0.998
+      },
+      "timeScaling": "linear",
+      "sizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "counters": {
+        "copy_bytes": [
+          2879520,
+          5759520,
+          11519520,
+          23039520
+        ],
+        "payload_bytes": [
+          4973189,
+          9988965,
+          20074469,
+          39711430
+        ],
+        "opcode_count": [
+          220092,
+          440100,
+          880108,
+          1760113
+        ]
+      },
+      "timeSizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "timesNs": [
+        9067000,
+        17987000,
+        35922000,
+        72290000
+      ],
+      "timeAttemptsNs": [
+        [
+          9067000,
+          17987000,
+          35922000,
+          72290000
+        ]
+      ]
+    },
+    {
+      "workload": "control_string_append",
+      "issue": 660,
+      "control": true,
+      "status": "measured",
+      "scaling": "linear",
+      "exceeded": [],
+      "exponents": {
+        "copy_bytes": 1.0,
+        "payload_bytes": 1.0,
+        "opcode_count": 1.0,
+        "time": 0.996
+      },
+      "timeScaling": "linear",
+      "sizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "counters": {
+        "copy_bytes": [
+          40024,
+          80024,
+          160024,
+          320024
+        ],
+        "payload_bytes": [
+          504773,
+          1009349,
+          2018501,
+          4036806
+        ],
+        "opcode_count": [
+          40013,
+          80013,
+          160013,
+          320014
+        ]
+      },
+      "timeSizes": [
+        40000,
+        80000,
+        160000,
+        320000
+      ],
+      "timesNs": [
+        1729000,
+        3333000,
+        6932000,
+        13536000
+      ],
+      "timeAttemptsNs": [
+        [
+          1729000,
+          3333000,
+          6932000,
+          13536000
+        ]
+      ]
+    },
+    {
+      "workload": "control_chars",
+      "issue": 660,
+      "control": true,
+      "status": "measured",
+      "scaling": "linear",
+      "exceeded": [],
+      "exponents": {
+        "copy_bytes": 0.989,
+        "payload_bytes": 0.988,
+        "opcode_count": 0.995,
+        "time": 0.997
+      },
+      "timeScaling": "linear",
+      "sizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "counters": {
+        "copy_bytes": [
+          41028,
+          81028,
+          161028,
+          321028
+        ],
+        "payload_bytes": [
+          65805,
+          129805,
+          257805,
+          513806
+        ],
+        "opcode_count": [
+          20305,
+          40345,
+          80425,
+          160586
+        ]
+      },
+      "timeSizes": [
+        160000,
+        320000,
+        640000,
+        1280000
+      ],
+      "timesNs": [
+        1320000,
+        2639000,
+        5110000,
+        10590000
+      ],
+      "timeAttemptsNs": [
+        [
+          1320000,
+          2639000,
+          5110000,
+          10590000
+        ]
+      ]
+    },
+    {
+      "workload": "control_split_join",
+      "issue": 660,
+      "control": true,
+      "status": "measured",
+      "scaling": "linear",
+      "exceeded": [],
+      "exponents": {
+        "copy_bytes": 0.997,
+        "payload_bytes": 0.994,
+        "opcode_count": 0.999,
+        "time": 1.012
+      },
+      "timeScaling": "linear",
+      "sizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "counters": {
+        "copy_bytes": [
+          80552,
+          160552,
+          320552,
+          640552
+        ],
+        "payload_bytes": [
+          1643429,
+          2521261,
+          5615045,
+          12519526
+        ],
+        "opcode_count": [
+          100378,
+          200459,
+          400621,
+          800944
+        ]
+      },
+      "timeSizes": [
+        20000,
+        40000,
+        80000,
+        160000
+      ],
+      "timesNs": [
+        2806000,
+        5715000,
+        11593000,
+        22972000
+      ],
+      "timeAttemptsNs": [
+        [
+          2806000,
+          5715000,
+          11593000,
+          22972000
+        ]
+      ]
+    }
+  ]
+}

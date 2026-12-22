@@ -1,0 +1,11 @@
+<h1>式 <b>Shiki</b></h1>
+<p>Hello <code>a &lt; b &amp;&amp; c</code> &amp; 😀</p>
+<ul>
+<li>one</li>
+<li><b>二</b></li>
+</ul>
+<h2>End</h2>
+<pre>
+&lt;raw&gt; **x**
+</pre>
+(3, 9, "STRASSE", "àé")

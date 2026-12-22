@@ -291,6 +291,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
                 )
             )
         });
+    let mut prefix = String::new();
     let adapter = user_c::stage(dir, &input.core, policy).map_err(|(span, message)| {
         location(span);
         (7, message)
@@ -298,15 +299,21 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     let mut dispatch = String::new();
     let mut needs_archive = !adapter.is_empty();
     if providers {
-        // std.wire dispatches multiple domains internally. Only count callers.
+        // Inlining can move a provider literal into user code. Its span still
+        // identifies the facade. Ignore std.wire's own domain checks and
+        // unrelated strings in user code so unused providers stay unlinked.
+        let facades: std::collections::BTreeSet<_> = input
+            .core
+            .modules
+            .iter()
+            .filter(|m| m.name.starts_with("std.") && m.name != "std.wire")
+            .map(|m| m.span.file)
+            .collect();
         let mut domains = std::collections::BTreeSet::new();
         for f in &input.core.functions {
-            let module = &input.core.modules[f.signature.module.0].name;
-            if !module.starts_with("std.") || module == "std.wire" {
-                continue;
-            }
             for i in f.blocks.iter().flat_map(|b| &b.instructions) {
                 if let ir::core::Op::Text(domain) = &i.op
+                    && facades.contains(&i.result.span.file)
                     && matches!(
                         domain.as_str(),
                         "crypto"
@@ -326,6 +333,9 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         }
         dispatch.push_str("\nstatic U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuffer *out) {\n");
         for domain in &domains {
+            if domain.as_str() == "exact" {
+                prefix.push_str("#define SHIKI_EXACT 1\n");
+            }
             let len = domain.len();
             dispatch.push_str(&format!(r#"    extern U shiki_provider_v1_packet_{domain}(const unsigned char *, size_t, ProviderBuffer *);
     if (n >= 4 + {len} && p[0] == {len} && !p[1] && !p[2] && !p[3] && !memcmp(p + 4, "{domain}", {len}))
@@ -375,7 +385,6 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         }
     });
     let mut source = std::borrow::Cow::Borrowed(shiki_rt::c_runtime_source());
-    let mut prefix = String::new();
     if imports.tasks {
         // ADR 0352. A task may run on any thread, so counters are atomic.
         prefix.push_str("#define SHIKI_TASKS 1\n");

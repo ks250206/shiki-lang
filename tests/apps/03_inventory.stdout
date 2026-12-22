@@ -1,0 +1,7 @@
+ok total=10.3
+reject short A1: want 7, have 6
+reject unknown sku ZZ
+reject bad json: JSON byte 29: lines: missing field qty
+reject bad json: JSON byte 7: expected ','
+A1 {"note":null,"price":2.5,"qty":6,"sku":"A1","tags":["電池","x"]}
+B2 {"note":"q\"uote\n","price":0.1,"qty":0,"sku":"B2","tags":[]}

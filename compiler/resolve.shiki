@@ -303,6 +303,11 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut selected: Map[String, String] = Map.new()
   for imp in program.imports {
     let site = at(file, imp.alias.span)
+    // Its packet functions trust the bundled modules to pass valid UTF-8.
+    // Other code only gets the Bytes and ByteBuf that with_octets adds.
+    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
+      return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
+    }
     if l.active.contains(imp.path) {
       return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
     }
@@ -846,6 +851,18 @@ fn macro_visibility_follows_the_package_boundary() {
   let err = load([entry, foreign]).unwrap_err()
   assert err.code == "SHK-N004" && err.message == "macro 'd.inc!' is package-internal (pub(pkg))"
   assert load([("@", "import dep.{inc}\nfn main() {}"), foreign]).unwrap_err().code == "SHK-N004"
+}
+
+@test
+fn only_bundled_modules_import_octets() {
+  let octets = ("std.octets", "module std.octets\npub struct Bytes { raw: Int }\npub struct ByteBuf { raw: Int }\npub fn packet_text(data: Bytes) -> String { \"\" }")
+  let wire = ("std.wire", "module std.wire\nimport std.octets\npub fn text(data: Bytes) -> String { octets.packet_text(data) }")
+  let dep = ("dep", "module dep\nimport std.octets.{packet_text}")
+  assert load([("@", "import std.wire\nfn f(x: Bytes) -> String { wire.text(x) }"), wire, octets]).is_ok()
+  for source in ["import std.octets", "import std.octets as o", "pub import std.octets.{Bytes}", "import dep"] {
+    let err = load([("@", source), dep, octets]).unwrap_err()
+    assert err.code == "SHK-I002" && err.message == "cannot import 'std.octets': not found"
+  }
 }
 
 @test

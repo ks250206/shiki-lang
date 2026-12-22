@@ -1,0 +1,31 @@
+// Issue #618: an input chosen to favour smaller objects. 2^17 leaves stay
+// live while they are read four times, far beyond the L2 cache.
+struct Point {
+  x: Int
+  y: Int
+}
+enum Tree {
+  Leaf(Point)
+  Branch(Tree, Tree)
+}
+fn grow(depth: Int, seed: Int) -> Tree {
+  if depth == 0 {
+    Tree.Leaf(Point { x: seed, y: seed + 1 })
+  } else {
+    Tree.Branch(grow(depth - 1, seed * 2), grow(depth - 1, seed * 2 + 1))
+  }
+}
+fn sum(tree: Tree) -> Int {
+  match tree {
+    Tree.Leaf(p) => p.x + p.y,
+    Tree.Branch(l, r) => sum(l) + sum(r),
+  }
+}
+fn main() effects { Console } {
+  let tree = grow(17, 0)
+  let mut total = 0
+  for i in 0..<4 {
+    total += sum(tree) * (i + 1)
+  }
+  println(total)
+}

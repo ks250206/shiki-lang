@@ -1,0 +1,27 @@
+{
+  "superlinear": {
+    "field_push": 659,
+    "spread_push": 659,
+    "method_push": 659,
+    "destructure_push": 659,
+    "take_field_push": 659,
+    "field_index_set": 659,
+    "field_string_append": 659,
+    "tuple_push": 659,
+    "option_push": 659,
+    "nested_array_push": 659,
+    "map_get_insert": 659,
+    "map_upsert": 659,
+    "map_update": 659,
+    "cell_get_set": 659,
+    "array_swap": 659,
+    "array_pop": 659,
+    "array_take_last": 659,
+    "ascii_slice": 660,
+    "utf8_slice": 660,
+    "string_len_loop": 660,
+    "interpolate_append": 660,
+    "prepend": 660,
+    "json_escaped_text": 660
+  }
+}
