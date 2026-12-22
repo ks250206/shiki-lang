@@ -53,7 +53,7 @@ fn main() effects { Console } {
 id=0007 hex=ff price=3.50
 ```
 
-Fields require `Display`. Add `@derive(Display)` to a struct to show its value. Use `:.2f` for two decimal places on an `F64`, `:x`, `:X`, `:o` or `:b` for integer bases, and `:>8` or `:<8` to align a value in eight columns. You can nest expressions, as in `f"outer={f"inner={name}"}"`.
+Fields require `Display`. Add `@derive(Display)` to a struct to show its value. Use `:.2f` for two decimal places on an `F64`, `:x`, `:X`, `:o` or `:b` for integer bases, and `:>8` or `:<8` to align a value in eight columns. A width without `<` or `>` aligns to the right. Write a width before a precision, as in `:8.2`; `:08.2` pads with zeros after the sign. `:,` separates the integer digits into groups of three, and combines with a width and a precision, as in `:>12,.2`. You can nest expressions, as in `f"outer={f"inner={name}"}"`.
 
 ## Multiline and raw strings
 

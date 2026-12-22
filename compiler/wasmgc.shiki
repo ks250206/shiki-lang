@@ -1378,6 +1378,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let (ready, depth) = depth_fn(b, t)
         return Ok(put(get(ready, xs[0]), [call(depth), i32c(VALUE_DEPTH_LIMIT), I32_LT_U]))
       }
+      if name == "f64.bits" {
+        return Ok(put(get(b, xs[0]), [I64_REINTERPRET]))
+      }
       if name == "value.eq" || name == "value.cmp" {
         let eq = name == "value.eq"
         let (ready, f) = structural(b, local_ty(b, xs[0]), eq, span)?
@@ -2138,7 +2141,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       raw_get(0), raw_get(1), compare_op("lt", true), IF_I32, i32c(-1), ELSE,
       raw_get(0), raw_get(1), compare_op("gt", true), IF_I32, i32c(1), ELSE,
       raw_get(1), sign, raw_get(0), sign, I32_SUB, END, END, END])
-  } else if t == ir.Ty.Octets || t == ir.Ty.String && (b.x.wasi || b.x.library) {
+  } else if t == ir.Ty.Octets || t == ir.Ty.String {
     let a = index_of(b.t, t)
     let j = raw_get(2)
     o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, array_get_u(a), raw_get(1), j, array_get_u(a), I32_SUB, ltee(5), IF, if eq { i32c(0) } else { flat([raw_get(5), i32c(0), [0x48], IF_I32, i32c(-1), ELSE, i32c(1), END]) }, RETURN, END, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4), I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END])
@@ -2280,6 +2283,12 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
         o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
         let h = Helper { code: o.concat(END), ..b.x.helpers[slot_at] }
         return Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, h), ..b.x }, ..b }, id))
+      }
+      if ["<prelude>::WgDeque", PRELUDE + "::WgDeque"].contains(b.p.adts[a].item.name) {
+        let (next, show) = printer(b, ir.Ty.Array(args[0]), span)?
+        o = flat([text(b.x, "Deque"), raw_get(0), read(base, 1), i32c(1), call(show)])
+        let h = Helper { code: o.concat(END), ..next.x.helpers[slot_at] }
+        return Ok((Body { x: Extra { helpers: ir.updated(next.x.helpers, slot_at, h), ..next.x }, ..next }, id))
       }
       if collection(b, a) {
         return Err(unsupported(span, "Console value"))
@@ -3315,7 +3324,9 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
     Some(main) => async_legacy.specialize(checked, main)?,
     None => {
       let pkg = portable(checked, false)?
-      lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
+      // WASI has no host formatter, unlike the WasmGC embedder.
+      let table = shapes.Table { soft_fixed: wasi, ..pkg.table }
+      lower.reachable(hir.Package { table, trace_files, ..pkg }, "main")?
     },
   }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
@@ -4117,7 +4128,7 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
 pub fn wasi_package(checked: infer.Checked) -> Result[hir.Package, resolve.Problem] {
   let p = portable(checked, true)?
   let mut operations: Map[String, Int] = Map.new()
-  let table = shapes.Table { wasi: true, ..p.table }
+  let table = shapes.Table { wasi: true, soft_fixed: true, ..p.table }
   let added = shapes.imports(table).len() - shapes.host_operations().len()
   for (index, (_, name)) in shapes.imports(table).iter().enumerate() { operations = operations.insert(name, index + 3) }
   for name in p.table.operations {

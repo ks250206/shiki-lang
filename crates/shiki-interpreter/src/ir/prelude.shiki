@@ -2375,3 +2375,86 @@ pub fn string_trim_end_matches(s: String, set: String) -> String {
 pub fn string_trim_matches(s: String, set: String) -> String {
   string_trim_end_matches(string_trim_start_matches(s, set), set)
 }
+
+// ---- Practical additions (ADR 0359) ----------------------------------------
+
+pub fn int_then(a: Int, b: Int) -> Int { if a == 0 { b } else { a } }
+
+pub fn array_sorted_desc[T](xs: Array[T]) -> Array[T] {
+  merge_sort(xs, fn(a: T, b: T) { intrinsic_value_cmp(b, a) })
+}
+
+// Stage 2 lowers a call of `value_order` to the `cmp` method of the type,
+// for elements whose `Ord` impl is not derived.
+fn value_order[T](a: T, b: T) -> Int { intrinsic_value_cmp(a, b) }
+
+pub fn array_sorted_custom[T](xs: Array[T]) -> Array[T] {
+  merge_sort(xs, fn(a: T, b: T) { value_order(a, b) })
+}
+
+pub fn array_sorted_desc_custom[T](xs: Array[T]) -> Array[T] {
+  merge_sort(xs, fn(a: T, b: T) { value_order(b, a) })
+}
+
+pub fn deque_from[T](xs: Array[T]) -> WgDeque[T] { WgDeque { items: xs } }
+
+pub fn set_from[T](xs: Array[T]) -> WgSet[T] {
+  let mut out: WgSet[T] = WgSet { root: WgEmpty }
+  for x in xs { out = set_insert(out, x) }
+  out
+}
+
+// The last value of a repeated key wins.
+pub fn map_from[K, V](pairs: Array[(K, V)]) -> WgOr[WgMap[K, V]] {
+  let mut out: WgMap[K, V] = WgMap { root: WgEmpty }
+  for (k, v) in pairs {
+    if !intrinsic_value_nests(v) { return nested(v, out) }
+    out = map_put(out, k, v)
+  }
+  WgOk(out)
+}
+
+pub fn iter_to_map[K, V](it: WgIter[(K, V)]) -> WgOr[WgMap[K, V]] { map_from(iter_collect(it)) }
+
+pub fn iter_to_sorted_map[K, V](it: WgIter[(K, V)]) -> WgOr[WgMap[K, V]] { map_from(iter_collect(it)) }
+
+// The sort is stable and brings equal keys together, so that each group
+// grows in one unshared array and keeps the order of its elements.
+fn group_pairs[K, T](pairs: Array[(K, T)]) -> WgOr[WgMap[K, Array[T]]] {
+  let sorted = merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) })
+  let n = sorted.len()
+  let mut out: WgMap[K, Array[T]] = WgMap { root: WgEmpty }
+  let mut i = 0
+  while i < n {
+    let key = sorted[i].0
+    let mut group: Array[T] = []
+    while i < n && intrinsic_value_cmp(sorted[i].0, key) == 0 {
+      group = group.push(sorted[i].1)
+      i += 1
+    }
+    if !intrinsic_value_nests(group) { return nested(group, out) }
+    out = map_put(out, key, group)
+  }
+  WgOk(out)
+}
+
+pub fn array_group_by[T, K](xs: Array[T], f: fn(T) -> K) -> WgOr[WgMap[K, Array[T]]] {
+  let mut pairs: Array[(K, T)] = []
+  for x in xs { pairs = pairs.push((f(x), x)) }
+  group_pairs(pairs)
+}
+
+pub fn iter_group_by[T, K](it: WgIter[T], f: fn(T) -> K) -> WgOr[WgMap[K, Array[T]]] {
+  let mut pairs: Array[(K, T)] = []
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        pairs = pairs.push((f(x), x))
+        cur = rest
+      },
+      None => { return group_pairs(pairs) },
+    }
+  }
+  group_pairs(pairs)
+}

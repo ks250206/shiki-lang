@@ -1039,16 +1039,20 @@ function textOrder(x, y) {
   }
   return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
 }
-// `v.sorted()`: a sorted copy, with the fast orders above when every
-// element is a plain Int, F64 or String (Char).
-function sortedCopy(ctx, v, span) {
+// `v.sorted()` or `v.sorted_desc()`: a stably sorted copy, with the fast
+// orders above when every element is a plain Int, F64 or String (Char).
+function sortedCopy(ctx, v, span, desc = false) {
   const copy = v.slice(), kind = typeof copy[0];
   if (kind === "bigint" || kind === "number" || kind === "string") {
     let i = 1;
     while (i < copy.length && typeof copy[i] === kind) i++;
-    if (i === copy.length) return copy.sort(kind === "bigint" ? intOrder : kind === "number" ? floatOrder : textOrder);
+    if (i === copy.length) {
+      const order = kind === "bigint" ? intOrder : kind === "number" ? floatOrder : textOrder;
+      return copy.sort(desc ? (x, y) => order(y, x) : order);
+    }
   }
-  return copy.sort((x, y) => compare(sortable(x), sortable(y), ctx, span));
+  const order = (x, y) => compare(sortable(x), sortable(y), ctx, span);
+  return copy.sort(desc ? (x, y) => order(y, x) : order);
 }
 function equal(a, b) {
   if (a instanceof Uint8Array) return a.length === b.length && a.every((x, i) => x === b[i]);
@@ -1069,6 +1073,11 @@ function equal(a, b) {
   }
   if (Array.isArray(a)) return a.length === b.length && a.every((x, i) => equal(x, b[i]));
   if (a instanceof ShikiSlice) return sliceEqual(a, b);
+  // Equal trees can have different shapes after different insertions.
+  if (a.fields?.root && a.name === b.name && ["Map", "Set"].includes(CORE_COLLECTIONS.get(a.name))) {
+    const x = Array.from(treeNodes(a.fields.root)), y = Array.from(treeNodes(b.fields.root));
+    return x.length === y.length && x.every((n, i) => equal(n[2], y[i][2]) && equal(n[3], y[i][3]));
+  }
   return a.tag === b.tag && a.name === b.name &&
     Object.keys(a.fields).every(k => equal(a.fields[k], b.fields[k]));
 }
@@ -1470,6 +1479,33 @@ function display(value, shape) {
   return out.join("");
 }
 const dynValue = Symbol("dyn");
+// Core programs keep collections in the types of ir/prelude.shiki. A tree
+// node holds its height, size, key, value and two subtrees.
+const CORE_COLLECTIONS = new Map(["<prelude>", "std::wasmgc_prelude"].flatMap(m =>
+  ["Map", "Set", "Deque"].map(kind => [m + "::Wg" + kind, kind])));
+function* treeNodes(tree) {
+  const parents = [];
+  while (parents.length || tree.fields.length) {
+    while (tree.fields.length) { parents.push(tree); tree = tree.fields[4]; }
+    tree = parents.pop();
+    yield tree.fields;
+    tree = tree.fields[5];
+  }
+}
+function showCoreCollection(out, kind, { root, items }, shape) {
+  out.push(kind);
+  if (kind === "Deque") return showValue(out, items, shape?.f?.items);
+  const parts = shape?.f?.root?.v?.WgNode;
+  out.push("{");
+  showItems(out, treeNodes(root), ([, , key, value]) => {
+    showNested(out, key, parts?.[2]);
+    if (kind === "Map") {
+      out.push(": ");
+      showNested(out, value, parts?.[3]);
+    }
+  });
+  return out.push("}");
+}
 function showNested(out, value, shape) {
   if (value?.[dynValue]) value = value.value;
   if (typeof value === "string") out.push(quoted(value, shape === "c" ? "'" : '"'));
@@ -1553,6 +1589,8 @@ function showValue(out, value, shape) {
     return out.push(")");
   }
   if (value.name) {
+    const kind = CORE_COLLECTIONS.get(value.name);
+    if (kind) return showCoreCollection(out, kind, value.fields, shape);
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
     if (exactKind(value)) return out.push(value.fields.canonical);
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
@@ -2355,6 +2393,7 @@ function integerMethod(v, op, a, bits, span, some, none) {
       return some(BigInt(op === "ilog2" ? v.toString(2).length - 1 : v.toString(10).length - 1));
     }
     case "abs_diff": { const d = v > a ? v - a : a - v; return fits(d) ? some(d) : none(); }
+    case "then": return v === 0n ? a : v;
     case "gcd": case "lcm": {
       let x = v < 0n ? -v : v, y = a < 0n ? -a : a;
       while (y !== 0n) [x, y] = [y, x % y];
@@ -2378,7 +2417,7 @@ function integerMethod(v, op, a, bits, span, some, none) {
   }
 }
 const INTEGER_METHODS = new Set(["wrapping_sub", "wrapping_mul", "wrapping_neg", "saturating_sub", "saturating_mul",
-  "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix", "isqrt", "ilog2", "ilog10", "abs_diff", "gcd", "lcm", "is_power_of_two"]);
+  "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix", "isqrt", "ilog2", "ilog10", "abs_diff", "gcd", "lcm", "is_power_of_two", "then"]);
 function method(ctx, v, op, args, bits, span) {
   if (Array.isArray(v) && BULK.has(op)) return bulk(v, op, args, span);
   if (v?.iterate) ctx = { ...ctx, cursorSite: span };
@@ -2607,8 +2646,14 @@ function method(ctx, v, op, args, bits, span) {
       if (!(a <= b)) fail(span, "SHK-R007", "invalid clamp bounds");
       return v < a ? a : v > b ? b : v;
     case "format": {
-      if (typeof v === "number" && !Number.isFinite(v)) return none();
-      const text = formatField(v, a);
+      // `~` marks an interpolated field, as basics::numeric_format.
+      const field = a.startsWith("~");
+      let spec = field ? a.slice(1) : a;
+      if (typeof v === "number" && !Number.isFinite(v)) {
+        if (!field) return none();
+        spec = spec.replace(/\.[0-9]+$/u, "");
+      }
+      const text = formatField(v, spec);
       return text === null ? none() : some(text);
     }
     case "chars": return {
@@ -2758,6 +2803,16 @@ function method(ctx, v, op, args, bits, span) {
       }
       return array(runs.map(([key, items]) => variant("@tuple", [key, array(items, span)], span)), span);
     }
+    case "group_by": {
+      const groups = new Map();
+      for (const x of iterable(v, ctx)) {
+        const key = keyOf(invoke(ctx, a, span, x)), group = groups.get(key);
+        if (group) group.push(x);
+        else groups.set(key, [x]);
+      }
+      for (const [key, items] of groups) groups.set(key, array(items, span));
+      return aggregate(groups, groups.values(), span);
+    }
     case "top_k": case "bottom_k": case "top_k_by_key": case "bottom_k_by_key":
       return bestOf(ctx, v, op, a, b, span);
     case "reachable": return reachable(v, a, b, span);
@@ -2786,6 +2841,7 @@ function method(ctx, v, op, args, bits, span) {
       return array(result, span);
     }
     case "sorted": return array(sortedCopy(ctx, v, span), span);
+    case "sorted_desc": return array(sortedCopy(ctx, v, span, true), span);
     case "push": return array([...v, a], span);
     case "slice": return a < 0n || a > b || b > BigInt(v.length) ? none() :
       some(array(v.slice(Number(a), Number(b)), span));
@@ -3031,7 +3087,7 @@ function method(ctx, v, op, args, bits, span) {
       }
       return aggregate(result, [], span);
     }
-    case "to_sorted_map": {
+    case "to_map": case "to_sorted_map": {
       const result = new Map();
       for (const item of iterable(v, ctx)) result.set(keyOf(item.fields[0]), item.fields[1]);
       return aggregate(result, result.values(), span);

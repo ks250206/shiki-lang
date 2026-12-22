@@ -161,6 +161,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 - `Array[T].binary_search(x)` と `binary_search_by_key(k, f)` は区間 `[lo, hi)` を `[0, len)` から始め、`mid = lo + (hi - lo) / 2` のキーが目標より小さければ `lo = mid + 1`、そうでなければ `hi = mid` とする。`lo == hi` で止まり、最後に `hi` を動かした比較が同順位なら `Ok(lo)`、それ以外は `Err(lo)` を返す。整列済みの入力では最も左の一致または挿入位置になる。`f` は調べた位置でだけ呼ぶ。
 - `top_k(k)` と `top_k_by_key(k, f)` はキーの降順、`bottom_k(k)` と `bottom_k_by_key(k, f)` は昇順に最大 `k` 個を返し、同順位は入力順とする。`xs.bottom_k(k) == xs.sorted().take(k)`、`xs.top_k(k) == xs.sort_by_key(fn(x: T) { order.Reverse(x) }).take(k)` が成り立つ。キーは入力順に各要素で1回計算し、保持する要素は `k` 個以下とする。`k = 0` では入力を読まずキーも計算しない。負の `k` は呼び出し時に `SHK-R007`。`Array[T]` と `Iterator[T]` の両方に定義し、結果は配列とする。
 - `partition(p)` は `p` が真の要素と偽の要素を入力順に `(Array[T], Array[T])` で返す。`group_by_key(f)` は隣り合い `f` の値が `==` で等しい要素を `(キー, Array[T])` にまとめ、キーには各組の先頭要素の値を使う。キーの型には `==` を使える型が必要で、NaN のキーは毎回新しい組を始める。いずれも `Array[T]` と `Iterator[T]` の両方に定義し、イテレータは1回だけ走査する。
+- `Array[T]` と `Iterator[T]` の `group_by(f)` は、`f` の値が等しい要素を位置にかかわらず入力順の配列にまとめ、`Map[K, Array[T]]` で返す。`Array[T].sorted_desc()` は `sorted()` の逆の順序による安定な整列で、要素の条件も同じとする。`Iterator[(K, V)].to_map()` は `Map.from` と同じく最後の値を残す。`Int.then(other)` は自身が 0 なら `other`、それ以外は自身を返す（[ADR 0359](0359-practical-syntax-and-stdlib-additions.md)）
 
 ### 配列と辞書
 

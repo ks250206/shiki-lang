@@ -64,7 +64,8 @@ pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Pa
 }
 
 pub fn portable_wasm(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, false, bootstrap)
+  let p = configured_with(c, bootstrap, false, bootstrap)?
+  Ok(Package { table: shapes.Table { queues: true, ..p.table }, ..p })
 }
 
 fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool) -> Result[Package, resolve.Problem] {

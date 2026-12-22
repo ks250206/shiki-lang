@@ -3490,6 +3490,11 @@ impl Lower<'_> {
             | "binary_search_by_key"
             | "partition"
             | "group_by_key"
+            // Practical additions (ADR 0359).
+            | "group_by"
+            | "sorted_desc"
+            | "to_map"
+            | "then"
             | "top_k"
             | "bottom_k"
             | "top_k_by_key"

@@ -1057,6 +1057,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
       types.Ty.TyArray(t) => t,
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
+      types.Ty.TyDeque(t) if cx.p.table.queues => t,
       types.Ty.TyMap(t, _) => t,
       _ => return Err(hir.reject(extent, "iterator")),
     }
@@ -1064,6 +1065,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
     let (s, seq) = match input {
       types.Ty.TyMap(_, _) => prelude_apply(cx, s, extent, "map_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TySet(_) => prelude_apply(cx, s, extent, "set_for_items", [input], [seq], types.Ty.TyArray(item))?,
+      types.Ty.TyDeque(_) => prelude_apply(cx, s, extent, "deque_for_items", [input], [seq], types.Ty.TyArray(item))?,
       _ => (s, seq),
     }
     let item = mono.close(cx.p, item, extent)?
@@ -1388,6 +1390,41 @@ fn prelude_method(t: types.Ty, member: String) -> String {
   (if kind == "Iterator" { "iter" } else { kind.to_lower() }) + "_" + member
 }
 
+// A handwritten `Ord` impl, whose order `value.cmp` does not know. A
+// derived one orders values by their structure, as `value.cmp` does.
+fn custom_order(p: hir.Package, t: types.Ty) -> Bool {
+  let owner = match t { types.Ty.TyNamed(q, _) if q != types.TUPLE => q, _ => return false }
+  for m in 0..<p.g.modules.len() {
+    for i in p.g.modules[m].program.impls {
+      if !i.derived && resolve.interface_name(i) == "Ord" && resolve.canonical(p.g, m, resolve.head(i.target)) == owner {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// The types with a `cmp` method that is not an `Ord` impl of the program.
+fn builtin_order(t: types.Ty) -> Bool {
+  match t {
+    types.Ty.TyInt | types.Ty.TyFixed(_) | types.Ty.TyBool | types.Ty.TyChar | types.Ty.TyString => true,
+    types.Ty.TyNamed(q, args) if q == types.TUPLE => !args.is_empty() && args.iter().all(builtin_order),
+    _ => false,
+  }
+}
+
+// `sorted` and `sorted_desc` of the prelude (ADR 0359).
+fn sorted_array(cx: Context, s: State, id: Int, c: Array[Int], name: String, vs: Array[Int]) -> Out {
+  let item = types.parts(inferred(cx, c[0])?)[0]
+  if custom_order(cx.p, item) {
+    return prelude_call(cx, s, id, c, "array_" + name + "_custom", vs)
+  }
+  if types.parts(item).iter().any(fn(t: types.Ty) { custom_order(cx.p, t) }) {
+    return Err(hir.reject(site(cx, id), "method " + name))
+  }
+  prelude_call(cx, s, id, c, "array_" + name, vs)
+}
+
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
   cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && cx.p.g.functions.contains_key("<prelude>." + prelude_method(t, member))
 }
@@ -1457,6 +1494,109 @@ pub const FORMAT_PRELUDE: String = r"""
     }
     padding + s
   }
+
+  // Separate the integer digits into groups of three. NaN, infinities and
+  // exponent forms have no plain integer part and stay as they are.
+  pub fn format_group(s: String) -> String {
+    let end = s.byte_len()
+    let start = if end > 0 && intrinsic_str_byte(s, 0) == 45 { 1 } else { 0 }
+    let mut stop = start
+    while stop < end && intrinsic_str_byte(s, stop) >= 48 && intrinsic_str_byte(s, stop) <= 57 { stop += 1 }
+    if stop - start <= 3 || stop < end && intrinsic_str_byte(s, stop) != 46 { return s }
+    let mut at = start + (stop - start - 1) % 3 + 1
+    let mut out = intrinsic_str_bytes(s, 0, at)
+    while at < stop {
+      out = out + "," + intrinsic_str_bytes(s, at, at + 3)
+      at += 3
+    }
+    out + intrinsic_str_bytes(s, stop, end)
+  }
+
+  pub fn intrinsic_f64_bits(x: F64) -> Int { 0 }
+
+  // IEEE 754 totalOrder. Negative values order backwards by their size.
+  pub fn total_order(x: F64, y: F64) -> Int {
+    let a = intrinsic_f64_bits(x)
+    let b = intrinsic_f64_bits(y)
+    let left = if a < 0 { Int.MIN + (Int.MAX - (a - Int.MIN)) } else { a }
+    let right = if b < 0 { Int.MIN + (Int.MAX - (b - Int.MIN)) } else { b }
+    if left < right { -1 } else if left > right { 1 } else { 0 }
+  }
+
+  // Natural numbers with nine decimal digits in each item, lowest first.
+  fn format_times(xs: Array[Int], by: Int) -> Array[Int] {
+    let mut out: Array[Int] = []
+    let mut carry = 0
+    for x in xs {
+      let n = x * by + carry
+      out = out.push(n % 1000000000)
+      carry = n / 1000000000
+    }
+    if carry > 0 { out.push(carry) } else { out }
+  }
+
+  // The remainder of the division follows the quotient.
+  fn format_over(xs: Array[Int], by: Int) -> Array[Int] {
+    let mut out = xs
+    let mut rest = 0
+    let mut i = xs.len() - 1
+    while i >= 0 {
+      let n = rest * 1000000000 + xs[i]
+      out[i] = n / by
+      rest = n % by
+      i -= 1
+    }
+    out.push(rest)
+  }
+
+  // Round the exact binary value to `digits` places, ties to even, as the
+  // hosts with a formatter of their own do. WASI has none.
+  pub fn format_fixed(x: F64, digits: Int) -> String {
+    if x.is_nan() { return "NaN" }
+    let bits = intrinsic_f64_bits(x)
+    let sign = if bits < 0 { "-" } else { "" }
+    if !x.is_finite() { return sign + "inf" }
+    let size = if bits < 0 { bits - Int.MIN } else { bits }
+    let biased = size / 4503599627370496
+    let mantissa = size % 4503599627370496 + (if biased > 0 { 4503599627370496 } else { 0 })
+    let mut power = (if biased > 0 { biased } else { 1 }) - 1075
+    let mut xs = [mantissa % 1000000000, mantissa / 1000000000]
+    for i in 0..<digits { xs = format_times(xs, 10) }
+    while power > 0 {
+      let step = if power > 29 { 29 } else { power }
+      xs = format_times(xs, intrinsic_int_shl(1, step))
+      power -= step
+    }
+    let mut below = false
+    while power < 0 {
+      let step = if power < -30 { 29 } else if power < -1 { -1 - power } else { 1 }
+      let parts = format_over(xs, intrinsic_int_shl(1, step))
+      let n = parts.len() - 1
+      let rest = parts[n]
+      xs = []
+      for i in 0..<n { xs = xs.push(parts[i]) }
+      power += step
+      if power < 0 {
+        below = below || rest > 0
+      } else if rest > 0 && (below || xs[0] % 2 == 1) {
+        let mut i = 0
+        while i < n && xs[i] == 999999999 {
+          xs[i] = 0
+          i += 1
+        }
+        if i < n { xs[i] = xs[i] + 1 } else { xs = xs.push(1) }
+      }
+    }
+    let mut text = ""
+    for part in xs { text = format_zero(intrinsic_value_text(part), 9) + text }
+    text = format_zero(text, digits + 1)
+    let end = text.byte_len()
+    let mut start = 0
+    while start < end - digits - 1 && intrinsic_str_byte(text, start) == 48 { start += 1 }
+    let whole = intrinsic_str_bytes(text, start, end - digits)
+    if digits == 0 { return sign + whole }
+    sign + whole + "." + intrinsic_str_bytes(text, end - digits, end)
+  }
   """
 
 fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
@@ -1465,35 +1605,53 @@ fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
   emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [bits]))
 }
 
+fn fixed_text(cx: Context, s: State, at: ir.Span, vs: Array[Int]) -> Out {
+  if !cx.p.table.soft_fixed {
+    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", vs))
+  }
+  if !cx.p.by_name.contains_key("<prelude>.format_fixed") {
+    return Err(hir.reject(at, "method to_fixed"))
+  }
+  prelude_apply(cx, s, at, "format_fixed", [types.Ty.TyF64, types.Ty.TyInt], vs, types.Ty.TyString)
+}
+
 fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) -> Out {
   if spec == "" {
     return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
   }
-  if spec.starts_with(".") {
-    let digits = spec[1..<spec.len()].replace("f", "").to_int().unwrap()
-    let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
-    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", [value, n]))
-  }
-  if !cx.p.table.ids.contains_key("<prelude>.WgOr") {
+  let f = lexer.format_spec(spec).unwrap()
+  let padded = f.width > 0 || f.zero
+  if (padded || f.group || f.radix != "") && !cx.p.table.ids.contains_key("<prelude>.WgOr") {
     return Err(hir.reject(at, "method to_string_radix or padding"))
   }
-  let radix = match spec { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
+  let radix = match f.radix { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
   if radix != 0 {
     let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(radix)))
     let (s, text) = prelude_apply(cx, s, at, "int_to_string_radix", [types.Ty.TyInt, types.Ty.TyInt], [value, n], types.Ty.TyString)?
-    if spec == "X" {
+    if f.radix == "X" {
       return emit(cx, s, at, Ty.String, Op.Intrinsic("str.upper", [text]))
     }
     return Ok((s, text))
   }
-  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
-  let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))?
-  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(width)))
-  if spec.starts_with("0") && cx.p.by_name.contains_key("<prelude>.format_zero") {
+  let (s, text) = match f.precision {
+    Some(digits) => {
+      let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
+      fixed_text(cx, s, at, [value, n])?
+    },
+    None => emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))?,
+  }
+  let (s, text) = if f.group {
+    prelude_apply(cx, s, at, "format_group", [types.Ty.TyString], [text], types.Ty.TyString)?
+  } else { (s, text) }
+  if !padded {
+    return Ok((s, text))
+  }
+  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(f.width)))
+  if f.zero && cx.p.by_name.contains_key("<prelude>.format_zero") {
     return prelude_apply(cx, s, at, "format_zero", [types.Ty.TyString, types.Ty.TyInt], [text, n], types.Ty.TyString)
   }
-  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if spec.starts_with("0") { 48 } else { 32 })))
-  let method = if spec.starts_with("<") { "string_pad_end" } else { "string_pad_start" }
+  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if f.zero { 48 } else { 32 })))
+  let method = if f.left { "string_pad_end" } else { "string_pad_start" }
   prelude_apply(cx, s, at, method, [types.Ty.TyString, types.Ty.TyInt, types.Ty.TyChar], [text, n, fill], types.Ty.TyString)
 }
 
@@ -1641,6 +1799,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
   }
+  if n.text == "value_order" && cx.p.g.modules[cx.file].path == "<prelude>" {
+    return dispatch(cx, s, inferred(cx, cx.arena[id].children[0])?, "cmp", vs, ty, at)
+  }
   let target = if n.text == "@default" { None } else { cx.p.defs.get(hir.key(hir.span(cx.file, n.span))) }
   let direct = if n.text.contains("@default$") {
     cx.p.by_name.get(resolve.value_name(cx.p.g, cx.p.functions[cx.source].home, n.text))
@@ -1659,6 +1820,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     if f.name.starts_with("<prelude>.intrinsic_") {
       let raw = f.function.signature.name.text
       if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
+        if raw == "intrinsic_f64_fixed" {
+          return fixed_text(cx, s, at, vs)
+        }
         return emit(cx, s, at, ty, Op.Intrinsic(group + "." + member, vs))
       }
     }
@@ -1801,7 +1965,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
           return prelude_call(cx, s, id, cx.arena[id].children, "binaryheap_" + member, vs)
         }
       }
-      if ["Map", "Set", "Array", "Char", "String", "Int"].contains(owner) {
+      if ["Map", "Set", "Deque", "Array", "Char", "String", "Int"].contains(owner) {
         return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
     }
@@ -4054,7 +4218,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       // without adding an instruction to the Core wire protocol.
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyNarrow("F32") => Op.Intrinsic("f64.to_f32", vs),
       "to_f64" if cx.p.table.library && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
+      "sorted" | "sorted_desc" if types.head(inferred(cx, c[0])?) == "Array" && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return sorted_array(cx, s, id, c, n.text, vs),
       _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
+      // A JavaScript number has no stable NaN sign, which this order needs.
+      "total_cmp" if (cx.p.table.native_user || cx.p.table.queues) && cx.p.by_name.contains_key("<prelude>.total_order") && inferred(cx, c[0])? == types.Ty.TyF64 => {
+        return prelude_apply(cx, s, at, "total_order", [types.Ty.TyF64, types.Ty.TyF64], vs, types.Ty.TyInt)
+      },
+      "cmp" if vs.len() == 2 && builtin_order(inferred(cx, c[0])?) => Op.Intrinsic("value.cmp", vs),
       "slice" if vs.len() == 3 => return slice_value(cx, s, at, t, vs),
       "as_slice" | "as_view" => {
         let (next, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))

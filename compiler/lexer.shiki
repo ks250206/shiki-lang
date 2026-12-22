@@ -331,17 +331,47 @@ pub fn field_specs(text: String) -> Array[String] {
   specs
 }
 
-pub fn valid_spec(spec: String) -> Bool {
-  if ["x", "X", "o", "b"].contains(spec) {
-    return true
-  }
-  let precision = spec.starts_with(".")
-  let prefix = precision || spec.starts_with("<") || spec.starts_with(">")
-  let end = if precision && spec.ends_with("f") { spec.len() - 1 } else { spec.len() }
-  let digits = spec.substring(if prefix { 1 } else { 0 }, end).unwrap_or("")
-  let limit = if precision { 18 } else { 1048576 }
-  !digits.is_empty() && digits.chars().all(fn(c: Char) { c.is_ascii_digit() }) && digits.to_int().unwrap_or(limit + 1) <= limit
+// An interpolation format specifier (ADRs 0318 and 0359):
+// `x | X | b | o | ([<>]? digits)? ','? ('.' digits 'f'?)?`, not empty.
+// A leading zero in an unaligned width asks for zero padding.
+pub struct FormatSpec {
+  pub radix: String,
+  pub left: Bool,
+  pub zero: Bool,
+  pub width: Int,
+  pub group: Bool,
+  pub precision: Option[Int],
 }
+
+fn spec_number(digits: String, limit: Int) -> Option[Int] {
+  if digits.is_empty() || !digits.chars().all(fn(c: Char) { c.is_ascii_digit() }) {
+    return None
+  }
+  let n = digits.to_int()?
+  if n <= limit { Some(n) } else { None }
+}
+
+pub fn format_spec(spec: String) -> Option[FormatSpec] {
+  if ["x", "X", "o", "b"].contains(spec) {
+    return Some(FormatSpec { radix: spec, left: false, zero: false, width: 0, group: false, precision: None })
+  }
+  let (head, tail) = spec.split_once(".").unwrap_or((spec, ""))
+  let precision = if spec.contains(".") {
+    Some(spec_number(if tail.ends_with("f") { tail[0..<tail.len() - 1] } else { tail }, 18)?)
+  } else { None }
+  let group = head.ends_with(",")
+  let head = if group { head[0..<head.len() - 1] } else { head }
+  let aligned = head.starts_with("<") || head.starts_with(">")
+  let digits = if aligned { head[1..<head.len()] } else { head }
+  let zero = !aligned && digits.starts_with("0")
+  if zero && group || digits.is_empty() && (aligned || !group && precision.is_none()) {
+    return None
+  }
+  let width = if digits.is_empty() { 0 } else { spec_number(digits, 1048576)? }
+  Some(FormatSpec { radix: "", left: head.starts_with("<"), zero, width, group, precision })
+}
+
+pub fn valid_spec(spec: String) -> Bool { format_spec(spec).is_some() }
 
 fn field_error(source: Source, start: Int, end: Int, message: String) -> Diagnostic {
   Diagnostic { code: "SHK-P001", start: source.offsets[start], end: source.offsets[end], message }
@@ -800,12 +830,20 @@ fn host_field(spec: String) -> String {
   if spec == "" {
     return ".to_string()"
   }
-  if spec.starts_with("0") || spec.starts_with(".") || ["x", "X", "b", "o"].contains(spec) {
+  let f = format_spec(spec).unwrap()
+  if f.radix != "" {
     return ".format(\"" + spec + "\").unwrap()"
   }
-  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
-  let pad = if spec.starts_with("<") { "pad_end" } else { "pad_start" }
-  ".to_string()." + pad + "(" + width.to_string() + ", ' ')"
+  if f.zero || f.group || f.precision.is_some() {
+    // `~` also accepts NaN and the infinities, as Core does (ADR 0359).
+    let align = if f.left { "<" } else if f.zero { "0" } else { "" }
+    let width = if f.width > 0 { f.width.to_string() } else { "" }
+    let group = if f.group { "," } else { "" }
+    let precision = f.precision.map(fn(n) { "." + n.to_string() }).unwrap_or("")
+    return ".format(\"~" + align + width + group + precision + "\").unwrap()"
+  }
+  let pad = if f.left { "pad_end" } else { "pad_start" }
+  ".to_string()." + pad + "(" + f.width.to_string() + ", ' ')"
 }
 
 pub fn host_source(source: String) -> Result[String, Diagnostic] {
@@ -1205,8 +1243,23 @@ pub fn fixed_bound(name: String, member: String) -> Option[Literal] {
 @test
 fn interpolation_host_translation() {
   let s = r#"f"{{x}}=\x41\u{7b} {f"{x:04}"}""#
-  assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).format("04").unwrap() + "")).to_string() + "")"#
+  assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).format("~04").unwrap() + "")).to_string() + "")"#
   assert host_source(r#""f\"{x}""#).unwrap() == r#""f\"{x}""#
+}
+
+@test
+fn interpolation_format_specs() {
+  let valid = ["x", "0", "08", "<8", ">08", ".2", ".2f", ".18", "8.2", "<8.2", ">8.2f", "08.2", ",", "8,", ">10,", "<10,.3", ",.2", "1048576"]
+  for spec in valid {
+    assert valid_spec(spec)
+  }
+  let invalid = ["", "<", ">", ".", "f", ".f", ".19", "8.", "1048577", "8f", "^8", "+8", ",,", ",8", "08,", "0,.2", "x,", "8x", ".2,", "<,", ">.2", "8,.", "-1", " 8", "８"]
+  for spec in invalid {
+    assert !valid_spec(spec)
+  }
+  assert host_field(">8.2f") == ".format(\"~8.2\").unwrap()"
+  assert host_field("<08,.2") == ".format(\"~<8,.2\").unwrap()"
+  assert host_field(">08") == ".to_string().pad_start(8, ' ')"
 }
 
 @test

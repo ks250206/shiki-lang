@@ -65,7 +65,11 @@ pub fn translate(source: &mut String) -> Fallible<()> {
                 .iter()
                 .any(|i| i.names.iter().any(|n| n.text == "Soa"))
         });
-    if !imported_soa && !source.contains('[') && !source.contains("post") {
+    if !imported_soa
+        && !source.contains('[')
+        && !source.contains("post")
+        && !source.contains("Deque")
+    {
         return Ok(());
     }
     let Ok(tokens) = lex(source) else {
@@ -111,6 +115,16 @@ pub fn translate(source: &mut String) -> Fallible<()> {
     let declares_soa = tokens.windows(2).any(|pair| {
         matches!(pair[0].text(source), "struct" | "enum" | "type") && pair[1].text(source) == "Soa"
     });
+    let declares_deque = source.contains("Deque")
+        && (tokens.windows(2).any(|pair| {
+            matches!(pair[0].text(source), "struct" | "enum" | "type" | "trait")
+                && pair[1].text(source) == "Deque"
+        }) || source.contains("import")
+            && crate::imports::parse_imports(source).is_ok_and(|imports| {
+                imports
+                    .iter()
+                    .any(|i| i.names.iter().any(|n| n.text == "Deque"))
+            }));
     let mut edits = Vec::new();
     let mut consumed = 0;
     for (i, t) in tokens.iter().enumerate() {
@@ -144,6 +158,29 @@ pub fn translate(source: &mut String) -> Fallible<()> {
             let pos = tokens[comma].span.end;
             edits.push((method.start, method.end, "request".to_owned()));
             edits.push((pos, pos, "\"POST\",".to_owned()));
+            continue;
+        }
+        // Stage 0 has no Deque.from. Read the array through its iterator,
+        // which infers the element type (ADR 0359).
+        if owner == "Deque" && member == "from" && !receiver && word(dot + 2) == "(" {
+            let args = dot + 2;
+            if declares_deque {
+                continue;
+            }
+            if list_len(args) != 1 {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    t.span,
+                    "Deque.from expects one array",
+                ));
+            }
+            edits.push((t.span.start, tokens[args].span.end, "((".to_owned()));
+            edits.push((
+                tokens[list_end(args)].span.start,
+                tokens[end[args]].span.end,
+                ").iter().to_deque())".to_owned(),
+            ));
+            consumed = args + 1;
             continue;
         }
         let Some(kind) = annotation(owner, member) else {
