@@ -314,6 +314,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         // records the refusal of legacy build/science before either frontend.
         let selected = match crate::pipeline::select(pipeline) {
             Ok(crate::pipeline::Requested::Legacy) if webgpu => {
+                let target = flags
+                    .windows(2)
+                    .find(|a| a[0] == "--target")
+                    .map_or("wasm", |a| a[1].as_str());
+                crate::pipeline::reject_legacy(&args[0], target);
                 return Some(crate::report(
                     "webgpu",
                     "",
@@ -365,7 +370,12 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     let native = args[0] == "build" && flags.windows(2).any(|a| a == ["--target", "native"]);
     // Only the pipeline decides whether the host compiles instead. Tracing
     // must never do so, and neither does strict Core (ADR 0262).
-    let selected = if matches!(args[0].as_str(), "run" | "build") {
+    let routed = match args[0].as_str() {
+        "run" | "build" => true,
+        "test" => flags.windows(2).any(|a| a == ["--target", "jit"]),
+        _ => false,
+    };
+    let selected = if routed {
         let flag = flags
             .windows(2)
             .find(|a| a[0] == "--pipeline")

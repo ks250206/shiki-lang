@@ -191,7 +191,7 @@ pub fn flush() {
 }
 
 /// A separate Stage 2 process passes its events to the parent beside the
-/// handoff marker, exactly like its source translations.
+/// handoff marker. The caller ignores a failure, as a trace may not stop a build.
 pub fn save(marker: &std::path::Path) -> std::io::Result<()> {
     let state = state();
     if state.events.is_empty() {
@@ -203,11 +203,47 @@ pub fn save(marker: &std::path::Path) -> std::io::Result<()> {
     )
 }
 
-pub fn load(marker: &std::path::Path) -> std::io::Result<()> {
-    let path = marker.with_extension("events");
-    if path.is_file() {
-        let events: Vec<Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+///
+/// The file is only an observation. If it is missing, unreadable or cut short,
+/// the build goes on and its record lacks what Stage 2 saw.
+pub fn load(marker: &std::path::Path) {
+    let events = std::fs::read(marker.with_extension("events"))
+        .ok()
+        .and_then(|bytes| decode(&bytes));
+    if let Some(events) = events {
         state().events.extend(events);
     }
-    Ok(())
+}
+
+fn decode(bytes: &[u8]) -> Option<Vec<Value>> {
+    let events: Vec<Value> = serde_json::from_slice(bytes).ok()?;
+    let valid = |e: &Value| e["event"].is_string() && e["by"].is_string();
+    events.iter().all(valid).then_some(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_event_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("host-backend");
+        let file = marker.with_extension("events");
+        let good = br#"[{"event":"stage2_rejected","by":"stage2","feature":"x"}]"#;
+        assert_eq!(decode(good).unwrap().len(), 1);
+        for end in 0..good.len() {
+            assert_eq!(decode(&good[..end]), None, "{end}");
+        }
+        for bad in [&b"{}"[..], b"[1]", b"[{}]", b"\xff\xfe", b"null"] {
+            assert_eq!(decode(bad), None);
+            std::fs::write(&file, bad).unwrap();
+            load(&marker);
+        }
+        std::fs::remove_file(&file).unwrap();
+        load(&marker);
+        std::fs::create_dir(&file).unwrap();
+        load(&marker);
+        assert!(state().events.is_empty());
+    }
 }

@@ -236,12 +236,22 @@ pub const JIT_UNSUPPORTED: &str = CORE_UNSUPPORTED;
 /// Why a Core-only target refused `--pipeline legacy`.
 pub const LEGACY_UNSUPPORTED: &str = "legacy_pipeline_unsupported";
 
-pub fn reject_gpu_legacy(command: &str) -> Diagnostic {
-    record(command, "gpu", "unsupported", Some(LEGACY_UNSUPPORTED));
+/// Whether only Core can generate this command's output.
+pub fn core_only(command: &str, target: &str) -> bool {
+    match target {
+        "gpu" => matches!(command, "science" | "build"),
+        "wit" | "component" | "browser" => command == "build",
+        _ => false,
+    }
+}
+
+/// Nothing is generated, so the record has no rejected program.
+pub fn reject_legacy(command: &str, target: &str) -> Diagnostic {
+    record(command, target, "unsupported", Some(LEGACY_UNSUPPORTED));
     Diagnostic::new(
         "SHK-B001",
         Span::default(),
-        format!("--pipeline legacy is not supported for {command} --target gpu"),
+        format!("--pipeline legacy is not supported for {command} --target {target}"),
     )
 }
 /// Cranelift failed on a program it accepted: a compiler bug, never a
@@ -448,17 +458,31 @@ pub fn reject(code: &str, feature: &str, span: Span) {
 
 fn reject_in(phase: &str, code: &str, feature: &str, span: Span) {
     if !route::host_rejected() {
-        let sources = SOURCES.get().map_or(&[][..], Vec::as_slice);
-        let mut fields = located(code, feature, span, sources);
-        fields["phase"] = json!(phase);
-        route::note("host_rejected", route::By::Host, fields);
+        note_rejection(phase, code, feature, span);
     }
+}
+
+fn note_rejection(phase: &str, code: &str, feature: &str, span: Span) {
+    let sources = SOURCES.get().map_or(&[][..], Vec::as_slice);
+    let mut fields = located(code, feature, span, sources);
+    fields["phase"] = json!(phase);
+    route::note("host_rejected", route::By::Host, fields);
 }
 
 /// The program was sent to the bundled runner, which cannot run it either.
 #[cfg(not(target_family = "wasm"))]
 pub fn bundle_refused(d: &Diagnostic) {
     reject_in("bundle", d.code, &d.message, d.span);
+}
+
+/// A second direct attempt failed too. The first failure stays the first.
+#[cfg(not(target_family = "wasm"))]
+pub fn unsupported_twice(command: &str, target: &str, first: &Diagnostic, second: &Diagnostic) {
+    reject(first.code, &first.message, first.span);
+    if (&first.message, first.span) != (&second.message, second.span) {
+        note_rejection("generate", second.code, &second.message, second.span);
+    }
+    record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
 }
 
 /// The file a host build published.

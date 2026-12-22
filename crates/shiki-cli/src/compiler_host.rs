@@ -87,7 +87,7 @@ pub fn write_preparation(marker: &Path) -> io::Result<()> {
 pub fn read_preparation(marker: &Path) -> io::Result<()> {
     native::read_handoff(marker)?;
     if marker.is_file() {
-        route::load(marker)?;
+        route::load(marker);
     }
     let diagnostics = marker.with_extension("diagnostics");
     if diagnostics.is_file() {
@@ -135,7 +135,7 @@ fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
         "external"
     };
     let args = embedded.unwrap_or_else(|| std::env::args().skip(1).collect());
-    let Some(command @ ("run" | "build")) = args.first().map(String::as_str) else {
+    let Some(command @ ("run" | "build" | "science")) = args.first().map(String::as_str) else {
         return;
     };
     let default = std::env::var("SHIKI_PIPELINE").unwrap_or_default();
@@ -521,7 +521,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             stage2_route(Some(arg(2)?), "core", None);
             result
         }
-        "Process.spawn" if arg(0)? == "\0artifact" => artifact_by(&args[2..], By::Stage2)?,
+        "Process.spawn" if arg(0)? == "\0artifact" => artifact_by(&args[2..], By::Stage2, &|| {
+            stage2_route(args.get(2).copied(), "core", None)
+        })?,
         "Process.spawn" if arg(0)? == "\0cache" => {
             vec![
                 "0".into(),
@@ -1241,21 +1243,20 @@ pub fn configure_wasi_network(
 }
 
 /// The host's entry to the direct backends' last step. The caller decides
-/// and records the route.
-pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
-    artifact_by(flags, By::Host)
+/// the route. `record` runs once the module is final, before a guest starts:
+/// the guest can run for any time, or be interrupted.
+pub fn artifact(flags: &[&str], record: &dyn Fn()) -> io::Result<Vec<String>> {
+    artifact_by(flags, By::Host, record)
 }
 
-fn artifact_by(flags: &[&str], by: By) -> io::Result<Vec<String>> {
+fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<String>> {
     // Only Stage 2 can hand its program over to the host.
     let handoff = || by == By::Stage2 && invoke("Fs.read_text", &["\0host-backend"]).is_ok();
     let published = |bytes: usize| {
         if !flags[1].is_empty() {
             route::output(by, "direct", bytes as u64);
         }
-        if by == By::Stage2 {
-            stage2_route(Some(flags[0]), "core", None);
-        }
+        record();
     };
     use std::process::Command;
     let [target, out, data, map, policy, json, options, argv @ ..] = flags else {

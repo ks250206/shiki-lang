@@ -699,12 +699,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("error: --target " + backend + " runs in-process; use shiki run or shiki test --target jit, or build --target native\nrun `shiki --help` for usage")
   }
   let native = action == "build" && backend == "native" && !bootstrap && (emit == "exe" || emit == "obj")
-  if native {
+  // Only Core inspection and the bootstrap have no pipeline to choose.
+  if native || !bootstrap && (action == "run" || action == "build" && backend != "native") {
     if pipeline == "" { pipeline = await Fs.read_text("\0pipeline")? }
     if pipeline == "" { pipeline = "auto" }
     if !["auto", "core", "legacy"].contains(pipeline) {
       return Err("error: invalid SHIKI_PIPELINE")
     }
+  }
+  if native {
     let output = out.to_lower()
     if output.ends_with(".o") || output.ends_with(".obj") { emit = "obj" }
   } else if explain || release || pipeline == "legacy" {
@@ -830,6 +833,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if !native && !device && (await handoff("check", d, pkg)) {
           return Ok(())
         }
+        if webgpu { await note("unsupported:check", d, pkg) }
         return Err(diagnostic(d, pkg.files, entry, json))
       },
     }
@@ -1034,16 +1038,21 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if !native && !device && (await handoff("generate", d, pkg)) {
           return Ok(())
         }
+        if webgpu { await note("unsupported:generate", d, pkg) }
         return Err(diagnostic(d, pkg.files, entry, json))
       },
     }
     if webgpu {
-      let report = fn(d: resolve.Problem) { diagnostic(d, files, entry, json) }
-      let p = core_opt.optimize(program, disabled).map_err(report)?
-      let (bytes, host) = if backend == "js" {
-        ([], core_js.web_program(p).map_err(report)?)
-      } else {
-        wasmgc.web_program(p).map_err(report)?
+      let generate = fn() -> Result[(Array[Int], String), resolve.Problem] {
+        let p = core_opt.optimize(program, disabled)?
+        if backend == "js" { Ok(([], core_js.web_program(p)?)) } else { wasmgc.web_program(p) }
+      }
+      let (bytes, host) = match generate() {
+        Ok(output) => output,
+        Err(d) => {
+          await note("unsupported:generate", d, pkg)
+          return Err(diagnostic(d, files, entry, json))
+        },
       }
       return await service("\0webgpu", [backend, out, wasmgc.hex(bytes), host, json.to_string(), pipeline])
     }

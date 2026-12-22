@@ -23,7 +23,9 @@ fn stage2() -> Option<Option<PathBuf>> {
     if cfg!(shiki_embedded_stage2) {
         Some(None)
     } else {
-        std::env::var_os("SHIKI_TEST_STAGE2").map(|s| Some(s.into()))
+        // Commands run in another directory.
+        std::env::var_os("SHIKI_TEST_STAGE2")
+            .map(|s| Some(fs::canonicalize(s).expect("SHIKI_TEST_STAGE2")))
     }
 }
 
@@ -32,12 +34,16 @@ struct Lab {
     stage: Option<PathBuf>,
 }
 
+type Companions = Vec<(String, Vec<u8>)>;
+
 #[derive(Debug, PartialEq)]
 struct Build {
     status: Option<i32>,
     stdout: String,
     stderr: String,
     artifact: Option<Vec<u8>>,
+    /// Every other published file, such as a source map or a loader.
+    companions: Companions,
 }
 
 impl Build {
@@ -79,13 +85,38 @@ impl Lab {
         cmd
     }
 
+    /// Take the published files, so that the next build starts without them.
+    fn take_output(&self, name: &str) -> (Option<Vec<u8>>, Companions) {
+        let mut artifact = None;
+        let mut companions = Vec::new();
+        for entry in fs::read_dir(self.dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if file == name {
+                artifact = Some(fs::read(&path).unwrap());
+            } else if file.starts_with("out") {
+                companions.push((file, fs::read(&path).unwrap()));
+            } else {
+                continue;
+            }
+            fs::remove_file(path).unwrap();
+        }
+        companions.sort();
+        (artifact, companions)
+    }
+
     /// Run the command twice, without and with a trace. Everything the user
-    /// can see must agree. Returns it with the single trace record.
+    /// can see must agree. Returns it with the single trace record. A build
+    /// must publish to a name that starts with "out".
     fn observe(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> (Build, Option<Value>) {
-        let out = self.dir.path().join("out");
+        let out = args
+            .iter()
+            .position(|a| *a == "-o")
+            .map_or("", |i| args[i + 1]);
+        assert!(out.is_empty() || out.starts_with("out"));
         let trace = self.dir.path().join("trace.jsonl");
+        self.take_output(out);
         let run = |traced: bool| {
-            let _ = fs::remove_file(&out);
             let _ = fs::remove_file(&trace);
             let mut cmd = self.command(exe);
             if let Some(stage) = self.stage.as_deref().filter(|s| *s != exe) {
@@ -95,11 +126,13 @@ impl Lab {
                 cmd.env("SHIKI_PIPELINE_TRACE", &trace);
             }
             let result = cmd.args(args).envs(env.iter().copied()).output().unwrap();
+            let (artifact, companions) = self.take_output(out);
             Build {
                 status: result.status.code(),
                 stdout: String::from_utf8(result.stdout).unwrap(),
                 stderr: String::from_utf8(result.stderr).unwrap(),
-                artifact: fs::read(&out).ok(),
+                artifact,
+                companions,
             }
         };
         let plain = run(false);
@@ -126,11 +159,7 @@ impl Lab {
         let out = if target == "js" { "out.mjs" } else { "out" };
         let mut args = vec!["build", "main.shiki", "--target", target, "-o", out];
         args.extend(extra);
-        let (mut build, row) = self.observe(Path::new(env!("CARGO_BIN_EXE_shiki")), &args, &[]);
-        if target == "js" {
-            build.artifact = fs::read(self.dir.path().join(out)).ok();
-            let _ = fs::remove_file(self.dir.path().join(out));
-        }
+        let (build, row) = self.observe(Path::new(env!("CARGO_BIN_EXE_shiki")), &args, &[]);
         let row = row.unwrap_or_else(|| panic!("no route record: {args:?} {}", build.stderr));
         if target != "native" {
             let binary = match (stage2(), &self.stage) {
@@ -189,7 +218,16 @@ fn check_events(row: &Value, build: &Build) {
     }
     let route = row["actualRoute"].as_str().unwrap();
     assert_eq!(route == "legacy_fallback", names.contains(&"fallback"));
-    assert_eq!(route == "unsupported", build.status != Some(0), "{row}");
+    // `auto` may also send a program to a runner that then refuses it.
+    let refused = list
+        .last()
+        .is_some_and(|e| e["event"] == "host_rejected" && e["phase"] == "bundle");
+    assert!(!refused || route == "legacy_fallback", "{row}");
+    assert_eq!(
+        route == "unsupported" || refused,
+        build.status != Some(0),
+        "{row}"
+    );
     if route == "unsupported" {
         assert!(first.is_some(), "a refusal without its reason: {row}");
     }
@@ -274,7 +312,15 @@ fn check_target(target: &str) {
         if name == "hello" || name == "dataframe" && target == "wasm" {
             assert_eq!(row["actualRoute"], "core", "{name} {target}: {row}");
         }
-        if target != "js" {
+        if target == "js" {
+            // What is compared above must not be two missing files.
+            assert_eq!(build.artifact.is_some(), build.status == Some(0));
+            assert!(name != "hello" || build.size() > 0, "{}", build.stderr);
+            if build.artifact.is_some() {
+                let names: Vec<_> = build.companions.iter().map(|(n, _)| n.as_str()).collect();
+                assert_eq!(names, ["out.mjs.map"]);
+            }
+        } else {
             assert_eq!(row["frontend"], "stage2", "{row}");
             assert_eq!(
                 build.size() > BUNDLE,
@@ -334,10 +380,7 @@ fn stage2_link_steps_are_events() {
 fn a_refused_bundle_is_the_last_event() {
     let source = include_str!("../../../examples/crypto.shiki");
     let Some(lab) = Lab::new(source) else { return };
-    let shiki = Path::new(env!("CARGO_BIN_EXE_shiki"));
-    let args = ["build", "main.shiki", "--target", "wasm", "-o", "out"];
-    let (build, row) = lab.observe(shiki, &args, &[]);
-    let row = row.expect("no route record");
+    let (build, row) = lab.build("wasm", &[]);
     assert_eq!((build.status, &build.artifact), (Some(1), &None));
     assert_eq!(
         events(&row),
@@ -658,4 +701,224 @@ fn a_standalone_stage2_records_its_refusal() {
     let row = row.expect("no route record");
     check_events(&row, &build);
     assert_eq!(row["actualRoute"], "core");
+}
+
+/// WasmGC tries two generators for numeric programs, in an order that depends
+/// on the imports. The second refusal must not hide the first.
+#[test]
+fn a_failed_numeric_retry_keeps_the_first_reason() {
+    const LOWERING: &str = "wasm-gc does not support function modifiers";
+    for (import, order) in [("std.numpy", [true, false]), ("std.linalg", [false, true])] {
+        let source = format!("import {import}\n{HANDOFF}");
+        let Some(lab) = Lab::new(&source) else { return };
+        let (build, row) = lab.build("wasm-gc", &[]);
+        assert_eq!(build.status, Some(1));
+        assert_eq!(
+            events(&row),
+            [
+                "stage2_rejected",
+                "handoff",
+                "host_rejected",
+                "host_rejected"
+            ],
+            "{row}"
+        );
+        for (i, lowering) in order.into_iter().enumerate() {
+            let feature = row["events"][i + 2]["feature"].as_str().unwrap();
+            assert_eq!(feature.contains(LOWERING), lowering, "{import}: {row}");
+        }
+    }
+}
+
+#[test]
+fn webgpu_records_have_every_field() {
+    let Some(lab) = Lab::new(HELLO) else { return };
+    let shiki = Path::new(env!("CARGO_BIN_EXE_shiki"));
+    for (target, out) in [("wasm-gc", "out.wasm"), ("js", "out.mjs")] {
+        let args = ["build", "main.shiki", "--target", target, "--webgpu"];
+        let build = |extra: &[&str]| lab.observe(shiki, &[&args[..], extra].concat(), &[]);
+        let (built, row) = build(&["-o", out]);
+        let row = row.expect("no route record");
+        assert_eq!(built.status, Some(0), "{}", built.stderr);
+        check_events(&row, &built);
+        assert_eq!(events(&row), ["output"], "{row}");
+        assert_eq!(event(&row, "output")["artifact"], "direct");
+        assert_eq!(event(&row, "output")["by"], "stage2");
+        assert_eq!(row["target"], target);
+        assert_eq!(row["command"], "build");
+        assert_eq!(row["actualRoute"], "core");
+        assert_eq!(row["requestedPipeline"], "auto");
+        assert_eq!(row["requestedRoute"], "auto");
+        assert_eq!(row["frontend"], "stage2");
+        let embedded = lab.stage.is_none();
+        let binary = if embedded { "embedded" } else { "external" };
+        assert_eq!(row["stage2"], binary);
+        assert_eq!(built.companions.len(), usize::from(target == "wasm-gc"));
+
+        let (refused, row) = build(&["-o", out, "--pipeline", "legacy"]);
+        let row = row.expect("no route record");
+        assert_eq!((refused.status, refused.artifact), (Some(1), None));
+        assert_eq!(row["actualRoute"], "unsupported");
+        assert_eq!(row["reason"], "legacy_pipeline_unsupported");
+        assert_eq!(row["target"], target);
+    }
+}
+
+/// Library targets have no legacy generator to select.
+#[test]
+fn legacy_libraries_are_refused_before_output() {
+    let source = include_str!("../../../examples/interop/reading.shiki");
+    let shiki = Path::new(env!("CARGO_BIN_EXE_shiki"));
+    let mut labs = vec![(Lab::with(None, source), &["--frontend", "stage0"][..])];
+    labs.extend(Lab::new(source).map(|lab| (lab, &[][..])));
+    for (lab, frontend) in labs {
+        for (target, out) in [
+            ("component", "out.wasm"),
+            ("wit", "out.wit"),
+            ("browser", "out.mjs"),
+        ] {
+            let args = ["build", "main.shiki", "--target", target, "-o", out];
+            let args = [&args[..], frontend].concat();
+            let flag = [&args[..], &["--pipeline", "legacy"]].concat();
+            let by_flag = lab.observe(shiki, &flag, &[]);
+            let by_env = lab.observe(shiki, &args, &[("SHIKI_PIPELINE", "legacy")]);
+            assert!(by_flag == by_env, "{by_flag:?} {by_env:?}");
+            let (build, row) = by_flag;
+            let row = row.expect("no route record");
+            assert_eq!((build.status, build.artifact), (Some(1), None));
+            assert_eq!(build.companions, []);
+            assert!(build.stderr.contains("--pipeline legacy"), "{row}");
+            assert_eq!(row["actualRoute"], "unsupported");
+            assert_eq!(row["reason"], "legacy_pipeline_unsupported");
+            assert_eq!(row["target"], target);
+            assert_eq!(row["events"], json!([]));
+        }
+    }
+}
+
+/// An unknown pipeline is a usage error, whatever else is wrong.
+#[test]
+fn unknown_pipelines_fail_first() {
+    let shiki = Path::new(env!("CARGO_BIN_EXE_shiki"));
+    let mut labs = vec![Lab::with(None, HELLO)];
+    labs.extend(Lab::new(HELLO));
+    for lab in &labs {
+        let test = ["test", "missing.shiki", "--target", "jit"];
+        let flag = [&test[..], &["--pipeline", "fast"]].concat();
+        for (args, env) in [
+            (&flag[..], &[][..]),
+            (&test[..], &[("SHIKI_PIPELINE", "fast")][..]),
+        ] {
+            let (build, row) = lab.observe(shiki, args, env);
+            assert_eq!(build.status, Some(2), "{args:?} {}", build.stderr);
+            assert_eq!(row, None);
+        }
+        // Other tests have no pipeline, so the variable does not concern them.
+        let args = ["test", "main.shiki"];
+        let (build, _) = lab.observe(shiki, &args, &[("SHIKI_PIPELINE", "fast")]);
+        assert_ne!(build.status, Some(2), "{}", build.stderr);
+    }
+    // The standalone driver reads the variable without the host's help.
+    let Some(lab) = labs.pop().filter(|lab| lab.stage.is_some()) else {
+        return;
+    };
+    let stage = lab.stage.clone().unwrap();
+    for (target, out) in [
+        ("wasm", "out"),
+        ("wasip2", "out"),
+        ("wasm-gc", "out"),
+        ("js", "out.mjs"),
+        ("wit", "out.wit"),
+        ("native", "out"),
+    ] {
+        let args = ["build", "main.shiki", "--target", target, "-o", out];
+        let (build, row) = lab.observe(&stage, &args, &[("SHIKI_PIPELINE", "fast")]);
+        assert_eq!(build.status, Some(2), "{target} {}", build.stderr);
+        assert_eq!((build.artifact, row), (None, None), "{target}");
+        if target == "wasm" {
+            let (build, row) = lab.observe(&stage, &args, &[("SHIKI_PIPELINE", "legacy")]);
+            assert_eq!((build.status, build.artifact, row), (Some(2), None, None));
+            let (build, row) = lab.observe(&stage, &args, &[("SHIKI_PIPELINE", "core")]);
+            assert_eq!(build.status, Some(0), "{}", build.stderr);
+            assert_eq!(row.unwrap()["requestedPipeline"], "core");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A guest can run for ever or be killed. Its route must be on disk before
+/// it starts, so the runtime itself is replaced by a look at the trace.
+#[cfg(unix)]
+#[test]
+fn a_run_is_recorded_before_the_guest_starts() {
+    let mut labs = vec![(Lab::with(None, HELLO), &["--frontend", "stage0"][..])];
+    labs.extend(Lab::new(HELLO).map(|lab| (lab, &[][..])));
+    for (lab, frontend) in labs {
+        let bin = lab.dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        script(&bin.join("wasmtime"), "cat \"$SHIKI_PIPELINE_TRACE\"\n");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        for target in ["wasm", "wasip2"] {
+            let trace = lab.dir.path().join("trace.jsonl");
+            let _ = fs::remove_file(&trace);
+            let mut cmd = lab.command(Path::new(env!("CARGO_BIN_EXE_shiki")));
+            if let Some(stage) = &lab.stage {
+                cmd.env("SHIKI_STAGE2_BIN", stage);
+            }
+            let out = cmd
+                .args(["run", "main.shiki", "--target", target])
+                .args(frontend)
+                .env("PATH", &path)
+                .env("SHIKI_PIPELINE_TRACE", &trace)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{target}: {out:?}");
+            let seen = String::from_utf8(out.stdout).unwrap();
+            let row: Value =
+                serde_json::from_str(&seen).unwrap_or_else(|e| panic!("{target}: {e}: {seen:?}"));
+            assert_eq!(row["command"], "run");
+            assert_eq!(row["target"], target);
+            assert_eq!(row["actualRoute"], "core");
+            let stage0 = !frontend.is_empty();
+            assert_eq!(row["frontend"], if stage0 { "stage0" } else { "stage2" });
+            assert_eq!(fs::read_to_string(&trace).unwrap(), seen, "written twice");
+        }
+    }
+}
+
+/// The event file only observes a separate compiler. Whatever happens to it,
+/// the host takes the program over as if nobody had asked for a trace.
+#[cfg(unix)]
+#[test]
+fn a_damaged_event_file_does_not_stop_a_handoff() {
+    let mut lab = Lab::with(None, HELLO);
+    let direct = lab.build("wasm", &["--frontend", "stage0"]).0;
+    let stage = lab.dir.path().join("stage2");
+    lab.stage = Some(stage.clone());
+    for damage in [
+        "",
+        "printf '[{\"event\":\"stage2_rej' > \"$events\"",
+        "printf '{}' > \"$events\"",
+        "printf '[1]' > \"$events\"",
+        "printf '\\377\\376' > \"$events\"",
+        "mkdir \"$events\"",
+    ] {
+        script(
+            &stage,
+            &format!(
+                ": > \"$SHIKI_STAGE2_HANDOFF\"\nevents=$SHIKI_STAGE2_HANDOFF.events\n{damage}\n"
+            ),
+        );
+        let (build, row) = lab.build("wasm", &[]);
+        assert!(build == direct, "{damage}: {}", build.stderr);
+        assert_eq!(events(&row), ["stage2_rejected", "handoff", "output"]);
+        assert_eq!(event(&row, "stage2_rejected")["phase"], "unknown");
+        assert_eq!(row["actualRoute"], "core");
+    }
 }

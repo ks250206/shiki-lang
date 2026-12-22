@@ -353,7 +353,10 @@ pub fn compile(
                 &timeout,
             ];
             flags.extend(args.iter().map(String::as_str));
-            let status = shiki_compiler::compiler_host::artifact(&flags).map_err(|e| {
+            let status = shiki_compiler::compiler_host::artifact(&flags, &|| {
+                crate::pipeline::enter_direct(if run { "run" } else { "build" }, target)
+            })
+            .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::InvalidData {
                     Diagnostic::new("SHK-B001", Span::default(), e.to_string())
                 } else {
@@ -369,7 +372,6 @@ pub fn compile(
                     println!("{path}");
                 }
             }
-            crate::pipeline::enter_direct(if run { "run" } else { "build" }, target);
             return status[0].parse().map_err(|_| err("invalid WASI exit code"));
         }
     }
@@ -660,7 +662,7 @@ pub fn wasi_benchmark(
     let hex = emit_snapshot(command, &snapshot)?;
     let dir = tempfile::tempdir().map_err(io)?;
     let guest = dir.path().join("bench.wasm");
-    shiki_compiler::compiler_host::artifact(&[
+    let flags = [
         target,
         guest.to_str().ok_or_else(|| err("invalid WASI path"))?,
         &hex,
@@ -668,8 +670,9 @@ pub fn wasi_benchmark(
         policy.unwrap_or(""),
         "false",
         "",
-    ])
-    .map_err(io)?;
+    ];
+    // A benchmark has no route.
+    shiki_compiler::compiler_host::artifact(&flags, &|| ()).map_err(io)?;
     let mut runner = Command::new("wasmtime");
     runner.args([
         "run",

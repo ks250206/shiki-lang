@@ -64,13 +64,15 @@ Epic #455 moves the Interpreter VM, Native, WASM and JavaScript backends onto a 
    | `provider_linked` | The provider reactor is linked into the module. |
    | `adapter_attached` | The Preview 2 adapter turns the module into a component. `world` is `command` or `proxy`. |
    | `fallback` | A legacy implementation takes over. `to` is `bundled_runner`, `legacy_backend` or `evaluator`. `permittedBy` is `auto`, `test_hook` for decision 3, or `null` for a dispatch bug. An explicit `legacy` request is not a fallback. |
-   | `output` | A build published its file. `artifact` is `direct` or `bundled_runner`, and `bytes` is its size. A run has no such event. |
+   | `output` | A build published its file. `artifact` is `direct` or `bundled_runner`, and `bytes` is its size. For WebGPU on `wasm-gc` that is the module, not its JavaScript host. A run has no such event, nor has a `gpu` build, which is linked after its route is recorded. |
 
    `actualRoute` stays the final route. For example, `core` with `validator_rejected`, `handoff` and an `output` by `host` means that the host generated a valid direct module after Stage 2 produced an invalid one.
 
-   A build is recorded when it ends. A run is recorded when its route is decided, before user code can end the process.
+   A build is recorded when it ends. A run is recorded when its route is decided, before user code can start, so an endless or interrupted run also has its record.
 
-   Stage 2 sends its reason through the virtual file service before it asks for the handoff, and the host keeps it. A separate Stage 2 process writes its events beside the handoff marker. A standalone one without a parent records `unsupported` itself. The compiler and runtime ABI versions do not change.
+   Stage 2 sends its reason through the virtual file service before it asks for the handoff, and the host keeps it. A separate Stage 2 process writes its events beside the handoff marker. If that file is missing or damaged, the build goes on and the record has an `unknown` rejection. A standalone one without a parent records `unsupported` itself. The compiler and runtime ABI versions do not change.
+
+   `gpu` builds, `wit`, `component`, `browser`, `wasip2` and WebGPU have no legacy generator. `legacy` is refused there with the reason `legacy_pipeline_unsupported`, before any output. An unknown pipeline is a usage error (exit 2) before the program is read, also for `test --target jit` and in the standalone driver.
 
    Native records are unchanged. They already carry the first rejection (ADR 0333), and neither `stage2` nor `events` is added to them.
 

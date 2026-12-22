@@ -813,16 +813,12 @@ fn command() -> ExitCode {
     if routed_command && let Err((option, value)) = pipeline::select(pipeline_flag.as_deref()) {
         return invalid_value(option, Some(&value), pipeline::Requested::VALUES);
     }
-    if target.as_deref() == Some("gpu")
-        && pipeline::requested() == pipeline::Requested::Legacy
-        && matches!(
-            positional.first().map(String::as_str),
-            Some("science" | "build")
-        )
+    if pipeline::requested() == pipeline::Requested::Legacy
+        && let (Some(cmd), Some(target)) = (positional.first(), target.as_deref())
+        && pipeline::core_only(cmd, target)
     {
-        let cmd = &positional[0];
         let entry = positional.get(1).unwrap_or(cmd);
-        return report(entry, "", pipeline::reject_gpu_legacy(cmd), json);
+        return report(entry, "", pipeline::reject_legacy(cmd, target), json);
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
@@ -2581,7 +2577,10 @@ fn execute(
         }
         d
     };
-    pipeline::trace_sources(sources);
+    // A profile has no route, and counts the allocations made here.
+    if cmd != "profile" {
+        pipeline::trace_sources(sources);
+    }
     #[cfg(not(target_family = "wasm"))]
     let loaded = allocations::Sample::now();
     // Diagnose command-only effects before the frozen seed tries to resolve
@@ -2720,8 +2719,8 @@ fn execute(
                     pipeline::enter_direct(cmd, "wasm-gc");
                     bytes
                 }
-                Err(e) => pipeline::try_wasmgc(cmd, &checked, false).map_err(|_| {
-                    pipeline::unsupported(cmd, "wasm-gc", &e);
+                Err(e) => pipeline::try_wasmgc(cmd, &checked, false).map_err(|second| {
+                    pipeline::unsupported_twice(cmd, "wasm-gc", &e, &second);
                     located(e)
                 })?,
             }
@@ -2731,14 +2730,14 @@ fn execute(
         {
             match pipeline::try_wasmgc(cmd, &checked, false) {
                 Ok(bytes) => bytes,
-                Err(_) => {
+                Err(first) => {
                     match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
                         Ok(bytes) => {
                             pipeline::enter_direct(cmd, "wasm-gc");
                             bytes
                         }
                         Err(e) => {
-                            pipeline::unsupported(cmd, "wasm-gc", &e);
+                            pipeline::unsupported_twice(cmd, "wasm-gc", &first, &e);
                             return Err(located(e));
                         }
                     }
