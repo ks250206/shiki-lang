@@ -626,7 +626,8 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
     Syntax.Expr(ExprKind.Var(n)) => lookup(cx, initial, n)?,
     _ => return Err(hir.reject(at, "place")),
   }
-  if reassigns(cx, initial, i, path.push(c[1])) {
+  // The other function reads the receiver of `a[i] .= f()` only once.
+  if ast.place_receiver(cx.arena, c[0], c[1]).is_some() || reassigns(cx, initial, i, path.push(c[1])) {
     return update_fields(cx, initial, at, c, op)
   }
   let old = initial.locals[i]
@@ -746,9 +747,9 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
     _ => return Err(hir.reject(at, "place")),
   }
   let old = initial.locals[i]
-  // The receiver of `m[k] .= f()` is the entry read here. Reading it again
-  // would evaluate the key twice.
-  let receiver = if keyed(cx, c[0]) { ast.place_receiver(cx.arena, c[0], c[1]) } else { None }
+  // The receiver of `m[k] .= f()` is the item read here. Reading it again
+  // would evaluate the indices twice.
+  let receiver = ast.place_receiver(cx.arena, c[0], c[1])
   let mut state = initial
   let mut base = old.value
   let mut ty = old.ty

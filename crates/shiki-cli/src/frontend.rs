@@ -19,15 +19,13 @@ pub fn large_wasi_body(program: &shiki_syntax::Program) -> bool {
     })
 }
 
-// Only Stage 2 knows element updates of a Map (ADR 0354). Whether a place
-// names a Map needs types, so ask it about any indexed place.
+// Only Stage 2 knows element updates of a Map (ADR 0355). Whether a place
+// names a Map needs types, so ask it about any indexed place. The source need
+// not mention the type: `xs.iter().counts()` makes a Map.
 fn updates_maps(text: &str, program: &shiki_syntax::Program) -> bool {
     use shiki_syntax::{ExprKind, Place, Statement};
     if text.contains("update_or") {
         return true;
-    }
-    if !text.contains("Map") && !text.contains("map") {
-        return false;
     }
     let indexed = |e: &shiki_syntax::Expr| {
         matches!(&e.kind, ExprKind::Block(statements, _) if statements.iter().any(|s| {
@@ -35,11 +33,18 @@ fn updates_maps(text: &str, program: &shiki_syntax::Program) -> bool {
                 if path.iter().any(|p| matches!(p, Place::Index(_))))
         }))
     };
+    let defaults =
+        |t: &'_ shiki_syntax::Trait| t.defaults.iter().any(|f| f.body.any(&mut |e| indexed(e)));
     program
         .functions
         .iter()
         .chain(program.impls.iter().flat_map(|i| &i.methods))
         .any(|f| f.body.any(&mut |e| indexed(e)))
+        || program
+            .traits
+            .iter()
+            .chain(&program.templates)
+            .any(defaults)
 }
 
 fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
@@ -620,7 +625,14 @@ mod tests {
                 true,
             ),
             ("let m: Map[Int, Int] = Map.new(); m.insert(1, 2)", false),
-            ("let mut a = [1]; a[0] = 2", false),
+            // Only types tell these from an array.
+            ("let mut a = [1]; a[0] = 2", true),
+            ("let mut c = [1].iter().counts(); c[1] += 1", true),
+            (
+                "let c = [1].iter().counts().update_or(2, 0, fn(n) { n + 1 })",
+                true,
+            ),
+            ("let mut a = [1]; a = a.push(2)", false),
         ] {
             std::fs::write(&path, format!("fn main() {{ {body}; () }}")).unwrap();
             let request = route(&format!("run {}", path.display()));

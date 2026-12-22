@@ -1,4 +1,4 @@
-// Element updates of a Map (ADR 0354), alone and inside other places. Every
+// Element updates of a Map (ADR 0355), alone and inside other places. Every
 // step keeps a copy, which must not change.
 struct Item { x: Int, tags: Array[String], m: Map[Int, Array[Int]] }
 struct Store { by: Map[Int, Item], rows: Array[Map[String, F64]], n: Int }
@@ -95,7 +95,7 @@ fn main() effects { Console } {
   println((u.update_or(9, 1, fn(x) { x * 3 }), u.upsert(9, 1, fn(x) { x * 3 }), u.update_or(1, 5, fn(x) { x * 3 })))
   let mut t: Map[(Int, Bool), Map[Char, String]] = Map.new()
   t[(1, true)] = Map.new()
-  t[(1, true)]['c'] = f"v{1 + 1}"
+  t[(1, true)]['c'] = "v" + (1 + 1).to_string()
   t[(1, true)]['c'] += "!"
   println(t)
 }

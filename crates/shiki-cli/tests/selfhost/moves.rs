@@ -1,4 +1,4 @@
-//! Updates of a child in place (#659) and of a Map element (ADR 0354), in
+//! Updates of a child in place (#659) and of a Map element (ADR 0355), in
 //! programs of the self-hosted compiler. SHIKI_TEST_STAGE2 selects the native
 //! self-build instead of Stage 1.
 use std::{
@@ -215,6 +215,180 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 const ASYNC_OUT: &str =
     "(Map{2: [4]}, Map{2: [14, 6]}, St { k: 1, xs: [8] }, St { k: 1, xs: [8, 2] })\n";
 
+/// `update_or` calls an effectful function once, with or without the key. The
+/// Core pipeline leaves such a function of a Map method to the host.
+const CALLBACK: &str = "fn main() effects { Console } {
+  let mut m = Map.new().insert(1, [1])
+  for k in [1, 2] {
+    m = m.update_or(k, [], fn(a) effects { Console } {
+      println((k, a))
+      a.push(k)
+    })
+  }
+  println(m)
+}";
+const CALLBACK_OUT: &str = "(1, [1])\n(2, [])\nMap{1: [1, 1], 2: [2]}\n";
+
+/// Which value an update reads and writes when its parts assign the variable,
+/// and how often each part runs. The programs run as they are, because some
+/// must reach the host without the word `Map`. (source, stdout, trap)
+const ORDER: &[(&str, &str, &str)] = &[
+    // Nothing here says `Map`. Only the types do.
+    (
+        "fn main() effects { Console } {
+  let mut c = [\"a\", \"b\", \"a\"].iter().counts()
+  c[\"a\"] += 1
+  println(c)
+}",
+        "Map{\"a\": 3, \"b\": 1}\n",
+        "",
+    ),
+    (
+        "fn main() effects { Console } {
+  let c = [\"a\", \"b\", \"a\"].iter().counts().update_or(\"c\", 0, fn(n) { n + 1 })
+  println(c)
+}",
+        "Map{\"a\": 2, \"b\": 1, \"c\": 1}\n",
+        "",
+    ),
+    // A default method of a trait.
+    (
+        "trait Tally {
+  fn words(self: Self) -> Array[String]
+  fn tally(self: Self) -> Int {
+    let mut c = self.words().iter().counts()
+    c[\"a\"] += 5
+    c.get(\"a\").unwrap()
+  }
+}
+struct Text { s: String }
+impl Tally for Text { fn words(self: Text) -> Array[String] { self.s.split(\" \") } }
+fn main() effects { Console } { println(Text { s: \"a b a\" }.tally()) }",
+        "7\n",
+        "",
+    ),
+    // An index or the right side replaces what a nested `=` updates. The
+    // new value has other indices.
+    (
+        "struct Pos { x: Int, y: Int, tags: Array[Int], at: Option[Int] }
+fn pos(x: Int) -> Pos { Pos { x, y: x * 10, tags: [x], at: Some(1) } }
+fn main() effects { Console } {
+  let mut m: Map[Int, Array[Int]] = Map.new()
+  m[1] = [10]
+  m[1][{ m[1] = [10, 20, 30]; 2 }] = 99
+  m[1][0] = { m[1] = [7, 8]; m[1][1] = 5; 6 }
+  println(m)
+  let mut p = Map.new().insert(1, pos(1))
+  p[1].x = { p[1] = pos(10); -5 }
+  p[1].tags = { p[1].y = 3; [] }
+  p[1].at = None
+  p[1].tags .= push({ p[1].x = 0; 4 })
+  println(p)
+  let mut rows = [Map.new().insert(1, [[1]])]
+  rows[0][1][0] = { rows = rows.push(Map.new()); rows[0][1] = [[2], [3]]; [] }
+  rows[{ rows[1][7] = [[5]]; 1 }][7][0][{ rows[1][7] = [[5, 6]]; 1 }] = 8
+  println(rows)
+}",
+        "Map{1: [6, 5]}\nMap{1: Pos { at: None, tags: [4], x: 0, y: 3 }}\n[Map{1: [[], [3]]}, Map{7: [[5, 8]]}]\n",
+        "",
+    ),
+    (
+        "fn main() effects { Console } {
+  let mut m: Map[Int, Array[Int]] = Map.new()
+  m[1] = [10, 20, 30]
+  println(m)
+  m[1][2] = { m[1] = [10]; 5 }
+  println(\"unreached\")
+}",
+        "Map{1: [10, 20, 30]}\n",
+        "SHK-R007",
+    ),
+    // `update_or` reads its receiver first, then every argument.
+    (
+        "fn say(s: String, n: Int) -> Int effects { Console } { println(s); n }
+fn twice(n: Int) -> Int { n * 2 }
+fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  m[1] = 10
+  println(m.update_or(1, { m = Map.new(); 0 }, fn(x) { x + 1 }))
+  println(m)
+  m = m.update_or({ m[3] = 3; say(\"key\", 3) }, { m[3] = 4; say(\"init\", 7) }, { m[4] = 4; println(\"f\"); twice })
+  println(m)
+  m[4] = 1
+  m = m.update_or({ m[3] = 3; 3 }, say(\"init\", 7), fn(n) { n + 1 })
+  println(m.update_or(5, say(\"init\", 7), fn(n) { n + 1 }))
+}",
+        "Map{1: 11}\nMap{}\nkey\ninit\nf\nMap{3: 14}\ninit\ninit\nMap{3: 15, 4: 1, 5: 8}\n",
+        "",
+    ),
+    // `update_or` limits the depth of the result, not of the initial value.
+    (
+        "enum Chain { End, Link(Chain) }
+fn chain(n: Int) -> Chain { let mut c = End; for _ in 0..<n { c = Link(c) }; c }
+fn cut(c: Chain) -> Chain { match c { Link(_) => End, End => End } }
+fn main() effects { Console } {
+  let m: Map[Int, Chain] = Map.new()
+  let c = chain(99_999)
+  println(m.update_or(1, c, cut).insert(2, End).len())
+  println(m.update_or(1, End, fn(_) { c }).len())
+}",
+        "2\n",
+        "SHK-R005",
+    ),
+    // `.=` evaluates each index once, for every container.
+    (
+        "fn main() effects { Console } {
+  let mut a = [[1], [2]]
+  a[{ println(\"once\"); a = a.push([3]); 0 }] .= push(99)
+  a[{ println(\"index\"); 0 }] .= push(a.len()).concat([7])
+  println(a)
+  let mut i = 0
+  let mut g = [[[0], [1]], [[2]]]
+  g[{ i += 1; i - 1 }][{ i += 1; i - 1 }] .= push({ i = 0; g = g.push([]); 5 })
+  g[i][i + 1] .= push(6)
+  println((i, g))
+}",
+        "once\nindex\n[[1, 99, 3, 7], [2], [3]]\n(0, [[[0], [1, 5, 6]], [[2]], []])\n",
+        "",
+    ),
+    (
+        "struct Grid { rows: Array[Array[Int]], n: Int }
+fn main() effects { Console } {
+  let mut s = Grid { rows: [[1], [2]], n: 0 }
+  s.rows[{ println(\"row\"); s.n += 1; 1 }] .= push(s.n)
+  println((s.rows, s.n))
+  s.rows[{ println(\"trap\"); 5 }] .= push({ println(\"unreached\"); 1 })
+}",
+        "row\n([[1], [2, 1]], 1)\ntrap\n",
+        "SHK-R007",
+    ),
+    // Updates inside the parts of other updates, and early exits from them.
+    (
+        "struct S { m: Map[Int, Array[Int]], xs: Array[Array[Int]], b: Int }
+fn next(xs: Array[Int], i: Int) -> Option[Int] { xs.get(i) }
+fn early(m: Map[Int, Array[Int]], k: Int) -> Option[Map[Int, Array[Int]]] {
+  let mut m = m
+  m[next([1, 2], k)?][0] = next([5], k)?
+  m[1][0] = { if k == 0 { return Some(m) }; 3 }
+  Some(m)
+}
+fn main() effects { Console } {
+  let m = Map.new().insert(1, [1]).insert(2, [2])
+  println((early(m, 0), early(m, 1), early(m, 2)))
+  let mut n = m.update_or(m.update_or(9, [1], fn(a) { a.push(2) }).len() - 2, m.update_or(4, [], fn(a) { a.push(4) }).get(4).unwrap(), fn(a) { m.update_or(7, a, fn(b) { b.push(0) }).get(7).unwrap() })
+  println(n)
+  let mut s = S { m: n, xs: [[], [1]], b: 1 }
+  s.xs[s.xs.len() - 1] .= push({ s.xs[{ s.b = 7; 0 }] .= push(3); s.xs[0].len() })
+  s.m[s.xs[0][0] - 2][0] = { s.m[2] .= push({ s.m[2][0] = 40; 41 }); s.m[2] .= push(6); s.m.get(2).unwrap().len() }
+  println(s)
+  let f = fn(k: Int) { let mut a = [[k]]; a[k - k] .= push(k).concat([k + 1]); a[(0)] .= push(1); a[-0] .= push(2); a }
+  println(f(3))
+}",
+        "(Some(Map{1: [5], 2: [2]}), None, None)\nMap{1: [1, 0], 2: [2]}\nS { b: 7, m: Map{1: [3, 0], 2: [2, 41, 6]}, xs: [[3], [1, 1]] }\n[[3, 3, 4, 1, 2]]\n",
+        "",
+    ),
+];
+
 /// Bodies of `fn work(n: Int) -> Int` which build `n` elements.
 const LINEAR: &[&str] = &[
     "let mut s = St { xs: [], k: 0 }\n  for i in 0..<n { s.xs .= push(i) }\n  s.xs.len()",
@@ -328,6 +502,7 @@ fn write(dir: &Path, source: &str) -> PathBuf {
 }
 
 fn check(out: &Output, stdout: &str, trap: &str, what: &str) {
+    let stdout = stdout.replace("\r\n", "\n"); // from a fixture file
     assert_eq!(maps(&text(&out.stdout)), stdout, "{what}: {out:?}");
     assert_eq!(out.status.success(), trap.is_empty(), "{what}: {out:?}");
     assert!(text(&out.stderr).contains(trap), "{what}: {out:?}");
@@ -416,7 +591,7 @@ fn linear(dir: &Path, stage: &Path, body: &str) {
 }
 
 fn diagnostics(dir: &Path, stage: &Path) {
-    let head = "fn main() effects { Console } {\n  let mut m: Map[Int, Int] = Map.new()\n";
+    let head = "struct Checked {\n  x: Int\n  invariant x > 0\n}\nfn main() effects { Console } {\n  let mut m: Map[Int, Int] = Map.new()\n";
     for (line, code, message) in [
         (
             "println(m[3])",
@@ -432,6 +607,12 @@ fn diagnostics(dir: &Path, stage: &Path) {
         ("m[1] = \"a\"", "SHK-T001", "expected Int, found String"),
         ("m[1] .= push(2)", "SHK-T001", "no method 'push' on Int"),
         ("let k = m\n  k[1] = 1", "SHK-T004", "'k' is immutable"),
+        // A field write cannot skip the invariant, in an entry either.
+        (
+            "let mut c = Map.new().insert(1, Checked { x: 1 })\n  c[1].x = { c[1] = Checked { x: 2 }; -5 }",
+            "SHK-T012",
+            "a field write skips the invariant of Checked",
+        ),
         (
             "let mut s: Set[Int] = Set.new()\n  s[1] = 1",
             "SHK-T001",
@@ -464,6 +645,9 @@ pub fn compare(dir: &Path, seed: &Path) {
     let every = &["interpreter", "js", "wasm-gc"];
     agrees(CONTAINERS.into(), CONTAINERS_OUT, "", every);
     agrees(MAPS.into(), MAPS_OUT, "", every);
+    for (source, stdout, trap) in ORDER {
+        agrees((*source).into(), stdout, trap, every);
+    }
     // `defer` in wasm-gc needs exception references from the engine, and
     // handlers and `await` need the host.
     let host = &["interpreter", "js"];
@@ -473,6 +657,16 @@ pub fn compare(dir: &Path, seed: &Path) {
     for (source, stdout) in [(HANDLER, HANDLER_OUT), (ASYNC, ASYNC_OUT)] {
         agrees(format!("{TYPES}{source}"), stdout, "", host);
     }
+    jobs.push(Box::new(|dir| {
+        write(dir, CALLBACK);
+        for target in ["interpreter", "js", "native"] {
+            let out = shiki(dir, stage)
+                .args(["run", "moves.shiki", "--target", target])
+                .output()
+                .unwrap();
+            check(&out, CALLBACK_OUT, "", target);
+        }
+    }));
     for body in LINEAR {
         jobs.push(Box::new(|dir| linear(dir, stage, body)));
     }

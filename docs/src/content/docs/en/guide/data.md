@@ -87,7 +87,7 @@ fn main() effects { Console } {
   `upsert(w, 0, fn(n) { n + 1 })` misses the first word.
 
 Assignments change only the variable. Copies made earlier, like `before` above,
-keep their value. See [ADR 0354](https://github.com/ks250206/shiki-lang/blob/main/specification/0354-map-element-update-syntax.md).
+keep their value. See [ADR 0355](https://github.com/ks250206/shiki-lang/blob/main/specification/0355-map-element-update-syntax.md).
 
 ## Choosing a decode type
 

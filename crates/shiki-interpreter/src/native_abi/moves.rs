@@ -449,7 +449,8 @@ fn redefine(holes: &mut Holes, classes: &Classes, v: ValueId) {
 }
 
 /// Follow every hole forward along normal and unwind edges, and reject any
-/// step that could read it.
+/// step that could read it. Code generation emits blocks that nothing reaches
+/// too, so check those as well.
 pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'static str> {
     let p = program.program();
     for (f, frame) in p.functions.iter().zip(&plan.functions) {
@@ -459,17 +460,31 @@ pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'
         if !frame.rc_elision || f.blocks.len() != frame.blocks.len() {
             return Err("take control flow");
         }
+        for (block, b) in f.blocks.iter().zip(&frame.blocks) {
+            if b.steps.len() != block.instructions.len() {
+                return Err("take control flow");
+            }
+            // A take leaves its container alive. Releasing it in the same step
+            // (`last_projection`) or handing its cell on (`acquire`) would
+            // give two contradicting orders for one operation.
+            if block.instructions.iter().zip(&b.steps).any(|(i, s)| {
+                s.take && (!candidate(p, frame, i) || s.last_projection || s.acquire.is_some())
+            }) {
+                return Err("invalid take");
+            }
+        }
         let classes = Classes::new(f);
         let absent = absent(p, f, &classes);
         let mut entry: Vec<Option<Holes>> = vec![None; f.blocks.len()];
         entry[0] = Some(Holes::new());
         let mut work = BTreeSet::from([0]);
-        while let Some(b) = work.pop_first() {
+        while let Some(b) = work.pop_first().or_else(|| {
+            let b = entry.iter().position(Option::is_none)?;
+            entry[b] = Some(Holes::new());
+            Some(b)
+        }) {
             let block = &f.blocks[b];
             let steps = &frame.blocks[b].steps;
-            if steps.len() != block.instructions.len() {
-                return Err("take control flow");
-            }
             let mut holes = entry[b].clone().expect("reached");
             let mut unwound = holes.clone();
             for d in &block.params {
@@ -490,9 +505,6 @@ pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'
                 }
                 redefine(&mut holes, &classes, i.result.id);
                 if s.take {
-                    if !candidate(p, frame, i) || s.acquire.is_some() {
-                        return Err("invalid take");
-                    }
                     match access(p, &i.op).expect("candidate") {
                         Access::Field(v, k) => dig(&mut holes, v, Hole::Fields(1 << k)),
                         Access::Entry(v, k) => dig(&mut holes, v, Hole::Entry(classes.of[&k])),
@@ -541,4 +553,136 @@ pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir;
+
+    const TYPES: &str = "struct St { xs: Array[Int], k: Int }\n";
+
+    fn core(src: &str) -> Program<Function> {
+        let ast = shiki_syntax::parse(&format!("{TYPES}{src}")).unwrap();
+        let checked = crate::check(&ast).unwrap();
+        ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap()
+    }
+
+    fn planned(verified: &Verified<'_>) -> Plan {
+        let mut plan = lower(verified).unwrap();
+        plan_moves(verified, &mut plan);
+        verify_repr_plan(verified, &plan, true).unwrap();
+        plan
+    }
+
+    /// Send both ways of the only branch to its first arm. The second arm
+    /// stays in the program, where nothing reaches it.
+    fn skip_else(core: &mut Program<Function>) -> (usize, usize) {
+        let mut dead = vec![];
+        for (f, function) in core.functions.iter_mut().enumerate() {
+            for block in &mut function.blocks {
+                let Some(t) = &mut block.terminator else {
+                    continue;
+                };
+                if let Exit::Branch { then_, else_, .. } = &t.kind
+                    && f == 0
+                {
+                    dead.push((f, else_.target.0));
+                    t.kind = Exit::Jump(Edge {
+                        target: then_.target,
+                        args: then_.args.clone(),
+                    });
+                }
+            }
+        }
+        assert_eq!(dead.len(), 1);
+        dead[0]
+    }
+
+    #[test]
+    fn a_take_does_not_release_its_container() {
+        // The only read of `s` moves the field out and releases the record.
+        let core = core(
+            "fn f(s: St) -> Array[Int] { s.xs }\nfn main() { assert f(St { xs: [1], k: 0 }).len() == 1 }",
+        );
+        let verified = ir::verify(&core).unwrap();
+        let mut plan = planned(&verified);
+        let mut tried = 0;
+        for f in 0..plan.functions.len() {
+            for b in 0..plan.functions[f].blocks.len() {
+                for s in 0..plan.functions[f].blocks[b].steps.len() {
+                    let step = &mut plan.functions[f].blocks[b].steps[s];
+                    if !step.last_projection {
+                        continue;
+                    }
+                    assert!(!step.take);
+                    step.take = true;
+                    tried += 1;
+                    assert_eq!(
+                        verify_repr_plan(&verified, &plan, true),
+                        Err("invalid take")
+                    );
+                    plan.functions[f].blocks[b].steps[s].take = false;
+                }
+            }
+        }
+        assert_eq!(tried, 1);
+    }
+
+    #[test]
+    fn takes_in_unreachable_blocks_are_verified() {
+        let mut core = core(
+            "fn f(s: St, c: Bool) -> St { if c { s } else { St { xs: s.xs.push(1), k: s.k } } }\nfn main() { assert f(St { xs: [], k: 0 }, true).k == 0 }",
+        );
+        let (f, b) = skip_else(&mut core);
+        let verified = ir::verify(&core).unwrap();
+        let mut plan = planned(&verified);
+        let take = plan.functions[f].blocks[b]
+            .steps
+            .iter()
+            .position(|s| s.take)
+            .unwrap();
+
+        // An integer field owns nothing to move.
+        let instructions = &core.functions[f].blocks[b].instructions;
+        let other = instructions
+            .iter()
+            .position(|i| matches!(i.op, Op::Field(_, k) if k.0 != 0))
+            .unwrap_or_else(|| panic!("{instructions:?}"));
+        plan.functions[f].blocks[b].steps[take].take = false;
+        plan.functions[f].blocks[b].steps[other].take = true;
+        assert_eq!(
+            verify_repr_plan(&verified, &plan, true),
+            Err("invalid take")
+        );
+        plan.functions[f].blocks[b].steps[other].take = false;
+        plan.functions[f].blocks[b].steps[take].take = true;
+        verify_repr_plan(&verified, &plan, true).unwrap();
+
+        // A step list that does not match its block.
+        plan.functions[f].blocks[b].steps.pop();
+        assert_eq!(verify_moves(&verified, &plan), Err("take control flow"));
+    }
+
+    #[test]
+    fn a_hole_read_in_an_unreachable_block_is_rejected() {
+        // Nothing reaches the second arm, which still names all of `s` after
+        // the field was read.
+        let mut core = core(
+            "fn f(s: St, c: Bool) -> (Array[Int], St) { if c { ([], s) } else { (s.xs.push(1), s) } }\nfn main() { assert f(St { xs: [], k: 0 }, true).1.k == 0 }",
+        );
+        let (f, b) = skip_else(&mut core);
+        let verified = ir::verify(&core).unwrap();
+        let mut plan = planned(&verified);
+        let field = core.functions[f].blocks[b]
+            .instructions
+            .iter()
+            .position(|i| matches!(i.op, Op::Field(..)))
+            .unwrap();
+        plan.functions[f].blocks[b].steps[field].take = true;
+        assert_eq!(
+            verify_repr_plan(&verified, &plan, true),
+            Err("read of a taken value")
+        );
+    }
 }

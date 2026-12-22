@@ -205,7 +205,7 @@ fn stage2_syntax(source: String) -> Bool {
         return true
       }
     }
-    // The seed has no `update_or` (ADR 0354).
+    // The seed has no `update_or` (ADR 0355).
     if let ast.Syntax.Expr(ast.ExprKind.Method(n)) = e.kind {
       if n.text == "update_or" {
         return true
@@ -293,7 +293,7 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
   await prepare_handoff(d, pkg) && (await Fs.read_text("\0host-backend")).is_ok()
 }
 
-// The seed cannot tell a Map read from the element updates of ADR 0354.
+// The seed cannot tell a Map read from the element updates of ADR 0355.
 fn map_read(d: resolve.Problem) -> Bool { d.message.contains("`m[key] = value`") }
 
 async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {

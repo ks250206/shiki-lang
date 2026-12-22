@@ -1,13 +1,14 @@
 module places
 
-// Element updates of a Map for the host (ADR 0354). The frozen seed assigns
+// Element updates of a Map for the host (ADR 0355). The frozen seed assigns
 // to array elements and record fields only, so spell `m[k] op= v` and
 // `m.update_or(k, v, f)` with Map methods before it parses a program. The
-// methods `__key`, `__value` and `__entry` exist only there: the first two
-// give a literal the type the Map needs, and the last one traps when the key
-// is absent. Evaluation follows ADR 0088: indices and keys from left to right,
-// then the old value, then the right side, then the write to what the
-// variable holds by that time.
+// methods `__key`, `__value`, `__entry` and `__seed` exist only there: the
+// first two give a literal the type the Map needs, and `__entry` traps when
+// the key is absent. `a[i] .= f()` on any container also binds an index that
+// must not run twice. Evaluation follows ADR 0088: indices and keys from left
+// to right, then the old value, then the right side, then the write to what
+// the variable holds by that time.
 import arguments
 import arguments.{Input}
 import ast
@@ -43,11 +44,14 @@ fn path(arena: Array[ast.Expr], place: Int) -> (Int, Array[Int]) {
 fn assignment(input: Input, tables: Map[Int, Ty], arena: Array[ast.Expr], c: Array[Int], op: String, dots: Array[Span], prefix: String) -> Option[String] {
   let (root, steps) = path(arena, c[0])
   let keyed = fn(id: Int) { arena[id].kind == Syntax.PlaceIndex && is_map(tables, arena[arena[id].children[0]].span) }
-  if !steps.iter().any(keyed) {
+  let receiver = ast.place_receiver(arena, c[0], c[1])
+  // The seed reads the place of `.=` twice, which only shows when an index
+  // does more than read variables.
+  let repeats = receiver.is_some() && steps.iter().any(fn(id: Int) { arena[id].kind == Syntax.PlaceIndex && !steady(arena, arena[id].children[1]) })
+  if !steps.iter().any(keyed) && !repeats {
     return None
   }
   let name = source(input, arena[root].span)
-  let receiver = ast.place_receiver(arena, c[0], c[1])
   let inserts = op == "=" && receiver.is_none() && keyed(c[0])
   let mut out = "{ "
   // The old value is always read from the variable: a later index may have
@@ -89,14 +93,9 @@ fn assignment(input: Input, tables: Map[Int, Ty], arena: Array[ast.Expr], c: Arr
     for dot in dots { if dot.start >= arena[c[0]].span.end && start == rhs.start { start = dot.end } }
     out += "let " + value + " = " + old + "." + arguments.render(input, start, rhs.end).trim() + "; "
   } else if op == "=" {
-    // Assign to a copy first, which gives the right side the type of the
-    // place. The right side may assign the variable itself.
-    let copy = prefix + "Copy"
-    let mut base = steps.len() - 1
-    while !keyed(steps[base]) { base -= 1 }
-    out += "let " + value + " = { let mut " + copy + " = " + prefix + "Item" + base.to_string() + "; "
-    let inner = copy + place.substring(entry.len(), place.len()).unwrap()
-    out += inner + " = " + source(input, rhs) + "; " + inner + " }; "
+    // The old item only gives the right side its type. The right side may
+    // assign the variable, so nothing else may depend on the old value.
+    out += "let mut " + value + " = " + old + "; " + value + " = " + source(input, rhs) + "; "
   } else {
     out += "let " + value + " = " + old + " " + op.replace("=", "") + " (" + source(input, rhs) + "); "
   }
@@ -105,7 +104,7 @@ fn assignment(input: Input, tables: Map[Int, Ty], arena: Array[ast.Expr], c: Arr
     if i + 1 == maps.len() && whole { break }
     out += "let mut " + prefix + "Entry" + (i + 1).to_string() + " = " + outer + ".__entry(" + key + "); "
   }
-  if !whole { out += place + " = " + value + "; " }
+  if !whole { out += place + " = " + value + if maps.is_empty() { " }" } else { "; " } }
   let mut stored = if whole { value } else { entry }
   for (i, (outer, key)) in maps.iter().enumerate().collect().iter().rev() {
     out += outer + " = " + outer + ".insert(" + key + ", " + stored + ")" + if i == 0 { " }" } else { "; " }
@@ -114,76 +113,77 @@ fn assignment(input: Input, tables: Map[Int, Ty], arena: Array[ast.Expr], c: Arr
   Some(out)
 }
 
-fn simple(arena: Array[ast.Expr], id: Int) -> Bool {
+// Whether evaluating this index once more gives the same value and does
+// nothing else.
+fn steady(arena: Array[ast.Expr], id: Int) -> Bool {
   match arena[id].kind {
-    Syntax.Expr(ExprKind.Var(_)) => true,
-    Syntax.Expr(ExprKind.Field(_)) => simple(arena, arena[id].children[0]),
+    Syntax.Expr(ExprKind.Var(_)) | Syntax.Expr(ExprKind.Lit(_)) => true,
+    Syntax.Expr(ExprKind.Field(_)) | Syntax.Expr(ExprKind.Binary(_)) => arena[id].children.iter().all(fn(c: Int) { steady(arena, c) }),
     _ => false,
   }
 }
 
+// Bind the receiver and the arguments from left to right. `__seed` adds the
+// initial value for `update` alone, which then checks the depth of `f(init)`
+// and not of `init`.
 fn update_or(input: Input, arena: Array[ast.Expr], c: Array[Int], prefix: String) -> String {
-  let mut map = source(input, arena[c[0]].span)
-  let mut out = "({ "
-  if !simple(arena, c[0]) {
-    out += "let " + prefix + "Map = " + map + "; "
-    map = prefix + "Map"
-  }
+  let map = prefix + "Map"
   let key = prefix + "Key"
   let value = prefix + "Value"
+  let mut out = "({ let " + map + " = " + source(input, arena[c[0]].span) + "; "
   out += "let " + key + " = " + map + ".__key(" + source(input, arena[c[1]].span) + "); "
   out += "let " + value + " = " + map + ".__value(" + source(input, arena[c[2]].span) + "); "
-  out + map + ".upsert(" + key + ", " + value + ", fn(" + prefix + "Old) { " + prefix + "Old }).update(" + key + ", " + source(input, arena[c[3]].span) + ") })"
+  out + map + ".__seed(" + key + ", " + value + ").update(" + key + ", " + source(input, arena[c[3]].span) + ") })"
 }
 
-fn translate(text: String, md: resolve.Module, tables: Map[Int, Ty], prefix: String) -> String {
+fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: String) -> String {
   let arena = md.program.arena
-  let l = lexer.lex(text)
-  let dots = l.tokens.iter().filter(fn(t: lexer.Token) { t.kind == lexer.Kind.DotEq }).map(fn(t: lexer.Token) { Span { start: t.start, end: t.end } }).collect()
-  let mut input = arguments.input(l)
   let mut sites: Array[(Int, Int, Int)] = []
   for (i, e) in arena.iter().enumerate() {
     match e.kind {
       Syntax.Stmt(Statement.Assign(_)) => {
         let c = e.children
-        sites = sites.push((arena[c[1]].span.end, -arena[c[0]].span.start, i))
+        if !arena[c[0]].children.is_empty() { sites = sites.push((arena[c[1]].span.end, -arena[c[0]].span.start, i)) }
       },
-      Syntax.Expr(ExprKind.Method(n)) if n.text == "update_or" && e.children.len() == 4 && is_map(tables, arena[e.children[0]].span) => {
+      Syntax.Expr(ExprKind.Method(n)) if n.text == "update_or" && e.children.len() == 4 => {
         sites = sites.push((e.span.end, -e.span.start, i))
       },
       _ => (),
     }
   }
+  if sites.is_empty() {
+    return text
+  }
+  let mut tables: Map[Int, Ty] = Map.new()
+  for (at, t) in checked.types {
+    if at.file == md.file { if let Ty.TyMap(_, _) = t { tables = tables.insert(resolve.span_key(0, at.start, at.end), t) } }
+  }
+  let l = lexer.lex(text)
+  let dots = l.tokens.iter().filter(fn(t: lexer.Token) { t.kind == lexer.Kind.DotEq }).map(fn(t: lexer.Token) { Span { start: t.start, end: t.end } }).collect()
+  let mut input = arguments.input(l)
   // Inner sites first, so that an outer one includes their translations.
   for (end, start, i) in sites.sorted() {
     let e = arena[i]
     let code = match e.kind {
       Syntax.Stmt(Statement.Assign(op)) => assignment(input, tables, arena, e.children, op, dots, prefix),
-      _ => Some(update_or(input, arena, e.children, prefix)),
+      _ => if is_map(tables, arena[e.children[0]].span) { Some(update_or(input, arena, e.children, prefix)) } else { None },
     }
     if let Some(code) = code { input = arguments.replace(input, Span { start: -start, end }, code) }
   }
   if input.edits.is_empty() { text } else { arguments.render(input, 0, text.byte_len()) }
 }
 
-// `checked` must describe exactly these sources.
+// `checked` must describe exactly these sources. Its types decide which
+// places name a Map: the source need not mention the type.
 pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
-  if !sources.iter().any(fn(s: (String, String)) { s.1.contains("Map") || s.1.contains("map") }) {
-    return sources
-  }
   let mut out = sources
   let mut prefix = "__shikiMap"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
   for md in checked.g.modules {
-    let mut tables: Map[Int, Ty] = Map.new()
-    for (at, t) in checked.types {
-      if at.file == md.file { if let Ty.TyMap(_, _) = t { tables = tables.insert(resolve.span_key(0, at.start, at.end), t) } }
-    }
-    if tables.is_empty() { continue }
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, tables, prefix))
+        out[i] = (key, translate(text, md, checked, prefix))
         break
       }
     }

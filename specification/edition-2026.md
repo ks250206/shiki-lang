@@ -189,7 +189,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 配列の `insert`、`remove_at`、`swap`、`fill`、`split_at`、`rotate_left`、`rotate_right`、`pop`、`is_sorted`、`flatten`、`Array.filled`、`Array.from_fn`、イテレータの `scan`、`cycle`、`flatten`、`unzip`、`collect_string`、`for_each`、`min_by`、`max_by`、集合演算、辞書の `get_or`、`update`、`upsert`、`merge`、`filter`、`map_values`、整数と浮動小数点数の補助メソッドと定数、`panic`、`todo`、`unreachable`（`SHK-R012`）、`String` と物理量の複合代入、即時に呼び出すコールバックのエフェクトは [ADR 0115](0115-collection-and-numeric-api-additions.md) に従う。ただし `Array.filled` と `Array.from_fn` の長さは 0〜16,777,216 とする（[ADR 0221](0221-larger-standard-library-limits.md)）。
 
-`Map` の要素を更新する代入 `m[k] = v`、`m[k] += v`、`m[k] .= f(x)` と、キーがなければ初期値に関数を適用する `Map.update_or` は [ADR 0354](0354-map-element-update-syntax.md) に従う。`m[k]` は代入の左辺にだけ書ける。
+`Map` の要素を更新する代入 `m[k] = v`、`m[k] += v`、`m[k] .= f(x)` と、キーがなければ初期値に関数を適用する `Map.update_or` は [ADR 0355](0355-map-element-update-syntax.md) に従う。`m[k]` は代入の左辺にだけ書ける。
 
 ## フーリエ変換
 

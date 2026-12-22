@@ -1998,7 +1998,7 @@ fn main() effects { Console } {
 /// and the methods which only Stage 2 has: the checker of the seed is frozen.
 #[test]
 fn method_table_in_step() {
-    // ADR 0354. Stage 2 spells it with `upsert` and `update` for the host.
+    // ADR 0355. Stage 2 spells it with `upsert` and `update` for the host.
     const STAGE2_ONLY: [(&str, &str); 1] =
         [("Map[K, V].update_or", "fn(K, V, fn(V) -> V) -> Map[K, V]")];
     let source = std::fs::read_to_string(root().join("compiler/signatures.shiki")).unwrap();

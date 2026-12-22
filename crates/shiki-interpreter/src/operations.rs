@@ -42,6 +42,19 @@ fn map_access<M: Operations>(
             None => Value::none(),
         },
         "__key" | "__value" => take_arg(args, 0),
+        // The value that the following `update` replaces. The result of its
+        // callback counts for the depth, and this value does not.
+        "__seed" => {
+            let mut out = base;
+            let Value::Map(map, _) = &mut out else {
+                unreachable!("checked map")
+            };
+            let key = Key::into_key(take_arg(args, 0));
+            if !map.contains_key(&key) {
+                Arc::make_mut(map).insert(key, take_arg(args, 1));
+            }
+            out
+        }
         "__entry" => match m.get(&Key::into_key(args[0].clone())) {
             Some(v) => v.clone(),
             None => {
@@ -1640,7 +1653,7 @@ pub trait Operations: Sized {
             (
                 Value::Map(..),
                 "get" | "get_or" | "contains_key" | "insert" | "remove" | "update" | "upsert"
-                | "__key" | "__value" | "__entry",
+                | "__key" | "__value" | "__entry" | "__seed",
             ) => return map_access(self, base, op, args, span),
             (Value::Lit(Literal::String(s)), _) => {
                 return Ok(string_method(s, op, args, span)?);

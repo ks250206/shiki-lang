@@ -149,7 +149,7 @@ fn main() effects { Console } {
 - 値を読むときは `m.get(k)` を使います。`m[k]` を読むと `SHK-T001` です。キーがないことを `Option` で扱うためです。
 - 最初の 1 回も同じ計算をしたいときは `update_or(k, 初期値, f)` を使います。`upsert(k, 初期値, f)` は、キーがないと `f` を呼ばずに初期値をそのまま入れます。`upsert(w, 0, fn(n) { n + 1 })` で数えると 1 回分足りません。
 
-キーと添字の評価順は配列と同じです。詳しくは [ADR 0354](https://github.com/ks250206/shiki-lang/blob/main/specification/0354-map-element-update-syntax.md) にあります。
+キーと添字の評価順は配列と同じです。詳しくは [ADR 0355](https://github.com/ks250206/shiki-lang/blob/main/specification/0355-map-element-update-syntax.md) にあります。
 
 ## 一部のフィールドだけ変えた値を作る
 
