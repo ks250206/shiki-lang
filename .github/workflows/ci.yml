@@ -39,8 +39,8 @@ jobs:
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py
       - run: python3 -B scripts/test_version_sync.py
-      - run: python3 -B scripts/test_wasm_matrix.py
       - run: python3 scripts/wasm_matrix.py check
+      - run: python3 -B scripts/test_wasm_matrix.py
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md README.ja.md
       - id: plots
         run: |

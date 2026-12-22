@@ -1,11 +1,11 @@
 """Measure every entry of the Wasm target matrix (#636). See wasm_matrix.py.
 
 One process runs at a time. Finished entries are kept in results.jsonl under the work directory,
-so an interrupted run resumes. An entry is measured again if its input or the compiler changed.
+so an interrupted run resumes. An entry is measured again if its input, the compiler, a tool, a limit
+or this harness changed.
 """
 
 import contextlib
-import hashlib
 import http.client
 import http.server
 import json
@@ -13,8 +13,8 @@ import os
 import re
 import shutil
 import signal
-import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,7 +25,8 @@ from pathlib import Path
 import wasm_matrix as matrix
 
 ROOT = matrix.ROOT
-BUILD_LIMIT, RUN_LIMIT = 180, 60
+BUILD_LIMIT, RUN_LIMIT, NODE_STACK = 180, 60, 256
+BUILD_FLAGS = ["--pipeline", "auto", "--no-cache", "--format", "json"]
 WASI_GRANTS = {"files", "read_root", "create_root", "modify_root", "environment", "clock", "random",
                "network", "dns", "udp", "http"}
 WASMTIME = ["-C", "cache=n", "-W",
@@ -37,7 +38,7 @@ VISIBLE = {"SHIKI_MATRIX_VISIBLE": "matrix value", "SHIKI_MODE": "matrix"}
 # The way `shiki run --target wasm-gc` starts its host (backend/wasmgc.js).
 NODE_RUNNER = """import { Worker, isMainThread, workerData } from "node:worker_threads";
 if (isMainThread) {
-  new Worker(new URL(import.meta.url), { workerData: process.argv.slice(2), resourceLimits: { stackSizeMb: 256 } })
+  new Worker(new URL(import.meta.url), { workerData: process.argv.slice(2), resourceLimits: { stackSizeMb: %d } })
     .on("error", e => { console.error(e); process.exitCode = 1; })
     .on("exit", code => { process.exitCode ||= code; });
 } else {
@@ -77,27 +78,45 @@ def execute(args, *, cwd, limit, stdin=b"", env=None):
     return row
 
 
-def source_text(span):
-    """What a span covers, to see whether a refusal points at the operation."""
-    try:
-        return Path(span["file"]).read_bytes()[span["startByte"]:span["endByte"]].decode("utf-8")[:120]
-    except (KeyError, TypeError, OSError, ValueError):
-        return ""
+def cleaned(data, stage):
+    """Output without the directories of this machine, so that what is compared is what is kept."""
+    for path, name in ((f"{stage.dir}/", ""), (f"{ROOT}/", ""), (str(Path.home()), "~")):
+        data = data.replace(path.encode(), name.encode())
+    return data
 
 
-def diagnostic(stderr):
-    """The last JSON diagnostic of a program or a compiler, reduced to what is compared."""
-    for line in reversed(stderr.decode("utf-8", "replace").splitlines()):
+def source_file(name, stage):
+    """The file of a diagnostic, relative to the program. WASI artifacts keep only that part."""
+    if not name:
+        return None
+    for base in (stage.source.parent, stage.dir):
+        with contextlib.suppress(ValueError):
+            return Path(name).relative_to(base).as_posix()
+    return cleaned(name.encode(), stage).decode()
+
+
+def located(code, message, name, start, end, stage):
+    """What is compared of a diagnostic, and the source text it points at."""
+    text = None
+    if name == stage.source.name and isinstance(start, int) and isinstance(end, int):
+        text = matrix.span_text(stage.source.read_text("utf-8"), start, end)
+    return {"code": code, "message": message, "file": name, "startByte": start, "endByte": end, "text": text}
+
+
+def split_diagnostic(stderr, stage):
+    """The last JSON diagnostic, and every other line of the stream."""
+    lines = stderr.decode("utf-8", "replace").splitlines(keepends=True)
+    for i in reversed(range(len(lines))):
         try:
-            d = json.loads(line)
+            d = json.loads(lines[i])
         except ValueError:
             continue
         if isinstance(d, dict) and "code" in d:
             span = d.get("span") or {}
-            found = {"code": d["code"], "message": d.get("message"), "file": Path(span.get("file") or "").name,
-                     "startByte": span.get("startByte"), "endByte": span.get("endByte"), "text": source_text(span)}
-            return found
-    return None
+            return located(d["code"], cleaned((d.get("message") or "").encode(), stage).decode(),
+                           source_file(span.get("file"), stage), span.get("startByte"), span.get("endByte"),
+                           stage), "".join(lines[:i] + lines[i + 1:]).encode()
+    return None, stderr
 
 
 # --- Peers -----------------------------------------------------------------------------------------
@@ -156,7 +175,7 @@ class Stage:
         (self.dir / "data").mkdir()
         self.source = root / item["path"]
         if item.get("driver"):
-            text = self.source.read_text("utf-8") + "\n" + (root / item["driver"]).read_text("utf-8")
+            text = matrix.source_of(item, root)
             self.source = self.dir / self.source.name
             self.source.write_text(text, encoding="utf-8")
         for name, path in item.get("files", {}).items():
@@ -181,6 +200,12 @@ class Stage:
 
     def __exit__(self, *_):
         shutil.rmtree(self.dir, ignore_errors=True)
+
+    def files(self):
+        """The granted directory after an execution: writing a file is part of the behaviour."""
+        data = self.dir / "data"
+        return {p.relative_to(data).as_posix(): "directory" if p.is_dir() else matrix.digest(p.read_bytes())
+                for p in sorted(data.rglob("*"))}
 
     def flags(self):
         return ["--policy", self.policy] if self.policy else []
@@ -227,13 +252,13 @@ def masked(item, data):
     return text.encode() if item.get("mask") else data
 
 
-def kept(row, item=None):
-    """What a report keeps of one execution."""
-    row = {**row, "stdout": masked(item or {}, row["stdout"])}
-    out = {"exit": row["exit"], "ms": row["ms"], "stdoutSha256": matrix.digest(row["stdout"]),
-           "stdout": text_of(row["stdout"]), "diagnostic": diagnostic(row["stderr"])}
-    if out["diagnostic"] is None and row["stderr"]:
-        out["stderr"] = text_of(row["stderr"])
+def kept(row, stage, limit=600):
+    """What a report keeps of one execution: also what stood beside a diagnostic, and the files."""
+    diag, rest = split_diagnostic(row["stderr"], stage)
+    out = {"exit": row["exit"], "ms": row["ms"], "diagnostic": diag, "files": stage.files()}
+    for name, data in (("stdout", row["stdout"]), ("stderr", rest)):
+        data = masked(stage.item, cleaned(data, stage))
+        out.update({name: text_of(data, limit), f"{name}Bytes": len(data), f"{name}Sha256": matrix.digest(data)})
     out.update({k: row[k] for k in ("timeout", "error") if row.get(k)})
     return out
 
@@ -286,53 +311,97 @@ def reference(item, cli, work):
                 elif item["mode"] == "prove":
                     row = execute([cli, "prove", stage.source, "--format", "json"], cwd=stage.dir, limit=BUILD_LIMIT)
                 elif item["category"] == "expected_compile_error":
-                    # Stage 0 defines the language. Stage 2 is what is measured.
-                    row = execute([cli, "check", stage.source, "--frontend", "stage0", "--format", "json"], cwd=stage.dir, limit=RUN_LIMIT)
+                    # Stage 0 defines the language. Stage 2 is what is measured, so its own answer is kept too:
+                    # a build also reports what only Stage 0 finds, and does not say which of them spoke.
+                    row, own = (execute([cli, "check", stage.source, *frontend, "--format", "json"],
+                                        cwd=stage.dir, limit=RUN_LIMIT) for frontend in (["--frontend", "stage0"], []))
                 else:
                     row = execute([cli, "run", stage.source, "--format", "json", *stage.flags(),
                                    *(["--stdin"] if "stdin" in item else []), *(["--", *stage.args] if stage.args else [])],
                                   cwd=stage.dir, limit=RUN_LIMIT, stdin=stage.stdin)
         except OSError as e:
             row = {"exit": None, "error": f"peer: {e}", "stdout": b"", "stderr": b"", "ms": 0}
-        out = kept(row, item)
+        # A proof is judged by its whole answer.
+        out = kept(row, stage, limit=1_000_000 if item["mode"] == "prove" else 600)
+        if item["category"] == "expected_compile_error" and "error" not in out:
+            out["stage2"] = {k: v for k, v in kept(own, stage).items() if k in ("exit", "diagnostic", "timeout", "error")}
         if item["mode"] == "prove" and b"not found on PATH" in row["stdout"]:
             out["error"] = "the solver is not installed"
         golden = (ROOT / item["path"]).with_suffix(".stdout")
         if golden.exists() and golden.read_bytes() != row["stdout"]:
             out["error"] = "the interpreter differs from the recorded .stdout"
+        out["inputSha256"] = matrix.input_digest(item)
         return out
+
+
+def probe(want, item, cli, work):
+    """How often the interpreter ran the operation that stands for a standard module."""
+    with Stage(item, work) as stage:
+        try:
+            with peers(item.get("peers", [])):
+                row = execute([cli, "profile", stage.source, *stage.flags()], cwd=stage.dir, limit=RUN_LIMIT)
+        except OSError as e:
+            row = {"exit": None, "error": f"peer: {e}", "stdout": b"", "stderr": b""}
+        out = {"module": want["module"], "input": want["input"], "operation": want["operation"],
+               "inputSha256": matrix.input_digest(item), "exit": row["exit"], "calls": 0, "function": None}
+        refused = re.search(rf"permission denied: (\w+\.{re.escape(want['operation'])});", row["stderr"].decode("utf-8", "replace"))
+        if "stdin" in item and refused:
+            # `profile` cannot grant standard input. The program is stopped at this very operation, so it got there.
+            out.update(calls=1, function=f"{refused[1]}, refused without --stdin")
+            return out
+        try:
+            functions = json.loads(row["stdout"].decode("utf-8").splitlines()[-1])["functions"]
+        except (ValueError, IndexError, KeyError, TypeError):
+            out["error"] = row.get("error") or text_of(cleaned(row["stderr"], stage) or b"no profile", 200)
+            return out
+        name = want["module"].replace(".", "::") + "::" + want["operation"]
+        path = "std/" + want["module"].removeprefix("std.").replace(".", "/") + ".shiki"
+        found = [f for f in functions if re.fullmatch(re.escape(name) + r"(\W.*)?", f["name"])]
+        if not found and want["operation"][0].isupper():
+            # A constructor is not a function. A method of its module, run on the value, shows that it was used.
+            found = [f for f in functions if (f.get("file") or "").endswith("/" + path)]
+        out.update(calls=sum(f["calls"] for f in found), function=found[0]["name"] if found else None)
+        return out
+
+
+def artifact_format(data):
+    """What a file is by its first eight bytes, whatever its name or its route record says."""
+    return {b"\0asm\x01\0\0\0": "module", b"\0asm\x0d\0\x01\0": "component"}.get(data[:8], "unknown" if data else "empty")
 
 
 def build(item, target, stage, cli):
     output, trace = stage.dir / "out.wasm", stage.dir / "route.jsonl"
     flags = ["--policy", stage.wasi_policy] if stage.wasi_policy and target.startswith("wasip2") else []
-    row = execute([cli, "build", stage.source, "--target", target.split(":")[0], "--pipeline", "auto",
-                   "--no-cache", "--format", "json", "-o", output, *flags],
+    row = execute([cli, "build", stage.source, "--target", target.split(":")[0], *BUILD_FLAGS, "-o", output, *flags],
                   cwd=stage.dir, limit=BUILD_LIMIT, env={"SHIKI_PIPELINE_TRACE": str(trace)})
-    out = kept(row)
-    del out["stdout"], out["stdoutSha256"]
+    out = {k: v for k, v in kept(row, stage).items() if not k.startswith("stdout") and k != "files"}
     lines = trace.read_text("utf-8").splitlines() if trace.exists() else []
     if len(lines) > 1:
         out["error"] = f"{len(lines)} route records"
-    route = json.loads(lines[0]) if len(lines) == 1 else None
+    route = json.loads(cleaned(lines[0].encode(), stage)) if len(lines) == 1 else None
     if route:
-        route = {k: route.get(k) for k in ("requestedPipeline", "actualRoute", "reason", "frontend", "stage2",
-                                          "feature", "line", "column", "events")}
-    data = output.read_bytes() if output.exists() else None
-    out.update(route=route, sha256=matrix.digest(data) if data else None, bytes=len(data) if data else None,
-               bundled=any(m in data for m in RUNNER_MARKERS) if data else None)
+        route = {k: route.get(k) for k in ("command", "target", "requestedPipeline", "actualRoute", "reason", "frontend",
+                                          "stage2", "feature", "line", "column", "events")}
+    out.update(route=route, published=output.exists(), sha256=None, publishedBytes=None, format=None, entryPoint=None,
+               bundled=None)
+    if output.exists():  # An empty file is a published file.
+        data = output.read_bytes()
+        exports = [name for name in matrix.ENTRY_POINTS.values() if name.encode() + b"@" in data]
+        out.update(sha256=matrix.digest(data), publishedBytes=output.stat().st_size, format=artifact_format(data),
+                   entryPoint=", ".join(exports) or None, bundled=any(m in data for m in RUNNER_MARKERS))
     return out, output
 
 
 def run_wasmgc(item, stage, artifact):
     runner, report = stage.dir / "run.mjs", stage.dir / "trap.json"
-    runner.write_text(NODE_RUNNER, encoding="utf-8")
+    runner.write_text(NODE_RUNNER % NODE_STACK, encoding="utf-8")
     row = execute(["node", runner, WASMGC_HOST.as_uri(), artifact, report], cwd=stage.dir, limit=RUN_LIMIT,
                   stdin=stage.stdin)
-    out = kept(row, item)
+    out = kept(row, stage)
     if report.exists() and (sites := json.loads(report.read_text("utf-8"))):
-        _, _, start, end, code, message = sites[0]
-        out["diagnostic"] = {"code": code, "message": message, "file": None, "startByte": start, "endByte": end}
+        # Files are numbered in the order the compiler read them. The program is the first.
+        _, file, start, end, code, message = sites[0]
+        out["diagnostic"] = located(code, message, stage.source.name if file == 0 else f"file {file}", start, end, stage)
     return out
 
 
@@ -340,7 +409,7 @@ def run_wasi(item, stage, artifact):
     return kept(execute(
         ["wasmtime", "run", *WASMTIME, "--env=SHIKI_DIAGNOSTIC_FORMAT=json",
          *wasi_grants(item.get("grants", {}), stage.dir), *wasi_interfaces(artifact, item.get("grants", {})), artifact, *stage.args],
-        cwd=stage.dir, limit=RUN_LIMIT, stdin=stage.stdin), item)
+        cwd=stage.dir, limit=RUN_LIMIT, stdin=stage.stdin), stage)
 
 
 def run_http(item, stage, artifact):
@@ -362,9 +431,9 @@ def run_http(item, stage, artifact):
             address = m and m[1]
             time.sleep(0.02)
         if address is None:
-            out.update(exit=p.poll(), stderr=text_of(log.read_bytes()), stdout="", stdoutSha256=matrix.digest(b""))
-            out["timeout" if p.poll() is None else "error"] = True if p.poll() is None else "the server did not start"
-            return out
+            code, text = p.poll(), log.read_bytes()
+            state = {"timeout": True} if code is None else {} if text else {"error": "the server did not start"}
+            return kept({"exit": code, "ms": 0, "stdout": b"", "stderr": text, **state}, stage)
         for r in item["requests"]:
             conn = http.client.HTTPConnection(address, timeout=RUN_LIMIT)
             conn.request(r["method"], r["path"], body=r.get("body", "").encode() or None, headers=r.get("headers", {}))
@@ -382,138 +451,10 @@ def run_http(item, stage, artifact):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(p.pid, signal.SIGKILL)
         p.wait()
+    # The first line of the log is the address. The rest is what the guest or the server complained about.
+    text = re.sub(rb"(?m)^Serving HTTP on .*\n?", b"", log.read_bytes())
     data = ("\n".join(lines) + "\n").encode() if lines else b""
-    out.update(ms=round((time.monotonic() - start) * 1000), stdout=text_of(data), stdoutSha256=matrix.digest(data),
-               diagnostic=None)
-    return out
-
-
-# --- Evaluation --------------------------------------------------------------------------------------
-
-
-def same_diagnostic(got, want, message=True):
-    if got is None or want is None:
-        return got is want
-    if got.get("file") and want.get("file") and got["file"] != want["file"]:
-        return False
-    return all(got.get(k) == want.get(k) for k in ("code", "startByte", "endByte", *(["message"] if message else [])))
-
-
-def evaluate(entry, raw, ref):
-    """(status, reason, comparison) from what was observed. Pure, so the negative tests can call it."""
-    item, kind = entry["item"], entry["category"]
-    made, ran = raw.get("build"), raw.get("run")
-    if kind == "proof_only":
-        if ref.get("timeout"):
-            return "timeout", "prove: time limit", None
-        if ref.get("error"):
-            return "env_error", ref["error"], None
-        code = (ref.get("diagnostic") or {}).get("code")
-        want = item.get("proof", "verified")
-        ok = (ref["exit"] == 0) == (want == "verified") and f'"status":"{want}"' in ref["stdout"]
-        return ("pass" if ok else "mismatch"), (None if ok else f"prove: not {want}, status {ref['exit']}, {code}"), {"proof": ok}
-    if made is None:
-        return "env_error", "the entry was not built", None
-    if made.get("timeout"):
-        return "timeout", "build: time limit", None
-    if made.get("error"):
-        return "env_error", f"build: {made['error']}", None
-    route, diag = made.get("route"), made.get("diagnostic")
-    if kind == "expected_compile_error":
-        if ref.get("timeout") or ref.get("error"):
-            return "env_error", f"check: {ref.get('error') or 'time limit'}", None
-        if (ref.get("diagnostic") or {}).get("code") != item["diagnostic"]:
-            return "env_error", "check: unexpected reference diagnostic", None
-        if diag is None and made["exit"] == 0:
-            return "mismatch", f"compile error: {item['diagnostic']} was not reported", {"diagnostic": False}
-        same = same_diagnostic(diag, ref.get("diagnostic")) and bool(diag) and diag["code"] == item["diagnostic"]
-        clean = made["exit"] != 0 and not made.get("sha256")
-        why = None if same and clean else "compile error: " + (
-            "the build left an artifact" if made.get("sha256") else
-            f"{diag and diag['code']} for {item['diagnostic']}" if not diag or diag["code"] != item["diagnostic"] else
-            f"the position of {diag['code']} differs" if not same_diagnostic(diag, ref["diagnostic"], message=False) else
-            f"the message of {diag['code']} differs")
-        return ("pass" if why is None else "mismatch"), why, {"diagnostic": same}
-    if kind == "intentional_unsupported":
-        want, operation = (entry["unsupported"][k] for k in ("expected_diagnostic", "operation"))
-        located = bool(diag) and (diag.get("endByte") or 0) > (diag.get("startByte") or 0)
-        text = f"{diag['code']}: {diag['message']}" if diag else ""
-        named = any(name in f"{text} {(diag or {}).get('text')}".replace('"', "")
-                    for name in operation.replace('"', "").split(", "))
-        if made["exit"] != 0 and not made.get("sha256") and located and want in text and named:
-            return "pass", None, {"diagnostic": True}
-        if made.get("sha256"):
-            state = matrix.route_status(route)
-            return ("legacy_fallback" if made.get("bundled") or state == "legacy_fallback" else "mismatch",
-                    "intended refusal: an artifact was published", {"diagnostic": False})
-        return "mismatch", "intended refusal: " + (
-            f"got {text[:160]!r}" if want not in text else "no source position" if not located else
-            f"stopped before the operation: {diag['message'][:160]}"), {"diagnostic": False}
-    # Required programs. The route comes first: matching output never hides a fallback.
-    first = first_rejection(route)
-    if route is None and made["exit"] not in (0, None) and diag:
-        return "gap", f"{diag['code']}: {diag['message']}", None
-    state = matrix.route_status(route)
-    if state is None and made.get("bundled"):
-        state = "legacy_fallback"
-    if state is not None:
-        return state, first or (diag and f"{diag['code']}: {diag['message']}") or f"route: {state}", None
-    if made["exit"] != 0 or not made.get("sha256"):
-        return "gap", first or "build failed after its route was recorded", None
-    if ref.get("timeout"):
-        return "env_error", "reference: time limit", None
-    if ref.get("error") or ref.get("exit") is None:
-        return "env_error", f"reference: {ref.get('error')}", None
-    want_ok = kind == "required_ok"
-    if (ref["exit"] == 0) != want_ok or (not want_ok and (ref.get("diagnostic") or {}).get("code") != item["diagnostic"]):
-        return "env_error", "reference: unexpected interpreter result", None
-    if ran is None:
-        return "env_error", "the artifact was not executed", None
-    if ran.get("timeout"):
-        return "timeout", "run: time limit", None
-    if ran.get("exit") is None and ran.get("error"):
-        return "env_error", f"run: {ran['error']}", None
-    stderr = ran.get("stderr", "")
-    if re.search(r"failed to (compile|parse)|CompileError|invalid (wasm|component)|LinkError|unknown import"
-                 r"|matching implementation was not found|failed to instantiate", stderr):
-        return "invalid_artifact", "engine: " + engine_error(stderr), None
-    compare = {"stdout": ran["stdoutSha256"] == ref["stdoutSha256"],
-               "exit": (ran["exit"] == 0) == (ref["exit"] == 0),
-               "diagnostic": same_diagnostic(ran.get("diagnostic"), ref.get("diagnostic"))}
-    if all(compare.values()) and not (want_ok and stderr):
-        return "pass", None, compare
-    got = ran.get("diagnostic")
-    if not compare["exit"] and got is None and stderr:
-        why = "engine trap: " + engine_error(stderr)
-    elif not compare["exit"]:
-        why = f"exit {ran['exit']}, " + (f"{got['code']}: {got['message']}" if got else "no diagnostic")
-    elif not compare["stdout"]:
-        why = "stdout differs"
-    elif not compare["diagnostic"]:
-        want = ref.get("diagnostic")
-        part = ("code" if not (got and want) or got["code"] != want["code"] else
-                "message" if same_diagnostic(got, want, message=False) else "position")
-        why = f"diagnostic {part} differs"
-        if part == "message":
-            why += f": {got['message'][:80]!r} for {want['message'][:80]!r}"
-    else:
-        why = "stderr differs"
-    return "mismatch", "run: " + why, compare
-
-
-def engine_error(text):
-    lines = [s.strip() for s in text.splitlines() if s.strip()]
-    for line in lines:
-        if re.search(r"wasm trap|Error:|CompileError|unknown import|not found|exhausted", line):
-            return line[:200]
-    return lines[0][:200] if lines else "no message"
-
-
-def first_rejection(route):
-    for event in (route or {}).get("events") or []:
-        if isinstance(event.get("feature"), str):
-            return event["feature"]
-    return (route or {}).get("feature")
+    return kept({**out, "ms": round((time.monotonic() - start) * 1000), "stdout": data, "stderr": text}, stage)
 
 
 # --- Driver --------------------------------------------------------------------------------------------
@@ -526,7 +467,7 @@ def measure(entry, cli, work):
     with Stage(item, work) as stage:
         raw["build"], artifact = build(item, entry["target"], stage, cli)
         made = raw["build"]
-        if entry["category"] in ("required_ok", "required_runtime_error") and made.get("sha256") \
+        if entry["category"] in ("required_ok", "required_runtime_error") and made["published"] \
                 and not made["bundled"] and matrix.route_status(made["route"]) is None:
             try:
                 with peers(item.get("peers", [])):
@@ -549,37 +490,39 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def classify(reason, rules):
-    for rule in rules:
-        if re.search(rule["pattern"], reason):
-            return rule["id"]
-    return "unassigned"
+def embedded_section(program_object, cli):
+    """The constant data of the Stage 2 object, and whether the compiler contains it byte for byte. The linker
+    relocates code but not this section, so it ties the compiler to the object that was linked into it."""
+    data = program_object.read_bytes()
+    if data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError(f"{program_object}: not a 64-bit little-endian ELF object")
+    table, (size, count, names) = struct.unpack_from("<Q", data, 0x28)[0], struct.unpack_from("<HHH", data, 0x3A)
+    headers = [struct.unpack_from("<IIQQQQ", data, table + i * size) for i in range(count)]
+    strings = headers[names][4]
+    for name, _, _, _, offset, length in headers:
+        if data[strings + name:].split(b"\0", 1)[0] == b".rodata":
+            part = data[offset:offset + length]
+            return {"name": ".rodata", "bytes": length, "sha256": matrix.digest(part)}, part in cli.read_bytes()
+    raise ValueError(f"{program_object}: no .rodata section")
 
 
-def portable(value, work):
-    """A record without the directories of the machine that measured it."""
-    text = json.dumps(value, ensure_ascii=False)
-    text = re.sub(re.escape(str(work)) + r"/tmp/\w+/", "", text)
-    return json.loads(text.replace(f"{ROOT}/", "").replace(str(Path.home()), "~"))
-
-
-def assemble(manifest, rows, refs, meta, rules):
+def assemble(manifest, rows, refs, probes, meta, rules):
     results = []
     for entry in matrix.entries(manifest):
         row = rows.get(entry["id"])
         if row is None:
             continue  # check_report names each missing measurement.
         ref = refs[matrix.input_id(entry["item"])]["reference"]
-        status, reason, compare = evaluate(entry, row["raw"], ref)
-        made = dict(row["raw"].get("build") or {})
-        out = {"id": entry["id"], "input": entry["input"], "target": entry["target"], "mode": entry["mode"],
+        status, reason, compare = matrix.evaluate(entry, row["raw"], ref, matrix.source_of(entry["item"]))
+        out = {"id": entry["id"], "input": entry["input"], "variant": entry["variant"], "target": entry["target"], "mode": entry["mode"],
                "category": entry["category"], "grants": entry["grants"], "status": status, "reason": reason,
-               "class": None if status == "pass" else classify(reason, rules), "comparison": compare,
-               "inputSha256": row["inputSha256"], "build": made or None, "run": row["raw"].get("run")}
+               "class": None if status == "pass" else matrix.classify(reason, rules), "comparison": compare,
+               "inputSha256": row["inputSha256"], "build": row["raw"].get("build"), "run": row["raw"].get("run")}
         results.append(out)
     used = {r["class"] for r in results if r["class"]}
     classes = {r["id"]: {k: r[k] for k in ("title", "owner", "reproduction")} for r in rules if r["id"] in used}
     return {"schemaVersion": 1, "environment": meta, "classes": classes,
+            "probes": [probes[r["module"]]["probe"] for r in manifest["std"] if r["module"] in probes],
             "references": {k: v["reference"] for k, v in sorted(refs.items())}, "results": results}
 
 
@@ -589,10 +532,23 @@ def write_report(report, path):
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     parts = ['{"schemaVersion":1,', f'"environment":{json.dumps(report["environment"], indent=1, sort_keys=True)},',
              '"classes":{', ",\n".join(f"{json.dumps(k)}:{line(v)}" for k, v in sorted(report["classes"].items())),
-             '},"references":{', ",\n".join(f"{json.dumps(k)}:{line(v)}" for k, v in report["references"].items()),
+             '},"probes":[', ",\n".join(line(p) for p in report["probes"]),
+             '],"references":{', ",\n".join(f"{json.dumps(k)}:{line(v)}" for k, v in report["references"].items()),
              '},"results":[', ",\n".join(line(r) for r in report["results"]), "]}"]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+
+
+def conditions(cli_sha, tools):
+    """Everything besides the input that an observation depends on."""
+    return {"cli": cli_sha, "tools": tools, "limits": {"build": BUILD_LIMIT, "run": RUN_LIMIT},
+            "flags": {"wasmtime": WASMTIME, "node": [f"Worker resourceLimits.stackSizeMb={NODE_STACK}"],
+                      "build": BUILD_FLAGS},
+            "harness": matrix.harness_digests(), "host": matrix.digest(WASMGC_HOST.read_bytes())}
+
+
+def resume_key(setting, sha):
+    return matrix.digest(json.dumps([setting, sha], sort_keys=True).encode())
 
 
 def main(args, manifest):
@@ -605,14 +561,20 @@ def main(args, manifest):
     scratch = args.work / "tmp"
     shutil.rmtree(scratch, ignore_errors=True)
     scratch.mkdir()
-    cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
+    stage2_object, stage2_exe = args.stage2_object.resolve(), args.stage2_executable.resolve()
+    section, embedded = embedded_section(stage2_object, cli)
+    if not embedded:
+        print(f"{cli} does not contain {stage2_object}", file=sys.stderr)
+        return 2
+    cli_sha = matrix.digest(cli.read_bytes())
     tools = [tool("node", "--version"), tool("wasmtime", "--version"), tool("z3", "--version")]
+    setting = conditions(cli_sha, tools)
     log = args.work / "results.jsonl"
-    rows, refs = {}, {}
+    rows, refs, probes = {}, {}, {}
     if log.exists():
         for text in log.read_text("utf-8").splitlines():
             row = json.loads(text)
-            (refs if "reference" in row else rows)[row["id"]] = row
+            (refs if "reference" in row else probes if "probe" in row else rows)[row["id"]] = row
     start, done, total = time.monotonic(), 0, 0
     todo = [e for e in matrix.entries(manifest) if not args.only or re.search(args.only, e["id"])]
 
@@ -625,11 +587,22 @@ def main(args, manifest):
             sink.write(json.dumps(row, ensure_ascii=False) + "\n")
             sink.flush()
 
+        items = {matrix.input_id(i): i for i in manifest["inputs"]}
+        for want in manifest["std"]:
+            if want["class"] != "public" or (args.only and not re.search(args.only, want["module"])):
+                continue
+            total, item = total + 1, items[want["input"]]
+            key = resume_key(setting, matrix.input_digest(item) + want["operation"])
+            if not current(probes.get(want["module"]), key):
+                save(probes, {"id": want["module"], "key": key, "probe": probe(want, item, cli, scratch)})
+                found = probes[want["module"]]["probe"]
+                print(f"{want['module']}: {found['calls']} calls of {want['operation']}", flush=True)
+            done += 1
         for entry in todo:
             total += 1
             item, name = entry["item"], matrix.input_id(entry["item"])
             sha = matrix.input_digest(item)
-            key = matrix.digest(json.dumps([cli_sha, tools, sha]).encode())
+            key = resume_key(setting, sha)
             if current(rows.get(entry["id"]), key) and current(refs.get(name), key):
                 done += 1
                 continue
@@ -639,22 +612,25 @@ def main(args, manifest):
                 save(refs, {"id": name, "key": key, "reference": reference(item, cli, scratch)})
             save(rows, {"id": entry["id"], "key": key, "inputSha256": sha, "raw": measure(entry, cli, scratch)})
             done += 1
-            status, reason, _ = evaluate(entry, rows[entry["id"]]["raw"], refs[name]["reference"])
+            status, reason, _ = matrix.evaluate(entry, rows[entry["id"]]["raw"], refs[name]["reference"],
+                                                matrix.source_of(item))
             print(f"{entry['id']}: {status}" + (f" ({reason})" if reason else ""), flush=True)
     print(f"{done}/{total} entries measured in {time.monotonic() - start:.0f} s", file=sys.stderr)
     if done < total or args.only:
         return 0 if args.only and done == total else 3
-    traces = [r["raw"]["build"].get("route") for r in rows.values() if r["raw"].get("build")]
+    modes = {r["raw"]["build"]["route"]["stage2"] for r in rows.values()
+             if r["raw"].get("build") and r["raw"]["build"].get("route")}
     meta = {"baseSha": args.base_sha, "mergedSha": args.merged_sha, "measuredSha": git("rev-parse", "HEAD"),
             "compilerTree": {d: git("rev-parse", f"HEAD:{d}") for d in ("compiler", "crates")},
-            "cliSha256": cli_sha, "stage2Sha256": args.stage2_sha256,
-            "stage2": next((t["stage2"] for t in traces if t), None),
-            "node": tools[0], "wasmtime": tools[1], "z3": tools[2],
-            "flags": {"wasmtime": WASMTIME, "node": ["Worker resourceLimits.stackSizeMb=256"],
-                      "build": ["--pipeline", "auto", "--no-cache", "--format", "json"]},
-            "limitsSeconds": {"build": BUILD_LIMIT, "run": RUN_LIMIT},
+            "cliSha256": cli_sha, "harnessSha256": setting["harness"],
+            "stage2": {"mode": modes.pop() if len(modes) == 1 else sorted(map(str, modes)),
+                       "programObjectSha256": matrix.digest(stage2_object.read_bytes()),
+                       "programObjectEmbedded": embedded, "embeddedSection": section,
+                       "standaloneExecutableSha256": matrix.digest(stage2_exe.read_bytes())},
+            "node": tools[0], "wasmtime": tools[1], "z3": tools[2], "flags": setting["flags"],
+            "limitsSeconds": setting["limits"],
             "platform": tool("uname", "-srm")}
-    rules = matrix.load(ROOT / matrix.MATRIX / "classes.json")
-    write_report(portable(assemble(manifest, rows, refs, meta, rules), args.work.resolve()), ROOT / matrix.REPORT)
+    rules = matrix.load(ROOT / matrix.CLASSES)
+    write_report(assemble(manifest, rows, refs, probes, meta, rules), ROOT / matrix.REPORT)
     print(f"wrote {matrix.REPORT}", file=sys.stderr)
     return 0

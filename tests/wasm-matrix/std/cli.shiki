@@ -1,0 +1,12 @@
+import std.cli
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let mut open = true
+  while open {
+    match await cli.read_line()? {
+      Some(line) => println("read: " + line),
+      None => { open = false },
+    }
+  }
+  Ok(())
+}

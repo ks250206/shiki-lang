@@ -1,14 +1,14 @@
 # Wasm target matrix
 
 What the three Wasm targets generate directly, measured on every program under `examples/` and `tests/`.
-The rules are in [ADR 0353](../../specification/0353-wasm-target-matrix.md). The first result is in
+The rules are in [ADR 0363](../../specification/0363-wasm-target-matrix.md). The first result is in
 [baseline/summary.md](baseline/summary.md).
 
 | Path | Content |
 | :--- | :--- |
 | `manifest.json` | Every input with its category, grants and fixtures. Every standard module with its class |
 | `classes.json` | Failure reasons with their owning issue and a small reproduction |
-| `std/` | One operation of each public standard module that no other input calls |
+| `std/` | One operation of each public standard module that no other input shows to run |
 | `runtime-error/`, `capability/`, `unsupported/`, `http/` | Programs for the special categories |
 | `gaps/` | Minimal reproductions of failure classes |
 | `drivers/` | A `main` appended to a library input, so that it runs |
@@ -30,11 +30,17 @@ job of `ci.yml` does. Put Node.js and Wasmtime on `PATH`. Then run:
 
 ```console
 python3 scripts/wasm_matrix.py run --cli target/release/shiki \
-  --base-sha SHA --merged-sha SHA --stage2-sha256 DIGEST
+  --base-sha SHA --merged-sha SHA
 python3 scripts/wasm_matrix.py summary
 python3 scripts/wasm_matrix.py check --report
 ```
 
-One process runs at a time. An interrupted run resumes from `target/wasm-matrix/results.jsonl`.
+`--stage2-object` and `--stage2-executable` default to the files of `scripts/selfhost_bootstrap.py` under
+`target/selfhost-bootstrap`. The report records a digest of each. The run stops if the CLI does not contain
+the object.
+
+One process runs at a time. An interrupted run resumes from `target/wasm-matrix/results.jsonl`, unless the
+CLI, a tool, a flag, a limit or the harness changed. `check --report` computes every verdict again from the
+recorded evidence, and also fails when the harness differs from the one that measured.
 `--only REGEX` measures some entries without writing a report. `--budget SECONDS` stops early.
 `check --strict` fails while any entry is unmet.

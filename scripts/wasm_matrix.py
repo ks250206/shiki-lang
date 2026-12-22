@@ -1,4 +1,4 @@
-"""The Wasm target matrix of Phase 15 (#636, ADR 0353): manifest, checks and summary.
+"""The Wasm target matrix of Phase 15 (#636, ADR 0363): manifest, checks and summary.
 
     python3 scripts/wasm_matrix.py check              # manifest against the tree
     python3 scripts/wasm_matrix.py run --cli SHIKI    # measure (see wasm_matrix_run.py)
@@ -21,7 +21,10 @@ MATRIX = Path("tests/wasm-matrix")
 MANIFEST = MATRIX / "manifest.json"
 REPORT = MATRIX / "baseline/report.json"
 SUMMARY = MATRIX / "baseline/summary.md"
+CLASSES = MATRIX / "classes.json"
 STD = Path("crates/shiki-syntax/std")
+# Editing either makes every earlier observation stale.
+HARNESS = ["scripts/wasm_matrix.py", "scripts/wasm_matrix_run.py"]
 
 # Every .shiki file below these directories is an input or a module of one.
 CORPUS = ["examples", "tests"]
@@ -37,17 +40,32 @@ STD_CLASSES = ["public", "internal", "proof_only"]
 UNSUPPORTED_FIELDS = ["target", "operation", "reason", "adr", "expected_diagnostic", "owner",
                       "review_condition"]
 UNSUPPORTED_KINDS = ["impossible", "out_of_scope"]
+
+LISTENERS = ["Http.listen", "Http.serve_once", "WebSocket.accept"]
+CONNECTIONS = ["Ai.embed", "Http.connect", "Http.get", "Http3.request", "Tcp.connect", "Tcp.exchange",
+               "WebRtc.loopback", "WebSocket.connect"]
+DATABASES = ["EventStore.load", "Sql.query_int", "Sql.transaction"]
+# Every (target, operation, kind, ADR) that ADR 0363 lets be unsupported. An operation joins this list
+# only by amending the ADR, so that a gap cannot be renamed into a decision.
+ALLOWED_UNSUPPORTED = {
+    *(("wasm", op, "impossible", "0337") for op in LISTENERS + CONNECTIONS),
+    *(("wasip2:cli", op, "out_of_scope", "0337") for op in LISTENERS),
+    *(("wasm-gc", op, "out_of_scope", "0363") for op in LISTENERS),
+    *((target, op, "out_of_scope", "0363") for target in COMMAND_TARGETS for op in DATABASES),
+    *((target, 'extern "C"', "out_of_scope", "0350") for target in COMMAND_TARGETS),
+    ("wasip2:http", "FileSystem", "impossible", "0337"),
+}
 GRANTS = {"files", "read_root", "create_root", "modify_root", "environment", "clock", "random",
           "network", "dns", "udp", "http", "listen", "processes", "sqlite", "webrtc", "system"}
 
 # An entry is "pass" or one of these. Each is unmet and stays in its denominator.
 UNMET = {
     "gap": "no direct artifact: the compiler refused the program",
-    "legacy_fallback": "the bundled interpreter was published instead",
+    "legacy_fallback": "the compiler turned to the bundled interpreter, whether or not it published one",
     "host_generated": "direct, but the host generated it and not Stage 2",
     "mismatch": "output, status, diagnostic or position differs from the expectation",
-    "invalid_artifact": "the engine rejected the artifact",
-    "not_stage2": "the compiler had no Stage 2, or its frontend was not used",
+    "invalid_artifact": "the artifact is not what its target or its record says, or the engine rejected it",
+    "not_stage2": "the compiler had no Stage 2, or Stage 0 gave the answer",
     "timeout": "the time limit was reached",
     "env_error": "a tool, peer or trace was unavailable",
 }
@@ -201,6 +219,9 @@ def check_unsupported(name, target, record, root):
         yield f"{name}: intentional_unsupported on {target} names no ADR: {record['adr']!r}"
     if not re.fullmatch(r"#\d+", record["owner"]):
         yield f"{name}: intentional_unsupported on {target} needs an issue as its owner"
+    if (record["target"], record["operation"], record.get("kind"), str(record["adr"])) not in ALLOWED_UNSUPPORTED:
+        yield (f"{name}: ADR 0363 does not allow {record['operation']!r} to be {record.get('kind')} on "
+               f"{target} under ADR {record['adr']}")
     if re.search(r"未実装|not (yet )?implemented|unimplemented|todo", record["reason"], re.I):
         yield f"{name}: a missing implementation on {target} is a gap, not intentional_unsupported"
 
@@ -229,6 +250,12 @@ def check_std(manifest, root):
         item, op = commands.get(row.get("input")), row.get("operation") or ""
         if item is None or item["category"] not in ("required_ok", "required_runtime_error"):
             yield f"{name}: public module without an executed input"
+            continue
+        if all(target in item.get("unsupported", {}) for target in MODE_TARGETS[item["mode"]]):
+            yield f"{name}: {row['input']} is unsupported on every target, so it never runs {op}"
+            continue
+        if item.get("args"):
+            yield f"{name}: {row['input']} chooses what it runs by its arguments, so it does not show that it runs {op}"
             continue
         if not op or not is_operation(modules[name].read_text("utf-8"), op):
             yield f"{name}: {op!r} is not a public operation of the module"
@@ -328,35 +355,372 @@ def route_status(route):
     return None if outputs[0].get("by") == "stage2" else "host_generated"
 
 
-def check_result(entry, row):
-    """Problems of one measurement: a pass must carry the evidence for it."""
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def is_sha256(value):
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
+def first_rejection(route):
+    """The event that first said why the program was not generated."""
+    return next((e for e in (route or {}).get("events") or [] if isinstance(e.get("feature"), str)), None)
+
+
+def fell_back(route):
+    return bool(route) and (route.get("actualRoute") in ("legacy", "legacy_fallback") or any(
+        e["event"] == "fallback" for e in route.get("events") or []))
+
+
+def record_problem(entry, route):
+    """Why a route record does not describe this build, or None."""
+    want = entry["target"].split(":")[0]
+    if route.get("command") != "build" or route.get("target") != want:
+        return f"the route record is of {route.get('command')} --target {route.get('target')}, not build --target {want}"
+    return None
+
+
+# What a published file must be, independently of what the compiler recorded about it.
+FORMATS = {"wasm-gc": "module", "wasm": "module", "wasip2:cli": "component", "wasip2:http": "component"}
+WORLDS = {"wasip2:cli": "command", "wasip2:http": "proxy"}
+ENTRY_POINTS = {"wasip2:cli": "wasi:cli/run", "wasip2:http": "wasi:http/incoming-handler"}
+
+
+def artifact_problem(entry, made):
+    """Why the published file is not the direct artifact of this target, or None."""
+    target, events = entry["target"], made["route"].get("events") or []
+    if made.get("format") != FORMATS[target]:
+        return f"a {made.get('format')} was published where {target} needs a {FORMATS[target]}"
+    if not is_sha256(made.get("sha256")):
+        return "the file has no digest"
+    recorded = [e.get("bytes") for e in events if e["event"] == "output"]
+    if recorded != [made.get("publishedBytes")]:
+        return f"the file has {made.get('publishedBytes')} bytes, the route record says {recorded}"
+    worlds = [e.get("world") for e in events if e["event"] == "adapter_attached"]
+    if worlds != ([WORLDS[target]] if target in WORLDS else []):
+        return f"the adapter's world is {worlds}, not {WORLDS.get(target)}"
+    if target in ENTRY_POINTS and made.get("entryPoint") != ENTRY_POINTS[target]:
+        return f"the component exports {made.get('entryPoint')}, not {ENTRY_POINTS[target]}"
+    return None
+
+
+def same_diagnostic(got, want, message=True):
+    """Code, source file and position, and the message. A missing file is a difference."""
+    if got is None or want is None:
+        return got is want
+    return all(got.get(k) == want.get(k)
+               for k in ("code", "file", "startByte", "endByte", *(["message"] if message else [])))
+
+
+def names_operation(operation, text):
+    """Whether a message is about an operation."""
+    word = "extern" if operation.startswith("extern") else operation
+    return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text or "") is not None
+
+
+def points_at_operation(operation, diag, source):
+    """Whether a diagnostic's position is the use of an operation. An effect has no call: its use is the
+    signature that declares it, so the name of that function is its position (ADR 0363)."""
+    start, end = diag.get("startByte"), diag.get("endByte")
+    if not isinstance(start, int) or not isinstance(end, int) or end <= start:
+        return False
+    data = source.encode()
+    text = data[start:end].decode("utf-8", "replace")
+    if operation.startswith("extern"):
+        return "extern" in text or re.search(rf'extern\s+"C"\s+fn\s+{re.escape(text)}\b', source) is not None
+    if "." in operation:
+        return re.search(rf"(?<![a-z0-9]){re.escape(operation.rsplit('.', 1)[1])}(?![a-z0-9])", text) is not None
+    if operation in text:
+        return True
+    signature = re.match(r"[^{]*effects\s*\{([^}]*)\}", data[end:].decode("utf-8", "replace"))
+    return (data[:start].decode("utf-8", "replace").rstrip().endswith("fn") and signature is not None
+            and operation in re.findall(r"\w+", signature[1]))
+
+
+def reference_problem(item, ref):
+    """Why the expected behaviour of an input is unknown, or None."""
+    if not ref:
+        return "no reference"
+    if ref.get("timeout"):
+        return "time limit"
+    if ref.get("error") or ref.get("exit") is None:
+        return ref.get("error") or "no exit status"
+    said = "\n".join([ref.get("stdout") or "", ref.get("stderr") or "", (ref.get("diagnostic") or {}).get("message") or ""])
+    if m := re.search(r"requires a CLI built with [-\w ]+", said):
+        return "the interpreter lacks a feature: " + m[0].strip()
+    code = (ref.get("diagnostic") or {}).get("code")
+    shown = f"{code}: {(ref.get('diagnostic') or {}).get('message')}" if code else f"status {ref['exit']}"
+    if item["category"] == "required_ok" and ref["exit"] != 0:
+        return shown
+    if item["category"] in ("required_runtime_error", "expected_compile_error") and (
+            ref["exit"] == 0 or code != item["diagnostic"]):
+        return f"{shown}, not {item['diagnostic']}"
+    return None
+
+
+def evaluate_proof(item, ref):
+    """From the solver's whole answer, which the reference keeps."""
+    if (why := reference_problem(item, ref)) is not None:
+        return ("timeout" if ref.get("timeout") else "env_error"), f"prove: {why}", None
+    want = item.get("proof", "verified")
+    try:
+        answer = json.loads(ref["stdout"])
+    except ValueError:
+        answer = {}
+    states = {f.get("status") for f in answer.get("functions") or []}
+    theorems = {f.get("status") for f in answer.get("theorems") or []}
+    if want == "verified":
+        ok = (ref["exit"] == 0 and answer.get("status") == "verified" and states | theorems != set()
+              and states <= {"proven"} and theorems <= {"kernel_checked", "proven"})
+    else:
+        ok = ref["exit"] == 1 and answer.get("status") == "unverified" and want in states
+    return ("pass" if ok else "mismatch"), (None if ok else
+                                            f"prove: not {want}, exit {ref['exit']}, {answer.get('status')}"), {"proof": ok}
+
+
+def evaluate_compile_error(item, made, ref):
+    if (why := reference_problem(item, ref)) is not None:
+        return "env_error", f"check: {why}", None
+    own, diag, want = ref.get("stage2") or {}, made.get("diagnostic"), ref["diagnostic"]
+    if own.get("exit") != (1 if own.get("diagnostic") else 0):
+        return "env_error", f"check: Stage 2 gave no answer (exit {own.get('exit')})", None
+    same = same_diagnostic(diag, want)
+    compare = {"diagnostic": same, "exit": made["exit"] == ref["exit"], "published": not made["published"]}
+    if made["published"] or diag is None:
+        return "mismatch", f"compile error: {item['diagnostic']} was not reported", compare
+    if diag["code"] != want["code"]:
+        return "mismatch", f"compile error: {diag['code']} for {want['code']}", compare
+    if not same:
+        part = "message" if same_diagnostic(diag, want, message=False) else "position"
+        return "mismatch", f"compile error: the {part} of {diag['code']} differs", compare
+    if not compare["exit"]:
+        return "mismatch", f"compile error: exit {made['exit']} for {ref['exit']}", compare
+    # Stage 0 also checks a program that Stage 2 hands over, and leaves no route record.
+    if not same_diagnostic(own.get("diagnostic"), diag):
+        said = f"reports {own['diagnostic']['code']} otherwise" if own.get("diagnostic") else "accepts it"
+        return "not_stage2", f"compile error: Stage 2 {said}, and Stage 0 reported {diag['code']}", compare
+    return "pass", None, compare
+
+
+def evaluate_refusal(entry, made, source):
+    """An intended refusal is Stage 2's own answer about that operation, at its position."""
+    rule, route, diag = entry["unsupported"], made.get("route"), made.get("diagnostic") or {}
+    operation, no = rule["operation"], {"diagnostic": False}
+    if route is None:
+        return "env_error", "intended refusal: no route record", no
+    if (why := record_problem(entry, route)) is not None:
+        return "env_error", f"intended refusal: {why}", no
+    if fell_back(route) or made.get("bundled"):
+        return "legacy_fallback", "intended refusal: " + (
+            "the bundled interpreter was published" if made["published"] else "given only after a fallback attempt"), no
+    if route.get("stage2") not in ("embedded", "external") or route.get("frontend") != "stage2":
+        return "not_stage2", "intended refusal: not given by Stage 2", no
+    if made["published"] or made["exit"] == 0 or route.get("actualRoute") != "unsupported" or any(
+            e["event"] == "output" for e in route.get("events") or []):
+        return "mismatch", "intended refusal: an artifact was published", no
+    first = first_rejection(route)
+    if first is None or first.get("by") != "stage2" or not names_operation(operation, first["feature"]):
+        return "mismatch", f"intended refusal: stopped before the operation: {(first or {}).get('feature')}"[:220], no
+    if diag.get("code") != rule["expected_diagnostic"]:
+        return "mismatch", f"intended refusal: {diag.get('code')} for {rule['expected_diagnostic']}", no
+    if made["exit"] != 1:
+        return "mismatch", f"intended refusal: exit {made['exit']}", no
+    if not names_operation(operation, diag.get("message")):
+        return "mismatch", "intended refusal: the message does not name the operation", no
+    if not points_at_operation(operation, diag, source):
+        return "mismatch", "intended refusal: the position is not the operation", no
+    return "pass", None, {"diagnostic": True}
+
+
+def evaluate(entry, raw, ref, source=""):
+    """(status, reason, comparison) from what was observed, and from nothing else. `run` stores the
+    result and `check --report` computes it again."""
+    item, kind = entry["item"], entry["category"]
+    if kind == "proof_only":
+        return evaluate_proof(item, ref)
+    made, ran = raw.get("build"), raw.get("run")
+    if made is None:
+        return "env_error", "the entry was not built", None
+    if made.get("timeout"):
+        return "timeout", "build: time limit", None
+    if made.get("error") or made.get("exit") is None:
+        return "env_error", f"build: {made.get('error')}", None
+    if kind == "expected_compile_error":
+        return evaluate_compile_error(item, made, ref)
+    if kind == "intentional_unsupported":
+        return evaluate_refusal(entry, made, source)
+    # Required programs. The route comes first: matching output never hides a fallback.
+    route, diag = made.get("route"), made.get("diagnostic")
+    shown = diag and f"{diag['code']}: {diag['message']}"
+    if route is None and made["exit"] != 0 and diag and not made["published"]:
+        return "gap", shown, None
+    state = route_status(route)
+    if made.get("bundled") and state != "not_stage2":
+        state = "legacy_fallback"
+    if state is not None:
+        first = first_rejection(route)
+        return state, first["feature"] if first else shown or f"route: {state}", None
+    if (why := record_problem(entry, route)) is not None:
+        return "env_error", why, None
+    if made["exit"] != 0 or not made["published"]:
+        return "gap", shown or "build failed after its route was recorded", None
+    if (why := artifact_problem(entry, made)) is not None:
+        return "invalid_artifact", f"artifact: {why}", None
+    if made.get("bundled") is not False:
+        return "env_error", "the artifact was not searched for the interpreter", None
+    if (why := reference_problem(item, ref)) is not None:
+        return "env_error", f"reference: {why}", None
+    if ran is None:
+        return "env_error", "the artifact was not executed", None
+    if ran.get("timeout"):
+        return "timeout", "run: time limit", None
+    if ran.get("error") or ran.get("exit") is None:
+        return "env_error", f"run: {ran.get('error')}", None
+    stderr = ran.get("stderr") or ""
+    if re.search(r"failed to (compile|parse)|CompileError|invalid (wasm|component)|LinkError|unknown import"
+                 r"|matching implementation was not found|failed to instantiate", stderr):
+        return "invalid_artifact", "engine: " + engine_error(stderr), None
+    got, want = ran.get("diagnostic"), ref.get("diagnostic")
+    compare = {"stdout": is_sha256(ran.get("stdoutSha256")) and ran["stdoutSha256"] == ref.get("stdoutSha256"),
+               "stderr": is_sha256(ran.get("stderrSha256")) and ran["stderrSha256"] == ref.get("stderrSha256"),
+               "exit": ran["exit"] == ref["exit"], "diagnostic": same_diagnostic(got, want),
+               "files": ran.get("files") is not None and ran["files"] == ref.get("files")}
+    if all(compare.values()):
+        return "pass", None, compare
+    if not compare["exit"] and got is None and stderr:
+        why = "engine trap: " + engine_error(stderr)
+    elif not compare["exit"]:
+        why = f"exit {ran['exit']} for {ref['exit']}, " + (f"{got['code']}: {got['message']}" if got else "no diagnostic")
+    elif not compare["stdout"]:
+        why = "stdout differs"
+    elif not compare["diagnostic"]:
+        part = ("code" if not (got and want) or got["code"] != want["code"] else
+                "file" if got.get("file") != want.get("file") else
+                "message" if same_diagnostic(got, want, message=False) else "position")
+        why = f"diagnostic {part} differs"
+        if part == "message":
+            why += f": {got['message'][:80]!r} for {want['message'][:80]!r}"
+    elif not compare["files"]:
+        why = "the files it left differ"
+    else:
+        why = "stderr differs"
+    return "mismatch", "run: " + why, compare
+
+
+def engine_error(text):
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    for line in lines:
+        if re.search(r"wasm trap|Error:|CompileError|unknown import|not found|exhausted", line):
+            return line[:200]
+    return lines[0][:200] if lines else "no message"
+
+
+def classify(reason, rules):
+    return next((rule["id"] for rule in rules if re.search(rule["pattern"], reason)), "unassigned")
+
+
+# --- Checking a report -------------------------------------------------------------------------------
+
+
+def digests(value, path=""):
+    """Every digest of a record, with its place."""
+    if isinstance(value, dict):
+        for key, v in value.items():
+            if v is not None and (key == "sha256" or key.endswith("Sha256")):
+                yield f"{path}.{key}", v
+            elif key == "files" and isinstance(v, dict):
+                yield from ((f"{path}.files.{n}", d) for n, d in v.items() if d != "directory")
+            else:
+                yield from digests(v, f"{path}.{key}")
+
+
+def check_evidence(name, value, source, source_name):
+    """Records that contradict themselves or the source they talk about."""
+    for path, found in digests(value):
+        if not is_sha256(found):
+            yield f"{name}: {path.lstrip('.')} is not a SHA-256 digest: {found!r}"
+    for part, row in value.items():
+        if not isinstance(row, dict):
+            continue
+        for stream in ("stdout", "stderr"):
+            text, size = row.get(stream), row.get(f"{stream}Bytes")
+            if text is not None and size == len(text.encode()) and digest(text.encode()) != row.get(f"{stream}Sha256"):
+                yield f"{name}: the digest of {part} {stream} does not match its text"
+        diag = row.get("diagnostic") or {}
+        if diag.get("file") == source_name and isinstance(diag.get("startByte"), int):
+            if diag.get("text") != span_text(source, diag["startByte"], diag["endByte"]):
+                yield f"{name}: the {part} diagnostic does not quote its source"
+
+
+def check_result(entry, row, ref, source, rules):
+    """Problems of one measurement. Its verdict is computed again from the recorded evidence."""
     name, status = entry["id"], row.get("status")
     if status != "pass" and status not in UNMET:
         yield f"{name}: unknown status {status!r}"
         return
-    if row.get("category") != entry["category"]:
-        yield f"{name}: measured as {row.get('category')!r}, the manifest says {entry['category']!r}"
-    if status != "pass":
-        if not row.get("reason"):
-            yield f"{name}: {status} without a reason"
-        if not row.get("class"):
-            yield f"{name}: {status} without a failure class"
+    for key in ("input", "variant", "target", "mode", "category", "grants"):
+        if row.get(key) != entry[key]:
+            yield f"{name}: measured with {key} {row.get(key)!r}, the manifest says {entry[key]!r}"
+    raw = {"build": row.get("build"), "run": row.get("run")}
+    yield from check_evidence(name, raw, source, Path(entry["input"]).name)
+    try:
+        want = evaluate(entry, raw, ref, source)
+    except (KeyError, TypeError, AttributeError) as e:
+        yield f"{name}: incomplete evidence ({type(e).__name__}: {e})"
         return
-    build, compare = row.get("build") or {}, row.get("comparison") or {}
-    if entry["category"] in ("required_ok", "required_runtime_error"):
-        if (why := route_status(build.get("route"))) is not None:
-            yield f"{name}: passes without direct Stage 2 output ({why})"
-        if build.get("bundled") is not False:
-            yield f"{name}: passes although its artifact holds, or was not searched for, the interpreter"
-        if not build.get("sha256"):
-            yield f"{name}: passes without an artifact"
-        if not (compare.get("stdout") and compare.get("exit") and compare.get("diagnostic")):
-            yield f"{name}: passes without a matching comparison"
-    elif entry["category"] != "proof_only":
-        if build.get("sha256") or build.get("exit") in (0, None):
-            yield f"{name}: passes although a build succeeded or left an artifact"
-        if not compare.get("diagnostic"):
-            yield f"{name}: passes without a matching diagnostic"
+    if want != (status, row.get("reason"), row.get("comparison")):
+        yield f"{name}: recorded as {status} ({row.get('reason')}), the evidence says {want[0]} ({want[1]})"
+    if status == "pass":
+        return
+    if not row.get("reason"):
+        yield f"{name}: {status} without a reason"
+    if not row.get("class"):
+        yield f"{name}: {status} without a failure class"
+    elif rules is not None and row["class"] != classify(row.get("reason") or "", rules):
+        yield f"{name}: class {row['class']} does not follow from its reason"
+
+
+def check_probes(manifest, report, root):
+    """Each public standard module was observed to run the operation of its probe."""
+    items = {input_id(i): i for i in manifest["inputs"]}
+    rows = collections.defaultdict(list)
+    for probe in report.get("probes") or []:
+        rows[probe.get("module")].append(probe)
+    for want in manifest["std"]:
+        if want.get("class") != "public" or want.get("input") not in items:
+            continue
+        name, found = want["module"], rows.pop(want["module"], [])
+        if len(found) != 1:
+            yield f"{name}: {len(found)} records of its probe"
+            continue
+        probe = found[0]
+        if (probe.get("input"), probe.get("operation")) != (want["input"], want["operation"]):
+            yield f"{name}: the record is of another probe"
+        elif probe.get("inputSha256") != input_digest(items[want["input"]], root):
+            yield f"{name}: the probe changed after the measurement"
+        elif not isinstance(probe.get("calls"), int) or probe["calls"] < 1:
+            yield f"{name}: {want['input']} never ran {want['operation']}"
+    for name in rows:
+        yield f"{name}: probe of a module that is not public"
+
+
+def check_environment(report, root):
+    meta = report.get("environment", {})
+    for key in ["baseSha", "mergedSha", "measuredSha", "cliSha256", "node", "wasmtime", "flags"]:
+        if not meta.get(key):
+            yield f"report: environment lacks {key}"
+    stage2 = meta.get("stage2") or {}
+    if stage2.get("mode") != "embedded" or stage2.get("programObjectEmbedded") is not True:
+        yield "report: not measured with a verified embedded Stage 2"
+    for key in ("programObjectSha256", "standaloneExecutableSha256"):
+        if not is_sha256(stage2.get(key)):
+            yield f"report: Stage 2 lacks {key}"
+    if stage2.get("programObjectSha256") == stage2.get("standaloneExecutableSha256"):
+        yield "report: the Stage 2 object and executable are different files, with different digests"
+    if not is_sha256(meta.get("cliSha256")):
+        yield "report: cliSha256 is not a SHA-256 digest"
+    if meta.get("harnessSha256") != harness_digests(root):
+        yield "report: the harness changed after the measurement"
 
 
 def check_report(manifest, report, root=ROOT):
@@ -366,18 +730,27 @@ def check_report(manifest, report, root=ROOT):
     problems += [f"{i}: measured {n} times" for i, n in rows.items() if n > 1]
     problems += [f"{i}: missing measurement" for i in wanted if i not in rows]
     problems += [f"{i}: measurement of an unknown entry" for i in rows if i not in wanted]
+    rules = load(root / CLASSES) if (root / CLASSES).is_file() else None
+    refs, sources = report.get("references") or {}, {}
+    for item in manifest["inputs"]:
+        name = input_id(item)
+        sources[name], ref = source_of(item, root), refs.get(name)
+        if ref is None:
+            problems.append(f"{name}: missing reference")
+            continue
+        if ref.get("inputSha256") != input_digest(item, root):
+            problems.append(f"{name}: the reference is of another input")
+        problems += check_evidence(name, {"reference": ref}, sources[name], Path(item["path"]).name)
+    problems += [f"{name}: reference of an unknown input" for name in refs if name not in sources]
     for row in report["results"]:
         if row["id"] in wanted:
             entry = wanted[row["id"]]
-            problems += check_result(entry, row)
+            name = input_id(entry["item"])
+            problems += check_result(entry, row, refs.get(name) or {}, sources[name], rules)
             if row.get("inputSha256") != input_digest(entry["item"], root):
                 problems.append(f"{row['id']}: the input changed after the measurement")
-    meta = report.get("environment", {})
-    for key in ["baseSha", "mergedSha", "measuredSha", "cliSha256", "node", "wasmtime", "flags"]:
-        if not meta.get(key):
-            problems.append(f"report: environment lacks {key}")
-    if meta.get("stage2") not in ("embedded", "external"):
-        problems.append("report: not measured with a Stage 2 compiler")
+    problems += check_probes(manifest, report, root)
+    problems += check_environment(report, root)
     used = {r["class"] for r in report["results"] if r.get("class")}
     classes = report.get("classes", {})
     for name in sorted(used):
@@ -395,6 +768,19 @@ def check_report(manifest, report, root=ROOT):
             problems.append(f"class {name}: {repro} does not reproduce it")
     return problems
 
+
+def harness_digests(root=ROOT):
+    return {p: digest((root / p).read_bytes()) for p in HARNESS if (root / p).is_file()}
+
+
+def source_of(item, root=ROOT):
+    """The program that is compiled: a library input runs through the driver appended to it."""
+    text = (root / item["path"]).read_text("utf-8")
+    return text + "\n" + (root / item["driver"]).read_text("utf-8") if item.get("driver") else text
+
+
+def span_text(source, start, end):
+    return source.encode()[start:end].decode("utf-8", "replace")[:120]
 
 def input_digest(item, root=ROOT):
     """The source, its package, its fixtures and the way it is run."""
@@ -423,15 +809,18 @@ def percent(part, whole):
     return f"{100 * part / whole:.1f}%" if whole else "n/a"
 
 
-def summary(report):
+def summary(manifest, report):
     env, table = report["environment"], tally(report)
+    stage2 = env["stage2"]
     out = ["# Wasm target matrix: baseline", "",
            "Generated by `python3 scripts/wasm_matrix.py summary` from `report.json`. Do not edit.", "",
            "| Item | Value |", "| :--- | :--- |",
            f"| Base commit | `{env['baseSha']}` |",
            f"| Commit with #635 | `{env['mergedSha']}` |",
            f"| Compiler sources measured | `{env['measuredSha']}` |",
-           f"| Stage 2 | {env['stage2']} (`{env['stage2Sha256'][:16]}`) |",
+           f"| Stage 2 in the compiler | {stage2['mode']}: `program.o` `{stage2['programObjectSha256']}` |",
+           f"| Standalone Stage 2 executable, not used here | `{stage2['standaloneExecutableSha256']}` |",
+           f"| Compiler (`shiki`) | `{env['cliSha256']}` |",
            f"| Node.js | {env['node']} |", f"| Wasmtime | {env['wasmtime']} |",
            f"| Wasmtime flags | `{' '.join(env['flags']['wasmtime'])}` |", "",
            "## Direct generation of required programs", "",
@@ -456,6 +845,16 @@ def summary(report):
         cells = [table.get(target, {}).get(c, {}) for c in CATEGORIES[1:]]
         out.append(f"| `{target}` | " + " | ".join(
             f"{c.get('pass', 0)} / {c['total']}" if c else "–" for c in cells) + " |")
+    attempts = fallbacks(report)
+    out += ["", "## Fallback to the bundled interpreter", "",
+            "An attempt is a build that turned from Stage 2 to the bundled interpreter. It is unmet either way:",
+            "the interpreter was published in place of a direct artifact, or the attempt failed and nothing was.", "",
+            "| Target | Category | Attempts | Bundles published | Failed attempts |",
+            "| :--- | :--- | ---: | ---: | ---: |"]
+    out += [f"| `{target}` | {kind} | {n['attempts']} | {n['bundles']} | {n['failed']} |"
+            for (target, kind), n in sorted(attempts.items())]
+    whole = sum(attempts.values(), collections.Counter())
+    out.append(f"| Total | | {whole['attempts']} | {whole['bundles']} | {whole['failed']} |")
     groups = collections.defaultdict(collections.Counter)
     for row in report["results"]:
         if row.get("class"):
@@ -479,7 +878,7 @@ def summary(report):
     for owner in sorted(owners):
         out.append(f"| {owner} | " + " | ".join(str(owners[owner][t]) for t in TARGETS)
                    + f" | {sum(owners[owner].values())} |")
-    broken = unusable_references(report)
+    broken = unusable_references(manifest, report)
     if broken:
         out += ["", "## Inputs without a usable reference", "",
                 "The interpreter could not run these here. They cannot pass until it can.", "",
@@ -488,22 +887,23 @@ def summary(report):
     return "\n".join(out) + "\n"
 
 
-def unusable_references(report):
-    """Required inputs whose expected result was not observed, and why."""
-    found = {}
+def unusable_references(manifest, report):
+    """Inputs whose expected behaviour was not observed, and why."""
+    refs = report.get("references") or {}
+    return sorted((input_id(i), why) for i in manifest["inputs"]
+                  if (why := reference_problem(i, refs.get(input_id(i)))) is not None)
+
+
+def fallbacks(report):
+    """Per target and category: entries whose compiler turned to the bundled interpreter, and what came of it."""
+    found = collections.defaultdict(collections.Counter)
     for row in report["results"]:
-        name = row["id"].rsplit("@", 1)[0]
-        ref = report.get("references", {}).get(name)
-        if ref is None or row["category"] not in ("required_ok", "required_runtime_error"):
-            continue
-        diag = ref.get("diagnostic") or {}
-        if ref.get("timeout"):
-            found[name] = "time limit"
-        elif ref.get("error"):
-            found[name] = ref["error"]
-        elif (ref["exit"] == 0) != (row["category"] == "required_ok"):
-            found[name] = f"{diag.get('code')}: {diag.get('message')}"
-    return sorted(found.items())
+        made = row.get("build") or {}
+        if fell_back(made.get("route")) or made.get("bundled"):
+            key = (row["target"], row["category"])
+            found[key].update(attempts=1, bundles=int(bool(made.get("published"))),
+                              failed=int(not made.get("published")))
+    return found
 
 
 def main(argv=None):
@@ -518,7 +918,10 @@ def main(argv=None):
     run.add_argument("--work", type=Path, default=ROOT / "target/wasm-matrix")
     run.add_argument("--base-sha", required=True)
     run.add_argument("--merged-sha", required=True)
-    run.add_argument("--stage2-sha256", required=True, help="digest of the bootstrapped program.o")
+    run.add_argument("--stage2-object", type=Path, default=ROOT / "target/selfhost-bootstrap/stage2/program.o",
+                     help="the Stage 2 object linked into the compiler")
+    run.add_argument("--stage2-executable", type=Path, default=ROOT / "target/selfhost-bootstrap/standalone/stage2",
+                     help="the standalone Stage 2, recorded beside the object")
     run.add_argument("--only", help="regular expression over entry ids. Writes no report")
     run.add_argument("--budget", type=float, help="stop after this many seconds. A later run resumes")
     args = parser.parse_args(argv)
@@ -530,7 +933,7 @@ def main(argv=None):
     if args.command == "summary" or getattr(args, "report", False) or getattr(args, "strict", False):
         report = load(ROOT / REPORT)
         problems += check_report(manifest, report)
-        text = summary(report) if not problems else None
+        text = summary(manifest, report) if not problems else None
         if args.command == "summary" and text:
             (ROOT / SUMMARY).write_text(text, encoding="utf-8")
         elif text and text != (ROOT / SUMMARY).read_text("utf-8"):
