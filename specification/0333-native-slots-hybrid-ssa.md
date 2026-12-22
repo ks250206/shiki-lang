@@ -525,7 +525,8 @@ conformance 142 本と下の 5 入力のうち 103 本は強制 `core` が SHK-B
 44 本を実行した。サニタイザーの報告はない。40 本が期待どおりに終了し、
 `direct-enums`・`direct-results`・`scoped-variants` の標準出力の差と、50 億回の
 ループを含む `direct-queries-and-counts` の時間切れは変更前のランタイムでも同じ。
-時間切れの 1 本は終了時のリーク検査に達していない。別に `Fs.open_reader` の
+時間切れの 1 本は終了時のリーク検査に達していない。
+この時間切れは [ADR 0282](0282-core-ir-iterator-fusion-and-bounds-check-elimination.md) の定数時間の `count` で解消した（#658）。別に `Fs.open_reader` の
 早期 return・途中終了・トラップ・二重の別名、State と並列ワーカー、共有した
 入れ子の列挙型を持つ関数の範囲外トラップを実行し、いずれも報告はない。
 

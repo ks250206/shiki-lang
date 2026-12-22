@@ -336,7 +336,9 @@ async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } 
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  d.code == "SHK-B001" && (d.message == "unsupported Core prelude assertion_message" || d.message == "unsupported Core prelude task_all" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
+  // The helpers of a pipeline lowered to one loop (ADR 0282).
+  let pipeline = ["window_", "closed_", "take_count", "skip_count"].iter().any(fn(name: String) { d.message.starts_with("unsupported Core prelude " + name) })
+  d.code == "SHK-B001" && (pipeline || d.message == "unsupported Core prelude assertion_message" || d.message == "unsupported Core prelude task_all" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 
 fn position(text: String, offset: Int) -> (Int, Int) {

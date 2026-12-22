@@ -14,6 +14,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 
 static Trap last_trap;
 static char trap_message[256];

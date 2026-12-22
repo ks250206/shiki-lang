@@ -108,6 +108,23 @@ static Rank *collect_ranks(Hamt *node, Rank *next) {
   return next;
 }
 
+// Publish a complete permutation, with each rank naming its leaf by hash.
+static void publish_order(Table *t, Order *order, size_t n) {
+  Rank *ranks = order->ranks;
+  for (size_t i = 0; i < n; ++i) ranks[i].key.hash = ranks[i].key.leaf->hash;
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+  if (_InterlockedCompareExchangePointer((void *volatile *)&t->order, order, NULL))
+    free(order);
+#elif defined(SHIKI_PARALLEL)
+  Order *expected = NULL;
+  if (!__atomic_compare_exchange_n(&t->order, &expected, order, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    free(order);
+#else
+  t->order = order;
+#endif
+}
+
 // Stable bottom-up merge sort with explicit allocation failure propagation.
 // Concurrent readers publish only a fully constructed permutation.
 static int prepare_order(Counts *counts, Slot root) {
@@ -142,18 +159,7 @@ static int prepare_order(Counts *counts, Slot root) {
     rt_copy(counts, ranks, tmp, n * sizeof(Rank));
   }
   free(tmp);
-  for (size_t i = 0; i < n; ++i) ranks[i].key.hash = ranks[i].key.leaf->hash;
-#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-  if (_InterlockedCompareExchangePointer((void *volatile *)&t->order, order, NULL))
-    free(order);
-#elif defined(SHIKI_PARALLEL)
-  Order *expected = NULL;
-  if (!__atomic_compare_exchange_n(&t->order, &expected, order, 0,
-                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-    free(order);
-#else
-  t->order = order;
-#endif
+  publish_order(t, order, n);
   return 1;
 }
 

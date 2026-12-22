@@ -14,6 +14,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 
 typedef struct { char *message; } Pending;
 static __thread Pending pending;

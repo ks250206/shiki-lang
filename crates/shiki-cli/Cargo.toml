@@ -160,6 +160,10 @@ name = "selfhost_parser"
 path = "tests/selfhost_parser.rs"
 
 [[test]]
+name = "selfhost_pipelines"
+path = "tests/selfhost_pipelines.rs"
+
+[[test]]
 name = "selfhost_comptime"
 path = "tests/selfhost_comptime.rs"
 

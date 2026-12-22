@@ -12,6 +12,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;

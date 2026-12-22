@@ -49,6 +49,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 
 // The thread-local subset of startup.c used by parallel.c.
 static __thread int in_worker;
