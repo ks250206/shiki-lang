@@ -114,6 +114,56 @@ fn main() effects { Console } {
 }
 "#;
 
+// Records next to handlers and cells (#586) and in coroutine frames (#588).
+// The local ones disappear. Captured, stored and saved ones stay whole, and
+// the pure helper takes caller pins on both sides of every effect.
+const EFFECTS: &str = r#"
+effect Ask(x: Int) -> Int
+struct Window { data: Array[Int], scale: Int }
+fn total(xs: Array[Int], k: Int) -> Int {
+  let mut s = 0
+  for i in 0..<xs.len() { s += xs[i] * k }
+  s
+}
+fn handled(xs: Array[Int], wide: Bool) -> Int effects { State } {
+  let w = if wide { Window { data: xs, scale: 3 } } else { Window { data: xs, scale: 2 } }
+  let data = w.data
+  let scale = w.scale
+  let seen: Cell[Array[Int]] = Cell.new([])
+  let n = Ask.handle(fn() effects { Ask } {
+    let before = total(data, scale)
+    before + Ask(before) + total(data, 1)
+  }, fn(x: Int) effects { State } {
+    seen.update(fn(ys: Array[Int]) { ys.push(x) })
+    total(seen.get(), 2)
+  })
+  n + total(seen.get(), 1)
+}
+async fn slow(xs: Array[Int], ms: Int) -> Int effects { Async, Clock, Console } {
+  let w = (xs, ms)
+  let data = w.0
+  let k = w.1
+  defer { println(total(data, 1)) }
+  let before = total(data, k)
+  await Task.sleep(k)
+  let pair = (before, data[0])
+  pair.0 + pair.1 + total(data, 1)
+}
+async fn main() effects { Async, Clock, Console, State } {
+  let mut xs = [1, 2, 3, 4]
+  println(handled(xs, true))
+  println(handled(xs, false))
+  let cell = if xs.len() > 3 { Cell.new((xs, 1)) } else { Cell.new((xs, 2)) }
+  let held = cell.get()
+  let both = await Task.join(slow(xs, 5), slow(held.0, 2))
+  xs[0] = 9
+  cell.set((xs, 7))
+  let now = cell.get()
+  println(both[0] - both[1])
+  println(total(now.0, now.1) + total(held.0, held.1))
+}
+"#;
+
 pub fn compare(dir: &Path, seed: &Path) {
     let stage = std::env::var_os("SHIKI_TEST_STAGE2").unwrap_or_else(|| seed.into());
     let depth = |n| {
@@ -141,6 +191,7 @@ fn main() effects {{ Console }} {{
             "",
         ),
         (COMBINED_TRAP, "0\n10\n[1, 4, 9, 16]\n", "SHK-R001"),
+        (EFFECTS, "130\n90\n10\n10\n30\n136\n", ""),
         (&depth(99_998), "42\n9\n", ""),
         (&depth(99_999), "9\n", "SHK-R005"),
     ] {
@@ -230,7 +281,7 @@ fn main() effects {{ Console }} {{
             // The bridge always elides. A hundred pinned calls retain nothing.
             assert!(retains.iter().all(|&n| n < 100), "{retains:?}");
         }
-        if combined || src == PROJECT {
+        if combined || src == PROJECT || src == EFFECTS {
             assert!(allocations[0] < allocations[1], "{allocations:?}");
         }
     }

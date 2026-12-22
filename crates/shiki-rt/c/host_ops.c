@@ -118,8 +118,9 @@ static int host_argument(Frame *f, Slot *v, const char *arg) {
 
 // Transfer a payload into a boxed variant. Io.read has an outer boxed
 // Result because its Option payload can itself have a null owner.
+// An ordinary fixed variant; only the resources themselves stay separate.
 static int host_box(Frame *f, Slot *v, const char *name, U tag) {
-    Header *h = allocate(f, 1, sizeof(Slot));
+    Header *h = allocate_fixed(f, 1);
     if (!h) return 0;
     h->len = 1;
     h->depth = depth(*v) + 1;
@@ -296,7 +297,7 @@ static const char *op_env_list(HostCall *c) {
         if (!value) continue;
         if (k + n > left) return "environment list exceeds 64 KiB";
         left -= k + n;
-        Header *pair = allocate(c->f, 2, sizeof(Slot));
+        Header *pair = allocate_fixed(c->f, 2);
         if (!pair) return "allocation failed";
         pair->len = 2;
         pair->depth = 1;
@@ -529,47 +530,10 @@ static int host_accepts(char kind, Slot v) {
     }
 }
 
-// The owning field is private. A handle has no structural children for
-// display or value depth. ADR 0148 disallows handles in the payload.
-static const char cell_type[] = "<Cell>";
-static U cell_perform(Context *ctx, Frame *f, const Site *s, const char *name, Slot a) {
-    Slot *dst = &f->slots[s->dst];
-    if (!strcmp(name, "Cell.new")) {
-        Header *h = allocate(f, 1, sizeof(Slot));
-        if (!h) return report(ctx, s, 7, "allocation failed");
-        h->descriptor = cell_type;
-        h->depth = 1;
-        h->len = 1;
-        h->fields[0] = retain(f, a);
-        *dst = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields};
-        return 0;
-    }
-    if (a.kind != RECORD || !a.owner || a.owner->descriptor != cell_type)
-        return report(ctx, s, 9, "invalid Cell handle");
-    Header *h = a.owner;
-    if (!h->len && strcmp(name, "Cell.set"))
-        return report(ctx, s, 9, "the Cell lost its value when an earlier update callback failed");
-    Slot *value = h->fields;
-    if (!strcmp(name, "Cell.get")) {
-        *dst = retain(f, *value);
-    } else if (!strcmp(name, "Cell.take")) {
-        *dst = take(value);
-        h->len = 0;
-    } else {
-        Slot next = retain(f, f->slots[s->ids[1]]);
-        if (!strcmp(name, "Cell.replace")) *dst = take(value);
-        else { release(f, value); *dst = (Slot){0}; }
-        *value = next;
-        h->len = 1;
-    }
-    return 0;
-}
-
 U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
     const char *name = (const char *)(s->ids+s->n);
     Slot a = s->n ? f->slots[s->ids[0]] : (Slot){0};
     if (shiki_rt_poll(ctx)) return 1;
-    if (!strncmp(name, "Cell.", 5)) return cell_perform(ctx, f, s, name, a);
     if (!strcmp(name, "Cli.exit") && a.kind == INTEGER) {
         if ((uint64_t)a.word > 255) return report(ctx, s, 9, "SHK-R011 exit code must be 0..255");
         if (host_exit < 0) host_exit = (int)a.word;

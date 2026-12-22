@@ -113,7 +113,11 @@ static void handles(void) {
     cancel = 1;
     assert(perform("Io.read", 2) && !lseek(fd, 0, SEEK_CUR));
     cancel = 0;
-    Slot chunk = project(ok("Io.read", 2), 0);
+    Slot option = ok("Io.read", 2);
+    assert(frame->slots[OUT].owner->layout == PAYLOAD_INLINE);
+    assert(option.owner->layout == PAYLOAD_SEPARATE);
+    assert(reader->owner->layout == PAYLOAD_SEPARATE);
+    Slot chunk = project(option, 0);
     assert(chunk.kind == BYTE_ARRAY && chunk.u.len == 65536);
     Slot alias = retain(frame, *reader);
     release(frame, reader);
@@ -135,6 +139,9 @@ static void handles(void) {
     keep(0);
     assert((U)reader->owner->fields[0].word != (U)second);
     release(frame, reader);
+    // The inline Result now owns the last reference to the separate handle.
+    assert(frame->slots[OUT].owner->layout == PAYLOAD_INLINE);
+    assert(resources.opened == resources.dropped + 1);
     release(frame, &frame->slots[OUT]);
     assert(resources.opened == resources.dropped);
 }
@@ -184,7 +191,8 @@ static void files(void) {
     ok("Fs.rename", 2);
     set(0, TEXT, "dir/");
     err("Fs.remove", 1, "directory not empty: dir/");
-    assert(ok("Fs.metadata", 1).u.len == 3);
+    Slot metadata = ok("Fs.metadata", 1);
+    assert(metadata.u.len == 3 && metadata.owner->layout == PAYLOAD_INLINE);
     set(0, TEXT, ".");
     Slot names = ok("Fs.list", 1);
     assert(names.u.len == 2 && is_text(array_item(names, 0), "b") && is_text(array_item(names, 1), "dir"));
@@ -297,6 +305,7 @@ static void facts(void) {
     err("Env.get", 1, "permission denied: Env.get");
     Slot list = ok("Env.list", 0);
     assert(list.u.len == 1 && is_text(project(array_item(list, 0), 1), "2"));
+    assert(array_item(list, 0).owner->layout == PAYLOAD_INLINE);
     assert(ok("Sys.platform", 0).u.len == 4 && ok("Sys.pid", 0).word == getpid());
     err("Sys.hostname", 0, "permission denied: Sys.hostname");
     number(0, INT64_MAX - 1);
@@ -434,41 +443,6 @@ int main(int argc, char **argv) {
     assert(resources.opened == resources.dropped);
     host_finish();
     assert(!rmdir("tmp/area") && !rmdir("tmp"));
-    Site *cell = calloc(1, sizeof(Site) + 2 * sizeof(U) + sizeof("Cell.replace"));
-    assert(cell);
-    cell->n = 1;
-    cell->dst = 1;
-    strcpy((char *)(cell->ids + 1), "Cell.new");
-    assert(host_bytes(frame, &frame->slots[0], TEXT, "value", 5));
-    assert(!shiki_rt_perform(&ctx, frame, cell));
-    assert(depth(frame->slots[1]) == 1);
-    Slot shared = retain(frame, frame->slots[1]);
-    release(frame, &frame->slots[0]);
-    frame->slots[0] = shared;
-    cell->dst = 2;
-    strcpy((char *)(cell->ids + 1), "Cell.take");
-    assert(!shiki_rt_perform(&ctx, frame, cell));
-    assert(frame->slots[2].u.len == 5);
-    assert(!frame->slots[1].owner->len);
-    cell->n = 2;
-    cell->ids[1] = 2;
-    cell->ids[0] = 1;
-    release(frame, &frame->slots[0]);
-    cell->dst = 0;
-    strcpy((char *)(cell->ids + 2), "Cell.set");
-    assert(!shiki_rt_perform(&ctx, frame, cell));
-    release(frame, &frame->slots[2]);
-    assert(host_bytes(frame, &frame->slots[2], TEXT, "new", 3));
-    strcpy((char *)(cell->ids + 2), "Cell.replace");
-    assert(!shiki_rt_perform(&ctx, frame, cell));
-    assert(frame->slots[0].u.len == 5);
-    release(frame, &frame->slots[0]);
-    cell->n = 1;
-    strcpy((char *)(cell->ids + 1), "Cell.get");
-    assert(!shiki_rt_perform(&ctx, frame, cell));
-    assert(frame->slots[0].u.len == 3);
-    for (size_t i = 0; i < 3; i++) release(frame, &frame->slots[i]);
-    free(cell);
     assert(counts.alloc_count == counts.free_count);
     free(frame);
 }

@@ -419,6 +419,130 @@ static void columnar_views(Frame *f) {
   release(f, &a);
 }
 
+// Force a segment boundary and reuse it under different bindings.
+static void effects(Context *ctx, Frame *root) {
+  Site *site = calloc(1, sizeof(Site) + 2 * sizeof(U));
+  assert(site);
+  site->n = 2;
+  site->ids[1] = 1;
+  site->imm = 42;
+  site->dst = 2;
+  Site params = {.imm = 20000};
+  // A generated indirect call uses a zero move mask for its scratch closure,
+  // even if the callee could otherwise borrow its environment.
+  Site *call = calloc(1, sizeof(Site) + 2 * sizeof(U));
+  Site *entry = calloc(1, sizeof(Site) + 2 * sizeof(U));
+  assert(call && entry);
+  entry->imm = entry->n = call->n = 1;
+  call->ids[0] = 3;
+  *(unsigned char *)(entry->ids + 1) = 1;
+  for (int pass = 0; pass < 2; pass++) {
+    Counts before = *root->counts;
+    Evidence outer, inner, mask, forward;
+    root->slots[1] = text(root, "outer");
+    assert(!shiki_rt_effect(ctx, root, site, &outer, 0));
+    Frame *f = shiki_rt_frame(ctx, root, NULL, root->counts, &params);
+    assert(f && f->chunk != root->chunk);
+    // ADR 0348 handler: two fields share the same captured owner.
+    Header *env = allocate(f, 2, sizeof(Slot));
+    assert(env);
+    env->len = 2;
+    env->fields[0] = text(f, "inner");
+    env->fields[1] = retain(f, env->fields[0]);
+    f->slots[1] = (Slot){.kind = CLOSURE, .owner = env};
+    assert(!shiki_rt_effect(ctx, f, site, &inner, 0));
+    site->dst = 3;
+    assert(!shiki_rt_effect(ctx, f, site, &mask, 1));
+    assert(f->slots[3].owner == f->slots[1].owner && f->slots[3].borrowed);
+    assert(env->strong == 1 && env->fields[0].owner->strong == 2);
+    Frame *clause = shiki_rt_frame(ctx, f, call, root->counts, entry);
+    assert(clause && !clause->slots[0].borrowed && env->strong == 2);
+    shiki_rt_finish(clause, f, call, NULL, UINT32_MAX, 0);
+    assert(env->strong == 1);
+    site->dst = 4;
+    assert(!shiki_rt_effect(ctx, f, site, &forward, 1));
+    assert(f->slots[4].owner == root->slots[1].owner);
+    assert(!shiki_rt_effect(ctx, f, site, &forward, 2));
+    site->dst = 3;
+    assert(!shiki_rt_effect(ctx, f, site, &mask, 2));
+    site->dst = 2;
+    assert(!shiki_rt_effect(ctx, f, site, &inner, 2));
+    shiki_rt_finish(f, root, NULL, NULL, UINT32_MAX, 0);
+    assert(!root->chunk->next->effects && !outer.busy);
+    assert(!shiki_rt_effect(ctx, root, site, &outer, 2));
+    assert(!root->chunk->effects);
+    release(root, &root->slots[1]);
+    Counts after = *root->counts;
+    assert(after.alloc_count - before.alloc_count == 3);
+    assert(after.free_count - before.free_count == 3);
+    assert(after.retain_count - before.retain_count == 2);
+    assert(after.release_count - before.release_count == 5);
+  }
+  free(call);
+  free(entry);
+  free(site);
+}
+
+// ADR 0148. Cell.new builds a private `$Cell` record that counts as one
+// value level whatever its payload. Opcodes 256-258 get, set and take its
+// only field; replace and update are a take followed by a set.
+static void cells(Context *ctx, Frame *f) {
+  Slot *r = f->slots;
+  Counts before = *f->counts;
+  Site *s = calloc(1, sizeof(Site) + 2 * sizeof(U) + sizeof("$Cell"));
+  assert(s);
+  s->n = 1;
+  s->dst = 1;
+  strcpy((char *)(s->ids + 1), "$Cell");
+  Header *nested = allocate(f, 1, sizeof(Slot));
+  assert(nested);
+  nested->depth = 7;
+  nested->len = 1;
+  nested->fields[0] = text(f, "value");
+  r[0] = (Slot){.kind = RECORD, .owner = nested, .ptr = nested->fields, .u.len = 1};
+  assert(!shiki_rt_value(ctx, f, s, RECORD));
+  assert(depth(r[1]) == 1 && r[1].owner->len == 1 && !r[1].owner->tag);
+  assert(r[1].owner->layout == PAYLOAD_SEPARATE);
+  assert(!r[1].u.len); // No structural children, even while full.
+  assert(nested->strong == 2);
+  release(f, &r[0]);
+  Slot alias = retain(f, r[1]);
+  s->ids[0] = 1;
+  s->dst = 2;
+  assert(!shiki_rt_value(ctx, f, s, 258));
+  assert(r[2].owner == nested && nested->strong == 1 && alias.owner->tag);
+  // Comparing a full cell with the emptied one must not reach its payload.
+  r[0] = text(f, "x");
+  s->ids[0] = 0;
+  s->dst = 3;
+  assert(!shiki_rt_value(ctx, f, s, RECORD));
+  release(f, &r[0]);
+  int64_t cmp = 1;
+  assert(value_compare(NULL, r[3], r[1], 1, &cmp) && !cmp);
+  release(f, &r[3]);
+  s->ids[0] = 1;
+  // A set refills the emptied cell and releases nothing it did not own.
+  s->n = 2;
+  s->ids[1] = 3;
+  r[3] = text(f, "next");
+  s->dst = 0;
+  assert(!shiki_rt_value(ctx, f, s, 257));
+  assert(!alias.owner->tag && depth(alias) == 1);
+  release(f, &r[3]);
+  s->n = 1;
+  s->dst = 3;
+  assert(!shiki_rt_value(ctx, f, s, 256));
+  assert(r[3].kind == TEXT && r[3].u.len == 4 && r[3].owner->strong == 2);
+  release(f, &r[3]);
+  release(f, &r[2]);
+  release(f, &r[1]);
+  release(f, &alias);
+  Counts after = *f->counts;
+  assert(after.alloc_count - before.alloc_count == 6);
+  assert(after.free_count - before.free_count == 6);
+  free(s);
+}
+
 int main(void) {
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
@@ -443,6 +567,8 @@ int main(void) {
   text_views(&ctx, root);
   packed_simd(&ctx, root);
   columnar_views(root);
+  effects(&ctx, root);
+  cells(&ctx, root);
   dense_arrays(&ctx, root, INTEGER);
   dense_arrays(&ctx, root, BOOLEAN);
   Slot *r = root->slots;

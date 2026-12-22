@@ -161,11 +161,16 @@ static Table *new_table(Frame *f) {
   Table *t = rt_calloc(f->counts, 1, sizeof(Table));
   if (!t) return NULL;
   t->h.descriptor = hash_tree;
+  t->h.layout = PAYLOAD_TABLE;
   t->h.strong = 1;
   t->h.fields = &t->trie;
   t->h.len = 1;
   t->h.tag = 1;
-  if (f->counts) { ++f->counts->alloc_count; f->counts->payload_bytes += sizeof(Table) - sizeof(Header); }
+  if (f->counts) {
+    ++f->counts->alloc_count;
+    ++f->counts->inline_count;
+    f->counts->payload_bytes += sizeof(Table) - sizeof(Header);
+  }
   return t;
 }
 static Slot table_root(Table *t) {
@@ -178,10 +183,14 @@ static Hamt *new_node(Frame *f, size_t capacity) {
   Hamt *node = rt_malloc(f->counts, sizeof(Hamt) + capacity * sizeof(Slot));
   if (!node) return NULL;
   node->h = (Header){.strong = 1, .capacity = capacity, .fields = node->slots,
-                     .descriptor = hash_node};
+                     .descriptor = hash_node, .layout = PAYLOAD_INLINE};
   node->bitmap = 0;
   node->hash = 0;
-  if (f->counts) { ++f->counts->alloc_count; f->counts->payload_bytes += capacity * sizeof(Slot); }
+  if (f->counts) {
+    ++f->counts->alloc_count;
+    ++f->counts->inline_count;
+    f->counts->payload_bytes += capacity * sizeof(Slot);
+  }
   return node;
 }
 
@@ -447,7 +456,7 @@ static int get_tree(Frame *f, Slot root, Slot key, int repr, Slot *out) {
     *out = (Slot){.kind = found ? INLINE : TAG, .word = found,
                   .ptr = name, .inner = value.kind, .u.payload = value.word};
   } else {
-    Header *h = allocate(f, found, sizeof(Slot));
+    Header *h = allocate_fixed(f, found);
     if (!h) return 0;
     h->tag = found;
     h->len = found;

@@ -1,0 +1,32 @@
+// A generic function awaits a trait method whose implementations suspend
+// or finish at once.
+trait Source {
+  async fn read(self: Self) -> Int effects { Async, Clock }
+}
+
+struct Slow { n: Int }
+struct Fast { n: Int }
+
+impl Source for Slow {
+  async fn read(self: Self) -> Int effects { Async, Clock } {
+    await Task.sleep(5)
+    self.n
+  }
+}
+
+impl Source for Fast {
+  async fn read(self: Self) -> Int effects { Async, Clock } {
+    self.n * 2
+  }
+}
+
+async fn total[T: Source](a: T, b: T) -> Int effects { Async, Clock } {
+  let x = await a.read()
+  let y = await b.read()
+  x + y
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await total(Slow { n: 1 }, Slow { n: 2 }))
+  println(await total(Fast { n: 3 }, Fast { n: 4 }))
+}

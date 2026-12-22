@@ -276,11 +276,6 @@ pub const USER_HOST: &[&str] = &[
     "Process.spawn",
     "Signal.listen",
     "Signal.next",
-    "Cell.new",
-    "Cell.get",
-    "Cell.set",
-    "Cell.replace",
-    "Cell.take",
 ];
 
 /// Operations whose C runtime uses POSIX interfaces. A Windows program that
@@ -448,48 +443,90 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
     n == count && valid
 }
 
-// State operations are polymorphic. Validate the payload against the
-// concrete handle before allowing C to return a slot of that type.
-fn cell_signature(
-    core: &ir::Program<ir::core::Function>,
-    f: &ir::core::Function,
-    name: &str,
-    args: &[ir::ValueId],
-    ty: &IrTy,
-) -> bool {
-    let operand = |i: usize| {
-        let id = args.get(i)?;
-        f.blocks
-            .iter()
-            .flat_map(|b| {
-                b.params
+// ADR 0148. A cell is a private `$Cell` record accessed through opcodes
+// 256-258. The C helpers have no polymorphic signature, so validate the
+// slots before emitting a mutable access. Only plain data can be stored:
+// no closure, environment, trait object or nested cell, transitively through
+// every ADT field, so a cell can never own itself and form a cycle.
+fn cell_data(core: &ir::Program<ir::core::Function>, t: &IrTy, seen: &mut Vec<ir::AdtId>) -> bool {
+    match t {
+        IrTy::Int
+        | IrTy::String
+        | IrTy::Bool
+        | IrTy::Char
+        | IrTy::Unit
+        | IrTy::F64
+        | IrTy::F32
+        | IrTy::StrView
+        | IrTy::Octets
+        | IrTy::Tensor(..) => true,
+        // Field types refer to the declaration's parameters. Every argument
+        // is checked at the instantiation, so a parameter is data here.
+        IrTy::Param(_) => true,
+        IrTy::Array(item) | IrTy::Slice(item) => cell_data(core, item, seen),
+        IrTy::Adt(id, ts) => {
+            let adt = &core.adts[id.0];
+            if adt.item.name == "$Cell" || !ts.iter().all(|t| cell_data(core, t, seen)) {
+                return false;
+            }
+            if seen.contains(id) {
+                return true;
+            }
+            seen.push(*id);
+            match &adt.shape {
+                ir::Shape::Record(fs) => fs.iter().all(|f| cell_data(core, &f.ty, seen)),
+                ir::Shape::Enum(vs) => vs
                     .iter()
-                    .chain(b.instructions.iter().map(|i| &i.result))
-            })
-            .find(|d| d.id == *id)
-            .map(|d| &d.ty)
-    };
-    let handle = if name == "Cell.new" {
-        Some(ty)
-    } else {
-        operand(0)
-    };
-    let Some(IrTy::Adt(id, ts)) = handle else {
-        return false;
-    };
-    let [item] = ts.as_slice() else { return false };
-    let adt = &core.adts[id.0];
-    if adt.item.name != "@host::Cell" || !matches!(&adt.shape, ir::Shape::Record(fs) if fs.len()==1)
-    {
-        return false;
+                    .flat_map(|v| &v.1)
+                    .all(|f| cell_data(core, &f.ty, seen)),
+            }
+        }
+        IrTy::Never | IrTy::Dyn(..) | IrTy::Function(..) | IrTy::Environment(_) => false,
     }
-    match name {
-        "Cell.new" => args.len() == 1 && operand(0) == Some(item),
-        "Cell.get" | "Cell.take" => args.len() == 1 && ty == item,
-        "Cell.set" => args.len() == 2 && operand(1) == Some(item) && *ty == IrTy::Unit,
-        "Cell.replace" => args.len() == 2 && operand(1) == Some(item) && ty == item,
+}
+
+// The payload of a well-formed `$Cell` handle type, if it is plain data.
+fn cell_payload<'a>(core: &'a ir::Program<ir::core::Function>, t: &'a IrTy) -> Option<&'a IrTy> {
+    let IrTy::Adt(id, ts) = t else { return None };
+    let adt = &core.adts[id.0];
+    let [item] = ts.as_slice() else { return None };
+    (adt.item.name == "$Cell"
+        && matches!(&adt.shape, ir::Shape::Record(fields) if fields.len() == 1 && fields[0].ty == IrTy::Param(ir::TypeParamId(0)))
+        && cell_data(core, item, &mut Vec::new()))
+    .then_some(item)
+}
+
+// Whether a value of this type can reach a `$Cell` through its fields.
+// Structural operations must never descend into a cell, which may be empty
+// between a take and its write-back.
+fn holds_cell(core: &ir::Program<ir::core::Function>, t: &IrTy, seen: &mut Vec<ir::AdtId>) -> bool {
+    match t {
+        IrTy::Array(item) | IrTy::Slice(item) => holds_cell(core, item, seen),
+        IrTy::Adt(id, ts) => {
+            if core.adts[id.0].item.name == "$Cell" || ts.iter().any(|t| holds_cell(core, t, seen))
+            {
+                return true;
+            }
+            if seen.contains(id) {
+                return false;
+            }
+            seen.push(*id);
+            match &core.adts[id.0].shape {
+                ir::Shape::Record(fs) => fs.iter().any(|f| holds_cell(core, &f.ty, seen)),
+                ir::Shape::Enum(vs) => vs
+                    .iter()
+                    .flat_map(|v| &v.1)
+                    .any(|f| holds_cell(core, &f.ty, seen)),
+            }
+        }
         _ => false,
     }
+}
+
+// C imports also carry a checked signature, but use the policy-checked
+// Perform selector instead of a scoped handler and continuation.
+fn scoped_operation(op: &ir::Operation) -> bool {
+    op.signature.is_some() && !op.item.name.starts_with("$c.")
 }
 
 fn check_with(
@@ -507,18 +544,38 @@ fn check_with(
         }
     }
     let mut count = program.program().functions.len();
+    let has_cell = program
+        .program()
+        .adts
+        .iter()
+        .any(|a| a.item.name == "$Cell");
     for f in &program.program().functions {
         let s = &f.signature;
         if s.effects.tail.is_some()
             || s.effects.operations.iter().any(|op| {
                 let name = program.program().operations[op.0].item.name.as_str();
-                !(ir::CONSOLE.contains(&name)
+                !(scoped_operation(&program.program().operations[op.0])
+                    || matches!(name, "$cell.get" | "$cell.set" | "$cell.take")
+                    || ir::CONSOLE.contains(&name)
                     || name.starts_with("$c.")
                     || !bootstrap && USER_HOST.contains(&name)
                     || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
             return Err(reject(s.item.span, "native effect"));
+        }
+        // A pure function can still receive a cell, so collect the types
+        // whenever the program has one at all.
+        let mut cells = BTreeMap::new();
+        if has_cell {
+            for b in &f.blocks {
+                cells.extend(
+                    b.params
+                        .iter()
+                        .chain(b.instructions.iter().map(|i| &i.result))
+                        .map(|d| (d.id, &d.ty)),
+                );
+            }
         }
         for b in &f.blocks {
             for d in b
@@ -532,7 +589,10 @@ fn check_with(
             }
             for i in &b.instructions {
                 match &i.op {
-                    Op::Call { .. } => count += 1,
+                    Op::Call { .. } | Op::Handle(..) => count += 1,
+                    Op::Perform(op, _) if scoped_operation(&program.program().operations[op.0]) => {
+                        count += 1
+                    }
                     Op::Perform(op, _)
                         if bootstrap
                             && COMPILER_HOST.contains(
@@ -544,17 +604,67 @@ fn check_with(
                             .name
                             .starts_with("$c.") => {}
                     Op::Perform(op, args)
+                        if program.program().operations[op.0]
+                            .item
+                            .name
+                            .starts_with("$cell.") =>
+                    {
+                        let core = program.program();
+                        let item = args
+                            .first()
+                            .and_then(|v| cells.get(v))
+                            .and_then(|t| cell_payload(core, t));
+                        let valid = item.is_some_and(|item| {
+                            match core.operations[op.0].item.name.as_str() {
+                                "$cell.set" => {
+                                    args.len() == 2
+                                        && cells.get(&args[1]) == Some(&item)
+                                        && i.result.ty == IrTy::Unit
+                                }
+                                "$cell.get" | "$cell.take" => {
+                                    args.len() == 1 && i.result.ty == *item
+                                }
+                                _ => false,
+                            }
+                        });
+                        if !valid {
+                            return Err(reject(i.result.span, "native Cell payload"));
+                        }
+                    }
+                    // ADR 0148. The payload is private. Only opcodes 256-258 may
+                    // read it, because they check for a cell emptied by a take.
+                    Op::Field(v, _) if matches!(cells.get(v), Some(IrTy::Adt(id, _)) if program.program().adts[id.0].item.name == "$Cell") =>
+                    {
+                        return Err(reject(i.result.span, "native Cell field"));
+                    }
+                    // Cells have no structural equality or order (SHK-T001).
+                    Op::Intrinsic(
+                        ir::intrinsic::Intrinsic::ValueEq | ir::intrinsic::Intrinsic::ValueCmp,
+                        args,
+                    ) if args.iter().any(|v| {
+                        cells
+                            .get(v)
+                            .is_some_and(|t| holds_cell(program.program(), t, &mut Vec::new()))
+                    }) =>
+                    {
+                        return Err(reject(i.result.span, "native Cell comparison"));
+                    }
+                    // `Cell.new` builds the record directly. Check its payload
+                    // too, so no reachable cell ever holds a closure.
+                    Op::Record(_)
+                        if matches!(&i.result.ty, IrTy::Adt(id, _) if program.program().adts[id.0].item.name == "$Cell")
+                            && cell_payload(program.program(), &i.result.ty).is_none() =>
+                    {
+                        return Err(reject(i.result.span, "native Cell payload"));
+                    }
+                    Op::Perform(op, args)
                         if !bootstrap
                             && USER_HOST.contains(
                                 &program.program().operations[op.0].item.name.as_str(),
                             ) =>
                     {
                         let name = &program.program().operations[op.0].item.name;
-                        let valid = if name.starts_with("Cell.") {
-                            cell_signature(program.program(), f, name, args, &i.result.ty)
-                        } else {
-                            host_result(program.program(), name, args.len(), &i.result.ty)
-                        };
+                        let valid = host_result(program.program(), name, args.len(), &i.result.ty);
                         if !user_host || !valid || cfg!(windows) && posix_host(name) {
                             return Err(reject(i.result.span, "native host operation"));
                         }

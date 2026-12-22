@@ -83,6 +83,26 @@ fn native_routes() {
     }
 }
 
+fn check_effect_counts(stderr: &[u8]) {
+    let report = std::str::from_utf8(stderr).unwrap();
+    let mut fields = report.split_whitespace();
+    let mut count = |prefix| {
+        fields
+            .next()
+            .unwrap()
+            .strip_prefix(prefix)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let alloc = count("alloc_count=");
+    let free = count("free_count=");
+    let retain = count("retain_count=");
+    let release = count("release_count=");
+    assert_eq!(alloc, free, "{report}");
+    assert_eq!(alloc + retain, release, "{report}");
+}
+
 fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     let dir = dir.join("native-routes");
     fs::create_dir(&dir).unwrap();
@@ -282,6 +302,150 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         b"1\n1\n0\n0\n"
     );
 
+    // Force Stage 2 + Native Core without the bundled runner. Check the
+    // process contract against the evaluator and check ownership separately.
+    for source in [
+        include_str!("../../../tests/conformance/user-effects.shiki"),
+        include_str!("../../../tests/conformance/native-effect-rows.shiki"),
+        r#"effect Read(key: String) -> Result[String, String]
+fn body() -> Result[String, String] effects { Console, Read } {
+  let items = ["one", "two"]
+  defer { println(items) }
+  errdefer { println("early") }
+  let x = Read(items[1])?
+  Ok(x + "!")
+}
+fn main() effects { Console } {
+  println(Read.handle(body, fn(s: String) { Err("bad " + s) }))
+  println(Read.handle(body, fn(s: String) { Ok(s) }))
+}
+"#,
+        r#"effect Read(key: String) -> String
+fn body() -> String effects { Console, Read } {
+  let items = ["one", "two"]
+  defer { println(items) }
+  errdefer { println("early") }
+  Read(items[1])
+}
+fn main() effects { Console } {
+  defer { println("last") }
+  println(Read.handle(body, fn(s: String) effects { Console } {
+    defer { println(s) }
+    assert false
+    s
+  }))
+}
+"#,
+        r#"effect Ask() -> Int
+fn body() -> Int effects { Ask } {
+  let xs = ["live", "after"]
+  let local view = xs.as_slice()
+  let value = Ask()
+  value + view[1].len()
+}
+fn main() effects { Console } {
+  let data = [37]
+  let local part = data.as_slice()
+  println(Ask.handle(body, fn() { part[0] }))
+}
+"#,
+        r#"effect Tag() -> String
+fn body() -> String effects { Tag, Console } {
+  defer { println(Tag()) }
+  Tag()
+}
+fn main() effects { Console } {
+  println(Tag.handle(body, fn() { "answer" }))
+}
+"#,
+        r#"effect Fetch() -> Array[String]
+fn body() -> Int effects { Fetch, Console } {
+  let items = Fetch()
+  defer { println(items) }
+  errdefer { println("aborted") }
+  assert items.len() == 0
+  items.len()
+}
+fn main() effects { Console } {
+  let prefix = ["owned"]
+  println(Fetch.handle(body, fn() { prefix.push("item") }))
+}
+"#,
+        r#"effect Ask() -> Int
+fn body() -> Int effects { Ask } { Ask() }
+fn again() -> Int { Ask.handle(body, again) }
+fn main() effects { Console } { println(again()) }
+"#,
+        r#"effect Tick(n: Int, label: String) -> Array[String]
+fn run() -> Array[String] effects { Tick } {
+  let a = Tick(1, "x")
+  let b = Tick(2, "y")
+  a.push(b[0])
+}
+fn main() effects { Console } {
+  let prefix = "log "
+  println(Tick.handle(run, fn(n: Int, label: String) { [prefix + label + n.to_string()] }))
+}
+"#,
+    ] {
+        fs::write(&src, source).unwrap();
+        let expected = Command::new(RUST)
+            .current_dir(&dir)
+            .args(["run", "plain.shiki", "--target", "interpreter"])
+            .output()
+            .unwrap();
+        success(build(&[], "core", true));
+        event("core", "core");
+        let actual = Command::new(&exe).output().unwrap();
+        assert_eq!(actual.status.code(), expected.status.code());
+        assert_eq!(actual.stdout, expected.stdout);
+        assert_eq!(actual.stderr, expected.stderr);
+        let counted = Command::new(&exe)
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(counted.status.code(), expected.status.code());
+        check_effect_counts(&counted.stderr);
+    }
+    fs::write(
+        &src,
+        include_str!("../../shiki-interpreter/tests/native_cancel/handler_cancel.shiki"),
+    )
+    .unwrap();
+    success(build(&[], "core", true));
+    event("core", "core");
+    let cancelled = Command::new(&exe)
+        .env("SHIKI_NATIVE_TIMEOUT_MS", "20")
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(cancelled.status.code(), Some(1));
+    assert_eq!(
+        cancelled.stdout,
+        b"argument\nhandler\nabandon\nbody\nouter\n"
+    );
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("SHK-R009"));
+    check_effect_counts(&cancelled.stderr);
+    fs::write(
+        &src,
+        "effect Missing() -> Int\nfn main() effects { Missing } { let n = Missing() }",
+    )
+    .unwrap();
+    let rejected = build(&[], "core", false);
+    assert!(!rejected.status.success());
+    let expected = Command::new(RUST)
+        .current_dir(&dir)
+        .args(["run", "plain.shiki", "--target", "interpreter"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), expected.status.code());
+    assert_eq!(rejected.stdout, expected.stdout);
+    assert_eq!(rejected.stderr, expected.stderr);
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("SHK-E001"),
+        "{rejected:?}"
+    );
+
     fs::write(&src, "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println(xs.len() + ys.len())\n}").unwrap();
     let copied = success(build(&explain, "auto", true));
     event("auto", "core");
@@ -312,11 +476,9 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         success(build(&[], "core", true));
         event("core", "core");
     });
-    // Nested option fields distinguish missing, null, and present values.
-    // Worker arguments may have effects before the task starts (ADR 0170).
-    for (source, unsupported_site) in [
-        (
-            r#"struct Patch { f: Option[Option[Int]] }
+    // Nested option fields distinguish missing, null, and present values directly in Stage 2 Core (#584).
+    for source in [
+        r#"struct Patch { f: Option[Option[Int]] }
 fn main() effects { Console } {
   for text in ["{}", "{\"f\":null}", "{\"f\":3}"] {
     let p: Patch = Json.decode(text).unwrap()
@@ -324,24 +486,44 @@ fn main() effects { Console } {
     println(Json.encode(p).unwrap())
   }
 }"#,
-            "Json.decode",
-        ),
-        (
-            r#"struct Patch { f: Option[Option[Int]] }
+        r#"struct Patch { f: Option[Option[Int]] }
 fn main() effects { Console } {
   println(Json.encode(Patch { f: None }).unwrap())
 }"#,
-            "Json.encode",
-        ),
-        (
+    ] {
+        fs::write(&src, source).unwrap();
+        let expected = success(
+            Command::new(RUST)
+                .current_dir(&dir)
+                .args([
+                    "run",
+                    "plain.shiki",
+                    "--frontend",
+                    "stage0",
+                    "--target",
+                    "interpreter",
+                ])
+                .output()
+                .unwrap(),
+        );
+        success(build(&[], "core", true));
+        event("core", "core");
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            expected.stdout
+        );
+    }
+
+    // Worker arguments may have effects before the task starts (ADR 0170).
+    {
+        let (source, unsupported_site) = (
             r#"fn tag(x: Int) -> Int effects { Console } { println(x); x }
 async fn work(x: Int) -> Int effects { Async } { x + 1 }
 async fn main() effects { Async, Console } {
   println(await Task.all([1, 2], 2, fn(x: Int) { work(tag(x)) }))
 }"#,
             "tag(x)",
-        ),
-    ] {
+        );
         fs::write(&src, source).unwrap();
         let expected = success(
             Command::new(RUST)
@@ -438,12 +620,28 @@ async fn main() effects { Async, Console } {
         "{nested:?}"
     );
 
-    // A supported clock read before a task combinator must not produce
-    // a partial Core build or run the prefix before fallback.
-    let input = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
+    // A clock read and a task combinator lower to a Core coroutine
+    // (ADR 0351).
+    let joined = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   let start = await Clock.monotonic_nanos()?
   println(await Task.join(work(1), work(2)))
+  Ok(())
+}"#;
+    fs::write(&src, joined).unwrap();
+    success(build(&[], "core", true));
+    event("core", "core");
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"[2, 3]\n"
+    );
+
+    // A supported clock read before an unsupported combinator must not
+    // produce a partial Core build or run the prefix before fallback.
+    let input = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let start = await Clock.monotonic_nanos()?
+  println(await Task.timeout(50, Task.join(work(1), work(2))))
   Ok(())
 }"#;
     fs::write(&src, input).unwrap();
@@ -453,7 +651,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         event("auto", "unsupported")["feature"]
             .as_str()
             .unwrap()
-            .contains("Task.join")
+            .contains("nested task combinator")
     );
     assert_eq!(fs::read(&object).unwrap(), bytes);
     // Buffers need no effect of their own. A batch worker still cannot use
@@ -477,18 +675,21 @@ async fn main() effects { Async, Console } {
     assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
     let row = event("core", "unsupported");
     assert!(
-        row["feature"].as_str().unwrap().contains("Task.join"),
+        row["feature"]
+            .as_str()
+            .unwrap()
+            .contains("nested task combinator"),
         "{row}"
     );
-    assert_eq!(row["span"]["startByte"], input.find("await Task").unwrap());
+    assert_eq!(row["span"]["startByte"], input.find("Task.join").unwrap());
     let fallback = success(build(&["--explain"], "auto", true));
     let text = String::from_utf8(fallback.stderr).unwrap();
-    assert!(text.contains("plain.shiki:4:11: note[SHK-B004]"), "{text}");
-    assert!(text.contains("Task.join") && text.contains("bundled runner"));
+    assert!(text.contains("plain.shiki:4:34: note[SHK-B004]"), "{text}");
+    assert!(text.contains("nested task combinator") && text.contains("bundled runner"));
     assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
-        b"[2, 3]\n"
+        b"Ok([2, 3])\n"
     );
 
     // The full checker must get the last word even when a runner is forbidden.
@@ -675,7 +876,7 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
         assert_eq!(output.status.success(), !refused, "{output:?}");
         let row = event(pipeline, actual);
         assert_eq!(row["reason"], "core_unsupported");
-        assert_eq!(row["feature"], "handler or intrinsic");
+        assert_eq!(row["feature"], "native intrinsic");
         assert_eq!(
             row["span"],
             json!({"file":"plain.shiki", "startByte":start, "endByte":start+SECOND_DERIVATIVE.len()})
@@ -1168,7 +1369,7 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
     assert_eq!(
         String::from_utf8(failed.stderr).unwrap().trim_end(),
         format!(
-            "SHK-B001 0:{start}:{} handler or intrinsic",
+            "SHK-B001 0:{start}:{} native intrinsic",
             start + SECOND_DERIVATIVE.len()
         )
     );

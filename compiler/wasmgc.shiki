@@ -17,12 +17,13 @@ import dump
 import verify
 import hir
 import lower
+import mono
 import check
 import infer
 import ast
 import resolve
 import core_js
-import async_sm
+import async_legacy
 import sourcemap
 import shapes
 import types as source_types
@@ -397,7 +398,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   if let Some(x) = value(start, ty) {
     return Ok((start, x))
   }
-  if start.indices.len() >= 4096 {
+  if start.indices.len() >= mono.MAX_INSTANCES {
     return Err(unsupported(span, "WasmGC type expansion"))
   }
   let (reserved, i) = append(start, subtype(record([])))
@@ -3306,12 +3307,12 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
       return module_bytes(core_opt.optimize(program, disabled)?, true, files, []).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
-  let p = match async_sm.async_main(checked) {
+  let p = match async_legacy.async_main(checked) {
     Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main") {
       Ok(program) => program,
-      Err(_) => async_sm.specialize(checked, main)?,
+      Err(_) => async_legacy.specialize(checked, main)?,
     },
-    Some(main) => async_sm.specialize(checked, main)?,
+    Some(main) => async_legacy.specialize(checked, main)?,
     None => {
       let pkg = portable(checked, false)?
       lower.reachable(hir.Package { trace_files, ..pkg }, "main")?

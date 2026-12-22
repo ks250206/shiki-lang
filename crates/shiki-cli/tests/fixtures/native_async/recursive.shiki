@@ -1,0 +1,27 @@
+// Recursive and nested coroutines keep one frame per active call.
+async fn fib(n: Int) -> Int effects { Async, Clock } {
+  if n < 2 {
+    await Task.sleep(1)
+    return n
+  }
+  let a = await fib(n - 1)
+  let b = await fib(n - 2)
+  a + b
+}
+
+async fn outer(n: Int) -> Int effects { Async, Clock, Console } {
+  let r = await inner(n)
+  println("outer " + r.to_string())
+  r + 1
+}
+
+async fn inner(n: Int) -> Int effects { Async, Clock, Console } {
+  await Task.sleep(n)
+  println("inner " + n.to_string())
+  n * 3
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await fib(10))
+  println(await Task.join([outer(2), outer(1)]))
+}

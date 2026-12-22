@@ -1,0 +1,20 @@
+// The select winner cancels a loser whose cleanup traps: the cleanup runs
+// exactly once and the trap ends the program (ADR 0351).
+async fn fast() -> Int effects { Async, Clock, Console } {
+  await Task.sleep(1)
+  1
+}
+
+async fn bad_loser() -> Int effects { Async, Clock, Console } {
+  defer {
+    println("loser defer")
+    assert false
+  }
+  await Task.sleep(1000)
+  2
+}
+
+async fn main() effects { Async, Clock, Console } {
+  defer { println("main done") }
+  println(await Task.select(fast(), bad_loser()))
+}

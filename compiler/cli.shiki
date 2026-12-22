@@ -13,7 +13,7 @@ import ast
 import incremental
 import infer
 import check
-import async_sm
+import async_legacy
 import core_json
 import core_bin
 import dump
@@ -220,7 +220,9 @@ fn stage2_syntax(source: String) -> Bool {
 // ADR 0326. The host owns the nominal subscription prelude and the
 // move analysis for affine channel payloads. Match identifier tokens so a
 // comment or string in the compiler itself cannot request a handoff.
-fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
+// Native Core lowers `generator fn` itself (ADR 0351).
+fn host_requirement(pkg: Package, native: Bool) -> Option[resolve.Problem] {
+  let generators = pkg.host_syntax && !native
   let mut used: Map[String, resolve.Loc] = Map.new()
   let mut declared: Set[String] = Set.new()
   let names = ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"]
@@ -228,14 +230,14 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
     if name == "std.sync" {
       return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
-    if !pkg.host_syntax && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
+    if !generators && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
     let input = lexer.lex(source)
     let mut previous = ""
     for token in input.tokens {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
       let at = resolve.Loc { file, start: token.start, end: token.end }
-      if pkg.host_syntax && word == "generator" && (previous == "@" || previous == "" || previous == "pub") {
+      if generators && word == "generator" && (previous == "@" || previous == "" || previous == "pub") {
         return Some(resolve.problem("SHK-B001", at, "generator"))
       }
       if token.kind == lexer.Kind.Ident && names.contains(word) {
@@ -260,7 +262,7 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
       }
     }
   }
-  if pkg.host_syntax {
+  if generators {
     return Some(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "generator"))
   }
   None
@@ -269,7 +271,7 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
 async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
-  if host_requirement(pkg).is_none() {
+  if host_requirement(pkg, false).is_none() {
     return false
   }
   if (await translate_host(pkg.sources)).is_err() {
@@ -354,13 +356,16 @@ fn position(text: String, offset: Int) -> (Int, Int) {
 }
 
 fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
-  if !json {
+  if !json && d.code != "SHK-E001" {
     return problem(d)
   }
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
   let base = parent(entry)
   let path = if d.at.file == 0 { entry } else if name.starts_with("/") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
   let (line, col) = position(source, d.at.start)
+  if !json {
+    return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
+  }
   let (end, last) = position(source, d.at.end)
   "{\"code\":" + sourcemap.quote(d.code) + ",\"column\":" + col.to_string() + ",\"endColumn\":" + last.to_string() + ",\"endLine\":" + end.to_string() + ",\"line\":" + line.to_string() + ",\"message\":" + sourcemap.quote(d.message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + d.at.end.to_string() + ",\"file\":" + sourcemap.quote(path) + ",\"startByte\":" + d.at.start.to_string() + "},\"suggestedFixes\":[]}"
 }
@@ -764,7 +769,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
-    if let Some(d) = host_requirement(pkg) {
+    if let Some(d) = host_requirement(pkg, true) {
       let _ = await translate_host(pkg.sources)?
       return await rejected(d, pkg, pipeline, out, emit, json)
     }
@@ -772,7 +777,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !native && !device && !bootstrap && (await extended_host(pkg)) {
     return Ok(())
   }
-  let trace_files = if trace { pkg.trace_files } else { [] }
+  let mut trace_files = if trace { pkg.trace_files } else { [] }
   let disabled = if wasi || ["wasm-gc", "js", "gpu"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
   let key = if !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
@@ -791,8 +796,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if !device { translated = await prepare_host(pkg.sources, normalized)? }
         bound = normalized
         if backend == "jit" && action == "run" {
-          if let Some(main) = async_sm.async_main(checked) {
-            if let Ok(program) = async_sm.specialize(checked, main) {
+          if let Some(main) = async_legacy.async_main(checked) {
+            if let Ok(program) = async_legacy.specialize(checked, main) {
               return await service("\0jit", [core_bin.request(program, pkg.files, false), json.to_string()])
             }
           }
@@ -840,19 +845,52 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   let mut pkg = pkg
   let mut checked = checked
-  if native && checked.is_some() && bound.iter().any(fn(x: (String, String)) { x.1.contains("Json.") }) {
-    let mut sources = native_formats.specialize(checked.unwrap(), bound)
-    if sources != bound {
-      let mut files = pkg.files
-      if !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
+  if native && checked.is_some() && native_formats.needs_specialize(bound) {
+    let mut cur_sources = bound
+    let mut cur_checked = checked.unwrap()
+    let mut cur_files = pkg.files
+    let mut cur_trace_files = pkg.trace_files
+    let mut changed = false
+    for _ in 0..<4 {
+      let next_sources = native_formats.specialize(cur_checked, cur_sources)
+      let need_serde = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.serde" && (x.1.contains("import std.serde") || x.1.contains("Json.parse_value")) })
+      let need_csv = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.csv" && (x.1.contains("import std.csv") || x.1.contains("Csv.columns") || x.1.contains("Csv.records") || x.1.contains("Csv.record_at")) })
+      let mut sources = next_sources
+      let mut files = cur_files
+      if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
         let lib = ("std.serde", await Fs.read_text("\0provider:std.serde")?)
         sources = sources.push(lib)
         files = files.push(lib)
       }
+      if need_csv && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.csv" }) {
+        let lib = ("std.csv", await Fs.read_text("\0provider:std.csv")?)
+        sources = sources.push(lib)
+        files = files.push(lib)
+      }
+      if (need_serde || need_csv) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.octets" }) {
+        let lib = ("std.octets", await Fs.read_text("\0provider:std.octets")?)
+        sources = sources.push(lib)
+        files = files.push(lib)
+      }
+      if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.wire" }) {
+        let lib = ("std.wire", await Fs.read_text("\0provider:std.wire")?)
+        sources = sources.push(lib)
+        files = files.push(lib)
+      }
+      if sources == cur_sources { break }
+      changed = true
+      // Keep original paths for user files. Injected providers use their
+      // module keys as paths, including for --explain with --no-dbg.
+      for i in cur_files.len()..<files.len() { cur_trace_files = cur_trace_files.push(files[i]) }
       for i in 0..<sources.len() { files[i] = (files[i].0, sources[i].1) }
-      let c = check.check_package(sources).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })?
-      checked = Some(c)
-      pkg = Package { sources, files, parsed: Map.new(), ..pkg }
+      cur_checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })?
+      cur_sources = sources
+      cur_files = files
+    }
+    if changed {
+      checked = Some(cur_checked)
+      pkg = Package { sources: cur_sources, files: cur_files, trace_files: cur_trace_files, parsed: Map.new(), ..pkg }
+      if trace { trace_files = pkg.trace_files }
     }
   }
   // Inspect type arguments too, e.g. a direct fft().is_ok() only
@@ -1075,7 +1113,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         let mut result = [pipeline, json.to_string(), explain.to_string(), out, emit, ""]
         if explain {
           for (i, (name, source)) in pkg.sources.iter().enumerate() {
-            result = result.push(name).push(pkg.trace_files[i].0).push(source)
+            let path = pkg.trace_files.get(i).unwrap_or((name, source)).0
+            result = result.push(name).push(path).push(source)
           }
         }
         return await service("\0native", result)

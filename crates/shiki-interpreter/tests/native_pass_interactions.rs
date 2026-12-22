@@ -192,3 +192,74 @@ fn main() {
     }
     assert_eq!(scalar.counts.alloc_count + 1, boxed.counts.alloc_count);
 }
+
+/// Handlers (#586) keep whole values. The handler closure pins the captured
+/// array and its evidence points into the installing frame, while pure
+/// helpers called on either side of the operation still take caller pins.
+#[test]
+fn handlers_keep_captures_whole_around_pinned_calls() {
+    let [scalar, boxed] = compile(
+        &format!(
+            r#"{TOTAL}
+effect Ask(x: Int) -> Int
+fn main() {{
+    let xs = [1, 2, 3, 4]
+    let w = (xs, 3)
+    let data = w.0
+    let scale = w.1
+    let kept = (xs, 2)
+    let n = Ask.handle(fn() effects {{ Ask }} {{
+        let before = total(data, scale)
+        before + Ask(1) + total(data, 1) + data[0]
+    }}, fn(x: Int) {{ total(kept.0, kept.1) + x }})
+    assert n == 62
+    assert total(xs, 1) + kept.0[3] == 14
+}}
+"#
+        ),
+        None,
+    );
+    use CallReason::*;
+    for case in [&scalar, &boxed] {
+        assert!(versioned(&case.clif, 0));
+        let pinned = case.reasons.iter().filter(|r| **r == PinnedRead).count();
+        assert!(pinned >= 2, "{:?}", case.reasons);
+        assert_eq!((case.counts.cow_count, case.counts.copy_bytes), (0, 0));
+    }
+    // Only the locally projected tuple disappears, never the captured one.
+    assert_eq!(scalar.counts.alloc_count + 1, boxed.counts.alloc_count);
+}
+
+/// A trap in the handler unwinds through the perform, whose cleanup still
+/// reads the array that an earlier pinned call borrowed.
+#[test]
+fn a_handler_trap_releases_pins_read_by_cleanup() {
+    let cases = compile(
+        &format!(
+            r#"{TOTAL}
+effect Ask(x: Int) -> Int
+fn body(xs: Array[Int]) -> Int effects {{ Ask }} {{
+    defer {{ assert xs[0] == 7 && total(xs, 1) == 10 }}
+    let n = total(xs, 2)
+    n + Ask(n) + xs[1]
+}}
+fn main() {{
+    let xs = [7, 2, 1]
+    let n = Ask.handle(fn() effects {{ Ask }} {{ body(xs) }}, fn(x: Int) {{
+        let w = (xs, Int.MAX)
+        total(w.0, w.1) + x
+    }})
+}}
+"#
+        ),
+        Some("SHK-R001"),
+    );
+    for case in &cases {
+        assert!(versioned(&case.clif, 0));
+        assert!(
+            case.reasons.contains(&CallReason::UnwindPinnedRead),
+            "{:?}",
+            case.reasons
+        );
+    }
+}

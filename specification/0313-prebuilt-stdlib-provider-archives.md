@@ -69,6 +69,7 @@ Wasm オブジェクトのアーカイブは WASI Preview 1 の libc と最終�
 | exact | `parse/format(bigfloat,x,bits,mode)`、`add/sub/mul/div(bigfloat,x,y,bits,mode)`、`cmp(bigfloat,x,y)`。精度 2〜4096 ビット、入力 16384 バイト以内、十進指数 ±8192 以内。丸め後の二進指数は −8192〜8191。結果は正確な十進表記。 |
 | exact | `new(interval,lo,hi)`、`add/sub/mul/div(interval,lo1,hi1,lo2,hi2)` は有限の binary64 端点を取り、外向きに丸めた JSON 配列 `[lo,hi]` を返す。逆順の端点、0 を含む除数区間、有限値で囲めない結果はエラー。 |
 | formats | `parse(format,text)` は json・toml・yaml を共通の JSON 値に変換する。キーを再帰的にソートした空白なしの UTF-8 JSON を用いる。`serialize(format,json)` は逆方向。対象形式で表現できる値を使う。入力・出力は各 4 MiB まで。YAML は単一文書、深さ 48、262144 ノードまで。アンカー・別名・マージキー・非有限数を拒否。TOML は非有限数と日時型を拒否し、日時は引用符付き文字列で渡す。コメントや元のレイアウトは保持しない。 |
+| formats | Stage 2 の静的型付きコーデック（#584）向けに `decode_toml(text)`、`encode_toml(json)`、`decode_yaml(text[,hint])`、`encode_yaml(json)` を提供する。返り値の先頭バイトは `0`（成功・UTF-8 ペイロード）または `1`（診断文字列）で、入力・出力上限（4 MiB）とエラー文言をインタプリタと一致させる。`decode_yaml` の省略可能な `hint` はコンパイル時に生成したスキーマ JSON で、`String` フィールドの引用符なしスカラーをそのまま文字列として保持する。ABI v1 の呼び出し規約とデッドストリップ条件は変わらない。 |
 | binary | `encode(label,text)` と `decode(label,bytes)` は encoding_rs のラベルを使用。UTF-8、Shift_JIS、EUC-JP、ISO-2022-JP、UTF-16LE/BE、Windows-1252 など。BOM の付加・除去や不正データの置換は行わない。 |
 | binary | `std.bytes` 用に `latin1-strict`（C1 制御文字を保持）、`base64`（パディングあり）、`base64url`（パディングなし）、`f32be`、`f32le`、`f64be`、`f64le` にも対応。`encode` は文字列をバイト列に、`decode` はバイト列を文字列に変換する。浮動小数点数は十進文字列と IEEE 754 バイト列を相互変換する。 |
 | science | 引数は 1 つのパケット。数値は little-endian の i64 または F64 のビット列、真偽値は 1 バイト、文字列・バイト列・配列は u64 の長さに続けて並べる。型は操作ごとに固定。結果の先頭は 0（Ok）または 1（Err と理由の文字列）。不正なパケットと未知の操作はエラー。 |
