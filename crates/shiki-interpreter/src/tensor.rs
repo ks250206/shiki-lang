@@ -46,6 +46,17 @@ pub(super) fn compute(
     b: &[f64],
     width: usize,
 ) -> Result<Vec<f64>, &'static str> {
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+    if crate::gpu::active() {
+        check(op, a, b, width)?;
+        return crate::gpu::compute(dtype, op, a, b, width)
+            .map_err(|_| "GPU tensor operation failed");
+    }
+    let _ = dtype;
+    host(op, a, b, width)
+}
+
+fn check(op: Kernel, a: &[f64], b: &[f64], width: usize) -> Result<(), &'static str> {
     if width == 0
         || a.is_empty()
         || !a.len().is_multiple_of(width)
@@ -54,12 +65,17 @@ pub(super) fn compute(
     {
         return Err("invalid tensor kernel dimensions");
     }
-    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
-    if crate::gpu::active() {
-        return crate::gpu::compute(dtype, op, a, b, width)
-            .map_err(|_| "GPU tensor operation failed");
-    }
-    let _ = dtype;
+    Ok(())
+}
+
+/// `compute` in F64 on the host, whether or not a GPU is active.
+pub(super) fn host(
+    op: Kernel,
+    a: &[f64],
+    b: &[f64],
+    width: usize,
+) -> Result<Vec<f64>, &'static str> {
+    check(op, a, b, width)?;
     if op.binary() && op != SoftmaxGrad && a.len() == b.len() {
         return Ok(crate::science::cpu(
             match op {

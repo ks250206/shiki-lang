@@ -475,3 +475,82 @@ fn fused_product_rounds_before_addition_on_device() {
     })
     .unwrap()
 }
+
+/// 1 + 2^-24 lies midway between two F32 values, so a device that receives
+/// the scalar as F32 sees 1. ADR 0145 keeps an operation with a scalar, and
+/// so its derivatives, in F64 on the host.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
+fn scalar_operands_stay_f64_while_a_gpu_is_active() {
+    use shiki_interpreter::gpu::{telemetry, with_device};
+    let source = r#"
+fn x() -> Tensor[F32, 1] { Tensor[F32, 1]([1.0]) }
+fn s() -> F64 { 1.000000059604644775390625 }
+fn minus() -> Array[F64] { (x() - s()).data() }
+fn plus() -> Array[F64] { (s() + Tensor[F32, 1]([-1.0])).data() }
+fn over() -> Array[F64] { (x() / s()).data() }
+fn times() -> Array[F64] { (s() * Tensor[F32, 1]([1.5])).data() }
+
+fn loss(x: Tensor[F32, 1]) -> F64 {
+  let y = x - 1.000000059604644775390625
+  (y * y).sum()
+}
+fn primal() -> F64 { loss(x()) }
+fn gradient() -> Result[(F64, Tensor[F32, 1]), String] { x().value_and_grad(loss) }
+fn hessian() -> Result[Tensor[F32, 1], String] { x().hvp(loss, x()) }
+
+fn of_scalar(t: F64) -> F64 {
+  let y = Tensor[F32, 1]([1.0]) - t
+  (y * y).sum()
+}
+fn scalar_gradient() -> Result[(F64, F64), String] { s().value_and_grad(of_scalar) }
+fn scalar_hessian() -> Result[F64, String] { s().second_derivative(of_scalar) }
+
+fn quotient(x: Tensor[F32, 1]) -> F64 { (x / 1.000000059604644775390625).sum() }
+fn squares(x: Tensor[F32, 1]) -> F64 {
+  let y = x / 1.000000059604644775390625
+  (y * y).sum()
+}
+fn slope() -> Result[Tensor[F32, 1], String] { x().grad(quotient) }
+fn slope_tangent() -> Result[Tensor[F32, 1], String] { x().hvp(squares, x()) }
+"#;
+    let code = executable(source, "");
+    let call = |name: &str| code.call_shown(code.function(name).unwrap(), &[]).unwrap();
+    let cases = [
+        ("minus", "[-0.00000005960464477539063]"),
+        ("plus", "[0.00000005960464477539063]"),
+        ("over", "[0.9999999403953552]"),
+        ("times", "[1.5000001192092896]"),
+        // loss = 2^-48, gradient = -2^-23 and Hessian = 2.
+        ("primal", "0.000000000000003552713678800501"),
+        (
+            "gradient",
+            "Ok((0.000000000000003552713678800501, Tensor[F32, 1] [-1.1920929e-7]))",
+        ),
+        ("hessian", "Ok(Tensor[F32, 1] [2.0])"),
+        (
+            "scalar_gradient",
+            "Ok((0.000000000000003552713678800501, 0.00000011920928955078125))",
+        ),
+        ("scalar_hessian", "Ok(2)"),
+        // 1/s is not 1 in F32 either, so a rounded scalar would show here.
+        ("slope", "Ok(Tensor[F32, 1] [0.99999994])"),
+        ("slope_tangent", "Ok(Tensor[F32, 1] [1.9999998])"),
+    ];
+    let show = || cases.map(|(name, _)| (name, call(name)));
+    let expected = cases.map(|(name, value)| (name, value.to_owned()));
+    assert_eq!(show(), expected, "host");
+    with_device(|_| {
+        assert_eq!(show(), expected, "device");
+        // The tensor-tensor product and the sum still run on the device.
+        let before = telemetry().kernel_dispatches;
+        for name in ["minus", "plus", "over", "times"] {
+            call(name);
+        }
+        assert_eq!(telemetry().kernel_dispatches, before);
+        call("primal");
+        assert_eq!(telemetry().kernel_dispatches, before + 2);
+    })
+    .unwrap()
+}

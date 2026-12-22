@@ -327,7 +327,12 @@ pub fn compile(
                 command.arg("--prelude");
                 wasi_entry.unwrap_or(&sources[0].1)
             };
-            let hex = emit_snapshot(command, input_text).map_err(|e| {
+            let emitted = if numeric_package || target == "wasip2" {
+                emit_package(command, input_text, sources)
+            } else {
+                emit_snapshot(command, input_text)
+            };
+            let hex = emitted.map_err(|e| {
                 if explain
                     && e.code == "SHK-B001"
                     && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
@@ -522,14 +527,67 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let result = child.wait_with_output().map_err(io)?;
     if !result.status.success() {
-        return Err(Diagnostic::new(
-            "SHK-B001",
-            Span::default(),
-            String::from_utf8_lossy(&result.stderr).trim().to_owned(),
-        ));
+        let text = String::from_utf8_lossy(&result.stderr);
+        let (span, message) = emit_failure(text.trim());
+        return Err(Diagnostic::new("SHK-B001", span, message));
     }
     sent.map_err(io)?;
     String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))
+}
+
+/// The position and message of compiler/main.shiki's `CODE FILE:START:END
+/// MESSAGE` line. Any other text is a failure of the emitter itself.
+fn emit_failure(text: &str) -> (Span, &str) {
+    let mut parts = text.splitn(3, ' ');
+    let at = parts.next().filter(|code| code.starts_with("SHK-"));
+    let mut at = at.and(parts.next()).into_iter().flat_map(|s| s.split(':'));
+    let mut offset = || at.next().and_then(|n| n.parse().ok());
+    match (offset(), offset(), offset(), parts.next()) {
+        (Some(file), Some(start), Some(end), Some(message)) => (Span { file, start, end }, message),
+        _ => (Span::default(), text),
+    }
+}
+
+/// `emit_snapshot` for the packages of `wasi_snapshot`. The emitter counts
+/// files in the snapshot's order, the caller in the order of `sources`.
+fn emit_package(
+    command: Command,
+    snapshot: &str,
+    sources: &[(String, String)],
+) -> Fallible<String> {
+    emit_snapshot(command, snapshot).map_err(|mut d| {
+        d.span = match source_file(snapshot, sources, d.span.file) {
+            Some(file) => Span { file, ..d.span },
+            None => Span::default(),
+        };
+        d
+    })
+}
+
+/// The index in `sources` of the snapshot's file `file`. A bundled facade
+/// has no source to show.
+fn source_file(snapshot: &str, sources: &[(String, String)], file: usize) -> Option<usize> {
+    let path = snapshot
+        .split('\0')
+        .nth(file.checked_mul(4)?.checked_add(2)?)?;
+    sources.iter().position(|(p, _)| p == path)
+}
+
+#[test]
+fn emitter_failures_keep_their_position() {
+    let at = |file, start, end| Span { file, start, end };
+    assert_eq!(
+        emit_failure("SHK-B001 2:10:14 no tensor"),
+        (at(2, 10, 14), "no tensor")
+    );
+    for text in [
+        "",
+        "stack overflow in emitter",
+        "SHK-B001 2:10 no end",
+        "a 1:2:3 b",
+    ] {
+        assert_eq!(emit_failure(text), (Span::default(), text));
+    }
 }
 
 /// Const-generic shape witnesses require the Shiki monomorphizer. Pass a
@@ -538,8 +596,10 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
     command.args(["--package", "--gc"]);
-    let hex = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
-    shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
+    let snapshot = numeric_snapshot(sources, keys)?;
+    let hex = emit_package(command, &snapshot, sources)?;
+    let bytes = shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)?;
+    wasmgc::renumber_sites(&bytes, |file| source_file(&snapshot, sources, file))
 }
 
 /// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.
@@ -551,7 +611,7 @@ pub fn numeric_core(
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
     command.args(["--package", "--core"]);
-    let request = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    let request = emit_package(command, &numeric_snapshot(sources, keys)?, sources)?;
     shiki_compiler::compiler_host::user_core(&request).map_err(io)
 }
 
@@ -659,7 +719,7 @@ pub fn wasi_benchmark(
         .args(["--bench", name])
         .arg(warmup.to_string())
         .arg(fixed.to_string());
-    let hex = emit_snapshot(command, &snapshot)?;
+    let hex = emit_package(command, &snapshot, sources)?;
     let dir = tempfile::tempdir().map_err(io)?;
     let guest = dir.path().join("bench.wasm");
     let flags = [

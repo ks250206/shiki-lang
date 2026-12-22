@@ -415,3 +415,258 @@ fn static_tensor_shape_errors_match_interpreter() {
         );
     }
 }
+
+/// The interpreter's output, from the default Core route. The legacy
+/// evaluator has its own scalar operations.
+fn core_interpreter(source: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    write_source(dir.path(), "main.shiki", source);
+    let trace_path = dir.path().join("pipeline.jsonl");
+    let out = shiki()
+        .current_dir(dir.path())
+        .env("SHIKI_PIPELINE_TRACE", &trace_path)
+        .args(["run", "main.shiki", "--target", "interpreter", "--no-cache"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let trace: Value =
+        serde_json::from_str(fs::read_to_string(&trace_path).unwrap().trim()).unwrap();
+    assert_eq!(trace["actualRoute"], "core", "{trace}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// ADR 0145: a scalar beside a tensor stays F64 and only the result rounds.
+/// Recording the operation for a gradient must not change its value: rounding
+/// the scalar to F16 first would make `1.0 - 1.00048828125` zero.
+#[test]
+fn differentiation_keeps_the_value_of_tensor_scalar_operations() {
+    let out = core_interpreter(
+        "fn f(x: Tensor[F16, 1]) -> F64 { (x - 1.00048828125).sum() }
+fn g(x: Tensor[F16, 1]) -> F64 { (x - x.sum() * 1.00048828125).sum() }
+fn main() effects { Console } {
+  let t = Tensor[F16, 1]([1.0])
+  println(f(t))
+  println(t.value_and_grad(f))
+  println(g(t))
+  println(t.value_and_grad(g))
+}",
+    );
+    assert_eq!(
+        out,
+        "-0.00048828125\nOk((-0.00048828125, Tensor[F16, 1] [1.0]))\n\
+         -0.00048828125\nOk((-0.00048828125, Tensor[F16, 1] [-0.0004883]))\n"
+    );
+}
+
+/// The lanes of a repeated scalar add up in ascending order, for gradients
+/// and Hessian-vector products alike. In descending order the first sum
+/// cancels to 0 and the second one passes through infinity. `lanes` repeats
+/// a node inside the tensor instead, beside a literal.
+#[test]
+fn repeated_scalars_accumulate_in_lane_order() {
+    let out = core_interpreter(
+        "fn cancel(x: Tensor[F64, 1]) -> F64 {
+  let c = Tensor[F64, 3]([36028797018963968.0, -36028797018963968.0, 1.0])
+  (c * (x.sum() * x.sum())).sum()
+}
+fn swapped(x: Tensor[F64, 1]) -> F64 {
+  let c = Tensor[F64, 3]([36028797018963968.0, -36028797018963968.0, 1.0])
+  ((x.sum() * x.sum()) * c).sum()
+}
+fn overflow(x: Tensor[F64, 1]) -> F64 {
+  let c = Tensor[F64, 3]([-1.0e308, 1.0e308, 1.0e308])
+  (c * x.sum()).sum()
+}
+fn overflow_twice(x: Tensor[F64, 1]) -> F64 {
+  let c = Tensor[F64, 3]([-1.0e308, 1.0e308, 1.0e308])
+  (c * (x.sum() * x.sum() * 0.5)).sum()
+}
+fn lanes(x: Tensor[F64, 1]) -> F64 {
+  let s = x.sum() * x.sum()
+  let c = Tensor[F64, 3]([36028797018963968.0, -36028797018963968.0, 1.0])
+  (c * (Tensor[F64, 3]([s, s, s]) * 1.0)).sum()
+}
+fn main() effects { Console } {
+  let x = Tensor[F64, 1]([1.0])
+  println(x.value_and_grad(cancel))
+  println(x.hvp(cancel, x))
+  println(x.value_and_grad(swapped))
+  println(x.hvp(swapped, x))
+  println(x.value_and_grad(overflow))
+  println(x.hvp(overflow, x))
+  println(x.value_and_grad(overflow_twice))
+  println(x.hvp(overflow_twice, x))
+  println(x.value_and_grad(lanes))
+  println(x.hvp(lanes, x))
+}",
+    );
+    let grad = |value: &str, slope: &str| format!("Ok(({value}, Tensor[F64, 1] [{slope}]))");
+    let hvp = |change: &str| format!("Ok(Tensor[F64, 1] [{change}])");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            grad("1", "2.0"),
+            hvp("2.0"),
+            grad("1", "2.0"),
+            hvp("2.0"),
+            grad(&1e308_f64.to_string(), "1e308"),
+            hvp("0.0"),
+            grad(&5e307_f64.to_string(), "1e308"),
+            hvp("1e308"),
+            grad("1", "2.0"),
+            hvp("2.0"),
+        ]
+    );
+}
+
+/// A value and its derivative in one direction.
+#[derive(Clone, Copy)]
+struct Dual(f64, f64);
+
+impl std::ops::Add for Dual {
+    type Output = Self;
+    fn add(self, b: Self) -> Self {
+        Self(self.0 + b.0, self.1 + b.1)
+    }
+}
+
+impl std::ops::Mul for Dual {
+    type Output = Self;
+    fn mul(self, b: Self) -> Self {
+        Self(self.0 * b.0, self.1 * b.0 + self.0 * b.1)
+    }
+}
+
+impl Dual {
+    fn inverse(self) -> Self {
+        Self(1. / self.0, -self.1 / (self.0 * self.0))
+    }
+}
+
+/// The gradient of `sum((x op k)^2)` in closed form, along a direction.
+/// `k` is `scalar`, or `mean(x) * scalar` if `tracked`.
+fn broadcast_gradient(op: char, x: &[Dual], scalar: f64, tracked: bool) -> Vec<Dual> {
+    let real = |v| Dual(v, 0.);
+    let zero = real(0.);
+    let n = real(1. / x.len() as f64);
+    let (k, dk) = if tracked {
+        let mean = x.iter().fold(zero, |a, &b| a + b) * n;
+        (mean * real(scalar), n * real(scalar))
+    } else {
+        (real(scalar), zero)
+    };
+    // The lane, and its partial derivatives in x and k.
+    let lane = |x: Dual| match op {
+        '+' => (x + k, real(1.), real(1.)),
+        '-' => (x + k * real(-1.), real(1.), real(-1.)),
+        '*' => (x * k, k, x),
+        _ => {
+            let r = k.inverse();
+            (x * r, r, x * r * r * real(-1.))
+        }
+    };
+    let shared = x.iter().fold(zero, |sum, &x| {
+        let (y, _, by_k) = lane(x);
+        sum + real(2.) * y * by_k
+    });
+    x.iter()
+        .map(|&x| {
+            let (y, by_x, _) = lane(x);
+            real(2.) * y * by_x + dk * shared
+        })
+        .collect()
+}
+
+#[test]
+fn tensor_scalar_derivatives_match_closed_forms() {
+    const X: [f64; 3] = [1.1, 2.3, 0.7];
+    const V: [f64; 3] = [0.5, -1.0, 2.0];
+    let mut functions = String::new();
+    let mut body = String::new();
+    let mut cases = Vec::new();
+    for (dtype, epsilon) in [
+        ("F16", 2f64.powi(-10)),
+        ("BF16", 2f64.powi(-7)),
+        ("F32", 2f64.powi(-23)),
+        ("F64", 2f64.powi(-52)),
+    ] {
+        for scalar in ["0.1", "1.00048828125", "0.3"] {
+            // A literal, and a scalar that is on the tape itself.
+            for tracked in [false, true] {
+                let k = if tracked {
+                    format!("(x.mean() * {scalar})")
+                } else {
+                    scalar.to_owned()
+                };
+                for (op, form) in [
+                    ('+', "x + K"),
+                    ('-', "x - K"),
+                    ('*', "x * K"),
+                    ('/', "x / K"),
+                    ('+', "K + x"),
+                    ('*', "K * x"),
+                ] {
+                    let i = cases.len();
+                    let y = form.replace('K', &k);
+                    functions += &format!(
+                        "fn f{i}(x: Tensor[{dtype}, 3]) -> F64 {{
+  let y = {y}
+  (y * y).sum()
+}}\n"
+                    );
+                    let t = |v: [f64; 3]| format!("Tensor[{dtype}, 3]({v:?})");
+                    body += &format!(
+                        "  println({x}.data())
+  println(f{i}({x}))
+  println({x}.value_and_grad(f{i}))
+  println({x}.hvp(f{i}, {v}))\n",
+                        x = t(X),
+                        v = t(V)
+                    );
+                    cases.push((dtype, epsilon, op, scalar, tracked, y));
+                }
+            }
+        }
+    }
+    let out = core_interpreter(&format!(
+        "{functions}fn main() effects {{ Console }} {{\n{body}}}\n"
+    ));
+    // The numbers in the last brackets of a line.
+    let numbers = |line: &str| -> Vec<f64> {
+        let (_, tail) = line.rsplit_once('[').unwrap();
+        tail.trim_end_matches([']', ')'])
+            .split(", ")
+            .map(|x| x.parse().unwrap())
+            .collect()
+    };
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 4 * cases.len());
+    for (case, lines) in cases.iter().zip(lines.chunks(4)) {
+        let &(_, epsilon, op, scalar, tracked, _) = case;
+        assert!(
+            lines[2].starts_with(&format!("Ok(({}, ", lines[1])),
+            "{case:?}: {lines:?}"
+        );
+        assert!(lines[3].starts_with("Ok(Tensor["), "{case:?}: {lines:?}");
+        let x: Vec<_> = numbers(lines[0])
+            .into_iter()
+            .zip(V)
+            .map(|(x, v)| Dual(x, v))
+            .collect();
+        let wanted = broadcast_gradient(op, &x, scalar.parse().unwrap(), tracked);
+        let gradient: Vec<_> = wanted.iter().map(|d| d.0).collect();
+        let change: Vec<_> = wanted.iter().map(|d| d.1).collect();
+        for (line, wanted) in [(lines[2], gradient), (lines[3], change)] {
+            // Each lane rounds to the dtype before it is squared.
+            let scale = wanted.iter().fold(1., |a: f64, b| a.max(b.abs()));
+            let found = numbers(line);
+            assert_eq!(found.len(), 3);
+            for (a, b) in found.iter().zip(&wanted) {
+                assert!(
+                    (a - b).abs() <= 4. * epsilon * scale,
+                    "{case:?}: {line}, expected {wanted:?}"
+                );
+            }
+        }
+    }
+}

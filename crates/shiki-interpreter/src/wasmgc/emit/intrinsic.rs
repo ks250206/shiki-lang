@@ -1428,26 +1428,21 @@ impl Body<'_> {
                     End,
                 ],
             ),
+            // As in basics.rs: a NaN yields the other operand and a tie, such
+            // as two signed zeros, the receiver. Raw f64.min/max do neither.
             N::F64Min | N::F64Max => (
                 vec![F64, F64],
                 vec![
+                    LocalGet(1),
+                    LocalGet(0),
                     LocalGet(0),
                     LocalGet(0),
                     F64Ne,
-                    If(BlockType::Result(F64)),
                     LocalGet(1),
-                    Else,
-                    LocalGet(1),
-                    LocalGet(1),
-                    F64Ne,
-                    If(BlockType::Result(F64)),
                     LocalGet(0),
-                    Else,
-                    LocalGet(0),
-                    LocalGet(1),
-                    if i == N::F64Min { F64Min } else { F64Max },
-                    End,
-                    End,
+                    if i == N::F64Min { F64Lt } else { F64Gt },
+                    I32Or,
+                    Select,
                 ],
             ),
             _ => (

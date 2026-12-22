@@ -83,6 +83,12 @@ try {
 
 For Node.js 24.2+ with a WebGPU provider, use `shiki run examples/tensor_grad.shiki --target js --webgpu` or substitute `wasm-gc`. A missing `navigator.gpu`, a null adapter, or an `F64` Tensor without `shader-f64` produces `SHK-B002`. There is no implicit precision change or automatic retry. To run on CPU, use `shiki run examples/tensor_grad.shiki --target interpreter` or rebuild without `--webgpu` where the CPU backend supports the program. Playground runs on CPU. This mode takes a program entry point and does not support `--bindings typescript`, `--policy`, or guest arguments.
 
+## CPU tensors on Wasm
+
+`--target wasm-gc`, `wasm` and `wasip2` generate CPU tensors directly for `F16`, `BF16`, `F32` and `F64`. Constructors, arithmetic with tensors and scalars, `map`, activations, reductions, `softmax`, matrix products, `solve` and `least_squares` match the interpreter bit for bit, with two exceptions: scalar functions such as `x.exp()` that a `map` callback calls, and the bits of a NaN. Arithmetic that produces a NaN gives a NaN on every target, but the Wasm engine chooses its sign and payload. Operations that only move elements, and rounding to `F16` or `BF16`, keep the bits of an existing NaN. Each operation computes in `F64` and rounds once when it stores an element. Reductions such as `sum()` return `F64` and do not round between steps, even for `F32` tensors.
+
+Factorizations (`inverse`, `determinant`, `lu`, `cholesky`, `eigh`, `svd`), CSV and automatic differentiation are not supported yet. They report `SHK-B001` at the call. Without `--pipeline core`, `--target wasm` bundles the interpreter for programs that use them. [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) has the full support table.
+
 ## Typed Wasm libraries
 
 The entry module's pure, synchronous, non-generic `pub fn` declarations define the WIT world `library`. The embedded Stage 2 compiler generates the same import-free Core Wasm and Canonical ABI wrappers for both binary targets. The host validates the component before writing the output. The browser loader and the component host copy strings and lists before post-return. Execution requires Wasm GC, function references and exceptions.

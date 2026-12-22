@@ -3,6 +3,7 @@ use super::{
     ABI_VERSION, Command, Diagnostic, Digest, Fallible, Path, Sha256, Span, err, fs, json,
     output_error, output_parent,
 };
+use shiki_compiler::compiler_host::sites::{Site, nearest, position};
 use std::io::Write;
 
 pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fallible<()> {
@@ -102,6 +103,76 @@ pub fn portable_host() -> String {
     out
 }
 
+/// Count the files of the trap sites as the caller does.
+pub fn renumber_sites(bytes: &[u8], file: impl Fn(usize) -> Option<usize>) -> Fallible<Vec<u8>> {
+    let mut module = wasm_encoder::Module::new();
+    for part in wasmparser::Parser::new(0).parse_all(bytes) {
+        let part = part.map_err(|e| err(e.to_string()))?;
+        let Some((id, range)) = part.as_section() else {
+            continue;
+        };
+        if let wasmparser::Payload::CustomSection(custom) = &part
+            && custom.name() == "shiki.sites"
+        {
+            let mut sites: Vec<Site> =
+                serde_json::from_slice(custom.data()).map_err(|e| err(e.to_string()))?;
+            for site in &mut sites {
+                site.1 = site.1.and_then(&file);
+                if site.1.is_none() {
+                    (site.2, site.3) = (0, 0);
+                }
+            }
+            module.section(&wasm_encoder::CustomSection {
+                name: "shiki.sites".into(),
+                data: serde_json::to_vec(&sites)
+                    .map_err(|e| err(e.to_string()))?
+                    .into(),
+            });
+        } else {
+            module.section(&wasm_encoder::RawSection {
+                id,
+                data: &bytes[range],
+            });
+        }
+    }
+    Ok(module.finish())
+}
+
+#[test]
+fn trap_sites_follow_the_callers_files() {
+    let code = [3, 1, 2, 3];
+    let mut module = wasm_encoder::Module::new();
+    module.section(&wasm_encoder::RawSection { id: 1, data: &[0] });
+    module.section(&wasm_encoder::CustomSection {
+        name: "shiki.sites".into(),
+        data: br#"[["main",0,1,2,"",""],["f",4,3,9,"SHK-R008","no"],["std.g",2,5,6,"",""]]"#.into(),
+    });
+    module.section(&wasm_encoder::CustomSection {
+        name: "other".into(),
+        data: (&code).into(),
+    });
+    let out = renumber_sites(&module.finish(), |file| match file {
+        0 => Some(0),
+        4 => Some(1),
+        _ => None,
+    })
+    .unwrap();
+    let mut found = Vec::new();
+    for part in wasmparser::Parser::new(0).parse_all(&out) {
+        if let wasmparser::Payload::CustomSection(c) = part.unwrap() {
+            found.push((c.name().to_owned(), c.data().to_vec()));
+        }
+    }
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[1], ("other".to_owned(), code.to_vec()));
+    let sites: Vec<Site> = serde_json::from_slice(&found[0].1).unwrap();
+    let span = |file, start, end| Some(Span { file, start, end });
+    assert_eq!(position(&sites[0]), span(0, 1, 2));
+    assert_eq!(position(&sites[1]), span(1, 3, 9));
+    assert_eq!(sites[1].4, "SHK-R008");
+    assert_eq!(position(&sites[2]), None);
+}
+
 pub fn run(bytes: &[u8]) -> Fallible<()> {
     let io = |e: std::io::Error| err(format!("wasm-gc host: {e}"));
     let dir = tempfile::tempdir().map_err(io)?;
@@ -126,31 +197,60 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
     if !report.try_exists().map_err(io)? {
         return Ok(());
     }
-    type Site = (String, usize, usize, usize, String, String);
     let sites: Vec<Site> =
         serde_json::from_slice(&fs::read(report).map_err(io)?).map_err(|e| err(e.to_string()))?;
+    Err(trap(&sites)?)
+}
+
+/// The failure that a trap report describes, innermost site first.
+fn trap(sites: &[Site]) -> Fallible<Diagnostic> {
     let invalid = || err("invalid WasmGC trap report");
     let first = sites.first().ok_or_else(invalid)?;
     let code = [
         "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
-        "SHK-R011", "SHK-R012",
+        "SHK-R008", "SHK-R011", "SHK-R012",
     ]
     .into_iter()
     .find(|c| *c == first.4)
     .ok_or_else(invalid)?;
-    let span = |s: &Site| Span {
-        file: s.1,
-        start: s.2,
-        end: s.3,
-    };
-    let mut d = Diagnostic::new(code, span(first), &first.5);
+    let span = nearest(sites, |_| true).unwrap_or(crate::NO_POSITION);
+    let mut d = Diagnostic::new(code, span, &first.5);
     if code != "SHK-R011" {
-        for site in &sites {
-            let loc = span(site);
-            if !loc.is_synthetic() {
+        for site in sites {
+            if let Some(loc) = position(site)
+                && !loc.is_synthetic()
+            {
                 d.push_frame(&site.0, loc)
             }
         }
     }
-    Err(d)
+    Ok(d)
+}
+
+#[test]
+fn a_trap_without_any_position_has_no_offsets() {
+    let site = |name: &str, file: Option<usize>, code: &str| -> Site {
+        let at = file.map_or(0, |_| 3);
+        (name.into(), file, at, at + 4, code.into(), "no".into())
+    };
+    let source = "fn main() { f() }\n";
+    let json = |sites: &[Site]| crate::located_json("main.shiki", source, &trap(sites).unwrap());
+    // Every site is library code: the file, but no offset, line or column.
+    let library = [site("std.g", None, "SHK-R008"), site("std.f", None, "")];
+    let d = trap(&library).unwrap();
+    assert!(d.span.is_synthetic() && d.backtrace.is_none());
+    assert_eq!(
+        json(&library),
+        json!({
+            "schemaVersion": 1, "code": "SHK-R008", "severity": "error", "message": "no",
+            "span": {"file": "main.shiki", "startByte": 0, "endByte": 0},
+            "suggestedFixes": []
+        })
+    );
+    // With a caller that has a position, the failure belongs to it.
+    let called = [&library[..], &[site("main", Some(0), "")]].concat();
+    let value = json(&called);
+    assert_eq!(value["code"], "SHK-R008");
+    assert_eq!(value["span"]["startByte"], 3);
+    assert_eq!(value["column"], 4);
 }
