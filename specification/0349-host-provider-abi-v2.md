@@ -217,11 +217,17 @@ diagnostics, remaining files and resource counts with the interpreter.
 
 ## Phase 13.4 network and database operations
 
-[#590](https://github.com/ks250206/shiki-lang/issues/590) Tier 1, 2026-12-22.
-`Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql` and `Db` run in
-`crates/shiki-host-providers`, so `std.net`, `std.http`, `std.web`, `std.sql`
-and `std.db` compile with `--target native --pipeline core`. The archive is the
-one that already holds the task executor. The
+[#590](https://github.com/ks250206/shiki-lang/issues/590), Tier 1 on 2026-12-22
+and Tier 2 on 2026-12-23. All network, database and device operations run in
+`crates/shiki-host-providers`, so these modules compile with
+`--target native --pipeline core`:
+
+| Tier | Operations | Standard modules |
+| --- | --- | --- |
+| 1 | `Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql`, `Db` | `std.net`, `std.http`, `std.web`, `std.sql`, `std.db`, and over `Tcp`: `std.mqtt`, `std.modbus`, `std.opcua`, `std.scpi` |
+| 2 | `Http2`, `Http3`, `EventStore`, `Smtp`, `Serial`, `Rpc`, `WebRtc`, `Ai` | `std.email`, `std.eventstore`, `std.ai`, and `std.modbus` and `std.scpi` over `Serial` |
+
+The archive is the one that already holds the task executor. The
 [C99 header](../crates/shiki-host-providers/include/shiki_host_net.h) adds
 `shiki_host_v2_*` names only. ABI versions, existing symbols and
 `sizeof(Header)` (80 bytes) stay as they are, and `shiki-rt` stays C99 without
@@ -288,6 +294,14 @@ reach no other resource.
 | `websocket` | `WebSocket` | `net`, tokio-tungstenite, futures-util | `network`, `listen`, with `_tls` also `tls` and `tls_listen` | `WebSocket`, `WebSocketMessages`: the last reference closes the connection |
 | `sql` | `Sql` | rusqlite with bundled SQLite | `sqlite`, `database` | none, one connection for each call |
 | `db` | `Db` | `sql`, `tls`, sha2, base64, hex, jiff, zeroize, getrandom | `databases` | `DbTransaction`: the last reference rolls back |
+| `http2` | `Http2` | `https` | those of `https` | as `http` |
+| `http3` | `Http3` | `http`, `tls`, quinn, h3, h3-quinn | `http3`, `network`, `tls`, `body_limit`, `receive_limit` | none, one connection for each call |
+| `eventstore` | `EventStore` | `sql` | `event_store` | none, one connection for each call |
+| `smtp` | `Smtp` | `tls`, base64, zeroize | `smtp`, `network` | none |
+| `serial` | `Serial` | serial2 | `serial_ports`, `timeout_ms`, `receive_limit` | `SerialPort`: the last reference closes the device |
+| `rpc` | `Rpc` | `http` | `network`, `body_limit`, `receive_limit` | none |
+| `webrtc` | `WebRtc` | `net`, str0m (aws-lc) | `webrtc` | none, both peers live for one call |
+| `ai` | `Ai` | `http`, `tls`, base64, zeroize | `ai`, `ai_embed`, `ai_rerank`, `ai_stream`, `ai_tools`, each with `network`; `tls` for generation over TLS | `AiStream`: the last reference closes the connection |
 
 The archive needs `-ldl -lpthread -lm` on Linux, libSystem on macOS and the
 libraries of ADR 0313 on Windows. SQLite, aws-lc and the trust roots are part of
@@ -316,6 +330,14 @@ An invalid policy ends the program with status 2 before `main`. Without
 * `Sql.transaction` and `Db` accept registered statement names only. SQLite
   runs with an authorizer, a progress handler that observes the deadline and
   the cancel flag, and the result limits of the interpreter.
+* `Http3` needs its address in `http3` and `network` and its name in `tls`.
+  `Smtp` needs the server in `smtp` and its address in `network`, with
+  credentials named by environment variables that never appear in an error.
+  `EventStore` opens only the file of `event_store`, `Serial` only the paths of
+  `serial_ports`, `WebRtc` only a listed pair of loopback addresses.
+* Each kind of `Ai` call has its own grant with an address and a model.
+  Embeddings, rankings, streams and tools are loopback services. A tool runs
+  only if `ai_tools` lists it.
 * `timeout_ms` bounds each I/O operation and is 10 seconds by default. A
   failed or late read closes its stream. A server holds at most 32 connections
   and bounds the header, the body and the queue as the interpreter does.
@@ -343,6 +365,44 @@ Hello World has the size that it had before #590. The two HTTP programs keep 16
 symbols of aws-lc: the CPU detection and the cleanup that its object runs as
 constructor and destructor. `selfhost_net.rs` checks the symbols and an upper
 bound of each size.
+
+macOS arm64 after Tier 2, Apple clang and `-dead_strip`, one operation for each
+protocol (2026-12-23):
+
+| Program | Size | Stripped | `gzip -9` | Protocol entry points | Libraries |
+| --- | ---: | ---: | ---: | --- | --- |
+| Hello World | 303,224 | 300,008 | 120,077 | none | none |
+| `par_map` over integers | 321,016 | 317,080 | 129,869 | none | none |
+| `Tcp` | 2,237,864 | 1,857,512 | 835,051 | `tcp_*` | tokio |
+| HTTP only | 3,098,200 | 2,476,296 | 1,073,380 | `http_*` | hyper |
+| HTTP and SQLite (TechEmpower) | 5,288,776 | 4,523,720 | 2,089,808 | `http_*`, `sql_*` | hyper, SQLite |
+| `Http2.connect` | 6,266,104 | 4,983,096 | 2,275,250 | `http2_*` | hyper, rustls, aws-lc |
+| `Http3.request` | 6,231,832 | 5,043,336 | 2,336,758 | `http3_*` | quinn, h3, rustls, aws-lc |
+| `EventStore.append` | 3,726,232 | 3,378,912 | 1,648,492 | `event_*` | SQLite |
+| `Smtp.send` | 4,838,184 | 4,015,864 | 1,906,594 | `smtp_*` | rustls, aws-lc |
+| `Serial.open` | 1,741,384 | 1,513,560 | 692,001 | `serial_*` | serial2 |
+| `Rpc.call_int` | 3,082,152 | 2,443,608 | 1,061,008 | `rpc_*` | hyper |
+| `WebRtc.loopback` | 6,924,824 | 5,673,048 | 2,599,506 | `webrtc_*` | str0m, aws-lc |
+| `Ai.generate` | 5,696,568 | 4,603,752 | 2,137,936 | `ai_*` | hyper, rustls, aws-lc |
+| `Ai.embed` | 3,122,248 | 2,461,080 | 1,071,755 | `ai_*` | hyper |
+
+Each program holds the entry points of its own protocol and those of the
+executor. Against Tier 1, built with the same tools:
+
+| Program | Tier 1 | Tier 2 | Difference | New entry points |
+| --- | ---: | ---: | ---: | --- |
+| Hello World | 303,224 | 303,224 | 0 | none |
+| `par_map` over integers | 321,016 | 321,016 | 0 | none |
+| `Tcp` | 2,222,216 | 2,237,864 | +15,648 | none |
+| HTTP only | 3,064,584 | 3,098,200 | +33,616 | none |
+| HTTP and SQLite | 5,250,680 | 5,288,776 | +38,096 | none |
+
+The last three link no code of Tier 2 but grow by up to 1.1 %. rustc cuts the
+larger provider crate into other codegen units, so the same functions of hyper
+and tokio are inlined and split in other places, and macOS rounds each segment
+to 16 KiB. One codegen unit for the crate makes HTTP only 1 MB larger, 64 or 256
+also make it larger, so the default stays. `host_net.c` compiles the lists and
+tuples of Tier 2 only for a program that uses them.
 
 ### Copies
 
@@ -404,13 +464,22 @@ generator.
 ### Tests
 
 * [selfhost_net.rs](../crates/shiki-cli/tests/selfhost_net.rs) compares each
-  program with the interpreter under one policy, with one and four workers and
-  under ASan and UBSan, and requires every counter to return to zero. It covers
-  every operation, directly or through `std.web`, 21 denials without a grant,
-  faulty peers, cleanups of cancelled waits, a loopback PostgreSQL server, the
-  four TechEmpower
-  endpoints with a silent client, a disconnect and a database error, and the
-  symbols and sizes above.
+  program with the interpreter under one policy, with one and four workers and,
+  on Linux, under ASan and UBSan, and requires every counter to return to zero.
+  It covers every operation, directly or through `std.web`, 21 denials without a
+  grant, faulty peers, cleanups of cancelled waits, a loopback PostgreSQL
+  server, the four TechEmpower endpoints with a silent client, a disconnect and
+  a database error, and the symbols and sizes above.
+* [protocols.rs](../crates/shiki-cli/tests/selfhost/protocols.rs) does the same
+  for Tier 2: HTTP/3, SMTP and model servers, SCPI, Modbus, MQTT and OPC UA
+  peers and a WebRTC pair on this computer, a SQLite file, and on Linux a
+  pseudo-terminal. It compares every request body and mail with those of the
+  interpreter. 27 calls are denied without a grant and again when each grant
+  names something else, and no peer sees a connection.
+* On macOS both files were also run once by hand under ASan and UBSan, without
+  leak detection, which Apple clang does not have. No report was made.
+* [protocols.rs](../crates/shiki-host-providers/tests/protocols.rs) of the
+  provider calls the C ABI of Tier 2 directly.
 * [host.rs](../crates/shiki-host-providers/tests/host.rs) calls the C ABI
   directly: grants, a dropped wait, stale handles, missing outputs, impossible
   pointers and lengths, and targets that are refused before a connection.
@@ -425,17 +494,38 @@ generator.
   registration to its I/O thread through epoll, which TSan does not see. This
   run is not part of CI.
 
-### Tier 1 and Tier 2
+### Typed calls
 
-Tier 1 is complete with the operations above. #590 stays open for **Tier 2**:
-`Http2`, `Http3`, `EventStore`, `Smtp`, `Serial`, `Rpc`, `WebRtc` and `Ai`.
-They report SHK-B001 with `--pipeline core`. These forms are also not
-available:
+`Ai.generate`, `Ai.chat`, `Ai.tool`, `Rpc.call` and `Rpc.call_json` depend on
+the type the program expects. The provider does not know Shiki types. The
+compiler replaces such a call with a function that holds the JSON schema, encodes
+the arguments with the static codec of their type
+([native_formats.shiki](../compiler/native_formats.shiki)), awaits an operation on JSON text
+(`Ai.generate_json`, `Rpc.value_json` and so on) and decodes the answer. A type
+parameter of the caller as the result type is SHK-T011, as in the interpreter.
 
-* `Http.handle`, `Http.handle_with`, `Db.handle` and other replacements for
-  tests, and `Http.serve_once`.
-* `Sql` and `Db` occupy their worker until they return. A cancel or a deadline
-  still interrupts SQLite. PostgreSQL ends with its own deadline.
+Three standard modules use built-ins that native programs do not have.
+`compiler_host.rs` replaces those lines when it compiles the module: the queue
+of `std.binary`, the byte helpers of `std.email`, and the inference arithmetic
+of `std.ai`, which is Shiki source in
+[ai.shiki](../crates/shiki-cli/src/providers/ai.shiki) and gives the bits of
+the interpreter. A replacement whose text is no longer found stops the build.
+
+### What remains
+
+Tier 1 and Tier 2 are complete. These forms have no native counterpart. The
+compiler reports SHK-B001 at the call, unless another code is named:
+
+| Form | Reason | Instead |
+| --- | --- | --- |
+| `Http.handle`, `Http.handle_request`, `Db.handle` and the handlers of `Fs`, `Clock`, `Random` and `Console` | They replace a host operation inside one process, for tests. Native programs call the entry point directly and have no handler stack | Run these tests with the interpreter |
+| `Http.serve_once` | It serves one request on a thread of its own and is kept for old examples | `web.serve_async` or `Http.accept` |
+| `WebFormat.*` called directly | They are the host half of a module | `std.webformat` |
+| `Quantity.to` | Core has no unit conversion. This is not a host operation | `.value()` |
+
+* `Sql`, `Db`, `EventStore` and `Serial` occupy their worker until they return.
+  A cancel or a deadline still interrupts them. PostgreSQL ends with its own
+  deadline.
 * `Io` on a `TcpStream` keeps its thread while it waits. `Tcp` operations
   suspend.
 * A row type must be a concrete struct with fields that a database value can
@@ -443,8 +533,18 @@ available:
 * The native PostgreSQL test talks to a loopback server without a password that
   speaks the wire protocol. SCRAM and TLS towards PostgreSQL run the same source
   and are tested with the interpreter only. No real PostgreSQL server was used.
-* The archive and the network and database programs were built and run on Linux
-  x86-64 only. macOS and Windows use the same sources and are not measured.
+* The serial exchange is tested on Linux only, with a pseudo-terminal: one of
+  macOS refuses a baud rate. macOS covers the grant and a missing device. No real
+  device was used.
+* `Http3` and `WebRtc` are optional features of the CLI's interpreter. The
+  archive always contains them.
+* Tier 2 was built and run on macOS arm64 only, and Tier 1 on Linux x86-64 and
+  macOS arm64. Windows uses the same sources and was not run.
+
+HTTP/3 did not work on macOS before Tier 2, in the interpreter either. quinn
+names the destination of each datagram, and macOS and the BSDs refuse that on a
+connected UDP socket (`EISCONN`). There the socket is left unconnected and
+datagrams from any other sender are dropped before quinn reads them.
 
 ## Migration and linking
 

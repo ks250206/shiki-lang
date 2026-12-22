@@ -287,11 +287,18 @@ Without a policy `Http.listen` returns `Err("permission denied: Http.listen")` a
 | `body_limit`, `receive_limit`, `timeout_ms` | Maximum size of a sent and a received body, and the time for one operation |
 | `sqlite`, `database` | In-memory queries and the registered operations of `Sql` |
 | `databases` | Connections and statements of `Db` |
+| `http3` | QUIC addresses for `Http3`, together with `network` and `tls` |
+| `smtp` | Mail servers for `std.email`, their security and the environment variables of the credentials. The address must also be in `network` |
+| `event_store` | The one file of `std.eventstore` |
+| `serial_ports` | Device paths for `Serial`, `std.modbus` and `std.scpi` |
+| `webrtc` | Pairs of loopback addresses for `WebRtc` |
+| `ai`, `ai_embed`, `ai_rerank`, `ai_stream`, `ai_tools` | Address and model of each kind of `Ai` call, and the tools it may run |
 
 - The linker keeps only what a program uses. An HTTP server contains neither SQLite nor TLS. [ADR 0349](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) lists the sizes.
-- A task that waits with `await` releases its thread. `Sql` and `Db` queries, and `Io` on a `TcpStream`, keep it until they finish.
+- A task that waits with `await` releases its thread. `Sql`, `Db`, `EventStore` and `Serial`, and `Io` on a `TcpStream`, keep it until they finish.
 - `Task.timeout` ends cancelled I/O at once and frees its buffers. A socket closes with its last reference, and an unfinished `Db` transaction rolls back.
-- `Http2`, `Http3`, `EventStore`, `Smtp`, `Serial`, `Rpc`, `WebRtc` and `Ai`, `Http.serve_once`, and the replacements for tests such as `Http.handle` and `Db.handle` report `SHK-B001` with `--pipeline core`.
+- `std.email`, `std.eventstore`, `std.mqtt`, `std.modbus`, `std.opcua`, `std.scpi` and `std.ai` work in the same way, as do `Http2`, `Http3`, `Rpc` and `WebRtc`.
+- `Http.serve_once`, and the replacements for tests such as `Http.handle` and `Db.handle`, report `SHK-B001` with `--pipeline core`. Use `web.serve_async` for a server, and run tests that replace operations with the interpreter.
 
 ## Native and WASI tool requirements
 

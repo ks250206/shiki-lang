@@ -13,7 +13,7 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | Target | CLI Flag | Artifact / Runtime | Supported OS / Host | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **Interpreter (CLI)** | `shiki run` (default) | Direct evaluating VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Full language & every host effect (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) |
-| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). Use `--pipeline core` to exclude the bundled runner. On Linux a standalone server can use `std.net`, `std.web`, `std.sql` and `std.db`. |
+| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). Use `--pipeline core` to exclude the bundled runner. On Linux and macOS a standalone program can also use the network, database, instrument and AI modules. |
 | **Cranelift JIT** | `--target jit` for `shiki run` / `shiki test` | In-process machine code | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Core IR including aggregates, views, closures, Console and plain tests. Unsupported inputs report `SHK-B001` ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)) |
 | **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Programs bundled with `shiki.wasm` also run in Node WASI. Direct commands can use granted directories and environment names. |
 | **WASI 0.2 component** | `--target wasip2` | Single `.wasm` Component | Wasmtime 51+ | AOT only. Commands and HTTP handlers can use `wasi:http` and `wasi:sockets` subject to policy. |
@@ -188,10 +188,10 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`Env.get`) | ⚠️ (`Env.get`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
 | `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
-| `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
+| `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
 

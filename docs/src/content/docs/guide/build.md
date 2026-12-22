@@ -288,11 +288,18 @@ shiki build server.shiki --target native --pipeline core -o server
 | `body_limit`、`receive_limit`、`timeout_ms` | 送信する本文と受信する本文の上限、1 回の操作の待ち時間 |
 | `sqlite`、`database` | `Sql` のメモリ内の問い合わせ、登録した操作 |
 | `databases` | `Db` の接続先と文 |
+| `http3` | `Http3` で接続する QUIC のアドレス。`network` と `tls` にも同じ相手が必要 |
+| `smtp` | `std.email` が使うメールサーバー、通信の保護方法、資格情報を入れた環境変数の名前。アドレスは `network` にも必要 |
+| `event_store` | `std.eventstore` が使う 1 つのファイル |
+| `serial_ports` | `Serial`・`std.modbus`・`std.scpi` が開くデバイスのパス |
+| `webrtc` | `WebRtc` で結ぶループバックアドレスの組 |
+| `ai`、`ai_embed`、`ai_rerank`、`ai_stream`、`ai_tools` | `Ai` の操作ごとの接続先とモデル、実行してよいツール |
 
 - 使う機能だけがリンクされます。HTTP だけのサーバーに SQLite や TLS は入りません。機能ごとの大きさは [ADR 0349](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) にあります。
-- `await` で待つタスクはスレッドを手放します。`Sql`・`Db` の問い合わせと `TcpStream` に対する `Io` は、終わるまでスレッドを使います。
+- `await` で待つタスクはスレッドを手放します。`Sql`・`Db`・`EventStore`・`Serial` の操作と `TcpStream` に対する `Io` は、終わるまでスレッドを使います。
 - `Task.timeout` で取り消した通信はその場で終わり、送受信用の領域も解放されます。ソケットは最後の参照がなくなると閉じ、未完了の `Db` のトランザクションは取り消されます。
-- `Http2`・`Http3`・`EventStore`・`Smtp`・`Serial`・`Rpc`・`WebRtc`・`Ai`、`Http.serve_once`、`Http.handle`・`Db.handle` などテスト用の置き換えは、`--pipeline core` では `SHK-B001` になります。
+- `std.email`・`std.eventstore`・`std.mqtt`・`std.modbus`・`std.opcua`・`std.scpi`・`std.ai` と、`Http2`・`Http3`・`Rpc`・`WebRtc` も同じ方法で使えます。
+- `Http.serve_once` と、`Http.handle`・`Db.handle` などテスト用の置き換えは、`--pipeline core` では `SHK-B001` になります。サーバーには `web.serve_async` を使い、操作を置き換えるテストはインタプリタで実行します。
 
 ## Native と WASI の実行環境
 
