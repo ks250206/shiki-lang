@@ -24,7 +24,11 @@ pub fn large_wasi_body(program: &shiki_syntax::Program) -> bool {
 // not mention the type: `xs.iter().counts()` makes a Map.
 fn updates_maps(text: &str, program: &shiki_syntax::Program) -> bool {
     use shiki_syntax::{ExprKind, Place, Statement};
-    if text.contains("update_or") {
+    // The other names are helpers of the host. Only Stage 2 rewrites use them.
+    if ["update_or", "__key", "__value", "__entry", "__seed"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
         return true;
     }
     let indexed = |e: &shiki_syntax::Expr| {
@@ -633,6 +637,10 @@ mod tests {
                 true,
             ),
             ("let mut a = [1]; a = a.push(2)", false),
+            ("let m: Map[Int, Int] = Map.new(); m.__seed(1, 2)", true),
+            ("let m: Map[Int, Int] = Map.new(); m.__key(1)", true),
+            ("let m: Map[Int, Int] = Map.new(); m.__value(1)", true),
+            ("let m: Map[Int, Int] = Map.new(); m.__entry(1)", true),
         ] {
             std::fs::write(&path, format!("fn main() {{ {body}; () }}")).unwrap();
             let request = route(&format!("run {}", path.display()));

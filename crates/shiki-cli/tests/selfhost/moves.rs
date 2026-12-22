@@ -631,12 +631,79 @@ fn diagnostics(dir: &Path, stage: &Path) {
     }
 }
 
+/// Only code that Stage 2 generates may call the helpers of a Map update. The
+/// host knows them, so it must reject them in a program itself, whether or not
+/// something else in the source already asks Stage 2.
+fn helpers(dir: &Path, stage: &Path) {
+    let targets: [&[&str]; 4] = [
+        &[],
+        &["--target", "js"],
+        &["--target", "native"],
+        &["--frontend", "stage0"],
+    ];
+    let run = |source: &str, args: &[&str]| {
+        write(dir, source);
+        shiki(dir, stage)
+            .args(["run", "moves.shiki"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let head = "fn main() effects { Console } {\n  let m: Map[Int, Array[Int]] = Map.new()\n";
+    let routed = "  let mut a = [1]\n  a[0] = 2\n";
+    for (name, args) in [
+        ("__seed", "0, [1]"),
+        ("__key", "0"),
+        ("__value", "[1]"),
+        ("__entry", "0"),
+    ] {
+        for extra in ["", routed] {
+            let source = format!("{head}{extra}  println(m.{name}({args}))\n}}\n");
+            for args in targets {
+                let out = run(&source, args);
+                let err = text(&out.stderr);
+                assert!(
+                    !out.status.success() && out.stdout.is_empty(),
+                    "{args:?}\n{source}{out:?}"
+                );
+                let message = format!("no method '{name}' on Map[Int, Array[Int]]");
+                assert!(
+                    err.contains("SHK-T001") && err.contains(&message),
+                    "{args:?}\n{source}{err}"
+                );
+            }
+        }
+    }
+    let user = "struct Bed { n: Int }
+impl Bed {
+  fn __seed(self: Bed, k: Int) -> Int { self.n + k }
+  fn __key(self: Bed, k: Int) -> Int { k }
+  fn __value(self: Bed, k: Int) -> Int { k * 2 }
+  fn __entry(self: Bed, k: Int) -> Int { k * 3 }
+}
+fn main() effects { Console } {
+  let b = Bed { n: 1 }
+  println((b.__seed(2), b.__key(3), b.__value(4), b.__entry(5)))
+}";
+    for args in targets {
+        check(
+            &run(user, args),
+            "(3, 3, 8, 15)\n",
+            "",
+            &format!("{args:?}"),
+        );
+    }
+}
+
 type Job<'a> = Box<dyn Fn(&Path) + Send + Sync + 'a>;
 
 pub fn compare(dir: &Path, seed: &Path) {
     let stage = std::env::var_os("SHIKI_TEST_STAGE2").map_or_else(|| seed.into(), PathBuf::from);
     let stage = stage.as_path();
-    let mut jobs: Vec<Job> = vec![Box::new(|dir| diagnostics(dir, stage))];
+    let mut jobs: Vec<Job> = vec![
+        Box::new(|dir| diagnostics(dir, stage)),
+        Box::new(|dir| helpers(dir, stage)),
+    ];
     let mut agrees = |source: String, stdout, trap, targets: &'static [&str]| {
         jobs.push(Box::new(move |dir| {
             agree(dir, stage, &source, stdout, trap, targets);
