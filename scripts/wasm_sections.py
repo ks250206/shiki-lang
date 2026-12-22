@@ -16,10 +16,13 @@ COMPONENT_HEADER = b"\0asm\x0d\0\x01\0"
 def leb(data, at, end):
     value = shift = 0
     while True:
-        if at >= end or shift > 28:
-            raise ValueError("invalid Wasm integer")
+        if at >= end:
+            raise ValueError("truncated Wasm integer")
         byte = data[at]
         at += 1
+        # The fifth byte holds the last four bits of a u32 and ends it.
+        if shift == 28 and byte & 0xf0:
+            raise ValueError("Wasm integer exceeds 32 bits")
         value |= (byte & 0x7f) << shift
         if byte < 0x80:
             return value, at

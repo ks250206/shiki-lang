@@ -23,7 +23,7 @@ This suite records what Stage 2 generates for `wasm-gc`, `wasm` (WASI Preview 1)
 
 `http` on `wasip2` is a `wasi:http` proxy component. [#649](https://github.com/ks250206/shiki-lang/issues/649) will let other tasks, deadlines and cancellation progress while it waits. Preview 1 has no network, and the `wasm-gc` JavaScript host has no request handler.
 
-A gap is part of the expectation. If it closes, or changes its reason, the check fails until `budgets.json` records the new state.
+A gap is part of the expectation. `budgets.json` pins the exit code, diagnostic code, artifact and events of `core` and `auto`, and the first rejection with its position. If any of them changes, or the gap closes, the check fails until the file records the new state. The wrong output of `async_tasks` on `wasm-gc` is pinned byte for byte as `knownOutput`: any other output fails, including the right one. The bundled interpreter of `async_tasks` on `wasm` has to run and print the interpreter's output.
 
 ## Running
 
@@ -40,16 +40,19 @@ python3 -B scripts/bench_wasm.py --check
 python3 -B scripts/bench_wasm.py --json wasm.json --markdown wasm.md
 ```
 
-`SHIKI_STAGE2_BIN` with a standalone Stage 2 also works. A development build without Stage 2 is refused. `--case` limits the cases, and `--compare old.json` adds the change from an earlier report. Reports from another CPU, engine version or setting are declared incompatible.
+`SHIKI_STAGE2_BIN` with a standalone Stage 2 also works. A development build without Stage 2 is refused. `--case` limits the cases, and `--compare old.json` adds the change from an earlier report. Reports from another operating system, CPU, engine version or setting are declared incompatible. Another system release, a missing case or a different number of samples is listed with the comparison.
 
 ## The check
 
 `--check` fails if one of these does not hold:
 
-- The build left exactly one route record ([ADR 0262](../../specification/0262-pipeline-route-accounting-and-fallback-detection.md)), and it matches `budgets.json`: route, events and first rejection, for both `core` and `auto`.
-- Stage 2 compiled the program, and `core` and `auto` built the same bytes.
+- `budgets.json` itself is valid: known fields, types and ranges, possible routes, and sections that add up. A damaged file fails before the first build.
+- Each build left exactly one route record. It obeys [ADR 0262](../../specification/0262-pipeline-route-accounting-and-fallback-detection.md) (names, order and origin of the events, reasons and positions, adapter and `world`, permission to fall back) and matches `budgets.json`, for both `core` and `auto`.
+- The build did what its record says. A success exits with 0, prints nothing to standard error and leaves one file. A refusal exits with 1, prints one diagnostic and leaves none. A crash is no refusal.
+- Stage 2 compiled the program, and `core` and `auto` built the same bytes. They may differ only where `auto` falls back after the same rejections.
+- The file is a component for `wasip2` and a core module for the other targets. Wasmtime runs either, so the output cannot tell.
 - The file is not the bundled interpreter. This is read from the file itself, not from the record: the runner exports `SHIKI_BUNDLE`, and direct output stays below `maxDirectBytes` (1 MiB).
-- Standard output equals the interpreter's. For `http`, `wasmtime serve` has to answer two requests as the interpreter's call of `handle` does.
+- Standard output equals the interpreter's. For `http`, `wasmtime serve` has to answer two requests as the interpreter's call of `handle` does, and may print nothing but its address.
 - The total and each section stay within the limit.
 - All cases, targets and budget entries exist, and the source has not changed since the budget was recorded.
 
@@ -63,7 +66,7 @@ Builds use a fixed file name in a private folder, so neither the path nor the ca
 2. Run `python3 -B scripts/bench_wasm.py --update-budgets`.
 3. Review the diff of `budgets.json` and give the reason in the pull request.
 
-The command refuses a wrong output and a CLI without Stage 2. It also refuses a case that Stage 2 no longer generates. To accept that, edit the entry by hand and add an `issue` or a `note`. Change `tolerance` or `maxDirectBytes` only in a pull request of its own.
+The command refuses a wrong output, a build that contradicts its record and a CLI without Stage 2. It also refuses a case that Stage 2 no longer generates. To accept that, edit the entry by hand and add an `issue` or a `note`. Change `tolerance` or `maxDirectBytes` only in a pull request of its own.
 
 ## Measurements
 
@@ -80,7 +83,9 @@ Each sample comes from a new process. Engine starts are repeated for 20 rounds, 
 | `steady` | 20 calls after 10 warmup calls | the same |
 
 - Compare the Wasmtime times with those of an empty module in the same report. For small programs most of the time is the process start.
+- `engineCompile` differs between the engines: a whole process in Wasmtime, one call in Node. Compare it only within one engine.
 - Wasmtime runs `work` in a driver that prints a line per call. The time between two lines is one sample. The driver is a separate artifact, and its route is checked too.
+- If the reader is late, two lines arrive in one read, and nobody can tell when the first was printed. The whole run is then discarded and repeated, up to 20 times. The report counts these runs. After that the measurement fails. A smaller delay cannot be seen: it makes one sample longer and the next one shorter. A driver that waits for a request before each call would avoid this, but reading standard input needs the async code of #638.
 - Node compiles functions lazily, so `firstRun` contains their compilation. V8 may still optimize code after the warmup.
 - For `http`, a cold time ends with the first response, `firstRun` is the first request and `steady` later ones on the same connection. Wasmtime creates an instance for each request.
 - Peak memory is that of the measured process, read with `wait4`. It includes the engine.
@@ -95,4 +100,4 @@ python3 -B scripts/test_bench_wasm.py
 SHIKI_BENCH_WASM_CLI=target/release/shiki python3 -B scripts/test_bench_wasm.py Live
 ```
 
-The first command uses a fake compiler and fake engines. The second repeats the important failures with real ones: a program that grew, a wrong output, a bundled interpreter with a forged route record, a real fallback, a closed gap and an engine that cannot load the module.
+The first command uses a fake compiler and fake engines. The second repeats the important failures with real ones: a program that grew, a wrong output, a bundled interpreter or a Preview 1 module with a forged route record, a real fallback, a refusal that crashes, a fallback without a file, a changed known output, a closed gap and an engine that cannot load the module.
