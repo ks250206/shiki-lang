@@ -13,7 +13,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | ターゲット | CLI 指定 | 出力・実行環境 | 対応 OS / ランタイム | 備考 |
 | :--- | :--- | :--- | :--- | :--- |
 | **インタプリタ (CLI)** | `shiki run`（既定） | 直接評価 VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 全機能・全ホストエフェクト（`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`）に対応 |
-| **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/)。`--pipeline core` で実行系の同梱を禁止。 |
+| **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/)。`--pipeline core` で実行系の同梱を禁止。Linux では `std.net`・`std.web`・`std.sql`・`std.db` を含むサーバーも単体で動く。 |
 | **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 単一の `.wasm` | Wasmtime 51 以降 | 直接出力には GC・関数参照・例外が必要。`shiki.wasm` 同梱版は Node WASI でも動作。直接出力では許可したディレクトリ・環境変数を利用できます。 |
 | **WASI 0.2 コンポーネント** | `--target wasip2` | 単一の `.wasm` コンポーネント | Wasmtime 51 以降 | AOT 専用。コマンドや HTTP ハンドラーで許可された `wasi:http`・`wasi:sockets` を利用できます。 |

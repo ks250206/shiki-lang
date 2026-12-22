@@ -212,7 +212,220 @@ diagnostics, remaining files and resource counts with the interpreter.
   other. The interpreter may report `stream busy` instead.
 * `Cli.stderr` and `Io.stderr` also work with `--format=json`. The interpreter
   rejects them there to keep its diagnostics separate.
-* TcpStream, network and database resources stay in #590.
+* TcpStream, network and database resources are in
+  [Phase 13.4](#phase-134-network-and-database-operations).
+
+## Phase 13.4 network and database operations
+
+[#590](https://github.com/ks250206/shiki-lang/issues/590) Tier 1, 2026-12-22.
+`Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql` and `Db` run in
+`crates/shiki-host-providers`, so `std.net`, `std.http`, `std.web`, `std.sql`
+and `std.db` compile with `--target native --pipeline core`. The archive is the
+one that already holds the task executor. The
+[C99 header](../crates/shiki-host-providers/include/shiki_host_net.h) adds
+`shiki_host_v2_*` names only. ABI versions, existing symbols and
+`sizeof(Header)` (80 bytes) stay as they are, and `shiki-rt` stays C99 without
+a dependency.
+
+### One operation
+
+Each operation has an entry point of its own that starts it:
+
+```c
+uint32_t begin(uint64_t task, const uint32_t *cancel,
+               const ShikiHostV2Arg *args, uint64_t count, ShikiHostV2Op **out);
+```
+
+* Arguments are **synchronous borrows** that end when `begin` returns. An
+  operation that continues later copies what it needs before that. It never
+  holds a view into a Shiki value, so no buffer crosses a suspension.
+* The operation belongs to the calling task. The adapter calls `op_wait`,
+  reads `op_reply` and calls `op_drop` once. `op_wait` registers the task and
+  returns BUSY, and the task suspends as for a channel (ADR 0352). Only the
+  thread that runs the task polls the operation. Outside a coroutine, and in
+  `defer`, the thread waits and the executor starts a replacement.
+* `op_drop` on a pending operation **is** its cancellation. The socket call,
+  its registration and its buffers are gone when it returns. No late
+  completion exists, so the ticket protocol above is not needed here.
+  `Task.timeout`, a lost `select` and a cancelled parent all take this path.
+* A reply stays in provider memory until `op_drop`. The adapter copies it once
+  into Shiki values. A result handle becomes the caller's in `op_reply` only.
+  Dropping an unread reply releases it.
+* Every entry point runs inside `catch_unwind`. A panic becomes a status code
+  and the text of an `Err`, and never unwinds through C.
+
+A program that links these operations ignores `SIGPIPE` from its start, as the
+interpreter does. hyper writes with `writev`, which cannot suppress the signal,
+so a client that left before its reply would otherwise end the server. The
+write fails with `EPIPE` and closes that connection only. Child processes start
+with the default action.
+
+A handle value is an opaque record whose `fields[0].word` holds the
+generational `u64`. `memory.c` recognizes its private descriptor and calls
+`resource_release` with the last reference. Copies of a handle share one state,
+as in the interpreter. Stale, closed and unknown handles report an error and
+reach no other resource.
+
+### Features
+
+| Feature | Operations | Crates | Policy keys | Handles and their owner |
+| --- | --- | --- | --- | --- |
+| `tasks` | Tasks, channels, locks (ADR 0352) | none | `timeout_ms` | Task, group, channel: the executor |
+| `net` | `Tcp`, `Udp`, `Dns`, `Io` on a `TcpStream` | tokio, socket2, ipnet, serde_json, rustls-pki-types | `network`, `dns`, `udp`, `timeout_ms` | `TcpStream`, `TcpChunks`, `UdpSocket`: the last reference closes the socket |
+| `http` | `Http` | `net`, hyper, hyper-util, http-body-util | `network`, `listen`, `http_clients`, `body_limit`, `receive_limit` | `HttpClient`: one connection. `HttpServer`: listener, connections and queue. `HttpExchange`: one reply, 500 if it is dropped unanswered |
+| `tls` | `Tcp.connect_tls` | `net`, tokio-rustls (aws-lc), webpki-roots | `tls`, `tls_listen` | as `net` |
+| `https` | `Https`, HTTP/2 by ALPN | `http`, `tls` | those of `http` and `tls` | as `http` |
+| `websocket` | `WebSocket` | `net`, tokio-tungstenite, futures-util | `network`, `listen`, with `_tls` also `tls` and `tls_listen` | `WebSocket`, `WebSocketMessages`: the last reference closes the connection |
+| `sql` | `Sql` | rusqlite with bundled SQLite | `sqlite`, `database` | none, one connection for each call |
+| `db` | `Db` | `sql`, `tls`, sha2, base64, hex, jiff, zeroize, getrandom | `databases` | `DbTransaction`: the last reference rolls back |
+
+The archive needs `-ldl -lpthread -lm` on Linux, libSystem on macOS and the
+libraries of ADR 0313 on Windows. SQLite, aws-lc and the trust roots are part of
+the archive. No feature needs an OpenSSL or SQLite of the system.
+
+### Policy and limits
+
+The provider compiles the interpreter's own policy, address, TLS, datagram and
+SQLite guard sources (`crates/shiki-interpreter/src/host/`), so grants, checks
+and messages have one definition. `host_policy.c` rejects unknown keys, then
+hands the whole document to the loaders of the policies that the program uses.
+An invalid policy ends the program with status 2 before `main`. Without
+`--policy` every operation of this section is denied.
+
+* A check runs in `begin`, before a socket, a lookup or a database file is
+  opened. A peer is an exact `IP:port` in `network`. Private and loopback
+  addresses have no exception: they too are reached only by an exact grant.
+  `Dns.resolve` returns granted addresses only and a name is never
+  connected to, which closes DNS rebinding. HTTP clients do not follow
+  redirects.
+* `listen`, `tls_listen` and `udp` bind exact addresses. `http_clients` limits
+  the peers of a listener by network. The certificate name in `tls` is checked
+  for every TLS connection.
+* `Sql.transaction` and `Db` accept registered statement names only. SQLite
+  runs with an authorizer, a progress handler that observes the deadline and
+  the cancel flag, and the result limits of the interpreter.
+* `timeout_ms` bounds each I/O operation and is 10 seconds by default. A
+  failed or late read closes its stream. A server holds at most 32 connections
+  and bounds the header, the body and the queue as the interpreter does.
+
+### Linking and size
+
+The CLI selects the archive when a program performs one of the operations. It
+generates a table with one row for each operation **the program uses** and
+compiles `host_net.c` against it. No table names all entry points, so
+`--gc-sections`, `-dead_strip` and `/OPT:REF` drop every other protocol with
+its libraries. HTTP reaches TLS only through the entry points of `https`.
+
+Linux x86-64, gcc 15.2, GNU ld, one executable for each program:
+
+| Program | Size | Stripped | `gzip -9` | `shiki_host_v2_*` | hyper | TLS | SQLite |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hello World | 460,448 | 452,664 | 148,372 | 0 | 0 | 0 | 0 |
+| `par_map` over integers | 490,048 | 481,408 | 159,111 | 0 | 0 | 0 | 0 |
+| HTTP only | 6,791,032 | 2,078,992 | 876,441 | 40 | 401 | 0 | 0 |
+| HTTP and SQLite (TechEmpower) | 9,337,064 | 4,474,376 | 2,063,463 | 43 | 401 | 0 | 302 |
+
+The last four columns count symbols of `nm`. TLS stands for the client and
+server code of rustls, webpki and the `EVP` and `AES` functions of aws-lc.
+Hello World has the size that it had before #590. The two HTTP programs keep 16
+symbols of aws-lc: the CPU detection and the cleanup that its object runs as
+constructor and destructor. `selfhost_net.rs` checks the symbols and an upper
+bound of each size.
+
+### Copies
+
+Per request of the TechEmpower server, from `SHIKI_NATIVE_COUNTS=full` of a
+build with `SHIKI_NATIVE_INSTRUMENT=1` (300 requests less 100, one connection):
+
+| Path | Response body | Bytes copied | Allocations |
+| --- | ---: | ---: | ---: |
+| `/plaintext` | 13 B | 201 B | 39 |
+| `/json` | 27 B | 324 B | 75 |
+| `/db` | 31 B | 350 B | 79 |
+| `/fortunes` | 1,226 B | 6,820 B | 369 |
+
+`copy_bytes` holds the copies of the program and of the adapter: request line
+and headers, database cells and the string work of the handler. The copy that
+`begin` makes of the response, the buffers of hyper and SQLite and the socket
+calls of the kernel are outside this count. Text and byte arrays are lent to
+`begin` without a copy by the adapter; an `Array[Int]` that is not dense is
+packed first.
+
+### Measured server
+
+[techempower.shiki](../crates/shiki-cli/tests/fixtures/native_net/techempower.shiki)
+is one 9.3 MB executable (4.5 MB stripped). The interpreter needs the 76 MB CLI
+and the source. The Go server is 15.7 MB. Requests per second, with p50 and p99
+in milliseconds, medians of three interleaved rounds of 2 seconds after 0.5
+seconds of warm-up, 32 kept connections, a fresh copy of the same SQLite file
+for each server:
+
+| Server | `/plaintext` | `/json` | `/db` | `/fortunes` | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native AOT | 126,124 (0.2 / 0.5) | 85,172 (0.4 / 0.5) | 9,891 (3.1 / 4.3) | 4,693 (6.7 / 8.3) | 9 MiB |
+| Native AOT, 8 lanes | 77,039 (0.4 / 0.8) | 80,774 (0.4 / 0.8) | 22,729 (1.4 / 2.2) | 18,696 (1.7 / 2.5) | 13 MiB |
+| Interpreter | 73,536 (0.4 / 0.7) | 70,915 (0.4 / 0.7) | 8,530 (3.6 / 5.0) | 7,028 (4.5 / 5.4) | 34 MiB |
+| Interpreter, 8 lanes | 63,118 (0.5 / 0.8) | 61,433 (0.5 / 0.8) | 23,290 (1.4 / 1.8) | 17,847 (1.8 / 2.7) | 37 MiB |
+| Go 1.27 `net/http` | 241,508 (0.1 / 1.0) | 227,686 (0.1 / 1.0) | 102,442 (0.2 / 1.7) | 38,362 (0.6 / 3.4) | 33 MiB |
+| CPython 3.14 | 13,884 (1.5 / 8.5) | 12,330 (1.7 / 9.6) | 6,830 (4.4 / 10.7) | 2,520 (12.6 / 18.8) | 37 MiB |
+
+No request failed. The load generator and the servers shared one Ryzen 7 8745H
+(12 threads available) with some other work, at a load average of 5 to 11. The
+rounds differ by up to about 20 %. A server that writes a
+fixed reply reached 322,258 requests per second, the ceiling of this
+generator.
+
+* Against the interpreter, one binary uses a quarter of the memory, and is
+  about 1.7 times as fast for `/plaintext` and 1.2 times for `/json` and `/db`.
+  The gain is small because HTTP and SQLite are the same Rust and C code in
+  both. With 8 lanes `/db` and `/fortunes` are level.
+* `/fortunes` is **slower** than in the interpreter with one lane, about 0.7
+  times. The interpreter has a Rust fast path for `std.html.render`. Native code
+  runs the Shiki source: outside the server, 12 rows take about 70 µs to render,
+  of which escaping is 30 µs and splitting the template 13 µs, and 16 µs to sort.
+* `web.serve_async` handles one request at a time, as the original benchmark
+  does. The rows with 8 lanes use `web.serve_concurrent` with `limit: 8`.
+* `Sql` opens the database for each call. On this host that costs about 110 µs
+  against 10 µs for a query on an open connection (measured from CPython). The
+  Go server prepares its statements once and keeps its connections.
+
+### Tests
+
+* [selfhost_net.rs](../crates/shiki-cli/tests/selfhost_net.rs) compares each
+  program with the interpreter under one policy, with one and four workers and
+  under ASan and UBSan, and requires every counter to return to zero. It covers
+  every operation, directly or through `std.web`, 21 denials without a grant,
+  faulty peers, a loopback PostgreSQL server, the four TechEmpower
+  endpoints with a silent client, a disconnect and a database error, and the
+  symbols and sizes above.
+* [host.rs](../crates/shiki-host-providers/tests/host.rs) calls the C ABI
+  directly: grants, a dropped wait, stale handles and invalid calls.
+* The socket programs and the server with 8 lanes were run by hand under
+  ThreadSanitizer with an instrumented Rust standard library, without TLS and
+  `Db`. One report is suppressed (`RegistrationSet::allocate`): tokio hands a
+  registration to its I/O thread through epoll, which TSan does not see. This
+  run is not part of CI.
+
+### Tier 1 and Tier 2
+
+Tier 1 is complete with the operations above. #590 stays open for **Tier 2**:
+`Http2`, `Http3`, `EventStore`, `Smtp`, `Serial`, `Rpc`, `WebRtc` and `Ai`.
+They report SHK-B001 with `--pipeline core`. These forms are also not
+available:
+
+* `Http.handle`, `Http.handle_with`, `Db.handle` and other replacements for
+  tests, and `Http.serve_once`.
+* `Sql` and `Db` occupy their worker until they return. A cancel or a deadline
+  still interrupts SQLite. PostgreSQL ends with its own deadline.
+* `Io` on a `TcpStream` keeps its thread while it waits. `Tcp` operations
+  suspend.
+* A row type must be a concrete struct with fields that a database value can
+  fill.
+* The native PostgreSQL test talks to a loopback server without a password that
+  speaks the wire protocol. SCRAM and TLS towards PostgreSQL run the same source
+  and are tested with the interpreter only. No real PostgreSQL server was used.
+* The archive and the network and database programs were built and run on Linux
+  x86-64 only. macOS and Windows use the same sources and are not measured.
 
 ## Migration and linking
 
@@ -225,15 +438,10 @@ destruction moved to the table together. EOF closes the OS file early while
 repeated reads still yield None. Explicit close or read failure marks all
 aliases closed.
 
-[#589](https://github.com/ks250206/shiki-lang/issues/589) will bind tickets
-and cleanup to task suspension and destruction.
-[#590](https://github.com/ks250206/shiki-lang/issues/590) will add direct
-network and database operations and package the host archive. Select that
-archive only for emitted v2 calls, independently of v1 domain selection.
-Keep the runtime standalone and stage neither archive for pure computation.
-Link objects before archives and system libraries last. Avoid whole-archive
-loading. The [existing linker](../compiler/link.shiki) continues to stage
-only existing dependencies until real host operations are lowered.
+The [linker](../compiler/link.shiki) stages the archive only for emitted v2
+calls, independently of v1 domain selection. The runtime stays standalone and
+pure computation links neither archive. Link objects before archives and
+system libraries last. Avoid whole-archive loading.
 
 | Native target (64-bit) | Host archive and dead stripping |
 | --- | --- |

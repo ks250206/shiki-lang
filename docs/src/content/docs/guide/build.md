@@ -216,9 +216,83 @@ Ok(())
 ハンドル（`FileReader`・`FileWriter`・`FileLines` など）の複製は 1 つの読み書き位置を共有し、どれか 1 つを閉じるとすべて閉じます。閉じ忘れたハンドルと一時ファイルは、`Err`、トラップ、`Cli.exit` のどれで終わっても解放されます。ハンドル同士は比較できません。
 
 - 環境変数、OS の乱数、子プロセス、`Sys.*`、`Signal.*`、ファイルの読み取り以外の `Fs` は Linux と macOS だけで使えます。Windows のビルドは `SHK-B001` で止まります。
-- `Cli.stdin`、`Cli.read_frame`、`cli.parse`、文字コードを指定する `Fs.lines`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。ネットワークとデータベースも使えません。`--pipeline core` では `SHK-B001` になります。
+- `Cli.stdin`、`Cli.read_frame`、`cli.parse`、文字コードを指定する `Fs.lines`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。`--pipeline core` では `SHK-B001` になります。
 - ネイティブのファイル操作はシンボリックリンクをたどりません。`cpu_count` は cgroup の割り当てではなく、使用できる CPU の数を返します。
 - `std.parquet`・`std.netcdf`・`std.tiff`・`std.zarr`・`std.random` の計算は計算系プロバイダーを使います。`std.columnar` と `std.hdf5` は従来どおり Python スクリプトを子プロセスで呼び出します。
+
+## ネイティブのサーバーとデータベース
+
+`Tcp`・`Udp`・`Dns`・`Http`・`Https`・`WebSocket`・`Sql`・`Db` と、それらを使う `std.net`・`std.http`・`std.web`・`std.sql`・`std.db` は、Linux の単体の実行ファイルでも動きます。macOS と Windows ではまだ動作を確かめていません。SQLite と TLS の実装は実行ファイルに入るため、配布先に別のライブラリは要りません。
+
+```shiki title="server.shiki"
+module main
+
+import std.http
+import std.web
+
+struct Note { id: Int, title: String }
+
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Database } {
+  if req.path != "/notes" {
+    return http.text(404, "not found")
+  }
+  let rows: Array[Note] = await Sql.transaction("notes", [[]])?
+  http.json(200, Json.encode(rows)?)
+}
+
+async fn serve() -> Result[Unit, String] effects { Async, Database, Network } {
+  let server = await Http.listen("127.0.0.1:18082")?
+  await web.serve_async(server, handle, 0)
+}
+
+async fn main() effects { Async, Console, Database, Network } {
+  println(await serve())
+}
+```
+
+```json title="policy.json"
+{
+  "listen": ["127.0.0.1:18082"],
+  "database": {
+    "path": "notes.sqlite3",
+    "transactions": {"notes": ["SELECT id, title FROM note ORDER BY id"]}
+  }
+}
+```
+
+```sh
+python3 - <<'PY'
+import sqlite3
+with sqlite3.connect("notes.sqlite3") as db:
+    db.executescript("""CREATE TABLE note(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+INSERT INTO note(title) VALUES ('first'), ('second');""")
+PY
+shiki build server.shiki --target native --pipeline core -o server
+./server --policy policy.json
+```
+
+別の端末で `curl http://127.0.0.1:18082/notes` を実行すると、2 件のメモが JSON で返ります。
+
+```json
+[{"id":1,"title":"first"},{"id":2,"title":"second"}]
+```
+
+ポリシーがなければ `Http.listen` が `Err("permission denied: Http.listen")` を返し、ポートを開きません。ポリシーのキーと検査の規則はインタプリタと同じです。
+
+| ポリシーのキー | 許可する操作 |
+| --- | --- |
+| `network` | 接続先の `IP:ポート`。`Tcp`、`Http`、`WebSocket` のクライアント |
+| `listen`、`http_clients` | 待ち受けるアドレスと、接続を受け付けるクライアントの範囲 |
+| `tls`、`tls_listen` | TLS で接続する相手の名前と証明書、サーバーの証明書と鍵 |
+| `dns`、`udp` | 調べてよい名前。UDP で使うアドレスと相手 |
+| `body_limit`、`receive_limit`、`timeout_ms` | 送信する本文と受信する本文の上限、1 回の操作の待ち時間 |
+| `sqlite`、`database` | `Sql` のメモリ内の問い合わせ、登録した操作 |
+| `databases` | `Db` の接続先と文 |
+
+- 使う機能だけがリンクされます。HTTP だけのサーバーに SQLite や TLS は入りません。機能ごとの大きさは [ADR 0349](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) にあります。
+- `await` で待つタスクはスレッドを手放します。`Sql`・`Db` の問い合わせと `TcpStream` に対する `Io` は、終わるまでスレッドを使います。
+- `Task.timeout` で取り消した通信はその場で終わり、送受信用の領域も解放されます。ソケットは最後の参照がなくなると閉じ、未完了の `Db` のトランザクションは取り消されます。
+- `Http2`・`Http3`・`EventStore`・`Smtp`・`Serial`・`Rpc`・`WebRtc`・`Ai`、`Http.serve_once`、`Http.handle`・`Db.handle` などテスト用の置き換えは、`--pipeline core` では `SHK-B001` になります。
 
 ## Native と WASI の実行環境
 
