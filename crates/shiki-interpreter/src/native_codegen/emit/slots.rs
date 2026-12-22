@@ -678,6 +678,10 @@ impl<M: Module> Slots<'_, '_, M> {
                 _,
             ) => 48,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Fixed, _) => 123,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ExpFixed, _) => {
+                imm = 1;
+                123
+            }
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrUpper, _) => 49,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrLower, _) => 50,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueNests, _) => 44,
@@ -714,10 +718,12 @@ impl<M: Module> Slots<'_, '_, M> {
                     .rsplit('@')
                     .next()
                     .unwrap();
-                if matches!(name, "WgMap" | "WgSet")
-                    && names.len() == 1
+                if (matches!(name, "WgMap" | "WgSet" | "WgDeque" | "WgU64") && names.len() == 1
+                    || name == "WgKeyHeap" && names.len() == 2)
                     && (adt.item.name.starts_with("std::wasmgc_prelude::")
                         || adt.item.name.starts_with("<prelude>::"))
+                    // Shown as its canonical text.
+                    || crate::value::exact_kind(&adt.item.name.replace('.', "::")).is_some()
                 {
                     data.push(b'@');
                 }

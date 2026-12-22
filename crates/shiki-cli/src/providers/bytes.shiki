@@ -8,23 +8,41 @@ pub type ByteBuf = octets.ByteBuf
 fn from_string(text: String) -> Bytes { octets.Bytes.from_utf8(text) }
 fn buffer(width: Int) -> ByteBuf { octets.ByteBuf.with_capacity(width) }
 
-pub fn utf8(text: String) -> Result[Array[Int], String] { Ok(wire.utf8(text)) }
-pub fn from_utf8(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("utf-8"), data]) }
+pub fn utf8(text: String) -> Result[Array[Int], String] {
+  if text.byte_len() > 16777216 { Err("byte limit exceeded") } else { Ok(wire.utf8(text)) }
+}
+pub fn from_utf8(data: Array[Int]) -> Result[String, String] {
+  if data.len() > 16777216 { return Err("byte limit exceeded") }
+  wire.text("binary", "decode", [wire.utf8("utf-8"), data]).map_err(fn(m: String) { named(m, "invalid UTF-8") })
+}
 pub fn hex(data: Array[Int]) -> Result[String, String] {
   let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
   let mut s = ""
   for x in data {
     if x < 0 || x > 255 {
-      return Err("invalid byte")
+      return Err("byte outside 0..255")
     }
     s += digits[x / 16] + digits[x % 16]
   }
   Ok(s)
 }
-pub fn from_shift_jis(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("shift_jis"), data]) }
-pub fn to_shift_jis(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("shift_jis"), wire.utf8(text)]) }
-pub fn from_windows1252(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("windows-1252"), data]) }
-pub fn to_windows1252(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("windows-1252"), wire.utf8(text)]) }
+pub fn from_shift_jis(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("shift_jis"), data]).map_err(fn(m: String) { named(m, "invalid Shift_JIS") }) }
+pub fn to_shift_jis(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("shift_jis"), wire.utf8(text)]).map_err(fn(m: String) { named(m, "character outside Shift_JIS") }) }
+pub fn from_windows1252(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("windows-1252"), data]).map_err(fn(m: String) { named(m, "invalid Windows-1252") }) }
+pub fn to_windows1252(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("windows-1252"), wire.utf8(text)]).map_err(fn(m: String) { named(m, "character outside Windows-1252") }) }
+
+// A provider returns only a status. Say what the evaluator says; a byte
+// outside 0..255 already has its own message.
+fn named(message: String, cause: String) -> String { if message.starts_with("binary.") { cause } else { message } }
+
+fn real(text: String) -> Result[F64, String] {
+  match text {
+    "NaN" => Ok(0.0 / 0.0),
+    "inf" => Ok(1.0 / 0.0),
+    "-inf" => Ok(-1.0 / 0.0),
+    _ => text.to_f64().ok_or("invalid float"),
+  }
+}
 
 pub fn from_hex(text: String) -> Result[Array[Int], String] {
   let data = wire.utf8(text)
@@ -51,7 +69,7 @@ pub fn to_latin1(text: String) -> Result[Array[Int], String] {
   if text.byte_len() > 16777216 {
     return Err("byte limit exceeded")
   }
-  let data = wire.call("binary", "encode", [wire.utf8("latin1-strict"), wire.utf8(text)])?
+  let data = wire.call("binary", "encode", [wire.utf8("latin1-strict"), wire.utf8(text)]).map_err(fn(m: String) { named(m, "character outside Latin-1") })?
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }
@@ -69,7 +87,7 @@ pub fn from_base64(text: String) -> Result[Array[Int], String] {
   if text.byte_len() > 22369624 {
     return Err("byte limit exceeded")
   }
-  let data = wire.call("binary", "encode", [wire.utf8("base64"), wire.utf8(text)])?
+  let data = wire.call("binary", "encode", [wire.utf8("base64"), wire.utf8(text)]).map_err(fn(_) { "invalid base64" })?
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }
@@ -87,7 +105,7 @@ pub fn from_base64url(text: String) -> Result[Array[Int], String] {
   if text.byte_len() > 22369624 {
     return Err("byte limit exceeded")
   }
-  let data = wire.call("binary", "encode", [wire.utf8("base64url"), wire.utf8(text)])?
+  let data = wire.call("binary", "encode", [wire.utf8("base64url"), wire.utf8(text)]).map_err(fn(_) { "invalid base64url" })?
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }
@@ -374,21 +392,21 @@ pub fn i64_from_le(data: Array[Int]) -> Result[Int, String] {
 }
 
 pub fn f32_to_be(value: F64) -> Result[Array[Int], String] {
-  wire.call("binary", "encode", [wire.utf8("f32be"), wire.utf8(value.to_string())])
+  wire.call("binary", "encode", [wire.utf8("f32be"), wire.utf8(value.to_string())]).map_err(fn(m: String) { named(m, "float overflows F32") })
 }
 
 pub fn f32_from_be(data: Array[Int]) -> Result[F64, String] {
   let value = wire.text("binary", "decode", [wire.utf8("f32be"), data])?
-  value.to_f64().ok_or("invalid float")
+  real(value)
 }
 
 pub fn f32_to_le(value: F64) -> Result[Array[Int], String] {
-  wire.call("binary", "encode", [wire.utf8("f32le"), wire.utf8(value.to_string())])
+  wire.call("binary", "encode", [wire.utf8("f32le"), wire.utf8(value.to_string())]).map_err(fn(m: String) { named(m, "float overflows F32") })
 }
 
 pub fn f32_from_le(data: Array[Int]) -> Result[F64, String] {
   let value = wire.text("binary", "decode", [wire.utf8("f32le"), data])?
-  value.to_f64().ok_or("invalid float")
+  real(value)
 }
 
 pub fn f64_to_be(value: F64) -> Result[Array[Int], String] {
@@ -397,7 +415,7 @@ pub fn f64_to_be(value: F64) -> Result[Array[Int], String] {
 
 pub fn f64_from_be(data: Array[Int]) -> Result[F64, String] {
   let value = wire.text("binary", "decode", [wire.utf8("f64be"), data])?
-  value.to_f64().ok_or("invalid float")
+  real(value)
 }
 
 pub fn f64_to_le(value: F64) -> Result[Array[Int], String] {
@@ -406,7 +424,7 @@ pub fn f64_to_le(value: F64) -> Result[Array[Int], String] {
 
 pub fn f64_from_le(data: Array[Int]) -> Result[F64, String] {
   let value = wire.text("binary", "decode", [wire.utf8("f64le"), data])?
-  value.to_f64().ok_or("invalid float")
+  real(value)
 }
 
 // Byte arrays move between the Array[Int] of std.bytes, std.fs and HTTP
@@ -444,7 +462,7 @@ pub fn from_base64_bytes(text: String) -> Result[Bytes, String] {
   if text.byte_len() > 22369624 {
     return Err("byte limit exceeded")
   }
-  let data = wire.call_bytes("binary", "encode", [octets.Bytes.from_utf8("base64"), octets.Bytes.from_utf8(text)])?
+  let data = wire.call_bytes("binary", "encode", [octets.Bytes.from_utf8("base64"), octets.Bytes.from_utf8(text)]).map_err(fn(_) { "invalid base64" })?
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }
@@ -461,7 +479,7 @@ pub fn from_base64url_bytes(text: String) -> Result[Bytes, String] {
   if text.byte_len() > 22369624 {
     return Err("byte limit exceeded")
   }
-  let data = wire.call_bytes("binary", "encode", [octets.Bytes.from_utf8("base64url"), octets.Bytes.from_utf8(text)])?
+  let data = wire.call_bytes("binary", "encode", [octets.Bytes.from_utf8("base64url"), octets.Bytes.from_utf8(text)]).map_err(fn(_) { "invalid base64url" })?
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }

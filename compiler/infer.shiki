@@ -188,6 +188,11 @@ fn fixed_payload(st: St, t: Ty) -> Bool {
   }
 }
 
+// `x.into()` in tail position needs the type of the block around it.
+fn converted_target(st: St, t: Ty) -> Bool {
+  st.g.has_impls && match follow(st, t) { Ty.TyNamed(q, _) => st.g.records.contains_key(q) && resolve.interfaces(st.g, q).contains("From"), _ => false }
+}
+
 fn literal_target(st: St, t: Ty) -> Bool {
   match follow(st, t) {
     Ty.TyFixed(_) => true,
@@ -220,7 +225,7 @@ fn enum_collection(st: St, t: Ty) -> Bool {
 }
 
 fn set_hint(st: St, expected: Ty) -> St {
-  let keep = tensor.sized(expected) || mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected)
+  let keep = tensor.sized(expected) || mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected) || converted_target(st, expected)
   St { hint: if keep { Some(res(st, expected)) } else { None }, ..st }
 }
 
@@ -229,7 +234,7 @@ fn with_hint(st: St, hint: Option[Ty]) -> St { St { hint, ..st } }
 // ------------------------------------------------------------ checking
 
 pub fn expect(st: St, id: Int, expected: Ty) -> Out {
-  let st = match kind_of(st, id) { Some(ExprKind.Method(_)) if st.g.has_traits => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
+  let st = match kind_of(st, id) { Some(ExprKind.Method(n)) if st.g.has_traits || n.text == "into" => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
   let (st, actual) = expr(st, id)?
   if actual != Ty.TyNever {
     let st = match unify_at(st, expected, actual, st.arena[id].span) {
@@ -243,7 +248,7 @@ pub fn expect(st: St, id: Int, expected: Ty) -> Out {
 
 // Infer an argument, letting the parameter steer literals and closures.
 fn hinted(st: St, id: Int, expected: Ty) -> Out {
-  let st = match kind_of(st, id) { Some(ExprKind.Method(_)) if st.g.has_traits => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
+  let st = match kind_of(st, id) { Some(ExprKind.Method(n)) if st.g.has_traits || n.text == "into" => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
   expr(st, id)
 }
 
@@ -2233,10 +2238,10 @@ fn ordered(t: Ty) -> Bool {
 fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
   match t {
     Ty.TyArray(item) => {
-      if name == "sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "sorted" && (ordered(item) || implemented(st, item, "Ord")) {
         return Some(types.function([], t))
       }
-      if name == "is_sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "is_sorted" && (ordered(item) || implemented(st, item, "Ord")) {
         return Some(types.function([], Ty.TyBool))
       }
       let joinable = item == Ty.TyString || item == Ty.TyChar || item == Ty.TyInt || item == Ty.TyF64 || item == Ty.TyBool
@@ -2251,9 +2256,13 @@ fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
       }
       None
     },
-    Ty.TyIter(item) => if (name == "min" || name == "max") && (ordered(item) || candidates(st, item).contains("Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
+    Ty.TyIter(item) => if (name == "min" || name == "max") && (ordered(item) || implemented(st, item, "Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
     Ty.TyOption(inner) => match inner {
       Ty.TyOption(_) => if name == "flatten" { Some(types.function([], inner)) } else { None },
+      _ => None,
+    },
+    Ty.TyResult(inner, e) => match inner {
+      Ty.TyResult(_, nested) => if name == "flatten" && nested == e { Some(types.function([], inner)) } else { None },
       _ => None,
     },
     _ => None,
@@ -2647,7 +2656,7 @@ fn shadowed_member(st: St, e: Expr, owner: Name, member: Name, args: Option[Arra
   }
 }
 
-fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
+pub fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
   all_bounds(proto.generics, proto.bounds)
 }
 
@@ -2659,7 +2668,7 @@ fn all_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Arr
   out.concat(extra)
 }
 
-fn trait_owner(t: Ty) -> String {
+pub fn trait_owner(t: Ty) -> String {
   match t {
     Ty.TyNamed(q, _) => q, Ty.TyArray(_) => "Array", Ty.TyOption(_) => "Option", Ty.TyResult(_, _) => "Result", Ty.TyMap(_, _) => "Map", Ty.TySet(_) => "Set", _ => types.show(t),
   }
@@ -2810,6 +2819,23 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
   types.parts(t).iter().all(fn(x: Ty) { transferable(st, x, marker, seen, template) })
 }
 
+// The methods that Ord, Eq and Hash provide (`types::traits::standard`). A
+// built-in type implements those traits without an impl.
+fn provided(st: St, t: Ty, name: String) -> Option[Ty] {
+  let required = match name { "cmp" | "min" | "max" | "clamp" => "Ord", "eq" | "ne" => "Eq", "hash" => "Hash", _ => "" }
+  let known = match t { Ty.TyVar(_) | Ty.TyNever => false, _ => true }
+  if required == "" || !known || !implemented(st, t, required) {
+    return None
+  }
+  Some(match name {
+    "cmp" => types.function([t], Ty.TyInt),
+    "min" | "max" => types.function([t], t),
+    "clamp" => types.function([t, t], t),
+    "hash" => types.function([], Ty.TyInt),
+    _ => types.function([t], Ty.TyBool),
+  })
+}
+
 fn implemented(st: St, t: Ty, name: String) -> Bool {
   if candidates(st, t).contains(name) {
     let q = trait_owner(t)
@@ -2870,6 +2896,7 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyNamed("Quantity", _) | Ty.TyNamed("Complex", _) => comparable,
     Ty.TyNamed("Tensor", _) => name == "Display",
     Ty.TyNamed(q, args) if tensor.sized(t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
+    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
     Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
     Ty.TyNamed(q, _) if ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q) => comparable,
     Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, name),
@@ -3349,6 +3376,11 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   if !inherent && st.g.has_traits && best_builtin(st, t, n.text) == None && guarded_method(st, t, n.text) == None && !(n.text == "slice" && t == Ty.TyString) {
     match trait_method(st, e, n, t, args, None, hint)? { Some(found) => return Ok(found), None => () }
   }
+  if !inherent && best_builtin(st, t, n.text) == None {
+    if let Some(sig) = provided(st, t, n.text) {
+      return apply(st, n, sig, args, true)
+    }
+  }
   if !inherent && ["grad", "value_and_grad", "hvp"].contains(n.text) {
     match tensor.gradient(st.g, st.m, t, n.text) {
       Ok(Some(sig)) => return apply(st, n, sig, args, true),
@@ -3579,6 +3611,23 @@ fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
   Ok((st, if diverges { Ty.TyNever } else { Ty.TyArray(res(st, element)) }))
 }
 
+// The result of an operator on two std.exact numbers (ADR 0086), or None for
+// the ordinary rules. BigFloat has no operators.
+fn exact_operator(st: St, op: String, t: Ty, at: Span) -> Result[Option[Ty], Problem] {
+  let kind = match t { Ty.TyNamed(q, args) if args.is_empty() => q.strip_prefix("std.exact.").unwrap_or(""), _ => "" }
+  if !["BigInt", "Rational", "Decimal"].contains(kind) {
+    return Ok(None)
+  }
+  match op {
+    "+" | "-" | "*" => Ok(Some(t)),
+    "<" | "<=" | ">" | ">=" => Ok(Some(Ty.TyBool)),
+    "/" if kind != "Decimal" => Ok(Some(t)),
+    "%" if kind == "BigInt" => Ok(Some(t)),
+    "/" | "%" if kind == "Decimal" => Err(fail(st, at, "SHK-T001", "operator '" + op + "' needs an explicit scale and rounding for std.exact.Decimal; use div(other, scale, rounding)")),
+    _ => Ok(None),
+  }
+}
+
 fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   if op == "!" {
     let (st, t) = expect(st, v, Ty.TyBool)?
@@ -3627,7 +3676,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     Ty.TyFixed(w) => w.starts_with("I"),
     Ty.TyNever => true,
     Ty.TyVar(_) => op == "-",
-    Ty.TyNamed(_, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf),
+    Ty.TyNamed(q, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf) || ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q),
     _ => false,
   }
   if !negatable && candidates(st, t).contains("Neg") {
@@ -4384,6 +4433,9 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
   }
   if t == Ty.TyNever {
     return Ok((st, t))
+  }
+  if let Some(result) = exact_operator(st, op, t, st.arena[right].span)? {
+    return Ok((st, if diverges { Ty.TyNever } else { result }))
   }
   let integer = match t {
     Ty.TyInt => true,
@@ -5360,7 +5412,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   }
   let (st, actual) = expect(st, c[c.len() - 1], rhs)?
   if op != "=" {
-    let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
+    let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved) || exact_operator(st, op.replace("=", ""), resolved, target.span)?.is_some()
     if !compound && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
       return Err(invalid(st, target.span, op, current))
     }

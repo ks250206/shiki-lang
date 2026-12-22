@@ -176,6 +176,16 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             "",
         ),
+        "std.sparse" | "std.pde" | "std.linalg" | "std.numpy" => {
+            type Slot = std::sync::OnceLock<String>;
+            static SOURCES: [Slot; 4] = [const { Slot::new() }; 4];
+            let slot = ["std.sparse", "std.pde", "std.linalg", "std.numpy"]
+                .iter()
+                .position(|name| *name == key)
+                .unwrap();
+            SOURCES[slot]
+                .get_or_init(|| patched(key, SCIENCE, &[("Linear.", "science.linear_")], ""))
+        }
         "std.science" => include_str!("providers/science.shiki"),
         "std.ident" => patched!(
             "import std.science\nimport std.bytes as native_text\n",
@@ -203,6 +213,30 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             include_str!("providers/uuid.shiki"),
         ),
+        "std.email" | "std.io" | "std.webformat" => {
+            static EMAIL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static IO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static WEB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let slot = match key {
+                "std.email" => &EMAIL,
+                "std.io" => &IO,
+                _ => &WEB,
+            };
+            slot.get_or_init(|| {
+                patched(
+                    key,
+                    "import std.bytes as native_text\n",
+                    &[("Bytes.", "native_text.")],
+                    "",
+                )
+            })
+        }
+        "std.otp" => patched!("", &[("Bytes.", "bytes.")], ""),
+        "std.url" => patched!(
+            "import std.webformat\n",
+            &[("WebFormat.", "webformat.")],
+            "",
+        ),
         "std.octets" => shiki_interpreter::bytes::prelude(),
         "std.bytes" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -220,8 +254,43 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.compress" => include_str!("providers/compress.shiki"),
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),
-        "std.hash" => include_str!("providers/hash.shiki"),
-        "std.image" => include_str!("providers/image.shiki"),
+        "std.hash" => patched!(
+            "import std.science\nimport std.wire\n",
+            &[("Hash.", "native_"), ("Digest.", "science.digest_")],
+            include_str!("providers/hash.shiki"),
+        ),
+        // The codecs work on dense bytes with the provider's own limits. The
+        // pixel operations keep the arrays and limits of the interpreter.
+        "std.image" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let source = patched(
+                    key,
+                    "import std.wire\nimport std.science\n",
+                    &[
+                        ("Raster.crop(", "science.raster_crop("),
+                        ("Raster.resize(", "science.raster_resize("),
+                        ("Raster.gray(", "science.raster_gray("),
+                        ("Raster.convolve(", "science.raster_convolve("),
+                        (
+                            "Cnn.batch(limit, s, images.values)?",
+                            "let checked = nn.batch_with_limit(s, images.values, limit)?",
+                        ),
+                    ],
+                    include_str!("providers/image.shiki"),
+                );
+                let (head, rest) = source.split_once("pub fn decode_bytes(").unwrap();
+                let (_, rest) = rest.split_once("fn unpack(").unwrap();
+                let (unpack, rest) = rest.split_once("pub fn rgb(").unwrap();
+                let (_, tail) = rest.split_once("pub fn crop(").unwrap();
+                format!("{head}fn unpack({unpack}pub fn crop({tail}")
+            })
+        }
+        "std.nn" => patched!(
+            "",
+            &[("Cnn.batch(", "native_batch(")],
+            include_str!("providers/nn.shiki"),
+        ),
         "std.csv" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {
@@ -321,7 +390,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 )
             })
         }
-        "std.time" => include_str!("providers/time.shiki"),
+        "std.time" => patched!(SCIENCE, &[("Calendar.", "science.calendar_")], ""),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
@@ -526,6 +595,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0complex-prelude" => {
             vec![shiki_interpreter::ir::prelude::COMPLEX.into()]
+        }
+        "Fs.read_text" if arg(0)? == "\0basic-prelude" => {
+            vec![shiki_interpreter::ir::prelude::BASIC.into()]
         }
         "Fs.read_text" if arg(0)? == "\0parallel-prelude" => {
             vec![shiki_interpreter::ir::prelude::PARALLEL.into()]
@@ -1412,4 +1484,50 @@ pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
             _ => Err(io::Error::other("odd wasm hex length")),
         })
         .collect::<io::Result<Vec<_>>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    /// The public items a module declares at the top level, such as `fn crop`.
+    fn surface(source: &str) -> BTreeSet<String> {
+        source
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub "))
+            .map(|line| line.strip_prefix("async ").unwrap_or(line))
+            .filter_map(|line| {
+                let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+                Some(format!("{} {}", words.next()?, words.next()?))
+            })
+            .collect()
+    }
+
+    // Issue #657. A module that Native Core replaces keeps every public item
+    // of the module that `shiki check` and the interpreter read.
+    #[test]
+    fn provider_modules_keep_the_public_surface() {
+        assert_eq!(
+            surface("pub fn a[T](x: T) {}\npub async fn b() {}\n  pub fn c() {}\npub struct D {}"),
+            ["fn a", "fn b", "struct D"].map(String::from).into()
+        );
+        let mut checked = 0;
+        for (name, source) in shiki_interpreter::all_standard_modules() {
+            let Some(provider) = super::provider_source(name) else {
+                continue;
+            };
+            let mut provided = surface(provider);
+            if name == "std.bytes" {
+                // `Bytes` and `ByteBuf` come from the bundled `std.octets`.
+                provided.extend(surface(super::provider_source("std.octets").unwrap()));
+            }
+            let missing: Vec<_> = surface(source).difference(&provided).cloned().collect();
+            assert!(
+                missing.is_empty(),
+                "{name} on Native Core lacks {missing:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 20, "only {checked} modules");
+    }
 }

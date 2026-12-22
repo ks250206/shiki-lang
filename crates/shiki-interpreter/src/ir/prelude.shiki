@@ -221,7 +221,7 @@ fn radix_digit(c: Char) -> Int {
 
 pub fn char_to_digit(c: Char, radix: Int) -> WgOr[Option[Int]] {
   if radix < 2 || radix > 36 {
-    WgFail("SHK-R007 invalid radix " + int_to_string(radix))
+    WgFail("SHK-R007 invalid radix: expected 2..=36")
   } else {
     let d = radix_digit(c)
     WgOk(if d < radix { Some(d) } else { None })
@@ -230,7 +230,7 @@ pub fn char_to_digit(c: Char, radix: Int) -> WgOr[Option[Int]] {
 
 pub fn char_is_digit(c: Char, radix: Int) -> WgOr[Bool] {
   if radix < 2 || radix > 36 {
-    WgFail("SHK-R007 invalid radix " + int_to_string(radix))
+    WgFail("SHK-R007 invalid radix: expected 2..=36")
   } else {
     WgOk(radix_digit(c) < radix)
   }
@@ -537,7 +537,7 @@ pub fn string_is_ascii(s: String) -> Bool {
 pub fn string_to_int(s: String) -> Option[Int] { int_parse_radix(s, 10) }
 
 pub fn int_to_string_radix(n: Int, radix: Int) -> WgOr[String] {
-  if radix < 2 || radix > 36 { return WgFail("SHK-R007 invalid radix " + int_to_string(radix)) }
+  if radix < 2 || radix > 36 { return WgFail("SHK-R007 invalid radix: expected 2..=36") }
   let mut rest = if n > 0 { 0 - n } else { n }
   let mut out = ""
   loop {
@@ -725,7 +725,7 @@ fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
       let mut i = lo
       let mut j = mid
       while i < mid || j < hi {
-        if j >= hi || (i < mid && cmp(src[j], src[i]) >= 0) {
+        if j >= hi || (i < mid && cmp(src[i], src[j]) <= 0) {
           out = out.push(src[i])
           i += 1
         } else {
@@ -1407,17 +1407,36 @@ pub fn iter_all[T](it: WgIter[T], f: fn(T) -> Bool) -> Bool {
 }
 
 pub fn iter_find[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[T] {
-  match filter_next(it, f) {
-    Some((x, _)) => Some(x),
-    None => None,
+  // A callback of an eager method may have effects, so it cannot enter a
+  // lazy stage as in filter_next.
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if f(x) { return Some(x) }
+        cur = rest
+      },
+      None => { return None },
+    }
   }
+  None
 }
 
 pub fn iter_find_map[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> Option[U] {
-  match filter_map_next(it, f) {
-    Some((y, _)) => Some(y),
-    None => None,
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        match f(x) {
+          Some(y) => { return Some(y) },
+          None => {},
+        }
+        cur = rest
+      },
+      None => { return None },
+    }
   }
+  None
 }
 
 pub fn iter_position[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
@@ -2290,20 +2309,13 @@ pub fn array_binary_search[T](xs: Array[T], x: T) -> Result[Int, Int] {
   array_binary_search_by_key(xs, x, fn(v: T) { v })
 }
 
-// Keyed heaps evaluate the key once per push. Equal keys remain in FIFO
-// order, including when the original heap is subsequently reused.
+// A heap keeps its items sorted, best first. `order` compares two items
+// (by key, reversed for a maximum heap), so the key type stays hidden.
+// Equal items remain in FIFO order, also when the original heap is reused.
+// The constructors are in basic.shiki.
 pub struct WgKeyHeap[T] {
-  min: Bool,
-  key: fn(T) -> Int,
-  items: Array[(Int, T)],
-}
-
-pub fn binaryheap_min_by_key[T](key: fn(T) -> Int) -> WgKeyHeap[T] {
-  WgKeyHeap { min: true, key, items: [] }
-}
-
-pub fn binaryheap_max_by_key[T](key: fn(T) -> Int) -> WgKeyHeap[T] {
-  WgKeyHeap { min: false, key, items: [] }
+  order: fn(T, T) -> Int,
+  items: Array[T],
 }
 
 pub fn binaryheap_len[T](h: WgKeyHeap[T]) -> Int { h.items.len() }
@@ -2312,26 +2324,27 @@ pub fn binaryheap_is_empty[T](h: WgKeyHeap[T]) -> Bool { h.items.len() == 0 }
 
 pub fn binaryheap_push[T](h: WgKeyHeap[T], x: T) -> WgOr[WgKeyHeap[T]] {
   if !intrinsic_value_nests(x) { return nested(x, h) }
-  let key = h.key
-  let k = key(x)
-  let mut lo = 0
+  let order = h.order
+  // The evaluator computes the key even for the first item: let it trap.
+  let mut lo = if h.items.len() == 0 { 0 * order(x, x) } else { 0 }
   let mut hi = h.items.len()
   while lo < hi {
     let mid = lo + (hi - lo) / 2
-    let m = h.items[mid].0
-    if (h.min && m <= k) || (!h.min && m >= k) { lo = mid + 1 } else { hi = mid }
+    if order(h.items[mid], x) <= 0 { lo = mid + 1 } else { hi = mid }
   }
-  WgOk(WgKeyHeap { min: h.min, key, items: insert_at(h.items, lo, (k, x)) })
+  WgOk(WgKeyHeap { order, items: insert_at(h.items, lo, x) })
 }
 
 pub fn binaryheap_pop[T](h: WgKeyHeap[T]) -> Option[(T, WgKeyHeap[T])] {
   let n = h.items.len()
-  if n == 0 { None } else { Some((h.items[0].1, WgKeyHeap { min: h.min, key: h.key, items: range_of(h.items, 1, n) })) }
+  if n == 0 { None } else { Some((h.items[0], WgKeyHeap { order: h.order, items: range_of(h.items, 1, n) })) }
 }
 
-pub fn binaryheap_peek[T](h: WgKeyHeap[T]) -> Option[T] {
-  if h.items.len() == 0 { None } else { Some(h.items[0].1) }
-}
+pub fn binaryheap_peek[T](h: WgKeyHeap[T]) -> Option[T] { array_first(h.items) }
+
+pub fn binaryheap_iter[T](h: WgKeyHeap[T]) -> WgIter[T] { array_iter(h.items) }
+
+pub fn binaryheap_for_items[T](h: WgKeyHeap[T]) -> Array[T] { h.items }
 
 // Ordered Task.all for sequential workers. A trap unwinds the partially
 // collected array and no subsequent worker starts.

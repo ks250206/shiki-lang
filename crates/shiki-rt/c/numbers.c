@@ -1228,6 +1228,17 @@ static int64_t rt_number(Counts *counts, U op, int64_t x, int64_t y, int64_t cmp
 
 #endif
 
+/* Whether `a` lies halfway between two decimals of `i` + 1 digits and
+   printf, which rounds a tie to even, took the smaller one. */
+static int decimal_tie(double a, int i) {
+  char exact[80];
+  snprintf(exact, sizeof exact, "%.60e", a);
+  const char *tail = exact + i + 2;
+  if (*tail++ != '5' || (exact[i ? i + 1 : 0] - '0') % 2) return 0;
+  while (*tail == '0') ++tail;
+  return *tail == 'e';
+}
+
 /* Find the first precision that round-trips, then expand the exponent.
    The longest finite binary64 spelling fits in the caller's 384 bytes. */
 static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int single, int debug) {
@@ -1243,7 +1254,28 @@ static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int sin
   for (int i = 0; i <= 16; ++i) {
     snprintf(text, sizeof text, "%.*e", i, a);
     if (!single) {
-      if (strtod(text, NULL) == a) break;
+      int fits = strtod(text, NULL) == a;
+      // The gap above a power of two is twice the gap below, so the next
+      // decimal up can read back as `a` when the nearest one does not. Rust
+      // also takes the larger decimal on an exact tie, which needs 17 digits.
+      if (fits ? i < 15 || !decimal_tie(a, i) : (bits & INT64_C(0xfffffffffffff)) != 0) {
+        if (fits) break;
+        continue;
+      }
+      char *exponent = strchr(text, 'e');
+      int64_t units = 0;
+      for (char *c = text; c < exponent; ++c)
+        if (*c != '.') units = 10 * units + (*c - '0');
+      char next[40];
+      int power = atoi(exponent + 1);
+      snprintf(next, sizeof next, "%" PRId64 "e%d", units + 1, power - i);
+      if (strtod(next, NULL) == a) {
+        // A carry into another digit would give a shorter spelling, which
+        // an earlier precision has already tried.
+        snprintf(text, sizeof text, "%" PRId64 "e%d", units + 1, power);
+        break;
+      }
+      if (fits) break;
     } else {
       // Rust Display chooses the larger decimal on an exact tie.
       // Also try the upper neighbour at asymmetric power-of-two boundaries.
@@ -1299,6 +1331,22 @@ static inline size_t fixed_text(int64_t bits, int64_t digits, char *out) {
   if (n < 0 || n >= FIXED_CAP) return 0;
   if (digits) out[n - digits - 1] = '.';
   return (size_t)n;
+}
+
+/* One digit, `digits` decimals and the exponent without padding: 1.50e7.
+   The caller has the capacity of fixed_text. */
+static inline size_t scientific_text(int64_t bits, int64_t digits, char *out) {
+  double x;
+  memcpy(&x, &bits, sizeof x);
+  if (digits < 0 || digits > FIXED_DIGITS) return 0;
+  if (!isfinite(x))
+    return decimal_text(bits, (unsigned char *)out, FIXED_CAP, 0, 0);
+  int n = snprintf(out, FIXED_CAP, "%.*e", (int)digits, x);
+  if (n < 0 || n >= FIXED_CAP) return 0;
+  char *e = strrchr(out, 'e');
+  if (digits) e[-digits - 1] = '.';
+  int exponent = atoi(e + 1);
+  return (size_t)(e - out) + (size_t)snprintf(e, 8, "e%d", exponent);
 }
 
 #ifndef SHIKI_BOOTSTRAP_NUMBERS

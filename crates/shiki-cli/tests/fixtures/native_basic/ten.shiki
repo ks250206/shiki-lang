@@ -1,0 +1,13 @@
+// The ten expressions of issue #657.
+fn main() effects { Console } {
+  println((1).cmp(2))
+  println(Map.from([("a", 1)]))
+  println(Set.from([1, 1]))
+  println(BinaryHeap.new().push(3).len())
+  println(Deque.new().push_back(1))
+  println(2 ** 10)
+  println([1, 2].iter().sum())
+  println((5).clamp(0, 3))
+  println([1, 2, 3].windows(2))
+  println([1, 2, 3, 4].partition(fn(x: Int) { x % 2 == 0 }))
+}

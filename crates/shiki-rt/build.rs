@@ -47,6 +47,35 @@ fn main() {
         }
     }
     table.push_str("};\n");
+    // The final sigma rule reads two properties that std does not export, so
+    // ask its own lowercase mapping: a cased character before a sigma makes it
+    // final, and an ignorable one keeps the answer of the character before it.
+    table.push_str("static const struct { U first, last, kind; } case_kinds[] = {\n");
+    let last_is_final = |text: String| text.to_lowercase().ends_with('\u{3c2}');
+    let mut run: Option<(u32, u32, u32)> = None;
+    for c in char::MIN..=char::MAX {
+        let kind = if last_is_final(format!("{c}\u{3a3}")) {
+            1
+        } else if last_is_final(format!("A{c}\u{3a3}")) {
+            2
+        } else {
+            0
+        };
+        let code = u32::from(c);
+        run = match run {
+            Some((first, last, k)) if k == kind && last + 1 == code => Some((first, code, k)),
+            old => {
+                if let Some((first, last, k)) = old {
+                    writeln!(table, "{{{first},{last},{k}}},").unwrap();
+                }
+                (kind != 0).then_some((code, code, kind))
+            }
+        };
+    }
+    if let Some((first, last, k)) = run {
+        writeln!(table, "{{{first},{last},{k}}},").unwrap();
+    }
+    table.push_str("};\n");
     std::fs::write(
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("case.inc"),
         table,

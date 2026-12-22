@@ -16,6 +16,10 @@ fn size(w: u32, h: u32) -> Option<usize> {
 }
 
 pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+    #[cfg(feature = "science")]
+    if op.starts_with("Raster.") {
+        return super::science::raster(op, args);
+    }
     match (op, args) {
         ("dimensions" | "decode", [data]) => {
             let format = image::guess_format(data).ok()?;

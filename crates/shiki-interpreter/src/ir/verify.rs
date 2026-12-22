@@ -1361,11 +1361,14 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         if !self.arity(r, declarations.len(), methods.len()) {
             return;
         }
-        let rest = |sig: &super::Signature| {
+        // An implementation may perform a part of the declared effects.
+        let rest = |sig: &super::Signature, declared: &super::Effects| {
+            let part = sig.effects.tail == declared.tail
+                && sig.effects.operations.is_subset(&declared.operations);
             IrTy::Function(
                 sig.params.iter().skip(1).map(|p| p.ty.clone()).collect(),
                 Box::new(sig.result.clone()),
-                sig.effects.clone(),
+                if part { declared } else { &sig.effects }.clone(),
             )
         };
         for (decl, &m) in declarations.into_iter().zip(methods) {
@@ -1384,7 +1387,8 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             if let Some(found) = found {
                 self.same(Some(value), &first.ty, found);
             }
-            self.same(r, &rest(&decl.signature), &rest(&imp.signature));
+            let row = &decl.signature.effects;
+            self.same(r, &rest(&decl.signature, row), &rest(&imp.signature, row));
         }
     }
 

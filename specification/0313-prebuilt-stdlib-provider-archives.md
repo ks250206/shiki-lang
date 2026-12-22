@@ -53,7 +53,7 @@ Wasm オブジェクトのアーカイブは WASI Preview 1 の libc と最終�
 | crypto | `sha256/sha384/sha512(message)`、`hmac_sha256/hmac_sha512(key,message)` はダイジェストを返す。HMAC の `_verify` は末尾にタグを取り真偽値を返す。 |
 | crypto | `hkdf_sha256(ikm,salt,info,length)` は 1〜8160 バイト。`pbkdf2_sha256(password,salt,rounds)` は HMAC-SHA256 を 1〜10000000 回適用して 32 バイトを返す。std.crypto のパスワード用は 600000 回。 |
 | crypto | `aes256gcm_seal/open(key,nonce,aad,data)` は 32 バイト鍵と 12 バイト nonce を使う。暗号文末尾に 16 バイトタグを置く。認証失敗はエラー。同じ鍵で暗号化するたびに異なる nonce を渡す。 |
-| crypto | `ed25519_keypair(seed)` は安全な乱数から得た 32 バイト種と公開鍵を連結する。`ed25519_public(seed)` は公開鍵のみ。`ed25519_sign(seed,message)` は 64 バイト署名、`ed25519_verify(public,message,signature)` は厳格検証の真偽値。 |
+| crypto | `ed25519_keypair(seed)` は安全な乱数から得た 32 バイト種と公開鍵を連結する。`ed25519_public(seed)` は公開鍵のみ。`ed25519_sign(seed,message)` は 64 バイト署名、`ed25519_verify(public,message,signature)` は厳格検証の真偽値。`ed25519_verify_portable` は ADR 0182 の規則（位数の小さい点を受け付ける）で検証し、`std.crypto` が使う（ADR 0353）。 |
 | pattern | `compile(pattern)` は検証済みの式を返し、スレッドごとに直近のコンパイル結果を保持する。`is_match/find/find_all/captures/split(pattern,text)` は順に真偽値、半開 UTF-8 バイト範囲 [start,end]、範囲列、全体を先頭とする捕捉範囲列、文字列列。真偽値以外は JSON。find・captures の不一致と未参加グループは null。 |
 | pattern | `escape(literal)` は正規表現の特殊文字をエスケープした UTF-8 文字列を返す。入力・出力ともに 16 MiB まで。`capture(pattern,text,group)` は最初の一致の指定グループの UTF-8 バイト範囲を JSON で返す。group は十進数で、0 は一致全体。不一致・未参加は null、範囲外の番号は一致の有無によらずエラー。 |
 | pattern | `capture_names(pattern)` はグループ番号順の JSON 配列（無名は null）。`captures/captures_all(pattern,text[,name])` は最初の一致または全一致の捕捉範囲を返す。名前指定時はその範囲だけを返し、未知の名前はエラー。`segments(pattern,text)` は JSON の `[[[直前の文字列,捕捉範囲列],…],末尾の文字列]`。検索は毎回同じ全文上で行う。 |

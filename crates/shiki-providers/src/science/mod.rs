@@ -7,11 +7,22 @@
 //! u64 length, `[x]` a counted list and `(x…)` a tuple. The operation fixes
 //! the types on both sides (`std.science`).
 #[allow(dead_code)]
+#[path = "../../../shiki-interpreter/src/fmath.rs"]
+pub(crate) mod fmath;
+#[allow(dead_code)]
+#[path = "../../../shiki-interpreter/src/linear.rs"]
+pub(crate) mod linear;
+#[allow(dead_code)]
 mod standard;
 pub(crate) mod value;
 
 use super::abi::Output;
 use value::{Value, decode, encode};
+
+/// Rounding of the shared matrix kernels.
+pub(crate) fn round(dtype: shiki_syntax::Dtype, x: f64) -> f64 {
+    dtype.round(x)
+}
 
 fn arguments(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -25,7 +36,29 @@ fn arguments(name: &str) -> Option<&'static str> {
         "SciFormat.pack" => "[f]s",
         "Digest.init" => "si",
         "Digest.update" => "yy",
-        "Digest.finish" => "y",
+        "Digest.finish" | "Digest.length" => "y",
+        "Digest.hash" => "siy",
+        "Digest.hmac" => "syy",
+        "Digest.hmac_verify" => "syyy",
+        "Digest.siphash24" | "Digest.blake3_keyed" => "yy",
+        "Digest.blake3_derive_key" => "sy",
+        "Digest.blake3_xof" => "yi",
+        "Linear.solve" | "Linear.least_squares" => "[i][f][i][f]",
+        "Linear.svd" => "ii[f]",
+        "Linear.eig" => "i[f]b",
+        "Linear.tridiagonal" => "[f][f][f][f]",
+        "Linear.banded" => "ii[f][f]",
+        "Linear.csr" | "Linear.coo" => "ii[i][i][f]",
+        "Linear.spmv" => "(ii[i][i][f])[f]",
+        "Linear.cg" | "Linear.mean_zero_cg" | "Linear.bicgstab" => "(ii[i][i][f])[f]fii",
+        "Linear.sparse_ordering" | "Linear.sparse_cholesky" | "Linear.sparse_lu" => {
+            "(ii[i][i][f])i"
+        }
+        "Linear.sparse_cholesky_solve" => "(ii[i][i][f])[i][f]",
+        "Linear.sparse_lu_solve" => "(ii[i][i][f])(ii[i][i][f])[i][i][f]",
+        "Linear.mean_zero_direct" => "(ii[i][i][f])[f]i",
+        "Linear.laplacian" => "[i][f][i][f]",
+        "Linear.evolve" => "(ii[i][i][f])[f][f]ffibfii",
         "Random.next_u64" | "Random.next_f64" => "i",
         "Random.uniform" | "Random.fill_uniform" => "ii",
         "Random.next_int" | "Random.sample_indices" | "Random.fill_sample_indices" => "iii",
@@ -44,22 +77,58 @@ fn arguments(name: &str) -> Option<&'static str> {
 }
 
 /// The first byte tells Ok (0) from Err (1), whose payload is the message.
-pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+fn answer(
+    op: &str,
+    types: &str,
+    args: &[&[u8]],
+    call: fn(&str, &[Value], shiki_syntax::Span) -> shiki_syntax::Fallible<Value>,
+) -> Output {
     let [packet] = args else { return None };
-    let args = decode(arguments(op)?, packet)?;
-    let span = shiki_syntax::Span::default();
-    let call = match op.split_once('.')?.0 {
-        "Digest" => standard::digest::call,
-        "Random" => standard::random::call,
-        _ => standard::sciformat::call,
-    };
-    let result = call(op, &args, span);
-    let Value::Variant(tag, fields, _) = result.ok()? else {
+    let args = decode(types, packet)?;
+    let Value::Variant(tag, fields, _) = call(op, &args, shiki_syntax::Span::default()).ok()?
+    else {
         return None;
     };
     let mut out = vec![u8::from(tag == "Err")];
     encode(&fields[0], &mut out);
     Some(out)
+}
+
+pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+    let call = match op.split_once('.')?.0 {
+        "Digest" => standard::digest::call,
+        "Random" => standard::random::call,
+        "Linear" => standard::discrete::call,
+        _ => standard::sciformat::call,
+    };
+    answer(op, arguments(op)?, args, call)
+}
+
+/// The operations of `std.time`, for the `calendar` provider.
+#[cfg(feature = "calendar")]
+pub(super) fn calendar(op: &str, args: &[&[u8]]) -> Output {
+    let types = match op {
+        "Calendar.date" | "Calendar.parse" => "s",
+        "Calendar.resolve" => "ss",
+        "Calendar.format" | "Calendar.format_millis" | "Calendar.parts" => "is",
+        "Calendar.strftime" => "iss",
+        "Calendar.strptime" => "sss",
+        _ => return None,
+    };
+    answer(op, types, args, standard::calendar::call)
+}
+
+/// The pixel operations of `std.image`, for the `raster` provider.
+#[cfg(feature = "raster")]
+pub(super) fn raster(op: &str, args: &[&[u8]]) -> Output {
+    let types = match op {
+        "Raster.gray" => "iiy",
+        "Raster.resize" => "iiyii",
+        "Raster.crop" => "iiyiiii",
+        "Raster.convolve" => "iiy[f]",
+        _ => return None,
+    };
+    answer(op, types, args, standard::raster::call)
 }
 
 #[test]
@@ -102,4 +171,43 @@ fn packets_and_errors() {
     }
     assert_eq!(run("SciFormat.pack", &[]), None);
     assert_eq!(run("Random.unknown", &[b""]), None);
+    let two = |a: f64, b: f64| [n(2), a.to_le_bytes().into(), b.to_le_bytes().into()].concat();
+    let empty = n(0);
+    assert_eq!(
+        run(
+            "Linear.tridiagonal",
+            &[&[empty.clone(), two(2., 4.)[..].into(), empty, two(2., 2.)].concat()]
+        )
+        .map(|out| out[0]),
+        Some(1)
+    );
+}
+
+#[cfg(all(feature = "calendar", feature = "raster"))]
+#[test]
+fn calendar_and_raster_packets() {
+    let n = |x: i64| x.to_le_bytes().to_vec();
+    let s = |x: &str| [n(x.len() as i64), x.as_bytes().to_vec()].concat();
+    let ok = |x: Vec<u8>| Some([vec![0], x].concat());
+    let err = |x: &str| Some([vec![1], s(x)].concat());
+    assert_eq!(
+        calendar("Calendar.format_millis", &[&[n(5), s("UTC")].concat()]),
+        ok(s("1970-01-01T00:00:00.005Z"))
+    );
+    assert_eq!(
+        calendar("Calendar.date", &[&s("2026-2-1")]),
+        err("expected YYYY-MM-DD")
+    );
+    let image = [n(2), n(1), n(6), vec![1, 2, 3, 4, 5, 6]].concat();
+    let crop = |x: i64| {
+        raster(
+            "Raster.crop",
+            &[&[image.clone(), n(x), n(0), n(1), n(1)].concat()],
+        )
+    };
+    assert_eq!(crop(1), ok([n(1), n(1), n(3), vec![4, 5, 6]].concat()));
+    assert_eq!(crop(2), err("crop outside image"));
+    // The encoders keep the raw operations with the provider's larger limits.
+    assert_eq!(raster("Raster.png", &[&image]), None);
+    assert_eq!(calendar("Calendar.date", &[b"\xff"]), None);
 }

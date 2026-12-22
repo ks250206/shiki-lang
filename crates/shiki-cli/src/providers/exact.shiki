@@ -17,12 +17,98 @@ fn mode(rounding: Rounding) -> String {
   }
 }
 
+// A provider reports only that an operation failed. The operands tell why,
+// in the words and the order of standard/exact.rs.
+fn call(op: String, kind: String, args: Array[String]) -> Result[String, String] {
+  let mut fields = [wire.utf8(kind)]
+  for arg in args { fields = fields.push(wire.utf8(arg)) }
+  match wire.text("exact", op, fields) {
+    Ok(text) => Ok(text),
+    Err(_) => Err(cause(op, kind, args)),
+  }
+}
+
+const OVER: String = "exact number exceeds 1048576 bytes"
+
+fn cause(op: String, kind: String, args: Array[String]) -> String {
+  if kind == "interval" { return interval_cause(op, args) }
+  if op == "parse" { return parse_cause(kind, args) }
+  if op == "isqrt" { return "isqrt of a negative number" }
+  if op == "pow" { return if args[1].starts_with("-") { "negative exponent" } else { OVER } }
+  if (op == "div" || op == "rem") && is_zero(args[1]) { return "division by zero" }
+  if op == "to_decimal" || op == "round" || kind == "decimal" && op == "div" {
+    let n = args[args.len() - 2].to_int().unwrap_or(-1)
+    return if n < 0 || n > 1024 { "expected scale in 0..1024" } else { OVER }
+  }
+  if op == "to_bigfloat" || kind == "bigfloat" { return precision_cause(args[args.len() - 2]) }
+  if kind == "decimal" && op == "mul" && places(args[0]) + places(args[1]) > 1024 { return "expected scale in 0..1024" }
+  OVER
+}
+
+fn is_zero(canonical: String) -> Bool { !canonical.chars().any(fn(c: Char) { c >= '1' && c <= '9' }) }
+
+fn places(decimal: String) -> Int {
+  match decimal.split_once(".") {
+    Some((_, fraction)) => fraction.len(),
+    None => 0,
+  }
+}
+
+fn is_digits(text: String) -> Bool { !text.is_empty() && text.chars().all(fn(c: Char) { c >= '0' && c <= '9' }) }
+
+fn is_integer(text: String) -> Bool {
+  is_digits(if text.starts_with("-") || text.starts_with("+") { text.substring(1, text.len()).unwrap() } else { text })
+}
+
+fn is_decimal(text: String) -> Bool {
+  match text.split_once(".") {
+    Some((whole, fraction)) => is_integer(whole) && is_digits(fraction),
+    None => is_integer(text),
+  }
+}
+
+fn precision_cause(bits: String) -> String {
+  let n = bits.to_int().unwrap_or(0)
+  if n < 2 || n > 4096 { "expected BigFloat precision in 2..4096 bits" } else { "BigFloat exponent out of range" }
+}
+
+fn parse_cause(kind: String, args: Array[String]) -> String {
+  let text = args[0]
+  if kind == "bigfloat" {
+    if text.byte_len() > 16384 { return "BigFloat input exceeds 16384 bytes" }
+    let at = text.find("e").unwrap_or(text.find("E").unwrap_or(text.len()))
+    let exponent = if at == text.len() { "0" } else { text.substring(at + 1, text.len()).unwrap() }
+    let n = if is_integer(exponent) { exponent.replace("+", "").to_int().unwrap_or(9999) } else { 9999 }
+    if n < -8192 || n > 8192 { return "invalid BigFloat decimal exponent" }
+    return if is_decimal(text.substring(0, at).unwrap()) { precision_cause(args[1]) } else { "invalid decimal" }
+  }
+  if text.byte_len() > 1048576 { return OVER }
+  if kind == "bigint" { return "invalid integer" }
+  if kind == "decimal" { return if is_decimal(text) { "expected scale in 0..1024" } else { "invalid decimal" } }
+  match text.split_once("/") {
+    Some((_, denominator)) if is_integer(denominator) && is_zero(denominator) => "zero denominator",
+    _ => "invalid integer",
+  }
+}
+
+fn interval_cause(op: String, args: Array[String]) -> String {
+  let values = args.iter().map(fn(x: String) { x.to_f64().unwrap_or(0.0 / 0.0) }).collect()
+  let mut i = 0
+  while i < values.len() {
+    if !values[i].is_finite() || !values[i + 1].is_finite() { return "non-finite interval endpoint" }
+    if values[i] > values[i + 1] { return "reversed interval" }
+    i += 2
+  }
+  if op == "div" && values[2] <= 0.0 && values[3] >= 0.0 { return "divisor interval contains zero" }
+  "interval has no finite enclosure"
+}
+
 pub struct BigInt {
   canonical: String,
 }
 
 pub fn bigint(text: String) -> Result[BigInt, String] {
-  Ok(BigInt { canonical: wire.text("exact", "parse", [wire.utf8("bigint"), wire.utf8(text)])? })
+  Ok(BigInt { canonical: call("parse", "bigint", [text])? })
 }
 
 // Every Int is a canonical BigInt, Rational and Decimal: no parse, no failure.
@@ -53,27 +139,27 @@ impl BigInt {
   }
 
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
-    Ok(wire.text("exact", "compare", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(other.canonical)])?.to_int().unwrap())
+    Ok(call("compare", "bigint", [self.canonical, other.canonical])?.to_int().unwrap())
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "add", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("add", "bigint", [self.canonical, other.canonical])? })
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "sub", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("sub", "bigint", [self.canonical, other.canonical])? })
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "mul", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("mul", "bigint", [self.canonical, other.canonical])? })
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "div", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("div", "bigint", [self.canonical, other.canonical])? })
   }
 
   pub fn rem(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "rem", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("rem", "bigint", [self.canonical, other.canonical])? })
   }
 
   pub fn to_int(self: Self) -> Option[Int] {
@@ -89,23 +175,23 @@ impl BigInt {
   }
 
   pub fn abs(self: Self) -> Self {
-    Self { canonical: wire.text("exact", "abs", [wire.utf8("bigint"), wire.utf8(self.canonical)]).unwrap() }
+    Self { canonical: call("abs", "bigint", [self.canonical]).unwrap() }
   }
 
   // A negative exponent, or a result over the 1 MiB cap, is an Err
   // before any multiplication runs. 0.pow(0) is 1.
   pub fn pow(self: Self, exponent: Int) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "pow", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(exponent.to_string())])? })
+    Ok(Self { canonical: call("pow", "bigint", [self.canonical, exponent.to_string()])? })
   }
 
   // Non-negative; gcd(0, 0) is 0.
   pub fn gcd(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "gcd", [wire.utf8("bigint"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("gcd", "bigint", [self.canonical, other.canonical])? })
   }
 
   // floor(sqrt(self)); Err for a negative value.
   pub fn isqrt(self: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "isqrt", [wire.utf8("bigint"), wire.utf8(self.canonical)])? })
+    Ok(Self { canonical: call("isqrt", "bigint", [self.canonical])? })
   }
 }
 
@@ -114,7 +200,7 @@ pub struct Rational {
 }
 
 pub fn rational(text: String) -> Result[Rational, String] {
-  Ok(Rational { canonical: wire.text("exact", "parse", [wire.utf8("rational"), wire.utf8(text)])? })
+  Ok(Rational { canonical: call("parse", "rational", [text])? })
 }
 
 impl Rational {
@@ -127,31 +213,31 @@ impl Rational {
   }
 
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
-    Ok(wire.text("exact", "compare", [wire.utf8("rational"), wire.utf8(self.canonical), wire.utf8(other.canonical)])?.to_int().unwrap())
+    Ok(call("compare", "rational", [self.canonical, other.canonical])?.to_int().unwrap())
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "add", [wire.utf8("rational"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("add", "rational", [self.canonical, other.canonical])? })
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "sub", [wire.utf8("rational"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("sub", "rational", [self.canonical, other.canonical])? })
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "mul", [wire.utf8("rational"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("mul", "rational", [self.canonical, other.canonical])? })
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "div", [wire.utf8("rational"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("div", "rational", [self.canonical, other.canonical])? })
   }
 
   pub fn to_decimal(self: Self, scale: Int, rounding: Rounding) -> Result[Decimal, String] {
-    Ok(Decimal { canonical: wire.text("exact", "to_decimal", [wire.utf8("rational"), wire.utf8(self.canonical), wire.utf8(scale.to_string()), wire.utf8(mode(rounding))])? })
+    Ok(Decimal { canonical: call("to_decimal", "rational", [self.canonical, scale.to_string(), mode(rounding)])? })
   }
 
   pub fn to_bigfloat(self: Self, bits: Int, rounding: Rounding) -> Result[BigFloat, String] {
-    let value = wire.text("exact", "to_bigfloat", [wire.utf8("rational"), wire.utf8(self.canonical), wire.utf8(bits.to_string()), wire.utf8(mode(rounding))])?
+    let value = call("to_bigfloat", "rational", [self.canonical, bits.to_string(), mode(rounding)])?
     Ok(BigFloat { canonical: value, bits: bits })
   }
 
@@ -181,7 +267,7 @@ pub struct BigFloat {
 }
 
 pub fn bigfloat(text: String, bits: Int, rounding: Rounding) -> Result[BigFloat, String] {
-  let value = wire.text("exact", "parse", [wire.utf8("bigfloat"), wire.utf8(text), wire.utf8(bits.to_string()), wire.utf8(mode(rounding))])?
+  let value = call("parse", "bigfloat", [text, bits.to_string(), mode(rounding)])?
   Ok(BigFloat { canonical: value, bits: bits })
 }
 
@@ -199,7 +285,7 @@ impl BigFloat {
   }
 
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
-    Ok(wire.text("exact", "compare", [wire.utf8("bigfloat"), wire.utf8(self.canonical), wire.utf8(other.canonical)])?.to_int().unwrap())
+    Ok(call("compare", "bigfloat", [self.canonical, other.canonical])?.to_int().unwrap())
   }
 
   pub fn round(self: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
@@ -207,27 +293,27 @@ impl BigFloat {
   }
 
   pub fn add(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
-    let value = wire.text("exact", "add", [wire.utf8("bigfloat"), wire.utf8(self.canonical), wire.utf8(other.canonical), wire.utf8(bits.to_string()), wire.utf8(mode(rounding))])?
+    let value = call("add", "bigfloat", [self.canonical, other.canonical, bits.to_string(), mode(rounding)])?
     Ok(Self { canonical: value, bits: bits })
   }
 
   pub fn sub(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
-    let value = wire.text("exact", "sub", [wire.utf8("bigfloat"), wire.utf8(self.canonical), wire.utf8(other.canonical), wire.utf8(bits.to_string()), wire.utf8(mode(rounding))])?
+    let value = call("sub", "bigfloat", [self.canonical, other.canonical, bits.to_string(), mode(rounding)])?
     Ok(Self { canonical: value, bits: bits })
   }
 
   pub fn mul(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
-    let value = wire.text("exact", "mul", [wire.utf8("bigfloat"), wire.utf8(self.canonical), wire.utf8(other.canonical), wire.utf8(bits.to_string()), wire.utf8(mode(rounding))])?
+    let value = call("mul", "bigfloat", [self.canonical, other.canonical, bits.to_string(), mode(rounding)])?
     Ok(Self { canonical: value, bits: bits })
   }
 
   pub fn div(self: Self, other: Self, bits: Int, rounding: Rounding) -> Result[Self, String] {
-    let value = wire.text("exact", "div", [wire.utf8("bigfloat"), wire.utf8(self.canonical), wire.utf8(other.canonical), wire.utf8(bits.to_string()), wire.utf8(mode(rounding))])?
+    let value = call("div", "bigfloat", [self.canonical, other.canonical, bits.to_string(), mode(rounding)])?
     Ok(Self { canonical: value, bits: bits })
   }
 
   pub fn to_decimal(self: Self, scale: Int, rounding: Rounding) -> Result[Decimal, String] {
-    Ok(Decimal { canonical: wire.text("exact", "to_decimal", [wire.utf8("bigfloat"), wire.utf8(self.canonical), wire.utf8(scale.to_string()), wire.utf8(mode(rounding))])? })
+    Ok(Decimal { canonical: call("to_decimal", "bigfloat", [self.canonical, scale.to_string(), mode(rounding)])? })
   }
 }
 
@@ -236,7 +322,7 @@ pub struct Decimal {
 }
 
 pub fn decimal(text: String) -> Result[Decimal, String] {
-  Ok(Decimal { canonical: wire.text("exact", "parse", [wire.utf8("decimal"), wire.utf8(text)])? })
+  Ok(Decimal { canonical: call("parse", "decimal", [text])? })
 }
 
 impl Decimal {
@@ -249,28 +335,28 @@ impl Decimal {
   }
 
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
-    Ok(wire.text("exact", "compare", [wire.utf8("decimal"), wire.utf8(self.canonical), wire.utf8(other.canonical)])?.to_int().unwrap())
+    Ok(call("compare", "decimal", [self.canonical, other.canonical])?.to_int().unwrap())
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "add", [wire.utf8("decimal"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("add", "decimal", [self.canonical, other.canonical])? })
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "sub", [wire.utf8("decimal"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("sub", "decimal", [self.canonical, other.canonical])? })
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "mul", [wire.utf8("decimal"), wire.utf8(self.canonical), wire.utf8(other.canonical)])? })
+    Ok(Self { canonical: call("mul", "decimal", [self.canonical, other.canonical])? })
   }
 
   pub fn div(self: Self, other: Self, scale: Int, rounding: Rounding) -> Result[Self, String] {
-    let value = wire.text("exact", "div", [wire.utf8("decimal"), wire.utf8(self.canonical), wire.utf8(other.canonical), wire.utf8(scale.to_string()), wire.utf8(mode(rounding))])?
+    let value = call("div", "decimal", [self.canonical, other.canonical, scale.to_string(), mode(rounding)])?
     Ok(Self { canonical: value })
   }
 
   pub fn round(self: Self, scale: Int, rounding: Rounding) -> Result[Self, String] {
-    Ok(Self { canonical: wire.text("exact", "round", [wire.utf8("decimal"), wire.utf8(self.canonical), wire.utf8(scale.to_string()), wire.utf8(mode(rounding))])? })
+    Ok(Self { canonical: call("round", "decimal", [self.canonical, scale.to_string(), mode(rounding)])? })
   }
 
   // Digits after the decimal point: 2 for 12.30.
@@ -300,9 +386,8 @@ pub struct Interval {
 }
 
 fn bounds(op: String, values: Array[F64]) -> Result[Interval, String] {
-  let mut args = [wire.utf8("interval")]
-  for value in values { args = args.push(wire.utf8(value.to_string())) }
-  let text = wire.text("exact", op, args)?
+  let args = values.iter().map(fn(value: F64) { value.to_string() }).collect()
+  let text = call(op, "interval", args)?
   let parts = text.substring(1, text.len() - 1).unwrap().split(",")
   Ok(Interval { low: parts[0].to_f64().unwrap(), high: parts[1].to_f64().unwrap() })
 }

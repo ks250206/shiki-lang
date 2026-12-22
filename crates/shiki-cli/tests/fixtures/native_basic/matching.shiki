@@ -1,0 +1,27 @@
+// Matches that cover a whole width, or every length of an array, need no
+// wildcard; and `for` over ranges of characters.
+fn a(v: U8) -> Int { match v { 0..=127u8 => 1, 128u8..=255 => 2 } }
+fn b(xs: Array[Int]) -> Int { match xs { [] => 0, [x] => x, [x, .., y] => x + y } }
+fn c(v: Bool, n: I8) -> Int { match (v, n) { (true, -128i8..=0i8) => 1, (true, 1i8..=127i8) => 2, (false, _) => 3 } }
+fn e(n: U64) -> Int { match n { 0 => 1, 1u64..=18446744073709551615u64 => 2 } }
+fn f(xs: Array[String]) -> Option[String] { match xs { [.., l] => Some(l), [] => None } }
+fn main() effects { Console } {
+  println((a(0u8), a(127u8), a(128u8), a(255u8)))
+  println((b([]), b([4]), b([1, 2, 3])))
+  println((c(true, -5i8), c(true, 5i8), c(false, 5i8)))
+  println((e(0u64), e(18446744073709551615u64)))
+  println((f([]), f(["a", "b"])))
+  for c in 'a'..='e' { print(c.to_string()) }
+  for c in 'a'..<'c' { print(c.to_string()) }
+  println("")
+  for c in '\u{D7FE}'..='\u{E001}' { println(c.to_int()) }
+  println(('a'..='d').map(fn(c: Char) { c.to_int() }).collect())
+  println(('d'..='a').collect())
+  println([1, 2, 3].join("-") + [1.5, 2.0].join(", ") + [true, false].join("|") + ['a', 'b'].join("") + ["x", "y"].join("+"))
+  let none: Array[Int] = []
+  println("[" + none.join(",") + "]")
+  println((U8.try_from(300), U8.try_from(3), I8.try_from(-129), Int.try_from(5u8), "300".parse[U8](), "3".parse[I16](), "x".parse[Char](), "xy".parse[Char]()))
+  for s in ["ΑΣ", "ΑΣΑ", "Σ", " Σ", "Α.Σ", "ΑΣ.", "ΑΣ.Α", "ΟΔΥΣΣΕΥΣ ΣΑΣ", "1Σ"] { println((s.to_lower(), s.to_upper(), s.eq_ignore_case("ας"))) }
+  let small = Complex(5e-324, 5e-324)
+  println((small / small, Complex(1e300, 1e300) / Complex(1e300, 1e300), Complex(3.0, 4.0) / Complex(0.0, 1.0)))
+}

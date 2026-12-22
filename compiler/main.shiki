@@ -192,7 +192,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     match wasmgc.generate_wasi(sources, files, files, "") {
       Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
-        let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+        let prelude = ("<prelude>", await cli.full_prelude()?)
         match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "") {
           Ok(bytes) => print(wasmgc.hex(bytes)),
           Err(e) => return Err(e.message),

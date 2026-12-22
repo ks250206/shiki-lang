@@ -21,7 +21,7 @@ fn append(data: Array[Int], field: Array[Int]) -> Result[Array[Int], String] {
   let mut out = data.push(n % 256).push(n / 256 % 256).push(n / 65536 % 256).push(n / 16777216)
   for x in field {
     if x < 0 || x > 255 {
-      return Err("invalid byte")
+      return Err("byte outside 0..255")
     }
     out = out.push(x)
   }

@@ -113,6 +113,17 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 The JIT and development object generator support checked Int arithmetic, comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) Unsupported programs report SHK-B001. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
 
+With `--target native --pipeline core`, Stage 2 also compiles these basic operations. Results and diagnostics, including their positions, match the interpreter. ([ADR 0353](https://github.com/ks250206/shiki-lang/blob/main/specification/0353-native-basic-operations.md)) One difference remains: a `Map` or `Set` with enum keys is ordered by variant name in the interpreter and by declaration in native code.
+
+- `**`, `gcd`, `clamp` and the `checked_*` methods of `Int`, and the mathematical functions of `F64`.
+- Range-checked arithmetic on `U8` to `U64` and `I8` to `I32`, arithmetic on quantities and complex numbers, and the operators of `std.exact`.
+- `cmp`, `min`, `max` and sorting, which also follow your own `Ord` implementations.
+- `Array` and `Iterator` operations such as `sum`, `scan`, `windows`, `chunks`, `partition` and `group_by_key`.
+- `Map.from`, `Set.from`, `Deque`, `BinaryHeap`, `SortedMap` and `SortedSet`.
+- Format specifiers such as `{:>8.2f}`, and `panic`, `todo` and `unreachable`.
+
+`I128`, `U128`, `EnumSet`, `EnumMap`, `Soa`, `Simd`, linear algebra on `Tensor`, automatic differentiation and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 
 Development executables link the C99 runtime from `shiki-rt`. Only the compiler uses Cranelift. Console output requires no Regex or crypto libraries. The linker wrapper and executable startup both check the ABI version. If you see `SHK-B002` reporting an ABI mismatch, rebuild older objects with the same compiler. Pass `--format=json` to the executable for a JSON startup diagnostic. ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))

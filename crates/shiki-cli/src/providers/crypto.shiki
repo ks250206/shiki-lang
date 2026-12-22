@@ -1,78 +1,116 @@
 module std.crypto
 import std.wire
 
+// A provider returns only a status. Check the inputs here, in the order and
+// with the messages of the evaluator.
+fn check(inputs: Array[(Array[Int], Int, Int)]) -> Result[Unit, String] {
+  for (data, low, high) in inputs {
+    if data.len() < low || data.len() > high { return Err("invalid cryptographic input length") }
+    for b in data {
+      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    }
+  }
+  Ok(())
+}
+
+fn verified(op: String, inputs: Array[Array[Int]]) -> Result[Bool, String] {
+  let result = wire.call("crypto", op, inputs)?
+  Ok(result[0] == 1)
+}
+
 pub fn hmac_sha256(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  check([(key, 1, 65536), (message, 0, 65536)])?
   wire.call("crypto", "hmac_sha256", [key, message])
 }
 
 pub fn hmac_sha256_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
-  let result = wire.call("crypto", "hmac_sha256_verify", [key, message, tag])?
-  Ok(result[0] == 1)
+  check([(key, 1, 65536), (message, 0, 65536), (tag, 32, 32)])?
+  verified("hmac_sha256_verify", [key, message, tag])
 }
 
 pub fn hmac_sha512(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  check([(key, 1, 65536), (message, 0, 65536)])?
   wire.call("crypto", "hmac_sha512", [key, message])
 }
 
 pub fn hmac_sha512_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
-  let result = wire.call("crypto", "hmac_sha512_verify", [key, message, tag])?
-  Ok(result[0] == 1)
+  check([(key, 1, 65536), (message, 0, 65536), (tag, 64, 64)])?
+  verified("hmac_sha512_verify", [key, message, tag])
 }
 
 pub fn hkdf_sha256(ikm: Array[Int], salt: Array[Int], info: Array[Int], length: Int) -> Result[Array[Int], String] {
+  check([(ikm, 1, 65536), (salt, 0, 65536), (info, 0, 65536)])?
+  if length < 1 || length > 8160 { return Err("expected HKDF output length in 1..8160") }
   wire.call("crypto", "hkdf_sha256", [ikm, salt, info, wire.utf8(length.to_string())])
 }
 
 pub fn aes256gcm_seal(key: Array[Int], nonce: Array[Int], aad: Array[Int], plaintext: Array[Int]) -> Result[Array[Int], String] {
+  check([(key, 32, 32), (nonce, 12, 12), (aad, 0, 65536), (plaintext, 0, 65520)])?
   wire.call("crypto", "aes256gcm_seal", [key, nonce, aad, plaintext])
 }
 
 pub fn aes256gcm_open(key: Array[Int], nonce: Array[Int], aad: Array[Int], ciphertext: Array[Int]) -> Result[Array[Int], String] {
-  wire.call("crypto", "aes256gcm_open", [key, nonce, aad, ciphertext])
+  check([(key, 32, 32), (nonce, 12, 12), (aad, 0, 65536), (ciphertext, 16, 65536)])?
+  wire.call("crypto", "aes256gcm_open", [key, nonce, aad, ciphertext]).map_err(fn(_: String) { "AES-GCM authentication failed" })
 }
 
 pub fn ed25519_public(seed: Array[Int]) -> Result[Array[Int], String] {
+  check([(seed, 32, 32)])?
   wire.call("crypto", "ed25519_public", [seed])
 }
 
 pub fn ed25519_sign(seed: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  check([(seed, 32, 32), (message, 0, 65536)])?
   wire.call("crypto", "ed25519_sign", [seed, message])
 }
 
 pub fn ed25519_verify(public_key: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
-  let result = wire.call("crypto", "ed25519_verify", [public_key, message, signature])?
-  Ok(result[0] == 1)
+  check([(public_key, 32, 32), (message, 0, 65536), (signature, 64, 64)])?
+  verified("ed25519_verify_portable", [public_key, message, signature])
+}
+
+pub fn password_hash(password: Array[Int], salt: Array[Int]) -> Result[Array[Int], String] {
+  check([(password, 1, 1024), (salt, 16, 16)])?
+  wire.call("crypto", "pbkdf2_sha256", [password, salt, wire.utf8("600000")])
+}
+
+pub fn password_verify(password: Array[Int], salt: Array[Int], digest: Array[Int]) -> Result[Bool, String] {
+  check([(password, 1, 1024), (salt, 16, 16), (digest, 32, 32)])?
+  verified("pbkdf2_sha256_verify", [password, salt, wire.utf8("600000"), digest])
 }
 
 pub struct HkdfOptions { pub salt: Array[Int], pub info: Array[Int], pub length: Int }
 pub struct AeadKey { pub key: Array[Int], pub aad: Array[Int] }
 
 pub fn hkdf_sha256_with(ikm: Array[Int], opts: HkdfOptions) -> Result[Array[Int], String] {
-  wire.call("crypto", "hkdf_sha256", [ikm, opts.salt, opts.info, wire.utf8(opts.length.to_string())])
+  hkdf_sha256(ikm, opts.salt, opts.info, opts.length)
 }
 
 pub fn aes256gcm_seal_with(plaintext: Array[Int], aead: AeadKey, nonce: Array[Int]) -> Result[Array[Int], String] {
-  wire.call("crypto", "aes256gcm_seal", [aead.key, nonce, aead.aad, plaintext])
+  aes256gcm_seal(aead.key, nonce, aead.aad, plaintext)
 }
 
 pub fn aes256gcm_open_with(ciphertext: Array[Int], aead: AeadKey, nonce: Array[Int]) -> Result[Array[Int], String] {
-  wire.call("crypto", "aes256gcm_open", [aead.key, nonce, aead.aad, ciphertext])
+  aes256gcm_open(aead.key, nonce, aead.aad, ciphertext)
+}
+
+fn signed(op: String, inputs: Array[Array[Int]]) -> Result[Array[Int], String] {
+  check(inputs.iter().map(fn(data: Array[Int]) { (data, 0, 65536) }).collect())?
+  wire.call("crypto", op, inputs).map_err(fn(_: String) { "invalid JOSE key or signature" })
 }
 
 pub fn rs256_sign(private_der: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
-  wire.call("crypto", "rs256_sign", [private_der, message])
+  signed("rs256_sign", [private_der, message])
 }
 
 pub fn rs256_verify(n: Array[Int], e: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
-  let result = wire.call("crypto", "rs256_verify", [n, e, message, signature])?
-  Ok(result[0] == 1)
+  Ok(signed("rs256_verify", [n, e, message, signature])? == [1])
 }
 
 pub fn es256_sign(scalar: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
-  wire.call("crypto", "es256_sign", [scalar, message])
+  signed("es256_sign", [scalar, message])
 }
 
 pub fn es256_verify(public_key: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
-  let result = wire.call("crypto", "es256_verify", [public_key, message, signature])?
-  Ok(result[0] == 1)
+  Ok(signed("es256_verify", [public_key, message, signature])? == [1])
 }

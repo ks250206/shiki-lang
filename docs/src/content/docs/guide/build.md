@@ -112,6 +112,17 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` の出力は Cranelift だけが扱います。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
 
+`--target native --pipeline core` では、次の基本操作も Stage 2 がそのまま変換します。結果、診断の文面と位置はインタプリタと同じです（[ADR 0353](https://github.com/ks250206/shiki-lang/blob/main/specification/0353-native-basic-operations.md)）。ただし、列挙型をキーにした `Map`・`Set` の並びは、インタプリタではバリアント名の順、ネイティブでは宣言の順になります。
+
+- `Int` の `**`・`gcd`・`clamp`・`checked_*` などと、`F64` の数学関数。
+- `U8`〜`U64` と `I8`〜`I32` の範囲検査付き演算、単位付きの数と複素数の演算、`std.exact` の演算子。
+- `cmp`・`min`・`max` と整列。利用者が実装した `Ord` にも従います。
+- `sum`・`scan`・`windows`・`chunks`・`partition`・`group_by_key` など、`Array` と `Iterator` の操作。
+- `Map.from`・`Set.from`・`Deque`・`BinaryHeap`・`SortedMap`・`SortedSet`。
+- `{:>8.2f}` のような書式指定、`panic`・`todo`・`unreachable`。
+
+`I128`・`U128`、`EnumSet`・`EnumMap`・`Soa`・`Simd`、`Tensor` の線形代数、自動微分、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
+
 ネイティブ AOT では、配列・構造体・列挙型・`Map` の比較を含む `assert` が失敗すると、比較式の位置に左右の値を表示します。各値は先頭 80 文字までで、続きがあるときは `...` が付きます。左右の式は左から順に 1 回ずつ評価し、失敗時だけ表示用の文字列を作ります。
 
 開発用の実行ファイルには `shiki-rt` の C99 ランタイムをリンクします。Cranelift はコンパイラだけが使用します。Console 出力には Regex や暗号のライブラリは不要です。リンク前と起動時に ABI の版を照合し、不一致なら `SHK-B002` で停止します。古いオブジェクトは同じコンパイラで再生成してください。起動時の診断も `--format=json` で取得できます。 ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))
