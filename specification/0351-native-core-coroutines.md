@@ -116,7 +116,8 @@ SHK-R003 で停止する。この差を残さないため、`yield` の時点で
 動的な async メソッド、async クロージャ、結合子を直接の子にする結合子
 （`Task.timeout(a, Task.join(...))` など）と結合子の子にする `Task.all`、Channel（#589）、
 2〜32 個以外の子を持つ結合子、静かに走る子から Console を使う同期関数・同期メソッド・
-クロージャの呼び出し（その出力はバッファを通らない）、`yield` をまたぐ `defer` と
+クロージャの呼び出しと `Stdout` への `Io.write`（その出力はバッファを通らない）、
+`yield` をまたぐ `defer` と
 `errdefer`、引数を持つ `main`。静かに走る子の `print` と `println` は、`Bytes` を含めて
 すべてバッファを通る。
 

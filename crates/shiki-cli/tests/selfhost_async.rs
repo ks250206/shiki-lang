@@ -267,6 +267,19 @@ async fn main() effects {{ Async, Clock, Console }} {{
         "fn apply[E](f: fn() -> Int effects { | E }) -> Int effects { | E } { f() }",
         r#"apply(fn() effects { Console } { println("callback"); 2 })"#,
     );
+    let stdout = quiet_child(
+        "",
+        r#"let out = (await Io.stdout()).unwrap()
+  let _ = await Io.write(out, "direct")
+  2"#,
+    );
+    let writer = quiet_child(
+        r#"async fn send[W: Writer](out: W) -> Int effects { Async } {
+  let _ = await Io.write(out, "generic")
+  2
+}"#,
+        "let out = (await Io.stdout()).unwrap()\n  await send(out)",
+    );
     for (source, code, expected) in [
         (
             "async fn work(n: Int) -> Int effects { Async, Clock } {\n  await Task.sleep(n)\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await Task.timeout(5, Task.join([work(1), work(2)])))\n}\n",
@@ -312,6 +325,16 @@ async fn main() effects {{ Async, Clock, Console }} {{
             "Console output of a synchronous call in a task-group child",
         ),
         (
+            stdout.as_str(),
+            "SHK-B001",
+            "Io.write to stdout in a task-group child",
+        ),
+        (
+            writer.as_str(),
+            "SHK-B001",
+            "Io.write to stdout in a task-group child",
+        ),
+        (
             "generator fn g() -> Stream[Int] {\n  yield 1\n}\n\nfn main() effects { Console } {\n  let s = g()\n  println(s.next())\n}\n",
             "SHK-T001",
             "generator fn must declare an Iterator[T] result",
@@ -338,5 +361,13 @@ async fn main() effects {{ Async, Clock, Console }} {{
             stderr.contains(code) && stderr.contains(expected),
             "{stderr}"
         );
+        if let Some((before, _)) = source.split_once("Io.write(") {
+            let line = before.lines().count();
+            let column = before.lines().last().unwrap().len() + 1;
+            assert!(
+                stderr.contains(&format!("main.shiki:{line}:{column}:")),
+                "{stderr}"
+            );
+        }
     }
 }

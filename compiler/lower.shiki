@@ -2582,6 +2582,13 @@ fn awaited_with(cx: Context, initial: State, id: Int, child: Int, expected: Opti
   }
   for (i, op) in shapes.imports(cx.p.table).iter().enumerate() {
     if op.1 == n.text {
+      // A host write bypasses the child's stdout buffer. The inferred
+      // argument type already includes the substitution for a generic Writer.
+      if let Some(co) = cx.co {
+        if co.quiet && n.text == "Io.write" && ts[0] == types.Ty.TyNamed("@host::Stdout", []) {
+          return Err(coro_reject(hir.span(cx.file, n.span), "Io.write to stdout in a task-group child"))
+        }
+      }
       return emit(cx, s, at, ty, Op.Perform(i + 3, args))
     }
   }
