@@ -525,6 +525,33 @@ fn main() effects { Console } {
 }
 "#;
     verify_source_parity(dir, stage, "b2_default_impls_json", b2_defaults_json);
+    // R5-B1: user-declared `struct T` with inherent `fn default() -> Self` must
+    // not collide with the generated `<prefix>_default` helper's type parameter.
+    let r5_struct_t_default = r#"@derive(Eq)
+struct T {
+  x: Int,
+}
+impl T {
+  fn default() -> Self { T { x: 99 } }
+}
+@derive(Default, Eq)
+struct Limits {
+  max: Int = 100,
+  label: String = "default-limit",
+}
+@derive(Eq)
+struct Holder {
+  @serde(default) limits: Limits,
+  name: String,
+}
+fn main() effects { Console } {
+  let h: Holder = Json.decode("{\"name\":\"ok\"}").unwrap()
+  println((T.default().x, h))
+  assert T.default().x == 99
+  assert h.limits.max == 100 && h.limits.label == "default-limit"
+}
+"#;
+    verify_source_parity(dir, stage, "r5_b1_struct_t_default", r5_struct_t_default);
     if providers {
         let b2_defaults_ty = r#"@derive(Eq)
 struct Limits {

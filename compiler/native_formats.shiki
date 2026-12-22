@@ -2861,7 +2861,9 @@ fn specialize_module(
   code += lexer.slice(src.chars, last_end, src.chars.len())
   let defs_text = gen.defs.join("")
   let def_helper = if defs_text.contains(prefix + "_default[") {
-    "\nfn " + prefix + "_default[T: Default]() -> T { T.default() }\n"
+    let mut tp = "SkDefault"
+    while text.contains(tp) || defs_text.contains(tp) { tp += "_" }
+    "\nfn " + prefix + "_default[" + tp + ": Default]() -> " + tp + " { " + tp + ".default() }\n"
   } else { "" }
   Some((key, code + def_helper + defs_text))
 }
