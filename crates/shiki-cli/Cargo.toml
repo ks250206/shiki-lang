@@ -49,6 +49,8 @@ hmac_crate = { package = "hmac", version = "0.12" }
 hkdf_crate = { package = "hkdf", version = "0.12" }
 pbkdf2_crate = { package = "pbkdf2", version = "0.12", default-features = false, features = ["hmac"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize", "fast", "signature"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [features]
 http3 = ["shiki-interpreter/http3"]
@@ -270,6 +272,10 @@ path = "tests/selfhost_async.rs"
 [[test]]
 name = "selfhost_sync"
 path = "tests/selfhost_sync.rs"
+
+[[test]]
+name = "selfhost_net"
+path = "tests/selfhost_net.rs"
 
 [[test]]
 name = "selfhost_bench"

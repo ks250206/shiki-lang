@@ -19,6 +19,8 @@ use std::{
 
 pub const DEADLOCK: &CStr = c"deadlock: every task is waiting on a channel or lock";
 pub const TIMEOUT: &CStr = c"timeout";
+/// `Http.while_open` is the only scope that ends with a resource.
+const ENDED: &CStr = c"HTTP server closed";
 const STACK: usize = 16 << 20;
 /// Workers, timers and threads blocked in a synchronous await together.
 const THREADS: usize = 512;
@@ -98,6 +100,13 @@ pub enum Body {
         state: Option<Item>,
     },
     Atomic(i64),
+    /// Something outside the program ends the wait: an I/O completion, or
+    /// the end of a server (`signalled`). `scopes` are the groups it stops.
+    Event {
+        signalled: bool,
+        scopes: Vec<u64>,
+        io: bool,
+    },
 }
 
 pub struct Resource {
@@ -125,6 +134,8 @@ pub enum Kind {
     Select,
     Timeout,
     Guard,
+    /// One child, stopped with `ENDED` when the event `gate` is signalled.
+    Until,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,6 +185,9 @@ struct Task {
     group: Option<Group>,
     out: Vec<u8>,
     wake: Option<Arc<Condvar>>,
+    /// Wakes the thread of a running task that waits for I/O, so that it
+    /// sees a cancellation at once.
+    interrupt: Option<std::task::Waker>,
 }
 
 #[derive(Default)]
@@ -193,6 +207,10 @@ pub struct State {
     relief: Option<(u64, u64)>,
     polls: u64,
     running: usize,
+    /// Live I/O events, and threads that wait for I/O inside a synchronous
+    /// call. Their completion can make a parked task ready, so no wait is a
+    /// deadlock while there is one.
+    external: usize,
     peak: usize,
     idle: usize,
     threads: usize,
@@ -443,6 +461,7 @@ impl State {
             group: None,
             out: vec![],
             wake: None,
+            interrupt: None,
         });
         let group = self.group(parent);
         group.children.push(child);
@@ -460,7 +479,7 @@ impl State {
         else {
             return false;
         };
-        let single = matches!(kind, Kind::Timeout | Kind::Guard);
+        let single = matches!(kind, Kind::Timeout | Kind::Guard | Kind::Until);
         if width == 0 || single && group.children.len() != 1 {
             return false;
         }
@@ -499,9 +518,96 @@ impl State {
                     }
                 }
             }
+            Kind::Until => {
+                let gate = group.gate;
+                match self.body(gate) {
+                    Some(Body::Event {
+                        signalled: false,
+                        scopes,
+                        ..
+                    }) => scopes.push(id),
+                    _ => {
+                        self.group(id).error = Some(ENDED);
+                        return self.stop(id);
+                    }
+                }
+            }
             _ => {}
         }
         self.launch(id);
+    }
+
+    /// End the scopes of an event. Later waits on it end at once.
+    pub fn signal(&mut self, handle: u64) -> bool {
+        let Some(Body::Event {
+            signalled, scopes, ..
+        }) = self.body(handle)
+        else {
+            return false;
+        };
+        *signalled = true;
+        for id in std::mem::take(scopes) {
+            let group = self.group(id);
+            if group.phase == Phase::Running && group.error.is_none() {
+                group.error = Some(ENDED);
+            }
+            self.stop(id);
+        }
+        true
+    }
+
+    /// How many children one more group of `id` may run at the same time:
+    /// the limit of 32 shared with every group around it (ADR 0069).
+    pub fn width(&self, mut id: u64) -> usize {
+        let mut limit = 32;
+        while let Some(task) = self.tasks.get(id) {
+            if task.parent == 0 {
+                break;
+            }
+            id = task.parent;
+            let group = self.tasks.get(id).and_then(|t| t.group.as_ref());
+            limit /= group.map_or(1, |g| g.width.min(g.children.len()).max(1));
+        }
+        limit
+    }
+
+    /// Whether `id` was asked to stop and has not been told by a poll.
+    pub fn cancelled(&self, id: u64) -> bool {
+        self.tasks.get(id).is_some_and(|t| {
+            // SAFETY: the flag outlives the task by the spawn contract. The
+            // root task has none.
+            !t.flag.is_null() && unsafe { (*t.flag).load(Ordering::Acquire) } != 0
+        })
+    }
+
+    /// The thread of `id` waits for I/O inside a synchronous call. Another
+    /// one may take its place until `resumed`.
+    pub fn waiting(&mut self, id: u64, waker: std::task::Waker) {
+        self.external += 1;
+        if let Some(task) = self.tasks.get_mut(id) {
+            task.interrupt = Some(waker);
+            if task.parent != 0 {
+                self.running -= 1;
+            }
+        }
+    }
+
+    pub fn resumed(&mut self, id: u64) {
+        self.external -= 1;
+        if let Some(task) = self.tasks.get_mut(id) {
+            task.interrupt = None;
+            if task.parent != 0 {
+                self.running += 1;
+            }
+        }
+    }
+
+    /// Forget a wait that ended before the task suspended.
+    pub fn unpark(&mut self, id: u64) {
+        if self.tasks.get(id).is_some() {
+            self.unregister(id);
+            self.task(id).woken = false;
+        }
     }
 
     /// Start the next `width` children. A later batch waits for the whole
@@ -572,7 +678,13 @@ impl State {
         // SAFETY: the flag outlives the task by the spawn contract.
         let interrupt = |t: &Task| unsafe { (*t.flag).store(1, Ordering::Release) };
         match task.status {
-            Status::Running => interrupt(task),
+            Status::Running => {
+                interrupt(task);
+                // Only unparks a thread, so it is safe under the lock.
+                if let Some(waker) = &task.interrupt {
+                    waker.wake_by_ref();
+                }
+            }
             Status::Blocked => {
                 interrupt(task);
                 self.stop(id);
@@ -588,9 +700,14 @@ impl State {
         self.disarm(id);
         let group = self.group(id);
         group.phase = Phase::Settled;
-        let (gate, permit) = (group.gate, std::mem::take(&mut group.permit));
-        if permit {
+        let (kind, gate) = (group.kind, group.gate);
+        if std::mem::take(&mut group.permit) {
             self.unlock(gate);
+        }
+        if kind == Kind::Until
+            && let Some(Body::Event { scopes, .. }) = self.body(gate)
+        {
+            scopes.retain(|&scope| scope != id);
         }
         let task = self.task(id);
         match task.status {
@@ -714,7 +831,11 @@ impl State {
                 _ => {}
             }
         }
-        if self.queue.is_empty() && self.running == 0 && self.timers.is_empty() {
+        if self.queue.is_empty()
+            && self.running == 0
+            && self.external == 0
+            && self.timers.is_empty()
+        {
             self.deadlock();
         }
         self.relieve();
@@ -779,7 +900,7 @@ impl State {
             }
             if let Some(group) = &task.group
                 && group.phase == Phase::Running
-                && group.gate != 0
+                && group.kind == Kind::Guard
                 && !group.permit
             {
                 gated.push(id);
@@ -835,6 +956,9 @@ impl State {
     // ---- resources ---------------------------------------------------------
 
     pub fn insert(&mut self, body: Body) -> u64 {
+        if let Body::Event { io: true, .. } = body {
+            self.external += 1;
+        }
         self.resources.insert(Resource {
             refs: 1,
             waiters: vec![],
@@ -871,6 +995,7 @@ impl State {
                 }
                 self.release(topic);
             }
+            Body::Event { io, .. } => self.external -= usize::from(io),
             Body::Atomic(_) => {}
         }
         true
@@ -889,7 +1014,8 @@ impl State {
         for &(handle, depth) in &offer.edges {
             match self.body(handle) {
                 Some(Body::Receiver { topic, .. }) => edges.push((*topic, depth)),
-                Some(Body::Gate { state: None, .. } | Body::Atomic(_)) | None => {}
+                Some(Body::Gate { state: None, .. } | Body::Atomic(_) | Body::Event { .. })
+                | None => {}
                 Some(_) => edges.push((handle, depth)),
             }
         }
@@ -1108,6 +1234,7 @@ pub fn open(callbacks: Callbacks, workers: usize) -> Option<u64> {
         group: None,
         out: vec![],
         wake: None,
+        interrupt: None,
     };
     Some(state.tasks.insert(root))
 }

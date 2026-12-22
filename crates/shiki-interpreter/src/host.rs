@@ -1,6 +1,7 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::{codec::Shape, value::Value};
 mod ai;
+mod bound;
 mod c;
 mod cli;
 mod database;
@@ -23,6 +24,7 @@ pub(crate) use web::server_stop;
 mod webrtc;
 mod websocket;
 pub(crate) mod wit;
+use bound::Bound;
 use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
@@ -108,28 +110,6 @@ pub struct Policy {
     c_functions: std::collections::BTreeMap<String, c::Grant>,
     wit: Option<PathBuf>,
     wit_modules: std::collections::BTreeMap<String, wit::Grant>,
-}
-
-// Validate both Policy::load and direct serde deserialization, before
-// converting to a duration or allocating a buffer.
-#[derive(Deserialize)]
-#[serde(try_from = "usize")]
-struct Bound<const DEFAULT: usize, const MAX: usize>(usize);
-
-impl<const D: usize, const M: usize> Default for Bound<D, M> {
-    fn default() -> Self {
-        Self(D)
-    }
-}
-impl<const D: usize, const M: usize> TryFrom<usize> for Bound<D, M> {
-    type Error = String;
-    fn try_from(n: usize) -> std::result::Result<Self, String> {
-        if (1..=M).contains(&n) {
-            Ok(Self(n))
-        } else {
-            Err(format!("expected a limit in 1..={M}"))
-        }
-    }
 }
 
 #[derive(Clone, Default)]
@@ -418,6 +398,11 @@ impl Control {
         for mut t in timers {
             *t -= step;
         }
+    }
+
+    /// Between two attempts of a call that polls for a lock.
+    pub fn pause(&self, wait: Duration) {
+        std::thread::sleep(wait);
     }
 
     pub fn cancelled(&self) -> bool {
@@ -1074,46 +1059,11 @@ fn query(
     control: &Control,
     schema: Option<&Shape>,
 ) -> Result<Value> {
-    use rusqlite::{
-        Connection,
-        hooks::{AuthAction, AuthContext, Authorization},
-        limits::Limit,
-    };
-    let mut db = Connection::open_in_memory()?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LIMIT as i32)?;
-    db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, LIMIT as i32)?;
-    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::Select | AuthAction::Read { .. } => Authorization::Allow,
-        AuthAction::Function {
-            function_name: "sum" | "min" | "max" | "count" | "abs",
-        } => Authorization::Allow,
-        _ => Authorization::Deny,
-    }))?;
-    let guard = control.clone();
-    let mut remaining = 1000;
-    db.progress_handler(
-        1000,
-        Some(move || {
-            remaining -= 1;
-            remaining <= 0 || guard.cancelled()
-        }),
-    )?;
-    let mut stmt = db.prepare(sql)?;
-    if !stmt.readonly() {
-        return Err("expected a read-only query".into());
+    let db = database::memory(control)?;
+    match schema {
+        Some(shape) => structured::rows(&mut database::readable(&db, sql)?, args, shape, control),
+        None => database::single(&db, sql, args).map(int),
     }
-    if let Some(shape) = schema {
-        return structured::rows(&mut stmt, args, shape, control);
-    }
-    if stmt.column_count() != 1 {
-        return Err("expected one read-only column".into());
-    }
-    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
-    let n = rows.next()?.ok_or("missing row")?.get(0)?;
-    if rows.next()?.is_some() {
-        return Err("expected one row".into());
-    }
-    Ok(int(n))
 }
 
 // The flat canonical ABI for the single WIT scalar signature is (i64) -> i64.

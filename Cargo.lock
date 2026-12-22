@@ -3134,6 +3134,8 @@ dependencies = [
  "object 0.40.0",
  "pathdiff",
  "pbkdf2",
+ "rcgen",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",
@@ -3165,6 +3167,30 @@ dependencies = [
 [[package]]
 name = "shiki-host-providers"
 version = "0.9.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "jiff",
+ "rcgen",
+ "rusqlite",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "webpki-roots",
+ "zeroize",
+]
 
 [[package]]
 name = "shiki-interpreter"

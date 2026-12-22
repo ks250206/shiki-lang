@@ -830,11 +830,14 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
     }
 
     // Runner validation can fail after the host has accepted a handoff.
-    fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Tcp.connect("127.0.0.1:1") }"#).unwrap();
+    fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Http2.connect("localhost", "127.0.0.1:1") }"#).unwrap();
     let denied = build_to(&explain, "auto", true, "failed.exe");
     assert_eq!(denied.status.code(), Some(1), "{denied:?}");
     let d: Value = serde_json::from_slice(&denied.stderr).unwrap();
-    assert_eq!(d["message"], "Tcp.connect requires the native interpreter");
+    assert_eq!(
+        d["message"],
+        "Http2.connect requires the native interpreter"
+    );
     assert_eq!(
         event("auto", "legacy_fallback")["reason"],
         "core_unsupported"
@@ -1434,7 +1437,9 @@ fn unified_cli() {
     fs::write(&main, "fn main() effects { Console } { println(42) }\n").unwrap();
     fs::write(dir.join("net.json"), r#"{"network":["127.0.0.1:80"]}"#).unwrap();
     fs::write(dir.join("env.json"), r#"{"environment":["HOME"]}"#).unwrap();
-    for (target, path) in [("native", "net.json"), ("wasm", "net.json")] {
+    // Tier 2 of #590: no native program has these operations yet.
+    fs::write(dir.join("http3.json"), r#"{"http3":["127.0.0.1:80"]}"#).unwrap();
+    for (target, path) in [("native", "http3.json"), ("wasm", "net.json")] {
         let (a, b) = pair(
             &[
                 "run",

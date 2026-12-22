@@ -197,32 +197,17 @@ static const char *utf8_error(const Bytes *b) {
     return NULL;
 }
 
-// A child that stops reading must not end the program. The last of the
-// children that run at the same time restores the action.
-static void child_pipes(int change) {
-    static struct sigaction previous;
-    static int running;
-    struct sigaction ignore;
-    memset(&ignore, 0, sizeof ignore);
-    ignore.sa_handler = SIG_IGN;
-    host_lock();
-    if (change > 0 && !running) sigaction(SIGPIPE, &ignore, &previous);
-    running += change;
-    if (!running) sigaction(SIGPIPE, &previous, NULL);
-    host_unlock();
-}
-
 static const char *process_execute(Context *ctx, Frame *f, char **argv, char **envp, const char *cwd,
                                    int detailed, Slot input, Slot *v) {
     static const char type[] = "ProcessOutput\0000\0code\0002\0stderr\0001\0stdout\0";
     Child child = {0};
     const char *error = child_start(argv, envp, cwd, detailed, &child);
     if (error) return error;
-    child_pipes(1);
+    host_pipes(1);
     Bytes out = {0}, err = {0};
     int status = 0;
     error = child_run(ctx, &child, input, &out, &err, &status);
-    child_pipes(-1);
+    host_pipes(-1);
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (error || (error = utf8_error(&out)) || (error = utf8_error(&err))) {}
     else if (!detailed && code) error = "nonzero exit status";

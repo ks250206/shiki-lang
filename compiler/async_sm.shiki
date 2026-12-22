@@ -50,7 +50,20 @@ pub const CANCEL: Int = -1
 pub const SUSPENDING: Array[String] = [
   "Task.sleep", "Task.all", "Task.join", "Task.zip", "Task.select", "Task.timeout",
   "Channel.send", "Channel.recv", "Channel.select", "Channel.select_from",
-  "Watch.changed", "Broadcast.recv", "Mutex.with", "Semaphore.with"
+  "Watch.changed", "Broadcast.recv", "Mutex.with", "Semaphore.with", "Http.while_open"
+]
+
+// Network operations that wait for a peer (ADR 0349). A coroutine suspends
+// in them. Elsewhere, also in a cleanup, the thread of the task waits and
+// the executor lets another one run tasks meanwhile.
+pub const NETWORK: Array[String] = [
+  "Dns.resolve", "Tcp.exchange", "Tcp.connect", "Tcp.connect_tls", "Tcp.read", "Tcp.recv", "Tcp.recv_binary",
+  "Tcp.recv_text", "Tcp.send", "Tcp.write", "Tcp.send_binary", "Tcp.send_text", "Tcp.next", "Udp.send_to",
+  "Udp.recv_from", "Http.get", "Http.request", "Http.connect", "Http.send", "Http.accept", "Http.close",
+  "Http.shutdown", "Http.drain", "Https.get", "Https.request", "Https.connect", "WebSocket.exchange",
+  "WebSocket.connect", "WebSocket.connect_tls", "WebSocket.accept", "WebSocket.accept_tls", "WebSocket.send",
+  "WebSocket.send_text", "WebSocket.send_binary", "WebSocket.recv", "WebSocket.recv_text",
+  "WebSocket.recv_binary", "WebSocket.next", "WebSocket.close"
 ]
 
 // The coroutines of a package, as indices of `hir.Package.functions`:
@@ -155,7 +168,7 @@ pub fn plan(p: hir.Package) -> Plan {
       if arena[n].kind != Syntax.Expr(ExprKind.Unary("await")) { continue }
       let child = arena[n].children[0]
       match arena[child].kind {
-        Syntax.Expr(ExprKind.Call(name)) if SUSPENDING.contains(name.text) => { frames = frames.insert(i) },
+        Syntax.Expr(ExprKind.Call(name)) if SUSPENDING.contains(name.text) || NETWORK.contains(name.text) => { frames = frames.insert(i) },
         _ => {
           for c in callees(p, file, arena, child) {
             if !targets.contains(c) { targets = targets.push(c) }

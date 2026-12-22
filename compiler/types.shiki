@@ -537,7 +537,7 @@ pub fn named(name: String, args: Array[Ty]) -> Ty {
       "StrView" => Ty.TyStrView,
       // Host signatures use the same internal identity as builtin annotations.
       // An entry-module declaration can use the unqualified spelling.
-      "FileReader" | "FileWriter" | "FileLines" | "CsvRecords" | "ByteBuffer" | "Stdin" | "Stdout" | "Stderr" | "FileMetadata" | "ProcessOutput" | "Platform" => Ty.TyNamed("@host::" + name, []),
+      "FileReader" | "FileWriter" | "FileLines" | "CsvRecords" | "ByteBuffer" | "Stdin" | "Stdout" | "Stderr" | "FileMetadata" | "ProcessOutput" | "Platform" | "HttpClient" | "HttpServer" | "HttpExchange" | "TcpStream" | "TcpChunks" | "UdpSocket" | "WebSocket" | "WebSocketMessages" | "DbTransaction" => Ty.TyNamed("@host::" + name, []),
       "F16" => Ty.TyNarrow(name),
       "BF16" => Ty.TyNarrow(name),
       "F32" => Ty.TyNarrow(name),

@@ -5,7 +5,54 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# The archive is linked only into programs that start tasks or use a
-# synchronization primitive (ADR 0352). It depends on the standard library.
+# The archive is linked only into programs that start tasks, use a
+# synchronization primitive (ADR 0352) or perform a network or database
+# operation (ADR 0349). A program links the sections it reaches, so every
+# feature has entry points of its own and no table names them all.
 [lib]
 crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["tasks", "net", "http", "tls", "https", "websocket", "sql", "db"]
+# Tasks, channels and locks need only the standard library.
+tasks = []
+# Tcp, Udp and Dns.
+net = ["dep:tokio", "dep:serde", "dep:serde_json", "dep:ipnet", "dep:rustls-pki-types", "dep:socket2"]
+# Http over plain TCP.
+http = ["net", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
+# Tcp.connect_tls and the policy's certificates.
+tls = ["net", "dep:tokio-rustls", "dep:webpki-roots"]
+# Https and HTTP/2 by ALPN.
+https = ["http", "tls"]
+# WebSocket, and its TLS operations together with `tls`.
+websocket = ["net", "dep:tokio-tungstenite", "dep:futures-util"]
+# Sql on SQLite.
+sql = ["dep:rusqlite", "dep:serde", "dep:serde_json"]
+# Db on SQLite and PostgreSQL.
+db = ["sql", "tls", "dep:base64", "dep:hex", "dep:jiff", "dep:sha2", "dep:zeroize", "dep:getrandom"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io-util", "macros", "sync"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+ipnet = { version = "2.12", optional = true }
+rustls-pki-types = { version = "1", optional = true }
+socket2 = { version = "0.6", optional = true }
+hyper = { version = "1", features = ["http1", "http2", "client", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "hooks", "limits"], optional = true }
+base64 = { version = "0.23", optional = true }
+hex = { version = "0.4", optional = true }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
+sha2 = { version = "0.10", optional = true }
+zeroize = { version = "1.9", optional = true }
+getrandom = { version = "0.4", optional = true }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tempfile = "3"

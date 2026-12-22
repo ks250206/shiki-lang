@@ -705,41 +705,16 @@ impl<M: Module> Slots<'_, '_, M> {
                 let Shape::Record(names) = &adt.shape else {
                     unreachable!()
                 };
-                let name = adt
-                    .item
-                    .name
-                    .rsplit("::")
-                    .next()
-                    .unwrap()
-                    .rsplit('@')
-                    .next()
-                    .unwrap();
-                if matches!(name, "WgMap" | "WgSet")
-                    && names.len() == 1
-                    && (adt.item.name.starts_with("std::wasmgc_prelude::")
-                        || adt.item.name.starts_with("<prelude>::"))
-                {
-                    data.push(b'@');
-                }
-                if adt.item.name == "@Complex" {
-                    data.extend(b"@Complex");
-                } else if adt.item.name != shiki_syntax::TUPLE {
-                    data.extend(name.as_bytes());
-                }
-                data.push(0);
+                data = record_descriptor(adt);
                 for (field, v) in fields {
                     args[field.0] = *v;
                 }
-                let mut names: Vec<_> = names
+                if names
                     .iter()
-                    .enumerate()
-                    .map(|(j, f)| (f.item.name.as_str(), j))
-                    .collect();
-                names.sort();
-                for (name, j) in &names {
-                    data.extend(format!("{j}\0{name}\0").as_bytes());
-                }
-                if matches!(names.first(), Some(("0" | "@inner", _))) {
+                    .map(|f| f.item.name.as_str())
+                    .min()
+                    .is_some_and(|first| matches!(first, "0" | "@inner"))
+                {
                     6
                 } else {
                     5
@@ -833,14 +808,21 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Perform(k, _) => {
                 let name = &p.operations[k.0].item.name;
                 if self.body.m.get_name("shiki_rt_perform").is_some()
-                    && crate::native_codegen::USER_HOST.contains(&name.as_str())
+                    && (crate::native_codegen::USER_HOST.contains(&name.as_str())
+                        || crate::native_codegen::net::contains(name))
                 {
+                    let data = crate::native_codegen::net::site_data(
+                        p,
+                        name,
+                        &i.result.ty,
+                        record_descriptor,
+                    );
                     let site = self.body.site(
                         i.result.span,
                         i.result.id.0,
                         i64::from(repr.is_unboxed_option_or_result()),
                         &args,
-                        name.as_bytes(),
+                        &data,
                     )?;
                     return Ok(self
                         .body
@@ -927,6 +909,37 @@ impl<M: Module> Slots<'_, '_, M> {
             .site(i.result.span, i.result.id.0, imm, &args, &data)?;
         Ok(self.operation(site, op))
     }
+}
+
+/// The display name of a record, then the storage index and name of each
+/// field, sorted by name.
+fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
+    let mut data = Vec::new();
+    let full = adt.item.name.as_str();
+    let name = full.rsplit("::").next().unwrap_or(full);
+    let name = name.rsplit('@').next().unwrap_or(name);
+    let Shape::Record(fields) = &adt.shape else {
+        unreachable!("checked record")
+    };
+    if matches!(name, "WgMap" | "WgSet")
+        && fields.len() == 1
+        && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))
+    {
+        data.push(b'@');
+    }
+    if full == "@Complex" {
+        data.extend(b"@Complex");
+    } else if full != shiki_syntax::TUPLE {
+        data.extend(name.as_bytes());
+    }
+    data.push(0);
+    let names = fields.iter().enumerate();
+    let mut names: Vec<_> = names.map(|(j, f)| (f.item.name.as_str(), j)).collect();
+    names.sort();
+    for (name, j) in names {
+        data.extend(format!("{j}\0{name}\0").as_bytes());
+    }
+    data
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

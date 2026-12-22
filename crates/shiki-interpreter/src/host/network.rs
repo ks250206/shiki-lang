@@ -1,72 +1,30 @@
 //! Explicit DNS, authenticated HTTPS, stream I/O and single-request HTTP.
 //! Resolving a name never authorizes an address. TLS connects to an exact
 //! granted numeric address, with a separately granted certificate identity.
+mod datagram;
 mod http3;
+mod peers;
 mod smtp;
 mod tcp;
+mod tls;
 mod udp;
 
 use super::{Control, Error, LIMIT, Policy, Result, Value, files, http, string, text};
-use serde::Deserialize;
+pub(super) use datagram::Grants as UdpGrants;
+pub(super) use peers::{HttpClients, Peers};
 use shiki_syntax::Literal;
 pub(super) use smtp::Grant as SmtpGrant;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
-    io::Read,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::Arc,
 };
 pub(super) use tcp::is_tls_op as is_tcp_tls_op;
+pub(super) use tls::{Endpoint, Identity, client_config, dns_name};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{
-    TlsAcceptor, TlsConnector,
-    rustls::{
-        ClientConfig, RootCertStore, ServerConfig,
-        pki_types::{CertificateDer, ServerName},
-    },
-};
-pub(super) use udp::Grants as UdpGrants;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Endpoint {
-    address: SocketAddr,
-    name: String,
-    #[serde(default)]
-    ca_der: Option<Vec<u8>>,
-}
-
-pub(super) fn dns_name(name: &str) -> Result<ServerName<'static>> {
-    let id = ServerName::try_from(name.to_owned()).map_err(|_| "expected a DNS name")?;
-    if !matches!(id, ServerName::DnsName(_)) {
-        return Err("expected a DNS name".into());
-    }
-    Ok(id)
-}
-
-/// A verifying TLS client: one pinned CA certificate, or the Web PKI roots.
-pub(super) fn client_config(ca_der: Option<&[u8]>) -> Result<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    if let Some(der) = ca_der {
-        roots.add(CertificateDer::from(der.to_vec()))?;
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-    let config = ClientConfig::builder_with_provider(
-        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(config)
-}
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 impl Endpoint {
-    fn config(&self) -> Result<ClientConfig> {
-        client_config(self.ca_der.as_deref())
-    }
-
     async fn get(&self, path: &str, limit: usize) -> Result<Value> {
         let id = dns_name(&self.name)?;
         if !path.starts_with('/') || path.len() > LIMIT {
@@ -219,53 +177,6 @@ async fn serve_once(
     Ok(Value::Lit(Literal::Unit))
 }
 
-// Certificate and PKCS#8 key files belong to the policy, never to the program.
-// Resolve them once, relative to that same policy, before any listener starts.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Identity {
-    address: SocketAddr,
-    certificate: std::path::PathBuf,
-    key: std::path::PathBuf,
-    #[serde(default)]
-    intermediates: Vec<std::path::PathBuf>,
-    #[serde(skip)]
-    config: Option<ServerConfig>,
-}
-
-impl Identity {
-    pub(super) fn resolve(&mut self, base: &std::path::Path) -> Result<()> {
-        use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
-        let read = |file: &std::path::PathBuf| -> Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            let input = std::fs::File::open(base.join(file))?;
-            if !input.metadata()?.is_file() {
-                return Err("expected a TLS identity file".into());
-            }
-            input.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-            if bytes.is_empty() || bytes.len() > LIMIT {
-                return Err("invalid TLS identity size".into());
-            }
-            Ok(bytes)
-        };
-        if self.intermediates.len() > 8 {
-            return Err("TLS certificate chain too long".into());
-        }
-        let chain = std::iter::once(&self.certificate)
-            .chain(&self.intermediates)
-            .map(|p| read(p).map(CertificateDer::from))
-            .collect::<Result<Vec<_>>>()?;
-        let config = ServerConfig::builder_with_provider(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(chain, PrivatePkcs8KeyDer::from(read(&self.key)?).into())?;
-        self.config = Some(config);
-        Ok(())
-    }
-}
-
 impl Policy {
     pub(super) fn tls_listener_allowed(&self, addr: SocketAddr) -> bool {
         self.http_peers(addr).is_some()
@@ -279,16 +190,12 @@ impl Policy {
         if !self.tls_listener_allowed(addr) {
             return Err("permission denied: TLS listener".into());
         }
-        let mut config = self
+        let config = self
             .tls_listen
             .iter()
             .find(|id| id.address == addr)
-            .and_then(|id| id.config.clone())
+            .and_then(|id| id.server_config(h2))
             .ok_or("missing TLS identity")?;
-        if h2 {
-            config.alpn_protocols.push(b"h2".to_vec());
-        }
-        config.alpn_protocols.push(b"http/1.1".to_vec());
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
@@ -350,72 +257,9 @@ impl Policy {
     }
 }
 
-// An inbound grant is scoped to exactly one HTTP listener. Neither another
-// port nor a WebSocket or outbound connection inherits its permissions.
-#[derive(Default, Deserialize)]
-#[serde(try_from = "Vec<ClientRule>")]
-pub(super) struct HttpClients(HashMap<SocketAddr, Arc<[ipnet::IpNet]>>);
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClientRule {
-    address: SocketAddr,
-    allow: Vec<String>,
-}
-
-impl TryFrom<Vec<ClientRule>> for HttpClients {
-    type Error = &'static str;
-
-    fn try_from(rules: Vec<ClientRule>) -> std::result::Result<Self, Self::Error> {
-        let mut grants = HashMap::new();
-        for rule in rules {
-            if rule.address.port() == 0 || rule.allow.is_empty() {
-                return Err("http_clients requires a nonzero port and at least one CIDR");
-            }
-            let ranges = rule
-                .allow
-                .iter()
-                .map(|s| {
-                    let range = s
-                        .parse::<ipnet::IpNet>()
-                        .map_err(|_| "invalid http_clients CIDR")?;
-                    if range != range.trunc() {
-                        return Err("http_clients must use a network address without host bits");
-                    }
-                    Ok(range)
-                })
-                .collect::<std::result::Result<Vec<_>, Self::Error>>()?;
-            if grants.insert(rule.address, ranges.into()).is_some() {
-                return Err("duplicate http_clients listener");
-            }
-        }
-        Ok(Self(grants))
-    }
-}
-
-pub(super) struct Peers(Option<Arc<[ipnet::IpNet]>>);
-
-impl Peers {
-    pub(super) fn allows(&self, peer: IpAddr) -> bool {
-        // A dual-stack listener can see IPv4 clients as ::ffff:a.b.c.d.
-        let peer = peer.to_canonical();
-        match &self.0 {
-            Some(ranges) => ranges.iter().any(|range| range.contains(&peer)),
-            None => peer.is_loopback(),
-        }
-    }
-}
-
 impl Policy {
     pub(super) fn http_peers(&self, address: SocketAddr) -> Option<Peers> {
-        if address.port() == 0 || !self.listen.contains(&address) {
-            return None;
-        }
-        let ranges = self.http_clients.0.get(&address);
-        if ranges.is_none() && !address.ip().is_loopback() {
-            return None;
-        }
-        Some(Peers(ranges.cloned()))
+        self.http_clients.peers(&self.listen, address)
     }
 }
 

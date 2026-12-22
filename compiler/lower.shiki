@@ -37,6 +37,8 @@ struct Context {
   row: ir.Effects,
   // The operands of a thunk are locals under their expression.
   held: Bool,
+  // A cleanup runs to its end in one poll.
+  cleanup: Bool,
 }
 
 type Out = Result[(State, Int), Problem]
@@ -194,6 +196,7 @@ fn library_number(cx: Context, s: State, at: ir.Span, width: String, text: Strin
 
 // Pop before lowering a cleanup so faults in it see only outer handlers.
 fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State, Problem] {
+  let cx = Context { cleanup: true, ..cx }
   let mut s = initial
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
@@ -431,6 +434,7 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int,
     return unwind(cx, initial, depth, false)
   }
   let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
+  let cx = Context { cleanup: true, ..cx }
   let mut s = start
   while s.cleanups.len() > depth {
     let i = s.cleanups.len() - 1
@@ -2755,7 +2759,7 @@ fn sync_kind(name: String) -> String {
 // The built-in operation or combinator of a task expression.
 fn task_name(cx: Context, id: Int) -> String {
   match cx.arena[id].kind {
-    Syntax.Expr(ExprKind.Call(n)) if cx.p.table.native_user && (sync_kind(n.text) != "" || async_sm.SUSPENDING.contains(n.text)) => n.text,
+    Syntax.Expr(ExprKind.Call(n)) if cx.p.table.native_user && (sync_kind(n.text) != "" || async_sm.SUSPENDING.contains(n.text) || async_sm.NETWORK.contains(n.text)) => n.text,
     _ => "",
   }
 }
@@ -2786,6 +2790,9 @@ fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Opt
 
 fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Out {
   let name = task_name(cx, id)
+  if async_sm.NETWORK.contains(name) {
+    return network(cx, initial, id, name, output, at)
+  }
   let nested = cx.p.table.native_user && name == "" && framed(cx, initial, id, at)
   if !nested && !async_sm.SUSPENDING.contains(name) {
     return await_direct(cx, initial, id, name, output, at)
@@ -2880,6 +2887,14 @@ const BLOCKED: Int = -2
 // Perform `name` until it no longer blocks. Returns its status and the
 // arguments, whose values a suspension replaces.
 fn blocking(cx: Context, co: Coro, initial: State, at: ir.Span, name: String, vs: Array[Int], tys: Array[Ty]) -> Result[(State, Int, Array[Int]), Problem] {
+  let (s, head, args) = retry(initial, at, vs, tys)
+  let (s, status) = perform(cx, s, at, name, args, Ty.Int)?
+  let s = again(cx, co, s, at, status, head, initial)?
+  Ok((s, status, args))
+}
+
+// Enter a block that a suspension jumps back to, with the arguments in it.
+fn retry(initial: State, at: ir.Span, vs: Array[Int], tys: Array[Ty]) -> (State, Int, Array[Int]) {
   let mut s = initial
   for i in 0..<vs.len() { s = hide(s, ARGUMENT - i, tys[i], vs[i]) }
   let ids = cfg.carried(s)
@@ -2889,12 +2904,17 @@ fn blocking(cx: Context, co: Coro, initial: State, at: ir.Span, name: String, vs
   s = cfg.enter(s, head, ids, 0)
   let mut args: Array[Int] = []
   for i in 0..<vs.len() { args = args.push(get_local(s, ARGUMENT - i)) }
-  let (s, status) = perform(cx, s, at, name, args, Ty.Int)?
+  (s, head, args)
+}
+
+// Suspend while `status` says so, then go back to `head`.
+fn again(cx: Context, co: Coro, s: State, at: ir.Span, status: Int, head: Int, initial: State) -> Result[State, Problem] {
+  let ids = cfg.carried(s)
   let (s, blocked) = equals(s, at, status, BLOCKED)
   let (x, next) = when(s, at, blocked)
   let x = pause(cx, co, x, at, None)?
   let x = cfg.finish(x, at, Exit.Jump(cfg.edge(x, head, [], ids)))
-  Ok((State { current: next, locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..x }, status, args))
+  Ok(State { current: next, locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..x })
 }
 
 // The Core type of a lowered argument.
@@ -2908,19 +2928,51 @@ fn value_ty(cx: Context, id: Int) -> Result[Ty, Problem] {
 
 fn arguments(t: Ty) -> Array[Ty] { match t { Ty.Adt(_, ts) => ts, _ => [] } }
 
-fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.Ty, at: ir.Span) -> Out {
+// The arguments of a built-in operation. The state ends if one diverges.
+fn evaluate(cx: Context, initial: State, id: Int) -> Result[(State, Array[Int], Array[Ty]), Problem] {
   let mut s = initial
   let mut vs: Array[Int] = []
   let mut tys: Array[Ty] = []
   for arg in async_sm.values(cx.arena, id) {
     let (next, v) = expr(cx, s, arg)?
-    if next.current < 0 {
-      return Ok((next, -1))
-    }
     s = next
+    if s.current < 0 { break }
     vs = vs.push(v)
     tys = tys.push(value_ty(cx, arg)?)
   }
+  Ok((s, vs, tys))
+}
+
+// A network operation (ADR 0349). Its result is a value, so a wait is told
+// apart by a second call: `Task.suspend` lets the operation answer without a
+// result, and `Task.blocked` says whether it did. Performed again when the
+// task resumes, it continues where it was.
+fn network(cx: Context, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
+  let (s, vs, tys) = evaluate(cx, initial, id)?
+  if s.current < 0 {
+    return Ok((s, -1))
+  }
+  let ty = mono.close(cx.p, output, at)?
+  let co = match cx.co {
+    Some(co) if co.gen.is_none() && !cx.cleanup => co,
+    _ => return perform(cx, s, at, name, vs, ty),
+  }
+  let (s, head, args) = retry(s, at, vs, tys)
+  let (s, _) = perform(cx, s, at, "Task.suspend", [], Ty.Unit)?
+  let (s, value) = perform(cx, s, at, name, args, ty)?
+  let (s, status) = perform(cx, s, at, "Task.blocked", [], Ty.Int)?
+  let s = again(cx, co, s, at, status, head, initial)?
+  Ok((s, value))
+}
+
+fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.Ty, at: ir.Span) -> Out {
+  let (start, inputs, input_tys) = evaluate(cx, initial, id)?
+  if start.current < 0 {
+    return Ok((start, -1))
+  }
+  let mut s = start
+  let mut vs = inputs
+  let mut tys = input_tys
   let mut name = written
   if name == "Channel.select" {
     let (next, zero) = int_value(s, at, 0)
@@ -3006,7 +3058,7 @@ fn event(cx: Context, s: State, at: ir.Span, status: Int, handle: Int, ty: Ty) -
 // The tasks among the arguments of a combinator, in order.
 fn tasks(cx: Context, id: Int, name: String) -> Array[Int] {
   let args = async_sm.values(cx.arena, id)
-  if name == "Task.timeout" || name.ends_with(".with") && !typed_mutex(cx, args[0]) {
+  if name == "Task.timeout" || name == "Http.while_open" || name.ends_with(".with") && !typed_mutex(cx, args[0]) {
     return [args[1]]
   }
   if name == "Task.join" && args.len() == 1 && cx.arena[args[0]].kind == Syntax.Expr(ExprKind.Array) {
@@ -3146,7 +3198,8 @@ fn group(cx: Context, co: Coro, initial: State, id: Int, name: String, output: t
   if name == "Task.all" {
     return all(cx, co, initial, id, args, output)
   }
-  let guarded = name.ends_with(".with")
+  let open = name == "Http.while_open"
+  let guarded = name.ends_with(".with") || open
   let nested = tasks(cx, id, name)
   let mut s = initial
   let mut x = -1
@@ -3175,8 +3228,9 @@ fn group(cx: Context, co: Coro, initial: State, id: Int, name: String, output: t
   for c in cs { s = spawn(cx, s, at, c)? }
   let (s, zero) = int_value(s, at, 0)
   if guarded {
-    let (s, status, _) = blocking(cx, co, s, at, "Task.guard", [x], [value_ty(cx, args[0])?])?
-    // Waiting for a lock that no task can release fails.
+    let (s, status, _) = blocking(cx, co, s, at, if open { "Task.until" } else { "Task.guard" }, [x], [value_ty(cx, args[0])?])?
+    // Waiting for a lock that no task can release fails, and so does a
+    // task whose server closed.
     let (s, m) = fallible(cx, s, at, status, ty)?
     let (s, zero) = int_value(s, at, 0)
     let (s, v) = take(cx, s, at, cs[0], zero)?
@@ -4154,7 +4208,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let names = mono.parameters(f)
   let result = mono.close(p, types.substitute(f.result, names, job.args), at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
-  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names, args: job.args, co: None, plan, row: ir.pure(), held: false }
+  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names, args: job.args, co: None, plan, row: ir.pure(), held: false, cleanup: false }
   let mut marker = 0
   let mut owner = index
   if let Some(info) = job.lifted {

@@ -203,6 +203,30 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             include_str!("providers/uuid.shiki"),
         ),
+        // Core has no Deque. An array takes the same pushes at its end.
+        "std.html" => patched!(
+            "",
+            &[
+                ("Deque.new().push_back(parts[0])", "[parts[0]]"),
+                (".push_back(", ".push("),
+                ("chunks.iter().collect().join", "chunks.join"),
+            ],
+            "",
+        ),
+        "std.webformat" => patched!(
+            "import std.bytes as native_text\n",
+            &[("Bytes.", "native_text.")],
+            "",
+        ),
+        "std.http" | "std.url" => {
+            static HTTP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let slot = if key == "std.url" { &URL } else { &HTTP };
+            slot.get_or_init(|| {
+                let forms = [("WebFormat.", "webformat.")];
+                patched(key, "import std.webformat\n", &forms, "")
+            })
+        }
         "std.octets" => shiki_interpreter::bytes::prelude(),
         "std.bytes" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();

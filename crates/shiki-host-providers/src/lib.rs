@@ -1,10 +1,37 @@
-//! Host providers for Native AOT programs: the task executor and
-//! synchronization primitives of ADR 0352, behind the C ABI of ADR 0349.
-//! `include/shiki_host_tasks.h` documents the contract of every function.
+//! Host providers for Native AOT programs, behind the C ABI of ADR 0349: the
+//! task executor and synchronization primitives of ADR 0352, and the network
+//! and database operations. `include/shiki_host_tasks.h` and
+//! `include/shiki_host_net.h` document the contract of every function.
+// A build with some of the features leaves shared helpers unused.
+#![cfg_attr(
+    not(all(feature = "https", feature = "websocket", feature = "db")),
+    allow(dead_code, unused_imports)
+)]
 #[doc(hidden)]
 pub mod exec;
 mod graph;
+#[cfg(any(feature = "net", feature = "sql"))]
+mod host;
+#[cfg(feature = "http")]
+mod http;
+#[cfg(feature = "https")]
+mod https;
+#[cfg(feature = "net")]
+mod net;
+#[cfg(any(feature = "net", feature = "sql"))]
+#[doc(hidden)]
+pub mod op;
 mod slab;
+#[cfg(feature = "sql")]
+mod sql;
+#[cfg(feature = "net")]
+mod tcp;
+#[cfg(feature = "tls")]
+mod tls;
+#[cfg(feature = "net")]
+mod udp;
+#[cfg(feature = "websocket")]
+mod websocket;
 
 use exec::{Body, Callbacks, Kind, Offer, Payload, attempt, block, close, drain, open, with};
 use std::{
@@ -247,6 +274,7 @@ pub extern "C" fn shiki_host_v2_task_group(
             1 => Kind::Select,
             2 => Kind::Timeout,
             3 => Kind::Guard,
+            4 => Kind::Until,
             _ => return ARGUMENT,
         };
         let width = usize::try_from(width).unwrap_or(usize::MAX);

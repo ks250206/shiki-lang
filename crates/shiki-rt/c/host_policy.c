@@ -33,6 +33,13 @@ typedef struct {
     HostBlock *blocks;
 } HostPolicy;
 
+#ifdef SHIKI_NET
+// The network and database grants belong to the host provider. It reads the
+// whole document again, with the interpreter's rules for these fields.
+// The reason, or NULL.
+static const char *net_policy(const char *json, size_t n, const char *path);
+#endif
+
 static const char *const host_facts[] = {
     "platform", "hostname", "pid", "cwd", "home_dir", "temp_dir", NULL
 };
@@ -381,6 +388,41 @@ static int policy_grants(char **p, PolicyScope *scope, U arg) {
     return policy_take(p, '}');
 }
 
+// Any JSON value, for a grant that this module does not use itself.
+static int policy_value(char **p, U depth) {
+    *p += strspn(*p, " \n\r\t");
+    char c = **p;
+    if (c == '"') return policy_string(p) != NULL;
+    if (c == '{' || c == '[') {
+        char end = c == '{' ? '}' : ']';
+        if (!depth) return 0;
+        ++*p;
+        if (policy_take(p, end)) return 1;
+        do {
+            if (c == '{' && (!policy_string(p) || !policy_take(p, ':'))) return 0;
+            if (!policy_value(p, depth-1)) return 0;
+        } while (policy_take(p, ','));
+        return policy_take(p, end);
+    }
+    static const char *const words[] = {"true", "false", "null"};
+    for (int i = 0; i < 3; ++i)
+        if (!strncmp(*p, words[i], strlen(words[i]))) { *p += strlen(words[i]); return 1; }
+    // Every number of these grants is a count without a sign.
+    size_t digits = strspn(*p, "0123456789");
+    *p += digits;
+    return digits == 1 || (digits && c != '0');
+}
+// The outer type of the grant is a list, an object, a number or a flag. null is
+// the absent grant where the interpreter has an optional field.
+enum { GRANT_LIST, GRANT_OBJECT, GRANT_COUNT, GRANT_FLAG, GRANT_OPTIONAL = 8 };
+static int policy_provider(char **p, PolicyScope *scope, U arg) {
+    static const char *const first[] = {"[", "{", "0123456789", "tf"};
+    (void)scope;
+    *p += strspn(*p, " \n\r\t");
+    if (!**p || !(strchr(first[arg & 3], **p) || ((arg & GRANT_OPTIONAL) && **p == 'n'))) return 0;
+    return policy_value(p, 8);
+}
+
 static int policy_document(char **p, HostPolicy *policy) {
     static const PolicyField fields[] = {
         {"files", policy_files, 0},
@@ -398,6 +440,17 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"processes", policy_processes, 0},
         {"spawns", policy_spawns, 0},
         {"c_functions", policy_grants, 0},
+        {"network", policy_provider, GRANT_LIST},
+        {"listen", policy_provider, GRANT_LIST},
+        {"http_clients", policy_provider, GRANT_LIST},
+        {"tls", policy_provider, GRANT_LIST},
+        {"tls_listen", policy_provider, GRANT_LIST},
+        {"dns", policy_provider, GRANT_LIST},
+        {"udp", policy_provider, GRANT_LIST},
+        {"body_limit", policy_provider, GRANT_COUNT | GRANT_OPTIONAL},
+        {"sqlite", policy_provider, GRANT_FLAG},
+        {"database", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
+        {"databases", policy_provider, GRANT_OBJECT},
         {NULL, NULL, 0}
     };
     PolicyScope scope = {policy, NULL};

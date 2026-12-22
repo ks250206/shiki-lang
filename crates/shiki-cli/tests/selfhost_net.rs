@@ -1,0 +1,843 @@
+//! Issue #590. Stage 2 lowers `std.net`, `std.http`, `std.web`, `std.sql` and
+//! `std.db` to the host provider archive for `--target native --pipeline core`
+//! (ADR 0349). Every program must print what the reference interpreter prints
+//! under the same policy and leave no task, handle, resource or operation.
+#![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/stage1.rs"]
+mod stage1;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream, UdpSocket},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+macro_rules! fixture {
+    ($name:literal) => {
+        include_str!(concat!("fixtures/native_net/", $name, ".shiki"))
+    };
+}
+
+fn compiler() -> &'static Path {
+    static STAGE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &STAGE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("stage1.exe");
+            stage1::build(&exe);
+            (dir, exe)
+        })
+        .1
+}
+
+/// A program, built and run in a directory of its own.
+struct Case {
+    dir: tempfile::TempDir,
+}
+
+impl Case {
+    fn new(source: &str, policy: &Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        fs::write(dir.path().join("policy.json"), policy.to_string()).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Built once: a second policy runs the same program.
+    fn build(&self, exe: &str, cc: Option<&Path>) {
+        if self.path(exe).exists() {
+            return;
+        }
+        let mut cmd = Command::new(compiler());
+        cmd.current_dir(&self.dir)
+            .args(["build", "main.shiki", "--target", "native"])
+            .args(["--pipeline", "core", "-o", exe])
+            .env("SHIKI_PIPELINE_TRACE", self.path("trace.json"));
+        if let Some(cc) = cc {
+            cmd.arg("--cc").arg(cc);
+        }
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let route = fs::read_to_string(self.path("trace.json")).unwrap();
+        for key in ["\"frontend\":\"stage2\"", "\"actualRoute\":\"core\""] {
+            assert!(route.contains(key), "{route}");
+        }
+    }
+
+    fn native(&self, exe: &str, workers: usize, args: &[&str]) -> Command {
+        let mut cmd = Command::new(self.path(exe));
+        cmd.current_dir(&self.dir)
+            .args(["--policy", "policy.json"])
+            .args(args)
+            .env("SHIKI_ASYNC_WORKERS", workers.to_string())
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=0")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
+        cmd
+    }
+
+    fn interpreter(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        cmd.current_dir(&self.dir)
+            .args(["run", "main.shiki", "--policy", "policy.json", "--"])
+            .args(args);
+        finish(spawn(cmd))
+    }
+
+    /// The interpreter first, then the program with one and several workers
+    /// and, where the C compiler has them, under ASan and UBSan.
+    fn compare(&self, args: &[&str], reset: impl Fn()) -> String {
+        reset();
+        let expected = self.interpreter(args);
+        self.build("app", None);
+        let mut runs = vec![("app", 1), ("app", 4)];
+        if let Some(cc) = sanitizer(self.dir.path()) {
+            self.build("app-san", Some(&cc));
+            runs.push(("app-san", 4));
+        }
+        for (exe, workers) in runs {
+            reset();
+            let o = finish(spawn(self.native(exe, workers, args)));
+            let label = format!("{exe}, {workers} workers: {o:?}");
+            assert_eq!(text(&o.stdout), text(&expected.stdout), "{label}");
+            assert_eq!(o.status.code(), expected.status.code(), "{label}");
+            balanced(&text(&o.stderr));
+        }
+        text(&expected.stdout)
+    }
+}
+
+fn spawn(mut cmd: Command) -> Child {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+// A hang is a failure, not a stuck test run.
+fn finish(mut child: Child) -> Output {
+    fn drain(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut out = vec![];
+            from.read_to_end(&mut out).unwrap();
+            out
+        })
+    }
+    let out = drain(child.stdout.take().unwrap());
+    let err = drain(child.stderr.take().unwrap());
+    let start = Instant::now();
+    let mut stopped = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > LIMIT && !stopped {
+            child.kill().unwrap();
+            stopped = true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let o = Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    };
+    assert!(!stopped, "no end after {LIMIT:?}: {o:?}");
+    o
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn count(stderr: &str, key: &str) -> Option<u64> {
+    let (_, rest) = stderr.split_once(&format!("{key}="))?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn balanced(stderr: &str) {
+    let [alloc, free, retain, release] =
+        ["alloc_count", "free_count", "retain_count", "release_count"]
+            .map(|k| count(stderr, k).unwrap_or_else(|| panic!("{k} in {stderr}")));
+    assert_eq!(alloc, free, "{stderr}");
+    assert_eq!(release, retain + alloc, "{stderr}");
+    for key in ["live_resources", "live_operations"] {
+        assert_eq!(count(stderr, key), Some(0), "{key}: {stderr}");
+    }
+    // A program that only uses a database has no executor.
+    for key in ["live_tasks", "live_waiters", "live_handles", "live_timers"] {
+        assert_eq!(count(stderr, key).unwrap_or(0), 0, "{key}: {stderr}");
+    }
+}
+
+fn sanitizer(dir: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let wrapper = dir.join("cc-san");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nexec cc -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \"$@\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(dir.join("probe.c"), "int main(void) { return 0; }\n").unwrap();
+    let probe = Command::new(&wrapper)
+        .current_dir(dir)
+        .args(["probe.c", "-o", "probe.exe"])
+        .output()
+        .ok()?;
+    let runs = probe.status.success()
+        && Command::new(dir.join("probe.exe"))
+            .status()
+            .is_ok_and(|s| s.success());
+    runs.then_some(wrapper)
+}
+
+/// A free TCP address. The program binds it a moment later.
+fn address() -> String {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    free.local_addr().unwrap().to_string()
+}
+
+fn serve(handle: impl Fn(TcpStream) + Send + Sync + Clone + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handle = handle.clone();
+            std::thread::spawn(move || handle(stream));
+        }
+    });
+    address
+}
+
+fn echo() -> String {
+    serve(|mut s| {
+        let mut buffer = [0; 4096];
+        while let Ok(n @ 1..) = s.read(&mut buffer) {
+            let _ = s.write_all(&buffer[..n]);
+        }
+    })
+}
+
+fn table(path: &Path, sql: &str) {
+    let _ = fs::remove_file(path);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+const ADD: &str = "INSERT INTO item VALUES (?1,?2)";
+const KEEP: &str = "UPDATE item SET id=id WHERE ?1=?2 AND ?3=?4 AND ?5=?6 AND ?7=?8 AND ?9=?10";
+const BLOBS: &str = "SELECT (?1=?2)+(?3=?4)+(?5=?6)+(?7=?8)+(?9=?10) AS n";
+const ITEMS: &str = "CREATE TABLE item(id INTEGER PRIMARY KEY, name TEXT NOT NULL)";
+
+#[test]
+fn databases_match_the_interpreter() {
+    let case = Case::new(
+        fixture!("database"),
+        &json!({
+            "sqlite": true,
+            "database": {"path": "app.db", "transactions": {
+                "add": [ADD, "SELECT count(*) AS n FROM item"],
+                "all": ["SELECT id,name FROM item ORDER BY id"],
+                "blobs": [KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, BLOBS],
+            }},
+            "databases": {"app": {"driver": "sqlite", "path": "app.db", "statements": {
+                "add": ADD,
+                "one": "SELECT id,name FROM item WHERE id=?1",
+            }}},
+        }),
+    );
+    let out = case.compare(&[], || {
+        table(&case.path("app.db"), ITEMS);
+    });
+    assert!(out.starts_with("42\n1 one Some(1.5) Some([0, 255]) x true\n"));
+    assert_eq!(out.matches("permission denied").count(), 3, "{out}");
+}
+
+const PG_ONE: &str = "SELECT $1::int8 AS id, $2::text AS name, $3::float8 AS score";
+
+/// One session of a PostgreSQL server without a password. It answers the
+/// statements of the fixture and reports transactions and lost connections.
+fn postgres(mut s: TcpStream, log: &std::sync::mpsc::Sender<String>) -> std::io::Result<()> {
+    fn put(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+        out.push(tag);
+        out.extend((body.len() as i32 + 4).to_be_bytes());
+        out.extend(body);
+    }
+    fn body(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut len = [0; 4];
+        s.read_exact(&mut len)?;
+        let mut body = vec![0; i32::from_be_bytes(len) as usize - 4];
+        s.read_exact(&mut body)?;
+        Ok(body)
+    }
+    body(&mut s)?;
+    let mut out = vec![];
+    put(&mut out, b'R', &[0; 4]);
+    put(&mut out, b'Z', b"I");
+    s.write_all(&out)?;
+    let (mut sql, mut values) = (String::new(), vec![]);
+    let (mut open, mut failed) = (false, false);
+    loop {
+        let mut tag = [0];
+        if s.read_exact(&mut tag).is_err() || tag == *b"X" {
+            if open {
+                log.send("lost".into()).unwrap();
+            }
+            return Ok(());
+        }
+        let body = body(&mut s)?;
+        out.clear();
+        match tag[0] {
+            _ if failed && tag[0] != b'S' => {}
+            b'P' => {
+                sql = text(body[1..].split(|b| *b == 0).next().unwrap());
+                put(&mut out, b'1', &[]);
+            }
+            b'D' => {
+                let one = sql == PG_ONE;
+                let types: &[i32] = if one { &[20, 25, 701] } else { &[20] };
+                let mut about = (types.len() as i16).to_be_bytes().to_vec();
+                about.extend(types.iter().flat_map(|t| t.to_be_bytes()));
+                put(&mut out, b't', &about);
+                if one {
+                    let mut row = 3i16.to_be_bytes().to_vec();
+                    for (name, oid) in ["id", "name", "score"].iter().zip(types) {
+                        row.extend(name.as_bytes());
+                        row.extend([0; 7]);
+                        row.extend(oid.to_be_bytes());
+                        row.extend([0, 8, 255, 255, 255, 255, 0, 0]);
+                    }
+                    put(&mut out, b'T', &row);
+                } else {
+                    put(&mut out, b'n', &[]);
+                }
+            }
+            // Two names, one text format, then the values as a row holds them.
+            b'B' => {
+                values = body[6..body.len() - 4].to_vec();
+                put(&mut out, b'2', &[]);
+            }
+            b'E' if sql == PG_ONE => {
+                put(&mut out, b'D', &values);
+                put(&mut out, b'C', b"SELECT 1\0");
+            }
+            b'E' if sql.starts_with("UPDATE") => {
+                put(&mut out, b'E', b"SERROR\0C23505\0Mduplicate key 1\0\0");
+                failed = true;
+            }
+            b'E' => {
+                if sql.starts_with("DELETE") {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                put(&mut out, b'C', b"INSERT 0 1\0");
+            }
+            b'Q' => {
+                let word = text(&body[..body.len() - 1]);
+                open = word == "BEGIN";
+                put(&mut out, b'C', &body);
+                put(&mut out, b'Z', if open { b"T" } else { b"I" });
+                log.send(word).unwrap();
+            }
+            b'S' => {
+                failed = false;
+                put(&mut out, b'Z', if open { b"T" } else { b"I" });
+            }
+            _ => {}
+        }
+        s.write_all(&out)?;
+    }
+}
+
+#[test]
+fn postgres_matches_the_interpreter() {
+    let (log, seen) = std::sync::mpsc::channel();
+    let at = serve(move |s| {
+        let _ = postgres(s, &log);
+    });
+    let case = Case::new(
+        fixture!("postgres"),
+        &json!({"timeout_ms": 1000, "databases": {"pg": {
+            "driver": "postgres", "address": at, "user": "app", "database": "app",
+            "auth": ["trust"], "statements": {
+                "one": PG_ONE,
+                "add": "INSERT INTO item VALUES ($1)",
+                "twice": "UPDATE item SET id = $1",
+                "slow": "DELETE FROM item WHERE id = $1",
+            },
+        }}}),
+    );
+    // Before each run: what the one before it did to its transactions.
+    let ends = std::cell::RefCell::new(vec![]);
+    let note = || {
+        std::thread::sleep(Duration::from_millis(100));
+        ends.borrow_mut().push(seen.try_iter().collect::<Vec<_>>());
+    };
+    let out = case.compare(&[], note);
+    assert!(
+        out.starts_with("7 東京 Some(1.5)\n-8 true None\n1\nErr("),
+        "{out}"
+    );
+    note();
+    for run in &ends.borrow()[1..] {
+        let [first, second, last] = [&run[..2], &run[2..4], &run[4..]];
+        assert_eq!(
+            (first, second),
+            (
+                &["BEGIN".into(), "COMMIT".into()][..],
+                &["BEGIN".into(), "ROLLBACK".into()][..]
+            )
+        );
+        assert!(
+            last[0] == "BEGIN" && last.len() == 2 && last[1] != "COMMIT",
+            "{last:?}"
+        );
+    }
+}
+
+/// A certificate for `localhost` on `at`, and clients that expect `names`.
+fn certificate(case: &Case, policy: &mut Value, at: &str, names: &[&str]) {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fs::write(case.path("cert.der"), cert.der()).unwrap();
+    fs::write(case.path("key.der"), signing_key.serialize_der()).unwrap();
+    policy["tls"] = names
+        .iter()
+        .map(|name| json!({"address": at, "name": name, "ca_der": cert.der().as_ref()}))
+        .collect();
+    policy["tls_listen"] = json!([{"address": at, "certificate": "cert.der", "key": "key.der"}]);
+}
+
+#[test]
+fn http_and_https_match_the_interpreter() {
+    let at = address();
+    let mut policy = json!({"clock": true, "network": [at], "listen": [at]});
+    let case = Case::new(fixture!("http"), &policy);
+    let plain = case.compare(&[&at, "http"], || {});
+    assert!(plain.contains("201 Some(\"2\") POST /a 3\n"), "{plain}");
+
+    certificate(&case, &mut policy, &at, &["localhost"]);
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    assert_eq!(case.compare(&[&at, "https"], || {}), plain);
+}
+
+#[test]
+fn secure_sockets_and_streams_match_the_interpreter() {
+    let (at, plain, echo) = (address(), address(), echo());
+    let mut policy = json!({"clock": true, "network": [at, plain, echo], "listen": [at, plain]});
+    let case = Case::new(fixture!("secure"), &policy);
+    certificate(&case, &mut policy, &at, &["localhost", "elsewhere"]);
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    let out = case.compare(&[&at, &plain, &echo], || {});
+    assert!(
+        out.contains(r#"["200 /put", "HTTP/1.1 200 OK true", "HTTP/2", "true"]"#),
+        "{out}"
+    );
+    assert!(out.contains(r#"(Ok(7), Ok("Some(\"東京!\")"))"#), "{out}");
+}
+
+#[test]
+fn sockets_match_the_interpreter() {
+    let echo = echo();
+    let [one, two] = [(); 2].map(|()| {
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().to_string()
+    });
+    let chat = address();
+    let case = Case::new(
+        fixture!("sockets"),
+        &json!({
+            "clock": true, "network": [echo, chat], "listen": [chat], "dns": ["localhost"],
+            "udp": [{"bind": one, "peers": [two]}, {"bind": two, "peers": [one]}],
+        }),
+    );
+    let out = case.compare(&[&echo, &chat, &one, &two], || {});
+    assert!(out.contains("(Ok(\"text:12;binary:3;\"), Ok("), "{out}");
+}
+
+#[test]
+fn standard_modules_match_the_interpreter() {
+    let (echo, at) = (echo(), address());
+    let case = Case::new(
+        fixture!("modules"),
+        &json!({
+            "clock": true, "sqlite": true, "network": [echo, at], "listen": [at],
+            "databases": {"app": {"driver": "sqlite", "path": "app.db", "statements": {
+                "add": ADD,
+                "one": "SELECT id,name FROM item WHERE id=?1",
+            }}},
+        }),
+    );
+    let out = case.compare(&[&echo, &at], || table(&case.path("app.db"), ITEMS));
+    assert!(
+        out.ends_with("Ok([2000, 2001, 2002, 2003, 2004])\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn nothing_is_reached_without_a_grant() {
+    // The peer reports every connection.
+    let (seen, connections) = std::sync::mpsc::channel();
+    let at = serve(move |_| seen.send(()).unwrap());
+    let case = Case::new(fixture!("denied"), &json!({"clock": true}));
+    let out = case.compare(&[&at], || {});
+    assert_eq!(out.matches("permission denied").count(), 21, "{out}");
+    assert!(connections.try_recv().is_err());
+    // A grant for one operation is none for another.
+    fs::write(
+        case.path("policy.json"),
+        json!({"listen": [at]}).to_string(),
+    )
+    .unwrap();
+    let o = finish(spawn(case.native("app", 2, &[&at])));
+    assert!(text(&o.stdout).contains("permission denied: Http.get"));
+    assert!(connections.try_recv().is_err());
+}
+
+#[test]
+fn an_invalid_policy_stops_the_program() {
+    let case = Case::new(fixture!("denied"), &json!({}));
+    case.build("app", None);
+    for policy in [
+        json!({"network": ["localhost:80"]}),
+        json!({"network": "127.0.0.1:80"}),
+        json!({"unknown": 1}),
+        json!({"databases": {"app": {"driver": "other", "path": "x", "statements": {}}}}),
+        json!({"tls_listen": [{"address": "127.0.0.1:1", "certificate": "no.der", "key": "no.der"}]}),
+        json!({"body_limit": 0}),
+    ] {
+        fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+        let o = finish(spawn(case.native("app", 2, &["127.0.0.1:1"])));
+        assert_eq!(o.status.code(), Some(2), "{policy}: {o:?}");
+        assert!(o.stdout.is_empty(), "{policy}: {o:?}");
+        assert!(text(&o.stderr).contains("error"), "{policy}: {o:?}");
+    }
+}
+
+#[test]
+fn faulty_peers_end_as_errors() {
+    let silent = serve(|mut s| {
+        let mut rest = vec![];
+        let _ = s.read_to_end(&mut rest);
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let broken = serve(|mut s| {
+        let _ = s.read(&mut [0; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+    });
+    let refused = address();
+    let case = Case::new(
+        fixture!("faults"),
+        &json!({"clock": true, "timeout_ms": 200, "network": [silent, refused, broken]}),
+    );
+    let out = case.compare(&[&silent, &refused, &broken], || {});
+    assert!(out.contains("Err(\"timeout or cancellation\")"), "{out}");
+}
+
+// TechEmpower -------------------------------------------------------------
+
+const FORTUNES: &[&str] = &[
+    "fortune: No such file or directory",
+    "A computer scientist is someone who fixes things that aren't broken.",
+    "After enough decimal places, nobody gives a damn.",
+    "A bad random number generator: 1, 1, 1, 1, 1, 4.33e+67, 1, 1, 1",
+    "A computer program does what you tell it to do, not what you want it to do.",
+    "Emacs is a nice operating system, but I prefer UNIX. — Tom Christaensen",
+    "Any program that runs right is obsolete.",
+    "A list is only as strong as its weakest link. — Donald Knuth",
+    "Feature: A bug with seniority.",
+    "Computers make very fast, very accurate mistakes.",
+    "<script>alert(\"This should not be displayed in a browser alert box.\");</script>",
+    "フレームワークのベンチマーク",
+];
+
+fn fortunes_page() -> String {
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+    };
+    let mut rows = vec![(0, "Additional fortune added at request time.")];
+    rows.extend(FORTUNES.iter().enumerate().map(|(i, m)| (i + 1, *m)));
+    rows.sort_by_key(|row| row.1);
+    let rows: String = rows
+        .iter()
+        .map(|(id, m)| format!("<tr><td>{id}</td><td>{}</td></tr>", escape(m)))
+        .collect();
+    format!(
+        "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>{rows}</table></body></html>"
+    )
+}
+
+/// One HTTP/1.1 connection that is kept open.
+struct Client(TcpStream);
+impl Client {
+    fn open(address: &str) -> Self {
+        let start = Instant::now();
+        loop {
+            match TcpStream::connect(address) {
+                Ok(s) => {
+                    s.set_read_timeout(Some(LIMIT)).unwrap();
+                    return Self(s);
+                }
+                Err(e) => assert!(start.elapsed() < LIMIT, "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn get(&mut self, path: &str) -> (u16, String, String) {
+        write!(self.0, "GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        self.reply()
+    }
+
+    fn reply(&mut self) -> (u16, String, String) {
+        let mut head = vec![];
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            self.0.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        let field = |name: &str| {
+            head.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let mut body = vec![0; field("content-length").parse().unwrap_or(0)];
+        self.0.read_exact(&mut body).unwrap();
+        assert_eq!(field("server"), "shiki", "{head}");
+        let status = head[9..12].parse().unwrap();
+        (
+            status,
+            field("content-type"),
+            String::from_utf8(body).unwrap(),
+        )
+    }
+}
+
+#[test]
+fn techempower_is_one_native_server() {
+    let at = address();
+    let case = Case::new(
+        fixture!("techempower"),
+        &json!({
+            "listen": [at], "clock": true, "timeout_ms": 3000,
+            "database": {"path": "techempower.sqlite3", "transactions": {
+                "single_query": ["SELECT id, randomnumber FROM world WHERE id = ?1"],
+                "fortunes": ["SELECT id, message FROM fortune"],
+            }},
+        }),
+    );
+    let seed = || {
+        let mut sql = String::from(
+            "CREATE TABLE world (id INTEGER PRIMARY KEY, randomnumber INTEGER NOT NULL);
+             CREATE TABLE fortune (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO world SELECT i, i*7%10000+1 FROM n;",
+        );
+        for (i, m) in FORTUNES.iter().enumerate() {
+            sql += &format!(
+                "INSERT INTO fortune VALUES ({}, '{}');",
+                i + 1,
+                m.replace('\'', "''")
+            );
+        }
+        table(&case.path("techempower.sqlite3"), &sql);
+    };
+    case.build("app", None);
+    let mut binaries = vec!["app"];
+    if let Some(cc) = sanitizer(case.dir.path()) {
+        case.build("app-san", Some(&cc));
+        binaries.push("app-san");
+    }
+    for exe in binaries {
+        seed();
+        // 40 requests on kept connections, 20 beside the silent client, one
+        // abandoned, three after the fault.
+        let server = spawn(case.native(exe, 4, &["64", &at]));
+        let mut one = Client::open(&at);
+        assert_eq!(
+            one.get("/plaintext"),
+            (
+                200,
+                "text/plain; charset=utf-8".into(),
+                "Hello, World!".into()
+            )
+        );
+        assert_eq!(
+            one.get("/json"),
+            (
+                200,
+                "application/json".into(),
+                "{\"message\":\"Hello, World!\"}".into()
+            )
+        );
+        let (status, kind, page) = one.get("/fortunes");
+        assert_eq!((status, kind.as_str()), (200, "text/html; charset=utf-8"));
+        assert_eq!(page, fortunes_page());
+        assert_eq!(one.get("/missing").0, 404);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut client = Client::open(&at);
+                    for _ in 0..9 {
+                        let (status, kind, body) = client.get("/db");
+                        assert_eq!((status, kind.as_str()), (200, "application/json"));
+                        let row: Value = serde_json::from_str(&body).unwrap();
+                        let id = row["id"].as_i64().unwrap();
+                        assert_eq!(
+                            body,
+                            format!("{{\"id\":{id},\"randomnumber\":{}}}", id * 7 % 10000 + 1)
+                        );
+                    }
+                });
+            }
+        });
+        // Half a request, then a disconnect; half a request, then silence.
+        let mut gone = Client::open(&at);
+        gone.0.write_all(b"GET /db HTT").unwrap();
+        gone.0.shutdown(Shutdown::Both).unwrap();
+        let mut slow = Client::open(&at);
+        slow.0.write_all(b"GET /db HTT").unwrap();
+        // The server ends that connection after `timeout_ms` and answers the
+        // others meanwhile. (A limit below one second would end an idle server:
+        // `accept` answers `None` only after a second.)
+        let start = Instant::now();
+        let silent = std::thread::spawn(move || {
+            let _ = slow.0.read_to_end(&mut vec![]);
+            start.elapsed()
+        });
+        let mut beside = Client::open(&at);
+        for _ in 0..20 {
+            assert_eq!(beside.get("/json").0, 200);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let silent = silent.join().unwrap();
+        assert!(silent < Duration::from_secs(20), "{silent:?}");
+        // A complete request whose client is gone. It counts as one if the
+        // server took it before it saw the end of the connection.
+        let mut left = Client::open(&at);
+        left.0
+            .write_all(b"GET /fortunes HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        drop(left);
+        std::thread::sleep(Duration::from_millis(100));
+        // The database fails; the server goes on.
+        table(&case.path("techempower.sqlite3"), "CREATE TABLE other(x)");
+        let mut last = Client::open(&at);
+        assert_eq!(last.get("/fortunes").0, 500);
+        assert_eq!(last.get("/plaintext").0, 200);
+        assert_eq!(last.get("/json").0, 200);
+        // Stands in for the abandoned request if that one did not count.
+        let _ = last.0.write_all(b"GET /json HTTP/1.1\r\nHost: t\r\n\r\n");
+        let o = finish(server);
+        // `serve_async` ends with the first reply that it could not deliver.
+        let errors = text(&o.stderr);
+        assert!(
+            o.status.success() || errors.ends_with(" error[SHK-R011]: HTTP exchange closed\n"),
+            "{o:?}"
+        );
+        balanced(&errors);
+    }
+}
+
+// Linking -----------------------------------------------------------------
+
+fn symbols(exe: &Path) -> Option<String> {
+    let o = Command::new("nm").arg(exe).output().ok()?;
+    o.status.success().then(|| text(&o.stdout))
+}
+
+/// A program carries only what it uses: the archive is linked for host
+/// operations alone, and the linker drops its unused parts.
+#[test]
+fn binaries_hold_only_the_providers_they_use() {
+    const HELLO: &str = "fn main() effects { Console } { println(\"Hello, World!\") }\n";
+    const NUMERIC: &str = "fn main() effects { Console } {
+  println((0..<1000).collect().par_map(fn(i: Int) { i * i }).len())
+}\n";
+    const HTTP: &str = "import std.http
+import std.web
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async } { http.text(200, req.path) }
+async fn main() -> Result[Unit, String] effects { Async, Network } {
+  let server = await Http.listen(\"127.0.0.1:8080\")?
+  await web.serve_async(server, handle, 0)
+}\n";
+    // name, source, entry points, HTTP, TLS, SQLite, stripped size limit in MiB
+    let rows = [
+        ("hello", HELLO, false, false, false, 1),
+        ("numeric", NUMERIC, false, false, false, 1),
+        ("http", HTTP, true, false, false, 3),
+        ("http and db", fixture!("techempower"), true, false, true, 6),
+    ];
+    for (name, source, http, tls, sqlite, limit) in rows {
+        let case = Case::new(source, &json!({}));
+        case.build("app", None);
+        let app = case.path("app");
+        let Some(table) = symbols(&app) else {
+            return;
+        };
+        assert_eq!(table.contains("shiki_host_v2_"), http, "{name}");
+        assert_eq!(table.contains("shiki_host_v2_http_listen"), http, "{name}");
+        assert_eq!(table.contains("rust_"), http, "{name}");
+        // An unused aws-lc object may leave its CPU detection and its cleanup.
+        for code in [
+            "6rustls6client",
+            "6rustls6server",
+            "_EVP_",
+            "_AES_",
+            "webpki",
+        ] {
+            assert_eq!(table.contains(code), tls, "{name}: {code}");
+        }
+        assert_eq!(table.contains("sqlite3_step"), sqlite, "{name}");
+        assert_eq!(
+            table.contains("shiki_host_v2_sql_transaction"),
+            sqlite,
+            "{name}"
+        );
+        for unused in ["udp_", "websocket_", "db_begin", "tcp_connect", "https_"] {
+            assert!(
+                !table.contains(&format!("shiki_host_v2_{unused}")),
+                "{name}: {unused}"
+            );
+        }
+        if !Command::new("strip")
+            .arg(&app)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            continue;
+        }
+        let size = fs::metadata(&app).unwrap().len();
+        eprintln!("{name}: {size} bytes stripped");
+        assert!(size < limit << 20, "{name}: {size}");
+    }
+}

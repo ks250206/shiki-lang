@@ -1,0 +1,125 @@
+module main
+import std.bytes
+import std.http
+import std.web
+
+// Sockets over TLS, and the forms that the other programs leave out.
+// Arguments: an address for TLS, one for a plain WebSocket, an echo server.
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  http.text(200, req.path)
+}
+
+async fn raw(address: String) -> Result[String, String] effects { Async, Network } {
+  let s = await Tcp.connect_tls("localhost", address)?
+  await Tcp.write(s, bytes.utf8("GET /raw HTTP/1.1\r\nHost: a\r\n")?)?
+  await Tcp.send_text(s, "Connection: close\r\n\r\n")?
+  let mut all: Array[Int] = []
+  loop {
+    match await Tcp.recv_binary(s) {
+      Ok(Some(part)) => { all = all.concat(part) },
+      _ => break,
+    }
+  }
+  let reply = bytes.from_utf8(all)?
+  Ok(reply.split("\r\n")[0] + " " + reply.ends_with("/raw").to_string())
+}
+
+async fn requests(address: String) -> Result[Array[String], String] effects { Async, Network } {
+  let (status, _, data) = await Https.request("localhost", address, "PUT", "/put", [("x-a", "1")], [1])?
+  let first = status.to_string() + " " + bytes.from_utf8(data)?
+  let second = await raw(address)?
+  let c = await Https.connect("localhost", address)?
+  Ok([first, second, await Http.protocol(c)?, (await Https.request("elsewhere", address, "GET", "/", [], [])).is_err().to_string()])
+}
+
+async fn asked(server: HttpServer, address: String) -> Result[Array[String], String] effects { Async, Network } {
+  let got = await requests(address)
+  if got.is_err() {
+    await Http.shutdown(server)?
+  }
+  got
+}
+
+async fn answer(ws: WebSocket) -> Result[Int, String] effects { Async, Network } {
+  let first = await WebSocket.recv_text(ws)?.ok_or("closed")?
+  await WebSocket.send_text(ws, first + "!")?
+  let messages = await WebSocket.messages(ws)?
+  let mut n = 0
+  loop {
+    match await WebSocket.next(messages)? {
+      None => break,
+      Some(message) => { n += message.1.len() },
+    }
+  }
+  Ok(n)
+}
+
+async fn chat(address: String) -> Result[String, String] effects { Async, Clock, Network } {
+  let mut opened = await WebSocket.connect_tls("localhost", address, "/chat")
+  for _ in 0..<100 {
+    if opened.is_ok() { break }
+    await Task.sleep(10)?
+    opened = await WebSocket.connect_tls("localhost", address, "/chat")
+  }
+  let ws = opened?
+  await WebSocket.send_text(ws, "東京")?
+  let reply = await WebSocket.recv_text(ws)?
+  await WebSocket.send_binary(ws, [1, 2, 3])?
+  await WebSocket.send_text(ws, "four")?
+  await WebSocket.close(ws)?
+  Ok(format("{}", reply))
+}
+
+async fn secure(address: String) -> Result[Int, String] effects { Async, Network } {
+  await answer(await WebSocket.accept_tls(address, "/chat")?)
+}
+
+async fn plain(address: String) -> Result[String, String] effects { Async, Network } {
+  let ws = await WebSocket.accept(address, "/once")?
+  let text = await WebSocket.recv_text(ws)?.ok_or("closed")?
+  await WebSocket.send_text(ws, text + text)?
+  let rest = await WebSocket.recv(ws)
+  Ok(text)
+}
+
+async fn once(address: String) -> Result[String, String] effects { Async, Clock, Network } {
+  let mut got = await WebSocket.exchange(address, "/once", "ab")
+  for _ in 0..<100 {
+    if got.is_ok() { break }
+    await Task.sleep(10)?
+    got = await WebSocket.exchange(address, "/once", "ab")
+  }
+  got
+}
+
+async fn streams(echo: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  let s = await Tcp.connect(echo)?
+  await Io.write(s, "one;two;rest")?
+  await Io.flush(s)?
+  println(format("{}", await Io.read_until(s, 59, 100)?))
+  println(format("{}", await Io.read(s, 3)?))
+  await Tcp.send_binary(s, [0, 255])?
+  let mut left: Array[Int] = []
+  while left.len() < 7 {
+    left = left.concat(await Io.read(s, 100)?.unwrap_or([0, 0, 0, 0, 0, 0, 0, 0]))
+  }
+  println(left)
+  await Io.close(s)?
+  println((await Io.read(s, 1)).is_err())
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  let server = await Https.listen(args[0])?
+  println(await Http.worker_limit(server)? > 0)
+  let (served, got) = await Task.zip(web.serve_async(server, handle, 2), asked(server, args[0]))
+  println(format("{} {}", served, got))
+  println((await Http.drain(server, 1000)).is_err())
+  await Http.shutdown(server)?
+  println(await Http.drain(server, 1000)?)
+  await Http.close(server)?
+  println(format("{}", await Task.zip(secure(args[0]), chat(args[0]))))
+  println(format("{}", await Task.zip(plain(args[1]), once(args[1]))))
+  await streams(args[2])
+}
