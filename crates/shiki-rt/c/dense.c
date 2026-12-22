@@ -136,6 +136,20 @@ DENSE_COMMUTATIVE(dense_add, +)
 DENSE_COMMUTATIVE(dense_mul, *)
 #undef DENSE_COMMUTATIVE
 
+/* x + y[0] + y[1] + ... in index order. `x + y[i]` may be compiled as
+   `y[i] + x` (GCC -O0 does so when AVX is on), so a chain that ends in a NaN
+   runs again and names the NaN wherever two of them meet. */
+static double dense_sum(double x, const double *y, size_t n) {
+  double start = x;
+  for (size_t i = 0; i < n; ++i) x = x + y[i];
+  if (isnan(x)) {
+    x = start;
+    for (size_t i = 0; i < n; ++i)
+      x = isnan(x) && isnan(y[i]) ? dense_first_nan(x, y[i]) : x + y[i];
+  }
+  return x;
+}
+
 /* The maximum in index order, as in the interpreter (tensor.rs): a NaN of
    either kind is skipped and the last of equal values stays, so the sign of a
    zero is defined. fmax leaves both open. Starting from -INFINITY, x is never

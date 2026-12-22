@@ -640,8 +640,7 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     for (size_t base = 0; base < a.u.len; base += DENSE_CHUNK) {
       size_t n = a.u.len - base < DENSE_CHUNK ? a.u.len - base : DENSE_CHUNK;
       const double *y = dense_lanes(a, base, n, lanes);
-      if (maximum) x = dense_max(x, y, n);
-      else for (size_t i = 0; i < n; ++i) x = x + y[i];
+      x = maximum ? dense_max(x, y, n) : dense_sum(x, y, n);
     }
     if (kind == TENSOR_MEAN) x /= (double)a.u.len;
     *out = (Slot){.kind = FLOAT64};

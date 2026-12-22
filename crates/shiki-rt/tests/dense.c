@@ -228,6 +228,49 @@ static void maxima(Context *ctx, Frame *f) {
   }
 }
 
+// Sums of two NaNs by explicit bits. C may swap the operands of `x + y[i]`,
+// which only shows when both are NaN. The payloads fit in F32 storage.
+static void nan_sums(Context *ctx, Frame *f) {
+  static const uint64_t q1 = UINT64_C(0x7ff8000000000000), q2 = UINT64_C(0xfff8000060000000),
+      s1 = UINT64_C(0x7ff0000020000000), s2 = UINT64_C(0xfff4000040000000),
+      quieted1 = UINT64_C(0x7ff8000020000000), quieted2 = UINT64_C(0xfffc000040000000);
+  // x86-64 keeps the left NaN. arm64 prefers a signaling one, and only the
+  // right one can be: the chain has already quieted the left one.
+  const struct { uint64_t x, y, left, signaling; } cases[] = {
+      {q1, q2, q1, q1},       {q2, q1, q2, q2},
+      {s1, q2, quieted1, quieted1}, {q2, s1, q2, quieted1},
+      {s1, s2, quieted1, quieted2}, {s2, s1, quieted2, quieted1},
+      {q1, s2, q1, quieted2}, {s2, q1, quieted2, quieted2}};
+  static const size_t pads[] = {0, 1, 7, 254, 255, 256};  // Both sides of a chunk.
+  static const size_t gaps[] = {0, 1, 256};               // Lanes between the NaNs.
+  static const char *ops[] = {"sum", "mean"};
+  double xs[256 + 256 + 5];
+  for (int layout = 0; layout < LAYOUTS; ++layout)
+    for (size_t c = 0; c < COUNT(cases); ++c)
+      for (size_t p = 0; p < COUNT(pads); ++p)
+        for (size_t g = 0; g < COUNT(gaps); ++g)
+          for (size_t tail = 0; tail < 4; tail += 3) {
+            size_t x = pads[p], y = x + 1 + gaps[g], n = y + 1 + tail;
+            for (size_t i = 0; i < n; ++i) xs[i] = 1.5;
+            xs[x] = number(cases[c].x), xs[y] = number(cases[c].y);
+            f->slots[0] = array(f, xs, n, layout);
+            uint64_t want = cases[c].left;
+#if defined(__aarch64__)
+            // Narrowing to F32 quiets a NaN when it is stored.
+            if (layout != NARROW) want = cases[c].signaling;
+#endif
+            for (size_t k = 0; k < COUNT(ops); ++k) {
+              uint64_t got = (uint64_t)tensor(ctx, f, ops[k], "Tensor[F64, 0]", 1).word;
+              if (got != want)
+                fprintf(stderr, "%s: layout %d, case %zu, lanes %zu and %zu of %zu: %016" PRIx64
+                        " != %016" PRIx64 "\n", ops[k], layout, c, x, y, n, got, want);
+              CHECK(got == want);
+              mix(got);
+            }
+            clear(f);
+          }
+}
+
 static void reductions(Context *ctx, Frame *f) {
   double xs[513];
   for (int mode = 0; mode < MODES; ++mode)
@@ -299,9 +342,11 @@ static void matrices(Context *ctx, Frame *f) {
     for (int left = 0; left < LAYOUTS; ++left)
       for (int right = 0; right < LAYOUTS; ++right)
         for (int narrow = 0; narrow < 2; ++narrow)
-          for (int i = 0; i < 24; ++i)
-            product(ctx, f, mode, left, right, narrow, d[next() % COUNT(d)],
-                    d[next() % COUNT(d)], d[next() % COUNT(d)]);
+          for (int i = 0; i < 24; ++i) {
+            // Arguments have no evaluation order, so draw the shape first.
+            size_t m = d[next() % COUNT(d)], k = d[next() % COUNT(d)], n = d[next() % COUNT(d)];
+            product(ctx, f, mode, left, right, narrow, m, k, n);
+          }
   // (1 + 2^-27)(1 - 2^-27) - 1 is 0 with two roundings, -2^-54 when fused.
   double xs[2 * 9], ys[2 * 9];
   for (int i = 0; i < 9; ++i) xs[2 * i] = -1.0, xs[2 * i + 1] = 1.0 + 0x1p-27;
@@ -622,7 +667,7 @@ int main(void) {
   CHECK(f);
   rounding();
   static void (*const sections[])(Context *, Frame *) = {
-      elementwise, maxima, reductions, matrices, checked_integers, vectors, moves};
+      elementwise, maxima, nan_sums, reductions, matrices, checked_integers, vectors, moves};
   for (size_t i = 0; i < COUNT(sections); ++i) {
     sections[i](&ctx, f);
     CHECK(counts.alloc_count == counts.free_count);  // Nothing outlives a section.

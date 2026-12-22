@@ -156,8 +156,8 @@ the bits it had before. No BLAS, `-m` flag or CPU detection is needed.
   the result for a signaling NaN to the library, compiler and CPU.
 - **NaN.** C lets a compiler swap the operands of `+` and `*`, which changes the
   payload when both are NaN. The kernels select it explicitly, as the hardware
-  does: x86-64 keeps the left NaN, arm64 prefers a signaling one. A matmul cell
-  that is NaN is computed again in source order. `F32` storage and `Simd` still
+  does: x86-64 keeps the left NaN, arm64 prefers a signaling one. A `sum` or
+  `mean` chain or a matmul cell that is NaN is computed again in source order. `F32` storage and `Simd` still
   write the canonical NaN.
 - **Integers.** `Int` addition and subtraction collect the overflow sign over a
   chunk. If any lane overflows, the partial result is freed and the Shiki body
