@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -292,25 +293,177 @@ fn compare_modes(name: &str, target: &str) -> Option<(Build, Value)> {
 
 /// The macOS linker records the path of each linked archive, which is in a
 /// temporary folder with a random name, and the code signature covers it.
-/// Two equal builds differ there, with or without a trace.
+/// Two equal builds differ there, with or without a trace. Only those bytes
+/// are masked: the folder's random letters in `N_OSO` names, and then the
+/// signature. Anything else, or a file that does not parse, stays as it is.
 fn stable(mut bytes: Vec<u8>) -> Vec<u8> {
-    const FOLDER: &[u8] = b"/.shiki";
-    const SIGNATURE: &[u8] = &[0xfa, 0xde, 0x0c, 0xc0];
-    if !cfg!(target_os = "macos") || !bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
-        return bytes;
-    }
-    let mut found = false;
-    for i in 0..bytes.len().saturating_sub(FOLDER.len() + 6) {
-        let name = i + FOLDER.len();
-        if bytes[i..].starts_with(FOLDER) && bytes[name + 6] == b'/' {
-            bytes[name..name + 6].fill(b'_');
-            found = true;
-        }
-    }
-    if found && let Some(end) = bytes.windows(4).rposition(|w| w == SIGNATURE) {
-        bytes.truncate(end);
+    for range in linker_noise(&bytes).unwrap_or_default() {
+        bytes[range].fill(0);
     }
     bytes
+}
+
+const MACHO_64: u32 = 0xfeed_facf;
+const LC_SYMTAB: u32 = 0x2;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const N_OSO: u8 = 0x66;
+
+/// The ranges `stable` masks in a 64-bit Mach-O file, or `None` if `bytes` is
+/// not a well-formed one.
+fn linker_noise(bytes: &[u8]) -> Option<Vec<Range<usize>>> {
+    let word = |at: usize| {
+        let word = bytes.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(word.try_into().unwrap()))
+    };
+    let size = |at: usize| word(at).map(|n| n as usize);
+    if word(0)? != MACHO_64 {
+        return None;
+    }
+    let (mut noise, mut signature) = (Vec::new(), None);
+    let mut command = 32;
+    for _ in 0..word(16)? {
+        match word(command)? {
+            LC_SYMTAB => {
+                let (symbols, count) = (size(command + 8)?, size(command + 12)?);
+                let (names, length) = (size(command + 16)?, size(command + 20)?);
+                let names = names..names.checked_add(length)?;
+                bytes.get(names.clone())?;
+                let table = symbols..symbols.checked_add(count.checked_mul(16)?)?;
+                for symbol in bytes.get(table)?.as_chunks::<16>().0 {
+                    if symbol[4] != N_OSO {
+                        continue;
+                    }
+                    let name = u32::from_le_bytes(symbol[..4].try_into().unwrap()) as usize;
+                    let start = names.start.checked_add(name)?;
+                    let name = bytes.get(start..names.end)?;
+                    let name = &name[..name.iter().position(|b| *b == 0)?];
+                    if let Some(letters) = random_letters(name) {
+                        noise.push(start + letters.start..start + letters.end);
+                    }
+                }
+            }
+            LC_CODE_SIGNATURE => {
+                let start = size(command + 8)?;
+                let range = start..start.checked_add(size(command + 12)?)?;
+                bytes.get(range.clone())?;
+                signature = Some(range);
+            }
+            _ => {}
+        }
+        command = command.checked_add(size(command + 4)?)?;
+    }
+    if !noise.is_empty() {
+        noise.extend(signature);
+    }
+    Some(noise)
+}
+
+/// The random letters in `.../.shikiXXXXXX/ARCHIVE.a(MEMBER)`.
+fn random_letters(name: &[u8]) -> Option<Range<usize>> {
+    const PREFIX: &[u8] = b".shiki";
+    let archive = name.windows(3).position(|w| w == b".a(")?;
+    let end = name[..archive].iter().rposition(|b| *b == b'/')?;
+    let folder = name[..end].iter().rposition(|b| *b == b'/')? + 1;
+    let letters = name[folder..end].strip_prefix(PREFIX)?;
+    (letters.len() == 6 && letters.iter().all(u8::is_ascii_alphanumeric))
+        .then_some(folder + PREFIX.len()..end)
+}
+
+/// A Mach-O file with one data segment, one symbol per `(type, name)`, and a
+/// signature unless it is empty.
+fn macho(data: &[u8], symbols: &[(u8, &str)], signature: &[u8]) -> Vec<u8> {
+    fn words(out: &mut Vec<u8>, words: &[usize]) {
+        for word in words {
+            out.extend(u32::try_from(*word).unwrap().to_le_bytes());
+        }
+    }
+    let signed = usize::from(!signature.is_empty());
+    let commands = 72 + 24 + 16 * signed;
+    let start = 32 + commands;
+    let table = start + data.len();
+    let names = table + 16 * symbols.len();
+    let (mut entries, mut strings) = (Vec::new(), vec![0]);
+    for (kind, name) in symbols {
+        words(&mut entries, &[strings.len(), usize::from(*kind), 0, 0]);
+        strings.extend(name.bytes().chain([0]));
+    }
+    let mut out = Vec::new();
+    let magic = MACHO_64 as usize;
+    words(&mut out, &[magic, 0, 0, 2, 2 + signed, commands, 0, 0]);
+    words(&mut out, &[0x19, 72]);
+    out.extend(b"__DATA\0\0\0\0\0\0\0\0\0\0");
+    words(&mut out, &[0, 0, data.len(), 0, start, 0, data.len(), 0]);
+    words(&mut out, &[3, 3, 0, 0]);
+    words(&mut out, &[LC_SYMTAB as usize, 24, table, symbols.len()]);
+    words(&mut out, &[names, strings.len()]);
+    if signed == 1 {
+        let end = names + strings.len();
+        let command = LC_CODE_SIGNATURE as usize;
+        words(&mut out, &[command, 16, end, signature.len()]);
+    }
+    assert_eq!(out.len(), start);
+    for part in [data, &entries, &strings, signature] {
+        out.extend(part);
+    }
+    out
+}
+
+const ARCHIVE: (u8, &str) = (N_OSO, "/tmp/.shikiABCDEF/providers.a(core.o)");
+
+#[test]
+fn only_the_archive_folder_and_the_signature_are_masked() {
+    let other = (N_OSO, "/tmp/.shikiUVWXYZ/providers.a(core.o)");
+    let first = macho(b"data", &[ARCHIVE], b"\xfa\xde\x0c\xc0one");
+    let second = macho(b"data", &[other], b"\xfa\xde\x0c\xc0two");
+    assert_ne!(first, second);
+    assert_eq!(stable(first.clone()), stable(second));
+    let masked = (N_OSO, "/tmp/.shiki\0\0\0\0\0\0/providers.a(core.o)");
+    assert_eq!(stable(first), macho(b"data", &[masked], &[0; 7]));
+
+    // The signature alone is no reason to ignore it.
+    let signed = macho(b"data", &[], b"\xfa\xde\x0c\xc0one");
+    assert_eq!(stable(signed.clone()), signed);
+    // Names of other symbols, and of other files, are kept.
+    for symbol in [
+        (0x64, ARCHIVE.1),
+        (0x0f, ARCHIVE.1),
+        (N_OSO, "/tmp/.shikiABCDEF/program.o"),
+        (N_OSO, "/tmp/.shikiABCDEF/more/providers.a(core.o)"),
+    ] {
+        let file = macho(b"data", &[symbol], b"signature");
+        assert_eq!(stable(file.clone()), file, "{symbol:?}");
+    }
+}
+
+#[test]
+fn application_paths_like_the_archive_folder_stay_distinct() {
+    let build = |data: &[u8]| stable(macho(data, &[ARCHIVE], b"signature"));
+    let first = build(b"/.shikiABCDEF/data\0");
+    let second = build(b"/.shikiUVWXYZ/data\0");
+    assert_ne!(first, second);
+    assert!(first.windows(18).any(|w| w == b"/.shikiABCDEF/data"));
+    assert!(second.windows(18).any(|w| w == b"/.shikiUVWXYZ/data"));
+}
+
+#[test]
+fn unsigned_data_like_a_signature_is_kept() {
+    let build = |data: &[u8]| macho(data, &[ARCHIVE], b"");
+    let data = b"before\xfa\xde\x0c\xc0after";
+    let file = build(data);
+    let result = stable(file.clone());
+    assert_eq!(result.len(), file.len());
+    let changed = (0..file.len()).filter(|i| file[*i] != result[*i]);
+    let letters = file.windows(6).position(|w| w == b"ABCDEF").unwrap();
+    assert!(changed.eq(letters..letters + 6));
+    assert_ne!(result, stable(build(b"before\xfa\xde\x0c\xc0other")));
+}
+
+#[test]
+fn malformed_files_are_kept() {
+    let file = macho(b"data", &[ARCHIVE], b"signature");
+    for length in 0..file.len() {
+        assert_eq!(stable(file[..length].to_vec()), file[..length]);
+    }
 }
 
 const EXAMPLES: [&str; 4] = ["hello", "dataframe", "effects", "portable_async"];
