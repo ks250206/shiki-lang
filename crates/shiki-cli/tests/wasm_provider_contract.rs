@@ -328,6 +328,66 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn wasm_gc_max_sizes_match_the_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("max-sizes.shiki");
+    fs::write(
+        &source,
+        r#"import std.crypto
+fn main() effects { Console } {
+  let zeros = Array.filled(65536, 0)
+  let over = Array.filled(65537, 0)
+  let key = Array.filled(32, 0)
+  let nonce = Array.filled(12, 0)
+  println(crypto.hmac_sha256([1], zeros).unwrap().len())
+  println(crypto.hmac_sha256([1], over).is_err())
+  println(crypto.hmac_sha256(zeros, []).unwrap().len())
+  println(crypto.hmac_sha256(over, []).is_err())
+  let max_plain = Array.filled(65520, 0)
+  let over_plain = Array.filled(65521, 0)
+  let sealed = crypto.aes256gcm_seal(key, nonce, [], max_plain).unwrap()
+  println(sealed.len())
+  println(crypto.aes256gcm_seal(key, nonce, [], over_plain).is_err())
+  println(crypto.aes256gcm_open(key, nonce, [], sealed).unwrap().len())
+  println(crypto.hkdf_sha256(zeros, [], [], 8160).unwrap().len())
+  println(crypto.hkdf_sha256(over, [], [], 8160).is_err())
+  let seed = Array.filled(32, 7)
+  println(crypto.ed25519_sign(seed, zeros).unwrap().len())
+  println(crypto.ed25519_sign(seed, over).is_err())
+}
+"#,
+    )
+    .unwrap();
+    let expected = "\
+32
+true
+32
+true
+65536
+true
+65520
+8160
+true
+64
+true
+";
+    let reference = run(&source, "interpreter");
+    assert!(
+        reference.status.success(),
+        "interpreter max sizes: {}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&reference.stdout), expected);
+    let gc = run(&source, "wasm-gc");
+    assert!(
+        gc.status.success(),
+        "wasm-gc max sizes: {}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&gc.stdout), expected);
+}
+
+#[test]
 fn pure_wasm_gc_program_emits_no_provider_imports() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pure.shiki");
@@ -511,19 +571,13 @@ fn main() effects { Console } {
         if force_stage0 {
             continue;
         }
-        let out = dir
-            .path()
-            .join(format!("pure-{target}-{force_stage0}.wasm"));
-        let bytes = if force_stage0 {
-            build_on(&pure, target, &out, true)
-        } else {
-            build(&pure, target, &out)
-        };
+        let out = dir.path().join(format!("pure-{target}.wasm"));
+        let bytes = build(&pure, target, &out);
         let artifact = inspect_bytes(&bytes);
         assert_no_provider_imports(target, &artifact);
         assert_eq!(
             artifact.memories, 1,
-            "{target} pure: unexpected provider memory (stage0={force_stage0})"
+            "{target} pure: unexpected provider memory"
         );
         assert!(
             artifact.data_bytes < 64 * 1024,
@@ -552,14 +606,8 @@ fn main() effects { Console } {
             "{target} pure provider-facade output"
         );
 
-        let control_out = dir
-            .path()
-            .join(format!("control-{target}-{force_stage0}.wasm"));
-        let control_bytes = if force_stage0 {
-            build_on(&control, target, &control_out, true)
-        } else {
-            build(&control, target, &control_out)
-        };
+        let control_out = dir.path().join(format!("control-{target}.wasm"));
+        let control_bytes = build(&control, target, &control_out);
         let control_artifact = inspect_bytes(&control_bytes);
         assert_no_provider_imports(target, &control_artifact);
         assert!(
@@ -697,9 +745,10 @@ fn wasi_provider_memory_release() {
     }
     let dir = tempfile::tempdir().unwrap();
 
-    // Leaking either the 4100 provider.call outputs (4100 * 8192 bytes) or
-    // the 33 dense.exchange outputs (33 * 1 MiB) exceeds the 32 MiB provider
-    // memory cap, while a released run returns to the baseline between calls.
+    // Leaking the 4100 provider.call outputs (4100 * 8192 bytes), the 33
+    // dense.exchange 1 MiB inputs (33 MiB), or the 33 dense.exchange 1 MiB
+    // outputs (33 MiB) exceeds the 32 MiB provider memory cap, while a
+    // released run returns to the baseline between calls.
     let release = dir.path().join("release.shiki");
     fs::write(
         &release,
@@ -709,7 +758,10 @@ import std.exact
 fn main() effects { Console } {
   let ten = exact.bigint("10").unwrap()
   let zeros = Bytes.filled(1048576, 0).unwrap()
-  let packed = compress.gzip_bytes(zeros).unwrap()
+  let mut packed = compress.gzip_bytes(zeros).unwrap()
+  for _ in 0..<32 {
+    packed = compress.gzip_bytes(zeros).unwrap()
+  }
   let mut total = 0
   for _ in 0..<4100 {
     total += ten.pow(8191).unwrap().format().len()

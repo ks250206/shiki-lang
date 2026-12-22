@@ -161,7 +161,9 @@ fn abi_and_empty_inputs() {
         ok(shiki_provider_v1_calendar, &[b"format", b"0"]),
         b"1970-01-01T00:00:00Z"
     );
-    assert!(!ok(shiki_provider_v1_formats, &[b"decode_yaml", b""]).is_empty());
+    let (status, empty_yaml) = call(shiki_provider_v1_formats, &[b"decode_yaml", b""]);
+    assert_eq!(status, 0);
+    assert_eq!(empty_yaml[0], 0);
     let (status, empty_pack) = call(
         shiki_provider_v1_science,
         &[b"SciFormat.pack", &sci_floats_packet(&[], b"<f4")],
@@ -339,6 +341,22 @@ fn round_trips_and_boundaries() {
         shiki_provider_v1_crypto,
         &[b"hkdf_sha256", &oversized, b"", b"", b"8160"],
     );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"hkdf_sha256", b"\x01", &max_message, b"", b"8160"]
+        )
+        .len(),
+        8160
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"hkdf_sha256", b"\x01", b"", &max_message, b"8160"]
+        )
+        .len(),
+        8160
+    );
     err(
         shiki_provider_v1_crypto,
         &[b"hkdf_sha256", b"\x01", &oversized, b"", b"1"],
@@ -370,6 +388,25 @@ fn round_trips_and_boundaries() {
     err(
         shiki_provider_v1_crypto,
         &[b"aes256gcm_open", &key, &nonce, b"", &oversized],
+    );
+    let sealed_aad = ok(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_seal", &key, &nonce, &max_message, b"a"],
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"aes256gcm_open", &key, &nonce, &max_message, &sealed_aad]
+        ),
+        b"a"
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_seal", &key, &nonce, &oversized, b"a"],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_open", &key, &nonce, &oversized, &sealed_aad],
     );
 
     let seed = [7u8; 32];
@@ -406,6 +443,9 @@ fn round_trips_and_boundaries() {
     );
     let rsa_n = decode_base64url(
         "q5Ifh88aebTiFFUXazC6Rg9FgsUg0RKRq3T_NYC098a05Df1VJ-UJNOHDuPXTtEq07veYq4FcsM3W10w2wayGll_po7SfoSM-4XA7ZnEdERMqNE2xE3_MaIZUtatGMv-EXkw0u1XU_9uCeCkTz9DpXKfpC6uAnJztO3r90MReT2bTC4tvYTCdsXKaQQ8qAB_AKVAA80FPbFXIKBOtYSwisywfzqtRC8KQSzksNgoqN88YL6FANRq_2lUNc8QCesRaXYB98K9Rf9yJqiSLeBLdckXsUDL4NNGAgSF3VA2wrGIz1RPdYeh7ZtqTfo5Vx2tk65PUoQkSx_NtXSEgF-c7w",
+    );
+    let rsa_der = decode_base64url(
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrkh-Hzxp5tOIUVRdrMLpGD0WCxSDREpGrdP81gLT3xrTkN_VUn5Qk04cO49dO0SrTu95irgVywzdbXTDbBrIaWX-mjtJ-hIz7hcDtmcR0REyo0TbETf8xohlS1q0Yy_4ReTDS7VdT_24J4KRPP0Olcp-kLq4CcnO07ev3QxF5PZtMLi29hMJ2xcppBDyoAH8ApUADzQU9sVcgoE61hLCKzLB_Oq1ELwpBLOSw2Cio3zxgvoUA1Gr_aVQ1zxAJ6xFpdgH3wr1F_3ImqJIt4Et1yRexQMvg00YCBIXdUDbCsYjPVE91h6Htm2pN-jlXHa2Trk9ShCRLH821dISAX5zvAgMBAAECggEAMhhi03Uhnlq1zkkAIwChyvYHjkS_rbwVw3HQWI9hh51B0QcTv2cuysfmfe8BvVYugo8uwjJcjeM5JRijPLiKRU5PitLV3DIYthIaQGXu6iHNHlej_ZJmilfxu_HJrd1WLETuABBjuLdyqjio0SjAOC0tNrOYhEdlyHTVuqcfEX5zrdEC8N2MJydUqlQR1E0FYcMS5JTPS4mVGkIZuk9GBicBg_DEHcqlCk3o-i5OqySLWquH549P3dworvTWgu69GS8RfoH_zJk2H6S1cTOd8aki60ffX9yWCMkteHXds_4v0IkYRv2pxAqMQYnE1BtPxb7tNY9B2bv-uV4J07z_tQKBgQDs12rZwqA9MAoxbDvwPGNwYSKzwSRLoLRlt8i1jot_RHyc3YvAiQwr3qZwC1tt0Cp-8MkrSaDVTTDsMqIbdyJhsHtH_ADrNptCWOz9n2l7N615Kxbi--NHjGB1U2Fa7059sFqQvK724uIyq9CBRGvKtjy4STFZz-RWpsOnO6L7WwKBgQC5cw-4o8zcYuGDmaIDtFi0fx1z78Vxc-6IYPrPYCbyytuQIyCzE5i4XU7wUGJbSveOzfLys6IfrWrNOxwh8ukCBtokLd2TjH-HackvUwRXHKr1r0Vwrj9jhU-Jh7N4aC554HQSYBGkjPoVqH2VIXFKcg9w3Jf1NHu8H-RO0dHc_QKBgFpTJXr7EOWFBr4miw1p2nqncPag-FinZ2VLnA4x2N2mnuesTnoVSkEI3uzoR-wvcaWL6wzJPb9bewb5oH1dCA29oqanYypRXxEEnQ102GOXrl8Boe7bJajJzpewPvbRQVwJ_-AnNYsOqDmu8Qv7rihXK_0UXO_lqy2o2AFVayj1AoGAKDlb1Jm6yqar8YZ2TMVmZCgaNFZyhgw2VeBrJmXdrNXxT88-vXjnrD2Y7KkS3GhjT9c99gSeiq5rtv42OOrePXFNCYHlSKa11qJMX_Zqv5ZZQpb0wd8ZorV8rgEAHYLDae4UXxP1X7KwX9g-_QTW9OXOkZVXZHkwyXpFZA9ArOUCgYEAygllp-UGdFOGoDTGaFOphR-Uzv1tHD9Wnhpe8srhmtuWSkILAQKk9ECzPtasVr-sdz3SKlul0buD5o4dSM0X9nKdf-jK8ikucJMeW3_D_6BUJP2bX7_Q3O2q3wdfy4SBLcMxVJFL2PGhQqofxaVS9UXV27kJHG6n2kij39Qflls",
     );
     let rsa_e = [1u8, 0, 1];
     let rsa_sig = vec![0u8; rsa_n.len()];
@@ -445,7 +485,19 @@ fn round_trips_and_boundaries() {
         shiki_provider_v1_crypto,
         &[b"rs256_verify", &rsa_n, &rsa_e, &oversized, &rsa_sig],
     );
-    err(shiki_provider_v1_crypto, &[b"rs256_sign", &oversized, b"x"]);
+    assert!(rsa_der.len() <= 4096);
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"rs256_sign", &rsa_der, &max_message]
+        )
+        .len(),
+        256
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"rs256_sign", &rsa_der, &oversized],
+    );
 
     // exact: one-MiB argument boundary in both directions.
     let mut max = vec![b'0'; 1 << 20];
