@@ -1,0 +1,37 @@
+module main
+
+import std.http
+import std.web
+
+// HTTP/3 and WebRTC, which the interpreter has as build features. Arguments:
+// the address of a server that sends the request back, one nobody answers,
+// and two UDP addresses.
+async fn requests(address: String, silent: String) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let headers = [("x-sample", "first"), ("x-sample", "second")]
+  println(await Http3.request("localhost", address, "POST", "/samples?n=2", headers, [0, 128, 255]))
+  let reply = await web.http3("localhost", address, http.Request { method: "GET", path: "/", headers: [], body: [] })?
+  println(format("{} {}", reply.status, reply.body.len()))
+  println(await Http3.request("elsewhere", address, "GET", "/", [], []))
+  println(await Http3.request("localhost", address, "CONNECT", "/", [], []))
+  println(await Http3.request("localhost", address, "GET", "/", [], [256]))
+  println(await Task.timeout(100, Http3.request("localhost", silent, "GET", "/", [], [])))
+  Ok(())
+}
+
+async fn channels(a: String, b: String) effects { Async, Clock, Console, Network } {
+  println(await WebRtc.loopback(a, b, ["温度 23.5", "測定終了"]))
+  println(await WebRtc.loopback_bytes(a, b, [[0, 128, 255], [42]]))
+  println(await WebRtc.loopback_bytes(a, b, [[256]]))
+  println(await WebRtc.loopback(a, b, ["x", ""]))
+  println((await WebRtc.loopback(b, a, ["x"])).err())
+  // A deadline ends the exchange and frees both addresses.
+  println(await Task.timeout(1, WebRtc.loopback(a, b, ["late"])))
+  println(await WebRtc.loopback(a, b, ["again"]))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  (await requests(args[0], args[1]))?
+  await channels(args[2], args[3])
+  Ok(())
+}

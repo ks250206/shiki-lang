@@ -1,12 +1,13 @@
 //! SMTP submission (ADR 0076). The policy names the server, its certificate
 //! identity, the transport security and the environment variables holding
 //! credentials. The program supplies only the envelope and the message, so
-//! it can neither choose another server nor read or log the password.
+//! it can neither choose another server nor read or log the password. The
+//! native host provider compiles this file too (ADR 0349).
 use super::{Endpoint, dns_name};
-use crate::host::{Control, Error, LIMIT, Policy, Result, Value, array, string, text};
+use crate::host::{Error, LIMIT, Result};
 use base64::prelude::*;
 use serde::Deserialize;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -250,14 +251,14 @@ struct Session<'a, S> {
     secrets: &'a [Zeroizing<String>],
 }
 
-/// Runs `fut` while honoring task timeout and cancellation.
-async fn with_interrupt<T>(
-    ctrl: &Control,
-    fut: impl std::future::Future<Output = Result<T>>,
+/// Runs `fut` until `stop` ends: the timeout or cancellation of the caller.
+async fn with_interrupt<T, S: Future<Output = ()>>(
+    stop: &impl Fn() -> S,
+    fut: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     tokio::select! {
         biased;
-        _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+        _ = stop() => Err("timeout or cancellation".into()),
         result = fut => result,
     }
 }
@@ -446,99 +447,93 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
         Ok(sanitize(&done.lines.last().cloned().unwrap_or_default()))
     }
 
-    /// Runs delivery under `ctrl` and then sends a best-effort QUIT whose
+    /// Runs delivery until `stop` ends and then sends a best-effort QUIT whose
     /// timeout or cancellation cannot undo an accepted DATA reply.
-    async fn transact(
+    async fn transact<I: Future<Output = ()>>(
         &mut self,
-        ctrl: &Control,
+        stop: &impl Fn() -> I,
         caps: &Capabilities,
         grant: &Grant,
         credentials: Option<&Credentials>,
         mail: &Envelope<'_>,
     ) -> Result<String> {
-        let reply = with_interrupt(ctrl, self.deliver(caps, grant, credentials, mail)).await?;
+        let reply = with_interrupt(stop, self.deliver(caps, grant, credentials, mail)).await?;
         // The message is accepted. A slow, failing or timed-out QUIT must not
         // replace the 250 outcome and trigger duplicate retries.
         tokio::select! {
             biased;
-            _ = ctrl.interrupt() => (),
+            _ = stop() => (),
             _ = tokio::time::timeout(Duration::from_millis(250), self.command("QUIT")) => (),
         }
         Ok(reply)
     }
 }
 
-impl Policy {
-    pub(in crate::host) async fn smtp_send(&self, ctrl: &Control, a: &[Value]) -> Result<Value> {
-        let denied = || -> Error { "permission denied: Smtp.send".into() };
-        let name = text(&a[0]);
-        let addr = text(&a[1])
-            .parse::<SocketAddr>()
-            .map_err(|_| "invalid SMTP server address")?;
-        let grant = self
-            .smtp
-            .iter()
-            .find(|g| g.address == addr && g.name == name && self.network.contains(&addr))
-            .ok_or_else(denied)?;
-        let from = text(&a[2]);
-        envelope(from)?;
-        if !grant.senders.is_empty() && !grant.senders.iter().any(|s| s.eq_ignore_ascii_case(from))
-        {
-            return Err("permission denied: SMTP sender".into());
+/// Sends one message with the grant of `address` and `name`, and answers the
+/// server's reply. `stop` bounds every step up to the accepted message.
+pub(in crate::host) async fn send<S: Future<Output = ()>>(
+    grants: &[Grant],
+    network: &[SocketAddr],
+    stop: &impl Fn() -> S,
+    [name, address, from]: [&str; 3],
+    recipients: &[&str],
+    message: &str,
+) -> Result<String> {
+    let denied = || -> Error { "permission denied: Smtp.send".into() };
+    let addr = address
+        .parse::<SocketAddr>()
+        .map_err(|_| "invalid SMTP server address")?;
+    let grant = grants
+        .iter()
+        .find(|g| g.address == addr && g.name == name && network.contains(&addr))
+        .ok_or_else(denied)?;
+    envelope(from)?;
+    if !grant.senders.is_empty() && !grant.senders.iter().any(|s| s.eq_ignore_ascii_case(from)) {
+        return Err("permission denied: SMTP sender".into());
+    }
+    if recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
+        return Err(format!("expected 1..{MAX_RECIPIENTS} SMTP recipients").into());
+    }
+    for rcpt in recipients {
+        envelope(rcpt)?;
+    }
+    let data = payload(message)?;
+    let eight_bit = !message.is_ascii();
+    if grant.security == Security::None && !addr.ip().is_loopback() {
+        return Err("unencrypted SMTP requires a loopback address".into());
+    }
+    let ehlo = grant.ehlo()?;
+    let credentials = grant.credentials()?;
+    let secrets = credentials
+        .as_ref()
+        .map(Credentials::secrets)
+        .unwrap_or_default();
+    let mail = Envelope {
+        from,
+        recipients,
+        data: &data,
+        eight_bit,
+    };
+    let result = smtp_session(stop, grant, ehlo, credentials.as_ref(), &secrets, &mail).await;
+    // Replies were redacted on receipt. Redact both outcomes again before
+    // they reach the program (defense in depth), then bound the length
+    // on a character boundary.
+    let bound = |text: String| -> String {
+        let text = redact(text, &secrets);
+        if text.len() > LIMIT {
+            text.chars().take(256).collect()
+        } else {
+            text
         }
-        let recipients: Vec<&str> = array(&a[3]).iter().map(text).collect();
-        if recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
-            return Err(format!("expected 1..{MAX_RECIPIENTS} SMTP recipients").into());
-        }
-        for rcpt in &recipients {
-            envelope(rcpt)?;
-        }
-        let message = text(&a[4]);
-        let data = payload(message)?;
-        let eight_bit = !message.is_ascii();
-        if grant.security == Security::None && !addr.ip().is_loopback() {
-            return Err("unencrypted SMTP requires a loopback address".into());
-        }
-        let ehlo = grant.ehlo()?;
-        let credentials = grant.credentials()?;
-        let secrets = credentials
-            .as_ref()
-            .map(Credentials::secrets)
-            .unwrap_or_default();
-        let result = smtp_session(
-            ctrl,
-            grant,
-            ehlo,
-            credentials.as_ref(),
-            &secrets,
-            &Envelope {
-                from,
-                recipients: &recipients,
-                data: &data,
-                eight_bit,
-            },
-        )
-        .await;
-        // Replies were redacted on receipt. Redact both outcomes again before
-        // they reach the program (defense in depth), then bound the length
-        // on a character boundary.
-        let bound = |text: String| -> String {
-            let text = redact(text, &secrets);
-            if text.len() > LIMIT {
-                text.chars().take(256).collect()
-            } else {
-                text
-            }
-        };
-        match result {
-            Ok(reply) => Ok(string(bound(reply))),
-            Err(e) => Err(bound(e.to_string()).into()),
-        }
+    };
+    match result {
+        Ok(reply) => Ok(bound(reply)),
+        Err(e) => Err(bound(e.to_string()).into()),
     }
 }
 
-async fn smtp_session(
-    ctrl: &Control,
+async fn smtp_session<S: Future<Output = ()>>(
+    stop: &impl Fn() -> S,
     grant: &Grant,
     ehlo: &str,
     credentials: Option<&Credentials>,
@@ -554,13 +549,13 @@ async fn smtp_session(
         };
         Ok(TlsConnector::from(Arc::new(endpoint.config()?)))
     };
-    let socket = with_interrupt(ctrl, async {
+    let socket = with_interrupt(stop, async {
         TcpStream::connect(addr).await.map_err(Into::into)
     })
     .await?;
     match grant.security {
         Security::Tls => {
-            let (mut session, caps) = with_interrupt(ctrl, async {
+            let (mut session, caps) = with_interrupt(stop, async {
                 let id = dns_name(&grant.name)?;
                 let stream = tls()?.connect(id, socket).await?;
                 let mut session = Session::new(stream, secrets);
@@ -570,11 +565,11 @@ async fn smtp_session(
             })
             .await?;
             session
-                .transact(ctrl, &caps, grant, credentials, mail)
+                .transact(stop, &caps, grant, credentials, mail)
                 .await
         }
         Security::Starttls => {
-            let (mut session, caps) = with_interrupt(ctrl, async {
+            let (mut session, caps) = with_interrupt(stop, async {
                 let id = dns_name(&grant.name)?;
                 let mut plain = Session::new(socket, secrets);
                 plain.reply().await?.expect(&[220], "greeting")?;
@@ -598,11 +593,11 @@ async fn smtp_session(
             })
             .await?;
             session
-                .transact(ctrl, &caps, grant, credentials, mail)
+                .transact(stop, &caps, grant, credentials, mail)
                 .await
         }
         Security::None => {
-            let (mut session, caps) = with_interrupt(ctrl, async {
+            let (mut session, caps) = with_interrupt(stop, async {
                 let mut session = Session::new(socket, secrets);
                 session.reply().await?.expect(&[220], "greeting")?;
                 let caps = session.ehlo(ehlo).await?;
@@ -610,7 +605,7 @@ async fn smtp_session(
             })
             .await?;
             session
-                .transact(ctrl, &caps, grant, credentials, mail)
+                .transact(stop, &caps, grant, credentials, mail)
                 .await
         }
     }

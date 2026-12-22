@@ -102,13 +102,28 @@ impl<'a> Args<'a> {
     pub fn text(&self, i: usize) -> Result<&'a str> {
         Ok(std::str::from_utf8(self.bytes(i)?)?)
     }
-    pub fn items(&self, i: usize) -> Result<Vec<&'a [u8]>> {
+    pub fn real(&self, i: usize) -> Result<f64> {
+        Ok(f64::from_bits(self.at(i)?.number as u64))
+    }
+    /// The entries of a flat list, of which `part` reads one.
+    pub fn list(&self, i: usize) -> Result<&'a [Text]> {
         let arg = self.at(i)?;
         // SAFETY: as in `bytes`.
-        unsafe { lent(arg.items, arg.count) }
-            .ok_or("invalid host argument")?
+        Ok(unsafe { lent(arg.items, arg.count) }.ok_or("invalid host argument")?)
+    }
+    /// None when an element was outside 0..255.
+    pub fn part(&self, text: &'a Text) -> Option<&'a [u8]> {
+        // SAFETY: as in `bytes`.
+        unsafe { view(text) }
+    }
+    pub fn texts(&self, i: usize) -> Result<Vec<&'a str>> {
+        let items = self.items(i)?.into_iter();
+        items.map(|t| Ok(std::str::from_utf8(t)?)).collect()
+    }
+    pub fn items(&self, i: usize) -> Result<Vec<&'a [u8]>> {
+        self.list(i)?
             .iter()
-            .map(|t| unsafe { view(t) }.ok_or_else(|| "missing host argument".into()))
+            .map(|t| self.part(t).ok_or_else(|| "missing host argument".into()))
             .collect()
     }
     /// SQL parameters. Their texts are read with `text_of`.
@@ -185,8 +200,8 @@ pub struct Reply {
     ends: Vec<usize>,
     /// A payload that is not copied into `text`.
     pub body: Option<Box<dyn AsRef<[u8]> + Send>>,
-    #[cfg(feature = "sql")]
-    pub rows: Option<crate::sql::Rows>,
+    #[cfg(any(feature = "sql", feature = "ai"))]
+    pub rows: Option<crate::rows::Rows>,
 }
 
 impl Reply {
@@ -222,8 +237,8 @@ impl Reply {
             ..Self::default()
         }
     }
-    #[cfg(feature = "sql")]
-    pub fn rows(rows: crate::sql::Rows) -> Self {
+    #[cfg(any(feature = "sql", feature = "ai"))]
+    pub fn rows(rows: crate::rows::Rows) -> Self {
         Self {
             rows: Some(rows),
             ..Self::default()
@@ -452,10 +467,10 @@ impl Drop for Op {
 }
 
 /// While it lives, another thread may run tasks instead of this one.
-#[cfg(any(feature = "net", feature = "sql"))]
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
 pub struct Waiting(u64);
 
-#[cfg(any(feature = "net", feature = "sql"))]
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
 impl Waiting {
     pub fn new(task: u64, waker: Waker) -> Self {
         with(|state| state.waiting(task, waker));
@@ -463,7 +478,7 @@ impl Waiting {
     }
 }
 
-#[cfg(any(feature = "net", feature = "sql"))]
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
 impl Drop for Waiting {
     fn drop(&mut self) {
         with(|state| state.resumed(self.0));
@@ -603,12 +618,12 @@ pub unsafe extern "C" fn shiki_host_v2_op_reply(
     })
 }
 
-/// The rows of a finished query: `width` cells per row, in the order of the
-/// schema. Valid until the operation is dropped.
+/// The rows of a finished operation: `width` cells per row, in the order of
+/// the schema or of the tuple. Valid until the operation is dropped.
 ///
 /// # Safety
 /// `op` is a live operation. `cells` and `rows` are writable.
-#[cfg(feature = "sql")]
+#[cfg(any(feature = "sql", feature = "ai"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shiki_host_v2_op_rows(
     op: *const Op,
@@ -678,7 +693,7 @@ pub unsafe extern "C" fn shiki_host_v2_resource_counters(
 ///
 /// # Safety
 /// Both texts are readable until the call returns. `error` is writable.
-#[cfg(any(feature = "net", feature = "sql"))]
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
 pub unsafe fn document<T: serde::de::DeserializeOwned>(
     json: Text,
     base: Text,

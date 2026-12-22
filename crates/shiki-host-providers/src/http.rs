@@ -102,9 +102,13 @@ fn supported(method: &str) -> bool {
     )
 }
 
-/// Method, target, headers and body of `args[at..]`. HTTP/2 names the whole
-/// URI and HTTP/1.1 only its path.
+/// Method, target, headers and body of `args[at..]`. HTTP/2 and later name
+/// the whole URI and HTTP/1.1 only its path.
 pub fn outgoing(args: &Args<'_>, at: usize, authority: &str, h2: bool) -> Result<Request<Body>> {
+    Ok(message(args, at, authority, h2)?.map(Full::new))
+}
+
+pub fn message(args: &Args<'_>, at: usize, authority: &str, h2: bool) -> Result<Request<Bytes>> {
     let path = args.text(at + 1)?;
     if !path.starts_with('/') || path.contains('#') || path.len() > LIMIT {
         return Err("expected an origin-form HTTP target".into());
@@ -120,7 +124,7 @@ pub fn outgoing(args: &Args<'_>, at: usize, authority: &str, h2: bool) -> Result
     let mut request = Request::builder()
         .method(method)
         .uri(target.build()?)
-        .body(Full::new(payload(args, at + 3, policy().send_limit())?))?;
+        .body(payload(args, at + 3, policy().send_limit())?)?;
     *request.headers_mut() = headers(args, at + 2)?;
     if !h2 {
         let host = HeaderValue::from_str(authority)?;
@@ -196,17 +200,24 @@ impl Client {
             .await
             .map_err(|_| "invalid or oversized HTTP response")?
             .to_bytes();
-        let status = parts.status.as_u16();
-        if !(200..=599).contains(&status) || (matches!(status, 204 | 205 | 304) && !body.is_empty())
-        {
-            return Err("invalid HTTP response status or body".into());
-        }
-        validate(&parts.headers)?;
-        let mut reply = Reply::body(body);
-        reply.number = status.into();
-        fields(&mut reply, &parts.headers);
-        Ok(reply)
+        received(Response::from_parts(parts, body))
     }
+}
+
+/// Status, headers and body of a final response of any HTTP version.
+pub fn received(response: Response<impl AsRef<[u8]> + Send + 'static>) -> Result<Reply> {
+    let (parts, body) = response.into_parts();
+    let status = parts.status.as_u16();
+    if !(200..=599).contains(&status)
+        || (matches!(status, 204 | 205 | 304) && !body.as_ref().is_empty())
+    {
+        return Err("invalid HTTP response status or body".into());
+    }
+    validate(&parts.headers)?;
+    let mut reply = Reply::body(body);
+    reply.number = status.into();
+    fields(&mut reply, &parts.headers);
+    Ok(reply)
 }
 
 fn fields(reply: &mut Reply, headers: &HeaderMap) {
@@ -221,28 +232,93 @@ pub fn target(path: &str) -> Result<Uri> {
     Ok(path.parse()?)
 }
 
-/// The text of a successful GET (`Http.get`, `Https.get`).
-pub async fn get(stream: Box<dyn Transport>, host: String, path: Uri) -> Result<Reply> {
+/// Drives a connection. It ends with its operation, which may be cancelled.
+pub type Driver = JoinSet<hyper::Result<()>>;
+
+/// One request on a connection of its own, and the successful response.
+async fn single(
+    stream: Box<dyn Transport>,
+    request: Request<Body>,
+) -> Result<(Response<Incoming>, Driver)> {
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    // Ends with the operation, which may be cancelled.
     let mut driver = JoinSet::new();
     driver.spawn(connection);
-    let request = Request::builder()
-        .uri(path)
-        .header("host", host)
-        .body(Body::default())?;
     let response = sender.send_request(request).await?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()).into());
     }
-    let body = Limited::new(response.into_body(), policy().receive_limit())
-        .collect()
-        .await
+    Ok((response, driver))
+}
+
+async fn whole(response: Response<Incoming>) -> Result<Bytes> {
+    let body = Limited::new(response.into_body(), policy().receive_limit());
+    let body = body.collect().await;
+    Ok(body
         .map_err(|_| "invalid or oversized HTTP body")?
-        .to_bytes();
+        .to_bytes())
+}
+
+/// The text of a successful GET (`Http.get`, `Https.get`).
+pub async fn get(stream: Box<dyn Transport>, host: String, path: Uri) -> Result<Reply> {
+    let request = Request::builder()
+        .uri(path)
+        .header("host", host)
+        .body(Body::default())?;
+    let (response, _driver) = single(stream, request).await?;
+    let body = whole(response).await?;
     std::str::from_utf8(&body)?;
     Ok(Reply::body(body))
+}
+
+/// A JSON document for a service, whose peer and headers the policy chose.
+pub struct Post {
+    pub host: String,
+    pub path: &'static str,
+    pub body: String,
+    /// Ask for server-sent events.
+    pub events: bool,
+    pub authorization: Option<HeaderValue>,
+}
+
+impl Post {
+    pub fn new(host: String, path: &'static str, body: String) -> Self {
+        Self {
+            host,
+            path,
+            body,
+            events: false,
+            authorization: None,
+        }
+    }
+
+    pub async fn send(self, stream: Box<dyn Transport>) -> Result<(Response<Incoming>, Driver)> {
+        if self.body.len() > LIMIT {
+            return Err("request exceeds 64 KiB".into());
+        }
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(self.path)
+            .header(HOST, self.host)
+            .header("content-type", "application/json");
+        if let Some(value) = self.authorization {
+            request = request.header(hyper::header::AUTHORIZATION, value);
+        }
+        if self.events {
+            request = request.header("accept", "text/event-stream");
+        }
+        single(stream, request.body(Full::new(self.body.into()))?).await
+    }
+
+    /// The text of the reply over plain TCP.
+    pub async fn text(self, address: SocketAddr) -> Result<String> {
+        if self.body.len() > LIMIT {
+            return Err("request exceeds 64 KiB".into());
+        }
+        let stream = TcpStream::connect(address).await?;
+        let (response, _driver) = self.send(Box::new(stream)).await?;
+        Ok(String::from_utf8(whole(response).await?.to_vec())?)
+    }
 }
 
 // ---- servers -------------------------------------------------------------

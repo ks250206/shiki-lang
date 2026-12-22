@@ -98,10 +98,11 @@ static int task_owned(const Header *h) {
 #endif
 
 #ifdef SHIKI_NET
-// The same for network and database resources. The order of NET_HANDLES.
+// The same for the resources of host_net.c. The order of NET_HANDLES.
 static const char net_types[][24] = {
   "<TcpStream>", "<TcpChunks>", "<UdpSocket>", "<HttpClient>", "<HttpServer>",
-  "<HttpExchange>", "<WebSocket>", "<WebSocketMessages>", "<DbTransaction>"
+  "<HttpExchange>", "<WebSocket>", "<WebSocketMessages>", "<DbTransaction>",
+  "<SerialPort>", "<AiStream>"
 };
 static int net_kind(const Header *h) {
   uintptr_t at = (uintptr_t)h->descriptor - (uintptr_t)net_types;

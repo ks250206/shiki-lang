@@ -3,6 +3,9 @@
 #![cfg(all(feature = "http", feature = "sql"))]
 // `Op` is opaque to the caller, as it is to C.
 #![allow(improper_ctypes)]
+#[macro_use]
+mod ffi;
+use ffi::*;
 use shiki_host_providers::op::{Arg, Cell, Op, ReplyView, Text};
 use std::{
     io::{Read, Write},
@@ -12,30 +15,13 @@ use std::{
     time::Duration,
 };
 
-const OK: u32 = 0;
-const ARGUMENT: u32 = 2;
-const INVALID: u32 = 3;
-const FAILED: u32 = 8;
-
-type Begin = unsafe extern "C" fn(u64, *const AtomicU32, *const Arg, u64, *mut *mut Op) -> u32;
 unsafe extern "C" {
     fn shiki_host_v2_net_policy(json: Text, base: Text, error: *mut Text) -> u32;
-    fn shiki_host_v2_op_wait(op: *mut Op, task: u64, suspend: u32) -> u32;
-    fn shiki_host_v2_op_reply(op: *mut Op, out: *mut ReplyView, error: *mut Text) -> u32;
-    fn shiki_host_v2_op_rows(op: *const Op, cells: *mut *const Cell, rows: *mut u64) -> u32;
     fn shiki_host_v2_sql_policy(json: Text, base: Text, error: *mut Text) -> u32;
     #[cfg(feature = "tls")]
     fn shiki_host_v2_tls_policy(json: Text, base: Text, error: *mut Text) -> u32;
     #[cfg(feature = "db")]
     fn shiki_host_v2_db_policy(json: Text, base: Text, error: *mut Text) -> u32;
-    fn shiki_host_v2_op_drop(op: *mut Op);
-    fn shiki_host_v2_resource_release(handle: u64) -> u32;
-    fn shiki_host_v2_resource_counters(resources: *mut u64, operations: *mut u64) -> u32;
-}
-macro_rules! begins {
-    ($($name:ident),*) => {
-        unsafe extern "C" { $(fn $name(task: u64, cancel: *const AtomicU32, args: *const Arg, count: u64, out: *mut *mut Op) -> u32;)* }
-    };
 }
 begins!(
     shiki_host_v2_tcp_connect,
@@ -51,99 +37,6 @@ begins!(
     shiki_host_v2_sql_transaction,
     shiki_host_v2_sql_transaction_params
 );
-
-const NONE: Text = Text {
-    data: null(),
-    len: 0,
-};
-fn raw(bytes: &[u8]) -> Text {
-    Text {
-        data: bytes.as_ptr(),
-        len: bytes.len() as u64,
-    }
-}
-fn arg() -> Arg {
-    Arg {
-        handle: 0,
-        number: 0,
-        text: NONE,
-        items: null(),
-        cells: null(),
-        count: 0,
-    }
-}
-fn text(s: &[u8]) -> Arg {
-    Arg {
-        text: raw(s),
-        ..arg()
-    }
-}
-fn handle(handle: u64) -> Arg {
-    Arg { handle, ..arg() }
-}
-fn number(number: i64) -> Arg {
-    Arg { number, ..arg() }
-}
-
-struct Pending(*mut Op);
-impl Drop for Pending {
-    fn drop(&mut self) {
-        unsafe { shiki_host_v2_op_drop(self.0) };
-    }
-}
-
-fn start(begin: Begin, args: &[Arg]) -> Pending {
-    let mut op = null_mut();
-    let status = unsafe { begin(0, null(), args.as_ptr(), args.len() as u64, &mut op) };
-    assert_eq!(status, OK);
-    Pending(op)
-}
-
-#[derive(Debug, PartialEq)]
-struct Reply {
-    some: bool,
-    number: i64,
-    handle: u64,
-    body: Vec<u8>,
-}
-
-fn finish(op: Pending) -> Result<Reply, String> {
-    let owned = |t: &Text| match t.len {
-        0 => vec![],
-        n => unsafe { std::slice::from_raw_parts(t.data, n as usize) }.to_vec(),
-    };
-    let mut view = std::mem::MaybeUninit::<ReplyView>::uninit();
-    let mut error = NONE;
-    unsafe {
-        assert_eq!(shiki_host_v2_op_wait(op.0, 0, 0), OK);
-        match shiki_host_v2_op_reply(op.0, view.as_mut_ptr(), &mut error) {
-            OK => {
-                let view = view.assume_init();
-                Ok(Reply {
-                    some: view.some != 0,
-                    number: view.number,
-                    handle: view.handle,
-                    body: owned(&view.body),
-                })
-            }
-            FAILED => Err(String::from_utf8(owned(&error)).unwrap()),
-            status => panic!("status {status}"),
-        }
-    }
-}
-
-fn call(begin: Begin, args: &[Arg]) -> Result<Reply, String> {
-    finish(start(begin, args))
-}
-
-fn live() -> (u64, u64) {
-    let (mut resources, mut operations) = (9, 9);
-    assert_eq!(
-        unsafe { shiki_host_v2_resource_counters(&mut resources, &mut operations) },
-        OK
-    );
-    (resources, operations)
-}
 
 /// The granted listener. Tests take turns, since they compare counters.
 fn granted() -> (MutexGuard<'static, ()>, &'static TcpListener, String) {
@@ -287,16 +180,6 @@ fn invalid_calls_return_a_status() {
     assert_eq!(live(), (0, 0));
 }
 
-fn null_cell() -> Cell {
-    Cell {
-        kind: Cell::NULL,
-        reserved: 0,
-        number: 0,
-        real: 0.0,
-        text: NONE,
-    }
-}
-
 #[test]
 fn missing_outputs_are_refused_and_lose_nothing() {
     let (_turn, peer, address) = granted();
@@ -342,14 +225,6 @@ fn missing_outputs_are_refused_and_lose_nothing() {
     drop(op);
     drop(peer.accept().unwrap());
     assert_eq!(live(), (0, 0));
-}
-
-/// More bytes than a Rust slice may have.
-fn huge(bytes: &[u8]) -> Text {
-    Text {
-        len: isize::MAX as u64 + 1,
-        ..raw(bytes)
-    }
 }
 
 #[test]

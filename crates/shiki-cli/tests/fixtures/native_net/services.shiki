@@ -1,0 +1,132 @@
+module main
+
+import std.image
+
+// Typed values from a model and from remote procedures. The server answers a
+// prompt with the prompt, so a prompt is the JSON of the expected value.
+// Argument: its address.
+struct Reading { label: String, stable: Bool, readings: Array[F64], note: Option[String] }
+struct Tree { name: String, below: Array[Tree] }
+enum Status[T] { Pending, Ready(T) }
+struct Forecast { station: String, days: Int }
+
+async fn calls(address: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  println(await Rpc.call_int(address, "sum", [40, 2]))
+  for given in [[1, -2, 3], []] {
+    let twice: Result[Array[Int], String] = await Rpc.call(address, "double", given)
+    println(twice)
+  }
+  let row = Reading { label: "北", stable: true, readings: [1.25, -2.0], note: None }
+  let same: Result[Reading, String] = await Rpc.call_json(address, "echo", row)
+  println(same)
+  // A scalar is the one element of the parameters.
+  let scalar: Result[Array[String], String] = await Rpc.call_json(address, "echo", "値")
+  println(scalar)
+  let pair: Result[(Int, Option[Bool]), String] = await Rpc.call_json(address, "echo", (7, Some(false)))
+  println(pair)
+  let map: Result[Map[String, Int], String] = await Rpc.call_json(address, "echo", Map.new().insert("a", 1))
+  println(map)
+  // Replies of another type, and a value that has no JSON.
+  let text: Result[String, String] = await Rpc.call_json(address, "echo", row)
+  println(text)
+  let missing: Result[Forecast, String] = await Rpc.call_json(address, "echo", row)
+  println(missing)
+  let broken = Reading { readings: [(-1.0).sqrt()], ..row }
+  let unsent: Result[Reading, String] = await Rpc.call_json(address, "echo", broken)
+  println(unsent)
+  println(await Rpc.call_int(address, "text", [1]))
+  let word: Result[String, String] = await Rpc.call(address, "text", [1])
+  println(word)
+  let list: Result[Array[Int], String] = await Rpc.call(address, "text", [1])
+  println(list)
+  println(await Rpc.call_int(address, "fault", []))
+  println(await Rpc.call_int(address, "other id", []))
+  println(await Task.timeout(50, Rpc.call_int(address, "silent", [])))
+  Ok(())
+}
+
+async fn generated() -> Result[Unit, String] effects { Async, Console, LLM, Network } {
+  println(await Ai.generate_int("42"))
+  println(await Ai.generate_int("\"42\""))
+  for prompt in [
+    "{\"label\":\"気温\",\"stable\":true,\"readings\":[1.25,-2.0],\"note\":null}",
+    "{\"label\":\"x\",\"stable\":true,\"readings\":[],\"note\":\"y\"}",
+    // A missing field, an unknown one, one given twice, and other types.
+    "{\"label\":\"x\",\"stable\":true,\"readings\":[]}",
+    "{\"label\":\"x\",\"stable\":true,\"readings\":[],\"note\":null,\"more\":1}",
+    "{\"label\":\"x\",\"label\":\"y\",\"stable\":true,\"readings\":[],\"note\":null}",
+    "{\"label\":1,\"stable\":true,\"readings\":[],\"note\":null}",
+    "{\"label\":\"x\",\"stable\":true,\"readings\":[1e400],\"note\":null}",
+    "none",
+  ] {
+    let reading: Result[Reading, String] = await Ai.generate(prompt)
+    println(reading)
+  }
+  let tree: Result[Tree, String] = await Ai.generate("{\"name\":\"a\",\"below\":[{\"name\":\"b\",\"below\":[]}]}")
+  println(tree.map(fn(t: Tree) { t.name + t.below[0].name }))
+  for prompt in ["{\"Pending\":[]}", "{\"Ready\":[[true,\"é\"]]}", "{\"Ready\":[1]}", "\"Pending\""] {
+    let status: Result[Status[(Bool, Char)], String] = await Ai.generate(prompt)
+    println(status)
+  }
+  Ok(())
+}
+
+async fn services() -> Result[Unit, String] effects { Async, Console, LLM, Network } {
+  let im = image.rgb(1, 1, [255, 0, 0])?
+  let past = [("user", "before"), ("assistant", "ready")]
+  let chat: Result[Int, String] = await Ai.chat("read", past, "17", [image.png(im)?], 0.25, 17, ["END"])
+  println(chat)
+  let hot: Result[Int, String] = await Ai.chat("read", [], "17", [], 9.0, 17, [])
+  println(hot)
+  let role: Result[Int, String] = await Ai.chat("read", [("robot", "x")], "17", [], 0.0, 17, [])
+  println(role)
+  for input in ["{\"station\":\"Osaka\",\"days\":2}", "{\"station\":\"Osaka\",\"days\":3}", "{\"station\":\"Osaka\"}"] {
+    let tool: Result[Forecast, String] = await Ai.tool("forecast", input)
+    println(tool)
+  }
+  let unknown: Result[Forecast, String] = await Ai.tool("other", "{}")
+  println(unknown)
+  println(await Ai.embed("式"))
+  println(await Ai.embed(""))
+  println(await Ai.embed_batch(["a", "雨", "rain"]))
+  println(await Ai.rerank("book", ["tree", "paper", "ink"]))
+  println(await Ai.rerank("book", []))
+  Ok(())
+}
+
+async fn drain(stream: AiStream) -> Result[Array[String], String] effects { Async, LLM, Network } {
+  let mut parts: Array[String] = []
+  while true {
+    match await Ai.next(stream)? {
+      Some(part) => { parts = parts.push(part) },
+      None => break,
+    }
+  }
+  Ok(parts)
+}
+
+async fn streams() -> Result[Unit, String] effects { Async, Clock, Console, LLM, Network } {
+  let stream = await Ai.stream("three")?
+  let same = stream
+  println(await drain(stream))
+  println(await Ai.next(same))
+  // The server stops halfway: a deadline, a cancel and a lost handle end it.
+  let half = await Ai.stream("half")?
+  println(await Ai.next(half))
+  println(await Task.timeout(50, Ai.next(half)))
+  println((await Ai.next(half)).is_err())
+  let left = await Ai.stream("half")?
+  println(await Ai.cancel(left))
+  println((await Ai.next(left)).is_err())
+  let _ = await Ai.stream("half")?
+  let broken = await Ai.stream("broken")?
+  println(await drain(broken))
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, LLM, Network } {
+  await calls((await Cli.args()?)[0])?
+  (await generated())?
+  (await services())?
+  await streams()
+}

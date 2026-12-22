@@ -3,6 +3,12 @@
 mod datagram;
 #[path = "../../../shiki-interpreter/src/host/network/peers.rs"]
 mod peers;
+#[cfg(feature = "http3")]
+#[path = "../../../shiki-interpreter/src/host/network/http3/quic.rs"]
+pub(in crate::host) mod quic;
+#[cfg(feature = "smtp")]
+#[path = "../../../shiki-interpreter/src/host/network/smtp.rs"]
+pub(in crate::host) mod smtp;
 #[cfg(feature = "tls")]
 #[path = "../../../shiki-interpreter/src/host/network/tls.rs"]
 mod tls;
@@ -13,7 +19,7 @@ use peers::HttpClients;
 pub(crate) use peers::Peers;
 use std::{net::SocketAddr, sync::OnceLock, time::Duration};
 #[cfg(feature = "tls")]
-pub(in crate::host) use tls::{client_config, dns_name};
+pub(in crate::host) use tls::{Endpoint, client_config, dns_name};
 
 pub(crate) const DATAGRAM: usize = datagram::DATAGRAM;
 

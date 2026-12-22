@@ -7,8 +7,8 @@ use std::{fs, path::Path};
 /// too (ADR 0349).
 pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
     // Only the Stage 2 user runtime honors an explicit native clock grant,
-    // child processes, host facts, signals, and the Tier 1 network and
-    // database grants (ADR 0349).
+    // child processes, host facts, signals, and the protocol, database and
+    // device grants (ADR 0349).
     let core = target == "native-core";
     let fields: &[&str] = if target == "wasm" {
         &["random", "clock"]
@@ -38,6 +38,16 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "sqlite",
             "database",
             "databases",
+            "http3",
+            "webrtc",
+            "smtp",
+            "serial_ports",
+            "event_store",
+            "ai",
+            "ai_embed",
+            "ai_rerank",
+            "ai_stream",
+            "ai_tools",
             "timeout_ms",
             "c_functions",
         ]

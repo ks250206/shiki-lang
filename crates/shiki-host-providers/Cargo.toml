@@ -13,7 +13,10 @@ publish.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["tasks", "net", "http", "tls", "https", "websocket", "sql", "db"]
+default = [
+    "tasks", "net", "http", "tls", "https", "websocket", "sql", "db",
+    "http2", "http3", "eventstore", "smtp", "serial", "rpc", "webrtc", "ai",
+]
 # Tasks, channels and locks need only the standard library.
 tasks = []
 # Tcp, Udp and Dns.
@@ -30,6 +33,22 @@ websocket = ["net", "dep:tokio-tungstenite", "dep:futures-util"]
 sql = ["dep:rusqlite", "dep:serde", "dep:serde_json"]
 # Db on SQLite and PostgreSQL.
 db = ["sql", "tls", "dep:base64", "dep:hex", "dep:jiff", "dep:sha2", "dep:zeroize", "dep:getrandom"]
+# Http2.connect: HTTP/2 or nothing.
+http2 = ["https"]
+# Http3 over QUIC.
+http3 = ["http", "tls", "dep:quinn", "dep:h3", "dep:h3-quinn"]
+# EventStore on SQLite.
+eventstore = ["sql"]
+# Smtp submission with TLS or STARTTLS.
+smtp = ["tls", "dep:base64", "dep:zeroize"]
+# Serial devices.
+serial = ["dep:serial2", "dep:serde", "dep:serde_json"]
+# Rpc: JSON-RPC over plain HTTP.
+rpc = ["http", "serde_json/raw_value"]
+# WebRtc DataChannels between loopback addresses.
+webrtc = ["net", "dep:str0m"]
+# Ai services, over TLS for generation.
+ai = ["http", "tls", "dep:base64", "dep:zeroize", "serde_json/raw_value", "serde_json/float_roundtrip"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io-util", "macros", "sync"], optional = true }
@@ -55,7 +74,13 @@ jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundl
 sha2 = { version = "0.10", optional = true }
 zeroize = { version = "1.9", optional = true }
 getrandom = { version = "0.4", optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
+serial2 = { version = "0.2.40", optional = true }
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
 
 [dev-dependencies]
+futures-util = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"

@@ -1,4 +1,4 @@
-//! Network and database operations of a standalone program (ADR 0349). Each
+//! Protocol, database and device operations of a standalone program (ADR 0349). Each
 //! row fixes the operands and the result that `crates/shiki-rt/c/host_net.c`
 //! converts. A program compiles only the rows it performs, so the linker can
 //! drop every other entry point with its libraries.
@@ -7,13 +7,16 @@ use crate::ir::{self, IrTy, core::Function};
 
 /// Operands: `s` String, `i` Int, `b` Array[Int] of bytes, `d` either text
 /// or bytes, `h` headers, `p` typed SQL parameters, `q` one such value per
-/// statement, `P` Array[Int] of parameters, `Q` one per statement, and a
-/// capital letter of `HANDLES`. Operands after `?` are optional.
+/// statement, `P` Array[Int] of parameters, `Q` one per statement, `f` F64,
+/// `l` Array[String], `v` Array of bytes, and a capital letter of `HANDLES`.
+/// Operands after `?` are optional.
 ///
 /// Results: `u` (), `i` Int, `b` Bool, `s` String, `o` Option[String], `y`
 /// bytes, `O` Option of bytes, `l` Array[String], `g` (String, bytes), `G`
 /// Option of it, `r` an HTTP response, `R` Option of an HTTP request, `t`
-/// Array[Row] or a handle.
+/// Array[Row], `v` Array of bytes, `f` Array[F64], `m` Array of it, `n` (Int,
+/// Int), `x` (String, Bool), `a` Option[(Int, String)], `e` Array[(Int,
+/// String, Int, String)], `k` Array[(Int, F64)] or a handle.
 ///
 /// The last column is the entry point of the host provider without its
 /// `shiki_host_v2_` prefix.
@@ -88,6 +91,40 @@ pub const NET_HOST: &[(&str, &str, char, &str)] = &[
     ("Db.execute_in", "Dsp", 'i', "db_execute_in"),
     ("Db.commit", "D", 'u', "db_commit"),
     ("Db.rollback", "D", 'u', "db_rollback"),
+    ("Http2.connect", "ss", 'K', "http2_connect"),
+    ("Http3.request", "sssshb", 'r', "http3_request"),
+    ("EventStore.append", "sis", 'n', "event_append"),
+    ("EventStore.read", "sii", 'e', "event_read"),
+    ("EventStore.subscribe", "ii", 'e', "event_subscribe"),
+    ("EventStore.save", "sis", 'u', "event_save"),
+    ("EventStore.load", "s", 'a', "event_load"),
+    ("EventStore.put", "sss", 'u', "event_put"),
+    ("EventStore.get", "ss", 'o', "event_get"),
+    ("EventStore.remove", "ss", 'b', "event_remove"),
+    ("EventStore.keys", "ssi", 'l', "event_keys"),
+    ("Smtp.send", "sssls", 's', "smtp_send"),
+    ("Serial.open", "sii", 'S', "serial_open"),
+    ("Serial.open_with", "siisii", 'S', "serial_open_with"),
+    ("Serial.read", "Si", 'y', "serial_read"),
+    ("Serial.write", "Sb", 'u', "serial_write"),
+    ("Serial.close", "S", 'u', "serial_close"),
+    // Internal: a typed call runs in a generated codec, which passes and
+    // receives JSON (compiler/native_formats.shiki).
+    ("Rpc.int_json", "ssss", 'i', "rpc_call_int"),
+    ("Rpc.array_json", "ssss", 's', "rpc_call"),
+    ("Rpc.value_json", "ssss", 's', "rpc_call_json"),
+    ("WebRtc.loopback", "ssl", 'l', "webrtc_loopback"),
+    ("WebRtc.loopback_bytes", "ssv", 'v', "webrtc_loopback_bytes"),
+    ("Ai.generate_int", "s", 'i', "ai_generate_int"),
+    ("Ai.generate_json", "ss", 's', "ai_generate"),
+    ("Ai.chat_json", "shsvfils", 's', "ai_chat"),
+    ("Ai.tool_json", "sssl", 'x', "ai_tool"),
+    ("Ai.embed", "s", 'f', "ai_embed"),
+    ("Ai.embed_batch", "l", 'm', "ai_embed_batch"),
+    ("Ai.rerank", "sl", 'k', "ai_rerank"),
+    ("Ai.stream", "s", 'A', "ai_stream"),
+    ("Ai.next", "A", 'o', "ai_next"),
+    ("Ai.cancel", "A", 'u', "ai_cancel"),
 ];
 
 /// What `Http.while_open` lowers to, and the entry point it needs.
@@ -104,6 +141,8 @@ const HANDLES: &[(char, &str)] = &[
     ('W', "WebSocket"),
     ('M', "WebSocketMessages"),
     ('D', "DbTransaction"),
+    ('S', "SerialPort"),
+    ('A', "AiStream"),
 ];
 
 /// `Io` on a TCP stream. The same names also take files and buffers, whose
@@ -128,15 +167,16 @@ pub fn contains(name: &str) -> bool {
 /// Whether an operation runs on the I/O runtime. The others finish on the
 /// thread of their caller, without an executor.
 fn waits(name: &str) -> bool {
-    contains(name) && !name.starts_with("Sql.") && !name.starts_with("Db.")
+    let direct = ["Sql.", "Db.", "EventStore.", "Serial."];
+    !direct.iter().any(|module| name.starts_with(module))
 }
 
 pub(super) fn network(core: &Core) -> bool {
-    super::performs(core, waits)
+    super::performs(core, |name| contains(name) && waits(name))
 }
 
 /// The definitions that select a program's part of `host_net.c`, or None for
-/// one that links no network or database provider. The flag tells whether it
+/// one that links no host provider. The flag tells whether it
 /// needs the task executor.
 pub fn defines(core: &Core) -> Option<(String, bool)> {
     let mut names = std::collections::BTreeSet::new();
@@ -153,15 +193,29 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
     }
     let any = |wanted: &dyn Fn(&str) -> bool| rows.iter().any(|row| wanted(row.0));
     let network = any(&waits);
-    let policies = [
-        ("net", network),
-        (
-            "tls",
-            any(&|n| n.starts_with("Https.") || n.ends_with("_tls")),
-        ),
-        ("sql", any(&|n| n.starts_with("Sql."))),
-        ("db", any(&|n| n.starts_with("Db."))),
-    ];
+    // Each part of the policy is read by the module that enforces it. A part
+    // may need one that a name of its operations does not show.
+    let tls = |n: &str| {
+        ["Https.", "Http2.", "Http3."]
+            .iter()
+            .any(|module| n.starts_with(module))
+            || n.ends_with("_tls")
+            || ["Ai.generate_int", "Ai.generate_json", "Ai.chat_json"].contains(&n)
+    };
+    let mut policies = vec![("net", network), ("tls", any(&tls))];
+    policies.extend(
+        [
+            ("sql", "Sql."),
+            ("db", "Db."),
+            ("http3", "Http3."),
+            ("event", "EventStore."),
+            ("smtp", "Smtp."),
+            ("serial", "Serial."),
+            ("webrtc", "WebRtc."),
+            ("ai", "Ai."),
+        ]
+        .map(|(policy, module)| (policy, any(&|n| n.starts_with(module)))),
+    );
     if any(&|n| n.starts_with("Tcp.")) {
         rows.extend(STREAM.iter().filter(|row| names.contains(row.0)));
     }
@@ -172,13 +226,19 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
     if names.contains(UNTIL) {
         out.push_str("#define SHIKI_NET_UNTIL 1\n");
     }
+    // Lists and tuples that only some operations take or return.
+    if rows.iter().any(|row| {
+        row.1.contains(['f', 'l', 'v']) || ['a', 'e', 'f', 'k', 'm', 'n', 'v', 'x'].contains(&row.2)
+    }) {
+        out.push_str("#define SHIKI_NET_LISTS 1\n");
+    }
     out.push_str("#define SHIKI_NET_POLICIES");
     for (name, _) in policies.iter().filter(|p| p.1) {
         out.push_str(&format!(" shiki_host_v2_{name}_policy,"));
     }
     out.push_str("\n#define SHIKI_NET_TABLE");
     let mut row = |name: &str, args: &str, result: char, entry: &str| {
-        let waits = i32::from(!name.starts_with("Sql.") && !name.starts_with("Db."));
+        let waits = i32::from(waits(name));
         out.push_str(&format!(
             " {{\"{name}\", \"{args}\", '{result}', {waits}, shiki_host_v2_{entry}}},"
         ));
@@ -198,8 +258,16 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
 
 type Core = ir::Program<Function>;
 
+fn is_array(t: &IrTy, valid: &dyn Fn(&IrTy) -> bool) -> bool {
+    matches!(t, IrTy::Array(item) if valid(item))
+}
+
 fn is_bytes(t: &IrTy) -> bool {
-    matches!(t, IrTy::Array(item) if **item == IrTy::Int)
+    is_array(t, &|t| *t == IrTy::Int)
+}
+
+fn is_reals(t: &IrTy) -> bool {
+    is_array(t, &|t| *t == IrTy::F64)
 }
 
 pub(super) fn is_server(core: &Core, t: &IrTy) -> bool {
@@ -294,10 +362,13 @@ fn accepts(core: &Core, letter: char, t: &IrTy, time: bool) -> bool {
     match letter {
         's' => *t == IrTy::String,
         'i' => *t == IrTy::Int,
+        'f' => *t == IrTy::F64,
+        'l' => is_array(t, &|t| *t == IrTy::String),
+        'v' => is_array(t, &is_bytes),
         'b' | 'P' => is_bytes(t),
         'd' => *t == IrTy::String || is_bytes(t),
         'h' => is_headers(core, t),
-        'Q' => matches!(t, IrTy::Array(item) if is_bytes(item)),
+        'Q' => is_array(t, &is_bytes),
         'p' => is_parameters(core, t, time),
         // The number of statements belongs to the policy: a tuple holds one
         // parameter list each, or is the list of the only statement.
@@ -362,6 +433,7 @@ pub(super) fn signature(
     let [ok, IrTy::String] = types.as_slice() else {
         return false;
     };
+    let is_tuple = |t: &IrTy, items: &[IrTy]| tuple(core, t) == Some(items);
     let some = |valid: &dyn Fn(&IrTy) -> bool| option(core, ok).is_some_and(valid);
     abi::is_builtin_result_adt(&core.adts[id.0])
         && match result {
@@ -370,7 +442,17 @@ pub(super) fn signature(
             'b' => *ok == IrTy::Bool,
             's' => *ok == IrTy::String,
             'y' => is_bytes(ok),
-            'l' => matches!(ok, IrTy::Array(item) if **item == IrTy::String),
+            'l' => is_array(ok, &|t| *t == IrTy::String),
+            'v' => is_array(ok, &is_bytes),
+            'f' => is_reals(ok),
+            'm' => is_array(ok, &is_reals),
+            'n' => is_tuple(ok, &[IrTy::Int, IrTy::Int]),
+            'x' => is_tuple(ok, &[IrTy::String, IrTy::Bool]),
+            'a' => some(&|t| is_tuple(t, &[IrTy::Int, IrTy::String])),
+            'k' => is_array(ok, &|t| is_tuple(t, &[IrTy::Int, IrTy::F64])),
+            'e' => is_array(ok, &|t| {
+                is_tuple(t, &[IrTy::Int, IrTy::String, IrTy::Int, IrTy::String])
+            }),
             'o' => some(&|t| *t == IrTy::String),
             'O' => some(&is_bytes),
             'g' => is_message(core, ok),

@@ -50,6 +50,12 @@ impl Endpoint {
         self.address
     }
 
+    /// The verified configuration, for a transport other than TCP.
+    #[cfg(feature = "http3")]
+    pub fn into_config(self) -> ClientConfig {
+        self.config
+    }
+
     pub async fn connect(self) -> Result<client::TlsStream<TcpStream>> {
         let socket = TcpStream::connect(self.address).await?;
         let connector = TlsConnector::from(Arc::new(self.config));

@@ -63,7 +63,10 @@ pub const NETWORK: Array[String] = [
   "Http.shutdown", "Http.drain", "Https.get", "Https.request", "Https.connect", "WebSocket.exchange",
   "WebSocket.connect", "WebSocket.connect_tls", "WebSocket.accept", "WebSocket.accept_tls", "WebSocket.send",
   "WebSocket.send_text", "WebSocket.send_binary", "WebSocket.recv", "WebSocket.recv_text",
-  "WebSocket.recv_binary", "WebSocket.next", "WebSocket.close"
+  "WebSocket.recv_binary", "WebSocket.next", "WebSocket.close", "Http2.connect", "Http3.request", "Smtp.send",
+  "WebRtc.loopback", "WebRtc.loopback_bytes", "Rpc.int_json", "Rpc.array_json", "Rpc.value_json",
+  "Ai.generate_int", "Ai.generate_json", "Ai.chat_json", "Ai.tool_json", "Ai.embed", "Ai.embed_batch",
+  "Ai.rerank", "Ai.stream", "Ai.next"
 ]
 
 // The coroutines of a package, as indices of `hir.Package.functions`:

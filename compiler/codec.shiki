@@ -758,6 +758,24 @@ pub fn sql_table(g: resolve.Globals, t: Ty, time: Bool) -> Bool {
   !r.fields.is_empty()
 }
 
+// The arguments of a tool are matched by field name, so nothing may rename,
+// skip or fill one in.
+pub fn tool_arguments(g: resolve.Globals, t: Ty) -> Bool {
+  let (name, args) = match t { Ty.TyNamed(name, args) => (name, args), _ => return false }
+  let r = match g.records.get(name) { Some(r) => r, None => return false }
+  if r.fields.len() > 64 || has_attr_name(r.source.attributes, "serde") || has_attr_name(r.source.attributes, "json") {
+    return false
+  }
+  for i in 0..<r.fields.len() {
+    let attrs = r.source.fields[i].attributes
+    let field = types.substitute(r.fields[i].ty, r.generics, args)
+    if has_attr_name(attrs, "serde") || has_attr_name(attrs, "json") || custom(g, r, i).unwrap_or(None).is_some() || ![Ty.TyInt, Ty.TyF64, Ty.TyBool, Ty.TyString, Ty.TyChar].contains(field) {
+      return false
+    }
+  }
+  true
+}
+
 // --- Shared compile-time metadata helpers for Stage 2 static codec generation ---
 
 pub struct CustomInfo {

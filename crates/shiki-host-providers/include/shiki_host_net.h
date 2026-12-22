@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-/* Network and database operations of Host Provider ABI v2 (ADR 0349). They
+/* Host operations with a protocol, a database or a device (ADR 0349). They
  * extend shiki_host_tasks.h: same version, same status codes.
  *
  * `begin` starts one operation. Its arguments are borrowed until it returns;
@@ -36,7 +36,8 @@ typedef struct {
 /* The field an operation reads depends on the parameter's type. `text` is a
  * String or the bytes of an Array[Int]; null data with a length means that
  * an element was outside 0..255. `items` and `cells` hold `count` entries;
- * headers are names and values in turn. */
+ * headers are names and values in turn, and an item may also be the bytes of
+ * an Array[Int]. `number` holds the bits of an F64. */
 typedef struct {
     uint64_t handle;
     int64_t number;
@@ -67,7 +68,8 @@ typedef uint32_t ShikiHostV2Policy(ShikiHostV2Text json, ShikiHostV2Text base, S
 uint32_t shiki_host_v2_op_wait(ShikiHostV2Op *op, uint64_t task, uint32_t suspend);
 /* OK or FAILED with the text `error`. The views end with the operation. */
 uint32_t shiki_host_v2_op_reply(ShikiHostV2Op *op, ShikiHostV2Reply *out, ShikiHostV2Text *error);
-/* `rows` rows with one cell per field of the schema, in its order. */
+/* `rows` rows with one cell per field of the schema, in its order, or one per
+ * element of the tuples that the operation answers. */
 uint32_t shiki_host_v2_op_rows(const ShikiHostV2Op *op, const ShikiHostV2Cell **cells, uint64_t *rows);
 void shiki_host_v2_op_drop(ShikiHostV2Op *op);
 uint32_t shiki_host_v2_resource_release(uint64_t handle);
@@ -127,6 +129,53 @@ ShikiHostV2Policy shiki_host_v2_db_policy;
 ShikiHostV2Begin shiki_host_v2_db_query, shiki_host_v2_db_execute;
 ShikiHostV2Begin shiki_host_v2_db_begin, shiki_host_v2_db_query_in, shiki_host_v2_db_execute_in;
 ShikiHostV2Begin shiki_host_v2_db_commit, shiki_host_v2_db_rollback;
+
+/* Feature `http2`: a client of the operations of `http`. */
+ShikiHostV2Begin shiki_host_v2_http2_connect;
+
+/* Feature `http3`. */
+ShikiHostV2Policy shiki_host_v2_http3_policy;
+ShikiHostV2Begin shiki_host_v2_http3_request;
+
+/* Feature `eventstore`. These finish inside `begin`. append and load answer
+ * one row at most, read and subscribe a list, keys `parts`. */
+ShikiHostV2Policy shiki_host_v2_event_policy;
+ShikiHostV2Begin shiki_host_v2_event_append, shiki_host_v2_event_read;
+ShikiHostV2Begin shiki_host_v2_event_subscribe, shiki_host_v2_event_save, shiki_host_v2_event_load;
+ShikiHostV2Begin shiki_host_v2_event_put, shiki_host_v2_event_get;
+ShikiHostV2Begin shiki_host_v2_event_remove, shiki_host_v2_event_keys;
+
+/* Feature `smtp`. */
+ShikiHostV2Policy shiki_host_v2_smtp_policy;
+ShikiHostV2Begin shiki_host_v2_smtp_send;
+
+/* Feature `serial`. These finish inside `begin`. */
+ShikiHostV2Policy shiki_host_v2_serial_policy;
+ShikiHostV2Begin shiki_host_v2_serial_open, shiki_host_v2_serial_open_with;
+ShikiHostV2Begin shiki_host_v2_serial_read, shiki_host_v2_serial_write, shiki_host_v2_serial_close;
+
+/* Feature `rpc`, permitted by the policy of `net`. The program converts the
+ * parameters to JSON and the JSON of the result back. The last argument is
+ * the text of a failed conversion, or empty: a call that is not permitted
+ * reports that first. */
+ShikiHostV2Begin shiki_host_v2_rpc_call_int, shiki_host_v2_rpc_call, shiki_host_v2_rpc_call_json;
+
+/* Feature `webrtc`. */
+ShikiHostV2Policy shiki_host_v2_webrtc_policy;
+ShikiHostV2Begin shiki_host_v2_webrtc_loopback, shiki_host_v2_webrtc_loopback_bytes;
+
+/* Feature `ai`. The last argument of generate and chat is the JSON schema of
+ * the result type; they answer its JSON. tool takes the name, the input, the
+ * schema of the arguments and three items per argument field: its name, its
+ * type (Int F64 String Bool Char, or empty for any other) and its JSON key.
+ * It answers one row, the JSON of the arguments and whether the policy
+ * accepts their values. An embedding is a `body` of doubles, `number` in a
+ * row. */
+ShikiHostV2Policy shiki_host_v2_ai_policy;
+ShikiHostV2Begin shiki_host_v2_ai_generate_int, shiki_host_v2_ai_generate;
+ShikiHostV2Begin shiki_host_v2_ai_chat, shiki_host_v2_ai_tool;
+ShikiHostV2Begin shiki_host_v2_ai_embed, shiki_host_v2_ai_embed_batch, shiki_host_v2_ai_rerank;
+ShikiHostV2Begin shiki_host_v2_ai_stream, shiki_host_v2_ai_next, shiki_host_v2_ai_cancel;
 
 #ifdef __cplusplus
 }

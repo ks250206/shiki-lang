@@ -77,11 +77,12 @@ pub fn user_operations() -> Array[(String, String)] {
   for name in TASK_OPERATIONS { out = out.push(("Async", name)) }
   for name in NETWORK_OPERATIONS { out = out.push(("Network", name)) }
   for name in DATABASE_OPERATIONS { out = out.push(("Database", name)) }
+  for name in SERIAL_OPERATIONS { out = out.push(("Serial", name)) }
   out
 }
 
-// ADR 0349. Network and database operations of the host provider, by the
-// names of native_codegen::net::NET_HOST. Each returns its Result.
+// ADR 0349. Protocol, database and device operations of the host provider, by
+// the names of native_codegen::net::NET_HOST. Each returns its Result.
 const NETWORK_OPERATIONS: Array[String] = [
   "Dns.resolve", "Tcp.exchange", "Tcp.connect", "Tcp.connect_tls", "Tcp.read", "Tcp.recv", "Tcp.recv_binary",
   "Tcp.recv_text", "Tcp.send", "Tcp.write", "Tcp.send_binary", "Tcp.send_text", "Tcp.chunks", "Tcp.next",
@@ -91,11 +92,19 @@ const NETWORK_OPERATIONS: Array[String] = [
   "Https.get", "Https.request", "Https.connect", "Https.listen", "WebSocket.exchange", "WebSocket.connect",
   "WebSocket.connect_tls", "WebSocket.accept", "WebSocket.accept_tls", "WebSocket.send",
   "WebSocket.send_text", "WebSocket.send_binary", "WebSocket.recv", "WebSocket.recv_text",
-  "WebSocket.recv_binary", "WebSocket.messages", "WebSocket.next", "WebSocket.close"
+  "WebSocket.recv_binary", "WebSocket.messages", "WebSocket.next", "WebSocket.close", "Http2.connect",
+  "Http3.request", "Smtp.send", "WebRtc.loopback", "WebRtc.loopback_bytes", "Rpc.int_json",
+  "Rpc.array_json", "Rpc.value_json", "Ai.generate_int", "Ai.generate_json", "Ai.chat_json", "Ai.tool_json",
+  "Ai.embed", "Ai.embed_batch", "Ai.rerank", "Ai.stream", "Ai.next", "Ai.cancel"
 ]
 const DATABASE_OPERATIONS: Array[String] = [
   "Sql.query_int", "Sql.query", "Sql.query_params", "Sql.transaction", "Sql.transaction_params", "Db.query",
-  "Db.execute", "Db.begin", "Db.query_in", "Db.execute_in", "Db.commit", "Db.rollback"
+  "Db.execute", "Db.begin", "Db.query_in", "Db.execute_in", "Db.commit", "Db.rollback", "EventStore.append",
+  "EventStore.read", "EventStore.subscribe", "EventStore.save", "EventStore.load", "EventStore.put",
+  "EventStore.get", "EventStore.remove", "EventStore.keys"
+]
+const SERIAL_OPERATIONS: Array[String] = [
+  "Serial.open", "Serial.open_with", "Serial.read", "Serial.write", "Serial.close"
 ]
 
 // ADR 0352. What the task lowering performs, not what a program writes: the
@@ -142,7 +151,8 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   }
   for label in r.labels {
     if table.bootstrap || table.native_user {
-      if label == "Async" { continue }
+      // The operations of a language model are network operations.
+      if label == "Async" || label == "LLM" && table.native_user { continue }
       if label == "Unsafe" && table.native_user {
         for (name, index) in table.operations.iter() {
           if name.starts_with("$c.") { ops = ops.insert(index) }
@@ -275,7 +285,7 @@ fn host_record(name: String) -> Array[(String, ir.Ty)] {
     // Opaque handles. std.csv.Reader carries one even when only the pure
     // column parsers are reachable. This does not enable file operations.
     "@host::FileReader" | "@host::FileWriter" | "@host::FileLines" | "@host::CsvRecords" | "@host::ByteBuffer" | "@host::Stdin" | "@host::Stdout" | "@host::Stderr" => [("handle", ir.Ty.Int)],
-    "@host::TcpStream" | "@host::TcpChunks" | "@host::UdpSocket" | "@host::HttpClient" | "@host::HttpServer" | "@host::HttpExchange" | "@host::WebSocket" | "@host::WebSocketMessages" | "@host::DbTransaction" => [("handle", ir.Ty.Int)],
+    "@host::TcpStream" | "@host::TcpChunks" | "@host::UdpSocket" | "@host::HttpClient" | "@host::HttpServer" | "@host::HttpExchange" | "@host::WebSocket" | "@host::WebSocketMessages" | "@host::DbTransaction" | "@host::SerialPort" | "@host::AiStream" => [("handle", ir.Ty.Int)],
     _ => [],
   }
 }

@@ -1,0 +1,51 @@
+module main
+
+// The other protocols without a grant. None reaches the network, a device or
+// a file.
+struct Args { days: Int }
+
+async fn services() -> Result[Unit, String] effects { Async, Console, LLM, Network } {
+  println((await Ai.generate_int("x")).err())
+  let one: Result[Args, String] = await Ai.generate("x")
+  println(one.err())
+  let two: Result[Args, String] = await Ai.chat("x", [("user", "y")], "z", [], 0.5, 9, [])
+  println(two.err())
+  let three: Result[Args, String] = await Ai.tool("forecast", "x")
+  println(three.err())
+  println((await Ai.embed("x")).err())
+  println((await Ai.embed_batch(["x"])).err())
+  println((await Ai.rerank("x", ["y"])).err())
+  println((await Ai.stream("x")).err())
+  Ok(())
+}
+
+async fn events() -> Result[Unit, String] effects { Async, Console, Database } {
+  println((await EventStore.append("s", 0, "{}")).err())
+  println((await EventStore.read("s", 0, 9)).err())
+  println((await EventStore.subscribe(0, 9)).err())
+  println((await EventStore.save("s", 1, "{}")).err())
+  println((await EventStore.load("s")).err())
+  println((await EventStore.put("c", "k", "{}")).err())
+  println((await EventStore.get("c", "k")).err())
+  println((await EventStore.remove("c", "k")).err())
+  println((await EventStore.keys("c", "", 9)).err())
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Database, LLM, Network, Serial } {
+  let address = (await Cli.args()?)[0]
+  println((await Http2.connect("localhost", address)).err())
+  println((await Http3.request("localhost", address, "GET", "/", [], [])).err())
+  println((await Smtp.send("mail.test", address, "a@example.com", ["b@example.com"], "x")).err())
+  println((await Serial.open("/dev/null", 9600, 10)).err())
+  println((await Serial.open_with("/dev/null", 9600, 8, "none", 1, 10)).err())
+  println((await Rpc.call_int(address, "sum", [1])).err())
+  let list: Result[Array[Int], String] = await Rpc.call(address, "double", [1])
+  println(list.err())
+  let answer: Result[Args, String] = await Rpc.call_json(address, "echo", Args { days: 1 })
+  println(answer.err())
+  println((await WebRtc.loopback("127.0.0.1:9", "127.0.0.1:10", ["x"])).err())
+  println((await WebRtc.loopback_bytes("127.0.0.1:9", "127.0.0.1:10", [[1]])).err())
+  (await services())?
+  await events()
+}

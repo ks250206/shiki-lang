@@ -1,23 +1,40 @@
 //! What the policy and driver sources shared with the interpreter need from
 //! their host. The native provider compiles the interpreter's own files, so
 //! a grant means the same in both runtimes (ADR 0349).
+#[cfg(feature = "ai")]
+mod ai;
 #[path = "../../shiki-interpreter/src/host/bound.rs"]
 mod bound;
+#[cfg(feature = "eventstore")]
+mod eventstore;
 #[cfg(feature = "sql")]
 #[path = "../../shiki-interpreter/src/host/database/guard.rs"]
 #[allow(dead_code)]
 mod guard;
+#[cfg(feature = "http3")]
+mod http3;
 #[cfg(feature = "net")]
 pub(crate) mod network;
+#[cfg(feature = "rpc")]
+mod rpc;
+#[cfg(feature = "serial")]
+mod serial;
+#[cfg(feature = "smtp")]
+mod smtp;
+#[cfg(feature = "webrtc")]
+mod webrtc;
 
 pub(crate) use crate::op::{Error, Result};
-#[cfg(feature = "sql")]
+#[cfg(any(feature = "sql", feature = "serial"))]
 use crate::op::{Flag, Waiting};
 pub(in crate::host) use bound::Bound;
-#[cfg(feature = "sql")]
+#[cfg(any(feature = "sql", feature = "serial"))]
 use std::time::{Duration, Instant};
 
 pub(crate) const LIMIT: usize = 65_536;
+/// Open AI streams of one policy: the most tasks of a group.
+#[cfg(feature = "ai")]
+pub(crate) const AI_STREAMS: usize = 32;
 
 #[cfg(feature = "sql")]
 pub(crate) mod database {
@@ -27,9 +44,9 @@ pub(crate) mod database {
 #[cfg(feature = "db")]
 pub(crate) mod db;
 
-/// What can end a database call early: its task's cancellation and its
-/// deadlines.
-#[cfg(feature = "sql")]
+/// What can end a call on the thread of its task early: the cancellation of
+/// the task and the deadlines of the call.
+#[cfg(any(feature = "sql", feature = "serial"))]
 #[derive(Clone)]
 pub(crate) struct Control {
     pub task: u64,
@@ -37,18 +54,18 @@ pub(crate) struct Control {
     pub deadlines: Vec<Deadline>,
 }
 
-#[cfg(feature = "sql")]
+#[cfg(any(feature = "sql", feature = "serial"))]
 #[derive(Clone)]
 pub(crate) struct Deadline(Instant);
 
-#[cfg(feature = "sql")]
+#[cfg(any(feature = "sql", feature = "serial"))]
 impl Deadline {
     pub fn new(end: Instant) -> Self {
         Self(end)
     }
 }
 
-#[cfg(feature = "sql")]
+#[cfg(any(feature = "sql", feature = "serial"))]
 impl Control {
     pub fn new(args: &crate::op::Args<'_>) -> Self {
         Self {
@@ -68,8 +85,13 @@ impl Control {
     /// Another thread may run tasks meanwhile: one of them can hold the lock
     /// this call waits for.
     pub fn pause(&self, wait: Duration) {
+        self.blocking(|| std::thread::sleep(wait));
+    }
+
+    /// Run a blocking call that looks for a cancellation by itself.
+    pub fn blocking<T>(&self, call: impl FnOnce() -> T) -> T {
         let _waiting = Waiting::new(self.task, std::task::Waker::noop().clone());
-        std::thread::sleep(wait);
+        call()
     }
 
     #[cfg(feature = "db")]

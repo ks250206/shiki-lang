@@ -1,0 +1,69 @@
+module main
+
+import std.eventstore as es
+
+// `EventStore` and `std.eventstore` on one file.
+struct Moved { by: Int, why: String }
+fn encode(m: Moved) -> Result[String, String] { Json.encode(m) }
+fn decode(s: String) -> Result[Moved, String] { Json.decode(s) }
+fn number(n: Int) -> Result[String, String] { Ok(n.to_string()) }
+fn parse(s: String) -> Result[Int, String] { s.to_int().ok_or("no number") }
+
+async fn direct() -> Result[Unit, String] effects { Async, Console, Database } {
+  println(await EventStore.append("raw", 0, "[1]"))
+  println(await EventStore.append("raw", 0, "[2]"))
+  println(await EventStore.append("raw", 1, "no JSON"))
+  println(await EventStore.append("", 0, "1"))
+  println(await EventStore.append("raw", 1, "\"東京\""))
+  println(await EventStore.read("raw", 0, 9))
+  println(await EventStore.read("raw", 2, 9))
+  println(await EventStore.read("none", 0, 9))
+  println(await EventStore.read("raw", 0, 0))
+  println(await EventStore.load("raw"))
+  println(await EventStore.save("raw", 3, "3"))
+  println(await EventStore.save("raw", 2, "{\"n\":2}"))
+  println(await EventStore.load("raw"))
+  println(await EventStore.get("c", "k"))
+  for key in ["k2", "k1", "k3"] { println(await EventStore.put("c", key, "[]")) }
+  println(await EventStore.get("c", "k1"))
+  println(await EventStore.keys("c", "", 2))
+  println(await EventStore.keys("c", "k2", 2))
+  println(await EventStore.remove("c", "k1"))
+  println(await EventStore.remove("c", "k1"))
+  Ok(())
+}
+
+async fn typed() -> Result[Unit, String] effects { Async, Console, Database } {
+  for (i, by) in [3, 4].iter().enumerate() {
+    let made = await es.append("robot", i, Moved { by, why: "go" }, encode)?
+    println(format("{} {} {}", made.position, made.version, made.event))
+  }
+  let all = await es.read("robot", 0, 10, decode)?
+  let total = es.project(0, all, fn(sum: Int, m: Moved) { sum + m.by })
+  println(total)
+  (await es.save("robot", 2, total, number))?
+  let kept = await es.load("robot", parse)?
+  println(kept.map(fn(s: es.Snapshot[Int]) { s.version * 100 + s.state }))
+  let later = await es.subscribe(2, 10, decode)?
+  println(later.iter().map(fn(e: es.Entry[Moved]) { e.stream + e.version.to_string() }).collect())
+  (await es.put("view", "total", total, number))?
+  println(await es.get("view", "total", parse))
+  println(await es.keys("view", "", 5))
+  println(await es.remove("view", "total"))
+  println(await es.get("view", "total", parse))
+  Ok(())
+}
+
+async fn write(i: Int) -> Result[Int, String] effects { Async, Database } {
+  Ok((await EventStore.append(format("s{}", i % 4), i / 4, "0")?).0)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+  await direct()?
+  (await typed())?
+  // Four streams written by two tasks, each in order.
+  let made = await Task.all([0, 1, 2, 3], 2, write)
+  println(made)
+  println((await EventStore.subscribe(4, 100)?).len())
+  Ok(())
+}

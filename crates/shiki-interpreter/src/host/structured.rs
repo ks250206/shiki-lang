@@ -1,75 +1,18 @@
 //! The checker closes the output type before any I/O. Keep the input JSON
 //! intact until the checked decoder sees it, including duplicate keys.
-use super::{Control, LIMIT, Result, Shape, Value, int};
-use serde::Deserialize;
-use serde_json::{Value as Json, json, value::RawValue};
+use super::{Control, LIMIT, Result, Shape, Value, int, rpc};
+use serde_json::{Value as Json, json};
 use shiki_syntax::{Literal, Span};
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply<'a> {
-    jsonrpc: String,
-    id: i64,
-    #[serde(borrow)]
-    result: &'a RawValue,
-}
-
-pub(super) fn rpc(reply: &str, schema: Option<&Shape>) -> Result<Value> {
-    let msg: Reply =
-        serde_json::from_str(reply).map_err(|_| "invalid or failed JSON-RPC response")?;
-    if msg.jsonrpc != "2.0" || msg.id != 1 {
-        return Err("invalid or failed JSON-RPC response".into());
-    }
+pub(super) fn rpc_value(reply: &str, schema: Option<&Shape>) -> Result<Value> {
+    let result = rpc::result(reply)?;
     if let Some(shape) = schema {
         return shape
-            .host_json(msg.result.get(), false)
+            .host_json(result.get(), false)
             .map_err(|e| format!("invalid RPC result: {e}").into());
     }
-    serde_json::from_str(msg.result.get())
-        .map(int)
-        .map_err(|_| "expected RPC Int result".into())
-}
-
-#[derive(Deserialize)]
-struct Completion {
-    choices: [Choice; 1],
-}
-#[derive(Deserialize)]
-struct Choice {
-    finish_reason: String,
-    message: Message,
-}
-#[derive(Deserialize)]
-struct Message {
-    content: String,
-    tool_calls: Option<Json>,
-    function_call: Option<Json>,
-    refusal: Option<Json>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Answer<'a> {
-    #[serde(borrow)]
-    value: &'a RawValue,
-}
-
-pub(super) fn ai(response: &str, shape: &Shape) -> Result<Value> {
-    let Completion { choices: [choice] } =
-        serde_json::from_str(response).map_err(|_| "invalid AI response")?;
-    let msg = choice.message;
-    if choice.finish_reason != "stop"
-        || msg.tool_calls.is_some()
-        || msg.function_call.is_some()
-        || msg.refusal.is_some()
-    {
-        return Err("incomplete or unsupported AI response".into());
-    }
-    let answer: Answer = serde_json::from_str(&msg.content)
-        .map_err(|_| "invalid AI output, expected a value object")?;
-    shape
-        .host_json(answer.value.get(), true)
-        .map_err(|_| "invalid AI output for requested type".into())
+    rpc::integer(result).map(int)
 }
 
 fn tuple(fields: &[Shape]) -> Json {
@@ -336,23 +279,11 @@ pub(super) fn rows(
 // JSON-RPC 2.0 permits positional arrays and named objects. A scalar
 // argument becomes the sole positional parameter.
 pub(super) fn rpc_request(method: &str, shape: &Shape, input: &Value) -> Result<String> {
-    if method.len() > LIMIT {
-        return Err("input exceeds 64 KiB".into());
-    }
-    let mut encoded = String::new();
-    shape.write_json(input, &mut encoded)?;
-    if encoded.len() > LIMIT {
-        return Err("RPC parameters exceed 64 KiB".into());
-    }
-    let mut params: Json = serde_json::from_str(&encoded)?;
-    if !params.is_array() && !params.is_object() {
-        params = Json::Array(vec![params]);
-    }
-    let body = json!({"jsonrpc":"2.0","method":method,"params":params,"id":1}).to_string();
-    if body.len() > LIMIT {
-        return Err("request exceeds 64 KiB".into());
-    }
-    Ok(body)
+    rpc::typed_request(method, || {
+        let mut encoded = String::new();
+        shape.write_json(input, &mut encoded)?;
+        Ok(encoded.into())
+    })
 }
 
 #[cfg(test)]

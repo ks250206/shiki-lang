@@ -124,3 +124,17 @@ entries! {
         listen(args, "Https.listen", Some(Arc::new(Tls(tls))))
     };
 }
+
+#[cfg(feature = "http2")]
+entries! {
+    shiki_host_v2_http2_connect => |args| {
+        let (endpoint, authority) = endpoint(args, "TLS connection", true)?;
+        later(async move {
+            let client = connect(endpoint, authority).await?;
+            if client.protocol() != "HTTP/2" {
+                return Err("HTTP/2 not negotiated".into());
+            }
+            Ok(Reply::handle(client))
+        })
+    };
+}

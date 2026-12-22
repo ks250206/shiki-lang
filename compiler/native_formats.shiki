@@ -207,6 +207,16 @@ fn has_default_impl(g: resolve.Globals, q: String) -> Bool {
   false
 }
 
+// What a JSON decoder uses for an absent field. Err: it cannot be generated.
+fn absent_expr(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: Ty) -> Result[Option[String], Unit] {
+  let attrs = r.source.fields[i].attributes
+  if mode == "jd_a" && !derive.serde_flag(attrs, "skip") {
+    return Ok(None)
+  }
+  let code = default_expr(gen.g, gen.md, r, i, concrete, "json", gen.prefix + "_default")
+  if code == None && field_wants_default(attrs, "json") { Err(()) } else { Ok(code) }
+}
+
 fn field_wants_default(attrs: Array[ast.Attribute], kind: String) -> Bool {
   if kind == "json" && codec.attr_value(attrs, "json", "default").is_some() {
     return true
@@ -643,7 +653,8 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
 
 // =====================================================================
 // 2. STREAMING JSON DECODER CODEGEN (zero intermediate Value ADTs!)
-//    Modes: "jd_s" (strict), "jd_l" (lenient)
+//    Modes: "jd_s" (strict), "jd_l" (lenient), "jd_a" (strict, and every
+//    field of a model's answer must be there)
 // =====================================================================
 
 fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: Ty) -> Option[(Gen, String)] {
@@ -834,10 +845,7 @@ fn ensure_json_decode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
     if derive.serde_flag(attrs, "flatten") { continue }
-    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json", gen.prefix + "_default")
-    if def_code == None && field_wants_default(attrs, "json") {
-      return None
-    }
+    let def_code = absent_expr(gen, mode, r, i, concrete).ok()?
     if derive.serde_flag(attrs, "skip") {
       let expr = def_code?
       lines = lines.push("__cur = " + dom + ".j_count(__cur)?")
@@ -845,6 +853,10 @@ fn ensure_json_decode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]
     } else if is_option(concrete) {
       if let Some(expr) = def_code {
         lines = lines.push("let __v" + i.to_string() + " = if __has" + i.to_string() + " { __f" + i.to_string() + " } else { __cur = " + dom + ".j_count(__cur)?; " + expr + " }")
+      } else if mode == "jd_a" {
+        let ext = codec.attr_external(attrs, f.name, style, "json")
+        lines = lines.push("if !__has" + i.to_string() + " { return Err((__cur.pos, __cur.remaining, \"missing field \" + " + quote_lit(ext) + ")) }")
+        lines = lines.push("let __v" + i.to_string() + " = __f" + i.to_string())
       } else {
         lines = lines.push("let __v" + i.to_string() + " = if __has" + i.to_string() + " { __f" + i.to_string() + " } else { __cur = " + dom + ".j_count(__cur)?; None }")
       }
@@ -965,10 +977,7 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
     let f = r.fields[i]
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
-    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json", gen.prefix + "_default")
-    if def_code == None && field_wants_default(attrs, "json") {
-      return None
-    }
+    let def_code = absent_expr(gen, mode, r, i, concrete).ok()?
     if derive.serde_flag(attrs, "skip") {
       let expr = def_code?
       lines = lines.push("__cur = " + dom + ".j_count(__cur)?")
@@ -976,6 +985,10 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
     } else if is_option(concrete) {
       if let Some(expr) = def_code {
         lines = lines.push("let __v" + i.to_string() + " = if __has" + i.to_string() + " { __f" + i.to_string() + " } else { __cur = " + dom + ".j_count(__cur)?; " + expr + " }")
+      } else if mode == "jd_a" {
+        let ext = codec.attr_external(attrs, f.name, style, "json")
+        lines = lines.push("if !__has" + i.to_string() + " { return Err((__cur.pos, __cur.remaining, \"missing field \" + " + quote_lit(ext) + ")) }")
+        lines = lines.push("let __v" + i.to_string() + " = __f" + i.to_string())
       } else {
         lines = lines.push("let __v" + i.to_string() + " = if __has" + i.to_string() + " { __f" + i.to_string() + " } else { __cur = " + dom + ".j_count(__cur)?; None }")
       }
@@ -2358,10 +2371,10 @@ fn ensure_entry(gen: Gen, op: String, t: Ty) -> Option[(Gen, String)] {
       }
       Some((push_def(gen, "\nfn " + name + "(__v: " + ty + ") -> Result[String, String] {\n" + body + "\n}\n"), name))
     },
-    "Json.decode" | "Json.decode_lenient" => {
+    "Json.decode" | "Json.decode_lenient" | "Json.decode_complete" => {
       let ty = spelling(gen.g, gen.md, t)?
       let lenient = op == "Json.decode_lenient"
-      let mode = if lenient { "jd_l" } else { "jd_s" }
+      let mode = if lenient { "jd_l" } else if op == "Json.decode_complete" { "jd_a" } else { "jd_s" }
       let (g2, h) = ensure_json_decode(gen, mode, t)?
       gen = g2
       let body = "let __c = " + dom + ".json_cursor(__text, " + (if lenient { "true" } else { "false" }) + ")?\nmatch " + h + "(__c, 0) {\n  Ok((__after, __v)) => { " + dom + ".j_finish(__after)?; Ok(__v) },\n  Err(__e) => Err(" + dom + ".j_err(__e)),\n}"
@@ -2453,6 +2466,253 @@ fn ensure_entry(gen: Gen, op: String, t: Ty) -> Option[(Gen, String)] {
   }
 }
 
+// =====================================================================
+// 6. TYPED HOST CALLS (ADR 0349)
+//    A model's answer and the parameters and result of a remote call cross
+//    the host boundary as JSON. The wrapper owns the codec of their types.
+// =====================================================================
+
+const HOST_CALLS: Array[String] = ["Ai.generate", "Ai.chat", "Ai.tool", "Rpc.call_int", "Rpc.call", "Rpc.call_json"]
+
+// The JSON schema that the service must follow, as the interpreter's
+// `structured::json_schema` builds it. A type inside itself accepts any JSON
+// here; the decoder checks it.
+struct Schema {
+  gen: Gen,
+  building: Array[String],
+  recursive: Set[String],
+}
+
+const NUMBER: String = "{\"type\":\"number\",\"minimum\":-1.7976931348623157e308,\"maximum\":1.7976931348623157e308}"
+
+fn schema_object(properties: Array[(String, String)], additional: String) -> String {
+  let mut fields: Array[String] = []
+  let mut keys: Array[String] = []
+  for (key, value) in properties.sort_by_key(fn(p: (String, String)) { p.0 }) {
+    keys = keys.push(json_text(key))
+    fields = fields.push(json_text(key) + ":" + value)
+  }
+  "{\"type\":\"object\",\"properties\":{" + fields.join(",") + "},\"required\":[" + keys.join(",") + "],\"additionalProperties\":" + additional + "}"
+}
+
+fn json_text(s: String) -> String {
+  let mut out = "\""
+  for c in s.chars() {
+    let n = c.to_int()
+    if c == '"' || c == '\\' { out += "\\" + c.to_string() }
+    else if n < 32 { out += "\\u00" + (if n < 16 { "0" } else { "" }) + n.to_string_radix(16) }
+    else { out += c.to_string() }
+  }
+  out + "\""
+}
+
+fn schema_tuple(st: Schema, items: Array[Ty]) -> Option[(Schema, String)] {
+  if items.is_empty() {
+    return Some((st, "{\"type\":\"array\",\"maxItems\":0}"))
+  }
+  let mut st = st
+  let mut parts: Array[String] = []
+  for t in items {
+    let (next, text) = schema(st, t)?
+    st = next
+    parts = parts.push(text)
+  }
+  let n = items.len().to_string()
+  Some((st, "{\"type\":\"array\",\"prefixItems\":[" + parts.join(",") + "],\"minItems\":" + n + ",\"maxItems\":" + n + "}"))
+}
+
+fn schema_quantity(t: Ty) -> String {
+  match t {
+    Ty.TyOption(x) => "{\"anyOf\":[" + schema_quantity(x) + ",{\"type\":\"null\"}]}",
+    Ty.TyArray(x) => "{\"type\":\"array\",\"items\":" + schema_quantity(x) + "}",
+    _ => NUMBER,
+  }
+}
+
+// The properties of a record with those of its flattened fields, and what it
+// says about other keys.
+fn schema_record(st: Schema, r: resolve.Record, args: Array[Ty]) -> Option[(Schema, Array[(String, String)], String)] {
+  let mut st = st
+  let mut out: Array[(String, String)] = []
+  let mut additional = "false"
+  let style = codec.attr_option(r.source.attributes, "rename_all")
+  for i in 0..<r.fields.len() {
+    let attrs = r.source.fields[i].attributes
+    if derive.serde_flag(attrs, "skip") { continue }
+    let concrete = types.substitute(r.fields[i].ty, r.generics, args)
+    if derive.serde_flag(attrs, "flatten") {
+      match concrete {
+        Ty.TyMap(_, item) => {
+          let (next, text) = schema(st, item)?
+          st = next
+          additional = text
+        },
+        Ty.TyNamed(q, inner) => {
+          let (next, properties, more) = schema_record(st, st.gen.g.records.get(q)?, inner)?
+          st = next
+          out = out.concat(properties)
+          if more != "false" && (additional == "false" || more != "true") { additional = more }
+        },
+        _ => return None,
+      }
+      continue
+    }
+    let (next, text) = if codec.unit_spec(attrs).is_some() { (st, schema_quantity(concrete)) } else {
+      match codec.custom_info(st.gen.g, r, i) {
+        Some(custom) => schema(st, custom.wire)?,
+        None => schema(st, concrete)?,
+      }
+    }
+    st = next
+    out = out.push((codec.attr_external(attrs, r.fields[i].name, style, "json"), text))
+  }
+  if unknown_policy(r.source.attributes) == 1 && additional == "false" { additional = "true" }
+  Some((st, out, additional))
+}
+
+fn schema_enum(st: Schema, q: String, args: Array[Ty]) -> Option[(Schema, String)] {
+  let info = st.gen.g.enums.get(q)?
+  let attrs = info.source.attributes
+  let style = codec.attr_option(attrs, "rename_all")
+  let tag = codec.attr_option(attrs, "tag")
+  let content = codec.attr_option(attrs, "content")
+  let untagged = derive.serde_flag(attrs, "untagged")
+  let unit_str = codec.attr_option(attrs, "unit") == "string"
+  let open = if unknown_policy(attrs) == 1 { "true" } else { "false" }
+  let mut st = st
+  let mut options: Array[String] = []
+  for variant in info.source.variants {
+    let name = variant.name.text
+    let fields = subst_fields(st.gen.g.variants.get(q + "." + name)?.fields, info.generics, args)
+    let ext = codec.attr_external(variant.attributes, name, style, "serde")
+    let named = "{\"const\":" + json_text(ext) + "}"
+    let mut additional = open
+    let mut properties: Array[(String, String)] = if tag != "" { [(tag, named)] } else { [] }
+    if untagged || tag == "" {
+      if fields.is_empty() && (untagged || unit_str) {
+        options = options.push(if unit_str { named } else { "{\"type\":\"null\"}" })
+        continue
+      }
+      let (next, text) = if untagged && fields.len() == 1 { schema(st, fields[0])? } else { schema_tuple(st, fields)? }
+      st = next
+      if untagged {
+        options = options.push(text)
+        continue
+      }
+      properties = [(ext, text)]
+      additional = "false"
+    } else if content != "" {
+      if !fields.is_empty() {
+        let (next, text) = if fields.len() == 1 { schema(st, fields[0])? } else { schema_tuple(st, fields)? }
+        st = next
+        properties = properties.push((content, text))
+      }
+    } else if !fields.is_empty() {
+      let mut more = "false"
+      match fields[0] {
+        Ty.TyMap(_, item) => {
+          let (next, text) = schema(st, item)?
+          st = next
+          more = text
+        },
+        Ty.TyNamed(inner, xs) => {
+          let (next, inside, rest) = schema_record(st, st.gen.g.records.get(inner)?, xs)?
+          st = next
+          properties = properties.concat(inside)
+          more = rest
+        },
+        _ => return None,
+      }
+      if more != "false" { additional = more }
+    }
+    options = options.push(schema_object(properties, additional))
+  }
+  Some((st, "{\"anyOf\":[" + options.join(",") + "]}"))
+}
+
+fn schema(st: Schema, t: Ty) -> Option[(Schema, String)] {
+  if units.dim(t) != "" {
+    return Some((st, schema_object([("unit", "{\"type\":\"string\"}"), ("value", NUMBER)], "false")))
+  }
+  match t {
+    Ty.TyInt => Some((st, "{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807}")),
+    Ty.TyF64 => Some((st, NUMBER)),
+    Ty.TyString => Some((st, "{\"type\":\"string\"}")),
+    Ty.TyChar => Some((st, "{\"type\":\"string\",\"minLength\":1,\"maxLength\":1}")),
+    Ty.TyBool => Some((st, "{\"type\":\"boolean\"}")),
+    Ty.TyOption(x) => {
+      let (st, inner) = schema(st, x)?
+      Some((st, "{\"anyOf\":[" + inner + ",{\"type\":\"null\"}]}"))
+    },
+    Ty.TyArray(x) => {
+      let (st, inner) = schema(st, x)?
+      Some((st, "{\"type\":\"array\",\"items\":" + inner + "}"))
+    },
+    Ty.TyMap(_, x) => {
+      let (st, inner) = schema(st, x)?
+      Some((st, "{\"type\":\"object\",\"additionalProperties\":" + inner + "}"))
+    },
+    Ty.TyNamed(q, args) if q == types.TUPLE => schema_tuple(st, args),
+    Ty.TyNamed(q, args) => {
+      let key = types.show(t)
+      if st.building.contains(key) {
+        return Some((Schema { recursive: st.recursive.insert(key), ..st }, "{}"))
+      }
+      let inside = Schema { building: st.building.push(key), ..st }
+      let (done, text) = if let Some(r) = st.gen.g.records.get(q) {
+        let (next, properties, additional) = schema_record(inside, r, args)?
+        (next, schema_object(properties, additional))
+      } else { schema_enum(inside, q, args)? }
+      let whole = !done.recursive.contains(key)
+      Some((Schema { building: st.building, recursive: done.recursive.remove(key), ..done }, if whole { text } else { "{}" }))
+    },
+    _ => None,
+  }
+}
+
+fn schema_lit(gen: Gen, t: Ty) -> Option[String] {
+  Some(quote_lit(schema(Schema { gen, building: [], recursive: Set.new() }, t)?.1))
+}
+
+// The wrapper of a typed host call. `t` is its result and `input` the type of
+// the only parameter of Rpc.call_json.
+fn ensure_host_call(gen_in: Gen, op: String, t: Ty, input: Ty) -> Option[(Gen, String)] {
+  let (mut gen, name, fresh) = reserve_id(gen_in, "host:" + op + ":" + types.show(t) + ":" + types.show(input))
+  if !fresh {
+    return Some((gen, name))
+  }
+  let ty = spelling(gen.g, gen.md, t)?
+  let (params, body) = if op.starts_with("Rpc.") {
+    let (g2, encode) = ensure_entry(gen, "Json.encode", input)?
+    gen = g2
+    let wire = match op { "Rpc.call_int" => "Rpc.int_json", "Rpc.call" => "Rpc.array_json", _ => "Rpc.value_json" }
+    let call = "let (__json, __error) = match " + encode + "(__v) { Ok(__x) => (__x, \"\"), Err(__x) => (\"\", __x) }\nlet __reply = await " + wire + "(__address, __method, __json, __error)?\n"
+    let result = if op == "Rpc.call_int" { "Ok(__reply)" } else {
+      let (g2, decode) = ensure_entry(gen, "Json.decode", t)?
+      gen = g2
+      decode + "(__reply).map_err(fn(__e: String) { \"invalid RPC result: \" + __e })"
+    }
+    ("__address: String, __method: String, __v: " + spelling(gen.g, gen.md, input)?, call + result)
+  } else {
+    let (g2, decode) = ensure_entry(gen, "Json.decode_complete", t)?
+    gen = g2
+    let shape = schema_lit(gen, t)?
+    let answer = "\n" + decode + "(__reply).map_err(fn(_: String) { \"invalid AI output for requested type\" })"
+    match op {
+      "Ai.generate" => ("__prompt: String", "let __reply = await Ai.generate_json(__prompt, " + shape + ")?" + answer),
+      "Ai.chat" => ("__system: String, __history: Array[(String, String)], __prompt: String, __images: Array[Array[Int]], __temperature: F64, __max: Int, __stops: Array[String]", "let __reply = await Ai.chat_json(__system, __history, __prompt, __images, __temperature, __max, __stops, " + shape + ")?" + answer),
+      _ => {
+        let (r, xs) = match t { Ty.TyNamed(q, xs) => (gen.g.records.get(q)?, xs), _ => return None }
+        let mut fields: Array[String] = []
+        for f in r.fields { fields = fields.concat([quote_lit(f.name), quote_lit(types.show(types.substitute(f.ty, r.generics, xs))), quote_lit(f.name)]) }
+        ("__tool: String, __input: String", "let (__reply, __allowed) = await Ai.tool_json(__tool, __input, " + shape + ", [" + fields.join(", ") + "])?\nlet __value = " + decode + "(__reply).map_err(fn(_: String) { \"invalid AI tool arguments\" })?\nif __allowed { Ok(__value) } else { Err(\"AI tool argument not allowed\") }")
+      },
+    }
+  }
+  let labels = if op.starts_with("Ai.") { "Async, LLM, Network" } else { "Async, Network" }
+  Some((push_def(gen, "\nasync fn " + name + "(" + params + ") -> Result[" + ty + ", String] effects { " + labels + " } {\n" + body + "\n}\n"), name))
+}
+
 fn bind_params(pat: Ty, actual: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
   if let Ty.TyParam(k) = pat {
     return env.insert(k, actual)
@@ -2498,6 +2758,9 @@ fn fn_span(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast
     idx -= 1
     if src.chars[idx] == 'f' && idx + 1 < src.chars.len() && src.chars[idx + 1] == 'n' {
       fstart = src.offsets[idx]
+      let mut before = idx
+      while before > 0 && src.chars[before - 1].is_whitespace() { before -= 1 }
+      if before < idx && before >= 5 && lexer.slice(src.chars, before - 5, before) == "async" { fstart = src.offsets[before - 5] }
       break
     }
   }
@@ -2592,10 +2855,14 @@ fn call_type_arg_end(md: resolve.Module, src: lexer.Source, offsets: Map[Int, In
   if depth == 0 && i < src.offsets.len() { src.offsets[i] } else { n.span.end }
 }
 
+fn has_codec_text(text: String) -> Bool {
+  ["Json.", "Toml.", "Yaml.", "Csv."].iter().any(fn(owner: String) { text.contains(owner) }) || HOST_CALLS.iter().any(fn(call: String) { text.contains(call) })
+}
+
 pub fn needs_specialize(sources: Array[(String, String)]) -> Bool {
   for (key, text) in sources {
     if key == "std.serde" || key == "std.csv" { continue }
-    if text.contains("Json.") || text.contains("Toml.") || text.contains("Yaml.") || text.contains("Csv.") {
+    if has_codec_text(text) {
       return true
     }
   }
@@ -2659,7 +2926,6 @@ fn specialize_module(
   defs_map: Map[Int, Int],
   ops: Array[String],
 ) -> Option[(String, String)] {
-  let has_codec_text = text.contains("Json.") || text.contains("Toml.") || text.contains("Yaml.") || text.contains("Csv.")
   let mut codec_fns: Map[Int, (ast.Function, resolve.FnSig)] = Map.new()
   for f in md.program.functions {
     if has_codec_bound(f) {
@@ -2668,7 +2934,7 @@ fn specialize_module(
       }
     }
   }
-  if !has_codec_text && codec_fns.is_empty() {
+  if !has_codec_text(text) && codec_fns.is_empty() {
     return None
   }
   let src = lexer.source_of(text)
@@ -2794,6 +3060,21 @@ fn specialize_module(
     }
 
     let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Call(n)) => n, _ => continue }
+    if HOST_CALLS.contains(n.text) {
+      let ints = Ty.TyArray(Ty.TyInt)
+      let t = if n.text == "Rpc.call_int" { Ty.TyInt } else {
+        match table.get(resolve.packed(resolve.at(md.file, e.span))) { Some(Ty.TyResult(a, _)) => a, _ => continue }
+      }
+      let input = if n.text == "Rpc.call_json" {
+        match table.get(resolve.packed(resolve.at(md.file, md.program.arena[e.children[e.children.len() - 1]].span))) { Some(x) => x, None => continue }
+      } else { ints }
+      if types.has_param(t) || types.has_param(input) { continue }
+      if let Some((g2, wrapper)) = ensure_host_call(gen, n.text, t, input) {
+        gen = g2
+        edits = edits.push((n.span.start, call_type_arg_end(md, src, offsets, n), wrapper))
+      }
+      continue
+    }
     if !ops.contains(n.text) { continue }
     let decode = n.text.contains(".decode")
     let mut arg_ids: Array[Int] = []

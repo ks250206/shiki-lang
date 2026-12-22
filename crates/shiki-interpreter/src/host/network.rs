@@ -9,7 +9,7 @@ mod tcp;
 mod tls;
 mod udp;
 
-use super::{Control, Error, LIMIT, Policy, Result, Value, files, http, string, text};
+use super::{Control, Error, LIMIT, Policy, Result, Value, array, files, http, string, text};
 pub(super) use datagram::Grants as UdpGrants;
 pub(super) use peers::{HttpClients, Peers};
 use shiki_syntax::Literal;
@@ -258,6 +258,22 @@ impl Policy {
 }
 
 impl Policy {
+    pub(super) async fn smtp_send(&self, ctrl: &Control, a: &[Value]) -> Result<Value> {
+        let recipients: Vec<&str> = array(&a[3]).iter().map(text).collect();
+        let envelope = [text(&a[0]), text(&a[1]), text(&a[2])];
+        let stop = || ctrl.interrupt();
+        smtp::send(
+            &self.smtp,
+            &self.network,
+            &stop,
+            envelope,
+            &recipients,
+            text(&a[4]),
+        )
+        .await
+        .map(string)
+    }
+
     pub(super) fn http_peers(&self, address: SocketAddr) -> Option<Peers> {
         self.http_clients.peers(&self.listen, address)
     }

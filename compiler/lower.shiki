@@ -2843,6 +2843,10 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
     },
     _ => return Err(hir.reject(at, "non-sequential await")),
   }
+  // The checker types what a replacement runs as a task, not as a value.
+  if infer.WRAPPERS.contains(n.text) && callee(cx, n) == None {
+    return Err(hir.reject(at, "async operation " + n.text))
+  }
   if let Some(source) = callee(cx, n) {
     if !cx.p.functions[source].function.extern_c {
       let (s, c) = task_call(cx, initial, id, output, at)?

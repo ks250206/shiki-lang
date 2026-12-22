@@ -4,13 +4,24 @@
 //! `include/shiki_host_net.h` document the contract of every function.
 // A build with some of the features leaves shared helpers unused.
 #![cfg_attr(
-    not(all(feature = "https", feature = "websocket", feature = "db")),
+    not(all(
+        feature = "http2",
+        feature = "http3",
+        feature = "websocket",
+        feature = "db",
+        feature = "eventstore",
+        feature = "smtp",
+        feature = "serial",
+        feature = "rpc",
+        feature = "webrtc",
+        feature = "ai"
+    )),
     allow(dead_code, unused_imports)
 )]
 #[doc(hidden)]
 pub mod exec;
 mod graph;
-#[cfg(any(feature = "net", feature = "sql"))]
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
 mod host;
 #[cfg(feature = "http")]
 mod http;
@@ -18,9 +29,11 @@ mod http;
 mod https;
 #[cfg(feature = "net")]
 mod net;
-#[cfg(any(feature = "net", feature = "sql"))]
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
 #[doc(hidden)]
 pub mod op;
+#[cfg(any(feature = "sql", feature = "ai"))]
+mod rows;
 mod slab;
 #[cfg(feature = "sql")]
 mod sql;

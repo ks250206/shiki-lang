@@ -1,0 +1,186 @@
+// The arithmetic of `Ai.quantize_i8`, `Ai.logits`, `Ai.logits_i8` and
+// `Ai.multi_head`, in the order of `standard/inference.rs`: the same bits.
+fn native_weights(xs: Array[F64], len: Int) -> Result[Array[F64], String] {
+  if xs.len() != len {
+    return Err("model weight count mismatch")
+  }
+  if finite(xs) { Ok(xs) } else { Err("non-finite model weight") }
+}
+
+fn native_quantize_i8(xs: Array[F64]) -> Result[(Array[Int], F64), String] {
+  if xs.is_empty() || xs.len() > 65536 {
+    return Err("expected 1..65536 weights")
+  }
+  let _ = native_weights(xs, xs.len())?
+  let mut peak = 0.0
+  for x in xs { peak = peak.max(x.abs()) }
+  let scale = if peak == 0.0 { 1.0 } else { peak / 127.0 }
+  if scale == 0.0 || !(scale * 127.0).is_finite() {
+    return Err("weight range cannot be represented by an INT8 scale")
+  }
+  let mut words: Array[Int] = []
+  let mut word = 0
+  for i in 0..<xs.len() {
+    let q = (xs[i] / scale).round().max(-127.0).min(127.0).to_int().unwrap_or(0)
+    word = word | ((q & 255) << (8 * (i % 4)))
+    if i % 4 == 3 || i + 1 == xs.len() {
+      words = words.push(word)
+      word = 0
+    }
+  }
+  Ok((words, scale))
+}
+
+fn native_unpack(words: Array[Int], len: Int, scale: F64) -> Result[Array[F64], String] {
+  if !scale.is_finite() {
+    return Err("non-finite model weight")
+  }
+  if scale <= 0.0 || !(scale * 127.0).is_finite() || words.len() != (len + 3) / 4 {
+    return Err("invalid INT8 scale or word count")
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<words.len() {
+    let word = words[i]
+    if word < 0 || word > 4294967295 {
+      return Err("invalid packed INT8 word")
+    }
+    for lane in 0..<4 {
+      let b = (word >> (8 * lane)) & 255
+      if b == 128 || (4 * i + lane >= len && b != 0) {
+        return Err("invalid INT8 weight or padding")
+      }
+      if 4 * i + lane < len {
+        let q = if b > 127 { b - 256 } else { b }
+        out = out.push(q.to_f64() * scale)
+      }
+    }
+  }
+  Ok(out)
+}
+
+fn native_size(vocab: Int, width: Int, ids: Array[Int]) -> Result[Int, String] {
+  if vocab < 1 || vocab > 1024 || width < 1 || width > 256 || vocab * width > 65536 {
+    return Err("invalid model dimensions")
+  }
+  if ids.is_empty() || ids.len() > 128 {
+    return Err("expected 1..128 input tokens")
+  }
+  for id in ids {
+    if id < 0 || id >= vocab {
+      return Err("token ID out of bounds")
+    }
+  }
+  Ok(vocab * width)
+}
+
+// The weights of `scores` in a softmax, and their sum.
+fn native_softmax(scores: Array[F64], peak: F64) -> (Array[F64], F64) {
+  let mut out: Array[F64] = []
+  let mut total = 0.0
+  for x in scores {
+    let y = (x - peak).exp()
+    out = out.push(y)
+    total += y
+  }
+  (out, total)
+}
+
+fn native_predict(e: Array[F64], p: Array[F64], vocab: Int, w: Int, ids: Array[Int]) -> Result[Array[F64], String] {
+  let query = ids[ids.len() - 1] * w
+  let root = w.to_f64().sqrt()
+  let mut scores: Array[F64] = []
+  let mut peak = 0.0
+  for id in ids {
+    let mut dot = 0.0
+    for d in 0..<w { dot += e[query + d] * e[id * w + d] }
+    let score = dot / root
+    if !score.is_finite() {
+      return Err("non-finite attention score")
+    }
+    peak = if scores.is_empty() { score } else { peak.max(score) }
+    scores = scores.push(score)
+  }
+  let (weights, total) = native_softmax(scores, peak)
+  let mut hidden: Array[F64] = []
+  for d in 0..<w {
+    let mut sum = 0.0
+    for i in 0..<ids.len() { sum += (weights[i] / total) * e[ids[i] * w + d] }
+    hidden = hidden.push(sum)
+  }
+  if !finite(hidden) {
+    return Err("non-finite attention output")
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<vocab {
+    let mut sum = 0.0
+    for d in 0..<w { sum += hidden[d] * p[d * vocab + i] }
+    out = out.push(sum)
+  }
+  if finite(out) { Ok(out) } else { Err("non-finite logit") }
+}
+
+fn native_logits(e: Array[F64], p: Array[F64], vocab: Int, width: Int, ids: Array[Int]) -> Result[Array[F64], String] {
+  let len = native_size(vocab, width, ids)?
+  native_predict(native_weights(e, len)?, native_weights(p, len)?, vocab, width, ids)
+}
+
+fn native_logits_i8(e: Array[Int], p: Array[Int], vocab: Int, width: Int, ids: Array[Int], es: F64, ps: F64) -> Result[Array[F64], String] {
+  let len = native_size(vocab, width, ids)?
+  native_predict(native_unpack(e, len, es)?, native_unpack(p, len, ps)?, vocab, width, ids)
+}
+
+fn native_multi_head(q: Array[F64], k: Array[F64], v: Array[F64], rows: Int, width: Int, heads: Int, causal: Bool) -> Result[Array[F64], String] {
+  if rows < 1 || rows > 128 || width < 1 || width > 256 || heads < 1 || heads > width || width % heads != 0 {
+    return Err("invalid attention dimensions")
+  }
+  let len = rows * width
+  let _ = native_weights(q, len)?
+  let _ = native_weights(k, len)?
+  let _ = native_weights(v, len)?
+  let size = width / heads
+  let root = size.to_f64().sqrt()
+  let mut out: Array[F64] = []
+  for row in 0..<rows {
+    let count = if causal { row + 1 } else { rows }
+    for head in 0..<heads {
+      let base = head * size
+      let mut scores: Array[F64] = []
+      let mut peak = 0.0
+      for j in 0..<count {
+        let mut dot = 0.0
+        for i in base..<(base + size) { dot += q[row * width + i] * k[j * width + i] }
+        let score = dot / root
+        if !score.is_finite() {
+          return Err("non-finite attention score")
+        }
+        peak = if j == 0 { score } else { peak.max(score) }
+        scores = scores.push(score)
+      }
+      let (weights, total) = native_softmax(scores, peak)
+      for i in base..<(base + size) {
+        let mut sum = 0.0
+        for j in 0..<count { sum += (weights[j] / total) * v[j * width + i] }
+        out = out.push(sum)
+      }
+    }
+  }
+  if finite(out) { Ok(out) } else { Err("non-finite attention output") }
+}
+
+// The `k` greatest scores: the first of equal ones, and -0.0 equals 0.0.
+fn native_top(scores: Array[F64], k: Int) -> Array[Int] {
+  let mut order: Array[Int] = []
+  for i in 0..<scores.len() {
+    let mut at = order.len()
+    while at > 0 && scores[order[at - 1]] < scores[i] { at -= 1 }
+    if at < k {
+      let kept = order.len().min(k - 1)
+      let mut next: Array[Int] = []
+      for j in 0..<at { next = next.push(order[j]) }
+      next = next.push(i)
+      for j in at..<kept { next = next.push(order[j]) }
+      order = next
+    }
+  }
+  order
+}

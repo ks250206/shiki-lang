@@ -3,7 +3,8 @@ import std.bytes
 import std.http
 import std.web
 
-// One server and its clients, plain or over TLS. Arguments: address, scheme.
+// One server and its clients: plain, over TLS, or over HTTP/2. Arguments:
+// address, scheme.
 fn body(r: (Int, Array[(String, String)], Array[Int])) -> String {
   let (status, _, data) = r
   status.to_string() + " " + bytes.from_utf8(data).unwrap_or("?")
@@ -20,22 +21,32 @@ async fn handle(req: http.Request) -> Result[http.Response, String] effects { As
   Ok(http.with_header(made, "X-Kind", "東京".len().to_string()))
 }
 
-async fn open(address: String, tls: Bool) -> Result[HttpClient, String] effects { Async, Network } {
-  if tls { await Https.connect("localhost", address) } else { await Http.connect(address) }
+async fn open(address: String, scheme: String) -> Result[HttpClient, String] effects { Async, Network } {
+  match scheme {
+    "http" => await Http.connect(address),
+    "http2" => await Http2.connect("localhost", address),
+    _ => await Https.connect("localhost", address),
+  }
 }
 
-async fn single(address: String, tls: Bool, path: String) -> Result[String, String] effects { Async, Network } {
-  if tls { await Https.get("localhost", address, path) } else { await Http.get(address, path) }
+async fn single(address: String, scheme: String, path: String) -> Result[String, String] effects { Async, Network } {
+  if scheme != "http" { await Https.get("localhost", address, path) } else { await Http.get(address, path) }
 }
 
-async fn client(address: String, tls: Bool) -> Result[Array[String], String] effects { Async, Network } {
-  let mut out = [await single(address, tls, "/one?q=1")?]
-  let c = await open(address, tls)?
+async fn client(address: String, scheme: String) -> Result[Array[String], String] effects { Async, Network } {
+  let mut out = [await single(address, scheme, "/one?q=1")?]
+  let c = await open(address, scheme)?
   // Three requests of one connection.
   let (status, headers, first) = await Http.send(c, "POST", "/a", [("x-a", "1")], [0, 255, 7])?
   let kind = headers.iter().find(fn(h: (String, String)) { h.0 == "x-kind" }).map(fn(h: (String, String)) { h.1 })
   out = out.push(status.to_string() + format(" {} ", kind) + bytes.from_utf8(first).unwrap_or("?"))
   out = out.push(body(await Http.send(c, "GET", "/slow", [], [])?))
+  // Over HTTP/2 these share the connection at the same time.
+  let many = await Task.all([1, 2, 3, 4], 4, async fn(i: Int) -> Result[Int, String] effects { Async, Network } {
+    let (status, _, _) = await Http.send(c, "PUT", if i % 2 == 0 { "/slow" } else { "/a" }, [], [i])?
+    Ok(status + i)
+  })
+  out = out.push(format("{}", many))
   out = out.push(body(await Http.send(c, "GET", "/fail", [], [])?))
   (await Http.disconnect(c))?
   out = out.push(format("{}", (await Http.send(c, "GET", "/late", [], [])).map(body)))
@@ -43,8 +54,8 @@ async fn client(address: String, tls: Bool) -> Result[Array[String], String] eff
 }
 
 // A client that fails also ends the server, so the program always finishes.
-async fn talk(server: HttpServer, address: String, tls: Bool) -> Result[Array[String], String] effects { Async, Network } {
-  let got = await client(address, tls)
+async fn talk(server: HttpServer, address: String, scheme: String) -> Result[Array[String], String] effects { Async, Network } {
+  let got = await client(address, scheme)
   if got.is_err() {
     await Http.shutdown(server)?
   }
@@ -54,13 +65,14 @@ async fn talk(server: HttpServer, address: String, tls: Bool) -> Result[Array[St
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
   let args = await Cli.args()?
   let address = args[0]
-  let tls = args[1] == "https"
-  let server = if tls { await Https.listen(address)? } else { await Http.listen(address)? }
-  let (served, got) = await Task.zip(web.serve_async(server, handle, 4), talk(server, address, tls))
+  let scheme = args[1]
+  let server = if scheme == "http" { await Http.listen(address)? } else { await Https.listen(address)? }
+  // The eight requests of `client`.
+  let (served, got) = await Task.zip(web.serve_async(server, handle, 8), talk(server, address, scheme))
   println(format("{}", served))
   for line in got? { println(line) }
   (await Http.close(server))?
   println(format("{}", (await Http.accept(server)).is_err()))
-  println((await single(address, tls, "/gone")).is_err())
+  println((await single(address, scheme, "/gone")).is_err())
   Ok(())
 }

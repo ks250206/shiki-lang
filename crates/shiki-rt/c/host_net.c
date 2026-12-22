@@ -1,4 +1,4 @@
-// Network and database operations (ADR 0349). Only a program that performs
+// Protocol, database and device operations (ADR 0349). Only a program that performs
 // one compiles this file and links the host provider archive. It turns the
 // Slots of a call into borrowed views, starts the operation, and copies its
 // reply into values. The provider checks every grant before any I/O.
@@ -8,7 +8,7 @@
 // others with their libraries.
 #ifdef SHIKI_NET
 // The order of net_types.
-#define NET_HANDLES "TCUKVXWMD"
+#define NET_HANDLES "TCUKVXWMDSA"
 
 typedef struct {
     const char *name;
@@ -50,7 +50,7 @@ static void net_finish(int counted) {
 typedef union NetBlock { union NetBlock *next; int64_t word; double real; } NetBlock;
 typedef struct {
     Counts *counts;
-    ShikiHostV2Arg args[7];
+    ShikiHostV2Arg args[8]; // Ai.chat with its schema
     size_t count;
     NetBlock *blocks;
     ShikiHostV2Cell *cells;
@@ -151,9 +151,12 @@ static int net_accepts(char letter, Slot v) {
     switch (letter) {
     case 's': return v.kind == TEXT;
     case 'i': return v.kind == INTEGER;
+#ifdef SHIKI_NET_LISTS
+    case 'f': return is_real(v);
+#endif
     case 'd': return array || v.kind == TEXT;
     case 'p': case 'q': return 1;
-    default: return array; // b, h, P and Q
+    default: return array; // b, h, l, v, P and Q
     }
 }
 
@@ -161,6 +164,9 @@ static void net_argument(NetCall *c, char letter, Slot v) {
     ShikiHostV2Arg *arg = &c->args[c->count++];
     *arg = (ShikiHostV2Arg){0};
     switch (letter) {
+#ifdef SHIKI_NET_LISTS
+    case 'f':
+#endif
     case 'i': arg->number = v.word; return;
     case 's': case 'b': case 'd': arg->text = net_view(c, v); return;
     case 'h': {
@@ -173,6 +179,15 @@ static void net_argument(NetCall *c, char letter, Slot v) {
         arg->count = 2 * v.u.len;
         return;
     }
+#ifdef SHIKI_NET_LISTS
+    case 'l': case 'v': {
+        ShikiHostV2Text *items = net_block(c, v.u.len, sizeof *items);
+        for (size_t i = 0; items && i < v.u.len; ++i) items[i] = net_view(c, array_item(v, i));
+        arg->items = items;
+        arg->count = v.u.len;
+        return;
+    }
+#endif
     case 'P': net_integers(c, v); break;
     case 'Q':
         for (size_t i = 0; i < v.u.len && i < 33; ++i) {
@@ -338,6 +353,44 @@ static int net_rows(Frame *f, const ShikiHostV2Op *op, const char *schema, Slot 
     return done;
 }
 
+#ifdef SHIKI_NET_LISTS
+// Tuples of numbers and texts: one of them, an Option or an array.
+static int net_tuples(Frame *f, const ShikiHostV2Op *op, char kind, Slot *v) {
+    const ShikiHostV2Cell *cells;
+    uint64_t rows;
+    if (shiki_host_v2_op_rows(op, &cells, &rows)) return 0;
+    int array = kind == 'e' || kind == 'k';
+    if (array && !net_array(f, rows, rows ? 2 : 1, v)) return 0;
+    if (!array && !rows) { host_none(v); return kind == 'a'; }
+    for (size_t row = 0; row < (array ? rows : 1); ++row) {
+        Slot fields[4] = {{0}, {0}, {0}, {0}};
+        size_t n = kind == 'e' ? 4 : 2;
+        int done = 1;
+        for (size_t i = 0; done && i < n; ++i, ++cells)
+            done = cells->kind == SHIKI_CELL_TEXT ? net_copy(f, &fields[i], TEXT, cells->text)
+                                                  : net_value(f, cells, 'i', NULL, NULL, &fields[i]);
+        if (!done) {
+            for (size_t i = 0; i < n; ++i) release(f, &fields[i]);
+            return 0;
+        }
+        if (!net_pack(f, fields, n, array ? &v->owner->fields[row] : v)) return 0;
+    }
+    if (kind == 'a') net_some(v);
+    return 1;
+}
+// Numbers in the storage of an Array[F64].
+static int net_reals(Frame *f, const uint8_t *data, size_t n, Slot *v) {
+    Header *h = allocate(f, n, sizeof(double));
+    if (!h) return 0;
+    h->descriptor = wide_lanes;
+    h->depth = 1;
+    if (n) rt_copy(f->counts, h->fields, data, n * sizeof(double));
+    *v = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+    return 1;
+}
+
+#endif
+
 // 0 when memory is exhausted: the caller releases what `v` holds.
 static int net_result(Frame *f, ShikiHostV2Op *op, char kind, const char *schema, const ShikiHostV2Reply *r, Slot *v) {
     NetTexts texts;
@@ -362,6 +415,23 @@ static int net_result(Frame *f, ShikiHostV2Op *op, char kind, const char *schema
         for (size_t i = 0; i < r->count; ++i)
             if (!net_copy(f, &v->owner->fields[i], TEXT, parts[i])) return 0;
         return 1;
+#ifdef SHIKI_NET_LISTS
+    case 'v':
+        if (!net_array(f, r->count, r->count ? 2 : 1, v)) return 0;
+        for (size_t i = 0; i < r->count; ++i)
+            if (!net_copy(f, &v->owner->fields[i], BYTE_ARRAY, parts[i])) return 0;
+        return 1;
+    case 'f': return net_reals(f, r->body.data, r->body.len / sizeof(double), v);
+    case 'm': {
+        size_t width = (size_t)r->number * sizeof(double);
+        size_t rows = width ? r->body.len / width : 0;
+        if (!net_array(f, rows, rows ? 2 : 1, v)) return 0;
+        for (size_t i = 0; i < rows; ++i)
+            if (!net_reals(f, r->body.data + i * width, (size_t)r->number, &v->owner->fields[i])) return 0;
+        return 1;
+    }
+    case 'n': case 'x': case 'a': case 'e': case 'k': return net_tuples(f, op, kind, v);
+#endif
     case 't': return net_rows(f, op, schema, v);
     case 'G':
         if (!r->some) { host_none(v); return 1; }

@@ -1334,6 +1334,20 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Ai.cancel" => ("Network", "fn(AiStream) -> Unit"),
     "Ai.embed" => ("Network", "fn(String) -> Array[F64]"),
     "Ai.rerank" => ("Network", "fn(String, Array[String]) -> Array[(Int, F64)]"),
+    "Ai.generate_int" => ("Network", "fn(String) -> Int"),
+    "Ai.embed_batch" => ("Network", "fn(Array[String]) -> Array[Array[F64]]"),
+    "Rpc.call_int" => ("Network", "fn(String, String, Array[Int]) -> Int"),
+    "Http2.connect" => ("Network", "fn(String, String) -> HttpClient"),
+    "Smtp.send" => ("Network", "fn(String, String, String, Array[String], String) -> String"),
+    "EventStore.append" => ("Database", "fn(String, Int, String) -> (Int, Int)"),
+    "EventStore.read" => ("Database", "fn(String, Int, Int) -> Array[(Int, String, Int, String)]"),
+    "EventStore.subscribe" => ("Database", "fn(Int, Int) -> Array[(Int, String, Int, String)]"),
+    "EventStore.save" => ("Database", "fn(String, Int, String) -> Unit"),
+    "EventStore.load" => ("Database", "fn(String) -> Option[(Int, String)]"),
+    "EventStore.put" => ("Database", "fn(String, String, String) -> Unit"),
+    "EventStore.get" => ("Database", "fn(String, String) -> Option[String]"),
+    "EventStore.keys" => ("Database", "fn(String, String, Int) -> Array[String]"),
+    "EventStore.remove" => ("Database", "fn(String, String) -> Bool"),
     "Http.serve_once" => ("Network", "fn(String, fn(String, String, String) -> String) -> Unit"),
     "Http.request" => ("Network", "fn(String, String, String, Array[(String, String)], Array[Int]) -> (Int, Array[(String, String)], Array[Int])"),
     "Https.request" | "Http3.request" => ("Network", "fn(String, String, String, String, Array[(String, String)], Array[Int]) -> (Int, Array[(String, String)], Array[Int])"),
@@ -1425,6 +1439,7 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Http.get" | "Tcp.exchange" => ("Network", "fn(String, String) -> String"),
     "Https.get" | "WebSocket.exchange" => ("Network", "fn(String, String, String) -> String"),
     "Serial.open" => ("Serial", "fn(String, Int, Int) -> SerialPort"),
+    "Serial.open_with" => ("Serial", "fn(String, Int, Int, String, Int, Int) -> SerialPort"),
     "Serial.read" => ("Serial", "fn(SerialPort, Int) -> Array[Int]"),
     "Serial.write" => ("Serial", "fn(SerialPort, Array[Int]) -> Unit"),
     "Serial.close" => ("Serial", "fn(SerialPort) -> Unit"),
@@ -1432,6 +1447,21 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
   }
   let (label, text) = spec
   Some((label, types.parse(text)))
+}
+
+// What a typed operation becomes in the codec that native_formats generates
+// for it (ADR 0349). Its JSON crosses the host boundary as text. No other
+// function can name these.
+fn wire_signature(name: String) -> Option[Ty] {
+  let text = match name {
+    "Ai.generate_json" => "fn(String, String) -> String",
+    "Ai.chat_json" => "fn(String, Array[(String, String)], String, Array[Array[Int]], F64, Int, Array[String], String) -> String",
+    "Ai.tool_json" => "fn(String, String, String, Array[String]) -> (String, Bool)",
+    "Rpc.int_json" => "fn(String, String, String, String) -> Int",
+    "Rpc.array_json" | "Rpc.value_json" => "fn(String, String, String, String) -> String",
+    _ => return None,
+  }
+  Some(types.parse(text))
 }
 
 // Reader and Writer are built-in traits of the host stream handles (ADR
@@ -1777,9 +1807,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if n.text.starts_with("WebFormat.") {
     let sig = match n.text {
+      "WebFormat.encode" | "WebFormat.decode" => "fn(String) -> Result[String, String]",
       "WebFormat.query" => "fn(String) -> Result[Array[(String, String)], String]",
       "WebFormat.cookie" => "fn(String, String) -> Result[String, String]",
-      "WebFormat.decode" => "fn(String) -> Result[String, String]",
       "WebFormat.form" => "fn(String, Array[Int], Int) -> Result[Array[(String, String, String, Array[Int])], String]",
       _ => return Err(unknown(st, n)),
     }
@@ -2823,7 +2853,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
         }
         return true
       }
-      return resolve.subscription_handle(q) || resolve.stream_handle(q) || ["Semaphore", "AiStream", "@host::TcpStream", "@host::TcpChunks", "@host::HttpClient", "@host::HttpServer", "@host::HttpExchange", "@host::WebSocket", "@host::WebSocketMessages", "@host::FileMetadata", "@host::ProcessOutput", "@host::Platform", "@host::UdpSocket"].contains(q)
+      return resolve.subscription_handle(q) || resolve.stream_handle(q) || ["Semaphore", "@host::AiStream", "@host::TcpStream", "@host::TcpChunks", "@host::HttpClient", "@host::HttpServer", "@host::HttpExchange", "@host::WebSocket", "@host::WebSocketMessages", "@host::FileMetadata", "@host::ProcessOutput", "@host::Platform", "@host::UdpSocket"].contains(q)
     },
     _ => (),
   }
@@ -3662,7 +3692,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
 }
 
 // The calls that run the task in their first argument with other operations.
-const WRAPPERS: Array[String] = ["Db.handle", "Clock.handle", "Random.handle", "Fs.handle_read", "Fs.handle_read_bytes", "Http.handle", "Http.handle_request", "Console.handle", "Console.capture"]
+pub const WRAPPERS: Array[String] = ["Db.handle", "Clock.handle", "Random.handle", "Fs.handle_read", "Fs.handle_read_bytes", "Http.handle", "Http.handle_request", "Console.handle", "Console.capture"]
 
 // A child of a task group runs on any thread, so the arguments and the result
 // of its call must be `Send`. `from` is the number of types noted before it.
@@ -3966,7 +3996,25 @@ fn task(st: St, v: Int) -> Out {
         let st = if res(st, t) == Ty.TyString { st } else { unify_at(st, Ty.TyArray(Ty.TyInt), t, st.arena[data].span)? }
         return Ok((st, Ty.TyResult(Ty.TyUnit, Ty.TyString)))
       }
-      if ["Wit.call", "Wit.call_unit", "Sql.transaction", "Sql.query", "Sql.transaction_params", "Sql.query_params", "Ai.tool", "Ai.generate"].contains(n.text) {
+      if ["Ai.generate", "Ai.chat", "Ai.tool", "Rpc.call", "Rpc.call_json"].contains(n.text) {
+        require_label(st, "Network", n.span)?
+        let (st, data) = fresh(st)
+        let (st, input) = fresh(st)
+        let ps = match n.text {
+          "Ai.generate" => [Ty.TyString],
+          "Ai.tool" => [Ty.TyString, Ty.TyString],
+          "Ai.chat" => types.parts(types.parse("fn(String, Array[(String, String)], String, Array[Array[Int]], F64, Int, Array[String]) -> Unit"))[0..<7],
+          "Rpc.call" => [Ty.TyString, Ty.TyString, Ty.TyArray(Ty.TyInt)],
+          _ => [Ty.TyString, Ty.TyString, input],
+        }
+        let st = if n.text == "Rpc.call_json" { St { conversions: st.conversions.push((n, input, false)), ..st } } else { st }
+        let st = St { conversions: st.conversions.push((n, data, true)), ..st }
+        let result = Ty.TyResult(data, Ty.TyString)
+        let (st, result) = apply(st, n, types.function(ps, result), args, false)?
+        // The codec of the result is generated from this type.
+        return Ok((note(st, loc(st, e.span), result), result))
+      }
+      if ["Wit.call", "Wit.call_unit", "Sql.transaction", "Sql.query", "Sql.transaction_params", "Sql.query_params"].contains(n.text) {
         let (st, data) = fresh(st)
         let mut st = st
         let mut ps = [Ty.TyString]
@@ -3981,9 +4029,6 @@ fn task(st: St, v: Int) -> Out {
             st = next
             ps = ps.push(t)
           }
-        } else if n.text.starts_with("Ai.") {
-          require_label(st, "Network", n.span)?
-          if n.text == "Ai.tool" { ps = ps.push(Ty.TyString) }
         } else {
           require_label(st, "Database", n.span)?
           let ints = Ty.TyArray(Ty.TyInt)
@@ -4010,6 +4055,12 @@ fn task(st: St, v: Int) -> Out {
         // The encoding names of a line stream.
         require_label(st, "FileSystem", n.span)?
         return apply(st, n, types.function([Ty.TyString, Ty.TyString], Ty.TyResult(types.named("FileLines", []), Ty.TyString)), args, true)
+      }
+      if st.caller.starts_with("shikiNativeCodec") {
+        if let Some(Ty.TyFn(ps, result, _)) = wire_signature(n.text) {
+          require_label(st, "Network", n.span)?
+          return apply(st, n, types.function(ps, Ty.TyResult(result, Ty.TyString)), args, true)
+        }
       }
       match host_signature(n.text) {
         Some((label, Ty.TyFn(required, result, _))) => {
@@ -5597,6 +5648,9 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
       return Err(fail(st, n.span, "SHK-T011", "CSV expects Array[Row] with nonempty flat scalar, optional, Quantity, unit-string enum, or flattened struct fields"))
     }
     if n.text.starts_with("Csv.") { continue }
+    if n.text == "Ai.tool" && !codec.tool_arguments(st.g, t) {
+      return Err(fail(st, n.span, "SHK-T011", "Ai.tool expects a plain record with at most 64 scalar argument fields"))
+    }
     for key in params_of(t) { st = witness(st, Ty.TyParam(key), n.span.end) }
   }
   if !st.affine.affine.is_empty() {

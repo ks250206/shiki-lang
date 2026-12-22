@@ -14,7 +14,8 @@ mod sqlite;
 use super::{Bound, Control, Deadline, LIMIT, Result};
 use crate::{
     op::{Args, Cell as Wire, Reply as Answer, Text, Work, document, entries},
-    sql::{Field, Rows, Schema, character},
+    rows::Rows,
+    sql::{Field, Schema, character},
 };
 use common::*;
 use std::{

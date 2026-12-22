@@ -1,5 +1,5 @@
-//! Issue #590. Stage 2 lowers `std.net`, `std.http`, `std.web`, `std.sql` and
-//! `std.db` to the host provider archive for `--target native --pipeline core`
+//! Issue #590. Stage 2 lowers `std.net`, `std.http`, `std.web`, `std.sql`,
+//! `std.db` and the protocols of `protocols.rs` to the host provider archive for `--target native --pipeline core`
 //! (ADR 0349). Every program must print what the reference interpreter prints
 //! under the same policy and leave no task, handle, resource or operation.
 #![cfg(not(target_family = "wasm"))]
@@ -20,9 +20,18 @@ const LIMIT: Duration = Duration::from_secs(60);
 
 macro_rules! fixture {
     ($name:literal) => {
-        include_str!(concat!("fixtures/native_net/", $name, ".shiki"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/native_net/",
+            $name,
+            ".shiki"
+        ))
     };
 }
+
+// After the macro it uses.
+#[path = "selfhost/protocols.rs"]
+mod protocols;
 
 fn compiler() -> &'static Path {
     static STAGE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
@@ -81,6 +90,7 @@ impl Case {
             .args(args)
             .env("SHIKI_ASYNC_WORKERS", workers.to_string())
             .env("SHIKI_NATIVE_COUNTS", "1")
+            .envs(protocols::CREDENTIALS)
             .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=0")
             .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
         cmd
@@ -90,15 +100,22 @@ impl Case {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
         cmd.current_dir(&self.dir)
             .args(["run", "main.shiki", "--policy", "policy.json", "--"])
-            .args(args);
+            .args(args)
+            .envs(protocols::CREDENTIALS);
         finish(spawn(cmd))
     }
 
-    /// The interpreter first, then the program with one and several workers
-    /// and, where the C compiler has them, under ASan and UBSan.
+    /// The interpreter first, then the program.
     fn compare(&self, args: &[&str], reset: impl Fn()) -> String {
         reset();
         let expected = self.interpreter(args);
+        self.expect(args, reset, &text(&expected.stdout), expected.status.code());
+        text(&expected.stdout)
+    }
+
+    /// The program with one and several workers and, where the C compiler has
+    /// them, under ASan and UBSan.
+    fn expect(&self, args: &[&str], reset: impl Fn(), stdout: &str, status: Option<i32>) {
         self.build("app", None);
         let mut runs = vec![("app", 1), ("app", 4)];
         if let Some(cc) = sanitizer(self.dir.path()) {
@@ -109,11 +126,10 @@ impl Case {
             reset();
             let o = finish(spawn(self.native(exe, workers, args)));
             let label = format!("{exe}, {workers} workers: {o:?}");
-            assert_eq!(text(&o.stdout), text(&expected.stdout), "{label}");
-            assert_eq!(o.status.code(), expected.status.code(), "{label}");
+            assert_eq!(text(&o.stdout), stdout, "{label}");
+            assert_eq!(o.status.code(), status, "{label}");
             balanced(&text(&o.stderr));
         }
-        text(&expected.stdout)
     }
 }
 
@@ -440,7 +456,9 @@ fn http_and_https_match_the_interpreter() {
 
     certificate(&case, &mut policy, &at, &["localhost"]);
     fs::write(case.path("policy.json"), policy.to_string()).unwrap();
-    assert_eq!(case.compare(&[&at, "https"], || {}), plain);
+    for scheme in ["https", "http2"] {
+        assert_eq!(case.compare(&[&at, scheme], || {}), plain);
+    }
 }
 
 #[test]
@@ -810,6 +828,34 @@ fn symbols(exe: &Path) -> Option<String> {
     o.status.success().then(|| text(&o.stdout))
 }
 
+/// Entry points by their first word, and code that only one library has.
+const ENTRIES: [&str; 16] = [
+    "tcp_",
+    "udp_",
+    "dns_",
+    "http_",
+    "https_",
+    "http2_",
+    "http3_",
+    "websocket_",
+    "sql_",
+    "db_",
+    "event_",
+    "smtp_",
+    "serial_",
+    "rpc_",
+    "webrtc_",
+    "ai_",
+];
+const HYPER: &str = "5hyper5proto2h14conn";
+const TLS: &str = "6rustls6client";
+const AWS: &str = "_EVP_";
+const SQLITE: &str = "sqlite3_step";
+const QUIC: &str = "2h36client";
+const RTC: &str = "5str0m4sctp";
+const SERIAL: &str = "7serial2";
+const LIBRARIES: [&str; 7] = [HYPER, TLS, AWS, SQLITE, QUIC, RTC, SERIAL];
+
 /// A program carries only what it uses: the archive is linked for host
 /// operations alone, and the linker drops its unused parts.
 #[test]
@@ -825,43 +871,81 @@ async fn main() -> Result[Unit, String] effects { Async, Network } {
   let server = await Http.listen(\"127.0.0.1:8080\")?
   await web.serve_async(server, handle, 0)
 }\n";
-    // name, source, entry points, HTTP, TLS, SQLite, stripped size limit in MiB
-    let rows = [
-        ("hello", HELLO, false, false, false, 1),
-        ("numeric", NUMERIC, false, false, false, 1),
-        ("http", HTTP, true, false, false, 3),
-        ("http and db", fixture!("techempower"), true, false, true, 6),
+    let one = |effects: &str, call: &str| {
+        format!(
+            "async fn main() effects {{ Async, Console, {effects} }} {{ println((await {call}).is_err()) }}\n"
+        )
+    };
+    let at = "\"127.0.0.1:1\"";
+    let http2 = one("Network", &format!("Http2.connect(\"localhost\", {at})"));
+    let http3 = one(
+        "Network",
+        &format!("Http3.request(\"localhost\", {at}, \"GET\", \"/\", [], [])"),
+    );
+    let events = one("Database", "EventStore.append(\"s\", 0, \"1\")");
+    let smtp = one(
+        "Network",
+        &format!("Smtp.send(\"mail.test\", {at}, \"a@b.c\", [\"d@e.f\"], \"x\")"),
+    );
+    let serial = one("Serial", "Serial.open(\"/dev/null\", 9600, 10)");
+    let rpc = one("Network", &format!("Rpc.call_int({at}, \"f\", [1])"));
+    let rtc = one(
+        "Network",
+        &format!("WebRtc.loopback({at}, \"127.0.0.1:2\", [\"x\"])"),
+    );
+    let ai = one("LLM, Network", "Ai.generate_int(\"x\")");
+    let embed = one("LLM, Network", "Ai.embed(\"x\")");
+    // name, source, entry points, libraries, stripped size limit in MiB
+    type Row<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str], u64);
+    let rows: [Row; 13] = [
+        ("hello", HELLO, &[], &[], 1),
+        ("numeric", NUMERIC, &[], &[], 1),
+        ("http", HTTP, &["http_"], &[HYPER], 3),
+        (
+            "http and db",
+            fixture!("techempower"),
+            &["http_", "sql_"],
+            &[HYPER, SQLITE],
+            6,
+        ),
+        ("http2", &http2, &["http2_"], &[HYPER, TLS, AWS], 7),
+        ("http3", &http3, &["http3_"], &[TLS, AWS, QUIC], 7),
+        ("event store", &events, &["event_"], &[SQLITE], 5),
+        ("smtp", &smtp, &["smtp_"], &[TLS, AWS], 6),
+        ("serial", &serial, &["serial_"], &[SERIAL], 3),
+        ("rpc", &rpc, &["rpc_"], &[HYPER], 4),
+        ("webrtc", &rtc, &["webrtc_"], &[AWS, RTC], 8),
+        ("ai", &ai, &["ai_"], &[HYPER, TLS, AWS], 7),
+        // The services on this computer need no TLS.
+        ("ai embed", &embed, &["ai_"], &[HYPER], 4),
     ];
-    for (name, source, http, tls, sqlite, limit) in rows {
+    for (name, source, entries, libraries, limit) in rows {
         let case = Case::new(source, &json!({}));
         case.build("app", None);
         let app = case.path("app");
         let Some(table) = symbols(&app) else {
             return;
         };
-        assert_eq!(table.contains("shiki_host_v2_"), http, "{name}");
-        assert_eq!(table.contains("shiki_host_v2_http_listen"), http, "{name}");
-        assert_eq!(table.contains("rust_"), http, "{name}");
-        // An unused aws-lc object may leave its CPU detection and its cleanup.
-        for code in [
-            "6rustls6client",
-            "6rustls6server",
-            "_EVP_",
-            "_AES_",
-            "webpki",
-        ] {
-            assert_eq!(table.contains(code), tls, "{name}: {code}");
+        let linked = !entries.is_empty();
+        assert_eq!(table.contains("shiki_host_v2_"), linked, "{name}");
+        assert_eq!(table.contains("rust_"), linked, "{name}");
+        for entry in ENTRIES {
+            // A mangled name may hold the name of a folded entry point.
+            let own = format!("shiki_host_v2_{entry}");
+            assert_eq!(
+                table
+                    .split_whitespace()
+                    .any(|name| name.trim_start_matches('_').starts_with(&own)),
+                entries.contains(&entry),
+                "{name}: {entry}"
+            );
         }
-        assert_eq!(table.contains("sqlite3_step"), sqlite, "{name}");
-        assert_eq!(
-            table.contains("shiki_host_v2_sql_transaction"),
-            sqlite,
-            "{name}"
-        );
-        for unused in ["udp_", "websocket_", "db_begin", "tcp_connect", "https_"] {
-            assert!(
-                !table.contains(&format!("shiki_host_v2_{unused}")),
-                "{name}: {unused}"
+        // An unused aws-lc object may leave its CPU detection and its cleanup.
+        for library in LIBRARIES {
+            assert_eq!(
+                table.contains(library),
+                libraries.contains(&library),
+                "{name}: {library}"
             );
         }
         if !Command::new("strip")
