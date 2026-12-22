@@ -1,0 +1,18 @@
+package shiki:wasi03-eval;
+
+world command {
+  import wasi:clocks/monotonic-clock@0.3.0;
+  export wasi:cli/run@0.3.0;
+}
+
+package wasi:clocks@0.3.0 {
+  interface monotonic-clock {
+    wait-for: async func(how-long: u64);
+  }
+}
+
+package wasi:cli@0.3.0 {
+  interface run {
+    run: async func() -> result;
+  }
+}
