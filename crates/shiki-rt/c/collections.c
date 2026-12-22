@@ -911,9 +911,13 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->u.len = total;
     return 0;
   }
-  case 116: case 117:
+  case 117:
+    if (!text_part(f, a, 0, a.u.len, out)) goto oom;
+    out->kind = TEXT;
+    return 0;
+  case 116:
     *out = retain(f, a);
-    out->kind = op == 116 ? OCTETS : TEXT;
+    out->kind = OCTETS;
     return 0;
   case 118:
     *out = retain(f, a);
@@ -1074,6 +1078,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
             h->layout = PAYLOAD_SEPARATE;
           }
           h->fields = p;
+          drop_index(h); // Sized for the old capacity.
           if (f->counts) f->counts->payload_bytes += cap - h->capacity;
           h->capacity = cap;
         }
@@ -1219,14 +1224,17 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     *out = retain(f, logical_field(a, (size_t)y));
     return 0;
   case 16: {
-    size_t len = length(a);
-    if (y < 0 || c.word < y || (uint64_t)c.word > len) {
+    size_t lo = (size_t)y, hi = (size_t)c.word, len = a.u.len;
+    int ok = a.kind == TEXT ? text_range(a, y, c.word, &lo, &hi, &len)
+                            : y >= 0 && c.word >= y && (uint64_t)c.word <= len;
+    if (!ok) {
       snprintf(msg, sizeof msg,
                "view %" PRId64 "..<%" PRId64 " out of bounds for length %zu", y,
                c.word, len);
       return report(ctx, s, 3, msg);
     }
-    size_t lo = offset(a, (size_t)y), hi = offset(a, (size_t)c.word);
+    // A borrowed view (ADR 0252). It must not allocate: @no_alloc allows it.
+    // `s[a..<b]` takes ownership with a separate copy.
     *out = retain(f, a);
     out->ptr = (const char *)a.ptr + lo * (a.kind == TEXT ? 1 : lane_width(a));
     out->u.len = hi - lo;
@@ -1531,9 +1539,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (op == 46) {
       if (y < 0 || c.word < y || (uint64_t)c.word > len)
         goto bounds;
-      *out = retain(f, a);
-      out->ptr = (const unsigned char *)a.ptr + y;
-      out->u.len = (size_t)(c.word - y);
+      if (!text_part(f, a, (size_t)y, (size_t)c.word, out)) goto oom;
       return 0;
     }
     if (a.kind == BYTE_ARRAY) {

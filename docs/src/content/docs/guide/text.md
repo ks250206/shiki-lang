@@ -108,6 +108,34 @@ None
 
 見た目が同じでも、`"é"` は 1 個、`"e\u{301}"` は 2 個のスカラー値です。文字列の内容は自動で正規化されません。`len()` は数えた個数を文字列に記録し、2 回目からは一定時間で返します。ASCII だけの文字列の `get(i)` も一定時間です。それ以外の文字列の `get(i)` は直前に読んだ位置（または先頭・末尾の近いほう）から数えるため、`for i in 0..<s.len() { s.get(i) }` のように順に読むループは文字列の長さに比例する時間で終わります。離れた位置を読むときは、その距離に比例する時間がかかります。`substring(i, j)` と `s[i..<j]` も同じ位置から数え始めるので、ASCII だけの文字列では取り出す長さに比例する時間で終わります（[ADR 0227](https://github.com/ks250206/shiki-lang/blob/main/specification/0227-shared-text-and-slices.md)）。文字列を別の変数に入れたり関数に渡したりしても、内容はコピーされません。
 
+Native Core では、UTF-8 で 256 バイトを超える非 ASCII の文字列を位置で読むと、最初の 1 回だけ全体を数えて索引を作ります。`s[i..<j]` と `get(i)` は、それ以降どの位置から読んでも文字列の長さにほとんど影響されません。大きな文字列の一部だけを残した場合、元の文字列は解放されます（[ADR 0354](https://github.com/ks250206/shiki-lang/blob/main/specification/0354-linear-string-positions-and-accumulation.md)）。
+
+### ループで文字列を組み立てる
+
+末尾への追加は、どの書き方でも全体の長さに比例する時間で終わります。`s += x`、`s = s + a + b`、`s = f"{s}{x}"` は同じ処理になります。追加の前に別の変数へ入れた値は変わりません。
+
+先頭への追加（`s = x + s`）は、毎回それまでの全体をコピーするため、長さの 2 乗に比例する時間がかかります。配列に集めて、最後に逆順にしてつなげてください。
+
+```shiki title="binary.shiki"
+fn binary(n: Int) -> String {
+  let mut digits: Array[String] = []
+  let mut rest = n
+  while rest > 0 {
+    digits = digits.push((rest % 2).to_string())
+    rest = rest / 2
+  }
+  digits.reverse().join("")
+}
+
+fn main() effects { Console } { println(binary(10)) }
+```
+
+```text title="実行結果"
+1010
+```
+
+`repeat`、`pad_start` など回数や幅を指定して長い文字列を作る操作には、結果の大きさに [1 MiB の上限](../basics-formatting/)があります。`+`、`f"..."`、`join` にこの上限はありません。
+
 ## 前後を除き、区切りで分ける
 
 ```shiki

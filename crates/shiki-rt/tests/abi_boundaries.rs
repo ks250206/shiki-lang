@@ -295,6 +295,21 @@ fn parallel_harness(name: &str, flags: &[&str], env: &[(&str, &str)]) {
     }
 }
 
+// Issue #660. The harness counts the bytes that position queries examine, so
+// its complexity checks do not depend on time.
+#[cfg(unix)]
+fn text_harness(name: &str, flags: &[&str], env: &[(&str, &str)]) {
+    let stdout = c_harness("tests/text.c", name, flags, env);
+    assert!(stdout.ends_with("text ok\n"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn text_positions_are_cached_shared_and_do_not_retain_large_texts() {
+    text_harness("text", &["-O2"], &[]);
+    text_harness("text-serial", &["-DTEXT_SERIAL"], &[]);
+}
+
 #[cfg(unix)]
 #[test]
 fn parallel_input_windows_and_teardown() {
@@ -319,6 +334,8 @@ fn parallel_input_windows_under_sanitizers() {
     let tsan_env = [("TSAN_OPTIONS", "halt_on_error=1")];
     parallel_harness("parallel-asan", &asan, &asan_env);
     parallel_harness("parallel-tsan", &tsan, &tsan_env);
+    text_harness("text-asan", &asan, &asan_env);
+    text_harness("text-tsan", &tsan, &tsan_env);
     c_harness("tests/counts.c", "counts-asan", &asan, &asan_env);
     c_harness("tests/counts.c", "counts-tsan", &tsan, &tsan_env);
 }
