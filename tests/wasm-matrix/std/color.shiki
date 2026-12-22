@@ -1,0 +1,12 @@
+import std.color
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let c = color.from_hex("#336699")?
+  println((c.r, c.g, c.b))
+  println(color.viridis(0.5)?.g > 0.5)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

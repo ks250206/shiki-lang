@@ -1,0 +1,9 @@
+generator fn squares() -> Iterator[Int] {
+  for i in [1, 2, 3] {
+    yield i * i
+  }
+}
+
+fn main() effects { Console } {
+  println(squares().collect())
+}

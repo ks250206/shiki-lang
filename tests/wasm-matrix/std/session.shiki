@@ -1,0 +1,14 @@
+import std.session
+import std.bytes
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let key = bytes.utf8("0123456789abcdef0123456789abcdef")?
+  let signed = session.sign(key, "user=1", 200)?
+  println(session.verify(key, signed, 100)?)
+  println(session.verify(key, signed, 200))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

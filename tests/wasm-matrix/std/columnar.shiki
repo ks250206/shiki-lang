@@ -1,0 +1,12 @@
+import std.columnar
+import std.data
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let df = data.frame([data.Ints(data.nullable("a", [Some(1), None, Some(3)]))])?
+  println(columnar.from_parquet(columnar.to_parquet(df)?)?.rows)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  show()
+  println(unrelated())
+}

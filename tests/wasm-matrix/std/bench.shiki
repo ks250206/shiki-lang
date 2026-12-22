@@ -1,0 +1,10 @@
+import std.bench
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(bench.black_box(41) + 1)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

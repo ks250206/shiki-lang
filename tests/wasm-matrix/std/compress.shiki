@@ -1,0 +1,10 @@
+import std.compress
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(compress.gunzip_text(compress.gzip_text("hello hello hello")?)?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

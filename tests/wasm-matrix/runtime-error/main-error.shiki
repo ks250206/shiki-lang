@@ -1,0 +1,4 @@
+fn main() -> Result[Unit, String] effects { Console } {
+  println("ran")
+  Err("bad")
+}

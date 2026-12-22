@@ -1,0 +1,9 @@
+import std.fs
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  println(await fs.read_text("greeting.txt")?)
+  println(await fs.is_file("greeting.txt")?)
+  println(await fs.exists("absent.txt")?)
+  println(await fs.list(".")?)
+  Ok(())
+}

@@ -1,0 +1,6 @@
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  let stream = await Tcp.connect("127.0.0.1:18090")?
+  await Tcp.close(stream)
+  println("closed")
+  Ok(())
+}

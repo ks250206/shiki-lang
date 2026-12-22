@@ -1,0 +1,14 @@
+import std.jwt
+import std.bytes
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let key = bytes.utf8("0123456789abcdef0123456789abcdef")?
+  let token = jwt.sign_hs256(key, jwt.empty_claims())?
+  println(token)
+  println(jwt.verify_hs256(key, token, jwt.with_require_exp(jwt.verify_options(100)?, false))?.sub)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

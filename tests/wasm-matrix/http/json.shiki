@@ -1,0 +1,9 @@
+import std.http
+
+struct Reading { name: String, value: Int }
+
+pub fn handle(req: http.Request) -> Result[http.Response, String] {
+  let decoded: Result[Reading, String] = Json.decode(req.json_body()?)
+  let r = decoded?
+  http.json(200, Json.encode(Reading { name: r.name, value: r.value + 1 })?)
+}

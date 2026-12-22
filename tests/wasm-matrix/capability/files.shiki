@@ -1,0 +1,11 @@
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  println("before")
+  println(await Fs.read_text("greeting.txt")?)
+  println(await Fs.write_text("new.txt", "created")?)
+  println(await Fs.read_text("new.txt")?)
+  println(await Fs.exists("absent.txt")?)
+  await Fs.rename("new.txt", "moved.txt")?
+  await Fs.remove("moved.txt")?
+  println(await Fs.list(".")?)
+  Ok(())
+}

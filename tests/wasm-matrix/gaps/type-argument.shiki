@@ -1,0 +1,6 @@
+fn id[T](x: T) -> T { x }
+
+fn main() effects { Console } {
+  let f = id[Int]
+  println(f(1))
+}

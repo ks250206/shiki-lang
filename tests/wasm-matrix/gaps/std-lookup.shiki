@@ -1,0 +1,5 @@
+import std.time
+
+fn main() effects { Console } {
+  println(time.millis(30) == time.millis(30))
+}
