@@ -542,10 +542,15 @@ struct Layer {
     b: Option<Data>,
     output: Vec<f64>,
     width: usize,
+    /// Every derivative kernel runs in F64 on the host, as the primal did.
+    host: bool,
 }
 
 impl Layer {
     fn run(&self, op: Kernel, a: &[f64], b: &[f64]) -> Result<Vec<f64>, &'static str> {
+        if self.host {
+            return tensor::host(op, a, b, self.width);
+        }
         let Numeric::Tensor(dt, _) = self.a.spec else {
             unreachable!()
         };
@@ -737,6 +742,7 @@ pub(super) fn layer(
     b: Option<&Data>,
     values: &[f64],
     width: usize,
+    host: bool,
 ) -> Option<Vec<usize>> {
     if a.nodes.is_none() && b.is_none_or(|b| b.nodes.is_none()) {
         return None;
@@ -757,6 +763,7 @@ pub(super) fn layer(
             b: b.cloned(),
             output: values.to_vec(),
             width,
+            host,
         };
         if let Some(d) = &mut tape.direction {
             match layer.tangent(d) {

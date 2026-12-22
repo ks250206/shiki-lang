@@ -285,6 +285,16 @@ fn operation(op: &str, a: f64, b: f64) -> f64 {
     }
 }
 
+fn binary_kernel(op: &str) -> Kernel {
+    match op {
+        "+" => Kernel::Add,
+        "-" => Kernel::Sub,
+        "*" => Kernel::Mul,
+        "/" => Kernel::Div,
+        _ => unreachable!("checked tensor operation"),
+    }
+}
+
 pub(crate) fn cpu(op: &str, a: &[f64], b: &[f64]) -> Vec<f64> {
     assert_eq!(a.len(), b.len());
     let mut out = vec![0.; a.len()];
@@ -383,8 +393,9 @@ impl Data {
         elements(self.spec.clone(), values.into_iter())
     }
 
-    /// An F64 scalar as the second operand of an operation on this tensor.
-    /// The lanes share its tape node and are not rounded to the dtype.
+    /// An F64 scalar as the other operand of an operation on this tensor, for
+    /// `host_binary`. The lanes share its tape node and are not rounded to
+    /// the dtype.
     pub(crate) fn broadcast(&self, scalar: &V) -> Option<Data> {
         if !matches!(self.spec, Numeric::Tensor(..)) || matches!(scalar, V::Data(_)) {
             return None;
@@ -395,6 +406,15 @@ impl Data {
             values: storage(vec![scalar.float()?; n]),
             nodes: (node != ad::CONSTANT).then(|| vec![node; n]),
         })
+    }
+
+    /// An operation with a `broadcast` operand. It and its derivatives stay
+    /// in F64 on the host even while a GPU is active (ADR 0145): the device
+    /// would round the scalar to the dtype first.
+    pub(crate) fn host_binary(&self, op: &str, b: &Data) -> V {
+        let v = cpu(op, &self.values, &b.values);
+        let nodes = ad::layer(binary_kernel(op), self, Some(b), &v, v.len(), true);
+        tracked(self.spec.clone(), v, nodes)
     }
 
     pub(crate) fn element(&self, i: usize) -> V {
@@ -432,7 +452,7 @@ impl Data {
             // Tracked operations save a finite primal on the host, but the
             // next dispatch can still bind the original device allocation.
             let nodes = if self.nodes.is_some() || rhs.is_some_and(|b| b.nodes.is_some()) {
-                ad::layer(op, self, rhs, &v, width)
+                ad::layer(op, self, rhs, &v, width, false)
             } else {
                 None
             };
@@ -461,7 +481,7 @@ impl Data {
             width,
         )
         .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
-        let nodes = ad::layer(op, self, rhs, &v, width);
+        let nodes = ad::layer(op, self, rhs, &v, width, false);
         if op.reduction() && !rows {
             return Ok(match nodes {
                 Some(ids) => V::Tracked(v[0], ids[0]),
@@ -582,14 +602,7 @@ impl Data {
                 ))
             }
             (Numeric::Tensor(..), Numeric::Tensor(..)) if self.spec == b.spec => {
-                let kernel = match op {
-                    "+" => Kernel::Add,
-                    "-" => Kernel::Sub,
-                    "*" => Kernel::Mul,
-                    "/" => Kernel::Div,
-                    _ => unreachable!("checked tensor operation"),
-                };
-                self.kernel(kernel, Some(b), false, span)
+                self.kernel(binary_kernel(op), Some(b), false, span)
             }
             _ => Err(error(span, "incompatible scientific values")),
         }

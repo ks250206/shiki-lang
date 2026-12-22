@@ -3,6 +3,7 @@ use super::{
     ABI_VERSION, Command, Diagnostic, Digest, Fallible, Path, Sha256, Span, err, fs, json,
     output_error, output_parent,
 };
+use shiki_compiler::compiler_host::sites::{Site, nearest, position};
 use std::io::Write;
 
 pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fallible<()> {
@@ -101,17 +102,6 @@ pub fn portable_host() -> String {
     out
 }
 
-/// A trap site or call frame of the `shiki.sites` section: the function, its
-/// file, start and end, and for a site the code and message. A site without
-/// a file has no position. A synthetic span would not say so: it can be the
-/// address of generated code that belongs to some other source text.
-type Site = (String, Option<usize>, usize, usize, String, String);
-
-fn position(site: &Site) -> Option<Span> {
-    let (_, file, start, end, ..) = *site;
-    file.map(|file| Span { file, start, end })
-}
-
 /// Count the files of the trap sites as the caller does.
 pub fn renumber_sites(bytes: &[u8], file: impl Fn(usize) -> Option<usize>) -> Fallible<Vec<u8>> {
     let mut module = wasm_encoder::Module::new();
@@ -208,6 +198,11 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
     }
     let sites: Vec<Site> =
         serde_json::from_slice(&fs::read(report).map_err(io)?).map_err(|e| err(e.to_string()))?;
+    Err(trap(&sites)?)
+}
+
+/// The failure that a trap report describes, innermost site first.
+fn trap(sites: &[Site]) -> Fallible<Diagnostic> {
     let invalid = || err("invalid WasmGC trap report");
     let first = sites.first().ok_or_else(invalid)?;
     let code = [
@@ -217,16 +212,10 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
     .into_iter()
     .find(|c| *c == first.4)
     .ok_or_else(invalid)?;
-    // A failure inside library code without a source belongs to the call that
-    // entered it, as in the interpreter. The last address is no source text's.
-    let span = sites.iter().find_map(position).unwrap_or(Span {
-        file: 0,
-        start: usize::MAX,
-        end: usize::MAX,
-    });
+    let span = nearest(sites, |_| true).unwrap_or(crate::NO_POSITION);
     let mut d = Diagnostic::new(code, span, &first.5);
     if code != "SHK-R011" {
-        for site in &sites {
+        for site in sites {
             if let Some(loc) = position(site)
                 && !loc.is_synthetic()
             {
@@ -234,5 +223,33 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
             }
         }
     }
-    Err(d)
+    Ok(d)
+}
+
+#[test]
+fn a_trap_without_any_position_has_no_offsets() {
+    let site = |name: &str, file: Option<usize>, code: &str| -> Site {
+        let at = file.map_or(0, |_| 3);
+        (name.into(), file, at, at + 4, code.into(), "no".into())
+    };
+    let source = "fn main() { f() }\n";
+    let json = |sites: &[Site]| crate::located_json("main.shiki", source, &trap(sites).unwrap());
+    // Every site is library code: the file, but no offset, line or column.
+    let library = [site("std.g", None, "SHK-R008"), site("std.f", None, "")];
+    let d = trap(&library).unwrap();
+    assert!(d.span.is_synthetic() && d.backtrace.is_none());
+    assert_eq!(
+        json(&library),
+        json!({
+            "schemaVersion": 1, "code": "SHK-R008", "severity": "error", "message": "no",
+            "span": {"file": "main.shiki", "startByte": 0, "endByte": 0},
+            "suggestedFixes": []
+        })
+    );
+    // With a caller that has a position, the failure belongs to it.
+    let called = [&library[..], &[site("main", Some(0), "")]].concat();
+    let value = json(&called);
+    assert_eq!(value["code"], "SHK-R008");
+    assert_eq!(value["span"]["startByte"], 3);
+    assert_eq!(value["column"], 4);
 }

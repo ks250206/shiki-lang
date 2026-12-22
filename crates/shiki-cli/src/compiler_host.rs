@@ -1294,31 +1294,117 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
     }
     let mut result = live(&mut command)?;
     if root.join("trap.json").exists() {
-        let sites: Vec<(String, usize, usize, usize, String, String)> =
-            serde_json::from_slice(&fs::read(root.join("trap.json"))?)?;
-        let (_, file, start, end, code, message) = sites
-            .first()
-            .ok_or_else(|| io::Error::other("invalid WasmGC trap report"))?;
+        let sites: Vec<sites::Site> = serde_json::from_slice(&fs::read(root.join("trap.json"))?)?;
         result[0] = "1".into();
         let files: Vec<(String, String)> = if options.is_empty() {
             vec![]
         } else {
             serde_json::from_str(options)?
         };
-        let (path, text) = files.get(*file).cloned().unwrap_or_default();
-        if json {
-            result[2].push_str(&diagnostic(code, message, &path, &text, *start, *end));
-            result[2].push('\n');
-        } else if !text.is_empty() {
-            let (line, column) = crate::lines::line_column(&text, *start);
-            result[2].push_str(&format!(
-                "{path}:{line}:{column}: error[{code}]: {message}\n"
-            ));
-        } else {
-            result[2].push_str(&format!("{code} {file}:{start}:{end} {message}\n"));
-        }
+        result[2].push_str(&trap_text(&sites, &files, json)?);
     }
     Ok(result)
+}
+
+#[path = "backend/wasmgc/sites.rs"]
+pub mod sites;
+
+/// A trap report as `backend::wasmgc` shows it: the code and message of the
+/// fault, at the nearest site with a position in `files`. Without one, only
+/// the entry file is known.
+fn trap_text(sites: &[sites::Site], files: &[(String, String)], json: bool) -> io::Result<String> {
+    let (.., code, message) = sites
+        .first()
+        .ok_or_else(|| io::Error::other("invalid WasmGC trap report"))?;
+    // A caller without sources gets the offsets as they are. Otherwise a
+    // synthetic span is generated code, which has no text to point at.
+    let at = sites::nearest(sites, |s| {
+        files.is_empty() || s.file < files.len() && !s.is_synthetic()
+    });
+    let mut out = match at {
+        Some(at) => {
+            let (path, text) = files.get(at.file).cloned().unwrap_or_default();
+            if json {
+                diagnostic(code, message, &path, &text, at.start, at.end)
+            } else if text.is_empty() {
+                format!("{code} {}:{}:{} {message}", at.file, at.start, at.end)
+            } else {
+                let (line, column) = crate::lines::line_column(&text, at.start);
+                format!("{path}:{line}:{column}: error[{code}]: {message}")
+            }
+        }
+        None => {
+            let path = files.first().map_or("", |(path, _)| path);
+            if json {
+                diagnostic(code, message, path, "", 0, 0)
+            } else if path.is_empty() {
+                format!("{code} {message}")
+            } else {
+                format!("{path}: error[{code}]: {message}")
+            }
+        }
+    };
+    out.push('\n');
+    Ok(out)
+}
+
+#[test]
+fn trap_reports_use_the_nearest_known_position() {
+    use shiki_syntax::Span;
+    let files = [
+        (
+            "main.shiki".to_owned(),
+            "fn main() {\n  f()\n}\n".to_owned(),
+        ),
+        ("lib.shiki".to_owned(), "pub fn f() {}\n".to_owned()),
+    ];
+    let parse = |text: &str| serde_json::from_str::<Vec<sites::Site>>(text).unwrap();
+    let show = |sites: &str, json| trap_text(&parse(sites), &files, json).unwrap();
+    let value =
+        |sites: &str| serde_json::from_str::<serde_json::Value>(&show(sites, true)).unwrap();
+
+    // The fault has a position of its own.
+    let own = r#"[["f",1,7,8,"SHK-R008","no"],["main",0,14,17,"",""]]"#;
+    assert_eq!(show(own, false), "lib.shiki:1:8: error[SHK-R008]: no\n");
+
+    // Library code without a file, in a file the caller does not know, or
+    // generated: the call in `main` is the nearest position.
+    let generated = Span::SYNTHETIC + 5;
+    for library in [
+        "null,0,0".to_owned(),
+        "9,7,8".to_owned(),
+        format!("0,{generated},{generated}"),
+    ] {
+        let called = format!(r#"[["std.g",{library},"SHK-R008","no"],["main",0,14,17,"",""]]"#);
+        assert_eq!(
+            show(&called, false),
+            "main.shiki:2:3: error[SHK-R008]: no\n"
+        );
+        let d = value(&called);
+        assert_eq!(d["span"]["file"], "main.shiki");
+        assert_eq!(d["span"]["startByte"], 14);
+        assert_eq!((&d["line"], &d["column"]), (&2.into(), &3.into()));
+
+        // No caller has one either.
+        let alone = format!(r#"[["std.g",{library},"SHK-R008","no"]]"#);
+        assert_eq!(show(&alone, false), "main.shiki: error[SHK-R008]: no\n");
+        let d = value(&alone);
+        assert_eq!(d["code"], "SHK-R008");
+        assert_eq!(
+            d["span"],
+            serde_json::json!({"file": "main.shiki", "startByte": 0, "endByte": 0})
+        );
+        assert!(d.get("line").is_none());
+    }
+
+    // Without sources the offsets stay as they are, if there are any.
+    let raw = |sites: &str| trap_text(&parse(sites), &[], false).unwrap();
+    assert_eq!(raw(own), "SHK-R008 1:7:8 no\n");
+    assert_eq!(
+        raw(r#"[["std.g",null,0,0,"SHK-R008","no"]]"#),
+        "SHK-R008 no\n"
+    );
+    assert!(trap_text(&[], &files, false).is_err());
 }
 fn digit(b: u8) -> io::Result<u32> {
     (b as char)

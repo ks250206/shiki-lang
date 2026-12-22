@@ -1359,10 +1359,24 @@ fn package_error(e: package::Error, json: bool) -> ExitCode {
 mod lines;
 use lines::*;
 
+/// The span of a failure in library code that no source text called: text
+/// output has no line, and JSON no offsets. The last address belongs to no
+/// generated code that a record could claim (ADR 0108).
+const NO_POSITION: Span = Span {
+    file: 0,
+    start: usize::MAX,
+    end: usize::MAX,
+};
+
 fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
+    let span = if d.span == NO_POSITION {
+        Span::default()
+    } else {
+        d.span
+    };
     json!({
         "schemaVersion":DIAGNOSTIC_SCHEMA,"code":d.code,"severity":"error","message":d.message,
-        "span":{"file":path,"startByte":d.span.start,"endByte":d.span.end},
+        "span":{"file":path,"startByte":span.start,"endByte":span.end},
         "suggestedFixes":[]
     })
 }
