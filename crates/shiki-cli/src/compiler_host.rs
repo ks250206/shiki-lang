@@ -4,6 +4,8 @@ use std::{fs, io, path::Path};
 #[path = "../../shiki-interpreter/src/frame.rs"]
 mod frame;
 pub mod native;
+pub mod route;
+use route::By;
 
 /// A nonempty working directory selects a staged compiler invocation.
 /// Running the resulting user program retains the caller's environment.
@@ -84,6 +86,9 @@ pub fn write_preparation(marker: &Path) -> io::Result<()> {
 
 pub fn read_preparation(marker: &Path) -> io::Result<()> {
     native::read_handoff(marker)?;
+    if marker.is_file() {
+        route::load(marker);
+    }
     let diagnostics = marker.with_extension("diagnostics");
     if diagnostics.is_file() {
         HOST_DIAGNOSTICS.set(fs::read_to_string(diagnostics)?);
@@ -105,6 +110,74 @@ pub fn set_stage2_args(args: Vec<String>) {
 pub fn finish_stage2() -> bool {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
     HOST_REQUIRED.replace(false)
+}
+
+fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .take_while(|s| *s != "--")
+        .enumerate()
+        .find_map(|(i, s)| match s.strip_prefix(name)? {
+            "" => args.get(i + 1).map(String::as_str),
+            value => value.strip_prefix('='),
+        })
+}
+
+/// Record the route of the build or run that Stage 2 finished by itself.
+/// Its other commands have no route.
+fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+    if !route::enabled() {
+        return;
+    }
+    let embedded = STAGE2_ARGS.with_borrow(Clone::clone);
+    let binary = if embedded.is_some() {
+        "embedded"
+    } else {
+        "external"
+    };
+    let args = embedded.unwrap_or_else(|| std::env::args().skip(1).collect());
+    let Some(command @ ("run" | "build" | "science")) = args.first().map(String::as_str) else {
+        return;
+    };
+    let default = std::env::var("SHIKI_PIPELINE").unwrap_or_default();
+    let requested = option(&args, "--pipeline")
+        .or(Some(default.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    let target = target
+        .or_else(|| option(&args, "--target"))
+        .unwrap_or("wasm");
+    route::finish(Some(binary), command, target, requested, route, reason);
+    // The standalone driver ends in C, without returning to the CLI.
+    route::flush();
+}
+
+fn stage2_unsupported(target: Option<&str>) {
+    stage2_route(target, "unsupported", Some("core_unsupported"));
+}
+
+fn reject(by: By, phase: &str, message: &str) {
+    let event = match by {
+        By::Stage2 => "stage2_rejected",
+        By::Host => "host_rejected",
+    };
+    route::note(
+        event,
+        by,
+        serde_json::json!({"phase": phase, "code": "SHK-B001", "feature": message}),
+    );
+}
+
+// A diagnostic of the Shiki driver, with the fields of a native rejection.
+fn stage2_rejected(phase: &str, detail: &str) -> bool {
+    let d: serde_json::Value = serde_json::from_str(detail).unwrap_or_default();
+    let mut fields = serde_json::json!({
+        "phase": phase, "code": d["code"], "feature": d["message"],
+    });
+    for key in ["span", "line", "column"] {
+        fields[key] = d[key].clone();
+    }
+    route::note("stage2_rejected", By::Stage2, fields);
+    d["code"] == "SHK-B001"
 }
 
 /// The standard module with its host built-ins replaced by provider code.
@@ -360,9 +433,16 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             vec!["ok".into()]
         }
         "Fs.read_text" if arg(0)? == "\0host-backend" => {
-            let marker = std::env::var_os("SHIKI_STAGE2_HANDOFF")
-                .ok_or_else(|| io::Error::other("no parent host"))?;
-            fs::File::create_new(marker)?;
+            let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF") else {
+                // Nothing can take the program over from a standalone
+                // compiler. A checker error is reported without a route.
+                if matches!(route::rejection().as_deref(), Some("SHK-B001" | "SHK-I002")) {
+                    stage2_unsupported(None);
+                }
+                return Err(io::Error::other("no parent host"));
+            };
+            fs::File::create_new(&marker)?;
+            let _ = route::save(Path::new(&marker));
             vec!["ok".into()]
         }
         "Cli.read_frame" => {
@@ -447,16 +527,27 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
         "Process.spawn" if arg(0)? == "\0component-layout" => {
             let mut result = status(true);
-            result[1] = component::layout(arg(2)?)?;
+            result[1] = component::layout(arg(2)?).inspect_err(|e| {
+                reject(By::Stage2, "link", &e.to_string());
+                stage2_unsupported(None);
+            })?;
             result
         }
         "Process.spawn" if arg(0)? == "\0component" => {
             let mut result = status(true);
             result[1] =
-                component::publish_library(arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)? == "true")?;
+                component::publish_library(arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)? == "true")
+                    .inspect_err(|e| {
+                    reject(By::Stage2, "link", &e.to_string());
+                    stage2_unsupported(Some(args[2]));
+                })?;
+            route::output(By::Stage2, "direct", fs::metadata(arg(3)?)?.len());
+            stage2_route(Some(arg(2)?), "core", None);
             result
         }
-        "Process.spawn" if arg(0)? == "\0artifact" => artifact(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0artifact" => artifact_by(&args[2..], By::Stage2, &|| {
+            stage2_route(args.get(2).copied(), "core", None)
+        })?,
         "Process.spawn" if arg(0)? == "\0cache" => {
             vec![
                 "0".into(),
@@ -505,7 +596,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             eprint!("{}", arg(0)?);
             vec![]
         }
-        "Cli.exit" => std::process::exit(arg(0)?.parse().unwrap_or(1)),
+        "Cli.exit" => {
+            route::flush();
+            std::process::exit(arg(0)?.parse().unwrap_or(1))
+        }
         "Env.list" => vec![],
         "Fs.read_text" if arg(0)? == "\0bench-driver" => {
             let driver = std::env::var_os("SHIKI_BENCH_DRIVER")
@@ -555,6 +649,21 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
+        "Fs.write_text" if arg(0)? == "\0legacy-unsupported" => {
+            let reason = Some("legacy_pipeline_unsupported");
+            stage2_route(Some(arg(1)?), "unsupported", reason);
+            vec![]
+        }
+        "Fs.write_text" if arg(0)?.starts_with("\0rejected:") => {
+            stage2_rejected(&arg(0)?[10..], arg(1)?);
+            vec![]
+        }
+        "Fs.write_text" if arg(0)?.starts_with("\0unsupported:") => {
+            if stage2_rejected(&arg(0)?[13..], arg(1)?) {
+                stage2_unsupported(None);
+            }
+            vec![]
+        }
         "Fs.write_text" => {
             fs::write(arg(0)?, arg(1)?)?;
             vec![]
@@ -597,6 +706,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0exec" => {
             let mut command = host_command(arg(2)?, "")?;
+            stage2_route(Some("native"), "core", None);
             live(command.args(&args[3..]))?
         }
         "Process.spawn" if arg(0)? == "\0test" => {
@@ -1083,21 +1193,29 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
     let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
         .map_err(|_| io::Error::other("invalid optimized Core"))?;
+    let target = if jit { "jit" } else { "interpreter" };
+    let refused = |message: String| {
+        reject(By::Stage2, "generate", &message);
+        stage2_unsupported(Some(target));
+        io::Error::other(message)
+    };
     let outcome = if jit {
         let code = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
-            .map_err(|e| io::Error::other(format!("JIT: {e:?}")))?;
+            .map_err(|e| refused(format!("JIT: {e:?}")))?;
         let main = code
             .function("main")
             .or_else(|| code.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
+        stage2_route(Some(target), "core", None);
         code.call(main, None).map(|_| ())
     } else {
         let vm = crate::ir::compile_with_config(&verified, &config)
-            .map_err(|e| io::Error::other(format!("interpreter: {e:?}")))?;
+            .map_err(|e| refused(format!("interpreter: {e:?}")))?;
         let main = vm
             .function("main")
             .or_else(|| vm.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
+        stage2_route(Some(target), "core", None);
         vm.run_entry(
             main,
             verified.program().functions[main.0].signature.item.span,
@@ -1153,7 +1271,22 @@ pub fn configure_wasi_network(
     Ok(())
 }
 
-pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
+/// The host's entry to the direct backends' last step. The caller decides
+/// the route. `record` runs once the module is final, before a guest starts:
+/// the guest can run for any time, or be interrupted.
+pub fn artifact(flags: &[&str], record: &dyn Fn()) -> io::Result<Vec<String>> {
+    artifact_by(flags, By::Host, record)
+}
+
+fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<String>> {
+    // Only Stage 2 can hand its program over to the host.
+    let handoff = || by == By::Stage2 && invoke("Fs.read_text", &["\0host-backend"]).is_ok();
+    let published = |bytes: usize| {
+        if !flags[1].is_empty() {
+            route::output(by, "direct", bytes as u64);
+        }
+        record();
+    };
     use std::process::Command;
     let [target, out, data, map, policy, json, options, argv @ ..] = flags else {
         return Err(io::Error::other("invalid artifact request"));
@@ -1184,6 +1317,7 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             check_output(&map_path)?;
             publish(&output, runtime.as_bytes())?;
             publish(&map_path, map.as_bytes())?;
+            published(runtime.len());
             command.arg(&output);
             if !policy.is_empty() {
                 command.args(["--policy", policy]);
@@ -1198,7 +1332,12 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             if *target == "wasm" && services.required() {
                 // Preview 1 shares the direct emitter. Let its existing host
                 // checker report the unsupported operation at the call site.
-                if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
+                reject(
+                    by,
+                    "link",
+                    "WASI network operations require --target wasip2",
+                );
+                if handoff() {
                     return Ok(status(true));
                 }
                 return Err(io::Error::new(
@@ -1209,17 +1348,30 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             let bytes = if matches!(*target, "wasm" | "wasip2") {
                 // A rejected direct module must never reach Wasmtime or be
                 // published. Request host lowering before any guest executes.
-                if !crate::provider_link::imports_providers(&bytes)?
-                    && let Err(e) = wasmparser::Validator::new().validate_all(&bytes)
-                {
-                    if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
+                let providers = crate::provider_link::imports_providers(&bytes)?;
+                if !providers && let Err(e) = wasmparser::Validator::new().validate_all(&bytes) {
+                    route::note(
+                        "validator_rejected",
+                        by,
+                        serde_json::json!({"code": "SHK-B001", "feature": e.to_string()}),
+                    );
+                    if handoff() {
                         return Ok(status(true));
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
                 let linked = crate::provider_link::link(bytes, crate::provider_link::reactor)?;
+                if providers {
+                    route::note("provider_linked", by, serde_json::json!({}));
+                }
                 if *target == "wasip2" {
-                    wasip2::encode(&linked, run, &services, &network)?
+                    let component = wasip2::encode(&linked, run, &services, &network)?;
+                    route::note(
+                        "adapter_attached",
+                        by,
+                        serde_json::json!({"adapter": "wasi_snapshot_preview1", "world": services.world()}),
+                    );
+                    component
                 } else {
                     linked
                 }
@@ -1279,6 +1431,7 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             }
             publish(&output, &bytes)
                 .map_err(|e| io::Error::other(format!("cannot write {}: {e}", output.display())))?;
+            published(bytes.len());
             if !run && json && *target == "wasip2" {
                 use sha2::{Digest, Sha256};
                 let record = build_record(target, WASIP2, format!("{:x}", Sha256::digest(&bytes)));

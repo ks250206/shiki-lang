@@ -224,9 +224,12 @@ CORE_CONFORMANCE_CASES = [
 # any side effect (no "式probe" on stdout) and record "unsupported". When a target's Core path covers
 # this program, replace it with one using a feature still outside that path.
 CORE_UNSUPPORTED_PROBE = (
-    '\ufefffn main() effects { Console } {\r\n'
-    '  let twice = fn(x: Int) { x * 2 }\r\n'
-    '  println(format("式probe {}", twice(21)))\r\n'
+    '\ufeffgenerator fn count() -> Iterator[Int] {\r\n'
+    '  yield 1\r\n'
+    '}\r\n'
+    'fn main() effects { Console } {\r\n'
+    '  println("式probe")\r\n'
+    '  for x in count() { println(x) }\r\n'
     '}\r\n'
 )
 

@@ -1,7 +1,7 @@
 //! Trusted Stage 2 host services (ADR 0334). All cache operations are
 //! optional. Neither a failed write nor an incomplete entry affects a build.
 use sha2::{Digest, Sha256};
-use std::{env, fs, io::Write, path::PathBuf, sync::OnceLock};
+use std::{env, ffi::OsString, fs, io::Write, path::PathBuf, sync::OnceLock};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -84,6 +84,11 @@ fn field(h: &mut Sha256, bytes: &[u8]) {
     h.update(bytes);
 }
 
+/// A variable's value if it differs from leaving it unset.
+fn setting(name: &str, value: Option<OsString>) -> Option<OsString> {
+    value.filter(|v| name != "SHIKI_PIPELINE" || !v.is_empty() && v != "auto")
+}
+
 fn identity() -> Option<&'static Sha256> {
     static ID: OnceLock<Option<Sha256>> = OnceLock::new();
     ID.get_or_init(|| {
@@ -108,7 +113,7 @@ fn identity() -> Option<&'static Sha256> {
             "SHIKI_NATIVE_OPT_DISABLE",
             "SHIKI_CRANELIFT_OPT_LEVEL",
         ] {
-            if let Some(value) = env::var_os(variable) {
+            if let Some(value) = setting(variable, env::var_os(variable)) {
                 field(&mut h, variable.as_bytes());
                 field(&mut h, value.as_encoded_bytes());
             }
@@ -222,4 +227,22 @@ pub(super) fn request(args: &[&str]) -> String {
         _ => None,
     }
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_pipeline_has_one_cache_key() {
+        let pipeline = |v: &str| setting("SHIKI_PIPELINE", Some(v.into()));
+        assert_eq!(setting("SHIKI_PIPELINE", None), None);
+        assert_eq!(pipeline(""), None);
+        assert_eq!(pipeline("auto"), None);
+        assert_eq!(pipeline("core"), Some("core".into()));
+        // Other variables may give "auto" or an empty value a meaning.
+        let other = |v: &str| setting("SHIKI_CRANELIFT_OPT_LEVEL", Some(v.into()));
+        assert_eq!(other("auto"), Some("auto".into()));
+        assert_eq!(other(""), Some("".into()));
+    }
 }
