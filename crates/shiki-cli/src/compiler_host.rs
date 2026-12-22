@@ -625,6 +625,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
+        "Fs.write_text" if arg(0)? == "\0legacy-unsupported" => {
+            let reason = Some("legacy_pipeline_unsupported");
+            stage2_route(Some(arg(1)?), "unsupported", reason);
+            vec![]
+        }
         "Fs.write_text" if arg(0)?.starts_with("\0rejected:") => {
             stage2_rejected(&arg(0)?[10..], arg(1)?);
             vec![]

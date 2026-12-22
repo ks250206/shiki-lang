@@ -845,6 +845,51 @@ fn unknown_pipelines_fail_first() {
     }
 }
 
+/// The standalone driver has no host to refuse `legacy` or an unknown name.
+#[test]
+fn the_standalone_driver_refuses_legacy_itself() {
+    let source = include_str!("../../../examples/interop/reading.shiki");
+    let Some(lab) = Lab::new(source) else { return };
+    let Some(stage) = lab.stage.clone() else {
+        return;
+    };
+    let build = |target, out| vec!["build", "main.shiki", "--target", target, "-o", out];
+    let mut gc = build("wasm-gc", "out.wasm");
+    gc.push("--webgpu");
+    for (args, target) in [
+        (vec!["science", "--target", "gpu"], "gpu"),
+        (build("component", "out.wasm"), "component"),
+        (build("wit", "out.wit"), "wit"),
+        (build("browser", "out.mjs"), "browser"),
+        (build("wasip2", "out.wasm"), "wasip2"),
+        (build("gpu", "out"), "gpu"),
+        (gc, "wasm-gc"),
+        (vec!["run", "main.shiki", "--target", "wasip2"], "wasip2"),
+    ] {
+        let flag = [&args[..], &["--pipeline", "legacy"]].concat();
+        let by_flag = lab.observe(&stage, &flag, &[]);
+        let by_env = lab.observe(&stage, &args, &[("SHIKI_PIPELINE", "legacy")]);
+        assert!(by_flag == by_env, "{by_flag:?} {by_env:?}");
+        let (build, row) = by_flag;
+        let row = row.unwrap_or_else(|| panic!("no route record: {args:?} {}", build.stderr));
+        assert_eq!((build.status, build.artifact), (Some(1), None), "{args:?}");
+        assert_eq!(build.companions, []);
+        assert!(build.stderr.contains("SHK-B001"), "{}", build.stderr);
+        assert_eq!(row["command"], args[0]);
+        assert_eq!(row["target"], target);
+        assert_eq!(row["requestedPipeline"], "legacy");
+        assert_eq!(row["actualRoute"], "unsupported");
+        assert_eq!(row["reason"], "legacy_pipeline_unsupported");
+        assert_eq!(row["frontend"], "stage2");
+        assert_eq!(row["stage2"], "external");
+        assert_eq!(row["events"], json!([]));
+
+        let (build, row) = lab.observe(&stage, &args, &[("SHIKI_PIPELINE", "fast")]);
+        assert_eq!(build.status, Some(2), "{args:?} {}", build.stderr);
+        assert_eq!((build.artifact, row), (None, None), "{args:?}");
+    }
+}
+
 #[cfg(unix)]
 fn script(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;

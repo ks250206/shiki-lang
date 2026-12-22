@@ -72,7 +72,7 @@ Epic #455 moves the Interpreter VM, Native, WASM and JavaScript backends onto a 
 
    Stage 2 sends its reason through the virtual file service before it asks for the handoff, and the host keeps it. A separate Stage 2 process writes its events beside the handoff marker. If that file is missing or damaged, the build goes on and the record has an `unknown` rejection. A standalone one without a parent records `unsupported` itself. The compiler and runtime ABI versions do not change.
 
-   `gpu` builds, `wit`, `component`, `browser`, `wasip2` and WebGPU have no legacy generator. `legacy` is refused there with the reason `legacy_pipeline_unsupported`, before any output. An unknown pipeline is a usage error (exit 2) before the program is read, also for `test --target jit` and in the standalone driver.
+   `gpu` builds, `wit`, `component`, `browser`, `wasip2` and WebGPU have no legacy generator. `legacy` is refused there with the reason `legacy_pipeline_unsupported`, before any output. An unknown pipeline is a usage error (exit 2) before the program is read, also for `test --target jit` and in the standalone driver. That driver records the same `legacy` refusals. It has neither an evaluator nor a runner, so `legacy` for its other targets, except a native build, is a usage error.
 
    Native records are unchanged. They already carry the first rejection (ADR 0333), and neither `stage2` nor `events` is added to them.
 

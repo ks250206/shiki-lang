@@ -275,6 +275,26 @@ async fn note(event: String, d: resolve.Problem, pkg: Package) -> Unit effects {
   let _ = await Fs.write_text("\0" + event, detail)
 }
 
+// The flag wins over the environment, and both default to auto.
+async fn resolved(pipeline: String) -> Result[String, String] effects { Async, FileSystem } {
+  let mut chosen = pipeline
+  if chosen == "" { chosen = await Fs.read_text("\0pipeline")? }
+  if chosen == "" { chosen = "auto" }
+  if !["auto", "core", "legacy"].contains(chosen) {
+    return Err("error: invalid SHIKI_PIPELINE")
+  }
+  Ok(chosen)
+}
+
+// Only Core generates this target. Record the refusal as the host does.
+async fn legacy_refused(action: String, target: String, webgpu: Bool) -> String effects { Async, FileSystem } {
+  let _ = await Fs.write_text("\0legacy-unsupported", target)
+  if webgpu {
+    return "SHK-B001 --webgpu requires the core pipeline"
+  }
+  "SHK-B001 --pipeline legacy is not supported for " + action + " --target " + target
+}
+
 // A library has no host fallback, so a refusal is its final route.
 async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) -> String effects { Async, FileSystem } {
   await note("unsupported:generate", d, pkg)
@@ -480,12 +500,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if has_policy && policy == "" {
     return Err("error: missing policy")
   }
-  if pipeline == "legacy" && (action != "build" || webgpu) {
+  if pipeline == "legacy" && !["build", "run", "science"].contains(action) {
     return Err("error: invalid pipeline")
   }
   if action == "science" {
     if has_policy || locked {
       return Err("error: invalid science options")
+    }
+    pipeline = await resolved(pipeline)?
+    if pipeline == "legacy" {
+      return Err(await legacy_refused(action, "gpu", false))
     }
     return await service("\0gpu-science", [pipeline].concat(args.iter().skip(1).collect()))
   }
@@ -701,10 +725,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let native = action == "build" && backend == "native" && !bootstrap && (emit == "exe" || emit == "obj")
   // Only Core inspection and the bootstrap have no pipeline to choose.
   if native || !bootstrap && (action == "run" || action == "build" && backend != "native") {
-    if pipeline == "" { pipeline = await Fs.read_text("\0pipeline")? }
-    if pipeline == "" { pipeline = "auto" }
-    if !["auto", "core", "legacy"].contains(pipeline) {
-      return Err("error: invalid SHIKI_PIPELINE")
+    pipeline = await resolved(pipeline)?
+    let core_only = webgpu || backend == "wasip2" || action == "build" && ["component", "wit", "browser", "gpu"].contains(backend)
+    if pipeline == "legacy" && core_only {
+      return Err(await legacy_refused(action, backend, webgpu))
     }
   }
   if native {
