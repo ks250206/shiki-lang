@@ -120,6 +120,14 @@ An example `policy.json` grants read access to an existing directory relative to
 
 Use `create_root` for new files and directories, `modify_root` for rename and removal, and `"random": true` for `Random.bytes`. Build checks a supplied policy. File roots, environment values and clock and random permissions stay outside the artifact. Pass the policy again to run or bench. A standalone runtime must supply its own preopens and grant variables. Standard streams and arguments are available without a policy. Published commands report success or failure. `shiki run` preserves numeric exit codes through Wasmtime's `cli-exit-with-code` extension. See [ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md).
 
+## Files, streams and terminals on WASI
+
+`--target wasm` and `--target wasip2` share one runtime, so results and error messages match the interpreter. Programs can use `Fs` for reading, writing, listing, temporary entries and CSV, `Io` streams, `Env`, `Clock`, `Task.sleep`, `Uuid.v4`, `Cli` and `Sys.platform`. If `main` ends with `Err`, a trap or `Cli.exit`, the runtime still runs `defer`, flushes the writers and removes temporary entries.
+
+The policy also accepts `temp` in `files`, `file_limit`, `timeout_ms` and `"system": ["platform"]`. Paths that are absolute or contain `..`, a backslash or `:` are rejected, and so are links that leave the granted directory.
+
+WASI cannot start processes, deliver signals or report the host name, PID, working directory or home directory. These calls are `SHK-B001` at their position. So are `Task.join` and `Task.timeout` around host operations, and `fs.glob`, which needs lowercase conversion. [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) lists each operation with the reason.
+
 ## Serve a WASI 0.2 HTTP component
 
 The component uses `wasi:http@0.2.0` for HTTP and `wasi:sockets@0.2.0` for TCP, UDP and DNS.
@@ -192,13 +200,13 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ⚠️ (`std.crypto`) | ⚠️ (`std.crypto`) | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
-| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`--policy`) | ⚠️ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
-| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`Env.get`) | ⚠️ (`Env.get`) | ❌ | ❌ | ❌ | ❌ |
+| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.

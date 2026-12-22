@@ -1,0 +1,68 @@
+struct Guard { name: String }
+async fn files() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await Fs.create_dir("w")?
+  println(await Fs.create_dir("w"))
+  await Fs.write_text("w/a.txt", "hello\nworld\r\nlast")?
+  println(await Fs.write_text("w/a.txt", "x"))
+  println(await Fs.read_text("w/a.txt")?)
+  println(await Fs.read_text("w"))
+  println(await Fs.read_text("nope"))
+  println(await Fs.read_text("/etc"))
+  println(await Fs.read_text("w/a.txt/x"))
+  await Fs.append_text("w/a.txt", "!!")?
+  await Fs.replace_text("w/b.txt", "fresh")?
+  await Fs.replace_text("w/a.txt", "one\ntwo\n")?
+  println(await Fs.list("w")?)
+  println(await Fs.list("missing"))
+  println(await Fs.list("w/a.txt"))
+  let m = await Fs.metadata("w/b.txt")?
+  println(format("{} {} {}", m.kind, m.size, m.modified_ms > 1600000000000))
+  println(await Fs.exists("w/b.txt")?)
+  println(await Fs.exists("w/zz")?)
+  println(await Fs.remove("w"))
+  let lines = await Fs.lines("w/a.txt")?
+  println(await Fs.next(lines)?)
+  println(await Fs.next(lines)?)
+  println(await Fs.next(lines)?)
+  println(await Fs.next(lines)?)
+  await Fs.close(lines)?
+  println(await Fs.next(lines))
+  let w = await Fs.create_writer("w/s.bin")?
+  for i in 0..<5 { await Io.write(w, format("line {}\n", i))? }
+  await Io.write(w, [255, 0, 10])?
+  println(await Io.write(w, [256]))
+  await Io.close(w)?
+  await Io.close(w)?
+  println(await Io.write(w, "late"))
+  let r = await Fs.open_reader("w/s.bin")?
+  println(await Io.read_line(r)?)
+  println(await Io.read(r, 3)?)
+  println(await Io.read(r, 0))
+  println(await Io.read_until(r, 10, 100)?)
+  println(await Io.read_until(r, 10, 2))
+  println(await Io.read(r, 3))
+  await Fs.write_bytes("w/c.csv", [97, 44, 34, 98, 34, 34, 34, 10, 44, 34, 34, 44, 122, 13, 10])?
+  println(await Fs.read_bytes("w/c.csv")?)
+  let c = await Fs.csv("w/c.csv", ',', '"')?
+  println(await Fs.next_record(c)?)
+  println(await Fs.next_record(c)?)
+  println(await Fs.next_record(c)?)
+  await Fs.close_records(c)?
+  let b = await Io.buffer()?
+  await Io.write(b, "ab\ncd")?
+  println(await Io.read_line(b)?)
+  println(await Io.contents(b)?)
+  await Fs.rename("w/b.txt", "w/z.txt")?
+  println(await Fs.rename("w/b.txt", "w/y.txt"))
+  for f in await Fs.list("w")? { await Fs.remove("w/" + f)? }
+  await Fs.remove("w")?
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await files()?
+  let out = await Io.stdout()?
+  await Io.write(out, "raw\n")?
+  await Io.close(out)?
+  println(await Io.write(out, "x"))
+  Ok(())
+}

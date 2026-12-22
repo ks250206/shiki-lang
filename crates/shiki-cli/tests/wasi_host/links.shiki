@@ -1,0 +1,30 @@
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  for p in ["out", "out/secret", "out/new", "file", "in/kept"] {
+    println(format("== {}", p))
+    println(await Fs.read_text(p))
+    println(await Fs.list(p))
+    match await Fs.open_reader(p) {
+      Ok(r) => println(await Io.read(r, 99)),
+      Err(e) => println(e),
+    }
+    match await Fs.lines(p) {
+      Ok(l) => println(await Fs.next(l)),
+      Err(e) => println(e),
+    }
+    println(await Fs.write_text(p, "x"))
+    println(await Fs.append_text(p, "x"))
+    println(await Fs.create_dir(p))
+    match await Fs.append_writer(p) {
+      Ok(w) => println(await Io.write(w, "x")),
+      Err(e) => println(e),
+    }
+    println(await Fs.replace_text(p, "x"))
+  }
+  println(await Fs.remove("out/secret"))
+  println(await Fs.rename("out/secret", "stolen"))
+  println(await Fs.write_text("mine", "x"))
+  println(await Fs.rename("mine", "out/mine"))
+  println(await Fs.create_temp_dir("x"))
+  println(await Fs.create_temp_file("x", ""))
+  Ok(())
+}

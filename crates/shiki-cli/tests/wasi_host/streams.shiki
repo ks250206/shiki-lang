@@ -1,0 +1,43 @@
+async fn copy(from: FileReader, to: FileWriter) -> Result[Int, String] effects { Async, FileSystem } {
+  let mut n = 0
+  loop {
+    match await Io.read(from, 7)? {
+      Some(xs) => {
+        n += xs.len()
+        await Io.write(to, xs)?
+      }
+      None => { return Ok(n) }
+    }
+  }
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await Fs.write_text("words", "b a c a b a\nx y x\n")?
+  let r = await Fs.open_reader("words")?
+  let w = await Fs.create_writer("copy")?
+  println(await copy(r, w)?)
+  await Io.close(w)?
+  println(await Fs.read_text("copy")?)
+  let xs = (await Fs.list(".")?)
+  println(xs)
+  let b = await Io.buffer()?
+  println(await both(await Fs.open_reader("copy")?, b)?)
+  println(await both(b, await Io.stdout()?)?)
+  println(await both(await Io.stdin()?, await Fs.append_writer("copy")?)?)
+  println(await Fs.read_text("copy")?)
+  Ok(())
+}
+async fn both[R: Reader, W: Writer](r: R, w: W) -> Result[Int, String] effects { Async } {
+  let mut n = 0
+  loop {
+    match await Io.read_line(r)? {
+      Some(s) => {
+        n += s.byte_len()
+        await Io.write(w, s + ";")?
+      }
+      None => {
+        await Io.flush(w)?
+        return Ok(n)
+      }
+    }
+  }
+}

@@ -3051,8 +3051,12 @@ fn execute(
         // native or WASI program takes (ADR 0183, ADR 0188).
         #[cfg(not(target_family = "wasm"))]
         if let Some(p) = policy_file
-            && let Err(e) = if target == Some("wasip2") {
-                shiki_compiler::compiler_host::wasi_policy::arguments(p).map(drop)
+            && let Err(e) = if target == Some("wasip2")
+                || target == Some("wasm") && !pipeline::use_runner()
+            {
+                // The direct emitter gives both WASI targets one runtime.
+                shiki_compiler::compiler_host::wasi_policy::snapshot(p, target == Some("wasip2"))
+                    .map(drop)
             } else {
                 backend::native_policy(p, target.unwrap_or("native"))
             }
@@ -3088,28 +3092,50 @@ fn execute(
             .map(ExitCode::from);
         }
         #[cfg(not(target_family = "wasm"))]
-        let result = backend::compile(
-            specialized.as_ref(),
-            &checked,
-            // The WASI emitter understands the original syntax. Seed-only
-            // rewrites such as Http.post -> Http.request would change its
-            // operation names and source spans.
-            if target == Some("wasip2") {
-                &diagnostics.original
-            } else {
-                core_sources
-            },
-            &diagnostics.modules,
-            wasi_entry.as_deref(),
-            cmd == "run",
-            target.unwrap_or("wasm"),
-            output,
-            &named,
-            json,
-            policy_file,
-            tests.timeout_ms,
-            &input.args,
-        );
+        let compile = |package: bool| {
+            backend::compile(
+                specialized.as_ref(),
+                &checked,
+                // The WASI emitter understands the original syntax. Seed-only
+                // rewrites such as Http.post -> Http.request would change its
+                // operation names and source spans.
+                if package {
+                    &diagnostics.original
+                } else {
+                    core_sources
+                },
+                &diagnostics.modules,
+                wasi_entry.as_deref(),
+                package,
+                cmd == "run",
+                target.unwrap_or("wasm"),
+                output,
+                &named,
+                json,
+                policy_file,
+                tests.timeout_ms,
+                &input.args,
+            )
+        };
+        // The bundled runner has no files or environment (ADR 0358). Without
+        // it, a wasip1 program takes the package route of wasip2, at once if
+        // it has imports and otherwise if it needs the prelude.
+        #[cfg(not(target_family = "wasm"))]
+        let direct = target.unwrap_or("wasm") == "wasm"
+            && !pipeline::use_runner()
+            && (pipeline::native_core() || checked.check_runner(true, cmd == "build").is_err());
+        #[cfg(not(target_family = "wasm"))]
+        let result = match compile(target == Some("wasip2") || direct && sources.len() > 1) {
+            Err(d)
+                if direct
+                    && sources.len() == 1
+                    && (d.message.starts_with("unsupported Core ")
+                        || d.message.contains(": the WASI scheduler ")) =>
+            {
+                compile(true)
+            }
+            result => result,
+        };
         #[cfg(not(target_family = "wasm"))]
         {
             let backend = target.unwrap_or("wasm");
@@ -3155,7 +3181,15 @@ fn execute(
                     return Ok(ExitCode::FAILURE);
                 }
             } else {
-                pipeline::enter_runner(cmd, backend, &error).map_err(located)?;
+                if direct
+                    && !pipeline::native_core()
+                    && error.message.starts_with("unsupported WASI ")
+                {
+                    pipeline::unsupported(cmd, backend, &error);
+                    return Err(standard_caller(&program, sources, located(error)));
+                }
+                pipeline::enter_runner(cmd, backend, &error)
+                    .map_err(|d| standard_caller(&program, sources, located(d)))?;
             }
             // Preserve target-specific host restrictions, including handled effects.
             if cmd == "build" {

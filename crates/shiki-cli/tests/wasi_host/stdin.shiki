@@ -1,0 +1,14 @@
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let i = await Io.stdin()?
+  println(await Io.read(i, 3))
+  println(await Io.read_line(i))
+  println(await Io.read_until(i, 111, 50))
+  println(await Io.read_line(i))
+  println(await Io.read_line(i))
+  println(await Io.read_line(i))
+  println(await Io.read_line(i))
+  await Io.close(i)?
+  println(await Io.read(i, 1))
+  println(await Cli.read_line())
+  Ok(())
+}

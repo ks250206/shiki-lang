@@ -1,0 +1,28 @@
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await Fs.write_text("five", "12345")?
+  println(await Fs.read_text("six"))
+  println(await Fs.read_text("five"))
+  println(await Fs.read_bytes("six"))
+  println(await Fs.write_text("w1", "123456"))
+  println(await Fs.write_text("w2", "12345"))
+  println(await Fs.append_text("w2", "123456"))
+  println(await Fs.append_text("w2", "1"))
+  println(await Fs.replace_text("w2", "123456"))
+  let l = await Fs.lines("lines")?
+  println(await Fs.next(l))
+  println(await Fs.next(l))
+  let r = await Fs.open_reader("lines")?
+  println(await Io.read(r, 100))
+  println(await Io.read_line(r))
+  println(await Io.read_line(r))
+  let r = await Fs.open_reader("lines")?
+  println(await Io.read_until(r, 10, 100))
+  let w = await Fs.create_writer("w3")?
+  println(await Io.write(w, "1234567890"))
+  println(await Io.write(w, "12345"))
+  println(await Io.flush(w))
+  println(await Io.close(w))
+  println(await Fs.read_text("w3"))
+  println(await Fs.list(".")?)
+  Ok(())
+}

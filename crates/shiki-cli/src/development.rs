@@ -119,7 +119,9 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         {
             return usage();
         }
-        if let Err(message) = shiki_compiler::compiler_host::wasi_policy::arguments(path) {
+        let component = opts.targets.as_deref() == Some("wasip2");
+        let snapshot = shiki_compiler::compiler_host::wasi_policy::snapshot(path, component);
+        if let Err(message) = snapshot {
             if opts.json {
                 eprintln!(
                     "{}",

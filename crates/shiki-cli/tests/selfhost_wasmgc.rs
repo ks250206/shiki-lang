@@ -229,18 +229,23 @@ fn main() effects { Console } {
     );
     let scratch = r#"async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
   let a = 42.to_string()
-  let b = await Env.get("FOO=bar")?
+  let b = await Env.get("FOO=bar")
   println("hello")
   println(b)
-  println(await Env.get("FOO\0")?)
+  println(await Env.get("FOO\0"))
   let c = 2.5.to_string()
   await Cli.stderr("err")?
   println(a + c)
   Ok(())
 }"#;
     assert_eq!(
-        check(scratch, "hello\nNone\nNone\n422.5\n", 0, false),
-        "err"
+        check(
+            scratch,
+            "hello\nErr(\"permission denied: Env.get\")\nErr(\"permission denied: Env.get\")\n422.5\n",
+            0,
+            false
+        ),
+        "err\n"
     );
 
     check(
@@ -356,7 +361,7 @@ fn main() effects { Console } {
     assert!(granted.status.success(), "{granted:?}");
     assert_eq!(
         String::from_utf8(granted.stdout).unwrap(),
-        "true\ntrue\nSome(\"yes\")\nErr(\"permission denied: Env.get\")\nNone\ntrue\n雪\n3\n[\"hello\"]\nErr(\"permission denied: Fs.rename\")\nErr(\"file operation failed: Fs.read_text\")\n"
+        "true\ntrue\nSome(\"yes\")\nErr(\"permission denied: Env.get\")\nNone\ntrue\n雪\n3\n[\"hello\"]\nErr(\"permission denied: Fs.rename\")\nErr(\"expected a relative path inside the granted directory\")\n"
     );
     assert_eq!(fs::read_to_string(dir.join("data/hello")).unwrap(), "雪");
     fs::write(
@@ -523,8 +528,9 @@ fn main() effects { Console } {
     .unwrap();
     let built = run("build", false);
     assert!(built.status.success(), "{built:?}");
-    // The next 32 KiB stdin reservation ends exactly at the page boundary.
-    let boundary = "x".repeat(65536 - 128 - 32768);
+    // Reads reuse one buffer, so linear memory stays at one page. The limit also
+    // covers the GC heap: the text and the stream state share 32 KiB there.
+    let boundary = "x".repeat(32000);
     fs::write(dir.join("boundary"), &boundary).unwrap();
     let one_page = Command::new("wasmtime")
         .current_dir(&dir)
@@ -574,7 +580,7 @@ fn main() effects { Console } {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(out.stderr, b"done");
+        assert_eq!(out.stderr, b"done\n");
         assert!(out.stdout == format!("[\"α\", \"beta\"]\n{input}").as_bytes());
     }
 }

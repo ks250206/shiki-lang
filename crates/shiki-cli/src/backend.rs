@@ -268,6 +268,7 @@ pub fn compile(
     sources: &[(String, String)],
     modules: &[String],
     wasi_entry: Option<&str>,
+    package: bool,
     run: bool,
     target: &str,
     output: Option<&str>,
@@ -299,86 +300,89 @@ pub fn compile(
             || modules
                 .iter()
                 .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy")));
-    if numeric_package
-        || target == "wasip2"
-        || target == "wasm" && (sources.len() == 1 || parallel_prelude)
+    if (numeric_package || package || target == "wasm" && (sources.len() == 1 || parallel_prelude))
+        && let Some(mut command) = source_emitter("emit-wasi")?
     {
-        // Strict Core tries the same emitter as auto. Only its diagnostic is
-        // explained by the reference lowering, which keeps the span. The
-        // trace has the emitter's own reason under both.
-        let explain = target == "wasm" && !numeric_package && crate::pipeline::native_core();
-        if let Some(mut command) = source_emitter("emit-wasi")? {
-            let snapshot;
-            let input_text = if numeric_package {
-                command.arg("--package");
-                snapshot = numeric_snapshot(sources, modules)?;
-                &snapshot
-            } else if target == "wasip2" {
-                command.arg("--package");
-                snapshot = wasi_snapshot(sources, modules, true)?;
-                &snapshot
-            } else {
-                command.arg(&sources[0].0);
-                #[cfg(not(shiki_embedded_stage2))]
-                if parallel_prelude {
-                    command.args(["--parallel-prelude", &sources[1].1]);
-                }
-                #[cfg(shiki_embedded_stage2)]
-                command.arg("--prelude");
-                wasi_entry.unwrap_or(&sources[0].1)
-            };
-            let emitted = if numeric_package || target == "wasip2" {
-                emit_package(command, input_text, sources)
-            } else {
-                emit_snapshot(command, input_text)
-            };
-            let hex = emitted.map_err(|e| {
-                if explain
-                    && e.code == "SHK-B001"
-                    && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
-                {
-                    crate::pipeline::reject(e.code, &e.message, e.span);
-                    return Diagnostic::new("SHK-B001", u.span, u.feature);
-                }
-                e
-            })?;
-            let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
-            if !run {
-                output_parent(&dest)?;
+        let snapshot;
+        let input_text = if numeric_package {
+            command.arg("--package");
+            snapshot = numeric_snapshot(sources, modules)?;
+            &snapshot
+        } else if package {
+            command.arg("--package");
+            snapshot = wasi_snapshot(sources, modules, true)?;
+            &snapshot
+        } else {
+            command.arg(&sources[0].0);
+            #[cfg(not(shiki_embedded_stage2))]
+            if parallel_prelude {
+                command.args(["--parallel-prelude", &sources[1].1]);
             }
-            let path = dest.to_str().ok_or_else(|| err("invalid WASI path"))?;
-            let timeout = timeout.map(|ms| ms.to_string()).unwrap_or_default();
-            let mut flags = vec![
-                target,
-                if run { "" } else { path },
-                &hex,
-                "",
-                policy.unwrap_or(""),
-                if json { "true" } else { "false" },
-                &timeout,
-            ];
-            flags.extend(args.iter().map(String::as_str));
-            let status = shiki_compiler::compiler_host::artifact(&flags, &|| {
-                crate::pipeline::enter_direct(if run { "run" } else { "build" }, target)
-            })
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    Diagnostic::new("SHK-B001", Span::default(), e.to_string())
-                } else {
-                    io(e)
-                }
-            })?;
-            if !run {
-                if json && target == "wasip2" {
-                    print!("{}", status[1]);
-                } else if json {
-                    println!("{}", metadata(&dest, target)?);
-                } else {
-                    println!("{path}");
-                }
+            #[cfg(shiki_embedded_stage2)]
+            command.arg("--prelude");
+            wasi_entry.unwrap_or(&sources[0].1)
+        };
+        let emitted = if numeric_package || package {
+            emit_package(command, input_text, sources)
+        } else {
+            emit_snapshot(command, input_text)
+        };
+        let hex = emitted.map_err(|mut e| {
+            // The emitter's own prelude has no source to show.
+            if e.span.file >= sources.len() {
+                e.span = Span::default();
             }
-            return status[0].parse().map_err(|_| err("invalid WASI exit code"));
+            // Strict Core tries the same emitter as auto, and the trace has
+            // the emitter's own reason under both. Only a failure without a
+            // position is explained by the reference lowering, which has one.
+            if target == "wasm"
+                && !numeric_package
+                && !package
+                && e.span == Span::default()
+                && crate::pipeline::native_core()
+                && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
+            {
+                crate::pipeline::reject(e.code, &e.message, e.span);
+                return Diagnostic::new("SHK-B001", u.span, u.feature);
+            }
+            e
+        })?;
+        let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
+        if !run {
+            output_parent(&dest)?;
         }
+        let path = dest.to_str().ok_or_else(|| err("invalid WASI path"))?;
+        let timeout = timeout.map(|ms| ms.to_string()).unwrap_or_default();
+        let mut flags = vec![
+            target,
+            if run { "" } else { path },
+            &hex,
+            "",
+            policy.unwrap_or(""),
+            if json { "true" } else { "false" },
+            &timeout,
+        ];
+        flags.extend(args.iter().map(String::as_str));
+        let status = shiki_compiler::compiler_host::artifact(&flags, &|| {
+            crate::pipeline::enter_direct(if run { "run" } else { "build" }, target)
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                Diagnostic::new("SHK-B001", Span::default(), e.to_string())
+            } else {
+                io(e)
+            }
+        })?;
+        if !run {
+            if json && target == "wasip2" {
+                print!("{}", status[1]);
+            } else if json {
+                println!("{}", metadata(&dest, target)?);
+            } else {
+                println!("{path}");
+            }
+        }
+        return status[0].parse().map_err(|_| err("invalid WASI exit code"));
     }
     if target != "native" {
         return Err(Diagnostic::new(

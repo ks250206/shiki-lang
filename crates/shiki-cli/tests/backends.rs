@@ -1394,11 +1394,15 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
 fn unsupported_host_task_preserves_the_operation_span() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("main.shiki");
-    let src = r#"async fn main() effects { Async, Console } {
-  let value = await Cli.read_line()
-}"#;
-    fs::write(&path, src).unwrap();
-    for target in ["native", "wasm"] {
+    // WASI reads standard input since ADR 0358, but delivers no signals.
+    for (target, effect, op) in [
+        ("native", "Console", "Cli.read_line"),
+        ("wasm", "Process", "Signal.next"),
+    ] {
+        let src = format!(
+            "async fn main() effects {{ Async, {effect} }} {{\n  let value = await {op}()\n}}"
+        );
+        fs::write(&path, &src).unwrap();
         let out = cli(&[
             "run",
             path.to_str().unwrap(),
@@ -1410,23 +1414,21 @@ fn unsupported_host_task_preserves_the_operation_span() {
         assert!(!out.status.success());
         let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001");
-        assert_eq!(d["span"]["startByte"], src.find("Cli.read_line").unwrap());
-        assert!(d["message"].as_str().unwrap().contains("Cli.read_line"));
+        assert_eq!(d["span"]["startByte"], src.find(op).unwrap());
+        assert!(d["message"].as_str().unwrap().contains(op));
     }
 }
 
 /// ADR 0081: compiled targets have no policy, process or signals, so the
-/// system operations fail closed before any toolchain runs. WASI modules
-/// also have no file host (ADR 0183).
+/// system operations fail closed before any toolchain runs. ADR 0358 lists
+/// what WASI lacks.
 #[test]
 fn system_operations_fail_closed_on_compiled_targets() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("main.shiki");
     for (effects, call) in [
-        ("Environment", "Sys.platform()"),
         ("Environment", "Sys.cwd()"),
-        ("FileSystem", "Fs.create_temp_dir(\"x\")"),
-        ("FileSystem", "Fs.remove_temp(\"x\")"),
+        ("Environment", "Sys.pid()"),
         ("Process", "Signal.next()"),
         ("Network", "Http.shutdown(server)"),
         ("Network", "Http.drain(server, 0)"),
@@ -1444,12 +1446,11 @@ fn system_operations_fail_closed_on_compiled_targets() {
         let op = call.split('(').next().unwrap();
         // Native programs take file, system and signal grants from `--policy`
         // (ADR 0183, ADR 0349).
-        let targets: &[&str] =
-            if op.starts_with("Fs.") || op.starts_with("Sys.") || op.starts_with("Signal.") {
-                &["wasm"]
-            } else {
-                &["native", "wasm"]
-            };
+        let targets: &[&str] = if op.starts_with("Sys.") || op.starts_with("Signal.") {
+            &["wasm"]
+        } else {
+            &["native", "wasm"]
+        };
         for &target in targets {
             let out = cli(&[
                 "build",
@@ -2387,14 +2388,12 @@ fn native_file_access_matches_the_interpreter() {
     assert!(stderr.contains("SHK-I005"), "{stderr}");
     assert!(stderr.contains("not network"), "{stderr}");
 
-    // WASI programs have no file access.
+    // WASI runs the file operations (ADR 0358), but decodes UTF-8 only.
     let wasm = cli(&["run", program, "--target", "wasm"]);
     assert!(!wasm.status.success());
     let stderr = String::from_utf8_lossy(&wasm.stderr);
     assert!(
-        stderr.contains(
-            "error[SHK-B001]: Fs.write_text requires the native interpreter or --target native"
-        ),
+        stderr.contains("error[SHK-B001]: unsupported WASI Fs.lines with an encoding"),
         "{stderr}"
     );
 }
