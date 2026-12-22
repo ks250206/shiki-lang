@@ -1920,10 +1920,18 @@ pub fn skip_count(n: Int) -> WgOr[Int] { if n < 0 { count_error("skip") } else {
 // Whether `lo..<hi` has more elements than an `Int` counts.
 fn window_overflows(lo: Int, hi: Int) -> Bool { lo < 0 && hi > 9223372036854775807 + lo }
 
+// The end of `lo..<hi` after as many elements as `start..<end` has. If
+// neither length is an `Int`, both starts are negative and both ends are not.
 pub fn window_zip(lo: Int, hi: Int, start: Int, end: Int) -> Int {
-  if end <= start {
+  if end <= start || hi <= lo {
     lo
-  } else if window_overflows(start, end) { hi } else { window_step(lo, hi, end - start) }
+  } else if !window_overflows(start, end) {
+    window_step(lo, hi, end - start)
+  } else if !window_overflows(lo, hi) {
+    hi
+  } else if lo < start {
+    int_min(hi, end - (start - lo))
+  } else { int_min(hi - (lo - start), end) + (lo - start) }
 }
 
 pub fn window_count(lo: Int, hi: Int) -> WgOr[Int] {
@@ -1945,6 +1953,12 @@ pub fn window_items(lo: Int, hi: Int) -> Array[Int] {
 pub fn closed_shift(lo: Int, hi: Int) -> Int {
   if hi == 9223372036854775807 && lo > -9223372036854775807 - 1 { 1 } else { 0 }
 }
+
+// `Int.MIN..=Int.MAX` cannot start lower, so its window lacks `Int.MAX`
+// until a `skip` of at least one element makes room.
+pub fn closed_full(lo: Int, hi: Int) -> Int { if hi == 9223372036854775807 && lo < -9223372036854775807 { 1 } else { 0 } }
+
+pub fn closed_skip(full: Int, n: Int) -> Int { if n > 0 { full } else { 0 } }
 
 pub fn closed_end(hi: Int) -> Int { if hi == 9223372036854775807 { hi } else { hi + 1 } }
 

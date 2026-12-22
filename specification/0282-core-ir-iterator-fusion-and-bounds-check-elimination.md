@@ -98,7 +98,7 @@ The order is the one this document already requires, f₀ g₀ f₁ g₁. No arr
 | Stages | `map`, `filter`, `filter_map`, `enumerate`, `zip`, `take`, `skip`, `take_while`, `skip_while`, `flat_map` |
 | Terminals | `for`, `collect`, `fold`, `count`, `any`, `all`, `find`, `find_map`, `position`, `first`, `for_each` |
 
-A closure literal is lowered in place, and a named function or a closure held in a variable is called once per element. An `Option` or tuple made by a stage stays in separate SSA values until something needs it whole. Building a tuple also checks the value depth (SHK-R005), so only tuples of types with a bounded depth stay in parts.
+A closure literal is lowered in place with the values its captured variables had when the closure was made: an assignment in the body of `for` or in a later argument does not reach it. A named function or a closure held in a variable is called once per element. An `Option` or tuple made by a stage stays in separate SSA values until something needs it whole. Building a tuple also checks the value depth (SHK-R005), so only tuples of types with a bounded depth stay in parts.
 
 `WgIter` remains for everything else, with its persistence: an iterator that is stored, passed, returned or traversed twice, `chain`, a `zip` whose right side may drop elements, a `flat_map` whose closure does not end in a pipeline, and a pipeline or loop body that suspends (`await`, `yield`) inside a coroutine. The left side of a `zip` is read once more before a text on the right is known to end, as in the interpreter. `WgIter` wrongly gave `chars`, `char_indices` and `char_byte_indices` a known length there and skipped that callback, so it no longer does. `sum`, `min` and `max` have no Core prelude form yet. [#657](https://github.com/ks250206/shiki-lang/issues/657) adds them at the two places `terminal` and `consume` mark.
 
@@ -108,7 +108,7 @@ The callback has no frame of its own when it is lowered in place. The code, mess
 
 A chain keeps an exact window while each position yields exactly one element: the source, `map`, `enumerate`, `take`, `skip` and `zip` of two such chains. `count()` of such a chain is a subtraction, with SHK-R001 if the length exceeds `Int.MAX`, but only if every `map` callback is proven unobservable. The proof lowers the callback once into a discarded block and requires one straight line of instructions whose behavior is Total. Checked arithmetic, division, indexing, calls and allocation all fail it, and the loop then runs the callback for every element. `skip` moves the window under the same condition. A skipped element whose callback may trap is still evaluated.
 
-`skip` after `a..=b` narrows the window only when `a` is a literal. `Int.MIN..=Int.MAX` has one element more than its window represents, and only skips can reach that end.
+`Int.MIN..=Int.MAX` has one element more than a window represents. A flag computed before the loop marks it, unless `a` in `a..=b` is a literal above `Int.MIN`. The first `skip` of at least one element makes the range fit: its window then starts one lower and is read one higher, as for every other range that ends at `Int.MAX`. Skips of any size therefore take constant time.
 
 The conformance program `direct-queries-and-counts`, which counts ranges of 5,000,000,000 elements, used to run into the time limit on Native Core.
 

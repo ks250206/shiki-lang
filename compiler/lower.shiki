@@ -1051,8 +1051,9 @@ enum Item { Solid(Int, Ty), Parts(Array[Item], Ty) }
 
 // How a stage calls its function: the inlined closure literal `id`, the
 // function `job`, or else the closure `value`. `whole` marks the closure
-// parameters that are used other than through their fields.
-struct Callback { id: Int, job: Int, value: Int, row: ir.Effects, params: Array[Ty], result: Ty, whole: Array[Bool] }
+// parameters that are used other than through their fields. `held` has the
+// captured mutable variables as they were when the closure was made.
+struct Callback { id: Int, job: Int, value: Int, row: ir.Effects, params: Array[Ty], result: Ty, whole: Array[Bool], held: Array[Binding] }
 
 // Stage state lives in hidden bindings of the loop (`slot`), or -1.
 struct Stage { name: String, at: ir.Span, ty: Ty, call: Callback, slot: Int, parts: Bool, gate: Bool, stop: Int, right: Array[Chain] }
@@ -1065,6 +1066,9 @@ struct Chain {
   first: Int,
   last: Int,
   shift: Int,
+  // 1 if the range is `Int.MIN..=Int.MAX`, whose window lacks one element,
+  // and 0 if not, or -1 where it cannot be.
+  full: Int,
   seqs: Array[Int],
   tys: Array[Ty],
   parts: Bool,
@@ -1083,7 +1087,7 @@ struct Sink { name: String, at: ir.Span, call: Callback, slot: Int, stop: Int, d
 
 const HIDDEN: Int = -9
 
-fn idle() -> Callback { Callback { id: -1, job: -1, value: -1, row: ir.pure(), params: [], result: Ty.Unit, whole: [] } }
+fn idle() -> Callback { Callback { id: -1, job: -1, value: -1, row: ir.pure(), params: [], result: Ty.Unit, whole: [], held: [] } }
 
 fn number(s: State, at: ir.Span, n: Int) -> (State, Int) { cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(n))) }
 
@@ -1300,7 +1304,13 @@ fn callback(cx: Context, initial: State, id: Int) -> Result[(State, Callback), P
     let c = cx.arena[id].children
     let mut whole: Array[Bool] = []
     for n in names { whole = whole.push(escapes(cx, hir.key(hir.span(cx.file, n.span)), c[c.len() - 1], false)) }
-    return Ok((initial, Callback { id, whole, ..base }))
+    let mut held: Array[Binding] = []
+    for i in free(cx, initial, id, []) {
+      let b = initial.locals[i]
+      // A value held by the closure around this one shadows its variable.
+      if b.mutable || initial.locals[0..<i].iter().any(fn(o: Binding) { o.key == b.key }) { held = held.push(Binding { mutable: false, ..b }) }
+    }
+    return Ok((initial, Callback { id, whole, held, ..base }))
   }
   if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[id].kind {
     let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
@@ -1336,6 +1346,7 @@ fn call(cx: Context, initial: State, at: ir.Span, f: Callback, items: Array[Item
     return emit(cx, s, at, f.result, Op.Call(callee, vs, f.row))
   }
   let names = match cx.arena[f.id].kind { Syntax.Expr(ExprKind.Closure(ns, _, _, _, _, _)) => ns, _ => [] }
+  s = State { locals: s.locals.concat(f.held), ..s }
   for i in 0..<items.len() { s = bind_item(s, hir.key(hir.span(cx.file, names[i].span)), items[i]) }
   let c = cx.arena[f.id].children
   let (end, v) = expr(cx, s, c[c.len() - 1])?
@@ -1529,7 +1540,7 @@ fn origin(cx: Context, initial: State, id: Int) -> Result[(State, Chain), Proble
   let c = cx.arena[id].children
   let source = iter_item(cx, id)?
   let item = mono.close(cx.p, source, at)?
-  let base = Chain { kind: "range", at, item, first: -1, last: -1, shift: -1, seqs: [], tys: [], parts: false, zero: true, exact: true, pure: true, pinned: false, stages: [] }
+  let base = Chain { kind: "range", at, item, first: -1, last: -1, shift: -1, full: -1, seqs: [], tys: [], parts: false, zero: true, exact: true, pure: true, pinned: false, stages: [] }
   if let Syntax.Expr(ExprKind.Binary(op)) = cx.arena[id].kind {
     let (s, first) = expr(cx, initial, c[0])?
     if s.current < 0 {
@@ -1554,10 +1565,12 @@ fn origin(cx: Context, initial: State, id: Int) -> Result[(State, Chain), Proble
     let (s, shift) = prelude_apply(cx, s, at, "closed_shift", [int, int], [first, last], int)?
     let (s, end) = prelude_apply(cx, s, at, "closed_end", [int], [last], int)?
     let (s, start) = emit(cx, s, at, Ty.Int, Op.CheckedSub(first, shift))?
-    // `Int.MIN..=Int.MAX` has one element more than its window. Only skips
-    // reach the far end, so they narrow a window known to start above it.
-    let pinned = constant(cx, c[0]).is_none()
-    return Ok((s, Chain { first: start, last: end, shift, zero: false, pinned, ..chain }))
+    let closed = Chain { first: start, last: end, shift, zero: false, ..chain }
+    if constant(cx, c[0]).unwrap_or(Int.MIN) > Int.MIN {
+      return Ok((s, closed))
+    }
+    let (s, full) = prelude_apply(cx, s, at, "closed_full", [int, int], [first, last], int)?
+    return Ok((s, Chain { full, ..closed }))
   }
   let input = inferred(cx, c[0])?
   let name = stage_name(cx, id)
@@ -1631,7 +1644,19 @@ fn prepare(cx: Context, initial: State, id: Int, counting: Bool) -> Result[(Stat
       }
       if chain.exact && (name == "take" || (chain.pure && !chain.pinned)) {
         let (s, edge) = prelude_apply(cx, s, at, "window_" + name, [int, int, int], [chain.first, chain.last, n], int)?
-        return Ok((s, if name == "take" { Chain { last: edge, ..chain } } else { Chain { first: edge, zero: false, ..chain } }))
+        if name == "take" {
+          return Ok((s, Chain { last: edge, full: -1, ..chain }))
+        }
+        if chain.full < 0 {
+          return Ok((s, Chain { first: edge, zero: false, ..chain }))
+        }
+        // The full range fits a window once it starts later. It then ends
+        // at Int.MAX and is read one below, like any other such range.
+        let (s, by) = prelude_apply(cx, s, at, "closed_skip", [int, int], [chain.full, n], int)?
+        let (s, first) = emit(cx, s, at, Ty.Int, Op.CheckedSub(edge, by))?
+        let (s, shift) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(chain.shift, by))?
+        let (s, full) = emit(cx, s, at, Ty.Int, Op.CheckedSub(chain.full, by))?
+        return Ok((s, Chain { first, shift, full, zero: false, ..chain }))
       }
       let (s, left) = prelude_apply(cx, s, at, name + "_count", [int], [n], int)?
       let stage = Stage { slot: s.locals.len(), gate: name == "take", ..base }
@@ -1667,7 +1692,7 @@ fn prepare(cx: Context, initial: State, id: Int, counting: Bool) -> Result[(Stat
       Ok((hold(s, Ty.Int, right.first), Chain { exact: false, pure, pinned: true, stages: chain.stages.push(moved), ..chain }))
     },
     "flat_map" => {
-      let f = Callback { id: c[1], whole: callback(cx, s, c[1])?.1.whole, ..idle() }
+      let (s, f) = callback(cx, s, c[1])?
       Ok((s, Chain { exact: false, stages: chain.stages.push(Stage { call: f, ..base }), ..chain }))
     },
     _ => {
@@ -1921,6 +1946,8 @@ fn nest(cx: Context, initial: State, st: Stage, rest: Array[Stage], item: Item, 
   let outer = initial.loops[initial.loops.len() - 1].carried
   let names = match cx.arena[st.call.id].kind { Syntax.Expr(ExprKind.Closure(ns, _, _, _, _, _)) => ns, _ => [] }
   let (s, input) = settle(cx, initial, st.at, st.call, 0, item)?
+  let from = s.locals.len()
+  let s = State { locals: s.locals.concat(st.call.held), ..s }
   let mut s = bind_item(s, hir.key(hir.span(cx.file, names[0].span)), input)
   let (steps, tail) = inner(cx, st.call.id)
   for id in steps {
@@ -1933,7 +1960,10 @@ fn nest(cx: Context, initial: State, st: Stage, rest: Array[Stage], item: Item, 
   if s.current >= 0 {
     let base = s.locals.len()
     let (next, chain) = prepare(cx, s, tail, false)?
-    s = next
+    // The later stages and the body of `for` see the variables again.
+    let mut locals = next.locals
+    for i in from..<(from + st.call.held.len()) { locals[i] = Binding { key: HIDDEN, ..locals[i] } }
+    s = State { locals, ..next }
     if s.current >= 0 { s = traverse(cx, s, chain, rest, sink, outer, base)? }
   }
   Ok(State { locals: s.locals[0..<initial.locals.len()], ..s })

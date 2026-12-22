@@ -190,6 +190,83 @@ fn effects_and_early_exits_follow_the_elements() {
     assert_eq!(native(dir, &[]), expected);
 }
 
+/// A closure reads its captured variables as they were when it was made,
+/// also when it is lowered into the loop that changes them.
+const CAPTURES: &str = r#"
+fn main() effects { Console } {
+  let mut x = 1
+  for y in [1, 2].iter().map(fn(a: Int) { a * 10 + x }) {
+    println(y)
+    x = 99
+  }
+  x = 1
+  println([1, 2, 3].iter().map(fn(a: Int) { a * 10 + x }).take({ x = 99; 2 }).collect())
+  x = 1
+  println([1, 2].iter().map(fn(a: Int) { a * 10 + x }).fold({ x = 99; 0 }, fn(s: Int, y: Int) { s + y }))
+  // The function of `fold` is made after its initial value.
+  println([1, 2].iter().fold({ x = 5; 0 }, fn(s: Int, y: Int) { s * x + y }))
+  x = 3
+  for y in [1, 2, 3, 4].iter().take_while(fn(a: Int) { a < x }) {
+    println(y)
+    x = 0
+  }
+  for y in [1, 2, 3].iter().skip_while(fn(a: Int) { a < 2 + x }).filter(fn(a: Int) { a > x }) {
+    println(y)
+    x = 9
+  }
+  x = 2
+  for y in [1, 2].iter().flat_map(fn(a: Int) {
+    let b = a * x
+    (0..<x).map(fn(c: Int) { b * 10 + c + x })
+  }) {
+    println(y)
+    x = 5
+  }
+  // The body of `for` and later stages see the variables, not the copies.
+  x = 1
+  for y in [1, 2].iter().flat_map(fn(a: Int) {
+    [x, a].iter().flat_map(fn(b: Int) { [x, b].iter().map(fn(c: Int) { a * 100 + b * 10 + c + x }) })
+  }).filter(fn(y: Int) { y % 10 != x + 2 }) {
+    x += 1
+    println(y * 10 + x)
+  }
+  println(x)
+  x = 5
+  // Nested closures, arrays and strings, and both sides of a zip.
+  let mut xs = [1, 2, 3]
+  let mut s = "a"
+  let left = 7
+  for (p, q) in [1, 2, 3].iter().map(fn(a: Int) {
+    [a, 2].iter().map(fn(b: Int) { b + x + xs[a - 1] }).collect()
+  }).zip([left, 8, 9].iter().map(fn(b: Int) { s + (b * x).to_string() })) {
+    println((p, q))
+    x += 100
+    xs[1] = 50
+    xs = xs.push(x)
+    s = s + "b"
+  }
+  println((x, xs, s))
+}
+"#;
+
+#[test]
+fn closures_keep_the_values_they_captured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    build(dir, CAPTURES);
+    let expected = reference(dir, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&expected.stdout),
+        "11\n21\n[11, 21]\n32\n7\n1\n2\n2\n3\n22\n23\n42\n43\n\
+         1122\n1123\n1124\n1125\n2126\n2127\n2228\n8\n\
+         ([7, 8], \"a35\")\n([9, 9], \"a40\")\n([11, 10], \"a45\")\n\
+         (305, [1, 50, 3, 105, 205, 305], \"abbb\")\n",
+        "{expected:?}"
+    );
+    assert_eq!(native(dir, &[]), expected);
+    allocations(dir, &[]);
+}
+
 /// Sources of `Int` whose length follows `n`.
 const SOURCES: [&str; 7] = [
     "(0..<n)",
@@ -363,7 +440,30 @@ fn text(n: Int, i: Int) -> String {
   let v = (i * 7919 + 13) % (n + 1)
   if v % 5 == 0 { "" } else if v % 5 == 1 { "longprefix" + v.to_string() } else { "é" + (v % 9).to_string() }
 }
+// The keys share their first eight bytes once padded with zeros, or are NaN
+// of either sign. The tags show whether equal keys kept their order.
+fn edges(copies: Int) effects { Console } {
+  let nul = 0.to_char().unwrap().to_string()
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let mut words: Array[(String, Int)] = []
+  let mut floats: Array[(F64, Int)] = []
+  for i in 0..<copies {
+    for w in ["a" + 1.to_char().unwrap().to_string(), "a" + nul, "b", nul + nul, "a", nul, "", "a" + nul + nul, "abcdefgh" + nul, "abcdefgh"] {
+      words = words.push((w, words.len()))
+    }
+    for f in [-nan, inf, nan, -0.0, -inf, 0.0, -nan, 1.5, -1.5, nan] {
+      floats = floats.push((f, floats.len()))
+    }
+  }
+  println(words.sort_by_key(fn(p: (String, Int)) { p.0 }).iter().map(fn(p: (String, Int)) { p.1 }).collect())
+  println(words.iter().map(fn(p: (String, Int)) { p.0 }).collect().sorted().iter().map(fn(w: String) { (w.byte_len(), w.ends_with(nul)) }).collect())
+  println(floats.sort_by_key(fn(p: (F64, Int)) { p.0 }).iter().map(fn(p: (F64, Int)) { p.1 }).collect())
+  println(floats.iter().map(fn(p: (F64, Int)) { p.0 }).collect().sorted())
+}
 fn main() effects { Console } {
+  edges(1)
+  edges(12)
   for n in [0, 1, 2, 3, 40, 63, 64, 65, 300] {
     let mut ints: Array[Int] = []
     let mut floats: Array[F64] = []
@@ -403,6 +503,15 @@ fn sorts_are_stable_and_order_nan_and_zero_as_the_interpreter() {
     build(dir, SORTS);
     let expected = reference(dir, &[]);
     assert!(expected.status.success(), "{expected:?}");
+    let text = String::from_utf8_lossy(&expected.stdout);
+    assert!(
+        text.starts_with("[6, 5, 3, 4, 1, 7, 0, 9, 8, 2]\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n[4, 8, 3, 5, 7, 1, 0, 2, 6, 9]\n"),
+        "{text}"
+    );
     let out = native(dir, &[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -494,6 +603,7 @@ fn counts_of_known_lengths_are_constant_time() {
   println((0..<n).map(fn(x: Int) { x ^ 1 }).count())
   println((5..=n).skip(n - 10).count())
   println((1..=9223372036854775807).skip(n).skip(n).take(n).count())
+  println((-9223372036854775808..=9223372036854775807).skip(9223372036854775807).skip(9223372036854775807).count())
 }
 ",
     );
@@ -501,13 +611,135 @@ fn counts_of_known_lengths_are_constant_time() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "4000000000000000000\n3999999999999999994\n4000000000000000000\n6\n1223372036854775807\n"
+        "4000000000000000000\n3999999999999999994\n4000000000000000000\n6\n1223372036854775807\n2\n"
     );
     build(
         dir,
         include_str!("../../../tests/conformance/direct-queries-and-counts.shiki"),
     );
     assert_eq!(native(dir, &[]), reference(dir, &[]));
+}
+
+/// `Int.MIN..=Int.MAX` has more elements than any window of the loop.
+#[test]
+fn closed_ranges_reach_both_ends_of_int() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut src = String::from(
+        "fn show(a: Int, b: Int, m: Int, n: Int) effects { Console } {
+  println((a..=b).skip(m).skip(n).count())
+  println((a..=b).skip(m).skip(n).collect())
+  println((a..=b).skip(m).skip(0).skip(n).map(fn(x: Int) { x ^ 1 }).count())
+  for (i, x) in (a..=b).skip(m).skip(n).enumerate() { println(i ^ x) }
+}
+fn overflows(a: Int, b: Int) -> Int { (a..=b).skip(b).count() }
+fn main() effects { Console } {
+  let (lo, hi) = (Int.MIN, Int.MAX)
+  println((-9223372036854775808..=9223372036854775807).skip(9223372036854775807).skip(9223372036854775807).collect())
+",
+    );
+    for args in [
+        "lo, hi, hi, hi",
+        "lo, hi - 1, hi, hi",
+        "lo + 1, hi, hi, hi",
+        "lo + 2, hi, hi, hi",
+        "lo, 0, hi, 0",
+        "lo, 0, 0, hi",
+        "lo, lo + 3, 1, 1",
+        "hi - 3, hi, 1, 1",
+        "hi, lo, 1, 1",
+    ] {
+        writeln!(src, "  show({args})").unwrap();
+    }
+    for stages in [
+        "take(3).skip(1)",
+        "skip(0).take(3)",
+        "skip(hi).take(3)",
+        "skip(1).take(2).skip(1)",
+        "skip(0).skip(2).zip([1, 2].iter())",
+        "skip(hi).skip(hi).skip(1)",
+        "skip(hi).skip(hi).skip(2)",
+    ] {
+        writeln!(src, "  println((lo..=hi).{stages}.collect())").unwrap();
+    }
+    // One element fits the count, and one more does not.
+    src += "  println((lo..=hi).skip(hi).skip(2).count())\n  println(overflows(lo, hi))\n}\n";
+    build(dir, &src);
+    let expected = reference(dir, &[]);
+    let text = String::from_utf8_lossy(&expected.stdout);
+    assert!(
+        text.starts_with(
+            "[9223372036854775806, 9223372036854775807]\n\
+             2\n[9223372036854775806, 9223372036854775807]\n2\n"
+        ),
+        "{expected:?}"
+    );
+    assert!(text.ends_with("\n9223372036854775807\n"), "{expected:?}");
+    assert!(!expected.status.success(), "{expected:?}");
+    assert_eq!(native(dir, &[]), expected);
+}
+
+/// A pipeline cannot show the end of a zip past `Int.MAX` elements, so this
+/// runs the helper itself against its definition in wide integers.
+#[test]
+fn the_window_of_a_zip_is_exact() {
+    let prelude = shiki_interpreter::ir::prelude::SOURCE;
+    let mut src = String::new();
+    for name in ["int_min", "window_step", "window_overflows", "window_zip"] {
+        let start = prelude.find(&format!("fn {name}(")).unwrap();
+        let text = &prelude[start..];
+        let line = text.lines().next().unwrap();
+        let end = if line.ends_with('}') {
+            line.len()
+        } else {
+            text.find("\n}").unwrap() + 2
+        };
+        src += &text[..end];
+        src.push('\n');
+    }
+    let ends = [i64::MIN, i64::MIN + 1, -5, -4, -1, 0, 1, 4];
+    let ends: Vec<i64> = ends
+        .into_iter()
+        .chain([i64::MAX - 4, i64::MAX - 1, i64::MAX])
+        .collect();
+    let list = |f: &dyn Fn(i64) -> String| ends.iter().map(|&n| f(n)).collect::<Vec<_>>();
+    let values = list(&|n| {
+        if n == i64::MIN {
+            "Int.MIN".into()
+        } else {
+            n.to_string()
+        }
+    })
+    .join(", ");
+    write!(
+        src,
+        "fn main() effects {{ Console }} {{
+  let ends = [{values}]
+  for a in ends {{ for b in ends {{ for c in ends {{ for d in ends {{ println(window_zip(a, b, c, d)) }} }} }} }}
+}}
+"
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("p.shiki"), &src).unwrap();
+    let out = reference(dir, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines();
+    let len = |lo: i64, hi: i64| (i128::from(hi) - i128::from(lo)).max(0);
+    for &a in &ends {
+        for &b in &ends {
+            for &c in &ends {
+                for &d in &ends {
+                    let end = i128::from(a) + len(a, b).min(len(c, d));
+                    let got = lines.next().unwrap();
+                    assert_eq!(got, end.to_string(), "{a}..<{b} and {c}..<{d}");
+                }
+            }
+        }
+    }
+    assert_eq!(lines.next(), None);
 }
 
 /// The self-hosted web backends lower the same loops and portable sorts.
@@ -519,6 +751,7 @@ fn javascript_and_wasm_gc_match() {
     for (src, targets) in [
         (pairs.as_str(), &["js", "wasm-gc"][..]),
         (ORDER, &["js"]),
+        (CAPTURES, &["js", "wasm-gc"]),
         (SORTS, &["js"]),
         (
             "fn main() effects { Console } {
