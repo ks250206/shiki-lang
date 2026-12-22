@@ -47,7 +47,7 @@ fn main() effects { Console } {
 
 // Phase 14 on one function each: the split record feeds caller-pinned calls
 // (#616) into versioned loops (#612), and the same packed buffers are read
-// and copied by the dense kernels (#613).
+// by the dense Tensor kernels (#613).
 const COMBINED: &str = r#"
 struct Batch { data: Array[F64], ids: Array[Int], scale: Int }
 fn total(xs: Array[Int], k: Int) -> Int {
@@ -82,12 +82,13 @@ fn main() effects { Console } {
   let c = b * b
   println(c.data())
   println(sum(data))
-  let v: Simd[F64, 4] = Simd.load(data, 0)
-  println(Simd.store(data, 0, v * v + v))
   println(b.data())
   let squares = c.data()
   println(mixed(data, squares, xs))
   println(mixed(squares, data, xs) + squares[0] + data[0])
+  let mut repeated = 0
+  for _ in 0..<100 { repeated += total(xs, 1) }
+  println(repeated)
   ids[0] = 9
   println(total(ids, 1))
   println(total(xs, 1))
@@ -136,7 +137,7 @@ fn main() effects {{ Console }} {{
         (TRAP, "1\n2\n3\n4\n", "SHK-R002"),
         (
             COMBINED,
-            "30\n64\n14\n[64, 169, 289, 676]\n64\n[72, 182, 306, 702]\n[8, 13, 17, 26]\n25198\n25270\n18\n10\n",
+            "30\n64\n14\n[64, 169, 289, 676]\n64\n[8, 13, 17, 26]\n25198\n25270\n1000\n18\n10\n",
             "",
         ),
         (COMBINED_TRAP, "0\n10\n[1, 4, 9, 16]\n", "SHK-R001"),
@@ -173,12 +174,7 @@ fn main() effects {{ Console }} {{
         let combined = src == COMBINED || src == COMBINED_TRAP;
         let mut allocations = Vec::new();
         let mut retains = Vec::new();
-        let disabled: &[&str] = if combined {
-            &["none", "escape-analysis", "rc-elision"]
-        } else {
-            &["none", "escape-analysis"]
-        };
-        for &disable in disabled {
+        for disable in ["none", "escape-analysis"] {
             let trace = dir.join(format!("sroa-{disable}.json"));
             let _ = fs::remove_file(&trace);
             super::ok(
@@ -230,7 +226,9 @@ fn main() effects {{ Console }} {{
             retains.push(retain);
         }
         if combined {
-            assert!(retains[0] < retains[2], "{retains:?}");
+            assert!(retains[0] < retains[1], "{retains:?}");
+            // The bridge always elides. A hundred pinned calls retain nothing.
+            assert!(retains.iter().all(|&n| n < 100), "{retains:?}");
         }
         if combined || src == PROJECT {
             assert!(allocations[0] < allocations[1], "{allocations:?}");
