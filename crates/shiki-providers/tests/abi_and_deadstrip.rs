@@ -103,7 +103,7 @@ int main(void) {
     assert!(symbols.contains("shiki_provider_v1_binary"));
     assert!(!symbols.contains("shiki_host_v2_"));
     for domain in [
-        "crypto", "calendar", "pattern", "formats", "compress", "raster", "exact",
+        "crypto", "calendar", "pattern", "formats", "compress", "raster", "exact", "science",
     ] {
         assert!(
             !symbols.contains(&format!("shiki_provider_v1_{domain}")),
@@ -126,7 +126,7 @@ int main(void) {
     assert!(symbols.contains("shiki_provider_v1_packet_pattern"));
     assert!(!symbols.contains("shiki_host_v2_"));
     for domain in [
-        "crypto", "calendar", "formats", "compress", "binary", "raster", "exact",
+        "crypto", "calendar", "formats", "compress", "binary", "raster", "exact", "science",
     ] {
         assert!(
             !symbols.contains(&format!("shiki_provider_v1_packet_{domain}")),

@@ -38,7 +38,7 @@ fn main() effects { Console } {
 
 ネイティブ AOT では、システムのリンカーが Cranelift のオブジェクトと C99 ランタイム `shiki-rt` をリンクします。拡張標準ライブラリが必要な場合は Unix なら `libshiki_providers.a`、MSVC なら `shiki_providers.lib` もリンクします。Preview 1 の直接出力では必要に応じてリアクター `shiki_providers.wasm` をモジュールに組み込みます。これらの[ビルド済みプロバイダー](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md)は CLI に同梱されています。Preview 1 の直接出力を実行するには、GC・関数参照・例外を有効にした Wasmtime 51 以降を使います。
 
-[Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) は、ファイルリーダーなどの資源をネイティブコードが所有し、解放する手順を定めます。現在、ホスト用アーカイブを使うのは契約試験だけです。純粋な計算や計算系プロバイダー v1 のみを使うプログラムには、ホスト用アーカイブは不要です。
+[Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) は、ファイルリーダーなどの資源をネイティブコードが所有し、解放する手順を定めます。ファイル、ストリーム、子プロセスは C99 ランタイムが同じ規則で扱います。ホスト用アーカイブを使うのは契約試験だけで、ビルドした実行ファイルには不要です。
 
 Stage 2 は `pub macro` を定義元のスコープで展開します。`import packing as p` なら `p.round_up!(37, 8)`、`import packing.{round_up}` なら `round_up!(37, 8)` と呼び出せます。マクロを `pub import` で再公開することはできません。定義元の非公開ヘルパーマクロだけを変更した場合も、次のビルドで呼び出し側が更新されます。
 
@@ -137,6 +137,87 @@ cargo build -p shiki-cli
 cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
 ./demo
 ```
+
+## ホスト操作とポリシー
+
+Stage 2 のネイティブビルドでは、ファイル、ストリーム、環境変数、子プロセス、OS の乱数、ホストの情報、シグナルを使えます。操作の結果、エラーの文言、後始末の順序はインタプリタと同じです。権限はビルド時ではなく、実行するたびに `--policy` で渡します。
+
+```shiki
+// report.shiki
+import std.process as process
+
+async fn report() -> Result[Unit, String] effects { Async, Console, Environment, FileSystem, Process } {
+  let dir = await Fs.create_temp_dir("report-")?
+  let out = await Fs.create_writer(dir + "/lines.txt")?
+  defer { println(await Io.close(out)) }
+  let lines = await Fs.lines("input.txt")?
+  while true {
+    match await Fs.next(lines)? {
+      Some(line) => await Io.write(out, line.trim() + "\n")?,
+      None => break,
+    }
+  }
+  await Io.flush(out)?
+  await Fs.replace_text("report.txt", await Fs.read_text(dir + "/lines.txt")?)?
+  println(await Env.get("REPORT_NAME")?)
+  println(await process.run(process.command("/bin/echo").with_args(["done"]))?.stdout)
+  Ok(())
+}
+
+async fn main() effects { Async, Console, Environment, FileSystem, Process } {
+  println(await report())
+}
+```
+
+```text title="実行結果"
+Err("permission denied: Fs.create_temp_dir")
+```
+
+ポリシーがないと最初の操作で止まり、ファイルは変わりません。次のポリシーを `policy.json` に保存して実行します。
+
+```json
+{
+  "files": {"root": "data", "allow": ["read", "create", "modify"], "temp": "tmp"},
+  "environment": ["REPORT_NAME"],
+  "spawns": [{"argv": ["/bin/echo", "done"]}]
+}
+```
+
+```sh
+mkdir -p data/tmp && printf ' a \n b\n' > data/input.txt
+shiki build report.shiki --target native --pipeline core -o report
+REPORT_NAME=daily ./report --policy policy.json
+```
+
+```text
+Some("daily")
+done
+
+Ok(())
+Ok(())
+```
+
+`data/report.txt` ができ、一時ディレクトリはプログラムの終了時に消えます。
+
+| ポリシーのキー | 許可する操作 |
+| --- | --- |
+| `files`、または `read_root`・`create_root`・`modify_root` | `Fs` と、`Fs` で開いたストリームの `Io`。一時ファイルには `files.temp` |
+| `file_limit` | 1 回で読み書きする量の上限。既定は 65536 バイト |
+| `environment` | `Env.get`・`Env.list` に見せる変数名 |
+| `processes`、`spawns` | `Process.run`、`Process.spawn`。引数全体、環境変数、作業ディレクトリ、標準入力の有無まで一致する場合だけ起動 |
+| `timeout_ms` | 子プロセスを待つ時間 |
+| `system`、`signals` | `Sys.*` の項目と、`Signal.listen` で受け取るシグナル |
+| `random` | `Random.bytes`、`std.uuid`・`std.ulid`・`std.nanoid` の生成関数 |
+| `clock` | `false` で時刻の読み取りを拒否 |
+
+相対パスはポリシーファイルのあるディレクトリが基準です。未知のキーや不正な値があると、プログラムを始めずに終了コード 2 で止まります。
+
+ハンドル（`FileReader`・`FileWriter`・`FileLines` など）の複製は 1 つの読み書き位置を共有し、どれか 1 つを閉じるとすべて閉じます。閉じ忘れたハンドルと一時ファイルは、`Err`、トラップ、`Cli.exit` のどれで終わっても解放されます。ハンドル同士は比較できません。
+
+- 環境変数、OS の乱数、子プロセス、`Sys.*`、`Signal.*`、ファイルの読み取り以外の `Fs` は Linux と macOS だけで使えます。Windows のビルドは `SHK-B001` で止まります。
+- `Cli.stdin`、`Cli.read_frame`、`cli.parse`、文字コードを指定する `Fs.lines`、`Task.sleep`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。ネットワークとデータベースも使えません。`--pipeline core` では `SHK-B001` になります。
+- ネイティブのファイル操作はシンボリックリンクをたどりません。`cpu_count` は cgroup の割り当てではなく、使用できる CPU の数を返します。
+- `std.parquet`・`std.netcdf`・`std.tiff`・`std.zarr`・`std.random` の計算は計算系プロバイダーを使います。`std.columnar` と `std.hdf5` は従来どおり Python スクリプトを子プロセスで呼び出します。
 
 ## Native と WASI の実行環境
 

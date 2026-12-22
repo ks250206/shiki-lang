@@ -20,7 +20,7 @@ description: ポリシーで許可したプラットフォームやディレク�
 | `Http.shutdown(server)` | `Unit` | Network |
 | `Http.drain(server, timeout_ms)` | `Bool` | Network |
 
-これらは標準インタプリタ（`shiki run`）で使えます。ネイティブ、Wasm、JavaScript、ブラウザーのビルドでは、ビルド時に `SHK-B001` で拒否します。
+これらは標準インタプリタ（`shiki run`）で使えます。`Http` の 2 つを除き、Linux と macOS のネイティブビルド（Stage 2）でも同じポリシーで動きます。[ホスト操作とポリシー](../build/#ホスト操作とポリシー)に渡し方と違いをまとめています。Wasm、JavaScript、ブラウザーのビルドでは、ビルド時に `SHK-B001` で拒否します。
 
 ## ホストの情報を読む
 

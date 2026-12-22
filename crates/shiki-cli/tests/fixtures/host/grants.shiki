@@ -1,0 +1,55 @@
+// Try every kind of host operation and report each outcome. The policy alone
+// decides which of them may change files, start programs or read host state.
+async fn files() effects { Async, FileSystem, Console } {
+  println(await Fs.read_text("keep.txt"))
+  println(await Fs.read_bytes("keep.txt"))
+  println(await Fs.exists("keep.txt"))
+  match await Fs.metadata("keep.txt") { Ok(m) => println(m.kind), Err(e) => println(e) }
+  println(await Fs.list("."))
+  println(await Fs.open_reader("keep.txt"))
+  println(await Fs.lines("keep.txt"))
+  println(await Fs.write_text("new.txt", "new"))
+  println(await Fs.write_text("keep.txt", "lost"))
+  println(await Fs.write_bytes("new.bin", [1, 2]))
+  println(await Fs.write_text("large.txt", "x".repeat(100)))
+  println(await Fs.create_dir("dir"))
+  println(await Fs.replace_text("keep.txt", "replaced"))
+  println(await Fs.replace_bytes("other.txt", [65]))
+  println(await Fs.append_text("other.txt", "tail"))
+  println(await Fs.create_writer("other.txt"))
+  println(await Fs.append_writer("other.txt"))
+  println(await Fs.rename("other.txt", "moved.txt"))
+  println(await Fs.remove("gone.txt"))
+  println(await Fs.remove("gone.txt"))
+  println((await Fs.create_temp_dir("t-")).is_ok())
+  println((await Fs.create_temp_file("t-", ".x")).is_ok())
+  println(await Fs.write_text("../escape.txt", "no"))
+  println(await Fs.write_text("/tmp/shiki-host-escape.txt", "no"))
+  println(await Fs.write_text("link/escape.txt", "no"))
+  println((await Fs.read_text("missing.txt")).is_err())
+  println(await Fs.read_text("empty.txt"))
+  println(await Fs.read_bytes("empty.txt"))
+}
+
+async fn host() effects { Async, Process, Clock, Random, Environment, Console } {
+  println(await Process.spawn("/bin/sh", ["-c", "echo ran > ran.txt"], "", [], ""))
+  println(await Process.spawn("/bin/sh", ["-c", "echo ran > ran.txt"], "", [("A", "b")], ""))
+  println(await Process.run("/bin/sh", ["-c", "echo ran > run.txt"]))
+  println((await Clock.now_millis()).is_ok())
+  println((await Clock.monotonic_nanos()).is_ok())
+  println((await Random.bytes(4)).is_ok())
+  println(await Env.get("SHIKI_HOST_TEST"))
+  println(await Env.list())
+  println((await Sys.platform()).is_ok())
+  println((await Sys.pid()).is_ok())
+  println((await Sys.cwd()).is_ok())
+  println((await Sys.hostname()).is_ok())
+  println((await Sys.home_dir()).is_ok())
+  println((await Sys.temp_dir()).is_ok())
+  println(await Signal.listen())
+}
+
+async fn main() effects { Async, FileSystem, Process, Clock, Random, Environment, Console } {
+  await files()
+  await host()
+}

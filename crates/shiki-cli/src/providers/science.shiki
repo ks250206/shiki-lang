@@ -1,0 +1,358 @@
+module std.science
+import std.wire
+
+// Typed calls of the `science` provider: container formats, sample packing
+// and seeded random numbers. The packet layout is in the provider's
+// science/mod.rs. The readers return the value and the next position.
+
+struct Packet { data: ByteBuf }
+
+fn word(data: ByteBuf, value: Int) -> ByteBuf {
+  let mut out = data
+  for i in 0..<8 { out = out.push((value >> (8 * i)) & 255).unwrap() }
+  out
+}
+
+fn packet() -> Packet { Packet { data: ByteBuf.new() } }
+
+impl Packet {
+  fn int(self: Self, value: Int) -> Packet { Packet { data: word(self.data, value) } }
+  fn float(self: Self, value: F64) -> Packet { Packet { data: word(self.data, wire.to_word(value)) } }
+  fn bool(self: Self, value: Bool) -> Packet {
+    Packet { data: self.data.push(if value { 1 } else { 0 }).unwrap() }
+  }
+  fn text(self: Self, value: String) -> Packet {
+    Packet { data: word(self.data, value.byte_len()).extend_utf8(value) }
+  }
+  fn octets(self: Self, value: Array[Int]) -> Result[Packet, String] {
+    if value.len() > 16777216 {
+      return Err("byte limit exceeded")
+    }
+    Ok(Packet { data: word(self.data, value.len()).extend_array(value)? })
+  }
+  fn ints(self: Self, values: Array[Int]) -> Packet {
+    let mut out = word(self.data, values.len())
+    for x in values { out = word(out, x) }
+    Packet { data: out }
+  }
+  fn floats(self: Self, values: Array[F64]) -> Packet {
+    let mut out = word(self.data, values.len())
+    for x in values { out = word(out, wire.to_word(x)) }
+    Packet { data: out }
+  }
+  fn bools(self: Self, values: Array[Bool]) -> Packet {
+    let mut out = word(self.data, values.len())
+    for x in values { out = out.push(if x { 1 } else { 0 }).unwrap() }
+    Packet { data: out }
+  }
+  fn texts(self: Self, values: Array[String]) -> Packet {
+    let mut out = self.int(values.len())
+    for x in values { out = out.text(x) }
+    out
+  }
+}
+
+fn send(source: Packet, op: String) -> Result[Bytes, String] {
+  let out = wire.call_bytes("science", op, [source.data.to_bytes()])?
+  if out.at(0) != 0 {
+    return Err(text(out, 1).0)
+  }
+  Ok(out)
+}
+
+fn int(data: Bytes, at: Int) -> Int {
+  let mut n = if data.at(at + 7) < 128 { data.at(at + 7) } else { data.at(at + 7) - 256 }
+  for i in 1..<8 { n = n * 256 + data.at(at + 7 - i) }
+  n
+}
+
+fn float(data: Bytes, at: Int) -> F64 { wire.from_word(int(data, at)) }
+
+fn text(data: Bytes, at: Int) -> (String, Int) {
+  let end = at + 8 + int(data, at)
+  (data.slice(at + 8, end).unwrap().to_utf8().unwrap(), end)
+}
+
+fn octets(data: Bytes, at: Int) -> (Array[Int], Int) {
+  let end = at + 8 + int(data, at)
+  (data.slice(at + 8, end).unwrap().to_array(), end)
+}
+
+fn ints(data: Bytes, at: Int) -> (Array[Int], Int) {
+  let mut out: Array[Int] = []
+  let end = at + 8 + 8 * int(data, at)
+  let mut next = at + 8
+  while next < end {
+    out = out.push(int(data, next))
+    next += 8
+  }
+  (out, end)
+}
+
+fn floats(data: Bytes, at: Int) -> (Array[F64], Int) {
+  let mut out: Array[F64] = []
+  let end = at + 8 + 8 * int(data, at)
+  let mut next = at + 8
+  while next < end {
+    out = out.push(float(data, next))
+    next += 8
+  }
+  (out, end)
+}
+
+fn bools(data: Bytes, at: Int) -> (Array[Bool], Int) {
+  let mut out: Array[Bool] = []
+  let end = at + 8 + int(data, at)
+  for i in (at + 8)..<end { out = out.push(data.at(i) != 0) }
+  (out, end)
+}
+
+fn texts(data: Bytes, at: Int) -> (Array[String], Int) {
+  let mut out: Array[String] = []
+  let mut next = at + 8
+  for _ in 0..<int(data, at) {
+    let (value, end) = text(data, next)
+    out = out.push(value)
+    next = end
+  }
+  (out, next)
+}
+
+// ----- TIFF
+
+type Tag = (Int, Int, Array[F64], String)
+
+fn tags(data: Bytes, at: Int) -> (Array[Tag], Int) {
+  let mut out: Array[Tag] = []
+  let mut next = at + 8
+  for _ in 0..<int(data, at) {
+    let (numbers, middle) = floats(data, next + 16)
+    let (label, end) = text(data, middle)
+    out = out.push((int(data, next), int(data, next + 8), numbers, label))
+    next = end
+  }
+  (out, next)
+}
+
+pub fn tiff_decode(source: Array[Int], limit: Int) -> Result[Array[(Int, Int, Int, Int, String, Int, Int, Int, Array[Tag], Array[F64])], String] {
+  let data = send(packet().octets(source)?.int(limit), "SciFormat.tiff_decode")?
+  let mut out: Array[(Int, Int, Int, Int, String, Int, Int, Int, Array[Tag], Array[F64])] = []
+  let mut p = 9
+  for _ in 0..<int(data, 1) {
+    let (format, a) = text(data, p + 32)
+    let (tagged, b) = tags(data, a + 24)
+    let (samples, end) = floats(data, b)
+    out = out.push((int(data, p), int(data, p + 8), int(data, p + 16), int(data, p + 24), format, int(data, a), int(data, a + 8), int(data, a + 16), tagged, samples))
+    p = end
+  }
+  Ok(out)
+}
+
+pub fn tiff_decode_raw(source: Array[Int], limit: Int) -> Result[Array[(Int, Int, Int, Int, String, Int, Int, Int, Array[Tag], Array[Int])], String] {
+  let data = send(packet().octets(source)?.int(limit), "SciFormat.tiff_decode_raw")?
+  let mut out: Array[(Int, Int, Int, Int, String, Int, Int, Int, Array[Tag], Array[Int])] = []
+  let mut p = 9
+  for _ in 0..<int(data, 1) {
+    let (format, a) = text(data, p + 32)
+    let (tagged, b) = tags(data, a + 24)
+    let (samples, end) = octets(data, b)
+    out = out.push((int(data, p), int(data, p + 8), int(data, p + 16), int(data, p + 24), format, int(data, a), int(data, a + 8), int(data, a + 16), tagged, samples))
+    p = end
+  }
+  Ok(out)
+}
+
+pub fn tiff_encode_strips(pages: Array[(Int, Int, Int, Int, String, String, Array[F64], Int, F64, F64)], method: String, big: Bool) -> Result[Array[Int], String] {
+  let mut out = packet().int(pages.len())
+  for p in pages {
+    out = out.int(p.0).int(p.1).int(p.2).int(p.3).text(p.4).text(p.5).floats(p.6).int(p.7).float(p.8).float(p.9)
+  }
+  Ok(octets(send(out.text(method).bool(big), "SciFormat.tiff_encode_strips")?, 1).0)
+}
+
+pub fn tiff_encode_raw(pages: Array[(Int, Int, Int, Int, String, String, Array[Int], Int, F64, F64)], method: String, big: Bool) -> Result[Array[Int], String] {
+  let mut out = packet().int(pages.len())
+  for p in pages {
+    out = out.int(p.0).int(p.1).int(p.2).int(p.3).text(p.4).text(p.5).octets(p.6)?.int(p.7).float(p.8).float(p.9)
+  }
+  Ok(octets(send(out.text(method).bool(big), "SciFormat.tiff_encode_raw")?, 1).0)
+}
+
+// ----- Zarr samples
+
+pub fn pack(values: Array[F64], dtype: String) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().floats(values).text(dtype), "SciFormat.pack")?, 1).0)
+}
+
+pub fn unpack(source: Array[Int], dtype: String) -> Result[Array[F64], String] {
+  Ok(floats(send(packet().octets(source)?.text(dtype), "SciFormat.unpack")?, 1).0)
+}
+
+// ----- NetCDF
+
+type Attribute = (String, String, Array[F64], String)
+
+fn put_attributes(target: Packet, values: Array[Attribute]) -> Packet {
+  let mut out = target.int(values.len())
+  for a in values { out = out.text(a.0).text(a.1).floats(a.2).text(a.3) }
+  out
+}
+
+fn attributes(data: Bytes, at: Int) -> (Array[Attribute], Int) {
+  let mut out: Array[Attribute] = []
+  let mut p = at + 8
+  for _ in 0..<int(data, at) {
+    let (name, a) = text(data, p)
+    let (kind, b) = text(data, a)
+    let (numbers, c) = floats(data, b)
+    let (label, end) = text(data, c)
+    out = out.push((name, kind, numbers, label))
+    p = end
+  }
+  (out, p)
+}
+
+pub fn netcdf_decode(source: Array[Int]) -> Result[(Int, Array[(String, Int, Bool)], Array[Attribute], Array[(String, Array[Int], Array[Int], Array[Attribute], String, Array[F64], String)]), String] {
+  let data = send(packet().octets(source)?, "SciFormat.netcdf_decode")?
+  let mut dims: Array[(String, Int, Bool)] = []
+  let mut p = 17
+  for _ in 0..<int(data, 9) {
+    let (name, a) = text(data, p)
+    dims = dims.push((name, int(data, a), data.at(a + 8) != 0))
+    p = a + 9
+  }
+  let (globals, start) = attributes(data, p)
+  let mut vars: Array[(String, Array[Int], Array[Int], Array[Attribute], String, Array[F64], String)] = []
+  p = start + 8
+  for _ in 0..<int(data, start) {
+    let (name, a) = text(data, p)
+    let (ids, b) = ints(data, a)
+    let (shape, c) = ints(data, b)
+    let (atts, d) = attributes(data, c)
+    let (kind, e) = text(data, d)
+    let (numbers, f) = floats(data, e)
+    let (label, end) = text(data, f)
+    vars = vars.push((name, ids, shape, atts, kind, numbers, label))
+    p = end
+  }
+  Ok((int(data, 1), dims, globals, vars))
+}
+
+pub fn netcdf_encode(version: Int, dims: Array[(String, Int, Bool)], globals: Array[Attribute], vars: Array[(String, Array[Int], Array[Attribute], String, Array[F64], String)]) -> Result[Array[Int], String] {
+  let mut out = packet().int(version).int(dims.len())
+  for d in dims { out = out.text(d.0).int(d.1).bool(d.2) }
+  out = put_attributes(out, globals).int(vars.len())
+  for v in vars {
+    out = put_attributes(out.text(v.0).ints(v.1), v.2).text(v.3).floats(v.4).text(v.5)
+  }
+  Ok(octets(send(out, "SciFormat.netcdf_encode")?, 1).0)
+}
+
+// ----- Parquet
+
+pub fn parquet_decode(source: Array[Int]) -> Result[(Int, Array[(String, String, String, String, Bool, Array[Bool], Array[Int], Array[F64], Array[String], Array[Bool])], Array[(String, String)], String), String] {
+  let data = send(packet().octets(source)?, "SciFormat.parquet_decode")?
+  let mut columns: Array[(String, String, String, String, Bool, Array[Bool], Array[Int], Array[F64], Array[String], Array[Bool])] = []
+  let mut p = 17
+  for _ in 0..<int(data, 9) {
+    let (name, a) = text(data, p)
+    let (dtype, b) = text(data, a)
+    let (physical, c) = text(data, b)
+    let (logical, d) = text(data, c)
+    let (valid, e) = bools(data, d + 1)
+    let (whole, f) = ints(data, e)
+    let (real, g) = floats(data, f)
+    let (label, h) = texts(data, g)
+    let (flags, end) = bools(data, h)
+    columns = columns.push((name, dtype, physical, logical, data.at(d) != 0, valid, whole, real, label, flags))
+    p = end
+  }
+  let mut metadata: Array[(String, String)] = []
+  let count = int(data, p)
+  p += 8
+  for _ in 0..<count {
+    let (key, a) = text(data, p)
+    let (value, end) = text(data, a)
+    metadata = metadata.push((key, value))
+    p = end
+  }
+  Ok((int(data, 1), columns, metadata, text(data, p).0))
+}
+
+pub fn parquet_encode(columns: Array[(String, String, Bool, Array[Bool], Array[Int], Array[F64], Array[String], Array[Bool])], codec: String, dictionary: Bool, metadata: Array[(String, String)]) -> Result[Array[Int], String] {
+  let mut out = packet().int(columns.len())
+  for c in columns {
+    out = out.text(c.0).text(c.1).bool(c.2).bools(c.3).ints(c.4).floats(c.5).texts(c.6).bools(c.7)
+  }
+  out = out.text(codec).bool(dictionary).int(metadata.len())
+  for m in metadata { out = out.text(m.0).text(m.1) }
+  Ok(octets(send(out, "SciFormat.parquet_encode")?, 1).0)
+}
+
+// ----- Digests of std.ident
+
+pub fn digest_init(algorithm: String, seed: Int) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().text(algorithm).int(seed), "Digest.init")?, 1).0)
+}
+pub fn digest_update(state: Array[Int], source: Array[Int]) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().octets(state)?.octets(source)?, "Digest.update")?, 1).0)
+}
+pub fn digest_finish(state: Array[Int]) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().octets(state)?, "Digest.finish")?, 1).0)
+}
+
+// ----- Seeded random numbers. A stateful draw is followed by the new state.
+
+fn one_int(source: Packet, op: String) -> Result[(Int, Int), String] {
+  let data = send(source, op)?
+  Ok((int(data, 1), int(data, 9)))
+}
+
+fn one_float(source: Packet, op: String) -> Result[(F64, Int), String] {
+  let data = send(source, op)?
+  Ok((float(data, 1), int(data, 9)))
+}
+
+fn many_ints(source: Packet, op: String) -> Result[(Array[Int], Int), String] {
+  let data = send(source, op)?
+  let (values, at) = ints(data, 1)
+  Ok((values, int(data, at)))
+}
+
+fn many_floats(source: Packet, op: String) -> Result[(Array[F64], Int), String] {
+  let data = send(source, op)?
+  let (values, at) = floats(data, 1)
+  Ok((values, int(data, at)))
+}
+
+pub fn uniform(seed: Int, count: Int) -> Result[Array[F64], String] { Ok(fill_uniform(seed, count)?.0) }
+pub fn integers(seed: Int, count: Int, low: Int, high: Int) -> Result[Array[Int], String] { Ok(fill_integers(seed, count, low, high)?.0) }
+pub fn normal(seed: Int, count: Int, mean: F64, deviation: F64) -> Result[Array[F64], String] { Ok(fill_normal(seed, count, mean, deviation)?.0) }
+pub fn bernoulli(seed: Int, count: Int, probability: F64) -> Result[Array[Bool], String] { Ok(fill_bernoulli(seed, count, probability)?.0) }
+pub fn sample_indices(seed: Int, size: Int, count: Int) -> Result[Array[Int], String] { Ok(fill_sample_indices(seed, size, count)?.0) }
+
+pub fn next_u64(state: Int) -> Result[(Int, Int), String] { one_int(packet().int(state), "Random.next_u64") }
+pub fn next_f64(state: Int) -> Result[(F64, Int), String] { one_float(packet().int(state), "Random.next_f64") }
+pub fn next_int(state: Int, low: Int, high: Int) -> Result[(Int, Int), String] { one_int(packet().int(state).int(low).int(high), "Random.next_int") }
+pub fn next_range(state: Int, low: F64, high: F64) -> Result[(F64, Int), String] { one_float(packet().int(state).float(low).float(high), "Random.next_range") }
+pub fn next_normal(state: Int, mean: F64, deviation: F64) -> Result[(F64, Int), String] { one_float(packet().int(state).float(mean).float(deviation), "Random.next_normal") }
+pub fn next_exponential(state: Int, rate: F64) -> Result[(F64, Int), String] { one_float(packet().int(state).float(rate), "Random.next_exponential") }
+pub fn next_poisson(state: Int, lambda: F64) -> Result[(Int, Int), String] { one_int(packet().int(state).float(lambda), "Random.next_poisson") }
+pub fn next_weighted(state: Int, weights: Array[F64]) -> Result[(Int, Int), String] { one_int(packet().int(state).floats(weights), "Random.next_weighted") }
+pub fn next_bernoulli(state: Int, probability: F64) -> Result[(Bool, Int), String] {
+  let data = send(packet().int(state).float(probability), "Random.next_bernoulli")?
+  Ok((data.at(1) != 0, int(data, 2)))
+}
+
+pub fn fill_uniform(state: Int, count: Int) -> Result[(Array[F64], Int), String] { many_floats(packet().int(state).int(count), "Random.fill_uniform") }
+pub fn fill_integers(state: Int, count: Int, low: Int, high: Int) -> Result[(Array[Int], Int), String] { many_ints(packet().int(state).int(count).int(low).int(high), "Random.fill_integers") }
+pub fn fill_normal(state: Int, count: Int, mean: F64, deviation: F64) -> Result[(Array[F64], Int), String] { many_floats(packet().int(state).int(count).float(mean).float(deviation), "Random.fill_normal") }
+pub fn fill_exponential(state: Int, count: Int, rate: F64) -> Result[(Array[F64], Int), String] { many_floats(packet().int(state).int(count).float(rate), "Random.fill_exponential") }
+pub fn fill_poisson(state: Int, count: Int, lambda: F64) -> Result[(Array[Int], Int), String] { many_ints(packet().int(state).int(count).float(lambda), "Random.fill_poisson") }
+pub fn fill_weighted(state: Int, count: Int, weights: Array[F64]) -> Result[(Array[Int], Int), String] { many_ints(packet().int(state).int(count).floats(weights), "Random.fill_weighted") }
+pub fn fill_sample_indices(state: Int, size: Int, count: Int) -> Result[(Array[Int], Int), String] { many_ints(packet().int(state).int(size).int(count), "Random.fill_sample_indices") }
+pub fn fill_bernoulli(state: Int, count: Int, probability: F64) -> Result[(Array[Bool], Int), String] {
+  let data = send(packet().int(state).int(count).float(probability), "Random.fill_bernoulli")?
+  let (values, at) = bools(data, 1)
+  Ok((values, int(data, at)))
+}

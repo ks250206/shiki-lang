@@ -20,6 +20,10 @@ mod formats;
 mod pattern;
 #[cfg(feature = "raster")]
 mod raster;
+#[cfg(feature = "science")]
+mod science;
+#[cfg(feature = "science")]
+use science::value::{self, array, bytes};
 
 pub const SHIKI_PROVIDER_ABI_VERSION: u32 = 1;
 
@@ -76,7 +80,8 @@ pub unsafe extern "C" fn shiki_provider_v1_free(out: *mut Buffer) {
     feature = "calendar",
     feature = "exact",
     feature = "formats",
-    feature = "compress"
+    feature = "compress",
+    feature = "science"
 ))]
 mod abi {
     use super::{Buffer, Input};
@@ -179,6 +184,7 @@ provider!("raster", raster, shiki_provider_v1_raster);
 provider!("exact", exact, shiki_provider_v1_exact);
 provider!("formats", formats, shiki_provider_v1_formats);
 provider!("binary", binary, shiki_provider_v1_binary);
+provider!("science", science, shiki_provider_v1_science);
 
 #[cfg(all(test, panic = "unwind"))]
 #[test]
@@ -219,6 +225,7 @@ pub extern "C" fn shiki_provider_v1_alloc(len: usize) -> *mut u8 {
     feature = "compress",
     feature = "raster",
     feature = "exact",
-    feature = "binary"
+    feature = "binary",
+    feature = "science"
 ))]
 mod packet;

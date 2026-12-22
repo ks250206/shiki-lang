@@ -304,6 +304,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
                             | "binary"
                             | "raster"
                             | "exact"
+                            | "science"
                     )
                 {
                     domains.insert(domain);
@@ -364,6 +365,9 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     let mut prefix = String::new();
     if host.is_none() && imports.user_host {
         prefix.push_str("#define SHIKI_USER_HOST 1\n");
+        if native_codegen::uses_process(&input.core) {
+            prefix.push_str("#define SHIKI_HOST_PROCESS 1\n");
+        }
     }
     if host.is_none() && !capture && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1")
     {

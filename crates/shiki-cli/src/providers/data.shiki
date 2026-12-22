@@ -1,0 +1,66 @@
+// The tagged columns of to_json and from_json, written out for native code.
+fn native_values[T](series: Series[T], write: fn(T) -> Result[String, String]) -> Result[String, String] {
+  let mut values: Array[String] = []
+  for v in series.values {
+    values = values.push(match v { Some(x) => write(x)?, None => "null" })
+  }
+  Ok("[{\"name\":" + dom.native_quote(series.name) + ",\"nullable\":" + series.nullable.to_string() + ",\"values\":[" + values.join(",") + "]}]}")
+}
+
+fn native_columns(columns: Array[Column]) -> Result[String, String] {
+  let mut out: Array[String] = []
+  for c in columns {
+    out = out.push(match c {
+      Strings(s) => "{\"Strings\":" + native_values(s, fn(x: String) { Ok(dom.native_quote(x)) })?,
+      Ints(s) => "{\"Ints\":" + native_values(s, fn(x: Int) { Ok(x.to_string()) })?,
+      Floats(s) => "{\"Floats\":" + native_values(s, dom.native_float)?,
+      Bools(s) => "{\"Bools\":" + native_values(s, fn(x: Bool) { Ok(x.to_string()) })?,
+    })
+  }
+  let text = "[" + out.join(",") + "]"
+  if text.byte_len() > 16777216 {
+    return Err("output exceeds 16 MiB")
+  }
+  Ok(text)
+}
+
+fn native_series[T](payload: dom.Value, read: fn(dom.Value) -> Option[T], expected: String) -> Result[Series[T], String] {
+  let items = payload.as_array().ok_or("expected array")?
+  if items.len() != 1 {
+    return Err("expected one series")
+  }
+  let object = items[0].as_object().ok_or("expected object")?
+  for pair in object {
+    if !["name", "nullable", "values"].contains(pair.0) {
+      return Err("unknown field \"" + pair.0 + "\"")
+    }
+  }
+  let mut values: Array[Option[T]] = []
+  for v in items[0].get("values").ok_or("missing field values")?.as_array().ok_or("values: expected array")? {
+    values = values.push(if v.is_null() { None } else { Some(read(v).ok_or("values: " + expected)?) })
+  }
+  Ok(Series {
+    name: items[0].get("name").ok_or("missing field name")?.as_string().ok_or("name: expected string")?,
+    nullable: items[0].get("nullable").ok_or("missing field nullable")?.as_bool().ok_or("nullable: expected Bool")?,
+    values: values,
+  })
+}
+
+fn native_from_json(text: String) -> Result[Array[Column], String] {
+  let mut out: Array[Column] = []
+  for item in dom.parse_json(text)?.as_array().ok_or("expected array")? {
+    let pairs = item.as_object().ok_or("expected object")?
+    if pairs.len() != 1 {
+      return Err("expected one variant")
+    }
+    let (tag, payload) = pairs[0]
+    out = out.push(match tag {
+      "Strings" => Strings(native_series(payload, fn(v: dom.Value) { v.as_string() }, "expected string")?),
+      "Ints" => Ints(native_series(payload, fn(v: dom.Value) { v.as_int() }, "expected signed 64-bit integer")?),
+      "Floats" => Floats(native_series(payload, fn(v: dom.Value) { v.as_f64() }, "expected number")?),
+      "Bools" => Bools(native_series(payload, fn(v: dom.Value) { v.as_bool() }, "expected Bool")?),
+      _ => return Err("unknown variant \"" + tag + "\""),
+    })
+  }
+  Ok(out)
+}

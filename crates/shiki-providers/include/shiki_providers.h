@@ -29,6 +29,7 @@ ShikiProviderCall shiki_provider_v1_raster;
 ShikiProviderCall shiki_provider_v1_exact;
 ShikiProviderCall shiki_provider_v1_formats;
 ShikiProviderCall shiki_provider_v1_binary;
+ShikiProviderCall shiki_provider_v1_science;
 #ifdef __cplusplus
 }
 #endif

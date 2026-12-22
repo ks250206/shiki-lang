@@ -148,5 +148,11 @@ int main(void) {
     expect(CALL(binary,S("decode"),S("shift_jis"),S("\x82\xa0")),S("あ"));
     expect(CALL(binary,S("encode"),S("utf-16be"),S("あ")),S("\x30\x42"));
     ERROR(binary,S("decode"),S("utf-8"),S("\xff"));
+#define N(x) x "\0\0\0\0\0\0\0"
+    expect(CALL(science,S("SciFormat.pack"),S(N("\1") "\0\0\0\0\0\0\xf8\x3f" N("\3") "<f4")),
+           S("\0" N("\4") "\0\0\xc0\x3f"));
+    expect(CALL(science,S("SciFormat.pack"),S(N("\0") N("\1") "?")),S("\1" N("\x14") "unsupported dtype: ?"));
+    ERROR(science,S("SciFormat.pack"),S("\1"));
+    ERROR(science,S("SciFormat.unknown"),S(""));
     return 0;
 }

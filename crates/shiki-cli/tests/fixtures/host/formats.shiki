@@ -1,0 +1,50 @@
+// The file formats of the standard library through Fs, and the process
+// adapters through a stand-in for the Python scripts.
+import std.columnar as columnar
+import std.data as data
+import std.hdf5 as hdf5
+import std.netcdf as netcdf
+import std.parquet as parquet
+import std.signal as signal
+import std.tiff as tiff
+import std.time as time
+import std.zarr as zarr
+
+async fn bridges(table: data.DataFrame) -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  let bridge = columnar.Bridge { python: "/bin/sh", script: "bridge.sh" }
+  await columnar.write(bridge, table, "table.json", "table.arrow")?
+  println(await columnar.read(bridge, "table.arrow")? == table)
+  println(await columnar.read(bridge, "other"))
+  let h5 = hdf5.Bridge { python: "/bin/sh", script: "bridge.sh" }
+  let c = signal.Calibration { gain: 0.5, offset: -1.0 }
+  let start = time.parse("2026-01-01T09:00:00+09:00")?
+  let x = signal.sampled(start, time.Duration { millis: 10 }, [Some(2.0), None, Some(10.0)], "V", c)?
+  await hdf5.write(h5, x, "signal.json", "signal.h5")?
+  println(await hdf5.read(h5, "signal.h5")? == x)
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  let table = data.frame([
+    data.Strings(data.series("station", ["海", "山"])),
+    data.Ints(data.series("id", [1, 2])),
+    data.Floats(data.nullable("temp", [Some(12.0), None])),
+  ])?
+  await parquet.write_frame("t.parquet", table, parquet.default_options())?
+  println(await parquet.read_frame("t.parquet")? == table)
+  println(await parquet.read_frame("missing"))
+  let page = tiff.image(2, 1, 1, 8, tiff.SampleFormat.Unsigned, [1.0, 200.0])?
+  await tiff.write("p.tiff", [page], tiff.Compression.Uncompressed)?
+  println(await tiff.read("p.tiff")?[0].data)
+  let ds = netcdf.Dataset {
+    dimensions: [netcdf.Dimension { name: "x", length: 3, unlimited: false }],
+    variables: [netcdf.variable("v", netcdf.NcType.NcDouble, ["x"], [1.0, 2.5, -3.0])],
+    ..netcdf.dataset()
+  }
+  await netcdf.write("d.nc", ds)?
+  println(await netcdf.read("d.nc")?.variables[0])
+  let meta = zarr.array_v2([2, 2], [1, 2], "<f8", zarr.ZarrCodec.NoCodec)?
+  await zarr.write_dir("z", meta, [1.0, 2.0, 3.0, 4.0])?
+  println(await zarr.read_dir("z")?.values)
+  await bridges(table)
+}

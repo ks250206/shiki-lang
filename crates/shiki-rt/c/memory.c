@@ -57,10 +57,17 @@ struct Header {
   Slot *fields;
   size_t stride; // Physical width, also used by CLIF for array windows.
   size_t ascii_prefix; // Verified bytes from the start of a text allocation.
-#ifdef SHIKI_USER_HOST
-  FILE *reader; // Shared cursor, closed on the last release (including unwind).
-#endif
 };
+#ifdef SHIKI_USER_HOST
+// Private wrappers of host handles (ADR 0349). The only field is the opaque
+// handle word. Its owner count is the wrapper's, so the last release, also
+// while unwinding, gives the handle back exactly once.
+static const char handle_types[][16] = {
+  "<FileReader>", "<FileWriter>", "<ByteBuffer>", "<Stdin>",
+  "<Stdout>", "<Stderr>", "<FileLines>", "<CsvRecords>"
+};
+static void host_drop(uint64_t handle);
+#endif
 
 static const char short_text[] = "@short_text";
 
@@ -256,7 +263,8 @@ static void release(Frame *f, Slot *v) {
       }
     }
 #ifdef SHIKI_USER_HOST
-    if (h->reader) fclose(h->reader);
+    if ((uintptr_t)h->descriptor - (uintptr_t)handle_types < sizeof handle_types)
+      host_drop((uint64_t)h->fields[0].word);
 #endif
     if (h->descriptor == hash_tree) drop_order(((Table *)h)->order);
     else if (h->descriptor != short_text && h->descriptor != hash_node) free(h->fields);

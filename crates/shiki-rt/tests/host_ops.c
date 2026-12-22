@@ -3,6 +3,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #define SHIKI_USER_HOST
+#define SHIKI_HOST_PROCESS
 #include <time.h>
 #include <unistd.h>
 #include "../c/shiki_rt.h"
@@ -23,26 +24,304 @@ U shiki_rt_trap(Context *ctx, const Trap *trap) {
     abort();
 }
 #include "../c/host_policy.c"
+#include "../c/host_resources.c"
+#include "../c/host_files.c"
+#include "../c/host_process.c"
 #include "../c/host_ops.c"
 
-static int host_policy_accepts(const char *json) {
-    char buf[1024];
-    size_t n = strlen(json);
-    assert(n < sizeof buf);
-    memcpy(buf, json, n + 1);
-    HostPolicy policy = {0};
-    char *p = buf;
-    return policy_object(&p, &policy, 0) && policy_take(&p, 0);
+static Counts counts;
+static Frame *frame;
+static U cancel;
+static Context ctx = {.cancel = &cancel};
+enum { OUT = 8 };
+
+static void set(int slot, U kind, const char *text) {
+    release(frame, &frame->slots[slot]);
+    assert(host_bytes(frame, &frame->slots[slot], kind, text, strlen(text)));
+}
+static void number(int slot, int64_t n) {
+    release(frame, &frame->slots[slot]);
+    frame->slots[slot] = (Slot){.kind = INTEGER, .word = n};
+}
+// Perform on slots 0..n and leave the boxed Result in slot OUT.
+static U perform(const char *name, U n) {
+    Site *site = calloc(1, sizeof(Site) + n * sizeof(U) + strlen(name) + 1);
+    assert(site);
+    site->n = n;
+    site->dst = OUT;
+    for (U i = 0; i < n; ++i) site->ids[i] = i;
+    strcpy((char *)(site->ids + n), name);
+    release(frame, &frame->slots[OUT]);
+    U stopped = shiki_rt_perform(&ctx, frame, site);
+    free(site);
+    return stopped;
+}
+static Slot ok(const char *name, U n) {
+    assert(!perform(name, n));
+    Slot v = frame->slots[OUT];
+    if (v.word) {
+        Slot e = project(v, 0);
+        fprintf(stderr, "%s: %.*s\n", name, (int)e.u.len, (const char *)e.ptr);
+        abort();
+    }
+    return project(v, 0);
+}
+static void err(const char *name, U n, const char *message) {
+    assert(!perform(name, n) && frame->slots[OUT].word == 1);
+    Slot e = project(frame->slots[OUT], 0);
+    if (e.u.len != strlen(message) || memcmp(e.ptr, message, e.u.len)) {
+        fprintf(stderr, "%s: %.*s\n", name, (int)e.u.len, (const char *)e.ptr);
+        abort();
+    }
+}
+static void keep(int slot) {
+    Slot v = retain(frame, project(frame->slots[OUT], 0));
+    release(frame, &frame->slots[slot]);
+    frame->slots[slot] = v;
+}
+static int is_text(Slot v, const char *s) {
+    if (v.kind == NICHE_OPT) v = project(v, 0);
+    return v.u.len == strlen(s) && !memcmp(v.ptr, s, v.u.len);
+}
+static void text_array(int slot, const char *const *items, size_t n) {
+    release(frame, &frame->slots[slot]);
+    Header *h = allocate(frame, n, sizeof(Slot));
+    assert(h);
+    h->len = n;
+    h->depth = 1;
+    for (size_t i = 0; i < n; ++i) assert(host_bytes(frame, &h->fields[i], TEXT, items[i], strlen(items[i])));
+    frame->slots[slot] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
 }
 
-int main(void) {
-    assert(host_policy_accepts("{\"c_functions\":{}}"));
-    assert(host_policy_accepts(
+// A handle is a generation and an index. Neither a stale nor a forged one
+// reaches the row's next resource, and the last owner releases it once.
+static void handles(void) {
+    FILE *file = tmpfile();
+    assert(file && !fseek(file, 65536, SEEK_SET) && fputc(255, file) == 255 && !fflush(file));
+    rewind(file);
+    int fd = dup(fileno(file));
+    fclose(file);
+    Slot *reader = &frame->slots[0];
+    Resource *r;
+    assert(!host_open(frame, FILE_READER, fd, reader, &r));
+    uint64_t first = (uint64_t)reader->owner->fields[0].word;
+    assert(host_lookup(first, &r) == HOST_OK && r->fd == fd);
+    assert(host_lookup(0, &r) == HOST_INVALID);
+    assert(host_lookup(first + 1, &r) == HOST_INVALID);
+    assert(host_lookup(first + (UINT64_C(1) << 32), &r) == HOST_INVALID);
+    number(1, 1048576);
+    cancel = 1;
+    assert(perform("Io.read", 2) && !lseek(fd, 0, SEEK_CUR));
+    cancel = 0;
+    Slot chunk = project(ok("Io.read", 2), 0);
+    assert(chunk.kind == BYTE_ARRAY && chunk.u.len == 65536);
+    Slot alias = retain(frame, *reader);
+    release(frame, reader);
+    assert(fcntl(fd, F_GETFD) >= 0);
+    release(frame, &alias);
+    assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    assert(host_lookup(first, &r) == HOST_INVALID);
+    host_drop(first); // idempotent
+    ok("Io.buffer", 0);
+    keep(0);
+    uint64_t second = (uint64_t)reader->owner->fields[0].word;
+    assert((U)second == (U)first && second != first);
+    assert(host_lookup(second, &r) == HOST_OK && r->fd == -1);
+    // A row whose generations are used up is retired.
+    r->generation = UINT32_MAX;
+    reader->owner->fields[0].word = (int64_t)((uint64_t)UINT32_MAX << 32 | (U)second);
+    release(frame, reader);
+    ok("Io.buffer", 0);
+    keep(0);
+    assert((U)reader->owner->fields[0].word != (U)second);
+    release(frame, reader);
+    release(frame, &frame->slots[OUT]);
+    assert(resources.opened == resources.dropped);
+}
+
+static void files(void) {
+    static const unsigned char gap[] = {0, 1, 255};
+    set(0, TEXT, "a");
+    set(1, TEXT, "one\r\ntwo");
+    ok("Fs.write_text", 2);
+    err("Fs.write_text", 2, "file already exists: a");
+    ok("Fs.append_text", 2);
+    assert(is_text(ok("Fs.read_text", 1), "one\r\ntwoone\r\ntwo"));
+    ok("Fs.lines", 1);
+    keep(0);
+    assert(is_text(ok("Fs.next", 1), "one") && is_text(ok("Fs.next", 1), "twoone"));
+    ok("Fs.close", 1);
+    ok("Fs.close", 1);
+    err("Fs.next", 1, "file stream closed");
+    set(0, TEXT, "a");
+    set(1, TEXT, "123456789012345678901234567890123");
+    err("Fs.replace_text", 2, "text exceeds 32 bytes");
+    set(1, TEXT, "x,\"q\"\"r\",\"\",\n\xef\xbb\xbf");
+    ok("Fs.replace_text", 2);
+    frame->slots[1] = (release(frame, &frame->slots[1]), (Slot){.kind = CHARACTER, .word = ','});
+    frame->slots[2] = (Slot){.kind = CHARACTER, .word = '"'};
+    ok("Fs.csv", 3);
+    keep(0);
+    Slot row = project(ok("Fs.next_record", 1), 0);
+    assert(row.u.len == 4 && is_text(array_item(row, 0), "x") && is_text(array_item(row, 1), "q\"r"));
+    assert(array_item(row, 2).owner && !array_item(row, 2).u.len && !array_item(row, 3).owner);
+    assert(project(ok("Fs.next_record", 1), 0).u.len == 1);
+    assert(!ok("Fs.next_record", 1).owner);
+
+    set(0, TEXT, "b");
+    release(frame, &frame->slots[1]);
+    assert(host_bytes(frame, &frame->slots[1], BYTE_ARRAY, gap, 3));
+    ok("Fs.write_bytes", 2);
+    Slot bytes = ok("Fs.read_bytes", 1);
+    assert(bytes.u.len == 3 && !memcmp(bytes.ptr, gap, 3));
+    err("Fs.read_text", 1, "b: stream did not contain valid UTF-8");
+    set(0, TEXT, "a");
+    set(1, TEXT, "dir/a");
+    err("Fs.rename", 2, "file not found: a");
+    set(0, TEXT, "dir");
+    ok("Fs.create_dir", 1);
+    set(0, TEXT, "a");
+    ok("Fs.rename", 2);
+    set(0, TEXT, "dir/");
+    err("Fs.remove", 1, "directory not empty: dir/");
+    assert(ok("Fs.metadata", 1).u.len == 3);
+    set(0, TEXT, ".");
+    Slot names = ok("Fs.list", 1);
+    assert(names.u.len == 2 && is_text(array_item(names, 0), "b") && is_text(array_item(names, 1), "dir"));
+    err("Fs.remove", 1, "cannot modify the granted root");
+    set(0, TEXT, "../a");
+    err("Fs.exists", 1, "expected a relative path inside the granted directory");
+    set(0, TEXT, "missing/a");
+    assert(!ok("Fs.exists", 1).word);
+    set(0, TEXT, "b/a");
+    err("Fs.exists", 1, "not a directory: b/a");
+
+    // A writer flushes on its last release, and a rejected write keeps it open.
+    set(0, TEXT, "log");
+    ok("Fs.create_writer", 1);
+    keep(0);
+    set(1, TEXT, "0123456789");
+    for (int i = 0; i < 3; ++i) ok("Io.write", 2);
+    err("Io.write", 2, "file would exceed 32 bytes");
+    release(frame, &frame->slots[0]);
+    release(frame, &frame->slots[OUT]);
+    set(0, TEXT, "log");
+    assert(ok("Fs.read_text", 1).u.len == 30);
+
+    ok("Io.buffer", 0);
+    keep(0);
+    set(1, TEXT, "ab\r\ncd");
+    ok("Io.write", 2);
+    assert(is_text(ok("Io.read_line", 1), "ab") && is_text(ok("Io.contents", 1), "cd"));
+    number(1, 'd');
+    number(2, 1);
+    err("Io.read_until", 3, "delimiter not found within 1 bytes");
+    err("Io.read_line", 1, "stream closed");
+
+    set(0, TEXT, "t");
+    set(1, TEXT, ".x");
+    assert(is_text(ok("Fs.create_temp_dir", 1), "tmp/area/t1"));
+    assert(is_text(ok("Fs.create_temp_file", 2), "tmp/area/t2.x"));
+    set(0, TEXT, "tmp//area/./t1/");
+    ok("Fs.remove_temp", 1);
+    err("Fs.remove_temp", 1, "expected a path returned by Fs.create_temp_dir or Fs.create_temp_file");
+}
+
+static void facts(void) {
+    number(0, 0);
+    assert(ok("Random.bytes", 1).u.len == 0);
+    number(0, 65536);
+    assert(ok("Random.bytes", 1).u.len == 65536);
+    number(0, 65537);
+    err("Random.bytes", 1, "expected a random byte count of 0..65536");
+    Slot id = ok("Uuid.v4", 0);
+    assert(id.u.len == 36 && ((const char *)id.ptr)[14] == '4');
+    setenv("SHIKI_B", "2", 1);
+    unsetenv("SHIKI_A");
+    set(0, TEXT, "SHIKI_A");
+    assert(!ok("Env.get", 1).owner);
+    set(0, TEXT, "PATH");
+    err("Env.get", 1, "permission denied: Env.get");
+    Slot list = ok("Env.list", 0);
+    assert(list.u.len == 1 && is_text(project(array_item(list, 0), 1), "2"));
+    assert(ok("Sys.platform", 0).u.len == 4 && ok("Sys.pid", 0).word == getpid());
+    err("Sys.hostname", 0, "permission denied: Sys.hostname");
+    number(0, INT64_MAX - 1);
+    number(1, INT64_MAX);
+    set(2, TEXT, "p");
+    ok("Cli.progress", 3);
+}
+
+static void processes(void) {
+    static const char *const pair[] = {"-c", "cat; echo $K >&2; exit 3"};
+    static const char *const slow[] = {"5"}, *const flood[] = {"-c", "yes 0123456789"};
+    err("Process.run", 0 + 2, "permission denied: Process.run");
+    set(0, TEXT, "/bin/sh");
+    text_array(1, pair, 2);
+    set(2, TEXT, "input");
+    text_array(4, NULL, 0);
+    Slot swap = frame->slots[3];
+    frame->slots[3] = frame->slots[4];
+    frame->slots[4] = swap;
+    set(4, TEXT, "");
+    err("Process.spawn", 5, "permission denied: Process.spawn");
+    static const char *const kv[] = {"K", "v"};
+    text_array(5, kv, 2);
+    frame->slots[5].kind = VARIANT;
+    Header *env = allocate(frame, 1, sizeof(Slot));
+    assert(env);
+    env->len = 1;
+    env->fields[0] = take(&frame->slots[5]);
+    release(frame, &frame->slots[3]);
+    frame->slots[3] = (Slot){.kind = ARRAY, .owner = env, .ptr = env->fields, .u.len = 1};
+    Slot done = ok("Process.spawn", 5);
+    assert(project(done, 0).word == 3 && is_text(project(done, 1), "input") && is_text(project(done, 2), "v\n"));
+    text_array(1, flood, 2);
+    err("Process.run", 2, "output exceeds 1024 bytes");
+    set(0, TEXT, "/bin/sleep");
+    text_array(1, slow, 1);
+    err("Process.run", 2, "timeout or cancellation");
+    set(0, TEXT, "/shiki/missing");
+    text_array(1, NULL, 0);
+    err("Process.run", 2, "No such file or directory (os error 2)");
+    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+    ok("Signal.listen", 0);
+    raise(SIGHUP);
+    raise(SIGTERM);
+    assert(is_text(ok("Signal.next", 0), "terminate") && is_text(ok("Signal.next", 0), "hangup"));
+}
+
+static const char policy[] =
+    "{\"files\":{\"root\":\".\",\"allow\":[\"read\",\"create\",\"modify\"],\"temp\":\"./tmp/area\"},"
+    "\"file_limit\":32,\"random\":true,\"environment\":[\"SHIKI_B\",\"SHIKI_A\",\"SHIKI_B\"],"
+    "\"system\":[\"platform\",\"pid\"],\"signals\":[\"hangup\",\"terminate\"],\"timeout_ms\":500,"
+    "\"receive_limit\":1024,\"processes\":[[\"/bin/sh\",\"-c\",\"yes 0123456789\"],[\"/bin/sleep\",\"5\"],"
+    "[\"/shiki/missing\"]],\"spawns\":[{\"argv\":[\"/bin/sh\",\"-c\",\"cat; echo $K >&2; exit 3\"],"
+    "\"stdin\":true,\"env\":{\"K\":\"v\"}}]}";
+
+static int accepts(const char *text) {
+    FILE *file = fopen("policy.json", "w");
+    assert(file && fputs(text, file) >= 0 && !fclose(file));
+    static char name[] = "app", option[] = "--policy", path[] = "./policy.json";
+    char *argv[] = {name, option, path, NULL};
+    int valid = host_start(3, argv);
+    assert(!remove("policy.json"));
+    return valid;
+}
+
+// #601. The runtime checks the shape of the C imports beside its own grants.
+static void c_imports(void) {
+    assert(accepts("{\"c_functions\":{}}"));
+    assert(accepts(
         "{\"clock\":true,\"c_functions\":{"
         "\"identity\":{\"library\":\"fixture.so\",\"params\":[\"Int\"],\"result\":\"Int\"},"
-        "\"total\":{\"library\":\"fixture.so\",\"params\":[\"Array[F64]\",\"F64\"],\"result\":\"F64\"}}}"));
-    const char *invalid[] = {
+        "\"total\":{\"library\":\"fixture.so\",\"params\":[\"Array[F64]\",\"F64\"],\"result\":\"F64\"}},"
+        "\"system\":[\"pid\"]}"));
+    assert(grants.clock_allowed && grants.facts == 4);
+    static const char *const invalid[] = {
         "{\"c_functions\":[]}",
+        "{\"c_functions\":{\"f\":{}}}",
+        "{\"c_functions\":{},\"c_functions\":{}}",
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[]}}}",
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"extra\":1}}}",
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"library\":\"b.so\",\"params\":[],\"result\":\"Int\"}}}",
@@ -52,46 +331,42 @@ int main(void) {
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":false}}}",
         "{\"files\":{\"root\":\".\",\"allow\":[\"read\"],\"c_functions\":{}}}",
     };
-    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
-        assert(!host_policy_accepts(invalid[i]));
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) assert(!accepts(invalid[i]));
+    host_finish();
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2 && !chdir(argv[1]));
     assert(host_start(0, NULL));
     assert(host_argc == 0 && !host_argv);
-    Counts counts = {0};
-    Frame *frame = calloc(1, sizeof(Frame) + 3 * sizeof(Slot));
+    frame = calloc(1, sizeof(Frame) + (OUT + 1) * sizeof(Slot));
     assert(frame);
     frame->counts = &counts;
-    Header *cursor = allocate(frame, 1, sizeof(Slot));
-    assert(cursor);
-    cursor->descriptor = reader_type;
-    cursor->reader = tmpfile();
-    assert(cursor->reader);
-    int fd = fileno(cursor->reader);
-    assert(!fseek(cursor->reader, 65536, SEEK_SET));
-    assert(fputc(255, cursor->reader) == 255);
-    rewind(cursor->reader);
-    Slot *reader = &frame->slots[0];
-    *reader = (Slot){.kind = RECORD, .owner = cursor};
-    frame->slots[1] = (Slot){.kind = INTEGER, .word = 1048576};
-    Site *site = calloc(1, sizeof(Site) + 2 * sizeof(U) + sizeof("Io.read"));
-    assert(site);
-    site->n = site->dst = 2;
-    site->ids[1] = 1;
-    strcpy((char *)(site->ids + 2), "Io.read");
-
-    U cancel = 1;
-    Context ctx = {.cancel = &cancel};
-    assert(shiki_rt_perform(&ctx, frame, site));
-    assert(!ftell(cursor->reader) && !frame->slots[2].owner);
-    cancel = 0;
-    assert(!shiki_rt_perform(&ctx, frame, site));
-    Slot chunk = project(project(frame->slots[2], 0), 0);
-    assert(chunk.kind == BYTE_ARRAY && chunk.u.len == 65536);
-    release(frame, &frame->slots[2]);
-    Slot alias = retain(frame, *reader);
-    release(frame, reader);
-    assert(fcntl(fd, F_GETFD) >= 0);
-    release(frame, &alias);
-    assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    handles();
+    host_finish();
+    static const char *const invalid[] = {
+        "{\"files\":{\"root\":\".\"}}", "{\"files\":{\"root\":\".\",\"allow\":[]}}",
+        "{\"files\":{\"root\":\".\",\"allow\":[\"read\"]},\"read_root\":\".\"}",
+        "{\"create_root\":\"missing\"}", "{\"random\":1}", "{\"random\":true,\"random\":true}",
+        "{\"system\":[\"uptime\"]}", "{\"signals\":[\"hangup\",\"hangup\"]}", "{\"spawns\":[{}]}",
+        "{\"spawns\":[{\"argv\":[\"/a\"],\"shell\":true}]}", "{\"processes\":[\"/a\"]}",
+        "{\"receive_limit\":524289}", "{\"receive_limit\":4294967297}", "{\"timeout_ms\":0}", "{\"network\":[]}", "{\"processes\":[[\"/a\"]", "[]", ""
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) assert(!accepts(invalid[i]));
+    assert(accepts("{\"spawns\":[],\"processes\":[],\"environment\":[],\"system\":[],\"signals\":[]}"));
+    host_finish();
+    assert(accepts(policy));
+    files();
+    for (int i = 0; i <= OUT; ++i) release(frame, &frame->slots[i]);
+    facts();
+    for (int i = 0; i <= OUT; ++i) release(frame, &frame->slots[i]);
+    text_array(1, NULL, 0);
+    set(0, TEXT, "relative");
+    processes();
+    for (int i = 0; i <= OUT; ++i) release(frame, &frame->slots[i]);
+    assert(resources.opened == resources.dropped);
+    host_finish();
+    assert(!rmdir("tmp/area") && !rmdir("tmp"));
     Site *cell = calloc(1, sizeof(Site) + 2 * sizeof(U) + sizeof("Cell.replace"));
     assert(cell);
     cell->n = 1;
@@ -128,6 +403,5 @@ int main(void) {
     for (size_t i = 0; i < 3; i++) release(frame, &frame->slots[i]);
     free(cell);
     assert(counts.alloc_count == counts.free_count);
-    free(site);
     free(frame);
 }

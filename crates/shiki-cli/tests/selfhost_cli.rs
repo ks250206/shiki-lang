@@ -5,6 +5,9 @@
 mod assertions;
 #[path = "selfhost_link/capture.rs"]
 mod capture;
+#[cfg(unix)]
+#[path = "selfhost/host_ops.rs"]
+mod host_ops;
 #[path = "selfhost/native_host.rs"]
 mod native_host;
 #[path = "selfhost/stage1.rs"]
@@ -291,7 +294,21 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert_eq!(notes[1]["code"], "SHK-B005");
     assert_eq!(notes[1]["copy"]["reason"], "used-later");
 
+    // A checkout with the native provider archive can exercise the full
+    // workloads too. The smaller parity suites always run.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let archive = if cfg!(target_env = "msvc") {
+        "shiki_providers.lib"
+    } else {
+        "libshiki_providers.a"
+    };
+    let providers = root.join("target/release").join(archive).is_file();
     native_host::check(&dir, &src, &exe, || {
+        success(build(&[], "core", true));
+        event("core", "core");
+    });
+    #[cfg(unix)]
+    host_ops::check(&dir, &src, &exe, providers, || {
         success(build(&[], "core", true));
         event("core", "core");
     });
@@ -356,15 +373,7 @@ async fn main() effects { Async, Console } {
         );
     }
 
-    // A checkout with the native provider archive can exercise the full
-    // workload too. The smaller parity suite above always runs.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let archive = if cfg!(target_env = "msvc") {
-        "shiki_providers.lib"
-    } else {
-        "libshiki_providers.a"
-    };
-    if root.join("target/release").join(archive).is_file() {
+    if providers {
         let bench = root.join("benchmarks/langarena").canonicalize().unwrap();
         let runner = dir.join("langarena.exe");
         let cases: Value =
@@ -447,6 +456,23 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
             .contains("Task.join")
     );
     assert_eq!(fs::read(&object).unwrap(), bytes);
+    // Buffers need no effect of their own. A batch worker still cannot use
+    // them, because the native scheduler runs only pure workers.
+    let worker = r#"async fn size(x: Int) -> Result[Int, String] effects { Async } {
+  let b = await Io.buffer()?
+  await Io.write(b, "a".repeat(x))?
+  Ok(await Io.contents(b)?.len())
+}
+async fn main() effects { Async, Console } {
+  println(await Task.all([1, 2], 2, fn(x: Int) { size(x) }))
+}"#;
+    fs::write(&src, worker).unwrap();
+    assert_eq!(build(&[], "core", true).status.code(), Some(1));
+    let row = event("core", "unsupported");
+    let feature = row["feature"].as_str().unwrap();
+    assert!(feature.contains("effectful Task.all worker"), "{row}");
+    assert_eq!(row["span"]["startByte"], worker.find("fn(x: Int)").unwrap());
+    fs::write(&src, input).unwrap();
     let unsupported = build(&explain, "core", true);
     assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
     let row = event("core", "unsupported");

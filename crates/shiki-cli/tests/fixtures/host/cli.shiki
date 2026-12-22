@@ -1,0 +1,27 @@
+// std.cli without a terminal: arguments, lines of standard input, a table
+// and progress on standard error.
+import std.cli as cli
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(await cli.args()?.len())
+  let parsed = cli.parse_flags(["-v", "--unit=mV", "--jobs", "2", "a", "--", "-b"], ["jobs"])?
+  println(parsed)
+  println(parsed.has_flag("v"))
+  println(parsed.option("unit"))
+  let mut rows: Array[Array[String]] = []
+  while true {
+    match await cli.read_line()? {
+      Some(line) => { rows = rows.push([rows.len().to_string(), line]) },
+      None => break,
+    }
+  }
+  println(cli.format_table(["番号", "line"], rows)?)
+  println(await cli.is_terminal("stdout"))
+  println(await cli.is_terminal("nope"))
+  println(await cli.color("x", "red"))
+  println(await cli.progress(1, 2, "half"))
+  println(await cli.progress(3, 2, "half"))
+  await cli.stderr("警告")?
+  await cli.exit(3)
+  Ok(())
+}

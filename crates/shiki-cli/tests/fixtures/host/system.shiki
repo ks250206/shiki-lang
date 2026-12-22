@@ -1,0 +1,44 @@
+// Facts about the host. The output only depends on the policy and on
+// SHIKI_HOST_TEST, so it can be compared with the interpreter.
+import std.env as env
+import std.sys as sys
+import std.uuid as uuid
+import std.ulid as ulid
+import std.nanoid as nanoid
+
+async fn random() -> Result[Unit, String] effects { Async, Clock, Random, Console } {
+  let bytes = await Random.bytes(32)?
+  println(bytes.len())
+  println(bytes != await Random.bytes(32)?)
+  println(await Random.bytes(0))
+  println(await Random.bytes(-1))
+  let a = await uuid.v4()?
+  let text = uuid.format(a)
+  println(text.len().to_string() + text.substring(14, 15).unwrap())
+  println(text != uuid.format(await uuid.v4()?))
+  let millis = await Clock.now_millis()?
+  println(uuid.v7(millis, await Random.bytes(10)?).is_ok())
+  let first = await ulid.new()?
+  println(ulid.format(first).len())
+  println(await nanoid.new()?.len())
+  println(await nanoid.generate("ab", 5)?.len())
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Environment, Random, Console } {
+  println(await env.get("SHIKI_HOST_TEST"))
+  println(await env.get("SHIKI_HOST_MISSING"))
+  println(await env.get("PATH"))
+  println(await env.get_or("SHIKI_HOST_MISSING", "default"))
+  println(await env.require("SHIKI_HOST_MISSING"))
+  println(await env.get_int("SHIKI_HOST_TEST"))
+  println(await env.list())
+  println(await sys.platform())
+  println(await sys.pid()? > 0)
+  println(await sys.cwd())
+  println(await sys.hostname())
+  println(await sys.home_dir())
+  println(await sys.temp_dir())
+  println(await random())
+  Ok(())
+}

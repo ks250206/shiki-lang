@@ -1,5 +1,20 @@
 use shiki_rt::{HEADER, SHIKI_RT_ABI_VERSION, check_abi};
 
+// The C harnesses, optionally under ASan and UBSan (SHIKI_RT_SANITIZE=1).
+#[cfg(unix)]
+fn cc() -> std::process::Command {
+    let mut cc = std::process::Command::new("cc");
+    if std::env::var("SHIKI_RT_SANITIZE").as_deref() == Ok("1") {
+        cc.args([
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+        ]);
+    }
+    cc
+}
+
 #[test]
 fn no_compiler_or_provider_dependencies() {
     let tree = std::process::Command::new(env!("CARGO"))
@@ -62,7 +77,7 @@ fn scalar_boundaries() {
 fn formatting_tree_keys_can_exceed_collection_depth() {
     use std::process::Command;
     let exe = std::env::temp_dir().join(format!("shiki-tree-keys-{}", std::process::id()));
-    let built = Command::new("cc")
+    let built = cc()
         .args([
             "-std=c99",
             "-I",
@@ -85,7 +100,7 @@ fn formatting_tree_keys_can_exceed_collection_depth() {
 fn string_growth_and_segmented_frames() {
     use std::process::Command;
     let exe = std::path::Path::new(env!("OUT_DIR")).join("hotpaths");
-    let built = Command::new("cc")
+    let built = cc()
         .args([
             "-std=c99",
             "-I",
@@ -103,10 +118,10 @@ fn string_growth_and_segmented_frames() {
 
 #[cfg(unix)]
 #[test]
-fn reader_cancellation_chunk_limit_and_last_release() {
+fn host_operations_follow_the_policy_and_release_every_resource() {
     use std::process::Command;
     let exe = std::path::Path::new(env!("OUT_DIR")).join("host_ops");
-    let built = Command::new("cc")
+    let built = cc()
         .args([
             "-std=c99",
             "-I",
@@ -119,7 +134,11 @@ fn reader_cancellation_chunk_limit_and_last_release() {
         .output()
         .unwrap();
     assert!(built.status.success(), "{built:?}");
-    assert!(Command::new(exe).status().unwrap().success());
+    let dir = std::env::temp_dir().join(format!("shiki-host-ops-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let result = Command::new(exe).arg(&dir).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.status.success(), "{result:?}");
 }
 
 #[cfg(unix)]
@@ -127,7 +146,7 @@ fn reader_cancellation_chunk_limit_and_last_release() {
 fn native_counts_and_worker_cleanup() {
     use std::process::Command;
     let exe = std::path::Path::new(env!("OUT_DIR")).join("counts");
-    let built = Command::new("cc")
+    let built = cc()
         .args([
             "-std=c99",
             "-I",
@@ -149,7 +168,7 @@ fn native_counts_and_worker_cleanup() {
 fn tensor_kernels_preserve_values_and_diagnostics() {
     use std::process::Command;
     let exe = std::path::Path::new(env!("OUT_DIR")).join("tensor");
-    let built = Command::new("cc")
+    let built = cc()
         .args([
             "-std=c99",
             "-I",

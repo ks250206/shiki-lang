@@ -26,7 +26,7 @@ The release CLI uses the self-hosted Stage 2 compiler for native builds. For dev
 
 For native AOT, the system linker combines Cranelift objects with the C99 runtime `shiki-rt`. When a program needs extended standard library providers, the CLI links `libshiki_providers.a` on Unix or `shiki_providers.lib` on MSVC. For direct Preview 1 output it links the `shiki_providers.wasm` reactor into the module as needed. These [prebuilt providers](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md) ship with the CLI. Direct Preview 1 modules require Wasmtime 51+ with GC, function references and exceptions enabled.
 
-[Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) defines how native code owns and closes resources such as file readers. Only the conformance tests use the host archive today. Pure computation and programs using only the v1 computational providers need no host archive.
+[Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) defines how native code owns and closes resources such as file readers. The C99 runtime applies the same rules to files, streams and child processes. Only the conformance tests use the host archive. Executables do not need it.
 
 Stage 2 expands a `pub macro` in its defining module’s scope. Use `p.round_up!(37, 8)` after `import packing as p`, or `round_up!(37, 8)` after `import packing.{round_up}`. You cannot re-export a macro with `pub import`. Changing only a private helper macro in the defining module also invalidates cached builds of its callers.
 
@@ -136,6 +136,87 @@ cargo build -p shiki-cli
 cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
 ./demo
 ```
+
+## Host operations and policies
+
+Stage 2 native builds support files, streams, environment variables, child processes, OS randomness, host facts and signals. Results, error messages and cleanup order match the interpreter. Grants are never part of the build. Pass them with `--policy` on every run.
+
+```shiki
+// report.shiki
+import std.process as process
+
+async fn report() -> Result[Unit, String] effects { Async, Console, Environment, FileSystem, Process } {
+  let dir = await Fs.create_temp_dir("report-")?
+  let out = await Fs.create_writer(dir + "/lines.txt")?
+  defer { println(await Io.close(out)) }
+  let lines = await Fs.lines("input.txt")?
+  while true {
+    match await Fs.next(lines)? {
+      Some(line) => await Io.write(out, line.trim() + "\n")?,
+      None => break,
+    }
+  }
+  await Io.flush(out)?
+  await Fs.replace_text("report.txt", await Fs.read_text(dir + "/lines.txt")?)?
+  println(await Env.get("REPORT_NAME")?)
+  println(await process.run(process.command("/bin/echo").with_args(["done"]))?.stdout)
+  Ok(())
+}
+
+async fn main() effects { Async, Console, Environment, FileSystem, Process } {
+  println(await report())
+}
+```
+
+```text title="Output"
+Err("permission denied: Fs.create_temp_dir")
+```
+
+Without a policy the first operation fails and no file changes. Save the grants as `policy.json` and run the program again.
+
+```json
+{
+  "files": {"root": "data", "allow": ["read", "create", "modify"], "temp": "tmp"},
+  "environment": ["REPORT_NAME"],
+  "spawns": [{"argv": ["/bin/echo", "done"]}]
+}
+```
+
+```sh
+mkdir -p data/tmp && printf ' a \n b\n' > data/input.txt
+shiki build report.shiki --target native --pipeline core -o report
+REPORT_NAME=daily ./report --policy policy.json
+```
+
+```text
+Some("daily")
+done
+
+Ok(())
+Ok(())
+```
+
+The run writes `data/report.txt` and removes the temporary directory on exit.
+
+| Policy key | Allows |
+| --- | --- |
+| `files`, or `read_root`, `create_root` and `modify_root` | `Fs`, and `Io` on streams opened by `Fs`. Temporary entries also need `files.temp` |
+| `file_limit` | Maximum bytes for one read or write, 65536 by default |
+| `environment` | Variable names visible to `Env.get` and `Env.list` |
+| `processes`, `spawns` | `Process.run` and `Process.spawn`. The full argument list, environment, working directory and use of standard input must match |
+| `timeout_ms` | Time to wait for a child process |
+| `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
+| `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |
+| `clock` | `false` rejects clock reads |
+
+Relative paths start at the directory of the policy file. An unknown key or invalid value stops the program with status 2 before `main` starts.
+
+Copies of a handle such as `FileReader`, `FileWriter` or `FileLines` share one position, and closing one closes all of them. Open handles and temporary entries are released whether the program ends with `Err`, a trap or `Cli.exit`. Handles have no equality.
+
+- Environment variables, OS randomness, child processes, `Sys.*`, `Signal.*` and `Fs` operations other than reading files require Linux or macOS. Windows builds report `SHK-B001`.
+- `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding, `Task.sleep`, `std.sys.with_temp_dir`, test handlers, networking and databases are not available. With `--pipeline core` they report `SHK-B001`.
+- Native file operations never follow symbolic links. `cpu_count` is the number of usable CPUs and ignores cgroup quotas.
+- `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. `std.columnar` and `std.hdf5` still run their Python scripts as child processes.
 
 ## Native and WASI tool requirements
 

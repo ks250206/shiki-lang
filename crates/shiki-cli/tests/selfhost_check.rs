@@ -2767,3 +2767,82 @@ fn imported_macro_diagnostics() {
     let failures = compare(&names, &packages);
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// Issue #583. Host streams are opaque: Reader and Writer select the
+/// operations, and equality, text, codecs and keys are not available.
+#[test]
+fn host_handles() {
+    let with = |head: &str, body: &str| {
+        format!(
+            "struct Box {{ r: FileReader }}\n{head}\n\
+             async fn main() -> Result[Unit, String] effects {{ Async, FileSystem, Console, Environment, Process }} {{\n  \
+             let r = await Fs.open_reader(\"a\")?\n  let w = await Fs.create_writer(\"b\")?\n  {body}\n  Ok(())\n}}"
+        )
+    };
+    let read = "async fn read[R: Reader](r: R) -> Result[Option[String], String] effects { Async } { await Io.read_line(r) }";
+    let mut cases = vec![
+        with(
+            "",
+            "let lines = await Fs.lines(\"a\")?\n  println(await Fs.next(lines)?)\n  await Fs.close(lines)?",
+        ),
+        with(
+            "",
+            "println(await Io.read_until(r, 10, 64)?)\n  await Io.write(w, \"a\")?\n  await Io.write(w, [1])?\n  await Io.flush(w)?\n  await Io.close(w)?",
+        ),
+        with(
+            read,
+            "println(await read(r)?)\n  println(await read(await Io.stdin()?)?)\n  println(await read(await Io.buffer()?)?)",
+        ),
+        with(
+            "",
+            "println(await Sys.platform()? == await Sys.platform()?)\n  println(await Fs.metadata(\"a\")? == await Fs.metadata(\"b\")?)",
+        ),
+        with(
+            "",
+            "let m: Map[String, FileReader] = Map.new().insert(\"r\", r)\n  println(m)",
+        ),
+        // A source declaration may use the name of a handle.
+        "struct Platform { x: Int }\nstruct Stdin { p: Platform }\nfn f() -> Int { Stdin { p: Platform { x: 1 } }.p.x }".into(),
+    ];
+    let accepted = cases.len();
+    for body in [
+        "println(r == r)",
+        "println(w != w)",
+        "println([r] == [r])",
+        "println((r, 1) == (r, 1))",
+        "println(Some(r) == None)",
+        "println(Box { r } == Box { r })",
+        "println([r].contains(r))",
+        "println(await Io.stdout()? == await Io.stdout()?)",
+        "println(await Io.buffer()? == await Io.buffer()?)",
+        "println(await Fs.lines(\"a\")? == await Fs.lines(\"a\")?)",
+        "println(r.to_string())",
+        "println(r.path)",
+        "let m: Map[Int, FileReader] = Map.new()\n  println(m.contains_value(r))",
+        "println(await Sys.platform()?.cores)",
+        "println((await Fs.metadata(\"a\")?).nope)",
+        "await Io.write(r, \"x\")?",
+        "println(await Io.read(w, 1)?)",
+        "println(await Io.read(r, \"x\")?)",
+        "println(await Io.read(r)?)",
+        "await Io.write(w, 1)?",
+        "println(await Fs.next(r)?)",
+        "println(await read(w)?)",
+        "println(await Clock.now_millis()?)",
+        "println(await Random.bytes(1)?)",
+    ] {
+        cases.push(with(read, body));
+    }
+    cases.push(format!(
+        "{read}\nasync fn go(r: FileReader) -> Result[Option[String], String] effects {{ Async }} {{ await read(r) }}"
+    ));
+    cases.push(
+        "async fn go(r: Stdin) -> Result[Option[String], String] effects { Async, FileSystem } { await Io.read_line(r) }".into(),
+    );
+    for (i, src) in cases.iter().enumerate() {
+        let report = reference(&vec![("@".into(), src.clone())]);
+        assert_eq!(report.starts_with('!'), i >= accepted, "{src} {report}");
+    }
+    let cases: Vec<&str> = cases.iter().map(String::as_str).collect();
+    assert_same(&cases);
+}
