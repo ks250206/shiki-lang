@@ -11,6 +11,7 @@ Only the standard library is used. A check lists every problem it finds and exit
 import argparse
 import collections
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -592,7 +593,7 @@ def evaluate(entry, raw, ref, source=""):
     elif not compare["exit"]:
         why = f"exit {ran['exit']} for {ref['exit']}, " + (f"{got['code']}: {got['message']}" if got else "no diagnostic")
     elif not compare["stdout"]:
-        why = "stdout differs"
+        why = "stdout differs" + first_difference(ran.get("stdout") or "", ref.get("stdout") or "")
     elif not compare["diagnostic"]:
         part = ("code" if not (got and want) or got["code"] != want["code"] else
                 "file" if got.get("file") != want.get("file") else
@@ -605,6 +606,15 @@ def evaluate(entry, raw, ref, source=""):
     else:
         why = "stderr differs"
     return "mismatch", "run: " + why, compare
+
+
+def first_difference(got, want):
+    """The first line that differs. It tells one cause of wrong output from another, so that a new one is
+    not counted under a known one."""
+    for a, b in itertools.zip_longest(got.splitlines(), want.splitlines()):
+        if a != b:
+            return f": {a if a is None else a[:80]!r} for {b if b is None else b[:80]!r}"
+    return ""
 
 
 def engine_error(text):

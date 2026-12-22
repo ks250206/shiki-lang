@@ -606,6 +606,17 @@ class Evaluation(unittest.TestCase):
         self.raw["run"]["stderr"] = "CompileError: invalid opcode"
         self.assertStatus("invalid_artifact")
 
+    def test_wrong_output_shows_its_first_difference(self):
+        self.ref.update(stdout="1\n[3, 2]\n", stdoutSha256=NOTHING)
+        self.raw["run"]["stdout"] = "1\n[2, 3]\n"
+        self.assertEqual(self.verdict()[1], "run: stdout differs: '[2, 3]' for '[3, 2]'")
+        self.raw["run"]["stdout"] = "1\n"
+        self.assertEqual(self.verdict()[1], "run: stdout differs: None for '[3, 2]'")
+        rules = matrix.load(matrix.ROOT / matrix.CLASSES)
+        self.assertEqual(matrix.classify(self.verdict()[1], rules), "unassigned")
+        self.assertEqual(matrix.classify("run: stdout differs: '0.3000000000000000' for '0.30000000000000004'", rules),
+                         "float-text")
+
     def failing(self):
         """A run and a reference that end in the same runtime error."""
         diag = {"code": "SHK-R002", "message": "division by zero", "file": "a.shiki", "startByte": 4, "endByte": 9}
