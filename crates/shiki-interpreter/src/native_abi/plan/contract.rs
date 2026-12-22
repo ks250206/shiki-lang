@@ -363,6 +363,7 @@ fn events(c: &Case, saved: &Set, heap: &Set) -> Vec<String> {
 fn staged(c: &Case, verified: &Verified<'_>) -> Vec<String> {
     if c.name == "handler" {
         // A logical capture contract, still outside the native subset.
+        assert!(read_only_params(&c.p.functions[0]).is_empty());
         assert!(lower_staged(verified).is_err());
         return vec![];
     }
@@ -397,10 +398,14 @@ fn staged(c: &Case, verified: &Verified<'_>) -> Vec<String> {
     elide_rc(&mut plan);
     verify_plan(&plan).unwrap();
     match c.name {
-        "duplicate" => assert_eq!(
-            plan.functions[0].blocks[2].exits[0].args,
-            [Action::Retain(ValueId(3)); 2]
-        ),
+        "duplicate" => {
+            let edge = &mut plan.functions[0].blocks[2].exits[0];
+            assert_eq!(edge.args, [Action::Retain(ValueId(3)); 2]);
+            // A TailJump uses the same source-wide mask as an ordinary edge.
+            edge.args[1] = Action::Move(ValueId(3));
+            edge.cleanup.clear();
+            assert_eq!(verify_plan(&plan), Err("repeated edge move"));
+        }
         "swap" => assert_eq!(
             plan.functions[0].blocks[2].exits[0].args,
             [Action::Move(ValueId(3)), Action::Move(ValueId(2))]
@@ -413,13 +418,22 @@ fn staged(c: &Case, verified: &Verified<'_>) -> Vec<String> {
                     .iter()
                     .all(|t| t.allocations + t.retains == t.releases)
             );
+            if c.name == "branch" {
+                // A free read keeps its slot. Inventing a scratch copy and a
+                // matching decrement balances on paper but has no emitter.
+                let edge = &mut plan.functions[0].blocks[ENTRY.0].exits[0];
+                assert_eq!(edge.explicit, 0);
+                edge.args[0] = Action::Retain(ValueId(1));
+                edge.cleanup.push(Action::Release(ValueId(1)));
+                assert_eq!(verify_plan(&plan), Err("changed implicit slot"));
+            }
             if c.name == "call_unwind" {
                 // A normal-only last-use pass would move v0 into the call.
                 let last = seq::last_uses(&c.p.functions[0]);
                 assert!(!last[CUT.0][0].contains(&ValueId(0)));
                 assert_eq!(
                     plan.functions[0].blocks[1].steps[0].args,
-                    [Action::Retain(ValueId(0))]
+                    [Action::Borrow(ValueId(0))]
                 );
                 assert!(
                     paths

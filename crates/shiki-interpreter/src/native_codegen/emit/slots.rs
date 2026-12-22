@@ -1019,7 +1019,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     // when the call site also passes that argument as a caller-pinned Borrow.
     let borrows: Vec<_> = params
         .iter()
-        .map(|v| u8::from(plan.entry_borrows.contains(v)))
+        .map(|v| u8::from(plan.accepts_pin(*v)))
         .collect();
     // The trusted prelude implements sorted maps and sets by inserting into
     // immutable arrays. Fuse the two range copies and concatenation only in

@@ -149,14 +149,40 @@ impl Run {
         if frame.declaration || frame.blocks.is_empty() {
             return Err("declaration call");
         }
-        if !args.iter().map(|a| a.1).eq(frame
-            .params
+        let entry = &frame.blocks[0].inputs;
+        let mut pins = std::collections::BTreeSet::new();
+        for ((&v, &mode), &(_, owned)) in entry
             .iter()
-            .filter(|m| **m != PassMode::Immediate)
-            .map(|m| *m == PassMode::Own))
+            .zip(frame.params.iter().filter(|m| **m != PassMode::Immediate))
+            .zip(&args)
         {
-            return Err("argument ownership");
+            if mode == PassMode::Own && !owned && frame.rc_elision && frame.read_only.contains(&v) {
+                pins.insert(v);
+            } else if owned != (mode == PassMode::Own) {
+                return Err("argument ownership");
+            }
         }
+        // A conditional slot holds either an owned reference or a pin for
+        // the whole call. Frame cleanup clears a pin without decrementing it.
+        let cleanup = |actions: &[Action]| {
+            actions
+                .iter()
+                .copied()
+                .filter(|a| !matches!(a, Action::Release(v) if pins.contains(v)))
+                .collect::<Vec<_>>()
+        };
+        let unwind = |run: &mut Self, slots: &Slots, inputs: &[ValueId]| {
+            inputs
+                .iter()
+                .map(|v| {
+                    if pins.contains(v) {
+                        slots.get(v).copied().ok_or("missing unwind pin")
+                    } else {
+                        Ok(run.retain_inputs(slots, &[*v])?[0])
+                    }
+                })
+                .collect::<Check<Vec<_>>>()
+        };
         let mut index = 0;
         'blocks: loop {
             self.blocks += 1;
@@ -164,12 +190,18 @@ impl Run {
                 return Err("verification block bound");
             }
             let b = &frame.blocks[index];
-            if args.len() != b.inputs.len() || (index != 0 && args.iter().any(|a| !a.1)) {
+            if args.len() != b.inputs.len()
+                || (index != 0
+                    && args
+                        .iter()
+                        .zip(&b.inputs)
+                        .any(|(a, v)| !a.1 && !pins.contains(v)))
+            {
                 return Err("block inputs");
             }
             let mut slots: Slots = b.inputs.iter().copied().zip(args).collect();
             if index == 0 && self.choose() {
-                self.finish(f, &mut slots, &frame.entry_failure)?;
+                self.finish(f, &mut slots, &cleanup(&frame.entry_failure))?;
                 return Ok(None);
             }
             for s in &b.steps {
@@ -247,11 +279,11 @@ impl Run {
                 let Some(result) = result else {
                     if let Some(h) = b.unwind {
                         index = h.0;
-                        args = self.retain_inputs(&slots, &frame.blocks[index].inputs)?;
-                        self.finish(f, &mut slots, &s.failure)?;
+                        args = unwind(self, &slots, &frame.blocks[index].inputs)?;
+                        self.finish(f, &mut slots, &cleanup(&s.failure))?;
                         continue 'blocks;
                     }
-                    self.finish(f, &mut slots, &s.failure)?;
+                    self.finish(f, &mut slots, &cleanup(&s.failure))?;
                     return Ok(None);
                 };
                 if result.len() != usize::from(frame.values[&s.result].mode(false) == PassMode::Own)
@@ -269,8 +301,8 @@ impl Run {
             let e = &b.exits[choice];
             if let (Destination::Trap, Some(h)) = (e.target, b.unwind) {
                 index = h.0;
-                args = self.retain_inputs(&slots, &frame.blocks[index].inputs)?;
-                self.finish(f, &mut slots, &e.cleanup)?;
+                args = unwind(self, &slots, &frame.blocks[index].inputs)?;
+                self.finish(f, &mut slots, &cleanup(&e.cleanup))?;
                 continue;
             }
             args = vec![];
@@ -278,8 +310,17 @@ impl Run {
                 let selector = b.selector.ok_or("missing switch owner")?;
                 args = self.retain_inputs(&slots, &vec![selector; e.projected])?;
             }
-            args.extend(self.apply(f, &mut slots, &e.args)?);
-            self.finish(f, &mut slots, &e.cleanup)?;
+            for (i, &action) in e.args.iter().enumerate() {
+                if i >= e.explicit
+                    && let Action::Move(v) = action
+                    && pins.contains(&v)
+                {
+                    args.push(slots.remove(&v).ok_or("missing implicit pin")?);
+                } else {
+                    args.extend(self.apply(f, &mut slots, &[action])?);
+                }
+            }
+            self.finish(f, &mut slots, &cleanup(&e.cleanup))?;
             match e.target {
                 Destination::Block(id) => index = id.0,
                 Destination::Trap => return Ok(None),

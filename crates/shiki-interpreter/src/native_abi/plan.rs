@@ -31,6 +31,9 @@ pub struct Frame {
     /// entry block, and Borrow on every indirect boundary. At runtime the frame
     /// additionally requires the call site to pass that argument as Borrow.
     pub entry_borrows: Vec<ValueId>,
+    /// Own slots that can also accept a caller pin. Own remains the default
+    /// (including last-use moves). A borrowed slot clears without decrement.
+    pub(super) read_only: Set,
     pub result: PassMode,
     pub values: BTreeMap<ValueId, Repr>,
     pub entry_failure: Vec<Action>,
@@ -54,7 +57,19 @@ pub struct Step {
     pub(super) operands: Vec<ValueId>,
     pub args: Vec<Action>,
     pub failure: Vec<Action>,
+    /// One per heap argument of a direct call, after RC elision.
+    pub call_reasons: Vec<CallReason>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallReason {
+    DeclaredBorrow,
+    Duplicate,
+    LastUse,
+    RequiresOwner,
+    PinnedRead,
+    UnwindPinnedRead,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
     Call(FnId),
@@ -79,6 +94,8 @@ pub struct Transfer {
     pub args: Vec<Action>,
     pub cleanup: Vec<Action>,
     pub(super) projected: usize,
+    // The remaining operands are implicit, unchanged slots, never scratch.
+    pub(super) explicit: usize,
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Destination {
@@ -278,8 +295,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
     let edge = |e: &core::Edge| (Destination::Block(e.target), e.args.clone());
     let t = b.terminator.as_ref().expect("verified");
     let exits = match &t.kind {
-        // A tail edge moves its arguments exactly as a jump does (ADR 0281);
-        // `native_codegen::check` still refuses to emit one.
+        // A tail edge stages its arguments exactly as a jump does (ADR 0281).
         Exit::Jump(e) | Exit::TailJump(e) => vec![edge(e)],
         Exit::Branch { then_, else_, .. } => vec![edge(then_), edge(else_)],
         Exit::Return(v) => vec![(Destination::Return, vec![*v])],
@@ -403,6 +419,7 @@ fn block(
             _ => before,
         };
         steps.push(Step {
+            call_reasons: vec![],
             last_projection: matches!(kind, Kind::Project { checked: false })
                 && params.first().is_some_and(|(v, _)| last[v] == i),
             result,
@@ -435,6 +452,7 @@ fn block(
             );
             Transfer {
                 projected: b.projected[i],
+                explicit: b.explicit[i],
                 target,
                 operands,
                 args,
@@ -451,9 +469,116 @@ fn block(
     }
 }
 
+/// A positive list over verified Core, before e.g. Perform and intrinsics
+/// collapse into Kind::Read. Only free uses of the original SSA slot may
+/// cross a block boundary. No phi, projection of an owner, call or capture.
+pub(super) fn read_only_params(f: &core::Function) -> Set {
+    #[cfg(not(target_family = "wasm"))]
+    if f.parallel_leaf() {
+        return Set::new();
+    }
+    if f.declaration.is_some() || f.lifted.is_some() || f.signature.effects != Effects::default() {
+        return Set::new();
+    }
+    let mut candidates: Set = f.blocks[0]
+        .params
+        .iter()
+        .zip(&f.signature.params)
+        .filter(|(d, p)| {
+            !p.local
+                && match &d.ty {
+                    IrTy::String | IrTy::StrView => true,
+                    IrTy::Array(t) | IrTy::Slice(t) => {
+                        matches!(**t, IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::Char)
+                    }
+                    _ => false,
+                }
+        })
+        .map(|(d, _)| d.id)
+        .collect();
+    let mut read = Set::new();
+    for b in &f.blocks {
+        if candidates.is_empty() {
+            break;
+        }
+        let exit = &b.terminator.as_ref().expect("verified").kind;
+        if matches!(exit, Exit::TailJump(_)) {
+            return Set::new();
+        }
+        for v in seq::exit_uses(exit) {
+            candidates.remove(&v);
+        }
+        for i in &b.instructions {
+            match &i.op {
+                Op::Length(v) | Op::ByteLength(v) | Op::Index(v, _) => {
+                    read.insert(*v);
+                }
+                Op::Perform(..) | Op::Handle(..) => return Set::new(),
+                op => {
+                    for v in seq::operands(op) {
+                        candidates.remove(&v);
+                    }
+                }
+            }
+        }
+    }
+    candidates.retain(|v| read.contains(v));
+    candidates
+}
+
+impl Frame {
+    pub(crate) fn accepts_pin(&self, v: ValueId) -> bool {
+        self.entry_borrows.contains(&v) || (self.rc_elision && self.read_only.contains(&v))
+    }
+}
+
+/// A non-repeated Retain at a direct call leaves the caller slot intact
+/// through both continuations. Never turn a Move into a longer-lived pin.
+fn elide_call(step: &mut Step, contract: &[bool], handler: &[ValueId]) {
+    use CallReason::*;
+    step.call_reasons = step
+        .args
+        .iter_mut()
+        .enumerate()
+        .map(|(i, a)| {
+            let v = step.operands[i];
+            if step.operands.iter().filter(|&&w| w == v).count() > 1 {
+                Duplicate
+            } else if *a == Action::Move(v) {
+                LastUse
+            } else if !contract[i] {
+                if *a == Action::Borrow(v) {
+                    DeclaredBorrow
+                } else {
+                    RequiresOwner
+                }
+            } else {
+                *a = Action::Borrow(v);
+                if handler.contains(&v) {
+                    UnwindPinnedRead
+                } else {
+                    PinnedRead
+                }
+            }
+        })
+        .collect();
+}
+
 /// Cancel a staging retain and its source cleanup on the same exit.
 /// No instruction, poll or failure can intervene between these actions.
 pub fn elide_rc(plan: &mut Plan) {
+    let contracts: Vec<Vec<_>> = plan
+        .functions
+        .iter()
+        .map(|f| {
+            f.blocks
+                .first()
+                .into_iter()
+                .flat_map(|b| &b.inputs)
+                .map(|v| f.read_only.contains(v))
+                .collect()
+        })
+        .collect();
     for frame in &mut plan.functions {
         frame.rc_elision = true;
         frame.entry_borrows = entry_borrows(frame);
@@ -466,6 +591,11 @@ pub fn elide_rc(plan: &mut Plan) {
             })
             .collect();
         for (block, handler) in frame.blocks.iter_mut().zip(handlers) {
+            for step in &mut block.steps {
+                if let Kind::Call(id) = step.kind {
+                    elide_call(step, &contracts[id.0], &handler);
+                }
+            }
             for edge in &mut block.exits {
                 let mut seen = Set::new();
                 let repeated: Set = edge
@@ -588,6 +718,7 @@ pub(crate) fn lower_profile(
             frames.push(Frame {
                 rc_elision: false,
                 declaration: true,
+                read_only: Set::new(),
                 params: modes[i].clone(),
                 boundaries: vec![],
                 entry_borrows: vec![],
@@ -654,6 +785,7 @@ pub(crate) fn lower_profile(
         frames.push(Frame {
             rc_elision: false,
             declaration: false,
+            read_only: read_only_params(f),
             params: modes[i].clone(),
             boundaries: vec![],
             entry_borrows: vec![],
@@ -665,6 +797,7 @@ pub(crate) fn lower_profile(
     }
     for (target, boundary) in boundaries(program, &modes) {
         let frame: &mut Frame = &mut frames[target.0];
+        frame.read_only.clear();
         if !frame.boundaries.contains(&boundary) {
             frame.boundaries.push(boundary);
         }

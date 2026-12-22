@@ -1,0 +1,19 @@
+fn keep(a: Array[Int], b: Array[Int]) -> Array[Int] {
+  assert a[0] == b[0]
+  b
+}
+fn change(a: Slice[Int], b: Slice[Int], mut xs: Array[Int]) -> Array[Int] {
+  xs[1] = 99
+  assert a[1] == 2 && b[0] == 2
+  xs
+}
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let ys = keep(xs, xs)
+  let a = ys.view(0, 2)
+  let b = ys.view(1, 3)
+  let zs = change(a, b, ys)
+  println(a)
+  println(b)
+  println(zs)
+}

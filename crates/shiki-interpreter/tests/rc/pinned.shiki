@@ -1,0 +1,12 @@
+fn read(xs: Array[Int], i: Int) -> Int {
+  if i < xs.len() { xs[i] } else { 0 }
+}
+fn main() effects { Console } {
+  let xs = [1, 2, 3, 4]
+  let mut total = 0
+  for i in 0..<100000 {
+    total += read(xs, i % 4)
+  }
+  println(total)
+  println(xs)
+}

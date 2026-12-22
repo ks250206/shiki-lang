@@ -506,6 +506,9 @@ fn rc_elision_matches_legacy_on_both_backends() {
         "rc/defer_trap",
         "rc/switch_move",
         "rc/borrow_trap",
+        "rc/pinned",
+        "rc/unwind_pin",
+        "rc/shared_pin",
         "native_cases/dyn",
         "native_cases/swaps",
         "native_cases/recursion",
@@ -549,6 +552,7 @@ fn rc_elision_matches_legacy_on_both_backends() {
                     | "rc/cleanup"
                     | "rc/defer_trap"
                     | "rc/borrow_trap"
+                    | "rc/unwind_pin"
                     | "native_cases/recursion"
             ),
             "{expected:?}"
