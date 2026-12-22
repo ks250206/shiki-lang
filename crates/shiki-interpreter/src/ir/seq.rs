@@ -361,7 +361,7 @@ pub(super) fn local_escapes(
 }
 
 /// Every use of a value by an exit.
-fn exit_uses(kind: &Exit) -> Vec<ValueId> {
+pub(crate) fn exit_uses(kind: &Exit) -> Vec<ValueId> {
     match kind {
         Exit::Return(v) => vec![*v],
         Exit::Jump(e) | Exit::TailJump(e) => e.args.clone(),

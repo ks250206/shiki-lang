@@ -412,6 +412,179 @@ fn promote(f: Function) -> Function {
   compact(Function { blocks, kind: ir.FunctionKind.Plain, captures: [], signature, ..f }, Map.new(), Map.new())
 }
 
+// Native AOT runs the corresponding pass in verify_aot_counted after
+// decoding Core. This path serves the self-hosted JS and Wasm backends.
+fn depth_leaf(t: ir.Ty) -> Bool {
+  t == ir.Ty.Int || t == ir.Ty.Bool || t == ir.Ty.Unit || t == ir.Ty.Char || t == ir.Ty.F64 || t == ir.Ty.F32 || t == ir.Ty.String || t == ir.Ty.StrView || t == ir.Ty.Octets
+}
+
+fn matches_adt(t: ir.Ty) -> Bool { match t { ir.Ty.Adt(_, _) => true, _ => false, } }
+
+fn shallow(t: ir.Ty) -> Bool {
+  match t { ir.Ty.Array(x) => depth_leaf(x), ir.Ty.Slice(x) => depth_leaf(x), _ => depth_leaf(t), }
+}
+
+// Tag -1 denotes a record (including tuples). Keep the defining
+// instructions in source order, but index their results by declaration.
+type Parts = Map[Int, (Int, Array[Int])]
+
+fn parts(op: Op) -> Option[(Int, Array[Int])] {
+  match op {
+    Op.Record(fs) => {
+      let mut xs = Array.filled(fs.len(), 0)
+      for (k, x) in fs { xs[k] = x }
+      Some((-1, xs))
+    },
+    Op.Variant(k, xs) => Some((k, xs)),
+    _ => None,
+  }
+}
+
+fn expanded(e: Edge, forwarded: Parts) -> Edge {
+  let mut args: Array[Int] = []
+  for v in e.args {
+    args = match forwarded.get(v) { Some((_, xs)) => args.concat(xs), None => args.push(v), }
+  }
+  Edge { args, ..e }
+}
+
+fn scalar_exit(t: Exit, split: Parts, forwarded: Parts) -> Exit {
+  match t {
+    Exit.Jump(e) => Exit.Jump(expanded(e, forwarded)),
+    Exit.Branch(v, a, b) => Exit.Branch(v, expanded(a, forwarded), expanded(b, forwarded)),
+    Exit.Switch(v, cases, fallback) => {
+      if let Some((tag, xs)) = split.get(v) {
+        for c in cases {
+          if c.variant == tag {
+            return Exit.Jump(Edge { args: xs.concat(c.edge.args), ..c.edge })
+          }
+        }
+        return Exit.Jump(fallback.unwrap())
+      }
+      t
+    },
+    _ => t,
+  }
+}
+
+fn scalarize(f: Function) -> Function {
+  if f.blocks.is_empty() || verify.reach(f.blocks, [0], true).contains(false) {
+    return f
+  }
+  let counts = uses(f)
+  let mut ts: Map[Int, ir.Ty] = Map.new()
+  let mut regions: Ids = Map.new()
+  let mut reads: Ids = Map.new()
+  let mut constructors: Parts = Map.new()
+  let mut region = 0
+  let mut ends: Ids = Map.new()
+  for (n, b) in f.blocks.iter().enumerate() {
+    region += 1
+    for p in b.params {
+      ts = ts.insert(p.id, p.ty)
+      regions = regions.insert(p.id, region)
+    }
+    for i in b.instructions {
+      if ir.behavior(i.op) == Behavior.Effect { region += 1 } else if let Op.Call(_, _, _) = i.op { region += 1 }
+      ts = ts.insert(i.result.id, i.result.ty)
+      regions = regions.insert(i.result.id, region)
+      if let Some(pair) = parts(i.op) { constructors = constructors.insert(i.result.id, pair) }
+      let v = match i.op { Op.Field(x, _) => x, Op.IsVariant(x, _) => x, _ => -1, }
+      if regions.get(v) == Some(region) { reads = reads.insert(v, reads.get(v).unwrap_or(0) + 1) }
+    }
+    if let Exit.Switch(v, _, _) = b.terminator.unwrap().kind {
+      if regions.get(v) == Some(region) { reads = reads.insert(v, reads.get(v).unwrap_or(0) + 1) }
+    }
+    ends = ends.insert(n, region)
+  }
+  if constructors.is_empty() {
+    return f
+  }
+  let mut safe: Parts = Map.new()
+  let mut split: Parts = Map.new()
+  for v in constructors {
+    let pair = constructors.get(v).unwrap()
+    let mut ok = true
+    for x in pair.1 { if !shallow(ts.get(x).unwrap()) { ok = false } }
+    if ok {
+      safe = safe.insert(v, pair)
+      if counts.get(v) == reads.get(v) { split = split.insert(v, pair) }
+    }
+  }
+  let mut next = ts.len()
+  let mut forwarded: Parts = Map.new()
+  let mut blocks: Array[Block] = []
+  for (n, b) in f.blocks.iter().enumerate() {
+    let mut params: Array[Definition] = []
+    for (k, p) in b.params.iter().enumerate() {
+      if n == 0 || !matches_adt(p.ty) || counts.get(p.id) != reads.get(p.id) {
+        params = params.push(p)
+        continue
+      }
+      let mut incoming: Array[Int] = []
+      let mut tag = -2
+      let mut ok = true
+      for (m, pred) in f.blocks.iter().enumerate() {
+        let t = pred.terminator.unwrap().kind
+        for e in edges(t) {
+          if e.target != n { continue }
+          if let Exit.Switch(_, _, _) = t { ok = false;
+            continue
+          }
+          if let Exit.TailJump(_) = t { ok = false;
+            continue
+          }
+          let v = e.args[k]
+          if let Some(pair) = safe.get(v) {
+            if counts.get(v) != Some(1) || regions.get(v) != ends.get(m) || (tag != -2 && tag != pair.0) { ok = false }
+            tag = pair.0
+            incoming = incoming.push(v)
+          } else { ok = false }
+        }
+      }
+      if !ok || incoming.is_empty() {
+        params = params.push(p)
+        continue
+      }
+      let mut ids: Array[Int] = []
+      for x in safe.get(incoming[0]).unwrap().1 {
+        ids = ids.push(next)
+        params = params.push(Definition { id: next, ty: ts.get(x).unwrap(), span: p.span })
+        next += 1
+      }
+      split = split.insert(p.id, (tag, ids))
+      for x in incoming { forwarded = forwarded.insert(x, safe.get(x).unwrap()) }
+    }
+    blocks = blocks.push(Block { params, ..b })
+  }
+  if split.is_empty() {
+    return f
+  }
+  let mut aliases: Ids = Map.new()
+  let mut result: Array[Block] = []
+  for b in blocks {
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      if split.contains_key(i.result.id) || forwarded.contains_key(i.result.id) { continue }
+      if let Op.Field(v, k) = i.op {
+        if let Some((_, xs)) = split.get(v) {
+          aliases = aliases.insert(i.result.id, xs[k])
+          continue
+        }
+      }
+      let mut op = i.op
+      if let Op.IsVariant(v, k) = i.op {
+        if let Some((tag, _)) = split.get(v) { op = Op.Literal(Literal.Bool(tag == k)) }
+      }
+      instructions = instructions.push(Instruction { op, ..i })
+    }
+    let t = b.terminator.unwrap()
+    let terminator = Some(ir.Terminator { kind: scalar_exit(t.kind, split, forwarded), ..t })
+    result = result.push(Block { instructions, terminator, ..b })
+  }
+  unreachable_blocks(compact(Function { blocks: result, ..f }, aliases, Map.new()))
+}
+
 fn escape(p: Program) -> Program {
   let mut constructors: Ids = Map.new()
   for f in p.functions {
@@ -423,7 +596,8 @@ fn escape(p: Program) -> Program {
   }
   let mut functions: Array[Function] = []
   let mut promoted: Set[Int] = Set.new()
-  for f in p.functions {
+  for original in p.functions {
+    let f = scalarize(original)
     let defs = definitions(f)
     let counts = uses(f)
     let mut calls: Map[Int, (Int, Array[Int])] = Map.new()

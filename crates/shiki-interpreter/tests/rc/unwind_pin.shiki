@@ -1,0 +1,6 @@
+fn at(xs: Array[Int], i: Int) -> Int { xs[i] }
+fn main() effects { Console } {
+  let xs = [41, 42]
+  errdefer { println(xs) }
+  println(at(xs, 3))
+}

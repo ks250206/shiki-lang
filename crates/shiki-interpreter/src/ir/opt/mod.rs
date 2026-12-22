@@ -12,6 +12,7 @@ mod escape;
 pub mod fusion;
 mod inline;
 pub mod metrics;
+mod sroa;
 mod tco;
 
 pub use const_fold::fold_constants;
@@ -469,7 +470,13 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
         OptPass::BoundsCheckElim => bounds::run(program) != 0,
         OptPass::ConstFold => const_fold::fold_constants(program),
         OptPass::UnreachableBlocks => dce::eliminate_unreachable_blocks(program),
-        OptPass::EscapeAnalysis => escape::localize(program),
+        OptPass::EscapeAnalysis => {
+            let mut changed = escape::localize(program);
+            for f in &mut program.functions {
+                changed |= sroa::run(f);
+            }
+            changed
+        }
         OptPass::DeadValueElim => dce::eliminate_dead_values(program),
     }
 }

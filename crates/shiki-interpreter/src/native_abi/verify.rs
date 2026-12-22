@@ -61,8 +61,84 @@ fn heap(types: &Types, v: ValueId) -> Result<bool, &'static str> {
     Ok(types.get(&v.0).ok_or("unknown value")?.mode(false) == PassMode::Own)
 }
 
+/// Independently reconstruct last uses from the plan operands. In particular,
+/// a forged Borrow + matching reason must not extend a final Move. A failed
+/// poll or call still reads the original handler inputs before any staging.
+fn verify_pins(
+    plan: &Plan,
+    block: &Block,
+    handler: &[ValueId],
+    signatures: &[Vec<PassMode>],
+) -> Check {
+    use CallReason::*;
+    let mut later: HashSet<_> = block
+        .exits
+        .iter()
+        .flat_map(|e| &e.operands)
+        .chain(&block.selector)
+        .chain(handler)
+        .copied()
+        .collect();
+    for s in block.steps.iter().rev() {
+        if s.last_projection
+            && (!matches!(s.kind, Kind::Project { checked: false })
+                || !matches!(&s.operands[..], [v] if !later.contains(v)))
+        {
+            return Err("premature projection release");
+        }
+        if let Kind::Call(id) = s.kind {
+            let target = plan.functions.get(id.0).ok_or("unknown callee")?;
+            let modes = &signatures[id.0];
+            if s.call_reasons.len() != modes.len() || s.operands.len() != modes.len() {
+                return Err("call reason arity");
+            }
+            let mut seen = HashSet::new();
+            let repeated: HashSet<_> = s
+                .operands
+                .iter()
+                .filter(|v| !seen.insert(**v))
+                .copied()
+                .collect();
+            for (k, (&v, &mode)) in s.operands.iter().zip(modes).enumerate() {
+                let reason = if repeated.contains(&v) {
+                    Duplicate
+                } else if mode == PassMode::Borrow {
+                    DeclaredBorrow
+                } else if !later.contains(&v) && s.args.get(k) == Some(&Action::Move(v)) {
+                    LastUse
+                } else if target.rc_elision
+                    && target
+                        .blocks
+                        .first()
+                        .and_then(|b| b.inputs.get(k))
+                        .is_some_and(|p| target.read_only.contains(p))
+                {
+                    // A local parameter can itself be a caller pin. Such a
+                    // slot has no release in the (independently checked)
+                    // failure list and never had a movable reference.
+                    if !later.contains(&v) && s.failure.contains(&Action::Release(v)) {
+                        return Err("unpinned read");
+                    }
+                    if handler.contains(&v) {
+                        UnwindPinnedRead
+                    } else {
+                        PinnedRead
+                    }
+                } else {
+                    RequiresOwner
+                };
+                if s.call_reasons[k] != reason {
+                    return Err("call reason mismatch");
+                }
+            }
+        }
+        later.extend(&s.operands);
+    }
+    Ok(())
+}
+
 /// Check once per block, in expected linear time in plan size (including
-/// explicit failure lists). Calls assume only the target signature. The
+/// explicit failure lists). Calls check the target signature and pin contract. The
 /// verified Core operand IDs are kept separately from the proposed actions.
 pub fn verify_plan(plan: &Plan) -> Check {
     use PassMode::{Borrow, Immediate, Own};
@@ -125,7 +201,33 @@ pub fn verify_plan(plan: &Plan) -> Check {
                 return Err("unsound entry borrow");
             }
         }
+        // A conditional Own slot may contain a pin. The only permitted
+        // "move" of such a slot is the logical transfer to itself in the
+        // implicit live-in suffix. No scratch copy or ownership change occurs.
+        for v in &frame.read_only {
+            if !frame.boundaries.is_empty()
+                || !entry
+                    .inputs
+                    .iter()
+                    .zip(&signatures[index])
+                    .any(|(w, m)| w == v && *m == Own)
+            {
+                return Err("invalid read-only parameter");
+            }
+        }
         for (i, b) in frame.blocks.iter().enumerate() {
+            let handler = match b.unwind {
+                Some(h) => frame
+                    .blocks
+                    .get(h.0)
+                    .ok_or("unknown handler")?
+                    .inputs
+                    .as_slice(),
+                None => &[],
+            };
+            if frame.rc_elision {
+                verify_pins(plan, b, handler, &signatures)?;
+            }
             let mut slots = Slots::default();
             for (j, &v) in b.inputs.iter().enumerate() {
                 if !heap(&types, v)? || slots.owned.contains(&v.0) || slots.borrowed.contains(&v.0)
@@ -143,6 +245,11 @@ pub fn verify_plan(plan: &Plan) -> Check {
             }
             for s in &b.steps {
                 let owns = heap(&types, s.result)?;
+                if s.operands.iter().any(|v| frame.read_only.contains(v))
+                    && (owns || !matches!(s.kind, Kind::Read | Kind::Project { checked: true }))
+                {
+                    return Err("escaping read-only parameter");
+                }
                 let mut modes = vec![];
                 match s.kind {
                     Kind::Call(id) | Kind::Dyn(id) => {
@@ -163,6 +270,16 @@ pub fn verify_plan(plan: &Plan) -> Check {
                             modes.push(Borrow);
                         }
                         modes.extend_from_slice(&signatures[id.0]);
+                        if frame.rc_elision && matches!(s.kind, Kind::Call(_)) {
+                            for (mode, reason) in modes.iter_mut().zip(&s.call_reasons) {
+                                if matches!(
+                                    reason,
+                                    CallReason::PinnedRead | CallReason::UnwindPinnedRead
+                                ) {
+                                    *mode = Borrow;
+                                }
+                            }
+                        }
                     }
                     Kind::Closure => {
                         if s.operands.first().and_then(|v| types.get(&v.0)) != Some(&Repr::Closure)
@@ -196,13 +313,11 @@ pub fn verify_plan(plan: &Plan) -> Check {
                     return Err("duplicate result");
                 }
             }
-            if let Some(h) = b.unwind {
-                for v in &frame.blocks.get(h.0).ok_or("unknown handler")?.inputs {
-                    if !b.inputs.contains(v)
-                        || !(slots.owned.contains(&v.0) || slots.borrowed.contains(&v.0))
-                    {
-                        return Err("missing unwind owner");
-                    }
+            for v in handler {
+                if !b.inputs.contains(v)
+                    || !(slots.owned.contains(&v.0) || slots.borrowed.contains(&v.0))
+                {
+                    return Err("missing unwind owner");
                 }
             }
             if let Some(v) = b.selector
@@ -215,6 +330,13 @@ pub fn verify_plan(plan: &Plan) -> Check {
                 return Err("terminator");
             }
             for e in &b.exits {
+                if e.explicit > e.operands.len()
+                    || e.operands[..e.explicit]
+                        .iter()
+                        .any(|v| frame.read_only.contains(v))
+                {
+                    return Err("invalid staged operand");
+                }
                 let count = match e.target {
                     Destination::Block(id) => {
                         if id.0 == 0 {
@@ -222,12 +344,27 @@ pub fn verify_plan(plan: &Plan) -> Check {
                         }
                         let dest = frame.blocks.get(id.0).ok_or("unknown block")?;
                         let inputs = dest.inputs.get(e.projected..).ok_or("payload arity")?;
+                        if inputs.get(e.explicit..) != Some(&e.operands[e.explicit..])
+                            || e.operands
+                                .iter()
+                                .enumerate()
+                                .skip(e.explicit)
+                                .any(|(i, &v)| {
+                                    frame.read_only.contains(&v)
+                                        && e.args.get(i) != Some(&Action::Move(v))
+                                })
+                        {
+                            return Err("changed implicit slot");
+                        }
                         for (v, w) in e.operands.iter().zip(inputs) {
                             if types.get(&v.0) != types.get(&w.0) {
                                 return Err("edge representation");
                             }
                         }
                         inputs.len()
+                    }
+                    _ if e.projected != 0 || e.explicit != e.operands.len() => {
+                        return Err("exit staging");
                     }
                     Destination::Return => usize::from(frame.result == Own),
                     Destination::Trap => 0,
@@ -268,6 +405,10 @@ pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) 
     for (frame, func) in plan.functions.iter().zip(funcs) {
         if frame.declaration {
             continue;
+        }
+        if !frame.read_only.is_empty() && !frame.read_only.is_subset(&plan::read_only_params(func))
+        {
+            return Err("read-only Core contract");
         }
         for block in &func.blocks {
             for def in block

@@ -1,0 +1,11 @@
+enum Token { Number(Int, Int), End }
+fn step(n: Int) -> Int {
+  let p = if n % 2 == 0 { (n, 2) } else { (n, 3) }
+  let t = Token.Number(p.0, p.1)
+  match t { Token.Number(x, y) => x + y, Token.End => 0 }
+}
+fn main() effects { Console } {
+  let mut s = 0
+  for i in 0..<200000 { s = s + step(i) }
+  println(s)
+}

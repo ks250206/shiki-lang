@@ -55,7 +55,7 @@ pub(super) fn run(p: &mut Program<Function>) -> usize {
     removed
 }
 
-pub(super) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
+pub(crate) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
     let mut preds = vec![vec![]; f.blocks.len()];
     for (n, b) in f.blocks.iter().enumerate() {
         for to in dce::block_successors(b) {
@@ -72,14 +72,16 @@ pub(super) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
 /// incoming edge of `header`, exceptional predecessors included, passes a
 /// nonnegative literal or `CheckedAdd(counter, 1)` as the counter, with at
 /// least one literal. `increments` lists those additions.
-struct CountedLoop {
-    body: usize,
-    counter: ValueId,
-    seq: ValueId,
+pub(crate) struct CountedLoop {
+    #[cfg(not(target_family = "wasm"))]
+    pub header: usize,
+    pub body: usize,
+    pub counter: ValueId,
+    pub seq: ValueId,
     increments: Vec<ValueId>,
 }
 
-fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLoop> {
+pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLoop> {
     let mut ops = BTreeMap::new();
     let mut sequences = BTreeSet::new();
     for b in &f.blocks {
@@ -155,6 +157,8 @@ fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLoop> {
         });
         if valid && init {
             loops.push(CountedLoop {
+                #[cfg(not(target_family = "wasm"))]
+                header: h,
                 body,
                 counter: *i,
                 seq: *seq,

@@ -1,0 +1,465 @@
+//! Issue #612: compare Slots loop versions with the evaluator and the
+//! generic emitter. These loops deliberately don't match the SIMD sum.
+#![cfg(not(target_family = "wasm"))]
+
+use shiki_interpreter::{
+    check, ir,
+    native_abi::NativeOptConfig,
+    native_codegen::{self, jit},
+};
+use shiki_syntax::parse;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn parity(src: &str) -> String {
+    compare(src, None)
+}
+
+fn compare(src: &str, error: Option<&str>) -> String {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let expected = checked.run(&mut vec![]).err();
+    let fast = jit::compile_with_config(&checked, NativeOptConfig::default()).unwrap();
+    let generic = jit::compile_with_scalar_clif_loop(&checked, true).unwrap();
+    for j in [&generic, &fast] {
+        let actual = j.call(j.function("main").unwrap(), None).err();
+        assert_eq!(
+            actual.as_ref().map(|d| (d.code, d.span, &d.message)),
+            expected.as_ref().map(|d| (d.code, d.span, &d.message)),
+            "{src}"
+        );
+    }
+    assert_eq!(expected.map(|d| d.code), error);
+    fast.clif().to_owned()
+}
+
+const SUM: &str = r#"
+fn sum(a: Slice[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s = s + a[i] * 2 }
+    s
+}
+"#;
+
+#[test]
+fn dense_and_offset_views() {
+    let clif = parity(&format!(
+        "{SUM}{}",
+        r#"
+fn main() {
+    let empty: Array[Int] = []
+    assert sum(empty.view(0, 0)) == 0
+    let a = [Int.MAX, 7, -3, 5, Int.MAX]
+    assert sum(a.view(4, 4)) == 0
+    assert sum(a.view(1, 2)) == 14
+    assert sum(a.view(1, 4)) == 18
+}
+"#
+    ));
+    // One generic and one specialized copy. Both increments and indexes
+    // retain the same BCE facts and both multiplications can overflow.
+    let sum = clif.split("\n}").next().unwrap();
+    assert_eq!(sum.matches("smul_overflow").count(), 2, "{sum}");
+    assert!(!sum.contains("icmp uge"));
+    assert_eq!(sum.matches("icmp ult").count(), 1);
+    assert_eq!(sum.matches("sadd_overflow").count(), 2);
+    check_dispatch(sum, "load.i64");
+}
+
+#[test]
+fn bridge_object_versions_user_loops_and_keeps_simd_dot() {
+    let ast = parse(
+        r#"
+fn sum(a: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s += a[i] }
+    s
+}
+fn flags(a: Array[Bool]) -> Bool {
+    let mut b = false
+    for i in 0..<a.len() { b = b != a[i] }
+    b
+}
+fn dot(a: Array[F64], b: Array[F64]) -> F64 {
+    let mut s = 0.0
+    for i in 0..<a.len() { s = s + a[i] * b[i] }
+    s
+}
+fn main() {
+    assert sum([1, 2, 3]) == 6
+    assert flags([true])
+    assert dot([1.0, 2.0], [3.0, 4.0]) == 11.0
+}
+"#,
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let (verified, _) =
+        ir::opt::verify_aot_counted(&mut core, &ir::opt::OptConfig::default()).unwrap();
+    let mut clif = String::new();
+    // Same profile as emit_input for user objects, without deterministic capture.
+    native_codegen::bridge_object(
+        &verified,
+        |_, _| Ok(vec![0; 16]),
+        Some(&mut clif),
+        false,
+        false,
+    )
+    .unwrap();
+    let mut funcs = clif.split("\n}");
+    check_dispatch(funcs.next().unwrap(), "load.i64");
+    check_dispatch(funcs.next().unwrap(), "uload8.i64");
+    let dot = funcs.next().unwrap();
+    assert_eq!(dot.matches("load.f64x2").count(), 2, "{dot}");
+    assert_eq!(dot.matches("extractlane").count(), 2, "{dot}");
+}
+
+type Blocks<'a> = BTreeMap<&'a str, String>;
+
+fn blocks(clif: &str) -> Blocks<'_> {
+    let mut blocks = BTreeMap::new();
+    let mut current = "";
+    for line in clif.lines().map(str::trim) {
+        if line.starts_with("block") {
+            current = line.split(['(', ':', ' ']).next().unwrap();
+            blocks.insert(current, String::new());
+        } else if let Some(text) = blocks.get_mut(current) {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    blocks
+}
+
+fn edges<'a>(blocks: &'a Blocks<'_>, id: &str) -> Vec<&'a str> {
+    blocks[id]
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.starts_with("block"))
+        .collect()
+}
+
+fn reachable<'a>(blocks: &'a Blocks<'_>, start: &str) -> BTreeSet<&'a str> {
+    let mut work = edges(blocks, start);
+    let mut seen = BTreeSet::new();
+    while let Some(id) = work.pop() {
+        if seen.insert(id) {
+            work.extend(edges(blocks, id));
+        }
+    }
+    seen
+}
+
+/// The latches of all copies ask for a cancellation (ADR 0352). These loops
+/// make no other call, so without the calling blocks no cycle may remain.
+#[test]
+fn every_copy_polls_on_its_back_edge() {
+    let clif = parity(&format!(
+        "{SUM}{}",
+        r#"
+fn rows(a: Array[Int], b: Array[Bool]) -> Int {
+    let mut s = 0
+    let mut j = 0
+    while j < 3 {
+        for i in 0..<a.len() { s += a[i] }
+        for i in 0..<b.len() { s = if b[i] { s + 1 } else { s } }
+        j += 1
+    }
+    s
+}
+fn main() {
+    assert sum([1, 2, 3].view(1, 3)) == 10
+    assert rows([1, 2, 3], [true, false]) == 21
+}
+"#
+    ));
+    for (text, polls) in clif.split("\n}").zip([2, 4]) {
+        let all = blocks(text);
+        let cyclic = |blocks: &Blocks<'_>| {
+            blocks
+                .iter()
+                .filter(|(id, _)| reachable(blocks, id).contains(**id))
+                .map(|(_, code)| code.matches("call ").count())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cyclic(&all).iter().sum::<usize>(), polls, "{text}");
+        let mut quiet = all.clone();
+        for code in quiet.values_mut().filter(|c| c.contains("call ")) {
+            code.clear();
+        }
+        assert!(cyclic(&quiet).is_empty(), "{text}");
+    }
+}
+
+// Follow CLIF branch targets rather than relying on layout or block IDs.
+fn check_dispatch(clif: &str, load: &str) {
+    let blocks = blocks(clif);
+    let edges = |id: &str| edges(&blocks, id);
+    let reachable = |start: &str| reachable(&blocks, start);
+    let dispatch = *blocks
+        .iter()
+        .find(|(_, code)| code.contains("+64") && code.contains("icmp eq"))
+        .unwrap()
+        .0;
+    for off in ["+24", "+32", "+64"] {
+        assert!(blocks[dispatch].contains(off));
+    }
+    assert!(!reachable(dispatch).contains(dispatch));
+    let guard = *blocks
+        .iter()
+        .find(|(id, code)| code.contains(" slt ") && edges(id).first() == Some(&dispatch))
+        .unwrap()
+        .0;
+    assert_eq!(edges(guard)[0], dispatch);
+    assert!(!reachable(edges(guard)[1]).contains(dispatch));
+    let fast = edges(dispatch)[0];
+    let cycle = reachable(fast);
+    assert!(cycle.contains(fast));
+    let body = cycle
+        .into_iter()
+        .filter(|id| reachable(id).contains(fast))
+        .map(|id| blocks[id].as_str())
+        .collect::<String>();
+    assert_eq!(body.matches("load").count(), 1, "{body}");
+    assert!(body.contains(load), "{body}");
+    assert!(!body.contains("icmp ult"));
+    assert!(body.contains("call "), "backedge poll: {body}");
+}
+
+#[test]
+fn typed_lanes_and_slot_fallback() {
+    let clif = parity(
+        r#"
+fn total(a: Slice[F64]) -> F64 {
+    let mut s = 0.0
+    for i in 0..<a.len() { s = s + a[i] }
+    s
+}
+fn flags(a: Array[Bool]) -> Bool {
+    let mut b = false
+    for i in 0..<a.len() { b = b != a[i] }
+    b
+}
+fn last(a: Array[Char]) -> Char {
+    let mut x = 'x'
+    for i in 0..<a.len() { x = a[i] }
+    x
+}
+fn single(a: Array[F32]) -> F32 {
+    let mut x = 0.0.to_f32()
+    for i in 0..<a.len() { x = a[i] }
+    x
+}
+fn main() {
+    assert single([1.5.to_f32(), 2.5.to_f32()]) == 2.5.to_f32()
+    assert total([F64.INFINITY, F64.NEG_INFINITY].view(0, 2)).is_nan()
+    assert total([42.0, 0.5, 1.5, 2.0].view(1, 4)) == 4.0
+    assert total([42.0, 0.1, 0.2, 0.3].view(1, 4)) == 0.1 + 0.2 + 0.3
+    assert total([42.0].view(1, 1)) == 0.0
+    assert flags([true, false, false])
+    assert !flags([false])
+    assert last(['a', 'b', '猫']) == '猫'
+}
+"#,
+    );
+    let mut funcs = clif.split("\n}");
+    let real = funcs.next().unwrap();
+    assert_eq!(real.matches("fpromote").count(), 1, "{real}");
+    assert_eq!(real.matches("fadd").count(), 1);
+    let flags = funcs.next().unwrap();
+    assert_eq!(flags.matches("uload8").count(), 2, "{flags}");
+    let slots = funcs.next().unwrap();
+    assert_eq!(slots.matches("+64").count(), 1, "{slots}");
+    let single = funcs.next().unwrap();
+    assert_eq!(single.matches("+64").count(), 1, "{single}");
+}
+
+#[test]
+fn earlier_trap_and_overflow_spans() {
+    compare(
+        &format!("{SUM}fn main() {{ let x = sum([2, Int.MAX].view(0, 2)) }}"),
+        Some("SHK-R001"),
+    );
+    let clif = compare(
+        r#"
+fn before(a: Array[Int], n: Int) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s = (n + 1) + a[i] }
+    s
+}
+fn main() {
+    let e: Array[Int] = []
+    assert before(e, Int.MAX) == 0
+    let x = before([1], Int.MAX)
+}
+"#,
+        Some("SHK-R001"),
+    );
+    assert_eq!(clif.split("\n}").next().unwrap().matches("+64").count(), 1);
+}
+
+#[test]
+fn writes_and_aliases_keep_generic_loops() {
+    let clif = parity(
+        r#"
+fn widen(a: Array[F64]) -> F64 {
+    let mut b = a
+    let mut s = 0.0
+    for i in 0..<a.len() {
+        s += a[i]
+        b[i] = 0.1
+    }
+    s + b[0]
+}
+fn grow(a: Array[Int]) -> Int {
+    let mut b = a
+    let mut s = 0
+    for i in 0..<a.len() {
+        s += a[i]
+        b = b.push(i)
+    }
+    s + b.len()
+}
+fn mutate() -> F64 {
+    let mut b = [0.5, 1.0, 2.0]
+    let mut s = 0.0
+    for i in 0..<b.len() {
+        s += b[i]
+        b[2] = 0.1
+    }
+    s
+}
+fn main() {
+    let a = [0.5, 1.0, 2.0]
+    assert widen(a) == 3.6
+    assert a[0] == 0.5
+    assert grow([1, 2, 3, 4, 5]) == 25
+    assert mutate() == 1.6
+}
+"#,
+    );
+    for f in clif.split("\n}").take(3) {
+        assert_eq!(
+            f.matches("sadd_overflow").count() + f.matches("fadd").count(),
+            2,
+            "{f}"
+        );
+    }
+}
+
+#[test]
+fn unknown_call_and_other_array_exclude_versioning() {
+    let clif = parity(
+        r#"
+fn apply(a: Array[Int], f: fn(Int) -> Int) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s += f(a[i]) }
+    s
+}
+fn pair(a: Array[Int], b: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s += a[i] + b[i] }
+    s
+}
+fn main() {
+    assert apply([1, 2, 3], fn(x: Int) { x + 1 }) == 9
+    assert pair([1, 2], [3, 4]) == 10
+}
+"#,
+    );
+    let mut funcs = clif.split("\n}");
+    assert_eq!(funcs.next().unwrap().matches("+64").count(), 1);
+    assert_eq!(funcs.next().unwrap().matches("+64").count(), 2);
+}
+
+#[test]
+fn outer_iterations_redispatch_dense_int_and_byte_views() {
+    use ir::{IrTy, Literal, core::Op, intrinsic::Intrinsic};
+    // Substitute the native std.bytes intrinsics for the placeholder array
+    // to exercise a BYTE_ARRAY with non-ASCII unsigned bytes.
+    let ast = parse(
+        r#"
+fn alternate(bytes: Array[Int], dense: Array[Int]) -> Int {
+    let mut s = 0
+    for j in 0..<4 {
+        let a = if j % 2 == 0 { dense } else { bytes }
+        for i in 0..<a.len() { s += a[i] }
+    }
+    s
+}
+fn entry() -> Int {
+    let text = "é"
+    let a = [0]
+    alternate(a, [1000, 2000])
+}
+"#,
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let block = &mut p.functions[1].blocks[0];
+    let text = block
+        .instructions
+        .iter()
+        .find(|i| matches!(i.op, Op::Text(_)))
+        .unwrap()
+        .result
+        .id;
+    let zero = block
+        .instructions
+        .iter_mut()
+        .find(|i| matches!(i.op, Op::Literal(Literal::Int(0))))
+        .unwrap();
+    zero.result.ty = IrTy::Octets;
+    zero.op = Op::Intrinsic(Intrinsic::DenseUtf8, vec![text]);
+    let bytes = zero.result.id;
+    let array = block
+        .instructions
+        .iter_mut()
+        .find(|i| matches!(i.op, Op::Array(_)))
+        .unwrap();
+    array.op = Op::Intrinsic(Intrinsic::DenseArray, vec![bytes]);
+    let verified = ir::opt::verify_native(&mut p, &ir::opt::OptConfig::default()).unwrap();
+    let j = jit::compile_verified_with_config(&verified, NativeOptConfig::default()).unwrap();
+    // One dispatch per entry into the inner loop, plus the generic Index.
+    let inner = j.clif().split("\n}").next().unwrap();
+    assert_eq!(inner.matches("+64").count(), 2, "{inner}");
+    assert_eq!(
+        j.call(j.function("entry").unwrap(), None).unwrap(),
+        Literal::Int(2 * (1000 + 2000 + 195 + 169))
+    );
+}
+
+#[test]
+fn cloning_budget_is_per_function() {
+    let clif = parity(
+        r#"
+fn run(a: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s += a[i] * 2 }
+    for i in 0..<a.len() { s += a[i] * 3 }
+    for i in 0..<a.len() { s += a[i] * 4 }
+    s
+}
+fn limit(a: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s = s + a[i] * i + i + i }
+    s
+}
+fn larger(a: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s = s + a[i] * i + i + i + i }
+    s
+}
+fn main() {
+    assert run([1, 2, 3]) == 54
+    assert limit([1, 2, 3]) == 14
+    assert larger([1, 2, 3]) == 17
+}
+"#,
+    );
+    // Three loops share two clones. The next two functions are on
+    // opposite sides of the eight-instruction cutoff.
+    for (body, copies) in clif.split("\n}").zip([5, 2, 1]) {
+        assert_eq!(body.matches("smul_overflow").count(), copies, "{body}");
+    }
+}

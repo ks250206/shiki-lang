@@ -533,6 +533,7 @@ static int df_kernel(Frame *f, Slot *out, U op, U lane, Slot a, Slot b, Slot c, 
     for (size_t i = 0; i < n; ++i) {
       if (lane == DF_TEXT) out->owner->fields[i] = retain(f, project(array_item(a, i), 0));
       else if (lane == DF_BOOL) write_integer(out->owner, i, df_word(a, i));
+      else if (lane == DF_FLOAT) write_real(out->owner, i, df_word(a, i));
       else df_data(*out)[i] = df_word(a, i);
     }
     out->kind = NICHE_OPT;

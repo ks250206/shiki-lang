@@ -21,6 +21,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "case.inc"
 #include "../c/values.c"
 #include "../c/maps.c"
+#include "../c/dense.c"
 #include "../c/collections.c"
 #undef calloc
 

@@ -670,13 +670,16 @@ fn dead_total_and_resource_allocations_are_eliminated_and_toggleable() {
     assert!(report.after.instruction_count < report.before.instruction_count);
     assert!(report.after.dump_byte_len < report.before.dump_byte_len);
 
-    // Disabling DeadValueElim retains all 5 MayTrap(Resource) allocations!
+    // SROA independently eliminates the shallow record and variant.
     let no_dve = OptConfig::from_disable_list("dead-value-elim").unwrap();
     assert_eq!(no_dve, OptConfig::default().disable(OptPass::DeadValueElim));
     let (retained_prog, retained_report) = optimize_program(&program, &no_dve).unwrap();
     assert_report_invariants(&retained_report, &no_dve);
     verify(&retained_prog).unwrap();
-    assert_eq!(retained_report.after.resource_alloc_ops, 5);
+    assert_eq!(retained_report.after.resource_alloc_ops, 3);
+    let (_, both_off) =
+        optimize_program(&program, &no_dve.disable(OptPass::EscapeAnalysis)).unwrap();
+    assert_eq!(both_off.after.resource_alloc_ops, 5);
 }
 
 // ---------------------------------------------------------------------------
