@@ -1,0 +1,31 @@
+// #606: records, variants and closure environments with fixed arity.
+struct Point { x: Int, y: Int }
+
+enum Tree {
+  Leaf(Point),
+  Branch(Tree, Tree),
+}
+
+fn build(depth: Int, seed: Int) -> Tree {
+  if depth == 0 {
+    Leaf(Point { x: seed, y: seed % 7 })
+  } else {
+    Branch(build(depth - 1, seed * 2), build(depth - 1, seed * 2 + 1))
+  }
+}
+
+fn total(tree: Tree, weight: fn(Point) -> Int) -> Int {
+  match tree {
+    Leaf(p) => weight(p),
+    Branch(l, r) => total(l, weight) + total(r, weight),
+  }
+}
+
+fn main() effects { Console } {
+  let mut sum = 0
+  for i in 0..<16 {
+    let scale = i + 1
+    sum += total(build(12, i), fn(p: Point) { p.x % 1000 + p.y * scale })
+  }
+  println(sum)
+}

@@ -386,6 +386,24 @@ fn shared_liveness_contract() {
     shiki_with_stdin(&["test", "compiler/liveness_corpus.shiki"], &root(), None);
 }
 
+/// ADR 0351. Saved state of Native coroutines: live sets, field names and
+/// logical bytes per suspension, and the SHK-B001 rejections.
+#[test]
+fn coroutine_saved_state() {
+    shiki_with_stdin(
+        &[
+            "test",
+            "compiler/async_corpus.shiki",
+            "--filter",
+            "coroutine_",
+            "--timeout-ms",
+            "120000",
+        ],
+        &root(),
+        None,
+    );
+}
+
 /// `shiki run compiler/main.shiki --stdin -- core` prints the reprint and
 /// report of the dump on standard input; the `@test`s of the new modules
 /// pass, including `ir_corpus.every_case_matches_rust`; the modules

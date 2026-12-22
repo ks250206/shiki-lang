@@ -134,9 +134,18 @@ fn host_operations_follow_the_policy_and_release_every_resource() {
         .output()
         .unwrap();
     assert!(built.status.success(), "{built:?}");
-    let dir = std::env::temp_dir().join(format!("shiki-host-ops-{}", std::process::id()));
+    run_host_ops(&mut Command::new(exe));
+}
+
+#[cfg(unix)]
+fn run_host_ops(command: &mut std::process::Command) {
+    let name = std::path::Path::new(command.get_program())
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
+    let dir = std::env::temp_dir().join(format!("shiki-{name}-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let result = Command::new(exe).arg(&dir).output().unwrap();
+    let result = command.arg(&dir).output().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(result.status.success(), "{result:?}");
 }
@@ -247,4 +256,71 @@ fn parallel_input_windows_under_sanitizers() {
     parallel_harness("parallel-tsan", &tsan, &tsan_env);
     c_harness("tests/counts.c", "counts-asan", &asan, &asan_env);
     c_harness("tests/counts.c", "counts-tsan", &tsan, &tsan_env);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_objects_single_allocation() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("fixed_objects");
+    let built = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/fixed_objects.c",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    assert!(Command::new(exe).status().unwrap().success());
+}
+
+/// Opt-in (`SHIKI_RT_SANITIZE=1`): every C harness under ASan and UBSan,
+/// including leak detection. Needs a compiler with sanitizer runtimes.
+#[cfg(unix)]
+#[test]
+fn c_harnesses_under_sanitizers() {
+    use std::process::Command;
+    if std::env::var_os("SHIKI_RT_SANITIZE").is_none_or(|v| v != "1") {
+        return;
+    }
+    for name in [
+        "counts",
+        "hotpaths",
+        "host_ops",
+        "tensor",
+        "tree_keys",
+        "fixed_objects",
+    ] {
+        let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("{name}-sanitized"));
+        let built = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-g",
+                "-O1",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-fno-omit-frame-pointer",
+                "-I",
+                env!("OUT_DIR"),
+            ])
+            .arg(format!("tests/{name}.c"))
+            .args(["-pthread", "-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{name}: {built:?}");
+        let mut command = Command::new(&exe);
+        command.env("ASAN_OPTIONS", "detect_leaks=1");
+        if name == "host_ops" {
+            run_host_ops(&mut command);
+            continue;
+        }
+        let run = command.output().unwrap();
+        assert!(run.status.success(), "{name}: {run:?}");
+    }
 }

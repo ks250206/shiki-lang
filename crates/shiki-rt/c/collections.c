@@ -44,7 +44,7 @@ static Slot ad_real(double x) {
 // Consume the payload even when allocation fails.
 static U ad_result(Context *ctx, Frame *f, const Site *s, Slot payload,
                    int err) {
-  Header *h = allocate(f, 1, sizeof(Slot));
+  Header *h = allocate_fixed(f, 1);
   if (!h) {
     release(f, &payload);
     return report(ctx, s, 7, "allocation failed");
@@ -360,7 +360,7 @@ static U ad_end(Context *ctx, Frame *f, const Site *s) {
       grad = v;
   }
   if (t->mode == 2) {
-    Header *h = allocate(f, 2, sizeof(Slot));
+    Header *h = allocate_fixed(f, 2);
     if (!h) {
       release(f, &grad);
       goto oom;
@@ -378,6 +378,39 @@ oom:
   return report(ctx, s, 7, "allocation failed");
 }
 #endif
+
+// Prepare a normal indirect call. Keep unrelated operations visible while
+// forwarding, even when the selected binding is below another handler.
+// Action 2 always runs before the caller takes its success or unwind edge.
+U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) {
+  Evidence **head = &f->chunk->effects;
+  Slot *callee = &f->slots[s->dst];
+  if (action == 2) {
+    if (e->masked) e->masked->busy = 0;
+    else {
+      assert(*head == e);
+      *head = e->next;
+    }
+    *e = (Evidence){0};
+    memset(callee, 0, sizeof(*callee));
+    return 0;
+  }
+  assert(!callee->owner);
+  if (action == 0) {
+    *e = (Evidence){*head, NULL, &f->slots[s->ids[1]], (U)s->imm, 0};
+    *head = e;
+    *callee = f->slots[s->ids[0]];
+  } else {
+    Evidence *h = *head;
+    while (h && (h->busy || h->operation != (U)s->imm)) h = h->next;
+    if (!h) return report(ctx, s, 11, (const char *)(s->ids + s->n));
+    h->busy = 1;
+    e->masked = h;
+    *callee = *h->handler;
+  }
+  callee->borrowed = 1;
+  return 0;
+}
 
 Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
                       Counts *counts, const Site *params) {
@@ -406,6 +439,8 @@ Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
       next = fresh;
     }
     next->tape = chunk ? chunk->tape : NULL;
+    // A reused segment must inherit the current dynamic scope anew.
+    next->effects = chunk ? chunk->effects : NULL;
     chunk = next;
   }
   Frame *f = (Frame *)((char *)chunk->data + chunk->used);
@@ -467,8 +502,11 @@ void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
   for (size_t i = f->n; i; --i)
     if (f->slots[i - 1].owner) release(f, &f->slots[i - 1]);
   chunk->used -= bytes;
-  // A cached spill chunk must not retain the parent's tape after pop.
-  if (!chunk->used) chunk->tape = NULL;
+  // A cached spill chunk must not point into a popped dynamic scope.
+  if (!chunk->used) {
+    chunk->tape = NULL;
+    chunk->effects = NULL;
+  }
   if (!parent) {
     while (chunk) {
       Chunk *next = chunk->next;
@@ -1025,13 +1063,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           size_t cap = h->capacity <= SIZE_MAX / 2 ? 2 * h->capacity : total;
           if (cap < total)
             cap = total;
-          int small = h->descriptor == short_text;
+          // Inline short text moves its bytes to a separate block once.
+          int small = h->layout == PAYLOAD_INLINE;
           void *p = small ? rt_malloc(f->counts, cap) : rt_realloc(f->counts, h->fields, cap);
           if (!p)
             goto oom;
           if (small) {
             rt_copy(f->counts, p, h->fields, left);
             h->descriptor = NULL;
+            h->layout = PAYLOAD_SEPARATE;
           }
           h->fields = p;
           if (f->counts) f->counts->payload_bytes += cap - h->capacity;
@@ -1068,7 +1108,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // retain an element owner after copying its lanes into an array.
     if (!f->chunk->tape && op == VARIANT && n == 2 && !strcmp(data, "@Complex") &&
         a.kind == FLOAT64 && b.kind == FLOAT64) {
-      h = allocate(f, 1, sizeof(ComplexPair));
+      h = allocate_pair(f);
       if (!h) goto oom;
       h->depth = 1;
       h->descriptor = complex_lanes;
@@ -1127,28 +1167,34 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       if (k > d)
         d = k;
     }
-    if (op == RECORD && !strcmp(data, "@WgSet"))
+    // ADR 0148. A cell is an opaque shared handle: count it as one level,
+    // never its payload, which can change after construction.
+    int cell = op == RECORD && !strcmp(data, "$Cell");
+    if (cell || (op == RECORD && !strcmp(data, "@WgSet")))
       d = 1;
     else if (op != DYN && !tree && !(op == VARIANT && !strcmp(data, "@result")))
       ++d;
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;
-    h = allocate(f, n, sizeof(Slot));
+    // Keep mutable cells and growable arrays separate from fixed owners (#606).
+    h = (op == ARRAY || cell) ? allocate(f, n, sizeof(Slot)) : allocate_fixed(f, n);
     if (!h)
       goto oom;
     h->depth = d;
-    h->len = n;
     h->descriptor = data;
     h->tag = (U)s->imm;
     for (size_t i = 0; i < n; i++)
-      h->fields[i] = moves && moves[i] ? take(&r[s->ids[i]])
-                                      : retain(f, r[s->ids[i]]);
+      h->fields[h->len++] = moves && moves[i] ? take(&r[s->ids[i]])
+                                             : retain(f, r[s->ids[i]]);
     *out = zero;
     out->kind = op;
     out->word = s->imm;
     out->owner = h;
     out->ptr = h->fields;
-    out->u.len = n;
+    // ADR 0148. A cell is a handle without structural children: equality,
+    // ordering and traversal never descend into a payload that a take may
+    // have emptied. Its header still owns the field for opcodes 256-258.
+    out->u.len = cell ? 0 : n;
     return 0;
   }
   case CLOSURE:
@@ -1215,7 +1261,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           item.kind == FLOAT32 ? f32_lanes : narrow ? narrow_lanes : wide_lanes;
       size_t width = integer ? integer_width(item.kind) : pair ? sizeof(ComplexPair) :
           narrow ? sizeof(float) : sizeof(double);
-      if (s->imm && !a.borrowed && h->descriptor == desc && unique(h) && a.ptr == h->fields) {
+      if (s->imm && !a.borrowed && h->descriptor == desc && h->layout == PAYLOAD_SEPARATE &&
+          unique(h) && a.ptr == h->fields) {
         if (n > h->capacity) {
           size_t cap = n + n / 2;
           if (cap < n || cap > SIZE_MAX / width) goto oom;
@@ -1252,8 +1299,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return 0;
     }
     int rescan = !push && d < depth(a) && depth(logical_field(a, at)) + 1 == depth(a);
+    // Only a separate payload may be reallocated in place.
     if (a.kind == ARRAY && !text_options(a) && lane_width(a) == sizeof(Slot) && s->imm && !a.borrowed &&
-        unique(h) && a.ptr == h->fields && a.u.len == h->len) {
+        h->layout == PAYLOAD_SEPARATE && unique(h) && a.ptr == h->fields && a.u.len == h->len) {
       if (n > h->capacity) {
         size_t cap = n + n / 2;
         if (cap < n || cap > SIZE_MAX / sizeof(Slot))
@@ -1308,6 +1356,25 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->owner = h;
     out->ptr = h->fields;
     out->u.len = n;
+    return 0;
+  }
+  // ADR 0148. A shared cell is opaque to the value printer. Only the
+  // pure update callback owns the payload between take and write-back.
+  case 256: case 257: case 258: {
+    assert(a.kind == RECORD && a.owner && a.owner->len == 1);
+    Slot *value = a.owner->fields;
+    if (op == 257) {
+      Slot next = retain(f, b);
+      release(f, value);
+      *value = next;
+      a.owner->tag = 0;
+      *out = zero;
+    } else {
+      if (a.owner->tag)
+        return report(ctx, s, 9, "the Cell lost its value when an earlier update callback failed");
+      *out = op == 258 ? take(value) : retain(f, *value);
+      a.owner->tag = op == 258;
+    }
     return 0;
   }
   case 19: {

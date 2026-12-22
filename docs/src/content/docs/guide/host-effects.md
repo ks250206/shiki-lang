@@ -65,6 +65,14 @@ fn main() effects { Console } {
 
 `update` が外側の `Lookup` を使うため、`cart` にも `Lookup` が残ります。これを省くと `SHK-E001` です。ハンドラー自身が画面に出力するなら `Console` も必要です。[多相エフェクト](../effects/)の行変数に独自の操作も入れられます。
 
+Stage 2 で同期ハンドラーを試すには、上の例を `price.shiki` に保存して
+`shiki run price.shiki --target native --pipeline core` を実行します。
+操作を関数値として渡す場合も、呼び出した時点の最も内側の対応が選ばれます。
+`effects { | E }` はコールバックの効果が呼び出し時に確定する場合に使えます。
+状態を共有する `Cell` の中身は、スカラー、文字列と、それらからなる配列・構造体・列挙型に限ります。
+クロージャ、トレイトオブジェクト、入れ子の `Cell` は入れられないため、`Cell` が自分自身を保持することはありません。
+タスクを囲むハンドラーやホスト操作の差し替えは、この同期処理の対象外です。
+
 ここまでの同期の操作とハンドラーは、`--target native`・`wasm`・`js` でもインタプリタと同じ結果になります（[ADR 0154](https://github.com/ks250206/shiki-lang/blob/main/specification/0154-user-effects-on-every-backend.md)）。次の節のタスクを囲むハンドラーとホスト操作の差し替えは、インタプリタと `--target native`・`wasm` で同じ結果になります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。`Uuid.v4`・`Random.bytes` は、ネイティブと WASI でもハンドラーが囲む非同期関数の中で差し替わり、ハンドラーの外では `--policy` の `random` で OS の乱数を使います（[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。ネイティブと WASI に実装のない `Http.get`・`Http.request`（Stage 0 の WASI では `Fs` の操作も）は、`Http.handle(Http.get(...), get)` のようにハンドラーが囲むタスクの式に直接書いたときだけ使え、囲まれた非同期関数の中で呼ぶと `SHK-B001` になります。`Db.handle`、`--target js`、Playground では従来どおり `SHK-B001` です。
 
 ## 非同期の処理に決まった値を渡す

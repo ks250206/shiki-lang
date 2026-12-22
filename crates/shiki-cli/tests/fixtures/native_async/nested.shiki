@@ -1,0 +1,19 @@
+// A combinator child's arguments may suspend before the combinator starts
+// (ADR 0351): the state after them must number its own resume point.
+async fn get(n: Int) -> Int effects { Async, Clock, Console } {
+  println("get " + n.to_string())
+  await Task.sleep(1)
+  n
+}
+
+async fn work(n: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup " + n.to_string()) }
+  await Task.sleep(n * 5)
+  n * 10
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.timeout(50, work(await get(1))))
+  println(await Task.join([work(await get(1)), work(await get(2))]))
+  println(await Task.select(work(await get(3)), work(await get(1))))
+}

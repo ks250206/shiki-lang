@@ -112,7 +112,7 @@ target/debug/shiki test compiler/liveness_corpus.shiki
 だけで使うと、b2 の入力は空だった。修正後は {2,3}。全 ID で調べる際の
 分岐条件、intrinsic のヒープ引数の Borrow、借用を含む入口の表示もそろえた。
 
-Linux x86-64 で以下の期待値と実測が一致した。観測点は引数なしの b1
+Linux x86-64 で初期の 11 例、macOS arm64 で perform_unwind を含む 12 例の期待値と実測が一致した。観測点は引数なしの b1
 （swap と duplicate は b2）。保存数は重複を除いた論理 ID 数。不確定時は保守的な
 保存集合を数える。バイト数は各 ID の 64 ビット向け `Repr` サイズの和。
 ID 間のパディング、制御情報、ヒープ本体、実際の Slot 領域は含めない。
@@ -124,6 +124,7 @@ ID 間のパディング、制御情報、ヒープ本体、実際の Slot 領�
 | duplicate | 3 | 1 | 8 |
 | views | 3,4 | 2 | 48 |
 | handler | 0,1 | 2 | 24 |
+| perform_unwind | 0,1,2 | 3 | 40 |
 | call_unwind | 0,1,2 | 3 | 24 |
 | async_live | 0,3 | 2 | 16 |
 | async_dead | 0 | 1 | 8 |
@@ -131,6 +132,8 @@ ID 間のパディング、制御情報、ヒープ本体、実際の Slot 領�
 | field_intrinsic | 0,1 | 2 | 16 |
 | borrowed_view | 0 | 1 | 24 |
 
+`perform_unwind` では local の StrView v0 を再開後と defer で読み、v1 は操作の引数、
+v2 は errdefer 専用とする。保存モデルでは v0 を retain し、未定義の再開値 v3 を含めない。
 `call_unwind` では v0 を消費する呼び出しの失敗時にも v0 が必要で、v1 は
 defer、v2 は errdefer 専用。`async_live` は 1 MiB のバッファ v3 の長さを
 再開後に読む。`async_dead` は同じ構築後に v0 だけを使う。`unknown` は後者で
@@ -141,6 +144,7 @@ Stage 2 の `--emit clif` のコメントは最適化・RC 省略前の記号的
 Rust の `lower_staged` と比較する。実生成では変換後の Core に対して計画を作り、
 最終命令は後続の CLIF で確認する。Rust 側では RC 省略後の計画も検証し、
 有限の対応例で成功・失敗の参照数をシミュレーターで照合する。TailJump は
-ブロック単位の計画、Handle は論理解析まで。保存・再開・破棄の試験は規約の
-モデルで、これらの Native 対応や生成物の経路を判定しない。
-`async_sm.shiki` は引き続き静的なタスク木と登録フラグを使い、保存数を最小化しない。
+ブロック単位の計画まで。Handle は [ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)
+の同期実装について、共有環境の生成、借用、成功・失敗時の解放も両言語で照合する。
+保存・再開・破棄のイベント列は規約のモデルで、生成物の検証は別に行う。
+JavaScript と WasmGC 向けの `async_legacy.shiki` は引き続き静的なタスク木と登録フラグを使い、保存数を最小化しない。Native の Core パイプラインでは `async_sm.shiki` がこの規約に沿って保存値を絞る（ADR 0351）。

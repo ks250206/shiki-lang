@@ -1,0 +1,34 @@
+// Saved state holds only values live after the resume: the large array is
+// used only before the suspension, while the F64, enum and closure are used
+// after it and the resource is needed only by the deferred cleanup.
+enum Mode { Fast, Slow(Int) }
+
+struct Resource { name: String }
+
+fn release(r: Resource) effects { Console } {
+  println("release " + r.name)
+}
+
+async fn work(seed: Int) -> Int effects { Async, Clock, Console } {
+  let resource = Resource { name: "r" + seed.to_string() }
+  defer { release(resource) }
+  let mut big: Array[Int] = []
+  for i in 0..<1000 {
+    big = big.push(i * seed)
+  }
+  let sum = big.len() + big[999]
+  let scale = 2.5
+  let mode = Mode.Slow(seed)
+  let bump = fn(x: Int) { x + seed }
+  await Task.sleep(5)
+  let m = match mode {
+    Mode.Fast => 0,
+    Mode.Slow(k) => k,
+  }
+  println(scale * 2.0)
+  bump(sum + m)
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await work(3))
+}

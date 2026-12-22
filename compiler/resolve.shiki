@@ -1702,7 +1702,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       let name = md.prefix + f.signature.name.text
       values = unique(values, name, at(md.file, f.signature.name.span))?
       let mut seen: Set[String] = Set.new()
-      if f.test {
+      if f.test || name == "main" {
         for label in f.signature.effect_row.labels {
           if !parser.builtin_effect(label.text) {
             return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text + " at entry point"))

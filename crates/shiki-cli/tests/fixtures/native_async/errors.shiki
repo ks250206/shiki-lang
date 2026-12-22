@@ -1,0 +1,21 @@
+// `?` across an await, and defer/errdefer registered before a suspension.
+async fn half(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(1)
+  if n % 2 == 0 { Ok(n / 2) } else { Err("odd " + n.to_string()) }
+}
+
+async fn chain(n: Int) -> Result[Int, String] effects { Async, Clock, Console } {
+  defer { println("defer " + n.to_string()) }
+  errdefer { println("errdefer " + n.to_string()) }
+  let a = await half(n)?
+  await Task.sleep(2)
+  let b = await half(a)?
+  println("ok " + b.to_string())
+  Ok(b)
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await chain(8))
+  println(await chain(6))
+  println(await chain(3))
+}

@@ -1,0 +1,24 @@
+// Task.select, Task.timeout, Task.join and Task.zip relay output in
+// argument order and run every cleanup once.
+async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup " + n.to_string()) }
+  println("start " + n.to_string())
+  await Task.sleep(ms)
+  println("end " + n.to_string())
+  n
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  defer { println("main done") }
+  let r = await Task.select(slow(1, 30), slow(2, 10))
+  println(r)
+  let t = await Task.timeout(15, slow(3, 50))
+  println(t)
+  let t2 = await Task.timeout(50, slow(4, 5))
+  println(t2)
+  let j = await Task.join([slow(5, 10), slow(6, 5)])
+  println(j)
+  let z = await Task.zip(slow(7, 1), slow(8, 2))
+  println(z)
+  Ok(())
+}

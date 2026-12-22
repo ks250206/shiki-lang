@@ -459,3 +459,102 @@ fn standalone_host_imports_are_separate_from_bootstrap() {
         ));
     }
 }
+
+#[test]
+fn direct_scalars_stay_frameless_next_to_effect_dispatch() {
+    let ast = parse(
+        "effect Ask() -> Int
+         fn inc(n: Int) -> Int { n + 1 }
+         fn twice(n: Int) -> Int { inc(inc(n)) }
+         fn body() -> Int effects { Ask } { twice(Ask()) }
+         fn run() -> Int { Ask.handle(body, fn() { 40 }) }",
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let mut module = object_module();
+    let code = native_codegen::generate(&mut module, &ir::verify(&core).unwrap()).unwrap();
+    let function = |name: &str| {
+        let n = core
+            .functions
+            .iter()
+            .position(|f| f.signature.item.name == name)
+            .unwrap();
+        let id = code.functions[n].as_u32();
+        code.clif
+            .split_once(&format!("function u0:{id}("))
+            .unwrap()
+            .1
+            .split_once('}')
+            .unwrap()
+            .0
+    };
+    let reference = |name| {
+        let Some(cranelift_module::FuncOrDataId::Func(id)) = module.get_name(name) else {
+            panic!()
+        };
+        format!("u0:{} ", id.as_u32())
+    };
+    for helper in ["shiki_rt_frame", "shiki_rt_finish", "shiki_rt_effect"] {
+        let symbol = reference(helper);
+        assert!(
+            function("body").contains(&symbol),
+            "{helper}: {}",
+            function("body")
+        );
+        for name in ["inc", "twice"] {
+            assert!(!function(name).contains(&symbol), "{name}: {helper}");
+        }
+    }
+    assert!(function("twice").contains(&reference("shiki_fn_0")));
+    assert!(function("twice").contains(&reference("shiki_rt_enter")));
+}
+
+// ADR 0148. Only opcodes 256-258 may read a cell, because a take can leave it
+// empty. Stage 2 names the record `$Cell`; give a lowered generic record that
+// name to check the native boundary, even in functions without cell effects.
+#[test]
+fn cell_payload_is_private_to_cell_opcodes() {
+    let ast = parse(
+        "struct Box[T] { value: T }
+         fn peek(b: Box[Int]) -> Int { b.value }
+         fn same(a: Box[Int], b: Box[Int]) -> Bool { a == b }
+         fn main() effects { Console } {
+           let b = Box { value: 1 }
+           println(peek(b))
+           println(same(b, b))
+         }",
+    )
+    .unwrap();
+    let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+    let feature = |core: &ir::Program<ir::core::Function>| match native_codegen::generate(
+        &mut object_module(),
+        &ir::verify(core).unwrap(),
+    ) {
+        Err(native_codegen::Error::Unsupported(u)) => u.feature,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => "",
+    };
+    assert_eq!(feature(&core), "");
+    let adt = core
+        .adts
+        .iter_mut()
+        .find(|a| a.item.name.ends_with("Box"))
+        .unwrap();
+    adt.item.name = "$Cell".into();
+    assert_eq!(feature(&core), "native Cell field");
+    // Without the field read, structural equality is the next boundary.
+    let peek = core
+        .functions
+        .iter()
+        .position(|f| f.signature.item.name.ends_with("peek"))
+        .unwrap();
+    for b in &mut core.functions[peek].blocks {
+        for i in &mut b.instructions {
+            if matches!(i.op, Op::Field(..)) {
+                i.op = Op::Literal(Literal::Int(0));
+            }
+        }
+    }
+    assert_eq!(feature(&core), "native Cell comparison");
+}

@@ -40,9 +40,9 @@ The stage is the lowering function that checks the condition. The final row chec
 | 943 → 967 | `iterate` · `iterator` | V | Unsupported iteration source | A stream cursor in a for loop reaching synchronous iteration | #588 |
 | 1112 → 1137 | `field_index` · `field` | E | Unknown field | `p.missing` on `struct P { x: Int }` | #591 |
 | 1119 → 1144 | `propagate` · `propagation` | E | Propagation operand | `1?` | #591 |
-| 1146 → 1171 | `method` · `instance limit` | L | Method specialization | Request a new method with 4096 jobs queued | #591 |
+| 1146 → 1171 | `method` · `instance limit` | L | Method specialization | Request a new method with MAX_INSTANCES jobs queued | #591 |
 | 1150 → 1175 | `method` · `method` | V | Unresolved method instance | A method with parameters beyond the receiver arguments, e.g. `box.map[String](f)` | #591 |
-| 1164 → 1189 | `declarations` · `instance limit` | L | Dynamic method slots | Reserve two slots with 4095 jobs queued | #591 |
+| 1164 → 1189 | `declarations` · `instance limit` | L | Dynamic method slots | Reserve two slots with MAX_INSTANCES - 1 jobs queued | #591 |
 | 1209 → 1234 | `dispatch_in` · `dynamic method` | I | Dynamic dispatch slot | Remove the declared slot for `v.read()` on a checked dyn receiver | #591 |
 | 1236 → 1261 | `coerce` · `trait` | I | Trait index | Remove the target trait of an existing dyn coercion | #591 |
 | 1248 → 1273 | `declaration` · `method effects` | V | Dynamic method effects | A trait method with `effects { Console }` in a dyn table | #586 |
@@ -64,7 +64,7 @@ The stage is the lowering function that checks the condition. The final row chec
 | 1833 → 1937 | `string_match` · `SHK-M001 (coverage)` | E | Final guarded binding | `match s { "a" => 1, x if ok(x) => 2 }` | #603 |
 | 1846 → 1954 | `string_match` · `string pattern` | F | String specialization | `match s { "a" => 1, "b" .. _ => 2, _ => 3 }` now uses the general tree. Only unexpected syntax can reach this check | #603 |
 | 1940 → 2086 | `lift` · `capture` | I | Closure capture span | Delete the span for x captured by `fn() { x }` | #591 |
-| 1955 → 2101 | `lift` · `instance limit` | L | Closure specialization | Lift a fresh closure with 4096 jobs queued | #591 |
+| 1955 → 2101 | `lift` · `instance limit` | L | Closure specialization | Lift a fresh closure with MAX_INSTANCES jobs queued | #591 |
 | 1969 → 2115 | `lifted` · `lambda` | I | Lifted closure kind | Replace the expression in a queued closure job with a literal | #591 |
 | 2064 → 2210 | `awaited` · `non-sequential await` | V | Non-direct await | `await Task.all(tasks)` where the operand is a combinator or method | #588 |
 | 2083 → 2229 | `awaited` · `synchronous await` | E | Synchronous await | `await sync_fn()` | #588 |

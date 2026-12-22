@@ -19,7 +19,7 @@ fn values(ids: Ids, vs: Array[Int]) -> Array[Int] {
 
 // Only SSA operands are renamed. Function, field, variant and operation
 // indices belong to different namespaces.
-fn operands(ids: Ids, op: Op) -> Op {
+pub fn operands(ids: Ids, op: Op) -> Op {
   match op {
     Op.Literal(_) => op,
     Op.Text(_) => op,
@@ -66,7 +66,7 @@ fn edge(ids: Ids, targets: Ids, e: Edge) -> Edge {
   Edge { target: value(targets, e.target), args: values(ids, e.args) }
 }
 
-fn exit(ids: Ids, targets: Ids, t: Exit) -> Exit {
+pub fn exit(ids: Ids, targets: Ids, t: Exit) -> Exit {
   match t {
     Exit.Return(v) => Exit.Return(value(ids, v)),
     Exit.Jump(e) => Exit.Jump(edge(ids, targets, e)),

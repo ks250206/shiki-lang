@@ -4,7 +4,7 @@ import ast
 import bench
 import core_opt
 import check
-import async_sm
+import async_legacy
 import wasmgc
 import infer
 import core_json
@@ -92,7 +92,7 @@ pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String
       let program = match lower.reachable(hir.Package { functions, ..p }, f.name) {
         Ok(core) => harness(core, f.decl.file, id.span.start),
         // Preserve the direct lowering diagnostic for the CLI's prelude retry.
-        Err(d) if f.asynchronous => async_sm.specialize(checked, f).map_err(fn(ignored: resolve.Problem) { d })?,
+        Err(d) if f.asynchronous => async_legacy.specialize(checked, f).map_err(fn(ignored: resolve.Problem) { d })?,
         Err(d) => return Err(d),
       }
       return wasmgc.benchmark(core_opt.optimize(program, disabled)?, files, warmup, iterations).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })

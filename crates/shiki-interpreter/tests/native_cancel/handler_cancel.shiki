@@ -1,0 +1,18 @@
+effect Ask(x: String) -> Int
+fn body() -> Int effects { Console, Ask } {
+  let xs = ["body", "argument"]
+  defer { println(xs[0]) }
+  errdefer { println("abandon") }
+  Ask(xs[1])
+}
+fn main() effects { Console } {
+  let shared = ["handler", "outer"]
+  defer { println(shared[1]) }
+  let n = Ask.handle(body, fn(x: String) effects { Console } {
+    defer { println(shared[0]) }
+    errdefer { println(x) }
+    while true {}
+    0
+  })
+  println(n)
+}

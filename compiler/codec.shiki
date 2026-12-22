@@ -11,6 +11,60 @@ import derive
 import types
 import types.{Ty}
 
+fn has_inner_field(fields: Array[resolve.FieldInfo]) -> Bool {
+  for f in fields { if f.name == "@inner" {
+    return true
+  }
+  }
+  false
+}
+
+fn has_attr_name(attrs: Array[Attribute], name: String) -> Bool {
+  for a in attrs { if a.name.text == name {
+    return true
+  }
+  }
+  false
+}
+
+fn has_non_pure_attr(attrs: Array[Attribute]) -> Bool {
+  for a in attrs { if a.name.text == "generator" || a.name.text == "ghost" {
+    return true
+  }
+  }
+  false
+}
+
+fn subst_variant_fields(raw: Array[Ty], generics: Array[String], args: Array[Ty]) -> Array[Ty] {
+  let mut out: Array[Ty] = []
+  for f in raw { out = out.push(types.substitute(f, generics, args)) }
+  out
+}
+
+fn fields_have_attrs(fields: Array[ast.Field]) -> Bool {
+  for f in fields { if !f.attributes.is_empty() {
+    return true
+  }
+  }
+  false
+}
+
+fn fields_have_flatten(fields: Array[ast.Field]) -> Bool {
+  for f in fields { if derive.serde_flag(f.attributes, "flatten") {
+    return true
+  }
+  }
+  false
+}
+
+fn variants_all_unit(vs: Array[ast.Variant]) -> Bool {
+  for v in vs { if !v.fields.is_empty() {
+    return false
+  }
+  }
+  true
+}
+
 // Visit a recursive record once per path. Its type arguments are
 // substituted before checking each field.
 pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, seen: Array[String], has_default: fn(Ty) -> Bool) -> Option[String] {
@@ -52,7 +106,7 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
         if r.source.affine {
           return Some("affine values cannot be serialized or decoded")
         }
-        if r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "@inner" }) {
+        if has_inner_field(r.fields) {
           return Some(if decode { "decode the base value and call the newtype constructor" } else { "a newtype cannot be encoded directly; encode its base value with .value()" })
         }
         if decode && !r.source.invariants.is_empty() {
@@ -102,7 +156,7 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
         for variant in info.source.variants {
           let name = variant.name.text
           let v = g.variants.get(q + "." + name).unwrap()
-          let fields = v.fields.iter().map(fn(f: Ty) { types.substitute(f, info.generics, args) }).collect()
+          let fields = subst_variant_fields(v.fields, info.generics, args)
           for field in fields {
             if let Some(message) = check(g, field, allowed, decode, path, has_default) {
               return Some(message)
@@ -180,7 +234,7 @@ fn bad(file: Int, span: Span, message: String) -> Problem {
 }
 
 fn pure(sig: resolve.FnSig) -> Bool {
-  sig.row.labels.is_empty() && sig.row.tail == None && !sig.asynchronous && !sig.function.attributes.iter().any(fn(a: Attribute) { ["generator", "ghost"].contains(a.name.text) })
+  sig.row.labels.is_empty() && sig.row.tail == None && !sig.asynchronous && !has_non_pure_attr(sig.function.attributes)
 }
 
 fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], Problem] {
@@ -362,7 +416,7 @@ fn record_or_map(g: resolve.Globals, t: Ty, decode: Bool) -> Bool {
   match t {
     Ty.TyMap(Ty.TyString, _) => true,
     Ty.TyNamed(q, _) => match g.records.get(q) {
-      Some(r) => !r.source.affine && (!decode || r.source.invariants.is_empty()) && !r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "@inner" }),
+      Some(r) => !r.source.affine && (!decode || r.source.invariants.is_empty()) && !has_inner_field(r.fields),
       None => false,
     },
     _ => false,
@@ -484,9 +538,9 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
     let f = r.fields[i]
     let attrs = r.source.fields[i].attributes
     let t = f.ty
-    let converter = ["with", "serialize", "deserialize"].iter().any(fn(k: String) { derive.serde_flag(attrs, k) })
+    let converter = derive.serde_flag(attrs, "with") || derive.serde_flag(attrs, "serialize") || derive.serde_flag(attrs, "deserialize")
     let skip = derive.serde_site(attrs, "skip")
-    let alias = derive.serde_flag(attrs, "rename") || value(attrs, "json", "rename") != None || attrs.iter().any(fn(a: Attribute) { a.name.text == "csv" })
+    let alias = derive.serde_flag(attrs, "rename") || value(attrs, "json", "rename") != None || has_attr_name(attrs, "csv")
     if let Some(s) = skip {
       for key in ["flatten", "skip_if_none"] {
         if derive.serde_flag(attrs, key) {
@@ -571,13 +625,13 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
 pub fn declarations(g: resolve.Globals, has_default: fn(Ty) -> Bool) -> Result[Unit, Problem] {
   for md in g.modules {
     for s in md.program.structs {
-      if s.attributes.is_empty() && s.fields.iter().all(fn(f: ast.Field) { f.attributes.is_empty() }) { continue }
+      if s.attributes.is_empty() && !fields_have_attrs(s.fields) { continue }
       record_wire(g, g.records.get(md.prefix + s.name.text).unwrap(), has_default)?
     }
   }
   for md in g.modules {
     for s in md.program.structs {
-      if !s.fields.iter().any(fn(f: ast.Field) { derive.serde_flag(f.attributes, "flatten") }) { continue }
+      if !fields_have_flatten(s.fields) { continue }
       for kind in ["serde", "json", "csv"] {
         let keys = walk(g, md.prefix + s.name.text, None, resolve.at(md.file, s.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
         if keys.maps > 1 {
@@ -648,7 +702,7 @@ fn columns(g: resolve.Globals, t: Ty, depth: Int) -> Int {
           Ty.TyInt | Ty.TyBool | Ty.TyF64 | Ty.TyString | Ty.TyChar => (),
           Ty.TyNamed(name, _) if g.enums.contains_key(name) => {
             let e = g.enums.get(name).unwrap().source
-            if option(e.attributes, "unit") != "string" || e.variants.is_empty() || e.variants.iter().any(fn(v: ast.Variant) { !v.fields.is_empty() }) {
+            if option(e.attributes, "unit") != "string" || e.variants.is_empty() || !variants_all_unit(e.variants) {
               return -1
             }
           },
@@ -663,4 +717,98 @@ fn columns(g: resolve.Globals, t: Ty, depth: Int) -> Int {
 }
 pub fn csv_table(g: resolve.Globals, t: Ty) -> Bool {
   match t { Ty.TyArray(row) => columns(g, row, 0) > 0, _ => false }
+}
+
+// --- Shared compile-time metadata helpers for Stage 2 static codec generation ---
+
+pub struct CustomInfo {
+  pub wire: Ty,
+  pub enc_name: String,
+  pub dec_name: String,
+  pub enc_result: Bool,
+  pub dec_result: Bool,
+}
+
+pub fn attr_value(attrs: Array[Attribute], kind: String, key: String) -> Option[Name] {
+  value(attrs, kind, key)
+}
+
+pub fn attr_unquote(s: String) -> String { unquote(s) }
+
+pub fn attr_option(attrs: Array[Attribute], key: String) -> String { option(attrs, key) }
+
+pub fn attr_external(attrs: Array[Attribute], name: String, style: String, kind: String) -> String {
+  external(attrs, name, style, kind)
+}
+
+pub fn unit_spec(attrs: Array[Attribute]) -> Option[(String, F64, F64)] {
+  let n = value(attrs, "serde", "unit")?
+  match parser.wire_unit_spec(unquote(n.text)) {
+    Ok(spec) => Some(spec),
+    Err(_) => None,
+  }
+}
+
+// Extract checked custom serializer/deserializer names (as written in `r.home`)
+// together with the wire type and whether each function returns Result[_, String].
+pub fn custom_info(g: resolve.Globals, r: resolve.Record, i: Int) -> Option[CustomInfo] {
+  let attrs = r.source.fields[i].attributes
+  let prefix = value(attrs, "serde", "with")
+  let mut enc = value(attrs, "serde", "serialize")
+  let mut dec = value(attrs, "serde", "deserialize")
+  if let Some(n) = prefix {
+    let raw = unquote(n.text)
+    let mut base = raw + "_"
+    if resolve.alias_module(g, r.home, raw).is_some() {
+      base = raw + "."
+    }
+    enc = Some(Name { text: base + "encode", ..n })
+    dec = Some(Name { text: base + "decode", ..n })
+  }
+  let enc_n = enc?
+  let dec_n = dec?
+  let enc_raw = unquote(enc_n.text)
+  let dec_raw = unquote(dec_n.text)
+  let enc_res = resolve.value_name(g, r.home, enc_raw.replace(".", "::"))
+  let dec_res = resolve.value_name(g, r.home, dec_raw.replace(".", "::"))
+  let enc_sig = g.functions.get(enc_res)?
+  let dec_sig = g.functions.get(dec_res)?
+  let (wire, enc_result) = match enc_sig.result {
+    Ty.TyResult(t, Ty.TyString) => (t, true),
+    other => (other, false),
+  }
+  let dec_result = match dec_sig.result {
+    Ty.TyResult(_, Ty.TyString) => true,
+    _ => false,
+  }
+  Some(CustomInfo { wire, enc_name: enc_raw.replace("::", "."), dec_name: dec_raw.replace("::", "."), enc_result, dec_result })
+}
+
+// Collect static external keys of a record (including nested flattened structs)
+// and whether the record directly or transitively has a flattened Map[String, V].
+pub fn flat_keys(g: resolve.Globals, q: String, args: Array[Ty], kind: String) -> (Array[String], Bool) {
+  let mut out: Array[String] = []
+  let mut has_map = false
+  let r = match g.records.get(q) { Some(rec) => rec, None => return (out, false) }
+  let style = option(r.source.attributes, "rename_all")
+  for i in 0..<r.fields.len() {
+    let f = r.fields[i]
+    let attrs = r.source.fields[i].attributes
+    if derive.serde_flag(attrs, "skip") { continue }
+    let concrete = types.substitute(f.ty, r.generics, args)
+    if derive.serde_flag(attrs, "flatten") {
+      match concrete {
+        Ty.TyNamed(inner, xs) if g.records.contains_key(inner) => {
+          let (sub_keys, sub_map) = flat_keys(g, inner, xs, kind)
+          for k in sub_keys { out = out.push(k) }
+          if sub_map { has_map = true }
+        },
+        Ty.TyMap(_, _) => { has_map = true },
+        _ => (),
+      }
+    } else {
+      out = out.push(external(attrs, f.name, style, kind))
+    }
+  }
+  (out, has_map)
 }

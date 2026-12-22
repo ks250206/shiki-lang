@@ -214,6 +214,13 @@ import liveness_contract as contract
     point: 1, unknown: false, defers: [],
     live: [[], [0, 1]], saved: [0, 1], bytes: 24,
     plan: [
+      "; block0 inputs [0,1]",
+      "; edge 1 Move(v0) Move(v1) cleanup",
+      "; block1 inputs [0,1]",
+      " Retain(v1) Move(v1) failure Release(v1) Release(v0)",
+      " Move(v2) failure Release(v2) Release(v0)",
+      " Borrow(v0) Borrow(v3) failure Release(v3) Release(v0)",
+      "; edge -1 cleanup Release(v3) Release(v0)",
     ],
     events: [
       "capture Move(v0) Move(v1) discard",
@@ -221,6 +228,57 @@ import liveness_contract as contract
       "resume Move(v0) Move(v1) trap Release(v1) Release(v0)",
       "drop Release(v1) Release(v0)",
       "cancel Release(v1) Release(v0)",
+    ],
+  })
+}
+
+@test fn perform_unwind() {
+  contract.check(contract.Case {
+    core: [
+      "shiki-core v1 sources 1",
+      "module m0 \"m\" @0:0..1",
+      "effect e0 \"Ask\"(String) -> Int @0:0..1",
+      "fn f0 m0 \"test\" @0:0..1 -> Int !{e0}",
+      "  param 0 \"arg\" @0:0..1: StrView local",
+      "  param 1 \"arg\" @0:0..1: String",
+      "  param 2 \"arg\" @0:0..1: String",
+      "  b0 @0:0..1",
+      "    v0: StrView = param @0:0..1",
+      "    v1: String = param @0:0..1",
+      "    v2: String = param @0:0..1",
+      "    jump b1() @0:0..1",
+      "  b1 @0:0..1 unwind b2",
+      "    v3: Int = perform e0(v1) [effect] @0:0..1",
+      "    v4: Int = length v0 [total] @0:0..1",
+      "    v5: Int = checked_add v4, v3 [trap] @0:0..1",
+      "    return v5 @0:0..1",
+      "  b2 @0:0..1",
+      "    v6: Int = length v2 [total] @0:0..1",
+      "    v7: Int = length v0 [total] @0:0..1",
+      "    resume @0:0..1",
+      "end f0",
+    ].join("\n") + "\n",
+    point: 1, unknown: false, defers: [(0, false), (2, true)],
+    live: [[], [0, 1, 2], [0, 2]], saved: [0, 1, 2], bytes: 40,
+    plan: [
+      "; block0 inputs [0,1,2]",
+      "; edge 1 Retain(v0) Move(v1) Move(v2) cleanup",
+      "; block1 inputs [0,1,2]",
+      " Borrow(v1) failure Release(v2) Release(v1) Release(v0)",
+      " Borrow(v0) failure Release(v2) Release(v1) Release(v0)",
+      " failure Release(v2) Release(v1) Release(v0)",
+      "; edge -1 cleanup Release(v2) Release(v1) Release(v0)",
+      "; block2 inputs [0,2]",
+      " Borrow(v2) failure Release(v2) Release(v0)",
+      " Borrow(v0) failure Release(v2) Release(v0)",
+      "; edge -1 cleanup Release(v2) Release(v0)",
+    ],
+    events: [
+      "capture Retain(v0) Move(v1) Move(v2) discard",
+      "resume Move(v0) Move(v1) Move(v2) return defer(v0) Release(v2) Release(v1) Release(v0)",
+      "resume Move(v0) Move(v1) Move(v2) trap errdefer(v2) defer(v0) Release(v2) Release(v1) Release(v0)",
+      "drop errdefer(v2) defer(v0) Release(v2) Release(v1) Release(v0)",
+      "cancel errdefer(v2) defer(v0) Release(v2) Release(v1) Release(v0)",
     ],
   })
 }

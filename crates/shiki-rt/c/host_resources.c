@@ -144,7 +144,7 @@ static const char *host_some(Frame *f, Slot *v, U kind, const void *src, size_t 
     return NULL;
 }
 static const char *host_record(Frame *f, const char *type, Slot *fields, size_t n, Slot *v) {
-    Header *h = allocate(f, n, sizeof(Slot));
+    Header *h = allocate_fixed(f, n);
     if (!h) {
         for (size_t i = 0; i < n; ++i) release(f, &fields[i]);
         return "allocation failed";

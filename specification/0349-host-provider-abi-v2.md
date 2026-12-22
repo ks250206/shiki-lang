@@ -201,10 +201,9 @@ diagnostics, remaining files and resource counts with the interpreter.
 
 * On Windows only file reading, clocks, arguments and Console operations are
   available. Other host operations report SHK-B001 instead of weaker checks.
-* `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Task.sleep`, effect handlers,
-  `Fs.lines` with an encoding and the open effect row of
-  `std.sys.with_temp_dir` remain SHK-B001. `Process.exit` is not part of the
-  language, use `Cli.exit`.
+* `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding and
+  the open effect row of `std.sys.with_temp_dir` remain SHK-B001.
+  `Process.exit` is not part of the language, use `Cli.exit`.
 * `cpu_count` counts usable CPUs and ignores cgroup quotas. An unknown color
   has no spelling suggestion.
 * A `Task.all` worker must stay pure, so it cannot use any stream, including a

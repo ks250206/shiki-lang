@@ -201,7 +201,7 @@ for i in 0..<(n * n) { a = a.push((i % 13).to_f64()) }
 ## 追補 — Phase 13.0a の計測規約（#598）
 
 Runtime ABI 3 と Slot ABI 3 を維持する。非公開の `Counts` は 64 ビットの
-`size_t` 25 個。C の宣言・ワーカーの加算・詳細表示は同じフィールド一覧を使う。
+`size_t` 26 個（#606 で末尾に `inline_count` を追加）。C の宣言・ワーカーの加算・詳細表示は同じフィールド一覧を使う。
 JIT はリンク先の C にサイズ、アラインメント、各フィールドのオフセットを問い合わせて
 テストする。個々のワーカーは自分のフレームを解放してから親に一度だけ加算する。
 並列化できず呼出元で処理した区間も同じ規則に従う。
@@ -263,6 +263,8 @@ python3 -B scripts/test_stage2_native.py
   `payload_bytes` は所有データの容量と拡張分、`zero_init_bytes` は成功した
   calloc、`frame_init_bytes` はフレームの Slot ゼロ初期化。これらは重なるため足さない。
   `chunk_reuse_count` は新しい Chunk を確保せずに置けたフレーム数。
+  `inline_count` は `alloc_count` の内数で、ヘッダーと内容を 1 回の要求で
+  確保した所有オブジェクト（下の追補）。
 - `copy_bytes` は明示的なバッファ転送、配列・HAMT の複製と並列分割・結合で
   書いたデータ量。共有解除に伴う `cow_bytes` はその内数。realloc 内部の移動、
   数値のビット変換、通常の Slot 代入、ライブラリ内部の転送は数えない。
@@ -303,3 +305,121 @@ Stage 1 は修正前のヘッダーを埋め込んでいたため、この Stage
 98304 B を分割・結合した。この 4 入力とは別に `Cli.args` を使う
 非同期関数を測り、`auto` の同梱経路と `core` の拒否がいずれも
 直接実行の集計に入らないことを確認した。
+
+## 追補 — Phase 13.1b 固定長 ADT の単一確保（#606）
+
+Runtime ABI 3、Slot ABI 3、Computational Provider ABI 1、Host Provider ABI 2
+を維持する。`Header` は 64 ビットで `SHIKI_USER_HOST` の有無にかかわらず 80 バイト。
+CLIF が読む `strong`・`capacity`・`fields`・`stride`（0/24/56/64）と Slot の
+全オフセットは変えない。
+
+### 配置の印
+
+内容の置き場所を `Header.layout` に明示する。従来の 32 ビット `depth` の語を
+`depth : 24` と `layout : 8` に分けた。`depth` は `SHIKI_VALUE_DEPTH + 2`
+未満に収まることをコンパイル時に検査する。種類（kind）や descriptor から
+置き場所を推測しない。解放は `layout` だけで分岐する。
+
+| `layout` | 内容 | 解放 | 伸長 |
+| --- | --- | --- | --- |
+| `PAYLOAD_SEPARATE`（0） | `fields` は別の確保 | `free(fields)` の後に `free(h)` | `realloc` 可 |
+| `PAYLOAD_INLINE`（1） | 同じブロック内、ヘッダー直後のアライン済み位置 | `free(h)` のみ | 不可。複製して別確保へ移る |
+| `PAYLOAD_TABLE`（2） | `hash_tree` の Table。トライへのリンクを内包 | 共有 `Order` を減らして `free(h)` | 不可 |
+
+ゼロ初期化の既定値は従来の別確保なので、`allocate` の全経路は変わらない。
+従来の `allocate` は 0 要素でも 1 要素分の内容を確保したが、単一確保の
+0 フィールド（捕捉のない ENV など）はヘッダーだけになる。
+子の解放は従来どおり `pending` 連鎖による反復処理で、C の再帰はない。
+ホストハンドル（ADR 0349）の最後の参照を解放するときは、配置に応じてメモリを
+解放する前に `fields[0].word` を `host_drop` に渡す。
+
+### 対象と除外
+
+`allocate_inline(f, base, n, stride)` は積 `n * stride` と和 `base + payload` を
+別々に検査し、1 回の `calloc` でゼロ初期化する。失敗時は要求を数えるが
+`alloc_count` は増やさない。`len` は 0 で返し、呼び出し側は初期化済みの子だけを
+`len` に反映する（一般構築では `fields[len++]`）。`base` は
+`offsetof(FixedObject, slots)` や `offsetof(PairObject, pair)` から得るため、
+アラインメントは型で決まる。
+
+- 単一確保にする: 一般構築の RECORD・VARIANT・ENV・DYN、単体の `@Complex`
+  （`PairObject`）、AD の `Ok`/`Err` と `(値, 勾配)`、Map 検索の箱入り Option、
+  ホスト操作の結果を包む `Ok`/`Err` の箱、固定長の結果レコードと環境変数の対。`allocate_text` で作る
+  短文字列（24 バイト以下のリテラル・連結・書式化など）は同じ関数で確保し、
+  伸長時に一度だけ別確保へ複製して `PAYLOAD_SEPARATE` になる。
+  HAMT ノードは従来から一体で、`PAYLOAD_INLINE` を明示した。
+- 別確保のまま: すべての ARRAY（Slot・整数・実数・複素数の密配列、Tensor）、
+  25 バイト以上の TEXT、長さによらず OCTETS とホスト操作が作る TEXT
+  （`host_bytes`、`Fs.read_text`）および AD のエラー文、ホストハンドル（ADR 0349）、
+  可変の `$Cell`（ADR 0148）、列指向の `@option_text`/`@selected_text` 等の特殊な所有者。
+  密配列内の ComplexPair は配列の内容であり、単体の対とは区別する。
+- 配列の在位置 `push`/`set` は、`layout == PAYLOAD_SEPARATE` を
+  `realloc` の条件に加えた。種類の取り違えがあっても複製経路に入る。
+- 72 バイト固定のフリーリスト、TEXT・可変 ARRAY の成長や幅の変更、#618 の型別
+  配置は扱わない。Slot のパディングはハッシュと比較に入らない（値ごとの比較のみ）。
+
+### 計数
+
+別確保の所有オブジェクトは生成時に 2 回、単一確保は 1 回の要求を使う。
+`2 * alloc_count - inline_count` は、生成に成功した所有オブジェクトの初回の
+確保要求数を表す。失敗した要求、生成後の伸長（`realloc` と短文字列の移動先の
+`malloc`）、フレームや作業領域の要求は含まず、別に加わる。
+論理的な `alloc_count`、`free_count`、`payload_bytes` は変わらない。
+1 フィールド以上ではヘッダーと内容の和が従来の 2 回の要求の合計と同じため、
+`calloc_bytes` と `zero_init_bytes` も等しい。差はアロケータのブロック数と端数に
+現れる。0 フィールドでは従来の 1 Slot 分（48 B）を確保しない。`Counts` が
+8 B 増えたため、並列ワーカー表は 1 ワーカーあたり 8 B 大きい。
+
+### 検証
+
+`crates/shiki-rt/tests/fixed_objects.c` は 0/1/3 フィールドの RECORD・VARIANT・
+ENV・DYN、単体と配列内の ComplexPair、インライン内容を伸長しないこと、
+`SHIKI_VALUE_DEPTH` 段の連鎖の反復解放と 1 段超過の拒否、同じ子の二重参照と
+複数の配列による共有、空と入れ子、確保失敗時に被演算子を保つこと、
+積と和の溢れ、`len` を超える未初期化領域を読まないこと、呼出先のトラップによる
+巻き戻し、Map の配置、別確保の `$Cell` の所有権を確認する。`host_ops.c` は
+別確保のハンドルを包む結果の箱、メタデータと環境変数の対が単一確保であることを確認する。
+
+```sh
+cargo test -p shiki-rt --all-features -- --test-threads=1
+SHIKI_RT_SANITIZE=1 cargo test -p shiki-rt --all-features -- --test-threads=1 sanitizers
+```
+
+後者は 6 つの C ハーネスを ASan・UBSan（リーク検出あり）で実行する。
+Stage 2 Native の AOT は、C ドライバを
+`cc -fsanitize=address,undefined -fno-sanitize-recover=all` で包んで確認した。
+conformance 142 本と下の 5 入力のうち 103 本は強制 `core` が SHK-B001 で拒否し、
+44 本を実行した。サニタイザーの報告はない。40 本が期待どおりに終了し、
+`direct-enums`・`direct-results`・`scoped-variants` の標準出力の差と、50 億回の
+ループを含む `direct-queries-and-counts` の時間切れは変更前のランタイムでも同じ。
+時間切れの 1 本は終了時のリーク検査に達していない。別に `Fs.open_reader` の
+早期 return・途中終了・トラップ・二重の別名、State と並列ワーカー、共有した
+入れ子の列挙型を持つ関数の範囲外トラップを実行し、いずれも報告はない。
+
+### 変更前後（Linux x86-64）
+
+AMD Ryzen 7 8745H、Rust 1.100.0 release、GCC 15.2.0、glibc 2.43。
+同じ Stage 2 と、C ランタイムだけを 3d55318 と本変更で入れ替えた CLI・ブリッジを
+使った。`bench_stage2_native.py` で予熱 2 回、正逆交互に 10 回。計数は計測用の
+別ビルドで 1 回。集中ケースは
+[`benchmarks/native/fixed_adt/trees.shiki`](../benchmarks/native/fixed_adt/trees.shiki)
+（深さ 12 の木 16 本、葉の構造体、捕捉クロージャ）で、
+`--manifest benchmarks/native/fixed_adt/paths.json` で実行する。
+
+| 入力 | `alloc_count` | calloc 要求 | calloc B | `inline_count` | 実行中央値 µs [最小–最大] | RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ADT 前 | 3000 | 5001 | 368128 | — | 302.4 [212.7–355.3] | 2804 |
+| ADT 後 | 3000 | 4001 | 368128 | 2000 | 320.2 [215.9–343.8] | 2804 |
+| 集中 前 | 196608 | 393217 | 31456640 | — | 34919 [34646–37577] | 5088 |
+| 集中 後 | 196608 | 196609 | 31456640 | 196608 | 33960 [32489–43401] | 4924 |
+
+ADT は 1 反復あたり列挙型（単一確保へ）、短文字列（従来から単一）、
+`Array[Int]`（別確保のまま）を 1 個ずつ作る。変更前の短文字列も 1 回の要求なので、
+実際に減ったのは列挙型の 1000 回で、予測どおり。実行時間は分布が重なり差を
+判定できない。集中ケースは全所有オブジェクトが対象で、要求数が半減し、
+実行中央値は 2.7% 減、RSS は 164 KiB 減った。他の 3 入力の `alloc_count` は同じ。
+Slots は構造体 1 個が単一確保になり要求 6 → 5（504 B のまま、`inline_count` 2 は
+短文字列を含む）。並列 map は捕捉のない ENV 1 個で要求 34 → 33、要求バイトは
+102056 → 102040（ENV の 48 B 減とワーカー表 4 × 8 B 増）。配列は 7 回・8616 B の
+まま。この 3 入力の時間差は分布の範囲内で、RSS は 2804 / 2820 KiB で同じ、
+並列 map は 3332 → 3296 KiB。

@@ -1,0 +1,21 @@
+// A failing head child: its cleanups run, then its siblings are cancelled.
+async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup " + n.to_string()) }
+  println("start " + n.to_string())
+  await Task.sleep(ms)
+  println("end " + n.to_string())
+  n
+}
+
+async fn boom(ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup boom") }
+  await Task.sleep(ms)
+  let z = ms - ms
+  10 / z
+}
+
+async fn main() effects { Async, Clock, Console } {
+  defer { println("main done") }
+  println(await Task.join([slow(1, 1), slow(2, 2)]))
+  println(await Task.join([boom(5), slow(3, 50)]))
+}

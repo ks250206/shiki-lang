@@ -1,0 +1,398 @@
+// #606: fixed-arity owners share one block with their Header. Excluded
+// owners keep the separate payload. Run under ASan/UBSan as well.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+// Fail the runtime's calloc requests on demand. Test code below the
+// runtime includes calls the real allocator.
+static size_t calloc_seen, fail_at = SIZE_MAX;
+static void *test_calloc(size_t n, size_t size) {
+  return calloc_seen++ == fail_at ? NULL : calloc(n, size);
+}
+#define calloc test_calloc
+#include "../c/shiki_rt.h"
+#include "../c/memory.c"
+#include "../c/utf8.c"
+#include "../c/math.c"
+#include "../c/numbers.c"
+#include "../c/io.c"
+typedef struct { U code; const char *upper, *lower; } CaseMapping;
+#include "case.inc"
+#include "../c/values.c"
+#include "../c/maps.c"
+#include "../c/collections.c"
+#undef calloc
+
+static U last_trap;
+U shiki_rt_trap(Context *ctx, const Trap *t) {
+  (void)ctx;
+  last_trap = t->code;
+  return 1;
+}
+
+static Frame *root(Context *ctx, Counts *counts, int64_t slots) {
+  Site params = {.imm = slots};
+  Frame *f = shiki_rt_frame(ctx, NULL, NULL, counts, &params);
+  assert(f && f->counts == counts);
+  return f;
+}
+
+// Constructors keep a pointer to the literal inside the Site as the owner's
+// descriptor. As with a module's constant records, every Site outlives the
+// owners built from it: only `finish` on the root frame frees them.
+static Site *sites[16];
+static size_t site_count;
+// Operand ids, then an optional move mask padded to four bytes, then data.
+static Site *site(U dst, U n, const U *ids, const unsigned char *moves,
+                  const char *data, int64_t imm) {
+  size_t mask = moves ? ((size_t)n + 3) & ~(size_t)3 : 0;
+  size_t len = data ? strlen(data) + 1 : 1;
+  Site *s = calloc(1, sizeof(Site) + n * sizeof(U) + mask + len);
+  assert(s && site_count < sizeof sites / sizeof *sites);
+  sites[site_count++] = s;
+  s->dst = dst;
+  s->n = n;
+  s->imm = imm;
+  for (U i = 0; i < n; ++i) s->ids[i] = ids[i];
+  char *tail = (char *)(s->ids + n);
+  if (moves) memcpy(tail, moves, n);
+  if (data) memcpy(tail + mask, data, len);
+  return s;
+}
+static U run(Context *ctx, Frame *f, const Site *s, U op) {
+  return shiki_rt_value(ctx, f, s, op);
+}
+static void finish(Frame *f) {
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  while (site_count) free(sites[--site_count]);
+}
+static void text(Context *ctx, Frame *f, U dst, const char *bytes) {
+  assert(!run(ctx, f, site(dst, 0, NULL, NULL, bytes, (int64_t)strlen(bytes)), TEXT));
+}
+static void inline_owner(const Header *h, size_t n, size_t base) {
+  assert(h->layout == PAYLOAD_INLINE && h->capacity == n && h->strong == 1);
+  assert((const char *)h->fields == (const char *)h + base);
+  assert((uintptr_t)h->fields % sizeof(int64_t) == 0);
+}
+
+#define SNAP(c) before = c
+#define DELTA(c, name) ((c).name - before.name)
+
+// 0, 1 and 3 fields for each fixed kind. One zeroed request, one logical
+// owner, the same payload bytes as before, and one free.
+static void fixed_kinds(void) {
+  static const U kinds[] = {RECORD, VARIANT, ENV, DYN};
+  for (size_t k = 0; k < sizeof kinds / sizeof *kinds; ++k) {
+    for (U n = 0; n <= 3; n += n ? 2 : 1) {
+      Context ctx = {0};
+      Counts c = {0};
+      Counts before = {0};
+      Frame *f = root(&ctx, &c, 5);
+      for (U i = 0; i < n; ++i) f->slots[i] = (Slot){.kind = INTEGER, .word = 10 + i};
+      SNAP(c);
+      U ids[] = {0, 1, 2};
+      assert(!run(&ctx, f, site(4, n, ids, NULL, "P", 7), kinds[k]));
+      Slot v = f->slots[4];
+      Header *h = v.owner;
+      assert(v.kind == kinds[k] && v.ptr == h->fields && v.u.len == n);
+      inline_owner(h, n, offsetof(FixedObject, slots));
+      assert(h->len == n && h->stride == sizeof(Slot) && h->tag == 7);
+      assert(h->depth == (kinds[k] == DYN ? 0u : 1u) && !h->text_len);
+      for (U i = 0; i < n; ++i) assert(h->fields[i].word == 10 + i);
+      assert(DELTA(c, alloc_count) == 1 && DELTA(c, inline_count) == 1);
+      assert(DELTA(c, calloc_count) == 1 && !DELTA(c, malloc_count));
+      assert(DELTA(c, calloc_bytes) == sizeof(Header) + n * sizeof(Slot));
+      assert(DELTA(c, zero_init_bytes) == DELTA(c, calloc_bytes));
+      assert(DELTA(c, payload_bytes) == n * sizeof(Slot));
+      finish(f);
+      assert(c.free_count == c.alloc_count);
+    }
+  }
+}
+
+// A mutable Cell owns one private slot even when a take empties it.
+static void cell_payload(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 6);
+  text(&ctx, f, 0, "value");
+  U value[] = {0}, cell[] = {1}, update[] = {1, 2};
+  assert(!run(&ctx, f, site(1, 1, value, NULL, "$Cell", 0), RECORD));
+  Header *h = f->slots[1].owner;
+  assert(h->layout == PAYLOAD_SEPARATE && h->len == 1 && !f->slots[1].u.len);
+  release(f, &f->slots[0]);
+  assert(!run(&ctx, f, site(2, 1, cell, NULL, NULL, 0), 258));
+  assert(h->len == 1 && !h->fields[0].owner && f->slots[2].u.len == 5);
+  assert(!run(&ctx, f, site(3, 2, update, NULL, NULL, 0), 257));
+  assert(!run(&ctx, f, site(4, 1, cell, NULL, NULL, 0), 256));
+  assert(f->slots[4].owner == f->slots[2].owner && h->fields[0].owner == f->slots[4].owner);
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
+// A standalone pair is inline. A pair array keeps a growable payload.
+static void complex_pairs(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 8);
+  double re = 1.5, im = -2.0;
+  f->slots[0] = (Slot){.kind = FLOAT64};
+  f->slots[1] = (Slot){.kind = FLOAT64};
+  memcpy(&f->slots[0].word, &re, 8);
+  memcpy(&f->slots[1].word, &im, 8);
+  U ids[] = {0, 1, 2, 3, 4};
+  SNAP(c);
+  assert(!run(&ctx, f, site(2, 2, ids, NULL, "@Complex", 0), VARIANT));
+  Header *pair = f->slots[2].owner;
+  inline_owner(pair, 1, offsetof(PairObject, pair));
+  assert(pair_storage(f->slots[2]) && pair->stride == sizeof(ComplexPair));
+  Slot part = pair_part(f->slots[2], 1);
+  assert(!memcmp(&part.word, &im, 8));
+  assert(DELTA(c, calloc_count) == 1 && DELTA(c, inline_count) == 1);
+  assert(DELTA(c, calloc_bytes) == sizeof(PairObject));
+  f->slots[3] = retain(f, f->slots[2]);
+  SNAP(c);
+  U array_ids[] = {2, 3};
+  assert(!run(&ctx, f, site(4, 2, array_ids, NULL, "", 0), ARRAY));
+  Header *lanes = f->slots[4].owner;
+  assert(lanes->layout == PAYLOAD_SEPARATE && lanes->descriptor == complex_lanes);
+  assert(lanes->stride == sizeof(ComplexPair) && !lanes->len);
+  assert(DELTA(c, calloc_count) == 2 && !DELTA(c, inline_count));
+  // Push in place: the separate payload may still be reallocated.
+  U push[] = {4, 2};
+  unsigned char moved[] = {1, 0};
+  SNAP(c);
+  assert(!run(&ctx, f, site(5, 2, push, moved, NULL, 1), 18 | 128));
+  assert(f->slots[5].owner == lanes && f->slots[5].u.len == 3);
+  assert(DELTA(c, realloc_count) == 1 && !DELTA(c, calloc_count));
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
+// Never realloc or free an inline payload, even if a header were seen
+// through an array view. Slot and packed lanes take the copying path.
+static void inline_payload_is_never_grown(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 6);
+  Header *h = allocate_fixed(f, 2);
+  text(&ctx, f, 0, "child");
+  h->fields[h->len++] = take(&f->slots[0]);
+  h->fields[h->len++] = (Slot){.kind = INTEGER, .word = 3};
+  h->depth = 1;
+  f->slots[1] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 2};
+  f->slots[2] = (Slot){.kind = INTEGER, .word = 4};
+  U push[] = {1, 2};
+  unsigned char moved[] = {1, 0};
+  SNAP(c);
+  assert(!run(&ctx, f, site(3, 2, push, moved, NULL, 1), 18 | 128));
+  assert(f->slots[3].owner != h && f->slots[3].owner->layout == PAYLOAD_SEPARATE);
+  assert(!DELTA(c, realloc_count) && f->slots[3].u.len == 3);
+  // The copying path leaves the source in its register.
+  release(f, &f->slots[1]);
+  Header *words = allocate_inline(f, offsetof(FixedObject, slots), 2, sizeof(int64_t));
+  words->descriptor = int_lanes;
+  words->depth = 1;
+  f->slots[1] = (Slot){.kind = ARRAY, .owner = words, .ptr = words->fields, .u.len = 2};
+  SNAP(c);
+  assert(!run(&ctx, f, site(4, 2, push, moved, NULL, 1), 18 | 128));
+  assert(f->slots[4].owner != words && !DELTA(c, realloc_count));
+  release(f, &f->slots[1]);
+  // Short text grows once by copying out, then reallocates its own block.
+  text(&ctx, f, 1, "ab");
+  Header *t = f->slots[1].owner;
+  inline_owner(t, 24, sizeof(Header));
+  assert(t->descriptor == short_text);
+  release(f, &f->slots[2]);
+  text(&ctx, f, 2, "0123456789abcdef0123456789");
+  U cat[] = {1, 2};
+  unsigned char first[] = {1, 0};
+  SNAP(c);
+  assert(!run(&ctx, f, site(5, 2, cat, first, NULL, 1), 20 | 128));
+  assert(f->slots[5].owner == t && t->layout == PAYLOAD_SEPARATE && !t->descriptor);
+  assert(DELTA(c, malloc_count) == 1 && !DELTA(c, realloc_count));
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
+// A chain at the value depth limit is released without recursion.
+static void deep_chain(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 2);
+  U ids[] = {0};
+  unsigned char moved[] = {1};
+  f->slots[0] = (Slot){.kind = INTEGER, .word = 1};
+  // Every level shares one immutable Site, as in a compiled loop.
+  const Site *node = site(1, 1, ids, moved, "Node", 0);
+  for (U d = 1; d <= SHIKI_VALUE_DEPTH; ++d) {
+    assert(!run(&ctx, f, node, VARIANT | 128));
+    f->slots[0] = take(&f->slots[1]);
+    assert(f->slots[0].owner->depth == d);
+  }
+  // One more level is rejected before any request; the operand survives.
+  SNAP(c);
+  assert(run(&ctx, f, node, VARIANT | 128));
+  assert(f->slots[0].owner && !DELTA(c, calloc_count));
+  assert(c.alloc_count == SHIKI_VALUE_DEPTH && c.inline_count == SHIKI_VALUE_DEPTH);
+  assert(c.calloc_count == SHIKI_VALUE_DEPTH);
+  release(f, &f->slots[0]);
+  assert(c.free_count == SHIKI_VALUE_DEPTH);
+  finish(f);
+}
+
+// The same child twice in one owner, and in two separate arrays.
+static void shared_children(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 6);
+  text(&ctx, f, 0, "x");
+  U one[] = {0};
+  assert(!run(&ctx, f, site(1, 1, one, NULL, "Leaf", 0), RECORD));
+  Header *leaf = f->slots[1].owner;
+  U twice[] = {1, 1};
+  assert(!run(&ctx, f, site(2, 2, twice, NULL, "Pair", 0), VARIANT));
+  assert(leaf->strong == 3 && f->slots[2].owner->depth == 2);
+  U arrays[] = {1, 1};
+  assert(!run(&ctx, f, site(3, 2, arrays, NULL, "", 0), ARRAY));
+  assert(!run(&ctx, f, site(4, 1, arrays, NULL, "", 0), ARRAY));
+  assert(f->slots[3].owner->layout == PAYLOAD_SEPARATE && leaf->strong == 6);
+  release(f, &f->slots[1]);
+  release(f, &f->slots[2]);
+  assert(leaf->strong == 3 && c.free_count == 1);
+  release(f, &f->slots[3]);
+  release(f, &f->slots[4]);
+  assert(c.free_count == 4 && f->slots[0].owner->strong == 1);
+  finish(f);
+  assert(c.free_count == c.alloc_count && c.alloc_count == 5);
+}
+
+// Empty and nested owners: ENV inside RECORD inside VARIANT.
+static void nested(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 4);
+  U ids[] = {0};
+  unsigned char moved[] = {1};
+  assert(!run(&ctx, f, site(0, 0, NULL, NULL, "", 0), ENV));
+  assert(f->slots[0].owner->depth == 1 && !f->slots[0].owner->len);
+  assert(!run(&ctx, f, site(1, 1, ids, moved, "R", 0), RECORD | 128));
+  assert(!f->slots[0].owner);
+  ids[0] = 1;
+  assert(!run(&ctx, f, site(2, 1, ids, moved, "V", 1), VARIANT | 128));
+  Header *v = f->slots[2].owner;
+  assert(v->depth == 3 && depth(f->slots[2]) == 3);
+  assert(project(project(f->slots[2], 0), 0).kind == ENV);
+  release(f, &f->slots[2]);
+  assert(c.alloc_count == 3 && c.free_count == 3 && c.inline_count == 3);
+  finish(f);
+}
+
+// Partial construction: allocation failure leaves every operand owned,
+// arithmetic overflow makes no request, and release reads only `len`.
+static void failures(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 4);
+  text(&ctx, f, 0, "owned");
+  f->slots[1] = (Slot){.kind = INTEGER, .word = 2};
+  U ids[] = {0, 1};
+  unsigned char moved[] = {1, 1};
+  SNAP(c);
+  fail_at = calloc_seen;
+  assert(run(&ctx, f, site(2, 2, ids, moved, "R", 0), RECORD | 128) && last_trap == 7);
+  fail_at = SIZE_MAX;
+  assert(f->slots[0].owner && f->slots[0].owner->strong == 1 && !f->slots[2].owner);
+  assert(DELTA(c, calloc_count) == 1 && !DELTA(c, alloc_count) && !DELTA(c, zero_init_bytes));
+  SNAP(c);
+  assert(!allocate_fixed(f, SIZE_MAX / sizeof(Slot) + 1));
+  assert(!allocate_fixed(f, (SIZE_MAX - offsetof(FixedObject, slots)) / sizeof(Slot) + 1));
+  assert((SIZE_MAX - offsetof(FixedObject, slots)) / sizeof(Slot) + 1 <= SIZE_MAX / sizeof(Slot));
+  assert(!DELTA(c, calloc_count) && !DELTA(c, alloc_count));
+  // Three fields reserved, one published. Poison the unpublished two.
+  Header *h = allocate_fixed(f, 3);
+  h->fields[0] = take(&f->slots[0]);
+  h->len = 1;
+  h->fields[1] = h->fields[2] = (Slot){.kind = RECORD, .owner = (Header *)(uintptr_t)1};
+  f->slots[2] = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 3};
+  finish(f);
+  assert(c.free_count == c.alloc_count && c.alloc_count == 2);
+}
+
+// A trap in a callee unwinds a frame holding inline and shared owners.
+static void trap_unwind(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 3);
+  text(&ctx, f, 0, "kept");
+  U ids[] = {0};
+  assert(!run(&ctx, f, site(1, 1, ids, NULL, "Box", 0), RECORD));
+  Site params = {.imm = 2};
+  Frame *inner = shiki_rt_frame(&ctx, f, NULL, &c, &params);
+  inner->slots[0] = retain(inner, f->slots[1]);
+  inner->slots[1] = (Slot){.kind = INTEGER, .word = 9};
+  U index[] = {0, 1};
+  last_trap = 0;
+  assert(run(&ctx, inner, site(1, 2, index, NULL, NULL, 0), 15) && last_trap == 3);
+  shiki_rt_finish(inner, f, NULL, NULL, UINT32_MAX, 0);
+  assert(f->slots[1].owner->strong == 1 && !c.free_count);
+  finish(f);
+  assert(c.free_count == 2 && c.alloc_count == 2);
+}
+
+// Map owners keep their own explicit layouts.
+static void tables(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 2);
+  Table *t = new_table(f);
+  assert(t && t->h.layout == PAYLOAD_TABLE && t->h.fields == &t->trie);
+  Hamt *node = new_node(f, 2);
+  assert(node && node->h.layout == PAYLOAD_INLINE && node->h.fields == node->slots);
+  t->trie.owner = &node->h;
+  f->slots[0] = table_root(t);
+  assert(c.alloc_count == 2 && c.inline_count == 2);
+  finish(f);
+  assert(c.free_count == 2);
+}
+
+// Separate owners need two requests and inline owners one, so the object
+// request count is 2 * alloc_count - inline_count.
+static void accounting(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Counts before = {0};
+  Frame *f = root(&ctx, &c, 3);
+  text(&ctx, f, 0, "a string longer than twenty-four bytes");
+  U ids[] = {0, 0};
+  assert(!run(&ctx, f, site(1, 2, ids, NULL, "R", 0), RECORD));
+  assert(!run(&ctx, f, site(2, 2, ids, NULL, "", 0), ARRAY));
+  assert(c.alloc_count == 3 && c.inline_count == 1);
+  assert(c.calloc_count == 2 * c.alloc_count - c.inline_count);
+  finish(f);
+  assert(c.free_count == 3);
+}
+
+int main(void) {
+  fixed_kinds();
+  cell_payload();
+  complex_pairs();
+  inline_payload_is_never_grown();
+  deep_chain();
+  shared_children();
+  nested();
+  failures();
+  trap_unwind();
+  tables();
+  accounting();
+  return 0;
+}

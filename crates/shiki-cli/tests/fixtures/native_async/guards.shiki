@@ -1,0 +1,57 @@
+// Match guards may print, mutate locals and suspend inside a coroutine;
+// their effects survive into the arm (ADR 0351).
+async fn check(v: Int) -> Bool effects { Async, Clock, Console } {
+  println("before")
+  await Task.sleep(1)
+  v > 0
+}
+
+async fn pick(o: Option[Int]) -> Int effects { Async, Clock, Console } {
+  let mut k = 1
+  match o {
+    Some(v) if {
+      k = 2
+      await check(v)
+    } => v + k,
+    _ => k,
+  }
+}
+
+async fn word(s: String) -> Int effects { Async, Clock, Console } {
+  let mut k = 0
+  await Task.sleep(1)
+  match s {
+    "a" => 1,
+    w if {
+      k = w.len()
+      await check(k)
+    } => k * 100,
+    _ => k,
+  }
+}
+
+async fn noisy(o: Option[Int]) -> Int effects { Async, Clock, Console } {
+  await Task.sleep(5)
+  match o {
+    Some(v) if {
+      println("guard")
+      false
+    } => v,
+    Some(v) => v + 100,
+    None => 0,
+  }
+}
+
+async fn quick(n: Int) -> Int effects { Async, Clock, Console } {
+  await Task.sleep(1)
+  println("quick " + n.to_string())
+  n
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await pick(Some(3)))
+  println(await pick(None))
+  println(await word("a"))
+  println(await word("abc"))
+  println(await Task.join([quick(1), noisy(Some(4))]))
+}

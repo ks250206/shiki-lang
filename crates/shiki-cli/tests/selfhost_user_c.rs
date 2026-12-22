@@ -165,6 +165,35 @@ fn static_and_dynamic_match_c_and_seed() {
 }
 
 #[test]
+fn typed_c_import_and_scoped_effect_in_one_coroutine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(
+        dir,
+        r#"extern "C" fn identity(n: Int) -> Int effects { Unsafe }
+effect Ask() -> Int
+struct Answer { value: Int }
+
+fn ask(n: Int) -> Int effects { Ask } {
+  if n == 0 { Ask() } else { ask(n - 1) }
+}
+
+async fn main() effects { Async, Clock, Unsafe, State, Console } {
+  let cell = Cell.new(Answer { value: 41 })
+  await Task.sleep(1)
+  let n = Ask.handle(fn() effects { Ask } { ask(3) }, fn() effects { State } { cell.get().value + 1 })
+  println(await identity(n))
+  println(Json.encode(cell.get()).unwrap_or(""))
+}"#,
+    );
+    ok(&mut build(dir, "core"));
+    assert_eq!(
+        balanced(app(dir).args(["--policy", "dynamic.json"])),
+        b"Ok(42)\n{\"value\":41}\n"
+    );
+}
+
+#[test]
 fn static_symbols_are_isolated_from_runtime_locals() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
