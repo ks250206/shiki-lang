@@ -163,25 +163,90 @@ fn native_counts_and_worker_cleanup() {
     assert!(Command::new(exe).status().unwrap().success());
 }
 
+/// Builds and runs a C test, returning its standard output.
+#[cfg(unix)]
+fn run_c_test(source: &str, name: &str, flags: &[&str]) -> String {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join(name);
+    let built = cc()
+        .args(["-std=c99", "-I", env!("OUT_DIR")])
+        .args(flags)
+        .args([source, "-lm", "-o"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{name}: {built:?}");
+    let result = Command::new(exe).output().unwrap();
+    assert!(result.status.success(), "{name}: {result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+/// Compiler flags to test: unoptimized, as built for release, and with the
+/// address and undefined-behaviour sanitizers where the toolchain has them.
+#[cfg(unix)]
+fn c_test_builds(test: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    use std::process::Command;
+    let sanitize = vec![
+        "-O1",
+        "-g",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+    ];
+    let mut builds = vec![("plain", vec![]), ("optimized", vec!["-O3"])];
+    let folder = std::path::Path::new(env!("OUT_DIR"));
+    let probe = folder.join(format!("{test}-sanitizer-probe"));
+    let source = folder.join(format!("{test}-sanitizer-probe.c"));
+    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let built = Command::new("cc")
+        .args(&sanitize)
+        .arg(&source)
+        .arg("-o")
+        .arg(&probe)
+        .output()
+        .unwrap();
+    if built.status.success() && Command::new(&probe).status().unwrap().success() {
+        builds.push(("sanitized", sanitize));
+    } else {
+        eprintln!("skipping the sanitizer builds: cc cannot link or run them");
+    }
+    builds
+}
+
+/// Runs a C test in every build, with the vector kernels and, at the same
+/// time, with the portable ones. Returns the output of each build.
+#[cfg(unix)]
+fn run_with_and_without_simd(test: &str) -> Vec<(String, String)> {
+    let source = format!("tests/{test}.c");
+    let mut outputs = Vec::new();
+    for (build, flags) in c_test_builds(test) {
+        let scalar = [&flags[..], &["-DSHIKI_RT_DISABLE_SIMD"]].concat();
+        let vector_name = format!("{test}-{build}");
+        let scalar_name = format!("{vector_name}-scalar");
+        let (vector, scalar) = std::thread::scope(|scope| {
+            let vector = scope.spawn(|| run_c_test(&source, &vector_name, &flags));
+            let scalar = run_c_test(&source, &scalar_name, &scalar);
+            (vector.join().unwrap(), scalar)
+        });
+        outputs.push((vector_name, vector));
+        outputs.push((scalar_name, scalar));
+    }
+    outputs
+}
+
 #[cfg(unix)]
 #[test]
 fn tensor_kernels_preserve_values_and_diagnostics() {
-    use std::process::Command;
-    let exe = std::path::Path::new(env!("OUT_DIR")).join("tensor");
-    let built = cc()
-        .args([
-            "-std=c99",
-            "-I",
-            env!("OUT_DIR"),
-            "tests/tensor.c",
-            "-lm",
-            "-o",
-        ])
-        .arg(&exe)
-        .status()
-        .unwrap();
-    assert!(built.success());
-    assert!(Command::new(exe).status().unwrap().success());
+    run_with_and_without_simd("tensor");
+}
+
+/// The vector and portable kernels give the same bits in every build.
+#[cfg(unix)]
+#[test]
+fn dense_kernels_match_scalar_references_with_and_without_simd() {
+    let digests = run_with_and_without_simd("dense");
+    let expected = &digests[0].1;
+    assert_eq!(expected.trim().len(), 16, "{digests:?}");
+    assert!(digests.iter().all(|(_, d)| d == expected), "{digests:?}");
 }
 
 // Issue #608. Parallel map input windows, copy fallback and teardown.

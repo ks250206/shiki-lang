@@ -10,6 +10,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "case.inc"
 #include "../c/values.c"
 #include "../c/maps.c"
+#include "../c/dense.c"
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
@@ -61,7 +62,7 @@ static Slot make_array(Frame *f, const double *xs, size_t n) {
   assert(h);
   h->depth = 1;
   h->descriptor = wide_lanes;
-  for (size_t i = 0; i < n; ++i) ((int64_t *)h->fields)[i] = bits(xs[i]);
+  for (size_t i = 0; i < n; ++i) put_wide_word(h->fields, i, bits(xs[i]));
   return (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
 }
 

@@ -287,6 +287,90 @@ fn lane_traps_are_the_scalar_traps_on_every_target() {
     }
 }
 
+/// Loads, stores and selections keep packed arrays packed. A shared array is
+/// copied, a unique one is updated in place, and the lane that overflows
+/// first is the one reported.
+const MOVES: &str = r#"fn main() effects { Console } {
+  let mut xs: Array[F64] = []
+  let mut ks: Array[Int] = []
+  for i in 0..<19 {
+    xs = xs.push(i.to_f64() / 3.0)
+    ks = ks.push(i * i - 40)
+  }
+  let kept = xs
+  let mut i = 0
+  while i + 8 <= xs.len() {
+    let v: Simd[F64, 8] = Simd.load(xs, i)
+    xs = (v * v - Simd.splat(1.5)).store(xs, i)
+    i += 8
+  }
+  println(kept)
+  println(xs)
+  let a: Simd[Int, 16] = Simd.load(ks, 3)
+  let mask = a.lanes_lt(Simd.splat(0))
+  ks = Simd.select(mask, -a, a + Simd.iota()).store(ks, 1)
+  println(ks)
+  println(a.replace(15, 7).to_array())
+  println(a)
+  println(mask.any())
+  // The lanes are written over the array they were loaded from.
+  let low: Simd[F64, 4] = Simd.load(xs, 0)
+  xs = low.store(xs, 2)
+  println(xs)
+}
+"#;
+
+#[test]
+fn packed_lane_moves_agree_on_all_six_targets() {
+    let dir = tempdir().unwrap();
+    let path = write(dir.path(), "moves.shiki", MOVES);
+    let reference = run(&path, "interpreter");
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&reference.stdout).lines().count(),
+        7
+    );
+    for target in ["native", "jit", "wasm", "wasm-gc", "js"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&reference.stdout),
+            "{target}"
+        );
+    }
+}
+
+/// Two lanes fail in different ways. The report names the first one, after
+/// the output that came before the operation.
+#[test]
+fn the_first_failing_lane_is_reported() {
+    let dir = tempdir().unwrap();
+    for (name, first, second) in [
+        ("zero", "1, 0", "-9223372036854775807 - 1, -1"),
+        ("range", "-9223372036854775807 - 1, -1", "1, 0"),
+    ] {
+        let [x0, y0] = [0, 1].map(|i| first.split(", ").nth(i).unwrap());
+        let [x1, y1] = [0, 1].map(|i| second.split(", ").nth(i).unwrap());
+        let source = format!(
+            "fn main() effects {{ Console }} {{\n  println(\"before\")\n  let a: Simd[Int, 8] = Simd.load([6, 6, 6, 6, 6, {x0}, {x1}, 6], 0)\n  let b: Simd[Int, 8] = Simd.load([2, 2, 2, 2, 2, {y0}, {y1}, 2], 0)\n  println(a / b)\n}}\n"
+        );
+        let path = write(dir.path(), &format!("{name}.shiki"), &source);
+        let code = if name == "zero" {
+            "SHK-R002"
+        } else {
+            "SHK-R001"
+        };
+        for target in ["interpreter", "native", "jit"] {
+            let out = run(&path, target);
+            assert!(!out.status.success(), "{name} {target}: {out:?}");
+            assert_eq!(out.stdout, b"before\n", "{name} {target}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(code), "{name} {target}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn user_functions_named_like_kernels_keep_their_own_signatures_and_bodies() {
     let dir = tempdir().unwrap();

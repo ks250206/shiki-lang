@@ -274,11 +274,13 @@ static void release(Frame *f, Slot *v) {
     h = next;
   }
 }
-static Header *allocate(Frame *f, size_t n, size_t stride) {
+static Header *allocate_fields(Frame *f, size_t n, size_t stride, int zero) {
+  if (n > SIZE_MAX / stride) return NULL;
   Header *h = rt_calloc(f->counts, 1, sizeof(*h));
   if (!h)
     return NULL;
-  h->fields = rt_calloc(f->counts, n ? n : 1, stride);
+  h->fields = zero ? rt_calloc(f->counts, n ? n : 1, stride)
+                   : rt_malloc(f->counts, (n ? n : 1) * stride);
   if (!h->fields) {
     free(h);
     return NULL;
@@ -292,6 +294,14 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
   h->stride = stride;
   h->text_len = stride == 1 ? n : 0;
   return h;
+}
+static Header *allocate(Frame *f, size_t n, size_t stride) {
+  return allocate_fields(f, n, stride, 1);
+}
+// Numeric lanes that the caller writes in full before publishing the array.
+// They own no child slots, so releasing an unfinished array is also safe.
+static Header *allocate_lanes(Frame *f, size_t n, size_t stride) {
+  return allocate_fields(f, n, stride, 0);
 }
 // Keep small text bytes in the same allocation as the header. Unlike a
 // slot-relative pointer this stays valid across moves and niche wrapping.
@@ -416,13 +426,27 @@ static void write_integer(Header *h, size_t i, int64_t word) {
   if (h->descriptor == int_lanes) ((int64_t *)h->fields)[i] = word;
   else ((uint8_t *)h->fields)[i] = (uint8_t)word;
 }
+// Every reader and writer of packed real lanes uses one effective type, float
+// or double. Slot words are int64_t, and memcpy from an int64_t object would
+// give allocated lanes that type (C99 6.5p6). The word therefore crosses in a
+// double object. Only bytes move, so signaling NaNs survive.
+static int64_t wide_word(const void *lanes, size_t i) {
+  int64_t word;
+  memcpy(&word, (const double *)lanes + i, sizeof word);
+  return word;
+}
+static void put_wide_word(void *lanes, size_t i, int64_t word) {
+  double x;
+  memcpy(&x, &word, sizeof x);
+  memcpy((double *)lanes + i, &x, sizeof x);
+}
 static Slot real_at(Slot v, size_t i) {
   Slot part = {.kind = v.owner->descriptor == f32_lanes ? FLOAT32 : FLOAT64};
   if (single_lanes(v.owner)) {
     double x = ((const float *)v.ptr)[i];
     memcpy(&part.word, &x, sizeof(x));
   } else {
-    part.word = ((const int64_t *)v.ptr)[i];
+    part.word = wide_word(v.ptr, i);
   }
   return part;
 }
@@ -432,7 +456,7 @@ static void write_real(Header *h, size_t i, int64_t bits) {
     memcpy(&x, &bits, sizeof(x));
     ((float *)h->fields)[i] = (float)x;
   } else {
-    ((int64_t *)h->fields)[i] = bits;
+    put_wide_word(h->fields, i, bits);
   }
 }
 static Slot pair_part(Slot v, size_t i) {
