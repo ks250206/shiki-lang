@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-19
 - **Tracks:** [#476](https://github.com/ks250206/shiki-lang/issues/476), [#455](https://github.com/ks250206/shiki-lang/issues/455) (Phase 2b)
-- **Builds on:** [ADR 0258](0258-two-stage-typed-ir.md), [ADR 0261](0261-core-ir-verifier-and-deterministic-dump.md), [ADR 0263](0263-executing-verified-core-ir-on-phase0-vm.md), [ADR 0265](0265-monomorphization-and-trait-dispatch.md), [ADR 0268](0268-core-ir-sequences-and-views.md), [ADR 0269](0269-core-ir-early-exits-and-cleanup.md)
+- **Builds on:** [ADR 0258](0258-two-stage-typed-ir.md), [ADR 0261](0261-core-ir-verifier-and-deterministic-dump.md), [ADR 0263](0263-executing-verified-core-ir-on-phase0-vm.md), [ADR 0265](0265-monomorphization-and-trait-dispatch.md), [ADR 0268](0268-core-arrays-strings-and-views.md), [ADR 0269](0269-unified-early-exits-cleanup-and-postconditions.md)
 
 ## Context
 
