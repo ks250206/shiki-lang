@@ -161,9 +161,9 @@ fn same_array_and_offset_slice_drop_only_proven_branches() {
                 "{body} {disable}"
             );
         }
-        // One Index and one increment in each of `sum` and `ssum`. The
+        // One Index and increment per dense and generic copy of each sum. The
         // accumulation `s + a[i]` keeps its overflow branch.
-        assert_removed(&shapes, 2, 2);
+        assert_removed(&shapes, 4, 4);
         let [(on, _), _] = &shapes;
         assert!(on.ops["sadd_overflow"] >= 2, "{on:?}");
     }
@@ -175,7 +175,7 @@ fn accumulation_overflow_keeps_r001_and_span() {
     let (legacy, shapes) = parity(&src);
     let d = legacy.unwrap();
     assert_eq!((d.code, d.span), ("SHK-R001", site(&src, "s + a[i]")));
-    assert_removed(&shapes, 1, 1);
+    assert_removed(&shapes, 2, 2);
 }
 
 #[test]
@@ -487,8 +487,9 @@ fn int_max_boundary_traps_only_where_unproven() {
             }
             elided.push(jit.elided_checks());
         }
-        let index = usize::from(!matches!(shape, Decrement));
-        let proven = usize::from(matches!(shape, Canonical(..)));
+        let copies = if matches!(shape, Canonical(..)) { 2 } else { 1 };
+        let index = copies * usize::from(!matches!(shape, Decrement));
+        let proven = copies * usize::from(matches!(shape, Canonical(..)));
         assert_eq!(elided, [(index, proven), (0, 0)]);
     }
 }

@@ -11,6 +11,7 @@ use abi::Action;
 use cranelift_module::FuncOrDataId;
 
 mod scalar;
+mod version;
 pub(in crate::native_codegen) use scalar::scalar_calls;
 
 pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Error> {
@@ -50,6 +51,7 @@ struct Slots<'a, 'b, M> {
     synced: BTreeSet<ValueId>,
     complex: BTreeSet<ValueId>,
     proofs: Proofs,
+    lane: Option<(version::Lane, Value)>,
     /// Emitted (bounds, overflow) checks actually omitted.
     elided: (usize, usize),
 }
@@ -1135,6 +1137,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         rc: plan.rc_elision,
         option_repr,
         proofs,
+        lane: None,
         elided: (0, 0),
     };
     s.body.b.switch_to_block(ready);
@@ -1149,9 +1152,23 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
     }
     s.body.b.ins().jump(blocks[0], &[]);
-    for (bi, block) in f.blocks.iter().enumerate() {
+    let loops = if !tracking && loop_mode == LoopMode::SlotBaseline {
+        version::analyze(f, &mut s.body.b, &s.regs)
+    } else {
+        BTreeMap::new()
+    };
+    // The original header is the non-empty entry guard. Backedges go
+    // directly to a per-version header, including the generic fallback.
+    let mut clones = Vec::new();
+    let mut originals = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, &block)| (i, block, None));
+    while let Some((bi, emitted, version)) = originals.next().or_else(|| clones.pop()) {
+        let block = &f.blocks[bi];
         s.synced.clear();
-        s.body.b.switch_to_block(blocks[bi]);
+        s.body.b.switch_to_block(emitted);
+        s.lane = version.map(|(v, ptr): (&version::Version, Value)| (v.lane, ptr));
         if insert {
             let code = s
                 .body
@@ -1583,7 +1600,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             for (id, value) in copies {
                 s.define(id, value);
             }
-            s.body.b.ins().jump(blocks[e.target.0], &[]);
+            let target = e.target.0;
+            let dest = if let Some((v, _)) = version {
+                v.blocks.get(&target).copied().unwrap_or(blocks[target])
+            } else if let Some(l) = loops.get(&target).filter(|l| l.latch == bi) {
+                l.generic
+            } else {
+                if let Some(l) = loops
+                    .get(&bi)
+                    .filter(|l| emitted == blocks[bi] && target == l.first)
+                {
+                    let ptr = s.dispatch(l);
+                    clones.push((bi, l.generic, None));
+                    for v in &l.versions {
+                        clones.extend(v.blocks.iter().map(|(&i, &dest)| (i, dest, Some((v, ptr)))));
+                    }
+                }
+                blocks[target]
+            };
+            s.body.b.ins().jump(dest, &[]);
         }
         s.body.b.switch_to_block(failure);
         let unwind_handler = block.unwind.or_else(|| {

@@ -187,6 +187,10 @@ path = "tests/native_tail_jump.rs"
 name = "native_bce"
 path = "tests/native_bce.rs"
 
+[[test]]
+name = "native_array_loops"
+path = "tests/native_array_loops.rs"
+
 [build-dependencies]
 shiki-rt = { workspace = true, features = ["io"] }
 cc = "1"
