@@ -295,7 +295,8 @@ fn compare_modes(name: &str, target: &str) -> Option<(Build, Value)> {
 /// temporary folder with a random name, and the code signature covers it.
 /// Two equal builds differ there, with or without a trace. Only those bytes
 /// are masked: the folder's random letters in `N_OSO` names, and then the
-/// signature. Anything else, or a file that does not parse, stays as it is.
+/// signature. Both must be in `__LINKEDIT`, which holds no program data.
+/// Anything else, or a file that is not well-formed, stays as it is.
 fn stable(mut bytes: Vec<u8>) -> Vec<u8> {
     for range in linker_noise(&bytes).unwrap_or_default() {
         bytes[range].fill(0);
@@ -304,6 +305,8 @@ fn stable(mut bytes: Vec<u8>) -> Vec<u8> {
 }
 
 const MACHO_64: u32 = 0xfeed_facf;
+const HEADER: usize = 32;
+const LC_SEGMENT_64: u32 = 0x19;
 const LC_SYMTAB: u32 = 0x2;
 const LC_CODE_SIGNATURE: u32 = 0x1d;
 const N_OSO: u8 = 0x66;
@@ -311,51 +314,99 @@ const N_OSO: u8 = 0x66;
 /// The ranges `stable` masks in a 64-bit Mach-O file, or `None` if `bytes` is
 /// not a well-formed one.
 fn linker_noise(bytes: &[u8]) -> Option<Vec<Range<usize>>> {
-    let word = |at: usize| {
-        let word = bytes.get(at..at.checked_add(4)?)?;
-        Some(u32::from_le_bytes(word.try_into().unwrap()))
-    };
+    let word = |at: usize| Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
     let size = |at: usize| word(at).map(|n| n as usize);
+    let long = |at: usize| {
+        let long = u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?);
+        usize::try_from(long).ok()
+    };
+    let range = |start: usize, length: usize| {
+        let range = start..start.checked_add(length)?;
+        bytes.get(range.clone()).map(|_| range)
+    };
     if word(0)? != MACHO_64 {
         return None;
     }
-    let (mut noise, mut signature) = (Vec::new(), None);
-    let mut command = 32;
+    let commands = range(HEADER, size(20)?)?;
+    let (mut linkedit, mut segments) = (None, Vec::new());
+    let (mut symbols, mut signature) = (None, None);
+    let mut at = commands.start;
     for _ in 0..word(16)? {
-        match word(command)? {
-            LC_SYMTAB => {
-                let (symbols, count) = (size(command + 8)?, size(command + 12)?);
-                let (names, length) = (size(command + 16)?, size(command + 20)?);
-                let names = names..names.checked_add(length)?;
-                bytes.get(names.clone())?;
-                let table = symbols..symbols.checked_add(count.checked_mul(16)?)?;
-                for symbol in bytes.get(table)?.as_chunks::<16>().0 {
-                    if symbol[4] != N_OSO {
-                        continue;
-                    }
-                    let name = u32::from_le_bytes(symbol[..4].try_into().unwrap()) as usize;
-                    let start = names.start.checked_add(name)?;
-                    let name = bytes.get(start..names.end)?;
-                    let name = &name[..name.iter().position(|b| *b == 0)?];
-                    if let Some(letters) = random_letters(name) {
-                        noise.push(start + letters.start..start + letters.end);
-                    }
+        // The kind and the size are inside the commands, like the rest.
+        let head = range(at, 8).filter(|r| r.end <= commands.end)?;
+        let (kind, length) = (word(at)?, size(at + 4)?);
+        let least = match kind {
+            LC_SEGMENT_64 => 72,
+            LC_SYMTAB => 24,
+            LC_CODE_SIGNATURE => 16,
+            _ => head.len(),
+        };
+        let end = range(at, length)?.end;
+        if length < least || end > commands.end {
+            return None;
+        }
+        let repeated = match kind {
+            LC_SEGMENT_64 => {
+                let file = range(long(at + 40)?, long(at + 48)?)?;
+                if bytes[at + 8..at + 24] == *b"__LINKEDIT\0\0\0\0\0\0" {
+                    linkedit.replace(file).is_some()
+                } else {
+                    segments.push(file);
+                    false
                 }
             }
-            LC_CODE_SIGNATURE => {
-                let start = size(command + 8)?;
-                let range = start..start.checked_add(size(command + 12)?)?;
-                bytes.get(range.clone())?;
-                signature = Some(range);
+            LC_SYMTAB => {
+                let table = range(size(at + 8)?, size(at + 12)?.checked_mul(16)?)?;
+                let names = range(size(at + 16)?, size(at + 20)?)?;
+                symbols.replace((table, names)).is_some()
             }
-            _ => {}
+            LC_CODE_SIGNATURE => {
+                let data = range(size(at + 8)?, size(at + 12)?)?;
+                signature.replace(data).is_some()
+            }
+            _ => false,
+        };
+        if repeated {
+            return None;
         }
-        command = command.checked_add(size(command + 4)?)?;
+        at = end;
+    }
+
+    let (linkedit, (table, names)) = (linkedit?, symbols?);
+    // The symbols, their names and the signature share no byte with each
+    // other, the commands or a segment of the program.
+    let mut others = segments;
+    others.push(0..commands.end);
+    for part in [Some(&table), Some(&names), signature.as_ref()] {
+        let Some(part) = part else { continue };
+        let inside = linkedit.start <= part.start && part.end <= linkedit.end;
+        if !inside || others.iter().any(|o| overlap(o, part)) {
+            return None;
+        }
+        others.push(part.clone());
+    }
+
+    let mut noise = Vec::new();
+    for symbol in bytes[table].as_chunks::<16>().0 {
+        if symbol[4] != N_OSO {
+            continue;
+        }
+        let name = u32::from_le_bytes(*symbol.first_chunk()?) as usize;
+        let start = names.start.checked_add(name)?;
+        let name = bytes.get(start..names.end)?;
+        let name = &name[..name.iter().position(|b| *b == 0)?];
+        if let Some(letters) = random_letters(name) {
+            noise.push(start + letters.start..start + letters.end);
+        }
     }
     if !noise.is_empty() {
         noise.extend(signature);
     }
     Some(noise)
+}
+
+fn overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start.max(b.start) < a.end.min(b.end)
 }
 
 /// The random letters in `.../.shikiXXXXXX/ARCHIVE.a(MEMBER)`.
@@ -369,40 +420,58 @@ fn random_letters(name: &[u8]) -> Option<Range<usize>> {
         .then_some(folder + PREFIX.len()..end)
 }
 
-/// A Mach-O file with one data segment, one symbol per `(type, name)`, and a
-/// signature unless it is empty.
+// Where `macho` puts each load command, and then the program's data.
+const DATA_COMMAND: usize = HEADER;
+const LINKEDIT_COMMAND: usize = DATA_COMMAND + 72;
+const SYMTAB_COMMAND: usize = LINKEDIT_COMMAND + 72;
+const SIGNATURE_COMMAND: usize = SYMTAB_COMMAND + 24;
+const DATA: usize = SIGNATURE_COMMAND + 16;
+
+fn put(file: &mut [u8], at: usize, words: &[usize]) {
+    for (i, word) in words.iter().enumerate() {
+        let word = u32::try_from(*word).unwrap().to_le_bytes();
+        file[at + 4 * i..][..4].copy_from_slice(&word);
+    }
+}
+
+/// A Mach-O file with a data segment, one symbol per `(type, name)`, and a
+/// signature. Without one, the last load command is of another kind.
 fn macho(data: &[u8], symbols: &[(u8, &str)], signature: &[u8]) -> Vec<u8> {
-    fn words(out: &mut Vec<u8>, words: &[usize]) {
-        for word in words {
-            out.extend(u32::try_from(*word).unwrap().to_le_bytes());
-        }
-    }
-    let signed = usize::from(!signature.is_empty());
-    let commands = 72 + 24 + 16 * signed;
-    let start = 32 + commands;
-    let table = start + data.len();
-    let names = table + 16 * symbols.len();
-    let (mut entries, mut strings) = (Vec::new(), vec![0]);
+    let (mut table, mut names) = (Vec::new(), vec![0]);
     for (kind, name) in symbols {
-        words(&mut entries, &[strings.len(), usize::from(*kind), 0, 0]);
-        strings.extend(name.bytes().chain([0]));
+        let at = table.len();
+        table.resize(at + 16, 0);
+        put(&mut table, at, &[names.len(), usize::from(*kind)]);
+        names.extend(name.bytes().chain([0]));
     }
-    let mut out = Vec::new();
+    let linkedit = DATA + data.len();
+    let strings = linkedit + table.len();
+    let end = strings + names.len();
+    let mut out = vec![0; DATA];
     let magic = MACHO_64 as usize;
-    words(&mut out, &[magic, 0, 0, 2, 2 + signed, commands, 0, 0]);
-    words(&mut out, &[0x19, 72]);
-    out.extend(b"__DATA\0\0\0\0\0\0\0\0\0\0");
-    words(&mut out, &[0, 0, data.len(), 0, start, 0, data.len(), 0]);
-    words(&mut out, &[3, 3, 0, 0]);
-    words(&mut out, &[LC_SYMTAB as usize, 24, table, symbols.len()]);
-    words(&mut out, &[names, strings.len()]);
-    if signed == 1 {
-        let end = names + strings.len();
-        let command = LC_CODE_SIGNATURE as usize;
-        words(&mut out, &[command, 16, end, signature.len()]);
+    put(&mut out, 0, &[magic, 0, 0, 2, 4, DATA - HEADER]);
+    for (at, name, file) in [
+        (DATA_COMMAND, "__DATA", DATA..linkedit),
+        (
+            LINKEDIT_COMMAND,
+            "__LINKEDIT",
+            linkedit..end + signature.len(),
+        ),
+    ] {
+        put(&mut out, at, &[LC_SEGMENT_64 as usize, 72]);
+        out[at + 8..][..name.len()].copy_from_slice(name.as_bytes());
+        put(&mut out, at + 40, &[file.start, 0, file.len(), 0]);
     }
-    assert_eq!(out.len(), start);
-    for part in [data, &entries, &strings, signature] {
+    let symtab = [LC_SYMTAB as usize, 24, linkedit, symbols.len()];
+    put(&mut out, SYMTAB_COMMAND, &symtab);
+    put(&mut out, SYMTAB_COMMAND + 16, &[strings, names.len()]);
+    if signature.is_empty() {
+        put(&mut out, SIGNATURE_COMMAND, &[0x1b, 16]);
+    } else {
+        let command = [LC_CODE_SIGNATURE as usize, 16, end, signature.len()];
+        put(&mut out, SIGNATURE_COMMAND, &command);
+    }
+    for part in [data, &table, &names, signature] {
         out.extend(part);
     }
     out
@@ -464,6 +533,80 @@ fn malformed_files_are_kept() {
     for length in 0..file.len() {
         assert_eq!(stable(file[..length].to_vec()), file[..length]);
     }
+    let commands = DATA - HEADER;
+    for (at, value) in [
+        // The size of all commands: past the file, and too small for them.
+        (20, file.len()),
+        (20, commands - 8),
+        (20, commands - 16),
+        // The size of one command.
+        (DATA_COMMAND + 4, 64),
+        (LINKEDIT_COMMAND + 4, 64),
+        (SYMTAB_COMMAND + 4, 16),
+        (SIGNATURE_COMMAND + 4, 8),
+        (SIGNATURE_COMMAND + 4, 24),
+        // A second signature in place of the symbols, and the reverse.
+        (SYMTAB_COMMAND, LC_CODE_SIGNATURE as usize),
+        (SIGNATURE_COMMAND, LC_SYMTAB as usize),
+        // No `__LINKEDIT`.
+        (LINKEDIT_COMMAND + 8, 0),
+    ] {
+        let mut file = file.clone();
+        put(&mut file, at, &[value]);
+        assert_eq!(stable(file.clone()), file, "{value} at {at}");
+    }
+}
+
+#[test]
+fn a_command_without_a_size_ends_the_search() {
+    for at in [DATA_COMMAND, SYMTAB_COMMAND, SIGNATURE_COMMAND] {
+        for size in [0, 7] {
+            let mut file = macho(b"data", &[ARCHIVE], b"signature");
+            put(&mut file, 16, &[u32::MAX as usize]);
+            put(&mut file, at + 4, &[size]);
+            assert_eq!(stable(file.clone()), file, "{size} at {at}");
+        }
+    }
+    // Also when it is the last command.
+    let mut file = macho(b"data", &[ARCHIVE], b"signature");
+    put(&mut file, SIGNATURE_COMMAND + 4, &[0]);
+    assert_eq!(stable(file.clone()), file);
+}
+
+#[test]
+fn a_signature_outside_its_segment_is_not_masked() {
+    let build = |data: &[u8], start: usize, length: usize| {
+        let mut file = macho(data, &[ARCHIVE], b"signature");
+        put(&mut file, SIGNATURE_COMMAND + 8, &[start, length]);
+        file
+    };
+    let first = build(b"AAAA", DATA, 4);
+    let second = build(b"BBBB", DATA, 4);
+    assert_ne!(stable(first.clone()), stable(second));
+    assert_eq!(stable(first.clone()), first);
+    // The commands, the end of the data, the symbols and their names.
+    let names = first.len() - b"signature".len() - 4;
+    for start in [HEADER, DATA + 3, DATA + 4, names] {
+        let file = build(b"AAAA", start, 4);
+        assert_eq!(stable(file.clone()), file, "{start}");
+    }
+    // `__LINKEDIT` may not cover the program's data either.
+    let mut file = first;
+    put(&mut file, LINKEDIT_COMMAND + 40, &[0, 0, DATA + 4]);
+    assert_eq!(stable(file.clone()), file);
+}
+
+#[test]
+fn names_outside_their_segment_are_not_masked() {
+    let build = |folder: &str| {
+        let data = format!("\0/tmp/.shiki{folder}/providers.a(core.o)\0");
+        let mut file = macho(data.as_bytes(), &[ARCHIVE], b"signature");
+        put(&mut file, SYMTAB_COMMAND + 16, &[DATA, data.len()]);
+        file
+    };
+    let first = build("ABCDEF");
+    assert_eq!(stable(first.clone()), first);
+    assert_ne!(stable(first), stable(build("UVWXYZ")));
 }
 
 const EXAMPLES: [&str; 4] = ["hello", "dataframe", "effects", "portable_async"];
