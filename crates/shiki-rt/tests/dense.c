@@ -196,6 +196,38 @@ static void elementwise(Context *ctx, Frame *f) {
         }
 }
 
+// Maxima by explicit bits: NaNs are skipped and the last equal value stays.
+static void maxima(Context *ctx, Frame *f) {
+  static const uint64_t zero = 0, minus = UINT64_C(0x8000000000000000),
+      three = UINT64_C(0x4008000000000000), low = UINT64_C(0xfff0000000000000),
+      q1 = UINT64_C(0x7ff8000000000000), q2 = UINT64_C(0xfff8000000000123),
+      s1 = UINT64_C(0x7ff0000000000001), s2 = UINT64_C(0xfff4000000000007);
+  const struct { uint64_t x, y, want; } cases[] = {
+      {zero, minus, minus}, {minus, zero, zero}, {q1, three, three},
+      {three, q1, three},   {s1, three, three},  {three, s1, three},
+      {q1, q2, low},        {s1, s2, low},       {q1, s2, low},
+      {s2, q1, low},        {low, low, low},     {low, q1, low},
+      {q2, minus, minus},   {minus, s1, minus}};
+  static const size_t pads[] = {0, 1, 7, 255, 256};  // Both sides of a chunk.
+  double xs[258];
+  for (int layout = 0; layout < LAYOUTS; ++layout) {
+    f->slots[0] = array(f, xs, 0, layout);
+    CHECK((uint64_t)tensor(ctx, f, "max", "Tensor[F64, 0]", 1).word == low);
+    clear(f);
+    for (size_t c = 0; c < COUNT(cases); ++c)
+      for (size_t p = 0; p < COUNT(pads); ++p) {
+        size_t n = pads[p];
+        for (size_t i = 0; i < n; ++i) xs[i] = -INFINITY;
+        xs[n] = number(cases[c].x), xs[n + 1] = number(cases[c].y);
+        f->slots[0] = array(f, xs, n + 2, layout);
+        uint64_t got = (uint64_t)tensor(ctx, f, "max", "Tensor[F64, 0]", 1).word;
+        CHECK(got == cases[c].want);
+        mix(got);
+        clear(f);
+      }
+  }
+}
+
 static void reductions(Context *ctx, Frame *f) {
   double xs[513];
   for (int mode = 0; mode < MODES; ++mode)
@@ -205,18 +237,15 @@ static void reductions(Context *ctx, Frame *f) {
         for (size_t i = 0; i < n; ++i) xs[i] = value(mode);
         f->slots[0] = array(f, xs, n, layout);
         double sum = -0.0, max = -INFINITY;
-        int signaling = 0;
         for (size_t i = 0; i < n; ++i) {
           double x = lane(f->slots[0], i);
           sum = scalar_op("add", sum, x);
-          signaling |= isnan(x) && !(bits(x) >> 51 & 1);
-          max = fmax(max, x);
+          if (x >= max) max = x;  // Rust: fold(-inf, |a, b| if b >= a { b } else { a })
         }
         CHECK(tensor(ctx, f, "sum", "Tensor[F64, 0]", 1).word == bits(sum));
         CHECK(tensor(ctx, f, "mean", "Tensor[F64, 0]", 1).word == bits(sum / (double)n));
         int64_t got = tensor(ctx, f, "max", "Tensor[F64, 0]", 1).word;
-        // libm leaves fmax of a signaling NaN open. Everything else is exact.
-        if (!signaling) CHECK(got == bits(max));
+        CHECK(got == bits(max));
         mix((uint64_t)bits(sum));
         mix((uint64_t)got);
         clear(f);
@@ -593,7 +622,7 @@ int main(void) {
   CHECK(f);
   rounding();
   static void (*const sections[])(Context *, Frame *) = {
-      elementwise, reductions, matrices, checked_integers, vectors, moves};
+      elementwise, maxima, reductions, matrices, checked_integers, vectors, moves};
   for (size_t i = 0; i < COUNT(sections); ++i) {
     sections[i](&ctx, f);
     CHECK(counts.alloc_count == counts.free_count);  // Nothing outlives a section.

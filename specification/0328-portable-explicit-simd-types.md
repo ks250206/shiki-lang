@@ -148,10 +148,13 @@ the bits it had before. No BLAS, `-m` flag or CPU detection is needed.
 - **Order.** Vector lanes hold independent results: one element, or one matmul
   cell. A `sum`, `mean`, `max`, `reduce_*` or matmul cell is one chain in index
   order. No reduction is split, and no multiply-add is fused.
-- **`max`.** Clang and GCC split an `fmax` loop into several maxima by
-  themselves, which can return the other zero, or another result after a
-  signaling NaN. The loop is therefore pinned to one chain.
-- **NaN.** C lets a compiler swap the operands of `+`, `*` and `fmax`, which changes the
+- **`max`.** `Tensor.max` starts from `-inf` and does `if (z >= x) x = z;` for
+  each lane, exactly as the interpreter (`tensor.rs`), JS and WASI. Quiet and
+  signaling NaNs are skipped, so an empty or all-NaN Tensor gives `-inf`. The
+  last of equal values stays: `[+0.0, -0.0]` gives `-0.0` and `[-0.0, +0.0]`
+  gives `+0.0`. C `fmax` is not used, because it leaves the sign of a zero and
+  the result for a signaling NaN to the library, compiler and CPU.
+- **NaN.** C lets a compiler swap the operands of `+` and `*`, which changes the
   payload when both are NaN. The kernels select it explicitly, as the hardware
   does: x86-64 keeps the left NaN, arm64 prefers a signaling one. A matmul cell
   that is NaN is computed again in source order. `F32` storage and `Simd` still

@@ -136,25 +136,14 @@ DENSE_COMMUTATIVE(dense_add, +)
 DENSE_COMMUTATIVE(dense_mul, *)
 #undef DENSE_COMMUTATIVE
 
-/* fmax in index order. Clang and GCC split this loop into several maxima by
-   themselves. The surviving zero on x86-64, and the result after a signaling
-   NaN, would then depend on the length and the compiler. */
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((noinline, optimize("no-tree-vectorize")))
-#endif
+/* The maximum in index order, as in the interpreter (tensor.rs): a NaN of
+   either kind is skipped and the last of equal values stays, so the sign of a
+   zero is defined. fmax leaves both open. Starting from -INFINITY, x is never
+   a NaN, and strict IEEE 754 comparisons keep this one chain. */
 static double dense_max(double x, const double *y, size_t n) {
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
-#endif
   for (size_t i = 0; i < n; ++i) {
     double z = y[i];
-    /* Two NaNs meet only after a signaling one. Name the operand order, since
-       GCC also swaps the operands of fmax when it optimizes. */
-    if (isnan(x) && isnan(z)) {
-      x = dense_first_nan(x, z);
-      continue;
-    }
-    x = fmax(x, z);
+    if (z >= x) x = z;
   }
   return x;
 }

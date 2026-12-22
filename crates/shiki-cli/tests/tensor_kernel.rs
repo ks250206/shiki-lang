@@ -317,6 +317,34 @@ fn tensor_trace_counts_each_kernel_dispatch() {
     assert_eq!(output.stdout, interpreter(TRACE).stdout);
 }
 
+/// NaN lanes are skipped and the last of equal values stays. The reciprocal
+/// shows the sign of a zero, which the output alone may hide.
+const MAXIMA: &str = r#"
+fn main() effects { Console } {
+  let nan = 0.0 / 0.0
+  println(1.0 / Tensor[F64, 2]([0.0, -0.0]).max())
+  println(1.0 / Tensor[F64, 2]([-0.0, 0.0]).max())
+  println(1.0 / Tensor[F32, 2]([0.0, -0.0]).max())
+  println(1.0 / Tensor[F32, 2]([-0.0, 0.0]).max())
+  println(Tensor[F64, 2]([nan, 3.0]).max())
+  println(Tensor[F64, 2]([3.0, nan]).max())
+  println(Tensor[F64, 2]([nan, nan]).max())
+  println(Tensor[F64, 1]([F64.NEG_INFINITY]).max())
+}
+"#;
+
+#[test]
+fn maximum_keeps_the_last_equal_lane_and_skips_nan() {
+    let reference = interpreter(MAXIMA);
+    assert!(reference.status.success(), "{reference:?}");
+    let lines = String::from_utf8(reference.stdout.clone()).unwrap();
+    assert_eq!(lines, "-inf\ninf\n-inf\ninf\n3\n3\n-inf\n-inf\n");
+    let native = native_core(MAXIMA, "maxima");
+    let actual = run_binary(&native.exe, &[]);
+    assert!(actual.status.success(), "{actual:?}");
+    assert_eq!(actual.stdout, reference.stdout);
+}
+
 const RUNTIME_MISMATCH: &str = r#"
 fn build(n: Int) -> Tensor[F64, 2] {
   let mut xs: Array[F64] = []

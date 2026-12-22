@@ -634,8 +634,8 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
       kind == TENSOR_ITEM) {
     int maximum = kind == TENSOR_MAX;
     double x = maximum ? -INFINITY : -0.0;
-    // One chain in index order: the rounding of a sum and the zero or NaN
-    // kept by fmax depend on it.
+    // One chain in index order: the rounding of a sum and the zero kept by
+    // a maximum depend on it.
     double lanes[DENSE_CHUNK];
     for (size_t base = 0; base < a.u.len; base += DENSE_CHUNK) {
       size_t n = a.u.len - base < DENSE_CHUNK ? a.u.len - base : DENSE_CHUNK;
