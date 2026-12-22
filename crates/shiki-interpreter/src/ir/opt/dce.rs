@@ -4,10 +4,11 @@
 //! Deletion rules for unused SSA instructions (ADR 0258):
 //! - `Behavior::Total` (`Literal`, `Compare`, `Not`, `Field`, `IsVariant`,
 //!   `Length`, `ByteLength`, `Text`, `Capture`) -> deletable when unused.
-//! - `Behavior::MayTrap(TrapClass::Resource)` (`Record`, `Variant`, `Array`,
+//! - `Behavior::MayTrap(TrapClass::Resource)` (`Array`,
 //!   `Push`, `Concat`, `Own`, `Environment`, `Closure`, `MakeDyn`) -> deletable
 //!   when unused (only `SHK-R005` resource-depth traps can vanish, reducing
 //!   heap allocations).
+//! - Nonempty records and variants require the field depth proof in SROA.
 //! - `Behavior::MayTrap(TrapClass::Semantic)` (`CheckedAdd`, `CheckedSub`,
 //!   `CheckedMul`, `CheckedDiv`, `CheckedRem`, `CheckedNeg`, `Index`, `View`,
 //!   `Update`, pure `Call`) -> **never** deleted even when unused.
@@ -26,6 +27,11 @@ use crate::ir::{
 /// Whether an instruction may be deleted when its defined `ValueId` has zero
 /// remaining uses, per ADR 0258's `Behavior` table.
 pub fn is_deletable_when_unused(op: &Op) -> bool {
+    if matches!(op, Op::Record(fs) if !fs.is_empty())
+        || matches!(op, Op::Variant(_, vs) if !vs.is_empty())
+    {
+        return false;
+    }
     matches!(
         op.behavior(),
         Behavior::Total | Behavior::MayTrap(TrapClass::Resource)

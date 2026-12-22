@@ -485,3 +485,141 @@ fn escaping_chain_keeps_each_backend_limit() {
         assert_eq!(counts.alloc_count, counts.free_count);
     }
 }
+
+// Count constructors separately from reads. Constant folding alone can
+// replace a literal field without removing its native depth check.
+fn aggregate_counts(src: &str, config: OptConfig) -> (usize, usize, usize) {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = lower_checked_to_core(&checked).unwrap();
+    opt::verify_aot_counted(&mut p, &config).unwrap();
+    let mut counts = (0, 0, 0);
+    for b in p.functions.iter().flat_map(|f| &f.blocks) {
+        for i in &b.instructions {
+            match i.op {
+                Op::Record(_) | Op::Variant(..) => counts.0 += 1,
+                Op::Field(..) | Op::IsVariant(..) => counts.1 += 1,
+                _ => {}
+            }
+        }
+        if matches!(b.terminator.as_ref().unwrap().kind, Exit::Switch { .. }) {
+            counts.2 += 1;
+        }
+    }
+    counts
+}
+
+#[test]
+fn scalar_replacement_in_verified_aot() {
+    let only = OptConfig::none().enable(OptPass::EscapeAnalysis);
+    let off = OptConfig::none();
+    let deep = "enum L { Nil, Cons(L) } fn f(l: L) -> Int { let p = (42, l); p.0 }";
+    // Even after the literal read folds, the sibling can force SHK-R005.
+    assert_eq!(aggregate_counts(deep, OptConfig::all()), (1, 0, 0));
+    let generic = lower(deep, true);
+    assert_eq!(opt::IrMetrics::collect(&generic).resource_alloc_ops, 1);
+    let lit = "fn f() -> Int { let p = (1, 2); p.1 }";
+    assert_eq!(
+        aggregate_counts(lit, OptConfig::all().disable(OptPass::EscapeAnalysis)),
+        (1, 0, 0)
+    );
+    assert_eq!(aggregate_counts(lit, OptConfig::all()), (0, 0, 0));
+    for (src, before) in [
+        (
+            "struct P { a: Int, b: Int } fn f(x: Int) -> Int { let p = P { b: x, a: x+1 }; p.b + p.a }",
+            (1, 2, 0),
+        ),
+        (
+            "fn f(x: Int) -> Int { let p = (x, x); p.0 + p.1 }",
+            (1, 2, 0),
+        ),
+        (
+            "fn f(x: Int) -> Int { let p = if x > 0 { (x, 1) } else { (2, x) }; p.0 - p.1 }",
+            (2, 2, 0),
+        ),
+        (
+            "enum E { A(Int), B } fn f(x: Int) -> Int { let e = if x > 0 { E.A(x) } else { E.A(3) }; match e { E.A(n) => n, E.B => 0 } }",
+            (2, 0, 1),
+        ),
+        (
+            "fn f(s: String) -> String { let p = (s, s); p.0 + p.1 }",
+            (1, 2, 0),
+        ),
+    ] {
+        assert_eq!(aggregate_counts(src, off), before, "{src}");
+        assert_eq!(aggregate_counts(src, only), (0, 0, 0), "{src}");
+    }
+}
+
+#[test]
+fn whole_values_and_unproven_depth_stay_materialized() {
+    let only = OptConfig::none().enable(OptPass::EscapeAnalysis);
+    for src in [
+        "fn f(x: Int) -> (Int, Int) { (x, x) }",
+        "fn g(p: (Int, Int)) -> Int { p.0 } fn f(x: Int) -> Int { let p = (x, x); p.1 + g(p) }",
+        "fn f(x: Int) -> Array[(Int, Int)] { [(x, x)] }",
+        "trait Tag { fn tag(self: Self) -> Int } struct P { a: Int } impl Tag for P { fn tag(self: Self) -> Int { self.a } } fn f(x: Int) -> Int { let t: dyn Tag = P { a: x }; t.tag() }",
+        "fn f(x: Int) -> fn(Int) -> Int { let p = (x, x); fn(n: Int) { p.0 + n } }",
+        "enum E { A(Int), B } fn f(x: Int) -> Int { let e = if x > 0 { E.A(x) } else { E.B }; match e { E.A(n) => n, E.B => 0 } }",
+        "fn f(x: Int, q: (Int, Int)) -> Int { let p = if x > 0 { (x, 1) } else { q }; p.0 }",
+        "enum L { Nil, Cons(L) } fn f(l: L) -> Int { let p = (42, l); p.0 }",
+        "fn f(x: Int) -> Int effects { Console } { let p = (x, x); println(x); p.0 }",
+    ] {
+        let before = aggregate_counts(src, OptConfig::none());
+        assert!(before.0 > 0, "{src}");
+        assert_eq!(aggregate_counts(src, only), before, "{src}");
+    }
+}
+
+#[test]
+fn known_tag_preserves_explicit_arguments_on_case_and_default() {
+    let src = "enum E { A(Int), B(Int) } fn make(x: Int) -> E { E.A(x) }";
+    let s = Span::default();
+    for tag in [VariantId(0), VariantId(1)] {
+        let mut p = lower_with(src, OptConfig::none());
+        let ty = p.functions[0].signature.result.clone();
+        let mut f = core::Function::new(signature("test", &[], IrTy::Bool));
+        let entry = f.block(s, []);
+        let case = f.block(s, [(s, IrTy::Int), (s, IrTy::Bool)]);
+        let default = f.block(s, [(s, IrTy::Bool)]);
+        let x = f.emit(entry, s, IrTy::Int, Op::Literal(Literal::Int(42)));
+        let e = f.emit(entry, s, ty, Op::Variant(tag, vec![x]));
+        let yes = f.emit(entry, s, IrTy::Bool, Op::IsVariant(e, VariantId(0)));
+        f.finish(
+            entry,
+            s,
+            Exit::Switch {
+                value: e,
+                cases: vec![core::SwitchCase {
+                    variant: VariantId(0),
+                    edge: Edge {
+                        target: case,
+                        args: vec![yes],
+                    },
+                }],
+                default: Some(Edge {
+                    target: default,
+                    args: vec![yes],
+                }),
+            },
+        );
+        f.finish(case, s, Exit::Return(f.param(case, 1)));
+        f.finish(default, s, Exit::Return(f.param(default, 0)));
+        p.functions[0] = f;
+        let cfg = OptConfig::none().enable(OptPass::EscapeAnalysis);
+        let verified = opt::verify_aot(&mut p, &cfg).unwrap();
+        let blocks = &verified.program().functions[0].blocks;
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].params.len(), if tag.0 == 0 { 2 } else { 1 });
+        assert!(
+            blocks[0]
+                .instructions
+                .iter()
+                .all(|i| matches!(i.op, Op::Literal(_)))
+        );
+        assert_eq!(
+            ir::compile(&verified).unwrap().call(FnId(0), &[]).unwrap(),
+            Literal::Bool(tag.0 == 0)
+        );
+    }
+}

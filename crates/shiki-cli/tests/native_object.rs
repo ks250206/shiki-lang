@@ -506,6 +506,9 @@ fn rc_elision_matches_legacy_on_both_backends() {
         "rc/defer_trap",
         "rc/switch_move",
         "rc/borrow_trap",
+        "rc/pinned",
+        "rc/unwind_pin",
+        "rc/shared_pin",
         "native_cases/dyn",
         "native_cases/swaps",
         "native_cases/recursion",
@@ -549,6 +552,7 @@ fn rc_elision_matches_legacy_on_both_backends() {
                     | "rc/cleanup"
                     | "rc/defer_trap"
                     | "rc/borrow_trap"
+                    | "rc/unwind_pin"
                     | "native_cases/recursion"
             ),
             "{expected:?}"
@@ -713,24 +717,28 @@ fn main() effects { Console } {
         String::from_utf8_lossy(&obj_default.stderr)
     );
 
-    // Disable `option-repr`: every `Ok`/`Err` and `Some` allocates on heap (8 allocs).
-    success(
-        build(dir, "app_boxed.exe")
-            .env("SHIKI_NATIVE_OPT_DISABLE", "option-repr")
+    // The six returned Results still need boxes. The directly matched
+    // Some needs a seventh box only when Core SROA is also disabled.
+    for (disable, n) in [("none", 7), ("escape-analysis", 8)] {
+        success(
+            build(dir, "app_boxed.exe")
+                .env("SHIKI_OPT_DISABLE", disable)
+                .env("SHIKI_NATIVE_OPT_DISABLE", "option-repr")
+                .output()
+                .unwrap(),
+        );
+        let obj_boxed = Command::new(dir.join("app_boxed.exe"))
+            .env("SHIKI_NATIVE_COUNTS", "1")
             .output()
-            .unwrap(),
-    );
-    let obj_boxed = Command::new(dir.join("app_boxed.exe"))
-        .env("SHIKI_NATIVE_COUNTS", "1")
-        .output()
-        .unwrap();
-    success(obj_boxed.clone());
-    assert_eq!(obj_boxed.stdout, b"57\n");
-    assert!(
-        String::from_utf8_lossy(&obj_boxed.stderr).contains("alloc_count=8 free_count=8"),
-        "{:?}",
-        String::from_utf8_lossy(&obj_boxed.stderr)
-    );
+            .unwrap();
+        success(obj_boxed.clone());
+        assert_eq!(obj_boxed.stdout, b"57\n");
+        let counts = String::from_utf8_lossy(&obj_boxed.stderr);
+        assert!(
+            counts.contains(&format!("alloc_count={n} free_count={n}")),
+            "{disable}: {counts}"
+        );
+    }
 
     // Opt in to `simd` on both JIT and AOT Object: output and counts match default.
     success(

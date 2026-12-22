@@ -611,6 +611,16 @@ fn native_kernels_read_owned_input_windows() {
         .and_then(|line| line.split_once(" free_count="))
         .unwrap_or_else(|| panic!("{error}"));
     assert_eq!(alloc, free, "{error}");
+    let (retain, release) = error
+        .lines()
+        .find_map(|line| line.strip_prefix("retain_count="))
+        .and_then(|line| line.split_once(" release_count="))
+        .unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(
+        alloc.parse::<usize>().unwrap() + retain.parse::<usize>().unwrap(),
+        release.parse::<usize>().unwrap(),
+        "{error}"
+    );
     if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
         // 511 elements stay serial. The other eleven calls split the input.
         let inputs: Vec<_> = error

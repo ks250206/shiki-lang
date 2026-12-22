@@ -11,6 +11,7 @@ use abi::Action;
 use cranelift_module::FuncOrDataId;
 
 mod scalar;
+mod version;
 pub(in crate::native_codegen) use scalar::scalar_calls;
 
 pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Error> {
@@ -51,6 +52,7 @@ struct Slots<'a, 'b, M> {
     synced: BTreeSet<ValueId>,
     complex: BTreeSet<ValueId>,
     proofs: Proofs,
+    lane: Option<(version::Lane, Value)>,
     /// Emitted (bounds, overflow) checks actually omitted.
     elided: (usize, usize),
 }
@@ -1043,7 +1045,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     // when the call site also passes that argument as a caller-pinned Borrow.
     let borrows: Vec<_> = params
         .iter()
-        .map(|v| u8::from(plan.entry_borrows.contains(v)))
+        .map(|v| u8::from(plan.accepts_pin(*v)))
         .collect();
     // The trusted prelude implements sorted maps and sets by inserting into
     // immutable arrays. Fuse the two range copies and concatenation only in
@@ -1161,6 +1163,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         rc: plan.rc_elision,
         option_repr,
         proofs,
+        lane: None,
         elided: (0, 0),
     };
     s.body.b.switch_to_block(ready);
@@ -1175,9 +1178,33 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
     }
     s.body.b.ins().jump(blocks[0], &[]);
-    for (bi, block) in f.blocks.iter().enumerate() {
+    // The Stage 2 user bridge enables dot products. Reserve those headers
+    // before selecting scalar array loops in the same function.
+    let mut dots = BTreeMap::new();
+    if !tracking && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2) {
+        for bi in 0..f.blocks.len() {
+            if let Some(dot) = simd::dot(f, bi) {
+                dots.insert(bi, dot);
+            }
+        }
+    }
+    let loops = if !tracking && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2) {
+        version::analyze(f, &mut s.body.b, &s.regs, &dots)
+    } else {
+        BTreeMap::new()
+    };
+    // The original header is the non-empty entry guard. Backedges go
+    // directly to a per-version header, including the generic fallback.
+    let mut clones = Vec::new();
+    let mut originals = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, &block)| (i, block, None));
+    while let Some((bi, emitted, version)) = originals.next().or_else(|| clones.pop()) {
+        let block = &f.blocks[bi];
         s.synced.clear();
-        s.body.b.switch_to_block(blocks[bi]);
+        s.body.b.switch_to_block(emitted);
+        s.lane = version.map(|(v, ptr): (&version::Loop, Value)| (v.lane, ptr));
         if insert {
             let code = s
                 .body
@@ -1220,10 +1247,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.body.b.switch_to_block(next);
             s.check(status, failure);
         }
-        if !tracking
-            && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2)
-            && let Some(dot) = simd::dot(f, bi)
-        {
+        if let Some(dot) = dots.remove(&bi) {
             s.dot(dot, failure)?;
             out.simd_loops += 1;
         }
@@ -1665,7 +1689,23 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             for (id, value) in copies {
                 s.define(id, value);
             }
-            s.body.b.ins().jump(blocks[e.target.0], &[]);
+            let target = e.target.0;
+            let dest = if let Some((v, _)) = version {
+                v.blocks.get(&target).copied().unwrap_or(blocks[target])
+            } else if let Some(l) = loops.get(&target).filter(|l| l.latch == bi) {
+                l.generic
+            } else {
+                if let Some(l) = loops
+                    .get(&bi)
+                    .filter(|l| emitted == blocks[bi] && target == l.first)
+                {
+                    let ptr = s.dispatch(l);
+                    clones.push((bi, l.generic, None));
+                    clones.extend(l.blocks.iter().map(|(&i, &dest)| (i, dest, Some((l, ptr)))));
+                }
+                blocks[target]
+            };
+            s.body.b.ins().jump(dest, &[]);
         }
         s.body.b.switch_to_block(failure);
         let unwind_handler = block.unwind.or_else(|| {

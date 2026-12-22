@@ -354,6 +354,20 @@ impl<M: Module> Slots<'_, '_, M> {
         })
     }
 
+    // Called only on the first taken edge, after the original guard and
+    // edge transfers. The same view pointer dominates every specialized load.
+    pub(super) fn dispatch(&mut self, l: &version::Loop) -> Value {
+        let data = self.load(l.source, PTR, I64);
+        let owner = self.load(l.source, OWNER, I64);
+        let b = &mut self.body.b;
+        let width = b.ins().load(I64, MemFlagsData::new(), owner, LANE_WIDTH);
+        let hit = b.ins().icmp_imm_s(IntCC::Equal, width, l.lane.width());
+        let fallback = b.create_block();
+        b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
+        b.switch_to_block(fallback);
+        data
+    }
+
     fn indexed(
         &mut self,
         i: &Instruction,
@@ -393,6 +407,16 @@ impl<M: Module> Slots<'_, '_, M> {
             self.body.b.switch_to_block(ok);
         }
 
+        if let Some((lane, data)) = self.lane {
+            let b = &mut self.body.b;
+            let flags = MemFlagsData::new();
+            let off = b.ins().imul_imm_s(at, lane.width());
+            let elem = b.ins().iadd(data, off);
+            return Ok(match lane {
+                version::Lane::Int => b.ins().load(I64, flags, elem, 0),
+                version::Lane::Bool => b.ins().uload8(I64, flags, elem, 0),
+            });
+        }
         // A slice points into the array. Never use owner->fields as its base.
         let data = self.load(source, PTR, I64);
         if bytes {

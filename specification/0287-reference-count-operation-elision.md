@@ -13,7 +13,7 @@ Run `rc-elision` in the shared native JIT and development AOT ownership pipeline
 1. Lower explicit edge and return copies as retains with source cleanup. Dominating owners already threaded through unchanged slots need no physical copy. Run `verify_plan`, cancel each eligible retain and matching release on the same exit, then run `verify_plan` again before CLIF generation. A borrowed source lacks a matching release. Repeated sources and protected block inputs stay conservative. Each alternative exit accounts for its own remaining owners, including values used only on a different arm.
 2. Poll before taking a back edge. Stage all incoming values in scratch space, retaining projected payloads and copies. Clear moved sources, drop dead slots and old destinations, then install the staged values. This also handles swaps and self-edges. The verifier rejects a repeated source with a move because the emitter maps moves by source ID. Return moves clear the source before frame teardown.
 3. Existing step moves can also cancel a physical copy immediately followed by source cleanup. Aggregate construction takes the final occurrence in physical field order after all depth and allocation checks. The slot helper encodes a move mask with bit 7 of the operation code and pads the mask to preserve descriptor alignment. In-place writes transfer the buffer reference directly. On failure before installation, no such move has committed. The internal finish helper receives a move flag. Regenerate objects and the matching runtime together.
-4. Reads borrow. Scalar comparisons have no heap operands. Heap projections and views still acquire a reference. `Frame::entry_borrows` lists the parameters that run on the caller's pin without a reference of their own. Each is a `Borrow` parameter, confined to the entry block (a borrow needed as an input to another block is materialized) and `Borrow` on every indirect boundary in `Frame::boundaries`: the trait declaration's modes for a `MakeDyn` slot, the environment pin then Own for an `Op::Closure` target. `verify_plan` checks all three; the entry block also treats each as a borrowed slot, so it is never moved. At runtime each call site passes a per-argument transfer byte (0 retain, 1 move, 2 caller-pinned Borrow). `shiki_rt_frame` aliases without a retain only when the caller passed 2 and the callee lists the parameter. Any other combination retains or takes a reference that the frame releases at exit, so an implementation may mark a parameter `local` that its trait does not. The callee/receiver pin survives even when an Own sibling uses the same slot. The ABI test models `c(c)` with erased operands because Core lacks recursive function types.
+4. Reads borrow. Scalar comparisons have no heap operands. Heap projections and views still acquire a reference. `Frame::entry_borrows` lists the parameters that run on the caller's pin without a reference of their own. Each is a `Borrow` parameter, confined to the entry block (a borrow needed as an input to another block is materialized) and `Borrow` on every indirect boundary in `Frame::boundaries`: the trait declaration's modes for a `MakeDyn` slot, the environment pin then Own for an `Op::Closure` target. `verify_plan` checks all three; the entry block also treats each as a borrowed slot, so it is never moved. At runtime each call site passes a per-argument transfer byte (0 retain, 1 move, 2 caller-pinned Borrow). `shiki_rt_frame` aliases without a retain only when the caller passed 2 and the callee lists the parameter. Any other combination retains or takes a reference that the frame releases at exit, so an implementation may mark a parameter `local` that its trait does not. This entry-only rule covers declared `Borrow` parameters. The separate `Frame::read_only` contract (#616, below) covers `Own` parameters that verified Core only reads. Such a slot may stay pinned across blocks and unwind edges, but only for a call that passes a pin. Any other call still transfers ownership. The callee/receiver pin survives even when an Own sibling uses the same slot. The ABI test models `c(c)` with erased operands because Core lacks recursive function types.
 5. Unwind liveness propagates through the CFG. Only the inputs of the block's unwind handler stay protected throughout the block. `verify_plan` requires them to remain owned or borrowed at block exit, and a back-edge poll runs before the transfer. Any other input may move at its last use, so copy-on-write reuse continues inside `defer` and `errdefer` scopes. For calls, the callee consumes transferred arguments once its frame exists. Earlier failures leave them in the caller. Failure cleanup scans remaining slots, so an already cleared slot costs no decrement. Handler transfers preserve live inputs and drop other locals. The verifier checks normal and failure obligations by block induction. Bounded replay injects failures on a finite diamond with cleanup. Runtime tests cover loops, cancellation, traps and recursion separately.
 6. Calls and masked aggregate constructions (array, record, variant, environment, closure, dyn) clear every moved slot themselves, so no post-step drop helper is emitted for them. Push and update keep it, because their copy fallback leaves a shared consumed source in place.
 7. The private slot convention (transfer bytes, entry-borrow flags, move masks, `shiki_rt_finish` arity) is versioned by `native_codegen::SLOT_VERSION`, currently 3 (including the array header stride used by CLIF). The AOT frame table stores it after the ABI version and the C runtime rejects a mismatch with the ABI error.
@@ -100,3 +100,75 @@ for src in crates/shiki-interpreter/tests/{rc/*,native_cases/{swaps,list,dyn,rec
   done
 done
 ```
+
+## Phase 14.3b — Direct scalar reads (#616)
+
+A direct call can borrow an ordinary Own parameter for one invocation.
+`Frame::read_only` records a contract over the final verified Core. A primitive
+array or slice, String or StrView must be used, and every use must be a
+length, byte length or scalar index read. The original ID may dominate
+multiple blocks. Passing it as an explicit edge argument or returning it
+disqualifies the parameter. The same applies to taking a view, projecting a
+heap value, storing, capturing, updating or forwarding the parameter.
+The analysis excludes effects, lifted and indirect entries, tail-loop
+callees and parallel kernels. It never infers a contract from the more
+general ABI category `Kind::Read`, which also covers provider operations.
+
+`Step::call_reasons` follows heap argument order. A `PinnedRead` replaces a
+single-source Retain, with the caller's slot still live or itself borrowed.
+`UnwindPinnedRead` records a pin needed by the handler, even if that is the
+only later use. The caller still owns its original cleanup on success and
+failure. `DeclaredBorrow` uses the existing local contract. `LastUse` keeps
+the move, `Duplicate` preserves the original transfers for every occurrence,
+and `RequiresOwner` keeps the copy. Two windows of the same buffer have
+different IDs and each retains its backing owner. The runtime still tests
+uniqueness before writing. Neither a last use nor an ID comparison proves it.
+
+The existing Slot v3 transfer byte 2 and parameter flag select the borrow
+together. Byte 1 still transfers ownership to the same callee at a different
+call. A conditional slot's cleanup clears it and decrements only if owned.
+A logical Move in the unchanged live-in suffix carries the slot's state
+through a branch or loop without touching scratch. The verifier checks this
+suffix separately from projected and explicit destinations, reconstructs
+later uses including unwind inputs, and checks the action and reason against
+the callee contract. Bounded replay tracks the selected state across blocks
+and injected failures. See [ADR 0348](0348-liveness-and-ownership.md).
+
+We rejected earlier drops and moving a final duplicate into a borrowed
+sibling. They can change CoW, invalidate diagnostic reads or alter the last
+release of a reader nested in an aggregate. The pass never shortens the
+caller lifetime, changes host cleanup or substitutes a borrow for the
+worker's owned window and closure. Runtime ABI 3, Slot 3, Provider 1 and
+Host Provider 2 need no changes.
+
+### Linux x86-64 measurements
+
+Compared `2d852f229815` to #616 with Rust 1.97.0, debug CLI, default
+optimizations and native Core AOT. Each pair alternated order. Build time
+is the median of five warm application builds with the C runtime cached.
+Wall time includes startup and `SHIKI_NATIVE_COUNTS=full` over 31 runs after
+warmup. Both used nice 19, idle I/O, CPUs 0–3, four Cargo jobs and two
+Rayon and Shiki data threads. A scientific workload was running. Small
+timing differences are inconclusive.
+
+| Program | Revision | Retain | Release | Alloc = free | Copy bytes | CoW count | Wall ms | Build ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 100,000 reads | 2d852f2 | 100,000 | 100,001 | 1 | 0 | 0 | 5.825 | 56.94 |
+| 100,000 reads | #616 | 0 | 1 | 1 | 0 | 0 | 5.085 | 54.10 |
+| Two workers | 2d852f2 | 520 | 528 | 8 | 24,576 | 0 | 0.457 | 71.47 |
+| Two workers | #616 | 520 | 528 | 8 | 24,576 | 0 | 0.452 | 70.18 |
+
+The [read loop](../crates/shiki-interpreter/tests/rc/pinned.shiki) still
+enters 100,001 frames. For the worker control, push 0 through 511 into an
+empty Array[Int], compute `ys = xs.par_map(fn(x) { x * 2 })`, then print
+`ys[511] + xs[511]` (1533). Both builds reported two workers with no input
+allocation or input copy. In [shared_pin](../crates/shiki-interpreter/tests/rc/shared_pin.shiki)
+the two slices keep their original elements and the update still makes
+one 24-byte copy. In [unwind_pin](../crates/shiki-interpreter/tests/rc/unwind_pin.shiki)
+the handler prints the original array after the bounds failure.
+
+Clang 21 ASan and UBSan instrumented the AOT C runtime for both pass
+settings on all RC fixtures and the worker control, plus the standalone
+counts, parallel and host reader C harnesses. The checks include leak
+detection and the reader file descriptor before and after final release.
+Generated machine code itself is outside the C instrumentation.

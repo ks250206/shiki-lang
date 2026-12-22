@@ -1,0 +1,12 @@
+struct Header { tag: Int, len: Int, flags: Int }
+struct Packet { first: Int, last: Int }
+fn decode(n: Int) -> Int {
+  let h = Header { flags: n % 4, len: n % 256, tag: n / 256 }
+  let p = Packet { first: h.tag + h.flags, last: h.len + h.tag }
+  p.last - p.first
+}
+fn main() effects { Console } {
+  let mut s = 0
+  for i in 0..<200000 { s = s + decode(i) }
+  println(s)
+}

@@ -6,6 +6,8 @@ use shiki_interpreter::{ir, native_abi, native_codegen};
 mod assertions;
 #[path = "selfhost/math_bits.rs"]
 mod math_bits;
+#[path = "selfhost/sroa.rs"]
+mod sroa;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
@@ -243,6 +245,7 @@ fn bootstrap() {
     stage1::build(&stage);
     numeric_builtins(dir, &stage);
     assertions::compare(dir, &stage, false);
+    sroa::compare(dir, &stage);
     persistent_trees(dir, &stage);
     let fails = |args: &[&str], expected: &str| {
         let output = Command::new(&stage)
