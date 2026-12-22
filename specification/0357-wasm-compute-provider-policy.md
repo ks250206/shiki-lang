@@ -38,15 +38,15 @@ The current inventory is:
 
 | Domain (provider export) | Standard modules / entry points | Operations in the reactor | Current WASI status |
 | --- | --- | --- | --- |
-| `crypto` (`shiki_provider_v1_crypto`, plus `shiki-jose`) | `std.crypto`, `std.jwt`, `std.hash` (SHA-256/512), `std.ident`/`std.uuid` (derived hashes) | `sha256`, `sha384`, `sha512`, `hmac_sha256`, `hmac_sha256_verify`, `hmac_sha512`, `hmac_sha512_verify`, `hkdf_sha256`, `pbkdf2_sha256`, `aes256gcm_seal`, `aes256gcm_open`, `ed25519_keypair`, `ed25519_public`, `ed25519_sign`, `ed25519_verify`, `rs256_sign`, `rs256_verify`, `es256_sign`, `es256_verify` | Embedded reactor. `providers/crypto.shiki` covers HMAC/HKDF/AES/Ed25519/RS256/ES256. `providers/hash.shiki` covers only SHA-256/512 and CRC-32. `password_hash`/`password_verify` are missing from the facade (the archive has `pbkdf2_sha256`). `sha384` and `ed25519_keypair` are archive-only operations. |
+| `crypto` (`shiki_provider_v1_crypto`, plus `shiki-jose`) | `std.crypto`, `std.jwt`, `std.session`, `std.hash` (SHA-256/512; used by `std.otp` and `std.cache`) | `sha256`, `sha384`, `sha512`, `hmac_sha256`, `hmac_sha256_verify`, `hmac_sha512`, `hmac_sha512_verify`, `hkdf_sha256`, `pbkdf2_sha256`, `aes256gcm_seal`, `aes256gcm_open`, `ed25519_keypair`, `ed25519_public`, `ed25519_sign`, `ed25519_verify`, `rs256_sign`, `rs256_verify`, `es256_sign`, `es256_verify` | Embedded reactor. `providers/crypto.shiki` covers HMAC/HKDF/AES/Ed25519/RS256/ES256. `providers/hash.shiki` covers only SHA-256/512 and CRC-32. `password_hash`/`password_verify` are missing from the facade (the archive has `pbkdf2_sha256`). `sha384` and `ed25519_keypair` are archive-only operations. |
 | `pattern` (`shiki_provider_v1_pattern`) | `std.regex`, `std.schema` | `escape`, `compile`, `capture_names`, `capture`, `captures`, `captures_all`, `segments`, `replace`, `replace_all`, `replace_expand`, `replace_all_expand`, `is_match`, `find`, `find_all`, `split`, `error` | Embedded reactor, full facade. Facade uses packed JSON byte ranges and encodes/decodes UTF-8 across the boundary; `error` returns interpreter-style messages. |
 | `calendar` (`shiki_provider_v1_calendar`) | `std.time` | `parse`, `format`, `zone`, `to_timestamp`, `resolve`, `strftime`, `strptime`, `to_civil`, `offset`, `next_transition`, `previous_transition` | Embedded reactor. `providers/time.shiki` uses `parse`, `format`, `strftime` and pure helpers; the full `std.time` API is not yet exposed by that facade (missing `date`, `date_parts`, `format_millis`, `parse_with`, `resolve`, `to_date`, `at_midnight`, date arithmetic, duration helpers, etc.). |
-| `compress` (`shiki_provider_v1_compress`) | `std.compress` | `gzip_compress`, `gzip_decompress`, `zlib_compress`, `zlib_decompress`, `deflate_compress`, `deflate_decompress`, `zstd_compress`, `zstd_decompress` | Embedded reactor, full archive. `providers/compress.shiki` omits the pure wrappers `gzip_text`/`gunzip_text`; it uses both `provider.call` and `dense.exchange` (`*_bytes` operations). Limits: output 64 MiB, decompression limit 1..=64 MiB. |
+| `compress` (`shiki_provider_v1_compress`) | `std.compress`, `std.archive`, `std.zarr` | `gzip_compress`, `gzip_decompress`, `zlib_compress`, `zlib_decompress`, `deflate_compress`, `deflate_decompress`, `zstd_compress`, `zstd_decompress` | Embedded reactor, full archive. `providers/compress.shiki` omits the pure wrappers `gzip_text`/`gunzip_text`; it uses both `provider.call` and `dense.exchange` (`*_bytes` operations). Current provider limits are 64 MiB output and 1..=64 MiB decompression, while the interpreter/native compression contract and portable `javascript/compress.mjs:3` enforce 16 MiB (host `BYTE_LIMIT`); this provider divergence must be reconciled in #643. |
 | `raster` (`shiki_provider_v1_raster`) | `std.image` | `dimensions`, `decode`, `png`, `jpeg` | Embedded reactor for the four codec operations (PNG/JPEG <= 16,384 per side, <= 16,777,216 pixels, <= 64 MiB allocation). Pixel operations (`crop`, `resize`, `gray`, `convolve`, `flip_*`, `rotate90`, `gray1`, `nhwc`/`nchw`) currently use the interpreter/native `Raster.*` runtime operations and are absent from the provider facade. |
 | `binary` (`shiki_provider_v1_binary`) | `std.bytes`, `std.ui`, std modules using `Bytes.*` | `decode`/`encode` labels `latin1-strict`, `base64`, `base64url`, `f32be`, `f32le`, `f64be`, `f64le`, `utf-8`, `shift_jis`, `windows-1252`, UTF-16LE/BE, and other `encoding_rs` labels | Embedded reactor. `providers/bytes.shiki` keeps pure `hex`/`from_hex`, byte-array operations and endian helpers; uses the reactor for character-set/base64/float labels. Pure `std.octets.Bytes`/`ByteBuf` prelude supplies the methods; no separate provider entry for pure byte operations. |
 | `exact` (`shiki_provider_v1_exact`) | `std.exact` | BigInt: `parse`, `format`, `neg`, `abs`, `add`, `sub`, `mul`, `div`, `rem`, `cmp`/`compare`, `gcd`, `pow`, `isqrt`; Rational: `parse`, `format`, `neg`, `abs`, `add`, `sub`, `mul`, `div`, `cmp`, `numer`, `denom`, `to_decimal`, `to_bigfloat`; Decimal: `parse`, `format`, `neg`, `abs`, `add`, `sub`, `mul`, `div`, `round`, `cmp`; BigFloat: `parse`, `format`, `add`, `sub`, `mul`, `div`, `cmp`, `to_decimal`; Interval: `new`, `add`, `sub`, `mul`, `div` | Embedded reactor, full facade. Limits: 1 MiB text, 3,483,295 bits, scale 0..=1024, BigFloat 2..=4096 bits. |
 | `formats` (`shiki_provider_v1_formats`) | `std.serde`, `std.schema`, `std.data`, `std.hdf5`, `std.csv` (typed codecs), `std.netcdf`/`parquet`/`tiff`/`zarr` (through serde/build) | Generic `parse`/`serialize` for `json`, `toml`, `yaml`; typed packets `decode_toml`, `encode_toml`, `decode_yaml` (optional schema hint), `encode_yaml` | Embedded reactor. `providers/serde.shiki` patches `Json.parse_value`/`Json.encode(String)` to pure Shiki cursor/quote code and routes typed TOML/YAML to `dense.exchange`. JSON/TOML/YAML limits are 4 MiB (generic/typed output) and 16 MiB for the wire packet. |
-| `science` (`shiki_provider_v1_science`) | `std.science`, `std.netcdf`, `std.parquet`, `std.tiff`, `std.zarr`, `std.random`, `std.ident`, `std.uuid`, `std.nanoid`, `std.ulid` | `SciFormat`: `tiff_decode`, `tiff_decode_raw`, `tiff_encode_strips`, `tiff_encode_raw`, `pack`, `unpack`, `netcdf_decode`, `netcdf_encode`, `parquet_decode`, `parquet_encode`; `Digest`: `init`, `update`, `finish`; `Random`: `next_u64`, `next_f64`, `next_int`, `next_range`, `next_normal`, `next_exponential`, `next_poisson`, `next_weighted`, `next_bernoulli`, `fill_uniform`, `fill_integers`, `fill_normal`, `fill_bernoulli`, `fill_exponential`, `fill_poisson`, `fill_weighted`, `fill_sample_indices`, plus facade aliases `uniform`, `integers`, `normal`, `bernoulli`, `sample_indices` | Embedded reactor through `providers/science.shiki`. Provider-limited operations only: `Digest.hash`/`hmac`/`blake3*`/`siphash24`/algorithm/length are absent from this domain; `std.hash`'s provider facade currently omits those functions. `Random.bytes` is an OS/host operation, not a compute provider operation. |
+| `science` (`shiki_provider_v1_science`) | `std.science`, `std.netcdf`, `std.parquet`, `std.tiff`, `std.zarr`, `std.random`, `std.ident`, `std.uuid` (MD5/SHA-1 via digest hooks), `std.nanoid`, `std.ulid` | `SciFormat`: `tiff_decode`, `tiff_decode_raw`, `tiff_encode_strips`, `tiff_encode_raw`, `pack`, `unpack`, `netcdf_decode`, `netcdf_encode`, `parquet_decode`, `parquet_encode`; `Digest`: `init`, `update`, `finish`; `Random`: `next_u64`, `next_f64`, `next_int`, `next_range`, `next_normal`, `next_exponential`, `next_poisson`, `next_weighted`, `next_bernoulli`, `fill_uniform`, `fill_integers`, `fill_normal`, `fill_bernoulli`, `fill_exponential`, `fill_poisson`, `fill_weighted`, `fill_sample_indices`, plus facade aliases `uniform`, `integers`, `normal`, `bernoulli`, `sample_indices` | Embedded reactor through `providers/science.shiki`. Provider-limited operations only: `Digest.hash`/`hmac`/`blake3*`/`siphash24`/algorithm/length are absent from this domain; `std.hash`'s provider facade currently omits those functions. `Random.bytes` is an OS/host operation, not a compute provider operation. |
 
 Standard modules that do not use the provider archive but call interpreter
 runtime compute domains remain outside this provider inventory:
@@ -101,10 +101,10 @@ The decision per domain/function family is:
 | Non-UTF-8 legacy encodings (`shift_jis`, `windows-1252`, UTF-16LE/BE, other `encoding_rs` labels) | **JS host import** `shiki:encoding` (new) | Encoding tables/codec logic are large; browsers, Workers, Deno, Bun, and Node provide WHATWG `TextDecoder`/`TextEncoder` with fatal checks, and a small bundled ES2020 table covers deterministic encoders not in the Web API. Never ship the tables inside every Wasm. #643. |
 | `std.exact` (`BigInt`, `Rational`, `Decimal`, `BigFloat`, `Interval`: parse/format/arithmetic/rounding/compare/conversions) | **JS host import** `shiki:exact` (new) | Arbitrary-precision arithmetic cannot fit in WasmGC `i64`; JS `BigInt` in portable `javascript/exact.mjs` already matches interpreter rounding/limits. Embedded Rust bigint would add megabytes and a linear-memory bridge; pure Shiki would be slow/large. #643 wires the `std.exact` static builtins through prelude wrappers to the host protocol. |
 | `std.time` timezone/parse/format (`Calendar.*`: parse, format, zone, to_timestamp, resolve, strftime, strptime, to_civil, offset, next/previous_transition) | **JS host import** `shiki:calendar` (new) | Reuse portable `javascript/calendar.mjs` with bundled IANA data for deterministic results across engines; do not use host `Intl` (version-dependent) or embed a multi-megabyte Rust tzdb reactor. Pure date arithmetic stays pure Shiki. #643. |
-| `std.compress` gzip/zlib/deflate/zstd compress/decompress with limits | **JS host import** `shiki:compress` (new) | Portable `javascript/compress.mjs` already implements RFC 1950/1951/1952 deflate/gzip/zlib; zstd is added as a portable ES2020 module. Synchronous Web `CompressionStream` is async and lacks zstd; an embedded provider is too large. Limits (64 MiB) are enforced in the host before allocating output. #643. |
+| `std.compress` gzip/zlib/deflate/zstd compress/decompress with limits | **JS host import** `shiki:compress` (new) | Portable `javascript/compress.mjs` already implements RFC 1950/1951/1952 deflate/gzip/zlib; zstd is added as a portable ES2020 module. Synchronous Web `CompressionStream` is async and lacks zstd; an embedded provider is too large. The host must enforce the interpreter/native contract of 16 MiB (`javascript/compress.mjs:3`), not the provider's current 64 MiB divergence (which #643 must reconcile in the provider archive as well). #643. |
 | `std.image` PNG/JPEG `dimensions`, `decode`, `png`, `jpeg` | **JS host import** `shiki:raster` (new) | Codec algorithms are large and security-sensitive; run synchronous pure ES2020 codecs in the host with explicit bounds (side <= 16,384, pixels <= 16,777,216, allocation <= 64 MiB) and copy only bounded GC arrays/strings back. #643. |
 | `std.image` pixel operations (`crop`, `resize`, `gray`, `gray1`, `convolve`, `flip_*`, `rotate90`, `normalized`, `nhwc`/`nchw`, `to_nhwc`) | **Pure Shiki** | Deterministic array loops over caller-owned pixel arrays; no codec dependency or unbounded resource. Keep them in the standard module/prelude (not provider ops). #643. |
-| `std.serde`/formats TOML/YAML generic and typed packets (`decode_toml`, `encode_toml`, `decode_yaml`, `encode_yaml`, `parse`/`serialize` for `toml`/`yaml`) | **JS host import** `shiki:formats` (new); JSON stays `shiki:json` | Reuse portable ES2020 `javascript/formats.mjs` + `yamlread.mjs` (4 MiB limits, schema hints, exact diagnostics). Keeps TOML/YAML parsers out of WasmGC and separate from JSON capability. #644. |
+| `std.serde`/formats TOML/YAML generic and typed packets (`decode_toml`, `encode_toml`, `decode_yaml`, `encode_yaml`, `parse`/`serialize` for `toml`/`yaml`) | **JS host import** `shiki:formats` (new); JSON stays `shiki:json` | Reuse ES2020 `javascript/formats.mjs` + `yamlread.mjs` (4 MiB limits, schema hints, exact diagnostics). `yamlread.mjs` currently calls Node `Buffer` at lines 344, 386, 393, and 1589, so #644 must replace those with `Uint8Array`/`TextEncoder`/`TextDecoder` and pin the bundle with a zero-Node-API test before it is treated as browser-portable. Keeps TOML/YAML parsers out of WasmGC and separate from JSON capability. #644. |
 | Static typed codecs for `Json`/`Toml`/`Yaml`/`Csv` (#584) | **Pure Shiki generated code** shared with Native; host only for untyped parse/quote and TOML/YAML packet fallback | Generated per-type readers/writers are deterministic, bounded, and can be tree-shaken per program; do not introduce per-field JS calls. CSV parser/encoder stays pure Shiki. #644 defines the cross-target emission and diagnostics. |
 | `std.science` `SciFormat.*` (TIFF/Parquet/NetCDF/Zarr pack/unpack) | **JS host import** `shiki:science` (new) | Container formats are large/complex; a synchronous portable ES2020 codec module can match interpreter limits/errors and keep WasmGC artifacts small. Embedded Rust archive rejected for size and memory-boundary reasons. #643. |
 | `std.random` `Random.*` / `Random.fill_*` / `Random.next_*` (seeded SplitMix64 and distributions) | **JS host import** `shiki:random` (new) | Reuse portable `javascript/random.mjs` for bit-for-bit SplitMix64/distribution parity with interpreter and bounded count limits; avoids duplicating tricky rejection sampling in Shiki. `Random.bytes` remains an OS/host capability outside this compute boundary. #643. |
@@ -136,9 +136,14 @@ These rules are enforced by `crates/shiki-providers/tests/provider_contract.rs`,
 2. **Provider envelopes.** Packed provider calls and `dense.exchange` use
    length-prefixed fields (little-endian `u32`) with at most 9 fields
    (`domain` plus at most 8 provider inputs). Truncated, empty, oversized, or
-   unknown-domain envelopes return status 1 and never trap. `formats` typed
-   codecs return status 0 with a packet whose first byte is `0` (UTF-8
-   payload) or `1` (diagnostic); the facade maps the latter to `Err`.
+   unknown-domain envelopes return status 1 and never trap. Both `formats`
+   typed codecs and `science` (`crates/shiki-providers/src/science/mod.rs:44-62`,
+   `SciFormat.*`, `Digest.*`, `Random.*`) return status 0 with a packet whose
+   first byte is `0` (Ok payload) or `1` (diagnostic/payload error); the
+   facade maps `1` to `Err`. OOM is a documented trap carve-out: when
+   `shiki_provider_v1_alloc` returns null, the guest helper in
+   `compiler/wasmgc.shiki:3728` executes `unreachable`; that infrastructure
+   trap is allowed, while malformed/invalid input must return an error.
 3. **Results are copied and owned.** On success with a nonempty result, the
    provider returns a rust-allocated `Buffer { data, len }`; the caller copies
    the bytes into the GC heap (`Array[Int]`/`Octets`) and releases the buffer
@@ -151,11 +156,15 @@ These rules are enforced by `crates/shiki-providers/tests/provider_contract.rs`,
    errors return status 1 and leave the output descriptor `(NULL, 0)`; a
    caught panic returns status 2 (where unwinding is available) and also
    leaves `(NULL, 0)`. A panic-abort build may trap only for an invariant
-   panic; normal invalid/out-of-range input must never panic or trap. Empty
-   inputs are valid fields: operations such as SHA-256, empty AES-GCM
-   plaintext, empty regex, empty gzip input, and base64 empty output succeed;
-   invalid/oversized inputs (empty HMAC key, oversized BigInt/format/regex/
-   image/compress values) return errors.
+   panic or the OOM carve-out above; normal invalid/out-of-range input must
+   never panic or trap. Empty inputs are valid fields: operations such as
+   SHA-256, empty messages with nonempty keys, empty AES-GCM plaintext, empty
+   regex, empty gzip input, and base64 empty output succeed; invalid/oversized
+   inputs (empty HMAC key, oversized BigInt/format/regex/image/compress/JOSE
+   values) return errors. Note that the generic WASI facade reports status
+   failures as `Err("<domain>.<op> failed")`; only `is_err()` matches the
+   interpreter error, not its richer message text (except `pattern`'s error
+   path and the `formats`/`science` packet diagnostics which are propagated).
 5. **Wasm/WASI memory isolation.** The guest owns memory 0 and the provider
    reactor owns memory 1. `provider_link.rs` re-encodes every provider memory
    reference (including loads/stores, memory copies, data segments, and
@@ -193,12 +202,21 @@ These rules are enforced by `crates/shiki-providers/tests/provider_contract.rs`,
   success/error calls across all domains (no leaks).
 - `crates/shiki-cli/tests/wasm_provider_contract.rs`: builds minimal programs
   for `wasm`, `wasip2`, and `wasm-gc` and parses the `.wasm` with
-  `wasmparser` to assert no provider imports/data/code bloat; exercises
-  empty/max/invalid/error round-trips on `wasm-gc` and (when the direct WASI
-  backend is available) on `wasm`/`wasip2`; verifies pure provider-facade
-  functions strip all provider imports/data; verifies `dense.exchange` and
-  `provider.call` paths and repeated calls; the direct release test asserts no
-  live allocation growth.
+  `wasmparser` (including nested component imports, memories, and data) to
+  assert no provider imports/data/memory/code bloat; exercises
+  empty/max/invalid/error round-trips on `wasm-gc` and with direct Stage 2
+  (and the `wasip2` subset under Stage 0) on `wasm`/`wasip2`; verifies pure
+  provider-facade functions stay under a real byte-size ceiling using a
+  provider-using positive control (two memories, >1 MiB data, multi-MiB
+  artifact); exercises max-size Wasm inputs (65,536-byte keys/messages,
+  65,520-byte AES plaintext, HKDF, Ed25519, ES256 and N+1 rejections) and
+  repeated `provider.call` and `dense.exchange` loops under a 32 MiB
+  `wasmtime -W max-memory-size` cap to prove `alloc`/`exchange`/`release`
+  release semantics on Wasm: 4100 8 KiB `exact` `pow` outputs (33,587,200
+  bytes) and 33 1 MiB `compress` `gunzip` outputs (34,603,008 bytes) would
+  each exceed 32 MiB if `release` were omitted. The direct release test asserts no live
+  allocation growth, and the embedded Stage 2 CI job runs this test with
+  `SHIKI_REQUIRE_WASI=1`.
 - `crates/shiki-cli/src/provider_link.rs` unit tests: linking a guest with no
   provider import returns byte-identical guest bytes without invoking the
   reactor.
@@ -206,13 +224,21 @@ These rules are enforced by `crates/shiki-providers/tests/provider_contract.rs`,
 ### Bug fixed while fixing the contract
 
 The provider `crypto` domain accepted inputs outside the standard crypto
-contract (`hmac_sha256([], [])` returned a digest, and messages larger than
-64 KiB or tags of wrong length were accepted). WASI therefore returned
-success where the interpreter and `wasm-gc` host returned
-`Err("invalid cryptographic input length")`. The provider now enforces the
-same 1..=65536 key/message limits, exact 32/64-byte tags, AES textual limits,
-and Ed25519 seed/message/signature lengths. Minimal reproducer before:
-`shiki run case.shiki --target wasm` with
-`println(crypto.hmac_sha256([], []).is_err())` printed `false`; after the fix
-it prints `true`, matching the interpreter. See
-`crates/shiki-providers/tests/provider_contract.rs` and `provider_release.rs`.
+contract (`hmac_sha256([], [])` returned a digest, messages larger than 64 KiB
+or JOSE arguments above 64 KiB were accepted, and tags of wrong length were
+accepted). WASI therefore returned success where the interpreter and
+`wasm-gc` host returned `Err("invalid cryptographic input length")`. The
+provider now enforces keys of 1..=65536 bytes, messages of 0..=65536 bytes
+(empty messages are valid), exact 32/64-byte HMAC tags, AES plaintext
+0..=65520/ciphertext 16..=65536 bytes, HKDF ikm 1..=65536 and salt/info
+0..=65536, Ed25519 seed 32/message 0..=65536/signature 64, and JOSE arguments
+0..=65536 bytes. Minimal reproducer before: `shiki run case.shiki --target
+wasm` with `println(crypto.hmac_sha256([], []).is_err())` printed `false`;
+after the fix it prints `true` (with the WASI generic error text, `is_err()`
+matches the interpreter). Native Stage 2 links the same provider archive via
+`shiki_provider_v1_packet_*`; the fix therefore also makes Native reject these
+previously accepted out-of-contract inputs while leaving valid operations,
+ABI versions, and headers unchanged. See
+`crates/shiki-providers/tests/provider_contract.rs`, `provider_release.rs`,
+`crates/shiki-providers/src/crypto.rs` unit tests, and the Wasm max-size /
+memory-release tests in `crates/shiki-cli/tests/wasm_provider_contract.rs`.

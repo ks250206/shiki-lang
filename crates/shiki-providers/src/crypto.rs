@@ -122,7 +122,15 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
             });
             Some(vec![valid as u8])
         }
-        _ => shiki_jose::run(op, args),
+        ("rs256_sign" | "rs256_verify" | "es256_sign" | "es256_verify", args) => {
+            // Match `standard/crypto.rs`'s 0..=64 KiB bound on every JOSE
+            // argument before delegating to `shiki_jose`.
+            if args.iter().any(|arg| arg.len() > INPUT_LIMIT) {
+                return None;
+            }
+            shiki_jose::run(op, args)
+        }
+        _ => None,
     }
 }
 
@@ -137,4 +145,63 @@ fn reject_noncanonical_public_key() {
         run("ed25519_verify", &[&key, b"message", &sig]),
         Some(vec![0])
     );
+}
+
+#[test]
+fn input_bounds_match_standard_crypto() {
+    let max = vec![0u8; INPUT_LIMIT];
+    let over = vec![0u8; INPUT_LIMIT + 1];
+    let max_key = vec![1u8; INPUT_LIMIT];
+
+    assert_eq!(
+        run("hmac_sha256", &[b"\x01", &max]).map(|v| v.len()),
+        Some(32)
+    );
+    assert!(run("hmac_sha256", &[b"", b""]).is_none());
+    assert_eq!(
+        run("hmac_sha256", &[&max_key, b""]).map(|v| v.len()),
+        Some(32)
+    );
+    assert!(run("hmac_sha256", &[b"\x01", &over]).is_none());
+    assert!(run("hmac_sha512", &[&max_key, &over]).is_none());
+    assert!(run("hmac_sha256_verify", &[b"\x01", b"", &max]).is_none());
+
+    assert_eq!(
+        run("hkdf_sha256", &[&max, b"", b"", b"8160"]).map(|v| v.len()),
+        Some(8160)
+    );
+    assert!(run("hkdf_sha256", &[&over, b"", b"", b"8160"]).is_none());
+    assert!(run("hkdf_sha256", &[b"\x01", &over, b"", b"1"]).is_none());
+    assert!(run("hkdf_sha256", &[b"\x01", b"", &over, b"1"]).is_none());
+
+    let key = [0u8; 32];
+    let nonce = [0u8; 12];
+    let max_plain = vec![0u8; INPUT_LIMIT - 16];
+    let over_plain = vec![0u8; INPUT_LIMIT - 15];
+    let sealed = run("aes256gcm_seal", &[&key, &nonce, b"", &max_plain]).unwrap();
+    assert_eq!(sealed.len(), INPUT_LIMIT);
+    assert!(run("aes256gcm_seal", &[&key, &nonce, b"", &over_plain]).is_none());
+    assert_eq!(
+        run("aes256gcm_open", &[&key, &nonce, b"", &sealed]).map(|v| v.len()),
+        Some(INPUT_LIMIT - 16)
+    );
+    let over_cipher = vec![0u8; INPUT_LIMIT + 1];
+    assert!(run("aes256gcm_open", &[&key, &nonce, b"", &over_cipher]).is_none());
+
+    let seed = [7u8; 32];
+    let pk = run("ed25519_public", &[&seed]).unwrap();
+    let sig = run("ed25519_sign", &[&seed, &max]).unwrap();
+    assert_eq!(sig.len(), 64);
+    assert_eq!(run("ed25519_verify", &[&pk, &max, &sig]), Some(vec![1]));
+    assert!(run("ed25519_sign", &[&seed, &over]).is_none());
+    assert!(run("ed25519_verify", &[&pk, &over, &sig]).is_none());
+
+    let mut scalar = vec![0u8; 32];
+    scalar[31] = 1;
+    assert_eq!(
+        run("es256_sign", &[&scalar, &max]).map(|v| v.len()),
+        Some(64)
+    );
+    assert!(run("es256_sign", &[&scalar, &over]).is_none());
+    assert!(run("es256_sign", &[&[0u8; 31], &max]).is_none());
 }

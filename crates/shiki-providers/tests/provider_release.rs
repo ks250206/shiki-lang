@@ -42,7 +42,7 @@ static ALLOC: Tracking = Tracking;
 
 type Provider = unsafe extern "C" fn(*const Input, usize, *mut Buffer) -> u32;
 
-fn invoke(provider: Provider, args: &[&[u8]]) -> u32 {
+fn invoke_bytes(provider: Provider, args: &[&[u8]]) -> (u32, Vec<u8>) {
     let inputs: Vec<Input> = args
         .iter()
         .map(|arg| Input {
@@ -59,16 +59,40 @@ fn invoke(provider: Provider, args: &[&[u8]]) -> u32 {
         len: 0,
     };
     let status = unsafe { provider(inputs.as_ptr(), inputs.len(), &mut out) };
-    if status == 0 && out.len != 0 {
+    let reply = if status == 0 && out.len != 0 {
         assert!(!out.data.is_null());
         let copy = unsafe { slice::from_raw_parts(out.data, out.len) }.to_vec();
         assert_eq!(copy.len(), out.len);
+        copy
     } else {
         assert!(out.data.is_null() && out.len == 0);
-    }
+        Vec::new()
+    };
     unsafe { shiki_provider_v1_free(&mut out) };
     assert!(out.data.is_null() && out.len == 0);
-    status
+    (status, reply)
+}
+
+fn invoke(provider: Provider, args: &[&[u8]]) -> u32 {
+    invoke_bytes(provider, args).0
+}
+
+fn ok_packet(provider: Provider, args: &[&[u8]]) -> Vec<u8> {
+    let (status, reply) = invoke_bytes(provider, args);
+    assert_eq!(status, 0);
+    assert_eq!(reply.first(), Some(&0), "expected science Ok packet");
+    reply
+}
+
+fn sci_packet(values: &[f64], dtype: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::new();
+    packet.extend((values.len() as u64).to_le_bytes());
+    for value in values {
+        packet.extend(value.to_bits().to_le_bytes());
+    }
+    packet.extend((dtype.len() as u64).to_le_bytes());
+    packet.extend(dtype);
+    packet
 }
 
 #[test]
@@ -106,7 +130,19 @@ fn repeated_calls_release_all_temporaries() {
         unsafe { shiki_provider_v1_free(&mut out) };
         bytes
     };
-    let packet = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"; // empty `[f]` list for SciFormat.pack
+    let pack_packet = sci_packet(&[1.5, -2.25], b"<f4");
+    let f32_bytes: Vec<u8> = [1.5f32, -2.25f32]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let unpack_packet = {
+        let mut packet = Vec::new();
+        packet.extend((f32_bytes.len() as u64).to_le_bytes());
+        packet.extend(&f32_bytes);
+        packet.extend((b"<f4".len() as u64).to_le_bytes());
+        packet.extend(b"<f4");
+        packet
+    };
 
     // Warm every provider and its lazy caches before taking the baseline.
     assert_eq!(invoke(shiki_provider_v1_crypto, &[b"sha256", b"x"]), 0);
@@ -148,9 +184,14 @@ fn repeated_calls_release_all_temporaries() {
         0
     );
     assert_eq!(invoke(shiki_provider_v1_raster, &[b"dimensions", &png]), 0);
-    assert_eq!(
-        invoke(shiki_provider_v1_science, &[b"SciFormat.pack", packet]),
-        0
+    let packed = ok_packet(
+        shiki_provider_v1_science,
+        &[b"SciFormat.pack", &pack_packet],
+    );
+    assert!(packed.len() > 1);
+    ok_packet(
+        shiki_provider_v1_science,
+        &[b"SciFormat.unpack", &unpack_packet],
     );
 
     let blocks = LIVE_BLOCKS.load(Ordering::Relaxed);
@@ -226,7 +267,17 @@ fn repeated_calls_release_all_temporaries() {
         );
         assert_eq!(invoke(shiki_provider_v1_raster, &[b"dimensions", &png]), 0);
         assert_eq!(
-            invoke(shiki_provider_v1_science, &[b"SciFormat.pack", packet]),
+            invoke(
+                shiki_provider_v1_science,
+                &[b"SciFormat.pack", &pack_packet]
+            ),
+            0
+        );
+        assert_eq!(
+            invoke(
+                shiki_provider_v1_science,
+                &[b"SciFormat.unpack", &unpack_packet]
+            ),
             0
         );
     }

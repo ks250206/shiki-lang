@@ -15,11 +15,11 @@ type Provider = unsafe extern "C" fn(*const Input, usize, *mut Buffer) -> u32;
 /// Call one provider with borrow arguments. Empty arguments are passed as
 /// `(NULL, 0)` to cover the documented zero-length representation. Copies and
 /// releases a successful result and verifies the release resets `out`.
-fn call_with(provider: Provider, args: &[&[u8]], null_empty: bool) -> (u32, Vec<u8>) {
+fn call(provider: Provider, args: &[&[u8]]) -> (u32, Vec<u8>) {
     let inputs: Vec<Input> = args
         .iter()
         .map(|arg| Input {
-            data: if arg.is_empty() && null_empty {
+            data: if arg.is_empty() {
                 ptr::null()
             } else {
                 arg.as_ptr()
@@ -54,10 +54,6 @@ fn call_with(provider: Provider, args: &[&[u8]], null_empty: bool) -> (u32, Vec<
     (0, bytes)
 }
 
-fn call(provider: Provider, args: &[&[u8]]) -> (u32, Vec<u8>) {
-    call_with(provider, args, true)
-}
-
 fn ok(provider: Provider, args: &[&[u8]]) -> Vec<u8> {
     let (status, bytes) = call(provider, args);
     assert_eq!(status, 0, "unexpected provider error for {args:?}");
@@ -68,6 +64,47 @@ fn err(provider: Provider, args: &[&[u8]]) {
     let (status, bytes) = call(provider, args);
     assert_eq!(status, 1, "expected provider error for {args:?}");
     assert!(bytes.is_empty());
+}
+
+fn decode_base64url(text: &str) -> Vec<u8> {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for b in text.bytes() {
+        let v = TABLE.iter().position(|&c| c == b).unwrap() as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn sci_floats_packet(values: &[f64], dtype: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::new();
+    packet.extend((values.len() as u64).to_le_bytes());
+    for value in values {
+        packet.extend(value.to_bits().to_le_bytes());
+    }
+    packet.extend((dtype.len() as u64).to_le_bytes());
+    packet.extend(dtype);
+    packet
+}
+
+fn sci_bytes_packet(data: &[u8], dtype: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::new();
+    packet.extend((data.len() as u64).to_le_bytes());
+    packet.extend(data);
+    packet.extend((dtype.len() as u64).to_le_bytes());
+    packet.extend(dtype);
+    packet
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
 #[test]
@@ -125,26 +162,40 @@ fn abi_and_empty_inputs() {
         b"1970-01-01T00:00:00Z"
     );
     assert!(!ok(shiki_provider_v1_formats, &[b"decode_yaml", b""]).is_empty());
-    assert!(
-        !ok(
-            shiki_provider_v1_science,
-            &[b"SciFormat.pack", b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"]
-        )
-        .is_empty()
+    let (status, empty_pack) = call(
+        shiki_provider_v1_science,
+        &[b"SciFormat.pack", &sci_floats_packet(&[], b"<f4")],
     );
+    assert_eq!(status, 0);
+    assert_eq!(empty_pack.len(), 9);
+    assert_eq!(empty_pack[0], 0);
+    assert_eq!(read_u64(&empty_pack, 1), 0);
+    let (status, empty_unpack) = call(
+        shiki_provider_v1_science,
+        &[b"SciFormat.unpack", &sci_bytes_packet(&[], b"<f4")],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(empty_unpack.len(), 9);
+    assert_eq!(empty_unpack[0], 0);
+    assert_eq!(read_u64(&empty_unpack, 1), 0);
 
     // A non-null dangling pointer with length zero is also a valid empty field.
-    let mut args = [Input {
-        data: [].as_ptr(),
-        len: 0,
-    }];
+    let args = [
+        Input {
+            data: b"escape".as_ptr(),
+            len: 6,
+        },
+        Input {
+            data: [].as_ptr(),
+            len: 0,
+        },
+    ];
     let mut out = Buffer {
         data: ptr::null_mut(),
         len: 0,
     };
-    let status = unsafe { shiki_provider_v1_pattern(args.as_mut_ptr(), 1, &mut out) };
-    // `escape` with zero fields is an arity error; only the descriptor form matters.
-    assert_eq!(status, 1);
+    let status = unsafe { shiki_provider_v1_pattern(args.as_ptr(), args.len(), &mut out) };
+    assert_eq!(status, 0);
     assert!(out.data.is_null() && out.len == 0);
 }
 
@@ -251,7 +302,8 @@ fn round_trips_and_boundaries() {
         32
     );
     err(shiki_provider_v1_crypto, &[b"ed25519_public", &[7u8; 31]]);
-    let mut max_message = vec![0u8; 65_536];
+    let max_message = vec![0u8; 65_536];
+    let oversized = vec![0u8; 65_537];
     assert_eq!(
         ok(
             shiki_provider_v1_crypto,
@@ -260,11 +312,140 @@ fn round_trips_and_boundaries() {
         .len(),
         32
     );
-    max_message.push(0);
     err(
         shiki_provider_v1_crypto,
-        &[b"hmac_sha256", b"\x01", &max_message],
+        &[b"hmac_sha256", b"\x01", &oversized],
     );
+    let max_key = vec![1u8; 65_536];
+    let oversized_key = vec![1u8; 65_537];
+    assert_eq!(
+        ok(shiki_provider_v1_crypto, &[b"hmac_sha256", &max_key, b""]).len(),
+        32
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hmac_sha256", &oversized_key, b""],
+    );
+
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"hkdf_sha256", &max_message, b"", b"", b"8160"]
+        )
+        .len(),
+        8160
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hkdf_sha256", &oversized, b"", b"", b"8160"],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hkdf_sha256", b"\x01", &oversized, b"", b"1"],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hkdf_sha256", b"\x01", b"", &oversized, b"1"],
+    );
+
+    let max_plain = vec![0u8; 65_520];
+    let oversized_plain = vec![0u8; 65_521];
+    let max_sealed = ok(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_seal", &key, &nonce, b"", &max_plain],
+    );
+    assert_eq!(max_sealed.len(), 65_536);
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"aes256gcm_open", &key, &nonce, b"", &max_sealed]
+        )
+        .len(),
+        65_520
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_seal", &key, &nonce, b"", &oversized_plain],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_open", &key, &nonce, b"", &oversized],
+    );
+
+    let seed = [7u8; 32];
+    let public = ok(shiki_provider_v1_crypto, &[b"ed25519_public", &seed]);
+    let max_sig = ok(
+        shiki_provider_v1_crypto,
+        &[b"ed25519_sign", &seed, &max_message],
+    );
+    assert_eq!(max_sig.len(), 64);
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"ed25519_verify", &public, &max_message, &max_sig]
+        ),
+        [1]
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"ed25519_sign", &seed, &oversized],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"ed25519_verify", &public, &oversized, &max_sig],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"ed25519_verify", &public, &max_message, &max_sig[..63]],
+    );
+
+    // JOSE (RS256/ES256) arguments share the same 0..=65536 bound.
+    let es_scalar = decode_base64url("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE");
+    let es_public = decode_base64url(
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    );
+    let rsa_n = decode_base64url(
+        "q5Ifh88aebTiFFUXazC6Rg9FgsUg0RKRq3T_NYC098a05Df1VJ-UJNOHDuPXTtEq07veYq4FcsM3W10w2wayGll_po7SfoSM-4XA7ZnEdERMqNE2xE3_MaIZUtatGMv-EXkw0u1XU_9uCeCkTz9DpXKfpC6uAnJztO3r90MReT2bTC4tvYTCdsXKaQQ8qAB_AKVAA80FPbFXIKBOtYSwisywfzqtRC8KQSzksNgoqN88YL6FANRq_2lUNc8QCesRaXYB98K9Rf9yJqiSLeBLdckXsUDL4NNGAgSF3VA2wrGIz1RPdYeh7ZtqTfo5Vx2tk65PUoQkSx_NtXSEgF-c7w",
+    );
+    let rsa_e = [1u8, 0, 1];
+    let rsa_sig = vec![0u8; rsa_n.len()];
+    assert_eq!(es_public.len(), 65);
+    assert_eq!(rsa_n.len(), 256);
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"es256_sign", &es_scalar, &max_message]
+        )
+        .len(),
+        64
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"es256_sign", &es_scalar, &oversized],
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"es256_verify", &es_public, &max_message, &[1u8; 64]]
+        ),
+        [0]
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"es256_verify", &es_public, &oversized, &[1u8; 64]],
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"rs256_verify", &rsa_n, &rsa_e, &max_message, &rsa_sig]
+        ),
+        [0]
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"rs256_verify", &rsa_n, &rsa_e, &oversized, &rsa_sig],
+    );
+    err(shiki_provider_v1_crypto, &[b"rs256_sign", &oversized, b"x"]);
 
     // exact: one-MiB argument boundary in both directions.
     let mut max = vec![b'0'; 1 << 20];
@@ -337,6 +518,32 @@ fn round_trips_and_boundaries() {
         &[b"jpeg", b"1", b"1", &[1, 2, 3], b"0"],
     );
     err(shiki_provider_v1_raster, &[b"dimensions", &[]]);
+
+    // science: valid OK packet (tag 0) and unpack round-trip; malformed input
+    // or an unknown/empty dtype is an Err packet (tag 1), not a trap.
+    let packed_reply = ok(
+        shiki_provider_v1_science,
+        &[b"SciFormat.pack", &sci_floats_packet(&[1.5, -2.25], b"<f4")],
+    );
+    assert_eq!(packed_reply[0], 0);
+    assert_eq!(read_u64(&packed_reply, 1), 8);
+    assert_eq!(packed_reply.len(), 17);
+    let packed = &packed_reply[9..17];
+    let unpacked_reply = ok(
+        shiki_provider_v1_science,
+        &[b"SciFormat.unpack", &sci_bytes_packet(packed, b"<f4")],
+    );
+    assert_eq!(unpacked_reply[0], 0);
+    assert_eq!(read_u64(&unpacked_reply, 1), 2);
+    assert_eq!(f64::from_bits(read_u64(&unpacked_reply, 9)), 1.5);
+    assert_eq!(f64::from_bits(read_u64(&unpacked_reply, 17)), -2.25);
+    let (status, error_packet) = call(
+        shiki_provider_v1_science,
+        &[b"SciFormat.pack", &sci_floats_packet(&[], b"")],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(error_packet[0], 1);
+    assert!(error_packet.len() > 1);
 
     // calendar and science malformed/rejected inputs are status errors, not traps.
     err(shiki_provider_v1_calendar, &[b"parse", b""]);
