@@ -100,3 +100,75 @@ for src in crates/shiki-interpreter/tests/{rc/*,native_cases/{swaps,list,dyn,rec
   done
 done
 ```
+
+## Phase 14.3b — Direct scalar reads (#616)
+
+A direct call can borrow an ordinary Own parameter for one invocation.
+`Frame::read_only` records a contract over the final verified Core. A primitive
+array or slice, String or StrView must be used, and every use must be a
+length, byte length or scalar index read. The original ID may dominate
+multiple blocks. Passing it as an explicit edge argument or returning it
+disqualifies the parameter. The same applies to taking a view, projecting a
+heap value, storing, capturing, updating or forwarding the parameter.
+The analysis excludes effects, lifted and indirect entries, tail-loop
+callees and parallel kernels. It never infers a contract from the more
+general ABI category `Kind::Read`, which also covers provider operations.
+
+`Step::call_reasons` follows heap argument order. A `PinnedRead` replaces a
+single-source Retain, with the caller's slot still live or itself borrowed.
+`UnwindPinnedRead` records a pin needed by the handler, even if that is the
+only later use. The caller still owns its original cleanup on success and
+failure. `DeclaredBorrow` uses the existing local contract. `LastUse` keeps
+the move, `Duplicate` preserves the original transfers for every occurrence,
+and `RequiresOwner` keeps the copy. Two windows of the same buffer have
+different IDs and each retains its backing owner. The runtime still tests
+uniqueness before writing. Neither a last use nor an ID comparison proves it.
+
+The existing Slot v3 transfer byte 2 and parameter flag select the borrow
+together. Byte 1 still transfers ownership to the same callee at a different
+call. A conditional slot's cleanup clears it and decrements only if owned.
+A logical Move in the unchanged live-in suffix carries the slot's state
+through a branch or loop without touching scratch. The verifier checks this
+suffix separately from projected and explicit destinations, reconstructs
+later uses including unwind inputs, and checks the action and reason against
+the callee contract. Bounded replay tracks the selected state across blocks
+and injected failures. See [ADR 0348](0348-liveness-and-ownership.md).
+
+We rejected earlier drops and moving a final duplicate into a borrowed
+sibling. They can change CoW, invalidate diagnostic reads or alter the last
+release of a reader nested in an aggregate. The pass never shortens the
+caller lifetime, changes host cleanup or substitutes a borrow for the
+worker's owned window and closure. Runtime ABI 3, Slot 3, Provider 1 and
+Host Provider 2 need no changes.
+
+### Linux x86-64 measurements
+
+Compared `2d852f229815` to #616 with Rust 1.97.0, debug CLI, default
+optimizations and native Core AOT. Each pair alternated order. Build time
+is the median of five warm application builds with the C runtime cached.
+Wall time includes startup and `SHIKI_NATIVE_COUNTS=full` over 31 runs after
+warmup. Both used nice 19, idle I/O, CPUs 0–3, four Cargo jobs and two
+Rayon and Shiki data threads. A scientific workload was running. Small
+timing differences are inconclusive.
+
+| Program | Revision | Retain | Release | Alloc = free | Copy bytes | CoW count | Wall ms | Build ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 100,000 reads | 2d852f2 | 100,000 | 100,001 | 1 | 0 | 0 | 5.825 | 56.94 |
+| 100,000 reads | #616 | 0 | 1 | 1 | 0 | 0 | 5.085 | 54.10 |
+| Two workers | 2d852f2 | 520 | 528 | 8 | 24,576 | 0 | 0.457 | 71.47 |
+| Two workers | #616 | 520 | 528 | 8 | 24,576 | 0 | 0.452 | 70.18 |
+
+The [read loop](../crates/shiki-interpreter/tests/rc/pinned.shiki) still
+enters 100,001 frames. For the worker control, push 0 through 511 into an
+empty Array[Int], compute `ys = xs.par_map(fn(x) { x * 2 })`, then print
+`ys[511] + xs[511]` (1533). Both builds reported two workers with no input
+allocation or input copy. In [shared_pin](../crates/shiki-interpreter/tests/rc/shared_pin.shiki)
+the two slices keep their original elements and the update still makes
+one 24-byte copy. In [unwind_pin](../crates/shiki-interpreter/tests/rc/unwind_pin.shiki)
+the handler prints the original array after the bounds failure.
+
+Clang 21 ASan and UBSan instrumented the AOT C runtime for both pass
+settings on all RC fixtures and the worker control, plus the standalone
+counts, parallel and host reader C harnesses. The checks include leak
+detection and the reader file descriptor before and after final release.
+Generated machine code itself is outside the C instrumentation.

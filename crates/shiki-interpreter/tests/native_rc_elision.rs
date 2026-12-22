@@ -234,3 +234,153 @@ fn move_then_trap_through_handlers() {
     let counts = jit_counts(include_str!("rc/defer_trap.shiki"));
     assert_eq!(counts.retain_count, 1);
 }
+
+fn calls(plan: &abi::Plan) -> Vec<&abi::Step> {
+    plan.functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.steps)
+        .filter(|s| matches!(s.kind, abi::Kind::Call(_)))
+        .collect()
+}
+
+#[test]
+fn direct_read_uses_caller_pin_across_blocks_and_unwind() {
+    use abi::{Action, CallReason::*};
+    for (src, reason) in [
+        (include_str!("rc/pinned.shiki"), PinnedRead),
+        (include_str!("rc/unwind_pin.shiki"), UnwindPinnedRead),
+    ] {
+        let mut plan = plan_of(src);
+        let step = calls(&plan)[0];
+        assert_eq!(step.call_reasons, [reason]);
+        let [Action::Borrow(v)] = step.args[..] else {
+            panic!("{step:?}")
+        };
+        assert!(step.failure.contains(&Action::Release(v)));
+        let counts = jit_counts(src);
+        assert_eq!((counts.retain_count, counts.release_count), (0, 1));
+        assert_eq!((counts.cow_count, counts.copy_bytes), (0, 0));
+        let step = plan
+            .functions
+            .iter_mut()
+            .flat_map(|f| &mut f.blocks)
+            .flat_map(|b| &mut b.steps)
+            .find(|s| !s.call_reasons.is_empty())
+            .unwrap();
+        step.args[0] = Action::Move(v);
+        step.failure.retain(|a| *a != Action::Release(v));
+        assert!(abi::verify_plan(&plan).is_err());
+    }
+}
+
+#[test]
+fn pin_is_per_call_and_does_not_replace_the_final_move() {
+    use abi::CallReason::*;
+    let src = r#"
+        fn at(xs: Array[Int], i: Int) -> Int {
+            if i < xs.len() { xs[i] } else { 0 }
+        }
+        fn main() {
+            let xs = [1, 2]
+            assert at(xs, 0) + at(xs, 1) == 3
+        }
+    "#;
+    let mut plan = plan_of(src);
+    let sites = calls(&plan);
+    assert_eq!(sites[0].call_reasons, [PinnedRead]);
+    assert_eq!(sites[1].call_reasons, [LastUse]);
+    assert!(matches!(sites[1].args[..], [abi::Action::Move(_)]));
+    let paths = abi::verify_paths(&plan, ir::FnId(1), 1024).unwrap();
+    assert!(paths.iter().any(|p| !p.trapped && p.retains == 0));
+    assert!(paths.iter().any(|p| p.trapped));
+    assert_eq!(jit_counts(src).retain_count, 0);
+    let last = plan
+        .functions
+        .iter_mut()
+        .flat_map(|f| &mut f.blocks)
+        .flat_map(|b| &mut b.steps)
+        .find(|s| s.call_reasons == [LastUse])
+        .unwrap();
+    let abi::Action::Move(v) = last.args[0] else {
+        unreachable!()
+    };
+    last.args[0] = abi::Action::Borrow(v);
+    last.call_reasons[0] = PinnedRead;
+    last.failure.push(abi::Action::Release(v));
+    assert_eq!(abi::verify_plan(&plan), Err("unpinned read"));
+}
+
+#[test]
+fn a_local_parameter_can_forward_its_pin() {
+    let src = r#"
+        fn at(xs: Array[Int]) -> Int { xs[0] }
+        fn forward(local xs: Array[Int]) -> Int { at(xs) }
+        fn main() { assert forward([1]) == 1 }
+    "#;
+    let plan = plan_of(src);
+    assert_eq!(calls(&plan)[0].call_reasons, [abi::CallReason::PinnedRead]);
+    assert_eq!(
+        calls(&plan)[1].call_reasons,
+        [abi::CallReason::DeclaredBorrow]
+    );
+    assert_eq!(jit_counts(src).retain_count, 0);
+}
+
+#[test]
+fn duplicates_and_distinct_windows_have_different_obligations() {
+    use abi::{Action::*, CallReason::*};
+    let src = include_str!("rc/shared_pin.shiki");
+    let plan = plan_of(src);
+    let sites = calls(&plan);
+    assert_eq!(sites[0].call_reasons, [Duplicate, Duplicate]);
+    assert!(matches!(sites[0].args[..], [Retain(x), Move(y)] if x == y));
+    assert_eq!(sites[1].call_reasons, [PinnedRead, PinnedRead, LastUse]);
+    assert!(matches!(sites[1].args[..], [Borrow(a), Borrow(b), Move(_)] if a != b));
+    let counts = jit_counts(src);
+    // One retain for the duplicate, one per window. The updated array
+    // shares its header with both windows, so it must copy exactly once.
+    assert_eq!(
+        (counts.retain_count, counts.cow_count, counts.copy_bytes),
+        (3, 1, 24)
+    );
+}
+
+#[test]
+fn escaping_and_effect_arguments_still_require_owners() {
+    let src = r#"
+        fn escape(xs: Array[Int]) -> Array[Int] { xs }
+        fn store(xs: Array[Int]) -> Array[Array[Int]] { [xs] }
+        fn capture(xs: Array[Int]) -> fn() -> Int { fn() { xs[0] } }
+        fn log(xs: Array[Int]) effects { Console } { println(xs.len()) }
+        fn main() effects { Console } {
+            let xs = [9]
+            let a = escape(xs)
+            let b = store(xs)
+            let c = capture(xs)
+            log(xs)
+            assert a[0] + b[0][0] + c() == 3 * xs[0]
+        }
+    "#;
+    let mut plan = plan_of(src);
+    let sites = calls(&plan);
+    assert_eq!(sites.len(), 4);
+    for s in sites {
+        assert_eq!(s.call_reasons, [abi::CallReason::RequiresOwner]);
+        assert!(matches!(s.args[..], [abi::Action::Retain(_)]));
+    }
+    let step = plan
+        .functions
+        .iter_mut()
+        .flat_map(|f| &mut f.blocks)
+        .flat_map(|b| &mut b.steps)
+        .find(|s| !s.call_reasons.is_empty())
+        .unwrap();
+    let abi::Action::Retain(v) = step.args[0] else {
+        unreachable!()
+    };
+    step.args[0] = abi::Action::Borrow(v);
+    step.call_reasons[0] = abi::CallReason::PinnedRead;
+    assert!(abi::verify_plan(&plan).is_err());
+    jit_counts(src);
+}
