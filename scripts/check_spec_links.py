@@ -7,9 +7,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SPEC_DIR = ROOT / "specification"
 
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_INLINE_CODE_RE = re.compile(r"(`+)(.*?)\1", re.S)
-_LINK_RE = re.compile(r"(?<![\w])!?\[[^\]]*\]\(([^)]+)\)")
+# Characters inside bracketed link text, allowing single newlines but not blank
+# lines and not crossing brackets.
+_NB = r"(?:\n(?![ \t]*\n)|[^\[\]\n])"
+_BRACKET_CONTENT = rf"(?:{_NB}|\[(?:{_NB})*\])*"
+_TARGET = r"(?:[^)\n]|\n(?![ \t]*\n))+"
+
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_INLINE_CODE_RE = re.compile(
+    r"(?<!`)(`+)(?!`)((?:(?!\n[ \t]*\n).)*?)(?<!`)\1(?!`)", re.S
+)
+_LINK_RE = re.compile(
+    rf"(?<![A-Za-z0-9_!])(?=(!?\[{_BRACKET_CONTENT}\]\(({_TARGET})\)))", re.S
+)
 _IGNORED_PREFIXES = ("http://", "https://", "mailto:", "#")
 
 
@@ -19,11 +29,15 @@ def _strip_code(text):
     fence_char = None
     fence_len = 0
     for line in text.splitlines(keepends=True):
-        newline = "\n" if line.endswith("\n") else ""
+        newline = line[len(line.rstrip("\r\n")):]
         if fence_char is None:
-            match = _FENCE_OPEN_RE.match(line)
+            match = _FENCE_OPEN_RE.match(line.rstrip("\r\n"))
             if match:
                 fence = match.group(1)
+                info = match.group(2)
+                if fence[0] == "`" and "`" in info:
+                    kept.append(line)
+                    continue
                 fence_char = fence[0]
                 fence_len = len(fence)
                 kept.append(newline)
@@ -59,16 +73,16 @@ def find_broken_links(spec_dir):
     for md_file in sorted(Path(spec_dir).glob("*.md")):
         text = md_file.read_text(encoding="utf-8")
         cleaned = _strip_code(text)
-        for lineno, line in enumerate(cleaned.splitlines(), 1):
-            for match in _LINK_RE.finditer(line):
-                target = _extract_target(match.group(1))
-                if not target or target.lower().startswith(_IGNORED_PREFIXES):
-                    continue
-                base = target.split("#", 1)[0].split("?", 1)[0]
-                if not base:
-                    continue
-                if not (md_file.parent / base).exists():
-                    broken.append((md_file, lineno, target))
+        for match in _LINK_RE.finditer(cleaned):
+            target = _extract_target(match.group(2))
+            if not target or target.lower().startswith(_IGNORED_PREFIXES):
+                continue
+            base = target.split("#", 1)[0].split("?", 1)[0]
+            if not base:
+                continue
+            if not (md_file.parent / base).exists():
+                lineno = cleaned.count("\n", 0, match.start()) + 1
+                broken.append((md_file, lineno, target))
     return broken
 
 
@@ -81,7 +95,12 @@ def main(argv=None):
         help="directory of Markdown files to check (default: specification/)",
     )
     args = parser.parse_args(argv)
-    broken = find_broken_links(args.directory)
+    spec_dir = Path(args.directory)
+    if not spec_dir.is_dir():
+        parser.error(f"not a directory: {spec_dir}")
+    if not any(spec_dir.glob("*.md")):
+        parser.error(f"no Markdown files found in {spec_dir}")
+    broken = find_broken_links(spec_dir)
     for md_file, lineno, target in broken:
         print(f"{md_file}:{lineno}: {target}")
     return 1 if broken else 0
