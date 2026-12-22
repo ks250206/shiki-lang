@@ -45,6 +45,74 @@ fn main() effects { Console } {
 }
 "#;
 
+// Phase 14 on one function each: the split record feeds caller-pinned calls
+// (#616) into versioned loops (#612), and the same packed buffers are read
+// and copied by the dense kernels (#613).
+const COMBINED: &str = r#"
+struct Batch { data: Array[F64], ids: Array[Int], scale: Int }
+fn total(xs: Array[Int], k: Int) -> Int {
+  let mut s = 0
+  for i in 0..<xs.len() { s += xs[i] * k }
+  s
+}
+fn sum(xs: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<xs.len() { s += xs[i] }
+  s
+}
+fn mixed(a: Array[F64], b: Array[F64], ids: Array[Int]) -> F64 {
+  let mut d = 0.0
+  for i in 0..<a.len() { d = d + a[i] * b[i] }
+  let mut n = 0
+  for i in 0..<ids.len() { n += ids[i] }
+  if n > 9 { d } else { -d }
+}
+fn main() effects { Console } {
+  let mut ids = [1, 2, 3, 4]
+  let a = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  let b = a.matmul(a) + a.transpose()
+  let raw = b.data()
+  let w = if ids.len() > 3 { Batch { data: raw, ids, scale: 3 } } else { Batch { data: raw, ids, scale: 2 } }
+  let data = w.data
+  let xs = w.ids
+  let k = w.scale
+  println(total(xs, k))
+  println(sum(data))
+  println(total(xs, 1) + xs[3])
+  let c = b * b
+  println(c.data())
+  println(sum(data))
+  let v: Simd[F64, 4] = Simd.load(data, 0)
+  println(Simd.store(data, 0, v * v + v))
+  println(b.data())
+  let squares = c.data()
+  println(mixed(data, squares, xs))
+  println(mixed(squares, data, xs) + squares[0] + data[0])
+  ids[0] = 9
+  println(total(ids, 1))
+  println(total(xs, 1))
+}
+"#;
+
+const COMBINED_TRAP: &str = r#"
+fn total(xs: Array[Int], k: Int) -> Int {
+  let mut s = 0
+  for i in 0..<xs.len() { s += xs[i] * k }
+  s
+}
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  let w = ([7, Int.MAX, 1], (t * t).data(), 2)
+  let xs = w.0
+  let data = w.1
+  let k = w.2
+  defer { println(data) }
+  defer { println(xs[0] + xs.len()) }
+  println(total(xs, 1 - 1))
+  println(total(xs, k))
+}
+"#;
+
 pub fn compare(dir: &Path, seed: &Path) {
     let stage = std::env::var_os("SHIKI_TEST_STAGE2").unwrap_or_else(|| seed.into());
     let depth = |n| {
@@ -66,6 +134,12 @@ fn main() effects {{ Console }} {{
             "",
         ),
         (TRAP, "1\n2\n3\n4\n", "SHK-R002"),
+        (
+            COMBINED,
+            "30\n64\n14\n[64, 169, 289, 676]\n64\n[72, 182, 306, 702]\n[8, 13, 17, 26]\n25198\n25270\n18\n10\n",
+            "",
+        ),
+        (COMBINED_TRAP, "0\n10\n[1, 4, 9, 16]\n", "SHK-R001"),
         (&depth(99_998), "42\n9\n", ""),
         (&depth(99_999), "9\n", "SHK-R005"),
     ] {
@@ -96,8 +170,15 @@ fn main() effects {{ Console }} {{
             "{reference:?}"
         );
         assert!(String::from_utf8_lossy(&reference.stderr).contains(error));
+        let combined = src == COMBINED || src == COMBINED_TRAP;
         let mut allocations = Vec::new();
-        for disable in ["none", "escape-analysis"] {
+        let mut retains = Vec::new();
+        let disabled: &[&str] = if combined {
+            &["none", "escape-analysis", "rc-elision"]
+        } else {
+            &["none", "escape-analysis"]
+        };
+        for &disable in disabled {
             let trace = dir.join(format!("sroa-{disable}.json"));
             let _ = fs::remove_file(&trace);
             super::ok(
@@ -143,9 +224,15 @@ fn main() effects {{ Console }} {{
             };
             let alloc = count("alloc_count=");
             assert_eq!(alloc, count("free_count="), "{text}");
+            let retain = count("retain_count=");
+            assert_eq!(alloc + retain, count("release_count="), "{text}");
             allocations.push(alloc);
+            retains.push(retain);
         }
-        if src == PROJECT {
+        if combined {
+            assert!(retains[0] < retains[2], "{retains:?}");
+        }
+        if combined || src == PROJECT {
             assert!(allocations[0] < allocations[1], "{allocations:?}");
         }
     }
