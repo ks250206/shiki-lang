@@ -937,3 +937,26 @@ pub fn preamble(p: ir.Program) -> Module {
   assert !functions(p, false).unwrap().code.contains("webFloat(")
   assert web_program(p).unwrap().contains("webFloat(")
 }
+
+@test fn scalar_replacement_before_emission() {
+  let src = "enum E { A(Int), B }\nfn f(x: Int) -> Int { let p = if x > 0 { (x, 2) } else { (3, x) }; match E.A(p.0 - p.1) { E.A(n) => n, E.B => 0 } }\nfn main() effects { Console } { println(f(4)) }"
+  let base = lower.package([("@", src)]).unwrap()
+  for disabled in ["escape-analysis", "none"] {
+    let p = core_opt.optimize(base, disabled).unwrap()
+    let mut alloc = 0
+    let mut reads = 0
+    let mut switches = 0
+    for f in p.functions {
+      for b in f.blocks {
+        for i in b.instructions {
+          if let ir.Op.Record(_) = i.op { alloc += 1 }
+          if let ir.Op.Variant(_, _) = i.op { alloc += 1 }
+          if let ir.Op.Field(_, _) = i.op { reads += 1 }
+        }
+        if let ir.Exit.Switch(_, _, _) = b.terminator.unwrap().kind { switches += 1 }
+      }
+    }
+    let expected = if disabled == "none" { (0, 0, 0) } else { (3, 2, 1) }
+    assert (alloc, reads, switches) == expected
+  }
+}
