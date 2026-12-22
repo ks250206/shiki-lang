@@ -1643,21 +1643,25 @@ async fn main() effects { Async, Console } {
 fn portable_codegen_rejects_called_host_functions_and_foreign_stubs() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("local.shiki");
-    for (src, marker) in [
+    for (src, marker, targets) in [
+        // Stage 2 Native compiles policy-checked `extern "C"` calls since ADR 0350;
+        // WASM still rejects foreign stubs.
         (
             r#"extern "C" fn twice(n: Int) -> Int effects { Unsafe }
 async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             "twice",
+            &["wasm"][..],
         ),
         // Uuid.v4 and Random.bytes run on native and WASM since ADR 0188;
         // Http has no host there.
         (
             r#"async fn main() effects { Async, Network } { let result = await Http.get("127.0.0.1:80", "/") }"#,
             "Http.get",
+            &["native", "wasm"][..],
         ),
     ] {
         fs::write(&path, src).unwrap();
-        for target in ["native", "wasm"] {
+        for &target in targets {
             let result = cli(&[
                 "build",
                 path.to_str().unwrap(),
