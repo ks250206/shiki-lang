@@ -10,7 +10,7 @@ const module = new WebAssembly.Module(readFileSync("imports.wasm"));
 // Resolver order, without the import that has no caller.
 assert.deepEqual(
   WebAssembly.Module.imports(module).map(i => `${i.kind} ${i.module}#${i.name}`),
-  ["ops#get", ..."now note join swap pick mix wide".split(" ").map(n => `$root#${n}`)].map(n => `function ${n}`),
+  ["ops#get", ..."now note join swap pick mix wide accept dive".split(" ").map(n => `$root#${n}`)].map(n => `function ${n}`),
 );
 
 const encoder = new TextEncoder();
@@ -21,6 +21,7 @@ function start(overrides = {}) {
   const self = {};
   const word = at => new DataView(self.w.memory.buffer).getUint32(at, true);
   const store = (at, value) => new DataView(self.w.memory.buffer).setUint32(at, value, true);
+  const store64 = (at, value) => new DataView(self.w.memory.buffer).setBigInt64(at, value, true);
   const read = (p, n) => decoder.decode(new Uint8Array(self.w.memory.buffer, p, n));
   const put = text => {
     const bytes = encoder.encode(text);
@@ -52,6 +53,15 @@ function start(overrides = {}) {
     mix: (a, b, c, d, e) => Number(a === 1 && b === 0x1f319 && c === -7 && d === 1.5 && e === -1n),
     wide: (area, ret) => reply(ret, texts(area, 9).join("")),
     get: (p, n, ret) => reply(ret, `[${read(p, n)}]`),
+    // Both flat forms join a 32-bit discriminant with a 64-bit case. The
+    // canonical area has the tag at 0 and the payload at 8.
+    accept: (tag, first, second, ret) => {
+      self.flat = [tag, first, second];
+      store(ret, tag);
+      if (tag === 1) store64(ret + 8, first);
+      else { store(ret + 8, Number(first)); store(ret + 12, second); }
+    },
+    dive: () => { throw new Error("unexpected dive"); },
     ...overrides,
   };
   const { get, ...root } = imports;
@@ -120,21 +130,52 @@ const traps = f => assert.throws(f, WebAssembly.RuntimeError);
   s.idle();
 }
 
+// A nested discriminant widens to the i64 slot that it shares with `large`.
+{
+  const s = start();
+  for (const flat of [[0, 1n, 7], [0, 1n, -1], [0, 0n, 0], [1, -(2n ** 63n), 0], [1, 2n ** 40n + 1n, 0]]) {
+    const result = s.w.accept(...flat);
+    assert.deepEqual(s.flat, flat);
+    assert.equal(s.word(result), flat[0]);
+    const payload = new DataView(s.w.memory.buffer).getBigInt64(result + 8, true);
+    if (flat[0] === 1) assert.equal(payload, flat[1]);
+    else {
+      assert.equal(BigInt(s.word(result + 8)), flat[1]);
+      if (flat[1] === 1n) assert.equal(s.word(result + 12), flat[2] >>> 0);
+    }
+    s.w.cabi_post_accept(result);
+    s.idle();
+  }
+}
+
 // M3, M4. The outer input is used again after ten thousand imports, and the
 // indirect result is built after them. Memory stays at its first size.
 const outer = ["日本語 🌃", "", "x".repeat(300), "tail"];
 const joined = outer.join("-");
 const expected = [...outer, joined, `[${joined}]`];
 {
-  const s = start();
-  assert.deepEqual(s.relay(outer, 1n), expected);
+  let joins = 0;
+  const s = start({
+    join: (xs, n, sep, len, ret) => {
+      joins++;
+      s.reply(ret, s.texts(xs, n).join(s.read(sep, len)));
+    },
+  });
+  const count = (wanted, f) => {
+    joins = 0;
+    f();
+    assert.equal(joins, wanted);
+  };
+  count(1, () => assert.deepEqual(s.relay(outer, 1n), expected));
   const size = s.w.memory.buffer.byteLength;
-  assert.deepEqual(s.relay(outer, 10_000n), expected);
+  count(10_000, () => assert.deepEqual(s.relay(outer, 10_000n), expected));
   assert.equal(s.w.memory.buffer.byteLength, size);
-  for (let i = 0; i < 10_000; i++) {
-    if (i % 1000 === 0) assert.deepEqual(s.relay(outer, 2n), expected);
-    else s.w.cabi_post_relay(s.w.relay(...s.list(outer), 2n));
-  }
+  count(20_000, () => {
+    for (let i = 0; i < 10_000; i++) {
+      if (i % 1000 === 0) assert.deepEqual(s.relay(outer, 2n), expected);
+      else s.w.cabi_post_relay(s.w.relay(...s.list(outer), 2n));
+    }
+  });
   assert.equal(s.w.memory.buffer.byteLength, size);
 }
 // Large results grow memory once. The lowered arguments survive the growth.
@@ -201,6 +242,62 @@ const expected = [...outer, joined, `[${joined}]`];
   assert.equal(calls, 3);
 }
 
+// A refused resize of the last block keeps it allocated, whether the new size
+// overflows or the alignment is invalid. imports.py covers a refused growth.
+{
+  let calls = 0;
+  const s = start({
+    now: () => {
+      calls++;
+      const { cabi_realloc } = s.w;
+      for (const [align, size] of [[1, -1], [8, -1], [3, 16], [0, 16]]) {
+        const a = cabi_realloc(0, 0, 1, 8);
+        new Uint8Array(s.w.memory.buffer, a, 8).fill(0xa5);
+        const [cursor, pages] = [s.word(CURSOR), s.word(PAGES)];
+        traps(() => cabi_realloc(a, 8, align, size));
+        assert.deepEqual([s.word(CURSOR), s.word(PAGES), s.word(STATE)], [cursor, pages, IMPORTING]);
+        const b = cabi_realloc(0, 0, 1, 8);
+        assert.ok(b >= a + 8, `${b} overlaps ${a}`);
+        new Uint8Array(s.w.memory.buffer, b, 8).fill(0);
+        assert.ok(new Uint8Array(s.w.memory.buffer, a, 8).every(x => x === 0xa5));
+      }
+      // Shrinking and freeing the last block still move the cursor back.
+      const a = cabi_realloc(0, 0, 1, 8);
+      assert.equal(cabi_realloc(a, 8, 1, 3), a);
+      assert.equal(s.word(CURSOR), a + 3);
+      cabi_realloc(a, 3, 1, 0);
+      assert.equal(s.word(CURSOR), a);
+      return 1n;
+    },
+  });
+  assert.equal(s.w.clock(), 1n);
+  assert.equal(calls, 1);
+  s.idle();
+}
+
+// M4, M5. Only the export that returned, with the address it returned, ends
+// the lifetime of a result.
+{
+  const s = start();
+  const result = s.w.twice(...s.put("ab"));
+  const cursor = s.word(CURSOR);
+  for (const f of [
+    () => s.w.cabi_post_relay(0), () => s.w.cabi_post_relay(result), () => s.w.cabi_post_values(result),
+    () => s.w.cabi_post_twice(0), () => s.w.cabi_post_twice(result + 4), () => s.w.cabi_post_twice(-1),
+  ]) {
+    traps(f);
+    assert.deepEqual([s.word(STATE), s.word(CURSOR)], [RETURNED, cursor]);
+    assert.equal(s.text(result), "abab");
+  }
+  s.w.cabi_post_twice(result);
+  s.idle();
+  const other = s.w.relay(...s.list(outer), 1n);
+  traps(() => s.w.cabi_post_twice(other));
+  s.w.cabi_post_relay(other);
+  traps(() => s.w.cabi_post_relay(other));
+  s.idle();
+}
+
 // M8. The exported allocator is closed after a result until post-return.
 {
   const s = start();
@@ -233,19 +330,28 @@ const expected = [...outer, joined, `[${joined}]`];
   assert.equal(s.w.clock(), 7n);
   s.idle();
 }
-// An uncaught one ends the outer call, and the instance stays closed.
+// An uncaught trap or exception in an import ends the outer call. The Core
+// guest runs no code while it unwinds, so it stays in state 2. Its exports and
+// post-return are closed. cabi_realloc is not, because the guest cannot tell
+// this state from an import that still runs. Only the component host closes
+// the whole instance, which imports.py checks.
+const closed = s => {
+  assert.equal(s.word(STATE), IMPORTING);
+  for (const f of [() => s.w.clock(), () => s.w.twice(ARENA, 0), () => s.w.cabi_post_twice(ARENA)]) traps(f);
+  assert.equal(s.w.cabi_realloc(0, 0, 1, 1), s.word(FLOOR));
+  assert.equal(s.word(STATE), IMPORTING);
+};
 {
   const s = start({ now: () => s.w.clock() });
   traps(() => s.w.clock());
-  assert.equal(s.word(STATE), IMPORTING);
-  traps(() => s.w.twice(ARENA, 0));
-  traps(() => s.w.clock());
+  closed(s);
 }
 {
   const s = start({ now: () => { throw new TypeError("host"); } });
   assert.throws(() => s.w.clock(), TypeError);
-  traps(() => s.w.clock());
+  closed(s);
 }
+// After a trap in guest code the Core guest closes every entry by itself.
 {
   const s = start();
   assert.equal(s.w.fail(1n), 42n);

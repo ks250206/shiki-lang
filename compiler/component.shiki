@@ -462,8 +462,12 @@ fn word(at: Int) -> Array[Int] { i32c(at).concat(LOAD) }
 
 fn set_word(at: Int, value: Array[Int]) -> Array[Int] { flat([i32c(at), value, STORE]) }
 
-// Every other order of calls traps. This includes reentry and any call after
-// a trap, because a trap leaves the state as it was.
+// Every other order of calls traps, reentry included. A trap leaves the state
+// as it was. After a trap in guest code that is RUNNING, which closes every
+// entry point. After a trap in an import it is IMPORTING: the exports stay
+// closed, but cabi_realloc does not. Core code cannot observe that unwinding
+// and so cannot tell it from an import that still runs. The component host
+// invalidates the whole instance in both cases.
 fn transition(from: Int, to: Int) -> Array[Int] {
   flat([word(STATE), i32c(from), [0x47], FAIL, set_word(STATE, i32c(to))])
 }
@@ -480,39 +484,64 @@ fn helper(x: Extra, params: Array[Val], results: Array[Val], locals: Array[(Int,
 // One synchronous invocation owns the arena. Word 8 holds the high water
 // mark relative to 32, leaving the UTF-8 end and frame depth words private.
 // Keep arithmetic wide up to memory.grow, including the page round-up.
-// With Core imports the cursor is absolute and parameter 4 is the lowest
-// address that this caller may resize.
-fn realloc(linked: Bool) -> Array[Int] {
+fn realloc() -> Array[Int] {
   let old = raw_get(0)
   let len = raw_get(1)
   let align = raw_get(2)
   let size = raw_get(3)
-  let at = if linked { 5 } else { 4 }
-  let ptr = raw_get(at)
-  let end = raw_get(at + 1)
-  let pages = raw_get(at + 2)
-  let base = i32c(if linked { wasmgc.ARENA } else { BASE })
-  let floor = if linked { raw_get(4) } else { base }
-  let top = if linked { word(wasmgc.CURSOR).push(0xad) } else { flat([i32c(8), LOAD, [0xad], i64c(BASE), [0x7c]]) }
+  let ptr = raw_get(4)
+  let end = raw_get(5)
+  let pages = raw_get(6)
+  let top = flat([i32c(8), LOAD, [0xad], i64c(BASE), [0x7c]])
   let mask = flat([align, [0xad], i64c(1), [0x7d]])
   let mut code = flat([align, [0x45], FAIL, align, align, i32c(1), [0x6b, 0x71], FAIL])
   // Resize the last allocation in place. Other old blocks die with
   // their siblings at the end of the lift or in cabi_post_*.
-  code = code.concat(flat([len, IF, old, floor, [0x49], FAIL, old, [0xad], len, [0xad, 0x7c], top, [0x56], FAIL,
-    old, len, [0x6a], top, [0xa7, 0x46], old, align, i32c(1), [0x6b, 0x71, 0x45, 0x71], IF, set_cursor(linked, old), END, END]))
-  code = code.concat(flat([size, [0x45], IF, align, base, align, base, [0x4b, 0x1b, 0x0f], END,
-    top, mask, [0x7c], i64c(0), align, [0xad, 0x7d, 0x83], ltee(at),
-    size, [0xad, 0x7c], ltee(at + 1), i64c(4294967295), [0x56], FAIL,
-    end, i64c(65535), [0x7c], i64c(16), [0x88, 0xa7], ltee(at + 2), [0x3f, 0, 0x4b], IF,
+  code = code.concat(flat([len, IF, old, i32c(BASE), [0x49], FAIL, old, [0xad], len, [0xad, 0x7c], top, [0x56], FAIL,
+    old, len, [0x6a], top, [0xa7, 0x46], old, align, i32c(1), [0x6b, 0x71, 0x45, 0x71], IF, i32c(8), old, i32c(BASE), [0x6b], STORE, END, END]))
+  code = code.concat(flat([size, [0x45], IF, align, i32c(BASE), align, i32c(BASE), [0x4b, 0x1b, 0x0f], END,
+    top, mask, [0x7c], i64c(0), align, [0xad, 0x7d, 0x83], ltee(4),
+    size, [0xad, 0x7c], ltee(5), i64c(4294967295), [0x56], FAIL,
+    end, i64c(65535), [0x7c], i64c(16), [0x88, 0xa7], ltee(6), [0x3f, 0, 0x4b], IF,
     pages, [0x3f, 0, 0x6b, 0x40, 0], i32c(-1), [0x46], FAIL, END,
-    set_cursor(linked, end.push(0xa7))]))
-  if linked {
-    // Pages that memory already had count as well, not only new ones.
-    let last = flat([pages, i32c(1), [0x6b]])
-    code = code.concat(flat([last, word(PAGES), [0x4b], IF, set_word(PAGES, last), END]))
-  }
-  code.concat(flat([len, IF, ptr, [0xa7], old, size, len, size, len, [0x49, 0x1b, 0xfc, 10, 0, 0], END,
+    i32c(8), end, [0xa7], i32c(BASE), [0x6b], STORE,
+    len, IF, ptr, [0xa7], old, size, len, size, len, [0x49, 0x1b, 0xfc, 10, 0, 0], END,
     ptr, [0xa7], END]))
+  code
+}
+
+// The allocator of a library with Core imports. The cursor is absolute and
+// parameter 4 is the lowest address that this caller may resize. A caller can
+// catch the trap of a refused request and go on, so nothing is stored before
+// every check and memory.grow have succeeded.
+fn linked_realloc() -> Array[Int] {
+  let old = raw_get(0)
+  let len = raw_get(1)
+  let align = raw_get(2)
+  let size = raw_get(3)
+  let floor = raw_get(4)
+  let ptr = raw_get(5)
+  let end = raw_get(6)
+  let top = raw_get(7)
+  let pages = raw_get(8)
+  let base = i32c(wasmgc.ARENA)
+  let last = flat([pages, i32c(1), [0x6b]])
+  flat([align, [0x45], FAIL, align, align, i32c(1), [0x6b, 0x71], FAIL,
+    word(wasmgc.CURSOR), [0xad], lset(7),
+    len, IF, old, floor, [0x49], FAIL, old, [0xad], len, [0xad, 0x7c], top, [0x56], FAIL,
+    // The last allocation resizes in place. Other old blocks die with
+    // their region.
+    old, len, [0x6a], top, [0xa7, 0x46], old, align, i32c(1), [0x6b, 0x71, 0x45, 0x71], IF, old, [0xad], lset(7), END, END,
+    size, [0x45], IF, set_cursor(true, top.push(0xa7)), align, base, align, base, [0x4b, 0x1b, 0x0f], END,
+    top, align, [0xad], i64c(1), [0x7d, 0x7c], i64c(0), align, [0xad, 0x7d, 0x83], ltee(5),
+    size, [0xad, 0x7c], ltee(6), i64c(4294967295), [0x56], FAIL,
+    end, i64c(65535), [0x7c], i64c(16), [0x88, 0xa7], ltee(8), [0x3f, 0, 0x4b], IF,
+    pages, [0x3f, 0, 0x6b, 0x40, 0], i32c(-1), [0x46], FAIL, END,
+    set_cursor(true, end.push(0xa7)),
+    // Pages that memory already had count as well, not only new ones.
+    last, word(PAGES), [0x4b], IF, set_word(PAGES, last), END,
+    len, IF, ptr, [0xa7], old, size, len, size, len, [0x49, 0x1b, 0xfc, 10, 0, 0], END,
+    ptr, [0xa7], END])
 }
 
 fn set_cursor(linked: Bool, value: Array[Int]) -> Array[Int] {
@@ -531,6 +560,23 @@ fn host_realloc(shared: Int) -> Array[Int] {
 // Generated code allocates only while it runs, and never resizes.
 fn own_alloc(shared: Int) -> Array[Int] {
   flat([word(STATE), i32c(RUNNING), [0x47], FAIL, i32c(0), i32c(0), raw_get(0), raw_get(1), i32c(wasmgc.ARENA), call(shared), END])
+}
+
+// Which export's result is live, counted from 1, and where it is. These are
+// private globals after those of the program, so no store in linear memory
+// can forge them.
+fn pending(c: Context, id: Array[Int], ptr: Array[Int]) -> Array[Int] {
+  flat([id, wasmgc.gset(c.pending), ptr, wasmgc.gset(c.pending + 1)])
+}
+
+// Post-return ends the lifetime of one result. Another export or pointer is
+// refused before anything changes.
+fn linked_post(global: Int) -> Array[Int] {
+  flat([word(STATE), i32c(RETURNED), [0x47], FAIL,
+    raw_get(1), wasmgc.gget(global), [0x47], FAIL,
+    raw_get(0), wasmgc.gget(global + 1), [0x47], FAIL,
+    i32c(0), wasmgc.gset(global), i32c(0), wasmgc.gset(global + 1),
+    set_cursor(true, i32c(wasmgc.ARENA)), set_word(STATE, i32c(IDLE)), END])
 }
 
 fn alloc(id: Int, alignment: Int, size: Array[Int]) -> Array[Int] {
@@ -591,8 +637,9 @@ struct Context {
   table: wasmgc.Table, program: ir.Program, nodes: Array[Node],
   base: Int, alloc: Int, utf8: Int, f16: Int, bf16: Int,
   lift: Array[Int], lower: Array[Int],
-  // Whether Core imports remain, and the local that holds flat slot 0.
-  linked: Bool, first: Int,
+  // Whether Core imports remain, the local that holds flat slot 0, and the
+  // first of the two globals that describe a pending result.
+  linked: Bool, first: Int, pending: Int,
 }
 
 fn arena(c: Context) -> Int { if c.linked { wasmgc.ARENA } else { BASE } }
@@ -814,14 +861,16 @@ fn spill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int) -
 
 // The reverse of `spill`: load the active flat slots of a lowered value.
 // The locals of the other slots keep their initial zero.
+// An i32 that shares its slot with a 64-bit case is zero-extended. This
+// applies to discriminants and pointers as well as to scalars.
 fn unspill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int) -> Array[Int] {
   let n = c.nodes[id]
+  let widen = fn(i: Int) { if slots[i] == Val.I64 { [0xad] } else { [] } }
   let keep = lset(c.first + start)
   if n.kind == "-" {
     return []
   }
   if ["list", "string", "set", "map"].contains(n.kind) {
-    let widen = fn(i: Int) { if slots[i] == Val.I64 { [0xad] } else { [] } }
     return flat([addr, LOAD, widen(start), keep, addr, [0x28, 2, 4], widen(start + 1), lset(c.first + start + 1)])
   }
   if n.kind != "record" && n.kind != "variant" && !n.kind.ends_with("128") {
@@ -829,18 +878,18 @@ fn unspill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int)
     match n.kind {
       "F16" | "BF16" | "F32" => {
         if slots[start] != Val.F32 { value = value.push(0xbc) }
-        if slots[start] == Val.I64 { value = value.push(0xad) }
+        value = value.concat(widen(start))
       },
       "f64" => { if slots[start] == Val.I64 { value = value.push(0xbd) } },
       "s64" | "u64" | "U64" => {},
-      _ => { if slots[start] == Val.I64 { value = value.push(0xad) } },
+      _ => { value = value.concat(widen(start)) },
     }
     return value.concat(keep)
   }
   let variant = n.area.tag != 0
   let tag = addr.concat(load_int(n.area.tag, false))
   let mut code: Array[Int] = []
-  if variant { code = tag.concat(keep) }
+  if variant { code = flat([tag, widen(start), keep]) }
   for (k, group) in n.cases.iter().enumerate() {
     let mut at = start
     if variant {
@@ -867,7 +916,7 @@ fn direct(c: Context, id: Int) -> Array[Int] {
   scalar_load(n)
 }
 
-fn wrapper(c: Context, f: Crossing) -> Array[Int] {
+fn wrapper(c: Context, f: Crossing, id: Int) -> Array[Int] {
   let local = f.slots.len()
   let ptr = raw_get(local)
   let mut code = if c.linked { transition(IDLE, RUNNING) } else { [] }
@@ -895,7 +944,11 @@ fn wrapper(c: Context, f: Crossing) -> Array[Int] {
   code = code.concat(flat([lset(local + 1), reserve(c, area.alignment, i32c(area.size)), ltee(local), raw_get(local + 1)]))
   if wasmgc.scalar(c.nodes[f.result].ty).is_none() { code = code.concat(NON_NULL) }
   code = code.concat(call(c.lower[f.result])).concat(ptr)
-  if !f.retptr { code = code.concat(direct(c, f.result)).concat(release(c)) }
+  if !f.retptr {
+    code = code.concat(direct(c, f.result)).concat(release(c))
+  } else if c.linked {
+    code = code.concat(pending(c, i32c(id), ptr))
+  }
   code.concat(finish).concat(END)
 }
 
@@ -1016,7 +1069,7 @@ fn text_library(program: ir.Program, exports: Array[Crossing]) -> Option[Array[I
     funcs = funcs.concat(uleb(3 + j))
     names = names.concat(export_bytes(f.name, 3 + j)).concat(export_bytes("cabi_post_" + f.name, 1))
   }
-  let code = flat([wasmgc.body_bytes([(2, Val.I64), (1, i)], realloc(false)),
+  let code = flat([wasmgc.body_bytes([(2, Val.I64), (1, i)], realloc()),
     wasmgc.body_bytes([], RESET.concat(END)), wasmgc.body_bytes([(2, i)], wasmgc.wasi_utf8()), bodies])
   let count = exports.len() + 3
   Some(flat([[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0], wasmgc.section(1, wasmgc.vector(count, signatures)),
@@ -1055,8 +1108,9 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
   let obj = wasmgc.object(program, false, [], true, core).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
   let i = Val.I32
   let params = if linked { [i, i, i, i, i] } else { [i, i, i, i] }
-  let (a, shared) = helper(obj.x, params, [i], [(2, Val.I64), (1, i)], realloc(linked))
-  let (b, post) = helper(a, [i], [], [], if linked { flat([transition(RETURNED, IDLE), set_cursor(true, i32c(wasmgc.ARENA)), END]) } else { RESET.concat(END) })
+  let (a, shared) = helper(obj.x, params, [i], [(if linked { 3 } else { 2 }, Val.I64), (1, i)], if linked { linked_realloc() } else { realloc() })
+  let pending = wasmgc.first_free_global(obj)
+  let (b, post) = helper(a, if linked { [i, i] } else { [i] }, [], [], if linked { linked_post(pending) } else { RESET.concat(END) })
   let (d, utf8) = helper(b, [i], [i], [(2, i)], wasmgc.wasi_utf8())
   let (e, f16) = wasmgc.round_helper(d, "f64.to_f16")
   let (f, bf16) = wasmgc.round_helper(e, "f64.to_bf16")
@@ -1070,7 +1124,7 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
     allocator = own
     entry = host
   }
-  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0 }
+  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending }
   let mut x = start
   for n in plan.nodes {
     let t = wasmgc.value_of(obj.t, n.ty)
@@ -1083,14 +1137,20 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
   }
   let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", entry))
   let mut count = 2
-  for f in exports {
+  for (k, f) in exports.iter().enumerate() {
     let result = wasmgc.value_of(obj.t, plan.nodes[f.result].ty)
-    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wrapper(c, f))
+    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wrapper(c, f, k + 1))
     x = next
     names = names.concat(export_bytes(f.name, index))
     count += 1
     if f.retptr {
-      names = names.concat(export_bytes("cabi_post_" + f.name, post))
+      let mut done = post
+      if linked {
+        let (last, own) = helper(x, [i], [], [], flat([raw_get(0), i32c(k + 1), call(post), END]))
+        x = last
+        done = own
+      }
+      names = names.concat(export_bytes("cabi_post_" + f.name, done))
       count += 1
     }
   }

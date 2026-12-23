@@ -16,6 +16,9 @@ world library {
     missing, found(entry), pair(tuple<s64, string>), voltage(f64),
     current(f32), unicode(char), signal(bool), small(s8),
   }
+  variant choice { nested(option<u32>), large(s64) }
+  variant shade { light, dark }
+  variant deep { shade(shade), outcome(result<u32, string>), ratio(option<f32>), large(f64) }
   import unused: func(e: entry) -> list<entry>;
   import now: func() -> s64;
   import note: func(s: string);
@@ -24,6 +27,8 @@ world library {
   import pick: func(r: reply) -> reply;
   import mix: func(a: bool, b: char, c: s8, d: f32, e: u64) -> bool;
   import wide: func(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string, i: string) -> string;
+  import accept: func(x: choice) -> choice;
+  import dive: func(x: deep) -> deep;
   import ops: interface { get: func(key: string) -> string; }
 
   export clock: func() -> s64;
@@ -33,6 +38,8 @@ world library {
   export pick: func(r: reply) -> reply;
   export mix: func(a: bool, b: char, c: s8, d: f32, e: u64) -> bool;
   export wide: func(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string, i: string) -> string;
+  export accept: func(x: choice) -> choice;
+  export dive: func(x: deep) -> deep;
   export values: func(key: string) -> string;
   export both: func(key: string) -> string;
   export twice: func(x: string) -> string;
@@ -56,6 +63,20 @@ pub enum Reply {
   Signal(Bool)
   Small(I8)
 }
+pub enum Choice {
+  Nested(Option[U32])
+  Large(Int)
+}
+pub enum Shade {
+  Light
+  Dark
+}
+pub enum Deep {
+  Shade(Shade)
+  Outcome(Result[U32, String])
+  Ratio(Option[F32])
+  Large(F64)
+}
 pub fn unused(e: Entry) -> Array[Entry] effects { Unsafe } { panic("import") }
 pub fn now() -> Int effects { Unsafe } { panic("import") }
 pub fn note(s: String) -> Unit effects { Unsafe } { panic("import") }
@@ -64,6 +85,8 @@ pub fn swap(e: Entry) -> Entry effects { Unsafe } { panic("import") }
 pub fn pick(r: Reply) -> Reply effects { Unsafe } { panic("import") }
 pub fn mix(a: Bool, b: Char, c: I8, d: F32, e: U64) -> Bool effects { Unsafe } { panic("import") }
 pub fn wide(a: String, b: String, c: String, d: String, e: String, f: String, g: String, h: String, i: String) -> String effects { Unsafe } { panic("import") }
+pub fn accept(x: Choice) -> Choice effects { Unsafe } { panic("import") }
+pub fn dive(x: Deep) -> Deep effects { Unsafe } { panic("import") }
 "#;
 
 const OPS: &str = r#"module wit.world.ops
@@ -102,6 +125,8 @@ pub fn mix(a: Bool, b: Char, c: I8, d: F32, e: U64) -> Bool effects { Unsafe } {
 pub fn wide(a: String, b: String, c: String, d: String, e: String, f: String, g: String, h: String, i: String) -> String effects { Unsafe } {
   world.wide(a, b, c, d, e, f, g, h, i) + a
 }
+pub fn accept(x: world.Choice) -> world.Choice effects { Unsafe } { world.accept(x) }
+pub fn dive(x: world.Deep) -> world.Deep effects { Unsafe } { world.dive(x) }
 pub fn values(key: String) -> String effects { Unsafe } {
   let suffix = "!"
   let lambda = fn(k: String) effects { Unsafe } { ops.get(k + suffix) }
@@ -274,6 +299,7 @@ fn wasmtime_exchanges_values_through_core_imports() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     let mut core = emit(WIT, ENTRY, true);
+    fs::write(dir.join("imports.wasm"), &core).unwrap();
     let (resolve, world) = parse(WIT);
     let utf8 = wit_component::StringEncoding::UTF8;
     wit_component::embed_component_metadata(&mut core, &resolve, world, utf8).unwrap();

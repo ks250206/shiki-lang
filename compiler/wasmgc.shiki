@@ -610,8 +610,8 @@ fn call_ref(t: Int) -> Array[Int] { [0x14].concat(uleb(t)) }
 pub fn lset(i: Int) -> Array[Int] { [0x21].concat(uleb(i)) }
 pub fn ltee(i: Int) -> Array[Int] { [0x22].concat(uleb(i)) }
 pub fn raw_get(i: Int) -> Array[Int] { [0x20].concat(uleb(i)) }
-fn gget(i: Int) -> Array[Int] { [0x23].concat(uleb(i)) }
-fn gset(i: Int) -> Array[Int] { [0x24].concat(uleb(i)) }
+pub fn gget(i: Int) -> Array[Int] { [0x23].concat(uleb(i)) }
+pub fn gset(i: Int) -> Array[Int] { [0x24].concat(uleb(i)) }
 fn br(d: Int) -> Array[Int] { [0x0c].concat(uleb(d)) }
 fn br_if(d: Int) -> Array[Int] { [0x0d].concat(uleb(d)) }
 fn gc(op: Int) -> Array[Int] { [0xfb].concat(uleb(op)) }
@@ -3800,6 +3800,12 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, linke
   Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, runtime, code: parts.push(code), sinks, finish })
 }
 
+// The index after the globals of a library's program. `assemble` puts the two
+// globals of a library with Core imports there.
+pub fn first_free_global(obj: Object) -> Int {
+  obj.sinks.len() + if obj.x.captures || !obj.sinks.is_empty() { 2 } else { 0 }
+}
+
 pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench: Array[Int], main_export: Int, library_exports: Array[Int], imported_bodies: Array[Array[Int]]) -> Array[Int] {
   let mut x = start
   let t = obj.t
@@ -3852,6 +3858,11 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
     }
     globals = globals.concat(flat([enc_val(ty), [1], init, END]))
     nglobals += 1
+  }
+  if x.library && !x.imports.is_empty() {
+    // The export and address of the result that waits for post-return.
+    for _ in 0..<2 { globals = globals.concat([0x7f, 1]).concat(i32c(0)).concat(END) }
+    nglobals += 2
   }
   let mut exports = vector(1, name("main").push(0).concat(uleb(main_export)))
   if !library_exports.is_empty() {
