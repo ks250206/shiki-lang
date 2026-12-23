@@ -1105,7 +1105,8 @@ fn name_at(table: String, k: Int) -> Int {
 }
 
 // Compare the unescaped key at `st` with each name, `hint` first, and read a
-// following `tail` byte unless it is 0. Returns index * 2^46 + state.
+// following `tail` byte unless it is 0. Returns index * 2^46 + state. An index
+// of 2^17 or more does not fit in 63 bits, so `j_find` looks that key up.
 fn js_key(text: String, st: Int, table: String, n: Int, hint: Int, tail: Int) -> Int {
   let end = text.byte_len()
   let from = st & POS
@@ -1117,6 +1118,9 @@ fn js_key(text: String, st: Int, table: String, n: Int, hint: Int, tail: Int) ->
   for _ in 0..<n {
     let stop = same_name(text, start, end, table, name_at(table, k), name_at(table, k + 1))
     if stop > 0 && raw_byte(table, k * 5) < 80 {
+      if k >= 131072 {
+        return -1
+      }
       let mut p = stop
       if tail != 0 {
         p = skip_ws(text, stop, end)

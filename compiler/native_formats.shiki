@@ -1355,14 +1355,16 @@ fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     lines = lines.push("return Ok((__st, " + ctor + "))")
     arms = arms.push(lines.push("}").join("\n"))
   }
-  // A variant name in its common spelling, or decoded and looked up.
+  // A variant name in its common spelling, or decoded and looked up. The names
+  // can be long, so the table is written once and bound.
   let select = fn(table: String, n: Int, tail: String) {
     let after = if tail == "0" { "__s2" } else { dom + ".jx_expect(__c, __s2, 58, \":\")?" }
-    "let __r = " + dom + ".js_key(__t, __st, " + table + ", " + n.to_string() + ", 0, " + tail + ")\n" +
+    "let __keys = " + table + "\n" +
+      "let __r = " + dom + ".js_key(__t, __st, __keys, " + n.to_string() + ", 0, " + tail + ")\n" +
       "let mut __k = __r >> 46\n" +
       "if __r >= 0 { __st = __r & 70368744177663 } else {\n" +
       "let (__s2, __name) = " + dom + ".jx_quoted(__c, __st)?\n" +
-      "__k = " + dom + ".j_find(" + table + ", " + n.to_string() + ", __name)\n" +
+      "__k = " + dom + ".j_find(__keys, " + n.to_string() + ", __name)\n" +
       "if __k < 0 { return Err(" + dom + ".j_fault(__s2, " + dom + ".j_unknown(\"variant\", __name))) }\n" +
       "__st = " + after + "\n}"
   }

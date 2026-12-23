@@ -851,6 +851,8 @@ fn main() -> Result[Unit, String] effects { Console } {
         })
     });
     json_reader_is_private(dir, stage);
+    json_key_index_limit(dir, stage);
+    json_key_tables_are_written_once(dir);
     json_decode_allocations(dir, stage);
 }
 
@@ -964,6 +966,109 @@ fn json_reader_is_private(dir: &Path, stage: Option<&Path>) {
         );
         assert!(!exe.exists());
     }
+}
+
+/// js_key packs the index above 46 bits of state, so 2^17 does not fit. A type
+/// with that many names takes too long to compile. Instead, run the source of
+/// the lookup itself over byte arrays, as only std.serde has the byte leaves.
+fn json_key_index_limit(dir: &Path, stage: Option<&Path>) {
+    let provider = include_str!("../src/providers/serde.shiki").replace("\r\n", "\n");
+    let mut source = String::from(
+        "const POS: Int = 33554431\nconst ONE: Int = 33554432\nfn raw_byte(text: Array[Int], i: Int) -> Int { text[i] }\nfn raw_text(text: Array[Int], start: Int, end: Int) -> Array[Int] { Array.from_fn(end - start, fn(i: Int) { text[start + i] }) }\n",
+    );
+    for name in [
+        "skip_ws",
+        "spaced",
+        "name_at",
+        "js_key",
+        "same_name",
+        "j_find",
+    ] {
+        let start = provider.find(&format!("\nfn {name}(")).unwrap();
+        let len = provider[start..].find("\n}\n").unwrap() + 3;
+        source += &provider[start..start + len]
+            .replace(": String", ": Array[Int]")
+            .replace(".byte_len()", ".len()");
+    }
+    source += r#"
+fn main() effects { Console } {
+  // Names 131071, 131072 and 131073 are x, y and z. All before are empty.
+  let n = 131074
+  let base = (n + 1) * 5
+  let table = Array.from_fn(base + 3, fn(i: Int) {
+    if i >= base { 120 + i - base } else {
+      let at = base + (i / 5 - 131071).max(0)
+      48 + (at >> (24 - i % 5 * 6)) % 64
+    }
+  })
+  for (name, index) in [(120, 131071), (121, 131072), (122, 131073)] {
+    assert j_find(table, n, [name]) == index
+    for hint in [0, 131071, 131072] {
+      let r = js_key([34, name, 34, 58, 49], 1048576 * ONE, table, n, hint, 58)
+      if index < 131072 {
+        assert r >> 46 == index && r & 70368744177663 == 1048576 * ONE + 4
+      } else {
+        assert r == -1
+      }
+    }
+  }
+  assert j_find(table, n, [119]) == -1
+  println("limit holds")
+}
+"#;
+    verify_source_parity(dir, stage, "json_key_index_limit", &source);
+}
+
+/// Names have no length limit of their own, so a second copy of a table could
+/// push the generated source over the 16 MiB limit of a file.
+fn json_key_tables_are_written_once(dir: &Path) {
+    let dir = dir.join("json_tables");
+    fs::create_dir_all(&dir).unwrap();
+    for entry in fs::read_dir(repo_root().join("compiler")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "shiki") {
+            fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let src = dir.join("json_tables.shiki");
+    // The names of one table follow each other nowhere else. Each generic
+    // instance has its own decoder and so its own table.
+    let source = r#"import check
+import native_formats
+
+fn main() effects { Console } {
+  let source = "enum Shape[T] { @serde(rename = \"left_\") A(T), @serde(rename = \"right\") B }\n@serde(unit = \"string\") enum Mixed { @serde(rename = \"unit_\") C, @serde(rename = \"plain\") D, @serde(rename = \"load_\") E(Int), @serde(rename = \"more\") F(Int) }\nstruct Row { @serde(rename = \"first_\") a: Int, @serde(rename = \"last\") b: Int }\nfn main() {\n  let a: Result[Array[Shape[Int]], String] = Json.decode(\"[]\")\n  let b: Result[Array[Shape[String]], String] = Json.decode(\"[]\")\n  let c: Result[Array[Mixed], String] = Json.decode(\"[]\")\n  let d: Result[Array[Row], String] = Json.decode(\"[]\")\n}\n"
+  match check.check_package([("@", source)]) {
+    Ok(c) => {
+      let made = native_formats.specialize(c, [("@", source)])[0].1
+      for names in ["left_right", "unit_plain", "load_more", "first_last"] {
+        println(names + " " + (made.split(names).len() - 1).to_string())
+      }
+    },
+    Err(e) => println(e.message),
+  }
+}
+"#;
+    fs::write(&src, source).unwrap();
+    let out = success(
+        Command::new(RUST)
+            .current_dir(&dir)
+            .arg("run")
+            .arg(&src)
+            .args(["--frontend", "stage0", "--target", "interpreter"])
+            .output()
+            .unwrap(),
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "left_right 2",
+            "unit_plain 1",
+            "load_more 1",
+            "first_last 1"
+        ]
+    );
 }
 
 /// Counts are exact and repeatable, unlike times. The difference of two sizes
