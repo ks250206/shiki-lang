@@ -64,20 +64,24 @@ code. They use only `+ - * /` and `sqrt`, which IEEE 754 rounds exactly.
 
 ## Measurements
 
-Median of 7 calls on a random symmetric matrix, Windows 11 x86-64, release
-build. `benchmarks/linalg/eigh.shiki` is the interpreter program. Native Core
-times are the difference between 20 calls and none, divided by 20.
+Median of 7 calls on a random matrix, Windows 11 x86-64, release build, from
+`benchmarks/linalg/eigh.shiki`. Native Core is the self-hosted compiler.
 
 | Matrix | Route | `jacobi_eigen` | `eigh` | `eigvalsh` |
 | --- | --- | --- | --- | --- |
 | 24 × 24 | interpreter | 3.4 ms | 1.8 ms | 1.2 ms |
 | 48 × 48 | interpreter | 30.2 ms | 9.2 ms | 4.6 ms |
 | 96 × 96 | interpreter | 223.5 ms | 56.0 ms | 21.0 ms |
-| 96 × 96 | Native Core | 116.1 ms | 23.0 ms | 5.1 ms |
+| 24 × 24 | Native Core | 1.8 ms | 0.5 ms | 0.1 ms |
+| 48 × 48 | Native Core | 14.6 ms | 3.2 ms | 0.8 ms |
+| 96 × 96 | Native Core | 118.2 ms | 23.1 ms | 5.2 ms |
 
-A 48 × 48 Hermitian matrix on the interpreter takes 213.9 ms with
-`jacobi_eigen` on its 96 × 96 real form, 19.4 ms with `eigh_complex` and 7.8 ms
-with `eigvalsh_complex`.
+For a 48 × 48 Hermitian matrix, `jacobi_eigen` runs on its 96 × 96 real form.
+
+| Route | `jacobi_eigen` | `eigh_complex` | `eigvalsh_complex` |
+| --- | --- | --- | --- |
+| interpreter | 213.9 ms | 19.4 ms | 7.8 ms |
+| Native Core | 112.9 ms | 6.1 ms | 1.4 ms |
 
 ## Verification
 
