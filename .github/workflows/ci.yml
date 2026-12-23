@@ -466,6 +466,38 @@ jobs:
           npm ci --no-audit
           node --test scripts/interop.test.mjs
 
+  # The Wasmtime engine of `Wit.call` is a workspace of its own, so no other job
+  # builds it. Its tests also run native programs, and `selfhost` covers every
+  # path that those use.
+  component-helper:
+    needs: scope
+    if: needs.scope.outputs.selfhost == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+      MANIFEST: crates/shiki-component-helper/Cargo.toml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            crates/shiki-component-helper
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --manifest-path "$MANIFEST" --check
+      - run: cargo build --locked --release --manifest-path "$MANIFEST"
+      - run: cargo clippy --locked --all-targets --manifest-path "$MANIFEST" -- -D warnings
+      # An optimized `shiki` builds the test components much faster.
+      - run: cargo build --locked --release -p shiki-cli --bin shiki
+      - run: cargo test --locked --manifest-path "$MANIFEST" -- --test-threads=1
+        env:
+          SHIKI_BIN: ${{ github.workspace }}/target/release/shiki
+
   # Rust and Shiki components in both directions (#678). The three checks have
   # separate results. jco is a reference and cannot fail the job.
   wac:
