@@ -288,6 +288,7 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 | `SHK-K001`–`K003` | Dependent equality proof kernel (`shiki kernel`) and axiom/certificate checks |
 | `SHK-R001`–`R012` | Runtime traps: overflow, div-by-zero, assertions/contracts, call/value depth (`R005`), I/O, index bounds, task cancellation, `Err`/`None` from `main` (`R011`), `panic`/`todo`/`unreachable` (`R012`) |
 | `SHK-B001`–`B005` | Backend unsupported ops, toolchain errors, compat diffs, `--explain` direct-path (`B004`) and copy-elision (`B005`) notes |
+| `SHK-B006` | Internal compiler error: the Core verifier rejected generated code. The message names the function, value and rule. Never handed to another pipeline, also under `--pipeline auto` |
 | `SHK-W001`–`W009` | `shiki lint` warnings |
 
 ## Exit Codes & Environment Variables

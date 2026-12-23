@@ -7,20 +7,25 @@ import ast
 import ast.{Span}
 import infer
 import lexer
+import origin
 import resolve
 
 struct Edit { at: Span, text: String }
-struct Input { source: lexer.Source, offsets: Map[Int, Int], edits: Array[Edit] }
+struct Input { source: lexer.Source, offsets: Map[Int, Int], edits: Array[Edit], marked: Bool }
+
+fn copy(input: Input, start: Int, end: Int) -> String {
+  origin.copied(input.marked, start, lexer.slice(input.source.chars, input.offsets.get(start).unwrap(), input.offsets.get(end).unwrap()))
+}
 
 fn render(input: Input, start: Int, end: Int) -> String {
   let mut out = ""
   let mut pos = start
   for edit in input.edits {
     if edit.at.start < pos || edit.at.end > end { continue }
-    out += lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(edit.at.start).unwrap()) + edit.text
+    out += copy(input, pos, edit.at.start) + edit.text
     pos = edit.at.end
   }
-  out + lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(end).unwrap())
+  out + copy(input, pos, end)
 }
 
 fn replace(input: Input, at: Span, text: String) -> Input {
@@ -82,7 +87,7 @@ fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int
   replace(input, Span { start: at, end }, result)
 }
 
-fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> String {
+fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String, on: Bool) -> String {
   let mut functions = md.program.functions
   for item in md.program.impls { functions = functions.concat(item.methods) }
   // A label whose plan failed must not turn a semantic diagnostic into
@@ -102,12 +107,12 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     }
   }
   if !changed {
-    return text
+    return origin.copied(on, 0, text)
   }
   let l = lexer.lex(text)
   let mut offsets: Map[Int, Int] = Map.new()
   for (i, byte) in l.source.offsets.iter().enumerate() { offsets = offsets.insert(byte, i) }
-  let mut input = Input { source: l.source, offsets, edits: [] }
+  let mut input = Input { source: l.source, offsets, edits: [], marked: on }
   for at in labels {
     if at.end <= text.byte_len() && at.start < at.end { input = replace(input, at, "") }
   }
@@ -212,8 +217,9 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
   render(input, 0, text.byte_len()) + helpers
 }
 
-pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
-  let mut out = sources
+// The rewritten modules with the marks of `origin`.
+pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+  let mut out = sources.iter().map(fn(s: (String, String)) { (s.0, origin.copied(origin.markable(s.1), 0, s.1)) }).collect()
   let mut prefix = "__shikiArg"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
   for md in checked.g.modules {
@@ -221,7 +227,7 @@ pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Ar
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, calls, prefix))
+        out[i] = (key, translate(text, md, calls, prefix, origin.markable(text)))
         break
       }
     }

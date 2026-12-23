@@ -6,6 +6,7 @@ import derive
 import layout
 import ast.{Tree, Node, Span, Name, TypeExpr, TypeKind, Effects, Visibility, Attribute, TypeParam, Param, Prototype, Function, Expr, ExprKind, Syntax, Statement, Pattern, Program}
 import lexer
+import origin
 import signatures
 import lexer.{Kind, Token, Diagnostic, Lexed}
 
@@ -5318,11 +5319,12 @@ fn closed(args: Array[String], open: Set[String]) -> Bool {
   true
 }
 
-fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String) -> (String, Array[Instance], Array[(Int, Int, Int)]) {
+fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String, on: Bool) -> (String, Array[Instance], Array[(Int, Int, Int)]) {
   let mut instances = known
   let mut sites: Array[(Int, Int, Int)] = []
   let mut out = ""
   let mut pos = p.ts[a].first
+  let mut start = p.ts[a].start
   let mut i = a
   while i < b {
     let word = p.w[i]
@@ -5336,17 +5338,19 @@ fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[Stri
         symbol = prefix + instances.len().to_string()
         instances = instances.push(Instance { head: word, args, symbol })
       }
-      out += lexer.slice(p.source.chars, pos, p.ts[i].first) + symbol
+      out += origin.copied(on, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(on, p.ts[i].start, p.ts[p.close[i + 1]].end, symbol)
       sites = sites.push((p.ts[i].start, p.ts[p.close[i + 1]].end, symbol.byte_len()))
       i = p.close[i + 1]
       pos = p.ts[i].last
+      start = p.ts[i].end
     } else if bindings.contains_key(word) {
-      out += lexer.slice(p.source.chars, pos, p.ts[i].first) + bindings.get(word).unwrap()
+      out += origin.copied(on, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(on, p.ts[i].start, p.ts[i].end, bindings.get(word).unwrap())
       pos = p.ts[i].last
+      start = p.ts[i].end
     }
     i += 1
   }
-  (out + lexer.slice(p.source.chars, pos, p.ts[b].first), instances, sites)
+  (out + origin.copied(on, start, lexer.slice(p.source.chars, pos, p.ts[b].first)), instances, sites)
 }
 
 pub fn specialize_objects(source: String) -> String { specialize_mapped(source).0 }
@@ -5367,13 +5371,19 @@ pub fn unspecialize(sites: Array[(Int, Int, Int)], at: Int, limit: Int) -> Int {
   if at - delta > limit { limit } else { at - delta }
 }
 
-pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
+pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) { specialize_with(source, false) }
+
+// The specialized source with the marks of `origin`.
+pub fn specialize_marked(source: String) -> String { specialize_with(source, origin.markable(source)).0 }
+
+fn specialize_with(source: String, on: Bool) -> (String, Array[(Int, Int, Int)]) {
+  let same = origin.copied(on, 0, source)
   if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
-    return (source, [])
+    return (same, [])
   }
   let p = prepare(lexer.lex(source))
   if !p.errors.is_empty() {
-    return (source, [])
+    return (same, [])
   }
   // Only the generic traits a closed `dyn X[...]` reaches, through their
   // supertraits, are instantiated, and only their closed instances are
@@ -5386,7 +5396,7 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
     if p.w[i] == "trait" && p.w[i + 2] == "[" {
       let body = until(p, p.close[i + 2] + 1, end, ["{"])
       if body >= end {
-        return (source, [])
+        return (same, [])
       }
       templates = templates.insert(p.w[i + 1], (i, p.close[body] + 1))
     }
@@ -5411,13 +5421,13 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
     index += 1
   }
   if names.is_empty() {
-    return (source, [])
+    return (same, [])
   }
   let mut prefix = "ShikiObjectInstance"
   while source.contains(prefix) { prefix += "X" }
   // A reached declaration the parser cannot take as written, with a bound
   // on a parameter or a supertrait, is dropped; its lines stay.
-  let mut out = lexer.slice(p.source.chars, 0, p.ts[0].first)
+  let mut out = origin.copied(on, 0, lexer.slice(p.source.chars, 0, p.ts[0].first))
   let mut sites: Array[(Int, Int, Int)] = []
   let mut instances: Array[Instance] = []
   let mut pos = 0
@@ -5427,35 +5437,35 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
     let bounded = instance_args(p, i + 2, Map.new()).iter().any(fn(a: String) { a.contains(":") })
     if !bounded && p.w[p.close[i + 2] + 1] != ":" { continue }
     let start = if i > 0 && p.w[i - 1] == "pub" { i - 1 } else { i }
-    let (part, next, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, prefix)
+    let (part, next, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, prefix, on)
     instances = next
     sites = sites.concat(moved)
     let mut lines = ""
     for ch in p.source.chars[p.ts[start].first..<p.ts[after].first] {
       if ch == '\n' { lines += "\n" }
     }
-    out += part + lines
+    out += part + origin.replaced(on, p.ts[start].start, p.ts[after].start, lines)
     sites = sites.push((p.ts[start].start, p.ts[after].start, lines.byte_len()))
     pos = after
   }
-  let (part, initial, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, prefix)
+  let (part, initial, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, prefix, on)
   out += part
   sites = sites.concat(moved)
   instances = initial
   index = 0
   while index < instances.len() {
     if index >= 1024 {
-      return (source, [])
+      return (same, [])
     }
     let inst = instances[index]
     let (i, after) = templates.get(inst.head).unwrap()
     let params = parameter_names(p, i + 2)
     if params.len() != inst.args.len() {
-      return (source, [])
+      return (same, [])
     }
     let mut bindings: Map[String, String] = Map.new()
     for j in 0..<params.len() { bindings = bindings.insert(params[j], inst.args[j]) }
-    let (body, next, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, prefix)
+    let (body, next, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, prefix, on)
     instances = next
     out += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
     index += 1

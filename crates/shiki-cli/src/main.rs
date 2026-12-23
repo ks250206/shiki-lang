@@ -410,6 +410,8 @@ fn broken_pipe(message: &str) -> bool {
 }
 
 mod host_source;
+mod origin;
+use origin::Origin;
 static NO_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
@@ -2186,27 +2188,35 @@ fn open_project(
 // Entry points and imported modules must go through the same sequence.
 fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
     let written = source.clone();
-    let result = adapt_text(path, source);
-    host_source::record(&path.display().to_string(), source, written);
+    let mut place = Origin::same(source);
+    let result = adapt_text(path, source, &mut place);
+    host_source::record(&path.display().to_string(), source, written, place);
     result
 }
 
-fn adapt_text(path: &Path, source: &mut String) -> Fallible<()> {
+// `place` follows the text, also when a later pass fails.
+fn adapt_text(path: &Path, source: &mut String, place: &mut Origin) -> Fallible<()> {
     let trace = NO_DBG.get() != Some(&true);
     let original = (trace && source.contains("dbg")).then(|| source.clone());
     #[cfg(not(target_family = "wasm"))]
     {
-        *source = shiki_compiler::compiler_host::host_source(std::mem::take(source));
+        let (text, passes) = shiki_compiler::compiler_host::host_origin(source);
+        *place =
+            Origin::parse(&passes, &text, source).unwrap_or_else(|| Origin::between(&text, source));
+        *source = text;
     }
-    builtin_args::translate(source)?;
-    *source = host_source::prepare_translated(
+    *place = builtin_args::translate(source)?.after(place);
+    let (text, pass) = host_source::prepare_translated(
         &path.display().to_string(),
         std::mem::take(source),
         trace,
         original.as_deref(),
     );
+    *source = text;
+    *place = pass.after(place);
     // Keep the translated text available for diagnostics if a cursor is invalid.
-    streams::lower(source)
+    *place = streams::lower(source)?.after(place);
+    Ok(())
 }
 
 // Keep the text the caller supplied separate from the seed's rewritten

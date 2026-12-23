@@ -5,6 +5,7 @@
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -65,6 +66,12 @@ fn main_of(body: &str) -> String {
     format!("fn main() effects {{ Console, State }} {{\n{body}\n}}\n")
 }
 
+/// `Tensor` of `Tensor[F64, 2, 3].solve`.
+fn type_name(label: &str) -> &str {
+    let label = label.strip_prefix("named ").unwrap_or(label);
+    label.split(['.', '[']).next().unwrap()
+}
+
 /// The checker's method table, the prelude and the intrinsics agree.
 #[test]
 fn prelude_signatures_match_the_checker() {
@@ -84,11 +91,74 @@ fn prelude_signatures_match_the_checker() {
     );
     fs::write(dir.join("driver.shiki"), driver).unwrap();
     let out = printed(interpret(dir, "driver.shiki"), "audit");
-    let checked = out
-        .strip_prefix("checked ")
-        .and_then(|n| n.trim_end().parse::<usize>().ok())
-        .unwrap_or_else(|| panic!("the prelude and the checker disagree:\n{out}"));
-    assert!(checked >= 270, "only {checked} signatures were compared");
+    // One line per method: how it is lowered, or what disagrees.
+    let mut found = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for line in out.lines() {
+        let (kind, label) = line.split_once(' ').unwrap_or((line, ""));
+        assert!(
+            matches!(kind, "prelude" | "intrinsic" | "absent"),
+            "the prelude and the checker disagree:\n{line}"
+        );
+        assert!(
+            found.entry(kind).or_default().insert(label) || kind == "absent",
+            "{line} is listed twice"
+        );
+    }
+    let mut listed = BTreeSet::new();
+    let mut types = BTreeSet::new();
+    let mut section = "";
+    for line in include_str!("selfhost/prelude_absent.txt").lines() {
+        match line {
+            "" => {}
+            _ if line.starts_with('#') => {}
+            "[inline]" | "[unsupported]" | "[types]" => section = line,
+            _ if section == "[types]" => assert!(types.insert(line), "{line} is listed twice"),
+            _ => assert!(listed.insert(line), "{line} is listed twice"),
+        }
+    }
+    let of_type = |label: &str| types.contains(type_name(label));
+    assert!(!listed.iter().any(|label| of_type(label)));
+    let absent = &found["absent"];
+    let untracked: Vec<_> = absent
+        .iter()
+        .filter(|label| !of_type(label) && !listed.contains(**label))
+        .collect();
+    let stale: Vec<_> = listed
+        .iter()
+        .filter(|label| !absent.contains(**label))
+        .chain(types.iter().filter(|t| {
+            !absent.iter().any(|label| type_name(label) == **t)
+                || found["prelude"].iter().any(|label| {
+                    label
+                        .strip_prefix(**t)
+                        .is_some_and(|rest| rest.starts_with(['.', '[']))
+                })
+        }))
+        .collect();
+    assert!(
+        untracked.is_empty() && stale.is_empty(),
+        "prelude_absent.txt lacks {untracked:?} and must drop {stale:?}"
+    );
+    let count = |kind: &str| found[kind].len();
+    println!(
+        "{} prelude functions, {} intrinsics, {} methods without either",
+        count("prelude"),
+        count("intrinsic"),
+        count("absent"),
+    );
+    assert!(count("prelude") >= 235, "{} prelude", count("prelude"));
+    assert!(count("intrinsic") >= 35, "{} intrinsic", count("intrinsic"));
+    // The overloads which the table alone does not show.
+    for label in [
+        "Iterator[T].flat_map: fn(fn(T) -> Array[U]) -> Iterator[U]",
+        "Iterator[T].flat_map: fn(fn(T) -> Iterator[U]) -> Iterator[U]",
+        "String.pad_start: fn(Int, Char) -> String",
+        "String.pad_start: fn(Int, String) -> String",
+        "String.pad_end: fn(Int, Char) -> String",
+        "String.pad_end: fn(Int, String) -> String",
+    ] {
+        assert!(found["prelude"].contains(label), "{label}");
+    }
 }
 
 /// The programs of the issue, in its order.
@@ -111,6 +181,18 @@ fn issue_programs() {
         (
             "  let (a, b) = (\"a\", \"b\")\n  println(f\"{7:03} {a:>4} {b:<4}|\")",
             "007    a b   |\n",
+        ),
+        (
+            "  let n = 2.0.to_bits() + 2.0.to_bits()\n  println(f\"{n} {[n]} {n < 0.0.to_bits()}\")",
+            "9223372036854775808 [9223372036854775808] false\n",
+        ),
+        (
+            "  println([(-1.0).to_bits()] < [0.0.to_bits()])",
+            "[false]\n",
+        ),
+        (
+            "  println([2.0.to_bits()] + [2.0.to_bits()])",
+            "[9223372036854775808]\n",
         ),
         ("  println([1, 2] + [3, 4])", "[4, 6]\n"),
         ("  println([1, 2] < [1, 3])", "[false, true]\n"),
@@ -162,12 +244,15 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "errors",
     "iterators",
     "numbers",
+    "objects",
     "opaque",
     "operators",
+    "overloads",
     "pads",
     "quantities",
     "temperatures",
     "text",
+    "unsigned",
 ];
 
 #[test]
@@ -181,8 +266,8 @@ fn programs_match_the_interpreter() {
         let expected = printed(interpret(dir, &file), name);
         let out = native(dir, &file);
         let found = text(&out.stdout) + &text(&out.stderr);
-        if found != expected {
-            wrong.push(format!("{name}: {found}\nnot {expected}"));
+        if found != expected || out.status.code() != Some(0) {
+            wrong.push(format!("{name}: {}: {found}\nnot {expected}", out.status));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -199,12 +284,81 @@ fn traps_match_the_interpreter() {
         "  println(\"a\".pad_end(-1, \"x\"))",
         "  println(\"a\".pad_start(2000000, \"x\"))",
         "  println([1, 2] / [1, 0])",
+        // The limit holds for the text itself, also when nothing is added.
+        "  let mut s = \"x\"\n  for _ in 0..<21 { s = s + s }\n  println(s.len())\n  println(s.pad_end(1, \"\").len())",
+        "  let mut s = \"x\"\n  for _ in 0..<21 { s = s + s }\n  println(s.pad_start(1, \" \").len())",
+        "  let mut s = \"x\"\n  for _ in 0..<21 { s = s + s }\n  println(s.pad_end(-1, 'c').len())",
+        // Unsigned operations report the seed's traps.
+        "  println([(-1.0).to_bits()] + [(-1.0).to_bits()])",
+        "  println([0.0.to_bits()] - [2.0.to_bits()])",
+        "  println(2.0.to_bits() * 2.0.to_bits())",
+        "  println([2.0.to_bits()] / [0.0.to_bits()])",
+        "  println(2.0.to_bits() % 0.0.to_bits())",
+        "  println(2.0.to_bits() << 64)",
     ] {
         fs::write(dir.join("trap.shiki"), main_of(body)).unwrap();
         let expected = interpret(dir, "trap.shiki");
-        assert!(!expected.status.success(), "{body}");
+        assert_eq!(expected.status.code(), Some(1), "{body}");
         let found = native(dir, "trap.shiki");
+        assert_eq!(found.status.code(), Some(1), "{body}");
+        assert_eq!(text(&found.stdout), text(&expected.stdout), "{body}");
         assert_eq!(text(&found.stderr), text(&expected.stderr), "{body}");
+    }
+}
+
+/// What the new lowerings do not support is refused at the user's expression,
+/// not in the prelude and never by a wrong result.
+#[test]
+fn unsupported_forms_are_rejected_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let compiler = compiler();
+    for (code, body) in [
+        // `value.cmp` cannot order a U64 inside of another value.
+        ("SHK-B001", "  println(«[(2.0.to_bits(), 1)].sorted())"),
+        (
+            "SHK-B001",
+            "  let s = Set.new()\n  println(«s.insert((2.0.to_bits(), 1)))",
+        ),
+        (
+            "SHK-B001",
+            "  println(«(2.0.to_bits(), 1) < (0.0.to_bits(), 1))",
+        ),
+        // A trait object hides the type which decides how the bits are shown.
+        (
+            "SHK-B001",
+            "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  «println(d)",
+        ),
+        // `v + w` is an array here, so it cannot be assigned to `v`.
+        ("SHK-T001", "  let mut v = V { x: 1 }\n  v += «V { x: 2 }"),
+    ] {
+        let (source, line, column) = mark(&format!(
+            "trait Named {{ fn name(self: Self) -> String }}
+
+struct Bits {{ raw: U64 }}
+
+impl Named for Bits {{ fn name(self: Bits) -> String {{ \"bits\" }} }}
+
+struct V {{ x: Int }}
+
+impl Add for V {{
+  type Output = Array[Int]
+  fn add(self: V, o: V) -> Array[Int] {{ [self.x, o.x] }}
+}}
+
+{}",
+            main_of(body)
+        ));
+        fs::write(dir.join("refused.shiki"), source).unwrap();
+        let out = native(dir, "refused.shiki");
+        located(&out, "refused.shiki", line, column, code, body);
+        assert_eq!(text(&out.stdout), "", "{body}");
+        if code == "SHK-T001" {
+            let out = interpret(dir, "refused.shiki");
+            located(&out, "refused.shiki", line, column, code, body);
+            let out = run(compiler, dir, &["check", "refused.shiki"]);
+            located(&out, "refused.shiki", line, column, code, body);
+        }
     }
 }
 
@@ -217,18 +371,60 @@ fn iterators_print_the_same_on_every_target() {
   println(Map.new().insert(1, 2).keys())
   println((1, Some([2].iter())))
   println(Map.new().insert(1, 2).keys().map(fn(x) { x * 2 }).collect())
+  let it = [1].iter()
+  println(f\"{it} {Some(it)}\")
+  println(it.to_string())
+  println(format(\"{}\", Some([1].iter())))
+  println(Some([1].iter()).to_string())
+  println([[1].iter(), [2].iter()])
+  println(Held { items: [1].iter(), name: \"n\" })
+  println([Left([1].iter(), \"x\"), Right(1), Neither])
+  println(Map.new().insert(1, [1].iter()))
+  println((Map.new().insert(2, 'b').insert(1, 'a').insert(3, 'c'), Set.new().insert(2).insert(1)))
+  println((Map.new().insert(1, \"a\").remove(1), Set.new().insert(1).remove(1)))
+}
+
+struct Held { items: Iterator[Int], name: String }
+
+enum Side {
+  Left(Iterator[Int], String),
+  Right(Int),
+  Neither,
 }
 ";
     fs::write(dir.join("keys.shiki"), source).unwrap();
-    let expected = "<iterator>\n(1, Some(<iterator>))\n[2]\n";
+    let expected = "<iterator>
+(1, Some(<iterator>))
+[2]
+<iterator> Some(<iterator>)
+<iterator>
+Some(<iterator>)
+Some(<iterator>)
+[<iterator>, <iterator>]
+Held { items: <iterator>, name: \"n\" }
+[Left(<iterator>, \"x\"), Right(1), Neither]
+Map{1: <iterator>}
+(Map{1: 'a', 2: 'b', 3: 'c'}, Set{1, 2})
+(Map{}, Set{})
+";
     assert_eq!(
         printed(interpret(dir, "keys.shiki"), "interpreter"),
         expected
     );
-    assert_eq!(printed(native(dir, "keys.shiki"), "native"), expected);
-    for target in ["js", "wasm-gc"] {
-        let out = run(compiler(), dir, &["run", "keys.shiki", "--target", target]);
-        assert_eq!(printed(out, target), expected, "{target}");
+    // Kept out of `source`: the seed's lexer has no format specs.
+    fs::write(
+        dir.join("width.shiki"),
+        "fn main() effects { Console } {\n  println(f\"{[1].iter():>12}|{Some([1].iter()):<18}|\")\n}\n",
+    )
+    .unwrap();
+    let padded = "  <iterator>|Some(<iterator>)  |\n";
+    assert_eq!(printed(interpret(dir, "width.shiki"), "width"), padded);
+    for target in ["interpreter", "native", "js", "wasm-gc"] {
+        for (file, expected) in [("keys.shiki", expected), ("width.shiki", padded)] {
+            let args = ["run", file, "--target", target, "--pipeline", "core"];
+            let out = run(compiler(), dir, &args);
+            assert_eq!(printed(out, target), expected, "{target} {file}");
+        }
     }
     // A user's type of the same name is an ordinary record.
     let user =
@@ -249,7 +445,7 @@ fn mark(marked: &str) -> (String, usize, usize) {
 }
 
 fn located(out: &Output, file: &str, line: usize, column: usize, code: &str, label: &str) {
-    assert!(!out.status.success(), "{label}");
+    assert_eq!(out.status.code(), Some(1), "{label}");
     let stderr = text(&out.stderr);
     let expected = format!("{file}:{line}:{column}: error[{code}]: ");
     assert!(
@@ -260,7 +456,7 @@ fn located(out: &Output, file: &str, line: usize, column: usize, code: &str, lab
 }
 
 fn located_json(out: &Output, file: &str, line: usize, column: usize, code: &str, label: &str) {
-    assert!(!out.status.success(), "{label}");
+    assert_eq!(out.status.code(), Some(1), "{label}");
     let all = text(&out.stderr) + &text(&out.stdout);
     let found = all
         .lines()
@@ -369,6 +565,103 @@ fn update_operands_keep_their_location() {
         let out = run(exe, dir, &["check", "typed.shiki"]);
         located(&out, "typed.shiki", line, column, "SHK-T001", "check");
     }
+}
+
+/// An expression inside or right of an interpolated string keeps its own
+/// place, also when the same text occurs twice in the line.
+#[test]
+fn interpolations_keep_their_location() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (name, body) in [
+        ("first", "let z = 0; println((f\"{«1 / z}\", (1 / z)))"),
+        (
+            "second",
+            "let z = 0; println((f\"{1 / 1}\", «(1 / z), 1 / 1))",
+        ),
+        (
+            "emoji",
+            "let z = 0; println((f\"🙂 {z}\", «f\"{z}\".len() / z))",
+        ),
+        (
+            "inner",
+            "let z = 0; println((f\"🙂 {z} {{}} 🙂 {«1 / z}\", 1 / z))",
+        ),
+        (
+            "deep",
+            "let z = 0; println(f\"🙂 {f\"{z} 🙂\"} {f\"🙂{«1 / z}\"} {1 / z}\")",
+        ),
+        ("escape", "let z = 0; println((f\"\\n\\t\\\"{z}\", «1 / z))"),
+        (
+            "receiver",
+            "let z = 0; let mut xs = [[1]]; xs[1 / 1 - 1] .= push(«1 / z); println(1 / z)",
+        ),
+        (
+            "target",
+            "let z = 0; let mut xs = [1]; xs[«1 / z] += 1 / z; println(xs)",
+        ),
+        (
+            "update",
+            "let z = 0; let mut s = \"\"; s += f\"🙂{z}\" + «(1 / z).to_string(); println(1 / z)",
+        ),
+    ] {
+        let (source, line, column) =
+            mark(&format!("fn main() effects {{ Console }} {{ {body} }}\n"));
+        let file = format!("{name}.shiki");
+        fs::write(dir.join(&file), source).unwrap();
+        for out in [interpret(dir, &file), native(dir, &file)] {
+            located(&out, &file, line, column, "SHK-R002", name);
+            assert_eq!(out.status.code(), Some(1), "{name}");
+            assert_eq!(text(&out.stdout), "", "{name}");
+        }
+    }
+}
+
+/// Code which the Core verifier rejects is a bug of the compiler. No pipeline
+/// hides it behind another one, and the message names the broken rule.
+#[test]
+fn verifier_failures_are_loud() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("fault.shiki"),
+        "fn main() effects { Console } { println(1) }\n",
+    )
+    .unwrap();
+    for pipeline in ["auto", "core"] {
+        for command in [
+            &["run", "fault.shiki", "--target", "native"][..],
+            &["run", "fault.shiki", "--target", "interpreter"],
+            &["build", "fault.shiki", "--target", "native", "-o", "out"],
+        ] {
+            for format in ["text", "json"] {
+                let args = [command, &["--pipeline", pipeline, "--format", format]].concat();
+                let out = Command::new(compiler())
+                    .current_dir(dir)
+                    .args(&args)
+                    .env_remove("SHIKI_STAGE2_HANDOFF")
+                    .env("SHIKI_NO_CACHE", "1")
+                    .env("SHIKI_TEST_CORE_FAULT", "main-result")
+                    .output()
+                    .unwrap();
+                let all = text(&out.stdout) + &text(&out.stderr);
+                assert_eq!(out.status.code(), Some(1), "{args:?}: {all}");
+                assert!(!dir.join("out").exists(), "{args:?}: {all}");
+                for part in [
+                    "SHK-B006",
+                    "internal compiler error",
+                    "this is a bug in the compiler",
+                    "TypeMismatch(",
+                ] {
+                    assert!(all.contains(part), "{args:?}: no {part}: {all}");
+                }
+                assert!(!all.contains("SHK-B001"), "{args:?}: {all}");
+                assert!(!all.lines().any(|l| l == "1"), "{args:?} ran: {all}");
+            }
+        }
+    }
+    // The same program is fine without the fault.
+    assert_eq!(printed(native(dir, "fault.shiki"), "fault"), "1\n");
 }
 
 /// Type and syntax errors name `file:line:column` in every command, also
@@ -484,9 +777,15 @@ fn language_servers_locate_update_operands() {
         "  let mut 値: Array[Int] = []\n  値 .= push(«\"x\")\n  println(値)",
         "  let mut 値 = 1\n  値 += «\"x\"\n  println(f\"{値}\")",
         "  let mut xs = [1]\n  println(f\"値 {xs}\")\n  xs[0] = «\"x\"",
+        // Outside the basic plane: two UTF-16 units for one character.
+        "  let mut xs = [1]\n  let s = \"🙂🙂\"; xs .= push(«\"x\")\n  println((s, xs))",
+        "  let mut n = 1\n  println(f\"🙂 {n}\"); n += «\"x\"\n  println(n)",
+        "  let mut n = 1; println((f\"🙂 {n}\", f\"{n}\", \"🙂\")); n = «\"x\"\n  println(n)",
     ] {
         let (source, line, column) =
             mark(&format!("fn main() effects {{ Console }} {{\n{body}\n}}\n"));
+        let before = source.lines().nth(line - 1).unwrap().chars();
+        let units: usize = before.take(column - 1).map(char::len_utf16).sum();
         fs::write(&path, &source).unwrap();
         for exe in [compiler(), Path::new(env!("CARGO_BIN_EXE_shiki"))] {
             let found = published(exe, &uri, &source);
@@ -494,9 +793,8 @@ fn language_servers_locate_update_operands() {
                 .iter()
                 .find(|d| d["code"] == "SHK-T001")
                 .unwrap_or_else(|| panic!("{exe:?}: {body}: {found:?}"))["range"]["start"];
-            // Every character here is one UTF-16 unit.
             assert_eq!(start["line"], line - 1, "{exe:?}: {body}: {found:?}");
-            assert_eq!(start["character"], column - 1, "{exe:?}: {body}: {found:?}");
+            assert_eq!(start["character"], units, "{exe:?}: {body}: {found:?}");
         }
     }
 }

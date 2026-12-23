@@ -64,7 +64,7 @@ thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -330,11 +330,25 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
 // Key by exact input, so a file changed after preflight cannot pick up
 // another revision's translation.
 pub fn host_source(source: String) -> String {
-    TRANSLATIONS.with_borrow(|map| map.get(&source).cloned().unwrap_or(source))
+    host_origin(&source).0
 }
 
+/// The translation and the pieces of its passes, for `Origin::parse`.
+pub fn host_origin(source: &str) -> (String, String) {
+    TRANSLATIONS.with_borrow(|map| {
+        map.get(source)
+            .cloned()
+            .unwrap_or_else(|| (source.to_owned(), String::new()))
+    })
+}
+
+/// A driver sends the pieces behind the text. An older one sends only text.
 pub fn register_source(original: String, translated: String) {
-    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, translated));
+    let (text, pieces) = translated
+        .rsplit_once('\0')
+        .map_or((translated.as_str(), ""), |(text, pieces)| (text, pieces));
+    let entry = (text.to_owned(), pieces.to_owned());
+    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, entry));
 }
 
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
@@ -523,6 +537,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0opt-disable" => {
             vec![std::env::var("SHIKI_OPT_DISABLE").unwrap_or_default()]
+        }
+        // Tests break the Core of `main` with this, to check how each route
+        // reports a compiler bug.
+        "Fs.read_text" if arg(0)? == "\0core-fault" => {
+            vec![std::env::var("SHIKI_TEST_CORE_FAULT").unwrap_or_default()]
         }
         "Fs.read_text" if arg(0)? == "\0complex-prelude" => {
             vec![shiki_interpreter::ir::prelude::COMPLEX.into()]

@@ -845,9 +845,10 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
     }
   }
   let d = core_opt.optimize(ir.Program { functions, ..good }, "").unwrap_err()
-  assert d.code == "SHK-B001"
+  // Not SHK-B001, which lets `--pipeline auto` try another backend.
+  assert d.code == "SHK-B006"
   assert d.message.starts_with("internal compiler error: ")
-  assert !d.message.contains("TypeMismatch")
+  assert d.message.ends_with(" b0 v0: TypeMismatch(Bool, Int))")
   assert d.at.file == 0 && d.at.start < src.len() && d.at.end <= src.len()
 }
 

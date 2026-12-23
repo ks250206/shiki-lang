@@ -37,6 +37,7 @@ module main
 import lsp
 import cli
 import lexer
+import origin
 import link
 import verify
 import ast
@@ -78,7 +79,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
   }
   if stage == "emit-library-source" {
     let source = await Cli.stdin()?
-    print(lexer.host_source(source).map_err(fn(d) { d.message })?)
+    let (text, pieces) = origin.collect(lexer.host_source_marked(source, origin.markable(source)).map_err(fn(d) { d.message })?)
+    print(text + "\0" + pieces)
     return Ok(())
   }
   if stage == "prepare-host" {

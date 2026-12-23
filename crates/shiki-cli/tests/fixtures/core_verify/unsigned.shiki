@@ -1,0 +1,99 @@
+// The interpreter keeps U64 apart from Int. Native code stores the bits of a
+// U64 in an Int, where a value from 2^63 is negative.
+struct Bits { raw: U64, name: String }
+
+enum Word {
+  Whole(U64),
+  Named { raw: U64 },
+  Nothing,
+}
+
+fn add(xs: Array[U64], ys: Array[U64]) -> Array[U64] { xs + ys }
+
+fn least[T: Ord](a: T, b: T) -> T { if a < b { a } else { b } }
+
+fn main() effects { Console } {
+  let high = (-1.0).to_bits()
+  let zero = 0.0.to_bits()
+  let two = 2.0.to_bits()
+  let one = 5e-324.to_bits()
+  let most = ~zero
+  // Elementwise forms, also with a scalar on either side.
+  println([high] < [zero])
+  println([two] + [two])
+  println([high, two] > [two, high])
+  println([high, zero] <= [high, high])
+  println([zero] >= [most])
+  println([high] - [two])
+  println([high] / [two])
+  println([two] * [one])
+  println([two, zero] + two)
+  println(high - [two, zero])
+  println([high] < two)
+  println(add([two], [two]))
+  println([[two], [zero]] + [[two], [one]])
+  // Scalars.
+  println((high < zero, high > zero, high <= zero, high >= zero, high == high, high != zero))
+  println(two + two)
+  println(most - high)
+  println(most / one)
+  println(most / two)
+  println(most % two)
+  println(most / high)
+  println(most % high)
+  println(two / most)
+  println(two % most)
+  println(high / (one + one + one))
+  println(high % (one + one + one))
+  println((most >> 1, most >> 0, most >> 63, high >> 52, two >> 4))
+  println((high & two, high | one, high ^ two, one << 63))
+  println((two + two).to_f64())
+  println(most.to_f64())
+  println(((one << 63) | (one << 10) | one).to_f64())
+  println(two.to_f64())
+  // Compound assignment, in a variable, an array and a field.
+  let mut n = two
+  n += two
+  println(n)
+  n = n >> 3
+  println(n)
+  n -= one
+  println(n)
+  let mut xs = [two, high]
+  xs[0] += two
+  xs[1] /= two
+  println(xs)
+  let mut b = Bits { raw: two, name: "b" }
+  b.raw += two
+  println(b)
+  let mut bs = [b]
+  bs[0].raw -= two
+  println(bs)
+  let mut rows = [two]
+  rows += [two]
+  println(rows)
+  // Text, inside and outside of other values.
+  println(high)
+  println(high.to_string())
+  println(format("{} {}", high, Some(high)))
+  println((high, "a", 'c', Some("q\"")))
+  println([Whole(high), Named { raw: most }, Nothing])
+  println([Ok(high), Err("no")])
+  println(Map.new().insert("k", high))
+  // Order.
+  println([high, zero, most, two].sorted())
+  println([(high, 1), (zero, 2)].sort_by_key(fn(p: (U64, Int)) { p.0 }))
+  println(Map.new().insert(high, 1).insert(zero, 2))
+  let m = Map.new().insert(high, 1).insert(zero, 2).insert(two, 3)
+  println((m, m.get(high), m.get(zero), m.get(one)))
+  println((m.remove(zero), m.remove(two).remove(high)))
+  println((m.keys().collect(), m.min_key(), m.max_key()))
+  println(m == Map.new().insert(two, 3).insert(zero, 2).insert(high, 1))
+  println(Set.new().insert(high).insert(zero).insert(two).remove(zero))
+  println([high, zero, high].iter().counts())
+  println([zero, two, high].binary_search(two))
+  for i in high..<high + one { println(i) }
+  println(match high { 0 => "zero", x if x > two => "high", _ => "low" })
+  println(least(high, zero))
+  println([high, zero].iter().filter(fn(x) { x > two }).collect())
+}

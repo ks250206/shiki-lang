@@ -2879,6 +2879,7 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyDeque(x) | Ty.TySlice(x) | Ty.TyEnumMap(_, x) => comparable && implemented(st, x, name),
     Ty.TyEnumSet(_) => comparable,
     Ty.TyStrView => comparable || name == "Ord",
+    Ty.TyIter(_) => name == "Display",
     _ => false,
   }
 }
@@ -4117,7 +4118,7 @@ fn comparable(t: Ty) -> Bool {
   }
 }
 
-fn operator_name(op: String) -> String {
+pub fn operator_name(op: String) -> String {
   match op {
     "+" => "Add", "-" => "Sub", "*" => "Mul", "/" => "Div", "%" => "Rem",
     "&" => "BitAnd", "|" => "BitOr", "^" => "BitXor", "<<" => "Shl", ">>" => "Shr",
@@ -4186,6 +4187,41 @@ fn lift(st: St, op: String, x: Ty, y: Ty, site: Span) -> Out {
     return Ok((st, if arithmetic { x } else { Ty.TyBool }))
   }
   Err(fail(st, site, if scientific(x) || scientific(y) { "SHK-T010" } else { "SHK-T001" }, format("operator '{}' is not defined for elements {} and {}", op, types.show(x), types.show(y))))
+}
+
+// The operand and result types of every impl of the operator `op` for `lhs`.
+fn operator_impls(st: St, op: String, lhs: Ty) -> Result[Array[(Ty, Ty)], Problem] {
+  let interface = operator_name(op)
+  let mut found: Array[(Ty, Ty)] = []
+  if !st.g.has_impls || interface == "" {
+    return Ok(found)
+  }
+  for home in 0..<st.g.modules.len() {
+    for i in st.g.modules[home].program.impls {
+      if resolve.interface_name(i) != interface || resolve.canonical(st.g, home, resolve.head(i.target)) != trait_owner(lhs) { continue }
+      let names = resolve.generic_names(i.generics)
+      let values = types.parts(lhs)
+      if names.len() != values.len() { continue }
+      let args = resolve.arguments(i.interface.unwrap())
+      let rhs = if args.is_empty() { lhs } else { types.substitute(resolve.lower(st.g, home, names, args[0])?, names, values) }
+      for (key, ty) in i.associated {
+        if key.text == "Output" {
+          found = found.push((rhs, types.substitute(resolve.lower(st.g, home, names, ty)?, names, values)))
+          break
+        }
+      }
+    }
+  }
+  Ok(found)
+}
+
+// `a op b` by an operator trait: the impl whose operand is exactly `b`.
+fn trait_binary(st: St, op: String, a: Ty, b: Ty, right: Int) -> Result[Option[(St, Ty)], Problem] {
+  for (rhs, output) in operator_impls(st, op, res(st, a))? {
+    if res(st, b) != rhs && !types.has_var(b) { continue }
+    return Ok(Some((unify_at(st, rhs, b, st.arena[right].span)?, output)))
+  }
+  Ok(None)
 }
 
 fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
@@ -4316,25 +4352,8 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     (st, a, b)
   }
   let interface = operator_name(op)
-  if st.g.has_impls && interface != "" {
-    let lhs = res(st, a)
-    for home in 0..<st.g.modules.len() {
-      for i in st.g.modules[home].program.impls {
-        if resolve.interface_name(i) != interface || resolve.canonical(st.g, home, resolve.head(i.target)) != trait_owner(lhs) { continue }
-        let names = resolve.generic_names(i.generics)
-        let values = types.parts(lhs)
-        if names.len() != values.len() { continue }
-        let args = resolve.arguments(i.interface.unwrap())
-        let rhs = if args.is_empty() { lhs } else { types.substitute(resolve.lower(st.g, home, names, args[0])?, names, values) }
-        if res(st, b) != rhs && !types.has_var(b) { continue }
-        let next = unify_at(st, rhs, b, st.arena[right].span)?
-        for (key, ty) in i.associated {
-          if key.text == "Output" {
-            return Ok((next, types.substitute(resolve.lower(st.g, home, names, ty)?, names, values)))
-          }
-        }
-      }
-    }
+  if let Some(found) = trait_binary(st, op, a, b, right)? {
+    return Ok(found)
   }
   let x = res(st, a)
   let y = res(st, b)
@@ -5347,25 +5366,31 @@ fn assign(st: St, e: Expr, op: String) -> Out {
     let (st, result) = lift(st, op.replace("=", ""), resolved, res(st, b), st.arena[id].span)?
     return Ok((unify_at(st, resolved, result, st.arena[id].span)?, if diverges { Ty.TyNever } else { b }))
   }
-  let mut rhs = current
-  if op != "=" {
-    let name = operator_name(op.replace("=", ""))
-    for i in st.g.modules[st.m].program.impls {
-      if resolve.head(i.target) != types.show(resolved) || resolve.interface_name(i) != name { continue }
-      match i.interface {
-        Some(t) => match t.kind { TypeKind.Named(_, args) if args.len() == 1 => { rhs = resolve.lower(st.g, st.m, st.generics, args[0])? }, _ => () },
-        None => (),
-      }
+  let id = c[c.len() - 1]
+  // `v += w` by an operator trait assigns `v + w`. Only the type of `w`
+  // tells several impls apart.
+  let impls = if op == "=" { [] } else { operator_impls(st, op.replace("=", ""), resolved)? }
+  if !impls.is_empty() {
+    let (st, b) = if impls.len() == 1 { expect(st, id, impls[0].0)? } else { expr(st, id)? }
+    if b == Ty.TyNever {
+      return Ok((st, b))
+    }
+    return match trait_binary(st, op.replace("=", ""), resolved, b, id)? {
+      Some((st, result)) => {
+        let st = unify_at(st, resolved, result, st.arena[id].span)?
+        Ok((witness(st, resolved, st.arena[id].span.end), if diverges { Ty.TyNever } else { res(st, b) }))
+      },
+      None => Err(invalid(st, target.span, op, current)),
     }
   }
-  let (st, actual) = expect(st, c[c.len() - 1], rhs)?
+  let (st, actual) = expect(st, id, current)?
   if op != "=" {
     let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
     if !compound && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
       return Err(invalid(st, target.span, op, current))
     }
   }
-  let st = if op == "=" { st } else { witness(st, resolved, st.arena[c[c.len() - 1]].span.end) }
+  let st = if op == "=" { st } else { witness(st, resolved, st.arena[id].span.end) }
   Ok((st, if diverges { Ty.TyNever } else { actual }))
 }
 

@@ -20,6 +20,7 @@ import dump
 import format as fmt
 import link
 import lexer
+import origin
 import lower
 import native_clif
 import native_formats
@@ -145,14 +146,15 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
 
 // Register all modules before any backend handoff. The host uses these
 // only when it must reparse a program, never to rewrite a file on disk.
-async fn prepare_host(sources: Array[(String, String)], normalized: Array[(String, String)]) -> Result[Bool, String] effects { Async, FileSystem } {
+async fn prepare_host(sources: Array[(String, String)], adapted: check.Adapted) -> Result[Bool, String] effects { Async, FileSystem } {
   let mut changed = false
   for (i, (_, source)) in sources.iter().enumerate() {
     // Leave malformed input to check_package for original byte spans and JSON.
-    let translated = match lexer.host_source(normalized[i].1) { Ok(s) => s, Err(_) => continue }
+    let text = adapted.files[i].1
+    let (translated, pieces) = match lexer.host_source_marked(text, origin.markable(text)) { Ok(s) => origin.collect(s), Err(_) => continue }
     if translated != source && (await Fs.read_text("\0version")).is_ok() {
       changed = true
-      await Fs.write_text("\0host-source:" + source, translated)?
+      await Fs.write_text("\0host-source:" + source, translated + "\0" + adapted.origins[i] + "|" + pieces)?
     }
   }
   Ok(changed)
@@ -168,15 +170,14 @@ pub async fn host_request() -> Result[Unit, String] effects { Async, FileSystem 
 }
 
 async fn translate_host(sources: Array[(String, String)]) -> Result[Bool, String] effects { Async, FileSystem } {
-  let (normalized, problems) = check.host_sources(sources)
-  await register_host(sources, normalized, problems)
+  await register_host(sources, check.host_sources(sources))
 }
 
-async fn register_host(sources: Array[(String, String)], normalized: Array[(String, String)], problems: Array[resolve.Problem]) -> Result[Bool, String] effects { Async, FileSystem } {
-  let changed = await prepare_host(sources, normalized)?
-  if !problems.is_empty() {
+async fn register_host(sources: Array[(String, String)], adapted: check.Adapted) -> Result[Bool, String] effects { Async, FileSystem } {
+  let changed = await prepare_host(sources, adapted)?
+  if !adapted.problems.is_empty() {
     let mut lines: Array[String] = []
-    for p in problems {
+    for p in adapted.problems {
       lines = lines.push("[" + sourcemap.quote(p.code) + "," + p.at.file.to_string() + "," + p.at.start.to_string() + "," + p.at.end.to_string() + "," + sourcemap.quote(p.message) + "]")
     }
     await Fs.write_text("\0host-diagnostics", "[" + lines.join(",") + "]")?
@@ -298,7 +299,7 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   if !host {
     return false
   }
-  let (normalized, problems) = check.host_sources(pkg.sources)
+  let adapted = check.host_sources(pkg.sources)
   if d.code != "SHK-B001" && d.code != "SHK-I002" {
     if d.message.contains("dyn ") {
       return false
@@ -306,14 +307,14 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
     let file = d.at.file
     if file >= 0 && file < pkg.sources.len() {
       let source = pkg.sources[file].1
-      if !problems.is_empty() || normalized[file].1 != source || stage2_syntax(source) {
+      if !adapted.problems.is_empty() || adapted.files[file].1 != source || stage2_syntax(source) {
         return false
       }
     }
   }
   // Host-only intrinsics can prevent checking a library body. Retain
   // bindings from the other functions before delegating to the seed.
-  if (await register_host(pkg.sources, normalized, problems)).is_err() {
+  if (await register_host(pkg.sources, adapted)).is_err() {
     return false
   }
   true
@@ -339,7 +340,7 @@ async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } 
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  d.code == "SHK-B001" && (d.message == "unsupported Core prelude assertion_message" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
+  d.code == "SHK-B001" && (d.message == "unsupported Core prelude assertion_message" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core prelude unsigned_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 
 async fn service(name: String, flags: Array[String]) -> Result[Unit, String] effects { Async, Console, Process } {
@@ -766,7 +767,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
       Ok((checked, normalized)) => {
         if !device { translated = await prepare_host(pkg.sources, normalized)? }
-        bound = normalized
+        bound = normalized.files
         if backend == "jit" && action == "run" {
           if let Some(main) = async_legacy.async_main(checked) {
             if let Ok(program) = async_legacy.specialize(checked, main) {
@@ -980,6 +981,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let lowered = match lowered {
       Ok(p) if (backend == "jit" || device) && shapes.uses_tasks(p) => Err(native_problem("async tasks outside --target native")),
       result => result,
+    }
+    // Only a test sets this fault. The standalone compiler never has one.
+    let lowered = match (lowered, await Fs.read_text("\0core-fault")) {
+      (Ok(p), Ok("main-result")) => core_opt.sabotage(p),
+      (result, _) => result,
     }
     let program = match lowered {
       Ok(p) => p,

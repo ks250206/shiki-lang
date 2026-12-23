@@ -57,6 +57,9 @@ thread_local! {
     static REJECTION: std::cell::RefCell<Option<Rejection>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The self-hosted compiler generated invalid Core.
+const INTERNAL: &str = "SHK-B006";
+
 pub fn take_rejection() -> Option<Rejection> {
     REJECTION.take()
 }
@@ -159,9 +162,11 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
         let rejection: Rejection = serde_json::from_str(problem)?;
         // The bootstrap checker can miss valid host declarations. Even Core
         // and object builds need a full check before classifying these errors.
-        let recheck = !matches!(rejection.code.as_str(), "SHK-B001" | "SHK-I002");
+        let recheck = !matches!(rejection.code.as_str(), "SHK-B001" | "SHK-I002" | INTERNAL);
+        // A compiler bug is final. Another backend would only hide it.
+        let internal = rejection.code == INTERNAL;
         let object = object || object_output(Path::new(out));
-        if recheck || (*requested == "auto" && !object) {
+        if recheck || (*requested == "auto" && !object && !internal) {
             if STAGE2_ARGS.with_borrow(Option::is_some) {
                 REJECTION.set(Some(rejection));
                 HOST_REQUIRED.set(true);
@@ -172,8 +177,8 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
                 return Ok(reply);
             }
         }
-        if recheck {
-            // Standalone compiler without a parent checker.
+        if recheck || internal {
+            // Standalone compiler without a parent checker, or its own bug.
             if json {
                 eprintln!("{problem}");
             } else {

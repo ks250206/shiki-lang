@@ -1555,6 +1555,31 @@ impl Value {
             Self::Record(name, fields, _) if exact_kind(name).is_some() => {
                 f.write_str(exact_text(fields))
             }
+            // The Core prelude keeps a Map or a Set in a balanced tree.
+            Self::Record(name, fields, _)
+                if matches!(
+                    name.as_ref(),
+                    "<prelude>::WgMap"
+                        | "std::wasmgc_prelude::WgMap"
+                        | "<prelude>::WgSet"
+                        | "std::wasmgc_prelude::WgSet"
+                ) =>
+            {
+                let map = name.ends_with("WgMap");
+                f.write_str(if map { "Map{" } else { "Set{" })?;
+                let mut first = true;
+                show_tree(f, &fields["root"], map, &mut first)?;
+                f.write_str("}")
+            }
+            // The Core prelude's iterator holds two closures.
+            Self::Record(name, ..)
+                if matches!(
+                    name.as_ref(),
+                    "<prelude>::WgIter" | "std::wasmgc_prelude::WgIter"
+                ) =>
+            {
+                f.write_str("<iterator>")
+            }
             Self::Record(name, fields, _) => {
                 // Core represents a quantity by its SI value and a unit label (ADR 0288).
                 if let Some(unit) = name.strip_prefix(QUANTITY)
@@ -1599,6 +1624,26 @@ impl Value {
             }
         }
     }
+}
+
+/// The entries of a prelude tree `WgNode(height, size, key, value, left,
+/// right)` in order. The tree is balanced, so its depth stays small.
+fn show_tree(f: &mut fmt::Formatter<'_>, tree: &Value, map: bool, first: &mut bool) -> fmt::Result {
+    let Value::Variant(_, args, _) = tree else {
+        return Ok(());
+    };
+    let [_, _, key, value, left, right] = &args[..] else {
+        return Ok(());
+    };
+    show_tree(f, left, map, first)?;
+    if !std::mem::take(first) {
+        f.write_str(", ")?;
+    }
+    write!(f, "{}", Nested(key))?;
+    if map {
+        write!(f, ": {}", Nested(value))?;
+    }
+    show_tree(f, right, map, first)
 }
 
 fn overflow(span: Span) -> Diagnostic {
