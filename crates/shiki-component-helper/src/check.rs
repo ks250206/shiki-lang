@@ -84,6 +84,11 @@ fn check_with(bytes: &[u8], limits: &Limits, features: WasmFeatures) -> Result<(
                 for f in functions {
                     match f.map_err(invalid)? {
                         CanonicalFunction::Lift { .. } | CanonicalFunction::Lower { .. } => {}
+                        // The component defines every resource itself: an
+                        // import of one is refused.
+                        CanonicalFunction::ResourceNew { .. }
+                        | CanonicalFunction::ResourceRep { .. }
+                        | CanonicalFunction::ResourceDrop { .. } => {}
                         _ => {
                             return fail(
                                 "builtin",

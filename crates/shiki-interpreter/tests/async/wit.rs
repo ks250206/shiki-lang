@@ -458,8 +458,25 @@ fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
             ["library.wit:2:", "WIT imports are not supported"],
         ),
         (
-            "world w { export i: interface { resource r; } export f: func(); export j: interface { resource s; f: func(x: s); } }",
-            ["library.wit:2:", "#679"],
+            "world w { resource r; export f: func(x: r); }",
+            [
+                "library.wit:2:20: ",
+                "WIT imports are not supported: resource 'r' of import",
+            ],
+        ),
+        (
+            "interface i { resource r; } world w { use i.{r}; export f: func() -> option<r>; }",
+            [
+                "library.wit:2:24: ",
+                "WIT imports are not supported: resource 'r' of import a:b/i",
+            ],
+        ),
+        (
+            "world w { export i: interface { resource r; f: func() -> tuple<r, option<list<r>>>; } }",
+            [
+                "library.wit:2:",
+                "unsupported WIT resource inside a list, record or variant",
+            ],
         ),
         (
             "world w { export kv: interface { get: func(); } export kv-get: func(); }",
@@ -509,6 +526,8 @@ fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
         json!({"engine":"wasmi"}),
         json!({"engine":"wasmtime"}),
         json!({"engine":"wasmtime", "helper":absolute, "fuel":100_000_000_000u64}),
+        json!({"engine":"wasmtime", "max_sessions":32, "max_resources":65535}),
+        json!({"engine":"wasmtime", "max_sessions":0, "max_resources":null}),
     ] {
         grant(ok).unwrap();
     }
@@ -531,6 +550,26 @@ fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
         (
             json!({"engine":"wasmtime", "fuel":100_000_000_001u64}),
             "expected 'fuel'",
+        ),
+        (
+            json!({"max_sessions":1}),
+            "'max_sessions' and 'max_resources' of a WIT module need \"engine\": \"wasmtime\"",
+        ),
+        (
+            json!({"engine":"wasmi", "max_resources":0}),
+            "need \"engine\": \"wasmtime\"",
+        ),
+        (
+            json!({"engine":"wasmtime", "max_sessions":33}),
+            "max_sessions",
+        ),
+        (
+            json!({"engine":"wasmtime", "max_sessions":-1}),
+            "invalid value",
+        ),
+        (
+            json!({"engine":"wasmtime", "max_resources":65536}),
+            "max_resources",
         ),
         (json!({"engin":"wasmtime"}), "unknown field `engin`"),
     ] {

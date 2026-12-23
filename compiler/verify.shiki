@@ -1098,6 +1098,11 @@ fn scientific(p: ir.Program, name: String, args: Array[ir.Ty], t: ir.Ty) -> Bool
 // structural intrinsics (ADR 0288).
 fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[Int], t: ir.Ty, result: Int) -> Array[Report] {
   let r = Some(result)
+  if name == ir.CELL_SET {
+    let item = match args.get(0) { Some(v) => match peek(c, v) { Some(ir.Ty.Adt(_, items)) if items.len() == 1 => items[0], _ => ir.Ty.Never }, None => ir.Ty.Never }
+    let cell = match args.get(0) { Some(v) => peek(c, v).unwrap_or(ir.Ty.Never), None => ir.Ty.Never }
+    return args_against(c, b, position, args, [cell, item], r).concat(same(r, ir.Ty.Unit, t))
+  }
   if let Some((width, op)) = ir.component_integer(name) {
     let mut carrier = ir.Ty.Int
     if width.ends_with("128") {

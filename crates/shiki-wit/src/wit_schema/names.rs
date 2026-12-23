@@ -12,6 +12,30 @@ pub fn ident(name: &str) -> String {
     }
 }
 
+/// The Shiki function that stands for a WIT function (ADR 0364, section 6).
+/// `bucket_new` is the constructor of `bucket`, and `bucket_open` a static
+/// function. A method belongs to the type `BucketRef`, which comes first.
+pub fn callee(function: &str) -> (Option<String>, String) {
+    let Some((kind, name)) = function.strip_prefix('[').and_then(|f| f.split_once(']')) else {
+        return (None, ident(function));
+    };
+    match (kind, name.split_once('.')) {
+        ("method", Some((resource, member))) => (Some(borrowed_name(resource)), ident(member)),
+        (_, Some((resource, member))) => (None, resource_function(resource, member)),
+        _ => (None, resource_function(name, "new")),
+    }
+}
+
+/// A module function of a resource, such as `bucket_drop`.
+pub fn resource_function(resource: &str, member: &str) -> String {
+    ident(&format!("{resource}-{member}"))
+}
+
+/// The type of `borrow<resource>`.
+pub fn borrowed_name(resource: &str) -> String {
+    type_name(resource) + "Ref"
+}
+
 fn pascal(name: &str) -> String {
     let mut out = String::new();
     for word in name.split('-').filter(|w| !w.is_empty()) {
@@ -184,21 +208,30 @@ pub(super) fn collisions(schema: &Schema) -> Vec<Problem> {
         }
     };
     for (direction, item, _) in &schema.items {
-        let functions = schema
-            .functions
-            .iter()
-            .filter(|f| {
-                f.key.direction == *direction && f.key.item == *item && f.resource.is_none()
-            })
-            .map(|f| {
-                (
-                    f.key.function.as_str(),
-                    ident(&f.key.function),
-                    f.location.clone(),
-                )
-            })
-            .collect();
-        check(format!("{direction} {item}"), functions);
+        let mut scopes = BTreeMap::<Option<String>, Vec<_>>::new();
+        for f in &schema.functions {
+            if f.key.direction == *direction && f.key.item == *item {
+                let (owner, name) = callee(&f.key.function);
+                let found = (f.key.function.as_str(), name, f.location.clone());
+                scopes.entry(owner).or_default().push(found);
+            }
+        }
+        // Each resource also has a function that drops it.
+        for t in &schema.types {
+            if let (super::Kind::Resource, Some(n)) = (&t.kind, &t.name)
+                && (n.direction, &n.owner) == (*direction, item)
+            {
+                let name = resource_function(&n.name, "drop");
+                let found = (n.name.as_str(), name, t.location.clone());
+                scopes.entry(None).or_default().push(found);
+            }
+        }
+        for (owner, names) in scopes {
+            let of = owner.map_or(String::new(), |owner| {
+                format!("the methods of '{owner}' in ")
+            });
+            check(format!("{of}{direction} {item}"), names);
+        }
     }
     let mut owners = BTreeMap::<_, Vec<_>>::new();
     for t in &schema.types {
@@ -208,6 +241,13 @@ pub(super) fn collisions(schema: &Schema) -> Vec<Problem> {
                 type_name(&n.name),
                 t.location.clone(),
             ));
+            if matches!(t.kind, super::Kind::Resource) {
+                owners.entry((n.direction, &n.owner)).or_default().push((
+                    n.name.as_str(),
+                    borrowed_name(&n.name),
+                    t.location.clone(),
+                ));
+            }
         }
     }
     for ((direction, item), types) in owners {

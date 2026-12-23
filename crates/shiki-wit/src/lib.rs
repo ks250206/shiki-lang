@@ -8,6 +8,7 @@ mod decode;
 mod helper;
 mod interface;
 mod runtime;
+mod session;
 pub mod spawning;
 mod wire;
 pub mod wit_schema;
@@ -16,9 +17,10 @@ pub use data::{RAW_BYTES, Type};
 pub use helper::Sessions;
 pub use interface::Interface;
 use serde::Deserialize;
+pub use session::{CLOSE, OPEN};
 use std::{
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 use wit_schema::{Direction, Limits, Schema};
@@ -34,7 +36,16 @@ pub trait Cancel {
     /// When the caller asked for it. The time that a helper has left to stop
     /// begins then, and not when a thread of this crate sees the request.
     fn cancelled(&self) -> Option<Instant>;
+
+    /// The same for the task that opened a session, after the call that opened
+    /// it. `None` means that nothing can cancel the task.
+    fn watch(&self) -> Option<Watch> {
+        None
+    }
 }
+
+/// Asks again and again, from another thread.
+pub type Watch = Box<dyn Fn() -> Option<Instant> + Send + Sync>;
 
 impl Cancel for OnceLock<Instant> {
     fn cancelled(&self) -> Option<Instant> {
@@ -55,7 +66,13 @@ pub struct Grant {
 /// ADR 0364 section 7. Neither engine is a fallback for the other.
 enum Engine {
     Wasmi,
-    Wasmtime { helper: Option<PathBuf>, fuel: u64 },
+    Wasmtime {
+        helper: Option<PathBuf>,
+        fuel: u64,
+        /// Both are 0 without an entry in the policy, which denies sessions.
+        max_sessions: usize,
+        max_resources: u32,
+    },
 }
 
 /// The policy as written.
@@ -69,6 +86,8 @@ struct Entry {
     engine: EngineName,
     helper: Option<PathBuf>,
     fuel: Option<u64>,
+    max_sessions: Option<u64>,
+    max_resources: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -80,6 +99,9 @@ enum EngineName {
 }
 
 const MAX_FUEL: u64 = 100_000_000_000;
+/// Every session has a process.
+const MAX_SESSIONS: u64 = 32;
+const MAX_RESOURCES: u64 = 65_535;
 
 impl TryFrom<Entry> for Grant {
     type Error = String;
@@ -89,6 +111,9 @@ impl TryFrom<Entry> for Grant {
                 return Err(
                     "'helper' and 'fuel' of a WIT module need \"engine\": \"wasmtime\"".into(),
                 );
+            }
+            EngineName::Wasmi if e.max_sessions.is_some() || e.max_resources.is_some() => {
+                return Err("'max_sessions' and 'max_resources' of a WIT module need \"engine\": \"wasmtime\"".into());
             }
             EngineName::Wasmi => Engine::Wasmi,
             EngineName::Wasmtime => {
@@ -107,9 +132,15 @@ impl TryFrom<Entry> for Grant {
                 if !(1..=MAX_FUEL).contains(&fuel) {
                     return Err(format!("expected 'fuel' of a WIT module in 1..={MAX_FUEL}"));
                 }
+                let count = |name: &str, value: Option<u64>, max: u64| match value.unwrap_or(0) {
+                    n if n <= max => Ok(n),
+                    _ => Err(format!("expected '{name}' of a WIT module in 0..={max}")),
+                };
                 Engine::Wasmtime {
                     helper: e.helper,
                     fuel,
+                    max_sessions: count("max_sessions", e.max_sessions, MAX_SESSIONS)? as usize,
+                    max_resources: count("max_resources", e.max_resources, MAX_RESOURCES)? as u32,
                 }
             }
         };
@@ -119,6 +150,44 @@ impl TryFrom<Entry> for Grant {
             exports: e.exports,
             engine,
         })
+    }
+}
+
+/// The types of one world, from its files.
+struct Contract {
+    schema: Arc<Schema>,
+    interface: Interface,
+}
+
+impl Contract {
+    /// The names are literal here, versions included. Wasmtime by itself would
+    /// accept a compatible version (ADR 0365).
+    fn conform(&self, component: &Schema, name: &str) -> Result<()> {
+        let row = self
+            .schema
+            .functions
+            .iter()
+            .find(|row| row.key.direction == Direction::Export && row.key.canonical() == name)
+            .ok_or("missing WIT export")?;
+        self.schema
+            .conform_function(component, &row.key)
+            .map_err(|e| format!("WIT component signature mismatch: {e}"))?;
+        Ok(())
+    }
+}
+
+fn check_types(f: &interface::Function, params: &[Type], result: Option<&Type>) -> Result<()> {
+    let matches = f.params.len() == params.len()
+        && f.params.iter().zip(params).all(|(p, t)| p.ty.matches(t))
+        && match (&f.output, result) {
+            (Some(ty), Some(t)) => ty.matches(t),
+            (None, None) => true,
+            _ => false,
+        };
+    if matches {
+        Ok(())
+    } else {
+        Err(data::mismatch())
     }
 }
 
@@ -136,58 +205,76 @@ impl Grant {
         deadline: Instant,
         call: &Call<'_>,
     ) -> Result<Vec<u8>> {
-        if !self.exports.iter().any(|f| f == call.function) {
+        match call.function {
+            OPEN => return self.open(control, sessions, deadline, call),
+            CLOSE => {
+                let ([ty], None) = (call.params, call.result) else {
+                    return Err(data::mismatch());
+                };
+                let handle = data::session(ty, call.args).ok_or_else(data::mismatch)?;
+                let world = Some(call.world);
+                sessions.table.close(control, deadline, world, handle)?;
+                return Ok(Vec::new());
+            }
+            _ => {}
+        }
+        // Whoever owns a resource can always drop it.
+        let function = call.function.rsplit('#').next().unwrap_or(call.function);
+        if !function.starts_with(wire::DROP) && !self.exports.iter().any(|f| f == call.function) {
             return Err(denied(call.result.is_some()).into());
         }
-        // The policy key is a canonical world ID, so it also selects the
-        // world. Only the command line accepts a short name.
-        let (path, world) = (self.interface.clone(), call.world.to_owned());
-        let load = move || {
-            let schema = Schema::load_exact(&path, &world, &Limits::CALL)?;
-            let interface = Interface::new(&schema)?;
-            Ok((schema, interface))
+        // A session comes before the arguments of the function.
+        let session = call
+            .params
+            .first()
+            .and_then(|ty| data::session(ty, call.args));
+        let live = session.map(|handle| -> Result<_> {
+            let live = sessions.table.find(handle)?;
+            live.belongs(Some(call.world))?;
+            Ok((handle, live))
+        });
+        let contract = match &live {
+            Some(Ok((_, live))) => live.contract.clone(),
+            _ => self.contract(control, deadline, call.world)?,
         };
-        let (schema_of_wit, interface) = match &self.engine {
-            Engine::Wasmi => load()?,
-            Engine::Wasmtime { .. } => helper::within(control, deadline, load)?,
-        };
-        let f = interface
-            .functions
-            .iter()
-            .find(|f| f.name == call.function)
+        let f = contract
+            .interface
+            .function(call.function)
             .ok_or("missing WIT export")?;
-        if f.params.len() != call.params.len()
-            || !f
-                .params
-                .iter()
-                .zip(call.params)
-                .all(|(p, t)| p.ty.matches(t))
-            || match (&f.output, call.result) {
-                (Some(ty), Some(t)) => !ty.matches(t),
-                (None, None) => false,
-                _ => true,
-            }
+        if let Some(live) = live
+            && call.params.len() == f.params.len() + 1
         {
-            return Err("WIT type mismatch".into());
+            let (handle, live) = live?;
+            check_types(f, &call.params[1..], call.result)?;
+            if !function.starts_with(wire::DROP) {
+                contract.conform(&live.component, &f.name)?;
+            }
+            let rest = Call {
+                params: &call.params[1..],
+                args: &call.args[data::SESSION_BYTES..],
+                ..*call
+            };
+            let input = data::encode(f, &rest, Some(handle))?;
+            let output =
+                sessions
+                    .table
+                    .enter(control, deadline, (handle, &live), &f.name, &input)?;
+            return data::decode(f, call.result, &output, Some(handle));
         }
-        let Engine::Wasmtime { helper, fuel } = &self.engine else {
+        if f.uses_resources() {
+            return Err(format!("WIT function '{}' needs a session", f.name).into());
+        }
+        check_types(f, call.params, call.result)?;
+        let Engine::Wasmtime { helper, fuel, .. } = &self.engine else {
             let bytes = read(&self.module, 4 * 1024 * 1024)?;
-            return runtime::run(control, &bytes, &interface, f, call);
+            return runtime::run(control, &bytes, &contract.interface, f, call);
         };
-        let input = data::encode(f, call)?;
+        let input = data::encode(f, call, None)?;
         let (path, name, types_of) = (self.module.clone(), f.name.clone(), sessions.types());
+        let checked = contract.clone();
         let bytes = helper::within(control, deadline, move || {
             let bytes = read(&path, wire::MODULE_BYTES)?;
-            // The names are literal here, versions included. Wasmtime by
-            // itself would accept a compatible version (ADR 0365).
-            let row = schema_of_wit
-                .functions
-                .iter()
-                .find(|row| row.key.direction == Direction::Export && row.key.canonical() == name)
-                .ok_or("missing WIT export")?;
-            schema_of_wit
-                .conform_function(&*types_of.get(&bytes)?, &row.key)
-                .map_err(|e| format!("WIT component signature mismatch: {e}"))?;
+            checked.conform(&*types_of.get(&bytes)?, &name)?;
             Ok(bytes)
         })?;
         let output = sessions.call(
@@ -202,11 +289,79 @@ impl Grant {
                 fuel: *fuel,
             },
         )?;
-        data::decode(f, call.result, &output)
+        data::decode(f, call.result, &output, None)
+    }
+
+    /// The policy key is a canonical world ID, so it also selects the world.
+    /// Only the command line accepts a short name.
+    fn contract(
+        &self,
+        control: &dyn Cancel,
+        deadline: Instant,
+        world: &str,
+    ) -> Result<Arc<Contract>> {
+        let (path, world) = (self.interface.clone(), world.to_owned());
+        let load = move || {
+            let schema = Schema::load_exact(&path, &world, &Limits::CALL)?;
+            let interface = Interface::new(&schema)?;
+            let schema = Arc::new(schema);
+            Ok(Arc::new(Contract { schema, interface }))
+        };
+        match &self.engine {
+            Engine::Wasmi => load(),
+            Engine::Wasmtime { .. } => helper::within(control, deadline, load),
+        }
+    }
+
+    fn open(
+        &self,
+        control: &dyn Cancel,
+        sessions: &Sessions,
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> Result<Vec<u8>> {
+        let Engine::Wasmtime {
+            helper,
+            fuel,
+            max_sessions: max_sessions @ 1..,
+            max_resources,
+        } = &self.engine
+        else {
+            return Err("permission denied: Wit.call session".into());
+        };
+        let ([], Some(true)) = (call.params, call.result.map(data::is_session)) else {
+            return Err(data::mismatch());
+        };
+        let contract = self.contract(control, deadline, call.world)?;
+        let (path, types_of) = (self.module.clone(), sessions.types());
+        let (bytes, component) = helper::within(control, deadline, move || {
+            let bytes = read(&path, wire::MODULE_BYTES)?;
+            let types = types_of.get(&bytes)?;
+            Ok((bytes, types))
+        })?;
+        let opening = session::Opening {
+            world: call.world,
+            contract,
+            component,
+            fuel: *fuel,
+            max_sessions: *max_sessions,
+        };
+        let start = helper::Start {
+            helper: helper.as_deref(),
+            component: &bytes,
+            exports: &self.exports,
+            fuel: *fuel,
+            max_resources: *max_resources,
+        };
+        let handle = sessions.table.open(control, deadline, opening, || {
+            sessions.open(control, deadline, &start)
+        })?;
+        Ok(handle.to_le_bytes().into())
     }
 }
 
 /// `result` is `None` for `Wit.call_unit`.
+#[derive(Clone, Copy)]
 pub struct Call<'a> {
     pub world: &'a str,
     pub function: &'a str,

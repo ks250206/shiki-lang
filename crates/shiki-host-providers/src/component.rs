@@ -10,7 +10,9 @@ use crate::{
     guard, put,
 };
 use serde::Deserialize;
-use shiki_wit::{Call, Cancel, Grant, MAX_CALLS, RAW_BYTES, Sessions, Type, denied, spawning};
+use shiki_wit::{
+    Call, Cancel, Grant, MAX_CALLS, RAW_BYTES, Sessions, Type, Watch, denied, spawning,
+};
 use std::{
     any::Any,
     collections::{BTreeMap, VecDeque},
@@ -82,6 +84,8 @@ struct Work {
 struct Job {
     cancelled: OnceLock<Instant>,
     outcome: Mutex<Outcome>,
+    /// When the tasks around the call were cancelled, after its first poll.
+    tasks: OnceLock<Vec<Arc<OnceLock<Instant>>>>,
 }
 
 enum Outcome {
@@ -96,6 +100,7 @@ impl Job {
         Arc::new(Self {
             cancelled: OnceLock::new(),
             outcome: Mutex::new(outcome),
+            tasks: OnceLock::new(),
         })
     }
 }
@@ -104,6 +109,18 @@ impl Cancel for Work {
     fn cancelled(&self) -> Option<Instant> {
         let both = [&self.job.cancelled, &self.provider.closed];
         both.into_iter().filter_map(OnceLock::get).min().copied()
+    }
+
+    /// The task can also give up the call before it has the result.
+    fn watch(&self) -> Option<Watch> {
+        let job = self.job.clone();
+        Some(Box::new(move || {
+            let tasks = job.tasks.get().into_iter().flatten();
+            let consumed = matches!(*lock(&job.outcome), Outcome::Consumed);
+            let given_up = (!consumed).then(|| job.cancelled.get()).flatten();
+            let cancelled = tasks.filter_map(|stop| stop.get());
+            cancelled.chain(given_up).min().copied()
+        }))
     }
 }
 
@@ -375,6 +392,8 @@ pub unsafe extern "C" fn shiki_host_v2_component_poll(
             let Some(Ticket(job)) = body.downcast_ref() else {
                 return Err(INVALID);
             };
+            let job = job.clone();
+            job.tasks.get_or_init(|| state.stops(task));
             let mut outcome = lock(&job.outcome);
             match std::mem::replace(&mut *outcome, Outcome::Consumed) {
                 Outcome::Completed(result) => return Ok(result),
@@ -817,8 +836,20 @@ mod tests {
     #[test]
     fn the_policy_follows_the_rules_of_the_interpreter() {
         let _alone = lock(&ALONE);
-        assert_eq!(open(&policy("")), OK);
+        for good in [
+            "",
+            r#","engine":"wasmtime","max_sessions":32,"max_resources":65535"#,
+            r#","engine":"wasmtime","max_sessions":0,"max_resources":null"#,
+        ] {
+            assert_eq!(open(&policy(good)), OK, "{good}");
+        }
         for bad in [
+            r#","max_sessions":1"#,
+            r#","engine":"wasmi","max_resources":0"#,
+            r#","engine":"wasmtime","max_sessions":33"#,
+            r#","engine":"wasmtime","max_sessions":-1"#,
+            r#","engine":"wasmtime","max_sessions":01"#,
+            r#","engine":"wasmtime","max_resources":65536"#,
             r#","engine":"wasmer""#,
             r#","helper":"/bin/x""#,
             r#","fuel":1"#,

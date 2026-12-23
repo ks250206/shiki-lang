@@ -207,6 +207,8 @@ struct Task {
     /// Wakes the thread of a running task that waits for I/O, so that it
     /// sees a cancellation at once.
     interrupt: Option<std::task::Waker>,
+    /// When the task was cancelled, for work that outlives the task's wait.
+    stopped: Option<Arc<OnceLock<Instant>>>,
 }
 
 #[derive(Default)]
@@ -499,6 +501,7 @@ impl State {
             out: vec![],
             wake: None,
             interrupt: None,
+            stopped: None,
         });
         let group = self.group(parent);
         group.children.push(child);
@@ -617,6 +620,21 @@ impl State {
         })
     }
 
+    /// When `id` and the tasks that wait for it are cancelled, one for each. A
+    /// task that has ended is never cancelled.
+    pub fn stops(&mut self, mut id: u64) -> Vec<Arc<OnceLock<Instant>>> {
+        let mut all = Vec::new();
+        while let Some(task) = self.tasks.get_mut(id) {
+            let stopped = task.stopped.get_or_insert_default();
+            if task.cancelled {
+                stopped.get_or_init(Instant::now);
+            }
+            all.push(stopped.clone());
+            id = task.parent;
+        }
+        all
+    }
+
     /// The thread of `id` waits for I/O inside a synchronous call. Another
     /// one may take its place until `resumed`.
     pub fn waiting(&mut self, id: u64, waker: std::task::Waker) {
@@ -708,6 +726,9 @@ impl State {
             return;
         }
         task.cancelled = true;
+        if let Some(stopped) = &task.stopped {
+            stopped.get_or_init(Instant::now);
+        }
         let external = task.external;
         self.cancel_external(external);
         let task = self.task(id);
@@ -1281,6 +1302,7 @@ pub fn open(callbacks: Callbacks, workers: usize) -> Option<u64> {
         out: vec![],
         wake: None,
         interrupt: None,
+        stopped: None,
     };
     Some(state.tasks.insert(root))
 }

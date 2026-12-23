@@ -1,0 +1,328 @@
+module owners
+
+// ADR 0364, section 6. The owners of WIT resources. A value whose type
+// contains `own` has one owner at a time. `lower` puts each binding of such a
+// value on the stack of `defer` with a flag that says whether it still owns
+// the value. Reading the binding as a value clears the flag, and every exit
+// drops what is left, in reverse order. Nothing here runs unless the program
+// has a WIT contract with resources.
+import cfg
+import cfg.{State, Binding}
+import dump
+import hir
+import ir
+import ir.{Op, Ty, Exit, Literal}
+import mono
+import resolve
+import resolve.{Problem}
+import verify
+
+// The key of the flag of the local with the index i is FLAG - i.
+const FLAG: Int = -2000000000
+// The key of a value that has no name.
+const UNNAMED: Int = -1999999999
+const DEPTH: Int = 24
+
+pub fn any(p: hir.Package) -> Bool { !p.resources.is_empty() }
+
+// The resource that `t` owns directly, or -1.
+fn resource(p: hir.Package, t: Ty) -> Int {
+  if let Ty.Adt(id, _) = t {
+    for (k, r) in p.resources.iter().enumerate() {
+      if p.table.ids.get(r.owner) == Some(id) {
+        return k
+      }
+    }
+  }
+  -1
+}
+
+fn members(p: hir.Package, t: Ty) -> Array[Array[Ty]] {
+  match t {
+    Ty.Adt(id, args) => match p.table.items[id].shape {
+      ir.Shape.Record(fs) => [fs.iter().map(fn(f: ir.Field) { verify.subst(f.ty, args) }).collect()],
+      ir.Shape.Enum(vs) => vs.iter().map(fn(v: ir.Variant) { v.fields.iter().map(fn(f: ir.Field) { verify.subst(f.ty, args) }).collect() }).collect(),
+    },
+    _ => [],
+  }
+}
+
+fn collect(p: hir.Package, t: Ty, seen: Array[Ty], found: Array[Int]) -> (Array[Ty], Array[Int]) {
+  let k = resource(p, t)
+  if k >= 0 {
+    return (seen, if found.contains(k) { found } else { found.push(k) })
+  }
+  let mut seen = seen
+  let mut found = found
+  match t {
+    Ty.Adt(_, _) => {
+      if seen.contains(t) || seen.len() > 256 {
+        return (seen, found)
+      }
+      seen = seen.push(t)
+      for group in members(p, t) {
+        for part in group {
+          let (next, more) = collect(p, part, seen, found)
+          seen = next
+          found = more
+        }
+      }
+    },
+    _ => {},
+  }
+  (seen, found)
+}
+
+pub fn holds(p: hir.Package, t: Ty) -> Bool {
+  match t {
+    Ty.Adt(_, _) => any(p) && !collect(p, t, [], []).1.is_empty(),
+    _ => false,
+  }
+}
+
+// Whether `t` is the type of a borrowed resource.
+pub fn borrowed(p: hir.Package, t: Ty) -> Bool {
+  match t {
+    Ty.Adt(id, _) => p.resources.iter().any(fn(r: hir.Resource) { p.table.ids.get(r.reference) == Some(id) }),
+    _ => false,
+  }
+}
+
+// The effects of dropping a value of the type `t`.
+fn labels(p: hir.Package, t: Ty) -> Array[String] {
+  let mut out: Array[String] = []
+  for k in collect(p, t, [], []).1 {
+    let r = p.resources[k]
+    if r.drop < 0 { continue }
+    for label in p.functions[r.drop].row.labels {
+      if !out.contains(label) { out = out.push(label) }
+    }
+  }
+  out
+}
+
+fn constant(s: State, at: ir.Span, yes: Bool) -> (State, Int) {
+  let (next, v) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(yes)))
+  (State { known: next.known.insert(v, yes), ..next }, v)
+}
+
+fn flag(s: State, i: Int) -> Int {
+  let mut j = s.locals.len()
+  while j > i {
+    j -= 1
+    if s.locals[j].key == FLAG - i {
+      return j
+    }
+  }
+  -1
+}
+
+// Whether a loop must carry this binding, which no statement assigns.
+pub fn is_flag(key: Int) -> Bool { key <= FLAG }
+
+fn mark(s: State, i: Int, at: ir.Span, yes: Bool) -> State {
+  let j = flag(s, i)
+  if j < 0 || s.current < 0 {
+    return s
+  }
+  let (next, v) = constant(s, at, yes)
+  let mut locals = next.locals
+  locals[j] = Binding { value: v, ..locals[j] }
+  State { locals, ..next }
+}
+
+// The local `i` owns its value from here.
+pub fn adopt(p: hir.Package, s: State, i: Int, name: String, at: ir.Span) -> State {
+  if s.current < 0 || !holds(p, s.locals[i].ty) {
+    return s
+  }
+  let (next, v) = constant(s, at, true)
+  let locals = next.locals.push(Binding { key: FLAG - i, ty: Ty.Bool, mutable: true, value: v })
+  State { locals, cleanups: next.cleanups.push((-1 - i, false)), owned: next.owned.insert(i, name), ..next }
+}
+
+// A temporary value that waits, for example for the later operands of a call.
+pub fn hold(p: hir.Package, s: State, ty: Ty, value: Int, name: String, at: ir.Span) -> State {
+  let next = State { locals: s.locals.push(Binding { key: UNNAMED, ty, mutable: false, value }), ..s }
+  adopt(p, next, s.locals.len(), name, at)
+}
+
+// The value moves out of the local `i`.
+pub fn consume(s: State, i: Int, at: ir.Span) -> State { mark(s, i, at, false) }
+
+// An assignment gives the local `i` a value again.
+pub fn revive(s: State, i: Int, at: ir.Span) -> State { mark(s, i, at, true) }
+
+// Drop what the local `i` still owns.
+pub fn release(p: hir.Package, s: State, i: Int, at: ir.Span) -> Result[State, Problem] {
+  let j = flag(s, i)
+  if j < 0 || s.current < 0 {
+    return Ok(s)
+  }
+  let owner = s.locals[i]
+  let live = s.locals[j].value
+  let name = s.owned.get(i).unwrap_or("")
+  if let Some(yes) = s.known.get(live) {
+    return if yes { discard(p, s, owner.ty, owner.value, name, at) } else { Ok(s) }
+  }
+  let yes = s.blocks.len()
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(live, cfg.plain(yes), cfg.plain(yes + 1)))
+  let site = cfg.Site { block: yes, flag: live, name, at, labels: labels(p, owner.ty) }
+  let done = drop_value(p, State { current: yes, sites: s.sites.push(site), ..s }, owner.ty, owner.value, at, 0)?
+  let end = cfg.finish(done, at, Exit.Jump(cfg.plain(yes + 1)))
+  Ok(State { current: yes + 1, ..end })
+}
+
+// Drop a value that nothing else owns.
+pub fn discard(p: hir.Package, s: State, ty: Ty, value: Int, name: String, at: ir.Span) -> Result[State, Problem] {
+  if s.current < 0 || !holds(p, ty) {
+    return Ok(s)
+  }
+  let site = cfg.Site { block: s.current, flag: -1, name, at, labels: labels(p, ty) }
+  drop_value(p, State { sites: s.sites.push(site), ..s }, ty, value, at, 0)
+}
+
+fn drop_value(p: hir.Package, initial: State, ty: Ty, value: Int, at: ir.Span, depth: Int) -> Result[State, Problem] {
+  if !holds(p, ty) {
+    return Ok(initial)
+  }
+  if depth >= DEPTH {
+    return Err(hir.reject(at, "drop of a recursive type that contains a resource"))
+  }
+  let k = resource(p, ty)
+  if k >= 0 {
+    let source = p.resources[k].drop
+    if source < 0 {
+      return Ok(initial)
+    }
+    let (jobs, index) = mono.request_instance(initial.jobs, source, [], at)?
+    let row = mono.row(p, p.functions[source], [], at)?
+    return Ok(cfg.emit(State { jobs, ..initial }, at, Ty.Unit, Op.Call(ir.Callee.Direct(index), [value], row)).0)
+  }
+  let groups = members(p, ty)
+  let mut s = initial
+  let record = match ty { Ty.Adt(id, _) => match p.table.items[id].shape { ir.Shape.Record(_) => true, _ => false }, _ => false }
+  if record {
+    let parts = groups[0]
+    for i in 0..<parts.len() {
+      let f = parts.len() - 1 - i
+      if !holds(p, parts[f]) { continue }
+      let (next, v) = cfg.emit(s, at, parts[f], Op.Field(value, f))
+      s = drop_value(p, next, parts[f], v, at, depth + 1)?
+    }
+    return Ok(s)
+  }
+  // Only the cases that own something have a block. The others go on.
+  let dest = s.blocks.len()
+  s = cfg.block(s, at, [])
+  let from = s.current
+  let mut cases: Array[ir.SwitchCase] = []
+  for (tag, parts) in groups.iter().enumerate() {
+    if !parts.iter().any(fn(t: Ty) { holds(p, t) }) { continue }
+    let block = s.blocks.len()
+    cases = cases.push(ir.SwitchCase { variant: tag, edge: cfg.plain(block) })
+    let mut params: Array[ir.Definition] = []
+    for t in parts { params = params.push(ir.Definition { id: s.next + params.len(), ty: t, span: at }) }
+    s = State { current: block, ..cfg.block(s, at, params) }
+    for i in 0..<parts.len() {
+      let f = parts.len() - 1 - i
+      s = drop_value(p, s, parts[f], params[f].id, at, depth + 1)?
+    }
+    s = cfg.finish(s, at, Exit.Jump(cfg.plain(dest)))
+  }
+  let other = if cases.len() < groups.len() { Some(cfg.plain(dest)) } else { None }
+  s = cfg.finish(State { current: from, ..s }, at, Exit.Switch(value, cases, other))
+  Ok(State { current: dest, ..s })
+}
+
+// The value moved out of the field `kept` of a record. Nothing owns the rest.
+pub fn discard_rest(p: hir.Package, initial: State, ty: Ty, value: Int, kept: Int, name: String, at: ir.Span) -> Result[State, Problem] {
+  let mut s = initial
+  let parts = members(p, ty)[0]
+  for i in 0..<parts.len() {
+    let f = parts.len() - 1 - i
+    if f == kept || !holds(p, parts[f]) { continue }
+    let (next, v) = cfg.emit(s, at, parts[f], Op.Field(value, f))
+    s = discard(p, next, parts[f], v, name, at)?
+  }
+  Ok(s)
+}
+
+fn targets(e: Exit) -> Array[ir.Edge] {
+  match e {
+    Exit.Jump(e) | Exit.TailJump(e) => [e],
+    Exit.Branch(_, a, b) => [a, b],
+    Exit.Switch(_, cases, other) => {
+      let mut out: Array[ir.Edge] = []
+      for c in cases { out = out.push(c.edge) }
+      match other { Some(e) => out.push(e), None => out }
+    },
+    _ => [],
+  }
+}
+
+fn operands(op: Op) -> Array[Int] {
+  match op {
+    // These move or read their operands. The verifier knows their types.
+    Op.Record(_) | Op.Variant(_, _) | Op.Field(_, _) | Op.IsVariant(_, _) | Op.Call(_, _, _) => [],
+    _ => verify.operands(op),
+  }
+}
+
+// The checks of one lowered function, before any optimization. `declared` has
+// the effects of its source row. A drop on a path that can run needs its
+// effects there, even if a later pass could remove the path.
+pub fn audit(p: hir.Package, s: State, shown: String, declared: Array[String]) -> Result[Unit, Problem] {
+  let mut types: Map[Int, Ty] = Map.new()
+  for b in s.blocks {
+    for d in b.params { if holds(p, d.ty) { types = types.insert(d.id, d.ty) } }
+    for i in b.instructions {
+      if holds(p, i.result.ty) { types = types.insert(i.result.id, i.result.ty) }
+      for v in operands(i.op) {
+        if types.contains_key(v) {
+          return Err(hir.reject(i.result.span, "operation on a value that owns a resource"))
+        }
+      }
+    }
+  }
+  let suspects = s.sites.iter().filter(fn(site: cfg.Site) { site.labels.iter().any(fn(l: String) { !declared.contains(l) }) }).collect()
+  if suspects.is_empty() {
+    return Ok(())
+  }
+  // Which flags can be true. A block parameter joins those of its edges.
+  let mut live: Map[Int, Bool] = Map.new()
+  for (v, yes) in s.known.entries() { live = live.insert(v, yes) }
+  let mut reached = s.blocks.iter().map(fn(_: ir.Block) { false }).collect()
+  reached[0] = true
+  let mut changed = true
+  while changed {
+    changed = false
+    for b in 0..<s.blocks.len() {
+      if !reached[b] { continue }
+      let exit = match s.blocks[b].terminator { Some(t) => t.kind, None => continue }
+      for e in targets(exit) {
+        if !reached[e.target] {
+          reached[e.target] = true
+          changed = true
+        }
+        // A payload comes before the values of the edge.
+        let params = s.blocks[e.target].params
+        let skip = params.len() - e.args.len()
+        for i in 0..<e.args.len() {
+          let to = params[skip + i]
+          if to.ty == Ty.Bool && live.get(e.args[i]) == Some(true) && live.get(to.id) != Some(true) {
+            live = live.insert(to.id, true)
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  for site in suspects {
+    if !reached[site.block] || site.flag >= 0 && live.get(site.flag) != Some(true) { continue }
+    let missing = site.labels.iter().filter(fn(l: String) { !declared.contains(l) }).collect()
+    let what = if site.name == "" { "a temporary value" } else { "'" + site.name + "'" }
+    return Err(resolve.problem("SHK-E001", resolve.Loc { file: site.at.file, start: site.at.start, end: site.at.end }, "the implicit drop of " + what + " here has the effect " + missing.join(", ") + ", which " + shown + " does not declare; add it to the effects or move the value"))
+  }
+  Ok(())
+}

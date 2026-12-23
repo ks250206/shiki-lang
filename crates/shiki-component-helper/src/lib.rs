@@ -3,10 +3,13 @@
 //! The parent's half is `helper.rs` of `shiki-wit`.
 mod check;
 pub mod process;
+mod session;
 mod value;
 #[path = "../../shiki-wit/src/wire.rs"]
 pub mod wire;
 
+pub use session::Session;
+use session::{Resources, refused};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -14,12 +17,12 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use value::{Budget, Codec};
+use value::{Budget, Codec, Handles};
 pub use wasmtime;
 use wasmtime::{
     Collector, Config, Engine, OptLevel, ResourceLimiter, Store, Trap,
     component::{
-        Component, ComponentExportIndex, Func, Linker, Val,
+        Component, ComponentExportIndex, Func, Linker, Type, Val,
         types::{self, ComponentItem},
     },
 };
@@ -287,6 +290,15 @@ pub struct Call<'a> {
     pub timeout: Duration,
 }
 
+/// The limits of one step of a session.
+#[derive(Clone, Copy)]
+pub struct Bounds {
+    /// As in [`Call`].
+    pub number: u64,
+    pub fuel: u64,
+    pub timeout: Duration,
+}
+
 /// What a call used. Only tests read this.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Stats {
@@ -345,60 +357,153 @@ impl Runtime {
             .map_err(|e| Failure::new("compile", format!("{e:#}")))
     }
 
-    fn store(&self, fuel: u64) -> Result<Store<Usage>, Failure> {
-        let limits = self.options.limits.clone();
-        let limits_host = limits.data_bytes.saturating_mul(256);
+    fn store(&self) -> Store<Usage> {
         let mut store = Store::new(
             &self.engine,
             Usage {
-                limits,
+                limits: self.options.limits.clone(),
                 total: 0,
                 refused: None,
             },
         );
         store.limiter(|u| u);
+        store
+    }
+
+    /// One step under the limits of a call.
+    fn step<T>(
+        &self,
+        store: &mut Store<Usage>,
+        bounds: Bounds,
+        step: impl FnOnce(&mut Store<Usage>) -> wasmtime::Result<T>,
+    ) -> Result<T, Failure> {
         store.set_epoch_deadline(1);
         store
-            .set_fuel(fuel)
+            .set_fuel(bounds.fuel)
             .map_err(|e| Failure::new("internal", e.to_string()))?;
         // Bounds what the host allocates while lifting, before we can measure.
         // The unit is host bytes: a one-byte record field costs over 64.
+        let limits_host = self.options.limits.data_bytes.saturating_mul(256);
         store.set_hostcall_fuel(limits_host);
-        Ok(store)
+        store.data_mut().refused = None;
+        self.canceller.begin(bounds.number, bounds.timeout)?;
+        let result = step(store);
+        let stop = self.canceller.end();
+        let refused = store.data().refused;
+        match (stop, result) {
+            // A result that arrives with the deadline is not delivered.
+            (Some(stop), _) => Err(stop.into()),
+            (None, Err(e)) => Err(classify(e, refused, bounds.fuel)),
+            (None, Ok(v)) => Ok(v),
+        }
     }
 
     /// A fresh store and instance, one call, then everything is dropped. The
     /// arguments and the result are in the format of [`wire`].
     pub fn call(&self, component: &Component, call: Call<'_>) -> Outcome {
-        let mut stats = Stats::default();
-        let mut store = match self.store(call.fuel) {
-            Ok(s) => s,
-            Err(e) => {
-                return Outcome {
-                    stats,
-                    result: Err(e),
-                };
-            }
+        let mut store = self.store();
+        let bounds = Bounds {
+            number: call.number,
+            fuel: call.fuel,
+            timeout: call.timeout,
         };
-        if let Err(stop) = self.canceller.begin(call.number, call.timeout) {
-            return Outcome {
-                stats,
-                result: Err(stop.into()),
-            };
-        }
-        let result = self.run(&mut store, component, &call);
-        let stop = self.canceller.end();
-        stats.fuel = call.fuel - store.get_fuel().unwrap_or(0);
-        stats.gc_heap = store.gc_heap_capacity() as u64;
-        stats.memory_total = store.data().total as u64;
-        let refused = store.data().refused;
-        let result = match (stop, result) {
-            // A result that arrives with the deadline is not delivered.
-            (Some(stop), _) => Err(stop.into()),
-            (None, Err(e)) => Err(classify(e, refused, call.fuel)),
-            (None, Ok(v)) => Ok(v),
+        let result = self.step(&mut store, bounds, |store| {
+            self.run(store, component, &call)
+        });
+        let stats = Stats {
+            fuel: call.fuel - store.get_fuel().unwrap_or(0),
+            gc_heap: store.gc_heap_capacity() as u64,
+            memory_total: store.data().total as u64,
         };
         Outcome { stats, result }
+    }
+
+    /// The instance of a session, which owns at most `limit` resources.
+    pub fn open(
+        &self,
+        component: &Component,
+        limit: usize,
+        bounds: Bounds,
+    ) -> Result<Session, Failure> {
+        let mut store = self.store();
+        let instance = self.step(&mut store, bounds, |store| {
+            // The linker is always empty.
+            Linker::new(&self.engine).instantiate(store, component)
+        })?;
+        Ok(Session {
+            store,
+            instance,
+            component: component.clone(),
+            resources: Resources::new(limit),
+        })
+    }
+
+    /// One call in a session. After an error of another kind than
+    /// [`wire::REFUSED`] the caller has to drop the session.
+    pub fn enter(
+        &self,
+        session: &mut Session,
+        export: &str,
+        mut args: &[u8],
+        bounds: Bounds,
+    ) -> Result<Vec<u8>, Failure> {
+        let Session {
+            store,
+            instance,
+            component,
+            resources,
+        } = session;
+        let limit = self.options.limits.data_bytes;
+        let (parent, name) = match export.rsplit_once('#') {
+            Some((interface, name)) => (Some(interface), name),
+            None => (None, export),
+        };
+        let Some(resource) = name.strip_prefix(wire::DROP) else {
+            let export = self
+                .export(component, export)
+                .map_err(|e| refused(e.message))?;
+            return self.step(store, bounds, |store| {
+                let func = instance.get_func(&mut *store, export).expect("checked");
+                let handles = Handles {
+                    table: Some(resources),
+                    ..Handles::default()
+                };
+                invoke(store, &func, args, limit, handles)
+            });
+        };
+        let missing = || refused(format!("WIT component has no resource '{resource}'"));
+        let parent = parent
+            .map(|name| component.get_export_index(None, name).ok_or_else(missing))
+            .transpose()?;
+        // The handle decides which resource ends. This is only its type.
+        let found = instance.get_export(&mut *store, parent.as_ref(), resource);
+        let Some((ComponentItem::Resource(ty), _)) = found else {
+            return Err(missing());
+        };
+        let mut handles = Handles {
+            table: Some(resources),
+            ..Handles::default()
+        };
+        let own = Codec::new(Type::Own(ty));
+        let value = own
+            .decode(&mut args, &mut Budget(limit), &mut handles)
+            .map_err(|e| refused(e.message))?;
+        session::transfer(&mut handles)?;
+        let Val::Resource(resource) = value else {
+            unreachable!("decoded a resource")
+        };
+        self.step(store, bounds, |store| resource.resource_drop(store))?;
+        Ok(Vec::new())
+    }
+
+    /// Drops what the session still owns, the newest first. The first
+    /// destructor that traps ends this, because the instance is lost then.
+    pub fn close(&self, mut session: Session, bounds: Bounds) -> Result<(), Failure> {
+        let left = session.resources.drain();
+        self.step(&mut session.store, bounds, |store| {
+            left.into_iter()
+                .try_for_each(|resource| resource.resource_drop(&mut *store))
+        })
     }
 
     fn run(
@@ -411,7 +516,8 @@ impl Runtime {
         // The linker is always empty.
         let instance = Linker::new(&self.engine).instantiate(&mut *store, component)?;
         let func = instance.get_func(&mut *store, export).expect("checked");
-        invoke(store, &func, call.args, self.options.limits.data_bytes)
+        let limit = self.options.limits.data_bytes;
+        invoke(store, &func, call.args, limit, Handles::default())
     }
 
     /// `name` is a world-level function, `interface#name` one in that interface.
@@ -471,24 +577,41 @@ fn invoke(
     func: &Func,
     mut args: &[u8],
     limit: usize,
+    mut handles: Handles<'_>,
 ) -> wasmtime::Result<Vec<u8>> {
     let ty = func.ty(&*store);
     let mut budget = Budget(limit);
-    let values = ty
-        .params()
-        .map(|(_, ty)| Codec::new(ty).decode(&mut args, &mut budget))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Tagged)?;
-    if !args.is_empty() {
-        return Err(Tagged(Failure::new("protocol", "too many WIT arguments")).into());
+    let mut values = Vec::new();
+    // Nothing has run in the session so far.
+    let session = handles.table.is_some();
+    let early = |e: Failure| Tagged(if session { refused(e.message) } else { e });
+    for (_, ty) in ty.params() {
+        let value = Codec::new(ty).decode(&mut args, &mut budget, &mut handles);
+        values.push(value.map_err(early)?);
     }
+    if !args.is_empty() {
+        return Err(early(Failure::new("protocol", "too many WIT arguments")).into());
+    }
+    session::transfer(&mut handles).map_err(Tagged)?;
     let mut results = vec![Val::Bool(false); ty.results().len()];
     func.call(&mut *store, &values, &mut results)?;
+    if let Some(table) = &handles.table {
+        let mut new = Vec::new();
+        results.iter().for_each(|v| value::results(v, &mut new));
+        if new.len() > table.room() {
+            let full = table.full();
+            // Nobody else could drop them.
+            for resource in new.into_iter().rev() {
+                resource.resource_drop(&mut *store)?;
+            }
+            return Err(Tagged(full).into());
+        }
+    }
     let mut out = Vec::new();
     let mut budget = Budget(limit);
     for (ty, v) in ty.results().zip(&results) {
         Codec::new(ty)
-            .encode(v, &mut out, &mut budget)
+            .encode(v, &mut out, &mut budget, &mut handles)
             .map_err(Tagged)?;
     }
     Ok(out)

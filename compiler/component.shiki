@@ -3,6 +3,7 @@ module component
 // ADR 0336. Keep source types until after canonical layout. In particular
 // WIT cannot distinguish a list from a set, or F16 and BF16 from F32.
 import ast
+import borrows
 import check
 import parser
 import hir
@@ -329,7 +330,7 @@ fn sketch(g: resolve.Globals, initial: Outline, ty: Ty, depth: Int) -> (Outline,
     if let Some(r) = g.records.get(n) {
       // The payload record of an enum case has no visibility of its own.
       let hidden = n.contains("@")
-      line = "record " + flag(hidden || r.source.visibility == ast.Visibility.Public) + " " + local
+      line = (if r.source.affine { "affine " } else { "record " }) + flag(hidden || r.source.visibility == ast.Visibility.Public) + " " + local
       for f in r.fields {
         let (next, item) = sketch(g, out, types.substitute(f.ty, r.generics, args), depth + 1)
         out = next
@@ -381,11 +382,21 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
   let mut out = Outline { ids: Map.new(), types: [] }
   for home in homes {
     let m = c.g.modules[home]
-    for f in m.program.functions {
+    text += "prefix " + home.to_string() + " " + m.prefix + "\n"
+    let mut declared: Array[(String, ast.Function)] = []
+    for f in m.program.functions { declared = declared.push(("", f)) }
+    // A method of the type of a borrowed resource. Its name follows its type.
+    for i in m.program.impls {
+      if i.interface.is_some() || !i.generics.is_empty() { continue }
+      let owner = resolve.head(i.target)
+      if resolve.canonical(c.g, home, owner) != m.prefix + owner { continue }
+      for f in i.methods { declared = declared.push((owner + ".", f)) }
+    }
+    for (owner, f) in declared {
       let name = f.signature.name
-      let key = m.prefix + name.text
+      let key = m.prefix + owner + name.text
       if f.test || hir.is_ghost(f) || name.text.contains("@") || c.g.records.contains_key(key) { continue }
-      let sig = c.g.functions.get(key).unwrap()
+      let sig = if owner == "" { c.g.functions.get(key).unwrap() } else { c.g.methods.get(m.prefix + owner.strip_suffix(".").unwrap()).unwrap().get(name.text).unwrap() }
       let mut flags = "-"
       if f.visibility == ast.Visibility.Public { flags += "p" }
       if !sig.generics.is_empty() { flags += "g" }
@@ -394,7 +405,7 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
       let (next, result) = sketch(c.g, out, sig.result, 0)
       out = next
       let at = check.written_at(c, resolve.Loc { file: m.file, start: name.span.start, end: name.span.end })
-      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + at.start.to_string() + " " + at.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
+      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + at.start.to_string() + " " + at.end.to_string() + " " + key + " " + owner + name.text + " " + flags + " " + labels + " " + result
       for (i, p) in f.signature.params.iter().enumerate() {
         let (next, item) = sketch(c.g, out, sig.params[i], 0)
         out = next
@@ -425,9 +436,12 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
 
 // Rows from wit-parser. Fields of a variant use the shared payload offset.
 // A multi-argument case has one synthetic tuple in WIT, N fields in Core.
+// `handle` is `own`, `borrow` or `drop`, and `resource` its index in the
+// package, for a row without a layout of its own.
 struct Layout {
   size: Int, alignment: Int, width: Int, tag: Int,
   fields: Array[(Int, String)],
+  handle: String, resource: Int,
 }
 
 fn fields(row: Array[String], start: Int) -> Array[(Int, String)] {
@@ -451,7 +465,7 @@ fn layout(rows: Array[Layout], key: String) -> Layout {
     "s64" | "u64" | "f64" | "string" => 8,
     _ => 4,
   }
-  Layout { size, alignment: if key == "string" { 4 } else { size }, width: if key == "string" { 2 } else if key == "-" { 0 } else { 1 }, tag: 0, fields: [] }
+  Layout { size, alignment: if key == "string" { 4 } else { size }, width: if key == "string" { 2 } else if key == "-" { 0 } else { 1 }, tag: 0, fields: [], handle: "", resource: -1 }
 }
 
 struct Node {
@@ -486,6 +500,11 @@ fn register(p: hir.Package, rows: Array[Layout], initial: Plan, ty: Ty, key: Str
   let mut methods: Array[Int] = []
   let mut groups: Array[Array[Ty]] = []
   let mut members: Array[Ty] = []
+  if area.handle != "" {
+    let id = plan.nodes.len()
+    let node = Node { ty: mono.close(p, ty, ir.synthetic())?, area, kind: area.handle, methods, cases: [] }
+    return Ok((Plan { nodes: plan.nodes.push(node), ids: plan.ids.insert(identity, id), ..plan }, id))
+  }
   match ty {
     Ty.TyFixed(w) if w.ends_with("128") => {
       kind = w
@@ -587,9 +606,30 @@ fn stubs(text: String) -> Array[String] {
   let mut out: Array[String] = []
   for line in text.split("\n") {
     if line.starts_with("import ") { out = out.push(line.split(" ")[2]) }
+    // The function that drops an imported resource has no row in the WIT.
+    if line.starts_with("resource 0 ") && !line.ends_with(" -") { out = out.push(line.split(" ")[6]) }
   }
   out
 }
+
+// A package with the methods and the resources that the rows name.
+fn package(start: hir.Package, text: String) -> Result[hir.Package, resolve.Problem] {
+  let mut p = hir.Package { stubs: stubs(text), ..start }
+  for line in text.split("\n") {
+    let row = line.split(" ")
+    if row[0] != "resource" { continue }
+    for m in p.methods {
+      if m.owner == row[5] && m.interface == "" { p = hir.Package { by_name: p.by_name.insert(m.owner + "." + m.member, m.source), ..p } }
+    }
+    let drop = if row[6] == "-" { -1 } else { p.by_name.get(row[6]).ok_or(reject("missing function " + row[6]))? }
+    p = hir.Package { resources: p.resources.push(hir.Resource { defined: row[1] == "1", module_name: row[2], name: row[3], owner: row[4], reference: row[5], drop }), ..p }
+  }
+  Ok(p)
+}
+
+// Whether the component needs the control words of ADR 0364: it has Core
+// imports, which the intrinsics of its own resources are as well.
+fn defines(p: hir.Package) -> Bool { p.resources.iter().any(fn(r: hir.Resource) { r.defined }) }
 
 // ADR 0364. An export row starts with `fn` and its name in the entry module,
 // or its full name if a WIT contract selected it (`wit` is the first line).
@@ -609,9 +649,14 @@ fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Ar
       plan = Plan { exact: true, ..plan }
       continue
     }
+    if row[0] == "resource" { continue }
+    if ["own", "borrow"].contains(row[0]) {
+      rows = rows.push(handle(row[0], row[1].to_int().unwrap()))
+      continue
+    }
     let imported = row[0] == "import"
     if row[0] != "fn" && !imported {
-      rows = rows.push(Layout { size: row[0].to_int().unwrap(), alignment: row[1].to_int().unwrap(), width: row[2].to_int().unwrap(), tag: row[3].to_int().unwrap(), fields: fields(row, 5) })
+      rows = rows.push(Layout { size: row[0].to_int().unwrap(), alignment: row[1].to_int().unwrap(), width: row[2].to_int().unwrap(), tag: row[3].to_int().unwrap(), fields: fields(row, 5), handle: "", resource: -1 })
       continue
     }
     let source = if imported { row[1] } else { "" }
@@ -619,7 +664,7 @@ fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Ar
     if imported && !linked.contains(row[1]) { continue }
     // A contract names the function together with its module.
     let key = if imported || plan.exact { row[1] } else { p.g.modules[0].prefix + row[1] }
-    let f = p.g.functions.get(key).ok_or(reject("missing export " + key))?
+    let f = p.functions[p.by_name.get(key).ok_or(reject("missing export " + key))?]
     let (start, function) = request(p, plan, key, [])?
     plan = start
     let mut params: Array[(Int, Int)] = []
@@ -638,7 +683,26 @@ fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Ar
     let crossing = Crossing { source, name: row[2], function, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result }
     if imported { imports = imports.push(crossing) } else { exports = exports.push(crossing) }
   }
+  for (k, r) in p.resources.iter().enumerate() {
+    if r.drop < 0 { continue }
+    let f = p.functions[r.drop]
+    if r.defined {
+      // Possibly only the host drops it.
+      plan = request(p, plan, f.name, [])?.0
+      continue
+    }
+    if !linked.contains(f.name) { continue }
+    let (start, function) = request(p, plan, f.name, [])?
+    let (next, value) = register(p, rows.push(handle("drop", k)), start, f.params[0], rows.len().to_string())?
+    let (end, result) = register(p, rows, next, Ty.TyUnit, "-")?
+    plan = end
+    imports = imports.push(Crossing { source: r.module_name, name: "[resource-drop]" + r.name, function, slots: [Val.I32], results: [], size: 4, alignment: 0, indirect: false, retptr: false, params: [(0, value)], result })
+  }
   Ok((plan, exports, imports))
+}
+
+fn handle(kind: String, resource: Int) -> Layout {
+  Layout { size: 4, alignment: 4, width: 1, tag: 0, fields: [], handle: kind, resource }
 }
 
 const END: Array[Int] = [0x0b]
@@ -846,6 +910,17 @@ struct Context {
   // Whether the values come from an import, and the lifts for them. They only
   // differ from `lift` for a type that contains a Bool.
   inward: Bool, taken: Array[Int],
+  handles: Array[Handle],
+}
+
+// The Core side of one resource: the types of its owner and of what that
+// refers to, and the program function that ends it or -1. For a resource of
+// this component, the types and the first of the three globals of its table,
+// the index of its first intrinsic, and the helpers.
+struct Handle {
+  owner: Int, cell: Int, drop: Int, defined: Bool,
+  slot: Int, slots: Int, global: Int, intrinsic: Int,
+  locate: Int, find: Int, give: Int, free: Int, take: Int,
 }
 
 fn arena(c: Context) -> Int { if c.linked { wasmgc.ARENA } else { BASE } }
@@ -1029,7 +1104,44 @@ fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
   ([(2, Val.I32), (1, wasmgc.nullable(wasmgc.value_of(c.table, items)))], code)
 }
 
+// The cell of an imported resource holds the handle, then its state in two
+// bits: 0 is live, 1 moved and 2 dropped. The rest counts the calls that
+// borrow it. The checks come first, so a stale reference traps even if the
+// host has used the number of the handle again.
+const LENT: Int = 34
+
+fn cell_bits(h: Handle, cell: Array[Int], shift: Int) -> Array[Int] {
+  flat([cell, read(h.cell, 1), i64c(shift), [0x88]])
+}
+
+fn cell_add(h: Handle, cell: Array[Int], n: Int) -> Array[Int] {
+  flat([cell, cell, read(h.cell, 1), i64c(n), [0x7c], wasmgc.write(h.cell, 1)])
+}
+
+fn crossing_handle(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
+  let h = c.handles[n.area.resource]
+  let addr = raw_get(0)
+  let own = n.kind != "borrow"
+  if lift {
+    let raw = addr.concat(LOAD)
+    let value = if h.defined { raw.concat(call(if own { h.take } else { h.find })) } else { flat([i32c(1), raw, [0xad], struct_new(h.cell)]) }
+    return ([], if own { flat([i32c(1), value, struct_new(h.owner), END]) } else { value.concat(END) })
+  }
+  if h.defined {
+    // Only a result can own one. No import takes a resource of this component.
+    return ([], if own { flat([addr, raw_get(1), read(h.owner, 1), call(h.give), STORE, END]) } else { [0, 11] })
+  }
+  let cell = raw_get(2)
+  let start = if own { flat([raw_get(1), read(h.owner, 1), lset(2)]) } else { flat([raw_get(1), lset(2)]) }
+  let check = if own { flat([cell_bits(h, cell, 32), [0x50, 0x45], FAIL]) } else { flat([cell_bits(h, cell, 32), i64c(3), [0x83, 0x50, 0x45], FAIL]) }
+  let change = cell_add(h, cell, if n.kind == "own" { 1 << 32 } else if own { 2 << 32 } else { 1 << LENT })
+  ([(1, Val.Ref(true, h.cell))], flat([start, check, addr, cell, read(h.cell, 1), [0xa7], STORE, change, END]))
+}
+
 fn conversion(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
+  if n.area.handle != "" {
+    return crossing_handle(c, n, lift)
+  }
   if ["list", "string", "set", "map"].contains(n.kind) {
     return sequence(c, n, lift)
   }
@@ -1182,16 +1294,27 @@ fn wrapper(c: Context, f: Crossing, id: Int, fresh: Array[Int]) -> Array[Int] {
       i += c.nodes[id].area.width
     }
   }
+  // A borrowed handle of another component ends with the call. The host traps
+  // if one is left.
+  let mut lent: Array[Int] = []
+  let mut count = 0
   for (offset, id) in f.params {
     code = code.concat(address(ptr, offset)).concat(call(c.lift[id]))
+    if foreign_borrow(c, id) {
+      let h = c.handles[c.nodes[id].area.resource]
+      let kept = local + 2 + count
+      code = code.concat(ltee(kept)).concat(NON_NULL)
+      lent = flat([i32c(1), raw_get(kept), NON_NULL, struct_new(h.owner), call(c.base + h.drop), [0x1a], lent])
+      count += 1
+    }
   }
   // The parameters are GC values now, so the arena is empty for the body.
   code = code.concat(release(c)).concat(call(c.base + f.function))
   if f.results.is_empty() {
-    return flat([code, [0x1a], finish, END])
+    return flat([code, [0x1a], lent, finish, END])
   }
   let area = c.nodes[f.result].area
-  code = code.concat(flat([lset(local + 1), reserve(c, area.alignment, i32c(area.size)), ltee(local), raw_get(local + 1)]))
+  code = code.concat(flat([lset(local + 1), lent, reserve(c, area.alignment, i32c(area.size)), ltee(local), raw_get(local + 1)]))
   if wasmgc.scalar(c.nodes[f.result].ty).is_none() { code = code.concat(NON_NULL) }
   code = code.concat(call(c.lower[f.result])).concat(ptr)
   if !f.retptr {
@@ -1200,6 +1323,11 @@ fn wrapper(c: Context, f: Crossing, id: Int, fresh: Array[Int]) -> Array[Int] {
     code = code.concat(pending(c, i32c(id), ptr))
   }
   code.concat(finish).concat(END)
+}
+
+fn foreign_borrow(c: Context, id: Int) -> Bool {
+  let area = c.nodes[id].area
+  area.handle == "borrow" && !c.handles[area.resource].defined
 }
 
 // The body of an imported function. Its GC parameters come first, then the
@@ -1242,6 +1370,9 @@ fn import_body(outer: Context, f: Crossing, index: Int) -> Array[Int] {
     code = code.concat(lset(value))
   }
   code = code.concat(flat([transition(IMPORTING, RUNNING), set_word(HOST_FLOOR, i32c(0))]))
+  for (k, (_, id)) in f.params.iter().enumerate() {
+    if foreign_borrow(c, id) { code = code.concat(cell_add(c.handles[c.nodes[id].area.resource], raw_get(k), 0 - (1 << LENT))) }
+  }
   if !f.results.is_empty() {
     code = code.concat(room).concat(spill(Context { first: value, inward: true, ..c }, f.results, 0, raw_get(ret), f.result))
   }
@@ -1346,12 +1477,112 @@ fn text_library(program: ir.Program, exports: Array[Crossing]) -> Option[Array[I
     wasmgc.section(7, wasmgc.vector(2 + 2 * exports.len(), names)), wasmgc.section(10, wasmgc.vector(count, code))]))
 }
 
+// Make the handle of an imported resource a cell that can change.
+fn cells(p: hir.Package, program: ir.Program) -> ir.Program {
+  let mut adts = program.adts
+  for r in p.resources {
+    if r.defined { continue }
+    if let Some(id) = p.table.ids.get(r.reference) {
+      if id < adts.len() { adts[id] = ir.Adt { item: ir.Named { name: wasmgc.HANDLE, ..adts[id].item }, ..adts[id] } }
+    }
+  }
+  ir.Program { adts, ..program }
+}
+
+// The slots of a resource that this component defines (ADR 0364). A `rep` is
+// the index of a slot and its generation in the upper half. The three globals
+// are the array of the slots, the first free one or -1, and the number of
+// those in use or free. A slot has the state, the generation, the next free
+// slot, and a mark while the resource ends.
+const MAX_SLOTS: Int = 65535
+const SLOT_STATE: Int = 0
+const SLOT_GENERATION: Int = 1
+const SLOT_NEXT: Int = 2
+const SLOT_MARK: Int = 3
+
+fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: Array[mono.Job], intrinsic: Int) -> Result[(Extra, Handle), resolve.Problem] {
+  let owner = wasmgc.index_of(c.table, mono.close(p, Ty.TyNamed(r.owner, []), ir.synthetic())?)
+  let cell = wasmgc.index_of(c.table, mono.close(p, Ty.TyNamed(r.reference, []), ir.synthetic())?)
+  let mut drop = -1
+  if r.drop >= 0 {
+    let decl = p.functions[r.drop].decl
+    for (k, f) in c.program.functions.iter().enumerate() {
+      let at = f.signature.item.span
+      if f.kind == ir.FunctionKind.Plain && at.file == decl.file && at.start == decl.start && at.end == decl.end { drop = k }
+    }
+    if drop < 0 && r.defined {
+      return Err(reject("missing function " + p.functions[r.drop].name))
+    }
+  }
+  let mut h = Handle { owner, cell, drop, defined: r.defined, slot: 0, slots: 0, global: 0, intrinsic, locate: 0, find: 0, give: 0, free: 0, take: 0 }
+  if !r.defined {
+    return Ok((start, h))
+  }
+  let i = Val.I32
+  let state = Val.Ref(true, cell)
+  let (x, slot) = wasmgc.add_type(start, wasmgc.struct_type([state, i, i, i]))
+  let (x, slots) = wasmgc.add_type(x, wasmgc.array_type(Val.Ref(true, slot)))
+  let global = c.pending + 2 + x.globals.len()
+  let mut x = Extra { globals: x.globals.concat([(Val.Ref(true, slots), wasmgc.ref_null(slots)), (i, i32c(-1)), (i, i32c(0))]), ..x }
+  h = Handle { slot, slots, global, ..h }
+  let index = flat([raw_get(0), i32c(65535), [0x71]])
+  let at = raw_get(1)
+  let table = wasmgc.gget(global)
+  let free = wasmgc.gget(global + 1)
+  let used = wasmgc.gget(global + 2)
+  let field = fn(k: Int) { read(slot, k) }
+  let (next, locate) = helper(x, [i], [Val.Ref(true, slot)], [(1, Val.Ref(true, slot))], flat([
+    index, used, [0x4f], FAIL, table, index, array_get(slots), ltee(1), field(SLOT_GENERATION), raw_get(0), i32c(16), [0x76, 0x47], FAIL, at, END]))
+  let (next, find) = helper(next, [i], [Val.Ref(false, cell)], [(1, Val.Ref(true, slot))], flat([
+    raw_get(0), call(locate), ltee(1), field(SLOT_MARK), FAIL, at, field(SLOT_STATE), NON_NULL, END]))
+  // The last generation retires the slot. No `rep` has the generation 0.
+  let (next, free_slot) = helper(next, [i], [], [(1, Val.Ref(true, slot))], flat([
+    table, index, array_get(slots), lset(1), at, wasmgc.ref_null(cell), wasmgc.write(slot, SLOT_STATE), at, i32c(0), wasmgc.write(slot, SLOT_MARK),
+    at, field(SLOT_GENERATION), i32c(65535), [0x46], IF, at, i32c(0), wasmgc.write(slot, SLOT_GENERATION), [5],
+    at, at, field(SLOT_GENERATION), i32c(1), [0x6a], wasmgc.write(slot, SLOT_GENERATION), at, free, wasmgc.write(slot, SLOT_NEXT), index, wasmgc.gset(global + 1), END, END]))
+  let count = raw_get(3)
+  let larger = raw_get(4)
+  let (next, give) = helper(next, [Val.Ref(false, cell)], [i], [(1, Val.Ref(true, slot)), (2, i), (1, Val.Ref(true, slots))], flat([
+    free, i32c(0), [0x4e], IF, free, lset(2), table, free, array_get(slots), ltee(1), field(SLOT_NEXT), wasmgc.gset(global + 1), [5],
+    used, ltee(2), i32c(MAX_SLOTS), [0x4f], FAIL,
+    table, [0xd1, 4, 0x7f], i32c(0), [5], table, LENGTH, END, ltee(3), raw_get(2), [0x46], IF,
+    // Twice the slots, from 8 up to the maximum.
+    i32c(8), count, i32c(1), [0x74], count, [0x45, 0x1b], lset(3), count, i32c(MAX_SLOTS), count, i32c(MAX_SLOTS), [0x49, 0x1b], array_new_default(slots), lset(4),
+    raw_get(2), IF, larger, i32c(0), table, i32c(0), raw_get(2), wasmgc.array_copy(slots), END, larger, wasmgc.gset(global), END,
+    wasmgc.ref_null(cell), i32c(1), i32c(-1), i32c(0), struct_new(slot), lset(1), table, raw_get(2), at, array_set(slots),
+    raw_get(2), i32c(1), [0x6a], wasmgc.gset(global + 2), END,
+    at, raw_get(0), wasmgc.write(slot, SLOT_STATE), raw_get(2), at, field(SLOT_GENERATION), i32c(16), [0x74, 0x72], call(intrinsic), END]))
+  // The canonical drop enters the destructor, which sees the mark and only
+  // frees the slot. The state is an ordinary value from then on.
+  let (next, take) = helper(next, [i], [Val.Ref(false, cell)], [(1, Val.Ref(true, slot)), (1, state)], flat([
+    raw_get(0), call(intrinsic + 1), call(locate), ltee(1), field(SLOT_MARK), FAIL, at, field(SLOT_STATE), lset(2),
+    at, i32c(1), wasmgc.write(slot, SLOT_MARK), at, wasmgc.ref_null(cell), wasmgc.write(slot, SLOT_STATE),
+    raw_get(0), call(intrinsic + 2), raw_get(2), NON_NULL, END]))
+  x = next
+  Ok((x, Handle { locate, find, give, free: free_slot, take, ..h }))
+}
+
+// `[dtor]`. The host calls it as an export entry. This component also enters
+// it from its own `[resource-drop]` in `take`, which has marked the slot. That
+// is the only call while the component runs, and it only frees the slot.
+fn destructor(c: Context, h: Handle, fresh: Array[Int]) -> Array[Int] {
+  let at = raw_get(1)
+  let state = raw_get(2)
+  let cleanup = if h.drop < 0 { [] } else { flat([i32c(1), state, NON_NULL, struct_new(h.owner), call(c.base + h.drop), [0x1a]]) }
+  let found = flat([raw_get(0), call(h.locate), ltee(1), read(h.slot, SLOT_MARK)])
+  flat([word(STATE), i32c(IDLE), [0x47], IF, found, [0x45], FAIL, raw_get(0), call(h.free), [0x0f], END,
+    transition(IDLE, RUNNING), found, FAIL, fresh, at, read(h.slot, SLOT_STATE), lset(2),
+    at, i32c(1), wasmgc.write(h.slot, SLOT_MARK), at, wasmgc.ref_null(h.cell), wasmgc.write(h.slot, SLOT_STATE),
+    cleanup, release(c), raw_get(0), call(h.free), transition(RUNNING, IDLE), END])
+}
+
 pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
   library(checked, text).map_err(fn(d: resolve.Problem) { check.written(checked, d) })
 }
 
 fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
-  let p = hir.Package { stubs: stubs(text), ..hir.configured(checked, false, true)? }
+  let p = package(hir.configured(checked, false, true)?, text)?
+  borrows.check(p)?
   let (start, outward, _) = bind(p, text, [])?
   let mut plan = start
   let mut exports = outward
@@ -1367,7 +1598,16 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
       if program.functions.iter().any(fn(g: ir.Function) { g.kind == ir.FunctionKind.Plain && g.signature.item.span == span }) { used = used.push(key) }
     }
   }
-  let linked = !used.is_empty()
+  // The wrapper of an export drops a borrowed handle after the call.
+  for f in exports {
+    for (_, id) in f.params {
+      let area = plan.nodes[id].area
+      if area.handle != "borrow" || p.resources[area.resource].defined { continue }
+      let key = p.functions[p.resources[area.resource].drop].name
+      if !used.contains(key) { used = used.push(key) }
+    }
+  }
+  let linked = !used.is_empty() || defines(p)
   if linked {
     let (whole, outward, inward) = bind(p, text, used)?
     plan = whole
@@ -1377,7 +1617,14 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
   } else if let Some(bytes) = text_library(program, exports) {
     return Ok(bytes)
   }
-  let core = imports.iter().map(fn(f: Crossing) { wasmgc.Import { function: f.function, module_name: f.source, name: f.name, params: f.slots, results: f.results } }).collect()
+  let mut core = imports.iter().map(fn(f: Crossing) { wasmgc.Import { function: f.function, module_name: f.source, name: f.name, params: f.slots, results: f.results } }).collect()
+  for r in p.resources {
+    if !r.defined { continue }
+    for (name, results) in [("new", [Val.I32]), ("rep", [Val.I32]), ("drop", [])] {
+      core = core.push(wasmgc.Import { function: -1, module_name: r.module_name, name: "[resource-" + name + "]" + r.name, params: [Val.I32], results })
+    }
+  }
+  program = cells(p, program)
   let obj = wasmgc.object(program, false, [], true, core).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
   let i = Val.I32
   let params = if linked { [i, i, i, i, i] } else { [i, i, i, i] }
@@ -1397,8 +1644,15 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
     allocator = own
     entry = host
   }
-  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending, inward: false, taken: [] }
+  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending, inward: false, taken: [], handles: [] }
   let mut x = start
+  let mut intrinsic = imports.len()
+  for r in p.resources {
+    let (next, h) = resource(c, x, p, r, plan.jobs, intrinsic)?
+    x = next
+    c = Context { handles: c.handles.push(h), ..c }
+    if r.defined { intrinsic += 3 }
+  }
   let special = truthy(plan.nodes, imports)
   for (k, n) in plan.nodes.iter().enumerate() {
     let t = wasmgc.value_of(obj.t, n.ty)
@@ -1420,7 +1674,11 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
   let mut count = 2
   for (k, f) in exports.iter().enumerate() {
     let result = wasmgc.value_of(obj.t, plan.nodes[f.result].ty)
-    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wrapper(c, f, k + 1, wasmgc.fresh(x)))
+    let mut locals = [(1, i), (1, wasmgc.nullable(result))]
+    for (_, id) in f.params {
+      if foreign_borrow(c, id) { locals = locals.push((1, Val.Ref(true, c.handles[plan.nodes[id].area.resource].cell))) }
+    }
+    let (next, index) = helper(x, f.slots, f.results, locals, wrapper(c, f, k + 1, wasmgc.fresh(x)))
     x = next
     names = names.concat(export_bytes(f.name, index))
     count += 1
@@ -1434,6 +1692,14 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
       names = names.concat(export_bytes("cabi_post_" + f.name, done))
       count += 1
     }
+  }
+  for (k, r) in p.resources.iter().enumerate() {
+    if !r.defined { continue }
+    let h = c.handles[k]
+    let (next, index) = helper(x, [i], [], [(1, Val.Ref(true, h.slot)), (1, Val.Ref(true, h.cell))], destructor(c, h, wasmgc.fresh(x)))
+    x = next
+    names = names.concat(export_bytes(r.module_name.strip_prefix("[export]").unwrap_or("") + "#[dtor]" + r.name, index))
+    count += 1
   }
   let mut bodies: Array[Array[Int]] = []
   for i in 0..<program.functions.len() {

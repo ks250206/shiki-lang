@@ -1,0 +1,25 @@
+package acme:store;
+interface kv {
+  resource bucket {
+    constructor(name: string);
+    get: func(key: string) -> s64;
+    set: func(key: string, value: s64);
+    merge: static func(a: bucket, b: borrow<bucket>) -> bucket;
+  }
+  open: func(name: string) -> result<bucket, string>;
+  size: func(b: borrow<bucket>) -> s64;
+}
+world app {
+  import kv;
+  import log: func(s: string);
+  use kv.{bucket};
+  export make: func(name: string) -> bucket;
+  export keep: func(b: bucket, n: s64) -> option<bucket>;
+  export look: func(b: borrow<bucket>, key: string) -> s64;
+  export pair: func(a: bucket, b: borrow<bucket>) -> tuple<bucket, s64>;
+  export run: func(n: s64) -> s64;
+  export early: func(n: s64) -> s64;
+  export attempt: func(name: string) -> result<s64, string>;
+  export order: func(n: s64) -> s64;
+  export scenario: func(name: string, n: s64) -> s64;
+}

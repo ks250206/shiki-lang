@@ -1,0 +1,156 @@
+module app
+import wit.acme.store.kv
+
+affine enum Choice { One(kv.Bucket), Two(kv.Bucket), Zero }
+affine struct Pair { first: kv.Bucket, second: kv.Bucket }
+
+fn new() -> kv.Bucket effects { Unsafe } { kv.bucket_new("a") }
+fn take(b: kv.Bucket) -> Int effects { Unsafe } { b.handle.get("k") }
+fn both(local r: kv.BucketRef, b: kv.Bucket) -> Int effects { Unsafe } { r.get("k") }
+fn with_number(local r: kv.BucketRef, n: Int) -> Int effects { Unsafe } { r.get("k") + n }
+fn apply(local f: fn() -> Int effects { Unsafe }) -> Int effects { Unsafe } { f() + f() }
+fn same[T](x: T) -> T { x }
+fn twice[T](x: T) -> (T, T) { (x, x) }
+
+=== bound: can only be an argument or the receiver of a call
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  let r = b.handle //! SHK-T016
+  r.get("k")
+}
+=== returned: can only be an argument or the receiver of a call
+fn leak(b: kv.Bucket) -> kv.BucketRef effects { Unsafe } { b.handle } //! SHK-T016
+pub fn go(n: Int) -> Int effects { Unsafe } { leak(new()).get("k") }
+=== stored in a struct: a field cannot store this value
+struct Stored { r: kv.BucketRef } //! SHK-T016
+pub fn go(n: Int) -> Int { n }
+=== stored in a variant: a variant cannot store this value
+enum Stored { //! SHK-T016
+  One(kv.BucketRef),
+}
+pub fn go(n: Int) -> Int { n }
+=== stored in an array: can only be an argument or the receiver of a call
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  [b.handle].len() //! SHK-T016
+}
+=== wrapped: can only be an argument or the receiver of a call
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  match Some(b.handle) { Some(r) => r.get("k"), None => 0 } //! SHK-T016
+}
+=== captured: can only be an argument or the receiver of a call
+fn inner(local r: kv.BucketRef) -> Int effects { Unsafe } {
+  apply(fn() effects { Unsafe } { r.get("k") }) //! SHK-T016
+}
+pub fn go(n: Int) -> Int effects { Unsafe } { inner(new().handle) }
+=== generic: can only be an argument or the receiver of a call
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  same(b.handle).get("k") //! SHK-T016
+}
+=== moved by an argument: 'b' is borrowed by this call until it returns
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  both(b.handle, b) //! SHK-T013
+}
+=== moved inside an argument: 'b' is borrowed by this call until it returns
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  with_number(b.handle, 1 + take(b)) //! SHK-T013
+}
+=== dropped inside an argument: 'b' is borrowed by this call until it returns
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  with_number(b.handle, {
+    kv.bucket_drop(b) //! SHK-T013
+    1
+  })
+}
+=== assigned inside an argument: 'b' is borrowed by this call until it returns
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let mut b = new()
+  with_number(b.handle, {
+    b = new() //! SHK-T013
+    1
+  })
+}
+=== the owner is part of a struct: Pair is affine
+fn inner(local r: kv.BucketRef, p: Pair) -> Int effects { Unsafe } { r.get("k") }
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let p = Pair { first: new(), second: new() }
+  inner(p.first.handle, p) //! SHK-T013
+}
+=== used after a drop: value already moved
+fn inner(b: kv.Bucket) -> Int effects { Unsafe } {
+  kv.bucket_drop(b)
+  b.handle.get("k") //! SHK-T013
+}
+pub fn go(n: Int) -> Int { n }
+=== dropped twice: value already moved
+fn inner(b: kv.Bucket) -> Unit effects { Unsafe } {
+  kv.bucket_drop(b)
+  kv.bucket_drop(b) //! SHK-T013
+}
+pub fn go(n: Int) -> Int { n }
+=== moved twice: value already moved
+fn inner(b: kv.Bucket) -> Int effects { Unsafe } {
+  take(b) + take(b) //! SHK-T013
+}
+pub fn go(n: Int) -> Int { n }
+=== copied by a generic function: Bucket is affine
+fn inner(b: kv.Bucket) -> Unit {
+  let _ = twice(b) //! SHK-T013
+}
+pub fn go(n: Int) -> Int { n }
+=== in an array: Bucket is affine
+fn inner(b: kv.Bucket) -> Int { [b].len() } //! SHK-T013
+pub fn go(n: Int) -> Int { n }
+=== captured by a closure: Bucket is affine
+fn inner(b: kv.Bucket) -> Int effects { Unsafe } {
+  apply(fn() effects { Unsafe } { take(b) }) //! SHK-T013
+}
+pub fn go(n: Int) -> Int { n }
+=== effect of a parameter: the implicit drop of 'bucket' here has the effect Unsafe, which 'inner' does not declare
+fn inner(bucket: kv.Bucket) -> Unit { () } //! SHK-E001
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  inner(new())
+  n
+}
+=== effect on one branch: the implicit drop of 'bucket' here
+fn inner(bucket: kv.Bucket, n: Int) -> Option[kv.Bucket] {
+  if n > 3 { Some(bucket) } else { None }
+} //! SHK-E001
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  inner(new(), n)
+  n
+}
+=== effect of an early return: the implicit drop of 'bucket' here
+fn inner(bucket: kv.Bucket, r: Result[Int, String]) -> Result[kv.Bucket, String] {
+  let n = r? //! SHK-E001
+  Ok(bucket)
+}
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let _ = inner(new(), Ok(n))
+  n
+}
+=== effect of a part: the implicit drop of
+fn inner(pair: Pair) -> kv.Bucket { pair.first } //! SHK-E001
+pub fn go(n: Int) -> Int effects { Unsafe } { take(inner(Pair { first: new(), second: new() })) }
+=== effect in code that never runs: the implicit drop of 'bucket' here
+fn inner(bucket: kv.Bucket) -> Option[kv.Bucket] {
+  if 1 > 2 { return None } //! SHK-E001
+  Some(bucket)
+}
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  inner(new())
+  n
+}
+=== effect of a closure: the implicit drop of 'b' here
+fn inner(f: fn(kv.Bucket) -> Int) -> Int effects { Unsafe } { f(new()) }
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  inner(fn(b: kv.Bucket) { 1 }) //! SHK-E001
+}
+=== effect of a variant: the implicit drop of 'choice' here
+fn inner(choice: Choice) -> Int { 1 } //! SHK-E001
+pub fn go(n: Int) -> Int effects { Unsafe } { inner(Choice.One(new())) }

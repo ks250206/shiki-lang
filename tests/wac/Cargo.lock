@@ -184,7 +184,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wac-census"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "wac-sensors"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "wac-store"
 version = "0.0.0"
 dependencies = [
  "wit-bindgen",

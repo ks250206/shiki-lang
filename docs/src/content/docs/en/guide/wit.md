@@ -143,7 +143,7 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 - **Types**: Integer widths and signs, fields and cases must agree. The fields of an exported struct also need `pub`. A `newtype` matches its base type.
 - **Flags**: WIT `flags` is `EnumSet[E]`. `E` has the name of the `flags` and one case for each label.
 - **Refinements**: If an argument violates the `where` clause of a `newtype` or the `invariant` of a struct, the call traps before the function body runs. It does not return a WIT `Err`.
-- **Effects**: Functions must be synchronous. They can declare `Unsafe`, which [calls to imported functions](#calling-imported-functions) need, but no other effect such as `Async` or `Console`.
+- **Effects**: Functions must be synchronous. They can declare `Unsafe`, which [calls to imported functions](#calling-imported-functions) need, and `State`, but no other effect such as `Async` or `Console`.
 - **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions. The entry file can have other `pub fn` declarations if it implements no part of the world, that is, if modules implement every exported function.
 
 If anything does not match, Shiki reports every problem with its position, writes no file and exits with status 1. It also refuses to write over a WIT file that it read. For example, this is the error if `Age` is based on `U16`:
@@ -154,7 +154,7 @@ app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, 
 
 Cached builds depend on every WIT file, including those in `deps/`. After you edit one of them, the next build checks the code again.
 
-A world must export at least one function. A world that uses `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error. A world also cannot export a function named `memory` directly, because the component uses that name. A function of an interface can have it.
+A world must export at least one function. A world cannot export a function named `memory` directly, because the component uses that name. A function of an interface can have it.
 
 ### Calling imported functions
 
@@ -193,7 +193,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 | `acme:clock/now` in the versions 1.0.0 and 2.0.0 | `wit.acme.clock.now_v1_0_0` and `wit.acme.clock.now_v2_0_0` |
 
 - **Effects**: Every call needs the effect `Unsafe`, because Shiki cannot check what the host does.
-- **Types**: Parameters and results can have every type in the table under [Importing](#importing), at any depth. The number of parameters has no limit of its own. Any other type in an imported function is an error, even if the program does not call the function (`resource`: [#679](https://github.com/ks250206/shiki-lang/issues/679)).
+- **Types**: Parameters and results can have every type in the table under [Importing](#importing), at any depth. The number of parameters has no limit of its own. Any other type in an imported function is an error, even if the program does not call the function.
 - **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps. A `record` can become a struct with an `invariant` in the same way. The rules also apply to values inside lists and other types. If such a struct has a field of the type `percent`, that field must be `Percent`. With a plain `U32`, the build stops with an error, because the rule would be lost. If you use `wit_types.shiki`, no dependency can have the alias `wit_types` or a module with this name that the program uses: the build stops with an error.
 - **Failures**: A call has no `Result` of its own, but a WIT `result` is an ordinary `Result`. If the host function fails, returns invalid data such as broken UTF-8 or an unknown case, or calls the same component instance again, the component traps and cannot be used afterwards.
 - **Unused imports**: The component only imports the functions that the program can call.
@@ -233,6 +233,93 @@ pub fn book_price(name: String) -> U32 effects { Unsafe } {
 Name the cases of an `enum` or `variant`, and create structs, through the module of the interface that declares the type. If `catalog` took `category` from `types` with `use types.{category};`, the case would be `types.Category.Book`, with `import wit.acme.shelf.types`. `catalog.Category` would still work as the type of a parameter or variable. For a type from `wit_types.shiki`, use `wit_types`. An exported function that shares such a type with an import must use the generated type, not one of its own.
 
 The modules exist only during the build, so `shiki check` and the editor cannot find them yet. Files of your own below `wit/` cannot replace them.
+
+### Resources
+
+With `--wit`, a component can import and export WIT resources. The examples below use this file:
+
+```wit title="count.wit"
+package acme:count@1.0.0;
+
+interface meter {
+  resource counter {
+    constructor(start: s64);
+    add: func(n: s64) -> s64;
+    join: static func(first: counter, second: borrow<counter>) -> counter;
+  }
+}
+
+world library { export meter; }
+world app { import meter; export run: func() -> s64; }
+```
+
+A resource `counter` has two Shiki types. `Counter` owns the resource and can only be moved. `CounterRef` borrows it for one call. `b.handle` lends `b`.
+
+| WIT | Shiki |
+| --- | --- |
+| `counter`, `own<counter>` | `Counter` |
+| `borrow<counter>` | `local b: CounterRef` |
+| Constructor | `counter_new` |
+| `join: static func(…)` | `counter_join` |
+| Method `add` | Method of `CounterRef` |
+| End of the resource | `counter_drop` |
+
+#### Use an imported resource
+
+```text title="app.shiki"
+import wit.acme.count.meter
+
+pub fn run() -> Int effects { Unsafe } {
+  let a = meter.counter_new(1)
+  let b = meter.counter_new(10)
+  let sum = meter.counter_join(a, b.handle)
+  sum.handle.add(100)
+}
+```
+
+Shiki drops every owner that is still alive when its scope ends. This also happens on `return`, `?`, `break`, `continue`, when another value is assigned, and for results that nothing uses. Owners and `defer` blocks run in reverse order. To drop an owner earlier, call `meter.counter_drop(b)`. If a component traps, nothing is dropped inside it, and the host cleans up with the instance.
+
+- **Effects**: An implicit drop calls the host, so it needs `Unsafe` as well. If the function does not declare it, the build stops with `SHK-E001`, which names the variable and the position of the drop.
+- **Borrows**: A `CounterRef` can only be an argument or the receiver of a call. Storing, returning or capturing it is the error `SHK-T016`. The call that borrows `b.handle` cannot also move, drop or assign `b` (`SHK-T013`).
+- **Places**: `own` can be a parameter, a result, or directly inside `option`, `result` and `tuple`. Inside a `list`, `record` or `variant` it is an error, and a `borrow` can only be a parameter.
+
+`shiki check` and the editor do not run these checks, because the modules exist only during the build.
+
+#### Export a resource
+
+```shiki title="library.shiki"
+pub struct CounterRef { count: Cell[Int] }
+pub affine struct Counter { pub handle: CounterRef }
+
+pub fn counter_new(start: Int) -> Counter effects { State } {
+  Counter { handle: CounterRef { count: Cell.new(start) } }
+}
+
+impl CounterRef {
+  pub fn add(local self: Self, n: Int) -> Int effects { State } {
+    self.count.set(self.count.get() + n)
+    self.count.get()
+  }
+}
+
+pub fn counter_join(first: Counter, local second: CounterRef) -> Counter effects { State } {
+  first.handle.add(second.count.get())
+  first
+}
+```
+
+`CounterRef` holds the state, and its fields can be private. `Counter` has exactly one field, `pub handle: CounterRef`. Constructors, methods and static functions can also use the effect `State`.
+
+To run code when a resource ends, add `pub fn counter_drop(counter: Counter) -> Unit`. Shiki calls it once for each resource, whether the host or Shiki code drops it. It can read `counter.handle`. A Shiki function that drops a `Counter` needs the effects of `counter_drop`. While it runs, the host cannot call the component again.
+
+These commands join the two components. The last one prints `111`.
+
+```sh
+shiki build library.shiki --target component --wit count.wit --world library -o library.component.wasm
+shiki build app.shiki --target component --wit count.wit --world app -o app.component.wasm
+wac plug --plug library.component.wasm app.component.wasm -o composed.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y --invoke 'run()' composed.wasm
+```
 
 ### Composing with a Rust component
 
@@ -337,13 +424,13 @@ The [target reference](../../reference/targets/) lists the requirements for expo
 | Item | Importing | Generating |
 | --- | --- | --- |
 | `flags` with more than 32 labels | No | No |
-| `resource`, `own<T>`, `borrow<T>` | No | Never emitted |
+| `resource`, `own<T>`, `borrow<T>` | With [a session](#keep-resources-between-calls) | Only with [`--wit`](#resources) |
 | Runtime `import` | No | Only with `--wit` |
 | Exporting an `interface` | From a core module, or from a component with [Wasmtime](#run-wasm-gc-components) | Only with `--wit` |
 | `async` functions, `stream`, `future`, `error-context` | No | Never emitted |
 | Implementing an existing WIT file | N/A | [With `--wit`](#build-a-component-for-an-existing-wit), for exported functions |
 
-If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT resource in Wit.call` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
+If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT resource inside a list, record or variant in Wit.call` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
 
 ### Implementations you can call
 
@@ -424,12 +511,65 @@ Copy `shiki-component-helper` (`shiki-component-helper.exe` on Windows) from `cr
 | `engine` | `"wasmi"` (default) or `"wasmtime"`. Neither replaces the other after a failure. |
 | `helper` | Absolute path of the program, if it is not beside `shiki` or the native program. Shiki does not search `PATH`. The path must not contain `..`. A symbolic link is followed. |
 | `fuel` | Fuel for each call, 10 million by default and at most 100 billion. A loop of a million steps already needs more than the default. |
+| `max_sessions`, `max_resources` | Limits for [sessions](#keep-resources-between-calls), 0 by default |
 
-`helper` and `fuel` are only valid with `"wasmtime"`. The generated module, its effects and the result types are the same for both engines. If the program is missing, the call returns an `Err` with the path.
+`helper`, `fuel`, `max_sessions` and `max_resources` are only valid with `"wasmtime"`. The generated module, its effects and the result types are the same for both engines. If the program is missing, the call returns an `Err` with the path.
 
 Before a call, Shiki compares the function and all its types in the component with the `.wit` file. Interface names must match exactly, including the version: a grant for `acme:store/kv@1.0.0#get` does not call `@1.2.0`. A component that imports a function or a resource is rejected. Imports that only name types are allowed.
 
-Within a running program, each `helper` path has one helper process, and entries with the same path share it. It serves their calls one after another. It starts with the first call and keeps each component compiled, but every call gets a new instance. The policy's `timeout_ms` (10 seconds by default) covers everything from reading the files to the result, including the wait for an earlier call and compilation. If the helper does not stop within 250 ms after the timeout or a cancellation, Shiki ends it and starts a new one for the next call.
+Within a running program, each `helper` path has one helper process, and entries with the same path share it for their calls outside sessions. It serves these calls one after another. It starts with the first call and keeps each component compiled, but every call gets a new instance. The policy's `timeout_ms` (10 seconds by default) covers everything from reading the files to the result, including the wait for an earlier call and compilation. If the helper does not stop within 250 ms after the timeout or a cancellation, Shiki ends it and starts a new one for the next call.
+
+### Keep resources between calls
+
+`Wit.call` normally creates a new instance for every call, and a resource ends with its instance. If a world exports a resource, the generated functions therefore take a session, which keeps one instance alive. This works with Wasmtime only. The example calls `library.component.wasm` from [Resources](#resources):
+
+```text title="main.shiki"
+import meter
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  let sum = await meter.with_session(async fn(s) effects { Async, Unsafe } {
+    let a = await meter.meter_counter_new(s, 1)?
+    let b = await meter.meter_counter_new(s, 10)?
+    await meter.meter_counter_add(s, a.handle, 100)?
+    let c = await meter.meter_counter_join(s, a, b.handle)?
+    await meter.meter_counter_add(s, c.handle, 0)
+  })?
+  println(sum)
+  Ok(())
+}
+```
+
+```json title="policy.json"
+{
+  "wit_modules": {
+    "acme:count/library@1.0.0": {
+      "interface": "count.wit",
+      "module": "library.component.wasm",
+      "exports": [
+        "acme:count/meter@1.0.0#[constructor]counter",
+        "acme:count/meter@1.0.0#[method]counter.add",
+        "acme:count/meter@1.0.0#[static]counter.join"
+      ],
+      "engine": "wasmtime",
+      "max_sessions": 1,
+      "max_resources": 100
+    }
+  }
+}
+```
+
+```sh
+shiki wit-bindings count.wit --world library -o meter.shiki
+shiki run main.shiki --policy policy.json
+```
+
+The program prints `111`. `with_session` closes the session when its function ends, even with an `Err`. You can also call `session_open` and `session_close` yourself.
+
+- **Limits**: `max_sessions` (at most 32) is the number of sessions that can be open for this entry, and `max_resources` (at most 65,535) is the number of resources in each session. Both are 0 by default, so sessions are denied until the policy allows them. Each session has a helper process of its own.
+- **End of a resource**: Unlike in a component, an owner that goes out of scope in the calling program is not dropped at once. Call `meter_counter_drop`, or let the session do it. Closing a session, a cancellation between calls and the end of the program drop what is left, newest first. Dropping needs no entry in `exports`.
+- **Errors**: Resources that were dropped or moved, belong to another session or have another type return an `Err` before the guest runs, and the session stays open. If the guest traps, runs out of fuel or time, or is cancelled, the session closes, and later calls return `WIT session is closed`. No destructor runs after a trap.
+- **One call at a time**: A second call in the same session returns an `Err` while the first one runs. Different sessions are independent.
+- **Limits per call**: `fuel` and `timeout_ms` apply to each call, and to closing as a whole.
 
 ### Limits
 

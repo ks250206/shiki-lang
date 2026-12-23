@@ -12,6 +12,9 @@ use wasmi::{
     core::ValType,
 };
 
+/// Only sessions have resources, and Wasmi has no sessions.
+const NO_SESSION: &str = "a call without a session has no resource";
+
 struct Guest<'a> {
     store: Store<StoreLimits>,
     instance: Instance,
@@ -164,6 +167,7 @@ impl Layout {
             Kind::Float => out.push(ValType::F64),
             Kind::F32 => out.push(ValType::F32),
             Kind::Bool | Kind::Char | Kind::Fixed(_) | Kind::Flags(..) => out.push(ValType::I32),
+            Kind::Resource { .. } => unreachable!("{NO_SESSION}"),
             Kind::Text | Kind::List(_) => {
                 out.push(ValType::I32);
                 out.push(ValType::I32);
@@ -197,6 +201,7 @@ impl Layout {
 
     fn flatten(&self, bytes: &[u8], out: &mut Vec<Val>) {
         match &self.kind {
+            Kind::Resource { .. } => unreachable!("{NO_SESSION}"),
             Kind::Bool => out.push(Val::I32(bytes[0].into())),
             Kind::Char => out.push(Val::I32(u32_at(bytes) as i32)),
             Kind::Int => out.push(Val::I64(i64::from_le_bytes(bytes[..8].try_into().unwrap()))),

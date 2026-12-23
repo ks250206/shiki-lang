@@ -1,0 +1,50 @@
+// Direction D: implements the resources `log` and `counter` for Rust.
+pub struct LogRef { seen: Cell[Array[String]] }
+pub affine struct Log { pub handle: LogRef }
+
+pub struct CounterRef { name: String, count: Cell[Int], seen: Cell[Array[String]] }
+pub affine struct Counter { pub handle: CounterRef }
+
+pub fn log_new() -> Log effects { State } { Log { handle: LogRef { seen: Cell.new([]) } } }
+
+impl LogRef {
+  pub fn lines(local self: Self) -> Array[String] effects { State } { self.seen.get() }
+}
+
+pub fn counter_new(name: String, start: Int, local log: LogRef) -> Counter effects { State } {
+  Counter { handle: CounterRef { name: name, count: Cell.new(start), seen: log.seen } }
+}
+
+impl CounterRef {
+  pub fn add(local self: Self, amount: Int) -> Int effects { State } {
+    self.count.set(self.count.get() + amount)
+    self.count.get()
+  }
+}
+
+pub fn counter_join(target: Counter, local source: CounterRef) -> Counter effects { State } {
+  target.handle.add(source.count.get())
+  target
+}
+
+pub fn counter_split(source: Counter, at: Int) -> Result[(Counter, Counter), String] effects { State } {
+  let all = source.handle.count.get()
+  if at > all {
+    return Err("only a part")
+  }
+  source.handle.count.set(at)
+  let name = source.handle.name + "'"
+  let seen = source.handle.seen
+  Ok((source, Counter { handle: CounterRef { name: name, count: Cell.new(all - at), seen: seen } }))
+}
+
+pub fn counter_drop(counter: Counter) -> Unit effects { State } {
+  let line = if counter.handle.count.get() < 0 { "drop below zero " } else { "drop " }
+  counter.handle.seen.set(counter.handle.seen.get().push(line + counter.handle.name))
+}
+
+pub fn total(local first: CounterRef, local second: CounterRef) -> Int effects { State } {
+  first.count.get() + second.count.get()
+}
+
+pub fn finish(counter: Counter) -> Int effects { State } { counter.handle.count.get() }

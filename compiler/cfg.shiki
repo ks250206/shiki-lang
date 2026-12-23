@@ -9,6 +9,9 @@ pub struct LoopFrame { pub at: ir.Span, pub result: Option[ir.Ty], pub depth: In
 // on resume, how many of its parameters are frame fields, and the names of
 // those fields for the saved-state report (ADR 0351).
 pub struct Point { pub block: Int, pub payload: Int, pub span: ir.Span, pub names: Array[String] }
+// Where `lower` drops a value that owns a resource (see owners). `flag` is the
+// Bool that guards the drop, or -1.
+pub struct Site { pub block: Int, pub flag: Int, pub name: String, pub at: ir.Span, pub labels: Array[String] }
 pub struct State {
   // Coroutine bodies carry every binding through joins, so a resume edge
   // never reads a definition it does not dominate.
@@ -23,6 +26,11 @@ pub struct State {
   pub next: Int,
   pub locals: Array[Binding],
   pub loops: Array[LoopFrame],
+  // The Bool values that are constants, the names of the locals that own a
+  // resource by their index, and the drops.
+  pub known: Map[Int, Bool],
+  pub owned: Map[Int, String],
+  pub sites: Array[Site],
 }
 
 pub fn block(s: State, at: ir.Span, params: Array[ir.Definition]) -> State {

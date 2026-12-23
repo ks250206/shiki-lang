@@ -1,0 +1,73 @@
+module app
+
+pub struct LogRef { all: Cell[String] }
+pub affine struct Log { pub handle: LogRef }
+
+pub fn log_new() -> Log effects { State } { Log { handle: LogRef { all: Cell.new("") } } }
+pub fn log_drop(l: Log) -> Unit effects { State } { l.handle.all.set("gone") }
+
+impl LogRef {
+  pub fn text(local self: Self) -> String effects { State } { self.all.get() }
+}
+
+pub struct ItemRef { all: Cell[String], label: String, n: Cell[Int] }
+pub affine struct Item { pub handle: ItemRef }
+
+pub fn item_new(local log: LogRef, name: String) -> Item effects { State } {
+  Item { handle: ItemRef { all: log.all, label: name, n: Cell.new(0) } }
+}
+
+/// The log of a program that closes its session ends after its items.
+pub fn item_drop(i: Item) -> Unit effects { State } {
+  let all = i.handle.all.get()
+  if all == "gone" { panic("the log ended first") }
+  if i.handle.label == "bad" { panic("bad item") }
+  i.handle.all.set(all + "-" + i.handle.label)
+}
+
+pub fn item_join(a: Item, local b: ItemRef) -> Item effects { State } {
+  a.handle.n.set(a.handle.n.get() + b.n.get())
+  a
+}
+
+impl ItemRef {
+  pub fn name(local self: Self) -> String { self.label }
+  pub fn count(local self: Self, by: Int) -> Int effects { State } {
+    self.n.set(self.n.get() + by)
+    self.n.get()
+  }
+}
+
+pub fn find(local log: LogRef, name: String) -> Result[Item, String] effects { State } {
+  if name == "" { Err("no name") } else { Ok(item_new(log, name)) }
+}
+
+pub fn pair(local log: LogRef, a: String, b: String) -> (Item, Int, Item) effects { State } {
+  (item_new(log, a), 7, item_new(log, b))
+}
+
+pub fn many(local log: LogRef, n: Int) -> Option[Item] effects { State } {
+  if n > 0 { Some(item_new(log, "many")) } else { None }
+}
+
+pub fn finish(i: Item) -> String effects { State } { i.handle.name() }
+
+pub fn maybe(i: Option[Item]) -> Int effects { State } {
+  match i { Some(i) => i.handle.count(1), None => -1 }
+}
+
+pub fn both(local a: ItemRef, b: Item) -> Int effects { State } { a.count(1) + b.handle.count(1) }
+pub fn same(local a: ItemRef, local b: ItemRef) -> Int effects { State } {
+  a.count(1)
+  b.count(1)
+}
+
+pub fn spin(n: Int) -> Int {
+  let mut i = 0
+  while i < n { i += 1 }
+  i
+}
+
+pub fn crash() -> Unit { panic("crash") }
+
+pub fn twice(n: Int) -> Int { n * 2 }

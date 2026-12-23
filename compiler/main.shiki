@@ -155,7 +155,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
           result = component.generate(c, parts[0])
         }
       }
-      print(wasmgc.hex(result.map_err(fn(d) { d.message })?))
+      match result {
+        Ok(bytes) => print(wasmgc.hex(bytes)),
+        Err(d) => return await emit_failure(d),
+      }
     }
     return Ok(())
   }

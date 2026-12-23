@@ -532,23 +532,34 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     let result = child.wait_with_output().map_err(io)?;
     if !result.status.success() {
         let text = String::from_utf8_lossy(&result.stderr);
-        let (span, message) = emit_failure(text.trim());
-        return Err(Diagnostic::new("SHK-B001", span, message));
+        let (code, span, message) = emit_failure(text.trim());
+        return Err(Diagnostic::new(code, span, message));
     }
     sent.map_err(io)?;
     String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))
 }
 
-/// The position and message of compiler/main.shiki's `CODE FILE:START:END
-/// MESSAGE` line. Any other text is a failure of the emitter itself.
-fn emit_failure(text: &str) -> (Span, &str) {
+/// The code, position and message of compiler/main.shiki's `CODE
+/// FILE:START:END MESSAGE` line. Any other text is a failure of the emitter
+/// itself.
+fn emit_failure(text: &str) -> (&'static str, Span, &str) {
+    // ADR 0364: the checks of WIT resources run in the component emitter.
+    const CODES: [&str; 5] = ["SHK-B001", "SHK-E001", "SHK-T011", "SHK-T013", "SHK-T016"];
     let mut parts = text.splitn(3, ' ');
-    let at = parts.next().filter(|code| code.starts_with("SHK-"));
-    let mut at = at.and(parts.next()).into_iter().flat_map(|s| s.split(':'));
+    let head = parts.next().filter(|code| code.starts_with("SHK-"));
+    let code = CODES.iter().find(|code| head == Some(code));
+    let mut at = head
+        .and(parts.next())
+        .into_iter()
+        .flat_map(|s| s.split(':'));
     let mut offset = || at.next().and_then(|n| n.parse().ok());
     match (offset(), offset(), offset(), parts.next()) {
-        (Some(file), Some(start), Some(end), Some(message)) => (Span { file, start, end }, message),
-        _ => (Span::default(), text),
+        (Some(file), Some(start), Some(end), Some(message)) => (
+            code.unwrap_or(&CODES[0]),
+            Span { file, start, end },
+            message,
+        ),
+        _ => (CODES[0], Span::default(), text),
     }
 }
 
@@ -582,7 +593,11 @@ fn emitter_failures_keep_their_position() {
     let at = |file, start, end| Span { file, start, end };
     assert_eq!(
         emit_failure("SHK-B001 2:10:14 no tensor"),
-        (at(2, 10, 14), "no tensor")
+        ("SHK-B001", at(2, 10, 14), "no tensor")
+    );
+    assert_eq!(
+        emit_failure("SHK-T016 0:1:4 no borrow"),
+        ("SHK-T016", at(0, 1, 4), "no borrow")
     );
     for text in [
         "",
@@ -590,7 +605,7 @@ fn emitter_failures_keep_their_position() {
         "SHK-B001 2:10 no end",
         "a 1:2:3 b",
     ] {
-        assert_eq!(emit_failure(text), (Span::default(), text));
+        assert_eq!(emit_failure(text), ("SHK-B001", Span::default(), text));
     }
 }
 

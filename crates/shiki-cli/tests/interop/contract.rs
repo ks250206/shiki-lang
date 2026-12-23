@@ -755,8 +755,8 @@ fn worlds_outside_this_version_name_the_item_and_its_issue() {
         ),
         (
             "export files: interface { resource file; open: func() -> file; }",
-            "2:36",
-            "unsupported WIT resource 'file' of export files (#679)",
+            "2:42",
+            "the entry module imports no module 'files' to implement the WIT export 'files' with 'open'",
         ),
     ] {
         let wit = format!("package a:b; world w {{\n{items}\nexport run: func(); }}");

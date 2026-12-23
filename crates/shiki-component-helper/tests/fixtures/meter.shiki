@@ -1,0 +1,53 @@
+module app
+import wit.world
+
+pub struct CounterRef { count: Cell[Int] }
+pub affine struct Counter { pub handle: CounterRef }
+
+pub fn counter_new(start: Int) -> Counter effects { State } {
+  Counter { handle: CounterRef { count: Cell.new(start) } }
+}
+
+impl CounterRef {
+  pub fn add(local self: Self, n: Int) -> Int effects { State } {
+    self.count.set(self.count.get() + n)
+    self.count.get()
+  }
+  pub fn value(local self: Self) -> Int effects { State } { self.count.get() }
+  pub fn grow(local self: Self, to: Int) -> Int effects { State } {
+    let mut rounds = 0
+    while self.count.get() < to {
+      self.count.update(fn(n) { n * 2 + 1 })
+      rounds += 1
+    }
+    rounds
+  }
+  pub fn swap(local self: Self, n: Int) -> Int effects { State } {
+    let before = self.count.get()
+    let old = self.count.replace(n)
+    before * 1000000 + old * 1000 + self.count.get()
+  }
+}
+
+pub fn counter_join(a: Counter, local b: CounterRef) -> Counter effects { State } {
+  a.handle.add(b.value())
+  a
+}
+
+pub fn counter_split(a: Counter, at: Int) -> Result[Counter, String] effects { State, Unsafe } {
+  let v = a.handle.value()
+  if at > v {
+    return Err("too large")
+  }
+  a.handle.add(-at)
+  let b = counter_new(at)
+  Ok(b)
+}
+
+pub fn counter_drop(c: Counter) -> Unit effects { State, Unsafe } {
+  world.note("cleanup", c.handle.value())
+}
+
+pub fn total(local a: CounterRef, local b: CounterRef) -> Int effects { State } { a.value() + b.value() }
+
+pub fn finish(c: Counter) -> Int effects { State, Unsafe } { c.handle.value() }

@@ -385,6 +385,10 @@ pub fn behavior(op: Op) -> Behavior {
   }
 }
 
+// The assignment of a Cell, which has one mutable field. Like the integers
+// below, only a library uses it. `Field` reads the current value.
+pub const CELL_SET: String = "component.cell.set"
+
 // Private to the verified library -> WasmGC path. These never enter the
 // portable intrinsic table, text reader or Core interchange formats.
 pub fn component_integer(name: String) -> Option[(String, String)] {

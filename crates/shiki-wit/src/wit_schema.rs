@@ -14,7 +14,7 @@ pub(crate) use source::open_regular;
 #[cfg(test)]
 mod tests;
 
-pub use names::{case_name, ident, type_name};
+pub use names::{borrowed_name, callee, case_name, ident, resource_function, type_name};
 pub use source::SourceFile;
 pub use spelling::{Body, Definition, Named, Spelling};
 
@@ -33,7 +33,7 @@ pub const PRELUDE_TYPES: &[&str] = &[
 
 /// Part of every cache key. Increase it when the same files resolve to a
 /// different schema.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// One error with a `file:line:column` position if there is one.
 #[derive(Clone, Debug, PartialEq, Eq)]

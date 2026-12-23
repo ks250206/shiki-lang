@@ -176,7 +176,8 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   }
   for label in r.labels {
     // ADR 0364. A typed component import is an ordinary call to its stub.
-    if table.library && label == "Unsafe" { continue }
+    // A Cell belongs to the values of the component, so it needs no operation.
+    if table.library && (label == "Unsafe" || label == "State") { continue }
     if table.bootstrap || table.native_user {
       // The operations of a language model are network operations.
       if label == "Async" || label == "LLM" && table.native_user { continue }
@@ -364,7 +365,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
     for r in m.program.structs {
       if m.prefix + r.name.text != name { continue }
       // `moves` already checked every use; Core has no affine types.
-      if r.affine && !table.bootstrap {
+      if r.affine && !table.bootstrap && !table.library {
         return Err(resolve.problem("SHK-B001", resolve.Loc { file: m.file, start: r.name.span.start, end: r.name.span.end }, "unsupported Core record"))
       }
       for a in r.generics { params = params.push(named(m.file, a.name)) }

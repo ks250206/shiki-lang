@@ -344,8 +344,13 @@ pub fn contract(
     let snapshot = snapshot(sources)?;
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
-        emit_snapshot(command, data).inspect_err(|d| {
-            crate::pipeline::unsupported("build", "component", d);
+        emit_snapshot(command, data).map_err(|mut d| {
+            // The prelude follows the sources and has no text to show.
+            if d.span.file >= sources.len() {
+                d.span = Span::default();
+            }
+            crate::pipeline::unsupported("build", "component", &d);
+            d
         })
     };
     let modules = contract.modules().collect::<Vec<_>>().join(" ");

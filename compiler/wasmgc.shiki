@@ -282,6 +282,16 @@ fn record(fields: Array[Val]) -> Composite {
   Composite.CStruct(fs)
 }
 
+// A Cell, and the cell of a resource handle in a component (ADR 0364).
+pub const HANDLE: String = "@Handle"
+const MUTABLE: Array[String] = ["$Cell", HANDLE]
+
+fn mutable_record(fields: Array[Val]) -> Composite {
+  let mut fs = [field(fields[0])]
+  for v in fields[1..<fields.len()] { fs = fs.push(FieldType { mutable: true, ..field(v) }) }
+  Composite.CStruct(fs)
+}
+
 fn subtype(c: Composite) -> SubType {
   SubType { is_final: true, supertype: None, composite: c }
 }
@@ -546,7 +556,8 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
             t = t2
             vals = vals.push(x)
           }
-          record(vals)
+          // The first field of every record is its depth, which never changes.
+          if MUTABLE.contains(p.adts[id].item.name) { mutable_record(vals) } else { record(vals) }
         },
         ir.Shape.Enum(vs) => {
           let base = SubType { is_final: false, supertype: None, composite: record([Val.I32, Val.I32]) }
@@ -657,13 +668,15 @@ fn br(d: Int) -> Array[Int] { [0x0c].concat(uleb(d)) }
 fn br_if(d: Int) -> Array[Int] { [0x0d].concat(uleb(d)) }
 fn gc(op: Int) -> Array[Int] { [0xfb].concat(uleb(op)) }
 pub fn read(t: Int, k: Int) -> Array[Int] { gc(2).concat(uleb(t)).concat(uleb(k)) }
+pub fn write(t: Int, k: Int) -> Array[Int] { gc(5).concat(uleb(t)).concat(uleb(k)) }
 pub fn struct_new(t: Int) -> Array[Int] { gc(0).concat(uleb(t)) }
 pub fn cast(t: Int) -> Array[Int] { gc(0x16).concat(sleb(t)) }
 pub fn array_get(t: Int) -> Array[Int] { gc(0x0b).concat(uleb(t)) }
 pub fn array_get_u(t: Int) -> Array[Int] { gc(0x0d).concat(uleb(t)) }
 pub fn array_set(t: Int) -> Array[Int] { gc(0x0e).concat(uleb(t)) }
 pub fn array_new_default(t: Int) -> Array[Int] { gc(0x07).concat(uleb(t)) }
-fn array_copy(t: Int) -> Array[Int] { gc(0x11).concat(uleb(t)).concat(uleb(t)) }
+pub fn ref_null(t: Int) -> Array[Int] { [0xd0].concat(sleb(t)) }
+pub fn array_copy(t: Int) -> Array[Int] { gc(0x11).concat(uleb(t)).concat(uleb(t)) }
 fn ref_func(f: Int) -> Array[Int] { [0xd2].concat(uleb(f)) }
 
 const BLOCK: Array[Int] = [0x02, 0x40]
@@ -743,6 +756,8 @@ pub struct Extra {
   pub declared: Array[Int],
   pub sites: Array[String],
   pub data: Array[Array[Int]],
+  // More globals of a library after the two of its imports, with their types.
+  pub globals: Array[(Val, Array[Int])],
   pub depths: Map[String, Int],
   pub named: Map[String, Int],
   pub printers: Map[String, Int],
@@ -1566,6 +1581,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         return tensor_op(b, name.substring(7, name.len()).unwrap(), xs, ty, span)
       }
       if b.x.library {
+        if name == ir.CELL_SET {
+          return Ok(put(get(get(b, xs[0]), xs[1]), [write(idx(b, xs[0]), 1), i32c(0)]))
+        }
         if let Some((width, op)) = ir.component_integer(name) {
           return Ok(fixed_helper(b, name, xs, ty, width, op))
         }
@@ -4025,7 +4043,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, linke
   if take && !wasi { symbols = symbols.push("take") }
   let runtime_count = if library { PRINT + 1 } else if wasi { DECIMAL + 1 } else { 0 }
   let fn_base = symbols.len() + runtime_count
-  let mut x = Extra { library, wasi, imports: symbols, runtime: if library || wasi { symbols.len() } else { 0 }, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let mut x = Extra { library, wasi, imports: symbols, runtime: if library || wasi { symbols.len() } else { 0 }, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -4105,6 +4123,10 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, linke
   Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, runtime, code: parts.push(code), sinks, finish, state: shared != Val.I32 })
 }
 
+// Type entries of a library, with only mutable fields.
+pub fn array_type(item: Val) -> Array[Int] { enc_composite(Composite.CArray(FieldType { storage: Storage.SVal(item), mutable: true })) }
+pub fn struct_type(items: Array[Val]) -> Array[Int] { enc_composite(Composite.CStruct(items.iter().map(fn(v: Val) { FieldType { mutable: true, ..field(v) } }).collect())) }
+
 // The index after the globals of a library's program. `assemble` puts the two
 // globals of a library with Core imports there.
 pub fn first_free_global(obj: Object) -> Int {
@@ -4172,6 +4194,10 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
     // The export and address of the result that waits for post-return.
     for _ in 0..<2 { globals = globals.concat([0x7f, 1]).concat(i32c(0)).concat(END) }
     nglobals += 2
+  }
+  for (ty, init) in x.globals {
+    globals = globals.concat(flat([enc_val(ty), [1], init, END]))
+    nglobals += 1
   }
   let mut exports = vector(2, name("main").push(0).concat(uleb(main_export)).concat(name("__shiki_stack")).push(3).concat(uleb(budget(x) + 3)))
   if !library_exports.is_empty() {

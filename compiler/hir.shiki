@@ -11,6 +11,18 @@ import ir
 import ast
 
 pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int }
+// ADR 0364. A WIT resource. `owner` is the affine type that holds `own` and
+// `reference` is the type of its `handle`, which stands for `borrow`. `drop` is
+// the function that ends a value: the import of a foreign resource, or the
+// optional cleanup of one that this component defines. It is -1 if absent.
+pub struct Resource {
+  pub defined: Bool,
+  pub module_name: String,
+  pub name: String,
+  pub owner: String,
+  pub reference: String,
+  pub drop: Int,
+}
 pub struct Package {
   pub trace_files: Array[(String, String)],
   pub g: resolve.Globals,
@@ -20,6 +32,9 @@ pub struct Package {
   pub by_name: Map[String, Int],
   // ADR 0364. Functions that a component imports. Their bodies are never lowered.
   pub stubs: Array[String],
+  // Empty unless a WIT contract has resources. Only then does a scope drop
+  // what it still owns.
+  pub resources: Array[Resource],
   pub method_module: Int,
   pub methods: Array[Method],
   pub traits: Array[ir.Named],
@@ -213,7 +228,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { stubs: [], trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, wasi, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { stubs: [], resources: [], trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, wasi, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.
