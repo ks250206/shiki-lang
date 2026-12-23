@@ -36,8 +36,8 @@ shiki run examples/wit/main.shiki --policy examples/wit/policy.json
 import labels
 
 async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
-  let item = (await labels.make_label("測定", 42))?
-  println((await labels.caption(item))?)
+  let item = await labels.make_label("測定", 42)?
+  println(await labels.caption(item)?)
   println(item.count)
   Ok(())
 }
@@ -65,15 +65,114 @@ async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
 
 ## 対応範囲
 
+WIT を扱う機能は2つあり、対応する型が異なります。
+
+- **取り込み側**: `shiki wit-bindings` と、生成コードが呼ぶ `Wit.call`・`Wit.call_unit`。WIT の関数を標準インタプリタから呼びます。
+- **生成側**: `shiki build --target wit` と `--target component`。Shiki の公開関数から WIT とコンポーネントを作ります。
+
+### 取り込み側で使える型
+
 | WIT | Shiki |
 | --- | --- |
-| `s64`, `f64`, `bool`, `char`, `string` | `Int`, `F64`, `Bool`, `Char`, `String` |
+| `s64`, `f64`, `f32`, `bool`, `char`, `string` | `Int`, `F64`, `F32`, `Bool`, `Char`, `String` |
 | `list<T>` | `Array[T]` |
-| `option<T>` | `Option[T]` |
-| 名前付きの空でない `record` | `pub struct` |
+| `option<T>`（`option<option<T>>` も可） | `Option[T]`（`Option[Option[T]]`） |
+| 2〜12要素の `tuple<A, B, …>` | `(A, B, …)` |
+| `result<T, E>` | `Result[T, E]`。省略した側は `Unit` |
+| 空でない `record` | `pub struct` |
+| 空でない `variant` | `pub enum`。値を持つケースは引数1個 |
+| 空でない `enum` | 引数のない `pub enum` |
+| `type 別名 = T` | 別名を展開した型 |
 
-1ファイルに1つの world を定義し、同期関数を直接 export します。実行時の import、リソース、インターフェース単位の export、`variant`、`result`、直接入れ子にした `option` には対応していません。
+`variant` のケースに複数の値があるときは、WIT と同じく1個のタプルとして渡します。たとえば `pair(tuple<s64, f32>)` は `Pair((Int, F32))` です。関数が `result<s64, string>` を返す場合、生成した関数の型は `Result[Result[Int, String], String]` になります。外側の `Err` は許可の不足や実行の失敗、内側の `Err` はゲストが返したエラーです。
 
-実装には Shiki の `build --target component` が作る形式のコンポーネントを使えます。1個のコアモジュールの関数を同名で直接公開し、UTF-8 の Canonical ABI を使う構成が対象です。コンポーネントでは WIT の型も照合します。サンプルのように同じ ABI のコアモジュール（WAT または Wasm）を直接指定する場合、型情報は `.wit` が提供します。実装と定義を一緒に管理し、信頼する組み合わせだけを許可してください。
+`f32` と `f64` は有限の値だけを受け渡せます。NaN や無限大は外側の `Err` になります。
+
+### 生成側で使える型
+
+| Shiki | WIT |
+| --- | --- |
+| `Int`, `I64` | `s64` |
+| `U8`, `U16`, `U32`, `U64` | `u8`, `u16`, `u32`, `u64` |
+| `I8`, `I16`, `I32` | `s8`, `s16`, `s32` |
+| `I128`, `U128` | `tuple<u64, u64>`（下位、上位の順） |
+| `F64` | `f64` |
+| `F32`, `F16`, `BF16` | `f32` |
+| `Bool`, `Char`, `String` | `bool`, `char`, `string` |
+| `Array[T]`, `Set[T]` | `list<T>` |
+| `Map[K, V]` | `list<tuple<K, V>>` |
+| タプル、`Option[T]`、`Result[T, E]` | `tuple`、`option<T>`、`result<T, E>`（`Unit` の側は省略） |
+| `pub struct` | `record` |
+| `pub enum`（引数のないものも含む） | `variant` |
+| `pub newtype` | `value` フィールドを持つ `record` |
+
+公開する関数や型の条件は[ライブラリとして公開する手順](../interop/)を参照してください。生成側が出力した WIT でも、取り込み側が対応しない型を含むと `wit-bindings` は失敗します。たとえば `U8` を引数に取る関数は公開できますが、`Wit.call` からは呼べません。
+
+### 対応していないもの
+
+| 項目 | 取り込み側 | 生成側 |
+| --- | --- | --- |
+| 固定幅整数 `u8`〜`u64`, `s8`〜`s32` | 非対応 | 対応 |
+| `flags` | 非対応 | 出力しない（`EnumSet` は公開できない） |
+| `resource`, `own<T>`, `borrow<T>` | 非対応 | 出力しない |
+| 実行時の `import` | 非対応 | 出力しない |
+| `interface` 単位の export | 非対応 | 出力しない。関数は world に直接並ぶ |
+| `interface` の型を取り込む `use` | 非対応。型は world の中で定義する | 出力しない |
+| `async` の関数、`stream`, `future`, `error-context` | 非対応 | 出力しない |
+| 1ファイルに複数の world、複数ファイルのパッケージ | 非対応 | 出力しない |
+| 用意した WIT に合わせた実装の生成 | ― | 非対応。WIT は常に Shiki のコードから作る |
+
+`wit-bindings` は対応していない定義を見つけると、`unsupported WIT type U8`、`WIT imports are not supported`、`expected direct WIT function exports` などのメッセージを表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
+
+### 呼び出せる実装
+
+`module` には、`.wit` と同じ ABI で書いたコアモジュール（WAT または Wasm）か、コンポーネントを指定します。コンポーネントは、1個のコアモジュールの関数を同名で直接公開し、UTF-8 の Canonical ABI を使うものが対象です。コンポーネントでは WIT の型も照合します。コアモジュールでは `.wit` だけが型情報になるため、実装と定義を一緒に管理し、信頼する組み合わせだけを許可してください。
+
+:::caution[`--target component` の出力は、ほとんどが `Wit.call` で動きません]
+`Wit.call` は Wasmi でゲストを実行します。Wasmi は Wasm GC に対応していません。一方、`--target component` は通常、Wasm GC を使うコンポーネントを作ります。`pub fn add(a: Int, b: Int) -> Int` だけのライブラリでも、呼び出すと `exceptions proposal not enabled` や ``rec group usage requires `gc` proposal to be enabled`` を含む `Err` になります。Wasm GC に対応した Wasmtime 51 以降などで実行してください。
+:::
+
+例外は、文字列の連結だけのライブラリです。次の条件をすべての公開関数が満たすと、Wasm GC を使わないコンポーネントになり、`Wit.call` から呼べます。
+
+- 引数と戻り値がすべて `String` である。
+- 本体が、引数、256バイトまでの文字列リテラル、それらの連結だけでできている。分岐やほかの処理がない。
+
+条件に合わない関数が1つでもあると、ライブラリ全体が Wasm GC を使います。次の例は条件を満たします。
+
+```shiki title="greeting.shiki"
+pub fn greet(name: String) -> String { "こんにちは、" + name }
+```
+
+```text title="main.shiki"
+import greeting_api
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  println(await greeting_api.greet("Shiki")?)
+  Ok(())
+}
+```
+
+```json title="greeting.json"
+{
+  "wit_modules": {
+    "shiki:library/library": {
+      "interface": "greeting.wit",
+      "module": "greeting.component.wasm",
+      "exports": ["greet"]
+    }
+  }
+}
+```
+
+3つのファイルを同じディレクトリに置いて実行すると、「こんにちは、Shiki」と表示します。
+
+```sh
+shiki build greeting.shiki --target wit -o greeting.wit
+shiki build greeting.shiki --target component -o greeting.component.wasm
+shiki wit-bindings greeting.wit -o greeting_api.shiki
+shiki run main.shiki --policy greeting.json
+```
+
+### 上限
 
 ゲストのインスタンスは呼び出しごとに作り直します。開始関数やホストへの import は実行できません。定義は 64 KiB まで、公開関数は256個まで、引数は各64個までです。モジュールは 4 MiB、ゲストのメモリは 32 MiB、可変長データの受け渡しは入力と出力それぞれ 64 KiB が上限です。実行には1回あたり 1,000 万 fuel の制限があります。
