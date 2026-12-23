@@ -108,26 +108,33 @@ An engine stack overflow is not a Shiki trap. Wasmtime reports `call stack exhau
 ### Decision
 
 1. **Byte budget.** A module keeps the remaining stack bytes in a mutable `i32` global. A function traps with `SHK-R005` when the logical depth is 10,000 or when the budget is smaller than its frame. Otherwise it subtracts its frame, and every return adds it back.
-2. **Unwinding.** A function with a handler saves the budget in a local. The handler restores it together with the logical depth, so a cleanup has the depth and the bytes of its own frame. The first trap still wins.
-3. **Frame bound.** With `p` parameters, `s` other locals that live across blocks, `t` block-local ones and `b` blocks:
+2. **Unwinding.** A function with a handler saves the budget in a local. The handler restores it together with the logical depth, so a cleanup has the depth and the bytes of its own frame. The first trap still wins, and a trap in a cleanup does not replace its text.
+   - **Cleanup allowance.** The frame that trapped has almost no bytes left. A handler therefore lowers the floor of the budget from 0 to -32 KiB for the rest of the entry. Only a trap reaches a handler and a trap always ends the entry, so normal code never uses these bytes. The floor limits the depth, so a cleanup that returns gives its bytes back to the next one. A runaway recursion in a cleanup stops at the new floor.
+   - The 10,000 logical calls have no allowance. A cleanup of the deepest frame cannot call another function, as in the interpreter.
+3. **Frame estimate.** With `p` parameters, `s` other locals that live across blocks, `t` block-local ones and `b` blocks:
    - Cranelift: `64 + 24p + 32s + 10(t + b)`. It splits a local that lives across blocks into up to four slots.
    - V8: `128 + 20(p + s + t) + 8p`. This also bounds the frames of its optimizing tier.
    - A component can run on both and takes the larger value.
-   - A recursive printer or comparison takes 256 bytes per level.
-4. **The host states its stack.** A module cannot read the engine limit. It starts with 512 KiB, the Wasmtime default, minus 32 KiB for leaf helpers.
-   - WASI reads `SHIKI_WASM_STACK=<bytes>` from the environment. A value below 64 KiB is ignored.
-   - `wasm-gc` exports the global as `__shiki_stack`. `host.mjs` sets it from the option `stackSize`, or measures up to 4 MiB of free stack. It keeps 128 KiB for host calls.
-   - `shiki run` and `shiki bench` give all three targets 256 MiB and state it.
-5. **Self tail calls.** A direct self call whose result is returned unchanged becomes a loop in functions without handlers, also through the joins of nested `if` and `match`. Each iteration records its call site and counts as a logical call, so ADR 0281's limit and location hold with one engine frame. `tail_jump` from the countdown pass counts its iterations too.
-6. **Recursive values.** The printers and comparisons of a type that contains itself charge the same budget. They report the expression that entered them. A trap discards the text of a value that was printed in part.
+   - The caller reserves the stack arguments of its widest call. An operation with `w > 4` operands adds `8(w - 4)` on Cranelift and `16(w - 4)` on V8, which also spills the operands.
+   - The engine allocates a frame before the function can check it. A function above 16 KiB therefore becomes a guard, which checks the budget and then calls the body. A smaller frame fits the reserve of point 4.
+   - A recursive printer or comparison takes 256 bytes per level. `value.eq` and `value.cmp` can trap for this reason. They have the behavior `resource`, so a `defer` protects them.
+4. **The host states its stack.** A module cannot read the engine limit. It starts with 512 KiB, the Wasmtime default, minus the 32 KiB for cleanups and 32 KiB for leaf helpers and one uncharged frame.
+   - WASI reads `SHIKI_WASM_STACK=<bytes>` from the environment. This is a trusted setting of the host. It must not exceed the stack of the engine, and the guest cannot check it. A number above the real stack lets the engine overflow first.
+   - The guest accepts only a complete decimal number from 131,072 (128 KiB) to 268,435,456 (256 MiB, the stack of `shiki run`). It ignores an empty value, a sign, a space, a unit, any other trailing text and a number out of range, and keeps the default.
+   - `wasm-gc` exports the global as `__shiki_stack`. `host.mjs` sets it from the option `stackSize`, or measures up to 4 MiB of free stack. It keeps 128 KiB for host calls and 32 KiB for cleanups. `stackSize` is trusted in the same way.
+   - `shiki run` and `shiki bench` give all three targets 256 MiB and state it. Both run `wasm-gc` in a worker.
+   - `__shiki_stack` holds the budget of a new entry. `main` and `_start` copy it, and reset the depth, the floor and the pending trap. A host can thus call an instance again after a trap. Component exports reset the same state, although a runtime does not enter a component again after a trap.
+5. **Self tail calls.** A direct self call whose result is returned unchanged becomes a loop in functions without handlers, also through the joins of nested `if` and `match`. Each iteration records its call site and counts as a logical call, so ADR 0281's limit and location hold with one engine frame. `tail_jump` from the countdown pass counts its iterations too. `wasm-gc` records the site of each one, so the backtrace has the repeated frames of ADR 0281. WASI prints no backtrace.
+6. **Recursive values.** The printers and comparisons of a type that contains itself charge the same budget. They report the expression that entered them, also through a container such as `Array[List]`. A trap discards the text of a value that was printed in part.
 7. **Locations.** A lifted function reports its caller at the limit. A WASI module records that site before an indirect call. A closure that the optimizer turned into a plain function still counts as lifted. The self-hosted `item_target` now skips the environment parameter, so the wrapper of a function item is not an extra logical call.
 8. **`panic`, `todo` and `unreachable`** lower in the self-hosted compiler as `trap.text` followed by `SHK-R012`, as in the Rust lowering. `wasip2` rejected them before.
 
 ### Consequences
 
-- Without a stated stack, a small function reaches about 2,400 calls on Wasmtime (8,100 before the engine error) and 3,200 on Node.js (7,300 before). The bound is an estimate with a margin, and no diagnostic is possible after the engine error.
+- Without a stated stack, a small function reaches about 2,200 calls on Wasmtime (8,100 before the engine error) and 3,000 on Node.js (7,300 before). No diagnostic is possible after the engine error.
 - `-W max-wasm-stack` alone does not raise the depth. The environment variable must accompany it.
-- The bound is measured, not proved. A new engine version or another engine can need new measurements.
+- The guard is a byte budget, an empirical estimate of the frames and a trusted stack size. It is measured, not proved. It does not make an engine stack error impossible. A new engine version or another engine can need new measurements.
+- A Preview 1 module that falls back to the runner (ADR 0314) embeds the interpreter and does not follow this budget.
 - The WASI value depth limit stays at 10,000 (ADR 0153).
 - Raw `emit-wasmgc` output and the Rust emitter stay byte-identical (ADR 0298).
 
@@ -135,4 +142,8 @@ An engine stack overflow is not a Shiki trap. Wasmtime reports `call stack exhau
 
 `crates/shiki-cli/tests/selfhost_wasm_stack.rs` compares status, stdout, stderr and JSON with the interpreter on the three targets, for Stage 0 and Stage 2. It also runs unbounded recursion with small, large and mixed frames on the default, 8 MiB and 256 MiB stacks.
 
-One difference remains. For unbounded recursion through `dyn`, the interpreter counts the dispatch differently and names the other function of the cycle. Native, JavaScript and the three Wasm targets agree with each other.
+The same file covers traps in cleanups, deep values inside containers, the values of `SHIKI_WASM_STACK`, large frames, the backtraces of tail loops and repeated entries.
+
+One difference from the interpreter remains. The interpreter does not count a method call through `dyn` as a logical call. In a cycle of a function and a `dyn` method it traps after nearly 10,000 rounds and names the function. Native, JavaScript and the three Wasm targets count both calls. They trap after about 5,000 rounds and name the method. A program between these depths succeeds only in the interpreter. The backtraces of both have the same locations.
+
+The native runner of Stage 2 prints only the location of a trap on `wasm-gc` and `js`, although the trap report has all frames. This is older than this change. The backtrace test therefore compares the trap reports of the modules from Stage 0 and Stage 2.

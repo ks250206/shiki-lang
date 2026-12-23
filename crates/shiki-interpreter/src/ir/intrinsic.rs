@@ -151,9 +151,10 @@ intrinsics! {
     StrUpper = "str.upper"(String) -> String, alloc;
     StrLower = "str.lower"(String) -> String, alloc;
     // Structural equality, the total order of `Map` and `Set` keys, and the
-    // top-level text of `print` for any value without functions.
-    ValueEq = "value.eq"(Any, Any) -> Bool;
-    ValueCmp = "value.cmp"(Any, Any) -> Int;
+    // top-level text of `print` for any value without functions. They recurse
+    // with the value, so they use the stack as a resource and can trap.
+    ValueEq = "value.eq"(Any, Any) -> Bool, alloc;
+    ValueCmp = "value.cmp"(Any, Any) -> Int, alloc;
     ValueText = "value.text"(Any) -> String, alloc;
     // Whether a container holding the operand, one level deeper, stays
     // within `VALUE_DEPTH_LIMIT` (`SHK-R005`), for any type: a function

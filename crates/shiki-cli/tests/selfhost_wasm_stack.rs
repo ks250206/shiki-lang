@@ -330,6 +330,548 @@ fn the_first_trap_wins() {
     ]);
 }
 
+/// The first trap wins over every trap of the cleanups, and its text stays.
+/// A cleanup that never returns ends its path in the lowering (#641 review).
+#[test]
+fn traps_in_cleanups_match_the_interpreter() {
+    let fail = "fn fail() { panic(\"cleanup\") }";
+    let original = "  panic(\"original\")";
+    parity(&[
+        case(
+            "panic after a panic",
+            "",
+            &format!("  defer {{ panic(\"cleanup\") }}\n{original}"),
+        ),
+        case(
+            "panic in a function after a panic",
+            fail,
+            &format!("  defer {{ fail() }}\n{original}"),
+        ),
+        case(
+            "panic alone",
+            "",
+            "  defer { panic(\"cleanup\") }\n  println(1)",
+        ),
+        case(
+            "todo and unreachable",
+            "",
+            "  defer { todo() }\n  defer { unreachable() }\n  println(1)",
+        ),
+        case(
+            "assertion after a panic",
+            "",
+            &format!("  defer {{ assert say(1) == 2 }}\n{original}"),
+        ),
+        case(
+            "assertion in a function after a panic",
+            "fn check(n: Int) { assert n == 2 }",
+            &format!("  defer {{ check(1) }}\n{original}"),
+        ),
+        case(
+            "panic after an assertion",
+            fail,
+            "  defer { fail() }\n  assert say(1) == 2",
+        ),
+        case(
+            "panic after an arithmetic trap",
+            fail,
+            "  defer { fail() }\n  println(say(1) / say(0))",
+        ),
+        case(
+            "index trap after a panic",
+            "",
+            &format!("  defer {{ println([1][say(7)]) }}\n{original}"),
+        ),
+        case(
+            "three texts",
+            fail,
+            &format!("  defer {{ assert say(3) == 4 }}\n  defer {{ fail() }}\n{original}"),
+        ),
+        // Every way out of a scope runs the cleanup that never returns.
+        case(
+            "return",
+            "fn f(n: Int) -> Int effects { Console } {\n  defer { println(\"outer\") }\n  defer { panic(\"cleanup {n}\") }\n  if n > 0 { return say(n) }\n  7\n}",
+            "  println(f(1))",
+        ),
+        case(
+            "fall out",
+            "fn f(n: Int) -> Int effects { Console } {\n  defer { panic(\"cleanup {n}\") }\n  if n > 0 { return say(n) }\n  7\n}",
+            "  println(f(0))",
+        ),
+        case(
+            "propagation",
+            "fn g(n: Int) -> Result[Int, String] { if n > 0 { Err(\"e\") } else { Ok(n) } }\nfn f(n: Int) -> Result[Int, String] effects { Console } {\n  defer { println(\"outer\") }\n  errdefer { panic(\"cleanup {n}\") }\n  let r = g(n)?\n  Ok(say(r))\n}",
+            "  println(f(0).unwrap_or(9))\n  println(f(1).unwrap_or(9))",
+        ),
+        case(
+            "break",
+            "",
+            "  for i in 0..<3 {\n    defer { if i == 1 { panic(\"cleanup {i}\") } }\n    if say(i) == 1 { break }\n  }",
+        ),
+        case(
+            "break into a panic",
+            "",
+            "  for i in 0..<3 {\n    defer { panic(\"cleanup {i}\") }\n    if say(i) == 0 { break }\n  }",
+        ),
+        case(
+            "continue into a panic",
+            "",
+            "  for i in 0..<3 {\n    defer { panic(\"cleanup {i}\") }\n    if say(i) == 0 { continue }\n  }",
+        ),
+        case(
+            "loop value",
+            "",
+            "  let x = loop {\n    defer { panic(\"cleanup\") }\n    break say(4)\n  }\n  println(x)",
+        ),
+        case(
+            "postcondition",
+            "fn f(n: Int) -> Int effects { Console } ensures result > 5 {\n  defer { panic(\"cleanup\") }\n  say(n)\n}",
+            "  println(f(1))",
+        ),
+        case(
+            "branches",
+            "fn f(n: Int) -> Int effects { Console } {\n  defer { if n > 1 { panic(\"cleanup {n}\") } else { println(\"done\") } }\n  say(n)\n}",
+            "  println(f(1))\n  println(f(2))",
+        ),
+        case(
+            "nested scope",
+            "fn f() -> Int effects { Console } {\n  defer { println(\"o\") }\n  let x = { defer { println(\"i1\") }; defer { panic(\"i2\") }; say(1) }\n  x\n}",
+            "  println(f())",
+        ),
+        // The logical limit gives a cleanup no more calls than its own frame
+        // has, as in the interpreter.
+        case(
+            "runaway cleanup",
+            "fn f(n: Int) -> Int effects { Console } {\n  defer { let _ = f(n + 1) }\n  if n < 3 { say(n) } else { n }\n}",
+            "  println(f(0))",
+        ),
+        case(
+            "runaway cleanup after a trap",
+            "fn r(n: Int) -> Int { 1 + r(n + 1) }\nfn f() -> Int effects { Console } {\n  defer { println(\"last\") }\n  defer { println(r(0)) }\n  say(1) / say(0)\n}",
+            "  println(f())",
+        ),
+        case(
+            "cleanup calls at the limit",
+            "fn f(n: Int) -> Int effects { Console } {\n  if n < 0 { if n > -4 || n < -9990 { println(n) }; return 0 }\n  defer { let _ = f(-1 - n) }\n  1 + f(n + 1)\n}",
+            "  println(f(0))",
+        ),
+    ]);
+}
+
+const LIST: &str = "@derive(Eq, Ord)\nenum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L { let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l }";
+
+/// Uses of a value that nests 9,000 deep, directly and inside a container.
+fn nested_uses() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("print", "println(a)"),
+        ("print array", "println([a])"),
+        ("print option", "println(Some(a))"),
+        ("print tuple", "println((1, a))"),
+        ("print struct", "println(Box { l: a })"),
+        ("print map", "println(Map.new().insert(1, a))"),
+        (
+            "map text",
+            "println(Map.new().insert(1, a).to_string().len())",
+        ),
+        ("equal", "println(a == b)"),
+        ("equal array", "println([a] == [b])"),
+        ("equal option", "println(Some(a) == Some(b))"),
+        ("equal tuple", "println((1, a) == (1, b))"),
+        ("equal struct", "println(Box { l: a } == Box { l: b })"),
+        ("equal nested", "println([Some(a)] == [Some(b)])"),
+    ]
+}
+
+fn nested(body: &str) -> String {
+    program(
+        &format!(
+            "{LIST}\n@derive(Eq)\nstruct Box {{ l: L }}\n@derive(Eq, Ord)\nstruct Pair {{ n: Int, l: L }}\nfn work(a: L, b: L) -> Int effects {{ Console }} {{\n  defer {{ println(\"work cleanup\") }}\n  {body}\n  1\n}}"
+        ),
+        "  println(work(build(9000), build(9000)))",
+    )
+}
+
+/// On the stack of the CLI a deep value prints and compares as in the
+/// interpreter.
+#[test]
+fn deep_values_match_the_interpreter() {
+    let cases: Vec<_> = nested_uses()
+        .into_iter()
+        .map(|(name, body)| (name, nested(body)))
+        .collect();
+    parity(&cases);
+}
+
+/// The `file:line:column` of `text` in `source`.
+fn position(source: &str, text: &str) -> String {
+    let at = source.rfind(text).unwrap();
+    let line = source[..at].matches('\n').count() + 1;
+    let column = at - source[..at].rfind('\n').map_or(0, |i| i + 1) + 1;
+    format!("main.shiki:{line}:{column}: error[SHK-R005]: call depth limit exceeded\n")
+}
+
+/// On a default stack the same values trap at the expression that uses them,
+/// and the function runs its cleanups. A comparison is no exception.
+#[test]
+fn deep_values_trap_at_their_use_on_a_default_stack() {
+    if !tools() {
+        return;
+    }
+    let mut cases = nested_uses();
+    cases.extend([
+        ("order", "println(a < b)"),
+        (
+            "order struct",
+            "println(Pair { n: 1, l: a } < Pair { n: 1, l: b })",
+        ),
+    ]);
+    each(&cases, |(name, body)| {
+        let source = nested(body);
+        let engine = Engine::new(&source);
+        let inner = body.strip_prefix("println(").unwrap();
+        let inner = &inner[..inner.len() - 1];
+        let text = if inner.contains(" == ") || inner.contains(" < ") {
+            inner
+        } else if let Some(text) = inner.strip_suffix(".len()") {
+            text
+        } else {
+            body
+        };
+        for seed in stages() {
+            for target in TARGETS {
+                // The Rust WasmGC emitter has no derived order.
+                if seed && target == "wasm-gc" && name.starts_with("order") {
+                    continue;
+                }
+                // A builtin `Map` uses the runner on WASI, which contains the
+                // interpreter and needs a larger engine stack.
+                if target != "wasm-gc" && name.contains("map") {
+                    continue;
+                }
+                engine.build(seed, target);
+                let out = engine.run(target, None);
+                let at = format!("{name} {target} stage0={seed}: {out:?}");
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(out.stdout, b"start\nwork cleanup\nmain cleanup\n", "{at}");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(stderr, position(&source, text), "{at}");
+            }
+        }
+    });
+}
+
+/// Once the byte budget is empty, every frame still runs its cleanup. The
+/// bytes for that are limited too.
+#[test]
+fn cleanups_run_after_the_stack_is_exhausted() {
+    if !tools() {
+        return;
+    }
+    // Each cleanup calls a function with a frame of its own and prints.
+    let calls = "fn f(n: Int) -> Int effects { Console } {\n  if n < 0 { println(-1 - n); return 0 }\n  defer { let _ = f(-1 - n) }\n  1 + f(n + 1)\n}";
+    let engine = Engine::new(&program(calls, "  println(f(0))"));
+    for seed in stages() {
+        for target in TARGETS {
+            engine.build(seed, target);
+            let out = engine.run(target, None);
+            let at = format!("{target} stage0={seed}: {:?}", out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<_> = stdout.lines().collect();
+            let count = lines.len() - 2;
+            assert!(count > 500, "{at} {count}");
+            assert_eq!((lines[0], lines[count + 1]), ("start", "main cleanup"));
+            for (i, line) in lines[1..=count].iter().enumerate() {
+                assert_eq!(*line, (count - 1 - i).to_string(), "{at}");
+            }
+        }
+    }
+    let runaway = "fn r(n: Int) -> Int { 1 + r(n + 1) }";
+    let cases = [
+        (
+            "cleanup without a trap",
+            "fn f(n: Int) -> Int effects { Console } { defer { let _ = f(n + 1) }; n }".into(),
+            "start\nmain cleanup\n",
+        ),
+        (
+            "cleanup after a trap",
+            format!(
+                "{runaway}\nfn f(n: Int) -> Int effects {{ Console }} {{\n  defer {{ println(\"last\") }}\n  defer {{ println(r(0)) }}\n  1 / n\n}}"
+            ),
+            "start\nlast\nmain cleanup\n",
+        ),
+        (
+            "a cleanup in every frame",
+            format!(
+                "{runaway}\nfn f(n: Int) -> Int effects {{ Console }} {{\n  defer {{ if n < 2 {{ println(n) }} }}\n  defer {{ if n % 256 == 0 {{ println(r(0)) }} }}\n  1 + f(n + 1)\n}}"
+            ),
+            "start\n1\n0\nmain cleanup\n",
+        ),
+        (
+            "a deep value in a cleanup",
+            format!(
+                "{LIST}\nfn f(n: Int) -> Int effects {{ Console }} {{\n  let l = build(9000)\n  defer {{ println(\"last\") }}\n  defer {{ println([l]) }}\n  1 / n\n}}"
+            ),
+            "start\nlast\nmain cleanup\n",
+        ),
+    ];
+    each(&cases, |(name, items, expected)| {
+        let engine = Engine::new(&program(items, "  println(f(0))"));
+        for seed in stages() {
+            for target in TARGETS {
+                engine.build(seed, target);
+                let out = engine.run(target, None);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let at = format!("{name} {target} stage0={seed}: {stderr}");
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), *expected, "{at}");
+                assert_eq!(stderr.matches("SHK-R").count(), 1, "{at}");
+                assert!(!ENGINE.iter().any(|e| stderr.contains(e)), "{at}");
+            }
+        }
+    });
+}
+
+/// The engine allocates a frame before the guest can check it, so a guard
+/// checks a large one in advance. A frame includes the arguments of its
+/// widest call.
+#[test]
+fn large_frames_are_checked_in_advance() {
+    if !tools() {
+        return;
+    }
+    let list = |k: usize, f: &dyn Fn(usize) -> String| (0..k).map(f).collect::<String>();
+    let live = |name: &str, k: usize, call: &str| {
+        format!(
+            "fn {name}(n: Int) -> Int effects {{ Console }} {{\n{}  let r = if n < 0 {{ 1 }} else {{ {call} }}\n  r{}\n}}",
+            list(k, &|i| format!("  let v{i} = n ^ {i}\n")),
+            list(k, &|i| format!(" ^ v{i}"))
+        )
+    };
+    let wide = format!(
+        "fn g(p: Int{}) -> Int {{ p + q199 }}",
+        list(200, &|i| format!(", q{i}: Int"))
+    );
+    let cases = [
+        ("large", live("f", 1500, "f(n + 1)")),
+        (
+            "large with a cleanup",
+            live("f", 1500, "{ defer { if n < 2 { println(n) } }; f(n + 1) }"),
+        ),
+        (
+            "large below small",
+            format!(
+                "{}\nfn f(n: Int) -> Int effects {{ Console }} {{ 1 + big(n - 1) + f(n + 1) }}",
+                live("big", 1500, "0")
+            ),
+        ),
+        (
+            "wide call",
+            format!(
+                "{wide}\nfn f(n: Int) -> Int {{ let r = if n < 0 {{ g(n{}) }} else {{ f(n + 1) }}\n  r + 1 }}",
+                list(200, &|_| ", n".into())
+            ),
+        ),
+    ];
+    each(&cases, |(name, items)| {
+        let engine = Engine::new(&program(items, "  println(f(0))"));
+        let expected = if name.contains("cleanup") {
+            "start\n1\n0\nmain cleanup\n"
+        } else {
+            "start\nmain cleanup\n"
+        };
+        for seed in stages() {
+            for target in TARGETS {
+                engine.build(seed, target);
+                for stack in [None, Some(8 << 20)] {
+                    let out = engine.run(target, stack);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let at = format!("{name} {target} stage0={seed} {stack:?}: {stderr}");
+                    assert_eq!(out.status.code(), Some(1), "{at}");
+                    assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{at}");
+                    assert!(stderr.contains("SHK-R005"), "{at}");
+                }
+            }
+        }
+    });
+}
+
+/// `tail_jump` iterations are frames of the backtrace, as in the VM.
+#[test]
+fn tail_loops_keep_their_backtrace() {
+    if !tools() {
+        return;
+    }
+    let countdown = "fn c(n: Int, a: Int) -> Int { if n <= 0 { 1 / a } else { c(n - 1, a - 1) } }";
+    let cases = [
+        case("trap in the loop", countdown, "  println(c(5, 5))"),
+        case(
+            "after a return",
+            countdown,
+            "  println(c(7, 8))\n  println(c(3, 3))",
+        ),
+        case(
+            "limit",
+            "fn c(n: Int, a: Int) -> Int { if n <= 0 { a } else { c(n - 1, a + 1) } }\nfn f(n: Int) -> Int { if n == 0 { c(400, 0) } else { 1 + f(n - 1) } }",
+            "  println(f(9700))",
+        ),
+    ];
+    each(&cases, |(name, source)| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let run = |seed: bool, target: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+            command
+                .current_dir(dir.path())
+                .args(["run", "main.shiki", "--target", target])
+                .env("SHIKI_BACKTRACE", "full");
+            if seed {
+                command
+                    .env("SHIKI_FRONTEND", "stage0")
+                    .env_remove("SHIKI_STAGE2_BIN");
+            } else if let Some(stage) = stage2() {
+                command.env("SHIKI_STAGE2_BIN", stage);
+            }
+            String::from_utf8(command.output().unwrap().stderr).unwrap()
+        };
+        let expected = run(true, "interpreter");
+        assert!(expected.contains("\n  3: c at "), "{name}: {expected}");
+        assert_eq!(run(true, "wasm-gc"), expected, "{name}");
+        if stages().contains(&false) {
+            // The native runner of Stage 2 prints no frames on `wasm-gc` and
+            // `js`, so read them from the report of the host.
+            let first = expected.split_inclusive('\n').next().unwrap();
+            assert_eq!(run(false, "wasm-gc"), first, "{name}");
+            let host = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/backend/wasmgc/host.mjs")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let runner = include_str!("../src/backend/wasmgc.js").replace(
+                "./host.mjs",
+                &format!("file:///{}", host.trim_start_matches('/')),
+            );
+            fs::write(dir.path().join("run.mjs"), runner).unwrap();
+            let report = |seed: bool| {
+                let args = ["build", "main.shiki", "--target", "wasm-gc", "-o"];
+                let out = shiki(dir.path(), seed, &[&args[..], &["out.wasm"]].concat());
+                assert!(out.status.success(), "{name}: {out:?}");
+                let out = Command::new("node")
+                    .current_dir(dir.path())
+                    .args(["run.mjs", "out.wasm", "trap.json"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name}: {out:?}");
+                let path = dir.path().join("trap.json");
+                let text = fs::read_to_string(&path).unwrap();
+                fs::remove_file(path).unwrap();
+                text
+            };
+            let frames = report(true);
+            assert!(frames.matches("\"c\"").count() > 3, "{name}: {frames}");
+            assert_eq!(report(false), frames, "{name}");
+        }
+    });
+}
+
+/// A host that calls the entry again after a trap gets a complete run.
+#[test]
+fn an_instance_can_run_again_after_a_trap() {
+    if !tools() {
+        return;
+    }
+    let script = r#"
+import fs from "node:fs";
+const bytes = fs.readFileSync("guest.wasm");
+let out = "", runs = [];
+if (process.argv[2]) {
+  const { instantiate } = await import(process.argv[2]);
+  const { instance, host } = await instantiate(bytes, { stdout: t => out += t, stderr: t => out += t });
+  for (let i = 0; i < 3; ++i) {
+    out = "";
+    try { instance.exports.main(); } catch (e) { if (!(e instanceof WebAssembly.Exception)) throw e; }
+    runs.push(out + JSON.stringify(host.trapReport));
+  }
+} else {
+  // The four imports of a guest without other effects.
+  let memory;
+  const view = () => new DataView(memory.buffer);
+  const wasi_snapshot_preview1 = {
+    fd_write(fd, iovs, count, written) {
+      let n = 0;
+      for (let i = 0; i < count; ++i) {
+        const at = view().getUint32(iovs + 8 * i, true), len = view().getUint32(iovs + 8 * i + 4, true);
+        out += Buffer.from(memory.buffer, at, len).toString();
+        n += len;
+      }
+      view().setUint32(written, n, true);
+      return 0;
+    },
+    proc_exit(code) { throw "exit " + code; },
+    environ_sizes_get(count, size) { view().setUint32(count, 0, true); view().setUint32(size, 0, true); return 0; },
+    environ_get() { return 0; },
+  };
+  const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1 });
+  memory = instance.exports.memory;
+  for (let i = 0; i < 3; ++i) {
+    out = "";
+    try { instance.exports._start(); } catch (e) { out += e; }
+    runs.push(out);
+  }
+}
+console.log(JSON.stringify(runs));
+"#;
+    let count = "fn f(n: Int) -> Int { 1 + f(n + 1) }\nfn d(n: Int) -> Int { if n == 0 { 0 } else { 1 + d(n - 1) } }";
+    let cases = [
+        ("depth", "  println(d(1000))\n  println(f(0))"),
+        ("panic", "  println(d(1000))\n  panic(\"stop\")"),
+        ("arithmetic", "  println(d(1000))\n  println(1 / say(0))"),
+        ("no trap", "  println(d(1000))"),
+    ];
+    each(&cases, |(name, body)| {
+        let engine = Engine::new(&program(count, body));
+        fs::write(engine.dir.path().join("again.mjs"), script).unwrap();
+        for seed in stages() {
+            for target in ["wasm-gc", "wasm"] {
+                engine.build(seed, target);
+                let mut node = Command::new("node");
+                node.current_dir(&engine.dir).arg("again.mjs");
+                if target == "wasm-gc" {
+                    node.arg(&engine.host);
+                }
+                let out = node.output().unwrap();
+                let at = format!("{name} {target} stage0={seed}: {out:?}");
+                assert!(out.status.success(), "{at}");
+                let runs: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+                assert!(runs[0].starts_with("start\n1000\n"), "{at}");
+                assert!(runs[0].contains("main cleanup\n"), "{at}");
+                assert_eq!(runs[0].contains("SHK-R"), *name != "no trap", "{at}");
+                assert_eq!(runs, vec![runs[0].clone(); 3], "{at}");
+            }
+        }
+    });
+}
+
+/// `shiki bench` measures on the same stack as `shiki run`.
+#[test]
+fn benchmarks_have_the_stack_of_the_cli() {
+    if !tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let bench = |depth: u32| {
+        let source = format!(
+            "fn f(n: Int) -> Int {{ if n == 0 {{ 0 }} else {{ 1 + f(n - 1) }} }}\n@bench fn deep() {{ assert f({depth}) == {depth} }}\nfn main() {{ }}\n"
+        );
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let args = ["bench", "main.shiki", "--iterations", "1", "--target"];
+        shiki(dir.path(), true, &[&args[..], &["wasm-gc,wasm"]].concat())
+    };
+    let out = bench(9900);
+    assert!(out.status.success(), "{out:?}");
+    // A trap still fails the benchmark.
+    assert!(!bench(20000).status.success());
+}
+
 /// Runs a module on the main thread, or on a worker of `argv[4]` MiB which
 /// states its stack to the host.
 const RUNNER: &str = r#"
@@ -348,7 +890,9 @@ if (isMainThread && mb) {
     stderr: t => fs.writeSync(2, t),
   });
   if (!r.ok) {
-    fs.writeSync(2, r.trap[0][4] + ": " + r.trap[0][5] + "\n");
+    const [, , start, , code, message] = r.trap[0];
+    const lines = fs.readFileSync("main.shiki", "utf8").slice(0, start).split("\n");
+    fs.writeSync(2, `main.shiki:${lines.length}:${lines.at(-1).length + 1}: error[${code}]: ${message}\n`);
     process.exitCode = 1;
   }
 }
@@ -592,8 +1136,8 @@ fn default_and_stated_stacks() {
         "fn f(n: Int) -> Int { if n == 0 { 0 } else { 1 + f(n - 1) } }\nfn go(n: Int, a: Int) -> Int { if n == 0 { a } else { go(n - 1, a + n) } }",
         "  println(go(9998, 0))\n  println(f(2000))\n  println(f(9998))",
     ));
-    let shallow = b"start\n49985001\n2000\nmain cleanup\n";
-    let deep = b"start\n49985001\n2000\n9998\nmain cleanup\n";
+    let shallow: &[u8] = b"start\n49985001\n2000\nmain cleanup\n";
+    let deep: &[u8] = b"start\n49985001\n2000\n9998\nmain cleanup\n";
     for seed in stages() {
         for target in TARGETS {
             engine.build(seed, target);
@@ -607,16 +1151,41 @@ fn default_and_stated_stacks() {
             assert!(out.status.success());
         }
     }
-    // The guest ignores a stack below 64 KiB and a value without digits.
-    for value in ["", "x", "4096", "8MiB"] {
+    // The guest trusts only a complete decimal number from 128 KiB to 256 MiB.
+    // Any other text leaves the default.
+    for (value, expected) in [
+        ("", shallow),
+        ("x", shallow),
+        ("0", shallow),
+        ("-100", shallow),
+        ("+8388608", shallow),
+        (" 8388608", shallow),
+        ("8388608 ", shallow),
+        ("4096", shallow),
+        ("131071", shallow),
+        ("8MiB", shallow),
+        ("268435456garbage", shallow),
+        ("268435457", shallow),
+        ("4294967296", shallow),
+        // 2^32 + 8 MiB and 2^64 + 8 MiB wrap to a valid size.
+        ("4303355904", shallow),
+        ("18446744073717940224", shallow),
+        ("99999999999999999999", shallow),
+        ("131072", b"start\n49985001\nmain cleanup\n"),
+        ("8388608", deep),
+        ("0008388608", deep),
+        ("268435456", deep),
+    ] as [(&str, &[u8]); 20]
+    {
         let out = Command::new("wasmtime")
             .current_dir(&engine.dir)
-            .args(["run", "-C", "cache=n", "-W", FEATURES])
+            .args(["run", "-C", "cache=n", "-W"])
+            .arg(format!("{FEATURES},max-wasm-stack=268435456"))
             .arg(format!("--env=SHIKI_WASM_STACK={value}"))
             .arg("guest.wasm")
             .output()
             .unwrap();
-        assert_eq!(out.stdout, shallow, "{value}: {out:?}");
+        assert_eq!(out.stdout, expected, "{value}: {out:?}");
     }
     engine.build(true, "wasm-gc");
     let script = "const { instantiate } = await import(process.argv[1]); const { readFileSync } = await import('node:fs'); for (const stackSize of [0, -1, 1.5, NaN, 'x']) { try { await instantiate(readFileSync('guest.wasm'), { stackSize }); console.log('accepted', stackSize) } catch (e) { console.log(e.code) } }";

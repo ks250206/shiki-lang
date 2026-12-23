@@ -35,19 +35,19 @@ Stage 2 の Native、JIT、Core JS、WasmGC、直接 WASI は、コード生成�
 
 ## Wasm エンジンとスタック
 
-`wasm`、`wasip2`、`wasm-gc` のモジュールは、再帰が深すぎると `SHK-R005` で止まります。残りの `defer` を実行し、終了コード 1 で終わります。エンジン自身のスタックエラーが先に出ることはありません。モジュールは次の2つの上限を数えます（[ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)）。
+`wasm`、`wasip2`、`wasm-gc` のモジュールは、再帰が深すぎると `SHK-R005` で止まります。残りの `defer` を実行し、終了コード 1 で終わります。各関数の入口の検査は、エンジン自身のスタックエラーより先に働くように作られています。検査は、Wasmtime と V8 で測ったフレームの見積もりを、ホストが伝えたスタックの大きさと比べます。あらゆるエンジンとプログラムについての証明ではありません。モジュールは次の2つの上限を数えます（[ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)）。
 
 - **論理的な呼び出し**: インタプリタと同じ 10,000 です。末尾の自己呼び出しも数えますが、1つのフレームを使い回します。
-- **スタックのバイト数**: 実行中の各関数がエンジンで使うフレームの上界の合計です。モジュールはエンジンのスタックの大きさを調べられません。ホストが大きさを伝えるまでは、既定値を仮定します。
+- **スタックのバイト数**: 実行中の各関数がエンジンで使うフレームを、余裕を持たせて見積もった合計です。モジュールはエンジンのスタックの大きさを調べられません。ホストが大きさを伝えるまでは、既定値を仮定します。
 
 | エンジン | ターゲット | 既定のスタック | 既定で届く深さ（小さな関数） | 広げる方法 |
 | --- | --- | --- | --- | --- |
 | `shiki run` | 3つすべて | 256 MiB（モジュールに伝達済み） | 10,000 | 不要 |
-| Wasmtime 51 以上 | `wasm`、`wasip2` | 512 KiB | 約 2,400 | `-W max-wasm-stack=N` **と** `--env SHIKI_WASM_STACK=N` |
-| Node.js 24 以上、メインスレッド | `wasm-gc` | 約 984 KiB（`host.mjs` が測定） | 約 3,200 | `node --stack-size=K` と、`run` か `instantiate` の `stackSize: K * 1024` |
+| Wasmtime 51 以上 | `wasm`、`wasip2` | 512 KiB | 約 2,200 | `-W max-wasm-stack=N` **と** `--env SHIKI_WASM_STACK=N` |
+| Node.js 24 以上、メインスレッド | `wasm-gc` | 約 984 KiB（`host.mjs` が測定） | 約 3,000 | `node --stack-size=K` と、`run` か `instantiate` の `stackSize: K * 1024` |
 | Node.js 24 以上、ワーカー | `wasm-gc` | 4 MiB | 10,000 | `resourceLimits: { stackSizeMb: M }` と `stackSize: (M - 1) * 1024 * 1024` |
 
-局所変数の多い関数は、より多くのスタックを使います。呼び出しをまたいで使う局所変数が 24 個ある関数では、Wasmtime の既定で約 500 段、Node.js の既定で約 1,100 段です。256 MiB あれば、局所変数が数百個ある関数も 10,000 段に届きます。
+局所変数の多い関数は、より多くのスタックを使います。呼び出しをまたいで使う局所変数が 24 個ある関数では、Wasmtime の既定で約 470 段、Node.js の既定で約 1,100 段です。256 MiB あれば、局所変数が数百個ある関数も 10,000 段に届きます。
 
 ```sh
 wasmtime run -W gc=y,function-references=y,exceptions=y,max-wasm-stack=268435456 --env SHIKI_WASM_STACK=268435456 app.wasm
@@ -59,11 +59,13 @@ import { run } from "./host.mjs";
 await run(bytes, { stackSize: 8000 * 1024 });
 ```
 
-- Wasmtime の2つの値は同じ数にします。`max-wasm-stack` だけを指定すると、モジュールは 512 KiB を仮定したままなので、早めに `SHK-R005` で止まります。`SHIKI_WASM_STACK` だけを指定すると、エンジンのスタックが先に尽きることがあります。65,536 未満の値と、数字で始まらない値は無視します。
+- Wasmtime の2つの値は同じ数にします。`max-wasm-stack` だけを指定すると、モジュールは 512 KiB を仮定したままなので、早めに `SHK-R005` で止まります。`SHIKI_WASM_STACK` は、正しいものとして扱う設定です。モジュールには確かめる方法がなく、実際のスタックより大きい数を伝えると、エンジンのスタックが先に尽きます。値は 131,072（128 KiB）から 268,435,456（256 MiB）までのバイト数を、符号、空白、単位なしの10進数で書きます。それ以外の値は無視し、既定値のまま動きます。
 - `--stack-size` の単位は KiB です。スレッドのスタック自体は広がりません。OS の上限（Linux と macOS では `ulimit -s`）より小さくするか、ワーカーを使ってください。
 - `host.mjs` が自分で測るのは 4 MiB までです。それより大きいスタックは `stackSize` で伝えます。正の整数だけを受け付けます。
+- スタックが尽きたあとの後始末は、さらに 32 KiB のスタックを使えます。それを超える後始末は途中で止まりますが、報告されるエラーは最初の `SHK-R005` のままです。10,000 回の呼び出し上限には、インタプリタと同じく余裕がありません。
+- [ランナーに切り替わった](../../guide/build/) Preview 1 モジュールは、インタプリタを含みます。このバイト数の検査には従わないので、エンジンのスタックを広げて実行してください。
 - `wasmtime serve` とコンポーネントモデルのモジュールは、512 KiB を仮定します。
-- 測定したエンジンは V8（Node.js、Chrome、Edge、Deno）と Cranelift（Wasmtime）です。ほかのエンジンでは上界を確認していません。
+- 測定したエンジンは V8（Node.js、Chrome、Edge、Deno）と Cranelift（Wasmtime）です。ほかのエンジンでは見積もりを確認していません。
 
 ## GPU
 

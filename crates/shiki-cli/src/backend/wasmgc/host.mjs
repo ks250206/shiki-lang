@@ -290,6 +290,14 @@ export function createHost(options = {}) {
 
   const shikiHost = {
     frame(id) {
+      // A new entry. An earlier one can have left its trap behind.
+      if (id === -0x80000000) {
+        stack.length = marks.length = bytes.length = 0;
+        output = "";
+        pending = false;
+        computed = trapReport = null;
+        return 0;
+      }
       if (id >= 0) stack.push(id);
       else if (id === -1) stack.pop();
       else if (id <= -3) stack.length = -3 - id;
@@ -326,7 +334,11 @@ export function createHost(options = {}) {
         output += op ? quote(c, "'") : c;
       }
       if (type === 9) marks.push(output.length);
-      if (type === 11) computed = captured();
+      if (type === 11) {
+        // A trap in a cleanup must not replace the text of the first one.
+        const text = captured();
+        if (!pending) computed = text;
+      }
       if (type === 10) {
         const start = marks[marks.length - 1];
         const text = output.slice(start);
@@ -365,7 +377,7 @@ export function createHost(options = {}) {
       const sites = JSON.parse(UTF8_DEC.decode(new Uint8Array(data)));
       const callers = stack.slice().reverse().map(i => sites[i]);
       const site = id === -1
-        ? [...callers.shift().slice(0, 4), "SHK-R005", "call depth limit exceeded"]
+        ? [...(callers.shift() ?? ["main", 0, 0, 0]).slice(0, 4), "SHK-R005", "call depth limit exceeded"]
         : sites[id];
       if (computed !== null && id >= 0) {
         site[4] = computed.slice(0, 8);
@@ -399,8 +411,9 @@ export function createHost(options = {}) {
   };
 }
 
-// Host callbacks run on the same stack, so leave them 128 KiB.
-const STACK_RESERVE = 128 * 1024;
+// Host callbacks run on the same stack, so leave them 128 KiB. The guest
+// takes 32 KiB more for the cleanups that run after a trap.
+const STACK_RESERVE = (128 + 32) * 1024;
 const PROBE_LIMIT = 4 * 1024 * 1024;
 const PROBE_ARGS = new Array(256).fill(0);
 const PROBE_FRAME = PROBE_ARGS.length * 8;

@@ -716,9 +716,17 @@ pub fn benchmark(
             )
             .map_err(io)?;
             fs::write(root.join("host.mjs"), wasmgc::portable_host()).map_err(io)?;
+            // Measure on the stack that `shiki run` uses (wasmgc.js).
+            fs::write(
+                root.join("main.mjs"),
+                r#"import { Worker } from "node:worker_threads";
+new Worker(new URL("./bench.mjs", import.meta.url), { resourceLimits: { stackSizeMb: 256 } });
+"#,
+            )
+            .map_err(io)?;
             r#"import { instantiate } from "./host.mjs";
 import { readFileSync } from "node:fs";
-const loaded = await instantiate(readFileSync(new URL("./case.wasm", import.meta.url)), {stdout:()=>{}, stderr:()=>{}});
+const loaded = await instantiate(readFileSync(new URL("./case.wasm", import.meta.url)), {stackSize: 255 * 1024 * 1024, stdout:()=>{}, stderr:()=>{}});
 const benchAsync = false;
 const benchCall = loaded.instance.exports.main;"#.into()
         };
@@ -732,7 +740,11 @@ const benchCall = loaded.instance.exports.main;"#.into()
         )
         .map_err(io)?;
         let mut node = Command::new("node");
-        node.arg(path);
+        node.arg(if target == "js" {
+            path
+        } else {
+            root.join("main.mjs")
+        });
         node
     } else {
         if target != "native" {

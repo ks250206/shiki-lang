@@ -81,6 +81,13 @@ ways:
    when lowering a pre-TCO Core CFG that has not yet implemented
    `Exit::TailJump` lowering.
 
+`wasmgc` implements contract 1 (#641). A `wasm-gc` tail edge passes its
+call site to the host like a real call, so a trap in iteration *k* reports
+*k* repeated frames, and a return resets the depth to its value at entry.
+The direct WASI output prints no backtrace. It only counts the iterations.
+ADR 0269 describes the stack budget, and the one known difference in the
+depth of calls through `dyn`.
+
 ### Native AOT self tail loops (#587)
 
 `native_codegen` implements contract 1. The selection widens only for

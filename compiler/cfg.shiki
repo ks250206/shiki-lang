@@ -30,13 +30,21 @@ pub fn block(s: State, at: ir.Span, params: Array[ir.Definition]) -> State {
   State { blocks: s.blocks.push(b), next: s.next + params.len(), ..s }
 }
 
+// The updates below ignore a state without a current block. The code after a
+// trap or an exit is dead.
 pub fn put(s: State, b: ir.Block) -> State {
+  if s.current < 0 {
+    return s
+  }
   let mut blocks = s.blocks
   blocks[s.current] = b
   State { blocks, ..s }
 }
 
 pub fn emit(s: State, at: ir.Span, ty: ir.Ty, op: ir.Op) -> (State, Int) {
+  if s.current < 0 {
+    return (State { next: s.next + 1, ..s }, s.next)
+  }
   let result = ir.Definition { id: s.next, ty, span: at }
   let b = s.blocks[s.current]
   let updated = put(s, ir.Block { instructions: b.instructions.push(ir.Instruction { result, op }), ..b })
@@ -44,6 +52,9 @@ pub fn emit(s: State, at: ir.Span, ty: ir.Ty, op: ir.Op) -> (State, Int) {
 }
 
 pub fn finish(s: State, at: ir.Span, kind: ir.Exit) -> State {
+  if s.current < 0 {
+    return s
+  }
   let b = s.blocks[s.current]
   let ended = put(s, ir.Block { terminator: Some(ir.Terminator { span: at, kind }), ..b })
   State { current: -1, ..ended }

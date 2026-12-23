@@ -35,19 +35,19 @@ Stage 2 runs eight Core IR passes before generating native, JIT, Core JS, WasmGC
 
 ## Wasm engines and stacks
 
-`wasm`, `wasip2` and `wasm-gc` modules stop a recursion that is too deep with `SHK-R005`, run the pending `defer` cleanups and exit with code 1. The engine's own stack error never comes first. The module counts two limits ([ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)):
+`wasm`, `wasip2` and `wasm-gc` modules stop a recursion that is too deep with `SHK-R005`, run the pending `defer` cleanups and exit with code 1. A guard in each function is meant to act before the engine's own stack error. It compares an estimate of the frame, measured on Wasmtime and V8, with the stack size that the host states. It is not a proof for every engine and program. The module counts two limits ([ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)):
 
 - **Logical calls**: 10,000, as in the interpreter. Self tail calls count too, but they reuse one frame.
-- **Stack bytes**: an upper bound of the engine frame of every active function. A module cannot ask the engine for its stack size. It assumes the default until the host states a larger one.
+- **Stack bytes**: an estimate with a margin of the engine frame of every active function. A module cannot ask the engine for its stack size. It assumes the default until the host states a larger one.
 
 | Engine | Targets | Default stack | Small frames on the default stack | How to raise it |
 | --- | --- | --- | --- | --- |
 | `shiki run` | all three | 256 MiB, already stated to the module | 10,000 | not needed |
-| Wasmtime 51+ | `wasm`, `wasip2` | 512 KiB | about 2,400 | `-W max-wasm-stack=N` **and** `--env SHIKI_WASM_STACK=N` |
-| Node.js 24+, main thread | `wasm-gc` | about 984 KiB, measured by `host.mjs` | about 3,200 | `node --stack-size=K`, and `stackSize: K * 1024` for `run` or `instantiate` |
+| Wasmtime 51+ | `wasm`, `wasip2` | 512 KiB | about 2,200 | `-W max-wasm-stack=N` **and** `--env SHIKI_WASM_STACK=N` |
+| Node.js 24+, main thread | `wasm-gc` | about 984 KiB, measured by `host.mjs` | about 3,000 | `node --stack-size=K`, and `stackSize: K * 1024` for `run` or `instantiate` |
 | Node.js 24+, worker | `wasm-gc` | 4 MiB | 10,000 | `resourceLimits: { stackSizeMb: M }`, and `stackSize: (M - 1) * 1024 * 1024` |
 
-A function with many local variables takes more stack. 24 locals that live across a call allow about 500 calls on the Wasmtime default and 1,100 on the Node.js default. With 256 MiB, functions with several hundred locals also reach 10,000 calls.
+A function with many local variables takes more stack. 24 locals that live across a call allow about 470 calls on the Wasmtime default and 1,100 on the Node.js default. With 256 MiB, functions with several hundred locals also reach 10,000 calls.
 
 ```sh
 wasmtime run -W gc=y,function-references=y,exceptions=y,max-wasm-stack=268435456 --env SHIKI_WASM_STACK=268435456 app.wasm
@@ -59,11 +59,13 @@ import { run } from "./host.mjs";
 await run(bytes, { stackSize: 8000 * 1024 });
 ```
 
-- Set both Wasmtime values to the same number. With `max-wasm-stack` alone the module keeps the 512 KiB assumption and stops early with `SHK-R005`. With `SHIKI_WASM_STACK` alone the engine can overflow first. The module ignores values below 65,536 and values that do not start with a digit.
+- Set both Wasmtime values to the same number. With `max-wasm-stack` alone the module keeps the 512 KiB assumption and stops early with `SHK-R005`. `SHIKI_WASM_STACK` is a trusted setting: the module cannot check it, and with a number above the real stack the engine overflows first. The value must be a decimal number of bytes from 131,072 (128 KiB) to 268,435,456 (256 MiB), without a sign, a space or a unit. The module ignores anything else and keeps the default.
 - `--stack-size` is in KiB and does not grow the thread itself. Keep it below the operating system's limit (`ulimit -s` on Linux and macOS), or use a worker.
 - `host.mjs` measures at most 4 MiB on its own. State `stackSize` for more. It must be a positive integer.
+- When the stack runs out, cleanups can use another 32 KiB of stack. A cleanup that needs more stops there, and the first `SHK-R005` stays the reported error. The limit of 10,000 calls has no such reserve, as in the interpreter.
+- A Preview 1 module that [falls back to the runner](../../guide/build/) contains the interpreter. It does not follow this budget. Run it with a larger engine stack.
 - `wasmtime serve` and Component Model modules use the 512 KiB assumption.
-- V8 (Node.js, Chrome, Edge, Deno) and Cranelift (Wasmtime) are the measured engines. The bound is not verified on other engines.
+- V8 (Node.js, Chrome, Edge, Deno) and Cranelift (Wasmtime) are the measured engines. The estimate is not verified on other engines.
 
 ## GPU
 
