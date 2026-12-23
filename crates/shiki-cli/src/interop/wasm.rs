@@ -35,6 +35,7 @@ pub fn collection_prelude(trees: bool) -> String {
                     | "tree_put"
                     | "tree_items"
                     | "tree_keys"
+                    | "sorted_keys"
                     | "map_new"
                     | "map_put"
                     | "map_items"

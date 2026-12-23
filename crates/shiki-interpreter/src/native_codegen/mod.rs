@@ -45,6 +45,7 @@ mod columnar;
 mod emit;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod sequence;
 #[cfg(feature = "gpu")]
 pub use gpu::gpu_object;
 pub mod jit;

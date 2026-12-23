@@ -15,6 +15,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 
 #if defined(SHIKI_RT_DISABLE_SIMD) && defined(DENSE_LANES)
 #error "the scalar build must not use vector types"

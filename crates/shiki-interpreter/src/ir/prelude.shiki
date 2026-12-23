@@ -484,7 +484,11 @@ fn char_list(s: String) -> Array[Char] {
   out
 }
 
-pub fn string_chars(s: String) -> WgIter[Char] { array_iter(char_list(s)) }
+// The evaluator does not know the length of a text before its end.
+pub fn string_chars(s: String) -> WgIter[Char] {
+  let it = array_iter(char_list(s))
+  WgIter { next: it.next, bound: -1, back: it.back }
+}
 
 pub fn string_char_indices(s: String) -> WgIter[(Int, Char)] { iter_enumerate(string_chars(s)) }
 
@@ -713,7 +717,9 @@ pub fn result_is_err_and[T, E](r: Result[T, E], f: fn(E) -> Bool) -> Bool { matc
 
 // ---- Array -----------------------------------------------------------------
 
-// A stable merge sort under `cmp`, as the evaluator's `sort_by`.
+// A stable merge sort under `cmp`, as the evaluator's `sort_by`: the same
+// comparisons in the same order, always (earlier, later). Each side reads
+// an element once and keeps it until it is placed.
 fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
   let n = xs.len()
   let mut src = xs
@@ -723,17 +729,33 @@ fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
     let mut lo = 0
     while lo < n {
       let mid = int_min(lo + size, n)
-      let hi = int_min(lo + 2 * size, n)
+      let hi = int_min(mid + size, n)
       let mut i = lo
       let mut j = mid
-      while i < mid || j < hi {
-        if j >= hi || (i < mid && cmp(src[j], src[i]) >= 0) {
-          out = out.push(src[i])
-          i += 1
-        } else {
-          out = out.push(src[j])
-          j += 1
+      if mid < hi {
+        let mut a = src[i]
+        let mut b = src[j]
+        while true {
+          if cmp(a, b) <= 0 {
+            out = out.push(a)
+            i += 1
+            if i == mid { break }
+            a = src[i]
+          } else {
+            out = out.push(b)
+            j += 1
+            if j == hi { break }
+            b = src[j]
+          }
         }
+      }
+      while i < mid {
+        out = out.push(src[i])
+        i += 1
+      }
+      while j < hi {
+        out = out.push(src[j])
+        j += 1
       }
       lo = hi
     }
@@ -841,12 +863,75 @@ pub fn array_sorted[T](xs: Array[T]) -> Array[T] {
 
 pub fn array_sort_by[T](xs: Array[T], f: fn(T, T) -> Int) -> Array[T] { merge_sort(xs, f) }
 
+// `array_sort_by` for Native, which updates a uniquely owned array in place:
+// every pass writes into the buffer the pass before it read. A backend whose
+// updates copy the array uses `merge_sort`. Both compare the same pairs in
+// the same order.
+fn sort_between[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
+  let n = xs.len()
+  let mut src = xs
+  let mut out = xs
+  let mut size = 1
+  while size < n {
+    let mut lo = 0
+    let mut k = 0
+    while lo < n {
+      let mid = int_min(lo + size, n)
+      let hi = int_min(mid + size, n)
+      let mut i = lo
+      let mut j = mid
+      if mid < hi {
+        let mut a = src[i]
+        let mut b = src[j]
+        while true {
+          if cmp(a, b) <= 0 {
+            out[k] = a
+            k += 1
+            i += 1
+            if i == mid { break }
+            a = src[i]
+          } else {
+            out[k] = b
+            k += 1
+            j += 1
+            if j == hi { break }
+            b = src[j]
+          }
+        }
+      }
+      while i < mid {
+        out[k] = src[i]
+        k += 1
+        i += 1
+      }
+      while j < hi {
+        out[k] = src[j]
+        k += 1
+        j += 1
+      }
+      lo = hi
+    }
+    let sorted = out
+    out = src
+    src = sorted
+    size = size * 2
+  }
+  src
+}
+
 pub fn array_sort_by_key[T, K](xs: Array[T], f: fn(T) -> K) -> Array[T] {
+  let mut keys: Array[K] = []
+  for x in xs { keys = keys.push(f(x)) }
+  sort_keyed(xs, keys)
+}
+
+// `xs` in the stable ascending order of `keys`. Native sorts this and
+// `array_sorted` directly between two buffers (`shiki-rt/c/sequence.c`).
+fn sort_keyed[T, K](xs: Array[T], keys: Array[K]) -> Array[T] {
   let mut pairs: Array[(K, T)] = []
-  for x in xs { pairs = pairs.push((f(x), x)) }
-  let sorted = merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) })
+  for i in 0..<xs.len() { pairs = pairs.push((keys[i], xs[i])) }
   let mut out: Array[T] = []
-  for p in sorted { out = out.push(p.1) }
+  for p in merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) }) { out = out.push(p.1) }
   out
 }
 
@@ -1106,7 +1191,21 @@ pub fn map_merge[K, V](m: WgMap[K, V], other: WgMap[K, V]) -> WgMap[K, V] {
 
 pub fn map_items[K, V](m: WgMap[K, V]) -> Array[(K, V)] { tree_items(m.root, []) }
 
-pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { tree_keys(m.root, []) }
+pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { sorted_keys(m.root) }
+
+fn tree_values[K, V](t: WgTree[K, V], acc: Array[V]) -> Array[V] {
+  match t {
+    WgEmpty => acc,
+    WgNode(_, _, _, v, l, r) => tree_values(r, tree_values(l, acc).push(v)),
+  }
+}
+
+// Native reads both from the ordered index (`shiki-rt/c/sequence.c`).
+fn sorted_keys[K, V](t: WgTree[K, V]) -> Array[K] { tree_keys(t, []) }
+
+fn sorted_values[K, V](t: WgTree[K, V]) -> Array[V] { tree_values(t, []) }
+
+pub fn map_value_items[K, V](m: WgMap[K, V]) -> Array[V] { sorted_values(m.root) }
 
 pub fn map_iter[K, V](m: WgMap[K, V]) -> WgIter[(K, V)] { keyed(map_items(m)) }
 
@@ -1114,11 +1213,7 @@ pub fn map_entries[K, V](m: WgMap[K, V]) -> WgIter[(K, V)] { keyed(map_items(m))
 
 pub fn map_keys[K, V](m: WgMap[K, V]) -> WgIter[K] { keyed(map_for_items(m)) }
 
-pub fn map_values[K, V](m: WgMap[K, V]) -> WgIter[V] {
-  let mut out: Array[V] = []
-  for (_, v) in map_items(m) { out = out.push(v) }
-  keyed(out)
-}
+pub fn map_values[K, V](m: WgMap[K, V]) -> WgIter[V] { keyed(map_value_items(m)) }
 
 pub fn map_contains_value[K, V](m: WgMap[K, V], v: V) -> Bool {
   for (_, x) in map_items(m) { if intrinsic_value_eq(x, v) { return true } }
@@ -1172,7 +1267,7 @@ pub fn set_insert[T](s: WgSet[T], x: T) -> WgSet[T] { WgSet { root: tree_put(s.r
 
 pub fn set_remove[T](s: WgSet[T], x: T) -> WgSet[T] { WgSet { root: tree_remove(s.root, x) } }
 
-pub fn set_items[T](s: WgSet[T]) -> Array[T] { tree_keys(s.root, []) }
+pub fn set_items[T](s: WgSet[T]) -> Array[T] { sorted_keys(s.root) }
 
 // The items of `for x in s`: the keys of a `Map`, the items of the rest.
 pub fn set_for_items[T](s: WgSet[T]) -> Array[T] { set_items(s) }
@@ -1845,6 +1940,79 @@ pub fn range_exclusive(lo: Int, hi: Int) -> WgIter[Int] {
 
 pub fn range_inclusive(lo: Int, hi: Int) -> WgIter[Int] { range_of_ints(lo, hi) }
 
+// ---- the window of a direct traversal (ADR 0282) ---------------------------
+//
+// `compiler/lower.shiki` turns a pipeline into one loop over `lo..<hi`.
+// These run once, before the loop, and never overflow.
+
+// `n` elements further from `lo`, but not past the end `hi`.
+fn window_step(lo: Int, hi: Int, n: Int) -> Int {
+  if hi <= lo {
+    lo
+  } else if lo < 0 {
+    int_min(hi, lo + n)
+  } else if hi - lo <= n {
+    hi
+  } else { lo + n }
+}
+
+pub fn window_take(lo: Int, hi: Int, n: Int) -> WgOr[Int] {
+  if n < 0 { count_error("take") } else { WgOk(window_step(lo, hi, n)) }
+}
+
+pub fn window_skip(lo: Int, hi: Int, n: Int) -> WgOr[Int] {
+  if n < 0 { count_error("skip") } else { WgOk(window_step(lo, hi, n)) }
+}
+
+pub fn take_count(n: Int) -> WgOr[Int] { if n < 0 { count_error("take") } else { WgOk(n) } }
+
+pub fn skip_count(n: Int) -> WgOr[Int] { if n < 0 { count_error("skip") } else { WgOk(n) } }
+
+// Whether `lo..<hi` has more elements than an `Int` counts.
+fn window_overflows(lo: Int, hi: Int) -> Bool { lo < 0 && hi > 9223372036854775807 + lo }
+
+// The end of `lo..<hi` after as many elements as `start..<end` has. If
+// neither length is an `Int`, both starts are negative and both ends are not.
+pub fn window_zip(lo: Int, hi: Int, start: Int, end: Int) -> Int {
+  if end <= start || hi <= lo {
+    lo
+  } else if !window_overflows(start, end) {
+    window_step(lo, hi, end - start)
+  } else if !window_overflows(lo, hi) {
+    hi
+  } else if lo < start {
+    int_min(hi, end - (start - lo))
+  } else { int_min(hi - (lo - start), end) + (lo - start) }
+}
+
+pub fn window_count(lo: Int, hi: Int) -> WgOr[Int] {
+  if hi <= lo {
+    WgOk(0)
+  } else if window_overflows(lo, hi) {
+    WgFail("SHK-R001 iterator count overflow")
+  } else { WgOk(hi - lo) }
+}
+
+pub fn window_items(lo: Int, hi: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in lo..<hi { out = out.push(i) }
+  out
+}
+
+// `lo..=hi` as an exclusive window. Past `Int.MAX` there is no end, so it
+// starts one below `lo` and every element is read one higher.
+pub fn closed_shift(lo: Int, hi: Int) -> Int {
+  if hi == 9223372036854775807 && lo > -9223372036854775807 - 1 { 1 } else { 0 }
+}
+
+// `Int.MIN..=Int.MAX` cannot start lower, so its window lacks `Int.MAX`
+// until a `skip` of at least one element makes room.
+pub fn closed_full(lo: Int, hi: Int) -> Int { if hi == 9223372036854775807 && lo < -9223372036854775807 { 1 } else { 0 } }
+
+pub fn closed_skip(full: Int, n: Int) -> Int { if n > 0 { full } else { 0 } }
+
+pub fn closed_end(hi: Int) -> Int { if hi == 9223372036854775807 { hi } else { hi + 1 } }
+
 // ---- Bytes (pure UTF-8 encoding/validation, ADR 0290) ----------------------
 
 pub fn bytes_utf8(text: String) -> Result[Array[Int], String] {
@@ -2213,7 +2381,7 @@ fn byte_indices_from(s: String, i: Int) -> WgIter[(Int, Char)] {
         Some(((i, decode(s, i)), byte_indices_from(s, next_boundary(s, i))))
       } else { None }
     },
-    bound: s.byte_len() - i,
+    bound: -1,
     back: None,
   }
 }
