@@ -120,6 +120,10 @@ class Harness(unittest.TestCase):
         folder = tempfile.TemporaryDirectory(prefix="shiki-620-")
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
+        without = patch.dict(os.environ)
+        without.start()
+        self.addCleanup(without.stop)
+        os.environ.pop("SHIKI_STAGE2_BIN", None)
         for name in ("current", "old"):
             (self.folder / name).write_text(name)
         self.case = bench.Case("fake/case", bench.FOLDER / "trap.shiki", b"42\n", "fake", [])
@@ -158,6 +162,10 @@ class Gate(Harness):
         self.assertEqual(report["verdicts"]["routes"], dict(ok=True, core=2, total=2, fallback=0))
         self.assertEqual(report["cases"][0]["structure"]["core_functions"], 42)
         self.assertEqual(report["cases"][0]["structure"]["requests"], 1015)
+
+    def test_missing_compiler(self):
+        with self.assertRaisesRegex(SystemExit, "no compiler at"):
+            self.main("check", "--stage2", self.folder / "none")
 
     def test_missing_route(self):
         for defect in ("no_trace", "two_traces"):

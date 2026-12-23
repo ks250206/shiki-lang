@@ -12,7 +12,7 @@ One harness, [`scripts/bench_regression.py`](../scripts/bench_regression.py), an
 | Reads a clock | never, except to end a hung process | yes |
 | Can fail because the machine is busy | no | no: it reports "inconclusive" |
 
-The rules and their reasons are in [ADR 0369](../specification/0369-phase14-benchmark-and-regression-policy.md). The first measurement is in [`regression/results/windows-x86_64.md`](regression/results/windows-x86_64.md).
+The rules and their reasons are in [ADR 0369](../specification/0369-phase14-benchmark-and-regression-policy.md). The first measurement is in [`regression/results/windows-x86_64.md`](regression/results/windows-x86_64.md), and the same compiler with the Phase 14 passes switched off in [`windows-x86_64-passes.md`](regression/results/windows-x86_64-passes.md).
 
 ## Running
 

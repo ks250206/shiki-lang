@@ -12,7 +12,7 @@
 | 時計を読むか | 読まない。止まったプロセスを終わらせるときだけ使う | 読む |
 | 機械が混んでいると失敗するか | しない | しない。「判定できない」と報告する |
 
-規則とその理由は [ADR 0369](../specification/0369-phase14-benchmark-and-regression-policy.md)、最初の計測は [`regression/results/windows-x86_64.md`](regression/results/windows-x86_64.md) にある。
+規則とその理由は [ADR 0369](../specification/0369-phase14-benchmark-and-regression-policy.md)、最初の計測は [`regression/results/windows-x86_64.md`](regression/results/windows-x86_64.md)、Phase 14 のパスを無効にした場合との比較は [`windows-x86_64-passes.md`](regression/results/windows-x86_64-passes.md) にある。
 
 ## 実行
 

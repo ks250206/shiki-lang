@@ -155,6 +155,9 @@ def git(*args):
 
 def current_arm(args):
     stage2 = args.stage2 or os.environ.get("SHIKI_STAGE2_BIN")
+    for path in filter(None, (args.cli, stage2)):
+        if not Path(path).is_file():
+            raise SystemExit(f"no compiler at {path}. See benchmarks/README.md")
     return Arm("current", args.cli.resolve(), Path(stage2).resolve() if stage2 else None,
                args.revision or git("rev-parse", "HEAD"))
 
@@ -942,7 +945,9 @@ def markdown(report):
              ("`SHIKI_DATA_THREADS`", info["dataThreads"]), ("CPUs used", info["cpus"] or "all"),
              ("Load before and after", f"{load(info['loadBefore'])} / {load(info['loadAfter'])}"),
              ("Peak memory from", info["rssSource"] or "not measured")]
-    facts += [(f"Compiler `{k}`", f"`{(v['revision'] or 'unknown')[:12]}`, CLI `{v['cliSha256'][:12]}`, "
+    labels = {name: name if len(name) < 40 else f"without passes ({i})"
+              for i, name in enumerate(report["compilers"])}
+    facts += [(f"Compiler `{labels[k]}`", f"`{(v['revision'] or 'unknown')[:12]}`, CLI `{v['cliSha256'][:12]}`, "
                f"Stage 2 `{(v['stage2Sha256'] or 'embedded')[:12]}`"
                + (f", `{v['disabledPasses']}` disabled" if v["disabledPasses"] else "")) for k, v in report["compilers"].items()]
     out += [f"| {k} | {v} |" for k, v in facts] + ["", "```sh", " ".join(report["command"]), "```", ""]
@@ -957,7 +962,7 @@ def markdown(report):
             out += [f"## {policy.KINDS[kind]}{'' if scale == 'full' else ' — reduced inputs'}", ""]
         unit = SCALES[policy.METRICS[metric][0]][1]
         names = [a for a in arms if any(a in r for r in cases.values())]
-        out += [f"| `{metric}` ({unit}) | " + " | ".join(names) + " |", "| --- |" + " ---: |" * len(names)]
+        out += [f"| `{metric}` ({unit}) | " + " | ".join(labels[a] for a in names) + " |", "| --- |" + " ---: |" * len(names)]
         out += [f"| {case} | " + " | ".join(cell(r.get(a)) for a in names) + " |" for case, r in cases.items()] + [""]
     out += control_table(report["noise"])
     if report["structure"]:
@@ -968,18 +973,21 @@ def markdown(report):
                 "| --- | --- |" + " ---: |" * len(shown_metrics)]
         for row in report["structure"]:
             values = [row["structure"].get(m) for m in shown_metrics]
-            out.append(f"| {row['case']} | {row['arm']} | "
+            out.append(f"| {row['case']} | {labels[row['arm']]} | "
                        + " | ".join("" if v is None else f"{v:,}" for v in values) + " |")
         out.append("")
     if report["verdicts"]:
         out += ["## Verdicts", "", "The ratio is the current compiler to the other one, above 1 is worse.", "",
                 "| Case | Measurement | Against | Ratio (95% interval) | Threshold | Verdict |",
                 "| --- | --- | --- | ---: | ---: | --- |"]
-        for v in report["verdicts"]:
+        judged = [v for v in report["verdicts"] if v["verdict"] != "unjudged"]
+        for v in judged:
             ratio = f"{v['ratio']:.3f} ({v['low']:.3f}–{v['high']:.3f})" if "ratio" in v else ""
             limit = f"±{v['threshold']:.1%}" if "threshold" in v else ""
-            out.append(f"| {v['case']} | {v['kind']} `{v['metric']}` | {v['against']} | {ratio} | {limit} | {v['verdict']}"
+            out.append(f"| {v['case']} | {v['kind']} `{v['metric']}` | {labels[v['against']]} | {ratio} | {limit} | {v['verdict']}"
                        + (f": {v['reason']}" if v.get("reason") else "") + " |")
+        if less := len(report["verdicts"]) - len(judged):
+            out += ["", f"{less} more comparisons have fewer than {policy.DEFAULTS['minPairs']} pairs and are not judged."]
         out.append("")
     out += ["## Not measured", ""] + [f"- {u['what']}: {u['reason']}" for u in report["unmeasured"]] + [""]
     if report["failures"]:
