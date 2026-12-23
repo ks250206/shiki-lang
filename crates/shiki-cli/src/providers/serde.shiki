@@ -394,7 +394,8 @@ pub fn native_float(x: F64) -> Result[String, String] {
 // decoders that it generates.
 
 // These leaves are replaced by verified Core intrinsics (compiler/lower.shiki).
-// Both index UTF-8 bytes. `raw_text` is a view of the input, never a copy.
+// Both index UTF-8 bytes. `raw_text` is a view of the input, or a
+// copy of a small part of a large input (#660).
 fn raw_byte(text: String, i: Int) -> Int { 0 }
 fn raw_text(text: String, start: Int, end: Int) -> String { "" }
 // The nearest F64 of a valid JSON number, infinite when out of range.

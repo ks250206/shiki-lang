@@ -480,6 +480,41 @@ fn cleanups_without_an_end_keep_core_valid() {
     }
 }
 
+/// A native program holds a U64 in a record of its own, so other values order,
+/// collect and print one inside of them (#657).
+#[test]
+fn values_which_hold_u64_match_the_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for body in [
+        "  println([(2.0.to_bits(), 1)].sorted())",
+        "  let s = Set.new()\n  println(s.insert((2.0.to_bits(), 1)))",
+        "  println((2.0.to_bits(), 1) < (0.0.to_bits(), 1))",
+        "  println([Some(2.0.to_bits()), None].sorted())",
+        "  println([1, 2].sort_by_key(fn(x: Int) { Some(Some(2.0.to_bits())) }))",
+        "  println([1.0, 2.0].sort_by_key(fn(x: F64) { [x.to_bits()] }))",
+        "  println(1.0.to_bits() in 0.0.to_bits()..<2.0.to_bits())",
+        "  println(1.0.to_bits() in 0.0.to_bits()..=2.0.to_bits())",
+        "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  println(d)",
+        "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  let _ = dbg!(d)",
+    ] {
+        let source = format!(
+            "trait Named {{ fn name(self: Self) -> String }}
+
+struct Bits {{ raw: U64 }}
+
+impl Named for Bits {{ fn name(self: Bits) -> String {{ \"bits\" }} }}
+
+{}",
+            main_of(body)
+        );
+        fs::write(dir.join("held.shiki"), source).unwrap();
+        let (expected, found) = (interpret(dir, "held.shiki"), native(dir, "held.shiki"));
+        assert_eq!(text(&found.stderr), text(&expected.stderr), "{body}");
+        assert_eq!(printed(found, body), printed(expected, body), "{body}");
+    }
+}
+
 /// What the new lowerings do not support is refused at the user's expression,
 /// not in the prelude and never by a wrong result.
 #[test]
@@ -500,45 +535,6 @@ fn main() effects { Console } {
     let out = native(dir, "frame.shiki");
     located(&out, "frame.shiki", line, column, "SHK-B001", "frame");
     for (code, body) in [
-        // `value.cmp` cannot order a U64 inside of another value.
-        ("SHK-B001", "  println(«[(2.0.to_bits(), 1)].sorted())"),
-        (
-            "SHK-B001",
-            "  let s = Set.new()\n  println(«s.insert((2.0.to_bits(), 1)))",
-        ),
-        (
-            "SHK-B001",
-            "  println(«(2.0.to_bits(), 1) < (0.0.to_bits(), 1))",
-        ),
-        (
-            "SHK-B001",
-            "  println(«[Some(2.0.to_bits()), None].sorted())",
-        ),
-        (
-            "SHK-B001",
-            "  println(«[1, 2].sort_by_key(fn(x: Int) { Some(Some(2.0.to_bits())) }))",
-        ),
-        (
-            "SHK-B001",
-            "  println(«[1.0, 2.0].sort_by_key(fn(x: F64) { [x.to_bits()] }))",
-        ),
-        (
-            "SHK-B001",
-            "  println(1.0.to_bits() in «0.0.to_bits()..<2.0.to_bits())",
-        ),
-        (
-            "SHK-B001",
-            "  println(1.0.to_bits() in «0.0.to_bits()..=2.0.to_bits())",
-        ),
-        // A trait object hides the type which decides how the bits are shown.
-        (
-            "SHK-B001",
-            "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  «println(d)",
-        ),
-        (
-            "SHK-B001",
-            "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  let _ = «dbg!(d)",
-        ),
         // A closure cannot take a borrowed value.
         (
             "SHK-B001",

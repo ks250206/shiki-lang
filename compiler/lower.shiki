@@ -4838,11 +4838,10 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
       },
     }
   }
-  if part == "" && out >= 0 {
-    return Ok((s, out))
+  let (end, whole) = if part == "" && out >= 0 { (s, out) } else {
+    let (end, suffix) = cfg.emit(s, at, Ty.String, Op.Text(part))
+    append_text(cx, end, at, out, suffix)?
   }
-  let (end, suffix) = cfg.emit(s, at, Ty.String, Op.Text(part))
-  let (end, whole) = append_text(cx, end, at, out, suffix)?
   if interpolated || !cx.p.table.native_user || size <= template.LIMIT {
     return Ok((end, whole))
   }
@@ -5985,7 +5984,7 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
 // synthetic expressions. Recover their types from the result signature.
 // Every way to build a record with an invariant checks it.
 fn construct(cx: Context, s: State, at: ir.Span, owner: types.Ty, t: Ty, fields: Array[(Int, Int)]) -> Out {
-  if let types.Ty.TyNamed(q, args) = owner {
+  if let (types.Ty.TyNamed(q, args), true) = (owner, guarded(cx, owner)) {
     if let Some(i) = cx.p.by_name.get(q + "@try_from") {
       if let Ty.Adt(item, _) = t {
         let (jobs, index) = mono.request_call(s.jobs, i, cx.p.functions[i], cx.p.functions[i].params, args, at)?
@@ -8143,6 +8142,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Method(n) => match n.text {
       "to_string" if vs.len() == 1 && displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.is_some() => return Ok(displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.unwrap()),
+      // The body of a derived `cmp` cannot be lowered (see value_order).
+      "cmp" if vs.len() == 2 && derived_impl(cx.p, inferred(cx, c[0])?) == Some(true) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => {
         if cx.p.table.native_user {
           if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
@@ -8162,12 +8163,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyNarrow("F32") => Op.Intrinsic("f64.to_f32", vs),
       "to_f64" if cx.p.table.library && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
       "sort_by" if cx.p.table.native_user && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, "sort_between", vs),
-      _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
       // A JavaScript number has no stable NaN sign, which this order needs.
+      "total_cmp" if unordered_values(cx.p) && inferred(cx, c[0])? == types.Ty.TyF64 => return Err(hir.reject(at, "method total_cmp")),
+      _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
       "total_cmp" if (cx.p.table.native_user || cx.p.table.queues) && cx.p.by_name.contains_key("<prelude>.total_order") && inferred(cx, c[0])? == types.Ty.TyF64 => {
         return prelude_apply(cx, s, at, "total_order", [types.Ty.TyF64, types.Ty.TyF64], vs, types.Ty.TyInt)
       },
-      "cmp" if vs.len() == 2 && (!nominal(cx.p, inferred(cx, c[0])?) || derived_impl(cx.p, inferred(cx, c[0])?) == Some(true)) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
+      "cmp" if vs.len() == 2 && !nominal(cx.p, inferred(cx, c[0])?) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       "slice" if vs.len() == 3 => return slice_value(cx, s, at, t, vs),
       "as_slice" | "as_view" => {
         let (next, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))

@@ -1102,9 +1102,11 @@ fn json_decode_allocations(dir: &Path, stage: Option<&Path>) {
         assert_eq!(count("alloc_count="), count("free_count="), "{err}");
         count("alloc_count=")
     };
-    // A record, its name and its array, two results and the key table are 6.
+    // A record, its name, two results, the key table and two for the array (the
+    // empty one and the first push) are 7. The name is a view of an input up to
+    // 4 KiB. These inputs are larger, so a short name has its own bytes (#660).
     // Before #661 the first was 127. Three escapes add 7 pieces of the name.
-    for (shape, most) in [("plain", 6), ("escaped", 13), ("reordered", 6)] {
+    for (shape, most) in [("plain", 7), ("escaped", 13), ("reordered", 7)] {
         let decode = |records| {
             run(shape, records, 2)
                 .checked_sub(run(shape, records, 1))

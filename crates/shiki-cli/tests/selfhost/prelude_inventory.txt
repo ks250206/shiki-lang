@@ -71,7 +71,6 @@ absent BF16.is_nan: fn() -> Bool
 absent BF16.to_f64: fn() -> F64
 absent BF16.to_string: fn() -> String
 absent BF16.total_cmp: fn(BF16) -> Int
-absent BinaryHeap[T].iter: fn() -> Iterator[T]
 absent Cell[T].get: fn() -> T effects { State }
 absent Cell[T].replace: fn(T) -> T effects { State }
 absent Cell[T].set: fn(T) -> Unit effects { State }
@@ -343,7 +342,6 @@ absent Int.leading_zeros: fn() -> Int
 absent Int.pow: fn(Int) -> Int
 absent Int.rotate_left: fn(Int) -> Int
 absent Int.rotate_right: fn(Int) -> Int
-absent Int.saturating_add: fn(Int) -> Int
 absent Int.saturating_mul: fn(Int) -> Int
 absent Int.saturating_sub: fn(Int) -> Int
 absent Int.swap_bytes: fn() -> Int
@@ -359,7 +357,6 @@ absent Int.to_u64: fn() -> Option[U64]
 absent Int.to_u8: fn() -> Option[U8]
 absent Int.trailing_zeros: fn() -> Int
 absent Int.with_bit: fn(Int, Bool) -> Int
-absent Iterator[(K, V)].to_sorted_map: fn() -> Map[K, V]
 absent Iterator[(K, V)].unzip: fn() -> (Array[K], Array[V])
 absent Iterator[Array[T]].flatten: fn() -> Iterator[T]
 absent Iterator[BF16].max: fn() -> Option[BF16]
@@ -791,6 +788,7 @@ prelude Array[T].contains: fn(T) -> Bool
 prelude Array[T].extend: fn(Array[T]) -> Array[T]
 prelude Array[T].first: fn() -> Option[T]
 prelude Array[T].get: fn(Int) -> Option[T]
+prelude Array[T].group_by: fn(fn(T) -> G effects { | e }) -> Map[G, Array[T]] effects { | e }
 prelude Array[T].index_of: fn(T) -> Option[Int]
 prelude Array[T].insert: fn(Int, T) -> Array[T]
 prelude Array[T].is_empty: fn() -> Bool
@@ -804,6 +802,7 @@ prelude Array[T].skip: fn(Int) -> Array[T]
 prelude Array[T].slice: fn(Int, Int) -> Option[Array[T]]
 prelude Array[T].sort_by: fn(fn(T, T) -> Int effects { | e }) -> Array[T] effects { | e }
 prelude Array[T].sort_by_key: fn(fn(T) -> K effects { | e }) -> Array[T] effects { | e }
+prelude Array[T].sorted_desc: fn() -> Array[T]
 prelude Array[T].swap: fn(Int, Int) -> Array[T]
 prelude Array[T].take: fn(Int) -> Array[T]
 prelude Array[T].unique: fn() -> Array[T]
@@ -814,6 +813,7 @@ prelude Array[U32].sorted: fn() -> Array[U32]
 prelude Array[U64].sorted: fn() -> Array[U64]
 prelude Array[U8].sorted: fn() -> Array[U8]
 prelude BinaryHeap[T].is_empty: fn() -> Bool
+prelude BinaryHeap[T].iter: fn() -> Iterator[T]
 prelude BinaryHeap[T].len: fn() -> Int
 prelude BinaryHeap[T].peek: fn() -> Option[T]
 prelude BinaryHeap[T].pop: fn() -> Option[(T, BinaryHeap[T])]
@@ -861,7 +861,9 @@ prelude Int.div_euclid: fn(Int) -> Int
 prelude Int.max: fn(Int) -> Int
 prelude Int.min: fn(Int) -> Int
 prelude Int.rem_euclid: fn(Int) -> Int
+prelude Int.saturating_add: fn(Int) -> Int
 prelude Int.signum: fn() -> Int
+prelude Int.then: fn(Int) -> Int
 prelude Int.to_char: fn() -> Option[Char]
 prelude Int.to_string: fn() -> String
 prelude Int.to_string_radix: fn(Int) -> String
@@ -869,6 +871,8 @@ prelude Int.wrapping_add: fn(Int) -> Int
 prelude Int.wrapping_mul: fn(Int) -> Int
 prelude Int.wrapping_neg: fn() -> Int
 prelude Int.wrapping_sub: fn(Int) -> Int
+prelude Iterator[(K, V)].to_map: fn() -> Map[K, V]
+prelude Iterator[(K, V)].to_sorted_map: fn() -> Map[K, V]
 prelude Iterator[Char].collect_string: fn() -> String
 prelude Iterator[Option[T]].collect: fn() -> Option[Array[T]]
 prelude Iterator[Result[T, E]].collect: fn() -> Result[Array[T], E]
@@ -889,6 +893,7 @@ prelude Iterator[T].flat_map: fn(fn(T) -> Array[U]) -> Iterator[U]
 prelude Iterator[T].flat_map: fn(fn(T) -> Iterator[U]) -> Iterator[U]
 prelude Iterator[T].fold: fn(U, fn(U, T) -> U effects { | e }) -> U effects { | e }
 prelude Iterator[T].for_each: fn(fn(T) -> Unit effects { | e }) -> Unit effects { | e }
+prelude Iterator[T].group_by: fn(fn(T) -> G effects { | e }) -> Map[G, Array[T]] effects { | e }
 prelude Iterator[T].last: fn() -> Option[T]
 prelude Iterator[T].map: fn(fn(T) -> U) -> Iterator[U]
 prelude Iterator[T].max_by_key: fn(fn(T) -> K effects { | e }) -> Option[T] effects { | e }
@@ -924,6 +929,7 @@ prelude Map[K, V].min: fn() -> Option[(K, V)]
 prelude Map[K, V].min_key: fn() -> Option[K]
 prelude Map[K, V].remove: fn(K) -> Map[K, V]
 prelude Map[K, V].update: fn(K, fn(V) -> V effects { | e }) -> Map[K, V] effects { | e }
+prelude Map[K, V].update_or: fn(K, V, fn(V) -> V effects { | e }) -> Map[K, V] effects { | e }
 prelude Map[K, V].upsert: fn(K, V, fn(V) -> V effects { | e }) -> Map[K, V] effects { | e }
 prelude Map[K, V].values: fn() -> Iterator[V]
 prelude Option[T].and_then: fn(fn(T) -> Option[U] effects { | e }) -> Option[U] effects { | e }
