@@ -110,7 +110,10 @@ pub fn user_operations() -> Array[(String, String)] {
     ("Environment", "Sys.cwd"), ("Environment", "Sys.home_dir"), ("Environment", "Sys.temp_dir"),
     ("Process", "Process.run"), ("Process", "Process.spawn"),
     ("Process", "Signal.listen"), ("Process", "Signal.next"),
-    ("State", "$cell.get"), ("State", "$cell.set"), ("State", "$cell.take")]
+    ("State", "$cell.get"), ("State", "$cell.set"), ("State", "$cell.take"),
+    // No source label has this name, so no row grants these operations. They
+    // discharge Console instead of performing it (verify.scoped_console).
+    ("$console", "$console.capture"), ("$console", "$console.handle")]
   for name in TASK_OPERATIONS { out = out.push(("Async", name)) }
   for name in NETWORK_OPERATIONS { out = out.push(("Network", name)) }
   for name in DATABASE_OPERATIONS { out = out.push(("Database", name)) }
@@ -185,12 +188,13 @@ pub fn host_stream(ids: Map[String, Int]) -> Option[ir.Ty] {
 // The operations that the features of `table` register, in the order of
 // `user_operations`. Native registers all of them.
 pub fn provided(table: Table) -> Array[(String, String)] {
-  if !(table.language.cells || table.language.tasks || table.host.streams || table.host.services) {
+  if !(table.language.cells || table.language.console_handlers || table.language.tasks || table.host.streams || table.host.services) {
     return []
   }
   let selected = fn(op: (String, String)) {
     match op.0 {
       "State" => table.language.cells,
+      "$console" => table.language.console_handlers,
       "Async" => table.language.tasks,
       "Stream" => table.host.streams,
       _ => table.host.services,

@@ -1,0 +1,15 @@
+// The same operation and different operations, installed inside each other.
+effect Ask(x: Int) -> Int
+effect Label() -> String
+
+fn body() -> Int effects { Ask } { Ask(3) + Ask(4) }
+
+fn inner(x: Int) -> Int effects { Ask, Label } { Ask(x) * 10 + Label().len() }
+
+fn nested() -> Int effects { Ask, Label } { Ask.handle(body, inner) + Ask(1) }
+
+fn main() effects { Console } {
+  let suffix = "ab"
+  println(Label.handle(fn() effects { Label } { Ask.handle(nested, fn(x: Int) { x * 2 }) }, fn() { suffix }))
+  println(Ask.handle(fn() effects { Ask } { Ask.handle(body, fn(x: Int) { x }) + Ask(5) }, fn(x: Int) { x * 100 }))
+}

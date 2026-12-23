@@ -1,0 +1,9 @@
+// ADR 0121. The same escapes without a capture, and in assertion operands.
+enum Mark { Of(Char), Named(String) }
+
+fn main() effects { Console } {
+  println(['\n', '\'', '\\', '\t', '\r', '\0', '"', '\u{1f}', '\u{7f}', '\u{80}', '\u{9f}', '\u{a0}'])
+  println((Mark.Of('\u{85}'), Mark.Named("\u{85}'\""), '\''))
+  println('\'')
+  assert ['\n', '\u{9f}'] == ['\'', '\u{9f}']
+}

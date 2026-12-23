@@ -1,0 +1,7 @@
+// A map as the result of an operation. wasm-gc has no ordered map yet.
+effect Get(key: String) -> Option[Map[String, Array[Int]]]
+fn main() effects { Console } {
+  let m: Map[String, Array[Int]] = Map.new()
+  let r = Get.handle(fn() effects { Get } { (Get("a"), Get("b").is_none()) }, fn(k: String) { if k == "a" { Some(m.insert(k, [1, 2])) } else { None } })
+  println(r)
+}

@@ -19,6 +19,9 @@ pub struct Language {
   pub tasks: Bool,
   // Effects of trait object methods and of prelude callbacks (#639).
   pub effect_rows: Bool,
+  // `Console.capture` and `Console.handle`, as the abstract operations
+  // `$console.capture` and `$console.handle` (#639).
+  pub console_handlers: Bool,
   // `Cell` and the three `$cell` operations (#640).
   pub cells: Bool,
   // Integers below 64 bits as Int, U64 as a prelude record, F16 and BF16 (#643).
@@ -65,15 +68,16 @@ pub struct Features { pub language: Language, pub native: Native, pub host: Host
 
 fn language(on: Bool) -> Language {
   Language {
-    coroutines: on, tasks: on, effect_rows: on, cells: on, numbers: on, operators: on, members: on, conversions: on,
-    formatting: on, collections: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
+    coroutines: on, tasks: on, effect_rows: on, console_handlers: on, cells: on, numbers: on, operators: on, members: on,
+    conversions: on, formatting: on, collections: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
   }
 }
 
 // Native user programs. The compiler itself (`compiler-bootstrap`) uses `none`.
+// The Native backend has no console handlers yet and refuses such a program.
 pub fn native() -> Features {
   Features {
-    language: language(true),
+    language: Language { console_handlers: false, ..language(true) },
     native: Native { c_calls: true, slot_assertions: true, executor_entry: true },
     host: Host { services: true, streams: true },
   }
@@ -91,7 +95,9 @@ pub fn portable(language: Language) -> Features {
 pub fn none() -> Features { portable(language(false)) }
 
 // wasm-gc, wasip1 and wasip2. The follow-up issues above turn fields on here.
-pub fn wasm() -> Features { portable(Language { cells: true, ..language(false) }) }
+pub fn wasm() -> Features {
+  portable(Language { cells: true, effect_rows: true, console_handlers: true, ..language(false) })
+}
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
 // of main.shiki. The empty name selects nothing, and any other name that is
@@ -104,6 +110,7 @@ pub fn named(names: Array[String]) -> Option[Language] {
       "coroutines" => Language { coroutines: true, ..out },
       "tasks" => Language { tasks: true, ..out },
       "effect_rows" => Language { effect_rows: true, ..out },
+      "console_handlers" => Language { console_handlers: true, ..out },
       "cells" => Language { cells: true, ..out },
       "numbers" => Language { numbers: true, ..out },
       "operators" => Language { operators: true, ..out },

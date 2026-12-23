@@ -132,6 +132,8 @@ export function createHost(options = {}) {
   let bytes = [];
   let output = "";
   const marks = [];
+  // The UTF-8 size of the output since a measured mark, or -1.
+  let size = -1;
   let taken = new Uint8Array(0);
   let useJsStrings = options.useJsStrings ?? true;
 
@@ -146,8 +148,13 @@ export function createHost(options = {}) {
     return q + s.replace(/["'\\\p{Cc}]/gu, c =>
       escapes[c] ?? (c === '"' || c === "'" ? c : "\\u{" + c.codePointAt(0).toString(16) + "}")) + q;
   }
+  function append(text) {
+    output += text;
+    if (size >= 0) size += UTF8_ENC.encode(text).length;
+  }
   function captured() {
     output += flush();
+    size = -1;
     const start = marks.pop();
     const text = output.slice(start);
     output = output.slice(0, start);
@@ -308,8 +315,8 @@ export function createHost(options = {}) {
     print(op, type, value) {
       if (type === 3) { bytes.push(Number(value)); return; }
       const chunk = flush();
-      output += type === 4 && op ? quote(chunk) : chunk;
-      if (type < 3) output += type === 0 ? String(value) : type === 1 ? String(!!value) : "()";
+      append(type === 4 && op ? quote(chunk) : chunk);
+      if (type < 3) append(type === 0 ? String(value) : type === 1 ? String(!!value) : "()");
       if (type === 5) {
         const text = output + (op ? "\n" : "");
         output = "";
@@ -324,18 +331,21 @@ export function createHost(options = {}) {
         }
         if (op < 0) {
           const debug = op !== -1;
-          output += debug && x && (Math.abs(x) < 1e-4 || Math.abs(x) >= 1e16)
-            ? exponent(x) : display(x) + (debug && Number.isInteger(x) ? ".0" : "");
+          append(debug && x && (Math.abs(x) < 1e-4 || Math.abs(x) >= 1e16)
+            ? exponent(x) : display(x) + (debug && Number.isInteger(x) ? ".0" : ""));
           return;
         }
-        output += op === 0 ? display(x) : op === 1 ? exponent(x) : op === 32 ? magnitude(x)
-          : op >= 64 ? exponentFixed(x, op - 64) : fixed(x, op - 2);
+        append(op === 0 ? display(x) : op === 1 ? exponent(x) : op === 32 ? magnitude(x)
+          : op >= 64 ? exponentFixed(x, op - 64) : fixed(x, op - 2));
       }
       if (type === 8) {
         const c = String.fromCodePoint(Number(value));
-        output += op ? quote(c, "'") : c;
+        append(op ? quote(c, "'") : c);
       }
-      if (type === 9) marks.push(output.length);
+      if (type === 9) {
+        marks.push(output.length);
+        size = op ? 0 : -1;
+      }
       if (type === 11) {
         // A trap in a cleanup must not replace the text of the first one.
         const text = captured();
@@ -348,8 +358,8 @@ export function createHost(options = {}) {
       }
     },
     print_str(op, str) {
-      output += flush();
-      output += op ? quote(str) : str;
+      append(flush());
+      append(op ? quote(str) : str);
     },
     math(op, a, b) {
       if (op < 32) return mathOps[op](a, b);
@@ -361,6 +371,7 @@ export function createHost(options = {}) {
       return Number(properties[op].test(String.fromCodePoint(a)));
     },
     take(i) {
+      if (i === -2) return size + bytes.length;
       if (i >= 0) return taken[i];
       taken = UTF8_ENC.encode(captured());
       return taken.length;

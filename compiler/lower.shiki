@@ -5564,6 +5564,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
     return formatted(cx, s, id, vs)
   }
+  if target.is_none() && (n.text == "Console.capture" || n.text == "Console.handle") {
+    if let Some(i) = cx.p.table.operations.get("$console." + n.text.substring(8, n.text.len()).unwrap()) {
+      return emit(cx, s, at, ty, Op.Perform(i, vs))
+    }
+  }
   let names = ["print", "println", "eprintln"]
   for i in 0..<names.len() {
     if names[i] == n.text && target.is_none() {

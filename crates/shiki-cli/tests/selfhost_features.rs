@@ -46,6 +46,7 @@ const CASES: &[Case] = &[
     case("coroutines", "", Some("0\n1\n4\n9\n")),
     case("tasks", "coroutines", None),
     case("effect_rows", "", Some("n = 42\n")),
+    case("console_handlers", "", Some("(1, \"in\\n\")\n<out>")),
     case("cells", "", Some("20\n")),
     case("numbers", "", Some("42\ntrue\n65535\ntwo\n")),
     case("operators", "", Some("-11\n22\n81\n")),
@@ -255,6 +256,7 @@ fn check(case: &Case, tasks: &BTreeSet<String>) {
     let own = |operation: &str| {
         operation.starts_with("Console.print")
             || operation == "Console.eprintln"
+            || name == "console_handlers" && operation.starts_with("$console.")
             || name == "cells" && operation.starts_with("$cell.")
             || name == "tasks" && tasks.contains(operation)
     };

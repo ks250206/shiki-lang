@@ -1,0 +1,23 @@
+// Rendered values fill a capture to exactly 65,536 bytes. One more byte in a
+// quoted string traps, and the output after that is not quoted.
+struct Wide { text: String, mark: Char }
+
+fn main() effects { Console } {
+  let fill = "x".repeat(65506)
+  println(Console.capture(fn() effects { Console } {
+    print(Wide { text: fill, mark: '\n' })
+    print(1)
+  }).1.len())
+  println(Console.capture(fn() effects { Console } {
+    println("é".repeat(32767) + "x")
+  }).1.len())
+  println(Console.handle(fn() effects { Console } {
+    print(["x".repeat(70000)])
+  }, fn(text: String) effects { Console } { println(text.len()) }))
+  defer { println("raw \"text\"") }
+  println(Console.capture(fn() effects { Console } {
+    defer { println(["lost\n"]) }
+    print([1, 2, 3])
+    print([("\n".repeat(32764), 1.5)])
+  }).1.len())
+}

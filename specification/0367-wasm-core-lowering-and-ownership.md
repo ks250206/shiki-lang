@@ -16,7 +16,7 @@ Wasm が 1 を使うために `native_user` を立てると、2 と 3 も有効�
 `compiler/features.shiki` の機能別の選択に置き換え、Wasm の値と資源の所有権を定める。
 
 本 ADR の変更は整理だけで、下の「WASI の操作の表」の 2 点を除き、生成結果を変えない。
-**#637 の時点では Wasm のどの機能も有効にしない。** その後、#640 が `cells` を有効にした（下の「`Cell` の表現」）。
+**#637 の時点では、Wasm でどの機能も有効にしない。** その後に有効にした機能は「機能の選択」の表に記す。
 Runtime ABI 3、Slot ABI 3、Computational Provider ABI 1、Host Provider ABI 2、Core の wire 形式、
 Stage 0 の凍結ファイルは変更しない。
 
@@ -26,14 +26,14 @@ Stage 0 の凍結ファイルは変更しない。
 
 | レコード | 内容 | 選べる出力先 |
 | --- | --- | --- |
-| `Language` | 結果が普通の Core になる言語機能。15 個 | すべて |
+| `Language` | 結果が普通の Core になる言語機能。16 個（#637 の 15 個と、#639 の `console_handlers`） | すべて |
 | `Native` | `c_calls`、`slot_assertions`、`executor_entry` | Native だけ |
 | `Host` | `services`、`streams` | Native だけ |
 
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
-| `features.native()` | `--target native --pipeline core` | 全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `cells`（#640）。他は `none()` と同じ |
+| `features.native()` | `--target native --pipeline core` | `console_handlers` を除く全部 |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `cells`（#640、下の「`Cell` の表現」）、`effect_rows` と `console_handlers`（#639） |
 | `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 
@@ -56,6 +56,7 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | `coroutines` | async 関数、generator、async クロージャーのフレーム化と `await` | `lower.suspends_in` 1273、`await_task` 4239、`await_direct` 4270、`raw_expr` 5267・5289、`instances` 6055、`mono.row` 169 | [#638](https://github.com/ks250206/shiki-lang/issues/638) |
 | `tasks` | `Task`、`Channel`、`std.sync` を `shapes.TASK_OPERATIONS` の抽象操作へ変換 | `lower.task_name` 4207、操作の登録（下記） | [#647](https://github.com/ks250206/shiki-lang/issues/647)。`Task` の結合・期限・選択は #638 が先に使う |
 | `effect_rows` | trait オブジェクトのメソッドの効果、プレリュードのコールバックの効果 | `lower.declaration` 2136、`hir.configured_with` 141 | [#639](https://github.com/ks250206/shiki-lang/issues/639) |
+| `console_handlers` | `Console.capture` と `Console.handle` を抽象操作 `$console.capture`・`$console.handle` へ変換（[ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)）。Native の後段は未対応で、選ばない | #639 で追加（旧参照なし） | #639 |
 | `cells` | `Cell` と `$cell.get`・`$cell.set`・`$cell.take` | `lower.invoke` 2801、`raw_expr` 5729、操作の登録（下記） | [#640](https://github.com/ks250206/shiki-lang/issues/640) |
 | `numbers` | 64 ビット未満の整数を `Int` で、`U64` をプレリュードのレコードで、`F16`・`BF16` を `F64` で運ぶ | `lower.carried_width` 904、`is_u64` 911、`default_value` 2589、`invoke` 2795・2798、`u64_word` 3114、`range_case` 3144、`decision` 3385、`raw_expr` 5285・5286・5287・5348・5362・5368・5392・5787・5788・5789・5791・5792・5795、`shapes.lower` 176・178・179・180、`shapes.collect` 382（`U64` の予約）、`hir.configured_with` 223 | [#643](https://github.com/ks250206/shiki-lang/issues/643) |
 | `operators` | 宣言した型の演算子、配列の要素ごとの演算、`**`、`Ord` による順序 | `lower.array_binary` 271、`mixed_binary` 503、`binary_expr` 523、`scalar_binary` 618・623、`typed_binary` 858、`updated` 880、`raw_expr` 5585 | #643 |
@@ -222,7 +223,7 @@ Wasm では値の共有を実行時に判定できないため、Wasm の emitte
 フィールドを増やすと、対応する例がない限り失敗する。
 
 - その機能がないと拒否され、その機能だけで Core に変換できる。
-- 登録される操作は `Console`、その機能自身の抽象操作（`$cell.*`、`TASK_OPERATIONS`）だけである。
+- 登録される操作は `Console`、その機能自身の抽象操作（`$cell.*`、`$console.*`、`TASK_OPERATIONS`）だけである。
 - Core に `$c.`、`@host::`、`retain`、`release`、`Header`、`Slot`、`Descriptor` がない。例外は `tasks` の不透明なハンドルで、`Channel`、`Watch`、`Broadcast`、`BroadcastReceiver`、`Mutex`、`Semaphore`、`Atomic` の 7 つだけを名前で認める。
 - WASI のパッケージでも同じことが成り立つ。加わる操作は、試験が列挙する WASI の 31 個だけである。
 - `wasm-gc` の emitter が扱える Core は、JSON・正規表現・暗号の import を渡さず `Console` だけを提供するホストで動き、期待した出力になる。扱えない Core は `SHK-B001` になる。
@@ -234,7 +235,7 @@ Wasm では値の共有を実行時に判定できないため、Wasm の emitte
 - `assert` と `main` は、`Language` を全部選んでも `native.slot_assertions` と `native.executor_entry` の形にならない。
 - WASI のレコードのフィールドの行が、操作の最終の番号と一致する。`cells` を選んだ `State` と、機能を選ばない `Clock` で確かめる。
 
-今の `wasm-gc` の emitter では、15 個の例のうち 14 個がそのまま動く。
+今の `wasm-gc` の emitter では、16 個の例のうち 15 個がそのまま動く。
 `tasks` は async の `main` の入口と実行器（#638、#647）が残っている。例は各機能の代表であり、機能の全体が
 動くことを示すものではない。たとえば `U64.to_string` の `int.unsigned_text` には対応する生成がない。
 
