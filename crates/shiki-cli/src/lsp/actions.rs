@@ -29,6 +29,10 @@ fn title(f: &Finding, text: &str) -> String {
             Some((_, insert)) if insert.starts_with(':') => {
                 format!("Ignore '{name}' with '{name}{insert}'")
             }
+            // `P { mut x }` becomes `P { x: mut _x }`.
+            Some((_, insert)) if insert.ends_with(": ") => {
+                format!("Ignore '{name}' with '{insert}mut _{name}'")
+            }
             _ => format!("Prefix '{name}' with _"),
         },
     }

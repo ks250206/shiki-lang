@@ -331,3 +331,61 @@ fn main() effects {{ Console }} {{
          Err(\"fit did not converge within 200 iterations\")\n"
     );
 }
+
+/// One tightly weighted observation must not hide what the others say about
+/// a parameter that it does not depend on.
+#[test]
+fn a_dominant_weight_does_not_hide_other_parameters() {
+    let out = output(
+        r#"
+import std.numeric
+
+fn mixed(t: F64, p: Array[F64]) -> F64 { (1.0 - t) * p[0] + t * p[1] * p[1] }
+
+fn fit(sigma: F64, start: F64) -> Result[numeric.CurveFit, String] {
+  let options = numeric.FitOptions { sigma: [sigma, 1.0, 1.0], ..numeric.fit_options(2) }
+  numeric.curve_fit_with(mixed, [0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, start], options)
+}
+
+fn main() effects { Console } {
+  for sigma in [1.0e-16, 1.0e-12, 1.0e-6, 1.0] {
+    for start in [0.1, 1.0e-3, 0.9999] {
+      let p = fit(sigma, start).unwrap().params
+      assert (p[0] - 1.0).abs() < 1.0e-12 && (p[1] - 1.0).abs() < 1.0e-12
+    }
+  }
+  println(fit(1.0e-12, 1.0e-18).map(fn(f: numeric.CurveFit) { f.params }))
+  // Conflicting tight observations leave a large residual.
+  let heavy = numeric.FitOptions { sigma: [1.0e-12, 1.0e-12, 1.0, 1.0], ..numeric.fit_options(2) }
+  println(numeric.curve_fit_with(mixed, [0.0, 0.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.1], [1.0, 0.1], heavy).is_err())
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "Err(\"fit did not converge: no step reduces the residuals after 19 iterations\")\ntrue\n"
+    );
+}
+
+/// A settled parameter must not hide one that still moves.
+#[test]
+fn every_parameter_must_settle() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  let mixed = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] - 1.0, (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !mixed.converged && mixed.values[0] == 1.0
+  // The first two residuals stay at a rounding error, or stay large.
+  let rounded = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([3.0 * p[0] - 1.0, 7.0 * p[0] - 7.0 / 3.0, (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !rounded.converged
+  let noisy = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] - 1.0, p[0] - 1.1, (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !noisy.converged
+  let scaled = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0e9 * p[0] - 1.0e9, 1.0e-6 * (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !scaled.converged
+  // Parameters without influence do not prevent convergence.
+  let unused = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] - 3.1, 0.7 * p[0] - 0.7 * 3.1]) }}, [2.0, 0.9])
+  assert unused.converged && close(unused.values, [3.1, 0.9], 1.0e-14)
+}}
+"#
+    ));
+}

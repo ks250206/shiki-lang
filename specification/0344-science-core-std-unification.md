@@ -66,21 +66,36 @@ cases from Science Core PR #2.
 In a near-exact fit the residuals are rounding errors, so neither the
 relative gradient nor the relative gain falls below the tolerance (#694).
 Their size follows from the values they are differences of, not from the
-starting residual. Once a step fails to lower the cost, the solver projects
-the residual on the columns of `J`. It has converged if that projection is at
-most `8 * F64.EPSILON * (|y| + |D x| + |r|)`. `|y|` is the norm of the weighted
-data for curve fitting and zero for arbitrary residuals. If no damping lowers
-the cost, an undamped step with `|D dx| <= tolerance * |D x|` also counts, for
-residuals that hide a larger cancelled value. Damped steps are always short
-and prove nothing. At a degenerate root such as `x² = 0`, a residual below
-`sqrt(m) * F64.EPSILON` times its initial value suffices if the last step is
-at most `sqrt(tolerance)` times the distance covered. This excludes
-`exp(-x)`, whose residual vanishes only at infinity. All limits are relative,
-so the units of the parameters do not matter.
+starting residual. Each residual `i` therefore has its own bound
+`N_i = 8 * F64.EPSILON * (|y_i| + sum_j |J_ij x_j| + |r_i|)`, where `y_i` is
+the weighted datum for curve fitting and zero for arbitrary residuals. Once a
+step fails to lower the cost, the fit has converged if rounding explains the
+gradient in every direction `v`: `|r . J v| <= |N J v|`. This holds when the
+projection of `N^-1 r` on the columns of `N J` has at most unit length, so a
+tightly weighted observation cannot hide what the others determine. If no
+damping lowers the cost, a step below `tolerance * |x_j|` in every parameter
+`j` also counts, for residuals that hide a larger cancelled value. Damped
+steps are always short and prove nothing, so this step and the projection
+use damping `1e-24`, the smallest the solver takes. Both tests fail if that
+damping still affects a direction (a diagonal of the scaled triangular factor
+below `1e-10`), unless the parameter has no influence at all.
+
+At a degenerate root such as `x² = 0` the gradient test never passes. There
+it suffices that every residual is below `sqrt(m) * F64.EPSILON` times its
+initial value and that the last step of every parameter is at most
+`sqrt(tolerance)` times the distance it has covered, or a rounding error.
+This excludes `exp(-x)`, whose residual vanishes only at infinity, even if
+other parameters have settled. For the same reason the gradient test compares
+each component with the norm of its own terms `J_ij r_i` in addition to `|r|`,
+and the test for a small gain accepts a steeper component only if its step
+is below `sqrt(tolerance) * |x_j|`. All limits are relative, so the units of
+the parameters do not matter. If observations that share parameters differ in
+weight by more than about `1e10`, the damping hides the lighter ones from
+every step, and only the relative gradient test remains.
 
 `curve_fit` errors distinguish the iteration limit (`fit did not converge
 within N iterations`) from a stall (`fit did not converge: no step reduces
-the residuals after N iterations`).
+the residuals after N iterations`), where no attempted step did.
 
 `curve_fit`, `curve_fit_bounded` and `curve_fit_with` share this solver.
 They retain reverse-mode derivatives, `sigma` weights, the `vary` mask,

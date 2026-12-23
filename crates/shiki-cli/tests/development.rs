@@ -853,3 +853,103 @@ fn lint_names_the_bindings_of_pattern_parameters() {
         "{fixed}"
     );
 }
+
+#[test]
+fn lint_fixes_keep_the_meaning_of_names() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let fix = |src: &str, status: i32| -> (String, String) {
+        fs::write(d.join("a.shiki"), src).unwrap();
+        cli(d, &["fmt", "a.shiki"], 0);
+        let before = cli(d, &["run", "a.shiki"], 0).stdout;
+        let out = cli(d, &["lint", "a.shiki", "--fix"], status);
+        assert_eq!(cli(d, &["run", "a.shiki"], 0).stdout, before, "{src}");
+        (
+            fs::read_to_string(d.join("a.shiki")).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    // `_a` is taken in each of these, so `a` is reported but not renamed.
+    for (function, call) in [
+        (
+            "fn f(_a: Int, (a, b): (Int, Int)) -> Int { _a + b }",
+            "f(10, (1, 2))",
+        ),
+        (
+            "fn f((a, b): (Int, Int), _a: Int) -> Int { b + _a }",
+            "f((1, 2), 10)",
+        ),
+        (
+            "fn _a() -> Int { 10 }\nfn f((a, b): (Int, Int)) -> Int { b + _a() }",
+            "f((1, 2))",
+        ),
+        (
+            "fn f(_a: Int, b: Int) -> Int { let a = 1; _a + b }",
+            "f(10, 2)",
+        ),
+        (
+            "fn f(_a: Int, b: Int) -> Int { match (1, b) { (a, c) => c + _a } }",
+            "f(10, 2)",
+        ),
+        (
+            "fn f(_a: Int, b: Int) -> Int { let g = fn((a, c): (Int, Int)) { c + _a }; g((1, b)) }",
+            "f(10, 2)",
+        ),
+        (
+            "fn f(_a: Int, b: Int, a: Int) -> Int { _a + b }",
+            "f(10, 2, 1)",
+        ),
+    ] {
+        let src = format!("{function}\nfn main() effects {{ Console }} {{ println({call}) }}\n");
+        let (fixed, warnings) = fix(&src, 1);
+        assert_eq!(cli(d, &["run", "a.shiki"], 0).stdout, b"12\n", "{function}");
+        assert!(warnings.contains(" a\n"), "{warnings}");
+        fs::write(d.join("a.shiki"), &src).unwrap();
+        cli(d, &["fmt", "a.shiki"], 0);
+        assert_eq!(fixed, fs::read_to_string(d.join("a.shiki")).unwrap());
+    }
+    // Another function's `_a`, or a longer name, takes nothing.
+    let (fixed, _) = fix(
+        "fn g(_a: Int) -> Int { _a }\nfn f((a, b): (Int, Int), _ab: Int) -> Int { b + _ab }\nfn main() effects { Console } { println(f((1, 2), g(10))) }\n",
+        0,
+    );
+    assert!(
+        fixed.contains("f((_a, b): (Int, Int), _ab: Int)"),
+        "{fixed}"
+    );
+
+    // `mut self` stays the receiver.
+    let methods = "struct P { x: Int, y: Int }\nimpl P {\n  fn answer(mut self: Self) -> Int { 42 }\n}\nfn main() effects { Console } { println(P { x: 1, y: 2 }.answer()) }\n";
+    let (fixed, warnings) = fix(methods, 0);
+    assert!(fixed.contains("answer(mut self: Self)"), "{fixed}");
+    assert_eq!(warnings, "");
+
+    // A shorthand field keeps its name, mutable or not, in parameters,
+    // `let`, `match` and every alternative of an or-pattern.
+    let (fixed, _) = fix(
+        "struct P { x: Int, y: Int }
+enum E { A { x: Int, y: Int }, B { x: Int, y: Int } }
+fn f(P { mut x, y }: P) -> Int { y }
+fn g(P { mut x, .. }: P, P { y, .. }: P) -> Int { 5 }
+fn h(e: E) -> Int {
+  match e {
+    E.A { mut x, y } | E.B { mut x, y } => y,
+  }
+}
+fn main() effects { Console } {
+  let p = P { x: 1, y: 2 }
+  let P { mut x, y } = p
+  println(f(p) + g(p, p) + y + h(E.A { x: 3, y: 4 }) + h(E.B { x: 3, y: 4 }))
+}
+",
+        0,
+    );
+    for expected in [
+        "f(P { x: mut _x, y }: P)",
+        "g(P { x: mut _x, .. }: P, P { y: _y, .. }: P)",
+        "E.A { x: mut _x, y } | E.B { x: mut _x, y } => y",
+        "let P { x: mut _x, y } = p",
+    ] {
+        assert!(fixed.contains(expected), "{expected}\n{fixed}");
+    }
+}
