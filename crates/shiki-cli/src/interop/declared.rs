@@ -223,6 +223,9 @@ impl Comparison<'_> {
             (Ty::Named(name, _), Kind::Record(_) | Kind::Variant { .. }) if name != TUPLE => {
                 self.named(at, ty, name, id);
             }
+            (Ty::EnumSet(key), Kind::Flags(_)) if let Ty::Named(name, _) = &**key => {
+                self.named(at, ty, name, id);
+            }
             _ => self.mismatch(at, ty, Some(wit)),
         }
     }
@@ -247,7 +250,14 @@ impl Comparison<'_> {
             return;
         }
         self.types.insert(id, ty.clone());
-        match (self.checked.boundary(ty), &row.kind) {
+        let owner = if let Ty::EnumSet(key) = ty { key } else { ty };
+        match (self.checked.boundary(owner), &row.kind) {
+            (Some(Boundary::Enum(cases)), Kind::Flags(labels)) => {
+                let tags = cases.iter().map(|(tag, _)| variant_name(tag).to_owned());
+                let tags = tags.collect::<Vec<_>>();
+                let found = labels.iter().map(|l| shiki_case(l)).collect::<Vec<_>>();
+                self.names(at, &local, "cases", tags.iter(), &found);
+            }
             (Some(Boundary::Record(fields)), Kind::Record(items)) => {
                 let fields = fields
                     .into_iter()

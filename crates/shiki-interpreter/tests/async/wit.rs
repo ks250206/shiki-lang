@@ -319,7 +319,7 @@ fn wit_lifted_variants_preserve_qualified_and_disambiguated_tags() {
 fn wit_rejects_unavailable_profiles() {
     for wit in [
         "package x:y; world w { import anything: func(); export ok: func(); }",
-        "package x:y; world w { export big: func() -> u64; }",
+        "package x:y; world w { resource r; export big: func() -> r; }",
     ] {
         assert!(wit_bindings(wit).is_err());
     }
@@ -450,16 +450,12 @@ fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
     let error = |body: &str| wit_bindings(&format!("package a:b;\n{body}")).unwrap_err();
     for (body, parts) in [
         (
-            "world w { export f: func(x: list<u8>); }",
-            ["library.wit:2:", "unsupported WIT type U8"],
+            "world w { resource r; export f: func(x: list<borrow<r>>); }",
+            ["library.wit:2:", "unsupported WIT resource"],
         ),
         (
             "world w { import g: func(); export f: func(); }",
             ["library.wit:2:", "WIT imports are not supported"],
-        ),
-        (
-            "world w { flags p { a } export f: func(x: p); }",
-            ["library.wit:2:17", "#672"],
         ),
         (
             "world w { export i: interface { resource r; } export f: func(); export j: interface { resource s; f: func(x: s); } }",

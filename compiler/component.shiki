@@ -81,6 +81,53 @@ fn labels(ps: Array[ast.Param]) -> Array[String] {
   out
 }
 
+// ADR 0364. A set of a unit enum is `flags`, which takes the enum's name.
+// The errors point to the declaration of the enum.
+fn flags(g: resolve.Globals, world: World, ty: Ty, key: Ty) -> Result[(World, String), resolve.Problem] {
+  let (n, e) = match key {
+    Ty.TyNamed(n, _) if g.enums.contains_key(n) => (n, g.enums.get(n).unwrap()),
+    _ => return Err(reject("unsupported WIT boundary type " + types.show(ty))),
+  }
+  let span = e.source.name.span
+  let at = resolve.Loc { file: g.modules[e.home].file, start: span.start, end: span.end }
+  let local = n.split(".").last().unwrap()
+  for tag in e.tags {
+    if !g.variants.get(n + "." + tag).unwrap().fields.is_empty() {
+      return Err(resolve.problem("SHK-T002", at, "EnumSet requires a unit-only enum; '" + local + "' has payload variant '" + tag.split("@").last().unwrap() + "'"))
+    }
+  }
+  if e.source.visibility != ast.Visibility.Public {
+    return Err(resolve.problem("SHK-B001", at, "private boundary enum " + local))
+  }
+  if e.tags.is_empty() || e.tags.len() > 32 {
+    return Err(resolve.problem("SHK-B001", at, "WIT flags " + local + " has " + e.tags.len().to_string() + " labels, expected 1 to 32"))
+  }
+  let name = "%" + match type_name(local) { Ok(text) => text, Err(d) => return Err(resolve.Problem { at, ..d }) }
+  if let Some(previous) = world.named.get(name) {
+    if previous == ty {
+      return Ok((world, name))
+    }
+    return Err(if previous == key { clash(g, key, local) } else { resolve.problem("SHK-B001", at, "ambiguous boundary type " + local) })
+  }
+  let mut body = "flags " + name + " {\n"
+  for tag in e.tags {
+    body += "%" + match type_name(tag.split("@").last().unwrap()) { Ok(text) => text, Err(d) => return Err(resolve.Problem { at, ..d }) } + ",\n"
+  }
+  Ok((World { named: world.named.insert(name, ty), definitions: world.definitions + body + "}\n" }, name))
+}
+
+// One WIT name cannot stand for both an enum and the flags made of it.
+fn clash(g: resolve.Globals, key: Ty, local: String) -> resolve.Problem {
+  if let Ty.TyNamed(n, _) = key {
+    if let Some(e) = g.enums.get(n) {
+      let span = e.source.name.span
+      let at = resolve.Loc { file: g.modules[e.home].file, start: span.start, end: span.end }
+      return resolve.problem("SHK-B001", at, "ambiguous boundary type " + local + ", which crosses both as an enum and as the flags of EnumSet[" + local + "]")
+    }
+  }
+  reject("ambiguous boundary type " + local)
+}
+
 struct World {
   definitions: String,
   named: Map[String, Ty],
@@ -101,6 +148,9 @@ fn wit(g: resolve.Globals, initial: World, ty: Ty, depth: Int) -> Result[(World,
       let name = "%" + type_name(local)?
       if let Some(previous) = world.named.get(name) {
         if previous != ty {
+          if previous == Ty.TyEnumSet(ty) {
+            return Err(clash(g, ty, local))
+          }
           return Err(reject("ambiguous boundary type " + local))
         }
         return Ok((world, name))
@@ -150,6 +200,7 @@ fn wit(g: resolve.Globals, initial: World, ty: Ty, depth: Int) -> Result[(World,
       world = World { named: world.named.insert(name, ty), definitions: world.definitions + body + "}\n" }
       return Ok((world, name))
     },
+    Ty.TyEnumSet(key) => return flags(g, world, ty, key),
     _ => {},
   }
   for t in types.parts(ty) {
@@ -200,6 +251,10 @@ pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program
 
 // First line preserves the exact Shiki spellings for the browser loader.
 pub fn describe(c: infer.Checked) -> Result[String, resolve.Problem] {
+  world(c).map_err(fn(d: resolve.Problem) { check.written(c, d) })
+}
+
+fn world(c: infer.Checked) -> Result[String, resolve.Problem] {
   let m = c.g.modules[0]
   let mut world = World { definitions: "", named: Map.new() }
   let mut names: Array[String] = []
@@ -249,6 +304,7 @@ fn sketch(g: resolve.Globals, initial: Outline, ty: Ty, depth: Int) -> (Outline,
     Ty.TyUnit | Ty.TyInt | Ty.TyBool | Ty.TyF64 | Ty.TyChar | Ty.TyString | Ty.TyFixed(_) | Ty.TyNarrow(_) => return (initial, text),
     Ty.TyArray(_) => "list",
     Ty.TySet(_) => "set",
+    Ty.TyEnumSet(_) => "enumset",
     Ty.TyMap(_, _) => "map",
     Ty.TyOption(_) => "option",
     Ty.TyResult(_, _) => "result",
@@ -336,7 +392,8 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
       let labels = if sig.row.labels.is_empty() { "-" } else { sig.row.labels.join(",") }
       let (next, result) = sketch(c.g, out, sig.result, 0)
       out = next
-      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + name.span.start.to_string() + " " + name.span.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
+      let at = check.written_at(c, resolve.Loc { file: m.file, start: name.span.start, end: name.span.end })
+      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + at.start.to_string() + " " + at.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
       for (i, p) in f.signature.params.iter().enumerate() {
         let (next, item) = sketch(c.g, out, sig.params[i], 0)
         out = next
@@ -429,6 +486,14 @@ fn register(p: hir.Package, rows: Array[Layout], initial: Plan, ty: Ty, key: Str
       members = [if map { types.tuple(args) } else { args[0] }]
       for op in ["new", if map { "put" } else { "insert" }, "items"] {
         let (next, method) = request(p, plan, "<prelude>." + kind + "_" + op, args)?
+        plan = next
+        methods = methods.push(method)
+      }
+    },
+    Ty.TyEnumSet(key) => {
+      kind = "flags"
+      for op in ["empty", "insert", "items"] {
+        let (next, method) = request(p, plan, "<prelude>.enumset_" + op, [key])?
         plan = next
         methods = methods.push(method)
       }
@@ -913,9 +978,38 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
   (locals, code.concat(END))
 }
 
+// Bit i is case i of the enum. Lifting reads the known bits only, so it
+// ignores the unused ones, and lowering leaves them at 0.
+fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
+  let key = match n.ty { ir.Ty.Adt(_, args) => args[0], _ => n.ty }
+  if lift {
+    let set = wasmgc.nullable(wasmgc.value_of(c.table, n.ty))
+    let count = match key {
+      ir.Ty.Adt(id, _) => match c.program.adts[id].shape { ir.Shape.Enum(vs) => vs.len(), _ => 0 },
+      _ => 0,
+    }
+    let mut code = flat([raw_get(0), scalar_load(n), lset(1), call(c.base + n.methods[0]), lset(2)])
+    for k in 0..<count {
+      code = code.concat(flat([raw_get(1), i32c(k), [0x76], i32c(1), [0x71], IF, raw_get(2), NON_NULL,
+        i32c(k), i32c(1), struct_new(wasmgc.variant_index(c.table, key, k)), call(c.base + n.methods[1]), lset(2), END]))
+    }
+    return ([(1, Val.I32), (1, set)], flat([code, raw_get(2), NON_NULL, END]))
+  }
+  let items = c.program.functions[n.methods[2]].signature.result
+  let index = wasmgc.index_of(c.table, items)
+  let code = flat([raw_get(1), call(c.base + n.methods[2]), lset(4), [2, 0x40, 3, 0x40],
+    raw_get(3), raw_get(4), LENGTH, [0x4f, 0x0d, 1],
+    raw_get(2), i32c(1), raw_get(4), raw_get(3), array_get(index), read(wasmgc.index_of(c.table, key), 0), [0x74, 0x72], lset(2),
+    address(raw_get(3), 1), lset(3), [0x0c, 0, 11, 11], raw_get(0), raw_get(2), scalar_store(n), END])
+  ([(2, Val.I32), (1, wasmgc.nullable(wasmgc.value_of(c.table, items)))], code)
+}
+
 fn conversion(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
   if ["list", "string", "set", "map"].contains(n.kind) {
     return sequence(c, n, lift)
+  }
+  if n.kind == "flags" {
+    return bits(c, n, lift)
   }
   if n.kind == "variant" || n.kind == "record" || n.kind.ends_with("128") {
     let mut locals: Array[(Int, Val)] = []
@@ -1206,6 +1300,10 @@ fn text_library(program: ir.Program, exports: Array[Crossing]) -> Option[Array[I
 }
 
 pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
+  library(checked, text).map_err(fn(d: resolve.Problem) { check.written(checked, d) })
+}
+
+fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
   let p = hir.Package { stubs: stubs(text), ..hir.configured(checked, false, true)? }
   let (start, outward, _) = bind(p, text, [])?
   let mut plan = start

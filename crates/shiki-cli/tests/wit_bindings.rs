@@ -283,3 +283,341 @@ async fn main() effects { Async, Unsafe, Console } {
         "{out}"
     );
 }
+
+/// All fixed-width integers through the command line: generated bindings,
+/// `shiki check`, and calls into a core module and a component (#671).
+#[test]
+fn wit_bindings_call_fixed_width_integers_in_a_module_and_a_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let wit = "package acme:fixed;
+world w {
+  record all { a: u8, b: u16, c: u32, d: u64, e: s8, f: s16, g: s32 }
+  export echo: func(x: all) -> all;
+  export low: func(x: u32) -> u8;
+  export words: func(x: list<u16>) -> list<u16>;
+}";
+    fs::write(dir.join("fixed.wit"), wit).unwrap();
+    let mut core = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (global $p (mut i32) (i32.const 1024))
+            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+                global.get $p global.get $p i32.const 256 i32.add global.set $p)
+            (func (export "echo") (param i32 i32 i32 i64 i32 i32 i32) (result i32)
+                i32.const 0 local.get 0 i32.store8
+                i32.const 2 local.get 1 i32.store16
+                i32.const 4 local.get 2 i32.store
+                i32.const 8 local.get 3 i64.store
+                i32.const 16 local.get 4 i32.store8
+                i32.const 18 local.get 5 i32.store16
+                i32.const 20 local.get 6 i32.store
+                i32.const 0)
+            (func (export "low") (param i32) (result i32) local.get 0)
+            (func (export "words") (param i32 i32) (result i32)
+                i32.const 0 local.get 0 i32.store
+                i32.const 4 local.get 1 i32.store
+                i32.const 0))"#,
+    )
+    .unwrap();
+    fs::write(dir.join("core.wasm"), &core).unwrap();
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_str("fixed.wit", wit).unwrap();
+    let world = resolve.select_world(&[package], None).unwrap();
+    wit_component::embed_component_metadata(
+        &mut core,
+        &resolve,
+        world,
+        wit_component::StringEncoding::UTF8,
+    )
+    .unwrap();
+    let component = wit_component::ComponentEncoder::default()
+        .module(&core)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+    fs::write(dir.join("component.wasm"), component).unwrap();
+
+    success(dir, &["wit-bindings", "fixed.wit", "-o", "api.shiki"]);
+    let api = fs::read_to_string(dir.join("api.shiki")).unwrap();
+    assert!(
+        api.contains(
+            "pub struct All {
+  pub a: U8,
+  pub b: U16,
+  pub c: U32,
+  pub d: U64,
+  pub e: I8,
+  pub f: I16,
+  pub g: I32,
+}"
+        ),
+        "{api}"
+    );
+    success(dir, &["check", "api.shiki"]);
+    fs::write(
+        dir.join("main.shiki"),
+        "import api
+async fn main() effects { Async, Unsafe, Console } {
+  let x = api.All { a: U8.MAX, b: U16.MAX, c: U32.MAX, d: U64.MAX, e: I8.MIN, f: I16.MIN, g: I32.MIN }
+  println(await api.echo(x) == Ok(x))
+  println(await api.low(0x1FFu32))
+  println(await api.words([0u16, 32768u16, 65535u16]))
+}",
+    )
+    .unwrap();
+    success(dir, &["check", "main.shiki"]);
+    for module in ["core.wasm", "component.wasm"] {
+        let policy = serde_json::json!({"wit_modules":{"acme:fixed/w":{
+            "module":module, "interface":"fixed.wit", "exports":["echo", "low", "words"]
+        }}});
+        fs::write(dir.join("policy.json"), policy.to_string()).unwrap();
+        assert_eq!(
+            success(dir, &["run", "main.shiki", "--policy", "policy.json"]),
+            "true\nOk(255)\nOk([0, 32768, 65535])\n",
+            "{module}"
+        );
+    }
+}
+
+/// WIT that Shiki generates from every fixed-width type can be imported.
+#[test]
+fn wit_bindings_accept_generated_fixed_width_integers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("lib.shiki"),
+        "pub fn f(a: U8, b: U16, c: U32, d: U64) -> (I8, I16, I32) { (1i8, 2i16, 3i32) }
+pub fn g(a: I128) -> Array[U8] { [1u8] }",
+    )
+    .unwrap();
+    success(
+        dir,
+        &["build", "lib.shiki", "--target", "wit", "-o", "lib.wit"],
+    );
+    success(dir, &["wit-bindings", "lib.wit", "-o", "api.shiki"]);
+    let api = fs::read_to_string(dir.join("api.shiki")).unwrap();
+    for part in [
+        "(a: U8, b: U16, c: U32, d: U64) -> Result[(I8, I16, I32), String]",
+        "(a: (U64, U64)) -> Result[Array[U8], String]",
+    ] {
+        assert!(api.contains(part), "{api}");
+    }
+    success(dir, &["check", "api.shiki"]);
+}
+
+/// Call `echo` with a policy that gives `wit` for a component with the types
+/// and functions of `actual`.
+fn echo_component(wit: &str, actual: &str, record: &str) -> String {
+    let core = r#"(module
+            (func (export "echo") (param i64) (result i64) local.get 0)
+            (func (export "extra") (param i32) (result i32) local.get 0))"#;
+    let call = format!("(await api.echo(api.{record} {{ n: 4 }})).map(fn(x) {{ x.n }})");
+    call_component(wit, actual, core, &call)
+}
+
+/// Print `call` with a component made of the core module `core`.
+fn call_component(wit: &str, actual: &str, core: &str, call: &str) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let world = |body: &str| format!("package acme:names;\nworld w {{ {body} }}");
+    fs::write(dir.join("w.wit"), world(wit)).unwrap();
+    let mut core = wat::parse_str(core).unwrap();
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_str("w.wit", &world(actual)).unwrap();
+    let id = resolve.select_world(&[package], None).unwrap();
+    wit_component::embed_component_metadata(
+        &mut core,
+        &resolve,
+        id,
+        wit_component::StringEncoding::UTF8,
+    )
+    .unwrap();
+    let component = wit_component::ComponentEncoder::default()
+        .module(&core)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+    fs::write(dir.join("w.wasm"), component).unwrap();
+    success(dir, &["wit-bindings", "w.wit", "-o", "api.shiki"]);
+    success(dir, &["check", "api.shiki"]);
+    fs::write(
+        dir.join("main.shiki"),
+        format!(
+            "import api
+async fn main() effects {{ Async, Unsafe, Console }} {{
+  println({call})
+}}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("policy.json"),
+        r#"{"wit_modules":{"acme:names/w":{"module":"w.wasm","interface":"w.wit","exports":["echo"]}}}"#,
+    )
+    .unwrap();
+    success(dir, &["run", "main.shiki", "--policy", "policy.json"])
+}
+
+/// The names of the policy's definition apply to a component, even if the
+/// component also exports a function that uses `s32`. Types of the component
+/// match by their WIT names, not by the Shiki names they would get.
+#[test]
+fn a_component_matches_types_by_their_wit_names() {
+    let echo =
+        |name: &str| format!("record {name} {{ n: s64 }} export echo: func(x: {name}) -> {name};");
+    let extra = "export extra: func(x: s32) -> s32;";
+    let both = "record int { n: s64 } record wit-int { n: s64 }";
+    let mismatch = "Err(\"WIT component signature mismatch\")\n";
+    for (wit, actual, record, want) in [
+        (echo("i32"), echo("i32") + extra, "I32", "Ok(4)\n"),
+        (
+            echo("wit-i32"),
+            echo("wit-i32") + extra,
+            "WitI32",
+            "Ok(4)\n",
+        ),
+        // Alone, each of these pairs would get one Shiki name.
+        (echo("wit-i32"), echo("i32") + extra, "WitI32", mismatch),
+        (
+            echo("i32") + extra,
+            echo("wit-i32") + extra,
+            "WitI32",
+            mismatch,
+        ),
+        (echo("wit-int"), echo("int") + extra, "WitInt", mismatch),
+        // The definition has both types, and they share the name `WitInt`.
+        (
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            echo("wit-int"),
+            "WitInt",
+            mismatch,
+        ),
+        (
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            format!("{both} export echo: func(x: wit-int) -> int;"),
+            "WitInt",
+            mismatch,
+        ),
+        (
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            "WitInt",
+            "Ok(4)\n",
+        ),
+        // The same holds for a type inside another one, and for its labels.
+        (
+            format!("{both} record o {{ n: int }} export echo: func(x: wit-int) -> o;"),
+            format!("{both} record o {{ n: wit-int }} export echo: func(x: wit-int) -> o;"),
+            "WitInt",
+            mismatch,
+        ),
+        (echo("r"), echo("r").replace("n:", "N:"), "R", mismatch),
+    ] {
+        assert_eq!(
+            echo_component(&wit, &actual, record),
+            want,
+            "{wit}\n{actual}"
+        );
+    }
+}
+
+/// A component stores its WIT types, so the labels of `flags` and `enum` must
+/// agree as written and in order. A core module has no such information.
+#[test]
+fn a_component_matches_the_labels_of_flags_and_enums() {
+    let core = r#"(module (func (export "echo") (param i32) (result i32)
+        local.get 0 i32.const 0xfffffff8 i32.or))"#;
+    let plain = r#"(module (func (export "echo") (param i32) (result i32) local.get 0))"#;
+    let mismatch = "Err(\"WIT component signature mismatch\")\n";
+    let world = |kind: &str, labels: &str| {
+        format!("{kind} mode {{ {labels} }} export echo: func(x: mode) -> mode;")
+    };
+    let flags = world("flags", "read, write-all, exec");
+    let call = "await api.echo(EnumSet.from_array([api.Mode.Exec, api.Mode.Read]))";
+    for (actual, want) in [
+        // The guest sets every bit without a label.
+        (flags.clone(), "Ok(EnumSet{Read, Exec})\n"),
+        (world("flags", "write-all, read, exec"), mismatch),
+        (world("flags", "read, write-all"), mismatch),
+        (world("flags", "read, write-all, exec, more"), mismatch),
+        (world("flags", "read, write-some, exec"), mismatch),
+        (world("flags", "READ, write-all, exec"), mismatch),
+        (world("enum", "read, write-all, exec"), mismatch),
+    ] {
+        assert_eq!(
+            call_component(&flags, &actual, core, call),
+            want,
+            "{actual}"
+        );
+    }
+    let cases = world("enum", "read, write-all, exec");
+    let call = "await api.echo(api.Mode.Exec)";
+    for (actual, core, want) in [
+        (cases.clone(), plain, "Ok(Exec)\n"),
+        (cases.clone(), core, "Err(\"invalid WIT variant\")\n"),
+        (world("enum", "write-all, read, exec"), plain, mismatch),
+        // The same layout, but another WIT type.
+        (world("variant", "read, write-all, exec"), plain, mismatch),
+        (flags, plain, mismatch),
+    ] {
+        assert_eq!(
+            call_component(&cases, &actual, core, call),
+            want,
+            "{actual}"
+        );
+    }
+    let variant = world("variant", "read, write-all, exec");
+    assert_eq!(
+        call_component(&variant, &variant, plain, call),
+        "Ok(Exec)\n"
+    );
+    assert_eq!(call_component(&variant, &cases, plain, call), mismatch);
+    // Also inside another type.
+    let nested = |kind: &str| {
+        format!("{kind} mode {{ read, write }} export echo: func(x: option<mode>) -> s32;")
+    };
+    let core = r#"(module (func (export "echo") (param i32 i32) (result i32) local.get 1))"#;
+    let call = "await api.echo(Some(api.Mode.Write))";
+    for (wit, actual, want) in [
+        ("enum", "enum", "Ok(1)\n"),
+        ("enum", "variant", mismatch),
+        ("variant", "enum", mismatch),
+    ] {
+        assert_eq!(
+            call_component(&nested(wit), &nested(actual), core, call),
+            want,
+            "{wit} {actual}"
+        );
+    }
+}
+
+/// The WIT of a generated library gives bindings with the same names.
+#[test]
+fn wit_bindings_accept_generated_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("lib.shiki"),
+        "pub enum OpenMode { Read, WriteAll }
+pub struct Entry { pub modes: Array[EnumSet[OpenMode]] }
+pub fn f(a: EnumSet[OpenMode], b: Entry) -> Option[EnumSet[OpenMode]] { b.modes.get(0) }",
+    )
+    .unwrap();
+    success(
+        dir,
+        &["build", "lib.shiki", "--target", "wit", "-o", "lib.wit"],
+    );
+    success(dir, &["wit-bindings", "lib.wit", "-o", "api.shiki"]);
+    let api = fs::read_to_string(dir.join("api.shiki")).unwrap();
+    for part in [
+        "pub enum OpenMode {\n  Read,\n  WriteAll,\n}\n",
+        "  pub modes: Array[EnumSet[OpenMode]],\n",
+        "(a: EnumSet[OpenMode], b: Entry) -> Result[Option[EnumSet[OpenMode]], String]",
+    ] {
+        assert!(api.contains(part), "{api}");
+    }
+    success(dir, &["check", "api.shiki"]);
+}

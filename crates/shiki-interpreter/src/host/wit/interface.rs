@@ -3,8 +3,9 @@
 use super::{Result, Shape};
 use crate::wit_schema::{
     self, Direction, FunctionRow, Item, Kind as WitKind, Limits, Schema, TypeName, TypeRef,
-    case_name, ident, type_name,
+    TypeRow, case_name, ident, type_name,
 };
+use shiki_syntax::Width;
 use std::collections::{BTreeMap, BTreeSet};
 use wit_parser::Type;
 
@@ -14,7 +15,11 @@ pub(super) struct Interface {
     /// The identity and position of each function, for messages.
     origins: Vec<(String, Option<String>)>,
     records: BTreeMap<String, Declaration>,
+    names: Names,
 }
+
+/// The Shiki name of each type that exported functions use.
+type Names = BTreeMap<TypeName, String>;
 
 /// Generated source of a named type, with the type that it belongs to.
 struct Declaration {
@@ -46,6 +51,41 @@ pub(super) struct Layout {
     pub size: usize,
     pub align: usize,
     pub kind: Kind,
+    /// Set for a record, variant, enum or flags. Several WIT types can share a
+    /// Shiki name, so a component is compared by this identity.
+    identity: Option<Identity>,
+}
+
+#[derive(PartialEq)]
+struct Identity {
+    direction: Direction,
+    owner: Item,
+    name: String,
+    /// An `enum` and a `variant` without data have the same layout, but they
+    /// are different types.
+    form: std::mem::Discriminant<WitKind>,
+    /// Fields, cases or flags as written in WIT.
+    labels: Vec<String>,
+}
+
+impl Identity {
+    /// Without the name of the world, which decoding a component loses.
+    fn new(row: &TypeRow) -> Option<Self> {
+        let labels = match &row.kind {
+            WitKind::Record(fields) => fields.iter().map(|f| f.name.clone()).collect(),
+            WitKind::Variant { cases, .. } => cases.iter().map(|c| c.name.clone()).collect(),
+            WitKind::Enum { cases, .. } | WitKind::Flags(cases) => cases.clone(),
+            _ => return None,
+        };
+        let name = row.name.as_ref()?;
+        Some(Self {
+            direction: name.direction,
+            owner: name.owner.clone(),
+            name: name.name.clone(),
+            form: std::mem::discriminant(&row.kind),
+            labels,
+        })
+    }
 }
 
 #[derive(PartialEq)]
@@ -61,6 +101,8 @@ pub(super) enum Kind {
     Int,
     Float,
     F32,
+    /// Every width except the 128-bit ones, which WIT does not have.
+    Fixed(Width),
     Text,
     List(Box<Layout>),
     Maybe(Box<Layout>),
@@ -77,6 +119,8 @@ pub(super) enum Kind {
         payload_offset: usize,
         cases: Vec<Case>,
     },
+    /// `EnumSet` of a generated enum. Bit `i` is case `i`.
+    Flags(String, Vec<Case>),
 }
 
 fn unique_case(base: String, used: &mut std::collections::HashSet<String>) -> String {
@@ -141,28 +185,22 @@ struct Modules {
 struct Builder<'a> {
     schema: &'a Schema,
     records: BTreeMap<String, Declaration>,
-    /// Shiki type names that several types of this world share.
-    shared: BTreeSet<String>,
+    names: Names,
     modules: Modules,
     budget: usize,
 }
 
 impl<'a> Builder<'a> {
     fn new(schema: &'a Schema) -> Result<Self> {
-        let mut seen = BTreeSet::new();
-        let shared = used_types(schema)
-            .into_iter()
-            .map(|n| type_name(&n.name))
-            .filter(|n| !seen.insert(n.clone()))
-            .collect();
+        let modules = Modules {
+            import: schema.modules(Direction::Import)?,
+            export: schema.modules(Direction::Export)?,
+        };
         Ok(Self {
             schema,
             records: BTreeMap::new(),
-            shared,
-            modules: Modules {
-                import: schema.modules(Direction::Import)?,
-                export: schema.modules(Direction::Export)?,
-            },
+            names: names(schema, &modules),
+            modules,
             budget: 2048,
         })
     }
@@ -216,24 +254,6 @@ impl<'a> Builder<'a> {
         Ok(fields)
     }
 
-    /// The Shiki name of a type. If several types of the world share it, the
-    /// types of interfaces add the name of their module. Two versions of an
-    /// interface therefore keep distinct types.
-    fn name(&self, name: &TypeName) -> String {
-        let short = type_name(&name.name);
-        if !self.shared.contains(&short) {
-            return short;
-        }
-        let modules = match name.direction {
-            Direction::Import => &self.modules.import,
-            Direction::Export => &self.modules.export,
-        };
-        match modules.get(&name.owner) {
-            Some(module) => qualified(module, &name.name),
-            None => short,
-        }
-    }
-
     fn declare(&mut self, name: &str, row: usize, source: String) -> Result<()> {
         let Some(old) = self.records.get(name) else {
             self.records
@@ -274,24 +294,14 @@ impl<'a> Builder<'a> {
         let id = match ty {
             TypeRef::Id(id) => id,
             TypeRef::Primitive(ty) => {
-                let (kind, size) = match ty {
-                    Type::S64 => (Kind::Int, 8),
-                    Type::F64 => (Kind::Float, 8),
-                    Type::F32 => (Kind::F32, 4),
-                    Type::Bool => (Kind::Bool, 1),
-                    Type::Char => (Kind::Char, 4),
-                    Type::String => (Kind::Text, 8),
-                    _ => {
-                        return Err(at(
-                            used,
-                            format!("unsupported WIT type {ty:?} in Wit.call (#671)"),
-                        ));
-                    }
+                let Some((kind, size)) = primitive(ty) else {
+                    return Err(at(used, format!("unsupported WIT type {ty:?} in Wit.call")));
                 };
                 return Ok(Layout {
                     kind,
                     size,
                     align: if ty == Type::String { 4 } else { size },
+                    identity: None,
                 });
             }
         };
@@ -305,7 +315,7 @@ impl<'a> Builder<'a> {
         let named = |this: &Self| {
             row.name
                 .as_ref()
-                .map(|n| this.name(n))
+                .and_then(|n| this.names.get(n).cloned())
                 .ok_or_else(|| at(used, "expected a named WIT type"))
         };
         let arm = |this: &mut Self, ty: &Option<TypeRef>| {
@@ -382,8 +392,11 @@ impl<'a> Builder<'a> {
                     cases,
                 }
             }
-            WitKind::Flags(_) => {
-                return Err(at(used, "unsupported WIT flags in Wit.call (#672)"));
+            WitKind::Flags(labels) => {
+                let name = named(self)?;
+                let items = labels.iter().map(|l| (l.as_str(), None)).collect();
+                let cases = self.cases(&name, id, items, depth, used)?;
+                Kind::Flags(name, cases)
             }
             WitKind::Resource | WitKind::Own(_) | WitKind::Borrow(_) => {
                 return Err(at(used, "unsupported WIT resource in Wit.call (#679)"));
@@ -392,7 +405,7 @@ impl<'a> Builder<'a> {
             _ => {
                 return Err(at(
                     used,
-                    "expected a WIT record, variant, enum, list, option, result, tuple or scalar",
+                    "expected a WIT record, variant, enum, flags, list, option, result, tuple or scalar",
                 ));
             }
         };
@@ -400,6 +413,7 @@ impl<'a> Builder<'a> {
             kind,
             size: row.size,
             align: row.align,
+            identity: Identity::new(row),
         })
     }
 
@@ -439,8 +453,69 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// The named types that exported functions use. The others need no name.
-fn used_types(schema: &Schema) -> Vec<&TypeName> {
+fn primitive(ty: Type) -> Option<(Kind, usize)> {
+    Some(match ty {
+        Type::S64 => (Kind::Int, 8),
+        Type::U8 => (Kind::Fixed(Width::U8), 1),
+        Type::U16 => (Kind::Fixed(Width::U16), 2),
+        Type::U32 => (Kind::Fixed(Width::U32), 4),
+        Type::U64 => (Kind::Fixed(Width::U64), 8),
+        Type::S8 => (Kind::Fixed(Width::I8), 1),
+        Type::S16 => (Kind::Fixed(Width::I16), 2),
+        Type::S32 => (Kind::Fixed(Width::I32), 4),
+        Type::F64 => (Kind::Float, 8),
+        Type::F32 => (Kind::F32, 4),
+        Type::Bool => (Kind::Bool, 1),
+        Type::Char => (Kind::Char, 4),
+        Type::String => (Kind::Text, 8),
+        Type::ErrorContext | Type::Id(_) => return None,
+    })
+}
+
+/// If several types share a Shiki name, the types of interfaces add the name
+/// of their module. Two versions of an interface therefore keep distinct
+/// types.
+///
+/// Shiki lets a declaration hide a numeric type, so `record i32` is `I32`.
+/// Only if the functions use `s32` does it give way and become `WitI32`, and
+/// `EnumSet` likewise for `flags`. The prefix repeats while it is taken. This
+/// never applies to `F32`: files with `f32` were accepted before #671, and
+/// their generated code must not change.
+fn names(schema: &Schema, modules: &Modules) -> Names {
+    let (types, builtins) = used_types(schema);
+    let mut seen = BTreeSet::new();
+    let shared = types
+        .iter()
+        .map(|n| type_name(&n.name))
+        .filter(|n| !seen.insert(n.clone()))
+        .collect::<BTreeSet<_>>();
+    let mut names = types
+        .into_iter()
+        .map(|n| {
+            let short = type_name(&n.name);
+            let modules = match n.direction {
+                Direction::Import => &modules.import,
+                Direction::Export => &modules.export,
+            };
+            let name = match modules.get(&n.owner) {
+                Some(module) if shared.contains(&short) => qualified(module, &n.name),
+                _ => short,
+            };
+            (n.clone(), name)
+        })
+        .collect::<Names>();
+    let mut taken = names.values().cloned().collect::<BTreeSet<_>>();
+    for name in names.values_mut().filter(|n| builtins.contains(n.as_str())) {
+        while !taken.insert(name.clone()) {
+            name.insert_str(0, "Wit");
+        }
+    }
+    names
+}
+
+/// The named types that exported functions use, and the Shiki names of the
+/// fixed-width integers and of `flags`. Other types need no name.
+fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<&'static str>) {
     let mut stack = schema
         .functions
         .iter()
@@ -448,16 +523,29 @@ fn used_types(schema: &Schema) -> Vec<&TypeName> {
         .flat_map(|f| f.params.iter().map(|p| p.ty).chain(f.result))
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
+    let mut builtins = BTreeSet::new();
     while let Some(ty) = stack.pop() {
-        if let TypeRef::Id(id) = ty
-            && seen.insert(id)
-        {
-            stack.extend(schema.types[id].kind.children());
+        match ty {
+            TypeRef::Id(id) if seen.insert(id) => {
+                let kind = &schema.types[id].kind;
+                if matches!(kind, WitKind::Flags(_)) {
+                    builtins.insert("EnumSet");
+                }
+                stack.extend(kind.children());
+            }
+            TypeRef::Id(_) => {}
+            TypeRef::Primitive(ty) => {
+                if let Some((Kind::Fixed(width), _)) = primitive(ty) {
+                    builtins.insert(width.name());
+                }
+            }
         }
     }
-    seen.into_iter()
+    let types = seen
+        .into_iter()
         .filter_map(|id| schema.types[id].name.as_ref())
-        .collect()
+        .collect();
+    (types, builtins)
 }
 
 impl Interface {
@@ -500,6 +588,7 @@ impl Interface {
             functions,
             origins,
             records: builder.records,
+            names: builder.names,
         })
     }
 
@@ -573,6 +662,7 @@ impl Layout {
             Kind::Int => "Int".into(),
             Kind::Float => "F64".into(),
             Kind::F32 => "F32".into(),
+            Kind::Fixed(w) => w.name().into(),
             Kind::Bool => "Bool".into(),
             Kind::Char => "Char".into(),
             Kind::Text => "String".into(),
@@ -592,6 +682,7 @@ impl Layout {
                 err.as_deref().map_or_else(|| "Unit".into(), Layout::source),
             ),
             Kind::Record(name, _) | Kind::Variant { name, .. } => name.clone(),
+            Kind::Flags(name, _) => format!("EnumSet[{name}]"),
         }
     }
 
@@ -603,6 +694,8 @@ impl Layout {
             | (Kind::Text, Shape::Text)
             | (Kind::Bool, Shape::Bool)
             | (Kind::Char, Shape::Char) => true,
+            // An `Int` never matches, even if its value would fit.
+            (Kind::Fixed(w), Shape::Fixed(s)) => w == s,
             (Kind::List(t), Shape::Array(elem)) | (Kind::Maybe(t), Shape::Maybe(elem)) => {
                 t.matches(elem)
             }
@@ -640,6 +733,14 @@ impl Layout {
                             }
                     })
             }
+            (Kind::Flags(name, cases), Shape::EnumSet(path, tags)) => {
+                path.rsplit("::").next() == Some(name.as_str())
+                    && cases.len() == tags.len()
+                    && cases
+                        .iter()
+                        .zip(tags)
+                        .all(|(c, tag)| crate::codec::short(tag) == c.name)
+            }
             _ => false,
         }
     }
@@ -648,6 +749,7 @@ impl Layout {
 impl Function {
     pub fn check_component(
         &self,
+        interface: &Interface,
         resolve: wit_parser::Resolve,
         world: wit_parser::WorldId,
     ) -> Result<()> {
@@ -663,7 +765,18 @@ impl Function {
         let Some(row) = schema.function(&key) else {
             return Err("missing WIT component export".into());
         };
-        if Builder::new(&schema)?.function(row)? != *self {
+        // The names depend on all functions, and a component can export more
+        // than the definition. Use the names that the definition gives. They
+        // do not decide whether a type matches: `Layout` compares identities.
+        let mut builder = Builder::new(&schema)?;
+        for (name, shiki) in &mut builder.names {
+            if let Some((_, known)) = interface.names.iter().find(|(n, _)| {
+                (n.direction, &n.owner, &n.name) == (name.direction, &name.owner, &name.name)
+            }) {
+                shiki.clone_from(known);
+            }
+        }
+        if builder.function(row)? != *self {
             return Err("WIT component signature mismatch".into());
         }
         Ok(())

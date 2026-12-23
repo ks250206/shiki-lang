@@ -299,6 +299,9 @@ mod component_numeric;
 #[path = "interop/contract.rs"]
 mod contract;
 
+#[path = "interop/flags.rs"]
+mod flags;
+
 #[path = "interop/imports.rs"]
 mod imports;
 

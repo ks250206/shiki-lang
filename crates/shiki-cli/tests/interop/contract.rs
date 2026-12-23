@@ -758,11 +758,6 @@ fn worlds_outside_this_version_name_the_item_and_its_issue() {
             "2:36",
             "unsupported WIT resource 'file' of export files (#679)",
         ),
-        (
-            "flags access { read, write }",
-            "2:7",
-            "unsupported WIT flags 'access' of import world a:b/w (#672)",
-        ),
     ] {
         let wit = format!("package a:b; world w {{\n{items}\nexport run: func(); }}");
         write(dir.path(), &[("a.wit", &wit)]);

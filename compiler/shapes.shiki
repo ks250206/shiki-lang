@@ -10,11 +10,16 @@ import wasi_host
 
 pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
+// Declared by lower.ENUM_SET_PRELUDE, which only a library build links. Any
+// other program reports the type as unsupported.
+const ENUM_SET: String = "<prelude>.WgEnumSet"
+
 fn key(t: Ty) -> String {
   match t {
     Ty.TyCell(_) => "$Cell",
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
+    Ty.TyEnumSet(_) => ENUM_SET,
     Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
     Ty.TyOption(_) => "Option",
@@ -36,7 +41,7 @@ fn reserve(table: Table, t: Ty) -> Table {
   for a in types.parts(t) { table = reserve(table, a) }
   let name = key(t)
   let mut ids = table.ids
-  if name != "" && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
+  if name != "" && name != ENUM_SET && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
   Table { ids, ..table }
 }
 
@@ -369,6 +374,9 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
   if library { table = reserve(table, types.tuple([Ty.TyInt, Ty.TyInt])) }
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
+  }
+  if g.records.contains_key(ENUM_SET) {
+    table = Table { ids: table.ids.insert(ENUM_SET, table.ids.len()), ..table }
   }
   for home in order {
     let m = g.modules[home]

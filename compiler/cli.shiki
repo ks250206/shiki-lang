@@ -320,7 +320,11 @@ async fn legacy_refused(action: String, target: String, webgpu: Bool) -> String 
 // A library has no host fallback, so a refusal is its final route.
 async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) -> String effects { Async, FileSystem } {
   await note("unsupported:generate", d, pkg)
-  diagnostic(d, pkg.files, entry, json)
+  // The host prints the text of a library error as it is.
+  match pkg.files.get(d.at.file) {
+    Some((name, source)) if !json && d.at.start <= source.byte_len() => located(d, name, source, entry),
+    _ => diagnostic(d, pkg.files, entry, json),
+  }
 }
 
 // Host-only packages still need declaration binding and interpolation
@@ -396,6 +400,11 @@ async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } 
   Ok(await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")?)
 }
 
+// No bundled prelude declares EnumSet, and only a library can use it.
+pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
+  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core EnumSet[") || d.message.starts_with("unsupported Core method <prelude>.enumset_"))
+}
+
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
   d.code == "SHK-B001" && (d.message == "unsupported Core prelude assertion_message" || d.message == "unsupported Core prelude exact_unwrap" || d.message == "unsupported Core prelude format_debug" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
@@ -421,16 +430,21 @@ fn shown(file: Int, name: String, entry: String) -> String {
   if file == 0 { entry } else if name.starts_with("/") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
 }
 
+fn located(d: resolve.Problem, name: String, source: String, entry: String) -> String {
+  let (line, col) = position(source, d.at.start)
+  shown(d.at.file, name, entry) + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
+}
+
 fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
   if !json && d.code != "SHK-E001" {
     return problem(d)
   }
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
+  if !json {
+    return located(d, name, source, entry)
+  }
   let path = shown(d.at.file, name, entry)
   let (line, col) = position(source, d.at.start)
-  if !json {
-    return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
-  }
   let (end, last) = position(source, d.at.end)
   "{\"code\":" + sourcemap.quote(d.code) + ",\"column\":" + col.to_string() + ",\"endColumn\":" + last.to_string() + ",\"endLine\":" + end.to_string() + ",\"line\":" + line.to_string() + ",\"message\":" + sourcemap.quote(d.message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + d.at.end.to_string() + ",\"file\":" + sourcemap.quote(path) + ",\"startByte\":" + d.at.start.to_string() + "},\"suggestedFixes\":[]}"
 }
@@ -858,7 +872,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       } else { (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?.stdout }
       let mut result = component.generate(checked, layout)
       if let Err(d) = result {
-        if needs_prelude(d) {
+        if needs_prelude(d) && !needs_enum_sets(d) {
           // Try the collection primitives first. Other methods can still
           // require the full prelude, including its formatting extension.
           let iter = d.message.starts_with("unsupported Core Iterator[") || d.message == "unsupported Core method iter"
@@ -871,6 +885,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
             let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
             result = component.generate(c, layout)
           }
+        }
+      }
+      if let Err(d) = result {
+        if needs_enum_sets(d) {
+          let prelude = ("<prelude>", await full_prelude()? + "\n" + lower.ENUM_SET_PRELUDE)
+          let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
+          result = component.generate(c, layout)
         }
       }
       hex = match result { Ok(bytes) => wasmgc.hex(bytes), Err(d) => return Err(await refused(d, pkg, entry, json)) }

@@ -242,6 +242,8 @@ pub enum Shape {
     Int,
     Float,
     F32,
+    /// `U8` to `U64` and `I8` to `I32`, only at a WIT boundary.
+    Fixed(shiki_syntax::Width),
     Bool,
     Char,
     Text,
@@ -1666,7 +1668,7 @@ impl<'a> Reader<'a> {
                 let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
                 Ok(checked(V::enum_map(layout, values, span))?)
             }
-            Shape::F32 | Shape::Unit | Shape::Result(..) => {
+            Shape::F32 | Shape::Fixed(_) | Shape::Unit | Shape::Result(..) => {
                 unreachable!("WIT-only shape in codec")
             }
             Shape::Ref(_) | Shape::Witnessed => unreachable!("resolved shape"),
