@@ -13,10 +13,20 @@ fn agrees(name: String, points: Array[F64], f: fn(F64) -> F64) effects { Console
     let bend = (value(x + h) - 2.0 * value(x) + value(x - h)) / (h * h)
     let d = x.grad(f).unwrap()
     let dd = x.second_derivative(f).unwrap()
-    if !near(d, slope, 0.000001) { println((name, x, d, "is not", slope)) }
-    if !near(dd, bend, 0.001) { println((name, x, dd, "is not", bend)) }
     println((name, d, dd))
+    assert near(d, slope, 0.000001)
+    assert near(dd, bend, 0.001)
   }
+}
+
+fn gives(got: Result[F64, String], want: F64) effects { Console } {
+  println(got)
+  assert near(got.unwrap(), want, 1.0e-12)
+}
+
+fn fails(got: Result[F64, String]) effects { Console } {
+  println(got)
+  assert got.is_err()
 }
 
 fn power(x: F64, n: Int) -> F64 { if n == 0 { 1.0 } else { x * power(x, n - 1) } }
@@ -48,12 +58,12 @@ fn main() effects { Console } {
   let scale = 3.0
   let table = [0.5, 2.0]
   let captured = fn(x: F64) { scale * x * x + table[0] * x + table[1] }
-  println(2.0.value_and_grad(captured))
-  println(scale.grad(fn(k: F64) { k * 4.0 + table[0] * 2.0 + table[1] }))
-  println(2.0.grad(fn(x: F64) {
+  assert 2.0.value_and_grad(captured).unwrap() == (15.0, 12.5)
+  gives(scale.grad(fn(k: F64) { k * 4.0 + table[0] * 2.0 + table[1] }), 4.0)
+  gives(2.0.grad(fn(x: F64) {
     let inner = fn(y: F64) { y * x * scale }
     inner(inner(x))
-  }))
+  }), 108.0)
   // The path that ran, not the one that did not.
   let steps = fn(x: F64) {
     let mut s = 0.0
@@ -64,10 +74,10 @@ fn main() effects { Console } {
     }
     s + n.to_f64()
   }
-  println(1.5.value_and_grad(steps))
-  println(3.0.grad(fn(x: F64) { area(if x > 1.0 { Shape.Curve(x, x) } else { Shape.Line(x) }) }))
-  println(0.5.grad(fn(x: F64) { area(if x > 1.0 { Shape.Curve(x, x) } else { Shape.Line(x) }) }))
-  println((1.0, 2.0).value_and_grad(fn(p: (F64, F64)) { p.0 * p.0 * p.1 }))
+  agrees("path", [1.5], steps)
+  gives(3.0.grad(fn(x: F64) { area(if x > 1.0 { Shape.Curve(x, x) } else { Shape.Line(x) }) }), 27.0)
+  gives(0.5.grad(fn(x: F64) { area(if x > 1.0 { Shape.Curve(x, x) } else { Shape.Line(x) }) }), 2.0)
+  assert (1.0, 2.0).value_and_grad(fn(p: (F64, F64)) { p.0 * p.0 * p.1 }).unwrap() == (2.0, (4.0, 1.0))
   let fit = Fit { rate: 0.5, bias: -1.0, points: [1.0, 2.0, 4.0] }
   let g = fit.grad(fn(f: Fit) {
     let mut loss = 0.0
@@ -78,34 +88,51 @@ fn main() effects { Console } {
     loss
   }).unwrap()
   println((g.rate, g.bias, g.points))
-  println([3.0, 1.0].grad(fn(p: Array[F64]) {
+  assert (g.rate, g.bias, g.points) == (7.0, 1.0, [-0.5, 0.0, 1.0])
+  assert [3.0, 1.0].grad(fn(p: Array[F64]) {
     let mut copy = p
     copy[1] = copy[0] * 2.0
     if p[0] >= 3.0 && p == [3.0, 1.0] { copy[1] } else { p[1] }
-  }))
-  println([3.0, 1.0].grad(fn(p: Array[F64]) { p.sorted()[0] }))
-  println([3.0, 4.0].grad(fn(p: Array[F64]) {
+  }).unwrap() == [2.0, 0.0]
+  assert [3.0, 1.0].grad(fn(p: Array[F64]) { p.sorted()[0] }).unwrap() == [0.0, 1.0]
+  assert [3.0, 4.0].grad(fn(p: Array[F64]) {
     p.iter().map(fn(x: F64) { x * x }).fold(0.0, fn(a: F64, b: F64) { a + b })
-  }))
-  println(4.0.grad(fn(x: F64) { x * x.stop_gradient() }))
-  println(1.0.value_and_grad(fn(x: F64) { 4.0 }))
+  }).unwrap() == [6.0, 8.0]
+  gives(4.0.grad(fn(x: F64) { x * x.stop_gradient() }), 4.0)
+  assert 1.0.value_and_grad(fn(x: F64) { 4.0 }).unwrap() == (4.0, 0.0)
   let empty: Array[F64] = []
-  println(empty.value_and_grad(fn(p: Array[F64]) { scale }))
+  assert empty.value_and_grad(fn(p: Array[F64]) { scale }).unwrap() == (3.0, empty)
   // Errors are values. What the result does not use cannot cause one.
-  println(0.0.grad(fn(x: F64) { x.sqrt() }))
-  println(0.0.grad(fn(x: F64) { x.abs() }))
-  println(0.0.grad(fn(x: F64) { x.ln() }))
-  println(1.0.grad(fn(x: F64) { x / 0.0 }))
-  println((0.0 / 0.0).grad(fn(x: F64) { x }))
-  println(1.0.grad(fn(x: F64) { (-2.0).pow(x) }))
-  println(0.0.grad(fn(x: F64) {
+  fails(0.0.grad(fn(x: F64) { x.sqrt() }))
+  fails(0.0.grad(fn(x: F64) { x.abs() }))
+  fails(0.0.grad(fn(x: F64) { x.ln() }))
+  fails(1.0.grad(fn(x: F64) { x / 0.0 }))
+  fails((0.0 / 0.0).grad(fn(x: F64) { x }))
+  fails(1.0.grad(fn(x: F64) { (-2.0).pow(x) }))
+  fails(0.0.grad(fn(x: F64) {
     let z = x * 1.0e308
     z + z
   }))
-  println(0.0.grad(fn(x: F64) { x.sqrt().stop_gradient() + x }))
-  println(1.0.grad(fn(x: F64) { x.to_string().to_f64().unwrap_or(0.0) }))
-  println((-2.0).grad(fn(x: F64) { x.pow(2.0) }))
-  println(0.0.grad(fn(x: F64) { x.atan2(0.0) }))
-  println(0.6.grad(fn(x: F64) { x.recip() }))
-  println(0.6.grad(fn(x: F64) { x.to_f32().to_f64() * x }))
+  gives(0.0.grad(fn(x: F64) { x.sqrt().stop_gradient() + x }), 1.0)
+  fails(1.0.grad(fn(x: F64) { x.to_string().to_f64().unwrap_or(0.0) }))
+  gives((-2.0).grad(fn(x: F64) { x.pow(2.0) }), -4.0)
+  fails(0.0.grad(fn(x: F64) { x.atan2(0.0) }))
+  fails(0.6.grad(fn(x: F64) { x.recip() }))
+  fails(0.6.grad(fn(x: F64) { x.to_f32().to_f64() * x }))
+  // A remainder has no derivative. One of constants is a constant.
+  fails(0.0.grad(fn(x: F64) { x % 2.0 }))
+  fails(1.0.grad(fn(x: F64) { 5.0 % x }))
+  fails(5.5.second_derivative(fn(x: F64) { x * (x % 2.0) }))
+  gives(5.5.grad(fn(x: F64) { x * (x.stop_gradient() % 2.0) }), 1.5)
+  gives(5.5.grad(fn(x: F64) { x * (-7.5 % 2.0) }), -1.5)
+  assert 5.5 % 2.0 == 1.5 && -5.5 % 2.0 == -1.5 && (5.5 % 0.0).is_nan()
+  // NaN is no length of a side, and a sum of negative zeros is negative.
+  let nan = 0.0 / 0.0
+  let infinite = 1.0 / 0.0
+  fails(1.0.grad(fn(x: F64) { x + nan.hypot(0.0) }))
+  fails(1.0.grad(fn(x: F64) { x + 0.0.hypot(nan) }))
+  fails(1.0.grad(fn(x: F64) { x + (x * nan).hypot(0.0) }))
+  gives(1.0.grad(fn(x: F64) { if nan.hypot(0.0).is_nan() { x } else { -x } }), 1.0)
+  gives(1.0.grad(fn(x: F64) { if nan.hypot(infinite) == infinite { x } else { -x } }), 1.0)
+  gives(1.0.grad(fn(x: F64) { if 0.0.hypot(-0.0) == 0.0 { x } else { -x } }), 1.0)
 }

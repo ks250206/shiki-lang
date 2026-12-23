@@ -61,12 +61,25 @@ import component
 import testing
 import resolve
 
+// Tell the host why there is no module: one line on standard output with the
+// code, the place as `FILE:START:END` in the order of the sources, and the
+// message. The exit status and the standard error stay those of an `Err`.
+fn refused(d: resolve.Problem) -> String effects { Console } {
+  println("! " + d.code + " " + resolve.key(d.at) + " " + d.message)
+  d.message
+}
+
+// The files whose `dbg!` shows values.
+fn traced(args: Array[String], files: Array[(String, String)]) -> Array[(String, String)] {
+  if args.last() == Some("--no-dbg") { [] } else { files }
+}
+
 fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
     if args.get(2) == Some("--gc") {
-      return wasmgc.generate(sources, "")
+      return wasmgc.generate_mode(sources, false, [], traced(args, files), "")
     }
-    return wasmgc.generate_wasi(sources, files, files, "")
+    return wasmgc.generate_wasi(sources, files, traced(args, files), "")
   }
   testing.wasi_bench(sources, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "")
 }
@@ -175,7 +188,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     if args.get(2) == Some("--core") {
       let lib = ("<prelude>", prelude + "\n" + lower.FORMAT_PRELUDE)
-      let program = lower.native_user(sources.push(lib), []).map_err(fn(d) { d.message })?
+      let program = match lower.native_user(sources.push(lib), traced(args, files)) {
+        Ok(p) => p,
+        Err(d) => return Err(refused(d)),
+      }
       print(core_bin.request(program, files.push(lib), false))
       return Ok(())
     }
@@ -186,8 +202,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
         result = emit_snapshot(args, sources.push(lib), files.push(lib))
       }
     }
-    let bytes = result.map_err(fn(d) { d.message })?
-    print(wasmgc.hex(bytes))
+    match result {
+      Ok(bytes) => print(wasmgc.hex(bytes)),
+      Err(d) => return Err(refused(d)),
+    }
     return Ok(())
   }
   if stage == "lower-wasi" && args.get(1) != Some("--features") {
@@ -233,11 +251,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
         let prelude = ("<prelude>", await cli.full_prelude()?)
         match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "") {
           Ok(bytes) => print(wasmgc.hex(bytes)),
-          Err(e) => return Err(e.message),
+          Err(e) => return Err(refused(e)),
         }
       },
       Ok(bytes) => print(wasmgc.hex(bytes)),
-      Err(d) => return Err(d.message),
+      Err(d) => return Err(refused(d)),
     }
     return Ok(())
   }

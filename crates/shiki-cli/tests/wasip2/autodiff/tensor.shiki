@@ -23,12 +23,19 @@ fn layers(v: Array[F64]) -> F64 {
   (p * t.tanh().relu()).row_sum().mean() + t.row_max().sum() + t.row_mean().max()
 }
 
+fn close(a: Array[F64], b: Array[F64], tolerance: F64) -> Bool {
+  let mut ok = a.len() == b.len()
+  for i in 0..<a.len() { ok = ok && (a[i] - b[i]).abs() <= tolerance }
+  ok
+}
+
 fn check(name: String, p: Array[F64], f: fn(Array[F64]) -> F64) effects { Console } {
   let h = 0.000001
   let (value, g) = p.value_and_grad(f).unwrap()
   let mut v: Array[F64] = []
   for i in 0..<p.len() { v = v.push(if i % 2 == 0 { 1.0 } else { -2.0 }) }
   let hv = p.hvp(f, v).unwrap()
+  println((name, value, g, hv))
   let mut up = p
   let mut down = p
   for i in 0..<p.len() {
@@ -37,7 +44,7 @@ fn check(name: String, p: Array[F64], f: fn(Array[F64]) -> F64) effects { Consol
     hi[i] = hi[i] + h
     lo[i] = lo[i] - h
     let slope = (hi.value_and_grad(f).unwrap().0 - lo.value_and_grad(f).unwrap().0) / (2.0 * h)
-    if (slope - g[i]).abs() > 0.0000001 { println((name, i, g[i], "is not", slope)) }
+    assert (slope - g[i]).abs() <= 0.0000001
     up[i] = up[i] + h * v[i]
     down[i] = down[i] - h * v[i]
   }
@@ -45,9 +52,8 @@ fn check(name: String, p: Array[F64], f: fn(Array[F64]) -> F64) effects { Consol
   let b = down.grad(f).unwrap()
   for i in 0..<p.len() {
     let bend = (a[i] - b[i]) / (2.0 * h)
-    if (bend - hv[i]).abs() > 0.000001 { println((name, i, hv[i], "is not", bend)) }
+    assert (bend - hv[i]).abs() <= 0.000001
   }
-  println((name, value, g, hv))
 }
 
 fn main() effects { Console } {
@@ -58,30 +64,53 @@ fn main() effects { Console } {
     (t * t - t * 3.0 + t.exp()).sum() + (t * -1.0).mean()
   })
   let a = Tensor[F64, 3]([-2.0, 0.0, 3.0])
-  println(a.grad(fn(t: Tensor[F64, 3]) { (t.relu() * t.stop_gradient()).sum() }).unwrap().data())
-  println(Tensor[F64, 3]([3.0, 3.0, -1.0]).grad(fn(t: Tensor[F64, 3]) { t.max() }).unwrap().data())
+  assert a.grad(fn(t: Tensor[F64, 3]) { (t.relu() * t.stop_gradient()).sum() }).unwrap().data() == [0.0, 0.0, 3.0]
+  assert Tensor[F64, 3]([3.0, 3.0, -1.0]).grad(fn(t: Tensor[F64, 3]) { t.max() }).unwrap().data() == [0.5, 0.5, 0.0]
   // F32 rounds each value and each gradient.
   let f = Tensor[F32, 2, 2]([0.1, 0.2, 0.3, 0.4])
   let (y, df) = f.value_and_grad(fn(t: Tensor[F32, 2, 2]) { (t.matmul(t) / t).sum() }).unwrap()
   println((y, df.data()))
-  println(f.grad(fn(t: Tensor[F32, 2, 2]) { t.map(fn(x: F64) { x / 3.0 }).sum() }).unwrap().data())
-  println(f.hvp(fn(t: Tensor[F32, 2, 2]) { (t * t * t).sum() }, f).unwrap().data())
+  assert close(df.data(), [-3.0, 3.75, 2.5, 2.625], 0.000001)
+  let third = f.grad(fn(t: Tensor[F32, 2, 2]) { t.map(fn(x: F64) { x / 3.0 }).sum() }).unwrap().data()
+  println(third)
+  assert third == Tensor[F32, 4]([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]).data()
+  let cubes = f.hvp(fn(t: Tensor[F32, 2, 2]) { (t * t * t).sum() }, f).unwrap().data()
+  println(cubes)
+  assert close(cubes, [0.06, 0.24, 0.54, 0.96], 0.0000001)
   // Elements are scalars of the same derivative, and back.
-  println([2.0, 3.0].hvp(fn(x: Array[F64]) {
+  assert [2.0, 3.0].hvp(fn(x: Array[F64]) {
     let t = Tensor[F64, 1, 2](x)
     let s = t.matmul(t.transpose()).sum()
     s * s
-  }, [1.0, -1.0]))
-  println(0.0.second_derivative(fn(x: F64) {
+  }, [1.0, -1.0]).unwrap() == [36.0, -76.0]
+  assert 0.0.second_derivative(fn(x: F64) {
     let a = Tensor[F64, 1, 1]([x + 1.0])
     let b = Tensor[F64, 1, 2]([x, x.sqrt()])
     a.matmul(b).data()[0] + b.transpose().matmul(a).data()[0]
-  }))
+  }).unwrap() == 4.0
   let t = Tensor[F64, 2, 2]([0.5, -1.0, 2.0, 0.0])
-  println(t.hvp(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x * x * x }).sum() }, t).unwrap().data())
-  match t.grad(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x.sqrt() }).sum() }) {
-    Ok(g) => println(g.data()),
-    Err(e) => println(e),
+  assert close(t.hvp(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x * x * x }).sum() }, t).unwrap().data(), [1.5, 6.0, 24.0, 0.0], 1.0e-12)
+  let root = t.grad(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x.sqrt() }).sum() })
+  println(root.err())
+  assert root.is_err()
+  // The operations that a GPU fuses, as separate steps of a derivative.
+  check("steps", [0.5, -0.8, 2.0, 0.25], fn(v: Array[F64]) {
+    let p = Tensor[F64, 2, 2](v)
+    let b = Tensor[F64, 2]([v[1], 0.5])
+    let bias = p.matmul(p).add_bias(b)
+    (p * p + p).relu().sum() + (p + p).tanh().sum() + (p + p).relu().mean() + bias.relu().sum() + bias.tanh().sum()
+  })
+  // The sign of a zero sum, seen through a constant factor.
+  for (name, sign) in [
+    ("sum", 1.0.grad(fn(x: F64) { x * (1.0 / Tensor[F64, 1]([-0.0]).sum()).signum() })),
+    ("sums", 1.0.grad(fn(x: F64) { x * (1.0 / Tensor[F64, 2]([-0.0, -0.0]).sum()).signum() })),
+    ("mean", 1.0.grad(fn(x: F64) { x * (1.0 / Tensor[F64, 2]([-0.0, -0.0]).mean()).signum() })),
+    ("rows", 1.0.grad(fn(x: F64) { x * (1.0 / Tensor[F64, 1, 2]([-0.0, -0.0]).row_sum().data()[0]).signum() })),
+    ("row means", 1.0.grad(fn(x: F64) { x * (1.0 / Tensor[F64, 1, 2]([-0.0, -0.0]).row_mean().data()[0]).signum() })),
+    ("direct", 1.0.grad(fn(x: F64) { x * Tensor[F64, 1]([-0.0]).sum().signum() })),
+  ] {
+    println((name, sign))
+    assert sign.unwrap() == -1.0
   }
   let m = Model {
     layer: Layer { w: Tensor[F64, 2, 2]([0.1, -0.2, 0.3, 0.4]), b: Tensor[F64, 2]([0.0, 0.5]) },
@@ -91,6 +120,12 @@ fn main() effects { Console } {
   }
   let (l, g) = m.value_and_grad(loss).unwrap()
   println((l, g.layer.w.data(), g.layer.b.data(), g.scale, g.extra, g.pair.0, g.pair.1.data()))
+  assert (g.extra, g.pair.0, g.pair.1.data()) == ([3.0, -4.5], 0.25, [3.0])
+  let at = fn(m: Model) { m.value_and_grad(loss).unwrap().0 }
+  let h = 0.000001
+  assert (at(Model { scale: 2.0 + h, ..m }) - at(Model { scale: 2.0 - h, ..m }) - 2.0 * h * g.scale).abs() < 1.0e-12
+  let shifted = fn(d: F64) { Model { layer: Layer { w: Tensor[F64, 2, 2]([0.1 + d, -0.2, 0.3, 0.4]), ..m.layer }, ..m } }
+  assert (at(shifted(h)) - at(shifted(-h)) - 2.0 * h * g.layer.w.data()[0]).abs() < 1.0e-12
   let hv = m.hvp(loss, m).unwrap()
   println((hv.layer.w.data(), hv.layer.b.data(), hv.scale, hv.extra, hv.pair.0, hv.pair.1.data()))
 }

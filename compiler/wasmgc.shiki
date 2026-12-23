@@ -1217,7 +1217,11 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = adapter(b, id, idx(b, env), sig, false)
       b = get(b, env)
       if let Some(lift) = b.t.lift_types.get(key(ty)) {
-        let code = flat([raw_get(0), cast(idx(b, env)), return_call(b.x.fn_base + b.x.lifters.get(ad.lifter_key(id, ty)).unwrap()), END])
+        // Other closures of the type never become a callback.
+        let code = match b.x.lifters.get(ad.lifter_key(id, ty)) {
+          Some(lifter) => flat([raw_get(0), cast(idx(b, env)), return_call(b.x.fn_base + lifter), END]),
+          None => flat([UNREACHABLE, END]),
+        }
         let (x, helper) = add_helper(b.x, lift, [], code)
         b = put(Body { x: Extra { declared: x.declared.push(helper), ..x }, ..b }, [ref_func(helper)])
       }
@@ -1393,6 +1397,16 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           return Ok(put(get(Body { x: next, ..b }, xs[0]), [call(helper)]))
         }
       }
+      if name == "f64.rem" {
+        let mut id = b.x.named.get(name).unwrap_or(-1)
+        if id < 0 {
+          let (x, sig) = add_type(b.x, func_type([Val.F64, Val.F64], [Val.F64]))
+          let (next, index) = add_helper(x, sig, [(2, Val.F64)], float_remainder())
+          id = index
+          b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
+        }
+        return Ok(put(get(get(b, xs[0]), xs[1]), [call(id)]))
+      }
       if b.x.library {
         if let Some((width, op)) = ir.component_integer(name) {
           return Ok(fixed_helper(b, name, xs, ty, width, op))
@@ -1404,17 +1418,12 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           let (next, id) = round_helper(b.x, name)
           return Ok(put(get(Body { x: next, ..b }, xs[0]), [call(id)]))
         }
-        if name == "int.unsigned_text" || name == "f64.rem" {
+        if name == "int.unsigned_text" {
           let mut id = b.x.named.get(name).unwrap_or(-1)
           if id < 0 {
-            let (next, index) = if name == "int.unsigned_text" {
-              let st = value_of(b.t, ir.Ty.String)
-              let (x, sig) = add_type(b.x, func_type([Val.I64], [st]))
-              add_helper(x, sig, [(1, Val.I64), (1, Val.I32), (1, nullable(st))], unsigned_decimal(index_of(b.t, ir.Ty.String)))
-            } else {
-              let (x, sig) = add_type(b.x, func_type([Val.F64, Val.F64], [Val.F64]))
-              add_helper(x, sig, [(2, Val.F64)], float_remainder())
-            }
+            let st = value_of(b.t, ir.Ty.String)
+            let (x, sig) = add_type(b.x, func_type([Val.I64], [st]))
+            let (next, index) = add_helper(x, sig, [(1, Val.I64), (1, Val.I32), (1, nullable(st))], unsigned_decimal(index_of(b.t, ir.Ty.String)))
             id = index
             b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
           }
@@ -1516,8 +1525,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       if ["f64.round", "f64.atan2", "f64.sin", "f64.cos", "f64.tan", "f64.exp", "f64.ln", "f64.pow"].contains(name) {
         let mut id = b.x.named.get(name).unwrap_or(-1)
         if id < 0 {
-          let (x, sig) = add_type(b.x, func_type([Val.F64, Val.F64], [Val.F64]))
-          let (next, index) = add_helper(x, sig, [(4, Val.F64)], series(name).concat(END))
+          let (ready, reduce) = if name == "f64.sin" || name == "f64.cos" || name == "f64.tan" { angle_helper(b.x) } else { (b.x, 0) }
+          let (x, sig) = add_type(ready, func_type([Val.F64, Val.F64], [Val.F64]))
+          let (next, index) = add_helper(x, sig, [(4, Val.F64)], series(name, reduce).concat(END))
           id = index
           b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
         }
@@ -2005,9 +2015,9 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
     ir.Op.Update(x, i, v) => {
       b = bounds(b, x, i, None, span)
       // Only these sealed prelude kernels own all their written buffers.
-      // complex_radix begins with a copy, the other three allocate fresh
+      // complex_radix begins with a copy, the others allocate fresh
       // scratch space. Never elide a copy in a user function or view.
-      if in_prelude(b) && d.ty == ir.Ty.Array(ir.Ty.F64) && ["<prelude>::complex_radix", "<prelude>::complex_transform", "<prelude>::complex_real_fft", "<prelude>::complex_f32_fft"].contains(b.f.signature.item.name) {
+      if in_prelude(b) && d.ty == ir.Ty.Array(ir.Ty.F64) && ["<prelude>::complex_radix", "<prelude>::complex_spectrum", "<prelude>::complex_transform", "<prelude>::complex_real_fft", "<prelude>::complex_f32_fft"].contains(b.f.signature.item.name) {
         b = write_item(put(get(get(b, x), i), [I32_WRAP]), d.ty, v)
         return get(b, x)
       }
@@ -3699,9 +3709,79 @@ fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallbac
 
 fn fp(v: F64) -> Array[Int] { double(ir.unsigned(v.to_bits().to_string()).unwrap()) }
 
+// The first 1216 bits of 1 / pi.
+const INVERSE_PI: Array[Int] = [
+  5871781006564002452, -138578146393166112, 7904181063698728992, -60603062567443792, -2624975034553800336,
+  226472410124699918, 9155525084211106719, 8377006445469475394, 8416726409370648352, -7149205899709932294,
+  5639122210317440029, -8071492869556089849, -605865242265307505, -5288563623321041701, -6367210593183599338,
+  -5002411339680646979, -7024598388609300107, 3890458997777936004, 3098925296816862677,
+]
+
+// Subtract the nearest multiple of pi from a finite argument of at least 2^20.
+// The results are the rest and the parity of that multiple. With x = m 2^e,
+// the bits of 2^e / pi above the parity only add multiples of 2 pi, and the
+// next 191 bits leave more than 64 good ones even for the double next to a
+// multiple of pi. So the product of m with a window of 192 bits is enough.
+fn angle_helper(start: Extra) -> (Extra, Int) {
+  if let Some(id) = start.named.get("angle") {
+    return (start, id)
+  }
+  let AND: Array[Int] = [0x83]
+  let OR: Array[Int] = [0x84]
+  let XOR: Array[Int] = [0x85]
+  let SHR_S: Array[Int] = [0x87]
+  let low = i64c(4294967295)
+  let mut table: Array[Int] = []
+  for (k, word) in INVERSE_PI.iter().enumerate() { table = table.concat(flat([raw_get(0), i32c(k), I32_EQ, IF, i64c(word), RETURN, END])) }
+  let (x1, lookup) = add_type(start, func_type([Val.I32], [Val.I64]))
+  let (x2, word) = add_helper(x1, lookup, [], flat([table, i64c(0), END]))
+  let (x3, sig) = add_type(x2, func_type([Val.F64], [Val.F64, Val.F64]))
+  // The two halves of m, a carry for each, the result, the current and the
+  // last part of the window, a product and the sign.
+  let (ml, mh, carry_l, carry_h) = (raw_get(1), raw_get(2), raw_get(3), raw_get(4))
+  let (lo, hi, part, last, t, sign) = (raw_get(5), raw_get(6), raw_get(7), raw_get(8), raw_get(9), raw_get(10))
+  // The last bit of the current part, counted after the binary point of
+  // 1 / pi, and its distance from the end of a word of the table.
+  let (bit, shift) = (raw_get(11), raw_get(12))
+  let bits = flat([raw_get(0), I64_REINTERPRET])
+  let index = flat([bit, i32c(1), I32_SUB, i32c(6), [0x75]])
+  let mut code = flat([
+    bits, i64c(4503599627370495), AND, i64c(4503599627370496), OR, ltee(1), i64c(32), I64_SHR_U, lset(2), ml, low, AND, lset(1),
+    bits, i64c(52), I64_SHR_U, I32_WRAP, i32c(1075 - 191), I32_SUB, lset(11),
+  ])
+  for _ in 0..<6 {
+    code = code.concat(flat([
+      i32c(63), bit, i32c(1), I32_SUB, i32c(63), I32_AND, I32_SUB, lset(12),
+      index, call(word), shift, I64_EXTEND_U, I64_SHR_U,
+      index, i32c(1), I32_SUB, call(word), i64c(1), I64_SHL, i32c(63), shift, I32_SUB, I64_EXTEND_U, I64_SHL, OR, low, AND, lset(7),
+      ml, part, I64_MUL, carry_l, I64_ADD, ltee(9), i64c(32), I64_SHR_U, lset(3),
+      mh, last, I64_MUL, carry_h, I64_ADD, t, low, AND, I64_ADD, ltee(9), i64c(32), I64_SHR_U, lset(4), part, lset(8),
+      lo, i64c(32), I64_SHR_U, hi, i64c(32), I64_SHL, OR, lset(5),
+      hi, i64c(32), I64_SHR_U, t, i64c(32), I64_SHL, OR, lset(6),
+      bit, i32c(32), I32_SUB, lset(11),
+    ]))
+  }
+  // The top bit is the parity of the multiple below. Read the rest as signed,
+  // which moves to the nearest multiple, and keep the first 64 bits of it.
+  code = code.concat(flat([
+    hi, i64c(63), I64_SHR_U, lset(9),
+    hi, i64c(1), I64_SHL, lo, i64c(63), I64_SHR_U, OR, lset(6), lo, i64c(1), I64_SHL, lset(5),
+    hi, i64c(63), SHR_S, lset(10),
+    lo, sign, XOR, sign, I64_SUB, lset(5), hi, sign, XOR, sign, i64c(1), AND, lo, I64_EQZ, I64_EXTEND_U, AND, I64_ADD, ltee(6),
+    [0x79], lset(7),
+    hi, part, I64_SHL, lo, i64c(1), I64_SHR_U, i64c(63), part, I64_SUB, I64_SHR_U, OR, [0xba],
+    i64c(959), part, I64_SUB, i64c(52), I64_SHL, [0xbf], [0xa2], fp(3.141592653589793), [0xa2],
+    sign, i64c(1), OR, [0xb9], [0xa2],
+    t, sign, i64c(1), AND, XOR, [0xb9], END,
+  ]))
+  let (next, id) = add_helper(x3, sig, [(10, Val.I64), (2, Val.I32)], code)
+  (Extra { named: next.named.insert("angle", id), ..next }, id)
+}
+
 // Local 0 is the argument, 1 the second argument, 2..5 scratch.
-// Reduce to a small interval before evaluating each series.
-fn series(name: String) -> Array[Int] {
+// Reduce to a small interval before evaluating each series. `reduce` is the
+// function of `angle_helper` for sin, cos and tan.
+fn series(name: String, reduce: Int) -> Array[Int] {
   let x = raw_get(0)
   let y = raw_get(1)
   let n = raw_get(2)
@@ -3728,7 +3808,12 @@ fn series(name: String) -> Array[Int] {
     // Exponentiation by squaring preserves signed zeros and infinities.
     // Above 2^53 all representable integers are even.
     let odd = flat([n, fp(0.5), mul, [0x9d], fp(2.0), mul, n, [0x62]])
-    out = out.concat(flat([y, [0x9d], y, [0x61], IF, y, [0x99], lset(2), one, lset(3), LOOP, odd, IF, z, x, mul, lset(3), END, x, x, mul, lset(0), n, fp(0.5), mul, [0x9d], ltee(2), zero, [0x64], br_if(0), END, one, z, div, z, y, zero, [0x63, 0x1b], RETURN, END]))
+    let square = flat([y, [0x99], lset(2), one, lset(3), LOOP, odd, IF, z, x, mul, lset(3), END, x, x, mul, lset(0), n, fp(0.5), mul, [0x9d], ltee(2), zero, [0x64], br_if(0), END])
+    // The reciprocal of the power is the more accurate one. When the power
+    // overflows, invert the base first: the result can be a small number.
+    let base = raw_get(4)
+    let inverse = flat([y, zero, [0x63], IF, z, [0x99], inf, [0x62], base, [0x99], inf, [0x61], I32_OR, IF, one, z, div, RETURN, END, one, base, div, lset(0), square, END])
+    out = out.concat(flat([y, [0x9d], y, [0x61], IF, x, lset(4), square, inverse, z, RETURN, END]))
     out = out.concat(flat([x, zero, [0x61], x, [0x99], inf, [0x61], I32_OR, IF, inf, zero, x, zero, [0x62], y, zero, [0x64], I32_EQ, [0x1b], RETURN, END]))
   }
   if name == "f64.ln" || name == "f64.pow" {
@@ -3761,7 +3846,10 @@ fn series(name: String) -> Array[Int] {
     for k in 0..<15 { out = out.concat(flat([z, mul, z, mul, [0x9a], one, fp((29 - k * 2).to_f64()), div, add])) }
     return out.concat(flat([z, mul, fp(4.0), mul, lset(3), n, one, [0x61], IF, half, z, sub, lset(3), END, y, fp(0.0), [0x63], IF, pi, z, sub, lset(3), END, z, x, [0xa6]]))
   }
-  out = flat([x, pi, div, [0x9e], lset(2), x, n, fp(3.1415926534682512), mul, sub, n, fp(0.00000000012154201013012384), mul, sub, ltee(0), x, mul, [0x9a], lset(3)])
+  // n times the first part of pi is exact below 2^20.
+  let near = flat([x, pi, div, [0x9e], lset(2), x, n, fp(3.1415926534682512), mul, sub, n, fp(0.00000000012154201013012384), mul, sub, lset(0)])
+  let far = flat([x, [0x99], call(reduce), lset(2), one, x, [0xa6], mul, lset(0)])
+  out = flat([x, [0x99], fp(3294198.0), [0x66], x, [0x99], inf, [0x63], I32_AND, IF, far, ELSE, near, END, x, x, mul, [0x9a], lset(3)])
   for odd in [1, 0] {
     out = out.concat(one)
     for j in 0..<12 {

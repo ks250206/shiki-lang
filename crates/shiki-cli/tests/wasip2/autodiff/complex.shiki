@@ -1,12 +1,76 @@
+// A Fourier transform is one linear operation: the gradient of an output is a
+// row of its matrix, at every input and for every length.
+fn close(a: Array[F64], b: Array[F64], tolerance: F64) -> Bool {
+  let mut ok = a.len() == b.len()
+  for i in 0..<a.len() { ok = ok && (a[i] - b[i]).abs() <= tolerance }
+  ok
+}
+
+fn row(n: Int, k: Int, wave: fn(F64) -> F64) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for j in 0..<n { out = out.push(wave(6.283185307179586 * (j * k % n).to_f64() / n.to_f64())) }
+  out
+}
+
+fn energy(p: Array[F64]) -> F64 {
+  let mut e = 0.0
+  for z in p.rfft().unwrap() { e += z.real() * z.real() + 2.0 * z.imag() * z.imag() }
+  e
+}
+
+fn lengths(p: Array[F64]) -> F64 {
+  let mut e = 0.0
+  let zs = [Complex(p[0], p[1]), Complex(p[1], p[2]), Complex(p[2], 1.0)]
+  for z in zs.fft().unwrap() { e += z.abs() }
+  for z in zs.ifft().unwrap() { e += z.real() * z.imag() }
+  e
+}
+
+fn check(p: Array[F64], f: fn(Array[F64]) -> F64) effects { Console } {
+  let h = 0.000001
+  let g = p.grad(f).unwrap()
+  println(g)
+  for i in 0..<p.len() {
+    let mut up = p
+    let mut down = p
+    let mut v: Array[F64] = []
+    for j in 0..<p.len() { v = v.push(if i == j { 1.0 } else { 0.0 }) }
+    up[i] = up[i] + h
+    down[i] = down[i] - h
+    assert ((f(up) - f(down)) / (2.0 * h) - g[i]).abs() < 0.0000001
+    let hv = p.hvp(f, v).unwrap()
+    println(hv)
+    let a = up.grad(f).unwrap()
+    let b = down.grad(f).unwrap()
+    for j in 0..<p.len() {
+      assert ((a[j] - b[j]) / (2.0 * h) - hv[j]).abs() < 0.000001
+    }
+  }
+}
+
 fn main() effects { Console } {
-  println([0.5, -1.0, 2.0, 0.25].grad(fn(p: Array[F64]) {
-    let mut e = 0.0
-    for z in p.rfft().unwrap() { e += z.real() * z.real() + 2.0 * z.imag() * z.imag() }
-    e
-  }))
-  println([0.5, -1.0, 2.0].hvp(fn(p: Array[F64]) {
-    let mut e = 0.0
-    for z in [Complex(p[0], p[1]), Complex(p[1], p[2]), Complex(p[2], 1.0)].fft().unwrap() { e += z.abs() }
-    e
-  }, [1.0, 0.0, -1.0]))
+  let ones = [0.0, 0.0, 0.0].grad(fn(p: Array[F64]) { p.rfft().unwrap()[0].real() }).unwrap()
+  println(ones)
+  assert close(ones, [1.0, 1.0, 1.0], 1.0e-15)
+  for n in [1, 2, 3, 4, 5, 6, 7, 8, 12] {
+    let mut zero: Array[F64] = []
+    let mut some: Array[F64] = []
+    for i in 0..<n {
+      zero = zero.push(0.0)
+      some = some.push(1.0 - 0.75 * i.to_f64())
+    }
+    println(n)
+    for p in [zero, some] {
+      for k in 0..<n / 2 + 1 {
+        assert close(p.grad(fn(p: Array[F64]) { p.rfft().unwrap()[k].real() }).unwrap(), row(n, k, fn(a: F64) { a.cos() }), 1.0e-12)
+        assert close(p.grad(fn(p: Array[F64]) { p.rfft().unwrap()[k].imag() }).unwrap(), row(n, k, fn(a: F64) { -a.sin() }), 1.0e-12)
+      }
+      assert close(p.grad(fn(p: Array[F64]) { p.fft().unwrap()[n - 1].real() }).unwrap(), row(n, n - 1, fn(a: F64) { a.cos() }), 1.0e-12)
+      assert close(p.hvp(fn(p: Array[F64]) { p.rfft().unwrap()[0].real() }, p).unwrap(), zero, 1.0e-12)
+    }
+  }
+  check([0.5, -1.0, 2.0, 0.25], energy)
+  check([0.0, 0.0, 0.0], energy)
+  check([0.5, -1.0, 2.0, 0.25, 3.0], energy)
+  check([0.5, -1.0, 2.0], lengths)
 }

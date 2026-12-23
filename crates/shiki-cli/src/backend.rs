@@ -331,7 +331,8 @@ pub fn compile(
                 command.arg("--prelude");
                 wasi_entry.unwrap_or(&sources[0].1)
             };
-            let hex = emit_snapshot(command, input_text)?;
+            let hex =
+                emit_snapshot(command, input_text).map_err(|d| placed(d, input_text, sources))?;
             let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
             if !run {
                 output_parent(&dest)?;
@@ -506,6 +507,10 @@ pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
 
 pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     use std::{io::Write, process::Stdio};
+    // A package holds the original text, whose `dbg!` the emitter expands.
+    if crate::NO_DBG.get() == Some(&true) && command.get_args().any(|arg| arg == "--package") {
+        command.arg("--no-dbg");
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -515,14 +520,81 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let result = child.wait_with_output().map_err(io)?;
     if !result.status.success() {
-        return Err(Diagnostic::new(
-            "SHK-B001",
-            Span::default(),
-            String::from_utf8_lossy(&result.stderr).trim().to_owned(),
-        ));
+        let refusal = refusal(&String::from_utf8_lossy(&result.stdout));
+        return Err(refusal.unwrap_or_else(|| {
+            Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+            )
+        }));
     }
     sent.map_err(io)?;
     String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))
+}
+
+/// `! CODE FILE:START:END MESSAGE`, which the emitter prints in place of a
+/// module it refuses. Its files count in the order of its own input.
+fn refusal(stdout: &str) -> Option<Diagnostic> {
+    let line = stdout.strip_prefix("! ")?;
+    let (code, rest) = line.split_once(' ')?;
+    let (at, message) = rest.split_once(' ')?;
+    let mut at = at.split(':');
+    let mut field = || at.next()?.parse().ok();
+    let span = Span {
+        file: field()?,
+        start: field()?,
+        end: field()?,
+    };
+    let known = code.len() == 8 && code.starts_with("SHK-") && code.is_ascii();
+    // The code of a diagnostic is static. A command reports at most one here.
+    let code = known.then(|| &*Box::leak(code.to_owned().into_boxed_str()))?;
+    Some(Diagnostic::new(code, span, message.trim_end()))
+}
+
+/// Move a refusal from a file of the emitter's input to the same file of
+/// `sources`. The input holds the reachable modules in another order, and
+/// portable facades and the prelude that the caller never saw: name the place
+/// in those, since no span can.
+fn placed(mut d: Diagnostic, input: &str, sources: &[(String, String)]) -> Diagnostic {
+    let fields: Vec<_> = input.split('\0').collect();
+    let (path, text) = if fields.len() >= 4 && fields.len() % 4 == 0 {
+        match fields.as_chunks::<4>().0.get(d.span.file) {
+            Some(file) => (file[2], file[3]),
+            None => return Diagnostic::new(d.code, Span::default(), d.message),
+        }
+    } else if d.span.file == 0 {
+        (sources[0].0.as_str(), input)
+    } else {
+        ("<prelude>", "")
+    };
+    // Generated syntax has positions behind the text.
+    let written = d.span.start <= d.span.end && text.get(d.span.start..d.span.end).is_some();
+    match sources.iter().position(|(p, _)| p == path) {
+        Some(file) if written => {
+            d.span = Span {
+                file,
+                ..crate::host_source::original_span(text, &sources[file].1, d.span)
+            };
+        }
+        Some(file) => {
+            d.span = Span {
+                file,
+                ..Span::default()
+            };
+        }
+        None => {
+            if written && !text.is_empty() {
+                let before = &text[..d.span.start];
+                let row = before.matches('\n').count() + 1;
+                let start = before.rfind('\n').map_or(0, |at| at + 1);
+                let column = before[start..].chars().count() + 1;
+                d.message = format!("{path}:{row}:{column}: {}", d.message);
+            }
+            d.span = Span::default();
+        }
+    }
+    d
 }
 
 /// Const-generic shape witnesses require the Shiki monomorphizer. Pass a
@@ -531,22 +603,85 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
     command.args(["--package", "--gc"]);
-    let hex = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    let snapshot = numeric_snapshot(sources, keys)?;
+    let hex = emit_snapshot(command, &snapshot).map_err(|d| placed(d, &snapshot, sources))?;
     shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
 }
 
-/// Whether a source may take a derivative. Only the Shiki emitter transforms
-/// those (ADR 0370), so a false positive merely tries it as well.
+/// Whether a source may take a derivative: a call `.grad(f)` or one of its
+/// siblings with an argument. A function or field of that name is none. Only
+/// the Shiki emitter transforms derivatives (ADR 0370), so another method of
+/// the same shape merely tries it as well.
 pub fn differentiates(sources: &[(String, String)]) -> bool {
     use shiki_syntax::Kind;
     const METHODS: [&str; 4] = ["grad", "value_and_grad", "hvp", "second_derivative"];
     sources.iter().any(|(_, text)| {
-        METHODS.iter().any(|m| text.contains(m))
-            && shiki_syntax::lex_recovering(text)
-                .0
-                .iter()
-                .any(|t| t.kind == Kind::Ident && METHODS.contains(&t.text(text)))
+        if !METHODS.iter().any(|m| text.contains(m)) {
+            return false;
+        }
+        let tokens = shiki_syntax::lex_recovering(text).0;
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(text))
+            .collect();
+        words
+            .windows(4)
+            .any(|w| w[0] == "." && METHODS.contains(&w[1]) && w[2] == "(" && w[3] != ")")
     })
+}
+
+#[test]
+fn only_a_method_call_with_an_argument_may_be_a_derivative() {
+    let differentiates = |text: &str| differentiates(&[("main.shiki".into(), text.into())]);
+    assert!(differentiates("fn main() { println(2.0.grad(f)) }"));
+    assert!(differentiates("fn g(p: Array[F64]) { p\n  .hvp(\n f, p) }"));
+    for other in [
+        "fn grad(x: F64) -> F64 { x }\nfn main() { println(grad(1.0)) }",
+        "struct P { grad: F64 }\nfn f(p: P) -> F64 { p.grad }",
+        "fn f(p: P) -> F64 { p.grad() }",
+        "// x.grad(f)\nfn main() { println(\"x.grad(f)\") }",
+    ] {
+        assert!(!differentiates(other), "{other}");
+    }
+}
+
+#[test]
+fn a_refusal_keeps_its_code_and_place() {
+    let refused = |line: &str, input: &str, sources: &[(&str, &str)]| {
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+            .collect();
+        let d = placed(refusal(line).unwrap(), input, &sources);
+        (d.code, d.span.file, d.span.start, d.span.end, d.message)
+    };
+    let sources = [
+        ("main.shiki", "ab cd"),
+        ("b.shiki", "b"),
+        ("c.shiki", "xyz"),
+    ];
+    // The third module comes second in the input of the emitter.
+    let input = "@\0\0main.shiki\0ab cd\0c\0\0c.shiki\0xyz\0std.nn\0\0std.nn.shiki\0one\ntwo";
+    let refuse = |line| refused(line, input, &sources);
+    assert_eq!(
+        refuse("! SHK-B001 0:3:5 no good\n"),
+        ("SHK-B001", 0, 3, 5, "no good".into())
+    );
+    assert_eq!(
+        refuse("! SHK-T002 1:0:2 x"),
+        ("SHK-T002", 2, 0, 2, "x".into())
+    );
+    assert_eq!(
+        refuse("! SHK-B001 2:5:6 x"),
+        ("SHK-B001", 0, 0, 0, "std.nn.shiki:2:2: x".into())
+    );
+    assert_eq!(refuse("! SHK-B001 1:900:901 x").1, 2);
+    assert_eq!(
+        refused("! SHK-B001 0:1:2 x", "ab cd", &sources),
+        ("SHK-B001", 0, 1, 2, "x".into())
+    );
+    assert!(refusal("0061736d").is_none());
 }
 
 /// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.
@@ -558,7 +693,8 @@ pub fn numeric_core(
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
     command.args(["--package", "--core"]);
-    let request = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    let snapshot = numeric_snapshot(sources, keys)?;
+    let request = emit_snapshot(command, &snapshot).map_err(|d| placed(d, &snapshot, sources))?;
     shiki_compiler::compiler_host::user_core(&request).map_err(io)
 }
 
@@ -674,7 +810,7 @@ pub fn wasi_benchmark(
         .args(["--bench", name])
         .arg(warmup.to_string())
         .arg(fixed.to_string());
-    let hex = emit_snapshot(command, &snapshot)?;
+    let hex = emit_snapshot(command, &snapshot).map_err(|d| placed(d, &snapshot, sources))?;
     let dir = tempfile::tempdir().map_err(io)?;
     let guest = dir.path().join("bench.wasm");
     shiki_compiler::compiler_host::artifact(&[

@@ -234,17 +234,18 @@ fn complex_radix(input: Array[F64], inverse: Bool) -> Array[F64] {
   xs
 }
 
+// The transform alone, from interleaved numbers to interleaved numbers. It is
+// linear, which the Wasm derivatives use (ADR 0370).
 // Non-power-of-two lengths use a scaled chirp convolution. No workspace
 // escapes until its final write, including the two independent zero arrays.
-fn complex_transform(input: Array[F64], inverse: Bool, half: Bool) -> Result[Array[Complex[F64]], String] {
+fn complex_spectrum(input: Array[F64], inverse: Bool) -> Array[F64] {
   let n = input.len() / 2
   let mut scale = 0.0
-  for x in input {
-    if !x.is_finite() {
-      return Err("non-finite FFT input")
-    }
-    scale = scale.max(x.abs())
-  }
+  for x in input { scale = scale.max(x.abs()) }
+  // Zeros run through the same operations. A constant result would hide from
+  // a derivative that every output depends on the input.
+  let zero = scale == 0.0
+  if zero { scale = 1.0 }
   let mut size = 1
   while size < n { size *= 2 }
   let mut out: Array[F64] = []
@@ -252,47 +253,59 @@ fn complex_transform(input: Array[F64], inverse: Bool, half: Bool) -> Result[Arr
     out = complex_radix(input, inverse)
   } else {
     out = complex_scratch(2 * n)
-    if scale != 0.0 {
-      size *= 2
-      let mut kernel = complex_scratch(2 * size)
-      let mut signal = complex_scratch(2 * size)
-      let sign = if inverse { 1.0 } else { -1.0 }
-      for k in 0..<n {
-        let phase = k * k % (2 * n)
-        let theta = sign * 3.141592653589793 * phase.to_f64() / n.to_f64()
-        let wr = theta.cos()
-        let wi = theta.sin()
-        let r = input[2 * k] / scale
-        let i = input[2 * k + 1] / scale
-        out[2 * k] = wr
-        out[2 * k + 1] = wi
-        signal[2 * k] = r * wr - i * wi
-        signal[2 * k + 1] = r * wi + i * wr
-        kernel[2 * k] = wr
-        kernel[2 * k + 1] = -wi
-        if k > 0 {
-          kernel[2 * (size - k)] = wr
-          kernel[2 * (size - k) + 1] = -wi
-        }
-      }
-      signal = complex_radix(signal, false)
-      kernel = complex_radix(kernel, false)
-      for k in 0..<size {
-        let i = 2 * k
-        let r = signal[i] * kernel[i] - signal[i + 1] * kernel[i + 1]
-        signal[i + 1] = signal[i] * kernel[i + 1] + signal[i + 1] * kernel[i]
-        signal[i] = r
-      }
-      signal = complex_radix(signal, true)
-      let divisor = if inverse { n.to_f64() } else { 1.0 }
-      for k in 0..<n {
-        let i = 2 * k
-        let r = out[i] * signal[i] - out[i + 1] * signal[i + 1]
-        out[i + 1] = (out[i] * signal[i + 1] + out[i + 1] * signal[i]) / divisor * scale
-        out[i] = r / divisor * scale
+    size *= 2
+    let mut kernel = complex_scratch(2 * size)
+    let mut signal = complex_scratch(2 * size)
+    let sign = if inverse { 1.0 } else { -1.0 }
+    for k in 0..<n {
+      let phase = k * k % (2 * n)
+      let theta = sign * 3.141592653589793 * phase.to_f64() / n.to_f64()
+      let wr = theta.cos()
+      let wi = theta.sin()
+      let r = input[2 * k] / scale
+      let i = input[2 * k + 1] / scale
+      out[2 * k] = wr
+      out[2 * k + 1] = wi
+      signal[2 * k] = r * wr - i * wi
+      signal[2 * k + 1] = r * wi + i * wr
+      kernel[2 * k] = wr
+      kernel[2 * k + 1] = -wi
+      if k > 0 {
+        kernel[2 * (size - k)] = wr
+        kernel[2 * (size - k) + 1] = -wi
       }
     }
+    signal = complex_radix(signal, false)
+    kernel = complex_radix(kernel, false)
+    for k in 0..<size {
+      let i = 2 * k
+      let r = signal[i] * kernel[i] - signal[i + 1] * kernel[i + 1]
+      signal[i + 1] = signal[i] * kernel[i + 1] + signal[i + 1] * kernel[i]
+      signal[i] = r
+    }
+    signal = complex_radix(signal, true)
+    let divisor = if inverse { n.to_f64() } else { 1.0 }
+    for k in 0..<n {
+      let i = 2 * k
+      let r = out[i] * signal[i] - out[i + 1] * signal[i + 1]
+      out[i + 1] = (out[i] * signal[i + 1] + out[i + 1] * signal[i]) / divisor * scale
+      out[i] = r / divisor * scale
+    }
+    if zero {
+      for i in 0..<out.len() { out[i] = out[i] + 0.0 }
+    }
   }
+  out
+}
+
+fn complex_transform(input: Array[F64], inverse: Bool, half: Bool) -> Result[Array[Complex[F64]], String] {
+  let n = input.len() / 2
+  for x in input {
+    if !x.is_finite() {
+      return Err("non-finite FFT input")
+    }
+  }
+  let mut out = complex_spectrum(input, inverse)
   for x in out {
     if !x.is_finite() {
       return Err("non-finite FFT result")

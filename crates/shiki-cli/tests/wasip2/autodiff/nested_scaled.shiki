@@ -1,0 +1,7 @@
+// The derivative of a derivative keeps the curve of a scaled logarithm, which
+// the evaluator of the interpreter loses: it saves the square of the slope.
+fn main() effects { Console } {
+  let outer = 1.0.grad(fn(x: F64) { x.grad(fn(y: F64) { (y * 1.0e200).ln() }).unwrap() })
+  println(outer)
+  assert (outer.unwrap() + 1.0).abs() < 1.0e-12
+}

@@ -1,0 +1,50 @@
+// Second order far from one. The directional rule of a quotient, a root and a
+// logarithm must not leave the range of F64 while its result stays inside.
+fn close(got: Result[F64, String], want: F64) -> Bool {
+  match got {
+    Ok(x) => (x - want).abs() <= 1.0e-12 * want.abs(),
+    Err(_) => false,
+  }
+}
+
+fn both(got: Result[Array[F64], String], want: (F64, F64)) -> Bool {
+  match got {
+    Ok(v) => v.len() == 2 && close(Ok(v[0]), want.0) && close(Ok(v[1]), want.1),
+    Err(_) => false,
+  }
+}
+
+fn main() effects { Console } {
+  for s in [1.0e200, 1.0e-200] {
+    println(("scale", s))
+    let log = 1.0.second_derivative(fn(x: F64) { (x * s).ln() })
+    let quotient = 1.0.second_derivative(fn(x: F64) { s / (x * s) })
+    let root = 1.0.second_derivative(fn(x: F64) { (x * s).sqrt() / s.sqrt() })
+    let log2 = 1.0.second_derivative(fn(x: F64) { (x * s).log2() })
+    let log10 = 1.0.second_derivative(fn(x: F64) { (x * s).log10() })
+    println((log, quotient, root, log2, log10))
+    assert close(log, -1.0)
+    assert close(quotient, 2.0)
+    assert close(root, -0.25)
+    assert close(log2, -1.4426950408889634)
+    assert close(log10, -0.4342944819032518)
+    // f = p0 / p1 at (1, 2): H = [[0, -1/4], [-1/4, 1/4]].
+    let ratio = [1.0, 2.0].hvp(fn(p: Array[F64]) { (p[0] * s) / (p[1] * s) }, [1.0, -1.0])
+    let logs = [1.0, 2.0].hvp(fn(p: Array[F64]) { (p[0] * s).ln() * (p[1] * s / s) }, [1.0, -1.0])
+    println((ratio, logs))
+    assert both(ratio, (0.25, -0.5))
+    assert both(logs, (-3.0, 1.0))
+  }
+  // A negative integral power inverts a base whose power overflows.
+  let call = 1.0e155.grad(fn(x: F64) { x.pow(-1.0) * 1.0e308 })
+  let operator = 1.0e155.grad(fn(x: F64) { x ** -1.0 * 1.0e308 })
+  let square = 1.0e100.grad(fn(x: F64) { x.pow(-2.0) * 1.0e300 })
+  println((call, operator, square))
+  assert close(call, -0.01)
+  assert close(operator, -0.01)
+  assert close(square, -2.0)
+  println((1.0e155.pow(-2.0), 1.0e155 ** -2.0, 1.0e-155.pow(-2.0), (-2.0).pow(-3.0)))
+  assert 1.0e155.pow(-2.0) > 0.0 && 1.0e155 ** -2.0 > 0.0
+  assert 10.0.pow(-2.0) == 0.01 && (-2.0) ** -3.0 == -0.125
+  assert 0.0.pow(-1.0) == 1.0 / 0.0 && (-0.0).pow(-1.0) == -1.0 / 0.0
+}

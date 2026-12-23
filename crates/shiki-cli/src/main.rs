@@ -2574,6 +2574,18 @@ fn execute(
         }
         d
     };
+    // The direct emitters read the original text, whose positions can differ
+    // from those of the text that the seed parsed.
+    #[cfg(not(target_family = "wasm"))]
+    let emitted = |mut d: Diagnostic| {
+        let file = d.span.file;
+        if let (Some((_, original)), Some((_, text))) =
+            (diagnostics.original.get(file), sources.get(file))
+        {
+            d.span = host_source::original_span(original, text, d.span);
+        }
+        d
+    };
     #[cfg(not(target_family = "wasm"))]
     let loaded = allocations::Sample::now();
     // Diagnose command-only effects before the frozen seed tries to resolve
@@ -2712,7 +2724,7 @@ fn execute(
                     pipeline::enter_direct(cmd, "wasm-gc");
                     bytes
                 }
-                Err(e) => pipeline::wasmgc(cmd, &checked, false).map_err(|_| located(e))?,
+                Err(e) => pipeline::wasmgc(cmd, &checked, false).map_err(|_| emitted(e))?,
             }
         } else if numeric
             && bindings.is_none()
@@ -2728,7 +2740,7 @@ fn execute(
                         }
                         Err(e) => {
                             pipeline::record_wasmgc_unsupported(cmd);
-                            return Err(located(e));
+                            return Err(emitted(e));
                         }
                     }
                 }
@@ -2773,7 +2785,7 @@ fn execute(
                     shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
                 )
             })) {
-        Some(backend::numeric_core(&diagnostics.original, &diagnostics.modules).map_err(located)?)
+        Some(backend::numeric_core(&diagnostics.original, &diagnostics.modules).map_err(emitted)?)
     } else {
         None
     };
@@ -3065,13 +3077,18 @@ fn execute(
             .map(ExitCode::from);
         }
         #[cfg(not(target_family = "wasm"))]
+        // Derivatives always take the emitter for closed packages, as wasip2 does.
+        let package = target == Some("wasip2")
+            || matches!(target, Some("wasm") | None)
+                && backend::differentiates(&diagnostics.original);
+        #[cfg(not(target_family = "wasm"))]
         let result = backend::compile(
             specialized.as_ref(),
             &checked,
             // The WASI emitter understands the original syntax. Seed-only
             // rewrites such as Http.post -> Http.request would change its
             // operation names and source spans.
-            if target == Some("wasip2") {
+            if package {
                 &diagnostics.original
             } else {
                 core_sources
@@ -3087,6 +3104,12 @@ fn execute(
             tests.timeout_ms,
             &input.args,
         );
+        #[cfg(not(target_family = "wasm"))]
+        let result = if package {
+            result.map_err(emitted)
+        } else {
+            result
+        };
         #[cfg(not(target_family = "wasm"))]
         {
             let backend = target.unwrap_or("wasm");

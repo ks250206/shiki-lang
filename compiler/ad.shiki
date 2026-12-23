@@ -24,6 +24,7 @@ module ad
 
 import ir
 import ir.{Ty, Op}
+import ad_flow
 import ad_runtime
 import cfg
 import dump
@@ -37,7 +38,8 @@ pub struct Failure { pub span: ir.Span, pub feature: String }
 // A function value of a type in `lifts` can be the callback of a derivative
 // or captured by one, so it needs a way to its tracked copy, whose type is
 // the value. `lifters` has, by function and type (`lifter_key`), a function
-// from the closure environment to that copy.
+// from the closure environment to that copy. A closure without one never
+// becomes a callback (`ad_flow`).
 pub struct Output {
   pub program: ir.Program,
   pub lifts: Map[String, Ty],
@@ -68,6 +70,7 @@ struct Cx {
   helpers: Map[String, Int],
   // Every function value that the input creates.
   closures: Array[(Int, Ty)],
+  flow: ad_flow.Flow,
   lifts: Map[String, Ty],
   lifters: Map[String, Int],
 }
@@ -540,7 +543,7 @@ fn request_lift(start: Cx, at: ir.Span, t: Ty) -> Result[Cx, Failure] {
   }
   let mut cx = Cx { lifts: start.lifts.insert(key, tracked(start, t)), ..start }
   for (id, ty) in start.closures {
-    if ty == t { cx = lifter(cx, id, t)?.0 }
+    if ty == t && start.flow.lifted.contains(id) { cx = lifter(cx, id, t)?.0 }
   }
   Ok(cx)
 }
@@ -669,6 +672,39 @@ fn derivative(start: Cx, at: ir.Span, name: String, input: Ty, callback: Ty, res
   Ok((set_blocks(cx, id, cfg.finish(s24, at, ir.Exit.Return(err)).blocks), id))
 }
 
+// Whether the number of scalars in a gradient input depends on its value.
+fn grows(cx: Cx, t: Ty) -> Bool {
+  match t {
+    Ty.Array(_) => true,
+    Ty.Adt(id, args) => field_lists(cx.p.adts[id].shape).iter().any(fn(fs: Array[ir.Field]) { fs.iter().any(fn(f: ir.Field) { grows(cx, verify.subst(f.ty, args)) }) }),
+    _ => false,
+  }
+}
+
+fn count(cx: Cx, state: cfg.State, at: ir.Span, t: Ty, x: Int) -> (cfg.State, Int) {
+  match t {
+    Ty.Array(_) => cfg.emit(state, at, Ty.Int, Op.Length(x)),
+    Ty.Tensor(_, axes) => cfg.emit(state, at, Ty.Int, int_literal(size(axes))),
+    Ty.Adt(id, args) => {
+      let (first, zero) = cfg.emit(state, at, Ty.Int, int_literal(0))
+      let mut s = first
+      let mut n = zero
+      for fs in field_lists(cx.p.adts[id].shape) {
+        for (k, f) in fs.iter().enumerate() {
+          let ft = verify.subst(f.ty, args)
+          let (s1, v) = cfg.emit(s, at, ft, Op.Field(x, k))
+          let (s2, part) = count(cx, s1, at, ft, v)
+          let (s3, total) = cfg.emit(s2, at, Ty.Int, Op.CheckedAdd(n, part))
+          s = s3
+          n = total
+        }
+      }
+      (s, n)
+    },
+    _ => cfg.emit(state, at, Ty.Int, int_literal(1)),
+  }
+}
+
 // The same from code outside every derivative, on plain values. When the
 // callback is the closure `known`, its environment replaces it, and the plain
 // function may turn out to have no other use.
@@ -684,6 +720,19 @@ fn outermost(start: Cx, at: ir.Span, name: String, ts: Array[Ty], known: Option[
   let (added, id) = add_function(start, placeholder(start, name.substring(3, name.len()).unwrap(), at, params, result))
   let mut cx = Cx { helpers: added.helpers.insert(key, id), ..added }
   let mut s = body(at, params)
+  if grows(cx, ts[0]) {
+    // Refuse too many numbers before the lift allocates a node for each.
+    let (s1, n) = count(cx, s, at, ts[0], 0)
+    let (s2, limit) = cfg.emit(s1, at, Ty.Int, int_literal(65536))
+    let (s3, over) = cfg.emit(s2, at, Ty.Bool, Op.Compare("gt", n, limit))
+    let (s4, bad) = add_block(s3, at, [])
+    let (s5, run) = add_block(s4, at, [])
+    s = enter(cfg.finish(s5, at, ir.Exit.Branch(over, cfg.plain(bad), cfg.plain(run))), bad)
+    let (s6, code) = cfg.emit(s, at, Ty.Int, int_literal(6))
+    let (s7, message) = cfg.emit(s6, at, Ty.String, runtime_call(cx, "ad_message", [code]))
+    let (s8, err) = cfg.emit(s7, at, result, Op.Variant(1, [message]))
+    s = enter(cfg.finish(s8, at, ir.Exit.Return(err)), run)
+  }
   let mut args: Array[Int] = []
   for (i, t) in ts.iter().enumerate() {
     if i == 1 {
@@ -929,6 +978,27 @@ fn undifferentiated(name: String) -> Bool {
   (name.starts_with("<prelude>::f64_") || name.starts_with("std::wasmgc_prelude::f64_")) && !name.contains("::f64_clamp")
 }
 
+// The plain Fourier transform `id` as a function value for the runtime.
+fn transform_value(start: Edit, id: Int) -> (Edit, Int) {
+  let mut e = start
+  let at = e.at
+  let ty = e.cx.p.functions[e.cx.runtime.get("ad_spectrum").unwrap()].signature.params[2].ty
+  let made = match e.cx.helpers.get("spectrum") {
+    Some(made) => made,
+    None => {
+      let made = e.cx.p.functions.len()
+      let params = [Ty.Environment(made), Ty.Array(Ty.F64), Ty.Bool]
+      let (cx, _) = add_function(e.cx, placeholder(e.cx, "spectrum", at, params, Ty.Array(Ty.F64)))
+      let (s, y) = cfg.emit(body(at, params), at, Ty.Array(Ty.F64), Op.Call(ir.Callee.Direct(id), [1, 2], ir.pure()))
+      let filled = set_blocks(cx, made, cfg.finish(s, at, ir.Exit.Return(y)).blocks)
+      e = Edit { cx: Cx { helpers: filled.helpers.insert("spectrum", made), ..filled }, ..e }
+      made
+    },
+  }
+  let (e1, env) = put(e, Ty.Environment(made), Op.Environment(made, []))
+  put(e1, ty, Op.Closure(made, env))
+}
+
 fn tracked_op(start: Edit, op: Op, ty: Ty) -> Edited {
   let mut e = start
   match op {
@@ -977,6 +1047,10 @@ fn tracked_op(start: Edit, op: Op, ty: Ty) -> Edited {
         let name = e.cx.p.functions[id].signature.item.name
         if undifferentiated(name) {
           return plainly(e, op, ty, !name.ends_with("_signum") && !name.ends_with("_is_infinite"))
+        }
+        if name == "<prelude>::complex_spectrum" {
+          let (next, plain) = transform_value(e, id)
+          return runtime_op_with(next, "ad_spectrum", args.push(plain))
         }
         let (cx, copy) = request_copy(e.cx, id)
         Ok((Edit { cx, ..e }, Op.Call(ir.Callee.Direct(copy), args.push(e.tape), row)))
@@ -1069,7 +1143,7 @@ fn complete(start: Cx, id: Int) -> Result[Cx, Failure] {
 
 fn derivative_name(op: Op) -> Option[String] {
   match op {
-    Op.Intrinsic(name, _) if ["ad.grad", "ad.value_and_grad", "ad.hvp", "ad.second_derivative"].contains(name) => Some(name),
+    Op.Intrinsic(name, _) if ad_flow.callback(op).is_some() => Some(name),
     _ => None,
   }
 }
@@ -1205,7 +1279,7 @@ fn without_closures(f: ir.Function) -> Array[ir.Block] {
   blocks
 }
 
-// Function values are told apart by what a call passes and gets back.
+// A type tells the function values of the tracked copies apart.
 fn call_key(t: Ty) -> Option[String] {
   match t {
     Ty.Function(args, result, _) => Some(dump.ty(Ty.Function(args, result, ir.pure()))),
@@ -1213,21 +1287,11 @@ fn call_key(t: Ty) -> Option[String] {
   }
 }
 
-// The values that an operation may call. Everything else only moves them.
-fn called(op: Op) -> Array[Int] {
-  match op {
-    Op.Call(ir.Callee.Closure(f), _, _) => [f],
-    Op.Handle(a, b, c) => [a, b, c],
-    Op.Perform(_, xs) => xs,
-    Op.Intrinsic(name, xs) => if name == "ad.lift" { [] } else { xs },
-    _ => [],
-  }
-}
-
 // Keep the numbers of the functions that `roots` no longer reach, but not
 // their bodies, which may use what the target has only inside derivatives.
-// The body of a closure is reached when some code calls a value of its type:
-// a callback that only derivatives use needs its tracked copy alone.
+// The body of a closure is reached when some code calls a value that can be
+// that closure: a callback that only derivatives use needs its tracked copy
+// alone.
 fn sealed(cx: Cx, roots: Array[Int]) -> ir.Program {
   let mut seen: Set[Int] = Set.new()
   let mut calls: Set[String] = Set.new()
@@ -1247,18 +1311,23 @@ fn sealed(cx: Cx, roots: Array[Int]) -> ir.Program {
     for b in cx.p.functions[id].blocks {
       for i in b.instructions {
         if let Op.Closure(target, _) = i.op {
-          let key = call_key(i.result.ty).unwrap()
-          if calls.contains(key) { work = work.push(target) } else { waiting = waiting.insert(key, waiting.get(key).unwrap_or([]).push(target)) }
-          if cx.lifts.contains_key(dump.ty(i.result.ty)) { work = work.push(cx.lifters.get(lifter_key(target, i.result.ty)).unwrap()) }
+          if id >= cx.input.len() {
+            let key = call_key(i.result.ty).unwrap()
+            if calls.contains(key) { work = work.push(target) } else { waiting = waiting.insert(key, waiting.get(key).unwrap_or([]).push(target)) }
+          }
+          if cx.lifts.contains_key(dump.ty(i.result.ty)) {
+            if let Some(made) = cx.lifters.get(lifter_key(target, i.result.ty)) { work = work.push(made) }
+          }
         } else {
           work = work.concat(referenced(i.op))
         }
-        for x in called(i.op) {
-          if let Some(key) = call_key(types.get(x).unwrap_or(Ty.Unit)) {
-            if !calls.contains(key) {
-              calls = calls.insert(key)
-              work = work.concat(waiting.get(key).unwrap_or([]))
-            }
+        if id < cx.input.len() {
+          work = work.concat(ad_flow.entered(cx.flow, id, i.op, fn(x: Int) { types.get(x).unwrap() }))
+        } else if let Op.Call(ir.Callee.Closure(f), _, _) = i.op {
+          let key = call_key(types.get(f).unwrap()).unwrap()
+          if !calls.contains(key) {
+            calls = calls.insert(key)
+            work = work.concat(waiting.get(key).unwrap_or([]))
           }
         }
       }
@@ -1328,6 +1397,7 @@ pub fn transform(p: ir.Program, roots: Array[Int]) -> Result[Output, Failure] {
     pending: [],
     helpers: Map.new(),
     closures: closures(p),
+    flow: ad_flow.analyze(p),
     lifts: Map.new(),
     lifters: Map.new(),
   }
@@ -1376,4 +1446,55 @@ fn a_derivative_becomes_plain_calls() {
 fn a_program_without_derivatives_stays_as_it_is() {
   let p = lower.package([("@", "fn main() { let x = 1.0 }\n")]).unwrap()
   assert transform(p, [entry(p)]).unwrap().program == p
+}
+
+// Fusion only runs for a GPU, so no source text gives these operations here.
+@test
+fn a_fused_tensor_operation_is_refused_at_its_place() {
+  let source = "fn main() effects { Console } {\n  let t = Tensor[F64, 1]([2.0])\n  match t.grad(fn(p: Tensor[F64, 1]) { (p * p).sum() }) {\n    Ok(g) => println(g.data()),\n    Err(e) => println(e),\n  }\n}\n"
+  let p = lower.package([("@", source)]).unwrap()
+  for name in ["mul_add", "matmul_bias_relu"] {
+    let mut functions = p.functions
+    let mut place = ir.synthetic()
+    for (i, f) in p.functions.iter().enumerate() {
+      let mut blocks = f.blocks
+      for (k, b) in f.blocks.iter().enumerate() {
+        let mut instructions = b.instructions
+        for (j, one) in b.instructions.iter().enumerate() {
+          if let Op.Intrinsic("tensor.mul", xs) = one.op {
+            let args = if name.starts_with("add_") { xs } else { xs.push(xs[0]) }
+            instructions[j] = ir.Instruction { op: Op.Intrinsic("tensor." + name, args), ..one }
+            place = one.result.span
+          }
+        }
+        blocks[k] = ir.Block { instructions, ..b }
+      }
+      functions[i] = ir.Function { blocks, ..f }
+    }
+    let fused = ir.Program { functions, ..p }
+    let failure = transform(fused, [entry(fused)]).err().unwrap()
+    assert failure.feature == "differentiation of tensor." + name
+    assert failure.span == place
+    assert source.substring(place.start, place.end) == Some("(p * p)")
+  }
+}
+
+@test
+fn only_closures_that_reach_a_derivative_get_a_lifter() {
+  let source = "fn slope(f: fn(F64) -> F64) -> Result[F64, String] { 2.0.grad(f) }\nfn apply(f: fn(F64) -> F64) -> F64 { f(2.0) }\nfn main() effects { Console } {\n  println(slope(fn(x: F64) { x * x }))\n  println(apply(fn(x: F64) { x + x }))\n}\n"
+  let p = lower.package([("@", source)]).unwrap()
+  let out = transform(p, [entry(p)]).unwrap()
+  let mut lifted = 0
+  for (id, ty) in closures(p) {
+    let plain = out.program.functions[id].blocks[0].instructions
+    // The one that a derivative runs loses its plain body, the other keeps it.
+    if out.lifters.contains_key(lifter_key(id, ty)) {
+      lifted += 1
+      assert plain.is_empty()
+    } else {
+      assert !plain.is_empty()
+    }
+  }
+  assert closures(p).len() == 2
+  assert lifted == 1
 }

@@ -22,12 +22,16 @@ pub struct AdTensor { data: Array[F64], nodes: Array[Int] }
 // Each operation holds the one before it.
 pub enum AdOp {
   AdEnd,
-  // Operands a and b with their partials, then the second partials aa, ab, bb.
-  AdStep(AdOp, Int, F64, Int, F64, F64, F64, F64),
+  // Operands a and b with their partials, then a rule and its three numbers.
+  // They give the change of both partials along a direction, see `ad_turn`.
+  AdStep(AdOp, Int, F64, Int, F64, Int, F64, F64, F64),
   // The product of an m by k and a k by n matrix.
   AdProduct(AdOp, AdTensor, AdTensor, Int, Int, Int),
   // An elementwise or row operation: kind, operands, result, row width.
   AdLayer(AdOp, Int, AdTensor, AdTensor, Array[F64], Int),
+  // A discrete Fourier transform of interleaved numbers: the nodes of its
+  // input, whether it is the inverse, and the plain transform.
+  AdSpectrum(AdOp, Array[Int], Bool, fn(Array[F64], Bool) -> Array[F64]),
   // An inner derivative: its tape, the nodes of its input, its result and
   // whether it also returned the value.
   AdNested(AdOp, AdTape, Array[Int], Int, Bool),
@@ -85,14 +89,14 @@ fn ad_reject(t: AdTape, code: Int) {
   if t.live && c[2] == 0 { c[2] = code }
 }
 
-fn ad_record(t: AdTape, y: F64, a: Int, pa: F64, b: Int, pb: F64, aa: F64, ab: F64, bb: F64) -> AdScalar {
+fn ad_record(t: AdTape, y: F64, a: Int, pa: F64, b: Int, pb: F64, rule: Int, aa: F64, ab: F64, bb: F64) -> AdScalar {
   let mut c = t.counts
   if !y.is_finite() { ad_reject(t, 1) }
   if c[0] >= 262144 { ad_reject(t, 3) }
   if c[2] != 0 { return ad_const(y) }
   let node = t.inputs + c[0]
   let mut h = t.head
-  h[0] = AdOp.AdStep(h[0], a, pa, b, pb, aa, ab, bb)
+  h[0] = AdOp.AdStep(h[0], a, pa, b, pb, rule, aa, ab, bb)
   c[0] = c[0] + 1
   c[1] = c[1] + 1
   AdScalar { value: y, node: node }
@@ -100,24 +104,28 @@ fn ad_record(t: AdTape, y: F64, a: Int, pa: F64, b: Int, pb: F64, aa: F64, ab: F
 
 fn ad_unary(t: AdTape, y: F64, x: AdScalar, p: F64, pp: F64) -> AdScalar {
   if x.node < 0 { return ad_const(y) }
-  ad_record(t, y, x.node, p, -1, 0.0, pp, 0.0, 0.0)
+  ad_record(t, y, x.node, p, -1, 0.0, 0, pp, 0.0, 0.0)
+}
+// `rule` and its number in place of a second partial that could underflow.
+fn ad_ruled(t: AdTape, y: F64, x: AdScalar, p: F64, rule: Int, z: F64) -> AdScalar {
+  if x.node < 0 { return ad_const(y) }
+  ad_record(t, y, x.node, p, -1, 0.0, rule, z, 0.0, 0.0)
 }
 
 fn ad_binary(t: AdTape, y: F64, a: AdScalar, b: AdScalar, pa: F64, pb: F64, aa: F64, ab: F64, bb: F64) -> AdScalar {
   let ta = a.node >= 0
   let tb = b.node >= 0
   if !ta && !tb { return ad_const(y) }
-  ad_record(t, y, a.node, if ta { pa } else { 0.0 }, b.node, if tb { pb } else { 0.0 }, if ta { aa } else { 0.0 }, if ta && tb { ab } else { 0.0 }, if tb { bb } else { 0.0 })
+  ad_record(t, y, a.node, if ta { pa } else { 0.0 }, b.node, if tb { pb } else { 0.0 }, 0, if ta { aa } else { 0.0 }, if ta && tb { ab } else { 0.0 }, if tb { bb } else { 0.0 })
 }
 
 pub fn ad_add(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { ad_binary(t, a.value + b.value, a, b, 1.0, 1.0, 0.0, 0.0, 0.0) }
 pub fn ad_sub(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { ad_binary(t, a.value - b.value, a, b, 1.0, -1.0, 0.0, 0.0, 0.0) }
 pub fn ad_mul(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { ad_binary(t, a.value * b.value, a, b, b.value, a.value, 0.0, 1.0, 0.0) }
-// Squaring the divisor could underflow although the slopes are finite.
 pub fn ad_div(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
   let y = a.value / b.value
-  let p = -y / b.value
-  ad_binary(t, y, a, b, 1.0 / b.value, p, 0.0, -(1.0 / b.value) / b.value, -(p + p) / b.value)
+  if a.node < 0 && b.node < 0 { return ad_const(y) }
+  ad_record(t, y, a.node, if a.node < 0 { 0.0 } else { 1.0 / b.value }, b.node, if b.node < 0 { 0.0 } else { -y / b.value }, 1, b.value, 0.0, 0.0)
 }
 pub fn ad_neg(x: AdScalar, t: AdTape) -> AdScalar { ad_unary(t, -x.value, x, -1.0, 0.0) }
 
@@ -127,17 +135,13 @@ pub fn ad_abs(x: AdScalar, t: AdTape) -> AdScalar {
 }
 pub fn ad_sqrt(x: AdScalar, t: AdTape) -> AdScalar {
   let y = x.value.sqrt()
-  let p = 0.5 / y
-  ad_unary(t, y, x, p, -p * (p / y))
+  ad_ruled(t, y, x, 0.5 / y, 2, y)
 }
 pub fn ad_exp(x: AdScalar, t: AdTape) -> AdScalar {
   let y = x.value.exp()
   ad_unary(t, y, x, y, y)
 }
-pub fn ad_ln(x: AdScalar, t: AdTape) -> AdScalar {
-  let p = 1.0 / x.value
-  ad_unary(t, x.value.ln(), x, p, -p / x.value)
-}
+pub fn ad_ln(x: AdScalar, t: AdTape) -> AdScalar { ad_ruled(t, x.value.ln(), x, 1.0 / x.value, 3, x.value) }
 pub fn ad_sin(x: AdScalar, t: AdTape) -> AdScalar {
   let y = x.value.sin()
   if x.node < 0 { return ad_const(y) }
@@ -242,10 +246,7 @@ fn ad_power(x: F64, n: F64) -> F64 {
 }
 fn ad_log2_value(x: F64) -> F64 { ad_log_value(x, 2.0, 0.6931471805599453) }
 fn ad_log10_value(x: F64) -> F64 { ad_log_value(x, 10.0, 2.302585092994046) }
-fn ad_log(t: AdTape, x: AdScalar, y: F64, scale: F64) -> AdScalar {
-  let p = 1.0 / (x.value * scale)
-  ad_unary(t, y, x, p, -p / x.value)
-}
+fn ad_log(t: AdTape, x: AdScalar, y: F64, scale: F64) -> AdScalar { ad_ruled(t, y, x, 1.0 / (x.value * scale), 3, x.value) }
 pub fn ad_log2(x: AdScalar, t: AdTape) -> AdScalar { ad_log(t, x, ad_log2_value(x.value), 0.6931471805599453) }
 pub fn ad_log10(x: AdScalar, t: AdTape) -> AdScalar { ad_log(t, x, ad_log10_value(x.value), 2.302585092994046) }
 
@@ -297,8 +298,11 @@ pub fn ad_atan2(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
   ad_binary(t, a.value.atan2(b.value), a, b, pa, pb, 2.0 * pa * pb, (x * x - z * z) / (r * r) / scale / scale, -2.0 * pa * pb)
 }
 fn ad_hypot_value(a: F64, b: F64) -> F64 {
+  // An infinite side decides even against NaN, which `max` would drop.
   let s = a.abs().max(b.abs())
-  if s == 0.0 || !s.is_finite() { return s }
+  if s == 1.0 / 0.0 { return s }
+  if a.is_nan() || b.is_nan() { return 0.0 / 0.0 }
+  if s == 0.0 { return 0.0 }
   s * ((a / s) * (a / s) + (b / s) * (b / s)).sqrt()
 }
 pub fn ad_hypot(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
@@ -481,7 +485,8 @@ fn ad_layer_value(kind: Int, a: Array[F64], b: Array[F64], w: Int) -> Array[F64]
       }
       for j in from..<(from + w) { out[j] = out[j] / sum }
     } else {
-      let mut sum = 0.0
+      // The identity of addition is -0.0: the sum of [-0.0] keeps its sign.
+      let mut sum = -0.0
       for j in from..<(from + w) { sum = sum + a[j] }
       out[row] = if kind == 10 { sum / w.to_f64() } else { sum }
     }
@@ -506,6 +511,25 @@ fn ad_layer(kind: Int, a: AdTensor, b: AdTensor, w: Int, narrow: Bool, t: AdTape
 }
 pub fn ad_zip(kind: Int, a: AdTensor, b: AdTensor, narrow: Bool, t: AdTape) -> AdTensor { ad_layer(kind, a, b, 1, narrow, t) }
 pub fn ad_each(kind: Int, a: AdTensor, w: Int, narrow: Bool, t: AdTape) -> AdTensor { ad_layer(kind, a, AdTensor { data: [], nodes: [] }, w, narrow, t) }
+
+// The transform is linear, so one operation holds for every input, zeros too.
+pub fn ad_spectrum(xs: Array[AdScalar], inverse: Bool, transform: fn(Array[F64], Bool) -> Array[F64], t: AdTape) -> Array[AdScalar] {
+  let values = transform(ad_values(xs), inverse)
+  let mut nodes = ad_ints(xs.len())
+  let mut tracked = false
+  for i in 0..<xs.len() {
+    nodes[i] = xs[i].node
+    if xs[i].node >= 0 { tracked = true }
+  }
+  let ids = if tracked { ad_reserve(t, values.len(), 0) } else { [] }
+  if ids.len() > 0 {
+    let mut h = t.head
+    h[0] = AdOp.AdSpectrum(h[0], nodes, inverse, transform)
+  }
+  let mut out = ad_scalars(values.len())
+  for i in 0..<values.len() { out[i] = AdScalar { value: values[i], node: if ids.len() > 0 { ids[i] } else { -1 } } }
+  out
+}
 
 // ---- replaying a direction -----------------------------------------------------
 
@@ -584,9 +608,10 @@ fn ad_replay(t: AdTape, d: Array[F64]) -> Int {
     ops[count - 1 - i] = op
     op = match op {
       AdOp.AdEnd => op,
-      AdOp.AdStep(prev, _, _, _, _, _, _, _) => prev,
+      AdOp.AdStep(prev, _, _, _, _, _, _, _, _) => prev,
       AdOp.AdProduct(prev, _, _, _, _, _) => prev,
       AdOp.AdLayer(prev, _, _, _, _, _) => prev,
+      AdOp.AdSpectrum(prev, _, _, _) => prev,
       AdOp.AdNested(prev, _, _, _, _) => prev,
     }
   }
@@ -595,7 +620,7 @@ fn ad_replay(t: AdTape, d: Array[F64]) -> Int {
   for i in 0..<count {
     match ops[i] {
       AdOp.AdEnd => {},
-      AdOp.AdStep(_, a, pa, b, pb, _, _, _) => {
+      AdOp.AdStep(_, a, pa, b, pb, _, _, _, _) => {
         tangent[at] = (if a < 0 { 0.0 } else { d[a] * pa }) + (if b < 0 { 0.0 } else { d[b] * pb })
         at = at + 1
       },
@@ -615,6 +640,13 @@ fn ad_replay(t: AdTape, d: Array[F64]) -> Int {
         }
         for j in 0..<out.len() { tangent[at + j] = dy[j] }
         at = at + out.len()
+      },
+      AdOp.AdSpectrum(_, nodes, inverse, transform) => {
+        let mut dx = ad_floats(nodes.len())
+        for j in 0..<nodes.len() { if nodes[j] >= 0 { dx[j] = d[nodes[j]] } }
+        let dy = transform(dx, inverse)
+        for j in 0..<dy.len() { tangent[at + j] = dy[j] }
+        at = at + dy.len()
       },
       AdOp.AdNested(_, _, _, _, _) => return 2,
     }
@@ -639,10 +671,26 @@ fn ad_any(l: AdLanes, from: Int, count: Int, step: Int) -> Bool {
   false
 }
 
-// How a slope changes along the direction. A replayed inner derivative has
-// inactive inputs, where a singular second partial contributes zero.
+// The change p dx + q dy of a slope along the direction. A replayed inner
+// derivative has inactive inputs, where a singular second partial contributes
+// zero.
 fn ad_change(p: F64, dx: F64, q: F64, dy: F64, strict: Bool) -> F64 {
   (if strict || dx != 0.0 { p * dx } else { 0.0 }) + (if strict || dy != 0.0 { q * dy } else { 0.0 })
+}
+
+// The change of the slope `p` in the left or right operand of a step, along
+// the direction (u, v) that moves the result by dy. A quotient, a root and a
+// logarithm divide the direction step by step: their second partials alone can
+// underflow or overflow although the product is an ordinary number.
+fn ad_turn(rule: Int, right: Bool, p: F64, u: F64, v: F64, dy: F64, aa: F64, ab: F64, bb: F64, strict: Bool) -> F64 {
+  if rule == 0 { return if right { ad_change(ab, u, bb, v, strict) } else { ad_change(aa, u, ab, v, strict) } }
+  if !strict && u == 0.0 && v == 0.0 { return 0.0 }
+  // y = a / b, with b in aa.
+  if rule == 1 { return if right { -(dy + p * v) / aa } else { -(v / aa) / aa } }
+  // y = sqrt(a), with y in aa.
+  if rule == 2 { return -p * (dy / aa) }
+  // y = ln(a) in any base, with a in aa.
+  -dy / aa
 }
 
 fn ad_step_back(g: AdLanes, h: AdLanes, end: Int, node: Int, p: F64, change: F64, second: Bool) -> Int {
@@ -726,10 +774,12 @@ fn ad_layer_back(to: AdLanes, g: AdLanes, end: Int, kind: Int, a: AdTensor, b: A
     } else {
       dx = ad_softmax_pull(out, seed, w)
     }
-    for i in 0..<out.len() {
-      if ad_any(g, end + i / w * w, w, 1) {
-        let e = ad_accumulate(to, a.nodes[i], dx[i])
-        if e != 0 { return e }
+    for row in 0..<(out.len() / w) {
+      if ad_any(g, end + row * w, w, 1) {
+        for i in (row * w)..<(row * w + w) {
+          let e = ad_accumulate(to, a.nodes[i], dx[i])
+          if e != 0 { return e }
+        }
       }
     }
     return 0
@@ -751,6 +801,22 @@ fn ad_layer_back(to: AdLanes, g: AdLanes, end: Int, kind: Int, a: AdTensor, b: A
         }
       }
     }
+  }
+  0
+}
+
+// The adjoint of the transform is n times its inverse, and that of the inverse
+// is the transform divided by n.
+fn ad_spectrum_back(g: AdLanes, end: Int, nodes: Array[Int], inverse: Bool, transform: fn(Array[F64], Bool) -> Array[F64]) -> Int {
+  let count = nodes.len()
+  if !ad_any(g, end, count, 1) { return 0 }
+  let mut seed = ad_floats(count)
+  for i in 0..<count { seed[i] = g.value[end + i] }
+  let back = transform(seed, !inverse)
+  let n = (count / 2).to_f64()
+  for i in 0..<count {
+    let e = ad_accumulate(g, nodes[i], if inverse { back[i] / n } else { back[i] * n })
+    if e != 0 { return e }
   }
   0
 }
@@ -789,13 +855,14 @@ fn ad_backward(t: AdTape, root: Int, g: AdLanes, h: AdLanes, d: Array[F64], seed
   while e == 0 {
     match op {
       AdOp.AdEnd => return 0,
-      AdOp.AdStep(prev, a, pa, b, pb, aa, ab, bb) => {
+      AdOp.AdStep(prev, a, pa, b, pb, rule, aa, ab, bb) => {
         end = end - 1
         if g.seen[end] {
           let da = if second && a >= 0 { d[a] } else { 0.0 }
           let db = if second && b >= 0 { d[b] } else { 0.0 }
-          e = ad_step_back(g, h, end, a, pa, ad_change(aa, da, ab, db, strict), second)
-          if e == 0 { e = ad_step_back(g, h, end, b, pb, ad_change(ab, da, bb, db, strict), second) }
+          let dy = if second { d[end] } else { 0.0 }
+          e = ad_step_back(g, h, end, a, pa, if second { ad_turn(rule, false, pa, da, db, dy, aa, ab, bb, strict) } else { 0.0 }, second)
+          if e == 0 { e = ad_step_back(g, h, end, b, pb, if second { ad_turn(rule, true, pb, da, db, dy, aa, ab, bb, strict) } else { 0.0 }, second) }
         }
         op = prev
       },
@@ -815,6 +882,12 @@ fn ad_backward(t: AdTape, root: Int, g: AdLanes, h: AdLanes, d: Array[F64], seed
           if e == 0 { e = ad_layer_back(h, g, end, kind, a, b, out, w, d) }
         }
         if e == 0 { e = ad_layer_back(g, g, end, kind, a, b, out, w, []) }
+        op = prev
+      },
+      AdOp.AdSpectrum(prev, nodes, inverse, transform) => {
+        end = end - nodes.len()
+        if second { e = ad_spectrum_back(h, end, nodes, inverse, transform) }
+        if e == 0 { e = ad_spectrum_back(g, end, nodes, inverse, transform) }
         op = prev
       },
       AdOp.AdNested(prev, child, base, inner, value) => {

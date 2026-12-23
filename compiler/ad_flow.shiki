@@ -1,0 +1,509 @@
+module ad_flow
+
+// The closures that each function value of a program can be (ADR 0370).
+//
+// `ad.shiki` needs a second way into a closure only when the closure can be
+// the callback of a derivative, or something such a callback captures. The
+// type of a function value cannot tell: `fn(F64) -> F64` is the type of many
+// callbacks that no derivative sees.
+//
+// The analysis follows values through block arguments, calls, results and
+// captures, and through fields by the type of their container. Everything
+// else, such as an array element or an operand of an unknown operation,
+// shares one place per function type. So a set can be too large, never too
+// small.
+
+import ir
+import ir.{Ty, Op}
+import dump
+import verify
+
+pub struct Flow {
+  p: ir.Program,
+  // The first node of the values of each function. Named places follow.
+  base: Array[Int],
+  names: Map[String, Int],
+  next: Int,
+  // ADTs with a function somewhere inside.
+  marked: Array[Bool],
+  targets: Map[Int, Array[Int]],
+  found: Map[Int, Set[Int]],
+  // Function values that a derivative receives or makes out of nothing it
+  // can follow, and closures whose captures it lifts for sure.
+  wanted: Array[Int],
+  known: Array[Int],
+  // Every closure that a derivative can lift.
+  pub lifted: Set[Int],
+}
+
+// The callback of a derivative.
+pub fn callback(op: Op) -> Option[Int] {
+  match op {
+    Op.Intrinsic(name, xs) if ["ad.grad", "ad.value_and_grad", "ad.hvp", "ad.second_derivative"].contains(name) => Some(xs[1]),
+    _ => None,
+  }
+}
+
+fn is_function(t: Ty) -> Bool {
+  match t {
+    Ty.Function(_, _, _) => true,
+    _ => false,
+  }
+}
+
+fn carries(marked: Array[Bool], t: Ty) -> Bool {
+  match t {
+    Ty.Function(_, _, _) => true,
+    Ty.Array(e) => carries(marked, e),
+    Ty.Slice(e) => carries(marked, e),
+    Ty.Adt(id, args) => marked[id] || args.iter().any(fn(a: Ty) { carries(marked, a) }),
+    _ => false,
+  }
+}
+
+fn field_types(s: ir.Shape) -> Array[Array[Ty]] {
+  let lists = match s {
+    ir.Shape.Record(fs) => [fs],
+    ir.Shape.Enum(vs) => vs.iter().map(fn(v: ir.Variant) { v.fields }).collect(),
+  }
+  lists.iter().map(fn(fs: Array[ir.Field]) { fs.iter().map(fn(f: ir.Field) { f.ty }).collect() }).collect()
+}
+
+fn mark(p: ir.Program) -> Array[Bool] {
+  let mut marked: Array[Bool] = []
+  for _ in p.adts { marked = marked.push(false) }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (i, a) in p.adts.iter().enumerate() {
+      if marked[i] { continue }
+      for ts in field_types(a.shape) {
+        for t in ts {
+          if !marked[i] && carries(marked, t) {
+            marked[i] = true
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  marked
+}
+
+// A function value fits a type with a larger row, so rows do not count.
+fn bare(t: Ty) -> Ty {
+  match t {
+    Ty.Function(args, r, _) => Ty.Function(args.iter().map(bare).collect(), bare(r), ir.pure()),
+    Ty.Array(e) => Ty.Array(bare(e)),
+    Ty.Slice(e) => Ty.Slice(bare(e)),
+    Ty.Adt(id, args) => Ty.Adt(id, args.iter().map(bare).collect()),
+    Ty.Dyn(id, args) => Ty.Dyn(id, args.iter().map(bare).collect()),
+    _ => t,
+  }
+}
+
+fn key(t: Ty) -> String { dump.ty(bare(t)) }
+
+// ---- places ------------------------------------------------------------------
+
+fn place(g: Flow, name: String) -> (Flow, Int) {
+  if let Some(id) = g.names.get(name) {
+    return (g, id)
+  }
+  (Flow { names: g.names.insert(name, g.next), next: g.next + 1, ..g }, g.next)
+}
+
+fn anywhere(g: Flow, t: Ty) -> (Flow, Int) { place(g, "any " + key(t)) }
+fn result_of(g: Flow, function: Int) -> (Flow, Int) { place(g, "result " + function.to_string()) }
+fn capture_of(g: Flow, function: Int, k: Int) -> (Flow, Int) { place(g, "capture " + function.to_string() + " " + k.to_string()) }
+fn field_of(g: Flow, container: Ty, variant: Int, k: Int) -> (Flow, Int) { place(g, "field " + key(container) + " " + variant.to_string() + " " + k.to_string()) }
+// What a call through a value of this function type passes and gets back.
+fn passed(g: Flow, t: Ty, k: Int) -> (Flow, Int) { place(g, "passed " + key(t) + " " + k.to_string()) }
+fn returned(g: Flow, t: Ty) -> (Flow, Int) { place(g, "returned " + key(t)) }
+
+fn edge(g: Flow, from: Int, to: Int) -> Flow { Flow { targets: g.targets.insert(from, g.targets.get(from).unwrap_or([]).push(to)), ..g } }
+
+fn value(g: Flow, function: Int, x: Int) -> Int { g.base[function] + x }
+fn param(g: Flow, function: Int, k: Int) -> Option[Int] { g.p.functions[function].blocks.get(0).and_then(fn(b: ir.Block) { b.params.get(k) }).map(fn(d: ir.Definition) { g.base[function] + d.id }) }
+
+// The places of the function values inside a value of type `t`.
+fn inside(start: Flow, t: Ty, visited: Set[String]) -> (Flow, Array[Int], Set[String]) {
+  let mut g = start
+  let mut out: Array[Int] = []
+  let mut seen = visited
+  if !carries(g.marked, t) {
+    return (g, out, seen)
+  }
+  match t {
+    Ty.Array(e) | Ty.Slice(e) => {
+      if is_function(e) {
+        let (next, id) = anywhere(g, e)
+        return (next, [id], seen)
+      }
+      return inside(g, e, seen)
+    },
+    Ty.Adt(id, args) => {
+      let name = key(t)
+      if seen.contains(name) {
+        return (g, out, seen)
+      }
+      seen = seen.insert(name)
+      for (v, ts) in field_types(g.p.adts[id].shape).iter().enumerate() {
+        for (k, declared) in ts.iter().enumerate() {
+          let ft = verify.subst(declared, args)
+          if is_function(ft) {
+            let (next, at) = field_of(g, t, v, k)
+            g = next
+            out = out.push(at)
+          } else {
+            let (next, more, now) = inside(g, ft, seen)
+            g = next
+            out = out.concat(more)
+            seen = now
+          }
+        }
+      }
+    },
+    _ => {},
+  }
+  (g, out, seen)
+}
+
+// ---- constraints ----------------------------------------------------------------
+
+// Code outside of the program, or a dispatch that nothing here resolves, can
+// call the function.
+fn open(start: Flow, function: Int) -> Flow {
+  let mut g = start
+  let f = g.p.functions[function]
+  for (k, q) in f.signature.params.iter().enumerate() {
+    if is_function(q.ty) {
+      if let Some(to) = param(g, function, k) {
+        let (next, from) = anywhere(g, q.ty)
+        g = edge(next, from, to)
+      }
+    }
+  }
+  if is_function(f.signature.result) {
+    let (a, from) = result_of(g, function)
+    let (b, to) = anywhere(a, f.signature.result)
+    g = edge(b, from, to)
+  }
+  g
+}
+
+fn jump(start: Flow, function: Int, types: Map[Int, Ty], e: ir.Edge) -> Flow {
+  let mut g = start
+  let params = g.p.functions[function].blocks[e.target].params
+  let skip = params.len() - e.args.len()
+  for (k, x) in e.args.iter().enumerate() {
+    if types.get(x).map(is_function).unwrap_or(false) { g = edge(g, value(g, function, x), value(g, function, params[skip + k].id)) }
+  }
+  g
+}
+
+fn operation(start: Flow, function: Int, types: Map[Int, Ty], made: Map[Int, Int], i: ir.Instruction) -> Flow {
+  let mut g = start
+  let r = value(g, function, i.result.id)
+  let gives = is_function(i.result.ty)
+  let ty = fn(x: Int) { types.get(x).unwrap() }
+  let functional = fn(x: Int) { is_function(types.get(x).unwrap()) }
+  match i.op {
+    Op.Closure(target, _) => {
+      g = Flow { found: g.found.insert(r, Set.new().insert(target)), ..g }
+      if let Ty.Function(args, result, _) = i.result.ty {
+        for (k, a) in args.iter().enumerate() {
+          if is_function(a) {
+            if let Some(to) = param(g, target, k + 1) {
+              let (next, from) = passed(g, i.result.ty, k)
+              g = edge(next, from, to)
+            }
+          }
+        }
+        if is_function(result) {
+          let (a, from) = result_of(g, target)
+          let (b, to) = returned(a, i.result.ty)
+          g = edge(b, from, to)
+        }
+      }
+    },
+    Op.Environment(target, xs) => {
+      for (k, x) in xs.iter().enumerate() {
+        if functional(x) {
+          let (next, to) = capture_of(g, target, k)
+          g = edge(next, value(g, function, x), to)
+        }
+      }
+    },
+    Op.Capture(env, k) if gives => {
+      match ty(env) {
+        Ty.Environment(target) => {
+          let (next, from) = capture_of(g, target, k)
+          g = edge(next, from, r)
+        },
+        _ => {},
+      }
+    },
+    Op.Record(fields) => {
+      for (k, x) in fields {
+        if functional(x) {
+          let (next, to) = field_of(g, i.result.ty, 0, k)
+          g = edge(next, value(g, function, x), to)
+        }
+      }
+    },
+    Op.Field(x, k) if gives => {
+      let (next, from) = field_of(g, ty(x), 0, k)
+      g = edge(next, from, r)
+    },
+    Op.Variant(v, xs) => {
+      for (k, x) in xs.iter().enumerate() {
+        if functional(x) {
+          let (next, to) = field_of(g, i.result.ty, v, k)
+          g = edge(next, value(g, function, x), to)
+        }
+      }
+    },
+    Op.Call(ir.Callee.Direct(target), args, _) if !g.p.functions[target].blocks.is_empty() => {
+      for (k, x) in args.iter().enumerate() {
+        if functional(x) {
+          if let Some(to) = param(g, target, k) { g = edge(g, value(g, function, x), to) }
+        }
+      }
+      if gives {
+        let (next, from) = result_of(g, target)
+        g = edge(next, from, r)
+      }
+    },
+    Op.Call(ir.Callee.Closure(f), args, _) => {
+      for (k, x) in args.iter().enumerate() {
+        if functional(x) {
+          let (next, to) = passed(g, ty(f), k)
+          g = edge(next, value(g, function, x), to)
+        }
+      }
+      if gives {
+        let (next, from) = returned(g, ty(f))
+        g = edge(next, from, r)
+      }
+    },
+    op => {
+      if let Op.MakeDyn(_, methods) = op {
+        for m in methods { g = open(g, m) }
+      }
+      let site = callback(op)
+      for x in verify.operands(op) {
+        if functional(x) && site != Some(x) {
+          let (next, to) = anywhere(g, ty(x))
+          g = edge(next, value(g, function, x), to)
+        }
+      }
+      if gives {
+        let (next, from) = anywhere(g, i.result.ty)
+        g = edge(next, from, r)
+      }
+      // A derivative lifts the plain result of these.
+      let plain = match op {
+        Op.Intrinsic(_, _) | Op.Perform(_, _) => true,
+        _ => false,
+      }
+      if plain && carries(g.marked, i.result.ty) {
+        let (next, places, _) = inside(g, i.result.ty, Set.new())
+        g = Flow { wanted: next.wanted.concat(places).concat(if gives { [r] } else { [] }), ..next }
+      }
+      if let Some(f) = site {
+        g = match made.get(f) {
+          Some(target) => Flow { known: g.known.push(target), ..g },
+          None => Flow { wanted: g.wanted.push(value(g, function, f)), ..g },
+        }
+      }
+    },
+  }
+  g
+}
+
+fn exit(start: Flow, function: Int, types: Map[Int, Ty], x: ir.Exit) -> Flow {
+  match x {
+    ir.Exit.Return(v) => if types.get(v).map(is_function).unwrap_or(false) {
+      let (g, to) = result_of(start, function)
+      edge(g, value(g, function, v), to)
+    } else { start },
+    ir.Exit.Jump(e) => jump(start, function, types, e),
+    ir.Exit.TailJump(e) => jump(start, function, types, e),
+    ir.Exit.Branch(_, a, b) => jump(jump(start, function, types, a), function, types, b),
+    ir.Exit.Switch(v, cases, default) => {
+      let mut g = start
+      for c in cases {
+        let params = g.p.functions[function].blocks[c.edge.target].params
+        for k in 0..<(params.len() - c.edge.args.len()) {
+          if is_function(params[k].ty) {
+            let (next, from) = field_of(g, types.get(v).unwrap(), c.variant, k)
+            g = edge(next, from, value(g, function, params[k].id))
+          }
+        }
+        g = jump(g, function, types, c.edge)
+      }
+      match default {
+        Some(e) => jump(g, function, types, e),
+        None => g,
+      }
+    },
+    _ => start,
+  }
+}
+
+fn relevant(marked: Array[Bool], f: ir.Function) -> Bool {
+  f.blocks.iter().any(fn(b: ir.Block) {
+    b.params.iter().any(fn(d: ir.Definition) { carries(marked, d.ty) }) || b.instructions.iter().any(fn(i: ir.Instruction) { carries(marked, i.result.ty) || callback(i.op).is_some() })
+  })
+}
+
+fn constraints(start: Flow, function: Int) -> Flow {
+  let mut g = start
+  let f = g.p.functions[function]
+  if f.declaration.is_some() || f.blocks.is_empty() { g = open(g, function) }
+  if !relevant(g.marked, f) {
+    return g
+  }
+  let mut types: Map[Int, Ty] = Map.new()
+  let mut made: Map[Int, Int] = Map.new()
+  for b in f.blocks {
+    for d in b.params { types = types.insert(d.id, d.ty) }
+    for i in b.instructions {
+      types = types.insert(i.result.id, i.result.ty)
+      if let Op.Closure(target, _) = i.op { made = made.insert(i.result.id, target) }
+    }
+  }
+  for b in f.blocks {
+    for i in b.instructions { g = operation(g, function, types, made, i) }
+    if let Some(t) = b.terminator { g = exit(g, function, types, t.kind) }
+  }
+  g
+}
+
+// Function values that nothing follows can still be called with, and give,
+// others of that kind.
+fn unknown_calls(start: Flow, types: Array[Ty]) -> Flow {
+  let mut g = start
+  for t in types {
+    if let Ty.Function(args, r, _) = t {
+      for (k, a) in args.iter().enumerate() {
+        if is_function(a) {
+          let (one, from) = anywhere(g, a)
+          let (two, to) = passed(one, t, k)
+          g = edge(two, from, to)
+        }
+      }
+      if is_function(r) {
+        let (one, from) = returned(g, t)
+        let (two, to) = anywhere(one, r)
+        g = edge(two, from, to)
+      }
+    }
+  }
+  g
+}
+
+fn spread(start: Flow) -> Flow {
+  let mut found = start.found
+  let mut work: Array[Int] = []
+  for (node, _) in found.entries() { work = work.push(node) }
+  let mut at = 0
+  while at < work.len() {
+    let here = found.get(work[at]).unwrap()
+    for to in start.targets.get(work[at]).unwrap_or([]) {
+      let old = found.get(to).unwrap_or(Set.new())
+      let mut now = old
+      for c in here { now = now.insert(c) }
+      if now.len() > old.len() {
+        found = found.insert(to, now)
+        work = work.push(to)
+      }
+    }
+    at += 1
+  }
+  Flow { found, ..start }
+}
+
+// A lifted closure takes its captures along.
+fn lift(start: Flow) -> Flow {
+  let mut g = start
+  let mut lifted: Set[Int] = Set.new()
+  let mut done: Set[Int] = Set.new()
+  let mut nodes = g.wanted
+  let mut work = g.known
+  let mut at = 0
+  let mut next_node = 0
+  while at < work.len() || next_node < nodes.len() {
+    if next_node < nodes.len() {
+      for c in g.found.get(nodes[next_node]).unwrap_or(Set.new()) {
+        lifted = lifted.insert(c)
+        work = work.push(c)
+      }
+      next_node += 1
+      continue
+    }
+    let c = work[at]
+    at += 1
+    if done.contains(c) { continue }
+    done = done.insert(c)
+    for (k, t) in g.p.functions[c].captures.iter().enumerate() {
+      if is_function(t) {
+        let (next, from) = capture_of(g, c, k)
+        g = next
+        nodes = nodes.push(from)
+      } else {
+        let (next, places, _) = inside(g, t, Set.new())
+        g = next
+        nodes = nodes.concat(places)
+      }
+    }
+  }
+  Flow { lifted, ..g }
+}
+
+pub fn analyze(p: ir.Program) -> Flow {
+  let mut base: Array[Int] = []
+  let mut next = 0
+  let mut kinds: Map[String, Ty] = Map.new()
+  let marked = mark(p)
+  for f in p.functions {
+    base = base.push(next)
+    let mut last = -1
+    for b in f.blocks {
+      for d in b.params { last = last.max(d.id) }
+      for i in b.instructions {
+        last = last.max(i.result.id)
+        if let Op.Closure(_, _) = i.op { kinds = kinds.insert(key(i.result.ty), i.result.ty) }
+      }
+    }
+    next += last + 1
+  }
+  let mut g = Flow { p, base, names: Map.new(), next, marked, targets: Map.new(), found: Map.new(), wanted: [], known: [], lifted: Set.new() }
+  for id in 0..<p.functions.len() { g = constraints(g, id) }
+  let types: Array[Ty] = kinds.entries().map(fn(e: (String, Ty)) { e.1 }).collect()
+  lift(spread(unknown_calls(g, types)))
+}
+
+// The closures that code outside of the derivatives may enter when a function
+// runs this operation: the callee, or anything an operation without a body
+// receives.
+pub fn entered(g: Flow, function: Int, op: Op, ty: fn(Int) -> Ty) -> Array[Int] {
+  let xs = match op {
+    Op.Call(ir.Callee.Closure(f), _, _) => [f],
+    Op.Handle(_, a, b) => [a, b],
+    Op.Perform(_, xs) => xs,
+    Op.Intrinsic(_, xs) => xs,
+    _ => [],
+  }
+  let mut out: Array[Int] = []
+  for x in xs {
+    let t = ty(x)
+    if !carries(g.marked, t) { continue }
+    let places = if is_function(t) { [value(g, function, x)] } else { inside(g, t, Set.new()).1 }
+    for node in places {
+      for c in g.found.get(node).unwrap_or(Set.new()) { out = out.push(c) }
+    }
+  }
+  out
+}
