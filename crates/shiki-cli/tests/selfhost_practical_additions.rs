@@ -1952,7 +1952,6 @@ fn practical_syntax_in_editors() {
         ask("textDocument/documentSymbol", json!({}))[0]["name"],
         "main"
     );
-    drop(ask);
     drop(input);
     server.wait().unwrap();
 }
