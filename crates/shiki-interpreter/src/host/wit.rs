@@ -56,7 +56,7 @@ impl Grant {
             return Err("WIT type mismatch".into());
         }
         let bytes = read(&self.module, 4 * 1024 * 1024)?;
-        runtime::run(ctrl, &bytes, f, &args[2..], types.get(n))
+        runtime::run(ctrl, &bytes, &interface, f, &args[2..], types.get(n))
     }
 }
 
