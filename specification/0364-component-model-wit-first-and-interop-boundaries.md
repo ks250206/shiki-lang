@@ -1,6 +1,6 @@
 # ADR 0364 — Component Model boundaries: WIT-first builds, imports, resources and hosts
 
-- **Status:** Proposed for Phase 16.0b
+- **Status:** Accepted for Phase 16.0b
   ([#667](https://github.com/ks250206/shiki-lang/issues/667), part of
   [#665](https://github.com/ks250206/shiki-lang/issues/665)). Accepted once
   the independent review required by #667 is complete. Design only.
