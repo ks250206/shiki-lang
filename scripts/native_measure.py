@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+RSS_SOURCE = ("wait4" if hasattr(os, "wait4") else
+              "PeakWorkingSetSize" if sys.platform == "win32" else None)
 
 
 def digest(data):
@@ -27,8 +29,20 @@ def file_digest(path):
     return h.hexdigest()
 
 
+def cpu_name():
+    if sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+        except OSError:
+            pass
+    return platform.processor() or platform.machine()
+
+
 def metadata(profile):
-    cpu = platform.processor() or platform.machine()
+    cpu = cpu_name()
     if sys.platform == "linux" and Path("/proc/cpuinfo").is_file():
         for line in Path("/proc/cpuinfo").read_text().splitlines():
             if line.startswith("model name"):
@@ -45,7 +59,7 @@ def metadata(profile):
              "CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
     return dict(gitSha=sha, platform=platform.platform(), cpu=cpu, cores=os.cpu_count(),
                 profile=profile, flags={k: os.environ.get(k) for k in flags},
-                rssSource="wait4" if hasattr(os, "wait4") else None)
+                rssSource=RSS_SOURCE)
 
 
 def summary(samples):
@@ -54,15 +68,51 @@ def summary(samples):
                 minNs=min(samples, default=None), maxNs=max(samples, default=None))
 
 
-def observed(args, env=None, timeout=None, capture=True):
-    """Wait for this child, never subtract cumulative RUSAGE_CHILDREN maxima."""
+def peak_working_set(child):
+    """Peak RSS of a finished Windows process. Its open handle keeps the counters."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    *((name, ctypes.c_size_t) for name in (
+                        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                        "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                        "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage"))]
+
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    query = ctypes.WinDLL("kernel32").K32GetProcessMemoryInfo
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    if not query(int(child._handle), ctypes.byref(counters), counters.cb):
+        return None
+    return counters.PeakWorkingSetSize or None
+
+
+def kill(child):
+    """End the child. Windows does not end the processes that it started."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child.kill()
+
+
+def observed(args, env=None, timeout=None, capture=True, cwd=None):
+    """Wait for this child, never subtract cumulative RUSAGE_CHILDREN maxima.
+
+    The result of a child that was ended by `timeout` has `timed_out` set."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         start = time.monotonic_ns()
-        with subprocess.Popen(args, env=env, stdout=out if capture else None,
+        with subprocess.Popen(args, env=env, cwd=cwd, stdout=out if capture else None,
                               stderr=err if capture else None) as child:
             rss = None
+            expired = threading.Event()
+
+            def expire():
+                expired.set()
+                kill(child)
+
             if hasattr(os, "wait4"):
-                timer = threading.Timer(timeout, child.kill) if timeout else None
+                timer = threading.Timer(timeout, expire) if timeout else None
                 if timer:
                     timer.start()
                 try:
@@ -73,11 +123,18 @@ def observed(args, env=None, timeout=None, capture=True):
                     if timer:
                         timer.cancel()
             else:
-                child.wait(timeout=timeout)
+                try:
+                    child.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    expire()
+                    child.wait()
             elapsed = time.monotonic_ns() - start
+            if sys.platform == "win32":
+                rss = peak_working_set(child)
         out.seek(0)
         err.seek(0)
         result = subprocess.CompletedProcess(args, child.returncode, out.read(), err.read())
+        result.timed_out = expired.is_set()
         return result, start, elapsed, rss
 
 
@@ -122,7 +179,8 @@ def clean_env():
     }}
 
 
-def build(cli, source, expected, folder, requested, cache, purpose, host):
+def build(cli, source, expected, folder, requested, cache, purpose, host, *,
+          timeout=None, extra_env=None):
     folder.mkdir(parents=True, exist_ok=True)
     exe = folder / ("app.exe" if os.name == "nt" else "app")
     trace = folder / "trace.jsonl"
@@ -132,8 +190,9 @@ def build(cli, source, expected, folder, requested, cache, purpose, host):
                SHIKI_CACHE_DIR=str(folder / "cache"), SHIKI_BUILD_CACHE=str(folder / "cache"))
     if purpose == "counts":
         env["SHIKI_NATIVE_INSTRUMENT"] = "1"
+    env = {k: v for k, v in {**env, **(extra_env or {})}.items() if v is not None}
     result, _, elapsed, rss = observed(
-        [cli, "build", source, "--target", "native", "--pipeline", requested, "-o", exe], env
+        [cli, "build", source, "--target", "native", "--pipeline", requested, "-o", exe], env, timeout
     )
     row = route(trace, requested, result)
     row["cacheEvents"] = [line for line in result.stderr.decode(errors="replace").splitlines()
@@ -143,6 +202,8 @@ def build(cli, source, expected, folder, requested, cache, purpose, host):
         row["reason"] = row["reason"] or row["diagnostic"] or "no executable"
         if row["status"] in ("unverified", "legacy_fallback", "legacy"):
             row["status"] = "build_failed"
+    if getattr(result, "timed_out", False):
+        row.update(status="timeout", reason=f"build exceeded {timeout} s")
     row.update(host, target="native", purpose=purpose, cache=cache,
                input=os.path.relpath(source, ROOT), inputSha256=file_digest(source),
                expectedSha256=digest(expected), outputSha256=None,
@@ -162,17 +223,24 @@ def build(cli, source, expected, folder, requested, cache, purpose, host):
     return row, exe
 
 
-def execute(row, exe, expected, *, warmup=False, timeout=None):
+def execute(row, exe, expected, *, warmup=False, timeout=None, args=(), cwd=None, normalize=None):
     env = clean_env()
     purpose = row["purpose"]
     if purpose == "counts":
         env["SHIKI_NATIVE_COUNTS"] = "full"
     elif purpose == "timing":
         env["SHIKI_NATIVE_TIMINGS"] = "1"
-    result, start, wall, wait_rss = observed([exe], env, timeout)
+    where = {"cwd": cwd} if cwd else {}
+    result, start, wall, wait_rss = observed([exe, *args], env, timeout, **where)
     rss = None
     output = result.stdout.replace(b"\r\n", b"\n")
+    if normalize:
+        output = normalize(output)
     row["outputSha256"] = digest(output)
+    if getattr(result, "timed_out", False):
+        row.update(status="timeout", reason=f"run exceeded {timeout} s",
+                   executionStatus="timeout", outputVerified=False)
+        return False
     if result.returncode or output != expected:
         row["status"] = "execution_failed" if result.returncode else "checksum_mismatch"
         row["reason"] = result.stderr.decode(errors="replace")[-1000:] or repr(output[:200])
@@ -206,7 +274,7 @@ def execute(row, exe, expected, *, warmup=False, timeout=None):
                     row["rssSource"] = "VmHWM"
                 elif sys.platform != "linux" and wait_rss is not None:
                     rss = wait_rss
-                    row["rssSource"] = "wait4"
+                    row["rssSource"] = RSS_SOURCE
                 elapsed = values["shiki_main_ns"]
                 startup = values["shiki_main_start_ns"] - start
                 if elapsed < 0 or elapsed > wall:

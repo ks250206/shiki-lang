@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let count: Int = "three"
+  println(count)
+}
