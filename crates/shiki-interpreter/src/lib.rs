@@ -78,7 +78,9 @@ mod operations;
 mod ownership;
 mod parallel;
 mod parallel_check;
-#[cfg(target_family = "wasm")]
+// The unit tests of the cooperative scheduler also run on the host.
+#[cfg(any(target_family = "wasm", test))]
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code, clippy::type_complexity))]
 mod portable;
 mod pubsub;
 mod queue;

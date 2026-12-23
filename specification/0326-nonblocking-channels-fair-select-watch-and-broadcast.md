@@ -19,8 +19,11 @@ must use `try_send` itself to test and claim capacity atomically.
 | `Channel.select_from(channels, start)` | `(Int, Option[T])` | original index and the same receive result as select |
 
 A channel of capacity 0 is a rendezvous (ADR 0181). There `try_send` is true
-only when a receiver already waits, `try_recv` returns Some only when a
-sender already waits, and `len` is 0 while no cancelled transfer is left.
+only when a receiver already waits. `try_recv` returns Some only when a sender
+already waits, or when a receiver was cancelled after a sender had handed it a
+message: that message stays for the next receive, and `len` counts it.
+Otherwise `len` is 0. `try_send` is also false while an older send waits, even
+if a receiver has not taken that message yet.
 Select treats a channel with a waiting sender as ready in the same scan
 order. `Broadcast.new` and `Semaphore.new` do not accept 0.
 

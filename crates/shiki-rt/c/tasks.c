@@ -626,7 +626,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         break;
     }
     case CHANNEL_NEW:
-        status = shiki_host_v2_channel_new(a.word, &made, &error);
+        status = shiki_host_v2_rendezvous_channel_new(a.word, &made, &error);
         if (!error && !status && !task_handle(f, t, made, CHANNEL, 0)) goto oom;
         break;
     case CHANNEL_SEND:

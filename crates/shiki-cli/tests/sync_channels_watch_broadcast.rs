@@ -66,6 +66,40 @@ fn rendezvous_channels() {
     );
 }
 
+/// Both tasks wait in vain at the same time. The receiver goes on and looks
+/// for the message of the sender: it is delivered, or the sender reports the
+/// deadlock, never both.
+#[test]
+fn a_deadlock_and_a_transfer_exclude_each_other() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("main.shiki");
+    let source = r#"async fn search(empty: Channel[Int], c: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  let _ = await Channel.recv(empty)
+  await Channel.try_recv(c)
+}
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let empty = (await Channel.new[Int](0))?
+  let c = (await Channel.new[Int](0))?
+  for i in 0..<8 {
+    println(await Task.zip(search(empty, c), Channel.send(c, i)))
+  }
+  println(await Channel.try_recv(c))
+  Ok(())
+}"#;
+    fs::write(&file, source).unwrap();
+    for target in ["interpreter", "native", "js"] {
+        let output = success(&file, &["run", "--target", target]);
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!((lines.len(), lines[8]), (9, "Ok(None)"), "{target}");
+        for (i, line) in lines[..8].iter().enumerate() {
+            let sent = format!("(Ok(Some({i})), Ok(()))");
+            let failed =
+                r#"(Ok(None), Err("deadlock: every task is waiting on a channel or lock"))"#;
+            assert!(*line == sent || *line == failed, "{target}: {line}");
+        }
+    }
+}
+
 #[test]
 fn finite_machine() {
     let file = Path::new("tests/fixtures/sync-445-core.shiki");

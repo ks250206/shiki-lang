@@ -19,6 +19,7 @@ use std::{
 
 pub const DEADLOCK: &CStr = c"deadlock: every task is waiting on a channel or lock";
 pub const TIMEOUT: &CStr = c"timeout";
+pub const STOPPED: &CStr = c"timeout or cancellation";
 /// `Http.while_open` is the only scope that ends with a resource.
 const ENDED: &CStr = c"HTTP server closed";
 const STACK: usize = 16 << 20;
@@ -157,6 +158,9 @@ enum Meeting {
     Refused,
     /// A message waits for it among the handoffs of this channel.
     Given(u64),
+    /// It was cancelled while it ran, which withdrew its offer. It may still
+    /// ask for the result.
+    Withdrawn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -469,7 +473,7 @@ impl State {
 
     /// Send at capacity 0. `Ok(true)`: a waiting receiver gets the message.
     /// `Ok(false)`: with `wait` the message is an offer now, else nothing
-    /// happened.
+    /// happened. A cancelled task makes no offer: its cleanup cannot wait.
     pub fn meet(
         &mut self,
         id: u64,
@@ -477,11 +481,16 @@ impl State {
         offer: &Offer,
         wait: bool,
     ) -> Result<bool, &'static CStr> {
+        if wait && self.cancelled(id) {
+            return Err(STOPPED);
+        }
         let receiver = self.receiver(handle);
-        let Some(Body::Channel { bytes, .. }) = self.body(handle) else {
+        let Some(Body::Channel { bytes, offers, .. }) = self.body(handle) else {
             return Ok(false);
         };
+        // An older offer that did not fit goes to a receiver first.
         if let Some(receiver) = receiver
+            && offers.is_empty()
             && *bytes + offer.cost <= LIMIT
         {
             let item = self.accept(handle, offer)?;
@@ -493,6 +502,9 @@ impl State {
         }
         if !wait {
             return Ok(false);
+        }
+        if self.tasks.get(id).is_some_and(|t| t.cancelled) {
+            return Err(STOPPED);
         }
         // Receivers wait although the messages on their way to others use up
         // the bytes: an offer is not charged, so one of them takes this one.
@@ -523,6 +535,7 @@ impl State {
         let result = match task.meeting {
             Meeting::Taken => Ok(true),
             Meeting::Refused => Err(c"channel closed"),
+            Meeting::Withdrawn => Err(STOPPED),
             Meeting::Offered(at) if at == handle => match self.park(id, &[handle]) {
                 Ok(()) => return Some(Ok(false)),
                 Err(text) => {
@@ -612,7 +625,7 @@ impl State {
                     }
                 }
             }
-            Meeting::None | Meeting::Taken | Meeting::Refused => {}
+            Meeting::None | Meeting::Taken | Meeting::Refused | Meeting::Withdrawn => {}
         }
     }
 
@@ -884,9 +897,15 @@ impl State {
             return;
         }
         task.cancelled = true;
-        // A running task may be about to ask for the result of its offer.
-        if task.status != Status::Running {
-            self.withdraw(id);
+        // No partner may choose it from now on. A running task may be about
+        // to ask for the result of its offer, so a decided one stays.
+        match (task.status, task.meeting) {
+            (Status::Running, Meeting::Offered(_)) => {
+                self.withdraw(id);
+                self.task(id).meeting = Meeting::Withdrawn;
+            }
+            (Status::Running, Meeting::Taken | Meeting::Refused) => {}
+            _ => self.withdraw(id),
         }
         let task = self.task(id);
         let grouped = task

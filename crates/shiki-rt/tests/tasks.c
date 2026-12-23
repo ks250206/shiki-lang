@@ -52,7 +52,8 @@ uint32_t shiki_host_v2_executor_open(const ShikiHostV2Callbacks *c, uint32_t n, 
 uint32_t shiki_host_v2_executor_close(uint64_t r) { (void)r; return 0; }
 uint32_t shiki_host_v2_counters(ShikiHostV2Counters *c) { memset(c, 0, sizeof *c); return 0; }
 uint64_t shiki_host_v2_now(void) { return now; }
-uint32_t shiki_host_v2_channel_new(int64_t n, uint64_t *out, const char **e) {
+// Only this constructor permits the provider to keep a message (OFFERED).
+uint32_t shiki_host_v2_rendezvous_channel_new(int64_t n, uint64_t *out, const char **e) {
     (void)n; (void)e; *out = 41; return 0;
 }
 uint32_t shiki_host_v2_channel_send(uint64_t t, uint64_t h, const ShikiHostV2Item *item, uint32_t wait, const char **e) {
@@ -76,6 +77,7 @@ uint32_t shiki_host_v2_atomic_new(int64_t bits, uint64_t *out) { (void)bits; *ou
 // The rest is linked, never called.
 #define UNUSED(name, ...) uint32_t name(__VA_ARGS__) { abort(); }
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+UNUSED(shiki_host_v2_channel_new, int64_t n, uint64_t *o, const char **e)
 UNUSED(shiki_host_v2_task_spawn, uint64_t p, void *d, uint32_t *c)
 UNUSED(shiki_host_v2_task_group, uint64_t p, uint32_t k, uint64_t w, uint64_t n, uint64_t g)
 UNUSED(shiki_host_v2_task_block, uint64_t t)

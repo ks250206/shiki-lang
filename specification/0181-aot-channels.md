@@ -51,7 +51,7 @@ Err("deadlock: every task is waiting on a channel or lock")
 - `select` は 1〜32 本（`Err("expected 1..32 channels")`）。
 - 1 通と 1 本の待ち行列の大きさは 64 KiB まで。大きさの数え方、チャネルを運ぶ値の循環（`cyclic resource ownership`）と深さ 512 の上限（`resource ownership is too deep`）は、インタープリターと同じコード（`ownership.rs`）で数える。インタープリターの `host/sync/storage.rs` はこの共有のコードを使うように書き換えた。動作は変わらない。
 - 閉じたチャネルへの送信は `Err("channel closed")`、閉じて空のチャネルからの受信は `Ok(None)`。2 回目の `close` は `Ok(())`。
-- 待ちは `Task.timeout` の期限、タスク群の取り消し（失敗や `Task.select` の決着）、10 秒の上限で `Err("timeout or cancellation")` になる。ネイティブと WASM にはポリシーがないので、上限は `Task.sleep` と同じ 10 秒に固定である。
+- 待ちは `Task.timeout` の期限、タスク群の取り消し（失敗や `Task.select` の決着）、10 秒の上限で `Err("timeout or cancellation")` になる。この ADR の協調スケジューラーでは、上限は `Task.sleep` と同じ 10 秒に固定である。[ADR 0352](0352-native-task-executor.md) の実行器で動くネイティブの実行ファイルでは、チャネルの待ちに上限がない。
 - 操作の開始時に取り消されていれば、ほかのタスクと同じく `SHK-R009: task cancelled` で止まる。
 
 ### 容量 0 のランデブー
@@ -66,14 +66,18 @@ Err("deadlock: every task is waiting on a channel or lock")
 | `try_recv` | 受け取って `Ok(Some(v))` | `Ok(None)` |
 | `select`・`select_from` | 走査順で最初に送信側が待つチャネルから受け取る | すべてのチャネルで待つ |
 
+`recv`・`try_recv`・`select` は、取り消された受信側が残した値（後述）があれば、送信側が待っていなくてもそれを先に受け取る。
+
 - `try_send` と `try_recv` の戻り値の型は [ADR 0326](0326-nonblocking-channels-fair-select-watch-and-broadcast.md) から変えない。満杯と空は `Err` ではなく、`Ok(false)` と `Ok(None)` で表す。
 - 1 つの受信操作が受け取る値は 1 つだけである。送信側に選ばれた `select` は、その時点でほかのチャネルの待ちから外れる。
 - `Channel.len` は 0 を返す。待っている送信側の値も、選ばれた受信側へ渡す途中の値も数えない。
 - 送信側に選ばれた受信側が、値を受け取る前に取り消されると、値は次に待つ受信側へ渡る。待つ受信側がなければチャネルに残り、次の受信が最初に受け取る。残っている間は `len` に数える。`try_send` が `Ok(true)` を返した値はこの規則で失われない。
 - `close` は待っている送信側を `Err("channel closed")` で、受信側を `Ok(None)` で終わらせる。閉じる前に渡した値は、受信側が取り消されても閉じた後に受け取れる。その途中に来た受信は、値が戻らないと決まるまで待つ。同じ間の `try_recv` は `Ok(None)` を返す。
+- 取り消しは、取り消されたタスクが次に動くときではなく、決まった時点で効く。`Task.select` の決着、タスク群の失敗、`Task.timeout` の期限の後は、待っている側がまだ片付いていなくても、相手はその送受信を選ばない。`defer` の後始末の中の送受信は、後始末の猶予が終わるまで選べる。ネイティブの期限は、実行器がロックの中でタイマーを処理した時点で決まる。ネイティブで取り消しが先に決まった送信は、値を渡さずに `Err("timeout or cancellation")` になる。
 - 待っている送信が取り消されると、値はチャネルから消える。受信側が受け取った後に送信側が取り消された場合、値は渡っているが、送信側には取り消しが報告される。
 - 1 通 64 KiB の上限と、循環・深さの検査は値を差し出した時点で行う。渡す途中の値と残った値の合計も 64 KiB までで、超える `try_send` は `Ok(false)` を返す。待っている送信側の値は合計に数えない。
-- 送信側または受信側だけが残ると、どちらもデッドロックを報告する。受け渡しが成立していた操作は、デッドロックの検出と重なっても成功になる。
+- この上限のために、受信側が待っていても `send` が待つことがある。その間に来た送信は、上限に収まる小さい値でも追い越さない。`send` は後ろに並び、`try_send` は `Ok(false)` を返す。待っている受信側は最も古い送信側の値を受け取る。
+- 送信側または受信側だけが残ると、どちらもデッドロックを報告する。受け渡しが成立していた操作は、デッドロックの検出と重なっても成功になる。待ちが失敗したときは、値の取り下げと受け渡しのどちらが先かをキューのロックの中で決めるので、値が渡ったのに送信側がデッドロックを報告することはない。
 
 [ADR 0289](0289-async-await-and-channel-state-machines.md) の有限の状態機械は、容量 0 を引き続き実行前に拒否する。
 
@@ -100,7 +104,7 @@ Err("deadlock: every task is waiting on a channel or lock")
 ## 対象外とした項目
 
 - **`Mutex`・`Semaphore`・`Atomic`**: ネイティブと WASM では従来どおり `SHK-B001`。`Mutex.with` などはタスクを囲む形で、ロックの待ちとチャネルの待ちをまとめてデッドロックとして数える必要があり、この ADR では扱わない。[ADR 0186](0186-aot-locks-and-atomics.md) で対応した。
-- **ポリシーの `timeout_ms`**: ネイティブと WASM の実行には `--policy` がないので、待ちの上限は 10 秒のまま。
+- **ポリシーの `timeout_ms`**: この ADR の協調スケジューラーは `--policy` を読まないので、待ちの上限は 10 秒のまま。[ADR 0352](0352-native-task-executor.md) の実行器ではチャネルの待ちに上限がなく、`Task.sleep` の上限だけが `timeout_ms` に従う。
 
 ## 互換性
 
@@ -111,5 +115,5 @@ Err("deadlock: every task is waiting on a channel or lock")
 ## 試験
 
 - `tests/conformance/channel-scheduling.shiki`（インタープリター、ネイティブ、WASM で照合）: `Task.timeout` の中の待ち、`select` と遅れて届く値、3 段のパイプライン、すべてのタスクが待つときにどの待ちもデッドロックを報告すること、計算中のタスクがある間は報告しないこと、`Task.all` のワーカーの送受信、デッドロックするタスク群を囲む `Task.timeout`、`Task.select` で負けたタスクの待ち、古いリンクを解放するチャネルの鎖（200 段）。
-- `crates/shiki-cli/tests/fixtures/rendezvous.shiki`（インタープリター、ネイティブ、JavaScript で照合）: 容量 0 の受け渡しを、どちらが先に待つ場合も確かめる。`try_send`・`try_recv`・`select`・`select_from`、取り消し、`close`、デッドロック、64 KiB と循環の上限を含む。渡す途中の取り消しは、`channels.rs` の単体テスト、`shiki-host-providers` の `executor.rs`、`javascript.rs` で順序を固定して確かめる。
+- `crates/shiki-cli/tests/fixtures/rendezvous.shiki`（インタープリター、ネイティブ、JavaScript で照合）: 容量 0 の受け渡しを、どちらが先に待つ場合も確かめる。`try_send`・`try_recv`・`select`・`select_from`、取り消し、`close`、デッドロック、64 KiB と循環の上限を含む。渡す途中の取り消しは、`channels.rs` の単体テスト、`shiki-host-providers` の `executor.rs`、`javascript.rs` で順序を固定して確かめる。協調スケジューラーの取り消しは `portable.rs` の単体テストで確かめる。
 - `crates/shiki-cli/tests/fixtures/channels.shiki` を `backends.rs` の `differential_execution` に加え、ネイティブと WASM でもインタープリターと照合する（容量、64 KiB の上限、`Char` と文字列の大きさ、循環と深さの上限、閉じたチャネル、`Task.timeout`・`Task.select`・`Task.join` との組み合わせ）。

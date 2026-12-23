@@ -224,8 +224,9 @@ function syncProgress() {
 threads.progress = syncProgress;
 threads.reconsider = reconsider;
 // Wait for a change. Resolves with "ready", "cancel" (the scope was
-// cancelled), "limit" (the host wait limit passed) or "deadlock".
-function park(ctx, until) {
+// cancelled), "limit" (the host wait limit passed) or "deadlock". `revoke`
+// runs at the moment of a cancellation, before the waiting task resumes.
+function park(ctx, until, revoke) {
   return new Promise(resolve => {
     let timer;
     const groups = [];
@@ -240,6 +241,7 @@ function park(ctx, until) {
         if (!sync.parked.delete(waiter)) return;
         clearTimeout(timer);
         for (const s of groups) s.waiters.delete(wake);
+        if (reason === "cancel") revoke?.();
         if (reason !== "ready") {
           restart();
           reconsider();
@@ -260,10 +262,11 @@ function park(ctx, until) {
     if (sync.parked.has(waiter)) reconsider();
   });
 }
-async function parked(ctx, until) {
-  const reason = await park(ctx, until);
+const STOPPED = "timeout or cancellation";
+async function parked(ctx, until, revoke) {
+  const reason = await park(ctx, until, revoke);
   if (reason === "deadlock") syncError(DEADLOCK);
-  if (reason !== "ready") syncError("timeout or cancellation");
+  if (reason !== "ready") syncError(STOPPED);
 }
 // The wait limit of Task.sleep: `timeout_ms`, at least 10 seconds.
 const waitLimit = ctx => clock() + Math.max(10000, Number(ctx.host?.timeout_ms ?? 10000));
@@ -356,9 +359,24 @@ async function subscriptionOp(ctx, op, shape, args, span, until) {
 // A channel of capacity 0 holds no message while it is idle: a receiver takes
 // the offer of a waiting sender, or a sender hands its message to one waiting
 // receiver. A receiver that ends before it took the message passes it on. Its
-// bytes stay charged until then.
+// bytes stay charged until then. A cancelled task leaves the channel at once.
+// One whose deadline passed before its timer ran is found here instead.
+function oldestReceiver(channel) {
+  while (channel.receivers.length && cancelled(channel.receivers[0].ctx)) dismiss(channel.receivers[0]);
+  return channel.receivers[0];
+}
+function oldestOffer(channel) {
+  while (channel.offers.length && cancelled(channel.offers[0].ctx)) withdraw(channel, channel.offers[0]);
+  return channel.offers[0];
+}
+function withdraw(channel, offer) {
+  const at = channel.offers.indexOf(offer);
+  if (at < 0) return;
+  channel.offers.splice(at, 1);
+  detach(channel, offer.item);
+}
 function handOver(channel, item) {
-  const receiver = channel.receivers[0];
+  const receiver = oldestReceiver(channel);
   if (receiver === undefined) return false;
   dismiss(receiver);
   receiver.given = { channel, item };
@@ -389,8 +407,9 @@ function endReceiver(receiver) {
   if (!handOver(channel, item)) channel.items.push(item);
   syncProgress();
 }
-// Wait until a receiver takes `offer`, which is linked to the channel.
-async function meet(ctx, channel, offer, until) {
+// Wait until a receiver takes `item`, which is linked to the channel.
+async function meet(ctx, channel, item, until) {
+  const offer = { ctx, item, taken: false, refused: false };
   channel.offers.push(offer);
   // Receivers wait although the messages on their way to others use up the
   // bytes: an offer is not charged, so one of them takes this one.
@@ -398,18 +417,12 @@ async function meet(ctx, channel, offer, until) {
   try {
     while (!offer.taken) {
       if (offer.refused) syncError("channel closed");
-      await parked(ctx, until);
+      await parked(ctx, until, () => withdraw(channel, offer));
     }
   } catch (e) {
     // A transfer that has happened is never reported as a deadlock.
     if (!offer.taken) throw e;
-  } finally {
-    const at = channel.offers.indexOf(offer);
-    if (at >= 0) {
-      channel.offers.splice(at, 1);
-      detach(channel, offer.item);
-    }
-  }
+  } finally { withdraw(channel, offer); }
 }
 async function channelOp(ctx, op, shape, args, span) {
   const until = waitLimit(ctx);
@@ -436,7 +449,10 @@ async function channelOp(ctx, op, shape, args, span) {
       for (;;) {
         if (channel.closed) syncError("channel closed");
         const fits = channel.bytes + item.bytes <= SYNC_LIMIT, rendezvous = channel.capacity === 0;
-        const ready = fits && (rendezvous ? channel.receivers.length > 0 : channel.size < channel.capacity);
+        // An older offer that did not fit goes to a receiver first.
+        const ready = fits && (rendezvous
+          ? oldestOffer(channel) === undefined && oldestReceiver(channel) !== undefined
+          : channel.size < channel.capacity);
         if (ready || rendezvous && op === "Channel.send") {
           const error = attach(channel, item);
           if (error !== undefined) {
@@ -447,10 +463,9 @@ async function channelOp(ctx, op, shape, args, span) {
             collected = true;
             continue;
           }
-          if (!ready) return meet(ctx, channel, { item, taken: false, refused: false }, until);
+          if (!ready) return meet(ctx, channel, item, until);
           channel.bytes += item.bytes;
-          if (!rendezvous) channel.items.push(item);
-          else handOver(channel, item);
+          if (!rendezvous || !handOver(channel, item)) channel.items.push(item);
           syncProgress();
           return op === "Channel.try_send" ? true : undefined;
         }
@@ -467,13 +482,15 @@ async function channelOp(ctx, op, shape, args, span) {
       const first = op === "Channel.select_from" ? Number((args[1] % n + n) % n) : 0;
       // Scan order, so a message left for the receiver names the first index.
       const order = channels.map((_, offset) => (first + offset) % channels.length);
-      const receiver = { channels: order.map(i => channels[i]), given: undefined };
+      const receiver = { ctx, channels: order.map(i => channels[i]), given: undefined };
       const answer = (at, value) => {
         syncProgress();
         return select ? variant("@tuple", [BigInt(order[at]), value], span) : value;
       };
       try {
         for (;;) {
+          // A cancelled task would lose the message.
+          if (cancelled(ctx)) syncError(STOPPED);
           if (receiver.given !== undefined) {
             const [at, item] = takeGiven(receiver);
             return answer(at, variant("Some", [item.value], span));
@@ -486,8 +503,9 @@ async function channelOp(ctx, op, shape, args, span) {
               channel.bytes -= item.bytes;
               return answer(at, variant("Some", [item.value], span));
             }
-            if (channel.offers.length) {
-              const offer = channel.offers.shift();
+            const offer = oldestOffer(channel);
+            if (offer !== undefined) {
+              channel.offers.shift();
               offer.taken = true;
               detach(channel, offer.item);
               return answer(at, variant("Some", [offer.item.value], span));
@@ -500,10 +518,10 @@ async function channelOp(ctx, op, shape, args, span) {
           if (op === "Channel.try_recv") return variant("None", [], span);
           for (const channel of receiver.channels)
             if (channel.capacity === 0 && !channel.receivers.includes(receiver)) channel.receivers.push(receiver);
-          try { await parked(ctx, until); }
+          try { await parked(ctx, until, () => dismiss(receiver)); }
           catch (e) {
             // A deadlock is not reported once a sender chose this receiver.
-            if (receiver.given === undefined || e.message !== DEADLOCK) throw e;
+            if (receiver.given === undefined) throw e;
           }
         }
       } finally { endReceiver(receiver); }

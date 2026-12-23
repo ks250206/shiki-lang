@@ -24,6 +24,16 @@ fn capacity(v: &Value) -> Result<usize> {
 
 type Channel = channels::Channel<Node>;
 
+impl channels::Scheduler for &Control {
+    fn changed(&self) {
+        Control::changed(self);
+    }
+    fn probe(&self) -> channels::Probe {
+        let control = Control::clone(self);
+        Box::new(move || control.cancelled())
+    }
+}
+
 pub(crate) struct Cell {
     node: Node,
     gate: Arc<Semaphore>,
@@ -128,6 +138,20 @@ impl Control {
         self.ready.notify_waiters();
     }
 
+    /// `park`, where the outer error is a cancellation: the operation must not
+    /// complete any more. The inner one leaves that to the caller.
+    async fn wait(
+        &self,
+        ready: tokio::sync::futures::Notified<'_>,
+        seen: u64,
+    ) -> Result<Result<()>> {
+        let parked = self.park(ready, seen).await;
+        if self.cancelled() {
+            return Err(channels::CANCELLED.into());
+        }
+        Ok(parked)
+    }
+
     /// Wait for a channel change, or report a deadlock when no task can
     /// make progress (ADR 0136). `seen` is the generation read before the
     /// caller checked its queues. A wait under Task.timeout is bounded by
@@ -203,7 +227,7 @@ impl Control {
             }
             "Channel.send" | "Channel.try_send" => {
                 let channel = handle::<Channel>(&a[0]);
-                let mut sender = channels::Sender::new(channel, &a[1], || self.changed())?;
+                let mut sender = channels::Sender::new(channel, &a[1], self)?;
                 let wait = op == "Channel.send";
                 loop {
                     // Register before checking capacity so a receive between
@@ -220,11 +244,14 @@ impl Control {
                     if sent {
                         return Ok(unit);
                     }
-                    let parked = self.park(ready, seen).await;
                     // A transfer that has happened is never reported as a
                     // deadlock.
-                    if !sender.settled() {
-                        parked?;
+                    if let Err(deadlock) = self.wait(ready, seen).await? {
+                        return if sender.abandon() {
+                            Ok(unit)
+                        } else {
+                            Err(deadlock)
+                        };
                     }
                 }
             }
@@ -237,11 +264,15 @@ impl Control {
                 };
                 let channels = if select { array(&a[0]) } else { a };
                 let channels = channels.iter().map(handle::<Channel>).collect();
-                let mut receiver = channels::Receiver::new(channels, start, || self.changed())?;
+                let mut receiver = channels::Receiver::new(channels, start, self)?;
+                let mut answer = None;
                 loop {
                     let ready = self.ready.notified();
                     let seen = self.waits.generation();
-                    if let Some((i, item)) = receiver.attempt(op != "Channel.try_recv") {
+                    if answer.is_none() {
+                        answer = receiver.attempt(op != "Channel.try_recv")?;
+                    }
+                    if let Some((i, item)) = answer {
                         self.changed();
                         let span = Span::default();
                         let v = match item {
@@ -263,9 +294,8 @@ impl Control {
                         return Value::variant("None", vec![], Span::default())
                             .map_err(|e| e.message.into());
                     }
-                    let parked = self.park(ready, seen).await;
-                    if !receiver.settled() {
-                        parked?;
+                    if let Err(deadlock) = self.wait(ready, seen).await? {
+                        answer = Some(receiver.abandon().ok_or(deadlock)?);
                     }
                 }
             }

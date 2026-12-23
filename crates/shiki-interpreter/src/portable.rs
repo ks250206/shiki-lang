@@ -28,6 +28,10 @@ struct State {
     // current cleanup began. Both are shielded from it.
     cleaning_chain: Option<usize>,
     cleaning_timers: Option<usize>,
+    // The task group around this task, and how much `limit` exceeds the end
+    // of that group while cleanups run here.
+    scope: Option<Arc<Scope>>,
+    grace: Duration,
     cooperative: bool,
     buffered: bool,
     console_base: usize,
@@ -36,6 +40,15 @@ struct State {
     output: Option<Vec<u8>>,
     output_breaks: Vec<usize>,
     measures: Vec<(&'static str, i64)>,
+}
+/// How much longer a cleanup may run than the scopes around it.
+const GRACE: Duration = Duration::from_millis(250);
+/// The cancellation of one task group, visible to tasks outside it before its
+/// children are polled again.
+struct Scope {
+    end: OnceLock<Instant>,
+    outer: Option<Arc<Scope>>,
+    grace: Duration,
 }
 thread_local! {
     // Constant-initialized: every loop iteration of a compiled program
@@ -46,6 +59,8 @@ thread_local! {
             cleaning: false,
             cleaning_chain: None,
             cleaning_timers: None,
+            scope: None,
+            grace: Duration::ZERO,
             cooperative: false,
             buffered: false,
             console_base: 0,
@@ -231,7 +246,6 @@ pub fn check(span: Span) -> Fallible<()> {
 #[cold]
 #[inline(never)]
 fn check_slow(span: Span) -> Fallible<()> {
-    const GRACE: Duration = Duration::from_millis(250);
     let (timed_out, cleaning_chain) = CURRENT.with_borrow(|s| {
         (
             s.limit.is_some_and(|end| Instant::now() >= end),
@@ -273,6 +287,10 @@ pub async fn checkpoint(span: Span) -> Fallible<()> {
     check(span)
 }
 
+fn grace(cleaning: bool) -> Duration {
+    if cleaning { GRACE } else { Duration::ZERO }
+}
+
 /// The boundaries an outermost cleanup replaced, restored when it ends. A
 /// virtual timeout inside an enclosing cleanup inherits that boundary.
 pub struct Cleanup(Option<(Option<usize>, Option<usize>)>);
@@ -283,7 +301,8 @@ pub fn cleanup() -> Cleanup {
         if std::mem::replace(&mut s.cleaning, true) {
             return Cleanup(None);
         }
-        s.limit = s.limit.map(|n| n + Duration::from_millis(250));
+        s.limit = s.limit.map(|n| n + GRACE);
+        s.grace += GRACE;
         let saved = (s.cleaning_chain, s.cleaning_timers);
         s.cleaning_chain = Some(chain_len);
         s.cleaning_timers = Some(timers_len);
@@ -297,7 +316,8 @@ impl Drop for Cleanup {
                 s.cleaning = false;
                 s.cleaning_chain = chain;
                 s.cleaning_timers = timers;
-                s.limit = s.limit.map(|n| n - Duration::from_millis(250));
+                s.limit = s.limit.map(|n| n - GRACE);
+                s.grace -= GRACE;
             });
         }
     }
@@ -757,9 +777,10 @@ async fn virtual_timeout(ms: u64, mut job: Job<'_>, span: Span) -> Fallible<Valu
         TIMERS.with_borrow_mut(|timers| timers.push(timer.take().unwrap()));
         CANCEL_CHAIN.with_borrow_mut(|chain| chain.push(cancelled.clone()));
         let outer = CURRENT.with_borrow_mut(|s| {
-            let outer = (s.cleaning, s.cleaning_chain, s.cleaning_timers);
+            let outer = (s.cleaning, s.cleaning_chain, s.cleaning_timers, s.grace);
             (s.cleaning, s.cleaning_chain, s.cleaning_timers) =
                 cleaning.unwrap_or((false, outer.1, outer.2));
+            s.grace += grace(s.cleaning);
             outer
         });
         let previous = HAS_LIMIT.replace(true);
@@ -767,7 +788,7 @@ async fn virtual_timeout(ms: u64, mut job: Job<'_>, span: Span) -> Fallible<Valu
         HAS_LIMIT.set(previous);
         CURRENT.with_borrow_mut(|s| {
             cleaning = Some((s.cleaning, s.cleaning_chain, s.cleaning_timers));
-            (s.cleaning, s.cleaning_chain, s.cleaning_timers) = outer;
+            (s.cleaning, s.cleaning_chain, s.cleaning_timers, s.grace) = outer;
         });
         CANCEL_CHAIN.with_borrow_mut(|chain| chain.pop());
         timer = TIMERS.with_borrow_mut(|timers| timers.pop());
@@ -807,15 +828,12 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
         let result = poll_fn(|cx| {
             // A nested timeout can have an earlier deadline than its parent.
             let outer = CURRENT.with_borrow_mut(|s| {
-                let outer = (s.limit, s.cleaning, s.cleaning_chain);
+                let outer = (s.limit, s.cleaning, s.cleaning_chain, s.grace);
                 if let Some(limit) = s.limit {
-                    let cap = if cleaning {
-                        limit + Duration::from_millis(250)
-                    } else {
-                        limit
-                    };
+                    let cap = limit + grace(cleaning);
                     inner_limit = inner_limit.map(|l| l.min(cap));
                 }
+                s.grace += grace(cleaning);
                 (s.limit, s.cleaning, s.cleaning_chain) = (inner_limit, cleaning, cleaning_chain);
                 HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
                 outer
@@ -823,7 +841,7 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
             let result = job.as_mut().poll(cx);
             CURRENT.with_borrow_mut(|s| {
                 (inner_limit, cleaning, cleaning_chain) = (s.limit, s.cleaning, s.cleaning_chain);
-                (s.limit, s.cleaning, s.cleaning_chain) = outer;
+                (s.limit, s.cleaning, s.cleaning_chain, s.grace) = outer;
                 HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
             });
             result
@@ -1204,10 +1222,18 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             ));
         }
         let parent_console_depth = CONSOLE_DEPTH.get().map_or(0, |f| f());
+        let scope = CURRENT.with_borrow(|s| {
+            Arc::new(Scope {
+                end: OnceLock::new(),
+                outer: s.scope.clone(),
+                grace: s.grace,
+            })
+        });
         let mut children: Vec<_> = jobs
             .into_iter()
             .map(|job| {
                 let state = State {
+                    scope: Some(scope.clone()),
                     cooperative: true,
                     buffered: true,
                     console_base: parent_console_depth,
@@ -1221,7 +1247,6 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             })
             .collect();
         let mut first = None;
-        let mut cancel = None;
         // Output streams in argument order (ADR 0166): the first unfinished
         // task writes through after each poll, later ones wait their turn.
         let mut head = 0;
@@ -1235,15 +1260,9 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                 let limit = CURRENT
                     .with_borrow(|s| s.limit)
                     .into_iter()
-                    .chain(cancel)
+                    .chain(scope.end.get().copied())
                     .min();
-                state.limit = limit.map(|n| {
-                    if state.cleaning {
-                        n + Duration::from_millis(250)
-                    } else {
-                        n
-                    }
-                });
+                state.limit = limit.map(|n| n + grace(state.cleaning));
                 CURRENT.with_borrow_mut(|s| {
                     std::mem::swap(s, state);
                     HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
@@ -1255,10 +1274,11 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                 });
                 if let Poll::Ready(result) = result {
                     first.get_or_insert(i);
-                    if (select || result.is_err()) && cancel.is_none() {
+                    if select || result.is_err() {
                         let now = Instant::now();
-                        cancel = Some(now);
-                        wake_at(now);
+                        if scope.end.set(now).is_ok() {
+                            wake_at(now);
+                        }
                     }
                     *value = Some(result);
                 } else {
@@ -1398,6 +1418,42 @@ impl Item {
 
 type Channel = channels::Channel<Node>;
 
+#[derive(Clone, Copy)]
+struct Tasks;
+impl channels::Scheduler for Tasks {
+    fn changed(&self) {
+        progress();
+    }
+    /// The scopes and the grace of the current task do not change while it
+    /// waits. Later it only gets more reasons to stop.
+    fn probe(&self) -> channels::Probe {
+        let (limit, mut scope, mut grace, shield) =
+            CURRENT.with_borrow(|s| (s.limit, s.scope.clone(), s.grace, s.cleaning_chain));
+        let mut ends = Vec::new();
+        while let Some(s) = scope {
+            scope = s.outer.clone();
+            ends.push((s.clone(), grace));
+            grace += s.grace;
+        }
+        // Virtual timeouts, as in `check_slow`.
+        let timers = CANCEL_CHAIN.with_borrow(|chain| {
+            let shielded = |i| self::grace(shield.is_some_and(|outer| i < outer));
+            let timers = chain.iter().enumerate();
+            timers
+                .map(|(i, end)| (end.clone(), shielded(i)))
+                .collect::<Vec<_>>()
+        });
+        Box::new(move || {
+            let now = Instant::now();
+            let over =
+                |end: &OnceLock<Instant>, grace| end.get().is_some_and(|&t| now >= t + grace);
+            limit.is_some_and(|t| now >= t)
+                || ends.iter().any(|(s, grace)| over(&s.end, *grace))
+                || timers.iter().any(|(end, grace)| over(end, *grace))
+        })
+    }
+}
+
 fn channel_of(v: &Value) -> Arc<Channel> {
     let Value::Handle(_, data) = v else {
         unreachable!("checked channel")
@@ -1410,15 +1466,16 @@ fn channel_of(v: &Value) -> Arc<Channel> {
 /// limit end the wait first; a wait outside `Task.timeout` reports a
 /// deadlock once no task can make progress.
 async fn wait_for<T>(attempt: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
-    wait_until(attempt, |attempt| attempt(), |_| false).await
+    wait_until(attempt, |attempt| attempt(), |_| None).await
 }
 
-/// `wait_for` on the state `s`. `settled`: another task completed this
-/// operation since the last poll, so it does not report a deadlock.
+/// `wait_for` on the state `s`. `abandon` ends a wait that failed, although
+/// its task is not cancelled: the operation may have been completed by
+/// another task since the last poll.
 async fn wait_until<S, T>(
     mut s: S,
     mut attempt: impl FnMut(&mut S) -> Result<Option<T>, String>,
-    settled: impl Fn(&S) -> bool,
+    mut abandon: impl FnMut(&mut S) -> Option<T>,
 ) -> Result<T, String> {
     let limit = Instant::now() + channel_wait();
     // Whether this wait was counted as blocked in the previous poll.
@@ -1426,17 +1483,22 @@ async fn wait_until<S, T>(
     poll_fn(|_| {
         let now = Instant::now();
         let deadline = CURRENT.with_borrow(|s| s.limit);
-        if now >= limit || deadline.is_some_and(|end| now >= end) {
-            return Poll::Ready(Err("timeout or cancellation".into()));
+        if deadline.is_some_and(|end| now >= end) {
+            return Poll::Ready(Err(channels::CANCELLED.into()));
         }
         // Every wait that was blocked when no task could progress reports
         // the deadlock, even if a task that reported it earlier in this
         // poll released what it waits for: the interpreter's waiters all
         // see the deadlock at once (ADR 0186).
-        if std::mem::take(&mut blocked) && DEADLOCK.get().is_some() && !settled(&s) {
-            return Poll::Ready(Err(DEADLOCKED.into()));
-        }
-        match attempt(&mut s) {
+        let stalled = std::mem::take(&mut blocked) && DEADLOCK.get().is_some();
+        let result = if now >= limit {
+            abandon(&mut s).map(Some).ok_or(channels::CANCELLED.into())
+        } else if stalled {
+            abandon(&mut s).map(Some).ok_or(DEADLOCKED.into())
+        } else {
+            attempt(&mut s)
+        };
+        match result {
             Err(e) => return Poll::Ready(Err(e)),
             Ok(Some(value)) => {
                 PROGRESS.set(PROGRESS.get() + 1);
@@ -1472,7 +1534,7 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
             }
             "Channel.len" => Ok(Value::Lit(Literal::Int(channel_of(&args[0]).len() as i64))),
             "Channel.is_closed" => Ok(Value::Lit(Literal::Bool(channel_of(&args[0]).is_closed()))),
-            "Channel.try_send" => channels::Sender::new(channel_of(&args[0]), &args[1], progress)
+            "Channel.try_send" => channels::Sender::new(channel_of(&args[0]), &args[1], Tasks)
                 .and_then(|mut sender| sender.attempt(false))
                 .map(|sent| {
                     if sent {
@@ -1481,8 +1543,8 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                     Value::Lit(Literal::Bool(sent))
                 }),
             "Channel.try_recv" => {
-                match channels::Receiver::new(vec![channel_of(&args[0])], 0, progress)
-                    .map(|mut receiver| receiver.attempt(false))
+                match channels::Receiver::new(vec![channel_of(&args[0])], 0, Tasks)
+                    .and_then(|mut receiver| receiver.attempt(false))
                 {
                     Ok(Some((_, None))) => Err("channel closed".into()),
                     Ok(Some((_, Some(v)))) => {
@@ -1501,18 +1563,16 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                 progress();
                 Ok(unit)
             }
-            "Channel.send" => {
-                match channels::Sender::new(channel_of(&args[0]), &args[1], progress) {
-                    Ok(sender) => wait_until(
-                        sender,
-                        |sender| Ok(sender.attempt(true)?.then_some(())),
-                        |sender| sender.settled(),
-                    )
-                    .await
-                    .map(|()| unit),
-                    Err(e) => Err(e),
-                }
-            }
+            "Channel.send" => match channels::Sender::new(channel_of(&args[0]), &args[1], Tasks) {
+                Ok(sender) => wait_until(
+                    sender,
+                    |sender| Ok(sender.attempt(true)?.then_some(())),
+                    |sender| sender.abandon().then_some(()),
+                )
+                .await
+                .map(|()| unit),
+                Err(e) => Err(e),
+            },
             "Channel.recv" | "Channel.select" | "Channel.select_from" => {
                 let select = name != "Channel.recv";
                 let start = if name == "Channel.select_from" {
@@ -1529,12 +1589,12 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                     args
                 };
                 let channels = channels.iter().map(channel_of).collect();
-                let received = match channels::Receiver::new(channels, start, progress) {
+                let received = match channels::Receiver::new(channels, start, Tasks) {
                     Ok(receiver) => {
                         wait_until(
                             receiver,
-                            |receiver| Ok(receiver.attempt(true)),
-                            |receiver| receiver.settled(),
+                            |receiver| receiver.attempt(true),
+                            |receiver| receiver.abandon(),
                         )
                         .await
                     }
@@ -1828,5 +1888,122 @@ impl crate::pubsub::Storage for Node {
     }
     fn take(item: Item) -> Value {
         item.value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(name: &str, args: Vec<Value>) -> Job<'static> {
+        channel(name, args, Span::default())
+    }
+    fn number(n: i64) -> Value {
+        Value::Lit(Literal::Int(n))
+    }
+    fn run(job: Job) -> String {
+        block_on(job).unwrap().to_string()
+    }
+    fn winner() -> Job<'static> {
+        Box::pin(std::future::ready(Ok(number(9))))
+    }
+    fn failure() -> Job<'static> {
+        let error = Diagnostic::new("SHK-R001", Span::default(), "failed");
+        Box::pin(std::future::ready(Err(error)))
+    }
+    fn channel_new() -> Value {
+        let handle = Channel::new(Node::new(), 0);
+        Value::Handle("Channel", Arc::new(handle))
+    }
+    /// The waiting sides of a rendezvous on `c`, each with the attempt of its
+    /// partner and what that gives when nobody waits.
+    fn sides(c: &Value) -> [(Job<'static>, Job<'static>, &'static str); 2] {
+        let one = |op_name| op(op_name, vec![c.clone()]);
+        let two = |op_name| op(op_name, vec![c.clone(), number(1)]);
+        [
+            (two("Channel.send"), one("Channel.try_recv"), "Ok(None)"),
+            (one("Channel.recv"), two("Channel.try_send"), "Ok(false)"),
+        ]
+    }
+
+    /// The loser of a select has not been polled since the select was
+    /// decided when the next child of the zip looks for a partner.
+    #[test]
+    fn a_decided_group_offers_no_rendezvous() {
+        let span = Span::default();
+        for i in 0..2 {
+            let c = channel_new();
+            let (waiting, attempt, nobody) = sides(&c).into_iter().nth(i).unwrap();
+            let race = group(vec![waiting, winner()], true, span);
+            assert_eq!(
+                run(zip(vec![race, attempt], span)),
+                format!("((1, 9), {nobody})")
+            );
+            assert_eq!(channel_of(&c).len(), 0);
+            // Also through a group inside the loser.
+            let (waiting, attempt, nobody) = sides(&c).into_iter().nth(i).unwrap();
+            let race = group(vec![zip(vec![waiting], span), winner()], true, span);
+            assert_eq!(
+                run(zip(vec![race, attempt], span)),
+                format!("((1, 9), {nobody})")
+            );
+            // Without a winner they meet.
+            let (waiting, attempt, _) = sides(&c).into_iter().nth(i).unwrap();
+            let text = run(zip(vec![waiting, attempt], span));
+            assert_eq!(
+                text,
+                ["(Ok(()), Ok(Some(1)))", "(Ok(Some(1)), Ok(true))"][i]
+            );
+            assert_eq!(channel_of(&c).len(), 0);
+        }
+    }
+
+    /// A join that failed, and a timeout that ran out while another task
+    /// computed, also stop what waits in them.
+    #[test]
+    fn failures_and_deadlines_revoke_a_rendezvous() {
+        let span = Span::default();
+        for i in 0..2 {
+            let c = channel_new();
+            let (waiting, attempt, nobody) = sides(&c).into_iter().nth(i).unwrap();
+            let seen = Arc::new(Mutex::new(String::new()));
+            let store = seen.clone();
+            let attempt: Job = Box::pin(async move {
+                *store.lock().unwrap() = attempt.await?.to_string();
+                Ok(number(0))
+            });
+            let failing = zip(vec![waiting, failure()], span);
+            assert!(block_on(zip(vec![failing, attempt], span)).is_err());
+            assert_eq!(*seen.lock().unwrap(), nobody);
+
+            let (waiting, attempt, nobody) = sides(&c).into_iter().nth(i).unwrap();
+            let busy: Job = Box::pin(async move {
+                std::thread::sleep(Duration::from_millis(20));
+                attempt.await
+            });
+            assert_eq!(
+                run(zip(vec![timeout(5, waiting, span), busy], span)),
+                format!("(Err(\"timeout\"), {nobody})")
+            );
+            assert_eq!(channel_of(&c).len(), 0);
+        }
+    }
+
+    /// The 250 ms of a cleanup also hold for what it waits for.
+    #[test]
+    fn a_cleanup_of_a_decided_group_may_still_meet() {
+        let span = Span::default();
+        for i in 0..2 {
+            let c = channel_new();
+            let (waiting, attempt, _) = sides(&c).into_iter().nth(i).unwrap();
+            let cleaning: Job = Box::pin(async move {
+                let _cleanup = cleanup();
+                waiting.await
+            });
+            let race = group(vec![cleaning, winner()], true, span);
+            let expected = ["((1, 9), Ok(Some(1)))", "((1, 9), Ok(true))"][i];
+            assert_eq!(run(zip(vec![race, attempt], span)), expected);
+            assert_eq!(channel_of(&c).len(), 0);
+        }
     }
 }

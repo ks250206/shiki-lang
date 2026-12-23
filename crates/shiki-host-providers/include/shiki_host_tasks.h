@@ -19,7 +19,8 @@ extern "C" {
 #define SHIKI_HOST_V2_BUSY 5u   /* the task is registered as a waiter: suspend */
 #define SHIKI_HOST_V2_FAILED 8u
 /* A send at capacity 0: suspend as for BUSY, but the provider owns the
- * message. The task then asks for the result with a null item. */
+ * message. The task then asks for the result with a null item. Only channels
+ * of shiki_host_v2_rendezvous_channel_new answer with it. */
 #define SHIKI_HOST_V2_OFFERED 9u
 
 /* What one poll of a task did. */
@@ -91,9 +92,12 @@ uint32_t shiki_host_v2_task_block(uint64_t task);
 uint32_t shiki_host_v2_task_outcome(uint64_t task, uint64_t *index, const char **error);
 uint32_t shiki_host_v2_task_write(uint64_t task, const uint8_t *data, uint64_t len);
 
-/* Capacity 0..1024. At 0 a message only passes from a waiting sender to a
- * receiver, or from a sender to a waiting receiver. */
+/* Capacity 1..1024. */
 uint32_t shiki_host_v2_channel_new(int64_t capacity, uint64_t *out, const char **error);
+/* Capacity 0..1024, for callers that handle OFFERED. At 0 a message only passes
+ * from a waiting sender to a receiver, or from a sender to a waiting receiver.
+ * Added to v2 later: a program that needs it does not link without it. */
+uint32_t shiki_host_v2_rendezvous_channel_new(int64_t capacity, uint64_t *out, const char **error);
 /* A null `item` asks for the result of the offer of this task: OK when it was
  * taken, OFFERED while it waits, else FAILED. */
 uint32_t shiki_host_v2_channel_send(uint64_t task, uint64_t handle, const ShikiHostV2Item *item, uint32_t wait, const char **error);
