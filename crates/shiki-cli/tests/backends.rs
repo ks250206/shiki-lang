@@ -45,7 +45,9 @@ fn standard_library_limits_point_at_the_callers_code() {
     )
     .unwrap();
     let root = dir.path().to_str().unwrap();
-    for target in ["native", "wasm"] {
+    // Native compiles Tcp.connect via shiki-host-providers since #590;
+    // WASM still rejects it and must report the caller's line.
+    for target in ["wasm"] {
         let out = cli(&["build", root, "--target", target, "--format", "json"]);
         assert!(!out.status.success());
         let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -1445,13 +1447,9 @@ fn system_operations_fail_closed_on_compiled_targets() {
         };
         fs::write(&path, &src).unwrap();
         let op = call.split('(').next().unwrap();
-        // Native programs take file, system and signal grants from `--policy`
-        // (ADR 0183, ADR 0349).
-        let targets: &[&str] = if op.starts_with("Sys.") || op.starts_with("Signal.") {
-            &["wasm"]
-        } else {
-            &["native", "wasm"]
-        };
+        // Native programs take file, system, signal and network grants from
+        // `--policy` (ADR 0183, ADR 0349, #590); WASM still rejects them.
+        let targets: &[&str] = &["wasm"];
         for &target in targets {
             let out = cli(&[
                 "build",
@@ -1657,11 +1655,12 @@ async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             &["wasm"][..],
         ),
         // Uuid.v4 and Random.bytes run on native and WASM since ADR 0188;
-        // Http has no host there.
+        // Native compiles Http.get via shiki-host-providers since #590, while
+        // WASM has no host there.
         (
             r#"async fn main() effects { Async, Network } { let result = await Http.get("127.0.0.1:80", "/") }"#,
             "Http.get",
-            &["native", "wasm"][..],
+            &["wasm"][..],
         ),
     ] {
         fs::write(&path, src).unwrap();
