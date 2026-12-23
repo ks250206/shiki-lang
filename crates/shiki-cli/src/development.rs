@@ -998,6 +998,7 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
         )]
     };
     let tokens = shiki_syntax::lex(src).unwrap_or_default();
+    let rebound: std::collections::HashSet<Span> = lets.iter().map(|(_, n)| n.span).collect();
     for (mutable, name) in lets.into_iter().filter(|(_, n)| local(n)) {
         let uses = checked.references(name.span);
         if uses.is_empty() {
@@ -1033,6 +1034,9 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
     }
     bound.sort_by_key(|(n, _)| n.span);
     bound.dedup_by_key(|(n, _)| n.span);
+    // The parser rebinds `mut x` in a pattern with `let mut x = x` at the
+    // same span, which the loop above has already reported.
+    bound.retain(|(n, _)| !rebound.contains(&n.span));
     for (name, _) in bound.into_iter().filter(|(n, _)| local(n)) {
         if checked.references(name.span).is_empty() {
             let rename = |n: &shiki_syntax::Name| {
@@ -1133,9 +1137,12 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
     let mut found = vec![];
     for (_, f) in source_functions(p) {
         for (name, _) in &f.params {
-            // `self` is part of a method's calling convention.
+            // `self` is part of a method's calling convention. A pattern
+            // parameter is the parser's `param$N` (ADR 0118), which nobody
+            // wrote; `locals` reports the names it binds as SHK-W003.
             if name.text.starts_with('_')
                 || name.text == "self"
+                || name.text.starts_with("param$")
                 || !checked.references(name.span).is_empty()
             {
                 continue;

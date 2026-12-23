@@ -740,3 +740,116 @@ fn lint_reports_arms_after_exhaustive_integer_ranges() {
     fs::write(d.join("a.shiki"), allowed).unwrap();
     cli(d, &["lint", "a.shiki"], 0);
 }
+
+#[test]
+fn lint_names_the_bindings_of_pattern_parameters() {
+    // #693: a pattern parameter is the parser's `param$N` (ADR 0118).
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let lint = |declarations: &str| -> Vec<(String, String, String)> {
+        let src = format!("{declarations}\n");
+        fs::write(d.join("a.shiki"), &src).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(d)
+            .args(["lint", "a.shiki", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("param$"));
+        value(out)["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["code"] != "SHK-W002")
+            .map(|w| {
+                let at = |key: &str| w["span"][key].as_u64().unwrap() as usize;
+                (
+                    w["code"].as_str().unwrap().to_owned(),
+                    w["message"].as_str().unwrap().to_owned(),
+                    src[at("startByte")..at("endByte")].to_owned(),
+                )
+            })
+            .collect()
+    };
+    let unused = |names: &[&str]| -> Vec<(String, String, String)> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    "SHK-W003".to_owned(),
+                    format!("unused variable {n}"),
+                    (*n).to_owned(),
+                )
+            })
+            .collect()
+    };
+    let types = "pub struct P { x: Int, y: Int }\npub enum W { V(Int, Int) }\n";
+    for (declaration, names) in [
+        ("pub fn f((a, b): (Int, Int)) -> Int { a + b }", &[][..]),
+        ("pub fn f((a, b): (Int, Int)) -> Int { a }", &["b"]),
+        ("pub fn f((a, b): (Int, Int)) -> Int { 1 }", &["a", "b"]),
+        ("pub fn f((_, _b): (Int, Int)) -> Int { 1 }", &[]),
+        ("pub fn f((_a, b): (Int, Int)) -> Int { 1 }", &["b"]),
+        (
+            "pub fn f(((a, b), c): ((Int, Int), Int)) -> Int { a + c }",
+            &["b"],
+        ),
+        (
+            "pub fn f(s: Int, (a, b): (Int, Int)) -> Int { s + b }",
+            &["a"],
+        ),
+        ("pub fn f(P { x, y }: P) -> Int { x }", &["y"]),
+        ("pub fn f(W.V(a, b): W) -> Int { b }", &["a"]),
+        ("pub fn f(mut a: Int) -> Int { a += 1; a }", &[]),
+        // The parser rebinds `mut a`; it is still one binding.
+        ("pub fn f(mut a: Int) -> Int { 1 }", &["a"]),
+        (
+            "impl P { pub fn f(self: Self, (a, b): (Int, Int)) -> Int { self.x + a } }",
+            &["b"],
+        ),
+        // Closures report the same names.
+        (
+            "pub fn f() -> Int { let g = fn((a, b): (Int, Int)) { a + b }; g((1, 2)) }",
+            &[],
+        ),
+        (
+            "pub fn f() -> Int { let g = fn((a, b): (Int, Int)) { a }; g((1, 2)) }",
+            &["b"],
+        ),
+        (
+            "pub fn f() -> Int { let g = fn((a, b): (Int, Int)) { 1 }; g((1, 2)) }",
+            &["a", "b"],
+        ),
+    ] {
+        assert_eq!(
+            lint(&format!("{types}{declaration}")),
+            unused(names),
+            "{declaration}"
+        );
+    }
+    // A name the user wrote is reported as before.
+    assert_eq!(
+        lint("pub fn f(param0: Int, (a, _): (Int, Int)) -> Int { a }"),
+        [(
+            "SHK-W001".to_owned(),
+            "unused parameter param0".to_owned(),
+            "param0".to_owned()
+        )]
+    );
+
+    // The issue's program passes, and --fix renames what the user wrote.
+    let sum = "fn sum((a, b): (Int, Int)) -> Int { a + b }\n\nfn main() effects { Console } { println(sum((1, 2))) }\n";
+    fs::write(d.join("a.shiki"), sum).unwrap();
+    cli(d, &["fmt", "a.shiki"], 0);
+    cli(d, &["lint", "a.shiki"], 0);
+    fs::write(
+        d.join("a.shiki"),
+        format!("{types}pub fn f((a, b): (Int, Int), P {{ x, y }}: P) -> Int {{ a + x }}\n"),
+    )
+    .unwrap();
+    cli(d, &["lint", "a.shiki", "--fix"], 0);
+    let fixed = fs::read_to_string(d.join("a.shiki")).unwrap();
+    assert!(
+        fixed.contains("f((a, _b): (Int, Int), P { x, y: _y }: P)"),
+        "{fixed}"
+    );
+}
