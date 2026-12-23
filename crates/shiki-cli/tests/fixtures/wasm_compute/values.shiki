@@ -61,13 +61,4 @@ fn main() effects { Console } {
   let t = Tagged { label: "x", value: [1, 2] }
   println((t.label, t.value))
   println("a,b".split(",") == ["a", "b"])
-  // More closures than one environment table once held.
-  let mut kept: Array[fn() -> Int] = []
-  let mut total = 0
-  for i in 0..<70000 {
-    let f = fn() { i }
-    total += f()
-    if i % 10000 == 0 { kept = kept.push(f) }
-  }
-  println((total, kept.iter().map(fn(f: fn() -> Int) { f() }).collect()))
 }

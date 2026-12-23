@@ -581,17 +581,20 @@ fn std_decode64(text: String, url: Bool, error: String) -> Result[Array[Int], St
   }
   if m % 4 == 1 { return Err(error) }
   let n = m * 3 / 4
-  let mut out = std_filled(n, 0)
+  // Text that is too long is still tested in full: the interpreter reports
+  // invalid text before it reports the limit.
+  let kept = n <= 16777216
+  let mut out = std_filled(if kept { n } else { 0 }, 0)
   let mut word = 0
   for i in 0..<m {
     let v = std_value64(intrinsic_str_byte(text, i), url)
     if v < 0 { return Err(error) }
     word = (word << 6 | v) & 65535
     // The digit completes a byte unless it is the first of its group.
-    if i % 4 != 0 { out = std_write(out, i / 4 * 3 + i % 4 - 1, word >> (6 - 2 * (i % 4)) & 255) }
+    if kept && i % 4 != 0 { out = std_write(out, i / 4 * 3 + i % 4 - 1, word >> (6 - 2 * (i % 4)) & 255) }
   }
   if m % 4 == 2 && word & 15 != 0 || m % 4 == 3 && word & 3 != 0 { return Err(error) }
-  Ok(out)
+  if kept { Ok(out) } else { Err("byte limit exceeded") }
 }
 pub fn std_bytes_base64(data: Array[Int]) -> Result[String, String] { std_encode64(data, false) }
 pub fn std_bytes_base64url(data: Array[Int]) -> Result[String, String] { std_encode64(data, true) }

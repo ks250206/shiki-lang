@@ -8,8 +8,9 @@ mod capture;
 mod stage1;
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::OnceLock,
 };
 
@@ -116,7 +117,7 @@ fn fixture(name: &str) {
 macro_rules! fixtures {
     ($($name:ident)*) => { $(#[test] fn $name() { fixture(stringify!($name)); })* };
 }
-fixtures! { unicode strings decimal math integers collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns }
+fixtures! { unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns }
 
 /// Every method, operator and format of each fixed-width integer.
 #[test]
@@ -186,7 +187,6 @@ fn standard_modules() {
         return;
     }
     for name in [
-        "benchmarks/data/group_counts.shiki",
         "benchmarks/stdlib-migration/url.shiki",
         "crates/shiki-cli/tests/dense/raster.shiki",
         "crates/shiki-cli/tests/fixtures/data-columnar.shiki",
@@ -203,11 +203,9 @@ fn standard_modules() {
         "examples/timeseries.shiki",
         "examples/units.shiki",
         "tests/conformance/complex.shiki",
-        "tests/conformance/crypto.shiki",
         "tests/conformance/direct-queries-and-counts.shiki",
         "tests/conformance/exact-numbers.shiki",
         "tests/conformance/invariant-literals.shiki",
-        "tests/conformance/js-std-additions.shiki",
         "tests/conformance/lru-generic.shiki",
         "tests/conformance/numeric-review.shiki",
         "tests/conformance/std-api-additions.shiki",
@@ -311,6 +309,42 @@ fn loop_failures() {
             "0\n1\n",
             "invariant failed",
         ),
+        (
+            "for i in 0..<3\n    decreases 1\n  { println(i) }",
+            "0\n",
+            "decreases failed",
+        ),
+        (
+            "for x in [2, 1].iter()\n    decreases x - 2\n  { println(x) }",
+            "2\n",
+            "decreases failed",
+        ),
+        (
+            "println(7)\n  loop\n    invariant false\n  { break }",
+            "7\n",
+            "invariant failed",
+        ),
+        (
+            "let mut i = 0\n  loop\n    decreases 2 - i\n  { println(i)\n    i += 1\n    if i < 9 { continue }\n    break }",
+            "0\n1\n2\n",
+            "decreases failed",
+        ),
+        (
+            "let mut i = 0\n  let v = loop\n    decreases 9 - i\n    invariant i < 2\n  { i += 1\n    if i == 5 { break i } }\n  println(v)",
+            "",
+            "invariant failed",
+        ),
+        (
+            "let xs = [Some(1), Some(2), None]\n  let mut i = 0\n  while let Some(x) = xs[i]\n    decreases 1\n  { println(x)\n    i += 1 }",
+            "1\n",
+            "decreases failed",
+        ),
+        // The invariants come before the measure, as the interpreter has it.
+        (
+            "for i in 0..<3\n    decreases -1\n    invariant i > 0\n  { println(i) }",
+            "",
+            "invariant failed",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -328,6 +362,241 @@ fn loop_failures() {
             "{body}: {expected:?}"
         );
     }
+}
+
+/// A loop contract is still outside the native Core compiler.
+#[test]
+fn native_rejects_loop_contracts() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        (
+            "for",
+            "for i in 0..<3\n    decreases 3 - i\n  { println(i) }",
+        ),
+        ("loop", "loop\n    invariant true\n  { println(1) }"),
+        ("while", "while true\n    invariant true\n  { println(1) }"),
+    ] {
+        let path = tmp.path().join(format!("{name}.shiki"));
+        fs::write(
+            &path,
+            format!("fn main() effects {{ Console }} {{\n  {body}\n}}\n"),
+        )
+        .unwrap();
+        let out = run(&path, "native");
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert!(
+            text(&out.stderr).contains("SHK-B001"),
+            "{name}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+/// Programs that make more closures than ADR 0283 allows, because each step of
+/// an iterator makes some. The interpreter runs them in its legacy evaluator,
+/// which has no such limit. Each runs here with one edit that makes fewer, and
+/// stops at the limit without it.
+#[test]
+fn programs_over_the_closure_budget() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let rows = ("let n = 20000\n", "let n = 1000\n");
+    for (name, (from, to)) in [
+        ("benchmarks/data/group_counts.shiki", rows),
+        ("benchmarks/data/nullable_rates.shiki", rows),
+        (
+            "tests/conformance/crypto.shiki",
+            ("aad, seq(6552", "aad, Array.filled(6552"),
+        ),
+        (
+            "tests/conformance/js-std-additions.shiki",
+            (
+                "for (i, b) in back.iter().enumerate() { sum",
+                "for i in 0..<back.len() { let b = back[i]\n sum",
+            ),
+        ),
+    ] {
+        let source = fs::read_to_string(root().join(name)).unwrap();
+        assert!(source.contains(from), "{name}");
+        let path = tmp.path().join("program.shiki");
+        fs::write(&path, &source).unwrap();
+        let out = run(&path, "wasm-gc");
+        assert!(
+            text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
+            "{name}: {out:?}"
+        );
+        fs::write(&path, source.replace(from, to)).unwrap();
+        parity(&path, 0);
+    }
+}
+
+/// ADR 0283: an instance makes at most 65,536 closures with captures. The
+/// Core VM of the interpreter has the same limit.
+#[test]
+fn closure_environments_are_limited() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    // Every closure stays reachable: 257 rows of 256.
+    let source = |rows: usize| {
+        format!(
+            "fn row(n: Int) -> Array[fn(Int) -> Int] {{\n  let mut fs: Array[fn(Int) -> Int] = []\n  \
+             for i in 0..<256 {{ let k = n * 256 + i\n    fs = fs.push(fn(x: Int) {{ x + k }}) }}\n  fs\n}}\n\
+             fn main() effects {{ Console }} {{\n  let mut rows: Array[Array[fn(Int) -> Int]] = []\n  \
+             for n in 0..<{rows} {{ rows = rows.push(row(n)) }}\n  println(rows[{rows} - 1][255](1))\n}}\n"
+        )
+    };
+    let path = tmp.path().join("closures.shiki");
+    fs::write(&path, source(256)).unwrap();
+    assert_eq!(text(&parity(&path, 0).stdout), "65536\n");
+    fs::write(&path, source(257)).unwrap();
+    let out = parity(&path, 1);
+    assert!(
+        text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
+        "{out:?}"
+    );
+}
+
+/// ADR 0291: a declaration or an import of `WebFormat` or `Ident` replaces
+/// the namespace in the whole file. Space around the dot changes nothing.
+#[test]
+fn declared_namespaces() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "spaces",
+            "fn main() effects { Console } {\n  println(WebFormat .encode(\"a b\"))\n  println(Ident  . ulid_decode(\"x\"))\n  println(WebFormat // here\n    .encode(\"c d\"))\n}\n",
+        ),
+        (
+            "types",
+            "struct Ident { a: Int }\nimpl Ident { fn make() -> Ident { Ident { a: 1 } } }\nenum WebFormat { A, B(Int) }\nfn main() effects { Console } { println(Ident.make()); println(WebFormat.B(3)) }\n",
+        ),
+        (
+            "imports",
+            "import std.webformat as WebFormat\nimport std.ident\nfn main() effects { Console } { println(WebFormat.encode(\"a b\")); println(ident.ulid_decode(\"x\")) }\n",
+        ),
+        (
+            "another",
+            "import std.math as Ident\nfn main() effects { Console } { println(Ident.gcd(12, 18)); println(WebFormat.encode(\"a b\")) }\n",
+        ),
+    ] {
+        let path = tmp.path().join(format!("{name}.shiki"));
+        fs::write(&path, source).unwrap();
+        parity(&path, 0);
+    }
+}
+
+/// `emit-wasi --package --gc` with a provider in the prelude that the retry
+/// adds: the module has the capability of wasm-gc, not the WASI provider.
+#[test]
+fn package_for_wasm_gc_keeps_its_target() {
+    if !available() {
+        return;
+    }
+    let emit = |mode: &[&str], input: &str| {
+        let mut child = Command::new(stage2())
+            .args(["emit-wasi", "--package"])
+            .args(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let bytes = shiki_compiler::compiler_host::decode_hex(text(&out.stdout).trim()).unwrap();
+        imports(&bytes)
+    };
+    let source = "fn main() effects { Console } { println(Hash.sha256([1, 2])) }\n";
+    let package = [
+        ["@", "", "main.shiki", source],
+        [
+            "<prelude>",
+            "",
+            "<prelude>",
+            shiki_compiler::compiler_host::PRELUDE,
+        ],
+    ]
+    .concat()
+    .join("\0");
+    let gc = emit(&["--gc"], &package);
+    assert!(gc.contains(&"shiki:crypto/call".into()), "{gc:?}");
+    let known = |i: &String| i.starts_with("shiki:") && !i.starts_with("shiki:providers/");
+    assert!(gc.iter().all(known), "{gc:?}");
+    let wasi = emit(&[], &package);
+    assert!(!wasi.iter().any(known), "{wasi:?}");
+}
+
+/// ADR 0290: `host.mjs` imported from the source tree runs the compute
+/// builtins of every domain, without the bundler.
+#[test]
+fn host_works_without_the_bundler() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fixtures = root().join("crates/shiki-cli/tests/fixtures/wasm_compute");
+    let zlib = tmp.path().join("zlib.shiki");
+    fs::write(
+        &zlib,
+        "import std.compress\nfn main() effects { Console } { println(compress.zlib_compress([1, 2, 3])) }\n",
+    )
+    .unwrap();
+    let mut node = Command::new("node");
+    node.arg(fixtures.join("host.mjs"))
+        .arg(root().join("crates/shiki-cli/src/backend"));
+    let mut expected = String::new();
+    for source in [
+        zlib,
+        fixtures.join("domains.shiki"),
+        fixtures.join("codecs.shiki"),
+        fixtures.join("raster.shiki"),
+        fixtures.join("compress_bytes.shiki"),
+    ] {
+        let artifact = tmp
+            .path()
+            .join(source.with_extension("wasm").file_name().unwrap());
+        build_gc(&source, &artifact);
+        node.arg(artifact);
+        let out = run(&source, "interpreter");
+        assert!(out.status.success(), "{out:?}");
+        expected += &text(&out.stdout);
+    }
+    let out = node.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(expected.starts_with("Ok([120, "), "{expected}");
+    assert_eq!(text(&out.stdout), expected);
+}
+
+/// The host tests every length of a packet before it allocates or slices,
+/// and the Zstandard decoder keeps no output above the limit.
+#[test]
+fn malformed_packets_and_output_limits() {
+    if !available() {
+        return;
+    }
+    let out = Command::new("node")
+        .arg(root().join("crates/shiki-cli/tests/fixtures/wasm_compute/host.mjs"))
+        .arg(root().join("crates/shiki-cli/src/backend"))
+        .arg("packets")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
 }
 
 /// An operation that needs the Wasm prelude works in a program that needs it
@@ -360,6 +629,33 @@ fn single_operations() {
     }
 }
 
+fn build_gc(source: &Path, artifact: &Path) {
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env_remove("SHIKI_FRONTEND")
+        .env_remove("SHIKI_PIPELINE_TRACE")
+        .env("SHIKI_STAGE2_BIN", stage2())
+        .arg("build")
+        .arg(source)
+        .args(["--target", "wasm-gc", "--pipeline", "core", "-o"])
+        .arg(artifact)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}: {out:?}", source.display());
+}
+
+/// The imports of a module, as `module/name`.
+fn imports(bytes: &[u8]) -> Vec<String> {
+    wasmparser::Parser::new(0)
+        .parse_all(bytes)
+        .filter_map(|part| match part.unwrap() {
+            wasmparser::Payload::ImportSection(section) => Some(section),
+            _ => None,
+        })
+        .flat_map(|section| section.into_imports().map(Result::unwrap))
+        .map(|i| format!("{}/{}", i.module, i.name))
+        .collect()
+}
+
 /// A program imports the host only for what it reaches: pure operations are
 /// part of the module, and another domain's capability stays out (ADR 0357).
 #[test]
@@ -388,32 +684,13 @@ fn modules_import_only_what_they_reach() {
         let path = tmp.path().join(format!("{name}.shiki"));
         let artifact = tmp.path().join(format!("{name}.wasm"));
         fs::write(&path, source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
-            .env_remove("SHIKI_FRONTEND")
-            .env_remove("SHIKI_PIPELINE_TRACE")
-            .env("SHIKI_STAGE2_BIN", stage2())
-            .arg("build")
-            .arg(&path)
-            .args(["--target", "wasm-gc", "--pipeline", "core", "-o"])
-            .arg(&artifact)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{name}: {out:?}");
-        let bytes = fs::read(&artifact).unwrap();
-        let mut found: Vec<String> = wasmparser::Parser::new(0)
-            .parse_all(&bytes)
-            .filter_map(|part| match part.unwrap() {
-                wasmparser::Payload::ImportSection(section) => Some(section),
-                _ => None,
-            })
-            .flat_map(|section| section.into_imports().map(Result::unwrap))
-            // `shiki:host` prints and reports traps for every program. Its
-            // `math` computes, which a pure program must not need.
-            .filter(|i| {
-                i.module.starts_with("shiki:") && (i.module != "shiki:host" || i.name == "math")
-            })
-            .map(|i| format!("{}/{}", i.module, i.name))
-            .collect();
+        build_gc(&path, &artifact);
+        let mut found = imports(&fs::read(&artifact).unwrap());
+        // `shiki:host` prints and reports traps for every program. Its `math`
+        // computes, which a pure program must not need.
+        found.retain(|i| {
+            i.starts_with("shiki:") && (!i.starts_with("shiki:host/") || i == "shiki:host/math")
+        });
         found.dedup();
         assert_eq!(found, wanted, "{name}");
     }
@@ -427,6 +704,31 @@ fn provider_tables_agree() {
     let table = compiler.split("TABLE: String = r\"\"\"\n").nth(1).unwrap();
     let provider = include_str!("../../shiki-providers/src/science/builtins.txt");
     assert_eq!(table.split("\"\"\"").next().unwrap(), provider);
+}
+
+/// `wasmgc/compute.mjs` keeps the same table, because a direct import of
+/// `host.mjs` has only the files beside it (ADR 0290).
+#[test]
+fn host_table_agrees() {
+    let table = include_str!("../src/backend/wasmgc/compute.mjs")
+        .split("const COMPUTE_TABLE = `")
+        .nth(1)
+        .unwrap();
+    let provider = include_str!("../../shiki-providers/src/science/builtins.txt");
+    assert_eq!(table.split('`').next().unwrap(), provider);
+}
+
+/// `wasmgc/tzdata.mjs` is the time zone data that the interpreter bundles.
+/// `SHIKI_BLESS=1` writes it again after an update of that crate.
+#[test]
+fn time_zone_data() {
+    let path = root().join("crates/shiki-cli/src/backend/wasmgc/tzdata.mjs");
+    let zones = shiki_compiler::compiler_host::compute::time_zones();
+    if std::env::var_os("SHIKI_BLESS").is_some() {
+        fs::write(&path, &zones).unwrap();
+    }
+    let stored = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    assert!(stored == zones, "run this test with SHIKI_BLESS=1");
 }
 
 /// `compiler/compute_tables.shiki` holds the Unicode data of the standard

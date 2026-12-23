@@ -1177,7 +1177,7 @@ fn latch(s: State, i: Int) -> State {
   }
   let mut loops = s.loops
   loops[i] = cfg.LoopFrame { header: s.blocks.len(), ..f }
-  cfg.join(State { loops, ..s }, s.blocks[f.done].span, None, f.carried)
+  cfg.join(State { loops, ..s }, f.at, None, f.carried)
 }
 
 // String cursors are byte offsets. Every Shiki String is valid UTF-8, so
@@ -1236,7 +1236,33 @@ fn invariants(cx: Context, initial: State, clauses: Array[Int]) -> Result[State,
   Ok(s)
 }
 
-fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: String, item: types.Ty) -> Out {
+// What a loop tests at the start of an iteration: the invariants, then the
+// measure of a `for`, whose bound `each` carries from the iteration before.
+fn specification(cx: Context, initial: State, c: Array[Int], spec: ast.LoopSpec) -> Result[State, Problem] {
+  let mut s = invariants(cx, initial, c[2..<2 + spec.invariants])?
+  for id in c[2 + spec.invariants..<c.len() - 1] {
+    let at = site(cx, id)
+    let (next, n) = measure(cx, s, id, -1)?
+    let (next, stuck) = cfg.emit(next, at, Ty.Bool, Op.Compare("gt", n, get_local(next, BOUND)))
+    let (next, one) = int_value(trap_if(cx, next, at, stuck, "SHK-R004", "decreases failed")?, at, 1)
+    let (next, bound) = emit(cx, next, at, Ty.Int, Op.CheckedSub(n, one))?
+    s = set_local(next, BOUND, bound)
+  }
+  Ok(s)
+}
+
+// A `for` loop. Its measure is natural and falls from one iteration to the
+// next, so the loop carries the largest value that the next one may have.
+fn each(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.LoopSpec) -> Out {
+  if !spec.measure {
+    return iterate(cx, initial, at, c, spec)
+  }
+  let (s, most) = int_value(initial, at, 9223372036854775807)
+  let (end, v) = iterate(cx, hide(s, BOUND, Ty.Int, most), at, c, spec)?
+  Ok((State { locals: end.locals[0..<initial.locals.len()], ..end }, v))
+}
+
+fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.LoopSpec, item: types.Ty) -> Out {
   let extent = site(cx, c[1])
   let it = types.Ty.TyIter(item)
   let pair = types.tuple([item, it])
@@ -1258,12 +1284,12 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Str
   let cases = [ir.SwitchCase { variant: 0, edge: cfg.edge(s, done, [], ids) }, ir.SwitchCase { variant: 1, edge: cfg.plain(run) }]
   let s = cfg.finish(s, at, Exit.Switch(opt, cases, None))
   let payload = s.blocks[run].params[0].id
-  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label, header: -1, done, carried: ids }
+  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label: spec.label, header: -1, done, carried: ids }
   let k = s.loops.len()
   let ty = mono.close(cx.p, item, at)?
   let (state, x) = cfg.emit(State { current: run, loops: s.loops.push(frame), ..s }, at, ty, Op.Field(payload, 0))
   let (state, rest) = cfg.emit(state, at, mono.close(cx.p, it, at)?, Op.Field(payload, 1))
-  let ready = invariants(cx, destructure(cx, state, c[0], ty, x)?, c[2..<c.len() - 1])?
+  let ready = specification(cx, destructure(cx, state, c[0], ty, x)?, c, spec)?
   let (next, _) = expr(cx, ready, c[c.len() - 1])?
   let mut end = next
   if end.current >= 0 {
@@ -1279,7 +1305,7 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Str
   unit_value(cfg.enter(end, done, ids, 0), at)
 }
 
-fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: String) -> Out {
+fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.LoopSpec) -> Out {
   let source = cx.arena[c[1]]
   let extent = site(cx, c[1])
   let bounds = source.children
@@ -1308,10 +1334,10 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
   } else {
     let input = inferred(cx, c[1])?
     if input == types.Ty.TyNamed("std.octets.Bytes", []) {
-      return pull_loop(cx, initial, at, c, label, types.Ty.TyInt)
+      return pull_loop(cx, initial, at, c, spec, types.Ty.TyInt)
     }
     if let types.Ty.TyIter(item) = input {
-      return pull_loop(cx, initial, at, c, label, item)
+      return pull_loop(cx, initial, at, c, spec, item)
     }
     let item = match input {
       types.Ty.TyArray(t) => t,
@@ -1334,7 +1360,8 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
     (s, lo, hi, seq, item)
   }
   let body = c[c.len() - 1]
-  let ids = assigned(cx, s, [body])
+  let mut ids = assigned(cx, s, [body])
+  if spec.measure && !s.coroutine { ids = ids.push(find_local(s, BOUND)) }
   let header = s.blocks.len()
   let s = cfg.join(s, at, Some(Ty.Int), ids)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [first], ids)))
@@ -1346,7 +1373,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
   let b = site(cx, body)
   let s = cfg.join(cfg.block(s, b, []), at, None, ids)
   let s = cfg.finish(s, at, Exit.Branch(more, cfg.plain(run), cfg.edge(s, done, [], ids)))
-  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label, header: -1, done, carried: ids }
+  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label: spec.label, header: -1, done, carried: ids }
   let k = s.loops.len()
   let mut state = State { current: run, loops: s.loops.push(frame), ..s }
   let (decoded, scalar, following) = if chars { decode(cx, state, extent, seq, counter)? } else { (state, -1, -1) }
@@ -1371,7 +1398,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
       state = destructure(cx, next, c[0], item, value)?
     },
   }
-  let (next, _) = expr(cx, invariants(cx, state, c[2..<c.len() - 1])?, body)?
+  let (next, _) = expr(cx, specification(cx, state, c, spec)?, body)?
   state = next
   if state.current >= 0 {
     state = latch(state, k)
@@ -1460,9 +1487,7 @@ fn repeat(cx: Context, s: State, at: ir.Span, c: Array[Int], label: String) -> O
 // after each iteration, and the measure is natural and falls in each one.
 fn repeat_checked(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.LoopSpec) -> Out {
   let body = c[c.len() - 1]
-  let clauses = c[1..<1 + spec.invariants]
-  let measures = c[1 + spec.invariants..<c.len() - 1]
-  let s = invariants(cx, initial, clauses)?
+  let s = invariants(cx, initial, c[1..<1 + spec.invariants])?
   let ids = assigned(cx, s, [body, c[0]])
   let header = s.blocks.len()
   let s = cfg.join(s, at, None, ids)
@@ -1476,13 +1501,8 @@ fn repeat_checked(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec:
   let k = s.loops.len()
   let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label: spec.label, header: -1, done, carried: ids }
   let mut state = State { current: run, loops: s.loops.push(frame), ..s }
-  let mut before: Array[Int] = []
-  for id in measures {
-    let (next, n) = measure(cx, state, id, -1)?
-    state = next
-    before = before.push(n)
-  }
-  let (next, _) = expr(cx, state, body)?
+  let (ready, before) = measures(cx, state, c, spec)?
+  let (next, _) = expr(cx, ready, body)?
   state = next
   if state.current >= 0 {
     state = latch(state, k)
@@ -1491,11 +1511,29 @@ fn repeat_checked(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec:
   let step = state.loops[k].header
   state = State { loops: state.loops[0..<k], locals: s.locals, ..state }
   if step >= 0 {
-    state = invariants(cx, cfg.enter(state, step, ids, 0), clauses)?
-    for i in 0..<measures.len() { state = measure(cx, state, measures[i], before[i])?.0 }
+    state = checked_again(cx, cfg.enter(state, step, ids, 0), c, spec, before)?
     state = cfg.finish(protect(cx, state, b)?, b, Exit.Jump(cfg.edge(state, header, [], ids)))
   }
   unit_value(cfg.enter(state, done, ids, 0), at)
+}
+
+// The measures of a `while` or `loop` before its body.
+fn measures(cx: Context, initial: State, c: Array[Int], spec: ast.LoopSpec) -> Result[(State, Array[Int]), Problem] {
+  let mut s = initial
+  let mut before: Array[Int] = []
+  for id in c[1 + spec.invariants..<c.len() - 1] {
+    let (next, n) = measure(cx, s, id, -1)?
+    s = next
+    before = before.push(n)
+  }
+  Ok((s, before))
+}
+
+// What a `while` or `loop` tests after its body.
+fn checked_again(cx: Context, initial: State, c: Array[Int], spec: ast.LoopSpec, before: Array[Int]) -> Result[State, Problem] {
+  let mut s = invariants(cx, initial, c[1..<1 + spec.invariants])?
+  for i in 0..<before.len() { s = measure(cx, s, c[1 + spec.invariants + i], before[i])?.0 }
+  Ok(s)
 }
 
 // The value of a `decreases` clause, tested against `previous` if it exists.
@@ -3299,8 +3337,10 @@ const THUNK: Int = -5
 const EACH: Int = -6
 const UPDATE: Int = -7
 // Hidden binding keys: the awaited child, the arguments of an operation that
-// is performed again, and the evaluated operands of a thunk by expression.
+// is performed again, the evaluated operands of a thunk by expression, and the
+// bound of the next measure of a `for` loop.
 const CHILD: Int = -4
+const BOUND: Int = -50
 const ARGUMENT: Int = -100
 const OPERAND: Int = -1000
 
@@ -4733,8 +4773,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
     ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => return branch(cx, initial, id, c, op),
-    ExprKind.For(spec) if c.len() == 3 || cx.p.table.fixed && !spec.measure => return iterate(cx, initial, at, c, spec.label),
-    ExprKind.Loop(spec) if c.len() == 2 => return forever(cx, initial, id, c[1], spec.label),
+    ExprKind.For(spec) if c.len() == 3 || cx.p.table.fixed => return each(cx, initial, at, c, spec),
+    ExprKind.Loop(spec) if c.len() == 2 || cx.p.table.fixed => return forever(cx, initial, id, c, spec),
     ExprKind.While(spec) if c.len() == 2 => return repeat(cx, initial, at, c, spec.label),
     ExprKind.While(spec) if cx.p.table.fixed => return repeat_checked(cx, initial, at, c, spec),
     ExprKind.Return => {
@@ -5078,9 +5118,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   emit(cx, s, at, t, op)
 }
 
-fn forever(cx: Context, initial: State, id: Int, body_id: Int, label: String) -> Out {
+fn forever(cx: Context, initial: State, id: Int, c: Array[Int], spec: ast.LoopSpec) -> Out {
   let at = site(cx, id)
-  let ids = assigned(cx, initial, [body_id])
+  let body = c[c.len() - 1]
+  // `continue` and the end of the body reach the tests through a latch.
+  let checked = c.len() > 2
+  let initial = invariants(cx, initial, c[1..<1 + spec.invariants])?
+  let ids = assigned(cx, initial, [body])
   let header = initial.blocks.len()
   let result = match inferred(cx, id)? {
     types.Ty.TyUnit | types.Ty.TyNever => None,
@@ -5088,20 +5132,31 @@ fn forever(cx: Context, initial: State, id: Int, body_id: Int, label: String) ->
   }
   let s = cfg.join(initial, at, None, ids)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [], ids)))
-  let frame = cfg.LoopFrame { at, result, depth: s.cleanups.len(), label, header, done: -1, carried: ids }
+  let k = s.loops.len()
+  let frame = cfg.LoopFrame { at, result, depth: s.cleanups.len(), label: spec.label, header: if checked { -1 } else { header }, done: -1, carried: ids }
   let start = cfg.enter(State { loops: s.loops.push(frame), ..s }, header, ids, 0)
-  let (next, _) = expr(cx, start, body_id)?
-  let extent = site(cx, body_id)
-  let end = if next.current < 0 { next } else { cfg.finish(protect(cx, next, extent)?, extent, Exit.Jump(cfg.edge(next, header, [], ids))) }
-  let done = end.loops[s.loops.len()].done
-  let state = State { loops: end.loops[0..<s.loops.len()], locals: start.locals, ..end }
+  let (ready, before) = measures(cx, start, c, spec)?
+  let (next, _) = expr(cx, ready, body)?
+  let extent = site(cx, body)
+  let mut end = if checked && next.current >= 0 { latch(next, k) } else { next }
+  let step = end.loops[k].header
+  if end.current >= 0 {
+    if !checked { end = protect(cx, end, extent)? }
+    end = cfg.finish(end, extent, Exit.Jump(cfg.edge(end, step, [], ids)))
+  }
+  let done = end.loops[k].done
+  end = State { loops: end.loops[0..<k], locals: start.locals, ..end }
+  if checked && step >= 0 {
+    end = checked_again(cx, cfg.enter(end, step, ids, 0), c, spec, before)?
+    end = cfg.finish(protect(cx, end, extent)?, extent, Exit.Jump(cfg.edge(end, header, [], ids)))
+  }
   if done < 0 {
-    return Ok((state, -1))
+    return Ok((end, -1))
   }
   if result.is_some() {
-    return Ok((cfg.enter(state, done, ids, 1), state.blocks[done].params[0].id))
+    return Ok((cfg.enter(end, done, ids, 1), end.blocks[done].params[0].id))
   }
-  unit_value(cfg.enter(state, done, ids, 0), at)
+  unit_value(cfg.enter(end, done, ids, 0), at)
 }
 
 fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool, c: Array[Int]) -> Out {

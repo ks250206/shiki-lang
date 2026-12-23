@@ -752,11 +752,13 @@ fn words_to_f64(high: Int, low: Int) -> F64 {
   if high == 0 && low >= 0 { return intrinsic_int_to_f64(low) }
   // Keep 62 bits and a sticky bit, far more than the 53 that survive.
   let lead = if high == 0 { 64 + intrinsic_compute_clz(low) } else { intrinsic_compute_clz(high) }
+  // `below(n)` has the n low bits set. `(1 << 63) - 1` overflows.
   let shift = 66 - lead
+  let below = fn(n: Int) -> Int { if n == 63 { 9223372036854775807 } else { intrinsic_int_shl(1, n) - 1 } }
   let (kept, lost) = if shift >= 64 {
-    (intrinsic_compute_ushr(high, shift - 64), low != 0 || shift > 64 && high & (intrinsic_int_shl(1, shift - 64) - 1) != 0)
+    (intrinsic_compute_ushr(high, shift - 64), low != 0 || shift > 64 && high & below(shift - 64) != 0)
   } else {
-    (intrinsic_int_shl(high, 64 - shift) | intrinsic_compute_ushr(low, shift), low & (intrinsic_int_shl(1, shift) - 1) != 0)
+    (intrinsic_int_shl(high, 64 - shift) | intrinsic_compute_ushr(low, shift), low & below(shift) != 0)
   }
   let value = intrinsic_int_to_f64(kept | (if lost { 1 } else { 0 }))
   value * intrinsic_compute_from_bits(intrinsic_int_shl(1023 + shift, 52))

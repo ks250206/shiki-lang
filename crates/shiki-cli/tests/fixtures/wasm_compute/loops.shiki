@@ -48,6 +48,62 @@ fn prefix(data: Array[Int], p: Array[Int]) -> Bool {
   true
 }
 
+// The clauses of `for`, `loop` and `while let` come in any order.
+fn counted() -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<4
+    decreases 4 - i
+    invariant out.len() <= i
+    invariant forall k: Int :: k == k
+  { if i == 1 { continue }
+    out = out.push(i)
+  }
+  for x in out.iter().map(fn(x) { x * 10 })
+    decreases 100 - x
+  { out = out.push(x) }
+  for (at, c) in "aé\u{65e5}".char_byte_indices()
+    decreases 9 - at
+  { out = out.push(at + c.to_string().byte_len()) }
+  'outer: for x in [3, 2, 1]
+    decreases x
+  {
+    for y in 0..=x
+      invariant y <= x
+      decreases x - y
+    { if y == 2 { continue 'outer }
+      if x == 1 { break 'outer }
+      out = out.push(x * y)
+    }
+  }
+  out
+}
+
+fn repeated(limit: Int) -> (Int, Int, Int) {
+  let mut i = 0
+  let v = loop
+    decreases 9 - i
+    invariant i < 9
+  { i += 1
+    for z in ["a"]
+      decreases 0
+    { if i == 2 { break } }
+    if i % 2 == 0 { continue }
+    if i >= limit { break i * 100 }
+  }
+  let mut n = 0
+  let next = fn(k: Int) { if k < 3 { Some(k) } else { None } }
+  while let Some(x) = next(n)
+    decreases 3 - n
+    invariant n <= 3
+  { n += 1 }
+  let mut m = 0
+  while let Some(x) = next(m) && let Some(y) = next(m + 1)
+    decreases 9 - m
+    invariant m < 3
+  { m += y - x }
+  (v, n, m)
+}
+
 fn kept(a: Int) -> Int
   ensures a > 3 ==> result > 3
 { a }
@@ -55,6 +111,7 @@ fn kept(a: Int) -> Int
 fn main() effects { Console } {
   println((sum_to(0), sum_to(1), sum_to(10), skipping(0), skipping(6), skipping(40)))
   println((prefix([1, 2], [1]), prefix([1, 2], [2]), kept(4), kept(1)))
+  println((counted(), repeated(3), repeated(5)))
   println((math.gcd(12, 18), math.lcm(4, 6), math.binomial(5, 2), math.factorize(360)))
   println((bytes.starts_with([1, 2], [1]), bytes.ends_with([1, 2], [1])))
   println((bytes.to_u8([1, 255]), bytes.to_u8([256]), bytes.from_u8([3u8])))

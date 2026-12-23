@@ -9,11 +9,23 @@
 //   call(3, i)  returns the four reply bytes at i.
 // The reply is a status byte (0), a result tag (0 Ok, 1 Err) and the payload.
 //
-// The compiler host replaces the marker line below with the shared modules in
-// `backend/javascript/` and the codecs beside this file. They stay inside one
-// function, so a program without these builtins never evaluates them.
+// A direct import resolves the modules below (ADR 0290). The compiler host
+// drops the imports and puts the same modules at the marker line instead. They
+// stay inside one function there, so a program without these builtins never
+// evaluates them.
 import { createRegexHost } from "./regex.mjs";
 import { createCryptoHost } from "./crypto.mjs";
+import { variant } from "./values.mjs";
+import { exactOp } from "../javascript/exact.mjs";
+import { calendarOp } from "../javascript/calendar.mjs";
+import { digestOp } from "../javascript/digest.mjs";
+import { byteMethod } from "../javascript/bytes.mjs";
+import { randomOp } from "../javascript/random.mjs";
+import { COMP_BYTE_LIMIT, CompressError, compCheckLimit, compReadBytes, compressBytes } from "../javascript/compress.mjs";
+import { joseCall } from "./jose.mjs";
+import { zstdCompress, zstdDecompress } from "./zstd.mjs";
+import { rasterOp } from "./raster.mjs";
+import { scienceOp } from "./science.mjs";
 
 export const COMPUTE_CAPABILITIES = [
   "calendar", "compress", "crypto", "digest", "encoding", "exact", "random", "raster", "regex", "science",
@@ -26,14 +38,6 @@ const COMPUTE_OWNERS = {
 };
 
 function computeDomains() {
-  // The value shapes of the JavaScript target, which the shared modules use.
-  const variant = (tag, fields) => ({ tag, fields });
-  const array = values => values;
-  const record = (name, fields) => ({ name, fields });
-  const fail = (_span, code, message) => { throw new Error(code + " " + message); };
-  const textSize = s => new TextEncoder().encode(s).length;
-  const floatBits = x => new BigUint64Array(new Float64Array([x]).buffer)[0];
-
   //@modules
 
   // The names of the crypto host's operations, in its own order.
@@ -124,30 +128,57 @@ function computeItems(types) {
   return out;
 }
 
-const COMPUTE_TEXT = new TextDecoder("utf-8", { ignoreBOM: true });
+const COMPUTE_TEXT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const COMPUTE_UTF8 = new TextEncoder();
+// Above every packet of arguments within the limits of the operations.
+const COMPUTE_PACKET_LIMIT = 1 << 29;
 
+// The packet comes from the module: a bad length is an error before it is a
+// size to allocate, and never a shorter argument.
+function computeMalformed(capability = "compute") {
+  throw new RangeError("shiki:" + capability + " received a malformed packet");
+}
+
+// The fewest bytes that a value of this type takes.
+function computeLeast(type) {
+  if (type[0] === "b") return 1;
+  return type[0] === "(" ? computeItems(type.slice(1, -1)).reduce((n, t) => n + computeLeast(t), 0) : 8;
+}
+
+// Reads the arguments, which are bytes[at..end].
 class ComputeReader {
-  constructor(bytes, at) {
+  constructor(bytes, at, end) {
     this.bytes = bytes;
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
     this.at = at;
+    this.end = end;
   }
-  int() { this.at += 8; return this.view.getBigInt64(this.at - 8, true); }
-  take(n) { this.at += n; return this.bytes.subarray(this.at - n, this.at); }
+  // The offset of the next n bytes.
+  skip(n) {
+    if (!(n >= 0 && n <= this.end - this.at)) computeMalformed();
+    this.at += n;
+    return this.at - n;
+  }
+  int() { return this.view.getBigInt64(this.skip(8), true); }
+  take(n) { const at = this.skip(n); return this.bytes.subarray(at, at + n); }
+  // A number of items that the rest of the arguments can hold.
+  count(n, least) {
+    if (!(n >= 0 && n * least <= this.end - this.at)) computeMalformed();
+    return n;
+  }
   value(type) {
     switch (type[0]) {
       case "i": return this.int();
-      case "f": this.at += 8; return this.view.getFloat64(this.at - 8, true);
-      case "b": return this.bytes[this.at++] !== 0;
+      case "f": return this.view.getFloat64(this.skip(8), true);
+      case "b": return this.bytes[this.skip(1)] !== 0;
       case "s": return COMPUTE_TEXT.decode(this.take(Number(this.int())));
       case "y": {
         // A negative length marks words: some value is outside 0..255.
         const n = Number(this.int());
-        return n >= 0 ? this.take(n) : Array.from({ length: -1 - n }, () => this.int());
+        return n >= 0 ? this.take(n) : Array.from({ length: this.count(-1 - n, 8) }, () => this.int());
       }
       case "[": {
-        const inner = type.slice(1, -1), out = new Array(Number(this.int()));
+        const inner = type.slice(1, -1), out = new Array(this.count(Number(this.int()), computeLeast(inner)));
         for (let i = 0; i < out.length; i++) out[i] = this.value(inner);
         return out;
       }
@@ -195,13 +226,17 @@ let computeTable = null;
 
 function computePacket(capability, packet) {
   // Three fields after u32 lengths: the domain, the operation, the arguments.
-  const view = new DataView(packet.buffer), fields = [];
-  for (let at = 0; fields.length < 3;) {
-    const n = view.getUint32(at, true);
-    fields.push([at + 4, n]);
-    at += 4 + n;
+  const view = new DataView(packet.buffer, packet.byteOffset, packet.length), fields = [];
+  let end = 0;
+  while (fields.length < 3) {
+    if (packet.length - end < 4) computeMalformed(capability);
+    const at = end + 4, n = view.getUint32(end, true);
+    if (n > packet.length - at) computeMalformed(capability);
+    end = at + n;
+    fields.push([at, end]);
   }
-  const op = COMPUTE_TEXT.decode(packet.subarray(fields[1][0], fields[1][0] + fields[1][1]));
+  if (end !== packet.length) computeMalformed(capability);
+  const op = COMPUTE_TEXT.decode(packet.subarray(...fields[1]));
   computeTable ??= new Map(COMPUTE_TABLE.trim().split("\n").map(line => {
     const [name, args, result] = line.split(" ");
     return [name, [computeItems(args), result]];
@@ -210,8 +245,9 @@ function computePacket(capability, packet) {
   if (!signature || COMPUTE_OWNERS[op.split(".")[0]] !== capability) {
     throw new Error("shiki:" + capability + " has no operation " + op);
   }
-  const reader = new ComputeReader(packet, fields[2][0]);
+  const reader = new ComputeReader(packet, ...fields[2]);
   const args = signature[0].map(t => reader.value(t));
+  if (reader.at !== reader.end) computeMalformed(capability);
   computeRun ??= computeDomains();
   const reply = computeRun(op, args, signature[1]);
   const out = new ComputeWriter();
@@ -223,26 +259,32 @@ function computePacket(capability, packet) {
 
 /** The import object of one capability. A packet belongs to one call. */
 export function createComputeHost(capability) {
-  let packet = null, at = 0, reply = null;
+  let packet = null, size = 0, at = 0, reply = null;
   return {
     call(op, value) {
       switch (op) {
         case 0:
-          packet = new DataView(new ArrayBuffer((value + 3) & ~3));
+          // The size is unsigned. Words arrive whole, so the buffer rounds up.
+          size = value >>> 0;
+          if (size > COMPUTE_PACKET_LIMIT) computeMalformed(capability);
+          packet = new DataView(new ArrayBuffer((size + 3) & ~3));
           at = 0;
           return 0;
         case 1:
+          if (!packet || at === packet.byteLength) computeMalformed(capability);
           packet.setInt32(at, value, true);
           at += 4;
           return 0;
         case 2: {
-          const bytes = new Uint8Array(packet.buffer);
+          if (!packet || at !== packet.byteLength) computeMalformed(capability);
+          const bytes = new Uint8Array(packet.buffer, 0, size);
           packet = null;
           try { reply = computePacket(capability, bytes); } finally { if (capability === "crypto") bytes.fill(0); }
           reply.room(3);
           return reply.at;
         }
         default: {
+          if (!reply || !(value >= 0 && value < reply.at)) computeMalformed(capability);
           const word = reply.view.getInt32(value, true);
           if (value + 4 >= reply.at) {
             if (capability === "crypto") reply.bytes.fill(0);
@@ -256,4 +298,151 @@ export function createComputeHost(capability) {
 }
 
 // The signatures of crates/shiki-providers/src/science/builtins.txt.
-//@table
+const COMPUTE_TABLE = `Bytes.from_shift_jis y s
+Bytes.from_windows1252 y s
+Bytes.to_shift_jis s y
+Bytes.to_windows1252 s y
+BigFloat.add ssis s
+BigFloat.compare ss i
+BigFloat.div ssis s
+BigFloat.mul ssis s
+BigFloat.parse sis s
+BigFloat.sub ssis s
+BigFloat.to_decimal sis s
+BigInt.add ss s
+BigInt.compare ss i
+BigInt.div ss s
+BigInt.gcd ss s
+BigInt.isqrt s s
+BigInt.mul ss s
+BigInt.parse s s
+BigInt.pow si s
+BigInt.rem ss s
+BigInt.sub ss s
+Calendar.date s s
+Calendar.format is s
+Calendar.format_millis is s
+Calendar.parse s i
+Calendar.parts is (iiiiiii)
+Calendar.resolve ss [i]
+Calendar.strftime iss s
+Calendar.strptime sss [i]
+Compress.deflate_compress y y
+Compress.deflate_decompress yi y
+Compress.gzip_compress y y
+Compress.gzip_decompress yi y
+Compress.zlib_compress y y
+Compress.zlib_decompress yi y
+Compress.zstd_compress y y
+Compress.zstd_decompress yi y
+Crypto.aes256gcm_open yyyy y
+Crypto.aes256gcm_seal yyyy y
+Crypto.ed25519_public y y
+Crypto.ed25519_sign yy y
+Crypto.ed25519_verify yyy b
+Crypto.es256_sign yy y
+Crypto.es256_verify yyy b
+Crypto.hkdf_sha256 yyyi y
+Crypto.hmac_sha256 yy y
+Crypto.hmac_sha256_verify yyy b
+Crypto.hmac_sha512 yy y
+Crypto.hmac_sha512_verify yyy b
+Crypto.password_hash yy y
+Crypto.password_verify yyy b
+Crypto.rs256_sign yy y
+Crypto.rs256_verify yyyy b
+Decimal.add ss s
+Decimal.compare ss i
+Decimal.div ssis s
+Decimal.mul ss s
+Decimal.parse s s
+Decimal.round sis s
+Decimal.sub ss s
+Digest.algorithm y s
+Digest.blake3_derive_key sy y
+Digest.blake3_keyed yy y
+Digest.blake3_xof yi y
+Digest.finish y y
+Digest.hash siy y
+Digest.hmac syy y
+Digest.hmac_verify syyy b
+Digest.init si y
+Digest.length y i
+Digest.siphash24 yy i
+Digest.update yy y
+Hash.sha256 y s
+Hash.sha256_bytes y y
+Hash.sha512 y s
+Hash.sha512_bytes y y
+Interval.add ffff (ff)
+Interval.div ffff (ff)
+Interval.mul ffff (ff)
+Interval.new ff (ff)
+Interval.sub ffff (ff)
+Random.bernoulli iif [b]
+Random.fill_bernoulli iif ([b]i)
+Random.fill_exponential iif ([f]i)
+Random.fill_integers iiii ([i]i)
+Random.fill_normal iiff ([f]i)
+Random.fill_poisson iif ([i]i)
+Random.fill_sample_indices iii ([i]i)
+Random.fill_uniform ii ([f]i)
+Random.fill_weighted ii[f] ([i]i)
+Random.integers iiii [i]
+Random.next_bernoulli if (bi)
+Random.next_exponential if (fi)
+Random.next_f64 i (fi)
+Random.next_int iii (ii)
+Random.next_normal iff (fi)
+Random.next_poisson if (ii)
+Random.next_range iff (fi)
+Random.next_u64 i (ii)
+Random.next_weighted i[f] (ii)
+Random.normal iiff [f]
+Random.sample_indices iii [i]
+Random.uniform ii [f]
+Raster.decode y (iiy)
+Raster.jpeg iiy y
+Raster.png iiy y
+Rational.add ss s
+Rational.compare ss i
+Rational.div ss s
+Rational.mul ss s
+Rational.parse s s
+Rational.sub ss s
+Rational.to_bigfloat sis s
+Rational.to_decimal sis s
+Regex.capture ssi ?s
+Regex.capture_named sss ?s
+Regex.captures ss ?[?s]
+Regex.captures_all ss [[?s]]
+Regex.escape s s
+Regex.find ss ?s
+Regex.find_all ss [s]
+Regex.find_all_spans ss [(siiii)]
+Regex.find_span ss ?(siiii)
+Regex.is_match ss b
+Regex.replace sss s
+Regex.replace_all sss s
+Regex.replace_all_expand sss s
+Regex.replace_expand sss s
+Regex.segments ss ([(s[?s])]s)
+Regex.split ss [s]
+SciFormat.netcdf_decode y (i[(sib)][(ss[f]s)][(s[i][i][(ss[f]s)]s[f]s)])
+SciFormat.netcdf_encode i[(sib)][(ss[f]s)][(s[i][(ss[f]s)]s[f]s)] y
+SciFormat.pack [f]s y
+SciFormat.pack_int [i]s y
+SciFormat.parquet_decode y (i[(ssssb[b][i][f][s][b])][(ss)]s)
+SciFormat.parquet_encode [(ssb[b][i][f][s][b])]sb[(ss)] y
+SciFormat.tiff_decode yi [(iiiisiii[(ii[f]s)][f])]
+SciFormat.tiff_decode_raw yi [(iiiisiii[(ii[f]s)]y)]
+SciFormat.tiff_encode [(iiiiss[f])]sb y
+SciFormat.tiff_encode_raw [(iiiissyiff)]sb y
+SciFormat.tiff_encode_strips [(iiiiss[f]iff)]sb y
+SciFormat.unpack ys [f]
+SciFormat.unpack_int ys [i]
+Uuid.bytes s y
+Uuid.from_bytes y s
+Uuid.parse s s
+Uuid.v7 iy s
+`;

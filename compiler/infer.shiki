@@ -1755,7 +1755,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if count == 0 && !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
     return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
   }
-  if n.text.starts_with("WebFormat.") {
+  if n.text.starts_with("WebFormat.") && !st.g.enums.contains_key(resolve.canonical(st.g, st.m, "WebFormat")) {
     let sig = match n.text {
       "WebFormat.query" => "fn(String) -> Result[Array[(String, String)], String]",
       "WebFormat.cookie" => "fn(String, String) -> Result[String, String]",

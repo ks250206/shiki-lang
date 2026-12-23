@@ -1230,3 +1230,11 @@ function rasterOp(name, args) {
     throw e;
   }
 }
+
+export { rasterOp };
+import {
+  COMP_CL_ORDER, COMP_DIST_BASE, COMP_DIST_EXTRA, COMP_FIXED_DIST, COMP_FIXED_LIT, COMP_LEN_BASE,
+  COMP_LEN_EXTRA, COMP_LEN_SYM, CompBits, CompressError, compBuildTree, compCodes, compCrc32,
+  compReadBytes,
+} from "../javascript/compress.mjs";
+import { variant } from "./values.mjs";

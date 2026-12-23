@@ -672,6 +672,7 @@ pub struct Extra {
   pub wasi: Bool,
   pub syscalls: Array[String],
   pub diagnostics: Array[(ir.Span, String, String)],
+  pub captures: Bool,
   // Some printer formats a float.
   pub floats: Bool,
   // Type entries after the recursive group, and how many.
@@ -1218,6 +1219,16 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(get(b, x), [read(idx(b, x), 0), i32c(k), I32_EQ])
     },
     ir.Op.Environment(_, xs) => {
+      if !xs.is_empty() {
+        // Per-entry Core environment and capture budgets. Empty
+        // environments are free.
+        b = Body { x: Extra { captures: true, ..b.x }, ..b }
+        let n = xs.len()
+        let base_global = if b.x.wasi { 1 } else { 0 }
+        b = put(b, [gget(base_global), I32_EQZ, gget(base_global + 1), i32c(n), I32_LT_U, I32_OR, IF])
+        b = trap(b, span, "SHK-R005", "closure environment limit exceeded")
+        b = put(b, [END, gget(base_global), i32c(1), I32_SUB, gset(base_global), gget(base_global + 1), i32c(n), I32_SUB, gset(base_global + 1)])
+      }
       for x in xs {
         b = get(b, x)
       }
@@ -3813,7 +3824,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) 
     return Err(unsupported(entry.item.span, "host text or math import"))
   }
   let fn_base = if wasi { 15 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) + capabilities.len() }
-  let mut x = Extra { library, wasi, syscalls, diagnostics: [], floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -3857,7 +3868,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) 
     x = next
   }
   if t.byte_views { x = byte_view_helpers(t, x) }
-  // The state of the WASI host runtime is global 1, before any sink.
+  // The two closure budgets come before the sinks, even for a later closure.
+  // The state of the WASI host runtime is the first sink, global 3.
   let mut sinks = if shared == Val.I32 { [] } else { [nullable(shared)] }
   let mut finish = -1
   for (i, f) in p.functions.iter().enumerate() { if wasi && f.signature.item.name == wasi_host.PATH + "::finish" { finish = i + fn_base } }
@@ -3873,10 +3885,10 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) 
     // Keep the last black_box argument live in a private typed global.
     let mut sink = -1
     if core_opt.barrier(sig.item.name) && params.len() == 1 {
-      sink = (if wasi { 1 } else { 0 }) + sinks.len()
+      sink = (if wasi { 3 } else { 2 }) + sinks.len()
       sinks = sinks.push(nullable(params[0]))
     } else if sig.item.name.starts_with(COMPUTE + "table_") {
-      sink = (if wasi { 1 } else { 0 }) + sinks.len()
+      sink = (if wasi { 3 } else { 2 }) + sinks.len()
       sinks = sinks.push(nullable(value_of(t, sig.result)))
     }
     let (x6, body) = compile(p, f, t, x5, sink)?
@@ -3919,6 +3931,12 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
     let string = index_of(t, ir.Ty.String)
     globals = flat([enc_val(Val.Ref(true, string)), [1, 0xd0], sleb(string), END])
     nglobals = 1
+  }
+  if x.captures || !sinks.is_empty() {
+    for limit in [65536, 1048576] {
+      globals = globals.concat([0x7f, 1]).concat(i32c(limit)).concat(END)
+      nglobals += 1
+    }
   }
   for ty in sinks {
     let init = match ty {
@@ -4653,13 +4671,13 @@ fn wasi_primitive(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: 
     return Ok(put(b, [target, I64_EXTEND_U]))
   }
   if name == "started" {
-    return Ok(put(b, [gget(1), [0xd1], I32_EQZ]))
+    return Ok(put(b, [gget(3), [0xd1], I32_EQZ]))
   }
   if name == "load" {
-    return Ok(put(b, [gget(1), AS_NON_NULL]))
+    return Ok(put(b, [gget(3), AS_NON_NULL]))
   }
   if name == "save" {
-    return Ok(put(get(b, args[0]), [gset(1), i32c(0)]))
+    return Ok(put(get(b, args[0]), [gset(3), i32c(0)]))
   }
   let word_at = fn(b: Body, k: Int) -> Body { put(get(b, args[k]), [I32_WRAP]) }
   match name {

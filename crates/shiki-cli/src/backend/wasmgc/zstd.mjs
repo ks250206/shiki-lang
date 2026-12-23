@@ -220,41 +220,56 @@ function zstdDecompress(src, limit) {
   if (single) window = content;
   if (window > ZSTD_WINDOW) zstdBad();
   const most = Math.min(window, ZSTD_BLOCK), state = {}, history = [1, 4, 8];
-  let out = new Uint8Array(Math.min(limit + ZSTD_BLOCK, Math.max(1024, src.length * 4))), size = 0;
+  // `size` counts every decoded byte, but only the first `limit` are kept: the
+  // rest of the frame can still be invalid, which is another error than being
+  // too long, and no check depends on the bytes themselves.
+  let out = new Uint8Array(Math.min(limit, Math.max(1024, src.length * 4))), size = 0;
+  // The end of the next n bytes within the limit, with room for them.
   const room = n => {
-    if (size + n <= out.length) return;
-    const wider = new Uint8Array(Math.max(size + n, out.length * 2));
-    wider.set(out.subarray(0, size));
-    out = wider;
+    const end = Math.min(size + n, limit);
+    if (end > out.length) {
+      const wider = new Uint8Array(Math.min(limit, Math.max(end, out.length * 2)));
+      wider.set(out.subarray(0, Math.min(size, limit)));
+      out = wider;
+    }
+    return end;
+  };
+  const put = bytes => {
+    const end = room(bytes.length);
+    if (end > size) out.set(bytes.subarray(0, end - size), size);
+    size += bytes.length;
   };
   for (let last = 0; !last;) {
     const head = number(take(3)), length = head >> 3, kept = size - Math.min(size, window);
     last = head & 1;
     const kind = head >> 1 & 3;
     if (kind === 3 || length > ZSTD_BLOCK || kind < 2 && length > most) zstdBad();
-    if (kind === 0) { room(length); out.set(take(length), size); size += length; }
-    else if (kind === 1) { room(length); out.fill(take(1)[0], size, size + length); size += length; }
+    if (kind === 0) put(take(length));
+    else if (kind === 1) {
+      const end = room(length), byte = take(1)[0];
+      if (end > size) out.fill(byte, size, end);
+      size += length;
+    }
     else {
       const raw = take(length), [literals, used] = zstdLiterals(raw, state), sequences = zstdSequences(raw.subarray(used), state);
       let lit = 0, made = 0;
       for (let i = 0; i < sequences.length; i += 3) {
         const ll = sequences[i], ml = sequences[i + 1], code = sequences[i + 2];
         if (lit + ll > literals.length) zstdBad();
-        room(ll + ml);
-        out.set(literals.subarray(lit, lit + ll), size);
-        lit += ll; size += ll;
+        put(literals.subarray(lit, lit + ll));
+        lit += ll;
         const pick = ll ? code - 1 : code, offset = code > 3 ? code - 3 : pick < 3 ? history[pick] : history[0] - 1;
         if (offset <= 0) zstdBad();
         if (code > 3 || pick > 1) history[2] = history[1];
         if (code > 3 || pick > 0) { history[1] = history[0]; history[0] = offset; }
         if (offset > size - kept) zstdBad();
-        for (let k = 0; k < ml; k++, size++) out[size] = out[size - offset];
+        const end = room(ml);
+        for (let k = size; k < end; k++) out[k] = out[k - offset];
+        size += ml;
         made += ll + ml;
         if (made > most) zstdBad();
       }
-      room(literals.length - lit);
-      out.set(literals.subarray(lit), size);
-      size += literals.length - lit;
+      put(literals.subarray(lit));
     }
     if (last && flags & 4) take(4);
     if (size - (last ? 0 : window) > limit) compFail("decompressed data exceeds limit");
@@ -508,3 +523,6 @@ function zstdCompress(src) {
   word(zstdHash(src), 4);
   return out.done();
 }
+
+export { zstdCompress, zstdDecompress };
+import { CompBits, compFail } from "../javascript/compress.mjs";

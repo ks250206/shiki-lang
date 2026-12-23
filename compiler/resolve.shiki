@@ -213,28 +213,51 @@ fn with_octets(program: Program) -> Program {
 
 // ADR 0291. `WebFormat.encode` and `Ident.nanoid` stand for functions of a
 // standard module. A Wasm program that writes one imports the module under
-// that alias. A file that binds or declares the name itself does not.
+// that alias. A file that declares or imports the name itself does not. A
+// local variable only shadows the alias in its scope (`parser.shadows`).
 pub fn implicit_imports(source: String) -> Array[(String, String)] {
-  [("WebFormat", "std.webformat"), ("Ident", "std.ident")].iter().filter(fn(i: (String, String)) { source.contains(i.0 + ".") && names_module(source, i.0) }).collect()
+  parser.implicit_modules().iter().filter(fn(i: (String, String)) { source.contains(i.0) && names_module(source, i.0) }).collect()
 }
 
-// Whether a member access follows every use of `alias`, and there is one.
+// `namespace_site` and `implicit_candidates` of the Rust parser: some
+// `alias.member`, and neither a declaration nor an import of `alias`.
 fn names_module(source: String, alias: String) -> Bool {
   let input = lexer.lex(source)
-  let mut previous = ""
-  let mut before = ""
-  let mut found = false
+  let mut words: Array[String] = []
+  let mut previous = "\n"
+  // Inside an import line, and inside its braces.
+  let mut importing = false
+  let mut selecting = false
   for t in input.tokens {
     if t.kind == lexer.Kind.Trivia { continue }
     let word = lexer.text(input.source, t)
-    if previous == alias && before != "." {
-      if word != "." {
-        return false
-      }
-      found = true
+    let start = previous == "\n" || previous == ";" || previous == "pub"
+    if word == "import" && start && !selecting { importing = true }
+    if t.kind == lexer.Kind.Newline || word == ";" {
+      importing = importing && selecting
+      previous = if t.kind == lexer.Kind.Newline { "\n" } else { word }
+      continue
     }
-    before = previous
+    if importing {
+      if word == "{" { selecting = true }
+      if word == "}" { selecting = false }
+    }
     previous = word
+    words = words.push(if importing { "import " + word } else { word })
+  }
+  let mut found = false
+  for (i, word) in words.iter().enumerate() {
+    let after = words.get(i + 1).unwrap_or("")
+    let before = if i > 0 { words[i - 1] } else { "" }
+    // The alias of an import is its last segment. A brace may follow it.
+    if word == "import " + alias && (after != "import ." || words.get(i + 2) == Some("import {")) {
+      return false
+    }
+    if word != alias { continue }
+    if ["struct", "enum", "trait", "type", "newtype", "effect", "fn", "const"].contains(before) {
+      return false
+    }
+    found = found || before != "." && after == "."
   }
   found
 }

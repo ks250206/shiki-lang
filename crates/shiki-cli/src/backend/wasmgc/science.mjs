@@ -1197,3 +1197,7 @@ function scienceOp(op, args) {
     throw e;
   }
 }
+
+export { scienceOp };
+import { CompressError, compGunzipMember, compGzip, compUnzlib, compZlib } from "../javascript/compress.mjs";
+import { record, variant } from "./values.mjs";

@@ -540,3 +540,11 @@ function compressOp(name, args, span) {
     throw e;
   }
 }
+
+export {
+  COMP_BYTE_LIMIT, COMP_CL_ORDER, COMP_DIST_BASE, COMP_DIST_EXTRA, COMP_FIXED_DIST, COMP_FIXED_LIT,
+  COMP_LEN_BASE, COMP_LEN_EXTRA, COMP_LEN_SYM, CompBits, CompressError, compBuildTree, compCodes,
+  compCrc32, compReadBytes, compCheckLimit, compFail, compGunzipMember, compGzip, compUnzlib,
+  compZlib, compressBytes,
+};
+import { array, variant } from "../wasmgc/values.mjs";

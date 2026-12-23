@@ -202,3 +202,7 @@ function joseCall(name, args) {
     throw e;
   }
 }
+
+export { joseCall };
+import { dgDigest, dgHmac } from "../javascript/digest.mjs";
+import { variant } from "./values.mjs";
