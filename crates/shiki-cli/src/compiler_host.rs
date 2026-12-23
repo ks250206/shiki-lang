@@ -561,11 +561,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let mut result = status(true);
             match component::contract::service(&args[2..]) {
                 Ok(text) => result[1] = text,
-                Err(text) => {
+                Err(failure) => {
                     result = status(false);
-                    reject(By::Stage2, "link", text.trim_end());
+                    stage2_rejected("link", &failure.trace);
                     stage2_unsupported(Some("component"));
-                    result[2] = text;
+                    result[2] = failure.text;
                 }
             }
             if arg(2)? == "publish" && result[0] == "0" {

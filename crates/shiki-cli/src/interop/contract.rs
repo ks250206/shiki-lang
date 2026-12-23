@@ -14,10 +14,10 @@ use sha2::{Digest, Sha256};
 use shiki_interpreter::wit_schema::{self, case_name, ident, type_name};
 use shiki_syntax::{Diagnostic, Span};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use wit_parser::{Type, abi::AbiVariant};
 
@@ -284,6 +284,8 @@ pub struct Contract {
     schema: Schema,
     /// The Shiki module of each exported interface.
     modules: BTreeMap<Item, String>,
+    /// Every WIT file that was read, without symbolic links.
+    inputs: Vec<PathBuf>,
 }
 
 impl Contract {
@@ -302,7 +304,27 @@ impl Contract {
             return Err(problems);
         }
         let modules = schema.modules(Direction::Export).map_err(resolved)?;
-        Ok(Self { schema, modules })
+        let root = Path::new(path);
+        let directory = root.is_dir();
+        let inputs = schema.files.iter().map(|file| {
+            let path = if directory {
+                root.join(&file.path)
+            } else {
+                root.to_owned()
+            };
+            path.canonicalize().map_err(|e| {
+                vec![Problem {
+                    code: "SHK-B002",
+                    ..Problem::wit(Some(path.display().to_string()), e.to_string())
+                }]
+            })
+        });
+        let inputs = inputs.collect::<Result<_, _>>()?;
+        Ok(Self {
+            schema,
+            modules,
+            inputs,
+        })
     }
 
     pub fn schema(&self) -> &Schema {
@@ -332,6 +354,10 @@ impl Contract {
             outline: &outline,
             named: HashMap::new(),
             done: HashMap::new(),
+            active: HashSet::new(),
+            reported: HashSet::new(),
+            failures: 0,
+            limit: 0,
             rows: Vec::new(),
             problems: Vec::new(),
         };
@@ -342,6 +368,15 @@ impl Contract {
                 continue;
             };
             let name = ident(&row.key.function);
+            if row.key.item == Item::World && reserved(&row.key.function) {
+                problems.push(Problem::wit(
+                    row.location.clone(),
+                    format!(
+                        "unsupported WIT {}: the component needs this name for itself; export the function from an interface",
+                        row.key
+                    ),
+                ));
+            }
             implemented.insert((*module, name.clone()), ());
             let Some(f) = functions.get(&(*module, name.as_str())) else {
                 problems.push(Problem::wit(
@@ -418,12 +453,12 @@ impl Contract {
         if needed.contains_key(&Item::World) {
             homes.insert(Item::World, (0, "the entry module".into()));
         }
-        let segment = |path: &str| path.rsplit(['.', '/']).next().unwrap_or(path).to_owned();
+        self.ambiguous(outline, problems);
         for (item, name) in &self.modules {
             let found = outline
                 .imports
                 .iter()
-                .filter(|(path, _)| segment(path) == *name)
+                .filter(|(path, _)| !is_std(path) && segment(path) == *name)
                 .collect::<Vec<_>>();
             match (found.as_slice(), needed.get(item)) {
                 ([(path, module)], _) => {
@@ -435,7 +470,7 @@ impl Contract {
                     homes.insert(item.clone(), (0, "the entry module".into()));
                 }
                 ([], Some(functions)) => {
-                    let mut message = format!(
+                    let message = format!(
                         "the entry module imports no module '{name}' to implement the WIT export '{item}' with {}",
                         functions
                             .iter()
@@ -443,29 +478,6 @@ impl Contract {
                             .collect::<Vec<_>>()
                             .join(", ")
                     );
-                    if let Item::Interface(id) = item {
-                        let short = short_name(id);
-                        // The other interfaces that the short name could mean.
-                        let expected = self
-                            .modules
-                            .iter()
-                            .filter(|(i, _)| match i {
-                                Item::Interface(id) => short_name(id) == short,
-                                Item::Inline(n) => ident(n) == short,
-                                Item::World => false,
-                            })
-                            .map(|(_, name)| format!("'{name}'"))
-                            .collect::<Vec<_>>();
-                        let used = outline.imports.iter().any(|(p, _)| segment(p) == short);
-                        if short != *name && used {
-                            write!(
-                                message,
-                                "; module '{short}' is ambiguous here, expected {}",
-                                expected.join(" and ")
-                            )
-                            .unwrap();
-                        }
-                    }
                     problems.push(Problem::wit(functions[0].location.clone(), message));
                 }
                 (several, Some(functions)) => problems.push(Problem::wit(
@@ -484,6 +496,37 @@ impl Contract {
         homes
     }
 
+    /// An imported module whose name could stand for several interfaces is an
+    /// error even if every interface also has its own module.
+    fn ambiguous(&self, outline: &Outline<'_>, problems: &mut Vec<Problem>) {
+        for (path, _) in &outline.imports {
+            let short = segment(path);
+            // An inline interface can own the short name.
+            if is_std(path) || self.modules.values().any(|name| name == short) {
+                continue;
+            }
+            let meant = self.modules.iter().filter(|(item, name)| match item {
+                Item::Interface(id) => short_names(id, name).iter().any(|n| n == short),
+                _ => false,
+            });
+            let meant = meant.collect::<Vec<_>>();
+            if meant.len() < 2 {
+                continue;
+            }
+            let mut functions = self.schema.functions.iter();
+            let first = functions.find(|f| meant.iter().any(|(item, _)| **item == f.key.item));
+            let list = |names: Vec<String>| names.join(" and ");
+            problems.push(Problem::wit(
+                first.and_then(|f| f.location.clone()),
+                format!(
+                    "module '{path}' is ambiguous for the WIT exports {}; expected {}",
+                    list(meant.iter().map(|(i, _)| format!("'{i}'")).collect()),
+                    list(meant.iter().map(|(_, n)| format!("'{n}'")).collect()),
+                ),
+            ));
+        }
+    }
+
     /// The canonical names of the exported functions.
     fn exports(&self) -> Vec<String> {
         let functions = self.schema.functions.iter();
@@ -492,15 +535,27 @@ impl Contract {
 
     /// Encode, validate and write the component. The result is the text for
     /// standard output.
-    pub fn publish(&self, out: &str, hex: &str, json: bool) -> io::Result<String> {
-        let path = Path::new(out);
+    pub fn publish(&self, out: &str, hex: &str, json: bool) -> Result<String, Vec<Problem>> {
+        self.write(out, hex, json)
+            .map_err(|e| vec![Problem::output(&e)])
+    }
+
+    /// The suffix of a WIT file is not enough. `--wit` accepts any name, and a
+    /// link can lead to one.
+    fn check_output(&self, path: &Path) -> io::Result<()> {
         super::super::check_output(path)?;
-        if path
+        let suffix = path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wit"))
-        {
+            .is_some_and(|e| e.eq_ignore_ascii_case("wit"));
+        if suffix || self.inputs.iter().any(|input| same_file(input, path)) {
             return Err(io::Error::other("refusing to overwrite a WIT file"));
         }
+        Ok(())
+    }
+
+    fn write(&self, out: &str, hex: &str, json: bool) -> io::Result<String> {
+        let path = Path::new(out);
+        self.check_output(path)?;
         let (_, component) = super::encode(&self.schema, hex)?;
         super::super::publish(path, &component)?;
         Ok(if json {
@@ -517,10 +572,65 @@ impl Contract {
     }
 }
 
-/// `kv` for `acme:store/kv@1.2.0`.
-fn short_name(id: &str) -> String {
-    let path = id.split('@').next().unwrap_or(id);
-    ident(path.rsplit('/').next().unwrap_or(path))
+/// Whether both paths lead to one existing file. `input` has no links. The
+/// file number also finds another spelling of a name if case is ignored.
+fn same_file(input: &Path, path: &Path) -> bool {
+    if path.canonicalize().is_ok_and(|p| p == input) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (input.metadata(), path.metadata()) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
+    false
+}
+
+fn segment(path: &str) -> &str {
+    path.rsplit(['.', '/']).next().unwrap_or(path)
+}
+
+/// A module of the standard library never implements an interface.
+fn is_std(path: &str) -> bool {
+    path.split(['.', '/', ':']).next() == Some("std")
+}
+
+/// The shorter forms of a module name for `acme:store/kv@1.2.0`: `kv`,
+/// `store_kv`, `acme_store_kv`, and the same with the version if `name` has it.
+fn short_names(id: &str, name: &str) -> Vec<String> {
+    let path = id.split('@').next().unwrap_or(id).to_ascii_lowercase();
+    let path = path.replace('-', "_");
+    let mut bases = vec![String::new()];
+    for part in path.rsplit(['/', ':']) {
+        let last = &bases[bases.len() - 1];
+        bases.push(if last.is_empty() {
+            part.to_owned()
+        } else {
+            format!("{part}_{last}")
+        });
+    }
+    bases.remove(0);
+    let suffix = bases.iter().find_map(|base| {
+        let suffix = name.strip_prefix(base.as_str())?;
+        (suffix.starts_with("_v") || suffix == "_unversioned").then_some(suffix)
+    });
+    let mut names = Vec::new();
+    for base in &bases {
+        names.push(ident(base));
+        if let Some(suffix) = suffix {
+            names.push(ident(&format!("{base}{suffix}")));
+        }
+    }
+    names.retain(|n| n != name);
+    names
+}
+
+/// The names that the generated core module exports for itself. Functions of an
+/// interface have a prefix, so they never collide.
+fn reserved(name: &str) -> bool {
+    matches!(name, "memory" | "cabi_realloc") || name.starts_with("cabi_post_")
 }
 
 /// What a world can contain and this version cannot build.
@@ -559,31 +669,49 @@ struct Linker<'a> {
     outline: &'a Outline<'a>,
     /// One WIT type stands for one Shiki type in the whole build.
     named: HashMap<usize, Ref<'a>>,
-    /// The reference to the row of each pair, so a difference inside a type
-    /// is reported at its first use only.
+    /// The reference to the row of each pair that matches.
     done: HashMap<(Ref<'a>, String), String>,
+    /// The pairs that contain the current one. Only a newtype keeps the WIT
+    /// type, so only a recursive newtype can meet itself.
+    active: HashSet<(Ref<'a>, String)>,
+    /// Named types whose differences the current parameter or result already
+    /// reported.
+    reported: HashSet<(Ref<'a>, usize)>,
+    /// Counts all differences, also those that are not repeated.
+    failures: usize,
+    /// The value of `failures` that ends the current function.
+    limit: usize,
     rows: Vec<String>,
     /// Of the current function.
     problems: Vec<String>,
 }
 
+/// The most differences in one function. Comparing a failed pair again counts
+/// at least one, so this also bounds the work for types that share many parts.
+const MAX_FAILURES: usize = 1024;
+
 /// Size, alignment, flat values, discriminant bytes and payload offset.
 type Area = (usize, usize, usize, usize, usize);
 
 impl<'a> Linker<'a> {
+    fn problem(&mut self, message: String) {
+        self.failures += 1;
+        self.problems.push(message);
+    }
+
     fn function(&mut self, f: &Declared<'a>, row: &FunctionRow) -> String {
         let at = format!("Shiki function '{}', WIT {}", f.name, row.key);
+        self.limit = self.failures + MAX_FAILURES;
         if !f.public {
-            self.problems.push(format!(
+            self.problem(format!(
                 "{at}: the function is private; declare it with 'pub fn'"
             ));
         }
         if f.generic {
-            self.problems
-                .push(format!("{at}: an export cannot have type parameters"));
+            self.problem(format!("{at}: an export cannot have type parameters"));
         }
         if f.asynchronous || f.effects.contains(&"Async") {
-            self.problems.push(format!(
+            self.problem(format!(
                 "{at}: an export cannot be async or declare the effect Async, because the world imports no WASI interface"
             ));
         }
@@ -594,13 +722,13 @@ impl<'a> Linker<'a> {
             .filter(|e| !["Async", "Unsafe"].contains(e));
         let host = host.copied().collect::<Vec<_>>();
         if !host.is_empty() {
-            self.problems.push(format!(
+            self.problem(format!(
                 "{at}: an export of this world cannot declare the effects {}",
                 host.join(", ")
             ));
         }
         if f.params.len() != row.params.len() {
-            self.problems.push(format!(
+            self.problem(format!(
                 "{at}: the WIT has {} parameters, and the Shiki function has {}",
                 row.params.len(),
                 f.params.len()
@@ -610,16 +738,20 @@ impl<'a> Linker<'a> {
         for ((name, ty), field) in f.params.iter().zip(&row.params) {
             let at = format!("{at}, parameter '{}'", field.name);
             let expected = ident(&field.name);
-            // `_x` marks an unused parameter `x`.
-            if *name != "_" && *name != expected && name.strip_prefix('_') != Some(&expected) {
-                self.problems.push(format!(
+            if *name != "_" && *name != expected {
+                self.problem(format!(
                     "{at}: the Shiki parameter is named '{name}', expected '{expected}'"
                 ));
             }
+            self.reported.clear();
             let item = self.ty(&at, *ty, field.ty);
             write!(fields, " {} {item}", field.offset).unwrap();
         }
+        self.reported.clear();
         let result = self.optional(&format!("{at}, result"), f.result, row.result);
+        if self.failures >= self.limit {
+            self.problem(format!("{at}: there can be more differences"));
+        }
         let signature = self.schema.signature(row, AbiVariant::GuestExport);
         let slots = signature
             .params
@@ -648,7 +780,7 @@ impl<'a> Linker<'a> {
 
     fn mismatch(&mut self, at: &str, ty: Ref<'a>, wit: Option<TypeRef>) -> String {
         let wit = wit.map_or("no value".into(), |t| self.schema.show(t));
-        self.problems.push(format!(
+        self.problem(format!(
             "{at}: Shiki type {} does not match WIT type {wit}",
             self.outline.show(ty)
         ));
@@ -706,8 +838,25 @@ impl<'a> Linker<'a> {
         if let Some(done) = self.done.get(&key) {
             return done.clone();
         }
+        if self.failures >= self.limit {
+            self.failures += 1;
+            return "-".into();
+        }
+        if !self.active.insert(key.clone()) {
+            self.problem(format!(
+                "{at}: Shiki type {} contains itself, and WIT has no recursive types",
+                self.outline.show(ty)
+            ));
+            return "-".into();
+        }
+        let before = self.failures;
         let done = self.compare(at, ty, wit);
-        self.done.insert(key, done.clone());
+        self.active.remove(&key);
+        // A pair that failed is compared again, because every use needs its
+        // own message.
+        if self.failures == before {
+            self.done.insert(key, done.clone());
+        }
         done
     }
 
@@ -844,13 +993,13 @@ impl<'a> Linker<'a> {
             _ => return,
         };
         if !public {
-            self.problems.push(format!(
+            self.problem(format!(
                 "{at}: Shiki type {name} is private; declare it with 'pub'"
             ));
         }
         for (key, public, _) in fields {
             if !public && *key != "@inner" {
-                self.problems.push(format!(
+                self.problem(format!(
                     "{at}: field '{name}.{key}' is private; declare it with 'pub'"
                 ));
             }
@@ -881,7 +1030,7 @@ impl<'a> Linker<'a> {
             && known != ty
         {
             self.named.insert(id, known);
-            self.problems.push(format!(
+            self.problem(format!(
                 "{at}: WIT type '{}' already stands for Shiki type {}, and cannot also be {}",
                 schema.show(wit),
                 outline.show(known),
@@ -889,7 +1038,31 @@ impl<'a> Linker<'a> {
             ));
             return "-".into();
         }
+        if self.reported.contains(&(ty, id)) {
+            self.failures += 1;
+            return "-".into();
+        }
+        let before = self.failures;
         self.public(at, ty);
+        let done = self.members(at, ty, id);
+        if self.failures != before {
+            self.reported.insert((ty, id));
+        }
+        done
+    }
+
+    /// The fields or cases of two types with the same name.
+    fn members(&mut self, at: &str, ty: Ref<'a>, id: usize) -> String {
+        let (schema, outline) = (self.schema, self.outline);
+        let wit = TypeRef::Id(id);
+        let row = &schema.types[id];
+        let Ref::Id(shape) = ty else {
+            return self.mismatch(at, ty, Some(wit));
+        };
+        let shape = &outline.types[shape].shape;
+        let (Shape::Record { name, .. } | Shape::Enum { name, .. }) = shape else {
+            return self.mismatch(at, ty, Some(wit));
+        };
         let area = self.area(wit);
         match (shape, &row.kind) {
             (Shape::Record { fields, .. }, Kind::Record(items)) => {
@@ -902,7 +1075,7 @@ impl<'a> Linker<'a> {
                             f.offset,
                             self.ty(&format!("{at}, field '{name}.{k}'"), *ty, f.ty),
                         )),
-                        None => self.problems.push(format!(
+                        None => self.problem(format!(
                             "{at}: field '{name}.{k}' is not in WIT type {}",
                             schema.show(wit)
                         )),
@@ -910,7 +1083,7 @@ impl<'a> Linker<'a> {
                 }
                 for f in items {
                     if !fields.iter().any(|(k, _, _)| key(k) == ident(&f.name)) {
-                        self.problems.push(format!(
+                        self.problem(format!(
                             "{at}: Shiki type {name} has no field '{}' for the WIT field '{}'",
                             ident(&f.name),
                             f.name
@@ -931,7 +1104,7 @@ impl<'a> Linker<'a> {
                 let own = cases.iter().map(|c| c.0).collect::<Vec<_>>();
                 // The order is the ABI value.
                 if own != found {
-                    self.problems.push(format!(
+                    self.problem(format!(
                         "{at}: Shiki type {name} has the cases {}, and WIT type {} needs {}",
                         own.join(", "),
                         schema.show(wit),
@@ -961,7 +1134,7 @@ impl<'a> Linker<'a> {
                                 self.tuple(&at, types, items, self.area(TypeRef::Id(id)))
                             }
                             _ => {
-                                self.problems.push(format!(
+                                self.problem(format!(
                                     "{at}: the Shiki case has {} values, which do not match WIT type {}",
                                     types.len(),
                                     payload.map_or("no value".into(), |t| schema.show(t))
@@ -1001,21 +1174,41 @@ fn pairs<'a>(fields: &[&'a str]) -> Vec<(&'a str, &'a str)> {
         .collect()
 }
 
+pub struct Failure {
+    /// The finished report for standard error.
+    pub text: String,
+    /// The same as one JSON diagnostic, for the route trace.
+    pub trace: String,
+}
+
+impl Failure {
+    fn new(problems: &[Problem], files: &[(&str, &str)], json: bool) -> Self {
+        Self {
+            text: report(problems, files, json),
+            trace: report(problems, files, true),
+        }
+    }
+}
+
 /// The host calls of `compiler/cli.shiki`, in this order:
 ///
 /// * `open WIT WORLD JSON (MODULE SOURCE)…` gives `hit` or `miss`, then the
 ///   module names that can implement an interface.
 /// * `link JSON OUTLINE (PATH SOURCE)…` gives the layout rows.
 /// * `publish JSON OUT HEX` writes the component. `HEX` is empty after a hit.
-///
-/// The error is the finished report for standard error.
-pub fn service(args: &[&str]) -> Result<String, String> {
-    let malformed = || "error[SHK-B001]: malformed WIT request\n".to_owned();
+pub fn service(args: &[&str]) -> Result<String, Failure> {
+    let malformed = || {
+        Failure::new(
+            &[Problem::wit(None, "malformed WIT request".into())],
+            &[],
+            false,
+        )
+    };
     match args {
         ["open", wit, world, json, sources @ ..] => {
             let world = (!world.is_empty()).then_some(*world);
             let contract =
-                Contract::open(wit, world).map_err(|p| report(&p, &[], *json == "true"))?;
+                Contract::open(wit, world).map_err(|p| Failure::new(&p, &[], *json == "true"))?;
             let source = crate::incremental::key(&[&["library"], sources].concat());
             let key = source.and_then(|source| {
                 crate::incremental::wit_key(&source, contract.schema(), &["component"])
@@ -1037,7 +1230,7 @@ pub fn service(args: &[&str]) -> Result<String, String> {
         ["link", json, outline, files @ ..] => SESSION.with_borrow(|session| {
             let session = session.as_ref().ok_or_else(malformed)?;
             let linked = session.contract.link(outline);
-            linked.map_err(|p| report(&p, &pairs(files), *json == "true"))
+            linked.map_err(|p| Failure::new(&p, &pairs(files), *json == "true"))
         }),
         ["publish", json, out, hex] => {
             let session = SESSION.take().ok_or_else(malformed)?;
@@ -1046,7 +1239,7 @@ pub fn service(args: &[&str]) -> Result<String, String> {
             let printed = session
                 .contract
                 .publish(out, code, json)
-                .map_err(|e| report(&[Problem::output(&e)], &[], json))?;
+                .map_err(|p| Failure::new(&p, &[], json))?;
             if session.cached.is_none()
                 && let Some(key) = &session.key
             {

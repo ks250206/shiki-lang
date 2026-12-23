@@ -82,7 +82,7 @@ world service {
 }
 ```
 
-Functions that the world exports directly are `pub fn` declarations in the entry file. The functions of an interface belong in a module with the name of the interface, which the entry file imports.
+Functions that the world exports directly are `pub fn` declarations in the entry file. The functions of an interface belong in a module with the name of the interface, which the entry file imports. If a world exports only one interface and no functions of its own, the entry file can implement that interface itself, without a separate module.
 
 ```shiki title="cart.shiki"
 module cart
@@ -122,14 +122,15 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 
 ### How Shiki matches the WIT
 
-- **Names**: Functions, parameters and fields are compared in `snake_case`, types and cases in `PascalCase`. A name that is a Shiki keyword gets the prefix `wit_`. The order of declarations does not matter.
-- **Modules**: A module has the prefix shown in the table below. To export `kv` in the versions 1.2.0 and 2.0.0, write the modules `kv_v1_2_0` and `kv_v2_0_0`. Only the last part of the path counts, so `import impls.kv` also works.
+- **Names**: Functions, parameters and fields are compared in `snake_case`, types and cases in `PascalCase`. A name that is a Shiki keyword gets the prefix `wit_`. A parameter named `_` matches any name.
+- **Order**: Functions and record fields can be declared in any order. Parameters and the cases of an `enum` or `variant` must have the same order as in the WIT.
+- **Modules**: A module has the prefix shown in the table below. To export `kv` in the versions 1.2.0 and 2.0.0, write the modules `kv_v1_2_0` and `kv_v2_0_0`. Only the last part of the path counts, so `import impls.kv` also works. Importing a module named `kv` is then an error, because the name could mean either version.
 - **Types**: Integer widths and signs, fields and cases must agree. The fields of an exported struct also need `pub`. A `newtype` matches its base type.
 - **Refinements**: If an argument violates the `where` clause of a `newtype` or the `invariant` of a struct, the call traps before the function body runs. It does not return a WIT `Err`.
 - **Effects**: Functions must be synchronous and cannot have effects such as `Async` or `Console`.
 - **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions.
 
-If anything does not match, Shiki reports every problem with its position, writes no file and exits with status 1. For example, this is the error if `Age` is based on `U16`:
+If anything does not match, Shiki reports every problem with its position, writes no file and exits with status 1. It also refuses to write over a WIT file that it read. For example, this is the error if `Age` is based on `U16`:
 
 ```text
 app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, parameter 'age', value of Age: Shiki type U16 does not match WIT type u8
@@ -137,7 +138,7 @@ app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, 
 
 Cached builds depend on every WIT file, including those in `deps/`. After you edit one of them, the next build checks the code again.
 
-`--wit` only builds components that export functions. A world that imports functions ([#675](https://github.com/ks250206/shiki-lang/issues/675), [#677](https://github.com/ks250206/shiki-lang/issues/677)) or uses `flags` ([#672](https://github.com/ks250206/shiki-lang/issues/672)) or `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error.
+`--wit` only builds components that export functions. A world that imports functions ([#675](https://github.com/ks250206/shiki-lang/issues/675), [#677](https://github.com/ks250206/shiki-lang/issues/677)) or uses `flags` ([#672](https://github.com/ks250206/shiki-lang/issues/672)) or `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error. A world also cannot export a function named `memory` directly, because the component uses that name. A function of an interface can have it.
 
 ## Supported types
 

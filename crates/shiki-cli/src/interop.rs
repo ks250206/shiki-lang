@@ -344,9 +344,10 @@ pub fn contract(
         "emit-component",
         &format!("{layout}\0{PRELUDE}\0{snapshot}"),
     )?;
-    let report = contract
-        .publish(path, &hex, json)
-        .map_err(|e| error(e.to_string()))?;
+    let report = match contract.publish(path, &hex, json) {
+        Ok(report) => report,
+        Err(problems) => return failed(problems),
+    };
     crate::pipeline::enter_direct("build", "component");
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
     crate::pipeline::published("direct", bytes.len() as usize);

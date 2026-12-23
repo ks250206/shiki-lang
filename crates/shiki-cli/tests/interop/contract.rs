@@ -2,6 +2,7 @@
 //! checkout and, if there is one, on Stage 2: embedded in the CLI, or given by
 //! `SHIKI_TEST_STAGE2`.
 use super::*;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 /// The arguments and variables of every compiler route.
@@ -311,10 +312,12 @@ app.shiki:6:14: error[SHK-B001]: Shiki function 'fetch', WIT export fetch: an ex
 app.shiki:7:8: error[SHK-B001]: Shiki function 'log', WIT export log: an export of this world cannot declare the effects Console
 app.shiki:8:8: error[SHK-B001]: Shiki function 'generic', WIT export generic: an export cannot have type parameters
 app.shiki:8:8: error[SHK-B001]: Shiki function 'generic', WIT export generic, parameter 'x': Shiki type T does not match WIT type s64
+app.shiki:8:8: error[SHK-B001]: Shiki function 'generic', WIT export generic, result: Shiki type T does not match WIT type s64
 app.shiki:9:8: error[SHK-B001]: Shiki function 'count', WIT export count: the WIT has 1 parameters, and the Shiki function has 2
 app.shiki:10:8: error[SHK-B001]: Shiki function 'named', WIT export named, parameter 'first': the Shiki parameter is named 'other', expected 'first'
 app.shiki:11:8: error[SHK-B001]: public function 'extra' of the entry module is not an export of WIT world 'acme:bad/w'; remove 'pub' or add it to the WIT
 kv.shiki:5:8: error[SHK-B001]: Shiki function 'get', WIT export acme:bad/kv#get, result: field 'Item.size' is private; declare it with 'pub'
+kv.shiki:6:8: error[SHK-B001]: Shiki function 'set', WIT export acme:bad/kv#set, parameter 'i': field 'Item.size' is private; declare it with 'pub'
 kv.shiki:6:8: error[SHK-B001]: Shiki function 'set', WIT export acme:bad/kv#set, parameter 'm': Shiki type Mode has the cases Write, Read, and WIT type mode needs Read, Write
 kv.shiki:7:8: error[SHK-B001]: public function 'clear' of module 'kv' is not an export of WIT interface 'acme:bad/kv'; remove 'pub' or add it to the WIT
 bad.wit:8:3: error[SHK-B001]: no Shiki function implements the WIT export acme:bad/kv#missing; expected 'pub fn missing' in module 'kv'
@@ -354,8 +357,311 @@ fn modules_are_named_after_their_interfaces() {
     ];
     assert_eq!(
         case(&files, &["--wit", "wit"]),
-        "wit/deps/one.wit:1:37: error[SHK-B001]: the entry module imports no module 'kv_v1_0_0' to implement the WIT export 'a:one/kv@1.0.0' with 'get'; module 'kv' is ambiguous here, expected 'kv_v1_0_0' and 'kv_v2_0_0'\n"
+        format!(
+            "{AMBIGUOUS}wit/deps/one.wit:1:37: error[SHK-B001]: the entry module imports no module 'kv_v1_0_0' to implement the WIT export 'a:one/kv@1.0.0' with 'get'\n"
+        )
     );
+    // The short name is also an error if every interface has its module.
+    let files = [
+        &files[..3],
+        &[
+            (
+                "app.shiki",
+                "import kv\nimport kv_v1_0_0\nimport kv_v2_0_0\n",
+            ),
+            ("kv.shiki", "module kv\npub fn other() -> Int { 1 }\n"),
+            (
+                "kv_v1_0_0.shiki",
+                "module kv_v1_0_0\npub fn get() -> Int { 1 }\n",
+            ),
+            (
+                "kv_v2_0_0.shiki",
+                "module kv_v2_0_0\npub fn get() -> Int { 2 }\n",
+            ),
+        ],
+    ]
+    .concat();
+    assert_eq!(case(&files, &["--wit", "wit"]), AMBIGUOUS);
+}
+
+const AMBIGUOUS: &str = "wit/deps/one.wit:1:37: error[SHK-B001]: module 'kv' is ambiguous for the WIT exports 'a:one/kv@1.0.0' and 'a:one/kv@2.0.0'; expected 'kv_v1_0_0' and 'kv_v2_0_0'\n";
+
+/// Build on every route and give the exports of each component.
+fn accepted(files: &[(&str, &str)], args: &[&str]) -> Vec<String> {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    write(dir, files);
+    let mut names = Vec::new();
+    for route in routes() {
+        success(command(dir, &route, args).output().unwrap());
+        let output = dir.join("app.component.wasm");
+        names = exports(&fs::read(&output).unwrap());
+        fs::remove_file(output).unwrap();
+    }
+    names
+}
+
+#[test]
+fn an_inline_interface_owns_its_short_name() {
+    let app = "package a:app; world w { export kv: interface { get: func() -> s64; } export a:one/kv@1.0.0; export a:one/kv@2.0.0; }";
+    let first = "package a:one@1.0.0; interface kv { get: func() -> s64; }";
+    let second = "package a:one@2.0.0; interface kv { get: func() -> s64; }";
+    let get = |module: &str| format!("module {module}\npub fn get() -> Int {{ 1 }}\n");
+    let names = accepted(
+        &[
+            ("wit/app.wit", app),
+            ("wit/deps/one.wit", first),
+            ("wit/deps/two.wit", second),
+            (
+                "app.shiki",
+                "import kv\nimport one_kv_v1_0_0\nimport one_kv_v2_0_0\n",
+            ),
+            ("kv.shiki", &get("kv")),
+            ("one_kv_v1_0_0.shiki", &get("one_kv_v1_0_0")),
+            ("one_kv_v2_0_0.shiki", &get("one_kv_v2_0_0")),
+        ],
+        &["--wit", "wit"],
+    );
+    assert_eq!(names, ["kv", "a:one/kv@1.0.0", "a:one/kv@2.0.0"]);
+}
+
+/// The checker of a source checkout rejects the declaration. The one of Stage 2
+/// accepts it, so the matcher has to stop.
+#[test]
+fn recursive_newtypes_are_an_error() {
+    let direct = "pub newtype Loop = Loop\npub fn f(x: Loop) -> Loop { x }\n";
+    let mutual =
+        "pub newtype Ping = Pong\npub newtype Pong = Ping\npub fn f(x: Ping) -> Ping { x }\n";
+    let one = |line: usize, part: &str, path: &str, name: &str| {
+        format!(
+            "app.shiki:{line}:8: error[SHK-B001]: Shiki function 'f', WIT export f, {part}{path}: Shiki type {name} contains itself, and WIT has no recursive types\n"
+        )
+    };
+    for (source, line, path, name) in [
+        (direct, 2, ", value of Loop", "Loop"),
+        (mutual, 3, ", value of Ping, value of Pong", "Ping"),
+    ] {
+        let dir = tempdir().unwrap();
+        let dir = dir.path();
+        let wit = "package a:b; world w { export f: func(x: u8) -> u8; }";
+        write(dir, &[("app.shiki", source), ("a.wit", wit)]);
+        for route in routes() {
+            let out = command(dir, &route, &["--wit", "a.wit"]).output().unwrap();
+            let text = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{route:?}: {text}");
+            if route.0.is_empty() {
+                let expected =
+                    one(line, "parameter 'x'", path, name) + &one(line, "result", path, name);
+                assert_eq!(text, expected);
+            } else {
+                assert!(text.starts_with("app.shiki:1:"), "{text}");
+                assert!(text.contains("error[SHK-T002]: newtype requires"), "{text}");
+            }
+        }
+    }
+}
+
+/// Every declaration reports its own differences, even if another one has the
+/// same pair of types.
+#[test]
+fn a_repeated_mismatch_is_reported_at_every_use() {
+    let wit = "package a:b; world w {
+  record pair { a: s8, b: s8 }
+  export first: func(x: s8) -> s8;
+  export second: func(y: s8) -> s8;
+  export third: func(p: pair, q: list<pair>);
+}";
+    let source = "pub struct Pair { pub a: U8, pub b: U8 }
+pub fn first(x: U8) -> U8 { x }
+pub fn second(y: U8) -> U8 { y }
+pub fn third(p: Pair, q: Array[Pair]) {}
+";
+    let mut expected = String::new();
+    for (line, name, parts) in [
+        (2, "first", &["parameter 'x'", "result"][..]),
+        (3, "second", &["parameter 'y'", "result"]),
+        (
+            4,
+            "third",
+            &[
+                "parameter 'p', field 'Pair.a'",
+                "parameter 'p', field 'Pair.b'",
+                "parameter 'q', field 'Pair.a'",
+                "parameter 'q', field 'Pair.b'",
+            ],
+        ),
+    ] {
+        for part in parts {
+            expected += &format!(
+                "app.shiki:{line}:8: error[SHK-B001]: Shiki function '{name}', WIT export {name}, {part}: Shiki type U8 does not match WIT type s8\n"
+            );
+        }
+    }
+    assert_eq!(
+        case(
+            &[("app.shiki", source), ("a.wit", wit)],
+            &["--wit", "a.wit"]
+        ),
+        expected
+    );
+}
+
+/// Aliases can share one part thousands of times. The report has a limit.
+#[test]
+fn shared_parts_do_not_multiply_the_report() {
+    let mut wit = String::from("package a:b; world w { type t0 = s8;\n");
+    let mut source = String::from("type T0 = U8\n");
+    for i in 1..=11 {
+        wit += &format!("type t{i} = tuple<t{0}, t{0}>;\n", i - 1);
+        source += &format!("type T{i} = (T{0}, T{0})\n", i - 1);
+    }
+    wit += "export f: func(x: t11); }";
+    source += "pub fn f(x: T11) {}\n";
+    let text = case(
+        &[("app.shiki", &source), ("a.wit", &wit)],
+        &["--wit", "a.wit"],
+    );
+    assert_eq!(text.lines().count(), 1025);
+    assert!(text.ends_with("there can be more differences\n"));
+}
+
+#[test]
+fn only_an_underscore_matches_any_parameter_name() {
+    let wit = "package a:b; world w { export f: func(x: s64); }";
+    assert_eq!(
+        accepted(
+            &[("app.shiki", "pub fn f(_: Int) {}\n"), ("a.wit", wit)],
+            &["--wit", "a.wit"]
+        ),
+        ["f"]
+    );
+    assert_eq!(
+        case(
+            &[("app.shiki", "pub fn f(_x: Int) {}\n"), ("a.wit", wit)],
+            &["--wit", "a.wit"]
+        ),
+        "app.shiki:1:8: error[SHK-B001]: Shiki function 'f', WIT export f, parameter 'x': the Shiki parameter is named '_x', expected 'x'\n"
+    );
+}
+
+/// The core module exports its memory under this name.
+#[test]
+fn a_world_cannot_export_a_function_named_memory() {
+    let source = "pub fn memory() -> Int { 42 }\n";
+    let wit = "package a:b; world w {\n  export memory: func() -> s64;\n}";
+    assert_eq!(
+        case(
+            &[("app.shiki", source), ("a.wit", wit)],
+            &["--wit", "a.wit"]
+        ),
+        "a.wit:2:10: error[SHK-B001]: unsupported WIT export memory: the component needs this name for itself; export the function from an interface\n"
+    );
+    let ops = "package a:b; world w { export ops: interface { memory: func() -> s64; } export cabi-realloc: func() -> s64; }";
+    let names = accepted(
+        &[
+            (
+                "app.shiki",
+                "import ops\npub fn cabi_realloc() -> Int { 1 }\n",
+            ),
+            ("ops.shiki", &format!("module ops\n{source}")),
+            ("a.wit", ops),
+        ],
+        &["--wit", "a.wit"],
+    );
+    assert_eq!(names, ["cabi-realloc", "ops"]);
+}
+
+/// Also after a hit, where the cache already has the core module.
+#[test]
+fn an_input_is_never_overwritten() {
+    let wit = "package a:b; world w { export f: func(); }";
+    for route in routes() {
+        let dir = tempdir().unwrap();
+        let dir = dir.path();
+        write(
+            dir,
+            &[
+                ("app.shiki", "pub fn f() {}\n"),
+                ("contract.txt", wit),
+                ("contract", wit),
+                ("wit/a.wit", "package a:b; world w { export f: func(); }"),
+            ],
+        );
+        fs::hard_link(dir.join("wit/a.wit"), dir.join("hard")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("contract", dir.join("link.wit")).unwrap();
+        let cases = [
+            ("contract.txt", "contract.txt"),
+            ("contract.txt", "./wit/../contract.txt"),
+            #[cfg(unix)]
+            ("link.wit", "contract"),
+            #[cfg(unix)]
+            ("wit", "hard"),
+        ];
+        // The second round finds the component in the cache.
+        for round in ["miss", "hit"] {
+            for (input, output) in cases {
+                let mut build = command(dir, &route, &["--wit", input, "-o", output]);
+                let out = build.env("SHIKI_CACHE_TRACE", "1").output().unwrap();
+                let text = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{input} {output}: {text}");
+                assert!(
+                    text.ends_with("error[SHK-B002]: refusing to overwrite a WIT file\n"),
+                    "{text}"
+                );
+                if route.0.is_empty() {
+                    assert!(text.contains(&format!("shiki cache {round} component ")));
+                }
+                for file in ["contract.txt", "contract", "wit/a.wit", "hard"] {
+                    assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), wit);
+                }
+            }
+            for (input, _) in cases {
+                let mut build = command(dir, &route, &["--wit", input, "-o", "app.wasm"]);
+                success(build.output().unwrap());
+            }
+        }
+    }
+}
+
+/// The route trace has the code and position of the diagnostic.
+#[test]
+fn a_trace_keeps_the_code_and_position_of_a_rejection() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    write(
+        dir,
+        &[
+            ("app.shiki", "\npub fn f(x: U8) {}\n"),
+            ("a.wit", "package a:b; world w { export f: func(x: s8); }"),
+            (
+                "missing.wit",
+                "package a:b; world w {\n  export g: func();\n}",
+            ),
+        ],
+    );
+    let trace = dir.join("trace.jsonl");
+    for route in routes().into_iter().filter(|r| r.0.is_empty()) {
+        for (wit, code, line, column) in [
+            ("a.wit", "SHK-B001", json!(2), json!(8)),
+            ("missing.wit", "SHK-B001", json!(2), json!(8)),
+            ("none.wit", "SHK-B002", Value::Null, Value::Null),
+        ] {
+            let mut build = command(dir, &route, &["--wit", wit]);
+            let out = build.env("SHIKI_PIPELINE_TRACE", &trace).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            let row: Value = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+            let event = &row["events"][0];
+            assert_eq!(event["event"], "stage2_rejected", "{row}");
+            assert_eq!(event["code"], code, "{row}");
+            assert_eq!(
+                (&event["line"], &event["column"]),
+                (&line, &column),
+                "{row}"
+            );
+            fs::remove_file(&trace).unwrap();
+        }
+    }
 }
 
 #[test]

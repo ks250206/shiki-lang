@@ -71,7 +71,7 @@ assert call(store_api + "#put", items[:1], "low") == 3, call(store_api + "#put",
 assert call(store_api + "#put", items, "low") == 2**32 - 7
 assert call(store_api + "#put", items[:1], "mid-range") == 103
 error = call(store_api + "#put", items, "high")
-assert getattr(error, "payload", error) == "too high: a", error
+assert error == "too high: a", error
 trap(store_api + "#put", items, "mid-range")
 # The Python API passes the payload of a variant if the types are distinct.
 for shape, text in [
@@ -87,7 +87,11 @@ assert fields(call(store_api + "#longest", *wide)) == fields(wide[1])
 assert call("ops#add", 200, 55) == 255
 trap("ops#add", 200, 56)
 assert call("ops#widen", -(2**15), 5, 2**64 - 1) == (-(2**15), -1, 2**64 - 1)
-assert getattr(call("ops#parse", "-12"), "payload", -12) == -12
+# The Python API returns the payload of `result<s64>`, and None for its error.
+parsed = call("ops#parse", "-12")
+assert type(parsed) is int and parsed == -12, parsed
+error = call("ops#parse", "twelve")
+assert error is None, error
 
 # Two versions of one interface with different records.
 assert call("acme:geo/area@1.0.0#measure", record(width=3.0, height=4.0)) == 12.0

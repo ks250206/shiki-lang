@@ -82,7 +82,7 @@ world service {
 }
 ```
 
-world が直接公開する関数は、入口のファイルに `pub fn` で書きます。interface の関数は、interface と同じ名前のモジュールに書いて入口から `import` します。
+world が直接公開する関数は、入口のファイルに `pub fn` で書きます。interface の関数は、interface と同じ名前のモジュールに書いて入口から `import` します。world が公開するものが interface 1つだけなら、モジュールを分けず、入口のファイルにその関数を書くこともできます。
 
 ```shiki title="cart.shiki"
 module cart
@@ -122,14 +122,15 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 
 ### 照合の規則
 
-- **名前**: 関数、引数、フィールドは `snake_case`、型とケースは `PascalCase` に変換して照合します。Shiki の予約語と重なる名前には `wit_` が付きます。書いた順序は結果に影響しません。
-- **モジュール**: 名前は下の表の接頭辞です。1.2.0 と 2.0.0 の `kv` を両方公開するなら、`kv_v1_2_0` と `kv_v2_0_0` を作ります。`import impls.kv` のように、最後の部分が一致すればディレクトリに置けます。
+- **名前**: 関数、引数、フィールドは `snake_case`、型とケースは `PascalCase` に変換して照合します。Shiki の予約語と重なる名前には `wit_` が付きます。引数名を `_` にすると、どの名前とも一致します。
+- **順序**: 関数とレコードのフィールドは、どの順に書いても構いません。引数と、`enum`・`variant` のケースは WIT と同じ順に書きます。
+- **モジュール**: 名前は下の表の接頭辞です。1.2.0 と 2.0.0 の `kv` を両方公開するなら、`kv_v1_2_0` と `kv_v2_0_0` を作ります。`import impls.kv` のように、最後の部分が一致すればディレクトリに置けます。このとき `kv` という名前のモジュールも `import` すると、どちらの版か決まらないためエラーになります。
 - **型**: 整数の幅と符号、フィールド、ケースまで一致させます。公開する構造体のフィールドにも `pub` が必要です。`newtype` は元の型として照合します。
 - **制約**: `newtype` の `where` や構造体の `invariant` を満たさない引数を受け取ると、関数の本体を実行せずにトラップします。WIT の `Err` にはなりません。
 - **効果**: 関数は同期的で、`Async` や `Console` などの効果を持てません。
 - **過不足**: WIT にない `pub fn` もエラーです。補助の関数からは `pub` を外します。
 
-照合に失敗すると、問題をすべて位置付きで表示し、ファイルを書かずに終了コード1で終わります。たとえば `Age` を `U16` から作ると、次のように表示します。
+照合に失敗すると、問題をすべて位置付きで表示し、ファイルを書かずに終了コード1で終わります。読み込んだ WIT ファイルを出力先にした場合も、上書きせずに失敗します。たとえば `Age` を `U16` から作ると、次のように表示します。
 
 ```text
 app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, parameter 'age', value of Age: Shiki type U16 does not match WIT type u8
@@ -137,7 +138,7 @@ app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, 
 
 ビルド結果のキャッシュは `deps/` を含むすべての WIT ファイルに依存します。どれかを編集すると、次のビルドで照合し直します。
 
-`--wit` で作れるのは、関数を公開するコンポーネントだけです。関数を含む `import`（[#675](https://github.com/ks250206/shiki-lang/issues/675)、[#677](https://github.com/ks250206/shiki-lang/issues/677)）、`flags`（[#672](https://github.com/ks250206/shiki-lang/issues/672)）、`resource`（[#679](https://github.com/ks250206/shiki-lang/issues/679)）を使う world はエラーになります。
+`--wit` で作れるのは、関数を公開するコンポーネントだけです。関数を含む `import`（[#675](https://github.com/ks250206/shiki-lang/issues/675)、[#677](https://github.com/ks250206/shiki-lang/issues/677)）、`flags`（[#672](https://github.com/ks250206/shiki-lang/issues/672)）、`resource`（[#679](https://github.com/ks250206/shiki-lang/issues/679)）を使う world はエラーになります。world が直接公開する関数に `memory` という名前は使えません。コンポーネント自身が使う名前だからです。interface の関数なら使えます。
 
 ## 対応範囲
 
