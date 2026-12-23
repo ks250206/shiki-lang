@@ -11,14 +11,20 @@ use crate::{
 };
 use serde::Deserialize;
 use shiki_wit::{
-    Call, Cancel, Grant, MAX_CALLS, RAW_BYTES, Sessions, Type, Watch, denied, spawning,
+    Call, Cancel, Grant, MAX_CALLS, Owner, RAW_BYTES, Sessions, Type, Watch, denied, spawning,
 };
 use std::{
     any::Any,
     collections::{BTreeMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{
+            AtomicBool,
+            Ordering::{Acquire, Release},
+        },
+    },
     time::{Duration, Instant},
 };
 
@@ -82,8 +88,18 @@ struct Work {
 
 /// What the task and the thread of a call share.
 struct Job {
-    cancelled: OnceLock<Instant>,
+    stop: Arc<Stop>,
     outcome: Mutex<Outcome>,
+    /// Ends the session that the call has opened, if no poll returns it.
+    unread: Mutex<Option<Owner>>,
+}
+
+/// A session keeps this too, but not the job, which can own the session.
+#[derive(Default)]
+struct Stop {
+    cancelled: OnceLock<Instant>,
+    /// A poll has returned the result.
+    consumed: AtomicBool,
     /// When the tasks around the call were cancelled, after its first poll.
     tasks: OnceLock<Vec<Arc<OnceLock<Instant>>>>,
 }
@@ -98,26 +114,27 @@ enum Outcome {
 impl Job {
     fn new(outcome: Outcome) -> Arc<Self> {
         Arc::new(Self {
-            cancelled: OnceLock::new(),
+            stop: Arc::default(),
             outcome: Mutex::new(outcome),
-            tasks: OnceLock::new(),
+            unread: Mutex::new(None),
         })
     }
 }
 
 impl Cancel for Work {
     fn cancelled(&self) -> Option<Instant> {
-        let both = [&self.job.cancelled, &self.provider.closed];
+        let both = [&self.job.stop.cancelled, &self.provider.closed];
         both.into_iter().filter_map(OnceLock::get).min().copied()
     }
 
     /// The task can also give up the call before it has the result.
     fn watch(&self) -> Option<Watch> {
-        let job = self.job.clone();
+        let stop = self.job.stop.clone();
         Some(Box::new(move || {
-            let tasks = job.tasks.get().into_iter().flatten();
-            let consumed = matches!(*lock(&job.outcome), Outcome::Consumed);
-            let given_up = (!consumed).then(|| job.cancelled.get()).flatten();
+            let tasks = stop.tasks.get().into_iter().flatten();
+            // The end of the ticket follows the poll, so this order matters.
+            let given_up = stop.cancelled.get();
+            let given_up = given_up.filter(|_| !stop.consumed.load(Acquire));
             let cancelled = tasks.filter_map(|stop| stop.get());
             cancelled.chain(given_up).min().copied()
         }))
@@ -130,7 +147,7 @@ struct Ticket(Arc<Job>);
 impl External for Ticket {
     fn cancel(&self) {
         // The first request counts.
-        self.0.cancelled.get_or_init(Instant::now);
+        self.0.stop.cancelled.get_or_init(Instant::now);
     }
 }
 
@@ -360,6 +377,13 @@ fn serve() {
 }
 
 fn finish(work: &Work, result: Result<Vec<u8>, String>) {
+    if work.function == shiki_wit::OPEN
+        && let Ok(bytes) = &result
+        && let Some(bytes) = bytes.first_chunk()
+    {
+        let owner = work.provider.sessions.owner(i64::from_le_bytes(*bytes));
+        *lock(&work.job.unread) = Some(owner);
+    }
     *lock(&work.job.outcome) = Outcome::Completed(result);
     // The poll of the task looks under the same lock before it parks.
     with(|state| state.notify(work.ticket));
@@ -393,10 +417,17 @@ pub unsafe extern "C" fn shiki_host_v2_component_poll(
                 return Err(INVALID);
             };
             let job = job.clone();
-            job.tasks.get_or_init(|| state.stops(task));
+            job.stop.tasks.get_or_init(|| state.stops(task));
             let mut outcome = lock(&job.outcome);
             match std::mem::replace(&mut *outcome, Outcome::Consumed) {
-                Outcome::Completed(result) => return Ok(result),
+                Outcome::Completed(result) => {
+                    job.stop.consumed.store(true, Release);
+                    // The task owns the session from here.
+                    if let Some(owner) = lock(&job.unread).take() {
+                        owner.forget();
+                    }
+                    return Ok(result);
+                }
                 Outcome::Consumed => return Err(FINISHED),
                 Outcome::Pending => *outcome = Outcome::Pending,
             }
@@ -438,6 +469,18 @@ unsafe extern "C" fn release(data: *mut u8, len: u64) {
     let bytes = std::ptr::slice_from_raw_parts_mut(data, len as usize);
     // SAFETY: by this function's contract.
     drop(unsafe { Box::from_raw(bytes) });
+}
+
+/// The scope of the owner of a session ends. This does not wait, and a session
+/// that has ended or never existed is no error.
+#[unsafe(no_mangle)]
+pub extern "C" fn shiki_host_v2_component_end(session: i64) -> u32 {
+    guard(|| {
+        if let Some(provider) = pool(|pool| pool.provider.clone()) {
+            provider.sessions.release(session);
+        }
+        OK
+    })
 }
 
 /// Stop every call and end the helpers. A call that does not stop in time is

@@ -17,6 +17,7 @@ mod generator;
 #[cfg(not(target_family = "wasm"))]
 mod html;
 mod numeric;
+mod owners;
 mod parallel;
 pub(crate) use numeric::core_ir::CoreVm;
 
@@ -550,6 +551,7 @@ impl Checked<'_> {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),
@@ -713,6 +715,7 @@ impl Checked<'_> {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),
@@ -766,6 +769,7 @@ impl Checked<'_> {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
             call_stack: Vec::new(),
@@ -1032,6 +1036,7 @@ impl Checked<'_> {
                     numeric_cache: Default::default(),
                     constants: Default::default(),
                     resolved: Default::default(),
+                    owners: Default::default(),
                     envs: Vec::new(),
                     fuel: Some(std::cell::Cell::new(COMPTIME_STEP_BUDGET)),
                     call_stack: Vec::new(),
@@ -1537,6 +1542,7 @@ struct Vm<'a> {
     /// The value of each use of a name that no local binds (`Kind.Unit`,
     /// `F64.PI`, a function).
     resolved: crate::types::SpanMap<Value>,
+    owners: owners::Owners,
     envs: Vec<Env>,
     /// Deterministic step & size budget used during compile-time invariant
     /// validation on both native and wasm targets (ADR 0111).
@@ -2441,6 +2447,7 @@ impl Vm<'_> {
             return self.deferring_region(stmts, tail, env, repl);
         }
         let base = env.len();
+        let kept = self.kept();
         let result = (|| {
             for stmt in stmts {
                 self.statement(stmt, env)?;
@@ -2448,6 +2455,7 @@ impl Vm<'_> {
             tail.map_or(Ok(UNIT), |t| self.expr(t, env))
         })();
         env.truncate(base);
+        self.settle(kept);
         result
     }
 
@@ -2511,6 +2519,32 @@ impl Vm<'_> {
     }
 
     fn statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
+        if self.owning() {
+            return self.owning_statement(stmt, env);
+        }
+        self.plain_statement(stmt, env)
+    }
+
+    #[inline(never)]
+    fn owning_statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
+        let kept = self.kept();
+        let result = if matches!(stmt, Statement::Bind(..) | Statement::Let { .. }) {
+            env.push(ScopeFrame::new());
+            let result = self.plain_statement(stmt, env);
+            let new = env.pop().unwrap();
+            let frame = env.last_mut().unwrap();
+            self.keep_shadowed(&new, frame);
+            frame.extend_from(new);
+            result
+        } else {
+            self.plain_statement(stmt, env)
+        };
+        self.settle(kept);
+        result
+    }
+
+    #[inline(always)]
+    fn plain_statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
         match stmt {
             Statement::Bind(p, _, value) => {
                 let v = self.expr(value, env)?;
@@ -3328,7 +3362,11 @@ impl Vm<'_> {
             Quantifier(..) => Ok(Value::Lit(Literal::Bool(true))),
             Lit(l) => Ok(Value::Lit(self.globals.literal(l, span))),
             Var(n) => {
-                if self.moves(n)
+                if self.owning()
+                    && let Some(v) = self.take_owner(env, n)
+                {
+                    Ok(v)
+                } else if self.moves(n)
                     && let Some(v) = take(env, n)
                 {
                     Ok(v)
@@ -3708,7 +3746,10 @@ impl Vm<'_> {
                 for ((_, e), &slot) in fields.iter().zip(&layout.slots) {
                     values[slot] = self.expr(e, env)?;
                 }
-                let value = Value::record_from(layout, values, span)?;
+                let mut value = Value::record_from(layout, values, span)?;
+                if self.owning() {
+                    self.own(&mut value);
+                }
                 if checked && self.globals.guarded(&name.text) {
                     self.checked_record(value, span)?
                 } else {
@@ -3719,7 +3760,10 @@ impl Vm<'_> {
                 for (n, e) in fields {
                     values.insert(n.text.clone(), self.expr(e, env)?);
                 }
-                let value = Value::record(&name.text, values, span)?;
+                let mut value = Value::record(&name.text, values, span)?;
+                if self.owning() {
+                    self.own(&mut value);
+                }
                 if checked && self.globals.guarded(&name.text) {
                     self.checked_record(value, span)?
                 } else {
@@ -3750,6 +3794,11 @@ impl Vm<'_> {
     #[inline(never)]
     fn field_expr(&mut self, base: &Expr, n: &Name, env: &mut Env) -> Eval {
         use ExprKind::Var;
+        if self.owning()
+            && let Some(value) = self.owned_field(base, n, env)?
+        {
+            return Ok(value);
+        }
         Ok({
             #[cfg(not(target_family = "wasm"))]
             let no_dbg = self.control.debugger.is_none();
@@ -3922,6 +3971,7 @@ impl Vm<'_> {
             break;
         }
         let (arm, pushed) = chosen.expect("checked exhaustive match");
+        let kept = self.kept();
         // The bindings hold their own references: release the
         // scrutinee so that a bound payload can be updated in place.
         drop(v);
@@ -3929,6 +3979,7 @@ impl Vm<'_> {
         if pushed {
             env.pop();
         }
+        self.settle(kept);
         result
     }
 }
@@ -4228,6 +4279,7 @@ impl Session {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),

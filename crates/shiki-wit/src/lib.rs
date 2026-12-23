@@ -14,7 +14,7 @@ mod wire;
 pub mod wit_schema;
 
 pub use data::{RAW_BYTES, Type};
-pub use helper::Sessions;
+pub use helper::{Owner, Sessions};
 pub use interface::Interface;
 use serde::Deserialize;
 pub use session::{CLOSE, OPEN};
@@ -69,7 +69,7 @@ enum Engine {
     Wasmtime {
         helper: Option<PathBuf>,
         fuel: u64,
-        /// Both are 0 without an entry in the policy, which denies sessions.
+        /// Both are 0 without an entry in the policy. A session needs both.
         max_sessions: usize,
         max_resources: u32,
     },
@@ -324,7 +324,7 @@ impl Grant {
             helper,
             fuel,
             max_sessions: max_sessions @ 1..,
-            max_resources,
+            max_resources: max_resources @ 1..,
         } = &self.engine
         else {
             return Err("permission denied: Wit.call session".into());

@@ -239,6 +239,15 @@ impl Vm<'_> {
     }
 
     fn start(&mut self, t: Task) -> Fallible<Value> {
+        let mark = self.opened();
+        let result = self.start_task(t);
+        if result.is_err() {
+            self.abandon(mark);
+        }
+        result
+    }
+
+    fn start_task(&mut self, t: Task) -> Fallible<Value> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
@@ -396,6 +405,11 @@ impl Vm<'_> {
                 } else {
                     let schema = self.globals.codecs.get(&callee.span);
                     let result = self.policy.call(&self.control, &callee.text, &args, schema);
+                    if callee.text == "Wit.call"
+                        && let Ok(value) = &result
+                    {
+                        self.open(&args[1], value);
+                    }
                     crate::host::outcome(result, t.span)?
                 }
             }
@@ -562,6 +576,7 @@ impl Vm<'_> {
                 numeric_cache: Default::default(),
                 constants: Default::default(),
                 resolved: Default::default(),
+                owners: Default::default(),
                 envs: Vec::new(),
                 fuel: None,
                 call_stack: call_stack.clone(),

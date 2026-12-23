@@ -991,7 +991,7 @@ fn selection_and_location() {
 const DESK: &str = "acme:desk/desk@1.0.0";
 
 /// A component with two resources. The names are those of its interface.
-fn desk(names: &[&str]) -> Project {
+pub fn desk(names: &[&str]) -> Project {
     let wit = include_str!("fixtures/desk.wit");
     let bytes = component(include_str!("fixtures/desk.shiki"), wit);
     let names: Vec<_> = names.iter().map(|n| format!("{DESK}#{n}")).collect();
@@ -1299,8 +1299,8 @@ fn the_policy_limits_sessions_and_resources() {
     for (sessions, resources, want) in [
         (Value::Null, 4.into(), denied.to_owned()),
         (0.into(), 4.into(), denied.to_owned()),
-        (1.into(), Value::Null, full(0)),
-        (1.into(), 0.into(), full(0)),
+        (1.into(), Value::Null, denied.to_owned()),
+        (1.into(), 0.into(), denied.to_owned()),
         (1.into(), 1.into(), format!("a log\n{}", full(1))),
         (1.into(), 2.into(), "a log\ndone\n".to_owned()),
     ] {
@@ -1422,6 +1422,223 @@ async fn give() -> Result[api.Session, String] effects { Async, Clock, Unsafe } 
         out,
         "Err(\"timeout\")\nOk(8)\nErr(\"timeout\")\nOk(8)\n(0, Ok(1))\nOk(8)\nOk(10)\ndone\n"
     );
+}
+
+/// Only one session is allowed, so each new one shows that the owner of the
+/// last one has ended.
+#[test]
+fn a_session_ends_with_the_scope_of_its_owner() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"async fn plain(n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, n)
+}
+async fn leave(how: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  let n = (await api.desk_twice(s.handle, how))?
+  if how == 1 { return Err("early") }
+  if how == 2 { return Ok(n) }
+  if how == 3 {
+    let failed: Result[Int, String] = Err("question")
+    let _ = failed?
+  }
+  Err("end")
+}
+fn eat(s: api.Session) -> Int { 7 }
+async fn eat_later(s: api.Session, n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  await api.desk_twice(s.handle, n)
+}
+fn some(yes: Bool, s: api.Session) -> Option[api.Session] { if yes { Some(s) } else { None } }
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await plain(1))
+  for how in 1..=4 { println(await leave(how)) }
+  let s = (await api.session_open())?
+  println(eat(s))
+  let s = (await api.session_open())?
+  println(await eat_later(s, 5))
+  let s = (await api.session_open())?
+  println(match some(false, s) { Some(_) => "some", None => "none" })
+  let s = (await api.session_open())?
+  println(match some(true, s) { Some(t) => eat(t), None => 0 })
+  println(match await api.session_open() { Ok(_) => "opened", Err(e) => e })
+  let _ = (await api.session_open())?
+  println(await api.desk_twice((await api.session_open())?.handle, 6))
+  println({
+    let s = (await api.session_open())?
+    await api.desk_twice(s.handle, 7)
+  })
+  for i in 0..<4 {
+    let s = (await api.session_open())?
+    if i == 1 { continue }
+    if i == 2 { break }
+    println(await api.desk_twice(s.handle, i))
+  }
+  let end = fn(s: api.Session) -> Int { 8 }
+  println(end((await api.session_open())?))
+  let mut s = (await api.session_open())?
+  for i in 0..<2 {
+    println(eat(s))
+    s = (await api.session_open())?
+  }
+  println(await api.desk_twice(s.handle, 9))
+  let _ = s
+  println(await plain(10))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(2)\nErr(\"early\")\nOk(4)\nErr(\"question\")\nErr(\"end\")\n7\nOk(10)\nnone\n7\n\
+         opened\nOk(12)\nOk(14)\nOk(0)\n8\n7\n7\nOk(18)\nOk(20)\ndone\n"
+    );
+}
+
+/// A session that moved is still open where it is now.
+#[test]
+fn a_session_outlives_the_scopes_that_it_leaves() {
+    let project = desk(&["twice"]);
+    let items = r#"affine struct Pair { a: api.Session, b: api.Session, n: Int }
+async fn give(n: Int) -> Result[api.Session, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  let _ = (await api.desk_twice(s.handle, n))?
+  if n == 1 { return Ok(s) }
+  Ok(s)
+}
+fn pass(s: api.Session) -> api.Session { s }
+async fn pair() -> Result[Pair, String] effects { Async, Unsafe } {
+  let a = (await give(1))?
+  let b = (await give(2))?
+  Ok(Pair { a: a, b: b, n: 3 })
+}
+// How many more sessions can be open.
+async fn room() -> Int effects { Async, Unsafe } {
+  let a = await api.session_open()
+  let b = await api.session_open()
+  if a.is_err() { return 0 }
+  if b.is_err() { 1 } else { 2 }
+}
+async fn moved() -> Result[Unit, String] effects { Async, Clock, Unsafe, Console } {
+  let s = pass((await give(1))?)
+  println(await api.desk_twice(s.handle, 1))
+  let t = if await room() == 1 { s } else { return Err("room") }
+  // A new variable hides `t`, which still owns its session.
+  let h = t.handle
+  let t = 3
+  println(await api.desk_twice(h, t))
+  {
+    let u = (await give(2))?
+    println(await room())
+  }
+  println(await room())
+  Ok(())
+}
+async fn parts() -> Result[Unit, String] effects { Async, Clock, Unsafe, Console } {
+  // Reading one part ends the rest of the pair.
+  let p = (await pair())?
+  println(p.n)
+  println(await room())
+  println(await api.desk_twice(p.b.handle, 3))
+  println(await room())
+  let p = (await pair())?
+  let a = p.a
+  println(await room())
+  println(await api.desk_twice(a.handle, 4))
+  Ok(())
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  (await moved())?
+  println(await room())
+  (await parts())?
+  println(await room())
+  let x = (await Task.timeout(5000, give(1)))?
+  println(await room())
+  println(await api.desk_twice(x?.handle, 6))
+  println(await room())"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(2)\nOk(6)\n0\n1\n2\n3\n0\nOk(6)\n2\n1\nOk(8)\n2\n1\nOk(12)\n2\ndone\n"
+    );
+}
+
+/// A task that ends without its result, or before its first step, keeps no
+/// session.
+#[test]
+fn a_task_without_a_result_ends_its_sessions() {
+    let project = desk(&["twice", "spin"])
+        .set("fuel", 100_000_000_000u64)
+        .set("max_sessions", 1);
+    let items = r#"async fn wait(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(n)
+  Ok(n)
+}
+async fn hold(s: api.Session, n: Int) -> Result[Int, String] effects { Async, Clock, Unsafe } {
+  await Task.sleep(n)
+  await api.desk_twice(s.handle, n)
+}
+async fn both(s: api.Session, n: Result[Int, String]) -> Result[Int, String] effects { Async, Unsafe } {
+  await api.desk_twice(s.handle, n?)
+}
+async fn slow() -> Result[Int, String] effects { Async, Clock, Unsafe } {
+  await both((await api.session_open())?, await wait(5000))
+}
+async fn fails() -> Result[Int, String] effects { Async, Unsafe } { Err("failed") }
+async fn stop() -> Result[Int, String] effects { Async, Unsafe } {
+  await both((await api.session_open())?, Ok((await fails())?))
+}
+async fn next() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, 1)
+}
+async fn first() -> Result[Int, String] effects { Async, Clock, Unsafe } { Ok(0) }
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await Task.timeout(300, slow()))
+  println(await next())
+  println(await stop())
+  println(await next())
+  let s = (await api.session_open())?
+  println(await Task.timeout(300, hold(s, 5000)))
+  println(await next())
+  let s = (await api.session_open())?
+  println(await Task.select(wait(100), hold(s, 5000)))
+  println(await next())
+  let s = (await api.session_open())?
+  println(await Task.select(first(), hold(s, 5000)))
+  println(await next())"#,
+    );
+    assert_eq!(
+        out,
+        "Err(\"timeout\")\nOk(2)\nErr(\"failed\")\nOk(2)\nErr(\"timeout\")\nOk(2)\n\
+         (0, Ok(100))\nOk(2)\n(0, Ok(0))\nOk(2)\ndone\n"
+    );
+}
+
+/// The time ends before, while and after the session opens. Nobody has the
+/// session that opens too late.
+#[test]
+fn a_late_session_is_closed() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"async fn next() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, 1)
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  for i in 0..<16 {
+    let _ = await Task.timeout(i * 8, api.session_open())
+    println(await next())
+  }"#,
+    );
+    assert_eq!(out, "Ok(2)\n".repeat(16) + "done\n");
 }
 
 /// The end of the program closes what is open. The helper sees `close`, so

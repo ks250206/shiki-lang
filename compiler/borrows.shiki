@@ -13,7 +13,7 @@ import resolve.{Loc, Problem}
 import types
 import types.{Ty}
 
-struct Body { p: hir.Package, file: Int, arena: Array[ast.Expr] }
+struct Body { p: hir.Package, file: Int, home: Int, arena: Array[ast.Expr] }
 
 fn borrowed(p: hir.Package, t: Ty) -> Bool {
   match t {
@@ -47,11 +47,33 @@ fn variable(b: Body, id: Int) -> Option[ast.Name] {
   }
 }
 
+fn owns(p: hir.Package, name: String) -> Bool { p.resources.iter().any(fn(r: hir.Resource) { r.owner == name }) }
+
 fn owner(b: Body, id: Int) -> Bool {
   match typed(b, id) {
-    Ty.TyNamed(n, _) => b.p.resources.iter().any(fn(r: hir.Resource) { r.owner == n }),
+    Ty.TyNamed(n, _) => owns(b.p, n),
     _ => false,
   }
+}
+
+// An owner ends as a whole. Its parts own nothing, so a pattern or an update
+// that takes it apart would lose the resource and the effects of its drop.
+fn apart(b: Body, e: ast.Expr, name: String, how: String) -> Problem {
+  let short = name.split(".").last().unwrap()
+  resolve.problem("SHK-T016", resolve.at(b.file, e.span), how + " cannot take '" + short + "' apart, because it owns a WIT resource; bind the whole value")
+}
+
+fn whole(b: Body, id: Int) -> Result[Unit, Problem] {
+  let e = b.arena[id]
+  if let Syntax.Pat(Pattern.Record(n, _, _)) = e.kind {
+    if let Some(name) = resolve.type_name(b.p.g, b.home, n.text) {
+      if owns(b.p, name) {
+        return Err(apart(b, e, name, "a pattern"))
+      }
+    }
+  }
+  for c in e.children { whole(b, c)? }
+  Ok(())
 }
 
 pub fn check(p: hir.Package) -> Result[Unit, Problem] {
@@ -90,7 +112,9 @@ pub fn check(p: hir.Package) -> Result[Unit, Problem] {
       params = params.push(hir.key(hir.span(at.file, name.span)))
     }
     if f.function.extern_c { continue }
-    walk(Body { p, file: at.file, arena }, params, f.function.body, false)?
+    let mut home = 0
+    for (i, m) in p.g.modules.iter().enumerate() { if m.file == at.file { home = i } }
+    walk(Body { p, file: at.file, home, arena }, params, f.function.body, false)?
   }
   Ok(())
 }
@@ -101,7 +125,8 @@ fn walk(b: Body, params: Array[Int], id: Int, used: Bool) -> Result[Unit, Proble
   let e = b.arena[id]
   let at = resolve.at(b.file, e.span)
   let k = match e.kind {
-    Syntax.Annotation(_) | Syntax.Pat(_) => return Ok(()),
+    Syntax.Annotation(_) => return Ok(()),
+    Syntax.Pat(_) => return whole(b, id),
     Syntax.Expr(k) => k,
     _ => {
       for c in e.children { walk(b, params, c, false)? }
@@ -134,6 +159,7 @@ fn walk(b: Body, params: Array[Int], id: Int, used: Bool) -> Result[Unit, Proble
     },
     ExprKind.Field(_) => walk(b, params, e.children[0], true),
     ExprKind.Call(_) | ExprKind.Method(_) | ExprKind.Apply => call(b, params, e, k),
+    ExprKind.Record(ast.RecordKind.Update, _, n, _) if owner(b, id) => Err(apart(b, e, n.text, "an update")),
     // The state of a resource that this component defines.
     ExprKind.Record(ast.RecordKind.Struct, _, _, _) if owner(b, id) => {
       for c in e.children {
@@ -186,14 +212,23 @@ fn moves(b: Body, id: Int, decl: Int, name: String) -> Result[Unit, Problem] {
     // A field that does not own a resource is read in place.
     Syntax.Expr(ExprKind.Field(_)) if variable(b, children[0]).is_some() && !owned(b.p, typed(b, id), 0) => return Ok(()),
     Syntax.Stmt(Statement.Assign(_)) => {
+      // The indices of the place run first, from the variable outwards.
       let mut place = children[0]
-      while b.arena[place].kind != b.arena[id].kind && !b.arena[place].children.is_empty() { place = b.arena[place].children[0] }
+      let mut indices: Array[Int] = []
+      loop {
+        match b.arena[place].kind {
+          Syntax.PlaceIndex => { indices = [b.arena[place].children[1]].concat(indices) },
+          Syntax.PlaceField(_) => {},
+          _ => { break },
+        }
+        place = b.arena[place].children[0]
+      }
       if let Some(n) = variable(b, place) {
         if declared(b, n) == decl {
           return Err(conflict(b, e, name))
         }
       }
-      children = [children[1]]
+      children = indices.push(children[1])
     },
     _ => {},
   }

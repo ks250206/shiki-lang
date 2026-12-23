@@ -6,15 +6,19 @@ module owners
 // the value. Reading the binding as a value clears the flag, and every exit
 // drops what is left, in reverse order. Nothing here runs unless the program
 // has a WIT contract with resources.
+import ast
+import ast.{ExprKind, Syntax}
 import cfg
 import cfg.{State, Binding}
 import dump
 import hir
 import ir
 import ir.{Op, Ty, Exit, Literal}
+import lexer
 import mono
 import resolve
 import resolve.{Problem}
+import types
 import verify
 
 // The key of the flag of the local with the index i is FLAG - i.
@@ -22,11 +26,55 @@ const FLAG: Int = -2000000000
 // The key of a value that has no name.
 const UNNAMED: Int = -1999999999
 const DEPTH: Int = 24
+// The number of distinct types that `collect` looks into.
+const BREADTH: Int = 256
 
 pub fn any(p: hir.Package) -> Bool { !p.resources.is_empty() }
 
+// Whether there are other resources than the sessions of `Wit.call`. The host
+// checks each use of a session, and its drop has no effect that a caller sees.
+pub fn strict(p: hir.Package) -> Bool { p.resources.iter().any(fn(r: hir.Resource) { r.drop != hir.SESSION }) }
+
+// OPEN of session.rs in shiki-wit.
+const OPEN: String = "[session-open]"
+
+fn opens(m: resolve.Module) -> Bool {
+  m.program.arena.iter().any(fn(e: ast.Expr) { e.kind == Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(OPEN))) })
+}
+
+// ADR 0364, section 6. A native program owns the sessions that it opens. The
+// module that opens them has `affine struct Session { handle: SessionRef }`,
+// where `SessionRef` has only the number of the session. The interpreter
+// looks for the same types.
+pub fn sessions(p: hir.Package) -> hir.Package {
+  let mut found: Array[hir.Resource] = []
+  for home in p.order {
+    let m = p.g.modules[home]
+    for item in m.program.structs {
+      if !item.affine || !p.table.ids.contains_key(m.prefix + item.name.text) { continue }
+      let owner = m.prefix + item.name.text
+      if let Some(reference) = only(p, owner, "handle") {
+        if let types.Ty.TyNamed(name, args) = reference {
+          if args.is_empty() && only(p, name, "session") == Some(types.Ty.TyInt) && opens(m) {
+            found = found.push(hir.Resource { defined: false, module_name: m.path, name: "session", owner, reference: name, drop: hir.SESSION })
+          }
+        }
+      }
+    }
+  }
+  if found.is_empty() { p } else { hir.own(p, found) }
+}
+
+// The type of the only field of a record.
+fn only(p: hir.Package, owner: String, field: String) -> Option[types.Ty] {
+  match p.g.records.get(owner) {
+    Some(r) if r.fields.len() == 1 && r.fields[0].name == field => Some(r.fields[0].ty),
+    _ => None,
+  }
+}
+
 // The resource that `t` owns directly, or -1.
-fn resource(p: hir.Package, t: Ty) -> Int {
+pub fn resource(p: hir.Package, t: Ty) -> Int {
   if let Ty.Adt(id, _) = t {
     for (k, r) in p.resources.iter().enumerate() {
       if p.table.ids.get(r.owner) == Some(id) {
@@ -39,6 +87,8 @@ fn resource(p: hir.Package, t: Ty) -> Int {
 
 fn members(p: hir.Package, t: Ty) -> Array[Array[Ty]] {
   match t {
+    // The frame of a coroutine is no type of the program.
+    Ty.Adt(id, _) if id >= p.table.items.len() => [],
     Ty.Adt(id, args) => match p.table.items[id].shape {
       ir.Shape.Record(fs) => [fs.iter().map(fn(f: ir.Field) { verify.subst(f.ty, args) }).collect()],
       ir.Shape.Enum(vs) => vs.iter().map(fn(v: ir.Variant) { v.fields.iter().map(fn(f: ir.Field) { verify.subst(f.ty, args) }).collect() }).collect(),
@@ -47,6 +97,7 @@ fn members(p: hir.Package, t: Ty) -> Array[Array[Ty]] {
   }
 }
 
+// `audit` refuses a type for which `seen` has more than BREADTH entries.
 fn collect(p: hir.Package, t: Ty, seen: Array[Ty], found: Array[Int]) -> (Array[Ty], Array[Int]) {
   let k = resource(p, t)
   if k >= 0 {
@@ -55,11 +106,14 @@ fn collect(p: hir.Package, t: Ty, seen: Array[Ty], found: Array[Int]) -> (Array[
   let mut seen = seen
   let mut found = found
   match t {
-    Ty.Adt(_, _) => {
-      if seen.contains(t) || seen.len() > 256 {
+    Ty.Adt(id, args) if !args.is_empty() || p.affine.contains(id) => {
+      if seen.contains(t) || seen.len() > BREADTH {
         return (seen, found)
       }
       seen = seen.push(t)
+      if seen.len() > BREADTH {
+        return (seen, found)
+      }
       for group in members(p, t) {
         for part in group {
           let (next, more) = collect(p, part, seen, found)
@@ -78,6 +132,18 @@ pub fn holds(p: hir.Package, t: Ty) -> Bool {
     Ty.Adt(_, _) => any(p) && !collect(p, t, [], []).1.is_empty(),
     _ => false,
   }
+}
+
+// `holds` for a value at `at`, with an error if the search did not end.
+fn checked(p: hir.Package, t: Ty, at: ir.Span) -> Result[Bool, Problem] {
+  if let Ty.Adt(_, _) = t {
+    let (seen, found) = collect(p, t, [], [])
+    if seen.len() > BREADTH {
+      return Err(hir.reject(at, "type with more than " + BREADTH.to_string() + " different types inside it, in a program with WIT resources"))
+    }
+    return Ok(!found.is_empty())
+  }
+  Ok(false)
 }
 
 // Whether `t` is the type of a borrowed resource.
@@ -153,6 +219,25 @@ pub fn consume(s: State, i: Int, at: ir.Span) -> State { mark(s, i, at, false) }
 // An assignment gives the local `i` a value again.
 pub fn revive(s: State, i: Int, at: ir.Span) -> State { mark(s, i, at, true) }
 
+// A cleanup borrows from the local `i`, so it must still own its value.
+pub fn require(s: State, i: Int, name: String, at: ir.Span) -> Result[State, Problem] {
+  let j = flag(s, i)
+  if j < 0 || s.current < 0 {
+    return Ok(s)
+  }
+  let live = s.locals[j].value
+  if let Some(yes) = s.known.get(live) {
+    if yes {
+      return Ok(s)
+    }
+    return Err(resolve.problem("SHK-T013", resolve.Loc { file: at.file, start: at.start, end: at.end }, "'" + name + "' has moved or ended before this cleanup runs, so it has nothing to borrow"))
+  }
+  let yes = s.blocks.len()
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(live, cfg.plain(yes), cfg.plain(yes + 1)))
+  let failed = cfg.finish(State { current: yes + 1, ..s }, at, Exit.Trap("SHK-R004", "borrow of a resource that has ended"))
+  Ok(State { current: yes, ..failed })
+}
+
 // Drop what the local `i` still owns.
 pub fn release(p: hir.Package, s: State, i: Int, at: ir.Span) -> Result[State, Problem] {
   let j = flag(s, i)
@@ -192,6 +277,12 @@ fn drop_value(p: hir.Package, initial: State, ty: Ty, value: Int, at: ir.Span, d
   let k = resource(p, ty)
   if k >= 0 {
     let source = p.resources[k].drop
+    if source == hir.SESSION {
+      let (s, handle) = cfg.emit(initial, at, members(p, ty)[0][0], Op.Field(value, 0))
+      let (s, id) = cfg.emit(s, at, Ty.Int, Op.Field(handle, 0))
+      let end = p.table.operations.get("Wit.end").ok_or(hir.reject(at, "session"))?
+      return Ok(cfg.emit(s, at, Ty.Unit, Op.Perform(end, [id])).0)
+    }
     if source < 0 {
       return Ok(initial)
     }
@@ -273,17 +364,21 @@ fn operands(op: Op) -> Array[Int] {
 // the effects of its source row. A drop on a path that can run needs its
 // effects there, even if a later pass could remove the path.
 pub fn audit(p: hir.Package, s: State, shown: String, declared: Array[String]) -> Result[Unit, Problem] {
-  let mut types: Map[Int, Ty] = Map.new()
+  let whole = strict(p)
+  let mut kinds: Map[Int, Ty] = Map.new()
   for b in s.blocks {
-    for d in b.params { if holds(p, d.ty) { types = types.insert(d.id, d.ty) } }
+    for d in b.params { if checked(p, d.ty, d.span)? { kinds = kinds.insert(d.id, d.ty) } }
     for i in b.instructions {
-      if holds(p, i.result.ty) { types = types.insert(i.result.id, i.result.ty) }
+      if checked(p, i.result.ty, i.result.span)? { kinds = kinds.insert(i.result.id, i.result.ty) }
       for v in operands(i.op) {
-        if types.contains_key(v) {
+        if whole && kinds.contains_key(v) {
           return Err(hir.reject(i.result.span, "operation on a value that owns a resource"))
         }
       }
     }
+  }
+  if !whole {
+    return Ok(())
   }
   let suspects = s.sites.iter().filter(fn(site: cfg.Site) { site.labels.iter().any(fn(l: String) { !declared.contains(l) }) }).collect()
   if suspects.is_empty() {

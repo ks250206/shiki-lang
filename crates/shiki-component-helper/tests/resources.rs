@@ -241,6 +241,9 @@ fn imported_resources_are_dropped_on_every_exit() {
         ("arms", 6, -1, "new o, drop o"),
         ("closure", 1, -2, "new closure, take, drop closure, new again, take, drop again"),
         ("closure", 2, 2, "new closure, drop closure, new again, drop again"),
+        ("items", 0, -1, "new i, take, drop i, new j, take, drop j, new k, new l, drop k, take, drop l"),
+        ("whole", 0, -1, "new a, drop a, wild, new b, drop b, arm, new c, drop c"),
+        ("late", 1, 1, "new late, drop late"),
         ("errdefer", 1, 2, "new a, new b, drop b, drop a"),
         ("errdefer", 2, -1, "new a, errdefer, drop a"),
         ("parts", 0, 6, "new a, new b, drop a, between, drop b"),
@@ -435,10 +438,36 @@ struct Table {
     instance: wasmtime::Instance,
 }
 
+/// What the host does in a call of the guest.
+type Host1 = fn(&mut wasmtime::Caller<'_, Vec<String>>, i32) -> wasmtime::Result<()>;
+
+/// Enters an export with one `i32`, and says in the log whether it returned.
+fn enter(caller: &mut wasmtime::Caller<'_, Vec<String>>, name: &str, rep: i32) {
+    let f = caller.get_export(name).unwrap().into_func().unwrap();
+    let mut out = vec![wasmtime::Val::I32(0); f.ty(&*caller).results().len()];
+    let result = f.call(&mut *caller, &[wasmtime::Val::I32(rep)], &mut out);
+    let trap = result.is_err_and(|e| e.downcast_ref::<wasmtime::Trap>().is_some());
+    let said = if trap { "refused" } else { "entered" };
+    caller.data_mut().push(said.into());
+}
+
 const DTOR: &str = "acme:count/meter#[dtor]counter";
+/// The first `rep`: slot 0, generation 1.
+const FIRST: i32 = 1 << 16;
 
 impl Table {
     fn new() -> Self {
+        Self::with_host(
+            |_, _| Ok(()),
+            |caller, rep| {
+                let dtor = caller.get_export(DTOR).unwrap().into_func().unwrap();
+                dtor.typed::<i32, ()>(&*caller)?.call(caller, rep)
+            },
+        )
+    }
+
+    /// `noted` runs in each `note` and `dropped` in each `[resource-drop]`.
+    fn with_host(noted: Host1, dropped: Host1) -> Self {
         let component = component(include_str!("fixtures/meter.shiki"), METER);
         let engine = engine();
         let module = wasmtime::Module::new(&engine, core_of(&component)).unwrap();
@@ -451,16 +480,16 @@ impl Table {
         linker
             .func_wrap(intrinsics, "[resource-rep]counter", same)
             .unwrap();
-        let drop = |mut caller: wasmtime::Caller<'_, Vec<String>>, rep: i32| {
+        let drop = move |mut caller: wasmtime::Caller<'_, Vec<String>>, rep: i32| {
             caller.data_mut().push("nested".into());
-            let dtor = caller.get_export(DTOR).unwrap().into_func().unwrap();
-            dtor.typed::<i32, ()>(&caller)?.call(&mut caller, rep)
+            dropped(&mut caller, rep)
         };
         linker
             .func_wrap(intrinsics, "[resource-drop]counter", drop)
             .unwrap();
-        let note = |mut caller: wasmtime::Caller<'_, Vec<String>>, _: i32, _: i32, n: i64| {
+        let note = move |mut caller: wasmtime::Caller<'_, Vec<String>>, _: i32, _: i32, n: i64| {
             caller.data_mut().push(format!("cleanup {n}"));
+            noted(&mut caller, FIRST)
         };
         linker.func_wrap("$root", "note", note).unwrap();
         let mut store = Store::new(&engine, Vec::new());
@@ -542,6 +571,67 @@ fn an_own_parameter_ends_its_slot_once() {
     assert_eq!(table.create(1).unwrap(), 2 << 16);
 }
 
+/// The import that a cleanup calls enters the guest again. Only the nested
+/// `[resource-drop]` of a move has a permission, for one `rep` and one call.
+#[test]
+fn a_cleanup_admits_no_other_destructor() {
+    let ignored: Host1 = |_, _| Ok(());
+    let attacks: [(&str, Host1); 4] = [
+        ("the same", |c, rep| {
+            enter(c, DTOR, rep);
+            Ok(())
+        }),
+        ("another", |c, rep| {
+            enter(c, DTOR, rep + 1);
+            Ok(())
+        }),
+        ("generation 0", |c, _| {
+            enter(c, DTOR, 0);
+            Ok(())
+        }),
+        ("a method", |c, rep| {
+            enter(c, "acme:count/meter#[method]counter.value", rep + 1);
+            Ok(())
+        }),
+    ];
+    for (name, attack) in attacks {
+        let mut table = Table::with_host(attack, ignored);
+        assert_eq!(table.create(3).unwrap(), FIRST);
+        let other = table.create(4).unwrap();
+        assert_eq!(other, FIRST + 1);
+        // This host goes on after the trap, so the outer call must be intact.
+        table.end(FIRST).unwrap();
+        assert_eq!(*table.store.data(), ["cleanup 3", "refused"], "{name}");
+        assert_eq!(table.value(other).unwrap(), 4, "{name}");
+        let reps = [table.create(5).unwrap(), table.create(6).unwrap()];
+        assert_eq!(reps, [2 << 16, FIRST + 2], "{name}: freed once");
+        assert_eq!(table.value(reps[0]).unwrap(), 5);
+    }
+}
+
+/// `[resource-drop]` must end the `rep` that moved, once, and nothing else.
+#[test]
+fn a_move_admits_one_destructor() {
+    let quiet: Host1 = |_, _| Ok(());
+    let mut table = Table::with_host(quiet, |c, rep| {
+        enter(c, DTOR, rep + 1);
+        enter(c, DTOR, rep);
+        enter(c, DTOR, rep);
+        Ok(())
+    });
+    assert_eq!(table.create(3).unwrap(), FIRST);
+    table.create(4).unwrap();
+    assert_eq!(table.with("finish", FIRST).unwrap(), 3);
+    let log = ["nested", "refused", "entered", "refused", "cleanup 3"];
+    assert_eq!(*table.store.data(), log);
+    assert_eq!(table.value(FIRST + 1).unwrap(), 4);
+    // A host that skips the destructor would keep the permission alive.
+    let mut table = Table::with_host(quiet, quiet);
+    table.create(3).unwrap();
+    let e = table.with("finish", FIRST).unwrap_err();
+    assert!(e.downcast_ref::<wasmtime::Trap>().is_some(), "{e:?}");
+}
+
 /// A generation never comes back. The slot is not used again after the last.
 #[test]
 fn a_slot_retires_after_its_last_generation() {
@@ -550,6 +640,14 @@ fn a_slot_retires_after_its_last_generation() {
         let rep = table.create(1).unwrap();
         assert_eq!(rep.cast_unsigned(), generation << 16);
         table.end(rep).unwrap();
+    }
+    // The retired slot has the generation 0, which is no `rep`.
+    let mut retired = Table::new();
+    std::mem::swap(&mut retired, &mut table);
+    retired.end(0).unwrap_err();
+    for generation in 1..=65_535u32 {
+        table.create(1).unwrap();
+        table.end((generation << 16).cast_signed()).unwrap();
     }
     let next = table.create(7).unwrap();
     assert_eq!(next, 1 << 16 | 1, "slot 1, generation 1");
@@ -701,14 +799,323 @@ fn stage_2_refuses_escapes_aliases_and_hidden_effects() {
     });
 }
 
+/// The rules hold for a resource of this component as well, where the entry
+/// module can build an owner and `counter_drop` is an ordinary function.
+#[test]
+fn an_exported_owner_is_whole_and_alive() {
+    let head = include_str!("fixtures/meter.shiki");
+    let build = |body: &str| {
+        let finish =
+            "pub fn finish(c: Counter) -> Int effects { State, Unsafe } { c.handle.value() }";
+        assert_eq!(head.matches(finish).count(), 1);
+        head.replace(finish, body)
+    };
+    for (code, message, body) in [
+        (
+            "SHK-T013",
+            "'c' has moved or ended before this cleanup runs",
+            "defer { let _ = c.handle.add(1) }\n  counter_drop(c)\n  0",
+        ),
+        (
+            "SHK-T016",
+            "a pattern cannot take 'Counter' apart",
+            "let Counter { handle: _ } = c\n  0",
+        ),
+        (
+            "SHK-T016",
+            "a pattern cannot take 'Counter' apart",
+            "match c { Counter { .. } => 1 }",
+        ),
+        (
+            "SHK-T016",
+            "an update cannot take 'Counter' apart",
+            "let d = Counter { ..c }\n  0",
+        ),
+    ] {
+        let source = format!(
+            "pub fn finish(c: Counter) -> Int effects {{ State, Unsafe }} {{\n  {body}\n}}"
+        );
+        let said = refused(&build(&source), METER);
+        assert!(said.contains(&format!("error[{code}]")), "{body}\n{said}");
+        assert!(said.contains(message), "{body}\n{said}");
+        let line = build(&source)
+            .lines()
+            .position(|line| line.contains("finish(c"));
+        let place = format!(":{}:", line.unwrap() + 2);
+        assert!(said.contains(&place), "{body}\n{said}");
+    }
+    // The state would still be there, so only the flag tells that `c` ended.
+    let source = build(
+        "pub fn finish(c: Counter) -> Int effects { State, Unsafe } {
+  defer { world.note(\"late\", c.handle.add(1)) }
+  if c.handle.value() > 5 { counter_drop(c) }
+  0
+}",
+    );
+    let mut guest = Guest::new(&component(&source, METER));
+    let c = guest.counter(3);
+    assert_eq!(guest.meter("finish", &[Val::Resource(c)]).unwrap(), n(0));
+    assert_eq!(guest.log(), "late 4, cleanup 4");
+    let c = guest.counter(8);
+    let e = guest.meter("finish", &[Val::Resource(c)]).unwrap_err();
+    assert!(e.downcast_ref::<wasmtime::Trap>().is_some(), "{e:?}");
+    assert_eq!(guest.log(), "cleanup 8", "nothing read the counter");
+}
+
+/// The search for the owners inside a type ends at a limit, and says so. Only
+/// an affine type can own a resource, so the others do not count.
+#[test]
+fn a_type_with_too_many_parts_is_refused_with_its_place() {
+    let source = |count: usize| {
+        let mut text = String::from("module app\nimport wit.acme.store.kv\n");
+        for i in 0..300 {
+            text += &format!("struct T{i} {{ n: Int }}\n");
+        }
+        text += "struct Plain {\n";
+        for i in 0..300 {
+            text += &format!("  t{i}: T{i},\n");
+        }
+        text += "}\n";
+        for i in 0..count {
+            text += &format!("affine struct S{i} {{ n: Int }}\n");
+        }
+        text += "affine struct All {\n  plain: Plain,\n";
+        for i in 0..count {
+            text += &format!("  s{i}: S{i},\n");
+        }
+        text +=
+            "}\nfn all(a: All) -> Int { a.s0.n }\npub fn go(n: Int) -> Int effects { Unsafe } {\n";
+        text += "  let b = kv.bucket_new(\"b\")\n  let plain = Plain {";
+        for i in 0..300 {
+            text += &format!(" t{i}: T{i} {{ n }},");
+        }
+        text += " }\n  all(All { plain,";
+        for i in 0..count {
+            text += &format!(" s{i}: S{i} {{ n }},");
+        }
+        text + " })\n}\n"
+    };
+    let (interface, _) = KV.split_once("world app").unwrap();
+    let wit = format!("{interface}world app {{ import kv; export go: func(n: s64) -> s64; }}");
+    // `All` itself is one of the 256.
+    let mut guest = Guest::new(&component(&source(255), &wit));
+    assert_eq!(guest.call("go", &n(3)).unwrap(), n(3));
+    let said = refused(&source(256), &wit);
+    let text = source(256);
+    let mut lines = text.lines();
+    let line = lines
+        .position(|line| line.starts_with("  all(All {"))
+        .unwrap()
+        + 1;
+    assert!(
+        said.contains(&format!(":{line}:7: error[SHK-B001]")),
+        "{said}"
+    );
+    assert!(said.contains("more than 256 different types"), "{said}");
+}
+
+/// Builds `app.shiki` for the world of `app.wit`: the component, or what
+/// `shiki` says about a program that it refuses.
+fn project(name: &str, files: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let args = "build app.shiki --target component --wit app.wit -o app.wasm";
+    let built = std::process::Command::new(shiki())
+        .current_dir(&dir)
+        .args(args.split(' '))
+        .output()
+        .unwrap();
+    let result = if built.status.success() {
+        Ok(std::fs::read(dir.join("app.wasm")).unwrap())
+    } else {
+        Err(String::from_utf8(built.stderr).unwrap())
+    };
+    std::fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+/// A module with a resource that has the same names and the same form in
+/// every interface.
+const SAME: &str = "
+pub struct CounterRef { n: Int }
+pub affine struct Counter { pub handle: CounterRef }
+pub fn counter_new(n: Int) -> Counter { Counter { handle: CounterRef { n } } }
+impl CounterRef { pub fn value(local self: Self) -> Int { self.n } }
+";
+
+/// Two resources with one short name are two types, in every position of a
+/// contract. Only the declaration of the module of an interface counts.
+#[test]
+fn a_resource_with_the_same_name_is_another_resource() {
+    let wit = "package a:b;
+interface one { resource counter { constructor(n: s64); value: func() -> s64; } }
+interface two {
+  use one.{counter as pail};
+  resource counter { constructor(n: s64); value: func() -> s64; }
+  mix: func(a: pail, b: counter) -> s64;
+  look: func(a: borrow<pail>, b: borrow<counter>) -> s64;
+  make: func(n: s64) -> option<pail>;
+}
+world app { export one; export two; }";
+    let one = format!("module one{SAME}");
+    let good =
+        "pub fn mix(a: one.Counter, b: Counter) -> Int { a.handle.value() * 10 + b.handle.value() }
+pub fn look(local a: one.CounterRef, local b: CounterRef) -> Int { a.value() * 10 + b.value() }
+pub fn make(n: Int) -> Option[one.Counter] { Some(one.counter_new(n)) }
+pub fn counter_drop(c: Counter) -> Unit { () }
+";
+    let build = |name: &str, from: &str, to: &str| {
+        assert!(from.is_empty() || good.matches(from).count() == 1);
+        let two = format!("module two\nimport one{SAME}{}", good.replace(from, to));
+        let app = "module app\nimport one\nimport two";
+        let files = [
+            ("app.wit", wit),
+            ("one.shiki", one.as_str()),
+            ("two.shiki", two.as_str()),
+            ("app.shiki", app),
+        ];
+        project(name, &files)
+    };
+    let mut guest = Guest::new(&build("same", "", "").unwrap());
+    let mut make = |name: &str, i| {
+        let name = format!("a:b/{name}#[constructor]counter");
+        Val::Resource(owned(guest.call(&name, &n(i))))
+    };
+    let (a, b) = (make("one", 4), make("two", 2));
+    let look = guest.call("a:b/two#look", &[a.clone(), b.clone()]);
+    assert_eq!(look.unwrap(), n(42));
+    assert_eq!(guest.call("a:b/two#mix", &[a, b]).unwrap(), n(42));
+    for (name, from, to, said) in [
+        (
+            "same-own",
+            "mix(a: one.Counter, b: Counter)",
+            "mix(a: Counter, b: Counter)",
+            "parameter 'a': Shiki type two.Counter does not match WIT type",
+        ),
+        (
+            "same-own-back",
+            "mix(a: one.Counter, b: Counter)",
+            "mix(a: one.Counter, b: one.Counter)",
+            "which is 'two.Counter' in Shiki",
+        ),
+        (
+            "same-borrow",
+            "local a: one.CounterRef",
+            "local a: CounterRef",
+            "which is 'one.CounterRef' in Shiki",
+        ),
+        (
+            "same-result",
+            "Option[one.Counter] { Some(one.counter_new(n)) }",
+            "Option[Counter] { Some(counter_new(n)) }",
+            "which is 'one.Counter' in Shiki",
+        ),
+        (
+            "same-cleanup",
+            "counter_drop(c: Counter)",
+            "counter_drop(c: one.Counter)",
+            "expected 'fn counter_drop(value: two.Counter) -> Unit'",
+        ),
+    ] {
+        let found = build(name, from, to).unwrap_err();
+        assert!(found.contains("error[SHK-B001]"), "{name}\n{found}");
+        assert!(found.contains(said), "{name}\n{found}");
+        assert!(found.contains("two.shiki:"), "{name}\n{found}");
+    }
+}
+
+/// The versions of a package have their own resources.
+#[test]
+fn a_resource_of_another_version_is_another_resource() {
+    let wit = "package a:b;
+interface out {
+  use c:d/kv@1.0.0.{bucket};
+  use c:d/kv@2.0.0.{bucket as newer};
+  both: func(a: bucket, b: borrow<newer>) -> s64;
+}
+world app { import c:d/kv@1.0.0; import c:d/kv@2.0.0; export out; }
+package c:d@1.0.0 {
+  interface kv { resource bucket { constructor(name: string); } size: func(b: borrow<bucket>) -> s64; }
+}
+package c:d@2.0.0 {
+  interface kv { resource bucket { constructor(name: string); } size: func(b: borrow<bucket>) -> s64; }
+}";
+    let build = |name: &str, a: &str, b: &str| {
+        let app = format!(
+            "module app
+import wit.c.d.kv_v1_0_0 as old
+import wit.c.d.kv_v2_0_0 as new
+pub fn both(a: {a}.Bucket, local b: {b}.BucketRef) -> Int effects {{ Unsafe }} {{
+  {a}.size(a.handle) + {b}.size(b)
+}}"
+        );
+        project(name, &[("app.wit", wit), ("app.shiki", &app)])
+    };
+    build("versions", "old", "new").unwrap();
+    for (name, a, b) in [
+        ("versions-own", "new", "new"),
+        ("versions-borrow", "old", "old"),
+        ("versions-both", "new", "old"),
+    ] {
+        let said = build(name, a, b).unwrap_err();
+        let wrong = usize::from(a == "new") + usize::from(b == "old");
+        let count = said.matches("does not match WIT type").count();
+        assert_eq!(count, wrong, "{name}\n{said}");
+        assert!(said.contains("app.shiki:4:"), "{name}\n{said}");
+    }
+}
+
+/// An alias in the module of an interface leads to the declaration, but two
+/// resources cannot share it.
+#[test]
+fn an_alias_stands_for_the_declared_owner() {
+    let wit = "package a:b;
+interface one { resource counter { constructor(n: s64); } value: func(c: counter) -> s64; }
+world app { export one; }";
+    let base = format!("module base{SAME}");
+    let one = "module one
+import base
+pub type Counter = base.Counter
+pub fn counter_new(n: Int) -> Counter { base.counter_new(n) }
+pub fn value(c: base.Counter) -> Int { c.handle.value() }";
+    let files = [
+        ("app.wit", wit),
+        ("base.shiki", base.as_str()),
+        ("one.shiki", one),
+        ("app.shiki", "module app\nimport one"),
+    ];
+    let mut guest = Guest::new(&project("alias", &files).unwrap());
+    let c = owned(guest.call("a:b/one#[constructor]counter", &n(8)));
+    let value = guest.call("a:b/one#value", &[Val::Resource(c)]);
+    assert_eq!(value.unwrap(), n(8));
+    let wit = wit.replace(
+        "world app { export one; }",
+        "interface two { resource counter { constructor(n: s64); } value: func(c: counter) -> s64; }
+world app { export one; export two; }",
+    );
+    let two = one.replace("module one", "module two");
+    let files = [
+        ("app.wit", wit.as_str()),
+        ("base.shiki", base.as_str()),
+        ("one.shiki", one),
+        ("two.shiki", two.as_str()),
+        ("app.shiki", "module app\nimport one\nimport two"),
+    ];
+    let said = project("shared", &files).unwrap_err();
+    let wanted = "Shiki type base.Counter is already the resource";
+    assert!(said.contains(wanted), "{said}");
+}
+
 /// Two interfaces and two modules share one resource, also under another
 /// name. It has one table of slots, so either interface takes the handles.
 #[test]
 fn a_renamed_resource_is_the_same_resource() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("renamed-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, text) in [
+    let one = format!("module one{SAME}");
+    let files = [
         (
             "app.wit",
             "package a:b;
@@ -720,14 +1127,7 @@ interface two {
 }
 world app { export one; export two; }",
         ),
-        (
-            "one.shiki",
-            "module one
-pub struct CounterRef { n: Int }
-pub affine struct Counter { pub handle: CounterRef }
-pub fn counter_new(n: Int) -> Counter { Counter { handle: CounterRef { n } } }
-impl CounterRef { pub fn value(local self: Self) -> Int { self.n } }",
-        ),
+        ("one.shiki", one.as_str()),
         (
             "two.shiki",
             "module two
@@ -736,18 +1136,8 @@ pub fn twice(c: one.Counter) -> Int { c.handle.value() * 2 }
 pub fn again(local c: one.CounterRef) -> one.Counter { one.counter_new(c.value() + 1) }",
         ),
         ("app.shiki", "module app\nimport one\nimport two"),
-    ] {
-        std::fs::write(dir.join(name), text).unwrap();
-    }
-    let args = "build app.shiki --target component --wit app.wit -o app.wasm";
-    let built = std::process::Command::new(shiki())
-        .current_dir(&dir)
-        .args(args.split(' '))
-        .output()
-        .unwrap();
-    assert!(built.status.success(), "{built:?}");
-    let mut guest = Guest::new(&std::fs::read(dir.join("app.wasm")).unwrap());
-    std::fs::remove_dir_all(dir).unwrap();
+    ];
+    let mut guest = Guest::new(&project("renamed", &files).unwrap());
     let value = "a:b/one#[method]counter.value";
     let a = owned(guest.call("a:b/one#[constructor]counter", &n(20)));
     let b = owned(guest.call("a:b/two#again", &[Val::Resource(a)]));

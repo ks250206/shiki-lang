@@ -565,6 +565,8 @@ shiki run main.shiki --policy policy.json
 
 The program prints `111`. `with_session` closes the session when its function ends, even with an `Err`. You can also call `session_open` and `session_close` yourself.
 
+A session from `session_open` closes when the variable that owns it goes out of scope, also through `return`, `?` or `break`. If you return the session or pass it to another function, ownership moves and the session stays open. Leaving the scope does not wait for the destructors and reports no error. Call `session_close` to wait for them and to get the result.
+
 - **Limits**: `max_sessions` (at most 32) is the number of sessions that can be open for this entry, and `max_resources` (at most 65,535) is the number of resources in each session. Both are 0 by default, so sessions are denied until the policy allows them. Each session has a helper process of its own.
 - **End of a resource**: Unlike in a component, an owner that goes out of scope in the calling program is not dropped at once. Call `meter_counter_drop`, or let the session do it. Closing a session, a cancellation between calls and the end of the program drop what is left, newest first. Dropping needs no entry in `exports`.
 - **Errors**: Resources that were dropped or moved, belong to another session or have another type return an `Err` before the guest runs, and the session stays open. If the guest traps, runs out of fuel or time, or is cancelled, the session closes, and later calls return `WIT session is closed`. No destructor runs after a trap.

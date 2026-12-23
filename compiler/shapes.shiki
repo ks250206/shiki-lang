@@ -126,7 +126,8 @@ pub const TASK_OPERATIONS: Array[String] = [
   "Broadcast.send", "Broadcast.close", "Broadcast.recv", "Broadcast.try_recv", "Mutex.new", "Mutex.read",
   "Mutex.write", "Semaphore.new", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add",
   "Atomic.compare_exchange", "Task.suspend", "Task.blocked", "Task.until", "Wit.call", "Wit.put", "Wit.put_f32",
-  "Wit.count", "Wit.int", "Wit.f64", "Wit.f32", "Wit.bool", "Wit.char", "Wit.text", "Wit.size"
+  "Wit.count", "Wit.int", "Wit.f64", "Wit.f32", "Wit.bool", "Wit.char", "Wit.text", "Wit.size",
+  "Wit.end"
 ]
 
 pub fn uses_tasks(p: ir.Program) -> Bool {

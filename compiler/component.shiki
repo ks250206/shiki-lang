@@ -414,6 +414,27 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
       text += line + "\n"
     }
   }
+  // What a name stands for that can be the owner of a WIT resource. The rows
+  // compare these types, because another module can use the same name.
+  for home in homes {
+    let m = c.g.modules[home]
+    let mut named: Array[(String, Ty)] = []
+    for s in m.program.structs { if s.generics.is_empty() { named = named.push((s.name.text, Ty.TyNamed(m.prefix + s.name.text, []))) } }
+    for a in m.program.aliases {
+      if !a.generics.is_empty() { continue }
+      if let Ok(ty) = resolve.lower(c.g, home, [], a.target) { named = named.push((a.name.text, ty)) }
+    }
+    for (name, ty) in named {
+      let owns = match ty {
+        Ty.TyNamed(n, args) if args.is_empty() => match c.g.records.get(n) { Some(r) => r.source.affine && r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "handle" }), None => false },
+        _ => false,
+      }
+      if !owns || name.contains("@") { continue }
+      let (next, item) = sketch(c.g, out, ty, 0)
+      out = next
+      text += "owner " + home.to_string() + " " + name + " " + item + "\n"
+    }
+  }
   // What each name of `wit_types` stands for. An alias can lead elsewhere.
   for (i, m) in c.g.modules.iter().enumerate() {
     if m.path != "wit_types" || i == 0 { continue }
@@ -615,6 +636,7 @@ fn stubs(text: String) -> Array[String] {
 // A package with the methods and the resources that the rows name.
 fn package(start: hir.Package, text: String) -> Result[hir.Package, resolve.Problem] {
   let mut p = hir.Package { stubs: stubs(text), ..start }
+  let mut resources: Array[hir.Resource] = []
   for line in text.split("\n") {
     let row = line.split(" ")
     if row[0] != "resource" { continue }
@@ -622,9 +644,9 @@ fn package(start: hir.Package, text: String) -> Result[hir.Package, resolve.Prob
       if m.owner == row[5] && m.interface == "" { p = hir.Package { by_name: p.by_name.insert(m.owner + "." + m.member, m.source), ..p } }
     }
     let drop = if row[6] == "-" { -1 } else { p.by_name.get(row[6]).ok_or(reject("missing function " + row[6]))? }
-    p = hir.Package { resources: p.resources.push(hir.Resource { defined: row[1] == "1", module_name: row[2], name: row[3], owner: row[4], reference: row[5], drop }), ..p }
+    resources = resources.push(hir.Resource { defined: row[1] == "1", module_name: row[2], name: row[3], owner: row[4], reference: row[5], drop })
   }
-  Ok(p)
+  Ok(if resources.is_empty() { p } else { hir.own(p, resources) })
 }
 
 // Whether the component needs the control words of ADR 0364: it has Core
@@ -1493,12 +1515,15 @@ fn cells(p: hir.Package, program: ir.Program) -> ir.Program {
 // the index of a slot and its generation in the upper half. The three globals
 // are the array of the slots, the first free one or -1, and the number of
 // those in use or free. A slot has the state, the generation, the next free
-// slot, and a mark while the resource ends.
+// slot, and a mark while the resource ends: ENDING while the cleanup runs, or
+// MOVED while the one nested call of `[dtor]` that `take` expects is due.
 const MAX_SLOTS: Int = 65535
 const SLOT_STATE: Int = 0
 const SLOT_GENERATION: Int = 1
 const SLOT_NEXT: Int = 2
 const SLOT_MARK: Int = 3
+const ENDING: Int = 1
+const MOVED: Int = 2
 
 fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: Array[mono.Job], intrinsic: Int) -> Result[(Extra, Handle), resolve.Problem] {
   let owner = wasmgc.index_of(c.table, mono.close(p, Ty.TyNamed(r.owner, []), ir.synthetic())?)
@@ -1532,7 +1557,7 @@ fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: Arr
   let used = wasmgc.gget(global + 2)
   let field = fn(k: Int) { read(slot, k) }
   let (next, locate) = helper(x, [i], [Val.Ref(true, slot)], [(1, Val.Ref(true, slot))], flat([
-    index, used, [0x4f], FAIL, table, index, array_get(slots), ltee(1), field(SLOT_GENERATION), raw_get(0), i32c(16), [0x76, 0x47], FAIL, at, END]))
+    raw_get(0), i32c(16), [0x76, 0x45], FAIL, index, used, [0x4f], FAIL, table, index, array_get(slots), ltee(1), field(SLOT_GENERATION), raw_get(0), i32c(16), [0x76, 0x47], FAIL, at, END]))
   let (next, find) = helper(next, [i], [Val.Ref(false, cell)], [(1, Val.Ref(true, slot))], flat([
     raw_get(0), call(locate), ltee(1), field(SLOT_MARK), FAIL, at, field(SLOT_STATE), NON_NULL, END]))
   // The last generation retires the slot. No `rep` has the generation 0.
@@ -1552,27 +1577,29 @@ fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: Arr
     wasmgc.ref_null(cell), i32c(1), i32c(-1), i32c(0), struct_new(slot), lset(1), table, raw_get(2), at, array_set(slots),
     raw_get(2), i32c(1), [0x6a], wasmgc.gset(global + 2), END,
     at, raw_get(0), wasmgc.write(slot, SLOT_STATE), raw_get(2), at, field(SLOT_GENERATION), i32c(16), [0x74, 0x72], call(intrinsic), END]))
-  // The canonical drop enters the destructor, which sees the mark and only
-  // frees the slot. The state is an ordinary value from then on.
+  // The canonical drop enters the destructor, which sees MOVED and only frees
+  // the slot, and that clears the mark. The state is an ordinary value now.
   let (next, take) = helper(next, [i], [Val.Ref(false, cell)], [(1, Val.Ref(true, slot)), (1, state)], flat([
     raw_get(0), call(intrinsic + 1), call(locate), ltee(1), field(SLOT_MARK), FAIL, at, field(SLOT_STATE), lset(2),
-    at, i32c(1), wasmgc.write(slot, SLOT_MARK), at, wasmgc.ref_null(cell), wasmgc.write(slot, SLOT_STATE),
-    raw_get(0), call(intrinsic + 2), raw_get(2), NON_NULL, END]))
+    at, i32c(MOVED), wasmgc.write(slot, SLOT_MARK), at, wasmgc.ref_null(cell), wasmgc.write(slot, SLOT_STATE),
+    raw_get(0), call(intrinsic + 2), at, field(SLOT_MARK), FAIL, raw_get(2), NON_NULL, END]))
   x = next
   Ok((x, Handle { locate, find, give, free: free_slot, take, ..h }))
 }
 
 // `[dtor]`. The host calls it as an export entry. This component also enters
-// it from its own `[resource-drop]` in `take`, which has marked the slot. That
-// is the only call while the component runs, and it only frees the slot.
+// it from its own `[resource-drop]` in `take`, which has marked this slot as
+// MOVED. That is the only call while the component runs, not while it waits
+// for an import, and it only frees the slot.
 fn destructor(c: Context, h: Handle, fresh: Array[Int]) -> Array[Int] {
   let at = raw_get(1)
   let state = raw_get(2)
   let cleanup = if h.drop < 0 { [] } else { flat([i32c(1), state, NON_NULL, struct_new(h.owner), call(c.base + h.drop), [0x1a]]) }
   let found = flat([raw_get(0), call(h.locate), ltee(1), read(h.slot, SLOT_MARK)])
-  flat([word(STATE), i32c(IDLE), [0x47], IF, found, [0x45], FAIL, raw_get(0), call(h.free), [0x0f], END,
+  flat([word(STATE), i32c(IDLE), [0x47], IF, word(STATE), i32c(RUNNING), [0x47], FAIL,
+    found, i32c(MOVED), [0x47], FAIL, raw_get(0), call(h.free), [0x0f], END,
     transition(IDLE, RUNNING), found, FAIL, fresh, at, read(h.slot, SLOT_STATE), lset(2),
-    at, i32c(1), wasmgc.write(h.slot, SLOT_MARK), at, wasmgc.ref_null(h.cell), wasmgc.write(h.slot, SLOT_STATE),
+    at, i32c(ENDING), wasmgc.write(h.slot, SLOT_MARK), at, wasmgc.ref_null(h.cell), wasmgc.write(h.slot, SLOT_STATE),
     cleanup, release(c), raw_get(0), call(h.free), transition(RUNNING, IDLE), END])
 }
 

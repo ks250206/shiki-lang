@@ -1,5 +1,6 @@
 module app
 import wit.acme.store.kv
+import wit.acme.store.kv.{Bucket}
 
 affine enum Choice { One(kv.Bucket), Two(kv.Bucket), Zero }
 affine struct Pair { first: kv.Bucket, second: kv.Bucket }
@@ -75,6 +76,98 @@ pub fn go(n: Int) -> Int effects { Unsafe } {
     1
   })
 }
+=== moved by the index of an assignment: 'b' is borrowed by this call until it returns
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  let mut xs = [1, 2, 3]
+  with_number(b.handle, {
+    xs[take(b)] = 1 //! SHK-T013
+    0
+  })
+}
+=== moved by an inner index: 'b' is borrowed by this call until it returns
+struct Cell2 { rows: Array[Array[Int]] }
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  let mut c = Cell2 { rows: [[1], [2]] }
+  with_number(b.handle, {
+    c.rows[take(b)][0] += 1 //! SHK-T013
+    0
+  })
+}
+=== moved by the value of an indexed assignment: 'b' is borrowed by this call until it returns
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  let mut xs = [1, 2, 3]
+  with_number(b.handle, {
+    xs[n] = take(b) //! SHK-T013
+    0
+  })
+}
+=== taken apart by a let: a pattern cannot take 'Bucket' apart
+fn inner(c: kv.Bucket) -> Unit {
+  let Bucket { handle: _ } = c //! SHK-T016
+}
+pub fn go(n: Int) -> Int { n }
+=== taken apart by a rest: a pattern cannot take 'Bucket' apart
+fn inner(c: kv.Bucket) -> Unit {
+  let Bucket { .. } = c //! SHK-T016
+}
+pub fn go(n: Int) -> Int { n }
+=== taken apart by a match: a pattern cannot take 'Bucket' apart
+fn inner(c: kv.Bucket) -> Int {
+  match c {
+    Bucket { handle: _ } => 1, //! SHK-T016
+  }
+}
+pub fn go(n: Int) -> Int { n }
+=== taken apart inside a variant: a pattern cannot take 'Bucket' apart
+fn inner(c: Choice) -> Int {
+  match c {
+    Choice.One(Bucket { .. }) => 1, //! SHK-T016
+    _ => 2,
+  }
+}
+pub fn go(n: Int) -> Int { n }
+=== taken apart by an if let: a pattern cannot take 'Bucket' apart
+fn inner(c: Option[kv.Bucket]) -> Int {
+  if let Some(Bucket { handle: _ }) = c { 1 } else { 2 } //! SHK-T016
+}
+pub fn go(n: Int) -> Int { n }
+=== taken apart inside a struct: a pattern cannot take 'Bucket' apart
+fn inner(c: Pair) -> Unit effects { Unsafe } {
+  let Pair { first: Bucket { .. }, second } = c //! SHK-T016
+}
+pub fn go(n: Int) -> Int { n }
+=== taken apart inside a tuple: a pattern cannot take 'Bucket' apart
+fn inner(a: kv.Bucket, b: kv.Bucket) -> Unit effects { Unsafe } {
+  let (first, Bucket { .. }) = (a, b) //! SHK-T016
+}
+pub fn go(n: Int) -> Int { n }
+=== effect of a wildcard: the implicit drop of '_' here
+fn inner(c: kv.Bucket) -> Unit {
+  let _ = c //! SHK-E001
+}
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  inner(new())
+  n
+}
+=== a cleanup after a drop: 'b' has moved or ended before this cleanup runs
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  defer { b.handle.set("k", n) } //! SHK-T013
+  kv.bucket_drop(b)
+  n
+}
+=== a cleanup after a move on one exit: 'b' has moved or ended before this cleanup runs
+pub fn go(n: Int) -> Int effects { Unsafe } {
+  let b = new()
+  defer { b.handle.set("k", n) } //! SHK-T013
+  if n > 3 {
+    return take(b)
+  }
+  n
+}
 === the owner is part of a struct: Pair is affine
 fn inner(local r: kv.BucketRef, p: Pair) -> Int effects { Unsafe } { r.get("k") }
 pub fn go(n: Int) -> Int effects { Unsafe } {
@@ -135,7 +228,7 @@ pub fn go(n: Int) -> Int effects { Unsafe } {
   n
 }
 === effect of a part: the implicit drop of
-fn inner(pair: Pair) -> kv.Bucket { pair.first } //! SHK-E001
+fn inner(pair: Pair) -> Bucket { pair.first } //! SHK-E001
 pub fn go(n: Int) -> Int effects { Unsafe } { take(inner(Pair { first: new(), second: new() })) }
 === effect in code that never runs: the implicit drop of 'bucket' here
 fn inner(bucket: kv.Bucket) -> Option[kv.Bucket] {

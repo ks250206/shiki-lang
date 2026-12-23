@@ -848,7 +848,8 @@ impl Interface {
         let (opening, closing) = (super::OPEN, super::CLOSE);
         out.push_str(&format!(
             "/// One instance of the component. It lives until `{close}`, a trap or the end of
-/// the program, and then drops the resources that are left.
+/// the scope that owns it, and then drops the resources that are left. The end
+/// of a scope neither waits for the destructors nor reports their errors.
 pub affine struct {session} {{ pub handle: {handle} }}
 
 pub struct {handle} {{ session: Int }}

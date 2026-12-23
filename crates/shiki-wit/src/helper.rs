@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
@@ -194,7 +194,42 @@ fn installed() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(name))
 }
 
+/// Ends its session, if the sessions still exist.
+pub struct Owner {
+    pub(super) table: Weak<Table>,
+    pub(super) session: i64,
+}
+
+impl Owner {
+    /// Something else owns the session from here.
+    pub fn forget(mut self) {
+        self.table = Weak::new();
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.upgrade() {
+            table.release(self.session);
+        }
+    }
+}
+
 impl Sessions {
+    /// The scope of the variable that owns this session ends. This needs no
+    /// grant, does not wait, and ignores a session that is closed.
+    pub fn release(&self, session: i64) {
+        self.table.release(session);
+    }
+
+    /// The same when the result is dropped.
+    pub fn owner(&self, session: i64) -> Owner {
+        Owner {
+            table: Arc::downgrade(&self.table),
+            session,
+        }
+    }
+
     pub(super) fn types(&self) -> Types {
         self.types.clone()
     }
@@ -789,7 +824,7 @@ impl Helper {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn after(ms: u64) -> Instant {
@@ -848,15 +883,19 @@ mod tests {
         Process::start(&mut command).unwrap()
     }
 
-    fn connected() -> Helper {
+    pub fn connected() -> Helper {
         Helper::connect(idle(), spawn).unwrap()
     }
 
-    fn pid(process: &Process) -> u32 {
+    fn pid_of(process: &Process) -> u32 {
         process.child.as_ref().unwrap().id()
     }
 
-    fn running(pid: u32) -> bool {
+    pub fn pid(helper: &Helper) -> u32 {
+        pid_of(&helper.process)
+    }
+
+    pub fn running(pid: u32) -> bool {
         let out = if cfg!(windows) {
             Command::new("tasklist")
                 .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
@@ -868,7 +907,7 @@ mod tests {
     }
 
     /// A zombie still counts as running, so this shows that it was reaped.
-    fn gone(pid: u32) {
+    pub fn gone(pid: u32) {
         let limit = after(10_000);
         while running(pid) {
             assert!(Instant::now() < limit, "process {pid} still runs");
@@ -897,7 +936,7 @@ mod tests {
                 begin.send(()).unwrap();
                 gate.recv().unwrap();
                 let helper = connected();
-                let pid = pid(&helper.process);
+                let pid = pid(&helper);
                 send.send((pid, running(pid))).unwrap();
                 Ok(helper)
             });
@@ -975,7 +1014,7 @@ mod tests {
     fn a_missing_pipe_thread_ends_the_process() {
         for working in 0..3 {
             let process = idle();
-            let pid = pid(&process);
+            let pid = pid_of(&process);
             assert!(running(pid));
             let mut left = working;
             let result = Helper::connect(process, |job| {
@@ -994,13 +1033,13 @@ mod tests {
     fn killed_processes_are_reaped() {
         // All at once, through the shared thread.
         let processes: Vec<_> = (0..4).map(|_| idle()).collect();
-        let pids: Vec<_> = processes.iter().map(pid).collect();
+        let pids: Vec<_> = processes.iter().map(pid_of).collect();
         drop(processes);
         pids.into_iter().for_each(gone);
         // And without it.
         let mut process = idle();
         process.reaper = channel().0;
-        let pid = pid(&process);
+        let pid = pid_of(&process);
         drop(process);
         gone(pid);
     }
@@ -1011,7 +1050,7 @@ mod tests {
     fn the_time_to_stop_begins_with_the_cancellation() {
         for (ago, left) in [(250, 0), (150, 100), (0, 250)] {
             let mut helper = connected();
-            let pid = pid(&helper.process);
+            let pid = pid(&helper);
             let control = OnceLock::new();
             let ago = Duration::from_millis(ago);
             control
@@ -1072,7 +1111,7 @@ mod tests {
     #[test]
     fn one_time_limits_the_wait_for_an_end() {
         let mut helper = connected();
-        let pid = pid(&helper.process);
+        let pid = pid(&helper);
         let start = Instant::now();
         let message = helper.ended(start);
         assert!(start.elapsed() < GRACE, "{:?}", start.elapsed());

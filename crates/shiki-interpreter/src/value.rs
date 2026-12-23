@@ -220,6 +220,8 @@ impl std::fmt::Debug for Tag {
 pub struct Fields {
     names: Arc<[String]>,
     values: Vec<Value>,
+    /// Ends the `Wit.call` session that this record owns (ADR 0364).
+    owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Fields {
@@ -227,7 +229,20 @@ impl Fields {
     pub fn from_parts(names: Arc<[String]>, values: Vec<Value>) -> Self {
         debug_assert!(names.windows(2).all(|w| w[0] < w[1]));
         debug_assert_eq!(names.len(), values.len());
-        Self { names, values }
+        Self {
+            names,
+            values,
+            owner: None,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn own(&mut self, owner: Arc<dyn std::any::Any + Send + Sync>) {
+        self.owner = Some(owner);
+    }
+
+    pub fn owns(&self) -> bool {
+        self.owner.is_some()
     }
 
     #[inline]
@@ -321,6 +336,7 @@ impl From<BTreeMap<String, Value>> for Fields {
         Self {
             names: names.into(),
             values,
+            owner: None,
         }
     }
 }

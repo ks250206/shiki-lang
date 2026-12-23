@@ -855,7 +855,11 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                         self.use_value(b, position, v);
                     }
                 }
-                if self.effect_known(*op) && self.program.operations[op.0].item.name != "$dbg" {
+                // The scope of any function can end a session of `Wit.call`.
+                if self.effect_known(*op)
+                    && !["$dbg", "Wit.end"]
+                        .contains(&self.program.operations[op.0].item.name.as_str())
+                {
                     self.declared_by_caller(*op);
                 }
             }

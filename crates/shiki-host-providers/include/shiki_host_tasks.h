@@ -149,6 +149,9 @@ uint32_t shiki_host_v2_component_begin(const ShikiHostV2ComponentCall *call, uin
 /* OK and the result, FAILED and the text of the error, or BUSY. One poll gets
  * the result, and every later one FINISHED. */
 uint32_t shiki_host_v2_component_poll(uint64_t task, uint64_t ticket, ShikiHostV2Bytes *out);
+/* The scope of the owner of a `Wit.call` session ends. This does not wait, and
+ * a session that has ended or never existed is no error. */
+uint32_t shiki_host_v2_component_end(int64_t session);
 /* Stops every call and ends the helpers, after the last task. */
 uint32_t shiki_host_v2_component_close(void);
 /* The provider starts processes, and not every system can make a pipe that

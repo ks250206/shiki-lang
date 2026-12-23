@@ -136,6 +136,19 @@ fn closing(n: Int) -> Int effects { Unsafe } {
   f(fresh("closure")) + f(fresh("again"))
 }
 
+fn identity(b: kv.Bucket) -> kv.Bucket { b }
+
+fn second(a: kv.Bucket, b: kv.Bucket) -> kv.Bucket effects { Unsafe } { b }
+
+fn consumed(f: fn(kv.Bucket) -> Int effects { Unsafe }, name: String) -> Int effects { Unsafe } { f(fresh(name)) }
+
+fn late(n: Int) -> Int effects { Unsafe } {
+  let b = fresh("late")
+  defer { b.handle.set("k", n) }
+  if n > 1 { kv.bucket_drop(b) }
+  n
+}
+
 fn failing(n: Int) -> Result[Int, Failure] effects { Unsafe } {
   let a = fresh("a")
   errdefer { world.log("errdefer") }
@@ -153,6 +166,25 @@ pub fn scenario(name: String, n: Int) -> Int effects { Unsafe } {
     "tried" => match attempts(if n > 1 { "missing" } else { "there" }, n) { Ok(v) => v, Err(_) => -9 },
     "arms" => arms(if n > 0 { Some(fresh("o")) } else { None }, n),
     "closure" => closing(n),
+    "items" => {
+      let f = take
+      let g = identity
+      let h = second
+      let b = g(fresh("i"))
+      b.handle.set("k", 1)
+      let a = f(b)
+      a + consumed(take, "j") + take(h(fresh("k"), fresh("l")))
+    },
+    "whole" => {
+      let b = fresh("a")
+      let _ = b
+      world.log("wild")
+      let c = fresh("b")
+      match c { _ => world.log("arm") }
+      let d = fresh("c")
+      match d { e => e.handle.get("k") }
+    },
+    "late" => late(n),
     "errdefer" => match failing(n) { Ok(v) => v, Err(_) => -1 },
     "parts" => {
       let t = two("a", "b")

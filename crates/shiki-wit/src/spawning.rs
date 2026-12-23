@@ -74,7 +74,11 @@ mod tests {
         });
         drop(turn);
         assert!(waiting.join().unwrap());
-        drop(Turn::try_now().unwrap());
+        // Tests at the same time start processes, but none keeps the lock.
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        while Turn::try_now().is_none() {
+            assert!(std::time::Instant::now() < limit);
+        }
         drop(Turn::wait());
     }
 }

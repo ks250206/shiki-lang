@@ -114,7 +114,7 @@ pub struct Policy {
     wit: Option<PathBuf>,
     wit_modules: std::collections::BTreeMap<String, wit::Grant>,
     #[serde(skip)]
-    wit_sessions: wit::Sessions,
+    pub(crate) wit_sessions: wit::Sessions,
 }
 
 #[derive(Clone, Default)]
@@ -606,6 +606,12 @@ fn with_closest(message: String) -> String {
 }
 
 impl Policy {
+    /// Whether `Wit.call` can reach a component.
+    #[inline(always)]
+    pub(crate) fn grants_components(&self) -> bool {
+        !self.wit_modules.is_empty()
+    }
+
     /// The host interpreter may run a WASI fallback without starting Wasmtime.
     pub fn wasi_defaults(mut self) -> Self {
         self.clock.get_or_insert(false);

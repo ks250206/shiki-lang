@@ -196,6 +196,9 @@ struct Outline<'a> {
     /// The same for every generated module of the program, whoever imports it.
     stubs: Vec<(&'a str, usize)>,
     functions: Vec<Declared<'a>>,
+    /// The affine structs with a field `handle`, by the module and the name
+    /// that it has there.
+    owners: HashMap<(usize, &'a str), Ref<'a>>,
     /// The types that `wit_types` declares, by name.
     refined: BTreeMap<&'a str, Ref<'a>>,
     types: Vec<Row<'a>>,
@@ -218,6 +221,10 @@ impl<'a> Outline<'a> {
                         .insert(next()?.parse().ok()?, next().unwrap_or(""));
                 }
                 "stub" => out.stubs.push((next()?, next()?.parse().ok()?)),
+                "owner" => {
+                    let key = (next()?.parse().ok()?, next()?);
+                    out.owners.insert(key, Ref::parse(next()?));
+                }
                 "refined" => {
                     out.refined.insert(next()?, Ref::parse(next()?));
                 }
@@ -293,7 +300,7 @@ impl<'a> Outline<'a> {
             .functions
             .iter()
             .all(|f| known(&f.result) && f.params.iter().all(|p| known(&p.1)))
-            && out.refined.values().all(known)
+            && out.owners.values().chain(out.refined.values()).all(known)
             && out.types.iter().all(|t| match &t.shape {
                 Shape::Structural(_, parts) => parts.iter().all(known),
                 Shape::Record { fields, .. } => fields.iter().all(|f| known(&f.2)),
@@ -301,6 +308,28 @@ impl<'a> Outline<'a> {
                 Shape::Other => true,
             });
         complete.then_some(out)
+    }
+
+    /// The type of the field `handle` of an owner with the form that ADR 0364
+    /// demands. Its name is the name of the owner with `Ref`.
+    fn reference(&self, owner: Ref<'a>) -> Option<Ref<'a>> {
+        let record = |ty: Ref<'a>| match ty {
+            Ref::Id(id) => match &self.types[id].shape {
+                Shape::Record {
+                    affine,
+                    name,
+                    fields,
+                    ..
+                } => Some((*affine, *name, fields.as_slice())),
+                _ => None,
+            },
+            Ref::Atom(_) => None,
+        };
+        let (true, name, [("handle", true, ty)]) = record(owner)? else {
+            return None;
+        };
+        let (affine, reference, _) = record(*ty)?;
+        (!affine && reference.strip_suffix("Ref") == Some(name)).then_some(*ty)
     }
 
     fn show(&self, ty: Ref<'a>) -> &'a str {
@@ -550,8 +579,8 @@ impl Contract {
         }
         // The first line selects WIT-first linking in `component.bind`.
         let mut text = String::from("wit\n");
-        for (_, row) in linker.resources {
-            text.push_str(&row);
+        for resource in linker.resources {
+            text.push_str(&resource.row);
         }
         for row in linker.rows {
             text.push_str(&row);
@@ -823,7 +852,7 @@ struct Linker<'a> {
     named: HashMap<usize, Ref<'a>>,
     /// The resources of the program with their WIT types. A handle row refers
     /// to one by its position.
-    resources: Vec<(usize, String)>,
+    resources: Vec<Resource<'a>>,
     /// The reference to the row of each pair that matches.
     done: HashMap<(Ref<'a>, String), String>,
     /// The pairs that contain the current one. Only a newtype keeps the WIT
@@ -839,6 +868,19 @@ struct Linker<'a> {
     rows: Vec<String>,
     /// Of the current function.
     problems: Vec<String>,
+}
+
+/// A WIT resource and the declarations that stand for it in Shiki.
+struct Resource<'a> {
+    wit: usize,
+    /// The full name that the owner has in its module.
+    expected: String,
+    /// The affine struct. It is missing if the module has none of that name.
+    owner: Option<Ref<'a>>,
+    /// The type of its one field `handle`, if it has the required form.
+    reference: Option<Ref<'a>>,
+    /// The line for `component.bind`.
+    row: String,
 }
 
 /// The most differences in one function. Comparing a failed pair again counts
@@ -880,17 +922,34 @@ impl<'a> Linker<'a> {
         let export = name.direction == Direction::Export;
         self.limit = self.failures + MAX_FAILURES;
         let owner = type_name(&name.name);
-        let prefix = self.outline.prefixes.get(&module).copied().unwrap_or("");
+        let outline = self.outline;
+        let prefix = outline.prefixes.get(&module).copied().unwrap_or("");
+        let expected = format!("{prefix}{owner}");
+        let declared = outline.owners.get(&(module, owner.as_str())).copied();
+        let reference = declared.and_then(|ty| outline.reference(ty));
+        let twin = self
+            .resources
+            .iter()
+            .find(|other| other.owner.is_some() && other.owner == declared);
+        if let (Some(ty), Some(twin)) = (declared, twin) {
+            self.problem(format!(
+                "Shiki type {} is already the resource {}; {name} needs a type of its own",
+                outline.show(ty),
+                self.schema.types[twin.wit]
+                    .name
+                    .as_ref()
+                    .expect("a named resource"),
+            ));
+        }
         if let Some(f) = drop.filter(|_| export) {
             let at = format!("Shiki function '{}', cleanup of {name}", f.name);
             let own = match f.params.as_slice() {
-                [(_, Ref::Id(id))] => matches!(&self.outline.types[*id].shape,
-                    Shape::Record { name, .. } if *name == owner),
+                [(_, ty)] => declared == Some(*ty),
                 _ => false,
             };
             if !own || f.result != Ref::Atom("Unit") {
                 self.problem(format!(
-                    "{at}: expected 'fn {}(value: {owner}) -> Unit'",
+                    "{at}: expected 'fn {}(value: {expected}) -> Unit'",
                     f.name
                 ));
             }
@@ -900,15 +959,24 @@ impl<'a> Linker<'a> {
             self.effects(&at, f);
         }
         let module = imports::core_module(&name.owner);
-        let text = format!(
-            "resource {} {}{module} {} {prefix}{owner} {prefix}{} {}\n",
+        // `handle` refuses every use of a resource without these types.
+        let shown = |ty: Option<Ref<'a>>| ty.map_or("-", |ty| outline.show(ty));
+        let row = format!(
+            "resource {} {}{module} {} {} {} {}\n",
             u8::from(export),
             if export { "[export]" } else { "" },
             name.name,
-            borrowed_name(&name.name),
+            shown(declared),
+            shown(reference),
             drop.map_or("-", |f| f.key),
         );
-        self.resources.push((id, text));
+        self.resources.push(Resource {
+            wit: id,
+            expected,
+            owner: declared,
+            reference,
+            row,
+        });
     }
 
     fn effects(&mut self, at: &str, f: &Declared<'a>) {
@@ -928,54 +996,53 @@ impl<'a> Linker<'a> {
     }
 
     /// A handle. The Shiki type is the owner with its one field `handle`, or
-    /// the type of that field.
+    /// the type of that field. Another module can have a type with the same
+    /// name and form, so only the declaration counts.
     fn handle(&mut self, at: &str, ty: Ref<'a>, wit: TypeRef, id: usize, own: bool) -> String {
         let (schema, outline) = (self.schema, self.outline);
         let name = schema.types[id].name.as_ref().expect("a named resource");
-        let (owner, reference) = (type_name(&name.name), borrowed_name(&name.name));
-        let shape = |ty: Ref<'a>| match ty {
-            Ref::Id(id) => Some(&outline.types[id].shape),
-            Ref::Atom(_) => None,
-        };
-        let expected = if own { &owner } else { &reference };
-        let Some(Shape::Record {
-            public,
-            affine,
-            name: found,
-            fields,
-        }) = shape(ty).filter(|s| matches!(s, Shape::Record { name, .. } if name == expected))
-        else {
-            self.problem(format!(
-                "{at}: Shiki type {} does not match WIT type {}, which is '{expected}' in Shiki",
-                outline.show(ty),
-                schema.show(wit)
-            ));
-            return "-".into();
-        };
-        if !public {
-            self.problem(format!(
-                "{at}: Shiki type {found} is private; declare it with 'pub'"
-            ));
-        }
-        if own {
-            let inner = match fields.as_slice() {
-                [("handle", true, ty)] => shape(*ty),
-                _ => None,
-            };
-            let refers = matches!(inner, Some(Shape::Record { name, affine: false, .. }) if *name == reference.as_str());
-            if !affine || !refers {
-                self.problem(format!(
-                    "{at}: the owner of a resource must be 'pub affine struct {owner} {{ pub handle: {reference} }}'"
-                ));
-            }
-        }
-        let Some(k) = self.resources.iter().position(|(r, _)| *r == id) else {
+        let Some(k) = self.resources.iter().position(|r| r.wit == id) else {
             self.problem(format!(
                 "{at}: no module of the program has the resource '{}'",
                 name.name
             ));
             return "-".into();
         };
+        let resource = &self.resources[k];
+        let (declared, reference) = (resource.owner, resource.reference);
+        let expected = match (own, declared, reference) {
+            (true, Some(ty), _) | (false, _, Some(ty)) => outline.show(ty).to_owned(),
+            (true, None, _) => resource.expected.clone(),
+            (false, _, None) => format!("{}Ref", resource.expected),
+        };
+        // An owner with a wrong form has no reference that could match.
+        let malformed = declared.is_some() && reference.is_none();
+        if (own || !malformed) && Some(ty) != if own { declared } else { reference } {
+            self.problem(format!(
+                "{at}: Shiki type {} does not match WIT type {}, which is '{expected}' in Shiki",
+                outline.show(ty),
+                schema.show(wit)
+            ));
+            return "-".into();
+        }
+        if malformed {
+            let owner = type_name(&name.name);
+            self.problem(format!(
+                "{at}: the owner of a resource must be 'pub affine struct {owner} {{ pub handle: {} }}'",
+                borrowed_name(&name.name)
+            ));
+        }
+        if let Ref::Id(id) = ty
+            && let Shape::Record {
+                public: false,
+                name,
+                ..
+            } = &outline.types[id].shape
+        {
+            self.problem(format!(
+                "{at}: Shiki type {name} is private; declare it with 'pub'"
+            ));
+        }
         self.rows
             .push(format!("{} {k}", if own { "own" } else { "borrow" }));
         (self.rows.len() - 1).to_string()

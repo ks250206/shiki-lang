@@ -1263,7 +1263,8 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
         Some((params, ret)) => args_against(c, b, position, args, params, r).concat(same(r, ret, t)),
         None => uses(c, b, position, args),
       }
-      if ir.below(e, c.program.operations.len()) && c.program.operations[e].item.name == "$dbg" { rs } else { rs.concat(performed(c, e)) }
+      // The scope of any function can end a session of `Wit.call`.
+      if ir.below(e, c.program.operations.len()) && ["$dbg", "Wit.end"].contains(c.program.operations[e].item.name) { rs } else { rs.concat(performed(c, e)) }
     },
     ir.Op.Record(fields) => check_record(c, b, position, fields, t, result),
     ir.Op.Field(v, field) => {

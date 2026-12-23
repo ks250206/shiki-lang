@@ -267,6 +267,84 @@ fn a_program_with_calls_and_network_operations() {
     serve.join().unwrap();
 }
 
+/// A session that ends with its scope or its task releases the values around
+/// it, too.
+#[test]
+fn sessions_do_not_leak_values() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"async fn leave(how: Int, text: String) -> Result[String, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  let kept = text + "!"
+  if how == 1 { return Err(kept) }
+  let n = (await api.desk_twice(s.handle, how))?
+  let failed: Result[String, String] = if how == 2 { Err(kept + "?") } else { Ok(kept) }
+  Ok(failed? + f"{n}")
+}
+async fn slow(s: api.Session, text: String) -> Result[String, String] effects { Async, Clock, Unsafe } {
+  await Task.sleep(5000)
+  let n = (await api.desk_twice(s.handle, 1))?
+  Ok(text + f"{n}")
+}
+async fn both(text: String) -> Result[String, String] effects { Async, Clock, Unsafe } {
+  let s = (await api.session_open())?
+  (await Task.timeout(100, slow(s, text + ".")))?
+}
+"#;
+    let out = balanced(
+        &project,
+        items,
+        r#"for how in 1..=3 { println(await leave(how, f"text {how}")) }
+  println(await both("a"))
+  println(await leave(3, "end"))"#,
+    );
+    assert_eq!(
+        out,
+        "Err(\"text 1!\")\nErr(\"text 2!?\")\nOk(\"text 3!6\")\nErr(\"timeout\")\nOk(\"end!6\")\n"
+    );
+}
+
+/// Native code cannot end the session of these programs in every case, so it
+/// refuses them. The interpreter has no such limit.
+#[test]
+fn owners_of_sessions_that_native_code_refuses() {
+    let project = desk(&["twice"]);
+    let items = r#"import api
+async fn hold(s: api.Session, n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  await api.desk_twice(s.handle, n)
+}
+async fn number(n: Int) -> Result[Int, String] effects { Async } { Ok(n) }
+"#;
+    let task = r#"async fn body() -> Result[(Result[Int, String], Result[Int, String]), String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  Ok(await Task.zip(hold(s, 1), number((await number(2))?)))
+}
+"#;
+    let dir = project.path("");
+    let build = |name: &str, text: &str| {
+        let main = "async fn main() effects { Async, Unsafe, Console } { println(await body()) }\n";
+        fs::write(
+            dir.join(format!("{name}.shiki")),
+            format!("{items}{text}{main}"),
+        )
+        .unwrap();
+        native_build(&dir, name).output().unwrap()
+    };
+    let out = build("task", task);
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{e}");
+    assert!(e.contains("task.shiki:8:21: error[SHK-B001]"), "{e}");
+    assert!(
+        e.contains("task that takes a session before an argument that can leave"),
+        "{e}"
+    );
+    // As the text says, it works with a variable for that argument.
+    let bound = task
+        .replace("  Ok(await", "  let n = (await number(2))?\n  Ok(await")
+        .replace("number((await number(2))?)", "number(n)");
+    let out = build("bound", &bound);
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// Texts that only the code behind `Wit.call` contains. They work on every
 /// system, unlike a symbol table.
 #[test]
