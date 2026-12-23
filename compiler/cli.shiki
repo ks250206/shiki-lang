@@ -870,7 +870,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let mut sources = next_sources
       let mut files = cur_files
       if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
-        let lib = ("std.serde", await Fs.read_text("\0provider:std.serde")?)
+        let lib = ("std.serde", native_formats.open_readers(await Fs.read_text("\0provider:std.serde")?))
         sources = sources.push(lib)
         files = files.push(lib)
       }
@@ -894,6 +894,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       // Keep original paths for user files. Injected providers use their
       // module keys as paths, including for --explain with --no-dbg.
       for i in cur_files.len()..<files.len() { cur_trace_files = cur_trace_files.push(files[i]) }
+      for i in 0..<cur_files.len() { if sources[i].0 == "std.serde" { cur_trace_files[i] = (cur_trace_files[i].0, sources[i].1) } }
       for i in 0..<sources.len() { files[i] = (files[i].0, sources[i].1) }
       cur_checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })?
       cur_sources = sources

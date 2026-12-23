@@ -840,17 +840,44 @@ fn main() -> Result[Unit, String] effects { Console } {
     verify_source_parity(dir, stage, "stdlib_modules_probe", stdlib_probe);
 
     // 6. Typed JSON over a generated corpus, and its allocations (Issue #661).
-    json_decode_differential(dir, stage);
+    json_decode_parity(dir, stage, "json_decode", 20_000, |s| s);
+    json_decode_parity(dir, stage, "json_decode_recursive", 300, |s| s);
+    json_decode_parity(dir, stage, "json_decode_names", 13, |s| {
+        ["a", "b", "c", "d"].iter().fold(s, |s, name| {
+            s.replace(
+                &format!("NAME_{}", name.to_uppercase()),
+                &name.repeat(40_000),
+            )
+        })
+    });
+    json_reader_is_private(dir, stage);
     json_decode_allocations(dir, stage);
 }
 
-/// Values, messages and positions equal the interpreter's, case by case.
-fn json_decode_differential(dir: &Path, stage: Option<&Path>) {
-    let name = "json_decode";
-    let src = dir.join("json_decode.shiki");
-    fs::write(&src, include_str!("selfhost/json_decode.shiki")).unwrap();
+/// Values, messages and positions equal the interpreter's, byte for byte.
+fn json_decode_parity(
+    dir: &Path,
+    stage: Option<&Path>,
+    name: &str,
+    least: usize,
+    edit: impl Fn(String) -> String,
+) {
+    let source = match name {
+        "json_decode" => include_str!("selfhost/json_decode.shiki"),
+        "json_decode_recursive" => include_str!("selfhost/json_decode_recursive.shiki"),
+        "json_decode_names" => include_str!("selfhost/json_decode_names.shiki"),
+        _ => unreachable!(),
+    };
+    let src = dir.join(format!("{name}.shiki"));
+    fs::write(&src, edit(source.to_owned())).unwrap();
     let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    build_core(dir, stage, &src, &exe, &dir.join("json_decode.trace.jsonl"));
+    build_core(
+        dir,
+        stage,
+        &src,
+        &exe,
+        &dir.join(format!("{name}.trace.jsonl")),
+    );
     let expected = success(
         Command::new(RUST)
             .current_dir(dir)
@@ -859,43 +886,109 @@ fn json_decode_differential(dir: &Path, stage: Option<&Path>) {
             .args(["--frontend", "stage0", "--target", "interpreter"])
             .output()
             .unwrap(),
-    );
-    let actual = success(Command::new(&exe).current_dir(dir).output().unwrap());
-    let expected = String::from_utf8(expected.stdout).unwrap();
-    let actual = String::from_utf8(actual.stdout).unwrap();
-    assert!(expected.lines().count() > 20_000);
-    // The whole output is over 1 MB, so show the first differences only.
-    let different: Vec<_> = expected
-        .lines()
-        .zip(actual.lines())
-        .filter(|(want, got)| want != got)
-        .take(10)
-        .collect();
-    assert!(
-        different.is_empty(),
-        "(interpreter, native): {different:#?}"
-    );
-    assert_eq!(expected.len(), actual.len(), "output lengths differ");
+    )
+    .stdout;
+    let actual = success(Command::new(&exe).current_dir(dir).output().unwrap()).stdout;
+    if expected != actual {
+        // The whole output can be over 1 MB, so show the first differences only.
+        let (want, got) = (
+            String::from_utf8_lossy(&expected),
+            String::from_utf8_lossy(&actual),
+        );
+        let different: Vec<_> = want
+            .split('\n')
+            .zip(got.split('\n'))
+            .enumerate()
+            .filter(|(_, (want, got))| want != got)
+            .take(10)
+            .collect();
+        panic!(
+            "{name}: {} and {} bytes; first (line, (interpreter, native)): {different:#?}",
+            expected.len(),
+            actual.len()
+        );
+    }
+    let lines = expected.iter().filter(|&&b| b == b'\n').count();
+    assert!(lines >= least, "{name}: only {lines} results");
+}
+
+/// The readers trust their offsets, so a program that could call them could
+/// cut a character in half. Only generated decoders may.
+fn json_reader_is_private(dir: &Path, stage: Option<&Path>) {
+    // Whatever is public takes whole strings and values, never a position.
+    let provider = include_str!("../src/providers/serde.shiki");
+    for line in provider.lines().filter(|l| l.starts_with("pub ")) {
+        assert!(
+            line.starts_with("pub fn native_") || line.starts_with("pub fn v_"),
+            "public in std.serde: {line}"
+        );
+        assert!(!line.contains("JsonCursor"), "{line}");
+    }
+    for (n, call) in [
+        "serde.js_text(\"é\", 1)",
+        "serde.js_key(\"\", 0, \"\", 1, 0, 0)",
+        "serde.js_want(\"a\", 33554432, \"\", 1)",
+        "serde.j_find(\"\", 1, \"a\")",
+        "serde.raw_text(\"é\", 0, 1)",
+        "serde.json_cursor(\"é\", false)",
+        "serde.JsonCursor { text: \"é\", pos: 1, end: 9, remaining: 9, lenient: false }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        // The decoder in the same program makes the compiler open the readers.
+        let source = format!(
+            "import std.serde as serde\nfn main() effects {{ Console }} {{\n  let ok: Result[Array[Int], String] = Json.decode(\"[1]\")\n  println(ok)\n  let bad = {call}\n}}\n"
+        );
+        let src = dir.join(format!("json_private_{n}.shiki"));
+        fs::write(&src, source).unwrap();
+        let exe = dir.join(format!("json_private_{n}{}", std::env::consts::EXE_SUFFIX));
+        let mut cmd = Command::new(RUST);
+        cmd.current_dir(dir)
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env("SHIKI_CACHE_DIR", dir.join("cache"))
+            .arg("build")
+            .arg(&src)
+            .args(["--target=native", "--pipeline=core", "-o"])
+            .arg(&exe);
+        if let Some(s) = stage {
+            cmd.env("SHIKI_STAGE2_BIN", s);
+        }
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "accepted {call}");
+        assert!(
+            err.contains("SHK-N004") && err.contains("is private"),
+            "{call}: {err}"
+        );
+        assert!(!exe.exists());
+    }
 }
 
 /// Counts are exact and repeatable, unlike times. The difference of two sizes
 /// leaves only what one more record costs.
 fn json_decode_allocations(dir: &Path, stage: Option<&Path>) {
-    let run = |records: usize, decodes: usize| -> usize {
-        let name = format!("json_allocs_{records}_{decodes}");
-        let src = dir.join(format!("{name}.shiki"));
-        let source = include_str!("selfhost/json_decode_allocs.shiki")
-            .replace("RECORDS", &records.to_string())
-            .replace("DECODES", &decodes.to_string());
-        fs::write(&src, source).unwrap();
-        let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        build_core(dir, stage, &src, &exe, &dir.join("json_allocs.trace.jsonl"));
+    let src = dir.join("json_allocs.shiki");
+    fs::write(&src, include_str!("selfhost/json_decode_allocs.shiki")).unwrap();
+    let exe = dir.join(format!("json_allocs{}", std::env::consts::EXE_SUFFIX));
+    build_core(dir, stage, &src, &exe, &dir.join("json_allocs.trace.jsonl"));
+    let run = |shape: &str, records: usize, decodes: usize| -> usize {
         let out = success(
             Command::new(&exe)
+                .args([&records.to_string(), &decodes.to_string(), shape])
                 .env("SHIKI_NATIVE_COUNTS", "1")
                 .output()
                 .unwrap(),
         );
+        let last = records - 1;
+        let name = match shape {
+            "escaped" => format!("a\\né\\\"{last}"),
+            _ => format!("user{last}"),
+        };
+        let line = format!("({records}, {last}, \"{name}\", [1.5, 2.25, {last}])");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), vec![line; decodes]);
         let err = String::from_utf8(out.stderr).unwrap();
         let count = |key: &str| -> usize {
             let rest = err.split_once(key).unwrap().1;
@@ -904,13 +997,22 @@ fn json_decode_allocations(dir: &Path, stage: Option<&Path>) {
         assert_eq!(count("alloc_count="), count("free_count="), "{err}");
         count("alloc_count=")
     };
-    let decode = |records| run(records, 2) - run(records, 1);
-    let (small, large) = (decode(1000), decode(2000));
-    // The record, its name and its array; two results; the key table.
-    // Before #661 this was 127.
-    assert!(
-        large - small <= 6 * 1000,
-        "1,000 more records cost {} allocations",
-        large - small
-    );
+    // A record, its name and its array, two results and the key table are 6.
+    // Before #661 the first was 127. Three escapes add 7 pieces of the name.
+    for (shape, most) in [("plain", 6), ("escaped", 13), ("reordered", 6)] {
+        let decode = |records| {
+            run(shape, records, 2)
+                .checked_sub(run(shape, records, 1))
+                .filter(|&n| n > 0)
+                .expect("a second decode allocates")
+        };
+        let more = decode(2000)
+            .checked_sub(decode(1000))
+            .filter(|&n| n >= 1000)
+            .expect("more records allocate more");
+        assert!(
+            more <= most * 1000,
+            "{shape}: 1,000 more records cost {more}"
+        );
+    }
 }

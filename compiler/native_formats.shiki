@@ -664,11 +664,25 @@ fn json_cursor_fn(name: String, dom: String, ty: String, body: String) -> String
   "\nfn " + name + "(__c: " + dom + ".JsonCursor, __d: Int) -> Result[(" + dom + ".JsonCursor, " + ty + "), (Int, Int, String)] {\n" + body + "\n}\n"
 }
 
-// Define `name` from a body in the cursor convention.
+// Whether the decoder of a type is written in the cursor convention.
+fn cursor_type(gen: Gen, t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(q, _) => match gen.g.records.get(q) {
+      Some(r) => has_flatten_field(r.source.fields),
+      None => match gen.g.enums.get(q) {
+        Some(info) => derive.serde_flag(info.source.attributes, "untagged") || codec.attr_option(info.source.attributes, "tag") != "",
+        None => false,
+      },
+    },
+    _ => false,
+  }
+}
+
+// Define `name` from a body in the cursor convention. ensure_json_decode has
+// reserved the inner name, which a recursive body already calls.
 fn push_cursor_body(gen: Gen, name: String, ty: String, body: String) -> Gen {
   let dom = gen.dom
   let inner = name + "_c"
-  let gen = Gen { ids: gen.ids.insert("cursor:" + name, inner), ..gen }
   let outer = "match " + inner + "(" + dom + ".j_at(__c, __st0), __d) { Ok((__c2, __x)) => Ok((" + dom + ".j_state(__c2), __x)), Err(__e) => Err(__e) }"
   push_def(push_def(gen, json_cursor_fn(inner, dom, ty, body)), json_fn(name, dom, ty, outer))
 }
@@ -693,24 +707,22 @@ fn cursor_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
 
 fn base64_digits(n: Int) -> String {
   let mut out = ""
-  for shift in [12, 6, 0] { out += Char.from_int(48 + (n >> shift) % 64).unwrap().to_string() }
+  for shift in [24, 18, 12, 6, 0] { out += Char.from_int(48 + (n >> shift) % 64).unwrap().to_string() }
   out
 }
 
 fn needs_escape(key: String) -> Bool { key.chars().any(fn(c: Char) { c.to_int() < 32 || c == '"' || c == '\\' }) }
 
-// The key table read by `js_key` in std.serde.
-fn key_table(keys: Array[String]) -> Option[String] {
+// The key table read by `js_key` in std.serde. Offsets have 29 bits and
+// the source that holds the table has fewer than 2^24 bytes, so every table fits.
+fn key_table(keys: Array[String]) -> String {
   let mut head = ""
-  let mut at = keys.len() * 3 + 3
+  let mut at = keys.len() * 5 + 5
   for key in keys {
-    head += base64_digits(if needs_escape(key) { at + 131072 } else { at })
+    head += base64_digits(if needs_escape(key) { at + 536870912 } else { at })
     at += key.byte_len()
   }
-  if at >= 131072 || keys.len() >= 16384 {
-    return None
-  }
-  Some(quote_lit(head + base64_digits(at) + keys.join("")))
+  quote_lit(head + base64_digits(at) + keys.join(""))
 }
 
 // Keep a success and take the exact path otherwise.
@@ -1049,11 +1061,11 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
   let seen = fn(k: Int) { "__seen" + (k / 62).to_string() }
   let bit = fn(k: Int) { (1 << (k % 62)).to_string() }
   lines = lines.push("if __st >= " + JSON_CLOSED + " { __st = __st - " + JSON_CLOSED + " } else {")
-  lines = lines.push("let __keys = " + key_table(keys)?)
+  lines = lines.push("let __keys = " + key_table(keys))
   let mut wants: Array[Int] = []
-  let mut at = n * 3 + 3
+  let mut at = n * 5 + 5
   for key in keys {
-    wants = wants.push(if needs_escape(key) { 0 } else { at * 1048576 + key.byte_len() })
+    wants = wants.push(if needs_escape(key) || key.byte_len() >= 1048576 { 0 } else { at * 1048576 + key.byte_len() })
     at += key.byte_len()
   }
   let want = fn(k: Int) { (if k < n { wants[k] } else { 0 }).to_string() }
@@ -1359,7 +1371,7 @@ fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   if unit_str {
     lines = lines.push("let mut __st = " + dom + ".jx_enter(__c, __st0, __d + 1)?")
     lines = lines.push("if " + dom + ".j_peek(" + dom + ".j_at(__c, __st)) == 34 {")
-    lines = lines.push(select(key_table(unit_keys)?, unit_keys.len(), "0"))
+    lines = lines.push(select(key_table(unit_keys), unit_keys.len(), "0"))
     lines = lines.concat(unit_arms)
     lines = lines.push("return " + impossible)
     lines = lines.push("}")
@@ -1369,7 +1381,7 @@ fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     // An empty object: fail at its bracket, where the name should be.
     lines = lines.push("if __st >= " + JSON_CLOSED + " { __st = __st - " + JSON_CLOSED + " - 1 }")
   }
-  lines = lines.push(select(key_table(keys)?, keys.len(), "58"))
+  lines = lines.push(select(key_table(keys), keys.len(), "58"))
   lines = lines.concat(arms)
   lines = lines.push(impossible)
   Some((gen, lines.join("\n")))
@@ -1408,7 +1420,8 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   if !fresh {
     return Some((gen, name))
   }
-  gen = Gen { need_serde: true, ..gen }
+  let ids = if cursor_type(gen, t) { gen.ids.insert("cursor:" + name, name + "_c") } else { gen.ids }
+  gen = Gen { need_serde: true, ids, ..gen }
   let ty = spelling(gen.g, gen.md, t)?
   let dom = gen.dom
   let caller_lenient = mode == "jd_l"
@@ -3088,6 +3101,12 @@ fn specialize_module(
   Some((key, code + def_helper + defs_text))
 }
 
+// Let generated decoders call the JSON readers of std.serde. They are private
+// in the source that programs are checked against, as they trust their arguments.
+pub fn open_readers(source: String) -> String {
+  source.replace("\nfn j", "\npub fn j").replace("\nstruct JsonCursor", "\npub struct JsonCursor")
+}
+
 pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> Array[(String, String)] {
   let mut out = sources
   let mut table: Map[Int, Ty] = Map.new()
@@ -3102,6 +3121,9 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> Array[(
     if let Some(updated) = specialize_module(c, md, key, text, table, defs_map, ops) {
       out[md.file] = updated
     }
+  }
+  if out != sources {
+    for i in 0..<out.len() { if out[i].0 == "std.serde" { out[i] = (out[i].0, open_readers(out[i].1)) } }
   }
   out
 }

@@ -1,13 +1,27 @@
-// Issue #661. The test compares the allocations of two sizes, so only the
-// cost of one more record counts, never the fixed cost of a program.
+// Issue #661. Arguments: records, decodes, shape. The test compares two
+// numbers of records, so only the cost of one more record counts, never the
+// fixed cost of a program.
 struct P { id: Int, name: String, xs: Array[F64] }
 
-fn main() -> Result[Unit, String] effects { Console } {
-  let xs: Array[P] = Array.from_fn(RECORDS, fn(i: Int) { P { id: i, name: "user" + i.to_string(), xs: [1.5, 2.25, i.to_f64()] } })
-  let text = Json.encode(xs)?
-  for _ in 0..<DECODES {
+fn record(shape: String, i: Int) -> String {
+  let id = "\"id\":" + i.to_string()
+  let xs = "\"xs\":[1.5,2.25," + i.to_string() + "]"
+  match shape {
+    "escaped" => "{" + id + ",\"name\":\"a\\n\\u00e9\\\"" + i.to_string() + "\"," + xs + "}",
+    "reordered" => "{" + xs + ",\"name\":\"user" + i.to_string() + "\"," + id + "}",
+    _ => "{" + id + ",\"name\":\"user" + i.to_string() + "\"," + xs + "}",
+  }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Process } {
+  let args = await Cli.args()?
+  let records = args[0].to_int().unwrap()
+  let shape = args[2]
+  let text = "[" + Array.from_fn(records, fn(i: Int) { record(shape, i) }).join(",") + "]"
+  for _ in 0..<args[1].to_int().unwrap() {
     let back: Array[P] = Json.decode(text)?
-    println(back.len())
+    let last = back[back.len() - 1]
+    println((back.len(), last.id, last.name, last.xs))
   }
   Ok(())
 }
