@@ -24,6 +24,10 @@ mod raster;
 mod science;
 #[cfg(feature = "science")]
 use science::value::{self, array, bytes};
+#[cfg(all(feature = "science", any(target_family = "wasm", test)))]
+mod autodiff {
+    pub fn unsupported() {}
+}
 
 pub const SHIKI_PROVIDER_ABI_VERSION: u32 = 1;
 

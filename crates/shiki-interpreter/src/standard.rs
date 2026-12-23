@@ -34,6 +34,9 @@ pub(crate) use bytetext::packed_utf8;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use common::array_slice;
 use common::*;
+/// An interpreter compiled to Wasm (the Playground) has lower limits. The
+/// provider archive compiles the same files with the ordinary limits.
+const PLAYGROUND: bool = cfg!(target_family = "wasm");
 pub(crate) use common::{BYTE_LIMIT, array, bytes};
 pub(crate) use formats::convert;
 use shiki_syntax::{Fallible, Span, TUPLE};
@@ -613,4 +616,57 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "exact" => exact::call(name, args, span),
         _ => unreachable!(),
     })
+}
+
+/// `compiler/compute_std.shiki` writes the signatures again for the Wasm
+/// targets (#643): `i`, `f`, `b` and `s` are scalars, `y` is Array[Int].
+#[test]
+fn wasm_signatures_agree() {
+    fn ty(t: &mut std::iter::Peekable<std::str::Chars>) -> Ty {
+        match t.next().unwrap() {
+            'i' => Ty::Int,
+            'f' => Ty::F64,
+            'b' => Ty::Bool,
+            's' => Ty::String,
+            'y' => Ty::Array(Box::new(Ty::Int)),
+            '?' => Ty::Option(Box::new(ty(t))),
+            '[' => {
+                let item = ty(t);
+                assert_eq!(t.next(), Some(']'));
+                Ty::Array(Box::new(item))
+            }
+            '(' => {
+                let mut items = vec![];
+                while t.next_if_eq(&')').is_none() {
+                    items.push(ty(t));
+                }
+                Ty::Named(TUPLE.into(), items)
+            }
+            c => panic!("unknown type {c}"),
+        }
+    }
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../compiler/compute_std.shiki"
+    );
+    let source = std::fs::read_to_string(path).unwrap();
+    let mut count = 0;
+    for table in ["TABLE", "PURE"] {
+        let start = format!("const {table}: String = r\"\"\"");
+        let text = source.split(&start).nth(1).unwrap();
+        for line in text.split("\"\"\"").next().unwrap().trim().lines() {
+            let [name, args, result] = line.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("{line}");
+            };
+            let mut args = args.chars().peekable();
+            let mut wanted = vec![];
+            while args.peek().is_some() {
+                wanted.push(ty(&mut args));
+            }
+            let result = ty(&mut result.chars().peekable());
+            assert_eq!(signature(name), Some((wanted, result)), "{name}");
+            count += 1;
+        }
+    }
+    assert!(count > 100, "{count}");
 }

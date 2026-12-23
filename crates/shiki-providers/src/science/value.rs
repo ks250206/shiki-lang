@@ -9,6 +9,9 @@ pub enum Value {
     Lit(Literal),
     Array(array::Buffer, usize),
     Variant(&'static str, Vec<Value>, usize),
+    // Values that no packet holds, for the operators next to the functions.
+    Record(String, std::sync::Arc<Fields>, usize),
+    Tracked(()),
 }
 
 impl Value {
@@ -47,6 +50,15 @@ impl Value {
     }
     pub fn truth(&self) -> bool {
         matches!(self, Self::Lit(Literal::Bool(true)))
+    }
+    // Operators on records stay in the interpreter and in Core.
+    #[allow(dead_code)]
+    pub fn binary(self, _: &str, _: Self, _: Span) -> Fallible<Self> {
+        unreachable!("no operators in a packet")
+    }
+    #[allow(dead_code)]
+    pub fn compare(&self, _: &str, _: &Self, _: Span) -> Fallible<bool> {
+        unreachable!("no operators in a packet")
     }
 }
 
@@ -128,7 +140,14 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             }
             _ => unreachable!("not a codec value"),
         },
-        Value::Variant(_, fields, _) => fields.iter().for_each(|f| encode(f, out)),
+        Value::Variant(tag, fields, _) => {
+            // An option starts with whether it holds a value.
+            if matches!(*tag, "Some" | "None") {
+                out.push(u8::from(*tag == "Some"));
+            }
+            fields.iter().for_each(|f| encode(f, out));
+        }
+        Value::Record(..) | Value::Tracked(()) => unreachable!("not a codec value"),
         Value::Array(items, _) => {
             out.extend((items.len() as u64).to_le_bytes());
             match items {
@@ -177,7 +196,15 @@ impl<'a> Reader<'a> {
             b'f' => Literal::Float(f64::from_bits(self.word()?)),
             b'b' => Literal::Bool(*self.take(1)?.first()? != 0),
             b's' => Literal::String(str::from_utf8(self.octets()?).ok()?.into()),
-            b'y' => return Some(bytes::dense(self.octets()?.to_vec())),
+            b'y' => {
+                // A negative length counts words instead of octets: the
+                // argument has a value outside 0..=255 to report.
+                let n = self.word()? as i64;
+                if n < 0 {
+                    return self.words(array::Kind::Int, usize::try_from(-1 - n).ok()?);
+                }
+                return Some(bytes::dense(self.take(usize::try_from(n).ok()?)?.to_vec()));
+            }
             b'(' => {
                 let mut fields = Vec::new();
                 while self.types.first() != Some(&b')') {
@@ -230,4 +257,24 @@ pub fn decode(types: &str, data: &[u8]) -> Option<Vec<Value>> {
         out.push(reader.value()?);
     }
     reader.data.is_empty().then_some(out)
+}
+
+/// The fields of an exact number, which is a record in the interpreter.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct Fields(std::collections::BTreeMap<String, Value>);
+#[allow(dead_code)]
+impl Fields {
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.0.get(name)
+    }
+}
+#[allow(dead_code)]
+pub fn exact_kind(_: &str) -> Option<&'static str> {
+    None
+}
+impl From<std::collections::BTreeMap<String, Value>> for Fields {
+    fn from(fields: std::collections::BTreeMap<String, Value>) -> Self {
+        Self(fields)
+    }
 }

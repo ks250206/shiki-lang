@@ -58,10 +58,9 @@ that setting for `--format=json`. The equivalent standalone command is
 wasmtime run -W gc=y,function-references=y,exceptions=y --env=SHIKI_DIAGNOSTIC_FORMAT=json out.wasm
 ```
 
-Omit the environment option for text. Runtime math uses Wasm instructions,
-range reduction and finite series. Scalar transcendental functions have
-finite precision. The implementation does not guarantee correct rounding or
-identical last digits across backends. Decimal output is exact since #645:
+Omit the environment option for text. Since #643 the transcendental functions
+are ports of [ADR 0135](0135-shared-transcendental-functions.md) and return the
+bits of the interpreter. Decimal output is exact since #645:
 it prints the shortest decimal that converts back, as the interpreter does.
 Values from 0.0001 up to 10^15 with at most 15 digits use F64 arithmetic,
 which is correctly rounded there. The rest use exact integers.

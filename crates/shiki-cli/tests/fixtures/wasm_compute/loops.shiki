@@ -1,0 +1,68 @@
+// Loops with invariants and `decreases`, and conversions between scalars.
+import std.bytes
+import std.math
+import std.random
+
+fn sum_to(n: Int) -> Int {
+  let mut i = 0
+  let mut total = 0
+  while i < n
+    invariant 0 <= i && i <= n
+    invariant total == i * (i - 1) / 2
+    decreases n - i
+  {
+    total += i
+    i += 1
+  }
+  total
+}
+
+fn skipping(n: Int) -> Int {
+  let mut i = 0
+  let mut odd = 0
+  while i < n
+    invariant i >= 0
+    decreases n - i
+  {
+    i += 1
+    if i % 2 == 0 { continue }
+    if i > 7 { break }
+    let mut j = 0
+    while j < i
+      invariant j <= i
+      decreases i - j
+    { j += 1 }
+    odd += j
+  }
+  odd
+}
+
+fn prefix(data: Array[Int], p: Array[Int]) -> Bool {
+  for i in 0..<p.len()
+    invariant i < p.len()
+    invariant forall k: Int :: 0 <= k && k < i ==> data[k] == p[k]
+  { if data[i] != p[i] {
+    return false
+  }
+  }
+  true
+}
+
+fn kept(a: Int) -> Int
+  ensures a > 3 ==> result > 3
+{ a }
+
+fn main() effects { Console } {
+  println((sum_to(0), sum_to(1), sum_to(10), skipping(0), skipping(6), skipping(40)))
+  println((prefix([1, 2], [1]), prefix([1, 2], [2]), kept(4), kept(1)))
+  println((math.gcd(12, 18), math.lcm(4, 6), math.binomial(5, 2), math.factorize(360)))
+  println((bytes.starts_with([1, 2], [1]), bytes.ends_with([1, 2], [1])))
+  println((bytes.to_u8([1, 255]), bytes.to_u8([256]), bytes.from_u8([3u8])))
+  println(random.uniform(7, 3))
+  println((U8.try_from(255), U8.try_from(256), U8.try_from(-1), I8.try_from(-128), I8.try_from(128)))
+  println((U64.try_from(9), U64.try_from(-1), I128.try_from(-5), U128.try_from(5), U128.try_from(-5)))
+  println((Int.from(200u8), Int.from(-7i32), I32.from(200u8), U64.from(9u32), I128.from(-9i64)))
+  println((F64.from(3u8), F64.from(1.1f32), F64.from(0.1.to_f16()), String.from('é')))
+  println((F32.from(0.1.to_f16()) + 1.1f32, F32.from(0.1.to_bf16())))
+  println((Int.try_from(9u64), Int.try_from(U64.MAX), Int.try_from(I128.MIN), U8.try_from(300u16), U8.try_from(30u16)))
+}

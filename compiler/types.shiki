@@ -610,3 +610,14 @@ fn unifies_and_checks_occurrence() {
   let e = unify(c, Ty.TyOption(x), Ty.TyOption(Ty.TyString)).unwrap_err()
   assert e.message == "expected Int, found String"
 }
+
+// The std.exact records with operators (ADR 0086). BigFloat needs an explicit
+// precision, so it has none.
+pub fn exact(t: Ty) -> Option[String] {
+  match t {
+    Ty.TyNamed("std.exact.BigInt", _) => Some("bigint"),
+    Ty.TyNamed("std.exact.Decimal", _) => Some("decimal"),
+    Ty.TyNamed("std.exact.Rational", _) => Some("rational"),
+    _ => None,
+  }
+}

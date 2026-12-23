@@ -1,0 +1,1730 @@
+module compute_host
+
+import compute_tables
+
+// The compute runtime of the Wasm targets (#643). F64 functions, decimal
+// conversion and Unicode text operations are ordinary Shiki code.
+// `wasmgc.link_compute` compiles the sections a program needs and appends
+// them to its Core, so wasm-gc, wasm and wasip2 run the same instructions
+// and need no host import.
+//
+// The mathematical functions are ports of crates/shiki-interpreter/src/fmath.rs
+// (FreeBSD msun and musl), the reference of ADR 0135. The Unicode tables come
+// from the same Rust standard library as the interpreter's.
+//
+// The sources cannot assume `<prelude>`: they use arithmetic, `byte_len`,
+// indexing and `+` only. Int arithmetic wraps here and an index is not
+// checked. A function below without a real body is an instruction; see
+// `primitive`. A `table_*` function runs once, and its result is kept.
+
+// The section and the function that implement an intrinsic, or None.
+pub fn entry(name: String, wasi: Bool) -> Option[(String, String)] {
+  let math = [
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "log2", "log10", "pow", "powi", "hypot", "cbrt"
+  ]
+  let extra = ["expm1", "log1p", "asinh", "acosh", "atanh", "exp2", "log", "fma"]
+  let decimal = ["exp_fixed", "exp_text"]
+  let hosted = ["fixed", "parse", "parses"]
+  let class = ["is_whitespace", "is_xid_start", "is_xid_continue"]
+  let unicode = ["is_alphabetic", "is_numeric", "is_alphanumeric", "is_uppercase", "is_lowercase"]
+  let (owner, member) = name.split_once(".")?
+  match owner {
+    "f64" if math.contains(member) => Some(("math", member)),
+    "f64" if decimal.contains(member) || wasi && hosted.contains(member) => Some(("decimal", member)),
+    "char" if unicode.contains(member) || wasi && class.contains(member) => Some(("unicode", member)),
+    "str" if ["upper", "lower"].contains(member) => Some(("unicode", member)),
+    "compute" if extra.contains(member) => Some(("math", member)),
+    "compute" if ["isqrt", "ilog2", "ilog10", "abs_diff", "gcd", "lcm"].contains(member) => Some(("integer", member)),
+    _ => None,
+  }
+}
+
+// The instruction behind a body-less function of the sources.
+pub fn primitive(name: String) -> Option[String] {
+  match name {
+    "bits" => Some("f64.bits"),
+    "from_bits" => Some("f64.from_bits"),
+    "int" => Some("f64.to_int"),
+    "byte" => Some("str.byte"),
+    "part" => Some("str.bytes"),
+    "code" => Some("char.code"),
+    "text" => Some("f64.text"),
+    "shl" => Some("int.shl"),
+    "shr" => Some("int.shr"),
+    "ushr" => Some("compute.ushr"),
+    "clz" => Some("compute.clz"),
+    "octets" => Some("compute.octets"),
+    "bset" => Some("compute.bset"),
+    "floats" => Some("compute.floats"),
+    "fset" => Some("compute.fset"),
+    _ => None,
+  }
+}
+
+pub fn source(section: String) -> String {
+  match section {
+    "math" => PRIMITIVES + MATH,
+    "decimal" => PRIMITIVES + DECIMAL,
+    "integer" => PRIMITIVES + INTEGER,
+    _ => {
+      let mut out = PRIMITIVES + UNICODE
+      let tables = compute_tables.TABLES
+      for (i, name) in compute_tables.NAMES.iter().enumerate() {
+        out += "\nfn table_" + name + "() -> Array[F64] { " + (if name == "special" { "words" } else if ["upper", "lower"].contains(name) { "mappings" } else { "ranges" }) + "(\"" + tables[i] + "\") }\n"
+      }
+      out
+    },
+  }
+}
+
+const PRIMITIVES: String = r"""
+fn bits(x: F64) -> Int { 0 }
+fn from_bits(n: Int) -> F64 { 0.0 }
+fn int(x: F64) -> Int { 0 }
+fn byte(s: String, i: Int) -> Int { 0 }
+fn part(s: String, start: Int, end: Int) -> String { "" }
+fn code(c: Char) -> Int { 0 }
+fn text(x: F64) -> String { "" }
+fn shl(a: Int, n: Int) -> Int { 0 }
+fn shr(a: Int, n: Int) -> Int { 0 }
+fn ushr(a: Int, n: Int) -> Int { 0 }
+fn clz(a: Int) -> Int { 0 }
+// Zeroed storage and stores in place. Each returns its first argument.
+fn octets(n: Int) -> String { "" }
+fn bset(s: String, i: Int, b: Int) -> String { s }
+fn floats(n: Int) -> Array[F64] { [] }
+fn fset(xs: Array[F64], i: Int, x: F64) -> Array[F64] { xs }
+"""
+
+const INTEGER: String = r"""
+// -1 stands for None in every function here.
+fn isqrt(n: Int) -> Int {
+  if n < 0 { return -1 }
+  let mut r = int(n.to_f64().sqrt())
+  while r > 3037000499 || r * r > n { r -= 1 }
+  while r < 3037000499 && (r + 1) * (r + 1) <= n { r += 1 }
+  r
+}
+fn ilog2(n: Int) -> Int { if n <= 0 { -1 } else { 63 - clz(n) } }
+fn ilog10(n: Int) -> Int {
+  if n <= 0 { return -1 }
+  let mut k = 0
+  let mut m = n
+  while m >= 10 {
+    m = m / 10
+    k += 1
+  }
+  k
+}
+fn abs_diff(a: Int, b: Int) -> Int {
+  let d = if a < b { b - a } else { a - b }
+  if d < 0 { -1 } else { d }
+}
+fn gcd(a: Int, b: Int) -> Int {
+  let mut x = a
+  let mut y = b
+  while y != 0 {
+    let r = if y == -1 { 0 } else { x % y }
+    x = y
+    y = r
+  }
+  let g = if x < 0 { 0 - x } else { x }
+  if g < 0 { -1 } else { g }
+}
+fn lcm(a: Int, b: Int) -> Int {
+  if a == 0 || b == 0 { return 0 }
+  let g = gcd(a, b)
+  // Only MIN has no gcd with MIN, 0 or itself: 2^63 divides nothing smaller.
+  if g < 0 { return -1 }
+  let mut x = a / g
+  if x < 0 { x = 0 - x }
+  let mut y = b
+  if y < 0 { y = 0 - y }
+  if x < 0 || y < 0 || x > 9223372036854775807 / y { return -1 }
+  x * y
+}
+"""
+
+const DECIMAL: String = r"""
+const INFINITY: Int = 9218868437227405312
+const BILLION: Int = 1000000000
+// The decimal point of `expand` lies before this limb of nine digits.
+const POINT: Int = 36
+const LIMBS: Int = 158
+
+fn bget(xs: Array[F64], i: Int) -> Int { bits(xs[i]) }
+fn iset(xs: Array[F64], i: Int, n: Int) -> Array[F64] { fset(xs, i, from_bits(n)) }
+
+// m * 2^e exactly, for 0 <= m < 2^54 and a value that is an F64 or the
+// midpoint of two. The last two items are the bounds of the nonzero limbs.
+fn expand(m: Int, e: Int) -> Array[F64] {
+  let mut xs = floats(LIMBS + 2)
+  xs = iset(iset(xs, POINT - 1, m % BILLION), POINT - 2, m / BILLION)
+  let mut lo = POINT - 2
+  let mut hi = POINT
+  let mut left = e
+  while left > 0 {
+    let step = if left > 29 { 29 } else { left }
+    let mut carry = 0
+    let mut i = POINT
+    while i > lo {
+      i -= 1
+      let x = shl(bget(xs, i), step) + carry
+      xs = iset(xs, i, x % BILLION)
+      carry = x / BILLION
+    }
+    if carry != 0 {
+      lo -= 1
+      xs = iset(xs, lo, carry)
+    }
+    left -= step
+  }
+  while left < 0 {
+    let step = if left < -9 { 9 } else { 0 - left }
+    let unit = shr(BILLION, step)
+    let mask = shl(1, step) - 1
+    let mut carry = 0
+    let mut i = lo
+    while i < hi {
+      let x = bget(xs, i)
+      xs = iset(xs, i, shr(x, step) + carry)
+      carry = (x & mask) * unit
+      i += 1
+    }
+    if carry != 0 {
+      xs = iset(xs, hi, carry)
+      hi += 1
+    }
+    while lo < POINT - 1 && bget(xs, lo) == 0 { lo += 1 }
+    left += step
+  }
+  iset(iset(xs, LIMBS, lo), LIMBS + 1, hi)
+}
+
+fn mantissa(b: Int) -> Int {
+  let f = b & 4503599627370495
+  if (b >> 52) & 2047 == 0 { f } else { f | 4503599627370496 }
+}
+fn exponent(b: Int) -> Int {
+  let e = (b >> 52) & 2047
+  (if e == 0 { 1 } else { e }) - 1075
+}
+fn power(n: Int) -> Int {
+  let mut p = 1
+  let mut i = 0
+  while i < n {
+    p = p * 10
+    i += 1
+  }
+  p
+}
+// Digit k of an expansion, where digit 0 is the first of limb 0.
+fn digit(xs: Array[F64], k: Int) -> Int {
+  if k >= LIMBS * 9 { return 0 }
+  bget(xs, k / 9) / power(8 - k % 9) % 10
+}
+
+fn special(x: F64) -> String {
+  if x != x { return "NaN" }
+  if x > 0.0 { "inf" } else { "-inf" }
+}
+
+// `count` digits from digit `first`, rounded half to even. The result has
+// one more leading digit, which is 1 when the rounding carried.
+fn rounded(xs: Array[F64], first: Int, count: Int) -> String {
+  let mut out = octets(count + 1)
+  let mut i = 0
+  while i < count {
+    out = bset(out, i + 1, digit(xs, first + i))
+    i += 1
+  }
+  let at = first + count
+  let next = digit(xs, at)
+  let mut up = next > 5
+  if next == 5 {
+    // Compare the rest with exactly one half.
+    let mut k = at + 1
+    while k % 9 != 0 && digit(xs, k) == 0 { k += 1 }
+    if k % 9 != 0 { up = true } else {
+      k = k / 9
+      let hi = bget(xs, LIMBS + 1)
+      while k < hi && bget(xs, k) == 0 { k += 1 }
+      up = k < hi || byte(out, count) % 2 == 1
+    }
+  }
+  i = count
+  while up {
+    if byte(out, i) == 9 {
+      out = bset(out, i, 0)
+      i -= 1
+    } else {
+      out = bset(out, i, byte(out, i) + 1)
+      up = false
+    }
+  }
+  out
+}
+
+fn fixed(x: F64, digits: Int) -> String {
+  let b = bits(x)
+  if (b >> 52) & 2047 == 2047 { return special(x) }
+  let xs = expand(mantissa(b), exponent(b))
+  // Up to one digit before the point.
+  let mut first = bget(xs, LIMBS) * 9
+  while first < POINT * 9 - 1 && digit(xs, first) == 0 { first += 1 }
+  let whole = POINT * 9 - first
+  let ds = rounded(xs, first, whole + digits)
+  let start = if byte(ds, 0) == 0 { 1 } else { 0 }
+  let sign = if b < 0 { 1 } else { 0 }
+  let point = if digits > 0 { 1 } else { 0 }
+  let mut out = octets(sign + whole + 1 - start + point + digits)
+  if b < 0 { out = bset(out, 0, 45) }
+  let mut at = sign
+  let mut i = start
+  while i <= whole + digits {
+    if i == whole + 1 {
+      out = bset(out, at, 46)
+      at += 1
+    }
+    out = bset(out, at, byte(ds, i) + 48)
+    at += 1
+    i += 1
+  }
+  out
+}
+
+fn number(n: Int) -> String {
+  let sign = if n < 0 { 1 } else { 0 }
+  let mut size = 1
+  let mut m = if n < 0 { 0 - n } else { n }
+  while m >= power(size) { size += 1 }
+  let mut out = octets(sign + size)
+  if n < 0 { out = bset(out, 0, 45) }
+  let mut i = sign + size
+  while i > sign {
+    i -= 1
+    out = bset(out, i, m % 10 + 48)
+    m = m / 10
+  }
+  out
+}
+
+// `ds` holds digit values from `start`. d.ddde<n>
+fn scientific(negative: Bool, ds: String, start: Int, count: Int, e: Int) -> String {
+  let mut out = octets(if count > 1 { count + 1 } else { 1 })
+  out = bset(out, 0, byte(ds, start) + 48)
+  let mut i = 1
+  if count > 1 { out = bset(out, 1, 46) }
+  while i < count {
+    out = bset(out, i + 1, byte(ds, start + i) + 48)
+    i += 1
+  }
+  (if negative { "-" } else { "" }) + out + "e" + number(e)
+}
+
+fn exp_fixed(x: F64, digits: Int) -> String {
+  let b = bits(x)
+  if (b >> 52) & 2047 == 2047 { return special(x) }
+  if x == 0.0 { return scientific(b < 0, octets(digits + 1), 0, digits + 1, 0) }
+  let xs = expand(mantissa(b), exponent(b))
+  let mut first = bget(xs, LIMBS) * 9
+  while digit(xs, first) == 0 { first += 1 }
+  let e = POINT * 9 - 1 - first
+  let ds = rounded(xs, first, digits + 1)
+  // A carry leaves 1 followed by zeros.
+  if byte(ds, 0) == 0 { scientific(b < 0, ds, 1, digits + 1, e) } else { scientific(b < 0, ds, 0, digits + 1, e + 1) }
+}
+
+// The scientific form of the shortest decimal.
+fn exp_text(x: F64) -> String {
+  let s = text(x)
+  let n = s.byte_len()
+  let negative = byte(s, 0) == 45
+  let begin = if negative { 1 } else { 0 }
+  if byte(s, begin) > 57 { return s }
+  let mut ds = octets(n)
+  let mut count = 0
+  let mut whole = 0
+  let mut e = 0
+  let mut point = false
+  let mut i = begin
+  while i < n {
+    let c = byte(s, i)
+    if c == 46 { point = true } else {
+      if count > 0 || c != 48 {
+        ds = bset(ds, count, c - 48)
+        count += 1
+        if !point { whole += 1 }
+      } else if point { e -= 1 }
+    }
+    i += 1
+  }
+  if count == 0 { return scientific(negative, ds, 0, 1, 0) }
+  while count > 1 && byte(ds, count - 1) == 0 { count -= 1 }
+  scientific(negative, ds, 0, count, if whole > 0 { whole - 1 } else { e - 1 })
+}
+
+fn folded(s: String, i: Int) -> Int { if i < s.byte_len() { byte(s, i) | 32 } else { 0 } }
+fn matches(s: String, at: Int, word: String) -> Bool {
+  let mut i = 0
+  while i < word.byte_len() {
+    if folded(s, at + i) != byte(word, i) { return false }
+    i += 1
+  }
+  s.byte_len() == at + i
+}
+fn is_digit(s: String, i: Int) -> Bool { i < s.byte_len() && byte(s, i) >= 48 && byte(s, i) <= 57 }
+
+// The grammar of Rust's f64::from_str: a sign, digits with an optional
+// point and exponent, or a name of infinity or NaN.
+fn grammar(s: String) -> Int {
+  let n = s.byte_len()
+  if n == 0 { return 0 }
+  let start = if byte(s, 0) == 43 || byte(s, 0) == 45 { 1 } else { 0 }
+  if matches(s, start, "inf") || matches(s, start, "infinity") { return 2 }
+  if matches(s, start, "nan") { return 3 }
+  let mut i = start
+  let mut count = 0
+  while is_digit(s, i) {
+    i += 1
+    count += 1
+  }
+  if i < n && byte(s, i) == 46 {
+    i += 1
+    while is_digit(s, i) {
+      i += 1
+      count += 1
+    }
+  }
+  if count == 0 { return 0 }
+  if folded(s, i) == 101 {
+    i += 1
+    if i < n && (byte(s, i) == 43 || byte(s, i) == 45) { i += 1 }
+    if !is_digit(s, i) { return 0 }
+    while is_digit(s, i) { i += 1 }
+  }
+  if i == n { 1 } else { 0 }
+}
+fn parses(s: String) -> Bool { grammar(s) != 0 }
+
+// 10^n for 0 <= n < 512. Every factor is correctly rounded.
+fn ten(n: Int) -> F64 {
+  let mut p = 1.0
+  if n & 256 != 0 { p = p * 1e256 }
+  if n & 128 != 0 { p = p * 1e128 }
+  if n & 64 != 0 { p = p * 1e64 }
+  if n & 32 != 0 { p = p * 1e32 }
+  if n & 16 != 0 { p = p * 1e16 }
+  if n & 8 != 0 { p = p * 1e8 }
+  if n & 4 != 0 { p = p * 1e4 }
+  if n & 2 != 0 { p = p * 1e2 }
+  if n & 1 != 0 { p = p * 10.0 }
+  p
+}
+
+// The sign of 0.d1d2d3... * 10^scale minus the midpoint above the F64 with
+// the bits `b`. `ds` holds `count` digit values and d1 is not zero.
+fn against(ds: String, count: Int, scale: Int, b: Int) -> Int {
+  let xs = expand(mantissa(b) * 2 + 1, exponent(b) - 1)
+  let top = POINT * 9 - scale
+  let end = bget(xs, LIMBS + 1) * 9
+  let mut k = bget(xs, LIMBS) * 9
+  while k < top {
+    if digit(xs, k) != 0 { return -1 }
+    k += 1
+  }
+  if k > top { k = top }
+  while k < end || k - top < count {
+    let mine = if k - top < count { byte(ds, k - top) } else { 0 }
+    let other = digit(xs, k)
+    if mine != other { return if mine < other { -1 } else { 1 } }
+    k += 1
+  }
+  0
+}
+
+fn parse(s: String) -> F64 {
+  let kind = grammar(s)
+  if kind == 0 || kind == 3 { return from_bits(9221120237041090560) }
+  let negative = byte(s, 0) == 45
+  let sign = if negative { -9223372036854775807 - 1 } else { 0 }
+  if kind == 2 { return from_bits(INFINITY | sign) }
+  let n = s.byte_len()
+  let mut ds = octets(n)
+  let mut count = 0
+  let mut scale = 0
+  let mut point = false
+  let mut i = if is_digit(s, 0) || byte(s, 0) == 46 { 0 } else { 1 }
+  while i < n && folded(s, i) != 101 {
+    let c = byte(s, i)
+    if c == 46 { point = true } else {
+      if count > 0 || c != 48 {
+        ds = bset(ds, count, c - 48)
+        count += 1
+        if !point { scale += 1 }
+      } else if point { scale -= 1 }
+    }
+    i += 1
+  }
+  if i < n {
+    i += 1
+    let minus = byte(s, i) == 45
+    if minus || byte(s, i) == 43 { i += 1 }
+    let mut e = 0
+    while i < n {
+      // Saturate far above every length a string can have.
+      if e < 1000000000000 { e = e * 10 + byte(s, i) - 48 }
+      i += 1
+    }
+    scale = if minus { scale - e } else { scale + e }
+  }
+  while count > 0 && byte(ds, count - 1) == 0 { count -= 1 }
+  if count == 0 || scale < -324 { return from_bits(sign) }
+  if scale > 309 { return from_bits(INFINITY | sign) }
+  let lead = if count < 18 { count } else { 18 }
+  let mut m = 0
+  i = 0
+  while i < lead {
+    m = m * 10 + byte(ds, i)
+    i += 1
+  }
+  let shift = scale - lead
+  let mut x = m.to_f64()
+  if count <= 15 && shift >= -22 && shift <= 22 {
+    // Both operands are exact, so one operation rounds once.
+    x = if shift < 0 { x / ten(0 - shift) } else { x * ten(shift) }
+    return from_bits(bits(x) | sign)
+  }
+  x = if shift < -300 { x / 1e300 / ten(-300 - shift) } else if shift < 0 { x / ten(0 - shift) } else { x * ten(shift) }
+  // The estimate is within a few units in the last place. Adjacent bit
+  // patterns are adjacent values, so step until the exact decimal lies
+  // between the two midpoints.
+  let mut b = bits(x)
+  if b >= INFINITY { b = INFINITY - 1 }
+  while b < INFINITY {
+    let c = against(ds, count, scale, b)
+    if c < 0 || c == 0 && b & 1 == 0 { break }
+    b += 1
+  }
+  while b > 0 && b < INFINITY {
+    let c = against(ds, count, scale, b - 1)
+    if c > 0 || c == 0 && b & 1 == 0 { break }
+    b -= 1
+  }
+  from_bits(b | sign)
+}
+"""
+
+const UNICODE: String = r"""
+// Numbers in base 32, low digit first, one character each. The characters
+// follow '"' without '\'. The upper half of the alphabet continues.
+fn words(s: String) -> Array[F64] {
+  let n = s.byte_len()
+  let mut xs = floats(n)
+  let mut count = 0
+  let mut i = 0
+  while i < n {
+    let mut value = 0
+    let mut shift = 0
+    let mut more = true
+    while more {
+      let c = byte(s, i)
+      let d = if c > 92 { c - 36 } else { c - 35 }
+      value = value | shl(d & 31, shift)
+      shift += 5
+      more = d > 31
+      i += 1
+    }
+    xs = fset(xs, count, value.to_f64())
+    count += 1
+  }
+  let mut out = floats(count)
+  i = 0
+  while i < count {
+    out = fset(out, i, xs[i])
+    i += 1
+  }
+  out
+}
+// Distances between the changes of a property, from outside.
+fn ranges(s: String) -> Array[F64] {
+  let mut xs = words(s)
+  let mut i = 1
+  while i < xs.len() {
+    xs = fset(xs, i, xs[i] + xs[i - 1])
+    i += 1
+  }
+  xs
+}
+// Rows of first scalar, last scalar, stride and offset. The text holds the
+// distance from the last row, the count of strides, the stride and the
+// offset, whose sign is its low bit.
+fn mappings(s: String) -> Array[F64] {
+  let mut xs = words(s)
+  let mut last = 0.0
+  let mut i = 0
+  while i < xs.len() {
+    let first = last + xs[i]
+    last = first + xs[i + 1] * xs[i + 2]
+    let offset = int(xs[i + 3])
+    xs = fset(fset(xs, i, first), i + 1, last)
+    xs = fset(xs, i + 3, (if offset & 1 == 1 { 0 - (offset >> 1) } else { offset >> 1 }).to_f64())
+    i += 4
+  }
+  xs
+}
+fn within(xs: Array[F64], c: Int) -> Bool {
+  let x = c.to_f64()
+  let mut lo = 0
+  let mut hi = xs.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if xs[mid] <= x { lo = mid + 1 } else { hi = mid }
+  }
+  lo % 2 == 1
+}
+// The simple mapping of one scalar.
+fn mapped(xs: Array[F64], c: Int) -> Int {
+  let x = c.to_f64()
+  let mut lo = 0
+  let mut hi = xs.len() / 4
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if xs[mid * 4 + 1] < x { lo = mid + 1 } else { hi = mid }
+  }
+  if lo * 4 >= xs.len() || xs[lo * 4] > x { return c }
+  if (c - int(xs[lo * 4])) % int(xs[lo * 4 + 2]) != 0 { return c }
+  c + int(xs[lo * 4 + 3])
+}
+
+fn letter(c: Int, base: Int) -> Bool { c >= base && c < base + 26 }
+fn alphabetic(c: Int) -> Bool { if c < 128 { letter(c | 32, 97) } else { within(table_alphabetic(), c) } }
+fn numeric(c: Int) -> Bool { if c < 128 { c >= 48 && c < 58 } else { within(table_numeric(), c) } }
+fn uppercase(c: Int) -> Bool { if c < 128 { letter(c, 65) } else { within(table_uppercase(), c) } }
+fn lowercase(c: Int) -> Bool { if c < 128 { letter(c, 97) } else { within(table_lowercase(), c) } }
+fn is_alphabetic(c: Char) -> Bool { alphabetic(code(c)) }
+fn is_numeric(c: Char) -> Bool { numeric(code(c)) }
+fn is_alphanumeric(c: Char) -> Bool { alphabetic(code(c)) || numeric(code(c)) }
+fn is_uppercase(c: Char) -> Bool { uppercase(code(c)) }
+fn is_lowercase(c: Char) -> Bool { lowercase(code(c)) }
+fn is_whitespace(c: Char) -> Bool {
+  let n = code(c)
+  if n < 128 { return n == 32 || n >= 9 && n <= 13 }
+  n == 133 || n == 160 || n == 5760 || n >= 8192 && n <= 8202 || n == 8232 || n == 8233 || n == 8239 || n == 8287 || n == 12288
+}
+fn is_xid_start(c: Char) -> Bool {
+  let n = code(c)
+  if n < 128 { letter(n | 32, 97) } else { within(table_xid_start(), n) }
+}
+fn is_xid_continue(c: Char) -> Bool {
+  let n = code(c)
+  if n < 128 { letter(n | 32, 97) || n >= 48 && n < 58 || n == 95 } else { within(table_xid_continue(), n) }
+}
+
+fn width(b: Int) -> Int { if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 } }
+fn scalar(s: String, i: Int) -> Int {
+  let b = byte(s, i)
+  if b < 128 { return b }
+  let c = byte(s, i + 1) & 63
+  if b < 224 { return (b & 31) << 6 | c }
+  let d = byte(s, i + 2) & 63
+  if b < 240 { return (b & 15) << 12 | c << 6 | d }
+  (b & 7) << 18 | c << 12 | d << 6 | byte(s, i + 3) & 63
+}
+fn encode(out: String, at: Int, c: Int) -> String {
+  if c < 128 { return bset(out, at, c) }
+  if c < 2048 { return bset(bset(out, at, c >> 6 | 192), at + 1, c & 63 | 128) }
+  if c < 65536 { return bset(bset(bset(out, at, c >> 12 | 224), at + 1, c >> 6 & 63 | 128), at + 2, c & 63 | 128) }
+  bset(bset(bset(bset(out, at, c >> 18 | 240), at + 1, c >> 12 & 63 | 128), at + 2, c >> 6 & 63 | 128), at + 3, c & 63 | 128)
+}
+fn size(c: Int) -> Int { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+// The first item of the full upper-case mapping of `c` in the rows of
+// scalar, count and scalars, or -1.
+fn expansion(xs: Array[F64], c: Int) -> Int {
+  let x = c.to_f64()
+  let mut i = 0
+  while i < xs.len() {
+    if xs[i] == x { return i + 1 }
+    i += 2 + int(xs[i + 1])
+  }
+  -1
+}
+
+// The ASCII members are ' . : ^ and `.
+fn ignorable(c: Int) -> Bool {
+  if c < 128 { c == 39 || c == 46 || c == 58 || c == 94 || c == 96 } else { within(table_ignorable(), c) }
+}
+fn cased(c: Int) -> Bool { uppercase(c) || lowercase(c) || within(table_titlecase(), c) }
+// Final_Sigma: a cased letter before and none after, past the scalars that
+// Case_Ignorable names.
+fn final_sigma(s: String, at: Int) -> Bool {
+  let mut i = at
+  let mut before = false
+  while i > 0 {
+    i -= 1
+    while byte(s, i) & 192 == 128 { i -= 1 }
+    let c = scalar(s, i)
+    if !ignorable(c) {
+      before = cased(c)
+      break
+    }
+  }
+  if !before { return false }
+  i = at + 2
+  while i < s.byte_len() {
+    let c = scalar(s, i)
+    if !ignorable(c) { return !cased(c) }
+    i += width(byte(s, i))
+  }
+  true
+}
+
+fn ascii(s: String, base: Int) -> String {
+  let n = s.byte_len()
+  let mut out = octets(n)
+  let mut i = 0
+  while i < n {
+    let c = byte(s, i)
+    if c > 127 { return "" }
+    out = bset(out, i, if letter(c, base) { c ^ 32 } else { c })
+    i += 1
+  }
+  out
+}
+fn upper(s: String) -> String {
+  let plain = ascii(s, 97)
+  if plain.byte_len() == s.byte_len() { return plain }
+  // Twice: measure, then write.
+  let simple = table_upper()
+  let full = table_special()
+  let n = s.byte_len()
+  let mut out = ""
+  let mut end = 0
+  let mut pass = 0
+  while pass < 2 {
+    if pass == 1 { out = octets(end) }
+    end = 0
+    let mut i = 0
+    while i < n {
+      let b = byte(s, i)
+      let c = scalar(s, i)
+      i += width(b)
+      let row = if c < 223 { -1 } else { expansion(full, c) }
+      let count = if row < 0 { 1 } else { int(full[row]) }
+      let mut k = 1
+      while k <= count {
+        let m = if row < 0 { if letter(c, 97) { c - 32 } else if c < 128 { c } else { mapped(simple, c) } } else { int(full[row + k]) }
+        if pass == 1 { out = encode(out, end, m) }
+        end += size(m)
+        k += 1
+      }
+    }
+    pass += 1
+  }
+  out
+}
+fn lower(s: String) -> String {
+  let plain = ascii(s, 65)
+  if plain.byte_len() == s.byte_len() { return plain }
+  let simple = table_lower()
+  let n = s.byte_len()
+  let mut out = ""
+  let mut end = 0
+  let mut pass = 0
+  while pass < 2 {
+    if pass == 1 { out = octets(end) }
+    end = 0
+    let mut i = 0
+    while i < n {
+      let c = scalar(s, i)
+      if c == 304 {
+        // U+0130 is the one scalar with a longer lower-case mapping.
+        if pass == 1 { out = encode(encode(out, end, 105), end + 1, 775) }
+        end += 3
+      } else {
+        let m = if c == 931 { if pass == 1 && final_sigma(s, i) { 962 } else { 963 } } else if letter(c, 65) { c + 32 } else if c < 128 { c } else { mapped(simple, c) }
+        if pass == 1 { out = encode(out, end, m) }
+        end += size(m)
+      }
+      i += width(byte(s, i))
+    }
+    pass += 1
+  }
+  out
+}
+"""
+
+const MATH: String = r"""
+const INFINITY: Int = 9218868437227405312
+const NAN: Int = 9221120237041090560
+const SIGN: Int = -9223372036854775807 - 1
+const LOW: Int = 4294967295
+const HIGH: Int = -4294967296
+
+fn hi(x: F64) -> Int { ushr(bits(x), 32) }
+fn lo(x: F64) -> Int { bits(x) & LOW }
+fn with_hi(x: F64, n: Int) -> F64 { from_bits(bits(x) & LOW | n << 32) }
+fn head(x: F64) -> F64 { from_bits(bits(x) & HIGH) }
+fn negative(x: F64) -> Bool { bits(x) < 0 }
+fn domain_nan(x: F64) -> F64 { if x != x { x + x } else { from_bits(NAN) } }
+
+fn scalbn(x: F64, k: Int) -> F64 {
+  let big = from_bits(9214364837600034816)
+  // 2^-1022 * 2^53
+  let small = from_bits(4503599627370496) * 9007199254740992.0
+  let mut y = x
+  let mut n = k
+  if n > 1023 {
+    y = y * big
+    n -= 1023
+    if n > 1023 {
+      y = y * big
+      n -= 1023
+      if n > 1023 { n = 1023 }
+    }
+  } else if n < -1022 {
+    y = y * small
+    n += 969
+    if n < -1022 {
+      y = y * small
+      n += 969
+      if n < -1022 { n = -1022 }
+    }
+  }
+  y * from_bits((1023 + n) << 52)
+}
+
+fn cbrt(x: F64) -> F64 {
+  let mut b = bits(x)
+  let mut h = ushr(b, 32) & 2147483647
+  if h >= 2146435072 { return x + x }
+  if h < 1048576 {
+    b = bits(x * 18014398509481984.0)
+    h = ushr(b, 32) & 2147483647
+    if h == 0 { return x }
+    h = h / 3 + 696219795
+  } else {
+    h = h / 3 + 715094163
+  }
+  let mut t = from_bits(b & SIGN | h << 32)
+  let r = (t * t) * (t / x)
+  t = t * ((1.87595182427177009643 + r * (-1.88497979543377169875 + r * 1.621429720105354466140)) + ((r * r) * r) * (-0.758397934778766047437 + r * 0.145996192886612446982))
+  t = from_bits((bits(t) + 2147483648) & -1073741824)
+  let s = t * t
+  let q = x / s
+  let w = t + t
+  t + t * ((q - t) / (w + q))
+}
+
+fn k_sin(x: F64, y: F64, tail: Bool) -> F64 {
+  let z = x * x
+  let w = z * z
+  let r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06) + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)
+  let v = z * x
+  let s1 = -1.66666666666666324348e-01
+  if tail { x - ((z * (0.5 * y - v * r) - y) - v * s1) } else { x + v * (s1 + z * r) }
+}
+fn k_cos(x: F64, y: F64) -> F64 {
+  let z = x * x
+  let w = z * z
+  let r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05)) + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11))
+  let hz = 0.5 * z
+  let a = 1.0 - hz
+  a + (((1.0 - a) - hz) + (z * r - x * y))
+}
+fn k_tan(x0: F64, y0: F64, odd: Bool) -> F64 {
+  let mut x = x0
+  let mut y = y0
+  let big = hi(x) & 2147483647 >= 1072010280
+  let below = negative(x)
+  if big {
+    if below {
+      x = 0.0 - x
+      y = 0.0 - y
+    }
+    x = (7.85398163397448278999e-01 - x) + (3.06161699786838301793e-17 - y)
+    y = 0.0
+  }
+  let z = x * x
+  let w = z * z
+  let r = 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 + w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))))
+  let v = z * (5.39682539762260521377e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 + w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.59073051863633712884e-05)))))
+  let s = z * x
+  let t = y + z * (s * (r + v) + y) + s * 3.33333333333334091986e-01
+  let u = x + t
+  if big {
+    let d = if odd { -1.0 } else { 1.0 }
+    let e = d - 2.0 * (x + (t - u * u / (u + d)))
+    return if below { -e } else { e }
+  }
+  if !odd { return u }
+  let u0 = head(u)
+  let e = t - (u0 - x)
+  let a = -1.0 / u
+  let a0 = head(a)
+  a0 + a * (1.0 + a0 * u0 + a0 * e)
+}
+
+// Quadrant, reduced argument and its tail.
+fn medium(x: F64, ix: Int) -> Array[F64] {
+  let n = (x * 6.36619772367581382433e-01 + 6755399441055744.0) - 6755399441055744.0
+  let mut r = x - n * 1.57079632673412561417e+00
+  let mut w = n * 6.07710050650619224932e-11
+  let mut y = r - w
+  let ex = ix >> 20
+  if ex - (hi(y) >> 20 & 2047) > 16 {
+    let t = r
+    w = n * 6.07710050630396597660e-11
+    r = t - w
+    w = n * 2.02226624879595063154e-21 - ((t - r) - w)
+    y = r - w
+    if ex - (hi(y) >> 20 & 2047) > 49 {
+      let u = r
+      w = n * 2.02226624871116645580e-21
+      r = u - w
+      w = n * 8.47842766036889956997e-32 - ((u - r) - w)
+      y = r - w
+    }
+  }
+  [n, y, (r - y) - w]
+}
+fn near(x: F64, k: F64) -> Array[F64] {
+  let z = x - k * 1.57079632673412561417e+00
+  let y = z - k * 6.07710050650619224932e-11
+  [k, y, (z - y) - k * 6.07710050650619224932e-11]
+}
+fn rem_pio2(x: F64) -> Array[F64] {
+  let ix = hi(x) & 2147483647
+  let below = negative(x)
+  if ix <= 1074752122 {
+    if ix & 1048575 == 598523 { return medium(x, ix) }
+    let k = if ix <= 1073928572 { 1.0 } else { 2.0 }
+    return near(x, if below { -k } else { k })
+  }
+  if ix <= 1075594811 {
+    if ix == 1074977148 || ix == 1075388923 { return medium(x, ix) }
+    let k = if ix <= 1075183036 { 3.0 } else { 4.0 }
+    return near(x, if below { -k } else { k })
+  }
+  if ix < 1094263291 { return medium(x, ix) }
+  let r = large(x)
+  if below { [-r[0], -r[1], -r[2]] } else { r }
+}
+
+fn nibble(s: String, i: Int) -> Int {
+  let c = byte(s, i)
+  if c > 57 { c - 55 } else { c - 48 }
+}
+// 24 bits of 2/pi.
+fn two_over_pi(i: Int) -> F64 {
+  let s = "A2F9836E4E441529FC2757D1F534DDC0DB6295993C439041FE5163ABDEBBC561B7246E3A424DD2E006492EEA09D1921CFE1DEB1CB129A73EE88235F52EBB4484E99C7026B45F7E413991D639835339F49C845F8BBDF9283B1FF897FFDE05980FEF2F118B5A0A6D1F6D367ECF27CB09B74F463F669E5FEA2D7527BAC7EBE5F17B3D0739F78A5292EA6BFB5FB11F8D5D0856033046FC7B6BABF0CFBC209AF4361DA9E391615EE61B086599855F14A068408DFFD8804D73273106061556CA73A8C960E27BC08C6B"
+  let mut v = 0
+  let mut k = i * 6
+  while k < i * 6 + 6 {
+    v = v << 4 | nibble(s, k)
+    k += 1
+  }
+  v.to_f64()
+}
+fn pio2(k: Int) -> F64 {
+  if k == 0 { return 1.57079625129699707031e+00 }
+  if k == 1 { return 7.54978941586159635335e-08 }
+  if k == 2 { return 5.39030252995776476554e-15 }
+  if k == 3 { return 3.28200341580791294123e-22 }
+  1.27065575308067607349e-29
+}
+fn trunc(x: F64) -> F64 { int(x).to_f64() }
+fn iget(xs: Array[F64], i: Int) -> Int { int(xs[i]) }
+fn iset(xs: Array[F64], i: Int, n: Int) -> Array[F64] { fset(xs, i, n.to_f64()) }
+fn dot(x: Array[F64], f: Array[F64], jx: Int, at: Int) -> F64 {
+  let mut sum = 0.0
+  let mut j = 0
+  while j <= jx {
+    sum = sum + x[j] * f[at - j]
+    j += 1
+  }
+  sum
+}
+
+// __kernel_rem_pio2 of a positive argument of at least 2^20 * pi / 2, with
+// the 53-bit precision (jk = 4).
+fn large(v: F64) -> Array[F64] {
+  let ix = hi(v) & 2147483647
+  let e0 = (ix >> 20) - 1046
+  let mut x = floats(3)
+  let mut z = from_bits(bits(v) & 4503599627370495 | 1046 << 52)
+  x = fset(x, 0, trunc(z))
+  z = (z - x[0]) * 16777216.0
+  x = fset(x, 1, trunc(z))
+  z = (z - x[1]) * 16777216.0
+  x = fset(x, 2, z)
+  let mut jx = 2
+  while jx != 0 && x[jx] == 0.0 { jx -= 1 }
+  let jv = (e0 - 3) / 24
+  let mut q0 = e0 - 24 * (jv + 1)
+  let mut f = floats(20)
+  let mut q = floats(20)
+  let mut iq = floats(20)
+  let mut i = 0
+  while i <= jx + 4 {
+    if jv - jx + i >= 0 { f = fset(f, i, two_over_pi(jv - jx + i)) }
+    i += 1
+  }
+  i = 0
+  while i <= 4 {
+    q = fset(q, i, dot(x, f, jx, jx + i))
+    i += 1
+  }
+  let mut jz = 4
+  let mut n = 0
+  let mut ih = 0
+  let mut again = true
+  while again {
+    again = false
+    i = 0
+    z = q[jz]
+    let mut j = jz
+    while j > 0 {
+      let fw = trunc(z * from_bits(4499096027743125504))
+      iq = iset(iq, i, int(z - 16777216.0 * fw))
+      z = q[j - 1] + fw
+      i += 1
+      j -= 1
+    }
+    z = scalbn(z, q0)
+    z = z - 8.0 * (z * 0.125).floor()
+    n = int(z)
+    z = z - n.to_f64()
+    ih = 0
+    if q0 > 0 {
+      let top = shr(iget(iq, jz - 1), 24 - q0)
+      n += top
+      iq = iset(iq, jz - 1, iget(iq, jz - 1) - shl(top, 24 - q0))
+      ih = shr(iget(iq, jz - 1), 23 - q0)
+    } else if q0 == 0 {
+      ih = iget(iq, jz - 1) >> 23
+    } else if z >= 0.5 {
+      ih = 2
+    }
+    if ih > 0 {
+      n += 1
+      let mut carry = false
+      i = 0
+      while i < jz {
+        let w = iget(iq, i)
+        if carry { iq = iset(iq, i, 16777215 - w) } else if w != 0 {
+          carry = true
+          iq = iset(iq, i, 16777216 - w)
+        }
+        i += 1
+      }
+      if q0 == 1 { iq = iset(iq, jz - 1, iget(iq, jz - 1) & 8388607) }
+      if q0 == 2 { iq = iset(iq, jz - 1, iget(iq, jz - 1) & 4194303) }
+      if ih == 2 {
+        z = 1.0 - z
+        if carry { z = z - scalbn(1.0, q0) }
+      }
+    }
+    if z == 0.0 {
+      let mut any = 0
+      i = jz - 1
+      while i >= 4 {
+        any = any | iget(iq, i)
+        i -= 1
+      }
+      if any == 0 {
+        let mut k = 1
+        while iget(iq, 4 - k) == 0 { k += 1 }
+        i = jz + 1
+        while i <= jz + k {
+          f = fset(f, jx + i, two_over_pi(jv + i))
+          q = fset(q, i, dot(x, f, jx, jx + i))
+          i += 1
+        }
+        jz += k
+        again = true
+      }
+    }
+  }
+  if z == 0.0 {
+    jz -= 1
+    q0 -= 24
+    while iget(iq, jz) == 0 {
+      jz -= 1
+      q0 -= 24
+    }
+  } else {
+    z = scalbn(z, 0 - q0)
+    if z >= 16777216.0 {
+      let fw = trunc(z * from_bits(4499096027743125504))
+      iq = iset(iq, jz, int(z - 16777216.0 * fw))
+      jz += 1
+      q0 += 24
+      iq = iset(iq, jz, int(fw))
+    } else { iq = iset(iq, jz, int(z)) }
+  }
+  let mut unit = scalbn(1.0, q0)
+  i = jz
+  while i >= 0 {
+    q = fset(q, i, unit * iq[i])
+    unit = unit * from_bits(4499096027743125504)
+    i -= 1
+  }
+  let mut fq = floats(20)
+  i = jz
+  while i >= 0 {
+    let mut sum = 0.0
+    let mut k = 0
+    while k <= 4 && k <= jz - i {
+      sum = sum + pio2(k) * q[i + k]
+      k += 1
+    }
+    fq = fset(fq, jz - i, sum)
+    i -= 1
+  }
+  let mut y = 0.0
+  i = jz
+  while i >= 0 {
+    y = y + fq[i]
+    i -= 1
+  }
+  let mut tail = fq[0] - y
+  i = 1
+  while i <= jz {
+    tail = tail + fq[i]
+    i += 1
+  }
+  [(n & 7).to_f64(), if ih == 0 { y } else { -y }, if ih == 0 { tail } else { -tail }]
+}
+
+fn sin(x: F64) -> F64 {
+  let ix = hi(x) & 2147483647
+  if ix <= 1072243195 { return if ix < 1045430272 { x } else { k_sin(x, 0.0, false) } }
+  if ix >= 2146435072 { return x - x }
+  let r = rem_pio2(x)
+  let n = int(r[0]) & 3
+  if n == 0 { return k_sin(r[1], r[2], true) }
+  if n == 1 { return k_cos(r[1], r[2]) }
+  if n == 2 { -k_sin(r[1], r[2], true) } else { -k_cos(r[1], r[2]) }
+}
+fn cos(x: F64) -> F64 {
+  let ix = hi(x) & 2147483647
+  if ix <= 1072243195 { return if ix < 1044816030 { 1.0 } else { k_cos(x, 0.0) } }
+  if ix >= 2146435072 { return x - x }
+  let r = rem_pio2(x)
+  let n = int(r[0]) & 3
+  if n == 0 { return k_cos(r[1], r[2]) }
+  if n == 1 { return -k_sin(r[1], r[2], true) }
+  if n == 2 { -k_cos(r[1], r[2]) } else { k_sin(r[1], r[2], true) }
+}
+fn tan(x: F64) -> F64 {
+  let ix = hi(x) & 2147483647
+  if ix <= 1072243195 { return if ix < 1044381696 { x } else { k_tan(x, 0.0, false) } }
+  if ix >= 2146435072 { return domain_nan(x) }
+  let r = rem_pio2(x)
+  k_tan(r[1], r[2], int(r[0]) & 1 == 1)
+}
+
+fn arc(z: F64) -> F64 {
+  let p = z * (1.66666666666666657415e-01 + z * (-3.25565818622400915405e-01 + z * (2.01212532134862925881e-01 + z * (-4.00555345006794114027e-02 + z * (7.91534994289814532176e-04 + z * 3.47933107596021167570e-05)))))
+  let q = 1.0 + z * (-2.40339491173441421878e+00 + z * (2.02094576023350569471e+00 + z * (-6.88283971605453293030e-01 + z * 7.70381505559019352791e-02)))
+  p / q
+}
+const PIO2_HI: F64 = 1.57079632679489655800e+00
+const PIO2_LO: F64 = 6.12323399573676603587e-17
+fn asin(x: F64) -> F64 {
+  let ix = hi(x) & 2147483647
+  if ix >= 1072693248 {
+    if ix == 1072693248 && lo(x) == 0 { return x * PIO2_HI + from_bits(4066750463515557888) }
+    return domain_nan(x)
+  }
+  if ix < 1071644672 {
+    if ix < 1045430272 && ix >= 1048576 { return x }
+    return x + x * arc(x * x)
+  }
+  let z = (1.0 - x.abs()) * 0.5
+  let s = z.sqrt()
+  let r = arc(z)
+  let y = if ix >= 1072640819 { PIO2_HI - (2.0 * (s + s * r) - PIO2_LO) } else {
+    let f = head(s)
+    let c = (z - f * f) / (s + f)
+    0.5 * PIO2_HI - (2.0 * s * r - (PIO2_LO - 2.0 * c) - (0.5 * PIO2_HI - 2.0 * f))
+  }
+  if negative(x) { -y } else { y }
+}
+fn acos(x: F64) -> F64 {
+  let ix = hi(x) & 2147483647
+  let tiny = from_bits(4066750463515557888)
+  if ix >= 1072693248 {
+    if ix == 1072693248 && lo(x) == 0 { return if negative(x) { 2.0 * PIO2_HI + tiny } else { 0.0 } }
+    return domain_nan(x)
+  }
+  if ix < 1071644672 {
+    if ix <= 1012924416 { return PIO2_HI + tiny }
+    return PIO2_HI - (x - (PIO2_LO - x * arc(x * x)))
+  }
+  if negative(x) {
+    let z = (1.0 + x) * 0.5
+    let s = z.sqrt()
+    return 2.0 * (PIO2_HI - (s + (arc(z) * s - PIO2_LO)))
+  }
+  let z = (1.0 - x) * 0.5
+  let s = z.sqrt()
+  let d = head(s)
+  let c = (z - d * d) / (s + d)
+  2.0 * (d + (arc(z) * s + c))
+}
+fn atan(v: F64) -> F64 {
+  let below = negative(v)
+  let ix = hi(v) & 2147483647
+  if ix >= 1141899264 {
+    if v != v { return v }
+    // The reference adds a subnormal, which rounds away.
+    return if below { -PIO2_HI } else { PIO2_HI }
+  }
+  let mut x = v
+  let mut upper = 0.0
+  let mut lower = 0.0
+  let small = ix < 1071382528
+  if small {
+    if ix < 1044381696 { return x }
+  } else {
+    x = x.abs()
+    if ix < 1072037888 {
+      x = (2.0 * x - 1.0) / (2.0 + x)
+      upper = 4.63647609000806093515e-01
+      lower = 2.26987774529616870924e-17
+    } else if ix < 1072889856 {
+      x = (x - 1.0) / (x + 1.0)
+      upper = 7.85398163397448278999e-01
+      lower = 3.06161699786838301793e-17
+    } else if ix < 1073971200 {
+      x = (x - 1.5) / (1.0 + 1.5 * x)
+      upper = 9.82793723247329054082e-01
+      lower = 1.39033110312309984516e-17
+    } else {
+      x = -1.0 / x
+      upper = PIO2_HI
+      lower = PIO2_LO
+    }
+  }
+  let z = x * x
+  let w = z * z
+  let s1 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))))
+  let s2 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02 + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))))
+  if small { return x - x * (s1 + s2) }
+  let r = upper - (x * (s1 + s2) - lower - x)
+  if below { -r } else { r }
+}
+fn atan2(y: F64, x: F64) -> F64 {
+  if x != x || y != y { return x + y }
+  if x == 1.0 { return atan(y) }
+  let pi = 3.1415926535897931160
+  let ix = hi(x) & 2147483647
+  let iy = hi(y) & 2147483647
+  let left = negative(x)
+  let down = negative(y)
+  if y == 0.0 { return if left { if down { -pi } else { pi } } else { y } }
+  let half = if down { -pi / 2.0 } else { pi / 2.0 }
+  if x == 0.0 { return half }
+  if ix == 2146435072 {
+    let r = if iy == 2146435072 { if left { 3.0 * pi / 4.0 } else { pi / 4.0 } } else if left { pi } else { 0.0 }
+    return if down { -r } else { r }
+  }
+  if ix + 67108864 < iy || iy == 2146435072 { return half }
+  let z = if left && iy + 67108864 < ix { 0.0 } else { atan((y / x).abs()) }
+  let low = 1.2246467991473531772e-16
+  if left { if down { (z - low) - pi } else { pi - (z - low) } } else if down { -z } else { z }
+}
+
+fn exp(v: F64) -> F64 {
+  let mut x = v
+  let below = negative(x)
+  let hx = hi(x) & 2147483647
+  if hx >= 1082532651 {
+    if x != x { return x }
+    if x > 709.782712893383973096 { return x * from_bits(9214364837600034816) }
+    if x < -745.13321910194110842 { return 0.0 }
+  }
+  let mut k = 0
+  let mut h = x
+  let mut l = 0.0
+  if hx > 1071001154 {
+    k = if hx >= 1072734898 { int(1.44269504088896338700e+00 * x + (if below { -0.5 } else { 0.5 })) } else if below { -1 } else { 1 }
+    h = x - k.to_f64() * 6.93147180369123816490e-01
+    l = k.to_f64() * 1.90821492927058770002e-10
+    x = h - l
+  } else if hx <= 1043333120 { return 1.0 + x }
+  let xx = x * x
+  let c = x - xx * (1.66666666666666019037e-01 + xx * (-2.77777777770155933842e-03 + xx * (6.61375632143793436117e-05 + xx * (-1.65339022054652515390e-06 + xx * 4.13813679705723846039e-08))))
+  let y = 1.0 + (x * c / (2.0 - c) - l + h)
+  if k == 0 { y } else { scalbn(y, k) }
+}
+fn expm1(v: F64) -> F64 {
+  let mut x = v
+  let below = negative(x)
+  let hx = hi(x) & 2147483647
+  if hx >= 1078159482 {
+    if x != x { return x }
+    if below { return -1.0 }
+    if x > 7.09782712893383973096e+02 { return x * from_bits(9214364837600034816) }
+  }
+  let mut k = 0
+  let mut c = 0.0
+  if hx > 1071001154 {
+    if hx < 1072734898 { k = if below { -1 } else { 1 } } else { k = int(1.44269504088896338700e+00 * x + (if below { -0.5 } else { 0.5 })) }
+    let t = k.to_f64()
+    let h = x - t * 6.93147180369123816490e-01
+    let l = t * 1.90821492927058770002e-10
+    x = h - l
+    c = (h - x) - l
+  } else if hx < 1016070144 { return x }
+  let hfx = 0.5 * x
+  let hxs = x * hfx
+  let r1 = 1.0 + hxs * (-3.33333333333331316428e-02 + hxs * (1.58730158725481460165e-03 + hxs * (-7.93650757867487942473e-05 + hxs * (4.00821782732936239552e-06 + hxs * -2.01099218183624371326e-07))))
+  let t = 3.0 - r1 * hfx
+  let mut e = hxs * ((r1 - t) / (6.0 - x * t))
+  if k == 0 { return x - (x * e - hxs) }
+  e = x * (e - c) - c
+  e = e - hxs
+  if k == -1 { return 0.5 * (x - e) - 0.5 }
+  if k == 1 { return if x < -0.25 { -2.0 * (e - (x + 0.5)) } else { 1.0 + 2.0 * (x - e) } }
+  let twopk = from_bits((1023 + k) << 52)
+  if k < 0 || k > 56 {
+    let y = x - e + 1.0
+    return (if k == 1024 { y * 2.0 * from_bits(9214364837600034816) } else { y * twopk }) - 1.0
+  }
+  let uf = from_bits((1023 - k) << 52)
+  if k < 20 { (x - e + (1.0 - uf)) * twopk } else { (x - (e + uf) + 1.0) * twopk }
+}
+
+fn log_series(f: F64) -> F64 {
+  let s = f / (2.0 + f)
+  let z = s * s
+  let w = z * z
+  let t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+  let t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+  s * (0.5 * f * f + (t2 + t1))
+}
+// The result of a logarithm at the edges of its domain, or 0 bits of -1.
+fn log_edge(x: F64) -> F64 {
+  if x == 0.0 { return from_bits(INFINITY | SIGN) }
+  if x != x || x == from_bits(INFINITY) { return if x != x && negative(x) { x + x } else { x } }
+  if negative(x) { from_bits(NAN) } else { -1.0 }
+}
+fn regular(x: F64) -> Bool { x > 0.0 && x < from_bits(INFINITY) }
+// The exponent and the fraction in [sqrt(2)/2, sqrt(2)] of a finite x > 0.
+fn log_exponent(x: F64) -> Int {
+  let y = if hi(x) < 1048576 { x * 18014398509481984.0 } else { x }
+  (hi(y) + 614242 >> 20) - 1023 - (if hi(x) < 1048576 { 54 } else { 0 })
+}
+fn log_fraction(x: F64) -> F64 {
+  let y = if hi(x) < 1048576 { x * 18014398509481984.0 } else { x }
+  with_hi(y, (hi(y) + 614242 & 1048575) + 1072079006)
+}
+fn ln(x: F64) -> F64 {
+  if !regular(x) { return log_edge(x) }
+  if x == 1.0 { return 0.0 }
+  let k = log_exponent(x).to_f64()
+  let f = log_fraction(x) - 1.0
+  log_series(f) + k * 1.90821492927058770002e-10 - 0.5 * f * f + f + k * 6.93147180369123816490e-01
+}
+fn log1p(x: F64) -> F64 {
+  let hx = hi(x)
+  let mut k = 1
+  let mut c = 0.0
+  let mut f = 0.0
+  if hx < 1071284858 || negative(x) {
+    if hx >= 3220176896 {
+      if x == -1.0 { return from_bits(INFINITY | SIGN) }
+      return domain_nan(x)
+    }
+    if hx & 2147483647 < 1017118720 { return x }
+    if hx <= 3218259652 {
+      k = 0
+      f = x
+    }
+  } else if hx >= 2146435072 { return x }
+  if k > 0 {
+    let u = 1.0 + x
+    let hu = hi(u) + 614242
+    k = (hu >> 20) - 1023
+    if k < 54 { c = (if k >= 2 { 1.0 - (u - x) } else { x - (u - 1.0) }) / u }
+    f = with_hi(u, (hu & 1048575) + 1072079006) - 1.0
+  }
+  let dk = k.to_f64()
+  log_series(f) + (dk * 1.90821492927058770002e-10 + c) - 0.5 * f * f + f + dk * 6.93147180369123816490e-01
+}
+fn log2(x: F64) -> F64 {
+  if !regular(x) { return log_edge(x) }
+  if x == 1.0 { return 0.0 }
+  let y = log_exponent(x).to_f64()
+  let f = log_fraction(x) - 1.0
+  let hfsq = 0.5 * f * f
+  let h = head(f - hfsq)
+  let l = f - h - hfsq + log_series(f)
+  let high = h * 1.44269504072144627571e+00
+  let low = (l + h) * 1.67517131648865118353e-10 + l * 1.44269504072144627571e+00
+  let w = y + high
+  low + ((y - w) + high) + w
+}
+fn log10(x: F64) -> F64 {
+  if !regular(x) { return log_edge(x) }
+  if x == 1.0 { return 0.0 }
+  let dk = log_exponent(x).to_f64()
+  let f = log_fraction(x) - 1.0
+  let hfsq = 0.5 * f * f
+  let h = head(f - hfsq)
+  let l = f - h - hfsq + log_series(f)
+  let high = h * 4.34294481878168880939e-01
+  let y = dk * 3.01029995663611771306e-01
+  let low = dk * 3.69423907715893078616e-13 + (l + h) * 2.50829467116452752298e-11 + l * 4.34294481878168880939e-01
+  let w = y + high
+  low + ((y - w) + high) + w
+}
+
+// 0 for a y that is no integer, 1 for an odd one and 2 for an even one.
+fn parity(y: F64) -> Int {
+  let a = y.abs()
+  if a >= 9007199254740992.0 { return 2 }
+  if a.floor() != a { return 0 }
+  if int(a) & 1 == 1 { 1 } else { 2 }
+}
+fn pow(x: F64, y: F64) -> F64 {
+  if y == 0.0 || x == 1.0 { return 1.0 }
+  if x != x || y != y { return x + y }
+  let hx = hi(x)
+  let ix = hx & 2147483647
+  let iy = hi(y) & 2147483647
+  let below = negative(x)
+  let falling = negative(y)
+  let yisint = if below { parity(y) } else { 0 }
+  let inf = from_bits(INFINITY)
+  if y.abs() == inf {
+    if x == -1.0 { return 1.0 }
+    return if (ix >= 1072693248) == falling { 0.0 } else { inf }
+  }
+  if y == 1.0 { return x }
+  if y == -1.0 { return 1.0 / x }
+  if y == 2.0 { return x * x }
+  if y == 0.5 && !below { return x.sqrt() }
+  let mut ax = x.abs()
+  let bad = from_bits(NAN | SIGN)
+  if ax == inf || ax == 0.0 || ax == 1.0 {
+    let z = if falling { 1.0 / ax } else { ax }
+    if !below { return z }
+    if ax == 1.0 && yisint == 0 { return bad }
+    return if yisint == 1 { -z } else { z }
+  }
+  if below && yisint == 0 { return bad }
+  let s = if below && yisint == 1 { -1.0 } else { 1.0 }
+  let over = s * 1.0e300 * 1.0e300
+  let under = s * 1.0e-300 * 1.0e-300
+  let mut t1 = 0.0
+  let mut t2 = 0.0
+  if iy > 1105199104 {
+    if iy > 1139802112 {
+      // The reference drops the sign here: such a y is even.
+      if ix <= 1072693247 { return if falling { inf } else { 0.0 } }
+      return if falling { 0.0 } else { inf }
+    }
+    if ix < 1072693247 { return if falling { over } else { under } }
+    if ix > 1072693248 { return if falling { under } else { over } }
+    let t = ax - 1.0
+    let w = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25))
+    let u = 1.44269502162933349609e+00 * t
+    let v = t * 1.92596299112661746887e-08 - w * 1.44269504088896338700e+00
+    t1 = head(u + v)
+    t2 = v - (t1 - u)
+  } else {
+    let mut n = 0
+    let mut h = ix
+    if h < 1048576 {
+      ax = ax * 9007199254740992.0
+      n = -53
+      h = hi(ax)
+    }
+    n += (h >> 20) - 1023
+    let j = h & 1048575
+    h = j | 1072693248
+    let mut k = 0
+    if j > 235662 {
+      if j < 767610 { k = 1 } else {
+        n += 1
+        h -= 1048576
+      }
+    }
+    ax = with_hi(ax, h)
+    let bp = if k == 1 { 1.5 } else { 1.0 }
+    let dp_h = if k == 1 { 5.84962487220764160156e-01 } else { 0.0 }
+    let dp_l = if k == 1 { 1.35003920212974897128e-08 } else { 0.0 }
+    let u = ax - bp
+    let v = 1.0 / (ax + bp)
+    let ss = u * v
+    let s_h = head(ss)
+    let t_h = from_bits((h >> 1 | 536870912) + 524288 + (k << 18) << 32)
+    let t_l = ax - (t_h - bp)
+    let s_l = v * ((u - s_h * t_h) - s_h * t_l)
+    let s2 = ss * ss
+    let r = s2 * s2 * (5.99999999999994648725e-01 + s2 * (4.28571428578550184252e-01 + s2 * (3.33333329818377432918e-01 + s2 * (2.72728123808534006489e-01 + s2 * (2.30660745775561754067e-01 + s2 * 2.06975017800338417784e-01))))) + s_l * (s_h + ss)
+    let q2 = s_h * s_h
+    let r_h = head(3.0 + q2 + r)
+    let r_l = r - ((r_h - 3.0) - q2)
+    let a = s_h * r_h
+    let b = s_l * r_h + r_l * ss
+    let p_h = head(a + b)
+    let p_l = b - (p_h - a)
+    let z_h = 9.61796700954437255859e-01 * p_h
+    let z_l = -7.02846165095275826516e-09 * p_h + p_l * 9.61796693925975554329e-01 + dp_l
+    let t = n.to_f64()
+    t1 = head(((z_h + z_l) + dp_h) + t)
+    t2 = z_l - (((t1 - t) - dp_h) - z_h)
+  }
+  let y1 = head(y)
+  let p_l = (y - y1) * t1 + y * t2
+  let mut p_h = y1 * t1
+  let z = p_l + p_h
+  if z >= 1024.0 {
+    if z > 1024.0 || p_l + 8.0085662595372944372e-017 > z - p_h { return over }
+  } else if z <= -1075.0 {
+    if z < -1075.0 || p_l <= z - p_h { return under }
+  }
+  let mut n = 0
+  if hi(z) & 2147483647 > 1071644672 {
+    // n = [z + 0.5], rounded away from zero in magnitude.
+    n = int(z.abs() + 0.5)
+    if negative(z) { n = 0 - n }
+    p_h = p_h - n.to_f64()
+  }
+  let t = head(p_l + p_h)
+  let u = t * 6.93147182464599609375e-01
+  let v = (p_l - (t - p_h)) * 6.93147180559945286227e-01 + t * -1.90465429995776804525e-09
+  let e = u + v
+  let w = v - (e - u)
+  let q = e * e
+  let c = e - q * (1.66666666666666019037e-01 + q * (-2.77777777770155933842e-03 + q * (6.61375632143793436117e-05 + q * (-1.65339022054652515390e-06 + q * 4.13813679705723846039e-08))))
+  let r = (e * c) / (c - 2.0) - (w + e * w)
+  let m = 1.0 - (r - e)
+  let top = hi(m) + (n << 20)
+  s * (if top < 1048576 { scalbn(m, n) } else { with_hi(m, top) })
+}
+fn powi(v: F64, n: Int) -> F64 {
+  let mut x = if n < 0 { 1.0 / v } else { v }
+  let mut k = if n < 0 { 0 - n } else { n }
+  let mut y = 1.0
+  while k != 0 {
+    if k & 1 == 1 { y = y * x }
+    k = ushr(k, 1)
+    if k != 0 { x = x * x }
+  }
+  y
+}
+
+fn expo2(x: F64) -> F64 {
+  let scale = from_bits(2044 << 52)
+  exp(x - from_bits(4653942887746821515)) * scale * scale
+}
+fn sinh(x: F64) -> F64 {
+  let h = if negative(x) { -0.5 } else { 0.5 }
+  let a = x.abs()
+  let w = hi(a)
+  if w < 1082535490 {
+    if w < 1045430272 { return x }
+    let t = expm1(a)
+    return if w < 1072693248 { h * (2.0 * t - t * t / (t + 1.0)) } else { h * (t + t / (t + 1.0)) }
+  }
+  2.0 * h * expo2(a)
+}
+fn cosh(v: F64) -> F64 {
+  let x = v.abs()
+  let w = hi(x)
+  if w < 1072049730 {
+    if w < 1045430272 { return 1.0 }
+    let t = expm1(x)
+    return 1.0 + t * t / (2.0 * (1.0 + t))
+  }
+  if w < 1082535490 {
+    let t = exp(x)
+    return 0.5 * (t + 1.0 / t)
+  }
+  expo2(x)
+}
+fn asinh(v: F64) -> F64 {
+  let e = hi(v) >> 20 & 2047
+  let x = v.abs()
+  let ln2 = 0.693147180559945309417232121458176568
+  let y = if e >= 1049 { ln(x) + ln2 } else if e >= 1024 { ln(2.0 * x + 1.0 / ((x * x + 1.0).sqrt() + x)) } else if e >= 997 { log1p(x + x * x / ((x * x + 1.0).sqrt() + 1.0)) } else { x }
+  if negative(v) { -y } else { y }
+}
+fn acosh(x: F64) -> F64 {
+  if x < 1.0 { return from_bits(NAN) }
+  let e = hi(x) >> 20 & 2047
+  if e < 1024 { return log1p(x - 1.0 + ((x - 1.0) * (x - 1.0) + 2.0 * (x - 1.0)).sqrt()) }
+  if e < 1049 { return ln(2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())) }
+  ln(x) + 0.693147180559945309417232121458176568
+}
+fn atanh(x: F64) -> F64 {
+  let e = hi(x) >> 20 & 2047
+  let a = x.abs()
+  let y = if e < 991 { a } else if e < 1022 { 0.5 * log1p(2.0 * a + 2.0 * a * a / (1.0 - a)) } else { 0.5 * log1p(2.0 * (a / (1.0 - a))) }
+  if negative(x) { -y } else { y }
+}
+
+// The error of the square of a x < 2^512.
+fn square_tail(x: F64, square: F64) -> F64 {
+  let c = x * 134217729.0
+  let h = x - c + c
+  let l = x - h
+  h * h - square + 2.0 * h * l + l * l
+}
+fn hypot(a: F64, b: F64) -> F64 {
+  let swap = bits(a.abs()) < bits(b.abs())
+  let mut x = if swap { b.abs() } else { a.abs() }
+  let mut y = if swap { a.abs() } else { b.abs() }
+  let ex = bits(x) >> 52
+  let ey = bits(y) >> 52
+  if ey == 2047 { return y }
+  if ex == 2047 || y == 0.0 { return x }
+  if ex - ey > 64 { return x + y }
+  let mut z = 1.0
+  let huge = from_bits(7759702157959364608)
+  let tiny = from_bits(1454662679640670208)
+  if ex > 1533 {
+    z = huge
+    x = x * tiny
+    y = y * tiny
+  } else if ey < 573 {
+    z = tiny
+    x = x * huge
+    y = y * huge
+  }
+  let hx = x * x
+  let hy = y * y
+  z * (square_tail(y, hy) + square_tail(x, hx) + hy + hx).sqrt()
+}
+
+fn exp2(x: F64) -> F64 { pow(2.0, x) }
+fn log(x: F64, base: F64) -> F64 { ln(x) / ln(base) }
+fn copysign(x: F64, y: F64) -> F64 { from_bits(bits(x) & 9223372036854775807 | bits(y) & SIGN) }
+
+fn fraction(b: Int) -> Int { if b >> 52 & 2047 == 0 { b & 4503599627370495 } else { b & 4503599627370495 | 4503599627370496 } }
+fn scale(b: Int) -> Int { (if b >> 52 & 2047 == 0 { 1 } else { b >> 52 & 2047 }) - 1075 }
+fn finite(x: F64) -> Bool { bits(x) >> 52 & 2047 != 2047 }
+// Correctly rounded x * y + z. An exact integer is high * 2^62 + low, moved
+// so that its top bit is bit 122.
+fn fma(x: F64, y: F64, z: F64) -> F64 {
+  if !finite(x) || !finite(y) { return x * y + z }
+  if !finite(z) { return z }
+  if x == 0.0 || y == 0.0 { return x * y + z }
+  if z == 0.0 { return x * y }
+  let low = 4611686018427387903
+  let mx = fraction(bits(x))
+  let my = fraction(bits(y))
+  let low27 = 134217727
+  let t = (mx & low27) * (my & low27)
+  let mid = (mx >> 27) * (my & low27) + (mx & low27) * (my >> 27) + (t >> 27)
+  let top = (mx >> 27) * (my >> 27) + (mid >> 27)
+  let mut ah = top >> 8
+  let mut al = (top & 255) << 54 | (mid & low27) << 27 | t & low27
+  let mut ea = scale(bits(x)) + scale(bits(y))
+  let mut sa = negative(x) != negative(y)
+  let mut bh = 0
+  let mut bl = fraction(bits(z))
+  let mut eb = scale(bits(z))
+  let mut sb = negative(z)
+  if ah == 0 {
+    ah = al
+    al = 0
+    ea -= 62
+  }
+  let mut k = clz(ah) - 3
+  if k < 0 {
+    al = al >> 2 | (ah & 3) << 60
+    ah = ah >> 2
+    ea += 2
+    k = clz(ah) - 3
+  }
+  ah = shl(ah, k) | shr(al, 62 - k)
+  al = shl(al, k) & low
+  ea -= k
+  bh = bl
+  bl = 0
+  eb -= 62
+  k = clz(bh) - 3
+  bh = shl(bh, k)
+  eb -= k
+  if ea < eb {
+    let h = ah
+    let l = al
+    let e = ea
+    let s = sa
+    ah = bh
+    al = bl
+    ea = eb
+    sa = sb
+    bh = h
+    bl = l
+    eb = e
+    sb = s
+  }
+  let d = ea - eb
+  let mut sticky = false
+  if d >= 124 {
+    sticky = true
+    bh = 0
+    bl = 0
+  } else if d >= 62 {
+    sticky = bl != 0 || bh & shl(1, d - 62) - 1 != 0
+    bl = shr(bh, d - 62)
+    bh = 0
+  } else if d > 0 {
+    sticky = bl & shl(1, d) - 1 != 0
+    bl = shr(bl, d) | shl(bh, 62 - d) & low
+    bh = shr(bh, d)
+  }
+  if sa == sb {
+    al += bl
+    ah += bh + (al >> 62)
+    al = al & low
+  } else {
+    if d == 0 && ah == bh && al == bl { return 0.0 }
+    if d == 0 && (ah < bh || ah == bh && al < bl) {
+      let h = ah
+      let l = al
+      ah = bh
+      al = bl
+      bh = h
+      bl = l
+      sa = sb
+    }
+    al = al - bl - (if sticky { 1 } else { 0 })
+    ah -= bh
+    if al < 0 {
+      al += 4611686018427387904
+      ah -= 1
+    }
+  }
+  let high = if ah != 0 { 125 - clz(ah) } else { 63 - clz(al) }
+  let mut cut = high - 52
+  if cut < -1074 - ea { cut = -1074 - ea }
+  let mut r = 0.0
+  if cut <= 0 { r = scalbn(ah.to_f64() * 4611686018427387904.0 + al.to_f64(), ea) } else if cut <= 124 {
+    let mut kept = 0
+    let mut half = false
+    let mut rest = sticky
+    if cut > 62 {
+      kept = shr(ah, cut - 62)
+      half = shr(ah, cut - 63) & 1 == 1
+      rest = rest || al != 0 || ah & shl(1, cut - 63) - 1 != 0
+    } else {
+      kept = if cut == 62 { ah } else { shl(ah, 62 - cut) | shr(al, cut) }
+      half = shr(al, cut - 1) & 1 == 1
+      rest = rest || al & shl(1, cut - 1) - 1 != 0
+    }
+    if half && (rest || kept & 1 == 1) { kept += 1 }
+    r = scalbn(kept.to_f64(), ea + cut)
+  }
+  if sa { -r } else { r }
+}
+"""

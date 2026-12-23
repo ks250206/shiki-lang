@@ -321,20 +321,8 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         code.function(&body);
     }
     let mut globals = GlobalSection::new();
-    if extra.captures || !extra.bench_sinks.is_empty() {
-        for limit in [65536, 1 << 20] {
-            globals.global(
-                GlobalType {
-                    val_type: I32,
-                    mutable: true,
-                    shared: false,
-                },
-                &ConstExpr::i32_const(limit),
-            );
-        }
-    }
-    // Slots 0 and 1 are reserved for capture limits. Each specialization
-    // gets a private typed sink so even an unused result escapes the call.
+    // Each specialization gets a private typed sink so even an unused result
+    // escapes the call.
     for ty in extra.bench_sinks {
         let init = match ty {
             I32 => ConstExpr::i32_const(0),
@@ -548,7 +536,6 @@ struct HostSlots {
 #[derive(Default)]
 struct Extra {
     byte_views: Option<sequence::ByteViews>,
-    captures: bool,
     bench_sinks: Vec<ValType>,
     types: TypeSection,
     next: u32,
@@ -992,7 +979,7 @@ impl<'a> Body<'a> {
         ) && f.signature.params.len() == 1
         {
             let ty = nullable(table.value(&f.signature.params[0].ty).unwrap());
-            let slot = 2 + s.extra.bench_sinks.len() as u32;
+            let slot = s.extra.bench_sinks.len() as u32;
             s.extra.bench_sinks.push(ty);
             s.put([LocalGet(0), GlobalSet(slot)]);
         }
@@ -1321,33 +1308,6 @@ impl<'a> Body<'a> {
                 I32Eq,
             ]),
             Op::Environment(_, ref xs) => {
-                if !xs.is_empty() {
-                    // Per-entry Core environment and capture budgets. Empty environments are free.
-                    self.extra.captures = true;
-                    let n = xs.len() as i32;
-                    self.put([
-                        GlobalGet(0),
-                        I32Eqz,
-                        GlobalGet(1),
-                        I32Const(n),
-                        I32LtU,
-                        I32Or,
-                        If(Empty),
-                    ]);
-                    self.trap(span, "SHK-R005", "closure environment limit exceeded");
-                    self.put([
-                        End,
-                        GlobalGet(0),
-                        I32Const(1),
-                        I32Sub,
-                        GlobalSet(0),
-                        GlobalGet(1),
-                        I32Const(n),
-                        I32Sub,
-                        GlobalSet(1),
-                    ]);
-                }
-
                 for x in xs {
                     self.put([self.get(*x)])
                 }

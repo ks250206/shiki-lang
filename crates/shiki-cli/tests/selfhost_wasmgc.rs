@@ -282,16 +282,20 @@ fn main() effects { Console } {
         0,
         false,
     );
-    // The decimal parser has eight i32 locals, one f64, one i64 mantissa, and
-    // one i32 overflow flag. All parse and validity checks above share that body.
-    let module = fs::read(dir.join("guest.wasm")).unwrap();
-    assert_eq!(
-        module
-            .windows(9)
-            .filter(|w| *w == [4, 8, 0x7f, 1, 0x7c, 1, 0x7e, 1, 0x7f])
-            .count(),
-        1
-    );
+    // Every call shares one decimal parser of more than 8 KiB. A call and its
+    // println take about 530 bytes.
+    let size = |calls: usize| {
+        let body = "  println(\"-12.5e1\".to_f64())\n".repeat(calls);
+        check(
+            &format!("fn main() effects {{ Console }} {{\n{body}}}"),
+            &"Some(-125)\n".repeat(calls),
+            0,
+            false,
+        );
+        fs::metadata(dir.join("guest.wasm")).unwrap().len()
+    };
+    let (once, four) = (size(1), size(4));
+    assert!(four - once < 2048, "{once} bytes, then {four}");
     check(
         r#"async fn main() -> Result[Unit, String] effects { Async, Console, Clock, Random, Environment } {
   println(await Random.bytes(8))

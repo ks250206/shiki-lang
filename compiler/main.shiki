@@ -48,6 +48,7 @@ import lower
 import core_bin
 import core_js
 import wasmgc
+import compute_prelude
 import component
 import testing
 import resolve
@@ -59,7 +60,7 @@ fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: A
     }
     return wasmgc.generate_wasi(sources, files, files, "")
   }
-  testing.wasi_bench(sources, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "")
+  testing.wasi_bench(check.check_package(sources)?, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "")
 }
 
 // One line on stderr. The host reads the code and the position from it.
@@ -181,8 +182,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     let mut result = emit_snapshot(args, sources, files)
     if let Err(d) = result {
-      if prelude != "" && cli.needs_prelude(d) {
-        let lib = ("<prelude>", prelude)
+      if prelude != "" && cli.needs_wasm_prelude(d) {
+        let lib = compute_prelude.library(sources, prelude, true)
         result = emit_snapshot(args, sources.push(lib), files.push(lib))
       }
     }
@@ -202,8 +203,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       files = files.push(extra)
     }
     match wasmgc.generate_wasi(sources, files, files, "") {
-      Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
-        let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+      Err(d) if cli.needs_wasm_prelude(d) && args.get(2) == Some("--prelude") => {
+        let prelude = compute_prelude.library(sources, await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE, true)
         match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "") {
           Ok(bytes) => print(wasmgc.hex(bytes)),
           Err(e) => return await emit_failure(e),

@@ -17,7 +17,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 単一の `.wasm` | Wasmtime 51 以降 | 直接出力には GC・関数参照・例外が必要。`shiki.wasm` 同梱版は Node WASI でも動作。直接出力では許可したディレクトリ・環境変数を利用できます。 |
 | **WASI 0.2 コンポーネント** | `--target wasip2` | 単一の `.wasm` コンポーネント | Wasmtime 51 以降 | AOT 専用。コマンドや HTTP ハンドラーで許可された `wasi:http`・`wasi:sockets` を利用できます。 |
-| **Wasm-GC** | `--target wasm-gc` | AOT 専用、`.wasm` + ES ホスト（`host.mjs`） | Node.js 24+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console、`wasm:js-string`（ON / 自動ポリフィル / UTF-8 橋渡し OFF）、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。無変更の `std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown`・`std.schema`・`std.serde`・`std.regex`・`std.crypto` に対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
+| **Wasm-GC** | `--target wasm-gc` | AOT 専用、`.wasm` + ES ホスト（`host.mjs`） | Node.js 24+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console、`wasm:js-string`（ON / 自動ポリフィル / UTF-8 橋渡し OFF）、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。計算だけの標準モジュールは[下記](#wasm-の標準ライブラリ)のとおり対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | 単体の ES モジュール（`.mjs`）、任意で `.d.ts` | Node.js 24.2+, Deno, Bun, ブラウザ | 計算・`Json`/`Csv`/`Toml`/`Yaml`・`exact`・`regex`・`time`・`hash`・`crypto`・`Channel`/`Mutex`/`Semaphore`/`Atomic`・Node.js 基本 `Fs`/`Http.get`/`Cli.args` に対応 |
 | **[GPU](#gpu)** | `--target gpu` | Core VM / 単体実行ファイル | Metal、Vulkan、DX12 | GPU 対応 CLI。単体ビルドには事前ビルド済みプロバイダが必要 |
 | **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES モジュール / Wasm-GC + ES ホスト | WebGPU・モジュール Worker・共有メモリ | Stage 2 の Tensor・逆伝播・推論 |
@@ -85,9 +85,28 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 ## Wasm の CPU Tensor
 
-`--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は、`map` の関数内で呼ぶ `x.exp()` などのスカラー関数と、NaN のビット列の 2 つです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
+`--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は NaN のビット列だけです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
 
 行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）、CSV、自動微分は未対応で、該当箇所を示す `SHK-B001` になります。`--target wasm` は `--pipeline core` を付けないかぎり、これらを使うプログラムにインタプリタを同梱します。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
+
+## Wasm の標準ライブラリ
+
+`wasm-gc`、`wasm`、`wasip2` は、計算だけを行う標準ライブラリを直接生成します。文字列と Unicode、`F64` の数学関数・表示・解析、固定幅整数、128 ビット整数、単位付きの数値と複素数、コレクション、`std.data` の列指向データ、`std.hash`、`std.crypto`、`std.exact`、`std.regex`、`std.time` の暦計算、`std.compress`、`std.image`、Parquet・TIFF・NetCDF・Zarr のメモリ内処理が対象です。結果はエラーの文面も含めてインタプリタと一致します。例外は、f 文字列の中で起きた実行時エラーの列番号です。
+
+文字列処理、数学関数、列指向データなど大半の計算はモジュールの中で行います。`wasm` と `wasip2` は、残りの処理に必要な provider だけをモジュールに含めます。`wasm-gc` は `shiki:compress` や `shiki:crypto` のように、使う機能だけをホストから取り込みます。圧縮、暗号、画像、ハッシュなどに渡せるデータは 1 回の呼び出しにつき 16 MiB までです。ネイティブの `std.compress` は 64 MiB まで扱えます。
+
+次の機能は `--pipeline core` を付けると該当箇所を示す `SHK-B001` になります。
+
+- 型付きの `Json`・`Csv`・`Toml`・`Yaml`
+- `Linear.*`・`Cnn.*`・`Ai.*`・`Eis.*`・`Plot.*`・`Safetensors.*` の組み込み操作
+- `ad.*` の自動微分
+- `newtype`、ジェネレータ、ビットフィールド
+
+`wasm-gc` と `wasip2` では常に `SHK-B001` です。`wasm` は `--pipeline core` を付けないかぎりインタプリタを同梱します。
+
+これらのターゲットの `push` と `collect` は、1 要素を加えるたびに配列をコピーします。時間は要素数の 2 乗に比例し、30 万個の整数で数秒かかります。
+
+演算ごとの実装場所は [ADR 0357](https://github.com/ks250206/shiki-lang/blob/main/specification/0357-wasm-compute-provider-policy.md) にあります。
 
 ## 型付き Wasm ライブラリ
 
@@ -126,7 +145,7 @@ shiki bench main.shiki --target wasip2 --policy policy.json --iterations 10
 
 ポリシーでは `files` の `temp`、`file_limit`、`timeout_ms`、`"system": ["platform"]` も指定できます。`..`・絶対パス・バックスラッシュ・`:` を含むパスと、許可したディレクトリの外へ出るリンクは拒否します。
 
-プロセスの起動、シグナル、ホスト名・PID・作業ディレクトリ・ホームディレクトリの取得は WASI にないため、呼び出し位置を示す `SHK-B001` になります。これらの操作を囲む `Task.join` や `Task.timeout`、小文字への変換を使う `fs.glob` も使えません。操作ごとの対応と理由は [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) にまとめています。
+プロセスの起動、シグナル、ホスト名・PID・作業ディレクトリ・ホームディレクトリの取得は WASI にないため、呼び出し位置を示す `SHK-B001` になります。これらの操作を囲む `Task.join` や `Task.timeout` も使えません。操作ごとの対応と理由は [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) にまとめています。
 
 ## WASI 0.2 の HTTP ハンドラー
 
@@ -188,17 +207,17 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 | ホスト機能 / エフェクト | インタプリタ | ネイティブ AOT | WASM (WASI P1) | WASI P2 | Wasm-GC | JavaScript | Playground | Browser / Component |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 純粋計算・全 29 組み込み型・自動微分 | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (プレリュード13型) | ✅ | ✅ | ⚠️ (Core) |
+| 純粋計算・全 29 組み込み型・自動微分 | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (Core) | ✅ | ✅ | ⚠️ (Core) |
 | `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (ライブラリ純粋) |
 | `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ⚠️ (await) | ❌ | ✅ | ✅ | ⚠️ (同期エクスポート) |
 | `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
 | `Atomic` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
 | `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ⚠️ (`shiki:json`, 動的 `Value`) | ✅ | ✅ | ❌ |
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ (`formats`) |
-| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ❌ | ✅ | ✅ | ❌ (`calendar`) |
-| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo 機能) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ⚠️ (`std.crypto`) | ⚠️ (`std.crypto`) | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
-| `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ | ✅ | ❌ (Cargo 機能) |
+| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️（暦計算） | ✅ | ✅ | ❌ (`calendar`) |
+| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo 機能) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️（`Random.bytes` 以外） | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
@@ -213,7 +232,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 ## JWT の検証
 
-インタープリター、Native、WASI で `std.jwt` の RS256、ES256、EdDSA を検証できます。
+インタープリター、Native、WASI、Wasm-GC で `std.jwt` の RS256、ES256、EdDSA を検証できます。
 信頼する発行者から取得した JSON を `jwt.parse_jwks(json)?` に渡します。
 `jwt.decode_header(token)?.kid` は未検証です。署名鍵は鍵種別、曲線、`alg`、`use`、指定された `kid` で絞り込み、1 本に決まる場合だけ使います。
 下の例では有効期限と発行時刻を必須にし、発行から 600 秒まで許可します。

@@ -1,0 +1,788 @@
+module compute_collections
+
+// Collection methods of the Wasm prelude (#643). Each keeps the results, the
+// order of its callbacks and the errors of the interpreter (`operations.rs`,
+// `cursor.rs`, `bulk.rs`, `graph.rs`).
+
+// Private and public functions of the shared prelude that this module writes
+// again. The shared ones build arrays with `push`, which copies its prefix on
+// Wasm, so they take quadratic time there.
+const REPLACED: Array[String] = ["merge_sort", "array_reverse", "array_concat", "array_retain", "array_from_fn", "array_unique", "array_sort_by_key", "iter_collect", "map_items", "map_for_items", "set_items"]
+
+// The shared prelude without the functions above, then the Wasm versions.
+pub fn library(shared: String) -> String {
+  let mut out = shared
+  for name in REPLACED { out = out.replace("fn " + name + "[", "fn shared_" + name + "[") }
+  out + SOURCE
+}
+
+const SOURCE: String = r"""
+
+// ---- Wasm: arrays filled in place ------------------------------------------
+
+// The emitter allocates here. An array of the final size is filled in place
+// through std_write, because `push` copies its prefix on this target.
+fn std_filled[T](n: Int, x: T) -> Array[T] { [x] }
+fn std_write[T](xs: Array[T], i: Int, x: T) -> Array[T] {
+  let mut out = xs
+  out[i] = x
+  out
+}
+
+// A growing array: the first `n` items of `xs`, which only its builder holds.
+fn std_append[T](xs: Array[T], n: Int, x: T) -> Array[T] {
+  if n < xs.len() { return std_write(xs, n, x) }
+  let mut out = std_filled(if n < 8 { 8 } else { 2 * n }, x)
+  for i in 0..<n { out = std_write(out, i, xs[i]) }
+  std_write(out, n, x)
+}
+fn std_taken[T](xs: Array[T], n: Int) -> Array[T] { if n == xs.len() { xs } else { range_of(xs, 0, n) } }
+
+// Stable. The comparisons happen in the order of the interpreter's merges.
+fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
+  let n = xs.len()
+  let mut src = xs
+  let mut size = 1
+  while size < n {
+    let mut out = std_filled(n, xs[0])
+    let mut at = 0
+    let mut lo = 0
+    while lo < n {
+      let mid = int_min(lo + size, n)
+      let hi = int_min(lo + 2 * size, n)
+      let mut i = lo
+      let mut j = mid
+      while i < mid || j < hi {
+        if j >= hi || (i < mid && cmp(src[i], src[j]) <= 0) {
+          out = std_write(out, at, src[i])
+          i += 1
+        } else {
+          out = std_write(out, at, src[j])
+          j += 1
+        }
+        at += 1
+      }
+      lo = hi
+    }
+    src = out
+    size = size * 2
+  }
+  src
+}
+
+pub fn array_reverse[T](xs: Array[T]) -> Array[T] {
+  let n = xs.len()
+  if n == 0 { return xs }
+  let mut out = std_filled(n, xs[0])
+  for i in 0..<n { out = std_write(out, i, xs[n - 1 - i]) }
+  out
+}
+
+pub fn array_concat[T](xs: Array[T], ys: Array[T]) -> Array[T] {
+  let n = xs.len()
+  let m = ys.len()
+  if m == 0 { return xs }
+  if n == 0 { return ys }
+  let mut out = std_filled(n + m, xs[0])
+  for i in 0..<n { out = std_write(out, i, xs[i]) }
+  for i in 0..<m { out = std_write(out, n + i, ys[i]) }
+  out
+}
+
+pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool) -> Array[T] {
+  let mut out: Array[T] = []
+  let mut n = 0
+  for x in xs {
+    if f(x) {
+      out = std_append(out, n, x)
+      n += 1
+    }
+  }
+  std_taken(out, n)
+}
+
+pub fn array_from_fn[T](n: Int, f: fn(Int) -> T) -> WgOr[Array[T]] {
+  if n < 0 || n > 16777216 { return WgFail("SHK-R007 invalid array length: expected 0..=16777216") }
+  if n == 0 { return WgOk([]) }
+  let first = f(0)
+  let mut out = std_write(std_filled(n, first), 0, first)
+  for i in 1..<n { out = std_write(out, i, f(i)) }
+  WgOk(out)
+}
+
+pub fn array_sort_by_key[T, K](xs: Array[T], f: fn(T) -> K) -> Array[T] {
+  let sorted = merge_sort(array_keyed(xs, f), fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) })
+  array_values(sorted)
+}
+
+fn array_keyed[T, K](xs: Array[T], f: fn(T) -> K) -> Array[(K, T)] {
+  let n = xs.len()
+  if n == 0 { return [] }
+  let first = (f(xs[0]), xs[0])
+  let mut out = std_write(std_filled(n, first), 0, first)
+  for i in 1..<n { out = std_write(out, i, (f(xs[i]), xs[i])) }
+  out
+}
+
+fn array_values[K, T](pairs: Array[(K, T)]) -> Array[T] {
+  let n = pairs.len()
+  if n == 0 { return [] }
+  let mut out = std_filled(n, pairs[0].1)
+  for i in 0..<n { out = std_write(out, i, pairs[i].1) }
+  out
+}
+
+pub fn iter_collect[T](it: WgIter[T]) -> Array[T] {
+  let mut out: Array[T] = []
+  let mut n = 0
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        out = std_append(out, n, x)
+        n += 1
+        cur = rest
+      },
+      None => { return std_taken(out, n) },
+    }
+  }
+  out
+}
+
+// The items before `at` are filled. Returns the array and the next place.
+fn tree_fill_keys[K, V](t: WgTree[K, V], out: Array[K], at: Int) -> Array[K] {
+  match t {
+    WgEmpty => out,
+    WgNode(_, _, k, _, l, r) => {
+      let i = at + size(l)
+      tree_fill_keys(r, std_write(tree_fill_keys(l, out, at), i, k), i + 1)
+    },
+  }
+}
+fn tree_fill_items[K, V](t: WgTree[K, V], out: Array[(K, V)], at: Int) -> Array[(K, V)] {
+  match t {
+    WgEmpty => out,
+    WgNode(_, _, k, v, l, r) => {
+      let i = at + size(l)
+      tree_fill_items(r, std_write(tree_fill_items(l, out, at), i, (k, v)), i + 1)
+    },
+  }
+}
+fn tree_all_keys[K, V](t: WgTree[K, V]) -> Array[K] {
+  match t { WgEmpty => [], WgNode(_, n, k, _, _, _) => tree_fill_keys(t, std_filled(n, k), 0) }
+}
+pub fn map_items[K, V](m: WgMap[K, V]) -> Array[(K, V)] {
+  match m.root { WgEmpty => [], WgNode(_, n, k, v, _, _) => tree_fill_items(m.root, std_filled(n, (k, v)), 0) }
+}
+pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { tree_all_keys(m.root) }
+pub fn set_items[T](s: WgSet[T]) -> Array[T] { tree_all_keys(s.root) }
+
+// ---- Wasm: more Array methods ----------------------------------------------
+
+// The first of each group of items equal under `==`. lower.shiki picks the
+// variant: the order of a set agrees with `==` unless the item holds a float,
+// where a NaN equals nothing and both zeros are one value.
+pub fn array_unique[T](xs: Array[T]) -> Array[T] { array_unique_by_key(xs, fn(x: T) { x }) }
+pub fn array_unique_float(xs: Array[F64]) -> Array[F64] { array_unique_by_key_float(xs, fn(x: F64) { x }) }
+pub fn array_unique_scan[T](xs: Array[T]) -> Array[T] { array_unique_by_key_scan(xs, fn(x: T) { x }) }
+pub fn array_unique_by_key[T, K](xs: Array[T], f: fn(T) -> K) -> Array[T] {
+  let mut seen: WgSet[K] = WgSet { root: WgEmpty }
+  let mut out: Array[T] = []
+  let mut n = 0
+  for (k, x) in array_keyed(xs, f) {
+    if !set_contains(seen, k) {
+      seen = set_insert(seen, k)
+      out = std_append(out, n, x)
+      n += 1
+    }
+  }
+  std_taken(out, n)
+}
+pub fn array_unique_by_key_float[T](xs: Array[T], f: fn(T) -> F64) -> Array[T] {
+  let mut seen: WgSet[F64] = WgSet { root: WgEmpty }
+  let mut out: Array[T] = []
+  let mut n = 0
+  for (k, x) in array_keyed(xs, f) {
+    let key = k + 0.0
+    if key != key || !set_contains(seen, key) {
+      if key == key { seen = set_insert(seen, key) }
+      out = std_append(out, n, x)
+      n += 1
+    }
+  }
+  std_taken(out, n)
+}
+pub fn array_unique_by_key_scan[T, K](xs: Array[T], f: fn(T) -> K) -> Array[T] {
+  let mut keys: Array[K] = []
+  let mut out: Array[T] = []
+  let mut n = 0
+  for (k, x) in array_keyed(xs, f) {
+    let mut fresh = true
+    for i in 0..<n {
+      if intrinsic_value_eq(keys[i], k) { fresh = false }
+    }
+    if fresh {
+      keys = std_append(keys, n, k)
+      out = std_append(out, n, x)
+      n += 1
+    }
+  }
+  std_taken(out, n)
+}
+
+pub fn array_dedup[T](xs: Array[T]) -> Array[T] {
+  let mut out: Array[T] = []
+  let mut n = 0
+  for i in 0..<xs.len() {
+    if i == 0 || !intrinsic_value_eq(xs[i - 1], xs[i]) {
+      out = std_append(out, n, xs[i])
+      n += 1
+    }
+  }
+  std_taken(out, n)
+}
+pub fn array_dedup_by_key[T, K](xs: Array[T], f: fn(T) -> K) -> Array[T] {
+  let pairs = array_keyed(xs, f)
+  let mut out: Array[T] = []
+  let mut n = 0
+  for i in 0..<pairs.len() {
+    if i == 0 || !intrinsic_value_eq(pairs[i - 1].0, pairs[i].0) {
+      out = std_append(out, n, xs[i])
+      n += 1
+    }
+  }
+  std_taken(out, n)
+}
+// Runs of consecutive items with equal keys.
+pub fn array_group_by_key[T, K](xs: Array[T], f: fn(T) -> K) -> Array[(K, Array[T])] {
+  let pairs = array_keyed(xs, f)
+  let size = pairs.len()
+  let mut out: Array[(K, Array[T])] = []
+  let mut n = 0
+  let mut from = 0
+  for i in 1..=size {
+    if i == size || !intrinsic_value_eq(pairs[from].0, pairs[i].0) {
+      out = std_append(out, n, (pairs[from].0, range_of(xs, from, i)))
+      n += 1
+      from = i
+    }
+  }
+  std_taken(out, n)
+}
+pub fn array_partition[T](xs: Array[T], f: fn(T) -> Bool) -> (Array[T], Array[T]) {
+  let mut yes: Array[T] = []
+  let mut no: Array[T] = []
+  let mut n = 0
+  for i in 0..<xs.len() {
+    if f(xs[i]) {
+      yes = std_append(yes, n, xs[i])
+      n += 1
+    } else { no = std_append(no, i - n, xs[i]) }
+  }
+  (std_taken(yes, n), std_taken(no, xs.len() - n))
+}
+
+fn array_pieces[T](xs: Array[T], width: Int, step: Int, count: Int) -> Array[Array[T]] {
+  if count <= 0 { return [] }
+  let mut out: Array[Array[T]] = std_filled(count, xs)
+  for i in 0..<count { out = std_write(out, i, range_of(xs, i * step, int_min(i * step + width, xs.len()))) }
+  out
+}
+pub fn array_chunks[T](xs: Array[T], width: Int) -> WgOr[Array[Array[T]]] {
+  if width <= 0 { return count_error("chunks") }
+  let n = xs.len()
+  let w = int_min(width, n)
+  WgOk(array_pieces(xs, w, w, if n == 0 { 0 } else { (n - 1) / w + 1 }))
+}
+pub fn array_chunks_exact[T](xs: Array[T], width: Int) -> WgOr[Array[Array[T]]] {
+  if width <= 0 { count_error("chunks_exact") } else { WgOk(array_pieces(xs, width, width, xs.len() / width)) }
+}
+pub fn array_windows[T](xs: Array[T], width: Int) -> WgOr[Array[Array[T]]] {
+  if width <= 0 { return count_error("windows") }
+  let count = if width > xs.len() { 0 } else { xs.len() - width + 1 }
+  if count * width > 1048576 { return WgFail("SHK-R005 window output exceeds element limit") }
+  WgOk(array_pieces(xs, width, 1, count))
+}
+pub fn array_split_at[T](xs: Array[T], i: Int) -> WgOr[(Array[T], Array[T])] {
+  let n = xs.len()
+  if i < 0 || i > n { return WgFail("SHK-R007 index " + int_to_string(i) + " out of bounds for length " + int_to_string(n)) }
+  WgOk((range_of(xs, 0, i), range_of(xs, i, n)))
+}
+pub fn array_rotate_left[T](xs: Array[T], k: Int) -> Array[T] {
+  let n = xs.len()
+  if n == 0 { return xs }
+  let at = (k % n + n) % n
+  array_concat(range_of(xs, at, n), range_of(xs, 0, at))
+}
+pub fn array_rotate_right[T](xs: Array[T], k: Int) -> Array[T] {
+  let n = xs.len()
+  if n == 0 { xs } else { array_rotate_left(xs, n - (k % n + n) % n) }
+}
+pub fn array_fill[T](xs: Array[T], x: T) -> Array[T] {
+  let n = xs.len()
+  if n == 0 { return xs }
+  let mut out = std_filled(n, x)
+  for i in 0..<n { out = std_write(out, i, x) }
+  out
+}
+fn array_matches[T](xs: Array[T], at: Int, ys: Array[T]) -> Bool {
+  if at < 0 || at + ys.len() > xs.len() { return false }
+  for i in 0..<ys.len() {
+    if !intrinsic_value_eq(xs[at + i], ys[i]) { return false }
+  }
+  true
+}
+pub fn array_starts_with[T](xs: Array[T], ys: Array[T]) -> Bool { array_matches(xs, 0, ys) }
+pub fn array_ends_with[T](xs: Array[T], ys: Array[T]) -> Bool { array_matches(xs, xs.len() - ys.len(), ys) }
+pub fn array_last_index_of[T](xs: Array[T], x: T) -> Option[Int] {
+  let mut i = xs.len() - 1
+  while i >= 0 {
+    if intrinsic_value_eq(xs[i], x) { return Some(i) }
+    i -= 1
+  }
+  None
+}
+pub fn array_is_sorted[T](xs: Array[T]) -> Bool {
+  for i in 1..<xs.len() {
+    if intrinsic_value_cmp(xs[i - 1], xs[i]) > 0 { return false }
+  }
+  true
+}
+// Equal items are adjacent once sorted, unless a float inside a larger item
+// decides the order between two zeros: array_is_permutation_of_scan.
+pub fn array_is_permutation_of[T](xs: Array[T], ys: Array[T]) -> Bool {
+  if xs.len() != ys.len() { return false }
+  let order = fn(a: T, b: T) { intrinsic_value_cmp(a, b) }
+  array_matches(merge_sort(xs, order), 0, merge_sort(ys, order))
+}
+pub fn array_is_permutation_of_scan[T](xs: Array[T], ys: Array[T]) -> Bool {
+  let n = xs.len()
+  if n != ys.len() { return false }
+  if n == 0 { return true }
+  let mut used = std_filled(n, false)
+  for x in xs {
+    let mut found = false
+    for i in 0..<n {
+      if !found && !used[i] && intrinsic_value_eq(x, ys[i]) {
+        used = std_write(used, i, true)
+        found = true
+      }
+    }
+    if !found { return false }
+  }
+  true
+}
+
+// The best `k` items: stable, so equal keys keep the order of the input.
+fn array_best[T, K](op: String, xs: Array[T], k: Int, f: fn(T) -> K, top: Bool) -> WgOr[Array[T]] {
+  if k < 0 { return count_error(op) }
+  if k == 0 { return WgOk([]) }
+  let order = if top { fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(b.0, a.0) } } else { fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) } }
+  let sorted = merge_sort(array_keyed(xs, f), order)
+  WgOk(array_values(range_of(sorted, 0, int_min(k, sorted.len()))))
+}
+pub fn array_top_k[T](xs: Array[T], k: Int) -> WgOr[Array[T]] { array_best("top_k", xs, k, fn(x: T) { x }, true) }
+pub fn array_bottom_k[T](xs: Array[T], k: Int) -> WgOr[Array[T]] { array_best("bottom_k", xs, k, fn(x: T) { x }, false) }
+pub fn array_top_k_by_key[T, K](xs: Array[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { array_best("top_k_by_key", xs, k, f, true) }
+pub fn array_bottom_k_by_key[T, K](xs: Array[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { array_best("bottom_k_by_key", xs, k, f, false) }
+
+// The items that the roots reach, in their own order (`graph.rs`).
+pub fn array_reachable[T](xs: Array[T], edges: Array[Array[Int]], roots: Array[Int]) -> Result[Array[T], String] {
+  let n = xs.len()
+  if n != edges.len() { return Err("expected one adjacency list per value") }
+  if n > 65536 { return Err("graph node limit exceeded") }
+  let mut remaining = 262144
+  for row in edges {
+    remaining -= row.len()
+    if remaining < 0 { return Err("graph edge limit exceeded") }
+    for i in row {
+      if i < 0 || i >= n { return Err("graph index out of range") }
+    }
+  }
+  if roots.len() > 65536 { return Err("graph root limit exceeded") }
+  for i in roots {
+    if i < 0 || i >= n { return Err("graph index out of range") }
+  }
+  if n == 0 { return Ok([]) }
+  let mut live = std_filled(n, false)
+  let mut work = std_filled(n, 0)
+  let mut count = 0
+  for i in roots {
+    if !live[i] {
+      live = std_write(live, i, true)
+      work = std_write(work, count, i)
+      count += 1
+    }
+  }
+  let mut at = 0
+  while at < count {
+    for i in edges[work[at]] {
+      if !live[i] {
+        live = std_write(live, i, true)
+        work = std_write(work, count, i)
+        count += 1
+      }
+    }
+    at += 1
+  }
+  let mut out = std_filled(count, xs[0])
+  let mut k = 0
+  for i in 0..<n {
+    if live[i] {
+      out = std_write(out, k, xs[i])
+      k += 1
+    }
+  }
+  Ok(out)
+}
+
+// ---- Wasm: bulk F64 kernels (ADR 0090) -------------------------------------
+
+fn lengths_differ[T](a: Int, b: Int) -> WgOr[T] { WgFail("SHK-R007 array lengths differ: " + int_to_string(a) + " and " + int_to_string(b)) }
+fn array_floats(n: Int, f: fn(Int) -> F64) -> Array[F64] {
+  if n == 0 { return [] }
+  let mut out = std_filled(n, 0.0)
+  for i in 0..<n { out = std_write(out, i, f(i)) }
+  out
+}
+fn array_with(xs: Array[F64], ys: Array[F64], f: fn(F64, F64) -> F64) -> WgOr[Array[F64]] {
+  let n = xs.len()
+  if n != ys.len() { return lengths_differ(n, ys.len()) }
+  WgOk(array_floats(n, fn(i: Int) { f(xs[i], ys[i]) }))
+}
+pub fn array_add(xs: Array[F64], ys: Array[F64]) -> WgOr[Array[F64]] { array_with(xs, ys, fn(a: F64, b: F64) { a + b }) }
+pub fn array_sub(xs: Array[F64], ys: Array[F64]) -> WgOr[Array[F64]] { array_with(xs, ys, fn(a: F64, b: F64) { a - b }) }
+pub fn array_mul(xs: Array[F64], ys: Array[F64]) -> WgOr[Array[F64]] { array_with(xs, ys, fn(a: F64, b: F64) { a * b }) }
+pub fn array_div(xs: Array[F64], ys: Array[F64]) -> WgOr[Array[F64]] { array_with(xs, ys, fn(a: F64, b: F64) { a / b }) }
+pub fn array_add_scaled(xs: Array[F64], k: F64, ys: Array[F64]) -> WgOr[Array[F64]] { array_with(xs, ys, fn(a: F64, b: F64) { a + k * b }) }
+pub fn array_scale(xs: Array[F64], k: F64) -> Array[F64] { array_floats(xs.len(), fn(i: Int) { xs[i] * k }) }
+pub fn array_select(mask: Array[Bool], xs: Array[F64], ys: Array[F64]) -> WgOr[Array[F64]] {
+  let n = xs.len()
+  if n != ys.len() { return lengths_differ(n, ys.len()) }
+  if n != mask.len() { return lengths_differ(mask.len(), n) }
+  WgOk(array_floats(n, fn(i: Int) { if mask[i] { xs[i] } else { ys[i] } }))
+}
+// `i + d`, or -1 outside 0..<n.
+fn grid_offset(i: Int, d: Int, n: Int) -> Int {
+  if d >= n || d <= -n { return -1 }
+  if i + d < n { int_max(i + d, -1) } else { -1 }
+}
+fn grid_error[T](nx: Int, n: Int) -> WgOr[T] { WgFail("SHK-R007 invalid grid width " + int_to_string(nx) + " for " + int_to_string(n) + " elements") }
+pub fn array_shift(xs: Array[F64], k: Int, fill: F64) -> Array[F64] {
+  let n = xs.len()
+  array_floats(n, fn(i: Int) {
+    let j = grid_offset(i, k, n)
+    if j < 0 { fill } else { xs[j] }
+  })
+}
+pub fn array_shift2d(xs: Array[F64], nx: Int, dx: Int, dy: Int, fill: F64) -> WgOr[Array[F64]] {
+  let n = xs.len()
+  if nx <= 0 || n % nx != 0 { return grid_error(nx, n) }
+  WgOk(array_floats(n, fn(i: Int) {
+    let r = grid_offset(i / nx, dy, n / nx)
+    let c = grid_offset(i % nx, dx, nx)
+    if r < 0 || c < 0 { fill } else { xs[r * nx + c] }
+  }))
+}
+pub fn array_roll2d(xs: Array[F64], nx: Int, dx: Int, dy: Int) -> WgOr[Array[F64]] {
+  let n = xs.len()
+  if nx <= 0 || n % nx != 0 { return grid_error(nx, n) }
+  if n == 0 { return WgOk([]) }
+  let ny = n / nx
+  let sx = (dx % nx + nx) % nx
+  let sy = (dy % ny + ny) % ny
+  WgOk(array_floats(n, fn(i: Int) { xs[(i / nx + sy) % ny * nx + (i % nx + sx) % nx] }))
+}
+pub fn array_stencil2d(xs: Array[F64], nx: Int, weights: Array[F64], fill: F64) -> WgOr[Array[F64]] {
+  let n = xs.len()
+  if nx <= 0 || n % nx != 0 { return grid_error(nx, n) }
+  if weights.len() != 9 { return WgFail("SHK-R007 expected 9 stencil weights, got " + int_to_string(weights.len())) }
+  let ny = n / nx
+  WgOk(array_floats(n, fn(i: Int) {
+    let x = i % nx
+    let y = i / nx
+    if x == 0 || y == 0 || x + 1 == nx || y + 1 == ny { return fill }
+    let mut sum = 0.0
+    let mut first = true
+    for k in 0..<9 {
+      if weights[k] != 0.0 {
+        let term = weights[k] * xs[i + (k / 3 - 1) * nx + k % 3 - 1]
+        sum = if first { term } else { sum + term }
+        first = false
+      }
+    }
+    sum
+  }))
+}
+
+// ---- Wasm: more Iterator methods -------------------------------------------
+
+// The count of an iterator whose bound is exact when it has one.
+pub fn iter_length[T](it: WgIter[T]) -> Int { if it.bound < 0 { iter_count(it) } else { it.bound } }
+pub fn iter_next[T](it: WgIter[T]) -> (Option[T], WgIter[T]) {
+  match iter_pull(it) { Some((x, rest)) => (Some(x), rest), None => (None, it) }
+}
+pub fn iter_sum_int(it: WgIter[Int]) -> WgOr[Int] {
+  let mut sum = 0
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        match int_checked_add(sum, x) { Some(n) => { sum = n }, None => return WgFail("SHK-R001 integer overflow") }
+        cur = rest
+      },
+      None => { return WgOk(sum) },
+    }
+  }
+  WgOk(sum)
+}
+pub fn iter_product_int(it: WgIter[Int]) -> WgOr[Int] {
+  let mut product = 1
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        match int_checked_mul(product, x) { Some(n) => { product = n }, None => return WgFail("SHK-R001 integer overflow") }
+        cur = rest
+      },
+      None => { return WgOk(product) },
+    }
+  }
+  WgOk(product)
+}
+pub fn iter_sum_f64(it: WgIter[F64]) -> F64 { iter_fold(it, 0.0, fn(a: F64, x: F64) { a + x }) }
+pub fn iter_sum_f32(it: WgIter[F32]) -> F32 { iter_fold(it, 0.0f32, fn(a: F32, x: F32) { a + x }) }
+pub fn iter_sum_f16(it: WgIter[F16]) -> F16 { iter_fold(it, (0.0).to_f16(), fn(a: F16, x: F16) { a + x }) }
+pub fn iter_product_f16(it: WgIter[F16]) -> F16 { iter_fold(it, (1.0).to_f16(), fn(a: F16, x: F16) { a * x }) }
+pub fn iter_sum_bf16(it: WgIter[BF16]) -> BF16 { iter_fold(it, (0.0).to_bf16(), fn(a: BF16, x: BF16) { a + x }) }
+pub fn iter_product_bf16(it: WgIter[BF16]) -> BF16 { iter_fold(it, (1.0).to_bf16(), fn(a: BF16, x: BF16) { a * x }) }
+pub fn iter_product_f32(it: WgIter[F32]) -> F32 { iter_fold(it, 1.0f32, fn(a: F32, x: F32) { a * x }) }
+pub fn iter_product_f64(it: WgIter[F64]) -> F64 { iter_fold(it, 1.0, fn(a: F64, x: F64) { a * x }) }
+
+pub fn iter_min[T](it: WgIter[T]) -> Option[T] { iter_reduce(it, fn(best: T, x: T) { if intrinsic_value_cmp(x, best) < 0 { x } else { best } }) }
+pub fn iter_max[T](it: WgIter[T]) -> Option[T] { iter_reduce(it, fn(best: T, x: T) { if intrinsic_value_cmp(x, best) > 0 { x } else { best } }) }
+pub fn iter_min_by[T](it: WgIter[T], f: fn(T, T) -> Int) -> Option[T] { iter_reduce(it, fn(best: T, x: T) { if f(x, best) < 0 { x } else { best } }) }
+pub fn iter_max_by[T](it: WgIter[T], f: fn(T, T) -> Int) -> Option[T] { iter_reduce(it, fn(best: T, x: T) { if f(x, best) > 0 { x } else { best } }) }
+
+pub fn iter_rfind[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[T] { iter_find(iter_rev(it), f) }
+pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
+  if let Some(back) = it.back {
+    if it.bound >= 0 {
+      return match iter_position(back(), f) { Some(i) => Some(it.bound - 1 - i), None => None }
+    }
+  }
+  let xs = iter_collect(it)
+  let mut i = xs.len() - 1
+  while i >= 0 {
+    if f(xs[i]) { return Some(i) }
+    i -= 1
+  }
+  None
+}
+
+pub fn iter_map_while[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> WgIter[U] {
+  iter_stage(it, fn() {
+    match iter_pull(it) {
+      Some((x, rest)) => match f(x) { Some(y) => Some((y, iter_map_while(rest, f))), None => None },
+      None => None,
+    }
+  })
+}
+pub fn iter_scan[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U) -> WgIter[U] {
+  iter_stage(it, fn() {
+    match iter_pull(it) {
+      Some((x, rest)) => {
+        let next = f(init, x)
+        Some((next, iter_scan(rest, next, f)))
+      },
+      None => None,
+    }
+  })
+}
+// Yields after `drop` items, then every `step`-th one.
+fn step_from[T](it: WgIter[T], drop: Int, step: Int, bound: Int) -> WgIter[T] {
+  WgIter {
+    next: fn() {
+      match skip_next(it, drop) {
+        Some((x, rest)) => Some((x, step_from(rest, step - 1, step, -1))),
+        None => None,
+      }
+    },
+    bound: bound,
+    back: None,
+  }
+}
+pub fn iter_step_by[T](it: WgIter[T], step: Int) -> WgOr[WgIter[T]] {
+  if step <= 0 { return count_error("step_by") }
+  WgOk(step_from(it, 0, step, if it.bound > 0 { (it.bound - 1) / step + 1 } else { it.bound }))
+}
+fn cycle_next[T](it: WgIter[T], all: WgIter[T]) -> Option[(T, WgIter[T])] {
+  match iter_pull(it) {
+    Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(rest, all) }))),
+    None => match iter_pull(all) {
+      Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(rest, all) }))),
+      None => None,
+    },
+  }
+}
+pub fn iter_cycle[T](it: WgIter[T]) -> WgIter[T] {
+  WgIter {
+    next: fn() {
+      match iter_pull(it) {
+        Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(rest, it) }))),
+        None => None,
+      }
+    },
+    bound: -1,
+    back: None,
+  }
+}
+fn separated_next[T](it: WgIter[T], separator: T) -> Option[(T, WgIter[T])] {
+  match iter_pull(it) {
+    Some((x, rest)) => Some((separator, iter_rest(fn() { Some((x, iter_rest(fn() { separated_next(rest, separator) }))) }))),
+    None => None,
+  }
+}
+pub fn iter_intersperse[T](it: WgIter[T], separator: T) -> WgIter[T] {
+  WgIter {
+    next: fn() {
+      match iter_pull(it) {
+        Some((x, rest)) => Some((x, iter_rest(fn() { separated_next(rest, separator) }))),
+        None => None,
+      }
+    },
+    bound: if it.bound > 0 && it.bound <= 4611686018427387904 { it.bound + (it.bound - 1) } else { it.bound },
+    back: None,
+  }
+}
+
+pub fn iter_try_fold[T, U, E](it: WgIter[T], init: U, f: fn(U, T) -> Result[U, E]) -> Result[U, E] {
+  let mut acc = init
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        match f(acc, x) { Ok(next) => { acc = next }, Err(e) => return Err(e) }
+        cur = rest
+      },
+      None => { return Ok(acc) },
+    }
+  }
+  Ok(acc)
+}
+pub fn iter_try_for_each[T, E](it: WgIter[T], f: fn(T) -> Result[Unit, E]) -> Result[Unit, E] {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if let Err(e) = f(x) { return Err(e) }
+        cur = rest
+      },
+      None => { return Ok(()) },
+    }
+  }
+  Ok(())
+}
+pub fn iter_unzip[A, B](it: WgIter[(A, B)]) -> (Array[A], Array[B]) {
+  let pairs = iter_collect(it)
+  let n = pairs.len()
+  if n == 0 { return ([], []) }
+  let mut left = std_filled(n, pairs[0].0)
+  for i in 0..<n { left = std_write(left, i, pairs[i].0) }
+  (left, array_values(pairs))
+}
+pub fn iter_to_sorted_map[K, V](it: WgIter[(K, V)]) -> WgMap[K, V] {
+  let mut out: WgMap[K, V] = WgMap { root: WgEmpty }
+  for (k, v) in iter_collect(it) { out = map_put(out, k, v) }
+  out
+}
+pub fn iter_group_by_key[T, K](it: WgIter[T], f: fn(T) -> K) -> Array[(K, Array[T])] { array_group_by_key(iter_collect(it), f) }
+// `k = 0` reads no input.
+fn iter_best[T](op: String, it: WgIter[T], k: Int, f: fn(Array[T]) -> WgOr[Array[T]]) -> WgOr[Array[T]] {
+  if k < 0 { count_error(op) } else if k == 0 { WgOk([]) } else { f(iter_collect(it)) }
+}
+pub fn iter_top_k[T](it: WgIter[T], k: Int) -> WgOr[Array[T]] { iter_best("top_k", it, k, fn(xs: Array[T]) { array_top_k(xs, k) }) }
+pub fn iter_bottom_k[T](it: WgIter[T], k: Int) -> WgOr[Array[T]] { iter_best("bottom_k", it, k, fn(xs: Array[T]) { array_bottom_k(xs, k) }) }
+pub fn iter_top_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { iter_best("top_k_by_key", it, k, fn(xs: Array[T]) { array_top_k_by_key(xs, k, f) }) }
+pub fn iter_bottom_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { iter_best("bottom_k_by_key", it, k, fn(xs: Array[T]) { array_bottom_k_by_key(xs, k, f) }) }
+
+fn heap_of[T](h: WgOrderHeap[T], it: WgIter[T]) -> WgOrderHeap[T] { WgOrderHeap { order: h.order, items: merge_sort(iter_collect(it), h.order) } }
+pub fn iter_to_min_heap[T](it: WgIter[T]) -> WgOrderHeap[T] { heap_of(orderheap_min(), it) }
+pub fn iter_to_max_heap[T](it: WgIter[T]) -> WgOrderHeap[T] { heap_of(orderheap_max(), it) }
+pub fn iter_to_min_heap_by_key[T, K](it: WgIter[T], key: fn(T) -> K) -> WgOrderHeap[T] { heap_of(orderheap_min_by_key(key), it) }
+pub fn iter_to_max_heap_by_key[T, K](it: WgIter[T], key: fn(T) -> K) -> WgOrderHeap[T] { heap_of(orderheap_max_by_key(key), it) }
+
+pub fn iter_collect_string_text(it: WgIter[String]) -> String {
+  let mut out = ""
+  for s in iter_collect(it) { out = out + s }
+  out
+}
+
+// ---- Wasm: more Map, Set, Option and Result methods ------------------------
+
+fn tree_between[K, V](t: WgTree[K, V], lo: K, hi: K, last: Bool) -> Array[(K, V)] {
+  let all: WgMap[K, V] = WgMap { root: t }
+  array_retain(map_items(all), fn(p: (K, V)) {
+    let d = tree_order(p.0, hi)
+    tree_order(p.0, lo) >= 0 && (d < 0 || last && d == 0)
+  })
+}
+fn tree_order[K](a: K, b: K) -> Int { intrinsic_value_cmp(a, b) }
+fn between[T](xs: Array[T], n: Int) -> WgIter[T] {
+  let it = array_iter(xs)
+  WgIter { next: it.next, bound: if xs.len() == 0 { 0 } else { n }, back: None }
+}
+pub fn map_range[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { between(tree_between(m.root, lo, hi, false), map_len(m)) }
+pub fn map_range_inclusive[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { between(tree_between(m.root, lo, hi, true), map_len(m)) }
+fn set_between[T](s: WgSet[T], lo: T, hi: T, last: Bool) -> WgIter[T] {
+  let mut out: Array[T] = []
+  let mut n = 0
+  for (k, _) in tree_between(s.root, lo, hi, last) {
+    out = std_append(out, n, k)
+    n += 1
+  }
+  between(std_taken(out, n), set_len(s))
+}
+pub fn set_range[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] { set_between(s, lo, hi, false) }
+pub fn set_range_inclusive[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] { set_between(s, lo, hi, true) }
+
+pub fn option_and[T, U](o: Option[T], other: Option[U]) -> Option[U] { match o { Some(_) => other, None => None } }
+pub fn option_map_or_else[T, U](o: Option[T], other: fn() -> U, f: fn(T) -> U) -> U { match o { Some(x) => f(x), None => other() } }
+pub fn option_xor[T](o: Option[T], other: Option[T]) -> Option[T] {
+  match o { Some(_) => match other { Some(_) => None, None => o }, None => other }
+}
+pub fn option_zip[T, U](o: Option[T], other: Option[U]) -> Option[(T, U)] {
+  match o { Some(x) => match other { Some(y) => Some((x, y)), None => None }, None => None }
+}
+pub fn option_flatten[T](o: Option[Option[T]]) -> Option[T] { match o { Some(x) => x, None => None } }
+pub fn option_transpose[T, E](o: Option[Result[T, E]]) -> Result[Option[T], E] {
+  match o { Some(r) => match r { Ok(x) => Ok(Some(x)), Err(e) => Err(e) }, None => Ok(None) }
+}
+pub fn result_and[T, U, E](r: Result[T, E], other: Result[U, E]) -> Result[U, E] { match r { Ok(_) => other, Err(e) => Err(e) } }
+pub fn result_or[T, E, U](r: Result[T, E], other: Result[T, U]) -> Result[T, U] { match r { Ok(x) => Ok(x), Err(_) => other } }
+pub fn result_map_or_else[T, E, U](r: Result[T, E], other: fn(E) -> U, f: fn(T) -> U) -> U { match r { Ok(x) => f(x), Err(e) => other(e) } }
+pub fn result_iter[T, E](r: Result[T, E]) -> WgIter[T] { match r { Ok(x) => array_iter([x]), Err(_) => array_iter([]) } }
+pub fn result_flatten[T, E](r: Result[Result[T, E], E]) -> Result[T, E] { match r { Ok(x) => x, Err(e) => Err(e) } }
+pub fn result_transpose[T, E](r: Result[Option[T], E]) -> Option[Result[T, E]] {
+  match r { Ok(o) => match o { Some(x) => Some(Ok(x)), None => None }, Err(e) => Some(Err(e)) }
+}
+
+// ---- Wasm: orders through `Ord` (ADR 0104) and std.order -------------------
+
+// lower.shiki builds the order of a type that holds a source `cmp` from these.
+pub fn order_then(first: Int, second: Int) -> Int { if first != 0 { first } else { second } }
+pub fn order_array[T](a: Array[T], b: Array[T]) -> Int {
+  let n = int_min(a.len(), b.len())
+  for i in 0..<n {
+    let d = intrinsic_value_cmp(a[i], b[i])
+    if d != 0 { return d }
+  }
+  a.len() - b.len()
+}
+pub fn order_option[T](a: Option[T], b: Option[T]) -> Int {
+  match a {
+    Some(x) => match b { Some(y) => intrinsic_value_cmp(x, y), None => 1 },
+    None => match b { Some(_) => -1, None => 0 },
+  }
+}
+"""

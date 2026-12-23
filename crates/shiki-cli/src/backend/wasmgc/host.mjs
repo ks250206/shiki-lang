@@ -10,6 +10,7 @@ import {
 import { createJsonHost } from "./json.mjs";
 import { createRegexHost } from "./regex.mjs";
 import { createCryptoHost } from "./crypto.mjs";
+import { COMPUTE_CAPABILITIES, createComputeHost } from "./compute.mjs";
 
 const UTF8_ENC = new TextEncoder();
 // `ignoreBOM: true` ensures leading U+FEFF is preserved verbatim across UTF-8 bridge.
@@ -65,6 +66,8 @@ export function requiredCapabilities(module) {
       json: modules.has("shiki:json"),
       regex: modules.has("shiki:regex"),
       crypto: modules.has("shiki:crypto"),
+      // The other compute domains (ADR 0357) appear only when they are needed.
+      ...Object.fromEntries(COMPUTE_CAPABILITIES.filter(name => modules.has("shiki:" + name)).map(name => [name, true])),
       math: hostNames.has("math"),
       jsStringBuiltins,
     },
@@ -116,8 +119,7 @@ export function createHost(options = {}) {
   const writeErr = options.stderr ?? (() => {});
   const permissions = {
     json: true,
-    regex: true,
-    crypto: true,
+    ...Object.fromEntries(COMPUTE_CAPABILITIES.map(name => [name, true])),
     ...(options.permissions ?? {}),
   };
 
@@ -366,7 +368,7 @@ export function createHost(options = {}) {
       if (computed !== null && id >= 0) {
         site[4] = computed.slice(0, 8);
         site[5] = computed.slice(9);
-      } else if (site[4] === "SHK-R007") {
+      } else if (site[4] === "SHK-R007" && (site[5] === "index" || site[5] === "view")) {
         const what = site[5] === "view" ? "view " + a + "..<" + b : "index " + a;
         site[5] = what + " out of bounds for length " + length;
       }
@@ -378,6 +380,9 @@ export function createHost(options = {}) {
   if (permissions.json) imports["shiki:json"] = createJsonHost(bridge);
   if (permissions.regex) imports["shiki:regex"] = createRegexHost(bridge);
   if (permissions.crypto) imports["shiki:crypto"] = createCryptoHost(bridge);
+  for (const name of COMPUTE_CAPABILITIES) {
+    if (permissions[name]) imports["shiki:" + name] = { ...imports["shiki:" + name], ...createComputeHost(name) };
+  }
 
   return {
     imports,
@@ -439,9 +444,9 @@ export async function instantiate(source, options = {}) {
   const host = createHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
 
   // Enforce explicit host capability permissions before linking.
-  for (const [cap, ns] of [["json", "shiki:json"], ["regex", "shiki:regex"], ["crypto", "shiki:crypto"]]) {
+  for (const cap of ["json", ...COMPUTE_CAPABILITIES]) {
     if (capabilities[cap] && !host.permissions[cap]) {
-      throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability '${ns}'`);
+      throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability 'shiki:${cap}'`);
     }
   }
 

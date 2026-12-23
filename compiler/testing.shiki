@@ -82,8 +82,7 @@ pub fn needs_host(source: String) -> Bool {
   false
 }
 
-pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String) -> Result[Array[Int], resolve.Problem] {
-  let checked = check.check_package(sources)?
+pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String) -> Result[Array[Int], resolve.Problem] {
   let p = wasmgc.wasi_package(checked, true)?
   for f in p.functions {
     let id = f.function.signature.name

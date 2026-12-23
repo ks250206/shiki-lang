@@ -1,0 +1,73 @@
+// The text of values whose carrier on Wasm does not show their type, and
+// language features the standard modules need (#643).
+import std.exact
+
+struct P { b: I128, a: U64, c: Array[U64], d: U128, s: String, k: Char }
+struct T(U64, String)
+enum E { A(U64), B(I128, String), C, D(Array[E]) }
+struct Q[V] { v: V, w: Option[V] }
+struct R { a: Int = 5, b: Int = 8, invariant a <= b, }
+struct Tagged[V] { label: String, value: V, invariant !label.is_empty(), }
+
+fn text() effects { Console } {
+  let p = P { a: 5u64, b: -3i128, c: [1u64, 18446744073709551615u64], d: 7u128, s: "x\"", k: 'c' }
+  println(p)
+  println([E.A(3u64), E.B(4i128, "q"), E.C, E.D([E.A(1u64), E.C])])
+  println(Q { v: 9u64, w: None })
+  println(Q { v: 9, w: Some(2) })
+  println(T(4u64, "a"))
+  println((1u64, 2, "x", 'c', 5.0, p))
+  println((E.A(1u64) == E.A(1u64), E.A(1u64) == E.A(2u64)))
+  println(Set.new().insert(5u64).insert(18446744073709551615u64))
+  println(Map.new().insert("a", -7i128).insert("b", 3i128))
+  println([1u64, 2u64].iter().to_deque())
+  let half = (3.6).to_f16()
+  println((half, [half], Some(half), half + (0.1).to_f16()))
+  println([(1.5).to_f16(), (2.1).to_f16()].iter().sum())
+  println([(1.5).to_bf16(), (2.1).to_bf16()].iter().product())
+  println([(1.5).to_f32(), (2.1).to_f32()].iter().sum())
+  for x in [65504.0, 6.0e-8, 0.00006104, -0.0, 1.0 / 0.0] { println((x.to_f16(), x.to_bf16(), x.to_f32())) }
+  println(([1, 2].join(", "), [1.5, -0.0].join("|"), ['a', 'b'].join(""), [true, false].join(" ")))
+}
+
+fn powers() effects { Console } {
+  for x in [2, -3, 0, 1, -1, 10] {
+    println([0, 1, 2, 5, 13].iter().map(fn(y: Int) { x ** y }).collect())
+  }
+  println((2 ** 62, (-2) ** 63))
+  for x in [2.0, -0.0, 1.5, 0.1] {
+    println([0.0, -1.0, 0.5, 3.0, 100.5].iter().map(fn(y: F64) { (x ** y).to_bits() }).collect())
+  }
+}
+
+fn exact_numbers() -> Result[Unit, String] effects { Console } {
+  let a = exact.bigint("123456789012345678901234567890")?
+  let b = exact.bigint("-7")?
+  println((a + b, a - b, a * b, a / b, a % b, -a, a < b, a == a))
+  let mut c = a
+  c *= b
+  c += a
+  println(c)
+  let r = exact.rational("1/3")?
+  println((r + r, r * r, r / (r + r), r > r))
+  Ok(())
+}
+
+fn main() effects { Console } {
+  text()
+  powers()
+  println(exact_numbers())
+  println(R.default())
+  let t = Tagged { label: "x", value: [1, 2] }
+  println((t.label, t.value))
+  println("a,b".split(",") == ["a", "b"])
+  // More closures than one environment table once held.
+  let mut kept: Array[fn() -> Int] = []
+  let mut total = 0
+  for i in 0..<70000 {
+    let f = fn() { i }
+    total += f()
+    if i % 10000 == 0 { kept = kept.push(f) }
+  }
+  println((total, kept.iter().map(fn(f: fn() -> Int) { f() }).collect()))
+}

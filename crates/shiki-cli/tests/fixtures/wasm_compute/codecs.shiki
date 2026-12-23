@@ -1,0 +1,49 @@
+// The bytes of each encoder, and what each decoder makes of whole, cut and
+// damaged input, including its error text (#643, ADR 0357).
+import std.compress
+import std.hash
+import std.image
+
+fn sum(r: Result[Array[Int], String]) -> String {
+  match r { Ok(xs) => f"{xs.len()} {hash.crc32(xs)}", Err(e) => e }
+}
+
+fn picture(r: Result[image.Image, String]) -> String {
+  match r { Ok(im) => f"{im.width}x{im.height} {hash.crc32(im.pixels)}", Err(e) => e }
+}
+
+fn damaged(xs: Array[Int], step: Int) -> Array[Array[Int]] {
+  let mut out = [xs, []]
+  let mut i = 0
+  while i < xs.len() {
+    let mut ys = xs
+    ys[i] = (ys[i] * 7 + 113) % 256
+    out = out.push(ys)
+    out = out.push(xs[0..<i])
+    i += step
+  }
+  out.push(xs.push(0))
+}
+
+fn main() effects { Console } {
+  let mut data: Array[Int] = []
+  for i in 0..<3000 { data = data.push((i * i / 7 + i % 13) % 97) }
+  for input in [[], [7], Array.filled(2000, 9), data] {
+    let codecs = [
+      (compress.deflate_compress(input), fn(x: Array[Int]) { compress.deflate_decompress(x) }),
+      (compress.zlib_compress(input), fn(x: Array[Int]) { compress.zlib_decompress(x) }),
+      (compress.gzip_compress(input), fn(x: Array[Int]) { compress.gzip_decompress(x) }),
+      (compress.zstd_compress(input), fn(x: Array[Int]) { compress.zstd_decompress(x) }),
+    ]
+    for (packed, unpack) in codecs {
+      println(sum(packed))
+      let bytes = packed.unwrap()
+      for bad in damaged(bytes, 1 + bytes.len() / 40) { println(sum(unpack(bad))) }
+    }
+  }
+  let photo = image.rgb(30, 30, data[0..<2700]).unwrap()
+  for file in [image.png(photo).unwrap(), image.jpeg(photo).unwrap()] {
+    println(sum(Ok(file)))
+    for bad in damaged(file, 1 + file.len() / 60) { println(picture(image.decode(bad))) }
+  }
+}

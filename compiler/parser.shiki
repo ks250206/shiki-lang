@@ -4688,9 +4688,13 @@ fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
   shared
 }
 
-pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_with(source, []) }
+
+// `implicit` lists imports that the text does not write: (alias, path).
+pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
   let l = lexer.lex(source)
-  let initial = prepare(l)
+  let mut initial = prepare(l)
+  for (alias, _) in implicit { initial = Input { aliases: initial.aliases.insert(alias), ..initial } }
   let tree = checked(inspect_input(l, initial))?
   let shared = shared_tags(initial, tree.nodes)
   let mut p = Input { concrete: false, shared, ..initial }
@@ -5023,6 +5027,9 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
   for s in structs { declared = declared.push(s.name.text) }
   for e in enums { declared = declared.push(e.name.text) }
   for a in aliases { declared = declared.push(a.name.text) }
+  for (alias, path) in implicit {
+    imports = imports.push(ast.Import { path, alias: Name { text: alias, span: Span { start: 0, end: 0 } }, names: [], visibility: Visibility.Private })
+  }
   let layouts = layout.expand(declared, structs, arena, p.ts)?
   arena = layouts.arena
   functions = functions.concat(layouts.functions)

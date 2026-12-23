@@ -17,7 +17,7 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | **Cranelift JIT** | `--target jit` for `shiki run` / `shiki test` | In-process machine code | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Core IR including aggregates, views, closures, Console and plain tests. Unsupported inputs report `SHK-B001` ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)) |
 | **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Programs bundled with `shiki.wasm` also run in Node WASI. Direct commands can use granted directories and environment names. |
 | **WASI 0.2 component** | `--target wasip2` | Single `.wasm` Component | Wasmtime 51+ | AOT only. Commands and HTTP handlers can use `wasi:http` and `wasi:sockets` subject to policy. |
-| **Wasm-GC** | `--target wasm-gc` | AOT only, `.wasm` + ES host (`host.mjs`) | Node.js 24+, modern browsers, Cloudflare Workers, Deno, Bun | Experimental Core with scalars, `F64`, `Char`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup and Console; `wasm:js-string` (ON / auto polyfill / UTF-8 bridge OFF) and capability-gated `Json`, `Regex` and `Crypto` host boundaries; unmodified `std.geometry`, `std.graph`, `std.units`, `std.fsm`, `std.markdown`, `std.schema`, `std.serde`, `std.regex`, and `std.crypto` ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)) |
+| **Wasm-GC** | `--target wasm-gc` | AOT only, `.wasm` + ES host (`host.mjs`) | Node.js 24+, modern browsers, Cloudflare Workers, Deno, Bun | Experimental Core with scalars, `F64`, `Char`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup and Console; `wasm:js-string` (ON / auto polyfill / UTF-8 bridge OFF) and capability-gated `Json`, `Regex` and `Crypto` host boundaries; compute-only standard modules as described [below](#standard-library-on-wasm) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)) |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | Standalone ES module (`.mjs`), optional `.d.ts` | Node.js 24.2+, Deno, Bun, Browser | Pure compute, `Json`/`Csv`/`Toml`/`Yaml`, `exact`, `regex`, `time`, `hash`, `crypto`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, basic Node.js `Fs`/`Http.get`/`Cli.args` |
 | **[GPU](#gpu)** | `--target gpu` | Core VM / standalone binary | Metal, Vulkan, DX12 | GPU-enabled CLI and prebuilt provider for standalone builds |
 | **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES module / Wasm-GC + ES host | WebGPU with module workers and shared memory | Stage 2 Tensor, reverse-mode autodiff and inference |
@@ -85,9 +85,28 @@ For Node.js 24.2+ with a WebGPU provider, use `shiki run examples/tensor_grad.sh
 
 ## CPU tensors on Wasm
 
-`--target wasm-gc`, `wasm` and `wasip2` generate CPU tensors directly for `F16`, `BF16`, `F32` and `F64`. Constructors, arithmetic with tensors and scalars, `map`, activations, reductions, `softmax`, matrix products, `solve` and `least_squares` match the interpreter bit for bit, with two exceptions: scalar functions such as `x.exp()` that a `map` callback calls, and the bits of a NaN. Arithmetic that produces a NaN gives a NaN on every target, but the Wasm engine chooses its sign and payload. Operations that only move elements, and rounding to `F16` or `BF16`, keep the bits of an existing NaN. Each operation computes in `F64` and rounds once when it stores an element. Reductions such as `sum()` return `F64` and do not round between steps, even for `F32` tensors.
+`--target wasm-gc`, `wasm` and `wasip2` generate CPU tensors directly for `F16`, `BF16`, `F32` and `F64`. Constructors, arithmetic with tensors and scalars, `map`, activations, reductions, `softmax`, matrix products, `solve` and `least_squares` match the interpreter bit for bit, except for the bits of a NaN. Arithmetic that produces a NaN gives a NaN on every target, but the Wasm engine chooses its sign and payload. Operations that only move elements, and rounding to `F16` or `BF16`, keep the bits of an existing NaN. Each operation computes in `F64` and rounds once when it stores an element. Reductions such as `sum()` return `F64` and do not round between steps, even for `F32` tensors.
 
 Factorizations (`inverse`, `determinant`, `lu`, `cholesky`, `eigh`, `svd`), CSV and automatic differentiation are not supported yet. They report `SHK-B001` at the call. Without `--pipeline core`, `--target wasm` bundles the interpreter for programs that use them. [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) has the full support table.
+
+## Standard library on Wasm
+
+`wasm-gc`, `wasm` and `wasip2` generate the compute-only standard library directly. It covers strings and Unicode, `F64` math, printing and parsing, fixed-width and 128-bit integers, quantities and complex numbers, collections, the columnar data of `std.data`, `std.hash`, `std.crypto`, `std.exact`, `std.regex`, the calendar of `std.time`, `std.compress`, `std.image`, and in-memory Parquet, TIFF, NetCDF and Zarr. Results match the interpreter, including error messages. The one exception is the column of a runtime error inside an f-string.
+
+Most of this runs inside the module, including strings, math and columnar data. For the rest, `wasm` and `wasip2` link only the provider that a program reaches, and `wasm-gc` imports only the capability it uses, such as `shiki:compress` or `shiki:crypto`. One call to compression, cryptography, image or hash operations accepts up to 16 MiB. Native `std.compress` accepts 64 MiB.
+
+With `--pipeline core`, these features report `SHK-B001` at their position.
+
+- Typed `Json`, `Csv`, `Toml` and `Yaml`
+- The builtins `Linear.*`, `Cnn.*`, `Ai.*`, `Eis.*`, `Plot.*` and `Safetensors.*`
+- Automatic differentiation with `ad.*`
+- Newtypes, generators and bitfields
+
+`wasm-gc` and `wasip2` always report `SHK-B001` for them. `wasm` bundles the interpreter unless you pass `--pipeline core`.
+
+On these targets, `push` and `collect` copy the array for each element. Time grows with the square of the length, and 300,000 integers take several seconds.
+
+[ADR 0357](https://github.com/ks250206/shiki-lang/blob/main/specification/0357-wasm-compute-provider-policy.md) lists where each operation runs.
 
 ## Typed Wasm libraries
 
@@ -126,7 +145,7 @@ Use `create_root` for new files and directories, `modify_root` for rename and re
 
 The policy also accepts `temp` in `files`, `file_limit`, `timeout_ms` and `"system": ["platform"]`. Paths that are absolute or contain `..`, a backslash or `:` are rejected, and so are links that leave the granted directory.
 
-WASI cannot start processes, deliver signals or report the host name, PID, working directory or home directory. These calls are `SHK-B001` at their position. So are `Task.join` and `Task.timeout` around host operations, and `fs.glob`, which needs lowercase conversion. [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) lists each operation with the reason.
+WASI cannot start processes, deliver signals or report the host name, PID, working directory or home directory. These calls are `SHK-B001` at their position. So are `Task.join` and `Task.timeout` around host operations. [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) lists each operation with the reason.
 
 ## Serve a WASI 0.2 HTTP component
 
@@ -188,17 +207,17 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 
 | Capability / Effect | Interpreter | Native AOT | WASM (WASI P1) | WASI P2 | Wasm-GC | JavaScript | Playground | Browser / Component |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (13 prelude types) | ✅ | ✅ | ⚠️ (Core) |
+| Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (Core) | ✅ | ✅ | ⚠️ (Core) |
 | `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (pure exports) |
 | `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ⚠️ (await) | ❌ | ✅ | ✅ | ⚠️ (sync exports) |
 | `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
 | `Atomic` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
 | `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ⚠️ (`shiki:json`, dynamic `Value`) | ✅ | ✅ | ❌ |
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ (`formats`) |
-| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ❌ | ✅ | ✅ | ❌ (`calendar`) |
-| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo features) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ⚠️ (`std.crypto`) | ⚠️ (`std.crypto`) | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
-| `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
+| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️ (calendar) | ✅ | ✅ | ❌ (`calendar`) |
+| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo features) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️ (without `Random.bytes`) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo features) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
@@ -213,7 +232,7 @@ Native AOT builds on the Core route run the children of `Task` combinators concu
 
 ## Verifying JWTs
 
-The interpreter, native and WASI targets support RS256, ES256 and EdDSA in `std.jwt`.
+The interpreter, native, WASI and Wasm-GC targets support RS256, ES256 and EdDSA in `std.jwt`.
 Pass JSON from a trusted issuer to `jwt.parse_jwks(json)?`.
 Treat `jwt.decode_header(token)?.kid` as unverified. Exactly one signing key must match
 the key type, curve, optional `alg` and `use`, and any supplied `kid`.

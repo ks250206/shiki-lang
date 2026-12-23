@@ -1,0 +1,21 @@
+// Int methods at their edges (#643).
+fn main() effects { Console } {
+  let vs = [0, 1, -1, 2, 7, -8, 10, 12, 18, 63, 64, 100, 255, 256, -255, 1000, 65535, 4294967295, 4294967296, 1000000007, -1000000007, 3037000499, 3037000500, 9223372030926249001, 9007199254740993, -9007199254740993, 9007199254740995, 4611686018427387904, Int.MAX, Int.MAX - 1, Int.MAX - 511, Int.MAX - 512, Int.MIN, Int.MIN + 1, Int.MIN + 513, 999999999999999999, 1000000000000000000]
+  for a in vs {
+    println(f"{a} {a.isqrt()} {a.ilog2()} {a.ilog10()} {a.is_power_of_two()} {a.checked_neg()} {a.checked_abs()} {a.count_ones()} {a.count_zeros()} {a.leading_zeros()} {a.trailing_zeros()} {a.swap_bytes()} {a.signum()}")
+    for s in ["", "x", "X", "#x", "b", "#b", "o", "#010x", ",", "_", "_x", "+", "+,", ">22", "*<22", "^22", "022", "?", ".2f", "e", ",x", "é^30"] { println(f"{s}: {a.format(s)}") }
+    println(f"{a:x} {a:X} {a:b} {a:o} {a:020} {a:>20} {a:<20}|")
+    for m in ["RNE", "RNA", "RTP", "RTN", "RTZ"] { println(f"{m} {a.to_f64_round(m).to_bits()}") }
+    println(f"{a.to_u8()} {a.to_u16()} {a.to_u32()} {a.to_u64().is_some()} {a.to_i8()} {a.to_i16()} {a.to_i32()}")
+    for b in vs {
+      println(f"{a.abs_diff(b)} {a.gcd(b)} {a.lcm(b)} {a.saturating_add(b)} {a.saturating_sub(b)} {a.saturating_mul(b)} {a.wrapping_add(b)} {a.wrapping_sub(b)} {a.wrapping_mul(b)} {a.checked_add(b)} {a.checked_sub(b)} {a.checked_mul(b)} {a.checked_div(b)} {a.checked_rem(b)}")
+    }
+    for k in [0, 1, 5, 31, 63, 64, 65, -1, -70, Int.MIN, Int.MAX] { println(f"{a.rotate_left(k)} {a.rotate_right(k)} {a.checked_pow(k)}") }
+    for k in [0, 1, 31, 32, 63] { println(f"{a.bit(k)} {a.with_bit(k, true)} {a.with_bit(k, false)}") }
+  }
+  for x in [0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 2.4, 2.6, -2.4, 4503599627370495.5, 9007199254740991.0, 0.49999999999999994, 9223372036854774784.0, -9223372036854775808.0, 1.0e10] {
+    for m in ["RNE", "RNA", "RTP", "RTN", "RTZ"] { println(x.to_int_round(m)) }
+  }
+  println(3.pow(4))
+  println((-2).pow(63))
+}

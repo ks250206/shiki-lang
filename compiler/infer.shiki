@@ -1828,7 +1828,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if n.text == "Console.handle" || n.text == "Console.capture" {
     return handler(st, n, Ty.TyFn([Ty.TyString], Ty.TyUnit, Row { labels: ["Console"], ..types.pure() }), args)
   }
-  match st.g.statics.get(n.text) {
+  // `Calendar.parse(…)` reads like the static method of a type.
+  let dotted = if n.text.contains("@") && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) { n.text.replace("@", ".") } else { n.text }
+  match st.g.statics.get(dotted) {
     Some(t) => match t {
       Ty.TyFn(_, _, _) => {
         let (st, signature) = instantiate_builtin(st, t, if values.is_empty() { [] } else { [("T", values[0])] })
@@ -1914,6 +1916,12 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       let (next, source) = expr(st, args[0])?
       if conversion(next, target, source, fallible) {
         return Ok((next, if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
+      }
+    }
+    if target == Ty.TyString && !fallible && args.len() == 1 {
+      let (next, source) = expr(st, args[0])?
+      if res(next, source) == Ty.TyChar {
+        return Ok((next, target))
       }
     }
     let scalar = types.is_numeric(target) || target == Ty.TyBool || target == Ty.TyChar
@@ -2221,11 +2229,18 @@ fn best_builtin(st: St, receiver: Ty, name: String) -> Option[(resolve.Builtin, 
 // `types::Ty::ordered`: a type whose values sort.
 fn ordered(t: Ty) -> Bool {
   match t {
-    Ty.TyNamed(name, args) => name == types.TUPLE && !args.is_empty() && args.iter().all(fn(a: Ty) { ordered(a) }),
+    Ty.TyNamed(name, args) => (name == types.TUPLE || name == "std.order.Reverse") && !args.is_empty() && args.iter().all(fn(a: Ty) { ordered(a) }),
     Ty.TyArray(item) => ordered(item),
     Ty.TyOption(item) => ordered(item),
     _ => types.is_numeric(t) || t == Ty.TyChar || t == Ty.TyBool || t == Ty.TyString || t == Ty.TyStrView,
   }
+}
+
+// A type whose values `sorted`, `min` and `max` compare: an ordered key, or
+// a declared type with an `Ord` of its own, alone or in a tuple.
+fn sortable(st: St, t: Ty) -> Bool {
+  let tuple = match t { Ty.TyNamed(name, _) => name == types.TUPLE || name == "std.order.Reverse", _ => false }
+  ordered(t) || (if tuple { implemented(st, t, "Ord") } else { candidates(st, t).contains("Ord") })
 }
 
 // The built-in methods that `prelude::signature` offers only when the
@@ -2233,10 +2248,10 @@ fn ordered(t: Ty) -> Bool {
 fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
   match t {
     Ty.TyArray(item) => {
-      if name == "sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "sorted" && sortable(st, item) {
         return Some(types.function([], t))
       }
-      if name == "is_sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "is_sorted" && sortable(st, item) {
         return Some(types.function([], Ty.TyBool))
       }
       let joinable = item == Ty.TyString || item == Ty.TyChar || item == Ty.TyInt || item == Ty.TyF64 || item == Ty.TyBool
@@ -2251,9 +2266,13 @@ fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
       }
       None
     },
-    Ty.TyIter(item) => if (name == "min" || name == "max") && (ordered(item) || candidates(st, item).contains("Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
+    Ty.TyIter(item) => if (name == "min" || name == "max") && sortable(st, item) { Some(types.function([], Ty.TyOption(item))) } else { None },
     Ty.TyOption(inner) => match inner {
       Ty.TyOption(_) => if name == "flatten" { Some(types.function([], inner)) } else { None },
+      _ => None,
+    },
+    Ty.TyResult(inner, err) => match inner {
+      Ty.TyResult(_, same) => if name == "flatten" && same == err { Some(types.function([], inner)) } else { None },
       _ => None,
     },
     _ => None,
@@ -2871,6 +2890,8 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyNamed("Tensor", _) => name == "Display",
     Ty.TyNamed(q, args) if tensor.sized(t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
     Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
+    // An ordered key (ADR 0091).
+    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
     Ty.TyNamed(q, _) if ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q) => comparable,
     Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, name),
     Ty.TyResult(x, y) => sequence && implemented(st, x, name) && implemented(st, y, name),
@@ -3627,7 +3648,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     Ty.TyFixed(w) => w.starts_with("I"),
     Ty.TyNever => true,
     Ty.TyVar(_) => op == "-",
-    Ty.TyNamed(_, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf),
+    Ty.TyNamed(_, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf) || types.exact(leaf).is_some(),
     _ => false,
   }
   if !negatable && candidates(st, t).contains("Neg") {
@@ -4393,6 +4414,17 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
   if operator_name(op) != "" && candidates(st, t).contains(operator_name(op)) {
     let result = match t { Ty.TyParam(_) => projection(st, t, interface, "Output")?, _ => t }
     return Ok((witness(st, t, st.arena[right].span.end), result))
+  }
+  if let Some(kind) = types.exact(t) {
+    if kind == "decimal" && (op == "/" || op == "%") {
+      return Err(fail(st, st.arena[right].span, "SHK-T001", "operator '" + op + "' needs an explicit scale and rounding for std.exact.Decimal; use div(other, scale, rounding)"))
+    }
+    if ["+", "-", "*", "/"].contains(op) || op == "%" && kind == "bigint" {
+      return Ok((st, t))
+    }
+    if ["<", "<=", ">", ">="].contains(op) {
+      return Ok((st, Ty.TyBool))
+    }
   }
   let mut st = st
   let result = match op {
@@ -5360,13 +5392,20 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   }
   let (st, actual) = expect(st, c[c.len() - 1], rhs)?
   if op != "=" {
-    let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
+    let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved) || exact_compound(resolved, op)
     if !compound && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
       return Err(invalid(st, target.span, op, current))
     }
   }
   let st = if op == "=" { st } else { witness(st, resolved, st.arena[c[c.len() - 1]].span.end) }
   Ok((st, if diverges { Ty.TyNever } else { actual }))
+}
+
+fn exact_compound(t: Ty, op: String) -> Bool {
+  match types.exact(t) {
+    Some(kind) => ["+=", "-=", "*="].contains(op) || op == "/=" && kind != "decimal" || op == "%=" && kind == "bigint",
+    None => false,
+  }
 }
 
 // `m["a"] = 1` on a Map or Set names the method that makes the updated

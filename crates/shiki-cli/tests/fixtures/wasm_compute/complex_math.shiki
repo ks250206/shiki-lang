@@ -1,0 +1,41 @@
+// Every operation of Complex[F64] over special and pseudo-random values, by the
+// bits of its parts.
+fn bits(x: F64) -> String { x.to_bits().to_string() }
+fn parts(z: Complex[F64]) -> String { bits(z.real()) + "," + bits(z.imag()) }
+fn main() effects { Console } {
+  let special = [0.0, -0.0, 1.0, -1.5, 5e-324, 1e-310, 1e-160, 1e160, 1e300, -1e308, F64.INFINITY, -F64.INFINITY]
+  let mut zs: Array[Complex[F64]] = []
+  for x in special { for y in special { zs = zs.push(Complex(x, y)) } }
+  let mut seed = 12345
+  for i in 0..<120 {
+    let mut p: Array[F64] = []
+    for j in 0..<2 {
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      let m = seed.to_f64() / 2147483648.0 - 0.5
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      p = p.push(m * (10.0).powi(seed % 40 - 20))
+    }
+    zs = zs.push(Complex(p[0], p[1]))
+  }
+  for (i, z) in zs.iter().enumerate() {
+    println(f"{i} abs {bits(z.abs())} arg {bits(z.arg())} conj {parts(z.conj())} neg {parts(-z)}")
+    println(f"  sqrt {parts(z.sqrt())} exp {parts(z.exp())} ln {parts(z.ln())} inv {parts(z.inv())} norm {bits(z.norm_sq())}")
+    println(f"  sin {parts(z.sin())} cos {parts(z.cos())} tan {parts(z.tan())} sinh {parts(z.sinh())} cosh {parts(z.cosh())} tanh {parts(z.tanh())}")
+    println(f"  asin {parts(z.asin())} acos {parts(z.acos())} atan {parts(z.atan())}")
+    println(f"  real {parts(z * 1.7)} {parts(1.7 * z)} {parts(z / 1.7)} {parts(z.scale(0.3))}")
+    for k in 0..<12 {
+      let w = zs[(i * 7 + k * 23) % zs.len()]
+      println(f"  {parts(z + w)} {parts(z - w)} {parts(z * w)} {parts(z / w)} {parts(z.pow(w))}")
+    }
+  }
+  for (i, z) in zs.iter().enumerate() {
+    let (r, t) = z.to_polar()
+    println(f"{i} polar {bits(r)} {bits(t)} {parts(Complex.from_polar(r, t))} {parts(z.pow_real(1.3))} {z.approx_eq(z * 1.0000001, 1e-6, 0.0)}")
+  }
+  for n in [1, 2, 3, 8, 12, 31, 64] {
+    let part = zs[150..<150 + n]
+    match part.fft() { Ok(ys) => { for y in ys { println(parts(y)) }; println(ys.ifft().unwrap().iter().map(parts).collect()) }, Err(e) => println(e) }
+    let real = part.iter().map(fn(z: Complex[F64]) { z.real() }).collect()
+    match real.rfft() { Ok(ys) => { for y in ys { println(parts(y)) } }, Err(e) => println(e) }
+  }
+}

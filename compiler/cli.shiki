@@ -5,6 +5,7 @@ import prove
 import core_js
 import core_opt
 import wasmgc
+import compute_prelude
 import component
 import sourcemap
 import testing
@@ -53,10 +54,10 @@ fn requires_host(tree: ast.Program) -> Bool {
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  await gather(entry, docs, Map.new(), false, false, true)
+  await gather(entry, docs, Map.new(), false, false, false, true)
 }
 
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, wasm: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
   let cache = caching && await incremental.request(["enabled"]) == "yes"
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
@@ -86,19 +87,20 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
       let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync"].contains(key)
-      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if bundled { await Fs.read_text((if wasm { if providers { "\0wasi:" } else { "\0wasm:" } } else if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
+      let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
       let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
       trace_files = trace_files.push((path, source))
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
       let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
-      let saved = await incremental.read("imports " + key, digest)
+      let saved = if implicit.is_empty() { await incremental.read("imports " + key, digest) } else { "" }
       let imports = if saved != "" {
         if saved.starts_with("host") { host_syntax = true }
         saved.split("\0").iter().skip(1).collect()
       } else {
-        let tree = match parser.parse_syntax(parser.specialize_objects(source)) {
+        let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
           Ok(t) => t,
           Err(_) => if docs.is_empty() {
             break
@@ -108,7 +110,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
         let host = requires_host(tree)
         if host { host_syntax = true }
-        if cache { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
+        if cache && implicit.is_empty() { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
         paths
       }
       // The resolver appends the hidden import after the written ones.
@@ -390,6 +392,11 @@ pub fn needs_prelude(d: resolve.Problem) -> Bool {
   d.code == "SHK-B001" && (d.message == "unsupported Core prelude assertion_message" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 
+// Wasm lowers more builtin methods through its own prelude (#643).
+pub fn needs_wasm_prelude(d: resolve.Problem) -> Bool {
+  needs_prelude(d) || d.code == "SHK-B001" && d.message.contains(" intrinsic ") || d.code == "SHK-B001" && ["call ", "prelude ", "text ", "Deque[", "..<", "..=", "quantity method "].iter().any(fn(what: String) { d.message.starts_with("unsupported Core " + what) })
+}
+
 fn position(text: String, offset: Int) -> (Int, Int) {
   let mut line = 1
   let mut column = 1
@@ -589,10 +596,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let source = await testing.directory(root, primary)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
-      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false, true)?
+      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false, false, true)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, false, false, true)?
+      await gather(graph.entry, Map.new(), graph.roots, false, false, false, true)?
     }
     if targets == "native" && (await extended_host(package)) {
       return Ok(())
@@ -779,8 +786,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let root = parent(entry)
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
-    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false, false, true)?
+  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || wasi) && action != "check" && !bootstrap, (wasi || backend == "wasm-gc") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
@@ -878,11 +885,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !sample.is_empty() && wasi {
     let warmup = sample[1].to_int().ok_or("invalid warmup")?
     let iterations = sample[2].to_int().ok_or("invalid iterations")?
-    let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
+    let sampled = match await incremental.prepare(pkg.sources, pkg.parsed, "") { Ok((c, _)) => c, Err(d) => return Err(diagnostic(d, pkg.files, entry, json)) }
+    let bytes = match testing.wasi_bench(sampled, pkg.files, sample[0], warmup, iterations, disabled) {
       Ok(bs) => bs,
-      Err(d) if needs_prelude(d) => {
-        let prelude = ("<prelude>", await full_prelude()?)
-        testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
+      Err(d) if needs_wasm_prelude(d) => {
+        let prelude = compute_prelude.library(pkg.sources, await full_prelude()?, wasi)
+        let sampled = match await incremental.prepare(pkg.sources.push(prelude), pkg.parsed, "") { Ok((c, _)) => c, Err(e) => return Err(diagnostic(e, pkg.files.push(prelude), entry, json)) }
+        testing.wasi_bench(sampled, pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
       Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
     }
@@ -959,7 +968,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     None => false,
   }
   let initial = if numeric {
-    let lib = ("<prelude>", await full_prelude()?)
+    let shared = await full_prelude()?
+    let lib = if wasi || backend == "wasm-gc" { compute_prelude.library(pkg.sources, shared, wasi) } else { ("<prelude>", shared) }
     Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
     let lib = ("<prelude>", await Fs.read_text("\0parallel-prelude")?)
@@ -1011,9 +1021,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let generated = wasmgc.generate_checked(checked.unwrap(), wasi, if wasi { initial.files } else { [] }, trace_files, disabled)
       let bytes = match generated {
         Ok(value) => value,
-        Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await full_prelude()?)
-          let retry = wasmgc.generate_mode(pkg.sources.push(prelude), wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled)
+        Err(d) if needs_wasm_prelude(d) => {
+          let prelude = compute_prelude.library(pkg.sources, await full_prelude()?, wasi)
+          let retry = match await incremental.prepare(pkg.sources.push(prelude), pkg.parsed, "") {
+            Ok((c, _)) => wasmgc.generate_checked(c, wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled),
+            Err(e) => Err(e),
+          }
           match retry {
             Ok(value) => value,
             Err(e) => {
