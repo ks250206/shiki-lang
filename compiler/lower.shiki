@@ -4726,9 +4726,12 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
 
 // ADR 0364, section 4. A component library has no scheduler: each `await`
 // must finish before the next expression runs.
+pub fn confinement(what: String) -> String {
+  what + " is not available in a component library; an export of a WIT world can only await a permitted standard operation or a call of an async fn"
+}
+
 fn confined(at: ir.Span, what: String) -> Problem {
-  let rule = "an export of a WIT world can only await a permitted standard operation or a call of an async fn"
-  Problem { message: what + " is not available in a component library; " + rule, ..hir.reject(at, "") }
+  Problem { message: confinement(what), ..hir.reject(at, "") }
 }
 
 // Whether the world supplies a standard operation.
@@ -4821,11 +4824,20 @@ fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], 
     s = next
     vs[0] = c
     if name == "Io.write" && value_ty(cx, sources[1])? != Ty.String { entry += "_bytes" }
+    if cx.p.table.library && t.ends_with("ByteBuffer") && entry != "io_contents" { entry = "buffer" + entry.strip_prefix("io").unwrap() }
   }
   if name == "Fs.lines" && vs.len() > 1 {
     return Err(wasi_reject(here, "Fs.lines with an encoding: the WASI runtime decodes UTF-8 only"))
   }
-  if name == "Fs.csv" {
+  if name == "Fs.csv" && cx.p.table.library {
+    // A library has no formatter of its host.
+    entry = "fs_csv_codes"
+    for i in 1..<3 {
+      let (next, code) = emit(cx, s, at, Ty.Int, Op.Intrinsic("char.code", [vs[i]]))?
+      s = next
+      vs[i] = code
+    }
+  } else if name == "Fs.csv" {
     for i in 1..<3 {
       let (next, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [vs[i]]))?
       s = next

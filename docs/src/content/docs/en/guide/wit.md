@@ -197,7 +197,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 - **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps. A `record` can become a struct with an `invariant` in the same way. The rules also apply to values inside lists and other types. If such a struct has a field of the type `percent`, that field must be `Percent`. With a plain `U32`, the build stops with an error, because the rule would be lost. If you use `wit_types.shiki`, no dependency can have the alias `wit_types` or a module with this name that the program uses: the build stops with an error.
 - **Failures**: A call has no `Result` of its own, but a WIT `result` is an ordinary `Result`. If the host function fails, returns invalid data such as broken UTF-8 or an unknown case, or calls the same component instance again, the component traps and cannot be used afterwards.
 - **Unused imports**: The component only imports the functions that the program can call.
-- **WASI**: `wasi:*` interfaces cannot be called this way. They supply [the standard operations of Shiki](#using-clocks-files-and-http-through-wasi).
+- **WASI**: `wasi:*` interfaces cannot be called this way. They supply [the standard operations of Shiki](#using-clocks-files-and-http-through-wasi). The signatures of other imported and exported interfaces cannot use their types either.
 
 The module of an interface also contains its types:
 
@@ -274,8 +274,8 @@ wasmtime run -W gc=y,function-references=y,exceptions=y --dir notes::shiki-read 
 | `wasi:http/outgoing-handler` | `Http.get`, `Http.post`, `Http.request` | `http`, and `network` for numeric addresses |
 
 - **Grants**: Without `--policy`, every operation returns `Err("permission denied: …")`, clocks and random values included. The build embeds the grants, so a changed policy needs a new build. Paths in the policy are never embedded, and the directories do not have to exist during the build. Fields that a library cannot use, such as `environment`, are errors. A world without `wasi:*` rejects `--policy`.
-- **Directories**: The host supplies the directories under the names `shiki-read`, `shiki-create` and `shiki-modify`. The operation is denied if its directory is missing. With `files`, give the same directory for every permission.
-- **`async`**: The function is still a normal synchronous `func` in the WIT. Each `await` finishes before the next expression runs, so it can only apply to an operation of the table or to an `async fn` that uses one. `Task.*`, `Channel`, `Mutex`, `Semaphore`, async closures and async generators are errors. So is `async` in a function that reaches no such operation.
+- **Directories**: The host supplies the directories under the names `shiki-read`, `shiki-create` and `shiki-modify`. The operation is denied if its directory is missing. With `files`, give the same directory for every permission. `Fs.replace_text` and `Fs.replace_bytes` only create a missing file if `files` allows `create` and the host supplies `shiki-create` too.
+- **`async`**: The function is still a normal synchronous `func` in the WIT. Each `await` finishes before the next expression runs, so it can only apply to an operation of the table or to an `async fn` that uses one. `Task.*`, `Channel`, `Mutex`, `Semaphore`, async closures and async generators are errors. So is `async` in a function that calls no such operation. A buffer from `Io.buffer` stays in memory, so it does not count as one.
 - **Open files**: Files that are still open when the exported function returns are written and closed.
 - **Imports**: The component imports only the interfaces that the program uses, in the version of the world. An operation whose interface is missing in the world is an error that names the interface.
 

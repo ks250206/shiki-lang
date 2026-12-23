@@ -5,7 +5,9 @@
 //! `component.generate` replaces the bodies with import wrappers.
 use super::{Direction, FunctionRow, Interfaces, Item, Problem, Schema};
 use crate::{imports::parse_imports, lines::line_column};
-use shiki_interpreter::wit_schema::{Body, Named, Spelling, case_name, ident, type_name};
+use shiki_interpreter::wit_schema::{
+    Body, Definition, Named, Spelling, case_name, ident, type_name,
+};
 use shiki_syntax::{Kind as Token, Span};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -149,13 +151,8 @@ impl<'a> Search<'a> {
                         continue;
                     }
                     let definition = self.schema.definition(*named);
-                    if let Item::Interface(id) = &definition.owner
-                        && is_wasi(id)
-                    {
-                        return Some(format!(
-                            "{verb} the type '{}' of {id}, which only standard operations can use (#680)",
-                            definition.name
-                        ));
+                    if let Some(reason) = foreign(verb, &definition) {
+                        return Some(reason);
                     }
                     match &definition.body {
                         Body::Resource => return Some(resource(verb, &definition.name)),
@@ -194,12 +191,52 @@ impl<'a> Search<'a> {
     }
 }
 
+/// The rest of a sentence about a type that WASI declares.
+fn foreign(verb: &str, definition: &Definition) -> Option<String> {
+    let Item::Interface(id) = &definition.owner else {
+        return None;
+    };
+    is_wasi(id).then(|| {
+        format!(
+            "{verb} the type '{}' of {id}, which only standard operations can use (#680)",
+            definition.name
+        )
+    })
+}
+
+/// The same for the signature of an export, at any depth. The comparison with
+/// the Shiki function reports everything else.
+fn wasi_origin(schema: &Schema, ty: Spelling) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![(ty, "has")];
+    while let Some((ty, verb)) = stack.pop() {
+        let (parts, verb): (Vec<_>, _) = match &ty {
+            Spelling::Named(named) | Spelling::Handle(named) => {
+                if !seen.insert(*named) {
+                    continue;
+                }
+                let definition = schema.definition(*named);
+                if let Some(reason) = foreign(verb, &definition) {
+                    return Some(reason);
+                }
+                let alias = matches!(definition.body, Body::Alias(_));
+                let parts = definition.body.parts().into_iter().cloned().collect();
+                (parts, if alias { verb } else { "contains" })
+            }
+            ty => (ty.parts().into_iter().cloned().collect(), "contains"),
+        };
+        stack.extend(parts.into_iter().rev().map(|ty| (ty, verb)));
+    }
+    None
+}
+
 fn resource(verb: &str, name: &str) -> String {
     format!("{verb} the resource '{name}', which cannot cross the boundary yet (#679)")
 }
 
-/// Imports that this version cannot call. The world is rejected even if the
-/// program does not use them, so none is ever dropped without a message.
+/// Imports that this version cannot call, and exports with types of WASI. The
+/// world is rejected even if the program does not use an import, so none is
+/// ever dropped without a message.
 pub fn unsupported(schema: &Schema) -> Vec<Problem> {
     let mut problems = Vec::new();
     let mut search = Search::new(schema);
@@ -230,6 +267,23 @@ pub fn unsupported(schema: &Schema) -> Vec<Problem> {
                 "a parameter with the name of the function cannot appear beside the name 'panic'"
                     .into(),
             );
+        }
+    }
+    let exports = schema.functions.iter().filter(|f| {
+        f.key.direction == Direction::Export
+            && !matches!(&f.key.item, Item::Interface(id) if is_wasi(id))
+    });
+    for f in exports {
+        let (params, result) = schema.spelled(f);
+        let named = f.params.iter().zip(params);
+        let params = named.map(|(p, ty)| (&p.location, format!("parameter '{}'", p.name), ty));
+        for (location, what, ty) in params.chain(result.map(|ty| (&None, "the result".into(), ty)))
+        {
+            if let Some(reason) = wasi_origin(schema, ty) {
+                let location = location.clone().or_else(|| f.location.clone());
+                let message = format!("unsupported WIT {}: {what} {reason}", f.key);
+                problems.push(Problem::wit(location, message));
+            }
         }
     }
     problems

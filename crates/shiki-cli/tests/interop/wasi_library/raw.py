@@ -133,6 +133,10 @@ class Guest:
         start, count = struct.unpack("<II", self.read(at, 8))
         return [self.view(start + 8 * i) for i in range(count)]
 
+    def rows(self, at):
+        start, count = struct.unpack("<II", self.read(at, 8))
+        return [self.views(start + 8 * i) for i in range(count)]
+
     def idle(self):
         state = [self.word(at) for at in (CURSOR, STATE, SCRATCH, FLOOR)]
         assert state == [ARENA, 0, 0, 0], state
@@ -184,9 +188,11 @@ class Guest:
 
     def path_filestat_get(self, _root, _lookup, at, size, out):
         path = self.read(self.own(at, size), size).decode()
-        if path not in self.files:
+        folder = path == "."
+        if path not in self.files and not folder:
             return 44
-        self.write(self.own(out, 64), struct.pack("<QQB7xQQQQQ", 0, 0, 4, 1, len(self.files[path]), 0, 0, 0))
+        length = 0 if folder else len(self.files[path])
+        self.write(self.own(out, 64), struct.pack("<QQB7xQQQQQ", 0, 0, 3 if folder else 4, 1, length, 0, 0, 0))
         return 0
 
     def vector(self, vec):
@@ -208,6 +214,11 @@ class Guest:
         old = self.files[self.open[fd]].ljust(offset, b"\0")
         self.files[self.open[fd]] = old[:offset] + self.read(at, size) + old[offset + size :]
         self.write(self.own(out, 4), struct.pack("<I", size))
+        return 0
+
+    def path_rename(self, _root, at, size, _to, name, length):
+        path = self.read(self.own(at, size), size).decode()
+        self.files[self.read(self.own(name, length), length).decode()] = self.files.pop(path)
         return 0
 
     def fd_sync(self, _fd):
@@ -242,7 +253,7 @@ def number(guest):
 
 mixed = ("join", "") in [(n, "") for _, n in names]
 source = ("日本🫖 line\n" * 9000).encode()
-guest = Guest({"a.txt": source})
+guest = Guest({"a.txt": source, "t.csv": "日;1；'it''s'\n；''\n".encode()})
 large = ["é" * 40000, "", "b" * 70001]
 for turn in range(4):
     # The size of the texts and of the scratch data changes with the turn, so
@@ -263,6 +274,10 @@ for turn in range(4):
     assert guest.result("create", *guest.text("w"), *guest.texts(parts), 0) is None
     assert guest.files["w"].decode() == "".join(parts)
     guest.files.pop("w")
+    assert guest.result("replace", *guest.text("r"), *guest.text(parts[0]), 0) is None
+    assert guest.files["r"].decode() == parts[0]
+    rows = guest.result("csv", *guest.text("t.csv"), ord("；"), ord("'"), ok=guest.rows)
+    assert rows == [["日;1", "it's"], ["none", ""]], rows
     if mixed:
         joined = "-".join(parts)
         got = guest.result("mix", *guest.texts(parts), *guest.text("c0"), ok=guest.views)
@@ -276,6 +291,19 @@ for turn in range(4):
     if turn == 0:
         settled = guest.word(PAGES)
 assert guest.word(PAGES) == settled, (guest.word(PAGES), settled)
+
+# Many calls of the same size use the same pages.
+guest = Guest({"a.txt": source[:8995]})
+for turn in range(2000):
+    got = guest.result("big", *guest.texts(["é" * 5000, "b"]), 3000, ok=guest.views)
+    assert got == ["é" * 5000 + ";", "b;"], turn
+    assert guest.result("now", ok=number(guest)) == 1_700_000_000_123
+    if turn % 20 == 0:
+        assert guest.result("read", *guest.text("a.txt"), ok=guest.view) == source[:8995].decode()
+        guest.calls.clear()
+    if turn == 0:
+        settled = guest.size(), guest.word(PAGES)
+    assert (guest.size(), guest.word(PAGES)) == settled, turn
 
 
 # A trap inside the adapter poisons the instance and leaves the frame open.

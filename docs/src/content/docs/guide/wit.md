@@ -197,7 +197,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 - **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。同じように、`record` を `invariant` 付きの構造体にもできます。制約は、リストなどの中にある値にも適用されます。その構造体に `percent` 型のフィールドがあるときは、`Percent` と書きます。ただの `U32` にすると制約が失われるため、ビルドはエラーで止まります。`wit_types.shiki` を使う場合、依存パッケージの別名や、プログラムが使う依存パッケージのモジュール名に `wit_types` は使えず、ビルドはエラーで止まります。
 - **失敗**: 呼び出しの結果は、失敗に備えた `Result` では包まれません。WIT の `result` は普通の `Result` になります。ホストの関数が失敗したとき、壊れた UTF-8 や存在しないケースのような不正な値を返したとき、同じインスタンスを呼び返したときはトラップし、そのインスタンスは以後使えなくなります。
 - **使わない import**: 完成したコンポーネントが `import` するのは、プログラムから呼ばれる関数だけです。
-- **WASI**: `wasi:*` の interface は、この方法では呼び出せません。[Shiki の標準の操作](#wasi-で時計ファイルhttp-を使う)を通して使います。
+- **WASI**: `wasi:*` の interface は、この方法では呼び出せません。[Shiki の標準の操作](#wasi-で時計ファイルhttp-を使う)を通して使います。ほかの interface の関数の引数や結果にも、`import` か `export` かを問わず、`wasi:*` の型は使えません。
 
 interface のモジュールには、その型も入ります。
 
@@ -274,8 +274,8 @@ wasmtime run -W gc=y,function-references=y,exceptions=y --dir notes::shiki-read 
 | `wasi:http/outgoing-handler` | `Http.get`、`Http.post`、`Http.request` | `http`。数値のアドレスは `network` |
 
 - **許可**: `--policy` を付けなければ、時計と乱数を含むすべての操作が `Err("permission denied: …")` を返します。許可はビルド時に埋め込まれるため、ポリシーを変えたらビルドし直してください。ポリシーに書いたパスは埋め込まれず、ビルド時にディレクトリがなくても構いません。`environment` のようにライブラリで使えない項目はエラーです。`wasi:*` を `import` しない world に `--policy` を付けた場合もエラーになります。
-- **ディレクトリ**: ホストは `shiki-read`、`shiki-create`、`shiki-modify` という名前でディレクトリを渡します。渡されなかったディレクトリへの操作は拒否されます。`files` を使う場合は、許可した操作すべてに同じディレクトリを渡してください。
-- **`async`**: WIT では普通の同期的な `func` のままです。`await` は次の式に進む前に必ず完了するので、付けられるのは表の操作か、それを使う `async fn` の呼び出しだけです。`Task.*`、`Channel`、`Mutex`、`Semaphore`、非同期のクロージャやジェネレータはエラーになります。表の操作を一度も使わない関数に `async` を付けた場合も同じです。
+- **ディレクトリ**: ホストは `shiki-read`、`shiki-create`、`shiki-modify` という名前でディレクトリを渡します。渡されなかったディレクトリへの操作は拒否されます。`files` を使う場合は、許可した操作すべてに同じディレクトリを渡してください。`Fs.replace_text` と `Fs.replace_bytes` が存在しないファイルを作るのは、`files` が `create` を許可し、ホストが `shiki-create` も渡した場合だけです。
+- **`async`**: WIT では普通の同期的な `func` のままです。`await` は次の式に進む前に必ず完了するので、付けられるのは表の操作か、それを使う `async fn` の呼び出しだけです。`Task.*`、`Channel`、`Mutex`、`Semaphore`、非同期のクロージャやジェネレータはエラーになります。表の操作を一度も使わない関数に `async` を付けた場合も同じです。`Io.buffer` で作るメモリ上のバッファの操作は、表の操作に数えません。
 - **開いたままのファイル**: 公開した関数が終わるときに、書き込みを終えて閉じます。
 - **import**: 完成したコンポーネントが `import` するのは、プログラムが使う interface だけです。バージョンは world に合わせます。操作に必要な interface が world にないときは、その名前を示すエラーになります。
 

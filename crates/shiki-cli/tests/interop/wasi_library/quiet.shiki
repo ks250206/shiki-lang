@@ -44,6 +44,36 @@ pub async fn change(path: String) -> Result[Bool, String] effects { Async, FileS
   await Fs.exists(path)
 }
 
+pub async fn replace(path: String, text: String, bytes: Bool) -> Result[Unit, String] effects { Async, FileSystem } {
+  if bytes { await Fs.replace_bytes(path, [104, 105]) } else { await Fs.replace_text(path, text) }
+}
+
+pub async fn csv(path: String, separator: Char, quote: Char) -> Result[Array[Array[String]], String] effects { Async, FileSystem } {
+  let records = await Fs.csv(path, separator, quote)?
+  let mut out: Array[Array[String]] = []
+  while let Some(row) = await Fs.next_record(records)? {
+    let mut cells: Array[String] = []
+    for cell in row { cells = cells.push(cell.unwrap_or("none")) }
+    out = out.push(cells)
+  }
+  (await Fs.close_records(records))?
+  Ok(out)
+}
+
+// A buffer in memory is available beside a file.
+pub async fn buffered(path: String) -> Result[Array[Int], String] effects { Async, FileSystem } {
+  let buffer = await Io.buffer()?
+  (await Io.write(buffer, await Fs.read_text(path)?))?
+  (await Io.write(buffer, [33]))?
+  (await Io.flush(buffer))?
+  let all = await Io.contents(buffer)?
+  let first = (await Io.read(buffer, 2)?).unwrap()
+  let line = (await Io.read_line(buffer)?).unwrap()
+  let rest = (await Io.read_until(buffer, 33, 100)?).unwrap()
+  (await Io.close(buffer))?
+  Ok([all.len(), first.len(), line.byte_len(), rest.len()])
+}
+
 // The status, the size of the body and the sum of its bytes.
 fn summary(status: Int, body: Array[Int]) -> (Int, Int, Int) {
   let mut n = 0

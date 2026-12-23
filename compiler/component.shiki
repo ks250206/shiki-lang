@@ -8,6 +8,7 @@ import parser
 import hir
 import infer
 import ir
+import lexer
 import lower
 import mono
 import resolve
@@ -248,6 +249,27 @@ pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program
     Ok(c) => Ok(check.finish(sources, c)?.0),
     Err(_) => check.check_package(sources),
   }
+}
+
+// ADR 0364, section 4. A world can never use an async generator. Inference
+// has no type for one, so it fails there or at its first use. Name the
+// generator instead, unless the program has a syntax error.
+pub fn refused_generator(sources: Array[(String, String)], d: resolve.Problem) -> resolve.Problem {
+  if !sources.iter().any(fn(s: (String, String)) { s.1.contains("generator") }) || resolve.load(sources.iter().map(fn(s: (String, String)) { (s.0, parser.specialize_objects(s.1)) }).collect()).is_err() {
+    return d
+  }
+  for (file, (_, source)) in sources.iter().enumerate() {
+    let input = lexer.lex(source)
+    let tokens = input.tokens.iter().filter(fn(t: lexer.Token) { t.kind != lexer.Kind.Trivia && t.kind != lexer.Kind.Newline }).collect()
+    for i in 3..<tokens.len() {
+      let word = fn(at: Int) { lexer.text(input.source, tokens[at]) }
+      if word(i - 1) == "fn" && word(i - 2) == "generator" && word(i - 3) == "async" {
+        let at = resolve.Loc { file, start: tokens[i].start, end: tokens[i].end }
+        return resolve.Problem { code: "SHK-B001", at, message: lower.confinement("the async generator " + word(i)) }
+      }
+    }
+  }
+  d
 }
 
 // First line preserves the exact Shiki spellings for the browser loader.
@@ -628,23 +650,32 @@ fn is_async(p: hir.Package) -> Set[Int] {
 
 fn is_host(name: String) -> Bool { name.starts_with(wasi_host.PATH + "::") }
 
-// The Core functions from which a standard operation is reachable.
+// The functions of the host runtime that only use a buffer in memory.
+fn in_memory(name: String) -> Bool {
+  match name.strip_prefix(wasi_host.PATH + "::") {
+    Some(member) => member == "io_buffer" || member == "io_contents" || member.starts_with("buffer_"),
+    None => false,
+  }
+}
+
+// The Core functions that can execute a standard operation. Creating a
+// closure or a method table calls nothing, and `lower` rejects an `await` of
+// either, so only direct calls count.
 fn operating(program: ir.Program) -> Array[Bool] {
-  let mut found = program.functions.iter().map(fn(f: ir.Function) { is_host(f.signature.item.name) }).collect()
+  let mut found = program.functions.iter().map(fn(f: ir.Function) { is_host(f.signature.item.name) && !in_memory(f.signature.item.name) }).collect()
   let mut callees: Array[Array[Int]] = []
   for (k, f) in program.functions.iter().enumerate() {
     let mut out: Array[Int] = []
     for block in f.blocks {
       for inst in block.instructions {
         match inst.op {
-          ir.Op.Call(ir.Callee.Direct(id), _, _) | ir.Op.Closure(id, _) => { out = out.push(id) },
-          ir.Op.MakeDyn(_, methods) => { out = out.concat(methods) },
+          ir.Op.Call(ir.Callee.Direct(id), _, _) => { out = out.push(id) },
           ir.Op.Perform(id, _) => { if !wasi_host.interfaces(program.operations[id].item.name).is_empty() { found[k] = true } },
           _ => {},
         }
       }
     }
-    callees = callees.push(out)
+    callees = callees.push(if in_memory(f.signature.item.name) { [] } else { out })
   }
   let mut changed = true
   while changed {

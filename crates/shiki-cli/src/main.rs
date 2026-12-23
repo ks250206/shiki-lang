@@ -3175,7 +3175,12 @@ fn execute(
             if let (Some(contract), Some(inputs), Some(files)) =
                 (&contract, &diagnostics.library, &snapshot)
             {
-                return interop::contract(contract, inputs, files, &named, output, json);
+                return interop::contract(contract, inputs, files, &named, output, json)
+                    .inspect_err(|_| {
+                        // The span refers to the source before any host pass.
+                        let original = files.iter().map(|(p, s)| ((*p).into(), (*s).into()));
+                        *sources = original.collect();
+                    });
             }
             if let Some(inputs) = diagnostics.library {
                 let result = interop::component(

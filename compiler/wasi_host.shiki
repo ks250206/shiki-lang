@@ -61,13 +61,37 @@ pub fn interfaces(name: String) -> Array[String] {
   }
 }
 
+// The functions that only a component library calls. A stream that is known to
+// be a buffer in memory has its own names, because it executes no operation of
+// WASI (`component.qualified`).
+const LIBRARY: String = r"""
+pub fn buffer_read(c: Array[Stream], size: Int) -> Result[Option[Array[Int]], String] effects { Async } { io_read(c, size) }
+pub fn buffer_read_until(c: Array[Stream], delimiter: Int, limit: Int) -> Result[Option[Array[Int]], String] effects { Async } { io_read_until(c, delimiter, limit) }
+pub fn buffer_read_line(c: Array[Stream]) -> Result[Option[String], String] effects { Async } { io_read_line(c) }
+pub fn buffer_write(c: Array[Stream], data: String) -> Result[Unit, String] effects { Async } { io_write(c, data) }
+pub fn buffer_write_bytes(c: Array[Stream], data: Array[Int]) -> Result[Unit, String] effects { Async } { io_write_bytes(c, data) }
+pub fn buffer_flush(c: Array[Stream]) -> Result[Unit, String] effects { Async } { io_flush(c) }
+pub fn buffer_close(c: Array[Stream]) -> Result[Unit, String] effects { Async } { io_close(c) }
+
+fn utf8(code: Int) -> String {
+  if code < 128 { pack([code]) } else if code < 2048 { pack([192 + code / 64, 128 + code % 64]) } else if code < 65536 { pack([224 + code / 4096, 128 + code / 64 % 64, 128 + code % 64]) } else { pack([240 + code / 262144, 128 + code / 4096 % 64, 128 + code / 64 % 64, 128 + code % 64]) }
+}
+
+pub fn fs_csv_codes(path: String, separator: Int, quote: Int) -> Result[CsvRecords, String] effects { Async } { fs_csv(path, utf8(separator), utf8(quote)) }
+"""
+
 // SOURCE for a component library. Its scratch area is a frame of the arena
 // whose base is word 136, and the policy is known when it is built.
 pub fn library(limit: Int, unified: Bool) -> String {
   let start = SOURCE.split_once("fn settings() -> Settings effects { Async } {\n").unwrap()
   let rest = start.1.split_once("\n}\n").unwrap().1
   let settings = "fn settings() -> Settings effects { Async } {\n  Settings { limit: " + limit.to_string() + ", wait: 10000, unified: " + unified.to_string() + ", temp: None, platform: false, plain: false, keys: [], values: [] }\n}\n"
-  (start.0 + settings + rest).replace("const SCRATCH: Int = 128\nconst NAME: Int = 192\n", "").replace("SCRATCH", "load32(136)").replace("NAME", "(load32(136) + 64)")
+  // Creating a file that replaces nothing needs the preopen `shiki-create`
+  // too. The host can leave it out although the grant is in the module.
+  let rule = "if !settings().unified || load32(CREATE) == 0 {"
+  let (before, after) = rest.split_once(rule).unwrap()
+  let checked = before + "if !settings().unified || load32(CREATE) == 0 || inspect(load32(CREATE), \".\", 0) != 0 {" + after
+  (start.0 + settings + checked + LIBRARY).replace("const SCRATCH: Int = 128\nconst NAME: Int = 192\n", "").replace("SCRATCH", "load32(136)").replace("NAME", "(load32(136) + 64)")
 }
 
 // The function of SOURCE for an operation: `Fs.read_text` is `fs_read_text`.

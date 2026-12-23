@@ -27,6 +27,9 @@ world quiet {
   export measure: func(path: string) -> result<s64, string>;
   export create: func(path: string, texts: list<string>, close: bool) -> result<_, string>;
   export change: func(path: string) -> result<bool, string>;
+  export replace: func(path: string, text: string, bytes: bool) -> result<_, string>;
+  export csv: func(path: string, separator: char, quote: char) -> result<list<list<string>>, string>;
+  export buffered: func(path: string) -> result<list<s64>, string>;
   export fetch: func(authority: string, path: string) -> result<tuple<s64, s64, s64>, string>;
   export send: func(authority: string, size: s64) -> result<tuple<s64, s64, s64>, string>;
   export big: func(parts: list<string>, n: s64) -> result<list<string>, string>;

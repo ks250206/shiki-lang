@@ -133,7 +133,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       let local = parts[first + i * 3 + 1]
       sources = sources.push((if local == "" { key } else { key + "\0" + local }, parts[first + i * 3 + 2]))
     }
-    let checked = check.check_package(sources).map_err(fn(d) { d.message })?
+    let checked = match check.check_package(sources) {
+      Ok(c) => c,
+      Err(d) if stage == "emit-outline" => return await emit_failure(component.refused_generator(sources, d)),
+      Err(d) => return Err(d.message),
+    }
     if stage == "emit-wit" {
       match component.describe(checked) {
         Ok(text) => print(text),

@@ -190,6 +190,8 @@ fn wasmtime_runs_the_standard_operations_that_the_policy_grants() {
         &[
             ("policy.json", &text),
             ("read/a.txt", "hello\nworld é\n"),
+            ("read/input.csv", "a,\"b,\"\"c\"\n,\"\"\n"),
+            ("read/wide.csv", "é;1；'it''s'\n"),
             ("read/large.txt", &"x".repeat(100_001)),
             ("other/a.txt", "wrong"),
         ],
@@ -217,6 +219,7 @@ fn wasmtime_runs_the_standard_operations_that_the_policy_grants() {
             ("copy(\"a.txt\", \"b\")", "Fs.read_bytes"),
             ("create(\"w\", [], true)", "Fs.create_writer"),
             ("change(\"f\")", "Fs.append_text"),
+            ("csv(\"input.csv\", ',', '\"')", "Fs.csv"),
             ("send(\"localhost:1\", 1)", "Http.post"),
         ] {
             let expected = format!("err(\"permission denied: {operation}\")");
@@ -260,8 +263,25 @@ fn wasmtime_runs_the_standard_operations_that_the_policy_grants() {
             ("read(\"a.txt\")", "ok(\"hello\\nworld é\\n\")"),
             ("read(\"large.txt\")", "err(\"text exceeds 100000 bytes\")"),
             ("read(\"../other/a.txt\")", "err(\"expected a relative path"),
-            ("listing(\".\")", "ok([\"a.txt\", \"large.txt\"])"),
+            (
+                "listing(\".\")",
+                "ok([\"a.txt\", \"input.csv\", \"large.txt\", \"wide.csv\"])",
+            ),
             ("measure(\"a.txt\")", "ok(12)"),
+            // The buffer has the 15 bytes and one more.
+            ("buffered(\"a.txt\")", "ok([16, 2, 3, 10])"),
+            (
+                "csv(\"input.csv\", ',', '\"')",
+                "ok([[\"a\", \"b,\\\"c\"], [\"none\", \"\"]])",
+            ),
+            (
+                "csv(\"wide.csv\", '；', '\\'')",
+                "ok([[\"é;1\", \"it\\'s\"]])",
+            ),
+            (
+                "csv(\"input.csv\", ',', 'é')",
+                "err(\"CSV quote must be ASCII punctuation\")",
+            ),
             ("copy(\"a.txt\", \"b.txt\")", "ok(15)"),
             // The writer is still open when the export returns.
             ("create(\"w\", [\"one\", \" two\"], false)", "ok"),
@@ -303,6 +323,72 @@ fn wasmtime_runs_the_standard_operations_that_the_policy_grants() {
     }
 }
 
+/// S5. A replacement that creates its file needs the grant and the preopen of
+/// both permissions, although it only writes below `shiki-modify`.
+#[test]
+#[ignore = "requires Wasmtime"]
+fn replacing_a_missing_file_needs_the_create_preopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let app = "pub async fn text(path: String) -> Result[Unit, String] effects { Async, FileSystem } { await Fs.replace_text(path, \"new\") }
+pub async fn bytes(path: String) -> Result[Unit, String] effects { Async, FileSystem } { await Fs.replace_bytes(path, [110, 101, 119]) }
+";
+    let exports = "export text: func(path: string) -> result<_, string>;
+export bytes: func(path: string) -> result<_, string>;
+";
+    write(
+        path,
+        &[
+            ("app.wit", &world(&["filesystem/preopens"], exports)),
+            ("app.shiki", app),
+            (
+                "one.json",
+                r#"{"files":{"root":"r","allow":["create","modify"]}}"#,
+            ),
+            (
+                "modify.json",
+                r#"{"files":{"root":"r","allow":["modify"]}}"#,
+            ),
+        ],
+    );
+    fs::create_dir(path.join("dir")).unwrap();
+    let file = path.join("dir/f");
+    let (create, modify) = ("dir::shiki-create", "dir::shiki-modify");
+    for (policy, dirs, allowed) in [
+        ("one.json", &[modify][..], false),
+        ("one.json", &[create], false),
+        ("one.json", &[modify, create], true),
+        ("modify.json", &[modify, create], false),
+    ] {
+        for component in build(path, &["--wit", "app.wit", "--policy", policy]) {
+            fs::write(path.join("guest.wasm"), component).unwrap();
+            for (export, operation) in [("text", "Fs.replace_text"), ("bytes", "Fs.replace_bytes")]
+            {
+                let call = format!("{export}(\"f\")");
+                let _ = fs::remove_file(&file);
+                let got = value(path, dirs, &call);
+                let context = format!("{policy}, {dirs:?}, {call}: {got}");
+                assert_eq!(file.exists(), allowed, "{context}");
+                if allowed {
+                    assert_eq!(got, "ok", "{context}");
+                } else if dirs.contains(&modify) {
+                    let denied = format!("err(\"permission denied: {operation}\")");
+                    assert_eq!(got, denied, "{context}");
+                } else {
+                    assert_eq!(got, "err(\"permission denied: f\")", "{context}");
+                }
+                // An existing file only needs `shiki-modify`.
+                if dirs.contains(&modify) {
+                    fs::write(&file, "old").unwrap();
+                    assert_eq!(value(path, dirs, &call), "ok", "{context}");
+                    assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+                }
+                assert!(fs::read_dir(path.join("dir")).unwrap().count() <= 1);
+            }
+        }
+    }
+}
+
 /// M2, M6, M9 and S5, seen from the Core module.
 #[test]
 #[ignore = "requires Wasmtime Python component bindings"]
@@ -315,7 +401,7 @@ fn scratch_frames_and_the_arena_never_overlap() {
             path,
             &[(
                 "policy.json",
-                r#"{"clock":true,"random":true,"file_limit":1000000,"read_root":"r","create_root":"c","modify_root":"m"}"#,
+                r#"{"clock":true,"random":true,"file_limit":1000000,"files":{"root":"r","allow":["read","create","modify"]}}"#,
             )],
         );
         let args = [
@@ -388,6 +474,28 @@ fn the_policy_is_part_of_the_cache_key() {
     assert_eq!(build(dir.path(), &args), granted);
     write(dir.path(), &[("policy.json", r#"{"clock":false}"#)]);
     assert_eq!(build(dir.path(), &args), denied);
+
+    // Only the HTTP destinations differ.
+    let fetch = "pub async fn now() -> Result[Int, String] effects { Async, Network } {
+  let body = await Http.get(\"localhost:1\", \"/\")?
+  Ok(body.byte_len())
+}
+";
+    write(
+        dir.path(),
+        &[
+            ("app.wit", &world(&["http/outgoing-handler"], NOW)),
+            ("app.shiki", fetch),
+        ],
+    );
+    let [first, second] = ["localhost:1", "localhost:2"].map(|destination| {
+        let policy = serde_json::json!({ "http": [destination] }).to_string();
+        write(dir.path(), &[("policy.json", &policy)]);
+        let built = build(dir.path(), &args);
+        assert_eq!(build(dir.path(), &args), built);
+        built
+    });
+    assert_ne!(first, second);
 }
 
 /// The world, before the program is compiled.
@@ -442,6 +550,42 @@ world w {{ import api; {NOW} }}
         &["--wit", "app.wit"],
         "error[SHK-B001]: unsupported WIT import a:b/api#at: parameter 'm' contains the type 'datetime' of wasi:clocks/wall-clock@0.2.6, which only standard operations can use",
     );
+    // Nor does one in the signature of an export.
+    for (body, function, what) in [
+        (
+            "use wasi:clocks/monotonic-clock@0.2.6.{duration};\n echo: func(d: duration) -> duration;",
+            "echo",
+            "parameter 'd' has the type 'duration' of wasi:clocks/monotonic-clock@0.2.6",
+        ),
+        (
+            "use wasi:clocks/wall-clock@0.2.6.{datetime as time};\n record r { at: option<time> }\n type s = r;\n last: func() -> list<s>;",
+            "last",
+            "the result contains the type 'datetime' of wasi:clocks/wall-clock@0.2.6",
+        ),
+    ] {
+        for (exported, name) in [
+            (
+                format!("interface api {{ {body} }}\nworld w {{ {NOW} export api; }}"),
+                format!("a:b/api#{function}"),
+            ),
+            (
+                format!("world w {{ {NOW} export api: interface {{ {body} }} }}"),
+                format!("api#{function}"),
+            ),
+        ] {
+            let text = case(
+                &[
+                    ("app.wit", &format!("package a:b;\n{exported}\n{}", wasi())),
+                    ("app.shiki", CLOCK),
+                ],
+                &["--wit", "app.wit"],
+            );
+            let expected = format!(
+                "error[SHK-B001]: unsupported WIT export {name}: {what}, which only standard operations can use"
+            );
+            assert!(text.contains(&expected), "{expected}\n{text}");
+        }
+    }
     // `--policy` needs a world that imports WASI.
     let pure = format!("package a:b;\nworld w {{ {NOW} }}\n");
     error(
@@ -532,7 +676,7 @@ fn an_export_can_only_await_what_the_world_supplies() {
     let files = [(
         "app.wit",
         world(
-            &[WALL, RANDOM],
+            &[WALL, RANDOM, "filesystem/preopens"],
             "export run: func() -> result<s64, string>;\n",
         ),
     )];
@@ -551,10 +695,44 @@ fn an_export_can_only_await_what_the_world_supplies() {
     let clock = "await Clock.now_millis() }";
     let one =
         "async fn one() -> Int effects { Async, Clock } { let t = await Clock.now_millis()\n 1 }\n";
+    let empty =
+        "the export run cannot declare Async: no permitted standard operation is reachable from it";
+    let hidden = "trait T { async fn go(self: Self) -> Int effects { Async, Clock } }
+struct S { x: Int }
+impl T for S { async fn go(self: Self) -> Int effects { Async, Clock } { let t = await Clock.now_millis()\n self.x } }
+fn hide(t: dyn T) -> dyn T { t }
+";
+    let numbers = "async generator fn g() -> AsyncStream[Int] effects { Async } { yield 1 }\n";
+    // The first ones run on every route.
+    const ALL_ROUTES: usize = 4;
     let cases = [
         (
-            "app.shiki:1:76: error[SHK-B001]: Clock.monotonic_nanos needs the WASI interface wasi:clocks/monotonic-clock, which the WIT world does not import".to_owned(),
+            format!("app.shiki:1:20: error[SHK-B001]: {}", not("the async generator g")),
+            format!("{numbers}{head} let s = g()\n let n = await s.next()\n {clock}"),
+        ),
+        (
+            // The use comes first.
+            format!("app.shiki:4:20: error[SHK-B001]: {}", not("the async generator g")),
+            format!("{head} let s = g()\n let n = await s.next()\n {clock}\n{numbers}"),
+        ),
+        (
+            "app.shiki:1:76: error[SHK-B001]: Clock.monotonic_nanos needs the WASI interface wasi:clocks/monotonic-clock, which the WIT world does not import".into(),
             format!("{head} await Clock.monotonic_nanos() }}"),
+        ),
+        (
+            // A buffer in memory executes nothing.
+            format!("app.shiki:1:14: error[SHK-B001]: {empty}"),
+            "pub async fn run() -> Result[Int, String] effects { Async } { let b = await Io.buffer()?\n (await Io.write(b, \"x\"))?\n let line = await Io.read_line(b)?\n (await Io.flush(b))?\n let n = (await Io.contents(b)?).len()\n (await Io.close(b))?\n Ok(n) }".into(),
+        ),
+        (
+            // A function value executes nothing. The frozen checker does not
+            // allow it at all.
+            format!("app.shiki:3:14: error[SHK-B001]: {empty}"),
+            format!("{one}{} let unused = one\n Ok(1) }}", head.replace(", Clock", "")),
+        ),
+        (
+            none("cannot await idle"),
+            format!("async fn idle() -> Int effects {{ Async }} {{ let b = await Io.buffer()\n 1 }}\n{head} let n = await idle()\n {clock}"),
         ),
         (
             "app.shiki:1:14: error[SHK-B001]: the export run cannot declare Async: no permitted standard operation is reachable from it".into(),
@@ -587,11 +765,7 @@ fn an_export_can_only_await_what_the_world_supplies() {
         ),
         (
             not("await of the method go"),
-            format!("trait T {{ async fn go(self: Self) -> Int effects {{ Async, Clock }} }}
-struct S {{ x: Int }}
-impl T for S {{ async fn go(self: Self) -> Int effects {{ Async, Clock }} {{ let t = await Clock.now_millis()\n self.x }} }}
-fn hide(t: dyn T) -> dyn T {{ t }}
-{head} let t = hide(S {{ x: 1 }})\n Ok(await t.go()) }}"),
+            format!("{hidden}{head} let t = hide(S {{ x: 1 }})\n Ok(await t.go()) }}"),
         ),
     ];
     for (i, (message, app)) in cases.iter().enumerate() {
@@ -599,7 +773,7 @@ fn hide(t: dyn T) -> dyn T {{ t }}
         for route in routes() {
             // Interpreting the compiler takes long, and every route has the
             // same rules.
-            if !route.0.is_empty() && i > 1 {
+            if !route.0.is_empty() && i >= ALL_ROUTES {
                 continue;
             }
             let out = command(dir.path(), &route, &["--wit", "app.wit"])

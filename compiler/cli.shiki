@@ -876,7 +876,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     // Hashing the entire compiler for an import cache lookup costs more
     // than parsing a small library. Reuse the syntax from gather directly.
-    let checked = match component.checked(pkg.sources, pkg.parsed) { Ok(c) => c, Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    let checked = match component.checked(pkg.sources, pkg.parsed) {
+      Ok(c) => c,
+      Err(d) => {
+        let problem = if wit != "" { component.refused_generator(pkg.sources, d) } else { d }
+        return Err(await refused(problem, pkg, entry, json))
+      },
+    }
     let description = if wit != "" { component.outline(checked, modules) } else { match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) } }
     let mut hex = ""
     if backend != "wit" {
