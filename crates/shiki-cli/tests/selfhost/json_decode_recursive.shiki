@@ -1,0 +1,61 @@
+// Issue #661. Types whose decoder calls itself in the cursor convention.
+@serde(tag = "k", content = "v")
+enum Chain { End, Link(Chain), Fork(Int, Chain) }
+
+@serde(untagged)
+enum Loose { Number(Int), Nested(Loose) }
+
+@serde(untagged)
+enum Shape { Leaf(Int), Many(Array[Shape]), Pair(String, Shape) }
+
+@serde(tag = "t")
+enum Step { Stop, Next(Hop) }
+struct Hop { n: Int, then: Step }
+
+struct Meta { id: Int }
+struct Flat { @serde(flatten) meta: Meta, next: Option[Flat], also: Array[Flat] }
+
+fn show[T](text: String, value: Result[T, String]) effects { Console } { println((text, value)) }
+
+fn chain(s: String) effects { Console } {
+  let r: Result[Chain, String] = Json.decode(s);
+  show(s, r)
+}
+fn loose(s: String) effects { Console } {
+  let r: Result[Loose, String] = Json.decode(s);
+  show(s, r)
+}
+fn shape(s: String) effects { Console } {
+  let r: Result[Shape, String] = Json.decode(s);
+  show(s, r)
+}
+fn step(s: String) effects { Console } {
+  let r: Result[Step, String] = Json.decode(s);
+  show(s, r)
+}
+fn flat(s: String) effects { Console } {
+  let r: Result[Flat, String] = Json.decode(s);
+  show(s, r)
+}
+
+fn sweep(decode: fn(String) -> Unit effects { Console }, seed: String) effects { Console } {
+  decode(seed)
+  let n = seed.chars().count()
+  for i in 0..<n {
+    decode(seed.substring(0, i).unwrap())
+    decode(seed.substring(0, i).unwrap() + seed.substring(i + 1, n).unwrap())
+  }
+}
+
+fn main() effects { Console } {
+  sweep(chain, "{\"k\":\"Link\",\"v\":{\"v\":[7,{\"k\":\"End\"}],\"k\":\"Fork\"}}")
+  sweep(loose, " 5 ")
+  sweep(loose, "\"x\"")
+  sweep(shape, "[1,[2,[]],[\"a\",3]]")
+  sweep(step, "{\"t\":\"Next\",\"n\":1,\"then\":{\"n\":2,\"then\":{\"t\":\"Stop\"},\"t\":\"Next\"}}")
+  sweep(flat, "{\"id\":1,\"next\":{\"id\":2,\"also\":[]},\"also\":[{\"also\":[],\"id\":3}]}")
+  for n in [126, 127, 128, 129] {
+    chain("{\"k\":\"Link\",\"v\":".repeat(n) + "{\"k\":\"End\"}" + "}".repeat(n))
+    shape("[".repeat(n) + "]".repeat(n))
+  }
+}

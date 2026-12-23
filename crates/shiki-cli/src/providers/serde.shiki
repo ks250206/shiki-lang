@@ -379,37 +379,86 @@ pub fn native_float(x: F64) -> Result[String, String] {
 }
 
 // --- Streaming byte-cursor JSON reader (matching codec.rs byte-for-byte) ---
+//
+// Issue #661. Two layers read the same grammar:
+// - `js_*` accept the common spelling of one token. They take and return the
+//   state as one Int, allocate nothing and answer -1 for anything unusual.
+// - `jx_*` and `j_*` decide everything else, and alone produce the errors.
+// Generated decoders try the first and fall back per token, so a message, a
+// position and the count of values never depend on which layer accepted.
 
-pub struct JsonCursor {
-  pub bytes: octets.Bytes,
+// All of them trust the state, the offsets and the key tables they are given,
+// and `raw_*` do not check that offsets fall between characters. So every name
+// here that starts with `j` is private, and no program can call it. After a
+// program has been checked, native_formats.shiki makes them public to the
+// decoders that it generates.
+
+// These leaves are replaced by verified Core intrinsics (compiler/lower.shiki).
+// Both index UTF-8 bytes. `raw_text` is a view of the input, never a copy.
+fn raw_byte(text: String, i: Int) -> Int { 0 }
+fn raw_text(text: String, start: Int, end: Int) -> String { "" }
+// The nearest F64 of a valid JSON number, infinite when out of range.
+fn raw_f64(token: String) -> F64 { 0.0 }
+
+// state = remaining values * 2^25 + byte position. Inputs stop at 2^24 bytes.
+const POS: Int = 33554431
+const ONE: Int = 33554432
+// Set in a returned state when a closing bracket or `null` was consumed.
+const CLOSED: Int = 1152921504606846976
+
+struct JsonCursor {
+  pub text: String,
   pub pos: Int,
   pub end: Int,
   pub remaining: Int,
   pub lenient: Bool,
 }
 
-pub fn json_cursor(text: String, lenient: Bool) -> Result[JsonCursor, String] {
+fn json_cursor(text: String, lenient: Bool) -> Result[JsonCursor, String] {
   if text.byte_len() > 16777216 {
     return Err("input exceeds 16 MiB")
   }
-  let b = octets.Bytes.from_utf8(text)
-  Ok(JsonCursor { bytes: b, pos: 0, end: b.len(), remaining: 1048576, lenient })
+  Ok(whole(text, lenient))
 }
 
-pub fn json_cursor_slice(parent: JsonCursor, start: Int, end: Int) -> JsonCursor {
-  JsonCursor { bytes: parent.bytes, pos: start, end, remaining: parent.remaining, lenient: parent.lenient }
+fn whole(text: String, lenient: Bool) -> JsonCursor {
+  JsonCursor { text, pos: 0, end: text.byte_len(), remaining: 1048576, lenient }
 }
 
-pub fn j_space(c: JsonCursor) -> JsonCursor {
-  let mut p = c.pos
-  while p < c.end {
-    let b = c.bytes.at(p)
+fn json_cursor_slice(parent: JsonCursor, start: Int, end: Int) -> JsonCursor {
+  JsonCursor { pos: start, end, ..parent }
+}
+
+fn j_state(c: JsonCursor) -> Int { c.remaining * ONE + c.pos }
+fn j_at(c: JsonCursor, st: Int) -> JsonCursor {
+  JsonCursor { pos: st & POS, remaining: st >> 25, ..c }
+}
+
+fn skip_ws(text: String, start: Int, end: Int) -> Int {
+  let mut p = start
+  while p < end {
+    let b = raw_byte(text, p)
     if b == 32 || b == 10 || b == 13 || b == 9 { p += 1 } else { break }
   }
-  JsonCursor { pos: p, ..c }
+  p
 }
 
-pub fn j_finish(c: JsonCursor) -> Result[Unit, String] {
+// The first quote, backslash or control character at or after `start`.
+fn plain_run(text: String, start: Int, end: Int) -> Int {
+  let mut p = start
+  while p < end {
+    let b = raw_byte(text, p)
+    if b == 34 || b == 92 || b < 32 { break }
+    p += 1
+  }
+  p
+}
+
+fn j_space(c: JsonCursor) -> JsonCursor {
+  JsonCursor { pos: skip_ws(c.text, c.pos, c.end), ..c }
+}
+
+fn j_finish(c: JsonCursor) -> Result[Unit, String] {
   let c = j_space(c)
   if c.pos == c.end {
     Ok(())
@@ -418,7 +467,7 @@ pub fn j_finish(c: JsonCursor) -> Result[Unit, String] {
   }
 }
 
-pub fn j_finish_slice(c: JsonCursor, outer_pos: Int) -> Result[Unit, (Int, Int, String)] {
+fn j_finish_slice(c: JsonCursor, outer_pos: Int) -> Result[Unit, (Int, Int, String)] {
   let c = j_space(c)
   if c.pos == c.end {
     Ok(())
@@ -427,228 +476,263 @@ pub fn j_finish_slice(c: JsonCursor, outer_pos: Int) -> Result[Unit, (Int, Int, 
   }
 }
 
-pub fn j_count(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
+fn j_count(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
   if c.remaining <= 0 {
     return Err((c.pos, 0, "too many values"))
   }
   Ok(JsonCursor { remaining: c.remaining - 1, ..c })
 }
 
-pub fn j_check_depth(c: JsonCursor, depth: Int) -> Result[Unit, (Int, Int, String)] {
+fn j_check_depth(c: JsonCursor, depth: Int) -> Result[Unit, (Int, Int, String)] {
   if depth > 128 {
     return Err((c.pos, c.remaining, "recursive values nest deeper than 128 levels"))
   }
   Ok(())
 }
 
-pub fn j_check_enc_depth(depth: Int) -> Result[Unit, String] {
+fn j_check_enc_depth(depth: Int) -> Result[Unit, String] {
   if depth > 128 {
     return Err("recursive values nest deeper than 128 levels")
   }
   Ok(())
 }
 
-pub fn j_peek(c: JsonCursor) -> Int {
-  if c.pos < c.end { c.bytes.at(c.pos) } else { -1 }
+fn j_peek(c: JsonCursor) -> Int {
+  if c.pos < c.end { raw_byte(c.text, c.pos) } else { -1 }
 }
 
-pub fn j_eat(c: JsonCursor, byte: Int) -> Option[JsonCursor] {
-  if c.pos < c.end && c.bytes.at(c.pos) == byte {
+fn j_eat(c: JsonCursor, byte: Int) -> Option[JsonCursor] {
+  if c.pos < c.end && raw_byte(c.text, c.pos) == byte {
     Some(JsonCursor { pos: c.pos + 1, ..c })
   } else {
     None
   }
 }
 
-pub fn j_expect(c: JsonCursor, byte: Int, label: String) -> Result[JsonCursor, (Int, Int, String)] {
+fn j_expect(c: JsonCursor, byte: Int, label: String) -> Result[JsonCursor, (Int, Int, String)] {
   let c = j_space(c)
-  if c.pos < c.end && c.bytes.at(c.pos) == byte {
+  if c.pos < c.end && raw_byte(c.text, c.pos) == byte {
     Ok(JsonCursor { pos: c.pos + 1, ..c })
   } else {
     Err((c.pos, c.remaining, "expected '" + label + "'"))
   }
 }
 
-fn j_eat_word(c: JsonCursor, word: String) -> Option[JsonCursor] {
-  let wb = octets.Bytes.from_utf8(word)
-  if c.pos + wb.len() > c.end {
-    return None
+fn at_word(text: String, start: Int, end: Int, word: String) -> Bool {
+  let n = word.byte_len()
+  if start + n > end {
+    return false
   }
-  for i in 0..<wb.len() {
-    if c.bytes.at(c.pos + i) != wb.at(i) {
-      return None
+  let mut i = 0
+  while i < n {
+    if raw_byte(text, start + i) != raw_byte(word, i) {
+      return false
     }
+    i += 1
   }
-  Some(JsonCursor { pos: c.pos + wb.len(), ..c })
+  true
 }
 
-pub fn j_is_null(c: JsonCursor) -> Option[JsonCursor] {
-  let c = j_space(c)
-  j_eat_word(c, "null")
-}
-
-fn hex_byte(b: Int) -> Option[Int] {
-  if b >= 48 && b <= 57 {
-    Some(b - 48)
-  } else if b >= 65 && b <= 70 {
-    Some(b - 55)
-  } else if b >= 97 && b <= 102 {
-    Some(b - 87)
+fn j_eat_word(c: JsonCursor, word: String) -> Option[JsonCursor] {
+  if at_word(c.text, c.pos, c.end, word) {
+    Some(JsonCursor { pos: c.pos + word.byte_len(), ..c })
   } else {
     None
   }
 }
 
-fn j_utf8_step(bytes: octets.Bytes, pos: Int, end: Int, rem: Int) -> Result[(Int, Int), (Int, Int, String)] {
-  if pos >= end {
-    return Err((pos, rem, "unexpected end of input"))
-  }
-  let b0 = bytes.at(pos)
-  if b0 < 128 {
-    return Ok((b0, pos + 1))
-  }
-  if b0 < 224 {
-    return Ok(((b0 - 192) * 64 + (bytes.at(pos + 1) - 128), pos + 2))
-  }
-  if b0 < 240 {
-    return Ok(((b0 - 224) * 4096 + (bytes.at(pos + 1) - 128) * 64 + (bytes.at(pos + 2) - 128), pos + 3))
-  }
-  Ok(((b0 - 240) * 262144 + (bytes.at(pos + 1) - 128) * 4096 + (bytes.at(pos + 2) - 128) * 64 + (bytes.at(pos + 3) - 128), pos + 4))
+fn j_is_null(c: JsonCursor) -> Option[JsonCursor] {
+  let c = j_space(c)
+  j_eat_word(c, "null")
 }
 
-fn j_read_hex4(bytes: octets.Bytes, pos: Int, end: Int, rem: Int) -> Result[(Int, Int), (Int, Int, String)] {
-  let mut p = pos
+fn hex_byte(b: Int) -> Int {
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 65 && b <= 70 {
+    b - 55
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+}
+
+// The byte after the scalar at `pos`. The text is known to be valid UTF-8.
+fn after_scalar(text: String, pos: Int) -> Int {
+  let b = raw_byte(text, pos)
+  if b < 128 { pos + 1 } else if b < 224 { pos + 2 } else if b < 240 { pos + 3 } else { pos + 4 }
+}
+
+fn hex4(text: String, pos: Int, end: Int) -> Int {
+  if pos + 4 > end {
+    return -1
+  }
   let mut n = 0
-  for _ in 0..<4 {
-    let (cp, next_p) = j_utf8_step(bytes, p, end, rem)?
-    p = next_p
-    match hex_byte(cp) {
-      Some(d) => { n = n * 16 + d },
-      None => return Err((p, rem, "invalid unicode escape")),
+  let mut p = pos
+  while p < pos + 4 {
+    let d = hex_byte(raw_byte(text, p))
+    if d < 0 {
+      return -1
+    }
+    n = n * 16 + d
+    p += 1
+  }
+  n
+}
+
+// Errors point after the offending scalar, or at the end of the input.
+fn hex4_error(text: String, pos: Int, end: Int, rem: Int) -> (Int, Int, String) {
+  let mut p = pos
+  while p < end {
+    let bad = hex_byte(raw_byte(text, p)) < 0
+    p = after_scalar(text, p)
+    if bad {
+      return (p, rem, "invalid unicode escape")
     }
   }
-  Ok((n, p))
+  (p, rem, "unexpected end of input")
 }
 
-fn j_push_char(buf: octets.ByteBuf, cp: Int) -> Result[octets.ByteBuf, String] {
-  if cp < 128 {
-    return buf.push(cp)
+// The scalar of a `\u` escape whose digits start at `pos`, and its end.
+fn unicode_escape(text: String, pos: Int, end: Int, rem: Int) -> Result[(Char, Int), (Int, Int, String)] {
+  let mut code = hex4(text, pos, end)
+  if code < 0 {
+    return Err(hex4_error(text, pos, end, rem))
   }
-  if cp < 2048 {
-    return buf.push(192 + cp / 64)?.push(128 + cp % 64)
+  let mut p = pos + 4
+  if code >= 55296 && code <= 56319 {
+    if p >= end || raw_byte(text, p) != 92 {
+      return Err((p, rem, "missing low surrogate"))
+    }
+    p += 1
+    if p >= end || raw_byte(text, p) != 117 {
+      return Err((p, rem, "missing low surrogate"))
+    }
+    p += 1
+    let low = hex4(text, p, end)
+    if low < 0 {
+      return Err(hex4_error(text, p, end, rem))
+    }
+    p += 4
+    if low < 56320 || low > 57343 {
+      return Err((p, rem, "invalid low surrogate"))
+    }
+    code = 65536 + (code - 55296) * 1024 + (low - 56320)
   }
-  if cp < 65536 {
-    return buf.push(224 + cp / 4096)?.push(128 + (cp / 64) % 64)?.push(128 + cp % 64)
+  match Char.from_int(code) {
+    Some(c) => Ok((c, p)),
+    None => Err((p, rem, "invalid unicode scalar")),
   }
-  buf.push(240 + cp / 262144)?.push(128 + (cp / 4096) % 64)?.push(128 + (cp / 64) % 64)?.push(128 + cp % 64)
 }
 
-pub fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
-  let c = j_expect(c, 34, "\"")?
-  let start = c.pos
-  let rem = c.remaining
-  let mut i = start
-  while i < c.end {
-    let b = c.bytes.at(i)
+// The index in CONTROLS of a one-letter escape, 5 when it stands for itself.
+fn escape_index(b: Int) -> Int {
+  match b { 34 => 5, 92 => 5, 47 => 5, 110 => 0, 114 => 1, 116 => 2, 98 => 3, 102 => 4, _ => -1 }
+}
+const CONTROLS: String = "\n\r\t\u{8}\u{c}"
+
+// The scalar of the `\u` escape at `p`, times 2^25, plus its end. -1 when
+// `escape_error` has to explain it.
+fn unicode_value(text: String, p: Int, end: Int) -> Int {
+  let code = if raw_byte(text, p) == 117 { hex4(text, p + 1, end) } else { -1 }
+  if code < 55296 || code > 57343 {
+    return if code < 0 { -1 } else { code * ONE + p + 5 }
+  }
+  if code > 56319 || p + 11 > end || raw_byte(text, p + 5) != 92 || raw_byte(text, p + 6) != 117 {
+    return -1
+  }
+  let low = hex4(text, p + 7, end)
+  if low < 56320 || low > 57343 {
+    return -1
+  }
+  (65536 + (code - 55296) * 1024 + (low - 56320)) * ONE + p + 11
+}
+
+fn escape_error(text: String, p: Int, end: Int, rem: Int) -> (Int, Int, String) {
+  if raw_byte(text, p) != 117 {
+    return (after_scalar(text, p), rem, "invalid string escape")
+  }
+  match unicode_escape(text, p + 1, end, rem) {
+    Err(e) => e,
+    Ok(_) => (p, rem, "invalid unicode escape"),
+  }
+}
+
+// The byte after a string with escapes, and its value: `start` is after the
+// quote and `first` at a backslash.
+fn j_escaped(c: JsonCursor, rem: Int, start: Int, first: Int) -> Result[(Int, String), (Int, Int, String)] {
+  let text = c.text
+  let end = c.end
+  let mut out = raw_text(text, start, first)
+  let mut p = first
+  loop {
+    p += 1
+    if p >= end {
+      return Err((p, rem, "unexpected end of input"))
+    }
+    // The next piece may start with the escaped character itself.
+    let mut from = p
+    let mut scan = p + 1
+    let k = escape_index(raw_byte(text, p))
+    if k < 0 {
+      let found = unicode_value(text, p, end)
+      match Char.from_int(found >> 25) {
+        Some(ch) if found >= 0 => { out += ch.to_string() },
+        _ => return Err(escape_error(text, p, end, rem)),
+      }
+      from = found & POS
+      scan = from
+    } else if k < 5 {
+      out += raw_text(CONTROLS, k, k + 1)
+      from = scan
+    }
+    p = plain_run(text, scan, end)
+    if p > from { out += raw_text(text, from, p) }
+    if p >= end {
+      return Err((p, rem, "unexpected end of input"))
+    }
+    let b = raw_byte(text, p)
     if b == 34 {
-      let text = c.bytes.slice(start, i).unwrap().to_utf8().unwrap()
-      return Ok((JsonCursor { pos: i + 1, ..c }, text))
+      return Ok((p + 1, out))
     }
-    if b == 92 {
-      let mut buf = octets.ByteBuf.with_capacity(i - start + 16)
-      if i > start {
-        buf = buf.extend(c.bytes.slice(start, i).unwrap())
-      }
-      let mut p = i
-      loop {
-        let mut run_end = p
-        while run_end < c.end {
-          let rb = c.bytes.at(run_end)
-          if rb == 34 || rb == 92 || rb < 32 { break }
-          run_end += 1
-        }
-        if run_end > p {
-          buf = buf.extend(c.bytes.slice(p, run_end).unwrap())
-          p = run_end
-        }
-        let (ch, next_p) = j_utf8_step(c.bytes, p, c.end, rem)?
-        p = next_p
-        if ch == 34 {
-          return Ok((JsonCursor { pos: p, ..c }, buf.to_bytes().to_utf8().unwrap()))
-        }
-        if ch == 92 {
-          let (esc, esc_p) = j_utf8_step(c.bytes, p, c.end, rem)?
-          p = esc_p
-          let out_cp = if esc == 34 || esc == 92 || esc == 47 {
-            esc
-          } else if esc == 98 {
-            8
-          } else if esc == 102 {
-            12
-          } else if esc == 110 {
-            10
-          } else if esc == 114 {
-            13
-          } else if esc == 116 {
-            9
-          } else if esc == 117 {
-            let (raw_code, hp) = j_read_hex4(c.bytes, p, c.end, rem)?
-            p = hp
-            let mut code = raw_code
-            if code >= 55296 && code <= 56319 {
-              if p >= c.end || c.bytes.at(p) != 92 {
-                return Err((p, rem, "missing low surrogate"))
-              }
-              p += 1
-              if p >= c.end || c.bytes.at(p) != 117 {
-                return Err((p, rem, "missing low surrogate"))
-              }
-              p += 1
-              let (low, lp) = j_read_hex4(c.bytes, p, c.end, rem)?
-              p = lp
-              if low < 56320 || low > 57343 {
-                return Err((p, rem, "invalid low surrogate"))
-              }
-              code = 65536 + (code - 55296) * 1024 + (low - 56320)
-            }
-            if Char.from_int(code) == None {
-              return Err((p, rem, "invalid unicode scalar"))
-            }
-            code
-          } else {
-            return Err((p, rem, "invalid string escape"))
-          }
-          buf = j_push_char(buf, out_cp).unwrap()
-        } else if ch < 32 {
-          return Err((p, rem, "unescaped control character"))
-        } else {
-          buf = j_push_char(buf, ch).unwrap()
-        }
-      }
+    if b != 92 {
+      return Err((p + 1, rem, "unescaped control character"))
     }
-    if b < 32 {
-      return Err((i + 1, rem, "unescaped control character"))
-    }
-    i += 1
   }
-  Err((c.end, rem, "unexpected end of input"))
 }
 
-pub fn j_string(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
+fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
+  let c = j_expect(c, 34, "\"")?
+  let stop = plain_run(c.text, c.pos, c.end)
+  if stop >= c.end {
+    return Err((c.end, c.remaining, "unexpected end of input"))
+  }
+  let b = raw_byte(c.text, stop)
+  if b == 34 {
+    return Ok((JsonCursor { pos: stop + 1, ..c }, raw_text(c.text, c.pos, stop)))
+  }
+  if b == 92 {
+    let (after, s) = j_escaped(c, c.remaining, c.pos, stop)?
+    return Ok((JsonCursor { pos: after, ..c }, s))
+  }
+  Err((stop + 1, c.remaining, "unescaped control character"))
+}
+
+fn j_string(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   j_quoted_raw(c)
 }
 
-pub fn j_char(c: JsonCursor) -> Result[(JsonCursor, Char), (Int, Int, String)] {
+fn j_char(c: JsonCursor) -> Result[(JsonCursor, Char), (Int, Int, String)] {
   let (c, s) = j_string(c)?
-  let cs: Array[Char] = s.chars().collect()
-  if cs.len() != 1 {
-    return Err((c.pos, c.remaining, "expected one character"))
+  match s.get(0) {
+    Some(ch) if after_scalar(s, 0) == s.byte_len() => Ok((c, ch)),
+    _ => Err((c.pos, c.remaining, "expected one character")),
   }
-  Ok((c, cs[0]))
 }
 
-pub fn j_bool(c: JsonCursor) -> Result[(JsonCursor, Bool), (Int, Int, String)] {
+fn j_bool(c: JsonCursor) -> Result[(JsonCursor, Bool), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   if let Some(next) = j_eat_word(c, "true") {
     return Ok((next, true))
@@ -659,37 +743,57 @@ pub fn j_bool(c: JsonCursor) -> Result[(JsonCursor, Bool), (Int, Int, String)] {
   Err((c.pos, c.remaining, "expected true or false"))
 }
 
-fn j_digits(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
-  let mut p = c.pos
-  while p < c.end {
-    let b = c.bytes.at(p)
-    if b >= 48 && b <= 57 { p += 1 } else { break }
+fn digit_run(text: String, start: Int, end: Int) -> Int {
+  let mut p = start
+  while p < end {
+    let b = raw_byte(text, p)
+    if b < 48 || b > 57 { break }
+    p += 1
   }
-  if p == c.pos {
-    return Err((c.pos, c.remaining, "expected decimal digits"))
-  }
-  Ok(JsonCursor { pos: p, ..c })
+  p
 }
 
-pub fn j_number_token(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
-  let start = c.pos
-  let mut cur = match j_eat(c, 45) { Some(n) => n, None => c }
-  cur = match j_eat(cur, 48) { Some(n) => n, None => j_digits(cur)? }
-  if let Some(after_dot) = j_eat(cur, 46) {
-    cur = j_digits(after_dot)?
-  }
-  if j_peek(cur) == 101 || j_peek(cur) == 69 {
-    cur = JsonCursor { pos: cur.pos + 1, ..cur }
-    if j_peek(cur) == 45 || j_peek(cur) == 43 {
-      cur = JsonCursor { pos: cur.pos + 1, ..cur }
+// The end of the number at `start`, or -1 - p when digits are missing at p.
+fn number_end(text: String, start: Int, end: Int) -> Int {
+  let mut p = start
+  if p < end && raw_byte(text, p) == 45 { p += 1 }
+  if p < end && raw_byte(text, p) == 48 {
+    p += 1
+  } else {
+    let q = digit_run(text, p, end)
+    if q == p {
+      return -1 - p
     }
-    cur = j_digits(cur)?
+    p = q
   }
-  let token = cur.bytes.slice(start, cur.pos).unwrap().to_utf8().unwrap()
-  Ok((cur, token))
+  if p < end && raw_byte(text, p) == 46 {
+    let q = digit_run(text, p + 1, end)
+    if q == p + 1 {
+      return -1 - q
+    }
+    p = q
+  }
+  if p < end && (raw_byte(text, p) | 32) == 101 {
+    p += 1
+    if p < end && (raw_byte(text, p) == 45 || raw_byte(text, p) == 43) { p += 1 }
+    let q = digit_run(text, p, end)
+    if q == p {
+      return -1 - p
+    }
+    p = q
+  }
+  p
 }
 
-pub fn j_int(c: JsonCursor) -> Result[(JsonCursor, Int), (Int, Int, String)] {
+fn j_number_token(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
+  let stop = number_end(c.text, c.pos, c.end)
+  if stop < 0 {
+    return Err((-1 - stop, c.remaining, "expected decimal digits"))
+  }
+  Ok((JsonCursor { pos: stop, ..c }, raw_text(c.text, c.pos, stop)))
+}
+
+fn j_int(c: JsonCursor) -> Result[(JsonCursor, Int), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   let (c, token) = j_number_token(c)?
   match token.to_int() {
@@ -698,7 +802,7 @@ pub fn j_int(c: JsonCursor) -> Result[(JsonCursor, Int), (Int, Int, String)] {
   }
 }
 
-pub fn j_f64(c: JsonCursor) -> Result[(JsonCursor, F64), (Int, Int, String)] {
+fn j_f64(c: JsonCursor) -> Result[(JsonCursor, F64), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   let (c, token) = j_number_token(c)?
   match token.to_f64() {
@@ -707,70 +811,535 @@ pub fn j_f64(c: JsonCursor) -> Result[(JsonCursor, F64), (Int, Int, String)] {
   }
 }
 
-pub fn j_skip(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
-  let mut cur = c
-  let mut closers: Array[Int] = []
-  loop {
-    cur = j_space(j_count(cur)?)
-    let b = j_peek(cur)
-    let mut open = 0
-    if b == 123 {
-      open = 125
-    } else if b == 91 {
-      open = 93
-    } else if b == 34 {
-      let (next, _) = j_quoted_raw(cur)?
-      cur = next
-    } else if b == 45 || (b >= 48 && b <= 57) {
-      let (next, _) = j_number_token(cur)?
-      cur = next
-    } else if let Some(n) = j_eat_word(cur, "true") {
-      cur = n
-    } else if let Some(n) = j_eat_word(cur, "false") {
-      cur = n
-    } else if let Some(n) = j_eat_word(cur, "null") {
-      cur = n
+// --- Allocation-free readers of common tokens (Issue #661) ---
+
+// These are called for every token, and a call clears a frame in proportion to
+// its values. So they read compact JSON only and leave spaces to the others.
+
+// A number of at most 14 bytes after its sign, without an exponent:
+// digits * 2^10 + fraction digits * 2^6 + sign * 2^5 + bytes consumed.
+fn js_decimal(text: String, st: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let sign = if from < end && raw_byte(text, from) == 45 { 1 } else { 0 }
+  let first = from + sign
+  let limit = if first + 15 < end { first + 15 } else { end }
+  let mut p = first
+  let mut n = 0
+  let mut dot = 0
+  let mut b = 0
+  while p < limit {
+    b = raw_byte(text, p)
+    if b >= 48 && b <= 57 {
+      n = n * 10 + b - 48
+    } else if b == 46 && dot == 0 && p > first {
+      dot = p + 1
     } else {
-      return Err((cur.pos, cur.remaining, "expected JSON value"))
+      break
     }
-    if open != 0 {
-      if closers.len() == 64 {
-        return Err((cur.pos, cur.remaining, "ignored value nests too deeply"))
+    p += 1
+  }
+  if st < ONE || p == first || p == dot || p - first > 14 || (p < end && (b == 46 || (b | 32) == 101)) {
+    return -1
+  }
+  if raw_byte(text, first) == 48 && p > first + 1 && dot != first + 2 {
+    return -1
+  }
+  (((n * 16 + (if dot == 0 { 0 } else { p - dot })) * 2) + sign) * 32 + p - from
+}
+fn js_decimal_int(found: Int) -> Int { if found & 32 == 0 { found >> 10 } else { 0 - (found >> 10) } }
+fn js_decimal_f64(found: Int) -> F64 { scaled(found >> 10, 0 - ((found >> 6) & 15), found & 32 != 0) }
+
+// The state after one key and its colon, when both are written without spaces.
+// `want` is the place of the name in the key table * 2^20 + its length, or 0.
+fn js_want(text: String, st: Int, table: String, want: Int) -> Int {
+  let n = want & 1048575
+  let start = (st & POS) + 1
+  let stop = start + n
+  if want == 0 || stop + 1 >= text.byte_len() || raw_byte(text, stop) != 34 || raw_byte(text, stop + 1) != 58 || raw_byte(text, start - 1) != 34 {
+    return -1
+  }
+  let shift = (want >> 20) - start
+  let mut p = start
+  while p < stop {
+    if raw_byte(text, p) != raw_byte(table, p + shift) {
+      return -1
+    }
+    p += 1
+  }
+  spaced(text, st + n + 3)
+}
+
+// Skip spaces before a value, unless the budget is spent: that error alone
+// points before the spaces.
+fn spaced(text: String, st: Int) -> Int {
+  let p = st & POS
+  if st < ONE || p >= text.byte_len() || raw_byte(text, p) > 32 { st } else { st - p + skip_ws(text, p, text.byte_len()) }
+}
+
+// An Int below 2^51 in magnitude: (value + 2^51) * 1024 + bytes consumed.
+fn js_int(text: String, st: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let mut p = from
+  let mut b = 32
+  while p < end {
+    b = raw_byte(text, p)
+    if b == 32 || b == 10 || b == 13 || b == 9 { p += 1 } else { break }
+  }
+  let negative = b == 45
+  if negative { p += 1 }
+  let first = p
+  let mut n = 0
+  b = 0
+  while p < end {
+    b = raw_byte(text, p)
+    if b < 48 || b > 57 || p - first > 16 { break }
+    n = n * 10 + b - 48
+    p += 1
+  }
+  let digits = p - first
+  // Leave fractions, exponents, wide values and leading zeros to `j_int`.
+  if st < ONE || digits == 0 || digits > 1 && raw_byte(text, first) == 48 || n >= 2251799813685248 || p - from > 1023 {
+    return -1
+  }
+  if p < end && (b >= 48 && b <= 57 || b == 46 || (b | 32) == 101) {
+    return -1
+  }
+  ((if negative { 0 - n } else { n }) + 2251799813685248) * 1024 + p - from
+}
+
+// The state after a number of any form. `js_f64` gives its value.
+fn js_number(text: String, st: Int) -> Int {
+  let from = st & POS
+  let stop = number_end(text, skip_ws(text, from, text.byte_len()), text.byte_len())
+  if stop < 0 || st < ONE { -1 } else { st - ONE + stop - from }
+}
+
+// Exact for 0 <= k <= 22, as is every intermediate product.
+fn pow10(k: Int) -> F64 {
+  let mut x = if k >= 16 { 1.0e16 } else if k >= 8 { 1.0e8 } else { 1.0 }
+  let mut i = k % 8
+  while i > 0 {
+    x *= 10.0
+    i -= 1
+  }
+  x
+}
+
+// Correctly rounded: both operands are exact, so IEEE 754 rounds only once.
+// Requires |digits| <= 2^53 and |scale| <= 22.
+fn scaled(digits: Int, scale: Int, negative: Bool) -> F64 {
+  let n = digits.to_f64()
+  let x = if scale == 0 { n } else if scale < 0 { n / pow10(0 - scale) } else { n * pow10(scale) }
+  if negative { -x } else { x }
+}
+
+// The value of the number between two states accepted by `js_number`.
+fn js_f64(text: String, st: Int, after: Int) -> F64 {
+  let end = after & POS
+  let start = skip_ws(text, st & POS, end)
+  let negative = raw_byte(text, start) == 45
+  let mut p = if negative { start + 1 } else { start }
+  let mut n = 0
+  let mut scale = 0
+  let mut point = 0
+  while p < end {
+    let b = raw_byte(text, p)
+    if b == 46 {
+      point = 1
+    } else if b < 48 || n >= 900719925474099 {
+      break
+    } else if b > 57 {
+      break
+    } else {
+      n = n * 10 + b - 48
+      scale -= point
+    }
+    p += 1
+  }
+  if p < end && (raw_byte(text, p) | 32) == 101 {
+    let sign = raw_byte(text, p + 1)
+    p += if sign == 43 || sign == 45 { 2 } else { 1 }
+    let mut e = 0
+    while p < end && e < 1000 {
+      e = e * 10 + raw_byte(text, p) - 48
+      p += 1
+    }
+    scale += if sign == 45 { 0 - e } else { e }
+  }
+  if p == end && scale >= -22 && scale <= 22 {
+    return scaled(n, scale, negative)
+  }
+  raw_f64(raw_text(text, start, end))
+}
+
+// A string without escapes: its first byte * 2^25 + its end.
+fn js_quoted(text: String, st: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  if from >= end || raw_byte(text, from) != 34 {
+    return -1
+  }
+  let mut p = from + 1
+  while p < end {
+    let b = raw_byte(text, p)
+    if b == 34 {
+      return (from + 1) * ONE + p
+    }
+    if b == 92 || b < 32 {
+      return -1
+    }
+    p += 1
+  }
+  -1
+}
+fn js_text(text: String, found: Int) -> String { raw_text(text, found >> 25, found & POS) }
+
+// The state after `true` (with CLOSED) or `false`.
+fn js_bool(text: String, st: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let p = skip_ws(text, from, end)
+  if st < ONE || p >= end {
+    return -1
+  }
+  if raw_byte(text, p) == 116 {
+    return if at_word(text, p, end, "true") { CLOSED + st - ONE + p + 4 - from } else { -1 }
+  }
+  if at_word(text, p, end, "false") { st - ONE + p + 5 - from } else { -1 }
+}
+
+// Count an optional value: the state after `null` (with CLOSED), else at it.
+fn js_null(text: String, st: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let p = skip_ws(text, from, end)
+  if st < ONE {
+    return -1
+  }
+  if p < end && raw_byte(text, p) == 110 && at_word(text, p, end, "null") {
+    return CLOSED + st - ONE + p + 4 - from
+  }
+  st - ONE + p - from
+}
+
+// Count a value and enter it. CLOSED when it is empty.
+fn js_open(text: String, st: Int, open: Int, close: Int) -> Int {
+  let p = st & POS
+  if st >= ONE && p + 1 < text.byte_len() && raw_byte(text, p) == open {
+    let b = raw_byte(text, p + 1)
+    if b == close {
+      return CLOSED + st - ONE + 2
+    }
+    if b > 32 {
+      return st - ONE + 1
+    }
+  }
+  open_spaced(text, st, open, close)
+}
+
+fn open_spaced(text: String, st: Int, open: Int, close: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let mut p = skip_ws(text, from, end)
+  if st < ONE || p >= end || raw_byte(text, p) != open {
+    return -1
+  }
+  p = skip_ws(text, p + 1, end)
+  if p < end && raw_byte(text, p) == close {
+    return CLOSED + st - ONE + p + 1 - from
+  }
+  st - ONE + p - from
+}
+
+// The next `,`, or `close` with CLOSED.
+fn js_next(text: String, st: Int, close: Int) -> Int {
+  let p = st & POS
+  if p < text.byte_len() {
+    let b = raw_byte(text, p)
+    if b == 44 {
+      return spaced(text, st + 1)
+    }
+    if b == close {
+      return CLOSED + st + 1
+    }
+  }
+  next_spaced(text, st, close)
+}
+
+fn next_spaced(text: String, st: Int, close: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let mut p = from
+  while p < end {
+    let b = raw_byte(text, p)
+    if b == 44 {
+      return spaced(text, st + p + 1 - from)
+    }
+    if b == close {
+      return CLOSED + st + p + 1 - from
+    }
+    if b != 32 && b != 10 && b != 13 && b != 9 {
+      return -1
+    }
+    p += 1
+  }
+  -1
+}
+
+fn js_expect(text: String, st: Int, byte: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let p = skip_ws(text, from, end)
+  if p < end && raw_byte(text, p) == byte { st + p + 1 - from } else { -1 }
+}
+
+// Key tables are one literal, generated by native_formats.shiki: n + 1 byte
+// offsets of five base-64 digits from '0', then the names. A leading digit of
+// 32 or more marks a name that no unescaped key can spell.
+fn name_at(table: String, k: Int) -> Int {
+  let p = k * 5
+  let high = ((raw_byte(table, p) - 48) & 31) * 64 + raw_byte(table, p + 1) - 48
+  ((high * 64 + raw_byte(table, p + 2) - 48) * 64 + raw_byte(table, p + 3) - 48) * 64 + raw_byte(table, p + 4) - 48
+}
+
+// Compare the unescaped key at `st` with each name, `hint` first, and read a
+// following `tail` byte unless it is 0. Returns index * 2^46 + state. An index
+// of 2^17 or more does not fit in 63 bits, so `j_find` looks that key up.
+fn js_key(text: String, st: Int, table: String, n: Int, hint: Int, tail: Int) -> Int {
+  let end = text.byte_len()
+  let from = st & POS
+  let start = skip_ws(text, from, end) + 1
+  if start >= end || raw_byte(text, start - 1) != 34 {
+    return -1
+  }
+  let mut k = if hint < n { hint } else { 0 }
+  for _ in 0..<n {
+    let stop = same_name(text, start, end, table, name_at(table, k), name_at(table, k + 1))
+    if stop > 0 && raw_byte(table, k * 5) < 80 {
+      if k >= 131072 {
+        return -1
       }
-      cur = j_space(JsonCursor { pos: cur.pos + 1, ..cur })
-      if let Some(after) = j_eat(cur, open) {
-        cur = after
-      } else {
-        closers = closers.push(open)
-        if open == 125 {
-          let (after_k, _) = j_quoted_raw(cur)?
-          cur = j_expect(after_k, 58, ":")?
+      let mut p = stop
+      if tail != 0 {
+        p = skip_ws(text, stop, end)
+        if p >= end || raw_byte(text, p) != tail {
+          return -1
         }
+        p += 1
+      }
+      let next = st + p - from
+      return k * 70368744177664 + (if tail != 0 { spaced(text, next) } else { next })
+    }
+    k = if k + 1 < n { k + 1 } else { 0 }
+  }
+  -1
+}
+
+// The byte after the closing quote, or 0.
+fn same_name(text: String, start: Int, end: Int, table: String, first: Int, last: Int) -> Int {
+  let stop = start + last - first
+  if stop >= end || raw_byte(text, stop) != 34 {
+    return 0
+  }
+  let shift = first - start
+  let mut p = start
+  while p < stop {
+    if raw_byte(text, p) != raw_byte(table, p + shift) {
+      return 0
+    }
+    p += 1
+  }
+  stop + 1
+}
+
+// --- Exact fallbacks with the contracts of `js_*` ---
+
+fn j_fault(st: Int, message: String) -> (Int, Int, String) { (st & POS, st >> 25, message) }
+
+fn jx_int(c: JsonCursor, st: Int) -> Result[(Int, Int), (Int, Int, String)] {
+  let r = js_int(c.text, st)
+  if r >= 0 {
+    return Ok((st - ONE + (r & 1023), (r >> 10) - 2251799813685248))
+  }
+  let (c, x) = j_int(j_at(c, st))?
+  Ok((j_state(c), x))
+}
+fn jx_f64(c: JsonCursor, st: Int) -> Result[(Int, F64), (Int, Int, String)] {
+  let after = js_number(c.text, st)
+  if after >= 0 {
+    let x = js_f64(c.text, st, after)
+    if x.is_finite() {
+      return Ok((after, x))
+    }
+  }
+  let (c, x) = j_f64(j_at(c, st))?
+  Ok((j_state(c), x))
+}
+fn jx_bool(c: JsonCursor, st: Int) -> Result[(Int, Bool), (Int, Int, String)] {
+  let (c, x) = j_bool(j_at(c, st))?
+  Ok((j_state(c), x))
+}
+fn jx_char(c: JsonCursor, st: Int) -> Result[(Int, Char), (Int, Int, String)] {
+  let (c, x) = j_char(j_at(c, st))?
+  Ok((j_state(c), x))
+}
+fn jx_string(c: JsonCursor, st: Int) -> Result[(Int, String), (Int, Int, String)] {
+  if st < ONE {
+    return Err((st & POS, 0, "too many values"))
+  }
+  let start = skip_ws(c.text, st & POS, c.end)
+  let next = st - ONE - (st & POS) + start
+  if start < c.end && raw_byte(c.text, start) == 34 {
+    let stop = plain_run(c.text, start + 1, c.end)
+    if stop < c.end && raw_byte(c.text, stop) == 92 {
+      let (after, s) = j_escaped(c, next >> 25, start + 1, stop)?
+      return Ok((next - start + after, s))
+    }
+  }
+  jx_quoted(c, next)
+}
+fn jx_quantity(c: JsonCursor, st: Int, dim: String) -> Result[(Int, F64), (Int, Int, String)] {
+  let (c, x) = j_quantity(j_at(c, st), dim)?
+  Ok((j_state(c), x))
+}
+fn jx_quoted(c: JsonCursor, st: Int) -> Result[(Int, String), (Int, Int, String)] {
+  let (c, x) = j_quoted_raw(j_at(c, st))?
+  Ok((j_state(c), x))
+}
+fn jx_expect(c: JsonCursor, st: Int, byte: Int, label: String) -> Result[Int, (Int, Int, String)] {
+  Ok(j_state(j_expect(j_at(c, st), byte, label)?))
+}
+fn jx_next(c: JsonCursor, st: Int) -> Result[Int, (Int, Int, String)] { jx_expect(c, st, 44, ",") }
+fn jx_open_array(c: JsonCursor, st: Int) -> Result[Int, (Int, Int, String)] {
+  Ok(j_state(j_space(j_expect(j_count(j_at(c, st))?, 91, "[")?)))
+}
+fn jx_open_map(c: JsonCursor, st: Int) -> Result[Int, (Int, Int, String)] {
+  Ok(j_state(j_space(j_expect(j_count(j_at(c, st))?, 123, "{")?)))
+}
+// Count a record or an enum value, then check its depth at its first byte.
+fn jx_enter(c: JsonCursor, st: Int, depth: Int) -> Result[Int, (Int, Int, String)] {
+  let c = j_space(j_count(j_at(c, st))?)
+  j_check_depth(c, depth)?
+  Ok(j_state(c))
+}
+fn jx_open_record(c: JsonCursor, st: Int, depth: Int) -> Result[Int, (Int, Int, String)] {
+  jx_expect(c, jx_enter(c, st, depth)?, 123, "{")
+}
+fn j_duplicate(c: JsonCursor, st: Int) -> (Int, Int, String) {
+  match j_quoted_raw(j_at(c, st)) {
+    Ok((c, key)) => (c.pos, c.remaining, "duplicate field " + key),
+    Err(e) => e,
+  }
+}
+
+// The index of a decoded key, or -1.
+fn j_find(table: String, n: Int, key: String) -> Int {
+  for k in 0..<n {
+    if raw_text(table, name_at(table, k), name_at(table, k + 1)) == key {
+      return k
+    }
+  }
+  -1
+}
+
+// After the key at `p` and its colon, or -1 unless the key is unescaped.
+fn plain_key(text: String, start: Int, end: Int) -> Int {
+  let mut p = skip_ws(text, start, end)
+  if p >= end || raw_byte(text, p) != 34 {
+    return -1
+  }
+  p = plain_run(text, p + 1, end)
+  if p >= end || raw_byte(text, p) != 34 {
+    return -1
+  }
+  p = skip_ws(text, p + 1, end)
+  if p < end && raw_byte(text, p) == 58 { p + 1 } else { -1 }
+}
+
+fn skip_key(c: JsonCursor, start: Int, rem: Int) -> Result[Int, (Int, Int, String)] {
+  let next = plain_key(c.text, start, c.end)
+  if next >= 0 {
+    return Ok(next)
+  }
+  let (after, _) = j_quoted_raw(JsonCursor { pos: start, remaining: rem, ..c })?
+  Ok(j_expect(after, 58, ":")?.pos)
+}
+
+fn j_skip(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
+  let text = c.text
+  let end = c.end
+  let mut p = c.pos
+  let mut rem = c.remaining
+  // Open containers, at most 64: a bit of `objects` is set for `{`.
+  let mut depth = 0
+  let mut objects = 0
+  loop {
+    if rem <= 0 {
+      return Err((p, 0, "too many values"))
+    }
+    rem -= 1
+    p = skip_ws(text, p, end)
+    let b = if p < end { raw_byte(text, p) } else { -1 }
+    if b == 123 || b == 91 {
+      if depth == 64 {
+        return Err((p, rem, "ignored value nests too deeply"))
+      }
+      p = skip_ws(text, p + 1, end)
+      if p < end && raw_byte(text, p) == b + 2 {
+        p += 1
+      } else {
+        let bit = 1 << depth
+        objects = if b == 123 { objects | bit } else { objects & (-1 ^ bit) }
+        depth += 1
+        if b == 123 { p = skip_key(c, p, rem)? }
         continue
       }
+    } else if b == 34 {
+      let stop = plain_run(text, p + 1, end)
+      if stop < end && raw_byte(text, stop) == 34 {
+        p = stop + 1
+      } else {
+        let (after, _) = j_quoted_raw(JsonCursor { pos: p, remaining: rem, ..c })?
+        p = after.pos
+      }
+    } else if b == 45 || (b >= 48 && b <= 57) {
+      let stop = number_end(text, p, end)
+      if stop < 0 {
+        return Err((-1 - stop, rem, "expected decimal digits"))
+      }
+      p = stop
+    } else if at_word(text, p, end, "true") || at_word(text, p, end, "null") {
+      p += 4
+    } else if at_word(text, p, end, "false") {
+      p += 5
+    } else {
+      return Err((p, rem, "expected JSON value"))
     }
     loop {
-      if closers.is_empty() {
-        return Ok(cur)
+      if depth == 0 {
+        return Ok(JsonCursor { pos: p, remaining: rem, ..c })
       }
-      let closer = closers[closers.len() - 1]
-      cur = j_space(cur)
-      if let Some(after) = j_eat(cur, closer) {
-        cur = after
-        closers = closers[0..<closers.len() - 1]
+      let object = ((objects >> (depth - 1)) & 1) == 1
+      p = skip_ws(text, p, end)
+      let b = if p < end { raw_byte(text, p) } else { -1 }
+      if b == (if object { 125 } else { 93 }) {
+        p += 1
+        depth -= 1
         continue
       }
-      cur = j_expect(cur, 44, ",")?
-      if closer == 125 {
-        let (after_k, _) = j_quoted_raw(cur)?
-        cur = j_expect(after_k, 58, ":")?
+      if b != 44 {
+        return Err((p, rem, "expected ','"))
       }
+      p += 1
+      if object { p = skip_key(c, p, rem)? }
       break
     }
   }
 }
 
-pub fn j_scan_object(c: JsonCursor) -> Result[(JsonCursor, Array[(String, Int, Int)]), (Int, Int, String)] {
+fn j_scan_object(c: JsonCursor) -> Result[(JsonCursor, Array[(String, Int, Int)]), (Int, Int, String)] {
   let mut cur = j_space(j_expect(c, 123, "{")?)
   let mut entries: Array[(String, Int, Int)] = []
   let mut seen: Set[String] = Set.new()
@@ -799,6 +1368,14 @@ pub fn j_scan_object(c: JsonCursor) -> Result[(JsonCursor, Array[(String, Int, I
   }
 }
 
+// Controls, formats, separators other than ' ' and private use (Rust `Debug`).
+fn unprintable(n: Int) -> Bool {
+  n < 32 || n >= 127 && n <= 160 || n == 173 || n >= 1536 && n <= 1541 || n == 1564 || n == 1757 || n == 1807 ||
+    n == 5760 || n == 6158 || n >= 8192 && n <= 8207 || n >= 8232 && n <= 8239 || n >= 8287 && n <= 8303 || n == 12288 ||
+    n >= 57344 && n <= 63743 || n == 65279 || n >= 65520 && n <= 65531 || n % 65536 >= 65534 || n >= 917504 && n < 917760 ||
+    n >= 918000
+}
+
 fn rust_debug_quote(s: String) -> String {
   let mut out = "\""
   for c in s.chars() {
@@ -813,7 +1390,9 @@ fn rust_debug_quote(s: String) -> String {
       out += "\\r"
     } else if c == '\t' {
       out += "\\t"
-    } else if n < 32 || n == 127 {
+    } else if n == 0 {
+      out += "\\0"
+    } else if unprintable(n) {
       out += "\\u{" + n.to_string_radix(16) + "}"
     } else {
       out += c.to_string()
@@ -822,16 +1401,16 @@ fn rust_debug_quote(s: String) -> String {
   out + "\""
 }
 
-pub fn j_unknown(kind: String, key: String) -> String {
+fn j_unknown(kind: String, key: String) -> String {
   let cs: Array[Char] = key.chars().collect()
   let preview = if cs.len() <= 64 { key } else { slice(cs, 0, 64) }
   "unknown " + kind + " " + rust_debug_quote(preview)
 }
 
-pub fn j_prefix(e: (Int, Int, String), key: String) -> (Int, Int, String) { (e.0, e.1, key + ": " + e.2) }
-pub fn j_err(e: (Int, Int, String)) -> String { "JSON byte " + e.0.to_string() + ": " + e.2 }
+fn j_prefix(e: (Int, Int, String), key: String) -> (Int, Int, String) { (e.0, e.1, key + ": " + e.2) }
+fn j_err(e: (Int, Int, String)) -> String { "JSON byte " + e.0.to_string() + ": " + e.2 }
 
-pub fn j_render_entries(entries: Array[(String, String)], declared: Bool) -> Result[String, String] {
+fn j_render_entries(entries: Array[(String, String)], declared: Bool) -> Result[String, String] {
   let ordered = if declared { entries } else { entries.sort_by_key(fn(e: (String, String)) { e.0 }) }
   let mut parts: Array[String] = []
   let mut total = 2
@@ -1346,7 +1925,7 @@ pub fn native_parse_quantity(text: String, expected_dim: String, decimal: Char) 
   Ok(si)
 }
 
-pub fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F64), (Int, Int, String)] {
+fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F64), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   let b = j_peek(c)
   if b == 123 {
@@ -1365,7 +1944,9 @@ pub fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F6
           }
           let (after_n, tok) = j_number_token(cur)?
           match tok.to_f64() {
-            Some(n) if n.is_finite() => { val = Some(n); cur = after_n },
+            Some(n) if n.is_finite() => { val = Some(n);
+              cur = after_n
+            },
             _ => return Err((after_n.pos, after_n.remaining, "expected finite F64")),
           }
         } else if k == "unit" {
@@ -1508,9 +2089,7 @@ pub fn native_encode_yaml(json: String) -> Result[String, String] {
 pub fn native_decode_toml(text: String) -> Result[Value, String] {
   let raw = wire.call_bytes("formats", "decode_toml", [octets.Bytes.from_utf8(text)])?
   let json = unwrap_format_packet(raw)?
-  let b = octets.Bytes.from_utf8(json)
-  let c = JsonCursor { bytes: b, pos: 0, end: b.len(), remaining: 1048576, lenient: false }
-  let (after, v) = parse_bridge_value(c, 0)?
+  let (after, v) = parse_bridge_value(whole(json, false), 0)?
   let _ = after
   Ok(v)
 }
@@ -1518,9 +2097,7 @@ pub fn native_decode_toml(text: String) -> Result[Value, String] {
 pub fn native_decode_yaml(text: String, hint: String) -> Result[Value, String] {
   let raw = wire.call_bytes("formats", "decode_yaml", [octets.Bytes.from_utf8(text), octets.Bytes.from_utf8(hint)])?
   let json = unwrap_format_packet(raw)?
-  let b = octets.Bytes.from_utf8(json)
-  let c = JsonCursor { bytes: b, pos: 0, end: b.len(), remaining: 1048576, lenient: false }
-  let (after, v) = parse_bridge_value(c, 0)?
+  let (after, v) = parse_bridge_value(whole(json, false), 0)?
   let _ = after
   Ok(v)
 }

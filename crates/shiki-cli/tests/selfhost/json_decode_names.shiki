@@ -1,0 +1,60 @@
+// Issue #661. The test replaces A, B, C and D with names of 40,000 bytes, so
+// the key table of each type is over 128 KiB.
+struct Big {
+  @serde(rename = "NAME_A") a: Int,
+  @serde(rename = "NAME_B") b: String,
+  @serde(rename = "NAME_C") c: Option[Int],
+  @serde(rename = "NAME_D") d: F64,
+}
+
+enum Choice {
+  @serde(rename = "NAME_A") A(Int),
+  @serde(rename = "NAME_B") B,
+  @serde(rename = "NAME_C") C(String),
+  @serde(rename = "NAME_D") D(Big),
+}
+
+@serde(unit = "string")
+enum Word {
+  @serde(rename = "NAME_A") WA,
+  @serde(rename = "NAME_B") WB,
+  @serde(rename = "NAME_C") WC,
+  @serde(rename = "NAME_D") WD,
+}
+
+fn name(letter: String) -> String { letter.repeat(40000) }
+fn key(letter: String) -> String { "\"" + name(letter) + "\"" }
+// Messages may repeat a whole name.
+fn short(s: String) -> String { s.byte_len().to_string() + " " + s.replace(name("a"), "<a>").replace(name("b"), "<b>").replace(name("c"), "<c>").replace(name("d"), "<d>") }
+
+fn big(s: String) effects { Console } {
+  let r: Result[Big, String] = Json.decode(s)
+  println(r.map_err(short))
+}
+fn choices(s: String) effects { Console } {
+  let r: Result[Array[Choice], String] = Json.decode(s)
+  println(r.map_err(short))
+}
+fn words(s: String) effects { Console } {
+  let r: Result[Array[Word], String] = Json.decode(s)
+  println(r.map_err(short))
+}
+
+fn main() effects { Console } {
+  let (a, b, c, d) = (key("a"), key("b"), key("c"), key("d"))
+  let escaped = "\"\\u0064" + "d".repeat(39999) + "\""
+  big("{" + a + ":1," + b + ":\"x\"," + c + ":3," + d + ":4.5}")
+  big("{ " + d + " : 4.5 , " + b + " : \"x\" , " + a + " : 1 }")
+  big("{" + a + ":1," + b + ":\"x\"," + escaped + ":4.5}")
+  big("{" + a + ":1," + b + ":\"x\"," + d + ":4.5," + escaped + ":4.5}")
+  big("{" + a + ":1," + a + ":2}")
+  big("{" + a + ":1," + d + ":4.5}")
+  big("{" + a + ":true}")
+  big("{\"" + "a".repeat(39999) + "\":1}")
+  big("{\"" + "a".repeat(40001) + "\":1}")
+  choices("[{" + a + ":[1]},{" + b + ":[]},{" + c + ":[\"s\"]},{" + d + ":[{" + a + ":1," + b + ":\"x\"," + d + ":0}]}]")
+  choices("[{" + escaped + ":[]}]")
+  choices("[{\"" + "a".repeat(39999) + "\":[1]}]")
+  words("[" + [a, b, c, d, escaped].join(",") + "]")
+  words("[\"" + "d".repeat(39999) + "\"]")
+}
