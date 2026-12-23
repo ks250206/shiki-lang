@@ -2938,7 +2938,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   let (x1, sig) = add_type(start.x, func_type([vt, vt], [Val.I32]))
   let slot = x1.helpers.len()
   let (x2, id) = add_helper(x1, sig, [(5, Val.I32)], [])
-  let (ready, check) = recursive_entry(Body { x: Extra { named: x2.named.insert(name, id), ..x2 }, ..start }, t)
+  let (ready, enter) = recursive_entry(Body { x: Extra { named: x2.named.insert(name, id), ..x2 }, ..start }, t)
   let mut b = ready
   let mut o: Array[Int] = []
   if !scalar_eq(t).is_empty() && (eq || (t != ir.Ty.F64 && t != ir.Ty.F32)) {
@@ -3034,7 +3034,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   } else {
     return Err(unsupported(span, if eq { "intrinsic value.eq" } else { "intrinsic value.cmp" }))
   }
-  let h = Helper { code: check.concat(o).concat(END), ..b.x.helpers[slot] }
+  let h = Helper { code: enter.concat(o).concat(END), ..b.x.helpers[slot] }
   Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot, h), ..b.x }, ..b }, id))
 }
 
@@ -3047,7 +3047,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
   let (x1, sig) = add_type(start.x, func_type([value_of(start.t, t), Val.I32], []))
   let slot_at = x1.helpers.len()
   let (x2, id) = add_helper(x1, sig, [(2, Val.I32)], [])
-  let (ready, check) = recursive_entry(Body { x: Extra { printers: x2.printers.insert(key(t), id), ..x2 }, ..start }, t)
+  let (ready, enter) = recursive_entry(Body { x: Extra { printers: x2.printers.insert(key(t), id), ..x2 }, ..start }, t)
   let mut b = ready
   let base = index_of(b.t, t)
   let mut o: Array[Int] = []
@@ -3105,7 +3105,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
           o = o.concat(flat([tree_part(base, node, at, 0, j), i32c(1), nested_call(b, part, show)]))
         }
         o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
-        let h = Helper { code: check.concat(o).concat(END), ..b.x.helpers[slot_at] }
+        let h = Helper { code: enter.concat(o).concat(END), ..b.x.helpers[slot_at] }
         return Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, h), ..b.x }, ..b }, id))
       }
       if ["<prelude>::WgDeque", PRELUDE + "::WgDeque"].contains(b.p.adts[a].item.name) {
@@ -3256,7 +3256,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
     },
   }
   let h = b.x.helpers[slot_at]
-  let filled = Helper { code: check.concat(o).concat(END), ..h }
+  let filled = Helper { code: enter.concat(o).concat(END), ..h }
   Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, filled), ..b.x }, ..b }, id))
 }
 
