@@ -120,14 +120,19 @@ statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
               | "let", pattern, "=", expr, "else", block
               | "ghost", "let", ident, "=", expr
               | "assert", expr | fn_decl | const_decl | assignment | expr ;
-assignment    = ident, { ".", ( ident | integer_literal ) | "[", expr, "]" },
-                ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" | ".=" ), expr ;
+assignment    = place, ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" | ".=" ), expr
+              | "(", place, ",", place, { ",", place }, [ "," ], ")", "=", expr ;
+place         = ident, { ".", ( ident | integer_literal ) | "[", expr, "]" } ;
                 (* .= の右辺はメソッド呼び出しで始まる *)
 expr          = prefix_expr, { infix_op, prefix_expr } ;
 prefix_expr   = { "-" | "!" | "~" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ call_args ], ")" | ".", ident
-                        | "[", expr, "]" | "[", type, { ",", type }, "]"
+                        | "[", ( expr | half_range ), "]"
+                        | "[", type, { ",", type }, "]"
                         | "?" } ;   (* 型の並びは総称の関数・型・メソッドの後だけ *)
+half_range    = expr, ".." | ( "..<" | "..=" ), expr ;   (* .. の直後は ] *)
+array         = "[", [ element, { ",", element }, [ "," ] ], "]" ;
+element       = [ ".." ], expr ;
 primary       = literal | path | tuple | array | struct_literal | block
               | interpolated_string | "dbg", "!", "(", [ args ], ")"
               | if_expr | match_expr | loop_expr | closure | hole | quantifier
@@ -370,6 +375,8 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 | Resource[T] | file/socket/device 等の明示的クローズ、GC finalizer に依存しない |
 
 実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。処理系は局所変数を最後に読む箇所で値を移動し、ほかに持ち主のない配列・Map・Set・キュー・構造体を上書き更新する（`push`、`insert`、フィールドや要素への代入、更新構文）。最後の使用は関数ごとの生存解析で推論し、分岐、ループの次の反復、クロージャーの捕捉、`defer`、事後条件、関数やタスクへの引数を考慮する。コピーの要否は実行時の参照の数で決まるので、推論は性能だけに影響する。解放が観測できる値（クロージャー、イテレーター、リソース、型引数）は移動せず、有効範囲の終わりまで保持する。ただし、実装がどれもデータの構造体・列挙型であるソースのトレイトで制約した型引数はデータとして移動する（[ADR 0247](specification/0247-plain-type-parameters-and-native-variants.md)）。一意性の注釈はユーザーのコードにも標準ライブラリにも設けない。`shiki build --target native --explain` は更新がコピーになる箇所と理由を `SHK-B005` で示す（[ADR 0105](specification/0105-uniqueness-inference.md)）。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
+
+`(a, xs[i]) = (x, y)` は複数の場所へ同時に代入する。左辺の添字を左から評価しながら範囲を確かめ、次に右辺をすべて評価し、最後に左の場所から順に書き込む。右辺は同じ個数のタプルで、個数か型が違えば `SHK-T001`、同じ変数やフィールドを 2 度書くと `SHK-N002`。添字の値が等しい場所は認め、右の代入が残る。範囲外の添字は `SHK-R007` で、どの場所も変わらない。`(xs[i], xs[j]) = (xs[j], xs[i])` は、ほかに持ち主のない配列を複製しない。組の入れ子と複合代入は認めない。`a[i..]`、`a[..<j]`、`a[..=j]` は `a[i..<a.len()]`、`a[0..<j]`、`a[0..=j]` と同じで、`a` を一度だけ評価してから書いた端を評価する。`a[..]` と、添字の外の `2..` は構文エラーになる。配列リテラルの `..e` は `Array[T]` の要素を展開する。要素を左から評価し、結果の配列を一度だけ確保する。定数の初期化式には書けない（`SHK-C001`）（[ADR 0359](specification/0359-practical-syntax-and-stdlib-additions.md)）。
 
 `xs .= push(v)` は `xs = xs.push(v)` と同じ再代入を表す。`dbg!(expr)` は式を一度評価して標準エラー出力に記録し、元の値を返す。式自体のエフェクトは変わらない（[ADR 0321](specification/0321-reassignment-method-sugar-and-effect-transparent-dbg.md)）。
 
