@@ -1,0 +1,12 @@
+import std.msgpack
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let data = msgpack.encode(msgpack.List([msgpack.Int(-33), msgpack.Str("shiki")]))?
+  println(data)
+  println(msgpack.decode(data)? == msgpack.List([msgpack.Int(-33), msgpack.Str("shiki")]))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

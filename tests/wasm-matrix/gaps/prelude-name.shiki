@@ -1,0 +1,5 @@
+enum E { A, B }
+
+fn main() effects { Console } {
+  println((0..<3).map(fn(i: Int) { if i == 1 { E.A } else { E.B } }).collect())
+}

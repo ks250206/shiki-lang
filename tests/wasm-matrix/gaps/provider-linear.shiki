@@ -1,0 +1,3 @@
+fn main() effects { Console } {
+  println(Linear.solve([1, 1], [2.0], [1], [4.0]))
+}

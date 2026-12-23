@@ -1,0 +1,11 @@
+import std.modbus
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(modbus.crc16([1, 3, 0, 0, 0, 10])?)
+  println(modbus.unpack_coils(modbus.pack_coils([true, false, true]), 3)?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

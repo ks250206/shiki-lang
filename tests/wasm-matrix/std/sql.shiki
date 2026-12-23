@@ -1,0 +1,11 @@
+import std.sql
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(sql.first_row([7, 8])?)
+  println(sql.exact_one([7, 8]))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

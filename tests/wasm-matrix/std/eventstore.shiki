@@ -1,0 +1,9 @@
+import std.eventstore
+
+fn main() effects { Console } {
+  let entries = [
+    eventstore.Entry { position: 1, stream: "s", version: 1, event: 40 },
+    eventstore.Entry { position: 2, stream: "s", version: 2, event: 2 },
+  ]
+  println(eventstore.project(0, entries, fn(state: Int, event: Int) { state + event }))
+}

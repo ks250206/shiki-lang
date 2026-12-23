@@ -1,0 +1,11 @@
+import std.zarr
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let store = zarr.write(zarr.store(), "", zarr.array_v3([3], [2], "int16", zarr.GzipCodec)?, [4.0, 5.0, 6.0])?
+  println(zarr.read(store, "")?.values)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

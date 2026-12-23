@@ -1,0 +1,7 @@
+import std.sys
+
+async fn main() -> Result[Unit, String] effects { Async, Environment, Console } {
+  println(sys.exit_status("terminate"))
+  println((await sys.cwd()?).is_empty())
+  Ok(())
+}

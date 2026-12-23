@@ -1,0 +1,13 @@
+import std.archive
+import std.bytes
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let packed = archive.to_tar([archive.entry("a.txt", bytes.utf8("hi")?)?])?
+  let files = archive.from_tar(packed, archive.default_extract_options())?
+  println((files.len(), files[0].name, files[0].data))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

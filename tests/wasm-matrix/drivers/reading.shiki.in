@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  println((reading(1, [1.25, 2.5]), reading(2, [1.25, 2.5])))
+  println(fallback(None, 42))
+  println(readings([1, -1, 0], [1.25, 2.5]))
+}

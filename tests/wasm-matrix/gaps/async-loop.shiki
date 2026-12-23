@@ -1,0 +1,7 @@
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  for line in (await Cli.stdin()?).lines() {
+    await Task.sleep(0)
+    println(line)
+  }
+  Ok(())
+}

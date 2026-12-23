@@ -1,0 +1,11 @@
+import std.template
+import std.serde
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(template.render_html("<p>{{ a }}</p>", serde.Object([("a", serde.Text("1 < 2"))]))?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

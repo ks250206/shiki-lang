@@ -1,0 +1,11 @@
+import std.db
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(db.describe(db.classify("database is locked")))
+  println(db.single([42]).is_ok())
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

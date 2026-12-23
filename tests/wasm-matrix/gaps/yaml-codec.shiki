@@ -1,0 +1,6 @@
+struct Row { name: String, value: Int }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  println(Yaml.encode(Row { name: "a", value: 1 })?)
+  Ok(())
+}

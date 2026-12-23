@@ -1,0 +1,11 @@
+import std.netcdf
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let ds = netcdf.dataset().with_unlimited("t").with_variable(netcdf.variable("v", netcdf.NcShort, ["t"], [1.0, -2.0]))
+  println(netcdf.decode(netcdf.encode(ds)?)?.variable("v")?.values)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

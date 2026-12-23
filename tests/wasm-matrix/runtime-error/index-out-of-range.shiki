@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let xs = [1, 2]
+  let i = xs.len()
+  println("before")
+  println(xs[i])
+}

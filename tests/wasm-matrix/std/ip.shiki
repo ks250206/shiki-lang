@@ -1,0 +1,11 @@
+import std.ip
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let net = ip.parse_cidr4("10.0.0.5/24")?
+  println(net.contains(ip.parse_v4("10.0.0.200")?))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

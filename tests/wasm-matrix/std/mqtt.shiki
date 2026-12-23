@@ -1,0 +1,11 @@
+import std.mqtt
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(mqtt.topic_matches("lab/+/temp", "lab/a/temp")?)
+  println(mqtt.encode_remaining_length(321)?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

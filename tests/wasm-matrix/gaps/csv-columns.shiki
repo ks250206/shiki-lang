@@ -1,0 +1,4 @@
+fn main() -> Result[Unit, String] effects { Console } {
+  println(Csv.columns("a,b\n1,2\n", ',')?)
+  Ok(())
+}

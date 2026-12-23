@@ -1,0 +1,5 @@
+import std.http
+
+pub async fn handle(_req: http.Request) -> Result[http.Response, String] effects { Async, FileSystem } {
+  http.text(200, await Fs.read_text("greeting.txt")?)
+}

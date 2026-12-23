@@ -1,0 +1,11 @@
+import std.sync
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let ch = await sync.channel[Int](2)?
+  await sync.send(ch, 40)?
+  println(await sync.recv(ch)?)
+  let n = await sync.atomic_int(1)?
+  await sync.atomic_add_int(n, 41)?
+  println(await sync.atomic_load_int(n)?)
+  Ok(())
+}

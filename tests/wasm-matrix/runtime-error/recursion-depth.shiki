@@ -1,0 +1,6 @@
+fn down(n: Int) -> Int { 1 + down(n + 1) }
+
+fn main() effects { Console } {
+  println("before")
+  println(down(0))
+}

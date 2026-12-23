@@ -1,0 +1,11 @@
+import std.expr
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let slope = expr.parse("x^2 + 3*x")?.diff("x")?.simplify()
+  println(slope.eval([("x", 4.0)])?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

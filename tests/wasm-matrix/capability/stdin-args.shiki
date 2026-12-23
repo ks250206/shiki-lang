@@ -1,0 +1,5 @@
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(await Cli.args()?)
+  print(await Cli.stdin()?)
+  Ok(())
+}

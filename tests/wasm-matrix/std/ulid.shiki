@@ -1,0 +1,10 @@
+import std.ulid
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(ulid.format(ulid.from_parts(1700000000000, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

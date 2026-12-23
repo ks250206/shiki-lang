@@ -1,0 +1,6 @@
+import std.http
+
+pub async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let text = await Http.get("127.0.0.1:18090", "/hello")?
+  http.text(200, req.path + " " + text)
+}
