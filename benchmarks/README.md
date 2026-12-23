@@ -134,100 +134,19 @@ What a report does not contain is listed under "Not measured", with the reason.
 
 ## CI
 
-The jobs below are not wired up yet. Add the first two steps to the `scope` and `selfhost-bootstrap` jobs of `ci.yml`, and the last block as `.github/workflows/native-perf.yml`.
+| Where | What | On failure |
+| --- | --- | --- |
+| `scope` in [`ci.yml`](../.github/workflows/ci.yml) | `test_bench_regression.py`, without a compiler | blocks the pull request |
+| `selfhost-bootstrap` in `ci.yml` | `check`: routes, output and structural budgets, with the report as the artifact `shiki-native-check` | blocks the pull request |
+| [`native-perf.yml`](../.github/workflows/native-perf.yml) | weekly `record` against an older commit, also started by hand | blocks nothing |
 
-```yaml
-      # ci.yml, job `scope`
-      - run: python3 -B scripts/test_bench_regression.py
-
-      # ci.yml, job `selfhost-bootstrap`, after "Verify Stage 2 native routes and outputs"
-      - name: Check native routes, output and structural budgets
-        env:
-          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
-          SHIKI_DATA_THREADS: 2
-        run: |
-          mkdir -p target/native-perf
-          # Remove --allow-missing-budget once budgets.json has linux-x86_64.
-          python3 -B scripts/bench_regression.py check --allow-missing-budget --json target/native-perf/check.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-native-check
-          path: target/native-perf/check.json
-          if-no-files-found: ignore
-```
-
-`budgets.json` only has the platform it was measured on. For Linux, download `check.json` of the first run, then:
+`budgets.json` only has the platforms it was measured on. For a new one, run `check --allow-missing-budget --json check.json` there, then:
 
 ```sh
 python3 -B scripts/bench_regression.py update-budgets --report check.json
 ```
 
-```yaml
-# .github/workflows/native-perf.yml
-name: Native timing
-# Times never decide a pull request. The routes, output and structure are checked in ci.yml.
-on:
-  schedule:
-    - cron: '47 18 * * 6'
-  workflow_dispatch:
-    inputs:
-      baseline:
-        description: Commit to compare with
-        default: HEAD~20
-
-permissions:
-  contents: read
-
-concurrency:
-  group: native-perf
-
-jobs:
-  measure:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    env:
-      SHIKI_DATA_THREADS: 2
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-      - name: Build both compilers
-        env:
-          BASELINE: ${{ inputs.baseline || 'HEAD~20' }}
-        run: |
-          git worktree add ../baseline "$(git rev-parse --verify "$BASELINE^{commit}")"
-          for tree in . ../baseline; do
-            # LangArena and the web server link the provider archives next to their compiler.
-            (cd "$tree" && cargo build --release --locked -p shiki-providers -p shiki-host-providers &&
-              python3 scripts/selfhost_bootstrap.py --release --report target/bootstrap.json \
-                --keep-stage2-standalone target/selfhost-bootstrap/standalone)
-          done
-      - name: Measure
-        env:
-          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
-        run: |
-          python3 -B scripts/bench_regression.py record --fail-on-regression \
-            --baseline-cli ../baseline/target/release/shiki \
-            --baseline-stage2 ../baseline/target/selfhost-bootstrap/standalone/stage2 \
-            --baseline-revision "$(git -C ../baseline rev-parse HEAD)" \
-            --json target/native-perf/record.json --markdown target/native-perf/record.md
-      - if: always()
-        run: cat target/native-perf/record.md >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-native-perf
-          path: target/native-perf
-          if-no-files-found: ignore
-          retention-days: 90
-```
-
-A failed weekly run does not block anything. Open an issue with the report, name the case and the first slow commit, and link the issue of the optimization (`issues` in `suite.json`).
+After a failed weekly run, open an issue with the report, name the case and the first slow commit, and link the issue of the optimization (`issues` in `suite.json`).
 
 ## Other harnesses
 

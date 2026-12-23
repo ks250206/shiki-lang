@@ -631,11 +631,14 @@ class Reports(unittest.TestCase):
             for row in (report := bench.read_json(path))["series"] + report["repeated"]:
                 self.assertTrue(row["metric"] == "error_rate" or min(row["samples"]) > 0, path)
 
-    def test_ci_snippets(self):
+    def test_ci_workflows(self):
         texts = [(bench.ROOT / "benchmarks" / name).read_text(encoding="utf-8") for name in ("README.md", "README.ja.md")]
         blocks, other = (re.findall(r"```(?:yaml|sh)\n.*?```", t, re.S) for t in texts)
         self.assertEqual(blocks, other)
-        weekly = next(b for b in blocks if "native-perf.yml\n" in b)
+        workflows = bench.ROOT / ".github/workflows"
+        ci, weekly = ((workflows / name).read_text(encoding="utf-8") for name in ("ci.yml", "native-perf.yml"))
+        self.assertIn("python3 -B scripts/test_bench_regression.py\n", ci)
+        self.assertRegex(ci, r"python3 -B scripts/bench_regression\.py check .*--json target/native-perf/check\.json\n")
         # LangArena and the web server link the archives of their own compiler, so each worktree needs them.
         loop = re.search(r"for tree in \. \.\./baseline; do\n(.*?)\n +done\n", weekly, re.S).group(1)
         self.assertRegex(loop, r'\(cd "\$tree" && cargo build --release --locked -p shiki-providers -p shiki-host-providers')
@@ -644,7 +647,9 @@ class Reports(unittest.TestCase):
             import yaml
         except ImportError:
             return
-        self.assertIn("measure", yaml.safe_load(weekly.strip("`").removeprefix("yaml"))["jobs"])
+        self.assertIn("measure", yaml.safe_load(weekly)["jobs"])
+        steps = yaml.safe_load(ci)["jobs"]["selfhost-bootstrap"]["steps"]
+        self.assertTrue(any("bench_regression.py check" in step.get("run", "") for step in steps))
 
     def test_every_check_starts_without_a_cache(self):
         caches = []

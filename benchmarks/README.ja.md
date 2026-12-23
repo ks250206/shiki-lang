@@ -134,97 +134,16 @@ Windows では `python` と `stage2.exe` を使う。Stage 2 を埋め込んだ 
 
 ## CI
 
-次のジョブはまだ組み込んでいない。最初の部分を `ci.yml` の `scope` と `selfhost-bootstrap` に加え、最後の部分を `.github/workflows/native-perf.yml` として置く。
+| 場所 | 内容 | 失敗したとき |
+| --- | --- | --- |
+| [`ci.yml`](../.github/workflows/ci.yml) の `scope` | `test_bench_regression.py`。コンパイラは要らない | PR を止める |
+| `ci.yml` の `selfhost-bootstrap` | `check`。経路、出力、構造の予算を調べ、報告を `shiki-native-check` に残す | PR を止める |
+| [`native-perf.yml`](../.github/workflows/native-perf.yml) | 週 1 回、古い版と比べる `record`。手動でも実行できる | 何も止めない |
 
-```yaml
-      # ci.yml, job `scope`
-      - run: python3 -B scripts/test_bench_regression.py
-
-      # ci.yml, job `selfhost-bootstrap`, after "Verify Stage 2 native routes and outputs"
-      - name: Check native routes, output and structural budgets
-        env:
-          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
-          SHIKI_DATA_THREADS: 2
-        run: |
-          mkdir -p target/native-perf
-          # Remove --allow-missing-budget once budgets.json has linux-x86_64.
-          python3 -B scripts/bench_regression.py check --allow-missing-budget --json target/native-perf/check.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-native-check
-          path: target/native-perf/check.json
-          if-no-files-found: ignore
-```
-
-`budgets.json` には計測した環境の値しかない。Linux の分は、最初の実行の `check.json` を取得して次を実行する。
+`budgets.json` には計測した環境の値しかない。新しい環境では `check --allow-missing-budget --json check.json` を実行してから、次を実行する。
 
 ```sh
 python3 -B scripts/bench_regression.py update-budgets --report check.json
-```
-
-```yaml
-# .github/workflows/native-perf.yml
-name: Native timing
-# Times never decide a pull request. The routes, output and structure are checked in ci.yml.
-on:
-  schedule:
-    - cron: '47 18 * * 6'
-  workflow_dispatch:
-    inputs:
-      baseline:
-        description: Commit to compare with
-        default: HEAD~20
-
-permissions:
-  contents: read
-
-concurrency:
-  group: native-perf
-
-jobs:
-  measure:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    env:
-      SHIKI_DATA_THREADS: 2
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-      - name: Build both compilers
-        env:
-          BASELINE: ${{ inputs.baseline || 'HEAD~20' }}
-        run: |
-          git worktree add ../baseline "$(git rev-parse --verify "$BASELINE^{commit}")"
-          for tree in . ../baseline; do
-            # LangArena and the web server link the provider archives next to their compiler.
-            (cd "$tree" && cargo build --release --locked -p shiki-providers -p shiki-host-providers &&
-              python3 scripts/selfhost_bootstrap.py --release --report target/bootstrap.json \
-                --keep-stage2-standalone target/selfhost-bootstrap/standalone)
-          done
-      - name: Measure
-        env:
-          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
-        run: |
-          python3 -B scripts/bench_regression.py record --fail-on-regression \
-            --baseline-cli ../baseline/target/release/shiki \
-            --baseline-stage2 ../baseline/target/selfhost-bootstrap/standalone/stage2 \
-            --baseline-revision "$(git -C ../baseline rev-parse HEAD)" \
-            --json target/native-perf/record.json --markdown target/native-perf/record.md
-      - if: always()
-        run: cat target/native-perf/record.md >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-native-perf
-          path: target/native-perf
-          if-no-files-found: ignore
-          retention-days: 90
 ```
 
 週 1 回の実行が失敗しても、ほかの作業は止まらない。報告を付けて issue を作り、対象と、遅くなった最初のコミットを書き、その最適化の issue（`suite.json` の `issues`）につなぐ。

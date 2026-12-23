@@ -278,14 +278,14 @@ ADR 0353 は G0（#609、#611、#615、#616 の決着）を満たさないこと
 
 ## CI への組み込み
 
-`.github/workflows/` はこの変更に含めない。追加する手順は
-[benchmarks/README.ja.md の「CI」](../benchmarks/README.ja.md#ci) に、そのまま貼れる形で置いた。
+実行の方法と、新しい環境の予算の作り方は
+[benchmarks/README.ja.md の「CI」](../benchmarks/README.ja.md#ci) に記す。
 
 | 場所 | 内容 | 失敗の扱い |
 | --- | --- | --- |
 | `ci.yml` の `scope` | `test_bench_regression.py`（コンパイラ不要） | PR を止める |
-| `ci.yml` の `selfhost-bootstrap` | `check`。Linux の予算ができるまで `--allow-missing-budget` | PR を止める |
-| `native-perf.yml`（新規） | 週 1 回の `record`。前の版と交互に実行する | PR は止めない。issue を立てる |
+| `ci.yml` の `selfhost-bootstrap` | `check` | PR を止める |
+| `native-perf.yml` | 週 1 回の `record`。前の版と交互に実行する | PR は止めない。issue を立てる |
 
 ## 再現
 
