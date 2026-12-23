@@ -838,4 +838,79 @@ fn main() -> Result[Unit, String] effects { Console } {
     verify_source_parity(dir, stage, "b5_csv_linear_stream", b5_csv_linear);
 
     verify_source_parity(dir, stage, "stdlib_modules_probe", stdlib_probe);
+
+    // 6. Typed JSON over a generated corpus, and its allocations (Issue #661).
+    json_decode_differential(dir, stage);
+    json_decode_allocations(dir, stage);
+}
+
+/// Values, messages and positions equal the interpreter's, case by case.
+fn json_decode_differential(dir: &Path, stage: Option<&Path>) {
+    let name = "json_decode";
+    let src = dir.join("json_decode.shiki");
+    fs::write(&src, include_str!("selfhost/json_decode.shiki")).unwrap();
+    let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    build_core(dir, stage, &src, &exe, &dir.join("json_decode.trace.jsonl"));
+    let expected = success(
+        Command::new(RUST)
+            .current_dir(dir)
+            .arg("run")
+            .arg(&src)
+            .args(["--frontend", "stage0", "--target", "interpreter"])
+            .output()
+            .unwrap(),
+    );
+    let actual = success(Command::new(&exe).current_dir(dir).output().unwrap());
+    let expected = String::from_utf8(expected.stdout).unwrap();
+    let actual = String::from_utf8(actual.stdout).unwrap();
+    assert!(expected.lines().count() > 20_000);
+    // The whole output is over 1 MB, so show the first differences only.
+    let different: Vec<_> = expected
+        .lines()
+        .zip(actual.lines())
+        .filter(|(want, got)| want != got)
+        .take(10)
+        .collect();
+    assert!(
+        different.is_empty(),
+        "(interpreter, native): {different:#?}"
+    );
+    assert_eq!(expected.len(), actual.len(), "output lengths differ");
+}
+
+/// Counts are exact and repeatable, unlike times. The difference of two sizes
+/// leaves only what one more record costs.
+fn json_decode_allocations(dir: &Path, stage: Option<&Path>) {
+    let run = |records: usize, decodes: usize| -> usize {
+        let name = format!("json_allocs_{records}_{decodes}");
+        let src = dir.join(format!("{name}.shiki"));
+        let source = include_str!("selfhost/json_decode_allocs.shiki")
+            .replace("RECORDS", &records.to_string())
+            .replace("DECODES", &decodes.to_string());
+        fs::write(&src, source).unwrap();
+        let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        build_core(dir, stage, &src, &exe, &dir.join("json_allocs.trace.jsonl"));
+        let out = success(
+            Command::new(&exe)
+                .env("SHIKI_NATIVE_COUNTS", "1")
+                .output()
+                .unwrap(),
+        );
+        let err = String::from_utf8(out.stderr).unwrap();
+        let count = |key: &str| -> usize {
+            let rest = err.split_once(key).unwrap().1;
+            rest.split_whitespace().next().unwrap().parse().unwrap()
+        };
+        assert_eq!(count("alloc_count="), count("free_count="), "{err}");
+        count("alloc_count=")
+    };
+    let decode = |records| run(records, 2) - run(records, 1);
+    let (small, large) = (decode(1000), decode(2000));
+    // The record, its name and its array; two results; the key table.
+    // Before #661 this was 127.
+    assert!(
+        large - small <= 6 * 1000,
+        "1,000 more records cost {} allocations",
+        large - small
+    );
 }

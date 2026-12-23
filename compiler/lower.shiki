@@ -1609,6 +1609,18 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return emit(cx, s, at, ty, Op.Intrinsic(intrinsic, vs))
     }
   }
+  // The byte leaves of the native JSON reader (issue #661).
+  if cx.p.g.modules[cx.file].path == "std.serde" {
+    let intrinsic = match n.text {
+      "raw_byte" => "str.byte",
+      "raw_text" => "str.bytes",
+      "raw_f64" => "f64.parse",
+      _ => "",
+    }
+    if intrinsic != "" {
+      return emit(cx, s, at, ty, Op.Intrinsic(intrinsic, vs))
+    }
+  }
   if cx.p.g.modules[cx.file].path == hir.PRELUDE {
     let intrinsic = match n.text {
       "intrinsic_value_text" => "value.text",

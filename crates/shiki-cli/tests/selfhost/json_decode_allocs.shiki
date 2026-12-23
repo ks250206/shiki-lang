@@ -1,0 +1,13 @@
+// Issue #661. The test compares the allocations of two sizes, so only the
+// cost of one more record counts, never the fixed cost of a program.
+struct P { id: Int, name: String, xs: Array[F64] }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let xs: Array[P] = Array.from_fn(RECORDS, fn(i: Int) { P { id: i, name: "user" + i.to_string(), xs: [1.5, 2.25, i.to_f64()] } })
+  let text = Json.encode(xs)?
+  for _ in 0..<DECODES {
+    let back: Array[P] = Json.decode(text)?
+    println(back.len())
+  }
+  Ok(())
+}
