@@ -1,7 +1,7 @@
 # 0282 — Core IR iterator fusion and bounds-check elimination
 
 - Proposed for [#480](https://github.com/ks250206/shiki-lang/issues/480), [#455](https://github.com/ks250206/shiki-lang/issues/455) Phase 2b, 2026-12-19
-- Builds on [sequences](0268-core-ir-sequences-and-views.md) and the [verified pass manager](0276-core-ir-pass-manager-const-fold-and-dce.md).
+- Builds on [sequences](0268-core-arrays-strings-and-views.md) and the [verified pass manager](0276-core-ir-pass-manager-const-fold-and-dce.md).
 
 ## Evaluation boundaries
 

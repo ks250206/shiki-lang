@@ -17,6 +17,7 @@ import async_legacy
 import core_json
 import core_bin
 import dump
+import features
 import format as fmt
 import link
 import lexer
@@ -959,7 +960,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   let mut pkg = pkg
   let mut checked = checked
-  if native && checked.is_some() && native_formats.needs_specialize(bound) {
+  let chosen = if native { features.native() } else if wasi || backend == "wasm-gc" { features.wasm() } else { features.none() }
+  if chosen.language.codecs && checked.is_some() && native_formats.needs_specialize(bound) {
     let mut cur_sources = bound
     let mut cur_checked = checked.unwrap()
     let mut cur_files = pkg.files

@@ -3334,6 +3334,14 @@ pub fn describe(sources: Array[(String, String)]) -> String {
   }
 }
 
+// The module of an already lowered program, in the form of `describe`.
+pub fn describe_core(p: ir.Program) -> String {
+  match core_opt.optimize(p, "").and_then(fn(q: ir.Program) { emit(q).map_err(reject) }) {
+    Ok(bs) => hex(bs) + "\n",
+    Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
+  }
+}
+
 @test fn encodes_leb128_like_wasm_encoder() {
   assert uleb(0) == [0]
   assert uleb(624485) == [0xe5, 0x8e, 0x26]

@@ -1019,6 +1019,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md) | 材料モジュールの段階廃止と shiki-ext への移行 |
 | [ADR 0348](specification/0348-liveness-and-ownership.md) | 通常呼び出し・末尾ループ・継続・中断の生存値と所有権 |
 
+### Phase 15 の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0367](specification/0367-wasm-core-lowering-and-ownership.md) | 共通の Core lowering と Native 専用機能の境界・Wasm の所有権 |
+
 ## 15. 保留事項
 
 以下は設計の方向性は決まっているが実装前に RFC/ADR が必要。選択肢の列挙は採用確定を意味しない。

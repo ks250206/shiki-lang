@@ -1,0 +1,3 @@
+fn first(xs: Array[Int]) -> Int { if xs.is_empty() { panic("empty") } else { xs[0] } }
+
+fn main() effects { Console } { println(first([42])) }

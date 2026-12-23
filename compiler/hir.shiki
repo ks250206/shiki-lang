@@ -2,6 +2,7 @@ module hir
 
 // The checked expression arena is shared. Index the type and resolution
 // side tables once, before specializing any function.
+import features
 import shapes
 import infer
 import resolve
@@ -59,20 +60,20 @@ fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
 }
 
 pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, false, true, false)
+  configured_with(c, bootstrap, false, true, features.none())
 }
 
 pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, library, true, false)
+  configured_with(c, bootstrap, library, true, features.none())
 }
 
 pub fn portable_wasm(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, false, bootstrap, false)
+  configured_with(c, bootstrap, false, bootstrap, features.wasm())
 }
 
-// A native user program carries the small integers as Int, in fields too.
-pub fn native_package(c: infer.Checked) -> Result[Package, resolve.Problem] {
-  configured_with(c, true, false, true, true)
+// A program without the services of the compiler, such as a native one.
+pub fn selected(c: infer.Checked, chosen: features.Features) -> Result[Package, resolve.Problem] {
+  configured_with(c, false, false, true, chosen)
 }
 
 // `for_each` and the other eager methods pass on the effects of a callback
@@ -93,7 +94,7 @@ fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
   if found && f.row == types.pure() { resolve.FnSig { params, row: types.Row { tail: Some("e"), ..f.row }, ..f } } else { f }
 }
 
-fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool, native: Bool) -> Result[Package, resolve.Problem] {
+fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
@@ -138,7 +139,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       let mut count = sig.params.len()
       while count > 0 && f.signature.params[count - 1].name.text.starts_with("@") { count -= 1 }
       let params = sig.params[0..<count]
-      functions = functions.push(if native && m.path == "<prelude>" { open_callbacks(resolve.FnSig { params, ..sig }) } else { resolve.FnSig { params, ..sig } })
+      functions = functions.push(if chosen.language.effect_rows && m.path == "<prelude>" { open_callbacks(resolve.FnSig { params, ..sig }) } else { resolve.FnSig { params, ..sig } })
     }
   }
   let roots = functions.len()
@@ -220,7 +221,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       if name == modules[i].name { ids = ids.insert(m.file, i) }
     }
   }
-  let mut ts: Map[Int, types.Ty] = if library || native { c.pattern_types } else { Map.new() }
+  let mut ts: Map[Int, types.Ty] = if library || chosen.language.numbers { c.pattern_types } else { Map.new() }
   for (l, t) in c.types { ts = ts.insert(resolve.packed(l), t) }
   let mut ds: Map[Int, Int] = Map.new()
   let mut spans: Map[Int, ir.Span] = Map.new()
@@ -236,7 +237,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, native, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, chosen, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

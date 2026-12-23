@@ -5,6 +5,7 @@
 自己末尾再帰（#587）、効果ハンドラー（#586）、async と generator（#588）で
 同じ判定を使う。Core の wire 形式、Native Runtime ABI 3、Slot 3、
 Provider ABI は変更しない。物理 Slot の再配置は #597 で扱う。
+Wasm の値と資源の所有権は [ADR 0367](0367-wasm-core-lowering-and-ownership.md) で定める。
 
 ## 解析単位と辺
 
