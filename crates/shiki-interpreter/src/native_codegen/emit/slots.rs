@@ -790,6 +790,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrLower, _) => 50,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueNests, _) => 44,
             Op::Intrinsic(ir::intrinsic::Intrinsic::TrapText, _) => 45,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ArrayFlatten, _) => 260,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrBytes, _) => 46,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrFromBytes, _) => 47,
             Op::Handle(..) => unreachable!("indirect body call"),

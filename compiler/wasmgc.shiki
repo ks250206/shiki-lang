@@ -1373,6 +1373,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           return Ok(put(b, [call(id)]))
         }
       }
+      if name == "array.flatten" {
+        return Ok(flatten(b, xs[0], ty))
+      }
       if name == "value.nests" {
         let t = local_ty(b, xs[0])
         if !has_depth(t) {
@@ -2547,6 +2550,29 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
     b = lget(b, dst)
   }
   b
+}
+
+// Sum the lengths, allocate once, then copy each row.
+fn flatten(start: Body, rows: Int, ty: ir.Ty) -> Body {
+  let mut b = start
+  let t = index_of(b.t, ty)
+  let outer = local_ty(b, rows)
+  let name = "array.flatten:" + index_of(b.t, outer).to_string()
+  let mut id = b.x.named.get(name).unwrap_or(-1)
+  if id < 0 {
+    let item = value_of(b.t, ty)
+    let (x, sig) = add_type(b.x, func_type([value_of(b.t, outer)], [item]))
+    let size = raw_get(1)
+    let row = raw_get(3).concat(AS_NON_NULL)
+    let out = raw_get(4).concat(AS_NON_NULL)
+    let head = flat([i32c(0), lset(1), i32c(0), lset(2), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(index_of(b.t, outer)), lset(3)])
+    let tail = flat([size, row, ARRAY_LEN, I32_ADD, lset(1), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END])
+    let code = flat([head, tail, size, array_new_default(t), lset(4), head, out, size, row, i32c(0), row, ARRAY_LEN, copy_elements(b, t), tail, out, END])
+    let (next, index) = add_helper(x, sig, [(2, Val.I32), (2, nullable(item))], code)
+    id = index
+    b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
+  }
+  put(get(b, rows), [call(id)])
 }
 
 fn copy_op(start: Body, o: ir.Op, x: Int, dst: Int, d: ir.Definition) -> Body {

@@ -132,7 +132,7 @@ pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
         let bad = match i.op {
           ir.Op.Handle(_, _, _) => true,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
-          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
+          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
           ir.Op.Intrinsic("char.is_xid_continue", _) => false,
           ir.Op.Intrinsic(_, _) => true,
@@ -327,6 +327,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let t = i.result.ty
   let text = match i.op {
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Intrinsic("array.flatten", xs) => "array([..." + v(xs[0]) + "].flatMap((x)=>[...x])," + s + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),1)",

@@ -478,6 +478,8 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("value.text", ["Any"], "String", true),
     ("value.nests", ["Any"], "Bool", false),
     ("trap.text", ["String"], "Unit", false),
+    // `Array[Array[T]]` to `Array[T]`, allocated once.
+    ("array.flatten", ["Any"], "Any", true),
     ("json.parse", ["String"], "Int", true),
     ("json.error", [], "String", true),
     ("json.next_tag", [], "Int", true),

@@ -164,6 +164,8 @@ intrinsics! {
     // The code and message of the trap that ends the block: `SHK-Rnnn`,
     // a space, then the text.
     TrapText = "trap.text"(String) -> Unit, record;
+    // `Array[Array[T]]` to `Array[T]`, allocated once (ADR 0359).
+    ArrayFlatten = "array.flatten"(Any) -> Any, alloc;
     // Host-boundary operations for browser and edge interop (ADR 0290):
     // RFC 8259 JSON parsing/quoting, regex execution, and cryptographic
     // primitives. All are marked `alloc` (`MayTrap(Resource)`) so they
@@ -317,9 +319,10 @@ impl Intrinsic {
     }
 
     /// Whether `T` must not contain functions (`value.eq`, `value.cmp`,
-    /// `value.text`); `value.nests` takes any type.
+    /// `value.text`); `value.nests` takes any type, and `array.flatten` any
+    /// array of arrays.
     pub fn structural(self) -> bool {
-        self.generic() && self != Self::ValueNests
+        self.generic() && !matches!(self, Self::ValueNests | Self::ArrayFlatten)
     }
 }
 

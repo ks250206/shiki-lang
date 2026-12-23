@@ -172,6 +172,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "str.lower"
                         | "value.nests"
                         | "trap.text"
+                        | "array.flatten"
                         | "str.bytes"
                         | "str.from_bytes"
                         | "int.bit_and"
