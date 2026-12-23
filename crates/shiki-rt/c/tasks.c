@@ -27,6 +27,8 @@ enum TaskOp {
     BROADCAST_RECV, BROADCAST_TRY_RECV,
     MUTEX_NEW, MUTEX_READ, MUTEX_WRITE, SEMAPHORE_NEW,
     ATOMIC_NEW, ATOMIC_LOAD, ATOMIC_STORE, ATOMIC_ADD, ATOMIC_EXCHANGE,
+    WIT_CALL, WIT_PUT, WIT_PUT_F32, WIT_COUNT, WIT_INT, WIT_F64, WIT_F32,
+    WIT_BOOL, WIT_CHAR, WIT_TEXT, WIT_SIZE,
     TASK_OPS
 };
 
@@ -52,6 +54,18 @@ typedef struct Task {
     Slot payload;
     int64_t number;
     const char *error;
+#ifdef SHIKI_WIT
+    struct {
+        // The arguments of the next call. `full` means that they are longer
+        // than any call may send, and the rest is left out.
+        unsigned char *args;
+        size_t len, cap;
+        int full;
+        uint64_t ticket;       // the running call
+        ShikiHostV2Bytes out;  // the result, or the text of the error
+        size_t at;             // what was read of it
+    } wit;
+#endif
 } Task;
 
 static Task root_task;
@@ -92,12 +106,77 @@ static LOCK cells = LOCK_INIT;
 static void cell_lock(void) { lock(&cells); }
 static void cell_unlock(void) { unlock(&cells); }
 
+#ifdef SHIKI_WIT
+// Releasing the ticket of a call that still runs cancels it.
+static void wit_drop(Task *t) {
+    if (t->wit.out.release) t->wit.out.release(t->wit.out.data, t->wit.out.len);
+    t->wit.out = (ShikiHostV2Bytes){0};
+    t->wit.at = 0;
+}
+static void wit_clear(Task *t) {
+    if (t->wit.ticket) shiki_host_v2_release(t->wit.ticket);
+    wit_drop(t);
+    free(t->wit.args);
+    memset(&t->wit, 0, sizeof t->wit);
+}
+
+// The error of a call has its text in `wit.out`.
+static const char wit_error[] = "WIT";
+
+// Text cannot be longer than this either, so one more value always fits.
+enum { WIT_ARGS = 1 << 20 };
+
+static int wit_put(Task *t, const void *data, size_t n) {
+    if (t->wit.full) return 1;
+    if (n > WIT_ARGS) n = WIT_ARGS;
+    if (n > t->wit.cap - t->wit.len) {
+        size_t cap = t->wit.cap ? t->wit.cap : 256;
+        while (n > cap - t->wit.len) cap *= 2;
+        unsigned char *more = realloc(t->wit.args, cap);
+        if (!more) return 0;
+        t->wit.args = more;
+        t->wit.cap = cap;
+    }
+    if (n) memcpy(t->wit.args + t->wit.len, data, n);
+    t->wit.len += n;
+    t->wit.full = t->wit.len >= WIT_ARGS;
+    return 1;
+}
+
+static int wit_count(Task *t, uint64_t n) {
+    uint32_t x = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+    unsigned char b[4] = {x & 255, x >> 8 & 255, x >> 16 & 255, x >> 24};
+    return wit_put(t, b, 4);
+}
+
+static int wit_value(Task *t, Slot v) {
+    unsigned char b[8];
+    uint64_t bits = (uint64_t)v.word;
+    if (v.kind == TEXT) return wit_count(t, v.u.len) && wit_put(t, v.ptr, v.u.len);
+    if (v.kind == BOOLEAN) { b[0] = v.word != 0; return wit_put(t, b, 1); }
+    if (v.kind == CHARACTER) return wit_count(t, bits);
+    for (int i = 0; i < 8; ++i) b[i] = (unsigned char)(bits >> 8*i);
+    return wit_put(t, b, 8);
+}
+
+// The provider has checked the result, so a short one is an internal error.
+static int wit_take(Task *t, size_t n, uint64_t *bits) {
+    if (n > t->wit.out.len - t->wit.at) return 0;
+    *bits = 0;
+    for (size_t i = 0; i < n; ++i) *bits |= (uint64_t)t->wit.out.data[t->wit.at++] << 8*i;
+    return 1;
+}
+#endif
+
 static void task_clear(Frame *f, Task *t);
 static void task_free(Frame *f, Task *t) {
     task_clear(f, t);
     release(f, &t->closure);
     release(f, &t->state);
     release(f, &t->payload);
+#ifdef SHIKI_WIT
+    wit_clear(t);
+#endif
     if (f->counts) merge_counts(f->counts, &t->counts);
     free(t->trap.message);
     free(t->callers);
@@ -167,7 +246,12 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
                 end = t->state.word == 0 ? SHIKI_TASK_VALUE
                     : t->state.word == 1 ? SHIKI_TASK_CANCELLED : SHIKI_TASK_PENDING;
         }
-        if (end != SHIKI_TASK_PENDING) release(f, &t->payload);
+        if (end != SHIKI_TASK_PENDING) {
+            release(f, &t->payload);
+#ifdef SHIKI_WIT
+            wit_clear(t);
+#endif
+        }
         shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
     }
     if (status && mode != SHIKI_TASK_CANCEL && !task_stopped) {
@@ -218,6 +302,10 @@ static void task_finish(Counts *counts) {
     task_clear(&frame, &root_task);
     release(&frame, &root_task.payload);
     free(root_task.children);
+#ifdef SHIKI_WIT
+    wit_clear(&root_task);
+    shiki_host_v2_component_close();
+#endif
     shiki_host_v2_executor_close(root_task.id);
     root_task = (Task){0};
     current = NULL;
@@ -552,10 +640,17 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
     case TASK_ERROR:
         if (!t->error) goto invalid;
         {
+            const void *text = t->error;
             size_t n = strlen(t->error);
+#ifdef SHIKI_WIT
+            if (t->error == wit_error) {
+                text = t->wit.out.data;
+                n = t->wit.out.len;
+            }
+#endif
             Header *h = allocate(f, n, 1);
             if (!h) goto oom;
-            memcpy(h->fields, t->error, n);
+            if (n) memcpy(h->fields, text, n);
             *dst = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
         }
         return 0;
@@ -708,6 +803,89 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         status = shiki_host_v2_atomic_exchange(handle, b.word, c.word, &flag);
         result = flag;
         break;
+#ifdef SHIKI_WIT
+    case WIT_CALL:
+        if (!t->wit.ticket) {
+            ShikiHostV2ComponentCall call = {
+                {a.ptr, a.u.len}, {b.ptr, b.u.len}, {c.ptr, c.u.len}, {t->wit.args, t->wit.len},
+            };
+            status = shiki_host_v2_component_begin(&call, &made);
+            wit_clear(t);
+            if (status) break;
+            t->wit.ticket = made;
+        }
+        status = shiki_host_v2_component_poll(t->id, t->wit.ticket, &t->wit.out);
+        if (status == SHIKI_HOST_V2_BUSY) {
+            // The provider wakes the task. Without a timer the executor would
+            // take the wait for a deadlock.
+            t->wake = shiki_host_v2_now() + 1000000000;
+            result = BLOCKED_STATUS;
+            status = 0;
+            break;
+        }
+        shiki_host_v2_release(t->wit.ticket);
+        t->wit.ticket = 0;
+        if (status == SHIKI_HOST_V2_FAILED) {
+            error = wit_error;
+            status = 0;
+        }
+        break;
+    case WIT_PUT:
+        if (!wit_value(t, a)) goto oom;
+        *dst = (Slot){0};
+        return 0;
+    case WIT_PUT_F32: {
+        // An F32 is an F64 that was rounded before.
+        double wide;
+        memcpy(&wide, &a.word, sizeof wide);
+        float narrow = (float)wide;
+        uint32_t bits;
+        memcpy(&bits, &narrow, sizeof bits);
+        if (!wit_count(t, bits)) goto oom;
+        *dst = (Slot){0};
+        return 0;
+    }
+    case WIT_COUNT:
+        if (!wit_count(t, (uint64_t)a.word)) goto oom;
+        *dst = (Slot){0};
+        return 0;
+    case WIT_INT:
+    case WIT_F64:
+        if (!wit_take(t, 8, &made)) goto invalid;
+        *dst = (Slot){.kind = s->imm == WIT_INT ? INTEGER : FLOAT64, .word = (int64_t)made};
+        return 0;
+    case WIT_F32: {
+        if (!wit_take(t, 4, &made)) goto invalid;
+        uint32_t bits = (uint32_t)made;
+        float narrow;
+        memcpy(&narrow, &bits, sizeof narrow);
+        double wide = narrow;
+        *dst = (Slot){.kind = FLOAT64};
+        memcpy(&dst->word, &wide, sizeof wide);
+        return 0;
+    }
+    case WIT_BOOL:
+        if (!wit_take(t, 1, &made)) goto invalid;
+        *dst = (Slot){.kind = BOOLEAN, .word = (int64_t)made};
+        return 0;
+    case WIT_CHAR:
+    case WIT_SIZE:
+        if (!wit_take(t, 4, &made)) goto invalid;
+        *dst = (Slot){.kind = s->imm == WIT_CHAR ? CHARACTER : INTEGER, .word = (int64_t)made};
+        return 0;
+    case WIT_TEXT: {
+        if (!wit_take(t, 4, &made) || made > t->wit.out.len - t->wit.at) goto invalid;
+        Header *h = allocate(f, made, 1);
+        if (!h) goto oom;
+        if (made) memcpy(h->fields, t->wit.out.data + t->wit.at, made);
+        t->wit.at += made;
+        *dst = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = made};
+        return 0;
+    }
+#else
+    case WIT_CALL: case WIT_PUT: case WIT_PUT_F32: case WIT_COUNT: case WIT_INT:
+    case WIT_F64: case WIT_F32: case WIT_BOOL: case WIT_CHAR: case WIT_TEXT: case WIT_SIZE:
+#endif
     case TASK_OPS:
         goto invalid;
     }

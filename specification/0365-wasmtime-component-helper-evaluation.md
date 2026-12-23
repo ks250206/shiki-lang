@@ -290,7 +290,8 @@ describes its use. These points were open or differ from the text above:
 | Comparison with the WIT | In the parent, before the helper starts. It covers the called function and the identity of every type it uses. |
 | Concurrent calls | They wait for each other. The wait counts towards the deadline. |
 | Unit of data | The unit above for Wasmtime. Wasmi keeps its older count, so that existing calls do not change. |
-| Values | Untyped bytes in the order of the types, described in `host/wit/wire.rs` |
+| Values | Untyped bytes in the order of the types, described in `shiki-wit/src/wire.rs` |
+| Native programs (#676) | The same parent, in the crate `shiki-wit`, behind an operation of the host provider ABI v2. A program without `Wit.call` links none of it. Without a `helper` path, the helper is beside the program. |
 
 Linux and macOS have not been run or measured yet.
 

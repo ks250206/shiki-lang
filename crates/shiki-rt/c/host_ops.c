@@ -4,6 +4,15 @@
 static int host_argc;
 static char **host_argv;
 
+#ifdef SHIKI_WIT
+// `policy_document` decodes strings in place, so this reads a copy.
+static int wit_policy(const char *document, size_t n, const char *path) {
+    ShikiHostV2Text text = {(const uint8_t *)document, n};
+    ShikiHostV2Text name = {(const uint8_t *)path, strlen(path)};
+    return !shiki_host_v2_component_open(&text, &name, (uint64_t)grants.timeout_ms);
+}
+#endif
+
 static int load_grants(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) return 0;
@@ -17,8 +26,16 @@ static int load_grants(const char *path) {
             buf[n] = 0;
             char *p = buf;
             grants.text = buf; // the parsed names point into the document
+#ifdef SHIKI_WIT
+            char *copy = malloc(n+1);
+            if (copy) memcpy(copy, buf, n);
+#endif
             ok = !memchr(buf, 0, n) && host_utf8((unsigned char *)buf, n) &&
                  policy_document(&p, &grants);
+#ifdef SHIKI_WIT
+            ok = ok && copy && wit_policy(copy, n, path);
+            free(copy);
+#endif
             for (int root = 0; ok && root < ROOTS; ++root)
                 ok = !grants.root[root] || policy_root(path, root);
             fclose(file);

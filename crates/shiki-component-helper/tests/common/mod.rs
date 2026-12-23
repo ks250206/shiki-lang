@@ -7,7 +7,7 @@ use std::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
@@ -32,6 +32,57 @@ pub fn shiki() -> &'static Path {
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map_or_else(|| root.join("target"), |dir| root.join(dir));
         target.join(format!("debug/shiki{}", std::env::consts::EXE_SUFFIX))
+    })
+}
+
+/// The file name of a native `main.shiki`.
+pub const PROGRAM: &str = if cfg!(windows) { "main.exe" } else { "main" };
+
+/// Builds `<name>.shiki` in `dir` with the self-hosted Core pipeline.
+pub fn native_build(dir: &Path, name: &str) -> Command {
+    // Windows may hold the file of a program for a moment after its end.
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let limit = Instant::now() + Duration::from_secs(10);
+    while dir.join(&exe).exists() && std::fs::remove_file(dir.join(&exe)).is_err() {
+        assert!(Instant::now() < limit, "{exe} is still in use");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut command = Command::new(stage1());
+    command.current_dir(dir).args([
+        "build",
+        &format!("{name}.shiki"),
+        "--target",
+        "native",
+        "--pipeline",
+        "core",
+        "-o",
+        &exe,
+    ]);
+    command
+}
+
+/// The self-hosted compiler of this repository, or the one that
+/// `SHIKI_TEST_STAGE1` names.
+fn stage1() -> &'static Path {
+    static STAGE1: OnceLock<PathBuf> = OnceLock::new();
+    STAGE1.get_or_init(|| {
+        if let Some(path) = std::env::var_os("SHIKI_TEST_STAGE1") {
+            return path.into();
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("stage1{}", std::env::consts::EXE_SUFFIX));
+        let cargo = |args: &[&str]| {
+            let mut cargo = Command::new(env!("CARGO"));
+            cargo.current_dir(&root).args(args);
+            assert!(cargo.status().unwrap().success(), "{cargo:?}");
+        };
+        let providers = ["-p", "shiki-providers", "-p", "shiki-host-providers"];
+        cargo(&[&["build", "--locked", "--release"][..], &providers].concat());
+        let example = ["-p", "shiki-cli", "--example", "stage1", "--"];
+        let output = [path.to_str().unwrap()];
+        cargo(&[&["run", "--locked", "--release"][..], &example, &output].concat());
+        path
     })
 }
 

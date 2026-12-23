@@ -50,7 +50,8 @@ pub const CANCEL: Int = -1
 pub const SUSPENDING: Array[String] = [
   "Task.sleep", "Task.all", "Task.join", "Task.zip", "Task.select", "Task.timeout",
   "Channel.send", "Channel.recv", "Channel.select", "Channel.select_from",
-  "Watch.changed", "Broadcast.recv", "Mutex.with", "Semaphore.with"
+  "Watch.changed", "Broadcast.recv", "Mutex.with", "Semaphore.with",
+  "Wit.call", "Wit.call_unit"
 ]
 
 // The coroutines of a package, as indices of `hir.Package.functions`:

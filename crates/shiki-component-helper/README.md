@@ -26,9 +26,9 @@ or use the one that `SHIKI_BIN` names.
 | `src/value.rs` | Values, and what counts towards the 64 KiB |
 | `src/process.rs` | The memory limits of the process and its heap |
 | `src/main.rs` | The process: requests on stdin, replies on stdout |
-| `../shiki-interpreter/src/host/wit/wire.rs` | The protocol, shared with `shiki` |
-| `../shiki-interpreter/src/host/wit/helper.rs` | The parent: session, deadline and kill |
-| `../shiki-interpreter/src/host/wit/decode.rs` | The parent: types of the component |
+| `../shiki-wit/src/wire.rs` | The protocol, shared with `shiki` |
+| `../shiki-wit/src/helper.rs` | The parent: session, deadline and kill |
+| `../shiki-wit/src/decode.rs` | The parent: types of the component |
 | `examples/rogue.rs` | A helper that misbehaves, for the tests |
 
 `benchmarks/component_helper_eval` is the prototype behind the numbers of ADR

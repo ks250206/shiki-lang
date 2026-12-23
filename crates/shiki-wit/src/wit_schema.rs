@@ -22,6 +22,13 @@ use wit_parser::{
     abi::{AbiVariant, WasmSignature},
 };
 
+/// The prelude of Shiki, whose names a generated type must not take. The
+/// interpreter tests that its own list is the same.
+pub const PRELUDE_TYPES: &[&str] = &[
+    "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result", "Array",
+    "Iterator", "Map", "Set", "Tensor", "Quantity",
+];
+
 /// Part of every cache key. Increase it when the same files resolve to a
 /// different schema.
 pub const VERSION: u32 = 1;

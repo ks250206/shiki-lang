@@ -3,7 +3,7 @@ title: Generate typed calls from WIT
 description: Generate a Shiki module from a WebAssembly interface definition, then pass strings and records to the functions your policy allows.
 ---
 
-To call a WebAssembly function from the standard interpreter, prepare three files: a `.wit` file that defines the functions, a WebAssembly file that implements them, and a policy that allows the calls. Use the generated Shiki module with an ordinary `import`.
+To call a WebAssembly function from Shiki, prepare three files: a `.wit` file that defines the functions, a WebAssembly file that implements them, and a policy that allows the calls. Use the generated Shiki module with an ordinary `import`.
 
 ## Pass strings and records
 
@@ -61,13 +61,26 @@ Generated functions require `Async` and `Unsafe` and return `Result[T, String]`.
 
 Each key in `wit_modules` joins the package and world names. A versioned package adds a suffix such as `@1.0.0`. The first line of the generated module shows the exact name. Paths are relative to the policy file. List the WIT function names in `exports`. A function of an interface needs its full name, such as `acme:store/kv@1.2.0#get`. A bare name grants only a function that the world exports directly.
 
-The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. In the WIT, it compares the world name and the parameter and result types of the called function. It returns `Err` if the grant is missing, if any of these differ from the generated code, or if the guest fails. Changing the types of other functions does not affect the call, as long as the whole file stays within the supported subset. The older `Wit.apply`, which takes one integer, still works with its own grant.
+The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. In the WIT, it compares the world name and the parameter and result types of the called function. It returns `Err` if the grant is missing, if any of these differ from the generated code, or if the guest fails. Changing the types of other functions does not affect the call, as long as the whole file stays within the supported subset. The older `Wit.apply`, which takes one integer, still works in the interpreter with its own grant.
+
+## Call from a native program
+
+Native programs make the same calls. Build the program, then pass the policy when you run it:
+
+```sh
+shiki build main.shiki --target native -o main
+./main --policy policy.json
+```
+
+The program reads the policy, the `.wit` file and the WebAssembly file at run time, and none of them become part of the executable. The grants, limits, results and `Err` messages are the same as with `shiki run`. A program that never calls a WIT function contains no code for it.
+
+If the policy uses [Wasmtime](#run-wasm-gc-components), distribute `shiki-component-helper` with the program. Without a `helper` path, the program looks for it in its own directory, not beside `shiki`.
 
 ## Supported types
 
 Two features read or write WIT, and they support different types.
 
-- **Importing**: `shiki wit-bindings` and the `Wit.call` and `Wit.call_unit` operations used by its output. They call WIT functions from the standard interpreter.
+- **Importing**: `shiki wit-bindings` and the `Wit.call` and `Wit.call_unit` operations used by its output. They call WIT functions from the standard interpreter and from native programs.
 - **Generating**: `shiki build --target wit` and `--target component`. They produce WIT and a component from public Shiki functions.
 
 ### Importing
@@ -204,7 +217,7 @@ Build the program from the repository. It needs Rust.
 cargo build --release --locked --manifest-path crates/shiki-component-helper/Cargo.toml
 ```
 
-Copy `shiki-component-helper` (`shiki-component-helper.exe` on Windows) from `crates/shiki-component-helper/target/release` into the directory of the `shiki` executable. Then add `"engine": "wasmtime"` to each entry that needs it:
+Copy `shiki-component-helper` (`shiki-component-helper.exe` on Windows) from `crates/shiki-component-helper/target/release` into the directory of the `shiki` executable, or of your [native program](#call-from-a-native-program). Then add `"engine": "wasmtime"` to each entry that needs it:
 
 ```json title="policy.json"
 {
@@ -222,14 +235,14 @@ Copy `shiki-component-helper` (`shiki-component-helper.exe` on Windows) from `cr
 | Key | Meaning |
 | --- | --- |
 | `engine` | `"wasmi"` (default) or `"wasmtime"`. Neither replaces the other after a failure. |
-| `helper` | Absolute path of the program, if it is not beside `shiki`. Shiki does not search `PATH`. The path must not contain `..`. A symbolic link is followed. |
+| `helper` | Absolute path of the program, if it is not beside `shiki` or the native program. Shiki does not search `PATH`. The path must not contain `..`. A symbolic link is followed. |
 | `fuel` | Fuel for each call, 10 million by default and at most 100 billion. A loop of a million steps already needs more than the default. |
 
 `helper` and `fuel` are only valid with `"wasmtime"`. The generated module, its effects and the result types are the same for both engines. If the program is missing, the call returns an `Err` with the path.
 
 Before a call, Shiki compares the function and all its types in the component with the `.wit` file. Interface names must match exactly, including the version: a grant for `acme:store/kv@1.0.0#get` does not call `@1.2.0`. A component that imports a function or a resource is rejected. Imports that only name types are allowed.
 
-Within a policy, each `helper` path has one helper process, and entries with the same path share it. It serves their calls one after another. It starts with the first call and keeps each component compiled, but every call gets a new instance. The policy's `timeout_ms` (10 seconds by default) covers everything from reading the files to the result, including the wait for an earlier call and compilation. If the helper does not stop within 250 ms after the timeout or a cancellation, Shiki ends it and starts a new one for the next call.
+Within a running program, each `helper` path has one helper process, and entries with the same path share it. It serves their calls one after another. It starts with the first call and keeps each component compiled, but every call gets a new instance. The policy's `timeout_ms` (10 seconds by default) covers everything from reading the files to the result, including the wait for an earlier call and compilation. If the helper does not stop within 250 ms after the timeout or a cancellation, Shiki ends it and starts a new one for the next call.
 
 ### Limits
 

@@ -873,7 +873,7 @@ impl Policy {
                 let grant = self.wit_modules.get(text(&a[0])).ok_or_else(denied)?;
                 // Only the component helper needs it. Wasmi stops by fuel.
                 let deadline = Instant::now() + self.timeout();
-                return grant.call(ctrl, &self.wit_sessions, deadline, name, a, schema);
+                return wit::call(grant, ctrl, &self.wit_sessions, deadline, name, a, schema);
             }
             "Wit.apply" => {
                 return apply(self.wit.as_deref().ok_or_else(denied)?, a[0].integer()).map(int);

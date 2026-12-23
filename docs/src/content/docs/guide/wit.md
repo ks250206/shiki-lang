@@ -3,7 +3,7 @@ title: WIT から型付きの呼び出しを生成する
 description: WebAssembly のインターフェース定義から Shiki のモジュールを生成し、許可した関数に文字列やレコードを渡します。
 ---
 
-標準インタプリタで WebAssembly の関数を呼ぶには、関数の定義を記した `.wit`、実装を含む WebAssembly ファイル、実行を許可するポリシーの3つを用意します。生成した Shiki のモジュールは通常の `import` で使えます。
+Shiki から WebAssembly の関数を呼ぶには、関数の定義を記した `.wit`、実装を含む WebAssembly ファイル、実行を許可するポリシーの3つを用意します。生成した Shiki のモジュールは通常の `import` で使えます。
 
 ## 文字列とレコードを渡す
 
@@ -61,13 +61,26 @@ async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
 
 `wit_modules` のキーにはパッケージと world をつなげた名前を指定します。バージョンがある場合は末尾に `@1.0.0` などが付きます。生成コードの先頭で確認できます。パスはポリシーファイルの位置を基準に解決します。`exports` には WIT 側の関数名を列挙します。interface の関数は `acme:store/kv@1.2.0#get` のように完全な名前で指定します。`get` だけを書いた場合に許可されるのは、world が直接公開する関数だけです。
 
-生成コード内部の `Wit.call` と `Wit.call_unit` は、呼び出すたびに許可、WIT の定義、Shiki の型、実装のシグネチャを確認します。WIT のうち照合するのは、world の名前と、呼び出す関数の引数と戻り値の型です。許可がない場合、これらが生成時と変わった場合、ゲストの実行が失敗した場合は `Err` を返します。ほかの関数の型が変わっても、WIT 全体が対応範囲にある限り呼び出せます。整数1個の既存の `Wit.apply` とその許可設定も引き続き利用できます。
+生成コード内部の `Wit.call` と `Wit.call_unit` は、呼び出すたびに許可、WIT の定義、Shiki の型、実装のシグネチャを確認します。WIT のうち照合するのは、world の名前と、呼び出す関数の引数と戻り値の型です。許可がない場合、これらが生成時と変わった場合、ゲストの実行が失敗した場合は `Err` を返します。ほかの関数の型が変わっても、WIT 全体が対応範囲にある限り呼び出せます。整数1個の既存の `Wit.apply` とその許可設定も、インタプリタでは引き続き利用できます。
+
+## ネイティブのプログラムから呼び出す
+
+ネイティブのプログラムからも同じように呼び出せます。ビルドしたプログラムに、実行時にポリシーを渡します。
+
+```sh
+shiki build main.shiki --target native -o main
+./main --policy policy.json
+```
+
+ポリシー、`.wit`、WebAssembly ファイルは実行時に読み込まれ、実行ファイルには埋め込まれません。許可の判定、上限、結果、`Err` のメッセージは `shiki run` と同じです。WIT の関数を呼ばないプログラムには、そのためのコードは含まれません。
+
+ポリシーで [Wasmtime](#wasm-gc-のコンポーネントを実行する) を選ぶ場合は、`shiki-component-helper` もプログラムと一緒に配布してください。`helper` を省略すると、`shiki` ではなく、そのプログラムと同じディレクトリから探します。
 
 ## 対応範囲
 
 WIT を扱う機能は2つあり、対応する型が異なります。
 
-- **取り込み側**: `shiki wit-bindings` と、生成コードが呼ぶ `Wit.call`・`Wit.call_unit`。WIT の関数を標準インタプリタから呼びます。
+- **取り込み側**: `shiki wit-bindings` と、生成コードが呼ぶ `Wit.call`・`Wit.call_unit`。WIT の関数を標準インタプリタとネイティブのプログラムから呼びます。
 - **生成側**: `shiki build --target wit` と `--target component`。Shiki の公開関数から WIT とコンポーネントを作ります。
 
 ### 取り込み側で使える型
@@ -204,7 +217,7 @@ shiki run main.shiki --policy greeting.json
 cargo build --release --locked --manifest-path crates/shiki-component-helper/Cargo.toml
 ```
 
-`crates/shiki-component-helper/target/release` にできた `shiki-component-helper`（Windows では `shiki-component-helper.exe`）を、`shiki` の実行ファイルと同じディレクトリにコピーします。次に、必要な項目へ `"engine": "wasmtime"` を加えます。
+`crates/shiki-component-helper/target/release` にできた `shiki-component-helper`（Windows では `shiki-component-helper.exe`）を、`shiki` か[ネイティブのプログラム](#ネイティブのプログラムから呼び出す)の実行ファイルと同じディレクトリにコピーします。次に、必要な項目へ `"engine": "wasmtime"` を加えます。
 
 ```json title="policy.json"
 {
@@ -222,14 +235,14 @@ cargo build --release --locked --manifest-path crates/shiki-component-helper/Car
 | キー | 意味 |
 | --- | --- |
 | `engine` | `"wasmi"`（既定）または `"wasmtime"`。失敗しても、もう一方には切り替わらない |
-| `helper` | プログラムが `shiki` と同じ場所にないときの絶対パス。`PATH` は検索しない。`..` は使えない。シンボリックリンクはたどる |
+| `helper` | プログラムが `shiki` やネイティブのプログラムと同じ場所にないときの絶対パス。`PATH` は検索しない。`..` は使えない。シンボリックリンクはたどる |
 | `fuel` | 1回の呼び出しに使える fuel。既定は1,000万、最大は1,000億。100万回のループでも既定値では足りない |
 
 `helper` と `fuel` は `"wasmtime"` のときだけ指定できます。生成したモジュール、エフェクト、結果の型は、どちらのエンジンでも同じです。プログラムが見つからないときは、そのパスを含む `Err` を返します。
 
 Shiki は呼び出しの前に、関数とそのすべての型を、コンポーネントと `.wit` の間で照合します。インターフェース名はバージョンまで完全に一致する必要があります。`acme:store/kv@1.0.0#get` を許可しても、`@1.2.0` は呼び出しません。関数やリソースを import するコンポーネントは拒否します。型だけの import は使えます。
 
-ヘルパープロセスは、1つのポリシーの中で `helper` のパスごとに1つです。同じパスを使う項目はプロセスを共有し、呼び出しは順に処理されます。プロセスは最初の呼び出しで起動し、コンパイル済みのコンポーネントを保持しますが、インスタンスは呼び出しごとに作り直します。ポリシーの `timeout_ms`（既定は10秒）は、ファイルの読み込みから結果が届くまでの全体に適用され、前の呼び出しを待つ時間やコンパイルも含みます。時間切れやキャンセルから 250 ms 以内にヘルパーが止まらなければ、Shiki がプロセスを終了し、次の呼び出しで新しく起動します。
+ヘルパープロセスは、実行中のプログラムの中で `helper` のパスごとに1つです。同じパスを使う項目はプロセスを共有し、呼び出しは順に処理されます。プロセスは最初の呼び出しで起動し、コンパイル済みのコンポーネントを保持しますが、インスタンスは呼び出しごとに作り直します。ポリシーの `timeout_ms`（既定は10秒）は、ファイルの読み込みから結果が届くまでの全体に適用され、前の呼び出しを待つ時間やコンパイルも含みます。時間切れやキャンセルから 250 ms 以内にヘルパーが止まらなければ、Shiki がプロセスを終了し、次の呼び出しで新しく起動します。
 
 ### 上限
 

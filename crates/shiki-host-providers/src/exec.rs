@@ -7,6 +7,7 @@
 use crate::graph::{Graph, LIMIT};
 use crate::slab::Slab;
 use std::{
+    any::Any,
     collections::{BTreeMap, VecDeque},
     ffi::{CStr, c_void},
     sync::{
@@ -98,6 +99,9 @@ pub enum Body {
         state: Option<Item>,
     },
     Atomic(i64),
+    /// Work outside the executor, which notifies the handle when it is done.
+    /// The executor only drops it, under its lock.
+    External(Box<dyn Any + Send>),
 }
 
 pub struct Resource {
@@ -871,7 +875,7 @@ impl State {
                 }
                 self.release(topic);
             }
-            Body::Atomic(_) => {}
+            Body::Atomic(_) | Body::External(_) => {}
         }
         true
     }
@@ -889,7 +893,8 @@ impl State {
         for &(handle, depth) in &offer.edges {
             match self.body(handle) {
                 Some(Body::Receiver { topic, .. }) => edges.push((*topic, depth)),
-                Some(Body::Gate { state: None, .. } | Body::Atomic(_)) | None => {}
+                Some(Body::Gate { state: None, .. } | Body::Atomic(_) | Body::External(_))
+                | None => {}
                 Some(_) => edges.push((handle, depth)),
             }
         }

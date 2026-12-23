@@ -113,6 +113,35 @@ uint32_t shiki_host_v2_atomic_store(uint64_t handle, int64_t bits);
 uint32_t shiki_host_v2_atomic_add(uint64_t handle, int64_t delta, int64_t *prior, const char **error);
 uint32_t shiki_host_v2_atomic_exchange(uint64_t handle, int64_t current, int64_t next, uint32_t *changed);
 
+/* WIT components (ADR 0365). Only a program that performs `Wit.call` or
+ * `Wit.call_unit` refers to these. */
+typedef struct {
+    const uint8_t *data;
+    uint64_t len;
+} ShikiHostV2Text;
+typedef struct {
+    /* `types` is the signature of component.rs in shiki-host-providers.
+     * `args` has the values of the arguments as data.rs in shiki-wit
+     * describes them. The provider copies all of them. */
+    ShikiHostV2Text world, function, types, args;
+} ShikiHostV2ComponentCall;
+/* The caller releases the bytes with `release(data, len)`. */
+typedef struct {
+    uint8_t *data;
+    uint64_t len;
+    void (*release)(uint8_t *, uint64_t);
+} ShikiHostV2Bytes;
+/* Reads `wit_modules` of the policy `document`, whose directory is that of
+ * `path`. ARGUMENT refuses the policy. Without a policy every call fails. */
+uint32_t shiki_host_v2_component_open(const ShikiHostV2Text *document, const ShikiHostV2Text *path, uint64_t timeout_ms);
+/* The time limit begins here. The ticket is a handle: its release cancels
+ * the call. */
+uint32_t shiki_host_v2_component_begin(const ShikiHostV2ComponentCall *call, uint64_t *ticket);
+/* OK and the result, FAILED and the text of the error, or BUSY. */
+uint32_t shiki_host_v2_component_poll(uint64_t task, uint64_t ticket, ShikiHostV2Bytes *out);
+/* Stops every call and ends the helpers, after the last task. */
+uint32_t shiki_host_v2_component_close(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,256 +1,195 @@
-//! Values in the form of wire.rs, for the component helper. The checks and
-//! messages are those of runtime.rs, which uses the Canonical ABI instead.
-use super::interface::{Function, Kind, Layout};
-use super::{Result, Shape, Value, wire};
+//! Interpreter values as the bytes of `shiki-wit`, which checks them.
+use super::{Result, Shape, Value};
 use shiki_syntax::{Dtype, Literal, Span, TUPLE};
+use shiki_wit::{RAW_BYTES, Type};
 
-/// What is left of the 64 KiB, in canonical bytes without padding (ADR 0365).
-struct Budget(usize);
-
-impl Budget {
-    fn spend(&mut self, n: usize) -> Result<()> {
-        self.0 = self.0.checked_sub(n).ok_or(wire::TOO_MUCH_DATA)?;
-        Ok(())
-    }
-}
-
-/// The matching of the arguments with the WIT is complete before this.
-pub(super) fn encode(f: &Function, args: &[Value]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut budget = Budget(wire::DATA_BYTES);
-    for (p, arg) in f.params.iter().zip(args) {
-        p.ty.encode(arg, &mut out, &mut budget)?;
-    }
-    Ok(out)
-}
-
-pub(super) fn decode(f: &Function, shape: Option<&Shape>, mut bytes: &[u8]) -> Result<Value> {
-    let value = match (&f.output, shape) {
-        (Some(ty), Some(shape)) => ty.decode(shape, &mut bytes, &mut Budget(wire::DATA_BYTES))?,
-        _ => Value::Lit(Literal::Unit),
-    };
-    if !bytes.is_empty() {
-        return Err(malformed());
-    }
-    Ok(value)
-}
-
-fn malformed() -> super::super::Error {
-    "malformed value from the WIT component helper".into()
-}
-
-fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
-    wire::take(input).ok_or_else(malformed)
-}
-
-fn finite(v: f64) -> Result<f64> {
-    if v.is_finite() {
-        Ok(v)
-    } else {
-        Err("non-finite WIT float".into())
-    }
-}
-
-impl Layout {
-    fn encode(&self, value: &Value, out: &mut Vec<u8>, budget: &mut Budget) -> Result<()> {
-        match (&self.kind, value) {
-            (Kind::Bool, Value::Lit(Literal::Bool(v))) => {
-                budget.spend(1)?;
-                out.push(u8::from(*v));
-            }
-            (Kind::Char, Value::Lit(Literal::Char(v))) => {
-                budget.spend(4)?;
-                out.extend((*v as u32).to_le_bytes());
-            }
-            (Kind::Int, Value::Lit(Literal::Int(v))) => {
-                budget.spend(8)?;
-                out.extend(v.to_le_bytes());
-            }
-            (Kind::Float, Value::Lit(Literal::Float(v))) => {
-                budget.spend(8)?;
-                out.extend(finite(*v)?.to_le_bytes());
-            }
-            (Kind::F32, Value::Lit(Literal::Narrow(Dtype::F32, v))) => {
-                budget.spend(4)?;
-                finite((*v as f32).into())?;
-                out.extend((*v as f32).to_le_bytes());
-            }
-            (Kind::Text, Value::Lit(Literal::String(s))) => {
-                budget.spend(8)?;
-                budget.spend(s.len())?;
-                out.extend((s.len() as u32).to_le_bytes());
-                out.extend(s.as_bytes());
-            }
-            (Kind::List(t), Value::Array(values, _)) => {
-                budget.spend(8)?;
-                // Each element has at least one byte, so this fits a u32.
-                if values.len() > budget.0 {
-                    return Err(wire::TOO_MUCH_DATA.into());
-                }
-                out.extend((values.len() as u32).to_le_bytes());
-                for v in values.iter() {
-                    t.encode(v, out, budget)?;
-                }
-            }
-            (Kind::Maybe(t), Value::Variant(tag, items, _)) => {
-                budget.spend(1)?;
-                out.push(u8::from(tag == "Some"));
-                if tag == "Some" {
-                    t.encode(&items[0], out, budget)?;
-                }
-            }
-            (Kind::Tuple(elems), Value::Variant(tag, items, _))
-                if tag == TUPLE && items.len() == elems.len() =>
-            {
-                for ((_, ty), item) in elems.iter().zip(items.iter()) {
-                    ty.encode(item, out, budget)?;
-                }
-            }
-            (Kind::Result { ok, err, .. }, Value::Variant(tag, items, _))
-                if items.len() == 1 && matches!(tag.as_str(), "Ok" | "Err") =>
-            {
-                budget.spend(1)?;
-                let (code, arm) = if tag == "Ok" { (0, ok) } else { (1, err) };
-                out.push(code);
-                if let Some(t) = arm {
-                    t.encode(&items[0], out, budget)?;
-                }
-            }
-            (Kind::Record(_, fields), Value::Record(_, values, _)) => {
-                for f in fields {
-                    f.ty.encode(&values[&f.name], out, budget)?;
-                }
-            }
-            (
-                Kind::Variant {
-                    disc_size, cases, ..
-                },
-                Value::Variant(tag, items, _),
-            ) => {
-                let short = crate::codec::short(tag);
-                let (index, case) = cases
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.name == short)
-                    .ok_or("invalid WIT variant input")?;
-                budget.spend(*disc_size)?;
-                out.extend((index as u32).to_le_bytes());
-                match (&case.ty, &items[..]) {
-                    (Some(t), [item]) => t.encode(item, out, budget)?,
-                    (None, []) => {}
-                    _ => return Err("invalid WIT variant payload".into()),
-                }
-            }
-            _ => return Err("invalid WIT input".into()),
-        }
-        Ok(())
-    }
-
-    fn decode(&self, shape: &Shape, input: &mut &[u8], budget: &mut Budget) -> Result<Value> {
-        let span = Span::default();
-        let arm = |ty: &Option<Box<Self>>, shape, input: &mut &[u8], budget: &mut Budget| match ty {
-            Some(t) => t.decode(shape, input, budget),
-            None => Ok(Value::Lit(Literal::Unit)),
-        };
-        Ok(match (&self.kind, shape) {
-            (Kind::Bool, _) => {
-                budget.spend(1)?;
-                Value::Lit(Literal::Bool(flag(input)?))
-            }
-            (Kind::Char, _) => {
-                budget.spend(4)?;
-                let c = char::from_u32(u32::from_le_bytes(take(input)?));
-                Value::Lit(Literal::Char(c.ok_or("invalid WIT char")?))
-            }
-            (Kind::Int, _) => {
-                budget.spend(8)?;
-                Value::Lit(Literal::Int(i64::from_le_bytes(take(input)?)))
-            }
-            (Kind::Float, _) => {
-                budget.spend(8)?;
-                Value::Lit(Literal::Float(finite(f64::from_le_bytes(take(input)?))?))
-            }
-            (Kind::F32, _) => {
-                budget.spend(4)?;
-                let v = finite(f32::from_le_bytes(take(input)?).into())?;
-                Value::Lit(Literal::Narrow(Dtype::F32, v))
-            }
-            (Kind::Text, _) => {
-                let text = wire::text(input).ok_or_else(malformed)?;
-                budget.spend(8)?;
-                budget.spend(text.len())?;
-                Value::Lit(Literal::String(text.to_owned().into()))
-            }
-            (Kind::List(t), Shape::Array(element)) => {
-                budget.spend(8)?;
-                let n = wire::count(input).ok_or_else(malformed)?;
-                let values = (0..n)
-                    .map(|_| t.decode(element, input, budget))
-                    .collect::<Result<Vec<_>>>()?;
-                Value::array(values, span).map_err(|e| e.message)?
-            }
-            (Kind::Maybe(t), Shape::Maybe(payload)) => {
-                budget.spend(1)?;
-                if flag(input)? {
-                    let v = t.decode(payload, input, budget)?;
-                    Value::variant("Some", vec![v], span)
-                } else {
-                    Value::variant("None", vec![], span)
-                }
-                .map_err(|e| e.message)?
-            }
-            (Kind::Tuple(elems), Shape::Tuple(shapes)) => {
-                let values = elems
-                    .iter()
-                    .zip(shapes)
-                    .map(|((_, ty), s)| ty.decode(s, input, budget))
-                    .collect::<Result<Vec<_>>>()?;
-                Value::variant(TUPLE, values, span).map_err(|e| e.message)?
-            }
-            (Kind::Result { ok, err, .. }, Shape::Result(s_ok, s_err)) => {
-                budget.spend(1)?;
-                if flag(input)? {
-                    Value::variant("Err", vec![arm(err, s_err, input, budget)?], span)
-                } else {
-                    Value::variant("Ok", vec![arm(ok, s_ok, input, budget)?], span)
-                }
-                .map_err(|e| e.message)?
-            }
-            (Kind::Record(_, fields), Shape::Record(name, members, _)) => {
-                let values = fields
-                    .iter()
-                    .map(|f| {
-                        let v = f.ty.decode(&members[&f.name], input, budget)?;
-                        Ok((f.name.clone(), v))
-                    })
-                    .collect::<Result<_>>()?;
-                Value::record(name, values, span).map_err(|e| e.message)?
-            }
-            (
-                Kind::Variant {
-                    disc_size, cases, ..
-                },
-                Shape::Variants(_, tags, ewire),
-            ) => {
-                budget.spend(*disc_size)?;
-                let index = u32::from_le_bytes(take(input)?) as usize;
-                let case = cases.get(index).ok_or("invalid WIT variant")?;
-                let tag = &ewire.order[index];
-                let values = match &case.ty {
-                    Some(t) => vec![t.decode(&tags[tag][0], input, budget)?],
-                    None => vec![],
+pub(super) fn describe(shape: &Shape) -> Type {
+    match shape {
+        Shape::Unit => Type::Unit,
+        Shape::Bool => Type::Bool,
+        Shape::Char => Type::Char,
+        Shape::Int => Type::Int,
+        Shape::Float => Type::Float,
+        Shape::F32 => Type::F32,
+        Shape::Text => Type::Text,
+        Shape::Array(t) => Type::List(Box::new(describe(t))),
+        Shape::Maybe(t) => Type::Maybe(Box::new(describe(t))),
+        Shape::Tuple(items) => Type::Tuple(items.iter().map(describe).collect()),
+        Shape::Result(ok, err) => Type::Result(Box::new(describe(ok)), Box::new(describe(err))),
+        Shape::Record(path, fields, _) => Type::Record(
+            path.clone(),
+            fields
+                .iter()
+                .map(|(name, t)| (name.clone(), describe(t)))
+                .collect(),
+        ),
+        Shape::Variants(path, tags, wire) => {
+            let case = |tag: &String| {
+                let payload = match tags.get(tag).map(Vec::as_slice) {
+                    Some([]) => None,
+                    Some([t]) => Some(describe(t)),
+                    _ => Some(Type::Other),
                 };
-                Value::variant(tag, values, span).map_err(|e| e.message)?
-            }
-            _ => unreachable!("checked WIT shape"),
-        })
+                (crate::codec::short(tag).to_owned(), payload)
+            };
+            Type::Variant(path.clone(), wire.order.iter().map(case).collect())
+        }
+        _ => Type::Other,
     }
 }
 
-fn flag(input: &mut &[u8]) -> Result<bool> {
-    match take(input)? {
-        [0] => Ok(false),
-        [1] => Ok(true),
-        _ => Err(malformed()),
+/// Stops when more bytes cannot change the answer.
+pub(super) fn encode(shapes: &[Shape], args: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (shape, arg) in shapes.iter().zip(args) {
+        put(shape, arg, &mut out);
     }
+    out
+}
+
+fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) {
+    if out.len() >= RAW_BYTES {
+        return;
+    }
+    match (shape, value) {
+        (Shape::Bool, Value::Lit(Literal::Bool(v))) => out.push(u8::from(*v)),
+        (Shape::Char, Value::Lit(Literal::Char(v))) => out.extend(u32::from(*v).to_le_bytes()),
+        (Shape::Int, Value::Lit(Literal::Int(v))) => out.extend(v.to_le_bytes()),
+        (Shape::Float, Value::Lit(Literal::Float(v))) => out.extend(v.to_le_bytes()),
+        (Shape::F32, Value::Lit(Literal::Narrow(Dtype::F32, v))) => {
+            out.extend((*v as f32).to_le_bytes());
+        }
+        (Shape::Text, Value::Lit(Literal::String(s))) => {
+            count(s.len(), out);
+            out.extend(&s.as_bytes()[..s.len().min(RAW_BYTES)]);
+        }
+        (Shape::Array(t), Value::Array(values, _)) => {
+            count(values.len(), out);
+            for v in values.iter() {
+                if out.len() >= RAW_BYTES {
+                    return;
+                }
+                put(t, v, out);
+            }
+        }
+        (Shape::Maybe(t), Value::Variant(_, items, _)) => {
+            out.push(u8::from(!items.is_empty()));
+            if let Some(v) = items.first() {
+                put(t, v, out);
+            }
+        }
+        (Shape::Tuple(shapes), Value::Variant(_, items, _)) => {
+            for (t, v) in shapes.iter().zip(items.iter()) {
+                put(t, v, out);
+            }
+        }
+        (Shape::Result(ok, err), Value::Variant(tag, items, _)) => {
+            out.push(u8::from(tag == "Err"));
+            put(if tag == "Err" { err } else { ok }, &items[0], out);
+        }
+        (Shape::Record(_, fields, _), Value::Record(_, values, _)) => {
+            for (name, t) in fields {
+                put(t, &values[name], out);
+            }
+        }
+        (Shape::Variants(_, tags, wire), Value::Variant(tag, items, _)) => {
+            let short = crate::codec::short(tag);
+            let index = wire
+                .order
+                .iter()
+                .position(|t| crate::codec::short(t) == short);
+            count(index.unwrap_or(usize::MAX), out);
+            let shapes = index.and_then(|i| tags.get(&wire.order[i]));
+            for (t, v) in shapes.into_iter().flatten().zip(items.iter()) {
+                put(t, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn count(n: usize, out: &mut Vec<u8>) {
+    out.extend(u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+}
+
+/// `bytes` match the description of the shape.
+pub(super) fn decode(shape: Option<&Shape>, mut bytes: &[u8]) -> Result<Value> {
+    match shape {
+        Some(shape) => take(shape, &mut bytes),
+        None => Ok(Value::Lit(Literal::Unit)),
+    }
+}
+
+fn next<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
+    let (head, tail) = input.split_first_chunk().ok_or("missing WIT result")?;
+    *input = tail;
+    Ok(*head)
+}
+
+fn size(input: &mut &[u8]) -> Result<usize> {
+    Ok(u32::from_le_bytes(next(input)?) as usize)
+}
+
+fn take(shape: &Shape, input: &mut &[u8]) -> Result<Value> {
+    let span = Span::default();
+    let variant = |tag: &str, items| Value::variant(tag, items, span).map_err(|e| e.message);
+    Ok(match shape {
+        Shape::Unit => Value::Lit(Literal::Unit),
+        Shape::Bool => Value::Lit(Literal::Bool(next(input)? == [1])),
+        Shape::Char => {
+            let c = char::from_u32(u32::from_le_bytes(next(input)?));
+            Value::Lit(Literal::Char(c.ok_or("invalid WIT char")?))
+        }
+        Shape::Int => Value::Lit(Literal::Int(i64::from_le_bytes(next(input)?))),
+        Shape::Float => Value::Lit(Literal::Float(f64::from_le_bytes(next(input)?))),
+        Shape::F32 => {
+            let v = f32::from_le_bytes(next(input)?);
+            Value::Lit(Literal::Narrow(Dtype::F32, v.into()))
+        }
+        Shape::Text => {
+            let n = size(input)?;
+            let (text, tail) = input.split_at_checked(n).ok_or("missing WIT result")?;
+            *input = tail;
+            Value::Lit(Literal::String(
+                std::str::from_utf8(text)?.to_owned().into(),
+            ))
+        }
+        Shape::Array(t) => {
+            let values = (0..size(input)?)
+                .map(|_| take(t, input))
+                .collect::<Result<Vec<_>>>()?;
+            Value::array(values, span).map_err(|e| e.message)?
+        }
+        Shape::Maybe(t) => match next(input)? {
+            [0] => variant("None", vec![])?,
+            _ => variant("Some", vec![take(t, input)?])?,
+        },
+        Shape::Tuple(shapes) => {
+            let values = shapes
+                .iter()
+                .map(|t| take(t, input))
+                .collect::<Result<Vec<_>>>()?;
+            variant(TUPLE, values)?
+        }
+        Shape::Result(ok, err) => match next(input)? {
+            [0] => variant("Ok", vec![take(ok, input)?])?,
+            _ => variant("Err", vec![take(err, input)?])?,
+        },
+        Shape::Record(name, fields, _) => {
+            let values = fields
+                .iter()
+                .map(|(name, t)| Ok((name.clone(), take(t, input)?)))
+                .collect::<Result<_>>()?;
+            Value::record(name, values, span).map_err(|e| e.message)?
+        }
+        Shape::Variants(_, tags, wire) => {
+            let tag = wire.order.get(size(input)?).ok_or("invalid WIT variant")?;
+            let values = tags[tag]
+                .iter()
+                .map(|t| take(t, input))
+                .collect::<Result<Vec<_>>>()?;
+            variant(tag, values)?
+        }
+        _ => return Err("WIT type mismatch".into()),
+    })
 }

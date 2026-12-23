@@ -21,6 +21,7 @@ import infer
 import verify
 import dump
 import async_sm
+import codec
 import wasi_host
 
 struct Context {
@@ -2792,6 +2793,7 @@ fn sync_kind(name: String) -> String {
     "Watch.changed" => "changed",
     "Broadcast.recv" => "event",
     "Broadcast.try_recv" => "try_event",
+    "Wit.call" | "Wit.call_unit" => "wit",
     _ => "",
   }
 }
@@ -2887,7 +2889,7 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
     }
   }
   let handler = n.text.contains(".handle") || n.text == "Console.capture"
-  if cx.p.table.wasi && n.text != "Task.sleep" && (handler || async_sm.SUSPENDING.contains(n.text)) {
+  if cx.p.table.wasi && n.text != "Task.sleep" && !n.text.starts_with("Wit.") && (handler || async_sm.SUSPENDING.contains(n.text)) {
     // Only the state machine of async_legacy.shiki has a WASI scheduler.
     return Err(hir.reject(site(cx, id), n.text + ": the WASI scheduler only runs tasks, channels and Task.sleep"))
   }
@@ -3051,6 +3053,9 @@ fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.
     vs = vs.push(v)
     tys = tys.push(value_ty(cx, arg)?)
   }
+  if sync_kind(written) == "wit" {
+    return wit_call(cx, s, id, vs, output, at)
+  }
   let mut name = written
   if name == "Channel.select" {
     let (next, zero) = int_value(s, at, 0)
@@ -3084,6 +3089,220 @@ fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.
     kind => optional(cx, s, at, kind, status, args[0], item)?,
   }
   succeed(cx, s, at, m, ty, v)
+}
+
+// ---- WIT components (ADR 0365) ----------------------------------------------
+//
+// The arguments go to the host provider one scalar at a time, and the result
+// comes back the same way, so only compiled code knows how a value is stored.
+// `data.rs` of shiki-wit describes the bytes. The provider compares the
+// types with the WIT before it reads them.
+
+fn wit_call(cx: Context, initial: State, id: Int, vs: Array[Int], output: types.Ty, at: ir.Span) -> Out {
+  let mut s = initial
+  let args = async_sm.values(cx.arena, id)
+  let mut signature = (args.len() - 2).to_string() + ":"
+  for i in 2..<args.len() {
+    let t = types.substitute(inferred(cx, args[i])?, cx.names, cx.args)
+    let (text, known) = wit_text(cx, t, at)?
+    signature += text
+    if known { s = wit_put(cx, s, at, t, vs[i])? }
+  }
+  let result = types.substitute(types.parts(output)[0], cx.names, cx.args)
+  let returns = task_name(cx, id) == "Wit.call"
+  let (text, known) = if returns { wit_text(cx, result, at)? } else { ("", true) }
+  let (s, signature) = emit(cx, s, at, Ty.String, Op.Text(signature + if returns { "+" + text } else { "-" }))?
+  let operands = [vs[0], vs[1], signature]
+  let (s, status) = match cx.co {
+    Some(co) => {
+      let (s, status, _) = blocking(cx, co, s, at, "Wit.call", operands, [Ty.String, Ty.String, Ty.String])?
+      (s, status)
+    },
+    None => perform(cx, s, at, "Wit.call", operands, Ty.Int)?,
+  }
+  let ty = mono.close(cx.p, output, at)?
+  let (s, m) = fallible(cx, s, at, status, ty)?
+  if !known {
+    // No WIT type matches, so the call has failed.
+    return Ok(merged(cfg.finish(s, at, Exit.Unreachable), m))
+  }
+  let (s, v) = if returns { wit_take(cx, s, at, result)? } else { unit_value(s, at)? }
+  succeed(cx, s, at, m, ty, v)
+}
+
+fn wit_text(cx: Context, t: types.Ty, at: ir.Span) -> Result[(String, Bool), Problem] {
+  match codec.component_type(cx.p.g, t, []) {
+    Ok(x) => Ok(x),
+    Err(message) => Err(Problem { code: "SHK-T011", message, ..hir.reject(at, "") }),
+  }
+}
+
+// Fields in declaration order, with the type arguments of `t`.
+fn wit_fields(cx: Context, t: types.Ty) -> Array[types.Ty] {
+  let args = types.parts(t)
+  if let types.Ty.TyNamed(q, _) = t {
+    if let Some(r) = cx.p.g.records.get(q) {
+      return r.fields.iter().map(fn(f: resolve.FieldInfo) { types.substitute(f.ty, r.generics, args) }).collect()
+    }
+  }
+  args
+}
+
+// The payloads of each case in the order of the Core variants.
+fn wit_cases(cx: Context, t: types.Ty) -> Array[Array[types.Ty]] {
+  let args = types.parts(t)
+  match t {
+    types.Ty.TyOption(x) => [[], [x]],
+    types.Ty.TyResult(x, e) => [[x], [e]],
+    types.Ty.TyNamed(q, _) => match cx.p.g.enums.get(q) {
+      Some(e) => {
+        let mut out: Array[Array[types.Ty]] = []
+        for tag in e.tags {
+          let mut fields: Array[types.Ty] = []
+          for f in cx.p.g.variants.get(q + "." + tag).unwrap().fields { fields = fields.push(types.substitute(f, e.generics, args)) }
+          out = out.push(fields)
+        }
+        out
+      },
+      None => [],
+    },
+    _ => [],
+  }
+}
+
+// The operation that reads a scalar.
+fn wit_scalar(t: types.Ty) -> String {
+  match t {
+    types.Ty.TyInt => "Wit.int",
+    types.Ty.TyF64 => "Wit.f64",
+    types.Ty.TyNarrow(_) => "Wit.f32",
+    types.Ty.TyBool => "Wit.bool",
+    types.Ty.TyChar => "Wit.char",
+    types.Ty.TyString => "Wit.text",
+    _ => "",
+  }
+}
+
+fn wit_put(cx: Context, initial: State, at: ir.Span, t: types.Ty, v: Int) -> Result[State, Problem] {
+  if wit_scalar(t) != "" {
+    let name = if wit_scalar(t) == "Wit.f32" { "Wit.put_f32" } else { "Wit.put" }
+    return Ok(perform(cx, initial, at, name, [v], Ty.Unit)?.0)
+  }
+  if t == types.Ty.TyUnit {
+    return Ok(initial)
+  }
+  if let types.Ty.TyArray(item) = t {
+    let (s, len) = cfg.emit(initial, at, Ty.Int, Op.Length(v))
+    let (s, _) = perform(cx, s, at, "Wit.count", [len], Ty.Unit)?
+    let (s, zero) = int_value(s, at, 0)
+    let (s, one) = int_value(s, at, 1)
+    let head = s.blocks.len()
+    let i = s.next
+    let s = cfg.block(s, at, [ir.Definition { id: i, ty: Ty.Int, span: at }])
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [zero] }))
+    let (s, more) = cfg.emit(State { current: head, ..s }, at, Ty.Bool, Op.Compare("lt", i, len))
+    let (s, done) = when(s, at, more)
+    let (s, element) = emit(cx, s, at, mono.close(cx.p, item, at)?, Op.Index(v, i))?
+    let s = wit_put(cx, s, at, item, element)?
+    let (s, next) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(i, one))?
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [next] }))
+    return Ok(State { current: done, ..s })
+  }
+  let cases = wit_cases(cx, t)
+  if cases.is_empty() {
+    let mut s = initial
+    for (i, field) in wit_fields(cx, t).iter().enumerate() {
+      let (next, x) = emit(cx, s, at, mono.close(cx.p, field, at)?, Op.Field(v, i))?
+      s = wit_put(cx, next, at, field, x)?
+    }
+    return Ok(s)
+  }
+  let builtin = wit_builtin(t)
+  let done = initial.blocks.len()
+  let mut s = cfg.block(initial, at, [])
+  let mut edges: Array[ir.SwitchCase] = []
+  for (k, fields) in cases.iter().enumerate() {
+    edges = edges.push(ir.SwitchCase { variant: k, edge: cfg.plain(s.blocks.len()) })
+    let mut params: Array[ir.Definition] = []
+    for f in fields { params = params.push(ir.Definition { id: s.next + params.len(), ty: mono.close(cx.p, f, at)?, span: at }) }
+    s = cfg.block(s, at, params)
+  }
+  s = cfg.finish(s, at, Exit.Switch(v, edges, None))
+  for (k, fields) in cases.iter().enumerate() {
+    s = State { current: done + 1 + k, ..s }
+    let (next, tag) = if builtin { cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(k == 1))) } else { int_value(s, at, k) }
+    let (next, _) = perform(cx, next, at, if builtin { "Wit.put" } else { "Wit.count" }, [tag], Ty.Unit)?
+    s = next
+    for (i, f) in fields.iter().enumerate() { s = wit_put(cx, s, at, f, s.blocks[done + 1 + k].params[i].id)? }
+    s = cfg.finish(s, at, Exit.Jump(cfg.plain(done)))
+  }
+  Ok(State { current: done, ..s })
+}
+
+// Whether one Bool selects the case: `Some` and `Err` are true.
+fn wit_builtin(t: types.Ty) -> Bool {
+  match t { types.Ty.TyOption(_) | types.Ty.TyResult(_, _) => true, _ => false }
+}
+
+fn wit_take(cx: Context, initial: State, at: ir.Span, t: types.Ty) -> Out {
+  let ty = mono.close(cx.p, t, at)?
+  if wit_scalar(t) != "" {
+    return perform(cx, initial, at, wit_scalar(t), [], ty)
+  }
+  if t == types.Ty.TyUnit {
+    return unit_value(initial, at)
+  }
+  if let types.Ty.TyArray(item) = t {
+    let (s, len) = perform(cx, initial, at, "Wit.size", [], Ty.Int)?
+    let (s, zero) = int_value(s, at, 0)
+    let (s, one) = int_value(s, at, 1)
+    let (s, empty) = emit(cx, s, at, ty, Op.Array([]))?
+    let head = s.blocks.len()
+    let (i, items) = (s.next, s.next + 1)
+    let s = cfg.block(s, at, [ir.Definition { id: i, ty: Ty.Int, span: at }, ir.Definition { id: items, ty, span: at }])
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [zero, empty] }))
+    let (s, more) = cfg.emit(State { current: head, ..s }, at, Ty.Bool, Op.Compare("lt", i, len))
+    let (s, done) = when(s, at, more)
+    let (s, element) = wit_take(cx, s, at, item)?
+    let (s, updated) = emit(cx, s, at, ty, Op.Push(items, element))?
+    let (s, next) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(i, one))?
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [next, updated] }))
+    return Ok((State { current: done, locals: initial.locals, ..s }, items))
+  }
+  let cases = wit_cases(cx, t)
+  if cases.is_empty() {
+    let mut s = initial
+    let mut fields: Array[(Int, Int)] = []
+    for (i, field) in wit_fields(cx, t).iter().enumerate() {
+      let (next, v) = wit_take(cx, s, at, field)?
+      s = next
+      fields = fields.push((i, v))
+    }
+    return emit(cx, s, at, ty, Op.Record(fields))
+  }
+  let builtin = wit_builtin(t)
+  let (s, tag) = if builtin { perform(cx, initial, at, "Wit.bool", [], Ty.Bool)? } else { perform(cx, initial, at, "Wit.size", [], Ty.Int)? }
+  let (start, m) = merge(s, at, ty)
+  let mut s = start
+  for k in 0..<cases.len() {
+    let mut next = -1
+    // The provider has checked the index, so the last case needs no test.
+    if k + 1 < cases.len() {
+      let (tested, hit) = if builtin { cfg.emit(s, at, Ty.Bool, Op.Not(tag)) } else { equals(s, at, tag, k) }
+      let (hit, other) = when(tested, at, hit)
+      s = hit
+      next = other
+    }
+    let mut payload: Array[Int] = []
+    for f in cases[k] {
+      let (read, v) = wit_take(cx, s, at, f)?
+      s = read
+      payload = payload.push(v)
+    }
+    let (made, v) = emit(cx, s, at, ty, Op.Variant(k, payload))?
+    s = State { current: next, locals: start.locals, ..supply(made, at, m, v) }
+  }
+  Ok(merged(s, m))
 }
 
 // `Err(text)` for the failure status -1. The state continues otherwise.

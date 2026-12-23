@@ -14,4 +14,5 @@ publish = false
 shiki-syntax = { path = "crates/shiki-syntax" }
 shiki-interpreter = { path = "crates/shiki-interpreter" }
 stacker = "0.1.25"
+shiki-wit = { path = "crates/shiki-wit" }
 shiki-rt = { path = "crates/shiki-rt" }

@@ -1,10 +1,10 @@
 //! The engine behind `"engine": "wasmtime"` in a `wit_modules` policy entry
 //! (ADR 0364 section 7, ADR 0365). `src/main.rs` is the process around it.
-//! The parent's half is `host/wit/helper.rs` of `shiki-interpreter`.
+//! The parent's half is `helper.rs` of `shiki-wit`.
 mod check;
 pub mod process;
 mod value;
-#[path = "../../shiki-interpreter/src/host/wit/wire.rs"]
+#[path = "../../shiki-wit/src/wire.rs"]
 pub mod wire;
 
 use std::{

@@ -1,9 +1,8 @@
 //! Canonical wasm32 ABI for the bounded data profile in interface.rs.
 //! Lower and lift through the same field offsets, even for flat calls.
+use super::data::{arg, arg_bytes, arg_fields, arg_size, finite, mismatch, put_fields, put_text};
 use super::interface::{Function, Kind, Layout};
-use super::{Control, LIMIT, Result, Shape, Value};
-use shiki_syntax::{Dtype, Literal, Span, TUPLE};
-use std::collections::BTreeMap;
+use super::{Call, Cancel, Result, Type, wire};
 use wasmi::{
     Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Val,
     core::ValType,
@@ -12,12 +11,12 @@ use wasmi::{
 struct Guest<'a> {
     store: Store<StoreLimits>,
     instance: Instance,
-    control: &'a Control,
+    control: &'a dyn Cancel,
     remaining: usize,
 }
 
 fn spend(remaining: &mut usize, n: usize) -> Result<()> {
-    *remaining = remaining.checked_sub(n).ok_or("WIT data exceeds 64 KiB")?;
+    *remaining = remaining.checked_sub(n).ok_or(wire::TOO_MUCH_DATA)?;
     Ok(())
 }
 
@@ -28,7 +27,7 @@ fn u32_at(data: &[u8]) -> u32 {
 impl Guest<'_> {
     fn check(&self) -> Result<()> {
         if self.control.cancelled() {
-            return Err("WIT task cancelled".into());
+            return Err(wire::CANCELLED.into());
         }
         Ok(())
     }
@@ -298,56 +297,57 @@ impl Layout {
         Ok(())
     }
 
-    // Shape matching is complete before calling the allocator. All variable
+    // Type matching is complete before calling the allocator. All variable
     // lengths consume the same per-call budget, including nested lists.
-    fn lower(&self, value: &Value, guest: &mut Guest<'_>, dst: &mut [u8]) -> Result<()> {
-        match (&self.kind, value) {
-            (Kind::Bool, Value::Lit(Literal::Bool(v))) => dst[0] = u8::from(*v),
-            (Kind::Char, Value::Lit(Literal::Char(v))) => {
-                dst[..4].copy_from_slice(&(*v as u32).to_le_bytes())
+    fn lower(
+        &self,
+        ty: &Type,
+        input: &mut &[u8],
+        guest: &mut Guest<'_>,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        match (&self.kind, ty) {
+            (Kind::Bool, _) => dst[..1].copy_from_slice(&arg::<1>(input)?),
+            (Kind::Char, _) => dst[..4].copy_from_slice(&arg::<4>(input)?),
+            (Kind::Int, _) => dst[..8].copy_from_slice(&arg::<8>(input)?),
+            (Kind::Float, _) => {
+                let v = finite(f64::from_le_bytes(arg(input)?))?;
+                dst[..8].copy_from_slice(&v.to_le_bytes());
             }
-            (Kind::Int, Value::Lit(Literal::Int(v))) => dst[..8].copy_from_slice(&v.to_le_bytes()),
-            (Kind::Float, Value::Lit(Literal::Float(v))) if v.is_finite() => {
-                dst[..8].copy_from_slice(&v.to_le_bytes())
+            (Kind::F32, _) => {
+                let v = f32::from_le_bytes(arg(input)?);
+                finite(v.into())?;
+                dst[..4].copy_from_slice(&v.to_le_bytes());
             }
-            (Kind::F32, Value::Lit(Literal::Narrow(Dtype::F32, v))) if v.is_finite() => {
-                let f = *v as f32;
-                if !f.is_finite() {
-                    return Err("non-finite WIT float".into());
-                }
-                dst[..4].copy_from_slice(&f.to_le_bytes());
-            }
-            (Kind::Text, Value::Lit(Literal::String(s))) => {
-                spend(&mut guest.remaining, s.len())?;
-                let ptr = guest.alloc(s.as_bytes(), 1)?;
+            (Kind::Text, _) => {
+                let len = arg_size(input)?;
+                spend(&mut guest.remaining, len)?;
+                let ptr = guest.alloc(arg_bytes(input, len)?, 1)?;
                 dst[..4].copy_from_slice(&ptr.to_le_bytes());
-                dst[4..8].copy_from_slice(&(s.len() as u32).to_le_bytes());
+                dst[4..8].copy_from_slice(&(len as u32).to_le_bytes());
             }
-            (Kind::List(t), Value::Array(values, _)) => {
-                let len = t
-                    .size
-                    .checked_mul(values.len())
-                    .ok_or("WIT list too large")?;
+            (Kind::List(t), Type::List(item)) => {
+                let count = arg_size(input)?;
+                let len = t.size.checked_mul(count).ok_or("WIT list too large")?;
                 spend(&mut guest.remaining, len)?;
                 let mut bytes = vec![0; len];
-                for (element, chunk) in values.iter().zip(bytes.chunks_exact_mut(t.size)) {
-                    t.lower(element, guest, chunk)?;
+                for chunk in bytes.chunks_exact_mut(t.size) {
+                    t.lower(item, input, guest, chunk)?;
                 }
                 let ptr = guest.alloc(&bytes, t.align)?;
                 dst[..4].copy_from_slice(&ptr.to_le_bytes());
-                dst[4..8].copy_from_slice(&(values.len() as u32).to_le_bytes());
+                dst[4..8].copy_from_slice(&(count as u32).to_le_bytes());
             }
-            (Kind::Maybe(t), Value::Variant(tag, items, _)) => {
-                if tag == "Some" {
-                    dst[0] = 1;
-                    t.lower(&items[0], guest, &mut dst[t.align..])?;
+            (Kind::Maybe(t), Type::Maybe(item)) => {
+                let [some] = arg(input)?;
+                dst[0] = some;
+                if some == 1 {
+                    t.lower(item, input, guest, &mut dst[t.align..])?;
                 }
             }
-            (Kind::Tuple(elems), Value::Variant(tag, items, _))
-                if tag == TUPLE && items.len() == elems.len() =>
-            {
-                for ((offset, ty), item) in elems.iter().zip(items.iter()) {
-                    ty.lower(item, guest, &mut dst[*offset..])?;
+            (Kind::Tuple(items), Type::Tuple(types)) => {
+                for ((offset, t), ty) in items.iter().zip(types) {
+                    t.lower(ty, input, guest, &mut dst[*offset..])?;
                 }
             }
             (
@@ -356,23 +356,22 @@ impl Layout {
                     err,
                     payload_offset,
                 },
-                Value::Variant(tag, items, _),
-            ) if items.len() == 1 && matches!(tag.as_str(), "Ok" | "Err") => {
-                if tag == "Ok" {
-                    dst[0] = 0;
-                    if let Some(t) = ok {
-                        t.lower(&items[0], guest, &mut dst[*payload_offset..])?;
-                    }
+                Type::Result(ok_ty, err_ty),
+            ) => {
+                let [code] = arg(input)?;
+                dst[0] = code;
+                let (arm, ty) = if code == 0 {
+                    (ok, ok_ty)
                 } else {
-                    dst[0] = 1;
-                    if let Some(t) = err {
-                        t.lower(&items[0], guest, &mut dst[*payload_offset..])?;
-                    }
+                    (err, err_ty)
+                };
+                if let Some(t) = arm {
+                    t.lower(ty, input, guest, &mut dst[*payload_offset..])?;
                 }
             }
-            (Kind::Record(_, fields), Value::Record(_, values, _)) => {
-                for f in fields {
-                    f.ty.lower(&values[&f.name], guest, &mut dst[f.offset..])?;
+            (Kind::Record(_, fields), Type::Record(_, types)) => {
+                for (f, (ty, mut part)) in fields.iter().zip(arg_fields(fields, types, input)) {
+                    f.ty.lower(ty, &mut part, guest, &mut dst[f.offset..])?;
                 }
             }
             (
@@ -382,95 +381,73 @@ impl Layout {
                     cases,
                     ..
                 },
-                Value::Variant(tag, items, _),
+                Type::Variant(_, tags),
             ) => {
-                let short_tag = crate::codec::short(tag);
-                let (disc, case) = cases
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.name == short_tag)
-                    .ok_or("invalid WIT variant input")?;
+                let disc = arg_size(input)?;
+                let case = cases.get(disc).ok_or("invalid WIT variant input")?;
                 write_disc(dst, *disc_size, disc);
-                if let Some(t) = &case.ty {
-                    if items.len() != 1 {
-                        return Err("invalid WIT variant payload".into());
-                    }
-                    t.lower(&items[0], guest, &mut dst[*payload_offset..])?;
+                if let (Some(t), (_, Some(ty))) = (&case.ty, &tags[disc]) {
+                    t.lower(ty, input, guest, &mut dst[*payload_offset..])?;
                 }
             }
-            _ => return Err("invalid WIT input".into()),
+            _ => return Err(mismatch()),
         }
         Ok(())
     }
 
     fn lift(
         &self,
-        shape: &Shape,
+        ty: &Type,
         guest: &Guest<'_>,
         remaining: &mut usize,
         src: &[u8],
-    ) -> Result<Value> {
-        let span = Span::default();
-        let value = match (&self.kind, shape) {
-            (Kind::Bool, _) => Value::Lit(Literal::Bool(match src[0] {
-                0 => false,
-                1 => true,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        match (&self.kind, ty) {
+            (Kind::Bool, _) => match src[0] {
+                0 | 1 => out.push(src[0]),
                 _ => return Err("invalid WIT bool".into()),
-            })),
-            (Kind::Char, _) => Value::Lit(Literal::Char(
-                char::from_u32(u32_at(src)).ok_or("invalid WIT char")?,
-            )),
-            (Kind::Int, _) => Value::Lit(Literal::Int(i64::from_le_bytes(
-                src[..8].try_into().unwrap(),
-            ))),
+            },
+            (Kind::Char, _) => {
+                char::from_u32(u32_at(src)).ok_or("invalid WIT char")?;
+                out.extend(&src[..4]);
+            }
+            (Kind::Int, _) => out.extend(&src[..8]),
             (Kind::Float, _) => {
-                let value = f64::from_le_bytes(src[..8].try_into().unwrap());
-                if !value.is_finite() {
-                    return Err("non-finite WIT float".into());
-                }
-                Value::Lit(Literal::Float(value))
+                finite(f64::from_le_bytes(src[..8].try_into().unwrap()))?;
+                out.extend(&src[..8]);
             }
             (Kind::F32, _) => {
-                let value = f32::from_le_bytes(src[..4].try_into().unwrap());
-                if !value.is_finite() {
-                    return Err("non-finite WIT float".into());
-                }
-                Value::Lit(Literal::Narrow(Dtype::F32, f64::from(value)))
+                finite(f32::from_le_bytes(src[..4].try_into().unwrap()).into())?;
+                out.extend(&src[..4]);
             }
             (Kind::Text, _) => {
                 let len = u32_at(&src[4..]) as usize;
                 spend(remaining, len)?;
-                let text = std::str::from_utf8(guest.read(u32_at(src), len, 1)?)?;
-                Value::Lit(Literal::String(text.to_owned().into()))
+                put_text(std::str::from_utf8(guest.read(u32_at(src), len, 1)?)?, out);
             }
-            (Kind::List(t), Shape::Array(element)) => {
+            (Kind::List(t), Type::List(item)) => {
                 let count = u32_at(&src[4..]) as usize;
                 let len = t.size.checked_mul(count).ok_or("WIT list too large")?;
                 spend(remaining, len)?;
                 let list = guest.read(u32_at(src), len, t.align)?;
-                let values = list
-                    .chunks_exact(t.size)
-                    .map(|item| t.lift(element, guest, remaining, item))
-                    .collect::<Result<Vec<_>>>()?;
-                Value::array(values, span).map_err(|e| e.message)?
+                out.extend((count as u32).to_le_bytes());
+                for element in list.chunks_exact(t.size) {
+                    t.lift(item, guest, remaining, element, out)?;
+                }
             }
-            (Kind::Maybe(t), Shape::Maybe(payload)) => match src[0] {
-                0 => Value::variant("None", vec![], span),
-                1 => Value::variant(
-                    "Some",
-                    vec![t.lift(payload, guest, remaining, &src[t.align..])?],
-                    span,
-                ),
+            (Kind::Maybe(t), Type::Maybe(item)) => match src[0] {
+                0 => out.push(0),
+                1 => {
+                    out.push(1);
+                    t.lift(item, guest, remaining, &src[t.align..], out)?;
+                }
                 _ => return Err("invalid WIT option".into()),
-            }
-            .map_err(|e| e.message)?,
-            (Kind::Tuple(elems), Shape::Tuple(shapes)) => {
-                let values = elems
-                    .iter()
-                    .zip(shapes)
-                    .map(|((offset, ty), s)| ty.lift(s, guest, remaining, &src[*offset..]))
-                    .collect::<Result<Vec<_>>>()?;
-                Value::variant(TUPLE, values, span).map_err(|e| e.message)?
+            },
+            (Kind::Tuple(items), Type::Tuple(types)) => {
+                for ((offset, t), ty) in items.iter().zip(types) {
+                    t.lift(ty, guest, remaining, &src[*offset..], out)?;
+                }
             }
             (
                 Kind::Result {
@@ -478,33 +455,22 @@ impl Layout {
                     err,
                     payload_offset,
                 },
-                Shape::Result(s_ok, s_err),
-            ) => match src[0] {
-                0 => {
-                    let v = match ok {
-                        Some(t) => t.lift(s_ok, guest, remaining, &src[*payload_offset..])?,
-                        None => Value::Lit(Literal::Unit),
-                    };
-                    Value::variant("Ok", vec![v], span)
+                Type::Result(ok_ty, err_ty),
+            ) => {
+                let (arm, ty) = match src[0] {
+                    0 => (ok, ok_ty),
+                    1 => (err, err_ty),
+                    _ => return Err("invalid WIT result".into()),
+                };
+                out.push(src[0]);
+                if let Some(t) = arm {
+                    t.lift(ty, guest, remaining, &src[*payload_offset..], out)?;
                 }
-                1 => {
-                    let v = match err {
-                        Some(t) => t.lift(s_err, guest, remaining, &src[*payload_offset..])?,
-                        None => Value::Lit(Literal::Unit),
-                    };
-                    Value::variant("Err", vec![v], span)
-                }
-                _ => return Err("invalid WIT result".into()),
             }
-            .map_err(|e| e.message)?,
-            (Kind::Record(_, fields), Shape::Record(name, members, _)) => {
-                let mut values = BTreeMap::new();
-                for f in fields {
-                    let v =
-                        f.ty.lift(&members[&f.name], guest, remaining, &src[f.offset..])?;
-                    values.insert(f.name.clone(), v);
-                }
-                Value::record(name, values, span).map_err(|e| e.message)?
+            (Kind::Record(_, fields), Type::Record(_, types)) => {
+                put_fields(fields, types, out, |f, ty, out| {
+                    f.ty.lift(ty, guest, remaining, &src[f.offset..], out)
+                })?;
             }
             (
                 Kind::Variant {
@@ -513,32 +479,27 @@ impl Layout {
                     cases,
                     ..
                 },
-                Shape::Variants(_, tags, ewire),
+                Type::Variant(_, tags),
             ) => {
                 let disc = read_disc(src, *disc_size);
                 let case = cases.get(disc).ok_or("invalid WIT variant")?;
-                let vtag = &ewire.order[disc];
-                let values = match &case.ty {
-                    Some(t) => {
-                        vec![t.lift(&tags[vtag][0], guest, remaining, &src[*payload_offset..])?]
-                    }
-                    None => vec![],
-                };
-                Value::variant(vtag, values, span).map_err(|e| e.message)?
+                out.extend((disc as u32).to_le_bytes());
+                if let (Some(t), (_, Some(ty))) = (&case.ty, &tags[disc]) {
+                    t.lift(ty, guest, remaining, &src[*payload_offset..], out)?;
+                }
             }
-            _ => unreachable!("checked WIT shape"),
-        };
-        Ok(value)
+            _ => return Err(mismatch()),
+        }
+        Ok(())
     }
 }
 
 pub(super) fn run(
-    control: &Control,
+    control: &dyn Cancel,
     bytes: &[u8],
     f: &Function,
-    args: &[Value],
-    output: Option<&Shape>,
-) -> Result<Value> {
+    call: &Call<'_>,
+) -> Result<Vec<u8>> {
     let (bytes, post_return) = super::component::guest(bytes, f)?;
     let mut config = Config::default();
     config.consume_fuel(true);
@@ -583,12 +544,13 @@ pub(super) fn run(
         store,
         instance,
         control,
-        remaining: LIMIT,
+        remaining: wire::DATA_BYTES,
     };
     guest.check()?;
     let mut area = vec![0; f.area.0];
-    for (arg, p) in args.iter().zip(&f.params) {
-        p.ty.lower(arg, &mut guest, &mut area[p.offset..])?;
+    let mut input = call.args;
+    for (p, ty) in f.params.iter().zip(call.params) {
+        p.ty.lower(ty, &mut input, &mut guest, &mut area[p.offset..])?;
     }
     let values = if inputs.len() > 16 {
         vec![Val::I32(guest.alloc(&area, f.area.1)?)]
@@ -607,20 +569,19 @@ pub(super) fn run(
         .collect::<Vec<_>>();
     function.call(&mut guest.store, &values, &mut results)?;
     guest.check()?;
-    let result = if let (Some(ty), Some(shape)) = (&f.output, output) {
-        let mut remaining = LIMIT;
+    let mut result = Vec::new();
+    if let (Some(layout), Some(ty)) = (&f.output, call.result) {
+        let mut remaining = wire::DATA_BYTES;
         let mut direct = [0; 8];
         let data = if outputs.len() > 1 {
             let ptr = results[0].i32().unwrap() as u32;
-            guest.read(ptr, ty.size, ty.align)?
+            guest.read(ptr, layout.size, layout.align)?
         } else {
-            ty.unpack_single(&results[0], &mut direct)?;
+            layout.unpack_single(&results[0], &mut direct)?;
             &direct
         };
-        ty.lift(shape, &guest, &mut remaining, data)?
-    } else {
-        Value::Lit(Literal::Unit)
-    };
+        layout.lift(ty, &guest, &mut remaining, data, &mut result)?;
+    }
     if post_return
         && let Some(post) = instance.get_func(&guest.store, &format!("cabi_post_{}", f.name))
     {

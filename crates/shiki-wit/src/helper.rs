@@ -7,7 +7,7 @@
 //! types and the start of a process are left to a thread ([`within`]), the
 //! pipes have threads of their own, and nobody waits for any of them to end.
 //! One more thread waits for the processes that were killed.
-use super::{Control, Result, decode, wire};
+use super::{Cancel, Result, decode, wire};
 use crate::wit_schema::Schema;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -34,7 +34,7 @@ const POLL: Duration = Duration::from_millis(5);
 const COMPONENTS: usize = 64;
 /// Jobs of [`within`] that may run or hang at the same time in this process. A
 /// program has at most this many tasks, and each waits for one job.
-const WORKERS: usize = crate::check::MAX_TASKS;
+const WORKERS: usize = super::MAX_CALLS;
 
 type Digest = [u8; 32];
 type Frame = Vec<Vec<u8>>;
@@ -45,7 +45,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The helpers of one policy, which lives as long as the program runs.
 #[derive(Default)]
-pub(in crate::host) struct Sessions {
+pub struct Sessions {
     helpers: Mutex<BTreeMap<PathBuf, Arc<Session>>>,
     /// The default path, once it is known.
     installed: OnceLock<PathBuf>,
@@ -105,7 +105,7 @@ impl Drop for Permit {
 /// helper that starts too late is killed by that. A job that hangs keeps its
 /// permit, so calls that hang again and again end in an error.
 pub(super) fn within<T: Send + 'static>(
-    control: &Control,
+    control: &dyn Cancel,
     deadline: Instant,
     job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -115,7 +115,7 @@ pub(super) fn within<T: Send + 'static>(
 
 fn within_permits<T: Send + 'static>(
     permits: &'static Permits,
-    control: &Control,
+    control: &dyn Cancel,
     deadline: Instant,
     job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -182,7 +182,7 @@ impl Sessions {
     /// start of the helper, compilation, the writes to the pipe and the call.
     pub(super) fn call(
         &self,
-        control: &Control,
+        control: &dyn Cancel,
         deadline: Instant,
         request: &Request<'_>,
     ) -> Result<Vec<u8>> {
@@ -214,7 +214,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn lease(&self, control: &Control, deadline: Instant) -> Result<Lease<'_>> {
+    fn lease(&self, control: &dyn Cancel, deadline: Instant) -> Result<Lease<'_>> {
         let mut slot = lock(&self.slot);
         loop {
             stopped(control, deadline)?;
@@ -234,7 +234,7 @@ impl Session {
     }
 }
 
-fn stopped(control: &Control, deadline: Instant) -> Result<()> {
+fn stopped(control: &dyn Cancel, deadline: Instant) -> Result<()> {
     if control.cancelled() {
         Err(wire::CANCELLED.into())
     } else if Instant::now() >= deadline {
@@ -288,7 +288,7 @@ impl Lease<'_> {
     fn call(
         &mut self,
         path: &Path,
-        control: &Control,
+        control: &dyn Cancel,
         deadline: Instant,
         request: &Request<'_>,
     ) -> Result<Vec<u8>> {
@@ -569,7 +569,7 @@ impl Helper {
     fn receive(
         &mut self,
         call: Option<u64>,
-        control: &Control,
+        control: &dyn Cancel,
         deadline: Instant,
     ) -> Result<(Result<Frame>, Result<()>)> {
         let mut stop: Option<(Instant, &str)> = None;
@@ -664,6 +664,7 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn after(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
@@ -754,20 +755,19 @@ mod tests {
     #[test]
     fn a_helper_that_starts_too_late_is_killed() {
         for (ms, why) in [(500, wire::TIMEOUT), (60_000, wire::CANCELLED)] {
-            let stop = Arc::new(OnceLock::new());
-            let mut control = Control::default();
-            control.groups.push((stop.clone(), 1));
+            let control = Arc::new(AtomicBool::new(false));
+            let stop = control.clone();
             let (begin, began) = channel::<()>();
             std::thread::spawn(move || {
                 began.recv().unwrap();
                 if why == wire::CANCELLED {
-                    stop.set(Instant::now()).unwrap();
+                    stop.store(true, Relaxed);
                 }
             });
             let (open, gate) = channel::<()>();
             let (send, started) = channel();
             let start = Instant::now();
-            let result = within(&control, after(ms), move || {
+            let result = within(&*control, after(ms), move || {
                 begin.send(()).unwrap();
                 gate.recv().unwrap();
                 let helper = connected();
@@ -786,7 +786,7 @@ mod tests {
 
     #[test]
     fn within_passes_results_and_errors_on() {
-        let control = Control::default();
+        let control = AtomicBool::new(false);
         assert_eq!(within(&control, after(60_000), || Ok(1)).unwrap(), 1);
         let e = within::<()>(&control, after(60_000), || Err("no".into())).unwrap_err();
         assert_eq!(e.to_string(), "no");
@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn hanging_jobs_are_limited() {
         static PERMITS: Permits = Permits(AtomicUsize::new(0));
-        let control = Control::default();
+        let control = AtomicBool::new(false);
         let mut gates = Vec::new();
         for _ in 0..WORKERS {
             let (open, gate) = channel::<()>();

@@ -23,7 +23,7 @@ fn pascal(name: &str) -> String {
 
 pub fn type_name(name: &str) -> String {
     let out = pascal(name);
-    if crate::PRELUDE_TYPES.contains(&out.as_str())
+    if super::PRELUDE_TYPES.contains(&out.as_str())
         || shiki_syntax::RESERVED.contains(&out.as_str())
         || matches!(out.as_str(), "Self" | "Wit")
     {
@@ -36,7 +36,7 @@ pub fn type_name(name: &str) -> String {
 pub fn case_name(name: &str) -> String {
     let out = pascal(name);
     if out.is_empty()
-        || crate::PRELUDE_TYPES.contains(&out.as_str())
+        || super::PRELUDE_TYPES.contains(&out.as_str())
         || shiki_syntax::RESERVED.contains(&out.as_str())
         || matches!(
             out.as_str(),

@@ -3165,6 +3165,11 @@ dependencies = [
 [[package]]
 name = "shiki-host-providers"
 version = "0.9.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shiki-wit",
+]
 
 [[package]]
 name = "shiki-interpreter"
@@ -3220,6 +3225,7 @@ dependencies = [
  "shiki-jose",
  "shiki-rt",
  "shiki-syntax",
+ "shiki-wit",
  "stacker",
  "str0m",
  "tempfile",
@@ -3289,6 +3295,20 @@ dependencies = [
  "stacker",
  "unicode-ident",
  "unicode-normalization",
+]
+
+[[package]]
+name = "shiki-wit"
+version = "0.9.0"
+dependencies = [
+ "serde",
+ "sha2 0.10.9",
+ "shiki-syntax",
+ "stacker",
+ "tempfile",
+ "wasmi",
+ "wasmparser 0.245.1",
+ "wit-parser",
 ]
 
 [[package]]

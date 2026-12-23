@@ -1,8 +1,9 @@
 //! `Wit.call` and `Wit.call_unit` from a Shiki program, through the real
-//! `shiki` and the real helper.
+//! `shiki` and the real helper. `native_wit_call.rs` runs the same tests with
+//! native programs.
 #[path = "common/churn.rs"]
 mod churn;
-mod common;
+pub mod common;
 use churn::{CHURN, RUN};
 use common::*;
 use serde_json::{Value, json};
@@ -13,10 +14,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Project {
+/// Whether the programs are native. Each one then also runs in the
+/// interpreter, which must print the same.
+const NATIVE: bool = matches!(env!("CARGO_CRATE_NAME").as_bytes(), b"native_wit_call");
+
+pub struct Project {
     dir: tempfile::TempDir,
     world: String,
-    grant: Value,
+    pub grant: Value,
     /// A second world of the same policy.
     other: Option<(&'static str, Value)>,
     timeout_ms: u64,
@@ -27,14 +32,14 @@ fn shapes_wit() -> String {
 }
 
 #[track_caller]
-fn success(command: &mut Command) -> String {
+pub fn success(command: &mut Command) -> String {
     let out = command.output().unwrap();
     assert!(out.status.success(), "{command:?}\n{out:?}");
     String::from_utf8(out.stdout).unwrap()
 }
 
 impl Project {
-    fn new(wit: &str, world: &str, component: &[u8], exports: &[&str]) -> Self {
+    pub fn new(wit: &str, world: &str, component: &[u8], exports: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("api.wit"), wit).unwrap();
         fs::write(dir.path().join("guest.wasm"), component).unwrap();
@@ -56,7 +61,7 @@ impl Project {
         project
     }
 
-    fn shapes(exports: &[&str]) -> Self {
+    pub fn shapes(exports: &[&str]) -> Self {
         let world = "shiki:library/library";
         Self::new(&shapes_wit(), world, &shapes(), exports)
     }
@@ -67,7 +72,7 @@ impl Project {
         Self::new(wit, "t:t/w", component, &["f"])
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
@@ -77,7 +82,7 @@ impl Project {
         command
     }
 
-    fn set(mut self, key: &str, value: impl Into<Value>) -> Self {
+    pub fn set(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.grant[key] = value.into();
         self
     }
@@ -92,10 +97,18 @@ impl Project {
     }
 
     fn output_with(&self, imports: &str, body: &str) -> Output {
-        self.program(imports, body).output().unwrap()
+        let out = self.program(imports, body).output().unwrap();
+        // A stand-in for the helper counts its starts.
+        if NATIVE && self.grant["helper"] == HELPER {
+            let expected = self.interpreter().output().unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(text(&out.stdout), text(&expected.stdout));
+            assert_eq!(out.status.success(), expected.status.success(), "{out:?}");
+        }
+        out
     }
 
-    fn program(&self, imports: &str, body: &str) -> Command {
+    pub fn program(&self, imports: &str, body: &str) -> Command {
         let mut policy = json!({
             "timeout_ms": self.timeout_ms,
             "wit_modules": { &self.world: self.grant },
@@ -105,21 +118,32 @@ impl Project {
         }
         fs::write(self.path("policy.json"), policy.to_string()).unwrap();
         let main = format!(
-            "import api\n{imports}async fn main() effects {{ Async, Unsafe, Console }} {{\n{body}\n}}\n"
+            "import api\n{imports}async fn main() effects {{ Async, Clock, Unsafe, Console }} {{\n{body}\n}}\n"
         );
         fs::write(self.path("main.shiki"), main).unwrap();
+        if NATIVE {
+            success(&mut native_build(self.dir.path(), "main"));
+            let mut run = Command::new(self.path(PROGRAM));
+            run.current_dir(self.dir.path());
+            run.args(["--policy", "policy.json"]);
+            return run;
+        }
+        self.interpreter()
+    }
+
+    fn interpreter(&self) -> Command {
         let mut run = self.shiki();
         run.args(["run", "main.shiki", "--policy", "policy.json"]);
         run
     }
 
     #[track_caller]
-    fn run(&self, body: &str) -> String {
+    pub fn run(&self, body: &str) -> String {
         self.run_with("", body)
     }
 
     #[track_caller]
-    fn run_with(&self, imports: &str, body: &str) -> String {
+    pub fn run_with(&self, imports: &str, body: &str) -> String {
         let out = self.output_with(imports, body);
         assert!(
             out.status.success(),
@@ -141,7 +165,7 @@ impl Project {
 }
 
 /// A stand-in for the helper in a directory of its own.
-fn rogue(mode: &str) -> (tempfile::TempDir, PathBuf) {
+pub fn rogue(mode: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let exe = std::env::consts::EXE_SUFFIX;
     let built = Path::new(HELPER).with_file_name("examples");
@@ -720,26 +744,37 @@ fn selection_and_location() {
         format!("WIT component helper not found: {}", missing.display())
     );
 
-    // Without a path the helper is beside `shiki`, and nowhere else.
-    let beside = shiki().with_file_name(Path::new(HELPER).file_name().unwrap());
+    // Without a path the helper is beside the program, and nowhere else.
+    let program = if NATIVE {
+        project.path(PROGRAM)
+    } else {
+        shiki().to_owned()
+    };
+    let beside = program.with_file_name(Path::new(HELPER).file_name().unwrap());
     if !beside.exists() {
         project.grant.as_object_mut().unwrap().remove("helper");
         let e = project.error("api.sum([1])");
         assert!(e.starts_with("WIT component helper not found: "), "{e}");
         let copy = tempfile::tempdir().unwrap();
-        let name = format!("shiki{}", std::env::consts::EXE_SUFFIX);
-        fs::copy(shiki(), copy.path().join(&name)).unwrap();
+        let name = program.file_name().unwrap();
+        fs::copy(&program, copy.path().join(name)).unwrap();
         fs::copy(HELPER, copy.path().join(beside.file_name().unwrap())).unwrap();
         let mut run = Command::new(copy.path().join(name));
         run.current_dir(project.dir.path());
-        run.args(["run", "main.shiki", "--policy", "policy.json"]);
+        if !NATIVE {
+            run.args(["run", "main.shiki"]);
+        }
+        run.args(["--policy", "policy.json"]);
         assert_eq!(success(&mut run), "no error\n");
     }
 
     let refused = |project: Project, want: &str| {
-        let out = project.output("println(1)");
+        let out = project.output("println(1)\nprintln(await api.sum([1]))");
         let e = String::from_utf8_lossy(&out.stderr);
+        // Native programs report every invalid policy like this.
+        let want = if NATIVE { "invalid policy" } else { want };
         assert!(!out.status.success() && e.contains(want), "{e}");
+        assert!(out.stdout.is_empty(), "{out:?}");
     };
     let shapes = || Project::shapes(&["sum"]);
     refused(shapes().set("helper", "helper"), "must be an absolute path");

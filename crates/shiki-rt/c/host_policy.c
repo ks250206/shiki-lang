@@ -381,6 +381,52 @@ static int policy_grants(char **p, PolicyScope *scope, U arg) {
     return policy_take(p, '}');
 }
 
+#ifdef SHIKI_WIT
+// Check the shape of the WIT grants only. The component provider reads them
+// from the document again and also checks what depends on the engine
+// (ADR 0365).
+static int policy_null(char **p) {
+    *p += strspn(*p, " \n\r\t");
+    if (strncmp(*p, "null", 4)) return 0;
+    *p += 4;
+    return 1;
+}
+static int policy_helper(char **p, PolicyScope *scope, U arg) {
+    return policy_null(p) || policy_text(p, scope, arg);
+}
+static int policy_fuel(char **p, PolicyScope *scope, U arg) {
+    (void)scope; (void)arg;
+    if (policy_null(p)) return 1;
+    // At most 100,000,000,000, which has 12 digits and exceeds a U.
+    if (**p < '1' || **p > '9') return 0;
+    uint64_t fuel = 0;
+    for (int i = 0; i < 12 && **p >= '0' && **p <= '9'; ++i) fuel = fuel*10 + (uint64_t)(*(*p)++ - '0');
+    return fuel <= UINT64_C(100000000000);
+}
+static int policy_engine(char **p, PolicyScope *scope, U arg) {
+    (void)scope; (void)arg;
+    char *s = policy_string(p);
+    return s && (!strcmp(s, "wasmi") || !strcmp(s, "wasmtime"));
+}
+static int policy_wit_modules(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    static const PolicyField fields[] = {
+        {"interface", policy_text, 0}, {"module", policy_text, 0},
+        {"exports", policy_params, 0}, {"engine", policy_engine, 0},
+        {"helper", policy_helper, 0}, {"fuel", policy_fuel, 0},
+        {NULL, NULL, 0}
+    };
+    if (!policy_take(p, '{')) return 0;
+    if (policy_take(p, '}')) return 1;
+    do {
+        U seen;
+        if (!policy_string(p) || !policy_take(p, ':') ||
+            !policy_fields(p, scope, fields, &seen) || (seen & 7) != 7) return 0;
+    } while (policy_take(p, ','));
+    return policy_take(p, '}');
+}
+#endif
+
 static int policy_document(char **p, HostPolicy *policy) {
     static const PolicyField fields[] = {
         {"files", policy_files, 0},
@@ -398,6 +444,9 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"processes", policy_processes, 0},
         {"spawns", policy_spawns, 0},
         {"c_functions", policy_grants, 0},
+#ifdef SHIKI_WIT
+        {"wit_modules", policy_wit_modules, 0},
+#endif
         {NULL, NULL, 0}
     };
     PolicyScope scope = {policy, NULL};

@@ -1,6 +1,7 @@
 //! Host providers for Native AOT programs: the task executor and
 //! synchronization primitives of ADR 0352, behind the C ABI of ADR 0349.
 //! `include/shiki_host_tasks.h` documents the contract of every function.
+mod component;
 #[doc(hidden)]
 pub mod exec;
 mod graph;

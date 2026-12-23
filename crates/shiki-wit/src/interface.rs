@@ -1,6 +1,6 @@
 //! One bounded, concrete projection of the shared WIT schema drives both the
 //! generated signatures and the runtime canonical ABI adapter.
-use super::{Result, Shape};
+use super::{Result, Type as Data};
 use crate::wit_schema::{
     self, Direction, FunctionRow, Item, Kind as WitKind, Limits, Schema, TypeName, TypeRef,
     case_name, ident, type_name,
@@ -8,9 +8,9 @@ use crate::wit_schema::{
 use std::collections::{BTreeMap, BTreeSet};
 use wit_parser::Type;
 
-pub(super) struct Interface {
+pub struct Interface {
     pub name: String,
-    pub functions: Vec<Function>,
+    pub(crate) functions: Vec<Function>,
     /// The identity and position of each function, for messages.
     origins: Vec<(String, Option<String>)>,
     records: BTreeMap<String, Declaration>,
@@ -107,7 +107,7 @@ fn unique_ident(base: String, used: &mut std::collections::HashSet<String>) -> S
     }
 }
 
-fn at(location: &Option<String>, message: impl std::fmt::Display) -> super::super::Error {
+fn at(location: &Option<String>, message: impl std::fmt::Display) -> super::Error {
     match location {
         Some(at) => format!("{at}: {message}").into(),
         None => message.to_string().into(),
@@ -595,47 +595,48 @@ impl Layout {
         }
     }
 
-    pub fn matches(&self, shape: &Shape) -> bool {
-        match (&self.kind, shape) {
-            (Kind::Int, Shape::Int)
-            | (Kind::Float, Shape::Float)
-            | (Kind::F32, Shape::F32)
-            | (Kind::Text, Shape::Text)
-            | (Kind::Bool, Shape::Bool)
-            | (Kind::Char, Shape::Char) => true,
-            (Kind::List(t), Shape::Array(elem)) | (Kind::Maybe(t), Shape::Maybe(elem)) => {
-                t.matches(elem)
+    pub fn matches(&self, data: &Data) -> bool {
+        let named = |path: &str, name: &str| path.rsplit("::").next() == Some(name);
+        match (&self.kind, data) {
+            (Kind::Int, Data::Int)
+            | (Kind::Float, Data::Float)
+            | (Kind::F32, Data::F32)
+            | (Kind::Text, Data::Text)
+            | (Kind::Bool, Data::Bool)
+            | (Kind::Char, Data::Char) => true,
+            (Kind::List(t), Data::List(item)) | (Kind::Maybe(t), Data::Maybe(item)) => {
+                t.matches(item)
             }
-            (Kind::Tuple(items), Shape::Tuple(elems)) => {
-                items.len() == elems.len()
-                    && items.iter().zip(elems).all(|((_, t), s)| t.matches(s))
+            (Kind::Tuple(items), Data::Tuple(types)) => {
+                items.len() == types.len()
+                    && items.iter().zip(types).all(|((_, t), d)| t.matches(d))
             }
-            (Kind::Result { ok, err, .. }, Shape::Result(s_ok, s_err)) => {
-                let ok_match = match ok {
-                    Some(t) => t.matches(s_ok),
-                    None => matches!(s_ok.as_ref(), Shape::Unit),
+            (Kind::Result { ok, err, .. }, Data::Result(ok_data, err_data)) => {
+                let arm = |t: &Option<Box<Layout>>, d: &Data| match t {
+                    Some(t) => t.matches(d),
+                    None => matches!(d, Data::Unit),
                 };
-                let err_match = match err {
-                    Some(t) => t.matches(s_err),
-                    None => matches!(s_err.as_ref(), Shape::Unit),
-                };
-                ok_match && err_match
+                arm(ok, ok_data) && arm(err, err_data)
             }
-            (Kind::Record(name, fields), Shape::Record(path, members, _)) => {
-                path.rsplit("::").next() == Some(name.as_str())
+            // The order of the fields may differ.
+            (Kind::Record(name, fields), Data::Record(path, members)) => {
+                named(path, name)
                     && fields.len() == members.len()
-                    && fields
-                        .iter()
-                        .all(|f| members.get(&f.name).is_some_and(|ty| f.ty.matches(ty)))
+                    && fields.iter().all(|f| {
+                        members
+                            .iter()
+                            .find(|(m, _)| *m == f.name)
+                            .is_some_and(|(_, d)| f.ty.matches(d))
+                    })
             }
-            (Kind::Variant { name, cases, .. }, Shape::Variants(path, tags, ewire)) => {
-                path.rsplit("::").next() == Some(name.as_str())
-                    && cases.len() == ewire.order.len()
-                    && cases.iter().zip(&ewire.order).all(|(c, vtag)| {
-                        crate::codec::short(vtag) == c.name
-                            && match (&c.ty, tags.get(vtag).map(Vec::as_slice)) {
-                                (None, Some([])) => true,
-                                (Some(ty), Some([s])) => ty.matches(s),
+            (Kind::Variant { name, cases, .. }, Data::Variant(path, tags)) => {
+                named(path, name)
+                    && cases.len() == tags.len()
+                    && cases.iter().zip(tags).all(|(c, (tag, payload))| {
+                        *tag == c.name
+                            && match (&c.ty, payload) {
+                                (None, None) => true,
+                                (Some(t), Some(d)) => t.matches(d),
                                 _ => false,
                             }
                     })

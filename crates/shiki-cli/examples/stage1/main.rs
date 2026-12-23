@@ -96,13 +96,18 @@ fn build() {
         "-Copt-level=1",
         "-Ccodegen-units=64",
     ]);
-    for dir in dirs {
-        rustc.arg("-L").arg(dir);
-    }
-    for path in linked_paths {
-        rustc.arg("-L").arg(path);
-    }
+    // Cargo may give every package its own directory. Together their paths can
+    // exceed the longest command line of Windows.
+    let paths: String = dirs
+        .iter()
+        .map(|dir| dir.to_str().expect("UTF-8 path"))
+        .chain(linked_paths.iter().map(String::as_str))
+        .map(|path| format!("-L\n{path}\n"))
+        .collect();
+    let search = dir.path().join("search.args");
+    fs::write(&search, paths).unwrap();
     let status = rustc
+        .arg(format!("@{}", search.display()))
         .arg("--extern")
         .arg(format!("shiki_compiler={}", library.display()))
         .arg(file)
