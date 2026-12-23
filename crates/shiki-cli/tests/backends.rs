@@ -47,23 +47,20 @@ fn standard_library_limits_point_at_the_callers_code() {
     let root = dir.path().to_str().unwrap();
     // Native compiles Tcp.connect via shiki-host-providers since #590;
     // WASM still rejects it and must report the caller's line.
-    for target in ["wasm"] {
-        let out = cli(&["build", root, "--target", target, "--format", "json"]);
-        assert!(!out.status.success());
-        let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(d["code"], "SHK-B001", "{d}");
-        assert_eq!(
-            d["message"],
-            "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
-            "{d}"
-        );
-        assert_eq!(
-            d["span"]["file"],
-            main.canonicalize().unwrap().to_str().unwrap(),
-            "{d}"
-        );
-        assert_eq!(d["line"], 4, "{d}");
-    }
+    let out = cli(&["build", root, "--target", "wasm", "--format", "json"]);
+    assert!(!out.status.success());
+    let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-B001", "{d}");
+    assert_eq!(
+        d["message"], "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
+        "{d}"
+    );
+    assert_eq!(
+        d["span"]["file"],
+        main.canonicalize().unwrap().to_str().unwrap(),
+        "{d}"
+    );
+    assert_eq!(d["line"], 4, "{d}");
 }
 
 #[test]
