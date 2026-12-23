@@ -61,7 +61,7 @@ Generated functions require `Async` and `Unsafe` and return `Result[T, String]`.
 
 Each key in `wit_modules` joins the package and world names. A versioned package adds a suffix such as `@1.0.0`. The first line of the generated module shows the exact name. Paths are relative to the policy file. List the WIT function names in `exports`.
 
-The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. It returns `Err` if the grant is missing, the definition has changed or the guest fails. The older `Wit.apply`, which takes one integer, still works with its own grant.
+The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. In the WIT, it compares the world name and the parameter and result types of the called function. It returns `Err` if the grant is missing, if any of these differ from the generated code, or if the guest fails. Changing the types of other functions does not affect the call, as long as the whole file stays within the supported subset. The older `Wit.apply`, which takes one integer, still works with its own grant.
 
 ## Supported types
 
@@ -129,12 +129,12 @@ If a definition is not supported, `wit-bindings` prints a message such as `unsup
 `module` names a core module (WAT or Wasm) with the ABI that the `.wit` file describes, or a component. A component must export the functions of one core module directly, under the same names, and use the UTF-8 Canonical ABI. Shiki also checks the WIT types stored in a component. For a core module, the `.wit` file is the only source of type information, so keep the two together and allow only pairs you trust.
 
 :::caution[Most `--target component` output does not run through `Wit.call`]
-`Wit.call` runs guests in Wasmi, which does not support Wasm GC. `--target component` normally produces a component that uses Wasm GC. Even a library with only `pub fn add(a: Int, b: Int) -> Int` returns an `Err` that contains `exceptions proposal not enabled` or ``rec group usage requires `gc` proposal to be enabled``. Run these components in a host with Wasm GC, such as Wasmtime 51 or later.
+`Wit.call` runs guests in Wasmi, which supports neither the Wasm GC nor the Exception Handling proposal. `--target component` normally produces a component that uses both. Even a library with only `pub fn add(a: Int, b: Int) -> Int` returns an `Err` that contains `exceptions proposal not enabled` or ``rec group usage requires `gc` proposal to be enabled``. Run these components in a host that supports both, such as Wasmtime 51 or later.
 :::
 
-The exception is a library that only concatenates strings. If every exported function meets these conditions, the component does not use Wasm GC and `Wit.call` can run it:
+The exception is a library that only concatenates strings. If every exported function meets these conditions, the component uses neither Wasm GC nor exceptions, and `Wit.call` can run it:
 
-- All parameters and the result are `String`.
+- All parameters and the result are `String`, and each function has at most 8 parameters.
 - The body contains only parameters, string literals of up to 256 bytes and their concatenation. It has no branches or other operations.
 
 One function that does not meet them makes the whole library use Wasm GC. This example meets them:
@@ -175,4 +175,4 @@ shiki run main.shiki --policy greeting.json
 
 ### Limits
 
-Each call creates a new guest instance. Start functions and host imports are not allowed. A definition can be up to 64 KiB, with 256 exported functions and 64 parameters per function. A module can be up to 4 MiB and guest memory up to 32 MiB. Variable-length data is limited to 64 KiB for input and 64 KiB for output. Each call has a budget of 10 million fuel.
+Each call creates a new guest instance. Start functions and host imports are not allowed. A definition can be up to 64 KiB, with 256 exported functions and 64 parameters per function. Types can nest up to 20 levels, counting the innermost type, and expanding all types in a file can produce up to 2,048 nodes. Each use of a type counts again, including the types inside it. A module can be up to 4 MiB and guest memory up to 32 MiB. Variable-length data is limited to 64 KiB for input and 64 KiB for output. Each call has a budget of 10 million fuel.

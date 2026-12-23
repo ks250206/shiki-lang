@@ -25,7 +25,7 @@ current behavior.
 | Generator | [component.shiki](../compiler/component.shiki) always emits `package shiki:library; world library`. Exports are pure, synchronous, non-generic `pub fn` declarations of the entry module. There are no imports, interfaces, resources or flags. |
 | Schema | [wasm.rs](../crates/shiki-cli/src/interop/wasm.rs) pairs the Shiki function list with the world's exports using `zip`. Only the number of functions is checked. Field and case rows are also positional. |
 | Importer | [host/wit](../crates/shiki-interpreter/src/host/wit/interface.rs) reads one file with one world, direct function exports and no imports. It rejects fixed-width integers, flags and resources. Every call creates a new instance. |
-| Host | Wasmi, without Wasm GC. It rejects ordinary `--target component` output, at the exceptions or GC section. The exception is the string concatenation path of ADR 0336. |
+| Host | Wasmi, without Wasm GC or Exception Handling. It rejects ordinary `--target component` output, at the exceptions or GC section. The exception is the string concatenation path of ADR 0336, for functions with at most 8 `String` parameters (16 flat slots). |
 | Memory | The library arena and the WASI scratch area claim the same bytes. See [Memory](#5-linear-memory-and-arena-lifetimes). |
 
 ### Constraints
@@ -36,7 +36,9 @@ current behavior.
   below must pass that checker unchanged. The accepted forms in sections 2,
   4 and 6 were tried against it.
 * User builds run offline without rustc, Cargo, `wasm-tools` or a registry.
-* WASI 0.3 and Component Model async remain deferred (ADR 0356, #650).
+* WASI 0.3 and Component Model async remain deferred
+  ([#650](https://github.com/ks250206/shiki-lang/issues/650)). ADR 0356
+  records that decision on the Phase 15 branch and is not in the tree yet.
 
 ## Decisions
 
@@ -60,7 +62,8 @@ The generator, `shiki wit-bindings` and `Wit.call` all consume its result.
 None of them walks a `Resolve` independently.
 
 * The schema contains the canonical world ID, and imports and exports as
-  rows of `(interface ID or world root, function name, parameters, result)`.
+  rows of `(direction, WorldKey, function name, parameters, result)`.
+  `WorldKey` keeps the two cases described in section 2.
   Each named type has an ID of its owner interface or world plus its name.
   Layouts come from `SizeAlign`, and signatures from
   `Resolve::wasm_signature` for the variant in use.
@@ -109,6 +112,21 @@ files are read once. The same bytes are hashed and parsed.
 
 ### 2. Names and conformance
 
+**Identity.** An import or export of a world has one of three identities.
+They are never compared by the last name alone.
+
+| Item | `WorldKey` | Canonical string |
+| --- | --- | --- |
+| Named interface `export acme:store/kv@1.2.0;` | `Interface(id)` | `acme:store/kv@1.2.0` |
+| Inline interface `export ops: interface { … }` | `Name("ops")`, holding an interface | `ops`, unique within its world |
+| World-level function `export run: func();` | `Name("run")`, holding a function | `run`, unique within its world |
+
+A function in an interface is written `<interface>#<function>`, for example
+`acme:store/kv@1.2.0#get` or `ops#get`. Core export names use the same form.
+An unversioned package has no `@` part. An inline interface never equals a
+named one, even if the names and contents agree. Import and export of the same
+interface are separate rows.
+
 **Imports.** An imported interface becomes a virtual module:
 
 | WIT | Shiki |
@@ -117,6 +135,7 @@ files are read once. The same bytes are hashed and parsed.
 | Function `get-item` | `kv.get_item` |
 | `record cache-entry` | `kv.CacheEntry` |
 | World-level `import now: func() -> s64;` | `import wit.world`, then `world.now()` |
+| Inline `import ops: interface { … }` | `import wit.world.ops` |
 | Both `@1.2.0` and `@2.0.0` in one world | `wit.acme.store.kv_v1_2_0` and `wit.acme.store.kv_v2_0_0`; the unsuffixed name is an error that lists both |
 
 Names use the conversion already in the importer: `snake_case` functions and
@@ -136,18 +155,41 @@ rejected with `--wit`.
 
 **Exports.** World-level functions are `pub fn` declarations of the entry
 module. An exported interface is implemented by a module that the entry
-module imports. Its last path segment is the interface name in
-`snake_case`. If two exported interfaces share a name, use
-`<package>_<interface>`, then `<namespace>_<package>_<interface>`. A world
-with one exported interface and no exported functions can use the entry
-module itself.
+module imports. The last segment of its path is chosen as follows, with every
+name in `snake_case`:
+
+1. An inline interface uses its own name.
+2. A named interface uses `<interface>` if no other package and no inline
+   interface exports that name. Versions are ignored in this step and the next.
+3. Otherwise every named interface with that name uses
+   `<package>_<interface>`. If two packages still produce the same name, all
+   use `<namespace>_<package>_<interface>`.
+4. If a package exports the interface in several versions, each of them adds
+   `_v<version>` to the name from step 2 or 3. Every character
+   of the version other than a letter or digit becomes `_`. An unversioned
+   package adds `_unversioned`.
+
+| Exports in one world | Modules |
+| --- | --- |
+| `acme:store/kv@1.2.0` | `kv` |
+| `acme:store/kv@1.2.0`, `acme:store/kv@2.0.0` | `kv_v1_2_0`, `kv_v2_0_0` |
+| `acme:store/kv@1.2.0`, `other:cache/kv@1.0.0` | `store_kv`, `cache_kv` |
+| Inline `kv`, `acme:store/kv@1.2.0` | `kv`, `store_kv` |
+| `acme:store/kv@1.2.0`, `acme:store/kv@2.0.0`, `other:cache/kv@1.0.0` | `store_kv_v1_2_0`, `store_kv_v2_0_0`, `cache_kv` |
+
+The choice depends only on the set of exports, not their order. No export
+gets the short name by coming first. If two final names are still equal, the
+build fails and lists both canonical strings. A module named by a shorter,
+ambiguous form is an error that lists the expected names. Imports use the same
+version suffix. A world with one exported interface and no exported functions
+can use the entry module itself.
 
 **Matching.** Build a map from `WorldKey` and function name to the Shiki
 declaration. Use it for every later step. The rules are:
 
 | Item | Rule |
 | --- | --- |
-| Function | Matched by interface ID and name. Declaration order is irrelevant. |
+| Function | Matched by `WorldKey` and function name. Declaration order is irrelevant. |
 | Parameters | Matched by position. The converted names must agree. A Shiki parameter named `_` matches any name. |
 | Record | Matched by field name. Shiki order can differ. Each lift and lower uses the WIT offset of the named field. |
 | `variant`, `enum`, `flags` | Names must agree in the same order, because the order determines the ABI value. |
@@ -190,7 +232,15 @@ slot can hold bits above the declared width. Lifting takes the value modulo
 Lowering zero-extends or sign-extends. #671 mentions rejecting out-of-range
 bits. That applies to host values before lowering, where the Shiki type
 already excludes them. It must not turn dirty upper bits from a guest into an
-error. The biased Core representation of `U64` is converted at the boundary
+error. For example, after #671:
+
+| Case for a `u8` parameter | Result |
+| --- | --- |
+| A generated binding is called with an `Int` | Shiki type error. The parameter is `U8`. |
+| Handwritten `Wit.call(world, "f", 256)`, where `256` is an `Int` | Outer `Err` (`WIT type mismatch`) before the guest starts. An `Int` of 5 fails too. |
+| A guest passes the flat `i32` value `0x100` | Lifted as `U8` 0. This is not an error. |
+
+The biased Core representation of `U64` is converted at the boundary
 and never leaves it.
 
 **Discriminants.** Widths are 1 byte up to 256 cases, 2 bytes up to 65,536
@@ -262,8 +312,34 @@ because they name operations that need a handler. A caller without `Unsafe` in
 its row gets the existing `SHK-E001`.
 
 WIT-first exports can declare `Unsafe` and the effects of the standard
-operations that section 7 allows for the selected world. `Async` is
-rejected. Code-first exports stay pure.
+operations that section 7 allows for the selected world. Code-first exports
+stay pure.
+
+**`Async` in exports.** Standard host operations such as
+`Clock.now_millis()` and `Random.bytes()` are asynchronous in Shiki. The
+frozen checker requires `await`, an `async fn` and `Async`. A WIT-first
+export can therefore be an `async fn` if all of these conditions hold:
+
+1. The selected world imports a `wasi:*@0.2.x` interface, as described in
+   section 7 (#680).
+2. At least one permitted standard operation is reachable from the export.
+3. Every reachable `await` applies directly to a permitted standard
+   operation, or to a call of an `async fn` that meets this condition.
+4. No reachable code creates, stores or combines tasks. This excludes
+   `Task.*`, channels, `Mutex`, `Semaphore`, async closures and async
+   generators.
+
+Stage 2 checks the call graph after specialization and reports `SHK-B001` at
+the first `await` or operation that does not qualify. Otherwise `Async` in an
+export is an error. This includes a world without WASI imports and a pure
+function marked `async`.
+
+Such an export is still a synchronous WIT `func` and uses the synchronous
+Canonical ABI. The adapter blocks on `wasi:io/poll` inside each operation, so
+`await` completes before the next expression, as it does for the handlers of
+ADR 0337. There is no suspension, scheduler, callback or interleaving, and the
+call state of section 5 stays at 1. A WIT `async func` remains rejected. An
+`async fn` export can call typed imports, which stay synchronous.
 
 Failures have three separate levels:
 
@@ -328,20 +404,29 @@ move anything:
 | 128 | Arena cursor, absolute, starts at 256 |
 | 132 | Call state: 0 idle, 1 running, 2 importing, 3 returned |
 | 136 | Base of the open WASI scratch frame, or 0 |
-| 140–255 | Reserved, zero |
+| 140 | Start of the memory that the host can reallocate during the current import call, or 0 |
+| 144–255 | Reserved, zero |
 | 256… | One stack of regions, in last-in first-out order |
 | Page `word[120] + 1` and above | Adapter pages for the duration of one adapter call |
 
-* Arena growth sets `word[120]` to the maximum of its value and the last
-  page of the new end. Nothing decreases it.
-* No linear allocation happens between the return of an adapter call and the
-  end of copying its result into GC values.
+* Before every adapter call, the wrapper sets `word[120]` to the maximum of
+  its value and the last page used by any live region. That includes the
+  arena and the open scratch frame up to its current end. This store does not
+  depend on `memory.grow`. It is also required if `memory.size` was already
+  large enough. Arena growth performs the same update. Nothing decreases the
+  word.
+* An adapter result stays in the adapter's temporary pages until it has been
+  copied completely into GC values. Until then there is no other adapter call,
+  no arena or scratch allocation and no call to user code. This applies to
+  nested and to later calls, because the next one starts at the same page.
+* The scratch frame stays open until that copy ends. Opening a frame while
+  word 136 is not 0 traps.
 * The scratch base is a value, not the constant 128. A WASI operation opens
   a frame at the 16-byte aligned cursor, runs, copies its result to GC
   values and closes the frame. Commands use the constant base 128 and stay
   byte-identical. Code that assumes 128 today includes the filestat buffer
-  at 128, the scratch start at 192 for network calls, the initial values of words 16
-  and 36, and the Phase 15 runtime.
+  at 128, the scratch start at 192 for network calls, the initial values of
+  words 16 and 36, and the Phase 15 runtime.
 * Every bounds check uses the lower limit of its layout (32 or 256) and
   64-bit arithmetic.
 
@@ -355,11 +440,37 @@ move anything:
 | Export return | After the body, for an indirect result | By `cabi_post_*` |
 
 An import call performs these steps: save the cursor; lower arguments and,
-if needed, the parameter area and return area; set state 2; call; set state
-1; lift the result; restore the cursor; check refinements. The host can use
-`cabi_realloc` during state 2, and that memory is released by the same
-restore. Ten thousand calls in one export must not increase the memory size
-after the first iteration.
+if needed, the parameter area and return area; set word 140 to the cursor;
+set state 2; call; set state 1 and word 140 to 0; lift the result; restore the
+cursor; check refinements. The host can use `cabi_realloc` during state 2, and
+that memory is released by the same restore.
+
+For a bounded workload with values of the same size, ten thousand calls in one
+export must not increase the memory size after the first iteration. Larger
+inputs or outputs can grow memory. Those pages are reused later, and the
+growth follows the largest call rather than the number of calls.
+
+**Allocators.** Generated code and the host use different entry points to the
+same bump allocator:
+
+| Entry point | Caller | Valid states |
+| --- | --- | --- |
+| Internal allocator, not exported | Generated wrappers: spilled parameters, lowered import arguments, return areas and export results | 1 |
+| Exported `cabi_realloc` | The host: export parameters, import results | 0 and 2 |
+
+The export checks the state first and traps in states 1 and 3. Today both
+uses share function 0, so #669 must split them. For `old_len > 0` the whole
+range from `old` to `old + old_len` must lie between a lower limit and the
+cursor, checked in 64-bit arithmetic:
+
+* In state 0 the limit is 256.
+* In state 2 the limit is word 140. It is at or above the saved cursor, so the
+  host can resize only blocks it allocated during this call. The outer live
+  data and the lowered arguments are out of reach. A check against 256 would
+  not protect them.
+
+For `old_len = 0`, `old` is ignored and the block starts at the cursor. The
+adapter has its own allocator for its own pages.
 
 `GuestImport` differs from `GuestExport`. More than 16 flat parameters use
 one pointer. A result with more than one flat value uses a return pointer
@@ -380,7 +491,9 @@ post-return. It remains limited to zero-import modules.
 | 3 | `cabi_post_*` | 0 |
 
 Any other transition traps, except the nested destructor in section 6.
-`cabi_realloc` is valid in states 0 and 2 only.
+A WASI operation is not a transition. The adapter cannot call back into the
+guest.
+
 Component hosts also reject reentry, but a Core module used without a
 component host has no such check, so the guest keeps its own.
 `cabi_post_*` calls no imports, because the Canonical ABI clears `may_leave`
@@ -448,7 +561,11 @@ returned from a function. #679 adds both checks to Stage 2:
 
 * A `BucketRef` can only be a call argument or method receiver. Binding,
   returning, storing or capturing it is `SHK-T016`.
-* The runtime check below still catches any stale reference.
+* While a call borrows `b.handle`, no part of that call can move, drop or
+  assign `b`. The borrow starts when `b.handle` is evaluated and ends when the
+  call returns. `both(b.handle, b)` is `SHK-T013`, although the frozen checker
+  accepts it. An implicit drop of `b` comes after the call.
+* The runtime checks below still catch any stale or active borrow.
 
 The first version supports `own` as a parameter, a result, and directly
 inside `option`, `result` and `tuple`. In a `list`, `record` or `variant` it
@@ -457,26 +574,74 @@ is an unsupported feature. `borrow` in a result is invalid WIT.
 #### Runtime representation and release
 
 `cell` in the source above is a placeholder. In Core, a `Bucket` and every
-`BucketRef` made from it point to one GC cell with a handle and a state of
-live, moved or dropped. A use, transfer or drop first checks for live, then
-changes the state if it consumes the value. A stale reference therefore traps
-even if the host has reused the numeric handle.
+`BucketRef` made from it point to one GC cell with a handle, a lend count and
+a state of live, moved or dropped. A use, transfer or drop first checks for
+live, then changes the state if it consumes the value. A stale reference
+therefore traps even if the host has reused the numeric handle.
+
+* A call that borrows the cell increments its lend count first and decrements
+  it on return. A move or drop with a nonzero count traps. The Canonical ABI
+  has the same rule: lifting an `own` handle and `resource.drop` both trap if
+  the handle has active lends.
 
 * Passing `own` marks the cell moved before the import call. The callee owns
   the resource even if it later traps.
 * Dropping marks the cell dropped before calling `[resource-drop]`.
 * The compiler inserts a drop for each owner that is still live when its
   scope ends. This covers normal end, `return`, `?`, `break`, `continue`,
-  assignment over a live value and an unused temporary. Discarding an affine
-  value is legal in ADR 0020, so the source checker needs no change.
+  assignment over a live value and an unused temporary.
 * The implicit drop occupies the owner's place in the `defer` stack. Cleanup
   runs in reverse order, so a later `defer` can still use the resource. A
   `defer` that contains `bucket_drop(b)` moves `b` when registered. Use the
   implicit drop or an explicit final call instead.
-* A trap runs no guest cleanup. The host destroys the store, which releases
-  all handles and runs host destructors.
 * No finalizer or GC timing is involved. A build that cannot place a drop on
   every exit fails.
+
+**Effects of implicit drops.** A drop can run foreign code, so an implicit
+drop has the same effect as an explicit one. The frozen checker accepts
+`fn discard(b: Bucket) -> Unit { () }`, because discarding an affine value is
+legal in ADR 0020. Stage 2 rejects it:
+
+* After placing drops, Stage 2 adds their effects to the inferred row of the
+  function. An imported resource needs `Unsafe`. A resource defined in this
+  component needs the effects of its Shiki cleanup function.
+* One reachable non-trapping path with a drop is enough. This includes scope
+  end, any branch, reassignment, an unused temporary, `return`, `?`, `break`,
+  `continue` and cleanup in a `defer`. A value that is moved on every such path
+  adds nothing.
+* The rule applies to any type that contains `own`, such as
+  `Option[Bucket]`, a tuple or an affine struct, and is checked after
+  specialization.
+* The check runs before optimization. Removing dead code cannot make a program
+  valid.
+* A missing effect is `SHK-E001`. The message names the binding and the
+  position of the drop. Callers need the effect as for any other call.
+
+`shiki check` uses the frozen checker and does not report this. The component
+build must, and it never emits a drop in a function without the effect.
+
+#### How resources end
+
+The three cases give different guarantees. Only the first runs guest
+destructors.
+
+| Case | Guest destructors | What is reclaimed |
+| --- | --- | --- |
+| Normal exit | Run, once per owner, in reverse order of acquisition | Everything, by explicit drops |
+| Guest trap, including fuel exhaustion and epoch interruption | Do not run | The instance is poisoned and never entered again. The host removes its handle tables, frees guest memory and drops the host objects it owns. |
+| Helper killed or crashed | Do not run | The operating system reclaims process memory and descriptors |
+
+* **Normal exit.** Component code uses the compiler-inserted drops. A dynamic
+  host calls the engine's explicit resource drop for each owned value.
+  Destroying a store is not a substitute. It frees memory but does not call the
+  destructors of guest components.
+* **Guest trap.** All components in the store are unusable, including those
+  that did not trap. No destructor in that store runs, because it would enter
+  a poisoned instance or depend on one.
+* **Forced termination.** State outside the helper, such as a file, a lock or
+  a remote session, can remain. The component's author and the caller must
+  tolerate that, for example with leases or idempotent operations. Shiki makes
+  no promise about it.
 
 A `borrow` parameter received by an export becomes a cell that is live until
 the call returns. For a resource of another component, the wrapper drops the
@@ -488,18 +653,21 @@ The representation given to `[resource-new]` is an `i32`, but Shiki state is
 a GC value. Each exported resource type has a guest table:
 
 * A slot contains the GC state, a generation and a free-list link. The `rep`
-  holds a 16-bit slot index and 16-bit generation. A slot whose generation
-  would wrap is retired. The table has at most 65,535 slots. Creating
-  another traps.
+  holds a 16-bit slot index and a 16-bit generation that starts at 1. The
+  table has at most 65,535 slots.
+* Freeing a slot increases its generation, then returns it to the free list.
+  A slot freed at generation 65,535 is retired instead. A generation never
+  wraps. Creating a resource when no slot remains traps.
 * `own` parameters use `[resource-rep]` to find the slot. Methods receive
   the `rep` directly. Both check the generation.
-* `pkg:name/iface#[dtor]name` takes the state out of its slot, increases the
-  generation, then runs Shiki cleanup. A call with a stale `rep` traps.
+* `pkg:name/iface#[dtor]name` checks the generation, marks the slot as
+  releasing, takes the state out, runs Shiki cleanup and frees the slot. Any
+  other use of a releasing slot traps. A stale `rep` traps.
 * A destructor called by the host is an export entry, from state 0 to 1 and
   back to 0.
 * `[resource-drop]` on a resource defined by the same component calls the
   destructor synchronously. The wrapper therefore marks the slot as
-  releasing, runs the Shiki cleanup, then calls `[resource-drop]`. The nested
+  releasing itself, runs the Shiki cleanup, then calls `[resource-drop]`. The nested
   destructor sees the mark, frees the slot and returns. It allocates nothing
   and does not change the call state. This is the only permitted nested
   entry.
@@ -515,13 +683,28 @@ invalid at once, so signatures with resources are rejected there. #679 adds a
 session API on top of #674:
 
 * `open` creates one store and instance under a grant. Calls name the
-  session. `close` destroys them. Closing twice is a no-op.
-* A resource value holds `(session, generation, type ID, index)`. All four
-  are checked before entering the guest. A mismatch is an outer `Err`.
+  session. `close` drops the remaining owned resources in reverse order of
+  acquisition, then destroys the store. Closing twice is a no-op.
+* A session handle and a resource handle each hold a 32-bit slot index and a
+  32-bit generation, as in ADR 0349. A resource value also names its session
+  and type ID. All parts are checked before entering the guest. A mismatch is
+  an outer `Err`.
+* Generations start at 1. Closing a session, and dropping or transferring a
+  resource, increases the generation of the slot before it can be reused. A
+  slot that reaches the maximum is retired. If no slot remains, creation
+  returns `Err`. A generation never wraps.
+* A resource with an active borrow cannot be dropped or transferred. The call
+  returns `Err` and leaves it unchanged.
 * A session serves one call at a time. A second concurrent call returns
   `Err`, corresponding to `BUSY` in ADR 0349.
-* Closing, task cancellation, scope exit and process exit release all
-  resources. A trap closes the session, and later calls return `Err`.
+* Scope exit and normal process exit close the session. Destructors run under
+  the fuel and time limits of one call. If one traps, the remaining ones do
+  not run, `close` returns `Err` and the session is closed.
+* Cancellation between calls closes the session in the same way within the
+  grace period. Cancellation during a call interrupts the guest and is handled
+  as a trap. If the grace period ends, the helper is killed.
+* A trap closes the session and invalidates all its handles. Later calls
+  return `Err`.
 * Limits come from the policy: `max_sessions` and `max_resources` per
   session. Both default to 0, which denies sessions.
 * Session values are affine and cannot be sent to another task.
@@ -539,8 +722,8 @@ packaging #670 selects:
 | --- | --- |
 | Selection | `"engine": "wasmtime"` in a `wit_modules` entry. There is no fallback in either direction. A missing helper is an `Err` that names it. |
 | Location | Installed beside the CLI or given by an explicit absolute path. Never searched in `PATH`. A version handshake precedes the first request. |
-| Authority | Empty component linker. A component with any import is rejected before instantiation. No preopens, sockets, inherited environment or arguments. Only the request pipes are inherited. |
-| Grant | Checked in the parent against the interface, module and `exports`. The parent sends module bytes, not a path, and checks the component's types against the WIT. |
+| Authority | Empty component linker, with the import rules below. No preopens, sockets, inherited environment or arguments. Only the request pipes are inherited. |
+| Grant | Checked in the parent against the interface, module and scoped `exports` entries below. The parent sends module bytes, not a path, and checks the component's types against the WIT. |
 | Fuel | 10,000,000 per call, including initialization |
 | Linear memory | 32 MiB, one memory and one table with 4,096 elements per Core instance |
 | GC heap | A separate cap, initially 32 MiB. #670 must show that the locked engine enforces it. |
@@ -551,6 +734,37 @@ packaging #670 selects:
 | Time | The policy's `timeout_ms` covers the whole request. |
 | Cancellation | Epoch interruption, then process termination after a short grace period. The caller never receives a late result. |
 | Cache | No serialized native code is accepted from users. |
+
+**Imports of the guest component.** Not every import asks for a capability.
+`wit-component` represents a world-level named record as a type import with an
+equality bound. Rejecting it would reject ordinary records.
+
+| Import | Rule |
+| --- | --- |
+| Type with `TypeBounds::Eq` | Allowed after its definition is checked against the WIT. The Wasmi path does the same. |
+| Instance whose exports are all such types, recursively | Allowed. `use` of an interface's types produces it. The linker supplies no functions. #670 must confirm how the locked engine instantiates it. |
+| Function, value, module or component | Rejected |
+| Type with a `SubResource` bound | Rejected. A resource is a capability. |
+| Any other instance | Rejected |
+
+A rejected import is allowed only if the policy grants it explicitly. No such
+grant exists in the first version. The check runs before compilation and also
+rejects forms it does not know.
+
+**Scoped grants.** The key of a `wit_modules` entry still names the package and
+world. Each `exports` entry names one function in that world:
+
+| Entry | Grants |
+| --- | --- |
+| `"get"` | Only the world-level function `get` |
+| `"acme:store/kv@1.2.0#get"` | `get` in that interface and version |
+| `"ops#get"` | `get` in the inline interface `ops` |
+
+A bare name never matches a function in an interface. There are no wildcards
+or implicit versions. The function argument of `Wit.call`, the check, the
+error message and the lookup use the same string. Existing policies contain
+only world-level functions and keep their meaning. This applies to both
+engines and to Native AOT.
 
 #670 can lower the limits or raise them with measurements. It cannot remove a
 control. A composed component has several Core modules, so limits apply to the
@@ -576,8 +790,12 @@ They do not become callable modules.
 * The rule uses the resolved package ID, so a renamed `use`, an `include` or
   an alias cannot avoid it. A non-WASI interface whose signatures use
   `wasi:*` types is rejected for the same reason.
-* Only the trusted adapter imports `wasi:*`. The build compares the final
-  component's imports with the world and with the adapter's list.
+* Only the trusted adapter imports `wasi:*`. The build checks that every
+  `wasi:*` import of the final component is in both the world and the
+  adapter's list. Other imports are typed imports. They must be in the world
+  and are not compared with the adapter's list.
+* The operations are asynchronous in Shiki. Exports use them under the
+  `Async` rule of section 4.
 * A standard operation is available if its effect is declared, its WASI
   interface is in the world and its grant is present. If the interface is
   missing, the build reports `SHK-B001` with its name.
@@ -616,12 +834,13 @@ The adapter for libraries does not contain `_start`, `wasi:cli/run` or
 | 0336 | No imports, so no reentry | Imports, call state and saved cursors | Zero-import modules keep the 32-byte header |
 | 0336 | Function rows in declaration order | Rows with explicit WIT and Shiki names | Internal interface; host and compiler change together |
 | 0336 | `EnumSet` rejected | WIT `flags` | Programs that failed now build |
-| 0336 | Component build rejects effects | WIT-first exports allow `Unsafe` and permitted host effects | Code-first exports stay pure |
+| 0336 | Component build rejects effects | WIT-first exports allow `Unsafe` and permitted host effects. `Async` is allowed only under the rule in section 4. | Code-first exports stay pure |
 | 0337 | A `handle` function selects the proxy world | None. `--wit` is not valid with `wasip2`. | None |
 | 0337 | Network records embedded at build | The same method for all grants in custom worlds | None |
 | 0337 | Proxies without a policy allow clocks and random values | Not extended to custom worlds | None |
+| 0336 | `cabi_realloc` also serves generated code | Separate internal allocator in modules with imports | Zero-import modules are unchanged |
 | 0349 | Native operations | New component operations under new names | No version change |
-| 0356 | WASI and WIT 0.3 deferred | Unchanged. The resolver rejects them. | A later ADR and target |
+| 0356 ([#650](https://github.com/ks250206/shiki-lang/issues/650), not merged yet) | WASI and WIT 0.3 deferred | Unchanged. The resolver rejects them. | A later ADR and target |
 
 Existing `wit-bindings` output, `Wit.call` policies and `Wit.apply` keep
 working. #671 and #672 accept more WIT files and do not change generated code
@@ -643,6 +862,8 @@ for files accepted today.
   returns.
 * **Linking Wasmtime into the default CLI.** This increases its size and
   build time for all users before #670 has measured either.
+* **Reporting implicit drops as pure.** A function without `Unsafe` could then
+  change state in another component.
 * **Raw `wasi:*` bindings with a warning.** The policy would depend on users
   noticing the warning.
 
@@ -665,6 +886,7 @@ ADR.
 - [ ] **R3** All missing, extra, duplicate and mismatched items are reported with positions. (#668, #673)
 - [ ] **R4** The cache key covers the bytes of the whole WIT graph and the selected world, without absolute paths or times. (#668, #673)
 - [ ] **R5** Versions match exactly. WIT async features and WASI 0.3 are rejected. (#668)
+- [ ] **R6** Named interfaces, inline interfaces and world-level functions have distinct identities. Module names do not depend on order, and two versions of one interface can be exported together. (#668, #673)
 
 **Types**
 
@@ -675,33 +897,40 @@ ADR.
 
 **Effects**
 
-- [ ] **E1** Typed imports require `Unsafe` and have no outer `Result`. `Async` and the outer `Result[T, String]` belong only to dynamic calls. (#675, #677)
+- [ ] **E1** Typed imports are synchronous, require `Unsafe` and have no outer `Result`. The outer `Result[T, String]` belongs only to dynamic calls. An export can use `Async` only if its world imports WASI 0.2 and every reachable `await` completes inside a permitted standard operation. It is still a synchronous WIT `func`. Pure and non-WASI components reject `Async`. (#673, #675, #677, #680)
 - [ ] **E2** Business errors, contract violations and host failures stay distinct. (#674–#677)
+- [ ] **E3** A function that can drop an `own` value implicitly declares the effect of that drop. Stage 2 checks this before optimization. (#679)
 
 **Memory**
 
 - [ ] **M1** Every function index comes from the table of section 5. No literal index remains. (#669, #675)
 - [ ] **M2** Modules with imports use the unified layout. Bytes 0–127 belong to WASI and the arena starts at 256. (#669, #680)
-- [ ] **M3** Import temporaries are released after copying to GC values. Ten thousand calls do not grow memory. (#669, #677)
+- [ ] **M3** Import temporaries are released after copying to GC values. Ten thousand calls with values of the same bounded size do not grow memory after the first. (#669, #677)
 - [ ] **M4** An export return stays intact until `cabi_post_*`. (#669, #677)
 - [ ] **M5** Every illegal state transition traps. (#669, #675)
-- [ ] **M6** Arena growth updates byte 120, and no arena, scratch or adapter range overlaps. (#669, #680)
+- [ ] **M6** Byte 120 covers every live arena and scratch page before each adapter call, even without memory growth. No arena, scratch or adapter range overlaps. (#669, #680)
+- [ ] **M7** In state 2, `cabi_realloc` can reallocate only blocks at or above the start of the current import region. A pointer to outer live data traps. (#669, #677)
+- [ ] **M8** Generated code uses the internal allocator in state 1. The exported `cabi_realloc` traps outside states 0 and 2. (#669)
+- [ ] **M9** No other adapter call, allocation or user code runs until an adapter result is copied into GC values. (#680)
 
 **Resources**
 
 - [ ] **O1** Each `own` is moved or dropped exactly once on every non-trapping exit. (#679)
 - [ ] **O2** Use after drop, double drop and an escaping borrow fail at compile time where Stage 2 can prove them, and otherwise trap. (#679)
-- [ ] **O3** A trap releases all resources by destroying the store. (#674, #679)
+- [ ] **O3** Normal exit runs explicit drops in a fixed order. A trap poisons the instance and runs no guest destructor. After forced termination, only process resources are reclaimed. (#674, #676, #679)
 - [ ] **O4** Dynamic handles check session, generation, type and index. `Wit.call` without a session rejects resources. (#674, #679)
+- [ ] **O5** An owner cannot be moved or dropped while it is borrowed. Stage 2 rejects it, and the lend count traps otherwise. (#679)
+- [ ] **O6** Generations increase before a slot is reused and never wrap. An exhausted slot is retired. Dynamic creation then returns `Err`, and guest creation traps. (#679)
 
 **Security**
 
-- [ ] **S1** The second engine is opt-in per grant, never a fallback, and starts with an empty linker, no ambient authority and inherited pipes only. (#670, #674, #676)
+- [ ] **S1** The second engine is opt-in per grant, never a fallback, and starts with an empty linker, no ambient authority and inherited pipes only. Equality-bound type imports are allowed. Function, value, resource and other capability imports are rejected without an explicit grant. (#670, #674, #676)
 - [ ] **S2** Fuel, linear memory, GC heap, data, module size, compile time, initialization and wall time are all limited, with a test for each. (#670, #674)
 - [ ] **S3** Cancellation ends the guest, by killing the helper if required. (#674, #676)
-- [ ] **S4** User code cannot name a `wasi:*` interface. The final component's imports are a subset of the world and the adapter's list. (#675, #680)
+- [ ] **S4** User code cannot name a `wasi:*` interface. Every `wasi:*` import of the final component is in both the world and the adapter's list. Other typed imports only need to be in the world. (#675, #680)
 - [ ] **S5** A custom world without a policy denies every WASI operation. No path or secret is embedded. (#680)
 - [ ] **S6** The interpreter and Native AOT agree on results, errors and cancellation. (#676)
+- [ ] **S7** Each `exports` grant names one function together with its interface, or a world-level function. A bare name never grants a function in an interface. (#668, #674, #676)
 
 **Evidence**
 
