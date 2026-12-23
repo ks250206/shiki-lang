@@ -3,7 +3,7 @@
 use super::{Result, Shape};
 use crate::wit_schema::{
     self, Direction, FunctionRow, Item, Kind as WitKind, Limits, Schema, TypeName, TypeRef,
-    case_name, ident, type_name,
+    TypeRow, case_name, ident, type_name,
 };
 use shiki_syntax::Width;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +51,37 @@ pub(super) struct Layout {
     pub size: usize,
     pub align: usize,
     pub kind: Kind,
+    /// Set for a record, variant or enum. Several WIT types can share a
+    /// Shiki name, so a component is compared by this identity.
+    identity: Option<Identity>,
+}
+
+#[derive(PartialEq)]
+struct Identity {
+    direction: Direction,
+    owner: Item,
+    name: String,
+    /// Fields or cases as written in WIT.
+    labels: Vec<String>,
+}
+
+impl Identity {
+    /// Without the name of the world, which decoding a component loses.
+    fn new(row: &TypeRow) -> Option<Self> {
+        let labels = match &row.kind {
+            WitKind::Record(fields) => fields.iter().map(|f| f.name.clone()).collect(),
+            WitKind::Variant { cases, .. } => cases.iter().map(|c| c.name.clone()).collect(),
+            WitKind::Enum { cases, .. } => cases.clone(),
+            _ => return None,
+        };
+        let name = row.name.as_ref()?;
+        Some(Self {
+            direction: name.direction,
+            owner: name.owner.clone(),
+            name: name.name.clone(),
+            labels,
+        })
+    }
 }
 
 #[derive(PartialEq)]
@@ -264,6 +295,7 @@ impl<'a> Builder<'a> {
                     kind,
                     size,
                     align: if ty == Type::String { 4 } else { size },
+                    identity: None,
                 });
             }
         };
@@ -372,6 +404,7 @@ impl<'a> Builder<'a> {
             kind,
             size: row.size,
             align: row.align,
+            identity: Identity::new(row),
         })
     }
 
@@ -711,19 +744,15 @@ impl Function {
             return Err("missing WIT component export".into());
         };
         // The names depend on all functions, and a component can export more
-        // than the definition. Use the names that the definition gives. A
-        // type that it does not have keeps its WIT identity, which is never a
-        // Shiki name, so `i32` cannot pass for `wit-i32` as `WitI32`.
+        // than the definition. Use the names that the definition gives. They
+        // do not decide whether a type matches: `Layout` compares identities.
         let mut builder = Builder::new(&schema)?;
         for (name, shiki) in &mut builder.names {
-            // Decoding a component loses the name of its world.
-            *shiki = interface
-                .names
-                .iter()
-                .find(|(n, _)| {
-                    (n.direction, &n.owner, &n.name) == (name.direction, &name.owner, &name.name)
-                })
-                .map_or_else(|| name.to_string(), |(_, known)| known.clone());
+            if let Some((_, known)) = interface.names.iter().find(|(n, _)| {
+                (n.direction, &n.owner, &n.name) == (name.direction, &name.owner, &name.name)
+            }) {
+                shiki.clone_from(known);
+            }
         }
         if builder.function(row)? != *self {
             return Err("WIT component signature mismatch".into());

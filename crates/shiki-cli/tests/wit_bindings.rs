@@ -464,6 +464,7 @@ fn a_component_matches_types_by_their_wit_names() {
     let echo =
         |name: &str| format!("record {name} {{ n: s64 }} export echo: func(x: {name}) -> {name};");
     let extra = "export extra: func(x: s32) -> s32;";
+    let both = "record int { n: s64 } record wit-int { n: s64 }";
     let mismatch = "Err(\"WIT component signature mismatch\")\n";
     for (wit, actual, record, want) in [
         (echo("i32"), echo("i32") + extra, "I32", "Ok(4)\n"),
@@ -482,6 +483,33 @@ fn a_component_matches_types_by_their_wit_names() {
             mismatch,
         ),
         (echo("wit-int"), echo("int") + extra, "WitInt", mismatch),
+        // The definition has both types, and they share the name `WitInt`.
+        (
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            echo("wit-int"),
+            "WitInt",
+            mismatch,
+        ),
+        (
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            format!("{both} export echo: func(x: wit-int) -> int;"),
+            "WitInt",
+            mismatch,
+        ),
+        (
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            format!("{both} export echo: func(x: int) -> wit-int;"),
+            "WitInt",
+            "Ok(4)\n",
+        ),
+        // The same holds for a type inside another one, and for its labels.
+        (
+            format!("{both} record o {{ n: int }} export echo: func(x: wit-int) -> o;"),
+            format!("{both} record o {{ n: wit-int }} export echo: func(x: wit-int) -> o;"),
+            "WitInt",
+            mismatch,
+        ),
+        (echo("r"), echo("r").replace("n:", "N:"), "R", mismatch),
     ] {
         assert_eq!(
             echo_component(&wit, &actual, record),
