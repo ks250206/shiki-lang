@@ -156,7 +156,7 @@ impl Policy {
 mod tests {
     use super::*;
     use std::{
-        sync::{Arc, OnceLock},
+        sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
         time::Instant,
     };
 
@@ -221,12 +221,24 @@ mod tests {
         (ctrl, stop)
     }
 
+    /// Both tests take the spawn lock of the whole process and expect it to be
+    /// free, so only one of them may run at a time.
+    static SPAWN_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    fn alone() -> MutexGuard<'static, ()> {
+        // A failure of the other test is not one of this test.
+        SPAWN_TEST_GUARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     const LONG: Duration = Duration::from_secs(60);
     const NAMES: [&str; 2] = ["Process.run", "Process.spawn"];
 
     /// The start of a helper that hangs holds the lock for as long.
     #[test]
     fn a_held_spawn_lock_stops_neither_the_timeout_nor_a_cancellation() {
+        let _alone = alone();
         for name in NAMES {
             let fixture = Fixture::new();
             let turn = Turn::try_now().unwrap();
@@ -257,6 +269,7 @@ mod tests {
     /// can get it before it sees the request.
     #[test]
     fn a_cancelled_call_does_not_start_its_child() {
+        let _alone = alone();
         for name in NAMES {
             let fixture = Fixture::new();
             for i in 0..20 {
