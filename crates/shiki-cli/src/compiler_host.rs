@@ -1077,9 +1077,13 @@ pub struct UserCore {
     pub sources: Vec<(String, String)>,
 }
 
-pub fn user_core(request: &str) -> io::Result<UserCore> {
+/// The inner error is an internal compiler error.
+pub fn user_core(request: &str) -> io::Result<Result<UserCore, shiki_syntax::Diagnostic>> {
     let crate::Input { core, sources, .. } = user_input(request)?;
-    Ok(UserCore { core, sources })
+    Ok(match crate::ir::verify(&core) {
+        Ok(_) => Ok(UserCore { core, sources }),
+        Err(errors) => Err(crate::ir::internal(&errors)),
+    })
 }
 
 fn user_input(request: &str) -> io::Result<crate::Input> {
@@ -1091,20 +1095,31 @@ fn user_input(request: &str) -> io::Result<crate::Input> {
     {
         return Err(io::Error::other("invalid Core request"));
     }
-    shiki_interpreter::ir::verify(&input.core)
-        .map_err(|_| io::Error::other("invalid user Core"))?;
     Ok(input)
 }
 
 fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
     let mut input = user_input(request)?;
+    if let Err(errors) = crate::ir::verify(&input.core) {
+        return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
+    }
     fold_float_text(&mut input.core);
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
-    let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
-        .map_err(|_| io::Error::other("invalid optimized Core"))?;
+    let verified = match crate::ir::opt::verify_native(&mut input.core, &config) {
+        Ok(verified) => verified,
+        Err(errors) => {
+            return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
+        }
+    };
     let outcome = if jit {
-        let code = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
-            .map_err(|e| io::Error::other(format!("JIT: {e:?}")))?;
+        use shiki_interpreter::native_codegen::jit::{self, Rejection};
+        let code = match jit::compile_verified(&verified) {
+            Ok(code) => code,
+            Err(Rejection::Unsupported(u)) if let Some(d) = u.internal() => {
+                return Ok(failed(&d, &input.sources, json));
+            }
+            Err(e) => return Err(io::Error::other(format!("JIT: {e:?}"))),
+        };
         let main = code
             .function("main")
             .or_else(|| code.function("@::main"))
@@ -1122,18 +1137,22 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
             verified.program().functions[main.0].signature.item.span,
         )
     };
-    if let Err(d) = outcome {
-        let mut result = status(false);
-        let (path, text) = input.sources.get(d.span.file).cloned().unwrap_or_default();
-        result[2] = if json {
-            diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
-        } else {
-            let (line, column) = crate::lines::line_column(&text, d.span.start);
-            format!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message)
-        } + "\n";
-        return Ok(result);
-    }
-    Ok(status(true))
+    Ok(match outcome {
+        Err(d) => failed(&d, &input.sources, json),
+        Ok(()) => status(true),
+    })
+}
+
+fn failed(d: &shiki_syntax::Diagnostic, sources: &[(String, String)], json: bool) -> Vec<String> {
+    let mut result = status(false);
+    let (path, text) = sources.get(d.span.file).cloned().unwrap_or_default();
+    result[2] = if json {
+        diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
+    } else {
+        let (line, column) = crate::lines::line_column(&text, d.span.start);
+        format!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message)
+    } + "\n";
+    result
 }
 
 fn check_output(path: &Path) -> io::Result<()> {

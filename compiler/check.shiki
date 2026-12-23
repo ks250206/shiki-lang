@@ -28,7 +28,7 @@ fn adapt(before: Adapted, marked: Array[(String, String)]) -> Adapted {
   let mut files: Array[(String, String)] = []
   let mut origins: Array[String] = []
   for (i, (key, text)) in marked.iter().enumerate() {
-    let (plain, pieces) = origin.collect(text)
+    let (plain, pieces) = origin.collect(before.files[i].1, text)
     files = files.push((key, plain))
     let known = before.origins[i]
     // A pass that changed nothing has nothing to tell.

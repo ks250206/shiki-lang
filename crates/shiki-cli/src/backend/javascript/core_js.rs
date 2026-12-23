@@ -67,10 +67,7 @@ pub(super) fn generate(
     } else {
         ir::verify(&program)
     }
-    .map_err(|v| Unsupported {
-        span: v[0].span,
-        feature: "unverified Core IR",
-    })?;
+    .map_err(|v| Unsupported::unverified(&v))?;
     emit(&verified, ast, checked)
 }
 

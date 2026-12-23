@@ -125,6 +125,9 @@ pub(crate) fn output_file(dir: &Path, mode: u32) -> io::Result<tempfile::NamedTe
 }
 
 type Failure = (i64, String);
+/// The status of an internal compiler error (SHK-B006). `link.shiki` never
+/// hands such a program to another backend.
+const INVALID: i64 = 2;
 
 fn write(dir: &Path, name: &str, data: &[u8]) -> Result<(), Failure> {
     use std::io::Write;
@@ -212,7 +215,10 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         }
     }
     if input.sources.len() != input.core.source_file_count {
-        return Err((2, "sources length differs from source_file_count".into()));
+        return Err((
+            INVALID,
+            "internal compiler error: sources length differs from source_file_count".into(),
+        ));
     }
     let capture = dir.join("deterministic").is_file();
     let config = if host.is_some() || capture {
@@ -228,17 +234,9 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         ir::opt::verify_aot_counted
     };
     let (verified, folded) = verify(&mut input.core, &config).map_err(|errors| {
-        let reason = errors.first().map_or_else(
-            || "invalid Core".into(),
-            |v| {
-                location(v.span);
-                format!(
-                    "{:?} at file {} bytes {}..{}",
-                    v.kind, v.span.file, v.span.start, v.span.end
-                )
-            },
-        );
-        (2, reason)
+        let d = ir::internal(&errors);
+        location(d.span);
+        (INVALID, d.message)
     })?;
     let mut clif = dir.join("emit-clif").is_file().then(String::new);
     let bytes = native_codegen::bridge_object(
@@ -252,6 +250,9 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         let reason = match e {
             native_codegen::Error::Unsupported(u) => {
                 location(u.span);
+                if let Some(d) = u.internal() {
+                    return (INVALID, d.message);
+                }
                 format!("unsupported feature: {}", u.feature)
             }
             native_codegen::Error::Plan(message) => message.to_owned(),

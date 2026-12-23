@@ -176,7 +176,15 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyFixed("U64") if table.bootstrap || table.native_user => return Ok(ir.Ty.Int),
     Ty.TyF64 => return Ok(ir.Ty.F64),
     Ty.TyNamed("Tensor", args) if types.shape_size(t) > 0 => {
-      let axes = args.iter().skip(1).map(fn(a: Ty) { types.show(a).to_int().unwrap_or(0) }).collect()
+      let mut axes: Array[Int] = []
+      for a in args[1..<args.len()] {
+        // Core has no symbolic axes. A record or an enum is declared once
+        // for all of its arguments, so its fields cannot depend on a Nat.
+        match types.show(a).to_int() {
+          Some(n) => { axes = axes.push(n) },
+          None => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
+        }
+      }
       return Ok(ir.Ty.Tensor(types.show(args[0]), axes))
     },
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),

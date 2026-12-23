@@ -67,4 +67,12 @@ fn main() effects { Console } {
   n -= 2
   n %= 7
   println((s, n))
+  // `Int` also has an operator trait impl, which must not take these over.
+  let mut n = 3
+  n *= 2
+  n += 1
+  h.vs[n - 7].x *= 2
+  let mut ns = [n, 2]
+  ns[1] *= n
+  println((n, ns, h.vs[0], n * a))
 }

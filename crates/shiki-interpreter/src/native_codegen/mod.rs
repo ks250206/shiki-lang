@@ -32,10 +32,7 @@ fn optimize_native(
         span: Span::default(),
         feature: "invalid SHIKI_OPT_DISABLE",
     })?;
-    ir::opt::verify_native(core, &config).map_err(|e| Unsupported {
-        span: e[0].span,
-        feature: "unverified Core IR",
-    })
+    ir::opt::verify_native(core, &config).map_err(|e| Unsupported::unverified(&e))
 }
 
 mod ad;
@@ -1021,7 +1018,7 @@ fn generate_internal<M: Module>(
         // Keep result payloads and tracked scalar projections in full slots.
         config.option_repr = false;
         verified = ir::verify(core)
-            .map_err(|errors| Error::Verification(format!("AD adapter: {errors:?}")))?;
+            .map_err(|errors| Error::Unsupported(Unsupported::unverified(&errors)))?;
         ir::core::check_subset::<true>(core, bootstrap).map_err(Error::Unsupported)?;
         &verified
     } else {
@@ -1184,8 +1181,12 @@ fn generate_internal<M: Module>(
         } else {
             emit::translate(m, b, &mut rt, &mut out, n, f)?;
         }
+        let invalid = |detail: &str| {
+            let at = f.signature.item.span;
+            Error::Unsupported(Unsupported::invalid_clif(at, detail))
+        };
         cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
-            .map_err(|e| Error::Verification(e.to_string()))?;
+            .map_err(|e| invalid(&e.to_string()))?;
         let fn_clif = ctx.func.display().to_string();
         let vectorized = fn_clif.contains("i64x2") || fn_clif.contains("f64x2");
         if !matches!(
@@ -1193,13 +1194,13 @@ fn generate_internal<M: Module>(
             emit::slots::LoopMode::SimdI64x2 | emit::slots::LoopMode::DotF64x2
         ) && vectorized
         {
-            return Err(Error::Verification(
-                "unexpected vector instruction while simd pass is disabled".into(),
+            return Err(invalid(
+                "unexpected vector instruction while simd pass is disabled",
             ));
         }
         if out.simd_loops > simd_before && !vectorized {
-            return Err(Error::Verification(
-                "missing vector instruction in SIMD-lowered function".into(),
+            return Err(invalid(
+                "missing vector instruction in SIMD-lowered function",
             ));
         }
         out.clif.push_str(&fn_clif);

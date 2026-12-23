@@ -29,8 +29,16 @@ pub fn replaced(on: Bool, start: Int, end: Int, text: String) -> String {
   if on && text != "" { BEGIN + start.to_string() + ":" + (end - start).to_string() + HEAD + text + CLOSE } else { text }
 }
 
-// The text without its marks, and its pieces.
-pub fn collect(marked: String) -> (String, String) {
+// The record of a pass over a source which cannot carry marks. The host
+// then finds the changed part of the module by comparing both texts.
+const UNKNOWN: String = "?"
+
+// The text without its marks, and its pieces. `source` is the text the pass
+// read: without `markable` there, characters like the marks are its own.
+pub fn collect(source: String, marked: String) -> (String, String) {
+  if !markable(source) {
+    return (marked, if marked == source { "" } else { UNKNOWN })
+  }
   let parts = marked.split(BEGIN)
   let mut texts = [parts[0]]
   let mut pieces: Array[String] = []
@@ -47,7 +55,14 @@ pub fn collect(marked: String) -> (String, String) {
 
 @test fn collects_pieces_in_bytes() {
   let marked = "x" + copied(true, 7, "日本") + replaced(true, 1, 4, "b") + "yz"
-  assert collect(marked) == ("x日本byz", "i1 c6:7 r1:1:3 i2")
+  assert collect("", marked) == ("x日本byz", "i1 c6:7 r1:1:3 i2")
   assert copied(false, 7, "a") == "a" && copied(true, 7, "") == ""
   assert !markable("a" + CLOSE) && markable("日本")
+}
+
+@test fn keeps_a_source_which_holds_marks() {
+  for source in [BEGIN, "a" + HEAD, CLOSE + "b", BEGIN + "7" + HEAD + "x" + CLOSE] {
+    assert collect(source, copied(markable(source), 0, source)) == (source, "")
+    assert collect(source, source + "y") == (source + "y", UNKNOWN)
+  }
 }

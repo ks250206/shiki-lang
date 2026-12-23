@@ -591,8 +591,10 @@ fn padding(s: String, width: Int, fill: String) -> WgOr[String] {
   if missing <= 0 || fill.byte_len() == 0 { return WgOk("") }
   let n = fill.len()
   let mut count = missing / n
-  let rest = slice(fill, 0, char_offset(fill, missing % n))
-  if s.byte_len() + count * fill.byte_len() + rest.byte_len() > 1048576 {
+  // The part of the fill which completes the width. Check the limit before
+  // it is copied: it can be almost as long as the fill.
+  let cut = char_offset(fill, missing % n)
+  if s.byte_len() + count * fill.byte_len() + cut > 1048576 {
     return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB")
   }
   // Double the fill, so a wide pad needs few concatenations.
@@ -603,7 +605,7 @@ fn padding(s: String, width: Int, fill: String) -> WgOr[String] {
     count = count / 2
     if count > 0 { part = part + part }
   }
-  WgOk(out + rest)
+  WgOk(if cut == 0 { out } else { out + slice(fill, 0, cut) })
 }
 
 pub fn string_pad_start(s: String, width: Int, fill: String) -> WgOr[String] {
@@ -2517,4 +2519,20 @@ pub fn unsigned_shifted(shifted: Int, n: Int) -> Int {
 pub fn unsigned_to_f64(a: Int) -> F64 {
   if a >= 0 { return intrinsic_int_to_f64(a) }
   intrinsic_int_to_f64((intrinsic_int_shr(a, 1) & 9223372036854775807) | (a & 1)) * 2.0
+}
+
+// ---- ranges of U64 ---------------------------------------------------------
+
+// The bounds with their sign bits flipped have the signed order of the U64
+// values. Flip each element back.
+fn unsigned_range(range: WgIter[Int]) -> WgIter[Int] {
+  iter_map(range, fn(i: Int) { i ^ -9223372036854775808 })
+}
+
+pub fn unsigned_range_exclusive(lo: Int, hi: Int) -> WgIter[Int] {
+  unsigned_range(range_exclusive(lo ^ -9223372036854775808, hi ^ -9223372036854775808))
+}
+
+pub fn unsigned_range_inclusive(lo: Int, hi: Int) -> WgIter[Int] {
+  unsigned_range(range_inclusive(lo ^ -9223372036854775808, hi ^ -9223372036854775808))
 }

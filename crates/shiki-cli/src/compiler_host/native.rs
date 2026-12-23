@@ -57,8 +57,7 @@ thread_local! {
     static REJECTION: std::cell::RefCell<Option<Rejection>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The self-hosted compiler generated invalid Core.
-const INTERNAL: &str = "SHK-B006";
+use shiki_interpreter::ir::INTERNAL;
 
 pub fn take_rejection() -> Option<Rejection> {
     REJECTION.take()

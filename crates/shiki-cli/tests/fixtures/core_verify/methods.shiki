@@ -1,0 +1,67 @@
+// Methods of a trait which share their names with builtin ones.
+trait Sized {
+  fn len(self: Self) -> Int
+  fn push(self: Self, n: Int) -> Int
+  fn is_empty(self: Self) -> Bool
+  fn trim(self: Self) -> String
+  fn contains(self: Self, n: Int) -> Bool
+}
+
+trait Named {
+  fn to_string(self: Self) -> String
+  fn show(self: Self) -> String
+}
+
+struct Bag { items: Array[Int] }
+
+impl Sized for Bag {
+  fn len(self: Self) -> Int { self.items.len() + 100 }
+  fn push(self: Self, n: Int) -> Int { n * 2 }
+  fn is_empty(self: Self) -> Bool { true }
+  fn trim(self: Self) -> String { "bag" }
+  fn contains(self: Self, n: Int) -> Bool { n == 1 }
+}
+
+enum Level { Low, High(Int) }
+
+impl Sized for Level {
+  fn len(self: Self) -> Int { match self { Low => 0, High(n) => n } }
+  fn push(self: Self, n: Int) -> Int { self.len() + n }
+  fn is_empty(self: Self) -> Bool { self.len() == 0 }
+  fn trim(self: Self) -> String { "level" }
+  fn contains(self: Self, n: Int) -> Bool { n < self.len() }
+}
+
+struct P { a: Int }
+
+impl Named for P {
+  fn to_string(self: Self) -> String { "mine" }
+  fn show(self: Self) -> String { "show" }
+}
+
+fn all[T: Sized](x: T) -> (Int, Int, Bool, String, Bool) { (x.len(), x.push(2), x.is_empty(), x.trim(), x.contains(1)) }
+
+fn any(x: dyn Sized) -> (Int, Int, Bool, String, Bool) { (x.len(), x.push(2), x.is_empty(), x.trim(), x.contains(1)) }
+
+fn bound[T: Named](x: T) -> String { x.to_string() + " " + x.show() }
+
+fn free[T](x: T) -> String { x.to_string() }
+
+fn main() effects { Console } {
+  let b = Bag { items: [1, 2, 3] }
+  println((b.len(), b.push(2), b.is_empty(), b.trim(), b.contains(1)))
+  println(all(b))
+  println(any(b))
+  let high = High(3)
+  println((high.len(), high.push(2), high.is_empty(), high.trim(), high.contains(1)))
+  println((all(high), all(Low)))
+  println((any(high), any(Low)))
+  // The builtin methods keep their meaning beside those.
+  println((b.items.len(), b.items.is_empty(), " x ".trim(), b.items.contains(2)))
+  let p = P { a: 1 }
+  println(p.to_string())
+  println(bound(p))
+  println(free(p))
+  let d: dyn Named = p
+  println(d.to_string() + " " + d.show())
+}

@@ -99,7 +99,7 @@ pub fn image(verified: &ir::Verified<'_>, config: &ir::opt::OptConfig) -> Fallib
 fn run(image: &[u8]) -> Fallible<()> {
     let (bce, program): (bool, Program) =
         serde_json::from_slice(image).map_err(|_| failure("invalid GPU Core image"))?;
-    let verified = ir::verify(&program).map_err(|_| failure("invalid GPU Core program"))?;
+    let verified = ir::verify(&program).map_err(|errors| ir::internal(&errors))?;
     let config = ir::opt::OptConfig::default().set(ir::opt::OptPass::BoundsCheckElim, bce);
     Entry::compile(&verified, &config)?.run()
 }
@@ -178,7 +178,8 @@ mod tests {
             }
             assert!(changed);
             let err = run(&serde_json::to_vec(&(bce, program)).unwrap()).unwrap_err();
-            assert_eq!(err.message, "invalid GPU Core program");
+            assert_eq!(err.code, ir::INTERNAL);
+            assert!(err.message.contains("Core verifier: "), "{}", err.message);
         }
     }
 

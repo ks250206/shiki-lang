@@ -93,6 +93,26 @@ fn main() effects { Console } {
   println([high, zero, high].iter().counts())
   println([zero, two, high].binary_search(two))
   for i in high..<high + one { println(i) }
+  // Ranges across 2^63, where a signed order would be empty.
+  for i in (high - one)..<high { println(i) }
+  for i in (high - one)..<high + one { println(i) }
+  for i in (high - one)..=high { println(i) }
+  for i in (most - one)..=most { println(i) }
+  for i in high..<high - one { println(i) }
+  for i in high..=high - one { println(i) }
+  // `two` has the bits of 2.0. This is the integer.
+  let pair = one + one
+  let across = (high - one)..<high + pair
+  println((across.count(), across.collect()))
+  println(((high - one)..=high).map(fn(i) { i - one }).collect())
+  println(((most - one)..=most).rev().collect())
+  println((high..<high - one).collect())
+  let mut total = zero
+  for i in (high - pair)..<high + one {
+    if i == high - one { continue }
+    total += i - (high - pair)
+  }
+  println(total)
   println(match high { 0 => "zero", x if x > two => "high", _ => "low" })
   println(least(high, zero))
   println([high, zero].iter().filter(fn(x) { x > two }).collect())

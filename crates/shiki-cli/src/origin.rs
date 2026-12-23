@@ -227,12 +227,19 @@ impl Origin {
                     size,
                     kind,
                 });
-                at += len;
+                at = at.checked_add(len)?;
             }
             total = Self(pieces).after(&total);
             length = at;
         }
-        (length == generated.len()).then_some(total)
+        // Every piece must start and end between characters of both texts,
+        // and a copy must be one.
+        let fits = total.0.iter().all(|p| {
+            let made = generated.get(p.at..p.at + p.len);
+            let written = original.get(p.from..p.from + p.size);
+            made.is_some() && written.is_some() && (p.kind != Kind::Copied || made == written)
+        });
+        (length == generated.len() && fits).then_some(total)
     }
 
     /// The origin of this text in the text before an earlier pass.
@@ -388,6 +395,19 @@ mod tests {
         assert!(Origin::parse("c4:1", "abcd", "abcd").is_none());
         assert!(Origin::parse("x4:0", "abcd", "abcd").is_none());
         assert!(Origin::parse("", "abcd", "abcd").is_some());
+        // A pass which could not mark its source.
+        assert!(Origin::parse("?", "abcd", "abcd").is_none());
+        assert!(Origin::parse("c4:0|?", "abcd", "abcd").is_none());
+        // Pieces inside of a character, of either text and in any pass.
+        assert!(Origin::parse("c3:0", "日", "日").is_some());
+        assert!(Origin::parse("c1:1", "x", "日").is_none());
+        assert!(Origin::parse("r1:1:2", "x", "日").is_none());
+        assert!(Origin::parse("r1:0:1", "x", "日").is_none());
+        assert!(Origin::parse("r1:0:3 i2", "日", "日").is_none());
+        assert!(Origin::parse("c3:0|c1:1", "x", "日").is_none());
+        // A copy of another text, and a length that no text has.
+        assert!(Origin::parse("c1:0", "x", "y").is_none());
+        assert!(Origin::parse(&format!("i{} i2", usize::MAX), "x", "x").is_none());
         // The text has the marks itself, so it cannot be marked.
         let source = format!("a{BEGIN}b");
         let (out, origin) = apply(&source, &[(0, 1, "xy".into())]);

@@ -2814,7 +2814,7 @@ fn execute(
         let config = shiki_interpreter::ir::opt::OptConfig::from_env()
             .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
         let verified = shiki_interpreter::ir::opt::verify_native(&mut package.core, &config)
-            .map_err(|_| Diagnostic::new("SHK-B001", Span::default(), "invalid numeric Core"))?;
+            .map_err(|errors| shiki_interpreter::ir::internal(&errors))?;
         (Some(verified), package.sources.as_slice())
     } else {
         (None, sources.as_slice())
@@ -3367,15 +3367,15 @@ fn dump_core_ir(
     let verified = match ir::verify(&lowered) {
         Ok(v) => v,
         Err(violations) => {
-            let v = &violations[0];
-            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+            let d = ir::internal(&violations);
+            return Ok(report_with_sources(sources, located(d), json));
         }
     };
     let (core, _) = match ir::opt::optimize(&verified, &opt_config) {
         Ok(out) => out,
         Err(violations) => {
-            let v = &violations[0];
-            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+            let d = ir::internal(&violations);
+            return Ok(report_with_sources(sources, located(d), json));
         }
     };
     let text = ir::dump_core(&core);

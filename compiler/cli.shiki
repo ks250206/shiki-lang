@@ -151,7 +151,7 @@ async fn prepare_host(sources: Array[(String, String)], adapted: check.Adapted) 
   for (i, (_, source)) in sources.iter().enumerate() {
     // Leave malformed input to check_package for original byte spans and JSON.
     let text = adapted.files[i].1
-    let (translated, pieces) = match lexer.host_source_marked(text, origin.markable(text)) { Ok(s) => origin.collect(s), Err(_) => continue }
+    let (translated, pieces) = match lexer.host_source_marked(text, origin.markable(text)) { Ok(s) => origin.collect(text, s), Err(_) => continue }
     if translated != source && (await Fs.read_text("\0version")).is_ok() {
       changed = true
       await Fs.write_text("\0host-source:" + source, translated + "\0" + adapted.origins[i] + "|" + pieces)?
@@ -1102,7 +1102,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
         return await service("\0native", result)
       },
-      Err(d) if d.code == "SHK-B001" => return await rejected(d, pkg, pipeline, out, emit, json),
+      Err(d) if d.code == "SHK-B001" || d.code == core_opt.INTERNAL => return await rejected(d, pkg, pipeline, out, emit, json),
       Err(d) if d.at.end > d.at.start => return Err(sourcemap.diagnostic(d, pkg.files, entry, json)),
       Err(d) => return Err(d.message),
     }

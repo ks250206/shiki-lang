@@ -396,15 +396,13 @@ pub fn compile(
         false,
     )?
     .map_err(|u| {
-        Diagnostic::new(
-            "SHK-B001",
-            u.span,
+        u.diagnostic(|feature| {
             if run {
-                format!("unsupported native operation: {}", u.feature)
+                format!("unsupported native operation: {feature}")
             } else {
-                u.feature.to_owned()
-            },
-        )
+                feature.to_owned()
+            }
+        })
     })?;
     if !run {
         return Ok(0);
@@ -544,7 +542,7 @@ pub fn numeric_core(
         source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
     command.args(["--package", "--core"]);
     let request = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
-    shiki_compiler::compiler_host::user_core(&request).map_err(io)
+    shiki_compiler::compiler_host::user_core(&request).map_err(io)?
 }
 
 fn numeric_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
@@ -753,7 +751,7 @@ const benchCall = loaded.instance.exports.main;"#.into()
             true,
             true,
         )?
-        .map_err(|u| Diagnostic::new("SHK-B001", u.span, u.feature))?;
+        .map_err(|u| u.diagnostic(str::to_owned))?;
         let output = Command::new(exe)
             .arg("bench")
             .arg(warmup.to_string())

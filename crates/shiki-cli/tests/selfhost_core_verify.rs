@@ -72,11 +72,9 @@ fn type_name(label: &str) -> &str {
     label.split(['.', '[']).next().unwrap()
 }
 
-/// The checker's method table, the prelude and the intrinsics agree.
-#[test]
-fn prelude_signatures_match_the_checker() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
+/// How each builtin method is lowered, as `selfhost/prelude_signatures.shiki`
+/// prints it. `edit` changes the checker's method table first.
+fn audit(dir: &Path, edit: impl Fn(&str) -> String) -> String {
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler");
     for file in fs::read_dir(sources).unwrap() {
         let path = file.unwrap().path();
@@ -90,11 +88,110 @@ fn prelude_signatures_match_the_checker() {
         &format!("let source = {}", serde_json::to_string(prelude).unwrap()),
     );
     fs::write(dir.join("driver.shiki"), driver).unwrap();
-    let out = printed(interpret(dir, "driver.shiki"), "audit");
+    let table = dir.join("signatures.shiki");
+    let edited = edit(&fs::read_to_string(&table).unwrap());
+    fs::write(table, edited).unwrap();
+    printed(interpret(dir, "driver.shiki"), "audit")
+}
+
+const INVENTORY: &str = include_str!("selfhost/prelude_inventory.txt");
+
+/// The methods which are only in the table or only in the pinned inventory.
+fn inventory_changes(out: &str) -> Vec<String> {
+    let lines = |text: &str| -> BTreeSet<String> {
+        text.lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (found, pinned) = (inventory(out), lines(INVENTORY));
+    let found = lines(&found);
+    let added = found.difference(&pinned).map(|l| format!("+ {l}"));
+    let dropped = pinned.difference(&found).map(|l| format!("- {l}"));
+    added.chain(dropped).collect()
+}
+
+fn inventory(out: &str) -> String {
+    let mut lines: Vec<_> = out
+        .lines()
+        .map(|line| match line.split_once('\t') {
+            Some((_, label)) => format!("absent {label}"),
+            None => line.to_owned(),
+        })
+        .collect();
+    lines.sort();
+    lines.join("\n") + "\n"
+}
+
+/// A signature that is lost, or that asks for another effect than its
+/// lowering has, does not pass the audit.
+#[test]
+fn changed_signatures_fail_the_audit() {
+    let without = |head: &'static str| {
+        move |table: &str| {
+            let count = table.lines().filter(|l| l.contains(head)).count();
+            assert_eq!(count, 1, "{head}");
+            table
+                .lines()
+                .filter(|l| !l.contains(head))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    for (head, line) in [
+        ("\"Iterator[T].fold =>", "- prelude Iterator[T].fold: "),
+        ("\"F64.sqrt =>", "- intrinsic F64.sqrt: "),
+        (
+            "\"Tensor[F64, 2, 2].solve =>",
+            "- absent Tensor[F64, 2, 2].solve: ",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let changes = inventory_changes(&audit(tmp.path(), without(head)));
+        assert_eq!(changes.len(), 1, "{head}: {changes:?}");
+        assert!(changes[0].starts_with(line), "{head}: {changes:?}");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let out = audit(tmp.path(), |table| {
+        let pure = "\"F64.sqrt => fn() -> F64\"";
+        assert_eq!(table.matches(pure).count(), 1);
+        table.replace(pure, "\"F64.sqrt => fn() -> F64 effects { Console }\"")
+    });
+    let wrong: Vec<_> = out.lines().filter(|l| l.starts_with("mismatch")).collect();
+    assert!(
+        matches!(wrong[..], [line] if line.contains("intrinsic f64.sqrt has no effects")),
+        "{wrong:?}"
+    );
+}
+
+/// The checker's method table, the prelude and the intrinsics agree.
+#[test]
+fn prelude_signatures_match_the_checker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = audit(tmp.path(), str::to_owned);
+    if std::env::var_os("SHIKI_BLESS").is_some() {
+        let head: String = INVENTORY
+            .lines()
+            .take_while(|l| l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/selfhost/prelude_inventory.txt");
+        fs::write(path, head + "\n" + &inventory(&out)).unwrap();
+        return;
+    }
+    let changes = inventory_changes(&out);
+    assert!(
+        changes.is_empty(),
+        "prelude_inventory.txt differs (set SHIKI_BLESS=1 to accept):\n{}",
+        changes.join("\n")
+    );
     // One line per method: how it is lowered, or what disagrees.
     let mut found = BTreeMap::<&str, BTreeSet<&str>>::new();
     for line in out.lines() {
         let (kind, label) = line.split_once(' ').unwrap_or((line, ""));
+        // An absent method is listed by its name, for all its overloads.
+        let label = label.split('\t').next().unwrap();
         assert!(
             matches!(kind, "prelude" | "intrinsic" | "absent"),
             "the prelude and the checker disagree:\n{line}"
@@ -146,8 +243,6 @@ fn prelude_signatures_match_the_checker() {
         count("intrinsic"),
         count("absent"),
     );
-    assert!(count("prelude") >= 235, "{} prelude", count("prelude"));
-    assert!(count("intrinsic") >= 35, "{} intrinsic", count("intrinsic"));
     // The overloads which the table alone does not show.
     for label in [
         "Iterator[T].flat_map: fn(fn(T) -> Array[U]) -> Iterator[U]",
@@ -241,8 +336,10 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "arrays",
     "callbacks",
     "complex",
+    "constructors",
     "errors",
     "iterators",
+    "methods",
     "numbers",
     "objects",
     "opaque",
@@ -288,6 +385,9 @@ fn traps_match_the_interpreter() {
         "  let mut s = \"x\"\n  for _ in 0..<21 { s = s + s }\n  println(s.len())\n  println(s.pad_end(1, \"\").len())",
         "  let mut s = \"x\"\n  for _ in 0..<21 { s = s + s }\n  println(s.pad_start(1, \" \").len())",
         "  let mut s = \"x\"\n  for _ in 0..<21 { s = s + s }\n  println(s.pad_end(-1, 'c').len())",
+        // The fill alone, and only with its last part, exceeds the limit.
+        "  let mut s = \"🙂\"\n  for _ in 0..<19 { s = s + s }\n  println(s.len())\n  println(\"\".pad_end(300000, s).len())",
+        "  let mut s = \"🙂\"\n  for _ in 0..<18 { s = s + s }\n  println(\"\".pad_start(262145, s).len())",
         // Unsigned operations report the seed's traps.
         "  println([(-1.0).to_bits()] + [(-1.0).to_bits()])",
         "  println([0.0.to_bits()] - [2.0.to_bits()])",
@@ -306,6 +406,33 @@ fn traps_match_the_interpreter() {
     }
 }
 
+/// Wasm GC checks the length of a pad before it copies the fill.
+#[test]
+fn long_pads_trap_on_wasm_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (doublings, body) in [
+        (
+            12,
+            "  println(\"\".pad_end(262144, s).byte_len())\n  println(\"\".pad_start(262145, s).len())",
+        ),
+        (19, "  println(\"\".pad_end(300000, s).len())"),
+    ] {
+        let source = format!(
+            "fn main() effects {{ Console }} {{\n  let mut s = \"🙂\"\n  for _ in 0..<{doublings} {{ s = s + s }}\n{body}\n}}\n"
+        );
+        fs::write(dir.join("pad.shiki"), source).unwrap();
+        let expected = interpret(dir, "pad.shiki");
+        assert_eq!(expected.status.code(), Some(1), "{body}");
+        assert!(text(&expected.stderr).contains("SHK-R007"), "{body}");
+        let args = ["run", "pad.shiki", "--target", "wasm-gc"];
+        let found = run(compiler(), dir, &args);
+        assert_eq!(found.status.code(), Some(1), "{body}");
+        assert_eq!(text(&found.stdout), text(&expected.stdout), "{body}");
+        assert_eq!(text(&found.stderr), text(&expected.stderr), "{body}");
+    }
+}
+
 /// What the new lowerings do not support is refused at the user's expression,
 /// not in the prelude and never by a wrong result.
 #[test]
@@ -313,6 +440,18 @@ fn unsupported_forms_are_rejected_in_place() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let compiler = compiler();
+    // Core declares a record once for all of its arguments.
+    let (source, line, column) = mark(
+        "struct Frame[const R: Nat] { «values: Tensor[F32, R] }\n
+fn main() effects { Console } {
+  let f: Frame[2] = Frame { values: Tensor[F32, 2]([3.0, 4.0]) }
+  println(f.values.data())
+}
+",
+    );
+    fs::write(dir.join("frame.shiki"), source).unwrap();
+    let out = native(dir, "frame.shiki");
+    located(&out, "frame.shiki", line, column, "SHK-B001", "frame");
     for (code, body) in [
         // `value.cmp` cannot order a U64 inside of another value.
         ("SHK-B001", "  println(«[(2.0.to_bits(), 1)].sorted())"),
@@ -324,10 +463,44 @@ fn unsupported_forms_are_rejected_in_place() {
             "SHK-B001",
             "  println(«(2.0.to_bits(), 1) < (0.0.to_bits(), 1))",
         ),
+        (
+            "SHK-B001",
+            "  println(«[Some(2.0.to_bits()), None].sorted())",
+        ),
+        (
+            "SHK-B001",
+            "  println(«[1, 2].sort_by_key(fn(x: Int) { Some(Some(2.0.to_bits())) }))",
+        ),
+        (
+            "SHK-B001",
+            "  println(«[1.0, 2.0].sort_by_key(fn(x: F64) { [x.to_bits()] }))",
+        ),
+        (
+            "SHK-B001",
+            "  println(1.0.to_bits() in «0.0.to_bits()..<2.0.to_bits())",
+        ),
+        (
+            "SHK-B001",
+            "  println(1.0.to_bits() in «0.0.to_bits()..=2.0.to_bits())",
+        ),
         // A trait object hides the type which decides how the bits are shown.
         (
             "SHK-B001",
             "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  «println(d)",
+        ),
+        (
+            "SHK-B001",
+            "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  let _ = «dbg!(d)",
+        ),
+        // A closure cannot take a borrowed value.
+        (
+            "SHK-B001",
+            "  let d: dyn Measure = V { x: 2 }\n  let local v = \"abc\".as_view()\n  println(«d.measure(v))",
+        ),
+        // A trait object promises no equality.
+        (
+            "SHK-T001",
+            "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  println(«d == d)",
         ),
         // `v + w` is an array here, so it cannot be assigned to `v`.
         ("SHK-T001", "  let mut v = V { x: 1 }\n  v += «V { x: 2 }"),
@@ -345,6 +518,10 @@ impl Add for V {{
   type Output = Array[Int]
   fn add(self: V, o: V) -> Array[Int] {{ [self.x, o.x] }}
 }}
+
+trait Measure {{ fn measure(self: Self, local v: StrView) -> Int }}
+
+impl Measure for V {{ fn measure(self: Self, local v: StrView) -> Int {{ v.len() * self.x }} }}
 
 {}",
             main_of(body)
@@ -628,37 +805,100 @@ fn verifier_failures_are_loud() {
         "fn main() effects { Console } { println(1) }\n",
     )
     .unwrap();
-    for pipeline in ["auto", "core"] {
+    fs::write(
+        dir.join("case.shiki"),
+        "@test fn holds() { assert 1 + 1 == 2 }\n",
+    )
+    .unwrap();
+    // The self-hosted verifier sees the first fault. The second one is made
+    // behind it, so only the verifier of the host does. A driver waits for
+    // the marker to take over.
+    for (fault, pipeline, handoff) in [
+        ("main-result", "auto", false),
+        ("main-result", "core", false),
+        ("main-result", "auto", true),
+        ("decoded-main-result", "auto", false),
+        ("decoded-main-result", "core", false),
+        ("decoded-main-result", "auto", true),
+    ] {
+        let marker = dir.join("handoff");
+        let trace = dir.join("trace");
         for command in [
             &["run", "fault.shiki", "--target", "native"][..],
             &["run", "fault.shiki", "--target", "interpreter"],
+            &["run", "fault.shiki", "--target", "jit"],
             &["build", "fault.shiki", "--target", "native", "-o", "out"],
+            &["test", "case.shiki"],
         ] {
+            // `test` checks each case on its own, without a `main` to break.
+            if command[0] == "test" && fault == "main-result" {
+                continue;
+            }
             for format in ["text", "json"] {
                 let args = [command, &["--pipeline", pipeline, "--format", format]].concat();
-                let out = Command::new(compiler())
-                    .current_dir(dir)
+                let mut run = Command::new(compiler());
+                run.current_dir(dir)
                     .args(&args)
                     .env_remove("SHIKI_STAGE2_HANDOFF")
                     .env("SHIKI_NO_CACHE", "1")
-                    .env("SHIKI_TEST_CORE_FAULT", "main-result")
-                    .output()
-                    .unwrap();
+                    .env("SHIKI_PIPELINE_TRACE", &trace)
+                    .env("SHIKI_TEST_CORE_FAULT", fault);
+                if handoff {
+                    run.env("SHIKI_STAGE2_HANDOFF", &marker);
+                }
+                let out = run.output().unwrap();
                 let all = text(&out.stdout) + &text(&out.stderr);
+                let args = (fault, handoff, args);
+                assert!(!marker.exists(), "{args:?} was handed off: {all}");
+                let routes = fs::read_to_string(&trace).unwrap_or_default();
+                assert!(!routes.contains("fallback"), "{args:?}: {routes}");
                 assert_eq!(out.status.code(), Some(1), "{args:?}: {all}");
                 assert!(!dir.join("out").exists(), "{args:?}: {all}");
                 for part in [
                     "SHK-B006",
                     "internal compiler error",
                     "this is a bug in the compiler",
-                    "TypeMismatch(",
+                    "Core verifier: ",
+                    "TypeMismatch",
                 ] {
                     assert!(all.contains(part), "{args:?}: no {part}: {all}");
+                }
+                if fault != "main-result" {
+                    for part in ["expected: Bool, found: Unit", "in function ", ", block "] {
+                        assert!(all.contains(part), "{args:?}: no {part}: {all}");
+                    }
                 }
                 assert!(!all.contains("SHK-B001"), "{args:?}: {all}");
                 assert!(!all.lines().any(|l| l == "1"), "{args:?} ran: {all}");
             }
         }
+    }
+    // The seed, also as the host of Stage 2, has no fallback either: these
+    // once lowered to invalid Core and ran in the evaluator.
+    for (name, source, expected) in [
+        (
+            "quantity",
+            "fn main() effects { Console } {\n  let mut q = Quantity[F64, Meter](2.0)\n  q += Quantity[F64, Meter](3.0)\n  q -= Quantity[F64, Meter](1.0)\n  println(q)\n}\n",
+            "4 Meter\n",
+        ),
+        (
+            "folded",
+            "fn main() effects { Console } {\n  println(comptime { let a = \"x\"\n [a, a + \"y\"].push(\"z\") })\n  println(comptime { [1, 2].push(3) })\n}\n",
+            "[\"x\", \"xy\", \"z\"]\n[1, 2, 3]\n",
+        ),
+    ] {
+        let file = format!("{name}.shiki");
+        fs::write(dir.join(&file), source).unwrap();
+        for pipeline in ["core", "auto", "legacy"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir)
+                .args(["run", &file, "--pipeline", pipeline])
+                .env("SHIKI_FRONTEND", "stage0")
+                .output()
+                .unwrap();
+            assert_eq!(printed(out, name), expected, "{pipeline}");
+        }
+        assert_eq!(printed(native(dir, &file), name), expected);
     }
     // The same program is fine without the fault.
     assert_eq!(printed(native(dir, "fault.shiki"), "fault"), "1\n");
@@ -796,5 +1036,136 @@ fn language_servers_locate_update_operands() {
             assert_eq!(start["line"], line - 1, "{exe:?}: {body}: {found:?}");
             assert_eq!(start["character"], units, "{exe:?}: {body}: {found:?}");
         }
+    }
+}
+
+/// Characters like the marks of `compiler/origin.shiki` belong to a source
+/// which has them. No pass may read or remove them.
+#[test]
+fn sources_with_marks_are_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // A whole mark, and each of its characters alone.
+    for mark in [
+        "\u{fdd0}7\u{fdd1}ab\u{fdd2}",
+        "\u{fdd0}",
+        "\u{fdd1}",
+        "\u{fdd2}",
+        "\u{fdd2}\u{fdd0}",
+    ] {
+        // Named arguments, a trait object, `.=` and an interpolation each
+        // need a pass which rewrites the module for the host.
+        let source = format!(
+            "// {mark}
+trait Shape[T] {{ fn area(self: Self) -> T }}
+
+struct Sq {{ a: Int }}
+
+impl Shape[Int] for Sq {{ fn area(self: Sq) -> Int {{ self.a * self.a }} }}
+
+fn pair(left: Int, right: Int) -> Int {{ left * 10 + right }}
+
+fn main() effects {{ Console }} {{
+  let s = \"{mark}\"
+  println(s + \"|\" + s.len().to_string())
+  println(pair(right: 1, left: 2))
+  let d: dyn Shape[Int] = Sq {{ a: 3 }}
+  println(d.area())
+  let mut xs = [1]
+  xs .= push(2)
+  println(f\"{{xs}} {mark}\")
+}}
+"
+        );
+        fs::write(dir.join("marks.shiki"), &source).unwrap();
+        let expected = format!("{mark}|{}\n21\n9\n[1, 2] {mark}\n", mark.chars().count());
+        assert_eq!(printed(native(dir, "marks.shiki"), "native"), expected);
+        let out = run(compiler(), dir, &["run", "marks.shiki", "--target", "jit"]);
+        assert_eq!(printed(out, "jit"), expected);
+        printed(run(compiler(), dir, &["check", "marks.shiki"]), "check");
+        // The library snapshot keeps them too, and tells that it has no
+        // record of its own.
+        let plain = format!("fn f() -> String {{ \"{mark}\" }} // {mark}\n");
+        assert_eq!(library_source(&plain), (plain.clone(), String::new()));
+        let (text, pieces) =
+            library_source(&format!("{plain}fn g(n: Int) -> String {{ f\"{{n}}\" }}\n"));
+        assert!(text.starts_with(&plain), "{text:?}");
+        assert_eq!(pieces, "?");
+        // An error still names its line and column.
+        let wrong = source.replace("Sq { a: 3 }", "Sq { a: true }");
+        fs::write(dir.join("wrong.shiki"), &wrong).unwrap();
+        let out = run(compiler(), dir, &["check", "wrong.shiki"]);
+        located(&out, "wrong.shiki", 14, 35, "SHK-T001", "wrong field");
+    }
+}
+
+fn library_source(source: &str) -> (String, String) {
+    use std::io::Write;
+    let mut child = Command::new(compiler())
+        .arg("emit-library-source")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let out = printed(child.wait_with_output().unwrap(), "library source");
+    let (text, pieces) = out.split_once('\0').unwrap();
+    (text.to_owned(), pieces.to_owned())
+}
+
+/// A trace shows a U64 as `println` does. The other targets refuse U64.
+#[test]
+fn traces_show_unsigned_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("trace.shiki"),
+        "struct Bits { raw: U64, name: String }
+fn main() effects { Console } {
+  let most = dbg!(~0.0.to_bits())
+  let _ = dbg!([most], Bits { raw: most, name: \"n\" })
+  let _ = dbg!(Some(1), \"s\")
+  for i in (most - 5e-324.to_bits())..=most { println(i) }
+  println(most)
+}
+",
+    )
+    .unwrap();
+    let most = u64::MAX;
+    for target in ["native", "jit"] {
+        let out = run(
+            compiler(),
+            dir,
+            &[
+                "run",
+                "trace.shiki",
+                "--target",
+                target,
+                "--pipeline",
+                "core",
+            ],
+        );
+        let traced = text(&out.stderr);
+        assert_eq!(
+            printed(out, target),
+            format!("{}\n{most}\n{most}\n", most - 1)
+        );
+        assert_eq!(
+            traced,
+            format!(
+                "[trace.shiki:3] ~0.0.to_bits() = {most}
+[trace.shiki:4] [most] = [{most}]
+[trace.shiki:4] Bits {{ raw: most, name: \"n\" }} = Bits {{ name: \"n\", raw: {most} }}
+[trace.shiki:5] Some(1) = Some(1)
+[trace.shiki:5] \"s\" = s
+"
+            ),
+            "{target}"
+        );
     }
 }

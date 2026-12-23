@@ -35,7 +35,7 @@ pub use run::{
     CoreMain, Executable, compile, compile_with_config, has_async_main, prepare_main,
     prepare_main_with_config,
 };
-pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
+pub use verify::{Declaration, INTERNAL, Verified, Violation, ViolationKind, internal, verify};
 pub(crate) use verify::{subst, successors};
 
 /// Pure lowering or eligibility failure, before execution has begun.

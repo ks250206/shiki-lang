@@ -150,10 +150,12 @@ fn main() effects { Console } {
     if let Some((params, _, _)) = ir.intrinsic(intrinsic) {
       if lower.yields(intrinsic, core(result)) {
         if params != args.iter().map(fn(t: Ty) { types.show(t) }).collect() { println("mismatch " + label + ", intrinsic " + intrinsic + ": " + params.join(", ")) }
+        // Core gives an intrinsic no effects at all.
+        if !types.is_empty_row(row) { println("mismatch " + label + ", intrinsic " + intrinsic + " has no effects") }
         println("intrinsic " + label)
         continue
       }
     }
-    println("absent " + types.head(receiver) + "." + name)
+    println("absent " + types.head(receiver) + "." + name + "\t" + label)
   }
 }

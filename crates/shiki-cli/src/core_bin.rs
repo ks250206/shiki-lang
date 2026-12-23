@@ -13,9 +13,18 @@ pub(super) fn decode(bytes: &[u8]) -> Result<super::Input> {
         bytes: bytes.strip_prefix(b"SHKC\x01").ok_or_else(invalid)?,
         depth: 0,
     };
-    let input = super::Input::deserialize(&mut r)?;
+    let mut input = super::Input::deserialize(&mut r)?;
     if !r.bytes.is_empty() {
         return Err(invalid());
+    }
+    // Tests break `main` behind the self-hosted verifier with this, to check
+    // how every route reports what only this verifier can see.
+    if std::env::var_os("SHIKI_TEST_CORE_FAULT").is_some_and(|v| v == "decoded-main-result") {
+        for f in &mut input.core.functions {
+            if matches!(f.signature.item.name.as_str(), "main" | "@::main") {
+                f.signature.result = super::ir::IrTy::Bool;
+            }
+        }
     }
     Ok(input)
 }

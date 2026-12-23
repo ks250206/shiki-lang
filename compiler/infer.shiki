@@ -2647,7 +2647,7 @@ fn shadowed_member(st: St, e: Expr, owner: Name, member: Name, args: Option[Arra
   }
 }
 
-fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
+pub fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
   all_bounds(proto.generics, proto.bounds)
 }
 
@@ -4215,6 +4215,15 @@ fn operator_impls(st: St, op: String, lhs: Ty) -> Result[Array[(Ty, Ty)], Proble
   Ok(found)
 }
 
+// Whether `v += w` on a value of `t` can only mean an operator trait.
+fn by_trait(t: Ty) -> Bool {
+  match t {
+    Ty.TyParam(_) => true,
+    Ty.TyNamed(q, _) => q != types.TUPLE && !q.starts_with("std.exact.") && units.dim(t) == "" && !types.is_numeric(t),
+    _ => false,
+  }
+}
+
 // `a op b` by an operator trait: the impl whose operand is exactly `b`.
 fn trait_binary(st: St, op: String, a: Ty, b: Ty, right: Int) -> Result[Option[(St, Ty)], Problem] {
   for (rhs, output) in operator_impls(st, op, res(st, a))? {
@@ -5369,7 +5378,9 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   let id = c[c.len() - 1]
   // `v += w` by an operator trait assigns `v + w`. Only the type of `w`
   // tells several impls apart.
-  let impls = if op == "=" { [] } else { operator_impls(st, op.replace("=", ""), resolved)? }
+  // Numbers, texts and quantities keep their own compound assignment, even
+  // where another impl of the operator is in scope.
+  let impls = if op == "=" || !by_trait(resolved) { [] } else { operator_impls(st, op.replace("=", ""), resolved)? }
   if !impls.is_empty() {
     let (st, b) = if impls.len() == 1 { expect(st, id, impls[0].0)? } else { expr(st, id)? }
     if b == Ty.TyNever {
@@ -5519,6 +5530,9 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     let t = res(st, operand)
     if contains_sync_handle(st.g, t) {
       return Err(invalid(st, site, "equality", t))
+    }
+    if mentions_dyn(st, t) {
+      return Err(fail(st, site, "SHK-T001", "equality is not defined for " + types.show(t) + ": a trait object promises no equality, so compare values returned by a trait method"))
     }
   }
   for (site, payload, marker) in st.messages {
