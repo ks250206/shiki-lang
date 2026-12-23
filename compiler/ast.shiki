@@ -283,7 +283,7 @@ fn type_list(items: Array[TypeExpr]) -> String {
   "[" + out.join(",") + "]"
 }
 
-fn type_text(t: TypeExpr) -> String {
+pub fn type_text(t: TypeExpr) -> String {
   match t.kind {
     TypeKind.Named(n, args) => {
       if n.text == "Quantity" && args.len() == 2 {

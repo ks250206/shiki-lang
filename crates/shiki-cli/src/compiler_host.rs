@@ -224,16 +224,41 @@ fn patched(key: &str, imports: &str, edits: &[(&str, &str)], helpers: &str) -> S
     format!("{header}\n{imports}{body}{helpers}")
 }
 
+macro_rules! patched {
+    ($key:expr, $($argument:expr),* $(,)?) => {{
+        static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SOURCE.get_or_init(|| patched($key, $($argument),*))
+    }};
+}
+const SCIENCE: &str = "import std.science\n";
+
+/// Modules that only `--target native` replaces (Issue #591). The Wasm and JS
+/// back ends run the CNN operations as Core intrinsics, and a WASI program
+/// has no science provider with the ONNX and safetensors codecs.
+pub fn native_source(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "std.eis" => patched!(key, SCIENCE, &[("Eis.", "science.eis_")], ""),
+        "std.ml" => patched!(key, SCIENCE, &[("Cnn.", "science.cnn_")], ""),
+        "std.nn" => patched!(
+            key,
+            SCIENCE,
+            &[("Cnn.batch(", "native_batch("), ("Cnn.", "science.cnn_")],
+            include_str!("providers/nn.shiki"),
+        ),
+        "std.safetensors" => patched!(
+            key,
+            SCIENCE,
+            &[("Safetensors.", "science.safetensors_")],
+            "",
+        ),
+        _ => return provider_source(key),
+    })
+}
+
 pub fn provider_source(key: &str) -> Option<&'static str> {
-    macro_rules! patched {
-        ($($argument:expr),* $(,)?) => {{
-            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            SOURCE.get_or_init(|| patched(key, $($argument),*))
-        }};
-    }
-    const SCIENCE: &str = "import std.science\n";
     Some(match key {
         "std.data" => patched!(
+            key,
             "import std.serde as dom\n",
             &[
                 ("Json.encode(df.columns)", "native_columns(df.columns)"),
@@ -242,6 +267,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             include_str!("providers/data.shiki"),
         ),
         "std.hdf5" => patched!(
+            key,
             "import std.time as time\n",
             &[
                 (
@@ -255,15 +281,17 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             include_str!("providers/hdf5.shiki"),
         ),
-        "std.netcdf" => patched!(SCIENCE, &[("SciFormat.", "science.")], ""),
-        "std.parquet" => patched!(SCIENCE, &[("SciFormat.", "science.")], ""),
+        "std.netcdf" => patched!(key, SCIENCE, &[("SciFormat.", "science.")], ""),
+        "std.parquet" => patched!(key, SCIENCE, &[("SciFormat.", "science.")], ""),
         "std.random" => patched!(
+            key,
             SCIENCE,
             &[("  Random.", "  science."), ("(Random.", "(science.")],
             ""
         ),
-        "std.tiff" => patched!(SCIENCE, &[("SciFormat.", "science.")], ""),
+        "std.tiff" => patched!(key, SCIENCE, &[("SciFormat.", "science.")], ""),
         "std.zarr" => patched!(
+            key,
             "import std.science\nimport std.compress as native_codecs\nimport std.path as native_path\n",
             &[
                 ("file.parent()", "native_path.parent(file)"),
@@ -292,6 +320,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         }
         "std.science" => include_str!("providers/science.shiki"),
         "std.ident" => patched!(
+            key,
             "import std.science\nimport std.bytes as native_text\n",
             &[
                 ("Digest.", "science.digest_"),
@@ -306,6 +335,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             slot.get_or_init(|| patched(key, "import std.ident\n", &[("Ident.", "ident.")], ""))
         }
         "std.uuid" => patched!(
+            key,
             "import std.ident\nimport std.bytes as native_text\n",
             &[
                 ("Ident.", "ident."),
@@ -318,6 +348,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             include_str!("providers/uuid.shiki"),
         ),
         "std.ai" => patched!(
+            key,
             "",
             &[
                 ("Ai.logits(", "native_logits("),
@@ -333,6 +364,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         ),
         // An array takes the same pushes at its end, and JavaScript has no Deque.
         "std.html" => patched!(
+            key,
             "",
             &[
                 ("Deque.new().push_back(parts[0])", "[parts[0]]"),
@@ -342,6 +374,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             "",
         ),
         "std.binary" => patched!(
+            key,
             "",
             &[
                 ("Deque[", "Array["),
@@ -351,17 +384,20 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             "",
         ),
         "std.email" => patched!(
+            key,
             "import std.bytes as native_text\n",
             &[("Bytes.", "native_text.")],
             "",
         ),
         "std.io" => patched!(
+            key,
             "import std.bytes as native_text\n",
             &[("Bytes.", "native_text.")],
             "",
         ),
-        "std.otp" => patched!("", &[("Bytes.", "bytes.")], ""),
+        "std.otp" => patched!(key, "", &[("Bytes.", "bytes.")], ""),
         "std.webformat" => patched!(
+            key,
             "import std.bytes as native_text\n",
             &[("Bytes.", "native_text.")],
             "",
@@ -402,12 +438,14 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),
         "std.hash" => patched!(
+            key,
             "import std.science\nimport std.wire\n",
             &[("Hash.", "native_"), ("Digest.", "science.digest_")],
             include_str!("providers/hash.shiki"),
         ),
         // The provider runs the interpreter's own code, with its limits.
         "std.image" => patched!(
+            key,
             SCIENCE,
             &[
                 ("Raster.", "science.raster_"),
@@ -419,6 +457,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             "",
         ),
         "std.nn" => patched!(
+            key,
             "",
             &[("Cnn.batch(", "native_batch(")],
             include_str!("providers/nn.shiki"),
@@ -522,7 +561,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 )
             })
         }
-        "std.time" => patched!(SCIENCE, &[("Calendar.", "science.calendar_")], ""),
+        "std.time" => patched!(key, SCIENCE, &[("Calendar.", "science.calendar_")], ""),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
@@ -615,10 +654,17 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
-        "Fs.read_text" if arg(0)?.starts_with("\0provider:") => {
-            let key = &arg(0)?[10..];
+        "Fs.read_text"
+            if arg(0)?.starts_with("\0provider:") || arg(0)?.starts_with("\0native:") =>
+        {
+            let (kind, key) = arg(0)?[1..].split_once(':').unwrap_or_default();
+            let facade = if kind == "native" {
+                native_source
+            } else {
+                provider_source
+            };
             vec![
-                provider_source(key)
+                facade(key)
                     .or_else(|| shiki_interpreter::standard_module(key))
                     .unwrap_or_default()
                     .into(),
@@ -1833,6 +1879,7 @@ mod tests {
         "std.crypto",
         "std.csv",
         "std.data",
+        "std.eis",
         "std.email",
         "std.exact",
         "std.hash",
@@ -1843,6 +1890,7 @@ mod tests {
         "std.image",
         "std.io",
         "std.linalg",
+        "std.ml",
         "std.nanoid",
         "std.netcdf",
         "std.nn",
@@ -1853,6 +1901,7 @@ mod tests {
         "std.random",
         "std.regex",
         "std.retry",
+        "std.safetensors",
         "std.serde",
         "std.sparse",
         "std.sync",
@@ -2116,7 +2165,7 @@ mod tests {
     fn provider_modules_keep_the_public_surface() {
         let replaced: Vec<_> = shiki_interpreter::all_standard_modules()
             .map(|(name, _)| name)
-            .filter(|name| super::provider_source(name).is_some())
+            .filter(|name| super::native_source(name).is_some())
             .collect();
         for name in &replaced {
             assert!(
@@ -2128,7 +2177,7 @@ mod tests {
         for name in REPLACED {
             let source = shiki_interpreter::standard_module(name)
                 .unwrap_or_else(|| panic!("{name} is not a standard module"));
-            let provider = super::provider_source(name)
+            let provider = super::native_source(name)
                 .unwrap_or_else(|| panic!("{name} has no replacement on Native Core"));
             let mut provided = surface(provider);
             if *name == "std.bytes" {

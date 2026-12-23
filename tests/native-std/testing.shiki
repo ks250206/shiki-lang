@@ -1,0 +1,13 @@
+import std.test
+
+fn run() -> Result[Unit, String] effects { Console } {
+  test.assert_eq_int(1 + 1, 2)?
+  test.assert_array_approx([0.1 + 0.2], [0.3], 1e-12)?
+  println((test.assert_eq_str("a", "b"), test.assert_contains("abc", "x"), test.assert_some(Some(3))?))
+  test.for_all_ints(1, 50, 0, 5, fn(x: Int) { x >= 0 && x < 5 })?
+  println(test.for_all_ints(1, 50, 0, 100, fn(x: Int) { x < 10 }))
+  println(test.for_all_floats_with(test.FloatPropertyOptions { seed: 2, cases: 9, low: 0.0, high: 1.0 }, fn(x: F64) { x < 1.0 }))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

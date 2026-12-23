@@ -469,19 +469,109 @@ fn native_stage0_explains_only_the_published_route() {
         "async fn main() effects { Async, Console } { let args = await Cli.args() }",
     )
     .unwrap();
-    let fallback = build("auto");
-    assert_eq!(fallback.status, 0, "{}", fallback.stderr);
+    // The default refuses the program where it stands, and leaves the last
+    // good build alone (ADR 0368).
+    let before = fs::read(&out).unwrap();
+    let refused = build("auto");
+    assert_eq!(refused.status, 1, "{}", refused.stderr);
+    assert_eq!(refused.stdout, "");
     assert_eq!(
-        route(&fallback),
-        ("auto", "legacy_fallback", Some("core_unsupported"))
+        route(&refused),
+        ("auto", "unsupported", Some("core_unsupported"))
     );
-    let note: Value = serde_json::from_str(&fallback.stderr).unwrap();
-    assert_eq!(note["code"], "SHK-B004");
-    assert_eq!(note["feature"], fallback.trace[0]["feature"]);
-    assert_eq!(note["span"], fallback.trace[0]["span"]);
-    assert_eq!(note["span"]["file"], src.to_str().unwrap());
-    assert!(fallback.stderr.contains("bundled runner"));
-    assert!(!fallback.stderr.contains("Cranelift"));
+    let d: Value = serde_json::from_str(&refused.stderr).unwrap();
+    assert_eq!(
+        (&d["severity"], &d["code"]),
+        (&"error".into(), &"SHK-B001".into())
+    );
+    assert_eq!(d["feature"], refused.trace[0]["feature"]);
+    assert_eq!(d["span"], refused.trace[0]["span"]);
+    assert_eq!(d["span"]["file"], src.to_str().unwrap());
+    assert!(d["span"]["endByte"].as_u64() > d["span"]["startByte"].as_u64());
+    assert!(!refused.stderr.contains("bundled runner"));
+    assert_eq!(fs::read(&out).unwrap(), before);
+}
+
+/// The magic at the start of the program that a bundled runner carries.
+fn bundled(path: &Path) -> bool {
+    let marker = b"SHIKI_BUNDLE_V1\0";
+    let bytes = fs::read(path).unwrap();
+    bytes.windows(marker.len()).any(|w| w == marker)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn only_an_explicit_legacy_build_bundles_the_runner() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = "async fn main() effects { Async, Console } { let args = await Cli.args(); println(args.unwrap().len()) }";
+    fs::write(root.join("main.shiki"), source).unwrap();
+    let out = root.join("app.exe");
+    let build = |extra: &[&str], env: &[(&str, &str)]| {
+        let _ = fs::remove_file(&out);
+        let mut args = vec![
+            "build",
+            "@",
+            "--frontend",
+            "stage0",
+            "--target",
+            "native",
+            "-o",
+        ];
+        args.push(out.to_str().unwrap());
+        args.extend(extra);
+        shiki(root, &args, env)
+    };
+    // Neither the default nor any other spelling of it publishes a file.
+    for (extra, env) in [
+        (&[][..], &[][..]),
+        (&["--pipeline", "auto"][..], &[][..]),
+        (&["--explain"][..], &[][..]),
+        (&[][..], &[("SHIKI_PIPELINE", "auto")][..]),
+        (&["--pipeline", "core"][..], &[][..]),
+    ] {
+        let run = build(extra, env);
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{extra:?}");
+        assert_eq!(route(&run).1, "unsupported", "{extra:?}");
+        let at = format!("{}:1:", root.join("main.shiki").display());
+        assert!(run.stderr.starts_with(&at), "{}", run.stderr);
+        assert!(run.stderr.contains("error[SHK-B001]: "), "{}", run.stderr);
+        assert!(!run.stderr.contains("SHK-B007"), "{}", run.stderr);
+        assert!(!out.exists(), "{extra:?} wrote a file");
+    }
+    for (extra, env) in [
+        (&["--pipeline", "legacy"][..], &[][..]),
+        (&[][..], &[("SHIKI_PIPELINE", "legacy")][..]),
+    ] {
+        let run = build(extra, env);
+        assert_eq!(run.status, 0, "{}", run.stderr);
+        assert_eq!(route(&run), ("legacy", "legacy", None));
+        assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+        assert!(run.stderr.starts_with("warning[SHK-B007]: "));
+        for part in ["deprecated", "drop the option", "shiki run"] {
+            assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
+        }
+        assert!(bundled(&out));
+        let app = Command::new(&out).output().unwrap();
+        assert_eq!(app.stdout, b"0\n", "{app:?}");
+        // One JSON object, and the build record stays alone on stdout.
+        let run = build(&[extra, &["--format=json"]].concat(), env);
+        let d: Value = serde_json::from_str(&run.stderr).unwrap();
+        assert_eq!(d["severity"], "warning");
+        assert_eq!(d["code"], "SHK-B007");
+        let record: Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(record["backend"], "native");
+    }
+    // Direct output has neither the warning nor the runner.
+    fs::write(
+        root.join("main.shiki"),
+        "fn main() effects { Console } { println(1) }",
+    )
+    .unwrap();
+    let run = build(&[], &[]);
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+    assert_eq!(route(&run), ("auto", "core", None));
+    assert!(!bundled(&out));
 }
 
 #[cfg(unix)]

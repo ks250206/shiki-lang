@@ -5,6 +5,7 @@ module driver
 // ir/prelude.shiki or an intrinsic. Report how each method is lowered and
 // every pair that disagrees. PRELUDE is appended by selfhost_core_verify.rs.
 
+import ast
 import infer
 import ir
 import lower
@@ -86,7 +87,9 @@ fn same(p: Ty, s: Ty, names: Names) -> Option[Names] {
 fn prelude_type(f: resolve.FnSig) -> Ty {
   // `WgOr[T]` traps in the caller.
   let result = match f.result { Ty.TyNamed("<prelude>.WgOr", args) => args[0], t => t }
-  Ty.TyFn(f.params, result, f.row)
+  // A bound such as `T: Default` adds a hidden last parameter for its type.
+  let written = f.function.signature.params.iter().filter(fn(p: ast.Param) { !p.name.text.starts_with("@") }).collect()
+  Ty.TyFn(f.params[0..<written.len()], result, f.row)
 }
 
 fn core(t: Ty) -> ir.Ty {

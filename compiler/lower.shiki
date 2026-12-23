@@ -61,12 +61,27 @@ fn parameter(cx: Context, i: Int) -> types.Ty {
   }
 }
 
+// The checker reads a value of a user type here as an Iterator: the type
+// and the item (`infer.iterated`).
+fn iterated(cx: Context, at: ir.Span) -> Option[(types.Ty, types.Ty)] {
+  if cx.p.coercions.is_empty() {
+    return None
+  }
+  match cx.p.coercions.get(hir.key(at)) {
+    Some((_, source, types.Ty.TyIter(item))) => Some((mono.instantiate(cx.p, source, cx.names, cx.args), mono.instantiate(cx.p, item, cx.names, cx.args))),
+    _ => None,
+  }
+}
+
 fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   for (node, _, t) in cx.given { if node == id {
     return Ok(t)
   }
   }
   let at = site(cx, id)
+  if let Some((_, item)) = iterated(cx, at) {
+    return Ok(types.Ty.TyIter(item))
+  }
   // A forwarded callback uses its instantiated row at the next call.
   if !cx.rows.is_empty() {
     if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[id].kind {
@@ -143,6 +158,17 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
 
 fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
   let at = hir.span(cx.file, n.span)
+  // The code generated for a binary layout has one position for each type,
+  // so two parameters of one type differ in their names only.
+  if n.span.start >= ir.SYNTHETIC {
+    let ps = cx.p.functions[cx.source].function.signature.params
+    let twins = ps.iter().filter(fn(p: ast.Param) { p.name.span == n.span }).count()
+    for (i, p) in ps.iter().enumerate() {
+      if p.name.text == n.text && i < s.locals.len() && (twins > 1 || p.name.span != n.span) {
+        return Ok(i)
+      }
+    }
+  }
   let key = cx.p.defs.get(hir.key(at)).unwrap_or(if n.text == "result" { -2 } else { -1 })
   // A mut parameter expands to a pattern binding followed by a mutable
   // shadow with the same source span. Only the innermost one is loop-carried.
@@ -501,8 +527,11 @@ fn complex_quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: Stri
   }
   let (s, z) = plain_complex(cx, s, at, source, vs[0])?
   match name {
+    // Unlike `Complex[F64].abs`, the evaluator rounds this one as `hypot`.
     "abs" => {
-      let (s, x) = prelude_apply(cx, s, at, "complex_abs", [complex], [z], types.Ty.TyF64)?
+      let (s, re) = emit(cx, s, at, Ty.F64, Op.Field(z, 0))?
+      let (s, im) = emit(cx, s, at, Ty.F64, Op.Field(z, 1))?
+      let (s, x) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.hypot", [re, im]))?
       with_unit(cx, s, at, t, x)
     },
     "arg" => prelude_apply(cx, s, at, "complex_arg", [complex], [z], types.Ty.TyF64),
@@ -946,14 +975,17 @@ fn payloads(cx: Context, t: types.Ty) -> Array[types.Ty] {
 
 // Whether a value of `t` holds a U64 whose bits Core carries as an Int. The
 // text of a value cannot see that. A native program has the record WgU64.
-fn hides_unsigned(cx: Context, t: types.Ty) -> Bool { !cx.p.table.native_user && unsigned_within(cx, t, []).0 }
+// Native code keeps the type of a U64, but an F16 or a BF16 is an F64 there.
+fn hides_carrier(cx: Context, t: types.Ty) -> Bool { carried_within(cx, t, if cx.p.table.native_user { [types.Ty.TyNarrow("F16"), types.Ty.TyNarrow("BF16")] } else { [types.Ty.TyFixed("U64")] }, []).0 }
 
-fn unsigned_within(cx: Context, t: types.Ty, seen: Array[types.Ty]) -> (Bool, Array[types.Ty]) {
+fn carried_within(cx: Context, t: types.Ty, carried: Array[types.Ty], seen: Array[types.Ty]) -> (Bool, Array[types.Ty]) {
+  if carried.contains(t) {
+    return (true, seen)
+  }
   match t {
-    types.Ty.TyFixed("U64") => return (true, seen),
     types.Ty.TyIter(_) | types.Ty.TyFn(_, _, _) => return (false, seen),
     // A generic function converted its parameter to a trait object.
-    types.Ty.TyParam(_) => return (cx.p.types.values().any(fn(u: types.Ty) { u == types.Ty.TyFixed("U64") }), seen),
+    types.Ty.TyParam(_) => return (cx.p.types.values().any(fn(u: types.Ty) { carried.contains(u) }), seen),
     types.Ty.TyDyn(_) if !seen.contains(t) => (),
     _ if types.parts(t).is_empty() && !cx.p.g.records.contains_key(types.show(t)) && !cx.p.g.enums.contains_key(types.show(t)) => return (false, seen),
     _ if seen.contains(t) => return (false, seen),
@@ -961,7 +993,7 @@ fn unsigned_within(cx: Context, t: types.Ty, seen: Array[types.Ty]) -> (Bool, Ar
   }
   let mut seen = seen.push(t)
   for part in payloads(cx, t) {
-    let (found, more) = unsigned_within(cx, part, seen)
+    let (found, more) = carried_within(cx, part, carried, seen)
     if found {
       return (true, more)
     }
@@ -3397,7 +3429,9 @@ fn trait_receiver(cx: Context, c: Array[Int]) -> String {
   if c.len() < 2 {
     return ""
   }
-  let owner = match cx.arena[c[0]].kind {
+  // `Conv[Int].conv(x)` names an instance; the checker has chosen its method.
+  let head = if cx.arena[c[0]].kind == Syntax.Expr(ExprKind.Index) { cx.arena[c[0]].children[0] } else { c[0] }
+  let owner = match cx.arena[head].kind {
     Syntax.Expr(ExprKind.Var(n)) => n,
     _ => return "",
   }
@@ -3495,7 +3529,14 @@ fn static_owner(cx: Context, s: State, id: Int, owner: Int, member: ast.Name) ->
     }
     return None
   }
-  let q = resolve.type_name(cx.p.g, cx.p.functions[cx.source].home, n.text)?
+  let q = match resolve.type_name(cx.p.g, cx.p.functions[cx.source].home, n.text) {
+    Some(q) => q,
+    None => {
+      // `Int.zero()` of a trait that a built-in type implements.
+      let t = types.named(n.text, [])
+      return if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == member.text && m.owner == infer.trait_owner(t) }) { Some(t) } else { None }
+    },
+  }
   if cx.p.table.traits.contains_key(q) {
     return None
   }
@@ -3517,6 +3558,8 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
     if m.member != name.text || wanted != "" && m.interface != wanted || m.owner != owner && !(m.owner == "" && resolve.interfaces(cx.p.g, owner).contains(m.interface)) { continue }
     let outer = if m.owner == "" { [receiver] } else { types.parts(receiver) }
     if f.generics.len() <= outer.len() || f.params.len() != vs.len() || f.asynchronous { continue }
+    // An impl for a longer tuple has more type parameters, not its method.
+    if owner == types.TUPLE && m.owner != "" && types.parts(f.params[0]).len() != outer.len() { continue }
     found = found.push((m, outer))
   }
   if found.is_empty() {
@@ -4092,6 +4135,10 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
   if member == "hash" && vs.len() == 1 && carried_width(cx, t).is_some() {
     return Ok(Some(prelude_apply(cx, s, at, "int_hash", [types.Ty.TyInt], vs, result)?))
   }
+  if member == "hash" && vs.len() == 1 && !has_prelude_method(cx, t, member) {
+    let (s, text) = text_of(cx, s, at, t, vs[0], false, Style { open: [], canonical: true })?
+    return Ok(Some(prelude_apply(cx, s, at, "text_hash", [types.Ty.TyString], [text], result)?))
+  }
   if ["min", "max", "clamp"].contains(member) && vs.len() > 1 && t != types.Ty.TyF64 && !has_prelude_method(cx, t, member) {
     return Ok(Some(prelude_apply(cx, s, at, "order_" + member, args, vs, result)?))
   }
@@ -4376,22 +4423,35 @@ fn append(cx: Context, s: State, at: ir.Span, out: Int, text: String) -> Out {
 }
 
 // Whether `value.text` shows a value of `t` as the language does. It
-// accepts data only, and it cannot see that an Int holds a U64.
+// accepts data only, and it cannot see that an Int holds a U64 or an F64 an F16.
 fn plain_text(cx: Context, at: ir.Span, t: types.Ty) -> Result[Bool, Problem] {
   let closed = mono.close(cx.p, t, at)?
-  if hides_unsigned(cx, t) {
+  if hides_carrier(cx, t) {
     return Ok(false)
   }
   Ok(!verify.opaque(cx.p.table.items, closed))
 }
 
-fn value_text(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Out { text_of(cx, s, at, t, value, false, []) }
+// How to write a value: as the language shows it, or as the canonical text
+// that `hash` reads (`hooks::canonical`). `open` holds the types around it.
+struct Style { open: Array[types.Ty], canonical: Bool }
+
+fn value_text(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Out { text_of(cx, s, at, t, value, false, Style { open: [], canonical: false }) }
 
 // The text of a value which holds an iterator, a function or a U64 is
 // built part by part, in the format of `value.text`. A part inside another
 // value quotes strings.
-fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: Bool, open: Array[types.Ty]) -> Out {
-  if plain_text(cx, at, t)? {
+fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: Bool, how: Style) -> Out {
+  if how.canonical {
+    let whole = t == types.Ty.TyInt || carried_width(cx, t).is_some()
+    let scalar = if whole { "int" } else if is_u64(cx, t) { "u64" } else { match t { types.Ty.TyBool => "bool", types.Ty.TyChar => "char", types.Ty.TyString => "string", types.Ty.TyUnit => "unit", _ => "" } }
+    if scalar == "unit" {
+      return Ok(cfg.emit(s, at, Ty.String, Op.Text("u;")))
+    }
+    if scalar != "" {
+      return prelude_apply(cx, s, at, scalar + "_hash_text", [if whole { types.Ty.TyInt } else { t }], [value], types.Ty.TyString)
+    }
+  } else if plain_text(cx, at, t)? {
     let quoted = nested && [types.Ty.TyString, types.Ty.TyChar].contains(t)
     if !quoted {
       return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
@@ -4404,36 +4464,41 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
     let (s, end) = emit(cx, s, at, Ty.Int, Op.CheckedSub(size, one))?
     return emit(cx, s, at, Ty.String, Op.Intrinsic("str.bytes", [text, one, end]))
   }
-  if open.contains(t) {
-    return Err(hir.reject(at, "text of a recursive value which holds a function or U64"))
+  if how.open.contains(t) {
+    return Err(hir.reject(at, if how.canonical { "hash of a recursive value" } else { "text of a recursive value which holds a function, U64 or F16" }))
   }
-  let open = open.push(t)
+  let how = Style { open: how.open.push(t), ..how }
   match t {
+    types.Ty.TyNarrow(w) => {
+      let (s, brain) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(w == "BF16")))
+      return prelude_apply(cx, s, at, "half_text", [types.Ty.TyF64, types.Ty.TyBool], [value, brain], types.Ty.TyString)
+    },
     types.Ty.TyIter(_) => return Ok(cfg.emit(s, at, Ty.String, Op.Text("<iterator>"))),
     types.Ty.TyFn(_, _, _) => return Ok(cfg.emit(s, at, Ty.String, Op.Text("<function>"))),
     types.Ty.TyFixed("U64") if cx.p.table.library => return unsigned_text(cx, s, at, value),
     types.Ty.TyFixed("U64") => return emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [value])),
-    types.Ty.TyArray(item) => return items_text(cx, s, at, item, value, "[", "]", open),
+    types.Ty.TyArray(item) => return items_text(cx, s, at, item, value, "[", "]", how),
     types.Ty.TySet(item) => {
       let (s, items) = prelude_apply(cx, s, at, "set_to_array", [t], [value], types.Ty.TyArray(item))?
-      return items_text(cx, s, at, item, items, "Set{", "}", open)
+      return items_text(cx, s, at, item, items, "Set{", "}", how)
     },
     types.Ty.TyMap(k, v) => {
       let entry = types.Ty.TyNamed(types.TUPLE, [k, v])
       let (s, items) = prelude_apply(cx, s, at, "map_items", [t], [value], types.Ty.TyArray(entry))?
-      return items_text(cx, s, at, entry, items, "Map{", "}", open)
+      return items_text(cx, s, at, entry, items, "Map{", "}", how)
     },
-    types.Ty.TyOption(item) => return variants_text(cx, s, at, [("None", []), ("Some", [item])], value, open),
-    types.Ty.TyResult(x, e) => return variants_text(cx, s, at, [("Ok", [x]), ("Err", [e])], value, open),
+    types.Ty.TyOption(item) => return variants_text(cx, s, at, [("None", []), ("Some", [item])], value, how),
+    types.Ty.TyResult(x, e) => return variants_text(cx, s, at, [("Ok", [x]), ("Err", [e])], value, how),
     types.Ty.TyNamed(q, args) => {
       if q == types.TUPLE {
         let mut fields: Array[(String, types.Ty)] = []
         for (i, a) in args.iter().enumerate() { fields = fields.push((i.to_string(), a)) }
-        return fields_text(cx, s, at, "", fields, value, open)
+        return fields_text(cx, s, at, "", fields, value, how)
       }
       if let Some(r) = cx.p.g.records.get(q) {
         let fields = r.fields.iter().map(fn(f: resolve.FieldInfo) { (f.name, types.substitute(f.ty, r.generics, args)) }).collect()
-        return fields_text(cx, s, at, r.source.name.text.split("@").last().unwrap(), fields, value, open)
+        let name = r.source.name.text
+        return fields_text(cx, s, at, if how.canonical { name } else { name.split("@").last().unwrap() }, fields, value, how)
       }
       if let Some(e) = cx.p.g.enums.get(q) {
         let mut variants: Array[(String, Array[types.Ty])] = []
@@ -4442,24 +4507,24 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
           for f in cx.p.g.variants.get(q + "." + tag).unwrap().fields { fields = fields.push(types.substitute(f, e.generics, args)) }
           variants = variants.push((tag, fields))
         }
-        return variants_text(cx, s, at, variants, value, open)
+        return variants_text(cx, s, at, variants, value, how)
       }
     },
     _ => (),
   }
-  Err(hir.reject(at, "text of a value which holds a function or U64"))
+  Err(hir.reject(at, "text of a value which holds a function, U64 or F16"))
 }
 
 // The items of an array between two brackets. The entries of a map are
 // pairs, shown as `key: value`.
-fn items_text(cx: Context, initial: State, at: ir.Span, item: types.Ty, items: Int, first: String, last: String, open: Array[types.Ty]) -> Out {
+fn items_text(cx: Context, initial: State, at: ir.Span, item: types.Ty, items: Int, first: String, last: String, how: Style) -> Out {
   let ty = mono.close(cx.p, item, at)?
   let (s, len) = cfg.emit(initial, at, Ty.Int, Op.Length(items))
   let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
   let (s, one) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(1)))
   let (s, head) = cfg.emit(s, at, Ty.String, Op.Text(first))
   let (s, none) = cfg.emit(s, at, Ty.String, Op.Text(""))
-  let (s, comma) = cfg.emit(s, at, Ty.String, Op.Text(", "))
+  let (s, comma) = cfg.emit(s, at, Ty.String, Op.Text(if how.canonical { "" } else { ", " }))
   let header = s.blocks.len()
   let i = s.next
   let s = cfg.block(s, at, [ir.Definition { id: i, ty: Ty.Int, span: at }, ir.Definition { id: i + 1, ty: Ty.String, span: at }, ir.Definition { id: i + 2, ty: Ty.String, span: at }])
@@ -4474,15 +4539,15 @@ fn items_text(cx: Context, initial: State, at: ir.Span, item: types.Ty, items: I
       let k = pair[0]
       let v = pair[1]
       let (s, key) = cfg.emit(s, at, mono.close(cx.p, k, at)?, Op.Field(value, 0))
-      let (s, text) = text_of(cx, s, at, k, key, true, open)?
+      let (s, text) = text_of(cx, s, at, k, key, true, how)?
       let (s, out) = emit(cx, s, at, Ty.String, Op.Concat(out, text))?
       let (s, out) = append(cx, s, at, out, ": ")?
       let (s, x) = cfg.emit(s, at, mono.close(cx.p, v, at)?, Op.Field(value, 1))
-      let (s, text) = text_of(cx, s, at, v, x, true, open)?
+      let (s, text) = text_of(cx, s, at, v, x, true, how)?
       emit(cx, s, at, Ty.String, Op.Concat(out, text))?
     },
     _ => {
-      let (s, text) = text_of(cx, s, at, item, value, true, open)?
+      let (s, text) = text_of(cx, s, at, item, value, true, how)?
       emit(cx, s, at, Ty.String, Op.Concat(out, text))?
     },
   }
@@ -4491,7 +4556,7 @@ fn items_text(cx: Context, initial: State, at: ir.Span, item: types.Ty, items: I
   append(cx, State { current: run + 1, locals: initial.locals, ..s }, at, i + 1, last)
 }
 
-fn variants_text(cx: Context, initial: State, at: ir.Span, variants: Array[(String, Array[types.Ty])], value: Int, open: Array[types.Ty]) -> Out {
+fn variants_text(cx: Context, initial: State, at: ir.Span, variants: Array[(String, Array[types.Ty])], value: Int, how: Style) -> Out {
   let first = initial.blocks.len()
   let dest = first + variants.len()
   let start = initial.current
@@ -4508,23 +4573,25 @@ fn variants_text(cx: Context, initial: State, at: ir.Span, variants: Array[(Stri
   for (i, v) in variants.iter().enumerate() {
     let (name, fields) = v
     let params = s.blocks[first + i].params
+    // A variant that several enums of a module declare is `Enum@Variant`.
+    let shown = name.split("@").last().unwrap()
     // A variant with named fields holds one record, which shows the name.
     let named = match fields.get(0) { Some(types.Ty.TyNamed(q, _)) if fields.len() == 1 => q.split(".").last().unwrap().contains("@") && cx.p.g.records.contains_key(q), _ => false }
-    let (next, head) = cfg.emit(State { current: first + i, locals: initial.locals, ..s }, at, Ty.String, Op.Text(if named { "" } else if fields.is_empty() { name } else { name + "(" }))
+    let (next, head) = cfg.emit(State { current: first + i, locals: initial.locals, ..s }, at, Ty.String, Op.Text(if how.canonical { "v" + name + "(" } else if named { "" } else if fields.is_empty() { shown } else { shown + "(" }))
     s = next
     let mut out = head
     for (j, t) in fields.iter().enumerate() {
-      if j > 0 {
+      if j > 0 && !how.canonical {
         let (next, joined) = append(cx, s, at, out, ", ")?
         s = next
         out = joined
       }
-      let (next, text) = text_of(cx, s, at, t, params[j].id, true, open)?
+      let (next, text) = text_of(cx, s, at, t, params[j].id, true, how)?
       let (next, joined) = emit(cx, next, at, Ty.String, Op.Concat(out, text))?
       s = next
       out = joined
     }
-    if !fields.is_empty() && !named {
+    if how.canonical || !fields.is_empty() && !named {
       let (next, joined) = append(cx, s, at, out, ")")?
       s = next
       out = joined
@@ -4535,32 +4602,35 @@ fn variants_text(cx: Context, initial: State, at: ir.Span, variants: Array[(Stri
 }
 
 // Named fields are shown in the order of their names.
-fn fields_text(cx: Context, s: State, at: ir.Span, name: String, fields: Array[(String, types.Ty)], value: Int, open: Array[types.Ty]) -> Out {
+fn fields_text(cx: Context, s: State, at: ir.Span, name: String, fields: Array[(String, types.Ty)], value: Int, how: Style) -> Out {
   let positional = fields.iter().all(fn(f: (String, types.Ty)) { f.0 == "@inner" || f.0.to_int().is_some() })
   let mut order: Array[Int] = []
   for i in 0..<fields.len() { order = order.push(i) }
   if !positional { order = order.sort_by_key(fn(i: Int) { fields[i].0 }) }
-  let (s, head) = cfg.emit(s, at, Ty.String, Op.Text(name + if fields.is_empty() && name != "" { " {}" } else if positional { "(" } else { " { " }))
+  // The interpreter holds a tuple as a variant.
+  let tuple = how.canonical && name == ""
+  let first = if tuple { "v@tuple(" } else if how.canonical { "r" + name + "{" } else { name + if fields.is_empty() && name != "" { " {}" } else if positional { "(" } else { " { " } }
+  let (s, head) = cfg.emit(s, at, Ty.String, Op.Text(first))
   let mut s = s
   let mut out = head
   for (k, i) in order.iter().enumerate() {
     let (label, t) = fields[i]
-    let lead = (if k > 0 { ", " } else { "" }) + if positional { "" } else { label + ": " }
+    let lead = if tuple { "" } else if how.canonical { label + "=" } else { (if k > 0 { ", " } else { "" }) + if positional { "" } else { label + ": " } }
     if lead != "" {
       let (next, joined) = append(cx, s, at, out, lead)?
       s = next
       out = joined
     }
     let (next, x) = cfg.emit(s, at, mono.close(cx.p, t, at)?, Op.Field(value, i))
-    let (next, text) = text_of(cx, next, at, t, x, true, open)?
+    let (next, text) = text_of(cx, next, at, t, x, true, how)?
     let (next, joined) = emit(cx, next, at, Ty.String, Op.Concat(out, text))?
     s = next
     out = joined
   }
-  if fields.is_empty() && name != "" {
+  if fields.is_empty() && name != "" && !how.canonical {
     return Ok((s, out))
   }
-  append(cx, s, at, out, if positional { ")" } else { " }" })
+  append(cx, s, at, out, if how.canonical && !tuple { "}" } else if tuple || positional { ")" } else { " }" })
 }
 
 fn render_field(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty, spec: String) -> Out {
@@ -4864,7 +4934,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       // The trace shows Core values, where a U64 is an Int. Build its text
       // here and make it a part of the label.
       let source = if vs.is_empty() { types.Ty.TyUnit } else { inferred(cx, cx.arena[id].children[0])? }
-      let (ready, shown) = if hides_unsigned(cx, source) {
+      let (ready, shown) = if hides_carrier(cx, source) {
         let (ready, text) = value_text(cx, ready, at, source, vs[0])?
         let (ready, line) = emit(cx, ready, at, Ty.String, Op.Concat(prefix, text))?
         (ready, [line])
@@ -4999,14 +5069,21 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     let row = mono.row(cx.p, f, jobs[index].rows, at)?
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, row))
   }
-  if cx.p.table.native_user && target.is_none() && vs.len() == 1 && (n.text == "@parse" || n.text.ends_with("@try_from")) {
+  if cx.p.table.native_user && target.is_none() && vs.len() == 1 && (n.text.ends_with("@parse") || n.text.ends_with("@try_from")) {
     if let types.Ty.TyResult(inner, types.Ty.TyString) = result {
-      if let Some(value) = number_read(cx, s, id, inner, n.text == "@parse", vs[0], result)? {
+      if let Some(value) = number_read(cx, s, id, inner, n.text.ends_with("@parse"), vs[0], result)? {
         return Ok(value)
       }
     }
   }
-  if target.is_none() && n.text == "@parse" && vs.len() == 1 && cx.p.table.ids.contains_key("<prelude>.WgOr") {
+  if cx.p.table.native_user && target.is_none() && n.text.ends_with("@parse") && vs.len() == 1 {
+    if let types.Ty.TyResult(inner, _) = result {
+      if cx.p.methods.iter().any(fn(m: hir.Method) { m.interface == "Parse" && m.owner == infer.trait_owner(inner) }) {
+        return dispatch_in(cx, s, inner, "parse", "Parse", any_method(), vs, ty, at)
+      }
+    }
+  }
+  if target.is_none() && n.text.ends_with("@parse") && vs.len() == 1 && cx.p.table.ids.contains_key("<prelude>.WgOr") {
     if let types.Ty.TyResult(inner, _) = result {
       let s_val = vs[0]
       let build_err = fn(st: State, label: String) -> Out {
@@ -5100,7 +5177,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       let arg = if vs.len() == 1 { inferred(cx, cx.arena[id].children[0])? } else { types.Ty.TyString }
       let (s, vs) = match if vs.len() == 1 { displayed(cx, s, at, arg, vs[0])? } else { None } {
         Some((s, text)) => (s, [text]),
-        None => if vs.len() == 1 && hides_unsigned(cx, arg) {
+        None => if vs.len() == 1 && hides_carrier(cx, arg) {
           let (s, text) = value_text(cx, s, at, arg, vs[0])?
           (s, [text])
         } else { (s, vs) },
@@ -5892,7 +5969,7 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
 fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Result[(ir.Function, Array[mono.Job]), Problem] {
   let at = site(cx, info.id)
   let e = cx.arena[info.id]
-  let raw_fn = inferred(cx, info.id)?
+  let raw_fn = if info.output == types.Ty.TyUnit { inferred(cx, info.id)? } else { info.output }
   let (inputs, result, row) = match mono.close(cx.p, raw_fn, at)? {
     Ty.Function(ps, r, eff) => (ps, r, eff),
     _ => return Err(hir.reject(at, "lambda")),
@@ -7479,6 +7556,12 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     return Ok((initial, v))
   }
   }
+  if !cx.given.iter().any(fn(g: (Int, Int, types.Ty)) { g.0 == id }) {
+    if let Some((source, item)) = iterated(cx, site(cx, id)) {
+      let (s, v) = expr(Context { given: cx.given.push((id, -1, source)), ..cx }, initial, id)?
+      return if s.current < 0 { Ok((s, v)) } else { user_iterator(cx, s, id, v, source, item) }
+    }
+  }
   let (s, v) = if optional_access(cx, id) { access_payload(cx, initial, id)? } else { raw_expr(cx, initial, id)? }
   if s.current >= 0 && !cx.p.coercions.is_empty() {
     let at = site(cx, id)
@@ -7487,6 +7570,34 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     }
   }
   Ok((s, v))
+}
+
+// The Iterator over `v`, whose type implements IntoIterator or Iterator. The
+// latter pulls each item with the `next` of the user.
+fn user_iterator(cx: Context, s: State, id: Int, v: Int, source: types.Ty, item: types.Ty) -> Out {
+  let at = site(cx, id)
+  let out = types.Ty.TyIter(item)
+  if let Ok((s, i)) = method(cx, s, source, "into_iter", "IntoIterator", any_method(), at) {
+    return emit(cx, s, at, mono.close(cx.p, out, at)?, Op.Call(ir.Callee.Direct(i), [v], ir.pure()))
+  }
+  let (s, next) = method(cx, s, source, "next", "Iterator", any_method(), at)?
+  let step = types.function([source], types.Ty.TyOption(types.tuple([item, source])))
+  let target = mono.Target.Function(next)
+  let mut index = s.jobs.len()
+  for i in 0..<s.jobs.len() {
+    if let Some(info) = s.jobs[i].lifted { if info.target == target && info.output == step { index = i } }
+  }
+  let mut jobs = s.jobs
+  if index == jobs.len() {
+    if index >= mono.MAX_INSTANCES {
+      return Err(hir.reject(at, "instance limit"))
+    }
+    let info = mono.Lift { id, target, captures: [], output: step, row: ir.pure() }
+    jobs = jobs.push(mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.args, lifted: Some(info) })
+  }
+  let (s, env) = emit(cx, State { jobs, ..s }, at, Ty.Environment(index), Op.Environment(index, []))?
+  let (s, f) = emit(cx, s, at, mono.close(cx.p, step, at)?, Op.Closure(index, env))?
+  prelude_apply(cx, s, at, "iter_unfold", [source, step], [v, f], out)
 }
 
 // The generic function that `id` or `id[String]` names, or -1.
@@ -7722,6 +7833,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return dispatch_in(cx, s, inferred(cx, c[1])?, n.text, owner, call_pick(cx, id, n, c[1..<c.len()]), vs, t, at)
     },
+    // A lemma call is a proof step. Nothing of it runs (ADR 0089).
+    ExprKind.Call(n) if cx.p.functions.get(callee(cx, n).unwrap_or(-1)).is_some_and(fn(f: resolve.FnSig) { f.function.is_lemma }) => return unit_value(initial, at),
     ExprKind.Call(n) if cx.p.table.native_user && ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return stop(cx, initial, at, n.text, c),
     ExprKind.Field(n) if n.text == "@inner" && cx.p.table.native_user => {
       // The getter's nodes share one span: take the types from its signature.
@@ -7747,7 +7860,6 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return dispatch_in(cx, s, owner, n.text, "", Pick { site: hir.key(hir.span(cx.file, n.span)), result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)
     },
-    ExprKind.Method(n) if ["zip", "chain"].contains(n.text) && c.len() == 2 && match (inferred(cx, c[0]), inferred(cx, c[1])) { (Ok(types.Ty.TyIter(_)), Ok(types.Ty.TyNamed(_, _))) => true, _ => false } => return Err(hir.reject(at, "a user iterator as the argument of " + n.text)),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
     ExprKind.Binary("in") if cx.p.table.native_user => return membership(cx, initial, id, c[0], c[1]),
@@ -7861,6 +7973,17 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       if n.text == "into" && c.len() == 1 && cx.p.table.native_user {
         if let Some(value) = lossless(cx, s, at, inferred(cx, c[0])?, inferred(cx, id)?, vs[0])? {
           return Ok(value)
+        }
+      }
+      if n.text == "try_into" && c.len() == 1 && cx.p.table.native_user {
+        let result = inferred(cx, id)?
+        if let types.Ty.TyResult(inner, _) = result {
+          if let Some(value) = number_read(cx, s, id, inner, false, vs[0], result)? {
+            return Ok(value)
+          }
+        }
+        if let Some(source) = converter(cx, at, "try_from", inferred(cx, c[0])?, result)? {
+          return convert_with(cx, s, at, source, vs[0])
         }
       }
       if n.text == "into" && c.len() == 1 && !(types.is_numeric(inferred(cx, c[0])?) && types.is_numeric(inferred(cx, id)?)) {
@@ -7992,6 +8115,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Index if inferred(cx, c[0])? == types.Ty.TyStrView => {
       return prelude_apply(cx, s, site(cx, c[1]), "strview_at", [types.Ty.TyStrView, types.Ty.TyInt], vs, types.Ty.TyChar)
+    },
+    ExprKind.Index if match inferred(cx, c[0])? { types.Ty.TyNamed(_, _) => true, _ => false } => {
+      let receiver = inferred(cx, c[0])?
+      return dispatch_in(cx, s, receiver, "index", "Index", operator_pick(receiver, inferred(cx, c[1])?), vs, t, at)
     },
     ExprKind.Index => return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1])),
     // A bound or a trait object decides before any builtin or intrinsic
@@ -8289,7 +8416,7 @@ pub fn reachable(p: hir.Package, root: String) -> Result[ir.Program, Problem] {
 
 fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem] {
   for m in p.g.modules {
-    if !m.program.bitfields.is_empty() {
+    if !p.table.native_user && !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
     }
   }

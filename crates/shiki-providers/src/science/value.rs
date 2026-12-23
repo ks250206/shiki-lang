@@ -79,6 +79,15 @@ pub mod array {
         Bytes(Dense),
         List(Vec<Value>),
     }
+    impl std::ops::Deref for Buffer {
+        type Target = [Value];
+        fn deref(&self) -> &[Value] {
+            let Self::List(items) = self else {
+                unreachable!("an array of arrays is a list")
+            };
+            items
+        }
+    }
     impl Buffer {
         pub fn packed(kind: Kind, data: Vec<u64>) -> Self {
             Self::Packed(Packed { kind, data })
@@ -131,6 +140,7 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             Literal::Int(n) => out.extend(n.to_le_bytes()),
             Literal::Float(x) => out.extend(x.to_bits().to_le_bytes()),
             Literal::Bool(b) => out.push((*b).into()),
+            Literal::Unit => {}
             Literal::String(s) => {
                 out.extend((s.len() as u64).to_le_bytes());
                 out.extend(s.as_bytes());

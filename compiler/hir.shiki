@@ -206,7 +206,11 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       for d in tr.defaults {
         let member = d.signature.name.text
         methods = methods.push(Method { owner: "", interface, member, source: functions.len(), arguments: [] })
-        functions = functions.push(resolve.signature(c.g, home, interface + "." + member, [], d)?)
+        // A body that names a parameter of its trait has a copy in each impl
+        // (parser.instantiated). No call reaches this one then.
+        let outer = resolve.generic_names(tr.generics)
+        let sig = resolve.signature(c.g, home, interface + "." + member, outer, d)?
+        functions = functions.push(resolve.FnSig { generics: sig.generics.iter().filter(fn(n: String) { !outer.contains(n) }).collect(), ..sig })
       }
     }
   }

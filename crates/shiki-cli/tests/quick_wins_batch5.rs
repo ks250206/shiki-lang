@@ -1,6 +1,9 @@
 //! Cross-target regression tests for Batch 5 fixes:
 //! #274, #291, #293, #294, #296, #297, #298, #310, #317, #323, #327, #418, #419.
 
+// The CLI of these tests has no Stage 2, so their native builds ask for the
+// deprecated bundle of the interpreter (ADR 0368). Machine code is compared
+// with the interpreter by scripts/native_aot.py and the selfhost_* suites.
 use std::{
     fs,
     process::{Command, Output},
@@ -39,6 +42,8 @@ fn run_native(dir: &std::path::Path, src: &std::path::Path, name: &str) -> Strin
         src.to_str().unwrap(),
         "--target",
         "native",
+        "--pipeline",
+        "legacy",
         "-o",
         bin.to_str().unwrap(),
     ]);
@@ -155,6 +160,8 @@ async fn main() effects { Async, Console } {
         src.to_str().unwrap(),
         "--target",
         "native",
+        "--pipeline",
+        "legacy",
         "-o",
         bin.to_str().unwrap(),
     ]);
@@ -232,6 +239,8 @@ async fn main() effects { Async, Network, Console } {
         raw.to_str().unwrap(),
         "--target",
         "native",
+        "--pipeline",
+        "legacy",
         "-o",
         bin.to_str().unwrap(),
     ]);
@@ -267,6 +276,8 @@ async fn main() effects { Async, Network, Console } {
         mixed.to_str().unwrap(),
         "--target",
         "native",
+        "--pipeline",
+        "legacy",
         "-o",
         mixed_bin.to_str().unwrap(),
     ]);

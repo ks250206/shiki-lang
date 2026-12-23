@@ -33,7 +33,7 @@ fn main() effects { Console } {
    │  ├─ wasip2  → WASI Preview 2 component
    │  └─ wasm-gc → WasmGC module + ES host
    ├─ js → transpile → standalone ES module (+ optional WebGPU)
-   └─ fallback (native / wasm) → runner + source
+   └─ fallback (wasm only) → runner + source
 ```
 
 ネイティブ AOT では、システムのリンカーが Cranelift のオブジェクトと C99 ランタイム `shiki-rt` をリンクします。拡張標準ライブラリが必要な場合は Unix なら `libshiki_providers.a`、MSVC なら `shiki_providers.lib` もリンクします。Preview 1 の直接出力では必要に応じてリアクター `shiki_providers.wasm` をモジュールに組み込みます。これらの[ビルド済みプロバイダー](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md)は CLI に同梱されています。Preview 1 の直接出力を実行するには、GC・関数参照・例外を有効にした Wasmtime 51 以降を使います。
@@ -53,15 +53,36 @@ shiki build square.shiki --target native --pipeline auto --explain
 SHIKI_PIPELINE_TRACE=routes.jsonl shiki build square.shiki --target native --pipeline core
 ```
 
-ネイティブ実行ファイルと Preview 1 モジュールでは、既定の `auto` は直接出力を試み、プログラムが直接出力の対応範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。型エラーがあればビルドは失敗します。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。ネイティブビルドでは `--explain` で経路を表示し、`SHIKI_PIPELINE_TRACE` で指定したファイルに JSON を 1 行ずつ追記できます。この記録はすべてのターゲットで使え、ビルドの内容には影響しません。
+`shiki build --target native` は、既定で機械語だけの実行ファイルを作ります。インタプリタもソース本文も入りません。直接出力の対応範囲を超えたプログラムは、位置を示す `SHK-B001` でビルドを止め、ファイルを書きません（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）。型エラーなど、プログラム自体の誤りは `shiki check` と同じ診断になります。`--pipeline core` は同じ経路を明示する指定で、`--explain` は選んだ経路を表示します。`SHIKI_PIPELINE_TRACE` で指定したファイルには、経路が JSON で 1 行ずつ追記されます。この記録はすべてのターゲットで使え、ビルドの内容には影響しません。
+
+```text title="対応範囲を超えたとき"
+$ shiki build wide.shiki --target native
+wide.shiki:2:11: error[SHK-B001]: unsupported Core I128
+```
+
+開発中の実行、`@test`、証明には、これまでどおり `shiki run`・`shiki test`・`shiki prove` を使います。これらは参照実装のインタプリタで動くため、`SHK-B001` になるプログラムも実行できます。
+
+Preview 1 モジュール（`--target wasm`）の `auto` は、直接出力の範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。
 
 ネイティブの Core 経路では、明示した `const N: Nat` 引数ごとに関数を具体化し、異なるテンソルの次元を区別します。`a ?? b` は `a` を一度だけ評価し、`None` のときだけ `b` を評価します。両辺が `Option[Int]` なら結果も `Option[Int]` です。`a` が `Option[Option[Int]]` の `Some(None)` で、`b` が `Option[Int]` なら、`b` を評価せずに `None` を返します。文字列の接頭辞、構造体、名前付きフィールドを持つ列挙型のバリアントにはガード付きパターンが使えます。ガードが偽なら、対象の式を評価し直さずに次の腕へ進みます。
 
 Preview 1 の同梱実行系は `shiki.wasm` です。パッケージ化の前に `check_bundle(wasm=true)` が、プログラム内で処理されずホストに届く `Fs`・`Http`・`Sql` などの呼び出しを拒否します。Preview 1 の直接出力では許可されたディレクトリを使えます。[Preview 2 と WasmGC](../../reference/targets/) は AOT 専用で、実行系の同梱には切り替わりません。
 
-実行系を同梱した成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。ネイティブ版は `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
+実行系を同梱した成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。Preview 1 を直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
 
-[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) ではネイティブビルドの主経路を Stage 2 に移し、性能を改善しました。[計測結果](https://github.com/ks250206/shiki-lang/blob/main/benchmarks/native/phase-12.ja.md)に、変更前・Go・CPython との比較と、まだ遅い処理をまとめています。[Phase 13](https://github.com/ks250206/shiki-lang/issues/582) の目標は、ネイティブ AOT からインタプリタへの依存をなくし、既定の自動フォールバックを段階的に廃止することです。
+### インタプリタを同梱する方式は非推奨
+
+`shiki build --target native --pipeline legacy` は、以前の版と同じく、インタプリタとソース本文を 1 つの実行ファイルにまとめます。次の版で廃止する予定のため、ビルドのたびに警告 `SHK-B007` を表示します。`SHIKI_PIPELINE=legacy` を設定した場合も同じです。
+
+ビルドが `SHK-B001` で止まるようになったときは、次の順に対応してください。
+
+1. 診断が示す位置の機能を、対応している書き方に変えます。例えば `I128` は `Int` か `std.exact` の `BigInt`、`EnumSet` は `Set` に置き換えられます。
+2. 配布が不要なら `shiki run` で実行します。
+3. すぐに書き換えられない場合に限り `--pipeline legacy` を付け、対応してほしい機能を [Issue](https://github.com/ks250206/shiki-lang/issues) で知らせてください。
+
+ネイティブの実行ファイルと、同梱した実行ファイルは、どちらも `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。
+
+[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) ではネイティブビルドの主経路を Stage 2 に移し、性能を改善しました。[計測結果](https://github.com/ks250206/shiki-lang/blob/main/benchmarks/native/phase-12.ja.md)に、変更前・Go・CPython との比較と、まだ遅い処理をまとめています。[Phase 13](https://github.com/ks250206/shiki-lang/issues/582) では、既定のネイティブビルドからインタプリタへの自動の切り替えを廃止しました。実行ファイルの大きさ、起動時間、ビルド時間、実行時間の比較は [ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md) にあります。
 
 ## GPU と WebGPU
 
@@ -112,7 +133,7 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` の出力は Cranelift だけが扱います。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
 
-`--target native --pipeline core` では、次の基本操作も Stage 2 がそのまま変換します。結果、診断の文面と位置はインタプリタと同じです（[ADR 0362](https://github.com/ks250206/shiki-lang/blob/main/specification/0362-native-basic-operations.md)）。ただし、構造体や列挙型をキーに含む `Map`・`Set` の並びは異なります。インタプリタはバリアント名とフィールド名の順、ネイティブは宣言の順に比べます。`keys()`・`values()`・`for` と表示の順序に影響します。どちらの実行方法でも同じ順序が必要なら、`Int` や `String` をキーにするか、結果を整列してください（[#591](https://github.com/ks250206/shiki-lang/issues/591) で扱います）。
+ネイティブビルドでは、次の基本操作も Stage 2 がそのまま変換します。結果、`Map`・`Set` の並び、診断の文面と位置はインタプリタと同じです（[ADR 0362](https://github.com/ks250206/shiki-lang/blob/main/specification/0362-native-basic-operations.md)）。
 
 - `Int` の `**`・`gcd`・`clamp`・`checked_*` などと、`F64` の数学関数。
 - `U8`〜`U64` と `I8`〜`I32` の範囲検査付き演算、単位付きの数と複素数の演算、`std.exact` の演算子。

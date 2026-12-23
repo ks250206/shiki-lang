@@ -1,0 +1,13 @@
+import std.mqtt
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println((mqtt.topic_matches("lab/+/temp", "lab/a/temp")?, mqtt.topic_matches("lab/#", "home/x")?, mqtt.validate_topic_name("a/#")))
+  let size = mqtt.encode_remaining_length(321)?
+  println((size, mqtt.decode_remaining_length(size, 0)?))
+  println((mqtt.qos_level(mqtt.AtLeastOnce), mqtt.decode_connack_code(5) == mqtt.NotAuthorized))
+  let ping = mqtt.encode_packet(mqtt.PingReq)?
+  println((ping, mqtt.decode_packet(ping, 100)?.1, mqtt.decode_packet([255, 1], 100).is_err()))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

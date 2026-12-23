@@ -134,6 +134,41 @@ typedef struct {
 } Pending;
 static SHIKI_TLS Pending pending;
 
+// How to grant an operation that the policy denied. The CLI appends the same
+// text to a diagnostic (permission_hint in crates/shiki-cli/src/main.rs).
+static const char *permission_hint(const char *msg, size_t len) {
+    static const char DENIED[] = "permission denied: ";
+    static const struct { const char *family, *hint; } HINTS[] = {
+        {"Fs", "; pass --policy FILE with files.root and files.allow"},
+        {"FileLines", "; pass --policy FILE with files.root and files.allow"},
+        {"CsvRecords", "; pass --policy FILE with files.root and files.allow"},
+        {"Hdf5", "; pass --policy FILE with files.root and files.allow"},
+        {"Image", "; pass --policy FILE with files.root and files.allow"},
+        {"Env", "; pass --policy FILE with environment"},
+        {"Process", "; pass --policy FILE with processes"},
+        {"Http", "; pass --policy FILE with network"},
+        {"Tcp", "; pass --policy FILE with network"},
+        {"Udp", "; pass --policy FILE with network"},
+        {"Dns", "; pass --policy FILE with network"},
+        {"HTTP", "; pass --policy FILE with network"},
+        {"TLS", "; pass --policy FILE with network"},
+        {"WebSocket", "; pass --policy FILE with network"},
+        {"Http3", "; pass --policy FILE with network"},
+    };
+    const size_t skip = sizeof DENIED - 1;
+    for (size_t i = 0; i + skip <= len; ++i) {
+        if (memcmp(msg + i, DENIED, skip)) continue;
+        msg += i + skip;
+        len -= i + skip;
+        size_t n = 0;
+        while (n < len && msg[n] != '.' && msg[n] != ' ') ++n;
+        for (size_t k = 0; k < sizeof HINTS / sizeof *HINTS; ++k)
+            if (strlen(HINTS[k].family) == n && !memcmp(HINTS[k].family, msg, n)) return HINTS[k].hint;
+        return "; grant it with --policy FILE";
+    }
+    return "";
+}
+
 static U fail(Counts *counts, U count, U id, const Location *loc, const char *code, const char *msg, size_t len) {
     if (failed) return 1;
     failed = 1;
@@ -153,10 +188,13 @@ static U fail(Counts *counts, U count, U id, const Location *loc, const char *co
     } else {
         snprintf(pending.code, sizeof pending.code, "%s", code);
     }
-    pending.message = rt_malloc(counts, len ? len : 1);
+    const char *hint = permission_hint(msg, len);
+    size_t extra = strlen(hint);
+    pending.message = rt_malloc(counts, len + extra ? len + extra : 1);
     if (pending.message) {
         rt_copy(counts, pending.message, msg, len);
-        pending.len = len;
+        memcpy(pending.message + len, hint, extra);
+        pending.len = len + extra;
     }
     return 1;
 }

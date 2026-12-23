@@ -1,0 +1,23 @@
+import std.audio
+import std.dsp
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let left = audio.sine(16000, 440.0, 0.25, 0.5)?
+  let right = audio.sine(16000, 3000.0, 0.25, 0.5)?
+  let stereo = audio.from_channels(16000, [left.samples, right.samples])?
+  let file = stereo.to_wav(audio.Pcm16)?
+  println(file.len().to_string() + " バイト")
+  let a = audio.decode_wav(file)?
+  println(a.channels.to_string() + " ch、" + a.frame_count().to_string() + " フレーム、" + a.duration_secs().to_string() + " 秒")
+  let lowpass = dsp.butterworth_lowpass(1000.0, 16000.0)?
+  let filtered = a.map_channels(fn(x: Array[F64]) { dsp.filtfilt(x, lowpass) })?
+  let opts = dsp.default_welch_options(256)?
+  for ch in 0..<2 {
+    let psd = dsp.welch_psd(filtered.channel(ch)?, 16000.0, opts)?
+    let mut best = 0
+    for k in 0..<psd.power.len() { if psd.power[k] > psd.power[best] { best = k } }
+    println("ch" + ch.to_string() + "：ピーク " + psd.frequencies[best].to_string() + " Hz、RMS " + audio.mono(16000, filtered.channel(ch)?)?.rms().to_fixed(3).unwrap_or("?"))
+  }
+  println(audio.decode_wav([82, 73, 70, 70, 4, 0, 0, 0, 87, 65, 86, 69]))
+  Ok(())
+}

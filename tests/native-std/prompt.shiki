@@ -1,0 +1,12 @@
+import std.prompt
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let size = prompt.schema_object([("n", prompt.schema_integer("size")), ("s", prompt.schema_string("name"))], ["n"])
+  let b = prompt.builder().system("s").user("日本語で").assistant("ok").with_tool(prompt.tool_spec("f", "does f", size)?)
+  println((b.estimated_tokens(), b.fit_budget(100)?.to_messages().len(), prompt.role_name(prompt.Tool)))
+  println(b.to_json())
+  println(prompt.tool_spec("", "", size).is_err())
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

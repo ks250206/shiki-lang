@@ -190,7 +190,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       files = files.push((parts[4 * i + 2], text))
     }
     if args.get(2) == Some("--core") {
-      let lib = ("<prelude>", prelude + "\n" + lower.FORMAT_PRELUDE)
+      // Without a prelude, only the errors of the modules themselves show.
+      let lib = ("<prelude>", if prelude == "" { "" } else { prelude + "\n" + lower.FORMAT_PRELUDE })
       match core_opt.faulty(lower.native_user(sources.push(lib), []), fault == "main-result") {
         Ok(program) => print(core_bin.request(program, files.push(lib), false)),
         Err(d) => return await refuse(d),

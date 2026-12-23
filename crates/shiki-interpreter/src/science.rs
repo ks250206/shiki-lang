@@ -71,15 +71,7 @@ impl PartialEq for Data {
     }
 }
 
-pub(super) fn transpose<T: Copy>(a: &[T], m: usize, n: usize) -> Vec<T> {
-    let mut out = a.to_vec();
-    for i in 0..m {
-        for j in 0..n {
-            out[j * m + i] = a[i * n + j];
-        }
-    }
-    out
-}
+pub(super) use crate::linear::transpose;
 
 pub(super) fn matmul(
     _dtype: Dtype,
@@ -91,57 +83,7 @@ pub(super) fn matmul(
     if crate::gpu::active() {
         return crate::gpu::matmul(_dtype, a, b, dims).map_err(|_| "GPU matrix product failed");
     }
-    let [m, k, n] = dims;
-    let mut out = vec![0.; m * n];
-    if m == 0 || k == 0 || n == 0 {
-        return Ok(out);
-    }
-    const JB: usize = 64;
-    for j0 in (0..n).step_by(JB) {
-        let j1 = (j0 + JB).min(n);
-        let jlen = j1 - j0;
-        let mut i = 0;
-        while i + 4 <= m {
-            let (a0, rest) = a[i * k..(i + 4) * k].split_at(k);
-            let (a1, rest) = rest.split_at(k);
-            let (a2, a3) = rest.split_at(k);
-            let (o0, rest) = out[i * n..(i + 4) * n].split_at_mut(n);
-            let (o1, rest) = rest.split_at_mut(n);
-            let (o2, o3) = rest.split_at_mut(n);
-            let c0 = &mut o0[j0..j1];
-            let c1 = &mut o1[j0..j1];
-            let c2 = &mut o2[j0..j1];
-            let c3 = &mut o3[j0..j1];
-            for t in 0..k {
-                let bt = &b[t * n + j0..t * n + j1];
-                let x0 = a0[t];
-                let x1 = a1[t];
-                let x2 = a2[t];
-                let x3 = a3[t];
-                for j in 0..jlen {
-                    let bv = bt[j];
-                    c0[j] += x0 * bv;
-                    c1[j] += x1 * bv;
-                    c2[j] += x2 * bv;
-                    c3[j] += x3 * bv;
-                }
-            }
-            i += 4;
-        }
-        while i < m {
-            let ai = &a[i * k..(i + 1) * k];
-            let ci = &mut out[i * n + j0..i * n + j1];
-            for t in 0..k {
-                let x = ai[t];
-                let bt = &b[t * n + j0..t * n + j1];
-                for j in 0..jlen {
-                    ci[j] += x * bt[j];
-                }
-            }
-            i += 1;
-        }
-    }
-    Ok(out)
+    Ok(crate::linear::matmul(a, b, dims))
 }
 
 pub(crate) fn round(dtype: Dtype, x: f64) -> f64 {

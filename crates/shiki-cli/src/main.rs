@@ -3265,7 +3265,7 @@ fn execute(
             let error = result.unwrap_err();
             let mut rejection = None;
             if native {
-                if !pipeline::native_runner() || object {
+                if !pipeline::use_runner() || object {
                     let (path, text) = core_sources.get(error.span.file).unwrap_or(&sources[0]);
                     rejection = Some(shiki_compiler::compiler_host::native::Rejection::new(
                         &error.message,
@@ -3275,7 +3275,8 @@ fn execute(
                         error.span.end,
                     ));
                 }
-                if pipeline::native_core() || object {
+                // Only an explicit `legacy` bundles the runner (ADR 0368).
+                if !pipeline::use_runner() || object {
                     pipeline::native_result(rejection.as_ref(), true, explain, json);
                     return Ok(ExitCode::FAILURE);
                 }

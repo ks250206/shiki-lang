@@ -1,0 +1,17 @@
+import std.crystal
+fn rock_salt() -> Result[crystal.Structure, String] {
+  crystal.from_cif("data_NaCl\n_cell_length_a 5.6402(1)\n_cell_length_b 5.6402(1)\n_cell_length_c 5.6402(1)\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n_symmetry_space_group_name_H-M 'F m -3 m'\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_B_iso_or_equiv\nNa1 Na+ 0 0 0 1.6\nCl1 Cl- 0.5 0.5 0.5 1.2\n")
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let s = rock_salt()?
+  println(s.formula() + "、" + s.operations.len().to_string() + " 個の対称操作")
+  let near = crystal.neighbors(s, "Na1", 3.0)?
+  println("Na の最近接: " + near.len().to_string() + " 個の " + near[0].element + "、" + near[0].distance.to_fixed(3).unwrap_or("?") + " Å")
+  let options = crystal.DiffractionOptions { wavelength: 1.5406, max_two_theta: 60.0 }
+  for p in crystal.pattern(s, options)? {
+    let r = p.reflection
+    println("(" + r.h.to_string() + r.k.to_string() + r.l.to_string() + ") 2θ = " + r.two_theta.to_fixed(2).unwrap_or("?") + "°, 強度 " + p.intensity.to_fixed(1).unwrap_or("?"))
+  }
+  Ok(())
+}

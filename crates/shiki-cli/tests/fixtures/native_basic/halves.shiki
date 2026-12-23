@@ -1,0 +1,23 @@
+// F16 and BF16 values show the shortest decimal of their width (#591).
+struct Sample { h: F16, b: BF16 }
+
+fn shown[T: Display](x: T) -> String { x.to_string() }
+
+fn main() effects { Console } {
+  println(50000.0.to_f16())
+  println(0.1.to_f16())
+  println(0.1.to_bf16())
+  println(-3.14159.to_bf16())
+  println(6.0e-8.to_f16())
+  println(1.0e30.to_bf16())
+  println(1.0e30.to_f16())
+  println(0.0.to_f16())
+  println([0.1.to_f16(), 0.2.to_f16()])
+  println(Some(0.1.to_bf16()))
+  println((0.1.to_f16(), "a", 0.1.to_f32()))
+  println(Sample { h: 0.3.to_f16(), b: 0.3.to_bf16() })
+  let (h, b) = (0.1.to_f16(), 0.7.to_bf16())
+  println(f"{h} and {b}")
+  println(0.1.to_f16().to_string())
+  println(shown(0.1.to_f16()))
+}

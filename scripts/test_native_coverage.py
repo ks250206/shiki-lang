@@ -246,9 +246,8 @@ class Classification(unittest.TestCase):
         entries = nc.load_manifest(nc.MANIFEST)["examples"]
         loose = [k for k, e in entries.items() if e["outcome"] != "rejected" and not e.get("native")]
         self.assertEqual(loose, [])
-        enum_keys = [e for k, e in entries.items() if k.startswith("conformance/map-set-from.shiki#")]
-        self.assertEqual(len(enum_keys), 1)
-        self.assertIn("Map{Red: 2, Green: 1}\n", enum_keys[0]["native"]["stdout"])
+        # ADR 0368: enum keys have the order of the interpreter.
+        self.assertEqual([k for k in entries if k.startswith("conformance/map-set-from.shiki#")], [])
 
     def test_records_are_complete_and_unique(self):
         chosen = [example(HELLO, "a.md"), example(HELLO, "b.md")]

@@ -1,0 +1,12 @@
+import std.mime
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let m = mime.parse("Text/HTML; charset=\"utf-8\"; q=0.5")?
+  println((m.essence(), m.param("q"), m.charset(), m.to_string(), m.matches(mime.parse("text/*")?)))
+  println((mime.from_extension("png"), mime.from_path("/a/b.json"), mime.from_path("x")))
+  println(mime.negotiate("text/html;q=0.5, application/json;q=0.9", ["text/html", "application/json"])?)
+  println(mime.parse("text"))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

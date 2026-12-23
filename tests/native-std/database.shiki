@@ -1,0 +1,22 @@
+// std.db, std.sql and std.eventstore on SQLite files of the policy.
+import std.db
+import std.eventstore as es
+import std.sql
+
+struct Item { id: Int, name: String }
+
+fn encode(n: Int) -> Result[String, String] { Ok(n.to_string()) }
+fn decode(s: String) -> Result[Int, String] { s.to_int().ok_or("no number") }
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+  println(await sql.query_int("SELECT ?1 * 2", [21])?)
+  let two: Array[Item] = await Sql.query("SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b'", [])?
+  println((sql.first_row(two)?.map(fn(i: Item) { i.name }), sql.exact_one(two).err()))
+  let made = db.check(await Db.execute("app", "add", (1, "one")))
+  println(made.map_err(db.describe))
+  println(db.check(await Db.execute("app", "none", ())).map_err(db.describe).err())
+  for (i, by) in [3, 4].iter().enumerate() { println(await es.append("robot", i, by, encode)?.version) }
+  let all = await es.read("robot", 0, 10, decode)?
+  println(es.project(0, all, fn(sum: Int, n: Int) { sum + n }))
+  Ok(())
+}

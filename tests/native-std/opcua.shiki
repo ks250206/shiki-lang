@@ -1,0 +1,16 @@
+import std.opcua
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let id = opcua.parse_node_id("ns=2;s=Reactor.Label")?
+  println((opcua.format_node_id(id), opcua.decode_node_id(opcua.encode_node_id(id)?)?.0 == id))
+  println(opcua.decode_data_value(opcua.encode_data_value(opcua.data_value(opcua.Double(23.75)))?)?.0.value == Some(opcua.Double(23.75)))
+  println((opcua.status_code(opcua.status_bad_not_readable()).is_bad(), opcua.status_name(0)))
+  println((opcua.encode_hello("opc.tcp://localhost:4840", 65536)?.len(), opcua.validate_endpoint_url("http://x", false)))
+  let url = "opc.tcp://localhost:4840"
+  let server = opcua.mock_server(url, [("ns=2;i=1", opcua.data_value(opcua.Double(1.5)))].iter().to_map())
+  let session = opcua.connect_transport(server, url, false)?
+  println(opcua.read_node_transport(server, session, opcua.numeric_node(2, 1)?)?.0.value == Some(opcua.Double(1.5)))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

@@ -13,7 +13,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | ターゲット | CLI 指定 | 出力・実行環境 | 対応 OS / ランタイム | 備考 |
 | :--- | :--- | :--- | :--- | :--- |
 | **インタプリタ (CLI)** | `shiki run`（既定） | 直接評価 VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 全機能・全ホストエフェクト（`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`）に対応 |
-| **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/)。`--pipeline core` で実行系の同梱を禁止。Linux と macOS では、通信・データベース・計測器・AI の標準モジュールも単体で動く。 |
+| **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/)。インタプリタは同梱しない。Linux と macOS では、通信・データベース・計測器・AI の標準モジュールも単体で動く。 |
 | **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 単一の `.wasm` | Wasmtime 51 以降 | 直接出力には GC・関数参照・例外が必要。`shiki.wasm` 同梱版は Node WASI でも動作。直接出力では許可したディレクトリ・環境変数を利用できます。 |
 | **WASI 0.2 コンポーネント** | `--target wasip2` | 単一の `.wasm` コンポーネント | Wasmtime 51 以降 | AOT 専用。コマンドや HTTP ハンドラーで許可された `wasi:http`・`wasi:sockets` を利用できます。 |
@@ -196,8 +196,8 @@ Epic #455 では各バックエンドを共有 Core IR 経路へ順次移行し�
 
 | 指定 | 動作 | 記録される `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行 | `core` または `legacy_fallback`（`reason` 付き） |
-| `--pipeline legacy` | 既存の評価器・コード生成器で実行 | `legacy` |
+| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行。`build --target native` だけは旧経路へ戻らず `SHK-B001` で終了（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)） | `core` または `legacy_fallback`（`reason` 付き）。`build --target native` は `core` または `unsupported` |
+| `--pipeline legacy` | 既存の評価器・コード生成器で実行。`build --target native` では非推奨で、警告 `SHK-B007` を表示 | `legacy` |
 | `--pipeline core` | Core IR 経路のみ。未対応ならプログラムの副作用より前に `SHK-B001` で終了し、旧経路へは戻らない | `core` または `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` でも指定でき、`--pipeline` が優先されます。`SHIKI_PIPELINE_TRACE=<path>` を設定すると、実際に動いた評価器・コード生成器の入口から 1 行の JSON（`target`、`requestedPipeline`、`actualRoute`、`reason`）がそのファイルへ追記されます。標準出力・標準エラー・`--format=json` の診断は変わりません。記録の有無や `--pipeline core` の指定によって、コンパイルに使うフロントエンドが変わることもありません。
@@ -208,7 +208,7 @@ Stage 2 のネイティブビルドでは経路記録に `frontend` と `request
 
 インタプリタは検証済み Core を Phase 0 VM で実行し（ADR 0263）、直接出力の WASI コマンドは到達可能な Core 関数を WasmGC に変換し（ADR 0311・0335）、JavaScript は検証済み Core から ES モジュール（TypeScript パッケージを含む）を生成します（ADR 0271）。4 ターゲットとも検査付き整数演算、ガード付き match、ジェネリック関数、クロージャー、ビュー、後始末に対応します。選択後に実行時エラーが起きても記録は `core` のままです。`F64` の比較など未対応のプログラムでは理由に `core_unsupported` を記録します。インタプリタでポリシーを指定した場合、auto は従来の評価器を使います。WIT・Component・Browser は `--pipeline core` に対応しています。FFI バインディング（`--target js --bindings typescript` 以外の `--bindings`）および MIR は `--pipeline core` で `core_pipeline_not_wired` を返します。
 
-JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。開発用バックエンドは `shiki build --target native --pipeline core` で選びます。範囲外のプログラムは Core IR から Rust への経路（ADR 0270）でビルドします。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
+JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。`shiki build --target native` も同じ経路を使い、範囲外のプログラムは `SHK-B001` で終了します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
 
 `--target jit`（ADR 0274）は明示指定の Core IR 経路で、`target: "jit"` として `core` か `unsupported` を記録し、`--pipeline auto` でも旧経路へは戻りません。
 

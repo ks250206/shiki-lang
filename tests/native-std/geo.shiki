@@ -1,0 +1,16 @@
+import std.geo
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let tokyo = geo.lat_lon(35.6812, 139.7671)?
+  let utm = geo.utm_for(tokyo)?
+  let xy = geo.project(utm, tokyo)?
+  println(utm.name)
+  println(xy.easting.to_fixed(3).unwrap_or(""))
+  println(xy.northing.to_fixed(3).unwrap_or(""))
+  let plane = geo.project(geo.epsg(6677)?, tokyo)?
+  println(geo.epsg(6677)?.name)
+  println((plane.easting.to_fixed(3).unwrap_or(""), plane.northing.to_fixed(3).unwrap_or("")))
+  let back = geo.unproject(utm, xy)?
+  println((back.lat.to_fixed(9).unwrap_or(""), back.lon.to_fixed(9).unwrap_or("")))
+  Ok(())
+}

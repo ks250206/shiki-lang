@@ -1182,7 +1182,7 @@ pub fn map_update[K, V](m: WgMap[K, V], k: K, f: fn(V) -> V effects { | e }) -> 
 
 pub fn map_upsert[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V effects { | e }) -> WgOr[WgMap[K, V]] effects { | e } { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, v) } }
 
-pub fn map_update_or[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V) -> WgOr[WgMap[K, V]] { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, f(v)) } }
+pub fn map_update_or[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V effects { | e }) -> WgOr[WgMap[K, V]] effects { | e } { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, f(v)) } }
 
 // The entry that `m[k] += x` or `m[k] .= f()` changes. Only `m[k] = v` adds one.
 pub fn map_entry[K, V](o: Option[V], k: K) -> WgOr[V] {
@@ -2777,13 +2777,13 @@ fn group_pairs[K, T](pairs: Array[(K, T)]) -> WgOr[WgMap[K, Array[T]]] {
   WgOk(out)
 }
 
-pub fn array_group_by[T, K](xs: Array[T], f: fn(T) -> K) -> WgOr[WgMap[K, Array[T]]] {
+pub fn array_group_by[T, K](xs: Array[T], f: fn(T) -> K effects { | e }) -> WgOr[WgMap[K, Array[T]]] effects { | e } {
   let mut pairs: Array[(K, T)] = []
   for x in xs { pairs = pairs.push((f(x), x)) }
   group_pairs(pairs)
 }
 
-pub fn iter_group_by[T, K](it: WgIter[T], f: fn(T) -> K) -> WgOr[WgMap[K, Array[T]]] {
+pub fn iter_group_by[T, K](it: WgIter[T], f: fn(T) -> K effects { | e }) -> WgOr[WgMap[K, Array[T]]] effects { | e } {
   let mut pairs: Array[(K, T)] = []
   let mut cur = it
   while true {

@@ -1,0 +1,20 @@
+// Every format of std.plot.export, with both bundled fonts.
+import std.hash
+import std.plot
+import std.plot.export
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let a = plot.Axis { label: "Time", low: 0.0, high: 2.0, intervals: 2 }
+  let d = plot.line("Fit", ("s", [0.5, 1.5]), ("V", [1.0, 2.0]))
+  let page = plot.scene("**Li^{+}**", plot.nature_single(), [plot.tile(plot.axes(a, a, [plot.trace(d)]))])?
+  for name in ["a.svg", "a.pdf", "a.eps", "a.png", "a.tiff", "a.jpg", "a.bmp"] {
+    let data = export.encode(page, export.format(name)?, 72)?
+    println((name, data.len(), hash.sha256(data.to_array())?))
+  }
+  let square = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10mm\" height=\"10mm\" viewBox=\"0 0 10 10\"><rect x=\"1\" y=\"1\" width=\"2\" height=\"2\" fill=\"#000000\"/></svg>"
+  println(export.parse_svg(square).map(fn(s) { s.marks.len() }))
+  println(export.format("a.doc"))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

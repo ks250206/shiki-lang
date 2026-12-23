@@ -1,0 +1,8 @@
+// The adapter process is outside the grants of this program, so the bridge
+// reports the refusal of the host instead of starting it.
+import std.hdf5
+
+async fn main() effects { Async, Console, Process } {
+  let bridge = hdf5.Bridge { python: "python3", script: "bridge.py" }
+  println(await hdf5.read(bridge, "signal.h5"))
+}

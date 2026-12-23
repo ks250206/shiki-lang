@@ -1,0 +1,16 @@
+import std.data as data
+import std.parquet as pq
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let df = data.frame([
+    data.Strings(data.series("sample", ["A", "B", "C"])),
+    data.Floats(data.nullable("voltage", [Some(3.71), None, Some(3.69)])),
+  ])?
+  let options = pq.WriteOptions { compression: pq.Gzip, dictionary: true, metadata: [("voltage.units", "V")] }
+  let table = pq.decode(pq.encode_frame(df, options)?)?
+  println(table.schema.iter().map(fn(c: pq.ColumnInfo) { c.name + ":" + c.physical }).collect())
+  println(table.metadata_value("voltage.units"))
+  let frame = pq.to_frame(table)?
+  println(data.floats(frame, "voltage")?.values)
+  Ok(())
+}

@@ -1,0 +1,10 @@
+// A program that needs the prelude for `parse` only (#591).
+fn main() effects { Console } {
+  println("42".parse[Int]())
+  println("x,1".split(",")[1].parse[Int]())
+  println("4x".parse[Int]())
+  println("2.5".parse[F64]())
+  println("true".parse[Bool]())
+  println("c".parse[Char]())
+  println("word".parse[String]())
+}

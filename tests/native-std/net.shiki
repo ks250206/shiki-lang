@@ -1,0 +1,27 @@
+// std.net against a server of the same program. Argument: a free address.
+import std.http
+import std.net
+import std.web
+
+async fn serve(server: HttpServer) -> Result[Unit, String] effects { Async, Network } {
+  match await web.accept(server)? {
+    Some(item) => await web.respond(item, http.text(200, "echo " + item.request.path)?),
+    None => Err("the server stopped"),
+  }
+}
+
+async fn ask(address: String) -> Result[Bool, String] effects { Async, Network } {
+  let s = await net.tcp_connect(address)?
+  await net.tcp_send_text(s, "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+  let head = await net.tcp_recv_text(s, 1000)?
+  await net.tcp_close(s)?
+  Ok(head.unwrap_or("").starts_with("HTTP/1.1 200"))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let at = await Cli.args()?[0]
+  let server = await Http.listen(at)?
+  println(await Task.zip(serve(server), ask(at)))
+  println(await net.tcp_connect("127.0.0.1:1"))
+  Ok(())
+}

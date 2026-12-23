@@ -47,6 +47,10 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "compress",
     "dispatch",
     "priorities",
+    "user_traits",
+    "hash_values",
+    "parse",
+    "halves",
 ];
 
 /// Programs whose first argument selects a case. Every case stops.

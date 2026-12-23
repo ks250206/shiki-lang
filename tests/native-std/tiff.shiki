@@ -1,0 +1,18 @@
+import std.tiff
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let mut pages: Array[tiff.Page] = []
+  for z in 0..<3 {
+    let mut data: Array[F64] = []
+    for i in 0..<8 { data = data.push((z * 100 + i).to_f64()) }
+    pages = pages.push(tiff.image(4, 2, 1, 16, tiff.Unsigned, data)?)
+  }
+  let bytes = tiff.encode(pages, tiff.Deflate, tiff.LittleEndian)?
+  let back = tiff.decode(bytes)?
+  println(back.len().to_string() + " pages, " + back[0].dtype())
+  println(back[1].pixel(3, 1, 0)?)
+  let volume = tiff.volume(back)?
+  println(volume.shape())
+  println(volume.max_projection())
+  Ok(())
+}

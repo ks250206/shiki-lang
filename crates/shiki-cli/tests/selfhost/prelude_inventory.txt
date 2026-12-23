@@ -3,75 +3,24 @@
 # `prelude_signatures_match_the_checker` compares this list with the audit in
 # both directions. Set SHIKI_BLESS=1 to write it again after a change.
 
-absent Array[BF16].is_sorted: fn() -> Bool
-absent Array[Bool].is_sorted: fn() -> Bool
-absent Array[Bool].select: fn(Array[F64], Array[F64]) -> Array[F64]
-absent Array[Char].is_sorted: fn() -> Bool
 absent Array[Complex[F64]].fft: fn() -> Result[Array[Complex[F64]], String]
 absent Array[Complex[F64]].ifft: fn() -> Result[Array[Complex[F64]], String]
-absent Array[F16].is_sorted: fn() -> Bool
-absent Array[F32].is_sorted: fn() -> Bool
-absent Array[F64].add: fn(Array[F64]) -> Array[F64]
-absent Array[F64].add_scaled: fn(F64, Array[F64]) -> Array[F64]
 absent Array[F64].coordinates: fn() -> (String, Array[F64])
-absent Array[F64].div: fn(Array[F64]) -> Array[F64]
 absent Array[F64].fft: fn() -> Result[Array[Complex[F64]], String]
 absent Array[F64].grad: fn(fn(Array[F64]) -> F64) -> Result[Array[F64], String]
 absent Array[F64].hvp: fn(fn(Array[F64]) -> F64, Array[F64]) -> Result[Array[F64], String]
-absent Array[F64].is_sorted: fn() -> Bool
-absent Array[F64].mul: fn(Array[F64]) -> Array[F64]
-absent Array[F64].roll2d: fn(Int, Int, Int) -> Array[F64]
-absent Array[F64].scale: fn(F64) -> Array[F64]
-absent Array[F64].shift2d: fn(Int, Int, Int, F64) -> Array[F64]
-absent Array[F64].shift: fn(Int, F64) -> Array[F64]
-absent Array[F64].stencil2d: fn(Int, Array[F64], F64) -> Array[F64]
-absent Array[F64].sub: fn(Array[F64]) -> Array[F64]
 absent Array[F64].value_and_grad: fn(fn(Array[F64]) -> F64) -> Result[(F64, Array[F64]), String]
-absent Array[I128].is_sorted: fn() -> Bool
-absent Array[I16].is_sorted: fn() -> Bool
-absent Array[I32].is_sorted: fn() -> Bool
-absent Array[I8].is_sorted: fn() -> Bool
-absent Array[Int].is_sorted: fn() -> Bool
-absent Array[String].is_sorted: fn() -> Bool
-absent Array[T].bottom_k: fn(Int) -> Array[T]
-absent Array[T].bottom_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
-absent Array[T].chunks: fn(Int) -> Array[Array[T]]
-absent Array[T].chunks_exact: fn(Int) -> Array[Array[T]]
-absent Array[T].dedup: fn() -> Array[T]
-absent Array[T].dedup_by_key: fn(fn(T) -> G effects { | e }) -> Array[T] effects { | e }
-absent Array[T].ends_with: fn(Array[T]) -> Bool
-absent Array[T].fill: fn(T) -> Array[T]
-absent Array[T].group_by_key: fn(fn(T) -> G effects { | e }) -> Array[(G, Array[T])] effects { | e }
-absent Array[T].is_permutation_of: fn(Array[T]) -> Bool
-absent Array[T].last_index_of: fn(T) -> Option[Int]
 absent Array[T].len: fn() -> Int
 absent Array[T].par_filter: fn(fn(T) -> Bool) -> Array[T]
 absent Array[T].par_map: fn(fn(T) -> U) -> Array[U]
 absent Array[T].par_reduce: fn(T, fn(T, T) -> T) -> T
-absent Array[T].partition: fn(fn(T) -> Bool effects { | e }) -> (Array[T], Array[T]) effects { | e }
 absent Array[T].push: fn(T) -> Array[T]
-absent Array[T].reachable: fn(Array[Array[Int]], Array[Int]) -> Result[Array[T], String]
-absent Array[T].rotate_left: fn(Int) -> Array[T]
-absent Array[T].rotate_right: fn(Int) -> Array[T]
-absent Array[T].set: fn(Int, T) -> Array[T]
-absent Array[T].split_at: fn(Int) -> (Array[T], Array[T])
-absent Array[T].starts_with: fn(Array[T]) -> Bool
-absent Array[T].top_k: fn(Int) -> Array[T]
-absent Array[T].top_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
-absent Array[T].unique_by_key: fn(fn(T) -> G effects { | e }) -> Array[T] effects { | e }
-absent Array[T].windows: fn(Int) -> Array[Array[T]]
-absent Array[U128].is_sorted: fn() -> Bool
-absent Array[U16].is_sorted: fn() -> Bool
-absent Array[U32].is_sorted: fn() -> Bool
-absent Array[U64].is_sorted: fn() -> Bool
-absent Array[U8].is_sorted: fn() -> Bool
 absent BF16.is_finite: fn() -> Bool
 absent BF16.is_infinite: fn() -> Bool
 absent BF16.is_nan: fn() -> Bool
 absent BF16.to_f64: fn() -> F64
 absent BF16.to_string: fn() -> String
 absent BF16.total_cmp: fn(BF16) -> Int
-absent BinaryHeap[T].iter: fn() -> Iterator[T]
 absent Cell[T].get: fn() -> T effects { State }
 absent Cell[T].replace: fn(T) -> T effects { State }
 absent Cell[T].set: fn(T) -> Unit effects { State }
@@ -129,33 +78,14 @@ absent F32.is_nan: fn() -> Bool
 absent F32.to_f64: fn() -> F64
 absent F32.to_string: fn() -> String
 absent F32.total_cmp: fn(F32) -> Int
-absent F64.acosh: fn() -> F64
-absent F64.asinh: fn() -> F64
-absent F64.atanh: fn() -> F64
-absent F64.copysign: fn(F64) -> F64
-absent F64.exp2: fn() -> F64
-absent F64.exp_m1: fn() -> F64
-absent F64.format: fn(String) -> Option[String]
-absent F64.fract: fn() -> F64
 absent F64.grad: fn(fn(F64) -> F64) -> Result[F64, String]
 absent F64.hvp: fn(fn(F64) -> F64, F64) -> Result[F64, String]
-absent F64.is_sign_negative: fn() -> Bool
-absent F64.is_sign_positive: fn() -> Bool
-absent F64.ln_1p: fn() -> F64
-absent F64.log: fn(F64) -> F64
-absent F64.mul_add: fn(F64, F64) -> F64
-absent F64.recip: fn() -> F64
 absent F64.second_derivative: fn(fn(F64) -> F64) -> Result[F64, String]
-absent F64.signum: fn() -> F64
 absent F64.stop_gradient: fn() -> F64
 absent F64.to_bf16: fn() -> BF16
 absent F64.to_bits: fn() -> U64
-absent F64.to_degrees: fn() -> F64
 absent F64.to_f16: fn() -> F16
 absent F64.to_f32: fn() -> F32
-absent F64.to_int_round: fn(String) -> Int
-absent F64.to_radians: fn() -> F64
-absent F64.total_cmp: fn(F64) -> Int
 absent F64.value_and_grad: fn(fn(F64) -> F64) -> Result[(F64, F64), String]
 absent I128.abs: fn() -> I128
 absent I128.bit: fn(Int) -> Bool
@@ -325,29 +255,13 @@ absent I8.wrapping_add: fn(I8) -> I8
 absent I8.wrapping_mul: fn(I8) -> I8
 absent I8.wrapping_neg: fn() -> I8
 absent I8.wrapping_sub: fn(I8) -> I8
-absent Int.abs_diff: fn(Int) -> Option[Int]
 absent Int.bit: fn(Int) -> Bool
-absent Int.checked_abs: fn() -> Option[Int]
-absent Int.checked_neg: fn() -> Option[Int]
-absent Int.checked_pow: fn(Int) -> Option[Int]
 absent Int.count_ones: fn() -> Int
 absent Int.count_zeros: fn() -> Int
-absent Int.format: fn(String) -> Option[String]
-absent Int.gcd: fn(Int) -> Option[Int]
-absent Int.ilog10: fn() -> Option[Int]
-absent Int.ilog2: fn() -> Option[Int]
-absent Int.is_power_of_two: fn() -> Bool
-absent Int.isqrt: fn() -> Option[Int]
-absent Int.lcm: fn(Int) -> Option[Int]
 absent Int.leading_zeros: fn() -> Int
-absent Int.pow: fn(Int) -> Int
 absent Int.rotate_left: fn(Int) -> Int
 absent Int.rotate_right: fn(Int) -> Int
-absent Int.saturating_add: fn(Int) -> Int
-absent Int.saturating_mul: fn(Int) -> Int
-absent Int.saturating_sub: fn(Int) -> Int
 absent Int.swap_bytes: fn() -> Int
-absent Int.to_f64_round: fn(String) -> F64
 absent Int.to_i128: fn() -> Option[I128]
 absent Int.to_i16: fn() -> Option[I16]
 absent Int.to_i32: fn() -> Option[I32]
@@ -359,47 +273,23 @@ absent Int.to_u64: fn() -> Option[U64]
 absent Int.to_u8: fn() -> Option[U8]
 absent Int.trailing_zeros: fn() -> Int
 absent Int.with_bit: fn(Int, Bool) -> Int
-absent Iterator[(K, V)].to_sorted_map: fn() -> Map[K, V]
-absent Iterator[(K, V)].unzip: fn() -> (Array[K], Array[V])
 absent Iterator[Array[T]].flatten: fn() -> Iterator[T]
-absent Iterator[BF16].max: fn() -> Option[BF16]
-absent Iterator[BF16].min: fn() -> Option[BF16]
 absent Iterator[BF16].product: fn() -> BF16
 absent Iterator[BF16].sum: fn() -> BF16
-absent Iterator[Bool].max: fn() -> Option[Bool]
-absent Iterator[Bool].min: fn() -> Option[Bool]
-absent Iterator[Char].max: fn() -> Option[Char]
-absent Iterator[Char].min: fn() -> Option[Char]
-absent Iterator[F16].max: fn() -> Option[F16]
-absent Iterator[F16].min: fn() -> Option[F16]
 absent Iterator[F16].product: fn() -> F16
 absent Iterator[F16].sum: fn() -> F16
-absent Iterator[F32].max: fn() -> Option[F32]
-absent Iterator[F32].min: fn() -> Option[F32]
 absent Iterator[F32].product: fn() -> F32
 absent Iterator[F32].sum: fn() -> F32
-absent Iterator[F64].max: fn() -> Option[F64]
-absent Iterator[F64].min: fn() -> Option[F64]
 absent Iterator[F64].product: fn() -> F64
 absent Iterator[F64].sum: fn() -> F64
-absent Iterator[I128].max: fn() -> Option[I128]
-absent Iterator[I128].min: fn() -> Option[I128]
 absent Iterator[I128].product: fn() -> I128
 absent Iterator[I128].sum: fn() -> I128
-absent Iterator[I16].max: fn() -> Option[I16]
-absent Iterator[I16].min: fn() -> Option[I16]
 absent Iterator[I16].product: fn() -> I16
 absent Iterator[I16].sum: fn() -> I16
-absent Iterator[I32].max: fn() -> Option[I32]
-absent Iterator[I32].min: fn() -> Option[I32]
 absent Iterator[I32].product: fn() -> I32
 absent Iterator[I32].sum: fn() -> I32
-absent Iterator[I8].max: fn() -> Option[I8]
-absent Iterator[I8].min: fn() -> Option[I8]
 absent Iterator[I8].product: fn() -> I8
 absent Iterator[I8].sum: fn() -> I8
-absent Iterator[Int].max: fn() -> Option[Int]
-absent Iterator[Int].min: fn() -> Option[Int]
 absent Iterator[Int].product: fn() -> Int
 absent Iterator[Int].sum: fn() -> Int
 absent Iterator[Iterator[T]].flatten: fn() -> Iterator[T]
@@ -407,75 +297,18 @@ absent Iterator[Option[T]].flatten: fn() -> Iterator[T]
 absent Iterator[Option[T]].try_collect: fn() -> Option[Array[T]]
 absent Iterator[Result[T, E]].flatten: fn() -> Iterator[T]
 absent Iterator[Result[T, E]].try_collect: fn() -> Result[Array[T], E]
-absent Iterator[String].max: fn() -> Option[String]
-absent Iterator[String].min: fn() -> Option[String]
-absent Iterator[T].bottom_k: fn(Int) -> Array[T]
-absent Iterator[T].bottom_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
-absent Iterator[T].cycle: fn() -> Iterator[T]
-absent Iterator[T].group_by_key: fn(fn(T) -> G effects { | e }) -> Array[(G, Array[T])] effects { | e }
-absent Iterator[T].intersperse: fn(T) -> Iterator[T]
-absent Iterator[T].map_while: fn(fn(T) -> Option[U]) -> Iterator[U]
-absent Iterator[T].max_by: fn(fn(T, T) -> Int effects { | e }) -> Option[T] effects { | e }
-absent Iterator[T].min_by: fn(fn(T, T) -> Int effects { | e }) -> Option[T] effects { | e }
-absent Iterator[T].next: fn() -> (Option[T], Iterator[T])
-absent Iterator[T].rfind: fn(fn(T) -> Bool effects { | e }) -> Option[T] effects { | e }
-absent Iterator[T].rposition: fn(fn(T) -> Bool effects { | e }) -> Option[Int] effects { | e }
-absent Iterator[T].scan: fn(U, fn(U, T) -> U) -> Iterator[U]
-absent Iterator[T].step_by: fn(Int) -> Iterator[T]
-absent Iterator[T].to_max_heap: fn() -> BinaryHeap[T]
-absent Iterator[T].to_max_heap_by_key: fn(fn(T) -> K) -> BinaryHeap[T]
-absent Iterator[T].to_min_heap: fn() -> BinaryHeap[T]
-absent Iterator[T].to_min_heap_by_key: fn(fn(T) -> K) -> BinaryHeap[T]
-absent Iterator[T].top_k: fn(Int) -> Array[T]
-absent Iterator[T].top_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
-absent Iterator[T].try_fold: fn(U, fn(U, T) -> Result[U, E] effects { | e }) -> Result[U, E] effects { | e }
-absent Iterator[T].try_for_each: fn(fn(T) -> Result[Unit, E] effects { | e }) -> Result[Unit, E] effects { | e }
-absent Iterator[U128].max: fn() -> Option[U128]
-absent Iterator[U128].min: fn() -> Option[U128]
 absent Iterator[U128].product: fn() -> U128
 absent Iterator[U128].sum: fn() -> U128
-absent Iterator[U16].max: fn() -> Option[U16]
-absent Iterator[U16].min: fn() -> Option[U16]
 absent Iterator[U16].product: fn() -> U16
 absent Iterator[U16].sum: fn() -> U16
-absent Iterator[U32].max: fn() -> Option[U32]
-absent Iterator[U32].min: fn() -> Option[U32]
 absent Iterator[U32].product: fn() -> U32
 absent Iterator[U32].sum: fn() -> U32
-absent Iterator[U64].max: fn() -> Option[U64]
-absent Iterator[U64].min: fn() -> Option[U64]
 absent Iterator[U64].product: fn() -> U64
 absent Iterator[U64].sum: fn() -> U64
-absent Iterator[U8].max: fn() -> Option[U8]
-absent Iterator[U8].min: fn() -> Option[U8]
 absent Iterator[U8].product: fn() -> U8
 absent Iterator[U8].sum: fn() -> U8
-absent Map[K, V].range: fn(K, K) -> Iterator[(K, V)]
-absent Map[K, V].range_inclusive: fn(K, K) -> Iterator[(K, V)]
-absent Option[Result[T, E]].transpose: fn() -> Result[Option[T], E]
-absent Option[T].and: fn(Option[U]) -> Option[U]
-absent Option[T].map_or_else: fn(fn() -> U, fn(T) -> U) -> U
-absent Option[T].unwrap_or_default: fn() -> T
-absent Option[T].xor: fn(Option[T]) -> Option[T]
-absent Option[T].zip: fn(Option[U]) -> Option[(T, U)]
-absent Result[Option[T], E].transpose: fn() -> Option[Result[T, E]]
-absent Result[T, E].and: fn(Result[U, E]) -> Result[U, E]
-absent Result[T, E].expect_err: fn(String) -> E
-absent Result[T, E].iter: fn() -> Iterator[T]
-absent Result[T, E].map_or_else: fn(fn(E) -> U, fn(T) -> U) -> U
-absent Result[T, E].or: fn(Result[T, U]) -> Result[T, U]
-absent Result[T, E].unwrap_or_default: fn() -> T
-absent Set[K].range: fn(K, K) -> Iterator[K]
-absent Set[K].range_inclusive: fn(K, K) -> Iterator[K]
 absent String.byte_len: fn() -> Int
-absent String.eq_ignore_case: fn(String) -> Bool
-absent String.file_name: fn() -> Option[String]
-absent String.join_path: fn(String) -> Option[String]
 absent String.len: fn() -> Int
-absent String.parent: fn() -> Option[String]
-absent String.replacen: fn(String, String, Int) -> String
-absent String.rsplit: fn(String) -> Array[String]
-absent String.splitn: fn(Int, String) -> Array[String]
 absent String.to_i128: fn() -> Option[I128]
 absent String.to_i16: fn() -> Option[I16]
 absent String.to_i32: fn() -> Option[I32]
@@ -649,48 +482,14 @@ absent U32.wrapping_add: fn(U32) -> U32
 absent U32.wrapping_mul: fn(U32) -> U32
 absent U32.wrapping_neg: fn() -> U32
 absent U32.wrapping_sub: fn(U32) -> U32
-absent U64.abs: fn() -> U64
-absent U64.bit: fn(Int) -> Bool
-absent U64.checked_abs: fn() -> Option[U64]
-absent U64.checked_add: fn(U64) -> Option[U64]
-absent U64.checked_div: fn(U64) -> Option[U64]
-absent U64.checked_mul: fn(U64) -> Option[U64]
-absent U64.checked_neg: fn() -> Option[U64]
-absent U64.checked_pow: fn(Int) -> Option[U64]
-absent U64.checked_rem: fn(U64) -> Option[U64]
-absent U64.checked_sub: fn(U64) -> Option[U64]
-absent U64.count_ones: fn() -> Int
-absent U64.count_zeros: fn() -> Int
-absent U64.div_euclid: fn(U64) -> U64
-absent U64.leading_zeros: fn() -> Int
-absent U64.pow: fn(Int) -> U64
-absent U64.rem_euclid: fn(U64) -> U64
-absent U64.rotate_left: fn(Int) -> U64
-absent U64.rotate_right: fn(Int) -> U64
-absent U64.saturating_add: fn(U64) -> U64
-absent U64.saturating_mul: fn(U64) -> U64
-absent U64.saturating_sub: fn(U64) -> U64
-absent U64.signum: fn() -> U64
-absent U64.swap_bytes: fn() -> U64
-absent U64.to_f64: fn() -> F64
 absent U64.to_i128: fn() -> Option[I128]
 absent U64.to_i16: fn() -> Option[I16]
 absent U64.to_i32: fn() -> Option[I32]
 absent U64.to_i8: fn() -> Option[I8]
-absent U64.to_int: fn() -> Option[Int]
-absent U64.to_string: fn() -> String
-absent U64.to_string_radix: fn(Int) -> String
 absent U64.to_u128: fn() -> Option[U128]
 absent U64.to_u16: fn() -> Option[U16]
 absent U64.to_u32: fn() -> Option[U32]
-absent U64.to_u64: fn() -> Option[U64]
 absent U64.to_u8: fn() -> Option[U8]
-absent U64.trailing_zeros: fn() -> Int
-absent U64.with_bit: fn(Int, Bool) -> U64
-absent U64.wrapping_add: fn(U64) -> U64
-absent U64.wrapping_mul: fn(U64) -> U64
-absent U64.wrapping_neg: fn() -> U64
-absent U64.wrapping_sub: fn(U64) -> U64
 absent U8.abs: fn() -> U8
 absent U8.bit: fn(Int) -> Bool
 absent U8.checked_abs: fn() -> Option[U8]
@@ -771,49 +570,102 @@ intrinsic F64.tanh: fn() -> F64
 intrinsic F64.trunc: fn() -> F64
 intrinsic Int.to_f64: fn() -> F64
 prelude Array[Array[T]].flatten: fn() -> Array[T]
+prelude Array[BF16].is_sorted: fn() -> Bool
 prelude Array[BF16].sorted: fn() -> Array[BF16]
+prelude Array[Bool].is_sorted: fn() -> Bool
+prelude Array[Bool].select: fn(Array[F64], Array[F64]) -> Array[F64]
 prelude Array[Bool].sorted: fn() -> Array[Bool]
+prelude Array[Char].is_sorted: fn() -> Bool
 prelude Array[Char].sorted: fn() -> Array[Char]
+prelude Array[F16].is_sorted: fn() -> Bool
 prelude Array[F16].sorted: fn() -> Array[F16]
+prelude Array[F32].is_sorted: fn() -> Bool
 prelude Array[F32].sorted: fn() -> Array[F32]
+prelude Array[F64].add: fn(Array[F64]) -> Array[F64]
+prelude Array[F64].add_scaled: fn(F64, Array[F64]) -> Array[F64]
+prelude Array[F64].div: fn(Array[F64]) -> Array[F64]
+prelude Array[F64].is_sorted: fn() -> Bool
+prelude Array[F64].mul: fn(Array[F64]) -> Array[F64]
+prelude Array[F64].roll2d: fn(Int, Int, Int) -> Array[F64]
+prelude Array[F64].scale: fn(F64) -> Array[F64]
+prelude Array[F64].shift2d: fn(Int, Int, Int, F64) -> Array[F64]
+prelude Array[F64].shift: fn(Int, F64) -> Array[F64]
 prelude Array[F64].sorted: fn() -> Array[F64]
+prelude Array[F64].stencil2d: fn(Int, Array[F64], F64) -> Array[F64]
+prelude Array[F64].sub: fn(Array[F64]) -> Array[F64]
+prelude Array[I128].is_sorted: fn() -> Bool
 prelude Array[I128].sorted: fn() -> Array[I128]
+prelude Array[I16].is_sorted: fn() -> Bool
 prelude Array[I16].sorted: fn() -> Array[I16]
+prelude Array[I32].is_sorted: fn() -> Bool
 prelude Array[I32].sorted: fn() -> Array[I32]
+prelude Array[I8].is_sorted: fn() -> Bool
 prelude Array[I8].sorted: fn() -> Array[I8]
+prelude Array[Int].is_sorted: fn() -> Bool
 prelude Array[Int].sorted: fn() -> Array[Int]
+prelude Array[String].is_sorted: fn() -> Bool
 prelude Array[String].join: fn(String) -> String
 prelude Array[String].sorted: fn() -> Array[String]
 prelude Array[T].binary_search: fn(T) -> Result[Int, Int]
 prelude Array[T].binary_search_by_key: fn(K, fn(T) -> K effects { | e }) -> Result[Int, Int] effects { | e }
+prelude Array[T].bottom_k: fn(Int) -> Array[T]
+prelude Array[T].bottom_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
+prelude Array[T].chunks: fn(Int) -> Array[Array[T]]
+prelude Array[T].chunks_exact: fn(Int) -> Array[Array[T]]
 prelude Array[T].concat: fn(Array[T]) -> Array[T]
 prelude Array[T].contains: fn(T) -> Bool
+prelude Array[T].dedup: fn() -> Array[T]
+prelude Array[T].dedup_by_key: fn(fn(T) -> G effects { | e }) -> Array[T] effects { | e }
+prelude Array[T].ends_with: fn(Array[T]) -> Bool
 prelude Array[T].extend: fn(Array[T]) -> Array[T]
+prelude Array[T].fill: fn(T) -> Array[T]
 prelude Array[T].first: fn() -> Option[T]
 prelude Array[T].get: fn(Int) -> Option[T]
+prelude Array[T].group_by: fn(fn(T) -> G effects { | e }) -> Map[G, Array[T]] effects { | e }
+prelude Array[T].group_by_key: fn(fn(T) -> G effects { | e }) -> Array[(G, Array[T])] effects { | e }
 prelude Array[T].index_of: fn(T) -> Option[Int]
 prelude Array[T].insert: fn(Int, T) -> Array[T]
 prelude Array[T].is_empty: fn() -> Bool
+prelude Array[T].is_permutation_of: fn(Array[T]) -> Bool
 prelude Array[T].iter: fn() -> Iterator[T]
 prelude Array[T].last: fn() -> Option[T]
+prelude Array[T].last_index_of: fn(T) -> Option[Int]
+prelude Array[T].partition: fn(fn(T) -> Bool effects { | e }) -> (Array[T], Array[T]) effects { | e }
 prelude Array[T].pop: fn() -> Option[(T, Array[T])]
+prelude Array[T].reachable: fn(Array[Array[Int]], Array[Int]) -> Result[Array[T], String]
 prelude Array[T].remove_at: fn(Int) -> Array[T]
 prelude Array[T].retain: fn(fn(T) -> Bool effects { | e }) -> Array[T] effects { | e }
 prelude Array[T].reverse: fn() -> Array[T]
+prelude Array[T].rotate_left: fn(Int) -> Array[T]
+prelude Array[T].rotate_right: fn(Int) -> Array[T]
+prelude Array[T].set: fn(Int, T) -> Array[T]
 prelude Array[T].skip: fn(Int) -> Array[T]
 prelude Array[T].slice: fn(Int, Int) -> Option[Array[T]]
 prelude Array[T].sort_by: fn(fn(T, T) -> Int effects { | e }) -> Array[T] effects { | e }
 prelude Array[T].sort_by_key: fn(fn(T) -> K effects { | e }) -> Array[T] effects { | e }
+prelude Array[T].sorted_desc: fn() -> Array[T]
+prelude Array[T].split_at: fn(Int) -> (Array[T], Array[T])
+prelude Array[T].starts_with: fn(Array[T]) -> Bool
 prelude Array[T].swap: fn(Int, Int) -> Array[T]
 prelude Array[T].take: fn(Int) -> Array[T]
+prelude Array[T].top_k: fn(Int) -> Array[T]
+prelude Array[T].top_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
 prelude Array[T].unique: fn() -> Array[T]
+prelude Array[T].unique_by_key: fn(fn(T) -> G effects { | e }) -> Array[T] effects { | e }
+prelude Array[T].windows: fn(Int) -> Array[Array[T]]
 prelude Array[T].zip: fn(Array[U]) -> Array[(T, U)]
+prelude Array[U128].is_sorted: fn() -> Bool
 prelude Array[U128].sorted: fn() -> Array[U128]
+prelude Array[U16].is_sorted: fn() -> Bool
 prelude Array[U16].sorted: fn() -> Array[U16]
+prelude Array[U32].is_sorted: fn() -> Bool
 prelude Array[U32].sorted: fn() -> Array[U32]
+prelude Array[U64].is_sorted: fn() -> Bool
 prelude Array[U64].sorted: fn() -> Array[U64]
+prelude Array[U8].is_sorted: fn() -> Bool
 prelude Array[U8].sorted: fn() -> Array[U8]
 prelude BinaryHeap[T].is_empty: fn() -> Bool
+prelude BinaryHeap[T].iter: fn() -> Iterator[T]
 prelude BinaryHeap[T].len: fn() -> Int
 prelude BinaryHeap[T].peek: fn() -> Option[T]
 prelude BinaryHeap[T].pop: fn() -> Option[(T, BinaryHeap[T])]
@@ -846,39 +698,105 @@ prelude Deque[T].pop_back: fn() -> Option[(T, Deque[T])]
 prelude Deque[T].pop_front: fn() -> Option[(T, Deque[T])]
 prelude Deque[T].push_back: fn(T) -> Deque[T]
 prelude Deque[T].push_front: fn(T) -> Deque[T]
+prelude F64.acosh: fn() -> F64
+prelude F64.asinh: fn() -> F64
+prelude F64.atanh: fn() -> F64
 prelude F64.clamp: fn(F64, F64) -> F64
+prelude F64.copysign: fn(F64) -> F64
+prelude F64.exp2: fn() -> F64
+prelude F64.exp_m1: fn() -> F64
+prelude F64.format: fn(String) -> Option[String]
+prelude F64.fract: fn() -> F64
 prelude F64.is_infinite: fn() -> Bool
+prelude F64.is_sign_negative: fn() -> Bool
+prelude F64.is_sign_positive: fn() -> Bool
+prelude F64.ln_1p: fn() -> F64
+prelude F64.log: fn(F64) -> F64
+prelude F64.mul_add: fn(F64, F64) -> F64
+prelude F64.recip: fn() -> F64
+prelude F64.signum: fn() -> F64
+prelude F64.to_degrees: fn() -> F64
 prelude F64.to_fixed: fn(Int) -> Option[String]
 prelude F64.to_int: fn() -> Option[Int]
+prelude F64.to_int_round: fn(String) -> Int
+prelude F64.to_radians: fn() -> F64
 prelude F64.to_string: fn() -> String
+prelude F64.total_cmp: fn(F64) -> Int
 prelude Int.abs: fn() -> Int
+prelude Int.abs_diff: fn(Int) -> Option[Int]
+prelude Int.checked_abs: fn() -> Option[Int]
 prelude Int.checked_add: fn(Int) -> Option[Int]
 prelude Int.checked_div: fn(Int) -> Option[Int]
 prelude Int.checked_mul: fn(Int) -> Option[Int]
+prelude Int.checked_neg: fn() -> Option[Int]
+prelude Int.checked_pow: fn(Int) -> Option[Int]
 prelude Int.checked_rem: fn(Int) -> Option[Int]
 prelude Int.checked_sub: fn(Int) -> Option[Int]
 prelude Int.div_euclid: fn(Int) -> Int
+prelude Int.format: fn(String) -> Option[String]
+prelude Int.gcd: fn(Int) -> Option[Int]
+prelude Int.ilog10: fn() -> Option[Int]
+prelude Int.ilog2: fn() -> Option[Int]
+prelude Int.is_power_of_two: fn() -> Bool
+prelude Int.isqrt: fn() -> Option[Int]
+prelude Int.lcm: fn(Int) -> Option[Int]
 prelude Int.max: fn(Int) -> Int
 prelude Int.min: fn(Int) -> Int
+prelude Int.pow: fn(Int) -> Int
 prelude Int.rem_euclid: fn(Int) -> Int
+prelude Int.saturating_add: fn(Int) -> Int
+prelude Int.saturating_mul: fn(Int) -> Int
+prelude Int.saturating_sub: fn(Int) -> Int
 prelude Int.signum: fn() -> Int
+prelude Int.then: fn(Int) -> Int
 prelude Int.to_char: fn() -> Option[Char]
+prelude Int.to_f64_round: fn(String) -> F64
 prelude Int.to_string: fn() -> String
 prelude Int.to_string_radix: fn(Int) -> String
 prelude Int.wrapping_add: fn(Int) -> Int
 prelude Int.wrapping_mul: fn(Int) -> Int
 prelude Int.wrapping_neg: fn() -> Int
 prelude Int.wrapping_sub: fn(Int) -> Int
+prelude Iterator[(K, V)].to_map: fn() -> Map[K, V]
+prelude Iterator[(K, V)].to_sorted_map: fn() -> Map[K, V]
+prelude Iterator[(K, V)].unzip: fn() -> (Array[K], Array[V])
+prelude Iterator[BF16].max: fn() -> Option[BF16]
+prelude Iterator[BF16].min: fn() -> Option[BF16]
+prelude Iterator[Bool].max: fn() -> Option[Bool]
+prelude Iterator[Bool].min: fn() -> Option[Bool]
 prelude Iterator[Char].collect_string: fn() -> String
+prelude Iterator[Char].max: fn() -> Option[Char]
+prelude Iterator[Char].min: fn() -> Option[Char]
+prelude Iterator[F16].max: fn() -> Option[F16]
+prelude Iterator[F16].min: fn() -> Option[F16]
+prelude Iterator[F32].max: fn() -> Option[F32]
+prelude Iterator[F32].min: fn() -> Option[F32]
+prelude Iterator[F64].max: fn() -> Option[F64]
+prelude Iterator[F64].min: fn() -> Option[F64]
+prelude Iterator[I128].max: fn() -> Option[I128]
+prelude Iterator[I128].min: fn() -> Option[I128]
+prelude Iterator[I16].max: fn() -> Option[I16]
+prelude Iterator[I16].min: fn() -> Option[I16]
+prelude Iterator[I32].max: fn() -> Option[I32]
+prelude Iterator[I32].min: fn() -> Option[I32]
+prelude Iterator[I8].max: fn() -> Option[I8]
+prelude Iterator[I8].min: fn() -> Option[I8]
+prelude Iterator[Int].max: fn() -> Option[Int]
+prelude Iterator[Int].min: fn() -> Option[Int]
 prelude Iterator[Option[T]].collect: fn() -> Option[Array[T]]
 prelude Iterator[Result[T, E]].collect: fn() -> Result[Array[T], E]
 prelude Iterator[String].collect_string: fn() -> String
+prelude Iterator[String].max: fn() -> Option[String]
+prelude Iterator[String].min: fn() -> Option[String]
 prelude Iterator[T].all: fn(fn(T) -> Bool effects { | e }) -> Bool effects { | e }
 prelude Iterator[T].any: fn(fn(T) -> Bool effects { | e }) -> Bool effects { | e }
+prelude Iterator[T].bottom_k: fn(Int) -> Array[T]
+prelude Iterator[T].bottom_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
 prelude Iterator[T].chain: fn(Iterator[T]) -> Iterator[T]
 prelude Iterator[T].collect: fn() -> Array[T]
 prelude Iterator[T].count: fn() -> Int
 prelude Iterator[T].counts: fn() -> Map[T, Int]
+prelude Iterator[T].cycle: fn() -> Iterator[T]
 prelude Iterator[T].enumerate: fn() -> Iterator[(Int, T)]
 prelude Iterator[T].filter: fn(fn(T) -> Bool) -> Iterator[T]
 prelude Iterator[T].filter_map: fn(fn(T) -> Option[U]) -> Iterator[U]
@@ -889,22 +807,51 @@ prelude Iterator[T].flat_map: fn(fn(T) -> Array[U]) -> Iterator[U]
 prelude Iterator[T].flat_map: fn(fn(T) -> Iterator[U]) -> Iterator[U]
 prelude Iterator[T].fold: fn(U, fn(U, T) -> U effects { | e }) -> U effects { | e }
 prelude Iterator[T].for_each: fn(fn(T) -> Unit effects { | e }) -> Unit effects { | e }
+prelude Iterator[T].group_by: fn(fn(T) -> G effects { | e }) -> Map[G, Array[T]] effects { | e }
+prelude Iterator[T].group_by_key: fn(fn(T) -> G effects { | e }) -> Array[(G, Array[T])] effects { | e }
+prelude Iterator[T].intersperse: fn(T) -> Iterator[T]
 prelude Iterator[T].last: fn() -> Option[T]
 prelude Iterator[T].map: fn(fn(T) -> U) -> Iterator[U]
+prelude Iterator[T].map_while: fn(fn(T) -> Option[U]) -> Iterator[U]
+prelude Iterator[T].max_by: fn(fn(T, T) -> Int effects { | e }) -> Option[T] effects { | e }
 prelude Iterator[T].max_by_key: fn(fn(T) -> K effects { | e }) -> Option[T] effects { | e }
+prelude Iterator[T].min_by: fn(fn(T, T) -> Int effects { | e }) -> Option[T] effects { | e }
 prelude Iterator[T].min_by_key: fn(fn(T) -> K effects { | e }) -> Option[T] effects { | e }
+prelude Iterator[T].next: fn() -> (Option[T], Iterator[T])
 prelude Iterator[T].nth: fn(Int) -> Option[T]
 prelude Iterator[T].partition: fn(fn(T) -> Bool effects { | e }) -> (Array[T], Array[T]) effects { | e }
 prelude Iterator[T].position: fn(fn(T) -> Bool effects { | e }) -> Option[Int] effects { | e }
 prelude Iterator[T].reduce: fn(fn(T, T) -> T effects { | e }) -> Option[T] effects { | e }
 prelude Iterator[T].rev: fn() -> Iterator[T]
+prelude Iterator[T].rfind: fn(fn(T) -> Bool effects { | e }) -> Option[T] effects { | e }
+prelude Iterator[T].rposition: fn(fn(T) -> Bool effects { | e }) -> Option[Int] effects { | e }
+prelude Iterator[T].scan: fn(U, fn(U, T) -> U) -> Iterator[U]
 prelude Iterator[T].skip: fn(Int) -> Iterator[T]
 prelude Iterator[T].skip_while: fn(fn(T) -> Bool) -> Iterator[T]
+prelude Iterator[T].step_by: fn(Int) -> Iterator[T]
 prelude Iterator[T].take: fn(Int) -> Iterator[T]
 prelude Iterator[T].take_while: fn(fn(T) -> Bool) -> Iterator[T]
 prelude Iterator[T].to_deque: fn() -> Deque[T]
+prelude Iterator[T].to_max_heap: fn() -> BinaryHeap[T]
+prelude Iterator[T].to_max_heap_by_key: fn(fn(T) -> K) -> BinaryHeap[T]
+prelude Iterator[T].to_min_heap: fn() -> BinaryHeap[T]
+prelude Iterator[T].to_min_heap_by_key: fn(fn(T) -> K) -> BinaryHeap[T]
 prelude Iterator[T].to_sorted_set: fn() -> Set[T]
+prelude Iterator[T].top_k: fn(Int) -> Array[T]
+prelude Iterator[T].top_k_by_key: fn(Int, fn(T) -> K effects { | e }) -> Array[T] effects { | e }
+prelude Iterator[T].try_fold: fn(U, fn(U, T) -> Result[U, E] effects { | e }) -> Result[U, E] effects { | e }
+prelude Iterator[T].try_for_each: fn(fn(T) -> Result[Unit, E] effects { | e }) -> Result[Unit, E] effects { | e }
 prelude Iterator[T].zip: fn(Iterator[U]) -> Iterator[(T, U)]
+prelude Iterator[U128].max: fn() -> Option[U128]
+prelude Iterator[U128].min: fn() -> Option[U128]
+prelude Iterator[U16].max: fn() -> Option[U16]
+prelude Iterator[U16].min: fn() -> Option[U16]
+prelude Iterator[U32].max: fn() -> Option[U32]
+prelude Iterator[U32].min: fn() -> Option[U32]
+prelude Iterator[U64].max: fn() -> Option[U64]
+prelude Iterator[U64].min: fn() -> Option[U64]
+prelude Iterator[U8].max: fn() -> Option[U8]
+prelude Iterator[U8].min: fn() -> Option[U8]
 prelude Map[K, V].contains_key: fn(K) -> Bool
 prelude Map[K, V].contains_value: fn(V) -> Bool
 prelude Map[K, V].entries: fn() -> Iterator[(K, V)]
@@ -922,10 +869,15 @@ prelude Map[K, V].max_key: fn() -> Option[K]
 prelude Map[K, V].merge: fn(Map[K, V]) -> Map[K, V]
 prelude Map[K, V].min: fn() -> Option[(K, V)]
 prelude Map[K, V].min_key: fn() -> Option[K]
+prelude Map[K, V].range: fn(K, K) -> Iterator[(K, V)]
+prelude Map[K, V].range_inclusive: fn(K, K) -> Iterator[(K, V)]
 prelude Map[K, V].remove: fn(K) -> Map[K, V]
 prelude Map[K, V].update: fn(K, fn(V) -> V effects { | e }) -> Map[K, V] effects { | e }
+prelude Map[K, V].update_or: fn(K, V, fn(V) -> V effects { | e }) -> Map[K, V] effects { | e }
 prelude Map[K, V].upsert: fn(K, V, fn(V) -> V effects { | e }) -> Map[K, V] effects { | e }
 prelude Map[K, V].values: fn() -> Iterator[V]
+prelude Option[Result[T, E]].transpose: fn() -> Result[Option[T], E]
+prelude Option[T].and: fn(Option[U]) -> Option[U]
 prelude Option[T].and_then: fn(fn(T) -> Option[U] effects { | e }) -> Option[U] effects { | e }
 prelude Option[T].expect: fn(String) -> T
 prelude Option[T].filter: fn(fn(T) -> Bool effects { | e }) -> Option[T] effects { | e }
@@ -935,28 +887,39 @@ prelude Option[T].is_some_and: fn(fn(T) -> Bool) -> Bool
 prelude Option[T].iter: fn() -> Iterator[T]
 prelude Option[T].map: fn(fn(T) -> U effects { | e }) -> Option[U] effects { | e }
 prelude Option[T].map_or: fn(U, fn(T) -> U) -> U
+prelude Option[T].map_or_else: fn(fn() -> U, fn(T) -> U) -> U
 prelude Option[T].ok_or: fn(U) -> Result[T, U]
 prelude Option[T].ok_or_else: fn(fn() -> U) -> Result[T, U]
 prelude Option[T].or: fn(Option[T]) -> Option[T]
 prelude Option[T].or_else: fn(fn() -> Option[T] effects { | e }) -> Option[T] effects { | e }
 prelude Option[T].unwrap: fn() -> T
 prelude Option[T].unwrap_or: fn(T) -> T
+prelude Option[T].unwrap_or_default: fn() -> T
 prelude Option[T].unwrap_or_else: fn(fn() -> T effects { | e }) -> T effects { | e }
+prelude Option[T].xor: fn(Option[T]) -> Option[T]
+prelude Option[T].zip: fn(Option[U]) -> Option[(T, U)]
+prelude Result[Option[T], E].transpose: fn() -> Option[Result[T, E]]
+prelude Result[T, E].and: fn(Result[U, E]) -> Result[U, E]
 prelude Result[T, E].and_then: fn(fn(T) -> Result[U, E] effects { | e }) -> Result[U, E] effects { | e }
 prelude Result[T, E].err: fn() -> Option[E]
 prelude Result[T, E].expect: fn(String) -> T
+prelude Result[T, E].expect_err: fn(String) -> E
 prelude Result[T, E].is_err: fn() -> Bool
 prelude Result[T, E].is_err_and: fn(fn(E) -> Bool) -> Bool
 prelude Result[T, E].is_ok: fn() -> Bool
 prelude Result[T, E].is_ok_and: fn(fn(T) -> Bool) -> Bool
+prelude Result[T, E].iter: fn() -> Iterator[T]
 prelude Result[T, E].map: fn(fn(T) -> U effects { | e }) -> Result[U, E] effects { | e }
 prelude Result[T, E].map_err: fn(fn(E) -> U effects { | e }) -> Result[T, U] effects { | e }
 prelude Result[T, E].map_or: fn(U, fn(T) -> U) -> U
+prelude Result[T, E].map_or_else: fn(fn(E) -> U, fn(T) -> U) -> U
 prelude Result[T, E].ok: fn() -> Option[T]
+prelude Result[T, E].or: fn(Result[T, U]) -> Result[T, U]
 prelude Result[T, E].or_else: fn(fn(E) -> Result[T, U] effects { | e }) -> Result[T, U] effects { | e }
 prelude Result[T, E].unwrap: fn() -> T
 prelude Result[T, E].unwrap_err: fn() -> E
 prelude Result[T, E].unwrap_or: fn(T) -> T
+prelude Result[T, E].unwrap_or_default: fn() -> T
 prelude Result[T, E].unwrap_or_else: fn(fn(E) -> T effects { | e }) -> T effects { | e }
 prelude Set[K].contains: fn(K) -> Bool
 prelude Set[K].difference: fn(Set[K]) -> Set[K]
@@ -970,6 +933,8 @@ prelude Set[K].iter: fn() -> Iterator[K]
 prelude Set[K].len: fn() -> Int
 prelude Set[K].max: fn() -> Option[K]
 prelude Set[K].min: fn() -> Option[K]
+prelude Set[K].range: fn(K, K) -> Iterator[K]
+prelude Set[K].range_inclusive: fn(K, K) -> Iterator[K]
 prelude Set[K].remove: fn(K) -> Set[K]
 prelude Set[K].symmetric_difference: fn(Set[K]) -> Set[K]
 prelude Set[K].to_array: fn() -> Array[K]
@@ -980,23 +945,30 @@ prelude String.chars: fn() -> Iterator[Char]
 prelude String.contains: fn(String) -> Bool
 prelude String.count: fn(String) -> Int
 prelude String.ends_with: fn(String) -> Bool
+prelude String.eq_ignore_case: fn(String) -> Bool
+prelude String.file_name: fn() -> Option[String]
 prelude String.find: fn(String) -> Option[Int]
 prelude String.get: fn(Int) -> Option[Char]
 prelude String.is_ascii: fn() -> Bool
 prelude String.is_empty: fn() -> Bool
+prelude String.join_path: fn(String) -> Option[String]
 prelude String.lines: fn() -> Array[String]
 prelude String.pad_end: fn(Int, Char) -> String
 prelude String.pad_end: fn(Int, String) -> String
 prelude String.pad_start: fn(Int, Char) -> String
 prelude String.pad_start: fn(Int, String) -> String
+prelude String.parent: fn() -> Option[String]
 prelude String.repeat: fn(Int) -> String
 prelude String.replace: fn(String, String) -> String
+prelude String.replacen: fn(String, String, Int) -> String
 prelude String.reverse: fn() -> String
 prelude String.rfind: fn(String) -> Option[Int]
+prelude String.rsplit: fn(String) -> Array[String]
 prelude String.rsplit_once: fn(String) -> Option[(String, String)]
 prelude String.split: fn(String) -> Array[String]
 prelude String.split_once: fn(String) -> Option[(String, String)]
 prelude String.split_whitespace: fn() -> Array[String]
+prelude String.splitn: fn(Int, String) -> Array[String]
 prelude String.starts_with: fn(String) -> Bool
 prelude String.strip_prefix: fn(String) -> Option[String]
 prelude String.strip_suffix: fn(String) -> Option[String]
@@ -1009,3 +981,37 @@ prelude String.trim_end_matches: fn(String) -> String
 prelude String.trim_matches: fn(String) -> String
 prelude String.trim_start: fn() -> String
 prelude String.trim_start_matches: fn(String) -> String
+prelude U64.abs: fn() -> U64
+prelude U64.bit: fn(Int) -> Bool
+prelude U64.checked_abs: fn() -> Option[U64]
+prelude U64.checked_add: fn(U64) -> Option[U64]
+prelude U64.checked_div: fn(U64) -> Option[U64]
+prelude U64.checked_mul: fn(U64) -> Option[U64]
+prelude U64.checked_neg: fn() -> Option[U64]
+prelude U64.checked_pow: fn(Int) -> Option[U64]
+prelude U64.checked_rem: fn(U64) -> Option[U64]
+prelude U64.checked_sub: fn(U64) -> Option[U64]
+prelude U64.count_ones: fn() -> Int
+prelude U64.count_zeros: fn() -> Int
+prelude U64.div_euclid: fn(U64) -> U64
+prelude U64.leading_zeros: fn() -> Int
+prelude U64.pow: fn(Int) -> U64
+prelude U64.rem_euclid: fn(U64) -> U64
+prelude U64.rotate_left: fn(Int) -> U64
+prelude U64.rotate_right: fn(Int) -> U64
+prelude U64.saturating_add: fn(U64) -> U64
+prelude U64.saturating_mul: fn(U64) -> U64
+prelude U64.saturating_sub: fn(U64) -> U64
+prelude U64.signum: fn() -> U64
+prelude U64.swap_bytes: fn() -> U64
+prelude U64.to_f64: fn() -> F64
+prelude U64.to_int: fn() -> Option[Int]
+prelude U64.to_string: fn() -> String
+prelude U64.to_string_radix: fn(Int) -> String
+prelude U64.to_u64: fn() -> Option[U64]
+prelude U64.trailing_zeros: fn() -> Int
+prelude U64.with_bit: fn(Int, Bool) -> U64
+prelude U64.wrapping_add: fn(U64) -> U64
+prelude U64.wrapping_mul: fn(U64) -> U64
+prelude U64.wrapping_neg: fn() -> U64
+prelude U64.wrapping_sub: fn(U64) -> U64

@@ -1,0 +1,13 @@
+import std.battery
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let trace = [
+    battery.Sample { time_s: 0.0, current_a: -1.0, voltage_v: 4.0 },
+    battery.Sample { time_s: 3600.0, current_a: 1.0, voltage_v: 4.0 },
+    battery.Sample { time_s: 4500.0, current_a: 1.0, voltage_v: 3.5 },
+  ]
+  let totals = battery.integrate(trace)?
+  println([totals.charge_ah, totals.discharge_ah])
+  println([totals.charge_wh, totals.discharge_wh])
+  Ok(())
+}

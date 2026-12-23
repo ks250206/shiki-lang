@@ -1,0 +1,14 @@
+import std.cache
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let c = cache.ttl_cache[Int](2)?.put("k", 7, 100, 0)?.put("l", 8, 10, 0)?
+  println((c.len(), c.capacity(), c.keys(5), c.peek("l", 50)))
+  let (hit, c) = c.get("k", 50)
+  println((hit, c.prune(50).len(), c.remove("k").is_empty()))
+  println(c.put("m", 9, 100, 1)?.keys(2))
+  println(cache.ttl_cache[Int](0))
+  println(cache.parse_cache_control("public, max-age=60, no-transform"))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

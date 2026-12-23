@@ -13,7 +13,7 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | Target | CLI Flag | Artifact / Runtime | Supported OS / Host | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **Interpreter (CLI)** | `shiki run` (default) | Direct evaluating VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Full language & every host effect (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) |
-| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). Use `--pipeline core` to exclude the bundled runner. On Linux and macOS a standalone program can also use the network, database, instrument and AI modules. |
+| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). It never bundles the interpreter. On Linux and macOS a standalone program can also use the network, database, instrument and AI modules. |
 | **Cranelift JIT** | `--target jit` for `shiki run` / `shiki test` | In-process machine code | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Core IR including aggregates, views, closures, Console and plain tests. Unsupported inputs report `SHK-B001` ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)) |
 | **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Programs bundled with `shiki.wasm` also run in Node WASI. Direct commands can use granted directories and environment names. |
 | **WASI 0.2 component** | `--target wasip2` | Single `.wasm` Component | Wasmtime 51+ | AOT only. Commands and HTTP handlers can use `wasi:http` and `wasi:sockets` subject to policy. |
@@ -196,8 +196,8 @@ Epic #455 moves each backend onto the shared Core IR one target at a time. So th
 
 | Option | Behavior | Recorded `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend | `core` or `legacy_fallback` (with a `reason`) |
-| `--pipeline legacy` | Runs the existing evaluator or code generator | `legacy` |
+| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend. `build --target native` never falls back and exits with `SHK-B001` instead ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) | `core` or `legacy_fallback` (with a `reason`). For `build --target native`, `core` or `unsupported` |
+| `--pipeline legacy` | Runs the existing evaluator or code generator. Deprecated for `build --target native`, which prints the warning `SHK-B007` | `legacy` |
 | `--pipeline core` | Core IR only. When unsupported, exits with `SHK-B001` before any program side effect and never falls back | `core` or `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged. Neither the trace nor `--pipeline core` changes which frontend compiles the program.
@@ -208,7 +208,7 @@ For Stage 2 native builds the trace also records `frontend` and `requestedRoute`
 
 The interpreter executes verified Core on the Phase 0 VM (ADR 0263). Direct WASI commands lower reachable Core functions to WasmGC (ADRs 0311 and 0335), and JavaScript compiles verified Core to ES modules, including TypeScript packages (ADR 0271). All four paths support checked integer arithmetic, guarded matches, generic functions, closures, views and cleanup blocks. A trap after selection keeps the `core` route. Unsupported programs such as an `F64` comparison record `core_unsupported`. Interpreter runs with a policy use the legacy evaluator under auto. WIT, component and browser builds support strict Core. Non-JS bindings and MIR still report `core_pipeline_not_wired` under strict Core.
 
-The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Use `shiki build --target native --pipeline core` for this development backend; a program outside its range is built through the Core IR to Rust path (ADR 0270) instead. Default native builds and `--release` keep Rust/LLVM. WASI is unchanged. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
+The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. `shiki build --target native` takes the same route, and a program outside its range exits with `SHK-B001`. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
 
 `--target jit` (ADR 0274) is an explicit Core IR route: it records `core` or `unsupported` with `target: "jit"` and never falls back, even under `--pipeline auto`.
 

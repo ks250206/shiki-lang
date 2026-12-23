@@ -1,0 +1,14 @@
+import std.cron
+import std.time
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let at = time.parse("2024-06-03T08:00:00Z")?
+  for text in ["0 9 * * *", "*/15 8-10 * * 1-5", "30 0 29 2 *"] {
+    let expr = cron.parse(text)?
+    println((expr.matches(at, "UTC")?, expr.next_after(at, "Asia/Tokyo", 9)?.map(fn(t: time.Timestamp) { time.format(t, "UTC") })))
+  }
+  println(cron.parse("61 * * * *"))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

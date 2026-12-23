@@ -4,8 +4,8 @@ Every ```shiki fence of docs/src/content/docs/{guide,next,reference} and every
 tests/conformance/*.shiki becomes one record. An example counts as `pass` only
 when `shiki build --target native --pipeline core` reported `actualRoute=core`
 from Stage 2 and the executable wrote, byte for byte, the stdout and stderr of
-the interpreter behind the Stage 0 frontend, with the same exit code. The runner
-that `auto` bundles is never a pass, and neither is a run that hit the time limit.
+the interpreter behind the Stage 0 frontend, with the same exit code. A bundled
+runner is never a pass, and neither is a run that hit the time limit.
 A declaration without an entry point is `check_only` when both frontends accept it.
 
 The rest must be listed in scripts/native_coverage.json, either under the issue
@@ -16,7 +16,8 @@ reason. The check fails on
 - `promoted`: a listed example passes now, so its entry must go,
 - `changed`: a listed example fails in another way: another outcome or
   diagnostic, or, after a mismatch or timeout, output other than the recorded one,
-- `stale`: an entry names an example that no longer exists.
+- `stale`: an entry names an example that no longer exists,
+- `route`: with `--auto`, one of the two builds breaks ADR 0368 (`route_problem`).
 
 Entries are keyed by the page and a digest of the source, so moving an example
 keeps its classification and editing it asks for a new one.
@@ -173,15 +174,16 @@ def materialize(e, root):
     (root / "example_main.shiki").write_text(e.source, encoding="utf-8")
 
 
-def build(cli, root, pipeline, extra_env=None):
+def build(cli, root, pipeline, extra_env=None, source="example_main.shiki"):
     trace = root / f"{pipeline}.trace"
     env = {**os.environ, **(extra_env or {}), "SHIKI_PIPELINE_TRACE": str(trace)}
     env.pop("SHIKI_PIPELINE", None)
-    args = [str(cli), "build", "example_main.shiki", "--target", "native", "--pipeline", pipeline,
+    args = [str(cli), "build", str(source), "--target", "native", "--pipeline", pipeline,
             "--format", "json", "-o", f"{pipeline}.exe"]
     result = execute(args, root, env, timeout=300)
     routes = [json.loads(x) for x in trace.read_text().splitlines()] if trace.exists() else []
-    record = {"command": args[1:], "exit": result["exit"], "stderr": result["stderr"]}
+    record = {"command": args[1:], **result,
+              "executable": (root / f"{pipeline}.exe").exists()}
     if len(routes) > 1:
         raise ValueError(f"{root}: more than one route record: {routes}")
     if routes:
@@ -191,15 +193,50 @@ def build(cli, root, pipeline, extra_env=None):
 
 def reason(record):
     """The first diagnostic of a refused build."""
+    if d := diagnostic(record):
+        message = d.get("message") or ""
+        return f"{d['code']} {message.split(' native build: ')[-1]}"
+    return (record["stderr"].strip().splitlines() or [f"exit {record['exit']}"])[0]
+
+
+def diagnostic(record):
+    """The first JSON diagnostic of a build, or None."""
     for line in record["stderr"].splitlines():
         try:
             d = json.loads(line)
         except ValueError:
             continue
         if isinstance(d, dict) and d.get("code"):
-            message = d.get("message") or ""
-            return f"{d['code']} {message.split(' native build: ')[-1]}"
-    return (record["stderr"].strip().splitlines() or [f"exit {record['exit']}"])[0]
+            return d
+    return None
+
+
+def route_problem(core, auto):
+    """Why these two builds break ADR 0368, or "". `auto` takes the route of an
+    explicit `core`: Stage 2 and Core for a program, and for a refusal a
+    positioned SHK-B001 without an output file. No manifest entry excuses this."""
+    for name, b in (("core", core), ("auto", auto)):
+        route = b.get("actualRoute")
+        if route is None:
+            return f"{name}: no route record"
+        if "legacy" in route:
+            return f"{name}: actualRoute={route}"
+        if b.get("frontend") != "stage2":
+            return f"{name}: frontend={b.get('frontend')}"
+        if route == "core" and b["exit"] == 0:
+            if not b["executable"]:
+                return f"{name}: no executable"
+            continue
+        if b["executable"]:
+            return f"{name}: refused, but wrote an executable"
+        d = diagnostic(b) or {}
+        if d.get("code") != "SHK-B001" or b["exit"] != 1:
+            return f"{name}: refused with exit {b['exit']} and {d.get('code')} instead of SHK-B001"
+        if not (d.get("line") and d.get("column") and (d.get("span") or {}).get("file")):
+            return f"{name}: SHK-B001 without a position"
+    if core["actualRoute"] != auto["actualRoute"]:
+        return f"core took {core['actualRoute']}, auto took {auto['actualRoute']}"
+    return ""
 
 
 def judge(core, reference, native):
@@ -231,6 +268,17 @@ def judge_check(stage0, stage2):
     return "check_only", ""
 
 
+def auto_differs(root, core, auto, native, args, run=None):
+    """Run the binary of `auto` too, unless it is the one of `core`."""
+    if core["exit"] != 0 or auto["exit"] != 0:
+        return ""
+    auto["sameBinary"] = (root / "core.exe").read_bytes() == (root / "auto.exe").read_bytes()
+    if auto["sameBinary"]:
+        return ""
+    again = (run or execute)([str(root / "auto.exe"), *args], root)
+    return "" if observed(again) == observed(native) else "auto: " + difference(again, native) + " differ from core"
+
+
 def compare(e, cli, work, auto=False, extra_env=None):
     root = work / hashlib.sha256(e.id.encode()).hexdigest()[:16]
     materialize(e, root)
@@ -251,10 +299,10 @@ def compare(e, cli, work, auto=False, extra_env=None):
         native = execute([str(root / "core.exe"), "--format=json"], root) if core["exit"] == 0 else None
         outcome, detail = judge(core, reference, native)
         record.update(interpreter=reference, core=core, native=native, outcome=outcome, detail=detail)
-        if auto and outcome != "pass":
-            fallback = build(cli, root, "auto", extra_env)
-            record["auto"] = fallback
-            record["autoRoute"] = fallback.get("actualRoute")
+        if auto:
+            both = build(cli, root, "auto", extra_env)
+            record.update(auto=both, autoRoute=both.get("actualRoute"))
+            record["routeProblem"] = route_problem(core, both) or auto_differs(root, core, both, native, ["--format=json"])
         return record
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -267,6 +315,10 @@ def classify(records, manifest, known=None):
     entries = manifest["examples"]
     for r in records:
         entry = entries.get(r["id"])
+        if r.get("routeProblem"):
+            r["status"] = "unclassified"
+            problems.append(("route", r["id"], r["routeProblem"]))
+            continue
         if r["outcome"] == "check_only":
             r["status"] = "intentional_out_of_scope"
             r["why"] = "declares no entry point: nothing to execute; both frontends accept it"
@@ -305,8 +357,8 @@ def require_complete(records, chosen):
         raise ValueError(f"expected one record per example: {wrong or sorted(counts)}")
 
 
-def load_manifest(path):
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+def load_manifest(path, section="examples"):
+    manifest = {"examples": json.loads(path.read_text(encoding="utf-8"))[section]}
     for key, entry in manifest["examples"].items():
         if entry.get("status") not in STATUSES:
             raise ValueError(f"{key}: status {entry.get('status')!r}")
@@ -333,7 +385,7 @@ def main():
     parser.add_argument("--only", help="regular expression over example locations")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--shard", default="1/1", help="K/N: every N-th example")
-    parser.add_argument("--auto", action="store_true", help="also record the route `auto` takes")
+    parser.add_argument("--auto", action="store_true", help="also build and check with `--pipeline auto`")
     args = parser.parse_args()
     if not os.environ.get("SHIKI_STAGE2_BIN") and not os.environ.get("SHIKI_EMBEDDED_STAGE2"):
         print("warning: SHIKI_STAGE2_BIN is unset; only a packaged CLI has Stage 2", file=sys.stderr)
