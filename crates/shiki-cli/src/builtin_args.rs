@@ -58,14 +58,7 @@ pub fn translate(source: &mut String) -> Fallible<()> {
     if !source.contains('.') {
         return Ok(());
     }
-    let imported_soa = source.contains("Soa")
-        && source.contains("import")
-        && crate::imports::parse_imports(source).is_ok_and(|imports| {
-            imports
-                .iter()
-                .any(|i| i.names.iter().any(|n| n.text == "Soa"))
-        });
-    if !imported_soa && !source.contains('[') && !source.contains("post") {
+    if !source.contains('[') && !source.contains("post") {
         return Ok(());
     }
     let Ok(tokens) = lex(source) else {
@@ -108,9 +101,12 @@ pub fn translate(source: &mut String) -> Fallible<()> {
     };
     // Like the parser, collect declarations before resolving calls, including
     // calls that precede the declaration in this module.
-    let declares_soa = tokens.windows(2).any(|pair| {
-        matches!(pair[0].text(source), "struct" | "enum" | "type") && pair[1].text(source) == "Soa"
-    });
+    let declares = |owner: &str| {
+        tokens.windows(2).any(|pair| {
+            matches!(pair[0].text(source), "struct" | "enum" | "type")
+                && pair[1].text(source) == owner
+        })
+    };
     let mut edits = Vec::new();
     let mut consumed = 0;
     for (i, t) in tokens.iter().enumerate() {
@@ -123,9 +119,6 @@ pub fn translate(source: &mut String) -> Fallible<()> {
             continue;
         }
         let owner = word(i);
-        if owner == "Soa" && declares_soa {
-            continue;
-        }
         let member = word(dot + 1);
         // The frozen checker already knows the exact signature and effect
         // of Http.request. Expand the POST convenience call at its first comma.
@@ -135,10 +128,7 @@ pub fn translate(source: &mut String) -> Fallible<()> {
             && word(dot + 2) == "("
             && list_len(dot + 2) == 4
             && let Some(comma) = separators[dot + 2].1
-            && !tokens.windows(2).any(|p| {
-                matches!(p[0].text(source), "struct" | "enum" | "type")
-                    && p[1].text(source) == "Http"
-            })
+            && !declares(owner)
         {
             let method = tokens[dot + 1].span;
             let pos = tokens[comma].span.end;
@@ -149,13 +139,7 @@ pub fn translate(source: &mut String) -> Fallible<()> {
         let Some(kind) = annotation(owner, member) else {
             continue;
         };
-        if owner == "Soa" && imported_soa {
-            // The seed reserves Soa.new and its siblings. Parentheses
-            // leave a method receiver for the linker to resolve against
-            // the selected import.
-            if !receiver && word(dot + 2) == "(" {
-                edits.push((t.span.start, t.span.end, "(Soa)".to_owned()));
-            }
+        if declares(owner) {
             continue;
         }
         if receiver && !matches!(kind, Annotation::Constructor(_)) {

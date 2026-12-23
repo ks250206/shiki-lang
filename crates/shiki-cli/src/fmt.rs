@@ -34,12 +34,41 @@ fn files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+// The frozen formatter neither continues a line that ends in the `::` of a
+// quantifier nor reads a sign after it as unary. It does both after `==>`, and
+// `true ==> body` means `body`, so format that and take the prefix out again.
+fn format_seed(source: &str) -> Fallible<String> {
+    const PREFIX: &str = " true ==>";
+    let bodies = |source: &str| -> Fallible<Vec<usize>> {
+        let tokens = lex(source)?;
+        let bodies = tokens.iter().filter(|t| t.text(source) == "::");
+        Ok(bodies.map(|t| t.span.end).collect())
+    };
+    if !source.contains("::") {
+        return format_source(source);
+    }
+    let mut masked = source.to_owned();
+    for at in bodies(source)?.into_iter().rev() {
+        masked.insert_str(at, PREFIX);
+    }
+    let Ok(mut output) = format_source(&masked) else {
+        // Report an error at its place in the original source.
+        return format_source(source);
+    };
+    for at in bodies(&output)?.into_iter().rev() {
+        if output[at..].starts_with(PREFIX) {
+            output.replace_range(at..at + PREFIX.len(), "");
+        }
+    }
+    Ok(output)
+}
+
 // The frozen formatter knows compound assignment spacing. Mask each
 // reassignment as += and restore by operator ordinal, so real += operators,
 // comments and string literals stay intact even when whitespace changes.
 fn format_stage0(source: &str) -> Fallible<String> {
     if !source.contains(".=") {
-        return format_source(source);
+        return format_seed(source);
     }
     let mut masked = source.to_owned();
     let mut assignments = Vec::new();
@@ -54,7 +83,7 @@ fn format_stage0(source: &str) -> Fallible<String> {
         }
     }
     if !assignments.contains(&true) {
-        return format_source(source);
+        return format_seed(source);
     }
     // A plain compound assignment would also accept a non-method RHS.
     shiki_syntax::module_info(&crate::host_source::prepare_host(
@@ -62,7 +91,7 @@ fn format_stage0(source: &str) -> Fallible<String> {
         source.to_owned(),
         false,
     ))?;
-    let mut output = format_source(&masked)?;
+    let mut output = format_seed(&masked)?;
     let mut restore = assignments.into_iter();
     for t in lex(&output)? {
         if t.text(&output) == "+=" && restore.next() == Some(true) {
@@ -74,7 +103,7 @@ fn format_stage0(source: &str) -> Fallible<String> {
 
 // Stage 0 accepts either modifier alone. Preserve async as a unique inline
 // comment while formatting the generator, without touching strings or trivia.
-fn format_host(source: &str) -> shiki_syntax::Fallible<String> {
+pub fn format_host(source: &str) -> Fallible<String> {
     if !source.contains("generator") || !source.contains("async") {
         return format_stage0(source);
     }

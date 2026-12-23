@@ -240,6 +240,8 @@ pub struct Program {
   pub functions: Array[Function],
   pub macros: Array[Function],
   pub operations: Array[Prototype],
+  // The visibility of each effect of `operations`.
+  pub effect_visibility: Map[String, Visibility],
   pub proofs: Array[Theorem],
   pub structs: Array[Struct],
   pub enums: Array[Enum],

@@ -995,6 +995,9 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
     Ok(rows)
 }
 
+#[path = "bindings.rs"]
+#[allow(dead_code)]
+mod bindings;
 #[path = "builtin_args.rs"]
 mod builtin_args;
 
@@ -1034,8 +1037,18 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     // supplied snapshot, with no filesystem reload between check and solve.
     // Validate vc1 against the original offsets above, then reparse the
     // same Stage 2 translations as the interpreter, including imports.
+    let written = sources.clone();
+    let open = |(), module: &str| {
+        let id = keys
+            .iter()
+            .position(|k| k.split('\0').next() == Some(module))?;
+        Some(((), written[id].1.as_str()))
+    };
     for (path, source) in &mut sources {
         *source = host_source(std::mem::take(source));
+        bindings::adapt(source, |module, name| {
+            bindings::exports_effect(&open, (), module, name)
+        });
         builtin_args::translate(source).map_err(|d| io::Error::other(d.message))?;
         *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
     }

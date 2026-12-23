@@ -1023,10 +1023,8 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
     },
     None => (),
   }
-  for op in st.g.modules[st.m].program.operations {
-    if op.name.text == n.text {
-      return Ok((define(st, loc(st, n.span), loc(st, op.name.span)), op_type(st, op)?))
-    }
+  if let Some((home, op)) = resolve.effect_of(st.g, st.m, n.text) {
+    return Ok((define(st, loc(st, n.span), resolve.at(st.g.modules[home].file, op.name.span)), op_type(st, home, op)?))
   }
   // A `const` of another module, which comptime folds into a literal.
   match st.g.consts.get(q) {
@@ -1513,25 +1511,25 @@ fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
   Ok((st, Ty.TyResult(output, Ty.TyString)))
 }
 
-fn op_type(st: St, op: ast.Prototype) -> Result[Ty, Problem] {
+// `home` is the module that declares the effect.
+fn op_type(st: St, home: Int, op: ast.Prototype) -> Result[Ty, Problem] {
   let mut ps: Array[Ty] = []
-  for p in op.params { ps = ps.push(resolve.lower(st.g, st.m, [], p.annotation.unwrap())?) }
-  let r = match op.result { Some(t) => resolve.lower(st.g, st.m, [], t)?, None => Ty.TyUnit }
-  Ok(Ty.TyFn(ps, r, Row { labels: [op.name.text], ..types.pure() }))
+  for p in op.params { ps = ps.push(resolve.lower(st.g, home, [], p.annotation.unwrap())?) }
+  let r = match op.result { Some(t) => resolve.lower(st.g, home, [], t)?, None => Ty.TyUnit }
+  Ok(Ty.TyFn(ps, r, Row { labels: [st.g.modules[home].prefix + op.name.text], ..types.pure() }))
 }
 
 fn operation(st: St, n: Name, args: Array[Int], handled: Bool) -> Out {
-  for op in st.g.modules[st.m].program.operations {
-    if op.name.text == n.text {
-      let st = define(st, loc(st, n.span), loc(st, op.name.span))
-      let t = op_type(st, op)?
-      if !handled {
-        return apply(st, n, t, args, true)
-      }
-      return handler(note(st, loc(st, n.span), t), n, t, args)
-    }
+  let (home, op) = match resolve.effect_of(st.g, st.m, n.text) {
+    Some(found) => found,
+    None => return Err(unknown_name(st, n)),
   }
-  Err(unknown_name(st, n))
+  let st = define(st, loc(st, n.span), resolve.at(st.g.modules[home].file, op.name.span))
+  let t = op_type(st, home, op)?
+  if !handled {
+    return apply(st, n, t, args, true)
+  }
+  handler(note(st, loc(st, n.span), t), n, t, args)
 }
 
 fn handler(st: St, n: Name, t: Ty, args: Array[Int]) -> Out {
@@ -2916,7 +2914,7 @@ fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty,
     },
     None => Ty.TyUnit,
   }
-  Ok((st, Ty.TyFn(ps, result, resolve.row_of(req.effect_row))))
+  Ok((st, Ty.TyFn(ps, result, resolve.row_of(st.g, home, req.effect_row))))
 }
 
 fn matches_generic(t: Ty) -> Bool { match t { Ty.TyParam(_) | Ty.TyDyn(_) => true, _ => false } }
@@ -3730,7 +3728,7 @@ fn task(st: St, v: Int) -> Out {
             if names.len() != 1 {
               return Err(fail(st, worker.span, "SHK-T002", "Task.all expects a unary async worker"))
             }
-            if !types.is_empty_row(resolve.row_of(row)) {
+            if !types.is_empty_row(resolve.row_of(st.g, st.m, row)) {
               return Err(fail(st, worker.span, "SHK-E002", "a Task.all worker closure has no effects clause: the effects of the task it names count for the caller"))
             }
             let param = match annotations[0] { Some(t) => resolve.lower(st.g, st.m, st.generics, t)?, None => item }
@@ -4711,7 +4709,7 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
       for label in limit.labels { if !labels.contains(label) { labels = labels.push(label) } }
     }
     Row { labels: labels.sorted(), ..st.allowed }
-  } else { resolve.row_of(row) }
+  } else { resolve.row_of(st.g, st.m, row) }
   let st = St { chain: false, worker: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
   let (st, _) = expect(st, body, expected)?
   let st = St { chain: outer.chain, worker: outer.worker, contract: outer.contract, allowed: outer.allowed, asynchronous: outer.asynchronous, result: outer_result, loops: outer_loops, locals: st.locals[0..<base], closures: outer_closures, item: outer_item, ..st }
@@ -5685,7 +5683,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
     for op in md.program.operations {
       let site = loc(st, op.name.span)
       st = define(st, site, site)
-      st.types = st.types.insert(resolve.packed(site), (site, op_type(st, op)?))
+      st.types = st.types.insert(resolve.packed(site), (site, op_type(st, m, op)?))
     }
     for tr in md.program.traits {
       for d in tr.defaults {

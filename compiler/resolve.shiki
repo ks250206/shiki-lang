@@ -161,6 +161,7 @@ fn declared_names(p: Program) -> Array[Name] {
     for v in e.variants { out = out.push(v.name) }
   }
   for c in p.consts { out = out.push(c.name) }
+  for op in p.operations { out = out.push(op.name) }
   out
 }
 
@@ -178,6 +179,7 @@ fn declared(p: Program) -> (Map[String, Visibility], Map[String, Visibility]) {
   for t in p.traits { kinds = kinds.insert(t.name.text, t.visibility) }
   for f in p.functions { values = values.insert(f.signature.name.text, f.visibility) }
   for c in p.consts { values = values.insert(c.name.text, c.visibility) }
+  for (name, visibility) in p.effect_visibility.iter() { values = values.insert(name, visibility) }
   (kinds, values)
 }
 
@@ -258,6 +260,19 @@ fn rgb_fields(node: ast.Expr, fields: Name, keys: Array[String]) -> ast.Expr {
 
 fn rgb_adapter(adapter: Name, child: Int) -> ast.Expr {
   ast.Expr { kind: Syntax.Expr(ExprKind.Call(adapter)), children: [child], span: adapter.span }
+}
+
+// Whether `text`, a selected name or `alias::name`, is an effect of the
+// module that it names.
+fn imports_effect(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
+  let (dep, raw) = match text.split_once("::") {
+    Some((alias, name)) => (aliases.get(alias), name),
+    None => (selected.get(text), text),
+  }
+  match dep {
+    Some(path) => module_at(l, l.ids.get(path).unwrap()).program.effect_visibility.contains_key(raw),
+    None => false,
+  }
 }
 
 fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
@@ -400,6 +415,19 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
         continue
       }
     }
+    // `Ask(1)`, `a.Ask(1)` and `Ask.handle(...)` of an imported effect.
+    let performed = match node.kind {
+      Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some(ExprKind.Perform(n)),
+      Syntax.Expr(ExprKind.Method(n)) if n.text == "handle" => match arena[node.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(v)) if imports_effect(l, aliases, selected, v.text) => Some(ExprKind.Handle(n)),
+        _ => None,
+      },
+      _ => None,
+    }
+    if let Some(kind) = performed {
+      arena[index] = ast.Expr { kind: Syntax.Expr(kind), ..node }
+      continue
+    }
     let (owner, method, site, first) = match node.kind {
       Syntax.Expr(ExprKind.Method(n)) => match arena[node.children[0]].kind {
         Syntax.Expr(ExprKind.Var(v)) => (v.text, n.text, Span { start: v.span.start, end: n.span.end }, 1),
@@ -468,7 +496,7 @@ fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: Strin
 
 pub fn check_member(dep: Module, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
   let path = dep.path
-  let table = if kind == "type" { dep.types } else { dep.values }
+  let table = if kind == "type" { dep.types } else if kind == "effect" { dep.program.effect_visibility } else { dep.values }
   match table.get(raw) {
     Some(Visibility.Public) => Ok(()),
     Some(Visibility.Package) => Ok(()),
@@ -503,6 +531,30 @@ fn linked(l: Loader, file: Int, n: Name, kind: String) -> Result[Unit, Problem] 
   }
 }
 
+// The parser accepts every selected name in an effect row, because only
+// the module that declares the name can tell whether it is an effect.
+fn linked_row(l: Loader, file: Int, row: ast.Effects) -> Result[Unit, Problem] {
+  let m = module_at(l, file)
+  for n in row.labels {
+    if parser.builtin_effect(n.text) || m.program.effect_visibility.contains_key(n.text) { continue }
+    if n.text.contains("::") {
+      linked(l, file, n, "effect")?
+      continue
+    }
+    if imports_effect(l, m.aliases, m.selected, n.text) { continue }
+    // A re-exported name needs the linker of the host, as other values do.
+    if let Some(path) = m.selected.get(n.text) {
+      let dep = module_at(l, l.ids.get(path).unwrap())
+      let public = dep.program.imports.iter().any(fn(i) { i.visibility == Visibility.Public && i.names.iter().any(fn(x: Name) { x.text == n.text }) })
+      if public { check_member(dep, file, n, n.text, "effect")? }
+    }
+    let mut known: Array[String] = m.program.effect_visibility.keys().collect()
+    for name in m.selected.keys() { if imports_effect(l, m.aliases, m.selected, name) { known = known.push(name) } }
+    return Err(problem("SHK-E001", at(file, n.span), parser.unknown_effect(n.text, known)))
+  }
+  Ok(())
+}
+
 fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
   match t.kind {
     TypeKind.Named(n, args) => {
@@ -514,8 +566,9 @@ fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
       for a in items { linked_type(l, file, a)? }
       Ok(())
     },
-    TypeKind.Function(params, result, _, _) => {
+    TypeKind.Function(params, result, row, _) => {
       for a in params { linked_type(l, file, a)? }
+      linked_row(l, file, row)?
       linked_type(l, file, result)
     },
     _ => Ok(()),
@@ -529,6 +582,7 @@ fn linked_prototype(l: Loader, file: Int, f: ast.Prototype) -> Result[Unit, Prob
       None => (),
     }
   }
+  linked_row(l, file, f.effect_row)?
   match f.result {
     Some(t) => linked_type(l, file, t),
     None => Ok(()),
@@ -608,11 +662,13 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
   match e.kind {
     Syntax.Expr(ExprKind.Var(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
     Syntax.Expr(ExprKind.Call(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
+    Syntax.Expr(ExprKind.Perform(n)) => linked(l, file, n, "value")?,
     Syntax.Expr(ExprKind.Record(_, args, n, _)) => {
       linked(l, file, n, "type")?
       for a in args { linked_type(l, file, a)? }
     },
-    Syntax.Expr(ExprKind.Closure(_, annotations, result, _, _, _)) => {
+    Syntax.Expr(ExprKind.Closure(_, annotations, result, row, _, _)) => {
+      linked_row(l, file, row)?
       for a in annotations {
         match a {
           Some(t) => linked_type(l, file, t)?,
@@ -762,6 +818,11 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
     }
   }
   for a in p.aliases { linked_type(l, file, a.target)? }
+  for op in p.operations { linked_prototype(l, file, op)? }
+  for t in p.traits {
+    for req in t.methods { linked_row(l, file, req.effect_row)? }
+    for d in t.defaults { linked_row(l, file, d.signature.effect_row)? }
+  }
   for f in p.functions {
     linked_prototype(l, file, f.signature)?
     linked_function(l, file, p.arena, f)?
@@ -985,9 +1046,29 @@ pub fn value_name(g: Globals, m: Int, text: String) -> String {
 
 // ------------------------------------------------------------- lowering
 
-pub fn row_of(e: ast.Effects) -> Row {
+// The module that declares the effect that `text` names in `m`.
+pub fn effect_of(g: Globals, m: Int, text: String) -> Option[(Int, ast.Prototype)] {
+  let (home, raw) = origin(g, m, text)
+  for op in g.modules[home].program.operations {
+    if op.name.text == raw {
+      return Some((home, op))
+    }
+  }
+  None
+}
+
+// A label is named after the declaration, like a type, so that `Ask`,
+// `a.Ask` and the `Ask` of the module `a` itself are one effect.
+fn effect_label(g: Globals, m: Int, text: String) -> String {
+  if parser.builtin_effect(text) {
+    return text
+  }
+  match effect_of(g, m, text) { Some((home, op)) => g.modules[home].prefix + op.name.text, None => text }
+}
+
+pub fn row_of(g: Globals, m: Int, e: ast.Effects) -> Row {
   let mut labels: Array[String] = []
-  for n in e.labels { labels = labels.push(n.text) }
+  for n in e.labels { labels = labels.push(effect_label(g, m, n.text)) }
   let tail = match e.tail {
     Some(n) => Some(n.text),
     None => None,
@@ -1089,7 +1170,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
     TypeKind.Function(params, result, eff, asynchronous) => {
       let mut out: Array[Ty] = []
       for i in params { out = out.push(lower(g, m, generics, i)?) }
-      let row = row_of(eff)
+      let row = row_of(g, m, eff)
       Ok(Ty.TyFn(out, lower(g, m, generics, result)?, Row { callback: asynchronous, ..row }))
     },
     TypeKind.Dyn(bounds) => {
@@ -1339,7 +1420,8 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
   let mut params: Array[Ty] = []
   let mut seen: Set[String] = Set.new()
   for p in s.params {
-    seen = unique(seen, p.name.text, at(g.modules[m].file, p.name.span))?
+    // `_` binds no name, so a signature can repeat it.
+    if p.name.text != "_" { seen = unique(seen, p.name.text, at(g.modules[m].file, p.name.span))? }
     params = match p.annotation {
       Some(t) => params.push(lower(g, m, generics, t)?),
       None => params.push(Ty.TyOther("_")),
@@ -1349,7 +1431,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
     Some(t) => lower(g, m, generics, t)?,
     None => Ty.TyUnit,
   }
-  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
 }
 
 // The built-in method table, by method name, and the static functions.
@@ -1614,7 +1696,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
               return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
             }
           }
-          let row = row_of(req.effect_row)
+          let row = row_of(g, home, req.effect_row)
           let extra = actual.row.labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
           if actual.row.tail != None && row.tail == None && extra.is_empty() {
             return Err(problem("SHK-T007", actual.decl, prefix + " must keep the effects of the trait declaration" + types.show_row(row)))
@@ -1768,7 +1850,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       if f.test || name == "main" {
         for label in f.signature.effect_row.labels {
           if !parser.builtin_effect(label.text) {
-            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text + " at entry point"))
+            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text.replace("::", ".") + " at entry point"))
           }
         }
       }

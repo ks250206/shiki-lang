@@ -86,6 +86,7 @@ fn declarations(g: resolve.Globals) -> Declarations {
   let mut items: Array[Loc] = []
   for m in g.modules {
     for f in m.program.functions { items = items.push(resolve.at(m.file, f.signature.name.span)) }
+    for op in m.program.operations { items = items.push(resolve.at(m.file, op.name.span)) }
     for r in m.program.structs {
       for field in r.fields { items = items.push(resolve.at(m.file, field.name.span)) }
     }

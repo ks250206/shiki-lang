@@ -85,7 +85,7 @@ impl Server {
     pub(super) fn range_formatting(&self, params: &Value) -> Option<Value> {
         let path = file(params)?;
         let text = &self.docs.get(&path)?.text;
-        let Ok(new) = format_source(text) else {
+        let Ok(new) = crate::fmt::format_host(text) else {
             return Some(json!([]));
         };
         let first = params["range"]["start"]["line"].as_u64()? as usize;

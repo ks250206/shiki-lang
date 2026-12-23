@@ -5,6 +5,7 @@ mod allocations;
 mod assist;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
+mod bindings;
 mod builtin_args;
 mod bundle;
 #[cfg(not(target_family = "wasm"))]
@@ -2189,13 +2190,18 @@ fn open_project(
 
 // Resolve the exact Stage 2 snapshot before any byte-changing host pass.
 // Entry points and imported modules must go through the same sequence.
-fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
+fn adapt_module(
+    path: &Path,
+    source: &mut String,
+    effect: impl Fn(&str, &str) -> bool,
+) -> Fallible<()> {
     let trace = NO_DBG.get() != Some(&true);
     let original = (trace && source.contains("dbg")).then(|| source.clone());
     #[cfg(not(target_family = "wasm"))]
     {
         *source = shiki_compiler::compiler_host::host_source(std::mem::take(source));
     }
+    bindings::adapt(source, effect);
     builtin_args::translate(source)?;
     *source = host_source::prepare_translated(
         &path.display().to_string(),
@@ -2323,7 +2329,16 @@ fn load_snapshot(
         r.modules.push("@".into());
         r.original.push((sources[0].0.clone(), source.clone()));
     }
-    if let Err(d) = adapt_module(&project.entry, &mut source) {
+    // Whether `module`, imported by a module of `package`, exports the effect.
+    let open = |package: usize, module: &str| {
+        let key = project.resolve(package, module);
+        let index = *modules.get(&key)?;
+        Some((key.0, inputs[index].1.as_str()))
+    };
+    let effect = |package: usize| {
+        move |module: &str, name: &str| bindings::exports_effect(&open, package, module, name)
+    };
+    if let Err(d) = adapt_module(&project.entry, &mut source, effect(0)) {
         sources[0].1 = source;
         return Err(d);
     }
@@ -2402,7 +2417,7 @@ fn load_snapshot(
             {
                 content.push_str(include_str!("sync_extensions.shiki.in"));
             }
-            if let Err(mut d) = adapt_module(&path, &mut content) {
+            if let Err(mut d) = adapt_module(&path, &mut content, effect(package)) {
                 d.span.file = id;
                 translation_error.get_or_insert(d);
             }

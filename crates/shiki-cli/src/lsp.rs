@@ -2,7 +2,7 @@
 use crate::{Project, package};
 use lsp_server::{Message, Notification, Response};
 use serde_json::{Value, json};
-use shiki_syntax::{Diagnostic, Fallible, Kind, Program, Span, format_source, lex};
+use shiki_syntax::{Diagnostic, Fallible, Kind, Program, Span, lex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -424,7 +424,7 @@ impl Server {
         let path = file(p)?;
         let text = &self.docs.get(&path)?.text;
         if method == "textDocument/formatting" {
-            let Ok(new) = format_source(text) else {
+            let Ok(new) = crate::fmt::format_host(text) else {
                 return Some(json!([]));
             };
             let all = Span {
