@@ -3818,6 +3818,23 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Break => return transfer(cx, initial, at, "", true, c),
     ExprKind.Continue => return transfer(cx, initial, at, "", false, c),
     ExprKind.LabeledExit(op, label) => return transfer(cx, initial, at, label, op == "break", c),
+    // `panic`, `todo` and `unreachable` raise SHK-R012 and produce no value.
+    ExprKind.Call(n) if ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+      let (s, prefix) = cfg.emit(initial, at, Ty.String, Op.Text(match n.text {
+        "panic" => "SHK-R012 ",
+        "todo" => "SHK-R012 not yet implemented",
+        _ => "SHK-R012 entered unreachable code",
+      }))
+      let (s, text) = if c.is_empty() { (s, prefix) } else {
+        let (s, message) = expr(cx, s, c[0])?
+        if s.current < 0 {
+          return Ok((s, -1))
+        }
+        emit(cx, s, at, Ty.String, Op.Concat(prefix, message))?
+      }
+      let (s, _) = emit(cx, s, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
+      return Ok((cfg.finish(s, at, Exit.Trap("SHK-R012", "computed")), -1))
+    },
     _ => (),
   }
   let mut s = initial

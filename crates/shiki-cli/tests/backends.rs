@@ -380,6 +380,7 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
                     "run",
                     "-W",
                     "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+                    "--env=SHIKI_WASM_STACK=8388608",
                     &module,
                 ])
                 .output()
@@ -2004,11 +2005,11 @@ fn main() effects { Console } {
     }
 }
 
-/// `shiki run --target wasm` writes a large output through a pipe in full,
-/// and reports an exhausted linear-memory stack as a located SHK-R005
-/// without a backend error (ADR 0153).
+/// `shiki run --target wasm` writes a large output through a pipe in full.
+/// Large frames reach the depth limit of the interpreter, which is a located
+/// SHK-R005 without a backend error (ADR 0153, ADR 0269).
 #[test]
-fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
+fn wasm_runner_writes_large_output_and_reaches_the_depth_limit() {
     let dir = tempdir().unwrap();
     let big = dir.path().join("big.shiki");
     fs::write(
@@ -2023,10 +2024,8 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
     assert!(wasm.status.success(), "{wasm:?}");
     assert!(wasm.stdout.len() > 1 << 20);
     assert_eq!(wasm.stdout, reference.stdout);
-    // A function with many locals takes more linear-memory stack per call
-    // than 9,000 calls leave, with or without the runtime library (ADR 0220,
-    // ADR 0231). 150 locals no longer exhausted the stack once the runtime
-    // changes of ADR 0224 to 0229 made the frames smaller.
+    // 9,000 calls with 300 locals fit the 256 MiB that the CLI gives the
+    // engine. One call above the limit stops at the function.
     let mut heavy = String::from("fn heavy(n: Int, k: Int) -> Int {\n  if n == 0 { return k }\n");
     for i in 0..300 {
         heavy.push_str(&match i % 3 {
@@ -2038,9 +2037,13 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
         });
     }
     heavy.push_str("  heavy(n - 1, (v0 + v1 + v2 + v299) % 7) + 3\n}\n");
-    heavy.push_str("fn main() effects { Console } {\n  println(heavy(9000, 1))\n}\n");
+    heavy.push_str(
+        "fn main() effects { Console } {\n  println(heavy(9000, 1))\n  println(heavy(9999, 1))\n}\n",
+    );
     let deep = dir.path().join("heavy.shiki");
     fs::write(&deep, heavy).unwrap();
+    let reference = run(&deep, "interpreter");
+    assert!(!reference.stdout.is_empty(), "{reference:?}");
     for cache in [None, Some("off")] {
         let mut command = shiki_command();
         if let Some(cache) = cache {
@@ -2051,6 +2054,7 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
             .output()
             .unwrap();
         assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
+        assert_eq!(wasm.stdout, reference.stdout);
         let stderr = String::from_utf8_lossy(&wasm.stderr);
         assert!(
             stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),

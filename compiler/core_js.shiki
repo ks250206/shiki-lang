@@ -272,7 +272,8 @@ pub fn item_target(f: ir.Function) -> Option[Int] {
     }
   }
   let mut ids: Array[Int] = []
-  for p in block.params {
+  // The environment is not an argument of the item.
+  for p in block.params[1..<block.params.len()] {
     ids = ids.push(p.id)
   }
   if returned == call.result.id && words(call.result.ty) && block.params.iter().all(fn(p: ir.Definition) { words(p.ty) }) && args == ids {

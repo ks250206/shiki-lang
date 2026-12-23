@@ -1,9 +1,11 @@
 import { Worker, isMainThread, workerData } from "node:worker_threads";
 
+const STACK_MB = 256;
+
 if (isMainThread) {
   new Worker(new URL(import.meta.url), {
     workerData: process.argv.slice(2),
-    resourceLimits: { stackSizeMb: 256 },
+    resourceLimits: { stackSizeMb: STACK_MB },
   });
 } else {
   const fs = await import("node:fs");
@@ -14,6 +16,8 @@ if (isMainThread) {
   const result = await run(fs.readFileSync(path), {
     jsStringBuiltins: mode,
     allowJsStringPolyfill: allowPolyfill,
+    // Node keeps a part of the worker's stack for itself.
+    stackSize: (STACK_MB - 1) * 1024 * 1024,
     stdout: text => fs.writeSync(1, text),
     stderr: text => fs.writeSync(2, text),
   });

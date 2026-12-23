@@ -99,7 +99,7 @@ shiki build square.shiki --target native -o square
 
 Windows では実行ファイル名を `square.exe` にします。`wasm` は WASI Preview 1 に対応したモジュールです。Node.js の WebAssembly API で検証してから保存します。ブラウザ上の [Playground](../../playground/) は、入力を直接評価する WebAssembly 版インタプリタを使っています。
 
-Wasm モジュールの呼び出しの深さの上限はインタプリタと同じ 10,000、値の入れ子の深さの上限は 10,000 です（[ADR 0153](https://github.com/ks250206/shiki-lang/blob/main/specification/0153-wasi-depth-limits.md)）。`shiki run --target wasm` は 256 MiB のスタックを持つスレッドでモジュールを動かします。保存したモジュールを自分で動かすときは、ホストのスタックを 8 MiB 以上にしてください。Node.js なら `new Worker(..., { resourceLimits: { stackSizeMb: 8 } })` のワーカー、Wasmtime なら `wasmtime run -W max-wasm-stack=8388608` です。ホストのスタックが先に尽きると、`shiki run` は最後に入った関数の位置で `SHK-R005` を出しますが、ほかのホストではそのホストのエラーになります。
+Wasm モジュールの呼び出しの深さの上限はインタプリタと同じ 10,000、値の入れ子の深さの上限は 10,000 です（[ADR 0153](https://github.com/ks250206/shiki-lang/blob/main/specification/0153-wasi-depth-limits.md)）。`shiki run --target wasm` は 256 MiB のスタックを持つスレッドでモジュールを動かします。保存したモジュールを Wasmtime で動かすときは、`-W max-wasm-stack=268435456` と `--env SHIKI_WASM_STACK=268435456` を一緒に指定してください。指定しない場合、モジュールは Wasmtime の既定の 512 KiB を仮定し、エンジンのスタックが尽きる前に `SHK-R005` で止まります。詳しくは [Wasm エンジンとスタック](../../reference/targets/#wasm-エンジンとスタック) を参照してください。
 
 保存した実行ファイルや Wasm モジュール、`node` で実行した JavaScript モジュールも、実行時エラーを `shiki run` と同じ `square.shiki:3:9: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コード `1` で終わります。成果物は位置の表示のために、読み込んだソースファイルのパスと各行の先頭の位置を持ちます（ソースの本文は含みません）。
 

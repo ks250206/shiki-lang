@@ -409,6 +409,7 @@ impl Body<'_> {
                 } else {
                     self.order(&t, span)?
                 };
+                self.recursive_site(&t, span);
                 self.put([arg(self, 0), arg(self, 1), Call(f)]);
                 if i == N::ValueCmp {
                     self.put([I64ExtendI32S]);
@@ -447,6 +448,7 @@ impl Body<'_> {
                 let t = self.locals[&args[0]].1.clone();
                 self.put(capture());
                 let show = self.printer(&t, span)?;
+                self.recursive_site(&t, span);
                 self.put([arg(self, 0), I32Const(0), Call(show)]);
                 let take = self.take();
                 self.put([Call(take)]);
@@ -1868,7 +1870,7 @@ impl Body<'_> {
                 } else {
                     self.order(t, span)?
                 };
-                vec![Call(f)]
+                self.nested_call(t, f)
             }
         })
     }
@@ -1974,7 +1976,7 @@ impl Body<'_> {
         } else {
             self.extra.orders.insert(t.clone(), f);
         }
-        let mut o: Vec<Instruction<'static>> = vec![];
+        let mut o = self.recursive_entry(t);
         // `order` of two scalars on the stack via locals 0 and 1.
         let scalar_order = |lt: Instruction<'static>, gt: Instruction<'static>| {
             vec![
@@ -2083,7 +2085,8 @@ impl Body<'_> {
                     o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                 } else {
                     let f = self.order(&elem, span)?;
-                    o.extend([Call(f), LocalTee(5), If(Empty), LocalGet(5), Return, End]);
+                    o.extend(self.nested_call(&elem, f));
+                    o.extend([LocalTee(5), If(Empty), LocalGet(5), Return, End]);
                 }
                 o.extend([
                     LocalGet(2),
@@ -2155,14 +2158,9 @@ impl Body<'_> {
                         o.extend(self.compare_parts(part, span, true)?);
                         o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                     } else {
-                        o.extend([
-                            Call(self.order(part, span)?),
-                            LocalTee(5),
-                            If(Empty),
-                            LocalGet(5),
-                            Return,
-                            End,
-                        ]);
+                        let f = self.order(part, span)?;
+                        o.extend(self.nested_call(part, f));
+                        o.extend([LocalTee(5), If(Empty), LocalGet(5), Return, End]);
                     }
                 }
                 o.extend([
@@ -2209,14 +2207,8 @@ impl Body<'_> {
                                 o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                             } else {
                                 let g = self.order(&ft, span)?;
-                                o.extend([
-                                    Call(g),
-                                    LocalTee(5),
-                                    If(Empty),
-                                    LocalGet(5),
-                                    Return,
-                                    End,
-                                ]);
+                                o.extend(self.nested_call(&ft, g));
+                                o.extend([LocalTee(5), If(Empty), LocalGet(5), Return, End]);
                             }
                         }
                         o.push(I32Const(i32::from(eq)));
@@ -2260,14 +2252,8 @@ impl Body<'_> {
                                     o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                                 } else {
                                     let g = self.order(&ft, span)?;
-                                    o.extend([
-                                        Call(g),
-                                        LocalTee(5),
-                                        If(Empty),
-                                        LocalGet(5),
-                                        Return,
-                                        End,
-                                    ]);
+                                    o.extend(self.nested_call(&ft, g));
+                                    o.extend([LocalTee(5), If(Empty), LocalGet(5), Return, End]);
                                 }
                             }
                             o.push(End);

@@ -267,7 +267,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     }
     let mut funcs = FunctionSection::new();
     let mut code = CodeSection::new();
-    for f in &p.functions {
+    for (me, f) in p.functions.iter().enumerate() {
         let sig = &f.signature;
         let ty = extra.reserve();
         extra.types.ty().function(
@@ -275,7 +275,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
             [table.value(&sig.result).unwrap()],
         );
         funcs.function(ty);
-        code.function(&Body::compile(p, f, &table, &mut extra)?);
+        code.function(&Body::compile(p, me, &table, &mut extra)?);
     }
 
     // Check `main` returning `Result[_, E]` or `Option[_]` so `Err`/`None`
@@ -321,6 +321,17 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         code.function(&body);
     }
     let mut globals = GlobalSection::new();
+    // STACK and SITE. The host replaces the default budget (ADR 0269).
+    for value in [STACK_DEFAULT, -1] {
+        globals.global(
+            GlobalType {
+                val_type: I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(value),
+        );
+    }
     if extra.captures || !extra.bench_sinks.is_empty() {
         for limit in [65536, 1 << 20] {
             globals.global(
@@ -333,7 +344,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
             );
         }
     }
-    // Slots 0 and 1 are reserved for capture limits. Each specialization
+    // The two slots at CAPTURES are reserved for capture limits. Each specialization
     // gets a private typed sink so even an unused result escapes the call.
     for ty in extra.bench_sinks {
         let init = match ty {
@@ -355,6 +366,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     }
     let mut exports = ExportSection::new();
     exports.export("main", ExportKind::Func, main_export);
+    exports.export("__shiki_stack", ExportKind::Global, STACK);
     for (name, idx) in polyfill_exports {
         exports.export(name, ExportKind::Func, idx);
     }
@@ -465,6 +477,18 @@ fn emit_main_wrapper(
         out: Function::new([]),
     };
     let err_printer = b.printer(err_ty, span)?;
+    let recursive = b.extra.cyclic.contains(err_ty).then_some(site_id);
+    if recursive.is_some() {
+        extra.sites.push(serde_json::json!([
+            crate::types::display_name(&entry.item.name),
+            span.file,
+            span.start,
+            span.end,
+            "SHK-R005",
+            "call depth limit exceeded"
+        ]));
+    }
+    let site_id = extra.sites.len() as i32;
     extra.sites.push(serde_json::json!([
         crate::types::display_name(&entry.item.name),
         span.file,
@@ -482,11 +506,13 @@ fn emit_main_wrapper(
         I32Const(err_k as i32),
         I32Eq,
         If(Empty),
-        I32Const(0),
-        I32Const(9),
-        I64Const(0),
-        Call(PRINT),
     ] {
+        f.instruction(&op);
+    }
+    if let Some(site) = recursive {
+        f.instruction(&I32Const(site)).instruction(&GlobalSet(SITE));
+    }
+    for op in [I32Const(0), I32Const(9), I64Const(0), Call(PRINT)] {
         f.instruction(&op);
     }
     for byte in b"SHK-R011 " {
@@ -566,6 +592,8 @@ struct Extra {
     /// Structural `value.eq` and `value.cmp` helpers per type.
     equals: std::collections::BTreeMap<IrTy, u32>,
     orders: std::collections::BTreeMap<IrTy, u32>,
+    /// Types that contain themselves and have a printer or comparison.
+    cyclic: std::collections::BTreeSet<IrTy>,
     tree_access: std::collections::BTreeMap<u32, (u32, u32)>,
     /// The helper that turns the captured host text into a string.
     take: Option<u32>,
@@ -576,6 +604,56 @@ struct Extra {
     /// Monomorphic intrinsic helpers by intrinsic name.
     named: std::collections::BTreeMap<&'static str, u32>,
 }
+
+/// The remaining engine stack in bytes (ADR 0269 addendum, #641). The two
+/// capture budgets and the benchmark sinks follow `SITE`.
+const STACK: u32 = 0;
+/// The site that reports `SHK-R005` for a recursive helper.
+const SITE: u32 = 1;
+const CAPTURES: u32 = 2;
+/// The Wasmtime default of 512 KiB without 32 KiB for leaf helpers. A host
+/// that knows its stack raises it through the `__shiki_stack` export.
+const STACK_DEFAULT: i32 = 491520;
+/// One frame of a recursive printer or comparison.
+const HELPER_FRAME: i32 = 256;
+
+/// The arguments of a direct self call that ends `b` and whose result is
+/// returned unchanged, through the empty joins of `if` and `match`.
+fn self_tail<'f>(
+    f: &'f core::Function,
+    me: usize,
+    b: &'f core::BasicBlock,
+) -> Option<&'f [ValueId]> {
+    let last = b.instructions.last()?;
+    let Op::Call {
+        target: Callee::Direct(id),
+        ref args,
+        ..
+    } = last.op
+    else {
+        return None;
+    };
+    if id.0 != me {
+        return None;
+    }
+    let mut value = last.result.id;
+    let mut at = b;
+    for _ in &f.blocks {
+        match &at.terminator.as_ref()?.kind {
+            Exit::Return(v) => return (*v == value).then_some(args),
+            Exit::Jump(e) if e.args == [value] => {
+                at = &f.blocks[e.target.0];
+                if !at.instructions.is_empty() {
+                    return None;
+                }
+                value = at.params[0].id;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl Extra {
     fn reserve(&mut self) -> u32 {
         let i = self.next;
@@ -728,10 +806,11 @@ fn exit_succs(exit: &Exit, unwind: Option<ir::BlockId>, out: &mut Vec<usize>) {
 impl<'a> Body<'a> {
     fn compile(
         p: &'a ir::Program<core::Function>,
-        f: &'a core::Function,
+        me: usize,
         table: &'a TypeTable,
         extra: &'a mut Extra,
     ) -> Result<Function, Unsupported> {
+        let f = &p.functions[me];
         let mut locals = std::collections::BTreeMap::new();
         let mut types = vec![];
         // Liveness-based local coloring across basic blocks: keeps WasmGC
@@ -970,6 +1049,11 @@ impl<'a> Body<'a> {
         let pc = types.len() as u32;
         let refs = types.iter().map(|t| matches!(t, ValType::Ref(_))).collect();
         types.extend([I32; 8]);
+        // A frame that can unwind keeps the budget which its handlers restore.
+        let unwinds = f.blocks.iter().any(|b| b.unwind.is_some());
+        if unwinds {
+            types.push(I32);
+        }
         let out = Function::new_with_locals_types(types.into_iter().skip(f.signature.params.len()));
         let mut s = Self {
             p,
@@ -992,20 +1076,29 @@ impl<'a> Body<'a> {
         ) && f.signature.params.len() == 1
         {
             let ty = nullable(table.value(&f.signature.params[0].ty).unwrap());
-            let slot = 2 + s.extra.bench_sinks.len() as u32;
+            let slot = CAPTURES + 2 + s.extra.bench_sinks.len() as u32;
             s.extra.bench_sinks.push(ty);
             s.put([LocalGet(0), GlobalSet(slot)]);
         }
-        // Check depth at the real callee, including indirect dispatch.
+        // Check depth at the real callee, including indirect dispatch. The
+        // frame must also fit the rest of the engine stack, which would
+        // otherwise end the guest without a diagnostic or a cleanup. The
+        // baseline tier of V8 needs at most this many bytes.
+        let frame = 128 + 20 * pc as i32 + 8 * f.signature.params.len() as i32;
+        let lifted = f.lifted.is_some() || f.direct_lambda;
         s.put([
             I32Const(-2),
             Call(FRAME),
             LocalTee(pc + 1),
             I32Const(crate::CALL_DEPTH_LIMIT as i32),
             I32GeU,
+            GlobalGet(STACK),
+            I32Const(frame),
+            I32LtS,
+            I32Or,
             If(Empty),
         ]);
-        if f.lifted.is_some() {
+        if lifted {
             // Like Vm::apply, report the caller site before entering a lifted function.
             s.put([
                 I32Const(-1),
@@ -1022,7 +1115,25 @@ impl<'a> Body<'a> {
                 "call depth limit exceeded",
             );
         }
-        s.put([End]);
+        s.put([End, GlobalGet(STACK), I32Const(frame), I32Sub]);
+        if unwinds {
+            s.put([LocalTee(pc + 8)]);
+        }
+        s.put([GlobalSet(STACK)]);
+        // A self tail call keeps the engine frame and counts a logical one
+        // (ADR 0281).
+        let tails: Vec<Option<&[ValueId]>> = f
+            .blocks
+            .iter()
+            .map(|b| {
+                if unwinds || lifted {
+                    None
+                } else {
+                    self_tail(f, me, b)
+                }
+            })
+            .collect();
+        let looping = tails.iter().any(Option::is_some);
         // A `br_table` dispatch loop jumps directly to each basic block in O(1)
         // without chaining fallthrough merges across blocks (which otherwise
         // causes quadratic GC-type snapshot growth in V8 Turboshaft on large
@@ -1047,14 +1158,48 @@ impl<'a> Body<'a> {
                     ),
                 ]);
             }
-            for i in &b.instructions {
+            let calls = b.instructions.len() - usize::from(tails[k].is_some());
+            for i in &b.instructions[..calls] {
                 s.op(&i.op, &i.result)?;
                 s.put([LocalSet(s.locals[&i.result.id].0)]);
             }
+            if let Some(args) = tails[k] {
+                let call = &b.instructions[calls];
+                s.site(&f.signature.item.name, call.result.span, "", "");
+                s.put([Call(FRAME)]);
+                s.depth_limit();
+                let edge = core::Edge {
+                    target: ir::BlockId(0),
+                    args: args.to_vec(),
+                };
+                s.edge(&edge, loop_depth);
+                s.put([Unreachable]);
+                continue;
+            }
             let t = b.terminator.as_ref().unwrap();
             match &t.kind {
-                Exit::Return(x) => s.put([s.get(*x), Return]),
-                Exit::TailJump(e) | Exit::Jump(e) => s.edge(e, loop_depth),
+                Exit::Return(x) => {
+                    if looping {
+                        s.put([I32Const(-3), LocalGet(pc + 1), I32Sub, Call(FRAME), Drop]);
+                    }
+                    s.put([
+                        s.get(*x),
+                        GlobalGet(STACK),
+                        I32Const(frame),
+                        I32Add,
+                        GlobalSet(STACK),
+                        Return,
+                    ]);
+                }
+                Exit::Jump(e) => s.edge(e, loop_depth),
+                // The iterations of a countdown count as logical calls too.
+                // A tail loop has no handler, so its entry depth is free to
+                // follow them.
+                Exit::TailJump(e) => {
+                    s.put([LocalGet(pc + 1), I32Const(1), I32Add, LocalTee(pc + 1)]);
+                    s.depth_limit();
+                    s.edge(e, loop_depth);
+                }
                 Exit::Branch {
                     condition,
                     then_,
@@ -1108,6 +1253,8 @@ impl<'a> Body<'a> {
                     I32Sub,
                     Call(FRAME),
                     Drop,
+                    LocalGet(pc + 8),
+                    GlobalSet(STACK),
                     I32Const(h.0 as i32),
                     LocalSet(pc),
                     Br(loop_depth),
@@ -1167,6 +1314,13 @@ impl<'a> Body<'a> {
     fn trap(&mut self, span: Span, code: &str, msg: &str) {
         self.site(&self.f.signature.item.name, span, code, msg);
         self.put([I64Const(0), I64Const(0), I64Const(0), Call(TRAP), Throw(0)]);
+    }
+    /// Trap when the logical depth on the stack reaches the limit.
+    fn depth_limit(&mut self) {
+        self.put([I32Const(crate::CALL_DEPTH_LIMIT as i32), I32GeU, If(Empty)]);
+        let span = self.f.signature.item.span;
+        self.trap(span, "SHK-R005", "call depth limit exceeded");
+        self.put([End]);
     }
     fn guard(&mut self, span: Span) {
         self.put([If(Empty)]);
@@ -1326,9 +1480,9 @@ impl<'a> Body<'a> {
                     self.extra.captures = true;
                     let n = xs.len() as i32;
                     self.put([
-                        GlobalGet(0),
+                        GlobalGet(CAPTURES),
                         I32Eqz,
-                        GlobalGet(1),
+                        GlobalGet(CAPTURES + 1),
                         I32Const(n),
                         I32LtU,
                         I32Or,
@@ -1337,14 +1491,14 @@ impl<'a> Body<'a> {
                     self.trap(span, "SHK-R005", "closure environment limit exceeded");
                     self.put([
                         End,
-                        GlobalGet(0),
+                        GlobalGet(CAPTURES),
                         I32Const(1),
                         I32Sub,
-                        GlobalSet(0),
-                        GlobalGet(1),
+                        GlobalSet(CAPTURES),
+                        GlobalGet(CAPTURES + 1),
                         I32Const(n),
                         I32Sub,
-                        GlobalSet(1),
+                        GlobalSet(CAPTURES + 1),
                     ]);
                 }
 
@@ -1424,6 +1578,7 @@ impl<'a> Body<'a> {
             Op::Perform(id, ref args) if self.p.operations[id.0].item.name == "$dbg" => {
                 for &arg in args {
                     let show = self.printer(self.locals[&arg].1, span)?;
+                    self.recursive_site(self.locals[&arg].1, span);
                     self.put([self.get(arg), I32Const(0), Call(show)]);
                 }
                 self.put([

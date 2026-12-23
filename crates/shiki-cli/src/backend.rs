@@ -665,13 +665,9 @@ pub fn wasi_benchmark(
     ])
     .map_err(io)?;
     let mut runner = Command::new("wasmtime");
-    runner.args([
-        "run",
-        "-C",
-        "cache=n",
-        "-W",
-        "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
-    ]);
+    runner
+        .args(["run", "-C", "cache=n"])
+        .args(shiki_compiler::compiler_host::wasm_stack_args());
     runner.args(shiki_compiler::compiler_host::wasi_debug_args());
     let ((args, env), grants) = shiki_compiler::compiler_host::wasi_policy::snapshot(
         policy.unwrap_or(""),

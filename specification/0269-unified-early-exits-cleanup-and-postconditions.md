@@ -94,3 +94,45 @@ target/debug/shiki build cleanup.shiki --target core-ir
 - failing `requires`, and `ensures` on every exit, seeing only parameters and `result`;
 - the handler dump, the verifier rejecting misused handlers and handler reads of protected definitions;
 - exits from cleanup bodies, which remain unsupported.
+
+## Addendum: Wasm engine stacks (2026-12-23, [#641](https://github.com/ks250206/shiki-lang/issues/641))
+
+### Problem
+
+An engine stack overflow is not a Shiki trap. Wasmtime reports `call stack exhausted` and V8 throws `RangeError`. Neither runs a cleanup, and neither has a location. The `wasm-gc`, `wasm` and `wasip2` emitters only compared the logical depth with 10,000. The WASI emitter also lowered that limit for large functions with a static estimate for an 8 MiB stack.
+
+- On default stacks the engine came first for 22 of 26 measured shapes of unbounded recursion on Wasmtime 53 (512 KiB), and for 26 of 26 on Node.js 24 (984 KiB main thread).
+- The per-function limit could not add up frames of different functions.
+- On WASI it stopped small recursive functions with several blocks before 10,000 calls, unlike the interpreter.
+
+### Decision
+
+1. **Byte budget.** A module keeps the remaining stack bytes in a mutable `i32` global. A function traps with `SHK-R005` when the logical depth is 10,000 or when the budget is smaller than its frame. Otherwise it subtracts its frame, and every return adds it back.
+2. **Unwinding.** A function with a handler saves the budget in a local. The handler restores it together with the logical depth, so a cleanup has the depth and the bytes of its own frame. The first trap still wins.
+3. **Frame bound.** With `p` parameters, `s` other locals that live across blocks, `t` block-local ones and `b` blocks:
+   - Cranelift: `64 + 24p + 32s + 10(t + b)`. It splits a local that lives across blocks into up to four slots.
+   - V8: `128 + 20(p + s + t) + 8p`. This also bounds the frames of its optimizing tier.
+   - A component can run on both and takes the larger value.
+   - A recursive printer or comparison takes 256 bytes per level.
+4. **The host states its stack.** A module cannot read the engine limit. It starts with 512 KiB, the Wasmtime default, minus 32 KiB for leaf helpers.
+   - WASI reads `SHIKI_WASM_STACK=<bytes>` from the environment. A value below 64 KiB is ignored.
+   - `wasm-gc` exports the global as `__shiki_stack`. `host.mjs` sets it from the option `stackSize`, or measures up to 4 MiB of free stack. It keeps 128 KiB for host calls.
+   - `shiki run` and `shiki bench` give all three targets 256 MiB and state it.
+5. **Self tail calls.** A direct self call whose result is returned unchanged becomes a loop in functions without handlers, also through the joins of nested `if` and `match`. Each iteration records its call site and counts as a logical call, so ADR 0281's limit and location hold with one engine frame. `tail_jump` from the countdown pass counts its iterations too.
+6. **Recursive values.** The printers and comparisons of a type that contains itself charge the same budget. They report the expression that entered them. A trap discards the text of a value that was printed in part.
+7. **Locations.** A lifted function reports its caller at the limit. A WASI module records that site before an indirect call. A closure that the optimizer turned into a plain function still counts as lifted. The self-hosted `item_target` now skips the environment parameter, so the wrapper of a function item is not an extra logical call.
+8. **`panic`, `todo` and `unreachable`** lower in the self-hosted compiler as `trap.text` followed by `SHK-R012`, as in the Rust lowering. `wasip2` rejected them before.
+
+### Consequences
+
+- Without a stated stack, a small function reaches about 2,400 calls on Wasmtime (8,100 before the engine error) and 3,200 on Node.js (7,300 before). The bound is an estimate with a margin, and no diagnostic is possible after the engine error.
+- `-W max-wasm-stack` alone does not raise the depth. The environment variable must accompany it.
+- The bound is measured, not proved. A new engine version or another engine can need new measurements.
+- The WASI value depth limit stays at 10,000 (ADR 0153).
+- Raw `emit-wasmgc` output and the Rust emitter stay byte-identical (ADR 0298).
+
+### Verification
+
+`crates/shiki-cli/tests/selfhost_wasm_stack.rs` compares status, stdout, stderr and JSON with the interpreter on the three targets, for Stage 0 and Stage 2. It also runs unbounded recursion with small, large and mixed frames on the default, 8 MiB and 256 MiB stacks.
+
+One difference remains. For unbounded recursion through `dyn`, the interpreter counts the dispatch differently and names the other function of the cycle. Native, JavaScript and the three Wasm targets agree with each other.
