@@ -16,5 +16,8 @@ wasmi = "0.46"
 wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
 wit-parser = "0.245"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"

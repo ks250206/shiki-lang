@@ -25,6 +25,10 @@ pub struct Project {
     /// A second world of the same policy.
     other: Option<(&'static str, Value)>,
     timeout_ms: u64,
+    /// Relative to the directory of the program.
+    policy: &'static str,
+    /// Further entries of the policy.
+    pub more: Value,
 }
 
 fn shapes_wit() -> String {
@@ -52,6 +56,8 @@ impl Project {
             }),
             other: None,
             timeout_ms: 20_000,
+            policy: "policy.json",
+            more: json!({}),
         };
         success(
             project
@@ -111,21 +117,25 @@ impl Project {
     pub fn program(&self, imports: &str, body: &str) -> Command {
         let mut policy = json!({
             "timeout_ms": self.timeout_ms,
+            "read_root": ".",
             "wit_modules": { &self.world: self.grant },
         });
+        for (key, value) in self.more.as_object().unwrap() {
+            policy[key] = value.clone();
+        }
         if let Some((world, grant)) = &self.other {
             policy["wit_modules"][world] = grant.clone();
         }
-        fs::write(self.path("policy.json"), policy.to_string()).unwrap();
+        fs::write(self.path(self.policy), policy.to_string()).unwrap();
         let main = format!(
-            "import api\n{imports}async fn main() effects {{ Async, Clock, Unsafe, Console }} {{\n{body}\n}}\n"
+            "import api\n{imports}async fn main() effects {{ Async, Clock, FileSystem, Process, Unsafe, Console }} {{\n{body}\n}}\n"
         );
         fs::write(self.path("main.shiki"), main).unwrap();
         if NATIVE {
             success(&mut native_build(self.dir.path(), "main"));
             let mut run = Command::new(self.path(PROGRAM));
             run.current_dir(self.dir.path());
-            run.args(["--policy", "policy.json"]);
+            run.args(["--policy", self.policy]);
             return run;
         }
         self.interpreter()
@@ -133,7 +143,7 @@ impl Project {
 
     fn interpreter(&self) -> Command {
         let mut run = self.shiki();
-        run.args(["run", "main.shiki", "--policy", "policy.json"]);
+        run.args(["run", "main.shiki", "--policy", self.policy]);
         run
     }
 
@@ -181,7 +191,7 @@ fn starts(dir: &tempfile::TempDir) -> usize {
 
 /// What the helper `trace` saw.
 fn traced(dir: &tempfile::TempDir) -> Vec<String> {
-    let log = fs::read_to_string(dir.path().join("trace")).unwrap();
+    let log = fs::read_to_string(dir.path().join("trace.log")).unwrap();
     log.lines().map(String::from).collect()
 }
 
@@ -269,6 +279,65 @@ pub fn infinite(x: F64) -> F64 { x / 0.0 }
          Ok(Some(Some(42)))\nOk((true, 11))\nOk(1.5)\nOk('夢')\nOk(Ok(()))\nOk(Err(\"no\"))\n\
          Ok([\"北\", \"\", \"end\"])\nErr(\"non-finite WIT float\")\n"
     );
+}
+
+/// Serialization has nothing to do with a call: every field has its declared
+/// type, also one that JSON leaves out or takes apart.
+#[test]
+fn serde_attributes_do_not_change_a_call() {
+    let source = "pub struct Place { pub x: Int }\n\
+                  pub struct Note { pub id: Int, pub internal: Int, pub place: Place }\n\
+                  pub fn same(n: Note) -> Note { Note { id: n.id + 1, ..n } }\n";
+    let wit = String::from_utf8(build(source, "wit")).unwrap();
+    let component = build(source, "component");
+    let project = Project::new(&wit, "shiki:library/library", &component, &["same"]);
+    let call = |internal: &str, value: &str| {
+        project.run_with(
+            &format!(
+                "struct Place {{ x: Int }}\nstruct Note {{ id: Int, @serde(skip) internal: {internal}, \
+                 @serde(flatten) place: Place }}\n"
+            ),
+            &format!(
+                r#"let n = Note {{ id: 1, internal: {value}, place: Place {{ x: 3 }} }}
+  let r: Result[Note, String] = await Wit.call("shiki:library/library", "same", n)
+  match r {{ Ok(m) => println(f"{{m.id}} {{m.internal}} {{m.place.x}}"), Err(e) => println(e) }}"#
+            ),
+        )
+    };
+    assert_eq!(call("Int", "42"), "2 42 3\n");
+    // JSON has no place for this field, but the WIT record has another type.
+    assert_eq!(call("Bool", "true"), "WIT type mismatch\n");
+}
+
+/// The path of the policy leads to every file that it names.
+#[test]
+fn a_policy_path_can_have_any_characters() {
+    let mut project = Project::shapes(&["sum"]);
+    project.policy = "方針 é 🌙/規則.json";
+    let place = project.path("方針 é 🌙");
+    fs::create_dir(&place).unwrap();
+    for name in ["api.wit", "guest.wasm"] {
+        fs::rename(project.path(name), place.join(name)).unwrap();
+    }
+    fs::write(place.join("note.txt"), "found").unwrap();
+    let out =
+        project.run("println(await api.sum([1, 2]))\nprintln(await Fs.read_text(\"note.txt\"))");
+    assert_eq!(out, "Ok(3)\nOk(\"found\")\n");
+}
+
+/// The kill of the helper breaks the pipe while the program writes to it. On
+/// Unix that raises a signal, whose default action would end the program.
+#[test]
+fn a_broken_pipe_does_not_end_the_program() {
+    let (_dir, helper) = rogue("deaf");
+    let component = bulky(40, 800);
+    assert!(component.len() > 1 << 18, "{}", component.len());
+    let wit = "package t:t; world w { export f: func(x: s64, y: s64) -> s64; }";
+    let project = Project::new(wit, "t:t/w", &component, &["f"])
+        .set("helper", helper.to_str().unwrap())
+        .timeout(500);
+    let out = project.run("println(await api.f(1, 2))\nprintln(await api.f(1, 2))");
+    assert_eq!(out, format!("Err(\"{TIMEOUT}\")\n").repeat(2));
 }
 
 #[test]

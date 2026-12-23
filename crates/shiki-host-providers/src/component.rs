@@ -5,21 +5,18 @@
 //! Only `shiki_host_v2_component_*` refer to this module, so the linker drops
 //! it, and `shiki-wit` with it, from every program without a WIT call.
 use crate::{
-    ARGUMENT, BUSY, FAILED, INVALID, OK,
-    exec::{Body, attempt, with},
+    ARGUMENT, BUSY, FAILED, FINISHED, INVALID, OK,
+    exec::{Body, External, attempt, with},
     guard, put,
 };
 use serde::Deserialize;
-use shiki_wit::{Call, Cancel, Grant, MAX_CALLS, RAW_BYTES, Sessions, Type, denied};
+use shiki_wit::{Call, Cancel, Grant, MAX_CALLS, RAW_BYTES, Sessions, Type, denied, spawning};
 use std::{
+    any::Any,
     collections::{BTreeMap, VecDeque},
-    ffi::OsString,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -55,6 +52,8 @@ struct Provider {
     grants: BTreeMap<String, Grant>,
     sessions: Sessions,
     timeout: Duration,
+    /// When the program ended, which stops every call.
+    closed: OnceLock<Instant>,
 }
 
 #[derive(Default)]
@@ -66,8 +65,6 @@ struct Pool {
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 static IDLE: Condvar = Condvar::new();
-/// The program ends and stops every call.
-static CLOSING: AtomicBool = AtomicBool::new(false);
 
 struct Work {
     provider: Arc<Provider>,
@@ -82,25 +79,47 @@ struct Work {
 }
 
 /// What the task and the thread of a call share.
-#[derive(Default)]
 struct Job {
-    cancelled: AtomicBool,
-    done: Mutex<Option<Result<Vec<u8>, String>>>,
+    cancelled: OnceLock<Instant>,
+    outcome: Mutex<Outcome>,
 }
 
-impl Cancel for Job {
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Relaxed) || CLOSING.load(Relaxed)
+enum Outcome {
+    Pending,
+    Completed(Result<Vec<u8>, String>),
+    /// A poll has returned the result.
+    Consumed,
+}
+
+impl Job {
+    fn new(outcome: Outcome) -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: OnceLock::new(),
+            outcome: Mutex::new(outcome),
+        })
     }
 }
 
-/// The task's half. The executor drops it when the task ends, also when it is
-/// cancelled, and nobody can use the result then.
+impl Cancel for Work {
+    fn cancelled(&self) -> Option<Instant> {
+        let both = [&self.job.cancelled, &self.provider.closed];
+        both.into_iter().filter_map(OnceLock::get).min().copied()
+    }
+}
+
+/// The task's half. Nobody can use the result after its end.
 struct Ticket(Arc<Job>);
+
+impl External for Ticket {
+    fn cancel(&self) {
+        // The first request counts.
+        self.0.cancelled.get_or_init(Instant::now);
+    }
+}
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.0.cancelled.store(true, Relaxed);
+        self.cancel();
     }
 }
 
@@ -112,27 +131,34 @@ fn pool<R>(change: impl FnOnce(&mut Pool) -> R) -> R {
     change(lock(&POOL).get_or_insert_default())
 }
 
+/// `None` if no readable text can have this description. Only an empty text
+/// may be null.
+///
 /// # Safety
-/// `data[0..len]` is readable for `'a`.
-unsafe fn slice<'a>(text: &Text) -> &'a [u8] {
+/// `data[0..len]` is readable for `'a`, if `data` is not null and `len` is at
+/// most `isize::MAX`.
+unsafe fn slice<'a>(text: &Text) -> Option<&'a [u8]> {
     if text.len == 0 {
-        return &[];
+        return Some(&[]);
     }
-    // SAFETY: by this function's contract.
-    unsafe { std::slice::from_raw_parts(text.data, text.len as usize) }
+    let len = isize::try_from(text.len).ok()?;
+    if text.data.is_null() {
+        return None;
+    }
+    // SAFETY: by this function's contract, after the checks above.
+    Some(unsafe { std::slice::from_raw_parts(text.data, len.cast_unsigned()) })
 }
 
 #[cfg(unix)]
-fn policy_path(bytes: &[u8]) -> Option<OsString> {
-    use std::os::unix::ffi::OsStringExt;
-    Some(OsString::from_vec(bytes.to_vec()))
+fn policy_path(bytes: &[u8]) -> Option<&Path> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(Path::new(std::ffi::OsStr::from_bytes(bytes)))
 }
 
-/// The C runtime has this argument in the code page of the system, which
-/// cannot express every path.
+/// The C runtime converts the wide argument of the process to UTF-8.
 #[cfg(not(unix))]
-fn policy_path(_: &[u8]) -> Option<OsString> {
-    std::env::args_os().skip_while(|a| a != "--policy").nth(1)
+fn policy_path(bytes: &[u8]) -> Option<&Path> {
+    std::str::from_utf8(bytes).ok().map(Path::new)
 }
 
 /// Read `wit_modules` of the policy document. ARGUMENT refuses the policy.
@@ -151,55 +177,61 @@ pub unsafe extern "C" fn shiki_host_v2_component_open(
             return ARGUMENT;
         };
         // SAFETY: by this function's contract.
-        let (document, path) = unsafe { (slice(document), slice(path)) };
-        let (Ok(policy), Some(path)) = (
+        let (Some(document), Some(path)) = (unsafe { (slice(document), slice(path)) }) else {
+            return ARGUMENT;
+        };
+        let timeout = Duration::from_millis(timeout_ms);
+        let (Ok(policy), Some(path), Some(_)) = (
             serde_json::from_slice::<Policy>(document),
             policy_path(path),
+            Instant::now().checked_add(timeout),
         ) else {
             return ARGUMENT;
         };
-        let base = Path::new(&path).parent().unwrap_or(Path::new("."));
+        let base = path.parent().unwrap_or(Path::new("."));
         let mut grants = policy.wit_modules;
         for grant in grants.values_mut() {
             grant.resolve(base);
         }
-        CLOSING.store(false, Relaxed);
         pool(|pool| {
             pool.provider = Some(Arc::new(Provider {
                 grants,
                 sessions: Sessions::default(),
-                timeout: Duration::from_millis(timeout_ms),
+                timeout,
+                closed: OnceLock::new(),
             }));
         });
         OK
     })
 }
 
-fn refused(message: String) -> Job {
-    Job {
-        done: Mutex::new(Some(Err(message))),
-        ..Job::default()
-    }
-}
-
 /// Start a call. The ticket is a handle for `component_poll` and
 /// `shiki_host_v2_release`, which also cancels the call.
 ///
 /// # Safety
-/// `call` is null or readable, and so are its texts. `ticket` is writable.
+/// `call` is null or readable, and so are its texts. `ticket` is null or
+/// writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shiki_host_v2_component_begin(
     call: *const CallArg,
     ticket: *mut u64,
 ) -> u32 {
     guard(|| {
+        if ticket.is_null() {
+            return ARGUMENT;
+        }
+        // SAFETY: by this function's contract.
+        unsafe { put(ticket, 0) };
         // SAFETY: by this function's contract.
         let Some(call) = (unsafe { call.as_ref() }) else {
             return ARGUMENT;
         };
         // SAFETY: by this function's contract.
-        let [world, function, types, args] =
+        let texts =
             unsafe { [&call.world, &call.function, &call.types, &call.args].map(|t| slice(t)) };
+        let [Some(world), Some(function), Some(types), Some(args)] = texts else {
+            return ARGUMENT;
+        };
         let (Ok(world), Ok(function), Some((params, result))) = (
             String::from_utf8(world.to_vec()),
             String::from_utf8(function.to_vec()),
@@ -210,19 +242,19 @@ pub unsafe extern "C" fn shiki_host_v2_component_begin(
         let Some(provider) = pool(|pool| pool.provider.clone())
             .filter(|provider| provider.grants.contains_key(&world))
         else {
-            let job = refused(denied(result.is_some()).into());
-            let handle = register(Arc::new(job));
+            let refused = Err(denied(result.is_some()).into());
+            let handle = register(Job::new(Outcome::Completed(refused)));
             // SAFETY: by this function's contract.
             unsafe { put(ticket, handle) };
             return OK;
         };
-        let job = Arc::new(Job::default());
-        let handle = register(job.clone());
-        let deadline = Instant::now() + provider.timeout;
-        submit(Work {
+        let Some(deadline) = Instant::now().checked_add(provider.timeout) else {
+            return ARGUMENT;
+        };
+        let mut work = Work {
             provider,
-            job,
-            ticket: handle,
+            job: Job::new(Outcome::Pending),
+            ticket: 0,
             deadline,
             world,
             function,
@@ -230,9 +262,11 @@ pub unsafe extern "C" fn shiki_host_v2_component_begin(
             result,
             // More cannot change the answer.
             args: args[..args.len().min(RAW_BYTES + 8)].to_vec(),
-        });
+        };
+        work.ticket = register(work.job.clone());
         // SAFETY: by this function's contract.
-        unsafe { put(ticket, handle) };
+        unsafe { put(ticket, work.ticket) };
+        submit(work);
         OK
     })
 }
@@ -288,7 +322,7 @@ fn serve() {
         let result = catch_unwind(AssertUnwindSafe(|| {
             work.provider.grants[&work.world]
                 .call(
-                    &*work.job,
+                    &work,
                     &work.provider.sessions,
                     work.deadline,
                     &Call {
@@ -309,16 +343,17 @@ fn serve() {
 }
 
 fn finish(work: &Work, result: Result<Vec<u8>, String>) {
-    *lock(&work.job.done) = Some(result);
+    *lock(&work.job.outcome) = Outcome::Completed(result);
     // The poll of the task looks under the same lock before it parks.
     with(|state| state.notify(work.ticket));
 }
 
 /// OK with the result, FAILED with the text of the error, or BUSY after the
-/// task was registered as a waiter.
+/// task was registered as a waiter. Only one poll gets the result, and the next
+/// ones FINISHED. `out` is empty after every other status than OK and FAILED.
 ///
 /// # Safety
-/// `out` is writable.
+/// `out` is null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shiki_host_v2_component_poll(
     task: u64,
@@ -326,17 +361,28 @@ pub unsafe extern "C" fn shiki_host_v2_component_poll(
     out: *mut Bytes,
 ) -> u32 {
     guard(|| {
+        // The result stays with the ticket if there is no place for it.
+        if out.is_null() {
+            return ARGUMENT;
+        }
+        // SAFETY: by this function's contract.
+        unsafe { put(out, NOTHING) };
         let result = attempt(task, 1, |state| {
             let Some(Body::External(body)) = state.body(ticket) else {
                 return Err(INVALID);
             };
+            let body: &dyn Any = &**body;
             let Some(Ticket(job)) = body.downcast_ref() else {
                 return Err(INVALID);
             };
-            if let Some(result) = lock(&job.done).take() {
-                return Ok(result);
+            let mut outcome = lock(&job.outcome);
+            match std::mem::replace(&mut *outcome, Outcome::Consumed) {
+                Outcome::Completed(result) => return Ok(result),
+                Outcome::Consumed => return Err(FINISHED),
+                Outcome::Pending => *outcome = Outcome::Pending,
             }
-            match state.park(task, &[ticket]) {
+            drop(outcome);
+            match state.park_external(task, ticket) {
                 Ok(()) => Err(BUSY),
                 Err(text) => Ok(Err(text.to_string_lossy().into_owned())),
             }
@@ -351,6 +397,12 @@ pub unsafe extern "C" fn shiki_host_v2_component_poll(
         status
     })
 }
+
+const NOTHING: Bytes = Bytes {
+    data: std::ptr::null_mut(),
+    len: 0,
+    release: None,
+};
 
 fn export(bytes: Vec<u8>) -> Bytes {
     let bytes = Box::leak(bytes.into_boxed_slice());
@@ -370,11 +422,14 @@ unsafe extern "C" fn release(data: *mut u8, len: u64) {
 }
 
 /// Stop every call and end the helpers. A call that does not stop in time is
-/// left to the end of the process.
+/// left to the end of the process. Without an open policy nothing happens.
 #[unsafe(no_mangle)]
 pub extern "C" fn shiki_host_v2_component_close() -> u32 {
     guard(|| {
-        CLOSING.store(true, Relaxed);
+        let provider = pool(|pool| pool.provider.take());
+        if let Some(provider) = &provider {
+            provider.closed.get_or_init(Instant::now);
+        }
         let limit = Instant::now() + Duration::from_secs(1);
         let mut state = lock(&POOL);
         while state.as_ref().is_some_and(|pool| pool.threads > 0) {
@@ -387,10 +442,29 @@ pub extern "C" fn shiki_host_v2_component_close() -> u32 {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        let provider = state.as_mut().and_then(|pool| pool.provider.take());
         drop(state);
         // The last reference ends the helpers.
         drop(provider);
+        OK
+    })
+}
+
+/// A program that also starts processes of its own takes this lock from before
+/// it makes their pipes until after the fork, see `spawning` in `shiki-wit`.
+/// BUSY means that it was not free in time.
+#[unsafe(no_mangle)]
+pub extern "C" fn shiki_host_v2_component_spawn_begin(timeout_ms: u64) -> u32 {
+    guard(|| {
+        // Longer than any policy allows, and never too long for the clock.
+        let limit = Duration::from_millis(timeout_ms).min(Duration::from_secs(1 << 20));
+        if spawning::acquire(limit) { OK } else { BUSY }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn shiki_host_v2_component_spawn_end() -> u32 {
+    guard(|| {
+        spawning::release();
         OK
     })
 }
@@ -478,6 +552,205 @@ fn ty(input: &mut &str, depth: usize) -> Option<Type> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shiki_host_v2_release;
+    use std::ptr::{null, null_mut};
+
+    /// The tests that open or need a provider share the pool.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    fn text(s: &str) -> Text {
+        Text {
+            data: s.as_ptr(),
+            len: s.len() as u64,
+        }
+    }
+
+    fn policy(rest: &str) -> String {
+        format!(
+            r#"{{"clock":true,"wit_modules":{{"a:b/c":{{"interface":"a.wit","module":"a.wasm","exports":["f"]{rest}}}}}}}"#
+        )
+    }
+
+    fn open(json: &str) -> u32 {
+        // SAFETY: every pointer is to a live local.
+        unsafe { shiki_host_v2_component_open(&text(json), &text("p.json"), 1000) }
+    }
+
+    fn handles() -> usize {
+        with(|state| state.resources.len())
+    }
+
+    /// The bytes that a poll wrote, and what is left at the given place.
+    fn poll(ticket: u64) -> (u32, Vec<u8>) {
+        let mut out = Bytes {
+            data: std::ptr::dangling_mut(),
+            len: 99,
+            release: None,
+        };
+        // SAFETY: `out` is a live local.
+        let status = unsafe { shiki_host_v2_component_poll(0, ticket, &mut out) };
+        let Some(release) = out.release else {
+            assert!(out.data.is_null() && out.len == 0, "{status}");
+            return (status, vec![]);
+        };
+        // SAFETY: the provider wrote the buffer.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(out.data, out.len as usize).to_vec();
+            release(out.data, out.len);
+            (status, bytes)
+        }
+    }
+
+    /// Descriptions that no Rust slice can have.
+    fn malformed() -> [Text; 4] {
+        let some = b"a".as_ptr();
+        [
+            (null(), 1),
+            (null(), u64::MAX),
+            (some, isize::MAX as u64 + 1),
+            (some, u64::MAX),
+        ]
+        .map(|(data, len)| Text { data, len })
+    }
+
+    #[test]
+    fn open_checks_its_arguments_first() {
+        let _alone = lock(&ALONE);
+        shiki_host_v2_component_close();
+        let (json, path) = (policy(""), text("p.json"));
+        let json = text(&json);
+        // SAFETY: the pointers are null or to live locals, and the texts
+        // without a readable range have to be refused.
+        let open =
+            |json, path, timeout| unsafe { shiki_host_v2_component_open(json, path, timeout) };
+        assert_eq!(open(null(), &path, 1), ARGUMENT);
+        assert_eq!(open(&json, null(), 1), ARGUMENT);
+        for bad in malformed() {
+            assert_eq!(open(&bad, &path, 1), ARGUMENT);
+            assert_eq!(open(&json, &bad, 1), ARGUMENT);
+        }
+        let empty = Text {
+            data: null(),
+            len: 0,
+        };
+        // It is no JSON document, but it is a text.
+        assert_eq!(open(&empty, &path, 1), ARGUMENT);
+        assert!(pool(|pool| pool.provider.is_none()));
+        assert_eq!(open(&json, &empty, 1), OK);
+        assert_eq!(shiki_host_v2_component_close(), OK);
+        assert_eq!(shiki_host_v2_component_close(), OK);
+        assert!(pool(|pool| pool.provider.is_none()));
+    }
+
+    #[test]
+    fn begin_checks_its_arguments_first() {
+        let _alone = lock(&ALONE);
+        // With a grant, so a call that is not refused would start a thread.
+        assert_eq!(open(&policy("")), OK);
+        let before = handles();
+        let call = || CallArg {
+            world: text("a:b/c"),
+            function: text("f"),
+            types: text("0:-"),
+            args: Text {
+                data: null(),
+                len: 0,
+            },
+        };
+        // SAFETY: as in the test above.
+        let begin = |call, ticket| unsafe { shiki_host_v2_component_begin(call, ticket) };
+        assert_eq!(begin(&call(), null_mut()), ARGUMENT);
+        let refuse = |call: *const CallArg| {
+            let mut ticket = 99;
+            assert_eq!(begin(call, &mut ticket), ARGUMENT);
+            assert_eq!(ticket, 0);
+        };
+        refuse(null());
+        for part in 0..4 {
+            for bad in malformed() {
+                let mut call = call();
+                *[
+                    &mut call.world,
+                    &mut call.function,
+                    &mut call.types,
+                    &mut call.args,
+                ][part] = bad;
+                refuse(&call);
+            }
+        }
+        refuse(&CallArg {
+            types: text("0:"),
+            ..call()
+        });
+        assert_eq!(handles(), before);
+        assert!(pool(|pool| pool.threads == 0 && pool.queue.is_empty()));
+        assert_eq!(shiki_host_v2_component_close(), OK);
+    }
+
+    /// A poll without a place for the result leaves it with the ticket.
+    #[test]
+    fn only_one_poll_gets_the_result() {
+        let done = |result| register(Job::new(Outcome::Completed(result)));
+        for (result, first) in [
+            (Ok(b"abc".to_vec()), (OK, b"abc".to_vec())),
+            (Err("no".into()), (FAILED, b"no".to_vec())),
+        ] {
+            let ticket = done(result);
+            // SAFETY: null has to be refused.
+            let status = unsafe { shiki_host_v2_component_poll(0, ticket, null_mut()) };
+            assert_eq!(status, ARGUMENT);
+            assert_eq!(poll(ticket), first);
+            // Neither waits for a second result.
+            assert_eq!(poll(ticket), (FINISHED, vec![]));
+            assert_eq!(poll(ticket), (FINISHED, vec![]));
+            let waiters = with(|state| state.resources.get_mut(ticket).unwrap().waiters());
+            assert_eq!(waiters, 0);
+            assert_eq!(shiki_host_v2_release(ticket), OK);
+            assert_eq!(poll(ticket), (INVALID, vec![]));
+        }
+        // A handle of another kind.
+        let atomic = with(|state| state.insert(Body::Atomic(0)));
+        assert_eq!(poll(atomic), (INVALID, vec![]));
+        assert_eq!(shiki_host_v2_release(atomic), OK);
+    }
+
+    #[test]
+    fn the_first_cancellation_counts() {
+        let work = Work {
+            provider: Arc::new(Provider {
+                grants: BTreeMap::new(),
+                sessions: Sessions::default(),
+                timeout: Duration::ZERO,
+                closed: OnceLock::new(),
+            }),
+            job: Job::new(Outcome::Pending),
+            ticket: 0,
+            deadline: Instant::now(),
+            world: String::new(),
+            function: String::new(),
+            params: vec![],
+            result: None,
+            args: vec![],
+        };
+        assert_eq!(work.cancelled(), None);
+        let ticket = Ticket(work.job.clone());
+        ticket.cancel();
+        let first = work.cancelled();
+        assert!(first.is_some());
+        std::thread::sleep(Duration::from_millis(2));
+        drop(ticket);
+        work.provider.closed.set(Instant::now()).unwrap();
+        assert_eq!(work.cancelled(), first);
+    }
+
+    #[test]
+    fn one_process_starts_at_a_time() {
+        assert_eq!(shiki_host_v2_component_spawn_begin(u64::MAX), OK);
+        assert_eq!(shiki_host_v2_component_spawn_begin(10), BUSY);
+        assert_eq!(shiki_host_v2_component_spawn_end(), OK);
+        assert_eq!(shiki_host_v2_component_spawn_begin(0), OK);
+        assert_eq!(shiki_host_v2_component_spawn_end(), OK);
+    }
 
     #[test]
     fn signatures_describe_every_type() {
@@ -519,10 +792,8 @@ mod tests {
     /// Without a policy, or without the world in it, no thread starts.
     #[test]
     fn a_call_without_a_grant_is_refused() {
-        let text = |s: &str| Text {
-            data: s.as_ptr(),
-            len: s.len() as u64,
-        };
+        let _alone = lock(&ALONE);
+        shiki_host_v2_component_close();
         for (types, message) in [
             ("0:-", "permission denied: Wit.call_unit"),
             ("0:+i", "permission denied: Wit.call"),
@@ -537,44 +808,16 @@ mod tests {
             // SAFETY: every pointer is to a live local.
             let status = unsafe { shiki_host_v2_component_begin(&call, &mut ticket) };
             assert_eq!(status, OK);
-            let mut out = Bytes {
-                data: std::ptr::null_mut(),
-                len: 0,
-                release: None,
-            };
-            // SAFETY: as above.
-            let status = unsafe { shiki_host_v2_component_poll(0, ticket, &mut out) };
-            assert_eq!(status, FAILED);
-            // SAFETY: the provider wrote the buffer.
-            unsafe {
-                let bytes = std::slice::from_raw_parts(out.data, out.len as usize);
-                assert_eq!(bytes, message.as_bytes());
-                out.release.unwrap()(out.data, out.len);
-            }
-            assert_eq!(crate::shiki_host_v2_release(ticket), OK);
-            assert_eq!(crate::shiki_host_v2_release(ticket), INVALID);
+            assert_eq!(poll(ticket), (FAILED, message.into()));
+            assert_eq!(shiki_host_v2_release(ticket), OK);
+            assert_eq!(shiki_host_v2_release(ticket), INVALID);
         }
     }
 
     #[test]
     fn the_policy_follows_the_rules_of_the_interpreter() {
-        let open = |json: &str| {
-            let text = |s: &str| Text {
-                data: s.as_ptr(),
-                len: s.len() as u64,
-            };
-            // SAFETY: every pointer is to a live local.
-            unsafe { shiki_host_v2_component_open(&text(json), &text("p.json"), 1000) }
-        };
-        let grant = |rest: &str| {
-            format!(
-                r#"{{"clock":true,"wit_modules":{{"a:b/c":{{"interface":"a.wit","module":"a.wasm","exports":[]{rest}}}}}}}"#
-            )
-        };
-        // Windows takes the path from the arguments of the process.
-        if cfg!(unix) {
-            assert_eq!(open(&grant("")), OK);
-        }
+        let _alone = lock(&ALONE);
+        assert_eq!(open(&policy("")), OK);
         for bad in [
             r#","engine":"wasmer""#,
             r#","helper":"/bin/x""#,
@@ -584,7 +827,7 @@ mod tests {
             r#","engine":"wasmtime","helper":"/bin/../x""#,
             r#","other":1"#,
         ] {
-            assert_eq!(open(&grant(bad)), ARGUMENT, "{bad}");
+            assert_eq!(open(&policy(bad)), ARGUMENT, "{bad}");
         }
         assert_eq!(shiki_host_v2_component_close(), OK);
     }

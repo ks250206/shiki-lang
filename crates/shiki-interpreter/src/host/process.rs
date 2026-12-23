@@ -78,7 +78,11 @@ impl Policy {
             }
             command.stdin(Stdio::null()).stderr(Stdio::null());
         }
-        let mut child = command.spawn()?;
+        // The helper of a concurrent `Wit.call` must not inherit the pipes.
+        let turn = shiki_wit::spawning::Turn::wait();
+        let child = command.spawn();
+        drop(turn);
+        let mut child = child?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("stdout unavailable")?;
         let stderr = child.stderr.take();

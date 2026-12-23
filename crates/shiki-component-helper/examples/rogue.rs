@@ -78,7 +78,7 @@ fn main() {
     std::fs::write(&marker, vec![b'x'; starts + 1]).unwrap();
     let real = || std::fs::read_to_string(me.with_file_name("real")).unwrap();
     if mode == "trace" {
-        trace(&real(), &me.with_file_name("trace"));
+        trace(&real(), &me.with_file_name("trace.log"));
     }
     // From the second start on, `*-once` is the real helper.
     if mode.ends_with("-once") && starts > 0 {
@@ -136,6 +136,15 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
+            // Never answers. The file has the time of day of every sign of life.
+            (b"call", "pulse") => loop {
+                let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+                append(
+                    &me.with_file_name("beats"),
+                    &format!("{}\n", now.as_millis()),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            },
             // Answers 100 ms after the deadline, with a valid result.
             (b"call", "late") => {
                 let left = u64::from_le_bytes(request[4].as_slice().try_into().unwrap());

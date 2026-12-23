@@ -7,7 +7,7 @@
 //! types and the start of a process are left to a thread ([`within`]), the
 //! pipes have threads of their own, and nobody waits for any of them to end.
 //! One more thread waits for the processes that were killed.
-use super::{Cancel, Result, decode, wire};
+use super::{Cancel, Result, decode, spawning::Turn, wire};
 use crate::wit_schema::Schema;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -235,7 +235,7 @@ impl Session {
 }
 
 fn stopped(control: &dyn Cancel, deadline: Instant) -> Result<()> {
-    if control.cancelled() {
+    if control.cancelled().is_some() {
         Err(wire::CANCELLED.into())
     } else if Instant::now() >= deadline {
         Err(wire::TIMEOUT.into())
@@ -407,8 +407,11 @@ struct Process {
 impl Process {
     fn start(command: &mut Command) -> io::Result<Self> {
         let reaper = reaper()?;
+        let turn = Turn::wait();
+        let child = command.spawn();
+        drop(turn);
         Ok(Self {
-            child: Some(command.spawn()?),
+            child: Some(child?),
             reaper,
         })
     }
@@ -452,6 +455,35 @@ fn wait(child: &mut Child, limit: Instant) -> Option<ExitStatus> {
             Ok(None) if Instant::now() < limit => std::thread::sleep(POLL),
             status => return status.ok().flatten(),
         }
+    }
+}
+
+/// A write to a helper that ended raises SIGPIPE, and a native program has the
+/// default action for it, which ends the program. This thread does nothing
+/// else than write to the helper. A blocked signal stays pending in the thread
+/// that caused it and goes away with it, so the action for the process, which
+/// `Process.spawn` changes as well, stays as it is.
+#[cfg(unix)]
+fn block_pipe_signal() {
+    // SAFETY: the set is a local that `sigemptyset` initializes. The mask is
+    // that of this thread only.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGPIPE);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+/// macOS sends SIGPIPE to the process and not to the thread, but it can be
+/// turned off for one descriptor.
+#[cfg(target_vendor = "apple")]
+fn no_signal(pipe: &std::process::ChildStdin) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open, and the command takes one int.
+    match unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 
@@ -503,6 +535,8 @@ impl Helper {
         let mut input = child.stdin.take().expect("piped");
         let mut output = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
+        #[cfg(target_vendor = "apple")]
+        no_signal(&input)?;
         let (requests, frames) = channel::<Vec<u8>>();
         let (send, replies) = channel();
         let errors = Arc::new(Mutex::new(Vec::new()));
@@ -512,6 +546,8 @@ impl Helper {
         // process, but a process that it started can keep the pipes open. So
         // nothing waits for these threads.
         spawn(Box::new(move || {
+            #[cfg(unix)]
+            block_pipe_signal();
             for frame in frames {
                 // The missing reply reports a failed write.
                 if wire::write(&mut input, &frame).is_err() {
@@ -576,8 +612,9 @@ impl Helper {
         loop {
             let now = Instant::now();
             if stop.is_none() {
-                if control.cancelled() {
-                    stop = Some((now, wire::CANCELLED));
+                // The earlier of the two counts, whichever this thread sees first.
+                if let Some(at) = control.cancelled().filter(|&at| at <= deadline) {
+                    stop = Some((at, wire::CANCELLED));
                     if let Some(call) = call {
                         self.send(&[b"cancel", &call.to_le_bytes()]);
                     }
@@ -597,7 +634,7 @@ impl Helper {
                 Ok((arrived, reply)) => {
                     let stop = match stop {
                         Some((_, why)) => Err(why.into()),
-                        None if control.cancelled() => Err(wire::CANCELLED.into()),
+                        None if control.cancelled().is_some() => Err(wire::CANCELLED.into()),
                         None if arrived > deadline => Err(wire::TIMEOUT.into()),
                         None => Ok(()),
                     };
@@ -664,7 +701,6 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     fn after(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
@@ -755,13 +791,13 @@ mod tests {
     #[test]
     fn a_helper_that_starts_too_late_is_killed() {
         for (ms, why) in [(500, wire::TIMEOUT), (60_000, wire::CANCELLED)] {
-            let control = Arc::new(AtomicBool::new(false));
+            let control = Arc::new(OnceLock::new());
             let stop = control.clone();
             let (begin, began) = channel::<()>();
             std::thread::spawn(move || {
                 began.recv().unwrap();
                 if why == wire::CANCELLED {
-                    stop.store(true, Relaxed);
+                    stop.set(Instant::now()).unwrap();
                 }
             });
             let (open, gate) = channel::<()>();
@@ -786,7 +822,7 @@ mod tests {
 
     #[test]
     fn within_passes_results_and_errors_on() {
-        let control = AtomicBool::new(false);
+        let control = OnceLock::new();
         assert_eq!(within(&control, after(60_000), || Ok(1)).unwrap(), 1);
         let e = within::<()>(&control, after(60_000), || Err("no".into())).unwrap_err();
         assert_eq!(e.to_string(), "no");
@@ -800,7 +836,7 @@ mod tests {
     #[test]
     fn hanging_jobs_are_limited() {
         static PERMITS: Permits = Permits(AtomicUsize::new(0));
-        let control = AtomicBool::new(false);
+        let control = OnceLock::new();
         let mut gates = Vec::new();
         for _ in 0..WORKERS {
             let (open, gate) = channel::<()>();
@@ -877,6 +913,69 @@ mod tests {
         let pid = pid(&process);
         drop(process);
         gone(pid);
+    }
+
+    /// The time to stop begins with the request. A thread that sees it late
+    /// does not give the helper more.
+    #[test]
+    fn the_time_to_stop_begins_with_the_cancellation() {
+        for (ago, left) in [(250, 0), (150, 100), (0, 250)] {
+            let mut helper = connected();
+            let pid = pid(&helper.process);
+            let control = OnceLock::new();
+            let ago = Duration::from_millis(ago);
+            control
+                .set(Instant::now().checked_sub(ago).unwrap())
+                .unwrap();
+            let start = Instant::now();
+            // `cat` would send a request to cancel back as a reply.
+            let e = helper.receive(None, &control, after(60_000));
+            let took = start.elapsed();
+            assert_eq!(e.err().unwrap().to_string(), wire::CANCELLED);
+            assert!(
+                took >= Duration::from_millis(left).saturating_sub(POLL),
+                "{took:?}"
+            );
+            assert!(took < Duration::from_millis(left + 90), "{left}: {took:?}");
+            gone(pid);
+        }
+    }
+
+    /// The default action for SIGPIPE would end this process.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_stops_reading_does_not_end_the_program() {
+        // SAFETY: no other thread changes the action. It is what a program
+        // with a C `main` starts with.
+        let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        // It never reads, so the thread is inside `write_all` at the kill.
+        let mut command = Command::new("/bin/sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (ended, end) = channel::<()>();
+        let mut first = Some(ended);
+        let mut helper = Helper::connect(Process::start(&mut command).unwrap(), |job| {
+            let ended = first.take();
+            spawn(move || {
+                job();
+                drop(ended);
+            })
+        })
+        .unwrap();
+        helper.send(&[b"load", &vec![0; 1 << 20]]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(
+            end.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        helper.kill();
+        let end = end.recv_timeout(Duration::from_secs(10));
+        assert_eq!(end, Err(RecvTimeoutError::Disconnected));
+        // SAFETY: as above.
+        unsafe { libc::signal(libc::SIGPIPE, previous) };
     }
 
     /// The end of the output does not start a new period.

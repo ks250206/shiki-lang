@@ -13,9 +13,8 @@ static int wit_policy(const char *document, size_t n, const char *path) {
 }
 #endif
 
-static int load_grants(const char *path) {
-    FILE *file = fopen(path, "rb");
-    if (!file) return 0;
+// `path` names the open `file`, in UTF-8 on Windows.
+static int load_grants(FILE *file, const char *path) {
     size_t n = 0, cap = 4096;
     char *buf = malloc(cap+1);
     int ok = 0;
@@ -52,6 +51,30 @@ static int load_grants(const char *path) {
     return 0;
 }
 
+#ifdef _WIN32
+#include <corecrt_startup.h>
+// `argv` has the code page of the system, which cannot express every path.
+// The wide arguments are split by the same rules, so the index is the same.
+static int policy_argument(char **argv, int i) {
+    (void)argv;
+    if (_configure_wide_argv(_crt_argv_unexpanded_arguments) || !__wargv) return 0;
+    const wchar_t *wide = __wargv[i];
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0, NULL, NULL);
+    char *path = n > 0 ? malloc((size_t)n) : NULL;
+    if (!path) return 0;
+    FILE *file = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, path, n, NULL, NULL)
+        ? _wfopen(wide, L"rb") : NULL;
+    int ok = file && load_grants(file, path);
+    free(path);
+    return ok;
+}
+#else
+static int policy_argument(char **argv, int i) {
+    FILE *file = fopen(argv[i], "rb");
+    return file && load_grants(file, argv[i]);
+}
+#endif
+
 static void host_finish(void) {
     resources_finish(getenv("SHIKI_NATIVE_COUNTS") != NULL);
     files_finish();
@@ -66,10 +89,17 @@ static int host_start(int argc, char **argv) {
         host_argv = NULL;
         return 1;
     }
+#ifdef SHIKI_WIT
+    // The policy already goes to the provider, before any task starts.
+    if (shiki_host_v2_check_abi(SHIKI_HOST_V2_ABI_VERSION)) {
+        fputs("error: the host provider library has another ABI version\n", stderr);
+        return 0;
+    }
+#endif
     int i = 1;
     if (i < argc && !strcmp(argv[i], "--format=json")) ++i;
     if (i < argc && !strcmp(argv[i], "--policy")) {
-        if (++i == argc || !load_grants(argv[i++])) {
+        if (++i == argc || !policy_argument(argv, i++)) {
             host_finish();
             fputs("error: invalid policy or missing policy file\n", stderr);
             return 0;

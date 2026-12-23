@@ -26,7 +26,7 @@ fn u32_at(data: &[u8]) -> u32 {
 
 impl Guest<'_> {
     fn check(&self) -> Result<()> {
-        if self.control.cancelled() {
+        if self.control.cancelled().is_some() {
             return Err(wire::CANCELLED.into());
         }
         Ok(())

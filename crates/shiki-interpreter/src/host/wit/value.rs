@@ -39,19 +39,42 @@ pub(super) fn describe(shape: &Shape) -> Type {
 }
 
 /// Stops when more bytes cannot change the answer.
-pub(super) fn encode(shapes: &[Shape], args: &[Value]) -> Vec<u8> {
+pub(super) fn encode(shapes: &[Shape], args: &[Value]) -> Result<Vec<u8>> {
+    if shapes.len() != args.len() {
+        return Err("expected one WIT schema for each argument".into());
+    }
     let mut out = Vec::new();
     for (shape, arg) in shapes.iter().zip(args) {
-        put(shape, arg, &mut out);
+        put(shape, arg, &mut out)?;
     }
-    out
+    Ok(out)
 }
 
-fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) {
+/// The checker derives the shape from the type of the value, so a value that
+/// does not fit is a defect of the interpreter. Bytes left out in silence would
+/// shift everything after them.
+fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) -> Result<()> {
     if out.len() >= RAW_BYTES {
-        return;
+        return Ok(());
     }
+    let unexpected = || -> super::super::Error {
+        format!(
+            "internal error: WIT argument is not a {:?}",
+            describe(shape)
+        )
+        .into()
+    };
+    let all = |shapes: &[Shape], items: &[Value], out: &mut Vec<u8>| {
+        if shapes.len() != items.len() {
+            return Err(unexpected());
+        }
+        shapes
+            .iter()
+            .zip(items)
+            .try_for_each(|(t, v)| put(t, v, out))
+    };
     match (shape, value) {
+        (Shape::Unit, Value::Lit(Literal::Unit)) => {}
         (Shape::Bool, Value::Lit(Literal::Bool(v))) => out.push(u8::from(*v)),
         (Shape::Char, Value::Lit(Literal::Char(v))) => out.extend(u32::from(*v).to_le_bytes()),
         (Shape::Int, Value::Lit(Literal::Int(v))) => out.extend(v.to_le_bytes()),
@@ -67,29 +90,42 @@ fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) {
             count(values.len(), out);
             for v in values.iter() {
                 if out.len() >= RAW_BYTES {
-                    return;
+                    return Ok(());
                 }
-                put(t, v, out);
+                put(t, v, out)?;
             }
         }
-        (Shape::Maybe(t), Value::Variant(_, items, _)) => {
-            out.push(u8::from(!items.is_empty()));
-            if let Some(v) = items.first() {
-                put(t, v, out);
+        (Shape::Maybe(t), Value::Variant(tag, items, _)) => {
+            let some = tag == "Some";
+            if !some && tag != "None" {
+                return Err(unexpected());
             }
+            out.push(u8::from(some));
+            all(
+                if some {
+                    std::slice::from_ref(&**t)
+                } else {
+                    &[]
+                },
+                items,
+                out,
+            )?;
         }
-        (Shape::Tuple(shapes), Value::Variant(_, items, _)) => {
-            for (t, v) in shapes.iter().zip(items.iter()) {
-                put(t, v, out);
-            }
+        (Shape::Tuple(shapes), Value::Variant(tag, items, _)) if tag == TUPLE => {
+            all(shapes, items, out)?;
         }
         (Shape::Result(ok, err), Value::Variant(tag, items, _)) => {
+            let shape = match tag.as_str() {
+                "Ok" => ok,
+                "Err" => err,
+                _ => return Err(unexpected()),
+            };
             out.push(u8::from(tag == "Err"));
-            put(if tag == "Err" { err } else { ok }, &items[0], out);
+            all(std::slice::from_ref(&**shape), items, out)?;
         }
         (Shape::Record(_, fields, _), Value::Record(_, values, _)) => {
             for (name, t) in fields {
-                put(t, &values[name], out);
+                put(t, values.get(name).ok_or_else(unexpected)?, out)?;
             }
         }
         (Shape::Variants(_, tags, wire), Value::Variant(tag, items, _)) => {
@@ -97,15 +133,27 @@ fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) {
             let index = wire
                 .order
                 .iter()
-                .position(|t| crate::codec::short(t) == short);
-            count(index.unwrap_or(usize::MAX), out);
-            let shapes = index.and_then(|i| tags.get(&wire.order[i]));
-            for (t, v) in shapes.into_iter().flatten().zip(items.iter()) {
-                put(t, v, out);
-            }
+                .position(|t| crate::codec::short(t) == short)
+                .ok_or_else(unexpected)?;
+            count(index, out);
+            let shapes = tags.get(&wire.order[index]).ok_or_else(unexpected)?;
+            all(shapes, items, out)?;
         }
-        _ => {}
+        // They are `Type::Other`, which takes no bytes. No WIT type matches
+        // them, so nothing reads the arguments.
+        (
+            Shape::Map(_)
+            | Shape::Quantity { .. }
+            | Shape::EnumSet(..)
+            | Shape::EnumMap(..)
+            | Shape::Custom { .. }
+            | Shape::Ref(_)
+            | Shape::Witnessed,
+            _,
+        ) => {}
+        _ => return Err(unexpected()),
     }
+    Ok(())
 }
 
 fn count(n: usize, out: &mut Vec<u8>) {
@@ -192,4 +240,50 @@ fn take(shape: &Shape, input: &mut &[u8]) -> Result<Value> {
         }
         _ => return Err("WIT type mismatch".into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_that_does_not_fit_its_shape_is_an_error() {
+        let int = || Value::Lit(Literal::Int(7));
+        let ok = encode(
+            &[Shape::Int, Shape::Text],
+            &[int(), Value::Lit(Literal::String("a".into()))],
+        );
+        assert_eq!(ok.unwrap(), b"\x07\0\0\0\0\0\0\0\x01\0\0\0a");
+        let maybe = |tag: &str, items| Value::Variant(tag.into(), items, Default::default());
+        let some = Shape::Maybe(Box::new(Shape::Int));
+        for (shape, value) in [
+            // The placeholder that a skipped field once had.
+            (Shape::Bool, int()),
+            (Shape::Unit, int()),
+            (Shape::Text, int()),
+            (Shape::Array(Box::new(Shape::Int)), int()),
+            (Shape::Int, Value::Lit(Literal::Bool(true))),
+            (Shape::Tuple(vec![Shape::Int]), int()),
+            (
+                Shape::Maybe(Box::new(Shape::Bool)),
+                maybe("Some", vec![int()].into()),
+            ),
+        ] {
+            let e = encode(&[shape], &[value]).unwrap_err().to_string();
+            assert!(
+                e.starts_with("internal error: WIT argument is not a "),
+                "{e}"
+            );
+        }
+        for value in [
+            maybe("Some", vec![].into()),
+            maybe("None", vec![int()].into()),
+            maybe("Ok", vec![int()].into()),
+        ] {
+            assert!(encode(std::slice::from_ref(&some), &[value]).is_err());
+        }
+        assert!(encode(&[], &[int()]).is_err());
+        // Without a WIT form the type check fails, so no bytes are needed.
+        assert_eq!(encode(&[Shape::Witnessed], &[int()]).unwrap(), b"");
+    }
 }

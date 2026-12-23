@@ -238,8 +238,12 @@ impl Globals<'_> {
                         },
                     )?;
                     let concrete = self.specialize(ty, field);
+                    // `Wit.call` takes no part in serialization (#671): every
+                    // field has its declared type there, and no `@serde`
+                    // attribute but a custom conversion has an effect.
                     // Resolve deferred generic `@serde(default)` trait descriptors now.
-                    if let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get(key)
+                    if !cx.wit
+                        && let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get(key)
                         && desc.is_empty()
                     {
                         if !self.standard("Default") || !self.implements(&concrete, "Default", &[])
@@ -263,7 +267,7 @@ impl Globals<'_> {
                         };
                         wire.serde_default.insert(key.clone(), fb);
                     }
-                    if wire.skip.contains(key) {
+                    if wire.skip.contains(key) && !cx.wit {
                         // Skipped fields never cross the wire; store a placeholder shape.
                         fields.insert(key.clone(), Shape::Bool);
                         continue;
@@ -301,7 +305,8 @@ impl Globals<'_> {
                     if let Some(unit) = self.field_units.get(&(name.clone(), key.clone())) {
                         attach_unit(&mut fshape, unit.clone());
                     }
-                    if wire.flatten.contains(key)
+                    if !cx.wit
+                        && wire.flatten.contains(key)
                         && !matches!(fshape, Shape::Record(..) | Shape::Map(_))
                     {
                         return Err(Diagnostic::new(
@@ -314,7 +319,7 @@ impl Globals<'_> {
                     }
                     fields.insert(key.clone(), fshape);
                 }
-                if !wire.flatten.is_empty() {
+                if !cx.wit && !wire.flatten.is_empty() {
                     for fmt in [FormatKind::Serde, FormatKind::Json, FormatKind::Csv] {
                         let mut flat_keys = Vec::new();
                         crate::codec::collect_flat_keys(&fields, &wire, fmt, &mut flat_keys);
@@ -355,7 +360,9 @@ impl Globals<'_> {
                         UnknownFields::Default,
                     )
                 });
-                if let EnumTagging::Internal { tag: tag_key } = &ewire.tagging {
+                if !cx.wit
+                    && let EnumTagging::Internal { tag: tag_key } = &ewire.tagging
+                {
                     for (vtag, vfields) in &variants {
                         match vfields.as_slice() {
                             [] | [Shape::Map(_)] => {}

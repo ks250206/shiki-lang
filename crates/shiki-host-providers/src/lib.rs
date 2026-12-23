@@ -22,6 +22,7 @@ const ARGUMENT: u32 = 2;
 const INVALID: u32 = 3;
 const CLOSED: u32 = 4;
 const BUSY: u32 = 5;
+const FINISHED: u32 = 6;
 const FAILED: u32 = 8;
 const CAPACITY: &CStr = c"expected a capacity of 1..1024";
 

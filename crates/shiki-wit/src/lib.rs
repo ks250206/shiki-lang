@@ -8,6 +8,7 @@ mod decode;
 mod helper;
 mod interface;
 mod runtime;
+pub mod spawning;
 mod wire;
 pub mod wit_schema;
 
@@ -17,7 +18,7 @@ pub use interface::Interface;
 use serde::Deserialize;
 use std::{
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::OnceLock,
     time::Instant,
 };
 use wit_schema::{Direction, Limits, Schema};
@@ -30,12 +31,14 @@ pub const MAX_CALLS: usize = 32;
 
 /// The caller's request to stop a call.
 pub trait Cancel {
-    fn cancelled(&self) -> bool;
+    /// When the caller asked for it. The time that a helper has left to stop
+    /// begins then, and not when a thread of this crate sees the request.
+    fn cancelled(&self) -> Option<Instant>;
 }
 
-impl Cancel for AtomicBool {
-    fn cancelled(&self) -> bool {
-        self.load(Ordering::Acquire)
+impl Cancel for OnceLock<Instant> {
+    fn cancelled(&self) -> Option<Instant> {
+        self.get().copied()
     }
 }
 

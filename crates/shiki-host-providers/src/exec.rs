@@ -100,8 +100,19 @@ pub enum Body {
     },
     Atomic(i64),
     /// Work outside the executor, which notifies the handle when it is done.
-    /// The executor only drops it, under its lock.
-    External(Box<dyn Any + Send>),
+    External(Box<dyn External>),
+}
+
+/// The executor cancels and drops it under its lock, so neither may wait.
+pub trait External: Any + Send {
+    fn cancel(&self);
+}
+
+#[cfg(test)]
+impl Resource {
+    pub fn waiters(&self) -> usize {
+        self.waiters.len()
+    }
 }
 
 pub struct Resource {
@@ -174,6 +185,10 @@ struct Task {
     /// Resumed by the deadlock detector.
     dead: bool,
     waits: Vec<u64>,
+    /// The external work that this task waits for. A cancellation reaches it
+    /// at once: the task may still have a long cleanup before it drops it.
+    /// The handle stays here after the wait, which does no harm.
+    external: u64,
     timer: Option<(u64, u64)>,
     group: Option<Group>,
     out: Vec<u8>,
@@ -385,6 +400,23 @@ impl State {
         Ok(())
     }
 
+    /// As [`State::park`], for the end of external work.
+    pub fn park_external(&mut self, id: u64, handle: u64) -> Result<(), &'static CStr> {
+        self.park(id, &[handle])?;
+        let task = self.task(id);
+        task.external = handle;
+        if task.cancelled {
+            self.cancel_external(handle);
+        }
+        Ok(())
+    }
+
+    fn cancel_external(&mut self, handle: u64) {
+        if let Some(Body::External(work)) = self.body(handle) {
+            work.cancel();
+        }
+    }
+
     /// Every waiter tries again: a waiter never owns a delivery it might
     /// lose to a cancellation.
     pub fn notify(&mut self, handle: u64) {
@@ -443,6 +475,7 @@ impl State {
             woken: false,
             dead: false,
             waits: vec![],
+            external: 0,
             timer: None,
             group: None,
             out: vec![],
@@ -569,6 +602,9 @@ impl State {
             return;
         }
         task.cancelled = true;
+        let external = task.external;
+        self.cancel_external(external);
+        let task = self.task(id);
         let grouped = task
             .group
             .as_ref()
@@ -1109,6 +1145,7 @@ pub fn open(callbacks: Callbacks, workers: usize) -> Option<u64> {
         woken: false,
         dead: false,
         waits: vec![],
+        external: 0,
         timer: None,
         group: None,
         out: vec![],

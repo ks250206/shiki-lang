@@ -90,6 +90,96 @@ fn a_selected_task_cancels_the_call() {
     drop(dir);
 }
 
+/// The cleanup of the task takes long, and the helper never answers. It has
+/// the time to stop from the cancellation on, not from the end of the cleanup.
+#[test]
+fn a_cancellation_does_not_wait_for_the_cleanup() {
+    let (dir, helper) = rogue("pulse");
+    let project = Project::new(
+        "package t:t; world w { export f: func(); }",
+        "t:t/w",
+        &core(
+            r#"(func (export "f"))"#,
+            r#"(func (export "f") (canon lift (core func $i "f")))"#,
+        ),
+        &["f"],
+    )
+    .set("helper", helper.to_str().unwrap());
+    let work = "async fn work() -> Result[Unit, String] effects { Async, Clock, Unsafe, Console } {
+  defer {
+    let start = (await Clock.now_millis()).unwrap()
+    println(start)
+    while (await Clock.now_millis()).unwrap() < start + 1500 {}
+    println((await Clock.now_millis()).unwrap())
+  }
+  await api.f()
+}
+async fn first() -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(300)
+  Ok(())
+}
+";
+    for body in [
+        "println(await Task.timeout(300, work()))",
+        // The request passes through a group of the cancelled task.
+        "println(await Task.timeout(300, Task.zip(work(), Task.sleep(60000))))",
+        "println((await Task.select(work(), first())).0)",
+    ] {
+        let beats = dir.path().join("beats");
+        let _ = fs::remove_file(&beats);
+        let out = project.run_with(work, body);
+        println!("{out}");
+        let times: Vec<u64> = out.lines().filter_map(|l| l.parse().ok()).collect();
+        let (start, end) = (times[0], times[1]);
+        assert!(end >= start + 1500, "{out}");
+        let beats = fs::read_to_string(beats).unwrap();
+        let last: u64 = beats.lines().last().unwrap().parse().unwrap();
+        println!(
+            "killed {} ms after the cancellation",
+            last as i64 - start as i64
+        );
+        assert!(last < start + 400, "{start} {last}");
+    }
+}
+
+/// Programs start processes while the provider starts helpers. `cat` ends
+/// only when nobody else holds the other end of its input.
+#[cfg(unix)]
+#[test]
+fn processes_and_helpers_start_at_the_same_time() {
+    let (dir, helper) = rogue("mute");
+    let mut project = Project::shapes(&["sum"]).set("helper", helper.to_str().unwrap());
+    project.more = serde_json::json!({
+        "timeout_ms": 3000,
+        "spawns": [{ "argv": ["/bin/cat"], "stdin": true, "env": {} }],
+    });
+    let work = "async fn cat(i: Int) -> Int effects { Async, Process } {
+  let mut good = 0
+  for _ in 0..<40 {
+    match await Process.spawn(\"/bin/cat\", [], \"abc\", [], \"\") {
+      Ok(o) => { if o.stdout == \"abc\" { good += 1 } },
+      Err(_) => {},
+    }
+  }
+  good
+}
+async fn call(i: Int) -> Bool effects { Async, Clock, Unsafe } {
+  (await Task.timeout(60, api.sum([i]))).is_err()
+}
+async fn calls() -> Int effects { Async, Clock, Unsafe } {
+  let mut n = 0
+  for i in 0..<12 { if await call(i) { n += 1 } }
+  n
+}
+";
+    let out = project.run_with(
+        work,
+        "println(await Task.zip(Task.zip(cat(0), cat(1)), calls()))",
+    );
+    assert_eq!(out, "((40, 40), 12)\n");
+    assert!(fs::read(dir.path().join("started")).unwrap().len() >= 2);
+}
+
 /// A call by hand. The types come from the program and not from the WIT.
 #[test]
 fn types_that_do_not_match() {

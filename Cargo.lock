@@ -3301,6 +3301,7 @@ dependencies = [
 name = "shiki-wit"
 version = "0.9.0"
 dependencies = [
+ "libc",
  "serde",
  "sha2 0.10.9",
  "shiki-syntax",

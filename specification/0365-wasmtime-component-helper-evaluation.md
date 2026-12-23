@@ -283,17 +283,19 @@ describes its use. These points were open or differ from the text above:
 | Wasmtime | 52.0.1, the version measured here. The LTS line 48 was not tried. |
 | Process memory | The helper sets its own limit of 512 MiB before it reads any input: a job object on Windows, `RLIMIT_DATA` on Linux. Its parents then need no platform code. It refuses to run if the system rejects the limit. macOS has none that is enforced. On every system the allocator of the helper also stops at 512 MiB, which bounds validation and compilation. On macOS, mapped memory comes on top: the linear memories and GC heaps (64 MiB for each store) and the compiled code. |
 | Handshake | The parent accepts one protocol, one version of Wasmtime and a reported limit of 1 byte to 512 MiB. A helper without a limit is refused. |
-| Deadline | Reading the files, decoding, the look at the helper and its start run on a thread that the caller leaves at the deadline or a cancellation. A helper that starts later is killed. At most 32 of these threads exist at a time, and a call beyond that fails. One shared thread, started before the first helper, reaps the killed ones. The 250 ms before a kill are counted once, from the deadline or the cancellation, and the end of the output does not extend them. The caller does not wait for the threads of the pipes. |
+| Deadline | Reading the files, decoding, the look at the helper and its start run on a thread that the caller leaves at the deadline or a cancellation. A helper that starts later is killed. At most 32 of these threads exist at a time, and a call beyond that fails. One shared thread, started before the first helper, reaps the killed ones. The 250 ms before a kill are counted once, from the deadline or the cancellation, whichever is earlier. Neither the end of the output nor a long cleanup of the cancelled task extends them. The caller does not wait for the threads of the pipes. |
 | Instances inside an imported instance | Accepted if they export only types and the component does not use them. WIT cannot describe them, so the parent removes them from the copy that it decodes. A component that uses one is refused. |
 | `helper` with `..` | Refused. A symbolic link is followed, because the author of the policy chose it. |
 | Policy | `engine`, `helper` (an absolute path) and `fuel` (up to 100 billion) in a `wit_modules` entry |
 | Comparison with the WIT | In the parent, before the helper starts. It covers the called function and the identity of every type it uses. |
 | Concurrent calls | They wait for each other. The wait counts towards the deadline. |
 | Unit of data | The unit above for Wasmtime. Wasmi keeps its older count, so that existing calls do not change. |
-| Values | Untyped bytes in the order of the types, described in `shiki-wit/src/wire.rs` |
+| Values | Untyped bytes in the order of the types, described in `shiki-wit/src/wire.rs`. Every field has its declared type. `@serde(skip)` and the other `@serde` attributes that shape a document have no effect, because a call is no serialization. |
+| Unix pipes | The thread that writes to the helper blocks `SIGPIPE`, and macOS turns it off for the pipe, so the action of the process stays as it is. The start of a helper and the start of a child by `Process` exclude each other, because macOS cannot create a pipe that is closed on exec from the beginning. |
 | Native programs (#676) | The same parent, in the crate `shiki-wit`, behind an operation of the host provider ABI v2. A program without `Wit.call` links none of it. Without a `helper` path, the helper is beside the program. |
 
-Linux and macOS have not been run or measured yet.
+The tests also pass on Linux (Ubuntu under WSL 2), where nothing was measured.
+On macOS the code has only been compiled.
 
 ## Clarifications to ADR 0364
 
