@@ -90,7 +90,7 @@ A `variant` case with several values carries one tuple, as it does in WIT. For e
 
 There is no implicit conversion between integer types. If you write `Wit.call` yourself and pass an `Int` for a `u8`, the call returns an outer `Err` with `WIT type mismatch`, even if the value would fit. Pass a typed literal such as `5u8`. To convert an `Int`, use `n.to_u8()`. It returns `Option[U8]`, which is `None` if the value is out of range, so take the value out first, for example with `if let Some(b) = n.to_u8() { … }`. If a guest returns a flat value with bits above the declared width, those bits are dropped, as the Canonical ABI requires. For a `u8`, `0x100` becomes `0`.
 
-A WIT type can have the name of a Shiki number type. For example, `record i32` becomes `I32`. If the exported functions also use `s32`, `I32` stands for that integer, and the record becomes `WitI32`. If another type already has that name, the prefix is repeated.
+A WIT type can have the name of a Shiki number type. For example, `record i32` becomes `I32`. If the exported functions also use `s32`, `I32` stands for that integer, and the record becomes `WitI32`. If another type already has that name, the prefix is repeated. This applies only to the fixed-width integers in the table: `record %f32` is always `F32`. Then `f32` has no separate name in the generated module, so give the record another name in the WIT file if you need both.
 
 Only finite `f32` and `f64` values can cross the boundary. NaN and infinities produce an outer `Err`.
 

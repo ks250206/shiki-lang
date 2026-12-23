@@ -407,35 +407,26 @@ pub fn g(a: I128) -> Array[U8] { [1u8] }",
     success(dir, &["check", "api.shiki"]);
 }
 
-/// The names of the policy's definition apply to a component, even if the
-/// component also exports a function that uses `s32`.
-#[test]
-fn a_component_with_more_exports_keeps_the_names_of_the_definition() {
+/// Call `echo` with a policy that gives `wit` for a component with the types
+/// and functions of `actual`.
+fn echo_component(wit: &str, actual: &str, record: &str) -> String {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let wit = "package acme:names;
-world w {
-  record i32 { n: s64 }
-  export echo: func(x: i32) -> i32;
-}";
-    fs::write(dir.join("w.wit"), wit).unwrap();
+    let world = |body: &str| format!("package acme:names;\nworld w {{ {body} }}");
+    fs::write(dir.join("w.wit"), world(wit)).unwrap();
     let mut core = wat::parse_str(
         r#"(module
             (func (export "echo") (param i64) (result i64) local.get 0)
             (func (export "extra") (param i32) (result i32) local.get 0))"#,
     )
     .unwrap();
-    let full = wit.replace(
-        "  export echo",
-        "  export extra: func(x: s32) -> s32;\n  export echo",
-    );
     let mut resolve = wit_parser::Resolve::default();
-    let package = resolve.push_str("w.wit", &full).unwrap();
-    let world = resolve.select_world(&[package], None).unwrap();
+    let package = resolve.push_str("w.wit", &world(actual)).unwrap();
+    let id = resolve.select_world(&[package], None).unwrap();
     wit_component::embed_component_metadata(
         &mut core,
         &resolve,
-        world,
+        id,
         wit_component::StringEncoding::UTF8,
     )
     .unwrap();
@@ -449,10 +440,12 @@ world w {
     success(dir, &["wit-bindings", "w.wit", "-o", "api.shiki"]);
     fs::write(
         dir.join("main.shiki"),
-        "import api
-async fn main() effects { Async, Unsafe, Console } {
-  println(await api.echo(api.I32 { n: 4 }) == Ok(api.I32 { n: 4 }))
-}",
+        format!(
+            "import api
+async fn main() effects {{ Async, Unsafe, Console }} {{
+  println((await api.echo(api.{record} {{ n: 4 }})).map(fn(x) {{ x.n }}))
+}}"
+        ),
     )
     .unwrap();
     fs::write(
@@ -460,8 +453,40 @@ async fn main() effects { Async, Unsafe, Console } {
         r#"{"wit_modules":{"acme:names/w":{"module":"w.wasm","interface":"w.wit","exports":["echo"]}}}"#,
     )
     .unwrap();
-    assert_eq!(
-        success(dir, &["run", "main.shiki", "--policy", "policy.json"]),
-        "true\n"
-    );
+    success(dir, &["run", "main.shiki", "--policy", "policy.json"])
+}
+
+/// The names of the policy's definition apply to a component, even if the
+/// component also exports a function that uses `s32`. Types of the component
+/// match by their WIT names, not by the Shiki names they would get.
+#[test]
+fn a_component_matches_types_by_their_wit_names() {
+    let echo =
+        |name: &str| format!("record {name} {{ n: s64 }} export echo: func(x: {name}) -> {name};");
+    let extra = "export extra: func(x: s32) -> s32;";
+    let mismatch = "Err(\"WIT component signature mismatch\")\n";
+    for (wit, actual, record, want) in [
+        (echo("i32"), echo("i32") + extra, "I32", "Ok(4)\n"),
+        (
+            echo("wit-i32"),
+            echo("wit-i32") + extra,
+            "WitI32",
+            "Ok(4)\n",
+        ),
+        // Alone, each of these pairs would get one Shiki name.
+        (echo("wit-i32"), echo("i32") + extra, "WitI32", mismatch),
+        (
+            echo("i32") + extra,
+            echo("wit-i32") + extra,
+            "WitI32",
+            mismatch,
+        ),
+        (echo("wit-int"), echo("int") + extra, "WitInt", mismatch),
+    ] {
+        assert_eq!(
+            echo_component(&wit, &actual, record),
+            want,
+            "{wit}\n{actual}"
+        );
+    }
 }

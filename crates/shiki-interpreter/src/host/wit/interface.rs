@@ -436,9 +436,11 @@ fn primitive(ty: Type) -> Option<(Kind, usize)> {
 ///
 /// Shiki lets a declaration hide a numeric type, so `record i32` is `I32`.
 /// Only if the functions also use `s32` does the record give way and become
-/// `WitI32`. It repeats the prefix while another type has that name.
+/// `WitI32`. It repeats the prefix while another type has that name. This
+/// never applies to `F32`: files with `f32` were accepted before #671, and
+/// their generated code must not change.
 fn names(schema: &Schema, modules: &Modules) -> Names {
-    let (types, primitives) = used_types(schema);
+    let (types, integers) = used_types(schema);
     let mut seen = BTreeSet::new();
     let shared = types
         .iter()
@@ -461,7 +463,7 @@ fn names(schema: &Schema, modules: &Modules) -> Names {
         })
         .collect::<Names>();
     let mut taken = names.values().cloned().collect::<BTreeSet<_>>();
-    for name in names.values_mut().filter(|n| primitives.contains(*n)) {
+    for name in names.values_mut().filter(|n| integers.contains(n.as_str())) {
         while !taken.insert(name.clone()) {
             name.insert_str(0, "Wit");
         }
@@ -470,8 +472,8 @@ fn names(schema: &Schema, modules: &Modules) -> Names {
 }
 
 /// The named types that exported functions use, and the Shiki names of the
-/// primitive ones. Other types need no name.
-fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<String>) {
+/// fixed-width integers. Other types need no name.
+fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<&'static str>) {
     let mut stack = schema
         .functions
         .iter()
@@ -479,7 +481,7 @@ fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<String>) {
         .flat_map(|f| f.params.iter().map(|p| p.ty).chain(f.result))
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
-    let mut primitives = BTreeSet::new();
+    let mut integers = BTreeSet::new();
     while let Some(ty) = stack.pop() {
         match ty {
             TypeRef::Id(id) if seen.insert(id) => {
@@ -487,10 +489,9 @@ fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<String>) {
             }
             TypeRef::Id(_) => {}
             TypeRef::Primitive(ty) => {
-                primitives.extend(primitive(ty).map(|(kind, size)| {
-                    let align = size;
-                    Layout { size, align, kind }.source()
-                }));
+                if let Some((Kind::Fixed(width), _)) = primitive(ty) {
+                    integers.insert(width.name());
+                }
             }
         }
     }
@@ -498,7 +499,7 @@ fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<String>) {
         .into_iter()
         .filter_map(|id| schema.types[id].name.as_ref())
         .collect();
-    (types, primitives)
+    (types, integers)
 }
 
 impl Interface {
@@ -709,15 +710,20 @@ impl Function {
         let Some(row) = schema.function(&key) else {
             return Err("missing WIT component export".into());
         };
-        // The names depend on all functions. A component can export more than
-        // the definition, so use the names that the definition gives.
+        // The names depend on all functions, and a component can export more
+        // than the definition. Use the names that the definition gives. A
+        // type that it does not have keeps its WIT identity, which is never a
+        // Shiki name, so `i32` cannot pass for `wit-i32` as `WitI32`.
         let mut builder = Builder::new(&schema)?;
         for (name, shiki) in &mut builder.names {
-            if let Some((_, known)) = interface.names.iter().find(|(n, _)| {
-                (n.direction, &n.owner, &n.name) == (name.direction, &name.owner, &name.name)
-            }) {
-                shiki.clone_from(known);
-            }
+            // Decoding a component loses the name of its world.
+            *shiki = interface
+                .names
+                .iter()
+                .find(|(n, _)| {
+                    (n.direction, &n.owner, &n.name) == (name.direction, &name.owner, &name.name)
+                })
+                .map_or_else(|| name.to_string(), |(_, known)| known.clone());
         }
         if builder.function(row)? != *self {
             return Err("WIT component signature mismatch".into());

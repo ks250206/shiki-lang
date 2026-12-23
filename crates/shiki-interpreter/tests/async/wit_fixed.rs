@@ -478,12 +478,12 @@ const SCALARS: &str = r#"
 #[test]
 fn wit_fixed_type_names_stay_if_no_function_uses_the_primitive() {
     let world = "record i32 { n: s64 } record wit-i32 { n: s64 } record unused { a: s32 }
-        record %f32 { n: s64 } record %u8 { n: s64 } record f16 { n: s64 } record i128 { n: s64 }
+        record %f32 { n: s64 } record %u8 { n: s64 } record f16 { n: s64 } record b-f16 { n: s64 } record i128 { n: s64 }
         export echo: func(x: i32) -> i32; export other: func(x: wit-i32) -> wit-i32;
         export a: func(x: %f32); export b: func(x: %u8); export c: func(x: f16);
-        export d: func(x: i128);";
+        export d: func(x: i128); export e: func(x: b-f16);";
     let bindings = wit_bindings(&format!("package t:fixed; world w {{ {world} }}")).unwrap();
-    for name in ["I32", "WitI32", "F32", "U8", "F16", "I128"] {
+    for name in ["I32", "WitI32", "F32", "U8", "F16", "BF16", "I128"] {
         assert!(
             bindings.contains(&format!("pub struct {name} {{\n  pub n: Int,\n}}")),
             "{bindings}"
@@ -501,26 +501,38 @@ fn wit_fixed_type_names_stay_if_no_function_uses_the_primitive() {
 #[test]
 fn wit_fixed_type_names_give_way_to_a_primitive_in_use() {
     let got = outputs(
-        "record i32 { n: s32 } record %f32 { x: f32 } record i16 { n: s64 }
+        "record i32 { n: s32 } record i16 { n: s64 }
          variant v { i32(s32), %u8(u8) }
-         export get: func(r: i32) -> s32; export raw: func(r: %f32) -> f32;
+         export get: func(r: i32) -> s32;
          export echo: func(x: i16) -> i16; export pick: func(x: v) -> u8;",
         &format!(r#"{SCALARS} (func (export "pick") (param i32 i32) (result i32) local.get 1)"#),
         "await get(WitI32 { n: -7i32 })
-         await raw(WitF32 { x: 1.5f32 })
          await echo(I16 { n: 9 })
          await pick(V.U8(200u8))
          await pick(V.I32(-1i32))",
     );
+    assert_eq!(got, ["Ok(-7)", "Ok(I16 { n: 9 })", "Ok(200)", "Ok(255)"]);
+}
+
+/// Files with `f32` were accepted before #671, so `%f32` keeps its name.
+#[test]
+fn wit_fixed_type_names_leave_f32_and_bf16_unchanged() {
+    let world = "record %f32 { n: s64 } record b-f16 { n: s64 }
+        export echo: func(x: %f32) -> %f32; export other: func(x: b-f16) -> b-f16;
+        export extra: func(x: f32) -> f32;";
+    let bindings = wit_bindings(&format!("package t:fixed; world w {{ {world} }}")).unwrap();
+    for part in ["pub struct F32 {", "pub struct BF16 {"] {
+        assert!(bindings.contains(part), "{bindings}");
+    }
+    assert!(!bindings.contains("WitF32"), "{bindings}");
     assert_eq!(
-        got,
-        [
-            "Ok(-7)",
-            "Ok(1.5)",
-            "Ok(I16 { n: 9 })",
-            "Ok(200)",
-            "Ok(255)"
-        ]
+        outputs(
+            world,
+            SCALARS,
+            "await echo(F32 { n: 7 })
+             await other(BF16 { n: 8 })"
+        ),
+        ["Ok(F32 { n: 7 })", "Ok(BF16 { n: 8 })"]
     );
 }
 
