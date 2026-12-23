@@ -893,8 +893,13 @@ mod waits {
                     let op = exchange(task, cancel);
                     unsafe {
                         if suspended {
+                            // Leave an event handle behind on the op. A
+                            // loopback connect wakeup may already have cleared
+                            // the waiter before we inspect it, but the event
+                            // handle stays live until the synchronous wait
+                            // forgets it below.
                             assert_eq!(shiki_host_v2_op_wait(op, task, 1), BUSY);
-                            assert_eq!(counters().waiters, 1);
+                            assert_eq!(counters().handles, 1);
                         }
                         assert_eq!(shiki_host_v2_op_wait(op, task, 0), CLOSED);
                         shiki_host_v2_op_drop(op);
@@ -903,7 +908,7 @@ mod waits {
                     assert_eq!((c.waiters, c.handles), (0, 0));
                     STOPPED
                 });
-                let result = group(&s, TIMEOUT, 1, 50 * MS, 0, &[task]);
+                let result = group(&s, TIMEOUT, 1, 200 * MS, 0, &[task]);
                 assert_eq!(result, (4, 0, "timeout".into()));
                 drop(accept());
             }

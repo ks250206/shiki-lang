@@ -113,6 +113,14 @@ class Scope(unittest.TestCase):
             },
         )
 
+    def test_a_lone_runtime_header_or_c_file_runs_selfhost(self):
+        for path in [
+            b"crates/shiki-rt/include/shiki_host_v2.h",
+            b"crates/shiki-rt/c/shiki_rt.h",
+            b"crates/shiki-rt/c/host_ops.c",
+        ]:
+            self.assertTrue(classify("pull_request", [path])["selfhost"], path)
+
     def test_shiki_gpu_covers_selfhost_gpu_and_guide(self):
         flags = classify("pull_request", [b"crates/shiki-gpu/src/lib.rs"])
         self.assertFalse(flags["docs_only"])
@@ -143,6 +151,9 @@ class Scope(unittest.TestCase):
         flags = classify("pull_request", [b"crates/shiki-host-providers/src/exec.rs"])
         self.assertFalse(flags["docs_only"])
         self.assertEqual(_enabled(flags), {"rust", "selfhost", "guide"})
+        for header in [b"shiki_host_net.h", b"shiki_host_tasks.h"]:
+            flags = classify("pull_request", [b"crates/shiki-host-providers/include/" + header])
+            self.assertEqual(_enabled(flags), {"rust", "selfhost", "guide"}, header)
         flags = classify("pull_request", [b"crates/shiki-host-providers/tests/executor.rs"])
         self.assertEqual(_enabled(flags), {"rust"})
 
