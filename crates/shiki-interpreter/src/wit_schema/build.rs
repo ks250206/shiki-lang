@@ -291,6 +291,14 @@ impl Tabler<'_> {
 
 type Row = (Direction, Item, WorldKey, Function);
 
+/// The identity of an interface that a world imports or exports.
+pub(super) fn item(resolve: &Resolve, key: &WorldKey) -> Item {
+    match key {
+        WorldKey::Name(name) => Item::Inline(name.clone()),
+        WorldKey::Interface(id) => Item::Interface(resolve.id_of(*id).expect("named interface")),
+    }
+}
+
 pub(super) fn tables(
     resolve: &mut Resolve,
     world: WorldId,
@@ -328,12 +336,7 @@ pub(super) fn tables(
                 }
                 WorldItem::Interface { id, span, .. } => {
                     let interface = &resolve.interfaces[*id];
-                    let item = match key {
-                        WorldKey::Name(name) => Item::Inline(name.clone()),
-                        WorldKey::Interface(id) => {
-                            Item::Interface(resolve.id_of(*id).expect("named interface"))
-                        }
-                    };
+                    let item = item(resolve, key);
                     packages.push((
                         interface.package.expect("resolved interface"),
                         format!("{direction} '{item}'"),

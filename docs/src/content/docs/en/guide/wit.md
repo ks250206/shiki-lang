@@ -178,11 +178,44 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 | `acme:clock/now` in the versions 1.0.0 and 2.0.0 | `wit.acme.clock.now_v1_0_0` and `wit.acme.clock.now_v2_0_0` |
 
 - **Effects**: Every call needs the effect `Unsafe`, because Shiki cannot check what the host does.
-- **Types**: Parameters and results can be integers of 8 to 64 bits, `f32`, `f64`, `bool` and `char`. A function can take up to 16 parameters. Any other type in an imported function is an error, even if the program does not call the function ([#677](https://github.com/ks250206/shiki-lang/issues/677), `resource`: [#679](https://github.com/ks250206/shiki-lang/issues/679)).
-- **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps. No dependency can then have the alias `wit_types` or a module with this name that the program uses: the build stops with an error.
-- **Failures**: A call has no `Result` of its own. If the host function fails, or calls the same component instance again, the component traps and cannot be used afterwards.
+- **Types**: Parameters and results can have every type in the table under [Importing](#importing), at any depth. The number of parameters has no limit of its own. Any other type in an imported function is an error, even if the program does not call the function (`resource`: [#679](https://github.com/ks250206/shiki-lang/issues/679)).
+- **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps. A `record` can become a struct with an `invariant` in the same way. The rules also apply to values inside lists and other types. No dependency can then have the alias `wit_types` or a module with this name that the program uses: the build stops with an error.
+- **Failures**: A call has no `Result` of its own, but a WIT `result` is an ordinary `Result`. If the host function fails, returns invalid data such as broken UTF-8 or an unknown case, or calls the same component instance again, the component traps and cannot be used afterwards.
 - **Unused imports**: The component only imports the functions that the program can call.
 - **WASI**: `wasi:*` interfaces cannot be called this way ([#680](https://github.com/ks250206/shiki-lang/issues/680)).
+
+The module of an interface also contains its types:
+
+```wit title="shelf.wit"
+package acme:shelf@1.0.0;
+
+interface catalog {
+  enum category { book, food }
+  record item { name: string, price: u32, category: category }
+  find: func(names: list<string>) -> result<list<item>, string>;
+}
+
+world shelf {
+  import catalog;
+  export book-price: func(name: string) -> u32;
+}
+```
+
+```text title="app.shiki"
+import wit.acme.shelf.catalog
+
+pub fn book_price(name: String) -> U32 effects { Unsafe } {
+  let mut total = 0u32
+  if let Ok(items) = catalog.find([name]) {
+    for item in items {
+      if item.category == catalog.Category.Book { total += item.price }
+    }
+  }
+  total
+}
+```
+
+Name the cases of an `enum` or `variant`, and create structs, through the module of the interface that declares the type. If `catalog` took `category` from `types` with `use types.{category};`, the case would be `types.Category.Book`, with `import wit.acme.shelf.types`. `catalog.Category` would still work as the type of a parameter or variable. For a type from `wit_types.shiki`, use `wit_types`. An exported function that shares such a type with an import must use the generated type, not one of its own.
 
 The modules exist only during the build, so `shiki check` and the editor cannot find them yet. Files of your own below `wit/` cannot replace them.
 

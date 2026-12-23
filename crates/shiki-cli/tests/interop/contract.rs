@@ -749,9 +749,9 @@ fn worlds_outside_this_version_name_the_item_and_its_issue() {
     write(dir.path(), &source);
     for (items, position, message) in [
         (
-            "import title: func() -> string;",
+            "import title: func() -> tuple<string>;",
             "2:8",
-            "unsupported WIT import title: the result has the type string, and an import can only exchange numbers, bool and char yet (#677)",
+            "unsupported WIT import title: the result has a tuple of size 1, and a Shiki tuple has 2 to 12 elements",
         ),
         (
             "export files: interface { resource file; open: func() -> file; }",

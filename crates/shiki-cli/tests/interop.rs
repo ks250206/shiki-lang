@@ -307,3 +307,6 @@ mod imports;
 
 #[path = "interop/scalar_imports.rs"]
 mod scalar_imports;
+
+#[path = "interop/compound_imports.rs"]
+mod compound_imports;

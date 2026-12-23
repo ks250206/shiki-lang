@@ -178,11 +178,44 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 | 1.0.0 と 2.0.0 の `acme:clock/now` | `wit.acme.clock.now_v1_0_0` と `wit.acme.clock.now_v2_0_0` |
 
 - **効果**: ホストの動作は Shiki では検査できないため、呼び出しには必ず `Unsafe` が必要です。
-- **型**: 引数と戻り値に使えるのは、8〜64ビットの整数、`f32`、`f64`、`bool`、`char` です。引数は16個までです。それ以外の型を使う関数が `import` にあると、呼び出していなくてもエラーになります（[#677](https://github.com/ks250206/shiki-lang/issues/677)、`resource` は [#679](https://github.com/ks250206/shiki-lang/issues/679)）。
-- **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。この場合、依存パッケージの別名や、プログラムが使う依存パッケージのモジュール名に `wit_types` は使えず、ビルドはエラーで止まります。
-- **失敗**: 呼び出しの結果は `Result` で包まれません。ホストの関数が失敗したときや、ホストが同じインスタンスを呼び返したときはトラップし、そのインスタンスは以後使えなくなります。
+- **型**: 引数と戻り値には、[取り込み側の表](#取り込み側で使える型)にある型をすべて使えます。入れ子にしても構いません。引数の数に独自の上限はありません。それ以外の型を使う関数が `import` にあると、呼び出していなくてもエラーになります（`resource` は [#679](https://github.com/ks250206/shiki-lang/issues/679)）。
+- **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。同じように、`record` を `invariant` 付きの構造体にもできます。制約は、リストなどの中にある値にも適用されます。この場合、依存パッケージの別名や、プログラムが使う依存パッケージのモジュール名に `wit_types` は使えず、ビルドはエラーで止まります。
+- **失敗**: 呼び出しの結果は、失敗に備えた `Result` では包まれません。WIT の `result` は普通の `Result` になります。ホストの関数が失敗したとき、壊れた UTF-8 や存在しないケースのような不正な値を返したとき、同じインスタンスを呼び返したときはトラップし、そのインスタンスは以後使えなくなります。
 - **使わない import**: 完成したコンポーネントが `import` するのは、プログラムから呼ばれる関数だけです。
 - **WASI**: `wasi:*` の interface は、この方法では呼び出せません（[#680](https://github.com/ks250206/shiki-lang/issues/680)）。
+
+interface のモジュールには、その型も入ります。
+
+```wit title="shelf.wit"
+package acme:shelf@1.0.0;
+
+interface catalog {
+  enum category { book, food }
+  record item { name: string, price: u32, category: category }
+  find: func(names: list<string>) -> result<list<item>, string>;
+}
+
+world shelf {
+  import catalog;
+  export book-price: func(name: string) -> u32;
+}
+```
+
+```text title="app.shiki"
+import wit.acme.shelf.catalog
+
+pub fn book_price(name: String) -> U32 effects { Unsafe } {
+  let mut total = 0u32
+  if let Ok(items) = catalog.find([name]) {
+    for item in items {
+      if item.category == catalog.Category.Book { total += item.price }
+    }
+  }
+  total
+}
+```
+
+`enum`・`variant` のケースを書くときや構造体を作るときは、型を定義した interface のモジュールを通します。`catalog` が `use types.{category};` で `types` の `category` を使う場合は、`wit.acme.shelf.types` を `import` して `types.Category.Book` と書きます。引数や変数の型としてなら `catalog.Category` も使えます。`wit_types.shiki` で定義した型は `wit_types` を通します。公開する関数が `import` と同じ型を使う場合は、自分で定義した型ではなく、この生成された型を使います。
 
 これらのモジュールはビルド中にだけ存在します。`shiki check` やエディタからはまだ見えません。`wit/` の下に自分で置いたファイルで置き換えることもできません。
 

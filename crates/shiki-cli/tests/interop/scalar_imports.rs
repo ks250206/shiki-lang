@@ -135,10 +135,11 @@ fn unused_imports_do_not_change_the_core_module() {
     let export = "export run: func(x: string) -> string; }";
     let plain = format!("package a:b; world w {{ {export}");
     let linked = format!(
-        "package a:b; world w {{ import tick: func(); import math: interface {{ f: func(x: u8) -> u8; }} {export}"
+        "package a:b; world w {{ import tick: func(); import math: interface {{ f: func(x: u8) -> u8; }}
+import names: interface {{ record row {{ key: string, on: list<bool> }} get: func(x: list<row>) -> result<row, string>; }} {export}"
     );
     let body = "pub fn run(x: String) -> String { x + x }\n";
-    let header = "import wit.world\nimport wit.world.math\n";
+    let header = "import wit.world\nimport wit.world.math\nimport wit.world.names\n";
     let mut modules = Vec::new();
     for (wit, source) in [
         (&plain, body.to_owned()),
@@ -219,8 +220,9 @@ fn an_import_that_the_world_does_not_have_is_positioned() {
     let run = "pub fn run(x: U32) -> U64 { 1u64 }\n";
     let wit = "package acme:app@1.0.0;
 interface shapes { type side = u32; }
+interface nothing { }
 interface api { run: func(x: u32) -> u64; }
-world app { import shapes; import tick: func(); export api; }
+world app { import shapes; import nothing; import tick: func(); export api; }
 world bare { export api; }
 ";
     let error = |path: &str, world: &str, reason: &str| {
@@ -237,12 +239,12 @@ world bare { export api; }
     error(
         "wit.acme.app.other",
         "app",
-        "WIT world 'acme:app/app@1.0.0' has no such import; expected 'wit.world'",
+        "WIT world 'acme:app/app@1.0.0' has no such import; expected 'wit.acme.app.shapes', 'wit.world'",
     );
     error(
-        "wit.acme.app.shapes",
+        "wit.acme.app.nothing",
         "app",
-        "the imported WIT interface 'acme:app/shapes@1.0.0' has no functions, and its types are not available yet (#677)",
+        "the imported WIT interface 'acme:app/nothing@1.0.0' has no functions or types that Shiki can use",
     );
     error(
         "wit.wasi.clocks.monotonic_clock",
@@ -322,57 +324,42 @@ fn versions_of_an_interface_are_told_apart() {
 fn types_outside_this_version_are_positioned_even_without_a_caller() {
     let dir = tempdir().unwrap();
     write(dir.path(), &[("app.shiki", "pub fn run() {}\n")]);
-    let kinds = [
-        ("string", "string", "#677"),
-        ("list<u8>", "list<u8>", "#677"),
-        ("option<u8>", "option<u8>", "#677"),
-        ("result<u8, u8>", "result<u8, u8>", "#677"),
-        ("tuple<u8, u8>", "tuple<u8, u8>", "#677"),
-        ("pair", "", "#677"),
-        ("choice", "", "#677"),
-        ("color", "", "#677"),
-    ];
-    let types = "record pair { a: u8 } variant choice { a(u8), b } enum color { red }";
-    for (ty, shown, issue) in kinds {
+    let types = "record pair { a: u8, b: r } variant choice { a(tuple<r, u8>), b }
+resource r; type alias = list<pair>;";
+    let resource = "the resource 'r', which cannot cross the boundary yet (#679)";
+    for (ty, reason) in [
+        (
+            "tuple<u8>",
+            "has a tuple of size 1, and a Shiki tuple has 2 to 12 elements".to_owned(),
+        ),
+        (
+            "list<tuple<u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8>>",
+            "contains a tuple of size 13, and a Shiki tuple has 2 to 12 elements".into(),
+        ),
+        ("r", format!("has {resource}")),
+        ("own<r>", format!("has {resource}")),
+        ("pair", format!("contains {resource}")),
+        ("result<_, option<choice>>", format!("contains {resource}")),
+        ("alias", format!("contains {resource}")),
+    ] {
         for (function, at) in [
-            (format!("import f: func(x: {ty});"), "parameter 'x'"),
-            (format!("import f: func() -> {ty};"), "the result"),
+            (format!("f: func(x: {ty});"), "parameter 'x'"),
+            (format!("f: func() -> {ty};"), "the result"),
         ] {
-            let wit =
-                format!("package a:b; world w {{ {types}\n{function}\nexport run: func(); }}");
+            let wit = format!(
+                "package a:b; interface i {{ {types}\n\n{function}\n}}\nworld w {{ import i; export run: func(); }}"
+            );
             write(dir.path(), &[("a.wit", &wit)]);
             let text = failure(dir.path(), &["--wit", "a.wit"]);
-            assert!(text.starts_with("a.wit:2:"), "{text}");
-            assert_eq!(text.lines().count(), 1, "{text}");
-            let message = format!("unsupported WIT import f: {at} has the type {shown}");
-            assert!(text.contains(&message), "{text}");
+            let line = format!("error[SHK-B001]: unsupported WIT import a:b/i#f: {at} {reason}\n");
+            assert!(text.starts_with("a.wit:4:"), "{text}");
+            assert!(text.contains(&line), "{line}{text}");
+            // The resource itself is an error at its own position.
             assert!(
-                text.ends_with(&format!(
-                    ", and an import can only exchange numbers, bool and char yet ({issue})\n"
-                )),
+                text.contains("a.wit:2:10: error[SHK-B001]: unsupported WIT resource"),
                 "{text}"
             );
         }
-    }
-    for (items, message) in [
-        (
-            "import files: interface { resource file; open: func() -> file; }",
-            "#679",
-        ),
-        (
-            "flags access { read } import f: func(x: access);",
-            "unsupported WIT flags",
-        ),
-        (
-            "import f: func(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8, m: u8, n: u8, o: u8, p: u8, q: u8);",
-            "unsupported WIT import f: its 17 parameters do not fit in 16 flat values (#677)",
-        ),
-    ] {
-        let wit = format!("package a:b; world w {{\n{items}\nexport run: func(); }}");
-        write(dir.path(), &[("a.wit", &wit)]);
-        let text = failure(dir.path(), &["--wit", "a.wit"]);
-        assert!(text.starts_with("a.wit:2:"), "{text}");
-        assert!(text.contains(message), "{text}");
     }
 }
 

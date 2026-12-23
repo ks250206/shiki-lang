@@ -1,0 +1,9 @@
+module wit_types
+
+pub newtype Percent = U8 where self <= 100u8
+pub newtype Code = String where self.len() > 0
+pub struct Span {
+  pub low: U32
+  pub high: U32
+  invariant low <= high
+}

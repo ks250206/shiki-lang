@@ -937,34 +937,68 @@ fn conformance_of_imports_allows_only_missing_ones() {
 
 /// The rows contain only the scalar. A refinement needs its original name.
 #[test]
-fn aliases_lead_to_the_original_definition() {
+fn spellings_keep_every_name_and_lead_to_its_origin() {
     let s = parse(
         "package a:b@1.0.0;
-interface base { type percent = u8; }
-interface user { use base.{percent as share}; type part = share; f: func(p: part, q: u8) -> share; }
-world w { import user; type local = s8; import g: func(x: local); }",
+interface base { type percent = u8; type shares = list<percent>; record row { at: percent } }
+interface user {
+  use base.{percent as share, shares as all, row};
+  type part = share;
+  f: func(p: part, q: u8, r: option<all>) -> result<share, tuple<row, bool>>;
+}
+world w { import user; type local = s8; import g: func(x: local); export user; }",
         Some("w"),
     );
-    let function = |name: &str| {
-        let row = s.functions.iter().find(|f| f.key.function == name);
-        row.unwrap()
+    fn show(s: &Schema, ty: &Spelling) -> String {
+        match ty {
+            Spelling::Named(named) => {
+                let origin = s.origin(*named);
+                let name = |d: Definition| format!("{} {}:{}", d.direction, d.owner, d.name);
+                let own = name(s.definition(*named));
+                if origin == *named {
+                    own
+                } else {
+                    format!("{own} = {}", name(s.definition(origin)))
+                }
+            }
+            Spelling::Primitive(ty) => format!("{ty:?}"),
+            ty => {
+                let parts = ty.parts().into_iter().map(|ty| show(s, ty));
+                format!("[{}]", parts.collect::<Vec<_>>().join(", "))
+            }
+        }
+    }
+    for direction in [Direction::Import, Direction::Export] {
+        let user = Item::Interface("a:b/user@1.0.0".into());
+        let row = s.function(&key(direction, user.clone(), "f")).unwrap();
+        assert_eq!(row.params[0].ty, TypeRef::Primitive(Type::U8));
+        let (params, result) = s.spelled(row);
+        let shown = params.iter().chain(&result).map(|ty| show(&s, ty));
+        // `base` is only imported, so both directions of `user` share it.
+        let (own, base) = (format!("{direction} {user}"), "import a:b/base@1.0.0");
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [
+                format!("{own}:part = {base}:percent"),
+                "U8".into(),
+                format!("[{own}:all = {base}:shares]"),
+                format!("[{own}:share = {base}:percent, [{own}:row = {base}:row, Bool]]"),
+            ]
+        );
+    }
+    let world = s
+        .function(&key(Direction::Import, Item::World, "g"))
+        .unwrap();
+    let (params, result) = s.spelled(world);
+    assert_eq!(show(&s, &params[0]), "import world:local");
+    assert!(result.is_none());
+    let types = |item: &Item| {
+        let types = s.imported_types(item).into_iter();
+        types.map(|t| s.definition(t).name).collect::<Vec<_>>()
     };
-    let show = |chain: &[Alias]| {
-        let names = chain
-            .iter()
-            .map(|a| format!("{}:{}", a.interface.as_deref().unwrap_or("-"), a.name));
-        names.collect::<Vec<_>>().join(" ")
-    };
-    let (params, result) = s.aliases(function("f"));
-    assert_eq!(
-        show(&params[0]),
-        "a:b/user@1.0.0:part a:b/user@1.0.0:share a:b/base@1.0.0:percent"
-    );
-    assert_eq!(show(&params[1]), "");
-    assert_eq!(show(&result), "a:b/user@1.0.0:share a:b/base@1.0.0:percent");
-    assert_eq!(function("f").params[0].ty, TypeRef::Primitive(Type::U8));
-    let (params, result) = s.aliases(function("g"));
-    assert_eq!((show(&params[0]).as_str(), result.len()), ("-:local", 0));
+    assert_eq!(types(&Item::World), ["local"]);
+    let base = Item::Interface("a:b/base@1.0.0".into());
+    assert_eq!(types(&base), ["percent", "shares", "row"]);
 }
 
 fn conform_error(expected: &str, actual: &str) -> Error {

@@ -1,6 +1,6 @@
 //! ADR 0364, #669. Core imports, the arena they share with exports and the
-//! call states. `--wit` accepts only scalar imports before #677, so these tests
-//! hand the internal `emit-component` stage the rows of every other shape.
+//! call states. These tests hand the internal `emit-component` stage its rows, so
+//! they need no WIT-first build. `compound_imports.rs` has those.
 use super::*;
 use shiki_compiler::compiler_host::PRELUDE;
 use shiki_interpreter::wit_schema::{Direction, Item, Kind, Limits, Schema, TypeRef, TypeRow};

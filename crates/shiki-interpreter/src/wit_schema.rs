@@ -9,15 +9,17 @@ mod build;
 mod compare;
 mod names;
 mod source;
+mod spelling;
 #[cfg(test)]
 mod tests;
 
 pub use names::{case_name, ident, type_name};
 pub use source::SourceFile;
+pub use spelling::{Body, Definition, Named, Spelling};
 
 use std::{collections::BTreeMap, fmt, io, path::Path};
 use wit_parser::{
-    Function, Resolve, Span, Type, TypeDefKind, TypeOwner, WorldId, WorldItem, WorldKey,
+    Function, Resolve, Span, Type, WorldId, WorldItem, WorldKey,
     abi::{AbiVariant, WasmSignature},
 };
 
@@ -318,15 +320,6 @@ pub struct Case {
     pub location: Option<String>,
 }
 
-/// A named definition that only stands for another type. The rows contain the
-/// type itself, because `use` and `type a = b` create no identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Alias {
-    pub name: String,
-    /// The canonical ID of the named interface that defines it.
-    pub interface: Option<String>,
-}
-
 #[derive(Clone, Debug)]
 pub enum Kind {
     Record(Vec<Field>),
@@ -589,39 +582,10 @@ impl Schema {
     pub fn signature(&self, row: &FunctionRow, variant: AbiVariant) -> WasmSignature {
         self.separated
             .0
-            .wasm_signature(variant, self.definition(row))
+            .wasm_signature(variant, self.function_of(row))
     }
 
-    /// The aliases between each parameter, then the result, and its type. The
-    /// last one is the original definition.
-    pub fn aliases(&self, row: &FunctionRow) -> (Vec<Vec<Alias>>, Vec<Alias>) {
-        let resolve = &self.separated.0;
-        let chain = |ty: &Type| {
-            let mut out = Vec::new();
-            let mut ty = *ty;
-            while let Type::Id(id) = ty
-                && let TypeDefKind::Type(target) = resolve.types[id].kind
-            {
-                let definition = &resolve.types[id];
-                out.push(Alias {
-                    name: definition.name.clone().unwrap_or_default(),
-                    interface: match definition.owner {
-                        TypeOwner::Interface(id) => resolve.id_of(id),
-                        _ => None,
-                    },
-                });
-                ty = target;
-            }
-            out
-        };
-        let function = self.definition(row);
-        (
-            function.params.iter().map(|p| chain(&p.ty)).collect(),
-            function.result.iter().flat_map(chain).collect(),
-        )
-    }
-
-    fn definition(&self, row: &FunctionRow) -> &Function {
+    fn function_of(&self, row: &FunctionRow) -> &Function {
         let (resolve, world) = &self.separated;
         let world = &resolve.worlds[*world];
         let items = match row.key.direction {

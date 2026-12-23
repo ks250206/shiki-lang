@@ -825,8 +825,9 @@ struct Context {
   // Whether Core imports remain, the local that holds flat slot 0, and the
   // first of the two globals that describe a pending result.
   linked: Bool, first: Int, pending: Int,
-  // Whether the flat values come from an import.
-  inward: Bool,
+  // Whether the values come from an import, and the lifts for them. They only
+  // differ from `lift` for a type that contains a Bool.
+  inward: Bool, taken: Array[Int],
 }
 
 fn arena(c: Context) -> Int { if c.linked { wasmgc.ARENA } else { BASE } }
@@ -844,6 +845,9 @@ fn scalar(c: Context, n: Node, lift: Bool) -> Array[Int] {
   let narrow = ["F16", "BF16", "F32"].contains(n.kind)
   if lift {
     let get = addr.concat(scalar_load(n))
+    if n.kind == "bool" && c.inward {
+      return flat([get, [0x45, 0x45], END])
+    }
     let check = match n.kind {
       "bool" => flat([get, i32c(1), [0x4b], FAIL]),
       "char" => flat([get, i32c(0x10ffff), [0x4b], FAIL, get, i32c(0xd800), [0x6b], i32c(0x800), [0x49], FAIL]),
@@ -1217,8 +1221,27 @@ fn import_body(outer: Context, f: Crossing, index: Int) -> Array[Int] {
   if !f.results.is_empty() {
     code = code.concat(room).concat(spill(Context { first: value, inward: true, ..c }, f.results, 0, raw_get(ret), f.result))
   }
-  code = code.concat(if c.nodes[f.result].kind == "-" { i32c(0) } else { raw_get(ret).concat(call(c.lift[f.result])) })
+  code = code.concat(if c.nodes[f.result].kind == "-" { i32c(0) } else { raw_get(ret).concat(call(c.taken[f.result])) })
   wasmgc.body_bytes(locals, flat([code, set_word(wasmgc.CURSOR, raw_get(saved)), END]))
+}
+
+// The nodes that need another lift for a value from an import: every Bool that
+// a result contains, and what contains it. The members of a node come first.
+fn truthy(nodes: Array[Node], imports: Array[Crossing]) -> Array[Bool] {
+  let mut reached = nodes.iter().map(fn(_: Node) { false }).collect()
+  for f in imports { reached[f.result] = true }
+  for i in 0..<nodes.len() {
+    let k = nodes.len() - 1 - i
+    if reached[k] {
+      for group in nodes[k].cases {
+        for (_, child) in group { reached[child] = true }
+      }
+    }
+  }
+  for (k, n) in nodes.iter().enumerate() {
+    reached[k] = reached[k] && (n.kind == "bool" || n.cases.iter().any(fn(group: Array[(Int, Int)]) { group.iter().any(fn(member: (Int, Int)) { reached[member.1] }) }))
+  }
+  reached
 }
 
 fn export_bytes(name: String, index: Int) -> Array[Int] {
@@ -1350,16 +1373,24 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
     allocator = own
     entry = host
   }
-  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending, inward: false }
+  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending, inward: false, taken: [] }
   let mut x = start
-  for n in plan.nodes {
+  let special = truthy(plan.nodes, imports)
+  for (k, n) in plan.nodes.iter().enumerate() {
     let t = wasmgc.value_of(obj.t, n.ty)
     let (locals, code) = conversion(c, n, true)
     let (next, lift) = helper(x, [i], [t], locals, code)
     let (locals, code) = conversion(c, n, false)
     let (last, lower) = helper(next, [i, t], [], locals, code)
     x = last
-    c = Context { lift: c.lift.push(lift), lower: c.lower.push(lower), ..c }
+    let mut taken = lift
+    if special[k] {
+      let (locals, code) = conversion(Context { lift: c.taken, inward: true, ..c }, n, true)
+      let (next, own) = helper(x, [i], [t], locals, code)
+      x = next
+      taken = own
+    }
+    c = Context { lift: c.lift.push(lift), lower: c.lower.push(lower), taken: c.taken.push(taken), ..c }
   }
   let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", entry))
   let mut count = 2

@@ -277,10 +277,10 @@ and never leaves it.
 and 4 bytes beyond that. A value outside the cases traps.
 
 **Booleans.** The Canonical ABI accepts any nonzero value as true, although a
-conforming host always lowers 0 or 1. A flat `bool` result of an import
-follows it: every nonzero value becomes 1 before Shiki code sees it (#675).
-The existing rule that a `bool` must be 0 or 1 stays for export parameters
-and for values in memory. Relaxing it there needs its own decision.
+conforming host always lowers 0 or 1. The result of an import follows it, both
+as a flat value (#675) and anywhere in memory (#677): every nonzero value
+becomes 1 before Shiki code sees it. The existing rule that a `bool` must be 0
+or 1 stays for export parameters. Relaxing it there needs its own decision.
 
 **Enums.** Code-first builds keep emitting `variant` for unit-only enums, so
 existing WIT does not change. In WIT-first builds a unit-only Shiki enum
@@ -316,11 +316,12 @@ results, at any depth, and also values that the caller claims are valid.
 * Imported interfaces normally get plain types. To refine one, declare it in
   an optional `wit_types` module, which cannot import `wit.*` modules. The
   generated module then declares an alias to that type. The unrefined shape
-  must match. An alias of a scalar such as `type percent = u8` has no row of
-  its own, so the name of its original definition selects the type (#675).
-  The rules must come from the file that the build inspected. A dependency
-  with the alias `wit_types`, or a second module with that name, is an error,
-  because it could supply a weaker rule.
+  must match. An alias of an unnamed type, such as `type percent = u8` or
+  `type names = list<string>`, has no row of its own, so the name of its
+  original definition selects the type (#675, #677). The rules must come from
+  the file that the build inspected. A dependency with the alias `wit_types`,
+  or a second module with that name, is an error, because it could supply a
+  weaker rule.
 * The value is lifted completely, then the generated `Name@try_from` runs
   for inner types before outer types. The user body never sees an unchecked
   value.
