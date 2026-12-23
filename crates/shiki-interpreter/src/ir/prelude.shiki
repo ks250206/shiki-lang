@@ -2464,6 +2464,14 @@ pub fn array_from_fn[T](n: Int, f: fn(Int) -> T) -> WgOr[Array[T]] {
   }
 }
 
+// `xs[a..=b]` is `xs.slice(a, b.saturating_add(1))` (ADR 0359).
+pub fn int_saturating_add(a: Int, b: Int) -> Int {
+  match int_checked_add(a, b) {
+    Some(n) => n,
+    None => if b > 0 { Int.MAX } else { Int.MIN },
+  }
+}
+
 // Split arithmetic into limbs so intermediate operations remain in the
 // checked signed range, even when the result wraps modulo 2^64.
 pub fn int_wrapping_add(a: Int, b: Int) -> Int {

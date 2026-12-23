@@ -655,6 +655,14 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             }
             return;
         }
+        if i == super::intrinsic::Intrinsic::ArrayFlatten {
+            let params = vec![ty.clone(); args.len().max(1)];
+            self.args_against(b, position, args, &params, r);
+            if !matches!(ty, IrTy::Array(_)) {
+                self.shape(r, "array", ty);
+            }
+            return;
+        }
         let any = match args.first().and_then(|v| self.peek(*v)) {
             Some(t) if i.generic() => t.clone(),
             _ => IrTy::Unit,

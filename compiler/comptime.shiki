@@ -1359,6 +1359,9 @@ fn expr(st: St, id: Int, depth: Int) -> Result[(St, Constant), Diagnostic] {
       }
       let mut items: Array[(Span, Constant)] = []
       for item in e.children {
+        if kind_of(st.arena[item]) == Some(ExprKind.Unary("..")) {
+          return Err(not_constant(st.arena[item].span, "an array spread"))
+        }
         let (next, value) = expr(st, item, depth + 1)?
         st = next
         items = items.push((st.arena[item].span, value))
@@ -2812,6 +2815,7 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
     ExprKind.Return | ExprKind.For(_) | ExprKind.Try | ExprKind.Closure(_, _, _, _, _, _) => return Err(forbidden),
     ExprKind.Unary("await") if m.depth > 0 => return Err(diag("SHK-E002", at, "await requires an async fn")),
     ExprKind.Unary(op) if ["await", "yield", "defer", "errdefer"].contains(op) => return Err(unsupported(at, format("'{}' is not allowed inside a comptime block", op))),
+    ExprKind.Binary("@like") | ExprKind.Binary("@index") => return execute(p, m, c[1]),
     ExprKind.Binary(op) => {
       let (next, a) = execute(p, m, c[0])?
       if next.flow != "" {
@@ -2868,6 +2872,17 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       return Err(arithmetic(at, display_value(args[0])))
     },
     ExprKind.Call(n) => return invoke(p, m, n, args, ids),
+    ExprKind.Unary("..") => {
+      require_type(args[0], "Array", p.arena[c[0]].span)?
+      return Ok((m, args[0]))
+    },
+    ExprKind.Array if ids.iter().any(fn(i: Int) { kind_of(p.arena[i]) == Some(ExprKind.Unary("..")) }) => {
+      let mut items: Array[Value] = []
+      for i in 0..<args.len() {
+        if kind_of(p.arena[ids[i]]) == Some(ExprKind.Unary("..")) { items = items.concat(args[i].items) } else { items = items.push(args[i]) }
+      }
+      return Ok((m, Value { bytes: item_bytes(items), ty: "Array", form: kind, items }))
+    },
     ExprKind.Array | ExprKind.Tuple => {
       if m.checking && kind == ExprKind.Array && !args.is_empty() {
         for i in 1..<args.len() { require_type(args[i], args[0].ty, p.arena[ids[i]].span)? }

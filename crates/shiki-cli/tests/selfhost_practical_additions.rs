@@ -1,6 +1,7 @@
 //! ADR 0359: the practical library additions, interpolation widths with
 //! precisions and thousands separators, and the `for (k, v) in m` hint give
-//! the same result on every target and in both checkers.
+//! the same result on every target and in both checkers. Part 2 adds
+//! simultaneous assignment, half-open ranges and array spreads.
 #![cfg(not(target_family = "wasm"))]
 #[cfg(not(shiki_embedded_stage2))]
 #[path = "selfhost/stage1.rs"]
@@ -1141,4 +1142,1002 @@ fn main() effects { Console } {
     // host checks the fields of a derived type.
     let source = "@derive(Eq, Ord)\nenum Nest[T] { End(T), More(Nest[Array[T]]) }\nfn main() {}\n";
     assert_eq!(cli.error(source, true).0, "SHK-T007");
+}
+
+/// ADR 0359, Part 2. `trap` runs `body` on every target: each writes
+/// `stdout`, then stops with `error`.
+fn trap(cli: &Cli, body: &str, stdout: &str, error: &str) {
+    cli.source(&format!("fn main() effects {{ Console }} {{\n{body}\n}}\n"));
+    stops(cli, body, stdout, error);
+}
+
+fn stops(cli: &Cli, body: &str, stdout: &str, error: &str) {
+    for target in ["interpreter", "native", "js", "wasm-gc", "wasip2"] {
+        if target == "wasip2" && Command::new("wasmtime").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert!(!out.status.success(), "{target}: {body}");
+        let written = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert_eq!(written, stdout, "{target}: {body}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains(error), "{target}: {body}\n{message}");
+    }
+}
+
+#[test]
+fn simultaneous_assignment() {
+    let cli = Cli::new();
+    cli.agree(
+        r#"struct P { x: Int, y: Int, items: Array[Int] }
+fn pair() -> (Int, String) { (7, "seven") }
+fn show(s: String) -> Int effects { Console } { println(s)
+  s.len() }"#,
+        r#"  let mut a = 1
+  let mut b = 2
+  (a, b) = (b, a)
+  println(f"{a} {b}")
+  let mut xs = [10, 20, 30]
+  let i = 0
+  let j = 2
+  (xs[i], xs[j]) = (xs[j], xs[i])
+  println(xs)
+  let mut s = ""
+  (a, s) = pair()
+  println(f"{a} {s}")
+  let mut p = P { x: 1, y: 2, items: [1, 2, 3] }
+  (p.x, p.y, p.items[1]) = (p.y, p.x, p.items[0] + 40)
+  println(p)
+  let mut g = [[1, 2], [3, 4]]
+  (g[0][1], g[1][0]) = (g[1][0], g[0][1])
+  println(g)
+  (g[0], g[1]) = (g[1], g[0],)
+  println(g)
+  (xs[1], xs[1]) = (5, 6)
+  println(xs)
+  let mut o: Option[Int] = Some(1)
+  let mut f = 1.5
+  (o, f) = (None, 2.5)
+  println(o)
+  println(f)
+  let mut fib = (0, 1)
+  let mut u = 0
+  let mut v = 1
+  for _ in 0..<10 { (u, v) = (v, u + v) }
+  println(u)
+  (xs[show("l")], xs[show("lr")]) = (show("r1"), show("r22"))
+  println(xs)
+  let mut k = 0
+  (k, xs[k]) = (2, 99)
+  println(f"{k} {xs}")
+  (xs, xs[0]) = ([7, 8], 9)
+  println(xs)
+}
+fn i2(a: Int) -> Int { a "#,
+        r#"2 1
+[30, 20, 10]
+7 seven
+P { items: [1, 41, 3], x: 2, y: 1 }
+[[1, 3], [2, 4]]
+[[2, 4], [1, 3]]
+[30, 6, 10]
+None
+2.5
+55
+l
+lr
+r1
+r22
+[30, 2, 3]
+2 [99, 2, 3]
+[9, 8]
+"#,
+    );
+    cli.agree(
+        r#""#,
+        r#"  let mut xs = [1, 2, 3]
+  let mut g = [[1, 2, 3], [4]]
+  (xs[0], xs[2]) = { xs = [7, 8, 9, 10]
+    (xs[3], 9) }
+  println(xs)
+  (g[0], g[0][2]) = ([7, 7, 7], 5)
+  println(g)
+  (xs[1], xs) = (5, [1])
+  println(xs)
+  (
+    xs[0], // first
+    g[1][0],
+  ) = (2, xs[0])
+  println(f"{xs} {g}")
+  let mut k = 0
+  (xs[k], k) = (k + 4, k + 1)
+  println(f"{xs} {k}")
+  (xs[{ k = 0
+    k }], g[k]) = (8, xs)
+  println(f"{xs} {g}")
+  let mut t = (1, "a")
+  let mut u = (t, 5)
+  (t, u) = (u.0, (t, 6))
+  println(f"{t} {u}")
+  let mut ys = [1, 2]
+  (ys[0], ys[1], k) = if k == 0 { ys = [3, 4]
+    (ys[1], ys[0], 9) } else { (0, 0, 0) }
+  println(f"{ys} {k}")"#,
+        r#"[10, 8, 9, 10]
+[[7, 7, 5], [4]]
+[1]
+[2] [[7, 7, 5], [1]]
+[4] 1
+[8] [[4], [1]]
+(1, "a") ((1, "a"), 6)
+[4, 3] 9
+"#,
+    );
+    // An index is checked as it is evaluated, before the right side runs.
+    trap(
+        &cli,
+        r#"  let at = fn(n: Int) effects { Console } {
+    println(f"index {n}")
+    n
+  }
+  let mut xs = [1, 2, 3]
+  defer { println(xs) }
+  (xs[at(0)], xs[at(3)], xs[at(1)]) = (at(7), at(8), at(9))"#,
+        "index 0\nindex 3\n[1, 2, 3]\n",
+        "error[SHK-R007]: index 3 out of bounds for length 3",
+    );
+    // The right side, or an earlier target, can shorten the array. The
+    // failed statement still writes nothing.
+    trap(
+        &cli,
+        "  let mut xs = [1, 2, 3]\n  defer { println(xs) }\n  (xs[0], xs[2]) = { xs = [7]\n    (8, 9) }",
+        "[7]\n",
+        "error[SHK-R007]: index 2 out of bounds for length 1",
+    );
+    trap(
+        &cli,
+        "  let mut xs = [1, 2, 3]\n  defer { println(xs) }\n  (xs, xs[2]) = ([1], 5)",
+        "[1, 2, 3]\n",
+        "error[SHK-R007]: index 2 out of bounds for length 1",
+    );
+    trap(
+        &cli,
+        "  let mut g = [[1, 2], [3]]\n  defer { println(g) }\n  (g[0], g[0][1]) = ([4], 5)",
+        "[[1, 2], [3]]\n",
+        "error[SHK-R007]: index 1 out of bounds for length 1",
+    );
+}
+
+/// A statement that stops assigns none of its places, whichever variables
+/// they belong to and whatever order they are written in.
+#[test]
+fn failed_simultaneous_assignment_writes_nothing() {
+    let cli = Cli::new();
+    let short = "error[SHK-R007]: index 1 out of bounds for length 1";
+    for (state, step, stdout) in [
+        (
+            "let mut a = 0\n  let mut xs = [1, 2]\n  defer { println(a) }",
+            "(a, xs[1]) = { xs = [7]; (42, 9) }",
+            "0\n",
+        ),
+        (
+            "let mut a = 0\n  let mut xs = [1, 2]\n  let mut ys = [3]\n  let mut p = P { x: 4 }\n  defer { println(f\"{a} {xs} {ys} {p.x}\") }",
+            "(ys[0], p.x, xs[0], xs[1], a) = { (xs) = [7]; (8, 8, 8, 9, 42) }",
+            "0 [7] [3] 4\n",
+        ),
+        (
+            "let mut g = [[1, 2]]\n  let mut xs = [1, 2]\n  defer { println(f\"{g} {xs}\") }",
+            "(xs[0], g[0], g[0][1]) = (5, [6], 7)",
+            "[[1, 2]] [1, 2]\n",
+        ),
+        // Both containers can fail: the first keeps its value as well.
+        (
+            "let mut xs = [1, 2]\n  let mut ys = [1, 2]\n  defer { println(f\"{xs} {ys}\") }",
+            "(xs[0], ys[1]) = { xs = [3]; ys = [4]; (8, 9) }",
+            "[3] [4]\n",
+        ),
+    ] {
+        cli.source(&format!(
+            "struct P {{ x: Int }}\nfn main() effects {{ Console }} {{\n  {state}\n  {}\n}}\n",
+            step.replace("; ", "\n    ")
+        ));
+        stops(&cli, step, stdout, short);
+    }
+    // The order of the writes to one variable still decides its value.
+    cli.agree(
+        "struct P { x: Int }",
+        r#"  let mut a = 0
+  let mut xs = [1, 2]
+  let mut p = P { x: 1 }
+  (a, xs[1], p.x, xs[0], xs[1]) = { xs = [7, 7]
+    (42, 9, xs[0], 8, 6) }
+  println(f"{a} {xs} {p.x}")
+  let mut i0 = [1, 2]
+  (i0, i0[0]) = ([7, 8], 9)
+  println(i0)
+  let mut idx0 = [1, 2]
+  let mut stage_idx0 = [3, 4]
+  (idx0, stage_idx0, idx0[1], stage_idx0[0]) = ([5, 5], [6, 6], stage_idx0[0], idx0[1])
+  println(f"{idx0} {stage_idx0}")"#,
+        "42 [8, 6] 7\n[9, 8]\n[5, 3] [2, 6]\n",
+    );
+}
+
+/// `(xs[i], xs[j]) = (xs[j], xs[i])` reads both elements before it writes,
+/// so an array with one owner is updated in place.
+#[cfg(not(shiki_embedded_stage2))]
+#[test]
+fn swaps_copy_no_array() {
+    let cli = Cli::new();
+    let counts = |shared: bool, step: &str, n: usize| {
+        let keep = if shared { "let keep = xs" } else { "" };
+        let last = if shared { "keep.len()" } else { "xs.len()" };
+        cli.source(&format!(
+            r#"fn main() effects {{ Console }} {{
+  let mut xs = (0..<{n}).map(fn(i) {{ i.to_string() }}).collect()
+  {keep}
+  for i in 0..<{n} - 1 {{ {step} }}
+  println(xs[{n} - 1])
+  println({last})
+}}
+"#
+        ));
+        let exe = cli.dir.path().join("swap.exe");
+        let out = Command::new(cli.dir.path().join("stage.exe"))
+            .current_dir(cli.dir.path())
+            .env("SHIKI_NATIVE_INSTRUMENT", "1")
+            .args(["build", "main.shiki", "--target", "native", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        text(out);
+        let out = Command::new(&exe)
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(text(out).starts_with("0\n"));
+        ["cow_count=", "cow_bytes=", "copy_bytes="].map(|key| {
+            let at = report.find(&format!(" {key}")).unwrap() + key.len() + 1;
+            let digits: String = report[at..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse::<usize>().unwrap()
+        })
+    };
+    let swap = "(xs[i], xs[i + 1]) = (xs[i + 1], xs[i])";
+    let by_hand = "let t = xs[i]\n    xs[i] = xs[i + 1]\n    xs[i + 1] = t";
+    for n in [10, 1000] {
+        let unique = counts(false, swap, n);
+        assert_eq!(unique[..2], [0, 0], "{n}");
+        assert_eq!(unique, counts(false, by_hand, n), "{n}");
+        // Another owner costs one copy, not one for each swap.
+        assert_eq!(counts(true, swap, n)[0], 1, "{n}");
+    }
+}
+
+#[test]
+fn half_open_ranges() {
+    let cli = Cli::new();
+    cli.agree(
+        r#"fn mk() -> Array[Int] effects { Console } { println("mk")
+  [1, 2, 3, 4] }
+fn bound(n: Int) -> Int effects { Console } { println("bound")
+  n }
+struct H { xs: Array[Int] }"#,
+        r#"  let a = [10, 20, 30, 40, 50]
+  println(a[2..])
+  println(a[..<2])
+  println(a[..=2])
+  println(a[5..])
+  println(a[..<0])
+  println(mk()[bound(1)..])
+  println(mk()[..<bound(2)])
+  let h = H { xs: a }
+  println(h.xs[1 + 1..].len())
+  println(a[1..][..<2][0])
+  let s = "hello"
+  println([a[..<1], a[4..]])
+  println(a[a[..<1].len()..])
+  let mut b = a
+  println(b[{ b = [1]
+    0 }..])
+  println(a[
+    3..
+  ])
+  let t = f"{a[3..]} {a[..=0]}"
+  println(t)"#,
+        r#"[30, 40, 50]
+[10, 20]
+[10, 20, 30]
+[]
+[]
+mk
+bound
+[2, 3, 4]
+mk
+bound
+[1, 2]
+3
+20
+[[10], [50]]
+[20, 30, 40, 50]
+[10, 20, 30, 40, 50]
+[40, 50]
+[40, 50] [10]
+"#,
+    );
+    cli.agree(
+        r#""#,
+        r#"  let a = [1, 2, 3]
+  let s = "あいう"
+  println(a[3..])
+ println(a[..<0])
+ println(a[..=2])
+ println(a[..=0 - 1])
+ println(s[1..])
+ println(s[..<2])
+ println(s[..=2])
+ println(s[1..][..=0])
+ println([[1,2],[3,4]][1][1..])
+ println([1,2,3,4].iter().collect()[2..])"#,
+        r#"[]
+[]
+[1, 2, 3]
+[]
+いう
+あい
+あいう
+い
+[4]
+[3, 4]
+"#,
+    );
+    // The same error as the range with both ends.
+    for (value, index) in [
+        ("[1, 2, 3]", "[4..]"),
+        ("\"あいう\"", "[4..]"),
+        ("[1, 2, 3]", "[..<4]"),
+        ("[1, 2, 3]", "[0..<4]"),
+        ("\"あいう\"", "[..=3]"),
+        ("[1, 2, 3]", "[..=Int.MAX]"),
+        ("[1, 2, 3]", "[0 - 1..]"),
+    ] {
+        trap(
+            &cli,
+            &format!("  let a = {value}\n  println(a.len())\n  println(a{index})"),
+            "3\n",
+            "error[SHK-R003]: slice range out of bounds",
+        );
+    }
+}
+
+#[test]
+fn array_spreads() {
+    let cli = Cli::new();
+    cli.agree(
+        r#"struct P { x: Int }
+fn say(s: String, xs: Array[Int]) -> Array[Int] effects { Console } { println(s)
+  xs }
+fn one(s: String) -> Int effects { Console } { println(s)
+  7 }
+const BASE: Array[Int] = [1, 2]"#,
+        r#"  let a = [1, 2]
+  println([0, ..a, 3])
+  println([..a])
+  println([..a, ..a])
+  println([..a, 9, 8, ..a, 7])
+  println([one("first"), ..say("mid", a), one("last"), ..say("end", [])])
+  let e: Array[Int] = []
+  println([..e])
+  println([..e, ..e].len())
+  println([1.5, ..[0.1, 0.2], 2.0])
+  println(["x", ..["y", "z"]])
+  println([true, ..[false]])
+  println([Some(1), ..[None, Some(3)]])
+  println([None, ..[Some("q")]])
+  println([P { x: 1 }, ..[P { x: 2 }]])
+  println([[1], ..[[2, 3], []]])
+  println([(1, "a"), ..[(2, "b")]])
+  println(['a', ..['b']])
+  println([..[1, 2, 3].iter().map(fn(x) { x * x }).collect(), 0])
+  println([
+    0, // zero
+    ..a,
+    3,
+  ])
+  let mut u = [..a]
+  u[0] = 100
+  println(f"{a} {u}")
+  let mut p = [1, 2, 3, 4]
+  (p[0], p[3]) = ([..p, 5][4], p[1..][0])
+  println(p)
+  println([..p[..<1], 77, ..p[1..]])"#,
+        r#"[0, 1, 2, 3]
+[1, 2]
+[1, 2, 1, 2]
+[1, 2, 9, 8, 1, 2, 7]
+first
+mid
+last
+end
+[7, 1, 2, 7]
+[]
+0
+[1.5, 0.1, 0.2, 2]
+["x", "y", "z"]
+[true, false]
+[Some(1), None, Some(3)]
+[None, Some("q")]
+[P { x: 1 }, P { x: 2 }]
+[[1], [2, 3], []]
+[(1, "a"), (2, "b")]
+['a', 'b']
+[1, 4, 9, 0]
+[0, 1, 2, 3]
+[1, 2] [100, 2]
+[5, 2, 3, 2]
+[5, 77, 2, 3, 2]
+"#,
+    );
+    cli.agree(
+        r#"fn rotate[T](xs: Array[T]) -> Array[T] { if xs.is_empty() { [] } else { [..xs[1..], xs[0]] } }
+fn gcd(x: Int, y: Int) -> Int { let mut a = x
+  let mut b = y
+  while b != 0 { (a, b) = (b, a % b) }
+  a }
+fn perms(xs: Array[Int]) -> Array[Array[Int]] {
+  if xs.len() <= 1 { return [xs] }
+  let mut out: Array[Array[Int]] = []
+  for i in 0..<xs.len() {
+    for p in perms([..xs[..<i], ..xs[i + 1..]]) { out = [..out, [xs[i], ..p]] }
+  }
+  out
+}
+fn quick(xs: Array[Int]) -> Array[Int] {
+  if xs.len() < 2 { return xs }
+  let p = xs[0]
+  let rest = xs[1..]
+  [..quick(rest.iter().filter(fn(x) { x < p }).collect()), p, ..quick(rest.iter().filter(fn(x) { x >= p }).collect())]
+}"#,
+        r#"  println(rotate([1, 2, 3]))
+  println(rotate(["a", "b"]))
+  println(gcd(48, 18))
+  println(perms([1, 2, 3]))
+  println(quick([3, 1, 2, 5, 4, 3]))
+  let f = fn(n: Int) {
+    let mut a = 0
+    let mut b = 1
+    for _ in 0..<n { (a, b) = (b, a + b) }
+    a
+  }
+  println(f(20))
+  let mut a = 1
+  let mut b = 2
+  match a { 1 => { (a, b) = (b, a) }, _ => {} }
+  println(f"{a}{b}{[a, ..[b]]}")
+  let g = fn(xs: Array[Int]) { [0, ..xs] }
+  println(g([1])[..=1])
+  let mut s = "abc"
+  let mut t = "xyz"
+  (s, t) = (f"{t[..<1]}{s[1..]}", s)
+  println(s + t)
+  let mut m = [[0, 0, 0], [0, 0, 0]]
+  (m[0][1], m[1][2]) = (5, 6)
+  println(m)
+  let mut e: Array[Int] = []
+  let mut z: Option[Array[Int]] = None
+  (e, z) = ([], Some([]))
+  println(z)
+  println("あいう"[1..] + "é😀x"[..<2])
+  'outer: for i in 0..<3 { for j in 0..<3 { if i * j == 2 { (a, b) = (i, j)
+    break 'outer } } }
+  println(f"{a} {b}")
+  let x = if a > 0 { [..[1], 2] } else { [] }
+  println(x == [1, 2])
+  let (h, k) = ([..x, 3], x[1..])
+  println(h)
+  println(k)"#,
+        r#"[2, 3, 1]
+["b", "a"]
+6
+[[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]
+[1, 2, 3, 3, 4, 5]
+6765
+21[2, 1]
+[0, 1]
+xbcabc
+[[0, 5, 0], [0, 0, 6]]
+Some([])
+いうé😀
+1 2
+true
+[1, 2, 3]
+[2]
+"#,
+    );
+    cli.agree(
+        r#"fn f() -> Array[Int] { comptime { let a = [1, 2]
+  [0, ..a, 3] } }
+fn g() -> Int { comptime { let mut a = 1
+  let mut b = 5
+  (a, b) = (b, a)
+  a * 10 + b } }
+fn h() -> Array[Int] { comptime { let a = [1, 2, 3]
+  a[1..] } }"#,
+        r#" println(f())
+ println(g())
+ println(h()) "#,
+        r#"[0, 1, 2, 3]
+51
+[2, 3]
+"#,
+    );
+    // Integers of another width have no Wasm representation.
+    cli.source(
+        "fn main() effects { Console } {\n  let xs: Array[U8] = [1, 2]\n  let ys: Array[U8] = [0, ..xs, 255]\n  println(ys)\n}\n",
+    );
+    for target in ["interpreter", "native", "js"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), "[0, 1, 2, 255]\n", "{target}");
+    }
+}
+
+#[test]
+fn practical_syntax_diagnostics() {
+    let cli = Cli::new();
+    let place = "expected a variable, field or element to assign";
+    let twice =
+        "is assigned twice in one simultaneous assignment; write each variable or field once";
+    for (body, code, message, at) in [
+        ("(a, b) = (1, 2, 3)", "SHK-T001", "", ""),
+        (
+            "(a, b) = (1, \"x\")",
+            "SHK-T001",
+            "expected Int, found String",
+            "\"x\"",
+        ),
+        ("(a, b) = xs.len()", "SHK-T001", "", ""),
+        (
+            "(xs[\"x\"], b) = (2, 3)",
+            "SHK-T001",
+            "expected Int, found String",
+            "\"x\"",
+        ),
+        ("(a, fixed) = (2, 3)", "SHK-T004", "", "fixed"),
+        ("(ys[0], a) = (2, 3)", "SHK-T004", "", "ys"),
+        ("(a, a) = (2, 3)", "SHK-N002", &format!("'a' {twice}"), "a"),
+        (
+            "(p.x, b, p.x) = (1, 2, 3)",
+            "SHK-N002",
+            &format!("'p.x' {twice}"),
+            "p.x",
+        ),
+        ("(a, c) = (2, 3)", "SHK-N001", "", "c"),
+        ("((a, b), b) = ((2, 3), 3)", "SHK-P001", "", ""),
+        ("(a, 1) = (2, 3)", "SHK-P001", "", ""),
+        ("(a, b) += (1, 2)", "SHK-P001", "", ""),
+        ("((a, b)) += (10, 20)", "SHK-P001", place, "+="),
+        ("(((a, b))) -= (10, 20)", "SHK-P001", place, "-="),
+        ("((a, b)) = (1, 2)", "SHK-P001", place, "="),
+        ("((a), b) = (1, 2)", "SHK-P001", place, "="),
+        ("((xs)[0], b) = (1, 2)", "SHK-P001", place, "="),
+        (
+            "let z = xs[2..5]",
+            "SHK-P001",
+            "a range with an end uses `..<` (exclusive) or `..=` (inclusive)",
+            "..",
+        ),
+        (
+            "let z = xs[..5]",
+            "SHK-P001",
+            "a range with an end uses `..<` (exclusive) or `..=` (inclusive)",
+            "..",
+        ),
+        (
+            "let z = xs[..]",
+            "SHK-P001",
+            "a range needs an end: write `a[i..]`, `a[..<j]` or `a[..=j]`",
+            "..",
+        ),
+        (
+            "let r = 2..",
+            "SHK-P001",
+            "a range without an end is only an index: `a[i..]`",
+            "..",
+        ),
+        ("let z = a[1..]", "SHK-T001", "", ""),
+        (
+            "let z = xs[\"a\"..]",
+            "SHK-T001",
+            "expected Int, found String",
+            "\"a\"",
+        ),
+        ("let z = [..]", "SHK-P001", "", ""),
+        (
+            "let z = [0, ..a]",
+            "SHK-T001",
+            "expected Array[Int], found Int",
+            "",
+        ),
+        (
+            "let z = [\"s\", ..xs]",
+            "SHK-T001",
+            "expected String, found Int",
+            "",
+        ),
+        (
+            "let z = [..xs.iter()]",
+            "SHK-T001",
+            "expected Array[_], found Iterator[Int]; use .collect() to spread an iterator",
+            "",
+        ),
+    ] {
+        let source = format!(
+            "struct P {{ x: Int }}\nfn main() {{\n  let mut a = 1\n  let mut b = 2\n  let mut xs = [1, 2]\n  let mut p = P {{ x: 1 }}\n  let fixed = 1\n  let ys = [1]\n  {body}\n}}\n"
+        );
+        let found = cli.error(&source, false);
+        assert_eq!(found.0, code, "{body}: {}", found.1);
+        if !message.is_empty() {
+            assert_eq!(found.1, message, "{body}");
+        }
+        if !at.is_empty() {
+            assert_eq!(found.2, at, "{body}");
+        }
+    }
+    let spread = "const A: Array[Int] = [1]\nconst B: Array[Int] = [0, ..A]\nfn main() {}\n";
+    let found = cli.error(spread, false);
+    assert_eq!((found.0.as_str(), found.2.as_str()), ("SHK-C001", "..A"));
+    assert!(
+        found
+            .1
+            .starts_with("an array spread is not a constant expression")
+    );
+
+    // The frozen Stage 0 parser accepts none of the forms.
+    for body in ["(a, b) = (b, a)", "a = xs[1..].len()", "xs = [0, ..xs]"] {
+        let source = format!(
+            "fn main() {{\n  let mut a = 1\n  let mut b = 2\n  let mut xs = [1]\n  {body}\n}}\n"
+        );
+        assert_eq!(cli.error(&source, true).0, "SHK-P001", "{body}");
+    }
+}
+
+/// Parsing resumes after each rejected form, so an editor shows them all.
+#[cfg(not(shiki_embedded_stage2))]
+#[test]
+fn practical_syntax_recovers() {
+    use std::io::Write;
+    let cli = Cli::new();
+    let source =
+        "fn main() {\n  let a = xs[2..5]\n  let b = xs[..]\n  let c = 2..\n  (a, b) += c\n}\n";
+    let mut server = Command::new(cli.dir.path().join("stage.exe"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    for body in [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":
+            {"uri":"file:///none/main.shiki","version":1,"text":source}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}),
+        serde_json::json!({"jsonrpc":"2.0","method":"exit"}),
+    ] {
+        let body = body.to_string();
+        write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
+    drop(input);
+    let report = text(server.wait_with_output().unwrap());
+    let mut from = 0;
+    for (line, message) in [
+        (1, "a range with an end uses"),
+        (2, "a range needs an end"),
+        (3, "a range without an end is only an index"),
+        (4, "expected a variable, field or element to assign"),
+    ] {
+        let at = from
+            + report[from..]
+                .find(message)
+                .unwrap_or_else(|| panic!("{report}"));
+        let start = format!("\"start\":{{\"line\":{line},");
+        assert!(
+            report[at..].find(&start).is_some_and(|n| n < 200),
+            "{report}"
+        );
+        from = at + message.len();
+    }
+}
+
+#[test]
+fn practical_syntax_formats() {
+    let cli = Cli::new();
+    cli.source(
+        "fn main() effects{Console}{\nlet mut xs=[1,2,3]\nlet mut i=0\n(xs[i],xs[i+1])=(xs[i+1],xs[i])\n(\nxs[0], // first\ni,\n)=(3,1)\nprintln([ .. xs[ i+1 .. ],0, .. xs[..< 2],xs[ ..=1].len()])\n}\n",
+    );
+    let path = cli.dir.path().join("main.shiki");
+    let before = text(cli.run(&["run", "main.shiki"]));
+    text(cli.run(&["fmt", "main.shiki"]));
+    let formatted = "fn main() effects { Console } {\n  let mut xs = [1, 2, 3]\n  let mut i = 0\n  (xs[i], xs[i + 1]) = (xs[i + 1], xs[i])\n  (\n    xs[0], // first\n    i,\n  ) = (3, 1)\n  println([..xs[i + 1..], 0, ..xs[..<2], xs[..=1].len()])\n}\n";
+    assert_eq!(fs::read_to_string(&path).unwrap(), formatted);
+    text(cli.run(&["fmt", "--check", "main.shiki"]));
+    assert_eq!(text(cli.run(&["run", "main.shiki"])), before);
+}
+
+/// The host's editor server reads rewritten text. Its answers point at the
+/// text that the editor holds.
+#[test]
+fn practical_syntax_in_editors() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let cli = Cli::new();
+    let source = "fn main() effects { Console } {\n  let mut xs = [1, 2, 3]\n  let mut i = 0\n  (xs[i], xs[i+1]) = (xs[i+1], xs[i])\n  let tail = xs[1..]\n  (i, xs) = (1, [0, ..tail])\n  println(tail)\n}\n";
+    let mut server = cli
+        .command(&["lsp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut send = |message: serde_json::Value| {
+        let body = message.to_string();
+        write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        input.flush().unwrap();
+    };
+    let mut receive = |key: &str| loop {
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(output.read_line(&mut line).unwrap(), 0);
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(n) = line.strip_prefix("Content-Length: ") {
+                size = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; size];
+        output.read_exact(&mut body).unwrap();
+        let message: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if let Some(value) = message.get(key) {
+            return value.clone();
+        }
+    };
+    use serde_json::json;
+    let doc = json!({"uri": "untitled:practical.shiki"});
+    send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}));
+    receive("result");
+    send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    send(
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":
+        {"uri":doc["uri"],"languageId":"shiki","version":1,"text":source}}}),
+    );
+    assert_eq!(receive("params")["diagnostics"], json!([]));
+    let mut ask = |method: &str, mut params: serde_json::Value| {
+        params["textDocument"] = doc.clone();
+        send(json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}));
+        receive("result")
+    };
+    let at = json!({"position":{"line":6,"character":11}});
+    let hover = ask("textDocument/hover", at.clone());
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("tail: Array[Int]")
+    );
+    let range = |line: u32, a: u32, b: u32| json!({"start":{"line":line,"character":a},"end":{"line":line,"character":b}});
+    assert_eq!(hover["range"], range(6, 10, 14));
+    assert_eq!(
+        ask("textDocument/definition", at.clone())["range"],
+        range(4, 6, 10)
+    );
+    let found = ask("textDocument/references", at);
+    let mut found: Vec<_> = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["range"].clone())
+        .collect();
+    found.sort_by_key(|v| v["start"]["line"].as_u64());
+    assert_eq!(found, [range(5, 22, 26), range(6, 10, 14)]);
+    let edits = ask(
+        "textDocument/formatting",
+        json!({"options":{"tabSize":2,"insertSpaces":true}}),
+    );
+    assert_eq!(edits[0]["newText"], source.replace("i+1", "i + 1"));
+    assert_eq!(
+        ask("textDocument/documentSymbol", json!({}))[0]["name"],
+        "main"
+    );
+    drop(ask);
+    drop(input);
+    server.wait().unwrap();
+}
+
+/// The frozen guide runner cannot parse these examples.
+#[test]
+fn practical_syntax_guides() {
+    let cli = Cli::new();
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/content/docs");
+    for (page, file, output) in [
+        ("next/arrays.md", "half-open.shiki", "実行結果"),
+        ("next/arrays.md", "spread.shiki", "実行結果"),
+        ("next/arrays.md", "swap.shiki", "実行結果"),
+        ("en/guide/values.md", "slices.shiki", "Output"),
+    ] {
+        let markdown = fs::read_to_string(docs.join(page))
+            .unwrap()
+            .replace("\r\n", "\n");
+        let fence = |from: &str, title: &str| {
+            let (_, body) = from
+                .split_once(&format!("```text title=\"{title}\"\n"))
+                .unwrap();
+            let (body, rest) = body.split_once("```").unwrap();
+            (body.to_owned(), rest.to_owned())
+        };
+        let (source, rest) = fence(&markdown, file);
+        cli.source(&source);
+        text(cli.run(&["fmt", "--check", "main.shiki"]));
+        assert_eq!(
+            text(cli.run(&["run", "main.shiki"])),
+            fence(&rest, output).0,
+            "{file}"
+        );
+    }
+}
+
+/// The parts of a spread are not an array, so a value at the depth limit
+/// can be spread.
+#[test]
+fn array_spreads_add_no_depth() {
+    let cli = Cli::new();
+    let source = |n: usize| {
+        format!(
+            r#"enum L {{ Nil, Cons(Int, L) }}
+fn main() effects {{ Console }} {{
+  let mut m = L.Nil
+  for i in 0..<{n} {{ m = L.Cons(i, m) }}
+  let xs = [m]
+  println([..xs, ..xs].len())
+  println([m, ..xs, m].len())
+}}
+"#
+        )
+    };
+    // `xs` is exactly at the limit of 100,000 levels.
+    cli.source(&source(99_998));
+    for target in ["interpreter", "native", "js", "wasm-gc"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), "2\n3\n", "{target}");
+    }
+    // One more level fails where `xs` is made, as it does without a spread.
+    cli.source(&source(99_999));
+    for target in ["interpreter", "native", "js", "wasm-gc"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}");
+        assert!(error.contains("main.shiki:5:12"), "{target}: {error}");
+        assert!(error.contains("SHK-R005"), "{target}: {error}");
+    }
+}
+
+/// 1,024 parts of 4,194,304 items have 2^32 items, which is 0 in 32 bits.
+#[test]
+fn array_spreads_check_their_length() {
+    let cli = Cli::new();
+    let parts = ["..xs"; 1024].join(", ");
+    cli.source(&format!(
+        "fn main() effects {{ Console }} {{\n  let mut xs = [1]\n  for _ in 0..<22 {{ xs = [..xs, ..xs] }}\n  println(xs.len())\n  println([{parts}].len())\n}}\n"
+    ));
+    for target in ["js", "wasm-gc", "wasip2"] {
+        if target == "wasip2" && Command::new("wasmtime").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "4194304\n",
+            "{target}"
+        );
+        assert!(
+            error.contains("main.shiki:5:11: error[SHK-R005]: array length limit exceeded"),
+            "{target}: {error}"
+        );
+    }
+}
+
+/// A spread evaluates its elements from left to right, then makes one array.
+#[test]
+fn array_spreads_allocate_once() {
+    let cli = Cli::new();
+    // Each round doubles the array, so the results hold 2^18 - 2 words. A
+    // second copy of any of them would show.
+    cli.source(
+        "fn main() effects { Console } {\n  let mut xs = [0]\n  for _ in 0..<17 { xs = [..xs, ..xs] }\n  println(xs.len())\n}\n",
+    );
+    let out = text(cli.run(&["profile", "main.shiki"]));
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let bytes = report["allocations"]["run"]["bytes"].as_u64().unwrap();
+    let results = ((1 << 18) - 2) * 8;
+    assert!((results..results + 40_000).contains(&bytes), "{bytes}");
+
+    // On JS, count the arrays made with the length of the result, and the
+    // copies made through the usual methods.
+    cli.source(
+        r#"fn say[T](s: String, xs: Array[T]) -> Array[T] effects { Console } { println(s)
+  xs }
+fn main() effects { Console } {
+  let mut a = [1]
+  let mut f = [0.1]
+  for _ in 0..<10 { a = [..a, ..a] }
+  for _ in 0..<10 { f = [..f, ..f] }
+  let xs = [7, ..say("a", a), 8, ..say("b", a), ..say("c", [4, 5])]
+  println(f"{xs.len()} {xs[0]} {xs[1025]} {xs[2051]}")
+  let ys = [..say("d", f), 0.5, ..say("e", f)]
+  println(f"{ys.len()} {ys[1023]} {ys[1024]} {ys[2048]}")
+}
+"#,
+    );
+    let counter = r#"import { writeSync } from "node:fs";
+const made = {};
+const note = (kind, n) => { if (n === 2052 || n === 2049) made[kind + n] = (made[kind + n] ?? 0) + 1; };
+for (const name of ["Array", "Float64Array", "Float32Array"]) {
+  globalThis[name] = new Proxy(globalThis[name], {
+    construct(target, args, self) {
+      if (typeof args[0] === "number") note(name, args[0]);
+      return Reflect.construct(target, args, self === globalThis[name] ? target : self);
+    },
+  });
+}
+for (const name of ["concat", "flatMap", "flat"]) {
+  const method = Array.prototype[name];
+  Array.prototype[name] = function (...args) {
+    const out = method.apply(this, args);
+    note(name, out.length);
+    return out;
+  };
+}
+// The program runs in a worker, which loads this file again.
+process.on("exit", () => { if (Object.keys(made).length) writeSync(2, JSON.stringify(made)); });
+"#;
+    let module = cli.dir.path().join("out.mjs");
+    // `auto` compiles this program through Core. Others take the older
+    // generator, which reads the spread as a chain of `concat` calls.
+    for pipeline in ["auto", "legacy"] {
+        text(cli.run(&[
+            "build",
+            "main.shiki",
+            "--target",
+            "js",
+            "--pipeline",
+            pipeline,
+            "-o",
+            "out.mjs",
+        ]));
+        let program = fs::read_to_string(&module).unwrap();
+        fs::write(&module, format!("{counter}{program}")).unwrap();
+        let out = Command::new("node")
+            .current_dir(cli.dir.path())
+            .arg("out.mjs")
+            .output()
+            .unwrap();
+        let made = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            text(out),
+            "a\nb\nc\n2052 7 8 5\nd\ne\n2049 0.1 0.5 0.1\n",
+            "{pipeline}"
+        );
+        // `Array(2049)` is the empty target of the typed lanes.
+        assert_eq!(
+            made, r#"{"Array2052":1,"Float64Array2049":1,"Array2049":1}"#,
+            "{pipeline}"
+        );
+        // The older generator copies a chain with the runtime's `method`.
+        assert!(!program.contains(r#""concat", ["#), "{pipeline}");
+    }
 }

@@ -254,7 +254,8 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
         let use_start = w == "<" && head == "use" && ws[i + 1] == "-" && ts[i + 1].start == t.end
         if use_start { arrow = 1 }
         let punct = w == ")" || w == "]" || w == "," || w == ";"
-        let normal = !tight && !(coal == 1 && p == "?") && !(arrow == 1 && p == "<")
+        let open_end = w == ".." && p != "," && ws[next(ts, i + 1, true)] == "]"
+        let normal = !tight && !open_end && !(coal == 1 && p == "?") && !(arrow == 1 && p == "<")
         if comment || co || use_start || ((last_comment || coal == 2 || arrow == 2) && !punct) || (normal && ((w == "?" && (unary(code) || infix)) || space(p, w, prefix, binding, p == ".." && string_end(before), infix && !last_comment))) {
           pieces = pieces.push(" ")
         }
@@ -320,6 +321,18 @@ fn spacing() {
   assert formatted == "fn f() { xs .= push(1).push(2) }\n"
   assert format_source(formatted).unwrap() == formatted
   assert format_source("fn f(){1+2}").unwrap() == "fn f() { 1 + 2 }\n"
+}
+
+// ADR 0359.
+@test
+fn practical_syntax_spacing() {
+  let source = "fn f(){(xs[i],b)=(b,xs[i])\nlet s=[0,.. xs[i+1 .. ],..ys[..<2],1]\nmatch s[ ..=1]{[a, ..]=>a,_=>0}}"
+  let formatted = format_source(source).unwrap()
+  assert formatted == "fn f() {\n  (xs[i], b) = (b, xs[i])\n  let s = [0, ..xs[i + 1..], ..ys[..<2], 1]\n  match s[..=1] { [a, ..] => a, _ => 0 }\n}\n"
+  assert format_source(formatted).unwrap() == formatted
+  for s in ["fn f() { a[2..5] }", "fn f() { a[..] }", "fn f() { let r = 2.. }", "fn f() { ((a, b), c) = d }", "fn f() { (a, b) += c }"] {
+    assert match format_source(s) { Err(d) => d.code == "SHK-P001", Ok(_) => false }
+  }
 }
 
 @test

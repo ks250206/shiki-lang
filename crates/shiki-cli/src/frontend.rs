@@ -139,6 +139,19 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
     None
 }
 
+/// Format syntax that only Stage 2 parses, such as an array spread. `None`
+/// for a syntax error.
+pub fn format_host(source: &str) -> Option<String> {
+    use shiki_compiler::compiler_host;
+    if primary() != "stage2" || source.is_empty() {
+        return None;
+    }
+    compiler_host::begin_preparation(vec![source.to_owned()]);
+    let result = invoke(vec!["format-host".into()]);
+    let text = compiler_host::finish_preparation();
+    (result == Some(ExitCode::SUCCESS) && !text.is_empty()).then_some(text)
+}
+
 // Run the same Stage 2 source passes for commands owned by the host.
 // Never reuse a prior request: an imported default can change even when
 // the caller's bytes (the translation lookup key) have not.

@@ -1123,6 +1123,10 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
     }
     return out
   }
+  if name == "array.flatten" {
+    let params = if args.is_empty() { [t] } else { args.iter().map(fn(_) { t }).collect() }
+    return args_against(c, b, position, args, params, r).concat(match t { ir.Ty.Array(_) => [], _ => shape(r, "array", t) })
+  }
   let (kinds, out_kind, _) = match ir.intrinsic(name) {
     Some(k) => k,
     None => return uses(c, b, position, args),

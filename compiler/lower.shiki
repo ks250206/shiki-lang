@@ -5638,6 +5638,19 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       return if s.current < 0 { Ok((s, -1)) } else { unit_value(s, at) }
     },
     ExprKind.Block => return body(cx, initial, at, c),
+    // A simultaneous assignment (`parser.assign_all`) reads a place only for
+    // its type. It checks each index against the container on the spot.
+    ExprKind.Binary("@like") => return expr(cx, initial, c[1]),
+    ExprKind.Binary("@index") => {
+      let (s, i) = expr(cx, initial, c[1])?
+      if s.current < 0 {
+        return Ok((s, i))
+      }
+      let (s, xs) = expr(cx, s, c[0])?
+      let item = match mono.close(cx.p, inferred(cx, c[0])?, at)? { Ty.Array(t) => t, _ => return Err(hir.reject(at, "update")) }
+      let (s, _) = emit(cx, s, site(cx, c[1]), item, Op.Index(xs, i))?
+      return Ok((s, i))
+    },
     ExprKind.Unary(op) if (op == "defer" || op == "errdefer") && suspends_in(cx, initial, id) => return Err(coro_reject(at, "await in a cleanup")),
     ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
@@ -5823,7 +5836,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     let target = if vs.len() < expected.len() {
       match expected[vs.len()] { types.Ty.TyDyn(_) => mono.close(cx.p, expected[vs.len()], at)?, _ => Ty.Unit }
     } else if vs.len() < fields.len() { fields[vs.len()] } else {
-      match (k, t) { (ExprKind.Array, Ty.Array(item)) => item, _ => Ty.Unit }
+      match (k, t) { (ExprKind.Array, Ty.Array(item)) if !is_spread(cx, child) => item, _ => Ty.Unit }
     }
     let (state, value) = if cx.p.coercions.contains_key(hir.key(site(cx, child))) { (next, v) } else { coerce(cx, next, child, v, target)? }
     s = state
@@ -5868,6 +5881,28 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
       Ty.Function(_, _, row) => Op.Call(ir.Callee.Closure(vs[0]), vs[1..<vs.len()], row),
       _ => return Err(hir.reject(at, "application")),
+    },
+    ExprKind.Unary("..") => return Ok((s, vs[0])),
+    ExprKind.Array if c.iter().any(fn(i: Int) { is_spread(cx, i) }) => {
+      // Group the single elements, then allocate the result once.
+      let mut state = s
+      let mut parts: Array[Int] = []
+      let mut run: Array[Int] = []
+      for i in 0..<vs.len() {
+        let spread = is_spread(cx, c[i])
+        if !spread { run = run.push(vs[i]) }
+        if !run.is_empty() && (spread || i + 1 == vs.len()) {
+          let (next, part) = emit(cx, state, at, t, Op.Array(run))?
+          state = next
+          parts = parts.push(part)
+          run = []
+        }
+        if spread { parts = parts.push(vs[i]) }
+      }
+      if parts.len() == 1 {
+        return Ok((state, parts[0]))
+      }
+      return emit(cx, state, at, t, Op.Intrinsic("array.flatten", parts))
     },
     ExprKind.Array => Op.Array(vs),
     ExprKind.Try => return propagate(cx, s, at, c[0], t, vs[0]),
@@ -6063,6 +6098,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   }
   emit(cx, s, at, t, op)
 }
+
+fn is_spread(cx: Context, id: Int) -> Bool { cx.arena[id].kind == Syntax.Expr(ExprKind.Unary("..")) }
 
 fn forever(cx: Context, initial: State, id: Int, body_id: Int, label: String) -> Out {
   let at = site(cx, id)

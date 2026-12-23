@@ -424,7 +424,7 @@ impl Server {
         let path = file(p)?;
         let text = &self.docs.get(&path)?.text;
         if method == "textDocument/formatting" {
-            let Ok(new) = format_source(text) else {
+            let Some(new) = format(text) else {
                 return Some(json!([]));
             };
             let all = Span {
@@ -452,7 +452,23 @@ impl Server {
         }
         let cursor = navigate::normalize(text, cursor);
         let mut files = vec![];
-        let program = self.program(&path, &mut files).ok()?;
+        let mut report = crate::LoadReport::default();
+        let program = self.snapshot(&path, text, &mut files, &mut report).ok()?;
+        // Spans index the host's rewritten text. Find the name under the
+        // cursor there, and map every answer back.
+        let cursor = match navigate::name_at(text, cursor) {
+            Some(name) if files[0].1 != *text => {
+                let found = crate::host_source::original_span(text, &files[0].1, name);
+                found.start + (cursor - name.start)
+            }
+            _ => cursor,
+        };
+        let original = |file: usize| {
+            let (_, text) = report.original.get(file).unwrap_or(&files[file]);
+            text.as_str()
+        };
+        let written =
+            |s: Span| crate::host_source::original_span(&files[s.file].1, original(s.file), s);
         if method == "textDocument/definition"
             && let Some(expansion) = program.expansions.iter().find(|m| {
                 m.reference.file == 0 && (m.reference.start..m.reference.end).contains(&cursor)
@@ -461,8 +477,9 @@ impl Server {
             // Keep the original reference, even if comptime folded the
             // expression away. Argument references still use the checker.
             let target = expansion.definition.name.span;
-            let (file, source) = &files[target.file];
-            return Some(json!({"uri":file,"range":range(source,target)}));
+            let file = &files[target.file].0;
+            let at = range(original(target.file), written(target));
+            return Some(json!({"uri":file,"range":at}));
         }
         // Still answer from the declarations while the file has errors.
         let checked = shiki_interpreter::check(&program).ok();
@@ -490,8 +507,11 @@ impl Server {
             Some(uri(&project.module_file(id, &module)))
         };
         let index = navigate::Index::new(&files, &program, checked.as_ref(), &module_file);
-        let lines: Vec<Positions> = files.iter().map(|(_, s)| Positions::new(s)).collect();
-        let location = |s: Span| json!({"uri":files[s.file].0,"range":lines[s.file].range(s)});
+        let lines: Vec<Positions> = (0..files.len())
+            .map(|file| Positions::new(original(file)))
+            .collect();
+        let location =
+            |s: Span| json!({"uri":files[s.file].0,"range":lines[s.file].range(written(s))});
         let resolved = index.resolve(0, cursor);
         match method {
             "textDocument/definition" => Some(location(resolved?.1)),
@@ -501,7 +521,14 @@ impl Server {
                 if p["context"]["includeDeclaration"] == true {
                     sites.insert(0, decl);
                 }
-                Some(Value::Array(sites.into_iter().map(location).collect()))
+                // A rewritten form can read one name twice.
+                let mut found: Vec<Value> = vec![];
+                for site in sites.into_iter().map(location) {
+                    if !found.contains(&site) {
+                        found.push(site);
+                    }
+                }
+                Some(Value::Array(found))
             }
             "textDocument/hover" => self.hover(&index, text, cursor, resolved),
             _ => None,
@@ -568,8 +595,16 @@ impl Server {
         } else {
             json!({"kind":"plaintext","value":format!("{label}\n\n{docs}")})
         };
+        let span = crate::host_source::original_span(&files[0].1, text, span);
         Some(json!({"contents":value,"range":range(text,span)}))
     }
+}
+
+/// The frozen formatter first: it handles every form that it can parse.
+fn format(text: &str) -> Option<String> {
+    format_source(text)
+        .ok()
+        .or_else(|| crate::frontend::format_host(text))
 }
 
 /// One framed message: the JSON body, or `None` at the end of the input.

@@ -1471,6 +1471,57 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->u.len = n;
     return 0;
   }
+  // array.flatten (ADR 0359): each operand is one part. Add up the
+  // lengths, then allocate once. The parts are never put in an array, so
+  // the result is exactly as deep as its deepest part.
+  case 260: {
+    size_t total = 0, at = 0;
+    Slot head = zero;
+    int same = 1;
+    U d = 1;
+    for (size_t i = 0; i < n; i++) {
+      Slot row = r[s->ids[i]];
+      if (!row.u.len) continue;
+      if (row.u.len > SIZE_MAX - total) goto oom;
+      if (!total) head = row;
+      total += row.u.len;
+      same = same && row.kind == ARRAY && head.kind == ARRAY && !nullable_words(row) &&
+             !text_options(row) && !text_selection(row) && lane_width(row) == lane_width(head) &&
+             row.owner->descriptor == head.owner->descriptor;
+      if (depth(row) > d) d = depth(row);
+    }
+    // Rows can hold one element type in different lanes: bytes and Int, or
+    // F64 values that do and do not fit 32 bits. The widest lane holds both.
+    Slot item = total ? logical_field(head, 0) : zero;
+    int packed = same && total && lane_width(head) != sizeof(Slot);
+    const char *integer = total && !packed ? integer_lanes(item.kind) : NULL;
+    int real = total && !packed && is_real(item) && !f->chunk->tape;
+    size_t width = packed ? lane_width(head) : integer ? integer_width(item.kind)
+        : real ? (item.kind == FLOAT32 ? sizeof(float) : sizeof(double)) : sizeof(Slot);
+    h = allocate(f, total, width);
+    if (!h) goto oom;
+    h->depth = d;
+    if (packed) h->descriptor = head.owner->descriptor;
+    else if (integer) h->descriptor = integer;
+    else if (real) h->descriptor = item.kind == FLOAT32 ? f32_lanes : wide_lanes;
+    for (size_t i = 0; i < n; i++) {
+      Slot row = r[s->ids[i]];
+      if (packed) {
+        if (row.u.len) rt_copy(f->counts, (char *)h->fields + at * width, row.ptr, row.u.len * width);
+        at += row.u.len;
+        continue;
+      }
+      for (size_t j = 0; j < row.u.len; j++, at++) {
+        Slot v = logical_field(row, j);
+        if (integer) write_integer(h, at, v.word);
+        else if (real) write_real(h, at, v.word);
+        else h->fields[h->len++] = retain(f, v);
+      }
+    }
+    if (!packed && f->counts) f->counts->copy_bytes += total * width;
+    *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = total};
+    return 0;
+  }
   // ADR 0148. A shared cell is opaque to the value printer. Only the
   // pure update callback owns the payload between take and write-back.
   case 256: case 257: case 258: {

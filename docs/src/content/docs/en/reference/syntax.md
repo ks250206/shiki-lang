@@ -24,6 +24,8 @@ description: Concise grammar and construct reference for Shiki Edition 2026.
 - Non-escaping bindings: `fn len(local v: StrView) -> Int`, `let local w = v.trim()`, `let local mut rest = w` ([Zero-copy views and `local`](../../guide/local-views/))
 - Zero-copy views: `xs.as_slice()`, `xs.view(1, 3)` (`Slice[T]`), `s.as_view()`, `s.view(0, 5)` (`StrView`)
 - Branches: `if cond { a } else { b }`, `if let Some(v) = opt { ... }`, `let Some(v) = opt else { return }`
+- Simultaneous assignment: `(a, b) = (b, a)`, `(xs[i], xs[j]) = (xs[j], xs[i])` ([Array syntax](../../guide/values/#slices-spreads-and-swaps))
+- Slices & spreads: `xs[1..<3]`, `xs[0..=2]`, `xs[1..]`, `xs[..<2]`, `xs[..=2]`, `[0, ..xs, 3]`
 - Loops: `for i in 0..<n { ... }`, `for x in items { ... }`, `while cond { ... }`, `loop { break value }`
 - Pattern matching & predicates: `match expr { .Variant(x) => ..., "Bearer " .. tok => ..., _ => ... }`, `expr is .Pending | .Running`
 - Chained comparisons & membership: `0 <= i < n`, `c in 'a'..='z'`, `role in [.Admin, .Editor]`

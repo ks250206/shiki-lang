@@ -330,8 +330,13 @@ pub fn original_span(
     let text = &generated[start..end];
     let before = &generated[..start];
     let after = &generated[end..];
+    // When no line was added, the same line holds the likely source, even
+    // if a rewritten form has nothing else in common with it.
+    let newlines = |s: &str| s.bytes().filter(|b| *b == b'\n').count();
+    let row = (newlines(generated) == newlines(original)).then(|| newlines(before));
     if !text.is_empty()
         && let Some((at, _)) = original.match_indices(text).max_by_key(|(at, _)| {
+            let same_line = row.is_some_and(|row| newlines(&original[..*at]) == row);
             let left = before
                 .bytes()
                 .rev()
@@ -345,7 +350,11 @@ pub fn original_span(
                 .take(64)
                 .take_while(|(a, b)| a == b)
                 .count();
-            (left + right, std::cmp::Reverse(at.abs_diff(start)))
+            (
+                same_line,
+                left + right,
+                std::cmp::Reverse(at.abs_diff(start)),
+            )
         })
     {
         return shiki_syntax::Span {

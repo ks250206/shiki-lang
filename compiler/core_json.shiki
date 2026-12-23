@@ -148,6 +148,7 @@ fn intrinsic(name: String) -> String {
     "value.text" => "ValueText",
     "value.nests" => "ValueNests",
     "trap.text" => "TrapText",
+    "array.flatten" => "ArrayFlatten",
     "json.parse" => "JsonParse",
     "json.error" => "JsonError",
     "json.next_tag" => "JsonNextTag",

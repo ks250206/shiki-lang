@@ -109,7 +109,18 @@ impl Server {
         let path = file(params)?;
         let text = &self.docs.get(&path)?.text;
         let lines = Positions::new(text);
-        let program = shiki_syntax::parse(text).ok()?;
+        // Stage 2 keeps the lines of syntax that it rewrites for the host.
+        let rewritten;
+        let (text, lines, program) = match shiki_syntax::parse(text) {
+            Ok(program) => (text, lines, program),
+            Err(_) => {
+                let file = [("@".to_owned(), text.clone())];
+                crate::frontend::prepare_host(&file, &[]).ok()?;
+                rewritten = shiki_compiler::compiler_host::host_source(text.clone());
+                let program = shiki_syntax::parse(&rewritten).ok()?;
+                (&rewritten, Positions::new(&rewritten), program)
+            }
+        };
         let tokens: Vec<Token> = lex(text)
             .ok()?
             .into_iter()
