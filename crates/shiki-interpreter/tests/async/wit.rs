@@ -324,3 +324,172 @@ fn wit_rejects_unavailable_profiles() {
         assert!(wit_bindings(wit).is_err());
     }
 }
+
+const STORE: &str = "package acme:app;
+package acme:store@1.2.0 { interface kv { record entry { n: s64 } get: func(e: entry) -> s64; } }
+package acme:store@2.0.0 { interface kv { record entry { n: s64 } get: func(e: entry) -> s64; } }
+package acme:types { interface t { record size { n: s64 } } }
+world other { export get: func() -> s64; }
+world app {
+  use acme:types/t.{size};
+  export acme:store/kv@1.2.0;
+  export acme:store/kv@2.0.0;
+  export ops: interface { get: func() -> s64; }
+  export measure: func(s: size) -> s64;
+}";
+
+const STORE_WAT: &str = r#"(module
+    (func (export "acme:store/kv@1.2.0#get") (param i64) (result i64) local.get 0 i64.const 1 i64.add)
+    (func (export "acme:store/kv@2.0.0#get") (param i64) (result i64) local.get 0 i64.const 2 i64.add)
+    (func (export "ops#get") (result i64) i64.const 7)
+    (func (export "measure") (param i64) (result i64) local.get 0)
+    (func (export "get") (result i64) i64.const 99))"#;
+
+#[test]
+fn wit_interface_functions_need_a_grant_for_their_interface_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // One package as a directory with several worlds.
+    fs::create_dir(path.join("wit")).unwrap();
+    fs::write(path.join("wit/app.wit"), STORE).unwrap();
+    fs::write(path.join("guest.wat"), STORE_WAT).unwrap();
+    let e = shiki_interpreter::wit_bindings_from(&path.join("wit"), None).unwrap_err();
+    assert!(
+        e.contains("acme:app/app") && e.contains("acme:app/other"),
+        "{e}"
+    );
+    let bindings = shiki_interpreter::wit_bindings_from(&path.join("wit"), Some("app")).unwrap();
+    // The two versions of `entry` are different types.
+    assert!(
+        bindings.contains("pub struct KvV1_2_0Entry {"),
+        "{bindings}"
+    );
+    assert!(
+        bindings.contains("pub async fn kv_v2_0_0_get(e: KvV2_0_0Entry)"),
+        "{bindings}"
+    );
+    let run = |exports: &[&str]| {
+        let grants = json!({"wit_modules":{"acme:app/app":{
+            "module":path.join("guest.wat"), "interface":path.join("wit"), "exports":exports
+        }}});
+        let source = format!(
+            "{bindings}
+async fn main() effects {{ Async, Console, Unsafe }} {{
+  println(await kv_v1_2_0_get(KvV1_2_0Entry {{ n: 10 }}))
+  println(await kv_v2_0_0_get(KvV2_0_0Entry {{ n: 10 }}))
+  println(await ops_get())
+  println(await measure(Size {{ n: 5 }}))
+}}"
+        );
+        let mut out = vec![];
+        check(&parse(&source).unwrap())
+            .unwrap()
+            .run_with(&mut out, &serde_json::from_value(grants).unwrap())
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let denied = "Err(\"permission denied: Wit.call\")";
+    assert_eq!(
+        run(&[
+            "acme:store/kv@1.2.0#get",
+            "acme:store/kv@2.0.0#get",
+            "ops#get",
+            "measure"
+        ]),
+        "Ok(11)\nOk(12)\nOk(7)\nOk(5)\n"
+    );
+    // A grant names one version, and a bare name grants no interface.
+    assert_eq!(
+        run(&[
+            "acme:store/kv@2.0.0#get",
+            "acme:store/kv#get",
+            "get",
+            "kv#get"
+        ]),
+        format!("{denied}\nOk(12)\n{denied}\n{denied}\n")
+    );
+}
+
+#[test]
+fn a_policy_names_the_exact_world() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("store.wit"),
+        "package acme:store@2.0.0; world service { export get: func() -> s64; }",
+    )
+    .unwrap();
+    fs::write(
+        path.join("guest.wat"),
+        r#"(module (func (export "get") (result i64) i64.const 7))"#,
+    )
+    .unwrap();
+    let call = |world: &str| {
+        let policy = json!({"wit_modules":{world:{
+            "module":path.join("guest.wat"), "interface":path.join("store.wit"), "exports":["get"]
+        }}});
+        run(
+            &format!("let r: Result[Int, String] = await Wit.call({world:?}, \"get\")\nprintln(r)"),
+            policy,
+        )
+    };
+    assert_eq!(call("acme:store/service@2.0.0"), "Ok(7)\n");
+    // The grant and the call agree on these names, but they would also match
+    // another package or version later.
+    for world in ["service", "acme:store/service", "acme:store/service@1.0.0"] {
+        let out = call(world);
+        assert!(
+            out.starts_with("Err(") && out.contains(&format!("unknown WIT world '{world}'")),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
+    let error = |body: &str| wit_bindings(&format!("package a:b;\n{body}")).unwrap_err();
+    for (body, parts) in [
+        (
+            "world w { export f: func(x: list<u8>); }",
+            ["library.wit:2:", "unsupported WIT type U8"],
+        ),
+        (
+            "world w { import g: func(); export f: func(); }",
+            ["library.wit:2:", "WIT imports are not supported"],
+        ),
+        (
+            "world w { flags p { a } export f: func(x: p); }",
+            ["library.wit:2:17", "#672"],
+        ),
+        (
+            "world w { export i: interface { resource r; } export f: func(); export j: interface { resource s; f: func(x: s); } }",
+            ["library.wit:2:", "#679"],
+        ),
+        (
+            "world w { export kv: interface { get: func(); } export kv-get: func(); }",
+            [
+                "library.wit:2:34: colliding WIT function names: 'export kv#get' and 'export kv-get' (library.wit:2:56)",
+                "both become 'kv_get'",
+            ],
+        ),
+        (
+            "world w { export kv-get: func(); export kv: interface { get: func(); } }",
+            [
+                "library.wit:2:57: colliding WIT function names: 'export kv#get' and 'export kv-get' (library.wit:2:18)",
+                "both become 'kv_get'",
+            ],
+        ),
+        (
+            "world w { record int { n: s64 } record wit-int { m: s64 } export f: func(a: int, b: wit-int); }",
+            [
+                "library.wit:2:40: colliding WIT type names: 'wit-int' of import world a:b/w and 'int' of import world a:b/w (library.wit:2:18)",
+                "both become 'WitInt'",
+            ],
+        ),
+    ] {
+        let e = error(body);
+        for part in parts {
+            assert!(e.contains(part), "{e}");
+        }
+    }
+}

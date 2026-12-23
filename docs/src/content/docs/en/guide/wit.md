@@ -30,7 +30,7 @@ shiki wit-bindings examples/wit/labels.wit
 shiki run examples/wit/main.shiki --policy examples/wit/policy.json
 ```
 
-In your own project, `shiki wit-bindings labels.wit -o labels.shiki` creates a new file. The command fails if the output file already exists. The WIT name `make-label` becomes `make_label` in Shiki, and `record label` becomes `Label` with public fields.
+In your own project, `shiki wit-bindings labels.wit -o labels.shiki` creates a new file. The command fails if the output file already exists. See [below](#interfaces-packages-and-several-worlds) for directories and files with several worlds. The WIT name `make-label` becomes `make_label` in Shiki, and `record label` becomes `Label` with public fields.
 
 ```text title="examples/wit/main.shiki"
 import labels
@@ -59,7 +59,7 @@ Generated functions require `Async` and `Unsafe` and return `Result[T, String]`.
 }
 ```
 
-Each key in `wit_modules` joins the package and world names. A versioned package adds a suffix such as `@1.0.0`. The first line of the generated module shows the exact name. Paths are relative to the policy file. List the WIT function names in `exports`.
+Each key in `wit_modules` joins the package and world names. A versioned package adds a suffix such as `@1.0.0`. The first line of the generated module shows the exact name. Paths are relative to the policy file. List the WIT function names in `exports`. A function of an interface needs its full name, such as `acme:store/kv@1.2.0#get`. A bare name grants only a function that the world exports directly.
 
 The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. In the WIT, it compares the world name and the parameter and result types of the called function. It returns `Err` if the grant is missing, if any of these differ from the generated code, or if the guest fails. Changing the types of other functions does not affect the call, as long as the whole file stays within the supported subset. The older `Wit.apply`, which takes one integer, still works with its own grant.
 
@@ -87,6 +87,29 @@ Two features read or write WIT, and they support different types.
 A `variant` case with several values carries one tuple, as it does in WIT. For example, `pair(tuple<s64, f32>)` becomes `Pair((Int, F32))`. If a function returns `result<s64, string>`, the generated function returns `Result[Result[Int, String], String]`. The outer `Err` reports a missing grant or a failed call. The inner `Err` is the error the guest returned.
 
 Only finite `f32` and `f64` values can cross the boundary. NaN and infinities produce an outer `Err`.
+
+### Interfaces, packages and several worlds
+
+`wit-bindings` and the `interface` entry of a policy accept a `.wit` file or a directory. In a directory, its own `.wit` files form one package. Dependencies belong in `deps/<name>.wit` or `deps/<name>/*.wit`. Nothing is downloaded, and versions must match exactly.
+
+```sh
+shiki wit-bindings wit --world acme:app/service@1.0.0 -o service.shiki
+```
+
+`--world` takes the name of a world in the package, or its full name with the version. You can leave it out if the package has only one world. Otherwise the error lists the candidates. `Wit.call` selects the world from the key in `wit_modules`, which must be the full name with the version.
+
+The generated names of exported interfaces depend only on the set of exports, not on their order.
+
+| WIT export | Function `get` becomes |
+| --- | --- |
+| Function of the world | `get` |
+| `acme:store/kv@1.2.0`, or an inline `kv: interface { … }` | `kv_get` |
+| `acme:store/kv` in the versions 1.2.0 and 2.0.0 | `kv_v1_2_0_get` and `kv_v2_0_0_get` |
+| `acme:store/kv` and `other:cache/kv` | `store_kv_get` and `cache_kv_get` |
+
+A type keeps its own name after `use`, even if `use` or `type` renames it. If two types of a world would share a Shiki name, those from an interface get the same prefix, such as `KvV1_2_0Entry`. They stay different types even if their fields agree.
+
+An imported interface can supply types, but no functions. As with exported interfaces, the implementation must then be a core module.
 
 ### Generating
 
@@ -116,13 +139,11 @@ The [target reference](../../reference/targets/) lists the requirements for expo
 | `flags` | No | Never emitted; `EnumSet` cannot be exported |
 | `resource`, `own<T>`, `borrow<T>` | No | Never emitted |
 | Runtime `import` | No | Never emitted |
-| Exporting an `interface` | No | Never emitted; functions belong directly to the world |
-| `use` of types from an `interface` | No; define types inside the world | Never emitted |
+| Exporting an `interface` | From a core module only | Never emitted; functions belong directly to the world |
 | `async` functions, `stream`, `future`, `error-context` | No | Never emitted |
-| Several worlds in a file, or packages with several files | No | Never emitted |
 | Implementing an existing WIT file | N/A | No; WIT always comes from the Shiki code |
 
-If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT type U8`, `WIT imports are not supported` or `expected direct WIT function exports`. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
+If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT type U8` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
 
 ### Implementations you can call
 
@@ -175,4 +196,4 @@ shiki run main.shiki --policy greeting.json
 
 ### Limits
 
-Each call creates a new guest instance. Start functions and host imports are not allowed. A definition can be up to 64 KiB, with 256 exported functions and 64 parameters per function. Counting the innermost type, types can nest up to 20 levels in a parameter and 21 in a result. Expanding the parameter and result types of all exported functions in a file can produce up to 2,048 nodes. Each use of a type counts again, including the types inside it. Types that no exported function uses do not count. A module can be up to 4 MiB and guest memory up to 32 MiB. Variable-length data is limited to 64 KiB for input and 64 KiB for output. Each call has a budget of 10 million fuel.
+Each call creates a new guest instance. Start functions and host imports are not allowed. A definition can be up to 64 KiB, including all files of its directory, with 256 exported functions and 64 parameters per function. Counting the innermost type, types can nest up to 20 levels in a parameter and 21 in a result. Expanding the parameter and result types of all exported functions in a file can produce up to 2,048 nodes. Each use of a type counts again, including the types inside it. Types that no exported function uses do not count. A module can be up to 4 MiB and guest memory up to 32 MiB. Variable-length data is limited to 64 KiB for input and 64 KiB for output. Each call has a budget of 10 million fuel.

@@ -1,19 +1,39 @@
 //! Explicit source generation. Reading a signature neither opens a guest
 //! module nor grants any permission to the generated Shiki program.
-use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-    process::ExitCode,
-};
+use std::{io::Write, path::Path, process::ExitCode};
 
 pub fn command(args: &[String]) -> ExitCode {
-    let (source, output) = match args {
-        [source] => (source, None),
-        [source, flag, output] if flag == "-o" => (source, Some(Path::new(output))),
-        _ => return super::usage(),
+    let (mut source, mut output, mut world) = (None, None, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let slot = match arg.as_str() {
+            "-o" => &mut output,
+            "--world" => &mut world,
+            _ if source.is_none() && !arg.starts_with('-') => {
+                source = Some(arg);
+                continue;
+            }
+            _ => return super::usage(),
+        };
+        // Every option takes one value and is given once. No world name
+        // starts with `-`. A file name can, unless it is another option.
+        let missing = |value: &String| match arg.as_str() {
+            "--world" => value.starts_with('-'),
+            _ => matches!(value.as_str(), "-o" | "--world"),
+        };
+        match rest.next() {
+            Some(value) if !missing(value) => {
+                if slot.replace(value).is_some() {
+                    return super::usage();
+                }
+            }
+            _ => return super::usage_error(&format!("missing value for '{arg}'")),
+        }
+    }
+    let Some(source) = source else {
+        return super::usage();
     };
-    match generate(source, output) {
+    match generate(source, world.map(String::as_str), output.map(Path::new)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wit-bindings: {e}");
@@ -22,12 +42,12 @@ pub fn command(args: &[String]) -> ExitCode {
     }
 }
 
-fn generate(source: &str, output: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut input = String::new();
-    File::open(source)?
-        .take(65_537)
-        .read_to_string(&mut input)?;
-    let module = shiki_interpreter::wit_bindings(&input)?;
+fn generate(
+    source: &str,
+    world: Option<&str>,
+    output: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let module = shiki_interpreter::wit_bindings_from(Path::new(source), world)?;
     if let Some(path) = output {
         let parent = path
             .parent()

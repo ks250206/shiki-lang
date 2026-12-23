@@ -2,8 +2,7 @@
 
 - **Status:** Accepted for Phase 16.0b
   ([#667](https://github.com/ks250206/shiki-lang/issues/667), part of
-  [#665](https://github.com/ks250206/shiki-lang/issues/665)). Accepted once
-  the independent review required by #667 is complete. Design only.
+  [#665](https://github.com/ks250206/shiki-lang/issues/665)). Design only.
 - **Date:** 2026-12-23
 - **Extends:** [ADR 0335](0335-wasip2-direct-component-target.md),
   [ADR 0336](0336-pure-shiki-canonical-abi-components.md),
@@ -91,10 +90,27 @@ None of them walks a `Resolve` independently.
   rejected. Limits are 256 files, 1 MiB per file, 8 MiB in total, 4,096
   types, 1,024 functions and type depth 24. `Wit.call` keeps its smaller
   limits from the policy path (64 KiB, 256 functions, 64 parameters).
+* Four more limits protect the resolver. By a conservative estimate, a type
+  must take less than 2 GiB (at most `i32::MAX` bytes), and so must all
+  parameters of one function together. A contract can expand to 2^20 nested
+  types, for each named type and for all functions of the world together.
+  The last limit is on the work of resolving. Worlds plus `include`
+  statements, times the items that each could copy, can be at most 2^21.
+  A function counts 1 plus its parameters. A type counts 1 plus its fields,
+  cases, labels or tuple elements. Each name in `include … with { … }` counts
+  as much as the largest item. For this, an inline interface is one item with
+  all its functions and types, and unnamed types count with the item that
+  uses them. This is checked before included worlds are copied.
+* In a contract, the limits for a type also apply to types that no function
+  uses. `Wit.call` checks the size only of types that functions use, and has
+  its own expansion limit.
 
 **Diagnostics.** Contract errors use `SHK-B001` and I/O errors `SHK-B002`.
 WIT errors give the WIT file, line and column. Conformance errors give the
-Shiki span and name the WIT item.
+Shiki span and name the WIT item. Text output has one diagnostic for each
+error. JSON output keeps one object for a failed build: its position is that
+of the first error, and each later error is a line of its message that starts
+with `file:line:column: `.
 
 | Condition | Message content |
 | --- | --- |
@@ -116,6 +132,9 @@ must hash the following, in this order, as length-prefixed fields:
    `/` separators, the path and SHA-256 of its bytes. This includes files
    whose items were not selected;
 4. the target, build options and embedded policy records (section 7).
+
+The file list and the option list each start with a tag and their number of
+elements. A path that is not valid UTF-8 is an error.
 
 The key contains no absolute path, modification time or directory order. The
 files are read once. The same bytes are hashed and parsed.

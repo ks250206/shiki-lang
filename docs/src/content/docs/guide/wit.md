@@ -30,7 +30,7 @@ shiki wit-bindings examples/wit/labels.wit
 shiki run examples/wit/main.shiki --policy examples/wit/policy.json
 ```
 
-自分のプロジェクトでは `shiki wit-bindings labels.wit -o labels.shiki` で新しいファイルを作れます。既存の出力先を指定すると失敗します。WIT の `make-label` は Shiki の `make_label`、`record label` は公開フィールドを持つ `Label` になります。
+自分のプロジェクトでは `shiki wit-bindings labels.wit -o labels.shiki` で新しいファイルを作れます。既存の出力先を指定すると失敗します。ディレクトリや複数の world を含むファイルの指定は[後述](#interfaceパッケージ複数の-world)します。WIT の `make-label` は Shiki の `make_label`、`record label` は公開フィールドを持つ `Label` になります。
 
 ```text title="examples/wit/main.shiki"
 import labels
@@ -59,7 +59,7 @@ async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
 }
 ```
 
-`wit_modules` のキーにはパッケージと world をつなげた名前を指定します。バージョンがある場合は末尾に `@1.0.0` などが付きます。生成コードの先頭で確認できます。パスはポリシーファイルの位置を基準に解決します。`exports` には WIT 側の関数名を列挙します。
+`wit_modules` のキーにはパッケージと world をつなげた名前を指定します。バージョンがある場合は末尾に `@1.0.0` などが付きます。生成コードの先頭で確認できます。パスはポリシーファイルの位置を基準に解決します。`exports` には WIT 側の関数名を列挙します。interface の関数は `acme:store/kv@1.2.0#get` のように完全な名前で指定します。`get` だけを書いた場合に許可されるのは、world が直接公開する関数だけです。
 
 生成コード内部の `Wit.call` と `Wit.call_unit` は、呼び出すたびに許可、WIT の定義、Shiki の型、実装のシグネチャを確認します。WIT のうち照合するのは、world の名前と、呼び出す関数の引数と戻り値の型です。許可がない場合、これらが生成時と変わった場合、ゲストの実行が失敗した場合は `Err` を返します。ほかの関数の型が変わっても、WIT 全体が対応範囲にある限り呼び出せます。整数1個の既存の `Wit.apply` とその許可設定も引き続き利用できます。
 
@@ -87,6 +87,29 @@ WIT を扱う機能は2つあり、対応する型が異なります。
 `variant` のケースに複数の値があるときは、WIT と同じく1個のタプルとして渡します。たとえば `pair(tuple<s64, f32>)` は `Pair((Int, F32))` です。関数が `result<s64, string>` を返す場合、生成した関数の型は `Result[Result[Int, String], String]` になります。外側の `Err` は許可の不足や実行の失敗、内側の `Err` はゲストが返したエラーです。
 
 `f32` と `f64` は有限の値だけを受け渡せます。NaN や無限大は外側の `Err` になります。
+
+### interface、パッケージ、複数の world
+
+`wit-bindings` とポリシーの `interface` には、`.wit` ファイルかディレクトリを指定できます。ディレクトリ直下の `.wit` は1つのパッケージになります。依存するパッケージは `deps/<名前>.wit` か `deps/<名前>/*.wit` に置きます。ダウンロードはせず、バージョンは完全に一致する必要があります。
+
+```sh
+shiki wit-bindings wit --world acme:app/service@1.0.0 -o service.shiki
+```
+
+`--world` には、パッケージ内の world 名か、バージョンまで含む完全な名前を指定します。world が1つだけなら省略できます。複数あるときに省略すると、候補を表示して失敗します。`Wit.call` は `wit_modules` のキーから world を選びます。キーには、バージョンまで含む完全な名前が必要です。
+
+公開された interface から生成する名前は、公開するものの組み合わせだけで決まり、書いた順序には影響されません。
+
+| WIT の export | 関数 `get` の名前 |
+| --- | --- |
+| world 直下の関数 | `get` |
+| `acme:store/kv@1.2.0`、またはインラインの `kv: interface { … }` | `kv_get` |
+| `acme:store/kv` の 1.2.0 と 2.0.0 | `kv_v1_2_0_get` と `kv_v2_0_0_get` |
+| `acme:store/kv` と `other:cache/kv` | `store_kv_get` と `cache_kv_get` |
+
+`use` や `type` で別名を付けても、型は定義元の名前のままです。1つの world の中で Shiki の型名が重なる場合、interface の型には `KvV1_2_0Entry` のように同じ接頭辞が付きます。フィールドが同じでも別の型として扱います。
+
+interface の import は、型だけを提供するものに対応しています。関数を含む import には対応していません。interface を import または export する場合、実装に指定できるのはコアモジュールだけです。
 
 ### 生成側で使える型
 
@@ -116,13 +139,11 @@ WIT を扱う機能は2つあり、対応する型が異なります。
 | `flags` | 非対応 | 出力しない（`EnumSet` は公開できない） |
 | `resource`, `own<T>`, `borrow<T>` | 非対応 | 出力しない |
 | 実行時の `import` | 非対応 | 出力しない |
-| `interface` 単位の export | 非対応 | 出力しない。関数は world に直接並ぶ |
-| `interface` の型を取り込む `use` | 非対応。型は world の中で定義する | 出力しない |
+| `interface` 単位の export | コアモジュールのみ対応 | 出力しない。関数は world に直接並ぶ |
 | `async` の関数、`stream`, `future`, `error-context` | 非対応 | 出力しない |
-| 1ファイルに複数の world、複数ファイルのパッケージ | 非対応 | 出力しない |
 | 用意した WIT に合わせた実装の生成 | ― | 非対応。WIT は常に Shiki のコードから作る |
 
-`wit-bindings` は対応していない定義を見つけると、`unsupported WIT type U8`、`WIT imports are not supported`、`expected direct WIT function exports` などのメッセージを表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
+`wit-bindings` は対応していない定義を見つけると、`unsupported WIT type U8` や `WIT imports are not supported` などのメッセージをファイル名・行・列とともに表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
 
 ### 呼び出せる実装
 
@@ -175,4 +196,4 @@ shiki run main.shiki --policy greeting.json
 
 ### 上限
 
-ゲストのインスタンスは呼び出しごとに作り直します。開始関数やホストへの import は実行できません。定義は 64 KiB まで、公開関数は256個まで、引数は各64個までです。型の入れ子は末端の型を含めて、引数では20段まで、戻り値では21段までです。公開関数の引数と戻り値から展開する型は、1ファイルの合計で2,048個までです。同じ型でも、使うたびに中の型まで数えます。公開関数が使わない型は数えません。モジュールは 4 MiB、ゲストのメモリは 32 MiB、可変長データの受け渡しは入力と出力それぞれ 64 KiB が上限です。実行には1回あたり 1,000 万 fuel の制限があります。
+ゲストのインスタンスは呼び出しごとに作り直します。開始関数やホストへの import は実行できません。定義は、ディレクトリ内の全ファイルを合わせて 64 KiB まで、公開関数は256個まで、引数は各64個までです。型の入れ子は末端の型を含めて、引数では20段まで、戻り値では21段までです。公開関数の引数と戻り値から展開する型は、1ファイルの合計で2,048個までです。同じ型でも、使うたびに中の型まで数えます。公開関数が使わない型は数えません。モジュールは 4 MiB、ゲストのメモリは 32 MiB、可変長データの受け渡しは入力と出力それぞれ 64 KiB が上限です。実行には1回あたり 1,000 万 fuel の制限があります。

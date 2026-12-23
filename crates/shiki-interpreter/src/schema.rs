@@ -794,7 +794,52 @@ impl EnumWire {
     }
 }
 
+/// The members of a named type in declaration order.
+pub enum Boundary {
+    Record(Vec<(String, Ty)>),
+    Enum(Vec<(String, Vec<Ty>)>),
+}
+
 impl crate::Checked<'_> {
+    /// One level of a record or enum, with its type arguments substituted.
+    /// Unlike the methods below this has no size limit. The caller walks a
+    /// finite WIT type next to it and stops where that one ends.
+    pub fn boundary(&self, ty: &Ty) -> Option<Boundary> {
+        let Ty::Named(name, args) = ty else {
+            return None;
+        };
+        if let Some(decl) = self.program.structs.iter().find(|d| &d.name.text == name) {
+            let types = self.globals.records.get(name)?;
+            if decl.generics.len() != args.len() {
+                return None;
+            }
+            let field = |(f, _): &(shiki_syntax::Name, _)| {
+                let field = self.globals.specialize(ty, types.get(&f.text)?);
+                Some((f.text.clone(), field))
+            };
+            return decl
+                .fields
+                .iter()
+                .map(field)
+                .collect::<Option<_>>()
+                .map(Boundary::Record);
+        }
+        let decl = self.program.enums.iter().find(|d| &d.name.text == name)?;
+        if decl.generics.len() != args.len() {
+            return None;
+        }
+        let case = |tag: &String| {
+            let fields = &self.globals.variants.get(tag)?.1;
+            let fields = fields.iter().map(|f| self.globals.specialize(ty, f));
+            Some((tag.clone(), fields.collect()))
+        };
+        let tags = self.globals.enums.get(name)?;
+        tags.iter()
+            .map(case)
+            .collect::<Option<_>>()
+            .map(Boundary::Enum)
+    }
+
     /// Concrete constructor payloads for the verifier. As with the data
     /// codecs, bound even phantom type arguments before specialization.
     pub fn enum_variants(&self, ty: &Ty) -> Option<Vec<(String, Vec<Ty>)>> {

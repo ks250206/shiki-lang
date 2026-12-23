@@ -276,15 +276,27 @@ fn binary_name(bytes: &[u8], extension: &str) -> String {
     format!("shiki-{:x}.{extension}", Sha256::digest(bytes))
 }
 
+/// Why a library was not built. Each declaration that does not match its WIT
+/// has its own diagnostic. The list is not empty.
+pub struct Problems(pub Vec<Diagnostic>);
+
+impl From<Diagnostic> for Problems {
+    fn from(d: Diagnostic) -> Self {
+        Self(vec![d])
+    }
+}
+
 // A source checkout interprets the same two Shiki passes. No consumer
 // manifest or compiler process is involved in the embedded Stage 2 path.
 pub fn component(
+    program: &Program,
+    checked: &Checked<'_>,
     sources: &[(String, String)],
     input: &Path,
     target: &str,
     output: Option<&str>,
     json: bool,
-) -> Fallible<()> {
+) -> Result<(), Problems> {
     let ext = match target {
         "wit" => "wit",
         "browser" => "mjs",
@@ -292,25 +304,27 @@ pub fn component(
     };
     let path = output.map_or_else(|| input.with_extension(ext), Into::into);
     if path == input {
-        return Err(error("refusing to overwrite source"));
+        return Err(error("refusing to overwrite source").into());
     }
     // Preserve the loader's qualified names, including implicit modules,
     // and the original text before host-only source transformations.
     let mut fields = Vec::new();
     for (key, source) in sources {
         if source.contains('\0') {
-            return Err(error("invalid library source"));
+            return Err(error("invalid library source").into());
         }
         let (name, local) = key.split_once('\0').unwrap_or((key, ""));
         fields.extend([name, local, source]);
     }
     let snapshot = fields.join("\0");
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
-    let report = emit_component(&snapshot, target, path, json).inspect_err(|d| {
-        if d.code == "SHK-B001" {
-            crate::pipeline::unsupported("build", target, d);
-        }
-    })?;
+    let report = emit_component(program, checked, &snapshot, target, path, json).inspect_err(
+        |problems| {
+            if let Some(d) = problems.0.iter().find(|d| d.code == "SHK-B001") {
+                crate::pipeline::unsupported("build", target, d);
+            }
+        },
+    )?;
     crate::pipeline::enter_direct("build", target);
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
     crate::pipeline::published("direct", bytes.len() as usize);
@@ -318,7 +332,14 @@ pub fn component(
     Ok(())
 }
 
-fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Fallible<String> {
+fn emit_component(
+    program: &Program,
+    checked: &Checked<'_>,
+    snapshot: &str,
+    target: &str,
+    path: &str,
+    json: bool,
+) -> Result<String, Problems> {
     use crate::backend::{emit_snapshot, source_emitter};
     use shiki_compiler::compiler_host::{PRELUDE, component};
     let emit = |stage: &str, data: &str| {
@@ -327,6 +348,29 @@ fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Falli
     };
     let description = emit("emit-wit", snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
+    // The WIT comes from the Shiki passes, and these types from the Rust
+    // checker. An embedded Stage 2 has only the first of the two (#673).
+    let api = exports(program, checked)?;
+    let declarations = api
+        .iter()
+        .map(|e| component::declared::Declaration {
+            name: e.name,
+            span: e.function.name.span,
+            params: e
+                .function
+                .params
+                .iter()
+                .map(|p| p.0.text.as_str())
+                .zip(e.params)
+                .collect(),
+            result: e.result,
+        })
+        .collect::<Vec<_>>();
+    component::declared::check(checked, &declarations, &description).map_err(|problems| {
+        let located =
+            |p: component::declared::Problem| unsupported(p.span.unwrap_or_default(), p.message);
+        Problems(problems.into_iter().map(located).collect())
+    })?;
     let hex = if target == "wit" {
         String::new()
     } else {
@@ -336,9 +380,6 @@ fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Falli
             &format!("{layout}\0{PRELUDE}\0{snapshot}"),
         )?
     };
-    component::publish_library(target, path, &description, &hex, json).map_err(if target == "wit" {
-        invalid
-    } else {
-        error
-    })
+    let report = component::publish_library(target, path, &description, &hex, json);
+    Ok(report.map_err(if target == "wit" { invalid } else { error })?)
 }
