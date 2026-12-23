@@ -3519,7 +3519,13 @@ impl Vm<'_> {
         }
         let mut calls = vec![last];
         let mut root = base;
-        while let ExprKind::Method(inner, name, args) = &root.kind
+        // A call the checker rewrote is a trait's own `concat`. It ends the
+        // chain, and `expr` runs its replacement.
+        while !self
+            .globals
+            .rewrites
+            .contains_key(&(std::ptr::from_ref(root) as usize))
+            && let ExprKind::Method(inner, name, args) = &root.kind
             && name.text == "concat"
             && let [arg] = args.as_slice()
         {

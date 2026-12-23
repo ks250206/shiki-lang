@@ -199,3 +199,37 @@ fn main() effects { Console } {
         "a\nb\nc\nd\n[1, 2, 3, 4]\n[1, 2, 1, 2, 1, 2]\n[1, 2, 7, 7]\n23\nx+y\nxy+z\nxyz\n[\"a\", \"b\", \"c\"]\n[Some(1), None, Some(2)]\n[0.5, 1.25, 0.1]\n"
     );
 }
+
+/// A trait can give another type its own `concat` (ADR 0174). The checker
+/// rewrites that call, so it is not part of the chain that follows it.
+#[test]
+fn a_trait_concat_begins_a_chain() {
+    let pair = r#"
+trait Pair {
+  fn concat(self: Self, other: Int) -> Array[Int]
+}
+impl Pair for Int {
+  fn concat(self: Self, other: Int) -> Array[Int] {
+    [self, other]
+  }
+}
+"#;
+    for (body, expected) in [
+        ("println(x.concat(2).concat([3]))", "[1, 2, 3]\n"),
+        (
+            "println(x.concat(2).concat([3]).concat(x.concat(4)).concat([5]))",
+            "[1, 2, 3, 1, 4, 5]\n",
+        ),
+        (
+            "println([0].concat(x.concat(2)).concat(x.concat(3).concat([4])))",
+            "[0, 1, 2, 1, 3, 4]\n",
+        ),
+        ("println(join(x))", "[1, 2, 3, 4]\n"),
+    ] {
+        let out = run(&format!(
+            "{pair}fn join[T: Pair](x: T) -> Array[Int] {{ x.concat(2).concat([3]).concat([4]) }}\nfn main() effects {{ Console }} {{\n  let x = 1\n  {body}\n}}\n"
+        ))
+        .unwrap();
+        assert_eq!(out, expected, "{body}");
+    }
+}
