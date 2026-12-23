@@ -1,0 +1,7 @@
+fn next(n: Int) -> Int { n + 1 }
+
+fn main() effects { Console } {
+  println("before")
+  println(next(Int.MAX))
+  println("after")
+}

@@ -1,0 +1,7 @@
+import std.order
+
+fn main() effects { Console } {
+  let words = ["bb", "a", "ccc"]
+  println(words.sort_by_key(fn(word: String) { order.Reverse(word.len()) }))
+  println(order.Reverse(7).value())
+}

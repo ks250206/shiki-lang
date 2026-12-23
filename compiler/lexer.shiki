@@ -12,6 +12,8 @@ module lexer
 // words `local`, `is`, `errdefer`, `use` and `comptime` are `Ident` tokens.
 // The parser consults `is_reserved`.
 
+import origin
+
 pub enum Kind {
   Trivia,
   Newline,
@@ -124,14 +126,23 @@ pub const RESERVED: Array[String] = [
   "while",
 ]
 
+// Every use of a constant array builds it again, so one lookup binds it once,
+// and `reserved` serves a caller that tests every word of a source.
+pub fn reserved() -> Set[String] {
+  let mut words: Set[String] = Set.new()
+  for word in RESERVED { words = words.insert(word) }
+  words
+}
+
 pub fn is_reserved(word: String) -> Bool {
+  let words = RESERVED
   let mut lo = 0
-  let mut hi = RESERVED.len()
+  let mut hi = words.len()
   while lo < hi {
     let mid = (lo + hi) / 2
-    if word < RESERVED[mid] {
+    if word < words[mid] {
       hi = mid
-    } else if word > RESERVED[mid] {
+    } else if word > words[mid] {
       lo = mid + 1
     } else {
       return true
@@ -854,27 +865,34 @@ fn host_field(spec: String) -> (String, String) {
 
 fn padding(f: FormatSpec) -> String { (if f.left { ".pad_end(" } else { ".pad_start(" }) + f.width.to_string() + ", ' ')" }
 
-pub fn host_source(source: String) -> Result[String, Diagnostic] {
+pub fn host_source(source: String) -> Result[String, Diagnostic] { host_source_marked(source, false) }
+
+// With `on`, the result carries the marks of `origin`.
+pub fn host_source_marked(source: String, on: Bool) -> Result[String, Diagnostic] {
+  let same = origin.copied(on, 0, source)
   if !source.contains("f\"") {
-    return Ok(source)
+    return Ok(same)
   }
   let l = lex(source)
   if !l.diagnostics.is_empty() {
     return Err(l.diagnostics[0])
   }
   if !l.tokens.iter().any(fn(t: Token) { t.kind == Kind.FStart || t.kind == Kind.FPlain }) {
-    return Ok(source)
+    return Ok(same)
   }
   let mut parts: Array[String] = []
   // The part that opens each unfinished field. Its format follows it.
   let mut fields: Array[Int] = []
+  // The tokens since the last part of an interpolation are copied as one.
+  let mut first = 0
+  let mut start = 0
   for t in l.tokens {
-    if t.kind != Kind.FStart && t.kind != Kind.FPlain && t.kind != Kind.FMiddle && t.kind != Kind.FEnd {
-      parts = parts.push(text(l.source, t))
-      continue
-    }
+    if t.kind != Kind.FStart && t.kind != Kind.FPlain && t.kind != Kind.FMiddle && t.kind != Kind.FEnd { continue }
+    parts = parts.push(origin.copied(on, start, slice(l.source.chars, first, t.first)))
+    first = t.last
+    start = t.end
     let (spec, part) = interpolation_part(l.source, t)?
-    let literal = "\"" + escape(part).replace("\"", "\\\"") + "\""
+    let literal = origin.replaced(on, t.start, t.end, "\"" + escape(part).replace("\"", "\\\"") + "\"")
     if t.kind == Kind.FPlain {
       parts = parts.push(literal)
     } else if t.kind == Kind.FStart {
@@ -895,6 +913,7 @@ pub fn host_source(source: String) -> Result[String, Diagnostic] {
       }
     }
   }
+  parts = parts.push(origin.copied(on, start, slice(l.source.chars, first, l.source.chars.len())))
   Ok(parts.join(""))
 }
 

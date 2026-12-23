@@ -72,14 +72,8 @@ fn execute(
     record: impl FnOnce(),
 ) -> Result<(), Diagnostic> {
     let config = ir::opt::OptConfig::from_env().map_err(|e| unsupported(e.to_string()))?;
-    let verified = ir::opt::verify_gpu(&mut program, &config).map_err(|errors| {
-        let v = &errors[0];
-        Diagnostic::new(
-            "SHK-B001",
-            v.span,
-            format!("invalid GPU Core {:?} in {:?}", v.kind, v.function),
-        )
-    })?;
+    let verified =
+        ir::opt::verify_gpu(&mut program, &config).map_err(|errors| ir::internal(&errors))?;
     record();
     let entry = shiki_gpu::Entry::compile(&verified, &config)?;
     match output {
@@ -162,9 +156,9 @@ pub fn sample_core(
     } else {
         ir::opt::verify_native(&mut program, &config)
     }
-    .map_err(|e| unsupported(format!("invalid benchmark Core: {:?}", e[0])))?;
-    let exe = ir::compile_with_config(&verified, &config)
-        .map_err(|e| Diagnostic::new("SHK-B001", e.span, e.feature))?;
+    .map_err(|errors| ir::internal(&errors))?;
+    let exe =
+        ir::compile_with_config(&verified, &config).map_err(|e| e.diagnostic(str::to_owned))?;
     let main = exe
         .function("main")
         .or_else(|| exe.function("@::main"))

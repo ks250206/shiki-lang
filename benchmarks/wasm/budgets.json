@@ -1080,7 +1080,7 @@
           ],
           "rejections": []
         },
-        "bytes": 27820,
+        "bytes": 28052,
         "sections": {
           "component.header": 8,
           "component.type": 2973,
@@ -1097,9 +1097,9 @@
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 9903,
-          "main.data": 68,
-          "main.custom.shiki.sites": 1775,
+          "main.code": 10045,
+          "main.data": 89,
+          "main.custom.shiki.sites": 1844,
           "adapter": 3603,
           "glue": 804,
           "component.core_instance": 1298,

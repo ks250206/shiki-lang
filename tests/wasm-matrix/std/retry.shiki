@@ -1,0 +1,10 @@
+import std.retry
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(retry.schedule(retry.backoff_options(4, 10, 80, 7)?)?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

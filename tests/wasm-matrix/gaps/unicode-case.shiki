@@ -1,0 +1,3 @@
+fn main() effects { Console } {
+  println("Straße É".to_lower())
+}

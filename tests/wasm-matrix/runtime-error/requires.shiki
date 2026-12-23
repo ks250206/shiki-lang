@@ -1,0 +1,10 @@
+fn positive(x: Int) -> Int
+  requires x > 0
+{
+  x
+}
+
+fn main() effects { Console } {
+  println("before")
+  println(positive(0))
+}

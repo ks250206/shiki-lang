@@ -1,0 +1,38 @@
+// The errors of std.compress, std.crypto and std.bytes, which a provider
+// reports only as a failure.
+import std.bytes
+import std.compress
+import std.crypto
+
+fn show(name: String, packed: Array[Int], unpack: fn(Array[Int], Int) -> Result[Array[Int], String]) effects { Console } {
+  println((name, unpack(packed, 40).map(fn(xs: Array[Int]) { xs.len() })))
+  println((unpack(packed, 39), unpack(packed, 0), unpack(packed, -1), unpack(packed, 16777217)))
+  println((unpack([], 9), unpack([255, 0, 1], 9), unpack([256], 9), unpack([-1], 0)))
+  println(unpack(packed.push(1), 40).map(fn(xs: Array[Int]) { xs.len() }))
+  println(unpack(packed.slice(0, packed.len() - 5).unwrap(), 40).map(fn(xs: Array[Int]) { xs.len() }))
+}
+
+fn main() effects { Console } {
+  let data = Array.filled(40, 7)
+  show("gzip", compress.gzip_compress(data).unwrap(), compress.gzip_decompress_limit)
+  show("zlib", compress.zlib_compress(data).unwrap(), compress.zlib_decompress_limit)
+  show("deflate", compress.deflate_compress(data).unwrap(), compress.deflate_decompress_limit)
+  show("zstd", compress.zstd_compress(data).unwrap(), compress.zstd_decompress_limit)
+  let packed = bytes.from_array(compress.gzip_compress(data).unwrap()).unwrap()
+  println(compress.gunzip_bytes_limit(packed, 40).map(fn(b: bytes.Bytes) { b.len() }))
+  println(compress.gunzip_bytes_limit(packed, 39).map(fn(b: bytes.Bytes) { b.len() }))
+  println((bytes.to_latin1("é"), bytes.to_latin1("日"), bytes.from_utf8([227, 129, 130]), bytes.from_utf8([227, 129])))
+  let key = Array.filled(32, 1)
+  let nonce = Array.filled(12, 2)
+  println((crypto.hmac_sha256([], data), crypto.hmac_sha256_verify(key, data, nonce), crypto.hmac_sha512(key, [256])))
+  println((crypto.hkdf_sha256([], [], [], 0), crypto.hkdf_sha256(key, [], [], 0), crypto.hkdf_sha256(key, [], [], 8161)))
+  println((crypto.aes256gcm_seal(nonce, nonce, [], data), crypto.aes256gcm_open(key, nonce, [], nonce), crypto.aes256gcm_open(key, nonce, [], key)))
+  println((crypto.ed25519_public(nonce), crypto.ed25519_sign(nonce, [-1]), crypto.ed25519_verify(key, [], key)))
+  // Every target accepts a signature under the identity point (ADR 0182).
+  let identity = [1].concat(Array.filled(31, 0))
+  let negative = [1].concat(Array.filled(30, 0)).push(128)
+  let signature = identity.concat(Array.filled(32, 0))
+  println((crypto.ed25519_verify(identity, [], signature), crypto.ed25519_verify(negative, [], signature)))
+  println((crypto.password_hash([], nonce), crypto.password_verify([1], Array.filled(16, 0), [1])))
+  println((crypto.rs256_sign([1], []), crypto.es256_verify([1], [], [2])))
+}

@@ -1,0 +1,9 @@
+import std.audio
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let tone = audio.mono(8000, [0.0, 0.5, -0.5, 0.25])?
+  let wav = audio.encode_wav_pcm16(tone)?
+  println(wav.len())
+  println(audio.decode_wav(wav)?.samples)
+  Ok(())
+}

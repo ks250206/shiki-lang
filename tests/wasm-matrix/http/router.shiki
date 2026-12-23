@@ -1,0 +1,17 @@
+import std.http
+
+fn missing(_req: http.Request) -> http.Response {
+  http.json(404, "{\"error\":\"missing\"}").unwrap_or(http.empty(500))
+}
+
+fn ok(req: http.Request) -> http.Response {
+  http.text(200, req.path).unwrap_or(http.empty(500))
+}
+
+fn stamp(req: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+  http.with_header(next(req), "x-example", "shiki")
+}
+
+pub fn handle(req: http.Request) -> http.Response {
+  http.wrap(http.route("GET", "/items", ok, missing), stamp)(req)
+}

@@ -1,0 +1,107 @@
+import std.exact as exact
+import std.cli
+
+struct Item { name: String, n: Int }
+
+fn climb(start: Int) -> Int {
+  let mut i = start
+  while i < 5
+    invariant i < 3
+  {
+    i += 1
+  }
+  i
+}
+
+fn linger(start: Int) -> Int {
+  let mut left = start
+  while left > 0
+    decreases left
+  {
+    if left != 2 { left -= 1 }
+  }
+  left
+}
+
+fn each(xs: Array[Int]) -> Int {
+  let mut sum = 0
+  for x in xs
+    invariant sum + x < 10
+  {
+    sum += x
+  }
+  sum
+}
+
+fn show[T: Display](value: T) -> String { value.to_string() }
+
+// Every case stops the program. The position in the message is that of the
+// operation, on the line of the case.
+fn trap(case: Int, zero: Int, empty: Array[Int]) -> String {
+  let big: U8 = 255
+  let small: I8 = -128
+  let none: U8 = 0
+  let nan = 0.0 / 0.0
+  let top = 18446744073709551615u64
+  match case {
+    0 => show(2 ** (63 + zero)),
+    1 => show((-2) ** (64 + zero)),
+    2 => show(2 ** (zero - 1)),
+    3 => show((2).pow(zero - 1)),
+    4 => show((5).clamp(3, zero)),
+    5 => show((1.5).clamp(2.0, 1.0)),
+    6 => show((1.5).clamp(nan, 1.0)),
+    7 => show(Int.MIN.abs() + zero),
+    8 => show((1).div_euclid(zero)),
+    9 => show(Int.MIN.div_euclid(zero - 1)),
+    10 => show((1).rem_euclid(zero)),
+    11 => show(big + 1),
+    12 => show(none - 1),
+    13 => show(big * 2),
+    14 => show(big / none),
+    15 => show(big % none),
+    16 => show(-small),
+    17 => show(small / -1),
+    18 => show([Int.MAX, 1].iter().sum()),
+    19 => show([Int.MAX, 2].iter().product()),
+    20 => show([1, 2].windows(zero)),
+    21 => show([1, 2].chunks(zero)),
+    22 => show([1, 2].windows(zero - 1)),
+    23 => show((10).to_string_radix(1)),
+    24 => show((10).to_string_radix(37)),
+    25 => show([1, 2].iter().map(fn(n: Int) { n + Int.MAX }).max()),
+    26 => show(empty[zero]),
+    27 => show([Item { name: "a", n: 1 }][1 + zero].name),
+    28 => show([1, 2, 3].iter().step_by(zero).collect()),
+    29 => show([big, 1].iter().sum()),
+    30 => panic("stopped at " + zero.to_string()),
+    31 => todo(),
+    32 => unreachable(),
+    33 => show((2.5).to_int_round("up")),
+    34 => show((1e300).to_int_round("RNE")),
+    35 => (exact.bigint_from_int(1) / exact.bigint_from_int(zero)).to_string(),
+    36 => (exact.bigint_from_int(1) % exact.bigint_from_int(zero)).to_string(),
+    37 => show(climb(zero)),
+    38 => show(linger(3)),
+    39 => show(each([1, 2 + zero, 9])),
+    40 => show([1, 2].as_slice().split_at(3 + zero)),
+    41 => (Quantity[F64, Meter](1.5)).format_unit(Meter, zero),
+    42 => show(top + 1u64),
+    43 => show(0u64 - 1u64),
+    44 => show(top * 2u64),
+    45 => show(top / 0u64),
+    46 => show(top % 0u64),
+    47 => show(3u64.pow(zero - 1)),
+    48 => show([top, 1u64].iter().sum()),
+    49 => show(1u64 << top),
+    50 => show(top.to_string_radix(1)),
+    51 => show(top.with_bit(64 + zero, true)),
+    _ => "no such case",
+  }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await Cli.args()?
+  println(trap(args[0].to_int().unwrap_or(-1), 0, []))
+  Ok(())
+}

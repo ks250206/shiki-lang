@@ -1,0 +1,34 @@
+enum ReadError { Missing(String), Bad }
+
+enum AppError { Read(ReadError), Parse(String) }
+
+impl From[ReadError] for AppError {
+  fn from(e: ReadError) -> AppError { AppError.Read(e) }
+}
+
+impl From[String] for AppError {
+  fn from(e: String) -> AppError { AppError.Parse(e) }
+}
+
+fn read(name: String) -> Result[String, ReadError] {
+  if name == "" {
+    return Err(ReadError.Missing("name"))
+  }
+  Ok(name)
+}
+
+fn number(s: String) -> Result[Int, String] { s.to_int().ok_or("not a number: " + s) }
+
+fn load(name: String) -> Result[Int, AppError] effects { Console } {
+  defer { println("done " + name) }
+  errdefer { println("failed " + name) }
+  let text = read(name)?
+  let n = number(text)?
+  Ok(n + 1)
+}
+
+fn main() effects { Console } {
+  println(load("41"))
+  println(load("x"))
+  println(load(""))
+}

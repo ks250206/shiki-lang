@@ -1,0 +1,12 @@
+import std.cache
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let c = cache.ttl_cache[Int](2)?.put("k", 7, 100, 0)?
+  println((c.peek("k", 50), c.peek("k", 150)))
+  println(cache.parse_cache_control("public, max-age=60")?.max_age)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

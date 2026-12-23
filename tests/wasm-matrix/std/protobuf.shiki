@@ -1,0 +1,11 @@
+import std.protobuf
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(protobuf.encode_fields([protobuf.varint(1, 150), protobuf.sint(2, -3)])?)
+  println(protobuf.unzigzag(protobuf.zigzag(-9)))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

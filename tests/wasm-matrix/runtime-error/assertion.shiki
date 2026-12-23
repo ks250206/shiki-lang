@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  println("before")
+  let n = 2
+  assert n == 3
+  println("after")
+}

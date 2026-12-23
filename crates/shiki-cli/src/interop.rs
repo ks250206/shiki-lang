@@ -371,10 +371,13 @@ pub fn contract(
 
 // A source checkout interprets the same two Shiki passes. No consumer
 // manifest or compiler process is involved in the embedded Stage 2 path.
+// `placed` finds the file of an emitter's error among those of `program`.
+#[allow(clippy::too_many_arguments)]
 pub fn component(
     program: &Program,
     checked: &Checked<'_>,
     sources: &[(String, String)],
+    placed: &dyn Fn(Diagnostic) -> Diagnostic,
     input: &Path,
     target: &str,
     output: Option<&str>,
@@ -391,8 +394,8 @@ pub fn component(
     }
     let snapshot = snapshot(sources)?;
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
-    let report =
-        emit_component(program, checked, &snapshot, target, path, json).inspect_err(|p| {
+    let report = emit_component(program, checked, &snapshot, placed, target, path, json)
+        .inspect_err(|p| {
             if let Some(d) = p.0.iter().find(|d| d.code == "SHK-B001") {
                 crate::pipeline::unsupported("build", target, d);
             }
@@ -408,6 +411,7 @@ fn emit_component(
     program: &Program,
     checked: &Checked<'_>,
     snapshot: &str,
+    placed: &dyn Fn(Diagnostic) -> Diagnostic,
     target: &str,
     path: &str,
     json: bool,
@@ -416,7 +420,8 @@ fn emit_component(
     use shiki_compiler::compiler_host::{PRELUDE, component};
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
-        emit_snapshot(command, data)
+        // `emit_snapshot` keeps the code of an error and its place in `snapshot`.
+        emit_snapshot(command, data).map_err(placed)
     };
     let description = emit("emit-wit", snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());

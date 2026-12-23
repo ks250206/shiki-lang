@@ -1,0 +1,8 @@
+fn main() -> Result[Unit, String] effects { Console } {
+  let row = Reading { station: Station.try_from(7)?, label: "A", value: Some(1.5) }
+  println(review([row]))
+  println(review([]))
+  println(relay(Report.Rejected(2, "late")))
+  println(forward(Some(Err("offline"))))
+  Ok(())
+}

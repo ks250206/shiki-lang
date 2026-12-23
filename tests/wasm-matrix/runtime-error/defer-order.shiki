@@ -1,0 +1,10 @@
+fn work(n: Int) -> Int effects { Console } {
+  defer { println("outer") }
+  defer { println("inner") }
+  10 / n
+}
+
+fn main() effects { Console } {
+  println(work(5))
+  println(work(0))
+}

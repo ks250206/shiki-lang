@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let nested: Result[Result[Int, String], String] = Ok(Ok(1))
+  println(nested.flatten())
+}

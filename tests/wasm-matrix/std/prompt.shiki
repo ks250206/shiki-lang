@@ -1,0 +1,11 @@
+import std.prompt
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let p = prompt.builder().system("s").user("u").fit_budget(100)?
+  println((p.to_messages().len(), prompt.estimate_tokens("hello")))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

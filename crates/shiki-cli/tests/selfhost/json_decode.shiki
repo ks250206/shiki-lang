@@ -1,0 +1,350 @@
+// Issue #661. Typed Json.decode over a generated corpus. Native Core and the
+// reference interpreter must print the same values, messages and positions.
+// Each seed is decoded whole, truncated everywhere, and with every position
+// replaced by, or preceded by, each probe character.
+struct Rec { id: Int, name: String, xs: Array[F64] }
+
+@serde(allow_unknown_fields)
+struct Loose {
+  id: Int,
+  note: Option[String],
+  @serde(default = seven) n: Int,
+  on: Bool,
+}
+
+struct Inner { c: Char, t: (Int, F64) }
+struct Outer { inner: Inner, m: Map[String, Int], s: Array[(Int, Int)], o: Option[Option[Int]] }
+
+struct Named {
+  @serde(rename = "a b") spaced: Int,
+  @serde(rename = "é😀") wide: Int,
+  @serde(rename = "q\"\\") quoted: Int,
+  @serde(rename = "日") short: Int,
+}
+
+struct Wide {
+  f0: Int, f1: Int, f2: Int, f3: Int, f4: Int, f5: Int, f6: Int, f7: Int,
+  f8: Int, f9: Int, f10: Int, f11: Int, f12: Int, f13: Int, f14: Int, f15: Int,
+  f16: Int, f17: Int, f18: Int, f19: Int, f20: Int, f21: Int, f22: Int, f23: Int,
+  f24: Int, f25: Int, f26: Int, f27: Int, f28: Int, f29: Int, f30: Int, f31: Int,
+  f32: Int, f33: Int, f34: Int, f35: Int, f36: Int, f37: Int, f38: Int, f39: Int,
+  f40: Int, f41: Int, f42: Int, f43: Int, f44: Int, f45: Int, f46: Int, f47: Int,
+  f48: Int, f49: Int, f50: Int, f51: Int, f52: Int, f53: Int, f54: Int, f55: Int,
+  f56: Int, f57: Int, f58: Int, f59: Int, f60: Int, f61: Int, f62: Int, f63: Int,
+  f64: Int,
+}
+
+struct Empty {}
+
+struct Ends { a: Int, b: Int }
+struct Item { id: Int, name: String }
+struct Id { id: Int }
+
+enum Shape { Dot, Circle(F64), Line(Ends), Pair(Int, String) }
+
+@serde(unit = "string")
+enum Letter { A, B(Int) }
+
+@serde(tag = "t")
+enum Tagged { Ping, Data(Item) }
+
+@serde(tag = "k", content = "v")
+enum Adjacent { Nil, One(Int), Two(Int, String) }
+
+@serde(untagged)
+enum Any { I(Int), S(String), R(Id) }
+
+struct Flat { @serde(flatten) meta: Meta, z: Int }
+struct Meta { x: Int, y: String }
+
+enum Tree { Leaf(Int), Node(Array[Tree]) }
+
+fn seven() -> Int { 7 }
+
+fn show[T](label: String, strict: Result[T, String], lenient: Result[T, String]) effects { Console } {
+  match (strict, lenient) {
+    (Err(a), Err(b)) if a == b => println(label + " ! " + a),
+    (a, b) => println((label, a, b)),
+  }
+}
+
+fn rec(label: String, text: String) effects { Console } {
+  let strict: Result[Rec, String] = Json.decode(text)
+  let lenient: Result[Rec, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn recs(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Rec], String] = Json.decode(text)
+  let lenient: Result[Array[Rec], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn loose(label: String, text: String) effects { Console } {
+  let strict: Result[Loose, String] = Json.decode(text)
+  let lenient: Result[Loose, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn outer(label: String, text: String) effects { Console } {
+  let strict: Result[Outer, String] = Json.decode(text)
+  let lenient: Result[Outer, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn named(label: String, text: String) effects { Console } {
+  let strict: Result[Named, String] = Json.decode(text)
+  let lenient: Result[Named, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn shapes(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Shape], String] = Json.decode(text)
+  let lenient: Result[Array[Shape], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn letters(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Letter], String] = Json.decode(text)
+  let lenient: Result[Array[Letter], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn tagged(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Tagged], String] = Json.decode(text)
+  let lenient: Result[Array[Tagged], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn adjacent(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Adjacent], String] = Json.decode(text)
+  let lenient: Result[Array[Adjacent], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn any(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Any], String] = Json.decode(text)
+  let lenient: Result[Array[Any], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn flat(label: String, text: String) effects { Console } {
+  let strict: Result[Flat, String] = Json.decode(text)
+  let lenient: Result[Flat, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn tree(label: String, text: String) effects { Console } {
+  let strict: Result[Tree, String] = Json.decode(text)
+  let lenient: Result[Tree, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn empty(label: String, text: String) effects { Console } {
+  let strict: Result[Empty, String] = Json.decode(text)
+  let lenient: Result[Empty, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn bools(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Option[Bool]], String] = Json.decode(text)
+  let lenient: Result[Array[Option[Bool]], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn counts(label: String, text: String) effects { Console } {
+  let strict: Result[Map[String, Int], String] = Json.decode(text)
+  let lenient: Result[Map[String, Int], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn int(label: String, text: String) effects { Console } {
+  let strict: Result[Int, String] = Json.decode(text)
+  let lenient: Result[Int, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn f64(label: String, text: String) effects { Console } {
+  let strict: Result[F64, String] = Json.decode(text)
+  let lenient: Result[F64, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn ints(label: String, text: String) effects { Console } {
+  let strict: Result[Array[Int], String] = Json.decode(text)
+  let lenient: Result[Array[Int], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn f64s(label: String, text: String) effects { Console } {
+  let strict: Result[Array[F64], String] = Json.decode(text)
+  let lenient: Result[Array[F64], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn option(label: String, text: String) effects { Console } {
+  let strict: Result[Option[Int], String] = Json.decode(text)
+  let lenient: Result[Option[Int], String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn string(label: String, text: String) effects { Console } {
+  let strict: Result[String, String] = Json.decode(text)
+  let lenient: Result[String, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn char(label: String, text: String) effects { Console } {
+  let strict: Result[Char, String] = Json.decode(text)
+  let lenient: Result[Char, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+fn wide_record(label: String, text: String) effects { Console } {
+  let strict: Result[Wide, String] = Json.decode(text)
+  let lenient: Result[Wide, String] = Json.decode_lenient(text)
+  show(label, strict, lenient)
+}
+
+fn probes() -> Array[String] {
+  ["\"", "\\", "{", "}", "[", "]", ",", ":", "0", "7", "-", ".", "e", "n", " ", "\n", "\u{1}", "é", "u"]
+}
+
+fn sweep(decode: fn(String, String) -> Unit effects { Console }, label: String, seed: String) effects { Console } {
+  decode(label, seed)
+  decode(label + " spaced", " \t\r\n" + seed + " \t\r\n")
+  decode(label + " trailing", seed + " x")
+  decode(label + " twice", seed + seed)
+  let n = seed.chars().count()
+  for i in 0..<n {
+    let head = seed.substring(0, i).unwrap()
+    let at = label + " " + i.to_string()
+    let rest = seed.substring(i, n).unwrap()
+    let tail = seed.substring(i + 1, n).unwrap()
+    decode(at + " cut", head)
+    decode(at + " drop", head + tail)
+    let mut k = 0
+    for p in probes() {
+      decode(at + " set " + k.to_string(), head + p + tail)
+      decode(at + " add " + k.to_string(), head + p + rest)
+      k += 1
+    }
+  }
+}
+
+fn numbers() -> Array[String] {
+  [
+    "0", "-0", "-0.0", "0.0", "00", "01", "-01", "-", "+1", ".5", "1.", "1.e3", "1e", "1e+", "1e-", "1E5", "1e+5",
+    "1e-5", "0e0", "-0e9", "0e99999", "1e99999", "1e-99999", "9223372036854775807", "9223372036854775808",
+    "-9223372036854775808", "-9223372036854775809", "92233720368547758070", "2251799813685247", "2251799813685248",
+    "-2251799813685247", "-2251799813685248", "1e308", "1.7976931348623157e308", "1.7976931348623159e308", "1e309",
+    "-1e309", "2.2250738585072014e-308", "2.2250738585072011e-308", "5e-324", "2.5e-324", "2.4e-324", "4.9e-324",
+    "0.1", "0.2", "0.3", "1e22", "1e23", "1e-22", "1e-23", "9007199254740992", "9007199254740993", "9007199254740993.0",
+    "9007199254740991e22", "9007199254740991e-22", "123456789012345678901234567890", "0.1000000000000000055511151231257827",
+    "3.141592653589793", "2.718281828459045", "1.5", "2.25", "100000000000000000000000e-23", "0.000000000000000000000001",
+    "8.41e21", "9.5367431640625e-7", "7.2057594037927933e16", "1.0000000000000002", "1.00000000000000011102230246251565",
+    "1.00000000000000011102230246251566", "00000000000000000001", "0.30000000000000004", "4503599627370496.5",
+    "4503599627370497.5", "NaN", "Infinity", "-Infinity", "1_000", "0x10", "1f", "1 2", "", " ", "null", "\"1\"",
+    "true", "[1]",
+  ]
+}
+
+fn strings() -> Array[String] {
+  [
+    "\\uD83D\\uDE00", "\\ud83d\\ude00", "\\uD83D", "\\uDE00", "\\uD83Dx", "\\uD83D\\n", "\\uD83D\\u0041", "\\uD83D\\uD83D",
+    "\\uD83D\\u00", "\\uD83D\\uZZZZ", "\\uD83D\\", "\\u0000", "\\u001f", "\\u00e9", "\\uFFFF", "\\u12", "\\u12G4", "\\u12é4",
+    "\\u", "\\x", "\\é", "\\😀", "\\", "\\\"", "\\\\", "\\/", "\\b\\f\\n\\r\\t", "a\\tb\\nc", "\\U0041", "é", "日本", "😀",
+    "\u{7f}", "\u{80}", "\u{2028}", "a\\u0062c\\u0064e", "", "plain", "ends\\u0041", "\\u0041starts",
+  ]
+}
+
+fn controls() -> Array[String] {
+  [
+    "\u{0}", "\u{1}", "\u{2}", "\u{3}", "\u{4}", "\u{5}", "\u{6}", "\u{7}", "\u{8}", "\u{9}", "\u{a}",
+    "\u{b}", "\u{c}", "\u{d}", "\u{e}", "\u{f}", "\u{10}", "\u{11}", "\u{12}", "\u{13}", "\u{14}", "\u{15}",
+    "\u{16}", "\u{17}", "\u{18}", "\u{19}", "\u{1a}", "\u{1b}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{1f}", "\u{20}",
+  ]
+}
+
+// Deterministic F64 texts around rounding boundaries (a 64-bit LCG).
+fn random_numbers() effects { Console } {
+  let mut s = 661
+  for i in 0..<2000 {
+    s = (s * 1103515245 + 12345) & 2147483647
+    let a = s
+    s = (s * 1103515245 + 12345) & 2147483647
+    let whole = a.to_string() + (if i % 3 == 0 { s.to_string() } else { "" })
+    s = (s * 1103515245 + 12345) & 2147483647
+    let fraction = if i % 2 == 0 { "." + s.to_string() } else { "" }
+    s = (s * 1103515245 + 12345) & 2147483647
+    let scale = (s >> 8) % (if i % 5 == 0 { 640 } else { 50 }) - (if i % 5 == 0 { 330 } else { 25 })
+    let exponent = if i % 4 == 0 { "" } else { "e" + scale.to_string() }
+    let text = whole + fraction + exponent
+    let x: Result[F64, String] = Json.decode(text)
+    // Bits, not digits: this checks reading, not printing.
+    println((text, x.map(fn(v: F64) { v.to_bits() })))
+  }
+}
+
+fn main() effects { Console } {
+  sweep(rec, "rec", "{\"id\":12,\"name\":\"us\\n\",\"xs\":[1.5,-2e3]}")
+  sweep(recs, "recs", "[{\"id\":1,\"name\":\"\",\"xs\":[]},{\"name\":\"b\",\"xs\":[0],\"id\":-2}]")
+  sweep(loose, "loose", "{\"u\":[{\"a\":[true,null]},false,-1.5e2,\"\\u0041\"],\"id\":1,\"note\":null,\"on\":true}")
+  sweep(outer, "outer", "{\"inner\":{\"c\":\"é\",\"t\":[1,2.5]},\"m\":{\"a\":1,\"b\":2},\"s\":[[3,1]],\"o\":4}")
+  sweep(named, "named", "{\"a b\":1,\"é😀\":2,\"q\\\"\\\\\":3,\"日\":4}")
+  sweep(shapes, "shapes", "[{\"Dot\":[]},{\"Circle\":[1.5]},{\"Line\":[{\"a\":1,\"b\":2}]},{\"Pair\":[3,\"x\"]}]")
+  sweep(letters, "units", "[\"A\",{\"B\":[1]}]")
+  sweep(tagged, "tagged", "[{\"t\":\"Ping\"},{\"id\":1,\"t\":\"Data\",\"name\":\"n\"}]")
+  sweep(adjacent, "adjacent", "[{\"k\":\"Nil\"},{\"k\":\"One\",\"v\":1},{\"v\":[2,\"s\"],\"k\":\"Two\"}]")
+  sweep(any, "any", "[1,\"s\",{\"id\":5}]")
+  sweep(flat, "flat", "{\"x\":1,\"z\":2,\"y\":\"w\"}")
+  sweep(tree, "tree", "{\"Node\":[[{\"Leaf\":[1]},{\"Node\":[[]]}]]}")
+  sweep(empty, "empty", "{ }")
+  sweep(bools, "bools", "[true,null,false]")
+
+  for key in ["\\u0069d", "i\\u0064", "\\u0069\\u0064", "i\\d", "ID", "id ", "i", "idd"] {
+    rec("key " + key, "{\"" + key + "\":1,\"name\":\"n\",\"xs\":[]}")
+    rec("raw then " + key, "{\"id\":1,\"" + key + "\":1,\"name\":\"n\",\"xs\":[]}")
+    rec(key + " then raw", "{\"" + key + "\":1,\"id\":1,\"name\":\"n\",\"xs\":[]}")
+    loose("loose " + key, "{\"id\":1,\"" + key + "\":2,\"" + key + "\":3,\"on\":true}")
+    counts("map " + key, "{\"id\":1,\"" + key + "\":2}")
+  }
+  for text in ["{\"a\":1,\"a\":2}", "{\"a\":1,\"\\u0061\":2}", "{\"b\":1,\"a\":2,\"b\":3}"] { counts("map", text) }
+
+  for t in numbers() {
+    int("int " + t, t)
+    f64("f64 " + t, t)
+    ints("ints " + t, "[" + t + "," + t + "]")
+    f64s("f64s " + t, "[" + t + "," + t + "]")
+    option("option " + t, t)
+    loose("ignored " + t, "{\"x\":" + t + ",\"id\":1,\"on\":false}")
+  }
+  random_numbers()
+  budget()
+  sweep(rec, "pretty", "{\n  \"id\": 12,\n  \"name\": \"us\",\n  \"xs\": [\n    1.5,\n    2\n  ]\n}")
+
+  for t in strings() {
+    string("string " + t, "\"" + t + "\"")
+    string("open " + t, "\"" + t)
+    char("char " + t, "\"" + t + "\"")
+    rec("field " + t, "{\"id\":1,\"name\":\"" + t + "\",\"xs\":[]}")
+    rec("unknown " + t, "{\"id\":1,\"" + t + "\":2}")
+    loose("skipped " + t, "{\"id\":1,\"" + t + "\":\"" + t + "\",\"on\":true}")
+    counts("mapped " + t, "{\"" + t + "\":1}")
+  }
+  let mut i = -1
+  for c in controls() {
+    i += 1
+    string("control " + i.to_string(), "\"a" + c + "b\"")
+    rec("control key " + i.to_string(), "{\"i" + c + "d\":1}")
+    loose("control skip " + i.to_string(), "{\"x\":\"" + c + "\",\"" + c + "\":1}")
+    ints("control space " + i.to_string(), "[" + c + "1" + c + "," + c + "2" + c + "]")
+  }
+
+  let mut wide = "{"
+  for i in 0..<65 { wide += "\"f" + (64 - i).to_string() + "\":" + i.to_string() + "," }
+  wide_record("wide", wide.substring(0, wide.byte_len() - 1).unwrap() + "}")
+  for k in [0, 1, 61, 62, 63, 64] {
+    wide_record("wide repeats", wide + "\"f" + k.to_string() + "\":1}")
+    let mut one = "{"
+    for i in 0..<65 { if i != k { one += "\"f" + i.to_string() + "\":" + i.to_string() + "," } }
+    wide_record("wide missing", one.substring(0, one.byte_len() - 1).unwrap() + "}")
+  }
+
+  for n in [63, 64, 65, 126, 127, 128, 129, 130] {
+    loose("skip depth " + n.to_string(), "{\"x\":" + "[".repeat(n) + "]".repeat(n) + ",\"id\":1,\"on\":true}")
+    loose("skip objects " + n.to_string(), "{\"x\":" + "{\"a\":".repeat(n) + "1" + "}".repeat(n) + ",\"id\":1,\"on\":true}")
+    tree("depth " + n.to_string(), "{\"Node\":[[".repeat(n) + "{\"Leaf\":[1]}" + "]]}".repeat(n))
+    tree("open depth " + n.to_string(), "{\"Node\":[[".repeat(n))
+  }
+}
+
+// The budget is 1,048,576 values, containers included.
+fn budget() effects { Console } {
+  let half = "0,".repeat(262143)
+  for n in [1048574, 1048575, 1048576] {
+    let zeros = half + half + half + half + "0,".repeat(n - 1048573) + "0"
+    let ints: Result[Array[Int], String] = Json.decode("[" + zeros + "]")
+    let floats: Result[Array[F64], String] = Json.decode("[" + zeros + "]")
+    let skipped: Result[Loose, String] = Json.decode("{\"x\":[" + zeros + "],\"id\":1,\"on\":true}")
+    println((n, ints.map(fn(xs: Array[Int]) { xs.len() }), floats.map(fn(xs: Array[F64]) { xs.len() }), skipped))
+  }
+}

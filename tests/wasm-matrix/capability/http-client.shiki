@@ -1,0 +1,5 @@
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  println("before")
+  println(await Http.get("127.0.0.1:18090", "/hello")?)
+  Ok(())
+}

@@ -1,0 +1,3 @@
+fn main() effects { Console } {
+  println(counts())
+}

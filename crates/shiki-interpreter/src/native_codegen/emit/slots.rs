@@ -788,10 +788,15 @@ impl<M: Module> Slots<'_, '_, M> {
                 _,
             ) => 48,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Fixed, _) => 123,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ExpFixed, _) => {
+                imm = 1;
+                123
+            }
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrUpper, _) => 49,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrLower, _) => 50,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueNests, _) => 44,
             Op::Intrinsic(ir::intrinsic::Intrinsic::TrapText, _) => 45,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ArrayFlatten, _) => 260,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrBytes, _) => 46,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrFromBytes, _) => 47,
             Op::Handle(..) => unreachable!("indirect body call"),
@@ -1060,8 +1065,10 @@ fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     let Shape::Record(fields) = &adt.shape else {
         unreachable!("checked record")
     };
-    if matches!(name, "WgMap" | "WgSet")
-        && fields.len() == 1
+    // `show` prints these by kind, not by their private fields.
+    if (matches!(name, "WgMap" | "WgSet" | "WgDeque" | "WgU64") && fields.len() == 1
+        || name == "WgKeyHeap" && fields.len() == 3
+        || name == "WgIter")
         && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))
     {
         data.push(b'@');
@@ -1993,13 +2000,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.ins().jump(blocks[e.target.0], &[]);
                 continue;
             }
-            let edge = Copies::new(f, e, selector, transfer, &s.regs);
+            let mut edge = Copies::new(f, e, selector, transfer, &s.regs);
             let copies: Vec<_> = edge
                 .regs
                 .iter()
                 .map(|&(param, v)| (param, s.read(v)))
                 .collect();
-            let dead = s.map.dead(plan, f, bi, e.target, false);
+            let kept = edge.keep_in_place(&s.map, transfer);
+            let mut dead = s.map.dead(plan, f, bi, e.target, false);
+            dead.retain(|v| !kept.contains(v));
             s.transfer(
                 &edge.src,
                 &edge.dst,

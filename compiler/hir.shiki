@@ -10,7 +10,10 @@ import types
 import ir
 import ast
 
-pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int }
+// `arguments` are the source types that an impl gives its trait, over the
+// type parameters of the impl: `Conv[Int]` and `Conv[U8]` can have one Core
+// signature, so only the source types tell their methods apart.
+pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int, pub arguments: Array[types.Ty] }
 pub struct Package {
   pub trace_files: Array[(String, String)],
   pub g: resolve.Globals,
@@ -59,20 +62,43 @@ fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
 }
 
 pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, false, true, false)
+  configured_with(c, bootstrap, false, true, false, false)
 }
 
 pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, library, true, false)
+  configured_with(c, bootstrap, library, true, false, false)
 }
 
 pub fn portable_wasm(c: infer.Checked, bootstrap: Bool, wasi: Bool) -> Result[Package, resolve.Problem] {
-  let p = configured_with(c, bootstrap, false, bootstrap, wasi)?
+  let p = configured_with(c, bootstrap, false, bootstrap, wasi, false)?
   // WASI has no host formatter, unlike the WasmGC embedder.
   Ok(Package { table: shapes.Table { queues: true, soft_fixed: wasi, ..p.table }, ..p })
 }
 
-fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool) -> Result[Package, resolve.Problem] {
+// A native user program carries the small integers as Int, in fields too.
+pub fn native_package(c: infer.Checked) -> Result[Package, resolve.Problem] {
+  configured_with(c, true, false, true, false, true)
+}
+
+// `for_each` and the other eager methods pass on the effects of a callback
+// (infer.eager_signature). The prelude is written without effect rows, so
+// give each callback the row variable that the checker used at the call.
+fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
+  let mut params: Array[types.Ty] = []
+  let mut found = false
+  for t in f.params {
+    params = params.push(match t {
+      types.Ty.TyFn(ps, r, row) if row == types.pure() => {
+        found = true
+        types.Ty.TyFn(ps, r, types.Row { tail: Some("e"), ..row })
+      },
+      _ => t,
+    })
+  }
+  if found && f.row == types.pure() { resolve.FnSig { params, row: types.Row { tail: Some("e"), ..f.row }, ..f } } else { f }
+}
+
+fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, native: Bool) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
@@ -119,7 +145,8 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       // these functions and passes only their declared operands.
       let mut count = sig.params.len()
       while count > 0 && f.signature.params[count - 1].name.text.starts_with("@") { count -= 1 }
-      functions = functions.push(resolve.FnSig { params: sig.params[0..<count], ..sig })
+      let params = sig.params[0..<count]
+      functions = functions.push(if native && m.path == "<prelude>" { open_callbacks(resolve.FnSig { params, ..sig }) } else { resolve.FnSig { params, ..sig } })
     }
   }
   let roots = functions.len()
@@ -138,18 +165,15 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       let mut origins: Array[(String, Int)] = []
       let mut k = 0
       while k < family.len() {
-        for h in order {
-          let md = c.g.modules[h]
-          for item in md.program.traits {
-            if md.prefix + item.name.text != family[k] { continue }
-            for proto in item.methods {
-              methods = methods.push(proto)
-              origins = origins.push((family[k], h))
-            }
-            for parent in item.supers {
-              let q = resolve.canonical(c.g, h, parent.text)
-              if !family.contains(q) { family = family.push(q) }
-            }
+        for (h, item) in resolve.traits(c.g, family[k]) {
+          if !order.contains(h) { continue }
+          for proto in item.methods {
+            methods = methods.push(proto)
+            origins = origins.push((family[k], h))
+          }
+          for parent in item.supers {
+            let q = resolve.canonical(c.g, h, parent.text)
+            if !family.contains(q) { family = family.push(q) }
           }
         }
         k += 1
@@ -160,12 +184,16 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
     for imp in m.program.impls {
       let owner = resolve.canonical(c.g, home, resolve.head(imp.target))
       let interface = resolve.canonical(c.g, home, resolve.interface_name(imp))
+      let mut arguments: Array[types.Ty] = []
+      if let Some(written) = imp.interface {
+        for a in resolve.arguments(written) { arguments = arguments.push(resolve.lower(c.g, home, resolve.generic_names(imp.generics), a)?) }
+      }
       for f in imp.methods {
         let member = f.signature.name.text
         let sig = c.g.methods.get(owner).unwrap().get(resolve.member_key(c.g, home, imp, member)).unwrap()
         let mut count = sig.params.len()
         while count > 0 && f.signature.params[count - 1].name.text.starts_with("@") { count -= 1 }
-        methods = methods.push(Method { owner, interface, member, source: functions.len() })
+        methods = methods.push(Method { owner, interface, member, source: functions.len(), arguments })
         functions = functions.push(resolve.FnSig { params: sig.params[0..<count], ..sig })
       }
     }
@@ -176,7 +204,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       let interface = m.prefix + tr.name.text
       for d in tr.defaults {
         let member = d.signature.name.text
-        methods = methods.push(Method { owner: "", interface, member, source: functions.len() })
+        methods = methods.push(Method { owner: "", interface, member, source: functions.len(), arguments: [] })
         functions = functions.push(resolve.signature(c.g, home, interface + "." + member, [], d)?)
       }
     }
@@ -197,7 +225,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       if name == modules[i].name { ids = ids.insert(m.file, i) }
     }
   }
-  let mut ts: Map[Int, types.Ty] = if library { c.pattern_types } else { Map.new() }
+  let mut ts: Map[Int, types.Ty] = if library || native { c.pattern_types } else { Map.new() }
   for (l, t) in c.types { ts = ts.insert(resolve.packed(l), t) }
   let mut ds: Map[Int, Int] = Map.new()
   let mut spans: Map[Int, ir.Span] = Map.new()
@@ -213,7 +241,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { stubs: [], trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, wasi, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { stubs: [], trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, wasi, native, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

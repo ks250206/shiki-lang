@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  println(calibrate([1.5, 2.5], 0.5))
+  println(label("A"))
+  println((combine(40, 2), positive(-1), ratio(3.0, 2.0)))
+}

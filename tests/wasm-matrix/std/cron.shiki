@@ -1,0 +1,12 @@
+import std.cron
+import std.time
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let next = cron.parse("0 9 * * *")?.next_after(time.parse("2024-06-03T08:00:00Z")?, "UTC", 2)?.unwrap()
+  println(time.format(next, "UTC")?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

@@ -1,0 +1,169 @@
+//! Issue #657. The basic operations of the guide work with
+//! `--target native --pipeline core`. Every program must print what the
+//! reference interpreter prints, and an operation that stops the program must
+//! report the same message at the same position. The bundled interpreter that
+//! `auto` can fall back to never counts: each build asserts its route.
+#![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/stage1.rs"]
+mod stage1;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::OnceLock,
+};
+
+macro_rules! fixtures {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_str!(concat!("fixtures/native_basic/", $name, ".shiki")))),*]
+    };
+}
+
+const PROGRAMS: &[(&str, &str)] = fixtures![
+    "ten",
+    "ordering",
+    "integers",
+    "floats",
+    "fixed",
+    "iterators",
+    "arrays",
+    "collections",
+    "options",
+    "strings",
+    "format",
+    "time",
+    "hash",
+    "image",
+    "exact",
+    "language",
+    "quantity",
+    "views",
+    "conversions",
+    "callbacks",
+    "u64",
+    "display",
+    "access",
+    "matching",
+    "compress",
+    "dispatch",
+    "priorities",
+];
+
+/// Programs whose first argument selects a case. Every case stops.
+const TRAPS: &[(&str, &str)] = fixtures!["traps", "diverging", "interleaving"];
+
+/// Named arguments are syntax that only the self-hosted frontend knows.
+const NAMED: &str = r#"import std.image as image
+
+fn main() effects { Console } {
+  println(image.decode(bytes: [0]).map(fn(im) { im.width }))
+  println(image.rgb(width: 4097, height: 1, pixels: Array.filled(12291, 0)).map(fn(im) { im.width }))
+  println(image.rgb(width: 300, height: 300, pixels: Array.filled(270000, 0)).map(fn(im) { im.width }))
+  println(image.rgb(width: 2, height: 1, pixels: [1, 2, 3, 4, 5, 6]).map(fn(im) { image.gray(im: im).unwrap().pixels }))
+}
+"#;
+
+fn compiler() -> &'static Path {
+    static STAGE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &STAGE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("stage1.exe");
+            stage1::build(&exe);
+            (dir, exe)
+        })
+        .1
+}
+
+fn run(cmd: &mut Command) -> Output {
+    cmd.stdin(Stdio::null()).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn build(dir: &Path, name: &str) -> PathBuf {
+    let trace = dir.join(format!("{name}.trace"));
+    let exe = dir.join(format!("{name}.exe"));
+    let o = run(Command::new(compiler())
+        .current_dir(dir)
+        .args(["build", &format!("{name}.shiki"), "--target", "native"])
+        .args(["--pipeline", "core", "-o"])
+        .arg(&exe)
+        .env("SHIKI_PIPELINE_TRACE", &trace));
+    assert!(o.status.success(), "{name}: {}", text(&o.stderr));
+    let route = fs::read_to_string(trace).unwrap();
+    for key in ["\"frontend\":\"stage2\"", "\"actualRoute\":\"core\""] {
+        assert!(route.contains(key), "{name}: {route}");
+    }
+    exe
+}
+
+fn interpreter(dir: &Path, name: &str, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cmd.current_dir(dir)
+        .args(["run", &format!("{name}.shiki")])
+        .args((!args.is_empty()).then_some("--"))
+        .args(args);
+    run(&mut cmd)
+}
+
+fn same(label: &str, native: &Output, expected: &Output) {
+    assert_eq!(text(&native.stdout), text(&expected.stdout), "{label}");
+    assert_eq!(text(&native.stderr), text(&expected.stderr), "{label}");
+    assert_eq!(native.status.code(), expected.status.code(), "{label}");
+}
+
+#[test]
+fn programs_match_the_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (name, source) in PROGRAMS {
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+        let expected = interpreter(dir, name, &[]);
+        assert!(expected.status.success(), "{name}: {expected:?}");
+        let exe = build(dir, name);
+        same(name, &run(Command::new(exe).current_dir(dir)), &expected);
+    }
+}
+
+#[test]
+fn traps_report_the_same_message_and_position() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut counts = vec![];
+    for (name, source) in TRAPS {
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+        let exe = build(dir, name);
+        let cases = source
+            .lines()
+            .filter_map(|line| line.split_once(" => "))
+            .filter(|(case, _)| case.trim().parse::<usize>().is_ok())
+            .count();
+        counts.push(cases);
+        for case in 0..cases {
+            let case = case.to_string();
+            let expected = interpreter(dir, name, &[&case]);
+            assert!(!expected.status.success(), "{name} {case} did not stop");
+            let native = run(Command::new(&exe).current_dir(dir).arg(&case));
+            same(&format!("{name} {case}"), &native, &expected);
+        }
+    }
+    assert_eq!(counts, [52, 78, 17]);
+}
+
+#[test]
+fn image_functions_take_named_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("named.shiki"), NAMED).unwrap();
+    let exe = build(dir, "named");
+    let output = run(Command::new(exe).current_dir(dir));
+    assert_eq!(text(&output.stderr), "");
+    let limit = "Err(\"expected positive dimensions up to 4096, at most 65536 pixels\")\n";
+    assert_eq!(
+        text(&output.stdout),
+        format!("Err(\"invalid image format\")\n{limit}{limit}Ok([2, 2, 2, 5, 5, 5])\n")
+    );
+}

@@ -1,0 +1,5 @@
+async fn main() -> Result[Unit, String] effects { Async, Environment, Console } {
+  println("before")
+  println(await Env.get("SHIKI_MATRIX_VISIBLE")?)
+  Ok(())
+}

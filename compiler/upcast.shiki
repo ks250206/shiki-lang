@@ -4,6 +4,7 @@ import ast
 import ast.{Name, Span, TypeExpr, TypeKind, Program, Syntax, ExprKind, Prototype, Trait}
 import infer
 import lexer
+import origin
 import resolve
 import types.{Ty}
 
@@ -123,15 +124,11 @@ fn family(c: infer.Checked, head: String) -> Array[(String, Int, Trait)] {
   let mut out: Array[(String, Int, Trait)] = []
   let mut index = 0
   while index < names.len() {
-    for home in 0..<c.g.modules.len() {
-      let md = c.g.modules[home]
-      for tr in md.program.traits {
-        if md.prefix + tr.name.text != names[index] { continue }
-        out = out.push((names[index], home, tr))
-        for parent in tr.supers {
-          let q = resolve.canonical(c.g, home, parent.text)
-          if !names.contains(q) { names = names.push(q) }
-        }
+    for (home, tr) in resolve.traits(c.g, names[index]) {
+      out = out.push((names[index], home, tr))
+      for parent in tr.supers {
+        let q = resolve.canonical(c.g, home, parent.text)
+        if !names.contains(q) { names = names.push(q) }
       }
     }
     index += 1
@@ -242,9 +239,10 @@ fn import_site(source: String) -> Int {
   at
 }
 
-// Also returns the inserted ranges for `parser.unspecialize`.
-pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> (String, Array[(Int, Int, Int)]) {
+// The result carries the marks of `origin`.
+pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> String {
   let source = files[file].1
+  let on = origin.markable(source)
   let mut prefix = "ShikiProjection"
   while source.contains(prefix) { prefix += "X" }
   let mut aliases = "shiki_upcast_"
@@ -286,7 +284,7 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
     }
   }
   if extra == "" {
-    return (source, [])
+    return origin.copied(on, 0, source)
   }
   if !scope.imports.is_empty() {
     let at = import_site(source)
@@ -299,10 +297,14 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
     }
   }
   let mut out = ""
-  for (at, ch) in source.char_byte_indices() {
-    if let Some(edit) = edits.get(at) { out += edit }
-    out += ch.to_string()
+  let mut first = 0
+  let mut start = 0
+  for i in 0..<src.chars.len() {
+    if let Some(edit) = edits.get(src.offsets[i]) {
+      out += origin.copied(on, start, lexer.slice(src.chars, first, i)) + edit
+      first = i
+      start = src.offsets[i]
+    }
   }
-  let sites = edits.entries().map(fn(e: (Int, String)) { (e.0, e.0, e.1.byte_len()) }).collect().sort_by_key(fn(s: (Int, Int, Int)) { s.0 })
-  (out + edits.get(source.byte_len()).unwrap_or("") + extra, sites)
+  out + origin.copied(on, start, lexer.slice(src.chars, first, src.chars.len())) + edits.get(source.byte_len()).unwrap_or("") + extra
 }

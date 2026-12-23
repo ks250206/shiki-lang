@@ -1,0 +1,11 @@
+import std.io
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let buffer = await io.buffer()?
+  await io.write_line(buffer, "alpha")?
+  await io.write(buffer, "beta")?
+  let input = await io.from_text(await io.contents_text(buffer)?)?
+  println(await io.read_line(input)?)
+  println(await io.read_line(input)?)
+  Ok(())
+}

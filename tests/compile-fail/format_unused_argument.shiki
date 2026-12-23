@@ -1,0 +1,4 @@
+// SHK-T002
+fn main() {
+  let s = format("{}", 1, 2)
+}

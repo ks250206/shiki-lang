@@ -1,0 +1,268 @@
+// Every case reaches `panic` inside a larger expression. Nothing after it runs,
+// so the compiler must end the block there (Issue #657).
+@derive(Eq)
+struct Item { name: String, n: Int }
+@derive(Eq)
+enum Shape { Dot, Box(Int, Int) }
+
+fn stop() -> Int { panic("stopped") }
+fn pair() -> (Int, Int) { panic("pair") }
+fn piped(a: Int, b: Int) -> Int { a + b }
+fn show[T: Display](value: T) -> String { value.to_string() }
+fn add(a: Int, b: Int) -> Int { a + b }
+fn deferred(n: Int) -> Int effects { Console } {
+  let x: Int = panic("in a function")
+  x + n
+}
+fn looped(xs: Array[Int]) -> Int effects { Console } {
+  let mut sum = 0
+  for x in xs {
+    println(x)
+    sum += if x == 2 { panic("in a loop") } else { x }
+  }
+  sum
+}
+fn trap(case: Int, zero: Int, xs: Array[Int]) -> String effects { Console } {
+  let mut count = zero
+  let mut items = [1, 2]
+  let few = [1, 2]
+  let mut grid = [[1], [2]]
+  match case {
+    0 => match panic("subject") {},
+    1 => {
+      for x in [panic("source")] { println(x) };
+      "done"
+    },
+    2 => {
+      while panic("condition") { println(1) };
+      "done"
+    },
+    3 => if panic("condition") { "a" } else { "b" },
+    4 => format("{}", panic("format")),
+    5 => { count = panic("assigned");
+      show(count)
+    },
+    6 => { count += panic("added");
+      show(count)
+    },
+    7 => {
+      let n: Int = panic("bound");
+      show(n)
+    },
+    8 => show(true && panic("and")),
+    9 => show(false || panic("or")),
+    10 => return panic("returned"),
+    11 => show(deferred(1)),
+    12 => show(looped([1, 2, 3])),
+    13 => { items = items.set(0, panic("stored"));
+      show(items)
+    },
+    14 => match zero { 0 if panic("guard") => "a", _ => "b" },
+    15 => {
+      let _ = panic("discarded");
+      "done"
+    },
+    16 => { panic("statement");
+      "done"
+    },
+    17 => match panic("subject") { _ => "any" },
+    18 => { items = panic("reassigned");
+      show(items)
+    },
+    19 => match "a" { "a" => panic("arm"), _ => "b" },
+    20 => { println(panic("needle") in [1, 2]);
+      "no"
+    },
+    21 => { println(1 in [1, panic("element")]);
+      "no"
+    },
+    22 => { println([1, panic("array")]);
+      "no"
+    },
+    23 => { println(add(1, panic("argument")));
+      "no"
+    },
+    24 => { println(add(panic("first"), panic("second")));
+      "no"
+    },
+    25 => { println([1, 2][panic("index")]);
+      "no"
+    },
+    26 => { println(1 + panic("right"));
+      "no"
+    },
+    27 => { println(!panic("not"));
+      "no"
+    },
+    28 => { println(0..<panic("end"));
+      "no"
+    },
+    29 => { println(loop { break panic("broken") });
+      "no"
+    },
+    30 => { println(-panic("negated"));
+      "no"
+    },
+    31 => { println(panic("left") == 1);
+      "no"
+    },
+    32 => { println("a" + panic("text"));
+      "no"
+    },
+    33 => { println(1 |> add(panic("piped")));
+      "no"
+    },
+    34 => { println(1 < panic("compared"));
+      "no"
+    },
+    35 => { println((1, panic("tuple")));
+      "no"
+    },
+    36 => { println(Item { name: panic("field"), n: 1 });
+      "no"
+    },
+    37 => { println(Shape.Box(1, panic("payload")));
+      "no"
+    },
+    38 => { println(Some(panic("some")));
+      "no"
+    },
+    39 => { println(panic("range")..=3);
+      "no"
+    },
+    40 => { println(items.push(panic("pushed")));
+      "no"
+    },
+    41 => { println([0, 1, 2].iter().fold(panic("seed"), fn(a: Int, b: Int) { a + b }));
+      "no"
+    },
+    42 => { println((panic("callee")));
+      "no"
+    },
+    43 => { println(show(1).len() + panic("after"));
+      "no"
+    },
+    44 => {
+      for x in 0..<panic("a") { println(x) };
+      "no"
+    },
+    45 => {
+      for x in panic("b")..<3 { println(x) };
+      "no"
+    },
+    46 => {
+      for c in panic("c") { println("x") };
+      "no"
+    },
+    47 => {
+      while zero == 0 { panic("d") };
+      "no"
+    },
+    48 => { grid[0][panic("e")] = 1;
+      println(grid);
+      "no"
+    },
+    49 => { grid[panic("f")][0] = 1;
+      println(grid);
+      "no"
+    },
+    50 => { grid[0][0] += panic("g");
+      println(grid);
+      "no"
+    },
+    51 => { println(few.iter().filter(fn(x: Int) { panic("h") }).count());
+      "no"
+    },
+    52 => {
+      assert panic("i");
+      "no"
+    },
+    53 => {
+      assert panic("j") == 1;
+      "no"
+    },
+    54 => { println(few == panic("k"));
+      "no"
+    },
+    55 => { println(if zero == 0 { panic("l") } else { 1 });
+      "no"
+    },
+    56 => { println(few.contains(panic("o")));
+      "no"
+    },
+    57 => { println(match zero { 0 => panic("p"), _ => panic("q") });
+      "no"
+    },
+    58 => {
+      loop { panic("r") };
+      "no"
+    },
+    59 => {
+      loop { if panic("s") { break } };
+      "no"
+    },
+    60 => { println((2).pow(panic("t")));
+      "no"
+    },
+    61 => { println(1u8 + panic("u"));
+      "no"
+    },
+    62 => { println(1.5 * panic("v"));
+      "no"
+    },
+    63 => { println(1 in panic("w")..=3);
+      "no"
+    },
+    64 => { println(1 in 0..=panic("x"));
+      "no"
+    },
+    65 => { println(few.get(panic("y")));
+      "no"
+    },
+    66 => { println([(1, "a"), (panic("z"), "b")]);
+      "no"
+    },
+    67 => { todo();
+      "no"
+    },
+    68 => { println(unreachable() in few);
+      "no"
+    },
+    69 => { println(few.iter().any(fn(x: Int) { x == panic("ab") }));
+      "no"
+    },
+    70 => { println(pair().0);
+      "no"
+    },
+    71 => { println(1 != panic("ac") || true);
+      "no"
+    },
+    72 => { if zero == 0 && panic("ad") { println("a") };
+      "no"
+    },
+    73 => {
+      while true {
+        while panic("ae") { println(1) }
+      };
+      "no"
+    },
+    74 => { println(format("{} {}", zero, stop()));
+      "no"
+    },
+    75 => { println(Set.from([panic("af")]));
+      "no"
+    },
+    76 => { println(2 ** panic("ag"));
+      "no"
+    },
+    77 => { println(zero |> piped(panic("ah")));
+      "no"
+    },
+    _ => "no such case",
+  }
+}
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await Cli.args()?
+  println(trap(args[0].to_int().unwrap_or(-1), 0, []))
+  Ok(())
+}

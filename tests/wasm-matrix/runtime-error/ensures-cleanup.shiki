@@ -1,0 +1,12 @@
+fn bad(x: Int) -> Int effects { Console }
+  ensures result > x
+{
+  defer { println("defer") }
+  errdefer { println("errdefer") }
+  println("body")
+  x
+}
+
+fn main() effects { Console } {
+  println(bad(1))
+}

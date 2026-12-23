@@ -894,8 +894,8 @@ pub fn component_type(g: resolve.Globals, t: Ty, seen: Array[String]) -> Result[
     Ty.TyArray(x) => ("L", [("", x)]),
     Ty.TyOption(x) => ("O", [("", x)]),
     Ty.TyResult(x, e) => ("R", [("", x), ("", e)]),
-    // WIT has these types, but native Core does not. It has a U64 for the bits
-    // of an F64 only, which compares as an Int.
+    // WIT has these types. Native programs have the integers too (#657), but
+    // the wire form of `Wit.call` only has the types of the other rows.
     Ty.TyFixed(_) | Ty.TyEnumSet(_) => return Err(NO_CORE + types.show(t)),
     Ty.TyMap(Ty.TyString, _) | Ty.TyEnumMap(_, _) => return other,
     Ty.TyNamed(q, args) if q == types.TUPLE => {

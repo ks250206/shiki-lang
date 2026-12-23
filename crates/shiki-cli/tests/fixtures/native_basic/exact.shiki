@@ -1,0 +1,55 @@
+// Operators on std.exact numbers (ADR 0086).
+import std.exact as exact
+
+fn factorial(n: Int) -> exact.BigInt {
+  let mut out = exact.bigint_from_int(1)
+  for i in 1..=n { out *= exact.bigint_from_int(i) }
+  out
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  failures()
+  let big = factorial(30)
+  println(big.to_string())
+  let seven = exact.bigint_from_int(7)
+  println([(big / seven).to_string(), (big % seven).to_string(), (seven - big).to_string(), (-seven).to_string(), (-exact.bigint_from_int(0)).to_string(), (-(-seven)).to_string()])
+  println((seven < big, big <= seven, seven > seven, seven >= seven, seven == exact.bigint_from_int(7), seven != big))
+  let third = exact.ratio(1, 3)?
+  let half = exact.ratio(1, 2)?
+  println([(third + half).to_string(), (third - half).to_string(), (third * half).to_string(), (third / half).to_string(), (-third).to_string()])
+  println((third < half, third >= half))
+  let price = exact.decimal("19.90")?
+  let tax = exact.decimal("0.10")?
+  println([(price + tax).to_string(), (price - tax).to_string(), (price * tax).to_string(), (-price).to_string()])
+  println((price > tax, price < tax))
+  let mut total = exact.decimal_from_int(0)
+  let copy = total
+  for x in [price, tax, price] { total += x }
+  println((total.to_string(), copy.to_string()))
+  Ok(())
+}
+
+// A provider reports no cause; the wrapper restores the message.
+fn failures() effects { Console } {
+  let z = exact.bigint_from_int(0)
+  let a = exact.bigint_from_int(-7)
+  let h = exact.Rounding.HalfEven
+  println([a.div(z).is_err(), a.rem(z).is_err()])
+  println((a.div(z), a.rem(z), a.pow(-1), a.isqrt(), a.pow(100000000), a.pow(3)))
+  println((exact.bigint("x"), exact.bigint(""), exact.bigint("+12")))
+  println((exact.rational("1/0"), exact.rational("1/x"), exact.rational("a/2"), exact.rational("a/0"), exact.rational("4/-6")))
+  println((exact.decimal("1."), exact.decimal("1.x"), exact.decimal("1.50"), exact.decimal(".")))
+  println(exact.decimal("1." + "1".repeat(1025)))
+  let d = exact.decimal("1.50").unwrap()
+  println((d.div(exact.decimal("0.00").unwrap(), 2, h), d.div(d, -1, h), d.div(d, 1025, h), d.round(2000, h), d.div(d, 3, h)))
+  let long = exact.decimal("1." + "1".repeat(1000)).unwrap()
+  println(long.mul(long))
+  let r = exact.rational("1/3").unwrap()
+  println((r.div(exact.rational_from_int(0)), r.to_decimal(-1, h), r.to_bigfloat(1, h), r.to_bigfloat(5000, h), r.to_bigfloat(8, h)))
+  println((exact.bigfloat("1e9000", 53, h), exact.bigfloat("1e8000", 53, h).is_ok(), exact.bigfloat("x", 53, h), exact.bigfloat("1.5", 1, h), exact.bigfloat("1.5e+2", 53, h), exact.bigfloat("1e", 53, h), exact.bigfloat("1".repeat(20000), 53, h)))
+  let b = exact.bigfloat("1.5", 53, h).unwrap()
+  println((b.div(exact.bigfloat("0", 53, h).unwrap(), 53, h), b.add(b, 0, h), b.mul(b, 53, h)))
+  println((exact.interval(2.0, 1.0), exact.interval(F64.NAN, 1.0), exact.interval(1.0, F64.INFINITY)))
+  let i = exact.interval(-1.0, 1.0).unwrap()
+  println((i.div(i), exact.interval(1e308, 1e308).unwrap().add(exact.interval(1e308, 1e308).unwrap())))
+}

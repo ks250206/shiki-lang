@@ -1,0 +1,13 @@
+import std.email
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let from = email.address("Ada", "ada@example.org")?
+  let to = email.address("", "bob@example.org")?
+  println(email.format_message(email.message(from, [to], "hello"))?.contains("Subject: hello"))
+  println(email.quoted_printable("caf\u{e9}=")?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

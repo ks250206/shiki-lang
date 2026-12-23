@@ -1,0 +1,11 @@
+import std.log
+
+fn run() -> Result[Unit, String] effects { Console } {
+  log.emit(log.record(log.Info, "app", "started", [("port", "80")]), log.Debug)
+  println(log.level_rank(log.parse_level("warn")?))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

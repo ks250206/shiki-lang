@@ -562,6 +562,40 @@ function array(values, span) {
   }
   return aggregate(values, values, span);
 }
+// `[x, ..a, ..b]` (ADR 0359): add up the lengths, then allocate the result
+// once. The parts are never an array of arrays, so the result is as deep as
+// its deepest part.
+const MAX_ARRAY = 4294967295;
+function flattenArrays(parts, span) {
+  let total = 0, only, width = 1, narrow = true, numeric = true;
+  for (const part of parts) {
+    if (!part.length) continue;
+    total += part.length;
+    const lanes = part[numericLanes];
+    if (lanes) {
+      if (only === undefined) width = lanes.width;
+      numeric &&= lanes.width === width;
+      narrow &&= lanes.lanes instanceof Float32Array;
+    } else numeric = false;
+    only = part;
+  }
+  if (total > MAX_ARRAY) fail(span, "SHK-R005", "array length limit exceeded");
+  let at = 0;
+  if (total && numeric) {
+    const out = new (narrow ? Float32Array : Float64Array)(total * width);
+    for (const part of parts) {
+      if (!part.length) continue;
+      out.set(part[numericLanes].lanes.subarray(0, part.length * width), at);
+      at += part.length * width;
+    }
+    return laneArray(out, width, total);
+  }
+  const out = new Array(total);
+  for (const part of parts) {
+    for (let i = 0; i < part.length; i++) out[at++] = part[i];
+  }
+  return array(out, span);
+}
 // `Map.from(pairs)` and `Set.from(items)`: the later of two equal keys wins
 // (ADR 0208).
 function mapFromPairs(pairs, span) {
@@ -1589,6 +1623,30 @@ function showValue(out, value, shape) {
     out.push("(");
     showItems(out, value.fields, (x, j) => showNested(out, x, fields?.[j]));
     return out.push(")");
+  }
+  // An iterator of the Core prelude shows no state (#656).
+  if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return out.push("<iterator>");
+  // Its Map and Set are balanced trees: height, size, key, value, left, right.
+  const tree = /^(?:<prelude>|std::wasmgc_prelude)::Wg(Map|Set)$/.exec(value.name);
+  if (tree) {
+    const map = tree[1] === "Map", part = shape?.f?.root?.v?.WgNode;
+    let first = true;
+    const walk = node => {
+      if (node.fields.length !== 6) return;
+      const [, , key, item, left, right] = node.fields;
+      walk(left);
+      if (!first) out.push(", ");
+      first = false;
+      showNested(out, key, part?.[2]);
+      if (map) {
+        out.push(": ");
+        showNested(out, item, part?.[3]);
+      }
+      walk(right);
+    };
+    out.push(tree[1] + "{");
+    walk(value.fields.root);
+    return out.push("}");
   }
   if (value.name) {
     const kind = CORE_COLLECTIONS.get(value.name);

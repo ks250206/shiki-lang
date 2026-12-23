@@ -244,7 +244,7 @@ pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program
   let modules = resolve.load_with(sources, parsed)?
   let g = resolve.library_globals(modules)?
   match infer.check(g) {
-    Ok(c) => Ok(check.finish(sources, c)?.0),
+    Ok(c) => Ok(check.finish(check.unchanged(sources), c)?.0),
     Err(_) => check.check_package(sources),
   }
 }
@@ -381,6 +381,7 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
   let mut out = Outline { ids: Map.new(), types: [] }
   for home in homes {
     let m = c.g.modules[home]
+    let places = check.places_of(c, m.file)
     for f in m.program.functions {
       let name = f.signature.name
       let key = m.prefix + name.text
@@ -393,7 +394,7 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
       let labels = if sig.row.labels.is_empty() { "-" } else { sig.row.labels.join(",") }
       let (next, result) = sketch(c.g, out, sig.result, 0)
       out = next
-      let at = check.written_at(c, resolve.Loc { file: m.file, start: name.span.start, end: name.span.end })
+      let at = check.placed(places, resolve.Loc { file: m.file, start: name.span.start, end: name.span.end })
       let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + at.start.to_string() + " " + at.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
       for (i, p) in f.signature.params.iter().enumerate() {
         let (next, item) = sketch(c.g, out, sig.params[i], 0)

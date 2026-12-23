@@ -1,0 +1,11 @@
+import std.image
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let picture = image.rgb(2, 1, [255, 0, 0, 0, 0, 255])?
+  let coded = image.png(picture)?
+  let back = image.decode(coded)?
+  let grey = image.gray(back)?
+  println((back.width, back.height, back == picture))
+  println((grey.width, grey.height))
+  Ok(())
+}

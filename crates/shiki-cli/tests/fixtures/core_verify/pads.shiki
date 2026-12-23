@@ -1,0 +1,8 @@
+fn main() effects { Console } {
+  println("値".pad_end(4, "・") + "|")
+  println("値".pad_start(4, "ab") + "|")
+  println("値".pad_end(6, "あい") + "|")
+  println("7".pad_start(3, '0'))
+  println("7".pad_start(3, ""))
+  println("long".pad_end(2, "x"))
+}

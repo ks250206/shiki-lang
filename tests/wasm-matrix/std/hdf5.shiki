@@ -1,0 +1,7 @@
+import std.hdf5
+
+async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
+  let bridge = hdf5.Bridge { python: "/bin/cat", script: "missing" }
+  println((await hdf5.read(bridge, "signal.h5")).is_err())
+  Ok(())
+}

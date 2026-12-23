@@ -1,0 +1,36 @@
+import std.bytes
+import std.compress
+import std.crypto
+import std.hash
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let data = bytes.utf8("shiki")?
+  println(hash.sha256(data)?)
+  println([hash.md5(data)?, hash.sha1(data)?, hash.xxh3_128(data, 0)?])
+  println([hash.sha3_256(data)?, hash.sha3_512([])?, hash.blake3(data)?])
+  println([hash.crc32(data)?, hash.fnv1a_32(data)?, hash.xxh64(data, 7)?])
+  println(hash.siphash24(bytes.utf8("0123456789abcdef")?, data)?)
+  println(hash.siphash24([], data))
+  for a in [hash.Md5, hash.Sha512, hash.Xxh64] {
+    println((hash.name(a), hash.output_len(a), hash.digest_hex(a, data)?))
+  }
+  println(hash.algorithm("sha3-256")?)
+  println(hash.algorithm("none"))
+  let start = hash.hasher(hash.Sha256).update_text("shi")?
+  let first = start.update_text("ki")?
+  println([first.finish_hex()?, start.finish_hex()?])
+  println([first.len(), start.len()])
+  let tag = hash.hmac(hash.Sha256, bytes.utf8("key")?, data)?
+  println(hash.hmac_verify(hash.Sha256, bytes.utf8("key")?, data, tag)?)
+  println(hash.hmac(hash.Sha256, [], data))
+  println(hash.blake3_xof(data, 0))
+  println(hash.digest(hash.Sha1, [256]))
+  println(compress.gunzip_text(compress.gzip_text("四季")?)?)
+  let salt = bytes.utf8("0123456789abcdef")?
+  let stored = crypto.password_hash(data, salt)?
+  println(bytes.hex(stored)?)
+  println([crypto.password_verify(data, salt, stored)?, crypto.password_verify([1], salt, stored)?])
+  println(crypto.password_hash([], salt))
+  println([bytes.from_base64("!"), bytes.from_base64url("*"), bytes.from_base64("AQI=")])
+  Ok(())
+}

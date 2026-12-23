@@ -289,8 +289,8 @@ pub fn infinite(x: F64) -> F64 { x / 0.0 }
 }
 
 /// The largest values of each integer, and `flags` of every size, alone and in
-/// other types. Native Core cannot pass such values, so there the program does
-/// not build.
+/// other types. The native `Wit.call` cannot pass such values, so there the program
+/// does not build.
 #[test]
 fn fixed_width_integers_and_flags_round_trip() {
     let mut source = String::from(
@@ -372,7 +372,6 @@ fn fixed_width_integers_and_flags_round_trip() {
     for call in [
         "api.id_u8(1u8)",
         "api.id_i32(1i32)",
-        // Native programs have this value, but only as the bits of an F64.
         "api.id_u64(1.0.to_bits())",
         "api.top()",
         "api.ids([])",

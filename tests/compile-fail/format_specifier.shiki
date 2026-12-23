@@ -1,0 +1,4 @@
+// SHK-T001
+fn main() {
+  let s = format("{:q}", 1)
+}

@@ -1,0 +1,7 @@
+affine struct Device { id: Int }
+
+fn close(device: Device) -> Int { device.id }
+
+fn main() effects { Console } {
+  println(close(Device { id: 1 }))
+}

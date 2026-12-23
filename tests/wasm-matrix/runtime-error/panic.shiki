@@ -1,0 +1,9 @@
+fn check(n: Int) -> Int {
+  if n > 9 { panic("too big") }
+  n
+}
+
+fn main() effects { Console } {
+  println(check(3))
+  println(check(12))
+}

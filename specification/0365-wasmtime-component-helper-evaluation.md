@@ -292,7 +292,7 @@ describes its use. These points were open or differ from the text above:
 | Unit of data | The unit above for Wasmtime. Wasmi keeps its older count, so that existing calls do not change. |
 | Values | Untyped bytes in the order of the types, described in `shiki-wit/src/wire.rs`. Every field has its declared type. `@serde(skip)` and the other `@serde` attributes that shape a document have no effect, because a call is no serialization. |
 | Unix pipes | The thread that writes to the helper blocks `SIGPIPE`, and macOS turns it off for the pipe, so the action of the process stays as it is. The start of a helper and the start of a child by `Process` exclude each other, because macOS cannot create a pipe that is closed on exec from the beginning. |
-| Native programs (#676) | The same parent, in the crate `shiki-wit`, behind an operation of the host provider ABI v2. A program without `Wit.call` links none of it. Without a `helper` path, the helper is beside the program. Native Core cannot pass an `EnumSet` or a fixed-width integer, so a program that does so stops with `SHK-B001`. Its `U64` holds the bits of an `F64` and compares as an `Int`, so it is refused too. |
+| Native programs (#676) | The same parent, in the crate `shiki-wit`, behind an operation of the host provider ABI v2. A program without `Wit.call` links none of it. Without a `helper` path, the helper is beside the program. The operation cannot pass an `EnumSet` or a fixed-width integer yet, so a program that does so stops with `SHK-B001`. Native programs have had these integers since #657. |
 
 The tests also pass on Linux (Ubuntu under WSL 2), where nothing was measured.
 On macOS the code has only been compiled.

@@ -1,0 +1,12 @@
+import std.xps
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let s = xps.from_csv("energy,C 1s\n284.0,1.0\n285.0,5.0\n286.0,1.0\n")?
+  println(s.shift(0.5)?.crop(285.0, 287.0)?.energy)
+  println(xps.linear_background(s))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

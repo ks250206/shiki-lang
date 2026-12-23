@@ -15,12 +15,15 @@ import ast
 import ast.{ExprKind, Span, Statement, Syntax}
 import infer
 import lexer
+import origin
 import resolve
 import types.{Ty}
 
-fn is_map(tables: Map[Int, Ty], at: Span) -> Bool {
-  match tables.get(resolve.span_key(0, at.start, at.end)) { Some(Ty.TyMap(_, _)) => true, _ => false }
-}
+// The spans of one module that have a Map type. Every module reads the same
+// table of the whole program (ADR 0366).
+struct Tables { file: Int, maps: Set[Int] }
+
+fn is_map(tables: Tables, at: Span) -> Bool { tables.maps.contains(resolve.span_key(tables.file, at.start, at.end)) }
 
 fn source(input: Input, at: Span) -> String { arguments.render(input, at.start, at.end) }
 
@@ -41,7 +44,7 @@ fn path(arena: Array[ast.Expr], place: Int) -> (Int, Array[Int]) {
   (root, chain.iter().rev().collect())
 }
 
-fn assignment(input: Input, tables: Map[Int, Ty], arena: Array[ast.Expr], c: Array[Int], op: String, dots: Array[Span], prefix: String) -> Option[String] {
+fn assignment(input: Input, tables: Tables, arena: Array[ast.Expr], c: Array[Int], op: String, dots: Array[Span], prefix: String) -> Option[String] {
   let (root, steps) = path(arena, c[0])
   let keyed = fn(id: Int) { arena[id].kind == Syntax.PlaceIndex && is_map(tables, arena[arena[id].children[0]].span) }
   let receiver = ast.place_receiver(arena, c[0], c[1])
@@ -89,9 +92,12 @@ fn assignment(input: Input, tables: Map[Int, Ty], arena: Array[ast.Expr], c: Arr
   if inserts {
     out += "let " + value + " = " + old + ".__value(" + source(input, rhs) + "); "
   } else if receiver.is_some() {
-    let mut start = rhs.start
-    for dot in dots { if dot.start >= arena[c[0]].span.end && start == rhs.start { start = dot.end } }
-    out += "let " + value + " = " + old + "." + arguments.render(input, start, rhs.end).trim() + "; "
+    let mut start = match arguments.dot_after(dots, arena[c[0]].span.end) { Some(dot) => dot.end, None => rhs.start }
+    // The seed takes no space after the dot. The rendered text may carry
+    // marks, so skip the space here.
+    let skipped = fn(at: Int) { at < rhs.end && [' ', '\t', '\r', '\n'].contains(input.source.chars[arguments.scalar(input, at)]) }
+    while skipped(start) { start += 1 }
+    out += "let " + value + " = " + old + "." + arguments.render(input, start, rhs.end) + "; "
   } else if op == "=" {
     // The old item only gives the right side its type. The right side may
     // assign the variable, so nothing else may depend on the old value.
@@ -136,7 +142,7 @@ fn update_or(input: Input, arena: Array[ast.Expr], c: Array[Int], prefix: String
   out + map + ".__seed(" + key + ", " + value + ").update(" + key + ", " + source(input, arena[c[3]].span) + ") })"
 }
 
-fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: String) -> String {
+fn translate(text: String, md: resolve.Module, tables: Tables, prefix: String, on: Bool) -> String {
   let arena = md.program.arena
   let mut sites: Array[(Int, Int, Int)] = []
   for (i, e) in arena.iter().enumerate() {
@@ -152,15 +158,11 @@ fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: S
     }
   }
   if sites.is_empty() {
-    return text
-  }
-  let mut tables: Map[Int, Ty] = Map.new()
-  for (at, t) in checked.types {
-    if at.file == md.file { if let Ty.TyMap(_, _) = t { tables = tables.insert(resolve.span_key(0, at.start, at.end), t) } }
+    return origin.copied(on, 0, text)
   }
   let l = lexer.lex(text)
-  let dots = l.tokens.iter().filter(fn(t: lexer.Token) { t.kind == lexer.Kind.DotEq }).map(fn(t: lexer.Token) { Span { start: t.start, end: t.end } }).collect()
-  let mut input = arguments.input(l)
+  let dots = arguments.dots(l)
+  let mut input = arguments.input(l, on)
   // Inner sites first, so that an outer one includes their translations.
   for (end, start, i) in sites.sorted() {
     let e = arena[i]
@@ -170,20 +172,25 @@ fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: S
     }
     if let Some(code) = code { input = arguments.replace(input, Span { start: -start, end }, code) }
   }
-  if input.edits.is_empty() { text } else { arguments.render(input, 0, text.byte_len()) }
+  arguments.render(input, 0, text.byte_len())
 }
 
 // `checked` must describe exactly these sources. Its types decide which
-// places name a Map: the source need not mention the type.
-pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
-  let mut out = sources
+// places name a Map: the source need not mention the type. The result
+// carries the marks of `origin`.
+pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+  let mut out = sources.iter().map(fn(s: (String, String)) { (s.0, origin.copied(origin.markable(s.1), 0, s.1)) }).collect()
   let mut prefix = "__shikiMap"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
+  let mut maps: Set[Int] = Set.new()
+  for (at, t) in checked.types {
+    if let Ty.TyMap(_, _) = t { maps = maps.insert(resolve.span_key(at.file, at.start, at.end)) }
+  }
   for md in checked.g.modules {
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, checked, prefix))
+        out[i] = (key, translate(text, md, Tables { file: md.file, maps }, prefix, origin.markable(text)))
         break
       }
     }

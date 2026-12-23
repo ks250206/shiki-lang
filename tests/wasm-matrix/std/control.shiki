@@ -1,0 +1,12 @@
+import std.control
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let config = control.pid_config(1.0, 0.5, 0.0, -10.0, 10.0)?
+  let (output, next) = control.pid(config).step(2.0, 0.0, 0.5)?
+  println((output, next.integral))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

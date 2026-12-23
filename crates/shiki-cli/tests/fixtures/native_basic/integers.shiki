@@ -1,0 +1,17 @@
+fn main() effects { Console } {
+  println([2 ** 10, 0 ** 0, (-2) ** 3, 3 ** 1, (-1) ** 63, 7 ** 0])
+  println([2 ** 62, (-2) ** 63, 1 ** 9223372036854775807])
+  println([2.0 ** 0.5, 2.0 ** -1.0, 0.0 ** 0.0])
+  println([(12).gcd(18), (0).gcd(0), (0).gcd(5), (-12).gcd(18)])
+  println([(12).lcm(18), (0).lcm(3), Int.MAX.lcm(2)])
+  println((5).pow(3))
+  println([(17).isqrt(), (0).isqrt(), Int.MAX.isqrt(), (-1).isqrt()])
+  println([Int.MAX.checked_add(1), (1).checked_add(1), Int.MIN.checked_sub(1), Int.MAX.checked_mul(2), (1).checked_div(0)])
+  println([Int.MAX.saturating_add(1), Int.MIN.saturating_sub(1), Int.MAX.saturating_mul(2)])
+  println([Int.MAX.wrapping_add(1), Int.MIN.wrapping_sub(1), Int.MAX.wrapping_mul(2)])
+  println([(-7).rem_euclid(3), (-7).div_euclid(3), (-7).abs(), (-7).signum()])
+  println([(255).count_ones(), (8).trailing_zeros(), (1).leading_zeros(), (0).count_zeros()])
+  println([(1).rotate_left(63), (1).rotate_right(1)])
+  println([(255).to_string_radix(16), (-255).to_string_radix(2), Int.MIN.to_string_radix(36)])
+  println([(3).max(4), (3).min(4), (3).max(3)])
+}

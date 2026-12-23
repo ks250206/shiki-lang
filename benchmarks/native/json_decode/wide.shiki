@@ -1,0 +1,22 @@
+// Issue #661. Decode only: encoding happens once, outside the timed region.
+struct W {
+  alpha: Int, bravo: Int, charlie: Int, delta: Int, echo: Int, foxtrot: Int, golf: Int, hotel: Int,
+  india: Bool, juliett: Bool, kilo: Bool, lima: Bool, mike: String, november: String, oscar: String, papa: String,
+  quebec: Option[Int], romeo: Option[Int], sierra: Option[String], tango: Option[String],
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Clock } {
+  let xs: Array[W] = Array.from_fn(5000, fn(i: Int) { W { alpha: i, bravo: i, charlie: i, delta: i, echo: i, foxtrot: i, golf: i, hotel: i, india: true, juliett: false, kilo: true, lima: false, mike: "m", november: "n", oscar: "o", papa: "p", quebec: Some(i), romeo: None, sierra: Some("s"), tango: None } })
+  let text = Json.encode(xs)?
+  let mut best = Int.MAX
+  let mut seen = 0
+  for _ in 0..<3 {
+    let start = await Clock.monotonic_nanos()?
+    let back: Array[W] = Json.decode(text)?
+    let end = await Clock.monotonic_nanos()?
+    seen += back.len()
+    if end - start < best { best = end - start }
+  }
+  println((text.byte_len(), seen, best / 1000))
+  Ok(())
+}

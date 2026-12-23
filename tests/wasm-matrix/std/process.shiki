@@ -1,0 +1,6 @@
+import std.process
+
+async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
+  println(await process.checked("/bin/echo", ["hi"])?)
+  Ok(())
+}

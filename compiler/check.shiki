@@ -11,6 +11,7 @@ module check
 import arguments
 import ast
 import lexer
+import origin
 import parser
 import places
 import upcast
@@ -20,12 +21,40 @@ import resolve.{Loc, Problem}
 import infer
 import solver
 
+// A rewritten package. `origins` has the pieces of each pass for a file,
+// joined by `|` in the order of the passes. `sources` are the files before
+// the first pass.
+pub struct Adapted { pub sources: Array[(String, String)], pub files: Array[(String, String)], pub origins: Array[String], pub problems: Array[Problem] }
+
+fn adapt(before: Adapted, marked: Array[(String, String)]) -> Adapted {
+  let mut files: Array[(String, String)] = []
+  let mut origins: Array[String] = []
+  for (i, (key, text)) in marked.iter().enumerate() {
+    let (plain, pieces) = origin.collect(before.files[i].1, text)
+    files = files.push((key, plain))
+    let known = before.origins[i]
+    // A pass that changed nothing has nothing to tell.
+    origins = origins.push(if plain == before.files[i].1 { known } else if known == "" { pieces } else { known + "|" + pieces })
+  }
+  Adapted { files, origins, ..before }
+}
+
+pub fn unchanged(sources: Array[(String, String)]) -> Adapted {
+  Adapted { sources, files: sources, origins: sources.iter().map(fn(_: (String, String)) { "" }).collect(), problems: [] }
+}
+
+// The record of each file. A pass that could not mark its source left none,
+// so compare the texts as the host does.
+fn known(a: Adapted) -> Array[String] {
+  a.origins.iter().enumerate().map(fn(o: (Int, String)) { if o.1.contains(origin.UNKNOWN) { origin.between(a.sources[o.0].1, a.files[o.0].1) } else { o.1 } }).collect()
+}
+
 pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
   let (checked, _) = prepare(sources)?
   Ok(checked)
 }
 
-pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapted), Problem] {
   let mut specialized: Array[(String, String)] = []
   let mut sites: Array[Array[(Int, Int, Int)]] = []
   for (key, text) in sources {
@@ -45,42 +74,36 @@ pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array
   let modules = resolve.load(specialized).map_err(written)?
   let g = resolve.globals(modules).map_err(written)?
   let checked = infer.check(g).map_err(written)?
-  let (c, result) = finish(specialized, checked)?
-  Ok((infer.Checked { moved: c.moved.push(layer(sources, sites)), ..c }, result))
-}
-
-fn layer(sources: Array[(String, String)], sites: Array[Array[(Int, Int, Int)]]) -> Array[(Int, Array[(Int, Int, Int)])] {
-  sources.iter().enumerate().map(fn(s: (Int, (String, String))) { (s.1.1.byte_len(), sites[s.0]) }).collect()
+  finish(adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect()), checked)
 }
 
 // The position in the source as written of a span in the checked program.
-pub fn written_at(c: infer.Checked, at: Loc) -> Loc {
-  let mut start = at.start
-  let mut end = at.end
+pub fn written_at(c: infer.Checked, at: Loc) -> Loc { placed(places_of(c, at.file), at) }
+
+// The parsed record of a file, for more than one `placed`.
+pub fn places_of(c: infer.Checked, file: Int) -> Array[Array[origin.Piece]] {
+  if file < 0 || file >= c.origins.len() { [] } else { origin.passes(c.origins[file]) }
+}
+
+pub fn placed(passes: Array[Array[origin.Piece]], at: Loc) -> Loc {
   // A synthetic span is past the end of every file.
-  if at.file < 0 || start >= 2147483648 {
+  if at.start >= 2147483648 {
     return at
   }
-  for files in c.moved {
-    if at.file < files.len() && !files[at.file].1.is_empty() {
-      let (limit, sites) = files[at.file]
-      start = parser.unspecialize(sites, start, limit)
-      end = if at.end > at.start { parser.unspecialize_end(sites, end, limit) } else { start }
-    }
-  }
+  let (start, end) = origin.written(passes, at.start, at.end)
   Loc { file: at.file, start, end }
 }
 
 pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), ..p } }
 
-pub fn finish(specialized: Array[(String, String)], checked: infer.Checked) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+pub fn finish(special: Adapted, checked: infer.Checked) -> Result[(infer.Checked, Adapted), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names
   // before projecting dyn arguments, then check the generated positional calls.
-  let (normalized, edited) = arguments.normalize_mapped(specialized, checked)
-  let bound = if normalized == specialized { checked } else { recheck(normalized, checked)? }
-  let (result, inserted) = project(normalized, bound)
-  let c = if result == normalized { bound } else { recheck(result, bound)? }
-  Ok((infer.Checked { moved: [layer(normalized, inserted), layer(specialized, edited)], ..c }, result))
+  let normalized = adapt(special, arguments.marked(special.files, checked))
+  let bound = if normalized.files == special.files { checked } else { recheck(normalized.files, checked)? }
+  let result = adapt(normalized, projected(normalized.files, bound))
+  let c = if result.files == normalized.files { bound } else { recheck(result.files, bound)? }
+  Ok((infer.Checked { origins: known(result), ..c }, result))
 }
 
 // Explicit arguments stay in evaluation order. Default expressions move
@@ -132,18 +155,14 @@ fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[
   infer.check(resolve.globals(modules)?)
 }
 
-fn project(files: Array[(String, String)], c: infer.Checked) -> (Array[(String, String)], Array[Array[(Int, Int, Int)]]) {
+// The projections with the marks of `origin`.
+fn projected(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
   if !c.coercions.entries().any(fn(e: (Int, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
-    return (files, files.iter().map(fn(f: (String, String)) { [] }).collect())
+    return files.iter().map(fn(f: (String, String)) { (f.0, origin.copied(origin.markable(f.1), 0, f.1)) }).collect()
   }
   let mut result: Array[(String, String)] = []
-  let mut sites: Array[Array[(Int, Int, Int)]] = []
-  for i in 0..<files.len() {
-    let (code, moved) = upcast.elaborate(c, files, i)
-    result = result.push((files[i].0, code))
-    sites = sites.push(moved)
-  }
-  (result, sites)
+  for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
+  result
 }
 
 // Only forward errors that positional seed syntax can no longer express.
@@ -155,9 +174,14 @@ fn binding_problem(p: Problem) -> Bool {
   p.code == "SHK-T002" && ["unknown parameter '", "duplicate argument '", "missing required argument '", "too many positional arguments", "named arguments require"].iter().any(fn(prefix: String) { p.message.starts_with(prefix) })
 }
 
-pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)], Array[Problem]) {
-  let files = sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_objects(pair.1)) }).collect()
-  let (c, errors) = match check_lenient(files) { Ok(pair) => pair, Err(_) => return (files, []) }
+// The files for the host, which spells updates of a Map with its methods.
+// `checked` must describe exactly these files.
+pub fn hosted(files: Adapted, checked: infer.Checked) -> Adapted { adapt(files, places.marked(files.files, checked)) }
+
+pub fn host_sources(sources: Array[(String, String)]) -> Adapted {
+  let special = adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect())
+  let files = special.files
+  let (c, errors) = match check_lenient(files) { Ok(pair) => pair, Err(_) => return special }
   let mut problems: Array[Problem] = []
   for p in errors {
     if !binding_problem(p) { continue }
@@ -170,15 +194,16 @@ pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)
       problems = problems.push(Problem { at: Loc { file: i, start, end }, ..p })
     }
   }
-  let bound = arguments.normalize(files, c)
-  let checked = if bound == files { c } else {
-    match check_lenient(bound) { Ok((checked, _)) => checked, Err(_) => return (bound, problems) }
+  let special = Adapted { problems, ..special }
+  let bound = adapt(special, arguments.marked(files, c))
+  let checked = if bound.files == files { c } else {
+    match check_lenient(bound.files) { Ok((checked, _)) => checked, Err(_) => return bound }
   }
-  let projected = project(bound, checked).0
-  if projected == bound {
-    return (places.normalize(bound, checked), problems)
+  let result = adapt(bound, projected(bound.files, checked))
+  if result.files == bound.files {
+    return hosted(bound, checked)
   }
-  match check_lenient(projected) { Ok((checked, _)) => (places.normalize(projected, checked), problems), Err(_) => (projected, problems) }
+  match check_lenient(result.files) { Ok((checked, _)) => hosted(result, checked), Err(_) => result }
 }
 
 // Best-effort body inference for host translation and differential tests.
@@ -305,11 +330,23 @@ fn interpolation_types() {
 fn argument_binding() {
   let lib = ("lib", "module lib\nfn port() -> Int { 42 }\npub fn connect(a: Int, b: Int = port()) -> Int { a - b }")
   let src = "import lib\nfn f(a: Int) -> Int { lib.connect(b: lib.connect(a:), a:) }"
-  let (_, sources) = prepare([("@", src), lib]).unwrap()
+  let (_, adapted) = prepare([("@", src), lib]).unwrap()
+  let sources = adapted.files
   assert sources[0].1.contains("let __shikiArg0 = lib.connect(a, lib.__shikiArgdefaultArg")
   assert sources[0].1.contains("lib.connect(__shikiArg1, __shikiArg0)")
   assert check_package([("@", "import lib.{connect}\nfn f() -> Int { connect(3) }"), lib]).is_ok()
   assert check_package([("@", "fn pad[T](xs: Array[T], extra: Array[T] = []) -> Int { xs.len() + extra.len() }\nfn f() -> Int { pad[Int](xs: [1]) }")]).is_ok()
+}
+
+@test
+fn lenient_inference_agrees_with_strict_inference() {
+  // A state from before the closure once reported the type of `x` too early.
+  for body in ["xs.iter().flat_map[Int](fn(x) { [x].iter() }).collect()", "xs.iter().map[Int](fn(x) { x + 1 }).collect()", "{ let y = Some(xs)\n y.unwrap_or([]) }"] {
+    let sources = [("@", "fn f(xs: Array[Int]) -> Array[Int] { " + body + " }")]
+    let strict = describe(check_package(sources))
+    assert strict.iter().all(fn(l: String) { !l.starts_with("!") })
+    assert describe_lenient(check_lenient(sources)) == strict
+  }
 }
 
 @test

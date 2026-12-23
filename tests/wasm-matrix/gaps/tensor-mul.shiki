@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let x = Tensor[F64, 2]([1.0, 2.0])
+  println((x * x).data())
+}

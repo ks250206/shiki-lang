@@ -1,0 +1,41 @@
+struct Item { name: String, size: Int }
+
+fn main() effects { Console } {
+  let none: Array[Int] = []
+  let xs = [3, 1, 2, 3]
+  println([xs.iter().sum(), none.iter().sum(), xs.iter().product(), none.iter().product()])
+  println([[0.1, 0.2, 0.3].iter().sum(), [2.0, 0.5].iter().product()])
+  println([xs.iter().min(), xs.iter().max(), none.iter().min(), none.iter().max()])
+  println(["b", "a", "c"].iter().max())
+  println(xs.iter().scan(0, fn(acc: Int, x: Int) { acc + x }).collect())
+  println(none.iter().scan(0, fn(acc: Int, x: Int) { acc + x }).collect())
+  println(xs.iter().step_by(2).collect())
+  println(xs.iter().take(2).cycle().take(5).collect())
+  println(xs.iter().min_by_key(fn(x: Int) { -x }))
+  println(xs.iter().max_by_key(fn(x: Int) { -x }))
+  println([[1, 2], [], [3]].iter().flatten().collect())
+  println([Some(1), None, Some(3)].iter().flatten().collect())
+  println(xs.iter().rposition(fn(x: Int) { x == 3 }))
+  println([(1, "a"), (2, "b")].iter().unzip())
+  println(xs.iter().try_fold(0, fn(acc: Int, x: Int) { if x > 2 && acc > 0 { Err("stop at " + acc.to_string()) } else { Ok(acc + x) } }))
+  let items = [Item { name: "a", size: 2 }, Item { name: "b", size: 1 }, Item { name: "c", size: 2 }]
+  let groups = items.iter().group_by_key(fn(i: Item) { i.size })
+  println(groups)
+  println(items.len())
+  println(items.iter().top_k_by_key(2, fn(i: Item) { i.size }))
+  println(items.iter().bottom_k_by_key(1, fn(i: Item) { i.size }))
+  println(xs.iter().top_k(2))
+  println(xs.iter().bottom_k(9))
+  let mut heap = xs.iter().to_min_heap()
+  let shared = heap
+  println(heap)
+  let mut order: Array[Int] = []
+  while let Some((x, rest)) = heap.pop() {
+    order = order.push(x)
+    heap = rest
+  }
+  println(order)
+  println(shared.len())
+  println(xs.iter().to_max_heap().peek())
+  println(items.iter().to_min_heap_by_key(fn(i: Item) { i.size }).peek())
+}

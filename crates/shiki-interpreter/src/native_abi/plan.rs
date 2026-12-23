@@ -175,6 +175,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "str.lower"
                         | "value.nests"
                         | "trap.text"
+                        | "array.flatten"
                         | "str.bytes"
                         | "str.from_bytes"
                         | "int.bit_and"
@@ -247,6 +248,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "f64.is_nan"
                         | "f64.text"
                         | "f64.fixed"
+                        | "f64.exp_fixed"
                 ) =>
             {
                 (Kind::Read, args.clone())

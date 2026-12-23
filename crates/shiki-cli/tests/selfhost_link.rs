@@ -128,7 +128,7 @@ fn failures_preserve_output() {
     fail(&bad, None, "SHK-B002", "found 999");
     bad = v.clone();
     bad["core"]["functions"][0]["blocks"][0]["terminator"] = Value::Null;
-    fail(&bad, None, "SHK-B001", "MissingTerminator");
+    fail(&bad, None, "SHK-B006", "MissingTerminator");
     fail(&request("fn other() {}"), None, "SHK-B001", "emission");
     let mut host = request("fn main() effects { Console } { println(1) }");
     host["profile"] = json!("user");

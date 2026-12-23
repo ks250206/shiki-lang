@@ -1,0 +1,11 @@
+import std.otp
+import std.bytes
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(otp.hotp(bytes.utf8("12345678901234567890")?, 0, 6, otp.Sha1)?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

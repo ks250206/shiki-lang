@@ -1,0 +1,11 @@
+import std.opcua
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(opcua.format_node_id(opcua.parse_node_id("ns=2;i=42")?))
+  println(opcua.status_name(opcua.status_good()))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}
