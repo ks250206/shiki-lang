@@ -53,7 +53,7 @@ shiki build square.shiki --target native --pipeline auto --explain
 SHIKI_PIPELINE_TRACE=routes.jsonl shiki build square.shiki --target native --pipeline core
 ```
 
-ネイティブ実行ファイルと Preview 1 モジュールでは、既定の `auto` は直接出力を試み、プログラムが直接出力の対応範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。型エラーがあればビルドは失敗します。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。ネイティブビルドでは `--explain` で経路を表示し、`SHIKI_PIPELINE_TRACE` で指定したファイルに JSON を 1 行ずつ追記できます。
+ネイティブ実行ファイルと Preview 1 モジュールでは、既定の `auto` は直接出力を試み、プログラムが直接出力の対応範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。型エラーがあればビルドは失敗します。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。ネイティブビルドでは `--explain` で経路を表示し、`SHIKI_PIPELINE_TRACE` で指定したファイルに JSON を 1 行ずつ追記できます。この記録はすべてのターゲットで使え、ビルドの内容には影響しません。
 
 ネイティブの Core 経路では、明示した `const N: Nat` 引数ごとに関数を具体化し、異なるテンソルの次元を区別します。`a ?? b` は `a` を一度だけ評価し、`None` のときだけ `b` を評価します。両辺が `Option[Int]` なら結果も `Option[Int]` です。`a` が `Option[Option[Int]]` の `Some(None)` で、`b` が `Option[Int]` なら、`b` を評価せずに `None` を返します。文字列の接頭辞、構造体、名前付きフィールドを持つ列挙型のバリアントにはガード付きパターンが使えます。ガードが偽なら、対象の式を評価し直さずに次の腕へ進みます。
 

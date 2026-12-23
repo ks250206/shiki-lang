@@ -40,6 +40,10 @@ impl Services {
         Ok(services)
     }
 
+    pub(super) fn world(&self) -> &'static str {
+        if self.proxy { "proxy" } else { "command" }
+    }
+
     pub(super) fn required(&self) -> bool {
         self.proxy || self.http || self.tcp || self.udp || self.dns
     }
@@ -147,10 +151,7 @@ pub(super) fn encode(
         .push_str("command.wit", include_str!("wasip2/command.wit"))
         .map_err(io::Error::other)?;
     let world = resolve
-        .select_world(
-            &[package],
-            Some(if services.proxy { "proxy" } else { "command" }),
-        )
+        .select_world(&[package], Some(services.world()))
         .map_err(io::Error::other)?;
     let mut adapter = services.adapter(run, network)?;
     embed_component_metadata(&mut adapter, &resolve, world, StringEncoding::UTF8)

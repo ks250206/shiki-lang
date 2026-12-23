@@ -1,0 +1,17 @@
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  println(await Fs.read_text("f.txt"))
+  println(await Fs.read_text("g.txt"))
+  println(await Fs.write_text("n.txt", "new"))
+  println(await Fs.read_text("n.txt"))
+  println(await Fs.append_text("f.txt", "+"))
+  println(await Fs.replace_text("g.txt", "G"))
+  println(await Fs.replace_text("zz.txt", "G"))
+  println(await Fs.create_dir("dd"))
+  println(await Fs.write_text("f.txt", "?"))
+  println(await Fs.remove("f.txt"))
+  println(await Fs.rename("g.txt", "h.txt"))
+  match await Fs.create_writer("w.txt") { Ok(w) => println(await Io.write(w, "abc")), Err(e) => println(e) }
+  match await Fs.append_writer("h.txt") { Ok(w) => println(await Io.write(w, "abc")), Err(e) => println(e) }
+  println(await Fs.create_temp_dir("x"))
+  Ok(())
+}

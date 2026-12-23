@@ -4,7 +4,7 @@
 - **Date:** 2026-12-19
 - **Tracks:** [#481](https://github.com/ks250206/shiki-lang/issues/481), [#455](https://github.com/ks250206/shiki-lang/issues/455) (Phase 2b)
 - **Related:** [#452](https://github.com/ks250206/shiki-lang/issues/452)
-- **Builds on:** [ADR 0272](0272-native-abi-and-ownership.md), [ADR 0273](0273-cranelift-scalar-codegen.md), [ADR 0274](0274-cranelift-jit-target.md), [ADR 0275](0275-native-object-emission.md), [ADR 0276](0276-core-ir-pass-manager-const-fold-and-dce.md), [ADR 0277](0277-native-composites-cleanup-and-switchover.md)
+- **Builds on:** [ADR 0272](0272-native-abi-and-ownership-conventions.md), [ADR 0273](0273-shared-cranelift-clif-generator.md), [ADR 0274](0274-cranelift-jit-for-run-and-test.md), [ADR 0275](0275-cranelift-object-emission-and-dev-linking.md), [ADR 0276](0276-core-ir-pass-manager-const-fold-and-dce.md), [ADR 0277](0277-native-composites-cleanup-and-switchover.md)
 
 ## Context
 

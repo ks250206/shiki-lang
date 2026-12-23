@@ -84,9 +84,21 @@ pub(super) fn run(
             unreachable!()
         }
     };
-    // Expand a broadcast once and use the same tensor kernel and adjoint
-    // as for two arrays. Repeated tracked scalars share one tape node.
+    // A scalar beside a tensor stays F64 and only the result rounds (ADR
+    // 0145), whether or not either side is on the tape: differentiation must
+    // not change the primal value. Expand the broadcast once and use the
+    // tensor kernel and its adjoint, on the host even while a GPU is active.
+    // That pullback adds the lanes of a repeated scalar in ascending order,
+    // which one tape entry per lane would reverse. Other numeric types keep
+    // an untracked scalar as it is.
     let binary = |symbol| match (a, &args[1]) {
+        (V::Data(d), k) if let Some(k) = d.broadcast(k) => Ok(d.host_binary(symbol, &k)),
+        (k, V::Data(d)) if let Some(k) = d.broadcast(k) => Ok(k.host_binary(symbol, d)),
+        (V::Data(d), V::Lit(L::Float(_))) | (V::Lit(L::Float(_)), V::Data(d))
+            if d.nodes.is_none() =>
+        {
+            a.clone().binary(symbol, args[1].clone(), span)
+        }
         (V::Data(d), v) if v.float().is_some() => a.clone().binary(
             symbol,
             d.with_elements(vec![v.clone(); d.values.len()]),

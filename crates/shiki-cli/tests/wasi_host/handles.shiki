@@ -1,0 +1,46 @@
+async fn round(i: Int) -> Result[Unit, String] effects { Async, FileSystem } {
+  let _ = await Fs.read_text("bad")
+  let _ = await Fs.read_text("six")
+  let _ = await Fs.read_text("dir")
+  let _ = await Fs.read_text("missing")
+  let _ = await Fs.list("dir")
+  let _ = await Fs.list("bad")
+  let _ = await Fs.metadata("bad")
+  let _ = await Fs.exists("bad")
+  let _ = await Fs.write_text("bad", "x")
+  let _ = await Fs.write_text("w", "123456")
+  let _ = await Fs.append_text("bad", "123456")
+  let _ = await Fs.append_text("dir", "x")
+  let _ = await Fs.replace_text("r", "123")
+  let _ = await Fs.replace_text("dir", "123")
+  let _ = await Fs.replace_text("r", "123456")
+  let _ = await Fs.open_reader("dir")
+  let _ = await Fs.create_writer("bad")
+  let _ = await Fs.append_writer("dir")
+  let _ = await Fs.csv("bad", ',', ',')
+  let _ = await Fs.rename("missing", "x")
+  let _ = await Fs.create_dir("dir")
+  let c = await Fs.csv("bad", ',', '"')?
+  let _ = await Fs.next_record(c)
+  await Fs.close_records(c)?
+  let l = await Fs.lines("bad")?
+  let _ = await Fs.next(l)
+  await Fs.close(l)?
+  let r = await Fs.open_reader("six")?
+  let _ = await Io.read_until(r, 1, 1)
+  await Io.close(r)?
+  let w = await Fs.append_writer("r")?
+  await Io.write(w, "1")?
+  let _ = await Io.write(w, "1234567")
+  let _ = await Io.close(w)
+  let t = await Fs.create_temp_dir("t")?
+  let f = await Fs.create_temp_file("t", "")?
+  await Fs.remove_temp(t)?
+  await Fs.remove_temp(f)?
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  for i in 0..<100 { await round(i)? }
+  println("done")
+  Ok(())
+}

@@ -1,0 +1,13 @@
+async fn four() -> Int effects { Async } { 4 }
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let d = await Fs.create_temp_dir("t")?
+  await Fs.write_text(d + "/x", "1")?
+  let w = await Fs.create_writer("kept.txt")?
+  await Io.write(w, "da")?
+  await Io.flush(w)?
+  let r = await Fs.open_reader("kept.txt")?
+  println(await Io.read(r, 1)?)
+  await Io.write(w, "ta")?
+  LAST
+  Ok(())
+}

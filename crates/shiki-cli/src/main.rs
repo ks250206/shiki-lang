@@ -427,10 +427,17 @@ fn main() -> ExitCode {
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or("");
         if message.starts_with("failed printing to std") && broken_pipe(message) {
+            pipeline::route::flush();
             std::process::exit(0);
         }
         default(info);
     }));
+    // A build that decided its route but published nothing is written here.
+    let command = || {
+        let code = command();
+        pipeline::route::flush();
+        code
+    };
     // Deep recursion and deeply nested values (up to the limits of ADR
     // 0117) need more than the 8 MiB main stack. The reservation is
     // virtual: pages are committed only when used.
@@ -806,16 +813,12 @@ fn command() -> ExitCode {
     if routed_command && let Err((option, value)) = pipeline::select(pipeline_flag.as_deref()) {
         return invalid_value(option, Some(&value), pipeline::Requested::VALUES);
     }
-    if target.as_deref() == Some("gpu")
-        && pipeline::requested() == pipeline::Requested::Legacy
-        && matches!(
-            positional.first().map(String::as_str),
-            Some("science" | "build")
-        )
+    if pipeline::requested() == pipeline::Requested::Legacy
+        && let (Some(cmd), Some(target)) = (positional.first(), target.as_deref())
+        && pipeline::core_only(cmd, target)
     {
-        let cmd = &positional[0];
         let entry = positional.get(1).unwrap_or(cmd);
-        return report(entry, "", pipeline::reject_gpu_legacy(cmd), json);
+        return report(entry, "", pipeline::reject_legacy(cmd, target), json);
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
@@ -1359,10 +1362,24 @@ fn package_error(e: package::Error, json: bool) -> ExitCode {
 mod lines;
 use lines::*;
 
+/// The span of a failure in library code that no source text called: text
+/// output has no line, and JSON no offsets. The last address belongs to no
+/// generated code that a record could claim (ADR 0108).
+const NO_POSITION: Span = Span {
+    file: 0,
+    start: usize::MAX,
+    end: usize::MAX,
+};
+
 fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
+    let span = if d.span == NO_POSITION {
+        Span::default()
+    } else {
+        d.span
+    };
     json!({
         "schemaVersion":DIAGNOSTIC_SCHEMA,"code":d.code,"severity":"error","message":d.message,
-        "span":{"file":path,"startByte":d.span.start,"endByte":d.span.end},
+        "span":{"file":path,"startByte":span.start,"endByte":span.end},
         "suggestedFixes":[]
     })
 }
@@ -2574,6 +2591,10 @@ fn execute(
         }
         d
     };
+    // A profile has no route, and counts the allocations made here.
+    if cmd != "profile" {
+        pipeline::trace_sources(sources);
+    }
     #[cfg(not(target_family = "wasm"))]
     let loaded = allocations::Sample::now();
     // Diagnose command-only effects before the frozen seed tries to resolve
@@ -2594,12 +2615,13 @@ fn execute(
             .iter()
             .find(|s| matches!(s.as_str(), "FileSystem" | "Environment" | "Process"))
     {
-        pipeline::wasip2_unsupported(cmd);
-        return Err(located(Diagnostic::new(
+        let d = Diagnostic::new(
             "SHK-B001",
             handler.name.span,
             format!("unsupported WASI HTTP proxy effect {label}"),
-        )));
+        );
+        pipeline::wasip2_unsupported(cmd, &d);
+        return Err(located(d));
     }
     let checked = match shiki_interpreter::check(&program) {
         Ok(checked) => checked,
@@ -2711,7 +2733,10 @@ fn execute(
                     pipeline::enter_direct(cmd, "wasm-gc");
                     bytes
                 }
-                Err(e) => pipeline::wasmgc(cmd, &checked, false).map_err(|_| located(e))?,
+                Err(e) => pipeline::try_wasmgc(cmd, &checked, false).map_err(|second| {
+                    pipeline::unsupported_twice(cmd, "wasm-gc", &e, &second);
+                    located(e)
+                })?,
             }
         } else if numeric
             && bindings.is_none()
@@ -2719,14 +2744,14 @@ fn execute(
         {
             match pipeline::try_wasmgc(cmd, &checked, false) {
                 Ok(bytes) => bytes,
-                Err(_) => {
+                Err(first) => {
                     match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
                         Ok(bytes) => {
                             pipeline::enter_direct(cmd, "wasm-gc");
                             bytes
                         }
                         Err(e) => {
-                            pipeline::record_wasmgc_unsupported(cmd);
+                            pipeline::unsupported_twice(cmd, "wasm-gc", &first, &e);
                             return Err(located(e));
                         }
                     }
@@ -3026,8 +3051,12 @@ fn execute(
         // native or WASI program takes (ADR 0183, ADR 0188).
         #[cfg(not(target_family = "wasm"))]
         if let Some(p) = policy_file
-            && let Err(e) = if target == Some("wasip2") {
-                shiki_compiler::compiler_host::wasi_policy::arguments(p).map(drop)
+            && let Err(e) = if target == Some("wasip2")
+                || target == Some("wasm") && !pipeline::use_runner()
+            {
+                // The direct emitter gives both WASI targets one runtime.
+                shiki_compiler::compiler_host::wasi_policy::snapshot(p, target == Some("wasip2"))
+                    .map(drop)
             } else {
                 backend::native_policy(p, target.unwrap_or("native"))
             }
@@ -3040,16 +3069,15 @@ fn execute(
             && policy_file.is_none()
             && input.args.is_empty()
             && !pipeline::native_core()
-            && frontend::large_wasi_body(&program)
+            && let Some(span) = frontend::large_wasi_body(&program)
         {
-            let reason = Diagnostic::new(
-                "SHK-B001",
-                Span::default(),
-                "function exceeds direct WASI expression budget",
-            );
-            pipeline::enter_runner(cmd, "wasm", &reason).map_err(located)?;
+            if pipeline::requested() == pipeline::Requested::Auto {
+                pipeline::large_function(span, sources);
+            }
+            pipeline::enter_large(cmd);
             checked
                 .check_bundle(true)
+                .inspect_err(pipeline::bundle_refused)
                 .map_err(|d| standard_caller(&program, sources, located(d)))?;
             let data = bundle::encode(project, sources);
             return if cmd == "build" {
@@ -3064,28 +3092,50 @@ fn execute(
             .map(ExitCode::from);
         }
         #[cfg(not(target_family = "wasm"))]
-        let result = backend::compile(
-            specialized.as_ref(),
-            &checked,
-            // The WASI emitter understands the original syntax. Seed-only
-            // rewrites such as Http.post -> Http.request would change its
-            // operation names and source spans.
-            if target == Some("wasip2") {
-                &diagnostics.original
-            } else {
-                core_sources
-            },
-            &diagnostics.modules,
-            wasi_entry.as_deref(),
-            cmd == "run",
-            target.unwrap_or("wasm"),
-            output,
-            &named,
-            json,
-            policy_file,
-            tests.timeout_ms,
-            &input.args,
-        );
+        let compile = |package: bool| {
+            backend::compile(
+                specialized.as_ref(),
+                &checked,
+                // The WASI emitter understands the original syntax. Seed-only
+                // rewrites such as Http.post -> Http.request would change its
+                // operation names and source spans.
+                if package {
+                    &diagnostics.original
+                } else {
+                    core_sources
+                },
+                &diagnostics.modules,
+                wasi_entry.as_deref(),
+                package,
+                cmd == "run",
+                target.unwrap_or("wasm"),
+                output,
+                &named,
+                json,
+                policy_file,
+                tests.timeout_ms,
+                &input.args,
+            )
+        };
+        // The bundled runner has no files or environment (ADR 0358). Without
+        // it, a wasip1 program takes the package route of wasip2, at once if
+        // it has imports and otherwise if it needs the prelude.
+        #[cfg(not(target_family = "wasm"))]
+        let direct = target.unwrap_or("wasm") == "wasm"
+            && !pipeline::use_runner()
+            && (pipeline::native_core() || checked.check_runner(true, cmd == "build").is_err());
+        #[cfg(not(target_family = "wasm"))]
+        let result = match compile(target == Some("wasip2") || direct && sources.len() > 1) {
+            Err(d)
+                if direct
+                    && sources.len() == 1
+                    && (d.message.starts_with("unsupported Core ")
+                        || d.message.contains(": the WASI scheduler ")) =>
+            {
+                compile(true)
+            }
+            result => result,
+        };
         #[cfg(not(target_family = "wasm"))]
         {
             let backend = target.unwrap_or("wasm");
@@ -3098,8 +3148,11 @@ fn execute(
             } else if explain && result.is_ok() {
                 explain_wasm(&checked, sources, true, json);
             }
-            if backend == "wasip2" && matches!(&result, Err(d) if d.code == "SHK-B001") {
-                pipeline::wasip2_unsupported(cmd);
+            if backend == "wasip2"
+                && let Err(d) = &result
+                && d.code == "SHK-B001"
+            {
+                pipeline::wasip2_unsupported(cmd, d);
             }
             let object = pipeline::native_object(output);
             if !matches!(backend, "native" | "wasm")
@@ -3128,11 +3181,20 @@ fn execute(
                     return Ok(ExitCode::FAILURE);
                 }
             } else {
-                pipeline::enter_runner(cmd, backend, &error).map_err(located)?;
+                if direct
+                    && !pipeline::native_core()
+                    && error.message.starts_with("unsupported WASI ")
+                {
+                    pipeline::unsupported(cmd, backend, &error);
+                    return Err(standard_caller(&program, sources, located(error)));
+                }
+                pipeline::enter_runner(cmd, backend, &error)
+                    .map_err(|d| standard_caller(&program, sources, located(d)))?;
             }
             // Preserve target-specific host restrictions, including handled effects.
             if cmd == "build" {
-                checked.check_bundle(backend == "wasm").inspect_err(|_| {
+                checked.check_bundle(backend == "wasm").inspect_err(|d| {
+                    pipeline::bundle_refused(d);
                     if native {
                         // Record the attempted route without a publication note.
                         pipeline::native_result(rejection.as_ref(), false, false, json);

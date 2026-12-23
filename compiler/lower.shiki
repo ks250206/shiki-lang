@@ -21,6 +21,7 @@ import infer
 import verify
 import dump
 import async_sm
+import wasi_host
 
 struct Context {
   rows: Array[types.Row],
@@ -804,7 +805,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Some(co) => yield_point(cx, co, s, id, c[0]),
       None => Err(hir.reject(at, "statement")),
     },
-    Statement.Assert if cx.p.table.native_user || cx.p.g.modules.last().unwrap().path == hir.PRELUDE => lower_assert(cx, s, c[0]),
+    Statement.Assert if cx.p.table.native_user || cx.p.g.modules.iter().any(fn(m: resolve.Module) { m.path == hir.PRELUDE }) => lower_assert(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, _) = expr(cx, s, c[0])?
@@ -1645,6 +1646,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     }
     if intrinsic != "" {
       return emit(cx, s, at, ty, Op.Intrinsic(intrinsic, vs))
+    }
+  }
+  if cx.p.table.wasi && cx.p.g.modules[cx.file].path == wasi_host.PATH {
+    if let Some(op) = wasi_primitive(cx, n.text, vs) {
+      return emit(cx, s, at, ty, op)
     }
   }
   if cx.p.g.modules[cx.file].path == hir.PRELUDE {
@@ -2880,6 +2886,11 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
       return await_call(cx, s, at, c)
     }
   }
+  let handler = n.text.contains(".handle") || n.text == "Console.capture"
+  if cx.p.table.wasi && n.text != "Task.sleep" && (handler || async_sm.SUSPENDING.contains(n.text)) {
+    // Only the state machine of async_legacy.shiki has a WASI scheduler.
+    return Err(hir.reject(site(cx, id), n.text + ": the WASI scheduler only runs tasks, channels and Task.sleep"))
+  }
   let mut s = initial
   let mut vs: Array[Int] = []
   for arg in async_sm.values(cx.arena, id) {
@@ -2899,7 +2910,88 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
   }
+  if cx.p.table.wasi && (wasi_host.OPERATIONS.contains(n.text) || wasi_host.unavailable(n.text) != "") {
+    return hosted(cx, s, id, n.text, vs, ty, at)
+  }
   perform(cx, s, at, n.text, vs, ty)
+}
+
+fn wasi_reject(at: ir.Span, feature: String) -> Problem {
+  Problem { message: "unsupported WASI " + feature, ..hir.reject(at, "") }
+}
+
+// ADR 0358. The bodies of these functions in the WASI host runtime are stubs.
+fn wasi_primitive(cx: Context, name: String, vs: Array[Int]) -> Option[Op] {
+  if name.starts_with("new_") {
+    let mut fields: Array[(Int, Int)] = []
+    for (i, v) in vs.iter().enumerate() { fields = fields.push((i, v)) }
+    return Some(Op.Record(fields))
+  }
+  match name {
+    "byte" => return Some(Op.Intrinsic("str.byte", vs)),
+    "part" => return Some(Op.Intrinsic("str.bytes", vs)),
+    "pack" => return Some(Op.Intrinsic("str.from_bytes", vs)),
+    _ => (),
+  }
+  if !wasi_host.PRIMITIVES.contains(name) {
+    return None
+  }
+  Some(Op.Perform(cx.p.table.operations.get("$wasi." + name)?, vs))
+}
+
+// Call the WASI host runtime for a file, stream, environment or terminal
+// operation. A stream handle is a record around the cell the runtime uses.
+fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], ty: Ty, at: ir.Span) -> Out {
+  let here = site(cx, id)
+  let reason = wasi_host.unavailable(name)
+  if reason != "" {
+    return Err(wasi_reject(here, name + ": " + reason))
+  }
+  let mut s = initial
+  let mut vs = args
+  let mut entry = wasi_host.entry(name)
+  let sources = async_sm.values(cx.arena, id)
+  let stream = match shapes.host_stream(cx.p.table.ids) {
+    Some(t) => t,
+    // An HTTP handler has no process, files or standard input.
+    None => return Err(wasi_reject(here, "HTTP proxy operation " + name)),
+  }
+  let handle = name.starts_with("Io.") && !vs.is_empty() || ["Fs.next", "Fs.close", "Fs.next_record", "Fs.close_records"].contains(name)
+  if handle {
+    let t = types.show(types.substitute(inferred(cx, sources[0])?, cx.names, cx.args))
+    if t.ends_with("TcpStream") {
+      return Err(wasi_reject(here, name + " on TcpStream: WASI socket streams are not implemented"))
+    }
+    let (next, c) = emit(cx, s, at, stream, Op.Field(vs[0], 0))?
+    s = next
+    vs[0] = c
+    if name == "Io.write" && value_ty(cx, sources[1])? != Ty.String { entry += "_bytes" }
+  }
+  if name == "Fs.lines" && vs.len() > 1 {
+    return Err(wasi_reject(here, "Fs.lines with an encoding: the WASI runtime decodes UTF-8 only"))
+  }
+  if name == "Fs.csv" {
+    for i in 1..<3 {
+      let (next, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [vs[i]]))?
+      s = next
+      vs[i] = text
+    }
+  }
+  let source = cx.p.by_name.get(wasi_host.PATH + "." + entry).ok_or(wasi_reject(here, name))?
+  let f = cx.p.functions[source]
+  let (jobs, index) = mono.request_instance(s.jobs, source, [], at)?
+  emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, jobs[index].rows, at)?))
+}
+
+// The function that flushes streams and removes temporary entries when the
+// program ends, once an instance can own any of them.
+fn wasi_finish(p: hir.Package, jobs: Array[mono.Job]) -> Option[Int] {
+  let finish = p.by_name.get(wasi_host.PATH + ".finish")?
+  let owns = [wasi_host.PATH + ".fresh", wasi_host.PATH + ".create_temporary"]
+  if !jobs.iter().any(fn(j: mono.Job) { owns.contains(p.functions[j.source].name) }) || jobs.iter().any(fn(j: mono.Job) { j.source == finish }) {
+    return None
+  }
+  Some(finish)
 }
 
 fn perform(cx: Context, s: State, at: ir.Span, name: String, vs: Array[Int], ty: Ty) -> Out {
@@ -4385,8 +4477,19 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
       Err(d) => return Err(d),
     }
     index += 1
+    if index == jobs.len() && p.table.wasi {
+      if let Some(finish) = wasi_finish(p, jobs) {
+        jobs = jobs.push(mono.Job { rows: [], declaration: None, lifted: None, source: finish, args: [] })
+      }
+    }
   }
   if !errors.is_empty() {
+    // An operation that WASI lacks is the reason to report, wherever it is.
+    for d in errors {
+      if d.message.starts_with("unsupported WASI ") {
+        return Err(d)
+      }
+    }
     let mut message = errors[0].message
     for i in 1..<errors.len() {
       let d = errors[i]

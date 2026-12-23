@@ -41,7 +41,7 @@ shiki build app.shiki --target native --pipeline auto --explain
 SHIKI_PIPELINE_TRACE=routes.jsonl shiki build app.shiki --target native --pipeline core
 ```
 
-For native executables and Preview 1 modules, `auto` tries direct output first. Only programs outside the direct emitter’s supported range can trigger the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md). Type errors still fail the build. `core` rejects fallback and `legacy` explicitly selects the runner. For native builds, `--explain` reports the route and `SHIKI_PIPELINE_TRACE` appends a JSON record to the named file.
+For native executables and Preview 1 modules, `auto` tries direct output first. Only programs outside the direct emitter’s supported range can trigger the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md). Type errors still fail the build. `core` rejects fallback and `legacy` explicitly selects the runner. For native builds, `--explain` reports the route and `SHIKI_PIPELINE_TRACE` appends a JSON record to the named file. The trace works for every target and never changes the build.
 
 Native Core specializes functions with explicit `const N: Nat` arguments and keeps distinct tensor dimensions. For `a ?? b`, it evaluates `a` once and runs `b` only for `None`. If both operands have type `Option[Int]`, the result keeps that type. If `a` is `Some(None)` of type `Option[Option[Int]]` and `b` has type `Option[Int]`, the result is `None` and `b` does not run. String prefixes, structs and named enum variants can be matched with guards. A false guard continues at the next arm without evaluating the subject again.
 

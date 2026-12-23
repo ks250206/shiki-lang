@@ -72,6 +72,10 @@ name = "selfhost_lexer"
 path = "tests/selfhost_lexer.rs"
 
 [[test]]
+name = "selfhost_routes"
+path = "tests/selfhost_routes.rs"
+
+[[test]]
 name = "selfhost_ir"
 path = "tests/selfhost_ir.rs"
 
@@ -212,6 +216,10 @@ name = "wasmgc"
 path = "tests/wasmgc.rs"
 
 [[test]]
+name = "wasm_provider_contract"
+path = "tests/wasm_provider_contract.rs"
+
+[[test]]
 name = "selfhost_lower"
 path = "tests/selfhost_lower.rs"
 
@@ -264,6 +272,10 @@ cc = "1"
 wat = { version = "1.264", default-features = false }
 
 [[test]]
+name = "selfhost_wasm_tensor"
+path = "tests/selfhost_wasm_tensor.rs"
+
+[[test]]
 name = "selfhost_wasmgc"
 path = "tests/selfhost_wasmgc.rs"
 
@@ -306,6 +318,10 @@ path = "tests/selfhost_phase8_2.rs"
 [[test]]
 name = "wasip2"
 path = "tests/wasip2.rs"
+
+[[test]]
+name = "wasi_host"
+path = "tests/wasi_host.rs"
 
 [[test]]
 name = "wasi_http_sockets"

@@ -1,0 +1,103 @@
+# Wasm のサイズ・起動・速度
+
+[English](README.md) · **日本語**
+
+Stage 2 が `wasm-gc`、`wasm`（WASI Preview 1）、`wasip2` 向けに生成する成果物を記録します。サイズ、経路、出力は、Stage 2 をビルドするすべての PR で検査します。時間は週に一度の実行で記録するだけです。対象の Issue は [#651](https://github.com/ks250206/shiki-lang/issues/651) で、最適化は [#652](https://github.com/ks250206/shiki-lang/issues/652) で行います。
+
+- [`budgets.json`](budgets.json)　各例と各出力先の、想定する経路、事象、セクションごとのサイズ
+- [`baseline/macos-arm64.md`](baseline/macos-arm64.md)　最初の計測結果。すべての生データは [JSON](baseline/macos-arm64.json) にあります。
+
+## 代表例
+
+| 例 | 分野 | `wasm-gc` | `wasm` | `wasip2` |
+| --- | --- | --- | --- | --- |
+| `hello` | 最小のプログラム | 直接生成 | 直接生成 | 直接生成 |
+| `numeric` | `F64` と検査付き `Int` のループ | 直接生成 | 直接生成 | 直接生成 |
+| `strings` | 文字列の連結、分割、走査 | 直接生成 | 直接生成 | 直接生成 |
+| `adt` | 再帰する列挙型とパターン照合 | 直接生成 | 直接生成 | 直接生成 |
+| `async_direct` | 中断しない `await` | 拒否、[#638](https://github.com/ks250206/shiki-lang/issues/638) | 直接生成 | 直接生成 |
+| `async_tasks` | `Task.join`、`sleep`、`timeout`、`defer` | ホスト側で生成、#638 | 拒否、#638 | 拒否、#638 |
+| `http` | リクエストハンドラー | 拒否 | 仕様により拒否 | 直接生成 |
+
+「直接生成」は、Stage 2 自身がモジュールを出力したことを表します。`wasm-gc` の `async_tasks` はホスト側のコンパイラへ渡されます。生成したモジュールは動きますが、結合したタスクの出力が完了順になり、引数順を保つインタプリタと一致しません。`wasm` の `async_tasks` は、`auto` では今も約 21.8 MB のインタプリタ同梱になります。
+
+`wasip2` の `http` は `wasi:http` のプロキシコンポーネントです。待機中に他のタスク、期限、取り消しを進める対応は [#649](https://github.com/ks250206/shiki-lang/issues/649) で行います。Preview 1 にはネットワークがなく、`wasm-gc` の JavaScript ホストにはリクエストハンドラーがありません。
+
+未対応の状態も想定に含みます。`budgets.json` には、`core` と `auto` それぞれの終了コード、診断コード、成果物、事象を記録しています。Stage 2 とホスト側による拒否も、すべてコード、段階、理由、位置を記録します。どれかが変わった場合や対応が済んだ場合は、更新するまで検査が失敗します。`wasm-gc` の `async_tasks` の誤った出力は、`knownOutput` に一字一句そのまま記録しています。それ以外の出力は、正しい出力も含めて失敗です。`wasm` の `async_tasks` に同梱したインタプリタは、実行してインタプリタと同じ出力になることを確かめます。
+
+## 実行方法
+
+Stage 2 を埋め込んだ CLI を作り、Node 24 以降と Wasmtime 51 を `PATH` に置きます。
+
+```sh
+python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2
+python3 scripts/candidate.py --export-wasi-dir target/wasi
+cargo build --release --locked -p shiki-providers -p shiki-host-providers
+SHIKI_STAGE2_DIR=$PWD/target/stage2 SHIKI_PROVIDERS_DIR=$PWD/target \
+  cargo build --release --locked -p shiki-cli --bin shiki
+
+python3 -B scripts/bench_wasm.py --check
+python3 -B scripts/bench_wasm.py --json wasm.json --markdown wasm.md
+```
+
+`SHIKI_STAGE2_BIN` に単体の Stage 2 を指定しても動きます。Stage 2 のない開発ビルドは拒否します。`--case` で例を絞り、`--compare old.json` で以前の記録との差を加えます。OS、CPU、エンジンの版、設定が異なる記録は「比較できない」と表示します。OS のリリースの違い、片方にない例、サンプル数の違いは、比較の結果に書き添えます。
+
+## 検査の内容
+
+`--check` は、次のどれかが成り立たないと失敗します。
+
+- `budgets.json` 自体が正しい。項目、型、範囲、経路の組み合わせ、セクションの合計を調べ、壊れていれば最初のビルドの前に失敗します。
+- 各ビルドが経路の記録をちょうど一つ残す。記録は [ADR 0262](../../specification/0262-pipeline-route-accounting-and-fallback-detection.md) の規則（事象の名前、順序、出所、理由と位置、アダプターと `world`、フォールバックの許可）に従い、`core` と `auto` の両方で `budgets.json` と一致する。
+- ビルドの結果が記録と一致する。成功なら終了コードは 0 で、標準エラー出力は空、ファイルは一つです。拒否なら終了コードは 1 で、診断は一つ、ファイルは残りません。異常終了は拒否とみなしません。
+- Stage 2 がコンパイルし、`core` と `auto` の成果物が同じバイト列になる。違ってよいのは、同じ拒否の後に `auto` がフォールバックする場合だけです。
+- 成果物が、`wasip2` ではコンポーネント、ほかの出力先ではコアモジュールである。Wasmtime はどちらも実行できるため、出力からは区別できません。
+- 成果物がインタプリタの同梱ではない。記録ではなくファイル自体を調べます。同梱用の実行系は `SHIKI_BUNDLE` を公開し、直接生成の成果物は `maxDirectBytes`（1 MiB）を超えません。
+- 標準出力がインタプリタと一致する。`http` では、二つのリクエストに対する `wasmtime serve` の応答を、インタプリタで `handle` を呼んだ結果と比べます。サーバーがアドレス以外を出力した場合も失敗です。
+- 全体と各セクションのサイズが上限に収まる。
+- すべての例、出力先、想定値がそろい、想定値を記録した後にソースが変わっていない。
+
+サイズの上限は、想定値に 1% と 64 バイトの大きい方を足した値です。想定値のないセクションは 0 バイトとして扱います。想定値は固定なので、小さな増加が複数の PR で積み重なることはありません。上限以下のサイズは合格です。明らかに小さくなったときは、古い想定値が次の増加を隠すため、その旨を表示します。
+
+ビルドは専用のフォルダーと固定のファイル名で行うため、パスとキャッシュは成果物に影響しません。`gzip` のサイズは zlib の版で変わるため、上限を設けずに記録だけします。
+
+### 想定値の更新
+
+1. どのセクションがなぜ増えたかを調べます。`--json` の記録に全セクションがあります。
+2. `python3 -B scripts/bench_wasm.py --update-budgets` を実行します。
+3. `budgets.json` の差分を確認し、理由を PR に書きます。
+
+このコマンドは、出力の不一致、記録と矛盾するビルド、Stage 2 のない CLI、Stage 2 で生成できなくなった例を受け付けません。生成できなくなった状態を受け入れる場合は、該当する項目を手で編集し、`issue` か `note` を書きます。`tolerance` と `maxDirectBytes` の変更は、単独の PR で行います。
+
+## 計測の内容
+
+各サンプルは新しいプロセスで取ります。エンジンの起動は 20 回繰り返し、一回おきに順序を逆にします。記録には中央値、nearest-rank の p95、四分位範囲、すべてのサンプルが入ります。サンプルの欠落やエンジンの異常があれば失敗しますが、遅いことを理由に失敗することはありません。
+
+| 名前 | `wasm`、`wasip2`（Wasmtime） | `wasm-gc`（Node） |
+| --- | --- | --- |
+| `build` | `shiki build --no-cache` を 5 回。`wasip2` ではコンポーネント化を含む | 同じ |
+| `engineCompile` | `wasmtime compile` のプロセス全体 | 遅延コンパイルを切った、プロセス内の `WebAssembly.compile` |
+| `coldPrecompiled` | コンパイル済みファイルの起動、インスタンス化、初回の実行 | 対象外 |
+| `coldUncached` | コンパイルも含む同じ処理。`-C cache=n` | Node の既定の設定でのプロセス全体 |
+| `instantiate` | 起動の時間に含まれる | ホストの準備と `WebAssembly.instantiate` |
+| `firstRun` | `work` の初回の呼び出し | `main` の初回の呼び出し |
+| `steady` | 予熱 10 回の後の 20 回 | 同じ |
+
+- Wasmtime の時間は、同じ記録にある空のモジュールの時間と比べてください。小さなプログラムでは、プロセスの起動が大半を占めます。
+- `engineCompile` の意味はエンジンによって違います。Wasmtime ではプロセス全体、Node では一回の呼び出しです。同じエンジンの中だけで比べてください。
+- Wasmtime では、呼び出しごとに一行を出力する計測用プログラムで `work` を動かし、行の間隔を一つのサンプルにします。これは別の成果物なので、経路も検査します。
+- 読み取りが遅れて二つの行が一度に届くと、最初の行がいつ出力されたかは分かりません。その場合は実行全体を捨て、20 回までやり直します。捨てた回数は記録に残り、20 回とも失敗すれば計測は失敗です。それより小さな遅れは検出できず、一つのサンプルが長く、次のサンプルが短くなります。呼び出しの前に毎回要求を待つ方式なら避けられますが、標準入力を読むには #638 の非同期コードが必要です。
+- Node は関数を遅延コンパイルするため、`firstRun` にはその時間が入ります。予熱の後に V8 の最適化が続く場合もあります。
+- `http` の起動時間は最初の応答までです。`firstRun` は最初のリクエスト、`steady` は同じ接続での以降のリクエストを表します。Wasmtime はリクエストごとにインスタンスを作ります。
+- 最大メモリは、計測したプロセスの値を `wait4` で読みます。エンジンの分を含みます。
+- `wasm-gc` のサイズに JavaScript ホストは含みません。コンポーネントの `Adapter` は Preview 1 のアダプター、`Wrapper` は `wit-component` が加える部分です。
+
+異なる機種の時間は比較できません。[`wasm-perf.yml`](../../.github/workflows/wasm-perf.yml) は、成功した最新の `main` の実行から配布用の CLI を取得して毎週計測し、前回の記録と比べます。手動でも開始できます。
+
+## 自己テスト
+
+```sh
+python3 -B scripts/test_bench_wasm.py
+SHIKI_BENCH_WASM_CLI=target/release/shiki python3 -B scripts/test_bench_wasm.py Live
+```
+
+一つ目は、模擬のコンパイラとエンジンを使います。二つ目は重要な失敗を本物で確認します。対象は、サイズの増加、出力の不一致、偽の経路の記録を付けたインタプリタ同梱と Preview 1 モジュール、実際のフォールバック、異常終了する拒否、ファイルのないフォールバック、記録と異なる既知の出力、対応が済んだ未対応項目、モジュールを読み込めないエンジンです。

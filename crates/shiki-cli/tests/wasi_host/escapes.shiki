@@ -1,0 +1,23 @@
+async fn main() effects { Async, Console, FileSystem } {
+  for p in ["../out", "..", "d/../f.txt", "d/../../out", "/etc/passwd", "C:/x", "C:x", "d\\g.txt", "..\\out", "", "a\0b", "f.txt\0", "//x", "/", "./f.txt", "d//g.txt", "f.txt/", "f.txt/x", "none/x"] {
+    println(format("== {}", p))
+    println(await Fs.read_text(p))
+    println(await Fs.read_bytes(p))
+    println(await Fs.exists(p))
+    println(await Fs.list(p))
+    match await Fs.metadata(p) {
+      Ok(m) => println(m.kind),
+      Err(e) => println(e),
+    }
+  }
+  for p in ["../out", "..", "d/../n", "/etc/passwd", "C:/x", "..\\out", "", "a\0b", "f.txt/x", "none/x"] {
+    println(format("== {}", p))
+    println(await Fs.write_text(p, "x"))
+    println(await Fs.append_text(p, "x"))
+    println(await Fs.replace_text(p, "x"))
+    println(await Fs.create_dir(p))
+    println(await Fs.remove(p))
+    println(await Fs.rename("f.txt", p))
+    println(await Fs.rename(p, "q"))
+  }
+}

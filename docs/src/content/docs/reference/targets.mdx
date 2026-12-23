@@ -83,6 +83,12 @@ try {
 
 WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad.shiki --target js --webgpu` でも実行できます。`js` を `wasm-gc` に変更しても同様です。`navigator.gpu` がない場合、アダプターを取得できない場合、または `shader-f64` 非対応で `F64` Tensor を使った場合は `SHK-B002` になります。精度の自動変更や再実行は行いません。CPU を使うには `shiki run examples/tensor_grad.shiki --target interpreter` を実行するか、CPU 版の対応範囲内で `--webgpu` を外して再ビルドします。Playground は CPU で動きます。このモードはプログラム実行用で、`--bindings typescript`、`--policy`、プログラム引数には対応しません。
 
+## Wasm の CPU Tensor
+
+`--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は、`map` の関数内で呼ぶ `x.exp()` などのスカラー関数と、NaN のビット列の 2 つです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
+
+行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）、CSV、自動微分は未対応で、該当箇所を示す `SHK-B001` になります。`--target wasm` は `--pipeline core` を付けないかぎり、これらを使うプログラムにインタプリタを同梱します。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
+
 ## 型付き Wasm ライブラリ
 
 入口モジュールの純粋・同期・非ジェネリックな `pub fn` が WIT の `world library` を定義します。配布版の Stage 2 は、両方のバイナリ形式に共通の、インポートのない Core Wasm と Canonical ABI の変換処理を生成します。ホストは出力前にコンポーネントを検証します。ブラウザのローダーとコンポーネントのホストは、戻り値領域を解放する前に文字列やリストをコピーします。実行には Wasm GC・関数参照・例外処理が必要です。
@@ -113,6 +119,14 @@ shiki bench main.shiki --target wasip2 --policy policy.json --iterations 10
 ```
 
 ファイル・ディレクトリの新規作成には `create_root`、名前の変更・削除には `modify_root`、`Random.bytes` には `"random": true` を指定します。ビルド時にはポリシーを検証し、ファイルのルート・環境変数の値・時計と乱数の権限は成果物に保存しません。実行・計測時にもポリシーを指定してください。単独で実行するホストでは、ディレクトリの事前オープンと権限用の環境変数を設定します。標準入出力と引数はポリシーなしで利用できます。配布用コマンドの終了状態は成功・失敗の 2 通りです。`shiki run` は Wasmtime の `cli-exit-with-code` 拡張で数値の終了コードを保ちます。[ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md) を参照してください。
+
+## WASI のファイル・ストリーム・端末
+
+`--target wasm` と `--target wasip2` は同じ実行時コードを使い、結果とエラーの文言はインタプリタと同じです。`Fs` の読み書き・一覧・一時ファイル・CSV、`Io` のストリーム、`Env`、`Clock`、`Task.sleep`、`Uuid.v4`、`Cli`、`Sys.platform` を使えます。`main` が `Err` やトラップ、`Cli.exit` で終わっても `defer` を実行し、書き込みを確定して一時ファイルを削除します。
+
+ポリシーでは `files` の `temp`、`file_limit`、`timeout_ms`、`"system": ["platform"]` も指定できます。`..`・絶対パス・バックスラッシュ・`:` を含むパスと、許可したディレクトリの外へ出るリンクは拒否します。
+
+プロセスの起動、シグナル、ホスト名・PID・作業ディレクトリ・ホームディレクトリの取得は WASI にないため、呼び出し位置を示す `SHK-B001` になります。これらの操作を囲む `Task.join` や `Task.timeout`、小文字への変換を使う `fs.glob` も使えません。操作ごとの対応と理由は [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) にまとめています。
 
 ## WASI 0.2 の HTTP ハンドラー
 
@@ -152,7 +166,9 @@ Epic #455 では各バックエンドを共有 Core IR 経路へ順次移行し�
 | `--pipeline legacy` | 既存の評価器・コード生成器で実行 | `legacy` |
 | `--pipeline core` | Core IR 経路のみ。未対応ならプログラムの副作用より前に `SHK-B001` で終了し、旧経路へは戻らない | `core` または `unsupported` |
 
-`SHIKI_PIPELINE=auto|core|legacy` でも指定でき、`--pipeline` が優先されます。`SHIKI_PIPELINE_TRACE=<path>` を設定すると、実際に動いた評価器・コード生成器の入口から 1 行の JSON（`target`、`requestedPipeline`、`actualRoute`、`reason`）がそのファイルへ追記されます。標準出力・標準エラー・`--format=json` の診断は変わりません。
+`SHIKI_PIPELINE=auto|core|legacy` でも指定でき、`--pipeline` が優先されます。`SHIKI_PIPELINE_TRACE=<path>` を設定すると、実際に動いた評価器・コード生成器の入口から 1 行の JSON（`target`、`requestedPipeline`、`actualRoute`、`reason`）がそのファイルへ追記されます。標準出力・標準エラー・`--format=json` の診断は変わりません。記録の有無や `--pipeline core` の指定によって、コンパイルに使うフロントエンドが変わることもありません。
+
+`native` 以外の記録には `frontend`・`stage2`・`events` も含めます。`stage2` は `embedded`・`external`・`absent` のいずれかです。`absent` は Stage 2 を持たない開発ビルドを示すため、その結果を Stage 2 の成果として集計しないでください。`events` には、生成の拒否、ホストコンパイラへの受け渡し、プロバイダの結合、WASI 0.2 アダプターの付与、`auto` だけに許されるフォールバック、出力したファイルを、起きた順に記録します。最初の拒否理由は `feature`・`span`・`line`・`column` にも残します。すべての事象は [ADR 0262](https://github.com/ks250206/shiki-lang/blob/main/specification/0262-pipeline-route-accounting-and-fallback-detection.md) を参照してください。
 
 Stage 2 のネイティブビルドでは経路記録に `frontend` と `requestedRoute`（`requestedPipeline` の別名）も含めます。`Json`・`Toml`・`Yaml`・`Csv` の型付きシリアライズ／デシリアライズは、実行時リフレクションやインタプリタ同梱に頼らず Stage 2 がコンパイル時に型専用のエンコーダ・デコーダを生成し、`--target native --pipeline core` で直接動作します（`Toml`・`Yaml` は事前ビルド済みの `formats` プロバイダと連携します）。直接生成した実行ファイルに `SHIKI_NATIVE_TIMINGS=1` を指定すると、プログラム入口の単調時計による開始時刻と実行時間をナノ秒で標準エラーに出力します。カウンタの取得には別途 `SHIKI_NATIVE_INSTRUMENT=1` でビルドし、`SHIKI_NATIVE_COUNTS=full` で実行します。JIT は両方を実行時に指定します。詳細行にはアロケータ要求、明示的なコピー、フレーム初期化、参照操作、Slots の生成コードの実行回数を含めます。`inline_count` は `alloc_count` のうちヘッダーと内容を 1 回の要求で確保した値（構造体、列挙型、クロージャ環境、単体の複素数、多くの短い文字列など）の数で、配列や長い文字列は 2 回の要求を使います。従来の `SHIKI_NATIVE_COUNTS=1` の出力は変わりません。時間比較には計測指定なしで作り直した実行ファイルを使ってください。単位と範囲は [ADR 0333](https://github.com/ks250206/shiki-lang/blob/main/specification/0333-native-slots-hybrid-ssa.md) を参照してください。
 
@@ -184,13 +200,13 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ⚠️ (`std.crypto`) | ⚠️ (`std.crypto`) | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
-| `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`--policy`) | ⚠️ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
-| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`Env.get`) | ⚠️ (`Env.get`) | ❌ | ❌ | ❌ | ❌ |
+| `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` のみ) | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Linux・macOS](../../guide/build/#ホスト操作とポリシー)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Linux・macOS](../../guide/build/#ホスト操作とポリシー)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Simd` と `Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。

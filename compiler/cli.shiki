@@ -280,22 +280,61 @@ fn host_requirement(pkg: Package, native: Bool) -> Option[resolve.Problem] {
   None
 }
 
+// ADR 0262. Tell the host why Stage 2 gives a program up. The host decides
+// whether to record it, so this cannot affect the build.
+async fn note(event: String, d: resolve.Problem, pkg: Package) -> Unit effects { Async, FileSystem } {
+  let detail = diagnostic(d, pkg.trace_files, pkg.trace_files[0].0, true)
+  let _ = await Fs.write_text("\0" + event, detail)
+}
+
+// The flag wins over the environment, and both default to auto.
+async fn resolved(pipeline: String) -> Result[String, String] effects { Async, FileSystem } {
+  let mut chosen = pipeline
+  if chosen == "" { chosen = await Fs.read_text("\0pipeline")? }
+  if chosen == "" { chosen = "auto" }
+  if !["auto", "core", "legacy"].contains(chosen) {
+    return Err("error: invalid SHIKI_PIPELINE")
+  }
+  Ok(chosen)
+}
+
+// Only Core generates this target. Record the refusal as the host does.
+async fn legacy_refused(action: String, target: String, webgpu: Bool) -> String effects { Async, FileSystem } {
+  let _ = await Fs.write_text("\0legacy-unsupported", target)
+  if webgpu {
+    return "SHK-B001 --webgpu requires the core pipeline"
+  }
+  "SHK-B001 --pipeline legacy is not supported for " + action + " --target " + target
+}
+
+// A library has no host fallback, so a refusal is its final route.
+async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) -> String effects { Async, FileSystem } {
+  await note("unsupported:generate", d, pkg)
+  diagnostic(d, pkg.files, entry, json)
+}
+
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
 async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
-  if host_requirement(pkg, false).is_none() {
-    return false
+  let d = match host_requirement(pkg, false) {
+    Some(d) => d,
+    None => return false,
   }
   if (await translate_host(pkg.sources)).is_err() {
     return false
   }
+  await note("rejected:requirement", d, pkg)
   (await Fs.read_text("\0host-backend")).is_ok()
 }
 
 // ADR 0310. The standalone compiler lacks this virtual host service. Ask
 // only at a compile-time boundary, before running a test or user program.
-async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
-  await prepare_handoff(d, pkg) && (await Fs.read_text("\0host-backend")).is_ok()
+async fn handoff(phase: String, d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
+  if !(await prepare_handoff(d, pkg)) {
+    return false
+  }
+  await note("rejected:" + phase, d, pkg)
+  (await Fs.read_text("\0host-backend")).is_ok()
 }
 
 async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
@@ -473,12 +512,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if has_policy && policy == "" {
     return Err("error: missing policy")
   }
-  if pipeline == "legacy" && (action != "build" || webgpu) {
+  if pipeline == "legacy" && !["build", "run", "science"].contains(action) {
     return Err("error: invalid pipeline")
   }
   if action == "science" {
     if has_policy || locked {
       return Err("error: invalid science options")
+    }
+    pipeline = await resolved(pipeline)?
+    if pipeline == "legacy" {
+      return Err(await legacy_refused(action, "gpu", false))
     }
     return await service("\0gpu-science", [pipeline].concat(args.iter().skip(1).collect()))
   }
@@ -570,7 +613,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
       Ok(c) => c,
       Err(d) => {
-        if await handoff(d, package) {
+        if await handoff("check", d, package) {
           return Ok(())
         }
         return Err(diagnostic(d, package.files, path, json))
@@ -692,12 +735,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("error: --target " + backend + " runs in-process; use shiki run or shiki test --target jit, or build --target native\nrun `shiki --help` for usage")
   }
   let native = action == "build" && backend == "native" && !bootstrap && (emit == "exe" || emit == "obj")
-  if native {
-    if pipeline == "" { pipeline = await Fs.read_text("\0pipeline")? }
-    if pipeline == "" { pipeline = "auto" }
-    if !["auto", "core", "legacy"].contains(pipeline) {
-      return Err("error: invalid SHIKI_PIPELINE")
+  // Only Core inspection and the bootstrap have no pipeline to choose.
+  if native || !bootstrap && (action == "run" || action == "build" && backend != "native") {
+    pipeline = await resolved(pipeline)?
+    let core_only = webgpu || backend == "wasip2" || action == "build" && ["component", "wit", "browser", "gpu"].contains(backend)
+    if pipeline == "legacy" && core_only {
+      return Err(await legacy_refused(action, backend, webgpu))
     }
+  }
+  if native {
     let output = out.to_lower()
     if output.ends_with(".o") || output.ends_with(".obj") { emit = "obj" }
   } else if explain || release || pipeline == "legacy" {
@@ -743,8 +789,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     // Hashing the entire compiler for an import cache lookup costs more
     // than parsing a small library. Reuse the syntax from gather directly.
-    let checked = component.checked(pkg.sources, pkg.parsed).map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?
-    let description = component.describe(checked).map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?
+    let checked = match component.checked(pkg.sources, pkg.parsed) { Ok(c) => c, Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    let description = match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) }
     let mut hex = ""
     if backend != "wit" {
       let layout = (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?
@@ -765,7 +811,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         }
       }
-      hex = wasmgc.hex(result.map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?)
+      hex = match result { Ok(bytes) => wasmgc.hex(bytes), Err(d) => return Err(await refused(d, pkg, entry, json)) }
     }
     return (await service("\0component", [backend, out, description, hex, json.to_string()])).map_err(fn(e: String) { "SHK-B001 " + e })
   }
@@ -820,9 +866,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if native && (await prepare_handoff(d, pkg)) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
-        if !native && !device && (await handoff(d, pkg)) {
+        if !native && !device && (await handoff("check", d, pkg)) {
           return Ok(())
         }
+        if webgpu { await note("unsupported:check", d, pkg) }
         return Err(diagnostic(d, pkg.files, entry, json))
       },
     }
@@ -944,7 +991,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           match core_js.configured(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, trace_files, disabled) {
             Ok(value) => value,
             Err(e) => {
-              if await handoff(e, pkg) {
+              if await handoff("generate", e, pkg) {
                 return Ok(())
               }
               return Err(diagnostic(e, pkg.files, entry, json))
@@ -952,7 +999,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         },
         Err(d) => {
-          if await handoff(d, pkg) {
+          if await handoff("generate", d, pkg) {
             return Ok(())
           }
           return Err(diagnostic(d, pkg.files, entry, json))
@@ -970,7 +1017,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           match retry {
             Ok(value) => value,
             Err(e) => {
-              if await handoff(e, pkg) {
+              if await handoff("generate", e, pkg) {
                 return Ok(())
               }
               return Err(diagnostic(e, pkg.files, entry, json))
@@ -978,7 +1025,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         },
         Err(d) => {
-          if await handoff(d, pkg) {
+          if await handoff("generate", d, pkg) {
             return Ok(())
           }
           return Err(diagnostic(d, pkg.files, entry, json))
@@ -1029,19 +1076,24 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if native && (await prepare_handoff(d, pkg)) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
-        if !native && !device && (await handoff(d, pkg)) {
+        if !native && !device && (await handoff("generate", d, pkg)) {
           return Ok(())
         }
+        if webgpu { await note("unsupported:generate", d, pkg) }
         return Err(diagnostic(d, pkg.files, entry, json))
       },
     }
     if webgpu {
-      let report = fn(d: resolve.Problem) { diagnostic(d, files, entry, json) }
-      let p = core_opt.optimize(program, disabled).map_err(report)?
-      let (bytes, host) = if backend == "js" {
-        ([], core_js.web_program(p).map_err(report)?)
-      } else {
-        wasmgc.web_program(p).map_err(report)?
+      let generate = fn() -> Result[(Array[Int], String), resolve.Problem] {
+        let p = core_opt.optimize(program, disabled)?
+        if backend == "js" { Ok(([], core_js.web_program(p)?)) } else { wasmgc.web_program(p) }
+      }
+      let (bytes, host) = match generate() {
+        Ok(output) => output,
+        Err(d) => {
+          await note("unsupported:generate", d, pkg)
+          return Err(diagnostic(d, files, entry, json))
+        },
       }
       return await service("\0webgpu", [backend, out, wasmgc.hex(bytes), host, json.to_string(), pipeline])
     }

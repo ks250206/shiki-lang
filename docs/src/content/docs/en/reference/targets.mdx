@@ -83,6 +83,12 @@ try {
 
 For Node.js 24.2+ with a WebGPU provider, use `shiki run examples/tensor_grad.shiki --target js --webgpu` or substitute `wasm-gc`. A missing `navigator.gpu`, a null adapter, or an `F64` Tensor without `shader-f64` produces `SHK-B002`. There is no implicit precision change or automatic retry. To run on CPU, use `shiki run examples/tensor_grad.shiki --target interpreter` or rebuild without `--webgpu` where the CPU backend supports the program. Playground runs on CPU. This mode takes a program entry point and does not support `--bindings typescript`, `--policy`, or guest arguments.
 
+## CPU tensors on Wasm
+
+`--target wasm-gc`, `wasm` and `wasip2` generate CPU tensors directly for `F16`, `BF16`, `F32` and `F64`. Constructors, arithmetic with tensors and scalars, `map`, activations, reductions, `softmax`, matrix products, `solve` and `least_squares` match the interpreter bit for bit, with two exceptions: scalar functions such as `x.exp()` that a `map` callback calls, and the bits of a NaN. Arithmetic that produces a NaN gives a NaN on every target, but the Wasm engine chooses its sign and payload. Operations that only move elements, and rounding to `F16` or `BF16`, keep the bits of an existing NaN. Each operation computes in `F64` and rounds once when it stores an element. Reductions such as `sum()` return `F64` and do not round between steps, even for `F32` tensors.
+
+Factorizations (`inverse`, `determinant`, `lu`, `cholesky`, `eigh`, `svd`), CSV and automatic differentiation are not supported yet. They report `SHK-B001` at the call. Without `--pipeline core`, `--target wasm` bundles the interpreter for programs that use them. [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) has the full support table.
+
 ## Typed Wasm libraries
 
 The entry module's pure, synchronous, non-generic `pub fn` declarations define the WIT world `library`. The embedded Stage 2 compiler generates the same import-free Core Wasm and Canonical ABI wrappers for both binary targets. The host validates the component before writing the output. The browser loader and the component host copy strings and lists before post-return. Execution requires Wasm GC, function references and exceptions.
@@ -113,6 +119,14 @@ An example `policy.json` grants read access to an existing directory relative to
 ```
 
 Use `create_root` for new files and directories, `modify_root` for rename and removal, and `"random": true` for `Random.bytes`. Build checks a supplied policy. File roots, environment values and clock and random permissions stay outside the artifact. Pass the policy again to run or bench. A standalone runtime must supply its own preopens and grant variables. Standard streams and arguments are available without a policy. Published commands report success or failure. `shiki run` preserves numeric exit codes through Wasmtime's `cli-exit-with-code` extension. See [ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md).
+
+## Files, streams and terminals on WASI
+
+`--target wasm` and `--target wasip2` share one runtime, so results and error messages match the interpreter. Programs can use `Fs` for reading, writing, listing, temporary entries and CSV, `Io` streams, `Env`, `Clock`, `Task.sleep`, `Uuid.v4`, `Cli` and `Sys.platform`. If `main` ends with `Err`, a trap or `Cli.exit`, the runtime still runs `defer`, flushes the writers and removes temporary entries.
+
+The policy also accepts `temp` in `files`, `file_limit`, `timeout_ms` and `"system": ["platform"]`. Paths that are absolute or contain `..`, a backslash or `:` are rejected, and so are links that leave the granted directory.
+
+WASI cannot start processes, deliver signals or report the host name, PID, working directory or home directory. These calls are `SHK-B001` at their position. So are `Task.join` and `Task.timeout` around host operations, and `fs.glob`, which needs lowercase conversion. [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) lists each operation with the reason.
 
 ## Serve a WASI 0.2 HTTP component
 
@@ -152,7 +166,9 @@ Epic #455 moves each backend onto the shared Core IR one target at a time. So th
 | `--pipeline legacy` | Runs the existing evaluator or code generator | `legacy` |
 | `--pipeline core` | Core IR only. When unsupported, exits with `SHK-B001` before any program side effect and never falls back | `core` or `unsupported` |
 
-`SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged.
+`SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged. Neither the trace nor `--pipeline core` changes which frontend compiles the program.
+
+Records for targets other than `native` also have `frontend`, `stage2` and `events`. `stage2` is `embedded`, `external` or `absent`. `absent` means a development build without a Stage 2 compiler, so do not count its results as Stage 2 output. `events` lists, in order, each refusal, the handoff to the host compiler, provider linking, the WASI 0.2 adapter, a fallback that only `auto` permits, and the published file. The first refusal is also copied to `feature`, `span`, `line` and `column`. See [ADR 0262](https://github.com/ks250206/shiki-lang/blob/main/specification/0262-pipeline-route-accounting-and-fallback-detection.md) for every event.
 
 For Stage 2 native builds the trace also records `frontend` and `requestedRoute` (an alias of `requestedPipeline`). Typed `Json`, `Toml`, `Yaml`, and `Csv` serializers and deserializers are generated at compile time per concrete type in Stage 2 and run directly under `--target native --pipeline core` without runtime reflection or a bundled interpreter (`Toml` and `Yaml` link the prebuilt `formats` provider archive on demand). To measure execution, set `SHIKI_NATIVE_TIMINGS=1` when running a direct native executable. It writes the monotonic start and duration of the program entry point in nanoseconds to stderr. For a separate counter run, build with `SHIKI_NATIVE_INSTRUMENT=1` and run with `SHIKI_NATIVE_COUNTS=full`. The same flags work together on JIT runs. The extended line includes allocator requests, explicit copies, frame initialization, reference counts, and generated Slots operations. `inline_count` is the part of `alloc_count` whose header and contents share one request (structs, enums, closure environments, standalone complex numbers, most short strings and similar values); arrays and long strings use two requests. The ordinary `SHIKI_NATIVE_COUNTS=1` output is unchanged. Use a fresh build without instrumentation for timing. See [ADR 0333](https://github.com/ks250206/shiki-lang/blob/main/specification/0333-native-slots-hybrid-ssa.md) for units and scope.
 
@@ -184,13 +200,13 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ⚠️ (`std.crypto`) | ⚠️ (`std.crypto`) | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
-| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`--policy`) | ⚠️ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
-| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`Env.get`) | ⚠️ (`Env.get`) | ❌ | ❌ | ❌ | ❌ |
+| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.

@@ -1,0 +1,32 @@
+;; Core module in the shape a Shiki backend would hand to wit-component: a
+;; stackless `run` that waits 10 ms through the async ABI, with a GC frame.
+(module
+  (import "wasi:clocks/monotonic-clock@0.3.0" "[async-lower]wait-for"
+    (func $wait-for (param i64) (result i32)))
+  (import "[export]wasi:cli/run@0.3.0" "[task-return]run" (func $task.return (param i32)))
+  (import "$root" "[waitable-set-new]" (func $set.new (result i32)))
+  (import "$root" "[waitable-set-drop]" (func $set.drop (param i32)))
+  (import "$root" "[waitable-join]" (func $join (param i32 i32)))
+  (import "$root" "[subtask-drop]" (func $subtask.drop (param i32)))
+  (type $frame (struct (field $set i32) (field $timer i32)))
+  (global $frame (mut (ref null $frame)) (ref.null $frame))
+  (memory (export "memory") 1)
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "[async-lift]wasi:cli/run@0.3.0#run") (result i32)
+    (local $status i32) (local $set i32)
+    (local.set $status (call $wait-for (i64.const 10000000)))
+    (if (i32.ne (i32.and (local.get $status) (i32.const 15)) (i32.const 1)) (then unreachable))
+    (local.set $set (call $set.new))
+    (call $join (i32.shr_u (local.get $status) (i32.const 4)) (local.get $set))
+    (global.set $frame
+      (struct.new $frame (local.get $set) (i32.shr_u (local.get $status) (i32.const 4))))
+    (i32.or (i32.const 2) (i32.shl (local.get $set) (i32.const 4))))
+  (func (export "[callback][async-lift]wasi:cli/run@0.3.0#run") (param $event i32) (param $handle i32) (param $code i32) (result i32)
+    (if (i32.ne (local.get $event) (i32.const 1 (; SUBTASK ;))) (then unreachable))
+    (if (i32.ne (local.get $handle) (struct.get $frame $timer (global.get $frame))) (then unreachable))
+    (if (i32.ne (local.get $code) (i32.const 2 (; RETURNED ;))) (then unreachable))
+    (call $subtask.drop (local.get $handle))
+    (call $set.drop (struct.get $frame $set (global.get $frame)))
+    (global.set $frame (ref.null $frame))
+    (call $task.return (i32.const 0))
+    (i32.const 0)))

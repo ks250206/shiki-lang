@@ -26,31 +26,8 @@ fn reply(result: Result<(), Diagnostic>, sources: &[(String, String)], json: boo
     answer
 }
 
-pub(super) fn trace(command: &str, flag: &str, target: &str) {
-    use std::io::Write;
-    let Some(path) = std::env::var_os("SHIKI_PIPELINE_TRACE") else {
-        return;
-    };
-    let default = std::env::var("SHIKI_PIPELINE").unwrap_or_default();
-    let requested = if !flag.is_empty() {
-        flag
-    } else if default.is_empty() {
-        "auto"
-    } else {
-        &default
-    };
-    let event = serde_json::json!({"schemaVersion":1,"command":command,"target":target,"requestedPipeline":requested,"actualRoute":"core","route":"core","frontend":"stage2","reason":null});
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{event}");
-    }
-}
-
 pub(super) fn gpu_service(args: &[&str]) -> io::Result<Vec<String>> {
-    let [bytes, action, out, json, flag] = args else {
+    let [bytes, action, out, json, _] = args else {
         return Err(io::Error::other("invalid GPU invocation"));
     };
     let input = crate::core_bin::decode(bytes.as_bytes()).map_err(io::Error::other)?;
@@ -67,13 +44,10 @@ pub(super) fn gpu_service(args: &[&str]) -> io::Result<Vec<String>> {
         input.core,
         (!out.is_empty()).then(|| std::path::Path::new(out)),
         super::gpu_link::stage,
-        || trace(action, flag, "gpu"),
+        || super::stage2_route(Some("gpu"), "core", None),
     );
     #[cfg(not(feature = "gpu"))]
-    let result = {
-        let _ = flag;
-        Err(unsupported("GPU support requires the gpu feature"))
-    };
+    let result = Err(unsupported("GPU support requires the gpu feature"));
     Ok(reply(result, &input.sources, *json == "true"))
 }
 
@@ -124,7 +98,7 @@ pub fn gpu_science(seed: u64) -> Result<(String, f64), Diagnostic> {
 }
 
 pub(super) fn science_service(args: &[&str]) -> io::Result<Vec<String>> {
-    let Some((flag, options)) = args.split_first() else {
+    let Some((_, options)) = args.split_first() else {
         return Err(io::Error::other("missing GPU options"));
     };
     let mut seed = 42u64;
@@ -144,7 +118,7 @@ pub(super) fn science_service(args: &[&str]) -> io::Result<Vec<String>> {
     }
     #[cfg(not(feature = "gpu"))]
     {
-        let _ = (seed, flag);
+        let _ = seed;
         Ok(reply(
             Err(unsupported(
                 "unsupported science backend or missing gpu feature",
@@ -155,7 +129,7 @@ pub(super) fn science_service(args: &[&str]) -> io::Result<Vec<String>> {
     }
     #[cfg(feature = "gpu")]
     {
-        trace("science", flag, "gpu");
+        super::stage2_route(Some("gpu"), "core", None);
         let (device, max) = match gpu_science(seed) {
             Ok(x) => x,
             Err(d) => return Ok(reply(Err(d), &[], json)),

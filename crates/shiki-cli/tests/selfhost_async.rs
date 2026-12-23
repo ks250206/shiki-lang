@@ -148,6 +148,11 @@ fn coroutines_match_the_interpreter() {
         let expected = reference(dir, name);
         let actual = native(dir, &exe, false);
         same(name, &actual, &expected);
+        if *name == "select_cleanup" {
+            // Both runs could agree on a missing cleanup.
+            assert_eq!(text(&actual.stdout), "loser defer\n(0, 1)\nmain done\n");
+            assert_eq!(actual.status.code(), Some(0), "{name} status");
+        }
         let counted = native(dir, &exe, true);
         let [alloc, free, retain, release] = counts(&text(&counted.stderr));
         assert_eq!(alloc, free, "{name}: {}", text(&counted.stderr));

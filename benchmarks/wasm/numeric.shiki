@@ -1,0 +1,14 @@
+// A logistic map in F64 and a checked Int recurrence. No allocation in the loop.
+fn work() -> Int {
+  let mut x = 0.5
+  let mut n = 1
+  let mut above = 0
+  for i in 0..<200000 {
+    x = 3.75 * x * (1.0 - x)
+    n = (n * 48271 + i) % 2147483647
+    if x > 0.5 { above += 1 }
+  }
+  n + above
+}
+
+fn main() effects { Console } { println(work()) }

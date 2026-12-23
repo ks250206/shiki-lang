@@ -44,7 +44,7 @@ The sole export `main() -> i32` for a Unit entry returns zero. Three imports in 
 
 - `print(i32 op, i32 kind, i64 value)` writes synchronously. Operations 0/1/2 are print, println and eprintln. Kinds 0/1/2 are Int, Bool and Unit. Node receives i64 as BigInt.
 - `frame(i32 site) -> i32` pushes a caller site or pops on -1 and returns the active edge count. Before a direct Wasm call, reaching 10,000 edges raises SHK-R005 at the attempted callee's definition. The CLI worker reserves a 256 MiB stack.
-- `trap(i32 site)` terminates execution. The read-only `shiki.sites` custom section contains JSON tuples of display name, file index, original start and end byte offsets, code and message. A trap reports the fault followed by caller sites from innermost outward. SHK-R001 and SHK-R002 cover arithmetic. Explicit Core traps preserve codes and messages including SHK-R003 and SHK-R004.
+- `trap(i32 site)` terminates execution. The read-only `shiki.sites` custom section contains JSON tuples of display name, file index, original start and end byte offsets, code and message. The file index is null for library code without a source position (#645); the CLI and the packaged Stage 2 host then report the nearest caller that has one, or only the file if none does. A trap reports the fault followed by caller sites from innermost outward. SHK-R001 and SHK-R002 cover arithmetic. Explicit Core traps preserve codes and messages including SHK-R003 and SHK-R004.
 
 The Node worker writes the report to a private temporary file separate from Console streams. Rust skips synthetic locations, applies the usual 32-frame diagnostic limit and omitted count, maps origins and uses the existing text and JSON formatters. Start a fresh host stack per run.
 

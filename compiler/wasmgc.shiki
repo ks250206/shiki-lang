@@ -15,6 +15,7 @@ import ir
 import core_opt
 import dump
 import verify
+import wasi_host
 import hir
 import lower
 import mono
@@ -36,6 +37,7 @@ const VALUE_DEPTH_LIMIT: Int = 100000
 const MIN: Int = -9223372036854775808
 const PRELUDE: String = "std::wasmgc_prelude"
 const QUANTITY: String = "@quantity:"
+const TENSOR_DTYPES: Array[String] = ["F16", "BF16", "F32", "F64"]
 
 pub struct Unsupported {
   pub span: ir.Span,
@@ -390,10 +392,11 @@ fn pairs(p: ir.Program, t: ir.Ty) -> Bool {
 
 fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Table, Val), Unsupported] {
   if let ir.Ty.Tensor(dtype, _) = ty {
-    if dtype == "F64" || dtype == "F32" {
-      let (t, carrier) = intern(p, start, ir.Ty.Array(ir.Ty.F64), span)?
-      return Ok((Table { indices: t.indices.insert(key(ty), index_of(t, ir.Ty.Array(ir.Ty.F64))), ..t }, carrier))
+    if !TENSOR_DTYPES.contains(dtype) {
+      return Err(unsupported(span, "tensor element type " + dtype))
     }
+    let (t, carrier) = intern(p, start, ir.Ty.Array(ir.Ty.F64), span)?
+    return Ok((Table { indices: t.indices.insert(key(ty), index_of(t, ir.Ty.Array(ir.Ty.F64))), ..t }, carrier))
   }
   if let Some(x) = value(start, ty) {
     return Ok((start, x))
@@ -405,7 +408,6 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   let mut t = Table { indices: reserved.indices.insert(key(ty), i), ..reserved }
   let env = Val.AnyStruct
   let inner = match ty {
-    ir.Ty.Tensor(_, _) => return Err(unsupported(span, "tensor")),
     ir.Ty.Never => return Err(unsupported(span, "uninhabited or unresolved type")),
     ir.Ty.Param(_) => return Err(unsupported(span, "uninhabited or unresolved type")),
     // Array storage is physically mutable so `Concat`, `Update`, `Push`
@@ -668,6 +670,8 @@ pub struct Extra {
   pub syscalls: Array[String],
   pub diagnostics: Array[(ir.Span, String, String)],
   pub captures: Bool,
+  // Some printer formats a float.
+  pub floats: Bool,
   // Type entries after the recursive group, and how many.
   pub types: Array[Int],
   pub type_count: Int,
@@ -1283,7 +1287,13 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       if b.x.wasi && ["Cli.exit", "Process.exit"].contains(b.p.operations[id].item.name) {
         b = put(get(b, args[0]), [i64c(255), I64_GT_U, IF])
         b = put(trap(b, span, "SHK-R011", "exit code must be 0..255"), [END])
-        return Ok(put(get(b, args[0]), [I32_WRAP, call(1), UNREACHABLE]))
+        // ADR 0209. Unwind like a trap, so every `defer` runs. The first
+        // exit or trap decides the status; wasi_start ends the process.
+        b = put(b, [word(124), I32_EQZ, IF, i32c(EXIT)])
+        return Ok(put(get(b, args[0]), [I32_WRAP, i32c(1), I32_ADD, STORE32, assign_word(124, 1), END, THROW0]))
+      }
+      if b.x.wasi && b.p.operations[id].item.name.starts_with("$wasi.") {
+        return wasi_primitive(b, b.p.operations[id].item.name.split_once(".").unwrap().1, args, ty, span)
       }
       if b.x.wasi && console_kind(b.p.operations[id].item.name).is_none() {
         return wasi_effect(b, b.p.operations[id].item.name, args, ty, span)
@@ -1304,42 +1314,15 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
     ir.Op.Intrinsic(name, xs) => {
-      // minNum/maxNum: raw Wasm min/max propagate a single NaN.
-      // Keep their signed-zero semantics when both operands are numbers.
+      // As in basics.rs: a NaN yields the other operand and a tie, such as
+      // two signed zeros, the receiver. Raw Wasm min/max do neither.
       if name == "f64.min" || name == "f64.max" {
-        let a = xs[0]
-        let z = xs[1]
-        b = put(get(get(b, a), a), [[0x62, 0x04, 0x7c]])
-        b = put(get(b, z), [ELSE])
-        b = put(get(get(b, z), z), [[0x62, 0x04, 0x7c]])
-        b = put(get(b, a), [ELSE])
-        return Ok(put(get(get(b, a), z), [[if name == "f64.min" { 0xa4 } else { 0xa5 }], END, END]))
+        b = get(get(b, xs[1]), xs[0])
+        b = put(get(get(b, xs[0]), xs[0]), [F64_NE])
+        return Ok(put(get(get(b, xs[1]), xs[0]), [if name == "f64.min" { F64_LT } else { F64_GT }, I32_OR, SELECT]))
       }
-      if name == "tensor.data" || name == "tensor.reshape" {
-        return Ok(get(b, xs[0]))
-      }
-      if name == "tensor.shape" {
-        if let ir.Ty.Tensor(_, axes) = local_ty(b, xs[0]) {
-          for axis in axes { b = put(b, [i64c(axis)]) }
-          return Ok(put(b, [gc(0x08), uleb(index_of(b.t, ty)), uleb(axes.len())]))
-        }
-      }
-      if name == "tensor.from_array" {
-        if let ir.Ty.Tensor(dtype, axes) = ty {
-          let mut count = 1
-          for axis in axes { count *= axis }
-          b = put(get(b, xs[0]), [ARRAY_LEN, i32c(count), I32_NE, IF])
-          b = put(trap(b, span, "SHK-R008", "tensor element count mismatch"), [END])
-          if dtype == "F64" {
-            return Ok(get(b, xs[0]))
-          }
-          let arr = index_of(b.t, ty)
-          let ref_ty = value_of(b.t, ty)
-          let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
-          let code = flat([raw_get(0), ARRAY_LEN, array_new_default(arr), lset(1), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(1), raw_get(2), raw_get(0), raw_get(2), array_get(arr), [0xb6, 0xbb], array_set(arr), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(1), AS_NON_NULL, END])
-          let (next, helper) = add_helper(x, sig, [(1, nullable(ref_ty)), (1, Val.I32)], code)
-          return Ok(put(get(Body { x: next, ..b }, xs[0]), [call(helper)]))
-        }
+      if name.starts_with("tensor.") {
+        return tensor_op(b, name.substring(7, name.len()).unwrap(), xs, ty, span)
       }
       if b.x.library {
         if let Some((width, op)) = ir.component_integer(name) {
@@ -1491,10 +1474,564 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
   Ok(b)
 }
 
+// ---- dense tensors (ADR 0338, #645) ----------------------------------------
+// A tensor is its row-major Array[F64]. Every lane of a narrow dtype already
+// lies on that dtype's grid. As in tensor.rs and dense.c, a kernel computes in
+// F64 and rounds once per stored lane. Reductions stay one left-to-right F64
+// chain, so F32 sums do not round between steps. The loops are scalar.
+// Shapes are helper operands, so all shapes of one dtype share a helper.
+
+const F64_LE: Array[Int] = [0x65]
+const F64_GE: Array[Int] = [0x66]
+const F64_LT: Array[Int] = [0x63]
+const F64_GT: Array[Int] = [0x64]
+const F64_EQ: Array[Int] = [0x61]
+const F64_NE: Array[Int] = [0x62]
+const F64_ABS: Array[Int] = [0x99]
+const F64_NEG: Array[Int] = [0x9a]
+const F64_SQRT: Array[Int] = [0x9f]
+const F64_COPYSIGN: Array[Int] = [0xa6]
+const F64_OF_I32: Array[Int] = [0xb7]
+const F64_FROM_BITS: Array[Int] = [0xbf]
+const IF_F64: Array[Int] = [0x04, 0x7c]
+const SELECT: Array[Int] = [0x1b]
+const I32_MUL: Array[Int] = [0x6c]
+const I32_DIV_U: Array[Int] = [0x6e]
+const I32_REM_U: Array[Int] = [0x70]
+const I32_SHR_U: Array[Int] = [0x76]
+const I32_LT_S: Array[Int] = [0x48]
+const I32_GT_S: Array[Int] = [0x4a]
+const NEGATIVE_INFINITY: Int = -4503599627370496
+const INFINITY: Int = 9218868437227405312
+const NAN: Int = 9221120237041090560
+
+fn fadd(a: Array[Int], b: Array[Int]) -> Array[Int] { flat([a, b, [0xa0]]) }
+fn fsub(a: Array[Int], b: Array[Int]) -> Array[Int] { flat([a, b, [0xa1]]) }
+fn fmul(a: Array[Int], b: Array[Int]) -> Array[Int] { flat([a, b, [0xa2]]) }
+fn fdiv(a: Array[Int], b: Array[Int]) -> Array[Int] { flat([a, b, [0xa3]]) }
+fn iadd(a: Array[Int], b: Array[Int]) -> Array[Int] { flat([a, b, I32_ADD]) }
+fn imul(a: Array[Int], b: Array[Int]) -> Array[Int] { flat([a, b, I32_MUL]) }
+
+fn when(test: Array[Int], body: Array[Int]) -> Array[Int] { flat([test, IF, body, END]) }
+
+// for i in from..<end { body }, with an unsigned Int32 local.
+fn each(i: Int, from: Array[Int], end: Array[Int], body: Array[Int]) -> Array[Int] {
+  flat([from, lset(i), BLOCK, LOOP, raw_get(i), end, I32_GE_U, br_if(1), body, raw_get(i), i32c(1), I32_ADD, lset(i), br(0), END, END])
+}
+
+// c0 + z * (c1 + z * (...))
+fn horner(z: Array[Int], cs: Array[F64]) -> Array[Int] {
+  let mut k = cs.len() - 1
+  let mut out = fp(cs[k])
+  while k > 0 {
+    k -= 1
+    out = fadd(fp(cs[k]), fmul(z, out))
+  }
+  out
+}
+
+fn high_word(x: Array[Int]) -> Array[Int] { flat([x, I64_REINTERPRET, i64c(32), I64_SHR_U, I32_WRAP]) }
+// 2^k for a normal exponent.
+fn power_of_two(k: Array[Int]) -> Array[Int] { flat([i32c(1023), k, I32_ADD, [0xac], i64c(52), I64_SHL, F64_FROM_BITS]) }
+
+// One helper per name.
+fn tensor_helper(b: Body, name: String, params: Array[Val], result: Array[Val], locals: Array[(Int, Val)], code: Array[Int]) -> (Body, Int) {
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let (x, sig) = add_type(b.x, func_type(params, result))
+  let (next, id) = add_helper(x, sig, locals, code)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
+}
+
+// ADR 0135: the FreeBSD msun (fdlibm) functions of fmath.rs, operation by
+// operation, so a tensor lane has the interpreter's bits. (The scalar `series`
+// above is an approximation.) They keep the notice of their source:
+//
+// ====================================================
+// Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+fn msun_reduce() -> Array[Int] {
+  // Locals 1..3: high word of |x|, sign, k. Locals 4 and 5: hi and lo.
+  let x = raw_get(0)
+  let k = flat([raw_get(3), F64_OF_I32])
+  flat([raw_get(1), i32c(0x3ff0a2b2), I32_GE_U, IF,
+    fadd(fmul(fp(1.4426950408889634), x), flat([fp(-0.5), fp(0.5), raw_get(2), SELECT])), [0xfc, 2], lset(3),
+    ELSE, i32c(1), raw_get(2), I32_SUB, raw_get(2), I32_SUB, lset(3), END,
+    fsub(x, fmul(k, fp(0.6931471803691238))), lset(4), fmul(k, fp(1.9082149292705877e-10)), lset(5),
+    fsub(raw_get(4), raw_get(5)), lset(0)])
+}
+
+fn msun_split() -> Array[Int] {
+  flat([high_word(raw_get(0)), ltee(1), i32c(31), I32_SHR_U, lset(2), raw_get(1), i32c(0x7fffffff), I32_AND, lset(1)])
+}
+
+fn msun_scalbn() -> Array[Int] {
+  let y = raw_get(0)
+  let n = raw_get(1)
+  let up = when(flat([n, i32c(1023), I32_GT_S]), flat([fmul(y, double(0x7fe0000000000000)), lset(0), n, i32c(1023), I32_SUB, lset(1)]))
+  let down = when(flat([n, i32c(-1022), I32_LT_S]), flat([fmul(y, double(0x0360000000000000)), lset(0), n, i32c(969), I32_ADD, lset(1)]))
+  flat([up, up, when(flat([n, i32c(1023), I32_GT_S]), flat([i32c(1023), lset(1)])), down, down, when(flat([n, i32c(-1022), I32_LT_S]), flat([i32c(-1022), lset(1)])), fmul(y, power_of_two(n)), END])
+}
+
+fn msun_exp(scalbn: Int) -> Array[Int] {
+  let x = raw_get(0)
+  let hx = raw_get(1)
+  let hi = raw_get(4)
+  let lo = raw_get(5)
+  let xx = raw_get(6)
+  let c = raw_get(7)
+  let extreme = flat([when(flat([x, x, F64_NE]), flat([x, RETURN])),
+    when(flat([x, fp(709.782712893384), F64_GT]), flat([fmul(x, double(0x7fe0000000000000)), RETURN])),
+    when(flat([x, fp(-745.1332191019411), F64_LT]), flat([fp(0.0), RETURN]))])
+  flat([msun_split(), when(flat([hx, i32c(0x4086232b), I32_GE_U]), extreme),
+    hx, i32c(0x3fd62e42), I32_GT_U, IF, msun_reduce(), ELSE,
+    hx, i32c(0x3e300000), I32_GT_U, IF, x, lset(4), ELSE, fadd(fp(1.0), x), RETURN, END, END,
+    fmul(x, x), lset(6),
+    fsub(x, fmul(xx, horner(xx, [0.16666666666666602, -0.0027777777777015593, 6.613756321437934e-05, -1.6533902205465252e-06, 4.1381367970572385e-08]))), lset(7),
+    fadd(fp(1.0), fadd(fsub(fdiv(fmul(x, c), fsub(fp(2.0), c)), lo), hi)), raw_get(3), call(scalbn), END])
+}
+
+fn msun_expm1() -> Array[Int] {
+  let x = raw_get(0)
+  let hx = raw_get(1)
+  let sign = raw_get(2)
+  let k = raw_get(3)
+  let c = raw_get(6)
+  let t = raw_get(7)
+  let hfx = raw_get(8)
+  let hxs = raw_get(9)
+  let r1 = raw_get(10)
+  let e = raw_get(11)
+  let scale = raw_get(12)
+  let y = raw_get(13)
+  let uf = power_of_two(flat([i32c(0), k, I32_SUB]))
+  let extreme = flat([when(flat([x, x, F64_NE]), flat([x, RETURN])), when(sign, flat([fp(-1.0), RETURN])),
+    when(flat([x, fp(709.782712893384), F64_GT]), flat([fmul(x, double(0x7fe0000000000000)), RETURN]))])
+  flat([msun_split(), when(flat([hx, i32c(0x4043687a), I32_GE_U]), extreme),
+    hx, i32c(0x3fd62e42), I32_GT_U, IF, msun_reduce(), fsub(fsub(raw_get(4), x), raw_get(5)), lset(6),
+    ELSE, when(flat([hx, i32c(0x3c900000), I32_LT_U]), flat([x, RETURN])), END,
+    fmul(fp(0.5), x), lset(8), fmul(x, hfx), lset(9),
+    horner(hxs, [1.0, -0.03333333333333313, 0.0015873015872548146, -7.93650757867488e-05, 4.008217827329362e-06, -2.0109921818362437e-07]), lset(10),
+    fsub(fp(3.0), fmul(r1, hfx)), lset(7),
+    fmul(hxs, fdiv(fsub(r1, t), fsub(fp(6.0), fmul(x, t)))), lset(11),
+    when(flat([k, I32_EQZ]), flat([fsub(x, fsub(fmul(x, e), hxs)), RETURN])),
+    fsub(fsub(fmul(x, fsub(e, c)), c), hxs), lset(11),
+    when(flat([k, i32c(-1), I32_EQ]), flat([fsub(fmul(fp(0.5), fsub(x, e)), fp(0.5)), RETURN])),
+    when(flat([k, i32c(1), I32_EQ]), flat([when(flat([x, fp(-0.25), F64_LT]), flat([fmul(fp(-2.0), fsub(e, fadd(x, fp(0.5)))), RETURN])),
+      fadd(fp(1.0), fmul(fp(2.0), fsub(x, e))), RETURN])),
+    power_of_two(k), lset(12),
+    when(flat([k, i32c(56), I32_GT_U]), flat([fadd(fsub(x, e), fp(1.0)), lset(13),
+      k, i32c(1024), I32_EQ, IF_F64, fmul(fmul(y, fp(2.0)), double(0x7fe0000000000000)), ELSE, fmul(y, scale), END, fp(1.0), [0xa1], RETURN])),
+    k, i32c(20), I32_LT_S, IF_F64, fmul(fadd(fsub(x, e), fsub(fp(1.0), uf)), scale),
+    ELSE, fmul(fadd(fsub(x, fadd(e, uf)), fp(1.0)), scale), END, END])
+}
+
+fn msun_log() -> Array[Int] {
+  let x = raw_get(0)
+  let hx = raw_get(1)
+  let f = raw_get(3)
+  let hfsq = raw_get(4)
+  let s = raw_get(5)
+  let z = raw_get(6)
+  let w = raw_get(7)
+  let dk = flat([raw_get(2), F64_OF_I32])
+  let small = flat([when(flat([x, fp(0.0), F64_EQ]), flat([double(NEGATIVE_INFINITY), RETURN])),
+    when(flat([hx, i32c(31), I32_SHR_U]), flat([double(NAN), RETURN])),
+    i32c(-54), lset(2), fmul(x, double(0x4350000000000000)), ltee(0), high_word([]), lset(1)])
+  flat([high_word(x), lset(1),
+    hx, i32c(0x00100000), I32_LT_U, hx, i32c(31), I32_SHR_U, I32_OR, IF, small, ELSE,
+    when(flat([hx, i32c(0x7ff00000), I32_GE_U]), flat([x, RETURN])), when(flat([x, fp(1.0), F64_EQ]), flat([fp(0.0), RETURN])), END,
+    hx, i32c(0x3ff00000 - 0x3fe6a09e), I32_ADD, ltee(1), i32c(20), I32_SHR_U, i32c(1023), I32_SUB, raw_get(2), I32_ADD, lset(2),
+    hx, i32c(0xfffff), I32_AND, i32c(0x3fe6a09e), I32_ADD, I64_EXTEND_U, i64c(32), I64_SHL, x, I64_REINTERPRET, i64c(0xffffffff), [0x83, 0x84], F64_FROM_BITS, lset(0),
+    fsub(x, fp(1.0)), lset(3), fmul(fmul(fp(0.5), f), f), lset(4), fdiv(f, fadd(fp(2.0), f)), lset(5), fmul(s, s), lset(6), fmul(z, z), lset(7),
+    fmul(z, horner(w, [0.6666666666666735, 0.2857142874366239, 0.1818357216161805, 0.14798198605116586])),
+    fmul(w, horner(w, [0.3999999999940942, 0.22222198432149784, 0.15313837699209373])), [0xa0], lset(8),
+    fadd(fadd(fsub(fadd(fmul(s, fadd(hfsq, raw_get(8))), fmul(dk, fp(1.9082149292705877e-10))), hfsq), f), fmul(dk, fp(0.6931471803691238))), END])
+}
+
+fn msun_tanh(expm1: Int) -> Array[Int] {
+  let a = raw_get(2)
+  let t = raw_get(3)
+  let w = raw_get(1)
+  let grow = flat([fmul(fp(2.0), a), call(expm1), lset(3)])
+  let sum = fadd(t, fp(2.0))
+  flat([raw_get(0), F64_ABS, ltee(2), high_word([]), lset(1),
+    w, i32c(0x3fe193ea), I32_GT_U, IF_F64,
+    w, i32c(0x40340000), I32_GT_U, IF_F64, fsub(fp(1.0), fdiv(fp(0.0), a)), ELSE, grow, fsub(fp(1.0), fdiv(fp(2.0), sum)), END,
+    ELSE, w, i32c(0x3fd058ae), I32_GT_U, IF_F64, grow, fdiv(t, sum),
+    ELSE, w, i32c(0x00100000), I32_GE_U, IF_F64, fmul(fp(-2.0), a), call(expm1), lset(3), fdiv(t.concat(F64_NEG), sum), ELSE, a, END, END, END,
+    raw_get(0), F64_COPYSIGN, END])
+}
+
+fn tensor_math(start: Body, name: String) -> (Body, Int) {
+  if name == "log" {
+    return tensor_helper(start, "msun.log", [Val.F64], [Val.F64], [(2, Val.I32), (6, Val.F64)], msun_log())
+  }
+  if name == "exp" {
+    let (b, scalbn) = tensor_helper(start, "msun.scalbn", [Val.F64, Val.I32], [Val.F64], [], msun_scalbn())
+    return tensor_helper(b, "msun.exp", [Val.F64], [Val.F64], [(3, Val.I32), (4, Val.F64)], msun_exp(scalbn))
+  }
+  let (b, expm1) = tensor_helper(start, "msun.expm1", [Val.F64], [Val.F64], [(3, Val.I32), (10, Val.F64)], msun_expm1())
+  tensor_helper(b, "msun.tanh", [Val.F64], [Val.F64], [(1, Val.I32), (2, Val.F64)], msun_tanh(expm1))
+}
+
+// Round the F64 on the stack to the grid of `dtype`.
+fn tensor_round(b: Body, dtype: String) -> (Body, Array[Int]) {
+  match dtype {
+    "F64" => (b, []),
+    "F32" => (b, [0xb6, 0xbb]),
+    _ => {
+      let (x, id) = round_helper(b.x, "f64.to_" + dtype.to_lower())
+      (Body { x, ..b }, call(id))
+    },
+  }
+}
+
+// Dtype::shortest for F16 and BF16: add significant digits until the decimal
+// rounds back to x. Keep the power of ten positive, as wasi_float does.
+fn tensor_shortest(start: Body, dtype: String) -> (Body, Int) {
+  let (b, round) = tensor_round(start, dtype)
+  let x = raw_get(0)
+  let a = raw_get(1)
+  let scale = raw_get(2)
+  let digits = raw_get(3)
+  let places = raw_get(4)
+  let ten = fp(10.0)
+  let whole = flat([places, i32c(0), I32_LT_S])
+  let scaled = flat([whole, IF_F64, fdiv(a, scale), ELSE, fmul(a, scale), END])
+  let grow = flat([fmul(scale, ten), lset(2)])
+  let init = flat([x, F64_ABS, lset(1), fp(1.0), lset(2), BLOCK, LOOP,
+    when(flat([scaled, ten, F64_GE]), flat([grow, places, i32c(1), I32_SUB, lset(4), br(1)])),
+    when(flat([scaled, fp(1.0), F64_LT]), flat([grow, places, i32c(1), I32_ADD, lset(4), br(1)])), END, END])
+  let value = flat([whole, IF_F64, fmul(digits, scale), ELSE, fdiv(digits, scale), END, ltee(5)])
+  let advance = flat([whole, IF_F64, fdiv(scale, ten), ELSE, fmul(scale, ten), END, lset(2), places, i32c(1), I32_ADD, lset(4)])
+  let code = flat([when(flat([x, fp(0.0), F64_EQ, x, F64_ABS, double(INFINITY), F64_LT, I32_EQZ, I32_OR]), flat([x, RETURN])), init,
+    BLOCK, LOOP, scaled, [0x9e], lset(3), value, round, a, F64_EQ, br_if(1), advance, br(0), END, END, raw_get(5), x, F64_COPYSIGN, [0xb6, 0xbb], END])
+  tensor_helper(b, "tensor.shortest:" + dtype, [Val.F64], [Val.F64], [(3, Val.F64), (1, Val.I32), (1, Val.F64)], code)
+}
+
+fn tensor_shape(b: Body, x: Int) -> Array[Int] {
+  match local_ty(b, x) { ir.Ty.Tensor(_, axes) => axes, _ => [] }
+}
+
+// A fresh tensor whose lane i is `item`. Parameter 0 is a tensor. `extra`
+// lists the other parameters, and the loop index follows them.
+fn tensor_lanes(b: Body, name: String, extra: Array[Val], item: Array[Int]) -> (Body, Array[Int]) {
+  let array = ir.Ty.Array(ir.Ty.F64)
+  let arr = index_of(b.t, array)
+  let lanes = value_of(b.t, array)
+  let i = extra.len() + 1
+  let code = flat([raw_get(0), ARRAY_LEN, array_new_default(arr), lset(i + 1),
+    each(i, i32c(0), flat([raw_get(0), ARRAY_LEN]), flat([raw_get(i + 1), raw_get(i), item, array_set(arr)])), raw_get(i + 1), AS_NON_NULL, END])
+  let (ready, id) = tensor_helper(b, "tensor." + name, [lanes].concat(extra), [lanes], [(1, Val.I32), (1, nullable(lanes))], code)
+  (ready, call(id))
+}
+
+// The fold of lanes [from, to), one chain in index order. A sum starts at -0.0.
+// A maximum skips NaNs and keeps the last of equal values.
+fn tensor_fold(b: Body, max: Bool) -> (Body, Int) {
+  let array = ir.Ty.Array(ir.Ty.F64)
+  let arr = index_of(b.t, array)
+  let lane = flat([raw_get(0), raw_get(1), array_get(arr)])
+  let step = if max {
+    flat([lane, ltee(4), raw_get(3), F64_GE, IF, raw_get(4), lset(3), END])
+  } else {
+    flat([fadd(raw_get(3), lane), lset(3)])
+  }
+  let code = flat([if max { double(NEGATIVE_INFINITY) } else { fp(-0.0) }, lset(3), each(1, raw_get(1), raw_get(2), step), raw_get(3), END])
+  tensor_helper(b, if max { "tensor.fold_max" } else { "tensor.fold_sum" }, [value_of(b.t, array), Val.I32, Val.I32], [Val.F64], [(2, Val.F64)], code)
+}
+
+// Code that consumes the tensor operands on the stack (x, then y or an F64)
+// and leaves the result. `x` and `y` are their axes.
+fn tensor_kernel(start: Body, name: String, dtype: String, x: Array[Int], y: Array[Int]) -> (Body, Array[Int]) {
+  let array = ir.Ty.Array(ir.Ty.F64)
+  let arr = index_of(start.t, array)
+  let lanes = value_of(start.t, array)
+  let (ready, round) = tensor_round(start, dtype)
+  let mut b = ready
+  let at = fn(from: Array[Int], i: Array[Int]) { flat([from, i, array_get(arr)]) }
+  let count = x.iter().fold(1, fn(n: Int, axis: Int) { n * axis })
+  let arithmetic = match name { "add" => 0xa0, "sub" => 0xa1, "mul" => 0xa2, "div" => 0xa3, _ => 0 }
+  if arithmetic != 0 {
+    // A scalar operand is not rounded to the dtype first, as in Data::scale.
+    let scalar = y.is_empty()
+    let i = raw_get(2)
+    let item = flat([at(raw_get(0), i), if scalar { raw_get(1) } else { at(raw_get(1), i) }, [arithmetic], round])
+    return tensor_lanes(b, name + (if scalar { ".scalar:" } else { ":" }) + dtype, [if scalar { Val.F64 } else { lanes }], item)
+  }
+  let lane = at(raw_get(0), raw_get(1))
+  match name {
+    "copy" => tensor_lanes(b, "copy:" + dtype, [], flat([lane, round])),
+    "neg" => tensor_lanes(b, "neg:" + dtype, [], flat([lane, F64_NEG, round])),
+    "sqrt" => tensor_lanes(b, "sqrt:" + dtype, [], flat([lane, F64_SQRT, round])),
+    // A NaN fails the comparison and passes through. -0.0 becomes +0.0.
+    "relu" => tensor_lanes(b, "relu:" + dtype, [], flat([fp(0.0), lane, lane, fp(0.0), F64_LE, SELECT, round])),
+    "exp" | "log" | "tanh" => {
+      let (next, id) = tensor_math(b, name)
+      tensor_lanes(next, name + ":" + dtype, [], flat([lane, call(id), round]))
+    },
+    "add_bias" => {
+      let i = raw_get(2)
+      tensor_lanes(b, "add_bias:" + dtype, [lanes], flat([fadd(at(raw_get(0), i), at(raw_get(1), flat([i, raw_get(1), ARRAY_LEN, I32_REM_U]))), round]))
+    },
+    "sum" | "mean" | "max" => {
+      let (next, id) = tensor_fold(b, name == "max")
+      (next, flat([i32c(0), i32c(count), call(id), if name == "mean" { flat([fp(count.to_f64()), [0xa3]]) } else { [] }]))
+    },
+    "row_sum" | "row_mean" | "row_max" => {
+      // Parameters: tensor and row width.
+      let (next, id) = tensor_fold(b, name == "row_max")
+      let row = raw_get(2)
+      let width = raw_get(1)
+      let fold = flat([raw_get(0), imul(row, width), imul(iadd(row, i32c(1)), width), call(id)])
+      let item = if name == "row_mean" { fdiv(fold, flat([width, F64_OF_I32])) } else { fold }
+      let rows = flat([raw_get(0), ARRAY_LEN, width, I32_DIV_U])
+      let code = flat([rows, array_new_default(arr), lset(3), each(2, i32c(0), rows, flat([raw_get(3), row, item, round, array_set(arr)])), raw_get(3), AS_NON_NULL, END])
+      let (done, helper) = tensor_helper(next, "tensor." + name + ":" + dtype, [lanes, Val.I32], [lanes], [(1, Val.I32), (1, nullable(lanes))], code)
+      (done, i32c(x[1]).concat(call(helper)))
+    },
+    "softmax" => {
+      // The exponentials and their sum stay in F64 until the quotient.
+      let (b1, max) = tensor_fold(b, true)
+      let (b2, sum) = tensor_fold(b1, false)
+      let (b3, exp) = tensor_math(b2, "exp")
+      let from = raw_get(2)
+      let i = raw_get(3)
+      let out = raw_get(5)
+      let to = iadd(from, raw_get(1))
+      let code = flat([raw_get(0), ARRAY_LEN, array_new_default(arr), lset(5), BLOCK, LOOP, from, raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1),
+        raw_get(0), from, to, call(max), lset(4),
+        each(3, from, to, flat([out, i, fsub(at(raw_get(0), i), raw_get(4)), call(exp), array_set(arr)])),
+        out, AS_NON_NULL, from, to, call(sum), lset(4),
+        each(3, from, to, flat([out, i, fdiv(at(out, i), raw_get(4)), round, array_set(arr)])),
+        to, lset(2), br(0), END, END, out, AS_NON_NULL, END])
+      let (done, helper) = tensor_helper(b3, "tensor.softmax:" + dtype, [lanes, Val.I32], [lanes], [(2, Val.I32), (1, Val.F64), (1, nullable(lanes))], code)
+      (done, i32c(x[x.len() - 1]).concat(call(helper)))
+    },
+    "transpose" => {
+      // Lane i of the n x m result is row i % m, column i / m of the source.
+      let m = raw_get(1)
+      let i = raw_get(3)
+      let item = at(raw_get(0), iadd(imul(flat([i, m, I32_REM_U]), raw_get(2)), flat([i, m, I32_DIV_U])))
+      let code = flat([raw_get(0), ARRAY_LEN, array_new_default(arr), lset(4), each(3, i32c(0), flat([raw_get(0), ARRAY_LEN]), flat([raw_get(4), i, item, array_set(arr)])), raw_get(4), AS_NON_NULL, END])
+      let (done, helper) = tensor_helper(b, "tensor.transpose", [lanes, Val.I32, Val.I32], [lanes], [(1, Val.I32), (1, nullable(lanes))], code)
+      (done, flat([i32c(x[0]), i32c(x[1]), call(helper)]))
+    },
+    _ => {
+      // matmul: (m x k) by (k x n). Each cell is one chain from +0.0.
+      let k = raw_get(3)
+      let n = raw_get(4)
+      let i = raw_get(5)
+      let t = raw_get(6)
+      let size = imul(raw_get(2), n)
+      let product = fmul(at(raw_get(0), iadd(imul(flat([i, n, I32_DIV_U]), k), t)), at(raw_get(1), iadd(imul(t, n), flat([i, n, I32_REM_U]))))
+      let cell = flat([fp(0.0), lset(7), each(6, i32c(0), k, flat([fadd(raw_get(7), product), lset(7)])), raw_get(8), i, raw_get(7), round, array_set(arr)])
+      let code = flat([size, array_new_default(arr), lset(8), each(5, i32c(0), size, cell), raw_get(8), AS_NON_NULL, END])
+      let (done, helper) = tensor_helper(b, "tensor.matmul:" + dtype, [lanes, lanes, Val.I32, Val.I32, Val.I32], [lanes], [(2, Val.I32), (1, Val.F64), (1, nullable(lanes))], code)
+      (done, flat([i32c(x[0]), i32c(x[1]), i32c(y[1]), call(helper)]))
+    },
+  }
+}
+
+// Column-pivoted Householder QR, operation by operation as linear.rs. It
+// returns the Result directly. Parameters: a (m x n), b (m x width), m, n, width.
+fn tensor_solve(start: Body, dtype: String, ty: ir.Ty) -> (Body, Int) {
+  let name = "tensor.solve:" + dtype + ":" + key(ty)
+  if let Some(id) = start.x.named.get(name) {
+    return (start, id)
+  }
+  let array = ir.Ty.Array(ir.Ty.F64)
+  let arr = index_of(start.t, array)
+  let lanes = value_of(start.t, array)
+  let at = fn(from: Array[Int], i: Array[Int]) { flat([from, i, array_get(arr)]) }
+  let put_at = fn(to: Array[Int], i: Array[Int], v: Array[Int]) { flat([to, i, v, array_set(arr)]) }
+  let finite = flat([F64_ABS, double(INFINITY), F64_LT])
+  // norm(xs, from, to): normalize by the largest magnitude before squaring.
+  let lane = at(raw_get(0), raw_get(3))
+  let largest_lane = flat([lane, F64_ABS, ltee(6), raw_get(4), F64_GT, IF, raw_get(6), lset(4), END])
+  let (b1, norm) = tensor_helper(start, "tensor.norm", [lanes, Val.I32, Val.I32], [Val.F64], [(1, Val.I32), (3, Val.F64)],
+    flat([each(3, raw_get(1), raw_get(2), largest_lane), when(flat([raw_get(4), fp(0.0), F64_EQ]), flat([fp(0.0), RETURN])), fp(-0.0), lset(5),
+      each(3, raw_get(1), raw_get(2), flat([fdiv(lane, raw_get(4)), lset(6), fadd(raw_get(5), fmul(raw_get(6), raw_get(6))), lset(5)])),
+      fmul(raw_get(4), flat([raw_get(5), F64_SQRT])), END]))
+  // reflect(v, v0, y, y0, length, c): y -= (1 + c) v v^T y with v[0] = 1.
+  let v = at(raw_get(0), iadd(raw_get(1), raw_get(6)))
+  let y = at(raw_get(2), iadd(raw_get(3), raw_get(6)))
+  let first = raw_get(7)
+  let next = raw_get(9)
+  let (b2, reflect) = tensor_helper(b1, "tensor.reflect", [lanes, Val.I32, lanes, Val.I32, Val.I32, Val.F64], [], [(1, Val.I32), (3, Val.F64)],
+    flat([at(raw_get(2), raw_get(3)), lset(7), fp(-0.0), lset(8), each(6, i32c(1), raw_get(4), flat([fadd(raw_get(8), fmul(v, y)), lset(8)])),
+      fsub(fmul(raw_get(5).concat(F64_NEG), first), fmul(fadd(fp(1.0), raw_get(5)), raw_get(8))), lset(9),
+      each(6, i32c(1), raw_get(4), put_at(raw_get(2), iadd(raw_get(3), raw_get(6)), fadd(fsub(y, fmul(v, first)), fmul(v, next)))),
+      put_at(raw_get(2), raw_get(3), next), END]))
+  let (b3, transpose) = tensor_kernel(b2, "transpose", dtype, [1, 1], [])
+  // The kernel pushes constant axes. Here they are locals.
+  let turn = transpose.slice(4, transpose.len()).unwrap()
+  let (b4, round) = tensor_round(b3, dtype)
+  let (b5, nonfinite) = wasi_error(b4, ty, "non-finite linear system or solution")
+  let (b6, deficient) = wasi_error(b5, ty, "rank-deficient linear system")
+  let m = raw_get(2)
+  let n = raw_get(3)
+  let width = raw_get(4)
+  let i = raw_get(5)
+  let j = raw_get(6)
+  let k = raw_get(7)
+  let t = raw_get(8)
+  let best = raw_get(9)
+  let x0 = raw_get(10)
+  let max = raw_get(11)
+  let size = raw_get(12)
+  let largest = raw_get(13)
+  let length = raw_get(14)
+  let sign = raw_get(15)
+  let c = raw_get(16)
+  let value = raw_get(17)
+  let r = raw_get(18)
+  let rhs = raw_get(19)
+  let order = raw_get(20)
+  let out = raw_get(21)
+  let some = fn(xs: Array[Int]) { xs.concat(AS_NON_NULL) }
+  let len = fn(xs: Array[Int]) { xs.concat(ARRAY_LEN) }
+  // `order` holds source columns as F64. Pivoting moves no lanes.
+  let pivot = fn(at: Array[Int]) { flat([order, at, array_get(arr), [0xab]]) }
+  let column = fn(at: Array[Int], row: Array[Int]) { iadd(imul(pivot(at), m), row) }
+  let mut code: Array[Int] = []
+  for source in [raw_get(0), raw_get(1)] {
+    code = code.concat(each(5, i32c(0), len(source), when(flat([at(source, i), finite, I32_EQZ]), nonfinite)))
+  }
+  code = code.concat(flat([raw_get(0), m, n, turn, lset(18), raw_get(1), m, width, turn, lset(19),
+    each(5, i32c(0), len(raw_get(0)), flat([at(raw_get(0), i), F64_ABS, ltee(17), max, F64_GT, IF, value, lset(11), END])),
+    when(flat([max, fp(0.0), F64_EQ]), deficient)]))
+  // Move extreme systems away from the exponent limits (2^-768, 2^768).
+  let mut rescale = flat([double((1023 + 256) << 52), double((1023 - 256) << 52), max, fp(1.0), F64_LT, SELECT, lset(15)])
+  for target in [r, rhs] {
+    rescale = rescale.concat(each(5, i32c(0), len(target), flat([target, i, fmul(at(target, i), sign), ltee(17), array_set(arr), when(flat([value, finite, I32_EQZ]), nonfinite)])))
+  }
+  code = code.concat(when(flat([max, double((1023 - 768) << 52), F64_LT, max, double((1023 + 768) << 52), F64_GT, I32_OR]), rescale))
+  code = code.concat(flat([n, array_new_default(arr), lset(20), each(5, i32c(0), n, put_at(order, i, flat([i, F64_OF_I32]))), imul(n, width), array_new_default(arr), lset(21)]))
+  let epsilon = match dtype { "F16" => 0.0009765625, "BF16" => 0.0078125, "F32" => 1.1920928955078125e-07, _ => 2.220446049250313e-16 }
+  let search = flat([some(r), column(j, k), column(j, m), call(norm), ltee(14), finite, I32_EQZ, IF, nonfinite, END,
+    when(flat([length, size, F64_GT]), flat([j, lset(9), length, lset(12)]))])
+  let factor = flat([k, lset(9), fp(0.0), lset(12), each(6, k, n, search),
+    when(flat([k, I32_EQZ]), flat([size, lset(13)])),
+    when(flat([size, fp(0.0), F64_EQ, fdiv(size, largest), fmul(fp(epsilon), flat([m, F64_OF_I32])), F64_LE, I32_OR]), deficient),
+    at(order, k), lset(17), put_at(order, k, at(order, best)), put_at(order, best, value),
+    column(k, k), lset(10), fp(1.0), at(r, x0), F64_COPYSIGN, lset(15), fdiv(at(r, x0).concat(F64_ABS), size), lset(16),
+    put_at(r, x0, fmul(sign.concat(F64_NEG), size)),
+    each(8, iadd(x0, i32c(1)), column(k, m), put_at(r, t, fdiv(fmul(fdiv(at(r, t), size), sign), fadd(fp(1.0), c)))),
+    each(6, iadd(k, i32c(1)), n, flat([some(r), x0, some(r), column(j, k), m, k, I32_SUB, c, call(reflect)])),
+    each(6, i32c(0), width, flat([some(r), x0, some(rhs), iadd(imul(j, m), k), m, k, I32_SUB, c, call(reflect)]))])
+  code = code.concat(each(7, i32c(0), n, factor))
+  // Solve R z = (Q^T b)[0..n) and undo the column permutation.
+  let back = flat([n, lset(5), BLOCK, LOOP, i, I32_EQZ, br_if(1), i, i32c(1), I32_SUB, lset(5), at(rhs, iadd(imul(j, m), i)), lset(17),
+    each(8, iadd(i, i32c(1)), n, flat([fsub(value, fmul(at(r, column(t, i)), at(out, iadd(imul(pivot(t), width), j)))), lset(17)])),
+    fdiv(value, at(r, column(i, i))), lset(17), when(flat([value, round, finite, I32_EQZ]), nonfinite),
+    put_at(out, iadd(imul(pivot(i), width), j), value), br(0), END, END])
+  code = code.concat(flat([each(6, i32c(0), width, back), each(5, i32c(0), len(out), put_at(out, i, at(out, i).concat(round))),
+    i32c(0), i32c(1), some(out), struct_new(variant_index(start.t, ty, 0)), END]))
+  tensor_helper(b6, name, [lanes, lanes, Val.I32, Val.I32, Val.I32], [value_of(start.t, ty)], [(6, Val.I32), (7, Val.F64), (4, nullable(lanes))], code)
+}
+
+fn tensor_op(start: Body, name: String, xs: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
+  let array = ir.Ty.Array(ir.Ty.F64)
+  let mut b = start
+  let mut dtype = ""
+  let mut axes: Array[Int] = []
+  // The result fixes a constructor's dtype, an operand every other one.
+  if let ir.Ty.Tensor(d, dims) = ty {
+    dtype = d
+    axes = dims
+  }
+  for x in xs {
+    if let ir.Ty.Tensor(d, _) = local_ty(b, x) { dtype = d }
+  }
+  let count = axes.iter().fold(1, fn(n: Int, axis: Int) { n * axis })
+  match name {
+    "data" | "reshape" | "stop_gradient" => return Ok(get(b, xs[0])),
+    "item" => return Ok(put(get(b, xs[0]), [i32c(0), array_get(index_of(b.t, array))])),
+    "shape" => {
+      let dims = tensor_shape(b, xs[0])
+      for axis in dims { b = put(b, [i64c(axis)]) }
+      return Ok(put(b, [gc(0x08), uleb(index_of(b.t, ty)), uleb(dims.len())]))
+    },
+    "zeros" => return Ok(put(b, [i32c(count), array_new_default(index_of(b.t, array))])),
+    "ones" | "filled" => {
+      let (ready, round) = tensor_round(b, dtype)
+      b = if name == "ones" { put(ready, [fp(1.0)]) } else { put(get(ready, xs[0]), [round]) }
+      return Ok(put(b, [i32c(count), gc(0x06), uleb(index_of(b.t, array))]))
+    },
+    "from_array" => {
+      b = put(get(b, xs[0]), [ARRAY_LEN, i32c(count), I32_NE, IF])
+      b = put(trap(b, span, "SHK-R008", "tensor element count mismatch"), [END])
+      // Core arrays are immutable, so F64 lanes need no copy.
+      if dtype == "F64" {
+        return Ok(get(b, xs[0]))
+      }
+      let (ready, copy) = tensor_kernel(b, "copy", dtype, axes, [])
+      return Ok(put(get(ready, xs[0]), [copy]))
+    },
+    "map" => {
+      // One ordinary call frame around the loop. Lanes round as they return.
+      let callback = local_ty(b, xs[1])
+      let closure = index_of(b.t, callback)
+      let sig = b.t.closures.get(key(callback)).unwrap_or(-1)
+      let (ready, round) = tensor_round(b, dtype)
+      let item = flat([raw_get(1), read(closure, 1), raw_get(0), raw_get(2), array_get(index_of(b.t, array)), raw_get(1), read(closure, 0), call_ref(sig), round])
+      let (next, map) = tensor_lanes(ready, "map:" + dtype + ":" + key(callback), [value_of(b.t, callback)], item)
+      b = put(site(next, span, "", ""), [call(runtime_index(next.x, FRAME)), DROP])
+      return Ok(put(get(get(b, xs[0]), xs[1]), [map, i32c(-1), call(runtime_index(b.x, FRAME)), DROP]))
+    },
+    "solve" | "least_squares" => {
+      let a = tensor_shape(b, xs[0])
+      let rhs = tensor_shape(b, xs[1])
+      let (ready, id) = tensor_solve(b, dtype, ty)
+      return Ok(put(get(get(ready, xs[0]), xs[1]), [i32c(a[0]), i32c(a[1]), i32c(if rhs.len() == 2 { rhs[1] } else { 1 }), call(id)]))
+    },
+    _ => {},
+  }
+  // A fused operation (ADR 0341) is its components, each rounded.
+  let steps = match name {
+    "matmul_bias" => ["matmul", "add_bias"],
+    "matmul_bias_relu" => ["matmul", "add_bias", "relu"],
+    "matmul_bias_tanh" => ["matmul", "add_bias", "tanh"],
+    "add_relu" => ["add", "relu"],
+    "add_tanh" => ["add", "tanh"],
+    "mul_add" => ["mul", "add"],
+    "mul_add_relu" => ["mul", "add", "relu"],
+    "add" | "sub" | "mul" | "div" | "neg" | "relu" | "sqrt" | "exp" | "log" | "tanh" | "sum" | "mean" | "max" | "row_sum" | "row_mean" | "row_max" | "softmax" | "transpose" | "matmul" | "add_bias" => [name],
+    _ => return Err(unsupported(span, "intrinsic tensor." + name)),
+  }
+  // `k + t` and `k * t` commute, so the tensor is always the first operand.
+  let mut operands = xs
+  if xs.len() == 2 && local_ty(b, xs[0]) == ir.Ty.F64 { operands = [xs[1], xs[0]] }
+  let mut shape = tensor_shape(b, operands[0])
+  let mut used = 1
+  b = get(b, operands[0])
+  for step in steps {
+    let mut other: Array[Int] = []
+    if ["add", "sub", "mul", "div", "matmul", "add_bias"].contains(step) {
+      other = tensor_shape(b, operands[used])
+      b = get(b, operands[used])
+      used += 1
+    }
+    let (ready, code) = tensor_kernel(b, step, dtype, shape, other)
+    b = put(ready, [code])
+    if step == "matmul" { shape = [shape[0], other[1]] }
+  }
+  Ok(b)
+}
+
 // ---- canonical library numbers (ADR 0336) ---------------------------------
 
 const NUMERIC_TRAP: Array[Int] = [0x04, 0x40, 0, 11]
 const I64_LT_U: Array[Int] = [0x54]
+const I64_AND: Array[Int] = [0x83]
 const I64_SHL: Array[Int] = [0x86]
 const I64_SHR_U: Array[Int] = [0x88]
 
@@ -1676,10 +2213,11 @@ fn fixed_helper(b: Body, name: String, xs: Array[Int], ty: ir.Ty, width: String,
 // so exact power-of-two scaling and f64.nearest implement the same rule.
 fn round_body(name: String) -> Array[Int] {
   let v = raw_get(0)
-  let nan = flat([v, v, [0x62], IF, double(0x7ff8000000000000), [0x0f], END])
   if name == "f64.to_f32" {
-    return flat([nan, v, [0xb6, 0xbb], END])
+    return flat([v, v, [0x62], IF, double(0x7ff8000000000000), [0x0f], END, v, [0xb6, 0xbb], END])
   }
+  // Keep the sign and payload, as Dtype::round does.
+  let nan = flat([v, v, [0x62], IF, v, [0x0f], END])
   let bf = name == "f64.to_bf16"
   let drop = if bf { 45 } else { 42 }
   let limit = if bf { 127 } else { 15 }
@@ -2150,6 +2688,10 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   if eq && t == ir.Ty.String {
     return Ok(string_helper(start, "value.eq"))
   }
+  // Both shapes are static and equal. Compare the row-major lanes.
+  if let ir.Ty.Tensor(_, _) = t {
+    return structural(start, ir.Ty.Array(ir.Ty.F64), eq, span)
+  }
   let name = (if eq { "eq:" } else { "cmp:" }) + key(t)
   if let Some(id) = start.x.named.get(name) {
     return Ok((start, id))
@@ -2285,14 +2827,24 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
     },
     // ADR 0288: the host formats both, quoting a nested char.
     ir.Ty.F32 | ir.Ty.F64 => {
+      b = Body { x: Extra { floats: true, ..b.x }, ..b }
       o = flat([i32c(if t == ir.Ty.F32 { -1 } else { 0 }), i32c(7), raw_get(0), I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
     },
     ir.Ty.Tensor(dtype, axes) => {
       // Print the checked shape even though the GC carrier is an array.
-      let mode = if dtype == "F32" { -3 } else { -2 }
+      b = Body { x: Extra { floats: true, ..b.x }, ..b }
+      let mode = if dtype == "F64" { -2 } else { -3 }
+      let mut lane = flat([raw_get(0), raw_get(2), array_get(base)])
+      if dtype == "F16" || dtype == "BF16" {
+        // The shortest decimal of the narrower grid has at most five digits,
+        // so the binary32 printer reproduces it.
+        let (ready, shortest) = tensor_shortest(b, dtype)
+        b = ready
+        lane = lane.concat(call(shortest))
+      }
       let label = "Tensor[" + dtype + ", " + axes.iter().map(ir.index_text).collect().join(", ") + "] ["
       o = flat([text(b.x, label), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END,
-        i32c(mode), i32c(7), raw_get(0), raw_get(2), array_get(base), I64_REINTERPRET, call(runtime_index(b.x, PRINT)),
+        i32c(mode), i32c(7), lane, I64_REINTERPRET, call(runtime_index(b.x, PRINT)),
         raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "]")])
     },
     ir.Ty.Char => {
@@ -2322,6 +2874,10 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       }
       let adt = b.p.adts[a]
       match adt.shape {
+        // The fields of a host stream belong to the runtime (ADR 0358).
+        ir.Shape.Record(_) if resolve.stream_handle(adt.item.name) => {
+          o = text(b.x, "<" + last_segment(adt.item.name, "::") + ">")
+        },
         // ADR 0086. Exact numbers print as numbers, also when nested.
         ir.Shape.Record(fs) if exact_number(adt.item.name) => {
           if fs[0].ty == ir.Ty.String {
@@ -3052,8 +3608,12 @@ pub struct Object {
   imports: Array[Int],
   funcs: Array[Int],
   count: Int,
+  // The bodies before the program's own functions.
+  runtime: Array[Int],
   code: Array[Int],
   sinks: Array[Val],
+  // The function that ends the WASI host runtime, or -1.
+  finish: Int,
 }
 
 pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Result[Object, Unsupported] {
@@ -3083,27 +3643,22 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
   let mut math = false
   let mut take = false
+  let mut shared = Val.I32
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
         if let ir.Op.Perform(id, _) = inst.op {
           let op = p.operations[id].item.name
-          if proxy && (op.starts_with("Fs.") || ["Env.get", "Cli.args", "Cli.stdin", "Cli.exit", "Process.exit"].contains(op)) {
+          if proxy && ["Cli.args", "Cli.exit", "Process.exit"].contains(op) {
             return Err(unsupported(inst.result.span, "HTTP proxy operation " + op))
           }
+          if op == "$wasi.load" { shared = value_of(t, inst.result.ty) }
           let required = match op {
-            "Fs.read_text" => ["path_open", "fd_read", "fd_close"],
-            "Fs.write_text" => ["path_open", "fd_close"],
-            "Fs.list" => ["path_open", "fd_readdir", "fd_close"],
-            "Fs.exists" | "Fs.metadata" => ["path_filestat_get"],
-            "Fs.rename" => ["path_rename"],
-            "Fs.create_dir" => ["path_create_directory"],
-            "Fs.remove" => ["path_filestat_get", "path_remove_directory", "path_unlink_file"],
-            "Cli.stdin" => ["fd_read"],
             "Http.request" | "Http.get" | "Http.post" | "Tcp.exchange" | "Dns.resolve" | "Udp.bind" | "Udp.send_to" | "Udp.recv_from" | "Udp.close" => ["shiki_" + op],
             "Cli.args" => ["args_sizes_get", "args_get"],
             "Clock.monotonic_nanos" | "Clock.now_millis" => ["clock_time_get"],
             "Random.bytes" => ["random_get"],
+            _ if op.starts_with("$wasi.raw_") && !["$wasi.raw_fd_write", "$wasi.raw_environ_sizes_get", "$wasi.raw_environ_get"].contains(op) => [op.substring(10, op.len()).unwrap()],
             _ => [],
           }
           for syscall in required { if !syscalls.contains(syscall) { syscalls = syscalls.push(syscall) } }
@@ -3128,8 +3683,8 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   if wasi && math {
     return Err(unsupported(entry.item.span, "Unicode character properties"))
   }
-  let fn_base = if wasi { 14 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
-  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let fn_base = if wasi { 15 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
+  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -3150,22 +3705,26 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   let mut imports = vector(fn_base, entries)
   let mut funcs: Array[Int] = []
   let mut nfuncs = 0
+  let mut runtime: Array[Int] = []
   let mut code: Array[Int] = []
   if library {
     imports = [0]
     funcs = flat([uleb(ty_frame), uleb(ty_trap), uleb(ty_print)])
-    code = flat([body_bytes([], frame_depth()), body_bytes([], [0, 11]), body_bytes([], [0, 11])])
+    runtime = flat([body_bytes([], frame_depth()), body_bytes([], [0, 11]), body_bytes([], [0, 11])])
     nfuncs = 3
   } else if wasi {
     let (next, im, fs, bodies) = wasi_runtime(x, ty_frame, ty_trap, ty_print, index_of(t, ir.Ty.String))
     imports = im
     funcs = fs
-    code = bodies
+    runtime = bodies
     nfuncs = fn_base - 4 - syscalls.len()
     x = next
   }
   if t.byte_views { x = byte_view_helpers(t, x) }
-  let mut sinks: Array[Val] = []
+  // The state of the WASI host runtime is global 3, before any sink.
+  let mut sinks = if shared == Val.I32 { [] } else { [nullable(shared)] }
+  let mut finish = -1
+  for (i, f) in p.functions.iter().enumerate() { if wasi && f.signature.item.name == wasi_host.PATH + "::finish" { finish = i + fn_base } }
   for f in p.functions {
     let sig = f.signature
     let mut params: Array[Val] = []
@@ -3186,7 +3745,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     x = x6
     code = code.concat(body)
   }
-  Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, code, sinks })
+  Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, runtime, code, sinks, finish })
 }
 
 pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench: Array[Int], main_export: Int, library_exports: Array[Int]) -> Array[Int] {
@@ -3195,7 +3754,10 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
   let wasi = x.wasi
   let mut nfuncs = obj.count
   let mut funcs = obj.funcs
-  let mut code = obj.code
+  // The last runtime function has a body only if something prints a float.
+  // Its index stays reserved, since the functions after it are compiled first.
+  let decimal = if !wasi { [] } else if x.floats { body_bytes([(8, Val.I32), (4, Val.I64)], wasi_decimal(x.syscalls.len())) } else { body_bytes([], flat([UNREACHABLE, END])) }
+  let mut code = flat([obj.runtime, decimal, obj.code])
   let sinks = obj.sinks
   let ty_exn = obj.ty_exn
   let mut elements: Array[Int] = []
@@ -3245,7 +3807,7 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
     exports = vector(2, name("memory").concat([2, 0]).concat(name("_start")).push(0).concat(uleb(main_export)))
   } else if wasi {
     exports = vector(2, name("memory").concat([2, 0]).concat(name("_start")).push(0).concat(uleb(nfuncs + 4 + x.syscalls.len())))
-    let (next, start) = wasi_start(x, files, index_of(t, ir.Ty.String), obj.entry, main_export, main_export == obj.main + x.fn_base, bench)
+    let (next, start) = wasi_start(x, files, index_of(t, ir.Ty.String), obj.entry, main_export, main_export == obj.main + x.fn_base, obj.finish, bench)
     x = next
     funcs = funcs.concat(uleb(ty_exn))
     code = code.concat(body_bytes(if bench.is_empty() { [] } else { [(3, Val.I32), (11, Val.I64)] }, start))
@@ -3305,21 +3867,46 @@ fn assertion_prelude() -> String {
   source
 }
 
-fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.Problem] {
-  if resolve.module_by_path(c.g, "<prelude>").is_some() {
-    return hir.portable_wasm(c, async_mode)
-  }
-  for m in c.g.modules {
-    for node in m.program.arena {
-      if node.kind == ast.Syntax.Stmt(ast.Statement.Assert) {
-        let file = c.g.modules.len()
-        let prelude = resolve.load([("@", assertion_prelude())])?[0]
-        let lib = resolve.Module { file, path: hir.PRELUDE, prefix: hir.PRELUDE + ".", ..prelude }
-        return hir.portable_wasm(infer.check(resolve.globals(c.g.modules.push(lib))?)?, async_mode)
+fn calls_host(g: resolve.Globals) -> Bool {
+  g.modules.iter().any(fn(m: resolve.Module) {
+    m.program.arena.iter().any(fn(node: ast.Expr) {
+      match node.kind {
+        ast.Syntax.Expr(ast.ExprKind.Call(n)) => wasi_host.OPERATIONS.contains(n.text),
+        _ => false,
       }
+    })
+  })
+}
+
+// Lowering trusts the calls inside this module, so a program cannot bring it.
+fn reserved(g: resolve.Globals) -> Result[Unit, resolve.Problem] {
+  for (file, m) in g.modules.iter().enumerate() {
+    if m.path == wasi_host.PATH {
+      return Err(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "unsupported WASI module name " + m.path + ": it belongs to the compiler"))
     }
   }
-  hir.portable_wasm(c, async_mode)
+  Ok(())
+}
+
+// Append the Shiki sources the program needs at run time: the assertion
+// slice without a full prelude, and the WASI host runtime (ADR 0358).
+fn portable(c: infer.Checked, async_mode: Bool, wasi: Bool, host: Bool) -> Result[hir.Package, resolve.Problem] {
+  reserved(c.g)?
+  let mut added: Array[(String, String)] = []
+  if resolve.module_by_path(c.g, "<prelude>").is_none() && c.g.modules.iter().any(fn(m: resolve.Module) { m.program.arena.iter().any(fn(node: ast.Expr) { node.kind == ast.Syntax.Stmt(ast.Statement.Assert) }) }) {
+    added = added.push((hir.PRELUDE, assertion_prelude()))
+  }
+  if host && calls_host(c.g) { added = added.push((wasi_host.PATH, wasi_host.SOURCE)) }
+  if added.is_empty() {
+    return hir.portable_wasm(c, async_mode, wasi)
+  }
+  let mut modules = c.g.modules
+  for (path, text) in added {
+    let file = modules.len()
+    let source = resolve.load([("@", text)])?[0]
+    modules = modules.push(resolve.Module { file, path, prefix: path + ".", ..source })
+  }
+  hir.portable_wasm(infer.check(resolve.globals(modules)?)?, async_mode, wasi)
 }
 
 // Check, lower what `main` reaches (or the async state machine of an
@@ -3348,6 +3935,8 @@ fn bulk_floats(p: ir.Program) -> Bool {
 // instead. It then keeps bulk float streams, which this backend compiles
 // correctly but slowly.
 pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {
+  // The state machine of an `async fn main` does not go through `portable`.
+  reserved(checked.g)?
   if wasi && !checked.g.functions.contains_key("main") && !checked.g.functions.contains_key("@::main") {
     if let Some(f) = checked.g.functions.get("handle") {
       let req = source_types.Ty.TyNamed("std.http.Request", [])
@@ -3361,19 +3950,27 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
           return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP proxy effect " + label))
         }
       }
-      let pkg = hir.Package { trace_files, ..wasi_package(checked)? }
+      let pkg = hir.Package { trace_files, ..wasi_package(checked, false)? }
       let program = lower.reachable(pkg, "handle")?
       return module_bytes(core_opt.optimize(program, disabled)?, true, files, []).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
   let p = match async_legacy.async_main(checked) {
-    Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main") {
+    Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked, true)? }, "main") {
       Ok(program) => program,
-      Err(_) => async_legacy.specialize(checked, main)?,
+      // The state machine only adds tasks and channels. An operation WASI
+      // lacks keeps its own diagnostic and position.
+      Err(d) if d.message.starts_with("unsupported WASI ") => return Err(d),
+      // If it rejects the program too, the lowering named the reason. What
+      // the scheduler cannot run is a limit of WASI.
+      Err(d) => {
+        let reason = if d.message.contains(": the WASI scheduler ") { d.message.replace("unsupported Core ", "unsupported WASI ") } else { d.message }
+        async_legacy.specialize(checked, main).map_err(fn(ignored: resolve.Problem) { resolve.Problem { message: reason, ..d } })?
+      },
     },
     Some(main) => async_legacy.specialize(checked, main)?,
     None => {
-      let pkg = portable(checked, false)?
+      let pkg = portable(checked, false, false, false)?
       lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
     },
   }
@@ -3409,6 +4006,26 @@ pub fn describe(sources: Array[(String, String)]) -> String {
   assert le64(-1) == [255, 255, 255, 255, 255, 255, 255, 255]
 }
 
+// The type checker admits only these dtypes, so no source program reaches the
+// guard. It keeps a future one from borrowing the F64 kernels in silence.
+@test fn rejects_unknown_tensor_elements_with_a_position() {
+  let p = ir.Program { source_file_count: 1, modules: [], traits: [], operations: [], adts: [], functions: [] }
+  let t = Table { byte_views: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
+  let span = ir.Span { file: 0, start: 4, end: 9 }
+  for dtype in TENSOR_DTYPES {
+    assert intern(p, t, ir.Ty.Tensor(dtype, [2, 3]), span).is_ok()
+  }
+  match intern(p, t, ir.Ty.Tensor("I32", [2, 3]), span) {
+    Ok(_) => {
+      assert false
+    },
+    Err(u) => {
+      assert u.feature == "tensor element type I32"
+      assert u.span == span
+    },
+  }
+}
+
 @test fn names_variants_like_shiki_syntax() {
   assert variant_name("Option.None") == "Option.None"
   assert variant_name("Light@Red") == "Red"
@@ -3420,7 +4037,10 @@ pub fn describe(sources: Array[(String, String)]) -> String {
 // four implement the existing frame/trap/print/take protocol in Wasm.
 fn runtime_index(x: Extra, id: Int) -> Int { if x.wasi { id + 4 + x.syscalls.len() } else { id } }
 
+const EXIT: Int = 116
 const LOAD32: Array[Int] = [0x28, 2, 0]
+const LOAD64: Array[Int] = [0x29, 3, 0]
+const STORE64: Array[Int] = [0x37, 3, 0]
 const STORE32: Array[Int] = [0x36, 2, 0]
 const LOAD8: Array[Int] = [0x2d, 0, 0]
 const STORE8: Array[Int] = [0x3a, 0, 0]
@@ -3435,12 +4055,32 @@ fn literal_bytes(offset: Int, s: String) -> Array[Int] {
 }
 
 // 0..12 ciovec + nwritten, 16 cursor, 20 fault, 24 depth, 28 JSON,
-// 32 quote mode, 112 debug suppression. The byte buffer beginning at 128 grows on demand.
+// 32 quote mode, 112 debug suppression, 116 one plus the requested exit code. The byte buffer beginning at 128 grows on demand.
 fn frame_depth() -> Array[Int] {
   let a0 = raw_get(0)
   flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
 }
 
+// The parameters of a Preview 1 call. Every call returns an errno. Empty for
+// the two-word calls, which share one type with the network adapter.
+fn preview(name: String) -> Array[Val] {
+  let i = Val.I32
+  match name {
+    "path_open" => [i, i, i, i, i, Val.I64, Val.I64, i, i],
+    "fd_close" | "fd_sync" => [i],
+    "fd_read" | "fd_write" | "poll_oneoff" => [i, i, i, i],
+    "fd_pread" | "fd_pwrite" => [i, i, i, Val.I64, i],
+    "path_filestat_get" => [i, i, i, i, i],
+    "path_create_directory" | "path_remove_directory" | "path_unlink_file" => [i, i, i],
+    "path_rename" => [i, i, i, i, i, i],
+    "fd_readdir" => [i, i, i, Val.I64, i],
+    "clock_time_get" => [i, Val.I64, i],
+    _ => [],
+  }
+}
+
+// The functions that every program needs. `assemble` adds the last one,
+// `wasi_decimal`, whose type and index are already reserved here.
 fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: Int) -> (Extra, Array[Int], Array[Int], Array[Int]) {
   let offset = start.syscalls.len()
   let i = Val.I32
@@ -3450,28 +4090,16 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   let (c, pair) = add_type(b, func_type([i, i], [i]))
   let (d, integer) = add_type(c, func_type([Val.I64], []))
   let (e, flag) = add_type(d, func_type([], [i]))
-  let (x, float_ty) = add_type(e, func_type([Val.F64, i], []))
+  let (f, float_ty) = add_type(e, func_type([Val.F64, i], []))
+  let (x, decimal_ty) = add_type(f, func_type([Val.F64], [Val.I64, i]))
   let m = "wasi_snapshot_preview1"
   let mut entries = flat([import_entry(m, "fd_write", write_ty), import_entry(m, "proc_exit", action), import_entry(m, "environ_sizes_get", pair), import_entry(m, "environ_get", pair)])
   let mut next = x
   for name in start.syscalls {
-    let mut sig = if name == "fd_read" { write_ty } else { pair }
-    let params = match name {
-      "path_open" => [i, i, i, i, i, Val.I64, Val.I64, i, i],
-      "fd_close" => [i],
-      "path_filestat_get" => [i, i, i, i, i],
-      "path_create_directory" | "path_remove_directory" | "path_unlink_file" => [i, i, i],
-      "path_rename" => [i, i, i, i, i, i],
-      "fd_readdir" => [i, i, i, Val.I64, i],
-      _ => [],
-    }
+    let mut sig = pair
+    let params = preview(name)
     if !params.is_empty() {
       let (updated, ty) = add_type(next, func_type(params, [i]))
-      next = updated
-      sig = ty
-    }
-    if name == "clock_time_get" {
-      let (updated, ty) = add_type(next, func_type([i, Val.I64, i], [i]))
       next = updated
       sig = ty
     }
@@ -3481,7 +4109,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   }
   let imports = vector(4 + offset, entries)
   let mut funcs: Array[Int] = []
-  for sig in [frame, trap_ty, print_ty, take_ty, action, integer, action, flag, float_ty, action] { funcs = funcs.concat(uleb(sig)) }
+  for sig in [frame, trap_ty, print_ty, take_ty, action, integer, action, flag, float_ty, action, decimal_ty] { funcs = funcs.concat(uleb(sig)) }
   let a0 = raw_get(0)
   let a1 = raw_get(1)
   let depth = frame_depth()
@@ -3512,12 +4140,13 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   }
   let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(2, i)], env))
-  code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (10, i), (3, Val.I64)], wasi_float(offset)))
+  code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (2, i)], wasi_float(offset)))
   // The Component adapter reuses pages above the guest's highest reserved
   // page (zero-based, word 120). Its transient allocations can grow memory
   // before the guest reaches those pages, so memory.size alone is insufficient.
   let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), word(120), I32_GT_U, IF, i32c(120), a0, STORE32, END, a0, [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
-  (next, imports, funcs, code.concat(body_bytes([], reserve)))
+  code = code.concat(body_bytes([], reserve))
+  (next, imports, funcs, code)
 }
 
 fn wasi_print(offset: Int) -> Array[Int] {
@@ -3553,67 +4182,6 @@ fn wasi_print(offset: Int) -> Array[Int] {
 
 fn double(bits: Int) -> Array[Int] { [0x44].concat(le64(bits)) }
 
-// The shortest decimal that reads back as a positive finite binary64, and the
-// one closest to it (Steele and White, Dragon4). Leaves the digits in local 2
-// and the number of decimal places in local 3. The value is R / S and half the
-// gaps to its neighbours are P / S and M / S. All four are integers of up to
-// 1152 bits in the free memory after the output, so no step rounds.
-fn shortest(offset: Int) -> Array[Int] {
-  let digits = raw_get(2)
-  let places = raw_get(3)
-  let up = raw_get(5)
-  let down = raw_get(6)
-  let width = raw_get(7)
-  let (r, p, m, s) = (8, 9, 10, 11)
-  let i = raw_get(12)
-  let odd = raw_get(13)
-  let edge = raw_get(14)
-  let sum = raw_get(15)
-  let rest = raw_get(16)
-  let f = raw_get(17)
-  let ten = i64c(10)
-  let load = fn(base: Int) -> Array[Int] { flat([raw_get(base), i, I32_ADD, LOAD32, I64_EXTEND_U]) }
-  let store = fn(base: Int) -> Array[Int] { flat([raw_get(base), i, I32_ADD, sum, I32_WRAP, STORE32]) }
-  let next = flat([i, i32c(4), I32_ADD, ltee(12)])
-  // Multiply `count` adjacent integers. Each has room for its own carry.
-  let times = fn(base: Int, count: Int, factor: Array[Int]) -> Array[Int] {
-    flat([i32c(0), lset(12), i64c(0), lset(15), LOOP, load(base), factor, I64_MUL, sum, I64_ADD, lset(15), store(base), sum, i64c(32), I64_SHR_U, lset(15), next, width, i32c(count), [0x6c], I32_LT_U, br_if(0), END])
-  }
-  // Add multiples of the integers, optionally into R. The final carry is 0 or
-  // -1, the sign. `rest` is zero exactly when all words of the sum are.
-  let total = fn(terms: Array[(Int, Int)], save: Bool) -> Array[Int] {
-    let mut out = flat([i32c(0), lset(12), i64c(0), lset(15), i64c(0), lset(16), LOOP, sum])
-    for (base, k) in terms { out = out.concat(flat([load(base), i64c(k), I64_MUL, I64_ADD])) }
-    out.concat(flat([lset(15), rest, sum, i64c(4294967295), [0x83, 0x84], lset(16), if save { store(r) } else { [] }, sum, i64c(32), [0x87], lset(15), next, width, I32_LT_U, br_if(0), END]))
-  }
-  // A decimal at the edge of the interval reads back only to an even mantissa.
-  let reaches = fn(terms: Array[(Int, Int)]) -> Array[Int] { flat([total(terms, false), sum, I64_EQZ, rest, I64_EQZ, odd, I32_AND, I32_EQZ, I32_AND]) }
-  let above = reaches([(r, 1), (p, 1), (s, -1)])
-  let below = reaches([(m, 1), (r, -1)])
-  let region = flat([width, i32c(4), [0x6c]])
-  let bit = fn(base: Int, shift: Array[Int]) -> Array[Int] { flat([raw_get(base), shift, i32c(5), [0x76], i32c(4), [0x6c], I32_ADD, i32c(1), shift, [0x74], STORE32]) }
-  let numerator = flat([up, i32c(1), I32_ADD, edge, I32_ADD])
-  let split = flat([raw_get(0), I64_REINTERPRET, ltee(17), I32_WRAP, i32c(1), I32_AND, lset(13), f, i64c(52), I64_SHR_U, I32_WRAP, lset(5), f, i64c(4503599627370495), [0x83], lset(17),
-    up, IF, f, i64c(4503599627370496), [0x84], lset(17), ELSE, i32c(1), lset(5), END,
-    // The gap below a power of two is half the gap above it.
-    f, i64c(4503599627370496), I64_EQ, up, i32c(1), I32_GT_U, I32_AND, lset(14),
-    up, i32c(1075), I32_SUB, ltee(5), i32c(0), [0x48], IF, i32c(0), up, I32_SUB, lset(6), i32c(0), lset(5), ELSE, i32c(0), lset(6), END])
-  let reserve = flat([up, down, I32_ADD, i32c(96), I32_ADD, i32c(5), [0x76], i32c(4), [0x6c], lset(7), word(16), region, I32_ADD, call(13 + offset),
-    word(16), ltee(r), width, I32_ADD, ltee(p), width, I32_ADD, ltee(m), width, I32_ADD, lset(s), raw_get(r), i32c(0), region, [0xfc, 11, 0]])
-  let setup = flat([raw_get(r), numerator, i32c(5), [0x76], i32c(4), [0x6c], I32_ADD, f, [0x37, 2, 0], times(r, 1, flat([i64c(1), numerator, i32c(31), I32_AND, I64_EXTEND_U, I64_SHL])),
-    bit(s, flat([down, i32c(1), I32_ADD, edge, I32_ADD])), bit(m, up), bit(p, flat([up, edge, I32_ADD]))])
-  let scale = flat([LOOP, above, IF, times(s, 1, ten), places, i32c(1), I32_SUB, lset(3), br(1), END, END,
-    LOOP, reaches([(r, 10), (p, 10), (s, -1)]), I32_EQZ, IF, times(r, 3, ten), places, i32c(1), I32_ADD, lset(3), br(1), END, END])
-  let generate = flat([LOOP, times(r, 3, ten), places, i32c(1), I32_ADD, lset(3), digits, ten, I64_MUL, lset(2),
-    BLOCK, LOOP, total([(r, 1), (s, -1)], true), sum, I64_EQZ, I32_EQZ, br_if(1), digits, i64c(1), I64_ADD, lset(2), br(0), END, END,
-    total([(r, 1), (s, 1)], true), below, lset(6), above, ltee(5), down, I32_OR, I32_EQZ, br_if(0), END,
-    // Round up if only that stays in the interval, or if it is not further.
-    total([(r, 2), (s, -1)], false), up, down, I32_EQZ, sum, I64_EQZ, I32_OR, I32_AND, IF, digits, i64c(1), I64_ADD, lset(2), END,
-    LOOP, digits, ten, [0x82], I64_EQZ, IF, digits, ten, [0x80], lset(2), places, i32c(1), I32_SUB, lset(3), br(1), END, END])
-  let whole = flat([raw_get(0), [0x9d], raw_get(0), [0x61], raw_get(0), fp(9007199254740992.0), [0x63], I32_AND])
-  flat([whole, IF, raw_get(0), [0xb0], lset(2), ELSE, split, reserve, setup, scale, generate, raw_get(r), i32c(0), region, [0xfc, 11, 0], i32c(0), lset(6), END])
-}
-
 fn wasi_float(offset: Int) -> Array[Int] {
   let v = raw_get(0)
   // -1 denotes F32, -2 and -3 are tensor debug formats (F64, F32).
@@ -3627,6 +4195,12 @@ fn wasi_float(offset: Int) -> Array[Int] {
   let scale = raw_get(4)
   let digits = raw_get(2)
   let places = raw_get(3)
+  // Up to 15 digits, scale is at most 10^19 and exact, so the quotient is
+  // correctly rounded and one decimal at most converts back. Take the first.
+  // Everything else needs exact integers.
+  let rounded = flat([v, fp(0.0001), F64_GE, v, fp(1000000000000000.0), F64_LT, I32_AND, IF,
+    fp(1.0), lset(4), BLOCK, LOOP, v, scale, [0xa2, 0x9e, 0xb0], ltee(2), [0xb9], scale, [0xa3], v, [0x61], br_if(1), digits, i64c(1000000000000000), I64_GE_U, br_if(1), scale, ten, [0xa2], lset(4), places, i32c(1), I32_ADD, lset(3), br(0), END, END, END,
+    digits, i64c(1), I64_SUB, i64c(999999999999999), I64_GE_U, IF, v, call(14 + offset), lset(3), lset(2), END])
   // For binary32 test the decimal on the original binary32 grid.
   // Start at one significant digit, including for large integers. There
   // are at most nine digits, well inside the precision of the F64 scratch.
@@ -3654,9 +4228,65 @@ fn wasi_float(offset: Int) -> Array[Int] {
   let emit = flat([LOOP, pos, places, I32_EQ, IF, literal_bytes(offset, "."), END, pos, i32c(1), I32_SUB, ltee(5), i32c(64), I32_ADD, LOAD8, call(8 + offset), pos, br_if(0), END, BLOCK, LOOP, places, i32c(0), [0x4e], br_if(1), literal_bytes(offset, "0"), places, i32c(1), I32_ADD, lset(3), br(0), END, END])
   let exponent = flat([raw_get(6), IF, literal_bytes(offset, "e"), raw_get(6), [0xac], call(9 + offset), RETURN, END])
   flat([special, v, zero, [0x61], IF, literal_bytes(offset, "0"), suffix, RETURN, END,
-    narrow, IF, short, ELSE, shortest(offset), END, reversed, scientific,
+    narrow, IF, short, ELSE, rounded, END, reversed, scientific,
     debug, places, i32c(0), [0x4c], I32_AND, lset(1), prefix, emit, exponent, mode, IF,
     v, [0x9d], v, [0x61], IF, literal_bytes(offset, ".0"), END, END, END])
+}
+
+// The shortest decimal of a positive finite F64, as digits / 10^places: the
+// free-format algorithm of Steele and White on exact integers, with the same
+// interval and tie rules as Rust's formatter. R / S is the rest of the value
+// and M / S the distance to the lower neighbour's midpoint. Each integer has
+// 36 32-bit limbs above the output text. The largest needs 1082 bits.
+fn wasi_decimal(offset: Int) -> Array[Int] {
+  let base = raw_get(1)
+  let p = raw_get(2)
+  let x = raw_get(3)
+  let places = raw_get(4)
+  let wide = raw_get(5)
+  let even = raw_get(6)
+  let sign = raw_get(7)
+  let up = raw_get(8)
+  let f = raw_get(9)
+  let digits = raw_get(10)
+  let carry = raw_get(11)
+  let t = raw_get(12)
+  let (r, m, s) = (0, 144, 288)
+  let limb = fn(at: Int) { flat([base, p, I32_ADD, [0x35, 2], uleb(at)]) }
+  let store = fn(at: Int) { flat([base, p, I32_ADD, t, [0x3e, 2], uleb(at)]) }
+  let limbs = fn(body: Array[Int]) { flat([i64c(0), lset(11), i32c(0), lset(2), LOOP, body, p, i32c(4), I32_ADD, ltee(2), i32c(144), I32_LT_U, br_if(0), END]) }
+  let times_ten = fn(at: Int) { limbs(flat([limb(at), i64c(10), I64_MUL, carry, I64_ADD, lset(12), store(at), t, i64c(32), I64_SHR_U, lset(11)])) }
+  let subtract = limbs(flat([limb(r), limb(s), I64_SUB, carry, I64_SUB, lset(12), store(r), t, i64c(63), I64_SHR_U, lset(11)]))
+  // sign = the sign of a + k * b - c
+  let compare = fn(a: Int, k: Array[Int], b: Int, c: Int) {
+    flat([i32c(0), lset(7), limbs(flat([limb(a), k, limb(b), I64_MUL, I64_ADD, carry, I64_ADD, ltee(12), i64c(32), I64_SHR_U, lset(11),
+      t, i64c(0xffffffff), I64_AND, limb(c), I64_SUB, ltee(12), i64c(0), I64_NE, IF, i32c(1), i32c(-1), t, i64c(0), I64_GT_S, SELECT, lset(7), END])),
+      carry, i64c(0), I64_NE, IF, i32c(1), lset(7), END])
+  }
+  // An even significand owns the midpoints on both sides.
+  let above = flat([compare(r, wide.concat(I64_EXTEND_U), m, s), sign, even, I32_ADD, i32c(0), I32_GT_S])
+  let below = flat([compare(r, i64c(0), r, m), sign, even, I32_SUB, i32c(0), I32_LT_S])
+  // Store 2^n of the integer at `at`. Limbs are little-endian.
+  let bit = fn(at: Int, n: Array[Int]) { flat([base, n, i32c(3), I32_SHR_U, I32_ADD, i32c(1), n, i32c(7), I32_AND, [0x74], [0x3a, 0], uleb(at)]) }
+  let negative = flat([i32c(0), x, I32_SUB])
+  let step = fn(at: Int, by: Int) { flat([raw_get(at), i32c(by), I32_ADD, lset(at)]) }
+  flat([word(16), i32c(7), I32_ADD, i32c(-8), I32_AND, ltee(1), i32c(432), I32_ADD, call(13 + offset), base, i32c(0), i32c(432), [0xfc, 11, 0],
+    raw_get(0), I64_REINTERPRET, ltee(9), i64c(52), I64_SHR_U, I32_WRAP, lset(3), f, i64c((1 << 52) - 1), I64_AND, lset(9),
+    // Below a power of two the lower neighbour is half as far away.
+    f, I64_EQZ, x, i32c(0), I32_NE, I32_AND, i32c(1), I32_ADD, lset(5),
+    x, IF, f, i64c(1 << 52), I64_ADD, lset(9), ELSE, i32c(1), lset(3), END,
+    f, i64c(1), I64_AND, I64_EQZ, lset(6), f, wide, I64_EXTEND_U, I64_SHL, lset(9), x, i32c(1075), I32_SUB, wide, I32_SUB, lset(3),
+    x, i32c(0), I32_LT_S, IF, base, f, [0x37, 0, 0], bit(m, i32c(0)), bit(s, negative),
+    ELSE, base, x, i32c(3), I32_SHR_U, I32_ADD, f, x, i32c(7), I32_AND, I64_EXTEND_U, I64_SHL, [0x37, 0, 0], bit(m, x), bit(s, i32c(0)), END,
+    LOOP, above, IF, times_ten(s), step(4, -1), br(1), END, END,
+    LOOP, times_ten(r), times_ten(m), above, I32_EQZ, IF, step(4, 1), br(1), END, END,
+    LOOP, digits, i64c(10), I64_MUL, lset(10),
+    BLOCK, LOOP, compare(r, i64c(0), r, s), sign, i32c(0), I32_LT_S, br_if(1), subtract, digits, i64c(1), I64_ADD, lset(10), br(0), END, END,
+    step(4, 1), below, lset(3), above, ltee(8), x, I32_OR, I32_EQZ, IF, times_ten(r), times_ten(m), br(1), END, END,
+    compare(r, i64c(1), r, s), up, x, I32_EQZ, sign, i32c(0), [0x4e], I32_OR, I32_AND, IF, digits, i64c(1), I64_ADD, lset(10), END,
+    // The last increment can carry.
+    LOOP, digits, i64c(10), [0x82], I64_EQZ, IF, digits, i64c(10), [0x80], lset(10), step(4, -1), br(1), END, END,
+    digits, places, END])
 }
 
 pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int) -> Result[Array[Int], String] {
@@ -3704,12 +4334,16 @@ fn diagnostic_position(source: sourcemap.Source, byte: Int) -> (Int, Int) {
   (row, scalar_index(source.offsets, byte) - scalar_index(source.offsets, source.starts[row]))
 }
 
-fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallback: ir.Span, main: Int, drop_result: Bool, bench: Array[Int]) -> (Extra, Array[Int]) {
+fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallback: ir.Span, main: Int, drop_result: Bool, finish: Int, bench: Array[Int]) -> (Extra, Array[Int]) {
   let offset = start.syscalls.len()
   let mut out = flat([assign_word(16, 128), assign_word(36, 128), i32c(28), call(11 + offset), STORE32, BLOCK, [0x1f, 0x40, 1, 0, 0, 0]])
   let invoke = if drop_result { call(main).concat(DROP) } else { call(main) }
   out = out.concat(if bench.is_empty() { invoke } else { wasi_samples(start, invoke, bench) })
-  out = out.concat(flat([RETURN, END, END, assign_word(16, 128), assign_word(32, 0)]))
+  // Flush streams and remove temporary entries however the program ends. An
+  // unwound program leaves the call depth of its last frame.
+  let ended = if finish < 0 { [] } else { flat([call(finish), DROP]) }
+  let unwound = assign_word(24, 0).concat(ended)
+  out = out.concat(flat([ended, RETURN, END, END, assign_word(16, 128), assign_word(32, 0), word(EXIT), IF, unwound, word(EXIT), i32c(1), I32_SUB, call(1), UNREACHABLE, END]))
   let mut data = start.data
   let mut sources: Array[sourcemap.Source] = []
   for (path, src) in files { sources = sources.push(sourcemap.source(path, src)) }
@@ -3747,7 +4381,7 @@ fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallbac
     }
     id += 1
   }
-  (Extra { data, ..start }, out.concat(flat([i32c(2), call(10 + offset), i32c(1), call(1), END])))
+  (Extra { data, ..start }, out.concat(flat([i32c(2), call(10 + offset), unwound, i32c(1), call(1), END])))
 }
 
 fn fp(v: F64) -> Array[Int] { double(ir.unsigned(v.to_bits().to_string()).unwrap()) }
@@ -3908,105 +4542,115 @@ pub fn wasi_utf8() -> Array[Int] {
 }
 
 // Insert the new name into the sorted prefix using unsigned UTF-8 comparison.
-// Local 2 counts entries, 3 holds the array, 4 the new name and 5/6 the bounds.
+// Local 1 counts entries, 3 holds the array, 4 the new name and 5/6 the bounds.
 fn wasi_insert(array: Int, compare: Int) -> Array[Int] {
   let a = raw_get(3)
   let lo = raw_get(5)
   let hi = raw_get(6)
   let mid = flat([lo, hi, I32_ADD, i32c(1), [0x76]])
-  let search = flat([i32c(0), lset(5), raw_get(2), lset(6), BLOCK, LOOP, lo, hi, I32_GE_U, br_if(1), a, mid, array_get(array), AS_NON_NULL, raw_get(4), AS_NON_NULL, call(compare), i32c(-1), I32_EQ, IF, mid, i32c(1), I32_ADD, lset(5), ELSE, mid, lset(6), END, br(0), END, END])
-  flat([lset(4), search, a, lo, i32c(1), I32_ADD, a, lo, raw_get(2), lo, I32_SUB, array_copy(array), a, lo, raw_get(4), AS_NON_NULL, array_set(array)])
+  let search = flat([i32c(0), lset(5), raw_get(1), lset(6), BLOCK, LOOP, lo, hi, I32_GE_U, br_if(1), a, mid, array_get(array), AS_NON_NULL, raw_get(4), AS_NON_NULL, call(compare), i32c(-1), I32_EQ, IF, mid, i32c(1), I32_ADD, lset(5), ELSE, mid, lset(6), END, br(0), END, END])
+  flat([lset(4), search, a, lo, i32c(1), I32_ADD, a, lo, raw_get(1), lo, I32_SUB, array_copy(array), a, lo, raw_get(4), AS_NON_NULL, array_set(array)])
 }
 
-fn wasi_fs(start: Body, name: String, args: Array[Int], ty: ir.Ty, payload: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
-  let (a, denied) = wasi_error(start, ty, "permission denied: " + name)
-  let (b, failed) = wasi_error(a, ty, "file operation failed: " + name)
-  let (c, string) = wasi_string(b)
-  let st = value_of(b.t, ir.Ty.String)
+// ADR 0358. The primitives of the WASI host runtime. A `raw_` name is one
+// Preview 1 call. The others access scratch memory, build strings and arrays
+// in place, or hold the runtime state in a typed global.
+fn wasi_primitive(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
+  let mut b = start
   let t = index_of(b.t, ir.Ty.String)
-  let (base, compare) = if name == "Fs.list" { structural(c, ir.Ty.String, false, span)? } else { (c, 0) }
-  let (initial, sig) = add_type(base.x, func_type(if args.len() == 1 { [st] } else { [st, st] }, [value_of(b.t, ty)]))
-  let mut x = initial
-  let write = name == "Fs.write_text"
-  let rename = name == "Fs.rename"
-  let list = name == "Fs.list"
-  let root = word(if write || name == "Fs.create_dir" { 100 } else if rename || name == "Fs.remove" { 104 } else { 96 })
-  let grow = call(runtime_index(x, 9))
-  let fail = flat([IF, failed, END])
-  let close = flat([word(12), syscall(x, "fd_close"), DROP])
-  let abort = flat([IF, close, failed, END])
-  let j = raw_get(args.len())
-  let set_j = lset(args.len())
-  let n = flat([raw_get(0), ARRAY_LEN])
-  let second = flat([i32c(128), n, I32_ADD])
-  let mut code = flat([root, I32_EQZ, IF, denied, END])
-  for k in 0..<args.len() {
-    let ptr = if k == 0 { i32c(128) } else { second }
-    let len = flat([raw_get(k), ARRAY_LEN])
-    let byte = flat([raw_get(k), j, array_get_u(t)])
-    let path = if k == 0 || rename { flat([len, I32_EQZ, fail, raw_get(k), i32c(0), array_get_u(t), i32c(47), I32_EQ, IF, denied, END]) } else { [] }
-    code = code.concat(flat([path, ptr, len, I32_ADD, grow, i32c(0), set_j, BLOCK, LOOP, j, len, I32_GE_U, br_if(1), ptr, j, I32_ADD, byte, STORE8, j, i32c(1), I32_ADD, set_j, br(0), END, END]))
-  }
-  let mut locals = [(1, Val.I32)]
-  if name == "Fs.exists" || name == "Fs.metadata" {
-    code = code.concat(flat([root, i32c(0), i32c(128), n, i32c(128), syscall(x, "path_filestat_get"), set_j]))
-    if name == "Fs.exists" {
-      code = code.concat(flat([j, i32c(44), I32_NE, j, I32_EQZ, I32_EQZ, I32_AND, fail, j, I32_EQZ]))
-    } else {
-      // path_filestat_get uses lookup flags 0, matching symlink_metadata.
-      code = code.concat(flat([j, fail, i32c(1), i32c(144), LOAD8, set_j]))
-      for (kind, label) in [(3, "directory"), (4, "file"), (7, "symlink"), (0, "other")] {
-        if kind != 0 { code = code.concat(flat([j, i32c(kind), I32_EQ, IF])) }
-        for (i, byte) in bytes(label).iter().enumerate() {
-          code = code.concat(flat([i32c(i), i32c(byte), STORE8]))
-        }
-        code = code.concat(assign_word(12, label.byte_len()))
-        if kind != 0 { code = code.concat(ELSE) }
-      }
-      code = code.concat(flat([END, END, END, i32c(0), word(12), call(string), i32c(160), [0x29, 3, 0], i32c(176), [0x29, 3, 0], i64c(1000000), I64_DIV_S, struct_new(index_of(b.t, payload))]))
+  if name.starts_with("raw_") {
+    let syscall_name = name.substring(4, name.len()).unwrap()
+    let target = match syscall_name {
+      "fd_write" => call(0),
+      "environ_sizes_get" => call(2),
+      "environ_get" => call(3),
+      _ => syscall(b.x, syscall_name),
     }
-  } else if name == "Fs.remove" {
-    // Preserve the path across the no-follow stat. Only regular files and
-    // empty directories may be removed under the modify grant.
-    let stat = flat([second, i32c(7), I32_ADD, i32c(-8), I32_AND])
-    let path = flat([root, i32c(128), n])
-    code = code.concat(flat([stat, i32c(64), I32_ADD, grow, root, i32c(0), i32c(128), n, stat, syscall(x, "path_filestat_get"), fail, stat, i32c(16), I32_ADD, LOAD8, set_j]))
-    code = code.concat(flat([j, i32c(3), I32_EQ, IF, path, syscall(x, "path_remove_directory"), fail, ELSE, j, i32c(4), I32_NE, fail, path, syscall(x, "path_unlink_file"), fail, END, i32c(0)]))
-  } else if rename {
-    code = code.concat(flat([root, i32c(128), n, root, second, raw_get(1), ARRAY_LEN, syscall(x, "path_rename"), fail, i32c(0)]))
-  } else if name == "Fs.create_dir" {
-    code = code.concat(flat([root, i32c(128), n, syscall(x, "path_create_directory"), fail, i32c(0)]))
-  } else {
-    let rights = if write { 64 } else if list { 16384 } else { 2 }
-    code = code.concat(flat([root, i32c(0), i32c(128), n, i32c(if write { 5 } else if list { 2 } else { 0 }), i64c(rights), i64c(0), i32c(0), i32c(12), syscall(x, "path_open"), fail]))
-    if write {
-      code = code.concat(flat([i32c(0), second, STORE32, i32c(4), raw_get(1), ARRAY_LEN, STORE32, BLOCK, LOOP, word(4), I32_EQZ, br_if(1), word(12), i32c(0), i32c(1), i32c(8), call(0), abort, word(8), I32_EQZ, abort, i32c(0), word(0), word(8), I32_ADD, STORE32, i32c(4), word(4), word(8), I32_SUB, STORE32, br(0), END, END, close, i32c(0)]))
-    } else if list {
-      let array = index_of(b.t, payload)
-      locals = locals.push((1, Val.I32)).push((1, nullable(value_of(b.t, payload)))).push((1, nullable(st))).push((2, Val.I32))
-      let len = flat([j, i32c(16), I32_ADD, LOAD32])
-      let ptr = flat([j, i32c(24), I32_ADD])
-      code = code.concat(flat([i32c(4194432), grow, word(12), i32c(128), i32c(4194304), i64c(0), i32c(8), syscall(x, "fd_readdir"), abort, close, word(8), i32c(4194304), I32_GE_U, fail]))
-      for pass in 0..<2 {
-        let fill = if pass == 0 { [] } else { flat([ptr, len, call(string), wasi_insert(array, compare)]) }
-        code = code.concat(flat([i32c(128), set_j, i32c(0), lset(2), BLOCK, LOOP, j, word(8), i32c(128), I32_ADD, I32_GE_U, br_if(1), ptr, LOAD8, i32c(46), I32_NE, len, i32c(2), I32_GT_U, I32_OR, len, i32c(2), I32_EQ, ptr, i32c(1), I32_ADD, LOAD8, i32c(46), I32_NE, I32_AND, I32_OR, IF, fill, raw_get(2), i32c(1), I32_ADD, lset(2), END, ptr, len, I32_ADD, set_j, br(0), END, END]))
-        if pass == 0 { code = code.concat(flat([raw_get(2), array_new_default(array), lset(3)])) }
-      }
-      code = code.concat(flat([raw_get(3), AS_NON_NULL]))
-    } else {
-      let (typed, validator) = add_type(x, func_type([Val.I32], [Val.I32]))
-      let (ready, valid) = add_helper(typed, validator, [(2, Val.I32)], wasi_utf8())
-      let suffix = bytes(": stream did not contain valid UTF-8")
-      x = Extra { data: ready.data.push(suffix), ..ready }
-      locals = locals.push((1, nullable(st)))
-      let invalid = flat([i32c(128), call(valid), I32_EQZ, IF, i32c(1), i32c(1), n, i32c(suffix.len()), I32_ADD, array_new_default(t), ltee(2), i32c(0), raw_get(0), i32c(0), n, array_copy(t), raw_get(2), n, i32c(0), i32c(suffix.len()), gc(0x12), uleb(t), uleb(ready.data.len()), raw_get(2), AS_NON_NULL, struct_new(variant_index(b.t, ty, 1)), RETURN, END])
-      code = code.concat(flat([assign_word(0, 128), assign_word(4, 32768), LOOP, word(0), word(4), I32_ADD, grow, word(12), i32c(0), i32c(1), i32c(8), syscall(x, "fd_read"), abort, i32c(0), word(0), word(8), I32_ADD, STORE32, word(0), i32c(4194432), I32_GT_U, abort, word(8), br_if(0), END, close, invalid, i32c(128), word(0), i32c(128), I32_SUB, call(string)]))
+    let params = preview(syscall_name)
+    for (k, arg) in args.iter().enumerate() {
+      b = get(b, arg)
+      if params.is_empty() || params[k] == Val.I32 { b = put(b, [I32_WRAP]) }
     }
+    return Ok(put(b, [target, I64_EXTEND_U]))
   }
-  let (ready, id) = add_helper(x, sig, locals, flat([i32c(0), i32c(2), code, struct_new(variant_index(b.t, ty, 0)), END]))
-  let mut result = Body { x: ready, ..start }
-  for arg in args { result = get(result, arg) }
-  Ok(put(result, [call(id)]))
+  if name == "started" {
+    return Ok(put(b, [gget(3), [0xd1], I32_EQZ]))
+  }
+  if name == "load" {
+    return Ok(put(b, [gget(3), AS_NON_NULL]))
+  }
+  if name == "save" {
+    return Ok(put(get(b, args[0]), [gset(3), i32c(0)]))
+  }
+  let word_at = fn(b: Body, k: Int) -> Body { put(get(b, args[k]), [I32_WRAP]) }
+  match name {
+    "load8" => return Ok(put(word_at(b, 0), [LOAD8, I64_EXTEND_U])),
+    "load32" => return Ok(put(word_at(b, 0), [LOAD32, I64_EXTEND_U])),
+    "load64" => return Ok(put(word_at(b, 0), [LOAD64])),
+    "store32" => return Ok(put(word_at(word_at(b, 0), 1), [STORE32, i32c(0)])),
+    "store64" => return Ok(put(get(word_at(b, 0), args[1]), [STORE64, i32c(0)])),
+    "reserve" => return Ok(put(word_at(b, 0), [call(runtime_index(b.x, 9)), i32c(0)])),
+    "cell" => return Ok(put(get(b, args[0]), [i32c(1), gc(0x06), uleb(index_of(b.t, ty))])),
+    "peek" => return Ok(put(get(b, args[0]), [i32c(0), array_get(index_of(b.t, local_ty(b, args[0]))), AS_NON_NULL])),
+    "poke" => return Ok(put(get(put(get(b, args[0]), [i32c(0)]), args[1]), [array_set(index_of(b.t, local_ty(b, args[0]))), i32c(0)])),
+    "names" | "columns" => return Ok(put(word_at(b, 0), [array_new_default(index_of(b.t, ty))])),
+    "column" => return Ok(put(get(word_at(get(b, args[0]), 1), args[2]), [array_set(index_of(b.t, local_ty(b, args[0]))), i32c(0)])),
+    _ => (),
+  }
+  let (ready, helper) = wasi_helper(b, name, args, t, span)?
+  b = ready
+  for (k, arg) in args.iter().enumerate() {
+    b = get(b, arg)
+    if local_ty(b, arg) == ir.Ty.Int { b = put(b, [I32_WRAP]) }
+  }
+  Ok(put(b, if ty == ir.Ty.Unit { [call(helper), i32c(0)] } else { [call(helper)] }))
+}
+
+fn wasi_helper(b: Body, name: String, args: Array[Int], t: Int, span: ir.Span) -> Result[(Body, Int), Unsupported] {
+  let cached = "$wasi." + name
+  if let Some(id) = b.x.named.get(cached) {
+    return Ok((b, id))
+  }
+  let i = Val.I32
+  let st = value_of(b.t, ir.Ty.String)
+  let mut start = b
+  let mut locals = [(1, i)]
+  let mut params = [i, st]
+  let mut results: Array[Val] = []
+  let mut code: Array[Int] = []
+  match name {
+    // (address, string): copy the bytes to scratch.
+    "put" => {
+      let j = raw_get(2)
+      code = flat([BLOCK, LOOP, j, raw_get(1), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), j, I32_ADD, raw_get(1), j, array_get_u(t), STORE8, j, i32c(1), I32_ADD, lset(2), br(0), END, END, END])
+    },
+    "text" => {
+      let (next, id) = wasi_string(b)
+      return Ok((Body { x: Extra { named: next.x.named.insert(cached, id), ..next.x }, ..next }, id))
+    },
+    "octets" => {
+      let ints = ir.Ty.Array(ir.Ty.Int)
+      let array = index_of(b.t, ints)
+      let j = raw_get(1)
+      params = [st]
+      results = [value_of(b.t, ints)]
+      locals = [(1, i), (1, nullable(reference(array)))]
+      code = flat([raw_get(0), ARRAY_LEN, array_new_default(array), lset(2), BLOCK, LOOP, j, raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(2), j, raw_get(0), j, array_get_u(t), I64_EXTEND_U, array_set(array), j, i32c(1), I32_ADD, lset(1), br(0), END, END, raw_get(2), AS_NON_NULL, END])
+    },
+    // (array, count, name): keep the first `count` names sorted.
+    "insert" => {
+      let list = ir.Ty.Array(ir.Ty.String)
+      let (next, compare) = structural(b, ir.Ty.String, false, span)?
+      start = next
+      params = [value_of(b.t, list), i, st]
+      locals = [(1, nullable(value_of(b.t, list))), (1, nullable(st)), (2, i)]
+      code = flat([raw_get(0), lset(3), raw_get(2), wasi_insert(index_of(b.t, list), compare), END])
+    },
+    _ => return Err(unsupported(span, name)),
+  }
+  let (x, sig) = add_type(start.x, func_type(params, results))
+  let (next, id) = add_helper(x, sig, locals, code)
+  Ok((Body { x: Extra { named: next.named.insert(cached, id), ..next }, ..start }, id))
 }
 
 // ADR 0337. The adapter exchanges 8-byte slots in memory zero. Scalars
@@ -4158,18 +4802,12 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
   let mut b = put(start, [i32c(0), i32c(2)])
   let fail = flat([IF, i32c(1), call(1), UNREACHABLE, END])
   let grow = call(runtime_index(b.x, 9))
-  if ["Fs.read_text", "Fs.write_text", "Fs.exists", "Fs.metadata", "Fs.rename", "Fs.create_dir", "Fs.remove", "Fs.list"].contains(name) {
-    return wasi_fs(start, name, args, ty, payload, span)
-  }
   if b.x.syscalls.contains("shiki_" + name) {
     return network_effect(start, name, args, ty, payload, span)
   }
-  if name == "Cli.stdin" {
-    let (next, string) = wasi_string(b)
-    b = put(next, [assign_word(0, 128), assign_word(4, 32768), LOOP, word(0), word(4), I32_ADD, grow, i32c(0), i32c(0), i32c(1), i32c(8), syscall(b.x, "fd_read"), fail, i32c(0), word(0), word(8), I32_ADD, STORE32, word(8), br_if(0), END, i32c(128), word(0), i32c(128), I32_SUB, call(string)])
-  } else if name == "Cli.stderr" {
+  if name == "Cli.stderr" {
     let (next, show) = printer(b, ir.Ty.String, span)?
-    b = put(get(next, args[0]), [i32c(0), call(show), i32c(2), call(runtime_index(b.x, 6)), word(108), fail, i32c(0)])
+    b = put(get(next, args[0]), [i32c(0), call(show), i32c(10), call(runtime_index(b.x, 4)), i32c(2), call(runtime_index(b.x, 6)), word(108), fail, i32c(0)])
   } else if name == "Clock.monotonic_nanos" || name == "Clock.now_millis" {
     let (with_error, denied) = wasi_error(start, ty, "permission denied: " + name)
     let (x, sig) = add_type(with_error.x, func_type([], [value_of(b.t, ty)]))
@@ -4194,25 +4832,6 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
     let body = flat([BLOCK, LOOP, j, len, I32_GE_U, br_if(1), a, j, i32c(128), j, I32_ADD, LOAD8, I64_EXTEND_U, array_set(array), j, i32c(1), I32_ADD, lset(2), br(0), END, END, i32c(0), i32c(2), a, AS_NON_NULL, struct_new(variant_index(b.t, ty, 0)), END])
     let (ready, id) = add_helper(Extra { data, ..x }, sig, [(2, Val.I32), (1, nullable(reference(array)))], setup.concat(body))
     return Ok(put(get(Body { x: ready, ..start }, args[0]), [call(id)]))
-  } else if name == "Env.get" {
-    let (a, denied) = wasi_error(start, ty, "permission denied: Env.get")
-    let (next, string) = wasi_string(a)
-    let st = value_of(b.t, ir.Ty.String)
-    let (x, sig) = add_type(next.x, func_type([st], [value_of(b.t, ty)]))
-    let key = raw_get(0)
-    let cursor = raw_get(1)
-    let ptr = raw_get(2)
-    let j = raw_get(3)
-    let invalid = flat([BLOCK, LOOP, j, key, ARRAY_LEN, I32_GE_U, br_if(1), key, j, array_get_u(index_of(b.t, ir.Ty.String)), ltee(2), I32_EQZ, ptr, i32c(61), I32_EQ, I32_OR, IF, i32c(0), i32c(2), i32c(0), i32c(1), struct_new(variant_index(b.t, payload, 0)), struct_new(variant_index(b.t, ty, 0)), RETURN, END, j, i32c(1), I32_ADD, lset(3), br(0), END, END])
-    let setup = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(1), word(4), I32_ADD, i32c(16), I32_ADD, grow, word(0), IF, i32c(128), cursor, call(3), fail, END])
-    let mut prefix = i32c(1)
-    for (k, byte) in bytes("SHIKI_VALUE_").iter().enumerate() {
-      prefix = prefix.concat(flat([ptr, i32c(k), I32_ADD, LOAD8, i32c(byte), I32_EQ, I32_AND]))
-    }
-    let scan = flat([BLOCK, LOOP, cursor, i32c(128), I32_EQ, br_if(1), cursor, i32c(4), I32_SUB, ltee(1), LOAD32, lset(2), prefix, I32_EQZ, br_if(0), ptr, i32c(12), I32_ADD, lset(2), i32c(0), lset(3), BLOCK, LOOP, j, key, ARRAY_LEN, I32_GE_U, br_if(1), ptr, LOAD8, I32_EQZ, br_if(2), ptr, LOAD8, key, j, array_get_u(index_of(b.t, ir.Ty.String)), I32_NE, br_if(2), j, i32c(1), I32_ADD, lset(3), ptr, i32c(1), I32_ADD, lset(2), br(0), END, END, ptr, LOAD8, i32c(61), I32_NE, br_if(0)])
-    let found = flat([i32c(0), i32c(2), ptr, i32c(1), I32_ADD, LOAD8, i32c(48), I32_EQ, IF, i32c(0), i32c(2), i32c(0), i32c(1), struct_new(variant_index(b.t, payload, 0)), struct_new(variant_index(b.t, ty, 0)), RETURN, END, ptr, i32c(2), I32_ADD, lset(2), i32c(0), lset(3), BLOCK, LOOP, ptr, j, I32_ADD, LOAD8, I32_EQZ, br_if(1), j, i32c(1), I32_ADD, lset(3), br(0), END, END, i32c(1), i32c(1), ptr, j, call(string), struct_new(variant_index(b.t, payload, 1)), struct_new(variant_index(b.t, ty, 0)), RETURN, END, END, denied, END])
-    let (ready, id) = add_helper(x, sig, [(3, Val.I32)], flat([invalid, setup, scan, found]))
-    return Ok(put(get(Body { x: ready, ..next }, args[0]), [call(id)]))
   } else if name == "Cli.args" {
     let (next, string) = wasi_string(b)
     let array = index_of(b.t, payload)
@@ -4232,17 +4851,9 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
   Ok(put(b, [struct_new(variant_index(b.t, ty, 0))]))
 }
 
-pub fn wasi_package(checked: infer.Checked) -> Result[hir.Package, resolve.Problem] {
-  let p = portable(checked, true)?
-  let mut operations: Map[String, Int] = Map.new()
-  let table = shapes.Table { wasi: true, ..p.table }
-  let added = shapes.imports(table).len() - shapes.host_operations().len()
-  for (index, (_, name)) in shapes.imports(table).iter().enumerate() { operations = operations.insert(name, index + 3) }
-  for name in p.table.operations {
-    let index = p.table.operations.get(name).unwrap()
-    operations = operations.insert(name, if index >= 3 + shapes.host_operations().len() { index + added } else { index })
-  }
-  Ok(hir.Package { table: shapes.Table { operations, ..table }, ..p })
+// `host` is false for an HTTP handler, which has no files or console input.
+pub fn wasi_package(checked: infer.Checked, host: Bool) -> Result[hir.Package, resolve.Problem] {
+  portable(checked, true, true, host)
 }
 
 // A sign, decimal mantissa and optional signed exponent. NaN is the

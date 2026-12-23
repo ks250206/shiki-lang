@@ -4,6 +4,8 @@ use std::{fs, io, path::Path};
 #[path = "../../shiki-interpreter/src/frame.rs"]
 mod frame;
 pub mod native;
+pub mod route;
+use route::By;
 
 /// A nonempty working directory selects a staged compiler invocation.
 /// Running the resulting user program retains the caller's environment.
@@ -51,12 +53,15 @@ pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::C
 pub const PRELUDE: &str = shiki_interpreter::ir::prelude::SOURCE;
 
 /// Wasmtime starts with an empty guest environment. Forward only the
-/// explicit opt-out, including when running an already compiled artifact.
+/// explicit opt-outs, including when running an already compiled artifact.
+/// `Env.get` reads neither of them.
 pub fn wasi_debug_args() -> impl Iterator<Item = &'static str> {
-    (std::env::var("SHIKI_NO_DBG").as_deref() == Ok("1"))
-        .then_some(["--env", "SHIKI_NO_DBG=1"])
+    let debug = std::env::var("SHIKI_NO_DBG").as_deref() == Ok("1");
+    let plain = std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty());
+    [(debug, "SHIKI_NO_DBG=1"), (plain, "NO_COLOR=1")]
         .into_iter()
-        .flatten()
+        .filter(|(on, _)| *on)
+        .flat_map(|(_, value)| ["--env", value])
 }
 
 // Requests run serially on the CLI's large-stack worker.
@@ -84,6 +89,9 @@ pub fn write_preparation(marker: &Path) -> io::Result<()> {
 
 pub fn read_preparation(marker: &Path) -> io::Result<()> {
     native::read_handoff(marker)?;
+    if marker.is_file() {
+        route::load(marker);
+    }
     let diagnostics = marker.with_extension("diagnostics");
     if diagnostics.is_file() {
         HOST_DIAGNOSTICS.set(fs::read_to_string(diagnostics)?);
@@ -105,6 +113,74 @@ pub fn set_stage2_args(args: Vec<String>) {
 pub fn finish_stage2() -> bool {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
     HOST_REQUIRED.replace(false)
+}
+
+fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .take_while(|s| *s != "--")
+        .enumerate()
+        .find_map(|(i, s)| match s.strip_prefix(name)? {
+            "" => args.get(i + 1).map(String::as_str),
+            value => value.strip_prefix('='),
+        })
+}
+
+/// Record the route of the build or run that Stage 2 finished by itself.
+/// Its other commands have no route.
+fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+    if !route::enabled() {
+        return;
+    }
+    let embedded = STAGE2_ARGS.with_borrow(Clone::clone);
+    let binary = if embedded.is_some() {
+        "embedded"
+    } else {
+        "external"
+    };
+    let args = embedded.unwrap_or_else(|| std::env::args().skip(1).collect());
+    let Some(command @ ("run" | "build" | "science")) = args.first().map(String::as_str) else {
+        return;
+    };
+    let default = std::env::var("SHIKI_PIPELINE").unwrap_or_default();
+    let requested = option(&args, "--pipeline")
+        .or(Some(default.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    let target = target
+        .or_else(|| option(&args, "--target"))
+        .unwrap_or("wasm");
+    route::finish(Some(binary), command, target, requested, route, reason);
+    // The standalone driver ends in C, without returning to the CLI.
+    route::flush();
+}
+
+fn stage2_unsupported(target: Option<&str>) {
+    stage2_route(target, "unsupported", Some("core_unsupported"));
+}
+
+fn reject(by: By, phase: &str, message: &str) {
+    let event = match by {
+        By::Stage2 => "stage2_rejected",
+        By::Host => "host_rejected",
+    };
+    route::note(
+        event,
+        by,
+        serde_json::json!({"phase": phase, "code": "SHK-B001", "feature": message}),
+    );
+}
+
+// A diagnostic of the Shiki driver, with the fields of a native rejection.
+fn stage2_rejected(phase: &str, detail: &str) -> bool {
+    let d: serde_json::Value = serde_json::from_str(detail).unwrap_or_default();
+    let mut fields = serde_json::json!({
+        "phase": phase, "code": d["code"], "feature": d["message"],
+    });
+    for key in ["span", "line", "column"] {
+        fields[key] = d[key].clone();
+    }
+    route::note("stage2_rejected", By::Stage2, fields);
+    d["code"] == "SHK-B001"
 }
 
 /// The standard module with its host built-ins replaced by provider code.
@@ -369,9 +445,16 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             vec!["ok".into()]
         }
         "Fs.read_text" if arg(0)? == "\0host-backend" => {
-            let marker = std::env::var_os("SHIKI_STAGE2_HANDOFF")
-                .ok_or_else(|| io::Error::other("no parent host"))?;
-            fs::File::create_new(marker)?;
+            let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF") else {
+                // Nothing can take the program over from a standalone
+                // compiler. A checker error is reported without a route.
+                if matches!(route::rejection().as_deref(), Some("SHK-B001" | "SHK-I002")) {
+                    stage2_unsupported(None);
+                }
+                return Err(io::Error::other("no parent host"));
+            };
+            fs::File::create_new(&marker)?;
+            let _ = route::save(Path::new(&marker));
             vec!["ok".into()]
         }
         "Cli.read_frame" => {
@@ -456,16 +539,27 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
         "Process.spawn" if arg(0)? == "\0component-layout" => {
             let mut result = status(true);
-            result[1] = component::layout(arg(2)?)?;
+            result[1] = component::layout(arg(2)?).inspect_err(|e| {
+                reject(By::Stage2, "link", &e.to_string());
+                stage2_unsupported(None);
+            })?;
             result
         }
         "Process.spawn" if arg(0)? == "\0component" => {
             let mut result = status(true);
             result[1] =
-                component::publish_library(arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)? == "true")?;
+                component::publish_library(arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)? == "true")
+                    .inspect_err(|e| {
+                    reject(By::Stage2, "link", &e.to_string());
+                    stage2_unsupported(Some(args[2]));
+                })?;
+            route::output(By::Stage2, "direct", fs::metadata(arg(3)?)?.len());
+            stage2_route(Some(arg(2)?), "core", None);
             result
         }
-        "Process.spawn" if arg(0)? == "\0artifact" => artifact(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0artifact" => artifact_by(&args[2..], By::Stage2, &|| {
+            stage2_route(args.get(2).copied(), "core", None)
+        })?,
         "Process.spawn" if arg(0)? == "\0cache" => {
             vec![
                 "0".into(),
@@ -514,7 +608,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             eprint!("{}", arg(0)?);
             vec![]
         }
-        "Cli.exit" => std::process::exit(arg(0)?.parse().unwrap_or(1)),
+        "Cli.exit" => {
+            route::flush();
+            std::process::exit(arg(0)?.parse().unwrap_or(1))
+        }
         "Env.list" => vec![],
         "Fs.read_text" if arg(0)? == "\0bench-driver" => {
             let driver = std::env::var_os("SHIKI_BENCH_DRIVER")
@@ -564,6 +661,21 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
+        "Fs.write_text" if arg(0)? == "\0legacy-unsupported" => {
+            let reason = Some("legacy_pipeline_unsupported");
+            stage2_route(Some(arg(1)?), "unsupported", reason);
+            vec![]
+        }
+        "Fs.write_text" if arg(0)?.starts_with("\0rejected:") => {
+            stage2_rejected(&arg(0)?[10..], arg(1)?);
+            vec![]
+        }
+        "Fs.write_text" if arg(0)?.starts_with("\0unsupported:") => {
+            if stage2_rejected(&arg(0)?[13..], arg(1)?) {
+                stage2_unsupported(None);
+            }
+            vec![]
+        }
         "Fs.write_text" => {
             fs::write(arg(0)?, arg(1)?)?;
             vec![]
@@ -606,6 +718,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0exec" => {
             let mut command = host_command(arg(2)?, "")?;
+            stage2_route(Some("native"), "core", None);
             live(command.args(&args[3..]))?
         }
         "Process.spawn" if arg(0)? == "\0test" => {
@@ -1092,21 +1205,29 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
     let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
         .map_err(|_| io::Error::other("invalid optimized Core"))?;
+    let target = if jit { "jit" } else { "interpreter" };
+    let refused = |message: String| {
+        reject(By::Stage2, "generate", &message);
+        stage2_unsupported(Some(target));
+        io::Error::other(message)
+    };
     let outcome = if jit {
         let code = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
-            .map_err(|e| io::Error::other(format!("JIT: {e:?}")))?;
+            .map_err(|e| refused(format!("JIT: {e:?}")))?;
         let main = code
             .function("main")
             .or_else(|| code.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
+        stage2_route(Some(target), "core", None);
         code.call(main, None).map(|_| ())
     } else {
         let vm = crate::ir::compile_with_config(&verified, &config)
-            .map_err(|e| io::Error::other(format!("interpreter: {e:?}")))?;
+            .map_err(|e| refused(format!("interpreter: {e:?}")))?;
         let main = vm
             .function("main")
             .or_else(|| vm.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
+        stage2_route(Some(target), "core", None);
         vm.run_entry(
             main,
             verified.program().functions[main.0].signature.item.span,
@@ -1162,7 +1283,22 @@ pub fn configure_wasi_network(
     Ok(())
 }
 
-pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
+/// The host's entry to the direct backends' last step. The caller decides
+/// the route. `record` runs once the module is final, before a guest starts:
+/// the guest can run for any time, or be interrupted.
+pub fn artifact(flags: &[&str], record: &dyn Fn()) -> io::Result<Vec<String>> {
+    artifact_by(flags, By::Host, record)
+}
+
+fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<String>> {
+    // Only Stage 2 can hand its program over to the host.
+    let handoff = || by == By::Stage2 && invoke("Fs.read_text", &["\0host-backend"]).is_ok();
+    let published = |bytes: usize| {
+        if !flags[1].is_empty() {
+            route::output(by, "direct", bytes as u64);
+        }
+        record();
+    };
     use std::process::Command;
     let [target, out, data, map, policy, json, options, argv @ ..] = flags else {
         return Err(io::Error::other("invalid artifact request"));
@@ -1193,6 +1329,7 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             check_output(&map_path)?;
             publish(&output, runtime.as_bytes())?;
             publish(&map_path, map.as_bytes())?;
+            published(runtime.len());
             command.arg(&output);
             if !policy.is_empty() {
                 command.args(["--policy", policy]);
@@ -1207,7 +1344,12 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             if *target == "wasm" && services.required() {
                 // Preview 1 shares the direct emitter. Let its existing host
                 // checker report the unsupported operation at the call site.
-                if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
+                reject(
+                    by,
+                    "link",
+                    "WASI network operations require --target wasip2",
+                );
+                if handoff() {
                     return Ok(status(true));
                 }
                 return Err(io::Error::new(
@@ -1218,17 +1360,30 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             let bytes = if matches!(*target, "wasm" | "wasip2") {
                 // A rejected direct module must never reach Wasmtime or be
                 // published. Request host lowering before any guest executes.
-                if !crate::provider_link::imports_providers(&bytes)?
-                    && let Err(e) = wasmparser::Validator::new().validate_all(&bytes)
-                {
-                    if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
+                let providers = crate::provider_link::imports_providers(&bytes)?;
+                if !providers && let Err(e) = wasmparser::Validator::new().validate_all(&bytes) {
+                    route::note(
+                        "validator_rejected",
+                        by,
+                        serde_json::json!({"code": "SHK-B001", "feature": e.to_string()}),
+                    );
+                    if handoff() {
                         return Ok(status(true));
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
                 let linked = crate::provider_link::link(bytes, crate::provider_link::reactor)?;
+                if providers {
+                    route::note("provider_linked", by, serde_json::json!({}));
+                }
                 if *target == "wasip2" {
-                    wasip2::encode(&linked, run, &services, &network)?
+                    let component = wasip2::encode(&linked, run, &services, &network)?;
+                    route::note(
+                        "adapter_attached",
+                        by,
+                        serde_json::json!({"adapter": "wasi_snapshot_preview1", "world": services.world()}),
+                    );
+                    component
                 } else {
                     linked
                 }
@@ -1288,6 +1443,7 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             }
             publish(&output, &bytes)
                 .map_err(|e| io::Error::other(format!("cannot write {}: {e}", output.display())))?;
+            published(bytes.len());
             if !run && json && *target == "wasip2" {
                 use sha2::{Digest, Sha256};
                 let record = build_record(target, WASIP2, format!("{:x}", Sha256::digest(&bytes)));
@@ -1303,31 +1459,117 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
     }
     let mut result = live(&mut command)?;
     if root.join("trap.json").exists() {
-        let sites: Vec<(String, usize, usize, usize, String, String)> =
-            serde_json::from_slice(&fs::read(root.join("trap.json"))?)?;
-        let (_, file, start, end, code, message) = sites
-            .first()
-            .ok_or_else(|| io::Error::other("invalid WasmGC trap report"))?;
+        let sites: Vec<sites::Site> = serde_json::from_slice(&fs::read(root.join("trap.json"))?)?;
         result[0] = "1".into();
         let files: Vec<(String, String)> = if options.is_empty() {
             vec![]
         } else {
             serde_json::from_str(options)?
         };
-        let (path, text) = files.get(*file).cloned().unwrap_or_default();
-        if json {
-            result[2].push_str(&diagnostic(code, message, &path, &text, *start, *end));
-            result[2].push('\n');
-        } else if !text.is_empty() {
-            let (line, column) = crate::lines::line_column(&text, *start);
-            result[2].push_str(&format!(
-                "{path}:{line}:{column}: error[{code}]: {message}\n"
-            ));
-        } else {
-            result[2].push_str(&format!("{code} {file}:{start}:{end} {message}\n"));
-        }
+        result[2].push_str(&trap_text(&sites, &files, json)?);
     }
     Ok(result)
+}
+
+#[path = "backend/wasmgc/sites.rs"]
+pub mod sites;
+
+/// A trap report as `backend::wasmgc` shows it: the code and message of the
+/// fault, at the nearest site with a position in `files`. Without one, only
+/// the entry file is known.
+fn trap_text(sites: &[sites::Site], files: &[(String, String)], json: bool) -> io::Result<String> {
+    let (.., code, message) = sites
+        .first()
+        .ok_or_else(|| io::Error::other("invalid WasmGC trap report"))?;
+    // A caller without sources gets the offsets as they are. Otherwise a
+    // synthetic span is generated code, which has no text to point at.
+    let at = sites::nearest(sites, |s| {
+        files.is_empty() || s.file < files.len() && !s.is_synthetic()
+    });
+    let mut out = match at {
+        Some(at) => {
+            let (path, text) = files.get(at.file).cloned().unwrap_or_default();
+            if json {
+                diagnostic(code, message, &path, &text, at.start, at.end)
+            } else if text.is_empty() {
+                format!("{code} {}:{}:{} {message}", at.file, at.start, at.end)
+            } else {
+                let (line, column) = crate::lines::line_column(&text, at.start);
+                format!("{path}:{line}:{column}: error[{code}]: {message}")
+            }
+        }
+        None => {
+            let path = files.first().map_or("", |(path, _)| path);
+            if json {
+                diagnostic(code, message, path, "", 0, 0)
+            } else if path.is_empty() {
+                format!("{code} {message}")
+            } else {
+                format!("{path}: error[{code}]: {message}")
+            }
+        }
+    };
+    out.push('\n');
+    Ok(out)
+}
+
+#[test]
+fn trap_reports_use_the_nearest_known_position() {
+    use shiki_syntax::Span;
+    let files = [
+        (
+            "main.shiki".to_owned(),
+            "fn main() {\n  f()\n}\n".to_owned(),
+        ),
+        ("lib.shiki".to_owned(), "pub fn f() {}\n".to_owned()),
+    ];
+    let parse = |text: &str| serde_json::from_str::<Vec<sites::Site>>(text).unwrap();
+    let show = |sites: &str, json| trap_text(&parse(sites), &files, json).unwrap();
+    let value =
+        |sites: &str| serde_json::from_str::<serde_json::Value>(&show(sites, true)).unwrap();
+
+    // The fault has a position of its own.
+    let own = r#"[["f",1,7,8,"SHK-R008","no"],["main",0,14,17,"",""]]"#;
+    assert_eq!(show(own, false), "lib.shiki:1:8: error[SHK-R008]: no\n");
+
+    // Library code without a file, in a file the caller does not know, or
+    // generated: the call in `main` is the nearest position.
+    let generated = Span::SYNTHETIC + 5;
+    for library in [
+        "null,0,0".to_owned(),
+        "9,7,8".to_owned(),
+        format!("0,{generated},{generated}"),
+    ] {
+        let called = format!(r#"[["std.g",{library},"SHK-R008","no"],["main",0,14,17,"",""]]"#);
+        assert_eq!(
+            show(&called, false),
+            "main.shiki:2:3: error[SHK-R008]: no\n"
+        );
+        let d = value(&called);
+        assert_eq!(d["span"]["file"], "main.shiki");
+        assert_eq!(d["span"]["startByte"], 14);
+        assert_eq!((&d["line"], &d["column"]), (&2.into(), &3.into()));
+
+        // No caller has one either.
+        let alone = format!(r#"[["std.g",{library},"SHK-R008","no"]]"#);
+        assert_eq!(show(&alone, false), "main.shiki: error[SHK-R008]: no\n");
+        let d = value(&alone);
+        assert_eq!(d["code"], "SHK-R008");
+        assert_eq!(
+            d["span"],
+            serde_json::json!({"file": "main.shiki", "startByte": 0, "endByte": 0})
+        );
+        assert!(d.get("line").is_none());
+    }
+
+    // Without sources the offsets stay as they are, if there are any.
+    let raw = |sites: &str| trap_text(&parse(sites), &[], false).unwrap();
+    assert_eq!(raw(own), "SHK-R008 1:7:8 no\n");
+    assert_eq!(
+        raw(r#"[["std.g",null,0,0,"SHK-R008","no"]]"#),
+        "SHK-R008 no\n"
+    );
+    assert!(trap_text(&[], &files, false).is_err());
 }
 fn digit(b: u8) -> io::Result<u32> {
     (b as char)

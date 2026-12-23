@@ -1,5 +1,3 @@
-  (import "wasi:io/poll@0.2.0" "[method]pollable.block" (func $block (param i32)))
-  (import "wasi:io/poll@0.2.0" "[resource-drop]pollable" (func $drop-poll (param i32)))
   (import "wasi:http/types@0.2.0" "[static]fields.from-list" (func $fields (param i32 i32 i32)))
   (import "wasi:http/types@0.2.0" "[method]fields.entries" (func $entries (param i32 i32)))
   (import "wasi:http/types@0.2.0" "[resource-drop]fields" (func $drop-fields (param i32)))

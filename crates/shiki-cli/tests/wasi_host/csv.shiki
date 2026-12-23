@@ -1,0 +1,35 @@
+async fn show(name: String, body: String) -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await Fs.write_text(name, body)?
+  println(format("== {}", name))
+  let c = await Fs.csv(name, ',', '"')?
+  for _ in 0..<4 { println(await Fs.next_record(c)) }
+  await Fs.close_records(c)?
+  println(await Fs.next_record(c))
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await show("csv-a", "a,b\n\"x\"y,z\n1,2\n")?
+  await show("csv-b", "a,\"open\n")?
+  await show("csv-c", "a\"b,c\n")?
+  await show("csv-d", "")?
+  await show("csv-e", "\n\n,\n")?
+  await show("csv-f", "a\rb,c\r\nあ,\"い\r\nう\"")?
+  await show("csv-g", "\"\",\"\"\n\"")?
+  println(match await Fs.csv("csv-a", '"', '"') { Ok(_) => "ok", Err(e) => e })
+  println(match await Fs.csv("csv-a", '\n', '"') { Ok(_) => "ok", Err(e) => e })
+  await Fs.write_bytes("bad", [97, 255, 10, 98, 10])?
+  let c = await Fs.csv("bad", ',', '"')?
+  println(await Fs.next_record(c))
+  println(await Fs.next_record(c))
+  let l = await Fs.lines("bad")?
+  println(await Fs.next(l))
+  println(await Fs.next(l))
+  println(await Fs.read_text("bad"))
+  let r = await Fs.open_reader("bad")?
+  println(await Io.read_line(r))
+  println(await Io.read_line(r))
+  println(await Io.read(r, -1))
+  println(await Io.read_until(r, 300, 4))
+  println(await Io.read_until(r, 1, 0))
+  Ok(())
+}
