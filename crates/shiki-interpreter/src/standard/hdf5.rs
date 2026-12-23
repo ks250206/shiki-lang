@@ -8,8 +8,8 @@
 //! cyclic or repeated structures end in an error. An object that is valid
 //! but not supported is listed with the reason; reading it is an error.
 use super::sciformat::{
-    Codec, Cursor, DECODED_LIMIT, Dtype, ELEMENT_LIMIT, Sample, inflate, int_value, list,
-    strings_value, to_usize, tuple,
+    Codec, Cursor, DECODED_LIMIT, Dtype, ELEMENT_LIMIT, Sample, inflate_to, int_value, list,
+    strings_value, tuple,
 };
 use super::{BYTE_LIMIT, Data, string};
 use crate::value::Value as V;
@@ -59,30 +59,44 @@ fn charge(budget: &mut usize, n: usize, what: &str) -> Data<()> {
     Ok(())
 }
 
-/// A checked sum of products, for the sizes of on-disk structures.
-fn total(terms: &[(usize, usize)]) -> Data<usize> {
-    terms
-        .iter()
-        .try_fold(0usize, |sum, (a, b)| sum.checked_add(a.checked_mul(*b)?))
-        .ok_or_else(|| "size overflow".into())
+/// A size, count or address of the file. A value above the address space
+/// becomes the largest `usize`. It then fails the same bounds and budget
+/// checks as on a 64-bit target.
+fn clamp(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-fn product(factors: &[usize]) -> Data<usize> {
+/// A checked sum of products in 64 bits, whatever the target.
+fn sum<T: Copy + TryInto<u64>>(terms: &[(T, T)]) -> Data<u64> {
+    let add = |sum: u64, &(a, b): &(T, T)| {
+        let (a, b): (u64, u64) = (a.try_into().ok()?, b.try_into().ok()?);
+        sum.checked_add(a.checked_mul(b)?)
+    };
+    let total = terms.iter().try_fold(0, add);
+    total.ok_or_else(|| "size overflow".into())
+}
+
+/// `sum` for the sizes and addresses of on-disk structures.
+fn total<T: Copy + TryInto<u64>>(terms: &[(T, T)]) -> Data<usize> {
+    sum(terms).map(clamp)
+}
+
+fn product(factors: &[u64]) -> Data<u64> {
     if factors.contains(&0) {
         return Ok(0);
     }
     factors
         .iter()
-        .try_fold(1usize, |n, &x| n.checked_mul(x))
+        .try_fold(1u64, |n, &x| n.checked_mul(x))
         .ok_or_else(|| "dimensions are too large".into())
 }
 
 /// Bytes that hold every count up to `limit` (`H5VM_limit_enc_size`).
-fn width(limit: usize) -> usize {
+fn width(limit: u64) -> usize {
     limit.max(1).ilog2() as usize / 8 + 1
 }
 
-fn integers(items: &[usize]) -> Data<V> {
+fn integers(items: &[u64]) -> Data<V> {
     items
         .iter()
         .map(|&n| i64::try_from(n).map_err(|_| "dimensions are too large".to_string()))
@@ -155,10 +169,11 @@ struct Message<'a> {
     body: &'a [u8],
 }
 
+/// Dimensions stay in 64 bits, so that every target lists the same shapes.
 struct Space {
-    dims: Vec<usize>,
+    dims: Vec<u64>,
     /// `None` is an unlimited dimension.
-    limits: Vec<Option<usize>>,
+    limits: Vec<Option<u64>>,
 }
 
 enum Class {
@@ -208,8 +223,8 @@ enum Layout<'a> {
 }
 
 struct Chunks {
-    dims: Vec<usize>,
-    element: usize,
+    dims: Vec<u64>,
+    element: u64,
     index: Index,
     addr: Option<usize>,
     /// Partial edge chunks are stored without filters.
@@ -300,7 +315,7 @@ struct Extensible {
     super_blocks: usize,
     /// Super blocks whose data blocks the index block addresses itself.
     direct: usize,
-    page: usize,
+    page: u64,
 }
 
 type Values = (Vec<f64>, Vec<i64>, Vec<String>);
@@ -403,7 +418,7 @@ impl<'a> File<'a> {
         if raw == u64::MAX >> (64 - 8 * self.offsets) {
             return Ok(None);
         }
-        to_usize(raw, "address").map(Some)
+        Ok(Some(clamp(raw)))
     }
 
     fn present(&self, c: &mut Cursor) -> Data<usize> {
@@ -411,7 +426,7 @@ impl<'a> File<'a> {
     }
 
     fn length(&self, c: &mut Cursor) -> Data<usize> {
-        to_usize(c.uint(self.lengths)?, "length")
+        Ok(clamp(c.uint(self.lengths)?))
     }
 
     fn at(&self, addr: usize, len: usize) -> Data<&'a [u8]> {
@@ -470,7 +485,7 @@ impl<'a> File<'a> {
             let mut c = self.cursor(addr + 6);
             c.take(if flags & 0x20 != 0 { 16 } else { 0 })?;
             c.take(if flags & 0x10 != 0 { 4 } else { 0 })?;
-            let size = to_usize(c.uint(1 << (flags & 3))?, "object header")?;
+            let size = clamp(c.uint(1 << (flags & 3))?);
             let prefix = c.pos - addr;
             let body = self.sealed(addr, total(&[(prefix, 1), (size, 1), (4, 1)])?, b"OHDR")?;
             blocks.push(&body.data[prefix..]);
@@ -549,13 +564,10 @@ impl<'a> File<'a> {
                 limits: vec![Some(0)],
             });
         }
-        let sizes = |c: &mut Cursor| -> Data<Vec<Option<usize>>> {
+        let sizes = |c: &mut Cursor| -> Data<Vec<Option<u64>>> {
             let unlimited = u64::MAX >> (64 - 8 * self.lengths);
             (0..rank)
-                .map(|_| match c.uint(self.lengths)? {
-                    n if n == unlimited => Ok(None),
-                    n => to_usize(n, "dimension").map(Some),
-                })
+                .map(|_| Ok(Some(c.uint(self.lengths)?).filter(|&n| n != unlimited)))
                 .collect()
         };
         let dims: Option<Vec<_>> = sizes(&mut c)?.into_iter().collect();
@@ -608,9 +620,7 @@ impl<'a> File<'a> {
             } else {
                 self.address(&mut c)?
             };
-            let dims: Vec<usize> = (0..rank)
-                .map(|_| Ok(c.uint(4)? as usize))
-                .collect::<Data<_>>()?;
+            let dims = (0..rank).map(|_| c.uint(4)).collect::<Data<_>>()?;
             return Ok(match class {
                 0 => {
                     let size = c.uint(4)? as usize;
@@ -634,7 +644,7 @@ impl<'a> File<'a> {
             2 if version == 3 => {
                 let rank = usize::from(c.u8()?);
                 let addr = self.address(&mut c)?;
-                let dims = (0..rank).map(|_| Ok(c.uint(4)? as usize));
+                let dims = (0..rank).map(|_| c.uint(4));
                 Layout::Chunked(Chunks::new(
                     dims.collect::<Data<_>>()?,
                     Index::Tree1,
@@ -649,9 +659,7 @@ impl<'a> File<'a> {
                 if !(1..=8).contains(&bytes) {
                     return Err("invalid data layout".into());
                 }
-                let dims = (0..rank)
-                    .map(|_| to_usize(c.uint(bytes)?, "chunk"))
-                    .collect::<Data<_>>()?;
+                let dims = (0..rank).map(|_| c.uint(bytes)).collect::<Data<_>>()?;
                 let index = match c.u8()? {
                     1 if flags & 2 != 0 => {
                         let size = self.length(&mut c)?;
@@ -724,8 +732,12 @@ impl<'a> File<'a> {
     /// Leaf entries (key, child) of a version 1 B-tree.
     fn tree1(&mut self, root: usize, kind: u8, key: usize) -> Data<Vec<(&'a [u8], usize)>> {
         let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
         let mut open = vec![(root, None)];
         while let Some((addr, expected)) = open.pop() {
+            if !seen.insert(addr) {
+                return Err("B-tree node is used twice".into());
+            }
             let head = self.block(addr, 8 + 2 * self.offsets)?;
             if !head.starts_with(b"TREE") || head[4] != kind {
                 return Err("invalid B-tree node".into());
@@ -777,18 +789,23 @@ impl<'a> File<'a> {
             return Err("B-tree has too many entries".into());
         }
         let mut out = Vec::new();
+        let miscounted = || Err("B-tree has the wrong number of records".into());
         let Some(root) = root else {
-            return Ok((kind, out));
+            return if all == 0 {
+                Ok((kind, out))
+            } else {
+                miscounted()
+            };
         };
         // Capacity of the nodes of each level, which fixes the pointer sizes.
         let space = node.checked_sub(10).ok_or("invalid B-tree header")?;
-        let leaf = space / size;
+        let leaf = (space / size) as u64;
         let mut below = vec![0];
         let mut capacity = leaf;
         for _ in 0..depth {
             let pointer = self.offsets + width(leaf) + below[below.len() - 1];
-            let records = space.saturating_sub(pointer) / (size + pointer);
-            capacity = total(&[(capacity, records + 1), (records, 1)])?;
+            let records = (space.saturating_sub(pointer) / (size + pointer)) as u64;
+            capacity = sum(&[(capacity, records + 1), (records, 1)])?;
             below.push(width(capacity));
         }
         // The stack holds nodes and the records between them.
@@ -796,6 +813,7 @@ impl<'a> File<'a> {
             Node(usize, usize, usize),
             Record(&'a [u8]),
         }
+        let mut seen = BTreeSet::new();
         let mut open = vec![Step::Node(root, count, depth)];
         while let Some(step) = open.pop() {
             let (at, count, level) = match step {
@@ -805,13 +823,16 @@ impl<'a> File<'a> {
                 }
                 Step::Node(at, count, level) => (at, count, level),
             };
+            if !seen.insert(at) {
+                return Err("B-tree node is used twice".into());
+            }
             let (pointer, signature) = if level == 0 {
                 (0, b"BTLF")
             } else {
                 (self.offsets + width(leaf) + below[level - 1], b"BTIN")
             };
-            let pointers = if level == 0 { 0 } else { count + 1 };
-            let len = total(&[(10, 1), (count, size), (pointers, pointer)])?;
+            // An inner node has one pointer more than records.
+            let len = total(&[(10, 1), (count, size + pointer), (pointer, 1)])?;
             let mut c = self.sealed(at, len, signature)?;
             if c.u8()? != 0 || c.u8()? != kind {
                 return Err("invalid B-tree node".into());
@@ -827,7 +848,7 @@ impl<'a> File<'a> {
             let mut steps = Vec::with_capacity(2 * count + 1);
             for i in 0..=count {
                 let child = self.present(&mut c)?;
-                let n = to_usize(c.uint(width(leaf))?, "B-tree node")?;
+                let n = clamp(c.uint(width(leaf))?);
                 c.take(below[level - 1])?;
                 steps.push(Step::Node(child, n, level - 1));
                 if let Some(r) = records.get(i) {
@@ -835,6 +856,9 @@ impl<'a> File<'a> {
                 }
             }
             open.extend(steps.into_iter().rev());
+        }
+        if out.len() != all {
+            return miscounted();
         }
         Ok((kind, out))
     }
@@ -874,7 +898,7 @@ impl<'a> File<'a> {
         Ok(Heap {
             id_length,
             offset_bytes: bits.div_ceil(8),
-            length_bytes: width(max_direct).min(width(max_object)),
+            length_bytes: width(max_direct as u64).min(width(max_object as u64)),
             checksummed,
             width: columns,
             start,
@@ -891,8 +915,8 @@ impl<'a> File<'a> {
         let mut c = Cursor::new(id, false);
         match c.u8()? >> 4 {
             0 => {
-                let offset = to_usize(c.uint(h.offset_bytes)?, "heap offset")?;
-                let len = to_usize(c.uint(h.length_bytes)?, "heap object")?;
+                let offset = clamp(c.uint(h.offset_bytes)?);
+                let len = clamp(c.uint(h.length_bytes)?);
                 self.managed(h, offset, len)
             }
             1 if h.id_length > self.offsets + self.lengths => {
@@ -1035,6 +1059,9 @@ impl<'a> File<'a> {
             limit_links(out.len())?;
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(two) = out.windows(2).find(|two| two[0].0 == two[1].0) {
+            return Err(format!("group has two links named {}", two[0].0));
+        }
         Ok(out)
     }
 
@@ -1062,7 +1089,7 @@ impl<'a> File<'a> {
             let mut c = Cursor::new(body, false);
             limit_links(out.len() + count)?;
             for _ in 0..count {
-                let name = text(to_usize(c.uint(self.offsets)?, "name offset")?)?;
+                let name = text(clamp(c.uint(self.offsets)?))?;
                 charge(&mut self.decoded, name.len(), "name")?;
                 let at = self.address(&mut c)?;
                 let cache = c.uint(4)?;
@@ -1095,7 +1122,7 @@ impl<'a> File<'a> {
         let kind = if flags & 8 != 0 { c.u8()? } else { 0 };
         c.take(if flags & 4 != 0 { 8 } else { 0 })?;
         c.take(if flags & 16 != 0 { 1 } else { 0 })?;
-        let len = to_usize(c.uint(1 << (flags & 3))?, "name")?;
+        let len = clamp(c.uint(1 << (flags & 3))?);
         let name = utf8(c.take(len)?)?;
         let target = match kind {
             0 => Target::Hard(self.present(&mut c)?),
@@ -1187,7 +1214,7 @@ impl<'a> File<'a> {
         if let Class::Other(reason) = &ty.class {
             why.clone_from(reason);
         } else {
-            let count = product(&space.dims)?;
+            let count = clamp(product(&space.dims)?);
             charge(&mut self.elements, count, "element")?;
             let size = total(&[(count, ty.size)])?;
             charge(&mut self.decoded, size, "decoded size")?;
@@ -1240,12 +1267,15 @@ impl<'a> File<'a> {
                     let len = c.uint(4)? as usize;
                     let at = self.address(&mut c)?;
                     let index = c.uint(4)?;
-                    let Some(at) = at.filter(|&at| at != 0 && len != 0) else {
+                    if len == 0 {
                         texts.push(&[]);
                         continue;
-                    };
+                    }
+                    let at = at.filter(|&at| at != 0);
+                    let at = at.ok_or("invalid global heap address")?;
+                    let index = u16::try_from(index).map_err(|_| "invalid global heap object")?;
                     charge(&mut self.decoded, len, "decoded size")?;
-                    let object = self.collection(at)?.get(&(index as u16)).copied();
+                    let object = self.collection(at)?.get(&index).copied();
                     let text = object.and_then(|o| o.get(..len));
                     texts.push(until_nul(text.ok_or("invalid global heap object")?));
                 }
@@ -1292,7 +1322,7 @@ impl<'a> File<'a> {
     }
 
     fn read(&mut self, d: &Dataset<'a>) -> Data<Vec<u8>> {
-        let count = product(&d.space.dims)?;
+        let count = clamp(product(&d.space.dims)?);
         charge(&mut self.elements, count, "element")?;
         let size = total(&[(count, d.ty.size)])?;
         charge(&mut self.decoded, size, "decoded size")?;
@@ -1320,8 +1350,8 @@ impl<'a> File<'a> {
     // ----------------------------------------------------------- chunks
 
     fn chunked(&mut self, d: &Dataset<'a>, k: &Chunks, out: &mut [u8]) -> Data<()> {
-        let dims = &d.space.dims;
-        if k.dims.len() != dims.len() || k.element != d.ty.size {
+        let rank = d.space.dims.len();
+        if k.dims.len() != rank || k.element != d.ty.size as u64 {
             return Err("invalid chunk dimensions".into());
         }
         let bytes = total(&[(product(&k.dims)?, k.element)])?;
@@ -1331,8 +1361,25 @@ impl<'a> File<'a> {
         let Some(root) = k.addr else {
             return Ok(());
         };
-        let mut plan = Plan { d, k, bytes, out };
-        let rank = dims.len();
+        // Both products are within the limits, so each factor fits.
+        let fit = |dims: &[u64]| dims.iter().map(|&n| clamp(n)).collect();
+        let mut plan = Plan {
+            d,
+            dims: fit(&d.space.dims),
+            chunk: fit(&k.dims),
+            raw_edges: k.raw_edges,
+            bytes,
+            out,
+        };
+        // Both trees hold their chunks in order, and each chunk once.
+        let mut last = Vec::new();
+        let mut ordered = |at: &[u64]| {
+            if at <= &last[..] {
+                return Err("chunks are out of order".to_string());
+            }
+            last = at.to_vec();
+            Ok(())
+        };
         match k.index {
             Index::Tree1 => {
                 for (key, addr) in self.tree1(root, 1, 16 + 8 * rank)? {
@@ -1341,12 +1388,13 @@ impl<'a> File<'a> {
                     let mask = c.uint(4)? as u32;
                     let mut at = Vec::with_capacity(rank);
                     for &n in &k.dims {
-                        let offset = to_usize(c.uint(8)?, "chunk offset")?;
+                        let offset = c.uint(8)?;
                         if offset % n != 0 {
                             return Err("invalid chunk offset".into());
                         }
                         at.push(offset / n);
                     }
+                    ordered(&at)?;
                     let filtered = Some((size, mask));
                     self.place(&mut plan, &at, &Stored { addr, filtered })?;
                 }
@@ -1358,9 +1406,8 @@ impl<'a> File<'a> {
                     let entry = entry.ok_or("invalid chunk record")?;
                     let stored = self.entry(&r[..entry], kind == 11)?;
                     let mut c = Cursor::new(&r[entry..], false);
-                    let at = (0..rank)
-                        .map(|_| to_usize(c.uint(8)?, "chunk offset"))
-                        .collect::<Data<Vec<_>>>()?;
+                    let at = (0..rank).map(|_| c.uint(8)).collect::<Data<Vec<_>>>()?;
+                    ordered(&at)?;
                     if let Some(stored) = stored {
                         self.place(&mut plan, &at, &stored)?;
                     }
@@ -1376,7 +1423,7 @@ impl<'a> File<'a> {
             Index::Implicit => {
                 let grid = d.space.grid(k, None)?;
                 self.each_chunk(&mut plan, &grid, |_, i| {
-                    let addr = total(&[(root, 1), (i, bytes)])?;
+                    let addr = total(&[(root as u64, 1), (i, bytes as u64)])?;
                     let filtered = None;
                     Ok(Some(Stored { addr, filtered }))
                 })?;
@@ -1388,7 +1435,7 @@ impl<'a> File<'a> {
                 let filtered = c.u8()? == 1;
                 let entry = usize::from(c.u8()?);
                 let bits = c.u8()?;
-                let count = self.length(&mut c)?;
+                let count = c.uint(self.lengths)?;
                 let block = self.address(&mut c)?;
                 if version != 0 || bits > 30 {
                     return Err("invalid fixed array".into());
@@ -1420,20 +1467,17 @@ impl<'a> File<'a> {
     fn each_chunk(
         &mut self,
         plan: &mut Plan<'_, 'a>,
-        strides: &[usize],
-        find: impl Fn(&mut Self, usize) -> Data<Option<Stored>>,
+        strides: &[u64],
+        find: impl Fn(&mut Self, u64) -> Data<Option<Stored>>,
     ) -> Data<()> {
-        let dims = &plan.d.space.dims;
-        let counts: Vec<_> = dims
-            .iter()
-            .zip(&plan.k.dims)
-            .map(|(d, c)| d.div_ceil(*c))
-            .collect();
+        let sides = plan.dims.iter().zip(&plan.chunk);
+        let counts: Vec<_> = sides.map(|(d, c)| d.div_ceil(*c)).collect();
         let mut at = vec![0; counts.len()];
         loop {
-            let terms: Vec<_> = at.iter().copied().zip(strides.iter().copied()).collect();
-            if let Some(stored) = find(self, total(&terms)?)? {
-                self.place(plan, &at, &stored)?;
+            let place: Vec<_> = at.iter().map(|&i| i as u64).collect();
+            let terms: Vec<_> = place.iter().copied().zip(strides.iter().copied()).collect();
+            if let Some(stored) = find(self, sum(&terms)?)? {
+                self.place(plan, &place, &stored)?;
             }
             if !advance(&mut at, &counts) {
                 return Ok(());
@@ -1448,7 +1492,7 @@ impl<'a> File<'a> {
         let filtered = if filtered {
             let bytes = e.len().checked_sub(self.offsets + 4);
             let bytes = bytes.filter(|n| (1..=8).contains(n));
-            let size = to_usize(c.uint(bytes.ok_or("invalid chunk record")?)?, "chunk")?;
+            let size = clamp(c.uint(bytes.ok_or("invalid chunk record")?)?);
             Some((size, c.uint(4)? as u32))
         } else {
             None
@@ -1456,35 +1500,40 @@ impl<'a> File<'a> {
         Ok(addr.map(|addr| Stored { addr, filtered }))
     }
 
+    /// Element `i` of a fixed array with `count` elements. Sizes are 64-bit
+    /// sums, since a page alone may exceed a 32-bit address space.
     fn fixed(
         &mut self,
         block: usize,
         entry: usize,
-        page: usize,
-        count: usize,
-        i: usize,
+        page: u64,
+        count: u64,
+        i: u64,
     ) -> Data<Option<&'a [u8]>> {
         if i >= count {
             return Err("invalid fixed array".into());
         }
         let prefix = 6 + self.offsets;
+        let size = entry as u64;
         if count <= page {
-            let len = total(&[(prefix, 1), (count, entry), (4, 1)])?;
-            let c = self.once(block, len, b"FADB")?;
-            return Ok(c.data.get(prefix + i * entry..prefix + (i + 1) * entry));
+            let len = total(&[(prefix as u64, 1), (count, size), (4, 1)])?;
+            let mut c = self.once(block, len, b"FADB")?;
+            c.pos = prefix + clamp(i) * entry;
+            return c.take(entry).map(Some);
         }
         let bitmap = count.div_ceil(page).div_ceil(8);
-        let head = total(&[(prefix, 1), (bitmap, 1), (4, 1)])?;
+        let head = total(&[(prefix as u64, 1), (bitmap, 1), (4, 1)])?;
         let c = self.once(block, head, b"FADB")?;
         let n = i / page;
-        if c.data[prefix + n / 8] & (0x80 >> (n % 8)) == 0 {
+        if c.data[prefix + clamp(n / 8)] & (0x80 >> (n % 8)) == 0 {
             return Ok(None);
         }
-        let at = total(&[(block, 1), (head, 1), (n, page * entry + 4)])?;
-        let len = page.min(count - n * page) * entry + 4;
-        let c = self.once(at, len, b"")?;
-        let i = i % page;
-        Ok(c.data.get(i * entry..(i + 1) * entry))
+        let full = sum(&[(page, size), (4, 1)])?;
+        let at = total(&[(block as u64, 1), (head as u64, 1), (n, full)])?;
+        let len = total(&[(page.min(count - n * page), size), (4, 1)])?;
+        let mut c = self.once(at, len, b"")?;
+        c.pos = clamp(i % page) * entry;
+        c.take(entry).map(Some)
     }
 
     fn extensible(&mut self, addr: usize) -> Data<Extensible> {
@@ -1524,80 +1573,85 @@ impl<'a> File<'a> {
         })
     }
 
-    fn element(&mut self, a: &Extensible, i: usize) -> Data<Option<&'a [u8]>> {
+    /// Element `i` of an extensible array. A header may declare blocks of
+    /// more than 2^32 elements, so counts and sizes are 64-bit. A product of
+    /// two of them is checked, and a position follows a check of its block.
+    fn element(&mut self, a: &Extensible, i: u64) -> Data<Option<&'a [u8]>> {
         let Some(index) = a.block else {
             return Ok(None);
         };
+        let bad = || "invalid extensible array".to_string();
+        let (entry, offsets) = (a.entry as u64, self.offsets as u64);
+        // Each count of the index block comes from one byte.
         let prefix = 6 + self.offsets;
         let blocks = prefix + a.in_index * a.entry;
         let len = blocks + (a.data_blocks + a.super_blocks) * self.offsets + 4;
         let mut c = self.once(index, len, b"EAIB")?;
-        if i < a.in_index {
-            c.pos = prefix + i * a.entry;
+        let Some(i) = i.checked_sub(a.in_index as u64) else {
+            c.pos = prefix + clamp(i) * a.entry;
             return c.take(a.entry).map(Some);
-        }
+        };
         // Super block s has 2^(s/2) data blocks and min × 2^s elements.
-        let i = i - a.in_index;
-        let s = (i / a.min_elements + 1).ilog2() as usize;
-        let i = i - a.min_elements * ((1 << s) - 1);
-        let elements = a.min_elements << s.div_ceil(2);
+        let min = a.min_elements as u64;
+        let s = (i / min).checked_add(1).ok_or_else(bad)?.ilog2() as usize;
+        if s >= a.direct + a.super_blocks {
+            return Err(bad());
+        }
+        let i = i - min * ((1 << s) - 1);
+        let elements = min << s.div_ceil(2);
         let block = i / elements;
         let i = i % elements;
         let pages = elements / a.page;
         let prefix = prefix + a.offset_bytes;
         if s < a.direct {
             let before: usize = (0..s).map(|s| 1 << (s / 2)).sum();
-            c.pos = blocks + (before + block) * self.offsets;
+            c.pos = blocks + (before + clamp(block)) * self.offsets;
         } else {
-            let at = s - a.direct;
-            if at >= a.super_blocks {
-                return Err("invalid extensible array".into());
-            }
-            c.pos = blocks + (a.data_blocks + at) * self.offsets;
+            c.pos = blocks + (a.data_blocks + s - a.direct) * self.offsets;
             let Some(at) = self.address(&mut c)? else {
                 return Ok(None);
             };
-            let count = 1usize << (s / 2);
+            let count = 1u64 << (s / 2);
             let bitmaps = if pages > 1 {
-                count * pages.div_ceil(8)
+                sum(&[(count, pages.div_ceil(8))])?
             } else {
                 0
             };
-            let len = total(&[(prefix, 1), (bitmaps, 1), (count, self.offsets), (4, 1)])?;
-            c = self.once(at, len, b"EASB")?;
+            let sizes = [(prefix as u64, 1), (bitmaps, 1), (count, offsets), (4, 1)];
+            c = self.once(at, total(&sizes)?, b"EASB")?;
             if pages > 1 {
-                let page = block * pages + i / a.page;
-                if c.data[prefix + page / 8] & (0x80 >> (page % 8)) == 0 {
+                let page = sum(&[(block, pages), (i / a.page, 1)])?;
+                if c.data[prefix + clamp(page / 8)] & (0x80 >> (page % 8)) == 0 {
                     return Ok(None);
                 }
             }
-            c.pos = prefix + bitmaps + block * self.offsets;
+            c.pos = prefix + clamp(bitmaps) + clamp(block) * self.offsets;
         }
         let Some(data) = self.address(&mut c)? else {
             return Ok(None);
         };
         if pages <= 1 {
-            let len = total(&[(prefix, 1), (elements, a.entry), (4, 1)])?;
+            let len = total(&[(prefix as u64, 1), (elements, entry), (4, 1)])?;
             let mut c = self.once(data, len, b"EADB")?;
-            c.pos = prefix + i * a.entry;
+            c.pos = prefix + clamp(i) * a.entry;
             return c.take(a.entry).map(Some);
         }
         self.once(data, prefix + 4, b"EADB")?;
-        let len = a.page * a.entry + 4;
-        let at = total(&[(data, 1), (prefix + 4, 1), (i / a.page, len)])?;
-        let mut c = self.once(at, len, b"")?;
-        c.pos = i % a.page * a.entry;
+        let len = sum(&[(a.page, entry), (4, 1)])?;
+        let at = [(data as u64, 1), (prefix as u64 + 4, 1), (i / a.page, len)];
+        let mut c = self.once(total(&at)?, clamp(len), b"")?;
+        c.pos = clamp(i % a.page) * a.entry;
         c.take(a.entry).map(Some)
     }
 
     /// Undo the filters of one chunk and copy the part inside the extent.
-    fn place(&mut self, p: &mut Plan<'_, 'a>, at: &[usize], stored: &Stored) -> Data<()> {
-        let dims = &p.d.space.dims;
+    fn place(&mut self, p: &mut Plan<'_, 'a>, at: &[u64], stored: &Stored) -> Data<()> {
+        let dims = &p.dims;
         let mut start = Vec::with_capacity(at.len());
         let mut extent = Vec::with_capacity(at.len());
-        for ((&i, &n), &d) in at.iter().zip(&p.k.dims).zip(dims) {
+        for ((&i, &n), &d) in at.iter().zip(&p.chunk).zip(dims) {
             // Chunks outside the extent remain after a dataset shrinks.
-            let Some(first) = i.checked_mul(n).filter(|&s| s < d) else {
+            let Some(first) = clamp(i).checked_mul(n).filter(|&s| s < d) else {
                 return Ok(());
             };
             start.push(first);
@@ -1607,19 +1661,20 @@ impl<'a> File<'a> {
         charge(&mut self.chunks, size, "chunk size")?;
         charge(&mut self.chunks, p.bytes, "chunk size")?;
         let mut data = std::borrow::Cow::Borrowed(self.at(stored.addr, size)?);
-        let edge = p.k.raw_edges && extent != p.k.dims;
+        let edge = p.raw_edges && extent != p.chunk;
         for (i, f) in p.d.filters.iter().enumerate().rev() {
             if edge || mask >> i & 1 != 0 {
                 continue;
             }
             match f.id {
-                // Checksums of earlier filters may follow the elements.
+                // Checksums of earlier filters follow the elements, so the
+                // data may exceed the limit here, but not at the end.
                 1 => {
-                    let limit = p.bytes + 4 * p.d.filters.len();
-                    data = inflate(&data, Codec::Zlib, limit)?.into();
+                    let sums = p.d.filters[..i].iter().filter(|f| f.id == 3).count();
+                    data = inflate_to(&data, Codec::Zlib, p.bytes + 4 * sums)?.into();
                 }
                 2 => {
-                    let size = f.client.first().copied().unwrap_or(p.k.element);
+                    let size = f.client.first().copied().unwrap_or(p.d.ty.size);
                     data = unshuffle(&data, size).into();
                 }
                 3 => {
@@ -1641,16 +1696,17 @@ impl<'a> File<'a> {
         }
         // Copy runs along the last dimension.
         let rank = dims.len();
-        let run = extent[rank - 1] * p.k.element;
+        let element = p.d.ty.size;
+        let run = extent[rank - 1] * element;
         let mut row = vec![0; rank - 1];
         loop {
             let (mut from, mut to) = (0, 0);
             for i in 0..rank {
                 let inner = row.get(i).copied().unwrap_or(0);
-                from = from * p.k.dims[i] + inner;
+                from = from * p.chunk[i] + inner;
                 to = to * dims[i] + start[i] + inner;
             }
-            let (from, to) = (from * p.k.element, to * p.k.element);
+            let (from, to) = (from * element, to * element);
             p.out[to..to + run].copy_from_slice(&data[from..from + run]);
             if !advance(&mut row, &extent[..rank - 1]) {
                 return Ok(());
@@ -1670,7 +1726,8 @@ impl<'a> File<'a> {
         if parents.contains(&addr) {
             return Err(format!("group {path} links back to one of its parents"));
         }
-        if parents.len() >= MAX_DEPTH {
+        // The parents of an object are as many as the parts of its path.
+        if parents.len() > MAX_DEPTH {
             return Err("groups are nested too deeply".into());
         }
         let messages = self.messages(addr)?;
@@ -1770,7 +1827,10 @@ impl<'a> File<'a> {
 
 struct Plan<'p, 'a> {
     d: &'p Dataset<'a>,
-    k: &'p Chunks,
+    /// The extent of the dataset and of one chunk.
+    dims: Vec<usize>,
+    chunk: Vec<usize>,
+    raw_edges: bool,
     /// Unfiltered bytes of one chunk.
     bytes: usize,
     out: &'p mut [u8],
@@ -1778,7 +1838,7 @@ struct Plan<'p, 'a> {
 
 impl Chunks {
     /// The last stored dimension is the element size.
-    fn new(mut dims: Vec<usize>, index: Index, addr: Option<usize>, raw_edges: bool) -> Data<Self> {
+    fn new(mut dims: Vec<u64>, index: Index, addr: Option<usize>, raw_edges: bool) -> Data<Self> {
         let element = dims.pop().filter(|_| !dims.is_empty());
         let element = element.ok_or("invalid data layout")?;
         if dims.len() > MAX_RANK || element == 0 || dims.contains(&0) {
@@ -1797,11 +1857,11 @@ impl Chunks {
 impl Space {
     /// Strides of the linear chunk index over the maximum extent. The
     /// unlimited dimension of an extensible array varies slowest.
-    fn grid(&self, k: &Chunks, unlimited: Option<usize>) -> Data<Vec<usize>> {
+    fn grid(&self, k: &Chunks, unlimited: Option<usize>) -> Data<Vec<u64>> {
         if k.dims.len() != self.dims.len() {
             return Err("invalid chunk dimensions".into());
         }
-        let mut stride = 1usize;
+        let mut stride = 1u64;
         let mut out = vec![0; k.dims.len()];
         let order = (0..k.dims.len()).rev().filter(|&i| Some(i) != unlimited);
         for i in order {
@@ -2036,5 +2096,156 @@ fn parse_fill(body: &[u8]) -> Data<Option<&[u8]>> {
     match c.uint(4)? as u32 {
         0 | 0x8000_0000.. => Ok(None),
         size => c.take(size as usize).map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let root = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../shiki-interpreter/tests/fixtures/hdf5/"
+        );
+        std::fs::read(format!("{root}{name}")).unwrap()
+    }
+
+    /// Write a new checksum behind `len` bytes at `at`.
+    fn seal(data: &mut [u8], at: usize, len: usize) {
+        let sum = lookup3(&data[at..at + len]).to_le_bytes();
+        data[at + len..at + len + 4].copy_from_slice(&sum);
+    }
+
+    fn error<T>(r: Data<T>) -> String {
+        r.err().expect("an error")
+    }
+
+    /// A superblock with 8-byte offsets and lengths, then `blocks`, each with
+    /// a checksum, at 1,024-byte steps.
+    fn file(blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = vec![0; 1024 * (blocks.len() + 1)];
+        data[..8].copy_from_slice(b"\x89HDF\r\n\x1a\n");
+        data[13..15].fill(8);
+        let end = data.len() as u64;
+        data[40..48].copy_from_slice(&end.to_le_bytes());
+        for (i, b) in blocks.iter().enumerate() {
+            let at = 1024 * (i + 1);
+            data[at..at + b.len()].copy_from_slice(b);
+            seal(&mut data, at, b.len());
+        }
+        data
+    }
+
+    #[test]
+    fn dimensions_do_not_depend_on_the_address_space() {
+        let data = file(&[]);
+        let file = File::open(&data).unwrap();
+        let mut body = vec![2, 2, 1, 1];
+        for n in [1u64 << 40, 1 << 40, u64::MAX, 1 << 41] {
+            body.extend(n.to_le_bytes());
+        }
+        let space = file.space(&body).unwrap();
+        assert_eq!(space.dims, [1 << 40, 1 << 40]);
+        assert_eq!(space.limits, [None, Some(1 << 41)]);
+        assert_eq!(error(product(&space.dims)), "dimensions are too large");
+        inspect(&fixture("unsupported.h5")).unwrap();
+    }
+
+    #[test]
+    fn version_2_trees_count_each_node_once() {
+        let good = fixture("deep_v110.h5");
+        let word = |at: usize| u64::from_le_bytes(good[at..at + 8].try_into().unwrap());
+        // The header of the chunk index of /tree, whose root is an inner node.
+        let find = |from: usize, tag: &[u8]| {
+            let mut at = (from..good.len()).filter(|&i| good[i..].starts_with(tag));
+            at.next().unwrap()
+        };
+        let head = find(0, b"BTHD\0\x0a");
+        let root = word(head + 16) as usize;
+        assert_eq!(&good[root..root + 6], b"BTIN\0\x0a");
+        assert_eq!(word(head + 26), 1200);
+        let records = usize::from(u16::from_le_bytes([good[head + 24], good[head + 25]]));
+        let read = |data: &[u8]| {
+            File::open(data)
+                .unwrap()
+                .tree2(head, &[10])
+                .map(|t| t.1.len())
+        };
+        assert_eq!(read(&good), Ok(1200));
+
+        // The second child is the first again. A pointer has 8 + 1 bytes.
+        let mut bad = good.clone();
+        let first = root + 6 + records * 24;
+        bad.copy_within(first..first + 9, first + 9);
+        seal(&mut bad, root, 6 + records * 24 + (records + 1) * 9);
+        assert_eq!(error(read(&bad)), "B-tree node is used twice");
+
+        for count in [0u64, 1199, 1201] {
+            let mut bad = good.clone();
+            bad[head + 26..head + 34].copy_from_slice(&count.to_le_bytes());
+            seal(&mut bad, head, 34);
+            assert_eq!(error(read(&bad)), "B-tree has the wrong number of records");
+        }
+    }
+
+    /// 2^29 elements of 8 bytes and a checksum are 4 bytes modulo 2^32.
+    #[test]
+    fn fixed_array_pages_do_not_wrap() {
+        let block = [&b"FADB"[..], &[0; 10], &[0x80]].concat();
+        let data = file(&[block]);
+        let mut file = File::open(&data).unwrap();
+        let mut read = |page, count, i| file.fixed(1024, 8, page, count, i);
+        assert_eq!(read(1 << 29, 1 << 30, 1 << 29), Ok(None));
+        assert_eq!(error(read(1 << 29, 1 << 30, 5)), "metadata limit exceeded");
+        // The same product without pages, and with a count above 2^32.
+        assert_eq!(error(read(1 << 30, 1 << 29, 5)), "metadata limit exceeded");
+        assert_eq!(error(read(1 << 29, u64::MAX, 5)), "metadata limit exceeded");
+        assert_eq!(error(read(1 << 29, 9, 9)), "invalid fixed array");
+    }
+
+    #[test]
+    fn extensible_array_sizes_do_not_wrap() {
+        let header = |bits: u8, min_elements: u8, page_bits: u8| {
+            let mut b = [
+                &b"EAHD"[..],
+                &[0, 0, 8, bits, 0, min_elements, 2, page_bits],
+            ]
+            .concat();
+            b.extend([0; 48]);
+            b.extend(2048u64.to_le_bytes());
+            b
+        };
+        // Every address in the index block is that of the super block.
+        let read = |bits, min_elements: u8, page_bits, i| {
+            let index = |blocks| {
+                let mut b = [&b"EAIB"[..], &[0; 10]].concat();
+                (0..blocks).for_each(|_| b.extend(3072u64.to_le_bytes()));
+                b
+            };
+            let supers = 1 + usize::from(bits) - min_elements.ilog2() as usize - 2;
+            let blocks = [header(bits, min_elements, page_bits), index(2 + supers)];
+            let data = file(&[&blocks[..], &[b"EASB".to_vec()]].concat());
+            let mut file = File::open(&data).unwrap();
+            let array = file.extensible(1024).unwrap();
+            file.element(&array, i).map(|_| ())
+        };
+        // Super block 63 has 2^31 blocks of 2^32 elements in one-element
+        // pages, and its bitmaps alone have 2^60 bytes.
+        for (bits, min_elements, page_bits, i, why) in [
+            (64, 1, 0, u64::MAX - 1, "metadata limit exceeded"),
+            (64, 1, 30, u64::MAX - 1, "metadata limit exceeded"),
+            (64, 128, 0, u64::MAX - 1, "metadata limit exceeded"),
+            (64, 128, 30, 1 << 40, "address is outside the file"),
+            (64, 1, 0, u64::MAX, "invalid extensible array"),
+            (32, 1, 10, 1 << 33, "invalid extensible array"),
+        ] {
+            assert_eq!(error(read(bits, min_elements, page_bits, i)), why, "{i}");
+        }
+        for (bits, page_bits) in [(65, 10), (0, 10), (32, 31)] {
+            let data = file(&[header(bits, 16, page_bits)]);
+            let mut file = File::open(&data).unwrap();
+            assert_eq!(error(file.extensible(1024)), "invalid extensible array");
+        }
     }
 }

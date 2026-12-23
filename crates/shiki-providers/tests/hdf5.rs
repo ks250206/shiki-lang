@@ -374,6 +374,129 @@ fn rejects_malformed_files() {
     }
 }
 
+fn assert_error<T: std::fmt::Debug>(result: Result<T, String>, path: &str, why: &str) {
+    let error = result.unwrap_err();
+    assert_eq!(error, format!("HDF5 dataset {path}: {why}"));
+}
+
+/// The root of /tree at 1400 has two leaves of 57 chunks each. A second use
+/// of the first leaf once left zeros in place of the second one's values.
+#[test]
+fn rejects_shared_and_repeated_chunks() {
+    let data = fixture("deep_v0.h5");
+    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    // Two keys of 32 bytes, each before an address.
+    let (first, second) = (1400 + 24 + 32, 1400 + 24 + 32 + 40);
+    assert_eq!((word(first), word(second)), (8680, 6064));
+    let mut bad = data.clone();
+    bad.copy_within(first..first + 8, second);
+    assert_error(decode(&bad, "/tree"), "/tree", "B-tree node is used twice");
+
+    // The first leaf with the coordinates of its first chunk in the second.
+    let mut bad = data.clone();
+    let key = 8680 + 24 + 8;
+    bad.copy_within(key..key + 24, key + 40);
+    assert_error(decode(&bad, "/tree"), "/tree", "chunks are out of order");
+}
+
+/// Elements of /types/symbols are a length, the address of a global heap and
+/// an object index.
+#[test]
+fn rejects_invalid_text_references() {
+    let data = fixture("earliest.h5");
+    let path = "/types/symbols";
+    let start = 12_211;
+    assert_eq!(decode(&data, path).unwrap().1.texts, ["O", "H", "", "水"]);
+    assert_eq!(data[start..start + 4], 1u32.to_le_bytes());
+    let index = start + 12;
+    assert_eq!(data[index..index + 4], 9u32.to_le_bytes()[..]);
+    for (at, bytes, why) in [
+        (index, &65_545u32.to_le_bytes()[..], "object"),
+        (index, &65_537u32.to_le_bytes(), "object"),
+        (index, &0u32.to_le_bytes(), "object"),
+        (start + 4, &[0; 8], "address"),
+        (start + 4, &[0xff; 8], "address"),
+    ] {
+        let mut bad = data.clone();
+        bad[at..at + bytes.len()].copy_from_slice(bytes);
+        let why = format!("invalid global heap {why}");
+        assert_error(decode(&bad, path), path, &why);
+    }
+    // Without a length there is no reference to follow.
+    let mut empty = data.clone();
+    empty[start..start + 4].fill(0);
+    empty[start + 4..start + 12].fill(0xff);
+    assert_eq!(decode(&empty, path).unwrap().1.texts[0], "");
+}
+
+/// The checksum inside the compressed data makes the chunk four bytes longer
+/// than the limit of 8 MiB. The limits on Wasm are smaller.
+#[test]
+fn reads_a_dataset_at_the_limit() {
+    let data = fixture("limit.h5");
+    let node = &inspect(&data).unwrap()[1];
+    assert_eq!(node.filters, ["fletcher32", "deflate"]);
+    if cfg!(target_family = "wasm") {
+        assert_error(decode(&data, "/x"), "/x", "element limit exceeded");
+        return;
+    }
+    let values = decode(&data, "/x").unwrap().1.floats;
+    assert_eq!(values.len(), 1 << 20);
+    let mut all = values.iter().enumerate();
+    assert!(all.all(|(i, &x)| x == (i % 16) as f64 / 4.0));
+}
+
+#[test]
+fn compares_chunk_checksums() {
+    let mut data = fixture("earliest.h5");
+    // The first chunk of /run/frames/checked, then its checksum.
+    data[11_800 + 23] ^= 1;
+    let why = "chunk checksum mismatch at address 11800";
+    assert_error(
+        decode(&data, "/run/frames/checked"),
+        "/run/frames/checked",
+        why,
+    );
+}
+
+#[test]
+fn reads_exceptional_float16() {
+    let old = fixture("earliest.h5");
+    let from = [0x00, 0x38, 0x80, 0xc0, 0xd0, 0x63];
+    let read = |to: [u16; 3]| {
+        let to = to.map(u16::to_le_bytes).concat();
+        decode(&patched(&old, &from, &to), "/types/float16")
+            .unwrap()
+            .1
+            .floats
+    };
+    let tiny = 2f64.powi(-24);
+    assert_eq!(
+        read([0x0001, 0x83ff, 0x0400]),
+        [tiny, -1023.0 * tiny, 1024.0 * tiny]
+    );
+    assert_eq!(
+        read([0x7c00, 0xfc00, 0x7bff]),
+        [f64::INFINITY, -f64::INFINITY, 65_504.0]
+    );
+    let rest = read([0x7e00, 0xfc01, 0x8000]);
+    assert!(rest[0].is_nan() && rest[1].is_nan());
+    assert_eq!(rest[2].to_bits(), (-0.0f64).to_bits());
+}
+
+/// `inspect` and `decode` agree on the deepest path.
+#[test]
+fn follows_paths_of_64_parts() {
+    let path = |depth: usize| "/g".repeat(depth - 1) + "/x";
+    let data = fixture("depth64.h5");
+    assert_eq!(inspect(&data).unwrap().last().unwrap().path, path(64));
+    assert_eq!(decode(&data, &path(64)).unwrap().1.ints, [64]);
+    let data = fixture("depth65.h5");
+    let why = "HDF5: groups are nested too deeply";
+    assert_eq!(inspect(&data).unwrap_err(), why);
+    assert_eq!(decode(&data, &path(65)).unwrap_err(), why);
+}
+
 /// HDF5 before 1.6.3 wrote layout versions 1 and 2, which h5py cannot. A 2 by
 /// 2 contiguous dataset takes the same 24 bytes in either form.
 #[test]

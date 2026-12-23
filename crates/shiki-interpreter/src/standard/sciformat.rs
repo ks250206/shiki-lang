@@ -187,9 +187,14 @@ pub(crate) fn strings(v: &V) -> Data<Vec<String>> {
 // ------------------------------------------------------------ compression
 
 pub(crate) fn inflate(data: &[u8], kind: Codec, limit: usize) -> Data<Vec<u8>> {
+    inflate_to(data, kind, limit.min(DECODED_LIMIT))
+}
+
+/// `inflate` for a caller that bounds `limit` itself, since a checksum may
+/// follow the elements.
+pub(crate) fn inflate_to(data: &[u8], kind: Codec, limit: usize) -> Data<Vec<u8>> {
     use flate2::read::{GzDecoder, ZlibDecoder};
     use std::io::Read;
-    let limit = limit.min(DECODED_LIMIT);
     let mut out = Vec::new();
     let read = match kind {
         Codec::Zlib => ZlibDecoder::new(data)

@@ -126,7 +126,7 @@ function sciFormatModule(feat = 'compress, files', extra = {}) {
   return {
     interpreter: full('完全対応（メモリ内デコード/エンコード・ファイル入出力は --policy 要）', 'Full support (in-memory codecs; file I/O requires --policy)'),
     native: full(`完全対応（ファイル入出力は --policy・同梱: ${feat}）`, `Full support (file I/O needs --policy; bundled: ${feat})`),
-    wasm: partial(`一部対応（メモリ内デコード/エンコードのみ・ファイル I/O は非対応）`, `Partial (in-memory codecs only; host file I/O unavailable in WASI)`),
+    wasm: partial('一部対応（WASI P1 はメモリ内デコード/エンコードのみ。P1 のファイル I/O は --policy で使えるが、これらのコーデックと同じプログラムでは使えない）', 'Partial (WASI P1: in-memory codecs only. P1 file I/O works with --policy, but not in one program with these codecs)'),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（SciFormat 組み込みは JS ターゲット未実装）', 'Unsupported (SciFormat builtins are not lowered to JS)'),
     playground: partial('一部対応（メモリ内デコード/エンコードのみ・ホスト FS なし）', 'Partial (in-memory codecs only; no host filesystem)'),

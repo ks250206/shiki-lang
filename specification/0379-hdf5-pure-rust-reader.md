@@ -60,7 +60,7 @@ are sorted by name, whatever order the file stores.
 | Superblock | Versions 0 to 3, 2, 4 and 8-byte offsets, a user block | Split, family and multi-file drivers |
 | Object headers | Versions 1 and 2 with continuations, checksums | Messages shared through the SOHM table |
 | Groups | Symbol tables (B-tree version 1, local heap), link messages, dense links (fractal heap, B-tree version 2) | Heaps with filters |
-| Links | Hard links | Soft, external and user-defined links are listed with their target |
+| Links | Hard links | Soft and external links are listed with their target. User-defined links are listed without their data, which only their own library can interpret |
 | Data layout | Versions 1 to 5: compact, contiguous, chunked | Virtual datasets, external data files |
 | Chunk index | B-tree versions 1 and 2, single chunk, implicit, fixed array, extensible array | |
 | Filters | deflate (gzip), shuffle, fletcher32 | szip, nbit, scaleoffset, lzf, Blosc, Zstandard, LZ4 and other plugins |
@@ -75,35 +75,51 @@ dataspace has the shape `[0]`.
 
 An object that is valid but not supported does not hide the rest of the file.
 `inspect` lists it, with the reason in `unsupported`, and `decode` returns the
-same reason as `Err`. A `uint64` above 2^63 − 1 does not fit `Int`, so the
-dataset is an `Err` and never a rounded value.
+same reason as `Err`. An unknown filter makes the whole dataset unsupported,
+even if the file marks the filter as optional and every chunk skipped it. This
+is stricter than libhdf5, but the answer then depends on the header alone. A
+`uint64` above 2^63 − 1 does not fit `Int`, so the dataset is an `Err` and
+never a rounded value.
 
 ## Damaged and hostile files
 
 Addresses, counts and sizes come from the file, and none is trusted.
 
-- Every read is bounds checked against the end of file address, and sizes use
-  checked arithmetic. A 64-bit size does not wrap on a 32-bit target.
+- Every read is bounds checked against the end of file address. Dimensions,
+  chunk indexes and the sizes of index pages are 64-bit values with checked
+  arithmetic on every target, so a 32-bit target lists the same shapes and
+  does not wrap.
 - Metadata checksums (lookup3) and fletcher32 checksums are compared.
 - The input is at most 16 MiB (ADR 0221). One dataset has at most 1,048,576
   elements and 8 MiB. The attributes together have the same allowance. These
   are the limits of ADR 0100, with its smaller values on Wasm.
 - Metadata visited in one call is limited to 64 MiB, counting repeated visits,
-  and chunk bytes before and after decompression to 32 MiB. A cyclic header or
-  a tree with shared nodes therefore ends in `Err`.
-- Levels of a version 1 B-tree fall by exactly one, and a version 2 B-tree has
-  at most 64 levels.
-- Groups nest at most 64 deep, a listing has at most 16,384 objects, and an
+  and chunk bytes before and after decompression to 32 MiB. A cyclic header
+  therefore ends in `Err`.
+- A B-tree may use each node once, and its chunks must be in order. Otherwise
+  a repeated node would hide the chunks of another one, which would read as
+  the fill value. Levels of a version 1 B-tree fall by exactly one. A version
+  2 B-tree has at most 64 levels and must hold the number of records in its
+  header. A group cannot have two links with one name.
+- Text with a length must name an object of a global heap. An undefined
+  address or an index above 16 bits is an `Err`.
+- A path has at most 64 parts, a listing has at most 16,384 objects, and an
   object header 65,536 messages. A group that links back to a parent is an
   `Err` that names the path.
 - The element count is checked before anything is allocated. A chunk must
-  decompress to exactly its declared size, and decompression stops there.
+  decompress to exactly its declared size, and decompression stops there. Only
+  the 4 bytes of each fletcher32 checksum inside the compressed data come on
+  top, so a chunk of 8 MiB may have one.
 
 ## Other targets
 
-WASI uses the same code. `wasip2` reads files under the policy. `wasm` reads
-bytes in memory, with `inspect` and `decode`. WasmGC and JavaScript have no
-`SciFormat` operations and refuse the program with `SHK-B001`, as for NetCDF.
+WASI uses the same code. `wasip2` reads files under the policy. `wasm` runs
+`inspect` and `decode` on bytes in memory. The file operations of
+[ADR 0358](0358-wasi-host-operations.md) also exist on `wasm`, but its
+direct output does not have the `SciFormat` codecs yet, and the bundled
+runtime has no files. One program can therefore not use both there. WasmGC and
+JavaScript have no `SciFormat` operations and refuse the program with
+`SHK-B001`, as for NetCDF.
 
 ## Phase 2 and later
 
@@ -120,13 +136,15 @@ Parallel HDF5 and virtual datasets are outside the scope of the issue.
 `crates/shiki-interpreter/tests/fixtures/hdf5` with h5py 3.16.0 and HDF5
 2.0.0. They cover the oldest and the newest file format, every chunk index
 with and without filters, paged indexes, dense and huge heap objects, all
-number types and a user block. `expected.json` is what h5py reads back. No
+number types, a user block, a chunk at the size limit and a path at the depth
+limit. `expected.json` is what h5py reads back. No
 test runs Python.
 
 - [The reader test](../crates/shiki-providers/tests/hdf5.rs) compares every
   value, bit for bit, and every attribute with `expected.json`. It also
   checks the messages for unsupported and malformed files, and reads copies
-  damaged at thousands of positions.
+  damaged at thousands of positions. The same tests pass on `wasm32-wasip1`,
+  where addresses have 32 bits.
 - [The Native test](../crates/shiki-cli/tests/selfhost_hdf5.rs) builds one
   program with Stage 2 Native Core and compares its output with the
   interpreter, on the fixtures and on about a hundred damaged copies.

@@ -188,6 +188,20 @@ with h5py.File(out / "cycle.h5", "w") as f:
     g = f.create_group("a/b")
     g["up"] = f["a"]
 
+# One chunk at the limit of 8 MiB, with the checksum inside the compressed data.
+with h5py.File(out / "limit.h5", "w") as f:
+    dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    dcpl.set_chunk((2**20,))
+    dcpl.set_fletcher32()
+    dcpl.set_deflate(9)
+    d = h5py.h5d.create(f.id, b"x", h5py.h5t.IEEE_F64LE, h5py.h5s.create_simple((2**20,)), dcpl)
+    d.write(h5py.h5s.ALL, h5py.h5s.ALL, np.arange(2**20) % 16 / 4)
+
+# A dataset whose path has 64 parts, the most the reader follows, and 65.
+for depth in [64, 65]:
+    with h5py.File(out / f"depth{depth}.h5", "w", libver="latest") as f:
+        f["/g" * (depth - 1) + "/x"] = np.int8(depth)
+
 (out / "expected.json").write_text(json.dumps(expected, ensure_ascii=False, separators=(",", ":")) + "\n",
                                    encoding="utf-8", newline="\n")
 for p in sorted(out.iterdir()):

@@ -13,13 +13,16 @@ use std::{
 };
 
 const RUST: &str = env!("CARGO_BIN_EXE_shiki");
-const FILES: [&str; 8] = [
+const FILES: [&str; 11] = [
     "cycle.h5",
     "deep_v0.h5",
     "deep_v110.h5",
+    "depth64.h5",
+    "depth65.h5",
     "earliest.h5",
     "indexes.h5",
     "latest.h5",
+    "limit.h5",
     "unsupported.h5",
     "userblock.h5",
 ];
