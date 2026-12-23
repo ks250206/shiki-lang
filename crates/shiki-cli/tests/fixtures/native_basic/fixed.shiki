@@ -1,0 +1,37 @@
+struct Pixel { r: U8, g: U8 }
+
+fn mix(a: U8, b: U8) -> U8 { a / 2 + b / 2 }
+
+fn main() effects { Console } {
+  let a: U8 = 200
+  let b: U8 = 55
+  println(a + b)
+  println([a - b, a / b, a % b, a & b, a | b, a ^ b, ~a])
+  println([U8.MIN, U8.MAX])
+  println([I8.MIN, I8.MAX])
+  println([I16.MIN, I16.MAX])
+  println([I32.MIN, I32.MAX])
+  println([U16.MAX, 1])
+  println([U32.MAX, 1])
+  println([a.checked_add(b), a.checked_add(56), b.checked_sub(a)])
+  println([a.saturating_add(100), b.saturating_sub(a), a.wrapping_add(100), b.wrapping_sub(a)])
+  println([a < b, a > b, a == 200, a != b])
+  println([a.cmp(b), b.cmp(a), a.cmp(a)])
+  println([a.min(b), a.max(b)])
+  let c: I8 = -128
+  println([c.wrapping_sub(1), c.saturating_sub(1), c / 2])
+  println((300).to_u8())
+  println((255).to_u8())
+  println((-1).to_u8())
+  println(Int.from(a) + 100)
+  println(mix(a, b))
+  let p = Pixel { r: 1, g: 255 }
+  println(p)
+  println(p.r + 1)
+  let xs: Array[U8] = [1, 2, 3]
+  println(xs)
+  println(xs.iter().sum())
+  println(xs.iter().map(fn(x: U8) { x * 2 }).collect())
+  match a { 200 => println("two hundred"), _ => println("other") }
+  println(a.to_string() + "!")
+}

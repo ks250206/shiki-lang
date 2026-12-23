@@ -1,0 +1,6 @@
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let reader = await Fs.open_reader("greeting.txt")?
+  println(await Io.read(reader, 3)?)
+  await Io.close(reader)?
+  Ok(())
+}

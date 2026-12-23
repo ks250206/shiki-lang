@@ -78,6 +78,10 @@ name = "native_bce"
 path = "tests/native_bce.rs"
 
 [[test]]
+name = "selfhost_frontend_scaling"
+path = "tests/selfhost_frontend_scaling.rs"
+
+[[test]]
 name = "selfhost_lexer"
 path = "tests/selfhost_lexer.rs"
 
@@ -308,6 +312,14 @@ path = "tests/selfhost_wasm_stack.rs"
 [[test]]
 name = "selfhost_async"
 path = "tests/selfhost_async.rs"
+
+[[test]]
+name = "selfhost_core_verify"
+path = "tests/selfhost_core_verify.rs"
+
+[[test]]
+name = "selfhost_basic"
+path = "tests/selfhost_basic.rs"
 
 [[test]]
 name = "selfhost_sync"

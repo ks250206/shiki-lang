@@ -132,7 +132,7 @@ pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
         let bad = match i.op {
           ir.Op.Handle(_, _, _) => true,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
-          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
+          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
           ir.Op.Intrinsic("char.is_xid_continue", _) => false,
           ir.Op.Intrinsic(_, _) => true,
@@ -328,6 +328,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let t = i.result.ty
   let text = match i.op {
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),1)",
@@ -833,6 +834,24 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   assert display_name("@const#N") == "N"
   assert site(ir.Span { file: 1, start: 2, end: 3 }) == "'1:2:3'"
   assert url_component("a b+日.mjs.map") == "a%20b%2B%E6%97%A5.mjs.map"
+}
+
+@test fn invalid_core_is_reported_at_its_source() {
+  let src = "fn f() -> Int { 1 }\nfn main() effects { Console } { println(f()) }"
+  let good = lower.package([("@", src)]).unwrap()
+  let mut functions = good.functions
+  for i in 0..<functions.len() {
+    let f = functions[i]
+    if f.signature.item.name.ends_with("f") {
+      functions[i] = ir.Function { signature: ir.Signature { result: ir.Ty.Bool, ..f.signature }, ..f }
+    }
+  }
+  let d = core_opt.optimize(ir.Program { functions, ..good }, "").unwrap_err()
+  // Not SHK-B001, which lets `--pipeline auto` try another backend.
+  assert d.code == "SHK-B006"
+  assert d.message.starts_with("internal compiler error: ")
+  assert d.message.ends_with(" b0 v0: TypeMismatch(Bool, Int))")
+  assert d.at.file == 0 && d.at.start < src.len() && d.at.end <= src.len()
 }
 
 @test fn optimizes_before_emission() {

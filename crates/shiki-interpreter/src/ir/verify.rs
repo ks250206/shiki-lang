@@ -5,8 +5,9 @@
 use super::core::{self, BasicBlock, Callee, Edge, Exit, Op};
 use super::{
     Adt, AdtId, BlockId, EffectOpId, Effects, FieldId, FnId, IrTy, Literal, ModuleId, Named,
-    Program, Shape, Span, TraitId, TypeParamId, ValueId, VariantId,
+    Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
 };
+use shiki_syntax::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Immutable evidence consumed by the VM and code generators.
@@ -52,6 +53,92 @@ impl Violation {
             self.block,
             self.instruction_index,
         )
+    }
+}
+
+/// The diagnostic code of an internal compiler error. It is final: another
+/// pipeline would only hide it.
+pub const INTERNAL: &str = "SHK-B006";
+
+/// The report of a program that a compiler stage generated and `verify`
+/// rejected. It keeps what the verifier knows about the first violation.
+pub fn internal(errors: &[Violation]) -> Diagnostic {
+    let Some(v) = errors.first() else {
+        return bug(Span::default(), "Core", "no violation");
+    };
+    let mut detail = format!("{:?}", v.kind);
+    if let Some(f) = v.function {
+        detail += &format!(" in function {}", f.0);
+    }
+    if let Some(d) = v.declaration {
+        detail += &format!(" in {d:?}");
+    }
+    if let Some(b) = v.block {
+        detail += &format!(", block {}", b.0);
+    }
+    if let Some(i) = v.instruction_index {
+        detail += &format!(", instruction {i}");
+    }
+    if let Some(value) = v.value {
+        detail += &format!(", value {}", value.0);
+    }
+    if !v.span.is_synthetic() {
+        detail += &format!(
+            " at file {} bytes {}..{}",
+            v.span.file, v.span.start, v.span.end
+        );
+    }
+    if errors.len() > 1 {
+        detail += &format!("; {} more", errors.len() - 1);
+    }
+    bug(v.span, "Core", &detail)
+}
+
+fn bug(span: Span, form: &str, detail: &str) -> Diagnostic {
+    let span = if span.is_synthetic() {
+        Span::default()
+    } else {
+        span
+    };
+    Diagnostic::new(
+        INTERNAL,
+        span,
+        format!(
+            "internal compiler error: invalid {form} was generated for this code; this is a bug in the compiler, not in the program ({form} verifier: {detail})"
+        ),
+    )
+}
+
+/// The lowering routes report every refusal as [`Unsupported`]. One that is
+/// a compiler bug starts with [`INTERNAL`], and [`Unsupported::internal`]
+/// tells it from a missing feature.
+impl Unsupported {
+    pub fn unverified(errors: &[Violation]) -> Self {
+        Self::bug(internal(errors))
+    }
+
+    /// Cranelift rejected the function which was generated for `span`.
+    pub(crate) fn invalid_clif(span: Span, detail: &str) -> Self {
+        Self::bug(bug(span, "Cranelift IR", detail))
+    }
+
+    // The compiler stops after such an error, so the text is leaked once.
+    fn bug(d: Diagnostic) -> Self {
+        Self {
+            span: d.span,
+            feature: Box::leak(format!("{INTERNAL} {}", d.message).into_boxed_str()),
+        }
+    }
+
+    pub fn internal(&self) -> Option<Diagnostic> {
+        let message = self.feature.strip_prefix(INTERNAL)?.trim_start();
+        Some(Diagnostic::new(INTERNAL, self.span, message))
+    }
+
+    /// `message` describes a missing feature.
+    pub fn diagnostic(&self, message: impl FnOnce(&str) -> String) -> Diagnostic {
+        self.internal()
+            .unwrap_or_else(|| Diagnostic::new("SHK-B001", self.span, message(self.feature)))
     }
 }
 
@@ -652,6 +739,14 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                 && !super::scientific::valid(&self.program.adts, i, &types, ty)
             {
                 self.shape(r, "scientific intrinsic signature", ty);
+            }
+            return;
+        }
+        if i == super::intrinsic::Intrinsic::ArrayFlatten {
+            let params = vec![ty.clone(); args.len().max(1)];
+            self.args_against(b, position, args, &params, r);
+            if !matches!(ty, IrTy::Array(_)) {
+                self.shape(r, "array", ty);
             }
             return;
         }
@@ -1361,11 +1456,14 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         if !self.arity(r, declarations.len(), methods.len()) {
             return;
         }
-        let rest = |sig: &super::Signature| {
+        // An implementation may perform a part of the declared effects.
+        let rest = |sig: &super::Signature, declared: &super::Effects| {
+            let part = sig.effects.tail == declared.tail
+                && sig.effects.operations.is_subset(&declared.operations);
             IrTy::Function(
                 sig.params.iter().skip(1).map(|p| p.ty.clone()).collect(),
                 Box::new(sig.result.clone()),
-                sig.effects.clone(),
+                if part { declared } else { &sig.effects }.clone(),
             )
         };
         for (decl, &m) in declarations.into_iter().zip(methods) {
@@ -1384,7 +1482,8 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             if let Some(found) = found {
                 self.same(Some(value), &first.ty, found);
             }
-            self.same(r, &rest(&decl.signature), &rest(&imp.signature));
+            let row = &decl.signature.effects;
+            self.same(r, &rest(&decl.signature, row), &rest(&imp.signature, row));
         }
     }
 

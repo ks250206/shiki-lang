@@ -1,0 +1,87 @@
+// A lazy source and the callback alternate: what the callback did for the
+// first items has happened when the source stops the program.
+fn quotient(x: Int) -> Int { 60 / x }
+
+fn trap(case: Int) -> String effects { Console } {
+  let source = [1, 2, 0].iter().map(quotient)
+  let key = fn(v: Int) effects { Console } {
+    println(v)
+    0 - v
+  }
+  match case {
+    0 => { println(source.group_by_key(key));
+      ""
+    },
+    1 => { println(source.min_by_key(key));
+      ""
+    },
+    2 => { println(source.max_by_key(key));
+      ""
+    },
+    3 => { println(source.top_k_by_key(2, key));
+      ""
+    },
+    4 => { println(source.bottom_k_by_key(2, key));
+      ""
+    },
+    5 => { println(source.partition(fn(v: Int) effects { Console } { println(v);
+      v > 40
+    }));
+      ""
+    },
+    6 => { println(source.fold(0, fn(sum: Int, v: Int) effects { Console } { println(v);
+      sum + v
+    }));
+      ""
+    },
+    7 => { println(source.all(fn(v: Int) effects { Console } { println(v);
+      v > 0
+    }));
+      ""
+    },
+    8 => { println(source.any(fn(v: Int) effects { Console } { println(v);
+      v < 0
+    }));
+      ""
+    },
+    9 => { println(source.find(fn(v: Int) effects { Console } { println(v);
+      v < 0
+    }));
+      ""
+    },
+    10 => { println(source.position(fn(v: Int) effects { Console } { println(v);
+      v < 0
+    }));
+      ""
+    },
+    11 => { println(source.find_map(fn(v: Int) effects { Console } { println(v);
+      if v < 0 { Some(v) } else { None }
+    }));
+      ""
+    },
+    12 => { println(source.reduce(fn(a: Int, b: Int) effects { Console } { println(b);
+      a + b
+    }));
+      ""
+    },
+    13 => { println(source.rposition(fn(v: Int) effects { Console } { println(v);
+      v < 0
+    }));
+      ""
+    },
+    14 => { println(source.for_each(fn(v: Int) effects { Console } { println(v); }));
+      ""
+    },
+    15 => { println(source.last());
+      ""
+    },
+    16 => format("{}{}", "a".repeat(600000), "b".repeat(600000)),
+    _ => "no such case",
+  }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await Cli.args()?
+  println(trap(args[0].to_int().unwrap_or(-1)))
+  Ok(())
+}

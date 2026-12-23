@@ -1,0 +1,4 @@
+async fn main() -> Result[Unit, String] effects { Async, Database, Console } {
+  println(await Sql.query_int("SELECT ?1 + 1", [41])?)
+  Ok(())
+}

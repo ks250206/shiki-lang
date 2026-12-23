@@ -1,0 +1,11 @@
+import std.spectroscopy
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(spectroscopy.atomic_mass("Si"))
+  println(spectroscopy.d_spacing(spectroscopy.cubic_lattice(4.0)?, 2, 0, 0)?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

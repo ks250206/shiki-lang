@@ -1,0 +1,6 @@
+import std.serde
+
+fn main() -> Result[Unit, String] effects { Console } {
+  println(Json.encode(Json.parse_value("[1]")?)?)
+  Ok(())
+}

@@ -1,0 +1,21 @@
+// `into`, and `?` with an error type that converts from the one it gets.
+struct Meters { value: Int }
+impl From[Int] for Meters { fn from(value: Int) -> Meters { Meters { value: value } } }
+
+enum AppError { Parse(String), Code(Int) }
+impl From[String] for AppError { fn from(s: String) -> AppError { Parse(s) } }
+impl From[Int] for AppError { fn from(n: Int) -> AppError { Code(n) } }
+
+fn parse(s: String) -> Result[Int, String] { match s.to_int() { Some(n) => Ok(n), None => Err("not a number: " + s) } }
+fn check(n: Int) -> Result[Int, Int] { if n < 100 { Ok(n) } else { Err(n) } }
+fn run(s: String) -> Result[Int, AppError] {
+  let n = parse(s)?
+  Ok(check(n)? * 2)
+}
+fn far(n: Int) -> Meters { n.into() }
+
+fn main() effects { Console } {
+  let m: Meters = 5.into()
+  println((m.value, far(-1).value))
+  println((run("21"), run("x"), run("500")))
+}

@@ -1,0 +1,43 @@
+// A bound or a trait object picks the method of the trait, also where a type
+// has a builtin method of the same name.
+trait Count {
+  fn count_ones(self: Self) -> Int
+  fn twice(self: Self) -> Int { self.count_ones() * 2 }
+}
+
+impl Count for Int { fn count_ones(self: Int) -> Int { self + 96 } }
+impl Count for String { fn count_ones(self: String) -> Int { self.len() } }
+
+trait Size {
+  fn abs(self: Self) -> Int
+  fn to_bits(self: Self) -> Int
+}
+
+impl Size for F64 {
+  fn abs(self: F64) -> Int { 7 }
+  fn to_bits(self: F64) -> Int { 8 }
+}
+
+trait Turn { fn into(self: Self) -> String }
+
+impl Turn for Int { fn into(self: Int) -> String { "turned" } }
+
+fn bound[T: Count](x: T) -> Int { x.count_ones() }
+fn object(x: dyn Count) -> Int { x.count_ones() }
+fn inside[T: Count](xs: Array[T]) -> Array[Int] { xs.iter().map(fn(x) { x.count_ones() }).collect() }
+fn sizes[T: Size](x: T) -> (Int, Int) { (x.abs(), x.to_bits()) }
+fn size(x: dyn Size) -> (Int, Int) { (x.abs(), x.to_bits()) }
+fn chained[T: Count](x: Option[T]) -> Int { x?.count_ones() ?? 0 }
+fn passed[T: Count](x: Result[T, String]) -> Result[Int, String] { Ok(x?.count_ones()) }
+fn turn[T: Turn](x: T) -> String { x.into() }
+
+fn main() effects { Console } {
+  println((bound(3), object(3), bound("ab"), object("ab")))
+  println((3.twice(), inside([3, 4])))
+  println((chained(Some(3)), chained(Some("ab"))))
+  println(passed(Ok(3)))
+  println((sizes(-2.5), size(-2.5)))
+  println(turn(3))
+  // The basic prelude supplies these.
+  println((7.count_zeros(), 5.rotate_left(1), 2.0.to_bits()))
+}

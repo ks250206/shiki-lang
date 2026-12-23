@@ -1575,6 +1575,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           return Ok(put(b, [call(id)]))
         }
       }
+      if name == "array.flatten" {
+        return Ok(flatten(b, xs, d))
+      }
       if name == "value.nests" {
         let t = local_ty(b, xs[0])
         if !has_depth(t) {
@@ -2754,6 +2757,46 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
   b
 }
 
+// The longest array: 8-byte elements in a 32-bit byte size. Engines with a
+// lower limit trap in `array.new_default` before they allocate.
+const ARRAY_LIMIT: Int = 536870911
+
+// Join `parts`. Add their lengths as 64-bit numbers, which cannot wrap,
+// check the sum, allocate once, then copy each part.
+fn flatten(start: Body, parts: Array[Int], d: ir.Definition) -> Body {
+  let dst = slot(start, d.id)
+  let mut b = start
+  let t = index_of(b.t, d.ty)
+  // `(at, out, part) -> at + part.len`
+  let name = "array.append:" + t.to_string()
+  let mut append = b.x.named.get(name).unwrap_or(-1)
+  if append < 0 {
+    let item = value_of(b.t, d.ty)
+    let (x, sig) = add_type(b.x, func_type([Val.I32, item, item], [Val.I32]))
+    let len = raw_get(2).concat(ARRAY_LEN)
+    let code = flat([raw_get(1), raw_get(0), raw_get(2), i32c(0), len, copy_elements(b, t), raw_get(0), len, I32_ADD, END])
+    let (next, index) = add_helper(x, sig, [], code)
+    append = index
+    b = Body { x: Extra { named: next.named.insert(name, append), ..next }, ..b }
+  }
+  // The length, or -1 above the limit.
+  let mut size = b.x.named.get("array.size").unwrap_or(-1)
+  if size < 0 {
+    let (x, sig) = add_type(b.x, func_type([Val.I64], [Val.I32]))
+    let (next, index) = add_helper(x, sig, [], flat([raw_get(0), i64c(ARRAY_LIMIT), I64_GT_U, IF_I32, i32c(-1), ELSE, raw_get(0), I32_WRAP, END, END]))
+    size = index
+    b = Body { x: Extra { named: next.named.insert("array.size", size), ..next }, ..b }
+  }
+  b = put(b, [i64c(0)])
+  for part in parts { b = put(get(b, part), [ARRAY_LEN, I64_EXTEND_U, I64_ADD]) }
+  let len = b.pc + 2
+  b = put(b, [call(size), ltee(len), i32c(-1), I32_EQ, IF])
+  b = put(trap(b, d.span, "SHK-R005", "array length limit exceeded"), [END])
+  b = put(lget(b, len), [array_new_default(t), lset(dst), i32c(0)])
+  for part in parts { b = put(get(lget(b, dst), part), [call(append)]) }
+  lget(put(b, [DROP]), dst)
+}
+
 fn copy_op(start: Body, o: ir.Op, x: Int, dst: Int, d: ir.Definition) -> Body {
   let t = index_of(start.t, d.ty)
   let mut b = len_of(start, x)
@@ -2855,6 +2898,9 @@ fn collection(b: Body, a: Int) -> Bool {
   let n = b.p.adts[a].item.name
   n.starts_with(QUANTITY) || n.starts_with(PRELUDE + "::Wg")
 }
+
+// The prelude's iterator is opaque, as it is on every other target.
+fn iterator(b: Body, a: Int) -> Bool { [PRELUDE + "::WgIter", "<prelude>::WgIter"].contains(b.p.adts[a].item.name) }
 
 fn tree_label(b: Body, t: ir.Ty) -> String {
   match t {
@@ -3092,6 +3138,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
     ir.Ty.Function(_, _, _) => {
       o = text(b.x, "<function>")
     },
+    ir.Ty.Adt(a, _) if iterator(b, a) => { o = text(b.x, "<iterator>") },
     ir.Ty.Adt(a, args) => {
       let label = tree_label(b, t)
       if !label.is_empty() {
@@ -4168,12 +4215,12 @@ fn assertion_prelude() -> String {
   source += " ".repeat(1596 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
   source += " ".repeat(1654 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
   source += " ".repeat(3048 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
-  source += " ".repeat(7964 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
-  source += " ".repeat(8471 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
-  source += " ".repeat(8988 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
-  source += " ".repeat(9817 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
-  source += " ".repeat(14905 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(54377 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(7950 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
+  source += " ".repeat(8457 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
+  source += " ".repeat(8974 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
+  source += " ".repeat(9803 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
+  source += " ".repeat(14891 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
+  source += " ".repeat(56038 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 
@@ -4221,16 +4268,16 @@ fn portable(c: infer.Checked, async_mode: Bool, wasi: Bool, host: Bool) -> Resul
 
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
-pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, false, [], [], disabled, false)
+pub fn generate(sources: Array[(String, String)], disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
+  generate_mode(sources, false, [], [], disabled, false, fault)
 }
 
-pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, true, files, trace_files, disabled, false)
+pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
+  generate_mode(sources, true, files, trace_files, disabled, false, fault)
 }
 
-pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {
-  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled, bundled)
+pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool, fault: String) -> Result[Array[Int], resolve.Problem] {
+  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled, bundled, fault)
 }
 
 // Whether the program can move whole arrays through std.science next to float
@@ -4244,7 +4291,8 @@ fn bulk_floats(p: ir.Program) -> Bool {
 // `bundled` is set when the caller can run the program in the bundled runner
 // instead. It then keeps bulk float streams, which this backend compiles
 // correctly but slowly.
-pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {
+// `fault` names what a test breaks (core_opt.faulty).
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool, fault: String) -> Result[Array[Int], resolve.Problem] {
   // The state machine of an `async fn main` does not go through `portable`.
   reserved(checked.g)?
   if wasi && !checked.g.functions.contains_key("main") && !checked.g.functions.contains_key("@::main") {
@@ -4266,24 +4314,28 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
     }
   }
   let p = match async_legacy.async_main(checked) {
-    Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked, true)? }, "main") {
+    Some(main) if wasi => match core_opt.faulty(lower.reachable(hir.Package { trace_files, ..wasi_package(checked, true)? }, "main"), fault == "main-result") {
       Ok(program) => program,
       // The state machine only adds tasks and channels. An operation WASI
       // lacks keeps its own diagnostic and position.
       Err(d) if d.message.starts_with("unsupported WASI ") => return Err(d),
-      // If it rejects the program too, the lowering named the reason. What
-      // the scheduler cannot run is a limit of WASI.
-      Err(d) => {
+      // Only a missing feature selects the state machine. If it rejects the
+      // program too, the lowering named the reason. What the scheduler cannot
+      // run is a limit of WASI.
+      Err(d) if d.code == "SHK-B001" => {
         let reason = if d.message.contains(": the WASI scheduler ") { d.message.replace("unsupported Core ", "unsupported WASI ") } else { d.message }
-        async_legacy.specialize(checked, main).map_err(fn(ignored: resolve.Problem) { resolve.Problem { message: reason, ..d } })?
+        async_legacy.specialize(checked, main, fault).map_err(fn(e: resolve.Problem) {
+          if e.code == core_opt.INTERNAL { e } else { resolve.Problem { message: reason, ..d } }
+        })?
       },
+      Err(d) => return Err(d),
     },
-    Some(main) => async_legacy.specialize(checked, main)?,
+    Some(main) => async_legacy.specialize(checked, main, fault)?,
     None => {
       let pkg = portable(checked, false, false, false)?
       // WASI has no host formatter, unlike the WasmGC embedder.
       let table = shapes.Table { soft_fixed: wasi, ..pkg.table }
-      lower.reachable(hir.Package { table, trace_files, ..pkg }, "main")?
+      core_opt.faulty(lower.reachable(hir.Package { table, trace_files, ..pkg }, "main"), fault == "main-result")?
     },
   }
   if bundled && bulk_floats(p) {
@@ -4299,7 +4351,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
 // The module as lowercase hexadecimal, or the first problem as one `!` line.
 pub fn describe(sources: Array[(String, String)]) -> String {
   // ADR 0298 compares raw emitter output, independently of the optimizer.
-  match generate(sources, "all") {
+  match generate(sources, "all", "") {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }

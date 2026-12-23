@@ -1,0 +1,30 @@
+// `Ord.cmp` decides every comparison, also the operators.
+@derive(Eq)
+struct Job { cost: Int }
+impl Ord for Job { fn cmp(self: Self, other: Self) -> Int { other.cost.cmp(self.cost) } }
+
+// Never comparable: a heap of one element does not compare.
+@derive(Eq)
+struct Lone { id: Int }
+impl Ord for Lone { fn cmp(self: Self, other: Self) -> Int { panic("compared") } }
+
+fn less[T: Ord](a: T, b: T) -> Bool { a < b }
+fn costs(jobs: Array[Job]) -> Array[Int] { jobs.iter().map(fn(j: Job) { j.cost }).collect() }
+
+fn main() effects { Console } {
+  let a = Job { cost: 1 }
+  let b = Job { cost: 2 }
+  println((a < b, a <= b, a > b, a >= b, a.cmp(b)))
+  println((a < a, a <= a, a > a, a >= a, a.cmp(a)))
+  println((less(a, b), less(b, a), less(1, 2)))
+  println(costs([a, b, a].sorted()))
+  println(BinaryHeap.min().push(Lone { id: 1 }).len())
+  println(BinaryHeap.max().push(Lone { id: 1 }).len())
+  println(costs([Job { cost: 3 }, a, b].iter().top_k(2)))
+  // The key is computed as each item arrives.
+  let groups = [3, 1, 4, 1, 5].iter().group_by_key(fn(x: Int) effects { Console } {
+    println(x)
+    x % 2
+  })
+  println(groups)
+}

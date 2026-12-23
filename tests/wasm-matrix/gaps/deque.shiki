@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let q: Deque[Int] = Deque.new()
+  println(q.push_back(1).len())
+}

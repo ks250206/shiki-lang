@@ -3505,6 +3505,69 @@ impl Vm<'_> {
         })
     }
 
+    /// `a.concat(b).concat(c)`: evaluate the operands from left to right, then
+    /// allocate the result once. The host runs `[..a, ..b, c]` as this chain
+    /// (ADR 0359). `None` when an observer needs each call.
+    #[inline(never)]
+    fn concat_chain(&mut self, base: &Expr, last: ConcatCall, env: &mut Env) -> Option<Eval> {
+        if self.fuel.is_some() {
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.debugger.is_some() || self.control.coverage.is_some() {
+            return None;
+        }
+        let mut calls = vec![last];
+        let mut root = base;
+        // A call the checker rewrote is a trait's own `concat`. It ends the
+        // chain, and `expr` runs its replacement.
+        while !self
+            .globals
+            .rewrites
+            .contains_key(&(std::ptr::from_ref(root) as usize))
+            && let ExprKind::Method(inner, name, args) = &root.kind
+            && name.text == "concat"
+            && let [arg] = args.as_slice()
+        {
+            calls.push((name, arg, root.span));
+            root = inner;
+        }
+        if calls.len() == 1 {
+            return None;
+        }
+        calls.reverse();
+        Some(self.concat_all(root, &calls, env))
+    }
+
+    fn concat_all(&mut self, root: &Expr, calls: &[ConcatCall], env: &mut Env) -> Eval {
+        let (name, arg, span) = calls[0];
+        // The receiver's last use follows the argument (ADR 0105).
+        let late = matches!(&root.kind, ExprKind::Var(v) if self.moves(v))
+            && crate::uniqueness::late_receiver(root, std::slice::from_ref(arg));
+        let (base, first) = if late {
+            let first = self.expr(arg, env)?;
+            (self.expr(root, env)?, first)
+        } else {
+            (self.expr(root, env)?, self.expr(arg, env)?)
+        };
+        if !matches!((&base, &first), (Value::Array(..), Value::Array(..)))
+            || self.user_method(&base, "concat").is_some()
+        {
+            let mut out = self.method_slice(base, name, &mut [first], span)?;
+            for &(name, arg, span) in &calls[1..] {
+                let mut args = [self.expr(arg, env)?];
+                out = self.method_slice(out, name, &mut args, span)?;
+            }
+            return Ok(out);
+        }
+        let mut parts = Vec::with_capacity(calls.len() + 1);
+        parts.extend([base, first]);
+        for (_, arg, _) in &calls[1..] {
+            parts.push(self.expr(arg, env)?);
+        }
+        Ok(Value::join_arrays(parts))
+    }
+
     #[inline(never)]
     fn method_expr(
         &mut self,
@@ -3515,6 +3578,12 @@ impl Vm<'_> {
         env: &mut Env,
     ) -> Eval {
         use ExprKind::Var;
+        if name.text == "concat"
+            && let [arg] = args
+            && let Some(joined) = self.concat_chain(base, (name, arg, span), env)
+        {
+            return joined;
+        }
         Ok({
             #[cfg(not(target_family = "wasm"))]
             let no_dbg = self.control.debugger.is_none();
@@ -4258,6 +4327,9 @@ impl Session {
         Ok((result != UNIT).then(|| result.to_string()))
     }
 }
+
+/// The name, argument and span of one `.concat(argument)`.
+type ConcatCall<'a> = (&'a Name, &'a Expr, Span);
 
 pub(crate) enum SelfMut<'a> {
     Method(&'static str, &'a [Expr]),

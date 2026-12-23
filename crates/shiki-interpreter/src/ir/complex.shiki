@@ -14,17 +14,19 @@ pub fn complex_scale(z: Complex[F64], a: F64) -> Complex[F64] { Complex(a * z.re
 pub fn complex_inv(z: Complex[F64]) -> Complex[F64] { complex_divide(complex_one(), z) }
 
 // Normalize before forming the denominator, even for subnormal inputs.
+// Normalize both pairs to keep finite quotients when squaring would underflow
+// or overflow (the evaluator's science::divide).
 pub fn complex_divide(z: Complex[F64], w: Complex[F64]) -> Complex[F64] {
-  let s = w.real().abs().max(w.imag().abs())
-  if s == 0.0 {
-    return Complex(z.real() / s, z.imag() / s)
-  }
-  let x = w.real() / s
-  let y = w.imag() / s
-  let d = x * x + y * y
-  let a = z.real() / d
-  let b = z.imag() / d
-  Complex((a * x + b * y) / s, (b * x - a * y) / s)
+  let scale = w.real().abs().max(w.imag().abs())
+  let x = w.real() / scale
+  let y = w.imag() / scale
+  let den = x * x + y * y
+  let first = scale >= 1.0 || z.real().abs().max(z.imag().abs()) <= scale
+  let a = if first { z.real() / scale } else { z.real() }
+  let b = if first { z.imag() / scale } else { z.imag() }
+  let re = a * (x / den) + b * (y / den)
+  let im = b * (x / den) - a * (y / den)
+  if first { Complex(re, im) } else { Complex(re / scale, im / scale) }
 }
 
 fn complex_near(a: F64, b: F64, rtol: F64, atol: F64) -> Bool {

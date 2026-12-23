@@ -1,0 +1,11 @@
+fn main() effects { Console } {
+  let mut z = Complex(1.0, 2.0)
+  z = z + Complex(1.0, 1.0)
+  println(z)
+  println(z * 2.0)
+  println(2.0 * z)
+  println(z / 2.0)
+  z = z * z
+  println(z)
+  println(-z)
+}

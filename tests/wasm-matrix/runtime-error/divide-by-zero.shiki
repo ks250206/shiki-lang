@@ -1,0 +1,6 @@
+fn ratio(a: Int, b: Int) -> Int { a / b }
+
+fn main() effects { Console } {
+  println("before")
+  println(ratio(1, 0))
+}

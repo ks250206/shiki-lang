@@ -1,0 +1,75 @@
+// Issue #661. Where the time of `records` goes: each line adds one part to
+// 20,000 records, so differences between lines are the costs of parts.
+struct Bare {}
+struct IdOnly { id: Int }
+struct NameOnly { name: String }
+struct XsOnly { xs: Array[F64] }
+struct P { id: Int, name: String, xs: Array[F64] }
+@serde(allow_unknown_fields)
+struct Skip {}
+
+fn bare(s: String) -> Result[Int, String] {
+  let xs: Array[Bare] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn ints(s: String) -> Result[Int, String] {
+  let xs: Array[Int] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn ids(s: String) -> Result[Int, String] {
+  let xs: Array[IdOnly] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn strings(s: String) -> Result[Int, String] {
+  let xs: Array[String] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn names(s: String) -> Result[Int, String] {
+  let xs: Array[NameOnly] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn floats(s: String) -> Result[Int, String] {
+  let xs: Array[Array[F64]] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn lists(s: String) -> Result[Int, String] {
+  let xs: Array[XsOnly] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn records(s: String) -> Result[Int, String] {
+  let xs: Array[P] = Json.decode(s)?;
+  Ok(xs.len())
+}
+fn skipped(s: String) -> Result[Int, String] {
+  let xs: Array[Skip] = Json.decode(s)?;
+  Ok(xs.len())
+}
+
+fn join(item: fn(Int) -> String) -> String { "[" + Array.from_fn(20000, item).join(",") + "]" }
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Clock } {
+  let xs = fn(i: Int) { "[1.5,2.25," + i.to_string() + "]" }
+  let text = join(fn(i: Int) { "{\"id\":" + i.to_string() + ",\"name\":\"user" + i.to_string() + "\",\"xs\":" + xs(i) + "}" })
+  let parts: Array[(String, String, fn(String) -> Result[Int, String])] = [
+    ("empty records", join(fn(i: Int) { "{}" }), bare),
+    ("bare ints", join(fn(i: Int) { i.to_string() }), ints),
+    ("id field", join(fn(i: Int) { "{\"id\":" + i.to_string() + "}" }), ids),
+    ("bare strings", join(fn(i: Int) { "\"user" + i.to_string() + "\"" }), strings),
+    ("name field", join(fn(i: Int) { "{\"name\":\"user" + i.to_string() + "\"}" }), names),
+    ("bare float arrays", join(xs), floats),
+    ("xs field", join(fn(i: Int) { "{\"xs\":" + xs(i) + "}" }), lists),
+    ("records", text, records),
+    ("records skipped", text, skipped),
+  ]
+  for (label, input, decode) in parts {
+    let mut best = Int.MAX
+    for _ in 0..<3 {
+      let start = await Clock.monotonic_nanos()?
+      assert decode(input)? == 20000
+      let end = await Clock.monotonic_nanos()?
+      if end - start < best { best = end - start }
+    }
+    println((label, input.byte_len(), best / 1000))
+  }
+  Ok(())
+}

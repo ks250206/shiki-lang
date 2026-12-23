@@ -208,6 +208,12 @@ pub fn prepare<T>(
             record(command, target, "core", None);
             Ok(Some(prepared))
         }
+        // A compiler bug is final. Another pipeline would only hide it.
+        Err(u) if let Some(d) = u.internal() => {
+            reject(d.code, &d.message, d.span);
+            record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
+            Err(d)
+        }
         Err(u) if requested == Requested::Auto => {
             reject("SHK-B001", u.feature, u.span);
             let _ = FALLBACK.set(CORE_UNSUPPORTED);
@@ -289,15 +295,12 @@ pub fn jit(
         Ok(compiled) => Ok(Some(compiled)),
         Err(Rejection::Unsupported(u)) => {
             record(command, "jit", "unsupported", Some(JIT_UNSUPPORTED));
-            Err(Diagnostic::new(
-                "SHK-B001",
-                u.span,
+            Err(u.diagnostic(|feature| {
                 format!(
-                    "--target jit does not support this program yet ({JIT_UNSUPPORTED}: {}); \
-                     nothing was run; use the default target",
-                    u.feature
-                ),
-            ))
+                    "--target jit does not support this program yet ({JIT_UNSUPPORTED}: {feature}); \
+                     nothing was run; use the default target"
+                )
+            }))
         }
         Err(Rejection::Backend(why)) => {
             record(command, "jit", "unsupported", Some(JIT_BACKEND));
@@ -733,6 +736,7 @@ pub fn try_wasmgc(
         } else {
             ir::lower_reachable(checked, &["main"])?
         };
+        shiki_compiler::compiler_host::test_fault("lowered-main-result", &mut p);
         let v = if command == "bench" || crate::frontend::primary() == "stage2" {
             let config = ir::opt::OptConfig::from_env().map_err(|_| ir::Unsupported {
                 span: Span::default(),
@@ -742,10 +746,7 @@ pub fn try_wasmgc(
         } else {
             ir::verify(&p)
         }
-        .map_err(|errors| ir::Unsupported {
-            span: errors[0].span,
-            feature: "unverified Core IR",
-        })?;
+        .map_err(|errors| ir::Unsupported::unverified(&errors))?;
         let js_string_builtins = std::env::var("SHIKI_WASMGC_JS_STRING")
             .map(|v| v != "off")
             .unwrap_or(true);
@@ -756,13 +757,54 @@ pub fn try_wasmgc(
             record(command, "wasm-gc", "core", None);
             Ok(bytes)
         }
-        Err(u) => Err(Diagnostic::new(
-            "SHK-B001",
-            u.span,
-            format!(
-                "wasm-gc does not support {} ({CORE_UNSUPPORTED})",
-                u.feature
+        Err(u) => Err(u.diagnostic(|feature| {
+            format!("wasm-gc does not support {feature} ({CORE_UNSUPPORTED})")
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shiki_interpreter::{Unsupported, ir};
+
+    #[test]
+    fn verifier_failures_have_no_fallback() {
+        // The default is `auto`, where a missing feature selects another
+        // pipeline.
+        let missing = Unsupported {
+            span: Span::default(),
+            feature: "a feature",
+        };
+        assert!(matches!(
+            prepare("run", "interpreter", || Err::<(), _>(missing)),
+            Ok(None)
+        ));
+        let at = Span {
+            file: 0,
+            start: 3,
+            end: 7,
+        };
+        let broken = ir::Violation {
+            function: Some(ir::FnId(2)),
+            declaration: None,
+            block: Some(ir::BlockId(1)),
+            instruction_index: Some(4),
+            value: Some(ir::ValueId(9)),
+            span: at,
+            kind: ir::ViolationKind::UndefinedValue,
+        };
+        let d = prepare("run", "interpreter", || {
+            Err::<(), _>(Unsupported::unverified(&[broken]))
+        })
+        .unwrap_err();
+        assert_eq!((d.code, d.span), (ir::INTERNAL, at));
+        assert!(
+            d.message.contains(
+                "(Core verifier: UndefinedValue in function 2, block 1, instruction 4, value 9 at file 0 bytes 3..7)"
             ),
-        )),
+            "{}",
+            d.message
+        );
     }
 }

@@ -60,6 +60,41 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
   return 1;
 }
 
+// 1 for a cased character, 2 for one that case rules skip, 0 for others.
+static int casing(U c) {
+  size_t lo = 0, hi = sizeof case_kinds / sizeof *case_kinds;
+  while (lo < hi) {
+    size_t m = lo + (hi-lo)/2;
+    if (case_kinds[m].last < c) lo = m+1;
+    else hi = m;
+  }
+  if (lo == sizeof case_kinds / sizeof *case_kinds || case_kinds[lo].first > c) return 0;
+  return case_kinds[lo].kind;
+}
+static U decoded(const unsigned char *p) {
+  U c = p[0];
+  size_t rest = c < 128 ? 0 : c < 224 ? 1 : c < 240 ? 2 : 3;
+  if (rest) c &= 63u >> rest;
+  for (size_t i = 1; i <= rest; ++i) c = (c << 6) | (p[i] & 63);
+  return c;
+}
+// Unicode Final_Sigma: a cased character before the sigma at `start`, and
+// none after it, which ends at `end`.
+static int final_sigma(const unsigned char *p, size_t start, size_t end, size_t len) {
+  int kind = 2;
+  while (kind == 2) {
+    if (!start) return 0;
+    do --start; while (start && (p[start] & 192) == 128);
+    kind = casing(decoded(p + start));
+  }
+  if (kind != 1) return 0;
+  while (end < len) {
+    kind = casing(decoded(p + end));
+    if (kind != 2) return kind == 0;
+    do ++end; while (end < len && (p[end] & 192) == 128);
+  }
+  return 1;
+}
 static int change_case(Sink *sink, Slot a, int upper) {
   const unsigned char *p = a.ptr;
   for (size_t i = 0; i < a.u.len;) {
@@ -77,7 +112,9 @@ static int change_case(Sink *sink, Slot a, int upper) {
       if (case_map[m].code < c) lo = m+1;
       else hi = m;
     }
-    if (lo < sizeof case_map / sizeof *case_map && case_map[lo].code == c)
+    if (c == 0x3a3 && !upper)
+      put_string(final_sigma(p, start, i, a.u.len) ? "\xcf\x82" : "\xcf\x83", sink);
+    else if (lo < sizeof case_map / sizeof *case_map && case_map[lo].code == c)
       put_string(upper ? case_map[lo].upper : case_map[lo].lower, sink);
     else
       write_bytes(sink, p + start, i - start);

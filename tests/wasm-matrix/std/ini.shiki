@@ -1,0 +1,11 @@
+import std.ini
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let doc = ini.parse("[app]\nport = 8080\n")?
+  println(doc.get_int("app", "port")?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

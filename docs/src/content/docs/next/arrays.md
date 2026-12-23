@@ -45,7 +45,66 @@ fn main() effects { Console } {
 ("にちは", None)
 ```
 
-両端は省略できません。詳しくは [ADR 0140](https://github.com/ks250206/shiki-lang/blob/main/specification/0140-positional-structs-slices-and-selective-imports.md) にあります。
+先頭か末尾までの範囲では、片方の端を省けます。`xs[1..]` は `xs[1..<xs.len()]`、`xs[..<2]` は `xs[0..<2]`、`xs[..=2]` は `xs[0..=2]` と同じです。`xs` が関数の呼び出しなどの式でも、評価は一度だけです。
+
+```text title="half-open.shiki"
+fn main() effects { Console } {
+  let xs = [10, 20, 30, 40]
+  println((xs[1..], xs[..<2], xs[..=2]))
+  println("こんにちは"[2..])
+}
+```
+
+```text title="実行結果"
+([20, 30, 40], [10, 20], [10, 20, 30])
+にちは
+```
+
+上端を書くときは、含むかどうかを `..<` か `..=` で示します。`xs[1..3]` と、両端のない `xs[..]` は構文エラー（`SHK-P001`）です。`let r = 1..` のように添字の外で端を省くこともできません。詳しくは [ADR 0140](https://github.com/ks250206/shiki-lang/blob/main/specification/0140-positional-structs-slices-and-selective-imports.md) と [ADR 0359](https://github.com/ks250206/shiki-lang/blob/main/specification/0359-practical-syntax-and-stdlib-additions.md) にあります。
+
+## 配列を展開してつなぐ
+
+配列リテラルの中に `..xs` と書くと、その位置に `xs` の要素が並びます。
+
+```text title="spread.shiki"
+fn main() effects { Console } {
+  let xs = [1, 2]
+  println([0, ..xs, 3])
+  println([..xs, ..xs[..<1], ..(5..<8).collect()])
+}
+```
+
+```text title="実行結果"
+[0, 1, 2, 3]
+[1, 2, 1, 5, 6, 7]
+```
+
+要素は左から順に評価し、長さの合計が決まってから結果の配列を一度だけ作ります。展開できるのは `Array[T]` だけです。イテレータは `collect()` で配列にします。定数の初期化式には使えません（`SHK-C001`）。
+
+## 値を同時に入れ替える
+
+括弧の中に代入先を並べると、一時変数なしで値を入れ替えられます。
+
+```text title="swap.shiki"
+fn main() effects { Console } {
+  let mut a = 0
+  let mut b = 1
+  let mut xs = [10, 20, 30]
+  for _ in 0..<10 { (a, b) = (b, a + b) }
+  (xs[0], xs[2]) = (xs[2], xs[0])
+  println((a, b))
+  println(xs)
+}
+```
+
+```text title="実行結果"
+(55, 89)
+[30, 20, 10]
+```
+
+左辺の添字、右辺のすべての値、左から順の書き込み、という順で進みます。添字が範囲外なら `SHK-R007` で止まり、どの変数も変わりません。ほかから参照されていない配列は、入れ替えても複写しません。
+
+代入先は `let mut` の変数と、そのフィールドか要素です。右辺は同じ個数のタプルで、個数か型が違えば `SHK-T001` です。同じ変数やフィールドを二度書くと `SHK-N002` になります。`(xs[i], xs[j])` の `i` と `j` が実行時に等しいときは、右側の値が残ります。`(a, b) += (1, 2)` のような複合代入と、組の入れ子は書けません。
 
 ## 位置を指定して更新する
 

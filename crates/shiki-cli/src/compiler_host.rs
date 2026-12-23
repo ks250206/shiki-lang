@@ -7,6 +7,22 @@ pub mod native;
 pub mod route;
 use route::By;
 
+/// Tests break the result type of `main` with SHIKI_TEST_CORE_FAULT, to check
+/// how each route reports a compiler bug. `name` is the place that asks.
+pub fn test_fault(
+    name: &str,
+    core: &mut shiki_interpreter::ir::Program<shiki_interpreter::ir::core::Function>,
+) {
+    if std::env::var_os("SHIKI_TEST_CORE_FAULT").is_none_or(|v| v != name) {
+        return;
+    }
+    for f in &mut core.functions {
+        if matches!(f.signature.item.name.as_str(), "main" | "@::main") {
+            f.signature.result = shiki_interpreter::ir::IrTy::Bool;
+        }
+    }
+}
+
 /// A nonempty working directory selects a staged compiler invocation.
 /// Running the resulting user program retains the caller's environment.
 pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::Command> {
@@ -81,7 +97,7 @@ thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -264,6 +280,16 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             "",
         ),
+        "std.sparse" | "std.pde" | "std.linalg" | "std.numpy" => {
+            type Slot = std::sync::OnceLock<String>;
+            static SOURCES: [Slot; 4] = [const { Slot::new() }; 4];
+            let slot = ["std.sparse", "std.pde", "std.linalg", "std.numpy"]
+                .iter()
+                .position(|name| *name == key)
+                .unwrap();
+            SOURCES[slot]
+                .get_or_init(|| patched(key, SCIENCE, &[("Linear.", "science.linear_")], ""))
+        }
         "std.science" => include_str!("providers/science.shiki"),
         "std.ident" => patched!(
             "import std.science\nimport std.bytes as native_text\n",
@@ -329,6 +355,12 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             &[("Bytes.", "native_text.")],
             "",
         ),
+        "std.io" => patched!(
+            "import std.bytes as native_text\n",
+            &[("Bytes.", "native_text.")],
+            "",
+        ),
+        "std.otp" => patched!("", &[("Bytes.", "bytes.")], ""),
         "std.webformat" => patched!(
             "import std.bytes as native_text\n",
             &[("Bytes.", "native_text.")],
@@ -369,8 +401,28 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.compress" => include_str!("providers/compress.shiki"),
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),
-        "std.hash" => include_str!("providers/hash.shiki"),
-        "std.image" => include_str!("providers/image.shiki"),
+        "std.hash" => patched!(
+            "import std.science\nimport std.wire\n",
+            &[("Hash.", "native_"), ("Digest.", "science.digest_")],
+            include_str!("providers/hash.shiki"),
+        ),
+        // The provider runs the interpreter's own code, with its limits.
+        "std.image" => patched!(
+            SCIENCE,
+            &[
+                ("Raster.", "science.raster_"),
+                (
+                    "Cnn.batch(limit, s, images.values)?",
+                    "let checked = nn.batch_with_limit(s, images.values, limit)?",
+                ),
+            ],
+            "",
+        ),
+        "std.nn" => patched!(
+            "",
+            &[("Cnn.batch(", "native_batch(")],
+            include_str!("providers/nn.shiki"),
+        ),
         "std.csv" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {
@@ -470,7 +522,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 )
             })
         }
-        "std.time" => include_str!("providers/time.shiki"),
+        "std.time" => patched!(SCIENCE, &[("Calendar.", "science.calendar_")], ""),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
@@ -479,11 +531,25 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
 // Key by exact input, so a file changed after preflight cannot pick up
 // another revision's translation.
 pub fn host_source(source: String) -> String {
-    TRANSLATIONS.with_borrow(|map| map.get(&source).cloned().unwrap_or(source))
+    host_origin(&source).0
 }
 
+/// The translation and the pieces of its passes, for `Origin::parse`.
+pub fn host_origin(source: &str) -> (String, String) {
+    TRANSLATIONS.with_borrow(|map| {
+        map.get(source)
+            .cloned()
+            .unwrap_or_else(|| (source.to_owned(), String::new()))
+    })
+}
+
+/// A driver sends the pieces behind the text. An older one sends only text.
 pub fn register_source(original: String, translated: String) {
-    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, translated));
+    let (text, pieces) = translated
+        .rsplit_once('\0')
+        .map_or((translated.as_str(), ""), |(text, pieces)| (text, pieces));
+    let entry = (text.to_owned(), pieces.to_owned());
+    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, entry));
 }
 
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
@@ -694,8 +760,16 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)? == "\0opt-disable" => {
             vec![std::env::var("SHIKI_OPT_DISABLE").unwrap_or_default()]
         }
+        // Tests break the Core of `main` with this, to check how each route
+        // reports a compiler bug.
+        "Fs.read_text" if arg(0)? == "\0core-fault" => {
+            vec![std::env::var("SHIKI_TEST_CORE_FAULT").unwrap_or_default()]
+        }
         "Fs.read_text" if arg(0)? == "\0complex-prelude" => {
             vec![shiki_interpreter::ir::prelude::COMPLEX.into()]
+        }
+        "Fs.read_text" if arg(0)? == "\0basic-prelude" => {
+            vec![shiki_interpreter::ir::prelude::BASIC.into()]
         }
         "Fs.read_text" if arg(0)? == "\0parallel-prelude" => {
             vec![shiki_interpreter::ir::prelude::PARALLEL.into()]
@@ -1244,9 +1318,13 @@ pub struct UserCore {
     pub sources: Vec<(String, String)>,
 }
 
-pub fn user_core(request: &str) -> io::Result<UserCore> {
+/// The inner error is an internal compiler error.
+pub fn user_core(request: &str) -> io::Result<Result<UserCore, shiki_syntax::Diagnostic>> {
     let crate::Input { core, sources, .. } = user_input(request)?;
-    Ok(UserCore { core, sources })
+    Ok(match crate::ir::verify(&core) {
+        Ok(_) => Ok(UserCore { core, sources }),
+        Err(errors) => Err(crate::ir::internal(&errors)),
+    })
 }
 
 fn user_input(request: &str) -> io::Result<crate::Input> {
@@ -1258,17 +1336,22 @@ fn user_input(request: &str) -> io::Result<crate::Input> {
     {
         return Err(io::Error::other("invalid Core request"));
     }
-    shiki_interpreter::ir::verify(&input.core)
-        .map_err(|_| io::Error::other("invalid user Core"))?;
     Ok(input)
 }
 
 fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
     let mut input = user_input(request)?;
+    if let Err(errors) = crate::ir::verify(&input.core) {
+        return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
+    }
     fold_float_text(&mut input.core);
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
-    let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
-        .map_err(|_| io::Error::other("invalid optimized Core"))?;
+    let verified = match crate::ir::opt::verify_native(&mut input.core, &config) {
+        Ok(verified) => verified,
+        Err(errors) => {
+            return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
+        }
+    };
     let target = if jit { "jit" } else { "interpreter" };
     let refused = |message: String| {
         reject(By::Stage2, "generate", &message);
@@ -1276,8 +1359,14 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         io::Error::other(message)
     };
     let outcome = if jit {
-        let code = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
-            .map_err(|e| refused(format!("JIT: {e:?}")))?;
+        use shiki_interpreter::native_codegen::jit::{self, Rejection};
+        let code = match jit::compile_verified(&verified) {
+            Ok(code) => code,
+            Err(Rejection::Unsupported(u)) if let Some(d) = u.internal() => {
+                return Ok(failed(&d, &input.sources, json));
+            }
+            Err(e) => return Err(refused(format!("JIT: {e:?}"))),
+        };
         let main = code
             .function("main")
             .or_else(|| code.function("@::main"))
@@ -1297,18 +1386,22 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
             verified.program().functions[main.0].signature.item.span,
         )
     };
-    if let Err(d) = outcome {
-        let mut result = status(false);
-        let (path, text) = input.sources.get(d.span.file).cloned().unwrap_or_default();
-        result[2] = if json {
-            diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
-        } else {
-            let (line, column) = crate::lines::line_column(&text, d.span.start);
-            format!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message)
-        } + "\n";
-        return Ok(result);
-    }
-    Ok(status(true))
+    Ok(match outcome {
+        Err(d) => failed(&d, &input.sources, json),
+        Ok(()) => status(true),
+    })
+}
+
+fn failed(d: &shiki_syntax::Diagnostic, sources: &[(String, String)], json: bool) -> Vec<String> {
+    let mut result = status(false);
+    let (path, text) = sources.get(d.span.file).cloned().unwrap_or_default();
+    result[2] = if json {
+        diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
+    } else {
+        let (line, column) = crate::lines::line_column(&text, d.span.start);
+        format!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message)
+    } + "\n";
+    result
 }
 
 fn check_output(path: &Path) -> io::Result<()> {
@@ -1723,4 +1816,329 @@ pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
             _ => Err(io::Error::other("odd wasm hex length")),
         })
         .collect::<io::Result<Vec<_>>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use shiki_syntax::{EffectRow, Function, Name, Prototype, Type, TypeParam};
+    use std::collections::BTreeSet;
+
+    /// The standard modules that Native Core replaces. A module missing here
+    /// or without a provider fails the audit instead of being skipped.
+    const REPLACED: &[&str] = &[
+        "std.ai",
+        "std.binary",
+        "std.bytes",
+        "std.compress",
+        "std.crypto",
+        "std.csv",
+        "std.data",
+        "std.email",
+        "std.exact",
+        "std.hash",
+        "std.hdf5",
+        "std.html",
+        "std.http",
+        "std.ident",
+        "std.image",
+        "std.io",
+        "std.linalg",
+        "std.nanoid",
+        "std.netcdf",
+        "std.nn",
+        "std.numpy",
+        "std.otp",
+        "std.parquet",
+        "std.pde",
+        "std.random",
+        "std.regex",
+        "std.retry",
+        "std.serde",
+        "std.sparse",
+        "std.sync",
+        "std.tiff",
+        "std.time",
+        "std.ui",
+        "std.ulid",
+        "std.url",
+        "std.uuid",
+        "std.webformat",
+        "std.zarr",
+    ];
+
+    /// Modules that only the providers import. No program can name them.
+    const INTERNAL: &[&str] = &["std.octets", "std.science", "std.wire"];
+
+    /// A name without its module: `octets.Bytes` and `Bytes` are one type.
+    fn last(name: &str) -> &str {
+        name.rsplit(['.', ':']).next().unwrap()
+    }
+
+    fn types(list: &[Type]) -> String {
+        let list: Vec<_> = list.iter().map(ty).collect();
+        list.join(", ")
+    }
+
+    fn ty(t: &Type) -> String {
+        match t {
+            Type::Const(n, _) => n.to_string(),
+            Type::Tensor(dtype, shape, _) => format!("Tensor[{dtype:?}, {}]", types(shape)),
+            // `T.Item` names its parameter; `octets.Bytes` only its module.
+            Type::Projection(name) if name.text.starts_with(char::is_uppercase) => {
+                name.text.clone()
+            }
+            Type::Projection(name) => last(&name.text).to_owned(),
+            Type::Numeric(n) => format!("{n:?}"),
+            Type::Named(name, args) if args.is_empty() => last(&name.text).to_owned(),
+            Type::Named(name, args) => format!("{}[{}]", last(&name.text), types(args)),
+            Type::Function(params, result, row) => {
+                format!("fn({}) -> {}{}", types(params), ty(result), effects(row))
+            }
+            Type::Dyn(names, _) => {
+                let names: Vec<_> = names.iter().map(|n| last(&n.text)).collect();
+                format!("dyn {}", names.join(" + "))
+            }
+        }
+    }
+
+    fn effects(row: &EffectRow) -> String {
+        let is_async = if row.async_callback { " async" } else { "" };
+        format!("{is_async}{row}")
+    }
+
+    fn generics(params: &[TypeParam], bounds: &[(Name, Name)]) -> String {
+        let params: Vec<_> = params
+            .iter()
+            .map(|p| {
+                let kind = if p.constant { "const " } else { "" };
+                let mut traits: Vec<_> = bounds
+                    .iter()
+                    .filter(|(name, _)| name.text == p.text)
+                    .map(|(_, bound)| last(&bound.text))
+                    .collect();
+                traits.sort_unstable();
+                format!("{kind}{}: {}", p.text, traits.join(" + "))
+            })
+            .collect();
+        format!("[{}]", params.join(", "))
+    }
+
+    fn params(list: &[(Name, Type)], local: &[usize]) -> String {
+        let list: Vec<_> = list
+            .iter()
+            .enumerate()
+            .map(|(i, (name, t))| {
+                let kind = if local.contains(&i) { "local " } else { "" };
+                format!("{kind}{}: {}", name.text, ty(t))
+            })
+            .collect();
+        format!("({})", list.join(", "))
+    }
+
+    fn result(t: Option<&Type>) -> String {
+        t.map_or("Unit".to_owned(), ty)
+    }
+
+    fn function(f: &Function) -> String {
+        let equations: Vec<_> = f
+            .equations
+            .iter()
+            .map(|e| {
+                let trait_name = last(&e.interface.text);
+                format!(
+                    "{}: {trait_name}.{} = {}",
+                    e.param.text,
+                    e.item.text,
+                    ty(&e.ty)
+                )
+            })
+            .collect();
+        format!(
+            "{}{}{}fn {}{}{} -> {}{} where [{}]",
+            if f.no_alloc { "@no_alloc " } else { "" },
+            if f.asynchronous { "async " } else { "" },
+            if f.generator { "gen " } else { "" },
+            last(&f.name.text),
+            generics(&f.generics, &f.bounds),
+            params(&f.params, &f.local_params),
+            result(f.result.as_ref()),
+            effects(&f.effects),
+            equations.join(", "),
+        )
+    }
+
+    fn prototype(f: &Prototype) -> String {
+        format!(
+            "{}{}fn {}{}{} -> {}{}",
+            if f.no_alloc { "@no_alloc " } else { "" },
+            if f.asynchronous { "async " } else { "" },
+            last(&f.name.text),
+            generics(&f.generics, &[]),
+            params(&f.params, &f.local_params),
+            result(f.result.as_ref()),
+            effects(&f.effects),
+        )
+    }
+
+    /// Everything a module's users can name, with its whole signature.
+    fn surface(source: &str) -> BTreeSet<String> {
+        let program = shiki_syntax::parse_syntax(source).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut items = BTreeSet::new();
+        // A type that is not public cannot be named, so neither can its methods.
+        let mut open: BTreeSet<&str> = BTreeSet::new();
+        for f in program.functions.iter().filter(|f| f.name.public) {
+            items.insert(function(f));
+        }
+        for op in program.operations.iter().filter(|op| op.name.public) {
+            items.insert(format!("effect {}", prototype(op)));
+        }
+        for s in program.structs.iter().filter(|s| s.name.public) {
+            open.insert(&s.name.text);
+            let kind = if s.affine { "affine " } else { "" };
+            let head = format!("{}{}", s.name.text, generics(&s.generics, &s.bounds));
+            items.insert(format!("{kind}struct {head}"));
+            for (name, t) in s.fields.iter().filter(|(name, _)| name.public) {
+                let default = s.defaults.contains_key(&name.text);
+                items.insert(format!(
+                    "field {}.{}: {} (default: {default})",
+                    s.name.text,
+                    name.text,
+                    ty(t)
+                ));
+            }
+        }
+        for e in program.enums.iter().filter(|e| e.name.public) {
+            open.insert(&e.name.text);
+            let kind = if e.affine { "affine " } else { "" };
+            let variants: Vec<_> = e
+                .variants
+                .iter()
+                .map(|(name, fields)| format!("{}({})", name.text, types(fields)))
+                .collect();
+            items.insert(format!(
+                "{kind}enum {}{} {{ {} }}",
+                e.name.text,
+                generics(&e.generics, &[]),
+                variants.join(", ")
+            ));
+        }
+        for t in program.declared_traits().filter(|t| t.name.public) {
+            open.insert(&t.name.text);
+            let supers: Vec<_> = t.supertraits.iter().map(|n| last(&n.text)).collect();
+            let head = format!("{}{}", t.name.text, generics(&t.generics, &[]));
+            items.insert(format!("trait {head}: {}", supers.join(" + ")));
+            for name in &t.associated {
+                items.insert(format!("type {}.{}", t.name.text, name.text));
+            }
+            for method in &t.methods {
+                let default = t.defaults.iter().any(|d| d.name.text == method.name.text);
+                items.insert(format!(
+                    "{} of {} (default: {default})",
+                    prototype(method),
+                    t.name.text
+                ));
+            }
+        }
+        for a in program.aliases.iter().filter(|a| a.name.public) {
+            open.insert(&a.name.text);
+            let head = format!("{}{}", a.name.text, generics(&a.generics, &[]));
+            items.insert(format!("type {head} = {}", ty(&a.target)));
+        }
+        for c in program.consts.iter().filter(|c| c.name.public) {
+            // `parse_syntax` leaves initializers unevaluated.
+            items.insert(format!("const {}: {}", c.name.text, ty(&c.ty)));
+        }
+        for i in &program.impls {
+            let builtin = !program.type_names().any(|n| n.text == i.target.text);
+            if !builtin && !open.contains(i.target.text.as_str()) {
+                continue;
+            }
+            let target = format!(
+                "{}{}",
+                last(&i.target.text),
+                generics(&i.generics, &i.bounds)
+            );
+            let head = match &i.interface {
+                Some(name) => {
+                    let args = types(&i.interface_args);
+                    format!("impl {}[{args}] for {target}", last(&name.text))
+                }
+                None => format!("impl {target}"),
+            };
+            if i.interface.is_some() {
+                items.insert(head.clone());
+            }
+            for (name, t) in &i.associated {
+                items.insert(format!("{head}: type {} = {}", name.text, ty(t)));
+            }
+            for f in &i.methods {
+                if i.interface.is_some() || f.name.public {
+                    items.insert(format!("{head}: {}", function(f)));
+                }
+            }
+        }
+        items
+    }
+
+    #[test]
+    fn surface_sees_every_part_of_a_signature() {
+        let base = "pub fn f[T: Ord](local a: Slice[T], b: Int) -> Int effects { Console } { b }\n\
+                    pub struct S { pub x: Int, y: Int }\n\
+                    impl S { pub fn m(self: S, k: Int) -> Int { k } fn hidden(self: S) -> Int { 1 } }\n\
+                    pub enum E { A(Int), B }\nfn private() -> Int { 1 }\npub fn g(x: E) {}\n";
+        let items = surface(base);
+        assert_eq!(items.len(), 6, "{items:?}");
+        for (from, to) in [
+            ("b: Int)", "c: Int)"),
+            ("b: Int)", "b: U8)"),
+            ("-> Int effects", "-> U8 effects"),
+            ("effects { Console }", ""),
+            ("[T: Ord]", "[T: Eq]"),
+            ("local a", "a"),
+            ("k: Int", "n: Int"),
+            ("pub fn m", "fn m"),
+            ("pub x: Int", "pub x: U8"),
+            ("A(Int)", "A(U8)"),
+            ("A(Int), B", "A(Int), B, C"),
+        ] {
+            assert!(base.contains(from), "{from}");
+            assert_ne!(surface(&base.replace(from, to)), items, "{from} -> {to}");
+        }
+        for same in [("y: Int", "z: U8"), ("x: E", "x: other.E")] {
+            assert_eq!(surface(&base.replace(same.0, same.1)), items, "{same:?}");
+        }
+    }
+
+    // Issue #657. A module that Native Core replaces keeps every public
+    // signature of the module that `shiki check` and the interpreter read,
+    // parameter names included: they are part of a named argument.
+    #[test]
+    fn provider_modules_keep_the_public_surface() {
+        let replaced: Vec<_> = shiki_interpreter::all_standard_modules()
+            .map(|(name, _)| name)
+            .filter(|name| super::provider_source(name).is_some())
+            .collect();
+        for name in &replaced {
+            assert!(
+                REPLACED.contains(name) || INTERNAL.contains(name),
+                "{name} is replaced but not audited"
+            );
+        }
+        let mut problems = vec![];
+        for name in REPLACED {
+            let source = shiki_interpreter::standard_module(name)
+                .unwrap_or_else(|| panic!("{name} is not a standard module"));
+            let provider = super::provider_source(name)
+                .unwrap_or_else(|| panic!("{name} has no replacement on Native Core"));
+            let mut provided = surface(provider);
+            if *name == "std.bytes" {
+                // `Bytes` and `ByteBuf` come from the bundled `std.octets`.
+                provided.extend(surface(super::provider_source("std.octets").unwrap()));
+            }
+            for item in surface(source).difference(&provided) {
+                problems.push(format!("{name}: {item}"));
+            }
+        }
+        assert!(problems.is_empty(), "missing:\n{}", problems.join("\n"));
+    }
 }

@@ -1,0 +1,12 @@
+import std.parquet
+import std.data
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let df = data.frame([data.Ints(data.nullable("a", [Some(1), None, Some(3)]))])?
+  println(parquet.decode(parquet.encode_frame(df, parquet.default_options())?)?.rows)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

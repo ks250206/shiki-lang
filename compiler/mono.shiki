@@ -6,6 +6,7 @@ import ir
 import types
 import types.{Ty}
 import resolve
+import infer
 
 pub const MAX_INSTANCES: Int = 8192
 
@@ -15,6 +16,62 @@ pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int) }
 // effects of the function that starts it.
 pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)], pub output: Ty, pub row: ir.Effects }
 pub struct Job { pub rows: Array[types.Row], pub declaration: Option[(Int, Int)], pub lifted: Option[Lift], pub source: Int, pub args: Array[Ty] }
+
+// `types.substitute` for an instance: `S.Item` is the associated type of the
+// impl that the argument for S has.
+pub fn instantiate(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
+  let out = types.substitute(t, names, values)
+  if names.is_empty() || names.len() > values.len() { out } else { projected(p, out, names, values) }
+}
+
+fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
+  match t {
+    Ty.TyOther(text) => {
+      if let Some((base, item)) = text.rsplit_once(".") {
+        for i in 0..<names.len() { if names[i] == base {
+          return associated(p, values[i], item).unwrap_or(t)
+        }
+        }
+      }
+      t
+    },
+    Ty.TyParam(_) | Ty.TyVar(_) => t,
+    _ => {
+      let items = types.parts(t)
+      if items.is_empty() {
+        return t
+      }
+      types.rebuild(t, items.iter().map(fn(x: Ty) { projected(p, x, names, values) }).collect())
+    },
+  }
+}
+
+fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
+  let args = types.parts(t)
+  let mut found: Option[Ty] = None
+  for home in 0..<p.g.modules.len() {
+    for i in p.g.modules[home].program.impls {
+      for (name, ty) in i.associated {
+        if name.text != item || resolve.canonical(p.g, home, resolve.head(i.target)) != infer.trait_owner(t) { continue }
+        let names = resolve.generic_names(i.generics)
+        if names.len() != args.len() { continue }
+        if let Ok(written) = resolve.lower(p.g, home, names, ty) {
+          let value = types.substitute(written, names, args)
+          // Two impls of one trait can name different types.
+          if found.is_some() && found != Some(value) {
+            return None
+          }
+          found = Some(value)
+        }
+      }
+    }
+  }
+  if found.is_some() {
+    return found
+  }
+  // The operators of the built-in types keep their type.
+  if item == "Output" && (types.is_numeric(t) || t == Ty.TyString) { Some(t) } else { None }
+}
 
 pub fn close(p: hir.Package, t: Ty, at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   shapes.lower(p.table, t, [], at)

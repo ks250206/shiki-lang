@@ -1,0 +1,5 @@
+async fn main() -> Result[Unit, String] effects { Async, Random, Console } {
+  println("before")
+  println((await Random.bytes(16)?).len())
+  Ok(())
+}

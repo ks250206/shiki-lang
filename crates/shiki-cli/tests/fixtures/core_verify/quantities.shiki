@@ -1,0 +1,24 @@
+fn main() effects { Console } {
+  let distance = Quantity[F64, Kilo[Meter]](1.2)
+  println(distance)
+  let mut walked = Quantity[F64, Meter](200.0)
+  walked += Quantity[F64, Meter](300.0)
+  println(walked)
+  walked = walked * 2.0
+  walked -= Quantity[F64, Meter](1.0)
+  println(walked)
+  println(walked < distance)
+  println(distance / Quantity[F64, Second](60.0))
+  println(distance * distance)
+  println(distance / walked)
+  println(-walked)
+  println(2.0 * walked)
+  println(Quantity[F64, Celsius](20.0) < Quantity[F64, Celsius](25.0))
+  println(Quantity[F64, Celsius](25.0) - Quantity[F64, Celsius](20.0))
+  println(Quantity[F64, Celsius](20.0) + Quantity[F64, DeltaCelsius](5.0))
+  println(walked == walked)
+  println(walked.value())
+  println([walked, distance])
+  let k = 3.0
+  println(Quantity[F64, Kilo[Meter]](k * 2.0))
+}

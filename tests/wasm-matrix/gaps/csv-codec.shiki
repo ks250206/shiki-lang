@@ -1,0 +1,7 @@
+struct Row { name: String, value: Int }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let rows: Array[Row] = Csv.decode("name,value\na,1\n")?
+  println(rows[0].value)
+  Ok(())
+}

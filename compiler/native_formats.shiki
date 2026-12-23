@@ -655,8 +655,154 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
 // 2. STREAMING JSON DECODER CODEGEN (zero intermediate Value ADTs!)
 //    Modes: "jd_s" (strict), "jd_l" (lenient), "jd_a" (strict, and every
 //    field of a model's answer must be there)
+//
+//    A decoder has the parameters (__t, __c, __st, __d): the input, a cursor
+//    over it for exact fallbacks, the packed state and the depth. It returns
+//    Result[(state, value), (position, remaining, message)]. Scalars are
+//    read in place, without a call per value that boxes its result (#661).
+//    Tagged values, which revisit slices of the input, are decoded with the
+//    boxed cursor (__c, __d). Each convention has an adapter to the other.
 // =====================================================================
 
+const JSON_ONE: String = "33554432"
+const JSON_CLOSED: String = "1152921504606846976"
+
+fn json_fn(name: String, dom: String, ty: String, body: String) -> String {
+  "\nfn " + name + "(__t: String, __c: " + dom + ".JsonCursor, __st0: Int, __d: Int) -> Result[(Int, " + ty + "), (Int, Int, String)] {\n" + body + "\n}\n"
+}
+
+fn json_cursor_fn(name: String, dom: String, ty: String, body: String) -> String {
+  "\nfn " + name + "(__c: " + dom + ".JsonCursor, __d: Int) -> Result[(" + dom + ".JsonCursor, " + ty + "), (Int, Int, String)] {\n" + body + "\n}\n"
+}
+
+// Whether the decoder of a type is written in the cursor convention.
+fn cursor_type(gen: Gen, t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(q, _) => match gen.g.records.get(q) {
+      Some(r) => has_flatten_field(r.source.fields),
+      None => match gen.g.enums.get(q) {
+        Some(info) => derive.serde_flag(info.source.attributes, "untagged") || codec.attr_option(info.source.attributes, "tag") != "",
+        None => false,
+      },
+    },
+    _ => false,
+  }
+}
+
+// Define `name` from a body in the cursor convention. ensure_json_decode has
+// reserved the inner name, which a recursive body already calls.
+fn push_cursor_body(gen: Gen, name: String, ty: String, body: String) -> Gen {
+  let dom = gen.dom
+  let inner = name + "_c"
+  let outer = "match " + inner + "(" + dom + ".j_at(__c, __st0), __d) { Ok((__c2, __x)) => Ok((" + dom + ".j_state(__c2), __x)), Err(__e) => Err(__e) }"
+  push_def(push_def(gen, json_cursor_fn(inner, dom, ty, body)), json_fn(name, dom, ty, outer))
+}
+
+// The cursor convention of an existing decoder.
+fn cursor_decoder(gen: Gen, name: String, t: Ty) -> Option[(Gen, String)] {
+  if let Some(inner) = gen.ids.get("cursor:" + name) {
+    return Some((gen, inner))
+  }
+  let ty = spelling(gen.g, gen.md, t)?
+  let dom = gen.dom
+  let inner = name + "_c"
+  let gen = Gen { ids: gen.ids.insert("cursor:" + name, inner), ..gen }
+  let body = "match " + name + "(__c.text, __c, " + dom + ".j_state(__c), __d) { Ok((__s, __x)) => Ok((" + dom + ".j_at(__c, __s), __x)), Err(__e) => Err(__e) }"
+  Some((push_def(gen, json_cursor_fn(inner, dom, ty, body)), inner))
+}
+
+fn cursor_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
+  let (gen, name) = ensure_json_decode(gen, mode, t)?
+  cursor_decoder(gen, name, t)
+}
+
+fn base64_digits(n: Int) -> String {
+  let mut out = ""
+  for shift in [24, 18, 12, 6, 0] { out += Char.from_int(48 + (n >> shift) % 64).unwrap().to_string() }
+  out
+}
+
+fn needs_escape(key: String) -> Bool { key.chars().any(fn(c: Char) { c.to_int() < 32 || c == '"' || c == '\\' }) }
+
+// The key table read by `js_key` in std.serde. Offsets have 29 bits and
+// the source that holds the table has fewer than 2^24 bytes, so every table fits.
+fn key_table(keys: Array[String]) -> String {
+  let mut head = ""
+  let mut at = keys.len() * 5 + 5
+  for key in keys {
+    head += base64_digits(if needs_escape(key) { at + 536870912 } else { at })
+    at += key.byte_len()
+  }
+  quote_lit(head + base64_digits(at) + keys.join(""))
+}
+
+// Keep a success and take the exact path otherwise.
+fn fast_or(fast: String, exact: String) -> String {
+  "match " + fast + " { __z if __z >= 0 => __z, _ => " + exact + " }"
+}
+
+// Statements that read one value of type `t` at the mutable state __st into
+// `out`. `fail` maps the error __e of the value.
+fn json_read(gen: Gen, mode: String, t: Ty, out: String, depth: String, fail: String) -> Option[(Gen, String)] {
+  let dom = gen.dom
+  let exact = fn(name: String) {
+    "match " + dom + "." + name + "(__c, __st) { Ok((__s2, __x)) => { __st = __s2; __x }, Err(__e) => return Err(" + fail + ") }"
+  }
+  let r = out + "r"
+  if units.dim(t) == "" {
+    match t {
+      Ty.TyInt => {
+        let first = "let " + r + " = " + dom + ".js_decimal(__t, __st)\nlet " + out + " = if " + r + " >= 0 && " + r + " & 960 == 0 { "
+        return Some((gen, first + "__st = __st - " + JSON_ONE + " + (" + r + " & 31); " + dom + ".js_decimal_int(" + r + ") } else { " + exact("jx_int") + " }"))
+      },
+      Ty.TyF64 => {
+        let first = "let " + r + " = " + dom + ".js_decimal(__t, __st)\nlet " + out + " = if " + r + " >= 0 { "
+        return Some((gen, first + "__st = __st - " + JSON_ONE + " + (" + r + " & 31); " + dom + ".js_decimal_f64(" + r + ") } else { " + exact("jx_f64") + " }"))
+      },
+      Ty.TyBool => {
+        let ok = "if " + r + " >= " + JSON_CLOSED + " { __st = " + r + " - " + JSON_CLOSED + "; true } else { __st = " + r + "; false }"
+        return Some((gen, "let " + r + " = " + dom + ".js_bool(__t, __st)\nlet " + out + " = if " + r + " >= 0 { " + ok + " } else { " + exact("jx_bool") + " }"))
+      },
+      Ty.TyString => {
+        let first = "let " + r + " = if __st < " + JSON_ONE + " { -1 } else { " + dom + ".js_quoted(__t, __st) }"
+        let ok = "__st = ((__st >> 25) - 1) * " + JSON_ONE + " + (" + r + " & 33554431) + 1; " + dom + ".js_text(__t, " + r + ")"
+        return Some((gen, first + "\nlet " + out + " = if " + r + " >= 0 { " + ok + " } else { " + exact("jx_string") + " }"))
+      },
+      Ty.TyChar => return Some((gen, "let " + out + " = " + exact("jx_char"))),
+      Ty.TyOption(Ty.TyOption(_)) => return None,
+      Ty.TyOption(x) => {
+        let (gen, inner) = json_read(gen, mode, x, out + "v", depth, fail)?
+        let count = "if " + r + " < 0 { let __e = " + dom + ".j_fault(__st, \"too many values\"); return Err(" + fail + ") }"
+        let value = "{ __st = " + r + "\n" + inner + "\nSome(" + out + "v) }"
+        return Some((gen, "let " + r + " = " + dom + ".js_null(__t, __st)\n" + count + "\nlet " + out + " = if " + r + " >= " + JSON_CLOSED + " { __st = " + r + " - " + JSON_CLOSED + "; None } else " + value))
+      },
+      _ => (),
+    }
+  }
+  let (gen, name) = ensure_json_decode(gen, mode, t)?
+  Some((gen, json_call(name, out, depth, fail)))
+}
+
+fn json_call(name: String, out: String, depth: String, fail: String) -> String {
+  "let " + out + " = match " + name + "(__t, __c, __st, " + depth + ") { Ok((__s2, __x)) => { __st = __s2; __x }, Err(__e) => return Err(" + fail + ") }"
+}
+
+// An array whose items are read into __x, then changed by `convert`.
+fn json_array_body(dom: String, ty: String, read: String, convert: String) -> String {
+  let mut lines = [
+    "let mut __st = " + fast_or(dom + ".js_open(__t, __st0, 91, 93)", dom + ".jx_open_array(__c, __st0)?"),
+    "let mut __out: " + ty + " = []",
+    "if __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", __out)) }",
+    "loop {",
+    read,
+  ]
+  lines = lines.push(convert)
+  lines = lines.push("__st = " + fast_or(dom + ".js_next(__t, __st, 93)", dom + ".jx_next(__c, __st)?"))
+  lines = lines.push("if __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", __out)) }")
+  lines.push("}").join("\n")
+}
+
+// The decoder of a field that is not decoded by its type alone.
 fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: Ty) -> Option[(Gen, String)] {
   let attrs = r.source.fields[i].attributes
   let dom = gen.dom
@@ -669,15 +815,14 @@ fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
     let fn_name = qualify_fn(gen.g, gen.md, r.home, ci.dec_name)?
     let wire_ty = types.substitute(ci.wire, r.generics, [])
     let fty = spelling(gen.g, gen.md, concrete)?
-    let (g2, wh) = ensure_json_decode(gen, mode, wire_ty)?
+    let (g2, read) = json_read(gen, mode, wire_ty, "__w", "__d", "__e")?
     gen = g2
     let ret = if ci.dec_result {
-      "match " + fn_name + "(__w) { Ok(__x) => Ok((__c2, __x)), Err(__m) => Err((__c2.pos, __c2.remaining, __m)) }"
+      "match " + fn_name + "(__w) { Ok(__x) => Ok((__st, __x)), Err(__m) => Err(" + dom + ".j_fault(__st, __m)) }"
     } else {
-      "Ok((__c2, " + fn_name + "(__w)))"
+      "Ok((__st, " + fn_name + "(__w)))"
     }
-    let def = "\nfn " + name + "(__c: " + dom + ".JsonCursor, __d: Int) -> Result[(" + dom + ".JsonCursor, " + fty + "), (Int, Int, String)] {\n  let (__c2, __w) = " + wh + "(__c, __d)?\n  " + ret + "\n}\n"
-    return Some((push_def(gen, def), name))
+    return Some((push_def(gen, json_fn(name, dom, fty, "let mut __st = __st0\n" + read + "\n" + ret)), name))
   }
   if let Some((dim_name, scale, offset)) = codec.unit_spec(attrs) {
     let key = mode + "_uf:" + dim_name + ":" + f64_lit(scale) + ":" + f64_lit(offset) + ":" + types.show(concrete)
@@ -685,24 +830,17 @@ fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
     if !fresh {
       return Some((gen, name))
     }
-    let sc = f64_lit(scale)
-    let off = f64_lit(offset)
     let fty = spelling(gen.g, gen.md, concrete)?
     let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
-    let mut body = ""
-    match concrete {
-      Ty.TyOption(_) => {
-        body = "let __c1 = " + dom + ".j_space(" + dom + ".j_count(__c)?)\nmatch " + dom + ".j_is_null(__c1) {\n  Some(__c2) => Ok((__c2, None)),\n  None => {\n    let (__c2, __raw) = " + dom + ".j_f64(__c1)?\n    let __si = __raw * " + sc + " + " + off + "\n    if !__si.is_finite() { return Err((__c2.pos, __c2.remaining, \"expected finite quantity value\")) }\n    Ok((__c2, Some(" + qctor + "(__si))))\n  },\n}"
-      },
-      Ty.TyArray(_) => {
-        body = "let mut __cur = " + dom + ".j_space(" + dom + ".j_expect(" + dom + ".j_count(__c)?, 91, \"[\")?)\nlet mut __xs: " + fty + " = []\nif let Some(__end) = " + dom + ".j_eat(__cur, 93) { return Ok((__end, __xs)) }\nloop {\n  let (__c2, __raw) = " + dom + ".j_f64(__cur)?\n  let __si = __raw * " + sc + " + " + off + "\n  if !__si.is_finite() { return Err((__c2.pos, __c2.remaining, \"expected finite quantity value\")) }\n  __xs = __xs.push(" + qctor + "(__si))\n  __cur = " + dom + ".j_space(__c2)\n  if let Some(__end) = " + dom + ".j_eat(__cur, 93) { return Ok((__end, __xs)) }\n  __cur = " + dom + ".j_expect(__cur, 44, \",\")?\n}"
-      },
-      _ => {
-        body = "let (__c2, __raw) = " + dom + ".j_f64(__c)?\nlet __si = __raw * " + sc + " + " + off + "\nif !__si.is_finite() { return Err((__c2.pos, __c2.remaining, \"expected finite quantity value\")) }\nOk((__c2, " + qctor + "(__si)))"
-      },
+    let (g2, raw) = json_read(gen, mode, Ty.TyF64, "__raw", "__d", "__e")?
+    gen = g2
+    let si = "let __si = __raw * " + f64_lit(scale) + " + " + f64_lit(offset) + "\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__st, \"expected finite quantity value\")) }"
+    let body = match concrete {
+      Ty.TyOption(_) => "let mut __st = " + dom + ".js_null(__t, __st0)\nif __st < 0 { return Err(" + dom + ".j_fault(__st0, \"too many values\")) }\nif __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", None)) }\n" + raw + "\n" + si + "\nOk((__st, Some(" + qctor + "(__si))))",
+      Ty.TyArray(_) => json_array_body(dom, fty, raw + "\n" + si, "__out = __out.push(" + qctor + "(__si))"),
+      _ => "let mut __st = __st0\n" + raw + "\n" + si + "\nOk((__st, " + qctor + "(__si)))",
     }
-    let def = "\nfn " + name + "(__c: " + dom + ".JsonCursor, __d: Int) -> Result[(" + dom + ".JsonCursor, " + fty + "), (Int, Int, String)] {\n" + body + "\n}\n"
-    return Some((push_def(gen, def), name))
+    return Some((push_def(gen, json_fn(name, dom, fty, body)), name))
   }
   if is_nested_option(concrete) {
     let key = mode + "_no:" + types.show(concrete)
@@ -712,16 +850,21 @@ fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
     }
     let inner = match concrete { Ty.TyOption(x) => x, _ => concrete }
     let fty = spelling(gen.g, gen.md, concrete)?
-    let (g2, ih) = ensure_json_decode(gen, mode, inner)?
+    let (g2, read) = json_read(gen, mode, inner, "__iv", "__d", "__e")?
     gen = g2
-    let def = "\nfn " + name + "(__c: " + dom + ".JsonCursor, __d: Int) -> Result[(" + dom + ".JsonCursor, " + fty + "), (Int, Int, String)] {\n  let (__c2, __iv) = " + ih + "(__c, __d)?\n  Ok((__c2, Some(__iv)))\n}\n"
-    return Some((push_def(gen, def), name))
+    return Some((push_def(gen, json_fn(name, dom, fty, "let mut __st = __st0\n" + read + "\nOk((__st, Some(__iv)))")), name))
   }
-  ensure_json_decode(gen, mode, concrete)
+  None
 }
 
+fn has_field_codec(gen: Gen, r: resolve.Record, i: Int, concrete: Ty) -> Bool {
+  codec.custom_info(gen.g, r, i).is_some() || codec.unit_spec(r.source.fields[i].attributes).is_some() || is_nested_option(concrete)
+}
+
+// A field of an object whose entries were scanned first, as a cursor call.
 fn jdec_field_code(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: Ty, cur_var: String, depth_expr: String) -> Option[(Gen, String)] {
-  let (gen, fh) = jdec_field_helper(gen, mode, r, i, concrete)?
+  let (gen, name) = if has_field_codec(gen, r, i, concrete) { jdec_field_helper(gen, mode, r, i, concrete)? } else { ensure_json_decode(gen, mode, concrete)? }
+  let (gen, fh) = cursor_decoder(gen, name, concrete)?
   Some((gen, fh + "(" + cur_var + ", " + depth_expr + ")"))
 }
 
@@ -817,7 +960,7 @@ fn ensure_json_decode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]
   for (fi, _, _, _, imap) in flat_structs { if imap { catchall_struct = fi } }
   let tail_kw = if first_branch { "  " } else { "  else " }
   if let Some((_, vty)) = flat_map {
-    let (g2, vh) = ensure_json_decode(gen, mode, vty)?
+    let (g2, vh) = cursor_decode(gen, mode, vty)?
     gen = g2
     lines = lines.push(tail_kw + "{")
     lines = lines.push("    let __sub = " + dom + ".json_cursor_slice(__cur, __s, __e)")
@@ -888,88 +1031,116 @@ fn ensure_json_decode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]
   Some((push_def(gen, def), name))
 }
 
+// Values that a missing field can hold before its error, without a box.
+fn placeholder(t: Ty) -> String {
+  if units.dim(t) != "" {
+    return ""
+  }
+  match t { Ty.TyInt => "0", Ty.TyF64 => "0.0", Ty.TyBool => "false", Ty.TyOption(_) => "None", _ => "" }
+}
+
+fn jdec_flat_record(gen: Gen, mode: String, q: String, args: Array[Ty], caller_lenient: Bool) -> Option[(Gen, String)] {
+  let dom = gen.dom
+  let (gen, ent) = ensure_json_decode_entries(gen, mode, q, args)?
+  Some((gen, "let __c0 = " + dom + ".j_space(" + dom + ".j_count(__c)?)\n" + dom + ".j_check_depth(__c0, __d + 1)?\nlet (__c1, __entries) = " + dom + ".j_scan_object(__c0)?\n" + ent + "(__c1, __entries, " + (if caller_lenient { "true" } else { "false" }) + ", __d + 1)"))
+}
+
 fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], caller_lenient: Bool) -> Option[(Gen, String)] {
   let mut gen = gen_in
   let dom = gen.dom
-  if !can_access_record(gen.g, gen.md, q) {
-    return None
-  }
   let r = gen.g.records.get(q)?
-  if !r.source.invariants.is_empty() {
-    return None
-  }
-  let has_flatten = has_flatten_field(r.source.fields)
-  if has_flatten {
-    let (g2, ent) = ensure_json_decode_entries(gen, mode, q, args)?
-    let b = "let __c0 = " + dom + ".j_space(" + dom + ".j_count(__c)?)\n" + dom + ".j_check_depth(__c0, __d + 1)?\nlet (__c1, __entries) = " + dom + ".j_scan_object(__c0)?\n" + ent + "(__c1, __entries, " + (if caller_lenient { "true" } else { "false" }) + ", __d + 1)"
-    return Some((g2, b))
-  }
   let head = record_head(gen.g, gen.md, q)?
   let style = codec.attr_option(r.source.attributes, "rename_all")
   let allow_unk = allows_unknown(unknown_policy(r.source.attributes), caller_lenient)
-  let mut lines: Array[String] = [
-    "let __c0 = " + dom + ".j_space(" + dom + ".j_count(__c)?)",
-    dom + ".j_check_depth(__c0, __d + 1)?",
-    "let mut __cur = " + dom + ".j_space(" + dom + ".j_expect(__c0, 123, \"{\")?)",
-  ]
+  let mut lines: Array[String] = ["let mut __st = " + fast_or("(if __d >= 128 { -1 } else { " + dom + ".js_open(__t, __st0, 123, 125) })", dom + ".jx_open_record(__c, __st0, __d + 1)?")]
   if allow_unk { lines = lines.push("let mut __ignored: Set[String] = Set.new()") }
+  // Bit k % 62 of __seen{k / 62} is set by the k-th key.
+  let mut keys: Array[String] = []
+  let mut slots: Array[Int] = []
   for i in 0..<r.fields.len() {
     let f = r.fields[i]
     let attrs = r.source.fields[i].attributes
+    slots = slots.push(keys.len())
     if derive.serde_flag(attrs, "skip") { continue }
     let concrete = types.substitute(f.ty, r.generics, args)
     let fty = spelling(gen.g, gen.md, concrete)?
-    if is_option(concrete) {
-      lines = lines.push("let mut __has" + i.to_string() + " = false")
-      lines = lines.push("let mut __f" + i.to_string() + ": " + fty + " = None")
-    } else {
-      lines = lines.push("let mut __f" + i.to_string() + ": Option[" + fty + "] = None")
-    }
+    if keys.len() % 62 == 0 { lines = lines.push("let mut __seen" + (keys.len() / 62).to_string() + " = 0") }
+    keys = keys.push(codec.attr_external(attrs, f.name, style, "json"))
+    let initial = placeholder(concrete)
+    lines = lines.push("let mut __f" + i.to_string() + ": " + (if initial != "" { fty + " = " + initial } else { "Option[" + fty + "] = None" }))
   }
-  lines = lines.push("if let Some(__end) = " + dom + ".j_eat(__cur, 125) { __cur = __end } else {")
-  lines = lines.push("  loop {")
-  lines = lines.push("    let (__ck, __k) = " + dom + ".j_quoted_raw(__cur)?")
-  let mut first_branch = true
+  let n = keys.len()
+  let seen = fn(k: Int) { "__seen" + (k / 62).to_string() }
+  let bit = fn(k: Int) { (1 << (k % 62)).to_string() }
+  lines = lines.push("if __st >= " + JSON_CLOSED + " { __st = __st - " + JSON_CLOSED + " } else {")
+  lines = lines.push("let __keys = " + key_table(keys))
+  let mut wants: Array[Int] = []
+  let mut at = n * 5 + 5
+  for key in keys {
+    wants = wants.push(if needs_escape(key) || key.byte_len() >= 1048576 { 0 } else { at * 1048576 + key.byte_len() })
+    at += key.byte_len()
+  }
+  let want = fn(k: Int) { (if k < n { wants[k] } else { 0 }).to_string() }
+  // The field after the last one read is likely next: compare its name first.
+  lines = lines.push("let mut __next = 0")
+  lines = lines.push("let mut __want = " + want(0))
+  lines = lines.push("loop {")
+  // A key in its common spelling gives its index and the state after ':'.
+  // Otherwise decode it first, as a duplicate is reported before the ':'.
+  lines = lines.push("let mut __k = __next")
+  lines = lines.push("let mut __r = " + dom + ".js_want(__t, __st, __keys, __want)")
+  lines = lines.push("let mut __after = __r")
+  lines = lines.push("if __r < 0 {")
+  lines = lines.push("__r = " + dom + ".js_key(__t, __st, __keys, " + n.to_string() + ", __next, 58)")
+  lines = lines.push("__k = __r >> 46")
+  lines = lines.push("__after = __r & 70368744177663")
+  lines = lines.push("}")
+  lines = lines.push("if __r < 0 {")
+  lines = lines.push("let (__s2, __key) = " + dom + ".jx_quoted(__c, __st)?")
+  lines = lines.push("__k = " + dom + ".j_find(__keys, " + n.to_string() + ", __key)")
+  if allow_unk {
+    lines = lines.push("if __k < 0 {")
+    lines = lines.push("if __ignored.contains(__key) { return Err(" + dom + ".j_duplicate(__c, __st)) }")
+    lines = lines.push("__ignored = __ignored.insert(__key)")
+    lines = lines.push("__after = " + dom + ".jx_expect(__c, __s2, 58, \":\")?")
+    lines = lines.push("__after = match " + dom + ".j_skip(" + dom + ".j_at(__c, __after)) { Ok(__c2) => " + dom + ".j_state(__c2), Err(__e) => return Err(" + dom + ".j_prefix(__e, __key)) }")
+    lines = lines.push("} else {")
+  } else {
+    lines = lines.push("if __k < 0 { return Err(" + dom + ".j_fault(__s2, " + dom + ".j_unknown(\"field\", __key))) }")
+  }
+  if n > 0 {
+    lines = lines.push("if " + seen_test(n) + " { return Err(" + dom + ".j_duplicate(__c, __st)) }")
+    lines = lines.push("__after = " + dom + ".jx_expect(__c, __s2, 58, \":\")?")
+  }
+  if allow_unk { lines = lines.push("}") }
+  lines = lines.push(if n > 0 { "} else if " + seen_test(n) + " { return Err(" + dom + ".j_duplicate(__c, __st)) }" } else { "}" })
+  lines = lines.push("__st = __after")
+  let mut k = 0
   for i in 0..<r.fields.len() {
     let f = r.fields[i]
-    let attrs = r.source.fields[i].attributes
-    if derive.serde_flag(attrs, "skip") { continue }
+    if derive.serde_flag(r.source.fields[i].attributes, "skip") { continue }
     let concrete = types.substitute(f.ty, r.generics, args)
-    let ext = codec.attr_external(attrs, f.name, style, "json")
-    let (g2, fcode) = jdec_field_code(gen, mode, r, i, concrete, "__cv", "__d + 1")?
+    let fail = dom + ".j_prefix(__e, " + quote_lit(keys[k]) + ")"
+    let (g2, read) = if has_field_codec(gen, r, i, concrete) {
+      let (g2, name) = jdec_field_helper(gen, mode, r, i, concrete)?
+      (g2, json_call(name, "__v", "__d + 1", fail))
+    } else { json_read(gen, mode, concrete, "__v", "__d + 1", fail)? }
     gen = g2
-    let kw = if first_branch { "    if" } else { "    else if" }
-    first_branch = false
-    lines = lines.push(kw + " __k == " + quote_lit(ext) + " {")
-    if is_option(concrete) {
-      lines = lines.push("      if __has" + i.to_string() + " { return Err((__ck.pos, __ck.remaining, \"duplicate field \" + __k)) }")
-      lines = lines.push("      let __cv = " + dom + ".j_expect(__ck, 58, \":\")?")
-      lines = lines.push("      let (__c2, __val) = match " + fcode + " { Ok(__p) => __p, Err(__e) => return Err(" + dom + ".j_prefix(__e, __k)) }")
-      lines = lines.push("      __f" + i.to_string() + " = __val; __has" + i.to_string() + " = true; __cur = __c2")
-    } else {
-      lines = lines.push("      if __f" + i.to_string() + ".is_some() { return Err((__ck.pos, __ck.remaining, \"duplicate field \" + __k)) }")
-      lines = lines.push("      let __cv = " + dom + ".j_expect(__ck, 58, \":\")?")
-      lines = lines.push("      let (__c2, __val) = match " + fcode + " { Ok(__p) => __p, Err(__e) => return Err(" + dom + ".j_prefix(__e, __k)) }")
-      lines = lines.push("      __f" + i.to_string() + " = Some(__val); __cur = __c2")
-    }
-    lines = lines.push("    }")
+    lines = lines.push((if k == 0 { "if" } else { "else if" }) + " __k == " + k.to_string() + " {")
+    lines = lines.push(read)
+    lines = lines.push("__f" + i.to_string() + " = " + (if placeholder(concrete) != "" { "__v" } else { "Some(__v)" }))
+    lines = lines.push(seen(k) + " = " + seen(k) + " | " + bit(k))
+    lines = lines.push("__next = " + (k + 1).to_string())
+    lines = lines.push("__want = " + want(k + 1))
+    lines = lines.push("}")
+    k += 1
   }
-  let unk_kw = if first_branch { "    " } else { "    else " }
-  if allow_unk {
-    lines = lines.push(unk_kw + "{")
-    lines = lines.push("      if __ignored.contains(__k) { return Err((__ck.pos, __ck.remaining, \"duplicate field \" + __k)) }")
-    lines = lines.push("      __ignored = __ignored.insert(__k)")
-    lines = lines.push("      let __cv = " + dom + ".j_expect(__ck, 58, \":\")?")
-    lines = lines.push("      __cur = match " + dom + ".j_skip(__cv) { Ok(__c2) => __c2, Err(__e) => return Err(" + dom + ".j_prefix(__e, __k)) }")
-    lines = lines.push("    }")
-  } else {
-    lines = lines.push(unk_kw + "{ return Err((__ck.pos, __ck.remaining, " + dom + ".j_unknown(\"field\", __k))) }")
-  }
-  lines = lines.push("    __cur = " + dom + ".j_space(__cur)")
-  lines = lines.push("    if let Some(__end) = " + dom + ".j_eat(__cur, 125) { __cur = __end; break }")
-  lines = lines.push("    __cur = " + dom + ".j_expect(__cur, 44, \",\")?")
-  lines = lines.push("  }")
+  lines = lines.push("__st = " + fast_or(dom + ".js_next(__t, __st, 125)", dom + ".jx_next(__c, __st)?"))
+  lines = lines.push("if __st >= " + JSON_CLOSED + " { __st = __st - " + JSON_CLOSED + "; break }")
   lines = lines.push("}")
+  lines = lines.push("}")
+  // Fill missing/skipped fields in lexical field-name order (matching interpreter BTreeMap order)
+  let count = "if __st < " + JSON_ONE + " { return Err(" + dom + ".j_fault(__st, \"too many values\")) }; __st = __st - " + JSON_ONE
   let mut sorted_idx: Array[(String, Int)] = []
   for i in 0..<r.fields.len() { sorted_idx = sorted_idx.push((r.fields[i].name, i)) }
   sorted_idx = sort_key_idx(sorted_idx)
@@ -978,33 +1149,40 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
     let def_code = absent_expr(gen, mode, r, i, concrete).ok()?
+    let v = "let __v" + i.to_string() + " = "
+    let value = "__f" + i.to_string()
     if derive.serde_flag(attrs, "skip") {
-      let expr = def_code?
-      lines = lines.push("__cur = " + dom + ".j_count(__cur)?")
-      lines = lines.push("let __v" + i.to_string() + " = " + expr)
-    } else if is_option(concrete) {
-      if let Some(expr) = def_code {
-        lines = lines.push("let __v" + i.to_string() + " = if __has" + i.to_string() + " { __f" + i.to_string() + " } else { __cur = " + dom + ".j_count(__cur)?; " + expr + " }")
-      } else if mode == "jd_a" {
-        let ext = codec.attr_external(attrs, f.name, style, "json")
-        lines = lines.push("if !__has" + i.to_string() + " { return Err((__cur.pos, __cur.remaining, \"missing field \" + " + quote_lit(ext) + ")) }")
-        lines = lines.push("let __v" + i.to_string() + " = __f" + i.to_string())
-      } else {
-        lines = lines.push("let __v" + i.to_string() + " = if __has" + i.to_string() + " { __f" + i.to_string() + " } else { __cur = " + dom + ".j_count(__cur)?; None }")
-      }
+      lines = lines.push(count)
+      lines = lines.push(v + def_code?)
+      continue
+    }
+    let k = slots[i]
+    let absent = match def_code {
+      Some(expr) => "{ " + count + "; " + expr + " }",
+      None if is_option(concrete) && mode != "jd_a" => "{ " + count + "; None }",
+      None => "{ return Err(" + dom + ".j_fault(__st, " + quote_lit("missing field " + keys[k]) + ")) }",
+    }
+    if placeholder(concrete) != "" {
+      lines = lines.push(v + "if " + seen(k) + " & " + bit(k) + " != 0 { " + value + " } else " + absent)
     } else {
-      let ext = codec.attr_external(attrs, f.name, style, "json")
-      if let Some(expr) = def_code {
-        lines = lines.push("let __v" + i.to_string() + " = match __f" + i.to_string() + " { Some(__x) => __x, None => { __cur = " + dom + ".j_count(__cur)?; " + expr + " } }")
-      } else {
-        lines = lines.push("let __v" + i.to_string() + " = match __f" + i.to_string() + " { Some(__x) => __x, None => return Err((__cur.pos, __cur.remaining, \"missing field \" + " + quote_lit(ext) + ")) }")
-      }
+      lines = lines.push(v + "match " + value + " { Some(__x) => __x, None => " + absent + " }")
     }
   }
   let mut ctor_fields: Array[String] = []
   for i in 0..<r.fields.len() { ctor_fields = ctor_fields.push(r.fields[i].name + ": __v" + i.to_string()) }
-  lines = lines.push("Ok((__cur, " + head + " { " + ctor_fields.join(", ") + " }))")
+  lines = lines.push("Ok((__st, " + head + " { " + ctor_fields.join(", ") + " }))")
   Some((gen, lines.join("\n")))
+}
+
+// Whether key __k of `n` was seen before.
+fn seen_test(n: Int) -> String {
+  let last = (n - 1) / 62
+  let mut out = "(__seen" + last.to_string() + " >> (__k - " + (last * 62).to_string() + ")) & 1"
+  for w in 1..=last {
+    let k = last - w
+    out = "if __k < " + (k * 62 + 62).to_string() + " { (__seen" + k.to_string() + " >> (__k - " + (k * 62).to_string() + ")) & 1 } else { " + out + " }"
+  }
+  "(" + out + ") == 1"
 }
 
 fn jdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], info: resolve.EnumInfo, ehead: String, style: String, unit_str: Bool) -> Option[(Gen, Array[String])] {
@@ -1023,11 +1201,11 @@ fn jdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
         lines = lines.push("if let Some(__c2) = " + dom + ".j_is_null(__saved) { return Ok((__c2, " + ehead + "." + vname + ")) }")
       }
     } else if fields.len() == 1 {
-      let (g2, h) = ensure_json_decode(gen, mode, fields[0])?
+      let (g2, h) = cursor_decode(gen, mode, fields[0])?
       gen = g2
       lines = lines.push("match " + h + "(__saved, __d + 1) { Ok((__c2, __v0)) => return Ok((__c2, " + ehead + "." + vname + "(__v0))), Err((_, __rem_left, _)) => { __saved = " + dom + ".JsonCursor { remaining: __rem_left, ..__saved } } }")
     } else {
-      let (g2, th) = ensure_json_decode(gen, mode, Ty.TyNamed(types.TUPLE, fields))?
+      let (g2, th) = cursor_decode(gen, mode, Ty.TyNamed(types.TUPLE, fields))?
       gen = g2
       let mut tup_args: Array[String] = []
       for fi in 0..<fields.len() { tup_args = tup_args.push("__tv." + fi.to_string()) }
@@ -1075,11 +1253,11 @@ fn jdec_enum_adjacent(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
       lines = lines.push("  let (__cs, __ce) = match __content_slice { Some(__p) => __p, None => return Err((__cur.pos, __cur.remaining, \"missing content field " + content_key + "\")) }")
       lines = lines.push("  let __sub = " + dom + ".json_cursor_slice(__cur, __cs, __ce)")
       if fields.len() == 1 {
-        let (g2, h) = ensure_json_decode(gen, mode, fields[0])?
+        let (g2, h) = cursor_decode(gen, mode, fields[0])?
         gen = g2
         lines = lines.push("  match " + h + "(__sub, __d + 1) { Ok((__sub2, __v0)) => { " + dom + ".j_finish_slice(__sub2, __cur.pos)?; return Ok((" + dom + ".JsonCursor { remaining: __sub2.remaining, ..__cur }, " + ehead + "." + vname + "(__v0))) }, Err(__er) => return Err((__cur.pos, __er.1, " + quote_lit(content_key) + " + \": \" + __er.2)) }")
       } else {
-        let (g2, th) = ensure_json_decode(gen, mode, Ty.TyNamed(types.TUPLE, fields))?
+        let (g2, th) = cursor_decode(gen, mode, Ty.TyNamed(types.TUPLE, fields))?
         gen = g2
         let mut tup_args: Array[String] = []
         for fi in 0..<fields.len() { tup_args = tup_args.push("__tv." + fi.to_string()) }
@@ -1130,7 +1308,7 @@ fn jdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
           lines = lines.push("  return Ok((__c2, " + ehead + "." + vname + "(__pv)))")
         },
         Ty.TyMap(Ty.TyString, vty) => {
-          let (g2, vh) = ensure_json_decode(gen, mode, vty)?
+          let (g2, vh) = cursor_decode(gen, mode, vty)?
           gen = g2
           let mty = spelling(gen.g, gen.md, fields[0])?
           lines = lines.push("  let mut __mp: " + mty + " = Map.new()")
@@ -1149,55 +1327,79 @@ fn jdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   Some((gen, lines))
 }
 
-fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], info: resolve.EnumInfo, ehead: String, style: String, unit_str: Bool) -> Option[(Gen, Array[String])] {
+fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], info: resolve.EnumInfo, ehead: String, style: String, unit_str: Bool) -> Option[(Gen, String)] {
   let mut gen = gen_in
   let dom = gen.dom
-  let mut lines: Array[String] = []
-  if unit_str {
-    lines = lines.push("if " + dom + ".j_peek(__c0) == 34 {")
-    lines = lines.push("  let (__c1, __uk) = " + dom + ".j_quoted_raw(__c0)?")
-    for variant in info.source.variants {
-      let vname = variant.name.text
-      let v = gen.g.variants.get(q + "." + vname)?
-      if !v.fields.is_empty() { continue }
-      let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-      lines = lines.push("  if __uk == " + quote_lit(ext) + " { return Ok((__c1, " + ehead + "." + vname + ")) }")
-    }
-    lines = lines.push("  return Err((__c1.pos, __c1.remaining, " + dom + ".j_unknown(\"variant\", __uk)))")
-    lines = lines.push("}")
+  let mut unit_keys: Array[String] = []
+  let mut unit_arms: Array[String] = []
+  let mut keys: Array[String] = []
+  let mut arms: Array[String] = []
+  let expect = fn(byte: String, label: String) {
+    "__st = " + fast_or(dom + ".js_expect(__t, __st, " + byte + ")", dom + ".jx_expect(__c, __st, " + byte + ", " + quote_lit(label) + ")?")
   }
-  lines = lines.push("let __c1 = " + dom + ".j_expect(__c0, 123, \"{\")?")
-  lines = lines.push("let (__ck, __vk) = " + dom + ".j_quoted_raw(__c1)?")
-  let mut first = true
   for variant in info.source.variants {
     let vname = variant.name.text
     let v = gen.g.variants.get(q + "." + vname)?
-    if unit_str && v.fields.is_empty() { continue }
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
-    let kw = if first { "if" } else { "else if" }
-    first = false
-    lines = lines.push(kw + " __vk == " + quote_lit(ext) + " {")
-    lines = lines.push("  let mut __cur = " + dom + ".j_expect(" + dom + ".j_expect(__ck, 58, \":\")?, 91, \"[\")?")
+    if unit_str && fields.is_empty() {
+      unit_arms = unit_arms.push("if __k == " + unit_keys.len().to_string() + " { return Ok((__st, " + ehead + "." + vname + ")) }")
+      unit_keys = unit_keys.push(ext)
+      continue
+    }
+    let mut lines = ["if __k == " + keys.len().to_string() + " {", expect("91", "[")]
+    keys = keys.push(ext)
     let mut vars: Array[String] = []
     for fi in 0..<fields.len() {
-      if fi > 0 { lines = lines.push("  __cur = " + dom + ".j_expect(__cur, 44, \",\")?") }
-      let (g2, h) = ensure_json_decode(gen, mode, fields[fi])?
+      if fi > 0 { lines = lines.push(expect("44", ",")) }
+      let out = "__v" + fi.to_string()
+      let (g2, read) = json_read(gen, mode, fields[fi], out, "__d + 1", "__e")?
       gen = g2
-      lines = lines.push("  let (__cf" + fi.to_string() + ", __vf" + fi.to_string() + ") = " + h + "(__cur, __d + 1)?")
-      lines = lines.push("  __cur = __cf" + fi.to_string())
-      vars = vars.push("__vf" + fi.to_string())
+      lines = lines.push(read)
+      vars = vars.push(out)
     }
-    lines = lines.push("  __cur = " + dom + ".j_expect(" + dom + ".j_expect(__cur, 93, \"]\")?, 125, \"}\")?")
+    lines = lines.push(expect("93", "]"))
+    lines = lines.push(expect("125", "}"))
     let ctor = if vars.is_empty() { ehead + "." + vname } else { ehead + "." + vname + "(" + vars.join(", ") + ")" }
-    lines = lines.push("  return Ok((__cur, " + ctor + "))")
-    lines = lines.push("}")
+    lines = lines.push("return Ok((__st, " + ctor + "))")
+    arms = arms.push(lines.push("}").join("\n"))
   }
-  lines = lines.push("Err((__ck.pos, __ck.remaining, " + dom + ".j_unknown(\"variant\", __vk)))")
-  Some((gen, lines))
+  // A variant name in its common spelling, or decoded and looked up. The names
+  // can be long, so the table is written once and bound.
+  let select = fn(table: String, n: Int, tail: String) {
+    let after = if tail == "0" { "__s2" } else { dom + ".jx_expect(__c, __s2, 58, \":\")?" }
+    "let __keys = " + table + "\n" +
+      "let __r = " + dom + ".js_key(__t, __st, __keys, " + n.to_string() + ", 0, " + tail + ")\n" +
+      "let mut __k = __r >> 46\n" +
+      "if __r >= 0 { __st = __r & 70368744177663 } else {\n" +
+      "let (__s2, __name) = " + dom + ".jx_quoted(__c, __st)?\n" +
+      "__k = " + dom + ".j_find(__keys, " + n.to_string() + ", __name)\n" +
+      "if __k < 0 { return Err(" + dom + ".j_fault(__s2, " + dom + ".j_unknown(\"variant\", __name))) }\n" +
+      "__st = " + after + "\n}"
+  }
+  let mut lines: Array[String] = []
+  let impossible = "Err(" + dom + ".j_fault(__st, \"expected JSON value\"))"
+  if unit_str {
+    lines = lines.push("let mut __st = " + dom + ".jx_enter(__c, __st0, __d + 1)?")
+    lines = lines.push("if " + dom + ".j_peek(" + dom + ".j_at(__c, __st)) == 34 {")
+    lines = lines.push(select(key_table(unit_keys), unit_keys.len(), "0"))
+    lines = lines.concat(unit_arms)
+    lines = lines.push("return " + impossible)
+    lines = lines.push("}")
+    lines = lines.push(expect("123", "{"))
+  } else {
+    lines = lines.push("let mut __st = " + fast_or("(if __d >= 128 { -1 } else { " + dom + ".js_open(__t, __st0, 123, 125) })", dom + ".jx_open_record(__c, __st0, __d + 1)?"))
+    // An empty object: fail at its bracket, where the name should be.
+    lines = lines.push("if __st >= " + JSON_CLOSED + " { __st = __st - " + JSON_CLOSED + " - 1 }")
+  }
+  lines = lines.push(select(key_table(keys), keys.len(), "58"))
+  lines = lines.concat(arms)
+  lines = lines.push(impossible)
+  Some((gen, lines.join("\n")))
 }
 
-fn jdec_enum_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], caller_lenient: Bool) -> Option[(Gen, String)] {
+// The body and whether it uses the cursor convention.
+fn jdec_enum_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], caller_lenient: Bool) -> Option[(Gen, String, Bool)] {
   let dom = gen_in.dom
   let info = gen_in.g.enums.get(q)?
   let ehead = enum_head(gen_in.g, gen_in.md, q)?
@@ -1208,17 +1410,19 @@ fn jdec_enum_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], caller_
   let untagged = derive.serde_flag(attrs, "untagged")
   let unit_str = codec.attr_option(attrs, "unit") == "string"
   let eallow = allows_unknown(unknown_policy(attrs), caller_lenient)
+  if !untagged && tag_key == "" {
+    let (gen, body) = jdec_enum_external(gen_in, mode, q, args, info, ehead, style, unit_str)?
+    return Some((gen, body, false))
+  }
   let header = "let __c0 = " + dom + ".j_space(" + dom + ".j_count(__c)?)\n" + dom + ".j_check_depth(__c0, __d + 1)?\n"
   let (gen, lines) = if untagged {
     jdec_enum_untagged(gen_in, mode, q, args, info, ehead, style, unit_str)?
-  } else if tag_key != "" && content_key != "" {
+  } else if content_key != "" {
     jdec_enum_adjacent(gen_in, mode, q, args, info, ehead, style, tag_key, content_key, eallow)?
-  } else if tag_key != "" {
-    jdec_enum_internal(gen_in, mode, q, args, info, ehead, style, tag_key, eallow)?
   } else {
-    jdec_enum_external(gen_in, mode, q, args, info, ehead, style, unit_str)?
+    jdec_enum_internal(gen_in, mode, q, args, info, ehead, style, tag_key, eallow)?
   }
-  Some((gen, header + lines.join("\n")))
+  Some((gen, header + lines.join("\n"), true))
 }
 
 fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
@@ -1227,7 +1431,8 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   if !fresh {
     return Some((gen, name))
   }
-  gen = Gen { need_serde: true, ..gen }
+  let ids = if cursor_type(gen, t) { gen.ids.insert("cursor:" + name, name + "_c") } else { gen.ids }
+  gen = Gen { need_serde: true, ids, ..gen }
   let ty = spelling(gen.g, gen.md, t)?
   let dom = gen.dom
   let caller_lenient = mode == "jd_l"
@@ -1235,60 +1440,86 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   if units.dim(t) != "" {
     let dim_name = units.canonical_name(units.dim(t))
     let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
-    body = "let (__c2, __si) = " + dom + ".j_quantity(__c, " + quote_lit(dim_name) + ")?\nOk((__c2, " + qctor + "(__si)))"
+    body = "let (__s2, __si) = " + dom + ".jx_quantity(__c, __st0, " + quote_lit(dim_name) + ")?\nOk((__s2, " + qctor + "(__si)))"
   } else {
     match t {
-      Ty.TyString => { body = dom + ".j_string(__c)" },
-      Ty.TyChar => { body = dom + ".j_char(__c)" },
-      Ty.TyBool => { body = dom + ".j_bool(__c)" },
-      Ty.TyInt => { body = dom + ".j_int(__c)" },
-      Ty.TyF64 => { body = dom + ".j_f64(__c)" },
-      Ty.TyOption(Ty.TyOption(_)) => return None,
-      Ty.TyOption(x) => {
-        let (g2, child) = ensure_json_decode(gen, mode, x)?
+      Ty.TyString | Ty.TyChar | Ty.TyBool | Ty.TyInt | Ty.TyF64 | Ty.TyOption(_) => {
+        let (g2, read) = json_read(gen, mode, t, "__v", "__d", "__e")?
         gen = g2
-        body = "let __c1 = " + dom + ".j_space(" + dom + ".j_count(__c)?)\nmatch " + dom + ".j_is_null(__c1) {\n  Some(__c2) => Ok((__c2, None)),\n  None => { let (__c2, __x) = " + child + "(__c1, __d)?; Ok((__c2, Some(__x))) },\n}"
+        body = "let mut __st = __st0\n" + read + "\nOk((__st, __v))"
       },
       Ty.TyArray(x) => {
-        let (g2, child) = ensure_json_decode(gen, mode, x)?
+        let (g2, read) = json_read(gen, mode, x, "__v", "__d", "__e")?
         gen = g2
-        body = "let mut __cur = " + dom + ".j_space(" + dom + ".j_expect(" + dom + ".j_count(__c)?, 91, \"[\")?)\nlet mut __out: " + ty + " = []\nif let Some(__end) = " + dom + ".j_eat(__cur, 93) { return Ok((__end, __out)) }\nloop {\n  let (__c2, __x) = " + child + "(__cur, __d)?\n  __out = __out.push(__x)\n  __cur = " + dom + ".j_space(__c2)\n  if let Some(__end) = " + dom + ".j_eat(__cur, 93) { return Ok((__end, __out)) }\n  __cur = " + dom + ".j_expect(__cur, 44, \",\")?\n}"
+        body = json_array_body(dom, ty, read, "__out = __out.push(__v)")
       },
       Ty.TyMap(Ty.TyString, x) => {
-        let (g2, child) = ensure_json_decode(gen, mode, x)?
+        // The keys of __out are exactly the keys read so far.
+        let (g2, read) = json_read(gen, mode, x, "__v", "__d", dom + ".j_prefix(__e, __key)")?
         gen = g2
-        body = "let mut __cur = " + dom + ".j_space(" + dom + ".j_expect(" + dom + ".j_count(__c)?, 123, \"{\")?)\nlet mut __seen: Set[String] = Set.new()\nlet mut __out: " + ty + " = Map.new()\nif let Some(__end) = " + dom + ".j_eat(__cur, 125) { return Ok((__end, __out)) }\nloop {\n  let (__ck, __k) = " + dom + ".j_quoted_raw(__cur)?\n  if __seen.contains(__k) { return Err((__ck.pos, __ck.remaining, \"duplicate field \" + __k)) }\n  __seen = __seen.insert(__k)\n  let __cv = " + dom + ".j_expect(__ck, 58, \":\")?\n  let (__c2, __v) = match " + child + "(__cv, __d) { Ok(__p) => __p, Err(__e) => return Err(" + dom + ".j_prefix(__e, __k)) }\n  __out = __out.insert(__k, __v)\n  __cur = " + dom + ".j_space(__c2)\n  if let Some(__end) = " + dom + ".j_eat(__cur, 125) { return Ok((__end, __out)) }\n  __cur = " + dom + ".j_expect(__cur, 44, \",\")?\n}"
+        body = [
+          "let mut __st = " + fast_or(dom + ".js_open(__t, __st0, 123, 125)", dom + ".jx_open_map(__c, __st0)?"),
+          "let mut __out: " + ty + " = Map.new()",
+          "if __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", __out)) }",
+          "loop {",
+          "let __q = " + dom + ".js_quoted(__t, __st)",
+          "let (__s2, __key) = if __q >= 0 { ((__st >> 25) * " + JSON_ONE + " + (__q & 33554431) + 1, " + dom + ".js_text(__t, __q)) } else { " + dom + ".jx_quoted(__c, __st)? }",
+          "if __out.contains_key(__key) { return Err(" + dom + ".j_duplicate(__c, __st)) }",
+          "__st = " + fast_or(dom + ".js_expect(__t, __s2, 58)", dom + ".jx_expect(__c, __s2, 58, \":\")?"),
+          read,
+          "__out = __out.insert(__key, __v)",
+          "__st = " + fast_or(dom + ".js_next(__t, __st, 125)", dom + ".jx_next(__c, __st)?"),
+          "if __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", __out)) }",
+          "}",
+        ].join("\n")
       },
       Ty.TyNamed(q, args) if q == types.TUPLE => {
-        let mut lines: Array[String] = ["let mut __cur = " + dom + ".j_expect(" + dom + ".j_count(__c)?, 91, \"[\")?"]
+        let expect = fn(byte: String, label: String) {
+          "__st = " + fast_or(dom + ".js_expect(__t, __st, " + byte + ")", dom + ".jx_expect(__c, __st, " + byte + ", " + quote_lit(label) + ")?")
+        }
+        let mut lines: Array[String] = [
+          "if __st0 < " + JSON_ONE + " { return Err(" + dom + ".j_fault(__st0, \"too many values\")) }",
+          "let mut __st = __st0 - " + JSON_ONE,
+          expect("91", "["),
+        ]
         let mut vars: Array[String] = []
         for (i, a) in args.iter().enumerate() {
-          if i > 0 { lines = lines.push("__cur = " + dom + ".j_expect(__cur, 44, \",\")?") }
-          let (g2, child) = ensure_json_decode(gen, mode, a)?
+          if i > 0 { lines = lines.push(expect("44", ",")) }
+          let out = "__t" + i.to_string()
+          let (g2, read) = json_read(gen, mode, a, out, "__d", "__e")?
           gen = g2
-          lines = lines.push("let (__c" + i.to_string() + ", __t" + i.to_string() + ") = " + child + "(__cur, __d)?")
-          lines = lines.push("__cur = __c" + i.to_string())
-          vars = vars.push("__t" + i.to_string())
+          lines = lines.push(read)
+          vars = vars.push(out)
         }
-        lines = lines.push("__cur = " + dom + ".j_expect(__cur, 93, \"]\")?")
-        lines = lines.push("Ok((__cur, (" + vars.join(", ") + ")))")
+        lines = lines.push(expect("93", "]"))
+        lines = lines.push("Ok((__st, (" + vars.join(", ") + ")))")
         body = lines.join("\n")
       },
       Ty.TyNamed(q, args) if gen.g.records.contains_key(q) => {
+        let r = gen.g.records.get(q)?
+        if !can_access_record(gen.g, gen.md, q) || !r.source.invariants.is_empty() {
+          return None
+        }
+        if has_flatten_field(r.source.fields) {
+          let (g2, b) = jdec_flat_record(gen, mode, q, args, caller_lenient)?
+          return Some((push_cursor_body(g2, name, ty, b), name))
+        }
         let (g2, b) = jdec_record_body(gen, mode, q, args, caller_lenient)?
         gen = g2
         body = b
       },
       Ty.TyNamed(q, args) if gen.g.enums.contains_key(q) => {
-        let (g2, b) = jdec_enum_body(gen, mode, q, args, caller_lenient)?
+        let (g2, b, cursor) = jdec_enum_body(gen, mode, q, args, caller_lenient)?
+        if cursor {
+          return Some((push_cursor_body(g2, name, ty, b), name))
+        }
         gen = g2
         body = b
       },
       _ => return None,
     }
   }
-  let def = "\nfn " + name + "(__c: " + dom + ".JsonCursor, __d: Int) -> Result[(" + dom + ".JsonCursor, " + ty + "), (Int, Int, String)] {\n" + body + "\n}\n"
-  Some((push_def(gen, def), name))
+  Some((push_def(gen, json_fn(name, dom, ty, body)), name))
 }
 
 // =====================================================================
@@ -2377,7 +2608,7 @@ fn ensure_entry(gen: Gen, op: String, t: Ty) -> Option[(Gen, String)] {
       let mode = if lenient { "jd_l" } else if op == "Json.decode_complete" { "jd_a" } else { "jd_s" }
       let (g2, h) = ensure_json_decode(gen, mode, t)?
       gen = g2
-      let body = "let __c = " + dom + ".json_cursor(__text, " + (if lenient { "true" } else { "false" }) + ")?\nmatch " + h + "(__c, 0) {\n  Ok((__after, __v)) => { " + dom + ".j_finish(__after)?; Ok(__v) },\n  Err(__e) => Err(" + dom + ".j_err(__e)),\n}"
+      let body = "let __c = " + dom + ".json_cursor(__text, " + (if lenient { "true" } else { "false" }) + ")?\nmatch " + h + "(__text, __c, " + dom + ".j_state(__c), 0) {\n  Ok((__after, __v)) => { " + dom + ".j_finish(" + dom + ".j_at(__c, __after))?; Ok(__v) },\n  Err(__e) => Err(" + dom + ".j_err(__e)),\n}"
       Some((push_def(gen, "\nfn " + name + "(__text: String) -> Result[" + ty + ", String] {\n" + body + "\n}\n"), name))
     },
     "Toml.encode" => {
@@ -3149,6 +3380,12 @@ fn specialize_module(
   Some((key, code + def_helper + defs_text))
 }
 
+// Let generated decoders call the JSON readers of std.serde. They are private
+// in the source that programs are checked against, as they trust their arguments.
+pub fn open_readers(source: String) -> String {
+  source.replace("\nfn j", "\npub fn j").replace("\nstruct JsonCursor", "\npub struct JsonCursor")
+}
+
 pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> Array[(String, String)] {
   let mut out = sources
   let mut table: Map[Int, Ty] = Map.new()
@@ -3163,6 +3400,9 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> Array[(
     if let Some(updated) = specialize_module(c, md, key, text, table, defs_map, ops) {
       out[md.file] = updated
     }
+  }
+  if out != sources {
+    for i in 0..<out.len() { if out[i].0 == "std.serde" { out[i] = (out[i].0, open_readers(out[i].1)) } }
   }
   out
 }

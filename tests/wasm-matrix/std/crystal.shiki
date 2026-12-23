@@ -1,0 +1,10 @@
+import std.crystal
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(crystal.parse_operation("-y,x-y,z+1/3")?.to_xyz())
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

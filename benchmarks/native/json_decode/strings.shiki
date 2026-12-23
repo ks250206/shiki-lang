@@ -1,0 +1,17 @@
+// Issue #661. Decode only: encoding happens once, outside the timed region.
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Clock } {
+  let xs: Array[String] = Array.from_fn(100000, fn(i: Int) { "item number " + i.to_string() })
+  let text = Json.encode(xs)?
+  let mut best = Int.MAX
+  let mut seen = 0
+  for _ in 0..<3 {
+    let start = await Clock.monotonic_nanos()?
+    let back: Array[String] = Json.decode(text)?
+    let end = await Clock.monotonic_nanos()?
+    seen += back.len()
+    if end - start < best { best = end - start }
+  }
+  println((text.byte_len(), seen, best / 1000))
+  Ok(())
+}

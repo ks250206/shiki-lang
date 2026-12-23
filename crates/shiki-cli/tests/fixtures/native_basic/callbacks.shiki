@@ -1,0 +1,72 @@
+fn main() effects { Console, State } {
+  let total = Cell.new(0)
+  let say = fn(x: Int) effects { Console } { println(x);
+    x > 1
+  }
+  [1, 2, 3].iter().for_each(fn(x: Int) effects { State } { total.set(total.get() + x) })
+  println(total.get())
+  let it = [1, 2, 3]
+  println((it.iter().any(say), it.iter().all(say), it.iter().find(say), it.iter().position(say)))
+  println((it.iter().rfind(say), it.iter().rposition(say)))
+  println(it.iter().find_map(fn(x: Int) effects { Console } { println(x);
+    if x == 2 { Some("two") } else { None }
+  }))
+  println(it.iter().fold(0, fn(a: Int, x: Int) effects { Console } { println((a, x));
+    a + x
+  }))
+  println(it.iter().reduce(fn(a: Int, x: Int) effects { Console } { println((a, x));
+    a * x
+  }))
+  println(it.iter().try_fold(0, fn(a: Int, x: Int) effects { Console } { println(x);
+    if x == 2 { Err("stop") } else { Ok(a + x) }
+  }))
+  println(it.iter().try_for_each(fn(x: Int) effects { Console } { println(x);
+    if x == 2 { Err("stop") } else { Ok(()) }
+  }))
+  let key = fn(x: Int) effects { Console } { println("key " + x.to_string());
+    -x
+  }
+  println((it.iter().min_by_key(key), it.iter().max_by_key(key)))
+  let order = fn(a: Int, b: Int) effects { Console } { println((a, b));
+    a.cmp(b)
+  }
+  println((it.iter().min_by(order), it.iter().max_by(order)))
+  println((it.iter().partition(say), it.partition(say)))
+  println((it.iter().group_by_key(say), it.group_by_key(say)))
+  println((it.iter().top_k_by_key(1, key), it.iter().bottom_k_by_key(1, key), it.top_k_by_key(1, key), it.bottom_k_by_key(1, key)))
+  println((it.retain(say), it.dedup_by_key(say), it.unique_by_key(say), it.sort_by_key(key), it.sort_by(order)))
+  println(it.binary_search_by_key(-2, key))
+  let m = Map.from([("a", 1), ("b", 2)])
+  println(m.update("a", fn(x: Int) effects { Console } { println(x);
+    x + 1
+  }))
+  println(m.upsert("c", 0, fn(x: Int) effects { Console } { println(x);
+    x + 1
+  }))
+  println(m.filter(fn(k: String, v: Int) effects { Console } { println(k);
+    v > 1
+  }))
+  println(m.map_values(fn(v: Int) effects { Console } { println(v);
+    v * 2
+  }))
+  let some = Some(1)
+  let none: Option[Int] = None
+  println((some.map(say), some.filter(say), some.and_then(fn(x: Int) effects { Console } { println(x);
+    Some(x)
+  }), none.or_else(fn() effects { Console } { println("none");
+    Some(0)
+  }), none.unwrap_or_else(fn() effects { Console } { println("none");
+    7
+  })))
+  let ok: Result[Int, String] = Ok(1)
+  let bad: Result[Int, String] = Err("bad")
+  println((ok.map(say), bad.map_err(fn(e: String) effects { Console } { println(e);
+    e.len()
+  }), ok.and_then(fn(x: Int) effects { Console } { println(x);
+    if x > 0 { Ok(x) } else { Err("small") }
+  }), bad.or_else(fn(e: String) effects { Console } { println(e);
+    if e == "" { Err(1) } else { Ok(2) }
+  }), bad.unwrap_or_else(fn(e: String) effects { Console } { println(e);
+    0
+  })))
+}

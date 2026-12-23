@@ -52,8 +52,12 @@ impl Packet {
   }
 }
 
-fn send(source: Packet, op: String) -> Result[Bytes, String] {
-  let out = wire.call_bytes("science", op, [source.data.to_bytes()])?
+fn send(source: Packet, op: String) -> Result[Bytes, String] { send_to(source, "science", op) }
+
+// The linker reads the domain from the callers, so that a program links only
+// the archives it uses (ADR 0313).
+fn send_to(source: Packet, domain: String, op: String) -> Result[Bytes, String] {
+  let out = wire.call_bytes(domain, op, [source.data.to_bytes()])?
   if out.at(0) != 0 {
     return Err(text(out, 1).0)
   }
@@ -289,7 +293,7 @@ pub fn parquet_encode(columns: Array[(String, String, Bool, Array[Bool], Array[I
   Ok(octets(send(out, "SciFormat.parquet_encode")?, 1).0)
 }
 
-// ----- Digests of std.ident
+// ----- Digests of std.ident and std.hash
 
 pub fn digest_init(algorithm: String, seed: Int) -> Result[Array[Int], String] {
   Ok(octets(send(packet().text(algorithm).int(seed), "Digest.init")?, 1).0)
@@ -299,6 +303,206 @@ pub fn digest_update(state: Array[Int], source: Array[Int]) -> Result[Array[Int]
 }
 pub fn digest_finish(state: Array[Int]) -> Result[Array[Int], String] {
   Ok(octets(send(packet().octets(state)?, "Digest.finish")?, 1).0)
+}
+
+pub fn digest_hash(algorithm: String, seed: Int, source: Array[Int]) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().text(algorithm).int(seed).octets(source)?, "Digest.hash")?, 1).0)
+}
+pub fn digest_length(state: Array[Int]) -> Result[Int, String] {
+  Ok(int(send(packet().octets(state)?, "Digest.length")?, 1))
+}
+pub fn digest_hmac(algorithm: String, key: Array[Int], source: Array[Int]) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().text(algorithm).octets(key)?.octets(source)?, "Digest.hmac")?, 1).0)
+}
+pub fn digest_hmac_verify(algorithm: String, key: Array[Int], source: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  Ok(send(packet().text(algorithm).octets(key)?.octets(source)?.octets(tag)?, "Digest.hmac_verify")?.at(1) != 0)
+}
+pub fn digest_siphash24(key: Array[Int], source: Array[Int]) -> Result[Int, String] {
+  Ok(int(send(packet().octets(key)?.octets(source)?, "Digest.siphash24")?, 1))
+}
+pub fn digest_blake3_keyed(key: Array[Int], source: Array[Int]) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().octets(key)?.octets(source)?, "Digest.blake3_keyed")?, 1).0)
+}
+pub fn digest_blake3_derive_key(context: String, material: Array[Int]) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().text(context).octets(material)?, "Digest.blake3_derive_key")?, 1).0)
+}
+pub fn digest_blake3_xof(source: Array[Int], length: Int) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().octets(source)?.int(length), "Digest.blake3_xof")?, 1).0)
+}
+
+// ----- Dates and times of std.time
+
+fn calendar_text(source: Packet, op: String) -> Result[String, String] {
+  Ok(text(send_to(source, "calendar", op)?, 1).0)
+}
+pub fn calendar_date(value: String) -> Result[String, String] { calendar_text(packet().text(value), "Calendar.date") }
+pub fn calendar_format(millis: Int, zone: String) -> Result[String, String] {
+  calendar_text(packet().int(millis).text(zone), "Calendar.format")
+}
+pub fn calendar_format_millis(millis: Int, zone: String) -> Result[String, String] {
+  calendar_text(packet().int(millis).text(zone), "Calendar.format_millis")
+}
+pub fn calendar_strftime(millis: Int, zone: String, pattern: String) -> Result[String, String] {
+  calendar_text(packet().int(millis).text(zone).text(pattern), "Calendar.strftime")
+}
+pub fn calendar_parse(value: String) -> Result[Int, String] {
+  Ok(int(send_to(packet().text(value), "calendar", "Calendar.parse")?, 1))
+}
+pub fn calendar_strptime(value: String, pattern: String, zone: String) -> Result[Array[Int], String] {
+  Ok(ints(send_to(packet().text(value).text(pattern).text(zone), "calendar", "Calendar.strptime")?, 1).0)
+}
+pub fn calendar_resolve(local: String, zone: String) -> Result[Array[Int], String] {
+  Ok(ints(send_to(packet().text(local).text(zone), "calendar", "Calendar.resolve")?, 1).0)
+}
+pub fn calendar_parts(millis: Int, zone: String) -> Result[(Int, Int, Int, Int, Int, Int, Int), String] {
+  let d = send_to(packet().int(millis).text(zone), "calendar", "Calendar.parts")?
+  Ok((int(d, 1), int(d, 9), int(d, 17), int(d, 25), int(d, 33), int(d, 41), int(d, 49)))
+}
+
+// ----- Pixel operations of std.image
+
+fn raster(source: Packet, op: String) -> Result[(Int, Int, Array[Int]), String] {
+  let d = send_to(source, "raster", op)?
+  Ok((int(d, 1), int(d, 9), octets(d, 17).0))
+}
+fn pixels(width: Int, height: Int, data: Array[Int]) -> Result[Packet, String] {
+  let size = packet().int(width).int(height)
+  match size.octets(data) {
+    Ok(source) => Ok(source),
+    // A bad size is reported before a bad sample.
+    Err(sample) => match raster(size.octets([])?, "Raster.rgb") {
+      Err(m) if m.starts_with("expected positive") || m.starts_with("invalid pixel") => Err(m),
+      _ => Err(sample),
+    },
+  }
+}
+fn encoded(source: Packet, op: String) -> Result[Array[Int], String] { Ok(octets(send_to(source, "raster", op)?, 1).0) }
+pub fn raster_rgb(width: Int, height: Int, data: Array[Int]) -> Result[(Int, Int, Array[Int]), String] {
+  raster(pixels(width, height, data)?, "Raster.rgb")
+}
+pub fn raster_decode(data: Array[Int]) -> Result[(Int, Int, Array[Int]), String] { raster(packet().octets(data)?, "Raster.decode") }
+pub fn raster_png(width: Int, height: Int, data: Array[Int]) -> Result[Array[Int], String] {
+  encoded(pixels(width, height, data)?, "Raster.png")
+}
+pub fn raster_jpeg(width: Int, height: Int, data: Array[Int]) -> Result[Array[Int], String] {
+  encoded(pixels(width, height, data)?, "Raster.jpeg")
+}
+pub fn raster_crop(width: Int, height: Int, data: Array[Int], x: Int, y: Int, w: Int, h: Int) -> Result[(Int, Int, Array[Int]), String] {
+  raster(pixels(width, height, data)?.int(x).int(y).int(w).int(h), "Raster.crop")
+}
+pub fn raster_resize(width: Int, height: Int, data: Array[Int], w: Int, h: Int) -> Result[(Int, Int, Array[Int]), String] {
+  raster(pixels(width, height, data)?.int(w).int(h), "Raster.resize")
+}
+pub fn raster_gray(width: Int, height: Int, data: Array[Int]) -> Result[(Int, Int, Array[Int]), String] {
+  raster(pixels(width, height, data)?, "Raster.gray")
+}
+pub fn raster_convolve(width: Int, height: Int, data: Array[Int], kernel: Array[F64]) -> Result[(Int, Int, Array[Int]), String] {
+  raster(pixels(width, height, data)?.floats(kernel), "Raster.convolve")
+}
+
+// ----- Dense and sparse linear algebra
+
+type Sparse = (Int, Int, Array[Int], Array[Int], Array[F64])
+
+impl Packet {
+  fn matrix(self: Self, a: Sparse) -> Packet { self.int(a.0).int(a.1).ints(a.2).ints(a.3).floats(a.4) }
+}
+
+fn solution(source: Packet, op: String) -> Result[Array[F64], String] { Ok(floats(send(source, op)?, 1).0) }
+
+fn iterative(source: Packet, op: String) -> Result[(Array[F64], Int, F64), String] {
+  let data = send(source, op)?
+  let (x, at) = floats(data, 1)
+  Ok((x, int(data, at), float(data, at + 8)))
+}
+
+fn rows(source: Packet, op: String) -> Result[(Array[Int], Array[Int], Array[F64]), String] {
+  let data = send(source, op)?
+  let (offsets, at) = ints(data, 1)
+  let (columns, at) = ints(data, at)
+  Ok((offsets, columns, floats(data, at).0))
+}
+
+pub fn linear_solve(shape: Array[Int], a: Array[F64], rhs: Array[Int], b: Array[F64]) -> Result[Array[F64], String] {
+  solution(packet().ints(shape).floats(a).ints(rhs).floats(b), "Linear.solve")
+}
+pub fn linear_least_squares(shape: Array[Int], a: Array[F64], rhs: Array[Int], b: Array[F64]) -> Result[Array[F64], String] {
+  solution(packet().ints(shape).floats(a).ints(rhs).floats(b), "Linear.least_squares")
+}
+pub fn linear_svd(m: Int, n: Int, a: Array[F64]) -> Result[(Array[F64], Array[F64], Array[F64]), String] {
+  let data = send(packet().int(m).int(n).floats(a), "Linear.svd")?
+  let (u, at) = floats(data, 1)
+  let (s, at) = floats(data, at)
+  Ok((u, s, floats(data, at).0))
+}
+pub fn linear_eig(n: Int, a: Array[F64], vectors: Bool) -> Result[(Array[F64], Array[F64], Array[F64], Array[F64]), String] {
+  let data = send(packet().int(n).floats(a).bool(vectors), "Linear.eig")?
+  let (re, at) = floats(data, 1)
+  let (im, at) = floats(data, at)
+  let (left, at) = floats(data, at)
+  Ok((re, im, left, floats(data, at).0))
+}
+pub fn linear_tridiagonal(lower: Array[F64], diagonal: Array[F64], upper: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
+  solution(packet().floats(lower).floats(diagonal).floats(upper).floats(b), "Linear.tridiagonal")
+}
+pub fn linear_banded(lower: Int, upper: Int, bands: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
+  solution(packet().int(lower).int(upper).floats(bands).floats(b), "Linear.banded")
+}
+pub fn linear_csr(m: Int, n: Int, offsets: Array[Int], columns: Array[Int], values: Array[F64]) -> Result[(Array[Int], Array[Int], Array[F64]), String] {
+  rows(packet().matrix((m, n, offsets, columns, values)), "Linear.csr")
+}
+pub fn linear_coo(m: Int, n: Int, lines: Array[Int], columns: Array[Int], values: Array[F64]) -> Result[(Array[Int], Array[Int], Array[F64]), String] {
+  rows(packet().matrix((m, n, lines, columns, values)), "Linear.coo")
+}
+pub fn linear_spmv(a: Sparse, x: Array[F64]) -> Result[Array[F64], String] { solution(packet().matrix(a).floats(x), "Linear.spmv") }
+pub fn linear_cg(a: Sparse, b: Array[F64], tol: F64, limit: Int, method: Int) -> Result[(Array[F64], Int, F64), String] {
+  iterative(packet().matrix(a).floats(b).float(tol).int(limit).int(method), "Linear.cg")
+}
+pub fn linear_mean_zero_cg(a: Sparse, b: Array[F64], tol: F64, limit: Int, method: Int) -> Result[(Array[F64], Int, F64), String] {
+  iterative(packet().matrix(a).floats(b).float(tol).int(limit).int(method), "Linear.mean_zero_cg")
+}
+pub fn linear_bicgstab(a: Sparse, b: Array[F64], tol: F64, limit: Int, method: Int) -> Result[(Array[F64], Int, F64), String] {
+  iterative(packet().matrix(a).floats(b).float(tol).int(limit).int(method), "Linear.bicgstab")
+}
+pub fn linear_sparse_ordering(a: Sparse, ordering: Int) -> Result[Array[Int], String] {
+  Ok(ints(send(packet().matrix(a).int(ordering), "Linear.sparse_ordering")?, 1).0)
+}
+pub fn linear_sparse_cholesky(a: Sparse, ordering: Int) -> Result[(Array[Int], Array[Int], Array[F64], Array[Int]), String] {
+  let data = send(packet().matrix(a).int(ordering), "Linear.sparse_cholesky")?
+  let (offsets, at) = ints(data, 1)
+  let (columns, at) = ints(data, at)
+  let (values, at) = floats(data, at)
+  Ok((offsets, columns, values, ints(data, at).0))
+}
+pub fn linear_sparse_cholesky_solve(l: Sparse, order: Array[Int], b: Array[F64]) -> Result[Array[F64], String] {
+  solution(packet().matrix(l).ints(order).floats(b), "Linear.sparse_cholesky_solve")
+}
+pub fn linear_sparse_lu(a: Sparse, ordering: Int) -> Result[(Array[Int], Array[Int], Array[F64], Array[Int], Array[Int], Array[F64], Array[Int], Array[Int]), String] {
+  let data = send(packet().matrix(a).int(ordering), "Linear.sparse_lu")?
+  let (lp, at) = ints(data, 1)
+  let (lj, at) = ints(data, at)
+  let (lx, at) = floats(data, at)
+  let (up, at) = ints(data, at)
+  let (uj, at) = ints(data, at)
+  let (ux, at) = floats(data, at)
+  let (line, at) = ints(data, at)
+  Ok((lp, lj, lx, up, uj, ux, line, ints(data, at).0))
+}
+pub fn linear_sparse_lu_solve(l: Sparse, u: Sparse, line: Array[Int], column: Array[Int], b: Array[F64]) -> Result[Array[F64], String] {
+  solution(packet().matrix(l).matrix(u).ints(line).ints(column).floats(b), "Linear.sparse_lu_solve")
+}
+pub fn linear_mean_zero_direct(a: Sparse, b: Array[F64], ordering: Int) -> Result[Array[F64], String] {
+  solution(packet().matrix(a).floats(b).int(ordering), "Linear.mean_zero_direct")
+}
+pub fn linear_laplacian(dims: Array[Int], h: Array[F64], modes: Array[Int], data: Array[F64]) -> Result[(Array[Int], Array[Int], Array[F64], Array[F64]), String] {
+  let out = send(packet().ints(dims).floats(h).ints(modes).floats(data), "Linear.laplacian")?
+  let (offsets, at) = ints(out, 1)
+  let (columns, at) = ints(out, at)
+  let (values, at) = floats(out, at)
+  Ok((offsets, columns, values, floats(out, at).0))
+}
+pub fn linear_evolve(a: Sparse, load: Array[F64], u: Array[F64], k: F64, dt: F64, steps: Int, implicit: Bool, tol: F64, limit: Int, method: Int) -> Result[Array[F64], String] {
+  solution(packet().matrix(a).floats(load).floats(u).float(k).float(dt).int(steps).bool(implicit).float(tol).int(limit).int(method), "Linear.evolve")
 }
 
 // ----- Seeded random numbers. A stateful draw is followed by the new state.

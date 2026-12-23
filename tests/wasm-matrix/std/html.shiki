@@ -1,0 +1,10 @@
+import std.html
+
+fn main() -> Result[Unit, String] effects { Console } {
+  println(html.render("<li>{} · {}</li>", ["a < b & c", "雪"])?)
+  match html.render("<li>{}</li>", []) {
+    Ok(text) => println(text),
+    Err(why) => println("refused: " + why),
+  }
+  Ok(())
+}

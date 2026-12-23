@@ -1,0 +1,7 @@
+import std.eis
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let p = eis.point(eis.Row { frequency_hz: 10.0, real_ohm: 3.0, imag_ohm: -4.0 })?
+  println((p.nyquist_y_ohm, p.magnitude_ohm))
+  Ok(())
+}

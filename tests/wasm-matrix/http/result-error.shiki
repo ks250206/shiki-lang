@@ -1,0 +1,5 @@
+import std.http
+
+pub fn handle(req: http.Request) -> Result[http.Response, String] {
+  if req.path == "/bad" { Err("refused") } else { http.text(200, "ok") }
+}

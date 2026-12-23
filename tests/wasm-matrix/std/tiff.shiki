@@ -1,0 +1,11 @@
+import std.tiff
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let page = tiff.image(3, 1, 1, 16, tiff.Unsigned, [1.0, 2.0, 65535.0])?
+  println(tiff.decode(tiff.encode([page], tiff.PackBits, tiff.BigEndian)?)?[0].data)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

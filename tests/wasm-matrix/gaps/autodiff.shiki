@@ -1,0 +1,3 @@
+fn main() effects { Console } {
+  println((2.0).second_derivative(fn(t: F64) { t * t * t }))
+}

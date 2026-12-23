@@ -1,0 +1,12 @@
+enum Shape { Rect { w: Int, h: Int }, Dot }
+
+fn area(s: Shape) -> Int {
+  match s {
+    Rect { w, h } => w * h,
+    Dot => 0,
+  }
+}
+
+fn main() effects { Console } {
+  println(area(Shape.Rect { w: 2, h: 3 }))
+}

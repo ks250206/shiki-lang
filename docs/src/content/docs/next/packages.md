@@ -81,7 +81,9 @@ import geo_lib
 @test fn doubles_twice() {
   assert geo_lib.double(geo_lib.double(1)) == 4
 }
-````test` は読み込んだ依存先のテストも1回ずつ実行します。
+```
+
+`test` は読み込んだ依存先のテストも1回ずつ実行します。
 
 パッケージで `-o` を付けずに `shiki build` を実行すると、成果物を `src/` ではなく `shiki.toml` と同じ階層の `target/` に書きます（`target/main.wasm`、`--target js` なら `target/lib.js` と `target/lib.js.map` など）。`-o` を付けるとそのパスに書きます。
 

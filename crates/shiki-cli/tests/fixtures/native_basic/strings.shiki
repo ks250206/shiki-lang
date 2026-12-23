@@ -1,0 +1,10 @@
+fn main() effects { Console } {
+  println(["Straße".eq_ignore_case("STRASSE"), "Abc".eq_ignore_case("aBC")])
+  println("a,b,c".splitn(2, ","))
+  println("a,b,c".rsplit(","))
+  println("aaa".replacen("a", "b", 2))
+  println("".replacen("a", "b", 2) + "|")
+  println(["dir/file.txt".file_name(), "file".parent(), "a/b/c".parent(), "../x".file_name()])
+  println("dir".join_path("file.txt"))
+  println("dir".join_path("../file.txt"))
+}

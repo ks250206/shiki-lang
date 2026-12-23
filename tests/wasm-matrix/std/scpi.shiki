@@ -1,0 +1,11 @@
+import std.scpi
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(scpi.parse_array("1.5,2.5")?)
+  println(scpi.encode_binary_block([1, 2, 3])?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

@@ -288,8 +288,22 @@ fn const_fold(f: Function) -> Function {
     }
     blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
   }
-  Function { blocks, ..f }
+  let folded = Function { blocks, ..f }
+  if stranded(folded) { unreachable_blocks(folded) } else { folded }
 }
+
+// Whether no path reaches a `resume`: a cleanup such as
+// `defer { assert false }` never ends. Core has no such block, so it cannot
+// wait for the pass that removes the others.
+fn stranded(f: Function) -> Bool {
+  if !f.blocks.iter().any(fn(b: Block) { resumes(b) }) {
+    return false
+  }
+  let live = verify.reach(f.blocks, [0], true)
+  f.blocks.iter().enumerate().any(fn(item: (Int, Block)) { !live[item.0] && resumes(item.1) })
+}
+
+fn resumes(b: Block) -> Bool { b.terminator.unwrap().kind == Exit.Resume }
 
 // The reference counts include dynamic tables and closure constructors.
 // Only roots may inline a leaf: an arbitrary caller can hit the call limit.
@@ -915,9 +929,46 @@ pub fn disabled(spec: String) -> Result[Set[String], resolve.Problem] {
   Ok(skip)
 }
 
+// The code of a compiler bug. No route may retry another backend for it,
+// since the fallback would hide that this one miscompiles.
+pub const INTERNAL: String = "SHK-B006"
+
+// Only a compiler bug makes invalid Core. Report it at the source of the
+// rejected value, or of its function when the value was generated. The
+// verifier's own words come last, for the bug report.
+pub fn broken(p: Program, v: verify.Violation) -> resolve.Problem {
+  let mut at = v.span
+  if let Some(i) = v.function {
+    if ir.is_synthetic(at) && i < p.functions.len() { at = p.functions[i].signature.item.span }
+  }
+  let loc = if ir.is_synthetic(at) { resolve.Loc { file: 0, start: 0, end: 0 } } else { resolve.Loc { file: at.file, start: at.start, end: at.end } }
+  resolve.problem(INTERNAL, loc, "internal compiler error: invalid Core was generated for this code; this is a bug in the compiler, not in the program (Core verifier: " + verify.explain(p, v) + ")")
+}
+
+// Tests ask the driver for one invalid function, to check how it reports a
+// compiler bug: the result type of `main` no longer fits what it returns.
+pub fn sabotage(p: Program) -> Result[Program, resolve.Problem] {
+  let functions = p.functions.iter().map(fn(f: Function) {
+    if f.signature.item.name == "main" || f.signature.item.name == "@::main" {
+      Function { signature: ir.Signature { result: ir.Ty.Bool, ..f.signature }, ..f }
+    } else { f }
+  }).collect()
+  let bad = Program { functions, ..p }
+  certify(bad)?
+  Ok(bad)
+}
+
+// `r`, broken like that when a test asks for it.
+pub fn faulty(r: Result[Program, resolve.Problem], broken: Bool) -> Result[Program, resolve.Problem] {
+  match r {
+    Ok(p) if broken => sabotage(p),
+    other => other,
+  }
+}
+
 fn certify(p: Program) -> Result[Unit, resolve.Problem] {
   let errors = verify.verify(p)
-  if errors.is_empty() { Ok(()) } else { Err(invalid("Core optimization: " + verify.violation_text(errors[0]))) }
+  if errors.is_empty() { Ok(()) } else { Err(broken(p, errors[0])) }
 }
 
 pub fn optimize(input: Program, spec: String) -> Result[Program, resolve.Problem] {

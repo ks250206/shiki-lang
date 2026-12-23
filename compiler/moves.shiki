@@ -367,11 +367,15 @@ fn in_place(b: Body, id: Int, field: Name, whole: Ty) -> Option[Name] {
 // The end of an iteration of a loop, or a `continue`.
 fn iteration(b: Body, s: Flow, target: Int, at: Span) -> Result[Unit, Problem] {
   let l = s.loops[target]
-  for i in 0..<l.base {
-    let local = s.locals[i]
-    if s.moved.contains(local.decl) && !l.entry.contains(local.decl) && s.levels.get(local.decl) == Some(i) {
-      return Err(resolve.problem("SHK-T013", resolve.at(b.file, at), format("'{0}' is moved in an iteration of this loop but not assigned again before the next one; assign it a new value (`{0} = ...`) after the move, or leave the loop with break", local.name)))
-    }
+  // The outermost local that the iteration moved.
+  let mut first = l.base
+  for decl in s.moved {
+    let level = s.levels.get(decl).unwrap_or(first)
+    if level < first && s.locals[level].decl == decl && !l.entry.contains(decl) { first = level }
+  }
+  if first < l.base {
+    let local = s.locals[first]
+    return Err(resolve.problem("SHK-T013", resolve.at(b.file, at), format("'{0}' is moved in an iteration of this loop but not assigned again before the next one; assign it a new value (`{0} = ...`) after the move, or leave the loop with break", local.name)))
   }
   Ok(())
 }
@@ -551,6 +555,8 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
       Some(whole) => read(b, s, whole, typed(b, whole.span), true),
       None => expr(b, s, c[0]),
     },
+    // Only the type of the left operand is used.
+    ExprKind.Binary("@like") | ExprKind.Binary("@index") => expr(b, s, c[1]),
     // The right operand may be skipped.
     ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => {
       let left = expr(b, s, c[0])?

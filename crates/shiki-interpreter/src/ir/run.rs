@@ -205,26 +205,17 @@ pub fn prepare_main_with_config(
         Ok(verified) => match super::opt::optimize(&verified, config) {
             Ok((optimized, _)) => optimized,
             Err(violations) => {
-                return Err(Unsupported {
-                    span: violations[0].span,
-                    feature: "unverified Core IR",
-                });
+                return Err(Unsupported::unverified(&violations));
             }
         },
         Err(violations) => {
-            return Err(Unsupported {
-                span: violations[0].span,
-                feature: "unverified Core IR",
-            });
+            return Err(Unsupported::unverified(&violations));
         }
     };
     let executable = match verify(&core) {
         Ok(verified) => compile_with_config(&verified, config)?,
         Err(violations) => {
-            return Err(Unsupported {
-                span: violations[0].span,
-                feature: "unverified Core IR",
-            });
+            return Err(Unsupported::unverified(&violations));
         }
     };
     let main = ["main", "@::main"]

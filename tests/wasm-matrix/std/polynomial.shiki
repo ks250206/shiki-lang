@@ -1,0 +1,12 @@
+import std.polynomial
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let p = polynomial.from_coeffs([-6.0, 11.0, -6.0, 1.0])?
+  println((p.degree(), p.eval(4.0)))
+  println(polynomial.real_roots(p, 0.0, 4.0, 32)?.len())
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

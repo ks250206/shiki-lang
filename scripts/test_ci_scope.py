@@ -1,6 +1,6 @@
 import unittest
 
-from ci_scope import ALL_JOBS, classify, docs_only, format_outputs
+from ci_scope import ALL_JOBS, classify, docs_only, examples_changed, format_outputs
 
 
 def _enabled(flags):
@@ -187,6 +187,21 @@ class Scope(unittest.TestCase):
             flags = classify("pull_request", [b"README.md", path])
             self.assertFalse(flags["docs_only"], path)
             self.assertEqual(_enabled(flags), set(ALL_JOBS), path)
+
+    def test_changed_examples_need_stage2(self):
+        page = b"docs/src/content/docs/guide/loops.md"
+        old = "Text\n```shiki\nfn main() {}\n```\n"
+        self.assertFalse(examples_changed(page, old, "Other text\n" + old))
+        self.assertTrue(examples_changed(page, old, old.replace("{}", "{ () }")))
+        self.assertTrue(examples_changed(page, "", old))
+        self.assertTrue(examples_changed(page, old, "```shiki\nfn main() {}\n"))
+        # Only the Japanese pages are compared; the English ones repeat them.
+        english = b"docs/src/content/docs/en/guide/loops.md"
+        self.assertFalse(examples_changed(english, old, ""))
+        flags = classify("pull_request", [page], {page})
+        self.assertFalse(flags["docs_only"])
+        self.assertEqual(_enabled(flags), {"rust", "selfhost", "guide"})
+        self.assertEqual(_enabled(classify("pull_request", [page])), {"guide"})
 
     def test_format_outputs_contains_all_keys(self):
         text = format_outputs(classify("push", [b"README.md"]))

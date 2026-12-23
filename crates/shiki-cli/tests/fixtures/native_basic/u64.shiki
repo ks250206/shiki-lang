@@ -1,0 +1,61 @@
+// U64 up to its limit: operators, methods, conversions, order, hashing,
+// patterns, ranges and display inside other values.
+struct R { id: U64, n: Int }
+fn classify(v: U64) -> String {
+  match v { 0 => "zero", 1u64..=9u64 => "small", 18446744073709551615u64 => "max", _ => "other" }
+}
+const TOP: U64 = 18446744073709551615u64
+fn doubled(xs: Array[U64]) -> Array[U64] {
+  let mut ys = xs
+  ys[0] = ys[0] * 2u64
+  ys
+}
+fn main() effects { Console } {
+  let max = 18446744073709551615u64
+  let half = 9223372036854775808u64
+  println((max, half, 0u64, 7u64))
+  println([max, half, 3u64])
+  println(max.to_string() + "/" + 5u64.to_string())
+  println((half - 1u64 + 1u64, half / 3u64, max / half, max % 10u64, max / max, 3u64 * 5u64, 7u64 / half, 7u64 % half))
+  println((max > half, half < 5u64, max == 18446744073709551615u64, half != max, half >= half, half.cmp(3u64), 3u64.cmp(half)))
+  println((max.checked_add(1u64), 1u64.checked_sub(2u64), half.checked_mul(2u64), 4294967296u64.checked_mul(4294967295u64), 5u64.checked_div(0u64), 5u64.checked_rem(3u64), 0u64.checked_neg(), 1u64.checked_neg(), 2u64.checked_pow(63), 2u64.checked_pow(64), 7u64.checked_abs()))
+  println((max.wrapping_add(3u64), 0u64.wrapping_sub(1u64), max.wrapping_mul(max), 1u64.wrapping_neg()))
+  println((max.saturating_add(3u64), 0u64.saturating_sub(1u64), half.saturating_mul(3u64)))
+  println((max.count_ones(), half.leading_zeros(), 1u64.leading_zeros(), half.trailing_zeros(), 0u64.trailing_zeros(), 5u64.count_zeros()))
+  println((half.rotate_left(1), 1u64.rotate_right(1), 1u64.swap_bytes(), half.bit(63), 5u64.with_bit(63, true)))
+  println((max & 255u64, half | 1u64, max ^ half, half >> 63, 1u64 << 63, ~0u64))
+  println((max.to_int(), 5u64.to_int(), max.to_f64(), half.to_f64(), 9007199254740993u64.to_f64(), 18446744073709549569u64.to_f64()))
+  println((300u64.to_u8(), 200u64.to_u8(), 200u64.to_i8(), max.to_u64(), 5.to_u64(), (-5).to_u64(), 5u8.to_u64()))
+  println(("18446744073709551615".to_u64(), "18446744073709551616".to_u64(), "-0".to_u64(), "-1".to_u64(), "+7".to_u64(), "".to_u64(), "1_0".to_u64(), "007".to_u64()))
+  println((max.to_string_radix(16), half.to_string_radix(2), 35u64.to_string_radix(36)))
+  println((3u64.pow(4), 3u64.div_euclid(2u64), 7u64.rem_euclid(4u64), 9u64.signum(), 0u64.signum(), 9u64.abs()))
+  println([half, 3u64, max, 0u64].sorted())
+  println(([half, 3u64, max].iter().max(), [half, 3u64, max].iter().min(), half.max(1u64), half.min(1u64), 5u64.clamp(6u64, max)))
+  println((classify(0u64), classify(9u64), classify(10u64), classify(max), classify(half)))
+  println((-1.5).to_bits())
+  println(F64.from_bits(4611686018427387904u64))
+  println(F64.from_bits((-1.5).to_bits()))
+  println((5u64.hash() == 5u64.hash(), 5u64.hash(), max.hash()))
+  println(Map.from([(max, "m"), (half, "h")]).insert(max, "z"))
+  println(Set.new().insert(half).insert(half).insert(1u64))
+  println(R { id: max, n: 1 })
+  println(R { id: max, n: 1 } == R { id: max, n: 1 })
+  let w: U64 = 5
+  let mut t = w
+  t += 7
+  t *= half - half + 2
+  println(t)
+  println(format("{} {:x} {:>6} {:#b} {:X}", max, max, 5u64, 5u64, half))
+  println([1u64, 2u64, 3u64].iter().sum())
+  println([1u64, 2u64, 3u64].iter().product())
+  let v: U64 = 200u8.into()
+  println((v, U64.try_from(-3), U64.try_from(3), U8.try_from(300u64), Int.try_from(max)))
+  println(U64.default())
+  println(("12".parse[U64](), "x".parse[U64](), "-3".parse[U64]()))
+  println((TOP, U64.MAX == TOP, U64.MIN))
+  for i in 18446744073709551613u64..=TOP { println(i) }
+  println((3u64..<6u64).map(fn(n: U64) { n * n }).collect())
+  let xs = [4u64, 5u64]
+  println((doubled(xs), xs))
+  println((half in 1u64..<TOP, 5u64 in [4u64, 5u64]))
+}

@@ -1,0 +1,5 @@
+fn main() effects { Console, State } {
+  let cell = Cell.new(1)
+  cell.set(cell.get() + 1)
+  println(cell.get())
+}

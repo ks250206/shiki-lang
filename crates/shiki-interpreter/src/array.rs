@@ -781,6 +781,138 @@ impl Buffer {
         }
     }
 
+    /// Join `parts` in order: add up the lengths, then allocate the result
+    /// once (ADR 0359). A first part with one owner grows in place, so
+    /// `xs = xs.concat(a).concat(b)` in a loop stays amortized O(1) per item.
+    pub fn join(mut parts: Vec<Buffer>) -> Buffer {
+        if parts.iter().any(|p| !p.is_empty()) {
+            parts.retain(|p| !p.is_empty());
+        }
+        let total = parts.iter().map(Buffer::len).sum::<usize>();
+        let mut parts = parts.into_iter();
+        let Some(mut out) = parts.next() else {
+            return Self::Values(Arc::new(Vec::new()));
+        };
+        let rest = parts.as_slice();
+        if rest.is_empty() {
+            return out;
+        }
+        if rest.iter().all(|p| out.extends(p)) {
+            out.reserve(total);
+            for part in rest {
+                out.extend(part);
+            }
+            return out;
+        }
+        let word = |p: &Buffer| match p {
+            Self::Bytes(_) => true,
+            Self::Packed(x) => x.kind == Kind::Int,
+            _ => false,
+        };
+        if word(&out) && rest.iter().all(word) {
+            let mut data = Vec::with_capacity(total);
+            for part in std::iter::once(&out).chain(rest) {
+                match part {
+                    Self::Bytes(x) => data.extend(x.bytes().iter().map(|&b| u64::from(b))),
+                    Self::Packed(x) => data.extend_from_slice(&x.data),
+                    _ => unreachable!("checked words"),
+                }
+            }
+            return Self::packed(Kind::Int, data);
+        }
+        // Parts in different layouts share only the boxed one.
+        let mut values = Self::Values(Arc::new(Vec::with_capacity(total)));
+        for part in std::iter::once(&out).chain(rest) {
+            values.append_values(part);
+        }
+        values
+    }
+
+    /// Append to boxed values; `false` for another layout.
+    fn append_values(&mut self, other: &Buffer) -> bool {
+        let Self::Values(xs) = self else {
+            return false;
+        };
+        let dst = Arc::make_mut(xs);
+        match other {
+            Self::Dense(ys) => dst.extend((0..ys.len()).map(|i| ys.item(i))),
+            Self::Values(ys) => dst.extend(ys.iter().cloned()),
+            Self::Packed(ys) => {
+                dst.reserve(ys.data.len());
+                dst.extend(ys.data.iter().map(|&w| ys.kind.value(w)));
+            }
+            Self::Bytes(ys) => dst.extend(ys.values()),
+            Self::Nullable(ys) => {
+                dst.reserve(ys.len());
+                dst.extend((0..ys.len()).map(|i| ys.item(i)));
+            }
+        }
+        true
+    }
+
+    /// Whether `extend(other)` keeps this layout.
+    fn extends(&self, other: &Buffer) -> bool {
+        match (self, other) {
+            (Self::Dense(a), Self::Dense(b)) => {
+                std::mem::discriminant(&a.lanes) == std::mem::discriminant(&b.lanes)
+            }
+            (Self::Packed(a), Self::Packed(b)) => a.kind == b.kind,
+            // Boxed values take every layout.
+            (Self::Values(_), _) => true,
+            (Self::Nullable(a), Self::Nullable(b)) => a.inner.extends(&b.inner),
+            _ => false,
+        }
+    }
+
+    /// Own storage for `total` items, with at most one allocation of it.
+    fn reserve(&mut self, total: usize) {
+        fn room<T: Clone>(xs: &mut Vec<T>, total: usize) {
+            xs.reserve(total - xs.len());
+        }
+        fn copy<T: Clone>(xs: &[T], total: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(xs);
+            out
+        }
+        match self {
+            Self::Dense(xs) => match Arc::get_mut(xs) {
+                Some(d) => match &mut d.lanes {
+                    Lanes::F32(v) => room(v, total),
+                    Lanes::Complex(v) => room(v, total),
+                },
+                None => {
+                    let lanes = match &xs.lanes {
+                        Lanes::F32(v) => Lanes::F32(copy(v, total)),
+                        Lanes::Complex(v) => Lanes::Complex(copy(v, total)),
+                    };
+                    *self = Self::dense(lanes);
+                }
+            },
+            Self::Packed(xs) => match Arc::get_mut(xs) {
+                Some(p) => room(&mut p.data, total),
+                None => *self = Self::packed(xs.kind, copy(&xs.data, total)),
+            },
+            Self::Values(xs) => match Arc::get_mut(xs) {
+                Some(v) => room(v, total),
+                None => *self = Self::Values(Arc::new(copy(xs, total))),
+            },
+            Self::Nullable(xs) => {
+                if Arc::get_mut(xs).is_none() {
+                    let (mut inner, valid) = (xs.inner.clone(), xs.valid.clone());
+                    inner.reserve(total);
+                    *xs = Arc::new(Nullable {
+                        inner,
+                        valid,
+                        view: OnceLock::new(),
+                    });
+                } else if let Some(n) = Arc::get_mut(xs) {
+                    n.inner.reserve(total);
+                }
+            }
+            Self::Bytes(_) => {}
+        }
+    }
+
     /// Append every item of `other`, in place when uniquely owned.
     pub fn extend(&mut self, other: &Buffer) {
         if other.is_empty() {
@@ -836,21 +968,7 @@ impl Buffer {
             return;
         }
         self.unpack_nullable();
-        if let Self::Values(xs) = self {
-            let dst = Arc::make_mut(xs);
-            match other {
-                Self::Dense(ys) => dst.extend((0..ys.len()).map(|i| ys.item(i))),
-                Self::Values(ys) => dst.extend(ys.iter().cloned()),
-                Self::Packed(ys) => {
-                    dst.reserve(ys.data.len());
-                    dst.extend(ys.data.iter().map(|&w| ys.kind.value(w)));
-                }
-                Self::Bytes(ys) => dst.extend(ys.values()),
-                Self::Nullable(ys) => {
-                    dst.reserve(ys.len());
-                    dst.extend((0..ys.len()).map(|i| ys.item(i)));
-                }
-            }
+        if self.append_values(other) {
             return;
         }
         let mut values = Vec::with_capacity(self.len() + other.len());
@@ -960,6 +1078,74 @@ pub fn offset(i: i64, len: usize, span: Span) -> Fallible<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_allocates_the_result_once() {
+        let ints = |xs: std::ops::Range<i64>| {
+            Buffer::from(xs.map(|x| Value::Lit(Literal::Int(x))).collect::<Vec<_>>())
+        };
+        let texts =
+            |n: usize| Buffer::from(vec![Value::Lit(Literal::String("x".to_owned().into())); n]);
+        let (a, b, c) = (ints(0..100), ints(100..107), ints(107..300));
+        let joined = Buffer::join(vec![a.clone(), ints(0..0), b, c.clone(), a.clone()]);
+        let Buffer::Packed(p) = &joined else {
+            panic!("packed words")
+        };
+        assert_eq!(p.data.capacity(), 400);
+        let expected: Vec<u64> = (0..300).chain(0..100).collect();
+        assert_eq!(p.data, expected);
+        // The parts keep their own storage.
+        assert_eq!((a.len(), c.len()), (100, 193));
+
+        let boxed = texts(3);
+        let joined = Buffer::join(vec![boxed.clone(), texts(4), boxed.clone()]);
+        let Buffer::Values(xs) = &joined else {
+            panic!("boxed values")
+        };
+        assert_eq!((xs.len(), xs.capacity(), boxed.len()), (10, 10, 3));
+
+        let float = |x: f32| Buffer::dense(Lanes::F32(vec![x; 5]));
+        let shared = float(1.0);
+        let joined = Buffer::join(vec![shared.clone(), float(2.0), float(3.0)]);
+        let Buffer::Dense(d) = &joined else {
+            panic!("dense lanes")
+        };
+        let Lanes::F32(xs) = &d.lanes else {
+            panic!("binary32 lanes")
+        };
+        assert_eq!((xs.len(), xs.capacity(), shared.len()), (15, 15, 5));
+
+        // A part in another layout is boxed into the one result.
+        let joined = Buffer::join(vec![ints(0..2), texts(2), ints(2..4)]);
+        let Buffer::Values(xs) = &joined else {
+            panic!("boxed values")
+        };
+        assert_eq!((xs.len(), xs.capacity()), (6, 6));
+
+        // One part, or none with items, needs no allocation.
+        let only = Buffer::join(vec![ints(0..0), a.clone(), ints(0..0)]);
+        let (Buffer::Packed(x), Buffer::Packed(y)) = (&only, &a) else {
+            panic!("packed words")
+        };
+        assert!(Arc::ptr_eq(x, y));
+        assert!(Buffer::join(vec![ints(0..0), ints(0..0)]).is_empty());
+        assert!(Buffer::join(vec![]).is_empty());
+    }
+
+    #[test]
+    fn join_grows_a_first_part_with_one_owner() {
+        let Buffer::Packed(mut p) = Buffer::packed(Kind::Int, vec![1, 2]) else {
+            unreachable!()
+        };
+        Arc::get_mut(&mut p).unwrap().data.reserve(100);
+        let at = p.data.as_ptr();
+        let part = Buffer::packed(Kind::Int, vec![3]);
+        let joined = Buffer::join(vec![Buffer::Packed(p), part.clone(), part]);
+        let Buffer::Packed(p) = joined else {
+            panic!("packed words")
+        };
+        assert_eq!((p.data.as_ptr(), &p.data[..]), (at, &[1, 2, 3, 3][..]));
+    }
 
     #[test]
     fn numeric_lanes_preserve_bits_snapshots_and_missing_slots() {

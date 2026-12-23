@@ -278,22 +278,22 @@ fn bootstrap() {
         (
             "import a",
             "import b",
-            "SHK-I003 2:16:17 cyclic import of 'a'",
+            "b.shiki:2:8: error[SHK-I003]: cyclic import of 'a'",
         ),
         (
             "import a",
             "import a",
-            "SHK-I003 1:16:17 cyclic import of 'a'",
+            "a.shiki:2:8: error[SHK-I003]: cyclic import of 'a'",
         ),
         (
             "module main\nimport a",
             "import main",
-            "SHK-I003 1:16:20 cyclic import of 'main'",
+            "a.shiki:2:8: error[SHK-I003]: cyclic import of 'main'",
         ),
         (
             "import missing",
             "",
-            "SHK-I002 0:7:14 cannot import 'missing': not found",
+            "main.shiki:1:8: error[SHK-I002]: cannot import 'missing': not found",
         ),
     ] {
         fs::write(dir.join("main.shiki"), format!("{entry}\nfn main() {{}}\n")).unwrap();

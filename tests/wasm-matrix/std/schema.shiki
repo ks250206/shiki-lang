@@ -1,0 +1,11 @@
+import std.schema
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(schema.validate_json("{\"type\":\"integer\",\"minimum\":1}", "42")?.len())
+  println(schema.validate_json("{\"type\":\"integer\",\"minimum\":1}", "0")?.len())
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

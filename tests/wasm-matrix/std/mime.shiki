@@ -1,0 +1,10 @@
+import std.mime
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(mime.negotiate("text/html;q=0.5, application/json;q=0.9", ["text/html", "application/json"])?)
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  run()
+}

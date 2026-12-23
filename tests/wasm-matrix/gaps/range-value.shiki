@@ -1,0 +1,3 @@
+fn main() effects { Console } {
+  println((0..<3).map(fn(i: Int) { i * i }).collect())
+}

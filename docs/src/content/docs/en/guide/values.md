@@ -40,6 +40,31 @@ fn main() effects { Console } {
 (42, 43, "positive")
 ```
 
+## Slices, Spreads and Swaps
+
+A range in brackets copies part of an array or a string. Leave out one end to start at the beginning or to stop at the end. `..xs` in an array literal inserts the elements of `xs`. A list of places in parentheses assigns to all of them at once.
+
+```text title="slices.shiki"
+fn main() effects { Console } {
+  let mut xs = [10, 20, 30, 40]
+  println((xs[1..<3], xs[1..], xs[..<2], xs[..=2]))
+  println([0, ..xs[2..], 50])
+  (xs[0], xs[3]) = (xs[3], xs[0])
+  println(xs)
+}
+```
+
+```text title="Output"
+([20, 30], [20, 30, 40], [10, 20], [10, 20, 30])
+[0, 30, 40, 50]
+[40, 20, 30, 10]
+```
+
+- An upper end always says whether it is included: `..<` or `..=`. `xs[1..3]`, `xs[..]` and a range without an end outside brackets are syntax errors (`SHK-P001`). A range outside the value stops with `SHK-R003`.
+- `..e` needs an `Array[T]`, so call `collect()` on an iterator first. The elements are evaluated from left to right and the result is allocated once. A `const` cannot contain a spread (`SHK-C001`).
+- A simultaneous assignment evaluates the indices on the left, then the whole right side, and then writes from left to right. An index out of bounds stops with `SHK-R007` before anything changes. Swapping two elements does not copy an array that has no other owner.
+- The targets are `let mut` variables, their fields and their elements. The right side is a tuple of the same length (`SHK-T001` otherwise). The same variable or field cannot appear twice (`SHK-N002`). Nested groups and `(a, b) += ...` are not allowed.
+
 ## Pattern Matching and Guard Order
 
 `match` evaluates its scrutinee exactly once, then tries the arms from top to bottom. A guard (`pattern if condition`) runs only after its pattern matched and bound its names; when it is false, matching continues with the arms below on the values already taken apart. A guard below the chosen arm never runs, so it cannot trap; a guard that is reached and traps reports its own span.

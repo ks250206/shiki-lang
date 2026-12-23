@@ -1,0 +1,7 @@
+effect Ask() -> Int
+
+fn add(n: Int) -> Int effects { Ask } { Ask() + n }
+
+fn main() effects { Console } {
+  println(Ask.handle(fn() effects { Ask } { add(1) }, fn() { 41 }))
+}

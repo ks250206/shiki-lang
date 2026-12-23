@@ -133,6 +133,10 @@ static int tree_width(Slot v) {
   const char *name = v.owner->descriptor;
   return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
 }
+// The prelude records of Deque and BinaryHeap keep their items in the last field.
+static const char *queue_name(const char *name) {
+  return !strcmp(name, "@WgDeque") ? "Deque" : !strcmp(name, "@WgKeyHeap") ? "BinaryHeap" : NULL;
+}
 static int prepare_order(Counts *counts, Slot t);
 static int prepare_collection(Counts *counts, Slot v) {
   return !tree_width(v) || prepare_order(counts, v.owner->fields[0]);
@@ -197,6 +201,7 @@ static int show(Sink *file, Slot root) {
     Slot v;
     size_t i;
     const char *name;
+    int back; // from the last item to the first
   } Cursor;
   size_t cap = (size_t)depth(root) + 2;
   Cursor *stack = rt_calloc(file->counts, cap, sizeof(Cursor));
@@ -235,13 +240,40 @@ static int show(Sink *file, Slot root) {
       --top;
       continue;
     }
+    // A generator's state and the thunks of a pipeline are not data.
+    if (v.kind == RECORD && v.owner->descriptor && !strcmp(v.owner->descriptor, "@WgIter")) {
+      put_string("<iterator>", file);
+      if (!top) break;
+      --top;
+      continue;
+    }
+    if (v.kind == RECORD && v.owner->descriptor) {
+      const char *queue = queue_name(v.owner->descriptor);
+      if (queue) {
+        put_string(queue, file);
+        // A heap keeps its best item last, and displays it first.
+        c->back = !strcmp(queue, "BinaryHeap");
+        c->v = logical_field(v, v.u.len - 1);
+        continue;
+      }
+      // The word of a U64 is stored with its top bit flipped.
+      if (!strcmp(v.owner->descriptor, "@WgU64")) {
+        char text[24];
+        snprintf(text, sizeof text, "%llu",
+                 (unsigned long long)logical_field(v, 0).word ^ (1ull << 63));
+        put_string(text, file);
+        if (!top) break;
+        --top;
+        continue;
+      }
+    }
     int width = tree_width(v);
     if (width) {
       if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }
       if (!c->i) put_string(width == 2 ? "Map{" : "Set{", file);
       if (c->i < logical_len(v)) {
         if (c->i) put_string(c->i % width ? ": " : ", ", file);
-        Cursor child = {logical_field(v, c->i++), 0, NULL};
+        Cursor child = {logical_field(v, c->i++), 0, NULL, 0};
         stack[++top] = child;
         continue;
       }
@@ -343,6 +375,28 @@ static int show(Sink *file, Slot root) {
           --top;
           continue;
         }
+#ifdef SHIKI_BOOTSTRAP_TEXT
+        // One unit follows both parts: Complex(3, -4) Ohm.
+        if (v.kind == VARIANT && v.u.len == 2 &&
+            !strcmp(c->name + (*c->name == '@'), "ComplexQuantity")) {
+          Slot part = logical_field(v, 0);
+          for (size_t i = 0; i < 2; ++i) {
+            unsigned char text[384];
+            put_string(i ? ", " : "Complex(", file);
+            write_bytes(file, text,
+                        decimal_text(logical_field(logical_field(v, i), 0).word,
+                                     text, sizeof text, 0, 0));
+          }
+          put_string(") ", file);
+          put_string(strchr(part.owner->descriptor, ':') + 1, file);
+          if (!top) {
+            free(stack);
+            return 1;
+          }
+          --top;
+          continue;
+        }
+#endif
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
         if (v.kind == RECORD && *v.owner->descriptor == '<') break; // a handle
@@ -360,7 +414,7 @@ static int show(Sink *file, Slot root) {
     }
     if ((v.kind == INLINE || is_niche(v.kind) || niche_some(v)) && !c->i) {
       c->i = 1;
-      Cursor child = {project(v, 0), 0, NULL};
+      Cursor child = {project(v, 0), 0, NULL, 0};
       stack[++top] = child;
       continue;
     }
@@ -376,7 +430,7 @@ static int show(Sink *file, Slot root) {
         put_string(": ", file);
         c->name += strlen(c->name) + 1;
       }
-      Cursor child = {logical_field(v, k), 0, NULL};
+      Cursor child = {logical_field(v, c->back ? v.u.len - 1 - k : k), 0, NULL, 0};
       stack[++top] = child;
       continue;
     }
