@@ -91,7 +91,7 @@ pub fn portable(language: Language) -> Features {
 pub fn none() -> Features { portable(language(false)) }
 
 // wasm-gc, wasip1 and wasip2. The follow-up issues above turn fields on here.
-pub fn wasm() -> Features { none() }
+pub fn wasm() -> Features { portable(Language { cells: true, ..language(false) }) }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
 // of main.shiki. The empty name selects nothing, and any other name that is

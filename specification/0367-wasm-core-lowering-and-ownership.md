@@ -16,7 +16,7 @@ Wasm が 1 を使うために `native_user` を立てると、2 と 3 も有効�
 `compiler/features.shiki` の機能別の選択に置き換え、Wasm の値と資源の所有権を定める。
 
 本 ADR の変更は整理だけで、下の「WASI の操作の表」の 2 点を除き、生成結果を変えない。
-**Wasm ではまだどの機能も有効にしない。**
+**#637 の時点では Wasm のどの機能も有効にしない。** その後、#640 が `cells` を有効にした（下の「`Cell` の表現」）。
 Runtime ABI 3、Slot ABI 3、Computational Provider ABI 1、Host Provider ABI 2、Core の wire 形式、
 Stage 0 の凍結ファイルは変更しない。
 
@@ -33,7 +33,7 @@ Stage 0 の凍結ファイルは変更しない。
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
 | `features.native()` | `--target native --pipeline core` | 全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | 今は `none()` と同じ |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `cells`（#640）。他は `none()` と同じ |
 | `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 
@@ -149,11 +149,36 @@ WASI の async プログラムは `bootstrap` と `wasi` の両方を立てる�
 - `retain`、`release`、`Header`、`Slot`、`Descriptor` を Wasm に移植しない。相当する関数、フィールド、線形メモリの領域も作らない。
 - ADR 0348 の生存解析のうち、Wasm が使うのは「中断をまたいで保存する値」の集合だけである。所有・借用・非所有の区別と、辺での複製・解放は Native だけの規約である。
 - `Cell` は可変フィールドを 1 つ持つ `struct` で、複数の参照が同じ実体を指す。`$cell.take` は値を取り出してセルを空にする。Native では唯一の参照を更新関数に渡す役割もあるが、Wasm が引き継ぐのは、空のセルを読んだときの検査（[ADR 0148](0148-shared-mutable-cells.md)）だけである。
+  表現は次の「`Cell` の表現」で定める。
 - GC は後始末の時刻を保証しない。観測できる解放を GC やファイナライザーに任せない。
 
 Native は参照カウントが 1 の配列をその場で更新できる（[ADR 0272](0272-native-abi-and-ownership-conventions.md)）。
 Wasm では値の共有を実行時に判定できないため、Wasm の emitter は、エスケープしないことを自分で示せる場合を除いて
 複製する。
+
+### `Cell` の表現
+
+[#640](https://github.com/ks250206/shiki-lang/issues/640) が 3 つの出力先（`wasm-gc`、`wasm`、`wasip2`）で実装した。
+値を持つフィールドのほかに、値の有無を表すフィールドを 1 つ置く。`Int` のように `null` を持たない値でも、空のセルを区別するためである。
+
+| フィールド | 型 | 内容 |
+| --- | --- | --- |
+| 0 | `(mut i32)` | 値を持つ間は 1、空なら 0 |
+| 1 | `(mut T)`。参照は `null` を許す | 値 |
+
+| Core | 生成する処理 |
+| --- | --- |
+| `Cell.new`（`Record`） | 新しい `struct` を作る。Core の最適化は `Record` を共有も移動もしないので、評価のたびに別の実体になる |
+| `$cell.get` | 空なら `SHK-R003`。値の参照を返す |
+| `$cell.set` | 値を書き、フィールド 0 を 1 にする。空のセルにも書ける |
+| `$cell.take` | 空なら `SHK-R003`。値を取り出し、フィールド 0 を 0 に、参照を `null` にする |
+
+- 複製、引数、フィールド、配列の要素、捕捉は同じ参照を運ぶ。ほかの値は構築後に変更しないので、`get` は複製しない。
+- `update(f)` は `$cell.take`、`f` の呼び出し、`$cell.set` の順に実行する。`f` の中の `return` と `?` は `f` の値を決めるだけで、その値を 1 度だけ書き込む。
+- `f` がトラップすると、前の値には戻さず、セルは空のままになる。インタープリター、Native、JavaScript と同じ規則である（[ADR 0148](0148-shared-mutable-cells.md)）。後始末の中の `get` は `SHK-R003` でその後始末だけを終え、元のトラップは変わらない。`set` をすれば再び読める。
+- `f` は純粋なので、`update` の中から同じセルを読み書きするプログラムは `SHK-E001` になる。入れ子の `Cell` は `SHK-T007` である。
+- 値の深さは中身によらず 1 と数える。表示は中身を読まずに `<Cell>` とする。
+- `for_each` のように、プレリュードのコールバックへ `State` を渡す呼び出しは `effect_rows`（#639）が要る。`wasm-gc` の async の `main` は #638 が扱う。
 
 ### 外部の資源
 
@@ -206,9 +231,13 @@ Wasm では値の共有を実行時に判定できないため、Wasm の emitte
 - `assert` と `main` は、`Language` を全部選んでも `native.slot_assertions` と `native.executor_entry` の形にならない。
 - WASI のレコードのフィールドの行が、操作の最終の番号と一致する。`cells` を選んだ `State` と、機能を選ばない `Clock` で確かめる。
 
-今の `wasm-gc` の emitter では、15 個の例のうち 13 個がそのまま動く。`cells` は `$cell.*` の生成（#640）、
+今の `wasm-gc` の emitter では、15 個の例のうち 14 個がそのまま動く。
 `tasks` は async の `main` の入口と実行器（#638、#647）が残っている。例は各機能の代表であり、機能の全体が
 動くことを示すものではない。たとえば `U64.to_string` の `int.unsigned_text` には対応する生成がない。
+
+`crates/shiki-cli/tests/selfhost_wasm_cells.rs` は、`Cell` の同一性、書き込みの途中の失敗、`defer` と `errdefer` の順序、
+トラップを、インタープリター、Native、`wasm-gc`、`wasm`、`wasip2` で同じ期待値と照合する。合計 80 MB の配列を
+1 万個のセルに入れるループが、3 つの Wasm 出力先で 32 MiB の上限の中で終わることも確かめる。
 
 変更の前後の比較は `scripts/core_parity.py` で行う。2 つの Stage 2 で同じプログラムを変換し、
 終了コード、診断、全出力ファイルをバイト単位で比べる。両方が同じでも、出力先ごとに決めた成果物が

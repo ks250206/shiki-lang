@@ -272,6 +272,10 @@ name = "selfhost_features"
 path = "tests/selfhost_features.rs"
 
 [[test]]
+name = "selfhost_wasm_cells"
+path = "tests/selfhost_wasm_cells.rs"
+
+[[test]]
 name = "selfhost_basic"
 path = "tests/selfhost_basic.rs"
 

@@ -37,6 +37,7 @@ const VALUE_DEPTH_LIMIT: Int = 100000
 const MIN: Int = -9223372036854775808
 const PRELUDE: String = "std::wasmgc_prelude"
 const QUANTITY: String = "@quantity:"
+const EMPTY_CELL: String = "the Cell lost its value when an earlier update callback failed"
 
 pub struct Unsupported {
   pub span: ir.Span,
@@ -389,6 +390,16 @@ fn pairs(p: ir.Program, t: ir.Ty) -> Bool {
   }
 }
 
+// ADR 0148, ADR 0367. `Cell[T]` is the one type with identity: every copy of
+// the reference reaches the same struct. Field 0 is 1 while the cell holds a
+// value, and field 1 is the value.
+fn is_cell(p: ir.Program, t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Adt(id, _) => p.adts[id].item.name == "$Cell",
+    _ => false,
+  }
+}
+
 fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Table, Val), Unsupported] {
   if let ir.Ty.Tensor(dtype, _) = ty {
     if dtype == "F64" || dtype == "F32" {
@@ -479,6 +490,12 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
       let (t5, vt) = append(t, subtype(record(methods)))
       t = Table { vtables: t5.vtables.insert(key(ty), (vt, sigs)), ..t5 }
       record([env, reference(vt)])
+    },
+    ir.Ty.Adt(_, args) if is_cell(p, ty) => {
+      let (t2, x) = intern(p, t, args[0], span)?
+      t = t2
+      let slot = fn(v: Val) { FieldType { storage: Storage.SVal(v), mutable: true } }
+      Composite.CStruct([slot(Val.I32), slot(nullable(x))])
     },
     ir.Ty.Adt(id, args) => {
       match p.adts[id].shape {
@@ -600,6 +617,7 @@ fn br(d: Int) -> Array[Int] { [0x0c].concat(uleb(d)) }
 fn br_if(d: Int) -> Array[Int] { [0x0d].concat(uleb(d)) }
 fn gc(op: Int) -> Array[Int] { [0xfb].concat(uleb(op)) }
 pub fn read(t: Int, k: Int) -> Array[Int] { gc(2).concat(uleb(t)).concat(uleb(k)) }
+fn write(t: Int, k: Int) -> Array[Int] { gc(5).concat(uleb(t)).concat(uleb(k)) }
 pub fn struct_new(t: Int) -> Array[Int] { gc(0).concat(uleb(t)) }
 pub fn cast(t: Int) -> Array[Int] { gc(0x16).concat(sleb(t)) }
 pub fn array_get(t: Int) -> Array[Int] { gc(0x0b).concat(uleb(t)) }
@@ -822,6 +840,10 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
   let i = index_of(b.t, t)
   let mut ops = raw_get(0)
   match t {
+    // An opaque handle is one level, whatever it holds later.
+    _ if is_cell(b.p, t) => {
+      ops = i32c(1)
+    },
     ir.Ty.Adt(id, _) => {
       let k = match b.p.adts[id].shape {
         ir.Shape.Enum(_) => 1,
@@ -1094,6 +1116,32 @@ fn dense_op(start: Body, name: String, xs: Array[Int], result: ir.Ty) -> Body {
   put(b, [call(id)])
 }
 
+// `$cell.take` moves the value out, so a trap in the callback of `update`
+// leaves the cell empty until the next `set`, as on every other target. It
+// also drops the reference, so that an empty cell retains nothing.
+fn cell_op(start: Body, name: String, args: Array[Int], span: ir.Span) -> Body {
+  let cell = args[0]
+  let t = idx(start, cell)
+  if name == "$cell.set" {
+    let b = put(get(get(start, cell), args[1]), [write(t, 1)])
+    return put(get(b, cell), [i32c(1), write(t, 0), i32c(0)])
+  }
+  let item = match local_ty(start, cell) {
+    ir.Ty.Adt(_, ts) => value_of(start.t, ts[0]),
+    _ => Val.I32,
+  }
+  let mut b = put(get(start, cell), [read(t, 0), I32_EQZ, IF])
+  b = put(trap(b, span, "SHK-R003", EMPTY_CELL), [END])
+  b = put(get(b, cell), [read(t, 1), if is_ref(item) { AS_NON_NULL } else { [] }])
+  if name == "$cell.take" {
+    b = put(get(b, cell), [i32c(0), write(t, 0)])
+    if let Val.Ref(_, i) = item {
+      b = put(get(b, cell), [[0xd0], sleb(i), write(t, 1)])
+    }
+  }
+  b
+}
+
 fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
   let span = d.span
   let ty = d.ty
@@ -1148,6 +1196,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.CheckedRem(x, y) => {
       b = checked_div_rem(b, x, y, false, span)
+    },
+    ir.Op.Record(fs) if is_cell(b.p, ty) => {
+      b = put(get(put(b, [i32c(1)]), fs[0].1), [struct_new(index_of(b.t, ty))])
     },
     ir.Op.Record(fs) => {
       let sorted = fs.sort_by_key(fn(e: (Int, Int)) { e.0 })
@@ -1267,6 +1318,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         },
       }
       b = put(b, [i32c(-1), call(runtime_index(b.x, FRAME)), DROP])
+    },
+    ir.Op.Perform(id, args) if b.p.operations[id].item.name.starts_with("$cell.") => {
+      b = cell_op(b, b.p.operations[id].item.name, args, span)
     },
     ir.Op.Perform(id, args) => {
       if b.p.operations[id].item.name == "$dbg" {
@@ -2189,6 +2243,8 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)]))
       o = o.concat(if eq { I32_EQ } else { flat([I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END]) })
     }
+  } else if is_cell(b.p, t) {
+    return Err(unsupported(span, "comparison of a Cell"))
   } else if let ir.Ty.Adt(a, args) = t {
     let base = index_of(b.t, t)
     match b.p.adts[a].shape {
@@ -2265,6 +2321,10 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
     },
     ir.Ty.Function(_, _, _) => {
       o = text(b.x, "<function>")
+    },
+    // Printing is pure, so it never reads the value.
+    _ if is_cell(b.p, t) => {
+      o = text(b.x, "<Cell>")
     },
     ir.Ty.Adt(a, args) => {
       let label = tree_label(b, t)
