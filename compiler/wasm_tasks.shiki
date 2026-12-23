@@ -17,7 +17,7 @@ module wasm_tasks
 // pollables or the timer, whichever is first, and calls `ready`. An operation
 // of #647 parks with `park` and is woken by `notify`, like a channel.
 
-import wasm_code.{Val, uleb, sleb, le64, enc_val, enc_vals, func_type, i32c, i64c, call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, array_get, array_set, array_new_default, array_copy, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_GE_U, I64_LT_S, I64_GT_S, I64_ADD, I32_WRAP, flat}
+import wasm_code.{Val, uleb, sleb, le64, enc_val, enc_vals, func_type, i32c, i64c, call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, array_get, array_set, array_new_default, array_copy, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQ, I64_GE_U, I64_LT_S, I64_GT_S, I64_ADD, I32_WRAP, flat}
 
 // The fields of a task. The group of a task is the children it spawned last:
 // `INDEX`, `HEAD`, `LAUNCHED`, `WINNER` and `FAILED` count from `BASE`.
@@ -59,6 +59,10 @@ const DEAD: Int = 29
 // A group of its children was started, and has ended.
 const WAITING: Int = 30
 const SETTLED: Int = 31
+const DEPTH: Int = 32
+// What it trapped with: on WASI a `fault`, and in the JavaScript host the
+// number of one, or 0. Only a parent that fails with it reports it.
+const FAULT: Int = 33
 
 const HELD: Int = 0
 const READY: Int = 1
@@ -90,11 +94,20 @@ const LONG_DURATION: Int = 5
 const CLOSED: Int = 6
 const CAPACITY: Int = 7
 
-// Requests to the `trap` import of the JavaScript host around one poll: keep
-// a copy of the recorded trap, go back to the copy, and drop the copy.
-pub const SAVE_TRAP: Int = -2
-pub const RESTORE_TRAP: Int = -3
-pub const KEEP_TRAP: Int = -4
+// Requests to the `trap` import of the JavaScript host. A poll starts without
+// a recorded trap (BEGIN) and leaves the one from before it (END). Between
+// them STORE keeps the trap of the poll under a number. REPORT makes it the
+// recorded trap unless there is one already, and FORGET drops it.
+pub const BEGIN_TRAP: Int = -2
+pub const END_TRAP: Int = -3
+pub const STORE_TRAP: Int = -4
+pub const REPORT_TRAP: Int = -5
+pub const FORGET_TRAP: Int = -6
+// The same record of a WASI module: the word at 124 says that there is one,
+// these words are its site and values, and global 0 is its text.
+const TRAPPED: Int = 124
+const SITE: Int = 20
+const VALUES: Array[Int] = [40, 48, 56]
 
 // The globals from `Host.globals`.
 const CURRENT: Int = 0
@@ -105,7 +118,9 @@ const NOW: Int = 4
 const PROBLEM: Int = 5
 pub const NUMBER: Int = 6
 pub const PAYLOAD: Int = 7
-pub const GLOBALS: Int = 8
+// The last number given to a fault.
+const FAULTS: Int = 8
+pub const GLOBALS: Int = 9
 
 // The fields of a channel and of one of its waiters.
 const ITEMS: Int = 0
@@ -139,7 +154,8 @@ pub fn step(h: Host) -> Int { h.types + 3 }
 pub fn channel(h: Host) -> Int { h.types + 4 }
 fn slots(h: Host) -> Int { h.types + 5 }
 fn waiter(h: Host) -> Int { h.types + 6 }
-pub const TYPES: Int = 7
+fn fault(h: Host) -> Int { h.types + 7 }
+pub const TYPES: Int = 8
 
 fn mutable(v: Val) -> Array[Int] { enc_val(v).push(1) }
 
@@ -147,8 +163,8 @@ fn mutable(v: Val) -> Array[Int] { enc_val(v).push(1) }
 pub fn types(h: Host) -> Array[Int] {
   let some = Val.Ref(true, task(h))
   let mut fields: Array[Array[Int]] = []
-  for k in 0..=SETTLED {
-    let v = if k == POLL || k == STATE { Val.AnyStruct } else if k == STEP { Val.Ref(true, step(h)) } else if [PARENT, NEXT, LATER].contains(k) { some } else if [AT, UNTIL, DEADLINE].contains(k) { Val.I64 } else if k == KIDS { Val.Ref(true, kids(h)) } else if k == FIRST || k == LAST { Val.Ref(true, chunk(h)) } else if k == WAITS { Val.Ref(true, channel(h)) } else { Val.I32 }
+  for k in 0..=FAULT {
+    let v = if k == POLL || k == STATE { Val.AnyStruct } else if k == STEP { Val.Ref(true, step(h)) } else if [PARENT, NEXT, LATER].contains(k) { some } else if k == FAULT && h.wasi { Val.Ref(true, fault(h)) } else if [AT, UNTIL, DEADLINE, FAULT].contains(k) { Val.I64 } else if k == KIDS { Val.Ref(true, kids(h)) } else if k == FIRST || k == LAST { Val.Ref(true, chunk(h)) } else if k == WAITS { Val.Ref(true, channel(h)) } else { Val.I32 }
     fields = fields.push(mutable(v))
   }
   let i = mutable(Val.I32)
@@ -161,6 +177,7 @@ pub fn types(h: Host) -> Array[Int] {
     [0x5f, 5], mutable(Val.Ref(true, slots(h))), i, i, i, mutable(Val.Ref(true, waiter(h))),
     [0x5e], mutable(Val.AnyStruct),
     [0x5f, 2], enc_val(some), [0], mutable(Val.Ref(true, waiter(h))),
+    [0x5f, 5], mutable(Val.I32), mutable(Val.I64), mutable(Val.I64), mutable(Val.I64), mutable(Val.Ref(true, h.string)),
   ])
 }
 
@@ -168,7 +185,7 @@ pub fn globals(h: Host) -> Array[Int] {
   let nil = fn(i: Int) { flat([enc_val(Val.Ref(true, i)), [1, 0xd0], sleb(i), END]) }
   let link = nil(task(h))
   let int = flat([[0x7e, 1], i64c(0), END])
-  flat([link, link, link, link, int, [0x7f, 1], i32c(0), END, int, [0x6b, 1, 0xd0, 0x6b], END])
+  flat([link, link, link, link, int, [0x7f, 1], i32c(0), END, int, [0x6b, 1, 0xd0, 0x6b], END, int])
 }
 
 // ---- instructions ----------------------------------------------------------
@@ -217,7 +234,7 @@ fn on(h: Host, name: String, t: Array[Int]) -> Array[Int] { run(h, name, [t, AS_
 
 // In the order of `functions`.
 const NAMES: Array[String] = [
-  "fresh", "current", "clear", "spawn", "each", "ready", "disarm", "arm", "unregister", "start", "launch",
+  "fresh", "current", "clear", "spawn", "each", "ready", "disarm", "precedes", "arm", "unregister", "start", "launch",
   "stop", "cancel", "finish", "complete", "advance", "sink", "write", "show", "run", "suspended", "fire",
   "idle", "wake", "turn", "outcome", "wait", "block", "sleep", "state", "error", "before", "after",
   "park", "notify", "channel", "send", "recv", "close"
@@ -236,6 +253,22 @@ pub fn functions(h: Host) -> Array[Function] {
   let me = flat([call(index(h, "current"))])
   let now = global(h, NOW)
   let ended = fn(t: Array[Int]) { equal(field(h, t, PHASE), SETTLED_PHASE) }
+  // A time that would not fit is the end of time.
+  let later = fn(ms: Array[Int]) {
+    let sum = flat([now, ms, I64_ADD])
+    flat([sum, i64c(9223372036854775807), sum, i64c(0), I64_LT_S, I32_EQZ, [0x1b]])
+  }
+  let request = fn(id: Int, x: Array[Int]) { flat([i32c(id), x, i64c(0), i64c(0), call(h.trap)]) }
+  let forget = fn(t: Array[Int]) { if h.wasi { [] } else { request(FORGET_TRAP, field(h, t, FAULT)) } }
+  let mut report: Array[Int] = []
+  if h.wasi {
+    let of = fn(k: Int) { field(h, b, FAULT).concat(read(fault(h), k)) }
+    report = flat([i32c(TRAPPED), i32c(1), [0x36, 2, 0], i32c(SITE), of(0), [0x36, 2, 0], of(4), gset(0)])
+    for (k, address) in VALUES.iter().enumerate() { report = report.concat(flat([i32c(address), of(k + 1), [0x37, 3, 0]])) }
+    report = when(flat([i32c(TRAPPED), [0x28, 2, 0], I32_EQZ]), report)
+  } else {
+    report = request(REPORT_TRAP, field(h, b, FAULT))
+  }
   let mut out: Array[Function] = []
   let define = fn(params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], ops: Array[Array[Int]]) {
     Function { name: "", params, results, locals, code: flat(ops).concat(END) }
@@ -255,6 +288,7 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // clear: drop the children of the last group with their results.
   out = out.push(define([one], [], [], [
+    when(flat([field(h, a, FAILED), i32c(0), [0x4e]]), flat([forget(child(h, a, field(h, a, FAILED))), mark(h, a, FAILED, -1)])),
     set(h, a, KIDS, nil(kids(h))), mark(h, a, COUNT, 0), mark(h, a, BASE, 0), mark(h, a, WAITING, 0), mark(h, a, SETTLED, 0),
   ]))
 
@@ -269,7 +303,7 @@ pub fn functions(h: Host) -> Array[Function] {
     ])),
     run(h, "fresh", []), lset(4),
     set(h, raw_get(4), POLL, a), set(h, raw_get(4), STATE, b), set(h, raw_get(4), STEP, c), set(h, raw_get(4), PARENT, d),
-    set(h, raw_get(4), INDEX, size(h, d)),
+    set(h, raw_get(4), INDEX, size(h, d)), set(h, raw_get(4), DEPTH, plus(field(h, d, DEPTH), 1)),
     field(h, d, KIDS), field(h, d, COUNT), raw_get(4), array_set(kids(h)),
     set(h, d, COUNT, plus(field(h, d, COUNT), 1)),
   ]))
@@ -299,10 +333,24 @@ pub fn functions(h: Host) -> Array[Function] {
     b, lset(2), field(h, b, LATER), lset(1), br(0), END, END,
   ]))
 
-  // arm(task, at): after every timer of the same time.
+  // precedes(a, b): whether `a` stands before `b` in the tree of tasks, where
+  // a parent comes before its children and they are in argument order.
+  let up = fn(k: Int) { flat([field(h, raw_get(k), PARENT), lset(k)]) }
+  out = out.push(define([some, some], [i], [], [
+    while_(flat([field(h, b, DEPTH), field(h, a, DEPTH), I32_LT_U]), up(0)),
+    when(flat([a, b, REF_EQ]), flat([i32c(0), RETURN])),
+    while_(flat([field(h, a, DEPTH), field(h, b, DEPTH), I32_LT_U]), up(1)),
+    when(flat([a, b, REF_EQ]), flat([i32c(1), RETURN])),
+    while_(zero(flat([field(h, a, PARENT), field(h, b, PARENT), REF_EQ])), up(0).concat(up(1))),
+    field(h, a, INDEX), field(h, b, INDEX), I32_LT_U,
+  ]))
+
+  // arm(task, at): timers of the same time fire in the order of the tree, so
+  // that `select` prefers the first argument (ADR 0289).
+  let sooner = flat([field(h, c, AT), b, I64_LT_S, field(h, c, AT), b, I64_EQ, c, a, call(index(h, "precedes")), I32_AND, I32_OR])
   out = out.push(define([one, int], [], [(2, some)], [
     set(h, a, AT, b), global(h, TIMERS), lset(2),
-    BLOCK, LOOP, empty(c), br_if(1), field(h, c, AT), b, I64_GT_S, br_if(1),
+    BLOCK, LOOP, empty(c), br_if(1), zero(sooner), br_if(1),
     c, lset(3), field(h, c, LATER), lset(2), br(0), END, END,
     set(h, a, LATER, c),
     choose(empty(d), assign(h, TIMERS, a), set(h, d, LATER, a)),
@@ -324,7 +372,6 @@ pub fn functions(h: Host) -> Array[Function] {
   ]))
 
   // start: begin the group that the task waits for.
-  let due = flat([now, field(h, a, DEADLINE), I64_ADD])
   out = out.push(define([one], [], [], [
     mark(h, a, PHASE, STARTED_PHASE),
     when(zero(size(h, a)), on(h, "finish", a).concat(RETURN)),
@@ -334,8 +381,7 @@ pub fn functions(h: Host) -> Array[Function] {
         when(flat([field(h, a, DEADLINE), i64c(0), I64_LT_S]), mark(h, a, ERROR, NEGATIVE_TIMEOUT)),
         on(h, "stop", a), RETURN,
       ])),
-      // A sum that wraps is negative: such a deadline never comes.
-      set(h, a, DEADLINE, flat([due, i64c(9223372036854775807), due, i64c(0), I64_LT_S, I32_EQZ, [0x1b]])),
+      set(h, a, DEADLINE, later(field(h, a, DEADLINE))),
       a, field(h, a, DEADLINE), call(index(h, "arm")),
     ])),
     on(h, "launch", a),
@@ -378,12 +424,15 @@ pub fn functions(h: Host) -> Array[Function] {
     when(equal(field(h, a, STATUS), PARKED), on(h, "ready", a)),
   ]))
 
-  // complete(task, failed)
+  // complete(task, failed): the parent keeps the fault of the first failed
+  // child in argument order.
   let p = c
   out = out.push(define([one, i], [], [(1, some)], [
     mark(h, a, STATUS, DONE), on(h, "clear", a), field(h, a, PARENT), lset(2),
     set(h, p, LIVE, plus(field(h, p, LIVE), -1)),
-    when(flat([b, field(h, p, FAILED), field(h, a, INDEX), I32_LT_U, I32_EQZ, I32_AND]), set(h, p, FAILED, field(h, a, INDEX))),
+    when(b, choose(flat([field(h, p, FAILED), field(h, a, INDEX), I32_LT_U]), forget(a), flat([
+      when(flat([field(h, p, FAILED), i32c(0), [0x4e]]), forget(child(h, p, field(h, p, FAILED)))), set(h, p, FAILED, field(h, a, INDEX)),
+    ]))),
     when(zero(field(h, p, STOPPED)), choose(b, mark(h, p, STOPPED, 1),
       choose(equal(field(h, p, KIND), SELECT), set(h, p, WINNER, field(h, a, INDEX)).concat(mark(h, p, STOPPED, 1)),
         when(flat([equal(field(h, p, KIND), TIMEOUT), now, field(h, p, DEADLINE), I64_LT_S, I32_EQZ, I32_AND]), mark(h, p, ERROR, TIMED_OUT))))),
@@ -435,7 +484,8 @@ pub fn functions(h: Host) -> Array[Function] {
   ]))
 
   // run: poll a ready task once. A cancelled task runs its cleanups. What
-  // they trap with is not reported, like on Native, and hides no other trap.
+  // they trap with is not reported, like on Native. Any other trap stays with
+  // its task until the parent fails with it: a loser hides no later trap.
   let failed = raw_get(3)
   let tag = raw_get(4)
   let asked = raw_get(11)
@@ -443,21 +493,23 @@ pub fn functions(h: Host) -> Array[Function] {
   let mut restore: Array[Int] = []
   let mut keep: Array[Int] = []
   if h.wasi {
-    for (k, address) in [20, 124].iter().enumerate() {
+    for (k, address) in [SITE, TRAPPED].iter().enumerate() {
       save = save.concat(flat([i32c(address), [0x28, 2, 0], lset(5 + k)]))
       restore = restore.concat(flat([i32c(address), raw_get(5 + k), [0x36, 2, 0]]))
     }
-    for (k, address) in [40, 48, 56].iter().enumerate() {
+    for (k, address) in VALUES.iter().enumerate() {
       save = save.concat(flat([i32c(address), [0x29, 3, 0], lset(7 + k)]))
       restore = restore.concat(flat([i32c(address), raw_get(7 + k), [0x37, 3, 0]]))
     }
-    save = save.concat(flat([gget(0), lset(10)]))
+    save = save.concat(flat([gget(0), lset(10), i32c(TRAPPED), i32c(0), [0x36, 2, 0]]))
     restore = restore.concat(flat([raw_get(10), gset(0)]))
+    let mut words = flat([i32c(SITE), [0x28, 2, 0]])
+    for address in VALUES { words = words.concat(flat([i32c(address), [0x29, 3, 0]])) }
+    keep = set(h, a, FAULT, flat([words, gget(0), struct_new(fault(h))]))
   } else {
-    let request = fn(id: Int) { flat([i32c(id), i64c(0), i64c(0), i64c(0), call(h.trap)]) }
-    save = request(SAVE_TRAP)
-    restore = request(RESTORE_TRAP)
-    keep = request(KEEP_TRAP)
+    save = request(BEGIN_TRAP, i64c(0))
+    restore = request(END_TRAP, i64c(0))
+    keep = flat([assign(h, FAULTS, flat([global(h, FAULTS), i64c(1), I64_ADD])), set(h, a, FAULT, global(h, FAULTS)), request(STORE_TRAP, field(h, a, FAULT))])
   }
   let first = flat([field(h, a, STARTED), IF_I32, i32c(0), ELSE, field(h, a, INDEX), END, I64_EXTEND_S])
   out = out.push(define([one], [], [(1, some), (3, i), (2, i), (3, int), (1, Val.Ref(true, h.string)), (1, i)], [
@@ -470,7 +522,7 @@ pub fn functions(h: Host) -> Array[Function] {
     END, END,
     i32c(-3), c, I32_SUB, call(h.frame), DROP,
     assign(h, CURRENT, b), mark(h, a, DEAD, 0),
-    choose(field(h, a, CANCELLED), restore, keep),
+    when(flat([failed, field(h, a, CANCELLED), I32_EQZ, I32_AND]), keep), restore,
     when(flat([asked, failed, I32_OR, tag, i32c(2), I32_LT_U, I32_OR]), flat([
       on(h, "unregister", a), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
     ])),
@@ -522,10 +574,11 @@ pub fn functions(h: Host) -> Array[Function] {
   ]))
 
   // outcome: consume the group. The first failed child in argument order
-  // fails its parent, with the trap that is already recorded.
-  out = out.push(define([one], [int], [], [
+  // fails its parent with its fault. A trap that already unwinds the parent
+  // came first and stays.
+  out = out.push(define([one], [int], [(1, some)], [
     mark(h, a, WAITING, 0), mark(h, a, SETTLED, 1), mark(h, a, PHASE, COLLECTING),
-    when(flat([field(h, a, FAILED), i32c(0), [0x4e]]), on(h, "clear", a).concat(THROW0)),
+    when(flat([field(h, a, FAILED), i32c(0), [0x4e]]), flat([child(h, a, field(h, a, FAILED)), lset(1), report, on(h, "clear", a), THROW0])),
     when(field(h, a, ERROR), flat([assign(h, PROBLEM, field(h, a, ERROR)), on(h, "clear", a), i64c(-1), RETURN])),
     field(h, a, WINNER), I64_EXTEND_S,
   ]))
@@ -546,7 +599,8 @@ pub fn functions(h: Host) -> Array[Function] {
       when(equal(field(h, c, KIND), BATCH), set(h, c, BASE, field(h, c, COUNT)).concat(mark(h, c, SETTLED, 0))),
       a, RETURN,
     ])),
-    when(field(h, c, SETTLED).concat(batch).concat(I32_AND), on(h, "clear", c)),
+    // The group before this one, which stays when `Task.all` has no items.
+    when(field(h, c, SETTLED), on(h, "clear", c)),
     when(flat([batch, size(h, c), b, I32_WRAP, I32_LT_U, I32_AND]), i64c(0).concat(RETURN)),
     when(zero(size(h, c)), i64c(0).concat(RETURN)),
     configure, i64c(-2),
@@ -556,6 +610,7 @@ pub fn functions(h: Host) -> Array[Function] {
   // this stack, together with every other task that is ready meanwhile.
   out = out.push(define([int, int], [int], [(1, some)], [
     me, lset(2),
+    when(field(h, c, SETTLED), on(h, "clear", c)),
     when(zero(size(h, c)), i64c(0).concat(RETURN)),
     configure, mark(h, c, STATUS, BLOCKED),
     choose(field(h, c, CANCELLED), on(h, "stop", c), on(h, "start", c)),
@@ -574,7 +629,7 @@ pub fn functions(h: Host) -> Array[Function] {
     when(flat([field(h, b, UNTIL), i64c(0), I64_LT_S]), flat([
       when(flat([a, i64c(0), I64_LT_S]), fail(NEGATIVE_DURATION)),
       when(flat([a, i64c(10000), I64_GT_S]), fail(LONG_DURATION)),
-      set(h, b, UNTIL, flat([now, a, I64_ADD])),
+      set(h, b, UNTIL, later(a)),
     ])),
     when(flat([now, field(h, b, UNTIL), I64_LT_S]), i64c(-2).concat(RETURN)),
     set(h, b, UNTIL, i64c(-1)), i64c(0),

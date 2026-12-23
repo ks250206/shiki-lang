@@ -15,8 +15,10 @@ pub struct State {
   pub coroutine: Bool,
   pub points: Array[Point],
   pub ret: Int,
-  pub cleanups: Array[(Int, Bool)],
-  pub handlers: Array[(Array[(Int, Bool)], Array[Int], Int)],
+  // Each cleanup, whether it is an `errdefer`, and how many locals it can
+  // name: those that were bound when it was registered.
+  pub cleanups: Array[(Int, Bool, Int)],
+  pub handlers: Array[(Array[(Int, Bool, Int)], Array[Int], Int)],
   pub jobs: Array[mono.Job],
   pub blocks: Array[ir.Block],
   pub current: Int,

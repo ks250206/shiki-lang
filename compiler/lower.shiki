@@ -208,7 +208,7 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
   let mut s = initial
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
-    let (id, err) = s.cleanups[i]
+    let (id, err, _) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
     if fault || !err { s = cleanup(cx, s, id)? }
   }
@@ -220,7 +220,7 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
 fn open_traversal(cx: Context, s: State, at: ir.Span) -> Result[State, Problem] {
   let (s, value) = iter_op(cx, s, at, "open", [], Ty.Int)?
   let hidden = Binding { key: TRAVERSAL, ty: Ty.Int, mutable: false, value }
-  Ok(State { cleanups: s.cleanups.push((-1 - s.locals.len(), false)), locals: s.locals.push(hidden), ..s })
+  Ok(State { cleanups: s.cleanups.push((-1 - s.locals.len(), false, s.locals.len() + 1)), locals: s.locals.push(hidden), ..s })
 }
 
 fn traverse(cx: Context, s: State, at: ir.Span, name: String, traversal: Int) -> Result[State, Problem] {
@@ -242,14 +242,17 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
   let mut s = initial
   let mut want: Option[Int] = None
   if !s.cleanups.is_empty() {
+    let (last, _, named) = s.cleanups[s.cleanups.len() - 1]
+    // A handler reads the carried locals and those that a cleanup can name.
+    // Two paths share it only when both have the same values: the traversal
+    // of one arm of an `if` does not dominate the other arm.
     let mut snapshot: Array[Int] = []
-    for i in cfg.carried(s) { snapshot = snapshot.push(s.locals[i].value) }
+    for (i, local) in s.locals.iter().enumerate() { if local.mutable || s.coroutine || i < named { snapshot = snapshot.push(local.value) } }
     for (active, values, handler) in s.handlers {
       if active == s.cleanups && values == snapshot { want = Some(handler) }
     }
     if want.is_none() {
       let h = s.blocks.len()
-      let last = s.cleanups[s.cleanups.len() - 1].0
       let extent = if last < 0 { at } else { site(cx, last) }
       let start = cfg.block(State { current: h, ..s }, extent, [])
       let done = cfg.finish(unwind(cx, start, 0, true)?, extent, Exit.Resume)
@@ -808,14 +811,14 @@ fn check_clauses(cx: Context, initial: State, k: Clauses) -> Result[State, Probl
 
 fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
   let tag = variant(cx, ty, "Err")
-  if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool)) { c.1 }) {
+  if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool, Int)) { c.1 }) {
     return unwind(cx, initial, depth, false)
   }
   let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
   let mut s = start
   while s.cleanups.len() > depth {
     let i = s.cleanups.len() - 1
-    let (id, err) = s.cleanups[i]
+    let (id, err, _) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
     if err {
       let extent = site(cx, id)
@@ -1268,7 +1271,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Ok(State { locals, ..s })
     },
     Statement.Defer(_) if suspends_in(cx, s, id) => Err(coro_reject(at, "await in a cleanup")),
-    Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
+    Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err, s.locals.len())), ..s }),
     Statement.Yield => match cx.co {
       Some(co) => yield_point(cx, co, s, id, c[0]),
       None => Err(hir.reject(at, "statement")),
@@ -4947,7 +4950,7 @@ fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Re
   let g = match co.gen { Some(g) => g, None => return Err(coro_reject(at, "yield")) }
   // Without `closing`, a dropped iterator never resumes its frame, so a
   // registered cleanup would be skipped silently. Reject instead.
-  if let Some((c, _)) = initial.cleanups.get(0) && co.cursor < 0 {
+  if let Some((c, _, _)) = initial.cleanups.get(0) && co.cursor < 0 {
     return Err(hir.reject(site(cx, c), "defer across yield in a Native generator"))
   }
   let (s, v) = expr(cx, initial, value)?
@@ -5415,7 +5418,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Block => return body(cx, initial, at, c),
     ExprKind.Unary(op) if (op == "defer" || op == "errdefer") && suspends_in(cx, initial, id) => return Err(coro_reject(at, "await in a cleanup")),
-    ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
+    ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer", initial.locals.len())), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
     ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.library => return library_number(cx, initial, at, w, x),
     ExprKind.Lit(lexer.Literal.Narrow(w, x)) if w != "F32" && cx.p.table.library => return literal(initial, at, lexer.Literal.Float(x)),

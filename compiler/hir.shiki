@@ -101,7 +101,9 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
   let mut ids: Map[Int, Int] = Map.new()
   let mut arenas: Map[Int, Array[ast.Expr]] = Map.new()
   let deps = linked(c.g, 0, [0])
-  let order = if [PRELUDE, "<prelude>"].contains(c.g.modules.last().unwrap().path) { deps.push(c.g.modules.len() - 1) } else { deps }
+  // No module imports the preludes, which come last. Wasm can have both.
+  let mut order = deps
+  for (i, m) in c.g.modules.iter().enumerate() { if m.path == PRELUDE || m.path == "<prelude>" { order = order.push(i) } }
   for home in order {
     let m = c.g.modules[home]
     // Restore checked Owner[T].member(...) and f[2](...) calls. Only

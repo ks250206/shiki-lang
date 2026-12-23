@@ -1,0 +1,21 @@
+// The nested task wakes the receiver and fails. The receiver was ready first
+// and wins, so the failure of the loser is never reported. The later one is.
+async fn bad(q: Channel[Int]) -> Int effects { Async, Clock } {
+  await Task.sleep(1)
+  let _ = await Channel.send(q, 1)
+  assert 5 == 6
+  0
+}
+async fn nested(q: Channel[Int]) -> Int effects { Async, Clock } {
+  match await Task.timeout(100, bad(q)) { Ok(v) => v, Err(_) => -1 }
+}
+async fn receiver(q: Channel[Int]) -> Int effects { Async } {
+  match await Channel.recv(q) { Ok(Some(v)) => v, _ => -2 }
+}
+fn zero() -> Int { 0 }
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let q: Channel[Int] = await Channel.new[Int](1)?
+  println(await Task.select(nested(q), receiver(q)))
+  println(1 / zero())
+  Ok(())
+}
