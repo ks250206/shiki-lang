@@ -160,8 +160,8 @@ pub fn translate(source: &mut String) -> Fallible<()> {
             edits.push((pos, pos, "\"POST\",".to_owned()));
             continue;
         }
-        // Stage 0 has no Deque.from. Read the array through its iterator,
-        // which infers the element type (ADR 0359).
+        // Stage 0 has no Deque.from. `[].concat` accepts only an array and
+        // infers its element type (ADR 0359).
         if owner == "Deque" && member == "from" && !receiver && word(dot + 2) == "(" {
             let args = dot + 2;
             if declares_deque {
@@ -174,7 +174,11 @@ pub fn translate(source: &mut String) -> Fallible<()> {
                     "Deque.from expects one array",
                 ));
             }
-            edits.push((t.span.start, tokens[args].span.end, "((".to_owned()));
+            edits.push((
+                t.span.start,
+                tokens[args].span.end,
+                "([].concat(".to_owned(),
+            ));
             edits.push((
                 tokens[list_end(args)].span.start,
                 tokens[end[args]].span.end,

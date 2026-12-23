@@ -583,24 +583,26 @@ pub fn string_to_f64(s: String) -> Option[F64] {
   }
 }
 
-pub fn string_pad_start(s: String, width: Int, fill: Char) -> String {
-  let mut out = s
-  let mut k = s.len()
-  while k < width {
-    out = char_to_string(fill) + out
-    k += 1
+// `n` copies of `fill`. Doubling copies O(n) bytes in total, where adding
+// one character at a time copies O(n^2).
+fn filling(fill: Char, n: Int) -> String {
+  let mut out = ""
+  let mut unit = char_to_string(fill)
+  let mut left = n
+  while left > 0 {
+    if left % 2 == 1 { out = out + unit }
+    left = left / 2
+    if left > 0 { unit = unit + unit }
   }
   out
 }
 
+pub fn string_pad_start(s: String, width: Int, fill: Char) -> String {
+  filling(fill, width - s.len()) + s
+}
+
 pub fn string_pad_end(s: String, width: Int, fill: Char) -> String {
-  let mut out = s
-  let mut k = s.len()
-  while k < width {
-    out = out + char_to_string(fill)
-    k += 1
-  }
-  out
+  s + filling(fill, width - s.len())
 }
 
 // ---- Option and Result -----------------------------------------------------
@@ -947,7 +949,7 @@ fn tree_put[K, V](t: WgTree[K, V], k: K, v: V) -> WgTree[K, V] {
   match t {
     WgEmpty => node(k, v, t, t),
     WgNode(_, _, x, y, l, r) => {
-      let d = intrinsic_value_cmp(k, x)
+      let d = intrinsic_value_key(k, x)
       if d < 0 { balance(x, y, tree_put(l, k, v), r) }
       else if d > 0 { balance(x, y, l, tree_put(r, k, v)) }
       else { node(x, v, l, r) }
@@ -959,7 +961,7 @@ fn tree_get[K, V](t: WgTree[K, V], k: K) -> Option[V] {
   match t {
     WgEmpty => None,
     WgNode(_, _, x, y, l, r) => {
-      let d = intrinsic_value_cmp(k, x)
+      let d = intrinsic_value_key(k, x)
       if d < 0 { tree_get(l, k) } else if d > 0 { tree_get(r, k) } else { Some(y) }
     },
   }
@@ -979,7 +981,7 @@ fn tree_remove[K, V](t: WgTree[K, V], k: K) -> WgTree[K, V] {
   match t {
     WgEmpty => t,
     WgNode(_, _, x, y, l, r) => {
-      let d = intrinsic_value_cmp(k, x)
+      let d = intrinsic_value_key(k, x)
       if d < 0 { return balance(x, y, tree_remove(l, k), r) }
       if d > 0 { return balance(x, y, l, tree_remove(r, k)) }
       if size(l) == 0 { return r }
@@ -2384,16 +2386,43 @@ pub fn array_sorted_desc[T](xs: Array[T]) -> Array[T] {
   merge_sort(xs, fn(a: T, b: T) { intrinsic_value_cmp(b, a) })
 }
 
-// Stage 2 lowers a call of `value_order` to the `cmp` method of the type,
-// for elements whose `Ord` impl is not derived.
-fn value_order[T](a: T, b: T) -> Int { intrinsic_value_cmp(a, b) }
-
-pub fn array_sorted_custom[T](xs: Array[T]) -> Array[T] {
-  merge_sort(xs, fn(a: T, b: T) { value_order(a, b) })
+// Stage 2 lowers `intrinsic_value_cmp` by the type of its operands, so that a
+// handwritten `Ord` impl and `order.Reverse` apply at every depth. These two
+// compare the parts of a sequence with it.
+fn array_order[T](a: Array[T], b: Array[T]) -> Int {
+  let n = int_min(a.len(), b.len())
+  for i in 0..<n {
+    let d = intrinsic_value_cmp(a[i], b[i])
+    if d != 0 { return d }
+  }
+  intrinsic_value_cmp(a.len(), b.len())
 }
 
-pub fn array_sorted_desc_custom[T](xs: Array[T]) -> Array[T] {
-  merge_sort(xs, fn(a: T, b: T) { value_order(b, a) })
+fn option_order[T](a: Option[T], b: Option[T]) -> Int {
+  match a {
+    Some(x) => match b { Some(y) => intrinsic_value_cmp(x, y), None => 1 },
+    None => if option_is_some(b) { -1 } else { 0 },
+  }
+}
+
+// A derived `Ord` over a type that needs one of the orders above. Stage 2
+// expands `intrinsic_value_cmp` here one level, in each instance.
+fn derived_order[T](a: T, b: T) -> Int { intrinsic_value_cmp(a, b) }
+
+// The order of `Map` and `Set` keys (ADR 0104): by the names of variants and
+// fields, not by `Ord`. Where that differs from the order of declaration,
+// Stage 2 lowers `intrinsic_value_key` to a call of `canonical_key_order`,
+// and in there expands it one level by the type of its operands.
+pub fn intrinsic_value_key[T](a: T, b: T) -> Int { 0 }
+fn canonical_key_order[T](a: T, b: T) -> Int { intrinsic_value_key(a, b) }
+
+fn array_key_order[T](a: Array[T], b: Array[T]) -> Int {
+  let n = int_min(a.len(), b.len())
+  for i in 0..<n {
+    let d = intrinsic_value_key(a[i], b[i])
+    if d != 0 { return d }
+  }
+  intrinsic_value_cmp(a.len(), b.len())
 }
 
 pub fn deque_from[T](xs: Array[T]) -> WgDeque[T] { WgDeque { items: xs } }
@@ -2421,14 +2450,14 @@ pub fn iter_to_sorted_map[K, V](it: WgIter[(K, V)]) -> WgOr[WgMap[K, V]] { map_f
 // The sort is stable and brings equal keys together, so that each group
 // grows in one unshared array and keeps the order of its elements.
 fn group_pairs[K, T](pairs: Array[(K, T)]) -> WgOr[WgMap[K, Array[T]]] {
-  let sorted = merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) })
+  let sorted = merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_key(a.0, b.0) })
   let n = sorted.len()
   let mut out: WgMap[K, Array[T]] = WgMap { root: WgEmpty }
   let mut i = 0
   while i < n {
     let key = sorted[i].0
     let mut group: Array[T] = []
-    while i < n && intrinsic_value_cmp(sorted[i].0, key) == 0 {
+    while i < n && intrinsic_value_key(sorted[i].0, key) == 0 {
       group = group.push(sorted[i].1)
       i += 1
     }

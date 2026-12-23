@@ -150,10 +150,12 @@ intrinsics! {
     StrBytes = "str.bytes"(String, Int, Int) -> String, alloc;
     StrUpper = "str.upper"(String) -> String, alloc;
     StrLower = "str.lower"(String) -> String, alloc;
-    // Structural equality, the total order of `Map` and `Set` keys, and the
+    // Structural equality, the total order by declaration, that of `Map` and
+    // `Set` keys by the names of variants and fields (ADR 0104), and the
     // top-level text of `print` for any value without functions.
     ValueEq = "value.eq"(Any, Any) -> Bool;
     ValueCmp = "value.cmp"(Any, Any) -> Int;
+    ValueKey = "value.key"(Any, Any) -> Int;
     ValueText = "value.text"(Any) -> String, alloc;
     // Whether a container holding the operand, one level deeper, stays
     // within `VALUE_DEPTH_LIMIT` (`SHK-R005`), for any type: a function
@@ -373,6 +375,7 @@ impl Intrinsic {
                 | ValueText
                 | ValueEq
                 | ValueCmp
+                | ValueKey
                 | ValueNests
                 | TrapText
                 | StrBytes

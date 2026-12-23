@@ -402,15 +402,16 @@ impl Body<'_> {
                 let take = self.take();
                 self.put([Call(take)]);
             }
-            N::ValueEq | N::ValueCmp => {
+            N::ValueEq | N::ValueCmp | N::ValueKey => {
                 let t = self.locals[&args[0]].1.clone();
-                let f = if i == N::ValueEq {
-                    self.equal(&t, span)?
-                } else {
-                    self.order(&t, span)?
+                let mode = match i {
+                    N::ValueEq => Comparison::Equal,
+                    N::ValueCmp => Comparison::Order,
+                    _ => Comparison::Key,
                 };
+                let f = self.structural(&t, span, mode)?;
                 self.put([arg(self, 0), arg(self, 1), Call(f)]);
-                if i == N::ValueCmp {
+                if i != N::ValueEq {
                     self.put([I64ExtendI32S]);
                 }
             }
@@ -1875,12 +1876,12 @@ impl Body<'_> {
 
     /// `(T, T) -> i32` structural equality, as the evaluator compares.
     pub(super) fn equal(&mut self, t: &IrTy, span: Span) -> Result<u32, Unsupported> {
-        self.structural(t, span, true)
+        self.structural(t, span, Comparison::Equal)
     }
 
-    /// `(T, T) -> i32` total order of keys: -1, 0 or 1.
+    /// `(T, T) -> i32` total order in the order of declaration: -1, 0 or 1.
     pub(super) fn order(&mut self, t: &IrTy, span: Span) -> Result<u32, Unsupported> {
-        self.structural(t, span, false)
+        self.structural(t, span, Comparison::Order)
     }
 
     // Return the WgNode type and helpers for size and zero-based selection.
@@ -1957,23 +1958,16 @@ impl Body<'_> {
         (node, size, at)
     }
 
-    fn structural(&mut self, t: &IrTy, span: Span, eq: bool) -> Result<u32, Unsupported> {
-        let cache = if eq {
-            &self.extra.equals
-        } else {
-            &self.extra.orders
-        };
-        if let Some(&f) = cache.get(t) {
+    fn structural(&mut self, t: &IrTy, span: Span, mode: Comparison) -> Result<u32, Unsupported> {
+        let eq = mode == Comparison::Equal;
+        let cached = (mode, t.clone());
+        if let Some(&f) = self.extra.compares.get(&cached) {
             return Ok(f);
         }
         let vt = self.table.value(t).ok_or(unsupported(span, "value type"))?;
         // locals: 0, 1 operands; 2 index; 3, 4 lengths or tags; 5, 6 parts.
         let (f, slot) = self.reserve_helper(vec![vt, vt], vec![I32], vec![(5, I32)]);
-        if eq {
-            self.extra.equals.insert(t.clone(), f);
-        } else {
-            self.extra.orders.insert(t.clone(), f);
-        }
+        self.extra.compares.insert(cached, f);
         let mut o: Vec<Instruction<'static>> = vec![];
         // `order` of two scalars on the stack via locals 0 and 1.
         let scalar_order = |lt: Instruction<'static>, gt: Instruction<'static>| {
@@ -2082,7 +2076,7 @@ impl Body<'_> {
                     o.extend(self.compare_parts(&elem, span, true)?);
                     o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                 } else {
-                    let f = self.order(&elem, span)?;
+                    let f = self.structural(&elem, span, mode)?;
                     o.extend([Call(f), LocalTee(5), If(Empty), LocalGet(5), Return, End]);
                 }
                 o.extend([
@@ -2156,7 +2150,7 @@ impl Body<'_> {
                         o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                     } else {
                         o.extend([
-                            Call(self.order(part, span)?),
+                            Call(self.structural(part, span, mode)?),
                             LocalTee(5),
                             If(Empty),
                             LocalGet(5),
@@ -2196,7 +2190,13 @@ impl Body<'_> {
                 let shape = self.p.adts[id.0].shape.clone();
                 match shape {
                     ir::Shape::Record(fs) => {
-                        for (k, fld) in fs.iter().enumerate() {
+                        let mut fields: Vec<_> = fs.iter().enumerate().collect();
+                        if mode == Comparison::Key
+                            && self.p.adts[id.0].item.name != shiki_syntax::TUPLE
+                        {
+                            fields.sort_by(|a, b| a.1.item.name.cmp(&b.1.item.name));
+                        }
+                        for (k, fld) in fields {
                             let ft = ir::subst(&fld.ty, args);
                             o.extend([
                                 LocalGet(0),
@@ -2208,7 +2208,7 @@ impl Body<'_> {
                                 o.extend(self.compare_parts(&ft, span, true)?);
                                 o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                             } else {
-                                let g = self.order(&ft, span)?;
+                                let g = self.structural(&ft, span, mode)?;
                                 o.extend([
                                     Call(g),
                                     LocalTee(5),
@@ -2222,10 +2222,30 @@ impl Body<'_> {
                         o.push(I32Const(i32::from(eq)));
                     }
                     ir::Shape::Enum(vs) => {
-                        // Tags first: unequal, or ordered by declaration.
+                        // Tags first: unequal, or ordered by declaration, or
+                        // for keys by name.
                         o.extend([LocalGet(0), read(base, 0), LocalSet(3)]);
                         o.extend([LocalGet(1), read(base, 0), LocalSet(4)]);
                         o.extend([LocalGet(3), LocalGet(4), I32Ne, If(Empty)]);
+                        if mode == Comparison::Key {
+                            let name = |k: usize| shiki_syntax::variant_name(&vs[k].0.name);
+                            let mut names: Vec<usize> = (0..vs.len()).collect();
+                            names.sort_by(|a, b| name(*a).cmp(name(*b)));
+                            for tag in [3, 4] {
+                                o.push(I32Const(0));
+                                for (rank, k) in names.iter().enumerate() {
+                                    o.extend([
+                                        LocalGet(tag),
+                                        I32Const(*k as i32),
+                                        I32Eq,
+                                        I32Const(rank as i32),
+                                        I32Mul,
+                                        I32Add,
+                                    ]);
+                                }
+                                o.push(LocalSet(tag));
+                            }
+                        }
                         if eq {
                             o.push(I32Const(0));
                         } else {
@@ -2259,7 +2279,7 @@ impl Body<'_> {
                                     o.extend(self.compare_parts(&ft, span, true)?);
                                     o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
                                 } else {
-                                    let g = self.order(&ft, span)?;
+                                    let g = self.structural(&ft, span, mode)?;
                                     o.extend([
                                         Call(g),
                                         LocalTee(5),

@@ -113,13 +113,14 @@ element = expression | '..' expression
 | キーの条件 | `Map` のキーにできる型 | `==` で比べられる型 |
 | `["a", "bb", "c"]` を長さで分けた結果 | `Map{1: ["a", "c"], 2: ["bb"]}` | `[(1, ["a"]), (2, ["bb"]), (1, ["c"])]` |
 
-`group_by_key` の結果をそのまま `Map` にすると、同じキーの前の組が失われる。`shiki lint` はこの形（`xs.group_by_key(f).iter().to_map()`、`Map.from(xs.group_by_key(f))` など）を `SHK-W010` で警告し、`group_by` を案内する。同じ式の中で先に並べ替えているものと、連の長さを数えるような `Map` にしない使い方には警告しない。
+`group_by_key` の結果をそのまま `Map` にすると、同じキーの前の組が失われる。`shiki lint` はこの形（`xs.group_by_key(f).iter().to_map()`、`Map.from(xs.group_by_key(f))` など）を `SHK-W010` で警告し、`group_by` を案内する。同じ式の中で先に並べ替えているものと、連の長さを数えるような `Map` にしない使い方には警告しない。レシーバーの型も確かめ、組み込みの `Array` と `Iterator` だけを対象にする。利用者の型が定義した同名のメソッドには警告しない。
 
 ### 6. `Array[T].sorted_desc() -> Array[T]`
 
 - `sorted()` と同じ順序を逆にした安定な整列。等しい要素は入力順のまま残るので、等しい要素を区別できるときは `sorted().reverse()` と異なる。`xs.top_k(xs.len())` と同じ並びになる。
 - 浮動小数点数は `sorted()` の逆順で、NaN が先頭、`0.0` が `-0.0` の前に来る。文字列は Unicode スカラー値の順の逆。
-- 要素が順序を持たなければ `SHK-T001`（`T does not implement Ord, which 'sorted_desc' needs to compare its elements`）。
+- 要素が順序を持たなければ `SHK-T001`（`T does not implement Ord, which 'sorted_desc' needs to compare its elements`）。総称型の導出した `Ord` は型引数にも `Ord` を求めるので、`struct Boxed[T]` に `@derive(Ord)` があっても `Boxed[F64]` は並べられない。
+- 手書きの `Ord` は、タプル、導出した構造体と列挙型、配列、`Option`、`order.Reverse` のどの深さにあっても使う。導出した `Ord` は宣言の順で比べる。
 - イテレータには置かない。`sorted` もイテレータになく、`.collect()` を案内する。
 - `sort_desc` という名前は使わない。この言語の整列は新しい配列を返し、`sorted` と対になる名前が読みやすい。キーで降順にするときは `sort_by_key(fn(x) { order.Reverse(x.score) })`。
 
@@ -134,7 +135,7 @@ element = expression | '..' expression
 
 - 先頭の要素が前になる。`xs` は変わらない。要素の型は引数か代入先から決まる。空の配列で決まらないときは `SHK-T003`。
 - 型を明示する `Deque.from[T](xs)`（[ADR 0320](0320-explicit-type-arguments-on-builtin-polymorphic-calls.md)）はそのまま使える。
-- 引数が配列でなければ `SHK-T001`、個数が違えば `SHK-T002`。利用者が `Deque` という型を宣言した場合はその型を優先する。
+- 引数が配列でなければ `SHK-T001`。`Some(1)` やイテレータのように `iter` や `to_deque` を持つ値も受け付けない。個数が違えば `SHK-T002`。利用者が `Deque` という型を宣言した場合はその型を優先する。
 
 ### 9. 書式の幅と精度、桁区切り
 
@@ -154,7 +155,7 @@ precision = '.' digits 'f'?
 - `NaN` と `inf` には精度と `,` を適用せず、幅だけを適用する。ゼロ埋めでは `NaN` も `00000NaN` のようにゼロで埋める。これは `format("{:08}", x)` と Core の既存の結果に揃える。変更前のインタープリターは、`f"{x:.2}"` の `x` が `NaN` か無限大のとき `SHK-R003` で止まり、Native Core と一致していなかった。
 - 指数表記で表示される `F64` は区切らない。
 
-利用者のメソッド `F64.format(spec)` が `NaN` と無限大に `None` を返す動作は変えない。
+公開メソッド `x.format(spec)` の書式と結果は変えない。`42.format("~>4")` は `~` で埋めた `Some("~~42")`、`(1.0 / 0.0).format("~.2")` は `None` のまま。
 
 ## `for (k, v) in m` の診断
 
@@ -164,7 +165,7 @@ precision = '.' digits 'f'?
 expected String, found (_, _); a for loop over a map yields only its keys; use .iter() for (key, value) pairs
 ```
 
-コードは `SHK-T001` のままで、位置は従来と同じくパターン。キー自体が 2 要素のタプルなら正しい書き方なので、エラーにも警告にもしない。`Map` の走査を組に変える案は、既存のプログラムを壊すので採らない。
+対象の型は組み込みの `Map` と `EnumMap` だけで、利用者のトレイトが `entries()` を定義した型には案内を付けない。コードは `SHK-T001` のままで、位置は従来と同じくパターン。キー自体が 2 要素のタプルなら正しい書き方なので、エラーにも警告にもしない。`Map` の走査を組に変える案は、既存のプログラムを壊すので採らない。
 
 ## 採否を決めた 15 候補
 
@@ -195,20 +196,28 @@ expected String, found (_, _); a for loop over a map yields only its keys; use .
 - **メソッド表**: `prelude.rs` の `signature` と `compiler/signatures.shiki` に `group_by`、`sorted_desc`、`then`、`to_map` を加える。凍結した検査器は要素とキーの条件を知らないので、型推論の後に `method_checks.rs` が検査する。Stage 2 は `finish_checked` で同じ条件を検査する。
 - **Core**: `ir/prelude.shiki` の末尾に Shiki で書いた実装を置く。`assertion_prelude` が使う UTF-8 の位置は変わらない。`group_by` はキーで安定に整列してから組を作るので、O(n log n) で終わり、組の配列を途中で複製しない。
 - **`Deque.from`**: Stage 0 にはない。`builtin_args` が `((xs).iter().to_deque())` に変換してから渡す。Stage 2 の Core には `Deque` の型がなく、`wasip2` では `Deque` を使うプログラムをコンパイルできなかった。`wasm-gc` と `wasip2` では Core のプレリュードの `Deque` に変換する。この実装は `pop_front` のたびに残りの要素を複製するので、`native` と `js` では先頭を O(1) で取り出す従来の経路を使い続ける。
-- **書式**: `lexer.shiki` の `format_spec` が指定子を 1 か所で解析し、検査、Core、インタープリター向けの変換が共有する。インタープリター向けには `x.format("~8,.2")` に変換する。先頭の `~` は内部の印で、`NaN` と無限大も受け付けることを示す。
-- **`for` の案内**: 凍結した検査器は走査した値の型を報告しない。ホストは同じ式を `m.entries()` に置き換えて検査し直す。このメソッドは `Map` と `EnumMap` にだけあるので、エラーが消えたときに限って案内を付ける。追加の検査はエラーの後だけに行う。
+- **書式**: `lexer.shiki` の `format_spec` が指定子を 1 か所で解析し、検査、Core、インタープリター向けの変換が共有する。インタープリター向けには、`NaN` と無限大も受け付ける内部のメソッド `__shiki_field("8,.2")` に変換する。公開メソッドの `format` とは名前が違うので、`~` を埋め文字に使う書式と衝突しない。
+- **`for` の案内**: 凍結した検査器は走査した値の型を報告しない。ホストは同じ式を `m.entries()` に置き換えて検査し直す。組み込みでは `Map` と `EnumMap` にだけあるメソッドなので、エラーが消えたときに限って案内を付ける。プログラム自身が `entries` という名前を宣言しているときは、検査した式の型が `Map` か `EnumMap` であることも確かめ、確かめられなければ案内を付けない。追加の検査はエラーの後だけに行う。
 
 調べる中で見つかった次の不一致も直した。いずれも新しい API の結果に現れる。
 
 - Stage 2 の Core に `cmp` の変換がなく、`a.cmp(b)` を含むプログラムは従来の経路に切り替わっていた。整数、`Bool`、`Char`、`String` とそれらのタプルを Core の比較に変換する。F64 の `total_cmp` も Core で計算する。JavaScript の数値は NaN の符号を保つとは限らないので、`js` の `total_cmp` は従来の経路のままにする。
-- Core の `sorted` は、利用者が書いた `Ord` の実装を使わず構造の順に並べていた。`sorted` と `sorted_desc` は実装した `cmp` を使う。
+- Core は、利用者が書いた `Ord` の実装を使わず構造の順に比べていた。`cmp`、`<`、`sorted`、`sorted_desc`、`sort_by_key`、`min_by_key`、`max_by_key` などが使う Core の比較 `value.cmp` を、型ごとの比較関数に展開する。展開は型の中を再帰的に調べ、手書きの `cmp` を持つ型があれば必ずそれを呼ぶ。再帰する列挙型は、調べた型の集合と型ごとに 1 つの関数で扱う。`order.Reverse` も同じで、`sort_by_key(fn(x) { order.Reverse(x) })` が昇順になっていた。
+- Core から生成した JavaScript の値は宣言の順を持たないので、導出した `Ord` が名前の順で比べていた。`js` でも宣言の順で比べる関数に展開する。
+- Core の `Map` と `Set` は、列挙型と構造体のキーを宣言の順で反復していた。[ADR 0104](0104-standard-traits-and-derive.md) は、`Ord` と関係なく型・ヴァリアント・フィールドの名前と値で決まる順序を定めている。`Map`、`Set`、`group_by` のキーの比較を `value.cmp` から分ける。名前の順が宣言の順と同じ型では `value.cmp` のままで、違う型では、Stage 2 は型ごとの比較関数に展開し、Rust 版の変換は Core の比較 `value.key` を使う。Native のハッシュ表は宣言の順で並べるので、そのような型のキーには使わない。`enum Key { Z, A }` のキーは、どの環境でも `A`、`Z` の順になる。
+- Stage 2 の検査器は、総称型の `Ord` の実装があれば型引数の条件を確かめずに `sorted` などを認めていた。
 - Core から生成した JavaScript が `Map` と `Set` を内部の木（`WgMap { ... }`）として表示し、同じ要素でも挿入順が違うと等しくないと判定することがあった。
-- `wasip2` には小数点以下の桁数を指定する整形がなく、`{x:.2}` と `to_fixed` をコンパイルできなかった。WASI には書式のホスト関数がないので、書式用プレリュードの `format_fixed` が F64 の正確な値を整数で計算し、ほかの環境と同じく偶数への丸めで整形する。
+- `wasip2` には小数点以下の桁数を指定する整形がなく、`{x:.2}` と `to_fixed` をコンパイルできなかった。WASI には書式のホスト関数がないので、書式用プレリュードの `format_fixed` が F64 の正確な値を整数で計算し、ほかの環境と同じく偶数への丸めで整形する。精度のない `{x:,}` や `{x:30}` では `format_shortest` が、読み戻すと同じ値になる最短の 10 進表記を整数の計算で求める。
 - Stage 2 の `wasm-gc` は文字列の大小を比べられず、文字列をキーに持つ `Map` や文字列の整列を Rust 版の変換に任せていた。
 
 次の制限は以前からあり、この ADR では変えない。
 
-- Core で `<`、`min`、`max`、`top_k`、`binary_search` などは、利用者が書いた `Ord` を使わない。
+- `wasip2` の `println(x)`、`f"{x}"`、`to_string` は、`F64` を最大 16 桁ほどで打ち切る。書式指定のある補間だけが正確な最短表記になる。
+- `wasm-gc` と `wasip2` は公開メソッド `format` をコンパイルできない（`SHK-B001`）。
+- Core には要素を直接比べる `is_sorted`、`min`、`max`、`top_k` がない。`native` と `js` は従来の経路で処理し、`wasm-gc` と `wasip2` は `SHK-B001` で断る。
+- `wasip2` は、名前付きのフィールドを持つヴァリアント（`Named { y: Int }`）を含むプログラムをコンパイルできない。
+- `F64` の最短表記が 2 つあるとき（`1000000000000000.25` の `.2` と `.3`）、Native の表示はほかの環境と違うことがある。
+- Stage 2 の検査器は、`cmp`、`<`、`sort_by_key`、`top_k` の条件をホストより緩く調べる。
 - `wasm-gc` と `wasip2` の `async fn main` は、プレリュードを必要とする操作（整列、`Map`、幅の指定など）をコンパイルできない。
 - `wasm-gc` と `wasip2` は、`sort_by_key` や `group_by` のようなプレリュードのメソッドにエフェクトを持つ関数を渡せない。
 
@@ -223,4 +232,4 @@ expected String, found (_, _); a for loop over a map yields only its keys; use .
 
 ## 試験
 
-`crates/shiki-cli/tests/selfhost_practical_additions.rs` で、各 API と指定子をインタープリター、Native Core、`js`、`wasm-gc`、`wasip2` で実行し、出力をバイト単位で比べる。空の入力、重複したキー、離れた同じキー、NaN と負のゼロ、安定性、文字列、手書きの `Ord`、`then` の 3 通りの連結、`Int.MIN`、UTF-8 を含む幅を含める。不正な指定子、型の誤り、`for (k, v) in m` の案内は、ホストと Stage 2 の両方で確かめる。
+`crates/shiki-cli/tests/selfhost_practical_additions.rs` で、各 API と指定子をインタープリター、Native Core、`js`、`wasm-gc`、`wasip2` で実行し、出力をバイト単位で比べる。空の入力、重複したキー、離れた同じキー、NaN と負のゼロ、安定性、文字列、手書きの `Ord` とその入れ子、列挙型のキーの反復順、`then` の 3 通りの連結、`Int.MIN`、UTF-8 を含む幅、65,536 文字を超える幅を含める。不正な指定子、型の誤り、`for (k, v) in m` の案内は、ホストと Stage 2 の両方で確かめる。

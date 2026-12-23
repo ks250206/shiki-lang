@@ -1,7 +1,7 @@
 //! Developer commands share the loader and type checker with execution. Only
 //! debug and bench run user code, with the default host policy.
 use super::*;
-use shiki_interpreter::Checked;
+use shiki_interpreter::{Checked, Ty};
 use shiki_syntax::{Expr, ExprKind, Name, Program, format_source, parse_recovering};
 use std::{
     collections::HashSet,
@@ -1131,10 +1131,20 @@ fn dead_functions(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
 
 /// `group_by_key` makes a new group whenever the key changes, so a map of its
 /// result keeps only the last run of each key (ADR 0359). A sort in the same
-/// method chain makes equal keys adjacent.
-fn lost_groups(p: &Program) -> Vec<Finding> {
-    fn grouped(mut e: &Expr) -> Option<&Name> {
+/// method chain makes equal keys adjacent. A method of the program with the
+/// same name on another type is not reported.
+fn lost_groups(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
+    let sequence = |e: &Expr| {
+        matches!(
+            checked.type_at(e.span),
+            Some(Ty::Array(_) | Ty::Iterator(_))
+        )
+    };
+    let grouped = |mut e: &Expr| -> Option<Name> {
         while let ExprKind::Method(base, name, _) = &e.kind {
+            if !sequence(base) {
+                return None;
+            }
             match name.text.as_str() {
                 "iter" => e = base,
                 "group_by_key" => {
@@ -1145,19 +1155,20 @@ fn lost_groups(p: &Program) -> Vec<Finding> {
                         }
                         source = base;
                     }
-                    return Some(name);
+                    return Some(name.clone());
                 }
                 _ => return None,
             }
         }
         None
-    }
+    };
     let mut found = vec![];
     for (_, f) in source_functions(p) {
         f.body.any(&mut |e| {
             let pairs = match &e.kind {
                 ExprKind::Method(base, name, _)
-                    if matches!(name.text.as_str(), "to_map" | "to_sorted_map") =>
+                    if matches!(name.text.as_str(), "to_map" | "to_sorted_map")
+                        && sequence(base) =>
                 {
                     Some(&**base)
                 }
@@ -1168,7 +1179,7 @@ fn lost_groups(p: &Program) -> Vec<Finding> {
                 }
                 _ => None,
             };
-            if let Some(name) = pairs.and_then(grouped) {
+            if let Some(name) = pairs.and_then(&grouped) {
                 found.push(Finding {
                     anchor: name.span,
                     span: name.span,
@@ -1241,7 +1252,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
             });
         }
     }
-    found.extend(lost_groups(p));
+    found.extend(lost_groups(p, checked));
     found.sort_by_key(|f| f.span.start);
     let ranges = line_ranges(src);
     let list = suppressions(src);

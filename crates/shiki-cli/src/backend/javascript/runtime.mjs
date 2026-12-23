@@ -463,6 +463,7 @@ function numericOp(ctx, name, args, span) {
   switch (name) {
     case "value.eq": return equal(a, b);
     case "value.cmp": return BigInt(compare(a, b, ctx, span));
+    case "value.key": return BigInt(Math.sign(keyCompare(a, b)));
     case "value.text": return display(a);
     case "value.nests": return (a?.[depth] ?? 0) < VALUE_LIMIT;
     case "trap.text": {
@@ -948,6 +949,7 @@ function denseBytes(op, [a, b, c], span) {
       }
       return BigInt(Math.sign(compare(a, b)));
     }
+    case "value.key": return BigInt(Math.sign(keyCompare(a, b)));
     case "value.text": return display(a);
     case "value.nests": return (a?.[depth] ?? 0) < VALUE_LIMIT;
     case "trap.text": {
@@ -1184,7 +1186,7 @@ function structural(a, b) {
     return a.length - b.length;
   }
   if (a !== null && typeof a === "object" && a.tag !== undefined)
-    return compare(shortName(a.tag), shortName(b.tag)) || structural(a.fields, b.fields);
+    return compare(variantName(a.tag), variantName(b.tag)) || structural(a.fields, b.fields);
   if (a !== null && typeof a === "object" && a.fields !== undefined) {
     const keys = Object.keys(a.fields).sort(compare), others = Object.keys(b.fields).sort(compare);
     const c = compare(shortName(a.name), shortName(b.name));
@@ -1198,7 +1200,7 @@ function structural(a, b) {
   if (a === undefined) return 0;
   return compare(a, b);
 }
-function keyCompare(a, b) { return nominal(a) ? structural(a, b) : compare(a, b); }
+function keyCompare(a, b) { return nominal(a) || a?.tag === "@tuple" ? structural(a, b) : compare(a, b); }
 function canonical(v) {
   if (typeof v === "bigint") return "i" + v + ";";
   if (typeof v === "boolean") return v ? "t;" : "f;";
@@ -2645,12 +2647,11 @@ function method(ctx, v, op, args, bits, span) {
     case "clamp":
       if (!(a <= b)) fail(span, "SHK-R007", "invalid clamp bounds");
       return v < a ? a : v > b ? b : v;
-    case "format": {
-      // `~` marks an interpolated field, as basics::numeric_format.
-      const field = a.startsWith("~");
-      let spec = field ? a.slice(1) : a;
+    // The second name is a field of an f-string, as basics::numeric_format.
+    case "format": case "__shiki_field": {
+      let spec = a;
       if (typeof v === "number" && !Number.isFinite(v)) {
-        if (!field) return none();
+        if (op === "format") return none();
         spec = spec.replace(/\.[0-9]+$/u, "");
       }
       const text = formatField(v, spec);

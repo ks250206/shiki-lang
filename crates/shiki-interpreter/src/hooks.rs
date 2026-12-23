@@ -195,8 +195,10 @@ fn structural_order(a: &Value, b: &Value) -> Ordering {
                     .unwrap_or_else(|| xs.len().cmp(&ys.len()))
             })
         }
-        (Value::Variant(n, xs, _), Value::Variant(m, ys, _)) => short(n)
-            .cmp(short(m))
+        // By the name in the source: a variant that several enums declare
+        // has a tag with its enum's name in front.
+        (Value::Variant(n, xs, _), Value::Variant(m, ys, _)) => shiki_syntax::variant_name(n)
+            .cmp(shiki_syntax::variant_name(m))
             .then_with(|| all(xs.iter().cloned(), ys.iter().cloned())),
         (Value::Array(xs, _), Value::Array(ys, _)) => all(
             (0..xs.len()).map(|i| xs.item(i)),

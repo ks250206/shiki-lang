@@ -390,6 +390,7 @@ impl Emitter<'_> {
                         "int.to_f64"
                             | "value.eq"
                             | "value.cmp"
+                            | "value.key"
                             | "value.text"
                             | "value.nests"
                             | "trap.text"

@@ -882,7 +882,9 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Int, "is_power_of_two") => (vec![], Bool),
         (Ty::F64, "clamp") => (vec![Ty::F64, Ty::F64], Ty::F64),
         (Ty::F64, "powi") => (vec![Int], Ty::F64),
-        (Int | Ty::F64, "format") => (vec![Ty::String], Ty::Option(Box::new(Ty::String))),
+        (Int | Ty::F64, "format" | crate::basics::FIELD_FORMAT) => {
+            (vec![Ty::String], Ty::Option(Box::new(Ty::String)))
+        }
         (Ty::String, "to_upper" | "to_lower") => (vec![], Ty::String),
         (Ty::String, "chars") => (vec![], Iterator(Box::new(Ty::Char))),
         (Ty::String, "split_whitespace") => (vec![], Array(Box::new(Ty::String))),

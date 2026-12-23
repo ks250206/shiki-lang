@@ -2242,10 +2242,10 @@ fn ordered(t: Ty) -> Bool {
 fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
   match t {
     Ty.TyArray(item) => {
-      if name == "sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "sorted" && (sortable(st, item) || candidates(st, item).contains("Ord")) {
         return Some(types.function([], t))
       }
-      if name == "is_sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "is_sorted" && (sortable(st, item) || candidates(st, item).contains("Ord")) {
         return Some(types.function([], Ty.TyBool))
       }
       let joinable = item == Ty.TyString || item == Ty.TyChar || item == Ty.TyInt || item == Ty.TyF64 || item == Ty.TyBool
@@ -2260,7 +2260,7 @@ fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
       }
       None
     },
-    Ty.TyIter(item) => if (name == "min" || name == "max") && (ordered(item) || candidates(st, item).contains("Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
+    Ty.TyIter(item) => if (name == "min" || name == "max") && (sortable(st, item) || candidates(st, item).contains("Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
     Ty.TyOption(inner) => match inner {
       Ty.TyOption(_) => if name == "flatten" { Some(types.function([], inner)) } else { None },
       _ => None,
@@ -2706,6 +2706,7 @@ fn candidates(st: St, t: Ty) -> Array[String] {
 fn require_item(st: St, n: Name, t: Ty, signature: Ty) -> St {
   let required = match (t, n.text, signature) {
     (Ty.TyArray(item), "sorted_desc", _) => Some((item, "Order")),
+    (Ty.TyArray(item), "sorted", _) | (Ty.TyArray(item), "is_sorted", _) | (Ty.TyIter(item), "min", _) | (Ty.TyIter(item), "max", _) => Some((item, "Bound")),
     (_, "group_by", Ty.TyFn(_, Ty.TyMap(key, _), _)) | (_, "to_map", Ty.TyFn(_, Ty.TyMap(key, _), _)) => Some((key, "Hash")),
     _ => None,
   }
@@ -2729,6 +2730,19 @@ fn ordered_key(st: St, t: Ty) -> Bool {
   }
 }
 
+// The host's `Globals::ordered`: a built-in ordered key or `Reverse` of one
+// (ADR 0091), or a type whose `Ord` impl has every bound satisfied.
+fn sortable(st: St, t: Ty) -> Bool { builtin_key(t) || implemented(st, t, "Ord") }
+
+fn builtin_key(t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed("std.order.Reverse", args) => args.len() == 1 && builtin_key(args[0]),
+    Ty.TyNamed(q, args) if q == types.TUPLE => !args.is_empty() && args.iter().all(builtin_key),
+    Ty.TyArray(a) | Ty.TyOption(a) => builtin_key(a),
+    _ => ordered(t),
+  }
+}
+
 fn check_key(st: St, site: Span, t: Ty, kind: String) -> Result[Unit, Problem] {
   if kind == "Enum" {
     if let Ty.TyNamed(q, _) = t {
@@ -2741,10 +2755,18 @@ fn check_key(st: St, site: Span, t: Ty, kind: String) -> Result[Unit, Problem] {
     return Err(fail(st, site, "SHK-T002", "expected a unit-only enum, found " + types.show(t)))
   }
   if kind == "Order" {
-    if ordered(t) || ordered_key(st, t) || candidates(st, t).contains("Ord") {
+    if sortable(st, t) {
       return Ok(())
     }
     return Err(fail(st, site, "SHK-T001", types.show(t) + " does not implement Ord, which 'sorted_desc' needs to compare its elements"))
+  }
+  // The method table already required a type with an `Ord` impl. Report the
+  // bounds of that impl that its type arguments do not satisfy.
+  if kind == "Bound" {
+    if sortable(st, t) {
+      return Ok(())
+    }
+    return Err(fail(st, site, "SHK-T007", types.show(t) + " does not implement Ord"))
   }
   if kind == "Heap" {
     if ordered_key(st, t) {
@@ -3370,7 +3392,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       _ => (),
     }
   }
-  if ["cmp", "min", "max"].contains(n.text) && (candidates(st, t).contains("Ord") || n.text == "cmp" && ordered(t)) {
+  if ["cmp", "min", "max"].contains(n.text) && (candidates(st, t).contains("Ord") || n.text == "cmp" && (ordered(t) || sortable(st, t))) {
     return apply(st, n, types.function([t], if n.text == "cmp" { Ty.TyInt } else { t }), args, true)
   }
 
@@ -3453,7 +3475,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   }
   match guarded_method(st, t, n.text) {
     Some(signature) => {
-      let st = adopted(st, signature, hint)
+      let st = require_item(adopted(st, signature, hint), n, t, signature)
       return apply(st, n, signature, args, true)
     },
     None => (),

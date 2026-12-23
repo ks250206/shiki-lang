@@ -3378,6 +3378,7 @@ impl Lower<'_> {
             | "pad_start"
             | "pad_end"
             | "format"
+            | "__shiki_field"
             | "coordinates"
             | "sort_by"
             | "sort_by_key"

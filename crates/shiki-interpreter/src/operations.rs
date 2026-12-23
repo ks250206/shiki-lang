@@ -1879,8 +1879,12 @@ pub trait Operations: Sized {
                 });
                 optional(text, span)?
             }
-            (Value::Lit(Literal::Int(_) | Literal::Float(_)) | Value::Tracked(..), "format") => {
-                crate::basics::numeric_format(&base, text_arg(args), span)?
+            (
+                Value::Lit(Literal::Int(_) | Literal::Float(_)) | Value::Tracked(..),
+                "format" | crate::basics::FIELD_FORMAT,
+            ) => {
+                let field = op == crate::basics::FIELD_FORMAT;
+                crate::basics::numeric_format(&base, text_arg(args), field, span)?
             }
             (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), op) => {
                 crate::basics::number(&base, *x, op, args, span)?

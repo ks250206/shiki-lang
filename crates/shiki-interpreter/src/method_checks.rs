@@ -96,8 +96,10 @@ fn pair_loops(program: &mut Program, sites: &[Span], visit: &mut impl FnMut(&Pat
 
 /// Add a hint to the type error of `for (k, v) in m` on a `Map` or
 /// `EnumMap`. The frozen checker does not report the type of `m`, so check
-/// again with `m.entries()`, which only these two types have, in its place.
-/// The errors that this removes are the ones the hint fixes.
+/// again with `m.entries()` in its place. The errors that this removes are the
+/// ones the hint fixes. No other built-in type has that method; when the
+/// program declares one itself, the type of `m` in a program without other
+/// errors decides.
 pub fn explain_map_loops(program: &mut Program, errors: &mut [Diagnostic]) {
     let mut sites: Vec<Span> = errors
         .iter()
@@ -107,6 +109,13 @@ pub fn explain_map_loops(program: &mut Program, errors: &mut [Diagnostic]) {
     if sites.is_empty() {
         return;
     }
+    // Linking can qualify the name of a method.
+    let entries = |name: &Name| name.text.rsplit(['.', ':', '@']).next() == Some("entries");
+    let declared = functions(program).any(|f| entries(&f.name))
+        || program
+            .traits
+            .iter()
+            .any(|t| t.methods.iter().any(|m| entries(&m.name)));
     let mut loops = vec![];
     pair_loops(program, &sites, &mut |pattern, items| {
         loops.push((pattern.span, items.span));
@@ -115,11 +124,14 @@ pub fn explain_map_loops(program: &mut Program, errors: &mut [Diagnostic]) {
             kind: ExprKind::Return(None),
         };
         let source = std::mem::replace(items, unit);
+        let source_span = source.span;
+        // `source` keeps its span for itself, so that its type can be read.
+        items.span.start = items.span.end;
         items.kind = ExprKind::Method(
             Box::new(source),
             Name {
                 text: "entries".into(),
-                span: items.span,
+                span: source_span,
                 public: false,
             },
             vec![],
@@ -128,8 +140,16 @@ pub fn explain_map_loops(program: &mut Program, errors: &mut [Diagnostic]) {
     if loops.is_empty() {
         return;
     }
+    let map = |checked: &Checked<'_>, items: Span| {
+        matches!(checked.type_at(items), Some(Ty::Map(..) | Ty::EnumMap(..)))
+    };
     let left: Vec<Span> = match crate::check::check(program) {
-        Ok(_) => vec![],
+        Ok(checked) => loops
+            .iter()
+            .filter(|(_, items)| declared && !map(&checked, *items))
+            .map(|(pattern, _)| *pattern)
+            .collect(),
+        Err(_) if declared => loops.iter().map(|(pattern, _)| *pattern).collect(),
         Err(_) => crate::check::diagnostics(program)
             .into_iter()
             .map(|d| d.span)

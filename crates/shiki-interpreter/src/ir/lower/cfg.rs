@@ -1,5 +1,6 @@
 use super::super::cleanup::Cleanup;
 use super::super::core::{Behavior, Callee, Edge, Exit, Function, Op};
+use super::super::intrinsic::Intrinsic;
 use super::*;
 use hir::{BinaryOp, UnaryOp};
 use std::collections::BTreeMap;
@@ -42,6 +43,44 @@ pub(in crate::ir) trait Resolve {
 /// Core types are closed: Unit, Int, Bool, the sequences of ADR 0268,
 /// trait objects, environments and function values over them with a
 /// closed effect row, and closed instances of declared ADTs (#465).
+/// Whether the names of the fields and variants inside `t` ascend. Then the
+/// order of `Map` keys (ADR 0104) is that of `value.cmp`, which every
+/// backend has; Stage 2 makes the same choice.
+fn declared_key_order(adts: &[Adt], t: &IrTy, seen: &mut Vec<IrTy>) -> bool {
+    if seen.contains(t) {
+        return true;
+    }
+    seen.push(t.clone());
+    match t {
+        IrTy::Array(x) => declared_key_order(adts, x, seen),
+        IrTy::Adt(id, args) => {
+            let adt = &adts[id.0];
+            let (names, fields): (Vec<&str>, Vec<&IrTy>) = match &adt.shape {
+                Shape::Record(fs) => (
+                    fs.iter()
+                        .filter(|_| adt.item.name != ast::TUPLE)
+                        .map(|f| f.item.name.as_str())
+                        .collect(),
+                    fs.iter().map(|f| &f.ty).collect(),
+                ),
+                Shape::Enum(vs) => (
+                    vs.iter()
+                        .map(|(name, _)| shiki_syntax::variant_name(&name.name))
+                        .collect(),
+                    vs.iter()
+                        .flat_map(|(_, fs)| fs.iter().map(|f| &f.ty))
+                        .collect(),
+                ),
+            };
+            names.is_sorted()
+                && fields
+                    .iter()
+                    .all(|f| declared_key_order(adts, &super::subst(f, args), seen))
+        }
+        _ => true,
+    }
+}
+
 fn basic(t: &IrTy, adts: &[Adt]) -> bool {
     match t {
         IrTy::Int
@@ -429,6 +468,17 @@ impl<'a> Builder<'a> {
             H::Intrinsic(i, parts) => {
                 let es: Vec<_> = parts.iter().collect();
                 match self.all(&es)? {
+                    // Names that ascend give the order of declaration.
+                    Some(values)
+                        if *i == Intrinsic::ValueKey
+                            && declared_key_order(
+                                self.adts,
+                                &self.ty(&parts[0].ty),
+                                &mut vec![],
+                            ) =>
+                    {
+                        Op::Intrinsic(Intrinsic::ValueCmp, values)
+                    }
                     Some(values) => Op::Intrinsic(*i, values),
                     None => return Ok(None),
                 }
@@ -480,8 +530,7 @@ impl<'a> Builder<'a> {
             }
             H::Trap(x) => {
                 if let Some(text) = self.expr(x)? {
-                    let op =
-                        Op::Intrinsic(super::super::intrinsic::Intrinsic::TrapText, vec![text]);
+                    let op = Op::Intrinsic(Intrinsic::TrapText, vec![text]);
                     if self.emit(span, IrTy::Unit, op)?.is_some() {
                         self.finish(
                             span,

@@ -835,12 +835,13 @@ fn host_field(spec: String) -> String {
     return ".format(\"" + spec + "\").unwrap()"
   }
   if f.zero || f.group || f.precision.is_some() {
-    // `~` also accepts NaN and the infinities, as Core does (ADR 0359).
+    // Unlike the public `format`, this method of the host only also accepts
+    // NaN and the infinities, as Core does (ADR 0359).
     let align = if f.left { "<" } else if f.zero { "0" } else { "" }
     let width = if f.width > 0 { f.width.to_string() } else { "" }
     let group = if f.group { "," } else { "" }
     let precision = f.precision.map(fn(n) { "." + n.to_string() }).unwrap_or("")
-    return ".format(\"~" + align + width + group + precision + "\").unwrap()"
+    return ".__shiki_field(\"" + align + width + group + precision + "\").unwrap()"
   }
   let pad = if f.left { "pad_end" } else { "pad_start" }
   ".to_string()." + pad + "(" + f.width.to_string() + ", ' ')"
@@ -1243,7 +1244,7 @@ pub fn fixed_bound(name: String, member: String) -> Option[Literal] {
 @test
 fn interpolation_host_translation() {
   let s = r#"f"{{x}}=\x41\u{7b} {f"{x:04}"}""#
-  assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).format("~04").unwrap() + "")).to_string() + "")"#
+  assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).__shiki_field("04").unwrap() + "")).to_string() + "")"#
   assert host_source(r#""f\"{x}""#).unwrap() == r#""f\"{x}""#
 }
 
@@ -1257,8 +1258,8 @@ fn interpolation_format_specs() {
   for spec in invalid {
     assert !valid_spec(spec)
   }
-  assert host_field(">8.2f") == ".format(\"~8.2\").unwrap()"
-  assert host_field("<08,.2") == ".format(\"~<8,.2\").unwrap()"
+  assert host_field(">8.2f") == ".__shiki_field(\"8.2\").unwrap()"
+  assert host_field("<08,.2") == ".__shiki_field(\"<8,.2\").unwrap()"
   assert host_field(">08") == ".to_string().pad_start(8, ' ')"
 }
 

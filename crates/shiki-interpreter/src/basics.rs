@@ -654,17 +654,21 @@ fn write_field(value: &V, spec: &FormatSpec, out: &mut String) -> Option<()> {
     Some(())
 }
 
-/// A leading `~` marks an interpolated field, which `host_source` in
-/// compiler/lexer.shiki translates to this method. Such a field also accepts
-/// NaN and the infinities and shows them without a precision (ADR 0359).
-pub(super) fn numeric_format(value: &V, spec: &str, span: Span) -> Fallible<V> {
-    let interpolated = spec.strip_prefix('~');
+/// The method that `host_source` in compiler/lexer.shiki calls for a field
+/// with a precision, separators or zero padding (ADR 0359). It is not part of
+/// the language: Stage 2 rejects it, and the method table does not list it.
+pub const FIELD_FORMAT: &str = "__shiki_field";
+
+/// `x.format(spec)`, and with `interpolated` a field of an f-string (see
+/// [`FIELD_FORMAT`]). Only a field accepts NaN and the
+/// infinities, which it shows without a precision (ADR 0359).
+pub(super) fn numeric_format(value: &V, spec: &str, interpolated: bool, span: Span) -> Fallible<V> {
     let finite = value.float().is_none_or(f64::is_finite);
-    if !finite && interpolated.is_none() {
+    if !finite && !interpolated {
         return optional(None, span);
     }
     let mut out = String::new();
-    let field = FormatSpec::parse(interpolated.unwrap_or(spec))
+    let field = FormatSpec::parse(spec)
         .filter(|spec| spec.width_arg.is_none() && spec.precision_arg.is_none())
         .map(|mut spec| {
             if !finite {

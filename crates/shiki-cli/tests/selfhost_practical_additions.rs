@@ -102,7 +102,9 @@ impl Cli {
         (
             error["code"].as_str().unwrap().into(),
             error["message"].as_str().unwrap().into(),
-            source[at("startByte")..at("endByte")].into(),
+            // The host's end of an expression it has rewritten can lie past
+            // the source.
+            source[at("startByte")..at("endByte").min(source.len())].into(),
         )
     }
 }
@@ -290,6 +292,28 @@ fn widths_precisions_and_separators() {
 [ff] [    42] [3.14] [0007]
 ",
     );
+    // Grouping without a precision keeps every digit of the shortest text
+    // that reads back as the same number.
+    cli.agree(
+        "",
+        r#"  for x in [1000.0000000000001, 0.30000000000000004, 1234567.1234567892, 9007199254740992.0, 4503599627370495.5, 1e23, -0.1] {
+    println(f"{x:,}|{x:24}|{x:<3}")
+  }
+  let tiny = f"{5e-324:,}"
+  let normal = f"{2.2250738585072014e-308:,}"
+  let huge = f"{1.7976931348623157e308:,}"
+  println((tiny.len(), tiny.ends_with("0005"), normal.len(), normal.ends_with("00022250738585072014")))
+  println((huge.len(), huge.starts_with("179,769,313,486,231,570,000,000,")))"#,
+        "1,000.0000000000001|      1000.0000000000001|1000.0000000000001\n\
+         0.30000000000000004|     0.30000000000000004|0.30000000000000004\n\
+         1,234,567.1234567892|      1234567.1234567892|1234567.1234567892\n\
+         9,007,199,254,740,992|        9007199254740992|9007199254740992\n\
+         4,503,599,627,370,495.5|      4503599627370495.5|4503599627370495.5\n\
+         100,000,000,000,000,000,000,000|100000000000000000000000|100000000000000000000000\n\
+         -0.1|                    -0.1|-0.1\n\
+         (326, true, 326, true)\n\
+         (411, true)\n",
+    );
     // The exact binary value is rounded to even, also where the target has
     // no formatter of its own (WASI).
     cli.agree(
@@ -361,11 +385,338 @@ fn widths_precisions_and_separators() {
     assert_eq!(text(cli.run(&["run", "main.shiki"])), "    1.50 3\n");
 }
 
+/// A handwritten `Ord` decides the order at any depth: inside tuples, derived
+/// structs and enums, generic types, arrays, options and `Reverse`. A derived
+/// `Ord` follows the declaration, not the names.
+#[test]
+fn handwritten_order_inside_other_types() {
+    let cli = Cli::new();
+    cli.agree(
+        r#"import std.order
+@derive(Eq)
+struct Low { n: Int }
+impl Ord for Low { fn cmp(self: Low, other: Low) -> Int { other.n.cmp(self.n) } }
+@derive(Eq, Ord)
+struct Wrap { a: Int, low: Low }
+@derive(Eq, Ord)
+enum Tree { Leaf(Low), Node(Int, Tree) }
+@derive(Eq, Ord)
+struct Gen[T] { v: T }
+@derive(Eq, Ord)
+struct Tup { t: (Low, Int), u: Unit }
+@derive(Eq, Ord)
+enum Rank { Zeta, Mid(Int), Alpha }
+@derive(Eq, Ord)
+struct Point { z: Int, a: Int }
+fn low(n: Int) -> Low { Low { n } }
+fn less[T: Ord](a: T, b: T) -> Bool { a < b }
+"#,
+        r#"  println([((low(1), 0), 0), ((low(2), 0), 0)].sorted_desc())
+  println([((low(1), 0), 0), ((low(2), 0), 0), ((low(2), 1), 0)].sorted())
+  println([Wrap { a: 1, low: low(1) }, Wrap { a: 1, low: low(2) }, Wrap { a: 0, low: low(5) }].sorted_desc())
+  println([(Wrap { a: 1, low: low(1) }, 1), (Wrap { a: 1, low: low(2) }, 2)].sorted())
+  println([Leaf(low(1)), Node(1, Leaf(low(1))), Node(1, Leaf(low(2))), Leaf(low(2)), Node(0, Leaf(low(0)))].sorted())
+  println([Gen { v: low(1) }, Gen { v: low(2) }].sorted())
+  println([Gen { v: (low(1), 1) }, Gen { v: (low(2), 1) }].sorted_desc())
+  println([Tup { t: (low(1), 1), u: () }, Tup { t: (low(2), 1), u: () }].sorted())
+  println([Alpha, Mid(2), Zeta, Mid(1), Alpha].sorted())
+  println([Alpha, Mid(2), Zeta, Mid(1), Alpha].sorted_desc())
+  println([Point { z: 2, a: 1 }, Point { z: 1, a: 2 }].sorted())
+  println([order.Reverse(1), order.Reverse(2)].sorted())
+  println([(1, order.Reverse(1)), (1, order.Reverse(2)), (0, order.Reverse(0))].sorted_desc())
+  println([[order.Reverse(1)], [order.Reverse(2)], []].sorted())
+  println([Some(order.Reverse(1)), None, Some(order.Reverse(2))].sorted())
+  println([1, 2, 3].sort_by_key(fn(x) { order.Reverse(x) }))
+  println([1, 2, 3].sort_by_key(fn(x) { low(x) }))
+  println([1, 2, 3, 4].sort_by_key(fn(x) { (x % 2, order.Reverse(x)) }))
+  println([Zeta, Alpha, Mid(1)].sort_by_key(fn(x) { x }))
+  println(([1, 2, 3].iter().min_by_key(fn(x) { low(x) }), [1, 2, 3].iter().max_by_key(fn(x) { order.Reverse(x) })))
+  println((less(low(1), low(2)), low(1) < low(2), Zeta < Alpha, Wrap { a: 1, low: low(1) } < Wrap { a: 1, low: low(2) }))
+  println((low(1).cmp(low(2)), Zeta.cmp(Alpha), (1, "b").cmp((1, "a"))))"#,
+        r#"[((Low { n: 1 }, 0), 0), ((Low { n: 2 }, 0), 0)]
+[((Low { n: 2 }, 0), 0), ((Low { n: 2 }, 1), 0), ((Low { n: 1 }, 0), 0)]
+[Wrap { a: 1, low: Low { n: 1 } }, Wrap { a: 1, low: Low { n: 2 } }, Wrap { a: 0, low: Low { n: 5 } }]
+[(Wrap { a: 1, low: Low { n: 2 } }, 2), (Wrap { a: 1, low: Low { n: 1 } }, 1)]
+[Leaf(Low { n: 2 }), Leaf(Low { n: 1 }), Node(0, Leaf(Low { n: 0 })), Node(1, Leaf(Low { n: 2 })), Node(1, Leaf(Low { n: 1 }))]
+[Gen { v: Low { n: 2 } }, Gen { v: Low { n: 1 } }]
+[Gen { v: (Low { n: 1 }, 1) }, Gen { v: (Low { n: 2 }, 1) }]
+[Tup { t: (Low { n: 2 }, 1), u: () }, Tup { t: (Low { n: 1 }, 1), u: () }]
+[Zeta, Mid(1), Mid(2), Alpha, Alpha]
+[Alpha, Alpha, Mid(2), Mid(1), Zeta]
+[Point { a: 2, z: 1 }, Point { a: 1, z: 2 }]
+[Reverse(2), Reverse(1)]
+[(1, Reverse(1)), (1, Reverse(2)), (0, Reverse(0))]
+[[], [Reverse(2)], [Reverse(1)]]
+[None, Some(Reverse(2)), Some(Reverse(1))]
+[3, 2, 1]
+[3, 2, 1]
+[4, 2, 3, 1]
+[Zeta, Mid(1), Alpha]
+(Some(3), Some(1))
+(false, false, true, false)
+(1, -1, 1)
+"#,
+    );
+}
+
+/// Maps and sets iterate in the structural order of ADR 0104 on every target:
+/// names of variants and fields, not their declaration or an `Ord`.
+#[test]
+fn nominal_keys_iterate_in_one_order() {
+    let cli = Cli::new();
+    cli.agree(
+        "@derive(Eq, Hash)\nenum Key { Z, A }\n",
+        "  println([(Key.Z, 1), (Key.A, 2)].iter().to_map().iter().map(fn(p) { p.1 }).collect())",
+        "[2, 1]\n",
+    );
+    // Keys ignore a handwritten `Ord`, also where their names ascend.
+    cli.agree(
+        r#"@derive(Eq, Hash)
+struct Low { n: Int }
+impl Ord for Low { fn cmp(self: Low, other: Low) -> Int { other.n.cmp(self.n) } }
+@derive(Eq, Hash, Ord)
+struct Pair { b: Low, a: Int }
+"#,
+        r#"  let xs = [Low { n: 2 }, Low { n: 1 }, Low { n: 3 }]
+  println((xs.sorted().first(), Set.from(xs)))
+  let ps = [Pair { b: Low { n: 1 }, a: 2 }, Pair { b: Low { n: 2 }, a: 1 }]
+  println((ps.sorted().first(), ps.group_by(fn(p) { p }).keys().first()))
+  println(xs.group_by(fn(x) { (x, x.n) }).keys().map(fn(k) { k.0.n }).collect())"#,
+        r#"(Some(Low { n: 3 }), Set{Low { n: 1 }, Low { n: 2 }, Low { n: 3 }})
+(Some(Pair { a: 1, b: Low { n: 2 } }), Some(Pair { a: 1, b: Low { n: 2 } }))
+[1, 2, 3]
+"#,
+    );
+    cli.agree(
+        r#"@derive(Eq, Hash)
+enum Key { Z, A }
+@derive(Eq, Hash)
+enum Other { A, Q }
+@derive(Eq, Hash)
+enum Mixed { M, A, B }
+@derive(Eq, Hash)
+struct Rec { z: Int, a: Int }
+@derive(Eq, Hash)
+enum Pay { Zed(Int), Alpha(Rec), Mid, Pair(Int, Key) }
+@derive(Eq, Hash)
+struct Deep { r: Result[Int, Key], o: Option[Key], xs: Array[Key], t: (Key, Int), b: Bool, c: Char }
+@derive(Eq, Hash)
+enum List { Nil, Cons(Key, List) }
+@derive(Eq, Hash)
+struct Gen[T] { v: T, a: Int }
+@derive(Eq, Hash, Ord)
+enum Both { Y, X }
+fn deep(r: Result[Int, Key], o: Option[Key], xs: Array[Key], k: Key) -> Deep { Deep { r, o, xs, t: (k, 1), b: true, c: 'c' } }
+"#,
+        r#"  println([(Key.Z, 1), (Key.A, 2)].iter().to_map().iter().map(fn(p) { p.1 }).collect())
+  println([(Mixed.M, 1), (Mixed.A, 2), (Mixed.B, 3)].iter().to_map())
+  println([(Other.Q, 1), (Other.A, 2)].iter().to_map())
+  println([(Rec { z: 1, a: 2 }, 1), (Rec { z: 2, a: 1 }, 2)].iter().to_map())
+  println([(Zed(1), 1), (Mid, 2), (Alpha(Rec { z: 1, a: 2 }), 3), (Alpha(Rec { z: 2, a: 1 }), 4), (Pair(1, Key.Z), 5), (Pair(1, Key.A), 6)].iter().to_map())
+  println([Key.Z, Key.A, Key.Z].group_by(fn(k) { k }))
+  println([((Key.Z, 1), 1), ((Key.A, 2), 2), ((Key.A, 1), 3)].iter().to_map())
+  let ds = [deep(Ok(1), None, [], Key.A), deep(Err(Key.Z), None, [], Key.A), deep(Err(Key.A), None, [], Key.A), deep(Ok(1), Some(Key.Z), [], Key.A), deep(Ok(1), Some(Key.A), [], Key.A), deep(Ok(1), None, [Key.Z], Key.A), deep(Ok(1), None, [Key.A, Key.Z], Key.A), deep(Ok(1), None, [], Key.Z)]
+  let m = ds.iter().enumerate().map(fn(p) { (p.1, p.0) }).to_map()
+  println(m.values().collect())
+  println(ds.iter().map(fn(d) { m.get(d).unwrap() }).collect())
+  println([Cons(Key.Z, Nil), Nil, Cons(Key.A, Nil), Cons(Key.A, Cons(Key.A, Nil))].group_by(fn(k) { k }).keys().collect())
+  println([(Gen { v: Key.Z, a: 1 }, 1), (Gen { v: Key.A, a: 1 }, 2), (Gen { v: Key.A, a: 0 }, 3)].iter().to_map())
+  println([Y, X].sorted())
+  println([(Y, 1), (X, 2)].iter().to_map().remove(X).insert(X, 3))
+  let mut s: Set[Key] = Set.new()
+  s = s.insert(Key.Z).insert(Key.A)
+  println((s, s.contains(Key.Z), s.remove(Key.Z)))
+  for k in Map.new().insert(Key.Z, 1).insert(Key.A, 2) { println(k) }"#,
+        r#"[2, 1]
+Map{A: 2, B: 3, M: 1}
+Map{A: 2, Q: 1}
+Map{Rec { a: 1, z: 2 }: 2, Rec { a: 2, z: 1 }: 1}
+Map{Alpha(Rec { a: 1, z: 2 }): 4, Alpha(Rec { a: 2, z: 1 }): 3, Mid: 2, Pair(1, A): 6, Pair(1, Z): 5, Zed(1): 1}
+Map{A: [A], Z: [Z, Z]}
+Map{(A, 1): 3, (A, 2): 2, (Z, 1): 1}
+[2, 1, 0, 6, 5, 7, 4, 3]
+[0, 1, 2, 3, 4, 5, 6, 7]
+[Cons(A, Cons(A, Nil)), Cons(A, Nil), Cons(Z, Nil), Nil]
+Map{Gen { a: 0, v: A }: 3, Gen { a: 1, v: A }: 2, Gen { a: 1, v: Z }: 1}
+[Y, X]
+Map{X: 3, Y: 1}
+(Set{A, Z}, true, Set{A})
+A
+Z
+"#,
+    );
+}
+
+/// Every operation that orders values uses `Ord`, and every operation of a
+/// map or set the structural order of its keys.
+#[test]
+fn ordering_and_key_operations() {
+    let cli = Cli::new();
+    // The comparison alone asks for the prelude of Core.
+    cli.agree(
+        "@derive(Eq, Ord)\nenum K { Z, A }\nimpl K { fn low(self: K) -> Bool { self.cmp(A) < 0 } }\n",
+        "  println((Z.low(), A.low()))",
+        "(true, false)\n",
+    );
+    cli.agree(
+        r#"import std.order
+@derive(Eq)
+struct Low { n: Int }
+impl Ord for Low { fn cmp(self: Low, other: Low) -> Int { other.n.cmp(self.n) } }
+@derive(Eq, Ord)
+struct Wrap { a: Int, low: Low }
+@derive(Eq, Ord, Hash)
+enum K { Z, M(Int), A }
+fn cmp[T: Ord](a: T, b: T) -> Int { a.cmp(b) }
+fn w(a: Int, n: Int) -> Wrap { Wrap { a, low: Low { n } } }
+"#,
+        r#"  println((cmp(w(1, 1), w(1, 2)), cmp(Z, A), cmp(M(2), M(1)), cmp(Low { n: 1 }, Low { n: 2 }), cmp(1, 2), w(1, 1).cmp(w(1, 2)), Z.cmp(A)))
+  println((w(1, 1) < w(1, 2), w(1, 1) >= w(1, 2), Z < M(1), M(1) < A))
+  println([3, 1, 2].sort_by_key(fn(x) { w(1, x) }))
+  println([3, 1, 2].iter().min_by_key(fn(x) { order.Reverse(x) }))
+  let a = Set.from([Z, A, M(2)])
+  let b = Set.from([A, M(1), M(2)])
+  println((a, b, a.union(b), a.intersection(b), a.difference(b)))
+  println((a == Set.from([M(2), Z, A]), a.contains(M(2)), a.contains(M(3)), a.len()))
+  let m = Map.from([(Z, 1), (M(3), 2), (A, 3), (M(1), 4)])
+  println((m, m.keys().collect(), m.values().collect(), m.get(A), m.remove(M(3)), m.get(M(9))))
+  println((m == Map.from([(M(1), 4), (A, 3), (M(3), 2), (Z, 1)]), m.contains_key(Z), m.map_values(fn(v) { v * 2 })))
+  println(m.iter().map(fn(p) { p.1 }).collect())
+  println((Some(Z) , [(Z, 1), (A, 2)].sorted(), [[A], [Z], []].len()))"#,
+        r#"(1, -1, 1, 1, -1, 1, -1)
+(false, true, true, true)
+[3, 2, 1]
+Some(3)
+(Set{A, M(2), Z}, Set{A, M(1), M(2)}, Set{A, M(1), M(2), Z}, Set{A, M(2)}, Set{Z})
+(true, true, false, 3)
+(Map{A: 3, M(1): 4, M(3): 2, Z: 1}, [A, M(1), M(3), Z], [3, 4, 2, 1], Some(3), Map{A: 3, M(1): 4, Z: 1}, None)
+(true, true, Map{A: 6, M(1): 8, M(3): 4, Z: 2})
+[3, 4, 2, 1]
+(Some(Z), [(Z, 1), (A, 2)], 3)
+"#,
+    );
+    // Core has none of these methods, so the Wasm targets reject them.
+    cli.source(
+        r#"@derive(Eq)
+struct Low { n: Int }
+impl Ord for Low { fn cmp(self: Low, other: Low) -> Int { other.n.cmp(self.n) } }
+@derive(Eq, Ord)
+struct Wrap { a: Int, low: Low }
+@derive(Eq, Ord, Hash)
+enum K { Z, M(Int), A }
+fn top[T: Ord](xs: Array[T]) -> Option[T] { xs.iter().max() }
+fn w(a: Int, n: Int) -> Wrap { Wrap { a, low: Low { n } } }
+fn main() effects { Console } {
+  println((top([w(1, 1), w(1, 2)]), top([Z, A, M(1)]), [Z, A].iter().min()))
+  println([w(1, 1), w(1, 2), w(0, 3)].top_k(2))
+  println([w(1, 2), w(1, 1)].is_sorted())
+  let nested = [((Low { n: 2 }, 1), 0), ((Low { n: 1 }, 1), 0)]
+  println((nested.is_sorted(), nested.iter().min().unwrap().0.0, nested.iter().max().unwrap().0.0, nested[0].cmp(nested[1]), nested[0] < nested[1]))
+}
+"#,
+    );
+    for target in ["interpreter", "native", "js"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(
+            text(out),
+            r#"(Some(Wrap { a: 1, low: Low { n: 1 } }), Some(A), Some(Z))
+[Wrap { a: 1, low: Low { n: 1 } }, Wrap { a: 1, low: Low { n: 2 } }]
+true
+(true, Low { n: 2 }, Low { n: 1 }, -1, true)
+"#,
+            "{target}"
+        );
+    }
+}
+
+/// Core has no variants with named fields, so `wasip2` rejects them; the
+/// other targets take their older path.
+#[test]
+fn keys_with_named_fields_iterate_in_one_order() {
+    let cli = Cli::new();
+    cli.source(
+        r#"@derive(Eq, Hash)
+enum Key { Z, A }
+@derive(Eq, Hash)
+enum Pay { Mid, Named { y: Int, b: Key }, Early }
+fn main() effects { Console } {
+  println([(Mid, 1), (Named { y: 1, b: Key.Z }, 2), (Named { y: 2, b: Key.A }, 3), (Early, 4)].iter().to_map())
+}
+"#,
+    );
+    for target in ["interpreter", "native", "js", "wasm-gc"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(
+            text(out),
+            "Map{Early: 4, Mid: 1, Named { b: A, y: 2 }: 3, Named { b: Z, y: 1 }: 2}\n",
+            "{target}"
+        );
+    }
+}
+
+/// Padding doubles its filling, so a wide field costs O(width).
+#[test]
+fn wide_padding() {
+    let cli = Cli::new();
+    cli.agree(
+        "",
+        r#"  let a = f"{1.5:1048576.2}"
+  println((a.len(), a.ends_with(" 1.50")))
+  let b = f"{"é🌸":<65536}|"
+  println((b.len(), b.starts_with("é🌸 "), b.ends_with(" |")))
+  println("x".pad_start(65536, 'é').len())
+  println("x".pad_end(3, 'é') + "|" + "xyz".pad_end(3, '-') + "|" + "xyz".pad_start(1, '-') + "|" + "x".pad_start(8, '🌸'))
+  println(f"[{7:1}] [{7:2}] [{7:5}] [{-7:<4}]")"#,
+        r#"(1048576, true)
+(65537, true, true)
+65536
+xéé|xyz|xyz|🌸🌸🌸🌸🌸🌸🌸x
+[7] [ 7] [    7] [-7  ]
+"#,
+    );
+}
+
+/// The marker of an interpolated field never reaches the public `.format()`.
+/// The Wasm targets reject that method, as before.
+#[test]
+fn public_format_keeps_its_grammar() {
+    let cli = Cli::new();
+    cli.source(
+        r#"fn main() effects { Console } {
+  let inf = 1.0 / 0.0
+  println((42.format("~>4"), 42.format("~<4"), 7.format("~"), 1.5.format("~8.2")))
+  println((inf.format("~.2"), inf.format(".2"), (-inf).format("8"), (0.0 / 0.0).format("~")))
+  println((1.5.format("8.2"), 1234567.format(",")))
+  println(f"[{inf:.2}] [{inf:8.2}]")
+}
+"#,
+    );
+    for target in ["interpreter", "native", "js"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(
+            text(out),
+            "(Some(\"~~42\"), Some(\"42~~\"), None, None)\n(None, None, None, None)\n(Some(\"    1.50\"), Some(\"1,234,567\"))\n[inf] [     inf]\n",
+            "{target}"
+        );
+    }
+    for target in ["wasm-gc", "wasip2"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert!(!out.status.success(), "{target}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("SHK-B001"),
+            "{target}: {out:?}"
+        );
+    }
+}
+
 #[test]
 fn diagnostics_agree_in_both_checkers() {
     let cli = Cli::new();
     let hint = "; a for loop over a map yields only its keys; use .iter() for (key, value) pairs";
     let main = |body: &str| format!("fn main() {{\n  {body}\n}}\n");
+    let boxed = "@derive(Eq, Ord)\nstruct Boxed[T] { value: T }\n";
+    // A user method with the name the hint uses internally.
+    let entries = "trait Pairs { fn entries(self: Self) -> Array[(Int, Int)] }\nimpl[T] Pairs for Array[T] { fn entries(self: Self) -> Array[(Int, Int)] { [(1, 2)] } }\n";
     let cases = [
         (
             main("let m = Map.new().insert(\"a\", 1)\n  for (k, v) in m { let x = k }"),
@@ -390,6 +741,18 @@ fn diagnostics_agree_in_both_checkers() {
             "(k, v)",
         ),
         (
+            format!("{entries}{}", main("let m = [1, 2]\n  for (k, v) in m { let x = k }")),
+            "SHK-T001",
+            "expected Int, found (_, _)".into(),
+            "(k, v)",
+        ),
+        (
+            format!("{entries}{}", main("let m = Map.new().insert(1, 2)\n  for (k, v) in m { let x = k }")),
+            "SHK-T001",
+            format!("expected Int, found (_, _){hint}"),
+            "(k, v)",
+        ),
+        (
             main("let m = Map.new().insert(1, 1)\n  for (a, b, c) in m { let x = a }"),
             "SHK-T001",
             "expected Int, found (_, _, _)".into(),
@@ -400,6 +763,43 @@ fn diagnostics_agree_in_both_checkers() {
             "SHK-T001",
             "P does not implement Ord, which 'sorted_desc' needs to compare its elements".into(),
             "sorted_desc",
+        ),
+        // A derived `Ord` of a generic type needs `Ord` of its argument.
+        (
+            format!("{boxed}{}", main("let xs = [Boxed { value: 1.5 }].sorted_desc()")),
+            "SHK-T001",
+            "Boxed[F64] does not implement Ord, which 'sorted_desc' needs to compare its elements".into(),
+            "sorted_desc",
+        ),
+        (
+            format!("{boxed}{}", main("let xs = [(1, Boxed { value: 1.5 })].sorted_desc()")),
+            "SHK-T001",
+            "(Int, Boxed[F64]) does not implement Ord, which 'sorted_desc' needs to compare its elements".into(),
+            "sorted_desc",
+        ),
+        (
+            format!("{boxed}{}", main("let xs = [Boxed { value: Boxed { value: 1.5 } }].sorted_desc()")),
+            "SHK-T001",
+            "Boxed[Boxed[F64]] does not implement Ord, which 'sorted_desc' needs to compare its elements".into(),
+            "sorted_desc",
+        ),
+        (
+            format!("{boxed}{}", main("let xs = [Boxed { value: 1.5 }].sorted()")),
+            "SHK-T007",
+            "Boxed[F64] does not implement Ord".into(),
+            "sorted",
+        ),
+        (
+            format!("{boxed}{}", main("let xs = [Boxed { value: 1.5 }].is_sorted()")),
+            "SHK-T007",
+            "Boxed[F64] does not implement Ord".into(),
+            "is_sorted",
+        ),
+        (
+            format!("{boxed}{}", main("let x = [Boxed { value: 1.5 }].iter().min()")),
+            "SHK-T007",
+            "Boxed[F64] does not implement Ord".into(),
+            "min",
         ),
         (
             main("let g = [1.5].group_by(fn(x) { x })"),
@@ -435,10 +835,30 @@ fn diagnostics_agree_in_both_checkers() {
             );
         }
     }
-    let (code, message, at) = cli.error(&main("let d = Deque.from(5)"), false);
-    assert_eq!(
-        (code.as_str(), message.as_str(), at.as_str()),
-        ("SHK-T001", "expected Array[_], found Int", "5")
+    // Only an array has the elements of the deque; an option or an iterator
+    // has `iter` or `to_deque` too, but is no array.
+    for (value, found) in [
+        ("5", "Int"),
+        ("Some(1)", "Option[Int]"),
+        ("\"ab\"", "String"),
+        ("Deque.from([1])", "Deque[Int]"),
+    ] {
+        let source = main(&format!("let d = Deque.from({value})"));
+        for host in [false, true] {
+            let (code, message, at) = cli.error(&source, host);
+            assert_eq!(
+                (code.as_str(), message),
+                ("SHK-T001", format!("expected Array[_], found {found}")),
+                "host={host}: {source}"
+            );
+            assert!(at == value || host && at.starts_with(value), "{at}");
+        }
+    }
+    // An element type that satisfies the bound of the generic `Ord`.
+    cli.agree(
+        boxed,
+        "  println([Boxed { value: 1 }, Boxed { value: 2 }].sorted_desc())",
+        "[Boxed { value: 2 }, Boxed { value: 1 }]\n",
     );
     // A map with pairs as keys destructures its keys.
     cli.agree(
@@ -460,16 +880,31 @@ fn lint_reports_lost_groups() {
   println(xs.group_by_key(fn(x) { x % 2 }).len())
   // shiki-allow SHK-W010 the last run of each key is wanted
   println(xs.group_by_key(fn(x) { x % 2 }).iter().to_map())
+  // A user type groups the way it likes.
+  let bag = Bag { items: xs }
+  println(bag.group_by_key(fn(x) { x % 2 }).iter().to_map())
+  println(Map.from(bag.group_by_key(fn(x) { x % 2 })))
+  println(bag.items.iter().group_by_key(fn(x) { x % 2 }).iter().to_map())
+}
+struct Bag { items: Array[Int] }
+impl Bag {
+  fn group_by_key(self: Bag, f: fn(Int) -> Int) -> Array[(Int, Int)] {
+    self.items.iter().map(fn(x) { (f(x), x) }).collect()
+  }
 }
 "#,
     );
     let out = cli.run(&["lint", "main.shiki"]);
     let found = String::from_utf8(out.stderr).unwrap();
     let lines: Vec<&str> = found.lines().filter(|l| l.contains("SHK-W010")).collect();
-    assert_eq!(lines.len(), 2, "{found}");
+    assert_eq!(lines.len(), 3, "{found}");
     assert!(lines[0].starts_with("main.shiki:3:14: warning[SHK-W010]: group_by_key groups only"));
     assert!(
         lines[1].starts_with("main.shiki:4:23: warning[SHK-W010]"),
+        "{found}"
+    );
+    assert!(
+        lines[2].starts_with("main.shiki:13:28: warning[SHK-W010]"),
         "{found}"
     );
 }
