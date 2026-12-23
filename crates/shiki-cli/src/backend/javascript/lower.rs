@@ -322,7 +322,18 @@ fn generate_mode(
     for (call, file) in [
         ("\"Toml.", include_str!("formats.mjs")),
         ("\"Yaml.", include_str!("formats.mjs")),
-        ("\"Yaml.", include_str!("yamlread.mjs")),
+        (
+            "\"Toml.",
+            super::strip_esm_export(include_str!("documents.mjs")),
+        ),
+        (
+            "\"Yaml.",
+            super::strip_esm_export(include_str!("documents.mjs")),
+        ),
+        (
+            "\"Yaml.",
+            super::strip_esm_export(include_str!("yamlread.mjs")),
+        ),
         ("calendarOp(", include_str!("calendar.mjs")),
         (
             "regexOp(",

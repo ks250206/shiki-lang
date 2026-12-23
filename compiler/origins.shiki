@@ -1,0 +1,182 @@
+module origins
+
+// ADR 0368. Where rewritten source text comes from.
+//
+// The static codecs rewrite user modules and check the package again, so a
+// span of the checked program counts bytes of the rewritten text. Each rewrite
+// therefore records the parts of the text it wrote, and the spans go back
+// through those records before a diagnostic or a trap site can show them.
+import ir
+import resolve
+
+// Bytes `start..<end` of the new text. A copied part is `end - start` bytes
+// from `from`. Any other part was generated for all of `from..<to`.
+pub struct Part {
+  pub start: Int,
+  pub end: Int,
+  pub from: Int,
+  pub to: Int,
+  pub copied: Bool,
+}
+
+// A text under construction with its parts, which cover it in order.
+pub struct Draft {
+  pub pieces: Array[String],
+  pub parts: Array[Part],
+  pub size: Int,
+}
+
+pub fn draft() -> Draft { Draft { pieces: [], parts: [], size: 0 } }
+
+pub fn text(d: Draft) -> String { d.pieces.join("") }
+
+fn add(d: Draft, piece: String, from: Int, to: Int, copied: Bool) -> Draft {
+  if piece == "" {
+    return d
+  }
+  let end = d.size + piece.byte_len()
+  Draft { pieces: d.pieces.push(piece), parts: d.parts.push(Part { start: d.size, end, from, to, copied }), size: end }
+}
+
+pub fn copy(d: Draft, piece: String, from: Int) -> Draft { add(d, piece, from, from + piece.byte_len(), true) }
+
+pub fn generate(d: Draft, piece: String, site: (Int, Int)) -> Draft { add(d, piece, site.0, site.1, false) }
+
+pub fn append(d: Draft, next: Draft) -> Draft {
+  let mut parts = d.parts
+  for p in next.parts { parts = parts.push(Part { start: p.start + d.size, end: p.end + d.size, ..p }) }
+  Draft { pieces: d.pieces.concat(next.pieces), parts, size: d.size + next.size }
+}
+
+fn part_at(parts: Array[Part], byte: Int) -> Part {
+  let mut low = 0
+  let mut high = parts.len()
+  while low + 1 < high {
+    let mid = (low + high) / 2
+    if parts[mid].start <= byte { low = mid } else { high = mid }
+  }
+  parts[low]
+}
+
+fn place(parts: Array[Part], start: Int, end: Int) -> (Int, Int) {
+  let first = part_at(parts, start)
+  let last = part_at(parts, if end > start { end - 1 } else { start })
+  let from = if first.copied { first.from + start - first.start } else { first.from }
+  let to = if last.copied { last.from + end - last.start } else { last.to }
+  (from, from.max(to))
+}
+
+// The rewrites of one package, the oldest first. Each maps the index of a
+// changed file to the parts of its new text.
+pub struct Origins { pub rewrites: Array[Map[Int, Array[Part]]] }
+
+pub fn none() -> Origins { Origins { rewrites: [] } }
+
+pub fn after(o: Origins, rewrite: Map[Int, Array[Part]]) -> Origins { Origins { rewrites: o.rewrites.push(rewrite) } }
+
+fn written(o: Origins, file: Int, start: Int, end: Int) -> (Int, Int) {
+  let mut at = (start, end)
+  for rewrite in o.rewrites.iter().rev() {
+    if let Some(parts) = rewrite.get(file) { at = place(parts, at.0, at.1) }
+  }
+  at
+}
+
+fn changed(o: Origins, file: Int) -> Bool { o.rewrites.iter().any(fn(r: Map[Int, Array[Part]]) { r.contains_key(file) }) }
+
+pub fn problem(o: Origins, d: resolve.Problem) -> resolve.Problem {
+  if d.at.start < 0 || d.at.start >= ir.SYNTHETIC || !changed(o, d.at.file) {
+    return d
+  }
+  let (start, end) = written(o, d.at.file, d.at.start, d.at.end)
+  resolve.Problem { at: resolve.Loc { start, end, ..d.at }, ..d }
+}
+
+fn span(o: Origins, at: ir.Span) -> ir.Span {
+  if ir.is_synthetic(at) || !changed(o, at.file) {
+    return at
+  }
+  let (start, end) = written(o, at.file, at.start, at.end)
+  ir.Span { start, end, ..at }
+}
+
+fn line(source: String, byte: Int) -> Int {
+  let mut line = 1
+  let mut at = 0
+  for row in source.split("\n") {
+    at += row.byte_len() + 1
+    if at > byte { break }
+    line += 1
+  }
+  line
+}
+
+// `p` with the spans of the written files. The parser has already put the line
+// into the label of a `dbg!`, so that text follows its call.
+pub fn program(o: Origins, p: ir.Program, files: Array[(String, String)], trace_files: Array[(String, String)]) -> ir.Program {
+  if o.rewrites.is_empty() {
+    return p
+  }
+  let mut functions: Array[ir.Function] = []
+  let mut trace = -1
+  for (i, op) in p.operations.iter().enumerate() { if op.item.name == "$dbg" { trace = i } }
+  for f in p.functions {
+    let sig = f.signature
+    if !changed(o, sig.item.span.file) {
+      functions = functions.push(f)
+      continue
+    }
+    let mut blocks: Array[ir.Block] = []
+    for b in f.blocks {
+      let mut labels: Map[Int, Int] = Map.new()
+      let mut instructions: Array[ir.Instruction] = []
+      for i in b.instructions {
+        let at = span(o, i.result.span)
+        if let ir.Op.Perform(op, args) = i.op && op == trace { labels = labels.insert(args[0], at.start) }
+        instructions = instructions.push(ir.Instruction { result: ir.Definition { span: at, ..i.result }, op: i.op })
+      }
+      if !labels.is_empty() {
+        for (k, i) in instructions.iter().enumerate() {
+          let start = labels.get(i.result.id).unwrap_or(-1)
+          if start < 0 { continue }
+          if let ir.Op.Text(label) = i.op {
+            let file = i.result.span.file
+            let path = "[" + trace_files[file].0 + ":"
+            let rest = label.strip_prefix(path).unwrap().split_once("]").unwrap().1
+            let shown = path + line(files[file].1, start).to_string() + "]" + rest
+            instructions[k] = ir.Instruction { op: ir.Op.Text(shown), ..i }
+          }
+        }
+      }
+      let params = b.params.iter().map(fn(d: ir.Definition) { ir.Definition { span: span(o, d.span), ..d } }).collect()
+      let terminator = match b.terminator {
+        Some(t) => Some(ir.Terminator { span: span(o, t.span), ..t }),
+        None => None,
+      }
+      blocks = blocks.push(ir.Block { span: span(o, b.span), params, instructions, terminator, ..b })
+    }
+    let params = sig.params.iter().map(fn(a: ir.Param) { ir.Param { item: named(o, a.item), ..a } }).collect()
+    let signature = ir.Signature { item: named(o, sig.item), params, ..sig }
+    functions = functions.push(ir.Function { signature, blocks, ..f })
+  }
+  let names = fn(items: Array[ir.Named]) { items.iter().map(fn(n: ir.Named) { named(o, n) }).collect() }
+  ir.Program { functions, adts: declarations(o, p.adts), modules: names(p.modules), traits: names(p.traits), ..p }
+}
+
+fn named(o: Origins, item: ir.Named) -> ir.Named { ir.Named { span: span(o, item.span), ..item } }
+
+fn fields(o: Origins, xs: Array[ir.Field]) -> Array[ir.Field] {
+  xs.iter().map(fn(f: ir.Field) { ir.Field { item: named(o, f.item), ..f } }).collect()
+}
+
+fn declarations(o: Origins, adts: Array[ir.Adt]) -> Array[ir.Adt] {
+  let mut out: Array[ir.Adt] = []
+  for a in adts {
+    let shape = match a.shape {
+      ir.Shape.Record(xs) => ir.Shape.Record(fields(o, xs)),
+      ir.Shape.Enum(vs) => ir.Shape.Enum(vs.iter().map(fn(v: ir.Variant) { ir.Variant { item: named(o, v.item), fields: fields(o, v.fields) } }).collect()),
+    }
+    out = out.push(ir.Adt { item: named(o, a.item), params: a.params.iter().map(fn(n: ir.Named) { named(o, n) }).collect(), shape, ..a })
+  }
+  out
+}

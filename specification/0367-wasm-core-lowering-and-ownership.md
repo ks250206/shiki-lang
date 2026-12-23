@@ -16,7 +16,7 @@ Wasm が 1 を使うために `native_user` を立てると、2 と 3 も有効�
 `compiler/features.shiki` の機能別の選択に置き換え、Wasm の値と資源の所有権を定める。
 
 本 ADR の変更は整理だけで、下の「WASI の操作の表」の 2 点を除き、生成結果を変えない。
-**Wasm ではまだどの機能も有効にしない。**
+**この時点の Wasm では、まだどの機能も有効にしない。** 後の ADR が有効にした機能は、下の表に示す。
 Runtime ABI 3、Slot ABI 3、Computational Provider ABI 1、Host Provider ABI 2、Core の wire 形式、
 Stage 0 の凍結ファイルは変更しない。
 
@@ -33,7 +33,7 @@ Stage 0 の凍結ファイルは変更しない。
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
 | `features.native()` | `--target native --pipeline core` | 全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | 今は `none()` と同じ |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `codecs` だけ（[ADR 0368](0368-wasm-static-codecs.md)） |
 | `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 

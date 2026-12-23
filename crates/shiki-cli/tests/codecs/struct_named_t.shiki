@@ -1,0 +1,23 @@
+@derive(Eq)
+struct T {
+  x: Int,
+}
+impl T {
+  fn default() -> Self { T { x: 99 } }
+}
+@derive(Default, Eq)
+struct Limits {
+  max: Int = 100,
+  label: String = "default-limit",
+}
+@derive(Eq)
+struct Holder {
+  @serde(default) limits: Limits,
+  name: String,
+}
+fn main() effects { Console } {
+  let h: Holder = Json.decode("{\"name\":\"ok\"}").unwrap()
+  println((T.default().x, h))
+  assert T.default().x == 99
+  assert h.limits.max == 100 && h.limits.label == "default-limit"
+}

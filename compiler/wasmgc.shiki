@@ -26,6 +26,7 @@ import core_js
 import async_legacy
 import sourcemap
 import features
+import origins
 import shapes
 import types as source_types
 
@@ -558,7 +559,7 @@ pub fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
 // import or helper; host-backed intrinsics stay outside the port.
 fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
   let infinity = [0x44].concat(le64(0x7ff0000000000000))
-  let unary = [("f64.neg", 0x9a), ("f64.abs", 0x99), ("f64.sqrt", 0x9f), ("f64.floor", 0x9c), ("f64.ceil", 0x9b), ("f64.trunc", 0x9d), ("int.to_f64", 0xb9), ("char.code", 0xad), ("char.from", 0xa7)]
+  let unary = [("f64.neg", 0x9a), ("f64.abs", 0x99), ("f64.sqrt", 0x9f), ("f64.floor", 0x9c), ("f64.ceil", 0x9b), ("f64.trunc", 0x9d), ("int.to_f64", 0xb9), ("char.code", 0xad), ("char.from", 0xa7), ("f64.bits", 0xbd), ("f64.from_bits", 0xbf)]
   for (n, op) in unary {
     if n == name {
       return Some(([0], [op]))
@@ -646,6 +647,13 @@ const I64_REM_S: Array[Int] = [0x81]
 const I32_WRAP: Array[Int] = [0xa7]
 const I64_EXTEND_U: Array[Int] = [0xad]
 const I64_REINTERPRET: Array[Int] = [0xbd]
+const SELECT: Array[Int] = [0x1b]
+const I32_SHR_U: Array[Int] = [0x76]
+const I32_LT_S: Array[Int] = [0x48]
+const I32_GT_S: Array[Int] = [0x4a]
+const I64_AND: Array[Int] = [0x83]
+const F64_LT: Array[Int] = [0x63]
+const F64_GE: Array[Int] = [0x66]
 
 pub fn flat(ops: Array[Array[Int]]) -> Array[Int] {
   let mut out: Array[Int] = []
@@ -669,6 +677,8 @@ pub struct Extra {
   pub syscalls: Array[String],
   pub diagnostics: Array[(ir.Span, String, String)],
   pub captures: Bool,
+  // Some printer formats a float.
+  pub floats: Bool,
   // Type entries after the recursive group, and how many.
   pub types: Array[Int],
   pub type_count: Int,
@@ -1437,7 +1447,11 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let start = put(b, [i32c(op)])
         return Ok(put(get(start, xs[0]), [[0xb8], zero, call(3), zero, [0x62]]))
       }
-      if name.starts_with("dense.") && name != "dense.exchange" {
+      if name == "dense.formats" && !b.x.wasi {
+        let (ready, helper) = formats_helper(b)
+        return Ok(put(get(ready, xs[0]), [call(helper)]))
+      }
+      if name.starts_with("dense.") && !["dense.exchange", "dense.formats"].contains(name) {
         return Ok(dense_op(b, name, xs, ty))
       }
       if (name == "provider.call" || name == "dense.exchange") && b.x.wasi {
@@ -2101,6 +2115,14 @@ fn scalar_eq(t: ir.Ty) -> Array[Int] {
   }
 }
 
+// Array elements load as nullable, or as F32 lanes the comparisons widen.
+fn present(t: Table, part: ir.Ty, load: Array[Int]) -> Array[Int] {
+  match value_of(t, part) {
+    Val.Ref(false, _) => load.concat(AS_NON_NULL),
+    _ => if part == ir.Ty.F32 { load.push(0xbb) } else { load },
+  }
+}
+
 fn compare_part(start: Body, part: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, Array[Int]), Unsupported] {
   let (b, op) = if eq && !scalar_eq(part).is_empty() {
     (start, scalar_eq(part))
@@ -2139,7 +2161,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       raw_get(0), raw_get(1), compare_op("lt", true), IF_I32, i32c(-1), ELSE,
       raw_get(0), raw_get(1), compare_op("gt", true), IF_I32, i32c(1), ELSE,
       raw_get(1), sign, raw_get(0), sign, I32_SUB, END, END, END])
-  } else if t == ir.Ty.Octets || t == ir.Ty.String && (b.x.wasi || b.x.library) {
+  } else if t == ir.Ty.Octets || t == ir.Ty.String {
     let a = index_of(b.t, t)
     let j = raw_get(2)
     o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, array_get_u(a), raw_get(1), j, array_get_u(a), I32_SUB, ltee(5), IF, if eq { i32c(0) } else { flat([raw_get(5), i32c(0), [0x48], IF_I32, i32c(-1), ELSE, i32c(1), END]) }, RETURN, END, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4), I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END])
@@ -2150,7 +2172,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     let (next, compare) = compare_part(b, if pair(b.p, part) { ir.Ty.F64 } else { part }, eq, span)?
     b = next
     let j = raw_get(2)
-    let load = if part == ir.Ty.F32 { read_element(b, a).push(0xbb) } else { read_element(b, a) }
+    let load = if pair(b.p, part) { read_element(b, a) } else { present(b.t, part, read_element(b, a)) }
     o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, load, raw_get(1), j, load, compare, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)])
     o = o.concat(if eq { I32_EQ } else { flat([I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END]) })
   } else if let ir.Ty.Slice(part) = t {
@@ -2158,8 +2180,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     let array = index_of(b.t, ir.Ty.Array(part))
     let (next, compare) = compare_part(b, part, eq, span)?
     b = next
-    let mut load = read_element(b, array)
-    if part == ir.Ty.F32 { load = load.push(0xbb) }
+    let mut load = present(b.t, part, read_element(b, array))
     if pair(b.p, part) {
       let (next, reader) = pair_access(b, part, false)
       b = next
@@ -2250,10 +2271,12 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
     },
     // ADR 0288: the host formats both, quoting a nested char.
     ir.Ty.F32 | ir.Ty.F64 => {
+      b = Body { x: Extra { floats: true, ..b.x }, ..b }
       o = flat([i32c(if t == ir.Ty.F32 { -1 } else { 0 }), i32c(7), raw_get(0), I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
     },
     ir.Ty.Tensor(dtype, axes) => {
       // Print the checked shape even though the GC carrier is an array.
+      b = Body { x: Extra { floats: true, ..b.x }, ..b }
       let mode = if dtype == "F32" { -3 } else { -2 }
       let label = "Tensor[" + dtype + ", " + axes.iter().map(ir.index_text).collect().join(", ") + "] ["
       o = flat([text(b.x, label), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END,
@@ -3005,6 +3028,8 @@ pub struct Object {
   imports: Array[Int],
   funcs: Array[Int],
   count: Int,
+  // The bodies of the WASI runtime, apart from the last one.
+  runtime: Array[Int],
   code: Array[Int],
   sinks: Array[Val],
 }
@@ -3036,6 +3061,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
   let mut math = false
   let mut take = false
+  let mut formats = false
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
@@ -3061,6 +3087,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
           }
           for syscall in required { if !syscalls.contains(syscall) { syscalls = syscalls.push(syscall) } }
         }
+        if let ir.Op.Intrinsic("dense.formats", _) = inst.op { formats = true }
         if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
         if let ir.Op.Intrinsic(name, _) = inst.op {
@@ -3075,14 +3102,17 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
       }
     }
   }
+  if (library || wasi) && formats {
+    return Err(unsupported(entry.item.span, "document host import"))
+  }
   if library && (math || take) {
     return Err(unsupported(entry.item.span, "host text or math import"))
   }
   if wasi && math {
     return Err(unsupported(entry.item.span, "Unicode character properties"))
   }
-  let fn_base = if wasi { 14 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
-  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let fn_base = if wasi { 15 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) + (if formats { 1 } else { 0 }) }
+  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -3095,6 +3125,12 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     x = next
     entries = entries.concat(import_entry("shiki:host", "math", ty))
   }
+  if formats {
+    let (next, ty) = add_type(x, func_type([Val.I32, Val.I32], [Val.I32]))
+    x = Extra { named: next.named.insert("import dense.formats", if math { 4 } else { 3 }), ..next }
+    entries = entries.concat(import_entry("shiki:formats", "call", ty))
+  }
+  // `take` finds itself as the last import.
   if take && !wasi {
     let (next, ty) = add_type(x, func_type([Val.I32], [Val.I32]))
     x = next
@@ -3103,17 +3139,18 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   let mut imports = vector(fn_base, entries)
   let mut funcs: Array[Int] = []
   let mut nfuncs = 0
+  let mut runtime: Array[Int] = []
   let mut code: Array[Int] = []
   if library {
     imports = [0]
     funcs = flat([uleb(ty_frame), uleb(ty_trap), uleb(ty_print)])
-    code = flat([body_bytes([], frame_depth()), body_bytes([], [0, 11]), body_bytes([], [0, 11])])
+    runtime = flat([body_bytes([], frame_depth()), body_bytes([], [0, 11]), body_bytes([], [0, 11])])
     nfuncs = 3
   } else if wasi {
     let (next, im, fs, bodies) = wasi_runtime(x, ty_frame, ty_trap, ty_print, index_of(t, ir.Ty.String))
     imports = im
     funcs = fs
-    code = bodies
+    runtime = bodies
     nfuncs = fn_base - 4 - syscalls.len()
     x = next
   }
@@ -3139,7 +3176,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     x = x6
     code = code.concat(body)
   }
-  Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, code, sinks })
+  Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, runtime, code, sinks })
 }
 
 pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench: Array[Int], main_export: Int, library_exports: Array[Int]) -> Array[Int] {
@@ -3148,7 +3185,10 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
   let wasi = x.wasi
   let mut nfuncs = obj.count
   let mut funcs = obj.funcs
-  let mut code = obj.code
+  // The last runtime function has a body only if something prints a float.
+  // Its index stays reserved, since the functions after it are compiled first.
+  let decimal = if !wasi { [] } else if x.floats { body_bytes([(8, Val.I32), (4, Val.I64)], wasi_decimal(x.syscalls.len())) } else { body_bytes([], flat([UNREACHABLE, END])) }
+  let mut code = flat([obj.runtime, decimal, obj.code])
   let sinks = obj.sinks
   let ty_exn = obj.ty_exn
   let mut elements: Array[Int] = []
@@ -3278,18 +3318,35 @@ fn portable(c: infer.Checked, wasi: Bool, chosen: features.Features) -> Result[h
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
 pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, false, [], [], disabled)
+  generate_mode(sources, false, Written { files: [], trace_files: [], origins: origins.none() }, disabled)
 }
 
 pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, true, files, trace_files, disabled)
+  generate_mode(sources, true, Written { files, trace_files, origins: origins.none() }, disabled)
 }
 
-pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled)
+// The files as the user wrote them. Generated codecs are not part of them, and
+// `origins` leads from the checked text back to these files (ADR 0368).
+pub struct Written {
+  pub files: Array[(String, String)],
+  pub trace_files: Array[(String, String)],
+  pub origins: origins.Origins,
 }
 
-pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, written: Written, disabled: String) -> Result[Array[Int], resolve.Problem] {
+  let checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { origins.problem(written.origins, d) })?
+  generate_checked(checked, wasi, written, disabled)
+}
+
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, disabled: String) -> Result[Array[Int], resolve.Problem] {
+  let files = if wasi { written.files } else { [] }
+  let trace_files = written.trace_files
+  let placed = fn(result: Result[ir.Program, resolve.Problem]) {
+    match result {
+      Ok(p) => Ok(origins.program(written.origins, p, written.files, trace_files)),
+      Err(d) => Err(origins.problem(written.origins, d)),
+    }
+  }
   if wasi && !checked.g.functions.contains_key("main") && !checked.g.functions.contains_key("@::main") {
     if let Some(f) = checked.g.functions.get("handle") {
       let req = source_types.Ty.TyNamed("std.http.Request", [])
@@ -3303,21 +3360,20 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
           return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP proxy effect " + label))
         }
       }
-      let pkg = hir.Package { trace_files, ..wasi_package(checked)? }
-      let program = lower.reachable(pkg, "handle")?
+      let program = placed(wasi_package(checked).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { trace_files, ..pkg }, "handle") }))?
       return module_bytes(core_opt.optimize(program, disabled)?, true, files, []).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
   let p = match async_legacy.async_main(checked) {
-    Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main") {
-      Ok(program) => program,
-      Err(_) => async_legacy.specialize(checked, main)?,
+    Some(main) if wasi => {
+      let pkg = wasi_package(checked).map_err(fn(d: resolve.Problem) { origins.problem(written.origins, d) })?
+      match lower.reachable(hir.Package { trace_files, ..pkg }, "main") {
+        Ok(program) => placed(Ok(program))?,
+        Err(_) => placed(async_legacy.specialize(checked, main))?,
+      }
     },
-    Some(main) => async_legacy.specialize(checked, main)?,
-    None => {
-      let pkg = portable(checked, false, features.wasm())?
-      lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
-    },
+    Some(main) => placed(async_legacy.specialize(checked, main))?,
+    None => placed(portable(checked, false, features.wasm()).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { trace_files, ..pkg }, "main") }))?,
   }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
     Ok(bs) => Ok(bs),
@@ -3388,6 +3444,8 @@ fn frame_depth() -> Array[Int] {
   flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
 }
 
+// The functions that every program needs. `assemble` adds the last one,
+// `wasi_decimal`, whose type and index are already reserved here.
 fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: Int) -> (Extra, Array[Int], Array[Int], Array[Int]) {
   let offset = start.syscalls.len()
   let i = Val.I32
@@ -3397,7 +3455,8 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   let (c, pair) = add_type(b, func_type([i, i], [i]))
   let (d, integer) = add_type(c, func_type([Val.I64], []))
   let (e, flag) = add_type(d, func_type([], [i]))
-  let (x, float_ty) = add_type(e, func_type([Val.F64, i], []))
+  let (f, float_ty) = add_type(e, func_type([Val.F64, i], []))
+  let (x, decimal_ty) = add_type(f, func_type([Val.F64], [Val.I64, i]))
   let m = "wasi_snapshot_preview1"
   let mut entries = flat([import_entry(m, "fd_write", write_ty), import_entry(m, "proc_exit", action), import_entry(m, "environ_sizes_get", pair), import_entry(m, "environ_get", pair)])
   let mut next = x
@@ -3428,7 +3487,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   }
   let imports = vector(4 + offset, entries)
   let mut funcs: Array[Int] = []
-  for sig in [frame, trap_ty, print_ty, take_ty, action, integer, action, flag, float_ty, action] { funcs = funcs.concat(uleb(sig)) }
+  for sig in [frame, trap_ty, print_ty, take_ty, action, integer, action, flag, float_ty, action, decimal_ty] { funcs = funcs.concat(uleb(sig)) }
   let a0 = raw_get(0)
   let a1 = raw_get(1)
   let depth = frame_depth()
@@ -3464,7 +3523,8 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   // page (zero-based, word 120). Its transient allocations can grow memory
   // before the guest reaches those pages, so memory.size alone is insufficient.
   let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), word(120), I32_GT_U, IF, i32c(120), a0, STORE32, END, a0, [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
-  (next, imports, funcs, code.concat(body_bytes([], reserve)))
+  code = code.concat(body_bytes([], reserve))
+  (next, imports, funcs, code)
 }
 
 fn wasi_print(offset: Int) -> Array[Int] {
@@ -3513,11 +3573,12 @@ fn wasi_float(offset: Int) -> Array[Int] {
   let scale = raw_get(4)
   let digits = raw_get(2)
   let places = raw_get(3)
-  let limit = fp(10000000000000000.0)
-  // Work in a bounded range. Find the first rounded decimal that
-  // converts back to the input, then place the decimal point.
-  let normalize = flat([LOOP, v, limit, [0x66], IF, v, ten, [0xa3], lset(0), places, i32c(1), I32_SUB, lset(3), br(1), END, v, fp(0.0001), [0x63], IF, v, ten, [0xa2], lset(0), places, i32c(1), I32_ADD, lset(3), br(1), END, END])
-  let rounded = flat([fp(1.0), lset(4), BLOCK, LOOP, v, scale, [0xa2, 0x9e, 0xb0], ltee(2), [0xb9], scale, [0xa3], v, [0x61], br_if(1), digits, i64c(1000000000000000), I64_GE_U, br_if(1), scale, ten, [0xa2], lset(4), places, i32c(1), I32_ADD, lset(3), br(0), END, END])
+  // Up to 15 digits, scale is at most 10^19 and exact, so the quotient is
+  // correctly rounded and one decimal at most converts back. Take the first.
+  // Everything else needs exact integers.
+  let rounded = flat([v, fp(0.0001), F64_GE, v, fp(1000000000000000.0), F64_LT, I32_AND, IF,
+    fp(1.0), lset(4), BLOCK, LOOP, v, scale, [0xa2, 0x9e, 0xb0], ltee(2), [0xb9], scale, [0xa3], v, [0x61], br_if(1), digits, i64c(1000000000000000), I64_GE_U, br_if(1), scale, ten, [0xa2], lset(4), places, i32c(1), I32_ADD, lset(3), br(0), END, END, END,
+    digits, i64c(1), I64_SUB, i64c(999999999999999), I64_GE_U, IF, v, call(14 + offset), lset(3), lset(2), END])
   // For binary32 test the decimal on the original binary32 grid.
   // Start at one significant digit, including for large integers. There
   // are at most nine digits, well inside the precision of the F64 scratch.
@@ -3545,9 +3606,65 @@ fn wasi_float(offset: Int) -> Array[Int] {
   let emit = flat([LOOP, pos, places, I32_EQ, IF, literal_bytes(offset, "."), END, pos, i32c(1), I32_SUB, ltee(5), i32c(64), I32_ADD, LOAD8, call(8 + offset), pos, br_if(0), END, BLOCK, LOOP, places, i32c(0), [0x4e], br_if(1), literal_bytes(offset, "0"), places, i32c(1), I32_ADD, lset(3), br(0), END, END])
   let exponent = flat([raw_get(6), IF, literal_bytes(offset, "e"), raw_get(6), [0xac], call(9 + offset), RETURN, END])
   flat([special, v, zero, [0x61], IF, literal_bytes(offset, "0"), suffix, RETURN, END,
-    narrow, IF, short, ELSE, normalize, rounded, END, reversed, scientific,
+    narrow, IF, short, ELSE, rounded, END, reversed, scientific,
     debug, places, i32c(0), [0x4c], I32_AND, lset(1), prefix, emit, exponent, mode, IF,
     v, [0x9d], v, [0x61], IF, literal_bytes(offset, ".0"), END, END, END])
+}
+
+// The shortest decimal of a positive finite F64, as digits / 10^places: the
+// free-format algorithm of Steele and White on exact integers, with the same
+// interval and tie rules as Rust's formatter. R / S is the rest of the value
+// and M / S the distance to the lower neighbour's midpoint. Each integer has
+// 36 32-bit limbs above the output text. The largest needs 1082 bits.
+fn wasi_decimal(offset: Int) -> Array[Int] {
+  let base = raw_get(1)
+  let p = raw_get(2)
+  let x = raw_get(3)
+  let places = raw_get(4)
+  let wide = raw_get(5)
+  let even = raw_get(6)
+  let sign = raw_get(7)
+  let up = raw_get(8)
+  let f = raw_get(9)
+  let digits = raw_get(10)
+  let carry = raw_get(11)
+  let t = raw_get(12)
+  let (r, m, s) = (0, 144, 288)
+  let limb = fn(at: Int) { flat([base, p, I32_ADD, [0x35, 2], uleb(at)]) }
+  let store = fn(at: Int) { flat([base, p, I32_ADD, t, [0x3e, 2], uleb(at)]) }
+  let limbs = fn(body: Array[Int]) { flat([i64c(0), lset(11), i32c(0), lset(2), LOOP, body, p, i32c(4), I32_ADD, ltee(2), i32c(144), I32_LT_U, br_if(0), END]) }
+  let times_ten = fn(at: Int) { limbs(flat([limb(at), i64c(10), I64_MUL, carry, I64_ADD, lset(12), store(at), t, i64c(32), I64_SHR_U, lset(11)])) }
+  let subtract = limbs(flat([limb(r), limb(s), I64_SUB, carry, I64_SUB, lset(12), store(r), t, i64c(63), I64_SHR_U, lset(11)]))
+  // sign = the sign of a + k * b - c
+  let compare = fn(a: Int, k: Array[Int], b: Int, c: Int) {
+    flat([i32c(0), lset(7), limbs(flat([limb(a), k, limb(b), I64_MUL, I64_ADD, carry, I64_ADD, ltee(12), i64c(32), I64_SHR_U, lset(11),
+      t, i64c(0xffffffff), I64_AND, limb(c), I64_SUB, ltee(12), i64c(0), I64_NE, IF, i32c(1), i32c(-1), t, i64c(0), I64_GT_S, SELECT, lset(7), END])),
+      carry, i64c(0), I64_NE, IF, i32c(1), lset(7), END])
+  }
+  // An even significand owns the midpoints on both sides.
+  let above = flat([compare(r, wide.concat(I64_EXTEND_U), m, s), sign, even, I32_ADD, i32c(0), I32_GT_S])
+  let below = flat([compare(r, i64c(0), r, m), sign, even, I32_SUB, i32c(0), I32_LT_S])
+  // Store 2^n of the integer at `at`. Limbs are little-endian.
+  let bit = fn(at: Int, n: Array[Int]) { flat([base, n, i32c(3), I32_SHR_U, I32_ADD, i32c(1), n, i32c(7), I32_AND, [0x74], [0x3a, 0], uleb(at)]) }
+  let negative = flat([i32c(0), x, I32_SUB])
+  let step = fn(at: Int, by: Int) { flat([raw_get(at), i32c(by), I32_ADD, lset(at)]) }
+  flat([word(16), i32c(7), I32_ADD, i32c(-8), I32_AND, ltee(1), i32c(432), I32_ADD, call(13 + offset), base, i32c(0), i32c(432), [0xfc, 11, 0],
+    raw_get(0), I64_REINTERPRET, ltee(9), i64c(52), I64_SHR_U, I32_WRAP, lset(3), f, i64c((1 << 52) - 1), I64_AND, lset(9),
+    // Below a power of two the lower neighbour is half as far away.
+    f, I64_EQZ, x, i32c(0), I32_NE, I32_AND, i32c(1), I32_ADD, lset(5),
+    x, IF, f, i64c(1 << 52), I64_ADD, lset(9), ELSE, i32c(1), lset(3), END,
+    f, i64c(1), I64_AND, I64_EQZ, lset(6), f, wide, I64_EXTEND_U, I64_SHL, lset(9), x, i32c(1075), I32_SUB, wide, I32_SUB, lset(3),
+    x, i32c(0), I32_LT_S, IF, base, f, [0x37, 0, 0], bit(m, i32c(0)), bit(s, negative),
+    ELSE, base, x, i32c(3), I32_SHR_U, I32_ADD, f, x, i32c(7), I32_AND, I64_EXTEND_U, I64_SHL, [0x37, 0, 0], bit(m, x), bit(s, i32c(0)), END,
+    LOOP, above, IF, times_ten(s), step(4, -1), br(1), END, END,
+    LOOP, times_ten(r), times_ten(m), above, I32_EQZ, IF, step(4, 1), br(1), END, END,
+    LOOP, digits, i64c(10), I64_MUL, lset(10),
+    BLOCK, LOOP, compare(r, i64c(0), r, s), sign, i32c(0), I32_LT_S, br_if(1), subtract, digits, i64c(1), I64_ADD, lset(10), br(0), END, END,
+    step(4, 1), below, lset(3), above, ltee(8), x, I32_OR, I32_EQZ, IF, times_ten(r), times_ten(m), br(1), END, END,
+    compare(r, i64c(1), r, s), up, x, I32_EQZ, sign, i32c(0), [0x4e], I32_OR, I32_AND, IF, digits, i64c(1), I64_ADD, lset(10), END,
+    // The last increment can carry.
+    LOOP, digits, i64c(10), [0x82], I64_EQZ, IF, digits, i64c(10), [0x80], lset(10), step(4, -1), br(1), END, END,
+    digits, places, END])
 }
 
 pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int) -> Result[Array[Int], String] {
@@ -3747,6 +3864,37 @@ fn provider_helper(b: Body, name: String) -> (Body, Int) {
   ])
   let (next, id) = add_helper(x, sig, [(3, Val.I32), (1, nullable(reference(t)))], ops)
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
+}
+
+// Send a packet to the document host four bytes at a time and read the reply
+// the same way (ADR 0368). Locals: the byte count, the position, the current
+// word and the reply.
+fn formats_helper(b: Body) -> (Body, Int) {
+  if let Some(id) = b.x.named.get("dense.formats") {
+    return (b, id)
+  }
+  let t = index_of(b.t, ir.Ty.Octets)
+  let ref_ty = value_of(b.t, ir.Ty.Octets)
+  let host = call(b.x.named.get("import dense.formats").unwrap())
+  let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
+  let at = raw_get(2)
+  let next_word = flat([at, i32c(3), I32_AND, i32c(3), I32_EQ])
+  let step = flat([at, i32c(1), I32_ADD, lset(2), br(0), END, END])
+  let ops = flat([
+    i32c(0), raw_get(0), ARRAY_LEN, ltee(1), host, [0x1a],
+    BLOCK, LOOP, at, raw_get(1), I32_GE_U, br_if(1),
+    raw_get(3), raw_get(0), at, array_get_u(t), at, i32c(3), I32_AND, i32c(3), [0x74, 0x74], [0x72], lset(3),
+    next_word, at, i32c(1), I32_ADD, raw_get(1), I32_EQ, [0x72], IF, i32c(1), raw_get(3), host, [0x1a], i32c(0), lset(3), END,
+    step,
+    i32c(2), i32c(0), host, ltee(1), array_new_default(t), lset(4), i32c(0), lset(2),
+    BLOCK, LOOP, at, raw_get(1), I32_GE_U, br_if(1),
+    at, i32c(3), I32_AND, I32_EQZ, IF, i32c(3), at, host, lset(3), END,
+    raw_get(4), at, raw_get(3), array_set(t), raw_get(3), i32c(8), [0x76], lset(3),
+    step,
+    raw_get(4), AS_NON_NULL, END,
+  ])
+  let (next, id) = add_helper(x, sig, [(3, Val.I32), (1, nullable(reference(t)))], ops)
+  (Body { x: Extra { named: next.named.insert("dense.formats", id), ..next }, ..b }, id)
 }
 
 fn syscall(x: Extra, name: String) -> Array[Int] {

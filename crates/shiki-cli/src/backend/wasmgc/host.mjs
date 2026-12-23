@@ -10,6 +10,7 @@ import {
 import { createJsonHost } from "./json.mjs";
 import { createRegexHost } from "./regex.mjs";
 import { createCryptoHost } from "./crypto.mjs";
+import { createFormatsHost } from "./formats.mjs";
 
 const UTF8_ENC = new TextEncoder();
 // `ignoreBOM: true` ensures leading U+FEFF is preserved verbatim across UTF-8 bridge.
@@ -65,6 +66,8 @@ export function requiredCapabilities(module) {
       json: modules.has("shiki:json"),
       regex: modules.has("shiki:regex"),
       crypto: modules.has("shiki:crypto"),
+      // Listed only for a module that imports it (ADR 0368).
+      ...(modules.has("shiki:formats") ? { formats: true } : {}),
       math: hostNames.has("math"),
       jsStringBuiltins,
     },
@@ -118,6 +121,7 @@ export function createHost(options = {}) {
     json: true,
     regex: true,
     crypto: true,
+    formats: true,
     ...(options.permissions ?? {}),
   };
 
@@ -378,6 +382,7 @@ export function createHost(options = {}) {
   if (permissions.json) imports["shiki:json"] = createJsonHost(bridge);
   if (permissions.regex) imports["shiki:regex"] = createRegexHost(bridge);
   if (permissions.crypto) imports["shiki:crypto"] = createCryptoHost(bridge);
+  if (permissions.formats) imports["shiki:formats"] = createFormatsHost();
 
   return {
     imports,
@@ -439,7 +444,7 @@ export async function instantiate(source, options = {}) {
   const host = createHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
 
   // Enforce explicit host capability permissions before linking.
-  for (const [cap, ns] of [["json", "shiki:json"], ["regex", "shiki:regex"], ["crypto", "shiki:crypto"]]) {
+  for (const [cap, ns] of [["json", "shiki:json"], ["regex", "shiki:regex"], ["crypto", "shiki:crypto"], ["formats", "shiki:formats"]]) {
     if (capabilities[cap] && !host.permissions[cap]) {
       throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability '${ns}'`);
     }

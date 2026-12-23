@@ -1,0 +1,184 @@
+// `String.to_f64` of the WASI targets can miss the nearest F64 by some units
+// in the last place, and a codec must not return another number. Remove this
+// part when `to_f64` is correctly rounded there (ADR 0368).
+//
+// Naturals are little-endian limbs of 28 bits without leading zeros.
+fn scaled(n: Array[Int], by: Int, add: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut carry = add
+  for limb in n {
+    let next = limb * by + carry
+    out = out.push(next % 268435456)
+    carry = next / 268435456
+  }
+  while carry > 0 {
+    out = out.push(carry % 268435456)
+    carry = carry / 268435456
+  }
+  out
+}
+
+// n * base^count for a base up to 5
+fn raised(n: Array[Int], base: Int, count: Int) -> Array[Int] {
+  let mut out = n
+  let mut left = count
+  while left > 0 {
+    let step = if left < 12 { left } else { 12 }
+    let mut by = 1
+    for _ in 0..<step { by = by * base }
+    out = scaled(out, by, 0)
+    left -= step
+  }
+  out
+}
+
+fn order(a: Array[Int], b: Array[Int]) -> Int {
+  if a.len() != b.len() {
+    return if a.len() < b.len() { -1 } else { 1 }
+  }
+  let mut i = a.len()
+  while i > 0 {
+    i -= 1
+    if a[i] != b[i] {
+      return if a[i] < b[i] { -1 } else { 1 }
+    }
+  }
+  0
+}
+
+// The sign of digits * 10^exponent minus the midpoint above the F64 with the
+// bits `word`.
+fn against(digits: Array[Int], exponent: Int, word: Int) -> Int {
+  let field = word / 4503599627370496
+  let fraction = word % 4503599627370496
+  let odd = (if field == 0 { fraction } else { fraction + 4503599627370496 }) * 2 + 1
+  let two = exponent + 1076 - (if field == 0 { 1 } else { field })
+  let left = if exponent > 0 { raised(digits, 5, exponent) } else { digits }
+  let right = raised(scaled([], 1, odd), 5, 0 - exponent)
+  order(raised(left, 2, two), raised(right, 2, 0 - two))
+}
+
+fn ten(count: Int) -> F64 {
+  let mut out = 1.0
+  let mut left = count
+  while left >= 22 {
+    out = out * 1e22
+    left -= 22
+  }
+  while left > 0 {
+    out = out * 10.0
+    left -= 1
+  }
+  out
+}
+
+fn is_digit(text: String, i: Int) -> Bool {
+  i < text.byte_len() && byte(text, i) >= 48 && byte(text, i) <= 57
+}
+
+// The nearest F64 to a decimal, ties to even. An overflow is an infinity.
+pub fn parse_f64(text: String) -> Option[F64] {
+  let n = text.byte_len()
+  let negative = n > 0 && byte(text, 0) == 45
+  let start = if negative || n > 0 && byte(text, 0) == 43 { 1 } else { 0 }
+  let mut i = start
+  let mut seen = 0
+  // Significant digits, the first 18 of them, and the power of ten that
+  // follows the last digit.
+  let mut count = 0
+  let mut lead = 0
+  let mut exponent = 0
+  let mut point = false
+  while is_digit(text, i) || i < n && !point && byte(text, i) == 46 {
+    let c = byte(text, i)
+    if c == 46 { point = true } else {
+      seen += 1
+      if point { exponent -= 1 }
+      if count > 0 || c != 48 {
+        count += 1
+        if count <= 18 { lead = lead * 10 + c - 48 }
+      }
+    }
+    i += 1
+  }
+  if seen == 0 {
+    return None
+  }
+  let end = i
+  if i < n {
+    if byte(text, i) != 101 && byte(text, i) != 69 {
+      return None
+    }
+    i += 1
+    let minus = i < n && byte(text, i) == 45
+    if minus || i < n && byte(text, i) == 43 { i += 1 }
+    if !is_digit(text, i) {
+      return None
+    }
+    let mut e = 0
+    while is_digit(text, i) {
+      // Saturate far above every length a string can have.
+      if e < 1000000000000 { e = e * 10 + byte(text, i) - 48 }
+      i += 1
+    }
+    if i < n {
+      return None
+    }
+    exponent = if minus { exponent - e } else { exponent + e }
+  }
+  let sign = if negative { -1.0 } else { 1.0 }
+  if count == 0 || exponent + count < -324 {
+    return Some(0.0 * sign)
+  }
+  if exponent + count > 309 {
+    return Some(float(9218868437227405312) * sign)
+  }
+  let shift = exponent + (if count > 18 { count - 18 } else { 0 })
+  if count <= 15 && shift >= -22 && shift <= 22 {
+    // Both operands are exact, so one operation rounds once.
+    let x = if shift < 0 { lead.to_f64() / ten(0 - shift) } else { lead.to_f64() * ten(shift) }
+    return Some(x * sign)
+  }
+  // No midpoint between two F64 has more than 767 significant digits. Behind
+  // 800 only the presence of another nonzero digit matters.
+  let mut digits: Array[Int] = []
+  let mut kept = 0
+  let mut rest = 0
+  let mut block = 0
+  let mut unit = 1
+  i = start
+  while i < end {
+    let c = byte(text, i) - 48
+    if c >= 0 && (kept > 0 || c > 0) {
+      if kept < 800 {
+        block = block * 10 + c
+        unit = unit * 10
+        if unit == 100000000 {
+          digits = scaled(digits, unit, block)
+          block = 0
+          unit = 1
+        }
+      } else if c > 0 { rest = 1 }
+      kept += 1
+    }
+    i += 1
+  }
+  digits = scaled(digits, unit * 10, block * 10 + rest)
+  let place = exponent - 1 + (if count > 800 { count - 800 } else { 0 })
+  // The estimate is within a few units in the last place. Adjacent words are
+  // adjacent numbers, so step until the decimal lies between two midpoints.
+  let x = if shift < -300 { lead.to_f64() / 1e300 / ten(-300 - shift) } else if shift < 0 { lead.to_f64() / ten(0 - shift) } else { lead.to_f64() * ten(shift) }
+  let mut word = bits(x)
+  if word >= 9218868437227405312 { word = 9218868437227405311 }
+  while word < 9218868437227405312 {
+    let side = against(digits, place, word)
+    if side < 0 || side == 0 && word % 2 == 0 { break }
+    word += 1
+  }
+  while word > 0 && word < 9218868437227405312 {
+    let side = against(digits, place, word - 1)
+    if side > 0 || side == 0 && word % 2 == 0 { break }
+    word -= 1
+  }
+  Some(float(word) * sign)
+}

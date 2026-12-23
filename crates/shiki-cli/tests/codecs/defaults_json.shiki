@@ -1,0 +1,77 @@
+@derive(Eq)
+struct Limits {
+  max: Int = 100,
+  label: String = "default-limit",
+}
+@derive(Eq)
+struct CustomDef {
+  tag: String,
+  n: Int,
+}
+impl Default for CustomDef {
+  fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
+}
+impl CustomDef {
+  fn default() -> Self { CustomDef { tag: "inherent", n: -1 } }
+}
+@derive(Default, Eq)
+enum Mode {
+  Fast,
+  Slow,
+}
+@derive(Default, Eq)
+struct MixedDef {
+  count: Int = 7,
+  label: String,
+  inner: Limits,
+  flag: Bool = true,
+}
+@derive(Eq)
+struct Page[T] {
+  items: Array[T] = [],
+  total: Int = 0,
+}
+@derive(Eq)
+struct Boxed[T] {
+  value: T,
+  tag: String,
+}
+impl[T: Default] Default for Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
+}
+impl[T: Default] Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "inherent" } }
+}
+@derive(Eq)
+struct Wrap[T] {
+  items: Array[T],
+  label: String,
+}
+impl[T] Default for Wrap[T] {
+  fn default() -> Self { Wrap { items: [], label: "wrap" } }
+}
+@derive(Eq)
+struct Cfg {
+  @serde(default) limits: Limits,
+  @serde(default) custom: CustomDef,
+  @serde(skip) skipped_limits: Limits,
+  @serde(skip) skipped_custom: CustomDef,
+  @serde(default) mode: Mode,
+  @serde(default) mixed: MixedDef,
+  @serde(default) page: Page[Int],
+  @serde(default) boxed: Boxed[Int],
+  @serde(default) wrap: Wrap[String],
+  name: String,
+}
+fn main() effects { Console } {
+  let j: Cfg = Json.decode("{\"name\":\"svc\"}").unwrap()
+  println(j)
+  assert j.limits.max == 100 && j.limits.label == "default-limit"
+  assert j.custom.tag == "custom" && j.custom.n == 42
+  assert j.skipped_limits.max == 100 && j.skipped_custom.n == 42
+  assert j.mode == Mode.Fast
+  assert j.mixed.count == 7 && j.mixed.label == "" && j.mixed.inner.max == 100 && j.mixed.flag
+  assert j.page.items.len() == 0 && j.page.total == 0
+  assert j.boxed.value == 0 && j.boxed.tag == "boxed"
+  assert j.wrap.items.len() == 0 && j.wrap.label == "wrap"
+}

@@ -341,7 +341,7 @@ function yrScanner(text) {
     for (;;) {
       const c = peek();
       if (!YR_NON_SPACE(c) || YR_Z(c)) break;
-      const len = Buffer.byteLength(c);
+      const len = utf8Size(c);
       if (len > budget.n) return undefined;
       budget.n -= len;
       out += c;
@@ -383,14 +383,14 @@ function yrScanner(text) {
       while (YR_BLANK(peek())) { skipBlank(); n++; }
       spend(n);
       const handle = scanTagHandle(true, start);
-      spend(Buffer.byteLength(handle));
+      spend(utf8Size(handle));
       n = 0;
       while (YR_BLANK(peek())) { skipBlank(); n++; }
       spend(n);
       let prefix = "";
       while (YR_URI_CHAR(peek()) || (peek() === "!" )) { prefix += peek(); skipNonBlank(); }
       if (!prefix) yrAt(YR_MSG.missingTagUri, start);
-      spend(Buffer.byteLength(prefix));
+      spend(utf8Size(prefix));
       if (!YR_BLANKZ(peek())) yrAt(YR_MSG.invalidTagDirectiveTerminator, start);
       t = tok(YT_TAG_DIRECTIVE, start, s.mark, { handle, prefix });
     } else {
@@ -1584,9 +1584,10 @@ class YrRead {
 }
 function yrBinary(text, loc, reader) {
   const clean = text.replace(/[ \t\r\n]/g, "");
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 === 1) reader.fail("invalid !!binary base64", loc);
+  const digits = clean.replace(/=+$/, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 === 1 || digits.length % 4 === 1) reader.fail("invalid !!binary base64", loc);
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(clean, "base64"));
+    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(digits), c => c.charCodeAt(0)));
   } catch {
     return reader.fail("!!binary scalar is not valid UTF-8 so cannot be stored into string. If you just use !!binary for documentation/annotation, set ignore_binary_tag_for_string in Options", loc);
   }
@@ -1678,3 +1679,6 @@ function yrRender(text, e) {
   if (shown[shown.length - 1][0] !== e.line) out += "\n" + pad + " |";
   return out;
 }
+
+export { yamlDocument };
+import { codecNamed, dataError, fieldFor, prepared, utf8Size } from "../wasmgc/formatvalues.mjs";

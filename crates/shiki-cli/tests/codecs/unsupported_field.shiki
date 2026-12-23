@@ -1,0 +1,5 @@
+struct Row { id: Int, f: fn(Int) -> Int }
+fn main() effects { Console } {
+  let r: Result[Row, String] = Json.decode("{\"id\":4}")
+  println(r.is_ok())
+}

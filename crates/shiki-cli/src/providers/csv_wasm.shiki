@@ -1,0 +1,8 @@
+// The Wasm targets bound the captures of one run, so an input must not
+// create a closure for each of its records.
+fn csv_in_record[T](result: Result[T, String], index: Int) -> Result[T, String] {
+  match result {
+    Ok(value) => Ok(value),
+    Err(message) => Err("CSV record " + index.to_string() + ": " + message),
+  }
+}

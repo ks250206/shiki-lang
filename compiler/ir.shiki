@@ -599,6 +599,10 @@ pub fn scientific(name: String) -> Option[Int] {
 }
 
 pub fn intrinsic(name: String) -> Option[(Array[String], String, Bool)] {
+  // Only wasm-gc emits this one, so it is not in the shared table (ADR 0368).
+  if name == "dense.formats" {
+    return Some((["Octets"], "Octets", true))
+  }
   if let Some(n) = scientific(name) {
     return Some((Array.filled(n, "Dynamic"), "Dynamic", true))
   }

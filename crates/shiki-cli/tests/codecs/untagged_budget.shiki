@@ -1,0 +1,12 @@
+@serde(untagged)
+enum U {
+  A(Array[U]),
+  B(Array[U]),
+}
+fn main() effects { Console } {
+  let input = "[".repeat(80) + "1" + "]".repeat(80)
+  let j: Result[U, String] = Json.decode(input)
+  let y: Result[U, String] = Yaml.decode(input)
+  println((j, y))
+  assert j.is_err() && y.is_err()
+}

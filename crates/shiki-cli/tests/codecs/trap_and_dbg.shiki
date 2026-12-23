@@ -1,0 +1,19 @@
+struct Row { id: Int, name: String }
+
+fn pick(rows: Array[Row], i: Int) -> Int {
+  rows[i].id
+}
+
+fn dec[T: Codec](s: String) -> Result[T, String] {
+  let _ = dbg!(s.len())
+  Json.decode(s)
+}
+
+fn main() effects { Console } {
+  let rows: Array[Row] = Csv.decode("id,name\n1,a\n").unwrap()
+  let _ = dbg!(rows.len())
+  let r: Row = dec("{\"id\":4,\"name\":\"z\"}").unwrap()
+  println(r)
+  let n = Json.encode(rows).unwrap().len() + pick(rows, 5)
+  println(n)
+}

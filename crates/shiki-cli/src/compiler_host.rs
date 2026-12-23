@@ -381,6 +381,98 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
     })
 }
 
+/// The bundled modules of the Wasm targets (ADR 0368). Without the Unicode
+/// tables of Native, the codecs spell out the few properties they need.
+/// `wasm-gc` has no linked provider, so the TOML and YAML texts of `std.serde`
+/// go to the `shiki:formats` host. WASI has the provider, but no exact
+/// `String.to_f64`.
+pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
+    type Slot = std::sync::OnceLock<String>;
+    static SERDE: [Slot; 2] = [Slot::new(), Slot::new()];
+    static CSV: [Slot; 2] = [Slot::new(), Slot::new()];
+    static WIRE: [Slot; 2] = [Slot::new(), Slot::new()];
+    let edited = |edits: &[(&str, &str)], more: &str| {
+        let mut source = provider_source(key).unwrap().to_owned();
+        for (from, to) in edits {
+            assert!(source.contains(from), "missing {key} hook {from}");
+            source = source.replace(from, to);
+        }
+        source + "\n" + more
+    };
+    let target = usize::from(wasi);
+    match key {
+        "std.serde" => Some(SERDE[target].get_or_init(|| {
+            let mut edits = vec![
+                ("c.is_whitespace()", "u_space(c)"),
+                ("cs[i].is_whitespace()", "u_space(cs[i])"),
+                ("token.to_lower()", "u_lower(token)"),
+                ("raw.trim()", "u_trim(raw)"),
+                ("text.trim()", "u_trim(text)"),
+                ("slice(cs, 0, split).trim()", "u_trim(slice(cs, 0, split))"),
+                (
+                    "slice(cs, split, cs.len()).trim()",
+                    "u_trim(slice(cs, split, cs.len()))",
+                ),
+            ];
+            edits.extend_from_slice(if wasi {
+                &[
+                    ("token.to_f64()", "wire.parse_f64(token)"),
+                    ("tok.to_f64()", "wire.parse_f64(tok)"),
+                    (
+                        "num_str.replace(\",\", \".\").to_f64()",
+                        "wire.parse_f64(num_str.replace(\",\", \".\"))",
+                    ),
+                    ("num_str.to_f64()", "wire.parse_f64(num_str)"),
+                ]
+            } else {
+                &[("wire.call_bytes(\"formats\", ", "wire.call_formats(")]
+            });
+            edited(&edits, include_str!("providers/serde_wasm.shiki"))
+        })),
+        "std.csv" => Some(CSV[target].get_or_init(|| {
+            // The quote is a visible ASCII character here.
+            let quote = (
+                "q.is_alphanumeric()",
+                "(q >= '0' && q <= '9') || (q >= 'A' && q <= 'Z') || (q >= 'a' && q <= 'z')",
+            );
+            let float = [
+                ("module std.csv\n", "module std.csv\nimport std.wire\n"),
+                ("norm.to_f64()", "wire.parse_f64(norm)"),
+            ];
+            let mut edits = vec![
+                quote,
+                (
+                    "csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { \"CSV record \" + idx.to_string() + \": \" + e })?",
+                    "csv_in_record(csv_read_record(b, pos, delim, q_byte, 65536, rem), idx)?",
+                ),
+                (
+                    "csv_read_record(b, pos, delim, 34, width, rem).map_err(fn(e: String) { \"CSV record \" + rec_num.to_string() + \": \" + e })?",
+                    "csv_in_record(csv_read_record(b, pos, delim, 34, width, rem), rec_num)?",
+                ),
+                (
+                    "csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { \"CSV record \" + index.to_string() + \": \" + e })?",
+                    "csv_in_record(csv_read_record(b, pos, delim, q_byte, 65536, rem), index)?",
+                ),
+            ];
+            if wasi {
+                edits.extend(float);
+            }
+            edited(&edits, include_str!("providers/csv_wasm.shiki"))
+        })),
+        "std.wire" => Some(WIRE[target].get_or_init(|| {
+            edited(
+                &[],
+                if wasi {
+                    include_str!("providers/wire_decimal.shiki")
+                } else {
+                    include_str!("providers/wire_formats.shiki")
+                },
+            )
+        })),
+        _ => provider_source(key).or_else(|| shiki_interpreter::standard_module(key)),
+    }
+}
+
 // Key by exact input, so a file changed after preflight cannot pick up
 // another revision's translation.
 pub fn host_source(source: String) -> String {
@@ -455,6 +547,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     .unwrap_or_default()
                     .into(),
             ]
+        }
+        "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
+            vec![wasm_source(&arg(0)?[6..], false).unwrap_or_default().into()]
+        }
+        "Fs.read_text" if arg(0)?.starts_with("\0wasi:") => {
+            vec![wasm_source(&arg(0)?[6..], true).unwrap_or_default().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
             shiki_interpreter::standard_module(&arg(0)?[5..])
@@ -1322,8 +1420,12 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                 }
                 asset!("javascript/fmath.mjs");
                 asset!("javascript/regex.mjs");
+                asset!("javascript/documents.mjs");
+                asset!("javascript/yamlread.mjs");
                 asset!("wasmgc/host.mjs");
                 asset!("wasmgc/crypto.mjs");
+                asset!("wasmgc/formats.mjs");
+                asset!("wasmgc/formatvalues.mjs");
                 asset!("wasmgc/json.mjs");
                 asset!("wasmgc/regex.mjs");
                 let runner = root.join("wasmgc/run.mjs");
