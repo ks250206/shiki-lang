@@ -234,6 +234,10 @@ fn what_no_policy_names_is_refused_before_any_io() {
     let (_turn, world) = world();
     let other = || text(b"127.0.0.1:9");
     let empty = || items(&[]);
+    // `items` keeps only a pointer, so these outlive the calls.
+    let to = [raw(b"d@e.f")];
+    let unknown = [raw(b"days"), raw(b"Int"), raw(b"days")];
+    let mistyped = [raw(b"days"), raw(b"String"), raw(b"days")];
     let cases: Vec<(Begin, Vec<Arg>, &str)> = vec![
         (
             shiki_host_v2_http2_connect,
@@ -258,7 +262,7 @@ fn what_no_policy_names_is_refused_before_any_io() {
                 text(b"mail.example"),
                 text(world.address.as_bytes()),
                 text(b"a@b.c"),
-                items(&[raw(b"d@e.f")]),
+                items(&to),
                 text(b"hi"),
             ],
             "Smtp.send",
@@ -308,23 +312,13 @@ fn what_no_policy_names_is_refused_before_any_io() {
         ),
         (
             shiki_host_v2_ai_tool,
-            vec![
-                text(b"unknown"),
-                text(b"q"),
-                text(b"{}"),
-                items(&[raw(b"days"), raw(b"Int"), raw(b"days")]),
-            ],
+            vec![text(b"unknown"), text(b"q"), text(b"{}"), items(&unknown)],
             "Ai.tool",
         ),
         // The policy says Int.
         (
             shiki_host_v2_ai_tool,
-            vec![
-                text(b"forecast"),
-                text(b"q"),
-                text(b"{}"),
-                items(&[raw(b"days"), raw(b"String"), raw(b"days")]),
-            ],
+            vec![text(b"forecast"), text(b"q"), text(b"{}"), items(&mistyped)],
             "Ai.tool",
         ),
     ];
