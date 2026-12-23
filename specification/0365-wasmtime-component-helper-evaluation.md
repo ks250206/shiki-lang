@@ -272,6 +272,24 @@ For #676, `shiki_host_v2_component_*` belongs in the host provider and starts
 the same helper. The helper writes the error text, so both callers return the
 same one.
 
+## Implementation in #674
+
+The helper is [crates/shiki-component-helper](../crates/shiki-component-helper/README.md),
+a workspace of its own. The [WIT guide](../docs/src/content/docs/en/guide/wit.md)
+describes its use. These points were open or differ from the text above:
+
+| Point | Choice |
+| --- | --- |
+| Wasmtime | 52.0.1, the version measured here. The LTS line 48 was not tried. |
+| Process memory | The helper sets its own limit of 512 MiB before it reads any input: a job object on Windows, `RLIMIT_DATA` on Linux. Its parents then need no platform code. It refuses to run if the system rejects the limit. macOS has none that is enforced, and the handshake reports that. |
+| Policy | `engine`, `helper` (an absolute path) and `fuel` (up to 100 billion) in a `wit_modules` entry |
+| Comparison with the WIT | In the parent, before the helper starts. It covers the called function and the identity of every type it uses. |
+| Concurrent calls | They wait for each other. The wait counts towards the deadline. |
+| Unit of data | The unit above for Wasmtime. Wasmi keeps its older count, so that existing calls do not change. |
+| Values | Untyped bytes in the order of the types, described in `host/wit/wire.rs` |
+
+Linux and macOS have not been run or measured yet.
+
 ## Clarifications to ADR 0364
 
 | ADR 0364 | Finding |

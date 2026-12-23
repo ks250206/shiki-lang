@@ -109,7 +109,7 @@ The generated names of exported interfaces depend only on the set of exports, no
 
 A type keeps its own name after `use`, even if `use` or `type` renames it. If two types of a world would share a Shiki name, those from an interface get the same prefix, such as `KvV1_2_0Entry`. They stay different types even if their fields agree.
 
-An imported interface can supply types, but no functions. As with exported interfaces, the implementation must then be a core module.
+An imported interface can supply types, but no functions. As with exported interfaces, the implementation must then be a core module, or a component that runs in [Wasmtime](#run-wasm-gc-components).
 
 ### Generating
 
@@ -139,7 +139,7 @@ The [target reference](../../reference/targets/) lists the requirements for expo
 | `flags` | No | Never emitted; `EnumSet` cannot be exported |
 | `resource`, `own<T>`, `borrow<T>` | No | Never emitted |
 | Runtime `import` | No | Never emitted |
-| Exporting an `interface` | From a core module only | Never emitted; functions belong directly to the world |
+| Exporting an `interface` | From a core module, or from a component with [Wasmtime](#run-wasm-gc-components) | Never emitted; functions belong directly to the world |
 | `async` functions, `stream`, `future`, `error-context` | No | Never emitted |
 | Implementing an existing WIT file | N/A | No; WIT always comes from the Shiki code |
 
@@ -147,10 +147,10 @@ If a definition is not supported, `wit-bindings` prints a message such as `unsup
 
 ### Implementations you can call
 
-`module` names a core module (WAT or Wasm) with the ABI that the `.wit` file describes, or a component. A component must export the functions of one core module directly, under the same names, and use the UTF-8 Canonical ABI. Shiki also checks the WIT types stored in a component. For a core module, the `.wit` file is the only source of type information, so keep the two together and allow only pairs you trust.
+This section describes the default engine, Wasmi. `module` names a core module (WAT or Wasm) with the ABI that the `.wit` file describes, or a component. A component must export the functions of one core module directly, under the same names, and use the UTF-8 Canonical ABI. Shiki also checks the WIT types stored in a component. For a core module, the `.wit` file is the only source of type information, so keep the two together and allow only pairs you trust.
 
-:::caution[Most `--target component` output does not run through `Wit.call`]
-`Wit.call` runs guests in Wasmi, which supports neither the Wasm GC nor the Exception Handling proposal. `--target component` normally produces a component that uses both. Even a library with only `pub fn add(a: Int, b: Int) -> Int` returns an `Err` that contains `exceptions proposal not enabled` or ``rec group usage requires `gc` proposal to be enabled``. Run these components in a host that supports both, such as Wasmtime 51 or later.
+:::caution[Most `--target component` output does not run in Wasmi]
+By default, `Wit.call` runs guests in Wasmi, which supports neither the Wasm GC nor the Exception Handling proposal. `--target component` normally produces a component that uses both. Even a library with only `pub fn add(a: Int, b: Int) -> Int` returns an `Err` that contains `exceptions proposal not enabled` or ``rec group usage requires `gc` proposal to be enabled``. To call these components, [select Wasmtime](#run-wasm-gc-components) in the policy.
 :::
 
 The exception is a library that only concatenates strings. If every exported function meets these conditions, the component uses neither Wasm GC nor exceptions, and `Wit.call` can run it:
@@ -194,6 +194,54 @@ shiki wit-bindings greeting.wit -o greeting_api.shiki
 shiki run main.shiki --policy greeting.json
 ```
 
+### Run Wasm GC components
+
+A separate program, `shiki-component-helper`, runs components in Wasmtime. It accepts what Wasmi does not: Wasm GC, exceptions, exported interfaces, and several core modules composed into one component. Wasmi remains the default, and `shiki` itself does not contain Wasmtime.
+
+Build the program from the repository. It needs Rust.
+
+```sh
+cargo build --release --locked --manifest-path crates/shiki-component-helper/Cargo.toml
+```
+
+Copy `shiki-component-helper` (`shiki-component-helper.exe` on Windows) from `crates/shiki-component-helper/target/release` into the directory of the `shiki` executable. Then add `"engine": "wasmtime"` to each entry that needs it:
+
+```json title="policy.json"
+{
+  "wit_modules": {
+    "shiki:library/library": {
+      "interface": "library.wit",
+      "module": "library.component.wasm",
+      "exports": ["add"],
+      "engine": "wasmtime"
+    }
+  }
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `engine` | `"wasmi"` (default) or `"wasmtime"`. Neither replaces the other after a failure. |
+| `helper` | Absolute path of the program, if it is not beside `shiki`. Shiki does not search `PATH`. |
+| `fuel` | Fuel for each call, 10 million by default and at most 100 billion. A loop of a million steps already needs more than the default. |
+
+`helper` and `fuel` are only valid with `"wasmtime"`. The generated module, its effects and the result types are the same for both engines. If the program is missing, the call returns an `Err` with the path.
+
+Before a call, Shiki compares the function and all its types in the component with the `.wit` file. Interface names must match exactly, including the version: a grant for `acme:store/kv@1.0.0#get` does not call `@1.2.0`. A component that imports a function or a resource is rejected. Imports that only name types are allowed.
+
+One helper process serves all calls of a program, one after another. It starts with the first call and keeps each component compiled, but every call gets a new instance. The policy's `timeout_ms` (10 seconds by default) covers everything from the wait for an earlier call to the result, including compilation. If the helper does not stop within 250 ms after the timeout or a cancellation, Shiki ends it and starts a new one for the next call.
+
 ### Limits
 
+These limits apply to Wasmi. The table below lists the differences with Wasmtime.
+
 Each call creates a new guest instance. Start functions and host imports are not allowed. A definition can be up to 64 KiB, including all files of its directory, with 256 exported functions and 64 parameters per function. Counting the innermost type, types can nest up to 20 levels in a parameter and 21 in a result. Expanding the parameter and result types of all exported functions in a file can produce up to 2,048 nodes. Each use of a type counts again, including the types inside it. Types that no exported function uses do not count. A module can be up to 4 MiB and guest memory up to 32 MiB. Variable-length data is limited to 64 KiB for input and 64 KiB for output. Each call has a budget of 10 million fuel.
+
+| | Wasmtime |
+| --- | --- |
+| Component | 1 MiB |
+| Linear memory, and the Wasm GC heap | 32 MiB for each memory and for the heap, 64 MiB together |
+| Instances, memories and tables of a component | 32, 8 and 8 |
+| Data | 64 KiB for all arguments and for the result. Numbers and other fixed-size values count too. |
+| Memory of the helper process | 512 MiB on Windows and Linux. macOS does not enforce such a limit, so there only the other limits apply. |
+| Time | `timeout_ms` of the policy |

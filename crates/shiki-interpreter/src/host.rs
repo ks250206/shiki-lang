@@ -108,6 +108,8 @@ pub struct Policy {
     c_functions: std::collections::BTreeMap<String, c::Grant>,
     wit: Option<PathBuf>,
     wit_modules: std::collections::BTreeMap<String, wit::Grant>,
+    #[serde(skip)]
+    wit_sessions: wit::Sessions,
 }
 
 // Validate both Policy::load and direct serde deserialization, before
@@ -869,7 +871,9 @@ impl Policy {
             }
             "Wit.call" | "Wit.call_unit" => {
                 let grant = self.wit_modules.get(text(&a[0])).ok_or_else(denied)?;
-                return grant.call(ctrl, name, a, schema);
+                // Only the component helper needs it. Wasmi stops by fuel.
+                let deadline = Instant::now() + self.timeout();
+                return grant.call(ctrl, &self.wit_sessions, deadline, name, a, schema);
             }
             "Wit.apply" => {
                 return apply(self.wit.as_deref().ok_or_else(denied)?, a[0].integer()).map(int);

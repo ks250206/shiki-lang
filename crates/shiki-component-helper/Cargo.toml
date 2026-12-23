@@ -1,0 +1,60 @@
+# ADR 0365. The opt-in engine of `Wit.call` for general components. This
+# package is its own workspace with its own lockfile, so that `shiki` neither
+# builds nor links Wasmtime. The root Cargo.toml excludes it.
+[workspace]
+
+[package]
+name = "shiki-component-helper"
+version = "0.9.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "shiki_component_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shiki-component-helper"
+path = "src/main.rs"
+
+# No `async`, `cache`, `wat`, `backtrace`, `profiling`, `component-model-async`
+# or `pooling-allocator`: each adds code or authority that no call needs.
+[dependencies]
+wasmtime = { version = "=52.0.1", default-features = false, features = [
+    "component-model", "cranelift", "gc", "gc-copying", "gc-drc", "runtime", "std",
+] }
+wasmparser = { version = "0.264.0", default-features = false, features = [
+    "std", "validate", "component-model", "features", "simd",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+wac-graph = "=0.12.1"
+wasm-encoder = { version = "0.264.0", features = ["wasmparser"] }
+wat = { version = "1.264.0", features = ["component-model"] }
+wit-component = "0.264.0"
+wit-parser = "0.264.0"
+
+# Plain `cargo test` must not take minutes to compile Wasm.
+[profile.dev]
+opt-level = 3
+debug = false
+debug-assertions = false
+incremental = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

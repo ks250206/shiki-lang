@@ -493,3 +493,76 @@ fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
         }
     }
 }
+
+/// The checks that come before the component helper starts.
+#[test]
+fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
+    let grant = |extra: serde_json::Value| {
+        let mut grant = json!({"module":"m.wasm", "interface":"w.wit", "exports":["f"]});
+        grant
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value::<Policy>(json!({"wit_modules":{"a:b/w":grant}}))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let absolute = std::env::temp_dir().join("helper");
+    for ok in [
+        json!({}),
+        json!({"engine":"wasmi"}),
+        json!({"engine":"wasmtime"}),
+        json!({"engine":"wasmtime", "helper":absolute, "fuel":100_000_000_000u64}),
+    ] {
+        grant(ok).unwrap();
+    }
+    for (bad, want) in [
+        (json!({"engine":"auto"}), "unknown variant `auto`"),
+        (json!({"helper":absolute}), "need \"engine\": \"wasmtime\""),
+        (
+            json!({"engine":"wasmi", "fuel":1}),
+            "need \"engine\": \"wasmtime\"",
+        ),
+        (
+            json!({"engine":"wasmtime", "helper":"helper"}),
+            "absolute path",
+        ),
+        (json!({"engine":"wasmtime", "fuel":0}), "expected 'fuel'"),
+        (
+            json!({"engine":"wasmtime", "fuel":100_000_000_001u64}),
+            "expected 'fuel'",
+        ),
+        (json!({"engin":"wasmtime"}), "unknown field `engin`"),
+    ] {
+        let e = grant(bad).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let wit = "package a:b; world w { enum e { x, y } export f: func(s: string, e: e) -> s64; }";
+    fs::write(dir.path().join("w.wit"), wit).unwrap();
+    let call = |n: usize| {
+        // No module exists, so an error about the data comes before it is read.
+        let policy = json!({"wit_modules":{"a:b/w":{
+            "module":dir.path().join("none.wasm"), "interface":dir.path().join("w.wit"),
+            "exports":["f"], "engine":"wasmtime", "helper":absolute,
+        }}});
+        let text = "a".repeat(n);
+        let source = format!(
+            "{}\nasync fn main() effects {{ Async, Console, Unsafe }} {{ println(await f({text:?}, E.Y)) }}",
+            wit_bindings(wit).unwrap()
+        );
+        let mut out = vec![];
+        check(&parse(&source).unwrap())
+            .unwrap()
+            .run_with(&mut out, &serde_json::from_value(policy).unwrap())
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    // 8 for the string and 1 for the enum.
+    let limit = 65_536 - 9;
+    let too_much = "Err(\"WIT data exceeds 64 KiB\")\n";
+    assert_eq!(call(limit + 1), too_much);
+    let e = call(limit);
+    assert!(e.starts_with("Err(") && e != too_much, "{e}");
+}

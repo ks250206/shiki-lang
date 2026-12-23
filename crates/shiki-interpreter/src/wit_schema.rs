@@ -606,6 +606,11 @@ impl Schema {
         compare::conform(self, actual, direction)
     }
 
+    /// The same for one function, as a grant names it.
+    pub fn conform_function(&self, actual: &Self, key: &Key) -> Result<(), Error> {
+        compare::conform_function(self, actual, key)
+    }
+
     /// The WIT as written, for `wit-component`.
     pub fn original(&self) -> (&Resolve, WorldId) {
         (&self.original.0, self.original.1)

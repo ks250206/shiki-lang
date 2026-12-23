@@ -226,10 +226,11 @@ fn wit_bindings_selects_a_world_from_a_directory_with_deps() {
     assert!(!dir.join("x.shiki").exists());
 }
 
-/// `Wit.call` can call an exported interface of a core module, but not yet
-/// one of a component.
+/// In Wasmi, `Wit.call` can call an exported interface of a core module, but
+/// not one of a component. The component helper has its own tests, and this
+/// one covers what happens before it starts.
 #[test]
-fn a_component_that_exports_an_interface_is_rejected() {
+fn a_component_that_exports_an_interface_needs_the_helper() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let wit = "package acme:store@1.0.0;
@@ -279,7 +280,59 @@ async fn main() effects { Async, Unsafe, Console } {
     assert_eq!(run("core.wasm"), "Ok(41)\n");
     let out = run("component.wasm");
     assert!(
-        out.contains("interface exports of a WIT component are unsupported (#674)"),
+        out.contains("interface exports of a WIT component are unsupported in Wasmi"),
+        "{out}"
+    );
+
+    let helper = dir.join("no-helper");
+    let wasmtime = |world: &str, module: &str, wit: &str, export: &str| {
+        let policy = serde_json::json!({"wit_modules":{world:{
+            "module":module, "interface":wit, "exports":[export],
+            "engine":"wasmtime", "helper":helper,
+        }}});
+        fs::write(dir.join("policy.json"), policy.to_string()).unwrap();
+        fs::write(
+            dir.join("direct.shiki"),
+            format!(
+                "async fn main() effects {{ Async, Unsafe, Console }} {{
+  let r: Result[Int, String] = await Wit.call({world:?}, {export:?}, 41)
+  match r {{ Ok(n) => println(n), Err(e) => println(e) }}
+}}"
+            ),
+        )
+        .unwrap();
+        success(dir, &["run", "direct.shiki", "--policy", "policy.json"])
+    };
+    let (world, export) = ("acme:store/service@1.0.0", "acme:store/kv@1.0.0#get");
+    // Only a component that matches the WIT gets as far as the helper.
+    assert_eq!(
+        wasmtime(world, "component.wasm", "kv.wit", export),
+        format!("WIT component helper not found: {}\n", helper.display())
+    );
+    assert_eq!(
+        wasmtime(world, "core.wasm", "kv.wit", export),
+        "expected a WIT component, not a core module\n"
+    );
+    let changed = |from: &str, to: &str| {
+        fs::write(dir.join("other.wit"), wit.replace(from, to)).unwrap();
+    };
+    changed("@1.0.0", "@1.2.0");
+    let export2 = "acme:store/kv@1.2.0#get";
+    let out = wasmtime(
+        "acme:store/service@1.2.0",
+        "component.wasm",
+        "other.wit",
+        export2,
+    );
+    assert!(
+        out.starts_with("WIT component signature mismatch: ")
+            && out.contains(&format!("missing export {export2}")),
+        "{out}"
+    );
+    changed("get: func(n: s64)", "get: func(m: s64)");
+    let out = wasmtime(world, "component.wasm", "other.wit", export);
+    assert!(
+        out.contains("expected the parameters (m), found (n)"),
         "{out}"
     );
 }

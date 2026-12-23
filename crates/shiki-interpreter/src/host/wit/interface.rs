@@ -652,7 +652,7 @@ impl Function {
         world: wit_parser::WorldId,
     ) -> Result<()> {
         if self.binding.is_some() {
-            return Err("interface exports of a WIT component are unsupported (#674)".into());
+            return Err("interface exports of a WIT component are unsupported in Wasmi; set \"engine\": \"wasmtime\" in the policy".into());
         }
         let schema = Schema::decoded(resolve, world)?;
         let key = wit_schema::Key {

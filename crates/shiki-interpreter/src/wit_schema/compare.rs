@@ -1,7 +1,7 @@
 //! Conformance of two schemas. Functions are matched by key, and types by
 //! identity and definition. Both sides are WIT here, so the order of record
 //! fields and of cases is part of the ABI and has to agree.
-use super::{Direction, Error, FunctionRow, Kind, Problem, Schema, TypeName, TypeRef};
+use super::{Direction, Error, FunctionRow, Key, Kind, Problem, Schema, TypeName, TypeRef};
 use std::collections::{HashMap, HashSet};
 use wit_parser::Type;
 
@@ -281,17 +281,40 @@ impl Comparison<'_> {
     }
 }
 
+impl<'a> Comparison<'a> {
+    fn new(expected: &'a Schema, actual: &'a Schema) -> Self {
+        Self {
+            expected,
+            actual,
+            seen: HashMap::new(),
+        }
+    }
+
+    fn key(&mut self, key: &Key, problems: &mut Vec<Problem>) {
+        let row = self.expected.function(key).expect("a row of this schema");
+        match self.actual.function(key) {
+            Some(found) => self.function(row, found, problems),
+            None => problems.push(Problem {
+                location: row.location.clone(),
+                message: format!("missing {key}"),
+            }),
+        }
+    }
+}
+
+pub(super) fn conform_function(expected: &Schema, actual: &Schema, key: &Key) -> Result<(), Error> {
+    let mut problems = Vec::new();
+    Comparison::new(expected, actual).key(key, &mut problems);
+    Error::unless_empty(problems)
+}
+
 pub(super) fn conform(
     expected: &Schema,
     actual: &Schema,
     direction: Direction,
 ) -> Result<(), Error> {
     let mut problems = Vec::new();
-    let mut comparison = Comparison {
-        expected,
-        actual,
-        seen: HashMap::new(),
-    };
+    let mut comparison = Comparison::new(expected, actual);
     let rows = |schema: &'_ Schema| {
         schema
             .functions
@@ -301,14 +324,7 @@ pub(super) fn conform(
             .collect::<Vec<_>>()
     };
     for key in rows(expected) {
-        let row = expected.function(&key).expect("a row of this schema");
-        match actual.function(&key) {
-            Some(found) => comparison.function(row, found, &mut problems),
-            None => problems.push(Problem {
-                location: row.location.clone(),
-                message: format!("missing {key}"),
-            }),
-        }
+        comparison.key(&key, &mut problems);
     }
     for key in rows(actual) {
         if expected.function(&key).is_none() {
