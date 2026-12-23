@@ -404,7 +404,10 @@ fn trailing_slashes_follow_links_inside_the_root() {
             let mut cmd = command(&guest, &dir, "run", target);
             let out = success(cmd.args(["--policy", "policy.json"]).output().unwrap());
             assert_eq!(fs::read(dir.join("root/real/kept")).unwrap(), b"kept");
-            assert!(dir.join("root/in").is_symlink());
+            for name in ["in", "kept", "gone"] {
+                assert!(dir.join("root").join(name).is_symlink(), "{name}");
+            }
+            assert!(!dir.join("root/moved").exists() && !dir.join("root/nowhere").exists());
             String::from_utf8(out.stdout).unwrap()
         });
         assert!(!outputs[0].contains("TOP"), "{}", outputs[0]);

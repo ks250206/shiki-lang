@@ -5,7 +5,7 @@ use crate::codec::Dialect;
 use crate::standard::{self, TextEncoding};
 use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -103,23 +103,113 @@ fn name_part<'a>(value: &'a str, what: &str, limit: usize) -> Result<&'a str> {
     Ok(value)
 }
 
-/// The metadata of an entry, without following a link in the last component.
-/// A trailing `/` or `/.` asks for a directory and follows a link to one, as
-/// in POSIX and WASI. `Dir::symlink_metadata` drops it from a single name on
-/// Linux and would accept a file (ADR 0358).
-fn inspect(dir: &Dir, path: &Path) -> std::io::Result<Metadata> {
-    let directory = path
-        .to_str()
-        .is_some_and(|s| s.ends_with('/') || s.ends_with("/."));
-    if !directory {
-        return dir.symlink_metadata(path);
-    }
+/// Whether a path ends in `/`, `/.` or is `.`, and so asks for a directory
+/// (ADR 0358). cap-std drops this ending in some operations on some hosts, so
+/// the helpers below decide before it changes anything.
+fn asks_directory(path: &Path) -> bool {
+    dotted(path) || path.to_str().is_some_and(|s| s.ends_with('/'))
+}
+
+/// Whether the last component is `.`, which names an existing directory.
+fn dotted(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        let s = s.trim_end_matches('/');
+        s == "." || s.ends_with("/.")
+    })
+}
+
+/// The entry itself, without the ending that asks for a directory.
+fn bare(path: &Path) -> &Path {
+    path.components().as_path()
+}
+
+fn directory(dir: &Dir, path: &Path) -> std::io::Result<Metadata> {
     let meta = dir.metadata(path)?;
     if meta.is_dir() {
         Ok(meta)
     } else {
-        Err(std::io::ErrorKind::NotADirectory.into())
+        Err(ErrorKind::NotADirectory.into())
     }
+}
+
+/// The metadata of an entry, without following a link in the last component.
+/// A path that asks for a directory follows a link to one, as in POSIX.
+fn inspect(dir: &Dir, path: &Path) -> std::io::Result<Metadata> {
+    if asks_directory(path) {
+        directory(dir, path)
+    } else {
+        dir.symlink_metadata(path)
+    }
+}
+
+/// The directory in which the last component is looked up must exist.
+fn parent(dir: &Dir, path: &Path) -> std::io::Result<()> {
+    let parent = if dotted(path) {
+        Some(path)
+    } else {
+        path.parent().filter(|p| !p.as_os_str().is_empty())
+    };
+    parent.map_or(Ok(()), |p| directory(dir, p).map(drop))
+}
+
+/// Refuse to create a file under a name that asks for a directory.
+fn file_name(dir: &Dir, path: &Path) -> std::io::Result<()> {
+    if !asks_directory(path) {
+        return Ok(());
+    }
+    parent(dir, path)?;
+    Err(if path.to_str().is_some_and(|s| s.ends_with('/')) {
+        ErrorKind::IsADirectory
+    } else {
+        ErrorKind::AlreadyExists
+    }
+    .into())
+}
+
+fn create_file(dir: &Dir, path: &Path) -> std::io::Result<File> {
+    file_name(dir, path)?;
+    dir.open_with(path, OpenOptions::new().write(true).create_new(true))
+}
+
+fn create_dir(dir: &Dir, path: &Path) -> std::io::Result<()> {
+    if dotted(path) {
+        parent(dir, path)?;
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    dir.create_dir(path)
+}
+
+/// Remove an empty directory. A link to one is not a directory here.
+fn remove_dir(dir: &Dir, path: &Path) -> std::io::Result<()> {
+    if dotted(path) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let path = bare(path);
+    if dir.symlink_metadata(path)?.is_dir() {
+        dir.remove_dir(path)
+    } else {
+        Err(ErrorKind::NotADirectory.into())
+    }
+}
+
+/// Rename a file or directory. With a trailing `/` on either name, the source
+/// and an existing destination must be directories themselves, not links to one.
+fn rename(dir: &Dir, from: &Path, to: &Path) -> std::io::Result<()> {
+    parent(dir, to)?;
+    if dotted(from) || dotted(to) {
+        return Err(ErrorKind::ResourceBusy.into());
+    }
+    if asks_directory(from) || asks_directory(to) {
+        let replaced = match dir.symlink_metadata(bare(to)) {
+            Ok(meta) => asks_directory(to) && !meta.is_dir(),
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if replaced || !dir.symlink_metadata(bare(from))?.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+    }
+    dir.rename(from, dir, to)
 }
 
 // Remove an entry without following symbolic links. A missing entry counts
@@ -617,6 +707,9 @@ impl Files {
                 if !self.unified || self.create.is_none() {
                     return Err(denied());
                 }
+                if asks_directory(path) {
+                    return Err(e.into());
+                }
                 None
             }
             Err(e) => return Err(e.into()),
@@ -741,24 +834,9 @@ impl Files {
                         if destination.file_name().is_none() {
                             return Err("cannot modify the granted root".into());
                         }
-                        // Only a directory can take a name with a trailing `/`.
-                        // A missing parent is reported first, as by the host.
-                        if !meta.is_dir() && text(&args[1]).ends_with('/') {
-                            if let Some(parent) = destination.parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                dir.metadata(parent)?;
-                            }
-                            return Err(
-                                std::io::Error::from(std::io::ErrorKind::NotADirectory).into()
-                            );
-                        }
-                        dir.rename(path, dir, destination)?;
+                        rename(dir, path, destination)?;
                     }
-                    // `Dir::remove_dir` rejects a trailing `/`.
-                    "Fs.remove" if meta.is_dir() => {
-                        dir.remove_dir(text(&args[0]).trim_end_matches('/'))?;
-                    }
+                    "Fs.remove" if meta.is_dir() => remove_dir(dir, path)?,
                     "Fs.remove" => dir.remove_file(path)?,
                     _ => {
                         if !meta.is_file() {
@@ -791,7 +869,7 @@ impl Files {
                 return Ok(super::io::Writer::handle(file, true, limit));
             }
             "Fs.create_writer" => {
-                let file = dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
+                let file = create_file(dir, path)?;
                 return Ok(super::io::Writer::handle(file, false, limit));
             }
             "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" | "Fs.open_reader" => {
@@ -827,20 +905,18 @@ impl Files {
                 if contents.len() > limit {
                     return Err("byte limit exceeded".into());
                 }
-                let mut file =
-                    dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
+                let mut file = create_file(dir, path)?;
                 file.write_all(&contents)?;
                 file.flush()?;
             }
             "Fs.write_text" => {
                 let contents = text(&args[1]);
                 check_text_size(contents.len() as u64, limit)?;
-                let mut file =
-                    dir.open_with(path, OpenOptions::new().write(true).create_new(true))?;
+                let mut file = create_file(dir, path)?;
                 file.write_all(contents.as_bytes())?;
                 file.flush()?;
             }
-            "Fs.create_dir" => dir.create_dir(path)?,
+            "Fs.create_dir" => create_dir(dir, path)?,
             "Fs.list" => {
                 let mut entries = Vec::new();
                 for entry in dir.read_dir(path)? {

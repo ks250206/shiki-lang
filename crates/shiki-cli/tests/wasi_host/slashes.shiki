@@ -23,6 +23,18 @@ async fn main() effects { Async, Console, FileSystem } {
       Err(e) => println(e),
     }
   }
+  for p in ["new/", "new//", "new/.", "f.txt/", "f.txt/.", "d/", "d/.", "none/x/", "f.txt/x/"] {
+    println(format("== {}", p))
+    println(await Fs.write_text(p, "x"))
+    println(await Fs.write_bytes(p, [1]))
+    match await Fs.create_writer(p) {
+      Ok(_) => println("writer"),
+      Err(e) => println(e),
+    }
+    println(await Fs.replace_text(p, "x"))
+    println(await Fs.replace_bytes(p, [1]))
+  }
+  for p in ["new/.", "f.txt/.", "d/."] { println(await Fs.create_dir(p)) }
   println(await Fs.replace_text("f.txt/", "x"))
   println(await Fs.replace_text("f.txt/.", "x"))
   println(await Fs.remove("f.txt/"))

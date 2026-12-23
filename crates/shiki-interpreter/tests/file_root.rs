@@ -115,6 +115,159 @@ println((await Fs.exists("dangling"), await Fs.exists("dangling/")))"#,
 }
 
 #[test]
+fn a_name_for_a_directory_never_creates_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(work.join("d")).unwrap();
+    std::fs::write(work.join("f.txt"), "kept").unwrap();
+    let all = json!({"files": {"root": "work", "allow": ["read", "create", "modify"]}});
+    let out = run(
+        tmp.path(),
+        r#"for p in ["new/", "new//", "new/.", "new/./", "f.txt/", "f.txt/.", "d/", "d/.", "none/x/", "f.txt/x/", "."] {
+  println(await Fs.write_text(p, "x"))
+  println(await Fs.write_bytes(p, [1]))
+  match await Fs.create_writer(p) { Ok(_) => println("writer"), Err(e) => println(e) }
+}
+for p in ["new/", "new/.", "f.txt/", "f.txt/.", "d/", "d/."] {
+  println(await Fs.replace_text(p, "x"))
+  println(await Fs.replace_bytes(p, [1]))
+}
+for p in ["new/", "new/."] {
+  println(await Fs.append_text(p, "x"))
+  match await Fs.append_writer(p) { Ok(_) => println("writer"), Err(e) => println(e) }
+}
+for p in ["new/.", "f.txt/.", "d/."] { println(await Fs.create_dir(p)) }
+for to in ["new/", "new/.", "f.txt/", "f.txt/.", "d/"] { println(await Fs.rename("f.txt", to)) }"#,
+        all.clone(),
+    )
+    .unwrap();
+    let refused =
+        |times: usize, cause: &str, path: &str| format!("Err(\"{cause}: {path}\")\n").repeat(times);
+    let mut expected = String::new();
+    let (dir, none, file) = ("is a directory", "file not found", "not a directory");
+    for (cause, path) in [
+        (dir, "new/"),
+        (dir, "new//"),
+        (none, "new/."),
+        (none, "new/./"),
+        (dir, "f.txt/"),
+        (file, "f.txt/."),
+        (dir, "d/"),
+        ("file already exists", "d/."),
+        (none, "none/x/"),
+        (file, "f.txt/x/"),
+        ("file already exists", "."),
+    ] {
+        expected += &refused(2, cause, path);
+        expected += &format!("{cause}: {path}\n");
+    }
+    expected += &refused(2, dir, "new/");
+    expected += &refused(2, none, "new/.");
+    expected += &refused(2, dir, "f.txt/");
+    expected += &refused(2, file, "f.txt/.");
+    expected += &refused(2, dir, "d/");
+    expected += &"Err(\"expected a regular file\")\n".repeat(2);
+    for path in ["new/", "new/."] {
+        expected += &refused(1, none, path);
+        expected += &format!("{none}: {path}\n");
+    }
+    expected += &refused(1, none, "new/.");
+    expected += &refused(1, file, "f.txt/.");
+    expected += &refused(1, "file already exists", "d/.");
+    for cause in [file, none, file, file, file] {
+        expected += &refused(1, cause, "f.txt");
+    }
+    assert_eq!(out, expected);
+
+    // A directory is never moved to, or removed by, a name that ends in `/.`.
+    let out = run(
+        tmp.path(),
+        r#"println((await Fs.remove("d/.")).is_err())
+println((await Fs.rename("d/.", "new")).is_err())
+println((await Fs.rename("d", "new/.")).is_err())
+println((await Fs.rename("d", "d/.")).is_err())"#,
+        all,
+    )
+    .unwrap();
+    assert_eq!(out, "true\n".repeat(4));
+    let mut names: Vec<_> = std::fs::read_dir(&work)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["d", "f.txt"]);
+    assert_eq!(std::fs::read_dir(work.join("d")).unwrap().count(), 0);
+    assert_eq!(std::fs::read(work.join("f.txt")).unwrap(), b"kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trailing_slash_never_changes_a_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(work.join("d")).unwrap();
+    std::fs::create_dir(work.join("e")).unwrap();
+    std::fs::write(work.join("f"), "f").unwrap();
+    let links = [("d", "ld"), ("f", "lf"), ("gone", "dangling")];
+    for (from, to) in links {
+        std::os::unix::fs::symlink(from, work.join(to)).unwrap();
+    }
+    let all = json!({"files": {"root": "work", "allow": ["read", "create", "modify"]}});
+    let out = run(
+        tmp.path(),
+        r#"for p in ["ld/", "ld//", "lf/", "dangling/"] {
+  println(await Fs.remove(p))
+  println(await Fs.rename(p, "moved"))
+  println(await Fs.rename("e", p))
+  println(await Fs.write_text(p, "x"))
+}
+for p in ["ld/.", "lf/.", "dangling/."] {
+  println((await Fs.remove(p)).is_err())
+  println((await Fs.rename(p, "moved")).is_err())
+  println((await Fs.rename("e", p)).is_err())
+  println((await Fs.write_text(p, "x")).is_err())
+}"#,
+        all.clone(),
+    )
+    .unwrap();
+    let mut expected = String::new();
+    for (path, cause) in [
+        ("ld/", "not a directory"),
+        ("ld//", "not a directory"),
+        ("lf/", "not a directory"),
+        ("dangling/", "file not found"),
+    ] {
+        expected += &format!("Err(\"{cause}: {path}\")\n").repeat(2);
+        expected += "Err(\"not a directory: e\")\n";
+        expected += &format!("Err(\"is a directory: {path}\")\n");
+    }
+    expected += &"true\n".repeat(12);
+    assert_eq!(out, expected);
+    for (from, to) in links {
+        assert_eq!(
+            std::fs::read_link(work.join(to)).unwrap(),
+            std::path::Path::new(from)
+        );
+    }
+    assert!(work.join("d").is_dir() && work.join("e").is_dir());
+    assert!(!work.join("moved").exists() && !work.join("gone").exists());
+
+    // Nor does the bare name.
+    let out = run(
+        tmp.path(),
+        r#"println(await Fs.rename("ld", "moved"))
+println(await Fs.remove("ld"))"#,
+        all,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "Err(\"expected a regular file or directory\")\n".repeat(2)
+    );
+    assert!(work.join("ld").is_symlink());
+}
+
+#[test]
 fn permissions_are_separate_within_one_root() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("work");
