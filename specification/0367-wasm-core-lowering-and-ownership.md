@@ -17,6 +17,7 @@ Wasm が 1 を使うために `native_user` を立てると、2 と 3 も有効�
 
 本 ADR の変更は整理だけで、下の「WASI の操作の表」の 2 点を除き、生成結果を変えない。
 その後の Issue が Wasm の機能を順に有効にする。#638 は `coroutines`、`closing`、`tasks` を有効にした（下の「Wasm の実行器と generator」）。
+#640 は `cells` を有効にした（下の「`Cell` の表現」）。
 Runtime ABI 3、Slot ABI 3、Computational Provider ABI 1、Host Provider ABI 2、Core の wire 形式、
 Stage 0 の凍結ファイルは変更しない。
 
@@ -33,7 +34,7 @@ Stage 0 の凍結ファイルは変更しない。
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
 | `features.native()` | `--target native --pipeline core` | `closing` 以外の全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `coroutines`、`closing`、`tasks` |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `coroutines`、`closing`、`tasks`（#638）と `cells`（#640） |
 | `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 
@@ -116,7 +117,7 @@ lowering を使う。どちらも `features.wasm()` の影響を受けない。
 | `Table.bootstrap` | コンパイラ自身に必要なホスト操作と、逐次の `await` | 分類 3。WASI も逐次の `await` と数値の lowering のために立てる |
 | `Table.wasi` | コンパイラの操作の代わりに `shapes.wasi_operations` を登録する | 分類 3。#648・#649 が広げる |
 | `Table.library` | component の境界の値の表現 | 分類 2 に相当する component 専用の表現。Native では偽 |
-| `close_fields` | フィールドの関数型を閉じた効果で検査する | 引数のまま。出力先の表現には影響しない |
+| `close_fields` | フィールドの型にも ADT の番号を割り当てる | #640 で廃止し、常に割り当てる。同期の Wasm だけが偽だったため、作らないバリアントの中にしか現れない型を拒否していた |
 | `cli` の `native`、`wasi`、`library` | 出力先の選択 | CLI の層に残す。共通の lowering には `Features` だけを渡す |
 
 ### フラグを持たない後続の Issue
@@ -151,12 +152,37 @@ WASI の async プログラムは `bootstrap` と `wasi` の両方を立てる�
 
 - `retain`、`release`、`Header`、`Slot`、`Descriptor` を Wasm に移植しない。相当する関数、フィールド、線形メモリの領域も作らない。
 - ADR 0348 の生存解析のうち、Wasm が使うのは「中断をまたいで保存する値」の集合だけである。所有・借用・非所有の区別と、辺での複製・解放は Native だけの規約である。
-- `Cell` は可変フィールドを 1 つ持つ `struct` で、複数の参照が同じ実体を指す。`$cell.take` は値を取り出してセルを空にする。Native では唯一の参照を更新関数に渡す役割もあるが、Wasm が引き継ぐのは、空のセルを読んだときの検査（[ADR 0148](0148-shared-mutable-cells.md)）だけである。
+- `Cell` は、値の有無と値の 2 つの可変フィールドを持つ `struct` で、複数の参照が同じ実体を指す。`$cell.take` は値を取り出してセルを空にする。Native では唯一の参照を更新関数に渡す役割もあるが、Wasm が引き継ぐのは、空のセルを読んだときの検査（[ADR 0148](0148-shared-mutable-cells.md)）だけである。
+  表現は次の「`Cell` の表現」で定める。
 - GC は後始末の時刻を保証しない。観測できる解放を GC やファイナライザーに任せない。
 
 Native は参照カウントが 1 の配列をその場で更新できる（[ADR 0272](0272-native-abi-and-ownership-conventions.md)）。
 Wasm では値の共有を実行時に判定できないため、Wasm の emitter は、エスケープしないことを自分で示せる場合を除いて
 複製する。
+
+### `Cell` の表現
+
+[#640](https://github.com/ks250206/shiki-lang/issues/640) が 3 つの出力先（`wasm-gc`、`wasm`、`wasip2`）で実装した。
+値を持つフィールドのほかに、値の有無を表すフィールドを 1 つ置く。`Int` のように `null` を持たない値でも、空のセルを区別するためである。
+
+| フィールド | 型 | 内容 |
+| --- | --- | --- |
+| 0 | `(mut i32)` | 値を持つ間は 1、空なら 0 |
+| 1 | `(mut T)`。参照は `null` を許す | 値 |
+
+| Core | 生成する処理 |
+| --- | --- |
+| `Cell.new`（`Record`） | 新しい `struct` を作る。Core の最適化は `Record` を共有も移動もしないので、評価のたびに別の実体になる |
+| `$cell.get` | 空なら `SHK-R003`。値の参照を返す |
+| `$cell.set` | 値を書き、フィールド 0 を 1 にする。空のセルにも書ける |
+| `$cell.take` | 空なら `SHK-R003`。値を取り出し、フィールド 0 を 0 に、参照を `null` にする |
+
+- 複製、引数、フィールド、配列の要素、捕捉は同じ参照を運ぶ。ほかの値は構築後に変更しないので、`get` は複製しない。
+- `update(f)` は `$cell.take`、`f` の呼び出し、`$cell.set` の順に実行する。`f` の中の `return` と `?` は `f` の値を決めるだけで、その値を 1 度だけ書き込む。
+- `f` がトラップすると、前の値には戻さず、セルは空のままになる。インタープリター、Native、JavaScript と同じ規則である（[ADR 0148](0148-shared-mutable-cells.md)）。後始末の中の `get` は `SHK-R003` でその後始末だけを終え、元のトラップは変わらない。`set` をすれば再び読める。
+- `f` は純粋なので、`update` の中から同じセルを読み書きするプログラムは `SHK-E001` になる。入れ子の `Cell` は `SHK-T007` である。
+- 値の深さは中身によらず 1 と数える。表示は中身を読まずに `<Cell>` とする。
+- `for_each` のように、プレリュードのコールバックへ `State` を渡す呼び出しは `effect_rows`（#639）が要る。
 
 ### 外部の資源
 
@@ -181,8 +207,11 @@ Wasm では値の共有を実行時に判定できないため、Wasm の emitte
    | トラップ。後始末の中のトラップの後は、残りの後始末 | 実行する | 実行する |
    | 取消。中断したフレームを取消の poll で破棄する（ADR 0351、ADR 0352） | 実行する | 実行する |
 
+   lowering は後始末を出口ごとに複製する。後始末の中の `defer` は複製ごとに別の束縛を読むので、トラップの処理ブロックは、
+   登録した時点で見える束縛の値がすべて同じときだけ共有する（`cfg.visible`）。
+
 2. **閉じる操作は冪等か、2 度目を診断にする。** 番号を再利用しても古いハンドルが別の資源を閉じないように、ハンドルの状態は GC の値の側に置く。
-3. **最初の失敗を保つ。** 後始末の失敗は、元のトラップと位置を置き換えない。
+3. **最初の失敗を保つ。** 後始末の失敗は、元のトラップと位置を置き換えない。WASI では、位置と添字に加えて、実行時に作る文言（`assert` の被演算子など）も最初のものを残す。
 4. **閉じ忘れを隠さない。** ファイナライザーで回収しない。プログラムの終了時にホストが回収する資源は、言語の後始末として数えない。
 5. **中断中の資源はフレームが持つ。** フレームを破棄するときは、再開ではなく取消の poll を行い、登録済みの後始末を実行してからフレームを捨てる（ADR 0351、ADR 0352 と同じ規則）。
 
@@ -266,9 +295,14 @@ Node で直接実行し、Rust のバックエンドへの引き渡しを失敗�
 - `assert` は、`Language` を全部選んでも `native.slot_assertions` の形にならない。
 - WASI のレコードのフィールドの行が、操作の最終の番号と一致する。`cells` を選んだ `State` と、機能を選ばない `Clock` で確かめる。
 
-今の `wasm-gc` の emitter では、16 個の例のうち 15 個がそのまま動く。`cells` は `$cell.*` の生成（#640）が
-残っている。例は各機能の代表であり、機能の全体が
+今の `wasm-gc` の emitter では、16 個の例がすべてそのまま動く。例は各機能の代表であり、機能の全体が
 動くことを示すものではない。たとえば `U64.to_string` の `int.unsigned_text` には対応する生成がない。
+
+`crates/shiki-cli/tests/selfhost_wasm_cells.rs` は、`Cell` の同一性、書き込みの途中の失敗、`defer` と `errdefer` の順序、
+トラップを、インタープリター、Native、`wasm-gc`、`wasm`、`wasip2` で同じ期待値と照合する。合計 80 MB の配列を
+1 万個のセルに入れるループが、3 つの Wasm 出力先で 32 MiB の上限の中で終わることも確かめる。上限は
+GC のヒープに掛かる（V8 の old space、Wasmtime では GC のヒープを置く線形メモリ）。対照として、配列を保持する同じループが
+1 GiB では完了し、32 MiB ではエンジンの「heap out of memory」で止まることを確かめる。
 
 変更の前後の比較は `scripts/core_parity.py` で行う。2 つの Stage 2 で同じプログラムを変換し、
 終了コード、診断、全出力ファイルをバイト単位で比べる。両方が同じでも、出力先ごとに決めた成果物が

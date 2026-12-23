@@ -276,6 +276,10 @@ name = "selfhost_wasm_async"
 path = "tests/selfhost_wasm_async.rs"
 
 [[test]]
+name = "selfhost_wasm_cells"
+path = "tests/selfhost_wasm_cells.rs"
+
+[[test]]
 name = "selfhost_basic"
 path = "tests/selfhost_basic.rs"
 

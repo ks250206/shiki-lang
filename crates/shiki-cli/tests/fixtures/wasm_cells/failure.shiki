@@ -1,0 +1,60 @@
+// What a cell holds after its writer did not reach the end.
+fn parsed(s: String) -> Result[Int, String] {
+  match s.to_int() { Some(n) => Ok(n), None => Err("bad " + s) }
+}
+
+// The failure is known before the write, so there is no write.
+fn store(c: Cell[Int], s: String) -> Result[Unit, String] effects { State } {
+  c.set(parsed(s)?)
+  Ok(())
+}
+
+fn swapped(c: Cell[Int], s: String) -> Result[Int, String] effects { State } {
+  let old = c.replace(parsed(s)?)
+  Ok(old)
+}
+
+fn clamp(c: Cell[Int]) effects { State } {
+  c.update(fn(n: Int) {
+    if n > 10 {
+      return 10
+    }
+    n + 1
+  })
+}
+
+fn add(c: Cell[Result[Int, String]], s: String) effects { State } {
+  c.update(fn(r: Result[Int, String]) -> Result[Int, String] { Ok(r? + parsed(s)?) })
+}
+
+fn first(c: Cell[Option[Int]], xs: Array[Int]) effects { State } {
+  c.update(fn(o: Option[Int]) -> Option[Int] { Some(o? + xs.get(0)?) })
+}
+
+fn main() effects { Console, State } {
+  let c = Cell.new(3)
+  println((store(c, "x"), c.get()))
+  println((store(c, "8"), c.get()))
+  println((swapped(c, ""), c.get()))
+  println((swapped(c, "10"), c.get()))
+  clamp(c)
+  clamp(c)
+  clamp(c)
+  println(c.get())
+
+  // `?` and `return` leave the callback, not `update`: the value of the
+  // callback is stored once.
+  let r: Cell[Result[Int, String]] = Cell.new(Ok(1))
+  add(r, "2")
+  println(r.get())
+  add(r, "y")
+  println(r.get())
+  add(r, "3")
+  println(r.get())
+  let o = Cell.new(Some(1))
+  first(o, [4])
+  println(o.get())
+  first(o, [])
+  first(o, [1])
+  println(o.get())
+}

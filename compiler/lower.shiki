@@ -242,12 +242,8 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
   let mut s = initial
   let mut want: Option[Int] = None
   if !s.cleanups.is_empty() {
-    let (last, _, named) = s.cleanups[s.cleanups.len() - 1]
-    // A handler reads the carried locals and those that a cleanup can name.
-    // Two paths share it only when both have the same values: the traversal
-    // of one arm of an `if` does not dominate the other arm.
-    let mut snapshot: Array[Int] = []
-    for (i, local) in s.locals.iter().enumerate() { if local.mutable || s.coroutine || i < named { snapshot = snapshot.push(local.value) } }
+    let last = s.cleanups[s.cleanups.len() - 1].0
+    let snapshot = cfg.visible(s)
     for (active, values, handler) in s.handlers {
       if active == s.cleanups && values == snapshot { want = Some(handler) }
     }

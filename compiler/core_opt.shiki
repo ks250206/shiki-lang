@@ -268,8 +268,8 @@ fn fold(defs: Ops, op: Op) -> Option[Literal] {
 
 fn const_fold(f: Function) -> Function {
   let mut defs = definitions(f)
-  let mut blocks: Array[Block] = []
   let mut decided = false
+  let mut blocks: Array[Block] = []
   for b in f.blocks {
     let mut instructions: Array[Instruction] = []
     for i in b.instructions {
@@ -286,24 +286,16 @@ fn const_fold(f: Function) -> Function {
     let mut kind = t.kind
     if let Exit.Branch(v, a, no) = kind {
       if let Some(Op.Literal(Literal.Bool(yes))) = defs.get(v) {
-        kind = Exit.Jump(if yes { a } else { no })
         decided = true
+        kind = Exit.Jump(if yes { a } else { no })
       }
     }
     blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
   }
-  if !decided || !f.blocks.iter().any(fn(b: Block) { b.unwind.is_some() }) {
-    return Function { blocks, ..f }
-  }
-  // A cleanup that always traps never resumes. The verifier accepts `resume`
-  // only where a handler reaches it.
-  let seen = verify.reach(blocks, [0], true)
-  let mut out: Array[Block] = []
-  for (n, b) in blocks.iter().enumerate() {
-    let t = b.terminator.unwrap()
-    out = out.push(if !seen[n] && t.kind == Exit.Resume { Block { terminator: Some(ir.Terminator { kind: Exit.Unreachable, ..t }), ..b } } else { b })
-  }
-  Function { blocks: out, ..f }
+  let folded = Function { blocks, ..f }
+  // The side not taken can hold the `Resume` of a cleanup, as in
+  // `defer { assert false }`. It is valid only while a handler reaches it.
+  if decided { unreachable_blocks(folded) } else { folded }
 }
 
 // The reference counts include dynamic tables and closure constructors.

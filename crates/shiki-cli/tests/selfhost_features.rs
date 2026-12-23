@@ -47,7 +47,7 @@ const CASES: &[Case] = &[
     case("closing", "coroutines", Some("[0, 1]\n0\n1\n2\n")),
     case("tasks", "coroutines", Some("42\n")),
     case("effect_rows", "", Some("n = 42\n")),
-    case("cells", "", None),
+    case("cells", "", Some("20\n")),
     case("numbers", "", Some("42\ntrue\n65535\ntwo\n")),
     case("operators", "", Some("-11\n22\n81\n")),
     case("members", "", Some("cattag\n7\n")),

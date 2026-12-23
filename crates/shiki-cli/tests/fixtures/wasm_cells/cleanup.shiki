@@ -1,0 +1,122 @@
+// ADR 0269. Each cleanup runs once, last registered first, on every way out.
+// The log is a Cell, so the order also shows what a cleanup can observe.
+type Log = Cell[Array[String]]
+
+fn note(log: Log, s: String) effects { State } { log.update(fn(xs: Array[String]) { xs.push(s) }) }
+
+fn show(log: Log, name: String) effects { Console, State } {
+  println(name + ": " + log.replace([]).join(" "))
+}
+
+fn scopes(log: Log, stop: Bool) -> Int effects { State } {
+  defer { note(log, "a") }
+  errdefer { note(log, "never") }
+  {
+    defer { note(log, "b") }
+    defer { note(log, "c") }
+    if stop {
+      defer { note(log, "d") }
+      return 1
+    }
+    note(log, "inner")
+  }
+  defer { note(log, "e") }
+  note(log, "body")
+  2
+}
+
+fn results(log: Log, mode: Int) -> Result[Int, String] effects { State } {
+  defer { note(log, "a") }
+  errdefer { note(log, "b!") }
+  defer { note(log, "c") }
+  {
+    errdefer { note(log, "d!") }
+    defer { note(log, "e") }
+    let failed: Result[Int, String] = Err("q")
+    if mode == 1 {
+      let x = failed?
+    }
+    if mode == 2 {
+      return failed
+    }
+    if mode == 3 {
+      return Ok(3)
+    }
+  }
+  errdefer { note(log, "f!") }
+  if mode == 4 { Err("tail") } else { Ok(mode) }
+}
+
+fn missing(log: Log, x: Option[Int]) -> Option[Int] effects { State } {
+  defer { note(log, "a") }
+  errdefer { note(log, "never") }
+  let n = x?
+  defer { note(log, "b") }
+  Some(n + 1)
+}
+
+fn loops(log: Log) -> Int effects { State } {
+  defer { note(log, "end") }
+  let mut n = 0
+  for i in 0..<5 {
+    defer { note(log, "i" + i.to_string()) }
+    errdefer { note(log, "never") }
+    if i == 1 { continue }
+    let mut k = 0
+    while true {
+      defer { note(log, "k" + k.to_string()) }
+      k += 1
+      if k == 2 { break }
+    }
+    if i == 2 { break }
+    n += 1
+  }
+  loop {
+    defer { note(log, "l" + n.to_string()) }
+    n += 10
+    if n > 20 { break n }
+  }
+}
+
+// The value is fixed before the cleanups run.
+fn returned(c: Cell[Int]) -> Int effects { State } {
+  defer { c.set(0) }
+  defer { c.update(fn(n: Int) { n * 2 }) }
+  c.get()
+}
+
+fn nested(log: Log) effects { State } {
+  defer {
+    defer { note(log, "outer2") }
+    note(log, "outer1")
+  }
+  let f = fn(x: Int) effects { State } {
+    defer { note(log, "f" + x.to_string()) }
+    if x > 1 {
+      return
+    }
+    note(log, "small")
+  }
+  f(1)
+  f(2)
+}
+
+fn main() effects { Console, State } {
+  let log: Log = Cell.new([])
+  println(scopes(log, false))
+  show(log, "fall")
+  println(scopes(log, true))
+  show(log, "return")
+  for mode in 0..<5 {
+    println(results(log, mode))
+    show(log, "mode " + mode.to_string())
+  }
+  println((missing(log, None), missing(log, Some(1))))
+  show(log, "option")
+  println(loops(log))
+  show(log, "loops")
+  let c = Cell.new(21)
+  println((returned(c), c.get()))
+  nested(log)
+  show(log, "nested")
+}

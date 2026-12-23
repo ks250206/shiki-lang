@@ -15,10 +15,11 @@ pub struct State {
   pub coroutine: Bool,
   pub points: Array[Point],
   pub ret: Int,
-  // Each cleanup, whether it is an `errdefer`, and how many locals it can
-  // name: those that were bound when it was registered.
+  // The expression of each open cleanup, whether only a failure runs it, and
+  // how many bindings were in scope where it was registered.
   pub cleanups: Array[(Int, Bool, Int)],
-  pub handlers: Array[(Array[(Int, Bool, Int)], Array[Int], Int)],
+  // A handler for each cleanup stack and the bindings that it reads.
+  pub handlers: Array[(Array[(Int, Bool, Int)], Array[(Int, Int)], Int)],
   pub jobs: Array[mono.Job],
   pub blocks: Array[ir.Block],
   pub current: Int,
@@ -63,6 +64,18 @@ pub fn carried(s: State) -> Array[Int] {
   let mut ids: Array[Int] = []
   for i in 0..<s.locals.len() { if s.locals[i].mutable || s.coroutine { ids = ids.push(i) } }
   ids
+}
+
+// The key and the value of every binding that a cleanup can read. An immutable
+// one counts too: a cleanup that holds another `defer` is lowered once for each
+// exit, and every copy defines its own values.
+pub fn visible(s: State) -> Array[(Int, Int)] {
+  let scope = if s.cleanups.is_empty() { 0 } else { s.cleanups[s.cleanups.len() - 1].2 }
+  let mut out: Array[(Int, Int)] = []
+  for (i, b) in s.locals.iter().enumerate() {
+    if i < scope || b.mutable || s.coroutine { out = out.push((b.key, b.value)) }
+  }
+  out
 }
 
 pub fn join(s: State, at: ir.Span, value: Option[ir.Ty], ids: Array[Int]) -> State {
