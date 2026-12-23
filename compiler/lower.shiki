@@ -214,6 +214,9 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
 }
 
 fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
+  if initial.current < 0 {
+    return Ok(initial)
+  }
   let mut s = initial
   let mut want: Option[Int] = None
   if !s.cleanups.is_empty() {
@@ -422,8 +425,14 @@ fn assertion(cx: Context, initial: State, id: Int, op: String) -> Result[State, 
 }
 
 fn contract(cx: Context, initial: State, id: Int, message: String) -> Result[State, Problem] {
+  if initial.current < 0 {
+    return Ok(initial)
+  }
   let at = site(cx, id)
   let (s, condition) = expr(cx, initial, id)?
+  if s.current < 0 {
+    return Ok(s)
+  }
   let yes = s.blocks.len()
   let no = yes + 1
   let s = cfg.block(cfg.block(s, at, []), at, [])
@@ -442,7 +451,7 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int,
   let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
   let cx = Context { cleanup: true, ..cx }
   let mut s = start
-  while s.cleanups.len() > depth {
+  while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
     let (id, err) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
@@ -469,6 +478,10 @@ fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, 
     return Ok(initial)
   }
   let s = normal_exit(cx, initial, 0, at, value, cx.result)?
+  // A cleanup that always traps never returns.
+  if s.current < 0 {
+    return Ok(s)
+  }
   if let Some(co) = cx.co {
     return coro_leave(cx, co, s, at, value)
   }
@@ -5743,6 +5756,23 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Break => return transfer(cx, initial, at, "", true, c),
     ExprKind.Continue => return transfer(cx, initial, at, "", false, c),
     ExprKind.LabeledExit(op, label) => return transfer(cx, initial, at, label, op == "break", c),
+    // `panic`, `todo` and `unreachable` raise SHK-R012 and produce no value.
+    ExprKind.Call(n) if ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+      let (s, prefix) = cfg.emit(initial, at, Ty.String, Op.Text(match n.text {
+        "panic" => "SHK-R012 ",
+        "todo" => "SHK-R012 not yet implemented",
+        _ => "SHK-R012 entered unreachable code",
+      }))
+      let (s, text) = if c.is_empty() { (s, prefix) } else {
+        let (s, message) = expr(cx, s, c[0])?
+        if s.current < 0 {
+          return Ok((s, -1))
+        }
+        emit(cx, s, at, Ty.String, Op.Concat(prefix, message))?
+      }
+      let (s, _) = emit(cx, s, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
+      return Ok((cfg.finish(s, at, Exit.Trap("SHK-R012", "computed")), -1))
+    },
     _ => (),
   }
   let mut s = initial
@@ -6061,6 +6091,9 @@ fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool,
       if frame.result.is_some() { args = [value] }
     }
     s = unwind(cx, s, frame.depth, false)?
+    if s.current < 0 {
+      return Ok((s, -1))
+    }
     if stop && frame.done < 0 {
       let mut loops = s.loops
       loops[k] = cfg.LoopFrame { done: s.blocks.len(), ..frame }

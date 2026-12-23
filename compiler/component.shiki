@@ -878,7 +878,7 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
   let mut count = 2
   for f in exports {
     let result = wasmgc.value_of(obj.t, plan.nodes[f.result].ty)
-    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wrapper(c, f))
+    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wasmgc.fresh(x).concat(wrapper(c, f)))
     x = next
     names = names.concat(export_bytes(f.name, index))
     count += 1

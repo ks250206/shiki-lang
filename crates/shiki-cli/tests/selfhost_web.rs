@@ -829,7 +829,7 @@ if (isMainThread) {{
   const {{ run }} = await import(pathToFileURL({host:?}).href);
   const bytes = fs.readFileSync(workerData);
   writeAll(2, "valid " + WebAssembly.validate(bytes) + "\n");
-  const r = await run(bytes, {{ jsStringBuiltins: "off", stdout: t => writeAll(1, t), stderr: t => writeAll(2, t) }});
+  const r = await run(bytes, {{ jsStringBuiltins: "off", stackSize: 255 << 20, stdout: t => writeAll(1, t), stderr: t => writeAll(2, t) }});
   if (!r.ok) writeAll(2, "TRAP " + JSON.stringify(r.trap) + "\n");
 }}
 "#,

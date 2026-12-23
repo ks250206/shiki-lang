@@ -24,8 +24,126 @@ impl Body<'_> {
         })
     }
 
+    /// The types of the values directly inside a value of `t`.
+    fn contained(&self, t: &IrTy) -> Vec<IrTy> {
+        match t {
+            IrTy::Array(e) | IrTy::Slice(e) => vec![(**e).clone()],
+            IrTy::Adt(id, args) => match &self.p.adts[id.0].shape {
+                ir::Shape::Record(fs) => fs.iter().map(|f| ir::subst(&f.ty, args)).collect(),
+                ir::Shape::Enum(vs) => vs
+                    .iter()
+                    .flat_map(|(_, fs)| fs)
+                    .map(|f| ir::subst(&f.ty, args))
+                    .collect(),
+            },
+            _ => vec![],
+        }
+    }
+
+    /// Whether values of `t` can nest as deep as the value limit.
+    fn is_cyclic(&self, t: &IrTy) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut todo = vec![t.clone()];
+        while let Some(at) = todo.pop() {
+            for part in self.contained(&at) {
+                if &part == t {
+                    return true;
+                }
+                if seen.insert(part.clone()) {
+                    todo.push(part);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a value of `t` is recursive or contains one, for example
+    /// `Array[List]`. `path` holds the types around `t`, and `known` the types
+    /// that are bounded.
+    fn reaches_cycle(
+        &self,
+        t: &IrTy,
+        path: &mut Vec<IrTy>,
+        known: &mut std::collections::BTreeSet<IrTy>,
+    ) -> bool {
+        if path.contains(t) {
+            return true;
+        }
+        if known.contains(t) {
+            return false;
+        }
+        path.push(t.clone());
+        for part in self.contained(t) {
+            if self.reaches_cycle(&part, path, known) {
+                return true;
+            }
+        }
+        path.pop();
+        known.insert(t.clone());
+        false
+    }
+
+    pub(super) fn is_nested(&mut self, t: &IrTy) -> bool {
+        if let Some(&nested) = self.extra.nested.get(t) {
+            return nested;
+        }
+        let nested = self.reaches_cycle(t, &mut vec![], &mut Default::default());
+        self.extra.nested.insert(t.clone(), nested);
+        nested
+    }
+
+    /// Start a printer or comparison of `t`. A recursive one checks the
+    /// stack budget that its recursive callers have already charged.
+    pub(super) fn recursive_entry(&mut self, t: &IrTy) -> Vec<Instruction<'static>> {
+        if !self.is_cyclic(t) {
+            return vec![];
+        }
+        self.extra.cyclic.insert(t.clone());
+        vec![
+            GlobalGet(STACK),
+            GlobalGet(FLOOR),
+            I32LtS,
+            If(Empty),
+            GlobalGet(SITE),
+            I64Const(0),
+            I64Const(0),
+            I64Const(0),
+            Call(TRAP),
+            Throw(0),
+            End,
+        ]
+    }
+
+    pub(super) fn nested_call(&self, t: &IrTy, helper: u32) -> Vec<Instruction<'static>> {
+        if !self.extra.cyclic.contains(t) {
+            return vec![Call(helper)];
+        }
+        vec![
+            GlobalGet(STACK),
+            I32Const(HELPER_FRAME),
+            I32Sub,
+            GlobalSet(STACK),
+            Call(helper),
+            GlobalGet(STACK),
+            I32Const(HELPER_FRAME),
+            I32Add,
+            GlobalSet(STACK),
+        ]
+    }
+
+    /// Name the expression that enters a recursive helper, directly or
+    /// through the helper of a container.
+    pub(super) fn recursive_site(&mut self, t: &IrTy, span: Span) {
+        if self.is_nested(t) {
+            let name = &self.f.signature.item.name;
+            self.site(name, span, "SHK-R005", "call depth limit exceeded");
+            self.put([GlobalSet(SITE)]);
+        }
+    }
+
     pub(super) fn console(&mut self, x: ValueId, kind: i32, span: Span) -> Result<(), Unsupported> {
         let show = self.printer(self.locals[&x].1, span)?;
+        self.recursive_site(self.locals[&x].1, span);
         self.put([
             self.get(x),
             I32Const(0),
@@ -50,7 +168,7 @@ impl Body<'_> {
         let slot = self.extra.helpers.len();
         let id = self.extra.helper(sig, Function::new([(2, I32)]));
         self.extra.printers.insert(t.clone(), id);
-        let mut ops = vec![];
+        let mut ops = self.recursive_entry(t);
         let o = &mut ops;
         let idx = || self.table.index(t).unwrap();
         match t {
@@ -187,7 +305,9 @@ impl Body<'_> {
                     if self.table.index(e).is_some() {
                         o.push(RefAsNonNull)
                     }
-                    o.extend([I32Const(1), Call(self.printer(e, span)?)]);
+                    o.push(I32Const(1));
+                    let show = self.printer(e, span)?;
+                    o.extend(self.nested_call(e, show));
                 } else {
                     o.extend([
                         ArrayGetU(self.table.index(&IrTy::String).unwrap()),
@@ -268,8 +388,9 @@ impl Body<'_> {
                             cast(node),
                             read(node, 4 + j),
                             I32Const(1),
-                            Call(self.printer(part, span)?),
                         ]);
+                        let show = self.printer(part, span)?;
+                        o.extend(self.nested_call(part, show));
                     }
                     o.extend([
                         LocalGet(2),
@@ -327,12 +448,10 @@ impl Body<'_> {
                                 text(o, &f.item.name);
                                 text(o, ": ");
                             }
-                            o.extend([
-                                LocalGet(0),
-                                read(base, k + 1),
-                                I32Const(1),
-                                Call(self.printer(&ir::subst(&f.ty, args), span)?),
-                            ]);
+                            let part = ir::subst(&f.ty, args);
+                            let show = self.printer(&part, span)?;
+                            o.extend([LocalGet(0), read(base, k + 1), I32Const(1)]);
+                            o.extend(self.nested_call(&part, show));
                         }
                         text(
                             o,
@@ -366,13 +485,15 @@ impl Body<'_> {
                                 if j > 0 {
                                     text(o, ", ")
                                 }
+                                let part = ir::subst(&f.ty, args);
+                                let show = self.printer(&part, span)?;
                                 o.extend([
                                     LocalGet(0),
                                     cast(variant),
                                     read(variant, j + 2),
                                     I32Const(1),
-                                    Call(self.printer(&ir::subst(&f.ty, args), span)?),
                                 ]);
+                                o.extend(self.nested_call(&part, show));
                             }
                             if !hidden && !fs.is_empty() {
                                 text(o, ")")

@@ -64,6 +64,18 @@ pub fn wasi_debug_args() -> impl Iterator<Item = &'static str> {
         .flat_map(|(_, value)| ["--env", value])
 }
 
+/// The Wasmtime features and stack of a direct Wasm guest. The limit matches
+/// the worker of the WasmGC runner, so that large frames also reach the call
+/// depth limit. A guest cannot ask the engine for its limit, so the
+/// environment states the same number (ADR 0269).
+pub fn wasm_stack_args() -> [&'static str; 3] {
+    [
+        "-W",
+        "gc=y,function-references=y,exceptions=y,max-wasm-stack=268435456",
+        "--env=SHIKI_WASM_STACK=268435456",
+    ]
+}
+
 // Requests run serially on the CLI's large-stack worker.
 thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
@@ -1445,13 +1457,9 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
             if matches!(*target, "wasm" | "wasip2") {
                 command = Command::new("wasmtime");
                 command.env_remove("SHIKI_STAGE2_HANDOFF");
-                command.args([
-                    "run",
-                    "-C",
-                    "cache=n",
-                    "-W",
-                    "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
-                ]);
+                command
+                    .args(["run", "-C", "cache=n"])
+                    .args(wasm_stack_args());
                 command.args(wasi_debug_args());
                 if *target == "wasip2" && run {
                     command.args(["-S", "cli-exit-with-code=y"]);

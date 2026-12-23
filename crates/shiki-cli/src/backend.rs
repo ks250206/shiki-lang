@@ -738,13 +738,9 @@ pub fn wasi_benchmark(
     // A benchmark has no route.
     shiki_compiler::compiler_host::artifact(&flags, &|| ()).map_err(io)?;
     let mut runner = Command::new("wasmtime");
-    runner.args([
-        "run",
-        "-C",
-        "cache=n",
-        "-W",
-        "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
-    ]);
+    runner
+        .args(["run", "-C", "cache=n"])
+        .args(shiki_compiler::compiler_host::wasm_stack_args());
     runner.args(shiki_compiler::compiler_host::wasi_debug_args());
     let ((args, env), grants) = shiki_compiler::compiler_host::wasi_policy::snapshot(
         policy.unwrap_or(""),
@@ -793,9 +789,17 @@ pub fn benchmark(
             )
             .map_err(io)?;
             fs::write(root.join("host.mjs"), wasmgc::portable_host()).map_err(io)?;
+            // Measure on the stack that `shiki run` uses (wasmgc.js).
+            fs::write(
+                root.join("main.mjs"),
+                r#"import { Worker } from "node:worker_threads";
+new Worker(new URL("./bench.mjs", import.meta.url), { resourceLimits: { stackSizeMb: 256 } });
+"#,
+            )
+            .map_err(io)?;
             r#"import { instantiate } from "./host.mjs";
 import { readFileSync } from "node:fs";
-const loaded = await instantiate(readFileSync(new URL("./case.wasm", import.meta.url)), {stdout:()=>{}, stderr:()=>{}});
+const loaded = await instantiate(readFileSync(new URL("./case.wasm", import.meta.url)), {stackSize: 255 * 1024 * 1024, stdout:()=>{}, stderr:()=>{}});
 const benchAsync = false;
 const benchCall = loaded.instance.exports.main;"#.into()
         };
@@ -809,7 +813,11 @@ const benchCall = loaded.instance.exports.main;"#.into()
         )
         .map_err(io)?;
         let mut node = Command::new("node");
-        node.arg(path);
+        node.arg(if target == "js" {
+            path
+        } else {
+            root.join("main.mjs")
+        });
         node
     } else {
         if target != "native" {

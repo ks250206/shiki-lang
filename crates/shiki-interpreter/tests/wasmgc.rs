@@ -320,5 +320,6 @@ fn nested_array_index_skips_depth_scan_helpers() {
     // `shiki:json`, `shiki:regex`, `shiki:crypto`) are omitted cleanly with
     // no dead stub bodies (ADR 0290): only `frame`, `trap` and `print`.
     assert_eq!(imports, 3);
-    assert_eq!(code_bodies, p.functions.len());
+    // The exported entry is the one body besides the functions (ADR 0269).
+    assert_eq!(code_bodies, p.functions.len() + 1);
 }

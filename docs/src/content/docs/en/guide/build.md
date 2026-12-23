@@ -309,6 +309,8 @@ shiki build hello.shiki --target wasm -o hello.wasm
 wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 ~~~
 
+For deep recursion, raise the engine stack and state it to the module: add `max-wasm-stack=268435456` to `-W` and pass `--env SHIKI_WASM_STACK=268435456`. See [Wasm engines and stacks](../../reference/targets/#wasm-engines-and-stacks).
+
 Neither target installs dependencies during a user build. The direct backends support a subset of the standard library. Typed JSON, TOML and YAML codecs and some asynchronous operations still produce a compiler diagnostic.
 
 ## Where updates copy

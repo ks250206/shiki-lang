@@ -186,7 +186,7 @@ See the [Target & Environment Support Matrix](../../reference/targets/) for per-
     ```sh
     shiki run src/main.shiki --target wasm
     shiki build src/main.shiki --target wasm -o dist/my-app.wasm
-    wasmtime run -W max-wasm-stack=8388608 dist/my-app.wasm
+    wasmtime run -W gc=y,function-references=y,exceptions=y,max-wasm-stack=268435456 --env SHIKI_WASM_STACK=268435456 dist/my-app.wasm
     ```
   </TabItem>
   <TabItem label="JavaScript / TypeScript">

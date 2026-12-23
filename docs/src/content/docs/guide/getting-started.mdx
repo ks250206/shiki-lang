@@ -196,8 +196,8 @@ Shiki は同一ソースコードを **6 つの実行・配布形態** と **他
     ```sh
     shiki run src/main.shiki --target wasm
     shiki build src/main.shiki --target wasm -o dist/my-app.wasm
-    # Wasmtime で直接実行する場合（8 MiB 以上のスタックを推奨）
-    wasmtime run -W max-wasm-stack=8388608 dist/my-app.wasm
+    # Wasmtime で直接実行する場合（深い再帰に備えてスタックを広げる）
+    wasmtime run -W gc=y,function-references=y,exceptions=y,max-wasm-stack=268435456 --env SHIKI_WASM_STACK=268435456 dist/my-app.wasm
     ```
   </TabItem>
   <TabItem label="JavaScript / TypeScript">
