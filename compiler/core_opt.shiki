@@ -288,8 +288,22 @@ fn const_fold(f: Function) -> Function {
     }
     blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
   }
-  Function { blocks, ..f }
+  let folded = Function { blocks, ..f }
+  if stranded(folded) { unreachable_blocks(folded) } else { folded }
 }
+
+// Whether no path reaches a `resume`: a cleanup such as
+// `defer { assert false }` never ends. Core has no such block, so it cannot
+// wait for the pass that removes the others.
+fn stranded(f: Function) -> Bool {
+  if !f.blocks.iter().any(fn(b: Block) { resumes(b) }) {
+    return false
+  }
+  let live = verify.reach(f.blocks, [0], true)
+  f.blocks.iter().enumerate().any(fn(item: (Int, Block)) { !live[item.0] && resumes(item.1) })
+}
+
+fn resumes(b: Block) -> Bool { b.terminator.unwrap().kind == Exit.Resume }
 
 // The reference counts include dynamic tables and closure constructors.
 // Only roots may inline a leaf: an arbitrary caller can hit the call limit.
@@ -765,6 +779,14 @@ pub fn sabotage(p: Program) -> Result[Program, resolve.Problem] {
   let bad = Program { functions, ..p }
   certify(bad)?
   Ok(bad)
+}
+
+// `r`, broken like that when a test asks for it.
+pub fn faulty(r: Result[Program, resolve.Problem], broken: Bool) -> Result[Program, resolve.Problem] {
+  match r {
+    Ok(p) if broken => sabotage(p),
+    other => other,
+  }
 }
 
 fn certify(p: Program) -> Result[Unit, resolve.Problem] {

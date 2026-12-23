@@ -358,30 +358,55 @@ fn has_field(cx: Context, t: types.Ty, name: String) -> Bool {
   }
 }
 
-// The traits which the type parameter of the value `id` must implement.
-fn bounds_on(cx: Context, id: Int) -> Array[String] {
+// The trait that declares the method `name` of the value `id`, whose type
+// in the source is a type parameter, or "". The type argument can have a
+// builtin method of that name, which the bound hides. The checker records
+// no definition for such a call.
+fn bound_trait(cx: Context, id: Int, name: String) -> String {
+  let param = match cx.p.types.get(hir.key(site(cx, id))) {
+    Some(types.Ty.TyParam(n)) => n,
+    _ => return "",
+  }
   let f = cx.p.functions[cx.source]
-  match cx.p.types.get(hir.key(site(cx, id))) {
-    Some(types.Ty.TyParam(name)) => infer.bounds_of(f.function.signature).iter().filter(fn(b: ast.WhereBound) { b.param.text == name }).map(fn(b: ast.WhereBound) { resolve.canonical(cx.p.g, f.home, resolve.head(b.bound)) }).collect(),
-    _ => [],
+  let mut bounds: Array[String] = []
+  for b in infer.bounds_of(f.function.signature) {
+    if b.param.text == param { bounds = bounds.push(resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))) }
+  }
+  // A default method knows its receiver by the trait alone.
+  if cx.source >= cx.p.roots {
+    let m = cx.p.methods[cx.source - cx.p.roots]
+    if m.owner == "" { bounds = bounds.push(m.interface) }
+  }
+  for q in bounds {
+    if let Some(tr) = cx.p.table.traits.get(q) {
+      for (j, slot) in cx.p.slots[tr].iter().enumerate() {
+        if slot.name.text == name {
+          return cx.p.owners[tr][j].0
+        }
+      }
+    }
+  }
+  ""
+}
+
+// Whether a trait object has the method `name`.
+fn dynamic(cx: Context, id: Int, name: String, at: ir.Span) -> Result[Bool, Problem] {
+  match inferred(cx, id)? {
+    types.Ty.TyDyn(_) => (),
+    _ => return Ok(false),
+  }
+  match mono.close(cx.p, inferred(cx, id)?, at)? {
+    Ty.Dyn(tr, _) => Ok(cx.p.slots[tr].iter().any(fn(m: ast.Prototype) { m.name.text == name })),
+    _ => Ok(false),
   }
 }
 
-// Whether `name` is a method that a trait object or the type of a type
-// argument declares. It can have the name of a builtin method. The checker
-// records no definition for a call through a bound.
-fn declared(cx: Context, id: Int, name: String, at: ir.Span) -> Result[Bool, Problem] {
-  let t = inferred(cx, id)?
-  if let Ty.Dyn(tr, _) = mono.close(cx.p, t, at)? {
-    return Ok(cx.p.slots[tr].iter().any(fn(m: ast.Prototype) { m.name.text == name }))
-  }
+// Whether a record or an enum has the trait method `name`. Every value has
+// a text, so `to_string` is the builtin one here.
+fn declared(cx: Context, t: types.Ty, name: String) -> Bool {
   match t {
-    types.Ty.TyNamed(q, _) if cx.p.g.records.contains_key(q) || cx.p.g.enums.contains_key(q) => {
-      // Every value has a text, so only a bound tells the two apart.
-      let bounds = if name == "to_string" { bounds_on(cx, id) } else { [] }
-      Ok(cx.p.methods.iter().any(fn(m: hir.Method) { m.owner == q && m.interface != "" && m.member == name && (name != "to_string" || bounds.contains(m.interface)) }))
-    },
-    _ => Ok(false),
+    types.Ty.TyNamed(q, _) if name != "to_string" && (cx.p.g.records.contains_key(q) || cx.p.g.enums.contains_key(q)) => cx.p.methods.iter().any(fn(m: hir.Method) { m.owner == q && m.interface != "" && m.member == name }),
+    _ => false,
   }
 }
 
@@ -1364,11 +1389,11 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
   // The cursor already carries the byte position. Pair it with the decoded
   // scalar before advancing, including for destructuring loop patterns.
   let indexed = match source.kind {
-    Syntax.Expr(ExprKind.Method(n)) if n.text == "char_byte_indices" && bounds.len() == 1 => inferred(cx, bounds[0])? == types.Ty.TyString,
+    Syntax.Expr(ExprKind.Method(n)) if n.text == "char_byte_indices" && bounds.len() == 1 && bound_trait(cx, bounds[0], n.text) == "" => inferred(cx, bounds[0])? == types.Ty.TyString,
     _ => false,
   }
   let chars = indexed || match source.kind {
-    Syntax.Expr(ExprKind.Method(n)) if n.text == "chars" && bounds.len() == 1 => inferred(cx, bounds[0])? == types.Ty.TyString,
+    Syntax.Expr(ExprKind.Method(n)) if n.text == "chars" && bounds.len() == 1 && bound_trait(cx, bounds[0], n.text) == "" => inferred(cx, bounds[0])? == types.Ty.TyString,
     _ => false,
   }
   let (s, first, last, seq, item) = if chars {
@@ -1641,7 +1666,7 @@ fn instance(s: State, source: Int, args: Array[types.Ty], at: ir.Span) -> Result
 // One type can implement an operator trait once per operand type. Two of
 // them may have one Core type, so only an exact source type decides.
 fn find_method(cx: Context, receiver: types.Ty, name: String, wanted: String, operand: Option[types.Ty], at: ir.Span) -> Result[Option[(Int, Array[types.Ty])], Problem] {
-  let owner = match receiver { types.Ty.TyNamed(n, _) => n, _ => types.show(receiver) }
+  let owner = infer.trait_owner(receiver)
   for m in cx.p.methods {
     if m.member != name || (wanted != "" && m.interface != wanted) { continue }
     if m.owner != owner && !(m.owner == "" && resolve.interfaces(cx.p.g, owner).contains(m.interface)) { continue }
@@ -1718,7 +1743,7 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
     }
     return Err(hir.reject(at, "dynamic method"))
   }
-  let (next, index) = method(cx, s, receiver, name, "", at)?
+  let (next, index) = method(cx, s, receiver, name, owner, at)?
   let job = next.jobs[index]
   let row = mono.row(cx.p, cx.p.functions[job.source], job.rows, at)?
   emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
@@ -3296,7 +3321,7 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
       None => Err(coro_reject(at, "task " + n.text)),
     },
     Syntax.Expr(ExprKind.Method(n)) => {
-      let (s, index) = method(cx, s, ts[0], n.text, "", at)?
+      let (s, index) = method(cx, s, ts[0], n.text, bound_trait(cx, async_sm.values(cx.arena, id)[0], n.text), at)?
       let f = cx.p.functions[s.jobs[index].source]
       if !f.asynchronous {
         return Err(hir.reject(at, "synchronous await"))
@@ -3400,7 +3425,7 @@ fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Opt
   if let Ok(Ty.Dyn(_, _)) = mono.close(cx.p, receiver, at) {
     return None
   }
-  method(cx, s, receiver, n.text, "", at).ok()
+  method(cx, s, receiver, n.text, bound_trait(cx, async_sm.values(cx.arena, id)[0], n.text), at).ok()
 }
 
 fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Out {
@@ -4591,6 +4616,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       return emit(cx, s, site(cx, c[1]), t, Op.Call(ir.Callee.Direct(f), vs, ir.pure()))
     },
     ExprKind.Index => return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1])),
+    // A bound or a trait object decides before any builtin or intrinsic
+    // method that has the same name.
+    ExprKind.Method(n) if bound_trait(cx, c[0], n.text) != "" || dynamic(cx, c[0], n.text, at)? => return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), vs, t, at),
     ExprKind.Method(n) if ["fft", "ifft", "rfft"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
       let xs = inferred(cx, c[0])?
       if xs == types.Ty.TyArray(units.complex(types.Ty.TyF64)) {
@@ -4671,7 +4699,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Method(n) => match n.text {
       "to_string" if inferred(cx, c[0])? == types.Ty.TyNamed("std.octets.Bytes", []) => return dispatch(cx, s, inferred(cx, c[0])?, "render", vs, t, at),
-      _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, c[0], n.text, at)? => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
+      _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
       "is_empty" if cx.p.table.library && ["Array", "String"].contains(types.head(inferred(cx, c[0])?)) => {
         let op = if inferred(cx, c[0])? == types.Ty.TyString { Op.ByteLength(vs[0]) } else { Op.Length(vs[0]) }
         let (s, length) = cfg.emit(s, at, Ty.Int, op)

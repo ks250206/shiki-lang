@@ -751,6 +751,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Ok(())
   }
   let mut trace_files = if trace { pkg.trace_files } else { [] }
+  // Only a test sets this fault. The standalone compiler never has one.
+  let fault = (await Fs.read_text("\0core-fault")).unwrap_or("")
   let disabled = if wasi || ["wasm-gc", "js", "gpu"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
   let key = if !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
@@ -770,8 +772,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         bound = normalized.files
         if backend == "jit" && action == "run" {
           if let Some(main) = async_legacy.async_main(checked) {
-            if let Ok(program) = async_legacy.specialize(checked, main) {
-              return await service("\0jit", [core_bin.request(program, pkg.files, false), json.to_string()])
+            match async_legacy.specialize(checked, main, fault) {
+              Ok(program) => return await service("\0jit", [core_bin.request(program, pkg.files, false), json.to_string()]),
+              Err(d) if d.code == core_opt.INTERNAL => return Err(sourcemap.diagnostic(d, pkg.files, entry, json)),
+              Err(_) => (),
             }
           }
         }
@@ -792,11 +796,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !sample.is_empty() && wasi {
     let warmup = sample[1].to_int().ok_or("invalid warmup")?
     let iterations = sample[2].to_int().ok_or("invalid iterations")?
-    let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
+    let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled, fault) {
       Ok(bs) => bs,
       Err(d) if needs_prelude(d) => {
         let prelude = ("<prelude>", await full_prelude()?)
-        testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { sourcemap.diagnostic(e, pkg.files.push(prelude), entry, json) })?
+        testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled, fault).map_err(fn(e: resolve.Problem) { sourcemap.diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
       Err(d) => return Err(sourcemap.diagnostic(d, pkg.files, entry, json)),
     }
@@ -922,12 +926,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = code
       map = mapping
     } else {
-      let generated = wasmgc.generate_checked(checked.unwrap(), wasi, if wasi { initial.files } else { [] }, trace_files, disabled)
+      let generated = wasmgc.generate_checked(checked.unwrap(), wasi, if wasi { initial.files } else { [] }, trace_files, disabled, fault)
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await full_prelude()?)
-          let retry = wasmgc.generate_mode(pkg.sources.push(prelude), wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled)
+          let retry = wasmgc.generate_mode(pkg.sources.push(prelude), wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled, fault)
           match retry {
             Ok(value) => value,
             Err(e) => {
@@ -982,12 +986,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Ok(p) if (backend == "jit" || device) && shapes.uses_tasks(p) => Err(native_problem("async tasks outside --target native")),
       result => result,
     }
-    // Only a test sets this fault. The standalone compiler never has one.
-    let lowered = match (lowered, await Fs.read_text("\0core-fault")) {
-      (Ok(p), Ok("main-result")) => core_opt.sabotage(p),
-      (result, _) => result,
-    }
-    let program = match lowered {
+    let program = match core_opt.faulty(lowered, fault == "main-result") {
       Ok(p) => p,
       Err(d) if bootstrap => return Err(sourcemap.diagnostic(d, files, entry, json)),
       Err(d) => {

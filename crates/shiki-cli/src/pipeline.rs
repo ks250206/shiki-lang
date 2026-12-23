@@ -600,6 +600,7 @@ pub fn try_wasmgc(
         } else {
             ir::lower_reachable(checked, &["main"])?
         };
+        shiki_compiler::compiler_host::test_fault("lowered-main-result", &mut p);
         let v = if command == "bench" || crate::frontend::primary() == "stage2" {
             let config = ir::opt::OptConfig::from_env().map_err(|_| ir::Unsupported {
                 span: Span::default(),

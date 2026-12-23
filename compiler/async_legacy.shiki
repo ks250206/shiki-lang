@@ -17,6 +17,7 @@ import ir
 import infer
 import check
 import lower
+import core_opt
 import resolve
 import types
 import lexer
@@ -864,14 +865,17 @@ fn reject(at: resolve.Loc) -> resolve.Problem {
 }
 
 // `asynchronous::lower`: the checked async entry's state machine, checked,
-// lowered and verified as Core, every position at the entry's name.
-pub fn specialize(c: infer.Checked, main: resolve.FnSig) -> Result[ir.Program, resolve.Problem] {
+// lowered and verified as Core, every position at the entry's name. `fault`
+// names what a test breaks.
+pub fn specialize(c: infer.Checked, main: resolve.FnSig, fault: String) -> Result[ir.Program, resolve.Problem] {
   let (text, texts) = match machine(c, main) {
     Some(x) => x,
     None => return Err(reject(main.decl)),
   }
-  let program = match lower.package([("@", text)]) {
+  let program = match core_opt.faulty(lower.package([("@", text)]), fault == "machine-result") {
     Ok(x) => x,
+    // A compiler bug is not a missing feature. Keep what the verifier says.
+    Err(d) if d.code == core_opt.INTERNAL => return Err(resolve.Problem { at: main.decl, ..d }),
     Err(_) => return Err(reject(main.decl)),
   }
   let span = ir.Span { file: main.decl.file, start: main.decl.start, end: main.decl.end }

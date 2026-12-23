@@ -308,7 +308,7 @@ pub fn compile(
             && crate::pipeline::native_core()
             && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
         {
-            return Err(Diagnostic::new("SHK-B001", u.span, u.feature));
+            return Err(u.diagnostic(str::to_owned));
         }
         if let Some(mut command) = source_emitter("emit-wasi")? {
             let snapshot;
@@ -330,7 +330,14 @@ pub fn compile(
                 command.arg("--prelude");
                 wasi_entry.unwrap_or(&sources[0].1)
             };
-            let hex = emit_snapshot(command, input_text)?;
+            let packed = numeric_package || target == "wasip2";
+            let hex = emit_snapshot(command, input_text).map_err(|d| {
+                if packed {
+                    relocate(d, input_text, sources)
+                } else {
+                    d
+                }
+            })?;
             let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
             if !run {
                 output_parent(&dest)?;
@@ -492,8 +499,12 @@ pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
             .arg(driver)
             .args(["--target", "interpreter", "--stdin", "--"]);
     }
+    command.arg(stage);
+    // Only a test sets this fault (`refuse` in compiler/main.shiki reports it).
+    if let Some(fault) = std::env::var_os("SHIKI_TEST_CORE_FAULT") {
+        command.arg("--core-fault").arg(fault);
+    }
     command
-        .arg(stage)
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
         .env_remove("SHIKI_PIPELINE")
@@ -512,14 +523,54 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let result = child.wait_with_output().map_err(io)?;
     if !result.status.success() {
-        return Err(Diagnostic::new(
-            "SHK-B001",
-            Span::default(),
-            String::from_utf8_lossy(&result.stderr).trim().to_owned(),
-        ));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        return Err(emitter_error(&stderr)
+            .unwrap_or_else(|| Diagnostic::new("SHK-B001", Span::default(), stderr.trim())));
     }
     sent.map_err(io)?;
     String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))
+}
+
+/// What `refuse` in compiler/main.shiki wrote. The place is in the snapshot,
+/// and the code must survive: SHK-B006 is final, SHK-B001 is not.
+fn emitter_error(stderr: &str) -> Option<Diagnostic> {
+    let (position, rest) = stderr.split_once(": error[")?;
+    let (code, message) = rest.split_once("]: ")?;
+    let (kind, number) = code.strip_prefix("SHK-")?.split_at_checked(1)?;
+    if !kind.starts_with(|c: char| c.is_ascii_uppercase())
+        || number.len() != 3
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut fields = position.split(':').map(|n| n.parse().ok());
+    let span = Span {
+        file: fields.next()??,
+        start: fields.next()??,
+        end: fields.next()??,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    // The process stops after this error, so the code is leaked once.
+    let code = Box::leak(code.to_owned().into_boxed_str());
+    Some(Diagnostic::new(code, span, message.trim_end()))
+}
+
+/// The place of `d` in `sources`, for an error in a `wasi_snapshot`. A module
+/// which that replaces has no place there.
+fn relocate(mut d: Diagnostic, snapshot: &str, sources: &[(String, String)]) -> Diagnostic {
+    let parts: Vec<&str> = snapshot.split('\0').collect();
+    let found = parts
+        .as_chunks::<4>()
+        .0
+        .get(d.span.file)
+        .and_then(|[_, _, path, text]| sources.iter().position(|(p, s)| p == path && s == text));
+    match found {
+        Some(file) => d.span.file = file,
+        None => d.span = Span::default(),
+    }
+    d
 }
 
 /// Const-generic shape witnesses require the Shiki monomorphizer. Pass a
@@ -528,7 +579,8 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
     command.args(["--package", "--gc"]);
-    let hex = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    let snapshot = numeric_snapshot(sources, keys)?;
+    let hex = emit_snapshot(command, &snapshot).map_err(|d| relocate(d, &snapshot, sources))?;
     shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
 }
 
@@ -541,7 +593,8 @@ pub fn numeric_core(
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
     command.args(["--package", "--core"]);
-    let request = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    let snapshot = numeric_snapshot(sources, keys)?;
+    let request = emit_snapshot(command, &snapshot).map_err(|d| relocate(d, &snapshot, sources))?;
     shiki_compiler::compiler_host::user_core(&request).map_err(io)?
 }
 
@@ -649,7 +702,7 @@ pub fn wasi_benchmark(
         .args(["--bench", name])
         .arg(warmup.to_string())
         .arg(fixed.to_string());
-    let hex = emit_snapshot(command, &snapshot)?;
+    let hex = emit_snapshot(command, &snapshot).map_err(|d| relocate(d, &snapshot, sources))?;
     let dir = tempfile::tempdir().map_err(io)?;
     let guest = dir.path().join("bench.wasm");
     shiki_compiler::compiler_host::artifact(&[
@@ -785,3 +838,61 @@ const benchCall = loaded.instance.exports.main;"#.into()
         .map_err(|e| err(format!("invalid {target} sample: {e}")))
 }
 pub(crate) use bundle::{publish as publish_bundle, run_wasi};
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn emitter_errors_keep_their_code_and_place() {
+        let d = emitter_error("1:4:9: error[SHK-B006]: bug (Core verifier: a: error[b]: c)\nd\n")
+            .unwrap();
+        assert_eq!(d.code, "SHK-B006");
+        assert_eq!(d.message, "bug (Core verifier: a: error[b]: c)\nd");
+        assert_eq!(
+            d.span,
+            Span {
+                file: 1,
+                start: 4,
+                end: 9
+            }
+        );
+        for other in [
+            "invalid WASI sources\n",
+            "main.shiki:1:2: error[SHK-R001]: trapped\n",
+            "1:4: error[SHK-B006]: x\n",
+            "1:4:9:2: error[SHK-B006]: x\n",
+            "1:4:9: error[SHK-B06]: x\n",
+            "1:4:9: error[SHK-日06]: x\n",
+        ] {
+            assert!(emitter_error(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn snapshot_places_move_to_the_sources() {
+        let snapshot = "@\0\0main.shiki\0fn main() {}\0std.octets\0\0std.octets.shiki\0own\0dep\0\0dep.shiki\0text";
+        let sources = [
+            ("main.shiki".to_owned(), "fn main() {}".to_owned()),
+            ("dep.shiki".to_owned(), "text".to_owned()),
+            ("std.octets.shiki".to_owned(), "another".to_owned()),
+        ];
+        let at = |file| Span {
+            file,
+            start: 1,
+            end: 3,
+        };
+        let moved = |file| {
+            relocate(
+                Diagnostic::new("SHK-B006", at(file), ""),
+                snapshot,
+                &sources,
+            )
+            .span
+        };
+        assert_eq!(moved(0), at(0));
+        assert_eq!(moved(2), at(1));
+        assert_eq!(moved(1), Span::default());
+        assert_eq!(moved(9), Span::default());
+    }
+}

@@ -260,9 +260,9 @@ impl Origin {
                 let b = (p.from + p.len).min(q.at + q.len);
                 let exact = q.kind == Kind::Copied;
                 out.push(Piece {
-                    at: p.at + a - p.from,
+                    at: p.at + (a - p.from),
                     len: b - a,
-                    from: if exact { q.from + a - q.at } else { q.from },
+                    from: if exact { q.from + (a - q.at) } else { q.from },
                     size: if exact { b - a } else { q.size },
                     kind: q.kind,
                 });
@@ -290,7 +290,7 @@ impl Origin {
                 }
                 let a = range.start.max(p.at);
                 let b = range.end.min(p.at + p.len);
-                p.from + a - p.at..p.from + b - p.at
+                p.from + (a - p.at)..p.from + (b - p.at)
             });
         if let Some(found) = parts.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) {
             return found;
@@ -408,6 +408,11 @@ mod tests {
         // A copy of another text, and a length that no text has.
         assert!(Origin::parse("c1:0", "x", "y").is_none());
         assert!(Origin::parse(&format!("i{} i2", usize::MAX), "x", "x").is_none());
+        // Each pass has a length here, but the places of two passes together
+        // are more than a `usize` holds.
+        let far = usize::MAX - 6;
+        let text = format!("i{far} c5:0|i{far} c3:{}", far + 2);
+        assert!(Origin::parse(&text, "abcde", "abcde").is_none());
         // The text has the marks itself, so it cannot be marked.
         let source = format!("a{BEGIN}b");
         let (out, origin) = apply(&source, &[(0, 1, "xy".into())]);

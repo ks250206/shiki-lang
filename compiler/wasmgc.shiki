@@ -3280,19 +3280,20 @@ fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.P
 
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
-pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, false, [], [], disabled)
+pub fn generate(sources: Array[(String, String)], disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
+  generate_mode(sources, false, [], [], disabled, fault)
 }
 
-pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, true, files, trace_files, disabled)
+pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
+  generate_mode(sources, true, files, trace_files, disabled, fault)
 }
 
-pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled)
+pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
+  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled, fault)
 }
 
-pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+// `fault` names what a test breaks (core_opt.faulty).
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
   if wasi && !checked.g.functions.contains_key("main") && !checked.g.functions.contains_key("@::main") {
     if let Some(f) = checked.g.functions.get("handle") {
       let req = source_types.Ty.TyNamed("std.http.Request", [])
@@ -3312,14 +3313,16 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
     }
   }
   let p = match async_legacy.async_main(checked) {
-    Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main") {
+    Some(main) if wasi => match core_opt.faulty(lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main"), fault == "main-result") {
       Ok(program) => program,
-      Err(_) => async_legacy.specialize(checked, main)?,
+      // Only a missing feature selects the older state machine.
+      Err(d) if d.code == "SHK-B001" => async_legacy.specialize(checked, main, fault)?,
+      Err(d) => return Err(d),
     },
-    Some(main) => async_legacy.specialize(checked, main)?,
+    Some(main) => async_legacy.specialize(checked, main, fault)?,
     None => {
       let pkg = portable(checked, false)?
-      lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
+      core_opt.faulty(lower.reachable(hir.Package { trace_files, ..pkg }, "main"), fault == "main-result")?
     },
   }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
@@ -3332,7 +3335,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
 // The module as lowercase hexadecimal, or the first problem as one `!` line.
 pub fn describe(sources: Array[(String, String)]) -> String {
   // ADR 0298 compares raw emitter output, independently of the optimizer.
-  match generate(sources, "all") {
+  match generate(sources, "all", "") {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }

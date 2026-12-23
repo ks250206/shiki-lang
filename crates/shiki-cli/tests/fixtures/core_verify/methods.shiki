@@ -32,12 +32,102 @@ impl Sized for Level {
   fn contains(self: Self, n: Int) -> Bool { n < self.len() }
 }
 
+impl Named for String {
+  fn to_string(self: Self) -> String { "named" }
+  fn show(self: Self) -> String { "text" }
+}
+
+impl Named for Int {
+  fn to_string(self: Self) -> String { "number" }
+  fn show(self: Self) -> String { self.to_string() }
+}
+
 struct P { a: Int }
 
 impl Named for P {
   fn to_string(self: Self) -> String { "mine" }
   fn show(self: Self) -> String { "show" }
 }
+
+// The builtin types have methods of these names, or intrinsics. A bound
+// hides them, but only for the type parameter itself.
+trait Measured {
+  fn len(self: Self) -> Int
+  fn grad(self: Self, k: Int) -> Int
+  fn chars(self: Self) -> Array[Int]
+  fn doubled(self: Self) -> Int { self.len() + self.grad(2) }
+}
+
+trait Outer: Measured { fn other(self: Self) -> Int }
+
+trait Rival { fn len(self: Self) -> Int }
+
+impl Measured for Int {
+  fn len(self: Self) -> Int { self + 100 }
+  fn grad(self: Self, k: Int) -> Int { self * k }
+  fn chars(self: Self) -> Array[Int] { [self, self + 1] }
+}
+
+impl Outer for Int { fn other(self: Self) -> Int { self + 5 } }
+
+impl Rival for Int { fn len(self: Self) -> Int { self + 200 } }
+
+impl Measured for F64 {
+  fn len(self: Self) -> Int { 64 }
+  fn grad(self: Self, k: Int) -> Int { k + 1 }
+  fn chars(self: Self) -> Array[Int] { [6, 4] }
+}
+
+impl Measured for String {
+  fn len(self: Self) -> Int { 7 }
+  fn grad(self: Self, k: Int) -> Int { k + 2 }
+  fn chars(self: Self) -> Array[Int] { [8, 9] }
+}
+
+impl[T] Measured for Array[T] {
+  fn len(self: Self) -> Int { 50 }
+  fn grad(self: Self, k: Int) -> Int { k + 4 }
+  fn chars(self: Self) -> Array[Int] { [] }
+}
+
+impl[T] Measured for Option[T] {
+  fn len(self: Self) -> Int { 60 }
+  fn grad(self: Self, k: Int) -> Int { k + 5 }
+  fn chars(self: Self) -> Array[Int] { [] }
+}
+
+struct Crate { items: Array[Int] }
+
+impl Measured for Crate {
+  fn len(self: Self) -> Int { 300 }
+  fn grad(self: Self, k: Int) -> Int { k + 3 }
+  fn chars(self: Self) -> Array[Int] { [] }
+}
+
+struct Pair[T] { x: T }
+
+trait Peek { fn peek(self: Self) -> Int }
+
+impl[T: Measured] Peek for Pair[T] { fn peek(self: Self) -> Int { self.x.len() + self.x.grad(10) } }
+
+fn size[T: Measured](x: T) -> Int { x.len() }
+
+fn slope[T: Measured](x: T) -> Int { x.grad(3) }
+
+fn rival[T: Rival](x: T) -> Int { x.len() }
+
+fn inherited[T: Outer](x: T) -> Int { x.len() * 1000 + x.grad(2) + x.other() }
+
+fn among[T: Measured](x: T, xs: Array[T]) -> (Int, Int, Int) { (x.len(), xs.len(), xs[0].len()) }
+
+fn sum[T: Measured](x: T) -> Int {
+  let later = fn() -> Int { x.len() }
+  let mut n = later()
+  for c in x.chars() { n += c }
+  n
+}
+
+fn any_grad(x: dyn Measured) -> (Int, Int) { (x.len(), x.grad(3)) }
 
 fn all[T: Sized](x: T) -> (Int, Int, Bool, String, Bool) { (x.len(), x.push(2), x.is_empty(), x.trim(), x.contains(1)) }
 
@@ -58,6 +148,19 @@ fn main() effects { Console } {
   println((any(high), any(Low)))
   // The builtin methods keep their meaning beside those.
   println((b.items.len(), b.items.is_empty(), " x ".trim(), b.items.contains(2)))
+  let crate = Crate { items: [1] }
+  println((size(3), size(1.5), size("ab"), size(crate)))
+  println((slope(4), slope(1.5), slope("ab"), slope(crate)))
+  println((rival(3), inherited(3), 3.doubled(), 1.5.doubled()))
+  println((among(1, [1, 2]), among("ab", ["c"])))
+  println((sum(3), sum("abc"), sum(1.5)))
+  println((Pair { x: 3 }.peek(), Pair { x: "ab" }.peek()))
+  println((any_grad(3), any_grad("ab"), any_grad(crate)))
+  println(("ab".len(), [1, 2].len()))
+  println((size([1, 2]), slope(["a"]), size(Some(1)), slope(Some("a")), any_grad([1, 2])))
+  println(([1, 2].len(), Some(2).len(), [[1]].grad(1)))
+  println((bound("abc"), bound(4), "abc".to_string(), 4.to_string(), free("abc"), free(4)))
+  println((crate.len(), crate.grad(1), 4.grad(2)))
   let p = P { a: 1 }
   println(p.to_string())
   println(bound(p))

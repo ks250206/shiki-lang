@@ -183,8 +183,8 @@ pub fn sample_core(
         ir::opt::verify_native(&mut program, &config)
     }
     .map_err(|errors| ir::internal(&errors))?;
-    let exe = ir::compile_with_config(&verified, &config)
-        .map_err(|e| Diagnostic::new("SHK-B001", e.span, e.feature))?;
+    let exe =
+        ir::compile_with_config(&verified, &config).map_err(|e| e.diagnostic(str::to_owned))?;
     let main = exe
         .function("main")
         .or_else(|| exe.function("@::main"))

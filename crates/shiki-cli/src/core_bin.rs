@@ -17,15 +17,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<super::Input> {
     if !r.bytes.is_empty() {
         return Err(invalid());
     }
-    // Tests break `main` behind the self-hosted verifier with this, to check
-    // how every route reports what only this verifier can see.
-    if std::env::var_os("SHIKI_TEST_CORE_FAULT").is_some_and(|v| v == "decoded-main-result") {
-        for f in &mut input.core.functions {
-            if matches!(f.signature.item.name.as_str(), "main" | "@::main") {
-                f.signature.result = super::ir::IrTy::Bool;
-            }
-        }
-    }
+    // Behind the self-hosted verifier, only the verifier of the host sees it.
+    super::compiler_host::test_fault("decoded-main-result", &mut input.core);
     Ok(input)
 }
 

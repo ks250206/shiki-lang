@@ -81,17 +81,17 @@ pub fn needs_host(source: String) -> Bool {
   false
 }
 
-pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String) -> Result[Array[Int], resolve.Problem] {
+pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
   let checked = check.check_package(sources)?
   let p = wasmgc.wasi_package(checked)?
   for f in p.functions {
     let id = f.function.signature.name
     if (name == "" && id.text == "main" && f.home == 0) || (name == f.name && f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" })) {
       let functions = p.functions.iter().map(fn(g: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..g.function }, ..g } }).collect()
-      let program = match lower.reachable(hir.Package { functions, ..p }, f.name) {
+      let program = match core_opt.faulty(lower.reachable(hir.Package { functions, ..p }, f.name), fault == "main-result") {
         Ok(core) => harness(core, f.decl.file, id.span.start),
         // Preserve the direct lowering diagnostic for the CLI's prelude retry.
-        Err(d) if f.asynchronous => async_legacy.specialize(checked, f).map_err(fn(ignored: resolve.Problem) { d })?,
+        Err(d) if f.asynchronous && d.code == "SHK-B001" => async_legacy.specialize(checked, f, fault).map_err(fn(e: resolve.Problem) { if e.code == core_opt.INTERNAL { e } else { d } })?,
         Err(d) => return Err(d),
       }
       return wasmgc.benchmark(core_opt.optimize(program, disabled)?, files, warmup, iterations).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })

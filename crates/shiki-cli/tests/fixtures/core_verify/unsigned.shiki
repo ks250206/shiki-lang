@@ -107,6 +107,23 @@ fn main() effects { Console } {
   println(((high - one)..=high).map(fn(i) { i - one }).collect())
   println(((most - one)..=most).rev().collect())
   println((high..<high - one).collect())
+  // The sign bit of the Int which holds a U64 changes at 2^63 itself.
+  let pivot = one << 63
+  println((pivot - one, pivot, pivot - one < pivot))
+  for i in (pivot - one)..<pivot { println(i) }
+  for i in (pivot - one)..=pivot { println(i) }
+  for i in (pivot - pair)..<pivot + pair { println(i) }
+  for i in pivot..<pivot - one { println(i) }
+  for i in pivot..=pivot - one { println(i) }
+  println(((pivot - one)..<pivot).collect())
+  println(((pivot - one)..=pivot).collect())
+  println((pivot..<pivot - one).collect())
+  println((pivot..=pivot - one).collect())
+  println((((pivot - one)..<pivot).count(), ((pivot - one)..=pivot).count(), (pivot..<pivot - one).count()))
+  println(((pivot - pair)..<pivot + pair).rev().collect())
+  let mut crossed = 0
+  for i in (pivot - pair)..=pivot + one { if i >= pivot { crossed += 1 } }
+  println(crossed)
   let mut total = zero
   for i in (high - pair)..<high + one {
     if i == high - one { continue }

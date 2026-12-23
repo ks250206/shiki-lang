@@ -2659,7 +2659,7 @@ fn all_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Arr
   out.concat(extra)
 }
 
-fn trait_owner(t: Ty) -> String {
+pub fn trait_owner(t: Ty) -> String {
   match t {
     Ty.TyNamed(q, _) => q, Ty.TyArray(_) => "Array", Ty.TyOption(_) => "Option", Ty.TyResult(_, _) => "Result", Ty.TyMap(_, _) => "Map", Ty.TySet(_) => "Set", _ => types.show(t),
   }
@@ -3347,7 +3347,13 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   }
 
   let inherent = match t { Ty.TyNamed(q, _) => st.g.methods.get(q).unwrap_or(Map.new()).contains_key(n.text), _ => false }
-  if !inherent && st.g.has_traits && best_builtin(st, t, n.text) == None && guarded_method(st, t, n.text) == None && !(n.text == "slice" && t == Ty.TyString) {
+  // The text of a builtin value is the builtin one, unless a bound decides.
+  let text = n.text == "to_string" && args.is_empty() && match t {
+    Ty.TyParam(_) | Ty.TyDyn(_) | Ty.TyNever => false,
+    Ty.TyNamed(q, _) => q == types.TUPLE,
+    _ => !types.has_var(t),
+  }
+  if !inherent && !text && st.g.has_traits && best_builtin(st, t, n.text) == None && guarded_method(st, t, n.text) == None && !(n.text == "slice" && t == Ty.TyString) {
     match trait_method(st, e, n, t, args, None, hint)? { Some(found) => return Ok(found), None => () }
   }
   if !inherent && ["grad", "value_and_grad", "hvp"].contains(n.text) {
@@ -4099,6 +4105,40 @@ fn contains_sync_handle(g: Globals, t: Ty) -> Bool {
   false
 }
 
+// Whether `==` can compare all that a value of `t` holds, also behind the
+// fields of a record and the payloads of an enum. A trait object, a
+// function, an iterator and a heap have no equality.
+fn equatable(st: St, t: Ty) -> Bool {
+  // The prelude compares elements which the caller has already checked.
+  let library = st.g.modules[st.m].path == "<prelude>"
+  let mut seen: Set[String] = Set.new()
+  let mut pending = [(t, library)]
+  let mut i = 0
+  while i < pending.len() {
+    // A parameter in a field stands for a type argument, checked by itself.
+    let (item, inside) = pending[i]
+    i += 1
+    match item {
+      Ty.TyDyn(_) | Ty.TyFn(_, _, _) | Ty.TyIter(_) | Ty.TyHeap(_) | Ty.TyCell(_) => return false,
+      Ty.TyParam(_) if !inside && !implemented(st, item, "Eq") => return false,
+      _ => (),
+    }
+    for p in types.parts(item) { pending = pending.push((p, inside)) }
+    if let Ty.TyNamed(q, _) = item {
+      if seen.contains(q) { continue }
+      seen = seen.insert(q)
+      if let Some(record) = st.g.records.get(q) {
+        for f in record.fields { pending = pending.push((f.ty, true)) }
+      } else if let Some(en) = st.g.enums.get(q) {
+        for tag in en.tags {
+          for f in st.g.variants.get(q + "." + tag).unwrap().fields { pending = pending.push((f, true)) }
+        }
+      }
+    }
+  }
+  true
+}
+
 fn comparable(t: Ty) -> Bool {
   if let Ty.TyNamed("@tuple", _) = t {
     return ordered(t)
@@ -4320,6 +4360,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     }
     let st = unify_at(st, element, item, st.arena[left].span)?
     let st = match res(st, container) {
+      Ty.TyArray(_) => St { comparisons: st.comparisons.push((st.arena[left].span, element)), ..st },
       Ty.TyMap(_, _) | Ty.TySet(_) => St { keys: st.keys.push((st.arena[left].span, element, "Hash")), ..st },
       _ => st,
     }
@@ -5533,6 +5574,9 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     }
     if mentions_dyn(st, t) {
       return Err(fail(st, site, "SHK-T001", "equality is not defined for " + types.show(t) + ": a trait object promises no equality, so compare values returned by a trait method"))
+    }
+    if !equatable(st, t) {
+      return Err(invalid(st, site, "equality", t))
     }
   }
   for (site, payload, marker) in st.messages {

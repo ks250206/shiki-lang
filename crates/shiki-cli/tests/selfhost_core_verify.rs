@@ -433,6 +433,53 @@ fn long_pads_trap_on_wasm_gc() {
     }
 }
 
+/// A cleanup can end by a trap alone. Folding its condition cuts off the
+/// `resume` at its end, which Core allows nowhere else.
+#[test]
+fn cleanups_without_an_end_keep_core_valid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (body, stdout, code) in [
+        ("  defer { assert false }", "x\nouter\n", "SHK-R003"),
+        (
+            "  defer { if 1 == 1 { assert 1 == 2 } }",
+            "x\nouter\n",
+            "SHK-R003",
+        ),
+        (
+            "  defer {\n    let mut n = 2\n    while true {\n      println(6 / n)\n      n -= 1\n    }\n  }",
+            "x\n3\n6\nouter\n",
+            "SHK-R002",
+        ),
+    ] {
+        let source = format!(
+            "fn main() effects {{ Console }} {{\n  defer {{ println(\"outer\") }}\n{body}\n  println(\"x\")\n}}\n"
+        );
+        fs::write(dir.join("cleanup.shiki"), source).unwrap();
+        let expected = interpret(dir, "cleanup.shiki");
+        assert_eq!(text(&expected.stdout), stdout, "{body}");
+        assert!(text(&expected.stderr).contains(code), "{body}");
+        for exe in [compiler(), Path::new(env!("CARGO_BIN_EXE_shiki"))] {
+            for target in ["native", "jit", "js", "wasm-gc", "wasm", "wasip2"] {
+                // Stage 2 has no assertions on JS.
+                if target == "js" && exe == compiler() && body.contains("assert") {
+                    continue;
+                }
+                let out = Command::new(exe)
+                    .current_dir(dir)
+                    .args(["run", "cleanup.shiki", "--target", target])
+                    .env("SHIKI_FRONTEND", "stage0")
+                    .output()
+                    .unwrap();
+                let label = format!("{exe:?} {target} {body}: {}", text(&out.stderr));
+                assert_eq!(out.status.code(), Some(1), "{label}");
+                assert_eq!(text(&out.stdout), stdout, "{label}");
+                assert!(text(&out.stderr).contains(code), "{label}");
+            }
+        }
+    }
+}
+
 /// What the new lowerings do not support is refused at the user's expression,
 /// not in the prelude and never by a wrong result.
 #[test]
@@ -903,6 +950,303 @@ fn verifier_failures_are_loud() {
     // The same program is fine without the fault.
     assert_eq!(printed(native(dir, "fault.shiki"), "fault"), "1\n");
 }
+
+/// The routes to Wasm, some of which run the compiler again on a snapshot of
+/// the sources. No route may try another emitter after a compiler bug, or
+/// turn it into a missing feature.
+#[test]
+fn wasm_verifier_failures_are_loud() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let sync = "fn main() effects { Console } {\n  println(1)\n}\n";
+    for (name, source) in [
+        ("sync", sync.to_owned()),
+        // The older state machine also supports this. It must not get it.
+        (
+            "task",
+            "async fn child() -> Int effects { Async } { 1 }\n\nasync fn main() effects { Async, Console } {\n  println(await child())\n}\n".to_owned(),
+        ),
+        // Only the older state machine supports channels on WASI.
+        (
+            "channel",
+            "async fn main() -> Result[Unit, String] effects { Async, Console } {\n  let q = (await Channel.new(1))?\n  (await Channel.send(q, \"x\"))?\n  println(await Channel.recv(q))\n  Ok(())\n}\n".to_owned(),
+        ),
+        (
+            "lanes",
+            "fn main() effects { Console } {\n  let x: Array[F32] = [1.5.to_f32()]\n  println(x.len())\n}\n".to_owned(),
+        ),
+        ("numpy", format!("import std.numpy\n\n{sync}")),
+        ("linalg", format!("import std.linalg\n\n{sync}")),
+    ] {
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+    }
+    let seed = Path::new(env!("CARGO_BIN_EXE_shiki"));
+    let marker = dir.join("handoff");
+    let trace = dir.join("trace");
+    let invoke = |exe: &Path, fault: &str, handoff: bool, args: &[&str]| {
+        let mut run = Command::new(exe);
+        run.current_dir(dir)
+            .args(args)
+            .env_remove("SHIKI_PIPELINE")
+            .env_remove("SHIKI_STAGE2_HANDOFF")
+            .env("SHIKI_NO_CACHE", "1")
+            .env("SHIKI_PIPELINE_TRACE", &trace);
+        if exe == seed {
+            run.env("SHIKI_FRONTEND", "stage0");
+        }
+        if !fault.is_empty() {
+            run.env("SHIKI_TEST_CORE_FAULT", fault);
+        }
+        if handoff {
+            run.env("SHIKI_STAGE2_HANDOFF", &marker);
+        }
+        run.output().unwrap()
+    };
+    let loud = |exe: &Path, fault: &str, handoff: bool, name: &str, args: &[&str]| {
+        for format in ["text", "json"] {
+            let file = format!("{name}.shiki");
+            let flags: &[&str] = if format == "json" {
+                &["--format", "json"]
+            } else {
+                &[]
+            };
+            let args = [&[args[0], &file], &args[1..], flags].concat();
+            let out = invoke(exe, fault, handoff, &args);
+            let all = text(&out.stdout) + &text(&out.stderr);
+            let label = format!("{fault} {handoff} {args:?}: {all}");
+            assert_eq!(out.status.code(), Some(1), "{label}");
+            for part in [
+                "SHK-B006",
+                "this is a bug in the compiler",
+                "Core verifier: ",
+                "TypeMismatch",
+            ] {
+                assert!(all.contains(part), "no {part}: {label}");
+            }
+            assert!(!all.contains("SHK-B001"), "{label}");
+            assert!(!marker.exists(), "handed off: {label}");
+            assert!(!dir.join("out.wasm").exists(), "{label}");
+            let routes = fs::read_to_string(&trace).unwrap_or_default();
+            assert!(!routes.contains("fallback"), "{routes}: {label}");
+            // The place is in the file of the user, not at its start.
+            if format == "text" {
+                let at = all.strip_prefix(&format!("{file}:")).expect(&label);
+                assert!(!at.starts_with("1:1:"), "{label}");
+            } else {
+                let d = all
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                    .find(|d| d["code"] == "SHK-B006")
+                    .expect(&label);
+                assert_eq!(d["span"]["file"], file.as_str(), "{label}");
+                assert_ne!(d["span"]["endByte"], 0, "{label}");
+            }
+        }
+    };
+    let build = |target| ["build", "--target", target, "-o", "out.wasm"];
+    for handoff in [false, true] {
+        for (fault, name, targets) in [
+            ("main-result", "sync", &["wasm-gc", "wasm", "wasip2"][..]),
+            ("main-result", "task", &["wasm", "wasip2"]),
+            ("machine-result", "task", &["wasm-gc"]),
+            ("machine-result", "channel", &["wasm-gc", "wasm", "wasip2"]),
+        ] {
+            for target in targets {
+                loud(compiler(), fault, handoff, name, &build(target));
+            }
+        }
+        let jit = ["run", "--target", "jit"];
+        loud(compiler(), "machine-result", handoff, "task", &jit);
+    }
+    // The seed sends a snapshot to a process of the same compiler.
+    for (fault, name, targets) in [
+        ("main-result", "sync", &["wasm", "wasip2"][..]),
+        ("main-result", "task", &["wasip2"]),
+        ("machine-result", "channel", &["wasip2"]),
+        ("main-result", "lanes", &["wasm-gc"]),
+        ("lowered-main-result", "sync", &["wasm-gc"]),
+        ("lowered-main-result", "task", &["wasm-gc"]),
+        ("lowered-main-result", "numpy", &["wasm-gc"]),
+    ] {
+        for target in targets {
+            loud(seed, fault, false, name, &build(target));
+        }
+    }
+    for fault in ["main-result", "decoded-main-result"] {
+        loud(seed, fault, false, "linalg", &["run", "--target", "jit"]);
+    }
+    for target in ["wasm", "wasip2"] {
+        let args = ["bench", "--target", target];
+        loud(seed, "main-result", false, "sync", &args);
+    }
+    // Each of these programs is fine without a fault. A missing feature still
+    // selects the state machine: `main-result` breaks only the other route.
+    for (exe, fault, name, target) in [
+        (compiler(), "", "sync", "wasm-gc"),
+        (compiler(), "", "task", "wasip2"),
+        (compiler(), "", "task", "wasm-gc"),
+        (compiler(), "main-result", "channel", "wasip2"),
+        (seed, "", "lanes", "wasm-gc"),
+        (seed, "", "numpy", "wasm-gc"),
+        (seed, "", "task", "wasip2"),
+        (seed, "main-result", "channel", "wasip2"),
+    ] {
+        let file = format!("{name}.shiki");
+        let args = ["build", &file, "--target", target, "-o", "out.wasm"];
+        let out = invoke(exe, fault, false, &args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        fs::remove_file(dir.join("out.wasm")).unwrap();
+    }
+}
+
+/// An error of a snapshot keeps its code, and its place when another module
+/// has it.
+#[test]
+fn snapshot_errors_keep_their_code() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let emit = |stage: &[&str], input: &str| {
+        let mut child = Command::new(compiler())
+            .args(stage)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{stage:?}");
+        assert_eq!(text(&out.stdout), "", "{stage:?}");
+        text(&out.stderr)
+    };
+    let main = "import dep\nfn main() effects { Console } { println(dep.one()) }";
+    let dep = "pub fn one() -> Int { \"a\" }";
+    let package = format!("@\0\0main.shiki\0{main}\0dep\0\0dep.shiki\0{dep}");
+    for stage in [
+        &["emit-wasi", "--package"][..],
+        &["emit-wasi", "--package", "--gc"],
+        &["emit-wasi", "--package", "--core"],
+        &["emit-wasi", "--bench", "", "1", "1"],
+    ] {
+        let found = emit(stage, &package);
+        assert!(
+            found.starts_with("1:20:27: error[SHK-T001]: "),
+            "{stage:?}: {found}"
+        );
+    }
+    let library = format!("@\0\0{main}\0dep\0\0{dep}");
+    let found = emit(&["emit-wit"], &library);
+    assert!(found.starts_with("1:20:27: error[SHK-T001]: "), "{found}");
+    let found = emit(&["emit-component"], &format!("\0\0{library}"));
+    assert!(found.starts_with("1:20:27: error[SHK-T001]: "), "{found}");
+    let single = "fn main() { let x: Int = \"a\" }";
+    let found = emit(&["emit-wasi", "main.shiki"], single);
+    assert!(found.starts_with("0:25:28: error[SHK-T001]: "), "{found}");
+    let found = emit(
+        &["emit-wasi", "--core-fault", "main-result", "main.shiki"],
+        "fn main() effects { Console } { println(1) }",
+    );
+    assert!(found.starts_with("0:30:44: error[SHK-B006]: "), "{found}");
+}
+
+/// What has no equality has none inside of another value either.
+#[test]
+fn opaque_values_have_no_equality() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut wrong = vec![];
+    for body in [
+        "  let h = holder()\n  println(«h == h)",
+        "  let h = holder()\n  println(«h != h)",
+        "  let h = holder()\n  assert «h == h",
+        "  let h = holder()\n  println(«[h] == [h])",
+        "  let h = holder()\n  println(«h in [h])",
+        "  let h = holder()\n  println([h].«contains(h))",
+        "  let h = Outer { inner: Some((1, holder())) }\n  println(«h == h)",
+        "  let n = Leaf(A { n: 1 })\n  println(«n == n)",
+        "  let n = Node([Empty])\n  println(«n == n)",
+        "  let c = Chain { next: None, last: Empty }\n  println(«c == c)",
+        "  let l = Link { value: holder(), next: None }\n  println(«l == l)",
+        "  let l = Link { value: fn(x: Int) -> Int { x }, next: None }\n  println(«l == l)",
+        "  let c = Call { run: fn(x: Int) -> Int { x } }\n  println(«c == c)",
+        "  println(«[1].iter() == [1].iter())",
+        "  println(«holder == holder)",
+    ] {
+        let (source, line, column) = mark(&format!(
+            "{EQUALITY}\nfn main() effects {{ Console }} {{\n{body}\n}}\n"
+        ));
+        fs::write(dir.join("same.shiki"), source).unwrap();
+        let expected = format!("same.shiki:{line}:{column}: error[SHK-T001]: ");
+        for (route, out) in [
+            ("interpreter", interpret(dir, "same.shiki")),
+            ("native", native(dir, "same.shiki")),
+            ("check", run(compiler(), dir, &["check", "same.shiki"])),
+        ] {
+            let stderr = text(&out.stderr);
+            if out.status.code() != Some(1) || !stderr.starts_with(&expected) {
+                wrong.push(format!("{route}: {body}: {expected}: {stderr}"));
+            }
+        }
+    }
+    // A bound promises it. Without one, a type argument may have none.
+    let (source, line, column) = mark(
+        "fn same[T](a: T, b: T) -> Bool { «a == b }\n\nfn main() effects { Console } { println(same(1, 1)) }\n",
+    );
+    fs::write(dir.join("open.shiki"), source).unwrap();
+    for out in [interpret(dir, "open.shiki"), native(dir, "open.shiki")] {
+        located(&out, "open.shiki", line, column, "SHK-T001", "open");
+    }
+    // Recursive types without such a part keep their equality.
+    fs::write(
+        dir.join("fine.shiki"),
+        format!(
+            "{EQUALITY}
+@derive(Eq)
+enum Tree {{ Tip, Fork(Array[Tree]), Named {{ name: String, tree: Option[Tree] }} }}
+
+fn same[T: Eq](a: T, b: T) -> Bool {{ a == b }}
+
+fn main() effects {{ Console }} {{
+  let t = Fork([Tip, Named {{ name: \"a\", tree: Some(Tip) }}])
+  println((t == t, t == Tip, same(t, t), [t].contains(Tip)))
+  let l = Link {{ value: 1, next: Some(Link {{ value: 2, next: None }}) }}
+  println((l == l, l != l, Some(l) == None, same([l], [l])))
+}}
+"
+        ),
+    )
+    .unwrap();
+    let expected = printed(interpret(dir, "fine.shiki"), "fine");
+    assert_eq!(printed(native(dir, "fine.shiki"), "fine"), expected);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const EQUALITY: &str = "trait Val { fn get(self: Self) -> Int }
+
+struct A { n: Int }
+
+impl Val for A { fn get(self: Self) -> Int { self.n } }
+
+struct Holder { x: dyn Val }
+
+struct Outer { inner: Option[(Int, Holder)] }
+
+enum Mixed { Leaf(dyn Val), Node(Array[Mixed]), Empty }
+
+struct Chain { next: Option[Chain], last: Mixed }
+
+@derive(Eq)
+struct Link[T] { value: T, next: Option[Link[T]] }
+
+struct Call { run: fn(Int) -> Int }
+
+fn holder() -> Holder { Holder { x: A { n: 1 } } }
+";
 
 /// Type and syntax errors name `file:line:column` in every command, also
 /// when Stage 2 does not hand the program to its host.

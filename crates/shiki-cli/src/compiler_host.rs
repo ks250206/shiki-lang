@@ -5,6 +5,22 @@ use std::{fs, io, path::Path};
 mod frame;
 pub mod native;
 
+/// Tests break the result type of `main` with SHIKI_TEST_CORE_FAULT, to check
+/// how each route reports a compiler bug. `name` is the place that asks.
+pub fn test_fault(
+    name: &str,
+    core: &mut shiki_interpreter::ir::Program<shiki_interpreter::ir::core::Function>,
+) {
+    if std::env::var_os("SHIKI_TEST_CORE_FAULT").is_none_or(|v| v != name) {
+        return;
+    }
+    for f in &mut core.functions {
+        if matches!(f.signature.item.name.as_str(), "main" | "@::main") {
+            f.signature.result = shiki_interpreter::ir::IrTy::Bool;
+        }
+    }
+}
+
 /// A nonempty working directory selects a staged compiler invocation.
 /// Running the resulting user program retains the caller's environment.
 pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::Command> {

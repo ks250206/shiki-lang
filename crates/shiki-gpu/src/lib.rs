@@ -53,13 +53,8 @@ pub struct Entry {
 impl Entry {
     pub fn compile(verified: &ir::Verified<'_>, config: &ir::opt::OptConfig) -> Fallible<Self> {
         gpu::check_core(verified)?;
-        let executable = ir::compile_with_config(verified, config).map_err(|u| {
-            Diagnostic::new(
-                "SHK-B001",
-                u.span,
-                format!("unsupported GPU Core {}", u.feature),
-            )
-        })?;
+        let executable = ir::compile_with_config(verified, config)
+            .map_err(|u| u.diagnostic(|feature| format!("unsupported GPU Core {feature}")))?;
         let main = executable
             .function("main")
             .or_else(|| executable.function("@::main"))
