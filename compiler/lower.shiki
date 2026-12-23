@@ -492,6 +492,17 @@ fn converted(cx: Context, initial: State, id: Int, c: Array[Int], format: Bool) 
   prelude_apply(cx, s, at, "quantity_format", [types.Ty.TyF64, types.Ty.TyString, types.Ty.TyInt], [value, symbol, digits], types.Ty.TyString)
 }
 
+// The evaluator's method `abs` is hypot, which rounds differently from
+// `complex_abs`, the one of Native and of the interpreter's Core VM.
+fn complex_length(cx: Context, s: State, at: ir.Span, z: Int) -> Out {
+  if !cx.p.table.fixed {
+    return prelude_apply(cx, s, at, "complex_abs", [units.complex(types.Ty.TyF64)], [z], types.Ty.TyF64)
+  }
+  let (s, re) = emit(cx, s, at, Ty.F64, Op.Field(z, 0))?
+  let (s, im) = emit(cx, s, at, Ty.F64, Op.Field(z, 1))?
+  emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.hypot", [re, im]))
+}
+
 fn complex_quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: String, source: Ty, vs: Array[Int]) -> Out {
   let complex = units.complex(types.Ty.TyF64)
   match name {
@@ -503,7 +514,7 @@ fn complex_quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: Stri
   let (s, z) = plain_complex(cx, s, at, source, vs[0])?
   match name {
     "abs" => {
-      let (s, x) = prelude_apply(cx, s, at, "complex_abs", [complex], [z], types.Ty.TyF64)?
+      let (s, x) = complex_length(cx, s, at, z)?
       with_unit(cx, s, at, t, x)
     },
     "arg" => prelude_apply(cx, s, at, "complex_arg", [complex], [z], types.Ty.TyF64),
@@ -704,6 +715,11 @@ fn assign_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, old: Int
 
 fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: Int) -> Out {
   if types.exact_operator(operand, "-") || operand == types.Ty.TyNamed("std.exact.BigFloat", []) {
+    if cx.p.table.fixed {
+      let (s, text) = cfg.emit(s, at, Ty.String, Op.Field(value, 0))
+      let (s, v) = prelude_apply(cx, s, at, "exact_neg", [types.Ty.TyString], [text], types.Ty.TyString)?
+      return emit(cx, s, at, t, Op.Record([(0, v)]))
+    }
     return exact_call(cx, s, at, operand, "neg", [value], operand)
   }
   if unit_kind(cx, t) != "" {
@@ -4366,8 +4382,8 @@ fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
   emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [bits]))
 }
 
-// The carriers of U64, I128, U128, F16 and BF16 on Wasm do not show their
-// type, so the text of a value that holds one is built here from the source
+// The carriers of U64, I128, U128, F16, BF16 and quantities on Wasm do not
+// show their type or unit, so the text of a value that holds one is built here from the source
 // types.
 fn coded(cx: Context, t: types.Ty) -> Bool { cx.p.table.fixed && coded_in(cx, t, []) }
 
@@ -4378,8 +4394,8 @@ fn coded_in(cx: Context, t: types.Ty, seen: Array[types.Ty]) -> Bool {
     types.Ty.TyFn(_, _, _) | types.Ty.TyIter(_) => false,
     // The carrier of a tensor names its element type.
     types.Ty.TyNamed("Tensor", _) => false,
-    types.Ty.TyNamed("Quantity", _) if units.dim(t) != "" => false,
-    types.Ty.TyNamed("Complex", _) => false,
+    types.Ty.TyNamed("Quantity", _) if units.dim(t) != "" => true,
+    types.Ty.TyNamed("Complex", args) => args != [types.Ty.TyF64],
     types.Ty.TyNamed(q, args) if q != types.TUPLE => {
       if seen.contains(t) {
         return false
@@ -4431,6 +4447,17 @@ fn wasm_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -
           let mut fields: Array[(Int, String, types.Ty)] = []
           for (i, t) in args.iter().enumerate() { fields = fields.push((i, "", t)) }
           return wasm_fields(cx, s, at, value, fields, "(", ")")
+        },
+        types.Ty.TyNamed("Quantity", _) => {
+          let (s, x) = cfg.emit(s, at, Ty.F64, Op.Field(value, 0))
+          let unit = units.dim(source)
+          let (s, u) = cfg.emit(s, at, Ty.String, Op.Text(if unit == "One" { "" } else { " " + unit }))
+          return prelude_apply(cx, s, at, "quantity_text", [types.Ty.TyF64, types.Ty.TyString], [x, u], types.Ty.TyString)
+        },
+        types.Ty.TyNamed("Complex", args) => {
+          let (s, z) = plain_complex(cx, s, at, mono.close(cx.p, source, at)?, value)?
+          let real = types.Ty.TyF64
+          return wasm_fields(cx, s, at, z, [(0, "", real), (1, "", real)], "Complex(", ") " + units.dim(args[0]))
         },
         // One instance of this function for every type ends the recursion of
         // a type that holds itself.
@@ -8223,6 +8250,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         return convert_error(cx, s, at, inferred(cx, c[0])?, inferred(cx, id)?, vs[0])
       }
       if units.dim(inferred(cx, c[0])?) != "" {
+        if n.text == "to_string" && cx.p.table.fixed {
+          return wasm_text(cx, s, at, vs[0], inferred(cx, c[0])?)
+        }
         if let Some(value) = quantity_method(cx, s, at, t, n.text, mono.close(cx.p, inferred(cx, c[0])?, at)?, vs)? {
           return Ok(value)
         }
@@ -8402,9 +8432,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let (s, half) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(n.text == "rfft")))
       return prelude_apply(cx, s, at, name, [xs, types.Ty.TyBool], vs.push(half), inferred(cx, id)?)
     },
+    ExprKind.Method(n) if n.text == "to_string" && units.is_complex(inferred(cx, c[0])?) && coded(cx, inferred(cx, c[0])?) => return wasm_text(cx, s, at, vs[0], inferred(cx, c[0])?),
     ExprKind.Method(n) if units.is_complex(inferred(cx, c[0])?) && inferred(cx, c[0])? != units.complex(types.Ty.TyF64) => return complex_quantity_method(cx, s, at, t, n.text, mono.close(cx.p, inferred(cx, c[0])?, at)?, vs),
     ExprKind.Method(n) if inferred(cx, c[0])? == units.complex(types.Ty.TyF64) => match n.text {
-      // The interpreter's method is hypot, unlike complex_abs.
+      "abs" => return complex_length(cx, s, at, vs[0]),
       "real" => Op.Field(vs[0], 0),
       "imag" => Op.Field(vs[0], 1),
       "to_string" => Op.Intrinsic("value.text", vs),

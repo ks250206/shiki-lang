@@ -248,7 +248,9 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     let select = fn(all: Array[(String, String)]) { if wasi { wasmgc.wasi_selected(all, chosen) } else { lower.selected_sources(all, chosen) } }
     let mut result = select(sources)
     if let Err(d) = result {
-      if wasi {
+      // With `numbers` a U64 is the record of the shared prelude, which the
+      // prelude of the Wasm targets leaves out.
+      if wasi && !chosen.language.numbers {
         if cli.needs_wasm_prelude(d) { result = select(sources.push(cli.wasm_library((await cli.full_prelude()?, ""), sources, wasi, true))) }
       } else if cli.needs_prelude(d) { result = select(sources.push(("<prelude>", await cli.full_prelude()?))) }
     }

@@ -274,7 +274,7 @@ fn check(case: &Case, tasks: &BTreeSet<String>) {
     }
     for operation in operations {
         assert!(
-            own(operation) || WASI.contains(&operation),
+            own(operation) || WASI.contains(&operation) || operation.starts_with("$wasi."), // ADR 0358
             "{name} registers {operation} for WASI"
         );
     }
@@ -361,7 +361,7 @@ fn c_functions_stay_native() {
         // The emitter must not be the first to notice the function.
         let message = refused_wasi(name);
         assert!(!message.contains("shiki_emit"), "{name}: {message}");
-        assert!(message.contains("core_unsupported"), "{name}: {message}");
+        assert!(message.contains("extern C"), "{name}: {message}");
     }
 }
 
@@ -372,15 +372,19 @@ fn native_streams_stay_native() {
     assert!(declared(&native, &["effect "]).contains(&"Io.read_line"));
     assert!(declared(&native, &["record "]).contains(&"@host::Stdin"));
     for features in ["coroutines", &all_features()] {
-        for target in ["lower", "lower-wasi"] {
-            let core = stage(target, features, name);
-            assert!(
-                core.starts_with("! SHK-B001 ") && core.contains("Io.stdin"),
-                "{target}: {core}"
-            );
-        }
+        let core = stage("lower", features, name);
+        assert!(
+            core.starts_with("! SHK-B001 ") && core.contains("Io.stdin"),
+            "{core}"
+        );
     }
-    refused_wasi(name);
+    // The streams of WASI are written in Shiki (ADR 0358), so none of their
+    // operations reaches a host provider.
+    let core = stage("lower-wasi", &all_features(), name);
+    assert!(core.starts_with("shiki-core "), "{core}");
+    let operations = declared(&core, &["effect "]);
+    assert!(operations.iter().all(|x| !x.starts_with("Io.")), "{core}");
+    assert!(operations.contains(&"$wasi.raw_fd_read"), "{core}");
 }
 
 #[test]

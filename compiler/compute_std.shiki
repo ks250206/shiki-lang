@@ -321,19 +321,6 @@ fn get_text(start: Out, t: String) -> Out {
   Out { text: o.text + head + body + "  ((" + names.join(", ") + "), " + at + ")\n}\n", ..o }
 }
 
-// The operators on std.exact numbers. A trap carries the method's error.
-fn exact_source() -> String {
-  let mut out = EXACT
-  for (owner, ops) in [("BigInt", "add sub mul div rem"), ("Rational", "add sub mul div"), ("Decimal", "add sub mul")] {
-    let kind = owner.to_lower()
-    for op in ops.split(" ") {
-      out += "pub fn exact_" + kind + "_" + op + "(a: String, b: String) -> WgOr[String] { match std_" + kind + "_" + op + "(a, b) { Ok(v) => WgOk(v), Err(e) => WgFail(\"SHK-R001 \" + e) } }\n"
-    }
-    out += "pub fn exact_" + kind + "_compare(a: String, b: String) -> WgOr[Int] { match std_" + kind + "_compare(a, b) { Ok(v) => WgOk(v), Err(e) => WgFail(\"SHK-R001 \" + e) } }\n"
-  }
-  out
-}
-
 const EXACT: String = r"""
 
 // A sign flip on the canonical text; zero of any scale stays unsigned.
@@ -374,7 +361,7 @@ pub fn source(files: Array[(String, String)], wasi: Bool) -> String {
       made: o.made,
     }
   }
-  if files.iter().any(fn(f: (String, String)) { f.0 == "std.exact" }) { o = Out { text: o.text + exact_source(), ..o } }
+  if files.iter().any(fn(f: (String, String)) { f.0 == "std.exact" }) { o = Out { text: o.text + EXACT, ..o } }
   let mut stubs = ""
   if !wasi {
     for c in CAPABILITIES { stubs += "pub fn intrinsic_host_" + c + "(data: Array[Int]) -> Array[Int] { data }\n" }

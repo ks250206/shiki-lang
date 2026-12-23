@@ -573,7 +573,7 @@ async fn wasm_linked(prelude: (String, String), pkg: Package, wasi: Bool, attemp
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
   // A program that needs no prelude is rejected with one of these. Try it
   // again with the prelude, which then either lowers or explains the reason.
-  let prefixes = ["prelude ", "BinaryHeap", "Deque", "Map", "Set", "Iterator[", "method ", "call Array.", "call Map", "call Set", "call SortedMap", "call SortedSet", "call Deque", "call BinaryHeap", "call Int.", "**", "fixed ", "format specifier", "Complex["]
+  let prefixes = ["prelude ", "<prelude>.", "BinaryHeap", "Deque", "Map", "Set", "Iterator[", "method ", "call Array.", "call Map", "call Set", "call SortedMap", "call SortedSet", "call Deque", "call BinaryHeap", "call Int.", "**", "fixed ", "format specifier", "Complex["]
   d.code == "SHK-B001" && match d.message.strip_prefix("unsupported Core ") {
     Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }),
     None => false,

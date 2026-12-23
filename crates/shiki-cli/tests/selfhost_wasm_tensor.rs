@@ -1016,8 +1016,7 @@ fn stage2_operations_generate_directly() {
         let source = format!(
             "fn main() effects {{ Console }} {{\n  println({receiver}.{method}({arguments}))\n}}\n"
         );
-        let start = source.find(method).unwrap();
-        let end = start + method.len();
+        let column = source.lines().nth(1).unwrap().find(method).unwrap() + 1;
         fs::write(dir.join("main.shiki"), source).unwrap();
         each_target(|target| {
             let out = Command::new(&stage)
@@ -1029,7 +1028,7 @@ fn stage2_operations_generate_directly() {
             assert_eq!(text(&out.stdout), "", "{target}");
             assert_eq!(
                 text(&out.stderr),
-                format!("{code} 0:{start}:{end} {message}\n"),
+                format!("main.shiki:2:{column}: error[{code}]: {message}\n"),
                 "{target}"
             );
         });

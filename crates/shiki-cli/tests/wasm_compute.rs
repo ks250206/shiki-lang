@@ -364,20 +364,29 @@ fn loop_failures() {
     }
 }
 
-/// A loop contract is still outside the native Core compiler.
+/// The native Core compiler checks loop contracts like the interpreter.
 #[test]
-fn native_rejects_loop_contracts() {
+fn native_checks_loop_contracts() {
     if !available() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    for (name, body) in [
+    for (name, body, status) in [
         (
             "for",
             "for i in 0..<3\n    decreases 3 - i\n  { println(i) }",
+            0,
         ),
-        ("loop", "loop\n    invariant true\n  { println(1) }"),
-        ("while", "while true\n    invariant true\n  { println(1) }"),
+        (
+            "loop",
+            "let mut n = 0\n  loop\n    invariant n < 2\n  { println(n)\n    n += 1 }",
+            1,
+        ),
+        (
+            "while",
+            "let mut n = 0\n  while n < 4\n    invariant n < 2\n  { println(n)\n    n += 1 }",
+            1,
+        ),
     ] {
         let path = tmp.path().join(format!("{name}.shiki"));
         fs::write(
@@ -385,54 +394,42 @@ fn native_rejects_loop_contracts() {
             format!("fn main() effects {{ Console }} {{\n  {body}\n}}\n"),
         )
         .unwrap();
-        let out = run(&path, "native");
-        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
-        assert!(
-            text(&out.stderr).contains("SHK-B001"),
-            "{name}: {}",
-            text(&out.stderr)
-        );
+        let [native, expected] = ["native", "interpreter"].map(|target| run(&path, target));
+        assert_eq!(expected.status.code(), Some(status), "{name}: {expected:?}");
+        assert_eq!(native, expected, "{name}");
     }
 }
 
-/// Programs that make more closures than ADR 0283 allows, because each step of
-/// an iterator makes some. The interpreter runs them in its legacy evaluator,
-/// which has no such limit. Each runs here with one edit that makes fewer, and
-/// stops at the limit without it.
+/// A program that makes more closures than ADR 0283 allows, because each step
+/// of an iterator makes some. The interpreter runs it in its legacy evaluator,
+/// which has no such limit. It runs here with one edit that makes fewer, and
+/// stops at the limit without it. The other programs stay below the limit
+/// since the prelude walks arrays by position.
 #[test]
 fn programs_over_the_closure_budget() {
     if !available() {
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let rows = ("let n = 20000\n", "let n = 1000\n");
-    for (name, (from, to)) in [
-        ("benchmarks/data/group_counts.shiki", rows),
-        ("benchmarks/data/nullable_rates.shiki", rows),
-        (
-            "tests/conformance/crypto.shiki",
-            ("aad, seq(6552", "aad, Array.filled(6552"),
-        ),
-        (
-            "tests/conformance/js-std-additions.shiki",
-            (
-                "for (i, b) in back.iter().enumerate() { sum",
-                "for i in 0..<back.len() { let b = back[i]\n sum",
-            ),
-        ),
+    for name in [
+        "benchmarks/data/group_counts.shiki",
+        "benchmarks/data/nullable_rates.shiki",
+        "tests/conformance/js-std-additions.shiki",
     ] {
-        let source = fs::read_to_string(root().join(name)).unwrap();
-        assert!(source.contains(from), "{name}");
-        let path = tmp.path().join("program.shiki");
-        fs::write(&path, &source).unwrap();
-        let out = run(&path, "wasm-gc");
-        assert!(
-            text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
-            "{name}: {out:?}"
-        );
-        fs::write(&path, source.replace(from, to)).unwrap();
-        parity(&path, 0);
+        parity(&root().join(name), 0);
     }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = fs::read_to_string(root().join("tests/conformance/crypto.shiki")).unwrap();
+    let edited = source.replace("aad, seq(6552", "aad, Array.filled(6552");
+    assert_ne!(source, edited);
+    let path = tmp.path().join("program.shiki");
+    fs::write(&path, source).unwrap();
+    let out = run(&path, "wasm-gc");
+    assert!(
+        text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
+        "{out:?}"
+    );
+    fs::write(&path, edited).unwrap();
+    parity(&path, 0);
 }
 
 /// ADR 0283: an instance makes at most 65,536 closures with captures. The
@@ -523,14 +520,15 @@ fn package_for_wasm_gc_keeps_its_target() {
         imports(&bytes)
     };
     let source = "fn main() effects { Console } { println(Hash.sha256([1, 2])) }\n";
+    let prelude = [
+        shiki_compiler::compiler_host::PRELUDE,
+        shiki_interpreter::ir::prelude::COMPLEX,
+        shiki_interpreter::ir::prelude::BASIC,
+    ]
+    .join("\n");
     let package = [
         ["@", "", "main.shiki", source],
-        [
-            "<prelude>",
-            "",
-            "<prelude>",
-            shiki_compiler::compiler_host::PRELUDE,
-        ],
+        ["<prelude>", "", "<prelude>", &prelude],
     ]
     .concat()
     .join("\0");

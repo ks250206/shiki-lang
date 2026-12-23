@@ -1,6 +1,6 @@
 // Every operation of Complex[F64] over special and pseudo-random values, by the
-// bits of its parts.
-fn bits(x: F64) -> String { x.to_bits().to_string() }
+// bits of its parts. No target promises the sign and the payload of a NaN.
+fn bits(x: F64) -> String { if x.is_nan() { "nan" } else { x.to_bits().to_string() } }
 fn parts(z: Complex[F64]) -> String { bits(z.real()) + "," + bits(z.imag()) }
 fn main() effects { Console } {
   let special = [0.0, -0.0, 1.0, -1.5, 5e-324, 1e-310, 1e-160, 1e160, 1e300, -1e308, F64.INFINITY, -F64.INFINITY]

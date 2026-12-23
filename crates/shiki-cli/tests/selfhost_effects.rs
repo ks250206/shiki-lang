@@ -20,17 +20,6 @@ use std::{
 
 const WASM: [&str; 3] = ["wasm-gc", "wasm", "wasip2"];
 
-/// The portable host and its runner, at their paths in `src/backend`.
-const HOST: [&str; 7] = [
-    "javascript/fmath.mjs",
-    "javascript/regex.mjs",
-    "wasmgc/crypto.mjs",
-    "wasmgc/host.mjs",
-    "wasmgc/json.mjs",
-    "wasmgc/regex.mjs",
-    "wasmgc.js",
-];
-
 /// Results that must not change together on every target: stdout, code,
 /// message and the source text of the failure.
 type Pinned = (
@@ -192,14 +181,6 @@ fn check(stage: &Path, host: &Path, program: &Path, wasmtime: bool) {
             .env("CARGO", "/nonexistent/cargo")
             .output()
             .unwrap();
-        if name == "values_map" && target == "wasm-gc" {
-            // Maps need `value.cmp`, which wasm-gc lacks with or without
-            // handlers. Drop this case once it is supported.
-            let text = String::from_utf8_lossy(&built.stderr);
-            assert!(!built.status.success(), "{name} now builds on {target}");
-            assert!(text.contains("intrinsic value.cmp"), "{built:?}");
-            continue;
-        }
         assert!(built.status.success(), "{name} on {target}: {built:?}");
         let started = Instant::now();
         let mut found = execute(tmp.path(), host, target);
@@ -237,16 +218,19 @@ fn wasm_handlers_agree_with_the_interpreter_and_native() {
     let stage = dir.join("stage/app.exe");
     capture::stage2_or_capture(&seed, &stage);
     let host = dir.join("host");
-    for path in HOST {
-        // The runner imports the host from its own directory.
-        let to = host.join(if path == "wasmgc.js" {
-            "wasmgc/run.mjs"
-        } else {
-            path
-        });
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
-        fs::copy(root().join("crates/shiki-cli/src/backend").join(path), to).unwrap();
+    // The portable host with every module it may import, and its runner, which
+    // imports the host from its own directory.
+    let backend = root().join("crates/shiki-cli/src/backend");
+    for part in ["javascript", "wasmgc"] {
+        fs::create_dir_all(host.join(part)).unwrap();
+        for entry in fs::read_dir(backend.join(part)).unwrap() {
+            let from = entry.unwrap().path();
+            if from.extension().is_some_and(|x| x == "mjs") {
+                fs::copy(&from, host.join(part).join(from.file_name().unwrap())).unwrap();
+            }
+        }
     }
+    fs::copy(backend.join("wasmgc.js"), host.join("wasmgc/run.mjs")).unwrap();
 
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/effect_handlers");
     let mut programs: Vec<_> = fs::read_dir(fixtures)

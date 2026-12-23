@@ -669,6 +669,8 @@ fn wasm_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<Stri
     snapshot.push_str("\0<prelude>\0\0<prelude>\0");
     snapshot.push_str(shiki_compiler::compiler_host::PRELUDE);
     snapshot.push('\n');
+    snapshot.push_str(shiki_interpreter::ir::prelude::COMPLEX);
+    snapshot.push('\n');
     snapshot.push_str(shiki_interpreter::ir::prelude::BASIC);
     Ok(snapshot)
 }

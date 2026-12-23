@@ -155,27 +155,6 @@ pub fn quantity_text(x: F64, unit: String) -> String {
   (if x != 0.0 && x.is_finite() && (size < 0.000001 || size >= 1000000000.0) { intrinsic_f64_exp_text(x) } else { intrinsic_value_text(x) }) + unit
 }
 
-// (a + bi) / (c + di), scaled like the interpreter's division.
-pub fn complex_ratio(a: F64, b: F64, c: F64, d: F64) -> Complex[F64] {
-  let scale = c.abs().max(d.abs())
-  let x = c / scale
-  let y = d / scale
-  let den = x * x + y * y
-  if scale >= 1.0 || a.abs().max(b.abs()) <= scale {
-    let p = a / scale
-    let q = b / scale
-    return Complex(p * (x / den) + q * (y / den), q * (x / den) - p * (y / den))
-  }
-  let p = a * (x / den) + b * (y / den)
-  let q = b * (x / den) - a * (y / den)
-  Complex(p / scale, q / scale)
-}
-pub fn complex_finite(re: F64, im: F64) -> Bool { re.is_finite() && im.is_finite() }
-
-// Both keep a number against NaN (ADR 0288).
-pub fn quantity_min(x: F64, y: F64) -> F64 { if x.is_nan() || y < x { y } else { x } }
-pub fn quantity_max(x: F64, y: F64) -> F64 { if x.is_nan() || y > x { y } else { x } }
-
 // The shortest decimal that rounds back to the narrow value.
 fn narrow_text(x: F64, round: fn(F64) -> F64) -> String {
   if x == 0.0 || !x.is_finite() { return intrinsic_value_text(x) }
