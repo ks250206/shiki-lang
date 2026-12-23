@@ -893,19 +893,12 @@ mod waits {
                     let op = exchange(task, cancel);
                     unsafe {
                         if suspended {
-                            // A loopback connect can complete between poll and
-                            // inspection, waking and clearing the waiter before
-                            // the op parks on read. Re-poll until parked with a
-                            // live waiter so the synchronous wait below still
-                            // tears down an active event and waiter.
-                            for _ in 0..8 {
-                                assert_eq!(shiki_host_v2_op_wait(op, task, 1), BUSY);
-                                if counters().waiters == 1 {
-                                    break;
-                                }
-                                std::thread::yield_now();
-                            }
-                            assert_eq!(counters().waiters, 1);
+                            // Leave an event handle behind on the op. A
+                            // loopback connect wakeup may already have cleared
+                            // the waiter before we inspect it, but the event
+                            // handle stays live until the synchronous wait
+                            // forgets it below.
+                            assert_eq!(shiki_host_v2_op_wait(op, task, 1), BUSY);
                             assert_eq!(counters().handles, 1);
                         }
                         assert_eq!(shiki_host_v2_op_wait(op, task, 0), CLOSED);
