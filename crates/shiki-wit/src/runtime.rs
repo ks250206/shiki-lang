@@ -27,6 +27,12 @@ pub(super) struct Bounds<'a> {
     pub fuel: u64,
 }
 
+impl Bounds<'_> {
+    fn check(&self) -> Result<()> {
+        helper::stopped(self.control, self.deadline)
+    }
+}
+
 /// The guest runs this long before anybody looks at the deadline and the
 /// cancellation. A policy without `fuel` never reaches the end of it.
 const SLICE: u64 = wire::FUEL;
@@ -129,10 +135,7 @@ fn flat_fixed(width: Width, src: &[u8]) -> Val {
 
 impl Guest<'_> {
     fn check(&self) -> Result<()> {
-        if self.bounds.control.cancelled().is_some() {
-            return Err(wire::CANCELLED.into());
-        }
-        Ok(())
+        self.bounds.check()
     }
 
     fn blame(&self, e: impl Into<Error>) -> Error {
@@ -152,7 +155,7 @@ impl Guest<'_> {
                     if kept.saturating_add(self.fuel) < needed || self.fuel == 0 {
                         return Err(wire::out_of_fuel(self.bounds.fuel).into());
                     }
-                    helper::stopped(self.bounds.control, self.bounds.deadline)?;
+                    self.check()?;
                     // One instruction can need more than a slice.
                     let more = self.fuel.min(SLICE.max(needed));
                     self.fuel -= more;
@@ -658,6 +661,7 @@ pub(super) fn run(
     f: &Function,
     call: &Call<'_>,
 ) -> Result<Vec<u8>> {
+    bounds.check()?;
     let (bytes, post_return) = super::component::guest(bytes, interface, f)?;
     let mut config = Config::default();
     config.consume_fuel(true);
@@ -705,6 +709,7 @@ pub(super) fn run(
         fuel: bounds.fuel - slice,
         remaining: limits.transfer,
     };
+    // Compiling the module took time as well.
     guest.check()?;
     let mut area = vec![0; f.area.0];
     let mut input = call.args;
@@ -731,23 +736,138 @@ pub(super) fn run(
     guest.check()?;
     let mut result = Vec::new();
     if let (Some(layout), Some(ty)) = (&f.output, call.result) {
-        let mut remaining = limits.transfer;
-        let mut direct = [0; 8];
-        let data = if outputs.len() > 1 {
-            let ptr = results[0].i32().unwrap() as u32;
-            guest.read(ptr, layout.size, layout.align)?
-        } else {
-            layout.unpack_single(&results[0], &mut direct)?;
-            &direct
+        let mut lift = || {
+            let mut remaining = limits.transfer;
+            let mut direct = [0; 8];
+            let data = if outputs.len() > 1 {
+                let ptr = results[0].i32().unwrap() as u32;
+                guest.read(ptr, layout.size, layout.align)?
+            } else {
+                layout.unpack_single(&results[0], &mut direct)?;
+                &direct
+            };
+            layout.lift(ty, &guest, &mut remaining, data, &mut result)
         };
-        layout
-            .lift(ty, &guest, &mut remaining, data, &mut result)
-            .map_err(exceeded(Side::Output, limits.transfer))?;
+        // A guest that did not get its memory can return a wrong pointer.
+        lift().map_err(|e| match e.is::<TooMuch>() {
+            true => exceeded(Side::Output, limits.transfer)(e),
+            false => guest.blame(e),
+        })?;
     }
     if post_return
         && let Some(post) = instance.get_func(&guest.store, &format!("cabi_post_{}", f.name))
     {
         guest.run(post, &results, &mut [])?;
     }
+    // A guest can end within its first slice, but after the deadline.
+    guest.check()?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fmt::Write, sync::OnceLock, time::Duration};
+
+    /// Calls `f`, which has no parameters and returns `ty`.
+    fn call(module: &str, (wit, ty): (&str, Type), time: Duration) -> Result<Vec<u8>> {
+        let source = format!("package a:b; world w {{ export f: func() -> {wit}; }}");
+        let interface = Interface::parse(&source)?;
+        let control = OnceLock::<Instant>::new();
+        let bounds = Bounds {
+            control: &control,
+            deadline: Instant::now() + time,
+            limits: wire::Limits {
+                memory: 65_536,
+                ..wire::Limits::DEFAULT
+            },
+            fuel: wire::FUEL,
+        };
+        let call = Call {
+            world: "a:b/w",
+            function: "f",
+            params: &[],
+            result: Some(&ty),
+            args: &[],
+        };
+        let f = interface.function("f").unwrap();
+        run(&bounds, module.as_bytes(), &interface, f, &call)
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+    const INT: (&str, Type) = ("s64", Type::Int);
+
+    #[test]
+    fn an_expired_call_does_not_compile() {
+        let e = call("no module", INT, LONG).unwrap_err();
+        assert_ne!(e.to_string(), wire::TIMEOUT);
+        let e = call("no module", INT, Duration::ZERO).unwrap_err();
+        assert_eq!(e.to_string(), wire::TIMEOUT);
+    }
+
+    /// The guest would use up its fuel, so only a look at the clock before it
+    /// starts can return the timeout.
+    #[test]
+    fn a_deadline_during_compilation_ends_the_call() {
+        let mut module = String::from(
+            r#"(module (func (export "f") (result i64) (loop $l (br $l)) (unreachable))"#,
+        );
+        for _ in 0..2000 {
+            module += "(func (param i64) (result i64) (local.get 0)";
+            for n in 0..50 {
+                write!(module, "(i64.const {n}) (i64.mul)").unwrap();
+            }
+            module += ")";
+        }
+        module += ")";
+        let e = call(&module, INT, LONG).unwrap_err();
+        assert_eq!(e.to_string(), wire::out_of_fuel(wire::FUEL));
+        let e = call(&module, INT, Duration::from_millis(1)).unwrap_err();
+        assert_eq!(e.to_string(), wire::TIMEOUT);
+    }
+
+    /// The guest succeeds with one slice of fuel and never pauses.
+    #[test]
+    fn a_late_result_of_the_first_slice_is_a_timeout() {
+        let module = r#"(module (func (export "f") (result i64) (local $i i64)
+            (loop $l
+                (local.set $i (i64.add (local.get $i) (i64.const 1)))
+                (br_if $l (i64.lt_u (local.get $i) (i64.const 1000000))))
+            (local.get $i)))"#;
+        let n = call(module, INT, LONG).unwrap();
+        assert_eq!(n, 1_000_000i64.to_le_bytes());
+        let e = call(module, INT, Duration::from_millis(2)).unwrap_err();
+        assert_eq!(e.to_string(), wire::TIMEOUT);
+    }
+
+    /// The guest ignores that its memory did not grow, and returns a pointer
+    /// or a length that only the larger memory would have.
+    #[test]
+    fn refused_growth_explains_a_result_out_of_bounds() {
+        let text = || ("string", Type::Text);
+        let module = |grow: &str, at: u32, data: &str| {
+            format!(
+                r#"(module (memory (export "memory") 1) {data}
+                (func (export "f") (result i32) {grow} (i32.const {at})))"#
+            )
+        };
+        let grow = "(drop (memory.grow (i32.const 1)))";
+        let out = "WIT data out of bounds";
+        let refused = wire::refused_growth(131_072);
+        let blamed = wire::out_of_memory(65_536, &refused, out);
+        // 8 bytes of text at 65,532.
+        let long = r#"(data (i32.const 0) "\fc\ff\00\00\08\00\00\00")"#;
+        for (at, data) in [(65_536, ""), (0, long)] {
+            let e = call(&module(grow, at, data), text(), LONG).unwrap_err();
+            assert_eq!(e.to_string(), blamed);
+            // Without the growth it is an ordinary error of the guest.
+            let e = call(&module("", at, data), text(), LONG).unwrap_err();
+            assert_eq!(e.to_string(), out);
+        }
+        // The other limit keeps its own error, and a good result is no error.
+        let huge = r#"(data (i32.const 0) "\00\00\00\00\00\00\02\00")"#;
+        let e = call(&module(grow, 0, huge), text(), LONG).unwrap_err();
+        assert_eq!(e.to_string(), wire::too_much_data(Side::Output, 65_536));
+        assert_eq!(call(&module(grow, 0, ""), text(), LONG).unwrap(), [0; 4]);
+    }
 }

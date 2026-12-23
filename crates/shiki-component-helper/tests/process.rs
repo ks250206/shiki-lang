@@ -225,6 +225,55 @@ fn each_component_has_its_own_limits() {
     }
 }
 
+/// The policy allows the same range. Every request with bounds checks them
+/// before it does anything, so an open session stays as it was.
+#[test]
+fn fuel_and_resource_limits_have_a_range() {
+    let mut h = Client::start();
+    h.load(0, "sum", &shapes()).unwrap();
+    let mut number = 0u64;
+    let mut ask = |op: &[u8], fuel: u64, rest: &[&[u8]]| {
+        number += 1;
+        let (call, fuel) = (number.to_le_bytes(), fuel.to_le_bytes());
+        let time = (LONG.as_micros() as u64).to_le_bytes();
+        let mut fields: Vec<&[u8]> = vec![op];
+        if matches!(op, b"call" | b"open") {
+            fields.push(&[0; 8]);
+        }
+        fields.extend([&call[..], &fuel, &time]);
+        fields.extend(rest);
+        h.send(&fields);
+        h.receive()
+    };
+    let one = list(1, &1i64.to_le_bytes());
+    let (most, some) = (65_535u64.to_le_bytes(), 1u64.to_le_bytes());
+    let sum = [1i64.to_le_bytes().to_vec()];
+    let bad_fuel = |mut ask: Box<dyn FnMut(u64) -> Reply + '_>| {
+        for fuel in [0, 100_000_000_001, u64::MAX] {
+            let e = ask(fuel).unwrap_err();
+            assert_eq!(e, "WIT component helper: fuel out of range", "{fuel}");
+        }
+    };
+    bad_fuel(Box::new(|fuel| ask(b"call", fuel, &[b"sum", &one])));
+    assert_eq!(ask(b"call", wire::MAX_FUEL, &[b"sum", &one]).unwrap(), sum);
+    let e = ask(b"call", 1, &[b"sum", &one]).unwrap_err();
+    assert_eq!(e, wire::out_of_fuel(1));
+
+    bad_fuel(Box::new(|fuel| ask(b"open", fuel, &[&some])));
+    for resources in [0, 65_536, 1 << 32, u64::MAX] {
+        let e = ask(b"open", FUEL, &[&resources.to_le_bytes()]).unwrap_err();
+        assert_eq!(e, "WIT component helper: limit out of range", "{resources}");
+    }
+    ask(b"open", wire::MAX_FUEL, &[&most]).unwrap();
+    bad_fuel(Box::new(|fuel| ask(b"enter", fuel, &[b"sum", &one])));
+    bad_fuel(Box::new(|fuel| ask(b"close", fuel, &[])));
+    let again = ask(b"enter", wire::MAX_FUEL, &[b"sum", &one]);
+    assert_eq!(again.unwrap(), sum);
+    ask(b"close", wire::MAX_FUEL, &[]).unwrap();
+    let e = ask(b"close", FUEL, &[]).unwrap_err();
+    assert_eq!(e, "WIT component helper: no session");
+}
+
 /// The cancellation races with the start of its call, and mostly arrives
 /// first. None may be lost, and none may hit the next call.
 #[test]

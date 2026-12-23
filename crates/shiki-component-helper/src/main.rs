@@ -35,9 +35,14 @@ fn number(field: Option<&Vec<u8>>) -> Result<u64, Failure> {
 
 /// The parent has checked the policy, and this helper does not rely on that.
 fn limit(field: Option<&Vec<u8>>, max: usize) -> Result<usize, Failure> {
-    let n = usize::try_from(number(field)?).ok();
-    n.filter(|n| (1..=max).contains(n))
-        .ok_or_else(|| protocol("limit out of range"))
+    within(field, max as u64, "limit").map(|n| n as usize)
+}
+
+fn within(field: Option<&Vec<u8>>, max: u64, what: &str) -> Result<u64, Failure> {
+    match number(field)? {
+        n if (1..=max).contains(&n) => Ok(n),
+        _ => Err(protocol(&format!("{what} out of range"))),
+    }
 }
 
 fn text(field: Option<&Vec<u8>>) -> Result<&str, Failure> {
@@ -79,7 +84,7 @@ impl Served {
         self.last = call;
         Ok(Bounds {
             number: call,
-            fuel: number(f.get(at + 1))?,
+            fuel: within(f.get(at + 1), wire::MAX_FUEL, "fuel")?,
             timeout: Duration::from_micros(number(f.get(at + 2))?),
         })
     }
@@ -196,10 +201,10 @@ fn answer(runtime: &Runtime, served: &mut Served, f: &[Vec<u8>]) -> Result<Vec<V
             if served.open.is_some() {
                 return Err(protocol("a session is open"));
             }
-            let limit = u32::try_from(number(f.get(5))?).map_err(|_| protocol("limit"))?;
+            let resources = limit(f.get(5), wire::MAX_RESOURCES)?;
             let entry = served.component(f.get(1))?;
             let runtime = &entry.runtime;
-            let session = runtime.open(&entry.component, limit as usize, bounds)?;
+            let session = runtime.open(&entry.component, resources, bounds)?;
             let open = Open {
                 runtime: runtime.clone(),
                 session,

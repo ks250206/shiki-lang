@@ -103,12 +103,10 @@ enum EngineName {
     Wasmtime,
 }
 
-const MAX_FUEL: u64 = 100_000_000_000;
 /// The Wasmi path has accepted this since before the other engine.
 const WASMI_MODULE: usize = 4 << 20;
 /// Every session has a process.
 const MAX_SESSIONS: u64 = 32;
-const MAX_RESOURCES: u64 = 65_535;
 
 impl TryFrom<Entry> for Grant {
     type Error = String;
@@ -138,7 +136,7 @@ impl TryFrom<Entry> for Grant {
             )?,
             module: bytes("module_limit", e.module_limit, module, max.module)?,
         };
-        let fuel = within("fuel", e.fuel, wire::FUEL, MAX_FUEL)?;
+        let fuel = within("fuel", e.fuel, wire::FUEL, wire::MAX_FUEL)?;
         let engine = match e.engine {
             EngineName::Wasmi if e.helper.is_some() => {
                 return Err("'helper' of a WIT module needs \"engine\": \"wasmtime\"".into());
@@ -166,7 +164,11 @@ impl TryFrom<Entry> for Grant {
                 Engine::Wasmtime {
                     helper: e.helper,
                     max_sessions: count("max_sessions", e.max_sessions, MAX_SESSIONS)? as usize,
-                    max_resources: count("max_resources", e.max_resources, MAX_RESOURCES)? as u32,
+                    max_resources: count(
+                        "max_resources",
+                        e.max_resources,
+                        wire::MAX_RESOURCES as u64,
+                    )? as u32,
                 }
             }
         };

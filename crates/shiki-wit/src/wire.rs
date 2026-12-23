@@ -16,7 +16,8 @@
 //! | `cancel` | call | none |
 //!
 //! The limits of `load` are those of one policy entry, see [`Limits`]. They hold
-//! for everything that the component does.
+//! for everything that the component does. The helper refuses each limit and
+//! each fuel outside of `1..=` its maximum below.
 //!
 //! A reply starts with `ok`, or is `err`, a kind and a message.
 //!
@@ -24,7 +25,8 @@
 //! instance, `enter` calls a function in it, or drops a resource if the name
 //! has the form `interface#[resource-drop]name`, and `close` ends it. An error
 //! of the kind `refused` leaves the session as it was. Every other error of
-//! the three ends the session without its destructors.
+//! the three ends the session without its destructors, unless the call number,
+//! the fuel or the time was already wrong.
 //!
 //! Values have no type tags. The parent has compared the types with the WIT,
 //! and the helper reads them from the component. Numbers have their WIT width,
@@ -45,6 +47,10 @@ pub const ENGINE: &str = "wasmtime/52.0.1";
 pub const MEMORY: usize = 512 << 20;
 
 pub const FUEL: u64 = 10_000_000;
+/// The most fuel of one call, or of the end of a session.
+pub const MAX_FUEL: u64 = 100_000_000_000;
+/// The most resources of one session.
+pub const MAX_RESOURCES: usize = 65_535;
 
 /// What one policy entry allows, apart from fuel and time. All are bytes. ADR
 /// 0378 has the measurements behind the highest values.

@@ -54,9 +54,11 @@ the interpreter and in Native AOT, for single calls and for sessions (#679).
 
 Wasm reports refused growth to the guest, which usually traps some instructions
 later. The error therefore names the memory limit when growth was refused and
-the call then failed for another reason than fuel. The end of the text is that
-other reason, and comes from the engine. A guest that continues without the
-memory succeeds.
+the call then failed for another reason than fuel, `transfer_limit`, the deadline
+or a cancellation. This includes a result that points outside of the memory. The
+end of the text is that other reason, and comes from the engine. A guest that
+continues without the memory succeeds. With Wasmtime, the parent checks after the
+helper has answered that numbers are finite, and that error keeps its text.
 
 These texts replace `WIT data exceeds 64 KiB`, `WIT file too large` and the
 engines' own messages about fuel.
@@ -65,8 +67,8 @@ engines' own messages about fuel.
 
 | Part | Choice |
 | --- | --- |
-| Wasmi | It has no asynchronous interruption, and 100 billion fuel would run for minutes. The guest gets its fuel in slices of 10 million. Between two slices the parent looks at the deadline and the cancellation. A call with the default fuel has one slice, as before. |
-| Wasmtime | The limits are sent to the helper with the component. The helper checks their range again. The protocol is `shiki-component-helper/3`, and the parent refuses another version. |
+| Wasmi | It has no asynchronous interruption, and 100 billion fuel would run for minutes. The guest gets its fuel in slices of 10 million. The parent looks at the deadline and the cancellation before it compiles, before the guest starts, between two slices, and before it returns the result. A call with the default fuel has one slice, so it can end late, but then it returns the timeout. |
+| Wasmtime | The limits are sent to the helper with the component. The helper checks their range again, and that of `fuel` and `max_resources` in each request. The protocol is `shiki-component-helper/3`, and the parent refuses another version. |
 | Memory of a store | `memory_limit` plus at most 32 MiB, and at most twice `memory_limit`. The default stays at 64 MiB. |
 | Host memory for a result | 256 times `transfer_limit`, at most 256 MiB. Lifting stops there with an error that names the helper. |
 | Native C runtime | It holds the encoded arguments before the provider sees them. Its bound grows with the largest `transfer_limit` of the policy: four times that, plus 768 KiB, which is 1 MiB by default. |

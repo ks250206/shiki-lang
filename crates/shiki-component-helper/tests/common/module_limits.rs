@@ -448,6 +448,39 @@ fn more_fuel_keeps_the_deadline() {
     }
 }
 
+/// The guest does not notice that its memory stayed at one page, and returns a
+/// pointer to the second one. Nothing traps in it.
+#[test]
+fn refused_growth_explains_a_wrong_pointer() {
+    let module = r#"(memory (export "memory") 1)
+        (func (export "f") (result i32)
+            (drop (memory.grow (i32.const 1))) (i32.const 65536))"#;
+    let lift = r#"(func (export "f") (result string)
+        (canon lift (core func $i "f") (memory (core memory $i "memory"))))"#;
+    let wit = "package t:t; world w { export f: func() -> string; }";
+    let mut project =
+        Project::new(wit, "t:t/w", &core(module, lift), &["f"]).set("memory_limit", PAGE);
+    for engine in ["wasmtime", "wasmi"] {
+        if engine == "wasmi" {
+            project.grant.as_object_mut().unwrap().remove("helper");
+        }
+        project.grant["engine"] = engine.into();
+        let e = project.error("api.f()");
+        assert!(e.starts_with(&no_memory(PAGE, 2 * PAGE)), "{engine}: {e}");
+    }
+}
+
+/// A result that is ready within the first slice of fuel, but too late.
+#[test]
+fn a_late_result_is_a_timeout() {
+    for with in [With::Wasmi, With::Wasmtime] {
+        let mut project = project(with, &calc(1, 0));
+        project.timeout_ms = 1;
+        let e = project.error("api.spin(1000000)");
+        assert_eq!(e, TIMEOUT, "{with:?}");
+    }
+}
+
 /// Every value outside of the documented range stops the program before `main`.
 #[test]
 fn invalid_limits_refuse_the_policy() {
