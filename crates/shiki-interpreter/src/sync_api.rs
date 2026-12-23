@@ -246,7 +246,6 @@ fn install_tcp(
         f.name.text = format!("Tcp.{}", f.name.text);
     }
     program.functions.extend(api.functions);
-    close_listeners(program);
     Ok(())
 }
 
@@ -259,13 +258,20 @@ fn rename(t: &mut shiki_syntax::Type, to: &str) {
     }
 }
 
-// `Tcp.close` takes a stream or a listener, which the frozen checker cannot
-// express. Check the program once with a declared `Tcp.close` that takes
-// anything, then give the calls on a listener a name of their own and leave
-// the others to the built-in operation. A program with an error keeps the
-// declaration, so that the check that follows reports only that error.
-fn close_listeners(program: &mut Program) {
+/// `Tcp.close` takes a stream or a listener, which the frozen checker cannot
+/// express. Check the program once with a declared `Tcp.close` that takes
+/// anything, then give the calls on a listener a name of their own and leave
+/// the others to the built-in operation.
+///
+/// Call this after [`Prelude::install`] and every other rewrite, on the program
+/// that is checked next. Before that the check can fail on a form that a later
+/// rewrite replaces. A program with an error of its own keeps the declaration:
+/// the check that follows fails on the same error and reports only that one.
+pub fn resolve_closes(program: &mut Program) {
     use shiki_syntax::ExprKind;
+    if !program.functions.iter().any(|f| f.name.text == CLOSE) {
+        return;
+    }
     let mut listeners = std::collections::HashSet::new();
     match crate::check(program) {
         Err(_) => return,

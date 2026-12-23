@@ -111,19 +111,20 @@ impl Reader {
         Ok(Some(data))
     }
 
-    // Exactly `count` bytes. Memory grows with what arrives, not with the
-    // count, which often comes from the peer.
+    // Exactly `count` bytes in reads of at most `limit`. Memory grows with
+    // what arrives, not with the count, which often comes from the peer.
     async fn exact<S: AsyncRead + Unpin>(
         &mut self,
         socket: &mut S,
         count: usize,
+        limit: usize,
     ) -> Result<Vec<u8>> {
         let mut out: Vec<u8> = self
             .pending
             .drain(..count.min(self.pending.len()))
             .collect();
         while out.len() < count {
-            let missing = (count - out.len()).min(LIMIT);
+            let missing = (count - out.len()).min(limit);
             out.reserve(missing);
             if self.eof
                 || (&mut *socket)
@@ -345,14 +346,18 @@ impl Stream {
 
     // `Tcp.read_exact` (ADR 0377). Bytes of an incomplete read are lost, so
     // it closes the connection unless every byte arrived.
-    async fn exact(&self, ctrl: &Control, count: usize) -> Result<Value> {
+    async fn exact(&self, ctrl: &Control, count: usize, limit: usize) -> Result<Value> {
+        // Nothing to wait for, whatever the state of the stream.
+        if count == 0 {
+            return Ok(crate::standard::array(vec![])?);
+        }
         let (_, reader, _) = self.plain_parts();
         let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
         let mut socket = self.socket()?;
         let data = tokio::select! {
             biased;
             _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
-            result = reader.exact(&mut socket, count) => result,
+            result = reader.exact(&mut socket, count, limit) => result,
         };
         if data.is_err() {
             self.close();
@@ -390,6 +395,9 @@ impl Stream {
         let Inner::Tls(slot) = &self.inner else {
             unreachable!("plain stream routed to tls_op");
         };
+        if op == "Tcp.read_exact" && exact_count(&args[1])? == 0 {
+            return Ok(crate::standard::array(vec![])?);
+        }
         let mut guard = slot.try_lock().map_err(|_| "TCP stream busy")?;
         if matches!(op, "Tcp.close" | "Io.close") {
             guard.take();
@@ -435,7 +443,7 @@ impl Stream {
                     tokio::select! {
                         biased;
                         _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
-                        r = session.reader.exact(&mut session.socket, count) => r,
+                        r = session.reader.exact(&mut session.socket, count, limit) => r,
                     }
                 });
                 if data.is_err() {
@@ -632,7 +640,7 @@ impl Policy {
             "Tcp.write" | "Tcp.send" | "Tcp.send_text" | "Tcp.send_binary" => {
                 stream.send(ctrl, &args[1]).await
             }
-            "Tcp.read_exact" => stream.exact(ctrl, exact_count(&args[1])?).await,
+            "Tcp.read_exact" => stream.exact(ctrl, exact_count(&args[1])?, limit).await,
             "Tcp.chunks" | "Tcp.read" | "Tcp.recv" | "Tcp.recv_text" | "Tcp.recv_binary" => {
                 let limit = self.receive_limit.0;
                 let size = args.get(1).map_or(limit as i64, Value::integer);
@@ -654,6 +662,48 @@ impl Policy {
                 }
             }
             _ => unreachable!("checked TCP operation"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    /// Fills each read and records how much it asked for.
+    struct Source(Vec<usize>);
+
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let n = buf.remaining();
+            buf.put_slice(&vec![7; n]);
+            self.0.push(n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn an_exact_read_receives_at_most_the_limit_at_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (count, limit, reads) in [
+            (10, 4, &[4, 4, 2][..]),
+            (4, 4, &[4]),
+            (100_000, 524_288, &[100_000]),
+        ] {
+            let mut source = Source(vec![]);
+            let data = runtime.block_on(Reader::default().exact(&mut source, count, limit));
+            assert_eq!(data.unwrap(), vec![7; count]);
+            assert_eq!(source.0, reads);
         }
     }
 }

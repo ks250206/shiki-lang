@@ -2471,6 +2471,8 @@ fn load_snapshot(
             sources[file].1 = kernels;
         }
     }
+    // Last, since it needs a program that passes the check (ADR 0377).
+    shiki_interpreter::sync_api::resolve_closes(&mut program);
     Ok(program)
 }
 

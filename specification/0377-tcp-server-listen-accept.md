@@ -105,7 +105,8 @@ A new policy key names the addresses. Without it every bind fails.
 
 Both errors are immediate, like `WebSocket connection limit exceeded`. An
 accept in progress counts as one stream. A place becomes free when the stream
-closes or loses its last reference. Clients beyond the limit wait in the queue
+closes or loses its last reference. `Tcp.close` frees it before it returns, also
+while another task still reads or writes the stream. Clients beyond the limit wait in the queue
 of the system, so a server that waits for a stream to end before it accepts
 again loses none of them.
 
@@ -113,7 +114,7 @@ again loses none of them.
 
 | Case | Result of `Tcp.read_exact` |
 | --- | --- |
-| `count` is 0 | `Ok([])` without a read |
+| `count` is 0 | `Ok([])` without a read, also on a closed stream or while another task reads |
 | `count` is negative or above 16,777,216 | `expected a byte count of 0..16777216`. The stream stays open |
 | The peer ends after `n` bytes | `unexpected end of stream: n of count bytes` |
 | `timeout_ms` passes, or the task is cancelled | `timeout or cancellation`, or the result of the combinator |
@@ -123,8 +124,8 @@ again loses none of them.
   stream, as for `Tcp.recv`.
 * `count` often comes from the peer. Memory grows with the bytes that arrive,
   not with the count.
-* `receive_limit` bounds a single read, not a message. An exact read may
-  exceed it.
+* `receive_limit` bounds a single read, not a message. An exact read asks the
+  system for at most that many bytes at a time, and its `count` may exceed it.
 * Bytes that `Io.read_until` and `Io.read_line` read ahead come first.
 * `std.io.read_exact` has the same range and the same message for an early
   end. It is written in Shiki on `Io.read`, so it cannot close a reader when
@@ -135,7 +136,8 @@ again loses none of them.
 * The interpreter adds the signatures to a program that uses them, before the
   frozen checker runs, as ADR 0326 does for `Watch`. `Tcp.close` is checked
   once with a declaration that takes any type. Its calls on a listener then
-  get a name of their own. No file of the seed changes. Stage 2 has the
+  get a name of their own. This is the last step before the check, after the
+  declarations of ADR 0326 and every other rewrite of the loader. No file of the seed changes. Stage 2 has the
   operations in its own tables.
 * [peers.rs](../crates/shiki-interpreter/src/host/network/peers.rs) holds the
   grants and limits for both routes.
@@ -158,10 +160,11 @@ UNIX domain sockets, TLS on accepted streams and the i-PI protocol itself.
 
 ## Verification
 
-* `crates/shiki-cli/tests/selfhost_net.rs` compares three programs on both
+* `crates/shiki-cli/tests/selfhost_net.rs` compares four programs on both
   routes: length-prefixed messages in both directions with fragmented writes,
-  every refusal and limit above with 600 cancelled servers, and a port chosen
-  by the system that an outside client uses. It repeats the first two with
+  every refusal and limit above with 600 cancelled servers, exact reads beside
+  other tasks with a `receive_limit` of 4, and a port chosen by the system that
+  an outside client uses. It repeats all but the last with
   several workers and, where the C compiler has them, the sanitizers, and
   checks that no handle or operation is left.
 * `crates/shiki-cli/tests/tcp_server.rs` covers the checker, invalid grants,

@@ -218,6 +218,39 @@ fn a_listener_accepts_and_reads_exact_counts() {
 }
 
 #[test]
+fn a_close_frees_the_place_of_a_stream_that_is_read() {
+    let (_turn, _, _) = granted();
+    let (listener, at) = listen();
+    let _peers = [(); 3].map(|()| TcpStream::connect(&at).unwrap());
+    let accept = || call(shiki_host_v2_tcp_accept, &[handle(listener)]);
+    let [one, two] = [(); 2].map(|()| accept().unwrap().handle);
+    let read = |stream, count| {
+        let args = [handle(stream), number(count)];
+        call(shiki_host_v2_tcp_read_exact, &args)
+    };
+    let full = Err("TCP connection limit exceeded".into());
+    let three = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| read(one, 8));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(read(one, 1), Err("TCP reader busy".into()));
+        assert!(read(one, 0).unwrap().body.is_empty());
+        assert_eq!(accept(), full);
+        call(shiki_host_v2_tcp_close, &[handle(one)]).unwrap();
+        let three = accept().unwrap().handle;
+        let end = Err("unexpected end of stream: 0 of 8 bytes".into());
+        assert_eq!(reader.join().unwrap(), end);
+        three
+    });
+    // The end of the read freed no second place.
+    assert_eq!(accept(), full);
+    assert!(read(one, 0).unwrap().body.is_empty());
+    assert_eq!(read(one, 1), Err("stream closed".into()));
+    assert!(read(one, -1).unwrap_err().starts_with("expected a byte"));
+    [one, two, three, listener].into_iter().for_each(release);
+    assert_eq!(live(), (0, 0));
+}
+
+#[test]
 fn a_dropped_accept_loses_neither_the_listener_nor_a_client() {
     let (_turn, _, _) = granted();
     let (listener, at) = listen();

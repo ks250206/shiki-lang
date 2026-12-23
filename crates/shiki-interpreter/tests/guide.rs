@@ -59,6 +59,7 @@ fn verify_page(path: &Path, fence: &str) -> usize {
         sync.install(&mut program, &mut sources)
             .unwrap_or_else(|e| panic!("{location}: {e:?}"));
         simd(&mut program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        shiki_interpreter::sync_api::resolve_closes(&mut program);
         // A fence titled "<package>/src/lib.shiki" defines that package's entry point.
         let library = opener
             .strip_prefix(opener_tag.as_str())

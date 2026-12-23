@@ -27,22 +27,16 @@ pub struct Session {
 }
 
 /// A connected socket. One from `Tcp.accept` counts for its listener until it
-/// closes (ADR 0377).
+/// closes (ADR 0377). An operation in progress shares the socket but not the
+/// slot, so a close frees the slot without waiting for that operation to end.
 pub struct Open {
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     _slot: Option<OwnedSemaphorePermit>,
-}
-
-impl std::ops::Deref for Open {
-    type Target = TcpStream;
-    fn deref(&self) -> &TcpStream {
-        &self.socket
-    }
 }
 
 pub enum Stream {
     Plain {
-        socket: Mutex<Option<Arc<Open>>>,
+        socket: Mutex<Option<Open>>,
         reader: AsyncMutex<Reader>,
         writer: AsyncMutex<()>,
     },
@@ -70,7 +64,7 @@ enum Scan {
 }
 
 /// One direction of a shared socket. Its lock holder is the only user.
-struct Half(Arc<Open>);
+struct Half(Arc<TcpStream>);
 
 impl AsyncRead for Half {
     fn poll_read(
@@ -110,7 +104,7 @@ impl AsyncWrite for Half {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(socket2::SockRef::from(&self.0.socket).shutdown(Shutdown::Write))
+        Poll::Ready(socket2::SockRef::from(&*self.0).shutdown(Shutdown::Write))
     }
 }
 
@@ -158,17 +152,18 @@ impl Reader {
         Ok(Some(data))
     }
 
-    /// Exactly `count` bytes. Memory grows with what arrives, not with the
-    /// count, which often comes from the peer.
+    /// Exactly `count` bytes in reads of at most `limit`. Memory grows with
+    /// what arrives, not with the count, which often comes from the peer.
     async fn exact(
         &mut self,
         socket: &mut (impl AsyncRead + Unpin + ?Sized),
         count: usize,
+        limit: usize,
     ) -> Result<Vec<u8>> {
         let ready = count.min(self.pending.len());
         let mut out: Vec<u8> = self.pending.drain(..ready).collect();
         while out.len() < count {
-            let missing = (count - out.len()).min(LIMIT);
+            let missing = (count - out.len()).min(limit);
             out.reserve(missing);
             let mut source = (&mut *socket).take(missing as u64);
             if self.eof || source.read_buf(&mut out).await? == 0 {
@@ -225,10 +220,10 @@ impl Stream {
     /// `slot` is that of an accepted connection.
     pub fn plain(socket: TcpStream, slot: Option<OwnedSemaphorePermit>) -> Self {
         Self::Plain {
-            socket: Mutex::new(Some(Arc::new(Open {
-                socket,
+            socket: Mutex::new(Some(Open {
+                socket: Arc::new(socket),
                 _slot: slot,
-            }))),
+            })),
             reader: AsyncMutex::default(),
             writer: AsyncMutex::default(),
         }
@@ -239,8 +234,8 @@ impl Stream {
         match self {
             Self::Plain { socket, .. } => {
                 let taken = socket.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(socket) = taken {
-                    let _ = socket2::SockRef::from(&socket.socket).shutdown(Shutdown::Both);
+                if let Some(open) = taken {
+                    let _ = socket2::SockRef::from(&*open.socket).shutdown(Shutdown::Both);
                 }
             }
             Self::Tls(slot) => {
@@ -266,7 +261,7 @@ impl Stream {
             return Err("stream closed".into());
         };
         let socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(Half(socket.as_ref().ok_or("stream closed")?.clone()))
+        Ok(Half(socket.as_ref().ok_or("stream closed")?.socket.clone()))
     }
 }
 
@@ -402,20 +397,28 @@ fn exact(args: &Args<'_>) -> Result<Work> {
         .ok()
         .filter(|n| *n <= TCP_EXACT)
         .ok_or_else(|| format!("expected a byte count of 0..{TCP_EXACT}"))?;
+    if count == 0 {
+        // Nothing to wait for, whatever the state of the stream.
+        return Ok(Work::Ready(Reply::body(vec![])));
+    }
+    let limit = policy().receive_limit();
     later(async move {
         let data = match &*stream {
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
                 let mut socket = stream.half()?;
                 let mut close = Close(Some(&stream));
-                let data = reader.exact(&mut socket, count).await?;
+                let data = reader.exact(&mut socket, count, limit).await?;
                 close.0 = None;
                 data
             }
             Stream::Tls(slot) => {
                 let mut slot = slot.try_lock().map_err(|_| "TCP stream busy")?;
                 let mut session = slot.take().ok_or("stream closed")?;
-                let data = session.reader.exact(&mut *session.socket, count).await?;
+                let data = session
+                    .reader
+                    .exact(&mut *session.socket, count, limit)
+                    .await?;
                 *slot = Some(session);
                 data
             }
@@ -537,4 +540,65 @@ entries! {
     };
     shiki_host_v2_io_scan => scan;
     shiki_host_v2_io_flush => flush;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fills each read and records how much it asked for.
+    struct Source(Vec<usize>);
+
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = buf.remaining();
+            buf.put_slice(&vec![7; n]);
+            self.0.push(n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn an_exact_read_receives_at_most_the_limit_at_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (count, limit, reads) in [
+            (10, 4, &[4, 4, 2][..]),
+            (4, 4, &[4]),
+            (100_000, 524_288, &[100_000]),
+        ] {
+            let mut source = Source(vec![]);
+            let data = runtime.block_on(Reader::default().exact(&mut source, count, limit));
+            assert_eq!(data.unwrap(), vec![7; count]);
+            assert_eq!(source.0, reads);
+        }
+    }
+
+    /// Deterministic: the operation in progress never runs again.
+    #[test]
+    fn a_close_frees_the_slot_of_a_socket_in_use() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap());
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            let stream = Stream::plain(socket.await.unwrap(), Some(slot));
+            let half = stream.half().unwrap();
+            assert_eq!(slots.available_permits(), 0);
+            stream.close().unwrap();
+            assert_eq!(slots.available_permits(), 1);
+            stream.close().unwrap();
+            drop((half, stream));
+            assert_eq!(slots.available_permits(), 1);
+        });
+    }
 }

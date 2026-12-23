@@ -162,6 +162,52 @@ fn calls_are_checked_like_the_other_operations() {
     }
 }
 
+/// Every declaration and rewrite of the loader comes before `Tcp.close` is
+/// told apart, or its placeholder would stay (ADR 0377).
+#[test]
+fn close_is_resolved_beside_the_other_extensions() {
+    let policy = json!({"tcp_listen": [{"address": "127.0.0.1:0"}]});
+    for (setup, effects) in [
+        ("let w = await Watch.new(1)?", ""),
+        ("let b: Broadcast[Int] = await Broadcast.new(2)?", ""),
+        (
+            "let c = await Channel.new[Int](1)?\n  println(await Channel.try_send(c, 1)?)",
+            "",
+        ),
+        ("let m = await Mutex.new(1)?", ""),
+        (
+            "let v: Simd[F64, 4] = Simd.splat(1.0)\n  println(v.reduce_add())",
+            "",
+        ),
+        ("println([Complex(1.0, 2.0)].fft()?.len())", ""),
+        (
+            "println(await Task.timeout(500, Task.timeout(400, Task.sleep(1)))?)",
+            ", Clock",
+        ),
+    ] {
+        let source = |close: &str| {
+            format!(
+                "async fn main() -> Result[Unit, String] effects {{ Async, Console, Network{effects} }} {{\n  {setup}\n  let l = await Tcp.listen(\"127.0.0.1:0\")?\n  println(await Tcp.close({close}))\n  println((await Tcp.accept(l)).err())\n  Ok(())\n}}\n"
+            )
+        };
+        let mut policy = policy.clone();
+        policy["clock"] = json!(true);
+        let (ok, out) = run(&source("l"), &policy);
+        assert!(
+            ok && out.ends_with("Ok(())\nSome(\"listener closed\")\n"),
+            "{setup}: {out}"
+        );
+        for wrong in ["1", "\"l\"", "[l]"] {
+            let dir = program(&source(wrong), &policy);
+            let (ok, out) = shiki(dir.path(), &["check", "main.shiki"]);
+            assert!(
+                !ok && out.contains("SHK-T") && out.contains("TcpStream"),
+                "{setup}, {wrong}: {out}"
+            );
+        }
+    }
+}
+
 /// A server that lost a socket each round could not finish with so few open
 /// files.
 #[cfg(unix)]

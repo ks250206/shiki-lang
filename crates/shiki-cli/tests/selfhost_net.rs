@@ -679,6 +679,60 @@ fn tcp_listeners_refuse_and_release_like_the_interpreter() {
     assert!(out.ends_with("wrong 0\n"), "{out}");
 }
 
+/// Exact reads beside other tasks, the place of a stream that closes while it
+/// is read, and a listener in a program with `Watch` and `Mutex`.
+#[test]
+fn tcp_exact_reads_match_the_interpreter_beside_other_tasks() {
+    let at = address();
+    let case = Case::new(
+        fixture!("exact"),
+        &json!({
+            "clock": true, "network": [at], "receive_limit": 4,
+            "tcp_listen": [{"address": at, "max_connections": 1}],
+        }),
+    );
+    let out = case.compare(&[&at], || {});
+    let full = "full Some(\"TCP connection limit exceeded\")\n";
+    assert_eq!(
+        out,
+        [
+            full,
+            "Err(\"unexpected end of stream: 0 of 8 bytes\") None\n",
+            full,
+            "Ok([1, 2])\n",
+            "Ok([1, 2, 3, 4, 5, 6, 7, 8]) Ok([])\n",
+            "true\nOk([1, 2, 3, 4])\nErr(\"expected a read size of 1..4\")\n",
+            "Ok([]) Ok([])\n",
+            "Err(\"stream closed\") Err(\"expected a byte count of 0..16777216\")\n",
+            "Ok(2)\nOk(0)\nOk(())\nSome(\"listener closed\")\nOk(Ok(Ok(())))\n",
+        ]
+        .concat()
+    );
+}
+
+/// `Tcp.close` takes a stream or a listener, whatever else a program uses.
+#[test]
+fn tcp_close_of_another_type_is_rejected() {
+    let close = |setup: &str, value: &str| {
+        format!(
+            "async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{\n  {setup}let l = await Tcp.listen(\"127.0.0.1:0\")?\n  (await Tcp.close(l))?\n  await Tcp.close({value})\n}}\n"
+        )
+    };
+    for setup in ["", "let w = await Watch.new(1)?\n  "] {
+        for (value, accepted) in [("1", false), ("l", true)] {
+            let case = Case::new(&close(setup, value), &json!({}));
+            for exe in [compiler(), Path::new(env!("CARGO_BIN_EXE_shiki"))] {
+                let mut cmd = Command::new(exe);
+                cmd.current_dir(&case.dir).args(["check", "main.shiki"]);
+                let o = finish(spawn(cmd));
+                let out = text(&o.stdout) + &text(&o.stderr);
+                assert_eq!(o.status.success(), accepted, "{setup}{value}: {out}");
+                assert_eq!(out.contains("SHK-T001"), !accepted, "{setup}{value}: {out}");
+            }
+        }
+    }
+}
+
 /// The program binds port 0 and prints its port, as a server that another
 /// process starts does. The client of the test sends one byte at a time.
 #[test]
