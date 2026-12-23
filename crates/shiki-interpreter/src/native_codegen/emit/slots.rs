@@ -1961,13 +1961,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.ins().jump(blocks[e.target.0], &[]);
                 continue;
             }
-            let edge = Copies::new(f, e, selector, transfer, &s.regs);
+            let mut edge = Copies::new(f, e, selector, transfer, &s.regs);
             let copies: Vec<_> = edge
                 .regs
                 .iter()
                 .map(|&(param, v)| (param, s.read(v)))
                 .collect();
-            let dead = s.map.dead(plan, f, bi, e.target, false);
+            let kept = edge.keep_in_place(&s.map, transfer);
+            let mut dead = s.map.dead(plan, f, bi, e.target, false);
+            dead.retain(|v| !kept.contains(v));
             s.transfer(
                 &edge.src,
                 &edge.dst,

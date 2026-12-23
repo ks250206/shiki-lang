@@ -246,6 +246,62 @@ fn main() effects { Console } {
     assert!(frame(src, "risky").owner_slots >= 2);
 }
 
+/// A loop carries owners that most rounds do not touch. Each one stays in the
+/// Slot of the loop header, so only the branch that replaces it moves it back.
+#[test]
+fn owners_carried_through_a_loop_stay_in_place() {
+    let scan = |extra: usize| {
+        let names: Vec<_> = (0..extra).map(|i| format!("a{i}")).collect();
+        let each = |f: &dyn Fn(&String) -> String| names.iter().map(f).collect::<String>();
+        format!(
+            "fn scan(buf: Array[Int]) -> Int {{\n  let mut hits = 0\n{}  let mut i = 0\n  while i < buf.len() {{\n    let b = buf[i]\n    if b == 1 {{ hits += 1 }} else if b == 2 {{\n{}    }}\n    i += 1\n  }}\n  hits{}\n}}\nfn main() effects {{ Console }} {{ println(scan([0, 1, 2, 0, 2, 1, 1])) }}\n",
+            each(&|a| format!("  let mut {a}: Array[String] = []\n")),
+            each(&|a| format!("      {a} = {a}.push(\"x\")\n")),
+            each(&|a| format!(" + {a}.len()")),
+        )
+    };
+    for extra in [1, 4] {
+        let src = scan(extra);
+        assert_eq!(differential(&src).output, format!("{}\n", 3 + 2 * extra));
+        let f = frame(&src, "scan");
+        // The result of `push` needs its own Slot while the operand lives.
+        assert_eq!(f.edge_moves - f.kept_moves, extra, "{f:?}");
+        assert!(f.kept_moves >= 3 * extra, "{f:?}");
+    }
+}
+
+/// Values of one web that are alive together, or that a back edge permutes,
+/// must still be copied.
+#[test]
+fn owners_exchanged_by_a_loop_are_still_copied() {
+    let src = r#"
+fn turn(n: Int) -> String {
+  let mut a = ["a"]
+  let mut b = ["b"]
+  let mut c = ["c"]
+  let mut i = 0
+  while i < n {
+    if i % 3 == 2 { c = a } else {
+      let t = a
+      a = b
+      b = c
+      c = t
+    }
+    i += 1
+  }
+  a[0] + b[0] + c[0]
+}
+fn main() effects { Console } {
+  let mut n = 0
+  while n < 8 { println(turn(n)); n += 1 }
+}
+"#;
+    let run = differential(src);
+    assert_eq!(run.output, "abc\nbca\ncab\ncac\nacc\ncca\nccc\nccc\n");
+    let f = frame(src, "turn");
+    assert!(f.kept_moves < f.edge_moves, "{f:?}");
+}
+
 #[test]
 fn handwritten_programs_match_the_identity_layout() {
     let cases = [
