@@ -298,3 +298,6 @@ mod component_numeric;
 
 #[path = "interop/contract.rs"]
 mod contract;
+
+#[path = "interop/imports.rs"]
+mod imports;

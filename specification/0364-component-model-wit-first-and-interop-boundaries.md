@@ -538,6 +538,25 @@ component host has no such check, so the guest keeps its own.
 `cabi_post_*` calls no imports, because the Canonical ABI clears `may_leave`
 while it runs.
 
+On entry to state 3 the wrapper records which export returned and the address
+of its result in two private Wasm globals. Each `cabi_post_<name>` traps, and
+changes nothing, unless both its own export and its argument match them.
+
+**After a trap.** Wasm code cannot catch a trap or run code while one unwinds, so
+the state stays where the trap found it. The guest and the host share the
+work:
+
+| Trap in | State left | Closed by the Core guest | Closed by the component host |
+| --- | --- | --- | --- |
+| Guest code | 1 | All exports, `cabi_post_*` and `cabi_realloc` | The whole instance |
+| An import | 2 | All exports and `cabi_post_*` | The whole instance, `cabi_realloc` included |
+
+In state 2 the guest cannot distinguish an import that has trapped from one
+that is still running and may allocate its result. Full invalidation after an
+import trap therefore comes from the component host, which refuses to enter the
+instance again. An embedder that uses the Core module directly must discard
+the instance itself.
+
 #### Function indices
 
 Let *N* be the number of Core function imports, *R* the number of runtime
@@ -554,11 +573,12 @@ helper h           = N + R + F + h
 | --- | ---: | ---: | ---: |
 | Library | 0 | 3 | 3 |
 | Host-run WasmGC | 3, plus `math` and `take` if used | 0 | 3–5 |
-| WASI with *k* extra system calls | 4 + *k* | 10 | 14 + *k* |
+| WASI with *k* extra system calls | 4 + *k* | 11 | 15 + *k* |
 
 Frame, trap and print are imports in the second row and runtime functions in
-the others. The emitter builds one table from symbolic names to indices after
-the import list is known. Calls, element segments, `ref.func`, start and
+the others. The eleventh WASI function formats decimals. Its index is reserved
+even if nothing prints a float. The emitter builds one table from symbolic
+names to indices after the import list is known. Calls, element segments, `ref.func`, start and
 exports read the table. Literal indices such as `call(8 + offset)` are
 removed. Phase 15 adds a runtime function, which changes *R* and nothing
 else. Imports follow resolver row order.
