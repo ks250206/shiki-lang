@@ -113,8 +113,45 @@ Native executables run `F64`, `Int` and `Bool` lane operations as batch loops in
 
 In [`std.data`](../../reference/std/data/), `Series[T].values` is an `Array[Option[T]]`. Use `None` for a missing value. The interpreter, native and WASI runtimes can store values separately from a validity bitmap and omit the bitmap when all values are present. Missing keys never form groups or match in joins. JavaScript follows the same rules ([ADR 0329](https://github.com/ks250206/shiki-lang/blob/main/specification/0329-packed-nullable-arrays-and-columnar-std-data.md)).
 
+## Read HDF5 files
+
+[`std.hdf5`](../../reference/std/hdf5/) reads groups, datasets and attributes without Python or libhdf5. `hdf5.inspect_file` lists what a file contains, and `hdf5.read_dataset` reads one dataset by its path. `hdf5.inspect` and `hdf5.decode` take bytes and need no permission.
+
+```shiki
+import std.hdf5
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let file = await hdf5.inspect_file("run.h5")?
+  for d in file.datasets {
+    println(d.path + " " + d.shape.to_string() + " " + d.unsupported)
+  }
+  let x = await hdf5.read_dataset("run.h5", "/run/positions")?
+  println(x.at([0, 0, 2])?)
+  if let Some(units) = x.attribute("units") { println(units.text()) }
+  Ok(())
+}
+```
+
+`values` is a row-major `Array[F64]`. For integers, `integers` has the exact values, and text is in `texts`.
+
+- **Read:** integers of 8 to 64 bits, floats of 16, 32 and 64 bits in both byte orders, and UTF-8 text of fixed or variable length. Contiguous, compact and chunked layouts, with the gzip, shuffle and fletcher32 filters. Files from the default settings of h5py and from `libver="latest"` both work.
+- **Listed only:** compound types, references, variable-length numbers, compression with lzf, szip, Blosc or Zstandard, virtual datasets and external files. `unsupported` gives the reason, and reading returns it as `Err`. Soft and external links are in `links` and are not followed.
+- **Limits:** a file of 16 MiB, and a dataset of 1,048,576 elements and 8 MiB.
+
+Writing is not supported yet. [ADR 0379](https://github.com/ks250206/shiki-lang/blob/main/specification/0379-hdf5-pure-rust-reader.md) has the complete list.
+
+### HDF5, NetCDF or Zarr
+
+| Task | Format | Reason |
+| --- | --- | --- |
+| Read `.h5` files of instruments and simulation codes | HDF5 | Keeps the hierarchy and attributes. Shiki cannot write it |
+| Exchange one file, with named dimensions and CF units | NetCDF classic | Reads and writes, and `units` converts to `Quantity`. No compression |
+| Compress, or rewrite a part later | Zarr | One file per chunk, reads and writes |
+
+A NetCDF-4 file is an HDF5 file. Read it with `std.hdf5` instead of `std.netcdf`. Its variables and dimensions are both datasets.
+
 ## Scientific Standard Library Highlights
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)
 - **Materials, Spectroscopy & Signal**: [`std.crystal`](../../reference/std/crystal/), [`std.eis`](../../reference/std/eis/), [`std.xps`](../../reference/std/xps/), [`std.spectroscopy`](../../reference/std/spectroscopy/), [`std.dsp`](../../reference/std/dsp/), [`std.signal`](../../reference/std/signal/), [`std.battery`](../../reference/std/battery/)
-- **Data Formats & Visualization**: [`std.data`](../../reference/std/data/), [`std.parquet`](../../reference/std/parquet/), [`std.netcdf`](../../reference/std/netcdf/), [`std.zarr`](../../reference/std/zarr/), [`std.tiff`](../../reference/std/tiff/), [`std.plot`](../../reference/std/plot/)
+- **Data Formats & Visualization**: [`std.data`](../../reference/std/data/), [`std.parquet`](../../reference/std/parquet/), [`std.netcdf`](../../reference/std/netcdf/), [`std.hdf5`](../../reference/std/hdf5/), [`std.zarr`](../../reference/std/zarr/), [`std.tiff`](../../reference/std/tiff/), [`std.plot`](../../reference/std/plot/)

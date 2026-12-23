@@ -35,7 +35,7 @@ export const CATEGORIES = [
   { id: 'crypto', title: '暗号・ハッシュ・認証・ID', description: '暗号プリミティブ、ハッシュ関数、JWT、OTP、再現可能な乱数、UUID・ULID・NanoID' },
   { id: 'math', title: '数値計算・線形代数・統計', description: '特殊関数、数値積分・ODE、最適化・補間、行列分解、疎行列、統計検定、不確かさ伝播' },
   { id: 'data_ml', title: 'データ科学・機械学習・AI', description: 'DataFrame、Parquet、多次元配列、古典 ML、ガウス過程、ニューラルネット、ベクトル検索・RAG、プロンプト' },
-  { id: 'science', title: '科学計算・信号・画像・可視化', description: '物理定数・単位、PDE、信号処理・DSP、音声 WAV、画像・TIFF、NetCDF・Zarr、グラフ描画・色空間、分光・XPS・結晶・地理・地図投影' },
+  { id: 'science', title: '科学計算・信号・画像・可視化', description: '物理定数・単位、PDE、信号処理・DSP、音声 WAV、画像・TIFF、NetCDF・HDF5・Zarr、グラフ描画・色空間、分光・XPS・結晶・地理・地図投影' },
 ]
 
 const MODULE_CATEGORY = {
@@ -94,7 +94,7 @@ const descriptions = {
   env: ['standard', '環境変数の読み取りと許可された変数の一覧。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],
   exact: ['standard', '多倍長整数、有理数、十進数、高精度浮動小数点数と区間演算。多倍長整数・有理数・十進数は演算子で計算し、数として表示します。丸め方は Rounding で選びます。'],
   hash: ['crypto', 'SHA-2、SHA-3、BLAKE3、xxHash、SipHash と互換性専用の MD5・SHA-1。方式を選ぶ digest、逐次処理の Hasher、HMAC も使えます。'],
-  hdf5: ['timeseries', 'HDF5 で等間隔の信号を保存・復元。CLI で Python と h5py を起動する許可が必要です。'],
+  hdf5: ['scientific-formats', 'Python なしの HDF5 読み込み。グループ・データセット・属性の一覧と、数値・文字列データセットの読み出し（gzip・shuffle）。等間隔の信号の保存だけは、許可した Python と h5py を使います。'],
   i18n: ['localization', 'ロケールの選択、複数形を含む翻訳、数値・通貨・日時の地域別表示。'],
   image: ['images', 'Image は画素形式、Bytes、DPI を保持します。Gray8、Gray16、Rgb8、Rgba8、F32 の画像を扱います。'],
   ml: ['classification', '訓練と評価の分割、標準化、回帰と多クラス分類、元の単位の係数、評価指標とモデル保存。'],

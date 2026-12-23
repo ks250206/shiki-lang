@@ -248,6 +248,57 @@ pub fn netcdf_encode(version: Int, dims: Array[(String, Int, Bool)], globals: Ar
   Ok(octets(send(out, "SciFormat.netcdf_encode")?, 1).0)
 }
 
+// ----- HDF5
+
+type Value = (String, String, Array[Int], Array[F64], Array[Int], Array[String], String)
+type Node = (String, String, String, Array[Int], Array[Int], String, Array[Int], Array[String], Array[Value], String)
+
+fn node(data: Bytes, at: Int) -> (Node, Int) {
+  let (path, a) = text(data, at)
+  let (kind, b) = text(data, a)
+  let (dtype, c) = text(data, b)
+  let (shape, d) = ints(data, c)
+  let (limits, e) = ints(data, d)
+  let (layout, f) = text(data, e)
+  let (chunk, g) = ints(data, f)
+  let (filters, h) = texts(data, g)
+  let mut values: Array[Value] = []
+  let mut p = h + 8
+  for _ in 0..<int(data, h) {
+    let (name, i) = text(data, p)
+    let (element, j) = text(data, i)
+    let (extent, k) = ints(data, j)
+    let (numbers, l) = floats(data, k)
+    let (whole, m) = ints(data, l)
+    let (labels, n) = texts(data, m)
+    let (reason, end) = text(data, n)
+    values = values.push((name, element, extent, numbers, whole, labels, reason))
+    p = end
+  }
+  let (detail, end) = text(data, p)
+  ((path, kind, dtype, shape, limits, layout, chunk, filters, values, detail), end)
+}
+
+pub fn hdf5_inspect(source: Array[Int]) -> Result[(Int, Array[Node]), String] {
+  let data = send(packet().octets(source)?, "SciFormat.hdf5_inspect")?
+  let mut nodes: Array[Node] = []
+  let mut p = 17
+  for _ in 0..<int(data, 9) {
+    let (value, end) = node(data, p)
+    nodes = nodes.push(value)
+    p = end
+  }
+  Ok((int(data, 1), nodes))
+}
+
+pub fn hdf5_decode(source: Array[Int], path: String) -> Result[(Node, Array[F64], Array[Int], Array[String]), String] {
+  let data = send(packet().octets(source)?.text(path), "SciFormat.hdf5_decode")?
+  let (value, a) = node(data, 1)
+  let (numbers, b) = floats(data, a)
+  let (whole, c) = ints(data, b)
+  Ok((value, numbers, whole, texts(data, c).0))
+}
+
 // ----- Parquet
 
 pub fn parquet_decode(source: Array[Int]) -> Result[(Int, Array[(String, String, String, String, Bool, Array[Bool], Array[Int], Array[F64], Array[String], Array[Bool])], Array[(String, String)], String), String] {

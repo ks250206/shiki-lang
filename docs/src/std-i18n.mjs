@@ -33,7 +33,7 @@ export const CATEGORIES_EN = {
   },
   science: {
     title: 'Scientific Computing, Signal, Imaging & Viz',
-    description: 'Physical constants & units, PDEs, DSP, WAV audio, images & TIFF, NetCDF & Zarr, publication plots, color spaces, spectroscopy, XPS, crystal, geo & industrial protocols.',
+    description: 'Physical constants & units, PDEs, DSP, WAV audio, images & TIFF, NetCDF, HDF5 & Zarr, publication plots, color spaces, spectroscopy, XPS, crystal, geo & industrial protocols.',
   },
 }
 
@@ -76,7 +76,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   env: 'Policy-gated environment variable lookup (`Ok(None)` when allowed but unset; `Err` when disallowed) and listing.',
   exact: 'Arbitrary-precision BigInt, exact Rational, Decimal, configurable-precision BigFloat, and Interval arithmetic.',
   hash: 'SHA-2, SHA-3, BLAKE3, xxHash, SipHash, legacy MD5/SHA-1 digests, streaming Hasher, and HMAC.',
-  hdf5: 'Read and write uniformly sampled signals in HDF5 via policy-permitted Python + h5py.',
+  hdf5: 'Read HDF5 groups, attributes and numeric or text datasets (gzip, shuffle) without Python. Writing a uniformly sampled signal uses policy-permitted Python + h5py.',
   i18n: 'Locale negotiation, pluralized message catalogs, and region-aware number, currency, and date formatting.',
   image: 'Image carries its pixel format, Bytes and DPI. Formats include Gray8, Gray16, Rgb8, Rgba8 and F32.',
   ml: 'Train/test splitting, standardization, linear/logistic regression, multi-class classification, metrics, and JSON model serialization.',

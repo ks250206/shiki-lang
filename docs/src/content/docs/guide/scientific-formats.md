@@ -1,9 +1,9 @@
 ---
 title: 科学データとバイナリ形式
-description: TIFF の画像スタック、Parquet、NetCDF、Zarr、MessagePack、Protocol Buffers を Python なしで読み書きし、単位と地図投影を扱います。
+description: TIFF の画像スタック、Parquet、NetCDF、HDF5、Zarr、MessagePack、Protocol Buffers を Python なしで読み書きし、単位と地図投影を扱います。
 ---
 
-顕微鏡や検出器の TIFF スタック、表データの Parquet、気象・海洋の NetCDF、チャンク分割された Zarr 配列、通信用の MessagePack と Protocol Buffers を、外部のプログラムを起動せずに読み書きします。範囲と制限は [ADR 0100](https://github.com/ks250206/shiki-lang/blob/main/specification/0100-scientific-and-binary-formats.md) にまとめています。
+顕微鏡や検出器の TIFF スタック、表データの Parquet、気象・海洋の NetCDF、測定や計算の結果を収めた HDF5、チャンク分割された Zarr 配列、通信用の MessagePack と Protocol Buffers を、外部のプログラムを起動せずに読み書きします（HDF5 は読み込みだけです）。範囲と制限は [ADR 0100](https://github.com/ks250206/shiki-lang/blob/main/specification/0100-scientific-and-binary-formats.md) にまとめています。
 
 どのモジュールも、バイト列を受け取る `decode`・`encode` と、ファイルを読み書きする `read`・`write`（Zarr は `read_dir`・`write_dir`）を分けています。前者は純粋な関数で、権限なしに使えます。後者は `FileSystem` 効果を宣言し、ポリシーの `read_root` や `create_root` で許可した範囲だけにアクセスします。
 
@@ -127,6 +127,43 @@ fn main() -> Result[Unit, String] effects { Console } {
 11
 0.001
 ```
+
+## HDF5 を読む
+
+HDF5 のグループ、データセット、属性を、Python も libhdf5 も使わずに読みます。`hdf5.inspect_file` はファイルの中身を一覧にし、`hdf5.read_dataset` はパスで指定したデータセットを 1 つ読みます。バイト列を受け取る `hdf5.inspect` と `hdf5.decode` は、権限なしに使えます。
+
+```shiki
+import std.hdf5
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let file = await hdf5.inspect_file("run.h5")?
+  for d in file.datasets {
+    println(d.path + " " + d.shape.to_string() + " " + d.unsupported)
+  }
+  let x = await hdf5.read_dataset("run.h5", "/run/positions")?
+  println(x.at([0, 0, 2])?)
+  if let Some(units) = x.attribute("units") { println(units.text()) }
+  Ok(())
+}
+```
+
+`values` は行優先の `Array[F64]` です。整数のデータセットでは、丸めのない値を `integers` からも読めます。文字列は `texts` に入ります。
+
+- **読めるもの** 8〜64 ビットの整数、16・32・64 ビットの浮動小数点（両方のバイト順）、固定長・可変長の UTF-8 文字列。連続、コンパクト、チャンクの各配置と、gzip・shuffle・fletcher32 のフィルター。h5py の既定の形式と `libver="latest"` の両方に対応します。
+- **一覧だけのもの** 複合型、参照、可変長の数値列、lzf・szip・Blosc・Zstandard などの圧縮、仮想データセット、外部ファイル。`unsupported` に理由が入り、読もうとすると同じ理由の `Err` になります。ソフトリンクと外部リンクは `links` に並び、たどりません。
+- **上限** ファイルは 16 MiB、1 つのデータセットは 1,048,576 要素・8 MiB です。
+
+書き込みにはまだ対応していません。等間隔の信号を h5py で保存する方法は[時系列のガイド](../timeseries/)にあります。対応範囲の全体は [ADR 0379](https://github.com/ks250206/shiki-lang/blob/main/specification/0379-hdf5-pure-rust-reader.md) にまとめています。
+
+## 配列の形式を選ぶ
+
+| 用途 | 形式 | 理由 |
+| --- | --- | --- |
+| 測定装置や計算プログラムが出力した `.h5` を読む | HDF5 | 階層と属性をそのまま読めます。Shiki からは書けません |
+| 1 つのファイルで受け渡す、次元名や CF の単位を付ける | NetCDF classic | 読み書きの両方に対応し、`units` から `Quantity` に変換できます。圧縮はありません |
+| 圧縮する、あとから一部だけを書き換える | Zarr | チャンクごとに別のファイルになり、読み書きの両方に対応します |
+
+NetCDF-4 のファイルの中身は HDF5 なので、`std.netcdf` ではなく `std.hdf5` で読みます。変数と次元は、どちらもデータセットとして見えます。
 
 ## MessagePack と Protocol Buffers
 

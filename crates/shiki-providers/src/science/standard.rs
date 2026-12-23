@@ -4,6 +4,8 @@
 pub(super) mod common;
 #[path = "../../../shiki-interpreter/src/standard/digest.rs"]
 pub(super) mod digest;
+#[path = "../../../shiki-interpreter/src/standard/hdf5.rs"]
+pub(super) mod hdf5;
 #[path = "../../../shiki-interpreter/src/standard/netcdf.rs"]
 pub(super) mod netcdf;
 #[path = "../../../shiki-interpreter/src/standard/parquet.rs"]

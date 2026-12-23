@@ -405,8 +405,10 @@ const MODULE_OVERRIDES = {
   columnar: cliOnlyModule('Parquet / Arrow / DuckDB 連携 (--policy files/spawns)', 'Parquet / Arrow / DuckDB bridge (--policy files/spawns)', {
     browser: NO_CARGO_LIB('compress, files'),
   }),
-  hdf5: cliOnlyModule('HDF5 読み書き (--policy files/spawns)', 'HDF5 read/write (--policy files/spawns)', {
-    browser: NO_CARGO_LIB('calendar, files'),
+  // Reading is a SciFormat codec. Only the h5py Bridge starts a process.
+  hdf5: sciFormatModule('compress, calendar, files', {
+    interpreter: full('完全対応（読み込みは Python 不要・ファイル入力は --policy。Bridge の書き込みは Python と spawns の許可が必要）', 'Full support (reading needs no Python; file input requires --policy; Bridge writes need Python and a spawns grant)'),
+    native: partial('一部対応（読み込みは完全対応・ファイル入力は --policy。Bridge は Linux・macOS のみ・同梱: compress, calendar, files）', 'Partial (reading is fully supported; file input needs --policy; the Bridge needs Linux or macOS; bundled: compress, calendar, files)'),
   }),
 
   // ---- Industrial protocols (pure codecs + mocks vs live TCP/Serial) ----

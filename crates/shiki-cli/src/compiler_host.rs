@@ -226,8 +226,9 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             include_str!("providers/data.shiki"),
         ),
         "std.hdf5" => patched!(
-            "import std.time as time\n",
+            "import std.science\nimport std.time as time\n",
             &[
+                ("SciFormat.", "science."),
                 (
                     "let result: Result[signal.Signal[F64], String] = Json.decode(text)",
                     "let result = native_decode(text)",
