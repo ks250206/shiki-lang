@@ -6,6 +6,7 @@
 #define SHIKI_HOST_PROCESS
 #define SHIKI_TLS
 #include <time.h>
+#include <poll.h>
 #include <unistd.h>
 #include "../c/shiki_rt.h"
 #include "../c/memory.c"
@@ -19,7 +20,12 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/maps.c"
 
 static int host_exit = -1;
-U shiki_rt_poll(Context *ctx) { return ctx->cancel && *ctx->cancel; }
+// As in production, a cancellation is reported once.
+U shiki_rt_poll(Context *ctx) {
+    if (!ctx->cancel || !*ctx->cancel) return 0;
+    *(U *)ctx->cancel = 0;
+    return 1;
+}
 U shiki_rt_trap(Context *ctx, const Trap *trap) {
     (void)ctx; (void)trap;
     abort();
@@ -426,8 +432,100 @@ static void alarm_cancel(void) {
     alarm(1);
 }
 
+// The system reaps the guard on macOS, soon after it has left.
+static int gone(pid_t pid) {
+    for (int i = 0; i < 5000 && !kill(pid, 0); ++i) shiki_job_pause(1);
+    return kill(pid, 0) && errno == ESRCH;
+}
+static Job *script(const char *text, int64_t timeout_ms) {
+    char sh[] = "/bin/sh", c[] = "-c", *argv[] = {sh, c, host_copy(text, strlen(text)), NULL}, *envp[] = {NULL};
+    int code = 0;
+    Job *job = shiki_job_start(argv, envp, -1, -1, -1, timeout_ms, &code);
+    assert(job && !code);
+    free(argv[2]);
+    return job;
+}
+static int job_state(Job *job) {
+    int code, state;
+    while ((state = shiki_job_poll(job, &code)) == JOB_RUNNING) shiki_job_pause(1);
+    return state;
+}
+static void job_signals(void) {
+    // How the child ended does not depend on when someone looks.
+    Job *job = script("kill -KILL $$", 50);
+    shiki_job_pause(300);
+    assert(job_state(job) == JOB_SIGNALED);
+    shiki_job_free(job);
+    job = script("exit 3", 50);
+    shiki_job_pause(300);
+    assert(job_state(job) == JOB_EXITED && job->code == 3);
+    shiki_job_free(job);
+    job = script("exec sleep 30", 50); // here the guard acts, not the parent
+    shiki_job_pause(300);
+    assert(job_state(job) == JOB_EXPIRED);
+    shiki_job_free(job);
+    // Someone else reaped the child, so its id is free. The rest of the group
+    // stands for a foreign process that now has it.
+    job = script("sleep 30 & exit 0", 60000);
+    pid_t group = job->pid, guard = job->guard;
+    assert(waitpid(group, NULL, 0) == group && !kill(-group, 0));
+    assert(job_state(job) == JOB_SIGNALED);
+    shiki_job_free(job);
+    assert(gone(guard));
+    shiki_job_pause(50);
+    assert(!kill(-group, 0));
+    kill(-group, SIGKILL);
+    // An ignored SIGCHLD would reap every child at once.
+    signal(SIGCHLD, SIG_IGN);
+    job = script("exit 4", 60000);
+    assert(job_state(job) == JOB_EXITED && job->code == 4);
+    shiki_job_free(job);
+}
+// Kill the whole group of a parent at any moment of a start. Every process
+// but the guard holds the pipe, so its end shows that no child is left.
+static void job_orphans(void) {
+    for (int i = 0; i < 60; ++i) {
+        int life[2];
+        assert(!pipe(life));
+        pid_t parent = fork();
+        assert(parent >= 0);
+        if (!parent) {
+            setpgid(0, 0);
+            for (;;) script("sleep 30", 60000);
+        }
+        setpgid(parent, parent);
+        close(life[1]);
+        struct timespec t = {0, (long)i * 150000};
+        nanosleep(&t, NULL);
+        assert(!kill(-parent, SIGKILL) && waitpid(parent, NULL, 0) == parent);
+        struct pollfd p = {.fd = life[0], .events = POLLIN};
+        assert(poll(&p, 1, 10000) == 1 && read(life[0], &t, 1) == 0);
+        close(life[0]);
+    }
+}
+static void job_rollback(void) {
+    int root = open("jobs", O_RDONLY | O_DIRECTORY), fd;
+    struct stat st;
+    assert(root >= 0 && !shiki_job_output(root, "log", &fd));
+    shiki_job_forget(root, "log", fd);
+    close(fd);
+    assert(stat("jobs/log", &st) && !shiki_job_output(root, "log", &fd));
+    // Another task rotates the new file before the start fails.
+    assert(!rename("jobs/log", "jobs/log.1"));
+    FILE *file = fopen("jobs/log", "w");
+    assert(file && fputs("new", file) >= 0 && !fclose(file));
+    shiki_job_forget(root, "log", fd);
+    assert(!stat("jobs/log", &st) && st.st_size == 3 && !stat("jobs/log.1", &st));
+    close(fd);
+    close(root);
+    assert(!remove("jobs/log") && !remove("jobs/log.1"));
+}
+
 // Child handles of std.process (ADR 0376).
 static void jobs(void) {
+    job_signals();
+    job_orphans();
+    job_rollback();
     const char *big = "i=0; while [ $i -lt 10240 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789; i=$((i+1)); done";
     const char *leave = "test \"$PWD\" = \"$0\" || exit 9; echo here > made; exit 5";
     struct stat st;
@@ -469,13 +567,13 @@ static void jobs(void) {
     ok("Io.close", 1);
     ok("Io.close", 1);
     err("Io.read", 2, "process killed");
-    assert(kill(guard, 0) && errno == ESRCH);
+    assert(gone(guard));
     started("", "", "sleep 30 & sleep 30", NULL);
     assert(host_lookup((uint64_t)frame->slots[9].owner->fields[0].word, &r) == HOST_OK);
     pid = r->job->pid, guard = r->job->guard;
     release(frame, &frame->slots[0]);
     release(frame, &frame->slots[9]);
-    assert(kill(pid, 0) && errno == ESRCH && kill(guard, 0) && errno == ESRCH);
+    assert(kill(pid, 0) && errno == ESRCH && gone(guard));
     // The grant's own deadline, and a cancelled wait.
     started("", "", "sleep 31", NULL);
     use();
@@ -486,8 +584,8 @@ static void jobs(void) {
     use();
     cancel = 0;
     alarm_cancel();
-    assert(perform("Io.read_until", 3));
-    cancel = 0;
+    // The flag is used up. The operation still unwinds and answers nothing.
+    assert(perform("Io.read_until", 3) == 1 && !cancel && !frame->slots[OUT].kind);
     assert(kill(pid, 0) && errno == ESRCH);
     started("", "", "kill -TERM $$", NULL);
     use();
@@ -587,6 +685,8 @@ int main(int argc, char **argv) {
     assert(!accepts(policy) && !mkdir("jobs", 0777));
     static const char *const starts[] = {
         "{\"starts\":{}}", "{\"starts\":[{}]}", "{\"starts\":[{\"argv\":[]}]}", "{\"starts\":[{\"argv\":[{\"within\":\"jobs\"}]}]}",
+        "{\"starts\":[{\"argv\":[\"a\"]}]}", "{\"starts\":[{\"argv\":[\"/a\"],\"cwd\":\"jobs\"}]}",
+        "{\"starts\":[{\"argv\":[\"/a\"],\"output\":[\"jobs\"]}]}", "{\"starts\":[{\"argv\":[\"/a\"],\"timeout_ms\":null}]}",
         "{\"starts\":[{\"argv\":[\"/a\",{}]}]}", "{\"starts\":[{\"argv\":[\"/a\",{\"within\":1}]}]}",
         "{\"starts\":[{\"argv\":[\"/a\",{\"within\":\"jobs\",\"glob\":\"*\"}]}]}",
         "{\"starts\":[{\"argv\":[\"/a\"],\"output\":\"jobs\"}]}", "{\"starts\":[{\"argv\":[\"/a\"],\"stdin\":true}]}",

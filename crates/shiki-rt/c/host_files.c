@@ -623,7 +623,7 @@ static const char *read_all(Context *ctx, Frame *f, int fd, const char *shown, i
     if (!h) return "allocation failed";
     *out = (Slot){.kind = text ? TEXT : BYTE_ARRAY, .owner = h};
     while (n <= limit) {
-        if (shiki_rt_poll(ctx)) return "cancelled";
+        if (host_poll(ctx)) return "cancelled";
         if (n == cap) {
             cap = cap*2 < limit+1 ? cap*2 : limit+1;
             Slot *larger = realloc(h->fields, cap);

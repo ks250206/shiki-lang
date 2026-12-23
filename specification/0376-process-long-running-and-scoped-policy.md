@@ -65,8 +65,10 @@ and in the command.
 `starts` is separate from `processes` and `spawns` in both directions. An
 existing policy file permits no start, and a `starts` entry permits neither
 `Process.run` nor `Process.spawn`. Those keys accept no `within` and no limit
-of their own. An unknown field, a wrong type, a value out of range or a
-directory that does not exist makes the policy invalid before `main` runs.
+of their own. An unknown field, a wrong type, `null`, an array in place of an
+object, a relative path of an executable or `cwd`, a value out of range or a
+directory that does not exist makes the policy invalid before `main` runs. The
+interpreter and native programs reject the same files.
 
 The upper bound is explicit because a grant without an end cannot be told
 from a forgotten one. Seven days cover a long simulation on one machine.
@@ -94,7 +96,8 @@ absolute path, so a name that starts with `-` cannot become an option. It may
 name an entry that does not exist yet, for a file the program is to create.
 Output files are created exclusively. A name that is taken is an error and
 the existing file is unchanged. When the start fails, the files made for it
-are removed.
+are removed. A name that by then stands for another file, by device and
+inode, is left alone, for example after a log rotation.
 
 When no entry matches, the error is `permission denied: Process.start`. When
 entries match except for the directories, the error of the last one names the
@@ -112,23 +115,47 @@ stops at once in a native program. A later `wait`, `kill` or `defer` that uses
 the handle keeps it, and makes both behave alike. The handle exists before
 the child, so no moment is left at which a cancellation could lose it.
 `Task.timeout` around `wait` stops the child, as it does for `Process.spawn`.
+A cancelled task runs its `defer` and `errdefer` and nothing else. It does not
+get the error of the operation that was interrupted, so it cannot catch it and
+go on. Native programs did not follow this in file reads, `Process.run`,
+`Process.spawn` and `Signal.next` before.
 Poll with `try_wait` to keep the child past a shorter limit.
 
 A handler cannot run when the parent is killed by `SIGKILL` or crashes.
 Every child therefore has a guard, a small process that is forked first and
 holds one end of a pipe from the parent:
 
-1. The child becomes the leader of a new process group and tells the guard
+1. The guard moves to its own process group, blocks all signals, closes every
+   file and socket of the program and reports that it is ready. Without that
+   report no child is forked and the start fails.
+2. The child becomes the leader of a new process group and tells the guard
    its ID before it executes the program.
-2. The guard waits for the end of the pipe or the deadline and then kills the
-   group. It also looks twice a second whether its own parent has changed.
-3. The parent observes the end of the child with `waitid` and `WNOWAIT`. The
+3. The guard waits for the end of the pipe or the deadline and then kills the
+   group. It also looks twice a second whether the parent is gone.
+4. The parent observes the end of the child with `waitid` and `WNOWAIT`. The
    zombie keeps the group ID reserved while the parent ends the rest of the
    group and the guard. Only then does it reap the child.
 
-The guard has its own process group, blocks all signals and keeps no file or
-socket of the program open. The deadline therefore also holds while the
-parent is stopped or busy.
+The deadline therefore also holds while the parent is stopped or busy.
+
+macOS signals a process group member by member from a list. A slow
+`kill -9 -PGID` can still reach a guard that has moved away and reported, and
+miss the child that the parent forked meanwhile. The guard is therefore
+forked once more after the move and was never in the group of the parent. The
+system adopts it, so its ID is not reserved and the parent dismisses it by
+message instead of a signal. For the same reason a group is killed there until
+nothing is left of it. Linux signals a group in one step.
+
+Only an answer of `waitid` that names the child counts as its end. If other
+code in the process has reaped it, its ID may belong to anyone. The parent
+then ends the guard, signals nothing else and reports `process terminated
+without exit code`. A start resets an ignored `SIGCHLD`, which would reap
+every child this way.
+
+`process deadline exceeded` says that the guard or the parent killed a child
+that was still running. The guard notes it just before the kill, after it has
+asked `pidfd_open` or `kqueue` whether the child runs. A child that killed
+itself earlier is not reported this way, however late the program looks.
 
 ## Implementation
 
@@ -162,6 +189,10 @@ ABIs and the compiler unchanged.
   Directories and output files do not have this gap.
 * `file_limit` and `receive_limit` do not limit an output file. Only the free
   space does.
+* Linux before 5.3 has no `pidfd_open`. A child that kills itself with
+  `SIGKILL` and is first looked at after the deadline then counts as expired.
+* Between the comparison of a file and its removal after a failed start there
+  is a moment in which another task could still replace it.
 * A `wait` occupies one worker of the native task executor, as
   `Process.spawn` does. `try_wait` with `Task.sleep` does not.
 * The guard shares the memory of the parent copy-on-write. Pages that the
@@ -178,7 +209,10 @@ sides of a comparison with Native Core
 ([selfhost_process.rs](../crates/shiki-cli/tests/selfhost_process.rs)). They
 cover 1 MiB of output, every path rule for each of the three uses, each way a
 handle can end, policies on both sides of each limit, and a parent that is
-killed by `SIGKILL`, alone and with its process group. After each run the
+killed by `SIGKILL`, alone and with its process group, and a cancelled task that catches the error
+of its `wait`. After each run the
 tests look for the process IDs of the child and of a process that it started.
 [host_ops.c](../crates/shiki-rt/tests/host_ops.c) covers the same operations
-under the sanitizers.
+under the sanitizers. It also kills the group of a parent at many moments of
+a start, takes a child away before the runtime reaps it and replaces an
+output file before the rollback.

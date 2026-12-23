@@ -92,7 +92,7 @@ pub fn start_policy() -> String {
   {{"argv": ["/bin/cat", {{"within": "runs"}}], "output": {{"within": "runs"}}}},
   {{"argv": ["/bin/sh", "-c", "echo one; echo two >&2; echo three"], "output": {{"within": "runs"}}}},
   {{"argv": ["/bin/sh", "-c", "until [ -e go ]; do sleep 0.02; done; exit 5"], "cwd": {{"within": "runs"}}}},
-  {{"argv": ["/bin/sh", "-c", "kill -9 $$"]}},
+  {{"argv": ["/bin/sh", "-c", "kill -9 $$"], "timeout_ms": 1000}},
   {{"argv": ["/bin/sleep", "0"]}},
   {{"argv": ["/bin/sleep", "0.01"], "timeout_ms": 86400000}},
   {{"argv": ["/bin/sleep", "31"], "timeout_ms": 300}},
@@ -103,7 +103,7 @@ pub fn start_policy() -> String {
 
 pub fn lifetime_policy() -> String {
     format!(
-        r#"{{{FILES}, "timeout_ms": 20000, "starts": [
+        r#"{{{FILES}, "timeout_ms": 20000, "spawns": [{{"argv": ["/bin/sleep", "60"]}}], "starts": [
   {{"argv": ["/bin/sh", "-c", "sleep 60 & echo $$ $! ready; wait"], "output": {{"within": "runs"}}, "timeout_ms": 3600000}},
   {{"argv": ["/bin/sh", "-c", "read a b c < \"$0\"; kill -0 $a || kill -0 $b", {{"within": "runs"}}]}}
 ]}}"#
@@ -287,6 +287,40 @@ pub fn invalid_policies(dir: &Path, runner: Runner) {
             false,
             format!(r#"{{"starts": [{{{sleep}, "output": "runs"}}]}}"#),
         ),
+        (
+            false,
+            format!(r#"{{"starts": [{{{sleep}, "output": ["runs"]}}]}}"#),
+        ),
+        (
+            false,
+            format!(r#"{{"starts": [{{{sleep}, "output": null}}]}}"#),
+        ),
+        (
+            false,
+            format!(r#"{{"starts": [{{{sleep}, "timeout_ms": null}}]}}"#),
+        ),
+        (
+            false,
+            format!(r#"{{"starts": [{{{sleep}, "cwd": ["runs"]}}]}}"#),
+        ),
+        (
+            false,
+            format!(r#"{{"starts": [{{{sleep}, "cwd": "runs"}}]}}"#),
+        ),
+        (
+            false,
+            format!(r#"{{"starts": [{{{sleep}, "env": {{"A": "a\u0000b"}}}}]}}"#),
+        ),
+        (
+            false,
+            r#"{"starts": [{"argv": ["bin/sleep", "0"]}]}"#.into(),
+        ),
+        (false, r#"{"starts": [{"argv": ["sleep", "0"]}]}"#.into()),
+        (
+            false,
+            r#"{"starts": [{"argv": ["/bin/cat", ["runs"]]}]}"#.into(),
+        ),
+        (false, r#"{"starts": [[["/bin/sleep", "0"]]]}"#.into()),
         (false, r#"{"starts": [{"argv": []}]}"#.into()),
         (
             false,

@@ -606,7 +606,8 @@ static int host_accepts(char kind, Slot v) {
 // End an operation: the value or the error in the shape its site expects.
 // `error` may be the text of host_error. Takes ownership of `v`.
 static U host_answer(Context *ctx, Frame *f, const Site *s, Slot v, const char *error) {
-    int stopped = shiki_rt_poll(ctx) != 0, copied = 1;
+    int stopped = host_poll(ctx), copied = 1;
+    host_stopped = 0;
     if (stopped || error) release(f, &v);
     if (error && !stopped)
         copied = strcmp(error, "allocation failed") && host_bytes(f, &v, TEXT, error, strlen(error));

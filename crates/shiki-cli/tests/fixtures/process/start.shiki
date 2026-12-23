@@ -129,6 +129,10 @@ async fn progress(dir: String) -> Result[Unit, String] effects { Async, Clock, F
   println(await killed.wait())
   println(await killed.try_wait())
   println(await killed.kill())
+  // This also holds when nobody looks before the deadline.
+  let early = await process.start(sh("kill -9 $$"), process.discard())?
+  await Task.sleep(1400)?
+  println(await early.wait())
   // One day is above the limit of every other operation.
   let long = await process.start(process.command("/bin/sleep").with_arg("0.01"), process.discard())?
   println(await long.wait())

@@ -404,17 +404,18 @@ static int policy_start_argv(char **p, PolicyScope *scope, U arg) {
     do {
         HostName *n = policy_alloc(scope->policy, sizeof *n);
         if (!n) return 0;
-        // The program itself never varies.
+        // The program itself is one absolute path.
         if (policy_scoped(p) && end != &scope->command->argv) n->scope = policy_scope(p, scope);
         else n->text = policy_string(p);
-        if (!n->scope && !n->text) return 0;
+        if (!n->scope && (!n->text || (end == &scope->command->argv && *n->text != '/'))) return 0;
         *end = n;
         end = &n->next;
     } while (policy_take(p, ','));
     return policy_take(p, ']');
 }
 static int policy_start_cwd(char **p, PolicyScope *scope, U arg) {
-    if (!policy_scoped(p)) return policy_cwd(p, scope, arg);
+    if (!policy_scoped(p))
+        return policy_cwd(p, scope, arg) && (!*scope->command->cwd || *scope->command->cwd == '/');
     return (scope->command->below = policy_scope(p, scope)) != NULL;
 }
 static int policy_start_output(char **p, PolicyScope *scope, U arg) {

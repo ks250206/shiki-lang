@@ -85,6 +85,10 @@ static struct {
 // The text of this thread's last failure. The operation copies it into a
 // String before it ends.
 static SHIKI_TLS char *host_message;
+// shiki_rt_poll reports a cancellation once. An operation that takes it while
+// it waits leaves it here, and host_answer unwinds instead of returning.
+static SHIKI_TLS int host_stopped;
+static int host_poll(Context *ctx) { return host_stopped || (host_stopped = shiki_rt_poll(ctx) != 0); }
 static const char *host_error(const char *format, ...) {
     va_list args, again;
     va_start(args, format);

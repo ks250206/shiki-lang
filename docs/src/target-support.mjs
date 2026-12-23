@@ -383,7 +383,10 @@ const MODULE_OVERRIDES = {
   },
   sql: cliOnlyModule('SQLite / PostgreSQL (--policy databases)', 'SQLite / PostgreSQL (--policy databases)'),
   net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)'),
-  process: cliOnlyModule('外部プロセスの起動と監視 (--policy spawns/starts)', 'Subprocess spawning and monitoring (--policy spawns/starts)'),
+  process: cliOnlyModule('外部プロセスの起動と監視 (--policy spawns/starts)', 'Subprocess spawning and monitoring (--policy spawns/starts)', {
+    interpreter: full('完全対応（起動・監視・停止は --policy spawns/starts 要。start は Linux / macOS のみ）', 'Full support (requires --policy spawns/starts; start needs Linux or macOS)'),
+    native: full('完全対応（Linux / macOS・--pipeline core、--policy spawns/starts 要）', 'Full support (Linux and macOS with --pipeline core; requires --policy spawns/starts)'),
+  }),
   io: cliOnlyModule('ストリーム I/O・標準入出力 (--policy files)', 'Streaming I/O & stdio (--policy files)', {
     browser: NO_CARGO_LIB('binary, files'),
   }),

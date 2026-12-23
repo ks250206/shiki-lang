@@ -21,6 +21,15 @@ Ok("timeout-sleep gone")
 Ok("select gone")
 (1, Ok(0))
 Ok("select-sleep gone")
+select-catch cleanup
+(1, Ok(0))
+Ok("select-catch gone")
+spawn-catch cleanup
+(1, Ok(0))
+Ok("spawn-catch gone")
+timeout-catch cleanup
+Err("timeout")
+Ok("timeout-catch gone")
 Ok(())
 Err("process killed")
 Ok("copies gone")

@@ -150,7 +150,7 @@ static const char *child_run(Context *ctx, Child *c, Slot input, Bytes *out, Byt
     if (!input.u.len) close_end(&c->input);
     while (!error && !ended) {
         int64_t left = deadline - monotonic_ms();
-        if (left <= 0 || shiki_rt_poll(ctx)) { error = "timeout or cancellation"; break; }
+        if (left <= 0 || host_poll(ctx)) { error = "timeout or cancellation"; break; }
         struct pollfd fds[3] = {
             {.fd = c->input, .events = POLLOUT}, {.fd = c->output, .events = POLLIN},
             {.fd = c->errors, .events = POLLIN}
@@ -331,7 +331,7 @@ static const char *host_job(Context *ctx, Frame *f, const char *name, Slot v, Sl
         if (state != JOB_RUNNING) break;
         if (!wait && !stop) return host_none(out);
         // An interrupted wait stops the child, as in Process.spawn.
-        if (wait && !stop && shiki_rt_poll(ctx)) stop = interrupted = 1;
+        if (wait && !stop && host_poll(ctx)) stop = interrupted = 1;
         else shiki_job_pause(pause);
     }
     if (interrupted) return "timeout or cancellation";
@@ -367,8 +367,8 @@ static int start_matches(const HostCommand *grant, Slot args, const EnvPair *pai
     size_t i = 3;
     for (; a && i < args.u.len; a = a->next, ++i)
         if (!a->scope && !same_text(array_item(args, i), a->text)) return 0;
-    return !a && i == args.u.len && *grant->argv->text == '/' && same_env(grant->env, pairs, n) &&
-           (grant->below || (same_text(cwd, grant->cwd) && (!*grant->cwd || *grant->cwd == '/'))) &&
+    return !a && i == args.u.len && same_env(grant->env, pairs, n) &&
+           (grant->below || same_text(cwd, grant->cwd)) &&
            (grant->output || (!array_item(args, 1).u.len && !array_item(args, 2).u.len));
 }
 // Resolve what may vary: the directory, and the arguments as absolute paths.
@@ -445,7 +445,7 @@ static const char *host_job_start(Frame *f, const Slot *a, Slot *v) {
             else error = host_os(code, NULL);
             host_unlock();
         }
-        for (int i = 0; error && i < 2; ++i) if (made[i]) shiki_job_forget(grant->output->fd, names[i]);
+        for (int i = 0; error && i < 2; ++i) if (made[i]) shiki_job_forget(grant->output->fd, names[i], out[i]);
     }
     if (!error) {
         Slot fields[3] = {{.kind = INTEGER}};
@@ -506,7 +506,7 @@ static const char *host_signal(Context *ctx, Frame *f, const char *name, Slot *v
     if (error || !strcmp(name, "Signal.listen")) return error;
     fflush(stdout); // the wait has no end of its own
     for (;;) {
-        if (shiki_rt_poll(ctx)) return "timeout or cancellation";
+        if (host_poll(ctx)) return "timeout or cancellation";
         const char *taken = NULL;
         for (int i = 0; i < 3 && !taken; ++i)
             if (signal_swap(i, 0)) taken = host_signals[i];

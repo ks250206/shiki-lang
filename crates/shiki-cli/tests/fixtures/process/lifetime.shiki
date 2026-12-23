@@ -58,6 +58,29 @@ async fn sleeps(name: String) -> Result[Int, String] effects { Async, Clock, Fil
   await child.wait()
 }
 
+// A cancelled task runs its cleanup and nothing else, whatever it catches.
+async fn catches(name: String) -> Result[Int, String] effects { Async, Clock, Console, FileSystem, Process } {
+  defer { println(name + " cleanup") }
+  let child = await job(name)?
+  match await child.wait() {
+    Ok(_) => println("RESUMED"),
+    Err(message) => println("RESUMED " + message),
+  }
+  println("CONTINUED")
+  Ok(1)
+}
+
+async fn catches_spawn(name: String) -> Result[Int, String] effects { Async, Clock, Console, FileSystem, Process } {
+  defer { println(name + " cleanup") }
+  let child = await job(name)?
+  match await Process.spawn("/bin/sleep", ["60"], "", [], "") {
+    Ok(_) => println("RESUMED"),
+    Err(message) => println("RESUMED " + message),
+  }
+  println("CONTINUED")
+  await child.wait()
+}
+
 async fn wins(name: String) -> Result[Int, String] effects { Async, Clock, FileSystem } {
   while !(await Fs.exists("runs/" + name)?) { await Task.sleep(5)? }
   while !(await Fs.read_text("runs/" + name)?.contains("ready")) { await Task.sleep(5)? }
@@ -89,6 +112,12 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, FileSystem, Proc
   println(await gone("select"))
   println(await Task.select(sleeps("select-sleep"), wins("select-sleep")))
   println(await gone("select-sleep"))
+  println(await Task.select(catches("select-catch"), wins("select-catch")))
+  println(await gone("select-catch"))
+  println(await Task.select(catches_spawn("spawn-catch"), wins("spawn-catch")))
+  println(await gone("spawn-catch"))
+  println(await Task.timeout(1500, catches("timeout-catch")))
+  println(await gone("timeout-catch"))
   // Copies of a handle stand for one child.
   let first = await job("copies")?
   let copies = [first, first]

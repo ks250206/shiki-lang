@@ -23,20 +23,28 @@
 #ifndef SYS_close_range
 #define SYS_close_range 436
 #endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
 long syscall(long, ...); // strict POSIX modes hide it
 #elif defined(__APPLE__)
+#include <sys/event.h>
 // libproc.h would bring many unrelated names into the runtime.
 typedef struct { int32_t fd; uint32_t type; } JobFd;
 int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size);
 #define JOB_LIST_FDS 1
+#ifndef F_SETNOSIGPIPE
+#define F_SETNOSIGPIPE 73
+#endif
 #endif
 
 enum { JOB_RUNNING, JOB_EXITED, JOB_SIGNALED, JOB_EXPIRED, JOB_KILLED };
 typedef struct {
     pid_t pid, guard;  // the leader of its process group, and its guard
     int alive;         // the only lasting write end of the guard's pipe
+    int note;          // what the guard reports: see job_guard
     int64_t deadline;  // CLOCK_MONOTONIC in milliseconds
-    int killed, state, code;
+    int killed, expired, state, code;
 } Job;
 
 static int64_t job_now(void) {
@@ -45,49 +53,134 @@ static int64_t job_now(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-// Close every descriptor from 1 on. A limit can be a million, so ask the
+// Close every descriptor from 2 on. A limit can be a million, so ask the
 // system for the open ones first.
 static void job_close_all(int limit) {
 #ifdef __linux__
-    if (!syscall(SYS_close_range, 1u, ~0u, 0u)) return;
+    if (!syscall(SYS_close_range, 2u, ~0u, 0u)) return;
 #elif defined(__APPLE__)
     JobFd open[1024];
     int n = proc_pidinfo(getpid(), JOB_LIST_FDS, 0, open, (int)sizeof open);
     if (n > 0 && n < (int)sizeof open) {
-        for (n /= (int)sizeof *open; n--;) if (open[n].fd > 0) close(open[n].fd);
+        for (n /= (int)sizeof *open; n--;) if (open[n].fd > 1) close(open[n].fd);
         return;
     }
 #endif
-    for (int fd = 1; fd < limit; ++fd) close(fd);
+    for (int fd = 2; fd < limit; ++fd) close(fd);
+}
+
+// A descriptor that tells when the child has ended, though it is a sibling
+// and stays a zombie until the parent looks. -1 if the child is already gone.
+static int job_watch(pid_t child) {
+#ifdef __linux__
+    return (int)syscall(SYS_pidfd_open, child, 0u);
+#elif defined(__APPLE__)
+    struct kevent e;
+    int queue = kqueue();
+    EV_SET(&e, child, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+    if (queue < 0 || !kevent(queue, &e, 1, NULL, 0, NULL)) return queue;
+    int code = errno;
+    close(queue);
+    errno = code;
+    return -1;
+#else
+    (void)child;
+    return -1;
+#endif
+}
+static int job_ended(int watch) {
+    // A kqueue is itself readable when it holds an event.
+    struct pollfd p = {.fd = watch, .events = POLLIN};
+    return watch >= 0 && poll(&p, 1, 0) > 0;
+}
+
+// Kill a process group. macOS signals the members one by one from a list, so
+// a process that one of them forks meanwhile is missed. There the call fails
+// once nothing but zombies is left. Linux signals the whole group at once.
+static void job_end_group(pid_t group) {
+#ifdef __APPLE__
+    for (int i = 0; i < 2000 && !kill(-group, SIGKILL); ++i) poll(NULL, 0, 1);
+#else
+    kill(-group, SIGKILL);
+#endif
 }
 
 // The guard is a process of its own that outlives a parent killed by any
 // signal. It kills the group of the child when the parent is gone or the
-// deadline has passed. The parent stops it before it reaps the child, so the
-// group id cannot belong to anyone else. It runs only async-signal-safe
+// deadline has passed. The parent dismisses it before it reaps the child, so
+// the group id cannot belong to anyone else. It runs only async-signal-safe
 // calls, because other threads may have held locks at the fork.
-static void job_guard(int alive, pid_t parent, int64_t deadline, int limit) {
+//
+// It reads process ids: first the child's, which comes before exec, and on
+// macOS 0 when it is dismissed. Then only the end of the pipe follows. Its
+// first note is a JobReady, the others are single bytes.
+typedef struct { int code; pid_t guard; } JobReady;
+enum { NOTE_DEADLINE = 1, NOTE_DISMISSED };
+static int job_note(const void *data, size_t n) { return write(1, data, n) == (ssize_t)n; }
+static void job_guard(int alive, int note, pid_t parent, int64_t deadline, int limit) {
     sigset_t all;
     pid_t child = 0;
+    int watch = -1, gone = 0;
+    JobReady ready = {0, 0};
+    const char expired = NOTE_DEADLINE;
     sigfillset(&all);
-    sigprocmask(SIG_SETMASK, &all, NULL);
-    setpgid(0, 0); // a terminal signal to the parent's group must not end it
-    // It holds no file, socket or pipe of the program open.
-    dup2(alive, 0);
+    // A signal to the parent's group must not end the guard. It holds no
+    // file, socket or pipe of the program open.
+    if (sigprocmask(SIG_SETMASK, &all, NULL) || setpgid(0, 0)) ready.code = errno;
+#ifdef __APPLE__
+    // A group signal may still be on its way to this process, which was in
+    // the list. One that is born in the new group never was.
+    if (!ready.code) {
+        pid_t guard = fork();
+        if (guard > 0) _exit(0);
+        if (guard < 0) ready.code = errno;
+    }
+    int above = -1;
+#endif
+    if (!ready.code && (dup2(alive, 0) < 0 || dup2(note, 1) < 0)) ready.code = errno;
+    if (ready.code) {
+        ssize_t ignored = write(note, &ready, sizeof ready);
+        (void)ignored;
+        _exit(1);
+    }
     job_close_all(limit);
+#ifdef __APPLE__
+    const char dismissed = NOTE_DISMISSED;
+    if ((above = job_watch(parent)) < 0) _exit(1);
+#endif
+    ready.guard = getpid();
+    if (!job_note(&ready, sizeof ready)) _exit(1);
     for (;;) {
         int64_t left = deadline - job_now();
-        if (child && left <= 0) break;
+        if (child && left <= 0) {
+            // Before the kill, because the parent dismisses the guard after it.
+            if (!gone && !job_ended(watch)) (void)job_note(&expired, 1);
+            break;
+        }
         struct pollfd p = {.fd = 0, .events = POLLIN};
         if (poll(&p, 1, left > 0 && left < 500 ? (int)left : 500) > 0) {
-            // The child sends its id before exec. Then only the end follows.
             pid_t id;
             ssize_t n = read(0, &id, sizeof id);
-            if (n == (ssize_t)sizeof id) child = id;
-            else if (!n) break;
-        } else if (child && getppid() != parent) break;
+            if (!n) break;
+            if (n != (ssize_t)sizeof id) continue;
+#ifdef __APPLE__
+            if (!id) {
+                (void)job_note(&dismissed, 1);
+                _exit(0);
+            }
+#endif
+            child = id;
+            watch = job_watch(child);
+            gone = watch < 0 && errno == ESRCH;
+        }
+        // Another child that was forked at the same time may hold the pipe.
+#ifdef __APPLE__
+        else if (job_ended(above)) break;
+#else
+        else if (getppid() != parent) break;
+#endif
     }
-    if (child) kill(-child, SIGKILL);
+    if (child) job_end_group(child);
     _exit(0);
 }
 
@@ -113,13 +206,71 @@ static void job_reap(pid_t pid, int *status) {
         if (errno != EINTR) { *status = -1; return; }
 }
 
+// 1 if `pid` is an ended child of this process that nobody has reaped, 0 if
+// it runs and -1 if it is not a child any more. Only the last leaves the id
+// free for another process.
+static int job_look(pid_t pid) {
+    siginfo_t info;
+    int failed;
+    do {
+        memset(&info, 0, sizeof info);
+        failed = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (failed && errno == EINTR);
+    return failed ? -1 : info.si_pid == pid;
+}
+
+// End the guard without a signal to the child. Afterwards it cannot signal
+// anyone. Returns whether it had ended the child at the deadline.
+static int job_dismiss(pid_t guard, int alive, int note) {
+    char byte;
+    int expired = 0;
+#ifdef __APPLE__
+    // The guard is no child of this process, so its id is not reserved. It
+    // answers, or has left already and closed the pipe.
+    (void)guard;
+    const pid_t quit = 0;
+    if (write(alive, &quit, sizeof quit) == (ssize_t)sizeof quit) {
+        struct pollfd p = {.fd = note, .events = POLLIN};
+        while (poll(&p, 1, 5000) > 0 && read(note, &byte, 1) == 1) {
+            if (byte == NOTE_DISMISSED) break;
+            expired = 1;
+        }
+        return expired;
+    }
+#else
+    int ended;
+    (void)alive;
+    if (job_look(guard) >= 0) {
+        kill(guard, SIGKILL);
+        job_reap(guard, &ended);
+    }
+#endif
+    while (read(note, &byte, 1) == 1) expired |= byte == NOTE_DEADLINE;
+    return expired;
+}
+
+// A parent that ignores SIGCHLD loses its children without waiting for them,
+// and with them the reservation of their ids. It may inherit that setting.
+static int job_reapable(void) {
+    struct sigaction act;
+    int flags = 0;
+#ifdef SA_NOCLDWAIT
+    flags = SA_NOCLDWAIT;
+#endif
+    if (sigaction(SIGCHLD, NULL, &act)) return errno;
+    if (act.sa_handler != SIG_IGN && !(act.sa_flags & flags)) return 0;
+    if (act.sa_handler == SIG_IGN) act.sa_handler = SIG_DFL;
+    act.sa_flags &= ~flags;
+    return sigaction(SIGCHLD, &act, NULL) ? errno : 0;
+}
+
 // Start `argv` with exactly these variables, in the directory `cwd` and with
 // the output files `out` and `err`. A negative descriptor stands for the
 // current directory or /dev/null. The caller keeps its descriptors. NULL
 // with the error number in `error` when nothing was started.
 SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int cwd,
                                     int out, int err, int64_t timeout_ms, int *error) {
-    int status[2] = {-1, -1}, alive[2] = {-1, -1}, fds[4] = {-1, -1, -1, -1};
+    int status[2] = {-1, -1}, alive[2] = {-1, -1}, note[2] = {-1, -1}, fds[4] = {-1, -1, -1, -1};
     const int given[4] = {-1, out, err, cwd};
     pid_t parent = getpid(), pid = 0, guard = 0;
     int64_t deadline = job_now() + timeout_ms;
@@ -130,9 +281,27 @@ SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int 
     if (!job && !code) code = ENOMEM;
     for (int i = 0; !code && i < 4; ++i)
         if ((i < 3 || cwd >= 0) && (fds[i] = job_high(given[i] < 0 ? null : given[i])) < 0) code = errno;
+    if (!code) code = job_reapable();
     if (!code) code = job_pipe(alive);
+    if (!code) code = job_pipe(note);
     if (!code && (guard = fork()) < 0) code = errno;
-    if (!code && !guard) job_guard(alive[0], parent, deadline, limit);
+    if (!code && !guard) job_guard(alive[0], note[1], parent, deadline, limit);
+    if (note[1] >= 0) close(note[1]);
+    if (!code) {
+        // Without a guard in its own group there is no child to lose.
+        JobReady ready;
+        ssize_t n;
+        while ((n = read(note[0], &ready, sizeof ready)) < 0 && errno == EINTR) {}
+        if (n != (ssize_t)sizeof ready) code = n < 0 ? errno : EIO;
+        else if (!(code = ready.code) && fcntl(note[0], F_SETFL, O_NONBLOCK)) code = errno;
+#ifdef __APPLE__
+        // The first process has left, and the system reaps the guard.
+        int ended;
+        job_reap(guard, &ended);
+        guard = code ? 0 : ready.guard;
+        if (!code && fcntl(alive[1], F_SETNOSIGPIPE, 1)) code = errno;
+#endif
+    }
     if (!code) code = job_pipe(status);
     if (!code && (pid = fork()) < 0) code = errno;
     if (!code && !pid) {
@@ -163,10 +332,7 @@ SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int 
     }
     if (code) {
         int ended;
-        if (guard > 0) {
-            kill(guard, SIGKILL);
-            job_reap(guard, &ended);
-        }
+        if (guard > 0) job_dismiss(guard, alive[1], note[0]);
         if (pid > 0) job_reap(pid, &ended);
     }
     if (status[0] >= 0) close(status[0]);
@@ -175,11 +341,12 @@ SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int 
     for (int i = 0; i < 4; ++i) if (fds[i] >= 0) close(fds[i]);
     if (code) {
         if (alive[1] >= 0) close(alive[1]);
+        if (note[0] >= 0) close(note[0]);
         free(job);
         *error = code;
         return NULL;
     }
-    *job = (Job){.pid = pid, .guard = guard, .alive = alive[1], .deadline = deadline};
+    *job = (Job){.pid = pid, .guard = guard, .alive = alive[1], .note = note[0], .deadline = deadline};
     return job;
 }
 
@@ -187,27 +354,27 @@ SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int 
 // ended also ends what is left of its group and reaps child and guard.
 SHIKI_JOBS_API int shiki_job_poll(Job *job, int *code) {
     if (job->state == JOB_RUNNING) {
-        siginfo_t info;
-        memset(&info, 0, sizeof info);
         // The ended child stays a zombie, which reserves its group id.
-        int failed = waitid(P_PID, (id_t)job->pid, &info, WEXITED | WNOHANG | WNOWAIT);
-        if (failed ? errno == EINTR : !info.si_pid) {
-            if (job_now() >= job->deadline) kill(-job->pid, SIGKILL);
+        int seen = job_look(job->pid), status = -1;
+        if (!seen) {
+            // Repeated until it has worked, see job_end_group.
+            if (job->killed) kill(-job->pid, SIGKILL);
+            else if (job_now() >= job->deadline && !kill(-job->pid, SIGKILL)) job->expired = 1;
             return JOB_RUNNING;
         }
-        int status, ended;
-        kill(-job->pid, SIGKILL);
-        kill(job->guard, SIGKILL);
-        job_reap(job->guard, &ended);
-        job_reap(job->pid, &status);
+        // Other code reaped a lost child. Its id may name another group now,
+        // so nothing is signalled, and the guard ends before it can signal.
+        if (seen > 0) job_end_group(job->pid);
+        if (job_dismiss(job->guard, job->alive, job->note)) job->expired = 1;
+        if (seen > 0) job_reap(job->pid, &status);
+        close(job->note);
         close(job->alive);
         if (status != -1 && WIFEXITED(status)) {
             job->state = JOB_EXITED;
             job->code = WEXITSTATUS(status);
-        } else if (job->killed) job->state = JOB_KILLED;
-        else if (status != -1 && WTERMSIG(status) == SIGKILL && job_now() >= job->deadline)
-            job->state = JOB_EXPIRED;
-        else job->state = JOB_SIGNALED;
+        } else if (status == -1) job->state = JOB_SIGNALED;
+        else if (job->killed) job->state = JOB_KILLED;
+        else job->state = job->expired && WTERMSIG(status) == SIGKILL ? JOB_EXPIRED : JOB_SIGNALED;
     }
     *code = job->code;
     return job->state;
@@ -294,12 +461,16 @@ SHIKI_JOBS_API int shiki_job_output(int root, const char *path, int *fd) {
     close(dir);
     return code;
 }
-// Remove an output file of a child that did not start.
-SHIKI_JOBS_API void shiki_job_forget(int root, const char *path) {
+// Remove an output file of a child that did not start, if the name still
+// stands for the file `fd` that was created. Another task may have moved it
+// away and put a file of its own there.
+SHIKI_JOBS_API void shiki_job_forget(int root, const char *path, int fd) {
     char leaf[256];
+    struct stat made, now;
     int dir;
-    if (job_enter(root, path, &dir, leaf)) return;
-    unlinkat(dir, leaf, 0);
+    if (fstat(fd, &made) || job_enter(root, path, &dir, leaf)) return;
+    if (!fstatat(dir, leaf, &now, AT_SYMLINK_NOFOLLOW) && now.st_dev == made.st_dev && now.st_ino == made.st_ino)
+        unlinkat(dir, leaf, 0);
     close(dir);
 }
 #endif

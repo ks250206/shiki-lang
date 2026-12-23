@@ -2,23 +2,61 @@
 //! grants and the handle that owns a child. `shiki-rt/c/jobs.c` starts, stops
 //! and reaps the child here and in native programs.
 use super::{Control, Policy, Result, Value, array, text};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use std::{
     collections::BTreeMap,
+    marker::PhantomData,
     path::{Path, PathBuf},
 };
 
 /// Seven days. A grant without a deadline keeps `timeout_ms`.
 const DEADLINE: usize = 604_800_000;
 
+/// Read a JSON object. A derived struct also takes its fields as an array,
+/// which native programs reject.
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<T, D::Error> {
+    struct Object<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(PhantomData))
+}
+
+/// Read an optional field that is present. `null` is no way to omit it.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// A directory below which one value may vary.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Scope {
     within: PathBuf,
-    #[serde(skip)]
     #[cfg_attr(not(unix), allow(dead_code))]
     root: Option<std::fs::File>,
+}
+
+impl<'de> Deserialize<'de> for Scope {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            within: PathBuf,
+        }
+        let Fields { within } = object(d)?;
+        Ok(Self { within, root: None })
+    }
 }
 
 impl Scope {
@@ -51,33 +89,59 @@ impl Default for Item {
     }
 }
 
+pub(super) struct Grant(Fields);
+
+impl<'de> Deserialize<'de> for Grant {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        object(d).map(Self)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Grant {
+struct Fields {
     argv: Vec<Item>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
     cwd: Item,
+    #[serde(default, deserialize_with = "present")]
     output: Option<Scope>,
+    #[serde(default, deserialize_with = "present")]
     timeout_ms: Option<super::Bound<1, DEADLINE>>,
 }
 
 impl Grant {
     pub(super) fn open(&mut self, base: &Path) -> std::result::Result<(), String> {
-        // The program itself never varies.
-        if !matches!(self.argv.first(), Some(Item::Exact(_))) {
-            return Err("starts: argv must begin with the path of a program".into());
+        let grant = &mut self.0;
+        // The program itself is one absolute path.
+        if !matches!(grant.argv.first(), Some(Item::Exact(path)) if path.starts_with('/')) {
+            return Err("starts: argv must begin with the absolute path of a program".into());
         }
-        let scopes = self
+        if matches!(&grant.cwd, Item::Exact(cwd) if !cwd.is_empty() && !cwd.starts_with('/')) {
+            return Err("starts: cwd must be an absolute path".into());
+        }
+        let exact = grant
+            .argv
+            .iter()
+            .chain([&grant.cwd])
+            .filter_map(|item| match item {
+                Item::Exact(text) => Some(text),
+                Item::Scoped(_) => None,
+            });
+        let env = grant.env.iter().flat_map(|(key, value)| [key, value]);
+        if exact.chain(env).any(|text| text.contains('\0')) {
+            return Err("starts: a value contains NUL".into());
+        }
+        let scopes = grant
             .argv
             .iter_mut()
-            .chain([&mut self.cwd])
+            .chain([&mut grant.cwd])
             .filter_map(|item| match item {
                 Item::Scoped(scope) => Some(scope),
                 Item::Exact(_) => None,
             })
-            .chain(&mut self.output);
+            .chain(&mut grant.output);
         for scope in scopes {
             scope
                 .open(base)
@@ -139,7 +203,7 @@ mod platform {
         fn shiki_job_directory(root: c_int, path: *const c_char, fd: *mut c_int) -> c_int;
         fn shiki_job_argument(root: c_int, path: *const c_char) -> c_int;
         fn shiki_job_output(root: c_int, path: *const c_char, fd: *mut c_int) -> c_int;
-        fn shiki_job_forget(root: c_int, path: *const c_char);
+        fn shiki_job_forget(root: c_int, path: *const c_char, fd: c_int);
     }
 
     const SPAWN: &str = "Process.spawn";
@@ -293,10 +357,12 @@ mod platform {
             // SAFETY: the call returned a new descriptor.
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         }
-        fn forget(&self, path: &str) {
+        /// Remove the file that `output` created, unless another one has taken
+        /// its name.
+        fn forget(&self, path: &str, file: &OwnedFd) {
             if let Ok(name) = c_text(path) {
-                // SAFETY: as in directory. This run created the file.
-                unsafe { shiki_job_forget(self.fd(), name.as_ptr()) }
+                // SAFETY: as in directory, and the file is open.
+                unsafe { shiki_job_forget(self.fd(), name.as_ptr(), file.as_raw_fd()) }
             }
         }
     }
@@ -312,23 +378,23 @@ mod platform {
     impl Grant {
         /// Compare everything that is fixed.
         fn matches(&self, r: &Request) -> bool {
-            self.argv.len() == r.argv.len()
-                && r.argv[0].starts_with('/')
-                && self.argv.iter().zip(&r.argv).all(|(item, s)| match item {
+            let grant = &self.0;
+            grant.argv.len() == r.argv.len()
+                && grant.argv.iter().zip(&r.argv).all(|(item, s)| match item {
                     Item::Exact(exact) => exact == s,
                     Item::Scoped(_) => true,
                 })
-                && self.env == r.env
-                && match &self.cwd {
-                    Item::Exact(cwd) => cwd == r.cwd && (cwd.is_empty() || cwd.starts_with('/')),
+                && grant.env == r.env
+                && match &grant.cwd {
+                    Item::Exact(cwd) => cwd == r.cwd,
                     Item::Scoped(_) => true,
                 }
-                && (self.output.is_some() || r.output == ["", ""])
+                && (grant.output.is_some() || r.output == ["", ""])
         }
 
         /// Resolve what may vary: the directory, and arguments as full paths.
         fn resolve(&self, r: &Request) -> Result<(Option<OwnedFd>, Vec<CString>)> {
-            let cwd = match &self.cwd {
+            let cwd = match &self.0.cwd {
                 Item::Scoped(scope) => Some(scope.directory(r.cwd)?),
                 Item::Exact(cwd) if cwd.is_empty() => None,
                 Item::Exact(cwd) => {
@@ -344,7 +410,7 @@ mod platform {
                     Some(file.map_err(|e| format!("{cwd}: {e}"))?.into())
                 }
             };
-            let argv = self.argv.iter().zip(&r.argv).map(|(item, s)| match item {
+            let argv = self.0.argv.iter().zip(&r.argv).map(|(item, s)| match item {
                 Item::Exact(_) => c_text(s),
                 Item::Scoped(scope) => c_text(&scope.argument(s)?),
             });
@@ -363,7 +429,7 @@ mod platform {
             let mut start = || {
                 for (i, path) in r.output.iter().enumerate() {
                     // Both streams may share one file.
-                    if let Some(scope) = &self.output
+                    if let Some(scope) = &self.0.output
                         && !path.is_empty()
                         && (i == 0 || r.output[0] != *path)
                     {
@@ -388,6 +454,7 @@ mod platform {
                         .map_or(-1, |(_, fd)| fd.as_raw_fd())
                 };
                 let timeout = self
+                    .0
                     .timeout_ms
                     .as_ref()
                     .map_or(timeout.as_millis() as i64, |n| n.0 as i64);
@@ -417,10 +484,10 @@ mod platform {
             };
             let result = start();
             if result.is_err()
-                && let Some(scope) = &self.output
+                && let Some(scope) = &self.0.output
             {
-                for (path, _) in &made {
-                    scope.forget(path);
+                for (path, file) in &made {
+                    scope.forget(path, file);
                 }
             }
             result
@@ -537,6 +604,37 @@ mod platform {
             State::Expired => Err("process deadline exceeded".into()),
             State::Killed => Err("process killed".into()),
             _ => Err("process terminated without exit code".into()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_failed_start_keeps_the_file_of_another_task() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut scope = Scope {
+                within: dir.path().into(),
+                root: None,
+            };
+            scope.open(Path::new("/")).unwrap();
+            let log = dir.path().join("log");
+            let made = scope.output("log").unwrap();
+            scope.forget("log", &made);
+            assert!(!log.exists());
+            // Another task rotates the new file before the start fails.
+            let made = scope.output("log").unwrap();
+            std::fs::rename(&log, dir.path().join("log.1")).unwrap();
+            std::fs::write(&log, "replacement").unwrap();
+            scope.forget("log", &made);
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "replacement");
+            assert!(dir.path().join("log.1").exists());
+            // Nor does it follow a link to its own file.
+            std::fs::remove_file(&log).unwrap();
+            std::os::unix::fs::symlink("log.1", &log).unwrap();
+            scope.forget("log", &made);
+            assert!(log.is_symlink() && dir.path().join("log.1").exists());
         }
     }
 }
