@@ -164,7 +164,9 @@ intrinsics! {
     // The code and message of the trap that ends the block: `SHK-Rnnn`,
     // a space, then the text.
     TrapText = "trap.text"(String) -> Unit, record;
-    // `Array[Array[T]]` to `Array[T]`, allocated once (ADR 0359).
+    // One or more `Array[T]` joined in order, allocated once (ADR 0359).
+    // The operands are separate, so no `Array[Array[T]]` adds a level of
+    // value depth.
     ArrayFlatten = "array.flatten"(Any) -> Any, alloc;
     // Host-boundary operations for browser and edge interop (ADR 0290):
     // RFC 8259 JSON parsing/quoting, regex execution, and cryptographic

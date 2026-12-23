@@ -4571,8 +4571,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       if parts.len() == 1 {
         return Ok((state, parts[0]))
       }
-      let (state, rows) = emit(cx, state, at, Ty.Array(t), Op.Array(parts))?
-      return emit(cx, state, at, t, Op.Intrinsic("array.flatten", [rows]))
+      return emit(cx, state, at, t, Op.Intrinsic("array.flatten", parts))
     },
     ExprKind.Array => Op.Array(vs),
     ExprKind.Try => return propagate(cx, s, at, c[0], t, vs[0]),

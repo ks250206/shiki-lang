@@ -1147,6 +1147,10 @@ fn main() effects { Console } {
 /// `stdout`, then stops with `error`.
 fn trap(cli: &Cli, body: &str, stdout: &str, error: &str) {
     cli.source(&format!("fn main() effects {{ Console }} {{\n{body}\n}}\n"));
+    stops(cli, body, stdout, error);
+}
+
+fn stops(cli: &Cli, body: &str, stdout: &str, error: &str) {
     for target in ["interpreter", "native", "js", "wasm-gc", "wasip2"] {
         if target == "wasip2" && Command::new("wasmtime").arg("--version").output().is_err() {
             continue;
@@ -1300,6 +1304,61 @@ r22
         "  let mut g = [[1, 2], [3]]\n  defer { println(g) }\n  (g[0], g[0][1]) = ([4], 5)",
         "[[1, 2], [3]]\n",
         "error[SHK-R007]: index 1 out of bounds for length 1",
+    );
+}
+
+/// A statement that stops assigns none of its places, whichever variables
+/// they belong to and whatever order they are written in.
+#[test]
+fn failed_simultaneous_assignment_writes_nothing() {
+    let cli = Cli::new();
+    let short = "error[SHK-R007]: index 1 out of bounds for length 1";
+    for (state, step, stdout) in [
+        (
+            "let mut a = 0\n  let mut xs = [1, 2]\n  defer { println(a) }",
+            "(a, xs[1]) = { xs = [7]; (42, 9) }",
+            "0\n",
+        ),
+        (
+            "let mut a = 0\n  let mut xs = [1, 2]\n  let mut ys = [3]\n  let mut p = P { x: 4 }\n  defer { println(f\"{a} {xs} {ys} {p.x}\") }",
+            "(ys[0], p.x, xs[0], xs[1], a) = { (xs) = [7]; (8, 8, 8, 9, 42) }",
+            "0 [7] [3] 4\n",
+        ),
+        (
+            "let mut g = [[1, 2]]\n  let mut xs = [1, 2]\n  defer { println(f\"{g} {xs}\") }",
+            "(xs[0], g[0], g[0][1]) = (5, [6], 7)",
+            "[[1, 2]] [1, 2]\n",
+        ),
+        // Both containers can fail: the first keeps its value as well.
+        (
+            "let mut xs = [1, 2]\n  let mut ys = [1, 2]\n  defer { println(f\"{xs} {ys}\") }",
+            "(xs[0], ys[1]) = { xs = [3]; ys = [4]; (8, 9) }",
+            "[3] [4]\n",
+        ),
+    ] {
+        cli.source(&format!(
+            "struct P {{ x: Int }}\nfn main() effects {{ Console }} {{\n  {state}\n  {}\n}}\n",
+            step.replace("; ", "\n    ")
+        ));
+        stops(&cli, step, stdout, short);
+    }
+    // The order of the writes to one variable still decides its value.
+    cli.agree(
+        "struct P { x: Int }",
+        r#"  let mut a = 0
+  let mut xs = [1, 2]
+  let mut p = P { x: 1 }
+  (a, xs[1], p.x, xs[0], xs[1]) = { xs = [7, 7]
+    (42, 9, xs[0], 8, 6) }
+  println(f"{a} {xs} {p.x}")
+  let mut i0 = [1, 2]
+  (i0, i0[0]) = ([7, 8], 9)
+  println(i0)
+  let mut idx0 = [1, 2]
+  let mut stage_idx0 = [3, 4]
+  (idx0, stage_idx0, idx0[1], stage_idx0[0]) = ([5, 5], [6, 6], stage_idx0[0], idx0[1])
+  println(f"{idx0} {stage_idx0}")"#,
+        "42 [8, 6] 7\n[9, 8]\n[5, 3] [2, 6]\n",
     );
 }
 
@@ -1627,6 +1686,7 @@ fn h() -> Array[Int] { comptime { let a = [1, 2, 3]
 #[test]
 fn practical_syntax_diagnostics() {
     let cli = Cli::new();
+    let place = "expected a variable, field or element to assign";
     let twice =
         "is assigned twice in one simultaneous assignment; write each variable or field once";
     for (body, code, message, at) in [
@@ -1657,6 +1717,11 @@ fn practical_syntax_diagnostics() {
         ("((a, b), b) = ((2, 3), 3)", "SHK-P001", "", ""),
         ("(a, 1) = (2, 3)", "SHK-P001", "", ""),
         ("(a, b) += (1, 2)", "SHK-P001", "", ""),
+        ("((a, b)) += (10, 20)", "SHK-P001", place, "+="),
+        ("(((a, b))) -= (10, 20)", "SHK-P001", place, "-="),
+        ("((a, b)) = (1, 2)", "SHK-P001", place, "="),
+        ("((a), b) = (1, 2)", "SHK-P001", place, "="),
+        ("((xs)[0], b) = (1, 2)", "SHK-P001", place, "="),
         (
             "let z = xs[2..5]",
             "SHK-P001",
@@ -1920,5 +1985,158 @@ fn practical_syntax_guides() {
             fence(&rest, output).0,
             "{file}"
         );
+    }
+}
+
+/// The parts of a spread are not an array, so a value at the depth limit
+/// can be spread.
+#[test]
+fn array_spreads_add_no_depth() {
+    let cli = Cli::new();
+    let source = |n: usize| {
+        format!(
+            r#"enum L {{ Nil, Cons(Int, L) }}
+fn main() effects {{ Console }} {{
+  let mut m = L.Nil
+  for i in 0..<{n} {{ m = L.Cons(i, m) }}
+  let xs = [m]
+  println([..xs, ..xs].len())
+  println([m, ..xs, m].len())
+}}
+"#
+        )
+    };
+    // `xs` is exactly at the limit of 100,000 levels.
+    cli.source(&source(99_998));
+    for target in ["interpreter", "native", "js", "wasm-gc"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), "2\n3\n", "{target}");
+    }
+    // One more level fails where `xs` is made, as it does without a spread.
+    cli.source(&source(99_999));
+    for target in ["interpreter", "native", "js", "wasm-gc"] {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}");
+        assert!(error.contains("main.shiki:5:12"), "{target}: {error}");
+        assert!(error.contains("SHK-R005"), "{target}: {error}");
+    }
+}
+
+/// 1,024 parts of 4,194,304 items have 2^32 items, which is 0 in 32 bits.
+#[test]
+fn array_spreads_check_their_length() {
+    let cli = Cli::new();
+    let parts = ["..xs"; 1024].join(", ");
+    cli.source(&format!(
+        "fn main() effects {{ Console }} {{\n  let mut xs = [1]\n  for _ in 0..<22 {{ xs = [..xs, ..xs] }}\n  println(xs.len())\n  println([{parts}].len())\n}}\n"
+    ));
+    for target in ["js", "wasm-gc", "wasip2"] {
+        if target == "wasip2" && Command::new("wasmtime").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "4194304\n",
+            "{target}"
+        );
+        assert!(
+            error.contains("main.shiki:5:11: error[SHK-R005]: array length limit exceeded"),
+            "{target}: {error}"
+        );
+    }
+}
+
+/// A spread evaluates its elements from left to right, then makes one array.
+#[test]
+fn array_spreads_allocate_once() {
+    let cli = Cli::new();
+    // Each round doubles the array, so the results hold 2^18 - 2 words. A
+    // second copy of any of them would show.
+    cli.source(
+        "fn main() effects { Console } {\n  let mut xs = [0]\n  for _ in 0..<17 { xs = [..xs, ..xs] }\n  println(xs.len())\n}\n",
+    );
+    let out = text(cli.run(&["profile", "main.shiki"]));
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let bytes = report["allocations"]["run"]["bytes"].as_u64().unwrap();
+    let results = ((1 << 18) - 2) * 8;
+    assert!((results..results + 40_000).contains(&bytes), "{bytes}");
+
+    // On JS, count the arrays made with the length of the result, and the
+    // copies made through the usual methods.
+    cli.source(
+        r#"fn say[T](s: String, xs: Array[T]) -> Array[T] effects { Console } { println(s)
+  xs }
+fn main() effects { Console } {
+  let mut a = [1]
+  let mut f = [0.1]
+  for _ in 0..<10 { a = [..a, ..a] }
+  for _ in 0..<10 { f = [..f, ..f] }
+  let xs = [7, ..say("a", a), 8, ..say("b", a), ..say("c", [4, 5])]
+  println(f"{xs.len()} {xs[0]} {xs[1025]} {xs[2051]}")
+  let ys = [..say("d", f), 0.5, ..say("e", f)]
+  println(f"{ys.len()} {ys[1023]} {ys[1024]} {ys[2048]}")
+}
+"#,
+    );
+    let counter = r#"import { writeSync } from "node:fs";
+const made = {};
+const note = (kind, n) => { if (n === 2052 || n === 2049) made[kind + n] = (made[kind + n] ?? 0) + 1; };
+for (const name of ["Array", "Float64Array", "Float32Array"]) {
+  globalThis[name] = new Proxy(globalThis[name], {
+    construct(target, args, self) {
+      if (typeof args[0] === "number") note(name, args[0]);
+      return Reflect.construct(target, args, self === globalThis[name] ? target : self);
+    },
+  });
+}
+for (const name of ["concat", "flatMap", "flat"]) {
+  const method = Array.prototype[name];
+  Array.prototype[name] = function (...args) {
+    const out = method.apply(this, args);
+    note(name, out.length);
+    return out;
+  };
+}
+// The program runs in a worker, which loads this file again.
+process.on("exit", () => { if (Object.keys(made).length) writeSync(2, JSON.stringify(made)); });
+"#;
+    let module = cli.dir.path().join("out.mjs");
+    // `auto` compiles this program through Core. Others take the older
+    // generator, which reads the spread as a chain of `concat` calls.
+    for pipeline in ["auto", "legacy"] {
+        text(cli.run(&[
+            "build",
+            "main.shiki",
+            "--target",
+            "js",
+            "--pipeline",
+            pipeline,
+            "-o",
+            "out.mjs",
+        ]));
+        let program = fs::read_to_string(&module).unwrap();
+        fs::write(&module, format!("{counter}{program}")).unwrap();
+        let out = Command::new("node")
+            .current_dir(cli.dir.path())
+            .arg("out.mjs")
+            .output()
+            .unwrap();
+        let made = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            text(out),
+            "a\nb\nc\n2052 7 8 5\nd\ne\n2049 0.1 0.5 0.1\n",
+            "{pipeline}"
+        );
+        // `Array(2049)` is the empty target of the typed lanes.
+        assert_eq!(
+            made, r#"{"Array2052":1,"Float64Array2049":1,"Array2049":1}"#,
+            "{pipeline}"
+        );
+        // The older generator copies a chain with the runtime's `method`.
+        assert!(!program.contains(r#""concat", ["#), "{pipeline}");
     }
 }

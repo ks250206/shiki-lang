@@ -656,7 +656,8 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             return;
         }
         if i == super::intrinsic::Intrinsic::ArrayFlatten {
-            self.args_against(b, position, args, &[IrTy::Array(Box::new(ty.clone()))], r);
+            let params = vec![ty.clone(); args.len().max(1)];
+            self.args_against(b, position, args, &params, r);
             if !matches!(ty, IrTy::Array(_)) {
                 self.shape(r, "array", ty);
             }

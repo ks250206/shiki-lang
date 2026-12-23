@@ -2910,7 +2910,46 @@ impl Lower<'_> {
         Ok(out.join(", "))
     }
 
+    /// `a.concat(b).concat(c)` on arrays: evaluate the operands from left to
+    /// right, then allocate the result once. The host lowers `[..a, ..b, c]`
+    /// as this chain (ADR 0359).
+    fn concat_chain(&mut self, base: &Expr, last: &Expr, span: Span) -> Fallible<Option<String>> {
+        let mut operands = vec![last];
+        let mut root = base;
+        while !self.consuming.contains(&root.span)
+            && let ExprKind::Method(inner, name, args) = &root.kind
+            && name.text == "concat"
+            && let [arg] = args.as_slice()
+        {
+            operands.push(arg);
+            root = inner;
+        }
+        if operands.len() == 1
+            || self.checked.rewrite(root).is_some()
+            || !matches!(self.checked.type_at(root.span), Some(Ty::Array(_)))
+        {
+            return Ok(None);
+        }
+        operands.push(root);
+        let parts = operands
+            .into_iter()
+            .rev()
+            .map(|part| self.expr(part))
+            .collect::<Fallible<Vec<_>>>()?;
+        Ok(Some(format!(
+            "flattenArrays([{}], {})",
+            parts.join(", "),
+            site(span)
+        )))
+    }
+
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
+        if name.text == "concat"
+            && let [last] = args
+            && let Some(joined) = self.concat_chain(base, last, span)?
+        {
+            return Ok(joined);
+        }
         if name.text == "pop"
             && self.owned_pops.contains(&span)
             && let ExprKind::Var(n) = &base.kind

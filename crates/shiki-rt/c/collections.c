@@ -1458,14 +1458,16 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->u.len = n;
     return 0;
   }
-  // array.flatten (ADR 0359): add up the lengths, then allocate once.
+  // array.flatten (ADR 0359): each operand is one part. Add up the
+  // lengths, then allocate once. The parts are never put in an array, so
+  // the result is exactly as deep as its deepest part.
   case 260: {
     size_t total = 0, at = 0;
     Slot head = zero;
     int same = 1;
     U d = 1;
-    for (size_t i = 0; i < a.u.len; i++) {
-      Slot row = logical_field(a, i);
+    for (size_t i = 0; i < n; i++) {
+      Slot row = r[s->ids[i]];
       if (!row.u.len) continue;
       if (row.u.len > SIZE_MAX - total) goto oom;
       if (!total) head = row;
@@ -1489,8 +1491,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (packed) h->descriptor = head.owner->descriptor;
     else if (integer) h->descriptor = integer;
     else if (real) h->descriptor = item.kind == FLOAT32 ? f32_lanes : wide_lanes;
-    for (size_t i = 0; i < a.u.len; i++) {
-      Slot row = logical_field(a, i);
+    for (size_t i = 0; i < n; i++) {
+      Slot row = r[s->ids[i]];
       if (packed) {
         if (row.u.len) rt_copy(f->counts, (char *)h->fields + at * width, row.ptr, row.u.len * width);
         at += row.u.len;

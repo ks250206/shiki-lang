@@ -1658,6 +1658,18 @@ fn assignment(w: String) -> Bool {
   }
 }
 
+// Whether redundant parentheses hide a tuple: `((a, b))`.
+fn grouped_tuple(nodes: Array[Node]) -> Bool {
+  let mut i = nodes.len() - 1
+  while i > 0 && nodes[i].tag == "" { i -= 1 }
+  i + 1 < nodes.len() && nodes[i].tag == "Tuple"
+}
+
+// Whether the statement `a..` begins with `(x, y) =`.
+fn tuple_assignment(p: Input, a: Int) -> Bool {
+  p.w[a] == "(" && p.close[a] + 1 < p.w.len() && p.w[p.close[a] + 1] == "=" && segments(p, a).len() > 1
+}
+
 // ADR 0359. Whether the tuple at `a` lists two or more places to assign.
 fn places(p: Input, nodes: Array[Node], a: Int) -> Bool {
   let stop = p.close[a]
@@ -1667,7 +1679,8 @@ fn places(p: Input, nodes: Array[Node], a: Int) -> Bool {
     let end = until(p, i, stop, [","])
     let mut root = ""
     for n in nodes { if n.start >= p.ts[i].start && n.span_end <= p.ts[end - 1].end { root = n.tag } }
-    if !root.starts_with("Var ") && !root.starts_with("Field ") && root != "Index" {
+    // A place starts with its variable, without parentheses.
+    if p.w[i] == "(" || !root.starts_with("Var ") && !root.starts_with("Field ") && root != "Index" {
       return false
     }
     count += 1
@@ -1795,7 +1808,7 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
           if !value.nodes.is_empty() {
             let last = value.nodes[value.nodes.len() - 1].tag
             let several = p.w[i] == "=" && last == "Tuple" && places(p, value.nodes, start)
-            if !several && !last.starts_with("Var ") && !last.starts_with("Field ") && last != "Index" && last != "" { issue = Some(error(p.ts[i], "expected a variable, field or element to assign")) }
+            if !several && !last.starts_with("Var ") && !last.starts_with("Field ") && last != "Index" && last != "" || grouped_tuple(value.nodes) { issue = Some(error(p.ts[i], "expected a variable, field or element to assign")) }
           }
           stmt = true
           let head = nl(p, i + 1)
@@ -3991,6 +4004,8 @@ fn place_of(previous: Array[Expr], root: Int) -> Array[Expr] {
 
 struct Target { read: Int, place: Int, path: String }
 
+const STAGE: String = "@stage_"
+
 fn path_root(path: String) -> String { path.split(".")[0] }
 
 // The fields and `[` of the place between `a` and `b`, and where it ends.
@@ -4029,8 +4044,9 @@ fn staged(p: Input, a: Int, b: Int) -> Array[String] {
         let (_, end) = steps_of(p, i, b)
         unsafe_write = unsafe_write || end < b && assignment(p.w[end])
       }
-      if p.w[i] == "(" && p.w[p.close[i] + 1] == "=" {
-        unsafe_write = unsafe_write || segments(p, i).iter().any(fn(s: (Int, Int)) { p.w[s.0] == root })
+      if p.w[i] == "(" {
+        let (_, end) = steps_of(p, p.close[i], b)
+        if end < b && assignment(p.w[end]) { unsafe_write = unsafe_write || p.w[i..<p.close[i]].contains(root) }
       }
     }
     if unsafe_write { out = out.push(root) }
@@ -4041,14 +4057,17 @@ fn staged(p: Input, a: Int, b: Int) -> Array[String] {
 // ADR 0359. `(a, xs[i]) = (x, y)` evaluates into hidden bindings, then
 // writes the places in order:
 //
-//   { let @i = i; let @0 = x; let @1 = y; a = @0; xs[@i] = @1 }
+//   { let @idx0 = i; let @0 = x; let @1 = y; a = @0; xs[@idx0] = @1 }
 //
 // Two operators exist only here. `place @like value` is the value checked
 // against the type of the place, which is not read. `xs @index i` is the
 // index after a bounds check against `xs`.
 //
 // An index is valid when it is evaluated, but a write to a `staged`
-// variable can still fail. Those writes go to a copy, stored at the end.
+// variable can still fail. Those writes go first, to a copy `@stage_xs`.
+// Once all of them succeeded, the copies are stored and the other places
+// written, so a failed statement assigns nothing. Places of one variable
+// keep their order. No other generated name starts with `@stage_`.
 fn assign_all(previous: Array[Expr], extent: Span, left: Int, right: Int, staged: Array[String]) -> Result[Array[Expr], Diagnostic] {
   let mut arena = previous
   let mut steps: Array[Int] = []
@@ -4075,7 +4094,7 @@ fn assign_all(previous: Array[Expr], extent: Span, left: Int, right: Int, staged
         _ => {
           fixed = false
           let at = arena[e.children[1]].span
-          let key = Name { text: "@i" + steps.len().to_string(), span: point(at.start) }
+          let key = Name { text: "@idx" + steps.len().to_string(), span: point(at.start) }
           let use_at = point(at.end)
           arena = arena.push(Expr { span: use_at, kind: Syntax.Expr(ExprKind.Binary("@index")), children: e.children })
           steps = steps.push(arena.len())
@@ -4093,7 +4112,7 @@ fn assign_all(previous: Array[Expr], extent: Span, left: Int, right: Int, staged
     let mut place = root
     if staged.contains(path_root(path)) {
       let origin = arena[root].span
-      let key = Name { text: "@" + path_root(path), span: Span { start: origin.start, end: extent.end } }
+      let key = Name { text: STAGE + path_root(path), span: Span { start: origin.start, end: extent.end } }
       if !copies.contains_key(key.text) { copies = copies.insert(key.text, root) }
       place = arena.len()
       arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
@@ -4136,19 +4155,23 @@ fn assign_all(previous: Array[Expr], extent: Span, left: Int, right: Int, staged
     steps = steps.push(arena.len())
     arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Let(key, false, true)), children: [root] })
   }
-  for (i, t) in targets.iter().enumerate() {
-    let at = arena[t.read].span
-    arena = place_of(arena, t.place)
-    arena = arena.push(Expr { span: point(at.end), kind: Syntax.Expr(ExprKind.Var(Name { span: point(at.end), ..names[i] })), children: [] })
-    steps = steps.push(arena.len())
-    arena = arena.push(Expr { span: at, kind: Syntax.Stmt(Statement.Assign("=")), children: [t.place, arena.len() - 1] })
-  }
-  for (text, root) in copies.iter() {
-    let key = Name { text, span: Span { start: arena[root].span.start, end: extent.end } }
-    arena = arena.push(arena[root])
-    arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
-    steps = steps.push(arena.len())
-    arena = arena.push(Expr { span: arena[root].span, kind: Syntax.Stmt(Statement.Assign("=")), children: [arena.len() - 2, arena.len() - 1] })
+  for first in [true, false] {
+    for (i, t) in targets.iter().enumerate() {
+      if staged.contains(path_root(t.path)) != first { continue }
+      let at = arena[t.read].span
+      arena = place_of(arena, t.place)
+      arena = arena.push(Expr { span: point(at.end), kind: Syntax.Expr(ExprKind.Var(Name { span: point(at.end), ..names[i] })), children: [] })
+      steps = steps.push(arena.len())
+      arena = arena.push(Expr { span: at, kind: Syntax.Stmt(Statement.Assign("=")), children: [t.place, arena.len() - 1] })
+    }
+    if !first { break }
+    for (text, root) in copies.iter() {
+      let key = Name { text, span: Span { start: arena[root].span.start, end: extent.end } }
+      arena = arena.push(arena[root])
+      arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+      steps = steps.push(arena.len())
+      arena = arena.push(Expr { span: arena[root].span, kind: Syntax.Stmt(Statement.Assign("=")), children: [arena.len() - 2, arena.len() - 1] })
+    }
   }
   Ok(arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Block), children: steps }))
 }
@@ -4607,6 +4630,9 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     }
     if n.kind == "Statement" && children.len() == 2 && match kind { Syntax.Stmt(Statement.Assign(_)) => true, _ => false } {
       if arena[children[0]].kind == Syntax.Expr(ExprKind.Tuple) {
+        if !tuple_assignment(p, a) {
+          return Err(Diagnostic { code: "SHK-P001", start: arena[children[0]].span.start, end: arena[children[0]].span.end, message: "expected a variable, field or element to assign" })
+        }
         arena = assign_all(arena, Span { start: n.start, end: n.span_end }, children[0], children[1], staged(p, a, b))?
         children = [arena.len() - 1]
         kind = Syntax.Stmt(Statement.Discard)
@@ -5821,11 +5847,13 @@ fn host_assign(start: Host, a: Int, b: Int) -> Host {
   } else { out += "let (" + names.join(", ") + ") = " + tokens_text(h, values, b) + "; " }
   let copied = staged(p, a, b)
   for root in copied { out += "let mut " + h.prefix + "_" + root + " = " + root + "; " }
+  let mut direct = ""
   for (n, place) in places.iter().enumerate() {
-    let root = p.w[segments(p, a)[n].0]
-    out += (if copied.contains(root) { h.prefix + "_" } else { "" }) + place + " = " + names[n] + "; "
+    let write = place + " = " + names[n] + "; "
+    if copied.contains(p.w[segments(p, a)[n].0]) { out += h.prefix + "_" + write } else { direct += write }
   }
   for root in copied { out += root + " = " + h.prefix + "_" + root + "; " }
+  out += direct
   rewrite(h, a, b, out, "}")
 }
 
@@ -5889,7 +5917,7 @@ pub fn host_syntax(source: String) -> Result[String, Diagnostic] {
     let mut b = index(p, n.end)
     while b > a && p.w[b - 1] == "\n" { b -= 1 }
     if b <= a { continue }
-    if n.kind == "Statement" && p.w[a] == "(" && p.w[p.close[a] + 1] == "=" {
+    if n.kind == "Statement" && tuple_assignment(p, a) {
       h = host_assign(h, a, b)
     } else if n.kind == "Expression" && p.w[b - 1] == "]" && p.open[b - 1] > a {
       let open = p.open[b - 1]

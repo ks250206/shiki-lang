@@ -1721,6 +1721,23 @@ impl Value {
         Ok(())
     }
 
+    /// Join checked arrays with one allocation (ADR 0359). The result is as
+    /// deep as its deepest part, so it needs no depth check.
+    pub fn join_arrays(parts: Vec<Value>) -> Value {
+        let mut deepest = 0;
+        let buffers = parts
+            .into_iter()
+            .map(|part| {
+                let Self::Array(buffer, depth) = part else {
+                    unreachable!("checked concat argument")
+                };
+                deepest = deepest.max(depth);
+                buffer
+            })
+            .collect();
+        Self::Array(crate::array::Buffer::join(buffers), deepest)
+    }
+
     /// `xs = xs.insert(i, v)` on the variable's own storage (ADR 0127): the
     /// buffer is copied only when another value shares it, so appending at
     /// the end in a loop is amortized O(1). The array is unchanged when the

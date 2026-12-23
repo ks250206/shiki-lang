@@ -163,3 +163,39 @@ fn main() effects { Console } {
     assert_eq!(out, "200000\n");
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
+
+/// An array spread runs as `a.concat(b).concat(c)` (ADR 0359). The operands
+/// are evaluated from left to right before the one result is made.
+#[test]
+fn concat_chains_keep_their_order_and_meaning() {
+    let out = run(r#"
+struct Log { text: String }
+impl Log {
+  fn concat(self: Self, other: Log) -> Log effects { Console } {
+    println(self.text + "+" + other.text)
+    Log { text: self.text + other.text }
+  }
+}
+fn say(s: String, xs: Array[Int]) -> Array[Int] effects { Console } { println(s)
+  xs }
+fn main() effects { Console } {
+  println(say("a", [1]).concat(say("b", [2, 3])).concat(say("c", [])).concat(say("d", [4])))
+  let xs = [1, 2]
+  println(xs.concat(xs).concat(xs))
+  let mut ys = [1]
+  println(ys.concat({ ys = [7, 7]
+    [2] }).concat(ys))
+  for _ in 0..<3 { ys = ys.concat(ys).concat([9]) }
+  println(ys.len())
+  println(Log { text: "x" }.concat(Log { text: "y" }).concat(Log { text: "z" }).text)
+  println(["a"].concat(["b"]).concat(["c"]))
+  println([Some(1)].concat([None]).concat([Some(2)]))
+  println([0.5].concat([1.25]).concat([0.1]))
+}
+"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "a\nb\nc\nd\n[1, 2, 3, 4]\n[1, 2, 1, 2, 1, 2]\n[1, 2, 7, 7]\n23\nx+y\nxy+z\nxyz\n[\"a\", \"b\", \"c\"]\n[Some(1), None, Some(2)]\n[0.5, 1.25, 0.1]\n"
+    );
+}

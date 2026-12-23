@@ -1374,7 +1374,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         }
       }
       if name == "array.flatten" {
-        return Ok(flatten(b, xs[0], ty))
+        return Ok(flatten(b, xs, d))
       }
       if name == "value.nests" {
         let t = local_ty(b, xs[0])
@@ -2552,27 +2552,44 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
   b
 }
 
-// Sum the lengths, allocate once, then copy each row.
-fn flatten(start: Body, rows: Int, ty: ir.Ty) -> Body {
+// The longest array: 8-byte elements in a 32-bit byte size. Engines with a
+// lower limit trap in `array.new_default` before they allocate.
+const ARRAY_LIMIT: Int = 536870911
+
+// Join `parts`. Add their lengths as 64-bit numbers, which cannot wrap,
+// check the sum, allocate once, then copy each part.
+fn flatten(start: Body, parts: Array[Int], d: ir.Definition) -> Body {
+  let dst = slot(start, d.id)
   let mut b = start
-  let t = index_of(b.t, ty)
-  let outer = local_ty(b, rows)
-  let name = "array.flatten:" + index_of(b.t, outer).to_string()
-  let mut id = b.x.named.get(name).unwrap_or(-1)
-  if id < 0 {
-    let item = value_of(b.t, ty)
-    let (x, sig) = add_type(b.x, func_type([value_of(b.t, outer)], [item]))
-    let size = raw_get(1)
-    let row = raw_get(3).concat(AS_NON_NULL)
-    let out = raw_get(4).concat(AS_NON_NULL)
-    let head = flat([i32c(0), lset(1), i32c(0), lset(2), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(index_of(b.t, outer)), lset(3)])
-    let tail = flat([size, row, ARRAY_LEN, I32_ADD, lset(1), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END])
-    let code = flat([head, tail, size, array_new_default(t), lset(4), head, out, size, row, i32c(0), row, ARRAY_LEN, copy_elements(b, t), tail, out, END])
-    let (next, index) = add_helper(x, sig, [(2, Val.I32), (2, nullable(item))], code)
-    id = index
-    b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
+  let t = index_of(b.t, d.ty)
+  // `(at, out, part) -> at + part.len`
+  let name = "array.append:" + t.to_string()
+  let mut append = b.x.named.get(name).unwrap_or(-1)
+  if append < 0 {
+    let item = value_of(b.t, d.ty)
+    let (x, sig) = add_type(b.x, func_type([Val.I32, item, item], [Val.I32]))
+    let len = raw_get(2).concat(ARRAY_LEN)
+    let code = flat([raw_get(1), raw_get(0), raw_get(2), i32c(0), len, copy_elements(b, t), raw_get(0), len, I32_ADD, END])
+    let (next, index) = add_helper(x, sig, [], code)
+    append = index
+    b = Body { x: Extra { named: next.named.insert(name, append), ..next }, ..b }
   }
-  put(get(b, rows), [call(id)])
+  // The length, or -1 above the limit.
+  let mut size = b.x.named.get("array.size").unwrap_or(-1)
+  if size < 0 {
+    let (x, sig) = add_type(b.x, func_type([Val.I64], [Val.I32]))
+    let (next, index) = add_helper(x, sig, [], flat([raw_get(0), i64c(ARRAY_LIMIT), I64_GT_U, IF_I32, i32c(-1), ELSE, raw_get(0), I32_WRAP, END, END]))
+    size = index
+    b = Body { x: Extra { named: next.named.insert("array.size", size), ..next }, ..b }
+  }
+  b = put(b, [i64c(0)])
+  for part in parts { b = put(get(b, part), [ARRAY_LEN, I64_EXTEND_U, I64_ADD]) }
+  let len = b.pc + 2
+  b = put(b, [call(size), ltee(len), i32c(-1), I32_EQ, IF])
+  b = put(trap(b, d.span, "SHK-R005", "array length limit exceeded"), [END])
+  b = put(lget(b, len), [array_new_default(t), lset(dst), i32c(0)])
+  for part in parts { b = put(get(lget(b, dst), part), [call(append)]) }
+  lget(put(b, [DROP]), dst)
 }
 
 fn copy_op(start: Body, o: ir.Op, x: Int, dst: Int, d: ir.Definition) -> Body {
