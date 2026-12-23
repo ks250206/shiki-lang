@@ -88,6 +88,9 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     print(lexer.host_source(source).map_err(fn(d) { d.message })?)
     return Ok(())
   }
+  if stage == "format-host" {
+    return await cli.format_request()
+  }
   if stage == "prepare-host" {
     return await cli.host_request()
   }

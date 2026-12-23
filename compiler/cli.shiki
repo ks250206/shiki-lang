@@ -168,6 +168,12 @@ async fn prepare_host(sources: Array[(String, String)], normalized: Array[(Strin
   Ok(changed)
 }
 
+// Format one editor buffer that the host's own formatter cannot parse.
+pub async fn format_request() -> Result[Unit, String] effects { Async, FileSystem } {
+  let input = await Fs.list("\0host-input")?
+  await Fs.write_text("\0host-diagnostics", fmt.format_source(input[0]).unwrap_or(""))
+}
+
 // The host supplies a single in-memory snapshot, including editor buffers.
 pub async fn host_request() -> Result[Unit, String] effects { Async, FileSystem } {
   let input = await Fs.list("\0host-input")?
