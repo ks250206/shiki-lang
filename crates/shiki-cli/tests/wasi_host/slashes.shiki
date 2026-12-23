@@ -1,0 +1,37 @@
+async fn main() effects { Async, Console, FileSystem } {
+  for p in ["f.txt/", "f.txt//", "f.txt/.", "d/g.txt/", "d", "d/", "d//", "d/.", "none/", "none/.", "none/x/", "./"] {
+    println(format("== {}", p))
+    println(await Fs.exists(p))
+    match await Fs.metadata(p) {
+      Ok(m) => println(m.kind),
+      Err(e) => println(e),
+    }
+    println(await Fs.read_text(p))
+    println(await Fs.read_bytes(p))
+    println(await Fs.list(p))
+    match await Fs.open_reader(p) {
+      Ok(_) => println("reader"),
+      Err(e) => println(e),
+    }
+    match await Fs.lines(p) {
+      Ok(_) => println("lines"),
+      Err(e) => println(e),
+    }
+    println(await Fs.append_text(p, "x"))
+    match await Fs.append_writer(p) {
+      Ok(_) => println("writer"),
+      Err(e) => println(e),
+    }
+  }
+  println(await Fs.replace_text("f.txt/", "x"))
+  println(await Fs.replace_text("f.txt/.", "x"))
+  println(await Fs.remove("f.txt/"))
+  println(await Fs.rename("f.txt/", "q"))
+  for to in ["lines/", "new/", "d/", "none/x/", "lines/x/"] { println(await Fs.rename("six", to)) }
+  println(await Fs.create_dir("e/"))
+  println(await Fs.create_dir("e/"))
+  println(await Fs.rename("e/", "h/"))
+  println(await Fs.remove("d/"))
+  println(await Fs.remove("h/"))
+  println(await Fs.exists("h"))
+}

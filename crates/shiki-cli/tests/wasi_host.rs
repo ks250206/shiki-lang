@@ -369,6 +369,55 @@ fn paths_cannot_leave_the_root() {
     }
 }
 
+/// A trailing `/` or `/.` asks for a directory, for every operation.
+#[test]
+fn trailing_slashes_ask_for_a_directory() {
+    let policy = r#"{"files":{"root":"root","allow":["read","create","modify"]}}"#;
+    for guest in guests() {
+        let source = include_str!("wasi_host/slashes.shiki");
+        let (out, dir) = parity(&guest, source, policy, "");
+        let text = String::from_utf8(success(out).stdout).unwrap();
+        assert!(
+            text.replace("\r\n", "\n").starts_with(
+                "== f.txt/\nErr(\"not a directory: f.txt/\")\nnot a directory: f.txt/\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(fs::read(dir.join("root/six")).unwrap(), b"123456");
+        assert!(!dir.join("root/new").exists());
+    }
+}
+
+/// It also follows a link to that directory, but not out of the root.
+#[cfg(unix)]
+#[test]
+fn trailing_slashes_follow_links_inside_the_root() {
+    let policy = r#"{"files":{"root":"root","allow":["read","create","modify"]}}"#;
+    for guest in guests() {
+        let outputs = TARGETS.map(|target| {
+            let source = include_str!("wasi_host/link_slashes.shiki");
+            let dir = prepare(&guest, target, source, policy);
+            link(&dir);
+            for (from, to) in [("real/kept", "root/kept"), ("nowhere", "root/gone")] {
+                std::os::unix::fs::symlink(from, dir.join(to)).unwrap();
+            }
+            let mut cmd = command(&guest, &dir, "run", target);
+            let out = success(cmd.args(["--policy", "policy.json"]).output().unwrap());
+            assert_eq!(fs::read(dir.join("root/real/kept")).unwrap(), b"kept");
+            assert!(dir.join("root/in").is_symlink());
+            String::from_utf8(out.stdout).unwrap()
+        });
+        assert!(!outputs[0].contains("TOP"), "{}", outputs[0]);
+        assert!(
+            outputs[0].contains("== in/\nOk(true)\ndirectory\n"),
+            "{}",
+            outputs[0]
+        );
+        assert_eq!(outputs[0], outputs[1]);
+        assert_eq!(outputs[0], outputs[2]);
+    }
+}
+
 /// `shiki bench` checks the policy for the target it runs, before it compiles.
 #[test]
 fn benchmark_policies_are_checked_for_their_target() {

@@ -53,6 +53,67 @@ println(await Fs.read_bytes("new.bin"))"#,
     assert_eq!(names, ["new.bin"]);
 }
 
+/// ADR 0358: a trailing `/` or `/.` asks for a directory on every host.
+#[test]
+fn a_trailing_slash_asks_for_a_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(work.join("d")).unwrap();
+    std::fs::write(work.join("f"), "f").unwrap();
+    std::fs::write(work.join("d/g"), "g").unwrap();
+    let all = json!({"files": {"root": "work", "allow": ["read", "create", "modify"]}});
+    let out = run(
+        tmp.path(),
+        r#"for p in ["f/", "f//", "f/.", "d/g/"] {
+  println(await Fs.exists(p))
+  println((await Fs.metadata(p)).is_err())
+  println(await Fs.read_text(p))
+  println(await Fs.append_text(p, "x"))
+}
+for p in ["d", "d/", "d//", "d/."] {
+  println((await Fs.exists(p), (await Fs.metadata(p)).unwrap().kind, await Fs.list(p)))
+}
+println((await Fs.exists("none/"), await Fs.exists("none/x/")))
+println(await Fs.remove("f/"))
+println(await Fs.rename("f", "new/"))
+println(await Fs.rename("f", "none/x/"))
+println(await Fs.create_dir("e"))
+println(await Fs.remove("e/"))
+println((await Fs.exists("e"), await Fs.read_text("f")))"#,
+        all.clone(),
+    )
+    .unwrap();
+    let mut expected = String::new();
+    for p in ["f/", "f//", "f/.", "d/g/"] {
+        let refused = format!("Err(\"not a directory: {p}\")\n");
+        expected += &format!("{refused}true\n{refused}{refused}");
+    }
+    expected += &"(Ok(true), \"directory\", Ok([\"g\"]))\n".repeat(4);
+    expected += "(Ok(false), Ok(false))\nErr(\"not a directory: f/\")\n";
+    expected += "Err(\"not a directory: f\")\nErr(\"file not found: f\")\n";
+    expected += "Ok(())\nOk(())\n(Ok(false), Ok(\"f\"))\n";
+    assert_eq!(out, expected);
+
+    #[cfg(unix)]
+    {
+        for (from, to) in [("d", "ld"), ("f", "lf"), ("gone", "dangling")] {
+            std::os::unix::fs::symlink(from, work.join(to)).unwrap();
+        }
+        let out = run(
+            tmp.path(),
+            r#"println(((await Fs.metadata("ld")).unwrap().kind, (await Fs.metadata("ld/")).unwrap().kind))
+println((await Fs.exists("lf"), await Fs.exists("lf/")))
+println((await Fs.exists("dangling"), await Fs.exists("dangling/")))"#,
+            all,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "(\"symlink\", \"directory\")\n(Ok(true), Err(\"not a directory: lf/\"))\n(Ok(true), Ok(false))\n"
+        );
+    }
+}
+
 #[test]
 fn permissions_are_separate_within_one_root() {
     let tmp = tempfile::tempdir().unwrap();

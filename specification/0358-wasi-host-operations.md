@@ -126,6 +126,10 @@ backslash, a colon or a NUL, on every host. Preopens confine what remains:
   target of a directory link that stays inside the root. Reading, appending or replacing a
   link is `expected a regular file`, creating over one is
   `file already exists`, and `Fs.metadata` reports `symlink`.
+* A trailing `/` or `/.` asks for a directory. On a file it is
+  `not a directory`, also for `Fs.exists` and for renaming a file to such a
+  name. It follows a link to a directory inside the root, so `Fs.metadata`
+  reports `directory` there.
 * On Windows a directory junction behaves like a link, except that Wasmtime
   does not follow it even if its target is inside the root.
 * A temporary area that is a link out of the root is `permission denied`.

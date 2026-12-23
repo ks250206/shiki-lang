@@ -1,0 +1,14 @@
+async fn main() effects { Async, Console, FileSystem } {
+  for p in ["in", "in/", "in/.", "file/", "kept", "kept/", "gone", "gone/", "out/", "out/secret/"] {
+    println(format("== {}", p))
+    println(await Fs.exists(p))
+    match await Fs.metadata(p) {
+      Ok(m) => println(m.kind),
+      Err(e) => println(e),
+    }
+    println(await Fs.read_text(p))
+    println(await Fs.append_text(p, "x"))
+  }
+  println(await Fs.remove("in/"))
+  println(await Fs.rename("in/", "moved"))
+}

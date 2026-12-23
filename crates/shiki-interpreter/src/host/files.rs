@@ -3,7 +3,7 @@
 use super::{Error, Literal, Result, Span, Value, int, string, text};
 use crate::codec::Dialect;
 use crate::standard::{self, TextEncoding};
-use cap_std::fs::{Dir, File, OpenOptions};
+use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
@@ -101,6 +101,25 @@ fn name_part<'a>(value: &'a str, what: &str, limit: usize) -> Result<&'a str> {
         .into());
     }
     Ok(value)
+}
+
+/// The metadata of an entry, without following a link in the last component.
+/// A trailing `/` or `/.` asks for a directory and follows a link to one, as
+/// in POSIX and WASI. `Dir::symlink_metadata` drops it from a single name on
+/// Linux and would accept a file (ADR 0358).
+fn inspect(dir: &Dir, path: &Path) -> std::io::Result<Metadata> {
+    let directory = path
+        .to_str()
+        .is_some_and(|s| s.ends_with('/') || s.ends_with("/."));
+    if !directory {
+        return dir.symlink_metadata(path);
+    }
+    let meta = dir.metadata(path)?;
+    if meta.is_dir() {
+        Ok(meta)
+    } else {
+        Err(std::io::ErrorKind::NotADirectory.into())
+    }
 }
 
 // Remove an entry without following symbolic links. A missing entry counts
@@ -590,7 +609,7 @@ impl Files {
             });
         }
         // The replacement keeps the permissions of the file it replaces.
-        let permissions = match modify.symlink_metadata(path) {
+        let permissions = match inspect(modify, path) {
             Ok(meta) if meta.is_file() => Some(meta.permissions()),
             Ok(_) => return Err("expected a regular file".into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -673,7 +692,7 @@ impl Files {
         let path = relative(text(&args[0]))?;
         match name {
             "Fs.exists" => {
-                let found = match dir.symlink_metadata(path) {
+                let found = match inspect(dir, path) {
                     Ok(_) => true,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                     Err(e) => return Err(e.into()),
@@ -681,7 +700,7 @@ impl Files {
                 return Ok(Value::Lit(Literal::Bool(found)));
             }
             "Fs.metadata" => {
-                let meta = dir.symlink_metadata(path)?;
+                let meta = inspect(dir, path)?;
                 let kind = if meta.is_file() {
                     "file"
                 } else if meta.is_dir() {
@@ -712,7 +731,7 @@ impl Files {
                 if path.file_name().is_none() {
                     return Err("cannot modify the granted root".into());
                 }
-                let meta = dir.symlink_metadata(path)?;
+                let meta = inspect(dir, path)?;
                 if !meta.is_dir() && !meta.is_file() {
                     return Err("expected a regular file or directory".into());
                 }
@@ -722,9 +741,24 @@ impl Files {
                         if destination.file_name().is_none() {
                             return Err("cannot modify the granted root".into());
                         }
+                        // Only a directory can take a name with a trailing `/`.
+                        // A missing parent is reported first, as by the host.
+                        if !meta.is_dir() && text(&args[1]).ends_with('/') {
+                            if let Some(parent) = destination.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                dir.metadata(parent)?;
+                            }
+                            return Err(
+                                std::io::Error::from(std::io::ErrorKind::NotADirectory).into()
+                            );
+                        }
                         dir.rename(path, dir, destination)?;
                     }
-                    "Fs.remove" if meta.is_dir() => dir.remove_dir(path)?,
+                    // `Dir::remove_dir` rejects a trailing `/`.
+                    "Fs.remove" if meta.is_dir() => {
+                        dir.remove_dir(text(&args[0]).trim_end_matches('/'))?;
+                    }
                     "Fs.remove" => dir.remove_file(path)?,
                     _ => {
                         if !meta.is_file() {
@@ -746,7 +780,7 @@ impl Files {
                 if path.file_name().is_none() {
                     return Err("cannot modify the granted root".into());
                 }
-                if !dir.symlink_metadata(path)?.is_file() {
+                if !inspect(dir, path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
                 let file = dir.open_with(path, OpenOptions::new().append(true))?;
@@ -761,7 +795,7 @@ impl Files {
                 return Ok(super::io::Writer::handle(file, false, limit));
             }
             "Fs.read_text" | "Fs.read_bytes" | "Fs.lines" | "Fs.csv" | "Fs.open_reader" => {
-                if !dir.symlink_metadata(path)?.is_file() {
+                if !inspect(dir, path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
                 let file = dir.open(path)?;
