@@ -1023,16 +1023,29 @@ if (isMainThread && mb) {
   new Worker(new URL(import.meta.url), { workerData: args, resourceLimits: { stackSizeMb: mb } })
     .on("exit", code => { process.exitCode = code; });
 } else {
+  // The loop of `backend/wasmgc.js`: a pipe can take only a part of the text.
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  const write = (fd, text) => {
+    const bytes = Buffer.from(text);
+    for (let at = 0; at < bytes.length; ) {
+      try {
+        at += fs.writeSync(fd, bytes, at);
+      } catch (e) {
+        if (e.code !== "EAGAIN") throw e;
+        Atomics.wait(wait, 0, 0, 1);
+      }
+    }
+  };
   const { run } = await import(args[0]);
   const r = await run(fs.readFileSync(args[1]), {
     ...(mb ? { stackSize: (mb - 1) << 20 } : {}),
-    stdout: t => fs.writeSync(1, t),
-    stderr: t => fs.writeSync(2, t),
+    stdout: t => write(1, t),
+    stderr: t => write(2, t),
   });
   if (!r.ok) {
     const [, , start, , code, message] = r.trap[0];
     const lines = fs.readFileSync("main.shiki", "utf8").slice(0, start).split("\n");
-    fs.writeSync(2, `main.shiki:${lines.length}:${lines.at(-1).length + 1}: error[${code}]: ${message}\n`);
+    write(2, `main.shiki:${lines.length}:${lines.at(-1).length + 1}: error[${code}]: ${message}\n`);
     process.exitCode = 1;
   }
 }
