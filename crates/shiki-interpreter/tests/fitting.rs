@@ -355,15 +355,17 @@ fn main() effects { Console } {
     }
   }
   println(fit(1.0e-12, 1.0e-18).map(fn(f: numeric.CurveFit) { f.params }))
-  // Conflicting tight observations leave a large residual.
+  // Conflicting tight observations leave a residual so large that the cost
+  // does not show the other parameter.
   let heavy = numeric.FitOptions { sigma: [1.0e-12, 1.0e-12, 1.0, 1.0], ..numeric.fit_options(2) }
-  println(numeric.curve_fit_with(mixed, [0.0, 0.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.1], [1.0, 0.1], heavy).is_err())
+  let p = numeric.curve_fit_with(mixed, [0.0, 0.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.1], [1.0, 0.1], heavy).unwrap().params
+  assert (p[0] - 1.5).abs() < 1.0e-12 && (p[1] - 1.05.sqrt()).abs() < 1.0e-9
 }
 "#,
     );
     assert_eq!(
         out,
-        "Err(\"fit did not converge: no step reduces the residuals after 19 iterations\")\ntrue\n"
+        "Err(\"fit did not converge: no step reduces the residuals after 19 iterations\")\n"
     );
 }
 
@@ -385,6 +387,60 @@ fn main() {{
   // Parameters without influence do not prevent convergence.
   let unused = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] - 3.1, 0.7 * p[0] - 0.7 * 3.1]) }}, [2.0, 0.9])
   assert unused.converged && close(unused.values, [3.1, 0.9], 1.0e-14)
+}}
+"#
+    ));
+}
+
+/// Near an optimum at zero every step is as large as the parameter, and a
+/// residual that cannot vanish hides the parameter from the rounded cost.
+#[test]
+fn zero_optima_converge_beside_an_irreducible_residual() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  for start in [1.0, -3.0, 1.0e6, 1.0e-3, 1.0e-9, 1.0e-20, 0.0] {{
+    let slope = numeric.curve_fit(fn(t: F64, p: Array[F64]) {{ t * p[0] }}, [0.0, 1.0], [1.0, 0.0], [start]).unwrap()
+    assert close(slope.params, [0.0], 1.0e-12) && slope.chi_square == 1.0
+    let two = numeric.curve_fit(fn(t: F64, p: Array[F64]) {{ if t < 2.0 {{ t * p[0] }} else {{ p[1] }} }}, [0.0, 1.0, 2.0, 3.0], [1.0, 0.0, 2.0, 2.0], [start, 1.0]).unwrap()
+    assert close(two.params, [0.0, 2.0], 1.0e-12)
+    for floor in [1.0, 1.0e8] {{
+      let single = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0]]) }}, [start])
+      assert single.converged && close(single.values, [0.0], 1.0e-12)
+      let pair = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0], p[1] - 2.0]) }}, [start, 1.0])
+      assert pair.converged && close(pair.values, [0.0, 2.0], 1.0e-12)
+    }}
+    let noisy = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0], p[1] - 2.0, p[1] - 2.1]) }}, [start, 1.0])
+    assert noisy.converged && close(noisy.values, [0.0, 2.05], 1.0e-12)
+    let tiny = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, 1.0e18 * p[0] - 1.0]) }}, [start * 1.0e-18])
+    assert tiny.converged && close(tiny.values, [1.0e-18], 1.0e-28)
+    // A degenerate optimum: the steps shrink with the parameter.
+    let square = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, p[0] * p[0]]) }}, [start])
+    assert square.converged && close(square.values, [0.0], 1.0e-9 * start.abs() + 1.0e-4)
+  }}
+  // One step from here is far from enough: 5 is not reached at once.
+  let far = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0e10, p[0] - 5.0]) }}, [0.0])
+  assert far.converged && close(far.values, [5.0], 1.0e-9)
+}}
+"#
+    ));
+}
+
+/// The same residual must not turn a parameter that drifts to infinity into
+/// a converged one, wherever it starts.
+#[test]
+fn drifting_parameters_are_not_converged_beside_an_irreducible_residual() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  for start in [0.0, 1.0, -3.0] {{
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, (-p[0]).exp()]) }}, [start]).converged
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, p[0], (-p[1]).exp()]) }}, [1.0, start]).converged
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, (1.0e6 - p[0]).exp()]) }}, [1.0e6 + start]).converged
+  }}
+  for start in [1.0, -3.0, 1000.0] {{
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, 1.0 / (1.0 + p[0] * p[0])]) }}, [start]).converged
+  }}
 }}
 "#
     ));

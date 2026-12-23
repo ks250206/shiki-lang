@@ -73,8 +73,9 @@ step fails to lower the cost, the fit has converged if rounding explains the
 gradient in every direction `v`: `|r . J v| <= |N J v|`. This holds when the
 projection of `N^-1 r` on the columns of `N J` has at most unit length, so a
 tightly weighted observation cannot hide what the others determine. If no
-damping lowers the cost, a step below `tolerance * |x_j|` in every parameter
-`j` also counts, for residuals that hide a larger cancelled value. Damped
+damping lowers the cost, a step below `tolerance * s_j` in every parameter
+`j` also counts, where `s_j` is the larger of `|x_j|` and the distance from
+its initial value. This serves residuals that hide a larger cancelled value. Damped
 steps are always short and prove nothing, so this step and the projection
 use damping `1e-24`, the smallest the solver takes. Both tests fail if that
 damping still affects a direction (a diagonal of the scaled triangular factor
@@ -86,12 +87,24 @@ initial value and that the last step of every parameter is at most
 `sqrt(tolerance)` times the distance it has covered, or a rounding error.
 This excludes `exp(-x)`, whose residual vanishes only at infinity, even if
 other parameters have settled. For the same reason the gradient test compares
-each component with the norm of its own terms `J_ij r_i` in addition to `|r|`,
-and the test for a small gain accepts a steeper component only if its step
-is below `sqrt(tolerance) * |x_j|`. All limits are relative, so the units of
-the parameters do not matter. If observations that share parameters differ in
-weight by more than about `1e10`, the damping hides the lighter ones from
-every step, and only the relative gradient test remains.
+each component with the norm of its own terms `J_ij r_i` in addition to `|r|`.
+
+A component can be small next to `|r|` but not next to its own terms: with the
+residuals `(1, p)` the rounded cost stops changing at `p ≈ 1e-8`, although
+every step is still as large as `p`. The size of a step next to `|x_j|` says
+nothing there, since the optimum may be zero. The solver instead checks how
+much of the component a nearly undamped step leaves. A residual `x^k` leaves
+at most `(1 - 1/k)^k < 1/e`, while `exp(-x)` and `x^-k` leave at least `1/e`,
+however far `x` has gone. If at most 0.3 is left and the cost is unchanged up
+to rounding, the solver takes the step. It has converged once such a step is
+at most `sqrt(tolerance) * s_j`, or the component is below `F64.EPSILON * |r|`.
+Otherwise, unless the step is below `tolerance * s_j`, the parameter still
+drifts and the fit has not converged.
+
+All limits are relative, so the units of the parameters do not matter. If
+observations that share parameters differ in weight by more than about `1e10`,
+the damping hides the lighter ones from every step, and only the relative
+gradient test remains.
 
 `curve_fit` errors distinguish the iteration limit (`fit did not converge
 within N iterations`) from a stall (`fit did not converge: no step reduces

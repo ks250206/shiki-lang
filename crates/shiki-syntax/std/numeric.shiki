@@ -1065,8 +1065,8 @@ fn only_noise(jac: Array[F64], residuals: Array[F64], noise: Array[F64], held: A
 }
 
 // Whether the nearly undamped step (damping 1e-24) changes every parameter by
-// at most `tolerance` of its own value.
-fn negligible_step(jac: Array[F64], residuals: Array[F64], scales: Array[F64], held: Array[Bool], x: Array[F64], tolerance: F64) -> Bool {
+// at most `tolerance` of its own value or of the distance it has covered.
+fn negligible_step(jac: Array[F64], residuals: Array[F64], scales: Array[F64], held: Array[Bool], x: Array[F64], initial: Array[F64], tolerance: F64) -> Bool {
   let n = x.len()
   let Ok(qr) = fit_qr(jac, residuals, scales, held, 1.0e-24) else {
     return false
@@ -1080,7 +1080,7 @@ fn negligible_step(jac: Array[F64], residuals: Array[F64], scales: Array[F64], h
     return false
   }
   for j in 0..<n {
-    if !((delta[j] / scales[j]).abs() <= tolerance * x[j].abs()) {
+    if !((delta[j] / scales[j]).abs() <= tolerance * x[j].abs().max((x[j] - initial[j]).abs())) {
       return false
     }
   }
@@ -1125,6 +1125,8 @@ fn lm_core(
     // that a large residual elsewhere cannot make it look small.
     let mut level = true
     let mut steep: Array[Bool] = []
+    let mut slopes: Array[F64] = []
+    let mut floors: Array[F64] = []
     for j in 0..<n {
       let mut g = 0.0
       let mut terms = 0.0
@@ -1142,6 +1144,8 @@ fn lm_core(
         grad = grad.max(g.abs())
         if g.abs() > (options.tolerance * terms).max(rounding) { level = false }
       }
+      slopes = slopes.push(g.abs())
+      floors = floors.push(rounding)
       steep = steep.push(!blocked && g.abs() > (loose * terms).max(rounding))
     }
     if converged || (level && grad <= options.tolerance * (2.0 * cost).sqrt()) {
@@ -1151,6 +1155,7 @@ fn lm_core(
     let mut examined = false
     let mut accepted = false
     let mut probing = false
+    let mut probed = false
     let mut saved_cost = cost
     let mut saved_values = x
     let mut saved_residuals = r
@@ -1174,11 +1179,8 @@ fn lm_core(
       }
       let value = 0.5 * math.compensated_dot(next, next).unwrap_or(F64.INFINITY)
       let small = (cost - value).abs() <= options.tolerance * cost
-      let mut stationary = grad <= loose * (2.0 * cost).sqrt()
-      for j in 0..<n {
-        if steep[j] && (trial[j] - x[j]).abs() > loose * x[j].abs() { stationary = false }
-      }
-      if small && stationary && !probing && damping > 1.0e-24 &&
+      let coarse = grad <= loose * (2.0 * cost).sqrt()
+      if small && coarse && !probing && !probed && damping > 1.0e-24 &&
         iterations < options.max_iterations && evaluations < options.max_evaluations {
           if value < cost {
             saved_values = trial
@@ -1188,13 +1190,49 @@ fn lm_core(
           probing = true
           continue
         }
+      // The gradient is small next to |r|, but a steep component is not small
+      // next to its own terms: the cost is too coarse to show whether that
+      // parameter is at its optimum or still moves. Only a step that damping
+      // hardly shortens can tell.
+      let mut stationary = coarse && !probed
+      let mut solved = false
+      let mut arrived = true
+      if small && stationary {
+        for j in 0..<n {
+          if !steep[j] { continue }
+          let mut left = 0.0
+          for i in 0..<m { left += (jac[i * n + j] / scales[j]) * next[i] }
+          let step = (trial[j] - x[j]).abs()
+          let scale = x[j].abs().max((x[j] - initial[j]).abs())
+          // Near an optimum the step removes the component, or leaves at most
+          // (1 - 1/k)^k < 1/e of it if the residual behaves like x^k. For
+          // exp(-x) or x^-k at least 1/e remains, however far x has gone.
+          if penalty <= 0.001 && value <= cost * (1.0 + 16.0 * F64.EPSILON) && left.abs() <= (0.3 * slopes[j]).max(floors[j]) {
+            solved = true
+            if step > loose * scale && slopes[j] > F64.EPSILON * (2.0 * cost).sqrt() { arrived = false }
+          } else if penalty > 0.001 || step > options.tolerance * scale {
+            stationary = false
+          }
+        }
+      }
+      if small && stationary && solved {
+        // The cost cannot rank the two points; the gradient prefers this one.
+        // Go on from here until nothing worth a step is left.
+        x = trial
+        r = next
+        cost = value
+        converged = arrived
+        damping = (penalty / 3.0).max(1e-24)
+        accepted = true
+        break
+      }
       if probing && saved_cost < cost && value >= saved_cost {
         // A more aggressive step can overshoot. Keep the better of the two
         // evaluated points, including when this exhausts the evaluation budget.
         x = saved_values
         r = saved_residuals
         cost = saved_cost
-        converged = stationary
+        converged = small && stationary
         accepted = true
         break
       }
@@ -1224,7 +1262,10 @@ fn lm_core(
       }
       if probing {
         if small && stationary { converged = true }
-        break
+        if converged || !steep.contains(true) { break }
+        // Look for a shorter step that improves the steep component.
+        probing = false
+        probed = true
       }
       if !examined {
         examined = true
@@ -1245,7 +1286,7 @@ fn lm_core(
       if stalled && !converged {
         // The residuals may be differences of larger values than lm_core can
         // see. Damping shortens every step, so judge the undamped one.
-        converged = only_noise(jac, r, noise, held) || negligible_step(jac, r, scales, held, x, options.tolerance)
+        converged = only_noise(jac, r, noise, held) || negligible_step(jac, r, scales, held, x, initial, options.tolerance)
       }
       break
     }
