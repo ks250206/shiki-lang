@@ -4537,24 +4537,45 @@ fn wasi_print(offset: Int) -> Array[Int] {
   let c = raw_get(3)
   let mut out = flat([v, I32_WRAP, lset(3)])
   let quote = flat([mode, IF, literal_bytes(offset, "'"), END])
-  let mut utf = flat([quote, c, i32c(128), I32_LT_U, IF, c, call(8 + offset), ELSE])
+  let mut utf_raw = flat([c, i32c(128), I32_LT_U, IF, c, call(8 + offset), ELSE])
   for (shift, prefix) in [(6, 192), (12, 224), (18, 240)] {
-    if shift != 18 { utf = utf.concat(flat([c, i32c(if shift == 6 { 2048 } else { 65536 }), I32_LT_U, IF])) }
-    utf = utf.concat(flat([c, i32c(shift), [0x76], i32c(prefix), I32_OR, call(8 + offset)]))
-    if shift != 18 { utf = utf.concat(ELSE) }
+    if shift != 18 { utf_raw = utf_raw.concat(flat([c, i32c(if shift == 6 { 2048 } else { 65536 }), I32_LT_U, IF])) }
+    utf_raw = utf_raw.concat(flat([c, i32c(shift), [0x76], i32c(prefix), I32_OR, call(8 + offset)]))
+    if shift != 18 { utf_raw = utf_raw.concat(ELSE) }
   }
   for shift in [12, 6, 0] {
-    utf = utf.concat(flat([c, i32c(shift), [0x76], i32c(63), I32_AND, i32c(128), I32_OR, call(8 + offset), END]))
+    utf_raw = utf_raw.concat(flat([c, i32c(shift), [0x76], i32c(63), I32_AND, i32c(128), I32_OR, call(8 + offset), END]))
   }
   let quoted = flat([mode, IF, literal_bytes(offset, "\""), END])
   let hex = fn(shift: Int) -> Array[Int] {
     flat([c, i32c(shift), [0x76], i32c(15), I32_AND, ltee(4), i32c(87), i32c(48), raw_get(4), i32c(10), I32_GE_U, [0x1b], I32_ADD, call(8 + offset)])
   }
+  let char_esc = flat([
+    c, i32c(39), I32_EQ, IF, literal_bytes(offset, "\\''"), RETURN, END,
+    c, i32c(92), I32_EQ, IF, literal_bytes(offset, "\\\\'"), RETURN, END,
+    c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n'"), RETURN, END,
+    c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r'"), RETURN, END,
+    c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t'"), RETURN, END,
+    c, i32c(0), I32_EQ, IF, literal_bytes(offset, "\\0'"), RETURN, END,
+    c, i32c(32), I32_LT_U, c, i32c(127), I32_GE_U, c, i32c(160), I32_LT_U, I32_AND, I32_OR, IF,
+    literal_bytes(offset, "\\u{"), c, i32c(16), I32_GE_U, IF, hex(4), END, hex(0), literal_bytes(offset, "}'"), RETURN,
+    END,
+  ])
+  let char_case = flat([quote, mode, IF, char_esc, END, utf_raw, quote])
   let json_ctrl = flat([c, i32c(8), I32_EQ, IF, literal_bytes(offset, "\\b"), RETURN, END, c, i32c(12), I32_EQ, IF, literal_bytes(offset, "\\f"), RETURN, END, c, i32c(32), I32_LT_U, IF, literal_bytes(offset, "\\u00"), hex(4), hex(0), RETURN, END])
   let debug_ctrl = flat([c, i32c(0), I32_EQ, IF, literal_bytes(offset, "\\0"), RETURN, END, c, i32c(32), I32_LT_U, c, i32c(127), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\u{"), c, i32c(16), I32_GE_U, IF, hex(4), END, hex(0), literal_bytes(offset, "}"), RETURN, END])
-  let byte = flat([word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, word(32), i32c(2), I32_EQ, IF, json_ctrl, ELSE, debug_ctrl, END, END, c, call(8 + offset)])
+  let c1_follow = flat([
+    word(32), i32c(3), I32_EQ, IF,
+    assign_word(32, 1),
+    c, i32c(160), I32_LT_U, IF, literal_bytes(offset, "\\u{"), hex(4), hex(0), literal_bytes(offset, "}"), RETURN, END,
+    i32c(194), call(8 + offset), c, call(8 + offset), RETURN,
+    END,
+    word(32), i32c(1), I32_EQ, c, i32c(194), I32_EQ, I32_AND, IF, assign_word(32, 3), RETURN, END,
+  ])
+  let byte = flat([c1_follow, word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, word(32), i32c(2), I32_EQ, IF, json_ctrl, ELSE, debug_ctrl, END, END, c, call(8 + offset)])
+  let end_quote = flat([word(32), i32c(3), I32_EQ, IF, i32c(194), call(8 + offset), END, quoted, assign_word(32, 0)])
   let flush = flat([mode, IF, literal_bytes(offset, "\n"), END, i32c(1), mode, i32c(2), I32_EQ, I32_ADD, call(10 + offset)])
-  let cases = [flat([v, call(9 + offset)]), flat([c, IF, literal_bytes(offset, "true"), ELSE, literal_bytes(offset, "false"), END]), literal_bytes(offset, "()"), byte, quoted.concat(assign_word(32, 0)), flush, flat([quoted, i32c(32), mode, STORE32]), flat([v, [0xbf], mode, call(12 + offset)]), utf.concat(quote), assign_word(16, 128)]
+  let cases = [flat([v, call(9 + offset)]), flat([c, IF, literal_bytes(offset, "true"), ELSE, literal_bytes(offset, "false"), END]), literal_bytes(offset, "()"), byte, end_quote, flush, flat([quoted, i32c(32), mode, STORE32]), flat([v, [0xbf], mode, call(12 + offset)]), char_case, assign_word(16, 128)]
   for (k, body) in cases.iter().enumerate() {
     out = out.concat(flat([tag, i32c(k), I32_EQ, IF, body, RETURN, END]))
   }

@@ -988,9 +988,10 @@ async fn main() effects { Console, Async, Network } {
 }"#,
     )
     .unwrap();
+    // Native compiles Smtp.send via shiki-host-providers since #590;
+    // WASM and JS still reject it with SHK-B001.
     for args in [
-        &["run", "main.shiki", "--target", "native", "--format=json"][..],
-        &["run", "main.shiki", "--target", "wasm", "--format=json"],
+        &["run", "main.shiki", "--target", "wasm", "--format=json"][..],
         &["build", "main.shiki", "--target", "js", "--format=json"],
     ] {
         let output = shiki_command()
