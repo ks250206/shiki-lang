@@ -1031,7 +1031,9 @@ fn repository_corpus() {
     assert_eq!(gaps, expected);
 }
 
-const KNOWN_GAPS: &[&str] = &[];
+/// Stage 2 also notes the type of an `Ai.tool` call, from which it generates
+/// the codec of the result (ADR 0349).
+const KNOWN_GAPS: &[&str] = &["examples/ai-services.shiki"];
 
 // ADR 0338 expands the constructor set and adds tensor negation. Pin both
 // sides of these differences explicitly because the seed is frozen.

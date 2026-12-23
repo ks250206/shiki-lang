@@ -898,6 +898,8 @@ function start() {
       log += `<${name}${name.startsWith("path_") ? " " + args[0] : ""}>\n`;
       if (name === "clock_time_get") view().setBigInt64(args[2], 5000000n, true);
       if (name === "random_get") new Uint8Array(memory.buffer, ...args).fill(7);
+      // `Fs.rename` accepts a regular file (4) or a directory only.
+      if (name === "path_filestat_get") view().setUint8(args[4] + 16, 4);
       return 0;
     });
   }

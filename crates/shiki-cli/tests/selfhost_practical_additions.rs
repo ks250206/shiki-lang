@@ -207,7 +207,8 @@ impl Ord for Low { fn cmp(self: Low, other: Low) -> Int { other.n.cmp(self.n) } 
   println(["b", "a", "é", "🌸", "ab", ""].sorted_desc())
   let empty: Array[Int] = []
   println(empty.sorted_desc())
-  let nan = 0.0 / 0.0
+  // The sign of an arithmetic NaN depends on the CPU.
+  let nan = (0.0 / 0.0).abs()
   println([0.0, nan, -0.0, 1.5, -1.0 / 0.0, nan].sorted_desc())
   println([0.0, nan, -0.0, 1.5].sorted())
   println([(1, "a"), (2, "b"), (1, "c")].sorted_desc())

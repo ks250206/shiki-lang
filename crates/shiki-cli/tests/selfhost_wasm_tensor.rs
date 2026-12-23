@@ -757,8 +757,8 @@ fn library_failures_belong_to_the_calling_code() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    // The call depth limit is reached in `fold` or beside it, depending on
-    // the calls before `deep`.
+    // The call depth limit is reached in `sort_by_key` or beside it, depending
+    // on the calls before `deep`. (`fold` is fused and has no frame.)
     let mut inside = 0;
     for depth in 0..4 {
         let pads: String = (0..depth)
@@ -774,7 +774,7 @@ fn library_failures_belong_to_the_calling_code() {
         fs::write(
             dir.join("main.shiki"),
             format!(
-                "const TABLE: Array[Int] = [11, 22, 33]\nfn deep(n: Int) -> Int {{ [n].iter().fold(0, fn(a: Int, b: Int) {{ a + deep(b + 1) }}) }}\n{pads}fn main() effects {{ Console }} {{\n  println(Tensor[F32, 1]([1.0]))\n  println(TABLE[1])\n  println({call})\n}}\n"
+                "const TABLE: Array[Int] = [11, 22, 33]\nfn deep(n: Int) -> Int {{ [n].sort_by_key(fn(x: Int) {{ deep(x + 1) }}).len() }}\n{pads}fn main() effects {{ Console }} {{\n  println(Tensor[F32, 1]([1.0]))\n  println(TABLE[1])\n  println({call})\n}}\n"
             ),
         )
         .unwrap();

@@ -853,7 +853,9 @@ const AWS: &str = "_EVP_";
 const SQLITE: &str = "sqlite3_step";
 const QUIC: &str = "2h36client";
 const RTC: &str = "5str0m4sctp";
-const SERIAL: &str = "7serial2";
+/// Not only the crate: a shared instance of a generic function ends with the
+/// crate that made it.
+const SERIAL: &str = "7serial211serial_port";
 const LIBRARIES: [&str; 7] = [HYPER, TLS, AWS, SQLITE, QUIC, RTC, SERIAL];
 
 /// A program carries only what it uses: the archive is linked for host
