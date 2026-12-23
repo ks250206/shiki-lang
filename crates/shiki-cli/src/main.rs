@@ -317,7 +317,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
-       shiki wit-bindings FILE.wit [-o FILE.shiki]
+       shiki wit-bindings FILE.wit|directory [--world NAME] [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
@@ -1391,10 +1391,14 @@ fn located_json(path: &str, source: &str, d: &Diagnostic) -> serde_json::Value {
     located_json_in(path, &Lines::new(source), d)
 }
 
+/// Whether a span is a place in the text of `lines`.
+fn has_position(lines: &Lines<'_>, span: Span) -> bool {
+    !(lines.text.is_empty() && span == Span::default() || span.is_synthetic())
+}
+
 fn located_json_in(path: &str, lines: &Lines<'_>, d: &Diagnostic) -> serde_json::Value {
-    let source = lines.text;
     let mut value = diagnostic_json(path, d);
-    if !(source.is_empty() && d.span == Span::default() || d.span.is_synthetic()) {
+    if has_position(lines, d.span) {
         let (line, column) = lines.line_column(d.span.start);
         let (end_line, end_column) = lines.line_column(d.span.end.max(d.span.start));
         value["line"] = json!(line);
@@ -1672,6 +1676,52 @@ pub(crate) fn print_backtrace_text(
     }
 }
 
+/// The text form of a diagnostic, with the final line break.
+fn located_text_in(path: &str, lines: &Lines<'_>, d: &Diagnostic) -> String {
+    if !has_position(lines, d.span) {
+        // A manifest, lock, policy or directory: no source position. Nor
+        // has generated code that no record claims (ADR 0108): a line
+        // past the end of the file would point at nothing (#247).
+        return format!("{path}: error[{}]: {}\n", d.code, d.message);
+    }
+    let (line, column) = lines.line_column(d.span.start);
+    format!(
+        "{path}:{line}:{column}: error[{}]: {}\n{}",
+        d.code,
+        d.message,
+        excerpt_in(lines, d.span)
+    )
+}
+
+/// The diagnostics to report for the problems of one failed build. Text has
+/// one for each problem. JSON has one for the whole build (ADR 0036), at the
+/// first problem. Its message has one line for each other problem, which
+/// starts with the `file:line:column: ` of that problem.
+#[cfg(not(target_family = "wasm"))]
+fn one_failure(
+    sources: &[(String, String)],
+    problems: Vec<Diagnostic>,
+    json: bool,
+) -> Vec<Diagnostic> {
+    if !json {
+        return problems;
+    }
+    let mut problems = problems.into_iter();
+    let mut first = problems.next();
+    for d in problems {
+        let message = &mut first.as_mut().expect("this is a later problem").message;
+        message.push('\n');
+        // A problem of the WIT alone has its WIT position in the message.
+        if d.span != Span::default() && !d.span.is_synthetic() {
+            let (path, source) = &sources[d.span.file];
+            let (path, line, column) = frame_location(path, source, Some(sources), d.span);
+            message.push_str(&format!("{path}:{line}:{column}: "));
+        }
+        message.push_str(&d.message);
+    }
+    first.into_iter().collect()
+}
+
 fn report_inner(
     path: &str,
     lines: &Lines<'_>,
@@ -1695,20 +1745,11 @@ fn report_inner(
         let mut value = located_json_in(path, lines, &d);
         attach_backtrace_json(&mut value, path, source, sources, &d);
         eprintln!("{value}");
-    } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
-        // A manifest, lock, policy or directory: no source position. Nor
-        // has generated code that no record claims (ADR 0108): a line
-        // past the end of the file would point at nothing (#247).
-        eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
-        let (line, column) = lines.line_column(d.span.start);
-        eprint!(
-            "{path}:{line}:{column}: error[{}]: {}\n{}",
-            d.code,
-            d.message,
-            excerpt_in(lines, d.span)
-        );
-        print_backtrace_text(path, source, sources, &d);
+        eprint!("{}", located_text_in(path, lines, &d));
+        if has_position(lines, d.span) {
+            print_backtrace_text(path, source, sources, &d);
+        }
     }
     ExitCode::FAILURE
 }
@@ -1896,6 +1937,7 @@ const OPTIONS: &[&str] = &[
     "--target",
     "--pipeline",
     "--bindings",
+    "--world",
     "--format",
     "--help",
     "--version",
@@ -3018,8 +3060,25 @@ fn execute(
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
             if let Some(inputs) = diagnostics.library {
-                return interop::component(&inputs, &named, target.unwrap(), output, json)
-                    .map(|_| ExitCode::SUCCESS);
+                let result = interop::component(
+                    &program,
+                    &checked,
+                    &inputs,
+                    &named,
+                    target.unwrap(),
+                    output,
+                    json,
+                );
+                let Err(interop::Problems(problems)) = result else {
+                    return Ok(ExitCode::SUCCESS);
+                };
+                let problems = problems.into_iter().map(located).collect();
+                let mut reports = one_failure(sources, problems, json);
+                let last = reports.pop().expect("a failure has a problem");
+                for d in reports {
+                    let _ = report_project_diagnostic(project, sources, d, json);
+                }
+                return Err(last);
             }
             return interop::build(
                 &program,
@@ -3480,4 +3539,52 @@ fn science(target: &str, seed: u64, json_output: bool) -> Fallible<()> {
         return Err(err("kernel error exceeds tolerance".into()));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_problem_of_a_failed_library_has_its_position_in_text_and_json() {
+        let source = "pub fn first() -> Int { 1 }\n\n  pub fn second() -> Int { 2 }\npub fn third() -> Int { 3 }\n";
+        let sources = [
+            ("other.shiki".to_owned(), String::new()),
+            ("src/library.shiki".to_owned(), source.to_owned()),
+        ];
+        let problem = |name: &str| {
+            let start = source.find(name).unwrap();
+            let mut span = Span::default();
+            (span.file, span.start, span.end) = (1, start, start + name.len());
+            Diagnostic::new("SHK-B001", span, format!("problem of {name}"))
+        };
+        let problems = || {
+            let wit = Diagnostic::new("SHK-B001", Span::default(), "library.wit:5:10: no function");
+            vec![problem("second"), problem("third"), wit]
+        };
+        let (path, lines) = (&sources[1].0, Lines::new(source));
+
+        let text = one_failure(&sources, problems(), false);
+        assert_eq!(text.len(), 3);
+        for (d, start) in text.iter().zip([
+            "src/library.shiki:3:10: error[SHK-B001]: problem of second\n",
+            "src/library.shiki:4:8: error[SHK-B001]: problem of third\n",
+        ]) {
+            let text = located_text_in(path, &lines, d);
+            assert!(text.starts_with(start), "{text}");
+        }
+
+        let json = one_failure(&sources, problems(), true);
+        assert_eq!(json.len(), 1);
+        let value = located_json_in(path, &lines, &json[0]);
+        assert_eq!(
+            value["message"],
+            "problem of second\nsrc/library.shiki:4:8: problem of third\nlibrary.wit:5:10: no function"
+        );
+        // The other fields are those of the first problem alone.
+        let mut first = located_json_in(path, &lines, &problems()[0]);
+        assert_eq!((&first["line"], &first["column"]), (&json!(3), &json!(10)));
+        first["message"] = value["message"].clone();
+        assert_eq!(value, first);
+    }
 }

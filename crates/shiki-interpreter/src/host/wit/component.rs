@@ -18,7 +18,7 @@ pub(super) fn guest<'a>(bytes: &'a [u8], f: &Function) -> Result<(&'a [u8], bool
     else {
         return Err("expected executable WIT component".into());
     };
-    f.check_component(&resolve, world)?;
+    f.check_component(resolve, world)?;
 
     let mut module = None;
     let mut in_core = false;

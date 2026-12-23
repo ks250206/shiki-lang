@@ -1,6 +1,7 @@
 //! Trusted Stage 2 host services (ADR 0334). All cache operations are
 //! optional. Neither a failed write nor an incomplete entry affects a build.
 use sha2::{Digest, Sha256};
+use shiki_interpreter::wit_schema::SourceFile;
 use std::{env, ffi::OsString, fs, io::Write, path::PathBuf, sync::OnceLock};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,6 +136,48 @@ pub fn key(fields: &[&str]) -> Option<String> {
     Some(format!("{:x}", h.finalize()))
 }
 
+/// The key of a build that reads a WIT contract (ADR 0364, section 1). The
+/// schema hashed its files when it parsed them, so an edit between the two is
+/// impossible. `source` is the key of the source graph. Target, build options
+/// and embedded policy records follow in `options`.
+///
+/// No build calls this yet. It is prepared for `--target component --wit`
+/// (#673). Component builds have no artifact cache today.
+pub fn wit_key(
+    source: &str,
+    schema: &shiki_interpreter::wit_schema::Schema,
+    options: &[&str],
+) -> Option<String> {
+    if disabled() {
+        return None;
+    }
+    let mut h = identity()?.clone();
+    wit_fields(&mut h, source, &schema.world, &schema.files, options);
+    Some(format!("{:x}", h.finalize()))
+}
+
+/// Both lists start with a tag and their length. Without them, a file and its
+/// digest could read as two options, and the other way round.
+fn wit_fields(h: &mut Sha256, source: &str, world: &str, files: &[SourceFile], options: &[&str]) {
+    let section = |h: &mut Sha256, tag: &str, count: usize| {
+        field(h, tag.as_bytes());
+        field(h, &(count as u64).to_le_bytes());
+    };
+    field(h, source.as_bytes());
+    field(h, b"wit");
+    field(h, &shiki_interpreter::wit_schema::VERSION.to_le_bytes());
+    field(h, world.as_bytes());
+    section(h, "files", files.len());
+    for file in files {
+        field(h, file.path.as_bytes());
+        field(h, &file.sha256);
+    }
+    section(h, "options", options.len());
+    for option in options {
+        field(h, option.as_bytes());
+    }
+}
+
 // The Shiki parser identifies ordinary function bodies. Preserve every
 // other byte, including contracts, initializers, layouts, imports, macros
 // and impls. If a synthesized span isn't a source block, hash the full file.
@@ -232,6 +275,8 @@ pub(super) fn request(args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shiki_interpreter::wit_schema::{Limits, Schema};
+    use std::path::Path;
 
     #[test]
     fn the_default_pipeline_has_one_cache_key() {
@@ -244,5 +289,139 @@ mod tests {
         let other = |v: &str| setting("SHIKI_CRANELIFT_OPT_LEVEL", Some(v.into()));
         assert_eq!(other("auto"), Some("auto".into()));
         assert_eq!(other(""), Some("".into()));
+    }
+
+    fn package(dir: &Path) {
+        for (path, text) in [
+            (
+                "app.wit",
+                "package acme:app; world one { use acme:mid/m.{t}; export f: func(x: t); } world two { export f: func(); }",
+            ),
+            (
+                "deps/mid.wit",
+                "package acme:mid; interface m { use acme:leaf/l.{t}; }",
+            ),
+            (
+                "deps/leaf/leaf.wit",
+                "package acme:leaf; interface l { type t = s64; }",
+            ),
+            ("deps/leaf/unused.wit", "interface unused { type u = s64; }"),
+        ] {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    fn key_of(dir: &Path, world: &str) -> String {
+        let schema = Schema::load(dir, Some(world), &Limits::CONTRACT).unwrap();
+        wit_key("source", &schema, &["component"]).unwrap()
+    }
+
+    #[test]
+    fn wit_files_and_options_are_separate_sections() {
+        let file = |path: &str, sha256| SourceFile {
+            path: path.into(),
+            sha256,
+        };
+        let digest = |files: &[SourceFile], options: &[&str]| {
+            let mut h = Sha256::new();
+            wit_fields(&mut h, "source", "a:b/w", files, options);
+            h.finalize()
+        };
+        let text = "x".repeat(32);
+        let sha = *b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+        let (a, b) = (file("a.wit", sha), file("b.wit", sha));
+        let digests = [
+            digest(&[a.clone(), b.clone()], &[]),
+            digest(std::slice::from_ref(&a), &["b.wit", &text]),
+            digest(&[], &["a.wit", &text, "b.wit", &text]),
+            // The words that introduce a section are ordinary values too.
+            digest(std::slice::from_ref(&a), &["options", "b.wit", &text]),
+            digest(&[a, file("options", sha)], &["b.wit"]),
+        ];
+        for (i, x) in digests.iter().enumerate() {
+            assert!(digests[..i].iter().all(|y| x != y), "{i}");
+        }
+    }
+
+    // The cache directory comes from the environment, so the assertions run
+    // in a child process with a private one.
+    #[test]
+    fn editing_a_transitive_wit_file_misses_the_cache() {
+        const CHILD: &str = "SHIKI_TEST_WIT_CACHE";
+        if env::var_os(CHILD).is_none() {
+            let cache = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "incremental::tests::editing_a_transitive_wit_file_misses_the_cache",
+                ])
+                .env(CHILD, "1")
+                .env("SHIKI_CACHE_DIR", cache.path().canonicalize().unwrap())
+                .env_remove("SHIKI_NO_CACHE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        package(dir.path());
+        let first = key_of(dir.path(), "one");
+        save(&first, "artifact").unwrap();
+        assert_eq!(
+            read(&key_of(dir.path(), "one")).as_deref(),
+            Some("artifact")
+        );
+
+        // The world names acme:mid, and only acme:mid names acme:leaf.
+        let leaf = dir.path().join("deps/leaf/leaf.wit");
+        let text = fs::read_to_string(&leaf).unwrap();
+        fs::write(&leaf, text.replace("s64", "s32")).unwrap();
+        let edited = key_of(dir.path(), "one");
+        assert_ne!(edited, first);
+        assert_eq!(read(&edited), None);
+        fs::write(&leaf, &text).unwrap();
+        assert_eq!(
+            read(&key_of(dir.path(), "one")).as_deref(),
+            Some("artifact")
+        );
+
+        // Files count even if nothing selects their items.
+        fs::write(
+            dir.path().join("deps/leaf/unused.wit"),
+            "interface unused {}",
+        )
+        .unwrap();
+        assert_ne!(key_of(dir.path(), "one"), first);
+        package(dir.path());
+        fs::write(dir.path().join("deps/extra.wit"), "package acme:extra;").unwrap();
+        assert_ne!(key_of(dir.path(), "one"), first);
+        fs::remove_file(dir.path().join("deps/extra.wit")).unwrap();
+        assert_eq!(key_of(dir.path(), "one"), first);
+        // So does the name of a file.
+        fs::rename(
+            dir.path().join("deps/mid.wit"),
+            dir.path().join("deps/renamed.wit"),
+        )
+        .unwrap();
+        assert_ne!(key_of(dir.path(), "one"), first);
+        fs::rename(
+            dir.path().join("deps/renamed.wit"),
+            dir.path().join("deps/mid.wit"),
+        )
+        .unwrap();
+
+        assert_ne!(key_of(dir.path(), "two"), first);
+        let schema = Schema::load(dir.path(), Some("one"), &Limits::CONTRACT).unwrap();
+        assert_ne!(
+            wit_key("source", &schema, &["component", "x"]).unwrap(),
+            first
+        );
+        assert_ne!(wit_key("other", &schema, &["component"]).unwrap(), first);
+        // A copy in another directory has the same key.
+        let copy = tempfile::tempdir().unwrap();
+        package(copy.path());
+        assert_eq!(key_of(copy.path(), "one"), first);
     }
 }
