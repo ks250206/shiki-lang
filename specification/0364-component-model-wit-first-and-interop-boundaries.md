@@ -322,6 +322,11 @@ results, at any depth, and also values that the caller claims are valid.
   the file that the build inspected. A dependency with the alias `wit_types`,
   or a second module with that name, is an error, because it could supply a
   weaker rule.
+* A type of `wit_types` that contains another refined type must use it. With
+  `Percent` declared, a `Quote` whose `rate` is `percent` in the WIT cannot
+  have a plain `U8` there, and `list<percent>` cannot be `Array[U8]`. Rows
+  resolve aliases, so the build compares these declarations with the names in
+  the WIT, also if only an export uses them (#677).
 * The value is lifted completely, then the generated `Name@try_from` runs
   for inner types before outer types. The user body never sees an unchecked
   value.
@@ -482,7 +487,7 @@ use WASI, so #680 does not move anything:
 
 | Region | Opened | Closed |
 | --- | --- | --- |
-| Export input | By the host through `cabi_realloc`, in state 0 | After all parameters are copied to GC values, before refinement checks and the body |
+| Export input | By the host through `cabi_realloc`, in state 0 | After all parameters are copied to GC values and checked, before the body |
 | Import temporary | Before lowering import arguments. The wrapper keeps the cursor in a Wasm local. | After the result is copied to GC values. The cursor returns to the saved value. |
 | WASI scratch | At the start of a standard operation | At its end |
 | Export return | After the body, for an indirect result | By `cabi_post_*` |
@@ -490,7 +495,9 @@ use WASI, so #680 does not move anything:
 An import call performs these steps: save the cursor; lower arguments and,
 if needed, the parameter area and return area; set word 140 to the cursor;
 set state 2; call; set state 1 and word 140 to 0; lift the result; restore the
-cursor; check refinements. The host can use `cabi_realloc` during state 2, and
+cursor. The lift calls `try_from` for each refined value when its parts are
+complete. A failed check traps before the restore and leaves state 1, which
+closes the instance. The host can use `cabi_realloc` during state 2, and
 that memory is released by the same restore.
 
 For a bounded workload with values of the same size, ten thousand calls in one

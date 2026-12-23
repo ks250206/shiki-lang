@@ -360,6 +360,7 @@ fn sketch(g: resolve.Globals, initial: Outline, ty: Ty, depth: Int) -> (Outline,
 
 // The functions of the entry module, of each module it imports whose last
 // path segment is in `wanted`, and of each generated module of the contract.
+// Then the types of the `wit_types` module.
 pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
   let mut text = ""
   let mut homes = [0]
@@ -400,6 +401,23 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
         line += " " + p.name.text + " " + item
       }
       text += line + "\n"
+    }
+  }
+  // What each name of `wit_types` stands for. An alias can lead elsewhere.
+  for (i, m) in c.g.modules.iter().enumerate() {
+    if m.path != "wit_types" || i == 0 { continue }
+    let mut named: Array[(String, Ty)] = []
+    for s in m.program.structs { if s.generics.is_empty() { named = named.push((s.name.text, Ty.TyNamed(m.prefix + s.name.text, []))) } }
+    for e in m.program.enums { if e.generics.is_empty() { named = named.push((e.name.text, Ty.TyNamed(m.prefix + e.name.text, []))) } }
+    for a in m.program.aliases {
+      if !a.generics.is_empty() { continue }
+      if let Ok(ty) = resolve.lower(c.g, i, [], a.target) { named = named.push((a.name.text, ty)) }
+    }
+    for (name, ty) in named {
+      if name.contains("@") { continue }
+      let (next, item) = sketch(c.g, out, ty, 0)
+      out = next
+      text += "refined " + name + " " + item + "\n"
     }
   }
   text + out.types.join("\n")
@@ -946,6 +964,9 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
       count, i32c(2147483647 / stride), [0x4b], FAIL,
       check_range(arena(c), ptr, bytes)])
     if text {
+      // The end is an i32. A text that ends at 2^32 would look empty to the
+      // UTF-8 check. The allocator never returns such a block.
+      if c.linked { code = code.concat(flat([count, IF, ptr, count, [0x6a, 0x45], FAIL, END])) }
       code = code.concat(flat([i32c(0), ptr, count, [0x6a], STORE, ptr, call(c.utf8), [0x45], FAIL]))
     }
     code = code.concat(if collection { call(c.base + n.methods[0]) } else { count.concat(array_new_default(index)) }).concat(lset(5))

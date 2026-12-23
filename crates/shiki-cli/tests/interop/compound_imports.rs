@@ -192,6 +192,155 @@ pub struct Pair { pub right: Array[U8], pub left: Name, invariant right.len() < 
     build(dir.path());
 }
 
+/// T4. A type of `wit_types` that contains another refined type must keep it,
+/// at any depth, or its rule would never run. The rows of the WIT have no
+/// aliases, so `U8` has the right shape for `percent`.
+#[test]
+fn a_refinement_cannot_drop_one_inside_it() {
+    let wit = "package a:b;
+interface base {
+  type percent = u8;
+  type rate = percent;
+  record span { low: u8, high: u8 }
+  record quote { rate: rate, note: string }
+  type rates = list<percent>;
+  variant shape { empty, dot(percent), both(tuple<u8, percent>) }
+  record deep { all: list<option<result<tuple<u8, percent>, span>>> }
+  type table = list<tuple<string, percent>>;
+  record outer { quote: quote }
+  record value { value: percent }
+}
+interface store {
+  use base.{quote as offer, rates, shape, deep, table, outer, value};
+  a: func() -> offer;
+  b: func() -> rates;
+  c: func() -> shape;
+  d: func() -> deep;
+  e: func() -> table;
+  f: func() -> outer;
+  g: func() -> value;
+}
+world w { import store; export run: func() -> s64; }
+world given { import base; use base.{quote}; export run: func(x: quote) -> s64; }
+";
+    let app = "import wit.a.b.store\npub fn run() -> Int { 1 }\n";
+    let given = "import wit.a.b.base\npub fn run(x: base.Quote) -> Int { x.note.len() }\n";
+    let rules = "pub newtype Percent = U8 where self <= 100u8
+pub struct Span { pub low: U8, pub high: U8, invariant low <= high }
+";
+    let percent = "Shiki type U8 drops the refinement of WIT type 'percent'; use wit_types.Percent";
+    let build = |world: &str, app: &str, types: &str| {
+        let types = format!("{rules}{types}");
+        let files = [
+            ("app.wit", wit),
+            ("app.shiki", app),
+            ("wit_types.shiki", types.as_str()),
+        ];
+        case(&files, &["--wit", "app.wit", "--world", world])
+    };
+    for (types, line, message) in [
+        (
+            "pub struct Quote { pub rate: U8, pub note: String }",
+            6,
+            format!("type Quote of wit_types for WIT type 'quote', field 'Quote.rate': {percent}"),
+        ),
+        (
+            "pub newtype Rates = Array[U8] where self.len() > 0",
+            7,
+            format!("type Rates of wit_types for WIT type 'rates': {percent}"),
+        ),
+        (
+            "pub type Rates = Array[U8]",
+            7,
+            format!("type Rates of wit_types for WIT type 'rates': {percent}"),
+        ),
+        (
+            "pub enum Shape { Empty, Dot(U8), Both((U8, Percent)) }",
+            8,
+            format!("type Shape of wit_types for WIT type 'shape', case 'Shape.Dot': {percent}"),
+        ),
+        (
+            "pub enum Shape { Empty, Dot(Percent), Both(U8, U8) }",
+            8,
+            format!("type Shape of wit_types for WIT type 'shape', case 'Shape.Both', element 2: {percent}"),
+        ),
+        (
+            "pub struct Deep { pub all: Array[Option[Result[(U8, U8), Span]]] }",
+            9,
+            format!("type Deep of wit_types for WIT type 'deep', field 'Deep.all', ok value, element 2: {percent}"),
+        ),
+        (
+            "pub type Table = Map[String, U8]",
+            10,
+            format!("type Table of wit_types for WIT type 'table', element 2: {percent}"),
+        ),
+        // Another rule on the same base type does not replace the first one.
+        (
+            "pub newtype Other = U8 where self <= 200u8
+pub struct Quote { pub rate: Other, pub note: String }",
+            6,
+            "type Quote of wit_types for WIT type 'quote', field 'Quote.rate': Shiki type wit_types.Other drops the refinement of WIT type 'percent'; use wit_types.Percent".into(),
+        ),
+        (
+            "pub newtype Value = U8 where self <= 200u8",
+            12,
+            format!("type Value of wit_types for WIT type 'value', value of Value: {percent}"),
+        ),
+    ] {
+        let text = build("w", app, types);
+        assert_eq!(
+            text,
+            format!("app.wit:{line}:{}: error[SHK-B001]: {message}\n", text.split(':').nth(2).unwrap_or_default()),
+            "{types}"
+        );
+    }
+    // An enclosing type is one more place for the refined type, and each
+    // declaration has its own message.
+    let text = build(
+        "w",
+        app,
+        "pub struct Quote { pub rate: U8, pub note: String }\npub struct Outer { pub quote: Quote }",
+    );
+    assert_eq!(text.lines().count(), 1, "{text}");
+    // No import uses the type. The export still receives unchecked values.
+    let text = build(
+        "given",
+        given,
+        "pub struct Quote { pub rate: U8, pub note: String }",
+    );
+    assert!(
+        text.contains(&format!("field 'Quote.rate': {percent}")),
+        "{text}"
+    );
+
+    // Declarations that keep every rule.
+    let right = format!(
+        "{rules}pub struct Quote {{ pub note: String, pub rate: Percent }}
+pub newtype Rates = Array[Percent] where self.len() > 0
+pub enum Shape {{ Empty, Dot(Percent), Both(U8, Percent) }}
+pub struct Deep {{ pub all: Array[Option[Result[(U8, Percent), Span]]] }}
+pub type Table = Map[String, Percent]
+pub struct Outer {{ pub quote: Quote }}
+pub struct Value {{ pub value: Percent }}
+"
+    );
+    let dir = tempdir().unwrap();
+    for (world, app) in [("w", app), ("given", given)] {
+        write(
+            dir.path(),
+            &[
+                ("app.wit", wit),
+                ("app.shiki", app),
+                ("wit_types.shiki", &right),
+            ],
+        );
+        for route in routes() {
+            let args = ["--wit", "app.wit", "--world", world];
+            success(command(dir.path(), &route, &args).output().unwrap());
+        }
+    }
+}
+
 /// Section 2. A type of an import stands for one Shiki type, so an export that
 /// uses the same type needs that of the generated module.
 #[test]

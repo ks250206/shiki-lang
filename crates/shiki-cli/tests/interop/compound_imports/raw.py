@@ -203,6 +203,41 @@ for i, (name, answer) in enumerate(bad):
     refused(guest, "safe")
 
 
+# A memory of 4 GiB, where the end of a slice can be 2^32. That is 0 as an i32,
+# so a text there would look empty to the UTF-8 check. The allocator never
+# returns such a block. The byte below it, and lists, need no exception.
+END = 1 << 32
+
+
+def full(name, answer, *tail):
+    guest = Guest(**{"give_" + name: answer})
+    guest.memory.grow(guest.context, 65536 - guest.pages())
+    assert guest.pages() == 65536
+    for address, data in tail:
+        guest.write(address, data)
+    return guest
+
+
+assert full("text", at(END - 2, 1), (END - 2, b"a"))("text") == 1
+assert full("text", at(END - 4, 3), (END - 4, "日".encode()))("text") == 1
+assert full("numbers", at(END - 8, 2), (END - 8, words(3, 4)))("numbers") == 7
+for name, answer, tail in [
+    ("text", at(END - 1, 1), (END - 1, b"\xff")),
+    ("text", at(END - 2, 2), (END - 2, b"a\xff")),
+    ("text", at(END - 3, 3), (END - 3, b"\xed\xa0\x80")),
+    ("text", at(END - 1, 1), (END - 1, b"a")),
+    ("text", at(END - 2, 1), (END - 2, b"\xff")),
+    ("text", at(END - 1, 2), (END - 1, b"a")),
+    ("words", indirect(lambda g: g.slice(words(END - 1, 1), 1, 4)), (END - 1, b"\xff")),
+]:
+    guest = full(name, answer, tail)
+    refused(guest, name)
+    refused(guest, "safe")
+# The same holds for the parameters of an export.
+guest = full("text", at(0, 0), (END - 1, b"\xff"))
+refused(guest, "wide", END - 1, 1)
+
+
 # The host cannot enter an export, and cannot resize what the guest owns.
 def nested(guest, ret):
     refused(guest, "safe")

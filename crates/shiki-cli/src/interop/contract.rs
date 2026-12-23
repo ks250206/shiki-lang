@@ -25,6 +25,7 @@ use wit_parser::{
 };
 
 mod imports;
+mod nested;
 
 /// An error in a Shiki declaration, or only in the WIT.
 #[derive(Debug, PartialEq)]
@@ -190,6 +191,8 @@ struct Outline<'a> {
     /// The same for every generated module of the program, whoever imports it.
     stubs: Vec<(&'a str, usize)>,
     functions: Vec<Declared<'a>>,
+    /// The types that `wit_types` declares, by name.
+    refined: BTreeMap<&'a str, Ref<'a>>,
     types: Vec<Row<'a>>,
 }
 
@@ -206,6 +209,9 @@ impl<'a> Outline<'a> {
             match next()? {
                 "import" => out.imports.push((next()?, next()?.parse().ok()?)),
                 "stub" => out.stubs.push((next()?, next()?.parse().ok()?)),
+                "refined" => {
+                    out.refined.insert(next()?, Ref::parse(next()?));
+                }
                 "fn" => {
                     let mut number = || next()?.parse::<usize>().ok();
                     let module = number()?;
@@ -277,6 +283,7 @@ impl<'a> Outline<'a> {
             .functions
             .iter()
             .all(|f| known(&f.result) && f.params.iter().all(|p| known(&p.1)))
+            && out.refined.values().all(known)
             && out.types.iter().all(|t| match &t.shape {
                 Shape::Structural(_, parts) => parts.iter().all(known),
                 Shape::Record { fields, .. } => fields.iter().all(|f| known(&f.2)),
@@ -425,6 +432,10 @@ impl Contract {
             let located = |m| Problem::wit(row.location.clone(), m);
             problems.extend(linker.problems.drain(..).map(located));
             rows.push_str(&line);
+        }
+        // Its messages are only clear for types that otherwise match.
+        if problems.is_empty() {
+            problems = nested::check(schema, self.imported.keys(), &outline);
         }
         for row in self.functions(Direction::Export) {
             let Some((module, shown)) = homes.get(&row.key.item) else {
