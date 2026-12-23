@@ -1,1 +1,2 @@
 *.shiki text eol=lf
+crates/shiki-cli/src/interop/*.mjs text eol=lf
