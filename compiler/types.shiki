@@ -230,14 +230,15 @@ pub fn is_numeric(t: Ty) -> Bool {
 
 // ------------------------------------------------------------ inference
 
-// The inference variables of one function (`types::Inference`).
-pub struct Inf { pub vars: Array[Option[Ty]] }
+// The inference variables of one function (`types::Inference`), and those
+// that the current unification has bound so far.
+pub struct Inf { pub vars: Array[Option[Ty]], bound: Array[Int] }
 
-pub fn new_inf() -> Inf { Inf { vars: [] } }
+pub fn new_inf() -> Inf { Inf { vars: [], bound: [] } }
 
 pub fn fresh(inf: Inf) -> (Inf, Ty) {
   let n = inf.vars.len()
-  (Inf { vars: inf.vars.push(None) }, Ty.TyVar(n))
+  (Inf { vars: inf.vars.push(None), ..inf }, Ty.TyVar(n))
 }
 
 pub fn follow(inf: Inf, t: Ty) -> Ty {
@@ -331,7 +332,22 @@ pub fn head(t: Ty) -> String {
 // A unification failure: its code and message.
 pub struct Mismatch { pub code: String, pub message: String }
 
+// The failure with the variables as they were when it occurred.
+struct Failure { inf: Inf, mismatch: Mismatch }
+
+fn failure(inf: Inf, code: String, left: Ty, right: Ty) -> Failure {
+  let message = "expected " + show(resolve(inf, left)) + ", found " + show(resolve(inf, right))
+  Failure { inf, mismatch: Mismatch { code, message } }
+}
+
 pub fn unify(inf: Inf, expected: Ty, actual: Ty) -> Result[Inf, Mismatch] {
+  match solve(Inf { bound: [], ..inf }, expected, actual) {
+    Ok(next) => Ok(next),
+    Err(f) => Err(f.mismatch),
+  }
+}
+
+fn solve(inf: Inf, expected: Ty, actual: Ty) -> Result[Inf, Failure] {
   if same(inf, expected, actual) {
     return Ok(inf)
   }
@@ -352,10 +368,10 @@ fn assign(inf: Inf, i: Int, t: Ty) -> Inf {
   let value = resolve(inf, t)
   let mut vars = inf.vars
   vars[i] = Some(value)
-  Inf { vars }
+  Inf { vars, bound: inf.bound.push(i) }
 }
 
-fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
+fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Failure] {
   match left {
     Ty.TyVar(i) => if !occurs(inf, i, right) {
       return Ok(assign(inf, i, right))
@@ -368,7 +384,6 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
     },
     _ => (),
   }
-  let fail = Mismatch { code: "SHK-T001", message: "expected " + show(resolve(inf, left)) + ", found " + show(resolve(inf, right)) }
   // Rust unifies concrete scientific types as a single value. Keep
   // the full type in diagnostics, while symbolic axes still unify below.
   if let Ty.TyNamed(name, _) = left {
@@ -376,64 +391,72 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
       if let Ty.TyNamed("Tensor", ys) = right {
         let xs = parts(left)
         if xs.len() != ys.len() || xs[0] != ys[0] {
-          return Err(Mismatch { code: "SHK-T009", ..fail })
+          return Err(failure(inf, "SHK-T009", left, right))
         }
-        let mut current = inf
-        for i in 1..<xs.len() { current = unify(current, xs[i], ys[i])? }
-        return Ok(current)
+        return unify_all(inf, xs, ys, 1)
       }
     }
     if name == "Quantity" || name == "Complex" || name == "Tensor" && !has_var(left) && !has_var(right) {
       if show(left) == show(right) {
         return Ok(inf)
       }
-      return Err(fail)
+      return Err(failure(inf, "SHK-T001", left, right))
     }
   }
   match (left, right) {
     (Ty.TyFn(a, r, e), Ty.TyFn(b, s, f)) => {
       if a.len() != b.len() {
-        return Err(fail)
+        return Err(failure(inf, "SHK-T001", left, right))
       }
       if e != f {
-        return Err(Mismatch { code: "SHK-E001", message: fail.message })
+        return Err(failure(inf, "SHK-E001", left, right))
       }
-      let mut current = inf
-      for i in 0..<a.len() { current = unify(current, a[i], b[i])? }
-      unify(current, r, s)
+      solve(unify_all(inf, a, b, 0)?, r, s)
     },
-    (Ty.TyFn(_, _, _), _) => Err(fail),
-    (_, Ty.TyFn(_, _, _)) => Err(fail),
+    (Ty.TyFn(_, _, _), _) => Err(failure(inf, "SHK-T001", left, right)),
+    (_, Ty.TyFn(_, _, _)) => Err(failure(inf, "SHK-T001", left, right)),
     _ => {
       let xs = parts(left)
       let ys = parts(right)
       if xs.is_empty() || head(left) != head(right) || xs.len() != ys.len() {
-        return Err(fail)
+        return Err(failure(inf, "SHK-T001", left, right))
       }
       if head(left) == "named Vector" || head(left) == "named Matrix" {
         for i in 1..<xs.len() {
           match (follow(inf, xs[i]), follow(inf, ys[i])) {
-            (Ty.TyOther(m), Ty.TyOther(n)) if m != n => return Err(Mismatch { code: "SHK-T009", ..fail }),
+            (Ty.TyOther(m), Ty.TyOther(n)) if m != n => return Err(failure(inf, "SHK-T009", left, right)),
             _ => (),
           }
         }
-        let mut current = inf
-        for i in 1..<xs.len() { current = unify(current, xs[i], ys[i])? }
-        return unify(current, xs[0], ys[0])
+        return solve(unify_all(inf, xs, ys, 1)?, xs[0], ys[0])
       }
-      let mut current = inf
-      for i in 0..<xs.len() { current = unify(current, xs[i], ys[i])? }
-      Ok(current)
+      unify_all(inf, xs, ys, 0)
     },
   }
 }
 
-// Unify completely or leave every variable unchanged.
-pub fn try_unify(inf: Inf, expected: Ty, actual: Ty) -> (Inf, Bool) {
-  match unify(inf, expected, actual) {
-    Ok(next) => (next, true),
-    Err(_) => (inf, false),
+// Unify the parts from `at` on.
+fn unify_all(inf: Inf, xs: Array[Ty], ys: Array[Ty], at: Int) -> Result[Inf, Failure] {
+  if at >= xs.len() {
+    return Ok(inf)
   }
+  unify_all(solve(inf, xs[at], ys[at])?, xs, ys, at + 1)
+}
+
+// Unify completely or leave every variable unchanged. Undoing the bindings of
+// a failure needs no copy of the variables, which a long function has many of.
+pub fn try_unify(inf: Inf, expected: Ty, actual: Ty) -> (Inf, Bool) {
+  match solve(Inf { bound: [], ..inf }, expected, actual) {
+    Ok(next) => (next, true),
+    Err(f) => (undo(f.inf), false),
+  }
+}
+
+fn undo(inf: Inf) -> Inf {
+  let bound = inf.bound
+  let mut vars = inf.vars
+  for i in bound { vars[i] = None }
+  Inf { vars, bound: [] }
 }
 
 // ------------------------------------------------------------ type text

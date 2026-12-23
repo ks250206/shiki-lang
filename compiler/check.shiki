@@ -312,6 +312,17 @@ fn argument_binding() {
 }
 
 @test
+fn lenient_inference_agrees_with_strict_inference() {
+  // A state from before the closure once reported the type of `x` too early.
+  for body in ["xs.iter().flat_map[Int](fn(x) { [x].iter() }).collect()", "xs.iter().map[Int](fn(x) { x + 1 }).collect()", "{ let y = Some(xs)\n y.unwrap_or([]) }"] {
+    let sources = [("@", "fn f(xs: Array[Int]) -> Array[Int] { " + body + " }")]
+    let strict = describe(check_package(sources))
+    assert strict.iter().all(fn(l: String) { !l.starts_with("!") })
+    assert describe_lenient(check_lenient(sources)) == strict
+  }
+}
+
+@test
 fn argument_errors() {
   for src in [
     "fn f(x: Int = false) {}",

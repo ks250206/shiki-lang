@@ -19,6 +19,8 @@ struct Input {
   source: lexer.Source,
   ts: Array[Token],
   w: Array[String],
+  // Whether each token is an identifier that is not a reserved word.
+  names: Array[Bool],
   close: Array[Int],
   open: Array[Int],
   errors: Array[Diagnostic],
@@ -52,6 +54,8 @@ fn closer(w: String) -> String {
 fn prepare(l: Lexed) -> Input {
   let mut ts: Array[Token] = []
   let mut w: Array[String] = []
+  let reserved = lexer.reserved()
+  let mut names: Array[Bool] = []
   let mut close: Array[Int] = []
   let mut open: Array[Int] = []
   let mut stack: Array[Int] = []
@@ -76,6 +80,7 @@ fn prepare(l: Lexed) -> Input {
     let i = ts.len()
     ts = ts.push(t)
     w = w.push(s)
+    names = names.push(t.kind == Kind.Ident && !reserved.contains(s))
     close = close.push(i)
     open = open.push(i)
     if opening(s) || t.kind == Kind.FStart {
@@ -177,7 +182,7 @@ fn prepare(l: Lexed) -> Input {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  Input { concrete: true, source: l.source, ts, w, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
+  Input { concrete: true, source: l.source, ts, w, names, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
 }
 
 fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
@@ -465,7 +470,7 @@ fn failure(p: Input, i: Int, message: String) -> Node {
   Node { issue: Some(error(p.ts[i], message)), ..node(p, "Failure", i, i) }
 }
 
-fn ident(p: Input, i: Int) -> Bool { p.ts[i].kind == Kind.Ident && !lexer.is_reserved(p.w[i]) }
+fn ident(p: Input, i: Int) -> Bool { p.names[i] }
 
 // The matching closer, or the end of input for an unclosed opener. A
 // production that reaches the end then fails there, where the lexer has
@@ -568,8 +573,6 @@ fn effect_clause(p: Input, i: Int, allow_tail: Bool) -> Parsed {
   }
   let stop = closing(p, j)
   let mut seen: Set[String] = Set.new()
-  let mut known: Array[String] = EFFECT_NAMES
-  for n in p.operation_names { known = known.push(n) }
   j += 1
   while j < stop && sep(p.w[j]) { j += 1 }
   while !(j == stop && p.w[j] == "}") {
@@ -602,7 +605,9 @@ fn effect_clause(p: Input, i: Int, allow_tail: Bool) -> Parsed {
       j += 2
     }
     let at = if imported { j - 1 } else { first }
-    if !imported && !known.contains(text) {
+    if !imported && !EFFECT_NAMES.contains(text) && !p.operation_names.contains(text) {
+      let mut known: Array[String] = EFFECT_NAMES
+      for n in p.operation_names { known = known.push(n) }
       let mut hint = did_you_mean(text, known)
       if hint == "" { hint = "; built-in effects: " + EFFECT_NAMES.join(", ") }
       return effect_failure(p, at, j, "unknown effect '" + text + "'" + hint)

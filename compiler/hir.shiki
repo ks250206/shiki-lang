@@ -163,18 +163,15 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
       let mut origins: Array[(String, Int)] = []
       let mut k = 0
       while k < family.len() {
-        for h in order {
-          let md = c.g.modules[h]
-          for item in md.program.traits {
-            if md.prefix + item.name.text != family[k] { continue }
-            for proto in item.methods {
-              methods = methods.push(proto)
-              origins = origins.push((family[k], h))
-            }
-            for parent in item.supers {
-              let q = resolve.canonical(c.g, h, parent.text)
-              if !family.contains(q) { family = family.push(q) }
-            }
+        for (h, item) in resolve.traits(c.g, family[k]) {
+          if !order.contains(h) { continue }
+          for proto in item.methods {
+            methods = methods.push(proto)
+            origins = origins.push((family[k], h))
+          }
+          for parent in item.supers {
+            let q = resolve.canonical(c.g, h, parent.text)
+            if !family.contains(q) { family = family.push(q) }
           }
         }
         k += 1

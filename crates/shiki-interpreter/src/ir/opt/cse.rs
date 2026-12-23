@@ -194,7 +194,7 @@ fn merge(f: &mut Function) {
         return;
     }
     // Values of the only predecessor are available, except in its handler.
-    let parent: Vec<Option<usize>> = bounds::predecessors(f)
+    let mut parent: Vec<Option<usize>> = bounds::predecessors(f)
         .into_iter()
         .enumerate()
         .map(|(b, from)| match from.as_slice() {
@@ -206,13 +206,18 @@ fn merge(f: &mut Function) {
     let mut gone: HashSet<ValueId> = HashSet::new();
     let mut same: HashMap<ValueId, ValueId> = HashMap::new();
     for start in 0..f.blocks.len() {
-        // Predecessors first. An unreachable cycle has no first block.
+        // Predecessors first. Only blocks that the entry cannot reach form a
+        // cycle, which has no first block. Cut it where it closes, or the
+        // lookup below would walk it forever.
         let mut chain = vec![];
         let mut next = Some(start);
         while let Some(b) = next
             && known[b].is_none()
-            && !chain.contains(&b)
         {
+            if chain.contains(&b) {
+                parent[chain[chain.len() - 1]] = None;
+                break;
+            }
             chain.push(b);
             next = parent[b];
         }

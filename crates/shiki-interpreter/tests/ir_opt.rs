@@ -7,7 +7,7 @@ use shiki_interpreter::{
         core::{self, Callee, Compare, Edge, Exit, Op, SwitchCase},
         opt::{
             IrMetrics, MetricsDelta, OPT_DISABLE_ENV, OptConfig, OptPass, compare_timed_execution,
-            is_deletable_when_unused, optimize, optimize_program,
+            is_deletable_when_unused, optimize, optimize_program, verify_native,
         },
         *,
     },
@@ -1453,4 +1453,62 @@ fn main() { let unused = Ask.handle(body, fn(x: Int) { x + 1 }) }",
         intrinsic::Intrinsic::TrapText,
         vec![ValueId(0)]
     )));
+}
+
+/// Repeated-read elimination looks names up along the only predecessor of each
+/// block. Blocks that the entry cannot reach may be their own ancestors, and
+/// stay in the program when unreachable-block elimination is off (#655).
+#[test]
+fn repeated_read_elimination_ends_on_an_unreachable_cycle() {
+    let row = IrTy::Array(Box::new(IrTy::Int));
+    let grid = IrTy::Array(Box::new(row.clone()));
+    let s = at(0, 6);
+    let program = |length: usize| {
+        let mut f = core::Function::new(signature("f", &[("g", grid.clone())], row.clone()));
+        let entry = f.block(s, [(s, grid.clone())]);
+        let cycle: Vec<_> = (0..length).map(|_| f.block(s, [])).collect();
+        let g = f.param(entry, 0);
+        let read = |f: &mut core::Function, b| {
+            let zero = f.emit(b, s, IrTy::Int, Op::Literal(Literal::Int(0)));
+            f.emit(b, s, row.clone(), Op::Index(g, zero))
+        };
+        read(&mut f, entry);
+        let result = read(&mut f, entry);
+        f.finish(entry, s, Exit::Return(result));
+        for (i, &b) in cycle.iter().enumerate() {
+            read(&mut f, b);
+            let target = cycle[(i + 1) % length];
+            let args = vec![];
+            f.finish(b, s, Exit::Jump(Edge { target, args }));
+        }
+        Program {
+            source_file_count: 1,
+            modules: vec![named("@", s)],
+            traits: vec![],
+            operations: vec![],
+            adts: vec![],
+            functions: vec![f],
+        }
+    };
+    let config = OptConfig::all().disable(OptPass::UnreachableBlocks);
+    assert!(config.rc_elision);
+    for length in 1..=3 {
+        let mut program = program(length);
+        verify(&program).unwrap();
+        // A lookup that never ends must fail this test, not hang the suite.
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            verify_native(&mut program, &config).unwrap();
+            done.send(program).unwrap();
+        });
+        let program = wait
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("a cycle of {length} blocks: {e}"));
+        let blocks = &program.functions[0].blocks;
+        assert_eq!(blocks.len(), length + 1, "the cycle must reach the pass");
+        // The two reads of the entry still merge.
+        let entry = blocks[0].instructions.iter();
+        let reads = entry.filter(|i| matches!(i.op, Op::Index(..)));
+        assert_eq!(reads.count(), 1);
+    }
 }

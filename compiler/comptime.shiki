@@ -1988,11 +1988,15 @@ fn evaluate_program(program: Program, st: St) -> Result[Evaluated, Diagnostic] {
   }
   let mut values: Array[(String, Constant)] = []
   let mut consts: Array[ast.Const] = []
+  // A read of the arena beside the call would share it, and the append in
+  // `value_node` would then copy every node for each constant (ADR 0366).
+  let mut spans: Array[Span] = []
+  for c in st.consts { spans = spans.push(st.arena[c.value].span) }
   for i in 0..<st.consts.len() {
     let c = st.consts[i]
     match st.values[i] {
       Some(v) => {
-        let (next, root) = value_node(st, v, st.arena[c.value].span)
+        let (next, root) = value_node(st, v, spans[i])
         st = next
         values = values.push((c.name.text, v))
         consts = consts.push(ast.Const { value: root, ..c })
