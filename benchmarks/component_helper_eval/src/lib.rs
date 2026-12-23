@@ -4,17 +4,23 @@
 #[cfg(feature = "cabi")]
 mod cabi;
 mod check;
+mod size;
 pub mod wire;
 
 use std::{
+    collections::BTreeSet,
     fmt,
     sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 pub use wasmtime;
 use wasmtime::{
     Collector, Config, Engine, OptLevel, ResourceLimiter, Store, Trap,
-    component::{Component, Func, Instance, Linker, Val},
+    component::{
+        Component, ComponentExportIndex, Func, Linker, Val,
+        types::{self, ComponentItem, Type},
+    },
 };
 
 pub const HANDSHAKE: &str = "shiki-component-helper/0 wasmtime/52.0.1";
@@ -85,8 +91,10 @@ pub struct Options {
     pub collector: Collector,
     pub optimize: bool,
     pub parallel: bool,
-    /// The heap doubles from here and a refused doubling is not retried with
-    /// less, so only a power-of-two start reaches a power-of-two cap.
+    /// Wasmtime asks for `max(2 * current, current + required)` and does not
+    /// retry with less when that is refused. While objects are small against
+    /// the heap, this doubles, and then a power-of-two start reaches a
+    /// power-of-two cap.
     pub gc_initial: u64,
 }
 
@@ -156,10 +164,16 @@ struct Current {
     call: Option<u64>,
     deadline: Option<Instant>,
     reason: Option<&'static str>,
+    /// The highest call number that has begun.
+    last: u64,
+    /// Cancelled before they began.
+    early: BTreeSet<u64>,
+    closed: bool,
 }
 
-/// Ends the running call by an epoch tick. The call number stops a late
-/// cancellation from hitting the next call.
+/// Ends the running call by an epoch tick. Call numbers increase. The number
+/// stops a late cancellation from hitting the next call, and keeps one that
+/// overtakes its call until that call begins.
 #[derive(Clone)]
 pub struct Canceller {
     engine: Engine,
@@ -168,19 +182,16 @@ pub struct Canceller {
 
 impl Canceller {
     fn new(engine: Engine) -> Self {
-        let this = Self {
+        Self {
             engine,
             state: Arc::default(),
-        };
-        let timer = this.clone();
-        std::thread::spawn(move || timer.watch());
-        this
+        }
     }
 
     fn watch(&self) {
         let (lock, wake) = &*self.state;
         let mut s = lock.lock().unwrap();
-        loop {
+        while !s.closed {
             s = match s.deadline {
                 None => wake.wait(s).unwrap(),
                 Some(at) => {
@@ -204,23 +215,43 @@ impl Canceller {
 
     pub fn cancel(&self, call: u64) {
         let mut s = self.state.0.lock().unwrap();
-        if s.call == Some(call) && s.reason.is_none() {
-            self.stop(&mut s, "cancelled");
+        if s.call == Some(call) {
+            if s.reason.is_none() {
+                self.stop(&mut s, "cancelled");
+            }
+        } else if call > s.last {
+            s.early.insert(call);
         }
     }
 
-    fn begin(&self, call: u64, timeout: Duration) {
+    /// Fails when the call was cancelled before it began.
+    fn begin(&self, call: u64, timeout: Duration) -> Result<(), &'static str> {
         let mut s = self.state.0.lock().unwrap();
-        *s = Current {
-            call: Some(call),
-            deadline: Some(Instant::now() + timeout),
-            reason: None,
-        };
+        s.last = s.last.max(call);
+        let early = s.early.remove(&call);
+        s.early.retain(|&c| c > call);
+        if early {
+            return Err("cancelled");
+        }
+        s.call = Some(call);
+        s.deadline = Some(Instant::now() + timeout);
+        s.reason = None;
         self.state.1.notify_one();
+        Ok(())
     }
 
+    /// Why the result must not be delivered. The watcher may not have run yet
+    /// when the deadline has passed, so this looks at the clock itself.
     fn end(&self) -> Option<&'static str> {
-        std::mem::take(&mut *self.state.0.lock().unwrap()).reason
+        let mut s = self.state.0.lock().unwrap();
+        s.call = None;
+        let late = s.deadline.take().is_some_and(|at| at <= Instant::now());
+        s.reason.take().or(late.then_some("timeout"))
+    }
+
+    fn close(&self) {
+        self.state.0.lock().unwrap().closed = true;
+        self.state.1.notify_one();
     }
 }
 
@@ -228,6 +259,14 @@ pub struct Runtime {
     engine: Engine,
     pub options: Options,
     pub canceller: Canceller,
+    watcher: Option<JoinHandle<()>>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.canceller.close();
+        let _ = self.watcher.take().map(JoinHandle::join);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -274,10 +313,13 @@ impl Runtime {
             .wasm_backtrace_max_frames(None);
         let engine = Engine::new(&c)?;
         let canceller = Canceller::new(engine.clone());
+        let timer = canceller.clone();
+        let watcher = Some(std::thread::spawn(move || timer.watch()));
         Ok(Self {
             engine,
             options,
             canceller,
+            watcher,
         })
     }
 
@@ -293,8 +335,8 @@ impl Runtime {
 
     fn store(&self) -> Result<Store<Usage>, Failure> {
         let limits = self.options.limits.clone();
-        let data = limits.data_bytes;
         let fuel = limits.fuel;
+        let limits_host = limits.data_bytes.saturating_mul(256);
         let mut store = Store::new(
             &self.engine,
             Usage {
@@ -309,8 +351,8 @@ impl Runtime {
             .set_fuel(fuel)
             .map_err(|e| Failure::new("internal", e.to_string()))?;
         // Bounds what the host allocates while lifting, before we can measure.
-        // The unit is host bytes: one list element costs a whole `Val`.
-        store.set_hostcall_fuel(data.saturating_mul(size_of::<Val>()));
+        // The unit is host bytes: a one-byte record field costs over 64.
+        store.set_hostcall_fuel(limits_host);
         Ok(store)
     }
 
@@ -333,7 +375,12 @@ impl Runtime {
                 };
             }
         };
-        self.canceller.begin(call, timeout);
+        if let Err(kind) = self.canceller.begin(call, timeout) {
+            return Outcome {
+                stats,
+                result: fail(kind, "the call was interrupted"),
+            };
+        }
         let result = self.run(&mut store, component, export, args, &mut stats);
         let reason = self.canceller.end();
         stats.fuel = self.options.limits.fuel - store.get_fuel().unwrap_or(0);
@@ -357,20 +404,53 @@ impl Runtime {
         args: &[String],
         stats: &mut Stats,
     ) -> wasmtime::Result<Option<String>> {
+        let export = self.export(component, export).map_err(Tagged)?;
         let start = Instant::now();
         // The linker is always empty.
         let instance = Linker::new(&self.engine).instantiate(&mut *store, component)?;
         stats.instantiate_us = start.elapsed().as_micros() as u64;
-        let func = lookup(store, &instance, export).ok_or_else(|| {
-            wasmtime::Error::from(Tagged(Failure::new(
-                "export",
-                format!("no function `{export}`"),
-            )))
-        })?;
+        let func = instance.get_func(&mut *store, export).expect("checked");
         let start = Instant::now();
         let value = invoke(store, &func, args, self.options.limits.data_bytes);
         stats.call_us = start.elapsed().as_micros() as u64;
         value
+    }
+
+    /// `name` is a world-level function, `interface#name` one in that interface.
+    ///
+    /// Wasmtime's own lookup falls back to a semver-compatible version: asked
+    /// for `a:b/c@1.0.0` it returns `a:b/c@1.2.0`. A grant names one version, so
+    /// the literal names in the component's type decide first. A bare name
+    /// never reaches into an interface.
+    fn export(&self, component: &Component, export: &str) -> Result<ComponentExportIndex, Failure> {
+        let missing = || Failure::new("export", format!("no function `{export}`"));
+        let (interface, name) = match export.split_once('#') {
+            Some((interface, name)) => (Some(interface), name),
+            None => (None, export),
+        };
+        let ty = component.component_type();
+        let item = |e: types::ComponentExtern<'_>| e.ty;
+        let (found, parent) = match interface {
+            None => (ty.get_export(&self.engine, name).map(item), None),
+            Some(interface) => {
+                let Some(ComponentItem::ComponentInstance(i)) =
+                    ty.get_export(&self.engine, interface).map(item)
+                else {
+                    return Err(missing());
+                };
+                let parent = component.get_export_index(None, interface);
+                (
+                    i.get_export(&self.engine, name).map(item),
+                    Some(parent.ok_or_else(missing)?),
+                )
+            }
+        };
+        if !matches!(found, Some(ComponentItem::ComponentFunc(_))) {
+            return Err(missing());
+        }
+        component
+            .get_export_index(parent.as_ref(), name)
+            .ok_or_else(missing)
     }
 
     /// Latency of an instance that stays alive. Only for the measurements.
@@ -383,7 +463,8 @@ impl Runtime {
     ) -> wasmtime::Result<Duration> {
         let mut store = self.store().map_err(Tagged)?;
         let instance = Linker::new(&self.engine).instantiate(&mut store, component)?;
-        let func = lookup(&mut store, &instance, export).expect("export");
+        let export = self.export(component, export).map_err(Tagged)?;
+        let func = instance.get_func(&mut store, export).expect("checked");
         let start = Instant::now();
         for _ in 0..calls {
             store.set_fuel(self.options.limits.fuel)?;
@@ -402,17 +483,9 @@ impl fmt::Display for Tagged {
 }
 impl std::error::Error for Tagged {}
 
-/// `name` is a world-level function, `interface#name` one in that interface.
-/// A bare name never reaches into an interface.
-fn lookup(store: &mut Store<Usage>, instance: &Instance, export: &str) -> Option<Func> {
-    match export.split_once('#') {
-        None => instance.get_func(&mut *store, export),
-        Some((interface, name)) => {
-            let interface = instance.get_export_index(&mut *store, None, interface)?;
-            let index = instance.get_export_index(&mut *store, Some(&interface), name)?;
-            instance.get_func(&mut *store, index)
-        }
-    }
+fn measure(ty: &Type, v: &Val) -> wasmtime::Result<usize> {
+    let size = size::Sizer::new(ty.clone()).size(v);
+    size.ok_or_else(|| Tagged(Failure::new("value", "unsupported value")).into())
 }
 
 fn invoke(
@@ -435,7 +508,7 @@ fn invoke(
     let mut values = Vec::with_capacity(args.len());
     for (ty, text) in params.iter().zip(args) {
         let v = Val::from_wave(ty, text).map_err(|e| bad(format!("{e:#}")))?;
-        size += data_size(&v);
+        size += measure(ty, &v)?;
         values.push(v);
     }
     if size > limit {
@@ -447,7 +520,10 @@ fn invoke(
     }
     let mut results = vec![Val::Bool(false); ty.results().len()];
     func.call(&mut *store, &values, &mut results)?;
-    let size: usize = results.iter().map(data_size).sum();
+    let size = match (ty.results().next(), results.first()) {
+        (Some(ty), Some(v)) => measure(&ty, v)?,
+        _ => 0,
+    };
     if size > limit {
         return Err(Tagged(Failure::new(
             "output-size",
@@ -456,26 +532,6 @@ fn invoke(
         .into());
     }
     results.first().map(Val::to_wave).transpose()
-}
-
-/// Payload bytes, close to the canonical layout without its padding.
-fn data_size(v: &Val) -> usize {
-    let payload = |p: &Option<Box<Val>>| p.as_deref().map_or(0, data_size);
-    match v {
-        Val::Bool(_) | Val::S8(_) | Val::U8(_) => 1,
-        Val::S16(_) | Val::U16(_) => 2,
-        Val::S32(_) | Val::U32(_) | Val::Float32(_) | Val::Char(_) => 4,
-        Val::S64(_) | Val::U64(_) | Val::Float64(_) => 8,
-        Val::String(s) => 8 + s.len(),
-        Val::List(vs) => 8 + vs.iter().map(data_size).sum::<usize>(),
-        Val::Tuple(vs) => vs.iter().map(data_size).sum(),
-        Val::Record(fs) => fs.iter().map(|(_, v)| data_size(v)).sum(),
-        Val::Variant(_, p) | Val::Option(p) => 1 + payload(p),
-        Val::Result(Ok(p) | Err(p)) => 1 + payload(p),
-        Val::Enum(_) => 1,
-        Val::Flags(names) => 4 + names.len(),
-        _ => usize::MAX / 4,
-    }
 }
 
 fn classify(e: wasmtime::Error, refused: Option<usize>) -> Failure {
@@ -495,4 +551,46 @@ fn classify(e: wasmtime::Error, refused: Option<usize>) -> Failure {
         .map(|n| format!(" (refused growth to {n} bytes)"))
         .unwrap_or_default();
     Failure::new(kind, format!("{e:#}{note}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No watcher runs here, so only `end` can notice the deadline.
+    #[test]
+    fn a_late_result_is_suppressed_without_the_watcher() {
+        let c = Canceller::new(Engine::default());
+        c.begin(1, Duration::ZERO).unwrap();
+        assert_eq!(c.end(), Some("timeout"));
+        c.begin(2, Duration::from_secs(60)).unwrap();
+        assert_eq!(c.end(), None);
+        c.begin(3, Duration::from_secs(60)).unwrap();
+        c.cancel(3);
+        assert_eq!(c.end(), Some("cancelled"), "finished before it noticed");
+    }
+
+    #[test]
+    fn cancellations_are_kept_for_their_call_only() {
+        let c = Canceller::new(Engine::default());
+        let long = Duration::from_secs(60);
+        c.cancel(2);
+        c.begin(1, long).unwrap();
+        assert_eq!(c.end(), None);
+        assert_eq!(c.begin(2, long), Err("cancelled"));
+        c.cancel(1);
+        c.cancel(2);
+        c.begin(3, long).unwrap();
+        assert_eq!(c.end(), None);
+        assert!(c.state.0.lock().unwrap().early.is_empty());
+    }
+
+    #[test]
+    fn dropping_a_runtime_ends_its_watcher() {
+        let r = Runtime::new(Options::default()).unwrap();
+        let state = Arc::downgrade(&r.canceller.state);
+        assert_eq!(state.strong_count(), 2, "the runtime and its watcher");
+        drop(r);
+        assert_eq!(state.strong_count(), 0);
+    }
 }

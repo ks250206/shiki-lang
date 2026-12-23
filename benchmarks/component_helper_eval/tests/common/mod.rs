@@ -8,8 +8,12 @@ use wit_parser::Resolve;
 /// The output of `shiki build fixtures/shapes.shiki --target component`.
 /// `run.py` makes it, so that the repository contains no binaries.
 pub fn shapes() -> Vec<u8> {
-    let path = std::env::var_os("SHIKI_SHAPES").expect("SHIKI_SHAPES: use run.py");
-    std::fs::read(path).unwrap()
+    let built = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/target/fixtures/shapes.component.wasm"
+    );
+    let path = std::env::var_os("SHIKI_SHAPES").unwrap_or(built.into());
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}. Use run.py first.", path.display()))
 }
 
 pub const SHAPES: &[&str] = &[
@@ -92,9 +96,13 @@ pub const INTERFACE: &str = "eval:geometry/shapes@0.1.0";
 /// The Shiki component, exported as one interface. Shiki cannot generate
 /// interface exports before #673.
 pub fn interface() -> Vec<u8> {
+    interface_named(INTERFACE)
+}
+
+pub fn interface_named(name: &str) -> Vec<u8> {
     compose(&[("shiki:library", &shapes())], |g, ids| {
         let instance = g.instantiate(ids[0]);
-        g.export(instance, INTERFACE).unwrap();
+        g.export(instance, name).unwrap();
     })
 }
 

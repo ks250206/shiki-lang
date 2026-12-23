@@ -2,11 +2,44 @@
 //! after a deadline and kills it. It does not use Wasmtime.
 use component_helper_eval::wire;
 use std::{
+    collections::VecDeque,
+    io::Read,
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
-    time::Duration,
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
+
+/// How long the helper may take to report a timeout or a cancellation. After
+/// that the parent stops trusting it and kills it.
+pub const GRACE: Duration = Duration::from_millis(250);
+
+/// The parent's own record of a call. It decides without the helper's help.
+pub struct Pending {
+    pub deadline: Instant,
+    pub cancelled: Option<Instant>,
+}
+
+impl Pending {
+    /// When to give up waiting.
+    pub fn kill_at(&self) -> Instant {
+        self.cancelled
+            .map_or(self.deadline, |at| at.min(self.deadline))
+            + GRACE
+    }
+
+    /// A result is delivered only if it arrived in time and nobody cancelled.
+    pub fn accept(&self, arrived: Instant) -> Result<(), String> {
+        if self.cancelled.is_some() {
+            return Err("cancelled: result discarded by the parent".into());
+        }
+        if arrived > self.deadline {
+            return Err("timeout: result discarded by the parent".into());
+        }
+        Ok(())
+    }
+}
 
 // Cargo sets this for tests but not for examples.
 pub const HELPER: &str = match option_env!("CARGO_BIN_EXE_shiki-component-helper") {
@@ -17,8 +50,10 @@ pub const HELPER: &str = match option_env!("CARGO_BIN_EXE_shiki-component-helper
 pub struct Client {
     pub child: Child,
     input: ChildStdin,
-    replies: Receiver<Vec<Vec<u8>>>,
+    replies: Receiver<(Instant, Vec<Vec<u8>>)>,
+    errors: Option<JoinHandle<String>>,
     calls: u64,
+    pending: VecDeque<(u64, Pending)>,
     _job: job::Job,
 }
 
@@ -50,16 +85,22 @@ impl Client {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let job = job::Job::new(&child, memory);
         let input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).trim().to_string()
+        });
         let (send, replies) = channel();
         std::thread::spawn(move || {
             while let Ok(Some(reply)) = wire::read(&mut output) {
-                if send.send(reply).is_err() {
+                if send.send((Instant::now(), reply)).is_err() {
                     return;
                 }
             }
@@ -68,7 +109,9 @@ impl Client {
             child,
             input,
             replies,
+            errors: Some(errors),
             calls: 0,
+            pending: VecDeque::new(),
             _job: job,
         }
     }
@@ -80,21 +123,30 @@ impl Client {
 
     /// Kills the helper when it does not answer in time.
     pub fn receive(&mut self, limit: Duration) -> Result<Vec<Vec<u8>>, String> {
-        let reply = match self.replies.recv_timeout(limit) {
+        self.receive_at(limit).1
+    }
+
+    fn receive_at(&mut self, limit: Duration) -> (Instant, Result<Vec<Vec<u8>>, String>) {
+        let (arrived, reply) = match self.replies.recv_timeout(limit) {
             Ok(r) => r,
             Err(e) => {
                 let _ = self.child.kill();
                 let status = self.child.wait().unwrap();
-                return Err(match e {
+                let errors = self.errors.take().map(|t| t.join().unwrap());
+                let message = match e {
                     RecvTimeoutError::Timeout => "killed: no reply in time".into(),
-                    RecvTimeoutError::Disconnected => format!("died: {status}"),
-                });
+                    RecvTimeoutError::Disconnected => {
+                        format!("died: {status}: {}", errors.unwrap_or_default())
+                    }
+                };
+                return (Instant::now(), Err(message));
             }
         };
-        match &reply[0][..] {
+        let reply = match &reply[0][..] {
             b"ok" => Ok(reply[1..].to_vec()),
             _ => Err(String::from_utf8(reply[1].clone()).unwrap()),
-        }
+        };
+        (arrived, reply)
     }
 
     pub fn hello(&mut self) -> String {
@@ -129,19 +181,33 @@ impl Client {
         );
         let mut fields: Vec<&[u8]> = vec![b"call", &id, &call, &timeout, export.as_bytes()];
         fields.extend(args.iter().map(|a| a.as_bytes()));
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        self.pending.push_back((
+            self.calls,
+            Pending {
+                deadline,
+                cancelled: None,
+            },
+        ));
         self.send(&fields);
         self.calls
     }
 
     pub fn cancel(&mut self, call: u64) {
+        if let Some((_, p)) = self.pending.iter_mut().find(|(c, _)| *c == call) {
+            p.cancelled.get_or_insert_with(Instant::now);
+        }
         self.send(&[b"cancel", &call.to_le_bytes()]);
     }
 
+    /// Waits for the oldest call: until its deadline and `GRACE`, no longer.
     pub fn finish(&mut self) -> Result<Reply, String> {
-        let mut reply = self
-            .receive(Duration::from_secs(20))?
-            .into_iter()
-            .map(|f| String::from_utf8(f).unwrap());
+        let (_, pending) = self.pending.pop_front().expect("no call was sent");
+        let left = pending.kill_at().saturating_duration_since(Instant::now());
+        let (arrived, reply) = self.receive_at(left);
+        let reply = reply?;
+        pending.accept(arrived)?;
+        let mut reply = reply.into_iter().map(|f| String::from_utf8(f).unwrap());
         Ok(Reply {
             stats: reply.next().unwrap(),
             value: reply.next(),

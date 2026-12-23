@@ -17,6 +17,10 @@ pub const FEATURES: WasmFeatures = WasmFeatures::WASM2
     .union(WasmFeatures::EXTENDED_CONST);
 
 pub fn check(bytes: &[u8], limits: &Limits) -> Result<(), Failure> {
+    check_with(bytes, limits, FEATURES)
+}
+
+fn check_with(bytes: &[u8], limits: &Limits, features: WasmFeatures) -> Result<(), Failure> {
     if bytes.len() > limits.module_bytes {
         return fail(
             "module-size",
@@ -27,13 +31,14 @@ pub fn check(bytes: &[u8], limits: &Limits) -> Result<(), Failure> {
         return fail("invalid", "expected a component");
     }
     // Validation precedes everything else, so the walk below sees sound input.
-    let types = Validator::new_with_features(FEATURES)
+    let types = Validator::new_with_features(features)
         .validate_all(bytes)
         .map_err(|e| Failure::new("invalid", e.to_string()))?;
     // Nested components can only receive what the root passes to them, so only
     // root imports can ask the host for anything.
     let mut depth = 0u32;
     let mut tables = 0;
+    let mut refused = Vec::new();
     for payload in Parser::new(0).parse_all(bytes) {
         let payload = payload.map_err(|e| Failure::new("invalid", e.to_string()))?;
         match payload {
@@ -53,7 +58,7 @@ pub fn check(bytes: &[u8], limits: &Limits) -> Result<(), Failure> {
                     let item = types.as_ref().component_item_for_import(name);
                     let ok = item.is_some_and(|i| type_only(types.as_ref(), &i.ty, 0));
                     if !ok {
-                        return fail("import", format!("`{name}` asks for a runtime capability"));
+                        refused.push(format!("`{name}`"));
                     }
                 }
             }
@@ -99,6 +104,10 @@ pub fn check(bytes: &[u8], limits: &Limits) -> Result<(), Failure> {
             return fail("tables", "a Core module may use one table");
         }
     }
+    if !refused.is_empty() {
+        let names = refused.join(", ");
+        return fail("import", format!("runtime capabilities requested: {names}"));
+    }
     Ok(())
 }
 
@@ -120,4 +129,33 @@ fn instance(types: TypesRef<'_>, id: ComponentInstanceTypeId, depth: u32) -> boo
         .exports
         .values()
         .all(|item| type_only(types, &item.ty, depth))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The validator refuses a component start section while `value` types are
+    /// off. This enables them to show that our own check stops it as well.
+    #[test]
+    fn component_start_section() {
+        let bytes = wat::parse_str(
+            r#"(component
+            (core module $m (func (export "f")))
+            (core instance $i (instantiate $m))
+            (func $f (canon lift (core func $i "f")))
+            (start $f))"#,
+        )
+        .unwrap();
+        let limits = Limits::default();
+        let e = check(&bytes, &limits).unwrap_err();
+        assert_eq!(e.kind, "invalid");
+        assert!(
+            e.message
+                .contains("component model `value`s is not enabled"),
+            "{e}"
+        );
+        let e = check_with(&bytes, &limits, FEATURES | WasmFeatures::CM_VALUES).unwrap_err();
+        assert_eq!(e.kind, "start", "{e}");
+    }
 }

@@ -11,16 +11,27 @@
     "sha256": "ddd2906fd18948ec800b386cfc5f7619572c14b735c3237120ef77a7bb061b64"
   },
   "sizes": {
-    "helper": 13080064,
+    "helper": 13143552,
     "shiki": 66689536
   },
   "tests": {
+    "unit": {
+      "passed": 5,
+      "observed": [
+        "test check::tests::component_start_section ... ok",
+        "test size::tests::discriminant_widths ... ok",
+        "test tests::a_late_result_is_suppressed_without_the_watcher ... ok",
+        "test tests::cancellations_are_kept_for_their_call_only ... ok",
+        "test tests::dropping_a_runtime_ends_its_watcher ... ok"
+      ]
+    },
     "values": {
-      "passed": 7,
+      "passed": 8,
       "observed": [
         "test arguments_are_checked_against_the_component_type ... ok",
         "test both_collectors_run_shiki_code ... ok",
         "test composed_component ... ok",
+        "test grants_name_one_exact_version ... ok",
         "test interface_export ... ok",
         "test shiki_values_round_trip ... ok",
         "test type_only_imports_need_nothing_from_the_linker ... ok",
@@ -28,37 +39,37 @@
       ]
     },
     "limits": {
-      "passed": 24,
+      "passed": 31,
       "observed": [
-        "test capability_imports ... load: import: `f` asks for a runtime capability",
-        "load: import: `wasi:cli/environment@0.2.0` asks for a runtime capability",
-        "load: import: `r` asks for a runtime capability",
-        "load: import: `i` asks for a runtime capability",
-        "load: import: `i` asks for a runtime capability",
-        "load: import: `m` asks for a runtime capability",
-        "load: import: `c` asks for a runtime capability",
-        "load: import: `r` asks for a runtime capability",
-        "load: invalid: local resource type found in imports (at offset 0x2f)",
+        "test capability_imports ... load: invalid: local resource type found in imports (at offset 0x2f)",
         "load: invalid: support for component model `value`s is not enabled (at offset 0xb)",
         "load: builtin: unsupported canonical built-in",
         "load: invalid: `task.cancel` requires the component model async feature (at offset 0xb)",
         "load: invalid: expected a component",
-        "test compile_memory ... compile memory: died: exit code: 0xc0000409",
-        "test compile_time ... bulky: 3581277 bytes, 750105 us",
+        "test compile_memory ... compile memory: died: exit code: 0xc0000409: memory allocation of 564 bytes failed",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        "test compile_time ... bulky: 3581277 bytes, 740883 us",
+        "test composite_data_boundaries ... ok",
         "test data_in_and_out ... caption[\"\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: input-size: 65537 bytes exceed 65536",
         "twice[\"\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: output-size: 80008 bytes exceed 65536",
         "f[]: output-size: wasm trap: too much data is being copied between the host and the guest: fuel allocated for hostcalls has been exhausted",
-        "oversized lift: 856.5µs",
+        "oversized lift: 813.1µs",
+        "test deadline_and_cancellation_in_the_parent ... parent, cancel=false: killed: no reply in time after 310.6823ms",
+        "parent, cancel=true: killed: no reply in time after 256.0188ms",
+        "test deadline_in_the_helper ... ok",
+        "test early_cancellation ... 100 early cancellations: 2.4693ms",
         "test empty_linker_is_the_second_barrier ... engine: component imports instance `i`, but a matching implementation was not found in the linker: instance export `f` has the wrong type: function implementation is missing",
-        "test end_of_input_ends_the_helper ... ok",
+        "test end_of_input_ends_a_running_call ... end of input during a call: 1.9713ms",
+        "test end_of_input_ends_an_idle_helper ... ok",
         "test fuel ... spin[\"9000000000000\"]: fuel: wasm trap: all fuel consumed by WebAssembly",
         "spin[\"9000000000000\"]: fuel: wasm trap: all fuel consumed by WebAssembly",
-        "f[]: fuel: wasm trap: all fuel consumed by WebAssembly",
+        "spin[\"1000000\"]: fuel: wasm trap: all fuel consumed by WebAssembly",
+        "test fuel_charges_each_byte_of_a_bulk_instruction ... ok",
         "test fuel_covers_initialization ... ok",
-        "test fuel_does_not_bound_collection_time ... 10M fuel: plain loop 2.8831ms, with collections 1.3941602s",
+        "test fuel_does_not_bound_collection_time ... 10M fuel: plain loop 3.4882ms, with collections 1.3753091s",
         "test gc_heap ... f[\"100000\"]: fuel: wasm trap: all fuel consumed by WebAssembly",
         "f[]: memory: GC heap out of memory: no capacity for allocation of 864 bytes (refused growth to 67108864 bytes)",
-        "test gc_heap_is_reclaimed ... reclaimed: instantiate_us=26 call_us=297 fuel=6554904 gc_heap=1048576 memory_total=1048576",
+        "test gc_heap_is_reclaimed ... reclaimed: instantiate_us=27 call_us=305 fuel=6554904 gc_heap=1048576 memory_total=1048576",
         "test gc_heap_usable_share ... usable Copying, initial 0: 12224 KiB live, heap 24576 KiB at refusal",
         "usable Copying, initial 1048576: 16320 KiB live, heap 32768 KiB at refusal",
         "usable DeferredReferenceCounting, initial 0: 32704 KiB live, heap 32768 KiB at refusal",
@@ -66,6 +77,7 @@
         "test guest_traps_do_not_end_the_session ... overflow[\"1\"]: trap: wasm trap: wasm `unreachable` instruction executed",
         "shiki overflow: trap: wasm trap: wasm `unreachable` instruction executed",
         "test hostile_frames ... ok",
+        "test late_results_in_the_parent ... ok",
         "test linear_memory ... f[]: trap: wasm trap: wasm `unreachable` instruction executed (refused growth to 33619968 bytes)",
         "f[]: memory: memory minimum size of 513 pages exceeds memory limits (refused growth to 33619968 bytes)",
         "test module_size ... load: module-size: 4194305 bytes exceed 4194304",
@@ -81,7 +93,7 @@
         "f[]: guest: resource limit exceeded: memory count too high at 9",
         "f[]: guest: resource limit exceeded: table count too high at 9",
         "f[]: guest: table minimum size of 4097 elements exceeds table limits",
-        "test timeout_and_cancel_by_epoch ... timeout after 102.5906ms",
+        "test timeout_and_cancel_by_epoch ... timeout after 100.9061ms",
         "test timeout_and_cancel_over_the_pipe ... ok",
         "test ungranted_exports ... ok"
       ]
@@ -91,52 +103,52 @@
     "compile_limits": {
       "many_functions": {
         "bytes": 3581277,
-        "compile_us": 757910,
+        "compile_us": 739108,
         "error": null,
         "memory": {
-          "peak_commit_kib": 45400,
-          "peak_rss_kib": 51232,
-          "rss_kib": 19708
+          "peak_commit_kib": 45060,
+          "peak_rss_kib": 51016,
+          "rss_kib": 16704
         }
       },
       "one_1_mib_function": {
         "bytes": 1017904,
-        "compile_us": 238522,
+        "compile_us": 246417,
         "error": null,
         "memory": {
-          "peak_commit_kib": 276580,
-          "peak_rss_kib": 173008,
-          "rss_kib": 11988
+          "peak_commit_kib": 276596,
+          "peak_rss_kib": 172708,
+          "rss_kib": 12728
         }
       },
       "one_function": {
         "bytes": 371904,
-        "compile_us": 93218,
+        "compile_us": 86978,
         "error": null,
         "memory": {
           "peak_commit_kib": 87940,
-          "peak_rss_kib": 71124,
-          "rss_kib": 11628
+          "peak_rss_kib": 71240,
+          "rss_kib": 11760
         }
       },
       "one_largest_function": {
         "bytes": 3221907,
-        "compile_us": 793490,
+        "compile_us": 773164,
         "error": null,
         "memory": {
-          "peak_commit_kib": 974824,
-          "peak_rss_kib": 516712,
-          "rss_kib": 17388
+          "peak_commit_kib": 975016,
+          "peak_rss_kib": 517456,
+          "rss_kib": 17636
         }
       },
       "smallest": {
         "bytes": 165,
-        "compile_us": 843,
+        "compile_us": 825,
         "error": null,
         "memory": {
-          "peak_commit_kib": 972,
-          "peak_rss_kib": 10316,
-          "rss_kib": 10280
+          "peak_commit_kib": 1000,
+          "peak_rss_kib": 10376,
+          "rss_kib": 10340
         }
       }
     },
@@ -144,150 +156,150 @@
     "in_process": [
       {
         "check": {
-          "min_us": 135.0,
+          "min_us": 136.6,
           "n": 100,
-          "p50_us": 137.7,
-          "p95_us": 174.8
+          "p50_us": 140.9,
+          "p95_us": 167.3
         },
         "check_and_compile": {
-          "min_us": 32374.8,
+          "min_us": 32365.1,
           "n": 30,
-          "p50_us": 33514.3,
-          "p95_us": 36647.6
+          "p50_us": 33237.1,
+          "p95_us": 33969.9
         },
         "engine_new": {
-          "min_us": 12.7,
+          "min_us": 45.9,
           "n": 20,
-          "p50_us": 17.1,
-          "p95_us": 28.5
+          "p50_us": 55.9,
+          "p95_us": 96.2
         },
         "fresh_call": {
-          "min_us": 29.6,
+          "min_us": 30.9,
           "n": 3000,
-          "p50_us": 32.5,
-          "p95_us": 36.4
+          "p50_us": 33.5,
+          "p95_us": 35.9
         },
         "optimize": true,
         "parallel": false,
-        "reused_instance_mean_us": 4.3
+        "reused_instance_mean_us": 5.0
       },
       {
         "check": {
-          "min_us": 138.2,
+          "min_us": 134.4,
           "n": 100,
-          "p50_us": 140.3,
-          "p95_us": 154.6
+          "p50_us": 135.9,
+          "p95_us": 145.9
         },
         "check_and_compile": {
-          "min_us": 17520.1,
+          "min_us": 17549.8,
           "n": 30,
-          "p50_us": 18086.6,
-          "p95_us": 18734.4
+          "p50_us": 18095.8,
+          "p95_us": 19906.8
         },
         "engine_new": {
-          "min_us": 12.0,
+          "min_us": 36.4,
           "n": 20,
-          "p50_us": 15.2,
-          "p95_us": 32.2
+          "p50_us": 41.1,
+          "p95_us": 150.3
         },
         "fresh_call": {
-          "min_us": 29.6,
+          "min_us": 30.5,
           "n": 3000,
-          "p50_us": 32.5,
-          "p95_us": 34.1
+          "p50_us": 33.9,
+          "p95_us": 36.1
         },
         "optimize": true,
         "parallel": true,
-        "reused_instance_mean_us": 4.2
+        "reused_instance_mean_us": 5.5
       },
       {
         "check": {
-          "min_us": 134.6,
+          "min_us": 134.0,
           "n": 100,
-          "p50_us": 137.5,
-          "p95_us": 145.7
+          "p50_us": 136.1,
+          "p95_us": 145.8
         },
         "check_and_compile": {
-          "min_us": 26206.8,
+          "min_us": 26153.3,
           "n": 30,
-          "p50_us": 26895.9,
-          "p95_us": 27955.2
+          "p50_us": 26928.0,
+          "p95_us": 27588.4
         },
         "engine_new": {
-          "min_us": 10.7,
+          "min_us": 38.8,
           "n": 20,
-          "p50_us": 13.9,
-          "p95_us": 39.2
+          "p50_us": 39.4,
+          "p95_us": 62.0
         },
         "fresh_call": {
-          "min_us": 30.1,
+          "min_us": 30.9,
           "n": 3000,
-          "p50_us": 33.5,
-          "p95_us": 37.7
+          "p50_us": 34.6,
+          "p95_us": 37.5
         },
         "optimize": false,
         "parallel": false,
-        "reused_instance_mean_us": 4.6
+        "reused_instance_mean_us": 5.4
       }
     ],
     "process": {
       "memory_after_calls": {
-        "peak_commit_kib": 3940,
-        "peak_rss_kib": 11944,
-        "rss_kib": 11372
+        "peak_commit_kib": 4108,
+        "peak_rss_kib": 12144,
+        "rss_kib": 11488
       },
       "memory_idle": {
-        "peak_commit_kib": 820,
-        "peak_rss_kib": 4600,
-        "rss_kib": 4600
+        "peak_commit_kib": 812,
+        "peak_rss_kib": 4612,
+        "rss_kib": 4612
       },
       "one_shot_spawn_compile_call": {
-        "min_us": 40648.8,
+        "min_us": 40685.8,
         "n": 40,
-        "p50_us": 41690.1,
-        "p95_us": 42677.6
+        "p50_us": 41529.9,
+        "p95_us": 43376.6
       },
       "spawn_and_handshake": {
-        "min_us": 3837.4,
+        "min_us": 3673.3,
         "n": 40,
-        "p50_us": 4126.2,
-        "p95_us": 4714.9
+        "p50_us": 4062.1,
+        "p95_us": 4927.0
       },
       "warm_caption_65000_bytes": {
-        "min_us": 931.5,
+        "min_us": 959.5,
         "n": 500,
-        "p50_us": 1027.8,
-        "p95_us": 1090.3
+        "p50_us": 1033.4,
+        "p95_us": 1097.0
       },
       "warm_grow": {
-        "min_us": 46.4,
+        "min_us": 46.5,
         "n": 3000,
-        "p50_us": 54.2,
-        "p95_us": 67.8
+        "p50_us": 53.9,
+        "p95_us": 66.1
       },
       "warm_grow_inside_helper": {
-        "min_us": 12.0,
+        "min_us": 13.0,
         "n": 3000,
         "p50_us": 15.0,
         "p95_us": 20.0
       },
       "warm_handshake": {
-        "min_us": 14.3,
+        "min_us": 8.6,
         "n": 3000,
-        "p50_us": 21.2,
-        "p95_us": 23.4
+        "p50_us": 19.7,
+        "p95_us": 22.5
       },
       "warm_load": {
-        "min_us": 32480.1,
+        "min_us": 32346.4,
         "n": 30,
-        "p50_us": 33396.9,
-        "p95_us": 34058.0
+        "p50_us": 33304.6,
+        "p95_us": 34345.5
       },
       "warm_sum": {
-        "min_us": 43.0,
+        "min_us": 42.6,
         "n": 3000,
-        "p50_us": 48.6,
-        "p95_us": 58.4
+        "p50_us": 48.0,
+        "p95_us": 59.2
       }
     }
   },

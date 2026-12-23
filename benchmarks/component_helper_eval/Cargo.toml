@@ -47,6 +47,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus", "Win32_System_Threading",
 ] }
 
+# Plain `cargo test` must not take minutes to compile Wasm.
+[profile.dev]
+opt-level = 3
+debug = false
+debug-assertions = false
+incremental = false
+
 [profile.release]
 debug = false
 

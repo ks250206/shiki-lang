@@ -12,6 +12,7 @@ depend on it, and CI does not build it.
 | --- | --- |
 | `src/check.rs` | Checks imports, start functions, tables and built-ins before compilation |
 | `src/lib.rs` | Engine settings, limits, cancellation and one call |
+| `src/size.rs` | What counts towards the 64 KiB of data |
 | `src/main.rs`, `src/wire.rs` | The helper process and its frames on stdin and stdout |
 | `fixtures/shapes.shiki` | Records, lists, `result`, `option`, a variant, text and functions that exhaust limits |
 | `tests/common/` | The parent's half, and the composed and type-only components |
@@ -26,10 +27,16 @@ cargo build --release --locked -p shiki-cli
 python3 benchmarks/component_helper_eval/run.py --shiki target/release/shiki --json out.json
 ```
 
-The script builds the fixture with that `shiki`, then the helper, runs the 31
-tests one at a time and takes the measurements. After the first build this
-needs about 35 seconds. `--no-bench` runs only the tests. A failing check ends
+The script builds the fixture with that `shiki`, then the helper, runs the
+44 tests one at a time and takes the measurements. After the first build this
+takes less than a minute. `--no-bench` runs only the tests. A failing check ends
 it with exit code 1.
+
+After that, the tests also run without the script:
+
+```sh
+cargo test --locked --manifest-path benchmarks/component_helper_eval/Cargo.toml -- --test-threads=1
+```
 
 The components are not in the repository. `out.json` records the size and
 SHA-256 of the one that was used.
@@ -48,7 +55,9 @@ cargo rustc --profile small --locked --lib --features cabi --crate-type cdylib  
 
 Option B was measured in a throwaway copy of the repository. It added this
 package as a dependency of `shiki-cli`, called it from `main`, and built
-`cargo build --release -p shiki-cli` before and after.
+`cargo build --release -p shiki-cli` before and after. These numbers are in
+`results/windows-x64-builds.json`. Everything else comes from the script and is in
+`results/windows-x64.json`, including the output of the tests.
 
 ## Limits of this evaluation
 

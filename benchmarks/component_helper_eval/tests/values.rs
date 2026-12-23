@@ -146,6 +146,39 @@ fn interface_export() {
     }
 }
 
+/// A grant names one version. Wasmtime alone would accept a compatible one.
+#[test]
+fn grants_name_one_exact_version() {
+    use component_helper_eval::wasmtime::{Engine, component::Component};
+    let bytes = interface_named("acme:store/kv@1.2.0");
+    let raw = Component::from_binary(&Engine::default(), &bytes).unwrap();
+    let mut h = helper();
+    let args = ["{x: 1, y: 2}", "3"];
+    for version in ["1.0.0", "1.2.1", "1.9.0"] {
+        let interface = format!("acme:store/kv@{version}");
+        assert!(
+            raw.get_export_index(None, interface.as_str()).is_some(),
+            "Wasmtime no longer falls back from {version}"
+        );
+        let export = format!("{interface}#scale");
+        let id = h.load(&bytes, &[&export]).unwrap();
+        let e = h
+            .call(id, &export, &args)
+            .err()
+            .expect("wrong version accepted");
+        assert_eq!(e, format!("export: no function `{export}`"));
+    }
+    let exact = "acme:store/kv@1.2.0#scale";
+    let id = h.load(&bytes, &[exact]).unwrap();
+    assert_eq!(h.value(id, exact, &args), "{x: 3, y: 6}");
+    // The grant itself is compared literally too.
+    let e = h
+        .call(id, "acme:store/kv@1.0.0#scale", &args)
+        .err()
+        .unwrap();
+    assert!(e.starts_with("denied: "), "{e}");
+}
+
 #[test]
 fn composed_component() {
     let mut h = helper();

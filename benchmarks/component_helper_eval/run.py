@@ -56,8 +56,8 @@ def main():
     size = helper.stat().st_size
     run(["cargo", "build", "--release", "--locked", "--bins", "--example", "bench"], env=env)
     tests = {}
-    for name in ("values", "limits"):
-        text = run(["cargo", "test", "--release", "--locked", "--test", name, "--", "--test-threads=1", "--nocapture"], env=env)
+    for name, target in (("unit", ["--lib"]), ("values", ["--test", "values"]), ("limits", ["--test", "limits"])):
+        text = run(["cargo", "test", "--release", "--locked", *target, "--", "--test-threads=1", "--nocapture"], env=env)
         passed = int(re.search(r"test result: ok\. (\d+) passed; 0 failed; 0 ignored", text)[1])
         lines = [line for line in text.splitlines() if line and not re.match(r"running |test result|ok$", line)]
         tests[name] = {"passed": passed, "observed": lines}

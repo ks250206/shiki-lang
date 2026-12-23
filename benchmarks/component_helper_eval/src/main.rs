@@ -67,10 +67,11 @@ fn serve() {
         }
     });
     let mut loaded: Vec<(Component, Vec<String>)> = Vec::new();
+    let mut last = 0;
     let mut out = io::stdout().lock();
     for f in requests {
         let mut stats = String::new();
-        let reply = answer(&runtime, &mut loaded, &f, &mut stats);
+        let reply = answer(&runtime, &mut loaded, &mut last, &f, &mut stats);
         let sent = match reply {
             Ok(fields) => {
                 let mut all: Vec<&[u8]> = vec![b"ok"];
@@ -91,6 +92,7 @@ fn serve() {
 fn answer(
     runtime: &Runtime,
     loaded: &mut Vec<(Component, Vec<String>)>,
+    last: &mut u64,
     f: &[Vec<u8>],
     stats: &mut String,
 ) -> Result<Vec<Vec<u8>>, Failure> {
@@ -111,11 +113,16 @@ fn answer(
             ])
         }
         Some(b"call") => {
+            let call = number(f.get(2))?;
+            // Early and late cancellations are told apart by this order.
+            if call <= *last {
+                return Err(Failure::new("protocol", "call numbers must increase"));
+            }
+            *last = call;
             let id = number(f.get(1))? as usize;
             let (component, allowed) = loaded
                 .get(id)
                 .ok_or_else(|| Failure::new("protocol", "unknown component"))?;
-            let call = number(f.get(2))?;
             let timeout = Duration::from_millis(number(f.get(3))?);
             let export = text(f.get(4))?;
             if !allowed.contains(&export) {

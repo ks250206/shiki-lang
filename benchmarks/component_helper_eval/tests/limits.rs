@@ -30,6 +30,21 @@ fn refused(bytes: &[u8], kind: &str) {
     assert!(e.starts_with(&format!("{kind}: ")), "{e}");
 }
 
+fn with_fuel(fuel: u64) -> Runtime {
+    Runtime::new(Options {
+        limits: Limits {
+            fuel,
+            ..Limits::default()
+        },
+        ..Options::default()
+    })
+    .unwrap()
+}
+
+fn unlimited() -> Runtime {
+    with_fuel(u64::MAX / 2)
+}
+
 const RUN: &str = r#"(func (export "f") (canon lift (core func $i "f")))"#;
 
 #[test]
@@ -41,35 +56,48 @@ fn fuel() {
     let id = h.load(&shapes(), SHAPES).unwrap();
     let used = |h: &mut Client| h.call(id, "spin", &["1000"]).unwrap().stat("fuel");
     assert_eq!(used(&mut h), used(&mut h));
-    // Work in one instruction is charged by its size.
-    fails(
-        &mut h,
-        &core(
-            r#"(memory 256) (func (export "f")
-        (loop (memory.fill (i32.const 0) (i32.const 1) (i32.const 16777216)) (br 0)))"#,
-            RUN,
-        ),
-        "f",
-        &[],
-        "fuel",
-    );
+    // ADR 0365 quotes this one: fewer than a million steps fit the default.
+    fails(&mut h, &shapes(), "spin", &["1000000"], "fuel");
+}
+
+/// One instruction, no loop: the bytes are what the fuel pays for.
+#[test]
+fn fuel_charges_each_byte_of_a_bulk_instruction() {
+    let r = with_fuel(1_000_000);
+    let run = |bytes: u32| {
+        let c = r
+            .compile(&core(
+                &format!(
+                    r#"(memory 256) (func (export "f")
+                    (memory.fill (i32.const 0) (i32.const 1) (i32.const {bytes})))"#
+                ),
+                RUN,
+            ))
+            .unwrap();
+        r.call(&c, 1, "f", &[], Duration::from_secs(5))
+    };
+    let used = |bytes| {
+        let done = run(bytes);
+        done.result.unwrap();
+        done.stats.fuel
+    };
+    let base = used(0);
+    assert!(base < 100, "{base}");
+    assert_eq!(used(1_000) - base, 1_000);
+    assert_eq!(used(900_000) - base, 900_000);
+    assert_eq!(run(1_000_001).result.unwrap_err().kind, "fuel");
+    assert_eq!(run(16 << 20).result.unwrap_err().kind, "fuel");
 }
 
 #[test]
 fn fuel_covers_initialization() {
-    // Data segments run before any export. 11 MB costs more than the budget.
+    // Data segments run before any export. 4 MB costs more than a budget of 1 million.
     let segment = format!(
         "(memory 100) {}",
         "(data (i32.const 0) \"".to_string() + &"a".repeat(4_000_000) + "\")"
     );
     let bytes = core(&format!(r#"{segment} (func (export "f"))"#), RUN);
-    let mut limits = Limits::default();
-    limits.fuel = 1_000_000;
-    let r = Runtime::new(Options {
-        limits,
-        ..Options::default()
-    })
-    .unwrap();
+    let r = with_fuel(1_000_000);
     let c = r.compile(&bytes).unwrap();
     let e = r
         .call(&c, 1, "f", &[], Duration::from_secs(5))
@@ -131,10 +159,29 @@ fn store_total_table_and_counts() {
             (func (export "f") (canon lift (core func $x0 "f"))))"#
         ))
     };
-    fails(&mut h, &small("", 33), "f", &[], "guest");
-    fails(&mut h, &small("(memory 1)", 9), "f", &[], "guest");
-    fails(&mut h, &small("(table 1 funcref)", 9), "f", &[], "guest");
-    fails(&mut h, &small("(table 4097 funcref)", 1), "f", &[], "guest");
+    for (body, n, reason) in [
+        ("", 33, "instance count too high at 33"),
+        ("(memory 1)", 9, "memory count too high at 9"),
+        ("(table 1 funcref)", 9, "table count too high at 9"),
+        (
+            "(table 4097 funcref)",
+            1,
+            "table minimum size of 4097 elements exceeds table limits",
+        ),
+    ] {
+        let e = fails(&mut h, &small(body, n), "f", &[], "guest");
+        assert!(e.contains(reason), "{e}");
+    }
+    // One less of each is accepted.
+    for (body, n) in [
+        ("", 32),
+        ("(memory 1)", 8),
+        ("(table 1 funcref)", 8),
+        ("(table 4096 funcref)", 1),
+    ] {
+        let id = h.load(&small(body, n), &["f"]).unwrap();
+        h.call(id, "f", &[]).unwrap();
+    }
 }
 
 /// Keeps blocks of 64 KiB.
@@ -173,13 +220,7 @@ fn gc_heap() {
     let e = fails(&mut h, &bytes, "f", &[], "memory");
     assert!(e.contains("refused growth"), "{e}");
     // A Shiki program that keeps too much. Fuel is not what stops it.
-    let mut limits = Limits::default();
-    limits.fuel = u64::MAX / 2;
-    let r = Runtime::new(Options {
-        limits,
-        ..Options::default()
-    })
-    .unwrap();
+    let r = unlimited();
     let c = r.compile(&shapes()).unwrap();
     let done = r.call(&c, 1, "hoard", &["1000000".into()], Duration::from_secs(20));
     assert_eq!(done.result.unwrap_err().kind, "memory");
@@ -269,40 +310,59 @@ fn gc_heap_is_reclaimed() {
 fn gc_heap_usable_share() {
     use component_helper_eval::wasmtime::Collector;
     let bytes = core(HOARD, NUMBER);
-    for (collector, gc_initial) in [
-        (Collector::Copying, 0),
-        (Collector::Copying, 1 << 20),
-        (Collector::DeferredReferenceCounting, 0),
-        (Collector::DeferredReferenceCounting, 1 << 20),
+    // The numbers of ADR 0365, in blocks of 64 KiB: what fits, and the heap in
+    // MiB when one more block is refused.
+    for (collector, gc_initial, fits, heap) in [
+        (Collector::Copying, 0, 191, 24),
+        (Collector::Copying, 1 << 20, 255, 32),
+        (Collector::DeferredReferenceCounting, 0, 511, 32),
+        (Collector::DeferredReferenceCounting, 1 << 20, 511, 32),
     ] {
-        let mut limits = Limits::default();
-        limits.fuel = u64::MAX / 2;
         let r = Runtime::new(Options {
             collector,
             gc_initial,
-            limits,
+            limits: Limits {
+                fuel: u64::MAX / 2,
+                ..Limits::default()
+            },
             ..Options::default()
         })
         .unwrap();
         let c = r.compile(&bytes).unwrap();
-        let run = |n: u64| r.call(&c, 1, "f", &[n.to_string()], Duration::from_secs(20));
-        let (mut lo, mut hi) = (1, 2000);
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2;
-            if run(mid).result.is_ok() {
-                lo = mid
+        // Anything but success or a refused growth is a broken measurement.
+        let run = |n: u64| {
+            let done = r.call(&c, 1, "f", &[n.to_string()], Duration::from_secs(20));
+            match done.result {
+                Ok(v) => {
+                    assert_eq!(v.unwrap(), n.to_string());
+                    (true, done.stats.gc_heap)
+                }
+                Err(e) => {
+                    assert_eq!(e.kind, "memory", "{e}");
+                    assert!(e.message.contains("GC heap out of memory"), "{e}");
+                    assert!(e.message.contains("refused growth"), "{e}");
+                    (false, done.stats.gc_heap)
+                }
+            }
+        };
+        let (mut max_ok, mut first_fail) = (1, 2000);
+        assert!(run(max_ok).0 && !run(first_fail).0);
+        while first_fail - max_ok > 1 {
+            let mid = (max_ok + first_fail) / 2;
+            if run(mid).0 {
+                max_ok = mid
             } else {
-                hi = mid
+                first_fail = mid
             }
         }
-        let stats = run(hi).stats;
+        let at_refusal = run(first_fail).1;
         println!(
             "usable {collector:?}, initial {gc_initial}: {} KiB live, heap {} KiB at refusal",
-            lo * 64,
-            stats.gc_heap >> 10
+            max_ok * 64,
+            at_refusal >> 10
         );
-        assert!(stats.gc_heap <= 32 << 20);
-        assert!(lo * 65536 <= 32 << 20);
+        assert_eq!((max_ok, first_fail), (fits, fits + 1), "{collector:?}");
+        assert_eq!(at_refusal, heap << 20, "{collector:?}");
     }
 }
 
@@ -332,6 +392,74 @@ fn data_in_and_out() {
     println!("oversized lift: {:?}", start.elapsed());
 }
 
+/// Enums and variants with more than 256 cases have 2-byte discriminants. Each
+/// "over" case here would pass if they were counted as one byte.
+#[test]
+fn composite_data_boundaries() {
+    let cases: String = (0..257).map(|i| format!("\"c{i}\" ")).collect();
+    let arms: String = (1..300).map(|i| format!("(case \"c{i}\") ")).collect();
+    let bytes = core(
+        r#"(memory (export "m") 64)
+        (global $top (mut i32) (i32.const 65536))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) (local $p i32)
+            (local.set $p (i32.and (i32.add (global.get $top) (i32.const 7)) (i32.const -8)))
+            (global.set $top (i32.add (local.get $p) (local.get 3)))
+            (local.get $p))
+        (func (export "make") (param $n i32) (result i32)
+            (i32.store (i32.const 16) (i32.const 65536))
+            (i32.store (i32.const 20) (local.get $n))
+            (i32.const 16))
+        (func (export "take") (param i32 i32) (result i32) (local.get 1))"#,
+        &format!(
+            r#"(type $e' (enum {cases})) (export $e "e" (type $e'))
+            (type $v' (variant (case "c0" u32) {arms})) (export $v "v" (type $v'))
+            (type $r' (record (field "a" u8) (field "k" $e) (field "s" string))) (export $r "r" (type $r'))
+            (func (export "make-e") (param "n" u32) (result (list $e))
+                (canon lift (core func $i "make") (memory (core memory $i "m"))))
+            (func (export "make-v") (param "n" u32) (result (list $v))
+                (canon lift (core func $i "make") (memory (core memory $i "m"))))
+            (func (export "make-r") (param "n" u32) (result (list $r))
+                (canon lift (core func $i "make") (memory (core memory $i "m"))))
+            (func (export "take-e") (param "xs" (list $e)) (result u32)
+                (canon lift (core func $i "take") (memory (core memory $i "m")) (realloc (core func $i "realloc"))))
+            (func (export "take-v") (param "xs" (list $v)) (result u32)
+                (canon lift (core func $i "take") (memory (core memory $i "m")) (realloc (core func $i "realloc"))))
+            (func (export "take-r") (param "xs" (list $r)) (result u32)
+                (canon lift (core func $i "take") (memory (core memory $i "m")) (realloc (core func $i "realloc"))))"#
+        ),
+    );
+    let mut h = helper();
+    let names = ["make-e", "make-v", "make-r", "take-e", "take-v", "take-r"];
+    let id = h.load(&bytes, &names).unwrap();
+    // Each list has 8 bytes of its own.
+    for (kind, item, each, fits) in [
+        ("e", "c0", 2, 32_764),
+        ("v", "c0(0)", 2 + 4, 10_921),
+        ("r", "{a: 0, k: c0, s: \"\"}", 1 + 2 + 8, 5_957),
+    ] {
+        let total = |n: usize| 8 + n * each;
+        assert!(total(fits) <= 65_536 && total(fits + 1) > 65_536);
+        let list = |n: usize| format!("[{}]", vec![item; n].join(", "));
+        let (make, take) = (format!("make-{kind}"), format!("take-{kind}"));
+        let made = h.value(id, &make, &[&fits.to_string()]);
+        assert_eq!(made, list(fits), "{make}");
+        assert_eq!(h.value(id, &take, &[&list(fits)]), fits.to_string());
+        let over = total(fits + 1);
+        let e = h.call(id, &make, &[&(fits + 1).to_string()]).err().unwrap();
+        assert_eq!(e, format!("output-size: {over} bytes exceed 65536"));
+        let e = h.call(id, &take, &[&list(fits + 1)]).err().unwrap();
+        assert_eq!(e, format!("input-size: {over} bytes exceed 65536"));
+    }
+    // To the byte: 5,957 records are 65,535.
+    let padded = |text: &str| {
+        let rest = vec!["{a: 0, k: c256, s: \"\"}"; 5_956].join(", ");
+        format!("[{{a: 0, k: c0, s: \"{text}\"}}, {rest}]")
+    };
+    assert_eq!(h.value(id, "take-r", &[&padded("x")]), "5957");
+    let e = h.call(id, "take-r", &[&padded("xy")]).err().unwrap();
+    assert_eq!(e, "input-size: 65537 bytes exceed 65536");
+}
+
 #[test]
 fn stack() {
     let mut h = helper();
@@ -349,6 +477,9 @@ fn guest_traps_do_not_end_the_session() {
     assert_eq!(h.value(id, "sum", &["[1]"]), "1");
 }
 
+/// Core start sections. A component start section needs `value` types, which
+/// are off: the validator refuses it. `src/check.rs` tests that, and that our
+/// own check would stop it if they were on.
 #[test]
 fn start_functions() {
     refused(
@@ -366,18 +497,38 @@ fn start_functions() {
 
 #[test]
 fn capability_imports() {
-    for import in [
-        r#"(import "f" (func))"#,
-        r#"(import "wasi:cli/environment@0.2.0" (instance (export "get-arguments" (func (result (list string))))))"#,
-        r#"(import "r" (type (sub resource)))"#,
-        r#"(import "i" (instance (export "r" (type (sub resource)))))"#,
-        r#"(import "i" (instance (export "j" (instance (export "f" (func))))))"#,
-        r#"(import "m" (core module))"#,
-        r#"(import "c" (component))"#,
-        // Equality does not make a resource harmless.
-        r#"(import "r" (type $r (sub resource))) (import "s" (type (eq $r)))"#,
+    for (import, names) in [
+        (r#"(import "f" (func))"#, "`f`"),
+        (
+            r#"(import "wasi:cli/environment@0.2.0" (instance (export "get-arguments" (func (result (list string))))))"#,
+            "`wasi:cli/environment@0.2.0`",
+        ),
+        (r#"(import "r" (type (sub resource)))"#, "`r`"),
+        (
+            r#"(import "i" (instance (export "r" (type (sub resource)))))"#,
+            "`i`",
+        ),
+        (
+            r#"(import "i" (instance (export "j" (instance (export "f" (func))))))"#,
+            "`i`",
+        ),
+        (r#"(import "m" (core module))"#, "`m`"),
+        (r#"(import "c" (component))"#, "`c`"),
+        // Equality does not make a resource harmless. It needs an earlier
+        // resource, so `s` never comes alone, but it is refused by itself: the
+        // record next to it, also bound by equality, is not in the list.
+        (
+            r#"(import "r" (type $r (sub resource))) (import "s" (type (eq $r)))
+            (type $t (record (field "x" u8))) (import "t" (type (eq $t)))"#,
+            "`r`, `s`",
+        ),
     ] {
-        refused(&wat(&format!("(component {import})")), "import");
+        let bytes = wat(&format!("(component {import})"));
+        let e = helper().load(&bytes, &[]).err().expect("was accepted");
+        assert_eq!(
+            e,
+            format!("import: runtime capabilities requested: {names}")
+        );
     }
     // Equality with a local resource is not even valid.
     refused(
@@ -470,21 +621,15 @@ fn compile_memory() {
     h.hello();
     let e = h.load(&bytes, &["f"]).err().expect("stayed within 64 MiB");
     println!("compile memory: {e}");
-    assert!(e.starts_with("died: ") || e.starts_with("compile: "), "{e}");
+    // Rust's message for a failed allocation, and the abort that follows it.
+    assert!(e.starts_with("died: exit code: 0xc0000409: "), "{e}");
+    assert!(e.contains("memory allocation of "), "{e}");
+    // A cap that is large enough changes nothing.
+    let mut h = Client::start(Path::new(HELPER), Some(256 << 20));
+    h.load(&bytes, &["f"]).unwrap();
 }
 
-/// Collection work costs no fuel, so only the clock bounds this.
 const BUSY: &str = r#"(func (export "f") (loop (br 0)))"#;
-
-fn unlimited() -> Runtime {
-    let mut limits = Limits::default();
-    limits.fuel = u64::MAX / 2;
-    Runtime::new(Options {
-        limits,
-        ..Options::default()
-    })
-    .unwrap()
-}
 
 #[test]
 fn timeout_and_cancel_by_epoch() {
@@ -532,6 +677,97 @@ fn timeout_and_cancel_over_the_pipe() {
     assert_eq!(h.value(id, "sum", &["[1, 2]"]), "3");
 }
 
+/// No sleep: the cancellation races with the start of the call, and mostly
+/// arrives first. None may be lost.
+#[test]
+fn early_cancellation() {
+    let r = unlimited();
+    let c = r.compile(&core(BUSY, RUN)).unwrap();
+    r.canceller.cancel(3);
+    let e = r.call(&c, 3, "f", &[], Duration::from_secs(60)).result;
+    assert_eq!(e.unwrap_err().kind, "cancelled");
+
+    let mut h = helper();
+    let id = h.load(&core(CHURN, RUN), &["f"]).unwrap();
+    let start = Instant::now();
+    for _ in 0..100 {
+        let call = h.begin(id, "f", &[], 10_000);
+        h.cancel(call);
+        let e = h.finish().err().unwrap();
+        assert_eq!(e, "cancelled: the call was interrupted");
+    }
+    println!("100 early cancellations: {:?}", start.elapsed());
+    // The second call is cancelled while the first still runs.
+    let (first, second) = (h.begin(id, "f", &[], 10_000), h.begin(id, "f", &[], 10_000));
+    h.cancel(second);
+    h.cancel(first);
+    for _ in 0..2 {
+        let e = h.finish().err().unwrap();
+        assert_eq!(e, "cancelled: the call was interrupted");
+    }
+    let id = h.load(&shapes(), SHAPES).unwrap();
+    assert_eq!(h.value(id, "sum", &["[1, 2]"]), "3");
+}
+
+/// The helper reports a deadline by itself, without the parent's kill.
+#[test]
+fn deadline_in_the_helper() {
+    let r = unlimited();
+    let c = r.compile(&shapes()).unwrap();
+    // Nothing is delivered after the deadline, however fast the guest is.
+    let done = r.call(&c, 1, "sum", &["[1]".into()], Duration::ZERO);
+    assert_eq!(done.result.unwrap_err().kind, "timeout");
+    let mut h = helper();
+    let id = h.load(&core(CHURN, RUN), &["f"]).unwrap();
+    for timeout in [0, 1, 20] {
+        h.begin(id, "f", &[], timeout);
+        let e = h.finish().err().unwrap();
+        assert_eq!(e, "timeout: the call was interrupted");
+    }
+    assert!(h.child.try_wait().unwrap().is_none(), "was not killed");
+}
+
+/// The parent's guarantee does not depend on the helper. Here it is busy
+/// compiling, which no epoch interrupts, so it cannot answer the call.
+#[test]
+fn deadline_and_cancellation_in_the_parent() {
+    let slow = bulky(500, 400);
+    for cancel in [false, true] {
+        let mut h = helper();
+        let id = h.load(&shapes(), SHAPES).unwrap();
+        h.send(&[b"load", b"f", &slow]);
+        let start = Instant::now();
+        let call = h.begin(id, "sum", &["[1]"], if cancel { 60_000 } else { 50 });
+        if cancel {
+            h.cancel(call);
+        }
+        let e = h.finish().err().unwrap();
+        println!("parent, cancel={cancel}: {e} after {:?}", start.elapsed());
+        assert_eq!(e, "killed: no reply in time");
+        assert!(start.elapsed() >= GRACE);
+        assert!(start.elapsed() < Duration::from_millis(50) + GRACE * 2);
+        assert!(h.child.try_wait().unwrap().is_some());
+    }
+}
+
+/// A result that crosses the deadline or the cancellation is dropped.
+#[test]
+fn late_results_in_the_parent() {
+    let now = Instant::now();
+    let mut p = Pending {
+        deadline: now,
+        cancelled: None,
+    };
+    let after = now + Duration::from_micros(1);
+    assert!(p.accept(now).is_ok());
+    assert!(p.accept(after).unwrap_err().starts_with("timeout: "));
+    assert_eq!(p.kill_at(), now + GRACE);
+    p.deadline = now + Duration::from_secs(60);
+    p.cancelled = Some(now);
+    assert!(p.accept(now).unwrap_err().starts_with("cancelled: "));
+    assert_eq!(p.kill_at(), now + GRACE);
+}
+
 /// Keeps a long list alive and then allocates garbage: every collection
 /// copies the list, and none of that is charged.
 const CHURN: &str = r#"
@@ -577,18 +813,56 @@ fn hostile_frames() {
     assert_eq!(h.value(id, "sum", &["[1]"]), "1");
 }
 
+/// Closes stdin and returns what else came out, and how long the end took.
+fn close(h: &mut std::process::Child) -> (Vec<u8>, Duration) {
+    use std::io::Read;
+    let start = Instant::now();
+    drop(h.stdin.take());
+    let mut rest = Vec::new();
+    h.stdout.take().unwrap().read_to_end(&mut rest).unwrap();
+    h.wait().unwrap();
+    (rest, start.elapsed())
+}
+
+fn bare() -> std::process::Child {
+    use std::process::{Command, Stdio};
+    Command::new(HELPER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn end_of_input_ends_an_idle_helper() {
+    let mut child = bare();
+    let (rest, took) = close(&mut child);
+    assert!(rest.is_empty());
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
 /// The helper ends with its parent, even during a call.
 #[test]
-fn end_of_input_ends_the_helper() {
-    let mut child = std::process::Command::new(HELPER)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    drop(child.stdin.take());
-    let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        assert!(start.elapsed() < Duration::from_secs(5), "still running");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn end_of_input_ends_a_running_call() {
+    use component_helper_eval::wire;
+    let mut child = bare();
+    let bytes = core(CHURN, RUN);
+    // Alone, the call takes much longer than everything below.
+    let (id, call, timeout) = (
+        0u64.to_le_bytes(),
+        1u64.to_le_bytes(),
+        60_000u64.to_le_bytes(),
+    );
+    let input = child.stdin.as_mut().unwrap();
+    wire::write(input, &[b"load", b"f", &bytes]).unwrap();
+    let reply = wire::read(child.stdout.as_mut().unwrap()).unwrap().unwrap();
+    assert_eq!(reply[0], b"ok");
+    let input = child.stdin.as_mut().unwrap();
+    wire::write(input, &[b"call", &id, &call, &timeout, b"f"]).unwrap();
+    // Reading the request takes microseconds. After this the guest is running.
+    std::thread::sleep(Duration::from_millis(100));
+    let (rest, took) = close(&mut child);
+    println!("end of input during a call: {took:?}");
+    assert!(rest.is_empty(), "the call had already finished");
+    assert!(took < Duration::from_millis(500), "{took:?}");
 }
