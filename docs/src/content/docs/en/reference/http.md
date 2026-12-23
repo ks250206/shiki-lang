@@ -39,7 +39,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 
 ## WASI 0.2 HTTP handlers
 
-[Build a handler](../../guide/build/#serve-an-http-handler-with-wasmtime) with `--target wasip2`. A public `handle(req: http.Request)` can also take `scheme: String, authority: String` after the request. Missing values become empty strings. Return `http.Response` or `Result[http.Response, String]`. An `Err` produces an empty 500. Header values must be UTF-8. The adapter buffers up to 16 MiB of input, subject to host memory limits. It writes the response byte array to the host stream in blocks of at most 4096 bytes.
+[Build a handler](../../guide/build/#serve-an-http-handler-with-wasmtime) with `--target wasip2`. A public `handle(req: http.Request)` can also take `scheme: String, authority: String` after the request. Missing values become empty strings. Return `http.Response` or `Result[http.Response, String]`. An `Err` produces an empty 500. Header values must be UTF-8. The adapter buffers up to 16 MiB of input, subject to host memory limits. It writes the response byte array to the host stream as fast as the client takes it. An async handler can run several requests at once and limit them with `Task.timeout`. Only the host can limit the time to receive the request body and to send the response body.
 
 For example, run an HTTP upstream on port 9000 and forward the method, path with query and body. This handler deliberately omits the original headers.
 

@@ -11,16 +11,32 @@
       local.get $stream call $drop-in
     end
     local.get $body call $in-finish call $drop-trailers local.get $ok)
+  ;; The handler has returned, so nothing else can run while the response is
+  ;; written. A body that fails is dropped, which aborts the response.
   (func $write-body (param $body i32) (param $src i32) (param $r i32) (result i32)
-    (local $stream i32) (local $ok i32)
+    (local $s i32) (local $status i32)
+    i32.const 80 call $space local.tee $s i32.const 0 i32.const 80 memory.fill
+    local.get $s i32.const 1 i32.store offset=8
+    local.get $s local.get $body i32.store offset=20
     local.get $body local.get $r call $out-stream
-    local.get $r i32.load8_u i32.eqz if
-      local.get $r i32.load offset=4 local.tee $stream local.get $src local.get $r
-      call $write-all local.set $ok
-      local.get $stream call $drop-out
+    local.get $r i32.load8_u if local.get $s call $failed return end
+    local.get $s local.get $r i32.load offset=4 i32.store offset=12
+    local.get $s local.get $src i64.load i64.store offset=56
+    loop $more
+      local.get $s local.get $r call $pump-whole local.tee $status i32.eqz if local.get $s call $failed return end
+      local.get $status i32.const 2 i32.eq if
+        local.get $s i32.load call $block local.get $s call $release br $more
+      end
+      local.get $status i32.const 3 i32.eq if
+        local.get $s i64.const 0 i64.store offset=60 br $more
+      end
     end
-    local.get $body i32.const 0 i32.const 0 local.get $r call $out-finish
-    local.get $r i32.load8_u i32.eqz local.get $ok i32.and)
+    local.get $s local.get $r call $end-body)
+  ;; Finish the outgoing body whose bytes have all been flushed.
+  (func $end-body (param $s i32) (param $r i32) (result i32)
+    local.get $s i32.const 12 i32.add call $take call $drop-out
+    local.get $s i32.const 20 i32.add call $take i32.const 0 i32.const 0 local.get $r call $out-finish
+    local.get $r i32.load8_u i32.eqz)
 
   ;; Translate method and scheme variants to UTF-8, preserving other(s).
   (func $literal (param $dst i32) (param $word i64) (param $len i32)
@@ -69,7 +85,7 @@
     local.get $dst i64.const 0x7370747468
     local.get $r i32.load8_u offset=4 i32.const 4 i32.add call $literal)
 
-  ;; Resource ownership stays with this synchronous invocation.
+  ;; response-outparam.set consumes $outparam, and $sent guards it.
   (global $request (mut i32) (i32.const 0))
   (global $outparam (mut i32) (i32.const 0))
   (global $sent (mut i32) (i32.const 0))
@@ -95,6 +111,7 @@
 
   (func $respond (export "shiki_respond") (param $src i32) (param i32) (result i32)
     (local $r i32) (local $response i32)
+    global.get $sent if i32.const 0 return end
     call $begin local.set $r
     local.get $src i64.load i64.const 100 i64.sub i64.const 899 i64.gt_u if i32.const 0 return end
     local.get $src i32.load offset=8 local.get $src i32.load offset=12 local.get $r call $fields
@@ -128,19 +145,20 @@
     end)
 
   ;; All client calls share the five-slot Http.request representation.
-  (func (export "shiki_Http.get") (param $src i32) (param i32) (result i32)
+  (func (export "shiki_Http.get") (param $src i32) (param $s i32) (result i32)
     local.get $src local.get $src i64.load offset=8 i64.store offset=16
     local.get $src i64.const 0 i64.store offset=24
-    local.get $src i64.const 0 i64.store offset=32
-    local.get $src i32.const 0 call $http)
-  (func (export "shiki_Http.post") (param $src i32) (param i32) (result i32)
-    local.get $src i32.const 16 i32.add local.get $src i32.const 8 i32.add i32.const 24 memory.copy
-    local.get $src i32.const 2 call $http)
-  (func (export "shiki_Http.request") (param $src i32) (param i32) (result i32)
-    local.get $src i32.const 9 call $http)
-  (func $http (param $src i32) (param $method i32) (result i32)
-    (local $r i32) (local $req i32) (local $body i32) (local $future i32)
-    (local $resp i32) (local $dst i32) (local $ok i32) (local $poll i32)
+    local.get $s i32.const 1 i32.store offset=8
+    local.get $src local.get $s i32.const 0 call $http)
+  (func (export "shiki_Http.post") (param $src i32) (param $s i32) (result i32)
+    local.get $src i32.const 16 i32.add local.get $src i32.const 8 i32.add i32.const 16 memory.copy
+    local.get $s i32.const 2 i32.store offset=8
+    local.get $src local.get $s i32.const 2 call $http)
+  (func (export "shiki_Http.request") (param $src i32) (param $s i32) (result i32)
+    local.get $s i32.const 2 i32.store offset=8
+    local.get $src local.get $s i32.const 9 call $http)
+  (func $http (param $src i32) (param $s i32) (param $method i32) (result i32)
+    (local $r i32) (local $req i32)
     call $begin local.set $r
     i32.const 1 local.get $src i32.const 0 call $lookup i32.eqz if
       i32.const 5 local.get $src i32.const 0 call $lookup i32.eqz if i32.const 1 return end
@@ -158,33 +176,62 @@
       call $set-path br_if $invalid
       local.get $req local.get $r call $request-body
       local.get $r i32.load8_u br_if $invalid
-      local.get $r i32.load offset=4 local.set $body
+      local.get $s local.get $r i32.load offset=4 i32.store offset=20
       ;; handle owns the request. Start the consumer before producing data.
       local.get $req i32.const 0 i32.const 0 local.get $r call $outgoing
-      local.get $r i32.load8_u if
-        local.get $body i32.const 0 i32.const 0 local.get $r call $out-finish i32.const 0 return
-      end
-      local.get $r i32.load offset=8 local.set $future
-      local.get $body local.get $src i32.const 32 i32.add local.get $r call $write-body local.set $ok
-      local.get $ok i32.eqz if local.get $future call $drop-future i32.const 0 return end
-      local.get $future call $subscribe-response local.set $poll
-      ;; A wakeup can precede a ready option<result<result<incoming-response,error-code>>>.
-      loop $pending
-        local.get $poll call $block
-        local.get $future local.get $r call $get-response
-        local.get $r i32.load8_u i32.eqz br_if $pending
-      end
-      local.get $poll call $drop-poll
-      local.get $future call $drop-future
-      local.get $r i32.load8_u offset=8 if i32.const 0 return end
-      local.get $r i32.load8_u offset=16 if i32.const 0 return end
-      local.get $r i32.load offset=24 local.set $resp
-      i32.const 24 call $space local.set $dst
-      local.get $dst local.get $resp call $status i64.extend_i32_u i64.store
-      local.get $resp call $response-headers local.get $dst i32.const 8 i32.add call $read-headers
-      local.get $resp local.get $r call $consume-response
-      local.get $resp call $drop-in-response
-      local.get $dst i32.const 16 i32.add local.get $r call $read-body i32.eqz if i32.const 0 return end
-      local.get $dst i32.const 16 i32.add local.get $dst local.get $method i32.eqz select return
+      local.get $r i32.load8_u if local.get $s call $failed return end
+      local.get $s local.get $r i32.load offset=8 i32.store offset=28
+      local.get $s i32.load offset=20 local.get $r call $out-stream
+      local.get $r i32.load8_u if local.get $s call $failed return end
+      local.get $s local.get $r i32.load offset=4 i32.store offset=12
+      local.get $s i32.const 0 i32.store offset=4
+      i32.const 3 return
     end
     local.get $req call $drop-out-request i32.const 0)
+  (func $http-step (param $s i32) (param $r i32) (result i32)
+    (local $status i32) (local $h i32)
+    local.get $s i32.load offset=4 i32.const 2 i32.le_u if
+      local.get $s local.get $r call $pump-out local.tee $status i32.eqz if local.get $s call $failed return end
+      local.get $status i32.const 5 i32.eq if
+        ;; The peer may answer before it has read everything, or the connection
+        ;; is gone. The response tells which.
+        local.get $s i32.const 12 i32.add call $take call $drop-out
+        local.get $s i32.const 20 i32.add call $take call $drop-out-body
+      else
+        local.get $status i32.const 4 i32.ne if local.get $status return end
+        local.get $s local.get $r call $end-body i32.eqz if local.get $s call $failed return end
+      end
+      local.get $s i32.const 3 i32.store offset=4
+    end
+    local.get $s i32.load offset=4 i32.const 3 i32.eq if
+      local.get $s i32.load offset=28 local.tee $h local.get $r call $get-response
+      ;; option<result<result<incoming-response, error-code>>>
+      local.get $r i32.load8_u i32.eqz if
+        local.get $s local.get $h call $subscribe-response call $pending return
+      end
+      local.get $r i32.load8_u offset=8 if local.get $s call $failed return end
+      local.get $r i32.load8_u offset=16 if local.get $s call $failed return end
+      local.get $s local.get $r i32.load offset=24 local.tee $h i32.store offset=32
+      local.get $s i32.const 28 i32.add call $take call $drop-future
+      local.get $h local.get $r call $consume-response
+      local.get $r i32.load8_u if local.get $s call $failed return end
+      local.get $s local.get $r i32.load offset=4 local.tee $h i32.store offset=24
+      local.get $h local.get $r call $in-stream
+      local.get $r i32.load8_u if local.get $s call $failed return end
+      local.get $s local.get $r i32.load offset=4 i32.store offset=16
+      local.get $s i32.const 4 i32.store offset=4
+    end
+    local.get $s local.get $r call $pump-in local.tee $status i32.eqz if local.get $s call $failed return end
+    local.get $status i32.const 4 i32.eq if
+      local.get $s i32.const 16 i32.add call $take call $drop-in
+      local.get $s i32.const 24 i32.add call $take call $in-finish call $drop-trailers
+    end
+    local.get $status)
+  (func $http-finish (param $s i32) (result i32)
+    (local $dst i32) (local $resp i32)
+    i32.const 24 call $space local.tee $dst
+    local.get $s i32.const 32 i32.add call $take local.tee $resp call $status i64.extend_i32_u i64.store
+    local.get $resp call $response-headers local.get $dst i32.const 8 i32.add call $read-headers
+    local.get $resp call $drop-in-response
+    local.get $dst local.get $s i64.load offset=68 i64.store offset=16
+    local.get $dst i32.const 16 i32.add local.get $dst local.get $s i32.load offset=8 i32.const 1 i32.eq select)

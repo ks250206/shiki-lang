@@ -105,6 +105,22 @@ impl Services {
         .unwrap();
         source.push_str(include_str!("wasip2/http.wat"));
         source.push_str(include_str!("wasip2/sockets.wat"));
+        // `shiki_io_step` and its neighbours serve every kind of operation.
+        // Without the arms of the others, a component imports no more than
+        // its own services need.
+        for (kind, used) in [
+            ("http", self.http),
+            ("body", self.http || self.proxy),
+            ("tcp", self.tcp),
+            ("dns", self.dns),
+            ("udp", self.udp),
+        ] {
+            if !used {
+                source = source
+                    .replace(&format!(";; Begin {kind}\n"), "(;\n")
+                    .replace(&format!(";; End {kind}\n"), ";)\n");
+            }
+        }
         if self.proxy && self.udp {
             source = source.replace(";; Release request-scoped sockets", "call $udp-cleanup");
         }

@@ -200,7 +200,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 - `Channel.new(0)` は、送信側と受信側が揃ったときに値を渡すチャネルを作ります。インタプリタ・ネイティブ・JavaScript では `Err("expected a capacity of 1..1024")` です。
 - `Broadcast.send` は、それまでに `Broadcast.subscribe` が成功した回数を返します。受信側を捨てても数は減りません。
 - 待機を含まない計算は途中で止まりません。`while true {}` を `Task.timeout` で打ち切ることはできません。
-- `Task.sleep` と期限は論理時計で進み、実時間は待ちません。
+- `Task.sleep` と期限は論理時計で進み、実時間は待ちません。`wasip2` では、HTTP やソケットの操作の途中だけ時計がホストの時刻に従います。その間も他のタスクは進み、`Task.timeout`・`Task.select`・兄弟の失敗は操作をその場で打ち切ります。
 - トレイトオブジェクト（`dyn`）を値として送ると `SHK-B001` になります。`wasm-gc` では、`String` をキーに持つ `Map` と `Set`、`affine` なレコードも送れません。
 
 ## JWT の検証

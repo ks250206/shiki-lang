@@ -53,6 +53,18 @@ pub const SUSPENDING: Array[String] = [
   "Watch.changed", "Broadcast.recv", "Mutex.with", "Semaphore.with"
 ]
 
+// The operations of the WASI host that can wait for it. On a target with its
+// scheduler an await of one suspends like the operations above. `Udp.close`
+// never waits.
+pub const NETWORK: Array[String] = [
+  "Http.get", "Http.post", "Http.request", "Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from"
+]
+
+// Whether awaiting the operation `name` can suspend the caller.
+pub fn suspends(p: hir.Package, name: String) -> Bool {
+  SUSPENDING.contains(name) || p.table.wasi && p.table.language.tasks && NETWORK.contains(name)
+}
+
 // The coroutines of a package, as indices of `hir.Package.functions`:
 // `frames` use the frame protocol because they can suspend.
 pub struct Plan {
@@ -169,7 +181,7 @@ pub fn plan(p: hir.Package) -> Plan {
       if arena[n].kind != Syntax.Expr(ExprKind.Unary("await")) { continue }
       let child = arena[n].children[0]
       match arena[child].kind {
-        Syntax.Expr(ExprKind.Call(name)) if SUSPENDING.contains(name.text) => { frames = frames.insert(i) },
+        Syntax.Expr(ExprKind.Call(name)) if suspends(p, name.text) => { frames = frames.insert(i) },
         _ => {
           for c in callees(p, file, arena, child) {
             if !targets.contains(c) { targets = targets.push(c) }

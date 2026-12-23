@@ -15,10 +15,11 @@ module wasm_tasks
 // their hooks here (`Host.sync`).
 //
 // `idle` is the only place that waits. Time is logical (ADR 0289): it moves
-// to the earliest timer. A target that can block (#649) waits there for its
-// pollables or the timer, whichever is first, and calls `ready`.
+// to the earliest timer. A module with operations of the host that can wait
+// (`Host.io`) waits there for their tokens or the timer, whichever is first.
+// wasm_io.shiki does that and keeps the clock meanwhile.
 
-import wasm_code.{Val, uleb, sleb, le64, enc_val, enc_vals, func_type, i32c, i64c, call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, array_get, array_set, array_new_default, array_copy, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQ, I64_GE_U, I64_LT_S, I64_GT_S, I64_ADD, I32_WRAP, flat}
+import wasm_code.{Val, uleb, sleb, le64, enc_val, enc_vals, func_type, i32c, i64c, call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, array_get, array_set, array_new_default, array_copy, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQ, I64_GE_U, I64_LT_S, I64_GT_S, I64_ADD, I64_SUB, I64_MUL, I32_WRAP, flat}
 
 // The fields of a task. The group of a task is the children it spawned last:
 // `INDEX`, `HEAD`, `LAUNCHED`, `WINNER` and `FAILED` count from `BASE`.
@@ -71,6 +72,8 @@ pub const GIVEN: Int = 34
 pub const GATE: Int = 35
 const PERMIT: Int = 36
 const FIELDS: Int = 37
+// The host operation of the task, only with `Host.io`.
+pub const OPERATION: Int = 37
 
 const HELD: Int = 0
 const READY: Int = 1
@@ -90,6 +93,10 @@ const SELECT: Int = 1
 const TIMEOUT: Int = 2
 const BATCH: Int = 3
 const GUARD: Int = 4
+
+// The nanoseconds of a unit of `NOW`, and the most units of one wait.
+pub const MILLISECOND: Int = 1000000
+const LONGEST: Int = 1000000000
 
 // Texts of `Task.error` by number.
 pub const TEXTS: Array[String] = [
@@ -137,7 +144,7 @@ const CURRENT: Int = 0
 const QUEUE: Int = 1
 const QUEUE_END: Int = 2
 const TIMERS: Int = 3
-const NOW: Int = 4
+pub const NOW: Int = 4
 pub const PROBLEM: Int = 5
 pub const NUMBER: Int = 6
 pub const PAYLOAD: Int = 7
@@ -149,7 +156,16 @@ pub const COST: Int = 9
 pub const REFUSED: Int = 10
 pub const EDGES: Int = 11
 pub const EPOCH: Int = 12
-pub const GLOBALS: Int = 13
+const GLOBALS: Int = 13
+// Only with `Host.io`: the operations that wait for a token, how many are in
+// flight, both clocks when the first of them started, and the turns since the
+// executor last looked at the host.
+pub const PARKED_IO: Int = 13
+pub const INFLIGHT: Int = 14
+pub const STARTED_AT: Int = 15
+pub const STARTED_REAL: Int = 16
+pub const TURN: Int = 17
+const IO_GLOBALS: Int = 5
 
 // The fields of a resource: a channel, the ring of a `Watch` or `Broadcast`,
 // or a lock. A task waits in one of two lines, each from oldest to newest.
@@ -178,6 +194,8 @@ pub const HEIGHT: Int = 15
 // protocol, the GC string type, the first type, global and helper.
 pub struct Host {
   pub wasi: Bool,
+  // The host operations that can wait, for a module that performs one.
+  pub io: Option[Io],
   // Whether the module performs an operation of `Channel` or `std.sync`.
   pub sync: Bool,
   pub frame: Int,
@@ -190,6 +208,12 @@ pub struct Host {
   pub helpers: Int,
   pub data: Int,
 }
+
+// The adapter of host operations: function indices. `step`, `finish`, `release`
+// and `cancel` take the address of the words of an operation and 0. `wait`
+// takes the address of tokens, their number and a limit in nanoseconds. `now`
+// is a monotonic clock in nanoseconds, and `reserve` extends linear memory.
+pub struct Io { pub step: Int, pub finish: Int, pub release: Int, pub cancel: Int, pub wait: Int, pub now: Int, pub reserve: Int }
 
 pub struct Function { pub name: String, pub params: Array[Val], pub results: Array[Val], pub locals: Array[(Int, Val)], pub code: Array[Int] }
 
@@ -206,7 +230,13 @@ pub fn edge(h: Host) -> Int { h.types + 9 }
 pub fn receiver(h: Host) -> Int { h.types + 10 }
 pub fn atomic(h: Host) -> Int { h.types + 11 }
 pub fn channels(h: Host) -> Int { h.types + 12 }
-pub const TYPES: Int = 13
+const TYPES: Int = 13
+// The words of a host operation, and the operation.
+pub fn words(h: Host) -> Int { h.types + 13 }
+pub fn operation(h: Host) -> Int { h.types + 14 }
+
+pub fn type_count(h: Host) -> Int { TYPES + (if h.io.is_some() { 2 } else { 0 }) }
+pub fn global_count(h: Host) -> Int { GLOBALS + (if h.io.is_some() { IO_GLOBALS } else { 0 }) }
 
 pub fn live(h: Host) -> Val { Val.Ref(false, task(h)) }
 
@@ -234,11 +264,22 @@ pub fn types(h: Host) -> Array[Int] {
     }
     fields = fields.push(mutable(v))
   }
+  if h.io.is_some() { fields = fields.push(mutable(Val.Ref(true, operation(h)))) }
   let i = mutable(Val.I32)
   let line = mutable(place)
   let fixed = fn(v: Val) { enc_val(v).push(0) }
+  // The words, the bytes to send and how many were sent, the received bytes
+  // and their number, the last code, the task, the next operation that waits
+  // and whether this one is in that list.
+  let pending = Val.Ref(true, operation(h))
+  let io = if h.io.is_none() { [] } else {
+    flat([
+      [0x5e], i,
+      [0x5f, 9], fixed(Val.Ref(false, words(h))), fixed(Val.Ref(false, h.string)), i, mutable(Val.Ref(false, h.string)), i, i, fixed(live(h)), mutable(pending), i,
+    ])
+  }
   flat([
-    [0x4e], uleb(TYPES),
+    [0x4e], uleb(type_count(h)),
     [0x5f], uleb(fields.len()), flat(fields),
     [0x5e], mutable(some),
     [0x5f, 2], enc_val(Val.Ref(false, h.string)), [0], mutable(Val.Ref(true, chunk(h))),
@@ -257,6 +298,7 @@ pub fn types(h: Host) -> Array[Int] {
     [0x5f, 2], fixed(at), mutable(Val.I64),
     [0x5f, 1], mutable(Val.I64),
     [0x5e], mutable(at),
+    io,
   ])
 }
 
@@ -265,7 +307,7 @@ pub fn globals(h: Host) -> Array[Int] {
   let link = nil(task(h))
   let int = flat([[0x7e, 1], i64c(0), END])
   let zero = flat([[0x7f, 1], i32c(0), END])
-  flat([link, link, link, link, int, zero, int, [0x6b, 1, 0xd0, 0x6b], END, int, zero, zero, nil(edge(h)), zero])
+  flat([link, link, link, link, int, zero, int, [0x6b, 1, 0xd0, 0x6b], END, int, zero, zero, nil(edge(h)), zero, if h.io.is_some() { flat([nil(operation(h)), zero, int, int, zero]) } else { [] }])
 }
 
 // ---- instructions ----------------------------------------------------------
@@ -330,7 +372,8 @@ pub fn unlock(h: Host) -> Function {
 fn size(h: Host, t: Array[Int]) -> Array[Int] { flat([field(h, t, COUNT), field(h, t, BASE), I32_SUB]) }
 
 pub fn index(h: Host, name: String) -> Int {
-  for (i, known) in NAMES.concat(SYNC).iter().enumerate() {
+  let names = NAMES.concat(if h.sync { SYNC } else { [] }).concat(if h.io.is_some() { IO } else { [] })
+  for (i, known) in names.iter().enumerate() {
     if known == name {
       return h.helpers + i
     }
@@ -356,6 +399,12 @@ const SYNC: Array[String] = [
   "gate", "hold", "read", "guard", "unlock", "add"
 ]
 
+// In the order of `wasm_io.functions`, after both.
+const IO: Array[String] = [
+  "io_load", "io_fill", "io_step", "io_attach", "io_poll", "io_settle", "io_take", "io_drop", "io_park", "io_unpark",
+  "io_tick", "io_wait", "io_turn", "io_refresh"
+]
+
 pub fn define(params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], ops: Array[Array[Int]]) -> Function {
   Function { name: "", params, results, locals, code: flat(ops).concat(END) }
 }
@@ -369,6 +418,8 @@ pub fn functions(h: Host) -> Array[Function] {
   let one = live(h)
   // An action on `task` of wasm_sync.shiki, for a program that has it.
   let sync = fn(name: String, task: Array[Int]) { if h.sync { on(h, name, task) } else { [] } }
+  // The same for wasm_io.shiki.
+  let io = fn(name: String, args: Array[Int]) { if h.io.is_some() { run(h, name, [args]) } else { [] } }
   let i = Val.I32
   let int = Val.I64
   let null_task = nil(task(h))
@@ -435,7 +486,7 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // ready: append to the queue, no longer waiting for anything.
   out = out.push(define([one], [], [], [
-    sync("leave", a), on(h, "disarm", a), on(h, "enqueue", a),
+    sync("leave", a), io("io_unpark", flat([a, AS_NON_NULL])), on(h, "disarm", a), on(h, "enqueue", a),
   ]))
 
   // disarm: take the task out of the timers.
@@ -490,7 +541,7 @@ pub fn functions(h: Host) -> Array[Function] {
         when(flat([field(h, a, DEADLINE), i64c(0), I64_LT_S]), mark(h, a, ERROR, NEGATIVE_TIMEOUT)),
         on(h, "stop", a), RETURN,
       ])),
-      set(h, a, DEADLINE, later(field(h, a, DEADLINE))),
+      io("io_tick", []), set(h, a, DEADLINE, later(field(h, a, DEADLINE))),
       a, field(h, a, DEADLINE), call(index(h, "arm")),
     ])),
     on(h, "launch", a),
@@ -526,10 +577,11 @@ pub fn functions(h: Host) -> Array[Function] {
   ]))
 
   // cancel: a waiting task is polled once more, with the request. A parent
-  // stops its own group first and unwinds after its children.
+  // stops its own group first and unwinds after its children. An operation of
+  // the host ends here, not when the task runs again.
   out = out.push(define([one], [], [], [
     when(flat([field(h, a, CANCELLED), equal(field(h, a, STATUS), DONE), I32_OR]), RETURN),
-    mark(h, a, CANCELLED, 1), sync("detach", a),
+    mark(h, a, CANCELLED, 1), sync("detach", a), io("io_drop", flat([a, AS_NON_NULL])),
     when(equal(field(h, a, STATUS), BLOCKED), on(h, "stop", a).concat(RETURN)),
     when(equal(field(h, a, STATUS), PARKED), choose(flat([field(h, a, WAITING), zero(ended(a)), I32_AND]), on(h, "stop", a), on(h, "ready", a))),
   ]))
@@ -647,7 +699,7 @@ pub fn functions(h: Host) -> Array[Function] {
     assign(h, CURRENT, b), mark(h, a, DEAD, 0),
     when(flat([failed, field(h, a, CANCELLED), I32_EQZ, I32_AND]), keep), restore,
     when(flat([asked, failed, I32_OR, tag, i32c(2), I32_LT_U, I32_OR]), flat([
-      sync("leave", a), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
+      sync("leave", a), io("io_drop", flat([a, AS_NON_NULL])), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
     ])),
     on(h, "suspended", a),
   ]))
@@ -657,6 +709,7 @@ pub fn functions(h: Host) -> Array[Function] {
     mark(h, a, STATUS, PARKED),
     when(field(h, a, WAITING), choose(field(h, a, CANCELLED), on(h, "stop", a), on(h, "start", a)).concat(RETURN)),
     when(flat([field(h, a, CANCELLED), I32_EQZ, field(h, a, UNTIL), i64c(0), I64_LT_S, I32_EQZ, I32_AND]), flat([a, field(h, a, UNTIL), call(index(h, "arm")), RETURN])),
+    if h.io.is_some() { when(zero(empty(field(h, a, OPERATION))), io("io_park", flat([a, AS_NON_NULL])).concat(RETURN)) } else { [] },
     when(flat([empty(field(h, a, WAITS)), field(h, a, CANCELLED), I32_OR]), on(h, "ready", a)),
   ]))
 
@@ -672,8 +725,17 @@ pub fn functions(h: Host) -> Array[Function] {
     br(0), END,
   ]))
 
-  // idle: nothing can run now. Only here may a target block (#649).
+  // idle: nothing can run now. Only here does the thread wait. While a token
+  // can still become ready, time is not skipped and nothing is a deadlock.
+  let left = flat([field(h, timer, AT), now, I64_SUB])
+  let limit = flat([empty(timer), [0x04, 0x7e], i64c(-1), ELSE, left, i64c(LONGEST), left, i64c(LONGEST), I64_LT_S, [0x1b], i64c(MILLISECOND), I64_MUL, END])
+  let hosted = if h.io.is_none() { [] } else {
+    when(zero(empty(global(h, PARKED_IO))), flat([
+      io("io_tick", []), call(index(h, "fire")), when(empty(global(h, QUEUE)), run(h, "io_wait", [limit]).concat(io("io_tick", []))), RETURN,
+    ]))
+  }
   out = out.push(define([], [], [(1, some)], [
+    hosted,
     when(zero(empty(timer)), flat([assign(h, NOW, field(h, timer, AT)), call(index(h, "fire")), RETURN])),
     // Without a timer no waiting task can continue: a deadlock.
     me, lset(0),
@@ -692,7 +754,7 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // turn: run one ready task, or wait for one.
   out = out.push(define([], [], [(1, some)], [
-    call(index(h, "fire")),
+    io("io_turn", []), call(index(h, "fire")),
     when(empty(global(h, QUEUE)), call(index(h, "idle")).concat(RETURN)),
     global(h, QUEUE), lset(0), assign(h, QUEUE, field(h, a, NEXT)), set(h, a, NEXT, null_task),
     on(h, "run", a),
@@ -752,7 +814,7 @@ pub fn functions(h: Host) -> Array[Function] {
     when(flat([field(h, b, UNTIL), i64c(0), I64_LT_S]), flat([
       when(flat([a, i64c(0), I64_LT_S]), fail(NEGATIVE_DURATION)),
       when(flat([a, i64c(10000), I64_GT_S]), fail(LONG_DURATION)),
-      set(h, b, UNTIL, later(a)),
+      io("io_tick", []), set(h, b, UNTIL, later(a)),
     ])),
     when(flat([now, field(h, b, UNTIL), I64_LT_S]), i64c(-2).concat(RETURN)),
     set(h, b, UNTIL, i64c(-1)), i64c(0),

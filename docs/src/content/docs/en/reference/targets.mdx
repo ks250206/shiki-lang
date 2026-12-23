@@ -200,7 +200,7 @@ On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combin
 - `Channel.new(0)` creates a channel that hands a value over when a sender and a receiver meet. The interpreter, Native and JavaScript return `Err("expected a capacity of 1..1024")`.
 - `Broadcast.send` returns how many times `Broadcast.subscribe` has succeeded so far. The number does not go down when a receiver is dropped.
 - A computation that never waits is not interrupted, so `Task.timeout` cannot stop `while true {}`.
-- `Task.sleep` and time limits follow a logical clock and do not take real time.
+- `Task.sleep` and time limits follow a logical clock and do not take real time. On `wasip2` the clock follows the host while an HTTP or socket operation is in flight. Other tasks keep running meanwhile, and `Task.timeout`, `Task.select` or a failed sibling ends the operation at once.
 - Sending a trait object (`dyn`) is refused with `SHK-B001`. On `wasm-gc` so are a `Map` or `Set` with `String` keys and an `affine` record.
 
 ## Verifying JWTs

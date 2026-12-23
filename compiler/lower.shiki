@@ -43,6 +43,8 @@ struct Context {
   held: Bool,
   // Expressions with a type, and a value unless it is -1, of their own.
   given: Array[(Int, Int, types.Ty)],
+  // A cleanup runs to its end in one poll.
+  cleanup: Bool,
 }
 
 type Out = Result[(State, Int), Problem]
@@ -229,7 +231,7 @@ fn traverse(cx: Context, s: State, at: ir.Span, name: String, traversal: Int) ->
 
 fn cleanup(cx: Context, s: State, id: Int) -> Result[State, Problem] {
   if id >= 0 {
-    return Ok(expr(cx, s, id)?.0)
+    return Ok(expr(Context { cleanup: true, ..cx }, s, id)?.0)
   }
   let at = s.blocks[s.current].span
   Ok(prelude_apply(cx, s, at, "closing_end", [types.Ty.TyInt], [s.locals[-1 - id].value], types.Ty.TyUnit)?.0)
@@ -1283,7 +1285,8 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
 }
 
 // A cleanup runs while its frame unwinds or is cancelled. It can close a
-// channel or store an atomic, but it cannot wait.
+// channel or store an atomic, but it cannot wait. An operation of the host
+// completes in it before anything else runs (`network`).
 fn suspends_in(cx: Context, s: State, root: Int) -> Bool {
   if !cx.p.table.language.coroutines {
     return false
@@ -3895,7 +3898,7 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
       // A coroutine as a function value: its caller cannot suspend, so the
       // thread waits for one child task.
       let (s, t) = start_frame(child, s, at, Call { index: f, vs: args, ty: result, row })?
-      let (jobs, entry) = helper_job(s.jobs, ENTRY, f, at)?
+      let (jobs, entry) = helper_job(s.jobs, ENTRY, t.callee, at)?
       let c = Child { entry, row, frame: t.frame, start: t.start, ty: result }
       let s = spawn(child, State { jobs, ..s }, at, c)?
       let (s, zero) = int_value(s, at, 0)
@@ -4258,7 +4261,9 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
 fn start_frame(cx: Context, s: State, at: ir.Span, c: Call) -> Result[(State, Task), Problem] {
   let frame = frame_ty(cx.p, cx.plan, s.jobs, c.index)
   let (s, start) = emit(cx, s, at, frame, Op.Variant(async_sm.START, c.vs))?
-  Ok((s, Task { callee: c.index, row: c.row, frame, start, ty: c.ty }))
+  let (jobs, callee) = poll_job(cx, s.jobs, c.index, at)?
+  let s = State { jobs, ..s }
+  Ok((s, Task { callee, row: c.row, frame, start, ty: c.ty }))
 }
 
 fn await_call(cx: Context, s: State, at: ir.Span, c: Call) -> Out {
@@ -4320,7 +4325,7 @@ fn sync_kind(name: String) -> String {
 // The built-in operation or combinator of a task expression.
 fn task_name(cx: Context, id: Int) -> String {
   match cx.arena[id].kind {
-    Syntax.Expr(ExprKind.Call(n)) if cx.p.table.language.tasks && (sync_kind(n.text) != "" || async_sm.SUSPENDING.contains(n.text)) => n.text,
+    Syntax.Expr(ExprKind.Call(n)) if cx.p.table.language.tasks && (sync_kind(n.text) != "" || async_sm.suspends(cx.p, n.text)) => n.text,
     _ => "",
   }
 }
@@ -4352,6 +4357,9 @@ fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Opt
 
 fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Out {
   let name = task_name(cx, id)
+  if async_sm.NETWORK.contains(name) {
+    return network(cx, initial, id, name, output, at)
+  }
   let nested = cx.p.table.language.coroutines && name == "" && framed(cx, initial, id, at)
   if !nested && !async_sm.SUSPENDING.contains(name) {
     return await_direct(cx, initial, id, name, output, at)
@@ -4528,6 +4536,32 @@ fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.
   succeed(cx, s, at, m, ty, v)
 }
 
+// An operation of the host is performed for its status until it has an
+// outcome, which the task keeps, and then for its result, which takes it.
+// Where the caller cannot suspend, the second alone waits for the outcome.
+fn network(cx: Context, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
+  let mut s = initial
+  let mut vs: Array[Int] = []
+  let mut tys: Array[Ty] = []
+  for arg in async_sm.values(cx.arena, id) {
+    let (next, v) = expr(cx, s, arg)?
+    if next.current < 0 {
+      return Ok((next, -1))
+    }
+    s = next
+    vs = vs.push(v)
+    tys = tys.push(value_ty(cx, arg)?)
+  }
+  let (s, args) = match cx.co {
+    Some(co) if co.gen.is_none() && !cx.cleanup => {
+      let (s, _, args) = blocking(cx, co, s, at, name, vs, tys)?
+      (s, args)
+    },
+    _ => (s, vs),
+  }
+  perform(cx, s, at, name, args, mono.close(cx.p, output, at)?)
+}
+
 // `Err(text)` for the failure status -1. The state continues otherwise.
 fn fallible(cx: Context, s: State, at: ir.Span, status: Int, ty: Ty) -> Result[(State, Merge), Problem] {
   let (s, m) = merge(s, at, ty)
@@ -4655,7 +4689,7 @@ fn child(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) ->
   if task_name(cx, id) == "" && framed(cx, initial, id, at) {
     let (s, c) = task_call(cx, initial, id, output, at)?
     let (s, t) = start_frame(cx, s, at, c)?
-    let (jobs, entry) = helper_job(s.jobs, ENTRY, c.index, at)?
+    let (jobs, entry) = helper_job(s.jobs, ENTRY, t.callee, at)?
     return Ok((State { jobs, ..s }, Child { entry, row: t.row, frame: t.frame, start: t.start, ty: t.ty }))
   }
   let (s, held) = operands(cx, initial, id, [])?
@@ -5209,18 +5243,34 @@ fn coroutine(cx0: Context, jobs: Array[mono.Job], index: Int, owner: Int, signat
   Ok((async_sm.renumber(pruned), end.jobs, Some((owner, adt))))
 }
 
-// A suspending `main` is the only child of the root task. Its thread is the
-// executor's first worker until the child has finished.
+// Whether the host calls this function, so that it cannot return a frame. A
+// WASI proxy has no `main`: its root, the first job, is `handle`.
+fn entry_point(p: hir.Package, name: String, index: Int) -> Bool {
+  p.table.language.tasks && (["main", "@::main"].contains(name) || p.table.wasi && index == 0 && ["handle", "@::handle"].contains(name))
+}
+
+// The job that polls the frame of `index`. An entry point has one beside it.
+fn poll_job(cx: Context, jobs: Array[mono.Job], index: Int, at: ir.Span) -> Result[(Array[mono.Job], Int), Problem] {
+  let own = jobs[index].lifted.is_none() && entry_point(cx.p, cx.p.functions[jobs[index].source].name, index)
+  if own { helper_job(jobs, POLL, index, at) } else { Ok((jobs, index)) }
+}
+
+// A suspending `main`, or the `handle` of a WASI proxy, is the only child of
+// the root task. Its thread is the executor's first worker until the child
+// has finished.
 fn driver(cx: Context, jobs: Array[mono.Job], index: Int, signature: ir.Signature, instance: Option[ir.Instance]) -> Lowered {
   let at = signature.item.span
-  if !signature.params.is_empty() {
-    return Err(coro_reject(at, "main parameter"))
+  let mut defs: Array[ir.Definition] = []
+  let mut values: Array[Int] = []
+  for (i, param) in signature.params.iter().enumerate() {
+    defs = defs.push(ir.Definition { id: i, ty: param.ty, span: param.item.span })
+    values = values.push(i)
   }
-  let (jobs, poller) = helper_job(jobs, POLL, index, at)?
+  let (jobs, poller) = poll_job(cx, jobs, index, at)?
   let (jobs, entry) = helper_job(jobs, ENTRY, poller, at)?
   let frame = frame_ty(cx.p, cx.plan, jobs, index)
-  let s = cfg.block(fresh_state(jobs, false), at, [])
-  let (s, start) = cfg.emit(s, at, frame, Op.Variant(async_sm.START, []))
+  let s = cfg.block(fresh_state(jobs, false), at, defs)
+  let (s, start) = cfg.emit(s, at, frame, Op.Variant(async_sm.START, values))
   let c = Child { entry, row: signature.row, frame, start, ty: cx.result }
   let s = spawn(cx, s, at, c)?
   let (s, zero) = int_value(s, at, 0)
@@ -6023,7 +6073,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let names = mono.parameters(f)
   let result = mono.close(p, mono.instantiate(p, f.result, names, job.args), at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
-  let cx = Context { rows: job.rows, source: job.source, posts, result, returns: mono.instantiate(p, f.result, names, job.args), p, arena: p.arenas.get(file).unwrap(), file, names, args: job.args, co: None, plan, row: ir.pure(), held: false, given: [] }
+  let cx = Context { rows: job.rows, source: job.source, posts, result, returns: mono.instantiate(p, f.result, names, job.args), p, arena: p.arenas.get(file).unwrap(), file, names, args: job.args, co: None, plan, row: ir.pure(), held: false, given: [], cleanup: false }
   let mut marker = 0
   let mut owner = index
   if let Some(info) = job.lifted {
@@ -6080,7 +6130,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
     let sig = ir.Signature { item: ir.Named { name: "<generator>", span: at }, params: env, result: g.option, row, ..signature }
     return coroutine(Context { posts: [], ..cx }, jobs, index, owner, sig, defs, locals, generic, Some(g), name, None)
   }
-  if marker == POLL || owns_frame(plan, job) && !plan.generators.contains(job.source) && !(p.table.language.tasks && marker == 0 && (f.name == "main" || f.name == "@::main")) {
+  if marker == POLL || owns_frame(plan, job) && !plan.generators.contains(job.source) && !(marker == 0 && entry_point(p, f.name, index)) {
     let frame = frame_ty(p, plan, jobs, owner)
     let label = if marker == POLL { name + "$poll" } else { name }
     let sig = ir.Signature { item: ir.Named { name: label, span: at }, params: poll_params(at, None, frame), result: frame, ..signature }

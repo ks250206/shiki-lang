@@ -1,0 +1,268 @@
+module wasm_io
+
+// ADR 0367. Operations of the host that can wait, on the single-threaded
+// executor of wasm_tasks.shiki. This module and the hooks there know tokens
+// and nothing about what a token stands for: the words of an operation belong
+// to the adapter behind `Io`, whose WASI 0.2 form is
+// crates/shiki-cli/src/backend/wasip2/network.wat. Another transport supplies
+// the same seven functions.
+//
+// - An operation is started once and then stepped until it has an outcome. A
+//   step never waits. It says that it made progress, that it has an outcome,
+//   or that nothing can happen before its token is ready.
+// - A task whose operation waits for a token is parked. `idle` waits for the
+//   tokens of all parked tasks and for the next timer together, and readies
+//   the tasks in the order of the tree.
+// - What an operation holds is in GC memory between two calls. Linear memory
+//   is shared by all tasks, so nothing stays there while a task is suspended.
+// - A cancelled task gives up its operation at once, before its cleanups run
+//   and before its parent continues (`io_drop`).
+// - Time is logical until an operation starts. While one is in flight, the
+//   clock follows the host, so a timer cannot fire early and no time is
+//   skipped that the operation could have used (`io_tick`).
+
+import wasm_code.{Val, i32c, i64c, call, lset, br, br_if, raw_get, read, struct_new, array_get, array_get_u, array_set, array_new_default, array_copy, BLOCK, LOOP, ELSE, END, RETURN, AS_NON_NULL, ARRAY_LEN, I32_EQ, I32_LT_U, I32_GT_U, I32_ADD, I32_SUB, I64_GT_S, I64_ADD, I64_SUB, I64_DIV_S, DROP, flat}
+import wasm_tasks
+import wasm_tasks.{Host, Io, Function, define, field, set, global, assign, nil, empty, zero, when, choose, equal, plus, while_, on}
+
+// The fields of an operation.
+const WORDS: Int = 0
+const OUT: Int = 1
+// How many bytes of `OUT` the host has taken.
+const SENT: Int = 2
+const IN: Int = 3
+const LENGTH: Int = 4
+const CODE: Int = 5
+const TASK: Int = 6
+const NEXT: Int = 7
+const LISTED: Int = 8
+
+// What a start or a step returns, and `CODE`. The first two are outcomes.
+pub const DENIED: Int = 1
+const WAITS: Int = 2
+const MORE: Int = 3
+const READY: Int = 4
+
+// Where an exchange with the adapter is in linear memory: the arguments, the
+// words of the operation, the bytes in both directions, and the data.
+pub const ARGUMENTS: Int = 128
+pub const RECORD: Int = 192
+const COUNT: Int = 14
+const OUT_AT: Int = 248
+const OUT_LENGTH: Int = 252
+const TAKEN: Int = 256
+const IN_AT: Int = 260
+const IN_LENGTH: Int = 264
+pub const DATA: Int = 272
+// The most bytes of one exchange. A datagram is never split, and a longer
+// text goes in pieces that the host is likely to take at once.
+const WINDOW: Int = 65536
+const PIECE: Int = 16384
+
+// The steps of one turn, and the turns between two looks at the host.
+const STEPS: Int = 16
+const TURNS: Int = 64
+
+const LOAD: Array[Int] = [0x28, 2, 0]
+const STORE: Array[Int] = [0x36, 2, 0]
+const LOAD8: Array[Int] = [0x2d, 0, 0]
+const STORE8: Array[Int] = [0x3a, 0, 0]
+const SHL2: Array[Int] = [0x41, 2, 0x74]
+
+fn part(h: Host, o: Array[Int], k: Int) -> Array[Int] { o.concat(read(wasm_tasks.operation(h), k)) }
+fn put(h: Host, o: Array[Int], k: Int, v: Array[Int]) -> Array[Int] { flat([o, v, wasm_tasks.store(wasm_tasks.operation(h), k)]) }
+fn word(at: Int) -> Array[Int] { i32c(at).concat(LOAD) }
+fn assign_word(at: Int, v: Array[Int]) -> Array[Int] { flat([i32c(at), v, STORE]) }
+fn run(h: Host, name: String, args: Array[Array[Int]]) -> Array[Int] { flat(args).concat(call(wasm_tasks.index(h, name))) }
+// A call of the adapter about the operation whose words are in place.
+fn ask(f: Int) -> Array[Int] { flat([i32c(RECORD), i32c(0), call(f)]) }
+fn token(h: Host, o: Array[Int]) -> Array[Int] { flat([part(h, o, WORDS), i32c(0), array_get(wasm_tasks.words(h))]) }
+fn step_by(k: Int) -> Array[Int] { flat([plus(raw_get(k), 1), lset(k)]) }
+
+// begin(out, code): the operation that the adapter has just started, whose
+// words are in place. `out` holds the bytes to send.
+pub fn begin(h: Host, out: Array[Int], code: Array[Int]) -> Array[Int] { run(h, "io_attach", [out, code]) }
+
+pub fn functions(h: Host, io: Io) -> Array[Function] {
+  let a = raw_get(0)
+  let b = raw_get(1)
+  let c = raw_get(2)
+  let d = raw_get(3)
+  let i = Val.I32
+  let int = Val.I64
+  let one = wasm_tasks.live(h)
+  let op = Val.Ref(true, wasm_tasks.operation(h))
+  let live = Val.Ref(false, wasm_tasks.operation(h))
+  let text = Val.Ref(true, h.string)
+  let me = call(wasm_tasks.index(h, "current"))
+  let parked = global(h, wasm_tasks.PARKED_IO)
+  let flying = global(h, wasm_tasks.INFLIGHT)
+  let own = fn(t: Array[Int]) { field(h, t, wasm_tasks.OPERATION) }
+  let mut out: Array[Function] = []
+
+  // io_load(op): put the words of the operation in place.
+  let mut words: Array[Int] = []
+  for k in 0..<COUNT { words = words.concat(assign_word(RECORD + k * 4, flat([b, i32c(k), array_get(wasm_tasks.words(h))]))) }
+  out = out.push(define([live], [], [(1, Val.Ref(true, wasm_tasks.words(h)))], [
+    i32c(DATA), call(io.reserve), part(h, a, WORDS), lset(1), words,
+    i32c(OUT_AT), i32c(0), i32c(DATA - OUT_AT), [0xfc, 11, 0],
+  ]))
+
+  // io_fill(text, from, count): copy bytes to the data area.
+  out = out.push(define([text, i, i], [], [(1, i)], [
+    plus(c, DATA), call(io.reserve),
+    while_(flat([d, c, I32_LT_U]), flat([plus(d, DATA), a, b, d, I32_ADD, array_get_u(h.string), STORE8, step_by(3)])),
+  ]))
+
+  // io_step(op) -> code: one exchange with the adapter.
+  let rest = flat([part(h, a, OUT), ARRAY_LEN, part(h, a, SENT), I32_SUB])
+  let mut save: Array[Int] = []
+  for k in 0..<COUNT { save = save.concat(flat([part(h, a, WORDS), i32c(k), word(RECORD + k * 4), array_set(wasm_tasks.words(h))])) }
+  let grown = raw_get(4)
+  let from = raw_get(5)
+  let total = flat([part(h, a, LENGTH), word(IN_LENGTH), I32_ADD])
+  out = out.push(define([live], [i], [(3, i), (1, text), (1, i)], [
+    run(h, "io_load", [a]),
+    rest, lset(1), when(flat([b, i32c(WINDOW), I32_GT_U]), i32c(PIECE).concat(lset(1))),
+    run(h, "io_fill", [part(h, a, OUT), part(h, a, SENT), b]),
+    assign_word(OUT_AT, i32c(DATA)), assign_word(OUT_LENGTH, b),
+    ask(io.step), lset(2), save, put(h, a, CODE, c),
+    put(h, a, SENT, flat([part(h, a, SENT), word(TAKEN), I32_ADD])),
+    when(word(IN_LENGTH), flat([
+      when(flat([total, part(h, a, IN), ARRAY_LEN, I32_GT_U]), flat([
+        total, part(h, a, LENGTH), I32_ADD, array_new_default(h.string), lset(4),
+        grown, i32c(0), part(h, a, IN), i32c(0), part(h, a, LENGTH), array_copy(h.string), put(h, a, IN, grown.concat(AS_NON_NULL)),
+      ])),
+      part(h, a, IN), lset(4), word(IN_AT), lset(5),
+      while_(flat([d, word(IN_LENGTH), I32_LT_U]), flat([
+        grown, part(h, a, LENGTH), d, I32_ADD, from, d, I32_ADD, LOAD8, array_set(h.string), step_by(3),
+      ])),
+      put(h, a, LENGTH, total),
+    ])),
+    c,
+  ]))
+
+  // io_attach(out, code): give the started operation to the current task. The
+  // clock of the host starts to count with the first one in flight.
+  out = out.push(define([Val.Ref(false, h.string), i], [], [(1, op), (1, i)], [
+    i32c(COUNT), array_new_default(wasm_tasks.words(h)), a, i32c(0), i32c(0), array_new_default(h.string), i32c(0), b,
+    me, nil(wasm_tasks.operation(h)), i32c(0), struct_new(wasm_tasks.operation(h)), lset(2),
+    while_(flat([d, i32c(COUNT), I32_LT_U]), flat([
+      part(h, c, WORDS), d, d, SHL2, i32c(RECORD), I32_ADD, LOAD, array_set(wasm_tasks.words(h)), step_by(3),
+    ])),
+    when(zero(flying), flat([assign(h, wasm_tasks.STARTED_AT, global(h, wasm_tasks.NOW)), assign(h, wasm_tasks.STARTED_REAL, call(io.now))])),
+    assign(h, wasm_tasks.INFLIGHT, plus(flying, 1)), set(h, me, wasm_tasks.OPERATION, c),
+  ]))
+
+  // io_poll() -> status: continue the operation of the current task. -2 says
+  // that the task has to suspend: it waits for its token, or it has run long
+  // enough and the others get a turn.
+  let code = part(h, a, CODE)
+  out = out.push(define([], [int], [(1, op), (1, i)], [
+    own(me), lset(0),
+    BLOCK, LOOP, zero(equal(code, MORE)), br_if(1),
+    when(equal(b, STEPS), flat([run(h, "io_tick", []), i64c(-2), RETURN])),
+    run(h, "io_step", [a, AS_NON_NULL]), DROP, step_by(1), br(0), END, END,
+    code, i32c(WAITS), I32_EQ, [0x04, 0x7e], i64c(-2), ELSE, i64c(0), END,
+  ]))
+
+  // io_settle(): the same for a call that cannot suspend. Only its own
+  // operation continues meanwhile, for example in a cleanup.
+  out = out.push(define([], [], [(1, op)], [
+    own(me), lset(0),
+    BLOCK, LOOP,
+    choose(equal(code, WAITS), flat([
+      assign_word(ARGUMENTS, token(h, a)), i32c(ARGUMENTS), i32c(1), i64c(-1), call(io.wait), DROP, put(h, a, CODE, i32c(MORE)),
+    ]), choose(equal(code, MORE), run(h, "io_step", [a, AS_NON_NULL]).concat(DROP), br(3))),
+    br(0), END, END,
+  ]))
+
+  // io_take() -> address: end the operation of the current task. 0 and 1 are
+  // failures. The outcome is valid until the next call of the adapter.
+  out = out.push(define([], [i], [(1, op)], [
+    own(me), lset(0), run(h, "io_tick", []),
+    set(h, me, wasm_tasks.OPERATION, nil(wasm_tasks.operation(h))), assign(h, wasm_tasks.INFLIGHT, plus(flying, -1)),
+    when(zero(equal(code, READY)), code.concat(RETURN)),
+    run(h, "io_load", [a, AS_NON_NULL]), run(h, "io_fill", [part(h, a, IN), i32c(0), part(h, a, LENGTH)]),
+    assign_word(IN_AT, i32c(DATA)), assign_word(IN_LENGTH, part(h, a, LENGTH)), ask(io.finish),
+  ]))
+
+  // io_drop(task): cancel the operation of a task. Everything it holds is
+  // released before this returns.
+  let mine = part(h, b, CODE)
+  out = out.push(define([one], [], [(1, op)], [
+    own(a), lset(1), when(empty(b), RETURN), run(h, "io_unpark", [a]), run(h, "io_tick", []),
+    set(h, a, wasm_tasks.OPERATION, nil(wasm_tasks.operation(h))), assign(h, wasm_tasks.INFLIGHT, plus(flying, -1)),
+    when(flat([mine, i32c(DENIED), I32_GT_U]), flat([run(h, "io_load", [b, AS_NON_NULL]), ask(io.cancel), DROP])),
+  ]))
+
+  // io_park(task): it suspended during its operation. The list is in the
+  // order of the tree, like the timers.
+  out = out.push(define([one], [], [(3, op)], [
+    own(a), lset(1),
+    when(zero(equal(mine, WAITS)), on(h, "ready", a).concat(RETURN)),
+    put(h, b, LISTED, i32c(1)), parked, lset(2),
+    BLOCK, LOOP, empty(c), br_if(1), run(h, "precedes", [part(h, c, TASK), a]).concat(zero([])), br_if(1),
+    c, lset(3), part(h, c, NEXT), lset(2), br(0), END, END,
+    put(h, b, NEXT, c),
+    choose(empty(d), assign(h, wasm_tasks.PARKED_IO, b), put(h, d, NEXT, b)),
+  ]))
+
+  // io_unpark(task): it no longer waits for its token.
+  let last = d
+  out = out.push(define([one], [], [(3, op)], [
+    own(a), lset(1), when(empty(b), RETURN), when(zero(part(h, b, LISTED)), RETURN),
+    put(h, b, LISTED, i32c(0)), parked, lset(2),
+    while_(zero(flat([c, b, wasm_tasks.REF_EQ])), flat([c, lset(3), part(h, c, NEXT), lset(2)])),
+    choose(empty(last), assign(h, wasm_tasks.PARKED_IO, part(h, b, NEXT)), put(h, last, NEXT, part(h, b, NEXT))),
+    put(h, b, NEXT, nil(wasm_tasks.operation(h))),
+  ]))
+
+  // io_tick(): move the time to that of the host. It never goes back.
+  let now = global(h, wasm_tasks.NOW)
+  let real = flat([
+    global(h, wasm_tasks.STARTED_AT), call(io.now), global(h, wasm_tasks.STARTED_REAL), I64_SUB, i64c(wasm_tasks.MILLISECOND), I64_DIV_S, I64_ADD,
+  ])
+  out = out.push(define([], [], [(1, int)], [
+    when(zero(flying), RETURN), real, lset(0), when(flat([a, now, I64_GT_S]), assign(h, wasm_tasks.NOW, a)),
+  ]))
+
+  // io_wait(limit): wait for a token of a parked task, at most `limit`
+  // nanoseconds unless it is negative. Ready tasks continue in list order.
+  let slot = flat([d, SHL2, i32c(ARGUMENTS), I32_ADD])
+  let after = raw_get(2)
+  out = out.push(define([int], [], [(2, op), (1, i)], [
+    parked, lset(1), when(empty(b), RETURN),
+    while_(zero(empty(b)), flat([
+      flat([slot, i32c(4), I32_ADD, call(io.reserve)]), slot, token(h, b), STORE, step_by(3), part(h, b, NEXT), lset(1),
+    ])),
+    i32c(ARGUMENTS), d, a, call(io.wait), DROP,
+    i32c(0), lset(3), parked, lset(1),
+    while_(zero(empty(b)), flat([
+      part(h, b, NEXT), lset(2),
+      when(slot.concat(LOAD), put(h, b, CODE, i32c(MORE)).concat(on(h, "ready", part(h, b, TASK)))),
+      step_by(3), after, lset(1),
+    ])),
+  ]))
+
+  // io_turn(): tasks that always have work do not keep the others from their
+  // timers and tokens.
+  out = out.push(define([], [], [], [
+    when(zero(flying), RETURN),
+    assign(h, wasm_tasks.TURN, plus(global(h, wasm_tasks.TURN), 1)),
+    when(flat([global(h, wasm_tasks.TURN), i32c(TURNS), I32_LT_U]), RETURN),
+    assign(h, wasm_tasks.TURN, i32c(0)), run(h, "io_wait", [i64c(0)]), run(h, "io_tick", []),
+  ]))
+
+  // io_refresh(): the parent of some tokens is about to go away. Every parked
+  // task gives up its token and looks again.
+  out = out.push(define([], [], [(1, op)], [
+    while_(zero(empty(parked)), flat([
+      parked, lset(0), run(h, "io_load", [a, AS_NON_NULL]), ask(io.release), DROP,
+      part(h, a, WORDS), i32c(0), i32c(0), array_set(wasm_tasks.words(h)),
+      put(h, a, CODE, i32c(MORE)), on(h, "ready", part(h, a, TASK)),
+    ])),
+  ]))
+
+  out
+}

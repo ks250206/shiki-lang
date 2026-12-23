@@ -125,7 +125,7 @@ UDP は TCP の `network` とは別に、待受アドレスごとに通信相手
 
 ## WASI 0.2 の HTTP ハンドラー
 
-[`--target wasip2` でビルドする例](../../guide/http-server/) の公開関数 `handle(req: http.Request)` は、後ろに `scheme: String, authority: String` を追加できます。値がない場合は空文字列です。戻り値は `http.Response` または `Result[http.Response, String]` で、`Err` は本文のない 500 になります。ヘッダー値は UTF-8 です。アダプターはホストのメモリ制限内で最大 16 MiB の入力を蓄え、応答のバイト配列を最大 4096 バイトずつストリームに書き込みます。
+[`--target wasip2` でビルドする例](../../guide/http-server/) の公開関数 `handle(req: http.Request)` は、後ろに `scheme: String, authority: String` を追加できます。値がない場合は空文字列です。戻り値は `http.Response` または `Result[http.Response, String]` で、`Err` は本文のない 500 になります。ヘッダー値は UTF-8 です。アダプターはホストのメモリ制限内で最大 16 MiB の入力を蓄え、応答のバイト配列をクライアントが受け取る速さに合わせてストリームに書き込みます。非同期のハンドラーは複数の通信を同時に進め、`Task.timeout` で時間を制限できます。リクエスト本文の受信と応答本文の送信の時間を制限できるのはホストだけです。
 
 次の例ではポート 9000 で動く HTTP サーバーに、メソッド、クエリを含むパス、本文を転送します。元のヘッダーは転送しません。
 
