@@ -1120,6 +1120,27 @@ fn dense_op(start: Body, name: String, xs: Array[Int], result: ir.Ty) -> Body {
 
 fn handler_global(x: Extra) -> Int { if x.wasi { 3 } else { 2 } }
 
+// While a value is rendered for a capture: one more than the bytes that
+// still fit, else 0. The next global holds the site to report.
+fn budget_global(x: Extra) -> Int { handler_global(x) + 1 }
+
+// Leave the rendering of a value that does not fit in the capture. `reset`
+// drops the partial text, since cleanup prints with the same buffer.
+fn over_budget(x: Extra, reset: Array[Int]) -> Array[Int] {
+  let budget = budget_global(x)
+  flat([reset, i32c(0), gset(budget), gget(budget + 1), i64c(0), i64c(0), i64c(0), call(runtime_index(x, TRAP)), THROW0])
+}
+
+// The host formats the numbers and quotes of wasm-gc, so ask it for the size
+// after every piece. All printing of a module with captures goes through this
+// helper, which `runtime_index` expects to be the first one.
+fn bounded_print(x: Extra, sig: Int) -> Extra {
+  let take = call(x.fn_base - 1)
+  let budget = gget(budget_global(x))
+  let over = over_budget(x, flat([i32c(-1), take, DROP]))
+  add_helper(x, sig, [], flat([raw_get(0), raw_get(1), raw_get(2), call(PRINT), budget, IF, i32c(-2), take, budget, I32_GE_U, IF, over, END, END, END])).0
+}
+
 // Whether the program handles or performs an operation that `wanted` accepts.
 fn performs(p: ir.Program, wanted: fn(ir.Operation) -> Bool) -> Bool {
   for f in p.functions {
@@ -1270,19 +1291,38 @@ fn capture_type(b: Body) -> (Body, Int) {
 // has checked that there is one.
 fn console_write(start: Body, value: Int, line: Bool, span: ir.Span) -> Result[Body, Unsupported] {
   let ty = local_ty(start, value)
-  let mut b = start
+  let over = start.x.sites.len()
+  let mut b = Body { out: start.out, ..site(start, span, "SHK-R006", "Console.capture exceeds 64 KiB") }
   if ty == ir.Ty.String && !line {
     b = get(b, value)
   } else {
-    let (next, show) = printer(put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))]), ty, span)?
+    let (ready, bound) = budget_helper(b)
+    let mark = put(ready, [i32c(over), call(bound), i32c(1), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
+    let (next, show) = printer(mark, ty, span)?
     b = put(get(next, value), [i32c(0), call(show)])
     if line { b = put(b, [i32c(0), i32c(3), i64c(10), call(runtime_index(b.x, PRINT))]) }
     let (ready, take) = string_helper(b, "take")
-    b = put(ready, [call(take)])
+    b = put(ready, [i32c(0), gset(budget_global(b.x)), call(take)])
   }
   let (ready, write_text) = console_helper(b)
-  b = site(site(ready, span, "", ""), span, "SHK-R006", "Console.capture exceeds 64 KiB")
-  Ok(put(b, [call(write_text)]))
+  b = site(ready, span, "", "")
+  Ok(put(b, [i32c(over), call(write_text)]))
+}
+
+// `(overflow site) -> ()`: a value for a capture may use only the bytes that
+// are left in it. A value for a handler has no limit.
+fn budget_helper(start: Body) -> (Body, Int) {
+  if let Some(id) = start.x.named.get("handler.budget") {
+    return (start, id)
+  }
+  let (b, find) = find_handler(start)
+  let (b, buffer) = capture_type(b)
+  let (x, sig) = add_type(b.x, func_type([Val.I32], []))
+  let budget = budget_global(x)
+  let target = raw_get(1)
+  let code = flat([i32c(0), call(find), read(x.handlers, 3), ltee(1), gc(0x14), sleb(buffer), IF, i32c(65537), target, cast(buffer), read(buffer, 1), I32_SUB, gset(budget), raw_get(0), gset(budget + 1), END, END])
+  let (next, id) = add_helper(x, sig, [(1, Val.AnyStruct)], code)
+  named(b, "handler.budget", next, id)
 }
 
 // `(text, frame site, overflow site) -> ()`.
@@ -3397,6 +3437,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     nfuncs = fn_base - 4 - syscalls.len()
     x = next
   }
+  if consoles && !wasi { x = bounded_print(x, ty_print) }
   if t.byte_views { x = byte_view_helpers(t, x) }
   let mut sinks: Array[Val] = []
   for f in p.functions {
@@ -3412,7 +3453,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     // Reserve both capture counters before the sinks, even for a later closure.
     let mut sink = -1
     if core_opt.barrier(sig.item.name) && params.len() == 1 {
-      sink = handler_global(x) + (if handles { 1 } else { 0 }) + sinks.len()
+      sink = handler_global(x) + (if consoles { 3 } else if handles { 1 } else { 0 }) + sinks.len()
       sinks = sinks.push(nullable(params[0]))
     }
     let (x6, body) = compile(p, f, t, x5, sink)?
@@ -3462,6 +3503,12 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
   if x.handlers >= 0 {
     globals = globals.concat(flat([enc_val(Val.Ref(true, x.handlers)), [1, 0xd0], sleb(x.handlers), END]))
     nglobals += 1
+  }
+  if x.consoles {
+    for _ in 0..<2 {
+      globals = globals.concat(flat([[0x7f, 1], i32c(0), END]))
+      nglobals += 1
+    }
   }
   for ty in sinks {
     let init = match ty {
@@ -3649,7 +3696,9 @@ pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
 
 // ADR 0311. The first four functions are Preview 1 syscalls. The next
 // four implement the existing frame/trap/print/take protocol in Wasm.
-fn runtime_index(x: Extra, id: Int) -> Int { if x.wasi { id + 4 + x.syscalls.len() } else { id } }
+fn runtime_index(x: Extra, id: Int) -> Int {
+  if x.wasi { id + 4 + x.syscalls.len() } else if x.consoles && id == PRINT { x.first } else { id }
+}
 
 const LOAD32: Array[Int] = [0x28, 2, 0]
 const STORE32: Array[Int] = [0x36, 2, 0]
@@ -3666,7 +3715,7 @@ fn literal_bytes(offset: Int, s: String) -> Array[Int] {
 }
 
 // 0..12 ciovec + nwritten, 16 cursor, 20 fault, 24 depth, 28 JSON,
-// 32 quote mode, 112 debug suppression. The byte buffer beginning at 128 grows on demand.
+// 32 quote mode (1 string, 2 JSON, 3 char), 112 debug suppression. The byte buffer beginning at 128 grows on demand.
 fn frame_depth() -> Array[Int] {
   let a0 = raw_get(0)
   flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
@@ -3722,7 +3771,11 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   // Move scratch into a GC string before any deferred output can reuse it.
   let take = flat([word(16), i32c(128), I32_SUB, ltee(1), array_new_default(string), lset(2), BLOCK, LOOP, a0, a1, I32_GE_U, br_if(1), raw_get(2), a0, a0, i32c(128), I32_ADD, LOAD8, array_set(string), a0, i32c(1), I32_ADD, lset(0), br(0), END, END, i32c(128), i32c(0), a1, [0xfc, 11, 0], assign_word(16, 128), raw_get(2), AS_NON_NULL, END])
   code = code.concat(body_bytes([(2, i), (1, Val.Ref(true, string))], take))
-  code = code.concat(body_bytes([], flat([word(16), i32c(1), I32_ADD, call(13 + offset), word(16), a0, STORE8, i32c(16), word(16), i32c(1), I32_ADD, STORE32, END])))
+  let bounded = if start.consoles {
+    let budget = gget(budget_global(start))
+    flat([budget, IF, word(16), i32c(127), I32_SUB, budget, I32_GE_U, IF, over_budget(start, assign_word(16, 128).concat(assign_word(32, 0))), END, END])
+  } else { [] }
+  code = code.concat(body_bytes([], flat([bounded, word(16), i32c(1), I32_ADD, call(13 + offset), word(16), a0, STORE8, i32c(16), word(16), i32c(1), I32_ADD, STORE32, END])))
   // Divide the unsigned magnitude, including abs(i64.min).
   code = code.concat(body_bytes([], flat([a0, i64c(0), I64_LT_S, IF, literal_bytes(offset, "-"), i64c(0), a0, I64_SUB, lset(0), END, a0, i64c(10), I64_GE_U, IF, a0, i64c(10), [0x80], call(9 + offset), END, a0, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, call(8 + offset), END])))
   let fail = flat([IF, i32c(1), call(1), UNREACHABLE, END])
@@ -3758,7 +3811,11 @@ fn wasi_print(offset: Int) -> Array[Int] {
   let c = raw_get(3)
   let mut out = flat([v, I32_WRAP, lset(3)])
   let quote = flat([mode, IF, literal_bytes(offset, "'"), END])
-  let mut utf = flat([quote, c, i32c(128), I32_LT_U, IF, c, call(8 + offset), ELSE])
+  // A nested char below U+00A0 can need an escape. Print it as a string
+  // between single quotes: one byte, or the two of a C1 control.
+  let part = fn(value: Array[Int]) -> Array[Int] { flat([i32c(0), i32c(3), value, call(6 + offset)]) }
+  let short = flat([mode, i32c(0), I32_NE, c, i32c(160), I32_LT_U, I32_AND, IF, quote, assign_word(32, 3), c, i32c(128), I32_GE_U, IF, part(i64c(0xc2)), END, part(v), assign_word(32, 0), quote, RETURN, END])
+  let mut utf = flat([short, quote, c, i32c(128), I32_LT_U, IF, c, call(8 + offset), ELSE])
   for (shift, prefix) in [(6, 192), (12, 224), (18, 240)] {
     if shift != 18 { utf = utf.concat(flat([c, i32c(if shift == 6 { 2048 } else { 65536 }), I32_LT_U, IF])) }
     utf = utf.concat(flat([c, i32c(shift), [0x76], i32c(prefix), I32_OR, call(8 + offset)]))
@@ -3773,13 +3830,19 @@ fn wasi_print(offset: Int) -> Array[Int] {
   }
   let json_ctrl = flat([c, i32c(8), I32_EQ, IF, literal_bytes(offset, "\\b"), RETURN, END, c, i32c(12), I32_EQ, IF, literal_bytes(offset, "\\f"), RETURN, END, c, i32c(32), I32_LT_U, IF, literal_bytes(offset, "\\u00"), hex(4), hex(0), RETURN, END])
   let debug_ctrl = flat([c, i32c(0), I32_EQ, IF, literal_bytes(offset, "\\0"), RETURN, END, c, i32c(32), I32_LT_U, c, i32c(127), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\u{"), c, i32c(16), I32_GE_U, IF, hex(4), END, hex(0), literal_bytes(offset, "}"), RETURN, END])
-  let byte = flat([word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, word(32), i32c(2), I32_EQ, IF, json_ctrl, ELSE, debug_ctrl, END, END, c, call(8 + offset)])
+  // The second byte of a C1 control replaces the 0xC2 before it, which is
+  // never a continuation byte.
+  let last = flat([word(16), i32c(1), I32_SUB])
+  let c1_ctrl = flat([c, i32c(128), I32_GE_U, c, i32c(160), I32_LT_U, I32_AND, IF, last, LOAD8, i32c(0xc2), I32_EQ, IF, i32c(16), last, STORE32, literal_bytes(offset, "\\u{"), hex(4), hex(0), literal_bytes(offset, "}"), RETURN, END, END])
+  let byte = flat([word(32), IF, c, i32c(39), i32c(34), word(32), i32c(3), I32_EQ, [0x1b], I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, word(32), i32c(2), I32_EQ, IF, json_ctrl, ELSE, debug_ctrl, c1_ctrl, END, END, c, call(8 + offset)])
   let flush = flat([mode, IF, literal_bytes(offset, "\n"), END, i32c(1), mode, i32c(2), I32_EQ, I32_ADD, call(10 + offset)])
   let cases = [flat([v, call(9 + offset)]), flat([c, IF, literal_bytes(offset, "true"), ELSE, literal_bytes(offset, "false"), END]), literal_bytes(offset, "()"), byte, quoted.concat(assign_word(32, 0)), flush, flat([quoted, i32c(32), mode, STORE32]), flat([v, [0xbf], mode, call(12 + offset)]), utf.concat(quote), assign_word(16, 128)]
   for (k, body) in cases.iter().enumerate() {
     out = out.concat(flat([tag, i32c(k), I32_EQ, IF, body, RETURN, END]))
   }
-  out.concat(flat([tag, i32c(11), I32_EQ, IF, call(7 + offset), gset(0), END, END]))
+  // The operands of the first failure stay, as its site does. A failure in
+  // the cleanup after it only empties the buffer.
+  out.concat(flat([tag, i32c(11), I32_EQ, IF, word(124), IF, call(7 + offset), DROP, ELSE, call(7 + offset), gset(0), END, END, END]))
 }
 
 fn double(bits: Int) -> Array[Int] { [0x44].concat(le64(bits)) }

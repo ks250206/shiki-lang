@@ -1,0 +1,12 @@
+// The limit stops the rendering itself: this value has 2^32 leaves.
+struct P { a: Array[P] }
+
+fn main() effects { Console } {
+  let mut p = P { a: [] }
+  for _ in 0..<32 { p = P { a: [p, p] } }
+  defer { println(["after\n"]) }
+  println(Console.capture(fn() effects { Console } {
+    print("kept")
+    print(p)
+  }).1.len())
+}
