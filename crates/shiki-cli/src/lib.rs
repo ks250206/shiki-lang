@@ -79,6 +79,9 @@ struct Project {
     /// The modules of the entry's package that `check` and `test` load
     /// besides those its imports reach.
     extra: Vec<String>,
+    /// The generated modules of `--wit` (ADR 0364) by path. They have no file,
+    /// and nothing else supplies a module below `wit`.
+    generated: std::cell::OnceCell<BTreeMap<String, String>>,
 }
 #[allow(dead_code)]
 /// The weakest evidence `--proof-terms` accepts for an obligation (ADR 0095).

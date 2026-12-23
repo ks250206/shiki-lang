@@ -302,17 +302,24 @@ fn sketch(g: resolve.Globals, initial: Outline, ty: Ty, depth: Int) -> (Outline,
   (Outline { types: lines, ..out }, id.to_string())
 }
 
-// The functions of the entry module, and of each module it imports whose
-// last path segment is in `wanted`.
+// The functions of the entry module, of each module it imports whose last
+// path segment is in `wanted`, and of each generated module of the contract.
 pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
   let mut text = ""
   let mut homes = [0]
   for imp in c.g.modules[0].program.imports {
+    if imp.path.starts_with("wit.") { continue }
     let mut index = 0
     for (i, m) in c.g.modules.iter().enumerate() { if m.path == imp.path { index = i } }
     if index == 0 || homes.contains(index) { continue }
     text += "import " + imp.path + " " + index.to_string() + "\n"
     if wanted.contains(imp.path.replace("/", ".").split(".").last().unwrap()) { homes = homes.push(index) }
+  }
+  for (i, m) in c.g.modules.iter().enumerate() {
+    if m.path.starts_with("wit.") && i > 0 {
+      text += "stub " + m.path + " " + i.to_string() + "\n"
+      homes = homes.push(i)
+    }
   }
   let mut out = Outline { ids: Map.new(), types: [] }
   for home in homes {
@@ -753,6 +760,8 @@ struct Context {
   // Whether Core imports remain, the local that holds flat slot 0, and the
   // first of the two globals that describe a pending result.
   linked: Bool, first: Int, pending: Int,
+  // Whether the flat values come from an import.
+  inward: Bool,
 }
 
 fn arena(c: Context) -> Int { if c.linked { wasmgc.ARENA } else { BASE } }
@@ -947,8 +956,11 @@ fn spill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int) -
     let wanted = match n.kind {
       "F16" | "BF16" | "F32" => Val.F32, "f64" => Val.F64, "s64" | "u64" | "U64" => Val.I64, _ => Val.I32,
     }
-    let value = unpack(c, slots, start, wanted)
-    let check = if n.kind == "bool" { flat([value, i32c(1), [0x4b], FAIL]) } else { [] }
+    let mut value = unpack(c, slots, start, wanted)
+    // The Canonical ABI lifts every nonzero value to true. A caller of an
+    // export must be exact (ADR 0336), but a host can return any of them.
+    if n.kind == "bool" && c.inward { value = value.concat([0x45, 0x45]) }
+    let check = if n.kind == "bool" && !c.inward { flat([value, i32c(1), [0x4b], FAIL]) } else { [] }
     return flat([check, addr, value, scalar_store(n)])
   }
   let variant = n.area.tag != 0
@@ -1109,7 +1121,7 @@ fn import_body(outer: Context, f: Crossing, index: Int) -> Array[Int] {
   }
   code = code.concat(flat([transition(IMPORTING, RUNNING), set_word(HOST_FLOOR, i32c(0))]))
   if !f.results.is_empty() {
-    code = code.concat(room).concat(spill(Context { first: value, ..c }, f.results, 0, raw_get(ret), f.result))
+    code = code.concat(room).concat(spill(Context { first: value, inward: true, ..c }, f.results, 0, raw_get(ret), f.result))
   }
   code = code.concat(if c.nodes[f.result].kind == "-" { i32c(0) } else { raw_get(ret).concat(call(c.lift[f.result])) })
   wasmgc.body_bytes(locals, flat([code, set_word(wasmgc.CURSOR, raw_get(saved)), END]))
@@ -1240,7 +1252,7 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
     allocator = own
     entry = host
   }
-  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending }
+  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending, inward: false }
   let mut x = start
   for n in plan.nodes {
     let t = wasmgc.value_of(obj.t, n.ty)

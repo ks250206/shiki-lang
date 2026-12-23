@@ -912,6 +912,61 @@ export one: func(v: r); export two: func(n: s64); export three: func(v: e); expo
     );
 }
 
+/// The encoder drops an import without a caller. It must not change or add one.
+#[test]
+fn conformance_of_imports_allows_only_missing_ones() {
+    let schema = |body: &str| parse(&format!("package a:b; world w {{ {body} }}"), None);
+    let expected = schema("import one: func(x: u8) -> bool; import two: func();");
+    expected.conform_imports(&expected).unwrap();
+    expected
+        .conform_imports(&schema("import two: func();"))
+        .unwrap();
+    expected.conform_imports(&schema("")).unwrap();
+    for (body, message) in [
+        (
+            "import one: func(x: s8) -> bool;",
+            "import one: parameter 'x': expected u8, found s8",
+        ),
+        ("import three: func();", "unexpected import three"),
+    ] {
+        let e = expected.conform_imports(&schema(body)).unwrap_err();
+        assert_eq!(e.problems.len(), 1, "{e}");
+        contains(&e.to_string(), &[message]);
+    }
+}
+
+/// The rows contain only the scalar. A refinement needs its original name.
+#[test]
+fn aliases_lead_to_the_original_definition() {
+    let s = parse(
+        "package a:b@1.0.0;
+interface base { type percent = u8; }
+interface user { use base.{percent as share}; type part = share; f: func(p: part, q: u8) -> share; }
+world w { import user; type local = s8; import g: func(x: local); }",
+        Some("w"),
+    );
+    let function = |name: &str| {
+        let row = s.functions.iter().find(|f| f.key.function == name);
+        row.unwrap()
+    };
+    let show = |chain: &[Alias]| {
+        let names = chain
+            .iter()
+            .map(|a| format!("{}:{}", a.interface.as_deref().unwrap_or("-"), a.name));
+        names.collect::<Vec<_>>().join(" ")
+    };
+    let (params, result) = s.aliases(function("f"));
+    assert_eq!(
+        show(&params[0]),
+        "a:b/user@1.0.0:part a:b/user@1.0.0:share a:b/base@1.0.0:percent"
+    );
+    assert_eq!(show(&params[1]), "");
+    assert_eq!(show(&result), "a:b/user@1.0.0:share a:b/base@1.0.0:percent");
+    assert_eq!(function("f").params[0].ty, TypeRef::Primitive(Type::U8));
+    let (params, result) = s.aliases(function("g"));
+    assert_eq!((show(&params[0]).as_str(), result.len()), ("-:local", 0));
+}
+
 fn conform_error(expected: &str, actual: &str) -> Error {
     let load = |text: &str| Schema::parse("app.wit", text, Some("w"), &Limits::CONTRACT).unwrap();
     let (x, y) = (load(expected), load(actual));

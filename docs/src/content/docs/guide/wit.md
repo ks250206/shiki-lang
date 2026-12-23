@@ -127,7 +127,7 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 - **モジュール**: 名前は下の表の接頭辞です。1.2.0 と 2.0.0 の `kv` を両方公開するなら、`kv_v1_2_0` と `kv_v2_0_0` を作ります。`import impls.kv` のように、最後の部分が一致すればディレクトリに置けます。このとき `kv` という名前のモジュールも `import` すると、どちらの版か決まらないためエラーになります。
 - **型**: 整数の幅と符号、フィールド、ケースまで一致させます。公開する構造体のフィールドにも `pub` が必要です。`newtype` は元の型として照合します。
 - **制約**: `newtype` の `where` や構造体の `invariant` を満たさない引数を受け取ると、関数の本体を実行せずにトラップします。WIT の `Err` にはなりません。
-- **効果**: 関数は同期的で、`Async` や `Console` などの効果を持てません。
+- **効果**: 関数は同期的に書きます。宣言できる効果は、[`import` した関数の呼び出し](#import-した関数を呼び出す)に必要な `Unsafe` だけです。`Async` や `Console` は使えません。
 - **過不足**: WIT にない `pub fn` もエラーです。補助の関数からは `pub` を外します。ただし、公開する関数をすべてモジュールで実装し、入口のファイルでは何も実装しない場合、入口に別の `pub fn` があっても構いません。
 
 照合に失敗すると、問題をすべて位置付きで表示し、ファイルを書かずに終了コード1で終わります。読み込んだ WIT ファイルを出力先にした場合も、上書きせずに失敗します。たとえば `Age` を `U16` から作ると、次のように表示します。
@@ -138,7 +138,52 @@ app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, 
 
 ビルド結果のキャッシュは `deps/` を含むすべての WIT ファイルに依存します。どれかを編集すると、次のビルドで照合し直します。
 
-`--wit` で作れるのは、関数を公開するコンポーネントだけです。関数を含む `import`（[#675](https://github.com/ks250206/shiki-lang/issues/675)、[#677](https://github.com/ks250206/shiki-lang/issues/677)）、`flags`（[#672](https://github.com/ks250206/shiki-lang/issues/672)）、`resource`（[#679](https://github.com/ks250206/shiki-lang/issues/679)）を使う world はエラーになります。world が直接公開する関数に `memory` という名前は使えません。コンポーネント自身が使う名前だからです。interface の関数なら使えます。
+world は関数を1つ以上公開する必要があります。`flags`（[#672](https://github.com/ks250206/shiki-lang/issues/672)）、`resource`（[#679](https://github.com/ks250206/shiki-lang/issues/679)）を使う world はエラーになります。world が直接公開する関数に `memory` という名前は使えません。コンポーネント自身が使う名前だからです。interface の関数なら使えます。
+
+### import した関数を呼び出す
+
+`--wit` を付けると、WIT が `import` する interface は Shiki のモジュールになります。`import` して普通の関数と同じように呼び出すと、実行時にホストの関数につながります。
+
+```wit title="report.wit"
+package acme:report@1.0.0;
+
+interface rates {
+  type percent = u32;
+  discount: func(price: u32) -> percent;
+}
+
+world report {
+  import rates;
+  import now: func() -> s64;
+  export price: func(base: u32) -> u32;
+}
+```
+
+```text title="app.shiki"
+import wit.acme.report.rates
+import wit.world as host
+
+pub fn price(base: U32) -> U32 effects { Unsafe } {
+  if host.now() < 0 { return base }
+  base - base * rates.discount(base) / 100u32
+}
+```
+
+| WIT の import | Shiki のモジュール |
+| --- | --- |
+| パッケージ `acme:report` の `import rates;` | `wit.acme.report.rates` |
+| world に直接書いた `import now: func() -> s64;` | `wit.world` |
+| `import tools: interface { … }` | `wit.world.tools` |
+| 1.0.0 と 2.0.0 の `acme:clock/now` | `wit.acme.clock.now_v1_0_0` と `wit.acme.clock.now_v2_0_0` |
+
+- **効果**: ホストの動作は Shiki では検査できないため、呼び出しには必ず `Unsafe` が必要です。
+- **型**: 引数と戻り値に使えるのは、8〜64ビットの整数、`f32`、`f64`、`bool`、`char` です。引数は16個までです。それ以外の型を使う関数が `import` にあると、呼び出していなくてもエラーになります（[#677](https://github.com/ks250206/shiki-lang/issues/677)、`resource` は [#679](https://github.com/ks250206/shiki-lang/issues/679)）。
+- **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。
+- **失敗**: 呼び出しの結果は `Result` で包まれません。ホストの関数が失敗したときや、ホストが同じインスタンスを呼び返したときはトラップし、そのインスタンスは以後使えなくなります。
+- **使わない import**: 完成したコンポーネントが `import` するのは、プログラムから呼ばれる関数だけです。
+- **WASI**: `wasi:*` の interface は、この方法では呼び出せません（[#680](https://github.com/ks250206/shiki-lang/issues/680)）。
+
+これらのモジュールはビルド中にだけ存在します。`shiki check` やエディタからはまだ見えません。`wit/` の下に自分で置いたファイルで置き換えることもできません。
 
 ## 対応範囲
 

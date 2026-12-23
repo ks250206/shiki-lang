@@ -270,6 +270,7 @@ fn check_component(expected: &Schema, component: &[u8]) -> io::Result<()> {
     let actual = Schema::decoded(resolve, world)?;
     expected
         .conform(&actual, Direction::Export)
+        .and_then(|()| expected.conform_imports(&actual))
         .map_err(|e| io::Error::other(format!("component does not match its WIT: {e}")))
 }
 

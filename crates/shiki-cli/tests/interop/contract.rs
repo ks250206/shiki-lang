@@ -6,7 +6,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 /// The arguments and variables of every compiler route.
-fn routes() -> Vec<(Vec<&'static str>, Option<PathBuf>)> {
+pub fn routes() -> Vec<(Vec<&'static str>, Option<PathBuf>)> {
     let mut routes = vec![(vec!["--frontend", "stage0"], None)];
     if cfg!(shiki_embedded_stage2) {
         routes.push((vec![], None));
@@ -16,7 +16,11 @@ fn routes() -> Vec<(Vec<&'static str>, Option<PathBuf>)> {
     routes
 }
 
-fn command(dir: &Path, (flags, stage): &(Vec<&str>, Option<PathBuf>), args: &[&str]) -> Command {
+pub fn command(
+    dir: &Path,
+    (flags, stage): &(Vec<&str>, Option<PathBuf>),
+    args: &[&str],
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
     command
         .current_dir(dir)
@@ -34,7 +38,7 @@ fn command(dir: &Path, (flags, stage): &(Vec<&str>, Option<PathBuf>), args: &[&s
     command
 }
 
-fn write(dir: &Path, files: &[(&str, &str)]) {
+pub fn write(dir: &Path, files: &[(&str, &str)]) {
     for (path, text) in files {
         let path = dir.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -42,7 +46,7 @@ fn write(dir: &Path, files: &[(&str, &str)]) {
     }
 }
 
-fn copy(from: &Path, to: &Path) {
+pub fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -56,7 +60,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// The text output of a failed build, which is the same on every route.
-fn failure(dir: &Path, args: &[&str]) -> String {
+pub fn failure(dir: &Path, args: &[&str]) -> String {
     let mut first = None;
     for route in routes() {
         let out = command(dir, &route, args).output().unwrap();
@@ -69,7 +73,7 @@ fn failure(dir: &Path, args: &[&str]) -> String {
     first.unwrap()
 }
 
-fn case(files: &[(&str, &str)], args: &[&str]) -> String {
+pub fn case(files: &[(&str, &str)], args: &[&str]) -> String {
     let dir = tempdir().unwrap();
     write(dir.path(), files);
     failure(dir.path(), args)
@@ -355,8 +359,10 @@ fn modules_are_named_after_their_interfaces() {
             "module kv_v2_0_0\npub fn get() -> Int { 2 }\n",
         ),
     ];
+    // The paths come from the file system.
+    let report = |files: &[(&str, &str)]| case(files, &["--wit", "wit"]).replace('\\', "/");
     assert_eq!(
-        case(&files, &["--wit", "wit"]),
+        report(&files),
         format!(
             "{AMBIGUOUS}wit/deps/one.wit:1:37: error[SHK-B001]: the entry module imports no module 'kv_v1_0_0' to implement the WIT export 'a:one/kv@1.0.0' with 'get'\n"
         )
@@ -381,7 +387,7 @@ fn modules_are_named_after_their_interfaces() {
         ],
     ]
     .concat();
-    assert_eq!(case(&files, &["--wit", "wit"]), AMBIGUOUS);
+    assert_eq!(report(&files), AMBIGUOUS);
 }
 
 const AMBIGUOUS: &str = "wit/deps/one.wit:1:37: error[SHK-B001]: module 'kv' is ambiguous for the WIT exports 'a:one/kv@1.0.0' and 'a:one/kv@2.0.0'; expected 'kv_v1_0_0' and 'kv_v2_0_0'\n";
@@ -743,14 +749,9 @@ fn worlds_outside_this_version_name_the_item_and_its_issue() {
     write(dir.path(), &source);
     for (items, position, message) in [
         (
-            "import now: func() -> s64;",
+            "import title: func() -> string;",
             "2:8",
-            "unsupported WIT import now: a component cannot call imported functions yet (#675, #677; WASI: #680)",
-        ),
-        (
-            "import clock: interface { now: func() -> s64; }",
-            "2:27",
-            "unsupported WIT import clock#now: a component cannot call imported functions yet (#675, #677; WASI: #680)",
+            "unsupported WIT import title: the result has the type string, and an import can only exchange numbers, bool and char yet (#677)",
         ),
         (
             "export files: interface { resource file; open: func() -> file; }",

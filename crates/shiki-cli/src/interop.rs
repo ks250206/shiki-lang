@@ -1,6 +1,7 @@
 //! Typed library outputs, separate from the ABI 3 command targets.
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use shiki_compiler::compiler_host::component::contract;
 use shiki_interpreter::{Checked, Ty};
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Function, Numeric, Program, Span, TUPLE, Width};
 use std::{
@@ -300,33 +301,46 @@ fn snapshot(sources: &[(String, String)]) -> Fallible<String> {
     Ok(fields.join("\0"))
 }
 
+/// Read the contract before the program, whose imports can need it.
+pub fn open_contract(
+    wit: &str,
+    world: Option<&str>,
+    packages: &Path,
+    json: bool,
+) -> Result<contract::Contract, ExitCode> {
+    contract::Contract::open(wit, world, packages)
+        .map_err(|problems| contract_failed(&problems, &[], json))
+}
+
+pub fn contract_failed(
+    problems: &[contract::Problem],
+    files: &[(&str, &str)],
+    json: bool,
+) -> ExitCode {
+    eprint!("{}", contract::report(problems, files, json));
+    crate::pipeline::unsupported("build", "component", &problems[0].diagnostic());
+    ExitCode::FAILURE
+}
+
 /// `--target component --wit` in a source checkout (ADR 0364). Stage 2 makes
 /// the same calls in `compiler/cli.shiki`. Nothing is cached here, because the
 /// cache key does not cover the Shiki sources of an interpreted compiler.
 pub fn contract(
+    contract: &contract::Contract,
     sources: &[(String, String)],
     files: &[(&str, &str)],
-    (wit, world): (&str, Option<&str>),
     input: &Path,
     output: Option<&str>,
     json: bool,
 ) -> Fallible<ExitCode> {
     use crate::backend::{emit_snapshot, source_emitter};
-    use shiki_compiler::compiler_host::{PRELUDE, component::contract};
+    use shiki_compiler::compiler_host::PRELUDE;
     let path = output.map_or_else(|| input.with_extension("component.wasm"), Into::into);
     if path == input {
         return Err(error("refusing to overwrite source"));
     }
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
-    let failed = |problems: Vec<contract::Problem>| {
-        eprint!("{}", contract::report(&problems, files, json));
-        crate::pipeline::unsupported("build", "component", &problems[0].diagnostic());
-        Ok(ExitCode::FAILURE)
-    };
-    let contract = match contract::Contract::open(wit, world) {
-        Ok(contract) => contract,
-        Err(problems) => return failed(problems),
-    };
+    let failed = |problems: Vec<_>| Ok(contract_failed(&problems, files, json));
     let snapshot = snapshot(sources)?;
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;

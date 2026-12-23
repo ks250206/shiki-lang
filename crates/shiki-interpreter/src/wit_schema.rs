@@ -17,7 +17,7 @@ pub use source::SourceFile;
 
 use std::{collections::BTreeMap, fmt, io, path::Path};
 use wit_parser::{
-    Resolve, Span, Type, WorldId, WorldItem, WorldKey,
+    Function, Resolve, Span, Type, TypeDefKind, TypeOwner, WorldId, WorldItem, WorldKey,
     abi::{AbiVariant, WasmSignature},
 };
 
@@ -318,6 +318,15 @@ pub struct Case {
     pub location: Option<String>,
 }
 
+/// A named definition that only stands for another type. The rows contain the
+/// type itself, because `use` and `type a = b` create no identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alias {
+    pub name: String,
+    /// The canonical ID of the named interface that defines it.
+    pub interface: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Kind {
     Record(Vec<Field>),
@@ -578,20 +587,54 @@ impl Schema {
 
     /// The core signature of a row for a direction of the Canonical ABI.
     pub fn signature(&self, row: &FunctionRow, variant: AbiVariant) -> WasmSignature {
+        self.separated
+            .0
+            .wasm_signature(variant, self.definition(row))
+    }
+
+    /// The aliases between each parameter, then the result, and its type. The
+    /// last one is the original definition.
+    pub fn aliases(&self, row: &FunctionRow) -> (Vec<Vec<Alias>>, Vec<Alias>) {
+        let resolve = &self.separated.0;
+        let chain = |ty: &Type| {
+            let mut out = Vec::new();
+            let mut ty = *ty;
+            while let Type::Id(id) = ty
+                && let TypeDefKind::Type(target) = resolve.types[id].kind
+            {
+                let definition = &resolve.types[id];
+                out.push(Alias {
+                    name: definition.name.clone().unwrap_or_default(),
+                    interface: match definition.owner {
+                        TypeOwner::Interface(id) => resolve.id_of(id),
+                        _ => None,
+                    },
+                });
+                ty = target;
+            }
+            out
+        };
+        let function = self.definition(row);
+        (
+            function.params.iter().map(|p| chain(&p.ty)).collect(),
+            function.result.iter().flat_map(chain).collect(),
+        )
+    }
+
+    fn definition(&self, row: &FunctionRow) -> &Function {
         let (resolve, world) = &self.separated;
         let world = &resolve.worlds[*world];
         let items = match row.key.direction {
             Direction::Import => &world.imports,
             Direction::Export => &world.exports,
         };
-        let function = match &items[&row.world_key] {
+        match &items[&row.world_key] {
             WorldItem::Function(f) => f,
             WorldItem::Interface { id, .. } => {
                 &resolve.interfaces[*id].functions[&row.key.function]
             }
             WorldItem::Type { .. } => unreachable!("a row is a function"),
-        };
-        resolve.wasm_signature(variant, function)
+        }
     }
 
     /// The Shiki module of each interface in one direction (ADR 0364,
@@ -603,7 +646,13 @@ impl Schema {
     /// Compare all functions of one direction with another schema by key,
     /// parameter names and types, and report every difference.
     pub fn conform(&self, actual: &Self, direction: Direction) -> Result<(), Error> {
-        compare::conform(self, actual, direction)
+        compare::conform(self, actual, direction, false)
+    }
+
+    /// The same for the imports of a component. The encoder removes those
+    /// that the core module does not use.
+    pub fn conform_imports(&self, actual: &Self) -> Result<(), Error> {
+        compare::conform(self, actual, Direction::Import, true)
     }
 
     /// The WIT as written, for `wit-component`.

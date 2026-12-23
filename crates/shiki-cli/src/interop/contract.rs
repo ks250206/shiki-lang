@@ -19,7 +19,12 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use wit_parser::{Type, abi::AbiVariant};
+use wit_parser::{
+    Type,
+    abi::{AbiVariant, WasmSignature},
+};
+
+mod imports;
 
 /// An error in a Shiki declaration, or only in the WIT.
 #[derive(Debug, PartialEq)]
@@ -53,6 +58,13 @@ impl Problem {
         Self {
             code: "SHK-B002",
             ..Self::wit(None, e.to_string())
+        }
+    }
+    /// A file could not be read.
+    fn file(path: &Path, e: &io::Error) -> Self {
+        Self {
+            code: "SHK-B002",
+            ..Self::wit(Some(path.display().to_string()), e.to_string())
         }
     }
     /// For the route trace.
@@ -175,6 +187,8 @@ struct Outline<'a> {
     /// The path of every import of the entry module, and the number of the
     /// module if a WIT interface could need it. The entry is not listed.
     imports: Vec<(&'a str, usize)>,
+    /// The same for every generated module of the program, whoever imports it.
+    stubs: Vec<(&'a str, usize)>,
     functions: Vec<Declared<'a>>,
     types: Vec<Row<'a>>,
 }
@@ -191,6 +205,7 @@ impl<'a> Outline<'a> {
             let mut next = || parts.next();
             match next()? {
                 "import" => out.imports.push((next()?, next()?.parse().ok()?)),
+                "stub" => out.stubs.push((next()?, next()?.parse().ok()?)),
                 "fn" => {
                     let mut number = || next()?.parse::<usize>().ok();
                     let module = number()?;
@@ -284,12 +299,17 @@ pub struct Contract {
     schema: Schema,
     /// The Shiki module of each exported interface.
     modules: BTreeMap<Item, String>,
+    /// The Shiki module of each imported item, and the source of those that
+    /// have functions.
+    imported: BTreeMap<Item, String>,
+    sources: BTreeMap<String, String>,
     /// Every WIT file that was read, without symbolic links.
     inputs: Vec<PathBuf>,
 }
 
 impl Contract {
-    pub fn open(path: &str, world: Option<&str>) -> Result<Self, Vec<Problem>> {
+    /// `packages` is the directory of the program's root modules.
+    pub fn open(path: &str, world: Option<&str>, packages: &Path) -> Result<Self, Vec<Problem>> {
         let resolved = |e: wit_schema::Error| {
             let code = if e.io { "SHK-B002" } else { "SHK-B001" };
             let problems = e.problems.into_iter().map(|p| Problem {
@@ -304,6 +324,8 @@ impl Contract {
             return Err(problems);
         }
         let modules = schema.modules(Direction::Export).map_err(resolved)?;
+        let imported = imports::modules(&schema).map_err(resolved)?;
+        let sources = imports::sources(&schema, &imported, packages)?;
         let root = Path::new(path);
         let directory = root.is_dir();
         let inputs = schema.files.iter().map(|file| {
@@ -312,19 +334,38 @@ impl Contract {
             } else {
                 root.to_owned()
             };
-            path.canonicalize().map_err(|e| {
-                vec![Problem {
-                    code: "SHK-B002",
-                    ..Problem::wit(Some(path.display().to_string()), e.to_string())
-                }]
-            })
+            path.canonicalize()
+                .map_err(|e| vec![Problem::file(&path, &e)])
         });
         let inputs = inputs.collect::<Result<_, _>>()?;
         Ok(Self {
             schema,
             modules,
+            imported,
+            sources,
             inputs,
         })
+    }
+
+    /// The path and source of each generated module. Its functions are the
+    /// imports of the world, and only their declarations matter.
+    pub fn sources(&self) -> &BTreeMap<String, String> {
+        &self.sources
+    }
+
+    /// Report every import of a module that the world does not have.
+    pub fn check(&self, files: &[(&str, &str)]) -> Result<(), Vec<Problem>> {
+        let problems = imports::check(&self.schema, &self.imported, &self.sources, files);
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
+    }
+
+    fn functions(&self, direction: Direction) -> impl Iterator<Item = &FunctionRow> {
+        let functions = self.schema.functions.iter();
+        functions.filter(move |f| f.key.direction == direction)
     }
 
     pub fn schema(&self) -> &Schema {
@@ -363,7 +404,22 @@ impl Contract {
         };
         let mut rows = String::new();
         let mut implemented = HashMap::new();
-        for row in &schema.functions {
+        // Every import of a module that the program uses, in the order of the WIT.
+        for row in self.functions(Direction::Import) {
+            let module = &self.imported[&row.key.item];
+            let Some((_, module)) = outline.stubs.iter().find(|(path, _)| path == module) else {
+                continue;
+            };
+            let name = ident(&row.key.function);
+            let Some(f) = functions.get(&(*module, name.as_str())) else {
+                return Err(vec![Problem::wit(None, MALFORMED.into())]);
+            };
+            let line = linker.import(f, row);
+            let located = |m| Problem::wit(row.location.clone(), m);
+            problems.extend(linker.problems.drain(..).map(located));
+            rows.push_str(&line);
+        }
+        for row in self.functions(Direction::Export) {
             let Some((module, shown)) = homes.get(&row.key.item) else {
                 continue;
             };
@@ -441,7 +497,7 @@ impl Contract {
         let schema = &self.schema;
         let mut homes = BTreeMap::new();
         let mut needed = BTreeMap::<&Item, Vec<&FunctionRow>>::new();
-        for f in &schema.functions {
+        for f in self.functions(Direction::Export) {
             needed.entry(&f.key.item).or_default().push(f);
         }
         if needed.is_empty() {
@@ -513,7 +569,7 @@ impl Contract {
             if meant.len() < 2 {
                 continue;
             }
-            let mut functions = self.schema.functions.iter();
+            let mut functions = self.functions(Direction::Export);
             let first = functions.find(|f| meant.iter().any(|(item, _)| **item == f.key.item));
             let list = |names: Vec<String>| names.join(" and ");
             problems.push(Problem::wit(
@@ -529,7 +585,7 @@ impl Contract {
 
     /// The canonical names of the exported functions.
     fn exports(&self) -> Vec<String> {
-        let functions = self.schema.functions.iter();
+        let functions = self.functions(Direction::Export);
         functions.map(|f| f.key.canonical()).collect()
     }
 
@@ -658,18 +714,7 @@ fn reserved(name: &str) -> bool {
 
 /// What a world can contain and this version cannot build.
 fn unsupported(schema: &Schema) -> Vec<Problem> {
-    let mut problems = Vec::new();
-    for f in &schema.functions {
-        if f.key.direction == Direction::Import {
-            problems.push(Problem::wit(
-                f.location.clone(),
-                format!(
-                    "unsupported WIT {}: a component cannot call imported functions yet (#675, #677; WASI: #680)",
-                    f.key
-                ),
-            ));
-        }
-    }
+    let mut problems = imports::unsupported(schema);
     for row in &schema.types {
         let (what, issue) = match &row.kind {
             Kind::Flags(_) => ("flags", "#672"),
@@ -716,6 +761,15 @@ const MAX_FAILURES: usize = 1024;
 /// Size, alignment, flat values, discriminant bytes and payload offset.
 type Area = (usize, usize, usize, usize, usize);
 
+/// The alignment of the memory that holds all parameters, or 0 if they are flat.
+fn alignment(row: &FunctionRow, signature: &WasmSignature) -> usize {
+    if signature.indirect_params {
+        row.params_align
+    } else {
+        0
+    }
+}
+
 impl<'a> Linker<'a> {
     fn problem(&mut self, message: String) {
         if !self.full() {
@@ -757,6 +811,41 @@ impl<'a> Linker<'a> {
                 host.join(", ")
             ));
         }
+        let (values, signature) = self.values(&at, f, row, AbiVariant::GuestExport);
+        format!(
+            "fn {} {} {} {} {values}\n",
+            f.key,
+            row.key.canonical(),
+            row.params_size,
+            alignment(row, &signature),
+        )
+    }
+
+    /// The generated function has the names and types of the WIT. Only a type
+    /// of `wit_types` can differ.
+    fn import(&mut self, f: &Declared<'a>, row: &FunctionRow) -> String {
+        self.limit = self.failures + MAX_FAILURES;
+        let at = format!("WIT {}", row.key);
+        let (values, signature) = self.values(&at, f, row, AbiVariant::GuestImport);
+        format!(
+            "import {} {} {} {} {} {values}\n",
+            imports::core_module(&row.key.item),
+            f.key,
+            row.key.function,
+            row.params_size,
+            alignment(row, &signature),
+        )
+    }
+
+    /// The end of a row: whether the result needs a pointer, the result, the
+    /// core result and parameters, and the offset and type of each parameter.
+    fn values(
+        &mut self,
+        at: &str,
+        f: &Declared<'a>,
+        row: &FunctionRow,
+        variant: AbiVariant,
+    ) -> (String, WasmSignature) {
         if f.params.len() != row.params.len() {
             self.problem(format!(
                 "{at}: the WIT has {} parameters, and the Shiki function has {}",
@@ -787,22 +876,14 @@ impl<'a> Linker<'a> {
             self.problems
                 .push(format!("{at}: there can be more differences"));
         }
-        let signature = self.schema.signature(row, AbiVariant::GuestExport);
+        let signature = self.schema.signature(row, variant);
         let slots = signature
             .params
             .iter()
             .map(|s| slot(*s))
             .collect::<Vec<_>>();
-        format!(
-            "fn {} {} {} {} {} {result} {} {}{fields}\n",
-            f.key,
-            row.key.canonical(),
-            row.params_size,
-            if signature.indirect_params {
-                row.params_align
-            } else {
-                0
-            },
+        let values = format!(
+            "{} {result} {} {}{fields}",
             signature.retptr,
             signature.results.first().map_or("-", |s| slot(*s)),
             if slots.is_empty() {
@@ -810,7 +891,8 @@ impl<'a> Linker<'a> {
             } else {
                 slots.join(",")
             },
-        )
+        );
+        (values, signature)
     }
 
     fn mismatch(&mut self, at: &str, ty: Ref<'a>, wit: Option<TypeRef>) -> String {
@@ -1243,8 +1325,11 @@ impl Failure {
 
 /// The host calls of `compiler/cli.shiki`, in this order:
 ///
-/// * `open WIT WORLD JSON (MODULE SOURCE)…` gives `hit` or `miss`, then the
-///   module names that can implement an interface.
+/// * `open WIT WORLD JSON ROOT` gives the names of the modules that can
+///   implement an interface as one line, then the path and the source of each
+///   generated module.
+/// * `sources JSON (KEY PATH SOURCE)…` checks the imports of the program and
+///   gives `hit` or `miss`.
 /// * `link JSON OUTLINE (PATH SOURCE)…` gives the layout rows.
 /// * `publish JSON OUT HEX` writes the component. `HEX` is empty after a hit.
 pub fn service(args: &[&str]) -> Result<String, Failure> {
@@ -1256,28 +1341,44 @@ pub fn service(args: &[&str]) -> Result<String, Failure> {
         )
     };
     match args {
-        ["open", wit, world, json, sources @ ..] => {
+        ["open", wit, world, json, root] => {
             let world = (!world.is_empty()).then_some(*world);
-            let contract =
-                Contract::open(wit, world).map_err(|p| Failure::new(&p, &[], *json == "true"))?;
-            let source = crate::incremental::key(&[&["library"], sources].concat());
-            let key = source.and_then(|source| {
-                crate::incremental::wit_key(&source, contract.schema(), &["component"])
-            });
-            let cached = key.as_deref().and_then(crate::incremental::read);
-            if let Some(key) = &key {
-                crate::incremental::trace("component", key, cached.is_some());
+            let contract = Contract::open(wit, world, Path::new(root))
+                .map_err(|p| Failure::new(&p, &[], *json == "true"))?;
+            let modules = contract.modules().collect::<Vec<_>>().join(" ");
+            let mut fields = vec![modules.as_str()];
+            for (path, source) in contract.sources() {
+                fields.extend([path.as_str(), source.as_str()]);
             }
-            let first = if cached.is_some() { "hit" } else { "miss" };
-            let lines = std::iter::once(first).chain(contract.modules());
-            let lines = lines.collect::<Vec<_>>().join("\n");
+            let fields = fields.join("\0");
             SESSION.set(Some(Session {
                 contract,
-                key,
-                cached,
+                key: None,
+                cached: None,
             }));
-            Ok(lines)
+            Ok(fields)
         }
+        ["sources", json, files @ ..] => SESSION.with_borrow_mut(|session| {
+            let session = session.as_mut().ok_or_else(malformed)?;
+            let files = files.as_chunks::<3>().0;
+            let keyed = files.iter().map(|[key, _, source]| (*key, *source));
+            let keyed = keyed.collect::<Vec<_>>();
+            session.contract.check(&keyed).map_err(|p| {
+                let shown = files.iter().map(|[_, path, source]| (*path, *source));
+                Failure::new(&p, &shown.collect::<Vec<_>>(), *json == "true")
+            })?;
+            let mut parts = vec!["library"];
+            parts.extend(keyed.iter().flat_map(|(key, source)| [*key, *source]));
+            session.key = crate::incremental::key(&parts).and_then(|source| {
+                crate::incremental::wit_key(&source, session.contract.schema(), &["component"])
+            });
+            session.cached = session.key.as_deref().and_then(crate::incremental::read);
+            if let Some(key) = &session.key {
+                crate::incremental::trace("component", key, session.cached.is_some());
+            }
+            let hit = session.cached.is_some();
+            Ok(if hit { "hit" } else { "miss" }.into())
+        }),
         ["link", json, outline, files @ ..] => SESSION.with_borrow(|session| {
             let session = session.as_ref().ok_or_else(malformed)?;
             let linked = session.contract.link(outline);

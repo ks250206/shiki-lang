@@ -285,6 +285,7 @@ pub(super) fn conform(
     expected: &Schema,
     actual: &Schema,
     direction: Direction,
+    partial: bool,
 ) -> Result<(), Error> {
     let mut problems = Vec::new();
     let mut comparison = Comparison {
@@ -304,6 +305,7 @@ pub(super) fn conform(
         let row = expected.function(&key).expect("a row of this schema");
         match actual.function(&key) {
             Some(found) => comparison.function(row, found, &mut problems),
+            None if partial => {}
             None => problems.push(Problem {
                 location: row.location.clone(),
                 message: format!("missing {key}"),

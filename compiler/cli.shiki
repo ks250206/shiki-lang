@@ -53,22 +53,26 @@ fn requires_host(tree: ast.Program) -> Bool {
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  await gather(entry, docs, Map.new(), false, false, true)
+  await gather(entry, docs, Map.new(), None, false, false, true)
 }
 
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+// `contract` has the generated modules of a WIT contract (ADR 0364). They
+// have no file, and nothing else can supply a module below `wit`.
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
   let cache = caching && await incremental.request(["enabled"]) == "yes"
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
   let mut trace_files: Array[(String, String)] = []
-  let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
+  let origin = roots.get("src:").unwrap_or(parent(entry))
+  let mut pending = [("@", origin)]
   let mut seen: Map[String, String] = Map.new()
   let mut host_syntax = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
     let bundled = key.starts_with("std.")
-    let (dir, base) = packages.module_base(roots, key, if bundled { "" } else { owner })
+    let generated = contract != None && key.starts_with("wit.")
+    let (dir, base) = if generated { ("", key.replace(".", "/")) } else { packages.module_base(roots, key, if bundled { "" } else { owner }) }
     pending = pending.iter().take(pending.len() - 1).collect()
     if seen.get(key).unwrap_or(dir) != dir {
       return Err("ambiguous module " + key)
@@ -79,6 +83,11 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
       if bundled { logical = base + ".shiki";
         path = logical
+      } else if generated {
+        // The host reports an import that the contract does not have.
+        if !contract.unwrap().contains_key(key) { continue }
+        logical = base + ".shiki"
+        path = logical
       } else if key != "@" {
         logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
@@ -86,9 +95,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
       let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync"].contains(key)
-      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
-      let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
+      let qualified = if !bundled && !generated && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
       trace_files = trace_files.push((path, source))
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
@@ -120,7 +129,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         pending = pending.push(("std.octets", dir))
       }
       if entry != "-" {
-        for name in imports.iter().rev() { pending = pending.push((name, dir)) }
+        let from = if generated { origin } else { dir }
+        for name in imports.iter().rev() { pending = pending.push((name, from)) }
       }
     }
   }
@@ -599,10 +609,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let source = await testing.directory(root, primary)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
-      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false, true)?
+      await gather(entry, Map.new().insert(entry, source), graph.roots, None, false, false, true)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, false, false, true)?
+      await gather(graph.entry, Map.new(), graph.roots, None, false, false, true)?
     }
     if targets == "native" && (await extended_host(package)) {
       return Ok(())
@@ -805,25 +815,33 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("expected src/main.shiki")
   }
   entry = graph.entry
+  let mut modules: Array[String] = []
+  let mut contract: Option[Map[String, String]] = None
+  if library && wit != "" {
+    let root = graph.roots.get("src:").unwrap_or(parent(entry))
+    let fields = (await answer("\0wit", ["open", wit, world, json.to_string(), root])?).split("\0")
+    modules = fields[0].split(" ")
+    let mut generated: Map[String, String] = Map.new()
+    for i in 0..<(fields.len() / 2) { generated = generated.insert(fields[2 * i + 1], fields[2 * i + 2]) }
+    contract = Some(generated)
+  }
   let pkg = if project && action == "check" {
     let root = parent(entry)
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
-    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, false, false, true)?
+  } else { await gather(entry, Map.new(), graph.roots, contract, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
     if out == entry || out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
       return Err("SHK-B002 refusing source or ambiguous output path")
     }
-    let mut modules: Array[String] = []
     if wit != "" {
-      let mut request = ["open", wit, world, json.to_string()]
-      for (name, source) in pkg.sources { request = request.push(name).push(source) }
-      modules = (await answer("\0wit", request)?).split("\n")
+      let mut request = ["sources", json.to_string()]
+      for (i, (name, source)) in pkg.sources.iter().enumerate() { request = request.push(name).push(shown(i, pkg.files[i].0, entry)).push(source) }
       // The same sources and WIT already passed every check below.
-      if modules[0] == "hit" {
+      if (await answer("\0wit", request)?) == "hit" {
         return await service("\0wit", ["publish", json.to_string(), out, ""])
       }
     }

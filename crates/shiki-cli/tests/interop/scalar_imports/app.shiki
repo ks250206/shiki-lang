@@ -1,0 +1,9 @@
+import driver
+import signed
+import unsigned
+import wit.world as host
+
+pub fn echo_f32(x: F32) -> F32 effects { Unsafe } { host.echo_f32(x) }
+pub fn echo_f64(x: F64) -> F64 effects { Unsafe } { host.echo_f64(x) }
+pub fn echo_bool(x: Bool) -> Bool effects { Unsafe } { host.echo_bool(x) }
+pub fn echo_char(x: Char) -> Char effects { Unsafe } { host.echo_char(x) }

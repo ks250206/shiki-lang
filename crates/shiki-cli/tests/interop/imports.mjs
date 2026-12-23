@@ -375,4 +375,5 @@ for (const [p, n] of [[ARENA - 1, 1], [64, 4], [65536 * 4, 1], [ARENA, -1]]) {
   });
   traps(() => s.string("both", "k"));
 }
-traps(() => start({ mix: () => 2 }).w.mix(1, 65, 0, 0, 0n));
+// Every nonzero value of a flat result is true (#675).
+for (const n of [2, 256, -1]) assert.equal(start({ mix: () => n }).w.mix(1, 65, 0, 0, 0n), 1);

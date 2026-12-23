@@ -127,7 +127,7 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 - **Modules**: A module has the prefix shown in the table below. To export `kv` in the versions 1.2.0 and 2.0.0, write the modules `kv_v1_2_0` and `kv_v2_0_0`. Only the last part of the path counts, so `import impls.kv` also works. Importing a module named `kv` is then an error, because the name could mean either version.
 - **Types**: Integer widths and signs, fields and cases must agree. The fields of an exported struct also need `pub`. A `newtype` matches its base type.
 - **Refinements**: If an argument violates the `where` clause of a `newtype` or the `invariant` of a struct, the call traps before the function body runs. It does not return a WIT `Err`.
-- **Effects**: Functions must be synchronous and cannot have effects such as `Async` or `Console`.
+- **Effects**: Functions must be synchronous. They can declare `Unsafe`, which [calls to imported functions](#calling-imported-functions) need, but no other effect such as `Async` or `Console`.
 - **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions. The entry file can have other `pub fn` declarations if it implements no part of the world, that is, if modules implement every exported function.
 
 If anything does not match, Shiki reports every problem with its position, writes no file and exits with status 1. It also refuses to write over a WIT file that it read. For example, this is the error if `Age` is based on `U16`:
@@ -138,7 +138,52 @@ app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, 
 
 Cached builds depend on every WIT file, including those in `deps/`. After you edit one of them, the next build checks the code again.
 
-`--wit` only builds components that export functions. A world that imports functions ([#675](https://github.com/ks250206/shiki-lang/issues/675), [#677](https://github.com/ks250206/shiki-lang/issues/677)) or uses `flags` ([#672](https://github.com/ks250206/shiki-lang/issues/672)) or `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error. A world also cannot export a function named `memory` directly, because the component uses that name. A function of an interface can have it.
+A world must export at least one function. A world that uses `flags` ([#672](https://github.com/ks250206/shiki-lang/issues/672)) or `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error. A world also cannot export a function named `memory` directly, because the component uses that name. A function of an interface can have it.
+
+### Calling imported functions
+
+With `--wit`, each imported interface is a Shiki module. You `import` it and call its functions, and the host supplies them when the component runs.
+
+```wit title="report.wit"
+package acme:report@1.0.0;
+
+interface rates {
+  type percent = u32;
+  discount: func(price: u32) -> percent;
+}
+
+world report {
+  import rates;
+  import now: func() -> s64;
+  export price: func(base: u32) -> u32;
+}
+```
+
+```text title="app.shiki"
+import wit.acme.report.rates
+import wit.world as host
+
+pub fn price(base: U32) -> U32 effects { Unsafe } {
+  if host.now() < 0 { return base }
+  base - base * rates.discount(base) / 100u32
+}
+```
+
+| WIT import | Shiki module |
+| --- | --- |
+| `import rates;` in the package `acme:report` | `wit.acme.report.rates` |
+| `import now: func() -> s64;` in the world itself | `wit.world` |
+| `import tools: interface { … }` | `wit.world.tools` |
+| `acme:clock/now` in the versions 1.0.0 and 2.0.0 | `wit.acme.clock.now_v1_0_0` and `wit.acme.clock.now_v2_0_0` |
+
+- **Effects**: Every call needs the effect `Unsafe`, because Shiki cannot check what the host does.
+- **Types**: Parameters and results can be integers of 8 to 64 bits, `f32`, `f64`, `bool` and `char`. A function can take up to 16 parameters. Any other type in an imported function is an error, even if the program does not call the function ([#677](https://github.com/ks250206/shiki-lang/issues/677), `resource`: [#679](https://github.com/ks250206/shiki-lang/issues/679)).
+- **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps.
+- **Failures**: A call has no `Result` of its own. If the host function fails, or calls the same component instance again, the component traps and cannot be used afterwards.
+- **Unused imports**: The component only imports the functions that the program can call.
+- **WASI**: `wasi:*` interfaces cannot be called this way ([#680](https://github.com/ks250206/shiki-lang/issues/680)).
+
+The modules exist only during the build, so `shiki check` and the editor cannot find them yet. Files of your own below `wit/` cannot replace them.
 
 ## Supported types
 

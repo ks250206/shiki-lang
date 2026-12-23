@@ -301,3 +301,6 @@ mod contract;
 
 #[path = "interop/imports.rs"]
 mod imports;
+
+#[path = "interop/scalar_imports.rs"]
+mod scalar_imports;

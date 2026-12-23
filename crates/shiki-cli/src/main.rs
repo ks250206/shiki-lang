@@ -67,6 +67,9 @@ struct Project {
     /// The modules of the entry's package that `check` and `test` load
     /// besides those its imports reach.
     extra: Vec<String>,
+    /// The generated modules of `--wit` (ADR 0364) by path. They have no file,
+    /// and nothing else supplies a module below `wit`.
+    generated: std::cell::OnceCell<BTreeMap<String, String>>,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -84,6 +87,7 @@ impl Project {
             source: None,
             loose: true,
             extra: vec![],
+            generated: Default::default(),
         }
     }
 
@@ -215,7 +219,15 @@ impl Project {
         out
     }
 
+    /// The generated modules, if `module` can only be one of them.
+    fn generated(&self, module: &str) -> Option<&BTreeMap<String, String>> {
+        self.generated.get().filter(|_| module.starts_with("wit."))
+    }
+
     fn module_file(&self, package: usize, module: &str) -> PathBuf {
+        if self.generated(module).is_some() {
+            return PathBuf::from(module.replace('.', "/")).with_extension("shiki");
+        }
         self.packages[package]
             .src
             .join(module.replace('.', "/"))
@@ -228,6 +240,10 @@ impl Project {
         module: &str,
         fallback: impl FnOnce() -> io::Result<String>,
     ) -> io::Result<String> {
+        if let Some(generated) = self.generated(module) {
+            let source = generated.get(module).cloned();
+            return source.ok_or_else(|| io::ErrorKind::NotFound.into());
+        }
         let result = if let Some(sources) = &self.packages[package].snapshot {
             let key = format!("{}.shiki", module.replace('.', "/"));
             sources
@@ -279,6 +295,9 @@ impl Project {
     }
 
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {
+        if self.generated(import).is_some() {
+            return (0, import.into());
+        }
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
         match self.packages[from].deps.get(prefix) {
             Some(&dep) => (dep, module.into()),
@@ -2287,6 +2306,8 @@ struct LoadReport {
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
+    // The path of each module in `library`.
+    paths: Vec<String>,
     original: Vec<(String, String)>,
     #[cfg(not(target_family = "wasm"))]
     virtual_files: std::collections::BTreeSet<usize>,
@@ -2337,6 +2358,7 @@ fn load_snapshot(
     // reopen a file between declaration discovery and translation.
     let mut sync = shiki_interpreter::sync_api::Prelude::default();
     let mut inputs = vec![("@".to_owned(), source.clone())];
+    let mut paths = vec![sources[0].0.clone()];
     let mut modules = BTreeMap::new();
     let mut pending: Vec<_> = project
         .extra
@@ -2354,6 +2376,13 @@ fn load_snapshot(
         let Some((id, name, module)) =
             std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
                 let (id, module) = project.resolve(from, &name);
+                // The contract reports an import that it does not have.
+                if project
+                    .generated(&module)
+                    .is_some_and(|generated| !generated.contains_key(&module))
+                {
+                    return None;
+                }
                 (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
             })
         else {
@@ -2369,6 +2398,7 @@ fn load_snapshot(
         };
         modules.insert((id, module), inputs.len());
         inputs.push((key, content));
+        paths.push(path.display().to_string());
         package = id;
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2503,6 +2533,7 @@ fn load_snapshot(
         && r.library.is_some()
     {
         r.library = Some(inputs);
+        r.paths = paths;
     }
     let additional = report.map(|r| &mut r.additional);
     let mut program = translation_error.map_or(result, Err)?;
@@ -2582,6 +2613,20 @@ fn execute(
     let watching = tests.watch;
     #[cfg(target_family = "wasm")]
     let watching = false;
+    #[cfg(not(target_family = "wasm"))]
+    let contract = match contract {
+        Some((wit, world)) => {
+            let packages = &project.packages[0].src;
+            match interop::open_contract(wit, world, packages, json) {
+                Ok(contract) => {
+                    let _ = project.generated.set(contract.sources().clone());
+                    Some(contract)
+                }
+                Err(code) => return Ok(code),
+            }
+        }
+        None => None,
+    };
     let result = load_entry(
         project,
         sources,
@@ -2602,6 +2647,22 @@ fn execute(
             || (cmd == "build" && matches!(target, Some("native" | "js"))))
         .then_some(&mut diagnostics),
     );
+    #[cfg(not(target_family = "wasm"))]
+    let snapshot = diagnostics.library.as_ref().map(|inputs| {
+        let inputs = inputs.iter().zip(&diagnostics.paths);
+        inputs
+            .map(|((_, source), path)| (path.as_str(), source.as_str()))
+            .collect::<Vec<_>>()
+    });
+    #[cfg(not(target_family = "wasm"))]
+    if let (Some(contract), Some(inputs), Some(files)) =
+        (&contract, &diagnostics.library, &snapshot)
+    {
+        let keyed = inputs.iter().map(|(k, s)| (k.as_str(), s.as_str()));
+        if let Err(problems) = contract.check(&keyed.collect::<Vec<_>>()) {
+            return Ok(interop::contract_failed(&problems, files, json));
+        }
+    }
     // Keep only physical inputs in the polling set. Hidden prelude
     // modules and generated default helpers do not exist on disk.
     let mut translated;
@@ -3097,19 +3158,10 @@ fn execute(
         if cmd == "build"
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
-            if let Some(inputs) = &diagnostics.library
-                && let Some(contract) = contract
+            if let (Some(contract), Some(inputs), Some(files)) =
+                (&contract, &diagnostics.library, &snapshot)
             {
-                // The paths of the snapshot, whose keys are module names.
-                let files = inputs
-                    .iter()
-                    .map(|(key, source)| {
-                        let id = diagnostics.modules.iter().position(|m| m == key);
-                        let path = id.map_or(key.as_str(), |id| &diagnostics.original[id].0);
-                        (path, source.as_str())
-                    })
-                    .collect::<Vec<_>>();
-                return interop::contract(inputs, &files, contract, &named, output, json);
+                return interop::contract(contract, inputs, files, &named, output, json);
             }
             if let Some(inputs) = diagnostics.library {
                 let result = interop::component(

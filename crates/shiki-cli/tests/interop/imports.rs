@@ -1,11 +1,12 @@
 //! ADR 0364, #669. Core imports, the arena they share with exports and the
-//! call states. `--wit` arrives with #673, so these tests hand the internal
-//! `emit-component` stage the rows that its resolver will produce.
+//! call states. `--wit` accepts only scalar imports before #677, so these tests
+//! hand the internal `emit-component` stage the rows of every other shape.
 use super::*;
-use shiki_compiler::compiler_host::{PRELUDE, component};
+use shiki_compiler::compiler_host::PRELUDE;
+use shiki_interpreter::wit_schema::{Direction, Item, Kind, Limits, Schema, TypeRef, TypeRow};
 use std::{fmt::Write as _, io::Write as _, process::Stdio};
 use wit_parser::{
-    Function, Resolve, SizeAlign, Type, WorldItem,
+    Resolve,
     abi::{AbiVariant, WasmType},
 };
 
@@ -147,10 +148,10 @@ fn parse(wit: &str) -> (Resolve, wit_parser::WorldId) {
     (resolve, world)
 }
 
-fn token(ty: &Type) -> String {
+fn token(ty: TypeRef) -> String {
     match ty {
-        Type::Id(id) => id.index().to_string(),
-        _ => format!("{ty:?}").to_ascii_lowercase(),
+        TypeRef::Id(id) => id.to_string(),
+        TypeRef::Primitive(ty) => format!("{ty:?}").to_ascii_lowercase(),
     }
 }
 
@@ -163,27 +164,81 @@ fn slot(ty: &WasmType) -> &'static str {
     }
 }
 
-fn import_rows(resolve: &Resolve, world: wit_parser::WorldId) -> String {
-    let mut sizes = SizeAlign::default();
-    sizes.fill(resolve);
+fn type_row(row: &TypeRow) -> String {
+    let optional = |ty: &Option<TypeRef>| ty.map_or("-".into(), token);
+    let (tag, payload, items) = match &row.kind {
+        Kind::List(item) => (0, 0, vec![(0, token(*item))]),
+        Kind::Record(fields) => {
+            let fields = fields.iter().map(|f| (f.offset, token(f.ty)));
+            (0, 0, fields.collect())
+        }
+        Kind::Tuple(items) => {
+            let items = items.iter().map(|(offset, ty)| (*offset, token(*ty)));
+            (0, 0, items.collect())
+        }
+        Kind::Option { payload, some } => {
+            let some = token(*some);
+            (1, *payload, vec![(*payload, "-".into()), (*payload, some)])
+        }
+        Kind::Result { payload, ok, err } => {
+            let arms = [ok, err].map(|ty| (*payload, optional(ty)));
+            (1, *payload, arms.to_vec())
+        }
+        Kind::Variant {
+            tag_bytes,
+            payload,
+            cases,
+        } => {
+            let cases = cases.iter().map(|c| (*payload, optional(&c.ty)));
+            (*tag_bytes, *payload, cases.collect())
+        }
+        kind => panic!("{kind:?}"),
+    };
+    let flat = row.flat.unwrap_or(0);
+    let mut out = format!("{} {} {flat} {tag} {payload}", row.size, row.align);
+    for (offset, ty) in items {
+        write!(out, " {offset} {ty}").unwrap();
+    }
+    out
+}
+
+/// The rows that `component.bind` reads, for every type and function.
+fn rows(schema: &Schema, imports: bool) -> String {
     let mut out = String::new();
-    let mut row = |module: &str, stub: &str, f: &Function| {
-        let signature = resolve.wasm_signature(AbiVariant::GuestImport, f);
-        let area = sizes.params(f.params.iter().map(|p| &p.ty));
+    for row in &schema.types {
+        writeln!(out, "{}", type_row(row)).unwrap();
+    }
+    for f in &schema.functions {
+        let import = f.key.direction == Direction::Import;
+        if import && !imports {
+            continue;
+        }
+        let name = f.key.function.replace('-', "_");
+        let (head, variant) = match &f.key.item {
+            _ if !import => (format!("fn {name}"), AbiVariant::GuestExport),
+            Item::World => (
+                format!("import $root wit.world.{name}"),
+                AbiVariant::GuestImport,
+            ),
+            Item::Interface(item) | Item::Inline(item) => (
+                format!("import {item} wit.world.{item}.{name}"),
+                AbiVariant::GuestImport,
+            ),
+        };
+        let signature = schema.signature(f, variant);
         let slots: Vec<_> = signature.params.iter().map(slot).collect();
         write!(
             out,
-            "import {module} {stub}.{} {} {} {} {} {} {} {}",
-            f.name.replace('-', "_"),
-            f.name,
-            area.size.size_wasm32(),
+            "{head} {} {} {} {} {} {} {}",
+            f.key.function,
+            f.params_size,
             if signature.indirect_params {
-                area.align.align_wasm32()
+                f.params_align
             } else {
                 0
             },
             signature.retptr,
-            f.result.as_ref().map_or("-".into(), token),
+            f.result.map_or("-".into(), token),
             signature.results.first().map_or("-", slot),
             if slots.is_empty() {
                 "-".into()
@@ -192,42 +247,18 @@ fn import_rows(resolve: &Resolve, world: wit_parser::WorldId) -> String {
             },
         )
         .unwrap();
-        for (offset, ty) in sizes.field_offsets(f.params.iter().map(|p| &p.ty)) {
-            write!(out, " {} {}", offset.size_wasm32(), token(ty)).unwrap();
+        for p in &f.params {
+            write!(out, " {} {}", p.offset, token(p.ty)).unwrap();
         }
         out.push('\n');
-    };
-    for (key, item) in &resolve.worlds[world].imports {
-        match item {
-            WorldItem::Function(f) => row("$root", "wit.world", f),
-            WorldItem::Interface { id, .. } => {
-                let name = resolve.name_world_key(key);
-                for f in resolve.interfaces[*id].functions.values() {
-                    row(&name, &format!("wit.world.{name}"), f);
-                }
-            }
-            WorldItem::Type { .. } => {}
-        }
     }
     out
 }
 
 /// The Core module of the internal stage, with or without the import rows.
 fn emit(wit: &str, entry: &str, imports: bool) -> Vec<u8> {
-    let (resolve, world) = parse(wit);
-    let names = resolve.worlds[world]
-        .exports
-        .values()
-        .filter_map(|item| match item {
-            WorldItem::Function(f) => Some(f.name.replace('-', "_")),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut layout = component::layout(&format!("{names}\n{wit}")).unwrap();
-    if imports {
-        layout += &import_rows(&resolve, world);
-    }
+    let schema = Schema::parse("library.wit", wit, None, &Limits::GENERATED).unwrap();
+    let layout = rows(&schema, imports);
     let mut input = format!("{layout}\0{PRELUDE}\0@\0\0{entry}");
     for (path, source) in [("wit.world", WORLD), ("wit.world.ops", OPS)] {
         write!(input, "\0{path}\0\0{source}").unwrap();
