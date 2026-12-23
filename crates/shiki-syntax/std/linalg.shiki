@@ -999,20 +999,92 @@ fn off_diagonal_max(d: Array[F64], n: Int) -> F64 {
   m
 }
 
-// --- Symmetric and Hermitian eigenvalue decomposition (ADR 0365) ---
+// --- Symmetric and Hermitian eigenvalue decomposition (ADR 0380) ---
 //
 // Householder reflections reduce the matrix to a real tridiagonal one, and
 // implicit QL finds its eigenvalues. Eigenvalues are in ascending order in all
 // four functions, as in `Tensor.eigh`. `jacobi_eigen` is descending.
+//
+// No scale or threshold depends on the whole matrix, so a large entry cannot
+// erase the eigenvalues of a small block that it is not coupled to.
 
-// Both sides of the diagonal may differ by 1e-10 of the largest entry.
-// Their mean is used.
-const SYMMETRY_TOLERANCE: F64 = 1.0e-10
+// Opposite entries may differ by 1e-10 of the largest entry in their two rows
+// and columns. Their mean is used.
+const SYMMETRY_RATIO: F64 = 1.0e10
 const QL_ITERATIONS: Int = 60
+// Powers of two, so that scaling is exact: 2^-400, 2^600, 2^-600, 2^1000, 2^-16.
+const EIGEN_SMALL: F64 = 3.8725919148493183e-121
+const EIGEN_RAISE: F64 = 4.149515568880993e180
+const EIGEN_LOWER: F64 = 2.409919865102884e-181
+const EIGEN_LARGE: F64 = 1.0715086071862673e301
+const EIGEN_REDUCE: F64 = 1.52587890625e-05
 
-// Squares of the entries must neither overflow nor lose precision near zero.
+// Largest absolute value in row i and column i, for each i.
+fn eigen_reach(x: Array[F64], y: Array[F64], n: Int) -> Array[F64] {
+  let mut reach = Array.filled(n, 0.0)
+  for i in 0..<n {
+    for j in 0..<n {
+      let size = x[i * n + j].abs().max(y[i * n + j].abs())
+      if size > reach[i] { reach[i] = size }
+      if size > reach[j] { reach[j] = size }
+    }
+  }
+  reach
+}
+
+// Half of each, so that the sum cannot overflow.
 @no_alloc
-fn eigen_scale(size: F64) -> F64 { if size > 0.0 && (size < 1.0e-60 || size > 1.0e60) { size } else { 1.0 } }
+fn eigen_mean(a: F64, b: F64) -> F64 { if a == b { a } else { 0.5 * a + 0.5 * b } }
+
+struct EigenBlocks {
+  // Original index at each position. Indices coupled by nonzero entries are
+  // adjacent, so the reordered matrix is block diagonal.
+  place: Array[Int],
+  // Factor for the entries of the block at each position.
+  scale: Array[F64],
+}
+
+fn eigen_blocks(x: Array[F64], y: Array[F64], n: Int) -> EigenBlocks {
+  let mut place: Array[Int] = []
+  let mut scale = Array.filled(n, 1.0)
+  let mut seen = Array.filled(n, false)
+  for seed in 0..<n {
+    if seen[seed] { continue }
+    let first = place.len()
+    let mut next = first
+    let mut largest = 0.0
+    seen[seed] = true
+    place = place.push(seed)
+    while next < place.len() {
+      let row = place[next] * n
+      for j in 0..<n {
+        let size = x[row + j].abs().max(y[row + j].abs())
+        if size == 0.0 { continue }
+        largest = largest.max(size)
+        if !seen[j] {
+          seen[j] = true
+          place = place.push(j)
+        }
+      }
+      next += 1
+    }
+    // A single entry is already an eigenvalue and stays exact.
+    if next - first > 1 {
+      let factor = if largest < EIGEN_SMALL { EIGEN_RAISE } else if largest > EIGEN_LARGE { EIGEN_REDUCE } else { 1.0 }
+      for i in first..<next { scale[i] = factor }
+    }
+  }
+  EigenBlocks { place: place, scale: scale }
+}
+
+fn eigen_arrange(x: Array[F64], blocks: EigenBlocks, n: Int) -> Array[F64] {
+  let mut out = Array.filled(n * n, 0.0)
+  for i in 0..<n {
+    let row = blocks.place[i] * n
+    for j in 0..<n { out[i * n + j] = x[row + blocks.place[j]] * blocks.scale[i] }
+  }
+  out
+}
 
 struct Tridiagonal {
   diagonal: Array[F64],
@@ -1028,6 +1100,8 @@ struct Spectrum {
   values: Array[F64],
   // The basis row holding the eigenvector of each value.
   order: Array[Int],
+  // The matrix index of each vector component.
+  place: Array[Int],
   basis: Array[F64],
   iterations: Int,
 }
@@ -1043,21 +1117,30 @@ fn tridiagonalize(input: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
     let top = k * n
     d[k] = a[top + k]
     let x0 = a[top + k + 1]
-    let mut tail = 0.0
-    for j in (k + 2)..<n { tail += a[top + j] * a[top + j] }
-    if tail <= 1.0e-280 {
+    let mut unit = 0.0
+    for j in (k + 2)..<n { unit = unit.max(a[top + j].abs()) }
+    if unit == 0.0 {
       e[k] = x0
       continue
     }
-    // Reflect x onto alpha e1 with I - t v v^T and v[0] = 1.
-    let size = (x0 * x0 + tail).sqrt()
+    // Reflect x onto alpha e1 with I - t v v^T and v[0] = 1. Dividing by the
+    // largest entry of x keeps the squares in range.
+    unit = unit.max(x0.abs())
+    let first = x0 / unit
+    let mut sum = first * first
+    for j in (k + 2)..<n {
+      let x = a[top + j] / unit
+      v[j] = x
+      sum += x * x
+    }
+    let size = sum.sqrt()
     let alpha = if x0 >= 0.0 { -size } else { size }
-    let t = (alpha - x0) / alpha
-    let lead = x0 - alpha
-    e[k] = alpha
+    let t = (alpha - first) / alpha
+    let lead = first - alpha
+    e[k] = alpha * unit
     tau[k] = t
     v[k + 1] = 1.0
-    for j in (k + 2)..<n { v[j] = a[top + j] / lead }
+    for j in (k + 2)..<n { v[j] = v[j] / lead }
     let mut dot = 0.0
     for i in (k + 1)..<n {
       let row = i * n
@@ -1122,29 +1205,40 @@ fn tridiagonalize_hermitian(real: Array[F64], imag: Array[F64], n: Int, vectors:
     // Column k is the conjugate of row k.
     let x0 = a[top + k + 1]
     let y0 = -b[top + k + 1]
-    let head = x0 * x0 + y0 * y0
-    let mut tail = 0.0
-    for j in (k + 2)..<n { tail += a[top + j] * a[top + j] + b[top + j] * b[top + j] }
-    let first = head.sqrt()
-    let has_phase = head > 1.0e-280
-    let cx = if has_phase { x0 / first } else { 1.0 }
-    let cy = if has_phase { y0 / first } else { 0.0 }
+    let mut unit = 0.0
+    for j in (k + 2)..<n { unit = unit.max(a[top + j].abs()).max(b[top + j].abs()) }
+    // x0 + i y0 = head * length * (cx + i cy)
+    let head = x0.abs().max(y0.abs())
+    let hx = if head > 0.0 { x0 / head } else { 1.0 }
+    let hy = if head > 0.0 { y0 / head } else { 0.0 }
+    let length = (hx * hx + hy * hy).sqrt()
+    let cx = hx / length
+    let cy = hy / length
     let mut sign = 1.0
-    if tail <= 1.0e-280 {
-      e[k] = if has_phase { first } else { 0.0 }
+    if unit == 0.0 {
+      e[k] = head * length
     } else {
       // Reflect x onto -size (cx + i cy) e1 with I - t v v^H and v[0] = 1.
-      let size = (head + tail).sqrt()
+      // Dividing by the largest entry of x keeps the squares in range.
+      unit = unit.max(head)
+      let first = head / unit * length
+      let mut squares = first * first
+      for j in (k + 2)..<n {
+        let x = a[top + j] / unit
+        let y = b[top + j] / unit
+        squares += x * x + y * y
+      }
+      let size = squares.sqrt()
       let t = (first + size) / size
       let lead = first + size
       sign = -1.0
-      e[k] = size
+      e[k] = size * unit
       tau[k] = t
       v[k + 1] = 1.0
       u[k + 1] = 0.0
       for j in (k + 2)..<n {
-        let x = a[top + j]
-        let y = -b[top + j]
+        let x = a[top + j] / unit
+        let y = -b[top + j] / unit
         v[j] = (x * cx + y * cy) / lead
         u[j] = (y * cx - x * cy) / lead
       }
@@ -1226,72 +1320,110 @@ fn tridiagonalize_hermitian(real: Array[F64], imag: Array[F64], n: Int, vectors:
   Tridiagonal { diagonal: d, off: e, basis: q, width: width }
 }
 
+// An entry is dropped only when it is small next to its two neighbours on the
+// diagonal. Between two zeros, every nonzero entry stays.
+@no_alloc
+fn eigen_negligible(off: F64, a: F64, b: F64) -> Bool { off.abs() <= F64.EPSILON * (a.abs() + b.abs()) }
+
 // Implicit QL with Wilkinson shifts. Rotations act on whole rows of the basis.
-fn tridiagonal_eigen(t: Tridiagonal, scale: F64) -> Result[Spectrum, String] {
+fn tridiagonal_eigen(t: Tridiagonal, blocks: EigenBlocks) -> Result[Spectrum, String] {
   let n = t.diagonal.len()
   let width = t.width
   let mut d = t.diagonal
   let mut e = t.off
   let mut q = t.basis
-  let floor = F64.EPSILON * F64.EPSILON * max_abs(d).max(max_abs(e))
   let mut total = 0
-  for l in 0..<n {
-    let mut used = 0
-    while true {
-      let mut m = l
-      while m < n - 1 {
-        let size = e[m].abs()
-        if size <= F64.EPSILON * (d[m].abs() + d[m + 1].abs()) || size <= floor { break }
-        m += 1
+  let mut start = 0
+  while start < n {
+    // Split first. Each unreduced block start..=end is solved in its own scale.
+    let mut end = start
+    while end < n - 1 && !eigen_negligible(e[end], d[end], d[end + 1]) { end += 1 }
+    e[end] = 0.0
+    let mut largest = 0.0
+    for i in start..=end { largest = largest.max(d[i].abs()).max(e[i].abs()) }
+    let raised = end > start && largest < EIGEN_SMALL
+    if raised {
+      for i in start..=end {
+        d[i] = d[i] * EIGEN_RAISE
+        e[i] = e[i] * EIGEN_RAISE
       }
-      if m == l { break }
-      used += 1
-      if used > QL_ITERATIONS {
-        return Err("symmetric eigenvalue iteration did not converge")
-      }
-      let h = (d[l + 1] - d[l]) / (2.0 * e[l])
-      let root = (h * h + 1.0).sqrt()
-      let mut g = d[m] - d[l] + e[l] / (if h >= 0.0 { h + root } else { h - root })
-      let mut s = 1.0
-      let mut c = 1.0
-      let mut p = 0.0
-      let mut split = false
-      let mut i = m - 1
-      while i >= l {
-        let f = s * e[i]
-        let b = c * e[i]
-        let r = (f * f + g * g).sqrt()
-        e[i + 1] = r
-        if r == 0.0 {
-          // The matrix splits here. Restart on the smaller block.
-          d[i + 1] = d[i + 1] - p
-          e[m] = 0.0
-          split = true
-          break
-        }
-        s = f / r
-        c = g / r
-        let base = d[i + 1] - p
-        let x = (d[i] - base) * s + 2.0 * c * b
-        p = s * x
-        d[i + 1] = base + p
-        g = c * x - b
-        let low = i * width
-        let high = low + width
-        for j in 0..<width {
-          let y = q[low + j]
-          let z = q[high + j]
-          q[low + j] = c * y - s * z
-          q[high + j] = s * y + c * z
-        }
-        i -= 1
-      }
-      if split { continue }
-      d[l] = d[l] - p
-      e[l] = g
-      e[m] = 0.0
     }
-    total += used
+    for l in start..<end {
+      let mut used = 0
+      while true {
+        let mut m = l
+        // The block is at least 1e-143 in size, so 1e-300 is far below rounding.
+        while m < end && e[m].abs() > 1.0e-300 && !eigen_negligible(e[m], d[m], d[m + 1]) { m += 1 }
+        if m == l { break }
+        used += 1
+        if used > QL_ITERATIONS {
+          return Err("symmetric eigenvalue iteration did not converge")
+        }
+        let h = (d[l + 1] - d[l]) / (2.0 * e[l])
+        let root = (h * h + 1.0).sqrt()
+        let mut g = d[m] - d[l] + e[l] / (if h >= 0.0 { h + root } else { h - root })
+        let mut s = 1.0
+        let mut c = 1.0
+        let mut p = 0.0
+        let mut split = false
+        let mut i = m - 1
+        while i >= l {
+          let f = s * e[i]
+          let b = c * e[i]
+          let squares = f * f + g * g
+          let mut r = squares.sqrt()
+          if squares > 1.0e-280 && squares < 1.0e280 {
+            s = f / r
+            c = g / r
+          } else {
+            // The squares left the range. Divide by the larger one first.
+            let unit = f.abs().max(g.abs())
+            if unit == 0.0 {
+              // The matrix splits here. Restart on the smaller block.
+              e[i + 1] = 0.0
+              d[i + 1] = d[i + 1] - p
+              e[m] = 0.0
+              split = true
+              break
+            }
+            let x = f / unit
+            let y = g / unit
+            let length = (x * x + y * y).sqrt()
+            s = x / length
+            c = y / length
+            r = unit * length
+          }
+          e[i + 1] = r
+          let base = d[i + 1] - p
+          let x = (d[i] - base) * s + 2.0 * c * b
+          p = s * x
+          d[i + 1] = base + p
+          g = c * x - b
+          let low = i * width
+          let high = low + width
+          for j in 0..<width {
+            let y = q[low + j]
+            let z = q[high + j]
+            q[low + j] = c * y - s * z
+            q[high + j] = s * y + c * z
+          }
+          i -= 1
+        }
+        if split { continue }
+        d[l] = d[l] - p
+        e[l] = g
+        e[m] = 0.0
+      }
+      total += used
+    }
+    if raised {
+      for i in start..=end { d[i] = d[i] * EIGEN_LOWER }
+    }
+    start = end + 1
+  }
+  for i in 0..<n { d[i] = d[i] / blocks.scale[i] }
+  if !all_finite(d) {
+    return Err("eigenvalue overflow")
   }
   let mut order: Array[Int] = []
   for i in 0..<n { order = order.push(i) }
@@ -1305,11 +1437,8 @@ fn tridiagonal_eigen(t: Tridiagonal, scale: F64) -> Result[Spectrum, String] {
     order[j] = index
   }
   let mut values: Array[F64] = []
-  for i in order { values = values.push(d[i] * scale) }
-  if !all_finite(values) {
-    return Err("eigenvalue overflow")
-  }
-  Ok(Spectrum { values: values, order: order, basis: q, iterations: total })
+  for i in order { values = values.push(d[i]) }
+  Ok(Spectrum { values: values, order: order, place: blocks.place, basis: q, iterations: total })
 }
 
 fn symmetric_spectrum(a: Matrix, vectors: Bool, name: String) -> Result[Spectrum, String] {
@@ -1323,23 +1452,22 @@ fn symmetric_spectrum(a: Matrix, vectors: Bool, name: String) -> Result[Spectrum
     return Err("matrix contains non-finite value")
   }
   let n = a.rows
-  let scale = eigen_scale(max_abs(a.data))
-  let tolerance = SYMMETRY_TOLERANCE * max_abs(a.data) / scale
+  let reach = eigen_reach(a.data, a.data, n)
   let mut x = a.data
   for i in 0..<n {
-    x[i * n + i] = x[i * n + i] / scale
     for j in (i + 1)..<n {
-      let upper = x[i * n + j] / scale
-      let lower = x[j * n + i] / scale
-      if (upper - lower).abs() > tolerance {
+      let upper = x[i * n + j]
+      let lower = x[j * n + i]
+      if (upper - lower).abs() * SYMMETRY_RATIO > reach[i].max(reach[j]) {
         return Err(name + " requires a symmetric matrix")
       }
-      let mean = 0.5 * (upper + lower)
+      let mean = eigen_mean(upper, lower)
       x[i * n + j] = mean
       x[j * n + i] = mean
     }
   }
-  tridiagonal_eigen(tridiagonalize(x, n, vectors), scale)
+  let blocks = eigen_blocks(x, x, n)
+  tridiagonal_eigen(tridiagonalize(eigen_arrange(x, blocks, n), n, vectors), blocks)
 }
 
 /// Eigenvalues in ascending order and orthonormal eigenvectors of a real
@@ -1350,7 +1478,7 @@ pub fn eigh(a: Matrix) -> Result[Eigen, String] {
   let mut columns = Array.filled(n * n, 0.0)
   for c in 0..<n {
     let row = s.order[c] * n
-    for r in 0..<n { columns[r * n + c] = s.basis[row + r] }
+    for r in 0..<n { columns[s.place[r] * n + c] = s.basis[row + r] }
   }
   Eigen.try_from(s.values, Matrix.try_from(n, n, columns)?, s.iterations)
 }
@@ -1922,47 +2050,43 @@ fn hermitian_spectrum(a: ComplexMatrix, vectors: Bool, name: String) -> Result[S
   if !all_finite(x) || !all_finite(y) {
     return Err("matrix contains non-finite value")
   }
-  let largest = max_abs(x).max(max_abs(y))
-  let scale = eigen_scale(largest)
-  let tolerance = SYMMETRY_TOLERANCE * largest / scale
+  let reach = eigen_reach(x, y, n)
   for i in 0..<n {
-    for j in i..<n {
+    if y[i * n + i].abs() * SYMMETRY_RATIO > reach[i] {
+      return Err(name + " requires a Hermitian matrix")
+    }
+    y[i * n + i] = 0.0
+    for j in (i + 1)..<n {
       let at = i * n + j
       let other = j * n + i
-      let re = x[at] / scale
-      let im = y[at] / scale
-      let re2 = x[other] / scale
-      let im2 = y[other] / scale
-      if i == j {
-        if im.abs() > tolerance {
-          return Err(name + " requires a Hermitian matrix")
-        }
-        x[at] = re
-        y[at] = 0.0
-        continue
-      }
-      if (re - re2).abs() > tolerance || (im + im2).abs() > tolerance {
+      let limit = reach[i].max(reach[j])
+      if (x[at] - x[other]).abs() * SYMMETRY_RATIO > limit || (y[at] + y[other]).abs() * SYMMETRY_RATIO > limit {
         return Err(name + " requires a Hermitian matrix")
       }
-      let mean = 0.5 * (re + re2)
-      let turn = 0.5 * (im - im2)
+      let mean = eigen_mean(x[at], x[other])
+      let turn = eigen_mean(y[at], -y[other])
       x[at] = mean
       x[other] = mean
       y[at] = turn
       y[other] = -turn
     }
   }
-  tridiagonal_eigen(tridiagonalize_hermitian(x, y, n, vectors), scale)
+  let blocks = eigen_blocks(x, y, n)
+  let re = eigen_arrange(x, blocks, n)
+  let im = eigen_arrange(y, blocks, n)
+  tridiagonal_eigen(tridiagonalize_hermitian(re, im, n, vectors), blocks)
 }
 
 /// Eigendecomposition of a Hermitian matrix by complex Householder reduction.
 pub fn eigh_complex(a: ComplexMatrix) -> Result[HermitianEigen, String] {
   let s = hermitian_spectrum(a, true, "eigh_complex")?
   let n = a.n
+  let mut position = Array.filled(n, 0)
+  for i in 0..<n { position[s.place[i]] = i }
   let mut entries: Array[Complex[F64]] = []
   for r in 0..<n {
     for c in 0..<n {
-      let at = s.order[c] * 2 * n + r
+      let at = s.order[c] * 2 * n + position[r]
       entries = entries.push(Complex(s.basis[at], s.basis[at + n]))
     }
   }

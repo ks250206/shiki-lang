@@ -255,6 +255,113 @@ fn invalid_input() -> Result[Unit, String] {
   Ok(())
 }
 
+// `a` and its Hermitian form D A D^H with D = diag(1, i, -1, -i, ...), which has
+// the same eigenvalues and complex entries.
+fn turned(a: linalg.Matrix) -> Result[linalg.ComplexMatrix, String] {
+  let n = a.row_count()
+  let turns = [Complex(1.0, 0.0), Complex(0.0, 1.0), Complex(-1.0, 0.0), Complex(0.0, -1.0)]
+  let x = a.to_flat()
+  let mut out = linalg.complex_zeros(n, n)?
+  for i in 0..<n {
+    for j in 0..<n { out = out.with_set(i, j, (turns[i % 4] * turns[j % 4].conj()).scale(x[i * n + j]))? }
+  }
+  Ok(out)
+}
+
+// Every value is accurate to its own size. `near` is the error allowed for a
+// zero. A residual is compared with its row, not with the whole matrix.
+fn own_scale(rows: Array[Array[F64]], expected: Array[F64], near: F64) -> Result[Unit, String] {
+  let a = linalg.from_rows(rows)?
+  let n = rows.len()
+  let real = linalg.eigh(a)?
+  let plain = linalg.eigh_complex(linalg.complex_from_real(a))?
+  let z = turned(a)?
+  let complex = linalg.eigh_complex(z)?
+  for values in [
+    real.values,
+    linalg.eigvalsh(a)?,
+    plain.values,
+    linalg.eigvalsh_complex(linalg.complex_from_real(a))?,
+    complex.values,
+    linalg.eigvalsh_complex(z)?,
+  ] {
+    assert values.len() == n
+    ascending(values)
+    for i in 0..<n {
+      assert (values[i] - expected[i]).abs() <= 4.0e-15 * expected[i].abs() + near
+    }
+  }
+  let av = a.matmul(real.vectors)?
+  let zv = z.matmul(complex.vectors)?
+  for i in 0..<n {
+    let mut size = 0.0
+    for x in rows[i] { size = size.max(x.abs()) }
+    for k in 0..<n {
+      let r = av.get(i, k).unwrap() - real.values[k] * real.vectors.get(i, k).unwrap()
+      assert r.abs() <= 1.0e-14 * size
+      let c = zv.get(i, k).unwrap() - complex.vectors.get(i, k).unwrap().scale(complex.values[k])
+      assert c.abs() <= 1.0e-14 * size
+    }
+  }
+  let v = real.vectors
+  assert v.transpose()?.matmul(v)?.sub(linalg.identity(n)?)?.frobenius_norm() <= 1.0e-13
+  for w in [plain.vectors, complex.vectors] {
+    assert w.adjoint().matmul(w)?.sub(linalg.complex_identity(n)?)?.frobenius_norm() <= 1.0e-13
+  }
+  Ok(())
+}
+
+fn exact_diagonal(entries: Array[F64], sorted: Array[F64]) -> Result[Unit, String] {
+  let a = linalg.diagonal(entries)?
+  let z = linalg.complex_from_real(a)
+  let e = linalg.eigh(a)?
+  let c = linalg.eigh_complex(z)?
+  assert e.values == sorted && e.iterations == 0 && linalg.eigvalsh(a)? == sorted
+  assert c.values == sorted && c.iterations == 0 && linalg.eigvalsh_complex(z)? == sorted
+  Ok(())
+}
+
+fn mixed_scales() -> Result[Unit, String] {
+  // A large entry must not hide a block that it is not coupled to.
+  own_scale([[1.0e40, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], [-1.0, 1.0, 1.0e40], 0.0)?
+  let i = Complex(0.0, 1.0)
+  let o = Complex(0.0, 0.0)
+  let h = linalg.complex_from_rows([[Complex(1.0e40, 0.0), o, o], [o, o, i], [o, -i, o]])?
+  close(linalg.eigh_complex(h)?.values, [-1.0, 1.0, 1.0e40], 1.0e-15)
+  close(linalg.eigvalsh_complex(h)?, [-1.0, 1.0, 1.0e40], 1.0e-15)
+  // The large entry sits between coupled rows.
+  own_scale(
+    [[0.0, 0.0, 3.0, 4.0], [0.0, 1.0e40, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]],
+    [-5.0, 0.0, 5.0, 1.0e40],
+    1.0e-14,
+  )?
+  // The coupling is far below rounding of 1e40.
+  own_scale([[1.0e40, 1.0e-30, 0.0], [1.0e-30, 0.0, 1.0], [0.0, 1.0, 0.0]], [-1.0, 1.0, 1.0e40], 1.0e-15)?
+  exact_diagonal([1.0e200, 1.0e-200], [1.0e-200, 1.0e200])?
+  exact_diagonal([1.7e308, -1.0e-320, 1.0, 1.7e308], [-1.0e-320, 1.0, 1.7e308, 1.7e308])?
+  own_scale([[0.0, 1.0], [1.0, 0.0]], [-1.0, 1.0], 0.0)?
+  own_scale([[1.0e-200, 1.0e-200], [1.0e-200, 1.0e-200]], [0.0, 2.0e-200], 1.0e-215)?
+  own_scale([[1.0e200, 1.0e200], [1.0e200, 1.0e200]], [0.0, 2.0e200], 1.0e185)?
+  own_scale([[8.0e307, 8.0e307], [8.0e307, 8.0e307]], [0.0, 1.6e308], 1.0e293)?
+  own_scale(
+    [
+      [1.0e200, 0.0, 2.0e200, 0.0],
+      [0.0, 1.0e-200, 0.0, 2.0e-200],
+      [2.0e200, 0.0, 1.0e200, 0.0],
+      [0.0, 2.0e-200, 0.0, 1.0e-200],
+    ],
+    [-1.0e200, -1.0e-200, 3.0e-200, 3.0e200],
+    0.0,
+  )?
+  // Symmetry is judged at the scale of the two rows.
+  let uneven = linalg.from_rows([[1.0e200, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 2.0, 0.0]])?
+  rejects(uneven, "NAME requires a symmetric matrix")
+  rejects_complex(linalg.complex_from_real(uneven), "NAME requires a Hermitian matrix")
+  let skew = linalg.complex_from_rows([[Complex(1.0e200, 0.0), o], [o, Complex(1.0, 0.5)]])?
+  rejects_complex(skew, "NAME requires a Hermitian matrix")
+  Ok(())
+}
+
 fn main() effects { Console } {
   known_values().unwrap()
   degenerate().unwrap()
@@ -262,5 +369,6 @@ fn main() effects { Console } {
   real_against_jacobi().unwrap()
   hermitian_values().unwrap()
   invalid_input().unwrap()
+  mixed_scales().unwrap()
   println("ok")
 }

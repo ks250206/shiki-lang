@@ -1,4 +1,4 @@
-// Dense symmetric and Hermitian eigensolvers against cyclic Jacobi (ADR 0365).
+// Dense symmetric and Hermitian eigensolvers against cyclic Jacobi (ADR 0380).
 // shiki run benchmarks/linalg/eigh.shiki --target interpreter
 import std.linalg
 

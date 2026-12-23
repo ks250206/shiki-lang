@@ -125,7 +125,7 @@ In [`std.data`](../../reference/std/data/), `Series[T].values` is an `Array[Opti
 
 Column k of `vectors` is the eigenvector of `values[k]`, and the columns are orthonormal. Their signs and phases are unspecified, as is the basis chosen for a repeated eigenvalue. The order is reversed when you move from `jacobi_eigen`.
 
-`eigvalsh` and `eigvalsh_complex` skip the eigenvectors. Matrices may have up to 65,536 elements (256 × 256). Non-square input, non-finite entries and matrices that are not symmetric or Hermitian return `Err`. Opposite entries may differ by 10⁻¹⁰ of the largest entry, in which case their mean is used. See [ADR 0365](https://github.com/ks250206/shiki-lang/blob/main/specification/0365-symmetric-and-hermitian-eigensolvers.md) for the algorithm.
+`eigvalsh` and `eigvalsh_complex` skip the eigenvectors. Matrices may have up to 65,536 elements (256 × 256). Non-square input, non-finite entries and matrices that are not symmetric or Hermitian return `Err`. Opposite entries may differ by 10⁻¹⁰ of the largest entry in their two rows and columns, in which case their mean is used. See [ADR 0380](https://github.com/ks250206/shiki-lang/blob/main/specification/0380-symmetric-and-hermitian-eigensolvers.md) for the algorithm.
 
 ## Characters available in exported plots
 

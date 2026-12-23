@@ -179,4 +179,4 @@ fn main() -> Result[Unit, String] effects { Console } {
 3.000000
 ```
 
-固有値だけが必要なら `eigvalsh` と `eigvalsh_complex` を使うと、固有ベクトルの計算を省けます。要素数は 65,536（256 × 256）までです。正方でない行列、非有限の成分、対称またはエルミートでない行列は `Err` です。向かい合う成分の差が最大成分の 10⁻¹⁰ 倍以内なら丸め誤差とみなし、平均を使います。計算方法は [ADR 0365](https://github.com/ks250206/shiki-lang/blob/main/specification/0365-symmetric-and-hermitian-eigensolvers.md) を参照してください。
+固有値だけが必要なら `eigvalsh` と `eigvalsh_complex` を使うと、固有ベクトルの計算を省けます。要素数は 65,536（256 × 256）までです。正方でない行列、非有限の成分、対称またはエルミートでない行列は `Err` です。向かい合う成分の差が、その 2 つの行と列にある最大成分の 10⁻¹⁰ 倍以内なら丸め誤差とみなし、平均を使います。計算方法は [ADR 0380](https://github.com/ks250206/shiki-lang/blob/main/specification/0380-symmetric-and-hermitian-eigensolvers.md) を参照してください。
