@@ -474,14 +474,19 @@ impl<'a> Input<'a> {
     }
 
     // The end of the expression that starts at `i`. A line break ends it,
-    // except after an operator and before `else`.
+    // except after an operator, and before `else` and `.name` as in the
+    // parser's `continuation_ahead`.
     fn expression_end(&self, mut i: usize) -> usize {
         let start = i;
         while i < self.tokens.len() && !matches!(self.word(i), ")" | "]" | "}" | "," | ";") {
             let continues = |i: usize| {
+                let last = self.word(i - 1);
                 self.word(i) == "else"
+                    || self.word(i) == "." && self.is_member(i + 1)
+                    || matches!(last, "is" | "in") && i - 1 > start && self.word(i - 2) != "."
+                    || last == "?" && self.is_coalesce(i - 2)
                     || self.tokens[i - 1].kind == Kind::Symbol
-                        && !matches!(self.word(i - 1), ")" | "]" | "}" | "?")
+                        && !matches!(last, ")" | "]" | "}" | "?")
             };
             if i > start && self.new_line(i) && !continues(i) {
                 break;
@@ -489,6 +494,23 @@ impl<'a> Input<'a> {
             i = self.after(i);
         }
         i
+    }
+
+    // Whether `i` is the `name` or `0` of `.name` on a line of its own. An
+    // uppercase name starts a pattern there.
+    fn is_member(&self, i: usize) -> bool {
+        self.tokens.get(i).is_some_and(|t| match t.kind {
+            Kind::Int => true,
+            Kind::Ident => !self.word(i).starts_with(char::is_uppercase),
+            _ => false,
+        })
+    }
+
+    // Whether `a ?? b` has its operator at `i`. `a??` tries twice instead.
+    fn is_coalesce(&self, i: usize) -> bool {
+        self.word(i) == "?"
+            && self.tokens[i].span.end == self.tokens[i + 1].span.start
+            && self.tokens[i - 1].span.end < self.tokens[i].span.start
     }
 
     // The end of the innermost group around `i`.
@@ -687,6 +709,19 @@ mod tests {
             "fn f() { let g: fn(Cell) -> Int = h\n !Cell.len() }",
             "fn f() { let Cell = [!Cell.len()]; Cell.len() }",
             "fn f() { let mut Cell: Array[Int] =\n [!Cell.len(),\n !Cell.len()]\n Cell.len() }",
+            // One line and several lines have the same scopes.
+            "fn f() { let Cell = [0].push(!Cell.new(1).n)\n Cell.len() }",
+            "fn f() { let Cell = [0]\n .push(!Cell.new(1).n)\n Cell.len() }",
+            "fn f() { let Cell = [0]\n\n // .\n .push(!Cell.new(1).n)\n .push(!Cell.new(2).n)\n Cell.len() }",
+            "fn f() { let Cell = (1, x)\n .0 + !Cell.new(1).n\n Cell.len() }",
+            "fn f() { let Cell = x ?? !Cell.new(1).n\n Cell.len() }",
+            "fn f() { let Cell = x ??\n !Cell.new(1).n\n Cell.len() }",
+            "fn f() { let Cell = x??\n Cell.len() }",
+            "fn f() { let Cell = x in [!Cell.len()]\n Cell.len() }",
+            "fn f() { let Cell = x in\n [!Cell.len()]\n Cell.len() }",
+            "fn f() { let Cell = x +\n !Cell.len()\n Cell.len() }",
+            "fn f() { let Cell = if x { !Cell.len() }\n else { !Cell.len() }\n Cell.len() }",
+            "fn f() {\n use Cell: Array[Int] <- g(1)\n .h(!Cell.len())\n Cell.len()\n}",
             "fn f() { { let Cell = [1]\n Cell.len() }\n !Cell.len() }",
             "fn f() { let (x, mut Cell) = y\n Cell.len() }",
             "fn f() { for mut Cell in [!Cell.len()] { Cell.len() }\n !Cell.len() }",

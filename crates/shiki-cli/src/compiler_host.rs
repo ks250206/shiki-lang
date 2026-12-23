@@ -1057,27 +1057,33 @@ fn verify(args: &[&str]) -> io::Result<bool> {
         *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
     }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
-    // Each qualified submodule keeps its package-local declaration.
-    // Use the snapshot index as its nonzero namespace in the Rust linker.
+    // A key of another package ends in `\0local#id`. Only the id tells which
+    // modules share `pub(pkg)` names.
+    let parts: Vec<(&str, usize, &str)> = keys
+        .iter()
+        .map(|key| {
+            let Some((name, local)) = key.split_once('\0') else {
+                return Ok((*key, 0, *key));
+            };
+            let (local, id) = local.split_once('#').ok_or_else(invalid)?;
+            Ok((name, id.parse().map_err(|_| invalid())?, local))
+        })
+        .collect::<io::Result<_>>()?;
     let program = shiki_syntax::load_package_with(
         &sources[0].1,
         &[],
         |_, name| {
-            for (id, key) in keys.iter().enumerate().skip(1) {
-                if let Some((qualified, local)) = key.split_once('\0')
-                    && qualified == name
-                {
-                    return (id, local.into());
-                }
-            }
-            (0, name.into())
+            parts
+                .iter()
+                .skip(1)
+                .find(|part| part.0 == name)
+                .map_or_else(|| (0, name.into()), |part| (part.1, part.2.into()))
         },
-        |namespace, name, _| {
-            let id = if namespace == 0 {
-                keys.iter().position(|k| *k == name).ok_or_else(invalid)?
-            } else {
-                namespace
-            };
+        |package, name, _| {
+            let id = parts
+                .iter()
+                .position(|part| (part.1, part.2) == (package, name))
+                .ok_or_else(invalid)?;
             ordered.push(sources[id].clone());
             Ok(sources[id].1.clone())
         },

@@ -252,7 +252,7 @@ fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], P
     let mut base = raw + "_"
     if let Some(dep) = resolve.alias_module(g, r.home, raw) {
       for role in ["encode", "decode"] {
-        resolve.check_member(g.modules[dep], file, n, role, "value")?
+        resolve.check_member(g.modules[dep], g.modules[r.home].package, file, n, role, "value")?
       }
       base = raw + "::"
     }

@@ -2336,10 +2336,11 @@ fn load_snapshot(
         let path = project.module_file(id, &module);
         let content = project.read_module(id, &module, || read(&path));
         let Ok(content) = content else { break };
-        let key = if name == module {
+        // The key of `resolve.load_with`, with the id of the package.
+        let key = if id == 0 || name.starts_with("std.") {
             name
         } else {
-            format!("{name}\0{module}")
+            format!("{name}\0{module}#{id}")
         };
         modules.insert((id, module), inputs.len());
         inputs.push((key, content));

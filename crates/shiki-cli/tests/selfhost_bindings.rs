@@ -285,6 +285,42 @@ fn local_names_hide_imported_types() {
         );
         host.direct(&format!("import geo.{{Random, Task}}{LOCALS}"), expected);
     }
+    // The initializer still names the import, on one line or several.
+    host.write(
+        "geo.shiki",
+        "pub struct Cell { pub n: Int }\nimpl Cell { pub fn new(n: Int) -> Cell { Cell { n: n * 100 } } }\n",
+    );
+    for (value, len) in [
+        ("[0].push(Cell.new(1).n)", "2 100"),
+        ("[0]\n    .push(Cell.new(1).n)", "2 100"),
+        (
+            "[0]\n\n    // Twice.\n    .push(Cell.new(1).n)\n    .push(Cell.new(2).n)",
+            "3 200",
+        ),
+        ("[0, Cell.new(3).n]", "2 300"),
+        ("[0,\n    Cell.new(3).n]", "2 300"),
+    ] {
+        host.prints(
+            &format!(
+                "import geo.{{Cell}}
+fn f() -> Array[Int] {{
+  let Cell = {value}
+  Cell.push(Cell.len())
+}}
+fn main() effects {{ Console }} {{
+  let xs = f()
+  println(xs[xs.len() - 1])
+  println(xs[xs.len() - 2])
+}}
+"
+            ),
+            &(len.replace(' ', "\n") + "\n"),
+        );
+    }
+    host.write(
+        "geo.shiki",
+        "pub struct Random { pub n: Int }\nimpl Random { pub fn len() -> Int { 100 } }\n",
+    );
     // The static function stays reachable where no local has its name.
     host.direct(
         "import geo.{Random}\nfn size(Random: Array[Int]) -> Int { Random.len() }
@@ -601,6 +637,123 @@ pub(pkg) fn asks(f: fn() -> Int effects { Ask }) -> Int { Ask.handle(f, fn(x: In
         ("lib", "pub fn f() -> Int { lib.LIMIT }"),
     ] {
         let source = format!("import {import}\n{body}\nfn main() {{}}\n");
+        write("app/src/main.shiki", &source);
+        for stage2 in [false, true] {
+            let (ok, _, stderr) = host.shiki(stage2, &["check", "app"]);
+            assert!(
+                !ok && stderr.contains("SHK-N004") && !stderr.contains("__shiki"),
+                "stage2={stage2}: {stderr}\n{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reexport_does_not_open_a_package() {
+    let host = Host::new();
+    let write = |name: &str, code: &str| {
+        let path = host.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, code).unwrap();
+    };
+    // `mid` calls the package `lib` by another name.
+    for (name, dependencies) in [
+        ("lib", ""),
+        ("mid", "other = { path = \"../lib\" }\n"),
+        (
+            "app",
+            "lib = { path = \"../lib\" }\nmid = { path = \"../mid\" }\n",
+        ),
+    ] {
+        write(
+            &format!("{name}/shiki.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{dependencies}"
+            ),
+        );
+    }
+    write(
+        "lib/src/inner.shiki",
+        "pub struct Open { pub n: Int }
+impl Open {
+  pub(pkg) fn hidden(n: Int) -> Open { Open { n } }
+  pub(pkg) fn secret(self: Open) -> Int { self.n }
+  pub fn new(n: Int) -> Open { Open.hidden(n) }
+}
+pub enum Side { Left }
+impl Side { pub(pkg) fn make() -> Side { Side.Left } }
+pub(pkg) fn one() -> Int { 1 }
+pub(pkg) const LIMIT: Int = 5
+pub(pkg) effect Ask(x: Int) -> Int
+",
+    );
+    write(
+        "lib/src/lib.shiki",
+        "import inner
+pub import inner.{Open, Side}
+pub fn total() -> Int {
+  let _ = Side.make()
+  Open.hidden(1).secret() + inner.Open.hidden(2).n + inner.one() + inner.LIMIT
+}
+",
+    );
+    write(
+        "mid/src/lib.shiki",
+        "import other\npub import other.{Open}\npub fn total() -> Int { other.total() }\n",
+    );
+    write(
+        "app/src/main.shiki",
+        "import lib
+import lib.{Open}
+import mid
+fn main() effects { Console } { println(lib.total() + mid.total() + Open.new(2).n) }
+",
+    );
+    for args in [
+        &["check", "app"][..],
+        &["run", "app"],
+        &["run", "app", "--target", "wasm"],
+    ] {
+        for stage2 in [false, true] {
+            let (ok, stdout, stderr) = host.shiki(stage2, args);
+            assert!(ok, "stage2={stage2} {args:?}: {stderr}");
+            if args[0] == "run" {
+                assert_eq!(stdout, "20\n", "stage2={stage2} {args:?}");
+            }
+        }
+    }
+    // Without a contract there is nothing to prove, and `prove` fails, but it
+    // must have checked every module.
+    for package in ["app", "lib"] {
+        for stage2 in [false, true] {
+            let (_, stdout, stderr) = host.shiki(stage2, &["prove", package]);
+            assert!(
+                stdout.contains("inner::one: typed") && stderr.is_empty(),
+                "stage2={stage2} {package}: {stdout}{stderr}"
+            );
+        }
+    }
+    for (import, body) in [
+        ("lib.{Open}", "let x = Open.hidden(1)"),
+        ("lib", "let x = lib.Open.hidden(1)"),
+        ("mid.{Open}", "let x = Open.hidden(1)"),
+        ("mid", "let x = mid.Open.hidden(1)"),
+        ("lib.{Side}", "let x = Side.make()"),
+        ("lib.{Open}", "let x = Open.new(1).secret()"),
+        ("mid", "let x = mid.Open.new(1).secret()"),
+        ("lib.inner", "let x = inner.one()"),
+        ("lib.inner", "let x = inner.LIMIT"),
+        ("lib.inner.{LIMIT}", "let x = LIMIT"),
+        (
+            "lib.inner",
+            "let f = fn() -> Int effects { inner.Ask } { 1 }",
+        ),
+        (
+            "lib.inner.{Ask}",
+            "let f = fn() -> Int effects { Ask } { 1 }",
+        ),
+    ] {
+        let source = format!("import {import}\nfn main() {{ {body} }}\n");
         write("app/src/main.shiki", &source);
         for stage2 in [false, true] {
             let (ok, _, stderr) = host.shiki(stage2, &["check", "app"]);

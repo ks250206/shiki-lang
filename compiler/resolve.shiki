@@ -79,9 +79,9 @@ pub struct Module {
   pub selected: Map[String, String],
   // The names of `pub import`, each with the module that declares it.
   pub reexports: Map[String, String],
-  // Whether another package imports the module, so that pub(pkg) hides
-  // its names there.
-  pub external: Bool,
+  // The package id, "" for the entry's package. pub(pkg) names are visible
+  // in modules with the same id.
+  pub package: String,
   pub types: Map[String, Visibility],
   pub values: Map[String, Visibility],
 }
@@ -132,7 +132,8 @@ pub struct Globals {
 
 struct Loader {
   libraries: Map[String, comptime.Library],
-  external: Set[String],
+  // The package id of every module outside the entry's package.
+  packages: Map[String, String],
   parsed: Map[String, Program],
   constants: Map[String, Map[String, comptime.Constant]],
   sources: Array[(String, String)],
@@ -363,7 +364,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       if dep_source == None {
         for (key, text) in l.sources {
           if key.starts_with(imp.path + "\0") {
-            local = key.split("\0")[1]
+            local = key.split("\0")[1].split("#")[0]
             dep_source = Some(text)
             break
           }
@@ -393,14 +394,15 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut libraries: Map[String, comptime.Library] = Map.new()
   let mut external: Set[String] = Set.new()
   let mut internal: Set[String] = Set.new()
+  let package = l.packages.get(path).unwrap_or("")
   for imp in program.imports {
     let dep = module_at(l, l.ids.get(imp.path).unwrap())
     libraries = libraries.insert(imp.alias.text, l.libraries.get(imp.path).unwrap())
-    if l.external.contains(imp.path) { external = external.insert(imp.alias.text) }
+    if dep.package != package { external = external.insert(imp.alias.text) }
     let constants = l.constants.get(imp.path).unwrap()
     for (name, value) in constants.iter() {
       let visibility = dep.values.get(name)
-      let foreign = visibility == Some(Visibility.Package) && dep.external
+      let foreign = visibility == Some(Visibility.Package) && dep.package != package
       let visible = if foreign || visibility == Some(Visibility.Private) { None } else { Some(value) }
       let known = if imp.names.is_empty() { imp.alias.text + "::" + name } else { name }
       if imp.names.is_empty() {
@@ -497,7 +499,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     let visibility = home.values.get(raw + "@" + method)
     if home.types.contains_key(raw) && visibility.is_some() {
       for v in [visibility, home.types.get(raw)] {
-        if let Some(reason) = hidden_name(home, v.unwrap()) {
+        if let Some(reason) = hidden_name(home, v.unwrap(), package) {
           return Err(problem("SHK-N004", at(file, site), "'" + owner.replace("::", ".") + "." + method + "' is " + reason))
         }
       }
@@ -509,7 +511,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let program = Program { arena, ..program }
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
-  let md = Module { file, path, prefix, program, defines_macros, aliases, selected, reexports, external: l.external.contains(path), types: kinds, values }
+  let md = Module { file, path, prefix, program, defines_macros, aliases, selected, reexports, package, types: kinds, values }
   let mut modules = l.modules
   modules[file] = Some(md)
   let l = Loader { modules, ..l }
@@ -539,30 +541,32 @@ fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: Strin
   }
   let dep = module_at(l, l.ids.get(path).unwrap())
   let home = module_at(l, l.ids.get(declaring(dep, raw)).unwrap())
-  check_member(home, file, n, raw, kind)
+  check_member(home, m.package, file, n, raw, kind)
 }
 
-// Why another module cannot use a declaration of `dep`, if it cannot.
-fn hidden_name(dep: Module, v: Visibility) -> Option[String] {
+// Why another module, of `package`, cannot use a declaration of `dep`, if it
+// cannot. `dep` declares the name itself: a re-export does not move it to
+// another package.
+pub fn hidden_name(dep: Module, v: Visibility, package: String) -> Option[String] {
   match v {
     Visibility.Public => None,
-    Visibility.Package => if dep.external { Some("package-internal (pub(pkg))") } else { None },
+    Visibility.Package => if dep.package != package { Some("package-internal (pub(pkg))") } else { None },
     Visibility.Private => Some("private"),
   }
 }
 
-pub fn check_member(dep: Module, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
+pub fn check_member(dep: Module, package: String, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
   let path = dep.path
   let table = if kind == "type" { dep.types } else if kind == "effect" { dep.program.effect_visibility } else { dep.values }
   match table.get(raw) {
-    Some(v) => match hidden_name(dep, v) {
+    Some(v) => match hidden_name(dep, v, package) {
       Some(reason) => Err(problem("SHK-N004", at(file, n.span), "'" + path + "." + raw + "' is " + reason)),
       None => Ok(()),
     },
     None => {
       let mut visible: Array[String] = []
       for (k, v) in table.iter() {
-        if hidden_name(dep, v) == None { visible = visible.push(k) }
+        if hidden_name(dep, v, package) == None { visible = visible.push(k) }
       }
       let hint = match suggest.closest(raw, visible) {
         Some(c) => "; did you mean '" + path + "." + c + "'?",
@@ -935,7 +939,7 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
       }
-      if vis == Some(Visibility.Public) || vis == Some(Visibility.Package) && !l.external.contains(imp.path) { continue }
+      if vis == Some(Visibility.Public) || vis == Some(Visibility.Package) && dep.package == m.package { continue }
       if vis == Some(Visibility.Package) {
         return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is package-internal (pub(pkg))"))
       }
@@ -949,7 +953,7 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       let mut open = false
       for v in visible {
         if let Some(v) = v {
-          match hidden_name(home, v) { Some(text) => { reason = Some(text) }, None => { open = true } }
+          match hidden_name(home, v, m.package) { Some(text) => { reason = Some(text) }, None => { open = true } }
         }
       }
       if !open {
@@ -974,13 +978,18 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
   load_with(sources, Map.new())
 }
 
+// A key is `path`, or `path\0local#id` for a module of a dependency: `local`
+// is its name in its own package, and `id` that package. Two dependencies can
+// name one package differently, so `path` does not identify it.
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
   let (_, entry) = sources[0]
-  let mut external: Set[String] = Set.new()
+  let mut packages: Map[String, String] = Map.new()
   for (key, _) in sources {
-    if key.contains("\0") { external = external.insert(key.split("\0")[0]) }
+    if let Some((path, local)) = key.split_once("\0") {
+      if let Some((_, id)) = local.split_once("#") { packages = packages.insert(path, id) }
+    }
   }
-  let l = Loader { parsed, sources, external, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
+  let l = Loader { parsed, sources, packages, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
   let mut l = visit(l, entry, 0, "@", None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
@@ -996,7 +1005,7 @@ fn macro_visibility_follows_the_package_boundary() {
   let source = "pub(pkg) macro inc(x: Int) -> Int { x + 1 }"
   let entry = ("@", "import dep as d\nfn f() -> Int { d.inc!(1) }")
   assert load([entry, ("dep", source)]).is_ok()
-  let foreign = ("dep\0lib", source)
+  let foreign = ("dep\0lib#1", source)
   let err = load([entry, foreign]).unwrap_err()
   assert err.code == "SHK-N004" && err.message == "macro 'd.inc!' is package-internal (pub(pkg))"
   assert load([("@", "import dep.{inc}\nfn main() {}"), foreign]).unwrap_err().code == "SHK-N004"
@@ -1007,11 +1016,27 @@ fn package_visibility_follows_the_package_boundary() {
   let source = "pub(pkg) struct P { x: Int }\nimpl P { pub(pkg) fn new() -> P { P { x: 1 } } }\npub struct Q { x: Int }\nimpl Q { pub(pkg) fn new() -> Q { Q { x: 1 } } }\npub(pkg) fn f() -> Int { 1 }\npub(pkg) const N: Int = 1\npub(pkg) effect Ask() -> Int"
   for code in ["import dep.{P}", "import dep.{f}", "import dep.{N}\nfn g() -> Int { N }", "import dep\nfn g() -> Int { dep.N }", "import dep\nconst M: Int = dep.N + 1", "import dep.{Ask}\nfn g() -> Int effects { Ask } { Ask() }", "import dep\nfn g(p: dep.P) {}", "import dep\nfn g() -> Int { dep.f() }", "import dep\nfn g() effects { dep.Ask } {}", "import dep\nfn g() { let _ = dep.Q.new() }", "import dep.{Q}\nfn g() { let _ = Q.new() }"] {
     assert load([("@", code), ("dep", source)]).is_ok()
-    let err = load([("@", code), ("dep\0lib", source)]).unwrap_err()
+    let err = load([("@", code), ("dep\0lib#1", source)]).unwrap_err()
     assert err.code == "SHK-N004" && err.message.ends_with("is package-internal (pub(pkg))")
   }
   let err = load([("@", "pub import dep.{P}"), ("dep", source)]).unwrap_err()
   assert err.code == "SHK-N004" && err.message == "cannot re-export package-internal 'dep.P' as pub"
+}
+
+@test
+fn a_reexport_keeps_the_package_of_its_declaration() {
+  let source = "pub struct Open { x: Int }\nimpl Open { pub(pkg) fn hidden() -> Open { Open { x: 1 } } }\npub(pkg) fn f() -> Int { 1 }\npub(pkg) macro inc(x: Int) -> Int { x + 1 }\npub(pkg) const N: Int = 1"
+  let inner = ("inner\0inner#1", source)
+  // Two names of one package, and the first import comes from the first.
+  let lib = ("lib\0lib#1", "import inner\npub import inner.{Open}\npub fn g() -> Int { let _ = Open.hidden()\n inner.f() + inner.inc!(inner.N) }")
+  let other = ("other\0api#1", "import inner\npub import inner.{Open}\npub fn g() -> Int { let _ = inner.Open.hidden()\n inner.f() + inner.inc!(inner.N) }")
+  let facade = ("facade\0lib#2", "pub import lib.{Open}")
+  for code in ["import lib.{Open}\nfn g() { let _ = Open.hidden() }", "import lib\nfn g() { let _ = lib.Open.hidden() }", "import other.{Open}\nfn g() { let _ = Open.hidden() }", "import facade.{Open}\nfn g() { let _ = Open.hidden() }"] {
+    let err = load([("@", code), lib, inner, other, facade]).unwrap_err()
+    assert err.code == "SHK-N004" && err.message.ends_with("is package-internal (pub(pkg))")
+  }
+  assert load([("@", "import lib\nimport other\nimport facade\nfn g() -> Int { lib.g() + other.g() }"), lib, inner, other, facade]).is_ok()
+  assert load([("@", "import lib.{Open}\nfn g() { let _ = Open.hidden() }"), ("lib", "pub import inner.{Open}"), ("inner", source)]).is_ok()
 }
 
 @test

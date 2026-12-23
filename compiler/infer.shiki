@@ -3362,6 +3362,9 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       match st.g.methods.get(record) {
         Some(table) => match table.get(n.text) {
           Some(sig) => {
+            if sig.visibility == ast.Visibility.Package && st.g.modules[sig.home].package != st.g.modules[st.m].package {
+              return Err(fail(st, n.span, "SHK-N004", "method '" + n.text + "' is private"))
+            }
             let st = define(st, loc(st, n.span), sig.decl)
             let values = match explicit {
               Some(written) => method_type_arguments(st, n, sig, written)?,
