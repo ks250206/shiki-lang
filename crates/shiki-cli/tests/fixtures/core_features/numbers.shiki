@@ -1,0 +1,9 @@
+fn wrap(x: U8) -> U8 { x + 1u8 }
+
+fn main() effects { Console } {
+  let wide = 18446744073709551614u64
+  println(wrap(41))
+  println(wide + 1u64 == 18446744073709551615u64)
+  println(U16.MAX)
+  println(match wrap(1) { 2u8 => "two", _ => "other" })
+}

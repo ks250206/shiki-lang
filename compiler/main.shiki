@@ -33,6 +33,13 @@ module main
 // ADR 0298: emit-js prints the ESM after a LINES-line runtime prefix, a NUL
 // line and the Source Map v3 of OUT; emit-wasmgc prints the WasmGC module
 // in hex. Each NAME=PATH adds an imported module, in file id order.
+//
+//   shiki run compiler/main.shiki --stdin -- lower --features NAME[,NAME ...] [NAME=PATH ...] < file.shiki
+//   shiki run compiler/main.shiki --stdin -- emit-wasmgc --features NAME[,NAME ...] [NAME=PATH ...] < file.shiki
+//
+// ADR 0367: the program with those language features and nothing of Native.
+// `lower-wasi` and `emit-wasi` take the same arguments and use the package of
+// WASI programs. `lower --features native` selects what Native selects.
 
 import lsp
 import cli
@@ -49,6 +56,8 @@ import lower
 import core_opt
 import core_bin
 import core_js
+import dump
+import features
 import wasmgc
 import component
 import testing
@@ -128,7 +137,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     return Ok(())
   }
-  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc", "emit-wasi", "emit-wit", "emit-component"].contains(stage) {
+  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "lower-wasi", "emit-js", "emit-wasmgc", "emit-wasi", "emit-wit", "emit-component"].contains(stage) {
     await Cli.stderr("error: unknown command " + stage + "\n")?
     await Cli.exit(2)
     return Ok(())
@@ -215,6 +224,35 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     match result {
       Ok(bytes) => print(wasmgc.hex(bytes)),
       Err(d) => return await refuse(d),
+    }
+    return Ok(())
+  }
+  if stage == "lower-wasi" && args.get(1) != Some("--features") {
+    return Err("lower-wasi expects --features NAME[,NAME ...]")
+  }
+  if ["lower", "lower-wasi", "emit-wasmgc", "emit-wasi"].contains(stage) && args.get(1) == Some("--features") {
+    // One program with the named language features alone (ADR 0367).
+    let names = args.get(2).unwrap_or("")
+    let chosen = if stage == "lower" && names == "native" { features.native() } else {
+      match features.named(names.split(",")) {
+        Some(language) => features.portable(language),
+        None => return Err("unknown language feature in " + names),
+      }
+    }
+    let mut sources = [("@", source)]
+    for i in 3..<args.len() {
+      let (name, path) = args[i].split_once("=").ok_or("expected NAME=PATH, found " + args[i])?
+      sources = sources.push((name, await Fs.read_text(path)?))
+    }
+    let wasi = stage.ends_with("-wasi")
+    let select = fn(all: Array[(String, String)]) { if wasi { wasmgc.wasi_selected(all, chosen) } else { lower.selected_sources(all, chosen) } }
+    let mut result = select(sources)
+    if let Err(d) = result {
+      if cli.needs_prelude(d) { result = select(sources.push(("<prelude>", await cli.full_prelude()?))) }
+    }
+    match result {
+      Ok(p) => print(if stage.starts_with("lower") { dump.core(p) } else { wasmgc.describe_core(p, wasi) }),
+      Err(d) => println("! " + d.code + " " + resolve.key(d.at) + " " + d.message),
     }
     return Ok(())
   }

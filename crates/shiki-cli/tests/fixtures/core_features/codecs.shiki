@@ -1,0 +1,4 @@
+// `std_csv.shiki` stands in for the module that the codecs link.
+import std.csv
+
+fn main() effects { Console } { println(Csv.columns("a,b", ',').is_ok()) }

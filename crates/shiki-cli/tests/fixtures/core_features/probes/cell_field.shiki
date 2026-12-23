@@ -1,0 +1,13 @@
+// The effect row of a field names the operations of `Cell` by number.
+struct Counter { next: fn() -> Int effects { State } }
+
+async fn main() -> Result[Unit, String] effects { Async, State, Console } {
+  let cell = Cell.new(41)
+  let next = fn() effects { State } {
+    cell.set(cell.get() + 1)
+    cell.get()
+  }
+  let counter = Counter { next }
+  println((counter.next)())
+  Ok(())
+}

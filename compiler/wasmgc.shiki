@@ -26,6 +26,7 @@ import resolve
 import core_js
 import async_legacy
 import sourcemap
+import features
 import shapes
 import types as source_types
 
@@ -4247,7 +4248,7 @@ fn reserved(g: resolve.Globals) -> Result[Unit, resolve.Problem] {
 
 // Append the Shiki sources the program needs at run time: the assertion
 // slice without a full prelude, and the WASI host runtime (ADR 0358).
-fn portable(c: infer.Checked, async_mode: Bool, wasi: Bool, host: Bool) -> Result[hir.Package, resolve.Problem] {
+fn portable(c: infer.Checked, wasi: Bool, host: Bool, chosen: features.Features) -> Result[hir.Package, resolve.Problem] {
   reserved(c.g)?
   let mut added: Array[(String, String)] = []
   if resolve.module_by_path(c.g, "<prelude>").is_none() && c.g.modules.iter().any(fn(m: resolve.Module) { m.program.arena.iter().any(fn(node: ast.Expr) { node.kind == ast.Syntax.Stmt(ast.Statement.Assert) }) }) {
@@ -4255,7 +4256,7 @@ fn portable(c: infer.Checked, async_mode: Bool, wasi: Bool, host: Bool) -> Resul
   }
   if host && calls_host(c.g) { added = added.push((wasi_host.PATH, wasi_host.SOURCE)) }
   if added.is_empty() {
-    return hir.portable_wasm(c, async_mode, wasi)
+    return hir.portable_wasm(c, wasi, chosen)
   }
   let mut modules = c.g.modules
   for (path, text) in added {
@@ -4263,7 +4264,7 @@ fn portable(c: infer.Checked, async_mode: Bool, wasi: Bool, host: Bool) -> Resul
     let source = resolve.load([("@", text)])?[0]
     modules = modules.push(resolve.Module { file, path, prefix: path + ".", ..source })
   }
-  hir.portable_wasm(infer.check(resolve.globals(modules)?)?, async_mode, wasi)
+  hir.portable_wasm(infer.check(resolve.globals(modules)?)?, wasi, chosen)
 }
 
 // Check, lower what `main` reaches (or the async state machine of an
@@ -4332,7 +4333,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
     },
     Some(main) => async_legacy.specialize(checked, main, fault)?,
     None => {
-      let pkg = portable(checked, false, false, false)?
+      let pkg = portable(checked, false, false, features.wasm())?
       // WASI has no host formatter, unlike the WasmGC embedder.
       let table = shapes.Table { soft_fixed: wasi, ..pkg.table }
       core_opt.faulty(lower.reachable(hir.Package { table, trace_files, ..pkg }, "main"), fault == "main-result")?
@@ -4352,6 +4353,14 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
 pub fn describe(sources: Array[(String, String)]) -> String {
   // ADR 0298 compares raw emitter output, independently of the optimizer.
   match generate(sources, "all", "") {
+    Ok(bs) => hex(bs) + "\n",
+    Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
+  }
+}
+
+// The module of an already lowered program, in the form of `describe`.
+pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
+  match core_opt.optimize(p, "").and_then(fn(q: ir.Program) { module_bytes(q, wasi, [], []).map_err(reject) }) {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }
@@ -5257,7 +5266,13 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
 
 // `host` is false for an HTTP handler, which has no files or console input.
 pub fn wasi_package(checked: infer.Checked, host: Bool) -> Result[hir.Package, resolve.Problem] {
-  portable(checked, true, true, host)
+  portable(checked, true, host, features.wasm())
+}
+
+// The Core of a WASI program with other language features than
+// `features.wasm()`, from the same package (ADR 0367).
+pub fn wasi_selected(sources: Array[(String, String)], chosen: features.Features) -> Result[ir.Program, resolve.Problem] {
+  lower.reachable(portable(check.check_package(sources)?, true, true, chosen)?, "main")
 }
 
 // A sign, decimal mantissa and optional signed exponent. NaN is the

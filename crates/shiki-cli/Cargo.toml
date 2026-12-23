@@ -322,6 +322,10 @@ name = "selfhost_core_verify"
 path = "tests/selfhost_core_verify.rs"
 
 [[test]]
+name = "selfhost_features"
+path = "tests/selfhost_features.rs"
+
+[[test]]
 name = "selfhost_basic"
 path = "tests/selfhost_basic.rs"
 

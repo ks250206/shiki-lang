@@ -6,9 +6,14 @@ import types
 import units
 import types.{Ty}
 import resolve
+import features
 import wasi_host
 
-pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub queues: Bool, pub soft_fixed: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+// `language`, `native` and `host` are what the target selected (ADR 0367).
+// `bootstrap` adds the services of the compiler, `wasi` replaces them with
+// those of WASI, and `library` adds the value carriers of a component.
+// `queues` admits Deque, and `soft_fixed` formats digits without a host.
+pub struct Table { pub library: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub queues: Bool, pub soft_fixed: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
 fn key(t: Ty) -> String {
   match t {
@@ -42,9 +47,28 @@ fn reserve(table: Table, t: Ty) -> Table {
   Table { ids, ..table }
 }
 
+// The services of the compiler itself. `shiki_emit_v1` is its C bridge, which
+// no other program may import.
 pub fn host_operations() -> Array[(String, String)] {
   [("Console", "Cli.args"), ("Console", "Cli.stdin"), ("Console", "Cli.stderr"), ("Console", "Cli.exit"), ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.write_text"), ("FileSystem", "Fs.exists"), ("FileSystem", "Fs.metadata"), ("FileSystem", "Fs.rename"), ("FileSystem", "Fs.create_temp_dir"), ("FileSystem", "Fs.remove_temp"), ("Environment", "Env.list"), ("Process", "Process.spawn"), ("Unsafe", "shiki_emit_v1"), ("Console", "Cli.read_frame"), ("FileSystem", "Fs.list"), ("Clock", "Clock.monotonic_nanos")]
 }
+
+// The services of a WASI program: those of the compiler without its C bridge,
+// the primitives of the Shiki host runtime (ADR 0358), and the ones that only
+// WASI has.
+pub fn wasi_operations() -> Array[(String, String)] {
+  let mut ops = host_operations().iter().filter(fn(op: (String, String)) { op.0 != "Unsafe" }).collect()
+  for name in wasi_host.PRIMITIVES { ops = ops.push(("Wasi", "$wasi." + name)) }
+  ops.concat([
+    ("FileSystem", "Fs.create_dir"), ("Clock", "Clock.now_millis"), ("Environment", "Env.get"),
+    ("Random", "Random.bytes"), ("Process", "Process.exit"), ("FileSystem", "Fs.remove"),
+    ("Network", "Http.get"), ("Network", "Http.post"), ("Network", "Http.request"),
+    ("Network", "Tcp.exchange"), ("Network", "Dns.resolve"), ("Network", "Udp.bind"),
+    ("Network", "Udp.send_to"), ("Network", "Udp.recv_from"), ("Network", "Udp.close")])
+}
+
+// Whether `table` lowers the compiler itself, which alone may call its bridge.
+pub fn compiler(table: Table) -> Bool { table.bootstrap && !table.wasi }
 
 pub fn user_operations() -> Array[(String, String)] {
   let mut out = [("Console", "Cli.exit"), ("Console", "Cli.args"), ("Console", "Cli.stderr"),
@@ -148,46 +172,57 @@ pub fn host_stream(ids: Map[String, Int]) -> Option[ir.Ty] {
   }
 }
 
+// The operations that the features of `table` register, in the order of
+// `user_operations`. Native registers all of them.
+pub fn provided(table: Table) -> Array[(String, String)] {
+  if !(table.language.cells || table.language.tasks || table.host.streams || table.host.services) {
+    return []
+  }
+  let selected = fn(op: (String, String)) {
+    match op.0 {
+      "State" => table.language.cells,
+      "Async" => table.language.tasks,
+      "Stream" => table.host.streams,
+      _ => table.host.services,
+    }
+  }
+  user_operations().iter().filter(selected).collect()
+}
+
+// The operations after the three of Console, in the order of their numbers.
 pub fn imports(table: Table) -> Array[(String, String)] {
-  if table.native_user {
-    return user_operations()
-  }
-  let mut ops = host_operations()
-  if !table.wasi {
-    return ops
-  }
-  for name in wasi_host.PRIMITIVES { ops = ops.push(("Wasi", "$wasi." + name)) }
-  ops.concat([("FileSystem", "Fs.create_dir"), ("Clock", "Clock.now_millis"), ("Environment", "Env.get"), ("Random", "Random.bytes"), ("Process", "Process.exit"), ("FileSystem", "Fs.remove"), ("Network", "Http.get"), ("Network", "Http.post"), ("Network", "Http.request"), ("Network", "Tcp.exchange"), ("Network", "Dns.resolve"), ("Network", "Udp.bind"), ("Network", "Udp.send_to"), ("Network", "Udp.recv_from"), ("Network", "Udp.close")])
+  let own = provided(table)
+  if table.wasi { wasi_operations().concat(own) } else if table.bootstrap { host_operations().concat(own) } else { own }
 }
 
 pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
   let mut ops: Set[Int] = Set.new()
-  if table.native_user && (r.callback || r.labels.contains("Async")) {
-    for (i, op) in user_operations().iter().enumerate() { if op.0 == "Async" || op.0 == "Stream" { ops = ops.insert(i + 3) } }
+  if r.callback || r.labels.contains("Async") {
+    for (i, op) in imports(table).iter().enumerate() { if op.0 == "Async" || op.0 == "Stream" { ops = ops.insert(i + 3) } }
   }
   // Every async row may reach the Shiki host runtime, which calls these.
   if table.wasi && (r.callback || r.labels.contains("Async")) {
     for (i, op) in imports(table).iter().enumerate() { if op.0 == "Wasi" { ops = ops.insert(i + 3) } }
   }
   for label in r.labels {
-    if table.bootstrap || table.native_user {
-      // The operations of a language model are network operations.
-      if label == "Async" || label == "LLM" && table.native_user { continue }
-      if label == "Unsafe" && table.native_user {
-        for (name, index) in table.operations.iter() {
-          if name.starts_with("$c.") { ops = ops.insert(index) }
-        }
-        continue
+    if label == "Async" && (table.bootstrap || table.language.coroutines || table.language.tasks) { continue }
+    // The operations of a language model are network operations.
+    if label == "LLM" && table.host.services { continue }
+    // WASI has no C function, so there the label grants nothing.
+    if label == "Unsafe" && (table.native.c_calls || table.wasi) {
+      for (name, index) in table.operations.iter() {
+        if name.starts_with("$c.") { ops = ops.insert(index) }
       }
-      let mut found = false
-      for (i, op) in imports(table).iter().enumerate() {
-        if op.0 == label {
-          found = true
-          ops = ops.insert(i + 3)
-        }
-      }
-      if found && label != "Console" { continue }
+      continue
     }
+    let mut found = false
+    for (i, op) in imports(table).iter().enumerate() {
+      if op.0 == label {
+        found = true
+        ops = ops.insert(i + 3)
+      }
+    }
+    if found && label != "Console" { continue }
     if label == "Console" {
       for i in 0..<3 { ops = ops.insert(i) }
     } else if let Some(index) = table.operations.get(label) {
@@ -222,16 +257,16 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyFixed(_) if table.library => return Ok(ir.Ty.Int),
     // Issue #657. An Int carries every width below 64 bits. Arithmetic is
     // selected from the source type, which checks the result.
-    Ty.TyFixed(w) if table.native_user && limits(w).is_some() => return Ok(ir.Ty.Int),
+    Ty.TyFixed(w) if table.language.numbers && limits(w).is_some() => return Ok(ir.Ty.Int),
     Ty.TyNarrow("F32") => return Ok(ir.Ty.F32),
-    Ty.TyNarrow(_) if table.library || table.bootstrap || table.native_user => return Ok(ir.Ty.F64),
-    Ty.TyFixed("U64") if table.bootstrap && !table.native_user => return Ok(ir.Ty.Int),
-    Ty.TyFixed("U64") if table.native_user => return match table.ids.get(U64) {
+    Ty.TyNarrow(_) if table.library || table.bootstrap || table.language.numbers => return Ok(ir.Ty.F64),
+    Ty.TyFixed("U64") if table.bootstrap && !table.language.numbers => return Ok(ir.Ty.Int),
+    Ty.TyFixed("U64") if table.language.numbers => return match table.ids.get(U64) {
       Some(i) => Ok(ir.Ty.Adt(i, [])),
       None => Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core prelude U64")),
     },
     Ty.TyF64 => return Ok(ir.Ty.F64),
-    Ty.TyNever if table.native_user => return Ok(ir.Ty.Never),
+    Ty.TyNever if table.language.diverging => return Ok(ir.Ty.Never),
     Ty.TyNamed("Tensor", args) if types.shape_size(t) > 0 => {
       let mut axes: Array[Int] = []
       for a in args[1..<args.len()] {
@@ -246,7 +281,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     // Removing the first item of the prelude's queue copies the rest. Only
     // the Wasm targets (ADR 0359) and native programs (ADR 0362) use it.
-    Ty.TyDeque(_) if !table.queues && !table.native_user => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
+    Ty.TyDeque(_) if !table.queues && !table.language.collections => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
@@ -397,7 +432,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
     for r in m.program.structs {
       if m.prefix + r.name.text != name { continue }
       // `moves` already checked every use; Core has no affine types.
-      if r.affine && !table.bootstrap {
+      if r.affine && !table.bootstrap && !table.language.records {
         return Err(resolve.problem("SHK-B001", resolve.Loc { file: m.file, start: r.name.span.start, end: r.name.span.end }, "unsupported Core record"))
       }
       for a in r.generics { params = params.push(named(m.file, a.name)) }
@@ -420,7 +455,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   }
   // The handles of the host provider are opaque to Core.
   let handle = if name == "@Mutex" { "Mutex" } else { name }
-  if table.bootstrap && ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle) {
+  if (table.bootstrap || table.language.tasks) && ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle) {
     let plain = name == "Mutex" || name == "Semaphore"
     let params = if plain { [] } else { [generated("T")] }
     let fs = if plain { [] } else { [field("value", 0)] }
@@ -429,17 +464,19 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, native: Bool, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, close_fields: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
   for home in order {
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { library, native_user: native, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  let mut table = Table { library, language: chosen.language, native: chosen.native, host: chosen.host, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  // Function types of fields take the numbers of this map, so it must already
+  // be the final table. Native counts from the services of the compiler, not
+  // from its own operations, and therefore rejects a field whose function
+  // performs a user effect (ADR 0367).
   let mut operations: Map[String, Int] = Map.new()
-  if bootstrap {
-    for (_, name) in imports(table) { operations = operations.insert(name, operations.len() + 3) }
-  }
+  for (_, name) in if chosen.host.services { host_operations() } else { imports(table) } { operations = operations.insert(name, operations.len() + 3) }
   for home in order {
     let m = g.modules[home]
     for op in m.program.operations { operations = operations.insert(op.name.text, operations.len() + 3) }
@@ -449,7 +486,7 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, n
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
   }
-  if native && g.records.contains_key(U64) { table = reserve(table, Ty.TyNamed(U64, [])) }
+  if chosen.language.numbers && g.records.contains_key(U64) { table = reserve(table, Ty.TyNamed(U64, [])) }
   for home in order {
     let m = g.modules[home]
     for r in m.program.structs {

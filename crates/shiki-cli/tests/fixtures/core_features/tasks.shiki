@@ -1,0 +1,15 @@
+// Channels suspend, so this needs `coroutines` as well.
+async fn produce(ch: Channel[Int]) -> Result[Unit, String] effects { Async } {
+  await Channel.send(ch, 20)?
+  await Channel.send(ch, 22)?
+  await Channel.close(ch)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let ch = await Channel.new[Int](2)?
+  await produce(ch)?
+  let a = await Channel.recv(ch)?
+  let b = await Channel.recv(ch)?
+  println(a.unwrap_or(0) + b.unwrap_or(0))
+  Ok(())
+}

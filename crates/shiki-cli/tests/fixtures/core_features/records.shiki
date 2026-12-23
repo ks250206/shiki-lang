@@ -1,0 +1,9 @@
+struct Size { width: Int = 3, height: Int = 4 }
+
+struct Even[T] { value: Int, extra: T, invariant value % 2 == 0 }
+
+fn main() effects { Console } {
+  let s = Size { width: 5, .. }
+  println(s.width * s.height)
+  println(Even { value: 8, extra: "x" }.value)
+}

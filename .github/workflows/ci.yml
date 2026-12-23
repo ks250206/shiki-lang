@@ -37,6 +37,7 @@ jobs:
       - run: python3 -B scripts/test_stage2_native.py
       - run: python3 -B scripts/test_bench_wasm.py
       - run: python3 -B scripts/test_native_coverage.py
+      - run: python3 -B scripts/test_core_parity.py
       - run: python3 -B scripts/test_cleanroom_e2e.py
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py

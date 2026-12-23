@@ -6,6 +6,7 @@
 同じ判定を使う。Core の wire 形式、Native Runtime ABI 3、Slot 3、
 Provider ABI は変更しない。物理 Slot の割り当て（#609）は下の
 「生存値と物理 Slot」と [ADR 0333](0333-native-slots-hybrid-ssa.md) の追補で定める。
+Wasm の値と資源の所有権は [ADR 0367](0367-wasm-core-lowering-and-ownership.md) で定める。
 
 ## 解析単位と辺
 
