@@ -90,10 +90,10 @@ Windows では `python` と `stage2.exe` を使う。Stage 2 を埋め込んだ 
 | `frame_init_bytes` | Slot の割り当て（#609） | `SHIKI_OPT_DISABLE=slot-compression` |
 | `frame_count` | フレームなしの呼び出し（#610） | `SHIKI_OPT_DISABLE=composite-calls` |
 | `opcode_count`、`sync_count`、`reload_count` | ディスパッチと Slot の同期（#611） | `SHIKI_NATIVE_OPT_DISABLE=value-ops,slot-sync` |
-| `alloc_count` | SROA（#615）、再利用（#617）、イテレータ（#658）、JSON（#661） | `SHIKI_OPT_DISABLE=escape-analysis`、`reuse`、`iterator-fusion` のどれか |
+| `alloc_count` | SROA（#615）、再利用（#617）、イテレータ（#658）、JSON（#661） | `SHIKI_OPT_DISABLE=escape-analysis` か `reuse`。イテレータと JSON は直接 lowering するので、切り替えはない |
 | `alloc_count` を伴わない `requests` | 固定長 ADT の単一確保（#606） | なし |
 | `retain_count`、`release_count` | 借用解析（#616） | `SHIKI_OPT_DISABLE=rc-elision` |
-| `cow_count`、`cow_bytes`、`copy_bytes` | コンテナからの取り出し（#659）、文字列（#660） | なし。前のコミットと比べる |
+| `cow_count`、`cow_bytes`、`copy_bytes` | コンテナからの取り出し（#659）、文字列（#660） | コンテナは `SHIKI_OPT_DISABLE=rc-elision`。文字列にはない |
 | `core_functions` | `std` か lowering の新しいインスタンス | `shiki build X --pipeline core --save-temps DIR` の `DIR/core.txt` を比べる |
 | `binary_bytes` だけ | C ランタイムか C コンパイラ | 報告と `budgets.json` の `cc` |
 

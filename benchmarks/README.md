@@ -90,10 +90,10 @@ To add a case, write the source and its exact output to `suite.json`, take the o
 | `frame_init_bytes` | Slot assignment (#609) | `SHIKI_OPT_DISABLE=slot-compression` |
 | `frame_count` | frameless calls (#610) | `SHIKI_OPT_DISABLE=composite-calls` |
 | `opcode_count`, `sync_count`, `reload_count` | dispatch and Slot traffic (#611) | `SHIKI_NATIVE_OPT_DISABLE=value-ops,slot-sync` |
-| `alloc_count` | SROA (#615), reuse (#617), iterators (#658), JSON (#661) | `SHIKI_OPT_DISABLE=escape-analysis`, `reuse` or `iterator-fusion` |
+| `alloc_count` | SROA (#615), reuse (#617), iterators (#658), JSON (#661) | `SHIKI_OPT_DISABLE=escape-analysis` or `reuse`. Iterators and JSON are lowered directly and have no switch |
 | `requests` without `alloc_count` | single allocation of fixed ADTs (#606) | none |
 | `retain_count`, `release_count` | borrow analysis (#616) | `SHIKI_OPT_DISABLE=rc-elision` |
-| `cow_count`, `cow_bytes`, `copy_bytes` | moves out of containers (#659), text (#660) | none. Compare with the previous commit |
+| `cow_count`, `cow_bytes`, `copy_bytes` | moves out of containers (#659), text (#660) | `SHIKI_OPT_DISABLE=rc-elision` for containers. Text has no switch |
 | `core_functions` | new instances in `std` or the lowering | `shiki build X --pipeline core --save-temps DIR`, then compare `DIR/core.txt` |
 | `binary_bytes` only | the C runtime or the C compiler | the `cc` in the report and in `budgets.json` |
 
