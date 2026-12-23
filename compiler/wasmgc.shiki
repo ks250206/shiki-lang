@@ -2805,14 +2805,16 @@ fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
     _ => {},
   }
   if deep {
-    // The bound may be too high after an index assignment. Measure the array
-    // before the limit decides.
+    // The array may exceed the limit before a shallow item comes, because the
+    // library builds arrays without the check. The bound may also be too high
+    // after an index assignment. Measure the array before the limit decides.
     let (b1, inner) = depth_fn(b, local_ty(b, item))
-    b = put(get(b1, item), [call(inner), i32c(1), I32_ADD, ltee(need), raw_get(w + 3), I32_GT_U, IF, raw_get(need), ltee(w + 3), i32c(if b.x.wasi { 10000 } else { VALUE_DEPTH_LIMIT }), I32_GT_U, IF])
+    b = put(get(b1, item), [call(inner), i32c(1), I32_ADD, ltee(need), raw_get(w + 3), I32_GT_U, IF, raw_get(need), lset(w + 3), END])
+    b = put(b, [raw_get(w + 3), i32c(if b.x.wasi { 10000 } else { VALUE_DEPTH_LIMIT }), I32_GT_U, IF])
     let (b2, exact) = buffer_helper(b, ty, false)
     let (b3, outer) = depth_fn(b2, ty)
     b = put(lget(b3, w), [raw_get(w + 1), call(exact), ltee(w), AS_NON_NULL, call(outer), ltee(w + 3)])
-    b = put(check_depth(b, d.span), [END, END])
+    b = put(check_depth(b, d.span), [END])
   }
   b
 }

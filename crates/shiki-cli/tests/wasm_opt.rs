@@ -7,13 +7,15 @@
 mod capture;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
+#[path = "selfhost_link/wasm_stage2.rs"]
+mod wasm_stage2;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::OnceLock,
     time::{Duration, Instant},
 };
+use wasm_stage2::{Route, direct, stage2};
 
 const TARGETS: [&str; 3] = ["wasm-gc", "wasm", "wasip2"];
 const PASSES: [&str; 4] = [
@@ -43,23 +45,6 @@ fn available() -> bool {
         eprintln!("Wasmtime or Node unavailable");
     }
     found
-}
-
-/// Stage 2 of this source tree, built once for the test process.
-fn stage2() -> &'static Path {
-    static STAGE: OnceLock<PathBuf> = OnceLock::new();
-    STAGE.get_or_init(|| {
-        // A static is never dropped, so the directory lies under `target`.
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wasm_opt");
-        fs::create_dir_all(&dir).unwrap();
-        let stage = dir.join("stage/app.exe");
-        let seed = dir.join("seed.exe");
-        if std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
-            stage1::build(&seed);
-        }
-        capture::stage2_or_capture(&seed, &stage);
-        stage
-    })
 }
 
 fn command(source: &Path, action: &str, target: &str, disabled: &str) -> Command {
@@ -98,8 +83,8 @@ fn parity(source: &Path, sets: &[&str]) -> Output {
             let expected = &expected;
             s.spawn(move || {
                 for disabled in sets {
-                    let out = command(source, "run", target, disabled).output().unwrap();
                     let case = format!("{name} on {target} without [{disabled}]");
+                    let out = direct(&mut command(source, "run", target, disabled), &case);
                     assert_eq!(text(&out.stderr), text(&expected.stderr), "{case}");
                     assert_eq!(text(&out.stdout), text(&expected.stdout), "{case}");
                     assert_eq!(out.status.code(), expected.status.code(), "{case}");
@@ -137,6 +122,19 @@ fn iterators() {
     fixture("iterators");
 }
 
+/// Bounds, directions and positions of what `next()` leaves.
+#[test]
+fn tails() {
+    fixture("tails");
+}
+
+/// Views that outlive a growing array, structural equality, and the floats
+/// that are not equal to themselves or differ only in their sign.
+#[test]
+fn values() {
+    fixture("values");
+}
+
 /// Programs that stop: the code, the position, the output before it, and
 /// what `defer` and `errdefer` print on the way out.
 #[test]
@@ -157,25 +155,115 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 34);
+    assert_eq!(count, 38);
 }
 
-/// Programs that `fuzz.py` of #652 made: arrays that alias, grow, change and
-/// leave their loops in every order.
+/// Generated programs that end without an error: arrays that alias, grow,
+/// change and leave their loops in every order. The ones that stop are among
+/// the traps.
 #[test]
 fn generated() {
     if !available() {
         return;
     }
     let off = PASSES.join(",");
+    let mut count = 0;
     for entry in fs::read_dir(fixtures().join("generated")).unwrap() {
-        parity(&entry.unwrap().path(), &["", &off]);
+        let path = entry.unwrap().path();
+        let out = parity(&path, &["", &off]);
+        assert_eq!(out.status.code(), Some(0), "{}: {out:?}", path.display());
+        assert!(!out.stdout.is_empty(), "{}", path.display());
+        count += 1;
     }
+    assert_eq!(count, 8);
+}
+
+/// The library builds an array without the check of ADR 0283, so an array can
+/// exceed the depth limit before the first `push`. That `push` stops even if
+/// its own item is shallow. An index assignment that removes the deep item
+/// does not. The limit of WASI is lower than that of the interpreter, so the
+/// reference is the module without the passes.
+#[test]
+fn a_shallow_push_finds_a_deep_array() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let program = |name: &str, depth: usize, body: &str| {
+        let path = tmp.path().join(format!("{name}{depth}.shiki"));
+        fs::write(
+            &path,
+            format!(
+                "enum Tree {{ Leaf, Node(Tree) }}\nfn main() effects {{ Console }} {{\n  \
+                 let mut t = Tree.Leaf\n  for _ in 1..<{depth} {{ t = Tree.Node(t) }}\n  \
+                 let mut xs = Array.from_fn(2, fn(i: Int) {{ if i == 1 {{ t }} else {{ Tree.Leaf }} }})\n  \
+                 println(\"built\")\n  for i in 0..<3 {{\n    {body}\n    println(i)\n  }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let off = PASSES.join(",");
+    let push = "xs = xs.push(Tree.Leaf)";
+    let replace = "xs[1] = Tree.Leaf\n    xs = xs.push(Tree.Leaf)";
+    for (target, limit) in [("wasm-gc", 100000), ("wasm", 10000), ("wasip2", 10000)] {
+        for (name, depth, body, stops) in [
+            ("push", limit, push, true),
+            ("push", limit - 1, push, false),
+            ("replace", limit, replace, false),
+        ] {
+            let path = program(name, depth, body);
+            let case = format!("{name} {depth} on {target}");
+            let [on, off] = ["", off.as_str()]
+                .map(|disabled| direct(&mut command(&path, "run", target, disabled), &case));
+            assert_eq!(text(&on.stderr), text(&off.stderr), "{case}");
+            assert_eq!(text(&on.stdout), text(&off.stdout), "{case}");
+            assert_eq!(on.status.code(), off.status.code(), "{case}");
+            assert_eq!(on.status.code(), Some(i32::from(stops)), "{case}: {on:?}");
+            let printed = if stops { "built\n" } else { "built\n0\n1\n2\n" };
+            assert_eq!(text(&on.stdout), printed, "{case}");
+            assert_eq!(
+                text(&on.stderr).contains(":8:") && text(&on.stderr).contains("error[SHK-R005]"),
+                stops,
+                "{case}: {on:?}"
+            );
+        }
+    }
+}
+
+/// `--pipeline core` also permits the Core emitter of the host. A record with
+/// a handoff must fail the tests of this file.
+#[test]
+fn a_handoff_is_not_a_direct_route() {
+    let record = |events: serde_json::Value| {
+        serde_json::json!({
+            "actualRoute": "core", "frontend": "stage2", "stage2": "external", "events": events,
+        })
+    };
+    let output = serde_json::json!({"by": "stage2", "event": "output"});
+    assert!(wasm_stage2::is_direct(&record(serde_json::json!([]))));
+    assert!(wasm_stage2::is_direct(&record(serde_json::json!([output]))));
+    for events in [
+        serde_json::json!([
+            {"by": "stage2", "event": "stage2_rejected"},
+            {"by": "stage2", "event": "handoff", "from": "stage2", "to": "host"},
+            {"by": "host", "event": "output"},
+        ]),
+        serde_json::json!([{"by": "stage2", "event": "handoff"}]),
+        serde_json::json!([{"by": "host", "event": "output"}]),
+    ] {
+        assert!(!wasm_stage2::is_direct(&record(events.clone())), "{events}");
+    }
+    let mut absent = record(serde_json::json!([]));
+    absent["stage2"] = "absent".into();
+    assert!(!wasm_stage2::is_direct(&absent));
 }
 
 /// The output of `source`, which must end within two minutes.
 fn soon(source: &Path, target: &str) -> String {
-    let mut child = command(source, "run", target, "")
+    let mut command = command(source, "run", target, "");
+    let route = Route::of(&mut command);
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -189,6 +277,7 @@ fn soon(source: &Path, target: &str) -> String {
         std::thread::sleep(Duration::from_millis(20));
     }
     let out = child.wait_with_output().unwrap();
+    route.assert_direct(&format!("{} on {target}", source.display()));
     assert!(
         out.status.success(),
         "{} on {target}: {out:?}",
@@ -257,11 +346,9 @@ fn each_pass_has_an_effect() {
     let tmp = tempfile::tempdir().unwrap();
     let build = |target: &str, disabled: &str| {
         let artifact = tmp.path().join("app.wasm");
-        let out = command(&fixtures().join("growth.shiki"), "build", target, disabled)
-            .arg("-o")
-            .arg(&artifact)
-            .output()
-            .unwrap();
+        let mut command = command(&fixtures().join("growth.shiki"), "build", target, disabled);
+        command.arg("-o").arg(&artifact);
+        let out = direct(&mut command, &format!("{target} [{disabled}]"));
         assert!(out.status.success(), "{target} [{disabled}]: {out:?}");
         fs::read(&artifact).unwrap()
     };

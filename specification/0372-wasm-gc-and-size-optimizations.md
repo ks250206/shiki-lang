@@ -40,7 +40,10 @@ the exact length: the web gives it away and copies again before the next write. 
 older value therefore never changes. The bounds check comes before the write,
 so a handler sees the old array. Webs that a handler still reads are not
 formed. The recursion depth of ADR 0283 is cached with the web instead of
-scanning all items for each `push`.
+scanning all items for each `push`. Every operation compares the cached depth
+with the limit, also after a shallow item, because `Array.from_fn` may return
+an array that is already too deep. The array is measured again before it stops
+the program.
 
 **`structured-control`.** Every edge between blocks went through a loop and a
 `br_table`. The emitter now nests blocks and loops along the dominator tree
@@ -66,16 +69,19 @@ code:
   now one closure over a position, and the position is a plain value. A
   traversal makes no closure for an item. `scan` and `intersperse` still make
   one or two, because they hold a value of any type, and `flat_map` makes one
-  for each outer item. What `next()` leaves keeps its count and its lazy
-  reverse. The budget of 65,536 closures stays, and a program that keeps more
-  still stops with `SHK-R005`.
+  for each outer item. The rest that `next()` leaves has the bound and the
+  direction of the interpreter's rest: `zip` pulls its left side no further,
+  and only a range or an array stays reversible. The budget of 65,536 closures
+  stays, and a program that keeps more still stops with `SHK-R005`.
 - **Environment names of WASI.** Each module compared 13 names byte by byte in
   3,570 bytes of code. A loop of 233 bytes and a table of 287 bytes replace it.
 - **Float printer of WASI.** Its 794 bytes are left out if nothing prints a
   float, like the exact decimal conversion before.
 
 `filter(f).rposition(g)` counted from the length before the filter and
-returned a wrong index since #643. It now returns the interpreter's.
+returned a wrong index since #643. It now collects the items first, like the
+interpreter. `rposition` of a range or an array still starts at the end and
+collects nothing.
 
 ## Measurements
 
@@ -121,7 +127,9 @@ case. `compile` is `engineCompile`, `cold` is `coldUncached`:
 Loops that the suite does not contain, 8 processes per compiler in alternating
 order. Each program repeats `work` in one instance, so `chain` has only 200
 items here: with 5,000 the old module reaches the closure limit after a few
-calls, and the new one does not. `cold` is the whole Wasmtime process:
+calls, and the new one does not. `cold` is the whole Wasmtime process. The
+review fixes changed only the size of `chain`, so its sizes and run times were
+measured again, with 20 processes. All build times are from before the fixes:
 
 | Program | Target | Bytes | gzip | build | cold | first run | steady |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -131,8 +139,8 @@ calls, and the new one does not. `cold` is the whole Wasmtime process:
 | append | `wasm` | 8,837 → 4,602 | 2,597 → 1,945 | 44.55 → 43.60 | 38.35 → 20.35 | – | – |
 | update | `wasm-gc` | 2,989 → 2,516 | 1,391 → 1,271 | 2779.61 → 3092.62 | – | 16.446 → 0.394 | 8.453 → 0.042 |
 | update | `wasm` | 16,385 → 11,332 | 4,307 → 3,479 | 2890.98 → 3124.76 | 36.16 → 25.65 | – | – |
-| chain | `wasm-gc` | 17,475 → 17,606 | 5,283 → 5,339 | 2618.00 → 2949.64 | – | 1.215 → 1.114 | 0.122 → 0.091 |
-| chain | `wasm` | 51,404 → 45,763 | 10,135 → 9,329 | 2601.46 → 2889.33 | 31.29 → 32.84 | – | – |
+| chain | `wasm-gc` | 17,475 → 18,132 | 5,283 → 5,436 | 2618.00 → 2949.64 | – | 1.209 → 1.133 | 0.123 → 0.093 |
+| chain | `wasm` | 51,404 → 47,076 | 10,135 → 9,546 | 2601.46 → 2889.33 | 28.08 → 27.18 | – | – |
 | matrix | `wasm-gc` | 2,231 → 1,543 | 984 → 815 | 49.82 → 51.56 | – | 2.742 → 0.623 | 1.028 → 0.081 |
 | matrix | `wasm` | 17,241 → 11,306 | 4,004 → 3,378 | 54.93 → 55.03 | 20.22 → 18.80 | – | – |
 
@@ -153,7 +161,7 @@ time on `wasm-gc`. `chain` has 5,000 items:
 | push | 941 / 5,468, 0.120 | 803 / 5,330, 258.279 | 1,079 / 5,606, 0.166 | 1,147 / 7,140, 0.119 | 987 / 5,514, 0.116 | 1,208 / 7,201, 259.996 |
 | append | 792 / 4,602, 0.357 | 651 / 4,461, 18.669 | 874 / 4,684, 0.370 | 862 / 5,036, 0.358 | 804 / 4,614, 0.355 | 821 / 4,995, 18.724 |
 | update | 2,516 / 11,332, 0.038 | 2,357 / 11,173, 6.974 | 2,941 / 11,757, 0.067 | 2,690 / 12,241, 0.036 | 2,537 / 11,353, 0.035 | 2,989 / 12,540, 6.492 |
-| chain | 17,606 / 45,721, 1.206 | 17,402 / 45,517, 4.913 | 20,078 / 48,193, 1.462 | 18,208 / 48,580, 1.237 | 18,098 / 46,949, 1.216 | 21,003 / 52,111, 5.241 |
+| chain | 18,132 / 47,034, 1.239 | 17,928 / 46,830, 4.746 | 20,742 / 49,644, 1.461 | 18,734 / 49,893, 1.241 | 18,624 / 48,262, 1.227 | 21,667 / 53,562, 4.951 |
 | matrix | 1,543 / 11,306, 0.082 | 1,429 / 11,192, 0.760 | 1,793 / 11,556, 0.231 | 1,830 / 13,056, 0.089 | 1,784 / 12,281, 0.095 | 2,231 / 14,191, 1.041 |
 
 - `array-growth` makes a module larger, by 114 to 782 bytes in these programs.
@@ -197,10 +205,15 @@ time on `wasm-gc`. `chain` has 5,000 items:
 
 [wasm_opt.rs](../crates/shiki-cli/tests/wasm_opt.rs) runs each program on the
 three targets and compares every byte, the status and the diagnostic with the
-interpreter. Three fixtures cover aliases of growing arrays, control flow with
-trait objects, and every iterator stage. They run with all passes, without
-each one, without the four, and without any Core pass. 34 programs that stop
-with an error, and eight generated programs that mix aliases, loops, early
-exits and `defer`, run with and without the four.
-Two tests keep an append loop of 1,000,000 items and a traversal of 200,000
-items possible.
+interpreter. Five fixtures cover aliases of growing arrays, control flow with
+trait objects, every iterator stage, the rests of `next()`, and views, equality
+and special floats. They run with all passes, without each one, without the
+four, and without any Core pass. 38 programs that stop with an error, and eight
+generated programs that mix aliases, loops, early exits and `defer`, run with
+and without the four. One test pushes shallow items to an array at the depth
+limit of each target. Two tests keep an append loop of 1,000,000 items and a
+traversal of 200,000 items possible.
+
+Each run in `wasm_opt.rs` and `wasm_compute.rs` also checks its route record.
+`--pipeline core` permits the Core emitter of the host, so a test fails if
+Stage 2 handed the program over.
