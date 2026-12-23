@@ -4,7 +4,7 @@ use crate::value::{Key, Pipeline, Source, Stage, Value, ValueMap};
 use shiki_syntax::{Diagnostic, Dtype, Literal, Span, Width};
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -1101,6 +1101,17 @@ fn groups(groups: Vec<(Value, Vec<Value>)>, span: Span) -> Result<Value, Diagnos
     Value::array(out, span)
 }
 
+/// Every group of `group_by` in key order, items in input order (ADR 0359).
+#[allow(clippy::mutable_key_type)] // see `unique`
+fn group_map(all: BTreeMap<Key, Vec<Value>>, span: Span) -> Result<Value, Diagnostic> {
+    let mut map = ValueMap::with_capacity(all.len());
+    for (key, items) in all {
+        map.insert(key, Value::array(items, span)?);
+    }
+    let depth = Value::depth(map.raw_values(), span)?;
+    Ok(Value::Map(Arc::new(map), depth))
+}
+
 fn parts(yes: Vec<Value>, no: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
     let pair = vec![Value::array(yes, span)?, Value::array(no, span)?];
     Value::variant(shiki_syntax::TUPLE, pair, span)
@@ -1900,6 +1911,9 @@ pub trait Operations: Sized {
             (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), op) => {
                 crate::basics::number(&base, *x, op, args, span)?
             }
+            (Value::Lit(Literal::Int(x)), "then") => {
+                Value::Lit(Literal::Int(if *x == 0 { args[0].integer() } else { *x }))
+            }
             (Value::Lit(Literal::Int(x)), "abs" | "min" | "max" | "pow") => {
                 crate::basics::integer(*x, op, args, span)?
             }
@@ -2224,6 +2238,18 @@ pub trait Operations: Sized {
                     Value::array(items, span)?
                 }
             },
+            // Stable: equal elements keep their order (ADR 0359).
+            (Value::Array(xs, _), "sorted_desc") => {
+                let mut items = xs.to_vec();
+                if items.iter().any(crate::hooks::hooked) {
+                    items = sort_by(&items, |a, b| {
+                        crate::hooks::compare(self, b, a, span).map(|o| o as i64)
+                    })?;
+                } else {
+                    items.sort_by(|a, b| order(b, a));
+                }
+                Value::array(items, span)?
+            }
             (Value::Array(xs, _), "sort_by_key") => {
                 let mut pairs = Vec::with_capacity(xs.len());
                 for i in 0..xs.len() {
@@ -2282,6 +2308,19 @@ pub trait Operations: Sized {
                     group(&mut runs, key, item);
                 }
                 groups(runs, span)?
+            }
+            (Value::Array(xs, _), "group_by") => {
+                #[allow(clippy::mutable_key_type)] // see `unique`
+                let mut all = BTreeMap::new();
+                for i in 0..xs.len() {
+                    let item = xs.item(i);
+                    let key = self.apply(&args[0], vec![item.clone()], span)?;
+                    all.entry(Key::into_key(key))
+                        .or_insert_with(Vec::new)
+                        .push(item);
+                    self.check_comptime_len(all.len(), span)?;
+                }
+                group_map(all, span)?
             }
             (Value::Array(xs, _), "top_k" | "bottom_k" | "top_k_by_key" | "bottom_k_by_key") => {
                 // A negative k fails like take; k = 0 calls no key function.
@@ -2786,7 +2825,7 @@ pub trait Operations: Sized {
                 })?;
                 Value::Map(Arc::new(map), 1)
             }
-            (Value::Iterator(p, _), "to_sorted_map") => {
+            (Value::Iterator(p, _), "to_map" | "to_sorted_map") => {
                 let mut map = ValueMap::new();
                 let mut depth = 1usize;
                 let mut overwritten = false;
@@ -2906,6 +2945,19 @@ pub trait Operations: Sized {
                     Ok(false)
                 })?;
                 groups(runs, span)?
+            }
+            (Value::Iterator(p, _), "group_by") => {
+                #[allow(clippy::mutable_key_type)] // see `unique`
+                let mut all = BTreeMap::new();
+                self.traverse(p, span, |vm, v| {
+                    let key = vm.apply(&args[0], vec![v.clone()], span)?;
+                    all.entry(Key::into_key(key))
+                        .or_insert_with(Vec::new)
+                        .push(v);
+                    vm.check_comptime_len(all.len(), span)?;
+                    Ok(false)
+                })?;
+                group_map(all, span)?
             }
             (Value::Iterator(p, _), "top_k" | "bottom_k" | "top_k_by_key" | "bottom_k_by_key") => {
                 // A single pass keeping k elements; k = 0 reads no input.

@@ -150,10 +150,12 @@ intrinsics! {
     StrBytes = "str.bytes"(String, Int, Int) -> String, alloc;
     StrUpper = "str.upper"(String) -> String, alloc;
     StrLower = "str.lower"(String) -> String, alloc;
-    // Structural equality, the total order of `Map` and `Set` keys, and the
+    // Structural equality, the total order by declaration, that of `Map` and
+    // `Set` keys by the names of variants and fields (ADR 0104), and the
     // top-level text of `print` for any value without functions.
     ValueEq = "value.eq"(Any, Any) -> Bool;
     ValueCmp = "value.cmp"(Any, Any) -> Int;
+    ValueKey = "value.key"(Any, Any) -> Int;
     ValueText = "value.text"(Any) -> String, alloc;
     // Whether a container holding the operand, one level deeper, stays
     // within `VALUE_DEPTH_LIMIT` (`SHK-R005`), for any type: a function
@@ -324,15 +326,27 @@ impl Intrinsic {
 /// Whether `t` contains a function, environment or trait object, which
 /// `value.eq`, `value.cmp` and `value.text` do not accept. `adts` gives
 /// the field types of ADT instances.
+///
+/// `path` holds the declarations around `t`. The fields of one that contains
+/// itself at other arguments, such as `Nest[Array[T]]`, are already being
+/// checked, so only the arguments are new. Its instances have no end.
 pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
-    fn go(adts: &[super::Adt], t: &IrTy, seen: &mut Vec<IrTy>) -> bool {
+    fn go(
+        adts: &[super::Adt],
+        t: &IrTy,
+        seen: &mut Vec<IrTy>,
+        path: &mut Vec<super::AdtId>,
+    ) -> bool {
         match t {
             IrTy::Function(..) | IrTy::Environment(_) | IrTy::Dyn(..) | IrTy::Param(_) => true,
             IrTy::Never => true,
-            IrTy::Array(e) | IrTy::Slice(e) => go(adts, e, seen),
+            IrTy::Array(e) | IrTy::Slice(e) => go(adts, e, seen, path),
             IrTy::Adt(id, args) => {
                 if seen.contains(t) {
                     return false;
+                }
+                if path.contains(id) {
+                    return args.iter().any(|t| go(adts, t, seen, path));
                 }
                 seen.push(t.clone());
                 let Some(adt) = adts.get(id.0) else {
@@ -342,14 +356,17 @@ pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
                     super::Shape::Record(fs) => fs.iter().collect(),
                     super::Shape::Enum(vs) => vs.iter().flat_map(|(_, fs)| fs).collect(),
                 };
-                fields
+                path.push(*id);
+                let found = fields
                     .into_iter()
-                    .any(|f| go(adts, &super::subst(&f.ty, args), seen))
+                    .any(|f| go(adts, &super::subst(&f.ty, args), seen, path));
+                path.pop();
+                found
             }
             _ => false,
         }
     }
-    go(adts, t, &mut vec![])
+    go(adts, t, &mut vec![], &mut vec![])
 }
 
 impl Intrinsic {
@@ -373,6 +390,7 @@ impl Intrinsic {
                 | ValueText
                 | ValueEq
                 | ValueCmp
+                | ValueKey
                 | ValueNests
                 | TrapText
                 | StrBytes

@@ -60,7 +60,7 @@ Shiki は、MoonBit に着想を得た静的型付き・式指向の汎用言語
 - コメント: `//` 行コメント、`/* ... */` 入れ子可能、`///` ドキュメント。文字列中ではコメント開始を認識しない。
 - 文の区切り: 括弧外の改行または semicolon。行が文法的に継続を要求する場合は改行を無視する。後置呼び出し等の改行曖昧性を避けるため、formatter が正規形を生成する。ブロック末尾のセミコロンなし式が値。セミコロン付き式は Unit を返す。効果を持たない式（`xs.push(1)`、`a + b`、純粋な関数の呼び出しなど）を文として値を捨てると `SHK-T015` で、`Unit` を返す呼び出し、効果を持つ呼び出し、宣言済みの関数とメソッドの呼び出しは対象外（[ADR 0122](specification/0122-discarded-values.md)）。
 - リテラル: 10/2/8/16 進整数、桁区切り underscore、指数付き浮動小数点、型サフィックス（例 `42i64`, `1.0f32`, `1.0bf16`）、bool、UTF-8 String、Unicode scalar Char、Byte、raw string、バイト列。デフォルト整数 Int、浮動 F64（文脈型がある場合はその型）。範囲外リテラルはエラー。
-- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。`"""..."""` は改行を含められる複数行文字列で、開始直後の改行、終わりの `"""` だけの行、共通の字下げを除く。`r"..."`、`r#"..."#`（`#` は 0〜255 個）はエスケープを処理しない生文字列で、`r"""..."""` は複数行の生文字列（[ADR 0099](specification/0099-syntax-completion.md)）。文字列補間 `f"{expr}"` の各式は左から一度ずつ評価し、表示形式を指定できる。波括弧は `{{` と `}}` で表す（[ADR 0318](specification/0318-string-interpolation.md)）。
+- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。`"""..."""` は改行を含められる複数行文字列で、開始直後の改行、終わりの `"""` だけの行、共通の字下げを除く。`r"..."`、`r#"..."#`（`#` は 0〜255 個）はエスケープを処理しない生文字列で、`r"""..."""` は複数行の生文字列（[ADR 0099](specification/0099-syntax-completion.md)）。文字列補間 `f"{expr}"` の各式は左から一度ずつ評価し、表示形式を指定できる。波括弧は `{{` と `}}` で表す（[ADR 0318](specification/0318-string-interpolation.md)）。書式は基数、または幅・桁区切り `,`・精度をこの順に並べたもの（`{x:>12,.2}`、[ADR 0359](specification/0359-practical-syntax-and-stdlib-additions.md)）。
 - ラベル: `'名前` は `for`・`while`・`loop` に付けるラベルで、`'a'` のように 1 文字の後に `'` が続く場合は Char。
 - 可視性: private が既定、`pub` を明示。トップレベル実行文は Notebook / REPL に限定。
 - 識別子規約: 型・コンストラクタ UpperCamelCase、値・モジュール snake_case（lint で検査）。
@@ -625,7 +625,7 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 ### 9.1 レイヤー
 
-Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。並べ替えの補助として、配列の `binary_search`・`binary_search_by_key`（最も左の一致か挿入位置を `Result[Int, Int]` で返す）、配列とイテレータの `partition`・`group_by_key`・`top_k`・`bottom_k`（二分ヒープで O(n log k)）とその `_by_key` 版を持つ。`sort_by_key` などのキーにはタプルと `std.order.Reverse` を使え、`(a, order.Reverse(b))` で複数キー・降順に並べる（[ADR 0091](specification/0091-sorting-helpers.md)）。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
+Edition 2026 で標準の文字列メソッド、失敗を Option で返す Int 演算、Array・Map・Set・Iterator・Option・Result のメソッドを型検査器と共通の定義から公開する。並べ替えの補助として、配列の `binary_search`・`binary_search_by_key`（最も左の一致か挿入位置を `Result[Int, Int]` で返す）、配列とイテレータの `partition`・`group_by_key`・`top_k`・`bottom_k`（二分ヒープで O(n log k)）とその `_by_key` 版を持つ。`sort_by_key` などのキーにはタプルと `std.order.Reverse` を使え、`(a, order.Reverse(b))` で複数キー・降順に並べる（[ADR 0091](specification/0091-sorting-helpers.md)）。`group_by(f)` は離れた要素も含めて `Map[K, Array[T]]` にまとめ、隣り合う要素だけをまとめる `group_by_key` と区別する。`sorted_desc`、組のイテレータの `to_map`、比較の結果をつなぐ `Int.then`、`Deque.from(配列)` は [ADR 0359](specification/0359-practical-syntax-and-stdlib-additions.md) に従う。`shiki compat --against edition.json` は指定された基準にあるメソッドの削除や型変更を診断する。
 
 core/prelude は小さく、OS 非依存。std は公式汎用機能、science/AI/SQL/GPU 等の重量級機能は同じ公式エコシステムの feature-gated packages に置ける。API の有無は target capability に基づく。下記名前空間は公開 API の目標であり、すべてが単一バイナリに組み込まれるという意味ではない。
 
@@ -1018,6 +1018,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0346](specification/0346-std-plot-scene-ir-and-export.md) | 論文図の Scene 中間表現と出力形式 |
 | [ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md) | 材料モジュールの段階廃止と shiki-ext への移行 |
 | [ADR 0348](specification/0348-liveness-and-ownership.md) | 通常呼び出し・末尾ループ・継続・中断の生存値と所有権 |
+
+### 実用検証（#654）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0359](specification/0359-practical-syntax-and-stdlib-additions.md) | 実用で不足する小さな構文と標準 API |
 
 ## 15. 保留事項
 

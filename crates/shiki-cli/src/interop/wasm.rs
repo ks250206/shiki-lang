@@ -28,6 +28,7 @@ pub fn collection_prelude(trees: bool) -> String {
                     | "WgMap"
                     | "WgSet"
                     | "intrinsic_value_cmp"
+                    | "intrinsic_value_key"
                     | "height"
                     | "size"
                     | "node"

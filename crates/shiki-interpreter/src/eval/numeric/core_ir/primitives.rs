@@ -260,6 +260,7 @@ pub(super) fn run(
         }
         ValueEq => boolean(a == &args[1]),
         ValueCmp => int(crate::operations::order(a, &args[1]) as i64),
+        ValueKey => int(crate::hooks::structural(a, &args[1]) as i64),
         ValueText => text(a.to_string()),
         ValueNests => boolean(a.shallow_depth() < crate::value::VALUE_DEPTH_LIMIT),
         TrapText => {

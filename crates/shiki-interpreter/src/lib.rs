@@ -72,6 +72,7 @@ pub use hooks::{is_hook, qualified as is_qualified};
 mod atomic;
 mod byte_storage;
 pub mod bytes;
+mod method_checks;
 mod operations;
 mod ownership;
 mod parallel;
@@ -92,6 +93,7 @@ mod uniqueness;
 pub use uniqueness::{CopyNote, CopyReason};
 
 pub use check::{Checked, Hole, handler_shape, inspect, worker_body};
+pub use method_checks::explain_map_loops;
 pub use parallel_check::{check, collect_diagnostics, diagnostics};
 pub use types::{Markers, Ty, display_name};
 mod graph;

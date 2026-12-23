@@ -23,7 +23,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
-| `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W009`) and auto-formatting |
+| `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W010`) and auto-formatting |
 | `shiki doc [PATH] [--format json]` | Generate Markdown/JSON API documentation (`pub` items & associated constants) |
 | `shiki repl` / `shiki lsp` / `shiki mcp` | Interactive REPL, Language Server, and Model Context Protocol server |
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
@@ -289,7 +289,7 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 | `SHK-K001`–`K003` | Dependent equality proof kernel (`shiki kernel`) and axiom/certificate checks |
 | `SHK-R001`–`R012` | Runtime traps: overflow, div-by-zero, assertions/contracts, call/value depth (`R005`), I/O, index bounds and missing Map keys in updates (`R007`), task cancellation, `Err`/`None` from `main` (`R011`), `panic`/`todo`/`unreachable` (`R012`) |
 | `SHK-B001`–`B005` | Backend unsupported ops, toolchain errors, compat diffs, `--explain` direct-path (`B004`) and copy-elision (`B005`) notes |
-| `SHK-W001`–`W009` | `shiki lint` warnings |
+| `SHK-W001`–`W010` | `shiki lint` warnings |
 
 ## Exit Codes & Environment Variables
 

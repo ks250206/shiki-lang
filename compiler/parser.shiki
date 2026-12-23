@@ -3534,7 +3534,7 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
     if p.const_names.contains(owner) || member == "zero" && (owner == "Int" || owner == "F64") {
       return n
     }
-    if unqualified && owner == "Deque" && member == "from" && i + 2 < b && p.w[i + 2] == "[" {
+    if unqualified && owner == "Deque" && member == "from" && i + 2 < b && (p.w[i + 2] == "[" || p.w[i + 2] == "(") && !p.declared.contains(owner) {
       return Name { text: "Deque.from", span: span(p, a, i + 2) }
     }
     let static_call = ["default", "parse", "from", "try_from", "from_bytes", "from_bits", "byte_len"].contains(member) && !["Set", "Map", "SortedMap", "SortedSet"].contains(owner) && !(owner == "F64" && member == "from_bits")
