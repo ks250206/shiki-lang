@@ -32,10 +32,18 @@ pub fn release() {
 pub struct Turn(());
 
 impl Turn {
-    /// For a thread that may wait: another start of a process can take long.
-    pub fn wait() -> Self {
+    /// Only for a thread that its caller leaves at the deadline, as the start
+    /// of a helper has: another start of a process can take long.
+    pub(super) fn wait() -> Self {
         while !acquire(Duration::from_secs(60)) {}
         Self(())
+    }
+
+    /// Does not wait. A caller with a deadline or a cancellation of its own
+    /// asks again until then.
+    pub fn try_now() -> Option<Self> {
+        // Not `then_some`: dropping an unused guard would free the lock.
+        acquire(Duration::ZERO).then(|| Self(()))
     }
 }
 
@@ -56,6 +64,9 @@ mod tests {
         let other = || std::thread::spawn(|| acquire(Duration::from_millis(20)));
         assert!(!other().join().unwrap());
         assert!(!other().join().unwrap());
+        assert!(Turn::try_now().is_none());
+        // The failed attempt did not free it.
+        assert!(Turn::try_now().is_none());
         let waiting = std::thread::spawn(|| {
             let got = acquire(Duration::from_secs(20));
             release();
@@ -63,6 +74,7 @@ mod tests {
         });
         drop(turn);
         assert!(waiting.join().unwrap());
+        drop(Turn::try_now().unwrap());
         drop(Turn::wait());
     }
 }
