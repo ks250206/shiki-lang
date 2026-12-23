@@ -75,6 +75,8 @@ Two features read or write WIT, and they support different types.
 | WIT | Shiki |
 | --- | --- |
 | `s64`, `f64`, `f32`, `bool`, `char`, `string` | `Int`, `F64`, `F32`, `Bool`, `Char`, `String` |
+| `u8`, `u16`, `u32`, `u64` | `U8`, `U16`, `U32`, `U64` |
+| `s8`, `s16`, `s32` | `I8`, `I16`, `I32` |
 | `list<T>` | `Array[T]` |
 | `option<T>`, including `option<option<T>>` | `Option[T]`, including `Option[Option[T]]` |
 | `tuple<A, B, …>` with 2 to 12 elements | `(A, B, …)` |
@@ -85,6 +87,10 @@ Two features read or write WIT, and they support different types.
 | `type alias = T` | The type behind the alias |
 
 A `variant` case with several values carries one tuple, as it does in WIT. For example, `pair(tuple<s64, f32>)` becomes `Pair((Int, F32))`. If a function returns `result<s64, string>`, the generated function returns `Result[Result[Int, String], String]`. The outer `Err` reports a missing grant or a failed call. The inner `Err` is the error the guest returned.
+
+There is no implicit conversion between integer types. If you write `Wit.call` yourself and pass an `Int` for a `u8`, the call returns an outer `Err` with `WIT type mismatch`, even if the value would fit. Pass `5u8`, or convert with `to_u8()`. If a guest returns a flat value with bits above the declared width, those bits are dropped, as the Canonical ABI requires. For a `u8`, `0x100` becomes `0`.
+
+A WIT type whose name would hide a Shiki number type gets a `Wit` prefix. For example, `record i32` becomes `WitI32`, because `s32` is already `I32`.
 
 Only finite `f32` and `f64` values can cross the boundary. NaN and infinities produce an outer `Err`.
 
@@ -129,13 +135,12 @@ An imported interface can supply types, but no functions. As with exported inter
 | `pub enum`, even without arguments | `variant` |
 | `pub newtype` | `record` with a `value` field |
 
-The [target reference](../../reference/targets/) lists the requirements for exported functions. `wit-bindings` can reject WIT that Shiki generated, because it supports fewer types. For example, you can export a function that takes `U8`, but you cannot call it through `Wit.call`.
+The [target reference](../../reference/targets/) lists the requirements for exported functions. `wit-bindings` accepts every type in this table, but the output of `--target component` usually needs [another host](#implementations-you-can-call).
 
 ### Not supported
 
 | Item | Importing | Generating |
 | --- | --- | --- |
-| Fixed-width integers `u8` to `u64` and `s8` to `s32` | No | Yes |
 | `flags` | No | Never emitted; `EnumSet` cannot be exported |
 | `resource`, `own<T>`, `borrow<T>` | No | Never emitted |
 | Runtime `import` | No | Never emitted |
@@ -143,7 +148,7 @@ The [target reference](../../reference/targets/) lists the requirements for expo
 | `async` functions, `stream`, `future`, `error-context` | No | Never emitted |
 | Implementing an existing WIT file | N/A | No; WIT always comes from the Shiki code |
 
-If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT type U8` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
+If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT flags in Wit.call` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
 
 ### Implementations you can call
 

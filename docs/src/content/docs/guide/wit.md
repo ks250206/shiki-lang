@@ -75,6 +75,8 @@ WIT を扱う機能は2つあり、対応する型が異なります。
 | WIT | Shiki |
 | --- | --- |
 | `s64`, `f64`, `f32`, `bool`, `char`, `string` | `Int`, `F64`, `F32`, `Bool`, `Char`, `String` |
+| `u8`, `u16`, `u32`, `u64` | `U8`, `U16`, `U32`, `U64` |
+| `s8`, `s16`, `s32` | `I8`, `I16`, `I32` |
 | `list<T>` | `Array[T]` |
 | `option<T>`（`option<option<T>>` も可） | `Option[T]`（`Option[Option[T]]`） |
 | 2〜12要素の `tuple<A, B, …>` | `(A, B, …)` |
@@ -85,6 +87,10 @@ WIT を扱う機能は2つあり、対応する型が異なります。
 | `type 別名 = T` | 別名を展開した型 |
 
 `variant` のケースに複数の値があるときは、WIT と同じく1個のタプルとして渡します。たとえば `pair(tuple<s64, f32>)` は `Pair((Int, F32))` です。関数が `result<s64, string>` を返す場合、生成した関数の型は `Result[Result[Int, String], String]` になります。外側の `Err` は許可の不足や実行の失敗、内側の `Err` はゲストが返したエラーです。
+
+整数型どうしの暗黙の変換はありません。`Wit.call` を直接書いて `u8` の引数に `Int` を渡すと、値が範囲内でも `WIT type mismatch` という外側の `Err` になります。`5u8` と書くか、`to_u8()` で変換してください。ゲストが宣言より上位のビットを含む値を直接返した場合は、Canonical ABI の規則どおり上位のビットを捨てます。`u8` なら `0x100` は `0` です。
+
+Shiki の数値型と同じ名前になる WIT の型には `Wit` を付けます。たとえば `s32` が `I32` になるため、`record i32` は `WitI32` になります。
 
 `f32` と `f64` は有限の値だけを受け渡せます。NaN や無限大は外側の `Err` になります。
 
@@ -129,13 +135,12 @@ interface の import は、型だけを提供するものに対応していま�
 | `pub enum`（引数のないものも含む） | `variant` |
 | `pub newtype` | `value` フィールドを持つ `record` |
 
-公開する関数や型の条件は[ライブラリとして公開する手順](../interop/)を参照してください。生成側が出力した WIT でも、取り込み側が対応しない型を含むと `wit-bindings` は失敗します。たとえば `U8` を引数に取る関数は公開できますが、`Wit.call` からは呼べません。
+公開する関数や型の条件は[ライブラリとして公開する手順](../interop/)を参照してください。この表の型はすべて `wit-bindings` で取り込めます。ただし、`--target component` の出力の実行には、多くの場合[別のホスト](#呼び出せる実装)が必要です。
 
 ### 対応していないもの
 
 | 項目 | 取り込み側 | 生成側 |
 | --- | --- | --- |
-| 固定幅整数 `u8`〜`u64`, `s8`〜`s32` | 非対応 | 対応 |
 | `flags` | 非対応 | 出力しない（`EnumSet` は公開できない） |
 | `resource`, `own<T>`, `borrow<T>` | 非対応 | 出力しない |
 | 実行時の `import` | 非対応 | 出力しない |
@@ -143,7 +148,7 @@ interface の import は、型だけを提供するものに対応していま�
 | `async` の関数、`stream`, `future`, `error-context` | 非対応 | 出力しない |
 | 用意した WIT に合わせた実装の生成 | ― | 非対応。WIT は常に Shiki のコードから作る |
 
-`wit-bindings` は対応していない定義を見つけると、`unsupported WIT type U8` や `WIT imports are not supported` などのメッセージをファイル名・行・列とともに表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
+`wit-bindings` は対応していない定義を見つけると、`unsupported WIT flags in Wit.call` や `WIT imports are not supported` などのメッセージをファイル名・行・列とともに表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
 
 ### 呼び出せる実装
 

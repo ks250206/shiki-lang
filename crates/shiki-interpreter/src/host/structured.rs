@@ -242,7 +242,7 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
             }
             json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
         }
-        Shape::F32 | Shape::Unit | Shape::Result(..) => {
+        Shape::F32 | Shape::Fixed(_) | Shape::Unit | Shape::Result(..) => {
             unreachable!("WIT-only shape in structured output")
         }
     }

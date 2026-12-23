@@ -6,7 +6,7 @@ use crate::{
 };
 #[cfg(not(target_family = "wasm"))]
 use shiki_syntax::Literal;
-use shiki_syntax::{Diagnostic, Fallible, Name, Numeric, Span, TUPLE};
+use shiki_syntax::{Diagnostic, Fallible, Name, Numeric, Span, TUPLE, Width};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn attach_unit(shape: &mut Shape, unit: UnitSpec) {
@@ -56,8 +56,9 @@ pub(crate) struct Schema<'p> {
     pub params: &'p [(Name, Name)],
     /// Only encoded: a record with an invariant holds checked values.
     pub encode: bool,
-    /// WIT boundary schema: permits WIT-specific shapes (`F32`, `Unit`,
-    /// `Result[T, E]`, nested `Option[Option[T]]`).
+    /// WIT boundary schema: permits WIT-specific shapes (`F32`, the
+    /// fixed-width integers up to 64 bits, `Unit`, `Result[T, E]`, nested
+    /// `Option[Option[T]]`).
     pub wit: bool,
     /// The nominal types being built, outermost first.
     building: Vec<String>,
@@ -159,6 +160,8 @@ impl Globals<'_> {
             Ty::Bool => Shape::Bool,
             Ty::F64 => Shape::Float,
             Ty::Narrow(shiki_syntax::Dtype::F32) if cx.wit => Shape::F32,
+            // WIT has no 128-bit integers.
+            Ty::Fixed(w) if cx.wit && !matches!(w, Width::I128 | Width::U128) => Shape::Fixed(*w),
             Ty::Char => Shape::Char,
             Ty::String => Shape::Text,
             Ty::Unit if cx.wit => Shape::Unit,
@@ -654,6 +657,7 @@ impl Shape {
             // The program defines `codec_ref` for its named shapes (ADR 0204).
             Self::Ref(r) => format!("Ref(codec_ref({:?}))", r.name),
             Self::F32 => "F32".into(),
+            Self::Fixed(w) => format!("Fixed(shiki_syntax::Width::{w:?})"),
             Self::Unit => "Unit".into(),
             Self::Result(ok, err) => format!(
                 "Result(Box::new({}),Box::new({}))",
@@ -1094,7 +1098,7 @@ impl Shape {
                 js_list(variants, |v| js_text(crate::codec::short(v))),
                 value.javascript(function)
             ),
-            Self::F32 | Self::Unit | Self::Result(..) => {
+            Self::F32 | Self::Fixed(_) | Self::Unit | Self::Result(..) => {
                 unreachable!("WIT-only shape in JavaScript codec")
             }
         }

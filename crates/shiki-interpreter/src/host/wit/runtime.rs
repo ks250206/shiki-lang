@@ -2,7 +2,7 @@
 //! Lower and lift through the same field offsets, even for flat calls.
 use super::interface::{Function, Kind, Layout};
 use super::{Control, LIMIT, Result, Shape, Value};
-use shiki_syntax::{Dtype, Literal, Span, TUPLE};
+use shiki_syntax::{Dtype, Fixed, Literal, Span, TUPLE, Width};
 use std::collections::BTreeMap;
 use wasmi::{
     Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Val,
@@ -23,6 +23,51 @@ fn spend(remaining: &mut usize, n: usize) -> Result<()> {
 
 fn u32_at(data: &[u8]) -> u32 {
     u32::from_le_bytes(data[..4].try_into().unwrap())
+}
+
+/// Little-endian memory of exactly the declared width.
+fn load_fixed(width: Width, src: &[u8]) -> Fixed {
+    macro_rules! load {
+        ($($tag:ident: $repr:ident),+) => {
+            match width {
+                $(Width::$tag => Fixed::$tag($repr::from_le_bytes(
+                    src[..size_of::<$repr>()].try_into().unwrap(),
+                )),)+
+                Width::I128 | Width::U128 => unreachable!("checked WIT width"),
+            }
+        };
+    }
+    load!(U8: u8, U16: u16, U32: u32, U64: u64, I8: i8, I16: i16, I32: i32)
+}
+
+fn store_fixed(value: Fixed, dst: &mut [u8]) {
+    macro_rules! store {
+        ($($tag:ident),+) => {
+            match value {
+                $(Fixed::$tag(v) => {
+                    let bytes = v.to_le_bytes();
+                    dst[..bytes.len()].copy_from_slice(&bytes);
+                })+
+                Fixed::I128(_) | Fixed::U128(_) => unreachable!("checked WIT width"),
+            }
+        };
+    }
+    store!(U8, U16, U32, U64, I8, I16, I32);
+}
+
+/// The flat value of an argument: unsigned types are zero-extended and
+/// signed types are sign-extended.
+fn flat_fixed(value: Fixed) -> Val {
+    match value {
+        Fixed::U8(v) => Val::I32(v.into()),
+        Fixed::U16(v) => Val::I32(v.into()),
+        Fixed::U32(v) => Val::I32(v.cast_signed()),
+        Fixed::U64(v) => Val::I64(v.cast_signed()),
+        Fixed::I8(v) => Val::I32(v.into()),
+        Fixed::I16(v) => Val::I32(v.into()),
+        Fixed::I32(v) => Val::I32(v),
+        Fixed::I128(_) | Fixed::U128(_) => unreachable!("checked WIT width"),
+    }
 }
 
 impl Guest<'_> {
@@ -138,10 +183,10 @@ fn write_disc(dst: &mut [u8], disc_size: usize, disc: usize) {
 impl Layout {
     fn flat_types(&self, out: &mut Vec<ValType>) {
         match &self.kind {
-            Kind::Int => out.push(ValType::I64),
+            Kind::Int | Kind::Fixed(Width::U64) => out.push(ValType::I64),
             Kind::Float => out.push(ValType::F64),
             Kind::F32 => out.push(ValType::F32),
-            Kind::Bool | Kind::Char => out.push(ValType::I32),
+            Kind::Bool | Kind::Char | Kind::Fixed(_) => out.push(ValType::I32),
             Kind::Text | Kind::List(_) => {
                 out.push(ValType::I32);
                 out.push(ValType::I32);
@@ -178,6 +223,7 @@ impl Layout {
             Kind::Bool => out.push(Val::I32(bytes[0].into())),
             Kind::Char => out.push(Val::I32(u32_at(bytes) as i32)),
             Kind::Int => out.push(Val::I64(i64::from_le_bytes(bytes[..8].try_into().unwrap()))),
+            Kind::Fixed(w) => out.push(flat_fixed(load_fixed(*w, bytes))),
             Kind::Float => out.push(Val::F64(
                 f64::from_le_bytes(bytes[..8].try_into().unwrap()).into(),
             )),
@@ -264,6 +310,12 @@ impl Layout {
             }
             (Kind::Char, Val::I32(v)) => dst[..4].copy_from_slice(&v.to_le_bytes()),
             (Kind::Int, Val::I64(v)) => dst[..8].copy_from_slice(&v.to_le_bytes()),
+            // The guest can leave any bits above the declared width. The
+            // Canonical ABI drops them, and `lift` restores the sign.
+            (Kind::Fixed(_), Val::I32(v)) => {
+                dst[..self.size].copy_from_slice(&v.to_le_bytes()[..self.size]);
+            }
+            (Kind::Fixed(Width::U64), Val::I64(v)) => dst[..8].copy_from_slice(&v.to_le_bytes()),
             (Kind::Float, Val::F64(v)) => dst[..8].copy_from_slice(&f64::from(*v).to_le_bytes()),
             (Kind::F32, Val::F32(v)) => dst[..4].copy_from_slice(&f32::from(*v).to_le_bytes()),
             (
@@ -307,6 +359,9 @@ impl Layout {
                 dst[..4].copy_from_slice(&(*v as u32).to_le_bytes())
             }
             (Kind::Int, Value::Lit(Literal::Int(v))) => dst[..8].copy_from_slice(&v.to_le_bytes()),
+            (Kind::Fixed(w), Value::Lit(Literal::Fixed(v))) if v.width() == *w => {
+                store_fixed(**v, dst);
+            }
             (Kind::Float, Value::Lit(Literal::Float(v))) if v.is_finite() => {
                 dst[..8].copy_from_slice(&v.to_le_bytes())
             }
@@ -423,6 +478,7 @@ impl Layout {
             (Kind::Int, _) => Value::Lit(Literal::Int(i64::from_le_bytes(
                 src[..8].try_into().unwrap(),
             ))),
+            (Kind::Fixed(w), _) => Value::Lit(Literal::Fixed(Box::new(load_fixed(*w, src)))),
             (Kind::Float, _) => {
                 let value = f64::from_le_bytes(src[..8].try_into().unwrap());
                 if !value.is_finite() {

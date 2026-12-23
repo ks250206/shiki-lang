@@ -5,6 +5,7 @@ use crate::wit_schema::{
     self, Direction, FunctionRow, Item, Kind as WitKind, Limits, Schema, TypeName, TypeRef,
     case_name, ident, type_name,
 };
+use shiki_syntax::Width;
 use std::collections::{BTreeMap, BTreeSet};
 use wit_parser::Type;
 
@@ -61,6 +62,8 @@ pub(super) enum Kind {
     Int,
     Float,
     F32,
+    /// Every width except the 128-bit ones, which WIT does not have.
+    Fixed(Width),
     Text,
     List(Box<Layout>),
     Maybe(Box<Layout>),
@@ -276,16 +279,20 @@ impl<'a> Builder<'a> {
             TypeRef::Primitive(ty) => {
                 let (kind, size) = match ty {
                     Type::S64 => (Kind::Int, 8),
+                    Type::U8 => (Kind::Fixed(Width::U8), 1),
+                    Type::U16 => (Kind::Fixed(Width::U16), 2),
+                    Type::U32 => (Kind::Fixed(Width::U32), 4),
+                    Type::U64 => (Kind::Fixed(Width::U64), 8),
+                    Type::S8 => (Kind::Fixed(Width::I8), 1),
+                    Type::S16 => (Kind::Fixed(Width::I16), 2),
+                    Type::S32 => (Kind::Fixed(Width::I32), 4),
                     Type::F64 => (Kind::Float, 8),
                     Type::F32 => (Kind::F32, 4),
                     Type::Bool => (Kind::Bool, 1),
                     Type::Char => (Kind::Char, 4),
                     Type::String => (Kind::Text, 8),
-                    _ => {
-                        return Err(at(
-                            used,
-                            format!("unsupported WIT type {ty:?} in Wit.call (#671)"),
-                        ));
+                    Type::ErrorContext | Type::Id(_) => {
+                        return Err(at(used, format!("unsupported WIT type {ty:?} in Wit.call")));
                     }
                 };
                 return Ok(Layout {
@@ -573,6 +580,7 @@ impl Layout {
             Kind::Int => "Int".into(),
             Kind::Float => "F64".into(),
             Kind::F32 => "F32".into(),
+            Kind::Fixed(w) => w.name().into(),
             Kind::Bool => "Bool".into(),
             Kind::Char => "Char".into(),
             Kind::Text => "String".into(),
@@ -603,6 +611,8 @@ impl Layout {
             | (Kind::Text, Shape::Text)
             | (Kind::Bool, Shape::Bool)
             | (Kind::Char, Shape::Char) => true,
+            // An `Int` never matches, even if its value would fit.
+            (Kind::Fixed(w), Shape::Fixed(s)) => w == s,
             (Kind::List(t), Shape::Array(elem)) | (Kind::Maybe(t), Shape::Maybe(elem)) => {
                 t.matches(elem)
             }

@@ -1166,3 +1166,5 @@ async fn main() effects {{ Async, Unsafe, Console }} {{ println(await twice({inp
 
 #[path = "async/wit.rs"]
 mod wit;
+#[path = "async/wit_fixed.rs"]
+mod wit_fixed;

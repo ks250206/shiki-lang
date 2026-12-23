@@ -283,3 +283,126 @@ async fn main() effects { Async, Unsafe, Console } {
         "{out}"
     );
 }
+
+/// All fixed-width integers through the command line: generated bindings,
+/// `shiki check`, and calls into a core module and a component (#671).
+#[test]
+fn wit_bindings_call_fixed_width_integers_in_a_module_and_a_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let wit = "package acme:fixed;
+world w {
+  record all { a: u8, b: u16, c: u32, d: u64, e: s8, f: s16, g: s32 }
+  export echo: func(x: all) -> all;
+  export low: func(x: u32) -> u8;
+  export words: func(x: list<u16>) -> list<u16>;
+}";
+    fs::write(dir.join("fixed.wit"), wit).unwrap();
+    let mut core = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (global $p (mut i32) (i32.const 1024))
+            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+                global.get $p global.get $p i32.const 256 i32.add global.set $p)
+            (func (export "echo") (param i32 i32 i32 i64 i32 i32 i32) (result i32)
+                i32.const 0 local.get 0 i32.store8
+                i32.const 2 local.get 1 i32.store16
+                i32.const 4 local.get 2 i32.store
+                i32.const 8 local.get 3 i64.store
+                i32.const 16 local.get 4 i32.store8
+                i32.const 18 local.get 5 i32.store16
+                i32.const 20 local.get 6 i32.store
+                i32.const 0)
+            (func (export "low") (param i32) (result i32) local.get 0)
+            (func (export "words") (param i32 i32) (result i32)
+                i32.const 0 local.get 0 i32.store
+                i32.const 4 local.get 1 i32.store
+                i32.const 0))"#,
+    )
+    .unwrap();
+    fs::write(dir.join("core.wasm"), &core).unwrap();
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_str("fixed.wit", wit).unwrap();
+    let world = resolve.select_world(&[package], None).unwrap();
+    wit_component::embed_component_metadata(
+        &mut core,
+        &resolve,
+        world,
+        wit_component::StringEncoding::UTF8,
+    )
+    .unwrap();
+    let component = wit_component::ComponentEncoder::default()
+        .module(&core)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+    fs::write(dir.join("component.wasm"), component).unwrap();
+
+    success(dir, &["wit-bindings", "fixed.wit", "-o", "api.shiki"]);
+    let api = fs::read_to_string(dir.join("api.shiki")).unwrap();
+    assert!(
+        api.contains(
+            "pub struct All {
+  pub a: U8,
+  pub b: U16,
+  pub c: U32,
+  pub d: U64,
+  pub e: I8,
+  pub f: I16,
+  pub g: I32,
+}"
+        ),
+        "{api}"
+    );
+    success(dir, &["check", "api.shiki"]);
+    fs::write(
+        dir.join("main.shiki"),
+        "import api
+async fn main() effects { Async, Unsafe, Console } {
+  let x = api.All { a: U8.MAX, b: U16.MAX, c: U32.MAX, d: U64.MAX, e: I8.MIN, f: I16.MIN, g: I32.MIN }
+  println(await api.echo(x) == Ok(x))
+  println(await api.low(0x1FFu32))
+  println(await api.words([0u16, 32768u16, 65535u16]))
+}",
+    )
+    .unwrap();
+    success(dir, &["check", "main.shiki"]);
+    for module in ["core.wasm", "component.wasm"] {
+        let policy = serde_json::json!({"wit_modules":{"acme:fixed/w":{
+            "module":module, "interface":"fixed.wit", "exports":["echo", "low", "words"]
+        }}});
+        fs::write(dir.join("policy.json"), policy.to_string()).unwrap();
+        assert_eq!(
+            success(dir, &["run", "main.shiki", "--policy", "policy.json"]),
+            "true\nOk(255)\nOk([0, 32768, 65535])\n",
+            "{module}"
+        );
+    }
+}
+
+/// WIT that Shiki generates from every fixed-width type can be imported.
+#[test]
+fn wit_bindings_accept_generated_fixed_width_integers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("lib.shiki"),
+        "pub fn f(a: U8, b: U16, c: U32, d: U64) -> (I8, I16, I32) { (1i8, 2i16, 3i32) }
+pub fn g(a: I128) -> Array[U8] { [1u8] }",
+    )
+    .unwrap();
+    success(
+        dir,
+        &["build", "lib.shiki", "--target", "wit", "-o", "lib.wit"],
+    );
+    success(dir, &["wit-bindings", "lib.wit", "-o", "api.shiki"]);
+    let api = fs::read_to_string(dir.join("api.shiki")).unwrap();
+    for part in [
+        "(a: U8, b: U16, c: U32, d: U64) -> Result[(I8, I16, I32), String]",
+        "(a: (U64, U64)) -> Result[Array[U8], String]",
+    ] {
+        assert!(api.contains(part), "{api}");
+    }
+    success(dir, &["check", "api.shiki"]);
+}

@@ -25,7 +25,9 @@ pub fn type_name(name: &str) -> String {
     let out = pascal(name);
     if crate::PRELUDE_TYPES.contains(&out.as_str())
         || shiki_syntax::RESERVED.contains(&out.as_str())
-        || matches!(out.as_str(), "Self" | "Wit")
+        // A record `i32` must not hide the type that `s32` becomes.
+        || shiki_syntax::Width::named(&out).is_some()
+        || matches!(out.as_str(), "F32" | "Self" | "Wit")
     {
         format!("Wit{out}")
     } else {
