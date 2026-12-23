@@ -113,6 +113,35 @@ Native executables run `F64`, `Int` and `Bool` lane operations as batch loops in
 
 In [`std.data`](../../reference/std/data/), `Series[T].values` is an `Array[Option[T]]`. Use `None` for a missing value. The interpreter, native and WASI runtimes can store values separately from a validity bitmap and omit the bitmap when all values are present. Missing keys never form groups or match in joins. JavaScript follows the same rules ([ADR 0329](https://github.com/ks250206/shiki-lang/blob/main/specification/0329-packed-nullable-arrays-and-columnar-std-data.md)).
 
+## Eigenvalues of symmetric and Hermitian matrices
+
+| Function | Input | Result | Eigenvalue order |
+| --- | --- | --- | --- |
+| `linalg.eigh(a)` | real symmetric `Matrix` | `Eigen` with `values`, `vectors` and `iterations` | ascending |
+| `linalg.eigvalsh(a)` | real symmetric `Matrix` | `Array[F64]` | ascending |
+| `linalg.eigh_complex(a)` | Hermitian `ComplexMatrix` | `HermitianEigen` with `values`, `vectors` and `iterations` | ascending |
+| `linalg.eigvalsh_complex(a)` | Hermitian `ComplexMatrix` | `Array[F64]` | ascending |
+| `linalg.jacobi_eigen(a, max_iter, tol)` | real symmetric `Matrix` | `Eigen` | **descending** |
+
+Column k of `vectors` is the eigenvector of `values[k]`, and the columns are orthonormal. Their signs and phases are unspecified, as is the basis chosen for a repeated eigenvalue. The order is reversed when you move from `jacobi_eigen`.
+
+`eigvalsh` and `eigvalsh_complex` skip the eigenvectors. Matrices may have up to 65,536 elements (256 × 256). Non-square input, non-finite entries and matrices that are not symmetric or Hermitian return `Err`. Opposite entries may differ by 10⁻¹⁰ of the largest entry, in which case their mean is used. See [ADR 0365](https://github.com/ks250206/shiki-lang/blob/main/specification/0365-symmetric-and-hermitian-eigensolvers.md) for the algorithm.
+
+## Characters available in exported plots
+
+[`std.plot.export`](../../reference/std/plot.export/) uses Plate Sans for PDF, EPS and raster output. It is a subset of Liberation Sans 2.1.5 with these characters in regular and bold.
+
+| Group | Characters |
+| --- | --- |
+| ASCII | everything from U+0020 to U+007E |
+| Uppercase Greek | `Α Β Γ Δ Ε Ζ Η Θ Ι Κ Λ Μ Ν Ξ Ο Π Ρ Σ Τ Υ Φ Χ Ψ Ω` |
+| Lowercase Greek | `α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω` |
+| Latin | `Å Ï Ö Ü ß à á ä æ è é ö ø ü` |
+| Superscripts and subscripts | `¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ º ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
+| Symbols | `° ± × ÷ · µ – — ’ ′ ″ ← → ↔ ∂ ∑ − √ ∞ ∫ ≈ ≠ ≤ ≥` |
+
+Any other character returns the error `glyph not in Plate Sans: …`. Liberation Sans itself has no `⁻` (U+207B), `∥` (U+2225), `⟨` (U+27E8) or `⟩` (U+27E9). Write negative exponents as `cm^{−1}`. For the other three, pass a TrueType font that has them to `with_fonts`. SVG uses the viewer's fonts and has no such limit.
+
 ## Scientific Standard Library Highlights
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)

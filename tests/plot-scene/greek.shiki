@@ -1,0 +1,75 @@
+import std.plot as p
+import std.plot.export as ex
+import std.plot.export.truetype
+import std.color
+
+const GREEK: String = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ"
+
+fn page(value: String) -> Result[p.Scene, String] {
+  let ink = color.rgba(0.0, 0.0, 0.0, 1.0)?
+  let mut marks: Array[p.Mark] = []
+  for bold in [false, true] {
+    let y = if bold { 40.0 } else { 20.0 }
+    marks = marks.push(p.text(p.translate(4.0, y), "Liberation Sans", 10.0, "start", value, bold, ink))
+  }
+  Ok(p.Scene { width_mm: 89.0, height_mm: 20.0, title: "Greek", marks })
+}
+
+// Phonon dispersion uses these as tick labels and axis titles.
+fn dispersion() -> Result[p.Scene, String] {
+  let x = p.Axis { label: "Γ Λ Π Φ Θ Ψ", low: 0.0, high: 2.0, intervals: 2 }
+  let y = p.Axis { label: "Θ_{D} (cm^{−1})", low: 0.0, high: 3.0, intervals: 3 }
+  let line = p.line("Φ–Ψ", ("", [0.5, 1.5]), ("", [1.0, 2.0]))
+  p.scene("Γ–Λ", p.nature_single(), [p.tile(p.axes(x, y, [p.trace(line)]))])
+}
+
+fn dark_pixels(scene: p.Scene) -> Result[Int, String] {
+  let im = ex.rasterize(scene, 72)?
+  let mut count = 0
+  for v in im.data.to_array() { if v < 128 { count += 1 } }
+  Ok(count)
+}
+
+fn check() -> Result[Unit, String] {
+  for bold in [false, true] {
+    let face = truetype.subset(bold, GREEK)?
+    assert face.glyphs.len() == 24
+    for g in face.glyphs {
+      assert g.id > 0 && g.width > 0.2 && g.contours != ""
+    }
+  }
+  // The PDF font has every letter. Ink shows that the raster draws it too.
+  let blank = dark_pixels(page(" ")?)?
+  for ch in "ΓΛΠΦΘΨ".chars() {
+    assert dark_pixels(page(ch.to_string())?)? > blank + 20
+  }
+  for scene in [page(GREEK)?, dispersion()?] {
+    let svg = scene.to_svg()?
+    for ch in "ΓΛΠΦΘΨ".chars() {
+      assert svg.contains(ch.to_string())
+    }
+    let eps = ex.eps(scene)?.to_utf8()?
+    assert eps.starts_with("%!PS-Adobe-3.0 EPSF-3.0") && eps.ends_with("%%EOF\n")
+    assert ex.pdf(scene)?.slice(0, 8)?.to_utf8()? == "%PDF-1.4"
+    assert ex.png(scene, 72)?.slice(1, 4)?.to_utf8()? == "PNG"
+  }
+  // Liberation Sans has no outline for these. The error names the character.
+  for ch in ["⁻", "∥", "⟨", "⟩"] {
+    let scene = page(ch)?
+    for kind in [ex.Pdf, ex.Eps, ex.Png] {
+      assert ex.encode(scene, kind, 72) == Err("glyph not in Plate Sans: " + ch)
+    }
+    assert ex.encode(scene, ex.Svg, 72).is_ok()
+  }
+  Ok(())
+}
+
+fn main() effects { Console } {
+  check().unwrap()
+  // Every target must produce the same bytes.
+  let scene = dispersion().unwrap()
+  println(ex.pdf(scene).unwrap().to_array())
+  println(ex.eps(scene).unwrap().to_utf8().unwrap())
+  println(ex.png(scene, 72).unwrap().to_array())
+  println("ok")
+}

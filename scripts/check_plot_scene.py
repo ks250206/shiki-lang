@@ -174,6 +174,15 @@ def main():
 
         check_package(shiki, work)
         print("Both frontends, four targets and font isolation OK", flush=True)
+        greek = [
+            shiki("run", FIXTURES / "greek.shiki", "--no-cache", *extra)
+            for extra in (
+                ["--target", "native"],
+                ["--target", "interpreter", "--frontend", "stage0"],
+            )
+        ]
+        assert greek[0] == greek[1] and greek[0].endswith("ok\n")
+        print("Uppercase Greek in PDF, EPS and PNG OK", flush=True)
         out = work / "out"
         out.mkdir()
         (work / "policy.json").write_text('{"create_root":"out"}')

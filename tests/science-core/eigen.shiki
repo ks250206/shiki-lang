@@ -1,0 +1,266 @@
+import std.linalg
+
+fn symmetric(n: Int, seed: Int) -> Result[linalg.Matrix, String] {
+  let mut state = seed
+  let mut a = Array.filled(n * n, 0.0)
+  for i in 0..<n {
+    for j in 0..=i {
+      state = (state * 1103515245 + 12345) % 2147483648
+      let x = state.to_f64() / 1073741824.0 - 1.0
+      a[i * n + j] = x
+      a[j * n + i] = x
+    }
+  }
+  linalg.from_flat(n, n, a)
+}
+
+fn hermitian(n: Int, seed: Int) -> Result[linalg.ComplexMatrix, String] {
+  let re = symmetric(n, seed)?
+  let raw = symmetric(n, seed + 7)?.to_flat()
+  let mut im = Array.filled(n * n, 0.0)
+  for i in 0..<n {
+    for j in 0..<n {
+      im[i * n + j] = if i > j { raw[i * n + j] } else if i < j { -raw[i * n + j] } else { 0.0 }
+    }
+  }
+  linalg.complex_from_real_imag(re, linalg.from_flat(n, n, im)?)
+}
+
+fn close(a: Array[F64], b: Array[F64], tol: F64) {
+  assert a.len() == b.len()
+  for i in 0..<a.len() {
+    assert (a[i] - b[i]).abs() <= tol
+  }
+}
+
+fn ascending(values: Array[F64]) {
+  for i in 1..<values.len() {
+    assert values[i - 1] <= values[i]
+  }
+}
+
+fn jacobi(a: linalg.Matrix) -> Result[Array[F64], String] {
+  let n = a.row_count()
+  let e = linalg.jacobi_eigen(a, 100 * n * n, 1.0e-13 * a.frobenius_norm().max(1.0))?
+  Ok(e.values.reverse())
+}
+
+// Each column satisfies A v = lambda v, and the columns are orthonormal.
+fn check(a: linalg.Matrix) -> Result[linalg.Eigen, String] {
+  let n = a.row_count()
+  let e = linalg.eigh(a)?
+  let size = a.frobenius_norm()
+  let tol = 1.0e-14 * (n + 4).to_f64()
+  assert e.values.len() == n && e.vectors.row_count() == n && e.vectors.col_count() == n
+  ascending(e.values)
+  close(linalg.eigvalsh(a)?, e.values, tol * size)
+  let v = e.vectors.to_flat()
+  let av = a.matmul(e.vectors)?.to_flat()
+  for k in 0..<n {
+    let mut residual = 0.0
+    for i in 0..<n {
+      let r = av[i * n + k] - e.values[k] * v[i * n + k]
+      residual += r * r
+    }
+    assert residual.sqrt() <= tol * size
+  }
+  assert e.vectors.transpose()?.matmul(e.vectors)?.sub(linalg.identity(n)?)?.frobenius_norm() <= tol
+  Ok(e)
+}
+
+fn check_complex(a: linalg.ComplexMatrix) -> Result[linalg.HermitianEigen, String] {
+  let n = a.rows()
+  let e = linalg.eigh_complex(a)?
+  let size = a.frobenius_norm()
+  let tol = 1.0e-14 * (n + 4).to_f64()
+  assert e.values.len() == n && e.vectors.rows() == n && e.vectors.cols() == n
+  ascending(e.values)
+  close(linalg.eigvalsh_complex(a)?, e.values, tol * size)
+  let av = a.matmul(e.vectors)?
+  for k in 0..<n {
+    let mut residual = 0.0
+    for i in 0..<n {
+      let r = av.get(i, k).unwrap() - e.vectors.get(i, k).unwrap().scale(e.values[k])
+      residual += r.abs() * r.abs()
+    }
+    assert residual.sqrt() <= tol * size
+  }
+  assert e.vectors.adjoint().matmul(e.vectors)?.sub(linalg.complex_identity(n)?)?.frobenius_norm() <= tol
+  Ok(e)
+}
+
+// [[Re, -Im], [Im, Re]] has every eigenvalue of the Hermitian matrix twice.
+fn embedding(a: linalg.ComplexMatrix) -> Result[linalg.Matrix, String] {
+  let n = a.rows()
+  let re = a.raw_re()
+  let im = a.raw_im()
+  let mut out = Array.filled(4 * n * n, 0.0)
+  for i in 0..<n {
+    for j in 0..<n {
+      out[2 * n * i + j] = re[i * n + j]
+      out[2 * n * i + n + j] = -im[i * n + j]
+      out[2 * n * (n + i) + j] = im[i * n + j]
+      out[2 * n * (n + i) + n + j] = re[i * n + j]
+    }
+  }
+  linalg.from_flat(2 * n, 2 * n, out)
+}
+
+fn known_values() -> Result[Unit, String] {
+  let one = check(linalg.from_rows([[-3.5]])?)?
+  assert one.values == [-3.5] && one.vectors.to_flat() == [1.0]
+  close(check(linalg.from_rows([[2.0, 1.0], [1.0, 2.0]])?)?.values, [1.0, 3.0], 1.0e-15)
+  close(check(linalg.from_rows([[0.0, -2.0], [-2.0, 0.0]])?)?.values, [-2.0, 2.0], 1.0e-15)
+  close(check(linalg.from_rows([[2.0, 0.0, 0.0], [0.0, 3.0, 4.0], [0.0, 4.0, 9.0]])?)?.values, [1.0, 2.0, 11.0], 1.0e-14)
+  // Diagonal input needs no rotation, so its values are exact.
+  let d = check(linalg.diagonal([3.0, -1.0, 0.0, 7.0, -1.0])?)?
+  assert d.values == [-1.0, -1.0, 0.0, 3.0, 7.0] && d.iterations == 0
+  assert check(linalg.zeros(4, 4)?)?.values == [0.0, 0.0, 0.0, 0.0]
+  // The second difference has eigenvalues 2 - 2 cos(k pi / (n + 1)).
+  let n = 20
+  let mut t = Array.filled(n * n, 0.0)
+  let mut expected: Array[F64] = []
+  for i in 0..<n {
+    t[i * n + i] = 2.0
+    if i + 1 < n {
+      t[i * n + i + 1] = -1.0
+      t[(i + 1) * n + i] = -1.0
+    }
+    expected = expected.push(2.0 - 2.0 * (3.141592653589793 * (i + 1).to_f64() / (n + 1).to_f64()).cos())
+  }
+  close(check(linalg.from_flat(n, n, t)?)?.values, expected, 1.0e-14)
+  Ok(())
+}
+
+fn degenerate() -> Result[Unit, String] {
+  // All ones: rank one, with n - 1 zero eigenvalues.
+  let n = 9
+  let mut expected = Array.filled(n, 0.0)
+  expected[n - 1] = 9.0
+  let ones = linalg.from_flat(n, n, Array.filled(n * n, 1.0))?
+  close(check(ones)?.values, expected, 1.0e-14)
+  close(check(ones)?.values, jacobi(ones)?, 1.0e-12)
+  // Q diag(2, 2, 2, 5, 5, -1) Q^T with a dense orthogonal Q.
+  let q = linalg.eigh(symmetric(6, 3)?)?.vectors
+  let a = q.matmul(linalg.diagonal([2.0, 2.0, 2.0, 5.0, 5.0, -1.0])?)?.matmul(q.transpose()?)?
+  close(check(a)?.values, [-1.0, 2.0, 2.0, 2.0, 5.0, 5.0], 1.0e-13)
+  Ok(())
+}
+
+fn near_diagonal() -> Result[Unit, String] {
+  for size in [1.0e-3, 1.0e-9, 1.0e-15, 1.0e-40, 1.0e-200] {
+    let noise = symmetric(8, 11)?.scale(size)?
+    let a = linalg.diagonal([1.0, 2.0, 2.0, 0.0, -4.0, 1.0e-8, 2.0, 1.0])?.add(noise)?
+    close(check(a)?.values, jacobi(a)?, 1.0e-13)
+  }
+  Ok(())
+}
+
+fn real_against_jacobi() -> Result[Unit, String] {
+  for n in [2, 3, 4, 5, 8, 13, 24] {
+    let a = symmetric(n, 100 + n)?
+    close(check(a)?.values, jacobi(a)?, 1.0e-12)
+    // The result scales with the unit, including near the range limits.
+    for scale in [1.0e-250, 1.0e250] {
+      let e = linalg.eigh(a.scale(scale)?)?
+      let direct = linalg.eigh(a)?.values.iter().map(fn(x: F64) { x * scale }).collect()
+      close(e.values, direct, 1.0e-12 * scale)
+      assert e.vectors.transpose()?.matmul(e.vectors)?.sub(linalg.identity(n)?)?.frobenius_norm() < 1.0e-12
+    }
+  }
+  Ok(())
+}
+
+fn hermitian_values() -> Result[Unit, String] {
+  let i = Complex(0.0, 1.0)
+  let zero = Complex(0.0, 0.0)
+  let y = check_complex(linalg.complex_from_rows([[zero, -i], [i, zero]])?)?
+  close(y.values, [-1.0, 1.0], 1.0e-15)
+  let one = check_complex(linalg.complex_from_rows([[Complex(-2.0, 0.0)]])?)?
+  assert one.values == [-2.0]
+  // Spin one, y component: eigenvalues -1, 0 and 1.
+  let h = i.scale(0.5.sqrt())
+  let spin = linalg.complex_from_rows([[zero, -h, zero], [h, zero, -h], [zero, h, zero]])?
+  close(check_complex(spin)?.values, [-1.0, 0.0, 1.0], 1.0e-15)
+  // A ring with flux 0.3 has eigenvalues 2 cos(2 pi (k + 0.3) / n).
+  let n = 6
+  let hop = Complex((2.0 * 3.141592653589793 * 0.05).cos(), (2.0 * 3.141592653589793 * 0.05).sin())
+  let mut ring = linalg.complex_zeros(n, n)?
+  let mut expected: Array[F64] = []
+  for k in 0..<n {
+    ring = ring.with_set((k + 1) % n, k, hop)?.with_set(k, (k + 1) % n, hop.conj())?
+    expected = expected.push(2.0 * (2.0 * 3.141592653589793 * (k.to_f64() + 0.3) / 6.0).cos())
+  }
+  close(check_complex(ring)?.values, expected.sort_by_key(fn(x: F64) { x }), 1.0e-14)
+  let d = linalg.complex_from_real(linalg.diagonal([2.0, 2.0, -1.0])?)
+  assert check_complex(d)?.values == [-1.0, 2.0, 2.0]
+  for n in [2, 3, 5, 12] {
+    let a = hermitian(n, 40 + n)?
+    let e = check_complex(a)?
+    let mut twice: Array[F64] = []
+    for x in e.values { twice = twice.push(x).push(x) }
+    let real = embedding(a)?
+    close(check(real)?.values, twice, 1.0e-12)
+    close(jacobi(real)?, twice, 1.0e-12)
+    // Repeated eigenvalues in a complex basis.
+    let mut mask = Array.filled(n, 3.0)
+    mask[0] = -1.0
+    let v = e.vectors
+    let b = v.matmul(linalg.complex_from_real(linalg.diagonal(mask)?))?.matmul(v.adjoint())?
+    close(check_complex(b)?.values, mask, 1.0e-13)
+    // A real matrix gives the same eigenvalues through both functions.
+    let r = symmetric(n, 5)?
+    close(check_complex(linalg.complex_from_real(r))?.values, linalg.eigvalsh(r)?, 1.0e-13)
+    let tiny = linalg.eigvalsh_complex(a.scale_real(1.0e-250))?
+    close(tiny, e.values.iter().map(fn(x: F64) { x * 1.0e-250 }).collect(), 1.0e-262)
+  }
+  Ok(())
+}
+
+fn rejects(a: linalg.Matrix, message: String) {
+  assert linalg.eigh(a).err() == Some(message.replace("NAME", "eigh"))
+  assert linalg.eigvalsh(a).err() == Some(message.replace("NAME", "eigvalsh"))
+}
+
+fn rejects_complex(a: linalg.ComplexMatrix, message: String) {
+  assert linalg.eigh_complex(a).err() == Some(message.replace("NAME", "eigh_complex"))
+  assert linalg.eigvalsh_complex(a).err() == Some(message.replace("NAME", "eigvalsh_complex"))
+}
+
+fn invalid_input() -> Result[Unit, String] {
+  assert linalg.from_rows([]).is_err() && linalg.complex_from_rows([]).is_err()
+  rejects(linalg.zeros(2, 3)?, "NAME requires a square matrix")
+  rejects(linalg.zeros(257, 257)?, "dense factorization exceeds 65536 elements")
+  rejects(linalg.from_rows([[1.0, 2.0], [2.1, 1.0]])?, "NAME requires a symmetric matrix")
+  rejects(linalg.from_rows([[1.0, 1.0e-6], [0.0, 1.0]])?, "NAME requires a symmetric matrix")
+  for bad in [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0] {
+    rejects(linalg.from_rows([[1.0, bad], [bad, 1.0]])?, "matrix contains non-finite value")
+    let z = linalg.zeros(1, 1)?
+    let b = linalg.from_rows([[bad]])?
+    rejects_complex(linalg.complex_from_real_imag(b, z)?, "matrix contains non-finite value")
+    rejects_complex(linalg.complex_from_real_imag(z, b)?, "matrix contains non-finite value")
+  }
+  rejects(linalg.from_rows([[1.7e308, 1.7e308], [1.7e308, 1.7e308]])?, "eigenvalue overflow")
+  // Rounding noise is averaged, even next to a zero entry.
+  let noisy = linalg.from_rows([[1.0, 1.0e-17, 2.0], [0.0, 1.0, 0.0], [2.0 + 1.0e-14, 0.0, 1.0]])?
+  close(linalg.eigvalsh(noisy)?, [-1.0, 1.0, 3.0], 1.0e-13)
+  rejects_complex(linalg.complex_zeros(3, 2)?, "NAME requires a square matrix")
+  rejects_complex(linalg.complex_zeros(257, 257)?, "dense factorization exceeds 65536 elements")
+  let i = Complex(0.0, 1.0)
+  let one = Complex(1.0, 0.0)
+  // Complex symmetric, not Hermitian.
+  rejects_complex(linalg.complex_from_rows([[one, i], [i, one]])?, "NAME requires a Hermitian matrix")
+  rejects_complex(linalg.complex_from_rows([[one, one], [one, Complex(1.0, 0.5)]])?, "NAME requires a Hermitian matrix")
+  rejects_complex(linalg.complex_from_rows([[one, one], [Complex(2.0, 0.0), one]])?, "NAME requires a Hermitian matrix")
+  Ok(())
+}
+
+fn main() effects { Console } {
+  known_values().unwrap()
+  degenerate().unwrap()
+  near_diagonal().unwrap()
+  real_against_jacobi().unwrap()
+  hermitian_values().unwrap()
+  invalid_input().unwrap()
+  println("ok")
+}

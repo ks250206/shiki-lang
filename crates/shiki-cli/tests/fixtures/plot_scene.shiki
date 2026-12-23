@@ -22,15 +22,15 @@ fn check_fonts() -> Result[Unit, String] {
   let sub = tt.subset(false, "ÅÅ")?
   assert sub.glyphs.len() == 1 && sub.length < data.len()
   assert tt.load(data, "AAA")?.glyphs.len() == 1
-  // Plate Sans Regular cmap at 1212. Replace Unicode BMP and Windows BMP
+  // Plate Sans Regular cmap at 1296. Replace Unicode BMP and Windows BMP
   // with the variation-sequence and symbol encodings, keeping format 4.
-  let bad = data.to_buf().set(1219, 5)?.set(1227, 0)?.to_bytes()
+  let bad = data.to_buf().set(1303, 5)?.set(1311, 0)?.to_bytes()
   assert tt.load(bad, "A").is_err()
   assert tt.load(data.slice(0, 100)?, "A").is_err()
   // A (gid 34) references itself. a -> 17 b -> 289 spaces is shallow.
-  let cycle = composite(data, 4522, 34, 1)?
+  let cycle = composite(data, 4642, 34, 1)?
   assert tt.load(cycle, "A") == Err("nested composite glyph limit")
-  let tree = composite(composite(data, 6608, 67, 17)?, 6752, 1, 17)?
+  let tree = composite(composite(data, 6728, 67, 17)?, 6872, 1, 17)?
   assert tt.load(tree, "a") == Err("composite glyph visit limit")
   Ok(())
 }

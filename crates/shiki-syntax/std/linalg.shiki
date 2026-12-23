@@ -999,6 +999,365 @@ fn off_diagonal_max(d: Array[F64], n: Int) -> F64 {
   m
 }
 
+// --- Symmetric and Hermitian eigenvalue decomposition (ADR 0365) ---
+//
+// Householder reflections reduce the matrix to a real tridiagonal one, and
+// implicit QL finds its eigenvalues. Eigenvalues are in ascending order in all
+// four functions, as in `Tensor.eigh`. `jacobi_eigen` is descending.
+
+// Both sides of the diagonal may differ by 1e-10 of the largest entry.
+// Their mean is used.
+const SYMMETRY_TOLERANCE: F64 = 1.0e-10
+const QL_ITERATIONS: Int = 60
+
+// Squares of the entries must neither overflow nor lose precision near zero.
+@no_alloc
+fn eigen_scale(size: F64) -> F64 { if size > 0.0 && (size < 1.0e-60 || size > 1.0e60) { size } else { 1.0 } }
+
+struct Tridiagonal {
+  diagonal: Array[F64],
+  // Entry i couples i and i + 1. The last one is zero.
+  off: Array[F64],
+  // Orthonormal basis, one vector of `width` numbers per row. Complex vectors
+  // store all real parts, then all imaginary parts. Empty for values only.
+  basis: Array[F64],
+  width: Int,
+}
+
+struct Spectrum {
+  values: Array[F64],
+  // The basis row holding the eigenvector of each value.
+  order: Array[Int],
+  basis: Array[F64],
+  iterations: Int,
+}
+
+fn tridiagonalize(input: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
+  let mut a = input
+  let mut d = Array.filled(n, 0.0)
+  let mut e = Array.filled(n, 0.0)
+  let mut tau = Array.filled(n, 0.0)
+  let mut v = Array.filled(n, 0.0)
+  let mut w = Array.filled(n, 0.0)
+  for k in 0..<(n - 1) {
+    let top = k * n
+    d[k] = a[top + k]
+    let x0 = a[top + k + 1]
+    let mut tail = 0.0
+    for j in (k + 2)..<n { tail += a[top + j] * a[top + j] }
+    if tail <= 1.0e-280 {
+      e[k] = x0
+      continue
+    }
+    // Reflect x onto alpha e1 with I - t v v^T and v[0] = 1.
+    let size = (x0 * x0 + tail).sqrt()
+    let alpha = if x0 >= 0.0 { -size } else { size }
+    let t = (alpha - x0) / alpha
+    let lead = x0 - alpha
+    e[k] = alpha
+    tau[k] = t
+    v[k + 1] = 1.0
+    for j in (k + 2)..<n { v[j] = a[top + j] / lead }
+    let mut dot = 0.0
+    for i in (k + 1)..<n {
+      let row = i * n
+      let mut sum = 0.0
+      for j in (k + 1)..<n { sum += a[row + j] * v[j] }
+      w[i] = t * sum
+      dot += w[i] * v[i]
+    }
+    let half = 0.5 * t * dot
+    for i in (k + 1)..<n { w[i] = w[i] - half * v[i] }
+    for i in (k + 1)..<n {
+      let row = i * n
+      let vi = v[i]
+      let wi = w[i]
+      for j in (k + 1)..<n { a[row + j] = a[row + j] - vi * w[j] - wi * v[j] }
+    }
+    // Row k is finished. Keep the reflection there.
+    if vectors {
+      for j in (k + 1)..<n { a[top + j] = v[j] }
+    }
+  }
+  d[n - 1] = a[n * n - 1]
+  if !vectors {
+    return Tridiagonal { diagonal: d, off: e, basis: [], width: 0 }
+  }
+  let mut q = Array.filled(n * n, 0.0)
+  for i in 0..<n { q[i * n + i] = 1.0 }
+  let mut k = n - 3
+  while k >= 0 {
+    let t = tau[k]
+    if t != 0.0 {
+      let top = k * n
+      for i in (k + 1)..<n {
+        let row = i * n
+        let mut sum = 0.0
+        for j in (k + 1)..<n { sum += q[row + j] * a[top + j] }
+        let s = t * sum
+        for j in (k + 1)..<n { q[row + j] = q[row + j] - s * a[top + j] }
+      }
+    }
+    k -= 1
+  }
+  Tridiagonal { diagonal: d, off: e, basis: q, width: n }
+}
+
+fn tridiagonalize_hermitian(real: Array[F64], imag: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
+  let mut a = real
+  let mut b = imag
+  let mut d = Array.filled(n, 0.0)
+  let mut e = Array.filled(n, 0.0)
+  let mut tau = Array.filled(n, 0.0)
+  let mut v = Array.filled(n, 0.0)
+  let mut u = Array.filled(n, 0.0)
+  let mut w = Array.filled(n, 0.0)
+  let mut z = Array.filled(n, 0.0)
+  // A diagonal unitary matrix makes the complex off-diagonal entries positive.
+  let mut phase = Array.filled(n, 1.0)
+  let mut turn = Array.filled(n, 0.0)
+  for k in 0..<(n - 1) {
+    let top = k * n
+    d[k] = a[top + k]
+    // Column k is the conjugate of row k.
+    let x0 = a[top + k + 1]
+    let y0 = -b[top + k + 1]
+    let head = x0 * x0 + y0 * y0
+    let mut tail = 0.0
+    for j in (k + 2)..<n { tail += a[top + j] * a[top + j] + b[top + j] * b[top + j] }
+    let first = head.sqrt()
+    let has_phase = head > 1.0e-280
+    let cx = if has_phase { x0 / first } else { 1.0 }
+    let cy = if has_phase { y0 / first } else { 0.0 }
+    let mut sign = 1.0
+    if tail <= 1.0e-280 {
+      e[k] = if has_phase { first } else { 0.0 }
+    } else {
+      // Reflect x onto -size (cx + i cy) e1 with I - t v v^H and v[0] = 1.
+      let size = (head + tail).sqrt()
+      let t = (first + size) / size
+      let lead = first + size
+      sign = -1.0
+      e[k] = size
+      tau[k] = t
+      v[k + 1] = 1.0
+      u[k + 1] = 0.0
+      for j in (k + 2)..<n {
+        let x = a[top + j]
+        let y = -b[top + j]
+        v[j] = (x * cx + y * cy) / lead
+        u[j] = (y * cx - x * cy) / lead
+      }
+      let mut dot = 0.0
+      for i in (k + 1)..<n {
+        let row = i * n
+        let mut sum = 0.0
+        let mut turned = 0.0
+        for j in (k + 1)..<n {
+          sum += a[row + j] * v[j] - b[row + j] * u[j]
+          turned += a[row + j] * u[j] + b[row + j] * v[j]
+        }
+        w[i] = t * sum
+        z[i] = t * turned
+        dot += w[i] * v[i] + z[i] * u[i]
+      }
+      let half = 0.5 * t * dot
+      for i in (k + 1)..<n {
+        w[i] = w[i] - half * v[i]
+        z[i] = z[i] - half * u[i]
+      }
+      for i in (k + 1)..<n {
+        let row = i * n
+        let vi = v[i]
+        let ui = u[i]
+        let wi = w[i]
+        let zi = z[i]
+        for j in (k + 1)..<n {
+          a[row + j] = a[row + j] - vi * w[j] - ui * z[j] - wi * v[j] - zi * u[j]
+          b[row + j] = b[row + j] - ui * w[j] + vi * z[j] - zi * v[j] + wi * u[j]
+        }
+      }
+      if vectors {
+        for j in (k + 1)..<n {
+          a[top + j] = v[j]
+          b[top + j] = u[j]
+        }
+      }
+    }
+    phase[k + 1] = sign * (phase[k] * cx - turn[k] * cy)
+    turn[k + 1] = sign * (phase[k] * cy + turn[k] * cx)
+  }
+  d[n - 1] = a[n * n - 1]
+  if !vectors {
+    return Tridiagonal { diagonal: d, off: e, basis: [], width: 0 }
+  }
+  let width = 2 * n
+  let mut q = Array.filled(n * width, 0.0)
+  for i in 0..<n {
+    // Rounding in the running product must not change the vector's length.
+    let size = (phase[i] * phase[i] + turn[i] * turn[i]).sqrt()
+    q[i * width + i] = phase[i] / size
+    q[i * width + n + i] = turn[i] / size
+  }
+  let mut k = n - 3
+  while k >= 0 {
+    let t = tau[k]
+    if t != 0.0 {
+      let top = k * n
+      for i in (k + 1)..<n {
+        let row = i * width
+        let other = row + n
+        let mut sum = 0.0
+        let mut turned = 0.0
+        for j in (k + 1)..<n {
+          sum += q[row + j] * a[top + j] + q[other + j] * b[top + j]
+          turned += q[other + j] * a[top + j] - q[row + j] * b[top + j]
+        }
+        let s = t * sum
+        let r = t * turned
+        for j in (k + 1)..<n {
+          q[row + j] = q[row + j] - s * a[top + j] + r * b[top + j]
+          q[other + j] = q[other + j] - s * b[top + j] - r * a[top + j]
+        }
+      }
+    }
+    k -= 1
+  }
+  Tridiagonal { diagonal: d, off: e, basis: q, width: width }
+}
+
+// Implicit QL with Wilkinson shifts. Rotations act on whole rows of the basis.
+fn tridiagonal_eigen(t: Tridiagonal, scale: F64) -> Result[Spectrum, String] {
+  let n = t.diagonal.len()
+  let width = t.width
+  let mut d = t.diagonal
+  let mut e = t.off
+  let mut q = t.basis
+  let floor = F64.EPSILON * F64.EPSILON * max_abs(d).max(max_abs(e))
+  let mut total = 0
+  for l in 0..<n {
+    let mut used = 0
+    while true {
+      let mut m = l
+      while m < n - 1 {
+        let size = e[m].abs()
+        if size <= F64.EPSILON * (d[m].abs() + d[m + 1].abs()) || size <= floor { break }
+        m += 1
+      }
+      if m == l { break }
+      used += 1
+      if used > QL_ITERATIONS {
+        return Err("symmetric eigenvalue iteration did not converge")
+      }
+      let h = (d[l + 1] - d[l]) / (2.0 * e[l])
+      let root = (h * h + 1.0).sqrt()
+      let mut g = d[m] - d[l] + e[l] / (if h >= 0.0 { h + root } else { h - root })
+      let mut s = 1.0
+      let mut c = 1.0
+      let mut p = 0.0
+      let mut split = false
+      let mut i = m - 1
+      while i >= l {
+        let f = s * e[i]
+        let b = c * e[i]
+        let r = (f * f + g * g).sqrt()
+        e[i + 1] = r
+        if r == 0.0 {
+          // The matrix splits here. Restart on the smaller block.
+          d[i + 1] = d[i + 1] - p
+          e[m] = 0.0
+          split = true
+          break
+        }
+        s = f / r
+        c = g / r
+        let base = d[i + 1] - p
+        let x = (d[i] - base) * s + 2.0 * c * b
+        p = s * x
+        d[i + 1] = base + p
+        g = c * x - b
+        let low = i * width
+        let high = low + width
+        for j in 0..<width {
+          let y = q[low + j]
+          let z = q[high + j]
+          q[low + j] = c * y - s * z
+          q[high + j] = s * y + c * z
+        }
+        i -= 1
+      }
+      if split { continue }
+      d[l] = d[l] - p
+      e[l] = g
+      e[m] = 0.0
+    }
+    total += used
+  }
+  let mut order: Array[Int] = []
+  for i in 0..<n { order = order.push(i) }
+  for i in 1..<n {
+    let index = order[i]
+    let mut j = i
+    while j > 0 && d[order[j - 1]] > d[index] {
+      order[j] = order[j - 1]
+      j -= 1
+    }
+    order[j] = index
+  }
+  let mut values: Array[F64] = []
+  for i in order { values = values.push(d[i] * scale) }
+  if !all_finite(values) {
+    return Err("eigenvalue overflow")
+  }
+  Ok(Spectrum { values: values, order: order, basis: q, iterations: total })
+}
+
+fn symmetric_spectrum(a: Matrix, vectors: Bool, name: String) -> Result[Spectrum, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
+  if a.rows != a.cols {
+    return Err(name + " requires a square matrix")
+  }
+  if !all_finite(a.data) {
+    return Err("matrix contains non-finite value")
+  }
+  let n = a.rows
+  let scale = eigen_scale(max_abs(a.data))
+  let tolerance = SYMMETRY_TOLERANCE * max_abs(a.data) / scale
+  let mut x = a.data
+  for i in 0..<n {
+    x[i * n + i] = x[i * n + i] / scale
+    for j in (i + 1)..<n {
+      let upper = x[i * n + j] / scale
+      let lower = x[j * n + i] / scale
+      if (upper - lower).abs() > tolerance {
+        return Err(name + " requires a symmetric matrix")
+      }
+      let mean = 0.5 * (upper + lower)
+      x[i * n + j] = mean
+      x[j * n + i] = mean
+    }
+  }
+  tridiagonal_eigen(tridiagonalize(x, n, vectors), scale)
+}
+
+/// Eigenvalues in ascending order and orthonormal eigenvectors of a real
+/// symmetric matrix. Column k of `vectors` belongs to `values[k]`.
+pub fn eigh(a: Matrix) -> Result[Eigen, String] {
+  let s = symmetric_spectrum(a, true, "eigh")?
+  let n = a.rows
+  let mut columns = Array.filled(n * n, 0.0)
+  for c in 0..<n {
+    let row = s.order[c] * n
+    for r in 0..<n { columns[r * n + c] = s.basis[row + r] }
+  }
+  Eigen.try_from(s.values, Matrix.try_from(n, n, columns)?, s.iterations)
+}
+
+/// Ascending eigenvalues of a real symmetric matrix, without eigenvectors.
+pub fn eigvalsh(a: Matrix) -> Result[Array[F64], String] { Ok(symmetric_spectrum(a, false, "eigvalsh")?.values) }
+
 // --- General (non-symmetric) eigenvalue decomposition (ADR 0097) ---
 
 // Complex eigenvalues and right eigenvectors of a general real square matrix.
@@ -1541,3 +1900,74 @@ pub fn det_complex(a: ComplexMatrix) -> Result[Complex[F64], String] {
   }
   Ok(product)
 }
+
+/// Real eigenvalues in ascending order and orthonormal eigenvectors of a
+/// Hermitian matrix. Column k of `vectors` belongs to `values[k]`.
+pub struct HermitianEigen {
+  pub values: Array[F64],
+  pub vectors: ComplexMatrix,
+  pub iterations: Int,
+}
+
+fn hermitian_spectrum(a: ComplexMatrix, vectors: Bool, name: String) -> Result[Spectrum, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
+  if a.m != a.n {
+    return Err(name + " requires a square matrix")
+  }
+  let n = a.n
+  let mut x = a.raw_re()
+  let mut y = a.raw_im()
+  if !all_finite(x) || !all_finite(y) {
+    return Err("matrix contains non-finite value")
+  }
+  let largest = max_abs(x).max(max_abs(y))
+  let scale = eigen_scale(largest)
+  let tolerance = SYMMETRY_TOLERANCE * largest / scale
+  for i in 0..<n {
+    for j in i..<n {
+      let at = i * n + j
+      let other = j * n + i
+      let re = x[at] / scale
+      let im = y[at] / scale
+      let re2 = x[other] / scale
+      let im2 = y[other] / scale
+      if i == j {
+        if im.abs() > tolerance {
+          return Err(name + " requires a Hermitian matrix")
+        }
+        x[at] = re
+        y[at] = 0.0
+        continue
+      }
+      if (re - re2).abs() > tolerance || (im + im2).abs() > tolerance {
+        return Err(name + " requires a Hermitian matrix")
+      }
+      let mean = 0.5 * (re + re2)
+      let turn = 0.5 * (im - im2)
+      x[at] = mean
+      x[other] = mean
+      y[at] = turn
+      y[other] = -turn
+    }
+  }
+  tridiagonal_eigen(tridiagonalize_hermitian(x, y, n, vectors), scale)
+}
+
+/// Eigendecomposition of a Hermitian matrix by complex Householder reduction.
+pub fn eigh_complex(a: ComplexMatrix) -> Result[HermitianEigen, String] {
+  let s = hermitian_spectrum(a, true, "eigh_complex")?
+  let n = a.n
+  let mut entries: Array[Complex[F64]] = []
+  for r in 0..<n {
+    for c in 0..<n {
+      let at = s.order[c] * 2 * n + r
+      entries = entries.push(Complex(s.basis[at], s.basis[at + n]))
+    }
+  }
+  Ok(HermitianEigen { values: s.values, vectors: ComplexMatrix { m: n, n: n, data: entries }, iterations: s.iterations })
+}
+
+/// Ascending eigenvalues of a Hermitian matrix, without eigenvectors.
+pub fn eigvalsh_complex(a: ComplexMatrix) -> Result[Array[F64], String] { Ok(hermitian_spectrum(a, false, "eigvalsh_complex")?.values) }

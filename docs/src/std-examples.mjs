@@ -641,6 +641,27 @@ fn main() effects { Console } {
     output: `72`,
     runnable: true,
   }],
+  linalg: [{
+    title: '対称行列とエルミート行列の固有値',
+    titleEn: 'Eigenvalues of symmetric and Hermitian matrices',
+    code: `import std.linalg
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let a = linalg.from_rows([[2.0, 0.0, 0.0], [0.0, 3.0, 4.0], [0.0, 4.0, 9.0]])?
+  for x in linalg.eigvalsh(a)? { println(x.to_fixed(6).unwrap()) }
+  let i = Complex(0.0, 1.0)
+  let zero = Complex(0.0, 0.0)
+  let e = linalg.eigh_complex(linalg.complex_from_rows([[zero, -i], [i, zero]])?)?
+  for x in e.values { println(x.to_fixed(6).unwrap()) }
+  Ok(())
+}`,
+    output: `1.000000
+2.000000
+11.000000
+-1.000000
+1.000000`,
+    runnable: true,
+  }],
   'plot.export': [{
     title: '出力形式を拡張子から選ぶ',
     titleEn: 'Choose an encoder by file extension',
