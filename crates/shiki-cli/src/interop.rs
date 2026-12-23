@@ -325,6 +325,7 @@ fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Falli
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
         emit_snapshot(command, data)
     };
+    // `emit_snapshot` keeps the code of an error and its place in `sources`.
     let description = emit("emit-wit", snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
     let hex = if target == "wit" {

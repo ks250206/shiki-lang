@@ -1,0 +1,8 @@
+fn main() effects { Console } {
+  let f = fn(x: Int) -> Int { x }
+  println(f)
+  println(f.to_string())
+  println([1].iter().to_string())
+  println((1, f))
+  println(format("{} {}", [1].iter(), f))
+}

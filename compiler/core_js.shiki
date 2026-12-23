@@ -836,6 +836,24 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   assert url_component("a b+日.mjs.map") == "a%20b%2B%E6%97%A5.mjs.map"
 }
 
+@test fn invalid_core_is_reported_at_its_source() {
+  let src = "fn f() -> Int { 1 }\nfn main() effects { Console } { println(f()) }"
+  let good = lower.package([("@", src)]).unwrap()
+  let mut functions = good.functions
+  for i in 0..<functions.len() {
+    let f = functions[i]
+    if f.signature.item.name.ends_with("f") {
+      functions[i] = ir.Function { signature: ir.Signature { result: ir.Ty.Bool, ..f.signature }, ..f }
+    }
+  }
+  let d = core_opt.optimize(ir.Program { functions, ..good }, "").unwrap_err()
+  // Not SHK-B001, which lets `--pipeline auto` try another backend.
+  assert d.code == "SHK-B006"
+  assert d.message.starts_with("internal compiler error: ")
+  assert d.message.ends_with(" b0 v0: TypeMismatch(Bool, Int))")
+  assert d.at.file == 0 && d.at.start < src.len() && d.at.end <= src.len()
+}
+
 @test fn optimizes_before_emission() {
   let src = "fn id(x: Int) -> Int { x }\nfn main() effects { Console } { println(id([2, 3][0]) + 40) }"
   let sources = [("@", src)]

@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  println((-2.4).to_int())
+  println((1.0 / 0.0).to_int())
+  println(3.9.to_int().unwrap_or(0) + 1)
+  println('a'.to_int())
+  println([1.5, 2.5].iter().filter_map(fn(x) { x.to_int() }).collect())
+}

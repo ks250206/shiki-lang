@@ -14,10 +14,7 @@ impl Checked<'_> {
         })?;
         let p = ir::lower_reachable(self, &[name])?;
         ir::core::check_portable_subset(&p)?;
-        let verified = ir::verify(&p).map_err(|e| Unsupported {
-            span: e[0].span,
-            feature: "unverified Core IR",
-        })?;
+        let verified = ir::verify(&p).map_err(|e| Unsupported::unverified(&e))?;
         let mut code = Emitter(&verified).emit(name)?;
         locate(&mut code, table, &self.program.shifted);
         Ok(Lowered {

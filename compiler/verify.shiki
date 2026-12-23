@@ -882,20 +882,20 @@ fn kind_ty(k: String, any: ir.Ty) -> ir.Ty {
 
 // `intrinsic::opaque`: whether `t` holds a function, environment, trait
 // object, open parameter or Never, which the structural intrinsics refuse.
-fn opaque(p: ir.Program, t: ir.Ty) -> Bool { opaque_in(p, t, [], []).0 }
+pub fn opaque(adts: Array[ir.Adt], t: ir.Ty) -> Bool { opaque_in(adts, t, [], []).0 }
 
 // `path` holds the declarations around `t`. The fields of one that contains
 // itself at other arguments, such as `Nest[Array[T]]`, are already being
 // checked, so only the arguments are new. Its instances have no end.
-fn opaque_in(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty], path: Array[Int]) -> (Bool, Array[ir.Ty]) {
+fn opaque_in(adts: Array[ir.Adt], t: ir.Ty, seen: Array[ir.Ty], path: Array[Int]) -> (Bool, Array[ir.Ty]) {
   match t {
     ir.Ty.Function(_, _, _) => (true, seen),
     ir.Ty.Environment(_) => (true, seen),
     ir.Ty.Dyn(_, _) => (true, seen),
     ir.Ty.Param(_) => (true, seen),
     ir.Ty.Never => (true, seen),
-    ir.Ty.Array(e) => opaque_in(p, e, seen, path),
-    ir.Ty.Slice(e) => opaque_in(p, e, seen, path),
+    ir.Ty.Array(e) => opaque_in(adts, e, seen, path),
+    ir.Ty.Slice(e) => opaque_in(adts, e, seen, path),
     ir.Ty.Adt(id, args) => {
       if seen.contains(t) {
         return (false, seen)
@@ -903,7 +903,7 @@ fn opaque_in(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty], path: Array[Int]) -> (
       let mut seen = seen
       if path.contains(id) {
         for a in args {
-          let (found, more) = opaque_in(p, a, seen, path)
+          let (found, more) = opaque_in(adts, a, seen, path)
           seen = more
           if found {
             return (true, seen)
@@ -912,7 +912,7 @@ fn opaque_in(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty], path: Array[Int]) -> (
         return (false, seen)
       }
       seen = seen.push(t)
-      let adt = match p.adts.get(id) {
+      let adt = match adts.get(id) {
         Some(a) => a,
         None => return (true, seen),
       }
@@ -928,7 +928,7 @@ fn opaque_in(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty], path: Array[Int]) -> (
         },
       }
       for f in fields {
-        let (found, more) = opaque_in(p, subst(f.ty, args), seen, path.push(id))
+        let (found, more) = opaque_in(adts, subst(f.ty, args), seen, path.push(id))
         seen = more
         if found {
           return (true, seen)
@@ -1160,7 +1160,7 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
   let mut out: Array[Report] = []
   // `value.nests` takes any type.
   if generic && name != "value.nests" {
-    if opaque(c.program, any) {
+    if opaque(c.program.adts, any) {
       out = out.concat(shape(args.get(0), "value without functions", any))
     }
   }
@@ -2522,6 +2522,18 @@ pub fn violation_text(v: Violation) -> String {
   }
   let parts = [or_dash("f", v.function), declaration, or_dash("b", v.block), or_dash("i", v.index), or_dash("v", v.value), dump.span(v.span), kind_text(v.kind)]
   parts.join(" ")
+}
+
+// The place and the kind of a violation, for the report of a compiler bug.
+pub fn explain(p: ir.Program, v: Violation) -> String {
+  let mut at: Array[String] = []
+  if let Some(i) = v.function {
+    at = at.push(if i < p.functions.len() { p.functions[i].signature.item.name } else { "f" + i.to_string() })
+  }
+  if v.block.is_some() { at = at.push(or_dash("b", v.block)) }
+  if v.index.is_some() { at = at.push(or_dash("i", v.index)) }
+  if v.value.is_some() { at = at.push(or_dash("v", v.value)) }
+  at.push(kind_text(v.kind)).join(" ")
 }
 
 // `ok`, or one line per violation in order.

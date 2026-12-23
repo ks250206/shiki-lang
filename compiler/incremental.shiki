@@ -202,14 +202,14 @@ fn unpack(file: Int, data: String, d: Declarations) -> Tables {
 
 // Specialized objects have a different coordinate system. Use the mapped
 // diagnostics and normalization of the full checker for those packages.
-pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, Array[(String, String)]), resolve.Problem] effects { Async, Process } {
+pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
   for (_, source) in sources {
     if parser.specialize_objects(source) != source {
       return check.prepare(sources)
     }
   }
   let c = await checked(sources, parsed, scope)?
-  check.finish(sources, c)
+  check.finish(check.unchanged(sources), c)
 }
 
 pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {

@@ -235,6 +235,13 @@ static int show(Sink *file, Slot root) {
       --top;
       continue;
     }
+    // A generator's state and the thunks of a pipeline are not data.
+    if (v.kind == RECORD && v.owner->descriptor && !strcmp(v.owner->descriptor, "@WgIter")) {
+      put_string("<iterator>", file);
+      if (!top) break;
+      --top;
+      continue;
+    }
     int width = tree_width(v);
     if (width) {
       if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }

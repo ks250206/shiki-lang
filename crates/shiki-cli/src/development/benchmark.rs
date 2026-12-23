@@ -191,7 +191,7 @@ fn compiled(
     let checked = shiki_interpreter::check(&program)?;
     if matches!(target, "gpu" | "cpu") {
         let core = shiki_interpreter::ir::lower_reachable(&checked, &["main"])
-            .map_err(|e| Diagnostic::new("SHK-B001", e.span, e.feature))?;
+            .map_err(|e| e.diagnostic(str::to_owned))?;
         return shiki_compiler::compiler_host::sample_core(core, target, warmup, fixed);
     }
     if target == "jit" {

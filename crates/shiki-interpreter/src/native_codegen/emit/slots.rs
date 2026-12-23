@@ -1061,8 +1061,8 @@ fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     let Shape::Record(fields) = &adt.shape else {
         unreachable!("checked record")
     };
-    if matches!(name, "WgMap" | "WgSet")
-        && fields.len() == 1
+    // `show` prints these by kind, not by their private fields.
+    if (matches!(name, "WgMap" | "WgSet") && fields.len() == 1 || name == "WgIter")
         && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))
     {
         data.push(b'@');

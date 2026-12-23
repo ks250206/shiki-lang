@@ -466,8 +466,13 @@ fn run_on(
 fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)], json: bool) {
     let d = &failure.diagnostic;
     let (path, source) = &sources[d.span.file];
+    let written = crate::host_source::written(path, source, d.span);
+    let (shown, span) = written
+        .as_ref()
+        .map_or((source, d.span), |(text, span)| (text, *span));
     if json {
-        let mut value = super::located_json(path, source, d);
+        let located = Diagnostic::new(d.code, span, d.message.clone());
+        let mut value = super::located_json(path, shown, &located);
         super::attach_backtrace_json(&mut value, path, source, Some(sources), d);
         value["test"] = json!(case.name);
         if let Some(i) = case.case {
@@ -484,7 +489,7 @@ fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)
         Some(arguments) => eprintln!("test '{}' failed for case {arguments}", case.name),
         None => eprintln!("test '{}' failed", case.name),
     }
-    let (line, column) = super::line_column(source, d.span.start);
+    let (line, column) = super::line_column(shown, span.start);
     eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
     super::print_backtrace_text(path, source, Some(sources), d);
     for line in &failure.diff {
@@ -521,7 +526,7 @@ fn summary(outcomes: &[Outcome<'_>], sources: &[(String, String)], json: bool) {
             .iter()
             .map(|o| {
                 let (path, source) = &sources[o.case.span.file];
-                let (line, _) = super::line_column(source, o.case.span.start);
+                let (line, _) = crate::host_source::location(path, source, o.case.span);
                 let mut value = json!({"name": o.case.name, "file": path, "line": line});
                 match &o.ran {
                     None => value["status"] = json!("skipped"),
@@ -923,7 +928,7 @@ fn junit(outcomes: &[Outcome<'_>], sources: &[(String, String)]) -> String {
                 .strip_prefix(case.module.as_str())
                 .and_then(|n| n.strip_prefix('.'))
                 .unwrap_or(name);
-            let (line, _) = super::line_column(source, case.span.start);
+            let (line, _) = crate::host_source::location(path, source, case.span);
             let head = format!(
                 "    <testcase name=\"{}\" classname=\"{}\" file=\"{}\" line=\"{line}\"",
                 xml(name),
@@ -938,7 +943,7 @@ fn junit(outcomes: &[Outcome<'_>], sources: &[(String, String)]) -> String {
             if let Some(f) = &r.failure {
                 let d = &f.diagnostic;
                 let (fpath, fsource) = &sources[d.span.file];
-                let (l, c) = super::line_column(fsource, d.span.start);
+                let (l, c) = crate::host_source::location(fpath, fsource, d.span);
                 let mut body = format!("{fpath}:{l}:{c}: error[{}]: {}", d.code, d.message);
                 if let Some(arguments) = &case.arguments {
                     body += &format!("\ncase {arguments}");

@@ -36,7 +36,7 @@ pub use run::{
     prepare_main_with_config,
 };
 pub(crate) use verify::subst;
-pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
+pub use verify::{Declaration, INTERNAL, Verified, Violation, ViolationKind, internal, verify};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use verify::{split_dominators_with, successors};
 

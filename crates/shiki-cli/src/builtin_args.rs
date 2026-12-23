@@ -1,6 +1,7 @@
 //! ADR 0320. Adapt explicit builtin calls at the shared host package boundary.
 //! Insert typed blocks around calls and their inputs. Arguments stay in
 //! place, so nested calls, short circuiting and early returns keep their scope.
+use crate::origin::{self, Origin};
 use shiki_syntax::{Diagnostic, Fallible, Kind, Token, lex};
 
 enum Annotation {
@@ -54,9 +55,9 @@ fn constructor_input(owner: &str, member: &str, ty: &str, comma: Option<usize>) 
     })
 }
 
-pub fn translate(source: &mut String) -> Fallible<()> {
+pub fn translate(source: &mut String) -> Fallible<Origin> {
     if !source.contains('.') {
-        return Ok(());
+        return Ok(Origin::same(source));
     }
     let imported_soa = source.contains("Soa")
         && source.contains("import")
@@ -70,10 +71,10 @@ pub fn translate(source: &mut String) -> Fallible<()> {
         && !source.contains("post")
         && !source.contains("Deque")
     {
-        return Ok(());
+        return Ok(Origin::same(source));
     }
     let Ok(tokens) = lex(source) else {
-        return Ok(());
+        return Ok(Origin::same(source));
     };
     let tokens: Vec<Token> = tokens
         .into_iter()
@@ -89,7 +90,7 @@ pub fn translate(source: &mut String) -> Fallible<()> {
             "(" | "[" | "{" => stack.push(i),
             ")" | "]" | "}" => {
                 let Some(open) = stack.pop() else {
-                    return Ok(());
+                    return Ok(Origin::same(source));
                 };
                 end[open] = i;
             }
@@ -243,14 +244,29 @@ pub fn translate(source: &mut String) -> Fallible<()> {
             ));
         }
         let ty = &source[tokens[open].span.end..tokens[list_end(open)].span.start];
+        // A diagnostic of the type or of the call points at the written one.
+        let markable = origin::markable(source);
+        let mark = |range: std::ops::Range<usize>| {
+            if markable {
+                origin::copied(source, range)
+            } else {
+                source[range].to_owned()
+            }
+        };
+        let written = mark(tokens[open].span.end..tokens[list_end(open)].span.start);
         let data = if owner == "Csv" {
-            format!("Array[{ty}]")
+            format!("Array[{written}]")
         } else {
-            ty.to_owned()
+            written.clone()
         };
         let call = format!("{owner}.{member}");
         // The binding is private to the block and not in scope in its initializer.
         let name = format!("__shiki_builtin_{}", t.span.start);
+        let callee = if receiver {
+            call.clone()
+        } else {
+            mark(t.span.start..tokens[dot + 1].span.end)
+        };
         let (prefix, stop) = match kind {
             Annotation::Input => {
                 let first = separators[args].1.unwrap_or(end[args]);
@@ -258,12 +274,12 @@ pub fn translate(source: &mut String) -> Fallible<()> {
                     continue;
                 }
                 (
-                    format!("{call}(({{ let {name}: {data} = "),
+                    format!("{callee}(({{ let {name}: {data} = "),
                     tokens[first].span.start,
                 )
             }
             Annotation::Output => (
-                format!("({{ let {name}: Result[{data}, String] = {call}("),
+                format!("({{ let {name}: Result[{data}, String] = {callee}("),
                 tokens[end[args]].span.end,
             ),
             // Stage 0 only exposes Deque.new and push_back. Bind the array
@@ -279,7 +295,7 @@ pub fn translate(source: &mut String) -> Fallible<()> {
                 edits.push((
                     t.span.start,
                     tokens[args].span.end,
-                    format!("({{ let {name}_items: Array[{ty}] = "),
+                    format!("({{ let {name}_items: Array[{written}] = "),
                 ));
                 edits.push((tokens[list_end(args)].span.start, tokens[end[args]].span.end,
                     format!("; let mut {name}: Deque[{ty}] = Deque.new(); for item in {name}_items {{ {name} = {name}.push_back(item) }}; {name} }})")));
@@ -287,7 +303,7 @@ pub fn translate(source: &mut String) -> Fallible<()> {
                 continue;
             }
             Annotation::Constructor(_) => {
-                let mut prefix = format!("({{ let {name}: {owner}[{ty}] = {call}(");
+                let mut prefix = format!("({{ let {name}: {owner}[{written}] = {callee}(");
                 // Keep the selector's key type inferred, including when
                 // the closure is parenthesized.
                 if owner == "BinaryHeap" && member.ends_with("_by_key") {
@@ -338,19 +354,12 @@ pub fn translate(source: &mut String) -> Fallible<()> {
         edits.push((stop, stop, format!("; {name} }})")));
     }
     if edits.is_empty() {
-        return Ok(());
+        return Ok(Origin::same(source));
     }
     // Equal offsets close the innermost expression first.
     edits.reverse();
     edits.sort_by_key(|edit| edit.0);
-    let mut out = String::new();
-    let mut last = 0;
-    for (start, end, text) in edits {
-        out.push_str(&source[last..start]);
-        out.push_str(&text);
-        last = end;
-    }
-    out.push_str(&source[last..]);
+    let (out, origin) = origin::apply(source, &edits);
     *source = out;
-    Ok(())
+    Ok(origin)
 }

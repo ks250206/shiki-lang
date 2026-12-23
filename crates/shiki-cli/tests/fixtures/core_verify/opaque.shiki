@@ -1,0 +1,20 @@
+struct Holder[T] { items: Iterator[T], n: Int }
+
+enum Side {
+  Left(Iterator[Int], String),
+  Right { f: fn(Int) -> Int },
+  Neither,
+}
+
+fn main() effects { Console } {
+  println(Map.new().insert(1, 2).keys())
+  println([1, 2].iter())
+  println([1, 2].iter().map(fn(x) { x + 1 }).to_string())
+  println((1, [2].iter(), Some("a".chars())))
+  println([[1].iter()])
+  println(Map.new().insert("k", [1].iter()))
+  println([Left([1].iter(), "x"), Right { f: fn(x) { x } }, Neither])
+  println((Some(fn(x: Int) { x }), [1].iter(), 'c', "q\""))
+  println(Holder { items: [1].iter(), n: 2 })
+  println(Map.new().insert(1, 2).keys().map(fn(x) { x * 2 }).collect())
+}

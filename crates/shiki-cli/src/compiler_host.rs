@@ -7,6 +7,22 @@ pub mod native;
 pub mod route;
 use route::By;
 
+/// Tests break the result type of `main` with SHIKI_TEST_CORE_FAULT, to check
+/// how each route reports a compiler bug. `name` is the place that asks.
+pub fn test_fault(
+    name: &str,
+    core: &mut shiki_interpreter::ir::Program<shiki_interpreter::ir::core::Function>,
+) {
+    if std::env::var_os("SHIKI_TEST_CORE_FAULT").is_none_or(|v| v != name) {
+        return;
+    }
+    for f in &mut core.functions {
+        if matches!(f.signature.item.name.as_str(), "main" | "@::main") {
+            f.signature.result = shiki_interpreter::ir::IrTy::Bool;
+        }
+    }
+}
+
 /// A nonempty working directory selects a staged compiler invocation.
 /// Running the resulting user program retains the caller's environment.
 pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::Command> {
@@ -81,7 +97,7 @@ thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -479,11 +495,25 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
 // Key by exact input, so a file changed after preflight cannot pick up
 // another revision's translation.
 pub fn host_source(source: String) -> String {
-    TRANSLATIONS.with_borrow(|map| map.get(&source).cloned().unwrap_or(source))
+    host_origin(&source).0
 }
 
+/// The translation and the pieces of its passes, for `Origin::parse`.
+pub fn host_origin(source: &str) -> (String, String) {
+    TRANSLATIONS.with_borrow(|map| {
+        map.get(source)
+            .cloned()
+            .unwrap_or_else(|| (source.to_owned(), String::new()))
+    })
+}
+
+/// A driver sends the pieces behind the text. An older one sends only text.
 pub fn register_source(original: String, translated: String) {
-    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, translated));
+    let (text, pieces) = translated
+        .rsplit_once('\0')
+        .map_or((translated.as_str(), ""), |(text, pieces)| (text, pieces));
+    let entry = (text.to_owned(), pieces.to_owned());
+    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, entry));
 }
 
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
@@ -693,6 +723,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0opt-disable" => {
             vec![std::env::var("SHIKI_OPT_DISABLE").unwrap_or_default()]
+        }
+        // Tests break the Core of `main` with this, to check how each route
+        // reports a compiler bug.
+        "Fs.read_text" if arg(0)? == "\0core-fault" => {
+            vec![std::env::var("SHIKI_TEST_CORE_FAULT").unwrap_or_default()]
         }
         "Fs.read_text" if arg(0)? == "\0complex-prelude" => {
             vec![shiki_interpreter::ir::prelude::COMPLEX.into()]
@@ -1244,9 +1279,13 @@ pub struct UserCore {
     pub sources: Vec<(String, String)>,
 }
 
-pub fn user_core(request: &str) -> io::Result<UserCore> {
+/// The inner error is an internal compiler error.
+pub fn user_core(request: &str) -> io::Result<Result<UserCore, shiki_syntax::Diagnostic>> {
     let crate::Input { core, sources, .. } = user_input(request)?;
-    Ok(UserCore { core, sources })
+    Ok(match crate::ir::verify(&core) {
+        Ok(_) => Ok(UserCore { core, sources }),
+        Err(errors) => Err(crate::ir::internal(&errors)),
+    })
 }
 
 fn user_input(request: &str) -> io::Result<crate::Input> {
@@ -1258,17 +1297,22 @@ fn user_input(request: &str) -> io::Result<crate::Input> {
     {
         return Err(io::Error::other("invalid Core request"));
     }
-    shiki_interpreter::ir::verify(&input.core)
-        .map_err(|_| io::Error::other("invalid user Core"))?;
     Ok(input)
 }
 
 fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
     let mut input = user_input(request)?;
+    if let Err(errors) = crate::ir::verify(&input.core) {
+        return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
+    }
     fold_float_text(&mut input.core);
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
-    let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
-        .map_err(|_| io::Error::other("invalid optimized Core"))?;
+    let verified = match crate::ir::opt::verify_native(&mut input.core, &config) {
+        Ok(verified) => verified,
+        Err(errors) => {
+            return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
+        }
+    };
     let target = if jit { "jit" } else { "interpreter" };
     let refused = |message: String| {
         reject(By::Stage2, "generate", &message);
@@ -1276,8 +1320,14 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         io::Error::other(message)
     };
     let outcome = if jit {
-        let code = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
-            .map_err(|e| refused(format!("JIT: {e:?}")))?;
+        use shiki_interpreter::native_codegen::jit::{self, Rejection};
+        let code = match jit::compile_verified(&verified) {
+            Ok(code) => code,
+            Err(Rejection::Unsupported(u)) if let Some(d) = u.internal() => {
+                return Ok(failed(&d, &input.sources, json));
+            }
+            Err(e) => return Err(refused(format!("JIT: {e:?}"))),
+        };
         let main = code
             .function("main")
             .or_else(|| code.function("@::main"))
@@ -1297,18 +1347,22 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
             verified.program().functions[main.0].signature.item.span,
         )
     };
-    if let Err(d) = outcome {
-        let mut result = status(false);
-        let (path, text) = input.sources.get(d.span.file).cloned().unwrap_or_default();
-        result[2] = if json {
-            diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
-        } else {
-            let (line, column) = crate::lines::line_column(&text, d.span.start);
-            format!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message)
-        } + "\n";
-        return Ok(result);
-    }
-    Ok(status(true))
+    Ok(match outcome {
+        Err(d) => failed(&d, &input.sources, json),
+        Ok(()) => status(true),
+    })
+}
+
+fn failed(d: &shiki_syntax::Diagnostic, sources: &[(String, String)], json: bool) -> Vec<String> {
+    let mut result = status(false);
+    let (path, text) = sources.get(d.span.file).cloned().unwrap_or_default();
+    result[2] = if json {
+        diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
+    } else {
+        let (line, column) = crate::lines::line_column(&text, d.span.start);
+        format!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message)
+    } + "\n";
+    result
 }
 
 fn check_output(path: &Path) -> io::Result<()> {

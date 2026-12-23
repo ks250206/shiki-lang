@@ -11,6 +11,7 @@ module check
 import arguments
 import ast
 import lexer
+import origin
 import parser
 import places
 import upcast
@@ -20,12 +21,33 @@ import resolve.{Loc, Problem}
 import infer
 import solver
 
+// A rewritten package. `origins` has the pieces of each pass for a file,
+// joined by `|` in the order of the passes.
+pub struct Adapted { pub files: Array[(String, String)], pub origins: Array[String], pub problems: Array[Problem] }
+
+fn adapt(before: Adapted, marked: Array[(String, String)]) -> Adapted {
+  let mut files: Array[(String, String)] = []
+  let mut origins: Array[String] = []
+  for (i, (key, text)) in marked.iter().enumerate() {
+    let (plain, pieces) = origin.collect(before.files[i].1, text)
+    files = files.push((key, plain))
+    let known = before.origins[i]
+    // A pass that changed nothing has nothing to tell.
+    origins = origins.push(if plain == before.files[i].1 { known } else if known == "" { pieces } else { known + "|" + pieces })
+  }
+  Adapted { files, origins, ..before }
+}
+
+pub fn unchanged(sources: Array[(String, String)]) -> Adapted {
+  Adapted { files: sources, origins: sources.iter().map(fn(_: (String, String)) { "" }).collect(), problems: [] }
+}
+
 pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
   let (checked, _) = prepare(sources)?
   Ok(checked)
 }
 
-pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapted), Problem] {
   let mut specialized: Array[(String, String)] = []
   let mut sites: Array[Array[(Int, Int, Int)]] = []
   for (key, text) in sources {
@@ -45,16 +67,16 @@ pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array
   let modules = resolve.load(specialized).map_err(written)?
   let g = resolve.globals(modules).map_err(written)?
   let checked = infer.check(g).map_err(written)?
-  finish(specialized, checked)
+  finish(adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect()), checked)
 }
 
-pub fn finish(specialized: Array[(String, String)], checked: infer.Checked) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+pub fn finish(special: Adapted, checked: infer.Checked) -> Result[(infer.Checked, Adapted), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names
   // before projecting dyn arguments, then check the generated positional calls.
-  let normalized = arguments.normalize(specialized, checked)
-  let bound = if normalized == specialized { checked } else { recheck(normalized, checked)? }
-  let result = project(normalized, bound)
-  if result == normalized { Ok((bound, normalized)) } else { Ok((recheck(result, bound)?, result)) }
+  let normalized = adapt(special, arguments.marked(special.files, checked))
+  let bound = if normalized.files == special.files { checked } else { recheck(normalized.files, checked)? }
+  let result = adapt(normalized, projected(normalized.files, bound))
+  if result.files == normalized.files { Ok((bound, normalized)) } else { Ok((recheck(result.files, bound)?, result)) }
 }
 
 // Explicit arguments stay in evaluation order. Default expressions move
@@ -106,9 +128,10 @@ fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[
   infer.check(resolve.globals(modules)?)
 }
 
-fn project(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
+// The projections with the marks of `origin`.
+fn projected(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
   if !c.coercions.entries().any(fn(e: (Int, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
-    return files
+    return files.iter().map(fn(f: (String, String)) { (f.0, origin.copied(origin.markable(f.1), 0, f.1)) }).collect()
   }
   let mut result: Array[(String, String)] = []
   for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
@@ -124,9 +147,14 @@ fn binding_problem(p: Problem) -> Bool {
   p.code == "SHK-T002" && ["unknown parameter '", "duplicate argument '", "missing required argument '", "too many positional arguments", "named arguments require"].iter().any(fn(prefix: String) { p.message.starts_with(prefix) })
 }
 
-pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)], Array[Problem]) {
-  let files = sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_objects(pair.1)) }).collect()
-  let (c, errors) = match check_lenient(files) { Ok(pair) => pair, Err(_) => return (files, []) }
+// The files for the host, which spells updates of a Map with its methods.
+// `checked` must describe exactly these files.
+pub fn hosted(files: Adapted, checked: infer.Checked) -> Adapted { adapt(files, places.marked(files.files, checked)) }
+
+pub fn host_sources(sources: Array[(String, String)]) -> Adapted {
+  let special = adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect())
+  let files = special.files
+  let (c, errors) = match check_lenient(files) { Ok(pair) => pair, Err(_) => return special }
   let mut problems: Array[Problem] = []
   for p in errors {
     if !binding_problem(p) { continue }
@@ -139,15 +167,16 @@ pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)
       problems = problems.push(Problem { at: Loc { file: i, start, end }, ..p })
     }
   }
-  let bound = arguments.normalize(files, c)
-  let checked = if bound == files { c } else {
-    match check_lenient(bound) { Ok((checked, _)) => checked, Err(_) => return (bound, problems) }
+  let special = Adapted { problems, ..special }
+  let bound = adapt(special, arguments.marked(files, c))
+  let checked = if bound.files == files { c } else {
+    match check_lenient(bound.files) { Ok((checked, _)) => checked, Err(_) => return bound }
   }
-  let projected = project(bound, checked)
-  if projected == bound {
-    return (places.normalize(bound, checked), problems)
+  let result = adapt(bound, projected(bound.files, checked))
+  if result.files == bound.files {
+    return hosted(bound, checked)
   }
-  match check_lenient(projected) { Ok((checked, _)) => (places.normalize(projected, checked), problems), Err(_) => (projected, problems) }
+  match check_lenient(result.files) { Ok((checked, _)) => hosted(result, checked), Err(_) => result }
 }
 
 // Best-effort body inference for host translation and differential tests.
@@ -274,7 +303,8 @@ fn interpolation_types() {
 fn argument_binding() {
   let lib = ("lib", "module lib\nfn port() -> Int { 42 }\npub fn connect(a: Int, b: Int = port()) -> Int { a - b }")
   let src = "import lib\nfn f(a: Int) -> Int { lib.connect(b: lib.connect(a:), a:) }"
-  let (_, sources) = prepare([("@", src), lib]).unwrap()
+  let (_, adapted) = prepare([("@", src), lib]).unwrap()
+  let sources = adapted.files
   assert sources[0].1.contains("let __shikiArg0 = lib.connect(a, lib.__shikiArgdefaultArg")
   assert sources[0].1.contains("lib.connect(__shikiArg1, __shikiArg0)")
   assert check_package([("@", "import lib.{connect}\nfn f() -> Int { connect(3) }"), lib]).is_ok()

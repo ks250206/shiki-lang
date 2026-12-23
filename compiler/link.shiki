@@ -2,6 +2,7 @@ module link
 
 import determinism
 import core_json
+import core_opt
 import resolve
 
 extern "C" fn shiki_emit_v1(directory: Array[Int]) -> Int effects { Unsafe }
@@ -10,10 +11,21 @@ fn scalars(text: String) -> Array[Int] {
   text.chars().map(fn(c: Char) { c.to_int() }).collect()
 }
 
+// The code of a failure. A verifier failure in the host is a compiler bug,
+// so it keeps its own code and never permits a handoff.
+fn code_of(message: String) -> String {
+  for code in ["SHK-B001", core_opt.INTERNAL] {
+    if message.starts_with(code) {
+      return code
+    }
+  }
+  "SHK-B002"
+}
+
 fn failure(status: Int) -> String {
   match status {
     1 => "SHK-B001 invalid Core JSON",
-    2 => "SHK-B001 Core verification failed",
+    2 => core_opt.INTERNAL,
     3 => "SHK-B001 native object emission failed",
     4 => "SHK-B002 native ABI mismatch",
     5 => "SHK-B002 cannot stage native object",
@@ -37,8 +49,8 @@ pub async fn native(source: String, args: Array[String], policy: String) -> Resu
       let (reason, position) = message.split_once("\0").unwrap_or((message, "0 0 0"))
       let parts = position.split(" ")
       let at = resolve.Loc { file: parts[0].to_int().unwrap_or(0), start: parts[1].to_int().unwrap_or(0), end: parts[2].to_int().unwrap_or(0) }
-      let code = if reason.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
-      let detail = if at.end > at.start { reason.strip_prefix(code + " ").unwrap_or(reason) } else { reason.strip_prefix("SHK-B001 ").unwrap_or(reason) }
+      let code = code_of(reason)
+      let detail = if code == "SHK-B002" && at.end <= at.start { reason } else { reason.strip_prefix(code + " ").unwrap_or(reason) }
       Err(resolve.problem(code, at, detail))
     },
   }
@@ -84,7 +96,7 @@ async fn invoke(source: String, args: Array[String], located: Bool, policy: Stri
     Err(message) => return Err("SHK-B002 compiler FFI: " + message),
     Ok(status) => if status != 0 {
       let reason = match await Fs.read_text(dir + "/error.txt") {
-        Ok(detail) => ": " + detail,
+        Ok(detail) => (if status == 2 { " " } else { ": " }) + detail,
         Err(_) => "",
       }
       if located {
@@ -201,7 +213,10 @@ pub async fn build_or_handoff(source: String, args: Array[String], allow_handoff
   match await invoke(source, args, false, "") {
     Ok(()) => Ok(false),
     Err(message) => {
-      let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
+      let code = code_of(message)
+      if code == core_opt.INTERNAL {
+        return Err(message)
+      }
       if allow_handoff && code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }
