@@ -1,6 +1,6 @@
 //! Read a WIT file or directory once, order its packages and resolve them.
 //! Nothing is downloaded, and no path outside the WIT root is opened.
-use super::{Error, Limits};
+use super::{Error, Limits, build::children};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,8 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use wit_parser::{
-    Function, PackageId, PackageName, Resolve, SourceMap, TypeDefKind, UnresolvedPackage,
-    UnresolvedPackageGroup, WorldItem,
+    Function, PackageId, PackageName, Resolve, SourceMap, Type, TypeDefKind, TypeId, TypeOwner,
+    UnresolvedPackage, UnresolvedPackageGroup, WorldItem, WorldKey,
 };
 
 /// One file of the resolved graph. The path is relative to the WIT root and
@@ -273,7 +273,8 @@ struct Work {
     /// Worlds and `include` statements. Each copies any item at most once.
     copies: u64,
     items: u64,
-    /// `include w with { a as b }` can add a copy of the largest item.
+    /// `include w with { a as b }` can add a copy of the largest item. An
+    /// inline interface is one item with all its functions and types.
     renames: u64,
     largest: u64,
 }
@@ -290,6 +291,14 @@ fn members(kind: &TypeDefKind) -> usize {
     }
 }
 
+/// The size of a type that has no name, so belongs to the item that uses it.
+fn unnamed(package: &UnresolvedPackage, sizes: &[u64], ty: &Type) -> u64 {
+    match ty {
+        Type::Id(id) if package.types[*id].owner == TypeOwner::None => sizes[id.index()],
+        _ => 0,
+    }
+}
+
 impl Work {
     fn add(
         &mut self,
@@ -297,19 +306,30 @@ impl Work {
         sources: &SourceMap,
         limits: &Limits,
     ) -> Result<(), Error> {
-        let largest = &mut self.largest;
-        let mut item = |parts: usize| {
-            let size = 1 + parts as u64;
-            *largest = (*largest).max(size);
-            size
-        };
+        // A copied item also copies the unnamed types that it contains. A type
+        // comes after its parts, so one pass finds the size of every type.
+        let mut sizes = Vec::<u64>::with_capacity(package.types.len());
         for (_, ty) in package.types.iter() {
-            self.items += item(members(&ty.kind));
+            let own = 1 + members(&ty.kind) as u64;
+            self.items += own;
+            let parts = children(&ty.kind).iter().fold(own, |n, part| {
+                n.saturating_add(unnamed(package, &sizes, part))
+            });
+            self.largest = self.largest.max(parts);
+            sizes.push(parts);
         }
-        let mut function = |f: &Function| item(f.params.len());
+        let function = |f: &Function| {
+            let types = f.params.iter().map(|p| &p.ty).chain(&f.result);
+            types.fold(1 + f.params.len() as u64, |n, ty| {
+                n.saturating_add(unnamed(package, &sizes, ty))
+            })
+        };
+        let named = |id: &TypeId| sizes[id.index()];
         self.items += package.interfaces.len() as u64;
         for (_, interface) in package.interfaces.iter() {
-            self.items += interface.functions.values().map(&mut function).sum::<u64>();
+            for f in interface.functions.values() {
+                self.items += 1 + f.params.len() as u64;
+            }
         }
         let mut last = None;
         for (_, world) in package.worlds.iter() {
@@ -319,11 +339,20 @@ impl Work {
                 .iter()
                 .map(|i| i.names.len() as u64)
                 .sum::<u64>();
-            for item in world.imports.values().chain(world.exports.values()) {
-                self.items += match item {
-                    WorldItem::Function(f) => function(f),
-                    _ => 1,
+            for (key, item) in world.imports.iter().chain(&world.exports) {
+                let (count, size) = match (key, item) {
+                    (_, WorldItem::Function(f)) => (1 + f.params.len() as u64, function(f)),
+                    // An interface with its own name is shared, not copied.
+                    (WorldKey::Name(_), WorldItem::Interface { id, .. }) => {
+                        let interface = &package.interfaces[*id];
+                        let functions = interface.functions.values().map(function);
+                        let parts = functions.chain(interface.types.values().map(named));
+                        (1, parts.fold(1, u64::saturating_add))
+                    }
+                    _ => (1, 1),
                 };
+                self.items += count;
+                self.largest = self.largest.max(size);
             }
             // The worlds of other packages are placeholders without a span.
             if world.span.is_known() {

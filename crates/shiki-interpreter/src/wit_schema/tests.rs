@@ -1199,6 +1199,31 @@ fn repeated_includes_are_counted_before_they_are_copied() {
             &["app.wit:1003:7: resolving 2001 worlds and includes with 1000"],
         );
     }
+    // An inline interface is one item, but each renamed copy has all its
+    // functions, types and members.
+    let functions = list("g#: func()", 1024).replace(", ", "; ");
+    for body in [
+        functions,
+        list("type t# = u8", 1024).replace(", ", "; "),
+        format!("f: func(x: tuple<{}>);", list("s64", 1024)),
+        format!("record r {{ {} }}", list("m#: s64", 1024)),
+    ] {
+        let base = format!("world base {{ import api: interface {{ {body} }} }}");
+        let includes = (0..200)
+            .map(|i| format!("world w{i} {{ include base with {{ api as x{i} }} }}\n"))
+            .collect::<String>();
+        let text = format!("package a:b; {base}\n{includes}");
+        let e = error(&text, Some("base"));
+        contains(
+            &e,
+            &["app.wit:201:7: resolving 401 worlds and includes with 20"],
+        );
+        // A few copies are within the limit.
+        let text = format!("package a:b; {base}\nworld w {{ include base with {{ api as x }} }}");
+        let few = Schema::parse("a.wit", &text, Some("w"), &Limits::CALL);
+        let few = few.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!few.contains("worlds and includes"), "{few}");
+    }
     assert!(start.elapsed().as_secs() < 30);
 }
 

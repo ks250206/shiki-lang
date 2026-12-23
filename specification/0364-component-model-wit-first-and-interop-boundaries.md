@@ -98,15 +98,19 @@ None of them walks a `Resolve` independently.
   statements, times the items that each could copy, can be at most 2^21.
   A function counts 1 plus its parameters. A type counts 1 plus its fields,
   cases, labels or tuple elements. Each name in `include … with { … }` counts
-  as much as the largest item. This is checked before included worlds are
-  copied.
+  as much as the largest item. For this, an inline interface is one item with
+  all its functions and types, and unnamed types count with the item that
+  uses them. This is checked before included worlds are copied.
 * In a contract, the limits for a type also apply to types that no function
   uses. `Wit.call` checks the size only of types that functions use, and has
   its own expansion limit.
 
 **Diagnostics.** Contract errors use `SHK-B001` and I/O errors `SHK-B002`.
 WIT errors give the WIT file, line and column. Conformance errors give the
-Shiki span and name the WIT item.
+Shiki span and name the WIT item. Text output has one diagnostic for each
+error. JSON output keeps one object for a failed build: its position is that
+of the first error, and each later error is a line of its message that starts
+with `file:line:column: `.
 
 | Condition | Message content |
 | --- | --- |

@@ -39,7 +39,7 @@ struct Measure {
     unsupported: Option<String>,
 }
 
-fn children(kind: &TypeDefKind) -> Vec<Type> {
+pub(super) fn children(kind: &TypeDefKind) -> Vec<Type> {
     match kind {
         TypeDefKind::Record(r) => r.fields.iter().map(|f| f.ty).collect(),
         TypeDefKind::Tuple(t) => t.types.clone(),
