@@ -1,0 +1,12 @@
+// ADR 0280. A handler hides only itself. The handler of B inside the paused
+// body stays selectable, so the clause of A gets 101 and not 0.
+effect A() -> Int
+effect B() -> Int
+
+fn inner() -> Int effects { A } { A() }
+
+fn body() -> Int effects { A } { B.handle(inner, fn() { 101 }) }
+
+fn outer() -> Int effects { B } { A.handle(body, fn() effects { B } { B() }) + B() }
+
+fn main() effects { Console } { println(B.handle(outer, fn() { 7 })) }

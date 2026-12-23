@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  println(Console.capture(fn() effects { Console } { println("in");
+    1
+  }))
+  Console.handle(fn() effects { Console } { print("out") }, fn(text: String) effects { Console } { print("<" + text + ">") })
+}

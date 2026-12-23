@@ -1,0 +1,16 @@
+// A second trap in the cleanup does not replace the first one.
+effect Ask(x: Int) -> Int
+
+fn body() -> Int effects { Ask } {
+  defer {
+    let ignored = Ask(2)
+  }
+  Ask(1)
+}
+
+fn main() effects { Console } {
+  println(Ask.handle(body, fn(x: Int) effects { Console } {
+    println(x)
+    if x == 1 { 1 / 0 } else { 2 / 0 }
+  }))
+}

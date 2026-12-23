@@ -268,6 +268,10 @@ name = "selfhost_async"
 path = "tests/selfhost_async.rs"
 
 [[test]]
+name = "selfhost_effects"
+path = "tests/selfhost_effects.rs"
+
+[[test]]
 name = "selfhost_features"
 path = "tests/selfhost_features.rs"
 
