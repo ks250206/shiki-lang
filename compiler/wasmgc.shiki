@@ -25,6 +25,7 @@ import resolve
 import core_js
 import async_legacy
 import sourcemap
+import features
 import shapes
 import types as source_types
 
@@ -3257,9 +3258,9 @@ fn assertion_prelude() -> String {
   source
 }
 
-fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.Problem] {
+fn portable(c: infer.Checked, wasi: Bool, chosen: features.Features) -> Result[hir.Package, resolve.Problem] {
   if resolve.module_by_path(c.g, "<prelude>").is_some() {
-    return hir.portable_wasm(c, async_mode)
+    return hir.portable_wasm(c, wasi, chosen)
   }
   for m in c.g.modules {
     for node in m.program.arena {
@@ -3267,11 +3268,11 @@ fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.P
         let file = c.g.modules.len()
         let prelude = resolve.load([("@", assertion_prelude())])?[0]
         let lib = resolve.Module { file, path: hir.PRELUDE, prefix: hir.PRELUDE + ".", ..prelude }
-        return hir.portable_wasm(infer.check(resolve.globals(c.g.modules.push(lib))?)?, async_mode)
+        return hir.portable_wasm(infer.check(resolve.globals(c.g.modules.push(lib))?)?, wasi, chosen)
       }
     }
   }
-  hir.portable_wasm(c, async_mode)
+  hir.portable_wasm(c, wasi, chosen)
 }
 
 // Check, lower what `main` reaches (or the async state machine of an
@@ -3314,7 +3315,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
     },
     Some(main) => async_legacy.specialize(checked, main)?,
     None => {
-      let pkg = portable(checked, false)?
+      let pkg = portable(checked, false, features.wasm())?
       lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
     },
   }
@@ -3335,8 +3336,8 @@ pub fn describe(sources: Array[(String, String)]) -> String {
 }
 
 // The module of an already lowered program, in the form of `describe`.
-pub fn describe_core(p: ir.Program) -> String {
-  match core_opt.optimize(p, "").and_then(fn(q: ir.Program) { emit(q).map_err(reject) }) {
+pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
+  match core_opt.optimize(p, "").and_then(fn(q: ir.Program) { module_bytes(q, wasi, [], []).map_err(reject) }) {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }
@@ -4123,16 +4124,13 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
 }
 
 pub fn wasi_package(checked: infer.Checked) -> Result[hir.Package, resolve.Problem] {
-  let p = portable(checked, true)?
-  let mut operations: Map[String, Int] = Map.new()
-  let table = shapes.Table { wasi: true, ..p.table }
-  let added = shapes.imports(table).len() - shapes.host_operations().len()
-  for (index, (_, name)) in shapes.imports(table).iter().enumerate() { operations = operations.insert(name, index + 3) }
-  for name in p.table.operations {
-    let index = p.table.operations.get(name).unwrap()
-    operations = operations.insert(name, if index >= 3 + shapes.host_operations().len() { index + added } else { index })
-  }
-  Ok(hir.Package { table: shapes.Table { operations, ..table }, ..p })
+  portable(checked, true, features.wasm())
+}
+
+// The Core of a WASI program with other language features than
+// `features.wasm()`, from the same package (ADR 0367).
+pub fn wasi_selected(sources: Array[(String, String)], chosen: features.Features) -> Result[ir.Program, resolve.Problem] {
+  lower.reachable(portable(check.check_package(sources)?, true, chosen)?, "main")
 }
 
 // A sign, decimal mantissa and optional signed exponent. NaN is the

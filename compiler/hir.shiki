@@ -60,20 +60,21 @@ fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
 }
 
 pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, false, true, features.none())
+  configured_with(c, bootstrap, false, false, true, features.none())
 }
 
 pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, library, true, features.none())
+  configured_with(c, bootstrap, false, library, true, features.none())
 }
 
-pub fn portable_wasm(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, false, bootstrap, features.wasm())
+// `wasi` adds the operations of WASI and sequential `await`.
+pub fn portable_wasm(c: infer.Checked, wasi: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
+  configured_with(c, wasi, wasi, false, wasi, chosen)
 }
 
 // A program without the services of the compiler, such as a native one.
 pub fn selected(c: infer.Checked, chosen: features.Features) -> Result[Package, resolve.Problem] {
-  configured_with(c, false, false, true, chosen)
+  configured_with(c, false, false, false, true, chosen)
 }
 
 // `for_each` and the other eager methods pass on the effects of a callback
@@ -94,7 +95,7 @@ fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
   if found && f.row == types.pure() { resolve.FnSig { params, row: types.Row { tail: Some("e"), ..f.row }, ..f } } else { f }
 }
 
-fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
+fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool, close_fields: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
@@ -237,7 +238,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_field
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, chosen, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, wasi, library, close_fields, chosen, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

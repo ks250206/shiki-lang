@@ -11,8 +11,12 @@ byte, the exit code, the diagnostics and each output:
 
     python3 scripts/core_parity.py --before OLD/stage2 --after NEW/stage2
 
-A build that stops for a missing tool or library fails the comparison, so build
-the provider archives (`-p shiki-providers -p shiki-host-providers`) first.
+Two equal results count only when both compilers did their work. A build
+succeeds when the outputs of its target exist, and is refused when the compiler
+exits normally with a Shiki diagnostic. Anything else is `broken` and fails the
+comparison: a signal, a panic, a trap of the compiler, a missing tool or library
+(`SHK-B002`). So build the provider archives
+(`-p shiki-providers -p shiki-host-providers`) first.
 Both compilers are standalone Stage 1 or Stage 2 binaries next to their bridge
 library, as `selfhost_bootstrap.py --keep-stage2-standalone` exports them.
 """
@@ -32,14 +36,18 @@ from pathlib import Path
 
 from native_coverage import MAIN, ROOT, examples, materialize
 
+# The arguments of each target and the outputs that a successful build writes.
 TARGETS = {
-    "native": ["--target", "native", "--pipeline", "core", "--save-temps", "temps", "-o", "out.exe"],
-    "js": ["--target", "js", "-o", "out.mjs"],
-    "wasm-gc": ["--target", "wasm-gc", "-o", "out.wasm"],
-    "wasip1": ["--target", "wasm", "-o", "out.wasm"],
-    "wasip2": ["--target", "wasip2", "-o", "out.wasm"],
-    "component": ["--target", "component", "-o", "out.component.wasm"],
+    "native": (["--target", "native", "--pipeline", "core", "--save-temps", "temps", "-o", "out.exe"],
+               ("out.exe", "temps/core.json", "temps/core.txt", "temps/program.o", "temps/runtime.c")),
+    "js": (["--target", "js", "-o", "out.mjs"], ("out.mjs", "out.mjs.map")),
+    "wasm-gc": (["--target", "wasm-gc", "-o", "out.wasm"], ("out.wasm",)),
+    "wasip1": (["--target", "wasm", "-o", "out.wasm"], ("out.wasm",)),
+    "wasip2": (["--target", "wasip2", "-o", "out.wasm"], ("out.wasm",)),
+    "component": (["--target", "component", "-o", "out.component.wasm"], ("out.component.wasm",)),
 }
+# A diagnostic of the compiler, with or without a position.
+DIAGNOSTIC = re.compile(rb"^(?:error: |[^\n]*: error\[)?SHK-([A-Z])(\d{3})\b", re.M)
 FOLDERS = ("examples", "benchmarks")
 # Libraries without `main`, which `component` exports.
 LIBRARIES = ("examples", "crates/shiki-cli/tests/interop")
@@ -58,6 +66,28 @@ def programs():
                    lambda root, path=path: shutil.copytree(path.parent, root), path.name)
 
 
+def unstaged(data, root):
+    """`data` without the random name of the staging directory. The compiler
+    creates `.shiki` and six characters next to the output, which is in `root`."""
+    return re.sub(re.escape(os.fsencode(root)) + rb"/\.shiki[A-Za-z0-9]{6}(?=/|\W|$)", os.fsencode(root) + b"/.shiki*", data)
+
+
+def outcome(result, target):
+    """What one build did, and why it is broken."""
+    if result["exit"] == 0:
+        missing = [name for name in TARGETS[target][1] if not result.get(name)]
+        return ("broken", "no " + ", ".join(missing)) if missing else ("built", "")
+    if result["exit"] not in (1, 2):  # timeout, signal, panic, loader or shell
+        return "broken", f"exit {result['exit']}"
+    codes = DIAGNOSTIC.findall(result["stdout"] + b"\n" + result["stderr"])
+    if not codes:
+        return "broken", "no Shiki diagnostic"
+    # SHK-R is a trap of the compiler itself, which is a Shiki program.
+    if any(letter == b"R" or (letter, number) == (b"B", b"002") for letter, number in codes):
+        return "broken", "failure of the compiler or the machine"
+    return "refused", ""
+
+
 def snapshot(compiler, copy, entry, target, root):
     """Exit code, output and files of one build in a fresh directory. The path
     is the same for both compilers, because outputs may name it."""
@@ -67,13 +97,11 @@ def snapshot(compiler, copy, entry, target, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith("SHIKI_")}
     env.update(LD_LIBRARY_PATH=str(compiler.parent), SHIKI_CACHE_DIR=str(root / ".cache"))
     try:
-        p = subprocess.run([compiler, "build", entry, "--no-cache", *TARGETS[target]], cwd=root, env=env,
+        p = subprocess.run([compiler, "build", entry, "--no-cache", *TARGETS[target][0]], cwd=root, env=env,
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:
         return {"exit": "timeout"}
-    # Staging directories have random names.
-    clean = lambda data: re.sub(rb"\.shiki-\w+", b".shiki-*", data)
-    out = {"exit": p.returncode, "stdout": clean(p.stdout), "stderr": clean(p.stderr)}
+    out = {"exit": p.returncode, "stdout": unstaged(p.stdout, root), "stderr": unstaged(p.stderr, root)}
     for path in sorted(root.rglob("*")):
         name = path.relative_to(root)
         if path.is_file() and path not in before and name.parts[0] != ".cache":
@@ -90,14 +118,12 @@ def compare(job):
     finally:
         shutil.rmtree(root, ignore_errors=True)
     different = [key for key in sorted(a.keys() | b.keys()) if a.get(key) != b.get(key)]
-    # Two failures of the machine are equal, but they compare nothing.
-    # A build that succeeds without a file means that the outputs were missed.
-    broken = any(s["exit"] == "timeout" or b"SHK-B002" in s["stdout"] + s["stderr"]
-                 or s["exit"] == 0 and len(s) == 3 for s in (a, b))
-    outcome = "broken" if broken else "built" if a["exit"] == 0 else "refused"
+    (state, reason), other = outcome(a, target), outcome(b, target)
+    if other[0] == "broken":
+        state, reason = other
     show = lambda v: v if v is None or isinstance(v, (int, str)) else v[:400].decode("utf-8", "replace")
     return {
-        "program": name, "target": target, "outcome": outcome, "files": sum(isinstance(v, bytes) for v in a.values()) - 2,
+        "program": name, "target": target, "outcome": state, "reason": reason, "files": sum(key not in ("exit", "stdout", "stderr") for key in a),
         "different": {k: [show(a.get(k)), show(b.get(k))] for k in different},
     }
 
@@ -112,6 +138,9 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    for compiler in (args.before, args.after):
+        if not (compiler.is_file() and os.access(compiler, os.X_OK)):
+            parser.error(f"{compiler} is not an executable file")
     k, n = map(int, args.shard.split("/"))
     if not 1 <= k <= n:
         parser.error("--shard needs 1 <= K <= N")
@@ -132,7 +161,7 @@ def main():
         print(f"{target}: {n} {outcome}")
     wrong = [r for r in records if r["different"] or r["outcome"] == "broken"]
     for r in wrong:
-        print("BROKEN" if r["outcome"] == "broken" else "DIFFERENT", r["target"], r["program"], json.dumps(r["different"], ensure_ascii=False)[:1200])
+        print("BROKEN" if r["outcome"] == "broken" else "DIFFERENT", r["target"], r["program"], r["reason"], json.dumps(r["different"], ensure_ascii=False)[:1200])
     print(f"{len(records)} builds, {len(wrong)} different or broken")
     if args.report:
         args.report.write_text(json.dumps(records, indent=1, ensure_ascii=False) + "\n")
