@@ -6189,7 +6189,9 @@ fn free(cx: Context, s: State, id: Int, seen: Array[Int]) -> Array[Int] {
 // its declaration. The table is keyed like the labels of a row, since two
 // modules may declare effects of the same name.
 fn user_operation(cx: Context, text: String) -> Option[(Int, Int)] {
-  if cx.p.g.operations.is_empty() { return None }
+  if cx.p.g.operations.is_empty() {
+    return None
+  }
   let (home, op) = resolve.effect_of(cx.p.g, cx.p.functions[cx.source].home, text)?
   let m = cx.p.g.modules[home]
   Some((cx.p.table.operations.get(m.prefix + op.name.text)?, hir.key(hir.span(m.file, op.name.span))))
@@ -7952,7 +7954,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       // Lift an operation item as a closure whose only instruction is
       // perform. Resolve by declaration so a lexical shadow stays local.
       if let Some((op, at)) = user_operation(cx, n.text) {
-        if target == Some(at) { return lift(cx, initial, id, mono.Target.Operation(op)) }
+        if target == Some(at) {
+          return lift(cx, initial, id, mono.Target.Operation(op))
+        }
       }
       // The synthetic self parameter of a refinement has the same
       // declaration span as its constructor. Prefer the lexical binding.
