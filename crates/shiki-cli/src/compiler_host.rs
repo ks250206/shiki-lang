@@ -557,6 +557,23 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             stage2_route(Some(arg(2)?), "core", None);
             result
         }
+        "Process.spawn" if arg(0)? == "\0wit" => {
+            let mut result = status(true);
+            match component::contract::service(&args[2..]) {
+                Ok(text) => result[1] = text,
+                Err(text) => {
+                    result = status(false);
+                    reject(By::Stage2, "link", text.trim_end());
+                    stage2_unsupported(Some("component"));
+                    result[2] = text;
+                }
+            }
+            if arg(2)? == "publish" && result[0] == "0" {
+                route::output(By::Stage2, "direct", fs::metadata(arg(4)?)?.len());
+                stage2_route(Some("component"), "core", None);
+            }
+            result
+        }
         "Process.spawn" if arg(0)? == "\0artifact" => artifact_by(&args[2..], By::Stage2, &|| {
             stage2_route(args.get(2).copied(), "core", None)
         })?,

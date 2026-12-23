@@ -44,6 +44,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build lib.shiki --target js --bindings typescript -o pkg` | [ES Modules と型宣言を含む npm パッケージを生成](../../guide/javascript/) |
 | `shiki run file.shiki --target js` | 生成した JavaScript を Node.js で実行 |
 | `shiki build lib.shiki --target component` | [WIT と Wasm コンポーネントを生成](../../guide/interop/) |
+| `shiki build app.shiki --target component --wit FILE.wit\|directory [--world NAME]` | [用意した WIT に合わせてコンポーネントを生成](../../guide/wit/#用意した-wit-に合わせてコンポーネントを作る)。world が複数あるときは `--world` で選ぶ。今は関数の公開だけに対応し、実行時の `import` は使えない |
 | `shiki wit-bindings FILE.wit\|directory [--world NAME] [-o FILE.shiki]` | [WIT から型付きの呼び出しを生成](../../guide/wit/)。ディレクトリも指定でき、world が複数あるときは `--world` で選ぶ。`-o` を省くと標準出力に表示し、既存のファイルは上書きしない |
 | `shiki build lib.shiki --target browser` | ブラウザ向けライブラリを生成 |
 | `shiki build lib.shiki --bindings python` / `--bindings rust` | 検査済み関数と CPU テンソルのライブラリを生成 |

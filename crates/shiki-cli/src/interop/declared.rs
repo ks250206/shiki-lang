@@ -3,10 +3,10 @@
 //! passes, so an error in either one is visible here. For example, `U8` and
 //! `s8` have the same core signature, and nothing later tells them apart.
 //!
-//! Only the driver of a source checkout has checked declarations. The host
-//! calls of an embedded Stage 2 send function names and WIT, but no Shiki
-//! types. They run [`super::link`] alone, which does not check types. #673
-//! extends what `compiler/component.shiki` sends.
+//! This is for code-first builds, and only the driver of a source checkout
+//! has these declarations. The host calls of an embedded Stage 2 send function
+//! names and the WIT derived from them, and run [`super::link`] alone. Builds
+//! with `--wit` send the types too, see [`super::contract`].
 use super::{Direction, FunctionRow, Kind, Schema, TypeRef, pair, resolve, shiki_case};
 use shiki_interpreter::{Boundary, Checked, Ty};
 use shiki_syntax::{Span, TUPLE, Width, variant_name};
@@ -503,8 +503,9 @@ export shape: func(s: shape);
         );
     }
 
-    /// The boundary of this phase: the calls of an embedded Stage 2 have only
-    /// names, so they accept what `check` rejects. #673 closes this.
+    /// Code-first calls of an embedded Stage 2 have only names, so they accept
+    /// what `check` rejects. The WIT there is always generated. Builds with
+    /// `--wit` use [`super::super::contract`], which compares the types.
     #[test]
     fn the_stage_2_wire_verifies_names_but_not_types() {
         let wrong = WIT.replace("red: u8", "red: s8");

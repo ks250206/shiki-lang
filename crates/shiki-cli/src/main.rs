@@ -314,6 +314,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
        shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasip2|wasm-gc|native|gpu|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] --target component --wit FILE.wit|directory [--world NAME] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
@@ -589,6 +590,7 @@ fn command() -> ExitCode {
     let mut explain = false;
     let mut tests = testing::Options::default();
     let (mut target, mut bindings, mut output) = (None, None, None);
+    let (mut wit, mut world): (Option<String>, Option<String>) = (None, None);
     let mut pipeline_flag: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -753,6 +755,17 @@ fn command() -> ExitCode {
                 };
                 bindings = Some(b);
             }
+            "--wit" | "--world" => {
+                let slot = if arg == "--wit" { &mut wit } else { &mut world };
+                match args.next() {
+                    Some(value) if !value.is_empty() && !value.starts_with('-') => {
+                        if slot.replace(value).is_some() {
+                            return usage_error(&format!("duplicate option '{arg}'"));
+                        }
+                    }
+                    _ => return usage_error(&format!("missing value for '{arg}'")),
+                }
+            }
             "-o" if output.is_none() => {
                 let Some(o) = args.next() else { return usage() };
                 output = Some(o);
@@ -819,6 +832,17 @@ fn command() -> ExitCode {
     {
         let entry = positional.get(1).unwrap_or(cmd);
         return report(entry, "", pipeline::reject_legacy(cmd, target), json);
+    }
+    // ADR 0364, section 1.
+    if world.is_some() && wit.is_none() {
+        return usage_error("--world requires --wit");
+    }
+    if wit.is_some()
+        && (positional.first().is_none_or(|cmd| cmd != "build")
+            || target.as_deref() != Some("component")
+            || bindings.is_some())
+    {
+        return usage_error("--wit is only supported by shiki build --target component");
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
@@ -1193,7 +1217,7 @@ fn command() -> ExitCode {
                 &project,
                 &mut sources,
                 json,
-                (None, None, None),
+                (None, None, None, None),
                 options,
                 &tests,
             ) {
@@ -1220,7 +1244,12 @@ fn command() -> ExitCode {
         &project,
         &mut sources,
         json,
-        (target.as_deref(), bindings.as_deref(), output.as_deref()),
+        (
+            target.as_deref(),
+            bindings.as_deref(),
+            output.as_deref(),
+            wit.as_deref().map(|wit| (wit, world.as_deref())),
+        ),
         (
             timeout.unwrap_or(5000),
             policy_file.as_deref(),
@@ -1937,6 +1966,7 @@ const OPTIONS: &[&str] = &[
     "--target",
     "--pipeline",
     "--bindings",
+    "--wit",
     "--world",
     "--format",
     "--help",
@@ -2500,12 +2530,20 @@ fn load_snapshot(
     Ok(program)
 }
 
+/// The values of `--wit` and `--world`.
+type WitContract<'a> = (&'a str, Option<&'a str>);
+
 fn execute(
     cmd: &str,
     project: &Project,
     sources: &mut Vec<(String, String)>,
     json: bool,
-    (target, bindings, output): (Option<&str>, Option<&str>, Option<&str>),
+    (target, bindings, output, contract): (
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        Option<WitContract>,
+    ),
     (timeout, policy_file, input, all, proof, explain): (
         u32,
         Option<&str>,
@@ -3059,6 +3097,20 @@ fn execute(
         if cmd == "build"
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
+            if let Some(inputs) = &diagnostics.library
+                && let Some(contract) = contract
+            {
+                // The paths of the snapshot, whose keys are module names.
+                let files = inputs
+                    .iter()
+                    .map(|(key, source)| {
+                        let id = diagnostics.modules.iter().position(|m| m == key);
+                        let path = id.map_or(key.as_str(), |id| &diagnostics.original[id].0);
+                        (path, source.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                return interop::contract(inputs, &files, contract, &named, output, json);
+            }
             if let Some(inputs) = diagnostics.library {
                 let result = interop::component(
                     &program,

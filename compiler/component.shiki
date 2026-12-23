@@ -236,6 +236,111 @@ pub fn describe(c: infer.Checked) -> Result[String, resolve.Problem] {
   Ok(names.join(" ") + "\npackage shiki:library;\nworld library {\n" + world.definitions + exports + "}\n")
 }
 
+// ADR 0364. The host compares these declarations with a WIT contract by name
+// and type. One line per import, function and type. A type is a primitive
+// name or the number of its line. The text after a tab is for messages.
+struct Outline { ids: Map[String, Int], types: Array[String] }
+
+fn flag(yes: Bool) -> String { if yes { "1" } else { "0" } }
+
+fn sketch(g: resolve.Globals, initial: Outline, ty: Ty, depth: Int) -> (Outline, String) {
+  let text = types.show(ty)
+  let kind = match ty {
+    Ty.TyUnit | Ty.TyInt | Ty.TyBool | Ty.TyF64 | Ty.TyChar | Ty.TyString | Ty.TyFixed(_) | Ty.TyNarrow(_) => return (initial, text),
+    Ty.TyArray(_) => "list",
+    Ty.TySet(_) => "set",
+    Ty.TyMap(_, _) => "map",
+    Ty.TyOption(_) => "option",
+    Ty.TyResult(_, _) => "result",
+    Ty.TyNamed(n, _) if n == types.TUPLE => "tuple",
+    _ => "other",
+  }
+  if let Some(id) = initial.ids.get(text) {
+    return (initial, id.to_string())
+  }
+  // A contract has at most 24 levels and 4096 types. A generic type that
+  // grows in its own definition would never end.
+  if depth >= 64 || initial.types.len() >= 8192 {
+    return (initial, "...")
+  }
+  // Reserve the line first. A recursive type refers to itself.
+  let id = initial.types.len()
+  let mut out = Outline { ids: initial.ids.insert(text, id), types: initial.types.push("") }
+  let mut line = kind
+  let parts: Array[Ty] = if kind == "other" { [] } else { types.parts(ty) }
+  if let Ty.TyNamed(n, args) = ty {
+    let local = n.split(".").last().unwrap().replace("@", "")
+    if let Some(r) = g.records.get(n) {
+      // The payload record of an enum case has no visibility of its own.
+      let hidden = n.contains("@")
+      line = "record " + flag(hidden || r.source.visibility == ast.Visibility.Public) + " " + local
+      for f in r.fields {
+        let (next, item) = sketch(g, out, types.substitute(f.ty, r.generics, args), depth + 1)
+        out = next
+        line += " " + f.name + " " + flag(hidden || f.visibility == ast.Visibility.Public) + " " + item
+      }
+    } else if let Some(e) = g.enums.get(n) {
+      line = "enum " + flag(e.source.visibility == ast.Visibility.Public) + " " + local
+      for tag in e.tags {
+        let payload = g.variants.get(n + "." + tag).unwrap().fields
+        line += " " + tag.split("@").last().unwrap() + " " + payload.len().to_string()
+        for field in payload {
+          let (next, item) = sketch(g, out, types.substitute(field, e.generics, args), depth + 1)
+          out = next
+          line += " " + item
+        }
+      }
+    }
+  }
+  for part in parts {
+    let (next, item) = sketch(g, out, part, depth + 1)
+    out = next
+    line += " " + item
+  }
+  let mut lines = out.types
+  lines[id] = "type " + line + "\t" + text.replace("\n", " ")
+  (Outline { types: lines, ..out }, id.to_string())
+}
+
+// The functions of the entry module, and of each module it imports whose
+// last path segment is in `wanted`.
+pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
+  let mut text = ""
+  let mut homes = [0]
+  for imp in c.g.modules[0].program.imports {
+    let mut index = 0
+    for (i, m) in c.g.modules.iter().enumerate() { if m.path == imp.path { index = i } }
+    if index == 0 || homes.contains(index) { continue }
+    text += "import " + imp.path + " " + index.to_string() + "\n"
+    if wanted.contains(imp.path.replace("/", ".").split(".").last().unwrap()) { homes = homes.push(index) }
+  }
+  let mut out = Outline { ids: Map.new(), types: [] }
+  for home in homes {
+    let m = c.g.modules[home]
+    for f in m.program.functions {
+      let name = f.signature.name
+      let key = m.prefix + name.text
+      if f.test || hir.is_ghost(f) || name.text.contains("@") || c.g.records.contains_key(key) { continue }
+      let sig = c.g.functions.get(key).unwrap()
+      let mut flags = "-"
+      if f.visibility == ast.Visibility.Public { flags += "p" }
+      if !sig.generics.is_empty() { flags += "g" }
+      if sig.asynchronous { flags += "a" }
+      let labels = if sig.row.labels.is_empty() { "-" } else { sig.row.labels.join(",") }
+      let (next, result) = sketch(c.g, out, sig.result, 0)
+      out = next
+      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + name.span.start.to_string() + " " + name.span.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
+      for (i, p) in f.signature.params.iter().enumerate() {
+        let (next, item) = sketch(c.g, out, sig.params[i], 0)
+        out = next
+        line += " " + p.name.text + " " + item
+      }
+      text += line + "\n"
+    }
+  }
+  text + out.types.join("\n")
+}
+
 // Rows from wit-parser. Fields of a variant use the shared payload offset.
 // A multi-argument case has one synthetic tuple in WIT, N fields in Core.
 struct Layout {
@@ -275,6 +380,8 @@ struct Node {
 }
 
 struct Plan {
+  // WIT-first rows belong to one pair of a Shiki type and a WIT type.
+  exact: Bool,
   jobs: Array[mono.Job],
   nodes: Array[Node],
   ids: Map[String, Int],
@@ -287,7 +394,7 @@ fn request(p: hir.Package, plan: Plan, name: String, args: Array[Ty]) -> Result[
 }
 
 fn register(p: hir.Package, rows: Array[Layout], initial: Plan, ty: Ty, key: String) -> Result[(Plan, Int), resolve.Problem] {
-  let identity = types.show(ty)
+  let identity = if initial.exact { types.show(ty) + " " + key } else { types.show(ty) }
   if let Some(id) = initial.ids.get(identity) {
     return Ok((initial, id))
   }
@@ -385,16 +492,21 @@ struct Export {
 
 fn bind(p: hir.Package, text: String) -> Result[(Plan, Array[Export]), resolve.Problem] {
   let mut rows: Array[Layout] = []
-  let mut plan = Plan { nodes: [], ids: Map.new(), jobs: [] }
+  let mut plan = Plan { exact: false, nodes: [], ids: Map.new(), jobs: [] }
   let mut exports: Array[Export] = []
   for line in text.split("\n") {
     if line == "" { continue }
     let row = line.split(" ")
+    if row[0] == "wit" {
+      plan = Plan { exact: true, ..plan }
+      continue
+    }
     if row[0] != "fn" {
       rows = rows.push(Layout { size: row[0].to_int().unwrap(), alignment: row[1].to_int().unwrap(), width: row[2].to_int().unwrap(), tag: row[3].to_int().unwrap(), fields: fields(row, 5) })
       continue
     }
-    let key = p.g.modules[0].prefix + row[1]
+    // A contract names the function together with its module.
+    let key = if plan.exact { row[1] } else { p.g.modules[0].prefix + row[1] }
     let f = p.g.functions.get(key).ok_or(reject("missing export " + key))?
     let (start, function) = request(p, plan, key, [])?
     plan = start
@@ -721,7 +833,9 @@ fn spill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int) -
       code = code.concat(flat([unpack(slots, start, Val.I32), i32c(k), [0x46], IF]))
       at += 1
     }
-    for (offset, child) in group {
+    // Flat values follow the WIT, whose offsets increase. The members have
+    // the order of the Shiki declaration.
+    for (offset, child) in group.sort_by_key(fn(member: (Int, Int)) { member.0 }) {
       code = code.concat(spill(c, slots, at, address(addr, offset), child))
       at += c.nodes[child].area.width
     }

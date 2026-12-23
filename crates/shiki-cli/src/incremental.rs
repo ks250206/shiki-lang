@@ -30,6 +30,8 @@ pub fn takes_value(flag: &str) -> bool {
             | "--bindings"
             | "--registry"
             | "--policy"
+            | "--wit"
+            | "--world"
             | "--seed"
             | "--coverage-lcov"
             | "--junit"
@@ -139,10 +141,8 @@ pub fn key(fields: &[&str]) -> Option<String> {
 /// The key of a build that reads a WIT contract (ADR 0364, section 1). The
 /// schema hashed its files when it parsed them, so an edit between the two is
 /// impossible. `source` is the key of the source graph. Target, build options
-/// and embedded policy records follow in `options`.
-///
-/// No build calls this yet. It is prepared for `--target component --wit`
-/// (#673). Component builds have no artifact cache today.
+/// and embedded policy records follow in `options`. Builds with `--target
+/// component --wit` use it. Code-first components have no artifact cache.
 pub fn wit_key(
     source: &str,
     schema: &shiki_interpreter::wit_schema::Schema,
@@ -245,6 +245,13 @@ pub fn save(key: &str, data: &str) -> Option<()> {
     Some(())
 }
 
+pub fn trace(kind: &str, digest: &str, hit: bool) {
+    if env::var("SHIKI_CACHE_TRACE").as_deref() == Ok("1") {
+        let result = if hit { "hit" } else { "miss" };
+        eprintln!("shiki cache {result} {kind} {digest}");
+    }
+}
+
 pub(super) fn request(args: &[&str]) -> String {
     if disabled() || CAPTURE.load(Ordering::Relaxed) {
         return String::new();
@@ -254,12 +261,7 @@ pub(super) fn request(args: &[&str]) -> String {
         ["key", fields @ ..] => key(fields),
         ["get", kind, digest] => {
             let data = read(digest);
-            if env::var("SHIKI_CACHE_TRACE").as_deref() == Ok("1") {
-                eprintln!(
-                    "shiki cache {} {kind} {digest}",
-                    if data.is_some() { "hit" } else { "miss" }
-                );
-            }
+            trace(kind, digest, data.is_some());
             data
         }
         ["put", key, data] => {

@@ -1,0 +1,4 @@
+module area_v1_0_0
+
+pub struct Size { pub width: F64, pub height: F64 }
+pub fn measure(s: Size) -> F64 { s.width * s.height }

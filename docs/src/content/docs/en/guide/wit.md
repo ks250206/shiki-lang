@@ -63,12 +63,88 @@ Each key in `wit_modules` joins the package and world names. A versioned package
 
 The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. In the WIT, it compares the world name and the parameter and result types of the called function. It returns `Err` if the grant is missing, if any of these differ from the generated code, or if the guest fails. Changing the types of other functions does not affect the call, as long as the whole file stays within the supported subset. The older `Wit.apply`, which takes one integer, still works with its own grant.
 
+## Build a component for an existing WIT
+
+If the WIT comes first, add `--wit` to `--target component`. A normal build derives the WIT from the Shiki code. With `--wit`, the WIT file decides which functions and types the component exports.
+
+```text title="shop.wit"
+package acme:shop@1.0.0;
+
+interface cart {
+  record line { name: string, count: u32 }
+
+  total: func(lines: list<line>) -> result<u32, string>;
+}
+
+world service {
+  export cart;
+  export next-age: func(age: u8) -> u8;
+}
+```
+
+Functions that the world exports directly are `pub fn` declarations in the entry file. The functions of an interface belong in a module with the name of the interface, which the entry file imports.
+
+```shiki title="cart.shiki"
+module cart
+
+pub struct Line { pub name: String, pub count: U32 }
+
+pub fn total(lines: Array[Line]) -> Result[U32, String] {
+  if lines.is_empty() {
+    return Err("the cart is empty")
+  }
+  let mut n = 0u32
+  for line in lines { n += line.count }
+  Ok(n)
+}
+```
+
+```text title="app.shiki"
+import cart
+
+// Adds a Shiki rule to the WIT type u8.
+pub newtype Age = U8 where self < 150u8
+
+pub fn next_age(age: Age) -> U8 { age.value() + 1u8 }
+```
+
+```sh
+shiki build app.shiki --target component --wit shop.wit -o app.component.wasm
+```
+
+The component exports `next-age` and `acme:shop/cart@1.0.0`. An interface that only has types can remain as an import without functions. The host must support Wasm GC and Exception Handling.
+
+`--wit` accepts a `.wit` file or a directory. Dependencies and `--world` work [as they do for `wit-bindings`](#interfaces-packages-and-several-worlds).
+
+```sh
+shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.0
+```
+
+### How Shiki matches the WIT
+
+- **Names**: Functions, parameters and fields are compared in `snake_case`, types and cases in `PascalCase`. A name that is a Shiki keyword gets the prefix `wit_`. The order of declarations does not matter.
+- **Modules**: A module has the prefix shown in the table below. To export `kv` in the versions 1.2.0 and 2.0.0, write the modules `kv_v1_2_0` and `kv_v2_0_0`. Only the last part of the path counts, so `import impls.kv` also works.
+- **Types**: Integer widths and signs, fields and cases must agree. The fields of an exported struct also need `pub`. A `newtype` matches its base type.
+- **Refinements**: If an argument violates the `where` clause of a `newtype` or the `invariant` of a struct, the call traps before the function body runs. It does not return a WIT `Err`.
+- **Effects**: Functions must be synchronous and cannot have effects such as `Async` or `Console`.
+- **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions.
+
+If anything does not match, Shiki reports every problem with its position, writes no file and exits with status 1. For example, this is the error if `Age` is based on `U16`:
+
+```text
+app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, parameter 'age', value of Age: Shiki type U16 does not match WIT type u8
+```
+
+Cached builds depend on every WIT file, including those in `deps/`. After you edit one of them, the next build checks the code again.
+
+`--wit` only builds components that export functions. A world that imports functions ([#675](https://github.com/ks250206/shiki-lang/issues/675), [#677](https://github.com/ks250206/shiki-lang/issues/677)) or uses `flags` ([#672](https://github.com/ks250206/shiki-lang/issues/672)) or `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error.
+
 ## Supported types
 
 Two features read or write WIT, and they support different types.
 
 - **Importing**: `shiki wit-bindings` and the `Wit.call` and `Wit.call_unit` operations used by its output. They call WIT functions from the standard interpreter.
-- **Generating**: `shiki build --target wit` and `--target component`. They produce WIT and a component from public Shiki functions.
+- **Generating**: `shiki build --target wit` and `--target component`. They produce WIT and a component from public Shiki functions. With `--wit`, the component follows an existing WIT.
 
 ### Importing
 
@@ -139,9 +215,9 @@ The [target reference](../../reference/targets/) lists the requirements for expo
 | `flags` | No | Never emitted; `EnumSet` cannot be exported |
 | `resource`, `own<T>`, `borrow<T>` | No | Never emitted |
 | Runtime `import` | No | Never emitted |
-| Exporting an `interface` | From a core module only | Never emitted; functions belong directly to the world |
+| Exporting an `interface` | From a core module only | Only with `--wit` |
 | `async` functions, `stream`, `future`, `error-context` | No | Never emitted |
-| Implementing an existing WIT file | N/A | No; WIT always comes from the Shiki code |
+| Implementing an existing WIT file | N/A | [With `--wit`](#build-a-component-for-an-existing-wit), for exported functions |
 
 If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT type U8` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
 

@@ -1,0 +1,15 @@
+package acme:geo@2.0.0;
+
+interface area {
+  use units.{metres};
+  record size {
+    width: metres,
+    depth: u16,
+    height: metres,
+  }
+  measure: func(s: size) -> metres;
+}
+
+interface units {
+  type metres = f32;
+}

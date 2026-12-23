@@ -8,6 +8,7 @@ use shiki_interpreter::wit_schema::{
 use std::{collections::BTreeMap, fmt::Write, io, path::Path};
 use wit_parser::abi::{AbiVariant, WasmType};
 
+pub mod contract;
 pub mod declared;
 
 // Keep the ordinary array iterator and ordered collection paths small.
@@ -153,8 +154,9 @@ fn export_key(name: &str) -> Key {
 }
 
 /// Pair every Shiki function with its row by direction, item and name. This
-/// says nothing about types: the names are all that Stage 2 sends. See
-/// [`declared::check`] for the comparison of types and where it runs. The
+/// says nothing about types: a code-first build sends names and the WIT it
+/// derived from the same declarations. [`declared::check`] compares the types
+/// in a source checkout, and [`contract`] compares them for `--wit`. The
 /// order of neither list matters. All missing, extra and duplicate items are
 /// reported together. The rows keep the order of the WIT world.
 fn link<'a>(schema: &'a Schema, names: &[&'a str]) -> io::Result<Vec<Pair<'a>>> {
@@ -279,8 +281,7 @@ fn token(value: &Value) -> String {
     }
 }
 
-// Stage 2 sends one line of function names and the WIT it wrote. The names are
-// matched here, but a wrong type in that WIT cannot be seen (#673).
+// Stage 2 sends one line of function names and the WIT it wrote.
 // A line per resolved type and function avoids requiring a JSON provider
 // inside the bootstrapping compiler. Type references are indices or atoms.
 pub fn layout(description: &str) -> io::Result<String> {
@@ -343,6 +344,25 @@ pub fn layout(description: &str) -> io::Result<String> {
     Ok(text)
 }
 
+/// The core module with its embedded WIT, and the validated component.
+fn encode(schema: &Schema, hex: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let (resolve, world) = schema.original();
+    let mut core = super::decode_hex(hex)?;
+    wit_component::embed_component_metadata(
+        &mut core,
+        resolve,
+        world,
+        wit_component::StringEncoding::UTF8,
+    )
+    .map_err(io::Error::other)?;
+    let component = wit_component::ComponentEncoder::default()
+        .module(&core)
+        .and_then(|encoder| encoder.validate(true).encode())
+        .map_err(|e| io::Error::other(format!("component validation failed: {e:#}")))?;
+    check_component(schema, &component)?;
+    Ok((core, component))
+}
+
 pub fn publish_library(
     target: &str,
     out: &str,
@@ -363,19 +383,7 @@ pub fn publish_library(
             .map_err(io::Error::other)?;
         String::from(printer.output).into_bytes()
     } else {
-        let mut core = super::decode_hex(hex)?;
-        wit_component::embed_component_metadata(
-            &mut core,
-            resolve,
-            world,
-            wit_component::StringEncoding::UTF8,
-        )
-        .map_err(io::Error::other)?;
-        let component = wit_component::ComponentEncoder::default()
-            .module(&core)
-            .and_then(|encoder| encoder.validate(true).encode())
-            .map_err(|e| io::Error::other(format!("component validation failed: {e:#}")))?;
-        check_component(&resolved, &component)?;
+        let (core, component) = encode(&resolved, hex)?;
         if target == "component" {
             component
         } else {

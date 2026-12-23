@@ -4090,6 +4090,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       Op.Record(fields)
     },
+    // The getter of a newtype has one synthetic span for `self` and the
+    // field, so the recorded type is not the type of the record.
+    ExprKind.Field(n) if n.text == "@inner" => Op.Field(vs[0], 0),
     ExprKind.Field(n) => Op.Field(vs[0], field_index(cx, mono.close(cx.p, inferred(cx, c[0])?, at)?, n.text, at)?),
     ExprKind.Index if inferred(cx, c[0])? == types.Ty.TyNamed("std.octets.Bytes", []) => {
       let (s, f) = method(cx, s, inferred(cx, c[0])?, "at", "", site(cx, id))?

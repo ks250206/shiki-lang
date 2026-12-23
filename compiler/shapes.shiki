@@ -396,6 +396,14 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
       }
     }
   }
+  // The component adapter calls the refinement constructors of exported
+  // types, whose result may appear nowhere in the source. The new entry is
+  // last, so the other types keep their numbers.
+  if library && !table.ids.contains_key("Result") {
+    let mut guarded = false
+    for name in table.ids { guarded = guarded || g.functions.contains_key(name + "@try_from") }
+    if guarded { table = reserve(table, Ty.TyResult(Ty.TyString, Ty.TyString)) }
+  }
   let mut names: Array[(String, Int)] = []
   for pair in table.ids.iter() { names = names.push(pair) }
   for (name, _) in names.sort_by_key(fn(x: (String, Int)) { x.1 }) {

@@ -63,12 +63,88 @@ async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
 
 生成コード内部の `Wit.call` と `Wit.call_unit` は、呼び出すたびに許可、WIT の定義、Shiki の型、実装のシグネチャを確認します。WIT のうち照合するのは、world の名前と、呼び出す関数の引数と戻り値の型です。許可がない場合、これらが生成時と変わった場合、ゲストの実行が失敗した場合は `Err` を返します。ほかの関数の型が変わっても、WIT 全体が対応範囲にある限り呼び出せます。整数1個の既存の `Wit.apply` とその許可設定も引き続き利用できます。
 
+## 用意した WIT に合わせてコンポーネントを作る
+
+先に決めた WIT に合わせて実装するときは、`--target component` に `--wit` を付けます。Shiki のコードから WIT を作る通常のビルドとは逆に、WIT が公開する関数と型を決めます。
+
+```text title="shop.wit"
+package acme:shop@1.0.0;
+
+interface cart {
+  record line { name: string, count: u32 }
+
+  total: func(lines: list<line>) -> result<u32, string>;
+}
+
+world service {
+  export cart;
+  export next-age: func(age: u8) -> u8;
+}
+```
+
+world が直接公開する関数は、入口のファイルに `pub fn` で書きます。interface の関数は、interface と同じ名前のモジュールに書いて入口から `import` します。
+
+```shiki title="cart.shiki"
+module cart
+
+pub struct Line { pub name: String, pub count: U32 }
+
+pub fn total(lines: Array[Line]) -> Result[U32, String] {
+  if lines.is_empty() {
+    return Err("カートが空です")
+  }
+  let mut n = 0u32
+  for line in lines { n += line.count }
+  Ok(n)
+}
+```
+
+```text title="app.shiki"
+import cart
+
+// WIT の u8 に Shiki 側の制約を加えます。
+pub newtype Age = U8 where self < 150u8
+
+pub fn next_age(age: Age) -> U8 { age.value() + 1u8 }
+```
+
+```sh
+shiki build app.shiki --target component --wit shop.wit -o app.component.wasm
+```
+
+完成したコンポーネントは `next-age` と `acme:shop/cart@1.0.0` を公開します。型だけを持つ interface は、関数のない import として残ることがあります。実行には Wasm GC と例外処理に対応したホストが必要です。
+
+`--wit` には `.wit` ファイルかディレクトリを指定できます。依存するパッケージの置き方と `--world` の指定は、[`wit-bindings` と同じ](#interfaceパッケージ複数の-world)です。
+
+```sh
+shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.0
+```
+
+### 照合の規則
+
+- **名前**: 関数、引数、フィールドは `snake_case`、型とケースは `PascalCase` に変換して照合します。Shiki の予約語と重なる名前には `wit_` が付きます。書いた順序は結果に影響しません。
+- **モジュール**: 名前は下の表の接頭辞です。1.2.0 と 2.0.0 の `kv` を両方公開するなら、`kv_v1_2_0` と `kv_v2_0_0` を作ります。`import impls.kv` のように、最後の部分が一致すればディレクトリに置けます。
+- **型**: 整数の幅と符号、フィールド、ケースまで一致させます。公開する構造体のフィールドにも `pub` が必要です。`newtype` は元の型として照合します。
+- **制約**: `newtype` の `where` や構造体の `invariant` を満たさない引数を受け取ると、関数の本体を実行せずにトラップします。WIT の `Err` にはなりません。
+- **効果**: 関数は同期的で、`Async` や `Console` などの効果を持てません。
+- **過不足**: WIT にない `pub fn` もエラーです。補助の関数からは `pub` を外します。
+
+照合に失敗すると、問題をすべて位置付きで表示し、ファイルを書かずに終了コード1で終わります。たとえば `Age` を `U16` から作ると、次のように表示します。
+
+```text
+app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, parameter 'age', value of Age: Shiki type U16 does not match WIT type u8
+```
+
+ビルド結果のキャッシュは `deps/` を含むすべての WIT ファイルに依存します。どれかを編集すると、次のビルドで照合し直します。
+
+`--wit` で作れるのは、関数を公開するコンポーネントだけです。関数を含む `import`（[#675](https://github.com/ks250206/shiki-lang/issues/675)、[#677](https://github.com/ks250206/shiki-lang/issues/677)）、`flags`（[#672](https://github.com/ks250206/shiki-lang/issues/672)）、`resource`（[#679](https://github.com/ks250206/shiki-lang/issues/679)）を使う world はエラーになります。
+
 ## 対応範囲
 
 WIT を扱う機能は2つあり、対応する型が異なります。
 
 - **取り込み側**: `shiki wit-bindings` と、生成コードが呼ぶ `Wit.call`・`Wit.call_unit`。WIT の関数を標準インタプリタから呼びます。
-- **生成側**: `shiki build --target wit` と `--target component`。Shiki の公開関数から WIT とコンポーネントを作ります。
+- **生成側**: `shiki build --target wit` と `--target component`。Shiki の公開関数から WIT とコンポーネントを作ります。`--wit` を付けると、用意した WIT に合わせます。
 
 ### 取り込み側で使える型
 
@@ -139,9 +215,9 @@ interface の import は、型だけを提供するものに対応していま�
 | `flags` | 非対応 | 出力しない（`EnumSet` は公開できない） |
 | `resource`, `own<T>`, `borrow<T>` | 非対応 | 出力しない |
 | 実行時の `import` | 非対応 | 出力しない |
-| `interface` 単位の export | コアモジュールのみ対応 | 出力しない。関数は world に直接並ぶ |
+| `interface` 単位の export | コアモジュールのみ対応 | `--wit` を付けたときだけ対応 |
 | `async` の関数、`stream`, `future`, `error-context` | 非対応 | 出力しない |
-| 用意した WIT に合わせた実装の生成 | ― | 非対応。WIT は常に Shiki のコードから作る |
+| 用意した WIT に合わせた実装 | ― | [`--wit`](#用意した-wit-に合わせてコンポーネントを作る) で対応。公開する関数のみ |
 
 `wit-bindings` は対応していない定義を見つけると、`unsupported WIT type U8` や `WIT imports are not supported` などのメッセージをファイル名・行・列とともに表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
 

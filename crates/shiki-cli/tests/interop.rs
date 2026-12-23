@@ -295,3 +295,6 @@ mod boundary;
 
 #[path = "interop/component_numeric.rs"]
 mod component_numeric;
+
+#[path = "interop/contract.rs"]
+mod contract;

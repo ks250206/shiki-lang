@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Write,
     path::Path,
-    process::Command,
+    process::{Command, ExitCode},
 };
 mod adt;
 use adt::*;
@@ -286,6 +286,74 @@ impl From<Diagnostic> for Problems {
     }
 }
 
+/// Preserve the loader's qualified names, including implicit modules, and the
+/// original text before host-only source transformations.
+fn snapshot(sources: &[(String, String)]) -> Fallible<String> {
+    let mut fields = Vec::new();
+    for (key, source) in sources {
+        if source.contains('\0') {
+            return Err(error("invalid library source"));
+        }
+        let (name, local) = key.split_once('\0').unwrap_or((key, ""));
+        fields.extend([name, local, source]);
+    }
+    Ok(fields.join("\0"))
+}
+
+/// `--target component --wit` in a source checkout (ADR 0364). Stage 2 makes
+/// the same calls in `compiler/cli.shiki`. Nothing is cached here, because the
+/// cache key does not cover the Shiki sources of an interpreted compiler.
+pub fn contract(
+    sources: &[(String, String)],
+    files: &[(&str, &str)],
+    (wit, world): (&str, Option<&str>),
+    input: &Path,
+    output: Option<&str>,
+    json: bool,
+) -> Fallible<ExitCode> {
+    use crate::backend::{emit_snapshot, source_emitter};
+    use shiki_compiler::compiler_host::{PRELUDE, component::contract};
+    let path = output.map_or_else(|| input.with_extension("component.wasm"), Into::into);
+    if path == input {
+        return Err(error("refusing to overwrite source"));
+    }
+    let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
+    let failed = |problems: Vec<contract::Problem>| {
+        eprint!("{}", contract::report(&problems, files, json));
+        crate::pipeline::unsupported("build", "component", &problems[0].diagnostic());
+        Ok(ExitCode::FAILURE)
+    };
+    let contract = match contract::Contract::open(wit, world) {
+        Ok(contract) => contract,
+        Err(problems) => return failed(problems),
+    };
+    let snapshot = snapshot(sources)?;
+    let emit = |stage: &str, data: &str| {
+        let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
+        emit_snapshot(command, data).inspect_err(|d| {
+            crate::pipeline::unsupported("build", "component", d);
+        })
+    };
+    let modules = contract.modules().collect::<Vec<_>>().join(" ");
+    let outline = emit("emit-outline", &format!("{modules}\0{snapshot}"))?;
+    let layout = match contract.link(&outline) {
+        Ok(layout) => layout,
+        Err(problems) => return failed(problems),
+    };
+    let hex = emit(
+        "emit-component",
+        &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+    )?;
+    let report = contract
+        .publish(path, &hex, json)
+        .map_err(|e| error(e.to_string()))?;
+    crate::pipeline::enter_direct("build", "component");
+    let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
+    crate::pipeline::published("direct", bytes.len() as usize);
+    print!("{report}");
+    Ok(ExitCode::SUCCESS)
+}
+
 // A source checkout interprets the same two Shiki passes. No consumer
 // manifest or compiler process is involved in the embedded Stage 2 path.
 pub fn component(
@@ -306,17 +374,7 @@ pub fn component(
     if path == input {
         return Err(error("refusing to overwrite source").into());
     }
-    // Preserve the loader's qualified names, including implicit modules,
-    // and the original text before host-only source transformations.
-    let mut fields = Vec::new();
-    for (key, source) in sources {
-        if source.contains('\0') {
-            return Err(error("invalid library source").into());
-        }
-        let (name, local) = key.split_once('\0').unwrap_or((key, ""));
-        fields.extend([name, local, source]);
-    }
-    let snapshot = fields.join("\0");
+    let snapshot = snapshot(sources)?;
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
     let report =
         emit_component(program, checked, &snapshot, target, path, json).inspect_err(|p| {
@@ -348,7 +406,7 @@ fn emit_component(
     let description = emit("emit-wit", snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
     // The WIT comes from the Shiki passes, and these types from the Rust
-    // checker. An embedded Stage 2 has only the first of the two (#673).
+    // checker. An embedded Stage 2 has only the first of the two.
     let api = exports(program, checked)?;
     let declarations = api
         .iter()

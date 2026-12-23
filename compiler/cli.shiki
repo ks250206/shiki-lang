@@ -406,13 +406,17 @@ fn position(text: String, offset: Int) -> (Int, Int) {
   (line, column)
 }
 
+fn shown(file: Int, name: String, entry: String) -> String {
+  let base = parent(entry)
+  if file == 0 { entry } else if name.starts_with("/") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
+}
+
 fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
   if !json && d.code != "SHK-E001" {
     return problem(d)
   }
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
-  let base = parent(entry)
-  let path = if d.at.file == 0 { entry } else if name.starts_with("/") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
+  let path = shown(d.at.file, name, entry)
   let (line, col) = position(source, d.at.start)
   if !json {
     return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
@@ -422,11 +426,17 @@ fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String,
 }
 
 async fn service(name: String, flags: Array[String]) -> Result[Unit, String] effects { Async, Console, Process } {
+  print(await answer(name, flags)?)
+  Ok(())
+}
+
+// The host writes complete diagnostics.
+async fn answer(name: String, flags: Array[String]) -> Result[String, String] effects { Async, Console, Process } {
   let result = await Process.spawn(name, flags, "", [], "")?
-  print(result.stdout)
+  if result.code != 0 { print(result.stdout) }
   if result.stderr != "" { await Cli.stderr(result.stderr)? }
   if result.code != 0 { await Cli.exit(result.code) }
-  Ok(())
+  Ok(result.stdout)
 }
 
 pub fn error_text(args: Array[String], message: String) -> String {
@@ -649,6 +659,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut target = "host"
   let mut prefix = ""
   let mut save = ""
+  let mut wit = ""
+  let mut world = ""
   let mut explain = false
   let mut release = false
   let mut emit = "exe"
@@ -676,6 +688,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if arg == "--release" && !release {
       release = true
+      continue
+    }
+    if arg == "--wit" || arg == "--world" {
+      let value = args.get(i).unwrap_or("")
+      i += 1
+      if value == "" || value.starts_with("-") {
+        return Err("error: missing value for " + arg)
+      }
+      if (if arg == "--wit" { wit } else { world }) != "" {
+        return Err("error: duplicate " + arg)
+      }
+      if arg == "--wit" { wit = value } else { world = value }
       continue
     }
     if ["--target", "--format", "--timeout-ms", "--filter", "-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit", "--profile", "--compiler-host"].contains(arg) {
@@ -717,6 +741,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if entry == "" && await Fs.exists("shiki.toml")? { entry = "." }
   if entry == "" || !["host", "msvc"].contains(target) || !["core", "core-json", "clif", "obj", "exe"].contains(emit) {
     return Err("error: expected entry and valid --emit / --target-env")
+  }
+  if world != "" && wit == "" {
+    return Err("error: --world requires --wit")
+  }
+  if wit != "" && (action != "build" || backend != "component") {
+    return Err("error: --wit requires build --target component")
   }
   if action == "run" && (emit != "exe" || out != "") {
     return Err("error: run requires executable output in a temporary directory")
@@ -787,14 +817,28 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if out == entry || out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
       return Err("SHK-B002 refusing source or ambiguous output path")
     }
+    let mut modules: Array[String] = []
+    if wit != "" {
+      let mut request = ["open", wit, world, json.to_string()]
+      for (name, source) in pkg.sources { request = request.push(name).push(source) }
+      modules = (await answer("\0wit", request)?).split("\n")
+      // The same sources and WIT already passed every check below.
+      if modules[0] == "hit" {
+        return await service("\0wit", ["publish", json.to_string(), out, ""])
+      }
+    }
     // Hashing the entire compiler for an import cache lookup costs more
     // than parsing a small library. Reuse the syntax from gather directly.
     let checked = match component.checked(pkg.sources, pkg.parsed) { Ok(c) => c, Err(d) => return Err(await refused(d, pkg, entry, json)) }
-    let description = match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    let description = if wit != "" { component.outline(checked, modules) } else { match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) } }
     let mut hex = ""
     if backend != "wit" {
-      let layout = (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?
-      let mut result = component.generate(checked, layout.stdout)
+      let layout = if wit != "" {
+        let mut request = ["link", json.to_string(), description]
+        for (i, (name, source)) in pkg.files.iter().enumerate() { request = request.push(shown(i, name, entry)).push(source) }
+        await answer("\0wit", request)?
+      } else { (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?.stdout }
+      let mut result = component.generate(checked, layout)
       if let Err(d) = result {
         if needs_prelude(d) {
           // Try the collection primitives first. Other methods can still
@@ -802,16 +846,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           let iter = d.message.starts_with("unsupported Core Iterator[") || d.message == "unsupported Core method iter"
           let small = ("<prelude>", await Fs.read_text(if iter { "\0iterator-prelude" } else { "\0library-prelude" })?)
           if let Ok(c) = component.checked(pkg.sources.push(small), pkg.parsed) {
-            result = component.generate(c, layout.stdout)
+            result = component.generate(c, layout)
           }
           if result.is_err() {
             let prelude = ("<prelude>", await full_prelude()?)
             let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
-            result = component.generate(c, layout.stdout)
+            result = component.generate(c, layout)
           }
         }
       }
       hex = match result { Ok(bytes) => wasmgc.hex(bytes), Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    }
+    if wit != "" {
+      return await service("\0wit", ["publish", json.to_string(), out, hex])
     }
     return (await service("\0component", [backend, out, description, hex, json.to_string()])).map_err(fn(e: String) { "SHK-B001 " + e })
   }

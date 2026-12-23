@@ -1,0 +1,10 @@
+module types
+
+pub struct Entry {
+  pub scores: Array[F64]
+  pub delta: I8
+  pub key: String
+  pub count: U32
+}
+pub enum Level { Low, MidRange, High }
+pub enum Shape { Dot, Circle(F64), Box(F64, U16), Named(Entry) }
