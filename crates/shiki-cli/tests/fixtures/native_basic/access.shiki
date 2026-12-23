@@ -1,0 +1,82 @@
+// `a?.b`, `x in y`, trait objects whose methods have effects, a trait name
+// that picks a method, and operators with a number on the left.
+trait Logger {
+  fn log(self: Self, message: String) -> Int effects { Console }
+}
+struct Quiet {}
+struct Echo { n: Int }
+impl Logger for Quiet { fn log(self: Self, message: String) -> Int { 0 } }
+impl Logger for Echo {
+  fn log(self: Self, message: String) -> Int effects { Console } {
+    println("log: " + message)
+    self.n
+  }
+}
+trait Named { fn name(self: Self) -> String }
+trait Tagged { fn name(self: Self) -> String }
+impl Named for Echo { fn name(self: Self) -> String { "named" } }
+impl Tagged for Echo { fn name(self: Self) -> String { "tagged" } }
+
+struct Vec2 { x: F64, y: F64 }
+impl Mul[Vec2] for F64 {
+  type Output = Vec2
+  fn mul(self: F64, v: Vec2) -> Vec2 { Vec2 { x: self * v.x, y: self * v.y } }
+}
+impl Neg for Vec2 {
+  type Output = Vec2
+  fn neg(self: Self) -> Vec2 { Vec2 { x: -self.x, y: -self.y } }
+}
+fn flip[T: Neg[Output = T]](x: T) -> T { -(-(-x)) }
+fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {
+  let mut acc = start
+  for x in xs { acc += x }
+  acc
+}
+
+generator fn pair(n: Int) -> Iterator[Int] {
+  yield n
+  yield n + 1
+}
+
+enum Role { Admin, Editor, Guest }
+
+struct Pr { nickname: Option[String], age: Int, tags: Array[String] }
+impl Pr {
+  fn older(self: Pr, by: Int) -> Int { self.age + by }
+  fn tag(self: Pr, i: Int) -> Option[String] { self.tags.get(i) }
+}
+struct User { profile: Option[Pr] }
+fn tick(n: Int) -> Int effects { Console } { println("tick")
+  n
+}
+fn seen(n: Int) -> Int effects { Console } {
+  println(n)
+  n
+}
+
+fn main() effects { Console } {
+  let users = [User { profile: None }, User { profile: Some(Pr { nickname: None, age: 3, tags: ["a", "b"] }) }, User { profile: Some(Pr { nickname: Some("z"), age: 4, tags: [] }) }]
+  for u in users {
+    println(u.profile?.nickname)
+    println(u.profile?.nickname ?? "anon")
+    println(u.profile?.age ?? -1)
+    println(u.profile?.older(tick(2)))
+    println(u.profile?.tag(1) ?? "none")
+    println(u.profile?.tags?.len())
+    println(u.profile?.tags?.get(0))
+    println(u.profile?.nickname?.len() ?? 100)
+  }
+  let loggers: Array[dyn Logger] = [Quiet {}, Echo { n: 4 }]
+  for x in loggers { println(x.log("a")) }
+  println((Named.name(Echo { n: 1 }), Tagged.name(Echo { n: 1 })))
+  println((2.0 * Vec2 { x: 1.0, y: 2.5 }, flip(Vec2 { x: 1.0, y: -1.0 }), flip(4)))
+  println((total([1, 2], 3), total(["b", "c"], "a")))
+  println((1..=2).flat_map(pair).collect())
+  let i = 5
+  let r = Role.Editor
+  println((0 <= i < 10, 'm' in 'a'..='z', i in 1..<5, i + 1 in 1..=6, 2.5 in 1.0..<2.5, 7u8 in 1u8..=7u8))
+  println((r in [.Admin, .Editor], r in [Role.Guest], "ell" in "hello", "" in "", 3 in [1, 2], i in Set.from([5]), "k" in Map.from([("k", 1)])))
+  println(seen(3) in seen(1)..=seen(4))
+  println(seen(3) in [seen(1), seen(3)])
+  println([1, 2, 3, 4].iter().filter(fn(x: Int) { x in 2..=3 }).collect())
+}

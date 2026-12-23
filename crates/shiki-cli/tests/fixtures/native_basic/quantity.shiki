@@ -1,0 +1,89 @@
+// Quantities and complex numbers: arithmetic keeps the unit, conversions use
+// the scale and offset of the unit, comparisons use the SI magnitude.
+struct Leg { distance: Quantity[F64, Meter], time: Quantity[F64, Second] }
+
+fn speed(leg: Leg) -> Quantity[F64, MeterPerSecond] { leg.distance / leg.time }
+
+fn main() effects { Console } {
+  let v = Quantity[F64, Volt](3.7)
+  let i = Quantity[F64, Ampere](2.0)
+  let p: Quantity[F64, Watt] = v * i
+  println(p)
+  println(p.value())
+  println(v / i)
+  println(v / v)
+  println(-v)
+  println(2.0 * v)
+  println(v * 0.5)
+  println(v / 4.0)
+  println(v + v - i * Quantity[F64, Ohm](1.0))
+
+  let mut walked = Quantity[F64, Kilo[Meter]](1.2)
+  let before = walked
+  walked += Quantity[F64, Meter](300.0)
+  walked -= Quantity[F64, Centi[Meter]](50.0)
+  println(before)
+  println(walked)
+  println(before > walked)
+  println(before < walked)
+  println(before >= before)
+  println(before <= walked)
+  println(before == Quantity[F64, Meter](1200.0))
+  println(before != walked)
+  println(before.min(walked))
+  println(before.max(walked))
+
+  let area = Quantity[F64, Centi[Meter]](2.0).powi(2)
+  println(area)
+  println(area.sqrt())
+  println(area ** 2)
+  println(area.format_unit(Centi[Meter] ^ 2, 3))
+  println(before.to(Kilo[Meter]))
+  println(before.in_kilo())
+  println(Quantity[F64, Joule].from_milli(1500.0))
+
+  let ice = Quantity[F64, Celsius](0.0)
+  let room = Quantity[F64, Celsius](20.0)
+  let rise = room - ice
+  println(room.format_unit(Fahrenheit, 3))
+  println(rise.format_unit(DeltaFahrenheit, 3))
+  println((ice + rise).format_unit(Celsius, 3))
+  println(ice < room)
+
+  println(speed(Leg { distance: Quantity[F64, Meter](10.0), time: Quantity[F64, Second](4.0) }))
+  let legs = [Quantity[F64, Meter](1.0), Quantity[F64, Meter](2.5)]
+  let mut total = Quantity[F64, Meter](0.0)
+  for leg in legs { total += leg }
+  println(total)
+  println(legs)
+  println(Quantity[F64, Meter](1.0 / 0.0).is_finite())
+  println(Quantity[F64, Meter](-2.0).abs())
+
+  let zv = Complex(Quantity[F64, Volt](1.5), Quantity[F64, Volt](-2.0))
+  let zi = Quantity[F64, Ampere].from_milli(500.0)
+  let z: Complex[Quantity[F64, Ohm]] = zv / zi
+  println(z)
+  println(z.real())
+  println(z.imag())
+  println(z.abs())
+  println(z.conj())
+  println(-z)
+  println(z.arg())
+  println(z.is_finite())
+  println(z + z)
+  println(z - z.conj())
+  let power: Complex[Quantity[F64, Watt]] = zv * Complex(zi, zi)
+  println(power)
+  println(zv * 2.0)
+  println(2.0 * zv)
+  println(z == z.conj())
+  let mut w = Complex(1.0, 2.0)
+  let old = w
+  w = w + Complex(0.5, 0.5)
+  w = w * Complex(0.0, 1.0)
+  println(w)
+  println(old)
+  println(w * 2.0)
+  println(3.0 * w)
+  println(w / 2.0)
+}

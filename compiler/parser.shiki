@@ -1124,7 +1124,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   if lexer.is_reserved(w) && !["fn", "async", "await", "match", "if", "while", "for", "loop", "break", "return", "continue", "true", "false"].contains(w) {
     return Parsed { nodes: nodes.push(failure(p, a, "expected identifier")), pos: a }
   }
-  if w == "loop" && p.w[i] != "{" && !["invariant", "decreases"].contains(p.w[i]) {
+  if w == "loop" && p.w[i] != "{" && !["invariant", "decreases"].contains(p.w[nl(p, i)]) {
     return Parsed { nodes: nodes.push(failure(p, i, "expected '{'")), pos: i }
   }
   if i == b && ["if", "match", "while", "!", "-", "~", "await"].contains(w) {
@@ -1222,6 +1222,15 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     nodes = block(p, i, p.close[i], depth + 1).nodes
     special = if w == "loop" { "Loop" } else { "Comptime" }
     i = p.close[i] + 1
+  } else if w == "loop" && i < b && ["invariant", "decreases"].contains(p.w[nl(p, i)]) {
+    let spec = clauses(p, i, b, depth)
+    let open = spec.pos
+    if open >= b || p.w[open] != "{" || p.close[open] <= open {
+      return Parsed { nodes: spec.nodes.push(failure(p, open, "expected '{'")), pos: open }
+    }
+    nodes = spec.nodes.concat(block(p, open, p.close[open], depth + 1).nodes)
+    special = "Loop"
+    i = p.close[open] + 1
   } else if w == "break" || w == "return" || w == "continue" {
     if w != "return" && i < b && p.ts[i].kind == Kind.Label { i += 1 }
     if w != "continue" && i < b && !sep(p.w[i]) && ![")", "]", "}"].contains(p.w[i]) {

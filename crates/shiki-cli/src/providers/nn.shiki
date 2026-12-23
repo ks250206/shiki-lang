@@ -1,0 +1,28 @@
+
+fn native_batch(limit: Int, shape: Array[Int], values: Array[F64]) -> Result[Unit, String] {
+  if shape.len() > 4 {
+    return Err("CNN element limit exceeded")
+  }
+  if shape.iter().any(fn(d: Int) { d < 0 }) {
+    return Err("invalid CNN index")
+  }
+  let mut count = 1
+  for d in shape {
+    if d == 0 || count > limit / d {
+      return Err("invalid dimensions or CNN element limit exceeded")
+    }
+    count *= d
+  }
+  if shape.len() == 2 || shape.len() == 4 {
+    if values.len() > limit {
+      return Err("CNN element limit exceeded")
+    }
+  }
+  if !(shape.len() == 2 || shape.len() == 4) || values.len() != count {
+    return Err("expected [N,D] or [N,C,H,W] batch")
+  }
+  if !values.iter().all(fn(x: F64) { x.is_finite() }) {
+    return Err("expected finite untracked data; use nn.backward for gradients")
+  }
+  Ok(())
+}

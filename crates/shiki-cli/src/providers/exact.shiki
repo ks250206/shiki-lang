@@ -230,6 +230,16 @@ impl BigFloat {
     self.bits
   }
 
+  // The sign of the canonical text. Zero has none.
+  fn neg(self: Self) -> Result[Self, String] {
+    let zero = !self.canonical.chars().any(fn(c: Char) { c >= '1' && c <= '9' })
+    let text = match self.canonical.strip_prefix("-") {
+      Some(rest) => rest,
+      None => if zero { self.canonical } else { "-" + self.canonical },
+    }
+    Ok(Self { canonical: text, bits: self.bits })
+  }
+
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
     Ok(call("compare", [Bytes.from_utf8("bigfloat"), Bytes.from_utf8(self.canonical), Bytes.from_utf8(other.canonical)])?.to_int().unwrap())
   }

@@ -788,6 +788,10 @@ impl<M: Module> Slots<'_, '_, M> {
                 _,
             ) => 48,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Fixed, _) => 123,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ExpFixed, _) => {
+                imm = 1;
+                123
+            }
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrUpper, _) => 49,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrLower, _) => 50,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueNests, _) => 44,
@@ -1062,7 +1066,9 @@ fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
         unreachable!("checked record")
     };
     // `show` prints these by kind, not by their private fields.
-    if (matches!(name, "WgMap" | "WgSet") && fields.len() == 1 || name == "WgIter")
+    if (matches!(name, "WgMap" | "WgSet" | "WgDeque" | "WgU64") && fields.len() == 1
+        || name == "WgKeyHeap" && fields.len() == 3
+        || name == "WgIter")
         && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))
     {
         data.push(b'@');

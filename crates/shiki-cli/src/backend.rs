@@ -654,6 +654,8 @@ fn numeric_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<S
     snapshot.push_str(shiki_interpreter::ir::prelude::SOURCE);
     snapshot.push('\n');
     snapshot.push_str(shiki_interpreter::ir::prelude::COMPLEX);
+    snapshot.push('\n');
+    snapshot.push_str(shiki_interpreter::ir::prelude::BASIC);
     Ok(snapshot)
 }
 
@@ -663,9 +665,9 @@ fn wasi_snapshot(
     providers: bool,
 ) -> Fallible<String> {
     use shiki_compiler::compiler_host::provider_source;
-    // Match cli.gather's preorder. The portable image facade drops std.nn
-    // and imports std.wire instead. Core file IDs must follow the reachable
-    // imports of these sources, including the implicit std.octets import.
+    // Match cli.gather's preorder. The portable facades import std.science
+    // and std.wire. Core file IDs must follow the reachable imports of these
+    // sources, including the implicit std.octets import.
     // std.plot.export and std.signal also pull in hash and time. Use their
     // portable facades before checking the whole numeric package.
     let inputs: std::collections::HashMap<_, _> = keys
@@ -690,6 +692,8 @@ fn wasi_snapshot(
                 | "std.image"
                 | "std.wire"
                 | "std.octets"
+                | "std.nn"
+                | "std.science"
                 | "std.hash"
                 | "std.time"
         );
@@ -730,7 +734,11 @@ fn wasi_snapshot(
             "<prelude>".into(),
             String::new(),
             "<prelude>".into(),
-            shiki_compiler::compiler_host::PRELUDE.into(),
+            format!(
+                "{}\n{}",
+                shiki_compiler::compiler_host::PRELUDE,
+                shiki_interpreter::ir::prelude::BASIC
+            ),
         ]);
     }
     Ok(fields.join("\0"))

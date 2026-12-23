@@ -91,6 +91,10 @@ fn pattern(bytes: &[u8], parse: bool) -> Option<&str> {
 }
 
 pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+    #[cfg(feature = "science")]
+    if op.starts_with("Calendar.") {
+        return super::science::calendar(op, args);
+    }
     let zone = |name: &[u8]| TimeZone::get(text(name)?).ok();
     let value = match (op, args) {
         ("parse", [s]) => millis(datetime(s, true)?.parse().ok()?)?.to_string(),

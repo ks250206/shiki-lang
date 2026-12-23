@@ -220,10 +220,18 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     // is selected from the source type before lowering to these carriers.
     Ty.TyFixed(w) if table.library && w.ends_with("128") => return Ok(ir.Ty.Adt(table.ids.get(types.TUPLE + "2").unwrap(), [ir.Ty.Int, ir.Ty.Int])),
     Ty.TyFixed(_) if table.library => return Ok(ir.Ty.Int),
+    // Issue #657. An Int carries every width below 64 bits. Arithmetic is
+    // selected from the source type, which checks the result.
+    Ty.TyFixed(w) if table.native_user && limits(w).is_some() => return Ok(ir.Ty.Int),
     Ty.TyNarrow("F32") => return Ok(ir.Ty.F32),
     Ty.TyNarrow(_) if table.library || table.bootstrap || table.native_user => return Ok(ir.Ty.F64),
-    Ty.TyFixed("U64") if table.bootstrap || table.native_user => return Ok(ir.Ty.Int),
+    Ty.TyFixed("U64") if table.bootstrap && !table.native_user => return Ok(ir.Ty.Int),
+    Ty.TyFixed("U64") if table.native_user => return match table.ids.get(U64) {
+      Some(i) => Ok(ir.Ty.Adt(i, [])),
+      None => Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core prelude U64")),
+    },
     Ty.TyF64 => return Ok(ir.Ty.F64),
+    Ty.TyNever if table.native_user => return Ok(ir.Ty.Never),
     Ty.TyNamed("Tensor", args) if types.shape_size(t) > 0 => {
       let mut axes: Array[Int] = []
       for a in args[1..<args.len()] {
@@ -263,6 +271,30 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     return Ok(ir.Ty.Adt(id, args))
   }
   Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t)))
+}
+
+// The least and greatest value and the bits of a width that Int carries.
+pub fn limits(width: String) -> Option[(Int, Int, Int)] {
+  Some(match width {
+    "U8" => (0, 255, 8),
+    "U16" => (0, 65535, 16),
+    "U32" => (0, 4294967295, 32),
+    "I8" => (-128, 127, 8),
+    "I16" => (-32768, 32767, 16),
+    "I32" => (-2147483648, 2147483647, 32),
+    _ => return None,
+  })
+}
+
+pub const U64: String = "<prelude>.WgU64"
+
+// The type whose values have the same representation, without small widths.
+pub fn erase(t: Ty) -> Ty {
+  if let Ty.TyFixed(w) = t {
+    return if limits(w).is_some() { Ty.TyInt } else if w == "U64" { Ty.TyNamed(U64, []) } else { t }
+  }
+  let parts = types.parts(t)
+  if parts.is_empty() { t } else { types.rebuild(t, parts.iter().map(erase).collect()) }
 }
 
 fn generated(name: String) -> ir.Named { ir.Named { name, span: ir.synthetic() } }
@@ -397,13 +429,13 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, native: Bool, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
   for home in order {
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { library, native_user: false, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  let mut table = Table { library, native_user: native, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
   let mut operations: Map[String, Int] = Map.new()
   if bootstrap {
     for (_, name) in imports(table) { operations = operations.insert(name, operations.len() + 3) }
@@ -417,6 +449,7 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
   }
+  if native && g.records.contains_key(U64) { table = reserve(table, Ty.TyNamed(U64, [])) }
   for home in order {
     let m = g.modules[home]
     for r in m.program.structs {

@@ -1273,6 +1273,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     // WgTree caches only the maximum payload depth. WgMap adds
     // the collection level once, and prelude results are transparent.
+    // So are the records of Deque and BinaryHeap around their array.
     int tree = op == VARIANT && !strcmp(data, "@tree");
     U d = 0;
     for (size_t i = tree ? 3 : 0; i < n; i++) {
@@ -1285,7 +1286,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     int cell = op == RECORD && !strcmp(data, "$Cell");
     if (cell || (op == RECORD && !strcmp(data, "@WgSet")))
       d = 1;
-    else if (op != DYN && !tree && !(op == VARIANT && !strcmp(data, "@result")))
+    else if (op != DYN && !tree && !(op == VARIANT && !strcmp(data, "@result")) &&
+             !(op == RECORD && queue_name(data)))
       ++d;
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;
@@ -1751,9 +1753,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
   case 59: // int.unsigned_text
-  case 123: { // f64.fixed
+  case 123: { // f64.fixed, or f64.exp_fixed when imm is 1
     char text[FIXED_CAP];
     size_t len = op == 59 ? (size_t)snprintf(text, sizeof text, "%" PRIu64, (uint64_t)x)
+                 : s->imm ? scientific_text(x, y, text)
                           : fixed_text(x, y, text);
     if (!len) return report(ctx, s, 9, "SHK-R008 invalid Core primitive argument");
     h = allocate_text(f, len);

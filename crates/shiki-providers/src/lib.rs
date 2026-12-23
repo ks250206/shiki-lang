@@ -23,7 +23,10 @@ mod raster;
 #[cfg(feature = "science")]
 mod science;
 #[cfg(feature = "science")]
-use science::value::{self, array, bytes};
+use science::{
+    fmath, linear,
+    value::{self, array, autodiff, bytes},
+};
 
 pub const SHIKI_PROVIDER_ABI_VERSION: u32 = 1;
 

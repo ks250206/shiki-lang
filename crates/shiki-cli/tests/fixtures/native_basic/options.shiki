@@ -1,0 +1,28 @@
+// The prelude is generic over its own parameters, whatever a user type is called.
+struct T { x: Int }
+
+impl T {
+  fn default() -> Self { T { x: 9 } }
+}
+
+fn main() effects { Console } {
+  let some: Option[Int] = Some(1)
+  let none: Option[Int] = None
+  println([some.and(Some(2)), none.and(Some(2)), some.or(Some(3)), none.or(Some(3))])
+  println([some.xor(none), some.xor(Some(2)), none.xor(none)])
+  println([some.zip(Some(2)), some.zip(none)])
+  println([Some(Some(1)).flatten(), Some(none).flatten()])
+  println(some.map_or(0, fn(x: Int) { x + 1 }))
+  println(none.map_or_else(fn() { 7 }, fn(x: Int) { x + 1 }))
+  let ok: Result[Int, String] = Ok(1)
+  let bad: Result[Int, String] = Err("bad")
+  println([ok.or(bad), bad.or(ok)])
+  println(bad.expect_err("expected an error"))
+  let nested: Result[Result[Int, String], String] = Ok(Err("inner"))
+  println(nested.flatten())
+  let all: Result[Array[Int], String] = [ok, bad, Err("later")].iter().collect()
+  println(all)
+  let every: Option[Array[Int]] = [some, Some(2)].iter().collect()
+  println(every)
+  println((T.default().x, none.unwrap_or_default(), some.unwrap_or_default(), bad.unwrap_or_default()))
+}

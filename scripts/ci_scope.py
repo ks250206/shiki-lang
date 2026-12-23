@@ -7,6 +7,8 @@ pass while a main merge fails.
 import os
 import subprocess
 
+from native_coverage import PAGES, page_examples
+
 ALL_JOBS = (
     "rust",
     "selfhost",
@@ -61,8 +63,25 @@ def _is_guide_markdown(path):
     )
 
 
-def docs_only(event, paths):
-    return event == "pull_request" and bool(paths) and all(
+def compared_examples(path, text):
+    """The examples of a page that scripts/native_coverage.py compares, or None
+    for a page it cannot read."""
+    parts = path.split(b"/")
+    if parts[:-2] != [b"docs", b"src", b"content", b"docs"] or parts[-2].decode() not in PAGES:
+        return []
+    try:
+        return [e.id for e in page_examples(text, parts[-2].decode() + "/" + parts[-1].decode())]
+    except ValueError:
+        return None
+
+
+def examples_changed(path, old, new):
+    before, after = compared_examples(path, old), compared_examples(path, new)
+    return before is None or after is None or before != after
+
+
+def docs_only(event, paths, examples=frozenset()):
+    return event == "pull_request" and bool(paths) and not examples and all(
         _is_safe_path(path)
         and (path in _ROOT_DOCS or _is_guide_markdown(path))
         for path in paths
@@ -76,11 +95,14 @@ def _full():
     return out
 
 
-def classify(event, paths):
-    """Return CI job enable flags for an event and list of repo-relative byte paths."""
+def classify(event, paths, examples=frozenset()):
+    """Return CI job enable flags for an event and list of repo-relative byte paths.
+
+    `examples` are the pages whose examples changed: only a Stage 2 build can
+    compare them with the interpreter."""
     if event != "pull_request" or not paths:
         return _full()
-    if docs_only(event, paths):
+    if docs_only(event, paths, examples):
         out = {"docs_only": True}
         for job in ALL_JOBS:
             out[job] = job == "guide"
@@ -97,6 +119,8 @@ def classify(event, paths):
 
         if path in _SPEC_ROOT_DOCS or _is_guide_markdown(path):
             flags["guide"] = True
+            if path in examples:
+                flags["selfhost"] = True
         elif (
             path.startswith(b"specification/")
             and path.endswith(b".md")
@@ -173,6 +197,7 @@ def format_outputs(flags):
 if __name__ == "__main__":
     event = os.environ.get("GITHUB_EVENT_NAME")
     paths = []
+    examples = set()
     if event == "pull_request":
         # Compare the tested merge commit to its base. Retain both sides of renames.
         result = subprocess.run(
@@ -182,4 +207,11 @@ if __name__ == "__main__":
         if result.returncode == 0:
             raw = result.stdout.rstrip(b"\0")
             paths = raw.split(b"\0") if raw else []
-    print(format_outputs(classify(event, paths)), end="")
+        for path in filter(_is_guide_markdown, paths):
+            old, new = (
+                subprocess.run(["git", "show", side + b":" + path], capture_output=True).stdout.decode(errors="replace")
+                for side in (b"HEAD^1", b"HEAD")
+            )
+            if examples_changed(path, old, new):
+                examples.add(path)
+    print(format_outputs(classify(event, paths, examples)), end="")
