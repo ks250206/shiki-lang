@@ -52,6 +52,7 @@ fn direct_preview1() {
             "run",
             "-W",
             "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+            "--env=SHIKI_WASM_STACK=8388608",
         ]);
         guest.arg("--env=FOO=bar=baz");
         if json {
@@ -563,6 +564,7 @@ fn main() effects { Console } {
         "run",
         "-W",
         "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+        "--env=SHIKI_WASM_STACK=8388608",
         "guest.wasm",
         "α",
         "beta",

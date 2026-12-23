@@ -8,13 +8,14 @@ import types.{Ty}
 import resolve
 import wasi_host
 
-pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub queues: Bool, pub soft_fixed: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
 fn key(t: Ty) -> String {
   match t {
     Ty.TyCell(_) => "$Cell",
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
+    Ty.TyDeque(_) => "<prelude>.WgDeque",
     Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
     Ty.TyOption(_) => "Option",
@@ -76,8 +77,37 @@ pub fn user_operations() -> Array[(String, String)] {
     ("Process", "Signal.listen"), ("Process", "Signal.next"),
     ("State", "$cell.get"), ("State", "$cell.set"), ("State", "$cell.take")]
   for name in TASK_OPERATIONS { out = out.push(("Async", name)) }
+  for name in NETWORK_OPERATIONS { out = out.push(("Network", name)) }
+  for name in DATABASE_OPERATIONS { out = out.push(("Database", name)) }
+  for name in SERIAL_OPERATIONS { out = out.push(("Serial", name)) }
   out
 }
+
+// ADR 0349. Protocol, database and device operations of the host provider, by
+// the names of native_codegen::net::NET_HOST. Each returns its Result.
+const NETWORK_OPERATIONS: Array[String] = [
+  "Dns.resolve", "Tcp.exchange", "Tcp.connect", "Tcp.connect_tls", "Tcp.read", "Tcp.recv", "Tcp.recv_binary",
+  "Tcp.recv_text", "Tcp.send", "Tcp.write", "Tcp.send_binary", "Tcp.send_text", "Tcp.chunks", "Tcp.next",
+  "Tcp.close", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.local_address", "Udp.close", "Http.get",
+  "Http.request", "Http.connect", "Http.send", "Http.protocol", "Http.disconnect", "Http.listen",
+  "Http.accept", "Http.respond", "Http.close", "Http.shutdown", "Http.drain", "Http.worker_limit",
+  "Https.get", "Https.request", "Https.connect", "Https.listen", "WebSocket.exchange", "WebSocket.connect",
+  "WebSocket.connect_tls", "WebSocket.accept", "WebSocket.accept_tls", "WebSocket.send",
+  "WebSocket.send_text", "WebSocket.send_binary", "WebSocket.recv", "WebSocket.recv_text",
+  "WebSocket.recv_binary", "WebSocket.messages", "WebSocket.next", "WebSocket.close", "Http2.connect",
+  "Http3.request", "Smtp.send", "WebRtc.loopback", "WebRtc.loopback_bytes", "Rpc.int_json",
+  "Rpc.array_json", "Rpc.value_json", "Ai.generate_int", "Ai.generate_json", "Ai.chat_json", "Ai.tool_json",
+  "Ai.embed", "Ai.embed_batch", "Ai.rerank", "Ai.stream", "Ai.next", "Ai.cancel"
+]
+const DATABASE_OPERATIONS: Array[String] = [
+  "Sql.query_int", "Sql.query", "Sql.query_params", "Sql.transaction", "Sql.transaction_params", "Db.query",
+  "Db.execute", "Db.begin", "Db.query_in", "Db.execute_in", "Db.commit", "Db.rollback", "EventStore.append",
+  "EventStore.read", "EventStore.subscribe", "EventStore.save", "EventStore.load", "EventStore.put",
+  "EventStore.get", "EventStore.remove", "EventStore.keys"
+]
+const SERIAL_OPERATIONS: Array[String] = [
+  "Serial.open", "Serial.open_with", "Serial.read", "Serial.write", "Serial.close"
+]
 
 // ADR 0352. What the task lowering performs, not what a program writes: the
 // runtime's operations in the order of native_codegen::TASK_HOST. A call
@@ -90,7 +120,7 @@ pub const TASK_OPERATIONS: Array[String] = [
   "Watch.changed", "Watch.close", "Watch.is_closed", "Broadcast.new", "Broadcast.subscribe",
   "Broadcast.send", "Broadcast.close", "Broadcast.recv", "Broadcast.try_recv", "Mutex.new", "Mutex.read",
   "Mutex.write", "Semaphore.new", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add",
-  "Atomic.compare_exchange"
+  "Atomic.compare_exchange", "Task.suspend", "Task.blocked", "Task.until"
 ]
 
 pub fn uses_tasks(p: ir.Program) -> Bool {
@@ -140,7 +170,8 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   }
   for label in r.labels {
     if table.bootstrap || table.native_user {
-      if label == "Async" { continue }
+      // The operations of a language model are network operations.
+      if label == "Async" || label == "LLM" && table.native_user { continue }
       if label == "Unsafe" && table.native_user {
         for (name, index) in table.operations.iter() {
           if name.starts_with("$c.") { ops = ops.insert(index) }
@@ -196,6 +227,9 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       let axes = args.iter().skip(1).map(fn(a: Ty) { types.show(a).to_int().unwrap_or(0) }).collect()
       return Ok(ir.Ty.Tensor(types.show(args[0]), axes))
     },
+    // Removing the first item of the prelude's queue copies the rest. Only
+    // the Wasm targets, which have no other queue, use it (ADR 0359).
+    Ty.TyDeque(_) if !table.queues => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
@@ -263,6 +297,12 @@ pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
   if single_file(g, home) { name } else { g.modules[home].path + "::" + name }
 }
 
+// The handles that the Shiki host runtime of a WASI program can own.
+const STREAMS: Array[String] = [
+  "@host::FileReader", "@host::FileWriter", "@host::FileLines", "@host::CsvRecords", "@host::ByteBuffer",
+  "@host::Stdin", "@host::Stdout", "@host::Stderr"
+]
+
 // Records that a host operation returns, in physical field order. The
 // runtime builds them, so every name and type here is part of its contract.
 fn host_record(name: String) -> Array[(String, ir.Ty)] {
@@ -272,7 +312,8 @@ fn host_record(name: String) -> Array[(String, ir.Ty)] {
     "@host::Platform" => [("os", ir.Ty.String), ("arch", ir.Ty.String), ("family", ir.Ty.String), ("cpu_count", ir.Ty.Int)],
     // Opaque handles. std.csv.Reader carries one even when only the pure
     // column parsers are reachable. This does not enable file operations.
-    "@host::FileReader" | "@host::FileWriter" | "@host::FileLines" | "@host::CsvRecords" | "@host::ByteBuffer" | "@host::Stdin" | "@host::Stdout" | "@host::Stderr" | "@host::UdpSocket" => [("handle", ir.Ty.Int)],
+    "@host::FileReader" | "@host::FileWriter" | "@host::FileLines" | "@host::CsvRecords" | "@host::ByteBuffer" | "@host::Stdin" | "@host::Stdout" | "@host::Stderr" => [("handle", ir.Ty.Int)],
+    "@host::TcpStream" | "@host::TcpChunks" | "@host::UdpSocket" | "@host::HttpClient" | "@host::HttpServer" | "@host::HttpExchange" | "@host::WebSocket" | "@host::WebSocketMessages" | "@host::DbTransaction" | "@host::SerialPort" | "@host::AiStream" => [("handle", ir.Ty.Int)],
     _ => [],
   }
 }
@@ -281,14 +322,13 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   if name == "$Cell" {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]) })
   }
-  let host = if table.bootstrap && name == "UdpSocket" { "@host::UdpSocket" } else { name }
   let mut fs: Array[ir.Field] = []
-  for (field, ty) in host_record(host) {
-    let ty = if field == "handle" && host != "@host::UdpSocket" { host_stream(table.ids).unwrap_or(ty) } else { ty }
+  for (field, ty) in host_record(name) {
+    let ty = if field == "handle" && STREAMS.contains(name) { host_stream(table.ids).unwrap_or(ty) } else { ty }
     fs = fs.push(ir.Field { item: generated(field), ty })
   }
   if !fs.is_empty() {
-    return Ok(ir.Adt { module_id: 0, item: generated(host), params: [], shape: ir.Shape.Record(fs) })
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record(fs) })
   }
   // Retain the unit in the shape of imported scientific records. Complex
   // quantities have record fields and cannot use packed F64 pair storage.
@@ -354,7 +394,7 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { library, native_user: false, wasi, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  let mut table = Table { library, native_user: false, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
   let mut operations: Map[String, Int] = Map.new()
   if bootstrap {
     for (_, name) in imports(table) { operations = operations.insert(name, operations.len() + 3) }

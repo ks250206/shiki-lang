@@ -70,6 +70,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #define CPUS 8
 #define sysconf(key) CPUS
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 #undef sysconf
 
 // The thread-local subset of startup.c used by parallel.c.

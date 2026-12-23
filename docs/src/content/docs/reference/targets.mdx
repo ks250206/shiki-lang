@@ -13,7 +13,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | ターゲット | CLI 指定 | 出力・実行環境 | 対応 OS / ランタイム | 備考 |
 | :--- | :--- | :--- | :--- | :--- |
 | **インタプリタ (CLI)** | `shiki run`（既定） | 直接評価 VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 全機能・全ホストエフェクト（`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`）に対応 |
-| **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/)。`--pipeline core` で実行系の同梱を禁止。 |
+| **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/)。`--pipeline core` で実行系の同梱を禁止。Linux と macOS では、通信・データベース・計測器・AI の標準モジュールも単体で動く。 |
 | **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 単一の `.wasm` | Wasmtime 51 以降 | 直接出力には GC・関数参照・例外が必要。`shiki.wasm` 同梱版は Node WASI でも動作。直接出力では許可したディレクトリ・環境変数を利用できます。 |
 | **WASI 0.2 コンポーネント** | `--target wasip2` | 単一の `.wasm` コンポーネント | Wasmtime 51 以降 | AOT 専用。コマンドや HTTP ハンドラーで許可された `wasi:http`・`wasi:sockets` を利用できます。 |
@@ -29,9 +29,43 @@ Stage 2 の Native、JIT、Core JS、WasmGC、直接 WASI は、コード生成�
 
 <Aside type="caution" title="呼び出し深さ・スタック上限（SHK-R005）">
   - **インタプリタ / ネイティブ / JavaScript (`shiki run --target js`)**: 呼び出し深さ上限 **10,000**、値入れ子深さ上限 **100,000**（`shiki` / ネイティブ実行ファイルは 1 GiB スタック、`node` 直接起動は 256 MiB ワーカー）。
-  - **WASM (`--target wasm`)**: 呼び出し深さ上限 **10,000**、値入れ子深さ上限 **10,000**。外部ホスト実行時は 8 MiB 以上のスタック（`wasmtime run -W max-wasm-stack=8388608`）を推奨します。
+  - **WASM (`--target wasm`)**: 呼び出し深さ上限 **10,000**、値入れ子深さ上限 **10,000**。`wasm-gc` の値入れ子深さ上限は **100,000** です。エンジンのスタックが小さいと、これより浅い深さで止まることがあります。[Wasm エンジンとスタック](#wasm-エンジンとスタック)を参照してください。
   - **Playground**: 呼び出し深さ上限 **512**、値入れ子深さ上限 **512**（`crates/shiki-interpreter/src/lib.rs` の実行環境別定数に従います）。
 </Aside>
+
+## Wasm エンジンとスタック
+
+`wasm`、`wasip2`、`wasm-gc` のモジュールは、再帰が深すぎると `SHK-R005` で止まります。残りの `defer` を実行し、終了コード 1 で終わります。各関数の入口の検査は、エンジン自身のスタックエラーより先に働くように作られています。検査は、Wasmtime と V8 で測ったフレームの見積もりを、ホストが伝えたスタックの大きさと比べます。あらゆるエンジンとプログラムについての証明ではありません。モジュールは次の2つの上限を数えます（[ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)）。
+
+- **論理的な呼び出し**: インタプリタと同じ 10,000 です。末尾の自己呼び出しも数えますが、1つのフレームを使い回します。
+- **スタックのバイト数**: 実行中の各関数がエンジンで使うフレームを、余裕を持たせて見積もった合計です。モジュールはエンジンのスタックの大きさを調べられません。ホストが大きさを伝えるまでは、既定値を仮定します。
+
+| エンジン | ターゲット | 既定のスタック | 既定で届く深さ（小さな関数） | 広げる方法 |
+| --- | --- | --- | --- | --- |
+| `shiki run` | 3つすべて | 256 MiB（モジュールに伝達済み） | 10,000 | 不要 |
+| Wasmtime 51 以上 | `wasm`、`wasip2` | 512 KiB | 約 2,200 | `-W max-wasm-stack=N` **と** `--env SHIKI_WASM_STACK=N` |
+| Node.js 24 以上、メインスレッド | `wasm-gc` | 約 984 KiB（`host.mjs` が測定） | 約 3,000 | `node --stack-size=K` と、`run` か `instantiate` の `stackSize: K * 1024` |
+| Node.js 24 以上、ワーカー | `wasm-gc` | 4 MiB | 10,000 | `resourceLimits: { stackSizeMb: M }` と `stackSize: (M - 1) * 1024 * 1024` |
+
+局所変数の多い関数は、より多くのスタックを使います。呼び出しをまたいで使う局所変数が 24 個ある関数では、Wasmtime の既定で約 470 段、Node.js の既定で約 1,100 段です。256 MiB あれば、局所変数が数百個ある関数も 10,000 段に届きます。
+
+```sh
+wasmtime run -W gc=y,function-references=y,exceptions=y,max-wasm-stack=268435456 --env SHIKI_WASM_STACK=268435456 app.wasm
+node --stack-size=8000 main.mjs
+```
+
+```js
+import { run } from "./host.mjs";
+await run(bytes, { stackSize: 8000 * 1024 });
+```
+
+- Wasmtime の2つの値は同じ数にします。`max-wasm-stack` だけを指定すると、モジュールは 512 KiB を仮定したままなので、早めに `SHK-R005` で止まります。`SHIKI_WASM_STACK` は、正しいものとして扱う設定です。モジュールには確かめる方法がなく、実際のスタックより大きい数を伝えると、エンジンのスタックが先に尽きます。値は 131,072（128 KiB）から 268,435,456（256 MiB）までのバイト数を、符号、空白、単位なしの10進数で書きます。それ以外の値は無視し、既定値のまま動きます。
+- `--stack-size` の単位は KiB です。スレッドのスタック自体は広がりません。OS の上限（Linux と macOS では `ulimit -s`）より小さくするか、ワーカーを使ってください。
+- `host.mjs` が自分で測るのは 4 MiB までです。それより大きいスタックは `stackSize` で伝えます。正の整数だけを受け付けます。
+- スタックが尽きたあとの後始末は、さらに 32 KiB のスタックを使えます。それを超える後始末は途中で止まりますが、報告されるエラーは最初の `SHK-R005` のままです。10,000 回の呼び出し上限には、インタプリタと同じく余裕がありません。
+- [ランナーに切り替わった](../../guide/build/) Preview 1 モジュールは、インタプリタを含みます。このバイト数の検査には従わないので、エンジンのスタックを広げて実行してください。
+- `wasmtime serve` とコンポーネントモデルのモジュールは、512 KiB を仮定します。
+- 測定したエンジンは V8（Node.js、Chrome、Edge、Deno）と Cranelift（Wasmtime）です。ほかのエンジンでは見積もりを確認していません。
 
 ## GPU
 
@@ -204,10 +238,10 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
 | `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
-| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` のみ) | ❌ | ❌ |
-| `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` のみ) | ❌ | ❌ |
+| `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Linux・macOS](../../guide/build/#ホスト操作とポリシー)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
-| `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Simd` と `Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。
 

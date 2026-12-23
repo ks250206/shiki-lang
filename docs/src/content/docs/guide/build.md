@@ -99,7 +99,7 @@ shiki build square.shiki --target native -o square
 
 Windows では実行ファイル名を `square.exe` にします。`wasm` は WASI Preview 1 に対応したモジュールです。Node.js の WebAssembly API で検証してから保存します。ブラウザ上の [Playground](../../playground/) は、入力を直接評価する WebAssembly 版インタプリタを使っています。
 
-Wasm モジュールの呼び出しの深さの上限はインタプリタと同じ 10,000、値の入れ子の深さの上限は 10,000 です（[ADR 0153](https://github.com/ks250206/shiki-lang/blob/main/specification/0153-wasi-depth-limits.md)）。`shiki run --target wasm` は 256 MiB のスタックを持つスレッドでモジュールを動かします。保存したモジュールを自分で動かすときは、ホストのスタックを 8 MiB 以上にしてください。Node.js なら `new Worker(..., { resourceLimits: { stackSizeMb: 8 } })` のワーカー、Wasmtime なら `wasmtime run -W max-wasm-stack=8388608` です。ホストのスタックが先に尽きると、`shiki run` は最後に入った関数の位置で `SHK-R005` を出しますが、ほかのホストではそのホストのエラーになります。
+Wasm モジュールの呼び出しの深さの上限はインタプリタと同じ 10,000、値の入れ子の深さの上限は 10,000 です（[ADR 0153](https://github.com/ks250206/shiki-lang/blob/main/specification/0153-wasi-depth-limits.md)）。`shiki run --target wasm` は 256 MiB のスタックを持つスレッドでモジュールを動かします。保存したモジュールを Wasmtime で動かすときは、`-W max-wasm-stack=268435456` と `--env SHIKI_WASM_STACK=268435456` を一緒に指定してください。指定しない場合、モジュールは Wasmtime の既定の 512 KiB を仮定し、エンジンのスタックが尽きる前に `SHK-R005` で止まります。詳しくは [Wasm エンジンとスタック](../../reference/targets/#wasm-エンジンとスタック) を参照してください。
 
 保存した実行ファイルや Wasm モジュール、`node` で実行した JavaScript モジュールも、実行時エラーを `shiki run` と同じ `square.shiki:3:9: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コード `1` で終わります。成果物は位置の表示のために、読み込んだソースファイルのパスと各行の先頭の位置を持ちます（ソースの本文は含みません）。
 
@@ -216,9 +216,90 @@ Ok(())
 ハンドル（`FileReader`・`FileWriter`・`FileLines` など）の複製は 1 つの読み書き位置を共有し、どれか 1 つを閉じるとすべて閉じます。閉じ忘れたハンドルと一時ファイルは、`Err`、トラップ、`Cli.exit` のどれで終わっても解放されます。ハンドル同士は比較できません。
 
 - 環境変数、OS の乱数、子プロセス、`Sys.*`、`Signal.*`、ファイルの読み取り以外の `Fs` は Linux と macOS だけで使えます。Windows のビルドは `SHK-B001` で止まります。
-- `Cli.stdin`、`Cli.read_frame`、`cli.parse`、文字コードを指定する `Fs.lines`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。ネットワークとデータベースも使えません。`--pipeline core` では `SHK-B001` になります。
+- `Cli.stdin`、`Cli.read_frame`、`cli.parse`、文字コードを指定する `Fs.lines`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。`--pipeline core` では `SHK-B001` になります。
 - ネイティブのファイル操作はシンボリックリンクをたどりません。`cpu_count` は cgroup の割り当てではなく、使用できる CPU の数を返します。
 - `std.parquet`・`std.netcdf`・`std.tiff`・`std.zarr`・`std.random` の計算は計算系プロバイダーを使います。`std.columnar` と `std.hdf5` は従来どおり Python スクリプトを子プロセスで呼び出します。
+
+## ネイティブのサーバーとデータベース
+
+`Tcp`・`Udp`・`Dns`・`Http`・`Https`・`WebSocket`・`Sql`・`Db` と、それらを使う `std.net`・`std.http`・`std.web`・`std.sql`・`std.db` は、Linux の単体の実行ファイルでも動きます。macOS と Windows ではまだ動作を確かめていません。SQLite と TLS の実装は実行ファイルに入るため、配布先に別のライブラリは要りません。
+
+```shiki title="server.shiki"
+module main
+
+import std.http
+import std.web
+
+struct Note { id: Int, title: String }
+
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Database } {
+  if req.path != "/notes" {
+    return http.text(404, "not found")
+  }
+  let rows: Array[Note] = await Sql.transaction("notes", [[]])?
+  http.json(200, Json.encode(rows)?)
+}
+
+async fn serve() -> Result[Unit, String] effects { Async, Database, Network } {
+  let server = await Http.listen("127.0.0.1:18082")?
+  await web.serve_async(server, handle, 0)
+}
+
+async fn main() effects { Async, Console, Database, Network } {
+  println(await serve())
+}
+```
+
+```json title="policy.json"
+{
+  "listen": ["127.0.0.1:18082"],
+  "database": {
+    "path": "notes.sqlite3",
+    "transactions": {"notes": ["SELECT id, title FROM note ORDER BY id"]}
+  }
+}
+```
+
+```sh
+python3 - <<'PY'
+import sqlite3
+with sqlite3.connect("notes.sqlite3") as db:
+    db.executescript("""CREATE TABLE note(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+INSERT INTO note(title) VALUES ('first'), ('second');""")
+PY
+shiki build server.shiki --target native --pipeline core -o server
+./server --policy policy.json
+```
+
+別の端末で `curl http://127.0.0.1:18082/notes` を実行すると、2 件のメモが JSON で返ります。
+
+```json
+[{"id":1,"title":"first"},{"id":2,"title":"second"}]
+```
+
+ポリシーがなければ `Http.listen` が `Err("permission denied: Http.listen")` を返し、ポートを開きません。ポリシーのキーと検査の規則はインタプリタと同じです。
+
+| ポリシーのキー | 許可する操作 |
+| --- | --- |
+| `network` | 接続先の `IP:ポート`。`Tcp`、`Http`、`WebSocket` のクライアント |
+| `listen`、`http_clients` | 待ち受けるアドレスと、接続を受け付けるクライアントの範囲 |
+| `tls`、`tls_listen` | TLS で接続する相手の名前と証明書、サーバーの証明書と鍵 |
+| `dns`、`udp` | 調べてよい名前。UDP で使うアドレスと相手 |
+| `body_limit`、`receive_limit`、`timeout_ms` | 送信する本文と受信する本文の上限、1 回の操作の待ち時間 |
+| `sqlite`、`database` | `Sql` のメモリ内の問い合わせ、登録した操作 |
+| `databases` | `Db` の接続先と文 |
+| `http3` | `Http3` で接続する QUIC のアドレス。`network` と `tls` にも同じ相手が必要 |
+| `smtp` | `std.email` が使うメールサーバー、通信の保護方法、資格情報を入れた環境変数の名前。アドレスは `network` にも必要 |
+| `event_store` | `std.eventstore` が使う 1 つのファイル |
+| `serial_ports` | `Serial`・`std.modbus`・`std.scpi` が開くデバイスのパス |
+| `webrtc` | `WebRtc` で結ぶループバックアドレスの組 |
+| `ai`、`ai_embed`、`ai_rerank`、`ai_stream`、`ai_tools` | `Ai` の操作ごとの接続先とモデル、実行してよいツール |
+
+- 使う機能だけがリンクされます。HTTP だけのサーバーに SQLite や TLS は入りません。機能ごとの大きさは [ADR 0349](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) にあります。
+- `await` で待つタスクはスレッドを手放します。`Sql`・`Db`・`EventStore`・`Serial` の操作と `TcpStream` に対する `Io` は、終わるまでスレッドを使います。
+- `Task.timeout` で取り消した通信はその場で終わり、送受信用の領域も解放されます。ソケットは最後の参照がなくなると閉じ、未完了の `Db` のトランザクションは取り消されます。
+- `std.email`・`std.eventstore`・`std.mqtt`・`std.modbus`・`std.opcua`・`std.scpi`・`std.ai` と、`Http2`・`Http3`・`Rpc`・`WebRtc` も同じ方法で使えます。
+- `Http.serve_once` と、`Http.handle`・`Db.handle` などテスト用の置き換えは、`--pipeline core` では `SHK-B001` になります。サーバーには `web.serve_async` を使い、操作を置き換えるテストはインタプリタで実行します。
 
 ## Native と WASI の実行環境
 
@@ -236,6 +317,8 @@ wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 配列や構造体は値なので、更新しても別の変数から見た値は変わりません。処理系は変数を最後に使う箇所で値を移動し、ほかに持ち主がいなければ `push` や `insert`、フィールドへの代入をコピーせずにその場で行います。関数に渡した配列や、ループで更新する構造体のフィールド、文字列の `s += t`、マップの `upsert` と `update` も対象で、JavaScript の Core 経路では配列の更新時にコピーを作ります（[ADR 0127](https://github.com/ks250206/shiki-lang/blob/main/specification/0127-in-place-collection-loops.md)）。注釈は要りません。
 
 構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0228](https://github.com/ks250206/shiki-lang/blob/main/specification/0228-field-moves.md)）。
+
+ネイティブの Core 経路では、フィールドが複数あっても、配列、タプル、`Option`、`Map` の中にあっても同じです。`s = St { xs: s.xs.push(i), ..s }`、`grid[r][c] = v`、`m[k] .= push(x)`、`a = a.swap(i, j)`、`a = a.take(n)` は、ほかの変数がその値を持っていなければ要素をコピーしません。`defer` や効果ハンドラーが更新前の値を読む場合は、読む値を守るためにコピーします（[ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md)）。JavaScript と WasmGC の出力では、配列の `push` は要素数に比例した時間がかかります。長い配列を 1 件ずつ伸ばす処理にはネイティブを使ってください。
 
 プログラムで定義した関数の呼び出しでは、変数の引数をほかの引数の後に読みます。`nn = connect(nn, nn.ins, k)` のように変数を渡した後の引数でそのフィールドを読んでも、`nn` はこの呼び出しで最後に使われるので移動し、`connect` の中の更新はコピーしません（[ADR 0240](https://github.com/ks250206/shiki-lang/blob/main/specification/0240-late-variable-arguments.md)）。引数を評価する順は変わりますが、変数の読み取りには効果がないので結果は同じです。
 

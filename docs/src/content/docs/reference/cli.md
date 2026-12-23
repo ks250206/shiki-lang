@@ -44,6 +44,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build lib.shiki --target js --bindings typescript -o pkg` | [ES Modules と型宣言を含む npm パッケージを生成](../../guide/javascript/) |
 | `shiki run file.shiki --target js` | 生成した JavaScript を Node.js で実行 |
 | `shiki build lib.shiki --target component` | [WIT と Wasm コンポーネントを生成](../../guide/interop/) |
+| `shiki wit-bindings labels.wit -o labels.shiki` | [WIT から型付きの呼び出しを生成](../../guide/wit/)。`-o` を省くと標準出力に表示し、既存のファイルは上書きしない |
 | `shiki build lib.shiki --target browser` | ブラウザ向けライブラリを生成 |
 | `shiki build lib.shiki --bindings python` / `--bindings rust` | 検査済み関数と CPU テンソルのライブラリを生成 |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
@@ -330,7 +331,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | --- | --- |
 | `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
 | `SHK-F001` | 整形でトークンが変化するため処理を停止。元のコードを確認 |
-| `SHK-W001`〜`SHK-W009` | `shiki lint` の警告: 未使用の引数・ローカル変数（`W003`）・`import`（`W005`、`import a.{X, Y}` は選んだ名前ごと）、整形の差（`W002`）、再代入されない `let mut`（`W004`）、使われない非公開の関数（`W006`）、到達しないコード（`W007`）、無効な `// shiki-allow`（`W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`W009`） |
+| `SHK-W001`〜`SHK-W010` | `shiki lint` の警告: 未使用の引数・ローカル変数（`W003`）・`import`（`W005`、`import a.{X, Y}` は選んだ名前ごと）、整形の差（`W002`）、再代入されない `let mut`（`W004`）、使われない非公開の関数（`W006`）、到達しないコード（`W007`）、無効な `// shiki-allow`（`W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`W010`） |
 | `SHK-D001` / `SHK-D002` | `shiki debug` のステップ上限、ファイルの範囲外の `--break` |
 | `SHK-P001` | 括弧、区切り、対応している構文 |
 | `SHK-N001` / `SHK-N002` | 未定義の名前、同名の宣言 |
@@ -368,7 +369,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | `SHK-I005` | 実行ポリシーの形式・パス |
 | `SHK-I006` | `shiki check --policy FILE` で、`Db.*` の呼び出しがポリシーと合わない。データベース名・文の名前・パラメーターの個数・結果の列と行の構造体のフィールド |
 | `SHK-R006` | 標準出力・ファイル・ソケット・プロセスの入出力の失敗。メッセージ、パス、権限を確認 |
-| `SHK-R007` | 配列の添字や take の個数 |
+| `SHK-R007` | 配列の添字や take の個数、`m[k] += v` などで更新する `Map` のキー |
 | `SHK-R009` / `SHK-R010` | タスクの中止・ワーカーの起動失敗 |
 | `SHK-R011` | main（同期・非同期とも）が `Err(e)` または `None` を返した。メッセージは `e` を `println` と同じ形で表示したもの。入力や権限を確認 |
 | `SHK-R012` | `panic(msg)`・`todo()`・`unreachable()` を呼び出した。メッセージは `msg`、`not yet implemented`、`entered unreachable code` |
@@ -376,7 +377,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件、構造体リテラルと更新構文の不変条件 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |
 
-`SHK-R005` の上限は、インタプリタとネイティブでは呼び出しの深さ 10,000・値の入れ子の深さ 100,000、JavaScript でも呼び出しの深さ 10,000・値の入れ子の深さ 100,000、WASM（`--target wasm`）では呼び出しの深さ 10,000・値の入れ子の深さ 10,000 です。`shiki run --target js` とビルドしたモジュールをプログラムとして動かす `node` は 256 MiB のスタックを持つワーカーで `main` を動かします。モジュールを `import` して呼ぶときはエンジンのスタックが先に尽きることがあり（`node` の既定ではおよそ 4,000 段）、そのときも実行中の関数か式の位置で `SHK-R005` になります。`shiki run --target wasm` は大きなスタックを持つスレッドでモジュールを動かします。ビルドした WASM モジュールを自分で動かすときは、ホストのスタックを 8 MiB 以上にしてください（[ビルドと配布](../../guide/build/)）。`shiki` コマンドは深い再帰と値のために 1 GiB のスタックを予約したスレッドで動きます。インタプリタは、深い再帰の底で深い値を比較・ハッシュ・表示・解放しても止まりません。ネイティブの生成プログラムも 1 GiB のスタックで動き、局所変数の多い関数を深く再帰してスタックの残りが 128 MiB を切ると、上限より浅いところでも最後に入った関数の定義の位置で `SHK-R005` になります（[ADR 0159](https://github.com/ks250206/shiki-lang/blob/main/specification/0159-stack-headroom-for-values.md)）。
+`SHK-R005` の上限は、インタプリタとネイティブでは呼び出しの深さ 10,000・値の入れ子の深さ 100,000、JavaScript でも呼び出しの深さ 10,000・値の入れ子の深さ 100,000、WASM（`--target wasm`）では呼び出しの深さ 10,000・値の入れ子の深さ 10,000 です。`shiki run --target js` とビルドしたモジュールをプログラムとして動かす `node` は 256 MiB のスタックを持つワーカーで `main` を動かします。モジュールを `import` して呼ぶときはエンジンのスタックが先に尽きることがあり（`node` の既定ではおよそ 4,000 段）、そのときも実行中の関数か式の位置で `SHK-R005` になります。`shiki run` は `wasm`、`wasip2`、`wasm-gc` のモジュールを 256 MiB のスタックで動かします。ビルドしたモジュールを自分で動かすときの設定は [Wasm エンジンとスタック](../targets/#wasm-エンジンとスタック) を参照してください。`shiki` コマンドは深い再帰と値のために 1 GiB のスタックを予約したスレッドで動きます。インタプリタは、深い再帰の底で深い値を比較・ハッシュ・表示・解放しても止まりません。ネイティブの生成プログラムも 1 GiB のスタックで動き、局所変数の多い関数を深く再帰してスタックの残りが 128 MiB を切ると、上限より浅いところでも最後に入った関数の定義の位置で `SHK-R005` になります（[ADR 0159](https://github.com/ks250206/shiki-lang/blob/main/specification/0159-stack-headroom-for-values.md)）。
 
 `SHK-B001` は未対応のターゲット、`SHK-B002` はツールチェーンの不足やビルド・起動時の失敗を示します。
 

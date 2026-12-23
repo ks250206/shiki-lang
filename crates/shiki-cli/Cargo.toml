@@ -49,6 +49,16 @@ hmac_crate = { package = "hmac", version = "0.12" }
 hkdf_crate = { package = "hkdf", version = "0.12" }
 pbkdf2_crate = { package = "pbkdf2", version = "0.12", default-features = false, features = ["hmac"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize", "fast", "signature"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+# The peers of the native protocol tests (ADR 0349).
+base64 = "0.22"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+hyper = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+tokio = { version = "1", features = ["rt", "time", "net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [features]
 http3 = ["shiki-interpreter/http3"]
@@ -164,6 +174,10 @@ name = "selfhost_parser"
 path = "tests/selfhost_parser.rs"
 
 [[test]]
+name = "selfhost_pipelines"
+path = "tests/selfhost_pipelines.rs"
+
+[[test]]
 name = "selfhost_comptime"
 path = "tests/selfhost_comptime.rs"
 
@@ -264,6 +278,14 @@ name = "selfhost_interpolation"
 path = "tests/selfhost_interpolation.rs"
 
 [[test]]
+name = "selfhost_text"
+path = "tests/selfhost_text.rs"
+
+[[test]]
+name = "selfhost_practical_additions"
+path = "tests/selfhost_practical_additions.rs"
+
+[[test]]
 name = "selfhost_named_args"
 path = "tests/selfhost_named_args.rs"
 
@@ -280,6 +302,10 @@ name = "selfhost_wasmgc"
 path = "tests/selfhost_wasmgc.rs"
 
 [[test]]
+name = "selfhost_wasm_stack"
+path = "tests/selfhost_wasm_stack.rs"
+
+[[test]]
 name = "selfhost_async"
 path = "tests/selfhost_async.rs"
 
@@ -290,6 +316,10 @@ path = "tests/selfhost_sync.rs"
 [[test]]
 name = "selfhost_slots"
 path = "tests/selfhost_slots.rs"
+
+[[test]]
+name = "selfhost_net"
+path = "tests/selfhost_net.rs"
 
 [[test]]
 name = "selfhost_bench"

@@ -266,6 +266,33 @@ fn tasks_unwind_and_refuse_opaque_messages() {
     assert!(Command::new(exe).status().unwrap().success());
 }
 
+/// Issue #590: a cleanup must not continue the operation its task waited for.
+#[cfg(unix)]
+#[test]
+fn a_cleanup_starts_its_own_network_operations() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("net_tasks");
+    let built = cc()
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "-I",
+            "../shiki-host-providers/include",
+            "tests/net_tasks.c",
+            "-pthread",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let run = Command::new(exe).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout.split(|&b| b == b'\n').count(), 6, "{run:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn tensor_kernels_preserve_values_and_diagnostics() {
@@ -334,6 +361,21 @@ fn parallel_harness(name: &str, flags: &[&str], env: &[(&str, &str)]) {
     }
 }
 
+// Issue #660. The harness counts the bytes that position queries examine, so
+// its complexity checks do not depend on time.
+#[cfg(unix)]
+fn text_harness(name: &str, flags: &[&str], env: &[(&str, &str)]) {
+    let stdout = c_harness("tests/text.c", name, flags, env);
+    assert!(stdout.ends_with("text ok\n"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn text_positions_are_cached_shared_and_do_not_retain_large_texts() {
+    text_harness("text", &["-O2"], &[]);
+    text_harness("text-serial", &["-DTEXT_SERIAL"], &[]);
+}
+
 #[cfg(unix)]
 #[test]
 fn parallel_input_windows_and_teardown() {
@@ -358,6 +400,8 @@ fn parallel_input_windows_under_sanitizers() {
     let tsan_env = [("TSAN_OPTIONS", "halt_on_error=1")];
     parallel_harness("parallel-asan", &asan, &asan_env);
     parallel_harness("parallel-tsan", &tsan, &tsan_env);
+    text_harness("text-asan", &asan, &asan_env);
+    text_harness("text-tsan", &tsan, &tsan_env);
     c_harness("tests/counts.c", "counts-asan", &asan, &asan_env);
     c_harness("tests/counts.c", "counts-tsan", &tsan, &tsan_env);
     // Issue #614. A request that cancels the ranges of a section.
@@ -385,6 +429,20 @@ fn reuse_tokens_are_consumed_or_freed_once() {
     c_harness("tests/reuse.c", "reuse-ndebug", &["-O3", "-DNDEBUG"], &[]);
 }
 
+/// Issue #659. A child leaves only a container that nobody else can see.
+#[cfg(unix)]
+#[test]
+fn children_move_out_of_unique_containers() {
+    c_harness("tests/moves.c", "moves", &[], &[]);
+    c_harness(
+        "tests/moves.c",
+        "moves-parallel",
+        &["-DSHIKI_PARALLEL"],
+        &[],
+    );
+    c_harness("tests/moves.c", "moves-ndebug", &["-O3", "-DNDEBUG"], &[]);
+}
+
 /// Only an owner whose other references are gone on every thread is reused.
 #[cfg(unix)]
 #[test]
@@ -405,6 +463,13 @@ fn reuse_tokens_under_thread_sanitizers() {
     c_harness(
         "tests/reuse.c",
         "reuse-parallel-tsan",
+        &tsan,
+        &[("TSAN_OPTIONS", "halt_on_error=1")],
+    );
+    c_harness("tests/moves.c", "moves-parallel-asan", &asan, &[]);
+    c_harness(
+        "tests/moves.c",
+        "moves-parallel-tsan",
         &tsan,
         &[("TSAN_OPTIONS", "halt_on_error=1")],
     );
@@ -450,6 +515,7 @@ fn c_harnesses_under_sanitizers() {
         "reuse",
         "parallel",
         "tasks",
+        "moves",
     ] {
         let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("harness-{name}-sanitized"));
         let built = Command::new("cc")

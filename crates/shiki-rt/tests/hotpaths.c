@@ -12,6 +12,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 // Generated programs build the runtime with NDEBUG. The checks below stay on.
 #undef NDEBUG
 #include <assert.h>
@@ -110,9 +111,9 @@ static void persistent_maps(Frame *f) {
     change(f, &root, number(i), value, 0);
     release(f, &value);
     assert(tree_size(snap) == (size_t)i && tree_size(root) == (size_t)i + 1);
-    assert(get_tree(f, snap, number(i), 33, &v) == 1 && !v.owner);
+    assert(get_tree(f, &snap, 0, number(i), 33, &v) == 1 && !v.owner);
     if (i) {
-      assert(get_tree(f, snap, number(i-1), 33, &v) == 1 && v.owner);
+      assert(get_tree(f, &snap, 0, number(i-1), 33, &v) == 1 && v.owner);
       assert(logical_field(project(v, 0), 0).word == 1-i);
       release(f, &v);
     }
@@ -122,7 +123,7 @@ static void persistent_maps(Frame *f) {
   assert(f->counts->retain_count - before.retain_count < 128 * N);
   assert(f->counts->alloc_count - before.alloc_count < 8 * N);
   for (int i = 0; i < N; ++i) {
-    assert(get_tree(f, root, number(i), 33, &v) == 1 && v.owner);
+    assert(get_tree(f, &root, 0, number(i), 33, &v) == 1 && v.owner);
     assert(logical_field(project(v, 0), 0).word == -i);
     release(f, &v);
   }
@@ -132,7 +133,7 @@ static void persistent_maps(Frame *f) {
   for (int i = 1; i < N; ++i) change(f, &root, number(i), number(0), 1);
   Hamt *only = (Hamt *)((Table *)root.owner)->trie.owner;
   assert(tree_size(root) == 1 && only && !only->bitmap);
-  assert(get_tree(f, root, number(0), 32, &v) == 1 && v.word);
+  assert(get_tree(f, &root, 0, number(0), 32, &v) == 1 && v.word);
   change(f, &root, number(0), number(0), 1);
   assert(!tree_size(root) && !((Table *)root.owner)->trie.owner);
   release(f, &root);
@@ -164,9 +165,9 @@ static void map_collisions(Frame *f) {
   assert(project(snap, 3).word == 1);
   change(f, &root, keys[0], number(0), 1);
   assert(!sorted_buckets((Table *)root.owner) && tree_size(root) == 2);
-  assert(get_tree(f, root, keys[0], 32, &v) == 1 && !v.word);
-  assert(get_tree(f, root, keys[1], 32, &v) == 1 && project(v, 0).word == 99);
-  assert(get_tree(f, snap, keys[0], 32, &v) == 1 && v.word);
+  assert(get_tree(f, &root, 0, keys[0], 32, &v) == 1 && !v.word);
+  assert(get_tree(f, &root, 0, keys[1], 32, &v) == 1 && project(v, 0).word == 99);
+  assert(get_tree(f, &snap, 0, keys[0], 32, &v) == 1 && v.word);
   assert(prepare_order(NULL, root) && project(project(root, 4), 3).word == 2);
   change(f, &root, keys[0], number(77), 0);
   assert(!sorted_buckets((Table *)root.owner) && prepare_order(NULL, root));
@@ -200,8 +201,8 @@ static void map_views(Frame *f) {
   assert(logical_field(m, 0).word == 4 && logical_field(m, 4).word == 6);
   assert(edit_tree(f, right, 1, number(4), number(44), 0, &copy) == 1);
   assert(tree_size(copy) == 3 && depth(copy) == b.depth);
-  assert(get_tree(f, copy, number(3), 32, &v) == 1 && !v.word);
-  assert(get_tree(f, copy, number(4), 32, &v) == 1 && project(v, 0).word == 44);
+  assert(get_tree(f, &copy, 0, number(3), 32, &v) == 1 && !v.word);
+  assert(get_tree(f, &copy, 0, number(4), 32, &v) == 1 && project(v, 0).word == 44);
   release(f, &copy);
   Slot borrowed = root;
   borrowed.borrowed = 1;
@@ -254,11 +255,11 @@ static void maps(Frame *f) {
   Slot snap = retain(f, root);
   change(f, &root, number(5), number(33), 0);
   assert(root.owner != owner && snap.owner == owner);
-  assert(get_tree(f, snap, number(5), 32, &v) && project(v, 0).word == -5);
+  assert(get_tree(f, &snap, 0, number(5), 32, &v) && project(v, 0).word == -5);
   owner = root.owner;
   for (int i = 0; i < 2048; i += 2) change(f, &root, number(i), number(0), 1);
   for (int i = 0; i < 2048; ++i) {
-    assert(get_tree(f, root, number(i), 32, &v));
+    assert(get_tree(f, &root, 0, number(i), 32, &v));
     assert(v.word == (i & 1));
     change(f, &root, number(i), number(-i), 0);
   }
@@ -294,14 +295,14 @@ static void maps(Frame *f) {
   Slot p = {.kind = ARRAY, .owner = &packed_owner, .ptr = packed, .u.len = 2};
   Slot q = {.kind = ARRAY, .owner = &plain_owner, .ptr = slots, .u.len = 2};
   change(f, &root, p, number(99), 0);
-  assert(get_tree(f, root, q, 32, &v) && project(v, 0).word == 99);
+  assert(get_tree(f, &root, 0, q, 32, &v) && project(v, 0).word == 99);
   release(f, &root);
   assert(packed_owner.strong == 1);
   Slot real = {.kind = FLOAT64, .word = INT64_C(0x7ff8000000000001)};
   change(f, &root, real, number(1), 0);
   real.word++;
   change(f, &root, real, number(2), 0);
-  assert(tree_size(root) == 1 && get_tree(f, root, real, 32, &v) && project(v, 0).word == 2);
+  assert(tree_size(root) == 1 && get_tree(f, &root, 0, real, 32, &v) && project(v, 0).word == 2);
   real.word = 0;
   change(f, &root, real, number(3), 0);
   real.word = INT64_MIN;

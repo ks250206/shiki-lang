@@ -235,6 +235,12 @@ checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -3012,7 +3018,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc57e92db721674b093ae5f4381b58270e51703cb03c967c9b9cbb3a3195fe58"
 dependencies = [
  "annotate-snippets",
- "base64",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -3124,16 +3130,23 @@ version = "0.9.0"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
+ "base64 0.22.1",
  "cc",
  "ed25519-dalek",
+ "h3",
+ "h3-quinn",
  "hkdf",
  "hmac 0.12.1",
+ "hyper",
  "jiff-tzdb",
  "libc",
  "lsp-server",
  "object 0.40.0",
  "pathdiff",
  "pbkdf2",
+ "quinn",
+ "rcgen",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",
@@ -3143,6 +3156,8 @@ dependencies = [
  "shiki-rt",
  "shiki-syntax",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "toml_edit",
  "ureq",
  "url",
@@ -3165,6 +3180,36 @@ dependencies = [
 [[package]]
 name = "shiki-host-providers"
 version = "0.9.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "futures-util",
+ "getrandom 0.4.4",
+ "h3",
+ "h3-quinn",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "jiff",
+ "quinn",
+ "rcgen",
+ "rusqlite",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serial2",
+ "sha2 0.10.9",
+ "socket2",
+ "str0m",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "webpki-roots",
+ "zeroize",
+]
 
 [[package]]
 name = "shiki-interpreter"
@@ -3172,7 +3217,7 @@ version = "0.9.0"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
- "base64",
+ "base64 0.23.1",
  "cap-std",
  "cc",
  "clap",
@@ -3251,7 +3296,7 @@ name = "shiki-providers"
 version = "0.9.0"
 dependencies = [
  "aes-gcm",
- "base64",
+ "base64 0.23.1",
  "ed25519-dalek",
  "encoding_rs",
  "flate2",
@@ -3842,7 +3887,7 @@ version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "log",
  "percent-encoding",
  "rustls",
@@ -3858,7 +3903,7 @@ version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "http",
  "httparse",
  "log",

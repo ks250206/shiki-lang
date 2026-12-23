@@ -80,6 +80,8 @@ fn loop_edges(f: &Function) -> BTreeSet<(usize, usize)> {
 /// a value operation with a trailing token word before its descriptor.
 const REUSE_EDGE: usize = 1 << 31;
 const REUSE: usize = 512;
+/// Move the child out of its container (`TAKE_VALUE` in memory.c, #659).
+const TAKE: usize = 1024;
 /// Release the children of a unique owner and keep its storage in the slot.
 const DETACH: usize = 259;
 
@@ -813,50 +815,16 @@ impl<M: Module> Slots<'_, '_, M> {
                 let Shape::Record(names) = &adt.shape else {
                     unreachable!()
                 };
-                let name = adt
-                    .item
-                    .name
-                    .rsplit("::")
-                    .next()
-                    .unwrap()
-                    .rsplit('@')
-                    .next()
-                    .unwrap();
-                if matches!(name, "WgMap" | "WgSet")
-                    && names.len() == 1
-                    && (adt.item.name.starts_with("std::wasmgc_prelude::")
-                        || adt.item.name.starts_with("<prelude>::"))
-                {
-                    data.push(b'@');
-                }
-                if matches!(
-                    adt.item.name.as_str(),
-                    "std.exact::BigInt"
-                        | "std.exact::Rational"
-                        | "std.exact::Decimal"
-                        | "std.exact::BigFloat"
-                ) {
-                    // The runtime also renders exact numbers inside aggregates.
-                    data.extend(b"@exact");
-                } else if adt.item.name == "@Complex" {
-                    data.extend(b"@Complex");
-                } else if adt.item.name != shiki_syntax::TUPLE {
-                    data.extend(name.as_bytes());
-                }
-                data.push(0);
+                data = record_descriptor(adt);
                 for (field, v) in fields {
                     args[field.0] = *v;
                 }
-                let mut names: Vec<_> = names
+                if names
                     .iter()
-                    .enumerate()
-                    .map(|(j, f)| (f.item.name.as_str(), j))
-                    .collect();
-                names.sort();
-                for (name, j) in &names {
-                    data.extend(format!("{j}\0{name}\0").as_bytes());
-                }
-                if matches!(names.first(), Some(("0" | "@inner", _))) {
+                    .map(|f| f.item.name.as_str())
+                    .min()
+                    .is_some_and(|first| matches!(first, "0" | "@inner"))
+                {
                     6
                 } else {
                     5
@@ -926,14 +894,21 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Perform(k, _) => {
                 let name = &p.operations[k.0].item.name;
                 if self.body.m.get_name("shiki_rt_perform").is_some()
-                    && crate::native_codegen::USER_HOST.contains(&name.as_str())
+                    && (crate::native_codegen::USER_HOST.contains(&name.as_str())
+                        || crate::native_codegen::net::contains(name))
                 {
+                    let data = crate::native_codegen::net::site_data(
+                        p,
+                        name,
+                        &i.result.ty,
+                        record_descriptor,
+                    );
                     let site = self.site(
                         i.result.span,
                         self.map.slot(i.result.id),
                         i64::from(repr.is_unboxed_option_or_result()),
                         &args,
-                        name.as_bytes(),
+                        &data,
                     )?;
                     return Ok(self
                         .body
@@ -1036,6 +1011,8 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             op
         };
+        debug_assert!(!step.take || matches!(op, 11 | 15 | 16));
+        let op = if step.take { op | TAKE } else { op };
         let dst = self.map.slot(i.result.id);
         let site = self.site(i.result.span, dst, imm, &args, &data)?;
         Ok(self.operation(site, op))
@@ -1073,6 +1050,42 @@ fn variant_name(p: &Program<Function>, id: ir::AdtId, tag: usize) -> &[u8] {
     }
 }
 
+/// The display name of a record, then the storage index and name of each
+/// field, sorted by name.
+fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
+    let mut data = Vec::new();
+    let full = adt.item.name.as_str();
+    let name = full.rsplit("::").next().unwrap_or(full);
+    let name = name.rsplit('@').next().unwrap_or(name);
+    let Shape::Record(fields) = &adt.shape else {
+        unreachable!("checked record")
+    };
+    if matches!(name, "WgMap" | "WgSet")
+        && fields.len() == 1
+        && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))
+    {
+        data.push(b'@');
+    }
+    if matches!(
+        full,
+        "std.exact::BigInt" | "std.exact::Rational" | "std.exact::Decimal" | "std.exact::BigFloat"
+    ) {
+        // The runtime also renders exact numbers inside aggregates.
+        data.extend(b"@exact");
+    } else if full == "@Complex" {
+        data.extend(b"@Complex");
+    } else if full != shiki_syntax::TUPLE {
+        data.extend(name.as_bytes());
+    }
+    data.push(0);
+    let names = fields.iter().enumerate();
+    let mut names: Vec<_> = names.map(|(j, f)| (f.item.name.as_str(), j)).collect();
+    names.sort();
+    for (name, j) in names {
+        data.extend(format!("{j}\0{name}\0").as_bytes());
+    }
+    data
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native_codegen) enum LoopMode {
     SlotBaseline,
@@ -1088,6 +1101,14 @@ fn is_tree(p: &Program<Function>, ty: &IrTy) -> bool {
         "<prelude>::WgTree" | "std::wasmgc_prelude::WgTree"))
 }
 
+/// Reads the tree through the record of a `Map`, see `get_tree` in maps.c.
+const THROUGH_MAP: i64 = 64;
+
+fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
+    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
+}
+
 fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
     let sig = &callee.signature;
     let (module, name) = sig.item.name.rsplit_once("::")?;
@@ -1099,6 +1120,19 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
     }
     let root = &args.first()?.ty;
+    let get = || match repr {
+        Repr::NicheOption => Some(33),
+        Repr::InlineOption(_) => Some(32),
+        Repr::BoxedAdt => Some(6),
+        _ => None,
+    };
+    if is_map(p, root) {
+        // A call would hand the record to a frame of its own, and only the
+        // caller's slot shows whether the entry can move out.
+        return ((name, args.len()) == ("map_get", 2))
+            .then(get)?
+            .map(|k| k + THROUGH_MAP);
+    }
     if !is_tree(p, root) {
         return None;
     }
@@ -1106,12 +1140,7 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         ("tree_put", 3) if *root == sig.result => 1,
         ("tree_remove", 2) if *root == sig.result => 2,
         ("size", 1) if sig.result == IrTy::Int => 3,
-        ("tree_get", 2) => match repr {
-            Repr::NicheOption => 33,
-            Repr::InlineOption(_) => 32,
-            Repr::BoxedAdt => 6,
-            _ => return None,
-        },
+        ("tree_get", 2) => get()?,
         _ => return None,
     })
 }
@@ -1262,6 +1291,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         option_repr
             .then(|| crate::native_codegen::columnar::kernel(p, f))
             .flatten()
+            .or_else(|| crate::native_codegen::sequence::kernel(p, f))
             .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
     let extra = insert || kernel.is_some() || adapter.is_some();
@@ -1688,7 +1718,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 )?;
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
-                    Callee::Direct(_) if kernel.is_some() => s.operation(spec, 124),
+                    Callee::Direct(_) if kernel.is_some() => {
+                        s.operation(spec, if step.take { 124 | TAKE } else { 124 })
+                    }
                     Callee::Direct(id)
                         if !tracking
                             && p.functions[id.0].parallel_leaf()

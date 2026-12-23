@@ -65,7 +65,9 @@ pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Pa
 }
 
 pub fn portable_wasm(c: infer.Checked, bootstrap: Bool, wasi: Bool) -> Result[Package, resolve.Problem] {
-  configured_with(c, bootstrap, false, bootstrap, wasi)
+  let p = configured_with(c, bootstrap, false, bootstrap, wasi)?
+  // WASI has no host formatter, unlike the WasmGC embedder.
+  Ok(Package { table: shapes.Table { queues: true, soft_fixed: wasi, ..p.table }, ..p })
 }
 
 fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool) -> Result[Package, resolve.Problem] {

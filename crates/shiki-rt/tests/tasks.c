@@ -24,6 +24,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 #include "../c/startup.c"
 #include "../c/host_policy.c"
 #include "../c/host_resources.c"
@@ -429,11 +430,11 @@ static void sharing(void) {
     assert(total.alloc_count == total.free_count && resources.opened == resources.dropped);
     // Child processes that overlap restore the action once.
     struct sigaction act;
-    child_pipes(1);
-    child_pipes(1);
-    child_pipes(-1);
+    host_pipes(1);
+    host_pipes(1);
+    host_pipes(-1);
     assert(!sigaction(SIGPIPE, NULL, &act) && act.sa_handler == SIG_IGN);
-    child_pipes(-1);
+    host_pipes(-1);
     assert(!sigaction(SIGPIPE, NULL, &act) && act.sa_handler == SIG_DFL);
 }
 

@@ -427,10 +427,19 @@ int main(int argc, char **argv) {
         "{\"create_root\":\"missing\"}", "{\"random\":1}", "{\"random\":true,\"random\":true}",
         "{\"system\":[\"uptime\"]}", "{\"signals\":[\"hangup\",\"hangup\"]}", "{\"spawns\":[{}]}",
         "{\"spawns\":[{\"argv\":[\"/a\"],\"shell\":true}]}", "{\"processes\":[\"/a\"]}",
-        "{\"receive_limit\":524289}", "{\"receive_limit\":4294967297}", "{\"timeout_ms\":0}", "{\"network\":[]}", "{\"processes\":[[\"/a\"]", "[]", ""
+        "{\"receive_limit\":524289}", "{\"receive_limit\":4294967297}", "{\"timeout_ms\":0}", "{\"http4\":[]}", "{\"http3\":{}}", "{\"smtp\":null}",
+        "{\"event_store\":[]}", "{\"ai\":[]}", "{\"body_limit\":1.5}", "{\"ai\":{\"a\":-1}}",
+        "{\"network\":{}}", "{\"network\":[1", "{\"network\":null}", "{\"network\":[],\"network\":[]}",
+        "{\"sqlite\":1}", "{\"databases\":[]}", "{\"body_limit\":\"1\"}", "{\"body_limit\":01}", "{\"processes\":[[\"/a\"]", "[]", ""
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) assert(!accepts(invalid[i]));
     assert(accepts("{\"spawns\":[],\"processes\":[],\"environment\":[],\"system\":[],\"signals\":[]}"));
+    host_finish();
+    // The host provider reads these grants. Here only their shape matters.
+    assert(accepts("{\"network\":[\"127.0.0.1:1\"],\"udp\":[{\"bind\":\"127.0.0.1:0\",\"peers\":[]}],"
+                   "\"sqlite\":true,\"body_limit\":null,\"databases\":{\"a\":{\"rows\":1}},\"database\":null}"));
+    assert(accepts("{\"http3\":[],\"webrtc\":[],\"smtp\":[],\"serial_ports\":[\"/dev/a\"],\"event_store\":\"a.db\","
+                   "\"ai\":null,\"ai_embed\":{},\"ai_rerank\":{},\"ai_stream\":{},\"ai_tools\":{\"a\":[-1.5e+3,0.5]}}"));
     host_finish();
     assert(accepts(policy));
     files();

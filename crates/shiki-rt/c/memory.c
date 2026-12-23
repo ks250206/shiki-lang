@@ -12,8 +12,11 @@
 #include <string.h>
 U shiki_rt_version(void) { return SHIKI_RT_ABI_VERSION; }
 U shiki_rt_check_abi(U expected) { return expected == SHIKI_RT_ABI_VERSION; }
-#ifdef SHIKI_TASKS
+#if defined(SHIKI_TASKS) || defined(SHIKI_NET)
 #include <shiki_host_tasks.h>
+#endif
+#ifdef SHIKI_NET
+#include <shiki_host_net.h>
 #endif
 typedef struct Header Header;
 typedef struct Slot Slot;
@@ -49,6 +52,7 @@ enum {
   OCTETS,
   BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
   SPENT, // #617: the slot of a dead owner, holding only its empty storage
+  VACANT, // #659: a child moved out of its container, `word` is its depth
   CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 122, TENSOR = 121
 };
 // ADR 0333 (#606). Where an owner's payload lives. Every constructor
@@ -68,6 +72,8 @@ struct Header {
   // Slots uses text_len and ascii_prefix for update_array_depth.
   size_t len, capacity, text_len;
   const char *descriptor;
+  // Next dead owner during release. A live text allocation keeps its lazily
+  // built rank directory here (utf8.c, ADR 0354). NULL for any other owner.
   Header *pending;
   Slot *fields;
   size_t stride; // Physical width, also used by CLIF for array windows.
@@ -93,6 +99,19 @@ static const char task_types[][20] = {
 };
 static int task_owned(const Header *h) {
   return (uintptr_t)h->descriptor - (uintptr_t)task_types < sizeof task_types;
+}
+#endif
+
+#ifdef SHIKI_NET
+// The same for the resources of host_net.c. The order of NET_HANDLES.
+static const char net_types[][24] = {
+  "<TcpStream>", "<TcpChunks>", "<UdpSocket>", "<HttpClient>", "<HttpServer>",
+  "<HttpExchange>", "<WebSocket>", "<WebSocketMessages>", "<DbTransaction>",
+  "<SerialPort>", "<AiStream>"
+};
+static int net_kind(const Header *h) {
+  uintptr_t at = (uintptr_t)h->descriptor - (uintptr_t)net_types;
+  return at < sizeof net_types ? (int)(at / sizeof net_types[0]) : -1;
 }
 #endif
 
@@ -290,6 +309,13 @@ static Slot retain(Frame *f, Slot v) {
   }
   return v;
 }
+// The rank directory dies with its text, or when unique growth moves it.
+static void drop_index(Header *h) {
+  if (h->pending) {
+    free(h->pending);
+    h->pending = NULL;
+  }
+}
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
   if (h && f->counts) {
@@ -299,6 +325,7 @@ static void release(Frame *f, Slot *v) {
   memset(v, 0, sizeof(*v));
   if (!h || dec_ref(h))
     return;
+  drop_index(h);
   while (h) {
     Header *next = h->pending;
     for (size_t i = h->len; i; --i) {
@@ -306,6 +333,7 @@ static void release(Frame *f, Slot *v) {
       if (child && f->counts)
         ++f->counts->release_count;
       if (child && !dec_ref(child)) {
+        drop_index(child);
         child->pending = next;
         next = child;
       }
@@ -317,6 +345,9 @@ static void release(Frame *f, Slot *v) {
 #endif
 #ifdef SHIKI_TASKS
     if (task_owned(h)) shiki_host_v2_release((uint64_t)h->fields[0].word);
+#endif
+#ifdef SHIKI_NET
+    if (net_kind(h) >= 0) shiki_host_v2_resource_release((uint64_t)h->fields[0].word);
 #endif
     switch (h->layout) {
     case PAYLOAD_SEPARATE: free(h->fields); break;
@@ -628,6 +659,8 @@ static U depth(Slot v) {
     return v.owner->depth + 1;
   if (v.owner)
     return v.owner->depth;
+  // The container keeps its cached depth until the write fills the hole.
+  if (v.kind == VACANT) return (U)v.word;
   return v.kind == TAG || v.kind == INLINE;
 }
 // Exact depth of an array of Slots after an element that reached h->depth was
@@ -705,6 +738,40 @@ static Slot project(Slot v, size_t i) {
                   .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};
   }
   return v.owner->fields[i];
+}
+// #659. A read whose child the plan writes back, or never reads again. The
+// plan proves that no code can name the hole. Here the container must also be
+// the only reference to its owner, or another value could see the hole. Every
+// other case, and every layout without child Slots, retains the child.
+#define TAKE_VALUE 1024u
+static int sole(const Slot *v) {
+  return v->owner && !v->borrowed && unique(v->owner);
+}
+static Slot vacate(Slot *child) {
+  Slot v = *child;
+  *child = (Slot){.kind = VACANT, .word = (int64_t)depth(v)};
+  return v;
+}
+static int fixed_slots(const Slot *v) {
+  const Header *h = v->owner;
+  return (v->kind == RECORD || v->kind == VARIANT) && h &&
+         h->layout == PAYLOAD_INLINE && h->stride == sizeof(Slot) &&
+         h->fields == ((const FixedObject *)h)->slots;
+}
+static Slot take_field(Frame *f, Slot *src, size_t i) {
+  if (fixed_slots(src) && i < src->owner->len && src->owner->fields[i].owner &&
+      sole(src))
+    return vacate(&src->owner->fields[i]);
+  return retain(f, project(*src, i));
+}
+static Slot take_item(Frame *f, Slot *src, size_t i) {
+  Slot *child = (Slot *)src->ptr + i;
+  Header *h = src->owner;
+  // The write must be able to fill the hole in the same buffer.
+  if (child->owner && h->layout == PAYLOAD_SEPARATE && src->ptr == h->fields &&
+      src->u.len == h->len && sole(src))
+    return vacate(child);
+  return retain(f, *child);
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {
   Trap t = {code, s->span, msg, strlen(msg), ctx->frame};

@@ -27,6 +27,7 @@ enum TaskOp {
     BROADCAST_RECV, BROADCAST_TRY_RECV,
     MUTEX_NEW, MUTEX_READ, MUTEX_WRITE, SEMAPHORE_NEW,
     ATOMIC_NEW, ATOMIC_LOAD, ATOMIC_STORE, ATOMIC_ADD, ATOMIC_EXCHANGE,
+    TASK_SUSPEND, TASK_BLOCKED, TASK_UNTIL,
     TASK_OPS
 };
 
@@ -52,6 +53,11 @@ typedef struct Task {
     Slot payload;
     int64_t number;
     const char *error;
+    // A network operation reports a wait through `blocked`, because its own
+    // result is a value (host_net.c).
+    void *op;            // the pending operation
+    int suspend, blocked;
+    int cancelling;      // cleanup cannot suspend
 } Task;
 
 static Task root_task;
@@ -92,8 +98,27 @@ static LOCK cells = LOCK_INIT;
 static void cell_lock(void) { lock(&cells); }
 static void cell_unlock(void) { unlock(&cells); }
 
+static void task_abandon(Task *t) {
+#ifdef SHIKI_NET
+    shiki_host_v2_op_drop(t->op);
+#endif
+    t->op = NULL;
+    t->suspend = t->blocked = 0;
+}
+static void task_interrupted(void) {
+    if (current) task_abandon(current);
+}
+
+// Http.while_open: the child of `id` runs until the server `v` closes.
+#ifdef SHIKI_NET_UNTIL
+static uint32_t net_until(uint64_t id, Slot v);
+#else
+static uint32_t net_until(uint64_t id, Slot v) { (void)id; (void)v; return SHIKI_HOST_V2_INVALID; }
+#endif
+
 static void task_clear(Frame *f, Task *t);
 static void task_free(Frame *f, Task *t) {
+    task_abandon(t);
     task_clear(f, t);
     release(f, &t->closure);
     release(f, &t->state);
@@ -142,6 +167,8 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     task_resuming = t->started && mode != SHIKI_TASK_CANCEL;
     t->started = 1;
     task_cancel = &t->cancel;
+    t->cancelling = mode == SHIKI_TASK_CANCEL;
+    if (t->cancelling) task_abandon(t);
     if (t->depth) memcpy(callers, t->callers, t->depth * sizeof(U));
     Counts counts = {0};
     Context ctx = {.depth = t->depth, .frame = t->frame, .user = counting ? &counts : NULL};
@@ -170,6 +197,7 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
         if (end != SHIKI_TASK_PENDING) release(f, &t->payload);
         shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
     }
+    if (end != SHIKI_TASK_PENDING) task_abandon(t);
     if (status && mode != SHIKI_TASK_CANCEL && !task_stopped) {
         end = SHIKI_TASK_FAILED;
         t->trap = pending;
@@ -215,6 +243,7 @@ static int task_open(Context *ctx) {
 static void task_finish(Counts *counts) {
     if (!root_task.id) return;
     Frame frame = {.counts = counts};
+    task_abandon(&root_task);
     task_clear(&frame, &root_task);
     release(&frame, &root_task.payload);
     free(root_task.children);
@@ -316,6 +345,12 @@ static int message_measure(Counts *counts, Slot value, Message *m) {
         }
 #ifdef SHIKI_USER_HOST
         if (v.kind == RECORD && v.owner && host_kind(v.owner) >= 0) {
+            bytes += 8;
+            continue;
+        }
+#endif
+#ifdef SHIKI_NET
+        if (v.kind == RECORD && v.owner && net_kind(v.owner) >= 0) {
             bytes += 8;
             continue;
         }
@@ -493,11 +528,15 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         break;
     group:
     case TASK_GUARD:
+    case TASK_UNTIL:
         if (!t->waiting) {
-            status = s->imm == TASK_GUARD
-                ? shiki_host_v2_task_group(t->id, SHIKI_GROUP_GUARD, 1, 0, handle)
-                : t->count > t->base ? task_group(t, a.word, b.word) : 0;
-            if (s->imm == TASK_GUARD) t->limit = 0;
+            if (s->imm == TASK_WAIT) status = t->count > t->base ? task_group(t, a.word, b.word) : 0;
+            else {
+                status = s->imm == TASK_GUARD
+                    ? shiki_host_v2_task_group(t->id, SHIKI_GROUP_GUARD, 1, 0, handle)
+                    : net_until(t->id, a);
+                t->limit = 0;
+            }
             if (status) goto invalid;
             if (t->count > t->base) {
                 t->waiting = 1;
@@ -507,6 +546,15 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         }
         if (task_outcome(ctx, f, t)) return 1;
         result = t->number;
+        break;
+    case TASK_SUSPEND:
+        // The next operation may answer without its result.
+        t->suspend = 1;
+        *dst = (Slot){0};
+        return 0;
+    case TASK_BLOCKED:
+        result = t->blocked ? BLOCKED_STATUS : 0;
+        t->blocked = 0;
         break;
     case TASK_RUN:
         if (!t->count) break;

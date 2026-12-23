@@ -21,6 +21,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 // Two partitions even on a one-CPU test host.
 #define sysconf(key) 2
 #include "../c/columnar.c"
+#include "../c/sequence.c"
 #undef sysconf
 
 typedef struct { char code[16], *message; } Pending;

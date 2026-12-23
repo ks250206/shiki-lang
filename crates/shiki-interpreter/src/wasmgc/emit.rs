@@ -267,7 +267,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     }
     let mut funcs = FunctionSection::new();
     let mut code = CodeSection::new();
-    for f in &p.functions {
+    for (me, f) in p.functions.iter().enumerate() {
         let sig = &f.signature;
         let ty = extra.reserve();
         extra.types.ty().function(
@@ -275,12 +275,39 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
             [table.value(&sig.result).unwrap()],
         );
         funcs.function(ty);
-        code.function(&Body::compile(p, f, &table, &mut extra)?);
+        code.function(&Body::compile(p, me, &table, &mut extra, ty)?);
     }
 
     // Check `main` returning `Result[_, E]` or `Option[_]` so `Err`/`None`
     // traps with `SHK-R011` matching the interpreter (ADR 0114, ADR 0290).
-    let main_export = emit_main_wrapper(p, main, &table, &mut extra, ty_exn)?;
+    let guest_main = emit_main_wrapper(p, main, &table, &mut extra, ty_exn)?;
+    // Start an entry from the host. A trap can leave the state of an earlier
+    // entry behind. The host resets its own state at the id `NEW_ENTRY`.
+    let mut entry_point = Function::new([]);
+    for op in [
+        GlobalGet(BASE),
+        GlobalSet(STACK),
+        I32Const(-1),
+        GlobalSet(SITE),
+        I32Const(0),
+        GlobalSet(FLOOR),
+    ] {
+        entry_point.instruction(&op);
+    }
+    if extra.captures {
+        for (slot, limit) in (CAPTURES..).zip(CAPTURE_LIMITS) {
+            entry_point.instruction(&I32Const(limit));
+            entry_point.instruction(&GlobalSet(slot));
+        }
+    }
+    for op in [I32Const(NEW_ENTRY), Call(FRAME), Drop, Call(guest_main)] {
+        entry_point.instruction(&op);
+    }
+    if guest_main == extra.fn_base + main as u32 {
+        entry_point.instruction(&Drop);
+    }
+    entry_point.instruction(&End);
+    let main_export = extra.helper(ty_exn, entry_point);
 
     // Export minimal u16 array accessors when `wasm:js-string` is imported so
     // the JS fallback polyfill works on runtimes without `{ builtins: ["js-string"] }`.
@@ -321,8 +348,19 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         code.function(&body);
     }
     let mut globals = GlobalSection::new();
+    // STACK, SITE, FLOOR and BASE. The host replaces BASE (ADR 0269).
+    for value in [STACK_DEFAULT, -1, 0, STACK_DEFAULT] {
+        globals.global(
+            GlobalType {
+                val_type: I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(value),
+        );
+    }
     if extra.captures || !extra.bench_sinks.is_empty() {
-        for limit in [65536, 1 << 20] {
+        for limit in CAPTURE_LIMITS {
             globals.global(
                 GlobalType {
                     val_type: I32,
@@ -333,7 +371,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
             );
         }
     }
-    // Slots 0 and 1 are reserved for capture limits. Each specialization
+    // The two slots at CAPTURES are reserved for capture limits. Each specialization
     // gets a private typed sink so even an unused result escapes the call.
     for ty in extra.bench_sinks {
         let init = match ty {
@@ -355,6 +393,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     }
     let mut exports = ExportSection::new();
     exports.export("main", ExportKind::Func, main_export);
+    exports.export("__shiki_stack", ExportKind::Global, BASE);
     for (name, idx) in polyfill_exports {
         exports.export(name, ExportKind::Func, idx);
     }
@@ -465,6 +504,18 @@ fn emit_main_wrapper(
         out: Function::new([]),
     };
     let err_printer = b.printer(err_ty, span)?;
+    let recursive = b.is_nested(err_ty).then_some(site_id);
+    if recursive.is_some() {
+        extra.sites.push(serde_json::json!([
+            crate::types::display_name(&entry.item.name),
+            span.file,
+            span.start,
+            span.end,
+            "SHK-R005",
+            "call depth limit exceeded"
+        ]));
+    }
+    let site_id = extra.sites.len() as i32;
     extra.sites.push(serde_json::json!([
         crate::types::display_name(&entry.item.name),
         span.file,
@@ -482,11 +533,13 @@ fn emit_main_wrapper(
         I32Const(err_k as i32),
         I32Eq,
         If(Empty),
-        I32Const(0),
-        I32Const(9),
-        I64Const(0),
-        Call(PRINT),
     ] {
+        f.instruction(&op);
+    }
+    if let Some(site) = recursive {
+        f.instruction(&I32Const(site)).instruction(&GlobalSet(SITE));
+    }
+    for op in [I32Const(0), I32Const(9), I64Const(0), Call(PRINT)] {
         f.instruction(&op);
     }
     for byte in b"SHK-R011 " {
@@ -563,9 +616,12 @@ struct Extra {
     data: DataSection,
     depths: std::collections::BTreeMap<IrTy, u32>,
     printers: std::collections::BTreeMap<IrTy, u32>,
-    /// Structural `value.eq` and `value.cmp` helpers per type.
-    equals: std::collections::BTreeMap<IrTy, u32>,
-    orders: std::collections::BTreeMap<IrTy, u32>,
+    /// Structural `value.eq`, `value.cmp` and `value.key` helpers per type.
+    compares: std::collections::BTreeMap<(Comparison, IrTy), u32>,
+    /// Types that contain themselves and have a printer or comparison.
+    cyclic: std::collections::BTreeSet<IrTy>,
+    /// Whether a value of the type is or contains one of a recursive type.
+    nested: std::collections::BTreeMap<IrTy, bool>,
     tree_access: std::collections::BTreeMap<u32, (u32, u32)>,
     /// The helper that turns the captured host text into a string.
     take: Option<u32>,
@@ -576,6 +632,109 @@ struct Extra {
     /// Monomorphic intrinsic helpers by intrinsic name.
     named: std::collections::BTreeMap<&'static str, u32>,
 }
+
+/// A frame id that no call uses. The host drops the state of an earlier entry.
+const NEW_ENTRY: i32 = i32::MIN;
+/// The remaining engine stack in bytes (ADR 0269 addendum, #641).
+const STACK: u32 = 0;
+/// The site that reports `SHK-R005` for a recursive helper.
+const SITE: u32 = 1;
+/// The floor of the budget: 0, and `-CLEANUP` once a trap runs cleanups.
+const FLOOR: u32 = 2;
+/// The budget of a new entry. The benchmark sinks follow the two capture
+/// budgets.
+const BASE: u32 = 3;
+const CAPTURES: u32 = 4;
+/// The closures and captured values of one entry.
+const CAPTURE_LIMITS: [i32; 2] = [65536, 1 << 20];
+/// The bytes for the cleanups that run after a trap.
+const CLEANUP: i32 = 32768;
+/// The Wasmtime default of 512 KiB without `CLEANUP` and without 32 KiB for
+/// leaf helpers and one uncharged frame. A host that knows its stack raises
+/// it through the `__shiki_stack` export.
+const STACK_DEFAULT: i32 = 458752;
+/// One frame of a recursive printer or comparison.
+const HELPER_FRAME: i32 = 256;
+/// The engine allocates a frame before the function can check it. Above this
+/// size a small guard function checks the budget first.
+const LARGE_FRAME: i32 = 16384;
+
+/// An upper bound of the V8 frame of `f` with `locals` Wasm locals. The
+/// constant covers four operands. V8 spills the operands of a wider
+/// operation and passes them on the stack.
+fn frame_bytes(f: &core::Function, locals: usize) -> i32 {
+    let params = f.signature.params.len();
+    let mut uses = vec![];
+    let mut wide = 4;
+    for b in &f.blocks {
+        for i in &b.instructions {
+            uses.clear();
+            op_uses(&i.op, &mut uses);
+            wide = wide.max(uses.len());
+        }
+        if let Some(t) = &b.terminator {
+            uses.clear();
+            exit_uses(&t.kind, &mut uses);
+            wide = wide.max(uses.len());
+        }
+    }
+    let bytes = (128 + 20 * locals + 8 * params + 16 * (wide - 4)) as i32;
+    // A guard function passes the parameters on.
+    if bytes > LARGE_FRAME {
+        bytes + 64 + 24 * params as i32
+    } else {
+        bytes
+    }
+}
+
+/// Whether the budget cannot pay `bytes` more.
+fn exhausted(bytes: i32) -> [Instruction<'static>; 5] {
+    [
+        GlobalGet(STACK),
+        I32Const(bytes),
+        I32Sub,
+        GlobalGet(FLOOR),
+        I32LtS,
+    ]
+}
+
+/// The arguments of a direct self call that ends `b` and whose result is
+/// returned unchanged, through the empty joins of `if` and `match`.
+fn self_tail<'f>(
+    f: &'f core::Function,
+    me: usize,
+    b: &'f core::BasicBlock,
+) -> Option<&'f [ValueId]> {
+    let last = b.instructions.last()?;
+    let Op::Call {
+        target: Callee::Direct(id),
+        ref args,
+        ..
+    } = last.op
+    else {
+        return None;
+    };
+    if id.0 != me {
+        return None;
+    }
+    let mut value = last.result.id;
+    let mut at = b;
+    for _ in &f.blocks {
+        match &at.terminator.as_ref()?.kind {
+            Exit::Return(v) => return (*v == value).then_some(args),
+            Exit::Jump(e) if e.args == [value] => {
+                at = &f.blocks[e.target.0];
+                if !at.instructions.is_empty() {
+                    return None;
+                }
+                value = at.params[0].id;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl Extra {
     fn reserve(&mut self) -> u32 {
         let i = self.next;
@@ -606,6 +765,15 @@ enum Nest {
     Tree,
     One,
 }
+/// How `structural` compares two values. `Order` follows the declarations and
+/// `Key` the names of variants and fields (ADR 0104).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Comparison {
+    Equal,
+    Order,
+    Key,
+}
+
 struct Body<'a> {
     p: &'a ir::Program<core::Function>,
     f: &'a core::Function,
@@ -728,10 +896,12 @@ fn exit_succs(exit: &Exit, unwind: Option<ir::BlockId>, out: &mut Vec<usize>) {
 impl<'a> Body<'a> {
     fn compile(
         p: &'a ir::Program<core::Function>,
-        f: &'a core::Function,
+        me: usize,
         table: &'a TypeTable,
         extra: &'a mut Extra,
+        sig: u32,
     ) -> Result<Function, Unsupported> {
+        let f = &p.functions[me];
         let mut locals = std::collections::BTreeMap::new();
         let mut types = vec![];
         // Liveness-based local coloring across basic blocks: keeps WasmGC
@@ -970,6 +1140,11 @@ impl<'a> Body<'a> {
         let pc = types.len() as u32;
         let refs = types.iter().map(|t| matches!(t, ValType::Ref(_))).collect();
         types.extend([I32; 8]);
+        // A frame that can unwind keeps the budget which its handlers restore.
+        let unwinds = f.blocks.iter().any(|b| b.unwind.is_some());
+        if unwinds {
+            types.push(I32);
+        }
         let out = Function::new_with_locals_types(types.into_iter().skip(f.signature.params.len()));
         let mut s = Self {
             p,
@@ -992,37 +1167,65 @@ impl<'a> Body<'a> {
         ) && f.signature.params.len() == 1
         {
             let ty = nullable(table.value(&f.signature.params[0].ty).unwrap());
-            let slot = 2 + s.extra.bench_sinks.len() as u32;
+            let slot = CAPTURES + 2 + s.extra.bench_sinks.len() as u32;
             s.extra.bench_sinks.push(ty);
             s.put([LocalGet(0), GlobalSet(slot)]);
         }
-        // Check depth at the real callee, including indirect dispatch.
+        // Check depth at the real callee, including indirect dispatch. The
+        // frame must also fit the rest of the engine stack, which would
+        // otherwise end the guest without a diagnostic or a cleanup.
+        let frame = frame_bytes(f, pc as usize);
+        let lifted = f.lifted.is_some() || f.direct_lambda;
+        // Like Vm::apply, report the caller site before entering a lifted function.
+        let stop = if lifted {
+            -1
+        } else {
+            let (span, message) = (f.signature.item.span, "call depth limit exceeded");
+            s.record_site(&f.signature.item.name, span, "SHK-R005", message)
+        };
+        let stop = [
+            I32Const(stop),
+            I64Const(0),
+            I64Const(0),
+            I64Const(0),
+            Call(TRAP),
+            Throw(0),
+        ];
         s.put([
             I32Const(-2),
             Call(FRAME),
             LocalTee(pc + 1),
             I32Const(crate::CALL_DEPTH_LIMIT as i32),
             I32GeU,
-            If(Empty),
         ]);
-        if f.lifted.is_some() {
-            // Like Vm::apply, report the caller site before entering a lifted function.
-            s.put([
-                I32Const(-1),
-                I64Const(0),
-                I64Const(0),
-                I64Const(0),
-                Call(TRAP),
-                Throw(0),
-            ]);
-        } else {
-            s.trap(
-                f.signature.item.span,
-                "SHK-R005",
-                "call depth limit exceeded",
-            );
+        s.put(exhausted(frame));
+        s.put([I32Or, If(Empty)]);
+        s.put(stop.clone());
+        s.put([End, GlobalGet(STACK), I32Const(frame), I32Sub]);
+        if unwinds {
+            s.put([LocalTee(pc + 8)]);
         }
-        s.put([End]);
+        s.put([GlobalSet(STACK)]);
+        // A self tail call keeps the engine frame and counts a logical one
+        // (ADR 0281).
+        let tails: Vec<Option<&[ValueId]>> = f
+            .blocks
+            .iter()
+            .map(|b| {
+                if unwinds || lifted {
+                    None
+                } else {
+                    self_tail(f, me, b)
+                }
+            })
+            .collect();
+        // The host records the site of each `tail_jump` for the backtrace.
+        let looping = tails.iter().any(Option::is_some)
+            || f.blocks.iter().any(|b| {
+                b.terminator
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.kind, Exit::TailJump(_)))
+            });
         // A `br_table` dispatch loop jumps directly to each basic block in O(1)
         // without chaining fallthrough merges across blocks (which otherwise
         // causes quadratic GC-type snapshot growth in V8 Turboshaft on large
@@ -1047,14 +1250,49 @@ impl<'a> Body<'a> {
                     ),
                 ]);
             }
-            for i in &b.instructions {
+            let calls = b.instructions.len() - usize::from(tails[k].is_some());
+            for i in &b.instructions[..calls] {
                 s.op(&i.op, &i.result)?;
                 s.put([LocalSet(s.locals[&i.result.id].0)]);
             }
+            if let Some(args) = tails[k] {
+                let call = &b.instructions[calls];
+                s.site(&f.signature.item.name, call.result.span, "", "");
+                s.put([Call(FRAME)]);
+                s.depth_limit();
+                let edge = core::Edge {
+                    target: ir::BlockId(0),
+                    args: args.to_vec(),
+                };
+                s.edge(&edge, loop_depth);
+                s.put([Unreachable]);
+                continue;
+            }
             let t = b.terminator.as_ref().unwrap();
             match &t.kind {
-                Exit::Return(x) => s.put([s.get(*x), Return]),
-                Exit::TailJump(e) | Exit::Jump(e) => s.edge(e, loop_depth),
+                Exit::Return(x) => {
+                    if looping {
+                        s.put([I32Const(-3), LocalGet(pc + 1), I32Sub, Call(FRAME), Drop]);
+                    }
+                    s.put([
+                        s.get(*x),
+                        GlobalGet(STACK),
+                        I32Const(frame),
+                        I32Add,
+                        GlobalSet(STACK),
+                        Return,
+                    ]);
+                }
+                Exit::Jump(e) => s.edge(e, loop_depth),
+                // The iterations of a countdown count as logical calls too.
+                // A tail loop has no handler, so its entry depth is free to
+                // follow them.
+                Exit::TailJump(e) => {
+                    s.site(&f.signature.item.name, t.span, "", "");
+                    s.put([Call(FRAME)]);
+                    s.depth_limit();
+                    s.edge(e, loop_depth);
+                }
                 Exit::Branch {
                     condition,
                     then_,
@@ -1098,6 +1336,8 @@ impl<'a> Body<'a> {
                 Exit::Unreachable => s.put([Unreachable]),
                 Exit::Resume => s.put([Throw(0)]),
             }
+            // Only a trap reaches a handler, and it always ends the entry. Its
+            // cleanups may use the bytes below the exhausted budget.
             if let Some(h) = b.unwind {
                 s.put([
                     End,
@@ -1108,6 +1348,10 @@ impl<'a> Body<'a> {
                     I32Sub,
                     Call(FRAME),
                     Drop,
+                    LocalGet(pc + 8),
+                    GlobalSet(STACK),
+                    I32Const(-CLEANUP),
+                    GlobalSet(FLOOR),
                     I32Const(h.0 as i32),
                     LocalSet(pc),
                     Br(loop_depth),
@@ -1116,6 +1360,19 @@ impl<'a> Body<'a> {
             s.put([Unreachable]);
         }
         s.put([End, Unreachable, End]);
+        if frame > LARGE_FRAME {
+            let body = s.extra.helper(sig, s.out);
+            let mut guard = Function::new([]);
+            for op in exhausted(frame).iter().chain([&If(Empty)]).chain(&stop) {
+                guard.instruction(op);
+            }
+            guard.instruction(&End);
+            for i in 0..f.signature.params.len() {
+                guard.instruction(&LocalGet(i as u32));
+            }
+            guard.instruction(&Call(body)).instruction(&End);
+            return Ok(guard);
+        }
         Ok(s.out)
     }
     fn put<const N: usize>(&mut self, ops: [Instruction<'_>; N]) {
@@ -1153,6 +1410,10 @@ impl<'a> Body<'a> {
         ]);
     }
     fn site(&mut self, name: &str, span: Span, code: &str, msg: &str) {
+        let id = self.record_site(name, span, code, msg);
+        self.put([I32Const(id)]);
+    }
+    fn record_site(&mut self, name: &str, span: Span, code: &str, msg: &str) -> i32 {
         let id = self.extra.sites.len();
         self.extra.sites.push(serde_json::json!([
             crate::types::display_name(name),
@@ -1162,11 +1423,18 @@ impl<'a> Body<'a> {
             code,
             msg
         ]));
-        self.put([I32Const(id as i32)]);
+        id as i32
     }
     fn trap(&mut self, span: Span, code: &str, msg: &str) {
         self.site(&self.f.signature.item.name, span, code, msg);
         self.put([I64Const(0), I64Const(0), I64Const(0), Call(TRAP), Throw(0)]);
+    }
+    /// Trap when the logical depth on the stack reaches the limit.
+    fn depth_limit(&mut self) {
+        self.put([I32Const(crate::CALL_DEPTH_LIMIT as i32), I32GeU, If(Empty)]);
+        let span = self.f.signature.item.span;
+        self.trap(span, "SHK-R005", "call depth limit exceeded");
+        self.put([End]);
     }
     fn guard(&mut self, span: Span) {
         self.put([If(Empty)]);
@@ -1326,9 +1594,9 @@ impl<'a> Body<'a> {
                     self.extra.captures = true;
                     let n = xs.len() as i32;
                     self.put([
-                        GlobalGet(0),
+                        GlobalGet(CAPTURES),
                         I32Eqz,
-                        GlobalGet(1),
+                        GlobalGet(CAPTURES + 1),
                         I32Const(n),
                         I32LtU,
                         I32Or,
@@ -1337,14 +1605,14 @@ impl<'a> Body<'a> {
                     self.trap(span, "SHK-R005", "closure environment limit exceeded");
                     self.put([
                         End,
-                        GlobalGet(0),
+                        GlobalGet(CAPTURES),
                         I32Const(1),
                         I32Sub,
-                        GlobalSet(0),
-                        GlobalGet(1),
+                        GlobalSet(CAPTURES),
+                        GlobalGet(CAPTURES + 1),
                         I32Const(n),
                         I32Sub,
-                        GlobalSet(1),
+                        GlobalSet(CAPTURES + 1),
                     ]);
                 }
 
@@ -1424,6 +1692,7 @@ impl<'a> Body<'a> {
             Op::Perform(id, ref args) if self.p.operations[id.0].item.name == "$dbg" => {
                 for &arg in args {
                     let show = self.printer(self.locals[&arg].1, span)?;
+                    self.recursive_site(self.locals[&arg].1, span);
                     self.put([self.get(arg), I32Const(0), Call(show)]);
                 }
                 self.put([

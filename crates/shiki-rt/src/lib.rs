@@ -74,7 +74,8 @@ pub mod io {
                 include_str!("../c/dense.c"),
                 include_str!("../c/collections.c"),
                 include_str!("../c/simd.c"),
-                include_str!("../c/columnar.c")
+                include_str!("../c/columnar.c"),
+                include_str!("../c/sequence.c")
             )
         };
     }
@@ -101,7 +102,8 @@ pub mod io {
             include_str!("../c/host_process.c"),
             include_str!("../c/host_ops.c"),
             include_str!("../c/parallel.c"),
-            include_str!("../c/tasks.c")
+            include_str!("../c/tasks.c"),
+            include_str!("../c/host_net.c")
         )
     }
 }

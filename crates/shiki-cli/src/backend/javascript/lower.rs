@@ -553,10 +553,14 @@ struct Lower<'a> {
 /// both JavaScript strings, and a nested one prints quoted as a String
 /// unless the shape marks its position with `"c"`: `{i}` for the items of
 /// a sequence, set or `EnumMap`, `{k, i}` for a map, `{f}` for record
-/// fields and `{v}` for payloads by variant (`"@tuple"` for a tuple). A
-/// recursive type refers to its own shape object.
+/// fields and `{v}` for payloads by variant (`"@tuple"` for a tuple). Each
+/// declaration has one function from the shapes of its type arguments, whose
+/// getter builds the parts of an instance each time a value shows them: a type
+/// such as `enum Nest[T] { More(Nest[Array[T]]) }` has no last instance, so
+/// keeping the instances could fill the memory.
 struct Shapes<'c> {
     checked: &'c Checked<'c>,
+    /// The functions of the declarations, `$s0`, ...
     defs: Vec<String>,
     ids: HashMap<String, usize>,
     /// Type parameters whose shapes the caller passes in `$shapes`.
@@ -574,10 +578,12 @@ impl Shapes<'_> {
         }
     }
 
+    /// Visits each declaration once, with open parameters, and the type
+    /// arguments apart.
     fn has_shape(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Char | Ty::Narrow(_) => true,
-            Ty::Param(p) => self.generic.contains(p),
+            Ty::Param(p) => p.starts_with('#') || self.generic.contains(p),
             Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Deque(t)
@@ -589,14 +595,15 @@ impl Shapes<'_> {
             | Ty::EnumMap(_, t) => self.has_shape(t, seen),
             Ty::Map(k, v) | Ty::Result(k, v) => self.has_shape(k, seen) || self.has_shape(v, seen),
             Ty::Named(n, args) if n == TUPLE => args.iter().any(|t| self.has_shape(t, seen)),
-            Ty::Named(..) => {
-                let key = ty.to_string();
-                if !seen.insert(key.clone()) {
-                    return false;
-                }
-                let found = self.parts(ty).iter().any(|t| self.has_shape(t, seen));
-                seen.remove(&key);
-                found
+            Ty::Named(n, args) => {
+                // No type parameter has an empty name.
+                let open = vec![Ty::Param(String::new()); args.len()];
+                args.iter().any(|t| self.has_shape(t, seen))
+                    || seen.insert(n.clone())
+                        && self
+                            .parts(&Ty::Named(n.clone(), open))
+                            .iter()
+                            .any(|t| self.has_shape(t, seen))
             }
             _ => false,
         }
@@ -615,7 +622,10 @@ impl Shapes<'_> {
         match ty {
             Ty::Char => "\"c\"".into(),
             Ty::Narrow(dt) => format!("\"{dt:?}\""),
-            Ty::Param(p) => format!("($shapes?.[{}] ?? 0)", quote(p)),
+            Ty::Param(p) => match p.strip_prefix('#') {
+                Some(i) => format!("p[{i}]"),
+                None => format!("($shapes?.[{}] ?? 0)", quote(p)),
+            },
             Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Deque(t)
@@ -630,57 +640,65 @@ impl Shapes<'_> {
             Ty::Named(n, args) if n == TUPLE => {
                 format!("{{v:{{\"@tuple\":[{}]}}}}", list(self, args))
             }
-            Ty::Named(..) => {
-                let key = ty.to_string();
-                if let Some(id) = self.ids.get(&key) {
-                    return format!("$s{id}");
-                }
-                let id = self.defs.len();
-                self.ids.insert(key, id);
-                self.defs.push(String::new());
-                let body = if let Some(fields) = self.checked.display_fields(ty) {
-                    let mut parts = vec![];
-                    for (f, t) in fields {
-                        let shape = self.build(&t);
-                        if shape != "0" {
-                            parts.push(format!("{}:{shape}", quote(f)));
-                        }
-                    }
-                    format!("{{f:{{{}}}}}", parts.join(","))
-                } else if let Some(variants) = self.checked.display_variants(ty) {
-                    let mut parts = vec![];
-                    for (tag, payload) in variants {
-                        let tag = tag.rsplit("::").next().unwrap_or(tag);
-                        parts.push(format!("{}:[{}]", quote(tag), list(self, &payload)));
-                    }
-                    format!("{{v:{{{}}}}}", parts.join(","))
-                } else {
-                    "0".into()
-                };
-                self.defs[id] = body;
-                format!("$s{id}")
-            }
+            Ty::Named(n, args) => match self.declaration(n, args.len()) {
+                Some(id) => format!("$s{id}({})", list(self, args)),
+                None => "0".into(),
+            },
             _ => "0".into(),
         }
     }
+
+    /// The function `$s{id}` of the declaration `name`, whose body names the
+    /// shape of its type parameter `i` as `p[i]`.
+    fn declaration(&mut self, name: &str, arity: usize) -> Option<usize> {
+        if let Some(id) = self.ids.get(name) {
+            return Some(*id);
+        }
+        let checked = self.checked;
+        // `#` cannot occur in the name of a source type parameter.
+        let params = (0..arity).map(|i| Ty::Param(format!("#{i}"))).collect();
+        let open = Ty::Named(name.into(), params);
+        let (fields, variants) = (
+            checked.display_fields(&open),
+            checked.display_variants(&open),
+        );
+        if fields.is_none() && variants.is_none() {
+            return None;
+        }
+        let id = self.defs.len();
+        self.ids.insert(name.into(), id);
+        self.defs.push(String::new());
+        let mut parts = vec![];
+        for (f, t) in fields.iter().flatten() {
+            let shape = self.build(t);
+            if shape != "0" {
+                parts.push(format!("{}:{shape}", quote(f)));
+            }
+        }
+        for (tag, payload) in variants.iter().flatten() {
+            let tag = tag.rsplit("::").next().unwrap_or(tag);
+            let payload: Vec<_> = payload.iter().map(|t| self.build(t)).collect();
+            parts.push(format!("{}:[{}]", quote(tag), payload.join(",")));
+        }
+        let key = if fields.is_some() { "f" } else { "v" };
+        self.defs[id] = format!(
+            "(...p) => ({{get {key}() {{ return {{{}}}; }}}})",
+            parts.join(",")
+        );
+        Some(id)
+    }
 }
 
-/// A shape expression with the definitions of the recursive shapes it
-/// refers to (`$s0`, ...).
+/// A shape expression with the functions of the declarations it refers to
+/// (`$s0`, ...).
 fn with_definitions(root: String, defs: &[String]) -> String {
     if defs.is_empty() {
         return root;
     }
-    let names: Vec<_> = (0..defs.len()).map(|i| format!("$s{i} = {{}}")).collect();
-    let fills: String = defs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| format!(" Object.assign($s{i}, {d});"))
+    let defs: Vec<_> = (defs.iter().enumerate())
+        .map(|(i, d)| format!("$s{i} = {d}"))
         .collect();
-    format!(
-        "(() => {{ const {};{fills} return {root}; }})()",
-        names.join(", ")
-    )
+    format!("(() => {{ const {}; return {root}; }})()", defs.join(", "))
 }
 
 /// Bind the type parameters `names` that a declared parameter type
@@ -3464,7 +3482,7 @@ impl Lower<'_> {
             )),
             // Collection and numeric additions (ADR 0115).
             "remove_at" | "swap" | "fill" | "split_at" | "is_sorted" | "flatten"
-            | "is_disjoint" | "get_or" | "update" | "upsert" | "merge" | "map_values" | "scan"
+            | "is_disjoint" | "get_or" | "__key" | "__value" | "__entry" | "__seed" | "update" | "upsert" | "merge" | "map_values" | "scan"
             | "cycle" | "unzip" | "collect_string" | "for_each" | "min_by" | "max_by"
             | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "saturating_sub"
             | "saturating_mul" | "rem_euclid" | "div_euclid" | "checked_neg" | "checked_abs"
@@ -3490,6 +3508,11 @@ impl Lower<'_> {
             | "binary_search_by_key"
             | "partition"
             | "group_by_key"
+            // Practical additions (ADR 0359).
+            | "group_by"
+            | "sorted_desc"
+            | "to_map"
+            | "then"
             | "top_k"
             | "bottom_k"
             | "top_k_by_key"

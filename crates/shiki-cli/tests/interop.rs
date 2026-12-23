@@ -287,6 +287,28 @@ fn variants_shared_by_two_enums_cross_the_boundary_as_written() {
     assert!(!bindings.contains("Color@"), "{bindings}");
 }
 
+/// A name missing from these selections only makes the compiler retry with
+/// the full prelude, so check that each one stands alone.
+#[test]
+fn component_preludes_are_complete() {
+    use shiki_compiler::compiler_host::component::collection_prelude;
+    use shiki_interpreter::ir::prelude::MODULE;
+    for trees in [false, true] {
+        let source = collection_prelude(trees);
+        let program = shiki_syntax::load_package_with(
+            "fn main() {}",
+            &[MODULE.into()],
+            |_, name| (0, name.into()),
+            |_, _, _| Ok(source.clone()),
+        )
+        .unwrap();
+        if let Err(e) = shiki_interpreter::check(&program) {
+            panic!("trees: {trees}: {e:?}");
+        }
+        assert_eq!(source.contains("fn set_items["), trees);
+    }
+}
+
 #[path = "interop/wasm_adt.rs"]
 mod wasm_adt;
 

@@ -35,6 +35,7 @@ extern "C" {
 #define SHIKI_GROUP_SELECT 1u   /* the first child to finish */
 #define SHIKI_GROUP_TIMEOUT 2u  /* one child, at most `nanos` */
 #define SHIKI_GROUP_GUARD 3u    /* one child under a permit of `gate` */
+#define SHIKI_GROUP_UNTIL 4u    /* one child until the server event `gate` ends */
 
 typedef struct {
     /* `serial`: siblings run at the same time, so nested data parallelism

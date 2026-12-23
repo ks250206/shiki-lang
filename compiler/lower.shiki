@@ -38,6 +38,10 @@ struct Context {
   row: ir.Effects,
   // The operands of a thunk are locals under their expression.
   held: Bool,
+  // An expression whose value is already known (see `update_fields`).
+  given: Option[(Int, Int)],
+  // A cleanup runs to its end in one poll.
+  cleanup: Bool,
 }
 
 type Out = Result[(State, Int), Problem]
@@ -195,6 +199,7 @@ fn library_number(cx: Context, s: State, at: ir.Span, width: String, text: Strin
 
 // Pop before lowering a cleanup so faults in it see only outer handlers.
 fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State, Problem] {
+  let cx = Context { cleanup: true, ..cx }
   let mut s = initial
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
@@ -209,6 +214,9 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
 }
 
 fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
+  if initial.current < 0 {
+    return Ok(initial)
+  }
   let mut s = initial
   let mut want: Option[Int] = None
   if !s.cleanups.is_empty() {
@@ -325,7 +333,7 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
       return emit(cx, state, at, Ty.Bool, Op.Not(eq))
     }
     if ["<", ">", "<=", ">="].contains(op) {
-      let (state, order) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))?
+      let (state, order) = value_order(cx, s, at, receiver, vs)?
       let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
       return binary(cx, next, at, t, op, order, zero)
     }
@@ -417,8 +425,14 @@ fn assertion(cx: Context, initial: State, id: Int, op: String) -> Result[State, 
 }
 
 fn contract(cx: Context, initial: State, id: Int, message: String) -> Result[State, Problem] {
+  if initial.current < 0 {
+    return Ok(initial)
+  }
   let at = site(cx, id)
   let (s, condition) = expr(cx, initial, id)?
+  if s.current < 0 {
+    return Ok(s)
+  }
   let yes = s.blocks.len()
   let no = yes + 1
   let s = cfg.block(cfg.block(s, at, []), at, [])
@@ -435,8 +449,9 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int,
     return unwind(cx, initial, depth, false)
   }
   let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
+  let cx = Context { cleanup: true, ..cx }
   let mut s = start
-  while s.cleanups.len() > depth {
+  while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
     let (id, err) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
@@ -463,6 +478,10 @@ fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, 
     return Ok(initial)
   }
   let s = normal_exit(cx, initial, 0, at, value, cx.result)?
+  // A cleanup that always traps never returns.
+  if s.current < 0 {
+    return Ok(s)
+  }
   if let Some(co) = cx.co {
     return coro_leave(cx, co, s, at, value)
   }
@@ -617,6 +636,10 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
     Syntax.Expr(ExprKind.Var(n)) => lookup(cx, initial, n)?,
     _ => return Err(hir.reject(at, "place")),
   }
+  // The other function reads the receiver of `a[i] .= f()` only once.
+  if ast.place_receiver(cx.arena, c[0], c[1]).is_some() || reassigns(cx, initial, i, path.push(c[1])) {
+    return update_fields(cx, initial, at, c, op)
+  }
   let old = initial.locals[i]
   let mut ty = old.ty
   let mut s = initial
@@ -661,8 +684,62 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
   Ok(next)
 }
 
-// Evaluate every index once, then rebuild mixed record/array paths from
-// the innermost updated value outwards.
+// One step of a place: a field, an array index or a Map key.
+struct PlaceStep { span: ir.Span, container: Ty, item: Ty, key: Int, map: Option[(types.Ty, types.Ty)] }
+
+// Read what a step selects. A Map needs the entry, as an array needs the index.
+fn read_step(cx: Context, s: State, step: PlaceStep, base: Int) -> Out {
+  if let Some((k, v)) = step.map {
+    let (s, found) = prelude_apply(cx, s, step.span, "map_get", [types.Ty.TyMap(k, v), k], [base, step.key], types.Ty.TyOption(v))?
+    return prelude_apply(cx, s, step.span, "map_entry", [types.Ty.TyOption(v), k], [found, step.key], v)
+  }
+  match step.container {
+    Ty.Array(_) => emit(cx, s, step.span, step.item, Op.Index(base, step.key)),
+    _ => Ok(cfg.emit(s, step.span, step.item, Op.Field(base, step.key))),
+  }
+}
+
+// Read the container of every step, starting from the value of the variable.
+// The last step of an insertion reads nothing.
+fn read_steps(cx: Context, initial: State, i: Int, steps: Array[PlaceStep], inserts: Bool) -> Result[(State, Array[Int], Int), Problem] {
+  let mut s = initial
+  let mut base = initial.locals[i].value
+  let mut parents: Array[Int] = []
+  for (k, step) in steps.iter().enumerate() {
+    parents = parents.push(base)
+    if inserts && k + 1 == steps.len() { break }
+    let (next, v) = read_step(cx, s, step, base)?
+    s = next
+    base = v
+  }
+  Ok((s, parents, base))
+}
+
+// Whether evaluating `roots` can assign the variable `i`.
+fn reassigns(cx: Context, s: State, i: Int, roots: Array[Int]) -> Bool {
+  assigned(cx, State { coroutine: false, ..s }, roots).contains(i)
+}
+
+// Whether a step of this place selects a Map entry.
+fn keyed(cx: Context, place: Int) -> Bool {
+  let mut id = place
+  while cx.arena[id].kind == Syntax.PlaceIndex || is_field_place(cx.arena[id].kind) {
+    let owner = cx.arena[id].children[0]
+    if cx.arena[id].kind == Syntax.PlaceIndex {
+      if let Ok(types.Ty.TyMap(_, _)) = inferred(cx, owner) {
+        return true
+      }
+    }
+    id = owner
+  }
+  false
+}
+
+// Evaluate every index and key once, then rebuild mixed record, array and Map
+// paths from the innermost updated value outwards. Each index is checked when
+// it is evaluated, before the right side (ADR 0088). An index or a right side
+// that assigns the variable moves the update to its new value, whose indices
+// are checked again.
 fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: String) -> Result[State, Problem] {
   let mut root = c[0]
   let mut path: Array[Int] = []
@@ -680,62 +757,99 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
     _ => return Err(hir.reject(at, "place")),
   }
   let old = initial.locals[i]
+  // The receiver of `m[k] .= f()` is the item read here. Reading it again
+  // would evaluate the indices twice.
+  let receiver = ast.place_receiver(cx.arena, c[0], c[1])
   let mut state = initial
   let mut base = old.value
   let mut ty = old.ty
-  let mut parents: Array[(Ty, Int, Int)] = []
-  let mut kept: Array[Array[(Int, Int)]] = []
+  let mut steps: Array[PlaceStep] = []
+  let mut parents: Array[Int] = []
+  // `m[k] = v` also inserts, so its last step reads nothing.
+  let mut inserts = false
   for id in path {
     let node = cx.arena[id]
-    match node.kind {
+    let step = match node.kind {
       Syntax.PlaceField(n) => {
         let field = field_index(cx, ty, n.text, at)?
-        parents = parents.push((ty, base, field))
         let (index, args) = match ty { Ty.Adt(k, args) => (k, args), _ => return Err(hir.reject(at, "record place")) }
         let fs = match cx.p.table.items[index].shape { ir.Shape.Record(items) => items, _ => return Err(hir.reject(at, "record place")) }
-        // Read the written field last. The record can then die before the
-        // write, so an array it solely owns is updated in place.
-        let mut fields: Array[(Int, Int)] = []
-        for h in 0..<fs.len() {
-          if h != field {
-            let (next, x) = cfg.emit(state, at, verify.subst(fs[h].ty, args), Op.Field(base, h))
-            state = next
-            fields = fields.push((h, x))
-          }
-        }
-        kept = kept.push(fields)
-        ty = verify.subst(fs[field].ty, args)
-        let (next, v) = cfg.emit(state, site(cx, id), ty, Op.Field(base, field))
-        state = next
-        base = v
+        PlaceStep { span: site(cx, id), container: ty, item: verify.subst(fs[field].ty, args), key: field, map: None }
       },
       Syntax.PlaceIndex => {
-        let (next, j) = expr(cx, state, node.children[1])?
-        parents = parents.push((ty, base, j))
-        kept = kept.push([])
-        ty = match ty { Ty.Array(item) => item, _ => return Err(hir.reject(at, "array place")) }
-        let (end, v) = emit(cx, next, site(cx, node.children[1]), ty, Op.Index(base, j))?
-        state = end
-        base = v
+        let (next, key) = expr(cx, state, node.children[1])?
+        if next.current < 0 {
+          return Ok(next)
+        }
+        state = next
+        if reassigns(cx, state, i, [node.children[1]]) {
+          let (end, containers, item) = read_steps(cx, state, i, steps, false)?
+          state = end
+          parents = containers
+          base = item
+        }
+        let span = site(cx, node.children[1])
+        match (ty, inferred(cx, node.children[0])) {
+          (Ty.Array(item), _) => PlaceStep { span, container: ty, item, key, map: None },
+          (_, Ok(types.Ty.TyMap(k, v))) => {
+            inserts = op == "=" && receiver.is_none() && id == c[0]
+            PlaceStep { span, container: ty, item: mono.close(cx.p, v, at)?, key, map: Some((k, v)) }
+          },
+          _ => return Err(hir.reject(at, "array place")),
+        }
       },
       _ => return Err(hir.reject(at, "place")),
     }
+    steps = steps.push(step)
+    parents = parents.push(base)
+    ty = step.item
+    if !inserts {
+      let (end, v) = read_step(cx, state, step, base)?
+      state = end
+      base = v
+    }
   }
-  let (next, rhs) = expr(cx, state, c[1])?
+  let given = match receiver { Some(id) => Some((id, base)), None => cx.given }
+  let (next, rhs) = expr(Context { given, ..cx }, state, c[1])?
   if next.current < 0 {
     return Ok(next)
   }
   let (next, result) = if op == "=" { (next, rhs) } else { typed_binary(cx, next, site(cx, root), ty, op[0..<op.len() - 1], base, rhs, inferred(cx, c[1])?)? }
   state = next
+  if reassigns(cx, state, i, [c[1]]) {
+    let (end, containers, item) = read_steps(cx, state, i, steps, inserts)?
+    state = end
+    parents = containers
+    base = item
+  }
   let mut value = result
-  for n in 0..<parents.len() {
-    let k = parents.len() - n - 1
-    let (container, parent, j) = parents[k]
-    let write = match container {
-      Ty.Adt(_, _) => Op.Record(kept[k][0..<j].concat([(j, value)]).concat(kept[k][j..<kept[k].len()])),
-      _ => Op.Update(parent, j, value),
+  for k in 0..<steps.len() {
+    let n = steps.len() - k - 1
+    let step = steps[n]
+    let parent = parents[n]
+    if let Some((key, item)) = step.map {
+      let map = types.Ty.TyMap(key, item)
+      let (end, x) = prelude_apply(cx, state, at, "map_insert", [map, key, item], [parent, step.key, value], map)?
+      state = end
+      value = x
+      continue
     }
-    let (end, x) = emit(cx, state, at, container, write)?
+    let write = match step.container {
+      Ty.Adt(k, args) => {
+        let fs = match cx.p.table.items[k].shape { ir.Shape.Record(items) => items, _ => return Err(hir.reject(at, "record place")) }
+        let mut fields: Array[(Int, Int)] = []
+        for h in 0..<fs.len() {
+          if h == step.key { fields = fields.push((h, value)) } else {
+            let (end, x) = cfg.emit(state, at, verify.subst(fs[h].ty, args), Op.Field(parent, h))
+            fields = fields.push((h, x))
+            state = end
+          }
+        }
+        Op.Record(fields)
+      },
+      _ => Op.Update(parent, step.key, value),
+    }
+    let (end, x) = emit(cx, state, at, step.container, write)?
     state = end
     value = x
   }
@@ -777,6 +891,9 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
         return update_fields(cx, s, at, c, op)
       }
       if cx.arena[c[0]].kind == Syntax.PlaceIndex {
+        if keyed(cx, c[0]) {
+          return update_fields(cx, s, at, c, op)
+        }
         return update_array(cx, s, at, c, op)
       }
       let lhs = site(cx, c[0])
@@ -1037,6 +1154,1105 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Str
   unit_value(cfg.enter(end, done, ids, 0), at)
 }
 
+// ---- iterator pipelines as one loop (ADR 0282) ------------------------------
+//
+// A traversal written as one expression, from its source to `for` or a
+// terminal method, becomes one Core loop. Every element passes all stages
+// before the next one is read, so effects and traps keep the order of the
+// lazy pull. A stored, passed or returned iterator remains a `WgIter`.
+
+// A value between two stages. A tuple made by a stage stays in parts until
+// a callback, a binding or the terminal needs the tuple itself.
+enum Item { Solid(Int, Ty), Parts(Array[Item], Ty) }
+
+// How a stage calls its function: the inlined closure literal `id`, the
+// function `job`, or else the closure `value`. `whole` marks the closure
+// parameters that are used other than through their fields. `held` has the
+// captured mutable variables as they were when the closure was made.
+struct Callback { id: Int, job: Int, value: Int, row: ir.Effects, params: Array[Ty], result: Ty, whole: Array[Bool], held: Array[Binding] }
+
+// Stage state lives in hidden bindings of the loop (`slot`), or -1.
+struct Stage { name: String, at: ir.Span, ty: Ty, call: Callback, slot: Int, parts: Bool, gate: Bool, stop: Int, right: Array[Chain] }
+
+// A source reads `seqs` at a cursor in `first..<last`; a range adds `shift`.
+struct Chain {
+  kind: String,
+  at: ir.Span,
+  item: Ty,
+  first: Int,
+  last: Int,
+  shift: Int,
+  // 1 if the range is `Int.MIN..=Int.MAX`, whose window lacks one element,
+  // and 0 if not, or -1 where it cannot be.
+  full: Int,
+  seqs: Array[Int],
+  tys: Array[Ty],
+  parts: Bool,
+  // The cursor counts elements from 0.
+  zero: Bool,
+  // Every cursor position yields exactly one element.
+  exact: Bool,
+  // No callback of the chain can have an effect or a trap.
+  pure: Bool,
+  // A slot follows the cursor, so the window cannot start later.
+  pinned: Bool,
+  stages: Array[Stage],
+}
+
+struct Sink { name: String, at: ir.Span, call: Callback, slot: Int, stop: Int, dest: Int, ids: Array[Int], pattern: Int, body: Int, label: String, ty: Ty }
+
+const HIDDEN: Int = -9
+
+fn idle() -> Callback { Callback { id: -1, job: -1, value: -1, row: ir.pure(), params: [], result: Ty.Unit, whole: [], held: [] } }
+
+fn number(s: State, at: ir.Span, n: Int) -> (State, Int) { cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(n))) }
+
+fn constant(cx: Context, id: Int) -> Option[Int] {
+  match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(n))) => Some(n),
+    _ => None,
+  }
+}
+
+// A new hidden binding. Its index is the stage's slot.
+fn stash(s: State, ty: Ty, value: Int) -> State {
+  State { locals: s.locals.push(Binding { key: HIDDEN, ty, mutable: false, value }), ..s }
+}
+
+fn store(s: State, slot: Int, value: Int) -> State {
+  let mut locals = s.locals
+  locals[slot] = Binding { value, ..locals[slot] }
+  State { locals, ..s }
+}
+
+// Building a tuple checks the value depth. Only a tuple of types with a
+// bounded depth may stay in parts.
+fn bounded(cx: Context, t: Ty, path: Array[Int], seen: Array[Int]) -> Option[Array[Int]] {
+  match t {
+    Ty.Array(e) => bounded(cx, e, path, seen),
+    Ty.Slice(e) => bounded(cx, e, path, seen),
+    Ty.Adt(i, args) => {
+      let mut done = seen
+      for a in args { done = bounded(cx, a, path, done)? }
+      if path.contains(i) {
+        return None
+      }
+      if done.contains(i) {
+        return Some(done)
+      }
+      let fields = match cx.p.table.items[i].shape {
+        ir.Shape.Record(fs) => [fs],
+        ir.Shape.Enum(vs) => {
+          let mut all: Array[Array[ir.Field]] = []
+          for v in vs { all = all.push(v.fields) }
+          all
+        },
+      }
+      for fs in fields {
+        for f in fs { done = bounded(cx, f.ty, path.push(i), done)? }
+      }
+      Some(done.push(i))
+    },
+    Ty.Function(_, _, _) | Ty.Dyn(_, _) | Ty.Environment(_) => None,
+    _ => Some(seen),
+  }
+}
+
+fn solid(cx: Context, initial: State, at: ir.Span, item: Item) -> Out {
+  match item {
+    Item.Solid(v, _) => Ok((initial, v)),
+    Item.Parts(items, ty) => {
+      let mut s = initial
+      let mut fields: Array[(Int, Int)] = []
+      for part in items {
+        let (next, v) = solid(cx, s, at, part)?
+        s = next
+        fields = fields.push((fields.len(), v))
+      }
+      emit(cx, s, at, ty, Op.Record(fields))
+    },
+  }
+}
+
+fn item_ty(item: Item) -> Ty {
+  match item {
+    Item.Solid(_, ty) => ty,
+    Item.Parts(_, ty) => ty,
+  }
+}
+
+fn whole_item(cx: Context, s: State, at: ir.Span, item: Item) -> Result[(State, Item), Problem] {
+  let (s, v) = solid(cx, s, at, item)?
+  Ok((s, Item.Solid(v, item_ty(item))))
+}
+
+fn pair(cx: Context, s: State, at: ir.Span, items: Array[Item], ty: Ty, parts: Bool) -> Result[(State, Item), Problem] {
+  let item = Item.Parts(items, ty)
+  if parts { Ok((s, item)) } else { whole_item(cx, s, at, item) }
+}
+
+// A closure parameter in parts: a marker that holds the negated number of
+// bindings it spans, then its fields in order.
+fn width(item: Item) -> Int {
+  match item {
+    Item.Solid(_, _) => 1,
+    Item.Parts(items, _) => {
+      let mut n = 1
+      for part in items { n += width(part) }
+      n
+    },
+  }
+}
+
+fn bind_item(s: State, key: Int, item: Item) -> State {
+  match item {
+    Item.Solid(value, ty) => State { locals: s.locals.push(Binding { key, ty, mutable: false, value }), ..s },
+    Item.Parts(items, ty) => {
+      let mut next = State { locals: s.locals.push(Binding { key, ty, mutable: false, value: 0 - width(item) }), ..s }
+      for part in items { next = bind_item(next, HIDDEN, part) }
+      next
+    },
+  }
+}
+
+fn bound_item(s: State, i: Int) -> Item {
+  let b = s.locals[i]
+  if b.value >= 0 {
+    return Item.Solid(b.value, b.ty)
+  }
+  let mut items: Array[Item] = []
+  let mut at = i + 1
+  while at < i - b.value {
+    items = items.push(bound_item(s, at))
+    at += int_span(s, at)
+  }
+  Item.Parts(items, b.ty)
+}
+
+fn int_span(s: State, i: Int) -> Int { if s.locals[i].value < 0 { 0 - s.locals[i].value } else { 1 } }
+
+// The binding that `x.0.1` names when `x` is a parameter in parts.
+fn component(cx: Context, s: State, id: Int) -> Option[Int] {
+  let node = cx.arena[id]
+  match node.kind {
+    Syntax.Expr(ExprKind.Var(n)) => {
+      let i = lookup(cx, s, n).ok()?
+      if s.locals[i].value < 0 { Some(i) } else { None }
+    },
+    Syntax.Expr(ExprKind.Field(n)) => {
+      let i = component(cx, s, node.children[0])?
+      if s.locals[i].value >= 0 {
+        return None
+      }
+      let field = field_index(cx, s.locals[i].ty, n.text, site(cx, id)).ok()?
+      let mut at = i + 1
+      for _ in 0..<field { at += int_span(s, at) }
+      Some(at)
+    },
+    _ => None,
+  }
+}
+
+// Whether `id` uses the parameter `key` other than through its fields. A
+// nested closure captures the value itself.
+fn escapes(cx: Context, key: Int, id: Int, nested: Bool) -> Bool {
+  let node = cx.arena[id]
+  let name = match node.kind {
+    Syntax.Expr(ExprKind.Var(n)) => Some(n),
+    Syntax.Expr(ExprKind.Call(n)) => Some(n),
+    Syntax.Expr(ExprKind.Field(_)) if !nested => {
+      if let Syntax.Expr(ExprKind.Var(_)) = cx.arena[node.children[0]].kind {
+        return false
+      }
+      None
+    },
+    _ => None,
+  }
+  if let Some(n) = name {
+    if cx.p.defs.get(hir.key(hir.span(cx.file, n.span))) == Some(key) {
+      return true
+    }
+  }
+  let inner = match node.kind {
+    Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) => true,
+    _ => nested,
+  }
+  for child in node.children { if escapes(cx, key, child, inner) {
+    return true
+  }
+  }
+  false
+}
+
+// A suspension or an early exit belongs to the closure's own frame.
+fn suspends(cx: Context, root: Int, exits: Bool) -> Bool {
+  for n in async_sm.nodes(cx.arena, root) {
+    match cx.arena[n].kind {
+      Syntax.Expr(ExprKind.Unary(op)) if op == "await" || op == "yield" => return true,
+      Syntax.Stmt(Statement.Yield) => return true,
+      Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Try) if exits => return true,
+      _ => {},
+    }
+  }
+  false
+}
+
+fn coerced(cx: Context, id: Int) -> Bool { cx.p.coercions.contains_key(hir.key(site(cx, id))) }
+
+fn inlines(cx: Context, id: Int) -> Bool {
+  match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Closure(_, _, _, _, false, _)) => {
+      let c = cx.arena[id].children
+      !coerced(cx, id) && !suspends(cx, c[c.len() - 1], true)
+    },
+    _ => false,
+  }
+}
+
+fn callback(cx: Context, initial: State, id: Int) -> Result[(State, Callback), Problem] {
+  let at = site(cx, id)
+  let base = match mono.close(cx.p, inferred(cx, id)?, at)? {
+    Ty.Function(params, result, row) => Callback { params, result, row, ..idle() },
+    _ => return Err(hir.reject(at, "callback")),
+  }
+  if inlines(cx, id) {
+    let names = match cx.arena[id].kind { Syntax.Expr(ExprKind.Closure(ns, _, _, _, _, _)) => ns, _ => [] }
+    let c = cx.arena[id].children
+    let mut whole: Array[Bool] = []
+    for n in names { whole = whole.push(escapes(cx, hir.key(hir.span(cx.file, n.span)), c[c.len() - 1], false)) }
+    let mut held: Array[Binding] = []
+    for i in free(cx, initial, id, []) {
+      let b = initial.locals[i]
+      // A value held by the closure around this one shadows its variable.
+      if b.mutable || initial.locals[0..<i].iter().any(fn(o: Binding) { o.key == b.key }) { held = held.push(Binding { mutable: false, ..b }) }
+    }
+    return Ok((initial, Callback { id, whole, held, ..base }))
+  }
+  if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[id].kind {
+    let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+    if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+      let f = cx.p.functions[i]
+      let plain = target == Some(resolve.packed(f.decl)) && i < cx.p.roots && f.generics.is_empty() && f.row.tail.is_none()
+      if plain && !f.asynchronous && !f.function.extern_c && !hir.is_ghost(f.function) && !coerced(cx, id) {
+        let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, at)?
+        return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs[job].rows, at)?, ..base }))
+      }
+    }
+  }
+  let (s, value) = expr(cx, initial, id)?
+  Ok((s, Callback { value, ..base }))
+}
+
+// The item as parameter `i` of the callback needs it. The caller keeps the
+// result, so a tuple is built at most once per element.
+fn settle(cx: Context, s: State, at: ir.Span, f: Callback, i: Int, item: Item) -> Result[(State, Item), Problem] {
+  if f.id >= 0 && !f.whole[i] && !s.coroutine { Ok((s, item)) } else { whole_item(cx, s, at, item) }
+}
+
+fn call(cx: Context, initial: State, at: ir.Span, f: Callback, items: Array[Item]) -> Out {
+  let mut s = initial
+  if f.id < 0 {
+    let mut vs: Array[Int] = []
+    for item in items {
+      let (next, v) = solid(cx, s, at, item)?
+      s = next
+      vs = vs.push(v)
+    }
+    let callee = if f.job >= 0 { ir.Callee.Direct(f.job) } else { ir.Callee.Closure(f.value) }
+    return emit(cx, s, at, f.result, Op.Call(callee, vs, f.row))
+  }
+  let names = match cx.arena[f.id].kind { Syntax.Expr(ExprKind.Closure(ns, _, _, _, _, _)) => ns, _ => [] }
+  s = State { locals: s.locals.concat(f.held), ..s }
+  for i in 0..<items.len() { s = bind_item(s, hir.key(hir.span(cx.file, names[i].span)), items[i]) }
+  let c = cx.arena[f.id].children
+  let (end, v) = expr(cx, s, c[c.len() - 1])?
+  Ok((State { locals: end.locals[0..<initial.locals.len()], ..end }, v))
+}
+
+// Lower the body once into a block that is thrown away: a straight line of
+// total instructions has no effect, trap or allocation to preserve.
+fn total(cx: Context, s: State, f: Callback) -> Bool {
+  if f.id < 0 {
+    return false
+  }
+  let at = site(cx, f.id)
+  let run = s.blocks.len()
+  let start = cfg.block(State { current: run, ..s }, at, [ir.Definition { id: s.next, ty: f.params[0], span: at }])
+  match call(cx, start, at, f, [Item.Solid(s.next, f.params[0])]) {
+    Ok((end, _)) => end.current == run && end.blocks.len() == run + 1 && end.blocks[run].instructions.iter().all(fn(i: ir.Instruction) { ir.behavior(i.op) == ir.Behavior.Total }),
+    Err(_) => false,
+  }
+}
+
+fn typed(cx: Context, id: Int, want: types.Ty) -> Bool { match inferred(cx, id) { Ok(t) => t == want, Err(_) => false } }
+
+fn stage_name(cx: Context, id: Int) -> String {
+  match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Method(n)) => n.text,
+    _ => "",
+  }
+}
+
+fn textual(cx: Context, id: Int) -> Bool { ["chars", "char_indices", "char_byte_indices"].contains(stage_name(cx, id)) }
+
+// Whether a node is a source or a stage this lowering covers.
+fn traversable(cx: Context, id: Int) -> Bool {
+  let c = cx.arena[id].children
+  if coerced(cx, id) {
+    return false
+  }
+  let n = match cx.arena[id].kind {
+    // Ranges are values only where the range prelude is (see `raw_expr`).
+    Syntax.Expr(ExprKind.Binary(op)) if op == "..<" || op == "..=" => return (cx.p.table.native_user || cx.p.g.modules[cx.file].path == "std.octets") && typed(cx, c[0], types.Ty.TyInt) && typed(cx, c[1], types.Ty.TyInt),
+    Syntax.Expr(ExprKind.Method(n)) => n,
+    _ => return false,
+  }
+  if c.is_empty() || cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) {
+    return false
+  }
+  for child in c { if let Syntax.Annotation(_) = cx.arena[child].kind {
+    return false
+  }
+  }
+  let receiver = match inferred(cx, c[0]) { Ok(t) => t, Err(_) => return false }
+  match inferred(cx, id) { Ok(types.Ty.TyIter(_)) => (), _ => return false }
+  if !has_prelude_method(cx, receiver, n.text) {
+    return false
+  }
+  match receiver {
+    types.Ty.TyIter(_) => (),
+    types.Ty.TyMap(_, _) => return c.len() == 1 && ["iter", "entries", "keys", "values"].contains(n.text),
+    types.Ty.TyString => return c.len() == 1 && textual(cx, id),
+    types.Ty.TyArray(_) | types.Ty.TySet(_) | types.Ty.TyDeque(_) => return c.len() == 1 && n.text == "iter",
+    _ => return false,
+  }
+  if !traversable(cx, c[0]) {
+    return false
+  }
+  match n.text {
+    "enumerate" => c.len() == 1,
+    "map" | "filter" | "filter_map" | "take_while" | "skip_while" | "take" | "skip" => c.len() == 2,
+    "zip" => c.len() == 2 && traversable(cx, c[1]) && aligned(cx, c[1]),
+    "flat_map" => c.len() == 2 && nests(cx, c[1]),
+    _ => false,
+  }
+}
+
+// The right side of a zip advances with the left: each element is one read
+// and its maps. Elements a `skip` drops must not need a callback.
+fn aligned(cx: Context, id: Int) -> Bool {
+  let c = cx.arena[id].children
+  match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Method(_)) => (),
+    _ => return true,
+  }
+  match inferred(cx, c[0]) { Ok(types.Ty.TyIter(_)) => (), _ => return true }
+  let mut root = id
+  let mut windowed = false
+  let mut skipped = false
+  while ["map", "enumerate", "take", "skip"].contains(stage_name(cx, root)) {
+    match stage_name(cx, root) {
+      "take" => { windowed = true },
+      "skip" => {
+        windowed = true
+        skipped = true
+      },
+      _ => if skipped {
+        return false
+      },
+    }
+    root = cx.arena[root].children[0]
+  }
+  if skipped && cx.arena[root].kind == Syntax.Expr(ExprKind.Binary("..=")) {
+    return false
+  }
+  let source = match cx.arena[root].kind {
+    Syntax.Expr(ExprKind.Method(_)) => match inferred(cx, cx.arena[root].children[0]) { Ok(types.Ty.TyIter(_)) => false, _ => true },
+    _ => true,
+  }
+  source && !(windowed && textual(cx, root))
+}
+
+// A `flat_map` closure whose value is itself a traversal becomes the inner
+// loop. A cleanup would have to outlive the closure's block.
+fn nests(cx: Context, id: Int) -> Bool {
+  if !inlines(cx, id) {
+    return false
+  }
+  let (steps, tail) = inner(cx, id)
+  for step in steps {
+    match cx.arena[step].kind { Syntax.Stmt(_) => (), _ => return false }
+    for n in async_sm.nodes(cx.arena, step) {
+      match cx.arena[n].kind {
+        Syntax.Expr(ExprKind.Unary(op)) if op == "defer" || op == "errdefer" => return false,
+        Syntax.Stmt(Statement.Defer(_)) => return false,
+        _ => {},
+      }
+    }
+  }
+  tail >= 0 && traversable(cx, tail)
+}
+
+fn inner(cx: Context, id: Int) -> (Array[Int], Int) {
+  let c = cx.arena[id].children
+  let mut steps: Array[Int] = []
+  let mut tail = c[c.len() - 1]
+  while true {
+    let block = cx.arena[tail]
+    if block.kind != Syntax.Expr(ExprKind.Block) || coerced(cx, tail) { break }
+    if block.children.is_empty() {
+      return (steps, -1)
+    }
+    let last = block.children.len() - 1
+    steps = steps.concat(block.children[0..<last])
+    tail = block.children[last]
+  }
+  (steps, tail)
+}
+
+// A coroutine saves its loops across a suspension.
+fn fusible(cx: Context, id: Int, roots: Array[Int]) -> Bool {
+  if let Some(_) = cx.co {
+    for root in roots { if suspends(cx, root, false) {
+      return false
+    }
+    }
+  }
+  traversable(cx, id)
+}
+
+// Terminals that consume a traversal. #657 adds `sum`, `min` and `max`
+// here and in `consume`; until then they have no Core prelude either.
+fn terminal(cx: Context, id: Int, name: ast.Name, c: Array[Int]) -> Bool {
+  let args = match name.text {
+    "collect" | "count" | "first" => 1,
+    "any" | "all" | "find" | "find_map" | "position" | "for_each" => 2,
+    "fold" => 3,
+    _ => return false,
+  }
+  if c.len() != args || cx.p.defs.contains_key(hir.key(hir.span(cx.file, name.span))) {
+    return false
+  }
+  let item = match inferred(cx, c[0]) { Ok(types.Ty.TyIter(item)) => item, _ => return false }
+  if name.text == "collect" && !typed(cx, id, types.Ty.TyArray(item)) {
+    return false
+  }
+  fusible(cx, c[0], c)
+}
+
+fn iter_item(cx: Context, id: Int) -> Result[types.Ty, Problem] {
+  match inferred(cx, id)? {
+    types.Ty.TyIter(item) => Ok(item),
+    _ => Ok(types.Ty.TyInt),
+  }
+}
+
+fn origin(cx: Context, initial: State, id: Int) -> Result[(State, Chain), Problem] {
+  let at = site(cx, id)
+  let c = cx.arena[id].children
+  let source = iter_item(cx, id)?
+  let item = mono.close(cx.p, source, at)?
+  let base = Chain { kind: "range", at, item, first: -1, last: -1, shift: -1, full: -1, seqs: [], tys: [], parts: false, zero: true, exact: true, pure: true, pinned: false, stages: [] }
+  if let Syntax.Expr(ExprKind.Binary(op)) = cx.arena[id].kind {
+    let (s, first) = expr(cx, initial, c[0])?
+    if s.current < 0 {
+      return Ok((s, base))
+    }
+    let (s, last) = expr(cx, s, c[1])?
+    if s.current < 0 {
+      return Ok((s, base))
+    }
+    let chain = Chain { first, last, zero: constant(cx, c[0]) == Some(0), ..base }
+    if op == "..<" {
+      return Ok((s, chain))
+    }
+    if let Some(n) = constant(cx, c[1]) {
+      if n < Int.MAX {
+        let (s, last) = number(s, at, n + 1)
+        return Ok((s, Chain { last, ..chain }))
+      }
+    }
+    // An exclusive window cannot end after Int.MAX: read one below there.
+    let int = types.Ty.TyInt
+    let (s, shift) = prelude_apply(cx, s, at, "closed_shift", [int, int], [first, last], int)?
+    let (s, end) = prelude_apply(cx, s, at, "closed_end", [int], [last], int)?
+    let (s, start) = emit(cx, s, at, Ty.Int, Op.CheckedSub(first, shift))?
+    let closed = Chain { first: start, last: end, shift, zero: false, ..chain }
+    if constant(cx, c[0]).unwrap_or(Int.MIN) > Int.MIN {
+      return Ok((s, closed))
+    }
+    let (s, full) = prelude_apply(cx, s, at, "closed_full", [int, int], [first, last], int)?
+    return Ok((s, Chain { full, ..closed }))
+  }
+  let input = inferred(cx, c[0])?
+  let name = stage_name(cx, id)
+  let (s, seq) = expr(cx, initial, c[0])?
+  if s.current < 0 {
+    return Ok((s, base))
+  }
+  let (s, first) = number(s, at, 0)
+  if input == types.Ty.TyString {
+    let (s, last) = cfg.emit(s, at, Ty.Int, Op.ByteLength(seq))
+    let text = Chain { kind: if name == "char_byte_indices" { "offsets" } else { "chars" }, first, last, seqs: [seq], parts: true, exact: false, ..base }
+    if name != "char_indices" {
+      return Ok((s, text))
+    }
+    let chars = Chain { item: Ty.Char, ..text }
+    let stage = Stage { name: "enumerate", at, ty: item, call: idle(), slot: s.locals.len(), parts: true, gate: false, stop: -1, right: [] }
+    return Ok((stash(s, Ty.Int, first), Chain { stages: [stage], ..chars }))
+  }
+  let mut s = s
+  let mut seqs = [seq]
+  let mut elements = [source]
+  let mut reads: Array[String] = []
+  match input {
+    types.Ty.TyMap(k, v) => {
+      reads = if name == "keys" { ["map_for_items"] } else if name == "values" { ["map_value_items"] } else { ["map_for_items", "map_value_items"] }
+      if reads.len() == 2 { elements = [k, v] }
+    },
+    types.Ty.TySet(_) => { reads = ["set_for_items"] },
+    types.Ty.TyDeque(_) => { reads = ["deque_for_items"] },
+    _ => {},
+  }
+  if !reads.is_empty() {
+    seqs = []
+    for i in 0..<reads.len() {
+      let (next, items) = prelude_apply(cx, s, at, reads[i], [input], [seq], types.Ty.TyArray(elements[i]))?
+      s = next
+      seqs = seqs.push(items)
+    }
+  }
+  let mut tys: Array[Ty] = []
+  for t in elements { tys = tys.push(mono.close(cx.p, t, at)?) }
+  let (s, last) = cfg.emit(s, at, Ty.Int, Op.Length(seqs[0]))
+  Ok((s, Chain { kind: "items", first, last, seqs, tys, parts: bounded(cx, item, [], []).is_some(), ..base }))
+}
+
+// Evaluate the source and every stage argument once, in source order. A
+// `take`, `skip` or `zip` before any filtering only narrows the window.
+fn prepare(cx: Context, initial: State, id: Int, counting: Bool) -> Result[(State, Chain), Problem] {
+  let c = cx.arena[id].children
+  let at = site(cx, id)
+  let source = match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Method(_)) => match inferred(cx, c[0])? { types.Ty.TyIter(_) => false, _ => true },
+    _ => true,
+  }
+  if source {
+    return origin(cx, initial, id)
+  }
+  let (s, chain) = prepare(cx, initial, c[0], counting)?
+  if s.current < 0 {
+    return Ok((s, chain))
+  }
+  let name = stage_name(cx, id)
+  let ty = mono.close(cx.p, iter_item(cx, id)?, at)?
+  let int = types.Ty.TyInt
+  let base = Stage { name, at, ty, call: idle(), slot: -1, parts: false, gate: false, stop: -1, right: [] }
+  match name {
+    "take" | "skip" => {
+      let (s, n) = expr(cx, s, c[1])?
+      if s.current < 0 {
+        return Ok((s, chain))
+      }
+      if chain.exact && (name == "take" || (chain.pure && !chain.pinned)) {
+        let (s, edge) = prelude_apply(cx, s, at, "window_" + name, [int, int, int], [chain.first, chain.last, n], int)?
+        if name == "take" {
+          return Ok((s, Chain { last: edge, full: -1, ..chain }))
+        }
+        if chain.full < 0 {
+          return Ok((s, Chain { first: edge, zero: false, ..chain }))
+        }
+        // The full range fits a window once it starts later. It then ends
+        // at Int.MAX and is read one below, like any other such range.
+        let (s, by) = prelude_apply(cx, s, at, "closed_skip", [int, int], [chain.full, n], int)?
+        let (s, first) = emit(cx, s, at, Ty.Int, Op.CheckedSub(edge, by))?
+        let (s, shift) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(chain.shift, by))?
+        let (s, full) = emit(cx, s, at, Ty.Int, Op.CheckedSub(chain.full, by))?
+        return Ok((s, Chain { first, shift, full, zero: false, ..chain }))
+      }
+      let (s, left) = prelude_apply(cx, s, at, name + "_count", [int], [n], int)?
+      let stage = Stage { slot: s.locals.len(), gate: name == "take", ..base }
+      Ok((stash(s, Ty.Int, left), Chain { exact: false, stages: chain.stages.push(stage), ..chain }))
+    },
+    "enumerate" => {
+      let parts = bounded(cx, ty, [], []).is_some()
+      if chain.exact && chain.zero {
+        return Ok((s, Chain { stages: chain.stages.push(Stage { parts, ..base }), ..chain }))
+      }
+      let (s, zero) = number(s, at, 0)
+      let stage = Stage { parts, slot: s.locals.len(), ..base }
+      Ok((stash(s, Ty.Int, zero), Chain { pinned: true, stages: chain.stages.push(stage), ..chain }))
+    },
+    "zip" => {
+      let (s, right) = prepare(cx, s, c[1], counting)?
+      if s.current < 0 {
+        return Ok((s, chain))
+      }
+      let parts = bounded(cx, ty, [], []).is_some()
+      let pure = chain.pure && right.pure
+      let stage = Stage { parts, right: [right], ..base }
+      if chain.exact && right.exact {
+        if chain.zero && right.zero && !right.pinned {
+          let (s, last) = prelude_apply(cx, s, at, "int_min", [int, int], [chain.last, right.last], int)?
+          return Ok((s, Chain { last, pure, stages: chain.stages.push(stage), ..chain }))
+        }
+        let (s, last) = prelude_apply(cx, s, at, "window_zip", [int, int, int, int], [chain.first, chain.last, right.first, right.last], int)?
+        let moved = Stage { slot: s.locals.len(), ..stage }
+        return Ok((stash(s, Ty.Int, right.first), Chain { last, pure, pinned: true, stages: chain.stages.push(moved), ..chain }))
+      }
+      let moved = Stage { slot: s.locals.len(), gate: right.exact, ..stage }
+      Ok((stash(s, Ty.Int, right.first), Chain { exact: false, pure, pinned: true, stages: chain.stages.push(moved), ..chain }))
+    },
+    "flat_map" => {
+      let (s, f) = callback(cx, s, c[1])?
+      Ok((s, Chain { exact: false, stages: chain.stages.push(Stage { call: f, ..base }), ..chain }))
+    },
+    _ => {
+      let (s, f) = callback(cx, s, c[1])?
+      if s.current < 0 {
+        return Ok((s, chain))
+      }
+      let stage = Stage { call: f, ..base }
+      if name == "map" {
+        let pure = chain.pure && counting && total(cx, s, f)
+        return Ok((s, Chain { pure, stages: chain.stages.push(stage), ..chain }))
+      }
+      let rest = Chain { exact: false, stages: chain.stages, ..chain }
+      if name != "skip_while" {
+        return Ok((s, Chain { stages: chain.stages.push(stage), ..rest }))
+      }
+      let (s, on) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(true)))
+      let dropping = Stage { slot: s.locals.len(), ..stage }
+      Ok((stash(s, Ty.Bool, on), Chain { stages: chain.stages.push(dropping), ..rest }))
+    },
+  }
+}
+
+// Continue in a new block if `cond` is `want`, or else leave by `other`.
+fn check_item(s: State, at: ir.Span, cond: Int, want: Bool, other: ir.Edge) -> State {
+  let run = s.blocks.len()
+  let next = cfg.plain(run)
+  let end = cfg.finish(cfg.block(s, at, []), at, if want { Exit.Branch(cond, next, other) } else { Exit.Branch(cond, other, next) })
+  State { current: run, ..end }
+}
+
+// The edge to the next element of loop `k`, or out of it.
+fn skip_edge(initial: State, k: Int) -> (State, ir.Edge) {
+  let s = latch(initial, k)
+  (s, cfg.edge(s, s.loops[k].header, [], s.loops[k].carried))
+}
+
+fn stop_edge(s: State, k: Int) -> ir.Edge { cfg.edge(s, s.loops[k].done, [], s.loops[k].carried) }
+
+fn step(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
+  let (s, one) = number(s, at, 1)
+  emit(cx, s, at, Ty.Int, Op.CheckedAdd(value, one))
+}
+
+// One element at the cursor, and the cursor of the next for text.
+fn read_item(cx: Context, s: State, chain: Chain, cursor: Int) -> Result[(State, Item, Int), Problem] {
+  let at = chain.at
+  match chain.kind {
+    "range" => {
+      if chain.shift < 0 {
+        return Ok((s, Item.Solid(cursor, Ty.Int), -1))
+      }
+      let (s, v) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(cursor, chain.shift))?
+      Ok((s, Item.Solid(v, Ty.Int), -1))
+    },
+    "items" => {
+      let mut state = s
+      let mut items: Array[Item] = []
+      for i in 0..<chain.seqs.len() {
+        let (next, v) = emit(cx, state, at, chain.tys[i], Op.Index(chain.seqs[i], cursor))?
+        state = next
+        items = items.push(Item.Solid(v, chain.tys[i]))
+      }
+      if items.len() == 1 {
+        return Ok((state, items[0], -1))
+      }
+      let (s, item) = pair(cx, state, at, items, chain.item, chain.parts)?
+      Ok((s, item, -1))
+    },
+    _ => {
+      let (s, ch, following) = decode(cx, s, at, chain.seqs[0], cursor)?
+      let item = Item.Solid(ch, Ty.Char)
+      Ok((s, if chain.kind == "offsets" { Item.Parts([Item.Solid(cursor, Ty.Int), item], chain.item) } else { item }, following))
+    },
+  }
+}
+
+// The stages that give one element for each: both sides of a zip use them.
+fn convert(cx: Context, s: State, st: Stage, item: Item, cursor: Int) -> Result[(State, Item), Problem] {
+  if st.name == "map" {
+    let (s, input) = settle(cx, s, st.at, st.call, 0, item)?
+    let (s, v) = call(cx, s, st.at, st.call, [input])?
+    return Ok((s, Item.Solid(v, st.ty)))
+  }
+  let index = if st.slot < 0 { cursor } else { s.locals[st.slot].value }
+  let (s, out) = pair(cx, s, st.at, [Item.Solid(index, Ty.Int), item], st.ty, st.parts)?
+  if st.slot < 0 {
+    return Ok((s, out))
+  }
+  let (s, next) = step(cx, s, st.at, index)?
+  Ok((store(s, st.slot, next), out))
+}
+
+fn zipped(cx: Context, initial: State, st: Stage, left: Item, cursor: Int) -> Result[(State, Item), Problem] {
+  let right = st.right[0]
+  let at = if st.slot < 0 { cursor } else { initial.locals[st.slot].value }
+  let ready = if right.exact { initial } else {
+    // Text has no length to test before the left side is pulled.
+    let (s, more) = cfg.emit(initial, st.at, Ty.Bool, Op.Compare("lt", at, right.last))
+    check_item(s, st.at, more, true, stop_edge(s, st.stop))
+  }
+  let (s, item, following) = read_item(cx, ready, right, at)?
+  let mut s = s
+  let mut out = item
+  for stage in right.stages {
+    let (next, value) = convert(cx, s, stage, out, at)?
+    if next.current < 0 {
+      return Ok((next, value))
+    }
+    s = next
+    out = value
+  }
+  if st.slot >= 0 {
+    let (next, after) = if following >= 0 { (s, following) } else { step(cx, s, st.at, at)? }
+    s = store(next, st.slot, after)
+  }
+  pair(cx, s, st.at, [left, out], st.ty, st.parts)
+}
+
+// `ids` are the bindings the enclosing loop carries. The hidden bindings
+// that `prepare` added from `base` on belong to this loop.
+fn traverse(cx: Context, initial: State, chain: Chain, rest: Array[Stage], sink: Sink, ids: Array[Int], base: Int) -> Result[State, Problem] {
+  let at = chain.at
+  let k = initial.loops.len()
+  let mut carried = ids
+  for i in base..<initial.locals.len() { carried = carried.push(i) }
+  let mut work: Array[Stage] = []
+  for st in chain.stages { work = work.push(Stage { stop: k, ..st }) }
+  work = work.concat(rest)
+  let header = initial.blocks.len()
+  let s = cfg.join(initial, at, Some(Ty.Int), carried)
+  let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [chain.first], carried)))
+  let s = cfg.enter(s, header, carried, 1)
+  let cursor = s.blocks[header].params[0].id
+  let (s, more) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", cursor, chain.last))
+  let run = s.blocks.len()
+  let done = run + 1
+  let s = cfg.join(cfg.block(s, at, []), at, None, carried)
+  let s = cfg.finish(s, at, Exit.Branch(more, cfg.plain(run), cfg.edge(s, done, [], carried)))
+  let label = if sink.name == "for" && sink.stop == k { sink.label } else { "" }
+  let frame = cfg.LoopFrame { at: sink.at, result: None, depth: s.cleanups.len(), label, header: -1, done, carried }
+  let mut s = State { current: run, loops: s.loops.push(frame), ..s }
+  // A stage that has had its last element stops before the next is pulled.
+  for st in work {
+    if !st.gate { continue }
+    let left = s.locals[st.slot].value
+    let (next, low) = if st.name == "take" { number(s, st.at, 0) } else { (s, left) }
+    let (next, open) = cfg.emit(next, st.at, Ty.Bool, Op.Compare("lt", low, if st.name == "take" { left } else { st.right[0].last }))
+    s = check_item(next, st.at, open, true, stop_edge(next, k))
+  }
+  let (ready, item, following) = read_item(cx, s, chain, cursor)?
+  s = flow(cx, ready, work, 0, item, cursor, sink)?
+  if s.current >= 0 {
+    let (next, edge) = skip_edge(s, k)
+    s = cfg.finish(next, at, Exit.Jump(edge))
+  }
+  let again = s.loops[k].header
+  s = State { loops: initial.loops, locals: initial.locals, ..s }
+  if again >= 0 {
+    s = cfg.enter(s, again, carried, 0)
+    // The back edge checks for cancellation inside the outer cleanups.
+    let (next, v) = if following >= 0 { (protect(cx, s, at)?, following) } else { step(cx, s, at, cursor)? }
+    s = cfg.finish(next, at, Exit.Jump(cfg.edge(next, header, [v], carried)))
+  }
+  Ok(cfg.enter(State { locals: initial.locals, ..s }, done, carried, 0))
+}
+
+// Pass one element through the stages from `start` on, then to the sink.
+fn flow(cx: Context, initial: State, work: Array[Stage], start: Int, first: Item, cursor: Int, sink: Sink) -> Result[State, Problem] {
+  let mut s = initial
+  let mut item = first
+  let k = s.loops.len() - 1
+  for i in start..<work.len() {
+    let st = work[i]
+    let at = st.at
+    match st.name {
+      "map" | "enumerate" | "zip" => {
+        let (next, out) = if st.name == "zip" { zipped(cx, s, st, item, cursor)? } else { convert(cx, s, st, item, cursor)? }
+        s = next
+        item = out
+      },
+      "filter" | "take_while" => {
+        let (next, input) = settle(cx, s, at, st.call, 0, item)?
+        let (next, keep) = call(cx, next, at, st.call, [input])?
+        if next.current < 0 {
+          return Ok(next)
+        }
+        item = input
+        let (next, edge) = if st.name == "filter" { skip_edge(next, k) } else { (next, stop_edge(next, st.stop)) }
+        s = check_item(next, at, keep, true, edge)
+      },
+      "filter_map" => {
+        let (next, input) = settle(cx, s, at, st.call, 0, item)?
+        let (next, found) = call(cx, next, at, st.call, [input])?
+        if next.current < 0 {
+          return Ok(next)
+        }
+        let (next, edge) = skip_edge(next, k)
+        let run = next.blocks.len()
+        let cases = [ir.SwitchCase { variant: 0, edge }, ir.SwitchCase { variant: 1, edge: cfg.plain(run) }]
+        let end = cfg.finish(cfg.join(next, at, Some(st.ty), []), at, Exit.Switch(found, cases, None))
+        item = Item.Solid(end.blocks[run].params[0].id, st.ty)
+        s = State { current: run, ..end }
+      },
+      "take" => {
+        let (next, one) = number(s, at, 1)
+        let (next, left) = emit(cx, next, at, Ty.Int, Op.CheckedSub(s.locals[st.slot].value, one))?
+        s = store(next, st.slot, left)
+      },
+      "skip" => {
+        let left = s.locals[st.slot].value
+        let (next, zero) = number(s, at, 0)
+        let (next, more) = cfg.emit(next, at, Ty.Bool, Op.Compare("lt", zero, left))
+        let drop = next.blocks.len()
+        let split = cfg.finish(cfg.block(cfg.block(next, at, []), at, []), at, Exit.Branch(more, cfg.plain(drop), cfg.plain(drop + 1)))
+        let (next, one) = number(State { current: drop, ..split }, at, 1)
+        let (next, fewer) = emit(cx, next, at, Ty.Int, Op.CheckedSub(left, one))?
+        let (next, edge) = skip_edge(store(next, st.slot, fewer), k)
+        s = State { current: drop + 1, locals: split.locals, ..cfg.finish(next, at, Exit.Jump(edge)) }
+      },
+      "skip_while" => {
+        let (next, input) = settle(cx, s, at, st.call, 0, item)?
+        item = input
+        let mut ids = cfg.carried(next)
+        if !ids.contains(st.slot) { ids = ids.push(st.slot) }
+        let test = next.blocks.len()
+        let pass = test + 1
+        let split = cfg.join(cfg.block(next, at, []), at, None, ids)
+        let split = cfg.finish(split, at, Exit.Branch(split.locals[st.slot].value, cfg.plain(test), cfg.edge(split, pass, [], ids)))
+        let (tried, dropped) = call(cx, State { current: test, ..split }, at, st.call, [input])?
+        let mut end = tried
+        if end.current >= 0 {
+          let (next, edge) = skip_edge(end, k)
+          let (next, off) = cfg.emit(next, at, Ty.Bool, Op.Literal(Literal.Bool(false)))
+          let kept = store(next, st.slot, off)
+          end = cfg.finish(kept, at, Exit.Branch(dropped, edge, cfg.edge(kept, pass, [], ids)))
+        }
+        s = cfg.enter(State { locals: split.locals, ..end }, pass, ids, 0)
+      },
+      "flat_map" => return nest(cx, s, st, work[i + 1..<work.len()], item, sink),
+      _ => return Err(hir.reject(at, "stage " + st.name)),
+    }
+    if s.current < 0 {
+      return Ok(s)
+    }
+  }
+  consume(cx, s, item, sink)
+}
+
+// The rest of the pipeline runs inside the loop over the inner elements.
+fn nest(cx: Context, initial: State, st: Stage, rest: Array[Stage], item: Item, sink: Sink) -> Result[State, Problem] {
+  let outer = initial.loops[initial.loops.len() - 1].carried
+  let names = match cx.arena[st.call.id].kind { Syntax.Expr(ExprKind.Closure(ns, _, _, _, _, _)) => ns, _ => [] }
+  let (s, input) = settle(cx, initial, st.at, st.call, 0, item)?
+  let from = s.locals.len()
+  let s = State { locals: s.locals.concat(st.call.held), ..s }
+  let mut s = bind_item(s, hir.key(hir.span(cx.file, names[0].span)), input)
+  let (steps, tail) = inner(cx, st.call.id)
+  for id in steps {
+    if s.current < 0 { break }
+    match cx.arena[id].kind {
+      Syntax.Stmt(stmt) => { s = statement(cx, s, id, stmt)? },
+      _ => return Err(hir.reject(st.at, "flat_map")),
+    }
+  }
+  if s.current >= 0 {
+    let base = s.locals.len()
+    let (next, chain) = prepare(cx, s, tail, false)?
+    // The later stages and the body of `for` see the variables again.
+    let mut locals = next.locals
+    for i in from..<(from + st.call.held.len()) { locals[i] = Binding { key: HIDDEN, ..locals[i] } }
+    s = State { locals, ..next }
+    if s.current >= 0 { s = traverse(cx, s, chain, rest, sink, outer, base)? }
+  }
+  Ok(State { locals: s.locals[0..<initial.locals.len()], ..s })
+}
+
+fn bind_pattern(cx: Context, initial: State, id: Int, item: Item) -> Result[State, Problem] {
+  match (pattern(cx, id), item) {
+    (ast.Pattern.Wild, _) => Ok(initial),
+    (ast.Pattern.Tuple, Item.Parts(items, _)) => {
+      let mut s = initial
+      let children = cx.arena[id].children
+      for i in 0..<children.len() { s = bind_pattern(cx, s, children[i], items[i])? }
+      Ok(s)
+    },
+    _ => {
+      let (s, v) = solid(cx, initial, site(cx, id), item)?
+      destructure(cx, s, id, item_ty(item), v)
+    },
+  }
+}
+
+// A terminal that ends early jumps past the loop with its result.
+fn finish_with(s: State, sink: Sink, v: Int) -> State { cfg.finish(s, sink.at, Exit.Jump(cfg.edge(s, sink.dest, [v], sink.ids))) }
+
+fn consume(cx: Context, initial: State, item: Item, sink: Sink) -> Result[State, Problem] {
+  let at = sink.at
+  let k = initial.loops.len() - 1
+  match sink.name {
+    "for" => return each(cx, initial, item, sink),
+    "count" => {
+      let (s, n) = step(cx, initial, at, initial.locals[sink.slot].value)?
+      return Ok(store(s, sink.slot, n))
+    },
+    "collect" => {
+      let (s, v) = solid(cx, initial, at, item)?
+      let (s, out) = emit(cx, s, at, sink.ty, Op.Push(s.locals[sink.slot].value, v))?
+      return Ok(store(s, sink.slot, out))
+    },
+    "fold" => {
+      let (s, input) = settle(cx, initial, at, sink.call, 1, item)?
+      let (s, v) = call(cx, s, at, sink.call, [Item.Solid(s.locals[sink.slot].value, sink.ty), input])?
+      return Ok(if s.current < 0 { s } else { store(s, sink.slot, v) })
+    },
+    "first" => {
+      let (s, v) = solid(cx, initial, at, item)?
+      let (s, some) = emit(cx, s, at, sink.ty, Op.Variant(1, [v]))?
+      return Ok(finish_with(s, sink, some))
+    },
+    _ => (),
+  }
+  let (s, input) = settle(cx, initial, at, sink.call, 0, item)?
+  let (s, v) = call(cx, s, at, sink.call, [input])?
+  if s.current < 0 || sink.name == "for_each" {
+    return Ok(s)
+  }
+  if sink.name == "find_map" {
+    let (s, edge) = skip_edge(s, k)
+    let found = cfg.edge(s, sink.dest, [v], sink.ids)
+    return Ok(cfg.finish(s, at, Exit.Switch(v, [ir.SwitchCase { variant: 0, edge }], Some(found))))
+  }
+  if sink.name == "any" || sink.name == "all" {
+    let (s, edge) = skip_edge(s, k)
+    let decided = cfg.edge(s, sink.dest, [v], sink.ids)
+    return Ok(cfg.finish(s, at, if sink.name == "any" { Exit.Branch(v, decided, edge) } else { Exit.Branch(v, edge, decided) }))
+  }
+  let (s, edge) = if sink.name == "position" {
+    // Only a rejected element advances the position.
+    let hit = s.blocks.len()
+    let split = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(v, cfg.plain(hit), cfg.plain(hit + 1)))
+    let (miss, n) = step(cx, State { current: hit + 1, ..split }, at, split.locals[sink.slot].value)?
+    let (miss, edge) = skip_edge(store(miss, sink.slot, n), k)
+    let (s, some) = emit(cx, State { current: hit, locals: split.locals, ..cfg.finish(miss, at, Exit.Jump(edge)) }, at, sink.ty, Op.Variant(1, [split.locals[sink.slot].value]))?
+    return Ok(finish_with(s, sink, some))
+  } else { skip_edge(s, k) }
+  let s = check_item(s, at, v, true, edge)
+  let (s, x) = solid(cx, s, at, input)?
+  let (s, some) = emit(cx, s, at, sink.ty, Op.Variant(1, [x]))?
+  Ok(finish_with(s, sink, some))
+}
+
+// The body of a `for`. `break` leaves the outermost loop and `continue`
+// takes the innermost next element, which carry different bindings when a
+// `flat_map` nests them.
+fn each(cx: Context, initial: State, item: Item, sink: Sink) -> Result[State, Problem] {
+  let k = initial.loops.len() - 1
+  if k == sink.stop {
+    let (s, _) = expr(cx, bind_pattern(cx, initial, sink.pattern, item)?, sink.body)?
+    return Ok(s)
+  }
+  let outer = initial.loops[sink.stop]
+  let frame = cfg.LoopFrame { label: sink.label, header: -1, depth: initial.cleanups.len(), ..outer }
+  let (s, _) = expr(cx, bind_pattern(cx, State { loops: initial.loops.push(frame), ..initial }, sink.pattern, item)?, sink.body)?
+  let mut s = s
+  if s.current >= 0 {
+    let (next, edge) = skip_edge(s, k + 1)
+    s = cfg.finish(next, sink.at, Exit.Jump(edge))
+  }
+  let again = s.loops[k + 1].header
+  s = State { loops: s.loops[0..<k + 1], locals: initial.locals, ..s }
+  Ok(if again < 0 { s } else { cfg.enter(s, again, outer.carried, 0) })
+}
+
+// `for` over a pipeline: `c` is its pattern, traversal and body.
+fn fused_for(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: String) -> Out {
+  let ids = assigned(cx, initial, [c[2]])
+  let base = initial.locals.len()
+  let (s, chain) = prepare(cx, initial, c[1], false)?
+  if s.current < 0 {
+    return Ok((State { locals: s.locals[0..<base], ..s }, -1))
+  }
+  let sink = Sink { name: "for", at, call: idle(), slot: -1, stop: s.loops.len(), dest: -1, ids, pattern: c[0], body: c[2], label, ty: Ty.Unit }
+  let s = traverse(cx, s, chain, [], sink, ids, base)?
+  unit_value(State { locals: s.locals[0..<base], ..s }, at)
+}
+
+fn fused(cx: Context, initial: State, id: Int, name: String, c: Array[Int]) -> Out {
+  let at = site(cx, id)
+  let ids = assigned(cx, initial, [])
+  let base = initial.locals.len()
+  let ty = mono.close(cx.p, inferred(cx, id)?, at)?
+  let (s, chain) = prepare(cx, initial, c[0], name == "count")?
+  if s.current < 0 {
+    return Ok((State { locals: s.locals[0..<base], ..s }, -1))
+  }
+  if name == "count" && chain.exact && chain.pure {
+    let int = types.Ty.TyInt
+    let (s, n) = prelude_apply(cx, s, at, "window_count", [int, int], [chain.first, chain.last], int)?
+    return Ok((State { locals: s.locals[0..<base], ..s }, n))
+  }
+  if name == "collect" && chain.kind == "range" && chain.shift < 0 && chain.stages.is_empty() {
+    let int = types.Ty.TyInt
+    let (s, items) = prelude_apply(cx, s, at, "window_items", [int, int], [chain.first, chain.last], types.Ty.TyArray(int))?
+    return Ok((State { locals: s.locals[0..<base], ..s }, items))
+  }
+  let mut s = s
+  let mut slot = -1
+  if name == "fold" {
+    let (next, init) = expr(cx, s, c[1])?
+    s = next
+    slot = s.locals.len()
+    if s.current >= 0 { s = stash(s, ty, init) }
+  }
+  let mut f = idle()
+  if c.len() > 1 && s.current >= 0 {
+    let (next, g) = callback(cx, s, c[c.len() - 1])?
+    s = next
+    f = g
+  }
+  if s.current < 0 {
+    return Ok((State { locals: s.locals[0..<base], ..s }, -1))
+  }
+  if name == "count" || name == "position" || name == "collect" {
+    let (next, start) = if name == "collect" { emit(cx, s, at, ty, Op.Array([]))? } else { number(s, at, 0) }
+    slot = s.locals.len()
+    s = stash(next, if name == "collect" { ty } else { Ty.Int }, start)
+  }
+  let mut dest = -1
+  if ["any", "all", "find", "find_map", "position", "first"].contains(name) {
+    dest = s.blocks.len()
+    s = cfg.join(s, at, Some(ty), ids)
+  }
+  let sink = Sink { name, at, call: f, slot, stop: s.loops.len(), dest, ids, pattern: -1, body: -1, label: "", ty }
+  s = traverse(cx, s, chain, [], sink, ids, base)?
+  let (end, v) = match name {
+    "count" | "collect" | "fold" => (s, s.locals[slot].value),
+    "for_each" => unit_value(s, at)?,
+    "any" | "all" => cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(name == "all"))),
+    _ => emit(cx, s, at, ty, Op.Variant(0, []))?,
+  }
+  if dest < 0 {
+    return Ok((State { locals: end.locals[0..<base], ..end }, v))
+  }
+  let end = cfg.enter(finish_with(end, sink, v), dest, ids, 1)
+  Ok((State { locals: end.locals[0..<base], ..end }, end.blocks[dest].params[0].id))
+}
+
 fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: String) -> Out {
   let source = cx.arena[c[1]]
   let extent = site(cx, c[1])
@@ -1052,6 +2268,9 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
   let chars = indexed || match source.kind {
     Syntax.Expr(ExprKind.Method(n)) if n.text == "chars" && bounds.len() == 1 => inferred(cx, bounds[0])? == types.Ty.TyString,
     _ => false,
+  }
+  if !range && !chars && fusible(cx, c[1], [c[1], c[2]]) {
+    return fused_for(cx, initial, at, c, label)
   }
   let (s, first, last, seq, item) = if chars {
     let (s, seq) = expr(cx, initial, bounds[0])?
@@ -1075,6 +2294,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
       types.Ty.TyArray(t) => t,
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
+      types.Ty.TyDeque(t) if cx.p.table.queues => t,
       types.Ty.TyMap(t, _) => t,
       _ => return Err(hir.reject(extent, "iterator")),
     }
@@ -1082,6 +2302,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
     let (s, seq) = match input {
       types.Ty.TyMap(_, _) => prelude_apply(cx, s, extent, "map_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TySet(_) => prelude_apply(cx, s, extent, "set_for_items", [input], [seq], types.Ty.TyArray(item))?,
+      types.Ty.TyDeque(_) => prelude_apply(cx, s, extent, "deque_for_items", [input], [seq], types.Ty.TyArray(item))?,
       _ => (s, seq),
     }
     let item = mono.close(cx.p, item, extent)?
@@ -1277,6 +2498,9 @@ fn method(cx: Context, s: State, receiver: types.Ty, name: String, wanted: Strin
     let f = cx.p.functions[m.source]
     let args = if m.owner == "" { [receiver] } else { types.parts(receiver) }
     if f.generics.len() != args.len() { continue }
+    if mono.oversized(args) {
+      return Err(hir.reject(at, "type limit"))
+    }
     let job = mono.Job { rows: [], declaration: None, lifted: None, source: m.source, args }
     for i in 0..<s.jobs.len() { if s.jobs[i] == job {
       return Ok((s, i))
@@ -1412,6 +2636,286 @@ fn prelude_method(t: types.Ty, member: String) -> String {
   (if kind == "Iterator" { "iter" } else { kind.to_lower() }) + "_" + member
 }
 
+// ---- order (ADRs 0104 and 0359)
+//
+// `value.cmp` compares a value by its structure: variants and fields in the
+// order of their declaration. That is the order of a derived `Ord`, but not
+// that of a handwritten one or of `order.Reverse`, and JavaScript values do
+// not keep the declaration order. The keys of `Map` and `Set` have an order
+// of their own: by the names of variants and fields, whatever `Ord` says.
+
+const REVERSE: String = "std.order.Reverse"
+
+// The variants of a nominal type or `Option` or `Result`, or the one
+// unnamed variant of a record, each with the names and types of its fields.
+fn members(p: hir.Package, t: types.Ty) -> Array[(String, Array[(String, types.Ty)])] {
+  match t {
+    types.Ty.TyOption(x) => [("None", []), ("Some", [("0", x)])],
+    types.Ty.TyResult(x, e) => [("Ok", [("0", x)]), ("Err", [("0", e)])],
+    types.Ty.TyNamed(q, args) => {
+      if let Some(r) = p.g.records.get(q) {
+        return [("", r.fields.iter().map(fn(f: resolve.FieldInfo) { (f.name, types.substitute(f.ty, r.generics, args)) }).collect())]
+      }
+      let mut out: Array[(String, Array[(String, types.Ty)])] = []
+      if let Some(e) = p.g.enums.get(q) {
+        for tag in e.tags {
+          let mut fields: Array[(String, types.Ty)] = []
+          for f in p.g.variants.get(q + "." + tag).unwrap().fields { fields = fields.push((fields.len().to_string(), types.substitute(f, e.generics, args))) }
+          // A name shared with another enum has the prefix `Enum@`.
+          out = out.push((tag.split("@").last().unwrap(), fields))
+        }
+      }
+      out
+    },
+    _ => [],
+  }
+}
+
+// A declared type at its own parameters.
+fn open_type(p: hir.Package, q: String) -> types.Ty {
+  let generics = match p.g.records.get(q) {
+    Some(r) => r.generics,
+    None => match p.g.enums.get(q) { Some(e) => e.generics, None => [] },
+  }
+  types.Ty.TyNamed(q, generics.iter().map(fn(g) { types.Ty.TyParam(g) }).collect())
+}
+
+fn nominal(p: hir.Package, t: types.Ty) -> Bool {
+  match t {
+    types.Ty.TyNamed(q, _) => q != types.TUPLE && (p.g.records.contains_key(q) || p.g.enums.contains_key(q)),
+    _ => false,
+  }
+}
+
+// Whether `found` holds for `t` or a type inside it. `found` looks only at
+// the declaration of a nominal type, so visit each declaration once, with its
+// parameters open, and the type arguments apart. The instances of a
+// polymorphically recursive type such as `Nest[Array[T]]` have no end.
+fn inside(p: hir.Package, t: types.Ty, seen: Set[String], found: fn(types.Ty) -> Bool) -> (Bool, Set[String]) {
+  let mut seen = seen
+  let mut next = types.parts(t)
+  match t {
+    types.Ty.TyNamed(q, _) if q != types.TUPLE => if !seen.contains(q) {
+      if found(t) {
+        return (true, seen)
+      }
+      seen = seen.insert(q)
+      for (_, fields) in members(p, open_type(p, q)) {
+        for (_, f) in fields { next = next.push(f) }
+      }
+    },
+    _ => if found(t) {
+      return (true, seen)
+    },
+  }
+  for x in next {
+    let (hit, more) = inside(p, x, seen, found)
+    if hit {
+      return (true, more)
+    }
+    seen = more
+  }
+  (false, seen)
+}
+
+// Whether the `Ord` impl of a nominal type is derived; none without an impl.
+fn derived_impl(p: hir.Package, t: types.Ty) -> Option[Bool] {
+  let owner = match t { types.Ty.TyNamed(q, _) if q != types.TUPLE => q, _ => return None }
+  for m in 0..<p.g.modules.len() {
+    for i in p.g.modules[m].program.impls {
+      if resolve.canonical(p.g, m, resolve.interface_name(i)) == "Ord" && resolve.canonical(p.g, m, resolve.head(i.target)) == owner {
+        return Some(i.derived)
+      }
+    }
+  }
+  None
+}
+
+fn handwritten_order(p: hir.Package, t: types.Ty) -> Bool { derived_impl(p, t) == Some(false) }
+
+// JavaScript generated from Core, whose values have no declaration order.
+fn unordered_values(p: hir.Package) -> Bool { !p.table.bootstrap && !p.table.native_user && !p.table.queues }
+
+fn structural_order(p: hir.Package, t: types.Ty) -> Bool {
+  let names = unordered_values(p)
+  !inside(p, t, Set.new(), fn(x: types.Ty) {
+    (match x { types.Ty.TyNamed(q, _) => q == REVERSE, _ => false }) || handwritten_order(p, x) || names && nominal(p, x)
+  }).0
+}
+
+fn ascending(names: Array[String]) -> Bool {
+  for i in 1..<names.len() { if names[i] < names[i - 1] {
+    return false
+  }
+  }
+  true
+}
+
+// The declaration order is also the key order when the names ascend. The
+// JavaScript runtime compares names itself.
+fn structural_key(p: hir.Package, t: types.Ty) -> Bool {
+  unordered_values(p) || !inside(p, t, Set.new(), fn(x: types.Ty) {
+    let vs = members(p, x)
+    !ascending(vs.iter().map(fn(v: (String, Array[(String, types.Ty)])) { v.0 }).collect()) || vs.iter().any(fn(v: (String, Array[(String, types.Ty)])) {
+      v.0 == "" && !ascending(v.1.iter().map(fn(f: (String, types.Ty)) { f.0 }).collect())
+    })
+  }).0
+}
+
+// Compare pairs from the left up to the first difference. The result joins
+// at the block `dest`.
+fn compare_pairs(cx: Context, initial: State, at: ir.Span, dest: Int, keys: Bool, pairs: Array[(types.Ty, Int, Int)]) -> Result[State, Problem] {
+  let mut s = initial
+  for (i, (t, a, b)) in pairs.iter().enumerate() {
+    let (next, d) = if keys { key_order(cx, s, at, t, [a, b])? } else { value_order(cx, s, at, t, [a, b])? }
+    if i + 1 == pairs.len() {
+      return Ok(cfg.finish(next, at, Exit.Jump(ir.Edge { target: dest, args: [d] })))
+    }
+    let (next, zero) = cfg.emit(next, at, Ty.Int, Op.Literal(Literal.Int(0)))
+    let (next, same) = cfg.emit(next, at, Ty.Bool, Op.Compare("eq", d, zero))
+    let more = next.blocks.len()
+    s = State { current: more, ..cfg.finish(cfg.block(next, at, []), at, Exit.Branch(same, cfg.plain(more), ir.Edge { target: dest, args: [d] })) }
+  }
+  let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+  Ok(cfg.finish(s, at, Exit.Jump(ir.Edge { target: dest, args: [zero] })))
+}
+
+// A block for the result of a comparison whose blocks follow.
+fn order_result(s: State, at: ir.Span) -> (State, Int) { (cfg.join(s, at, Some(Ty.Int), []), s.blocks.len()) }
+
+fn joined(s: State, dest: Int) -> (State, Int) { (State { current: dest, ..s }, s.blocks[dest].params[0].id) }
+
+fn tuple_pairs(cx: Context, s: State, at: ir.Span, fields: Array[(Int, types.Ty)], vs: Array[Int]) -> Result[(State, Array[(types.Ty, Int, Int)]), Problem] {
+  let mut s = s
+  let mut pairs: Array[(types.Ty, Int, Int)] = []
+  for (i, t) in fields {
+    let ty = mono.close(cx.p, t, at)?
+    let (next, a) = cfg.emit(s, at, ty, Op.Field(vs[0], i))
+    let (next, b) = cfg.emit(next, at, ty, Op.Field(vs[1], i))
+    s = next
+    pairs = pairs.push((t, a, b))
+  }
+  Ok((s, pairs))
+}
+
+// The order of `Ord`, as an Int below, equal to or above zero.
+fn value_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Out {
+  if structural_order(cx.p, t) {
+    return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+  }
+  match t {
+    types.Ty.TyNamed(q, args) if q == types.TUPLE => {
+      let (s, dest) = order_result(s, at)
+      let (s, pairs) = tuple_pairs(cx, s, at, args.iter().enumerate().collect(), vs)?
+      Ok(joined(compare_pairs(cx, s, at, dest, false, pairs)?, dest))
+    },
+    types.Ty.TyNamed(q, args) if q == REVERSE => {
+      let mut s = s
+      let mut inner: Array[Int] = []
+      for v in vs {
+        let next = s.blocks.len()
+        s = cfg.finish(cfg.join(s, at, Some(mono.close(cx.p, args[0], at)?), []), at, Exit.Switch(v, [ir.SwitchCase { variant: 0, edge: cfg.plain(next) }], None))
+        s = State { current: next, ..s }
+        inner = inner.push(s.blocks[next].params[0].id)
+      }
+      value_order(cx, s, at, args[0], [inner[1], inner[0]])
+    },
+    types.Ty.TyArray(_) | types.Ty.TyOption(_) => prelude_apply(cx, s, at, types.head(t).to_lower() + "_order", [t, t], vs, types.Ty.TyInt),
+    _ if handwritten_order(cx.p, t) => {
+      let (next, index) = method(cx, s, t, "cmp", "Ord", at)?
+      emit(cx, next, at, Ty.Int, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+    },
+    // The nodes of a derived `cmp` share one span and thus one type, so
+    // compare the fields here instead of lowering that body.
+    _ => prelude_apply(cx, s, at, "derived_order", [t, t], vs, types.Ty.TyInt),
+  }
+}
+
+// The order of `Map` and `Set` keys (ADR 0104). The prelude function has one
+// instance for each type, which ends the expansion of a recursive type.
+fn key_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Out {
+  if structural_key(cx.p, t) {
+    return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+  }
+  prelude_apply(cx, s, at, "canonical_key_order", [t, t], vs, types.Ty.TyInt)
+}
+
+// The body of an instance of `canonical_key_order` or, without `keys`, of
+// `derived_order`.
+fn expand_order(cx: Context, s: State, at: ir.Span, keys: Bool, t: types.Ty, vs: Array[Int]) -> Out {
+  if keys && structural_key(cx.p, t) {
+    return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+  }
+  if let types.Ty.TyArray(_) = t {
+    return prelude_apply(cx, s, at, "array_key_order", [t, t], vs, types.Ty.TyInt)
+  }
+  let (s, dest) = order_result(s, at)
+  if let types.Ty.TyNamed(q, args) = t {
+    if q == types.TUPLE {
+      let (s, pairs) = tuple_pairs(cx, s, at, args.iter().enumerate().collect(), vs)?
+      return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs)?, dest))
+    }
+  }
+  let variants = members(cx.p, t)
+  if variants.len() == 1 && variants[0].0 == "" {
+    let fields = variants[0].1.iter().enumerate().collect()
+    let fields = if keys { fields.sort_by_key(fn(f: (Int, (String, types.Ty))) { f.1.0 }) } else { fields }
+    let (s, pairs) = tuple_pairs(cx, s, at, fields.iter().map(fn(f: (Int, (String, types.Ty))) { (f.0, f.1.1) }).collect(), vs)?
+    return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs)?, dest))
+  }
+  // Compare the ranks of the two variants, then the payloads of one.
+  let names = variants.iter().map(fn(v: (String, Array[(String, types.Ty)])) { v.0 }).collect()
+  let ranked = if keys { names.sorted() } else { names }
+  let mut s = s
+  let mut ranks: Array[Int] = []
+  for v in vs {
+    let (next, rank) = order_result(s, at)
+    let mut cases: Array[ir.SwitchCase] = []
+    let mut arms: Array[State] = []
+    let start = next.current
+    s = next
+    for (i, (name, fields)) in variants.iter().enumerate() {
+      let arm = s.blocks.len()
+      cases = cases.push(ir.SwitchCase { variant: i, edge: cfg.plain(arm) })
+      let (opened, _) = payload(cx, s, at, fields)?
+      let (filled, n) = cfg.emit(State { current: arm, ..opened }, at, Ty.Int, Op.Literal(Literal.Int(ranked.index_of(name).unwrap())))
+      s = cfg.finish(filled, at, Exit.Jump(ir.Edge { target: rank, args: [n] }))
+    }
+    s = cfg.finish(State { current: start, ..s }, at, Exit.Switch(v, cases, None))
+    let (next, n) = joined(s, rank)
+    s = next
+    ranks = ranks.push(n)
+  }
+  let (s1, d) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", ranks))?
+  let (s1, zero) = cfg.emit(s1, at, Ty.Int, Op.Literal(Literal.Int(0)))
+  let (s1, same) = cfg.emit(s1, at, Ty.Bool, Op.Compare("eq", d, zero))
+  let start = s1.blocks.len()
+  s = cfg.finish(cfg.block(s1, at, []), at, Exit.Branch(same, cfg.plain(start), ir.Edge { target: dest, args: [d] }))
+  let mut cases: Array[ir.SwitchCase] = []
+  for (i, (_, fields)) in variants.iter().enumerate() {
+    if fields.is_empty() { continue }
+    let left = s.blocks.len()
+    let (opened, xs) = payload(cx, s, at, fields)?
+    let (opened, ys) = payload(cx, opened, at, fields)?
+    let rest = if variants.len() == 1 { None } else { Some(ir.Edge { target: dest, args: [zero] }) }
+    s = cfg.finish(State { current: left, ..opened }, at, Exit.Switch(vs[1], [ir.SwitchCase { variant: i, edge: cfg.plain(left + 1) }], rest))
+    let mut pairs: Array[(types.Ty, Int, Int)] = []
+    for j in 0..<fields.len() { pairs = pairs.push((fields[j].1, xs[j], ys[j])) }
+    s = compare_pairs(cx, State { current: left + 1, ..s }, at, dest, keys, pairs)?
+    cases = cases.push(ir.SwitchCase { variant: i, edge: cfg.plain(left) })
+  }
+  let rest = if cases.len() == variants.len() { None } else { Some(ir.Edge { target: dest, args: [zero] }) }
+  let end = if cases.is_empty() { Exit.Jump(ir.Edge { target: dest, args: [zero] }) } else { Exit.Switch(vs[0], cases, rest) }
+  Ok(joined(cfg.finish(State { current: start, ..s }, at, end), dest))
+}
+
+// A block that receives the fields of a variant.
+fn payload(cx: Context, s: State, at: ir.Span, fields: Array[(String, types.Ty)]) -> Result[(State, Array[Int]), Problem] {
+  let mut params: Array[ir.Definition] = []
+  for (_, t) in fields { params = params.push(ir.Definition { id: s.next + params.len(), ty: mono.close(cx.p, t, at)?, span: at }) }
+  Ok((cfg.block(s, at, params), params.iter().map(fn(d: ir.Definition) { d.id }).collect()))
+}
+
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
   cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && cx.p.g.functions.contains_key("<prelude>." + prelude_method(t, member))
 }
@@ -1494,6 +2998,185 @@ pub const FORMAT_PRELUDE: String = r"""
     }
     padding + s
   }
+
+  // Separate the integer digits into groups of three. NaN, infinities and
+  // exponent forms have no plain integer part and stay as they are.
+  pub fn format_group(s: String) -> String {
+    let end = s.byte_len()
+    let start = if end > 0 && intrinsic_str_byte(s, 0) == 45 { 1 } else { 0 }
+    let mut stop = start
+    while stop < end && intrinsic_str_byte(s, stop) >= 48 && intrinsic_str_byte(s, stop) <= 57 { stop += 1 }
+    if stop - start <= 3 || stop < end && intrinsic_str_byte(s, stop) != 46 { return s }
+    let mut at = start + (stop - start - 1) % 3 + 1
+    let mut out = intrinsic_str_bytes(s, 0, at)
+    while at < stop {
+      out = out + "," + intrinsic_str_bytes(s, at, at + 3)
+      at += 3
+    }
+    out + intrinsic_str_bytes(s, stop, end)
+  }
+
+  pub fn intrinsic_f64_bits(x: F64) -> Int { 0 }
+
+  // IEEE 754 totalOrder. Negative values order backwards by their size.
+  pub fn total_order(x: F64, y: F64) -> Int {
+    let a = intrinsic_f64_bits(x)
+    let b = intrinsic_f64_bits(y)
+    let left = if a < 0 { Int.MIN + (Int.MAX - (a - Int.MIN)) } else { a }
+    let right = if b < 0 { Int.MIN + (Int.MAX - (b - Int.MIN)) } else { b }
+    if left < right { -1 } else if left > right { 1 } else { 0 }
+  }
+
+  // Natural numbers with nine decimal digits in each item, lowest first.
+  fn format_times(xs: Array[Int], by: Int) -> Array[Int] {
+    let mut out: Array[Int] = []
+    let mut carry = 0
+    for x in xs {
+      let n = x * by + carry
+      out = out.push(n % 1000000000)
+      carry = n / 1000000000
+    }
+    if carry > 0 { out.push(carry) } else { out }
+  }
+
+  // The remainder of the division follows the quotient.
+  fn format_over(xs: Array[Int], by: Int) -> Array[Int] {
+    let mut out = xs
+    let mut rest = 0
+    let mut i = xs.len() - 1
+    while i >= 0 {
+      let n = rest * 1000000000 + xs[i]
+      out[i] = n / by
+      rest = n % by
+      i -= 1
+    }
+    out.push(rest)
+  }
+
+  // Round the exact binary value to `digits` places, ties to even, as the
+  // hosts with a formatter of their own do. WASI has none.
+  pub fn format_fixed(x: F64, digits: Int) -> String {
+    if x.is_nan() { return "NaN" }
+    let bits = intrinsic_f64_bits(x)
+    let sign = if bits < 0 { "-" } else { "" }
+    if !x.is_finite() { return sign + "inf" }
+    let size = if bits < 0 { bits - Int.MIN } else { bits }
+    let biased = size / 4503599627370496
+    let mantissa = size % 4503599627370496 + (if biased > 0 { 4503599627370496 } else { 0 })
+    let mut power = (if biased > 0 { biased } else { 1 }) - 1075
+    let mut xs = [mantissa % 1000000000, mantissa / 1000000000]
+    for i in 0..<digits { xs = format_times(xs, 10) }
+    while power > 0 {
+      let step = if power > 29 { 29 } else { power }
+      xs = format_times(xs, intrinsic_int_shl(1, step))
+      power -= step
+    }
+    let mut below = false
+    while power < 0 {
+      let step = if power < -30 { 29 } else if power < -1 { -1 - power } else { 1 }
+      let parts = format_over(xs, intrinsic_int_shl(1, step))
+      let n = parts.len() - 1
+      let rest = parts[n]
+      xs = []
+      for i in 0..<n { xs = xs.push(parts[i]) }
+      power += step
+      if power < 0 {
+        below = below || rest > 0
+      } else if rest > 0 && (below || xs[0] % 2 == 1) {
+        let mut i = 0
+        while i < n && xs[i] == 999999999 {
+          xs[i] = 0
+          i += 1
+        }
+        if i < n { xs[i] = xs[i] + 1 } else { xs = xs.push(1) }
+      }
+    }
+    let mut text = ""
+    for part in xs { text = format_zero(intrinsic_value_text(part), 9) + text }
+    text = format_zero(text, digits + 1)
+    let end = text.byte_len()
+    let mut start = 0
+    while start < end - digits - 1 && intrinsic_str_byte(text, start) == 48 { start += 1 }
+    let whole = intrinsic_str_bytes(text, start, end - digits)
+    if digits == 0 { return sign + whole }
+    sign + whole + "." + intrinsic_str_bytes(text, end - digits, end)
+  }
+
+  // `scale * 2^shift` times 5^-shift for a negative shift: every decimal
+  // digit of the value without its point.
+  fn format_exact(scale: Int, shift: Int) -> String {
+    let mut xs = [scale % 1000000000, scale / 1000000000]
+    let mut left = if shift < 0 { -shift } else { shift }
+    while left > 0 {
+      let step = if left > 12 { 12 } else { left }
+      let mut by = 1
+      for _ in 0..<step { by = by * (if shift < 0 { 5 } else { 2 }) }
+      xs = format_times(xs, by)
+      left -= step
+    }
+    let mut text = ""
+    for x in xs { text = format_zero(intrinsic_value_text(x), 9) + text }
+    text
+  }
+
+  // Whether every digit from `at` on is zero.
+  fn format_zeros(s: String, at: Int) -> Bool {
+    for i in at..<s.byte_len() { if intrinsic_str_byte(s, i) != 48 { return false } }
+    true
+  }
+
+  // The shortest decimal that reads back as `x`, and of those the closest,
+  // without an exponent: `value.text` of the hosts with a formatter of their
+  // own. WASI's stops after 16 digits. The decimals that read back as `x` lie
+  // between the middles of `x` and its neighbours, which count when the
+  // mantissa is even.
+  pub fn format_shortest(x: F64) -> String {
+    if x.is_nan() { return "NaN" }
+    let bits = intrinsic_f64_bits(x)
+    let sign = if bits < 0 { "-" } else { "" }
+    if !x.is_finite() { return sign + "inf" }
+    let size = if bits < 0 { bits - Int.MIN } else { bits }
+    if size == 0 { return sign + "0" }
+    let biased = size / 4503599627370496
+    let fraction = size % 4503599627370496
+    let mantissa = fraction + (if biased > 0 { 4503599627370496 } else { 0 })
+    let shift = (if biased > 0 { biased } else { 1 }) - 1077
+    let exact = format_exact(4 * mantissa, shift)
+    let high = format_exact(4 * mantissa + 2, shift)
+    let low = format_exact(4 * mantissa - (if fraction == 0 && biased > 1 { 1 } else { 2 }), shift)
+    // The same scale, so the same length after padding.
+    let end = high.byte_len()
+    let exact = format_zero(exact, end)
+    let low = format_zero(low, end)
+    let even = mantissa % 2 == 0
+    let mut i = 0
+    while intrinsic_str_byte(high, i) == 48 { i += 1 }
+    let mut a = 0
+    let mut v = 0
+    let mut b = 0
+    let mut digits = 0
+    while digits == 0 {
+      a = a * 10 + intrinsic_str_byte(low, i) - 48
+      v = v * 10 + intrinsic_str_byte(exact, i) - 48
+      b = b * 10 + intrinsic_str_byte(high, i) - 48
+      i += 1
+      let down = v > a || v == a && even && format_zeros(low, i)
+      let up = v + 1 < b || v + 1 == b && (even || !format_zeros(high, i))
+      let closer = i < end && intrinsic_str_byte(exact, i) >= 53
+      if up && (!down || closer) { digits = v + 1 } else if down { digits = v }
+    }
+    // `places` digits follow the point, or `-places` zeros the number.
+    let mut places = i - end - (if shift < 0 { shift } else { 0 })
+    while digits % 10 == 0 {
+      digits = digits / 10
+      places -= 1
+    }
+    let text = intrinsic_value_text(digits)
+    if places <= 0 { return sign + text + format_zero("", -places) }
+    let text = format_zero(text, places + 1)
+    let point = text.byte_len() - places
+    sign + intrinsic_str_bytes(text, 0, point) + "." + intrinsic_str_bytes(text, point, point + places)
+  }
   """
 
 fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
@@ -1502,40 +3185,73 @@ fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
   emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [bits]))
 }
 
-fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) -> Out {
+fn fixed_text(cx: Context, s: State, at: ir.Span, vs: Array[Int]) -> Out {
+  if !cx.p.table.soft_fixed {
+    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", vs))
+  }
+  if !cx.p.by_name.contains_key("<prelude>.format_fixed") {
+    return Err(hir.reject(at, "method to_fixed"))
+  }
+  prelude_apply(cx, s, at, "format_fixed", [types.Ty.TyF64, types.Ty.TyInt], vs, types.Ty.TyString)
+}
+
+fn shortest_text(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty) -> Out {
+  if t == types.Ty.TyF64 && cx.p.table.soft_fixed {
+    return prelude_apply(cx, s, at, "format_shortest", [t], [value], types.Ty.TyString)
+  }
+  emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
+}
+
+fn render_field(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty, spec: String) -> Out {
   if spec == "" {
     return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
   }
-  if spec.starts_with(".") {
-    let digits = spec[1..<spec.len()].replace("f", "").to_int().unwrap()
-    let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
-    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", [value, n]))
-  }
-  if !cx.p.table.ids.contains_key("<prelude>.WgOr") {
+  let f = lexer.format_spec(spec).unwrap()
+  let padded = f.width > 0 || f.zero
+  if (padded || f.group || f.radix != "") && !cx.p.table.ids.contains_key("<prelude>.WgOr") {
     return Err(hir.reject(at, "method to_string_radix or padding"))
   }
-  let radix = match spec { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
+  let radix = match f.radix { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
   if radix != 0 {
     let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(radix)))
     let (s, text) = prelude_apply(cx, s, at, "int_to_string_radix", [types.Ty.TyInt, types.Ty.TyInt], [value, n], types.Ty.TyString)?
-    if spec == "X" {
+    if f.radix == "X" {
       return emit(cx, s, at, Ty.String, Op.Intrinsic("str.upper", [text]))
     }
     return Ok((s, text))
   }
-  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
-  let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))?
-  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(width)))
-  if spec.starts_with("0") && cx.p.by_name.contains_key("<prelude>.format_zero") {
+  let (s, text) = match f.precision {
+    Some(digits) => {
+      let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
+      fixed_text(cx, s, at, [value, n])?
+    },
+    None => shortest_text(cx, s, at, value, t)?,
+  }
+  let (s, text) = if f.group {
+    prelude_apply(cx, s, at, "format_group", [types.Ty.TyString], [text], types.Ty.TyString)?
+  } else { (s, text) }
+  if !padded {
+    return Ok((s, text))
+  }
+  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(f.width)))
+  if f.zero && cx.p.by_name.contains_key("<prelude>.format_zero") {
     return prelude_apply(cx, s, at, "format_zero", [types.Ty.TyString, types.Ty.TyInt], [text, n], types.Ty.TyString)
   }
-  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if spec.starts_with("0") { 48 } else { 32 })))
-  let method = if spec.starts_with("<") { "string_pad_end" } else { "string_pad_start" }
+  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if f.zero { 48 } else { 32 })))
+  let method = if f.left { "string_pad_end" } else { "string_pad_start" }
   prelude_apply(cx, s, at, method, [types.Ty.TyString, types.Ty.TyInt, types.Ty.TyChar], [text, n, fill], types.Ty.TyString)
 }
 
+// Append to an accumulated text. A negative id is the empty prefix, which
+// needs no value and no copy.
+fn append_text(cx: Context, s: State, at: ir.Span, out: Int, value: Int) -> Out {
+  if out < 0 { Ok((s, value)) } else { emit(cx, s, at, Ty.String, Op.Concat(out, value)) }
+}
+
 // Arguments are already SSA values. Repeated positional placeholders
-// must not re-evaluate them.
+// must not re-evaluate them. A leading String argument is the accumulator
+// itself, so `s = f"{s}{x}"` has the same Concat chain as `s = s + x` and
+// its last use appends in place (ADR 0354).
 fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let text = match cx.arena[cx.arena[id].children[0]].kind {
@@ -1543,9 +3259,8 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
     _ => return Err(hir.reject(at, "format template")),
   }
   let chars = text.chars().collect()
-  let (start, empty) = cfg.emit(initial, at, Ty.String, Op.Text(""))
-  let mut s = start
-  let mut out = empty
+  let mut s = initial
+  let mut out = -1
   let mut part = ""
   let mut i = 0
   let mut next_arg = 1
@@ -1571,23 +3286,33 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
       }
       if digits == "" { next_arg += 1 }
       i += 1
-      let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
-      let (b, prefix) = emit(cx, a, at, Ty.String, Op.Concat(out, literal))?
-      let (d, arg) = if spec == "?" {
-        prelude_apply(cx, b, at, "format_debug", [inferred(cx, cx.arena[id].children[index])?], [vs[index]], types.Ty.TyString)?
-      } else if cx.p.table.library && spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyFixed("U64") {
-        unsigned_text(cx, b, at, vs[index])?
-      } else if spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyNamed("std.octets.Bytes", []) {
-        dispatch(cx, b, types.Ty.TyNamed("std.octets.Bytes", []), "render", [vs[index]], Ty.String, at)?
-      } else { render_field(cx, b, at, vs[index], spec)? }
-      let (e, value) = emit(cx, d, at, Ty.String, Op.Concat(prefix, arg))?
+      if part != "" {
+        let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
+        let (b, prefix) = append_text(cx, a, at, out, literal)?
+        s = b
+        out = prefix
+        part = ""
+      }
+      let t = inferred(cx, cx.arena[id].children[index])?
+      let (d, arg) = if spec == "" && t == types.Ty.TyString {
+        (s, vs[index])
+      } else if spec == "?" {
+        prelude_apply(cx, s, at, "format_debug", [t], [vs[index]], types.Ty.TyString)?
+      } else if cx.p.table.library && spec == "" && t == types.Ty.TyFixed("U64") {
+        unsigned_text(cx, s, at, vs[index])?
+      } else if spec == "" && t == types.Ty.TyNamed("std.octets.Bytes", []) {
+        dispatch(cx, s, types.Ty.TyNamed("std.octets.Bytes", []), "render", [vs[index]], Ty.String, at)?
+      } else { render_field(cx, s, at, vs[index], t, spec)? }
+      let (e, value) = append_text(cx, d, at, out, arg)?
       out = value
       s = e
-      part = ""
     } else { part += c.to_string() }
   }
+  if part == "" && out >= 0 {
+    return Ok((s, out))
+  }
   let (end, suffix) = cfg.emit(s, at, Ty.String, Op.Text(part))
-  emit(cx, end, at, Ty.String, Op.Concat(out, suffix))
+  append_text(cx, end, at, out, suffix)
 }
 
 fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
@@ -1703,6 +3428,23 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     if f.name.starts_with("<prelude>.intrinsic_") {
       let raw = f.function.signature.name.text
       if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
+        if raw == "intrinsic_f64_fixed" {
+          return fixed_text(cx, s, at, vs)
+        }
+        if raw == "intrinsic_value_cmp" {
+          let t = inferred(cx, cx.arena[id].children[0])?
+          if cx.p.functions[cx.source].name == "<prelude>.derived_order" {
+            return expand_order(cx, s, at, false, t, vs)
+          }
+          return value_order(cx, s, at, t, vs)
+        }
+        if raw == "intrinsic_value_key" {
+          let t = inferred(cx, cx.arena[id].children[0])?
+          if cx.p.functions[cx.source].name == "<prelude>.canonical_key_order" {
+            return expand_order(cx, s, at, true, t, vs)
+          }
+          return key_order(cx, s, at, t, vs)
+        }
         return emit(cx, s, at, ty, Op.Intrinsic(group + "." + member, vs))
       }
     }
@@ -1845,7 +3587,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
           return prelude_call(cx, s, id, cx.arena[id].children, "binaryheap_" + member, vs)
         }
       }
-      if ["Map", "Set", "Array", "Char", "String", "Int"].contains(owner) {
+      if ["Map", "Set", "Deque", "Array", "Char", "String", "Int"].contains(owner) {
         return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
     }
@@ -2799,7 +4541,7 @@ fn sync_kind(name: String) -> String {
 // The built-in operation or combinator of a task expression.
 fn task_name(cx: Context, id: Int) -> String {
   match cx.arena[id].kind {
-    Syntax.Expr(ExprKind.Call(n)) if cx.p.table.native_user && (sync_kind(n.text) != "" || async_sm.SUSPENDING.contains(n.text)) => n.text,
+    Syntax.Expr(ExprKind.Call(n)) if cx.p.table.native_user && (sync_kind(n.text) != "" || async_sm.SUSPENDING.contains(n.text) || async_sm.NETWORK.contains(n.text)) => n.text,
     _ => "",
   }
 }
@@ -2830,6 +4572,9 @@ fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Opt
 
 fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Out {
   let name = task_name(cx, id)
+  if async_sm.NETWORK.contains(name) {
+    return network(cx, initial, id, name, output, at)
+  }
   let nested = cx.p.table.native_user && name == "" && framed(cx, initial, id, at)
   if !nested && !async_sm.SUSPENDING.contains(name) {
     return await_direct(cx, initial, id, name, output, at)
@@ -2879,6 +4624,10 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
       return expr(cx, initial, id)
     },
     _ => return Err(hir.reject(at, "non-sequential await")),
+  }
+  // The checker types what a replacement runs as a task, not as a value.
+  if infer.WRAPPERS.contains(n.text) && callee(cx, n) == None {
+    return Err(hir.reject(at, "async operation " + n.text))
   }
   if let Some(source) = callee(cx, n) {
     if !cx.p.functions[source].function.extern_c {
@@ -3010,6 +4759,14 @@ const BLOCKED: Int = -2
 // Perform `name` until it no longer blocks. Returns its status and the
 // arguments, whose values a suspension replaces.
 fn blocking(cx: Context, co: Coro, initial: State, at: ir.Span, name: String, vs: Array[Int], tys: Array[Ty]) -> Result[(State, Int, Array[Int]), Problem] {
+  let (s, head, args) = retry(initial, at, vs, tys)
+  let (s, status) = perform(cx, s, at, name, args, Ty.Int)?
+  let s = again(cx, co, s, at, status, head, initial)?
+  Ok((s, status, args))
+}
+
+// Enter a block that a suspension jumps back to, with the arguments in it.
+fn retry(initial: State, at: ir.Span, vs: Array[Int], tys: Array[Ty]) -> (State, Int, Array[Int]) {
   let mut s = initial
   for i in 0..<vs.len() { s = hide(s, ARGUMENT - i, tys[i], vs[i]) }
   let ids = cfg.carried(s)
@@ -3019,12 +4776,17 @@ fn blocking(cx: Context, co: Coro, initial: State, at: ir.Span, name: String, vs
   s = cfg.enter(s, head, ids, 0)
   let mut args: Array[Int] = []
   for i in 0..<vs.len() { args = args.push(get_local(s, ARGUMENT - i)) }
-  let (s, status) = perform(cx, s, at, name, args, Ty.Int)?
+  (s, head, args)
+}
+
+// Suspend while `status` says so, then go back to `head`.
+fn again(cx: Context, co: Coro, s: State, at: ir.Span, status: Int, head: Int, initial: State) -> Result[State, Problem] {
+  let ids = cfg.carried(s)
   let (s, blocked) = equals(s, at, status, BLOCKED)
   let (x, next) = when(s, at, blocked)
   let x = pause(cx, co, x, at, None)?
   let x = cfg.finish(x, at, Exit.Jump(cfg.edge(x, head, [], ids)))
-  Ok((State { current: next, locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..x }, status, args))
+  Ok(State { current: next, locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..x })
 }
 
 // The Core type of a lowered argument.
@@ -3038,19 +4800,51 @@ fn value_ty(cx: Context, id: Int) -> Result[Ty, Problem] {
 
 fn arguments(t: Ty) -> Array[Ty] { match t { Ty.Adt(_, ts) => ts, _ => [] } }
 
-fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.Ty, at: ir.Span) -> Out {
+// The arguments of a built-in operation. The state ends if one diverges.
+fn evaluate(cx: Context, initial: State, id: Int) -> Result[(State, Array[Int], Array[Ty]), Problem] {
   let mut s = initial
   let mut vs: Array[Int] = []
   let mut tys: Array[Ty] = []
   for arg in async_sm.values(cx.arena, id) {
     let (next, v) = expr(cx, s, arg)?
-    if next.current < 0 {
-      return Ok((next, -1))
-    }
     s = next
+    if s.current < 0 { break }
     vs = vs.push(v)
     tys = tys.push(value_ty(cx, arg)?)
   }
+  Ok((s, vs, tys))
+}
+
+// A network operation (ADR 0349). Its result is a value, so a wait is told
+// apart by a second call: `Task.suspend` lets the operation answer without a
+// result, and `Task.blocked` says whether it did. Performed again when the
+// task resumes, it continues where it was.
+fn network(cx: Context, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
+  let (s, vs, tys) = evaluate(cx, initial, id)?
+  if s.current < 0 {
+    return Ok((s, -1))
+  }
+  let ty = mono.close(cx.p, output, at)?
+  let co = match cx.co {
+    Some(co) if co.gen.is_none() && !cx.cleanup => co,
+    _ => return perform(cx, s, at, name, vs, ty),
+  }
+  let (s, head, args) = retry(s, at, vs, tys)
+  let (s, _) = perform(cx, s, at, "Task.suspend", [], Ty.Unit)?
+  let (s, value) = perform(cx, s, at, name, args, ty)?
+  let (s, status) = perform(cx, s, at, "Task.blocked", [], Ty.Int)?
+  let s = again(cx, co, s, at, status, head, initial)?
+  Ok((s, value))
+}
+
+fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.Ty, at: ir.Span) -> Out {
+  let (start, inputs, input_tys) = evaluate(cx, initial, id)?
+  if start.current < 0 {
+    return Ok((start, -1))
+  }
+  let mut s = start
+  let mut vs = inputs
+  let mut tys = input_tys
   let mut name = written
   if name == "Channel.select" {
     let (next, zero) = int_value(s, at, 0)
@@ -3136,7 +4930,7 @@ fn event(cx: Context, s: State, at: ir.Span, status: Int, handle: Int, ty: Ty) -
 // The tasks among the arguments of a combinator, in order.
 fn tasks(cx: Context, id: Int, name: String) -> Array[Int] {
   let args = async_sm.values(cx.arena, id)
-  if name == "Task.timeout" || name.ends_with(".with") && !typed_mutex(cx, args[0]) {
+  if name == "Task.timeout" || name == "Http.while_open" || name.ends_with(".with") && !typed_mutex(cx, args[0]) {
     return [args[1]]
   }
   if name == "Task.join" && args.len() == 1 && cx.arena[args[0]].kind == Syntax.Expr(ExprKind.Array) {
@@ -3276,7 +5070,8 @@ fn group(cx: Context, co: Coro, initial: State, id: Int, name: String, output: t
   if name == "Task.all" {
     return all(cx, co, initial, id, args, output)
   }
-  let guarded = name.ends_with(".with")
+  let open = name == "Http.while_open"
+  let guarded = name.ends_with(".with") || open
   let nested = tasks(cx, id, name)
   let mut s = initial
   let mut x = -1
@@ -3305,8 +5100,9 @@ fn group(cx: Context, co: Coro, initial: State, id: Int, name: String, output: t
   for c in cs { s = spawn(cx, s, at, c)? }
   let (s, zero) = int_value(s, at, 0)
   if guarded {
-    let (s, status, _) = blocking(cx, co, s, at, "Task.guard", [x], [value_ty(cx, args[0])?])?
-    // Waiting for a lock that no task can release fails.
+    let (s, status, _) = blocking(cx, co, s, at, if open { "Task.until" } else { "Task.guard" }, [x], [value_ty(cx, args[0])?])?
+    // Waiting for a lock that no task can release fails, and so does a
+    // task whose server closed.
     let (s, m) = fallible(cx, s, at, status, ty)?
     let (s, zero) = int_value(s, at, 0)
     let (s, v) = take(cx, s, at, cs[0], zero)?
@@ -3798,6 +5594,11 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
 }
 
 fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
+  if let Some((given, value)) = cx.given {
+    if given == id {
+      return Ok((initial, value))
+    }
+  }
   let e = cx.arena[id]
   let c = e.children
   let at = site(cx, id)
@@ -3809,6 +5610,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Method(n) if resolve.parallel_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Method(ast.Name { text: "par_" + n.text, ..n }), c[1..<c.len()]),
     ExprKind.Method(n) if n.text == "default" && c.len() == 1 && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) => (ExprKind.Call(ast.Name { text: "@default", ..n }), []),
     _ => (k, c),
+  }
+  match k {
+    ExprKind.Method(n) if terminal(cx, id, n, c) => return fused(cx, initial, id, n.text, c),
+    ExprKind.Field(_) => if let Some(i) = component(cx, initial, id) {
+      return solid(cx, initial, at, bound_item(initial, i))
+    },
+    _ => {},
   }
   match k {
     ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.native_user) => return awaited(cx, initial, id, c[0]),
@@ -3948,6 +5756,23 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Break => return transfer(cx, initial, at, "", true, c),
     ExprKind.Continue => return transfer(cx, initial, at, "", false, c),
     ExprKind.LabeledExit(op, label) => return transfer(cx, initial, at, label, op == "break", c),
+    // `panic`, `todo` and `unreachable` raise SHK-R012 and produce no value.
+    ExprKind.Call(n) if ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+      let (s, prefix) = cfg.emit(initial, at, Ty.String, Op.Text(match n.text {
+        "panic" => "SHK-R012 ",
+        "todo" => "SHK-R012 not yet implemented",
+        _ => "SHK-R012 entered unreachable code",
+      }))
+      let (s, text) = if c.is_empty() { (s, prefix) } else {
+        let (s, message) = expr(cx, s, c[0])?
+        if s.current < 0 {
+          return Ok((s, -1))
+        }
+        emit(cx, s, at, Ty.String, Op.Concat(prefix, message))?
+      }
+      let (s, _) = emit(cx, s, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
+      return Ok((cfg.finish(s, at, Exit.Trap("SHK-R012", "computed")), -1))
+    },
     _ => (),
   }
   let mut s = initial
@@ -4188,7 +6013,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       // without adding an instruction to the Core wire protocol.
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyNarrow("F32") => Op.Intrinsic("f64.to_f32", vs),
       "to_f64" if cx.p.table.library && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
+      "sort_by" if cx.p.table.native_user && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, "sort_between", vs),
       _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
+      // A JavaScript number has no stable NaN sign, which this order needs.
+      "total_cmp" if (cx.p.table.native_user || cx.p.table.queues) && cx.p.by_name.contains_key("<prelude>.total_order") && inferred(cx, c[0])? == types.Ty.TyF64 => {
+        return prelude_apply(cx, s, at, "total_order", [types.Ty.TyF64, types.Ty.TyF64], vs, types.Ty.TyInt)
+      },
+      "cmp" if vs.len() == 2 && (!nominal(cx.p, inferred(cx, c[0])?) || derived_impl(cx.p, inferred(cx, c[0])?) == Some(true)) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       "slice" if vs.len() == 3 => return slice_value(cx, s, at, t, vs),
       "as_slice" | "as_view" => {
         let (next, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
@@ -4260,6 +6091,9 @@ fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool,
       if frame.result.is_some() { args = [value] }
     }
     s = unwind(cx, s, frame.depth, false)?
+    if s.current < 0 {
+      return Ok((s, -1))
+    }
     if stop && frame.done < 0 {
       let mut loops = s.loops
       loops[k] = cfg.LoopFrame { done: s.blocks.len(), ..frame }
@@ -4288,7 +6122,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let names = mono.parameters(f)
   let result = mono.close(p, types.substitute(f.result, names, job.args), at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
-  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names, args: job.args, co: None, plan, row: ir.pure(), held: false }
+  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names, args: job.args, co: None, plan, row: ir.pure(), held: false, given: None, cleanup: false }
   let mut marker = 0
   let mut owner = index
   if let Some(info) = job.lifted {
@@ -4328,6 +6162,16 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
       dump.ty(params[0].ty) + "." + method.member
     } else { f.name }
   } else if shapes.single_file(p.g, file) { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
+  // Native replaces these functions by a table or a sort that compares in the
+  // order of declaration. Another name keeps the portable body for keys that
+  // need the order of their names, and for elements with an `Ord` of their own.
+  let portable = match f.name {
+    "<prelude>.tree_put" | "<prelude>.tree_get" | "<prelude>.tree_remove" | "<prelude>.map_get" => !structural_key(p, job.args[0]),
+    "<prelude>.array_sorted" => !structural_order(p, job.args[0]),
+    "<prelude>.sort_keyed" => !structural_order(p, job.args[1]),
+    _ => false,
+  }
+  let name = if portable { name + "_named" } else { name }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, job.rows, at)? }
   let cx = Context { row: signature.row, ..cx }
   let mut tys: Array[Ty] = []

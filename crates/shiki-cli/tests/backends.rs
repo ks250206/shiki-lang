@@ -45,23 +45,22 @@ fn standard_library_limits_point_at_the_callers_code() {
     )
     .unwrap();
     let root = dir.path().to_str().unwrap();
-    for target in ["native", "wasm"] {
-        let out = cli(&["build", root, "--target", target, "--format", "json"]);
-        assert!(!out.status.success());
-        let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(d["code"], "SHK-B001", "{d}");
-        assert_eq!(
-            d["message"],
-            "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
-            "{d}"
-        );
-        assert_eq!(
-            d["span"]["file"],
-            main.canonicalize().unwrap().to_str().unwrap(),
-            "{d}"
-        );
-        assert_eq!(d["line"], 4, "{d}");
-    }
+    // Native compiles Tcp.connect via shiki-host-providers since #590;
+    // WASM still rejects it and must report the caller's line.
+    let out = cli(&["build", root, "--target", "wasm", "--format", "json"]);
+    assert!(!out.status.success());
+    let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-B001", "{d}");
+    assert_eq!(
+        d["message"], "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
+        "{d}"
+    );
+    assert_eq!(
+        d["span"]["file"],
+        main.canonicalize().unwrap().to_str().unwrap(),
+        "{d}"
+    );
+    assert_eq!(d["line"], 4, "{d}");
 }
 
 #[test]
@@ -380,6 +379,7 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
                     "run",
                     "-W",
                     "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+                    "--env=SHIKI_WASM_STACK=8388608",
                     &module,
                 ])
                 .output()
@@ -1444,13 +1444,9 @@ fn system_operations_fail_closed_on_compiled_targets() {
         };
         fs::write(&path, &src).unwrap();
         let op = call.split('(').next().unwrap();
-        // Native programs take file, system and signal grants from `--policy`
-        // (ADR 0183, ADR 0349).
-        let targets: &[&str] = if op.starts_with("Sys.") || op.starts_with("Signal.") {
-            &["wasm"]
-        } else {
-            &["native", "wasm"]
-        };
+        // Native programs take file, system, signal and network grants from
+        // `--policy` (ADR 0183, ADR 0349, #590); WASM still rejects them.
+        let targets: &[&str] = &["wasm"];
         for &target in targets {
             let out = cli(&[
                 "build",
@@ -1656,11 +1652,12 @@ async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             &["wasm"][..],
         ),
         // Uuid.v4 and Random.bytes run on native and WASM since ADR 0188;
-        // Http has no host there.
+        // Native compiles Http.get via shiki-host-providers since #590, while
+        // WASM has no host there.
         (
             r#"async fn main() effects { Async, Network } { let result = await Http.get("127.0.0.1:80", "/") }"#,
             "Http.get",
-            &["native", "wasm"][..],
+            &["wasm"][..],
         ),
     ] {
         fs::write(&path, src).unwrap();
@@ -2005,11 +2002,11 @@ fn main() effects { Console } {
     }
 }
 
-/// `shiki run --target wasm` writes a large output through a pipe in full,
-/// and reports an exhausted linear-memory stack as a located SHK-R005
-/// without a backend error (ADR 0153).
+/// `shiki run --target wasm` writes a large output through a pipe in full.
+/// Large frames reach the depth limit of the interpreter, which is a located
+/// SHK-R005 without a backend error (ADR 0153, ADR 0269).
 #[test]
-fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
+fn wasm_runner_writes_large_output_and_reaches_the_depth_limit() {
     let dir = tempdir().unwrap();
     let big = dir.path().join("big.shiki");
     fs::write(
@@ -2024,10 +2021,8 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
     assert!(wasm.status.success(), "{wasm:?}");
     assert!(wasm.stdout.len() > 1 << 20);
     assert_eq!(wasm.stdout, reference.stdout);
-    // A function with many locals takes more linear-memory stack per call
-    // than 9,000 calls leave, with or without the runtime library (ADR 0220,
-    // ADR 0231). 150 locals no longer exhausted the stack once the runtime
-    // changes of ADR 0224 to 0229 made the frames smaller.
+    // 9,000 calls with 300 locals fit the 256 MiB that the CLI gives the
+    // engine. One call above the limit stops at the function.
     let mut heavy = String::from("fn heavy(n: Int, k: Int) -> Int {\n  if n == 0 { return k }\n");
     for i in 0..300 {
         heavy.push_str(&match i % 3 {
@@ -2039,9 +2034,13 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
         });
     }
     heavy.push_str("  heavy(n - 1, (v0 + v1 + v2 + v299) % 7) + 3\n}\n");
-    heavy.push_str("fn main() effects { Console } {\n  println(heavy(9000, 1))\n}\n");
+    heavy.push_str(
+        "fn main() effects { Console } {\n  println(heavy(9000, 1))\n  println(heavy(9999, 1))\n}\n",
+    );
     let deep = dir.path().join("heavy.shiki");
     fs::write(&deep, heavy).unwrap();
+    let reference = run(&deep, "interpreter");
+    assert!(!reference.stdout.is_empty(), "{reference:?}");
     for cache in [None, Some("off")] {
         let mut command = shiki_command();
         if let Some(cache) = cache {
@@ -2052,6 +2051,7 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
             .output()
             .unwrap();
         assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
+        assert_eq!(wasm.stdout, reference.stdout);
         let stderr = String::from_utf8_lossy(&wasm.stderr);
         assert!(
             stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),

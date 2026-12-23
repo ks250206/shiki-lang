@@ -314,10 +314,11 @@ fn main() effects { Console } {
 | 逆順・回転 | `reverse()`、`rotate_left(n)`、`rotate_right(n)` | `rev()` |
 | つなげる | `push(x)`、`concat(ys)`、`extend(ys)` | `chain(it)` |
 | 間引く・区切る | ― | `step_by(n)`、`intersperse(sep)` |
-| 並べ替え | `sorted()`、`sort_by(f)`、`sort_by_key(f)`、`is_sorted()` | ―（`collect()` してから） |
+| 並べ替え | `sorted()`、`sorted_desc()`、`sort_by(f)`、`sort_by_key(f)`、`is_sorted()` | ―（`collect()` してから） |
 | 整列済みの配列を探す | `binary_search(x)`、`binary_search_by_key(k, f)` | ―（`collect()` して並べ替えてから） |
 | 上位・下位 `k` 件 | `top_k(k)`、`bottom_k(k)`、`top_k_by_key(k, f)`、`bottom_k_by_key(k, f)` | 同じ名前（1回の走査で `k` 件だけ保持し、配列を返す） |
 | 条件で2つに分ける | `partition(p)` | `partition(p)`（走査して配列の組を返す） |
+| 全体を同じキーごとにまとめる | `group_by(f)` で `Map[K, Array[T]]` | `group_by(f)`（走査して `Map` を返す） |
 | 連続する同じキーをまとめる | `group_by_key(f)` | `group_by_key(f)`（走査して配列を返す） |
 | 重複を除く | `dedup()`、`unique()`、`dedup_by_key(f)`、`unique_by_key(f)` | ―（`collect()` してから） |
 | 部分配列に区切る | `windows(n)`、`chunks(n)`、`chunks_exact(n)` | ―（`collect()` してから） |
@@ -325,7 +326,7 @@ fn main() effects { Console } {
 | 探す | `contains(x)`、`index_of(x)`、`last_index_of(x)`、`starts_with(ys)`、`ends_with(ys)` | `any`、`all`、`find`、`position`、`rfind`、`rposition`、`find_map` |
 | 集約する | ―（`iter()` してから） | `sum`、`product`、`min`、`max`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`fold`、`reduce`、`try_fold` |
 | 要素ごとに処理する | `for x in xs` | `for_each(f)`、`try_for_each(f)`、`for x in it` |
-| 相手の型へ変える | `iter()` | `collect()`、`try_collect()`、`to_sorted_set()`、`to_sorted_map()`、`collect_string()` |
+| 相手の型へ変える | `iter()` | `collect()`、`try_collect()`、`to_sorted_set()`、`to_map()`、`to_sorted_map()`、`collect_string()` |
 
 一方にしかないメソッドを呼ぶと、型検査が `SHK-T001` で `.iter()` や `.collect()`、または対応する既存のメソッドを提案します。
 
@@ -410,9 +411,36 @@ Ok(3)
 - 順序を持つキーは数値、`Bool`、`Char`、`String`、それらのタプル・配列・`Option`、`order.Reverse` で包んだキーです。配列は先頭の要素から順に比べ、短い方が前、`None` は `Some` の前です。`sorted`、`is_sorted`、`sort_by_key`、`min_by_key`、`max_by_key` と下の補助はすべてこの順序を使います。浮動小数点数は `-0.0` が `0.0` の前、NaN がすべての数の後ろです。`<` などの比較演算子は数値・文字・文字列と、それらのタプル（左から順に比較）、同じ単位の物理量に使えます。配列どうしの `<` は要素ごとの比較で、`Array[Bool]` を返します。
 - `binary_search(x)` は昇順に並んだ配列から `x` を探し、見つかれば `Ok(添字)`、なければ挿入すれば順序が保たれる位置を `Err(添字)` で返します。同じ値が複数あるときは最も左の添字です。`binary_search_by_key(k, f)` は `f` で取り出したキーで探し、`f` は調べる位置でだけ（最大で約 log2(長さ) 回）呼ばれます。配列が同じ順序で並んでいないときの結果は意味を持ちませんが、どの実行先でも同じ値になります。
 - `top_k(k)` は大きい順、`bottom_k(k)` は小さい順に最大 `k` 件を返します。等しい要素は元の順序を保つので、`xs.bottom_k(k) == xs.sorted().take(k)` です。全体を並べ替えず、`k` 件の二分ヒープで O(n log k) 時間、O(k) の記憶域で処理します。`k` が長さ以上なら全件、`k = 0` なら入力もキー関数も使わずに空の配列、負の `k` は `take` と同じく `SHK-R007` です。`_by_key` 版はキー関数を各要素に1回ずつ呼びます。
-- `partition(p)` は `p` が真になる要素と偽になる要素を、それぞれ元の順序のまま `(配列, 配列)` で返します。`group_by_key(f)` は隣り合う要素のうちキーが `==` で等しいものを `(キー, 配列)` にまとめます。離れた位置にある同じキーは別の組になるので、全体でまとめたいときは先に `sort_by_key(f)` で並べます。NaN のキーは自分自身とも等しくないため、それぞれ別の組になります。
+- `partition(p)` は `p` が真になる要素と偽になる要素を、それぞれ元の順序のまま `(配列, 配列)` で返します。`group_by_key(f)` は隣り合う要素のうちキーが `==` で等しいものを `(キー, 配列)` にまとめます。離れた位置にある同じキーは別の組になります。全体でまとめるときは次の `group_by(f)` を使います。NaN のキーは自分自身とも等しくないため、それぞれ別の組になります。
+- `group_by(f)` は離れた位置にある要素も含めて、キーごとの配列を `Map[K, Array[T]]` で返します。組の中は元の順序のままです。キーには `Map` のキーにできる型を使います。`group_by_key(f)` の結果をそのまま `Map` にすると同じキーの前の組が失われるので、`shiki lint` は `SHK-W010` で警告します。
+- `sorted_desc()` は `sorted()` の逆の順序で並べます。等しい要素は元の順序を保ちます。複数のキーで並べるときは `sort_by` の比較関数で `then` を使います。`a.cmp(b)` が 0 のときだけ次の比較の結果になります。
 
-イテレータの `top_k`、`bottom_k`、`partition`、`group_by_key` は1回だけ走査して配列を返します。上位 `k` 件の場合は保持するのが `k` 件だけなので、長い列から少数を選ぶときは `collect()` せずにイテレータのまま呼び出します。`binary_search` は添字で要素を読むので配列だけにあります。
+```shiki
+struct Row { name: String, team: String, score: Int }
+
+fn main() effects { Console } {
+  let words = ["a", "bb", "c"]
+  println(words.group_by(fn(s) { s.len() }))
+  println(words.group_by_key(fn(s) { s.len() }))
+  println([3, 1, 2].sorted_desc())
+  let rows = [
+    Row { name: "ana", team: "red", score: 7 },
+    Row { name: "bo", team: "blue", score: 5 },
+    Row { name: "cy", team: "red", score: 9 },
+  ]
+  let ranked = rows.sort_by(fn(a, b) { a.team.cmp(b.team).then(b.score.cmp(a.score)) })
+  println(ranked.iter().map(fn(r) { r.name }).collect())
+}
+```
+
+```text title="実行結果"
+Map{1: ["a", "c"], 2: ["bb"]}
+[(1, ["a"]), (2, ["bb"]), (1, ["c"])]
+[3, 2, 1]
+["bo", "cy", "ana"]
+```
+
+イテレータの `top_k`、`bottom_k`、`partition`、`group_by_key` は1回だけ走査して配列を返します。`group_by` も1回の走査で `Map` を返します。上位 `k` 件の場合は保持するのが `k` 件だけなので、長い列から少数を選ぶときは `collect()` せずにイテレータのまま呼び出します。`binary_search` は添字で要素を読むので配列だけにあります。
 
 ## 要素型を変換する
 

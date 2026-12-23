@@ -4,6 +4,7 @@
 
 Issue #282。識別子の先頭で `f` と二重引用符が隣接すると、補間文字列が始まる。
 結果の型は `String`。通常の文字列、生文字列、文字リテラルの文法は変えない。
+`spec` は [ADR 0359](0359-practical-syntax-and-stdlib-additions.md) で幅と精度の併用と桁区切りに広げた。
 
 ```text
 interpolation = 'f"' (text | escape | '{{' | '}}' | field)* '"'

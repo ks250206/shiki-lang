@@ -71,7 +71,9 @@ inside its handler forwards it to the next outer binding. Callback rows such as
 `effects { | E }` must resolve at the call site. Native Core keeps shared `Cell`
 state in a private record. Its contents must be plain data: scalars, strings, and
 arrays, structs or enums built from them. A closure, trait object or nested `Cell`
-is rejected, so a cell can never hold itself. Task handlers and host substitutions
+is rejected, so a cell can never hold itself. To grow a value in a cell, write
+`c.update(fn(xs) { xs.push(x) })`. `c.set(c.get().push(x))` copies it each time, because the
+cell still holds the value while `push` runs. Task handlers and host substitutions
 are outside this synchronous path.
 
 See [Effects & Capabilities Reference](../../reference/effects/) for the complete list of built-in handlers and policy fields.

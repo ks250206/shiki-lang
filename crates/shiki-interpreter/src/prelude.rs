@@ -120,6 +120,7 @@ pub const METHODS: &[&str] = &[
     "get",
     "get_or",
     "grad",
+    "group_by",
     "group_by_key",
     "hvp",
     "hypot",
@@ -268,6 +269,7 @@ pub const METHODS: &[&str] = &[
     "sort_by",
     "sort_by_key",
     "sorted",
+    "sorted_desc",
     "split",
     "split_at",
     "split_once",
@@ -290,6 +292,7 @@ pub const METHODS: &[&str] = &[
     "take_while",
     "tan",
     "tanh",
+    "then",
     "to_array",
     "to_bf16",
     "to_bits",
@@ -309,6 +312,7 @@ pub const METHODS: &[&str] = &[
     "to_int",
     "to_int_round",
     "to_lower",
+    "to_map",
     "to_max_heap",
     "to_max_heap_by_key",
     "to_min_heap",
@@ -556,7 +560,11 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     .chain(widths())
     {
         for name in METHODS {
-            if let Some(method) = signature(&ty, name, |n| Ty::Param(n.into())) {
+            if let Some(mut method) = signature(&ty, name, |n| Ty::Param(n.into())) {
+                // The table lists eager callbacks without their effect row.
+                if *name == "group_by" {
+                    method = without_effects(method);
+                }
                 api.insert(format!("{ty}.{name}"), method.to_string());
             }
         }
@@ -626,12 +634,14 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         shiki_syntax::TUPLE.into(),
         vec![*param("K"), *param("V")],
     )));
-    api.insert(
-        format!("{pairs}.to_sorted_map"),
-        signature(&pairs, "to_sorted_map", |_| unreachable!())
-            .unwrap()
-            .to_string(),
-    );
+    for name in ["to_map", "to_sorted_map"] {
+        api.insert(
+            format!("{pairs}.{name}"),
+            signature(&pairs, name, |_| unreachable!())
+                .unwrap()
+                .to_string(),
+        );
+    }
     let nested = [
         Array(Box::new(Array(param("T")))),
         Iterator(Box::new(Array(param("T")))),
@@ -719,6 +729,15 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         }
     }
     api
+}
+
+fn without_effects(ty: Ty) -> Ty {
+    match ty {
+        Ty::Function(params, result, _) => {
+            Ty::pure_fn(params.into_iter().map(without_effects).collect(), result)
+        }
+        other => other,
+    }
 }
 
 /// Named limits of `F64` and `F32` (ADR 0115), as `F64.MAX`.
@@ -835,6 +854,8 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             (vec![], Ty::Slice(Box::new(Ty::F64)))
         }
         (Int, "abs") => (vec![], Int),
+        // The next comparison of an equal `cmp` (ADR 0359).
+        (Int, "then") => (vec![Int], Int),
         (Int, "min" | "max" | "pow") => (vec![Int], Int),
         (Ty::F64, "to_int") => (vec![], Ty::Option(Box::new(Int))),
         (
@@ -1248,6 +1269,8 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         // elements than the receiver. A negative count fails closed (SHK-R007).
         (Array(_), "take" | "skip") => (vec![Int], ty.clone()),
         (Array(t), "sorted") if t.ordered() => (vec![], ty.clone()),
+        // One generic entry (ADR 0359): `method_checks` requires Ord.
+        (Array(_), "sorted_desc") => (vec![], ty.clone()),
         (Array(t), "is_sorted") if t.ordered() => (vec![], Bool),
         (Array(t), "sort_by_key") | (Iterator(t), "min_by_key" | "max_by_key") => {
             let key = Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")));
@@ -1285,6 +1308,25 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                     vec![key, Array(t.clone())],
                 ))),
             )
+        }
+        (Array(t) | Iterator(t), "group_by") => {
+            // Every group, not only adjacent runs (ADR 0359). The callback
+            // runs before the call returns, so its effects are the call's;
+            // `method_checks` requires a Map key.
+            let key = fresh("G");
+            let row = shiki_syntax::EffectRow {
+                tail: Some("e".to_owned()),
+                ..Default::default()
+            };
+            return Some(Ty::Function(
+                vec![Ty::Function(
+                    vec![*t.clone()],
+                    Box::new(key.clone()),
+                    row.clone(),
+                )],
+                Box::new(Map(Box::new(key), Box::new(Array(t.clone())))),
+                row,
+            ));
         }
         (Array(t) | Iterator(t), "top_k" | "bottom_k") => (vec![Int], Array(t.clone())),
         (Array(t) | Iterator(t), "top_k_by_key" | "bottom_k_by_key") => (
@@ -1474,7 +1516,8 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             Ty::BinaryHeap(t.clone()),
         ),
         (Iterator(t), "to_sorted_set") => (vec![], Set(t.clone())),
-        (Iterator(t), "to_sorted_map") => {
+        // `to_map` takes every Map key, `to_sorted_map` only built-in ones.
+        (Iterator(t), "to_map" | "to_sorted_map") => {
             let Ty::Named(name, pair) = t.as_ref() else {
                 return None;
             };
@@ -1513,6 +1556,12 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Set(_), "is_subset" | "is_superset" | "is_disjoint") => (vec![ty.clone()], Bool),
         (Set(k), "to_array") => (vec![], Array(k.clone())),
         (Map(k, v), "get_or") => (vec![*k.clone(), *v.clone()], *v.clone()),
+        // Stage 2 writes `m[k] op= v` and `m.update_or(k, v, f)` with these
+        // for the host (ADR 0355), and rejects them in a program as written.
+        (Map(k, _), "__key") => (vec![*k.clone()], *k.clone()),
+        (Map(_, v), "__value") => (vec![*v.clone()], *v.clone()),
+        (Map(k, v), "__entry") => (vec![*k.clone()], *v.clone()),
+        (Map(k, v), "__seed") => (vec![*k.clone(), *v.clone()], ty.clone()),
         (Map(k, v), "update") => (
             vec![*k.clone(), Ty::pure_fn(vec![*v.clone()], v.clone())],
             ty.clone(),

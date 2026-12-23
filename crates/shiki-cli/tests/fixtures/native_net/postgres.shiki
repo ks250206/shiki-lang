@@ -1,0 +1,30 @@
+module main
+
+// `Db` on PostgreSQL. Every line is what the interpreter prints.
+struct Item { id: Int, name: String, score: Option[F64] }
+
+async fn abandoned() -> Result[Int, String] effects { Async, Database } {
+  let tx = await Db.begin("pg")?
+  await Db.execute_in(tx, "add", 4)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+  let one: Array[Item] = await Db.query("pg", "one", (7, "東京", Some(1.5)))?
+  println(format("{} {} {}", one[0].id, one[0].name, one[0].score))
+  let absent: Option[F64] = None
+  let two: Array[Item] = await Db.query("pg", "one", (-8, "", absent))?
+  println(format("{} {} {}", two[0].id, two[0].name.is_empty(), two[0].score))
+  println(await Db.execute("pg", "add", 1)?)
+  println(format("{}", await Db.execute("pg", "twice", 1)))
+  let kept = await Db.begin("pg")?
+  println(await Db.execute_in(kept, "add", 2)?)
+  await Db.commit(kept)?
+  let undone = await Db.begin("pg")?
+  println(await Db.execute_in(undone, "add", 3)?)
+  await Db.rollback(undone)?
+  println((await Db.commit(undone)).is_err())
+  println(await abandoned()?)
+  println(format("{}", await Db.execute("pg", "slow", 1)))
+  println(await Db.execute("pg", "add", 5)?)
+  Ok(())
+}

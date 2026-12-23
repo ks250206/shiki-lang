@@ -120,6 +120,7 @@ function webIntrinsic(ctx, name, args, span, spec) {
   switch (name) {
     case "value.eq": return equal(a, b);
     case "value.cmp": return BigInt(compare(a, b, ctx, span));
+    case "value.key": return BigInt(Math.sign(keyCompare(a, b)));
     case "value.text": return display(a);
     case "value.nests": return (a?.[depth] ?? 0) < VALUE_LIMIT;
     case "trap.text": {

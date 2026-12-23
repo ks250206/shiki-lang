@@ -19,6 +19,7 @@ fn main() {
             "collections.c",
             "simd.c",
             "columnar.c",
+            "sequence.c",
             "startup.c",
             "parallel.c",
         ] {

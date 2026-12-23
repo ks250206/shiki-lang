@@ -6,6 +6,8 @@ use shiki_interpreter::{ir, native_abi, native_codegen};
 mod assertions;
 #[path = "selfhost/math_bits.rs"]
 mod math_bits;
+#[path = "selfhost/moves.rs"]
+mod moves;
 #[path = "selfhost/reuse.rs"]
 mod reuse;
 #[path = "selfhost/sanitizer.rs"]
@@ -239,6 +241,15 @@ fn persistent_trees(dir: &Path, stage: &Path) {
             );
         }
     }
+}
+
+// Also run by itself while working on updates in place (#659).
+#[test]
+fn updates_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("stage1.exe");
+    stage1::build(&stage);
+    moves::compare(tmp.path(), &stage);
 }
 
 #[test]

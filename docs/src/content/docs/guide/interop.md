@@ -67,7 +67,7 @@ world library {
 }
 ```
 
-`--target component` は、この WIT の関数を公開するライブラリです。Shiki がブラウザ版と共通の Core Wasm と Canonical ABI の変換処理を直接生成し、コンポーネントを検証してから書き出します。WASI のコマンドを作るには `--target wasip2` を使います。
+`--target component` は、この WIT の関数を公開するライブラリです。Shiki がブラウザ版と共通の Core Wasm と Canonical ABI の変換処理を直接生成し、コンポーネントを検証してから書き出します。WASI のコマンドを作るには `--target wasip2` を使います。実行には Wasm GC に対応したホストが必要です。Shiki の `Wit.call` は、[文字列の連結だけのライブラリ](../wit/)を除いて、このコンポーネントを実行できません。
 
 ここでは Python 3.11 以降の仮想環境で Wasmtime と、次の例で使う NumPy を準備します。
 

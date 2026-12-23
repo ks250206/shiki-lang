@@ -719,6 +719,63 @@ pub fn csv_table(g: resolve.Globals, t: Ty) -> Bool {
   match t { Ty.TyArray(row) => columns(g, row, 0) > 0, _ => false }
 }
 
+// A value that SQL stores (ADR 0055), or `time.Timestamp` for `Db` (ADR 0102).
+fn sql_scalar(t: Ty, time: Bool) -> Bool {
+  match (match t { Ty.TyOption(x) => x, _ => t }) {
+    Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyString => true,
+    Ty.TyArray(Ty.TyInt) => true,
+    Ty.TyNamed(name, args) => time && args.is_empty() && ["std::time::Timestamp", "std.time.Timestamp"].contains(name),
+    _ => false,
+  }
+}
+
+// `()`, one value or a tuple of them. `statements`: or a tuple of these.
+pub fn sql_input(t: Ty, time: Bool, statements: Bool) -> Bool {
+  match t {
+    Ty.TyNamed(name, items) if name == types.TUPLE => items.iter().all(fn(item: Ty) {
+      if statements { sql_input(item, time, false) } else { sql_scalar(item, time) }
+    }),
+    Ty.TyUnit => true,
+    _ => sql_scalar(t, time),
+  }
+}
+
+// `Array[Row]` whose record fields each decode one column.
+pub fn sql_table(g: resolve.Globals, t: Ty, time: Bool) -> Bool {
+  let (name, args) = match t { Ty.TyArray(Ty.TyNamed(name, args)) => (name, args), _ => return false }
+  let r = match g.records.get(name) { Some(r) => r, None => return false }
+  for i in 0..<r.fields.len() {
+    let attrs = r.source.fields[i].attributes
+    if derive.serde_flag(attrs, "skip") || derive.serde_flag(attrs, "flatten") || custom(g, r, i).unwrap_or(None).is_some() {
+      return false
+    }
+    let field = types.substitute(r.fields[i].ty, r.generics, args)
+    let item = match field { Ty.TyOption(x) => x, _ => field }
+    if item != Ty.TyChar && !sql_scalar(field, time) {
+      return false
+    }
+  }
+  !r.fields.is_empty()
+}
+
+// The arguments of a tool are matched by field name, so nothing may rename,
+// skip or fill one in.
+pub fn tool_arguments(g: resolve.Globals, t: Ty) -> Bool {
+  let (name, args) = match t { Ty.TyNamed(name, args) => (name, args), _ => return false }
+  let r = match g.records.get(name) { Some(r) => r, None => return false }
+  if r.fields.len() > 64 || has_attr_name(r.source.attributes, "serde") || has_attr_name(r.source.attributes, "json") {
+    return false
+  }
+  for i in 0..<r.fields.len() {
+    let attrs = r.source.fields[i].attributes
+    let field = types.substitute(r.fields[i].ty, r.generics, args)
+    if has_attr_name(attrs, "serde") || has_attr_name(attrs, "json") || custom(g, r, i).unwrap_or(None).is_some() || ![Ty.TyInt, Ty.TyF64, Ty.TyBool, Ty.TyString, Ty.TyChar].contains(field) {
+      return false
+    }
+  }
+  true
+}
+
 // --- Shared compile-time metadata helpers for Stage 2 static codec generation ---
 
 pub struct CustomInfo {

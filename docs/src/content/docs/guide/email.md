@@ -166,5 +166,5 @@ SMTP_USER=alerts@example.com SMTP_PASSWORD=... shiki run notify.shiki --policy m
 - `starttls` でサーバーが STARTTLS を示さない場合は失敗し、平文には戻りません。
 - 認証に失敗したときは `Err(SMTP authentication failed (535))` のように応答コードだけを返し、サーバーの文言や資格情報を含めません。
 - 操作全体にポリシーの `timeout_ms`（既定 10 秒）が適用されます。
-- 送信は CLI のインタプリタだけで使えます。ネイティブ・Wasm・JavaScript の出力では `SHK-B001` になり、Playground でも使えません。組み立てと解析の関数はすべての実行環境で同じ結果を返します。
+- 送信は CLI のインタプリタと、`--target native --pipeline core` の[単体の実行ファイル](../build/)で使えます。Wasm・JavaScript の出力では `SHK-B001` になり、Playground でも使えません。組み立てと解析の関数はすべての実行環境で同じ結果を返します。
 - 組み立て済みの文字列を送るときは `email.send_raw(server, from, recipients, data)` を使います。ホストも封筒のアドレスと本文の改行を検査し、行頭の `.` を二重にします。

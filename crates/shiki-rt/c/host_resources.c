@@ -29,6 +29,23 @@ static void host_unlock(void) { if (!--host_depth) unlock(&host_mutex); }
 #define input_lock() ((void)0)
 #define input_unlock() ((void)0)
 #endif
+#if (defined(SHIKI_HOST_PROCESS) || defined(SHIKI_NET)) && !defined(_WIN32)
+#include <signal.h>
+// A child or a network peer that stops reading must not end the program. The
+// last of the users restores the action. A child starts with the default one.
+static void host_pipes(int change) {
+    static struct sigaction previous;
+    static int running;
+    struct sigaction ignore;
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    host_lock();
+    if (change > 0 && !running) sigaction(SIGPIPE, &ignore, &previous);
+    running += change;
+    if (!running) sigaction(SIGPIPE, &previous, NULL);
+    host_unlock();
+}
+#endif
 static HostPolicy grants;
 #define HOST_CHUNK 65536u
 enum { HOST_OK = 0, HOST_INVALID = 3 };

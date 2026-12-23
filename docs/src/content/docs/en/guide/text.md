@@ -53,7 +53,7 @@ fn main() effects { Console } {
 id=0007 hex=ff price=3.50
 ```
 
-Fields require `Display`. Add `@derive(Display)` to a struct to show its value. Use `:.2f` for two decimal places on an `F64`, `:x`, `:X`, `:o` or `:b` for integer bases, and `:>8` or `:<8` to align a value in eight columns. You can nest expressions, as in `f"outer={f"inner={name}"}"`.
+Fields require `Display`. Add `@derive(Display)` to a struct to show its value. Use `:.2f` for two decimal places on an `F64`, `:x`, `:X`, `:o` or `:b` for integer bases, and `:>8` or `:<8` to align a value in eight columns. A width without `<` or `>` aligns to the right. Write a width before a precision, as in `:8.2`; `:08.2` pads with zeros after the sign. `:,` separates the integer digits into groups of three, and combines with a width and a precision, as in `:>12,.2`. You can nest expressions, as in `f"outer={f"inner={name}"}"`.
 
 ## Multiline and raw strings
 
@@ -111,6 +111,34 @@ The strings `"é"` and `"e\u{301}"` may look alike, but the first contains one s
 After the first count, `len()` uses a cached value and takes constant time. For ASCII strings, `get(i)` also takes constant time. For other strings, it counts from the nearest of the last position, the start and the end. A sequential loop such as `for i in 0..<s.len() { s.get(i) }` takes linear time overall. A jump costs time proportional to the distance scanned.
 
 `substring(i, j)` and `s[i..<j]` use the same starting points. On ASCII strings their cost is proportional to the length extracted. Assigning a string to another variable or passing it to a function shares the contents. See [ADR 0227](https://github.com/ks250206/shiki-lang/blob/main/specification/0227-shared-text-and-slices.md).
+
+On Native Core, the first position lookup in a non-ASCII string longer than 256 bytes of UTF-8 counts the string once and builds an index. After that, `s[i..<j]` and `get(i)` cost almost the same at every position, whatever the length of the string. Keeping a small part of a large string does not keep the large string in memory. See [ADR 0354](https://github.com/ks250206/shiki-lang/blob/main/specification/0354-linear-string-positions-and-accumulation.md).
+
+### Build a string in a loop
+
+Appending takes time proportional to the final length in every form: `s += x`, `s = s + a + b` and `s = f"{s}{x}"` do the same work. A value you stored in another variable before the append does not change.
+
+Prepending with `s = x + s` copies the whole string at every step, so its total time grows with the square of the length. Collect the parts in an array, then reverse and join them.
+
+```shiki title="binary.shiki"
+fn binary(n: Int) -> String {
+  let mut digits: Array[String] = []
+  let mut rest = n
+  while rest > 0 {
+    digits = digits.push((rest % 2).to_string())
+    rest = rest / 2
+  }
+  digits.reverse().join("")
+}
+
+fn main() effects { Console } { println(binary(10)) }
+```
+
+```text title="Output"
+1010
+```
+
+Methods that build a long string from a count, such as `repeat` and `pad_start`, limit the result to 1 MiB of UTF-8 and stop with `SHK-R007` beyond it. `+`, `f"..."` and `join` have no such limit.
 
 ## Scan a string
 

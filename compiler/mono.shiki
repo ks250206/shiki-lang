@@ -33,6 +33,9 @@ fn bind(t: Ty, actual: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
   out
 }
 
+// Whether type arguments go beyond the limits that end polymorphic recursion.
+pub fn oversized(args: Array[Ty]) -> Bool { args.iter().any(fn(t: Ty) { measure(t, 1) > 256 }) }
+
 fn measure(t: Ty, depth: Int) -> Int {
   if depth > 32 {
     return 257
@@ -93,9 +96,8 @@ pub fn request_instance(jobs: Array[Job], source: Int, values: Array[Ty], at: ir
 }
 
 fn enqueue(jobs: Array[Job], source: Int, values: Array[Ty], rows: Array[types.Row], at: ir.Span) -> Result[(Array[Job], Int), resolve.Problem] {
-  for t in values { if measure(t, 1) > 256 {
+  if oversized(values) {
     return Err(hir.reject(at, "type limit"))
-  }
   }
   let job = Job { rows, declaration: None, lifted: None, source, args: values }
   for i in 0..<jobs.len() { if jobs[i] == job {

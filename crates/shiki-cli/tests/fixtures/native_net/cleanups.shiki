@@ -1,0 +1,75 @@
+module main
+
+import std.sync
+
+// Waits that are cancelled while their cleanups perform operations of their
+// own (#590). Arguments: a peer that never answers, one that keeps sending,
+// an address to listen on, and three for UDP.
+async fn receive(s: TcpStream) -> Result[Unit, String] effects { Async, Console, Network } {
+  defer {
+    println(format("close {}", await Tcp.close(s)))
+    println(format("recv {}", await Tcp.recv(s)))
+  }
+  let data = await Tcp.recv(s)?
+  println(format("unexpected {}", data))
+  Ok(())
+}
+
+async fn accept(address: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  let server = await Http.listen(address)?
+  defer { println(format("server {}", await Http.close(server))) }
+  let request = await Http.accept(server)?
+  println(format("unexpected {}", request.is_some()))
+  Ok(())
+}
+
+// The cleanup waits for another socket than the task did.
+async fn datagram(
+  quiet: UdpSocket, ready: UdpSocket
+) -> Result[Unit, String] effects { Async, Console, Database, Network } {
+  defer {
+    println(format("datagram {}", (await Udp.recv_from(ready)).map(fn(m: (String, Array[Int])) { m.1 })))
+    println(format("query {}", await Sql.query_int("SELECT 40 + ?1", [2])))
+    println(format("closed {}", await Udp.close(quiet)))
+  }
+  let data = await Udp.recv_from(quiet)?
+  println(format("unexpected {}", data))
+  Ok(())
+}
+
+// Between two messages, or while one arrives: whatever the task was doing,
+// the cleanup closes this stream and asks this database.
+async fn drain(work: (TcpStream, Atomic[Int])) -> Result[Unit, String] effects { Async, Database, Network } {
+  let (s, failures) = work
+  defer {
+    let closed = await Tcp.close(s)
+    let answer = await Sql.query_int("SELECT 7", [])
+    if closed != Ok(()) || answer != Ok(7) {
+      let _ = await Atomic.fetch_add(failures, 1)
+    }
+  }
+  while (await Tcp.recv(s)?).is_some() { () }
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Database, Network } {
+  let args = await Cli.args()?
+  let (silent, chatty, address) = (args[0], args[1], args[2])
+  println(format("{}", await Task.timeout(50, receive(await Tcp.connect(silent)?))))
+  // The address is free again: the cleanup did close the server.
+  for _ in 0..<2 { println(format("{}", await Task.timeout(50, accept(address)))) }
+  let quiet = await Udp.bind(args[3])?
+  let ready = await Udp.bind(args[4])?
+  let sender = await Udp.bind(args[5])?
+  (await Udp.send_to(sender, args[4], "hello"))?
+  println(format("{}", await Task.timeout(50, datagram(quiet, ready))))
+  let failures = await sync.atomic_int(0)?
+  // Many streams at once, so that some are busy when the time is up.
+  for i in 0..<40 {
+    let mut streams: Array[(TcpStream, Atomic[Int])] = []
+    for _ in 0..<16 { streams = streams.push((await Tcp.connect(chatty)?, failures)) }
+    let _ = await Task.timeout(2 + i % 3, Task.all(streams, 16, drain))
+  }
+  println(format("failures {}", await Atomic.load(failures)?))
+  Ok(())
+}
