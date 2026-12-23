@@ -525,6 +525,54 @@ fn shared_parts_do_not_multiply_the_report() {
     assert!(text.ends_with("there can be more differences\n"));
 }
 
+/// One type with many differences has the same limit.
+#[test]
+fn a_large_record_does_not_exceed_the_limit() {
+    let list = |item: &dyn Fn(usize) -> String| (0..1100).map(item).collect::<String>();
+    let small = "pub struct Big { pub only: Int }\n".to_owned();
+    let large = format!(
+        "pub struct Big {{ {} }}\n",
+        list(&|i| format!("pub n{i}: Int, "))
+    );
+    let private = large.replace("pub n", "n");
+    let wide = list(&|i| format!("n{i}: s64, "));
+    for (source, fields, last) in [
+        // One field is not in the WIT, so 1,023 missing ones follow.
+        (
+            &small,
+            wide.as_str(),
+            "has no field 'n1022' for the WIT field 'n1022'",
+        ),
+        (
+            &large,
+            "only: s64",
+            "field 'Big.n1023' is not in WIT type big",
+        ),
+        (
+            &private,
+            wide.as_str(),
+            "field 'Big.n1023' is private; declare it with 'pub'",
+        ),
+    ] {
+        let source = format!("{source}pub fn f(x: Big, y: Big) -> Big {{ x }}\n");
+        let wit = format!(
+            "package a:b; world w {{ record big {{ {fields} }} export f: func(x: big, y: big) -> big; }}"
+        );
+        let text = case(
+            &[("app.shiki", &source), ("a.wit", &wit)],
+            &["--wit", "a.wit"],
+        );
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1025, "{last}");
+        assert!(lines[1023].ends_with(last), "{}", lines[1023]);
+        assert!(lines[..1024].iter().all(|l| l.contains("parameter 'x'")));
+        assert_eq!(
+            lines[1024],
+            "app.shiki:2:8: error[SHK-B001]: Shiki function 'f', WIT export f: there can be more differences"
+        );
+    }
+}
+
 #[test]
 fn only_an_underscore_matches_any_parameter_name() {
     let wit = "package a:b; world w { export f: func(x: s64); }";
@@ -595,7 +643,6 @@ fn an_input_is_never_overwritten() {
             ("contract.txt", "./wit/../contract.txt"),
             #[cfg(unix)]
             ("link.wit", "contract"),
-            #[cfg(unix)]
             ("wit", "hard"),
         ];
         // The second round finds the component in the cache.

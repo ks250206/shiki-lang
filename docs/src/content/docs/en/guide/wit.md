@@ -128,7 +128,7 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 - **Types**: Integer widths and signs, fields and cases must agree. The fields of an exported struct also need `pub`. A `newtype` matches its base type.
 - **Refinements**: If an argument violates the `where` clause of a `newtype` or the `invariant` of a struct, the call traps before the function body runs. It does not return a WIT `Err`.
 - **Effects**: Functions must be synchronous and cannot have effects such as `Async` or `Console`.
-- **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions.
+- **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions. The entry file can have other `pub fn` declarations if it implements no part of the world, that is, if modules implement every exported function.
 
 If anything does not match, Shiki reports every problem with its position, writes no file and exits with status 1. It also refuses to write over a WIT file that it read. For example, this is the error if `Age` is based on `U16`:
 

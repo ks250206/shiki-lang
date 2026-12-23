@@ -585,7 +585,30 @@ fn same_file(input: &Path, path: &Path) -> bool {
             return (a.dev(), a.ino()) == (b.dev(), b.ino());
         }
     }
+    #[cfg(windows)]
+    if let (Some(a), Some(b)) = (file_id(input), file_id(path)) {
+        return a == b;
+    }
     false
+}
+
+/// The volume serial number and the two halves of the file index. The standard
+/// library has no stable way to read them.
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<[u32; 3]> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, information: *mut [u32; 13]) -> i32;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    // BY_HANDLE_FILE_INFORMATION is 13 DWORDs: attributes, three times of two
+    // each, volume, size (2), links and index (2).
+    let mut information = [0; 13];
+    // SAFETY: the handle is open during the call, and the buffer has the size
+    // and alignment of the structure.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
+    (ok != 0).then(|| [information[7], information[11], information[12]])
 }
 
 fn segment(path: &str) -> &str {
@@ -695,8 +718,15 @@ type Area = (usize, usize, usize, usize, usize);
 
 impl<'a> Linker<'a> {
     fn problem(&mut self, message: String) {
+        if !self.full() {
+            self.problems.push(message);
+        }
         self.failures += 1;
-        self.problems.push(message);
+    }
+
+    /// No more differences of this function are reported. Loops stop here.
+    fn full(&self) -> bool {
+        self.failures >= self.limit
     }
 
     fn function(&mut self, f: &Declared<'a>, row: &FunctionRow) -> String {
@@ -736,6 +766,9 @@ impl<'a> Linker<'a> {
         }
         let mut fields = String::new();
         for ((name, ty), field) in f.params.iter().zip(&row.params) {
+            if self.full() {
+                break;
+            }
             let at = format!("{at}, parameter '{}'", field.name);
             let expected = ident(&field.name);
             if *name != "_" && *name != expected {
@@ -749,8 +782,10 @@ impl<'a> Linker<'a> {
         }
         self.reported.clear();
         let result = self.optional(&format!("{at}, result"), f.result, row.result);
-        if self.failures >= self.limit {
-            self.problem(format!("{at}: there can be more differences"));
+        if self.full() {
+            // This line comes after the limit.
+            self.problems
+                .push(format!("{at}: there can be more differences"));
         }
         let signature = self.schema.signature(row, AbiVariant::GuestExport);
         let slots = signature
@@ -838,7 +873,7 @@ impl<'a> Linker<'a> {
         if let Some(done) = self.done.get(&key) {
             return done.clone();
         }
-        if self.failures >= self.limit {
+        if self.full() {
             self.failures += 1;
             return "-".into();
         }
@@ -972,6 +1007,9 @@ impl<'a> Linker<'a> {
     ) -> String {
         let mut fields = Vec::new();
         for (n, (part, (offset, item))) in parts.iter().zip(items).enumerate() {
+            if self.full() {
+                break;
+            }
             fields.push((
                 *offset,
                 self.ty(&format!("{at}, element {}", n + 1), *part, *item),
@@ -998,6 +1036,9 @@ impl<'a> Linker<'a> {
             ));
         }
         for (key, public, _) in fields {
+            if self.full() {
+                break;
+            }
             if !public && *key != "@inner" {
                 self.problem(format!(
                     "{at}: field '{name}.{key}' is private; declare it with 'pub'"
@@ -1019,11 +1060,12 @@ impl<'a> Linker<'a> {
         };
         let expected = row.name.as_ref().map(|n| type_name(&n.name));
         if expected.as_deref() != Some(name) {
-            self.mismatch(at, ty, Some(wit));
-            if let Some(expected) = expected {
-                let last = self.problems.last_mut().expect("just added");
-                write!(last, ", which is '{expected}' in Shiki").unwrap();
-            }
+            let expected = expected.map_or(String::new(), |e| format!(", which is '{e}' in Shiki"));
+            self.problem(format!(
+                "{at}: Shiki type {} does not match WIT type {}{expected}",
+                outline.show(ty),
+                schema.show(wit)
+            ));
             return "-".into();
         }
         if let Some(known) = self.named.insert(id, ty)
@@ -1069,6 +1111,9 @@ impl<'a> Linker<'a> {
                 let key = |k: &'a str| if k == "@inner" { "value" } else { k };
                 let mut members = Vec::new();
                 for (k, _, ty) in fields {
+                    if self.full() {
+                        break;
+                    }
                     let k = key(k);
                     match items.iter().find(|f| ident(&f.name) == k) {
                         Some(f) => members.push((
@@ -1082,6 +1127,9 @@ impl<'a> Linker<'a> {
                     }
                 }
                 for f in items {
+                    if self.full() {
+                        break;
+                    }
                     if !fields.iter().any(|(k, _, _)| key(k) == ident(&f.name)) {
                         self.problem(format!(
                             "{at}: Shiki type {name} has no field '{}' for the WIT field '{}'",
@@ -1113,6 +1161,9 @@ impl<'a> Linker<'a> {
                 }
                 let mut members = Vec::new();
                 for (tag, types) in cases {
+                    if self.full() {
+                        break;
+                    }
                     let Some(i) = found.iter().position(|f| f == tag) else {
                         continue;
                     };
