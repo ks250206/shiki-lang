@@ -1,6 +1,6 @@
 # ADR 0365 — Evaluation of a Wasmtime component helper
 
-- **Status:** Proposed. Recommends the packaging for
+- **Status:** Accepted. Recommends the packaging for
   [#674](https://github.com/ks250206/shiki-lang/issues/674) and
   [#676](https://github.com/ks250206/shiki-lang/issues/676)
 - **Date:** 2026-12-23
