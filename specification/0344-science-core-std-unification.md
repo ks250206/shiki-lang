@@ -60,11 +60,27 @@ of order `n²` in addition to the Jacobian. The solve never squares the
 condition number by forming the normal equations. A small gain requires
 a projected gradient check. When the budget allows, a less damped step
 tests for a hidden direction in a nearly dependent design. The better
-trial survives. For a near-exact fit, the residual norm may fall below
-`sqrt(m) * F64.EPSILON` times its initial value before the relative gradient
-falls below tolerance. The roundoff criterion covers this case, including
-the XPS doublet and linked-width fits. These checks cover the damped-stall and evaluation-budget
+trial survives. These checks cover the damped-stall and evaluation-budget
 cases from Science Core PR #2.
+
+In a near-exact fit the residuals are rounding errors, so neither the
+relative gradient nor the relative gain falls below the tolerance (#694).
+Their size follows from the values they are differences of, not from the
+starting residual. Once a step fails to lower the cost, the solver projects
+the residual on the columns of `J`. It has converged if that projection is at
+most `8 * F64.EPSILON * (|y| + |D x| + |r|)`. `|y|` is the norm of the weighted
+data for curve fitting and zero for arbitrary residuals. If no damping lowers
+the cost, an undamped step with `|D dx| <= tolerance * |D x|` also counts, for
+residuals that hide a larger cancelled value. Damped steps are always short
+and prove nothing. At a degenerate root such as `x² = 0`, a residual below
+`sqrt(m) * F64.EPSILON` times its initial value suffices if the last step is
+at most `sqrt(tolerance)` times the distance covered. This excludes
+`exp(-x)`, whose residual vanishes only at infinity. All limits are relative,
+so the units of the parameters do not matter.
+
+`curve_fit` errors distinguish the iteration limit (`fit did not converge
+within N iterations`) from a stall (`fit did not converge: no step reduces
+the residuals after N iterations`).
 
 `curve_fit`, `curve_fit_bounded` and `curve_fit_with` share this solver.
 They retain reverse-mode derivatives, `sigma` weights, the `vary` mask,
