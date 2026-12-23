@@ -1534,8 +1534,16 @@ fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) ->
   prelude_apply(cx, s, at, method, [types.Ty.TyString, types.Ty.TyInt, types.Ty.TyChar], [text, n, fill], types.Ty.TyString)
 }
 
+// Append to an accumulated text. A negative id is the empty prefix, which
+// needs no value and no copy.
+fn append_text(cx: Context, s: State, at: ir.Span, out: Int, value: Int) -> Out {
+  if out < 0 { Ok((s, value)) } else { emit(cx, s, at, Ty.String, Op.Concat(out, value)) }
+}
+
 // Arguments are already SSA values. Repeated positional placeholders
-// must not re-evaluate them.
+// must not re-evaluate them. A leading String argument is the accumulator
+// itself, so `s = f"{s}{x}"` has the same Concat chain as `s = s + x` and
+// its last use appends in place (ADR 0354).
 fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let text = match cx.arena[cx.arena[id].children[0]].kind {
@@ -1543,9 +1551,8 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
     _ => return Err(hir.reject(at, "format template")),
   }
   let chars = text.chars().collect()
-  let (start, empty) = cfg.emit(initial, at, Ty.String, Op.Text(""))
-  let mut s = start
-  let mut out = empty
+  let mut s = initial
+  let mut out = -1
   let mut part = ""
   let mut i = 0
   let mut next_arg = 1
@@ -1571,23 +1578,33 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
       }
       if digits == "" { next_arg += 1 }
       i += 1
-      let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
-      let (b, prefix) = emit(cx, a, at, Ty.String, Op.Concat(out, literal))?
-      let (d, arg) = if spec == "?" {
-        prelude_apply(cx, b, at, "format_debug", [inferred(cx, cx.arena[id].children[index])?], [vs[index]], types.Ty.TyString)?
-      } else if cx.p.table.library && spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyFixed("U64") {
-        unsigned_text(cx, b, at, vs[index])?
-      } else if spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyNamed("std.octets.Bytes", []) {
-        dispatch(cx, b, types.Ty.TyNamed("std.octets.Bytes", []), "render", [vs[index]], Ty.String, at)?
-      } else { render_field(cx, b, at, vs[index], spec)? }
-      let (e, value) = emit(cx, d, at, Ty.String, Op.Concat(prefix, arg))?
+      if part != "" {
+        let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
+        let (b, prefix) = append_text(cx, a, at, out, literal)?
+        s = b
+        out = prefix
+        part = ""
+      }
+      let t = inferred(cx, cx.arena[id].children[index])?
+      let (d, arg) = if spec == "" && t == types.Ty.TyString {
+        (s, vs[index])
+      } else if spec == "?" {
+        prelude_apply(cx, s, at, "format_debug", [t], [vs[index]], types.Ty.TyString)?
+      } else if cx.p.table.library && spec == "" && t == types.Ty.TyFixed("U64") {
+        unsigned_text(cx, s, at, vs[index])?
+      } else if spec == "" && t == types.Ty.TyNamed("std.octets.Bytes", []) {
+        dispatch(cx, s, types.Ty.TyNamed("std.octets.Bytes", []), "render", [vs[index]], Ty.String, at)?
+      } else { render_field(cx, s, at, vs[index], spec)? }
+      let (e, value) = append_text(cx, d, at, out, arg)?
       out = value
       s = e
-      part = ""
     } else { part += c.to_string() }
   }
+  if part == "" && out >= 0 {
+    return Ok((s, out))
+  }
   let (end, suffix) = cfg.emit(s, at, Ty.String, Op.Text(part))
-  emit(cx, end, at, Ty.String, Op.Concat(out, suffix))
+  append_text(cx, end, at, out, suffix)
 }
 
 fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {

@@ -48,6 +48,8 @@ fn main() effects { Console } {
 
 関数の呼び出しの深さは、インタプリタ・ネイティブ・WASM・JavaScript のどれでも 10,000 までです。超えると `SHK-R005` で止まります。JavaScript ではエンジンのスタックが先に尽きることがあり、そのときも `SHK-R005` になります。ネイティブでも、局所変数の多い関数を数千段再帰するとスタックが先に尽き、`SHK-R005` になることがあります。反復回数が大きい処理には `while` を使えます。
 
+値の入れ子にも上限があります。`Cons(Int, List)` のような再帰的な `enum` を 100,000 段を超えてつなげると、同じ `SHK-R005`（`value depth limit exceeded`）で止まります。長い列には `Array` を使ってください。上限の理由は [ADR 0117](https://github.com/ks250206/shiki-lang/blob/main/specification/0117-depth-limits.md) と [ADR 0354](https://github.com/ks250206/shiki-lang/blob/main/specification/0354-linear-string-positions-and-accumulation.md) にあります。
+
 ## 繰り返し
 
 `while 条件 { ... }` は条件が真の間、本体を繰り返します。条件を毎回評価し、本体とループ全体の型は `Unit` です。
