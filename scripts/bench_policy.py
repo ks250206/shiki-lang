@@ -169,7 +169,8 @@ def check_budgets(data):
     shape(data, "the file", "schemaVersion", "units", "platforms", "tolerance")
     require(type(data["schemaVersion"]) is int and data["schemaVersion"] == 1, "schemaVersion", "1")
     for name, unit in shape(data["units"], "units").items():
-        require(unit in ("count", "bytes"), f"the unit of {name}", "count or bytes")
+        # Checked for the whole file, so that a platform without an entry cannot hide it.
+        require(name in STRUCTURE and unit == STRUCTURE[name], f"the unit of {name}", STRUCTURE.get(name, "absent"))
     for unit, tolerance in shape(data["tolerance"], "tolerance", "count", "bytes").items():
         for key, value in shape(tolerance, f"tolerance of {unit}", "percent", "absolute").items():
             require(finite(value) and (key != "percent" or value <= 100), f"{key} of {unit}", "a valid tolerance")

@@ -336,11 +336,13 @@ def probe(case, arm, work, info, timeout, caches=None):
                 measured = {k: v for k, v in measured.items() if k in policy.SCHEDULED}
             elif unstable:
                 fail("unstable", ", ".join(unstable))
-            for name in sorted({k for k, v in measured.items() if v is None} | (first.keys() ^ second.keys())):
+            # Without these two, no run can show that it leaks nothing. A scheduled case has no budget for them.
+            absent = {"alloc_count", "free_count"} - (first.keys() & second.keys())
+            for name in sorted({k for k, v in measured.items() if v is None} | (first.keys() ^ second.keys()) | absent):
                 fail("missing_metric", name)
             for counts in (first, second):
-                if counts.get("alloc_count") != counts.get("free_count"):
-                    fail("leak", f"alloc_count {counts.get('alloc_count')}, free_count {counts.get('free_count')}")
+                if not absent and counts["alloc_count"] != counts["free_count"]:
+                    fail("leak", f"alloc_count {counts['alloc_count']}, free_count {counts['free_count']}")
                     break
             # A counter that depends on the scheduler has no budget. It must not reach one by accident.
             measured = {k: v for k, v in measured.items() if k not in unstable and not (

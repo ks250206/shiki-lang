@@ -110,6 +110,8 @@ class Fake:
                 return SECOND_RUN[self.defect]
             if self.defect == "grow":
                 counts.update(alloc_count=1500, free_count=1500)
+            for name in self.defect.split()[1:] if (self.defect or "").startswith("without ") else ():
+                del counts[name]
             if self.defect == "leak":
                 counts["free_count"] -= 1
             if self.defect == "unstable":
@@ -243,6 +245,15 @@ class Gate(Harness):
                     with self.assertRaises(SystemExit):
                         self.main("update-budgets", fake=Fake(defect))
 
+    def test_a_leak_check_needs_both_counters(self):
+        for names in (["alloc_count", "free_count"], ["alloc_count"], ["free_count"]):
+            for scheduled in (False, True):
+                self.suite = [bench.replace(self.case, scheduled=scheduled)]
+                with self.subTest(names, scheduled=scheduled):
+                    code, report, _ = self.main("check", "--allow-missing-budget", fake=Fake("without " + " ".join(names)))
+                    self.assertEqual((code, [(f["kind"], f["detail"]) for f in report["failures"]]),
+                                     (1, [("missing_metric", n) for n in names]))
+
     def test_damaged_budgets_are_never_missing_budgets(self):
         self.record_budgets()
         good = self.budgets.read_text()
@@ -358,10 +369,17 @@ class Gate(Harness):
     def test_budget_in_another_unit(self):
         self.record_budgets()
         data = json.loads(self.budgets.read_text())
-        data["units"]["copy_bytes"] = "count"
-        self.budgets.write_text(json.dumps(data))
-        code, report, _ = self.main("check")
-        self.assertEqual((code, [f["kind"] for f in report["failures"]]), (1, ["unit_mismatch"]))
+        entry = data["platforms"].pop(bench.platform_key())
+        for platforms in ({bench.platform_key(): entry}, {"other": entry}, {}):
+            for name, unit in (("copy_bytes", "count"), ("alloc_count", "bytes"), ("unknown", "count")):
+                changed = dict(data, platforms=platforms, units={**data["units"], name: unit})
+                self.budgets.write_text(json.dumps(changed))
+                with self.subTest(name, platforms=list(platforms)), \
+                        self.assertRaisesRegex(SystemExit, f"^error: .*the unit of {name} must be"):
+                    self.main("check", "--allow-missing-budget")
+        # The comparison itself refuses it too.
+        failures, _ = policy.check_structure("c", {"copy_bytes": 1}, {"copy_bytes": 1}, data["tolerance"], {"copy_bytes": "count"})
+        self.assertEqual([f["kind"] for f in failures], ["unit_mismatch"])
 
     def test_budget_has_to_cover_the_suite(self):
         code, report, _ = self.main("check")
