@@ -140,9 +140,9 @@ Phase 15 では次だけを認める。単なる未実装をここに加えて�
 `wasm` の通信は、権限の有無にかかわらず静的に拒否する。WASI Preview 1 には、ソケットを作る、または
 接続する呼び出しがなく、生成とリンクの時点で利用できる機能が存在しない。権限の方針（policy）は、
 存在する機能の使用を実行時に許すかどうかを決めるものであり、存在しない機能には働かない。
-ADR 0312 の検査も、`network` を含む policy を Preview 1 では拒否する。したがって、
-`capability/http-client.shiki` と `capability/tcp-client.shiki` の `denied` は、`wasm` では実行時の `permission denied` ではなく、権限を
-与えた場合と同じコンパイル時の拒否を期待する。`wasip2` と `wasm-gc` では機能が存在するため、
+ADR 0312 の検査も、空でない `network` の許可を持つ policy を Preview 1 では拒否する。したがって、
+`capability/http-client.shiki` と `capability/tcp-client.shiki` の `denied` は、`wasm` では実行時の
+`permission denied` ではなく、権限を与えた場合と同じコンパイル時の拒否を期待する。`wasip2` と `wasm-gc` では機能が存在するため、
 同じ `denied` は `required_runtime_error` のままである。
 
 `wasip2` で HTTP の要求を受けるには `handle` を公開する。これは必須の対象である。

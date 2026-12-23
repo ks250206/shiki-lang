@@ -393,6 +393,24 @@ def is_size(value):
     return type(value) is int and value > 0
 
 
+def publication_problem(made):
+    """Why the published file and the output of the route record contradict each other, or None. This holds for
+    every build, whatever it was expected to do and whatever became of it."""
+    published, size = made.get("published"), made.get("publishedBytes")
+    if made.get("route") is None:
+        return "a file was published without a route record" if published else None
+    recorded = [e.get("bytes") for e in made["route"].get("events") or [] if e["event"] == "output"]
+    if not published:
+        if recorded or size is not None:
+            return f"nothing was published, but its size is {size} and the route record says {recorded}"
+        return None
+    if len(recorded) != 1:
+        return f"a file was published, but the route record has {len(recorded)} outputs"
+    if not is_size(size) or not is_size(recorded[0]):
+        return f"sizes are positive numbers, not {size!r} and {recorded}"
+    return None if recorded == [size] else f"the file has {size} bytes, the route record says {recorded}"
+
+
 def artifact_problem(entry, made):
     """Why the published file is not the direct artifact of this target, or None."""
     target, events = entry["target"], made["route"].get("events") or []
@@ -400,11 +418,6 @@ def artifact_problem(entry, made):
         return f"a {made.get('format')} was published where {target} needs a {FORMATS[target]}"
     if not is_sha256(made.get("sha256")):
         return "the file has no digest"
-    recorded = [e.get("bytes") for e in events if e["event"] == "output"]
-    if not is_size(made.get("publishedBytes")) or not all(map(is_size, recorded)):
-        return f"sizes are positive numbers, not {made.get('publishedBytes')!r} and {recorded}"
-    if recorded != [made.get("publishedBytes")]:
-        return f"the file has {made.get('publishedBytes')} bytes, the route record says {recorded}"
     adapters = [(e.get("adapter"), e.get("by")) for e in events if e["event"] == "adapter_attached"]
     if any(a != ("wasi_snapshot_preview1", "stage2") for a in adapters):
         return f"an unknown adapter: {adapters}"
@@ -434,7 +447,7 @@ def points_at_operation(operation, diag, source):
     """Whether a diagnostic's position is the use of an operation. An effect has no call: its use is the
     signature that declares it, so the name of that function is its position (ADR 0363)."""
     start, end = diag.get("startByte"), diag.get("endByte")
-    if not isinstance(start, int) or not isinstance(end, int) or end <= start:
+    if type(start) is not int or type(end) is not int or not 0 <= start < end:
         return False
     data = source.encode()
     text = data[start:end].decode("utf-8", "replace")
@@ -572,6 +585,8 @@ def evaluate(entry, raw, ref, source=""):
         return "timeout", "build: time limit", None
     if made.get("error") or made.get("exit") is None:
         return "env_error", f"build: {made.get('error')}", None
+    if made.get("route") is not None and (why := publication_problem(made)) is not None:
+        return "invalid_artifact", f"artifact: {why}", None
     if kind == "expected_compile_error":
         return evaluate_compile_error(item, made, ref)
     if kind == "intentional_unsupported":
@@ -711,8 +726,23 @@ DIAGNOSTIC = {"code": (str,), "message": (str, NULL), "file": (str, NULL), "star
 ROUTE = {"command": (str,), "target": (str,), "requestedPipeline": (str,), "actualRoute": (str,), "frontend": (str,),
          "stage2": (str,), "reason": (str, NULL), "feature": (str, NULL), "line": (int, NULL), "column": (int, NULL),
          "events": (list,)}
-EVENTS = {"stage2_rejected", "validator_rejected", "host_rejected", "handoff", "fallback", "provider_linked",
-          "adapter_attached", "output"}
+ROUTE_VALUES = {"command": ("build",), "target": ("wasm", "wasm-gc", "wasip2"), "requestedPipeline": ("auto",),
+                "actualRoute": ("core", "legacy", "legacy_fallback", "unsupported"), "frontend": ("stage0", "stage2"),
+                "stage2": ("embedded", "external", "absent")}
+SIDES, WHY = ("stage2", "host"), {"code": re.compile(r"SHK-[A-Z]\d{3}"), "feature": re.compile(r"(?s).+")}
+PHASE = {"phase": ("requirement", "check", "generate", "link", "bundle", "unknown")}
+# The fields of each event (compiler_host/route.rs and its callers), each with its values, its pattern or its type.
+EVENTS = {
+    "stage2_rejected": {"by": ("stage2",), **WHY, **PHASE}, "host_rejected": {"by": ("host",), **WHY, **PHASE},
+    "validator_rejected": {"by": SIDES, **WHY}, "large_function": {"by": ("host",), **WHY},
+    "handoff": {"by": ("stage2",), "from": ("stage2",), "to": ("host",)},
+    "fallback": {"by": ("host",), "to": ("bundled_runner",), "permittedBy": ("auto",)},
+    "provider_linked": {"by": SIDES},
+    "adapter_attached": {"by": SIDES, "adapter": ("wasi_snapshot_preview1",), "world": ("command", "proxy")},
+    "output": {"by": SIDES, "artifact": ("direct", "bundled_runner"), "bytes": int}}
+# Where a rejection happened. All of it is known, or none.
+SITE = ("span", "line", "column")
+SITED = {"stage2_rejected", "host_rejected", "large_function"}
 RUN = {"exit": (int, NULL), "ms": (int,), "diagnostic": (dict, NULL), "files": (dict,),
        **{f"stdout{k}": v for k, v in STREAM.items()}, **{f"stderr{k}": v for k, v in STREAM.items()}}
 ARTIFACT = {"sha256": (str, NULL), "publishedBytes": (int, NULL), "format": (str, NULL), "entryPoint": (str, NULL),
@@ -745,27 +775,104 @@ def shape_problems(value, shape, where, optional=None):
             yield f"{where}.{key} is {v!r}"
 
 
+def position_problem(start, end):
+    """A negative offset would count from the end of the source."""
+    if start is None and end is None:
+        return None
+    ok = type(start) is int and type(end) is int and 0 <= start <= end
+    return None if ok else f"has the position {start!r} to {end!r}"
+
+
+def event_problems(where, event):
+    """An event has exactly the fields of its kind."""
+    kind = event.get("event") if type(event) is dict else None
+    if type(kind) is not str or kind not in EVENTS:
+        yield f"{where} is an unknown event {event!r}"
+        return
+    where, fields = f"{where} ({kind})", EVENTS[kind]
+    site = [k for k in SITE if k in event] if kind in SITED else []
+    for key in sorted(fields.keys() - event.keys()):
+        yield f"{where} lacks {key}"
+    for key, value in event.items():
+        if key == "event" or key in site:
+            continue
+        rule = fields.get(key)
+        if rule is None:
+            yield f"{where} has an unknown field {key}"
+        elif not (is_size(value) if rule is int else type(value) is str and (
+                value in rule if type(rule) is tuple else rule.fullmatch(value) is not None)):
+            yield f"{where}.{key} is {value!r}"
+    if not site or len(site) == len(SITE) and all(event[k] is None for k in SITE):
+        return
+    if len(site) != len(SITE):
+        yield f"{where} has only {', '.join(site)} of its position"
+        return
+    broken = list(shape_problems(event["span"], {"file": (str,), "startByte": (int,), "endByte": (int,)}, f"{where}.span"))
+    yield from broken
+    if not broken and (why := position_problem(event["span"]["startByte"], event["span"]["endByte"])) is not None:
+        yield f"{where}.span {why}"
+    for key in ("line", "column"):
+        if not is_size(event[key]):
+            yield f"{where}.{key} is {event[key]!r}"
+
+
+def route_problems(where, route):
+    """The shape of a route record, and what its parts say about each other."""
+    broken = list(shape_problems(route, ROUTE, where))
+    if not broken:
+        broken = [f"{where}.{k} is {route[k]!r}" for k, allowed in ROUTE_VALUES.items() if route[k] not in allowed]
+        for i, event in enumerate(route["events"]):
+            broken += event_problems(f"{where}.events[{i}]", event)
+    if broken:
+        yield from broken
+        return
+    names, final = [e["event"] for e in route["events"]], route["actualRoute"]
+    if ("fallback" in names) != (final == "legacy_fallback"):
+        yield f"{where} is {final}, with {names.count('fallback')} fallback events"
+    artifacts = [e["artifact"] for e in route["events"] if e["event"] == "output"]
+    if any(a != {"core": "direct"}.get(final, "bundled_runner") for a in artifacts) or final == "unsupported" and artifacts:
+        yield f"{where} is {final}, with the output {artifacts}"
+    first = first_rejection(route) or {}
+    for key in ("feature", "line", "column"):
+        if route[key] != first.get(key):
+            yield f"{where}.{key} is {route[key]!r}, its first rejection says {first.get(key)!r}"
+
+
 def record_problems(where, record, shape):
     """The shape of one execution, with its diagnostic and its route."""
     found = list(shape_problems(record, shape, where, OPTIONAL))
     if found:
         yield from found
         return
+    if record["ms"] < 0:
+        yield f"{where}.ms is {record['ms']}"
     if record["diagnostic"] is not None:
-        yield from shape_problems(record["diagnostic"], DIAGNOSTIC, f"{where}.diagnostic")
+        found = list(shape_problems(record["diagnostic"], DIAGNOSTIC, f"{where}.diagnostic"))
+        yield from found
+        if not found and (why := position_problem(*(record["diagnostic"][k] for k in ("startByte", "endByte")))):
+            yield f"{where}.diagnostic {why}"
     if shape is not BUILD:
         return
+    if record["format"] not in (None, "module", "component", "empty", "unknown"):
+        yield f"{where}.format is {record['format']!r}"
+    if any(e not in ENTRY_POINTS.values() for e in (record["entryPoint"] or "wasi:cli/run").split(", ")):
+        yield f"{where}.entryPoint is {record['entryPoint']!r}"
     left = {k for k in ARTIFACT if record[k] is not None}
     if not record["published"] and left:
         yield f"{where} published nothing, but has {', '.join(sorted(left))}"
     if record["published"] and (gone := ARTIFACT.keys() - left - {"entryPoint"}):
         yield f"{where} published a file without {', '.join(sorted(gone))}"
     if record["route"] is not None:
-        found = list(shape_problems(record["route"], ROUTE, f"{where}.route"))
+        found = list(route_problems(f"{where}.route", record["route"]))
         yield from found
-        for event in [] if found else record["route"]["events"]:
-            if type(event) is not dict or str(event.get("event")) not in EVENTS:
-                yield f"{where}.route has an unknown event {event!r}"
+        if found:
+            return
+    if (why := publication_problem(record)) is not None:
+        yield f"{where}: {why}"
+    elif record["published"]:
+        artifact = next(e["artifact"] for e in record["route"]["events"] if e["event"] == "output")
+        if record["bundled"] != (artifact == "bundled_runner"):
+            yield f"{where}: the route record says {artifact}, and bundled is {record['bundled']}"
 
 
 def check_evidence(name, value, source, source_name, limit=STREAM_LIMIT):
@@ -804,6 +911,9 @@ def check_result(entry, row, ref, source, rules):
             yield f"{name}: measured with {key} {row.get(key)!r}, the manifest says {entry[key]!r}"
     raw = {"build": row.get("build"), "run": row.get("run")}
     yield from check_evidence(name, raw, source, Path(entry["input"]).name)
+    if row["build"] is not None and type(row["build"].get("route")) is dict and (
+            why := record_problem(entry, row["build"]["route"])) is not None:
+        yield f"{name}: {why}"
     if row["run"] is not None and (row["build"] is None or not row["build"].get("published")):
         yield f"{name}: ran without a published artifact"
     try:
@@ -833,9 +943,11 @@ def is_module_function(want, item, name, file, start, root=ROOT):
     too, so the position must also be that of the function in the library itself."""
     module, operation = want["module"], want["operation"]
     beside = Path(item["path"]).parent / module_file(module)
-    if file != beside.as_posix() or file == item["path"] or (root / beside).exists() or type(start) is not int:
+    if file != beside.as_posix() or file == item["path"] or (root / beside).exists():
         return False
     source = std_modules(root)[module].read_bytes()
+    if type(start) is not int or not 0 <= start < len(source):
+        return False  # A negative offset would count from the end.
     before, after = source[:start].decode("utf-8", "replace"), source[start:].decode("utf-8", "replace")
     declared = re.match(r"\w+", after)
     if declared is None or not re.search(r"\bfn\s+$", before):
@@ -849,15 +961,24 @@ def is_module_function(want, item, name, file, start, root=ROOT):
 
 def probe_problem(want, item, probe, root=ROOT):
     """Why a record does not show that the operation of a standard module ran, or None."""
-    operation = want["operation"]
+    operation, seen = want["operation"], [probe.get(k) for k in ("function", "file", "startByte")]
+    if "error" in probe:
+        return f"the probe failed: {probe['error']}"
     if probe.get("refused") is None:
+        if type(probe.get("exit")) is not int or probe["exit"] != 0:
+            return f"the profiled program ended with {probe.get('exit')!r}"
         if is_module_function(want, item, probe.get("function") or "", probe.get("file"), probe.get("startByte"), root):
             return None
         return f"{probe.get('function')} in {probe.get('file')} is not {operation} of the module"
     # Stopped at a host operation. Only the module calls it, so the module was reached.
     host = probe["refused"]
-    body = dict(functions(std_modules(root)[want["module"]].read_text("utf-8"))).get(operation, "")
-    if "stdin" in item and names_operation(host, body) and not names_operation(host, source_of(item, root)):
+    if any(v is not None for v in seen) or probe.get("calls") != 1:
+        return f"a refusal of {host} cannot also be {probe.get('calls')} profiled calls of {seen[0]}"
+    if type(probe.get("exit")) is not int or probe["exit"] == 0:
+        return f"a refusal of {host} cannot end with {probe.get('exit')!r}"
+    body = dict(functions(strip_source(std_modules(root)[want["module"]].read_text("utf-8")))).get(operation, "")
+    called = re.findall(r"(?<![\w.])[A-Z]\w*\.\w+(?=\s*\()", body)
+    if "stdin" in item and host in called and not names_operation(host, source_of(item, root)):
         return None
     return f"a refusal of {host} does not show that {operation} ran"
 
@@ -914,7 +1035,7 @@ def check_environment(report, root):
 
 def check_report(manifest, report, root=ROOT):
     problems = []
-    if unnamed := [r for r in report["results"] if not isinstance(r.get("id"), str)]:
+    if unnamed := [r for r in report["results"] if type(r) is not dict or type(r.get("id")) is not str]:
         return [f"{len(unnamed)} measurements without an id"]
     wanted = {e["id"]: e for e in entries(manifest)}
     rows = collections.Counter(r["id"] for r in report["results"])
@@ -956,12 +1077,17 @@ def check_report(manifest, report, root=ROOT):
                 problems.append(f"{row['id']}: the input changed after the measurement")
     problems += check_probes(manifest, report, root)
     problems += check_environment(report, root)
-    used = {r["class"] for r in report["results"] if r.get("class")}
-    classes = report.get("classes", {})
+    # check_result has named each class that is not a string.
+    used = {r["class"] for r in report["results"] if r.get("class") and type(r["class"]) is str}
+    classes = report.get("classes")
+    classes = classes if type(classes) is dict else {}
     for name in sorted(used):
         info = classes.get(name)
         if info is None:
             problems.append(f"class {name}: no description")
+            continue
+        if broken := list(shape_problems(info, {k: (str,) for k in ("title", "owner", "reproduction")}, "description")):
+            problems += [f"class {name}: {p}" for p in broken]
             continue
         if not re.fullmatch(r"#\d+|draft:[\w-]+", info.get("owner") or ""):
             problems.append(f"class {name}: no owning issue")
@@ -1115,7 +1241,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     check = sub.add_parser("check", help="validate the manifest and, with --report, the measurements")
-    check.add_argument("--report", action="store_true")
+    check.add_argument("--report", nargs="?", type=Path, const=ROOT / REPORT, metavar="PATH",
+                       help="also check the measurements, of the baseline unless a path is given")
     check.add_argument("--strict", action="store_true", help="also fail while an entry is unmet")
     sub.add_parser("summary", help="rewrite the Markdown summary from the report")
     run = sub.add_parser("run", help="measure every entry")
@@ -1136,7 +1263,7 @@ def main(argv=None):
         import wasm_matrix_run
         return wasm_matrix_run.main(args, manifest)
     if args.command == "summary" or getattr(args, "report", False) or getattr(args, "strict", False):
-        report = load(ROOT / REPORT)
+        report = load(getattr(args, "report", None) or ROOT / REPORT)
         problems += check_report(manifest, report)
         text = summary(manifest, report) if not problems else None
         if args.command == "summary" and text:
