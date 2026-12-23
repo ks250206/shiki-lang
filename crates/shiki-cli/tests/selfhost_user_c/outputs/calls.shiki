@@ -1,0 +1,43 @@
+import std.ffi as ffi
+
+extern "C" fn forces(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+extern "C" fn fused(a: Array[F64], b: Array[F64], k: F64, out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+extern "C" fn mixed(a: ffi.CInt, b: F64, c: Bool, d: F32, e: Int, f: ffi.CInt, g: F64, h: ffi.CInt) -> F64 effects { Unsafe }
+extern "C" fn arrays(a: Array[Int], b: Array[F64], c: Array[F32], d: Array[Bool], oa: ffi.Out[Int], ob: ffi.Out[F64], oc: ffi.Out[F32], od: ffi.Out[Bool]) -> (ffi.CInt, Array[Int], Array[F64], Array[F32], Array[Bool]) effects { Unsafe }
+extern "C" fn untouched(out: ffi.Out[F64], flags: ffi.Out[Bool]) -> (ffi.CInt, Array[F64], Array[Bool]) effects { Unsafe }
+extern "C" fn bad_flags(out: ffi.Out[Bool]) -> (ffi.CInt, Array[Bool]) effects { Unsafe }
+extern "C" fn negate(n: ffi.CInt) -> ffi.CInt effects { Unsafe }
+extern "C" fn scribble(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+extern "C" fn lengths(x: Array[F64], out: ffi.Out[F64]) -> (Int, Array[F64]) effects { Unsafe }
+
+async fn checked(x: Array[F64], n: Int) -> Result[Array[F64], String] effects { Async, Unsafe } {
+  ffi.success(await forces(x, ffi.out(n))?)
+}
+
+async fn main() effects { Async, Unsafe, Console } {
+  let x = [1.5, -2.0, 0.25]
+  println(await checked(x, 3))
+  println(await checked([], 0))
+  // The library rejects a length mismatch through its status.
+  println(await checked(x, 4))
+  println(await forces(x, ffi.out(2)))
+  println(await fused(x, [1.0, 2.0, 3.0], 2.0, ffi.out(3)))
+  match await fused(x, [1.0], 2.0, ffi.out(3)) {
+    Ok(r) => println(ffi.success(r)),
+    Err(e) => println(e),
+  }
+  println(await mixed(ffi.int(-1), 2.5, true, 0.5f32, -3, ffi.int(4), 0.25, ffi.int(-3)))
+  println(await arrays([1, 2, 3], [1.0, 3.0], [0.5f32], [true, false], ffi.out(3), ffi.out(2), ffi.out(1), ffi.out(2)))
+  println(await untouched(ffi.out(3), ffi.out(2)))
+  println(await bad_flags(ffi.out(2)))
+  println(await negate(ffi.int(2147483647)))
+  println(await negate(ffi.int(-2147483648)))
+  println(await negate(ffi.int(2147483648)))
+  // Ranges and lengths come before the call.
+  println(await forces(x, ffi.out(-1)))
+  println(await forces(x, ffi.out(65537)))
+  println(await forces(x, ffi.out(Int.MIN)))
+  println(await lengths(x, ffi.out(5)))
+  println(await scribble(x, ffi.out(3)))
+  println(x)
+}

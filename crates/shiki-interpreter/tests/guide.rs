@@ -4,9 +4,11 @@ use shiki_interpreter::{check, with_standard_module};
 use shiki_syntax::load;
 use std::{fs, path::Path};
 
-/// Portable SIMD types (ADR 0328) are lowered after loading, as `shiki`
-/// does; the kernels get a file id past every loaded module.
-fn simd(program: &mut shiki_syntax::Program) -> shiki_syntax::Fallible<()> {
+/// C declarations (ADR 0375) and portable SIMD types (ADR 0328) are lowered
+/// after loading, as `shiki` does; the kernels get a file id past every
+/// loaded module.
+fn lower(program: &mut shiki_syntax::Program) -> shiki_syntax::Fallible<()> {
+    shiki_interpreter::c_import::prepare(program);
     if shiki_interpreter::simd::uses(program) {
         shiki_interpreter::simd::normalize(program, 1 << 20)?;
     }
@@ -46,7 +48,7 @@ fn verify_page(path: &Path, fence: &str) -> usize {
             )
         })
         .unwrap_or_else(|e| panic!("{location}: {e:?}"));
-        simd(&mut program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        lower(&mut program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
         // A fence titled "<package>/src/lib.shiki" defines that package's entry point.
         let library = opener
             .strip_prefix(opener_tag.as_str())
@@ -204,7 +206,7 @@ fn std_reference_examples() {
             with_standard_module(path, Err(std::io::ErrorKind::NotFound.into()))
         })
         .unwrap_or_else(|e| panic!("{title}: {e:?}"));
-        simd(&mut program).unwrap_or_else(|e| panic!("{title}: {e:?}"));
+        lower(&mut program).unwrap_or_else(|e| panic!("{title}: {e:?}"));
         let checked = check(&program).unwrap_or_else(|e| panic!("{code}\n{e:?}"));
         let mut output = vec![];
         checked

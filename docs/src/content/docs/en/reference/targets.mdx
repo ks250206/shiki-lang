@@ -1,12 +1,12 @@
 ---
 title: Target & Environment Support Matrix
-description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1 and WASI 0.2), GPU, WebGPU, Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 110 stdlib modules and 29 built-in types.
+description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1 and WASI 0.2), GPU, WebGPU, Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 111 stdlib modules and 29 built-in types.
 ---
 
 import { Aside } from '@astrojs/starlight/components'
 import TargetMatrix from '../../../../TargetMatrix.astro'
 
-Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **110-module compatibility matrix**.
+Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **111-module compatibility matrix**.
 
 ## Targets Overview
 
@@ -241,6 +241,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
+| `extern "C"` calls ([output arrays, up to 8 parameters](../../guide/async/#calling-a-c-library-from-a-native-executable)) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
@@ -278,7 +279,7 @@ All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deq
 
 JIT and Wasm-GC use Core IR only, so these lanes are `SHK-B001`, as scalar `F32` and fixed-width integers are. An integer lane trap is reported at the line of `<simd>` that defines the lane operation. The caller appears in the backtrace.
 
-## All 109 Standard Library Modules
+## All 116 Standard Library Modules
 
 Click any module name to open its full English API reference page with types, field tables, method signatures, code examples, and per-target notes.
 

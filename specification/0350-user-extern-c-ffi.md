@@ -6,6 +6,10 @@ host owns the policy and must trust the actual prototypes, libraries,
 dependencies, constructors, search environment and toolchain. No binary
 symbol table proves a C prototype. Native code has full process privileges.
 
+[ADR 0375](0375-extern-c-output-arrays-and-handles.md) extends the source
+rules below: up to eight parameters, output arrays, C `int` and an element
+limit for each grant.
+
 ## Source and ABI
 
 Use an ASCII function identifier other than `main`, zero to two ordinary

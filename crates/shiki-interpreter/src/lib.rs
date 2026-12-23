@@ -6,8 +6,10 @@ mod array;
 mod autodiff;
 mod basics;
 mod bulk;
+pub mod c_import;
 mod check;
 mod task_lowering;
+pub use c_import::is_c_import;
 pub use task_lowering::prepare_host;
 /// Operations bound by a task handler, in callback argument order.
 pub fn host_operations(name: &str) -> Option<&'static [&'static str]> {

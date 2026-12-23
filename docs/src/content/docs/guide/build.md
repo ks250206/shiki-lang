@@ -209,7 +209,7 @@ Ok(())
 | `system`、`signals` | `Sys.*` の項目と、`Signal.listen` で受け取るシグナル |
 | `random` | `Random.bytes`、`std.uuid`・`std.ulid`・`std.nanoid` の生成関数 |
 | `clock` | `false` で時刻の読み取りを拒否 |
-| `c_functions` | [`extern "C"` の関数](../async/)の呼び出し |
+| `c_functions` | [`extern "C"` の関数](../async/)の呼び出し。配列の要素数の上限は関数ごとに `array_limit` で指定 |
 
 相対パスはポリシーファイルのあるディレクトリが基準です。未知のキーや不正な値があると、プログラムを始めずに終了コード 2 で止まります。
 

@@ -1,10 +1,16 @@
-//! Additional post-inference checks for ADRs 0327, 0355 and 0359 on the
-//! frozen frontend.
+//! Additional post-inference checks for ADRs 0327, 0355, 0359 and 0375 on
+//! the frozen frontend.
 use crate::{Checked, Ty, parallel};
 use shiki_syntax::{Diagnostic, Expr, ExprKind, Fallible, Function, Program, Span, Statement};
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {
-    let checked = crate::check::check(program)?;
+    let checked = crate::check::check(program).map_err(|error| {
+        // Diagnostics come in source order, also across the two checks.
+        crate::c_import::declaration_errors(program)
+            .into_iter()
+            .find(|d| d.span < error.span)
+            .unwrap_or(error)
+    })?;
     if let Some(error) = checked.extra_errors().into_iter().next() {
         return Err(error);
     }
@@ -14,8 +20,15 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
 pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
     match crate::check::check(program) {
         Ok(checked) => checked.extra_errors(),
-        Err(_) => crate::check::diagnostics(program),
+        Err(_) => seed_errors(program),
     }
+}
+
+fn seed_errors(program: &Program) -> Vec<Diagnostic> {
+    let mut errors = crate::check::diagnostics(program);
+    errors.extend(crate::c_import::declaration_errors(program));
+    errors.sort_by_key(|d| d.span);
+    errors
 }
 
 // The frozen recovering checker discards its type table on any error.
@@ -37,7 +50,7 @@ pub(crate) fn collect_in_place(program: &mut Program) -> Vec<Diagnostic> {
 fn collect_errors(program: &mut Program) -> Vec<Diagnostic> {
     let mut errors = match crate::check::check(program) {
         Ok(checked) => return checked.extra_errors(),
-        Err(_) => crate::check::diagnostics(program),
+        Err(_) => seed_errors(program),
     };
     let kernel = crate::ir::prelude::function("array_par_map");
     if errors.is_empty() || !program.functions.iter().any(|f| f.name.text == kernel) {
@@ -190,6 +203,7 @@ impl Checked<'_> {
         let mut errors = self.check_parallel_arrays();
         errors.extend(self.map_helper_errors());
         errors.extend(self.check_methods());
+        errors.extend(self.c_import_errors());
         errors.sort_by_key(|d| d.span);
         errors
     }

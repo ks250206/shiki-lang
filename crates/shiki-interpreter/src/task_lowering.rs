@@ -8,6 +8,7 @@ use shiki_syntax::{
 use std::{collections::HashMap, sync::Arc};
 
 pub fn prepare_host(mut program: Program) -> Program {
+    crate::c_import::prepare(&mut program);
     let mut pass = Lower {
         signatures: HashMap::new(),
         helpers: vec![],

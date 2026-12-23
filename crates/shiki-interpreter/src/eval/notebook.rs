@@ -408,7 +408,7 @@ impl Notebook {
             .map(|i| (i.alias.text, i.path))
             .collect::<BTreeMap<_, _>>();
         let mut loaded = BTreeSet::new();
-        let program = shiki_syntax::load_package(
+        let mut program = shiki_syntax::load_package(
             src,
             |_, path| (0, path.to_owned()),
             |_, path, _| {
@@ -420,6 +420,7 @@ impl Notebook {
                 Ok(text.clone())
             },
         )?;
+        crate::c_import::prepare(&mut program);
         // Only entry-file functions are cells. Linked library declarations
         // follow them, and may contain other kinds of declarations.
         let count = program

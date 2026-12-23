@@ -381,6 +381,10 @@ const MODULE_OVERRIDES = {
     playground: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
     browser: partial('一部対応（eventstore.project のみライブラリ出力可）', 'Partial (pure eventstore.project exportable)'),
   },
+  // `extern "C"` calls (ADR 0375).
+  ffi: cliOnlyModule('C 関数の呼び出し (--policy c_functions)', 'C function calls (--policy c_functions)', {
+    native: full('完全対応（64 ビット版。c_functions の許可が必須）', 'Full support (64-bit targets, requires a c_functions grant)'),
+  }),
   sql: cliOnlyModule('SQLite / PostgreSQL (--policy databases)', 'SQLite / PostgreSQL (--policy databases)'),
   net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)'),
   process: cliOnlyModule('外部プロセス起動 (--policy spawns)', 'Subprocess spawning (--policy spawns)'),

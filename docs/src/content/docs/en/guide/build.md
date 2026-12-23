@@ -208,7 +208,7 @@ The run writes `data/report.txt` and removes the temporary directory on exit.
 | `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
 | `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |
 | `clock` | `false` rejects clock reads |
-| `c_functions` | Calls to [`extern "C"` functions](../async/) |
+| `c_functions` | Calls to [`extern "C"` functions](../async/). `array_limit` caps the array elements per function |
 
 Relative paths start at the directory of the policy file. An unknown key or invalid value stops the program with status 2 before `main` starts.
 

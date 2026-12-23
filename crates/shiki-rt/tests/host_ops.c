@@ -395,6 +395,10 @@ static void c_imports(void) {
         "\"total\":{\"library\":\"fixture.so\",\"params\":[\"Array[F64]\",\"F64\"],\"result\":\"F64\"}},"
         "\"system\":[\"pid\"]}"));
     assert(grants.clock_allowed && grants.facts == 4);
+    // ADR 0375. The element limit is optional and bounded.
+    assert(accepts(
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[\"Out[F64]\"],"
+        "\"result\":\"CInt\",\"array_limit\":16777216}}}"));
     static const char *const invalid[] = {
         "{\"c_functions\":[]}",
         "{\"c_functions\":{\"f\":{}}}",
@@ -406,6 +410,10 @@ static void c_imports(void) {
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":\"Int\",\"result\":\"Int\"}}}",
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[\"Int\",1],\"result\":\"Int\"}}}",
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":false}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"array_limit\":0}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"array_limit\":16777217}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"array_limit\":-1}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"array_limit\":1}}}",
         "{\"files\":{\"root\":\".\",\"allow\":[\"read\"],\"c_functions\":{}}}",
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) assert(!accepts(invalid[i]));

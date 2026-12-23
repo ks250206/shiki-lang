@@ -1058,7 +1058,7 @@ impl Checked<'_> {
             }
         });
         for f in &self.program.functions {
-            if f.extern_c && reachable.contains_key(&(std::ptr::from_ref(f) as usize)) {
+            if crate::is_c_import(f) && reachable.contains_key(&(std::ptr::from_ref(f) as usize)) {
                 return Err(Diagnostic::new(
                     "SHK-B001",
                     f.name.span,
@@ -1328,7 +1328,7 @@ impl Checked<'_> {
                     f.asynchronous
                         && crate::sync_api::operation(&f.name.text).is_none()
                         && !f.generator
-                        && !f.extern_c
+                        && !crate::is_c_import(f)
                         && !f.ghost
                         && f.requires.is_empty()
                         && f.ensures.is_empty()
@@ -1539,7 +1539,7 @@ impl Checked<'_> {
         loop {
             while let Some(i) = lower.pending.pop() {
                 let f = &self.program.functions[i];
-                if f.extern_c {
+                if crate::is_c_import(f) {
                     return Err(Diagnostic::new(
                         "SHK-B001",
                         f.name.span,
@@ -7494,7 +7494,7 @@ fn compute_coop_sync(
     };
 
     for (i, f) in program.functions.iter().enumerate() {
-        if f.ghost || f.extern_c {
+        if f.ghost || crate::is_c_import(f) {
             continue;
         }
         let mut calls = Vec::new();

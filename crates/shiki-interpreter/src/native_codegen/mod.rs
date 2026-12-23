@@ -1,4 +1,5 @@
 //! Shared Core → CLIF translation (ADRs 0273 and 0277).
+use crate::c_import as c;
 use crate::{
     ir::{
         self, IrTy, Unsupported,
@@ -38,7 +39,7 @@ fn optimize_native(
     })
 }
 
-pub use emit::slots::{Exclusion, SlotStats};
+pub use emit::slots::{Exclusion, SlotStats, record_descriptor};
 
 mod ad;
 mod columnar;
@@ -209,10 +210,30 @@ pub const COMPILER_HOST: &[&str] = &[
 
 /// Validate the full shape before using this operation to generate a C
 /// prototype. The IR verifier already checks each Perform against it.
-pub fn c_import<'a>(p: &ir::Program<ir::core::Function>, op: &'a ir::Operation) -> Option<&'a str> {
-    fn scalar(t: &IrTy) -> bool {
-        matches!(t, IrTy::Int | IrTy::F64 | IrTy::F32 | IrTy::Bool)
-    }
+pub fn c_import<'a>(
+    p: &ir::Program<ir::core::Function>,
+    op: &'a ir::Operation,
+) -> Option<(&'a str, Vec<c::Param>, c::Scalar)> {
+    // The declaration of a type with one Int field, or none.
+    let holder = |id: &ir::AdtId, name: &str| {
+        let adt = p.adts.get(id.0)?;
+        matches!(&adt.shape, ir::Shape::Record(fields)
+            if c::is_ffi(&adt.item.name, name) && matches!(fields.as_slice(), [f] if f.ty == IrTy::Int))
+        .then_some(())
+    };
+    let element = |t: &IrTy| {
+        Some(match t {
+            IrTy::Int => c::Scalar::Int,
+            IrTy::F64 => c::Scalar::F64,
+            IrTy::F32 => c::Scalar::F32,
+            IrTy::Bool => c::Scalar::Bool,
+            _ => return None,
+        })
+    };
+    let scalar = |t: &IrTy| match t {
+        IrTy::Adt(id, args) if args.is_empty() => holder(id, "CInt").map(|()| c::Scalar::CInt),
+        _ => element(t),
+    };
     let name = op.item.name.strip_prefix("$c.")?.rsplit('.').next()?;
     let (params, IrTy::Adt(id, types)) = op.signature.as_ref()? else {
         return None;
@@ -227,7 +248,7 @@ pub fn c_import<'a>(p: &ir::Program<ir::core::Function>, op: &'a ir::Operation) 
     if name.is_empty()
         || name == "main"
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        || params.len() > 2
+        || params.len() > c::MAX_PARAMS
         || adt.item.name != "Result"
         || variants.len() != 2
         || variants.iter().enumerate().any(|(k, (v, fields))| {
@@ -238,12 +259,44 @@ pub fn c_import<'a>(p: &ir::Program<ir::core::Function>, op: &'a ir::Operation) 
     {
         return None;
     }
-    (scalar(ok)
-        && params.iter().all(|t| match t {
-            IrTy::Array(element) => scalar(element),
-            _ => scalar(t),
-        }))
-    .then_some(name)
+    let params = params
+        .iter()
+        .map(|t| match t {
+            IrTy::Array(t) => element(t).map(c::Param::Array),
+            IrTy::Adt(id, args) if args.len() == 1 => {
+                holder(id, "Out")?;
+                element(&args[0]).map(c::Param::Out)
+            }
+            _ => scalar(t).map(c::Param::Scalar),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let outputs: Vec<_> = params
+        .iter()
+        .filter_map(|p| match p {
+            c::Param::Out(t) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    let result = if outputs.is_empty() {
+        scalar(ok)?
+    } else {
+        // A tuple of the C result and one array for each output.
+        let IrTy::Adt(id, fields) = ok else {
+            return None;
+        };
+        let (first, arrays) = fields.split_first()?;
+        let same = arrays.iter().map(|t| match t {
+            IrTy::Array(t) => element(t),
+            _ => None,
+        });
+        if p.adts.get(id.0)?.item.name != shiki_syntax::TUPLE
+            || !same.eq(outputs.into_iter().map(Some))
+        {
+            return None;
+        }
+        scalar(first)?
+    };
+    Some((name, params, result))
 }
 
 /// Standalone objects have their own host. Never resolve these names

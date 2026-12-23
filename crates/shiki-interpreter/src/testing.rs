@@ -512,7 +512,10 @@ pub(crate) fn probes(
         .filter(|i| !i.derived)
         .flat_map(|i| &i.methods);
     for f in program.functions.iter().chain(methods) {
-        if f.ghost || f.extern_c || f.name.span.is_synthetic() || f.name.text.contains("@default$")
+        if f.ghost
+            || crate::is_c_import(f)
+            || f.name.span.is_synthetic()
+            || f.name.text.contains("@default$")
         {
             continue;
         }

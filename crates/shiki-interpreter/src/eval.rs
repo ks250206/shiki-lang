@@ -1860,7 +1860,7 @@ impl<'a> Vm<'a> {
             return crate::portable::block_on(self.invoke_async(f, args));
         }
         #[cfg(not(target_family = "wasm"))]
-        if f.extern_c {
+        if crate::is_c_import(f) {
             return self.invoke_extern(f, &args);
         }
         if (self.cells.is_some() || self.widgets.is_some())
@@ -4196,6 +4196,7 @@ impl Session {
         // The session is assembled from submissions, so generic traits are
         // expanded here as `parse` does for a file (ADR 0161).
         expand_generic_traits(&mut program)?;
+        crate::c_import::prepare(&mut program);
         let checked = crate::check::check_with_layout(&program, crate::types::ModuleLayout::Repl)?;
         if type_only {
             let ty = tail_span.and_then(|s| checked.type_at(s)).ok_or_else(|| {

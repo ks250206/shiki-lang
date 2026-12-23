@@ -372,18 +372,25 @@ static int policy_text(char **p, PolicyScope *scope, U arg) {
     (void)scope; (void)arg;
     return policy_string(p) != NULL;
 }
+static int policy_array_limit(char **p, PolicyScope *scope, U max) {
+    U limit;
+    (void)scope;
+    return policy_number(p, max, &limit);
+}
 static int policy_grants(char **p, PolicyScope *scope, U arg) {
     (void)arg;
     static const PolicyField fields[] = {
         {"library", policy_text, 0}, {"params", policy_params, 0},
-        {"result", policy_text, 0}, {NULL, NULL, 0}
+        {"result", policy_text, 0},
+        {"array_limit", policy_array_limit, 1u << 24}, // optional, ADR 0375
+        {NULL, NULL, 0}
     };
     if (!policy_take(p, '{')) return 0;
     if (policy_take(p, '}')) return 1;
     do {
         uint64_t seen;
         if (!policy_string(p) || !policy_take(p, ':') ||
-            !policy_fields(p, scope, fields, &seen) || seen != 7) return 0;
+            !policy_fields(p, scope, fields, &seen) || (seen & 7) != 7) return 0;
     } while (policy_take(p, ','));
     return policy_take(p, '}');
 }

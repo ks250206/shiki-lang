@@ -77,7 +77,7 @@ impl Checked<'_> {
 impl<'a> Vm<'a> {
     pub(super) async fn invoke_async(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         portable::check(f.name.span)?;
-        if f.extern_c {
+        if crate::is_c_import(f) {
             return Err(Diagnostic::new(
                 "SHK-B001",
                 f.name.span,

@@ -125,8 +125,8 @@ shiki build total.shiki --target native --pipeline core -o total
 ```
 
 Shared libraries are selected at runtime. This has been verified on
-x86-64 Linux. The loader also targets macOS and Windows MSVC, with
-validation on those platforms pending. The host grants the local symbol,
+x86-64 Linux and arm64 macOS. The loader also targets Windows MSVC, with
+validation pending. The host grants the local symbol,
 exact signature and library path relative to the policy. Without a grant,
 the call returns
 `Err("permission denied: C.total")`. Arguments after `--` cannot grant access.
@@ -142,15 +142,108 @@ leaves a different normalized path is denied, even for the same file.
 The `shiki_` prefix is reserved for internal use. Avoid it in both
 import names and archive exports.
 
-Use zero to two parameters and a scalar result. `Int` and `I64` map to
+Use up to eight parameters and a scalar result. `Int` and `I64` map to
 `int64_t` (spell both `Int` in JSON), `Bool` to `uint8_t` (0 or 1), `F32`
 to `float`, and `F64` to `double`. A one-dimensional array of these scalars
-passes a read-only copy and its `size_t` element count, up to 65,536.
+passes a read-only copy and its `size_t` element count, up to 65,536 by default.
 Never dereference an empty input or retain, free or mutate the pointer.
 Only grant trusted code with matching prototypes. C runs with process
 privileges. Variadic calls, exceptions across the boundary, strings,
 raw pointers and void returns are unsupported.
 See [ADR 0350](https://github.com/ks250206/shiki-lang/blob/main/specification/0350-user-extern-c-ffi.md).
+
+### Output arrays and status codes
+
+Numeric libraries often fill a buffer of the caller and return an `int`
+status. In `std.ffi`, `Out[T]` declares such an output array and `CInt` is
+the C type `int`. Build this `forces.c` as `forces.so`.
+
+```c
+#include <stddef.h>
+
+int forces(const double *x, size_t n, double *out, size_t m) {
+    if (m != n) return 3;
+    for (size_t i = 0; i < n; ++i) out[i] = -2.0 * x[i];
+    return 0;
+}
+```
+
+```shiki
+import std.ffi as ffi
+
+extern "C" fn forces(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+
+async fn run(x: Array[F64], n: Int) -> Result[Array[F64], String] effects { Async, Unsafe } {
+  ffi.success(await forces(x, ffi.out(n))?)
+}
+
+async fn main() effects { Async, Unsafe, Console } {
+  println(await run([1.5, -2.0], 2))
+  println(await run([1.5, -2.0], 3))
+}
+```
+
+```json
+{
+  "c_functions": {
+    "forces": {
+      "library": "forces.so",
+      "params": ["Array[F64]", "Out[F64]"],
+      "result": "CInt",
+      "array_limit": 1000000
+    }
+  }
+}
+```
+
+The program prints `Ok([-3, 4])` and `Err("C status 3")`.
+
+- `ffi.out(n)` sets the length. C receives a pointer to `n` elements that
+  are all zero (`false` for `Bool`), then `n` itself. Elements that C does
+  not write stay zero.
+- The declared result is a tuple of the C return value and one array for
+  each `Out` parameter, in the same order. The policy's `result` names the
+  C return value only.
+- `ffi.success` treats 0 as success and turns any other status into
+  `Err("C status N")`. Read `status.value` if your library uses another
+  convention.
+- C receives a copy of each input array, so a stray write never changes the
+  original.
+- `array_limit` caps the elements of each array. It defaults to 65,536 and
+  accepts 1 to 16,777,216.
+
+A negative length, a `CInt` outside the range of `int` and an array over the
+limit give `Err` before C runs.
+
+### Objects owned by the C library
+
+Receive the pointer as an `Int` and release it with `defer`. Here the C
+function `potential_new` writes the new pointer to the output array as an
+`int64_t`.
+
+```shiki
+import std.ffi as ffi
+
+extern "C" fn potential_new(k: F64, handle: ffi.Out[Int]) -> (ffi.CInt, Array[Int]) effects { Unsafe }
+extern "C" fn potential_eval(handle: Int, x: Array[F64], f: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+extern "C" fn potential_free(handle: Int) -> ffi.CInt effects { Unsafe }
+
+async fn forces(k: F64, x: Array[F64]) -> Result[Array[F64], String] effects { Async, Unsafe } {
+  let handle = ffi.success(await potential_new(k, ffi.out(1))?)?
+  let p = handle[0]
+  defer {
+    let _ = await potential_free(p)
+  }
+  ffi.success(await potential_eval(p, x, ffi.out(x.len()))?)
+}
+```
+
+`potential_free` runs exactly once: at the end of the function, after `?`
+and when `Task.timeout` cancels the call. Without the `defer` nothing
+releases the object. To hand an object to other functions, wrap the `Int` in
+an `affine struct` and release it in a function that consumes
+the struct. Closing twice then does not compile. See
+[ADR 0375](https://github.com/ks250206/shiki-lang/blob/main/specification/0375-extern-c-output-arrays-and-handles.md).
 
 ## Native through the Core pipeline
 
