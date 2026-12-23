@@ -968,9 +968,35 @@ world w {{ use c:d/x@{v}.{{r}}; export put: func(v: r); }}"
         let world = format!("package a:b; world w {{ {definition} export put: func(v: r); }}");
         contains(
             &conform_error(&world, &version("1.0.0")).to_string(),
-            &["expected 'r' of import world, found 'r' of import c:d/x@1.0.0"],
+            &["expected 'r' of import world a:b/w, found 'r' of import c:d/x@1.0.0"],
         );
     }
+    // The types of a world belong to that world, its package and version.
+    let store = |package: &str, body: &str| {
+        format!("package {package}; world w {{ record entry {{ n: s64 }} {body} }}")
+    };
+    let put = "export put: func(e: entry);";
+    let first = store("acme:store@1.0.0", put);
+    for other in ["acme:store@2.0.0", "acme:store", "other:store@1.0.0"] {
+        let id = other.replacen("store", "store/w", 1);
+        contains(
+            &conform_error(&first, &store(other, put)).to_string(),
+            &[&format!(
+                "expected 'entry' of import world acme:store/w@1.0.0, found 'entry' of import world {id}"
+            )],
+        );
+    }
+    // `include` copies a type into the including world.
+    let included = format!(
+        "{} world v {{ include w; }}",
+        store("acme:store@1.0.0", put)
+    );
+    let schema = parse(&included, Some("v"));
+    let put = key(Direction::Export, Item::World, "put");
+    assert_eq!(
+        param_type(&schema, &put).world.as_deref(),
+        Some("acme:store/v@1.0.0")
+    );
     // A name for a structural type is only an alias.
     let list = |body: &str| parse(&format!("package a:b; world w {{ {body} }}"), None);
     list("type l = list<s64>; export f: func(v: l);")
@@ -1118,7 +1144,7 @@ fn repeated_includes_are_counted_before_they_are_copied() {
             .collect::<String>();
         format!("package a:b; world base {{\n{functions}}}\n{worlds}")
     };
-    // Resolved, this would have 200 million functions.
+    // Resolved, this would have 20 million functions.
     let start = std::time::Instant::now();
     let e = error(&worlds(20_000), Some("base"));
     contains(
@@ -1152,6 +1178,27 @@ fn repeated_includes_are_counted_before_they_are_copied() {
         ));
     }
     contains(&error(&text, Some("w9")), &["app.wit:10:7: resolving 28"]);
+    // One type of a world is one item, but each copy has all its members.
+    let list = |member: &str, n: usize| {
+        (0..n)
+            .map(|i| format!("{}, ", member.replace('#', &i.to_string())))
+            .collect::<String>()
+    };
+    for body in [
+        format!("record r {{ {} }}", list("m#: s64", 10_000)),
+        format!("variant r {{ {} }}", list("m#(s64)", 10_000)),
+        format!("enum r {{ {} }}", list("m#", 10_000)),
+        format!("flags r {{ {} }}", list("m#", 10_000)),
+        format!("type r = tuple<{}>;", list("s64", 10_000)),
+    ] {
+        let includes = list("world w#", 1000).replace(", ", " { include base; }\n");
+        let text = format!("package a:b; world base {{\n{body}\n}}\n{includes}");
+        let e = error(&text, Some("base"));
+        contains(
+            &e,
+            &["app.wit:1003:7: resolving 2001 worlds and includes with 1000"],
+        );
+    }
     assert!(start.elapsed().as_secs() < 30);
 }
 

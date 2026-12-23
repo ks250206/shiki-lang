@@ -157,27 +157,51 @@ fn export_key(name: &str) -> Key {
 /// [`declared::check`] for the comparison of types and where it runs. The
 /// order of neither list matters. All missing, extra and duplicate items are
 /// reported together. The rows keep the order of the WIT world.
-fn link<'a>(schema: &'a Schema, names: &[&'a str]) -> io::Result<Vec<(&'a str, &'a FunctionRow)>> {
+fn link<'a>(schema: &'a Schema, names: &[&'a str]) -> io::Result<Vec<Pair<'a>>> {
+    let (pairs, problems) = pair(schema, names);
+    if problems.is_empty() {
+        return Ok(pairs);
+    }
+    let messages = problems.into_iter().map(|(_, message)| message);
+    Err(io::Error::other(messages.collect::<Vec<_>>().join("\n")))
+}
+
+type Pair<'a> = (&'a str, &'a FunctionRow);
+
+/// The pairs that are certain, and the problems of the other functions, each
+/// with the Shiki function if it has one.
+fn pair<'a>(
+    schema: &'a Schema,
+    names: &[&'a str],
+) -> (Vec<Pair<'a>>, Vec<(Option<&'a str>, String)>) {
     let mut problems = Vec::new();
-    let mut declared = BTreeMap::new();
+    let mut declared: BTreeMap<Key, Vec<&str>> = BTreeMap::new();
     for name in names {
         let key = export_key(name);
         if schema.function(&key).is_none() {
-            problems.push(format!(
-                "Shiki function '{name}' has no {key} in WIT world '{}'",
-                schema.world
+            problems.push((
+                Some(*name),
+                format!(
+                    "Shiki function '{name}' has no {key} in WIT world '{}'",
+                    schema.world
+                ),
             ));
         }
-        if let Some(other) = declared.insert(key.clone(), *name) {
-            problems.push(format!(
-                "Shiki functions '{other}' and '{name}' both implement {key}"
+        let same = declared.entry(key.clone()).or_default();
+        if let Some(other) = same.last() {
+            problems.push((
+                Some(*name),
+                format!("Shiki functions '{other}' and '{name}' both implement {key}"),
             ));
         }
+        same.push(name);
     }
     let mut pairs = Vec::new();
     for row in &schema.functions {
-        match declared.get(&row.key) {
-            Some(name) => pairs.push((*name, row)),
+        match declared.get(&row.key).map(Vec::as_slice) {
+            Some([name]) => pairs.push((*name, row)),
+            // Reported above. Nothing says which of them is meant.
+            Some(_) => {}
             None => {
                 let at = row
                     .location
@@ -188,15 +212,11 @@ fn link<'a>(schema: &'a Schema, names: &[&'a str]) -> io::Result<Vec<(&'a str, &
                 } else {
                     "no Shiki function implements the WIT"
                 };
-                problems.push(format!("{at}{message} {}", row.key));
+                problems.push((None, format!("{at}{message} {}", row.key)));
             }
         }
     }
-    if problems.is_empty() {
-        Ok(pairs)
-    } else {
-        Err(io::Error::other(problems.join("\n")))
-    }
+    (pairs, problems)
 }
 
 // Use a single resolver for the browser and guest parameter area, return

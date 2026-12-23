@@ -90,14 +90,19 @@ None of them walks a `Resolve` independently.
   rejected. Limits are 256 files, 1 MiB per file, 8 MiB in total, 4,096
   types, 1,024 functions and type depth 24. `Wit.call` keeps its smaller
   limits from the policy path (64 KiB, 256 functions, 64 parameters).
-* Four more limits protect the resolver. A type can take up to 2 GiB by a
-  conservative estimate, and so can all parameters of one function together.
-  A contract can expand to 2^20 nested types, for each named type and for all
-  functions of the world together. Worlds plus `include` statements, times
-  the declared items and parameters, can be at most 2^21. This is checked
-  before included worlds are copied. In a contract, the limits for a type also apply to types
-  that no function uses. `Wit.call` checks the size only of types that
-  functions use, and has its own expansion limit.
+* Four more limits protect the resolver. By a conservative estimate, a type
+  must take less than 2 GiB (at most `i32::MAX` bytes), and so must all
+  parameters of one function together. A contract can expand to 2^20 nested
+  types, for each named type and for all functions of the world together.
+  The last limit is on the work of resolving. Worlds plus `include`
+  statements, times the items that each could copy, can be at most 2^21.
+  A function counts 1 plus its parameters. A type counts 1 plus its fields,
+  cases, labels or tuple elements. Each name in `include … with { … }` counts
+  as much as the largest item. This is checked before included worlds are
+  copied.
+* In a contract, the limits for a type also apply to types that no function
+  uses. `Wit.call` checks the size only of types that functions use, and has
+  its own expansion limit.
 
 **Diagnostics.** Contract errors use `SHK-B001` and I/O errors `SHK-B002`.
 WIT errors give the WIT file, line and column. Conformance errors give the

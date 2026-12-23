@@ -482,7 +482,7 @@ fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
         (
             "world w { record int { n: s64 } record wit-int { m: s64 } export f: func(a: int, b: wit-int); }",
             [
-                "library.wit:2:40: colliding WIT type names: 'wit-int' of import world and 'int' of import world (library.wit:2:18)",
+                "library.wit:2:40: colliding WIT type names: 'wit-int' of import world a:b/w and 'int' of import world a:b/w (library.wit:2:18)",
                 "both become 'WitInt'",
             ],
         ),

@@ -246,9 +246,17 @@ impl Tabler<'_> {
             other => Kind::Unsupported(format!("unsupported WIT type {}", other.as_str())),
         };
         let owner = match def.owner {
-            TypeOwner::Interface(id) => self.owners.get(&id).cloned(),
+            TypeOwner::Interface(id) => {
+                let owner = self.owners.get(&id).cloned();
+                owner.map(|(direction, item)| (direction, item, None))
+            }
             // The types of a world are imports of the component.
-            TypeOwner::World(_) => Some((Direction::Import, Item::World)),
+            TypeOwner::World(id) => {
+                let world = &self.resolve.worlds[id];
+                let package = world.package.expect("resolved world");
+                let id = self.resolve.id_of_name(package, &world.name);
+                Some((Direction::Import, Item::World, Some(id)))
+            }
             TypeOwner::None => None,
         };
         let sized = !matches!(kind, Kind::Resource);
@@ -256,9 +264,10 @@ impl Tabler<'_> {
         TypeRow {
             name: owner
                 .zip(def.name.clone())
-                .map(|((direction, owner), name)| TypeName {
+                .map(|((direction, owner, world), name)| TypeName {
                     direction,
                     owner,
+                    world,
                     name,
                 }),
             kind,

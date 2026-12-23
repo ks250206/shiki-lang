@@ -154,7 +154,8 @@ pub struct Limits {
     pub depth: usize,
     /// Nested `<`, checked before parsing, because the parser recurses.
     brackets: usize,
-    /// Worlds and `include`s, times the items that each could copy. Checked
+    /// Worlds and `include`s, times the items that each could copy with
+    /// their parameters and members. Checked
     /// before resolving, because the parser copies every included item.
     work: u64,
     checks: Checks,
@@ -266,12 +267,19 @@ impl fmt::Display for Key {
 pub struct TypeName {
     pub direction: Direction,
     pub owner: Item,
+    /// The canonical ID of the world if the owner is [`Item::World`]. An
+    /// interface already names its package and version.
+    pub world: Option<String>,
     pub name: String,
 }
 
 impl fmt::Display for TypeName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "'{}' of {} {}", self.name, self.direction, self.owner)
+        write!(f, "'{}' of {} {}", self.name, self.direction, self.owner)?;
+        match &self.world {
+            Some(world) => write!(f, " {world}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -383,6 +391,9 @@ pub struct Schema {
     /// Every file that was read, sorted by path. This includes files whose
     /// items were not selected.
     pub files: Vec<SourceFile>,
+    /// The world is the placeholder `root:component/root` of the decoder. A
+    /// component does not record the name of the world it was built from.
+    synthetic: bool,
     items: Vec<(Direction, Item, Option<String>)>,
     keys: BTreeMap<Key, usize>,
     /// As parsed, for printing and embedding.
@@ -432,7 +443,9 @@ impl Schema {
 
     /// The types recovered from a component binary.
     pub fn decoded(resolve: Resolve, world: WorldId) -> Result<Self, Error> {
-        deep(|| Self::build(resolve, world, Vec::new(), &Limits::DECODED))
+        let mut schema = deep(|| Self::build(resolve, world, Vec::new(), &Limits::DECODED))?;
+        schema.synthetic = schema.world == "root:component/root";
+        Ok(schema)
     }
 
     fn select(
@@ -548,6 +561,7 @@ impl Schema {
             functions,
             types,
             files,
+            synthetic: false,
             items,
             original: (resolve, world),
             separated: (separated, world),

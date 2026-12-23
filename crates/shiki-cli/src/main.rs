@@ -2994,7 +2994,7 @@ fn execute(
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
             if let Some(inputs) = diagnostics.library {
-                return interop::component(
+                let result = interop::component(
                     &program,
                     &checked,
                     &inputs,
@@ -3002,8 +3002,22 @@ fn execute(
                     target.unwrap(),
                     output,
                     json,
-                )
-                .map(|_| ExitCode::SUCCESS);
+                );
+                let Err(interop::Problems(problems)) = result else {
+                    return Ok(ExitCode::SUCCESS);
+                };
+                let mut problems = problems.into_iter().map(located);
+                let mut last = problems.next().expect("a failure has a problem");
+                for d in problems {
+                    if json {
+                        // JSON has one diagnostic for a failed build.
+                        last.message.push_str(&format!("\n{}", d.message));
+                    } else {
+                        let _ = report_project_diagnostic(project, sources, last, json);
+                        last = d;
+                    }
+                }
+                return Err(last);
             }
             return interop::build(
                 &program,

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use wit_parser::{
-    Function, PackageId, PackageName, Resolve, SourceMap, UnresolvedPackage,
+    Function, PackageId, PackageName, Resolve, SourceMap, TypeDefKind, UnresolvedPackage,
     UnresolvedPackageGroup, WorldItem,
 };
 
@@ -273,10 +273,21 @@ struct Work {
     /// Worlds and `include` statements. Each copies any item at most once.
     copies: u64,
     items: u64,
-    /// `include w with { a as b }` can add an item that has as many
-    /// parameters as any function.
+    /// `include w with { a as b }` can add a copy of the largest item.
     renames: u64,
-    parameters: u64,
+    largest: u64,
+}
+
+/// A copied type copies its fields, cases, labels or elements.
+fn members(kind: &TypeDefKind) -> usize {
+    match kind {
+        TypeDefKind::Record(r) => r.fields.len(),
+        TypeDefKind::Variant(v) => v.cases.len(),
+        TypeDefKind::Enum(e) => e.cases.len(),
+        TypeDefKind::Flags(f) => f.flags.len(),
+        TypeDefKind::Tuple(t) => t.types.len(),
+        _ => 0,
+    }
 }
 
 impl Work {
@@ -286,12 +297,17 @@ impl Work {
         sources: &SourceMap,
         limits: &Limits,
     ) -> Result<(), Error> {
-        let parameters = &mut self.parameters;
-        let mut function = |f: &Function| {
-            *parameters = (*parameters).max(f.params.len() as u64);
-            1 + f.params.len() as u64
+        let largest = &mut self.largest;
+        let mut item = |parts: usize| {
+            let size = 1 + parts as u64;
+            *largest = (*largest).max(size);
+            size
         };
-        self.items += (package.types.len() + package.interfaces.len()) as u64;
+        for (_, ty) in package.types.iter() {
+            self.items += item(members(&ty.kind));
+        }
+        let mut function = |f: &Function| item(f.params.len());
+        self.items += package.interfaces.len() as u64;
         for (_, interface) in package.interfaces.iter() {
             self.items += interface.functions.values().map(&mut function).sum::<u64>();
         }
@@ -316,7 +332,7 @@ impl Work {
         }
         let items = self
             .renames
-            .saturating_mul(1 + self.parameters)
+            .saturating_mul(self.largest)
             .saturating_add(self.items);
         if self.copies.saturating_mul(items) > limits.work {
             return Err(Error::one(

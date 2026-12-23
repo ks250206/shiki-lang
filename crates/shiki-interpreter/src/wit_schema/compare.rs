@@ -1,7 +1,7 @@
 //! Conformance of two schemas. Functions are matched by key, and types by
 //! identity and definition. Both sides are WIT here, so the order of record
 //! fields and of cases is part of the ABI and has to agree.
-use super::{Direction, Error, FunctionRow, Kind, Problem, Schema, TypeRef};
+use super::{Direction, Error, FunctionRow, Kind, Problem, Schema, TypeName, TypeRef};
 use std::collections::{HashMap, HashSet};
 use wit_parser::Type;
 
@@ -76,6 +76,22 @@ struct Comparison<'a> {
     actual: &'a Schema,
     /// Pairs already compared, and whether they differ.
     seen: HashMap<(usize, usize), bool>,
+}
+
+/// Whether two names are one identity. A decoded component calls its world
+/// `root:component/root`, so its own types stand for those of the world that
+/// it is compared with. No other world ID is ever treated as equal.
+fn same(expected: &Schema, x: &TypeName, actual: &Schema, y: &TypeName) -> bool {
+    fn world<'a>(schema: &'a Schema, name: &'a TypeName, other: &'a Schema) -> Option<&'a String> {
+        let own = name.world.as_ref() == Some(&schema.world);
+        if schema.synthetic && own {
+            Some(&other.world)
+        } else {
+            name.world.as_ref()
+        }
+    }
+    (x.direction, &x.owner, &x.name) == (y.direction, &y.owner, &y.name)
+        && world(expected, x, actual) == world(actual, y, expected)
 }
 
 /// Every method adds one message for each difference that it finds. The path
@@ -175,10 +191,12 @@ impl Comparison<'_> {
     ) {
         let (a, b) = (&self.expected.types[i], &self.actual.types[j]);
         // Equal definitions do not make two types equal. The direction and
-        // the owner with its version are part of the identity. A decoded
-        // component calls its world `root:component/root`, but the owner of
-        // the types of a world is always `Item::World`.
-        if (nominal(&a.kind) || nominal(&b.kind)) && a.name != b.name {
+        // the owner with its version are part of the identity.
+        let equal = match (&a.name, &b.name) {
+            (Some(x), Some(y)) => same(self.expected, x, self.actual, y),
+            (x, y) => x.is_none() && y.is_none(),
+        };
+        if (nominal(&a.kind) || nominal(&b.kind)) && !equal {
             out.push(match (&a.name, &b.name) {
                 (Some(x), Some(y)) if x.name == y.name => {
                     format!("{path}expected {x}, found {y}")

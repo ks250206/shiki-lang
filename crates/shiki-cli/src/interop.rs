@@ -276,6 +276,16 @@ fn binary_name(bytes: &[u8], extension: &str) -> String {
     format!("shiki-{:x}.{extension}", Sha256::digest(bytes))
 }
 
+/// Why a library was not built. Each declaration that does not match its WIT
+/// has its own diagnostic. The list is not empty.
+pub struct Problems(pub Vec<Diagnostic>);
+
+impl From<Diagnostic> for Problems {
+    fn from(d: Diagnostic) -> Self {
+        Self(vec![d])
+    }
+}
+
 // A source checkout interprets the same two Shiki passes. No consumer
 // manifest or compiler process is involved in the embedded Stage 2 path.
 pub fn component(
@@ -286,7 +296,7 @@ pub fn component(
     target: &str,
     output: Option<&str>,
     json: bool,
-) -> Fallible<()> {
+) -> Result<(), Problems> {
     use crate::backend::{emit_snapshot, source_emitter};
     use shiki_compiler::compiler_host::{PRELUDE, component};
     let ext = match target {
@@ -296,7 +306,7 @@ pub fn component(
     };
     let path = output.map_or_else(|| input.with_extension(ext), Into::into);
     if path == input {
-        return Err(error("refusing to overwrite source"));
+        return Err(error("refusing to overwrite source").into());
     }
     crate::pipeline::enter_direct("build", target);
     // Preserve the loader's qualified names, including implicit modules,
@@ -304,7 +314,7 @@ pub fn component(
     let mut fields = Vec::new();
     for (key, source) in sources {
         if source.contains('\0') {
-            return Err(error("invalid library source"));
+            return Err(error("invalid library source").into());
         }
         let (name, local) = key.split_once('\0').unwrap_or((key, ""));
         fields.extend([name, local, source]);
@@ -323,6 +333,7 @@ pub fn component(
         .iter()
         .map(|e| component::declared::Declaration {
             name: e.name,
+            span: e.function.name.span,
             params: e
                 .function
                 .params
@@ -333,8 +344,11 @@ pub fn component(
             result: e.result,
         })
         .collect::<Vec<_>>();
-    component::declared::check(checked, &declarations, &description)
-        .map_err(|e| unsupported(api[0].function.name.span, e.to_string()))?;
+    component::declared::check(checked, &declarations, &description).map_err(|problems| {
+        let located =
+            |p: component::declared::Problem| unsupported(p.span.unwrap_or_default(), p.message);
+        Problems(problems.into_iter().map(located).collect())
+    })?;
     let hex = if target == "wit" {
         String::new()
     } else {

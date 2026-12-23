@@ -7,46 +7,77 @@
 //! calls of an embedded Stage 2 send function names and WIT, but no Shiki
 //! types. They run [`super::link`] alone, which does not check types. #673
 //! extends what `compiler/component.shiki` sends.
-use super::{Direction, FunctionRow, Kind, Schema, TypeRef, link, resolve, shiki_case};
+use super::{Direction, FunctionRow, Kind, Schema, TypeRef, pair, resolve, shiki_case};
 use shiki_interpreter::{Boundary, Checked, Ty};
-use shiki_syntax::{TUPLE, Width, variant_name};
-use std::{collections::HashMap, io};
+use shiki_syntax::{Span, TUPLE, Width, variant_name};
+use std::collections::{HashMap, HashSet};
 use wit_parser::Type;
 
 /// One `pub fn` of the entry module with its checked types.
 pub struct Declaration<'a> {
     pub name: &'a str,
+    pub span: Span,
     pub params: Vec<(&'a str, &'a Ty)>,
     pub result: &'a Ty,
 }
 
+/// One difference, at the declaration that it is about. A WIT function that
+/// no declaration implements has only its WIT position, in the message.
+#[derive(Debug, PartialEq)]
+pub struct Problem {
+    pub span: Option<Span>,
+    pub message: String,
+}
+
 /// Check that every declaration has exactly the types of its WIT function.
-/// All differences are reported together.
+/// All differences are reported together, in the order of the source. A
+/// missing or extra function does not hide the types of the others.
 pub fn check(
     checked: &Checked<'_>,
     declarations: &[Declaration<'_>],
     description: &str,
-) -> io::Result<()> {
-    let (schema, _) = resolve(description)?;
+) -> Result<(), Vec<Problem>> {
+    let (schema, _) = resolve(description).map_err(|e| {
+        vec![Problem {
+            span: None,
+            message: e.to_string(),
+        }]
+    })?;
     let names = declarations.iter().map(|d| d.name).collect::<Vec<_>>();
+    let named = |name: &str| {
+        declarations
+            .iter()
+            .find(|d| d.name == name)
+            .expect("only the given names are linked")
+    };
+    let (pairs, unlinked) = pair(&schema, &names);
+    let mut problems = unlinked
+        .into_iter()
+        .map(|(name, message)| Problem {
+            span: name.map(|name| named(name).span),
+            message,
+        })
+        .collect::<Vec<_>>();
     let mut comparison = Comparison {
         checked,
         schema: &schema,
         types: HashMap::new(),
         problems: Vec::new(),
     };
-    for (name, row) in link(&schema, &names)? {
+    for (name, row) in pairs {
         debug_assert_eq!(row.key.direction, Direction::Export);
-        let declaration = declarations
-            .iter()
-            .find(|d| d.name == name)
-            .expect("link returns the given names");
+        let declaration = named(name);
         comparison.function(declaration, row);
+        problems.extend(comparison.problems.drain(..).map(|message| Problem {
+            span: Some(declaration.span),
+            message,
+        }));
     }
-    if comparison.problems.is_empty() {
+    problems.sort_by_key(|p| p.span.map_or((1, 0, 0), |s| (0, s.file, s.start)));
+    if problems.is_empty() {
         Ok(())
     } else {
-        Err(io::Error::other(comparison.problems.join("\n")))
+        Err(problems)
     }
 }
 
@@ -55,32 +86,39 @@ struct Comparison<'a> {
     schema: &'a Schema,
     /// One WIT type is one Shiki type in the whole build.
     types: HashMap<usize, Ty>,
+    /// Of the current function.
     problems: Vec<String>,
 }
 
-/// Whether a parameter can have this WIT name. `labels` in `component.shiki`
-/// adds a prefix before digits and a number after a repeated name.
-fn parameter(name: &str, label: &str) -> bool {
-    let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let base = name
-        .split('_')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-        .to_ascii_lowercase();
-    // `_` and patterns have no name to compare.
-    if !plain || base.is_empty() {
-        return true;
-    }
-    let label = label
-        .strip_prefix("p-")
-        .filter(|_| base.starts_with(|c: char| c.is_ascii_digit()))
-        .unwrap_or(label);
-    label == base
-        || label
-            .strip_prefix(&base)
-            .and_then(|s| s.strip_prefix('-'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+/// The WIT name of each parameter, as `labels` in `component.shiki` assigns
+/// them. A repeated name takes the first free number from 2. `_` gives `None`
+/// and matches any name (ADR 0364, section 2).
+fn labels<'n>(names: impl Iterator<Item = &'n str>) -> Vec<Option<String>> {
+    let mut used = HashSet::new();
+    names
+        .map(|name| {
+            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let mut base = name
+                .split('_')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-")
+                .to_ascii_lowercase();
+            if !plain || base.is_empty() {
+                return None;
+            }
+            if base.starts_with(|c: char| c.is_ascii_digit()) {
+                base.insert_str(0, "p-");
+            }
+            let mut label = base.clone();
+            let mut i = 2;
+            while !used.insert(label.clone()) {
+                label = format!("{base}-{i}");
+                i += 1;
+            }
+            Some(label)
+        })
+        .collect()
 }
 
 fn fixed(width: Width) -> Option<Type> {
@@ -107,11 +145,13 @@ impl Comparison<'_> {
                 row.params.len()
             ));
         }
-        for ((name, ty), field) in declared.params.iter().zip(&row.params) {
+        let labels = labels(declared.params.iter().map(|p| p.0));
+        for (((name, ty), label), field) in declared.params.iter().zip(labels).zip(&row.params) {
             let at = format!("{at}, parameter '{}'", field.name);
-            if !parameter(name, &field.name) {
-                self.problems
-                    .push(format!("{at}: the Shiki parameter is named '{name}'"));
+            if let Some(label) = label.filter(|label| *label != field.name) {
+                self.problems.push(format!(
+                    "{at}: the Shiki parameter is named '{name}', which is '{label}' in WIT"
+                ));
             }
             self.ty(&at, ty, field.ty);
         }
@@ -307,8 +347,9 @@ export shape: func(s: shape);
 }
 ";
 
-    fn compare(wit: &str) -> Result<(), String> {
-        let program = parse(SOURCE).unwrap();
+    /// The span of each problem as source text.
+    fn problems(source: &str, description: &str) -> Vec<(Option<String>, String)> {
+        let program = parse(source).unwrap();
         let checked = shiki_interpreter::check(&program).unwrap();
         let declarations = program
             .functions
@@ -320,6 +361,7 @@ export shape: func(s: shape);
                 };
                 Some(Declaration {
                     name: &f.name.text,
+                    span: f.name.span,
                     params: f
                         .params
                         .iter()
@@ -330,14 +372,23 @@ export shape: func(s: shape);
                 })
             })
             .collect::<Vec<_>>();
-        assert_eq!(declarations.len(), 4);
+        let result = check(&checked, &declarations, description);
+        result
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.span.map(|s| source[s.start..s.end].to_owned()), p.message))
+            .collect()
+    }
+
+    fn compare(wit: &str) -> Result<(), String> {
         // The order of the names is irrelevant.
-        check(
-            &checked,
-            &declarations,
-            &format!("table shape total blend\n{wit}"),
-        )
-        .map_err(|e| e.to_string())
+        let problems = problems(SOURCE, &format!("table shape total blend\n{wit}"));
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let messages = problems.into_iter().map(|p| p.1);
+        Err(messages.collect::<Vec<_>>().join("\n"))
     }
 
     #[test]
@@ -460,5 +511,89 @@ export shape: func(s: shape);
         assert!(compare(&wrong).is_err());
         super::super::layout(&format!("table shape total blend\n{wrong}")).unwrap();
         assert!(super::super::layout(&format!("table shape total\n{wrong}")).is_err());
+    }
+
+    #[test]
+    fn repeated_parameter_names_have_exact_labels() {
+        let source = "pub fn f(x: Int, _x: Int, _: Int, _1: Int, X_: Int, y_2: Int, y: Int, _y: Int) -> Int { x }
+pub fn g(x: Int) -> Int { x }";
+        let run = |f: &str, g: &str| {
+            let params = f
+                .split(' ')
+                .map(|n| format!("{n}: s64"))
+                .collect::<Vec<_>>();
+            let wit = format!(
+                "f g\npackage a:b; world w {{ export f: func({}) -> s64; export g: func({g}: s64) -> s64; }}",
+                params.join(", ")
+            );
+            problems(source, &wit)
+                .into_iter()
+                .map(|p| p.1)
+                .collect::<Vec<_>>()
+        };
+        let exact = "x x-2 arg2 p-1 x-3 y-2 y y-3";
+        assert_eq!(run(exact, "x"), [""; 0]);
+        // `_` accepts any name.
+        assert_eq!(run(&exact.replace("arg2", "z"), "x"), [""; 0]);
+        for label in ["x-99", "x-2", "p-x"] {
+            let e = run(exact, label);
+            assert_eq!(e.len(), 1, "{e:?}");
+            assert!(
+                e[0].contains(&format!(
+                    "parameter '{label}': the Shiki parameter is named 'x', which is 'x' in WIT"
+                )),
+                "{e:?}"
+            );
+        }
+        let e = run("x-2 x arg2 p-1 x-3 y-2 y y-3", "x");
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(
+            e[0].contains("parameter 'x-2': the Shiki parameter is named 'x', which is 'x' in")
+        );
+        assert!(
+            e[1].contains("parameter 'x': the Shiki parameter is named '_x', which is 'x-2' in")
+        );
+        assert_eq!(run("x x-3 arg2 p-1 x-2 y-2 y y-3", "x").len(), 2);
+        assert_eq!(run("x x-2 arg2 p-1 x-3 y-2 y y-2-2", "x").len(), 1);
+    }
+
+    #[test]
+    fn unlinked_functions_do_not_hide_types_and_every_problem_has_its_span() {
+        let source = "pub fn first(x: Int) -> Int { x }
+pub fn second(x: U8) -> U8 { x }
+pub fn third(x: Int) -> Int { x }
+";
+        let wit = "first second third
+package a:b;
+world w {
+  export first: func(x: s64) -> s64;
+  export second: func(x: s8) -> u8;
+  export fourth: func();
+}";
+        let found = problems(source, wit);
+        let expected = [
+            (
+                Some("second"),
+                "export second, parameter 'x': Shiki type U8 does not match WIT type s8",
+            ),
+            (Some("third"), "Shiki function 'third' has no export third"),
+            (
+                None,
+                "library.wit:5:10: no Shiki function implements the WIT export fourth",
+            ),
+        ];
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for ((span, message), (at, part)) in found.iter().zip(expected) {
+            assert_eq!(span.as_deref(), at, "{message}");
+            assert!(message.contains(part), "{message}");
+        }
+        // Two functions for one export are ambiguous, so neither is compared.
+        let twice = "pub fn a_b(x: Int) -> Int { x }\npub fn a__b(x: Int) -> Int { x }\npub fn c(x: Int) -> Int { x }";
+        let wit = "a_b a__b c\npackage a:b; world w { export a-b: func(x: u8) -> s64; export c: func(x: u8) -> s64; }";
+        let found = problems(twice, wit);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0.as_deref(), Some("a__b"));
+        assert!(found[0].1.contains("both implement export a-b"));
+        assert_eq!(found[1].0.as_deref(), Some("c"));
     }
 }
