@@ -124,18 +124,137 @@ fn call_pair(pairs: Array[(Int, Int)], from: Int, end: Int) -> (Int, Int) {
   (-1, -1)
 }
 
-fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Int, prefix: String) -> Input {
+// The edits between two offsets, which is all that `render` reads there.
+fn window(input: Input, start: Int, end: Int) -> Input {
+  let mut lo = 0
+  let mut hi = input.edits.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if input.edits[mid].at.start < start { lo = mid + 1 } else { hi = mid }
+  }
+  let mut edits: Array[Edit] = []
+  while lo < input.edits.len() && input.edits[lo].at.start <= end {
+    edits = edits.push(input.edits[lo])
+    lo += 1
+  }
+  Input { source: input.source, edits }
+}
+
+// The `.=` tokens in order, and the first of them behind a place.
+pub fn dots(l: lexer.Lexed) -> Array[Span] {
+  l.tokens.iter().filter(fn(t: lexer.Token) { t.kind == lexer.Kind.DotEq }).map(fn(t: lexer.Token) { Span { start: t.start, end: t.end } }).collect()
+}
+
+pub fn dot_after(dots: Array[Span], end: Int) -> Option[Span] {
+  let mut lo = 0
+  let mut hi = dots.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if dots[mid].start < end { lo = mid + 1 } else { hi = mid }
+  }
+  dots.get(lo)
+}
+
+// Every statement `place .= call`, by the start of its `.=`.
+fn reassignments(arena: Array[ast.Expr], ts: Array[lexer.Token]) -> Map[Int, Span] {
+  let mut out: Map[Int, Span] = Map.new()
+  for e in arena {
+    if let ast.Syntax.Stmt(ast.Statement.Assign(_)) = e.kind {
+      let place = arena[e.children[0]].span
+      let mut k = token_at(ts, place.end)
+      while !significant(ts[k]) { k += 1 }
+      if ts[k].kind == lexer.Kind.DotEq { out = out.insert(ts[k].start, Span { start: place.start, end: arena[e.children[1]].span.end }) }
+    }
+  }
+  out
+}
+
+// Whether a value reads the same and does nothing wherever it stands in the
+// argument list: a literal, a variable, `.Variant` or a closure. In place it
+// also keeps the type that the parameter gives it.
+fn still(input: Input, ts: Array[lexer.Token], at: Span) -> Bool {
+  let first = ts[token_at(ts, at.start)]
+  let w = lexer.text(input.source, first)
+  if first.kind == lexer.Kind.Ident && w == "fn" {
+    return input.source.chars[scalar(input, at.end) - 1] == '}'
+  }
+  let number = [lexer.Kind.Int, lexer.Kind.Float]
+  if first.end == at.end {
+    return first.kind == lexer.Kind.Ident || first.kind == lexer.Kind.Char || number.contains(first.kind)
+  }
+  let next = ts[token_at(ts, first.end)]
+  next.end == at.end && (w == "-" && number.contains(next.kind) || w == "." && next.kind == lexer.Kind.Ident)
+}
+
+// Whether a value may assign a variable that another one reads. A `let` in it
+// counts too, which only costs a variable.
+fn assigns(ts: Array[lexer.Token], source: lexer.Source, at: Span) -> Bool {
+  let mut k = token_at(ts, at.start)
+  while k < ts.len() && ts[k].end <= at.end {
+    let w = lexer.text(source, ts[k])
+    if ts[k].kind == lexer.Kind.DotEq || ts[k].kind == lexer.Kind.Symbol && w.ends_with("=") && !["==", "!=", "<=", ">="].contains(w) {
+      return true
+    }
+    k += 1
+  }
+  false
+}
+
+// `place .= f(b: v, a: w)` has no spelling for its receiver, so the place and
+// the `.=` stay where they are. The arguments run in source order at the
+// first one, after the receiver, and wait in variables declared before the
+// statement.
+fn reassign(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int, close: Int, dot: Int, statement: Span, prefix: String) -> Input {
+  let pinned = call.values.iter().any(fn(v: Span) { assigns(ts, input.source, v) })
+  let mut declared = ""
+  let mut stored = ""
+  let mut values: Array[String] = []
+  for v in call.values {
+    let value = render(input, v.start, v.end)
+    if !pinned && still(input, ts, v) {
+      values = values.push(value)
+      continue
+    }
+    let name = prefix + "Place" + call.site.end.to_string() + "_" + values.len().to_string()
+    declared += "let mut " + name + " = None; "
+    stored += name + " = Some(" + value + "); "
+    values = values.push(name + ".unwrap()")
+  }
+  let mut args: Array[String] = []
+  for i in 0..<call.slots.len() {
+    let slot = call.slots[i]
+    let arg = if slot < 0 { call.defaults[i].replace("$", prefix) } else { values[slot] }
+    args = args.push(if i == 0 && stored != "" { "{ " + stored + arg + " }" } else { arg })
+  }
+  let result = render(input, dot, open) + "(" + args.join(", ") + ")"
+  if declared == "" {
+    return replace(input, Span { start: dot, end: close }, result)
+  }
+  // `input` is not read again, so the edits grow in place.
+  let mut out = replace(input, Span { start: statement.start, end: statement.start }, "{ " + declared)
+  out = replace(out, Span { start: dot, end: close }, result)
+  replace(out, Span { start: statement.end, end: statement.end }, " }")
+}
+
+// Whether the values of a call do not stand at the places of their slots.
+fn reordered(call: infer.Arguments) -> Bool {
   let mut omitted = false
   let mut last = -1
-  let mut reorder = false
   for slot in call.slots {
     if slot < 0 {
       omitted = true
       continue
     }
-    if omitted || slot < last { reorder = true }
+    if omitted || slot < last {
+      return true
+    }
     last = slot
   }
+  false
+}
+
+fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Int, prefix: String) -> Input {
+  let reorder = reordered(call)
   let mut before = ""
   let mut callee = render(input, start, open)
   let mut at = start
@@ -175,9 +294,31 @@ fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int
   replace(input, Span { start: at, end }, result)
 }
 
+// The first impl that holds a function or whose type name and `@` begin its
+// name, or -1.
+fn owner_of(owners: Map[String, Int], name: String, held: Int) -> Int {
+  let mut owner = held
+  let mut prefix = ""
+  for (i, part) in name.split("@").iter().enumerate() {
+    if i > 0 {
+      if let Some(k) = owners.get(prefix) { if owner < 0 || k < owner { owner = k } }
+      prefix += "@"
+    }
+    prefix += part
+  }
+  owner
+}
+
 fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> String {
-  let mut functions = md.program.functions
-  for item in md.program.impls { functions = functions.concat(item.methods) }
+  // Every function with the impl that holds it, and the first impl of every
+  // type name, which owns the functions hoisted out of its impls.
+  let mut functions = md.program.functions.iter().map(fn(f: ast.Function) { (f, -1) }).collect()
+  let mut owners: Map[String, Int] = Map.new()
+  for (k, item) in md.program.impls.iter().enumerate() {
+    for f in item.methods { functions = functions.push((f, k)) }
+    let owner = resolve.head(item.target)
+    if !owners.contains_key(owner) { owners = owners.insert(owner, k) }
+  }
   // A label whose plan failed must not turn a semantic diagnostic into
   // a parse error in the seed. Valid plans replace these edits below.
   let mut labels: Array[Span] = []
@@ -189,7 +330,7 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     }
   }
   let mut changed = !calls.is_empty() || !labels.is_empty()
-  for f in functions {
+  for (f, _) in functions {
     for p in f.signature.params {
       if p.default_value != None || p.name.text == "self" && p.annotation != None && p.annotation.unwrap().span.start == p.name.span.end { changed = true }
     }
@@ -200,6 +341,7 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
   let l = lexer.lex(text)
   let mut input = input(l)
   labels = labels.iter().filter(fn(at: Span) { at.end <= text.byte_len() && at.start < at.end }).collect().sort_by_key(fn(s: Span) { s.start })
+  let statements = reassignments(md.program.arena, l.tokens)
   let mut stack: Array[Int] = []
   let mut pairs: Array[(Int, Int)] = []
   let mut closing: Map[Int, Int] = Map.new()
@@ -243,7 +385,10 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
       start = t.start
       break
     }
-    input = expand(input, call, open, close, start, awaited, prefix)
+    input = match statements.get(start) {
+      Some(at) if reordered(call) => reassign(input, l.tokens, call, open, close, start, at, prefix),
+      _ => expand(input, call, open, close, start, awaited, prefix),
+    }
     if !imported.contains(call.home) && call.defaults.iter().any(fn(v: String) { v.starts_with("$Mod") }) {
       imports += "import " + call.path + " as " + prefix + "Mod" + call.home.to_string() + "\n"
       imported = imported.insert(call.home)
@@ -269,7 +414,7 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
   }
   let mut helpers = ""
   let mut parameters: Array[Edit] = []
-  for f in functions {
+  for (f, held) in functions {
     for p in f.signature.params {
       let ty = match p.annotation { Some(t) => t.span, None => continue }
       if p.name.text == "self" && ty.start == p.name.span.end {
@@ -279,9 +424,10 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
         let value = md.program.arena[id].span
         // Hoisted associated functions and retained methods both need
         // their impl owner when moving Self outside the impl.
-        let mut body = input
-        for item in md.program.impls {
-          if !item.methods.contains(f) && !f.signature.name.text.starts_with(resolve.head(item.target) + "@") { continue }
+        let mut body = window(input, ty.start, value.end)
+        let owner = owner_of(owners, f.signature.name.text, held)
+        if owner >= 0 {
+          let item = md.program.impls[owner]
           let target = render(input, item.target.span.start, item.target.span.end)
           let mut k = token_at(l.tokens, ty.start)
           while k < l.tokens.len() && l.tokens[k].end <= value.end {
@@ -289,7 +435,6 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
             if lexer.text(l.source, t) == "Self" { body = replace(body, Span { start: t.start, end: t.end }, target) }
             k += 1
           }
-          break
         }
         let annotation = render(body, ty.start, ty.end)
         let mut names: Array[String] = []

@@ -91,8 +91,7 @@ fn assignment(input: Input, tables: Tables, arena: Array[ast.Expr], c: Array[Int
   if inserts {
     out += "let " + value + " = " + old + ".__value(" + source(input, rhs) + "); "
   } else if receiver.is_some() {
-    let mut start = rhs.start
-    for dot in dots { if dot.start >= arena[c[0]].span.end && start == rhs.start { start = dot.end } }
+    let start = match arguments.dot_after(dots, arena[c[0]].span.end) { Some(dot) => dot.end, None => rhs.start }
     out += "let " + value + " = " + old + "." + arguments.render(input, start, rhs.end).trim() + "; "
   } else if op == "=" {
     // The old item only gives the right side its type. The right side may
@@ -157,7 +156,7 @@ fn translate(text: String, md: resolve.Module, tables: Tables, prefix: String) -
     return text
   }
   let l = lexer.lex(text)
-  let dots = l.tokens.iter().filter(fn(t: lexer.Token) { t.kind == lexer.Kind.DotEq }).map(fn(t: lexer.Token) { Span { start: t.start, end: t.end } }).collect()
+  let dots = arguments.dots(l)
   let mut input = arguments.input(l)
   // Inner sites first, so that an outer one includes their translations.
   for (end, start, i) in sites.sorted() {

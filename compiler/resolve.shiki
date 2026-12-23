@@ -107,11 +107,27 @@ pub struct Globals {
   pub modules: Array[Module],
   pub has_traits: Bool,
   pub has_impls: Bool,
-  // The trait implementations of every type with their modules, and the
-  // names of the traits, both in declaration order. Each operator reads
-  // them, so they are collected once (ADR 0366).
+  // The tables below answer from one pass over the declarations what each
+  // call, operator or bound asks about traits (ADR 0366). Every list keeps
+  // the declaration order.
+  // The implementations of a type with their modules, by `pair` of the type
+  // and the trait as the module writes it, and the traits of every type.
   pub implementations: Map[String, Array[(Int, ast.Impl)]],
   pub interfaces: Map[String, Array[String]],
+  // The same implementations by the full name of the trait.
+  pub implementing: Map[String, Array[(Int, ast.Impl)]],
+  // The traits, built-in ones included, whose implementations for a type
+  // define a member, by `pair` of the type and the member.
+  pub providers: Map[String, Array[String]],
+  // The traits that declare a method, by the name of the method.
+  pub declaring: Map[String, Array[(Int, ast.Trait)]],
+  // The declarations of every trait with their modules, by full name.
+  pub traits: Map[String, Array[(Int, ast.Trait)]],
+  // The implementations in a module of a trait, by the name it is given
+  // there. See `specializations`.
+  pub instances: Map[String, Array[ast.Impl]],
+  // The effect operations of each module. See `operation`.
+  pub operations: Map[String, ast.Prototype],
   pub functions: Map[String, FnSig],
   pub records: Map[String, Record],
   pub enums: Map[String, EnumInfo],
@@ -1006,14 +1022,14 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
     return None
   }
   let (home, raw) = origin(g, m, text)
-  if !g.modules[home].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == raw }) {
+  let declared = traits_in(g, home, raw)
+  if declared.is_empty() {
     // A built-in supertrait. Only the marker traits and Display/Error
     // keep a dyn table without Self in a parameter or result.
     let reason = builtin_objection(q)
     return if reason.is_empty() { None } else { Some(reason) }
   }
-  for t in g.modules[home].program.traits {
-    if t.name.text != raw { continue }
+  for (_, t) in declared {
     if !t.associated.is_empty() {
       return Some("it declares the associated type '" + t.associated[0].text + "'")
     }
@@ -1104,7 +1120,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       if let Some(reason) = dyn_objection(g, m, n.text, []) {
         return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
       }
-      let known = g.modules[home].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == raw })
+      let known = !traits_in(g, home, raw).is_empty()
       // dyn_objection has rejected the built-in traits without a table.
       if !known && q != "Display" && q != "Error" {
         if q == "Send" || q == "Sync" {
@@ -1117,7 +1133,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       }
       let mut markers: Array[String] = []
       for b in bounds[1..<bounds.len()] {
-        if !["Send", "Sync"].contains(b.text) || g.modules[m].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == b.text }) {
+        if !["Send", "Sync"].contains(b.text) || !traits_in(g, m, b.text).is_empty() {
           return Err(problem("SHK-T007", at(file, b.span), "a trait object names one trait; only Send and Sync may follow it"))
         }
         if markers.contains(b.text) {
@@ -1493,22 +1509,79 @@ pub fn canonical(g: Globals, m: Int, raw: String) -> String {
 
 pub fn interfaces(g: Globals, owner: String) -> Array[String] { g.interfaces.get(owner).unwrap_or([]) }
 
-pub fn implementations(g: Globals, owner: String) -> Array[(Int, ast.Impl)] { g.implementations.get(owner).unwrap_or([]) }
+// The implementations for a type of the trait that their module writes as
+// `interface`, which names a built-in trait.
+pub fn implementations(g: Globals, owner: String, interface: String) -> Array[(Int, ast.Impl)] { g.implementations.get(pair(owner, interface)).unwrap_or([]) }
+
+pub fn implementing(g: Globals, owner: String, interface: String) -> Array[(Int, ast.Impl)] { g.implementing.get(pair(owner, interface)).unwrap_or([]) }
+
+pub fn implements(g: Globals, owner: String, interface: String) -> Bool { g.implementing.contains_key(pair(owner, interface)) }
+
+pub fn providers(g: Globals, owner: String, member: String) -> Array[String] { g.providers.get(pair(owner, member)).unwrap_or([]) }
+
+pub fn declaring(g: Globals, method: String) -> Array[(Int, ast.Trait)] { g.declaring.get(method).unwrap_or([]) }
+
+fn pair(owner: String, name: String) -> String { owner + "\0" + name }
+
+// The traits of a full name, and those that module `home` declares as `raw`.
+pub fn traits(g: Globals, name: String) -> Array[(Int, ast.Trait)] { g.traits.get(name).unwrap_or([]) }
+
+pub fn traits_in(g: Globals, home: Int, raw: String) -> Array[(Int, ast.Trait)] { traits(g, g.modules[home].prefix + raw) }
+
+// The implementations that module `home` itself writes for its trait `raw`.
+pub fn specializations(g: Globals, home: Int, raw: String) -> Array[ast.Impl] { g.instances.get(instance_key(home, raw)).unwrap_or([]) }
+
+// The effect operation that module `home` declares as `raw`.
+pub fn operation(g: Globals, home: Int, raw: String) -> Option[ast.Prototype] { g.operations.get(instance_key(home, raw)) }
+
+fn instance_key(home: Int, raw: String) -> String { home.to_string() + "@" + raw }
 
 // Names resolve through the modules only, so these tables are complete
 // before any other part of `g`.
-fn implementation_tables(g: Globals) -> (Map[String, Array[(Int, ast.Impl)]], Map[String, Array[String]]) {
+fn implementation_tables(g: Globals) -> Globals {
   let mut items: Map[String, Array[(Int, ast.Impl)]] = Map.new()
   let mut names: Map[String, Array[String]] = Map.new()
+  let mut implementing: Map[String, Array[(Int, ast.Impl)]] = Map.new()
+  let mut providers: Map[String, Array[String]] = Map.new()
+  let mut declaring: Map[String, Array[(Int, ast.Trait)]] = Map.new()
+  let mut traits: Map[String, Array[(Int, ast.Trait)]] = Map.new()
+  let mut instances: Map[String, Array[ast.Impl]] = Map.new()
+  let mut operations: Map[String, ast.Prototype] = Map.new()
   for m in 0..<g.modules.len() {
-    for i in g.modules[m].program.impls {
+    let md = g.modules[m]
+    for t in md.program.traits {
+      traits = grouped(traits, md.prefix + t.name.text, (m, t))
+      let mut seen: Set[String] = Set.new()
+      for req in t.methods {
+        if seen.contains(req.name.text) { continue }
+        seen = seen.insert(req.name.text)
+        declaring = grouped(declaring, req.name.text, (m, t))
+      }
+    }
+    for op in md.program.operations {
+      let key = instance_key(m, op.name.text)
+      if !operations.contains_key(key) { operations = operations.insert(key, op) }
+    }
+    for i in md.program.impls {
       if i.interface == None { continue }
       let owner = canonical(g, m, head(i.target))
-      items = items.insert(owner, items.get(owner).unwrap_or([]).push((m, i)))
-      names = names.insert(owner, names.get(owner).unwrap_or([]).push(canonical(g, m, interface_name(i))))
+      items = grouped(items, pair(owner, interface_name(i)), (m, i))
+      let interface = canonical(g, m, interface_name(i))
+      names = grouped(names, owner, interface)
+      implementing = grouped(implementing, pair(owner, interface), (m, i))
+      for f in i.methods { providers = grouped(providers, pair(owner, f.signature.name.text), interface) }
+      instances = grouped(instances, instance_key(m, interface_name(i)), i)
     }
   }
-  (items, names)
+  Globals { implementations: items, interfaces: names, implementing, providers, declaring, traits, instances, operations, ..g }
+}
+
+// Add an item to the group of `key`. The table gives the group up first:
+// two references to it would make every push copy the group.
+fn grouped[T](table: Map[String, Array[T]], key: String, item: T) -> Map[String, Array[T]] {
+  let group = table.get(key).unwrap_or([])
+  let rest = table.insert(key, [])
+  rest.insert(key, group.push(item))
 }
 
 pub fn arguments(t: TypeExpr) -> Array[TypeExpr] {
@@ -1524,6 +1597,12 @@ fn associated_type(g: Globals, m: Int, i: ast.Impl, t: Ty) -> Result[Ty, Problem
   let mut children: Array[Ty] = []
   for part in types.parts(t) { children = children.push(associated_type(g, m, i, part)?) }
   Ok(if children.is_empty() { t } else { types.rebuild(t, children) })
+}
+
+fn names_of(names: Array[Name]) -> Set[String] {
+  let mut out: Set[String] = Set.new()
+  for n in names { out = out.insert(n.text) }
+  out
 }
 
 fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
@@ -1559,10 +1638,9 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
       return Err(problem("SHK-T007", site, "duplicate trait implementation"))
     }
     seen = seen.insert(key)
-    for t in g.modules[home].program.traits {
-      if t.name.text != raw { continue }
+    for (_, t) in traits_in(g, home, raw) {
       for parent in t.supers {
-        if !interfaces(g, owner).contains(canonical(g, home, parent.text)) {
+        if !implements(g, owner, canonical(g, home, parent.text)) {
           return Err(problem("SHK-T007", site, "implementing " + name + " for " + owner + " requires an implementation of its supertrait " + canonical(g, home, parent.text)))
         }
       }
@@ -1573,16 +1651,19 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
           return Err(problem("SHK-T007", at(md.file, i.target.span), "missing associated type '" + item.text + "'"))
         }
       }
+      let required = names_of(t.methods.iter().map(fn(req: ast.Prototype) { req.name }).collect())
+      let defaults = names_of(t.defaults.iter().map(fn(d: ast.Function) { d.signature.name }).collect())
+      let mut methods: Map[String, Array[ast.Function]] = Map.new()
       for f in i.methods {
-        if !t.methods.iter().any(fn(req: ast.Prototype) { req.name.text == f.signature.name.text }) {
+        methods = grouped(methods, f.signature.name.text, f)
+        if !required.contains(f.signature.name.text) {
           return Err(problem("SHK-T007", at(md.file, f.signature.name.span), "method '" + f.signature.name.text + "' is not declared in trait " + name))
         }
       }
       for req in t.methods {
         let member = req.name.text
-        let mut found = t.defaults.iter().any(fn(d: ast.Function) { d.signature.name.text == member })
-        for f in i.methods {
-          if f.signature.name.text != member { continue }
+        let mut found = defaults.contains(member)
+        for f in methods.get(member).unwrap_or([]) {
           found = true
           let outer = generic_names(i.generics)
           let receiver = lower(g, m, outer, i.target)?
@@ -1669,9 +1750,8 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
-  let (implementations, interfaces) = implementation_tables(g)
-  g = Globals { implementations, interfaces, ..g }
+  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
+  g = implementation_tables(g)
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
   for m in 0..<count {
@@ -1752,6 +1832,8 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
         _ => types.TUPLE,
       }
       let mut table = g.methods.get(owner).unwrap_or(Map.new())
+      // Only `table` refers to the methods now, so it grows in place.
+      g.methods = g.methods.insert(owner, Map.new())
       for f in i.methods {
         let member = f.signature.name.text
         let site = at(md.file, f.signature.name.span)

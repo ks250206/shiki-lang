@@ -549,8 +549,6 @@ fn effect_clause(p: Input, i: Int, allow_tail: Bool) -> Parsed {
   }
   let stop = closing(p, j)
   let mut seen: Set[String] = Set.new()
-  let mut known: Array[String] = EFFECT_NAMES
-  for n in p.operation_names { known = known.push(n) }
   j += 1
   while j < stop && sep(p.w[j]) { j += 1 }
   while !(j == stop && p.w[j] == "}") {
@@ -583,7 +581,9 @@ fn effect_clause(p: Input, i: Int, allow_tail: Bool) -> Parsed {
       j += 2
     }
     let at = if imported { j - 1 } else { first }
-    if !imported && !known.contains(text) {
+    if !imported && !EFFECT_NAMES.contains(text) && !p.operation_names.contains(text) {
+      let mut known: Array[String] = EFFECT_NAMES
+      for n in p.operation_names { known = known.push(n) }
       let mut hint = did_you_mean(text, known)
       if hint == "" { hint = "; built-in effects: " + EFFECT_NAMES.join(", ") }
       return effect_failure(p, at, j, "unknown effect '" + text + "'" + hint)

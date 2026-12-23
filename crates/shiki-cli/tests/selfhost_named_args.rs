@@ -152,6 +152,101 @@ fn main() effects { Console } {
 }
 "#;
 
+/// The receiver of `.=` is the place before it, which has no name to bind. The
+/// key and the receiver come first, then the arguments in source order.
+const REASSIGN: &str = r#"struct P { a: Int, b: Int }
+impl P {
+  fn mix(self: Self, a: Int, b: Int = 7, c: Int = 1) -> Self {
+    P { a: self.a * 10 + a, b: self.b * 10 + b * c }
+  }
+  fn each(self: Self, f: fn(Int) -> Int, a: Int) -> Self { P { a: f(self.a), b: a } }
+}
+struct Box { p: P, ps: Map[String, Array[P]] }
+fn step(n: Int) -> Int effects { Console } {
+  print(f"<{n}>")
+  n
+}
+fn may(n: Int) -> Result[Int, String] { if n > 0 { Ok(n) } else { Err("no") } }
+fn show(p: P) effects { Console } { println(f" {p.a} {p.b}") }
+fn early(n: Int) -> Result[P, String] {
+  let mut p = P { a: 0, b: 0 }
+  p .= mix(b: 1, a: may(n)?)
+  Ok(p)
+}
+fn main() effects { Console } {
+  let mut p = P { a: 1, b: 1 }
+  p .= mix(b: 2, a: 3)
+  p .= mix(c: 2, a: 3)
+  show(p)
+  let mut xs = [p, p]
+  let old = xs
+  xs[0] .= mix(b: 2, a: 3)
+  xs[step(1)] .= mix(b: step(2), a: step(3))
+  show(xs[1])
+  show(xs[0])
+  show(old[1])
+  let mut m = Map.new().insert(1, p).insert(2, p)
+  m[1] .= mix(b: 2, a: 3)
+  m[step(2)] .= mix(c: step(4), a: step(5))
+  show(m.get(1).unwrap())
+  show(m.get(2).unwrap())
+  let mut box = Box { p, ps: Map.new().insert("k", [p]) }
+  box.p .= mix(b: step(1), a: 2)
+  box.ps["k"][step(0)] .= mix(b: step(5), a: step(6)).mix(b: 1, a: step(7))
+  show(box.p)
+  show(box.ps.get("k").unwrap()[0])
+  p = P { a: 1, b: 1 }
+  p .= mix(1, 2).mix(b: step(6), a: step(7)).mix(b: step(8), a: 9)
+  show(p)
+  let mut q = 0
+  q = 5
+  p .= mix(b: q, a: q)
+  p .= each(a: q, f: fn(x) { x + 1 })
+  p .= mix(b: p.mix(b: step(1), a: 2).a, a: p.a)
+  if q == 5 { p .= mix(b: step(3), a: 1) }
+  show(p)
+  show(p)
+  println(f"{early(0).is_err()} {early(4).unwrap().a}")
+}
+"#;
+const REASSIGN_OUT: &str = " 133 134
+<1><2><3> 1333 1342
+ 1333 1342
+ 133 134
+<2><4><5> 1333 1342
+ 1335 1368
+<1><0><5><6><7> 1332 1341
+ 13367 13451
+<6><7><8> 1179 1268
+<1><3> 1297561 1180123
+ 1297561 1180123
+true 4
+";
+/// A value that assigns a variable which a later one reads, and a literal that
+/// takes the type of its parameter.
+const REASSIGN_ORDER: &str = r#"struct P { a: Int, b: Int }
+enum Way { Up, Down }
+impl P {
+  fn pick(self: Self, way: Way, by: I32, n: Int) -> Self {
+    P { a: match way { Way.Up => 1, Way.Down => 2 }, b: if by == -2i32 { n } else { 0 } }
+  }
+  fn mix(self: Self, a: Int, b: Int) -> Self { P { a: self.a * 10 + a, b: self.b * 10 + b } }
+  fn byte(self: Self, a: U8, b: Int) -> Self { P { a: self.a, b: if a == 4u8 { b } else { 0 } } }
+}
+fn main() effects { Console } {
+  let mut p = P { a: 1, b: 1 }
+  let mut q = 0
+  p .= mix(b: { q = 5
+  q }, a: q)
+  println(f"{p.a} {p.b}")
+  p .= byte(b: 9, a: 4)
+  println(f"{p.a} {p.b}")
+  p .= pick(n: { println("n")
+    -1 }, way: .Down, by: -2)
+  println(f"{p.a} {p.b}")
+}
+"#;
+
 fn success(output: Output) -> String {
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout)
@@ -245,6 +340,7 @@ fn named_and_default_arguments() {
         (GENERIC, "0\n0\n0\n"),
         (SELF, "0\n42\n"),
         (TRAIT, "12\n12\n"),
+        (REASSIGN, REASSIGN_OUT),
     ] {
         fs::write(&src, program).unwrap();
         success(cli(&["check", "main.shiki"]));
@@ -272,6 +368,13 @@ fn named_and_default_arguments() {
             }
             assert_eq!(success(output), expected, "{target}: {program}");
         }
+    }
+    // The JIT has no U8, and wasm-gc no assignment inside an assignment.
+    fs::write(&src, REASSIGN_ORDER).unwrap();
+    for target in [None, Some("native"), Some("js")] {
+        let mut args = vec!["run", "main.shiki"];
+        args.extend(target.iter().flat_map(|t| ["--target", t]));
+        assert_eq!(success(cli(&args)), "15 15\n15 9\nn\n2 -1\n", "{target:?}");
     }
     fs::write(
         &src,
