@@ -132,8 +132,13 @@ fn failures_preserve_output() {
     fail(&request("fn other() {}"), None, "SHK-B001", "emission");
     let mut host = request("fn main() effects { Console } { println(1) }");
     host["profile"] = json!("user");
-    host["core"]["operations"][0]["item"]["name"] = json!("Wit.call");
-    fail(&host, None, "SHK-B001", "unsupported operation: Wit.call");
+    host["core"]["operations"][0]["item"]["name"] = json!("shiki_emit_v1");
+    fail(
+        &host,
+        None,
+        "SHK-B001",
+        "unsupported operation: shiki_emit_v1",
+    );
     fail(
         &v,
         Some(&tmp.path().join("missing")),

@@ -470,7 +470,7 @@ jobs:
   # builds it. Its tests also run native programs, and `selfhost` covers every
   # path that those use.
   component-helper:
-    needs: scope
+    needs: [scope, selfhost-bootstrap]
     if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -492,11 +492,20 @@ jobs:
       - run: cargo fmt --manifest-path "$MANIFEST" --check
       - run: cargo build --locked --release --manifest-path "$MANIFEST"
       - run: cargo clippy --locked --all-targets --manifest-path "$MANIFEST" -- -D warnings
-      # An optimized `shiki` builds the test components much faster.
-      - run: cargo build --locked --release -p shiki-cli --bin shiki
-      - run: cargo test --locked --manifest-path "$MANIFEST" -- --test-threads=1
+      # Reuse the bootstrapped standalone Stage 2 compiler and build the release CLI + native providers.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
+      - run: cargo build --locked --release -p shiki-providers -p shiki-host-providers -p shiki-cli --bin shiki
+      - run: |
+          ulimit -s 65536 || true
+          cargo test --locked --manifest-path "$MANIFEST" -- --test-threads=1
         env:
           SHIKI_BIN: ${{ github.workspace }}/target/release/shiki
+          SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
 
   # Rust and Shiki components in both directions (#678). The three checks have
   # separate results. jco is a reference and cannot fail the job.

@@ -830,11 +830,14 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
     }
 
     // Runner validation can fail after the host has accepted a handoff.
-    fs::write(&src, r#"async fn main() effects { Async, Unsafe } { let r: Result[String, String] = await Wit.call("demo:a/b", "add", "x", 1) }"#).unwrap();
+    fs::write(&src, r#"async fn main() effects { Async, Network } { let _ = await Http.serve_once("127.0.0.1:1", fn(m: String, p: String, b: String) { p }) }"#).unwrap();
     let denied = build_to(&explain, "auto", true, "failed.exe");
     assert_eq!(denied.status.code(), Some(1), "{denied:?}");
     let d: Value = serde_json::from_slice(&denied.stderr).unwrap();
-    assert_eq!(d["message"], "Wit.call requires the native interpreter");
+    assert_eq!(
+        d["message"],
+        "Http.serve_once requires the native interpreter"
+    );
     assert_eq!(
         event("auto", "legacy_fallback")["reason"],
         "core_unsupported"
