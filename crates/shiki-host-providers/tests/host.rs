@@ -290,6 +290,29 @@ fn open_listeners_are_limited() {
 }
 
 #[test]
+fn every_close_of_a_listener_returns_with_its_place_free() {
+    let (_turn, _, _) = granted();
+    let open: Vec<_> = (0..15).map(|_| listen().0).collect();
+    for _ in 0..1000 {
+        let (last, _) = listen();
+        let start = std::sync::Barrier::new(2);
+        let close = || {
+            start.wait();
+            call(shiki_host_v2_tcp_unlisten, &[handle(last)]).unwrap();
+        };
+        let next = std::thread::scope(|scope| {
+            scope.spawn(close);
+            close();
+            call(shiki_host_v2_tcp_listen, &[text(b"127.0.0.1:0")])
+        });
+        release(next.unwrap().handle);
+        release(last);
+    }
+    open.into_iter().for_each(release);
+    assert_eq!(live(), (0, 0));
+}
+
+#[test]
 fn invalid_calls_return_a_status() {
     let (_turn, _, _) = granted();
     let mut op = null_mut();

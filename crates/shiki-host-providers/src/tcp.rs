@@ -233,10 +233,13 @@ impl Stream {
     fn close(&self) -> Result<()> {
         match self {
             Self::Plain { socket, .. } => {
-                let taken = socket.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(open) = taken {
+                // Shut down and free the slot before the lock: another close
+                // that finds the stream closed may return at once.
+                let mut socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(open) = &*socket {
                     let _ = socket2::SockRef::from(&*open.socket).shutdown(Shutdown::Both);
                 }
+                *socket = None;
             }
             Self::Tls(slot) => {
                 slot.try_lock().map_err(|_| "TCP stream busy")?.take();
@@ -600,5 +603,38 @@ mod tests {
             drop((half, stream));
             assert_eq!(slots.available_permits(), 1);
         });
+    }
+
+    /// Of two closes at once, one finds the stream closed already. It must not
+    /// return before the other has freed the slot.
+    #[test]
+    fn every_close_returns_with_the_slot_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        for _ in 0..1000 {
+            let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let _peer = listener.accept().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            let stream = Stream::plain(TcpStream::from_std(socket).unwrap(), Some(slot));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                // An operation that ends halfway, and `Tcp.close`.
+                scope.spawn(|| {
+                    let close = Close(Some(&stream));
+                    start.wait();
+                    drop(close);
+                    assert_eq!(slots.available_permits(), 1);
+                });
+                start.wait();
+                stream.close().unwrap();
+                assert_eq!(slots.available_permits(), 1);
+            });
+        }
     }
 }

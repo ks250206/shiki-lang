@@ -106,8 +106,9 @@ entries! {
     };
     shiki_host_v2_tcp_unlisten => |args| {
         let listener = args.resource::<Listener>(0)?;
-        let socket = listener.lock().take();
-        drop(socket);
+        // Dropped under the lock: another close that finds the listener closed
+        // may return at once, and the address and the place are free then.
+        *listener.lock() = None;
         listener.closed.send_replace(true);
         Ok(Work::Ready(Reply::unit()))
     };
