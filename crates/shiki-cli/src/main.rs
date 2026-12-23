@@ -1720,13 +1720,13 @@ fn report_inner(
 /// (ADR 0036).
 fn report_check_errors(
     project: &Project,
-    program: &shiki_syntax::Program,
+    program: &mut shiki_syntax::Program,
     mut first: Diagnostic,
     sources: &[(String, String)],
     json: bool,
 ) -> ExitCode {
     let same = |d: &Diagnostic| d.code == first.code && d.span == first.span;
-    let rest: Vec<_> = if json {
+    let mut rest: Vec<_> = if json {
         vec![]
     } else {
         shiki_interpreter::diagnostics(program)
@@ -1734,6 +1734,8 @@ fn report_check_errors(
             .filter(|d| !same(d))
             .collect()
     };
+    shiki_interpreter::explain_map_loops(program, std::slice::from_mut(&mut first));
+    shiki_interpreter::explain_map_loops(program, &mut rest);
     let lines: Vec<Lines<'_>> = sources.iter().map(|(_, text)| Lines::new(text)).collect();
     first.message = project.user_names(&first.message);
     let status = report_in(
@@ -2579,7 +2581,7 @@ fn execute(
     if let Some(d) = diagnostics.bindings.into_iter().next() {
         return Err(d);
     }
-    let program = result?;
+    let mut program = result?;
     // A runtime error in a moved copy of source text (ADR 0161) is
     // reported where the text is.
     let located = |mut d: Diagnostic| {
@@ -2626,7 +2628,13 @@ fn execute(
     let checked = match shiki_interpreter::check(&program) {
         Ok(checked) => checked,
         Err(first) => {
-            return Ok(report_check_errors(project, &program, first, sources, json));
+            return Ok(report_check_errors(
+                project,
+                &mut program,
+                first,
+                sources,
+                json,
+            ));
         }
     };
     #[cfg(not(target_family = "wasm"))]

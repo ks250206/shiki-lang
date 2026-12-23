@@ -264,6 +264,10 @@ name = "selfhost_interpolation"
 path = "tests/selfhost_interpolation.rs"
 
 [[test]]
+name = "selfhost_practical_additions"
+path = "tests/selfhost_practical_additions.rs"
+
+[[test]]
 name = "selfhost_named_args"
 path = "tests/selfhost_named_args.rs"
 

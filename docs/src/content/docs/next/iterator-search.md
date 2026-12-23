@@ -162,10 +162,10 @@ read 2
 - `intersperse(sep)` は隣り合う要素のあいだに `sep` を挟む遅延イテレータです。要素が 0 個または 1 個のときは `sep` を挟みません。
 - `map_while(f)` は `f` が `Some(y)` を返すあいだ `y` を流し、最初の `None` で終わる遅延イテレータです。`take_while` と `map` を 1 回で行います。
 - `counts()` は要素ごとの出現回数を `Map[T, Int]` にまとめます。要素は `to_sorted_set()` と同じく辞書のキーにできる型です。
-- 集合や辞書へ集めるには `to_sorted_set()` と、組の列からの `to_sorted_map()` を使います。`collect()` は常に配列を返し、代入先の型で集め先が変わることはありません。文字列には `collect_string()` を使います。
+- 集合や辞書へ集めるには `to_sorted_set()` と、組の列からの `to_map()` を使います。同じキーは最後の値が残り、`Map.from(配列)` と同じ結果になります。`to_sorted_map()` は同じ結果を返す別名です。`collect()` は常に配列を返し、代入先の型で集め先が変わることはありません。文字列には `collect_string()` を使います。
 
 ### エフェクトを持つコールバック
 
-`for_each`、`try_for_each`、`fold`、`try_fold`、`reduce`、`any`、`all`、`find`、`position`、`rfind`、`rposition`、`find_map`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`partition`、`group_by_key`、`top_k_by_key`、`bottom_k_by_key` は呼び出しの中でコールバックを使い終えるので、`Console` などのエフェクトを持つ関数を渡せます。呼び出し元にはそのエフェクトが必要です（[多相エフェクト](../../guide/effects/)と同じ規則です）。配列の `sort_by`・`sort_by_key`・`binary_search_by_key`、`Option` と `Result` の `map`・`and_then`・`map_or_else` など、`Map` の `update`・`upsert`・`filter`・`map_values`、`Array.from_fn` も同じです。
+`for_each`、`try_for_each`、`fold`、`try_fold`、`reduce`、`any`、`all`、`find`、`position`、`rfind`、`rposition`、`find_map`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`partition`、`group_by`、`group_by_key`、`top_k_by_key`、`bottom_k_by_key` は呼び出しの中でコールバックを使い終えるので、`Console` などのエフェクトを持つ関数を渡せます。呼び出し元にはそのエフェクトが必要です（[多相エフェクト](../../guide/effects/)と同じ規則です）。配列の `sort_by`・`sort_by_key`・`binary_search_by_key`、`Option` と `Result` の `map`・`and_then`・`map_or_else` など、`Map` の `update`・`upsert`・`filter`・`map_values`、`Array.from_fn` も同じです。
 
 `map`、`filter`、`scan`、`flat_map` などの遅延アダプタは、作った時点ではなく後で `collect` や `for` が走査したときにコールバックを呼びます。イテレータは値として別の関数へ渡せるので、エフェクトを持つコールバックは受け付けず `SHK-E001` になります。途中で出力したいときは、`for_each` や `fold` に処理をまとめるか、`for` 文の本体で呼び出します。

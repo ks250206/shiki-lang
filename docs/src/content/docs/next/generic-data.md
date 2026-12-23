@@ -141,6 +141,6 @@ fn main() effects { Console } {
 
 `sorted`、`sort_by_key` ともに浮動小数点の NaN を末尾にまとめます。NaN 同士は入力順を保ち、負のゼロは正のゼロより先に並びます。`sort_by` の場合は比較関数で順序を決めてください。
 
-複数のキーで並べる、一部のキーだけ降順にする、整列済みの配列を二分探索する、上位 `k` 件だけを取り出す場合は、[配列の並べ替えの補助](../arrays/)（`std.order.Reverse`、`binary_search`、`top_k`、`partition`、`group_by_key`）を使います。
+複数のキーで並べる、一部のキーだけ降順にする、整列済みの配列を二分探索する、上位 `k` 件だけを取り出す場合は、[配列の並べ替えの補助](../arrays/)（`std.order.Reverse`、`binary_search`、`top_k`、`partition`、`group_by`）を使います。
 
 [実行例のソース](https://github.com/ks250206/shiki-lang/blob/main/examples/readings.shiki)

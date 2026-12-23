@@ -1,10 +1,11 @@
-//! Additional post-inference checks for ADR 0327 on the frozen frontend.
+//! Additional post-inference checks for ADRs 0327 and 0359 on the frozen
+//! frontend.
 use crate::{Checked, Ty, parallel};
 use shiki_syntax::{Diagnostic, Expr, ExprKind, Fallible, Function, Program, Span, Statement};
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {
     let checked = crate::check::check(program)?;
-    if let Some(error) = checked.check_parallel_arrays().into_iter().next() {
+    if let Some(error) = checked.extra_errors().into_iter().next() {
         return Err(error);
     }
     Ok(checked)
@@ -12,7 +13,7 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
 
 pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
     match crate::check::check(program) {
-        Ok(checked) => checked.check_parallel_arrays(),
+        Ok(checked) => checked.extra_errors(),
         Err(_) => crate::check::diagnostics(program),
     }
 }
@@ -28,8 +29,14 @@ pub fn collect_diagnostics(mut program: Program) -> Vec<Diagnostic> {
 // The frozen Program is not Clone. A failed normalization can reuse the
 // same diagnostic-only program while its typing stubs are still installed.
 pub(crate) fn collect_in_place(program: &mut Program) -> Vec<Diagnostic> {
+    let mut errors = collect_errors(program);
+    crate::method_checks::explain_map_loops(program, &mut errors);
+    errors
+}
+
+fn collect_errors(program: &mut Program) -> Vec<Diagnostic> {
     let mut errors = match crate::check::check(program) {
-        Ok(checked) => return checked.check_parallel_arrays(),
+        Ok(checked) => return checked.extra_errors(),
         Err(_) => crate::check::diagnostics(program),
     };
     let kernel = crate::ir::prelude::function("array_par_map");
@@ -86,7 +93,7 @@ pub(crate) fn collect_in_place(program: &mut Program) -> Vec<Diagnostic> {
         }
     }
     if skipped && let Ok(checked) = crate::check::check(program) {
-        errors.extend(checked.check_parallel_arrays());
+        errors.extend(checked.extra_errors());
         errors.sort_by_key(|d| d.span);
         errors.dedup_by_key(|d| (d.span, d.code));
     }
@@ -160,18 +167,7 @@ impl Checked<'_> {
     // Inspect the inferred receiver. A user method with the same spelling
     // has its own callback signature and transfer rules.
     fn visit_parallel(&self, mut visit: impl FnMut(&Function, &Expr) -> bool) -> bool {
-        let p = self.program;
-        let functions = p
-            .functions
-            .iter()
-            .chain(p.impls.iter().flat_map(|i| &i.methods))
-            .chain(
-                p.traits
-                    .iter()
-                    .chain(&p.templates)
-                    .flat_map(|t| &t.defaults),
-            );
-        for f in functions {
+        for f in crate::method_checks::functions(self.program) {
             for root in std::iter::once(&f.body)
                 .chain(&f.requires)
                 .chain(&f.ensures)
@@ -188,6 +184,13 @@ impl Checked<'_> {
             }
         }
         false
+    }
+
+    fn extra_errors(&self) -> Vec<Diagnostic> {
+        let mut errors = self.check_parallel_arrays();
+        errors.extend(self.check_methods());
+        errors.sort_by_key(|d| d.span);
+        errors
     }
 
     pub fn check_parallel_arrays(&self) -> Vec<Diagnostic> {

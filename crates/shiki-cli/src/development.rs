@@ -1,8 +1,8 @@
 //! Developer commands share the loader and type checker with execution. Only
 //! debug and bench run user code, with the default host policy.
 use super::*;
-use shiki_interpreter::Checked;
-use shiki_syntax::{Program, format_source, parse_recovering};
+use shiki_interpreter::{Checked, Ty};
+use shiki_syntax::{Expr, ExprKind, Name, Program, format_source, parse_recovering};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -399,7 +399,10 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-W006" => "Remove the private function that nothing calls, or prefix its name with _.",
         "SHK-W007" => "Remove the code after return, break, continue or panic; it never runs.",
         "SHK-W008" => {
-            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007 or SHK-W009) and a reason on the line before the warning."
+            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 or SHK-W010) and a reason on the line before the warning."
+        }
+        "SHK-W010" => {
+            "Use group_by(f) for a map of all elements by key, or sort by the key before group_by_key."
         }
         "SHK-W009" => {
             "Earlier integer ranges and literals already match every value; remove the arm, or merge it into them."
@@ -448,6 +451,7 @@ fn warning(lines: &super::Lines<'_>, span: Span, code: &str, message: String) ->
 /// The lint codes a `// shiki-allow` comment may name.
 pub(crate) const LINT_CODES: &[&str] = &[
     "SHK-W001", "SHK-W002", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007", "SHK-W009",
+    "SHK-W010",
 ];
 
 /// A `// shiki-allow` comment alone on its line: where it is, and the
@@ -1127,6 +1131,72 @@ fn dead_functions(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
     out
 }
 
+/// `group_by_key` makes a new group whenever the key changes, so a map of its
+/// result keeps only the last run of each key (ADR 0359). A sort in the same
+/// method chain makes equal keys adjacent. A method of the program with the
+/// same name on another type is not reported.
+fn lost_groups(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
+    let sequence = |e: &Expr| {
+        matches!(
+            checked.type_at(e.span),
+            Some(Ty::Array(_) | Ty::Iterator(_))
+        )
+    };
+    let grouped = |mut e: &Expr| -> Option<Name> {
+        while let ExprKind::Method(base, name, _) = &e.kind {
+            if !sequence(base) {
+                return None;
+            }
+            match name.text.as_str() {
+                "iter" => e = base,
+                "group_by_key" => {
+                    let mut source = base;
+                    while let ExprKind::Method(base, name, _) = &source.kind {
+                        if name.text.starts_with("sort") {
+                            return None;
+                        }
+                        source = base;
+                    }
+                    return Some(name.clone());
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut found = vec![];
+    for (_, f) in source_functions(p) {
+        f.body.any(&mut |e| {
+            let pairs = match &e.kind {
+                ExprKind::Method(base, name, _)
+                    if matches!(name.text.as_str(), "to_map" | "to_sorted_map")
+                        && matches!(checked.type_at(base.span), Some(Ty::Iterator(_))) =>
+                {
+                    Some(&**base)
+                }
+                ExprKind::Call(name, args)
+                    if matches!(name.text.as_str(), "Map.from" | "SortedMap.from") =>
+                {
+                    args.first()
+                }
+                _ => None,
+            };
+            if let Some(name) = pairs.and_then(&grouped) {
+                found.push(Finding {
+                    anchor: name.span,
+                    span: name.span,
+                    code: "SHK-W010",
+                    message: "group_by_key groups only adjacent elements, so this map keeps the last group of each key; use group_by(f) to group all elements".into(),
+                    fix: vec![],
+                    suppressed: None,
+                });
+            }
+            false
+        });
+    }
+    found
+}
+
 /// Every lint warning of the linted file except formatting (SHK-W002),
 /// in source order, each with its suppression.
 pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
@@ -1184,6 +1254,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
             });
         }
     }
+    found.extend(lost_groups(p, checked));
     found.sort_by_key(|f| f.span.start);
     let ranges = line_ranges(src);
     let list = suppressions(src);

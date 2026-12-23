@@ -8,13 +8,14 @@ import types.{Ty}
 import resolve
 import wasi_host
 
-pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub queues: Bool, pub soft_fixed: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
 fn key(t: Ty) -> String {
   match t {
     Ty.TyCell(_) => "$Cell",
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
+    Ty.TyDeque(_) => "<prelude>.WgDeque",
     Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
     Ty.TyOption(_) => "Option",
@@ -196,6 +197,9 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       let axes = args.iter().skip(1).map(fn(a: Ty) { types.show(a).to_int().unwrap_or(0) }).collect()
       return Ok(ir.Ty.Tensor(types.show(args[0]), axes))
     },
+    // Removing the first item of the prelude's queue copies the rest. Only
+    // the Wasm targets, which have no other queue, use it (ADR 0359).
+    Ty.TyDeque(_) if !table.queues => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
@@ -354,7 +358,7 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { library, native_user: false, wasi, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  let mut table = Table { library, native_user: false, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
   let mut operations: Map[String, Int] = Map.new()
   if bootstrap {
     for (_, name) in imports(table) { operations = operations.insert(name, operations.len() + 3) }

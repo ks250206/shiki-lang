@@ -564,6 +564,8 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && !text.contains("dyn")
             && !text.contains("f\"")
             && !text.contains("import")
+            // The seed knows neither form of Deque.from (ADR 0359).
+            && !text.contains("Deque.from")
             && shiki_syntax::parse_syntax(&text).is_ok()
         {
             return None;

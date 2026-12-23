@@ -1876,8 +1876,8 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let site = if n.text == "BinaryHeap@from" { n.span } else { Span { start: n.span.start, end: n.span.start + "BinaryHeap".len() } }
     return Err(fail(st, site, "SHK-N001", message + "; expected one of 'BinaryHeap.new', 'BinaryHeap.min', 'BinaryHeap.max', 'BinaryHeap.min_by_key' or 'BinaryHeap.max_by_key'"))
   }
-  if n.text == "Deque.from" && !values.is_empty() {
-    let item = values[0]
+  if n.text == "Deque.from" {
+    let (st, item) = builtin_arg(st, values, 0)
     return apply(st, n, types.function([Ty.TyArray(item)], Ty.TyDeque(item)), args, false)
   }
   if n.text == "Deque.new" {
@@ -1944,14 +1944,23 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       if n.text == "@interpolate" && t != Ty.TyNever {
         let spec = specs[slot]
         let at = st.arena[a].span
-        if spec.starts_with("0") && t != Ty.TyInt && t != Ty.TyF64 {
-          return Err(fail(st, at, "SHK-T001", "expected a number for zero padding, found " + types.show(t)))
-        }
-        if spec.starts_with(".") && t != Ty.TyF64 {
-          return Err(fail(st, at, "SHK-T001", "expected F64 for :" + spec + ", found " + types.show(t)))
-        }
-        if ["x", "X", "b", "o"].contains(spec) && t != Ty.TyInt {
-          return Err(fail(st, at, "SHK-T001", "expected Int for :" + spec + ", found " + types.show(t)))
+        match lexer.format_spec(spec) {
+          Some(f) => {
+            let number = t == Ty.TyInt || t == Ty.TyF64
+            if f.zero && !number {
+              return Err(fail(st, at, "SHK-T001", "expected a number for zero padding, found " + types.show(t)))
+            }
+            if f.precision.is_some() && t != Ty.TyF64 {
+              return Err(fail(st, at, "SHK-T001", "expected F64 for :" + spec + ", found " + types.show(t)))
+            }
+            if f.group && !number {
+              return Err(fail(st, at, "SHK-T001", "expected Int or F64 for :" + spec + ", found " + types.show(t)))
+            }
+            if f.radix != "" && t != Ty.TyInt {
+              return Err(fail(st, at, "SHK-T001", "expected Int for :" + spec + ", found " + types.show(t)))
+            }
+          },
+          None => (),
         }
         if !implemented(st, t, "Display") {
           return Err(fail(st, at, "SHK-T007", types.show(t) + " does not implement Display"))
@@ -2233,10 +2242,10 @@ fn ordered(t: Ty) -> Bool {
 fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
   match t {
     Ty.TyArray(item) => {
-      if name == "sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "sorted" && (sortable(st, item) || candidates(st, item).contains("Ord")) {
         return Some(types.function([], t))
       }
-      if name == "is_sorted" && (ordered(item) || candidates(st, item).contains("Ord")) {
+      if name == "is_sorted" && (sortable(st, item) || candidates(st, item).contains("Ord")) {
         return Some(types.function([], Ty.TyBool))
       }
       let joinable = item == Ty.TyString || item == Ty.TyChar || item == Ty.TyInt || item == Ty.TyF64 || item == Ty.TyBool
@@ -2251,7 +2260,7 @@ fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
       }
       None
     },
-    Ty.TyIter(item) => if (name == "min" || name == "max") && (ordered(item) || candidates(st, item).contains("Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
+    Ty.TyIter(item) => if (name == "min" || name == "max") && (sortable(st, item) || candidates(st, item).contains("Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
     Ty.TyOption(inner) => match inner {
       Ty.TyOption(_) => if name == "flatten" { Some(types.function([], inner)) } else { None },
       _ => None,
@@ -2282,7 +2291,7 @@ fn missing_method(st: St, n: Name, t: Ty) -> Option[Problem] {
         Some("use ." + (if m == "contains" { "any" } else { "position" }) + "(fn(x: " + types.show(item) + ") { x == item }), or .collect() to materialize an Array")
       } else if m == "concat" || m == "extend" {
         Some("use .chain(other) to stay lazy, or .collect() to materialize an Array")
-      } else if ["sorted", "sort_by", "sort_by_key", "dedup", "unique"].contains(m) && on_array {
+      } else if ["sorted", "sorted_desc", "sort_by", "sort_by_key", "dedup", "unique"].contains(m) && on_array {
         Some(m + " needs every element at once; call .collect() first to materialize a finite Array explicitly")
       } else if m == "binary_search" || m == "binary_search_by_key" {
         Some(m + " needs random access to a sorted Array; call .collect() first, then sort it")
@@ -2692,6 +2701,21 @@ fn candidates(st: St, t: Ty) -> Array[String] {
   names
 }
 
+// The element or key type that a generic method constrains (ADR 0359).
+// Later uses can still determine it, so `finish_checked` checks it.
+fn require_item(st: St, n: Name, t: Ty, signature: Ty) -> St {
+  let required = match (t, n.text, signature) {
+    (Ty.TyArray(item), "sorted_desc", _) => Some((item, "Order")),
+    (Ty.TyArray(item), "sorted", _) | (Ty.TyArray(item), "is_sorted", _) | (Ty.TyIter(item), "min", _) | (Ty.TyIter(item), "max", _) => Some((item, "Bound")),
+    (_, "group_by", Ty.TyFn(_, Ty.TyMap(key, _), _)) | (_, "to_map", Ty.TyFn(_, Ty.TyMap(key, _), _)) => Some((key, "Hash")),
+    _ => None,
+  }
+  match required {
+    Some((key, kind)) => St { keys: st.keys.push((n.span, key, kind)), ..st },
+    None => st,
+  }
+}
+
 // A constructor's key can be fixed later by the result annotation.
 fn require_key(st: St, n: Name, key: Ty) -> St {
   let kind = if n.text.starts_with("BinaryHeap.") { "Heap" } else if n.text.starts_with("Sorted") { "Sorted" } else { "Hash" }
@@ -2706,6 +2730,19 @@ fn ordered_key(st: St, t: Ty) -> Bool {
   }
 }
 
+// The host's `Globals::ordered`: a built-in ordered key or `Reverse` of one
+// (ADR 0091), or a type whose `Ord` impl has every bound satisfied.
+fn sortable(st: St, t: Ty) -> Bool { builtin_key(t) || implemented(st, t, "Ord") }
+
+fn builtin_key(t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed("std.order.Reverse", args) => args.len() == 1 && builtin_key(args[0]),
+    Ty.TyNamed(q, args) if q == types.TUPLE => !args.is_empty() && args.iter().all(builtin_key),
+    Ty.TyArray(a) | Ty.TyOption(a) => builtin_key(a),
+    _ => ordered(t),
+  }
+}
+
 fn check_key(st: St, site: Span, t: Ty, kind: String) -> Result[Unit, Problem] {
   if kind == "Enum" {
     if let Ty.TyNamed(q, _) = t {
@@ -2716,6 +2753,20 @@ fn check_key(st: St, site: Span, t: Ty, kind: String) -> Result[Unit, Problem] {
       }
     }
     return Err(fail(st, site, "SHK-T002", "expected a unit-only enum, found " + types.show(t)))
+  }
+  if kind == "Order" {
+    if sortable(st, t) {
+      return Ok(())
+    }
+    return Err(fail(st, site, "SHK-T001", types.show(t) + " does not implement Ord, which 'sorted_desc' needs to compare its elements"))
+  }
+  // The method table already required a type with an `Ord` impl. Report the
+  // bounds of that impl that its type arguments do not satisfy.
+  if kind == "Bound" {
+    if sortable(st, t) {
+      return Ok(())
+    }
+    return Err(fail(st, site, "SHK-T007", types.show(t) + " does not implement Ord"))
   }
   if kind == "Heap" {
     if ordered_key(st, t) {
@@ -3024,8 +3075,8 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
 
 fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
   let eager = match t {
-    Ty.TyIter(_) => ["all", "any", "find", "position", "rfind", "rposition", "find_map", "fold", "try_fold", "try_for_each", "reduce", "for_each", "min_by_key", "max_by_key", "min_by", "max_by", "partition", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
-    Ty.TyArray(_) => ["sort_by", "retain", "dedup_by_key", "unique_by_key", "sort_by_key", "binary_search_by_key", "partition", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
+    Ty.TyIter(_) => ["all", "any", "find", "position", "rfind", "rposition", "find_map", "fold", "try_fold", "try_for_each", "reduce", "for_each", "min_by_key", "max_by_key", "min_by", "max_by", "partition", "group_by", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
+    Ty.TyArray(_) => ["sort_by", "retain", "dedup_by_key", "unique_by_key", "sort_by_key", "binary_search_by_key", "partition", "group_by", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
     Ty.TyMap(_, _) => ["update", "upsert", "filter", "map_values"].contains(member),
     Ty.TyOption(_) | Ty.TyResult(_, _) => ["map", "and_then", "filter", "or_else", "unwrap_or_else", "map_err"].contains(member),
     _ => false,
@@ -3341,7 +3392,8 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       _ => (),
     }
   }
-  if ["cmp", "min", "max"].contains(n.text) && (candidates(st, t).contains("Ord") || n.text == "cmp" && ordered(t)) {
+  if ["cmp", "min", "max"].contains(n.text) && (candidates(st, t).contains("Ord") || n.text == "cmp" && (ordered(t) || sortable(st, t))) {
+    let st = St { keys: st.keys.push((n.span, t, "Bound")), ..st }
     return apply(st, n, types.function([t], if n.text == "cmp" { Ty.TyInt } else { t }), args, true)
   }
 
@@ -3424,7 +3476,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   }
   match guarded_method(st, t, n.text) {
     Some(signature) => {
-      let st = adopted(st, signature, hint)
+      let st = require_item(adopted(st, signature, hint), n, t, signature)
       return apply(st, n, signature, args, true)
     },
     None => (),
@@ -3436,7 +3488,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
         (Ty.TyFn(_, result, _), Some(target)) if n.text == "insert" && literal_target(st, target) => try_unify(st, target, result).0,
         _ => adopted(st, signature, hint),
       }
-      apply(compared(st, n, t), n, signature, args, true)
+      apply(require_item(compared(st, n, t), n, t, signature), n, signature, args, true)
     },
     None => Err(match missing_method(st, n, t) {
       Some(p) => p,
@@ -4573,7 +4625,17 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
     },
   }
   let base = st.locals.len()
-  let st = bind_pattern(st, c[0], element)?
+  let pairs = match source {
+    Ty.TyMap(_, _) | Ty.TyEnumMap(_, _) => pattern_of(st, c[0]) == Pattern.Tuple && st.arena[c[0]].children.len() == 2,
+    _ => false,
+  }
+  let st = match bind_pattern(st, c[0], element) {
+    Ok(next) => next,
+    Err(p) if pairs && p.code == "SHK-T001" && p.at == loc(st, st.arena[c[0]].span) => {
+      return Err(Problem { message: p.message + "; a for loop over a map yields only its keys; use .iter() for (key, value) pairs", ..p })
+    },
+    Err(p) => return Err(p),
+  }
   let st = loop_spec(st, c, spec, 2)?
   let outer = st.loops
   let st = St { loops: outer.push(Frame { label: spec.label, value: None, unit: true }), ..st }

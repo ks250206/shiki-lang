@@ -145,7 +145,7 @@ Map{"ink": 0, "pen": 300}
 - `get_or(key, default)` はキーがなければ `default` を返します。`update(key, f)` はキーがあるときだけ値を `f(値)` に置き換え、なければ元の辞書をそのまま返します。`upsert(key, default, f)` はキーがなければ `default` を入れ、あれば `f(値)` に置き換えます。
 - `merge(other)` は両方のキーを持ち、同じキーでは `other` の値を残します。`filter(f)` と `map_values(f)` はキーの昇順にコールバックを呼びます。
 - 集合の演算は `EnumSet` と同じ名前です。`is_subset(b)` はすべての要素が `b` にあるか、`is_disjoint(b)` は共通の要素がないかを調べます。
-- イテレータから集合や辞書を作るには `to_sorted_set()` と `to_sorted_map()` を使います。`collect()` は常に配列を返します。
+- イテレータから集合や辞書を作るには `to_sorted_set()` と `to_map()` を使います。`collect()` は常に配列を返します。
 
 ## 繰り返す範囲を選ぶ
 
@@ -168,7 +168,7 @@ fn main() effects { Console } {
 4
 ```
 
-`for` は開始時に走査対象を一度だけ評価します。配列・集合では要素を、辞書ではキーを取り出します。値だけ使う場合は `for v in counts.values()` と書きます。キーと値を同時に使う場合は `entries()` を呼びます。キーの昇順で組を受け取れます。
+`for` は開始時に走査対象を一度だけ評価します。配列・集合では要素を、辞書ではキーを取り出します。値だけ使う場合は `for v in counts.values()` と書きます。キーと値を同時に使う場合は `iter()` か、同じ結果を返す `entries()` を呼びます。キーの昇順で組を受け取れます。`for (name, n) in totals` と書くと、キーだけを走査することを伝えて `.iter()` を案内する型エラーになります。
 
 ```shiki
 fn main() effects { Console } {
@@ -216,7 +216,7 @@ Some(3)
 
 ## 両端キューで順序を保つ
 
-`Deque[T]` は先頭と末尾の両方から要素を出し入れできます。`push_front(x)` と `push_back(x)` は更新後のキューを返します。`pop_front()` と `pop_back()` は取り出した要素と残りのキューを `Some((要素, 残り))` で返し、空なら `None` を返します。
+`Deque[T]` は先頭と末尾の両方から要素を出し入れできます。`push_front(x)` と `push_back(x)` は更新後のキューを返します。`pop_front()` と `pop_back()` は取り出した要素と残りのキューを `Some((要素, 残り))` で返し、空なら `None` を返します。配列からは `Deque.from([1, 2, 3])` で作れます。先頭の要素がキューの前になります。
 
 ```shiki
 fn main() effects { Console } {

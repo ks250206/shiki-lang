@@ -563,9 +563,8 @@ struct Extra {
     data: DataSection,
     depths: std::collections::BTreeMap<IrTy, u32>,
     printers: std::collections::BTreeMap<IrTy, u32>,
-    /// Structural `value.eq` and `value.cmp` helpers per type.
-    equals: std::collections::BTreeMap<IrTy, u32>,
-    orders: std::collections::BTreeMap<IrTy, u32>,
+    /// Structural `value.eq`, `value.cmp` and `value.key` helpers per type.
+    compares: std::collections::BTreeMap<(Comparison, IrTy), u32>,
     tree_access: std::collections::BTreeMap<u32, (u32, u32)>,
     /// The helper that turns the captured host text into a string.
     take: Option<u32>,
@@ -606,6 +605,15 @@ enum Nest {
     Tree,
     One,
 }
+/// How `structural` compares two values. `Order` follows the declarations and
+/// `Key` the names of variants and fields (ADR 0104).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Comparison {
+    Equal,
+    Order,
+    Key,
+}
+
 struct Body<'a> {
     p: &'a ir::Program<core::Function>,
     f: &'a core::Function,

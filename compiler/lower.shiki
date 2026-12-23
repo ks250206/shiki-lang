@@ -325,7 +325,7 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
       return emit(cx, state, at, Ty.Bool, Op.Not(eq))
     }
     if ["<", ">", "<=", ">="].contains(op) {
-      let (state, order) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))?
+      let (state, order) = value_order(cx, s, at, receiver, vs)?
       let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
       return binary(cx, next, at, t, op, order, zero)
     }
@@ -1075,6 +1075,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
       types.Ty.TyArray(t) => t,
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
+      types.Ty.TyDeque(t) if cx.p.table.queues => t,
       types.Ty.TyMap(t, _) => t,
       _ => return Err(hir.reject(extent, "iterator")),
     }
@@ -1082,6 +1083,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
     let (s, seq) = match input {
       types.Ty.TyMap(_, _) => prelude_apply(cx, s, extent, "map_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TySet(_) => prelude_apply(cx, s, extent, "set_for_items", [input], [seq], types.Ty.TyArray(item))?,
+      types.Ty.TyDeque(_) => prelude_apply(cx, s, extent, "deque_for_items", [input], [seq], types.Ty.TyArray(item))?,
       _ => (s, seq),
     }
     let item = mono.close(cx.p, item, extent)?
@@ -1277,6 +1279,9 @@ fn method(cx: Context, s: State, receiver: types.Ty, name: String, wanted: Strin
     let f = cx.p.functions[m.source]
     let args = if m.owner == "" { [receiver] } else { types.parts(receiver) }
     if f.generics.len() != args.len() { continue }
+    if mono.oversized(args) {
+      return Err(hir.reject(at, "type limit"))
+    }
     let job = mono.Job { rows: [], declaration: None, lifted: None, source: m.source, args }
     for i in 0..<s.jobs.len() { if s.jobs[i] == job {
       return Ok((s, i))
@@ -1412,6 +1417,286 @@ fn prelude_method(t: types.Ty, member: String) -> String {
   (if kind == "Iterator" { "iter" } else { kind.to_lower() }) + "_" + member
 }
 
+// ---- order (ADRs 0104 and 0359)
+//
+// `value.cmp` compares a value by its structure: variants and fields in the
+// order of their declaration. That is the order of a derived `Ord`, but not
+// that of a handwritten one or of `order.Reverse`, and JavaScript values do
+// not keep the declaration order. The keys of `Map` and `Set` have an order
+// of their own: by the names of variants and fields, whatever `Ord` says.
+
+const REVERSE: String = "std.order.Reverse"
+
+// The variants of a nominal type or `Option` or `Result`, or the one
+// unnamed variant of a record, each with the names and types of its fields.
+fn members(p: hir.Package, t: types.Ty) -> Array[(String, Array[(String, types.Ty)])] {
+  match t {
+    types.Ty.TyOption(x) => [("None", []), ("Some", [("0", x)])],
+    types.Ty.TyResult(x, e) => [("Ok", [("0", x)]), ("Err", [("0", e)])],
+    types.Ty.TyNamed(q, args) => {
+      if let Some(r) = p.g.records.get(q) {
+        return [("", r.fields.iter().map(fn(f: resolve.FieldInfo) { (f.name, types.substitute(f.ty, r.generics, args)) }).collect())]
+      }
+      let mut out: Array[(String, Array[(String, types.Ty)])] = []
+      if let Some(e) = p.g.enums.get(q) {
+        for tag in e.tags {
+          let mut fields: Array[(String, types.Ty)] = []
+          for f in p.g.variants.get(q + "." + tag).unwrap().fields { fields = fields.push((fields.len().to_string(), types.substitute(f, e.generics, args))) }
+          // A name shared with another enum has the prefix `Enum@`.
+          out = out.push((tag.split("@").last().unwrap(), fields))
+        }
+      }
+      out
+    },
+    _ => [],
+  }
+}
+
+// A declared type at its own parameters.
+fn open_type(p: hir.Package, q: String) -> types.Ty {
+  let generics = match p.g.records.get(q) {
+    Some(r) => r.generics,
+    None => match p.g.enums.get(q) { Some(e) => e.generics, None => [] },
+  }
+  types.Ty.TyNamed(q, generics.iter().map(fn(g) { types.Ty.TyParam(g) }).collect())
+}
+
+fn nominal(p: hir.Package, t: types.Ty) -> Bool {
+  match t {
+    types.Ty.TyNamed(q, _) => q != types.TUPLE && (p.g.records.contains_key(q) || p.g.enums.contains_key(q)),
+    _ => false,
+  }
+}
+
+// Whether `found` holds for `t` or a type inside it. `found` looks only at
+// the declaration of a nominal type, so visit each declaration once, with its
+// parameters open, and the type arguments apart. The instances of a
+// polymorphically recursive type such as `Nest[Array[T]]` have no end.
+fn inside(p: hir.Package, t: types.Ty, seen: Set[String], found: fn(types.Ty) -> Bool) -> (Bool, Set[String]) {
+  let mut seen = seen
+  let mut next = types.parts(t)
+  match t {
+    types.Ty.TyNamed(q, _) if q != types.TUPLE => if !seen.contains(q) {
+      if found(t) {
+        return (true, seen)
+      }
+      seen = seen.insert(q)
+      for (_, fields) in members(p, open_type(p, q)) {
+        for (_, f) in fields { next = next.push(f) }
+      }
+    },
+    _ => if found(t) {
+      return (true, seen)
+    },
+  }
+  for x in next {
+    let (hit, more) = inside(p, x, seen, found)
+    if hit {
+      return (true, more)
+    }
+    seen = more
+  }
+  (false, seen)
+}
+
+// Whether the `Ord` impl of a nominal type is derived; none without an impl.
+fn derived_impl(p: hir.Package, t: types.Ty) -> Option[Bool] {
+  let owner = match t { types.Ty.TyNamed(q, _) if q != types.TUPLE => q, _ => return None }
+  for m in 0..<p.g.modules.len() {
+    for i in p.g.modules[m].program.impls {
+      if resolve.canonical(p.g, m, resolve.interface_name(i)) == "Ord" && resolve.canonical(p.g, m, resolve.head(i.target)) == owner {
+        return Some(i.derived)
+      }
+    }
+  }
+  None
+}
+
+fn handwritten_order(p: hir.Package, t: types.Ty) -> Bool { derived_impl(p, t) == Some(false) }
+
+// JavaScript generated from Core, whose values have no declaration order.
+fn unordered_values(p: hir.Package) -> Bool { !p.table.bootstrap && !p.table.native_user && !p.table.queues }
+
+fn structural_order(p: hir.Package, t: types.Ty) -> Bool {
+  let names = unordered_values(p)
+  !inside(p, t, Set.new(), fn(x: types.Ty) {
+    (match x { types.Ty.TyNamed(q, _) => q == REVERSE, _ => false }) || handwritten_order(p, x) || names && nominal(p, x)
+  }).0
+}
+
+fn ascending(names: Array[String]) -> Bool {
+  for i in 1..<names.len() { if names[i] < names[i - 1] {
+    return false
+  }
+  }
+  true
+}
+
+// The declaration order is also the key order when the names ascend. The
+// JavaScript runtime compares names itself.
+fn structural_key(p: hir.Package, t: types.Ty) -> Bool {
+  unordered_values(p) || !inside(p, t, Set.new(), fn(x: types.Ty) {
+    let vs = members(p, x)
+    !ascending(vs.iter().map(fn(v: (String, Array[(String, types.Ty)])) { v.0 }).collect()) || vs.iter().any(fn(v: (String, Array[(String, types.Ty)])) {
+      v.0 == "" && !ascending(v.1.iter().map(fn(f: (String, types.Ty)) { f.0 }).collect())
+    })
+  }).0
+}
+
+// Compare pairs from the left up to the first difference. The result joins
+// at the block `dest`.
+fn compare_pairs(cx: Context, initial: State, at: ir.Span, dest: Int, keys: Bool, pairs: Array[(types.Ty, Int, Int)]) -> Result[State, Problem] {
+  let mut s = initial
+  for (i, (t, a, b)) in pairs.iter().enumerate() {
+    let (next, d) = if keys { key_order(cx, s, at, t, [a, b])? } else { value_order(cx, s, at, t, [a, b])? }
+    if i + 1 == pairs.len() {
+      return Ok(cfg.finish(next, at, Exit.Jump(ir.Edge { target: dest, args: [d] })))
+    }
+    let (next, zero) = cfg.emit(next, at, Ty.Int, Op.Literal(Literal.Int(0)))
+    let (next, same) = cfg.emit(next, at, Ty.Bool, Op.Compare("eq", d, zero))
+    let more = next.blocks.len()
+    s = State { current: more, ..cfg.finish(cfg.block(next, at, []), at, Exit.Branch(same, cfg.plain(more), ir.Edge { target: dest, args: [d] })) }
+  }
+  let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+  Ok(cfg.finish(s, at, Exit.Jump(ir.Edge { target: dest, args: [zero] })))
+}
+
+// A block for the result of a comparison whose blocks follow.
+fn order_result(s: State, at: ir.Span) -> (State, Int) { (cfg.join(s, at, Some(Ty.Int), []), s.blocks.len()) }
+
+fn joined(s: State, dest: Int) -> (State, Int) { (State { current: dest, ..s }, s.blocks[dest].params[0].id) }
+
+fn tuple_pairs(cx: Context, s: State, at: ir.Span, fields: Array[(Int, types.Ty)], vs: Array[Int]) -> Result[(State, Array[(types.Ty, Int, Int)]), Problem] {
+  let mut s = s
+  let mut pairs: Array[(types.Ty, Int, Int)] = []
+  for (i, t) in fields {
+    let ty = mono.close(cx.p, t, at)?
+    let (next, a) = cfg.emit(s, at, ty, Op.Field(vs[0], i))
+    let (next, b) = cfg.emit(next, at, ty, Op.Field(vs[1], i))
+    s = next
+    pairs = pairs.push((t, a, b))
+  }
+  Ok((s, pairs))
+}
+
+// The order of `Ord`, as an Int below, equal to or above zero.
+fn value_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Out {
+  if structural_order(cx.p, t) {
+    return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+  }
+  match t {
+    types.Ty.TyNamed(q, args) if q == types.TUPLE => {
+      let (s, dest) = order_result(s, at)
+      let (s, pairs) = tuple_pairs(cx, s, at, args.iter().enumerate().collect(), vs)?
+      Ok(joined(compare_pairs(cx, s, at, dest, false, pairs)?, dest))
+    },
+    types.Ty.TyNamed(q, args) if q == REVERSE => {
+      let mut s = s
+      let mut inner: Array[Int] = []
+      for v in vs {
+        let next = s.blocks.len()
+        s = cfg.finish(cfg.join(s, at, Some(mono.close(cx.p, args[0], at)?), []), at, Exit.Switch(v, [ir.SwitchCase { variant: 0, edge: cfg.plain(next) }], None))
+        s = State { current: next, ..s }
+        inner = inner.push(s.blocks[next].params[0].id)
+      }
+      value_order(cx, s, at, args[0], [inner[1], inner[0]])
+    },
+    types.Ty.TyArray(_) | types.Ty.TyOption(_) => prelude_apply(cx, s, at, types.head(t).to_lower() + "_order", [t, t], vs, types.Ty.TyInt),
+    _ if handwritten_order(cx.p, t) => {
+      let (next, index) = method(cx, s, t, "cmp", "Ord", at)?
+      emit(cx, next, at, Ty.Int, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+    },
+    // The nodes of a derived `cmp` share one span and thus one type, so
+    // compare the fields here instead of lowering that body.
+    _ => prelude_apply(cx, s, at, "derived_order", [t, t], vs, types.Ty.TyInt),
+  }
+}
+
+// The order of `Map` and `Set` keys (ADR 0104). The prelude function has one
+// instance for each type, which ends the expansion of a recursive type.
+fn key_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Out {
+  if structural_key(cx.p, t) {
+    return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+  }
+  prelude_apply(cx, s, at, "canonical_key_order", [t, t], vs, types.Ty.TyInt)
+}
+
+// The body of an instance of `canonical_key_order` or, without `keys`, of
+// `derived_order`.
+fn expand_order(cx: Context, s: State, at: ir.Span, keys: Bool, t: types.Ty, vs: Array[Int]) -> Out {
+  if keys && structural_key(cx.p, t) {
+    return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+  }
+  if let types.Ty.TyArray(_) = t {
+    return prelude_apply(cx, s, at, "array_key_order", [t, t], vs, types.Ty.TyInt)
+  }
+  let (s, dest) = order_result(s, at)
+  if let types.Ty.TyNamed(q, args) = t {
+    if q == types.TUPLE {
+      let (s, pairs) = tuple_pairs(cx, s, at, args.iter().enumerate().collect(), vs)?
+      return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs)?, dest))
+    }
+  }
+  let variants = members(cx.p, t)
+  if variants.len() == 1 && variants[0].0 == "" {
+    let fields = variants[0].1.iter().enumerate().collect()
+    let fields = if keys { fields.sort_by_key(fn(f: (Int, (String, types.Ty))) { f.1.0 }) } else { fields }
+    let (s, pairs) = tuple_pairs(cx, s, at, fields.iter().map(fn(f: (Int, (String, types.Ty))) { (f.0, f.1.1) }).collect(), vs)?
+    return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs)?, dest))
+  }
+  // Compare the ranks of the two variants, then the payloads of one.
+  let names = variants.iter().map(fn(v: (String, Array[(String, types.Ty)])) { v.0 }).collect()
+  let ranked = if keys { names.sorted() } else { names }
+  let mut s = s
+  let mut ranks: Array[Int] = []
+  for v in vs {
+    let (next, rank) = order_result(s, at)
+    let mut cases: Array[ir.SwitchCase] = []
+    let mut arms: Array[State] = []
+    let start = next.current
+    s = next
+    for (i, (name, fields)) in variants.iter().enumerate() {
+      let arm = s.blocks.len()
+      cases = cases.push(ir.SwitchCase { variant: i, edge: cfg.plain(arm) })
+      let (opened, _) = payload(cx, s, at, fields)?
+      let (filled, n) = cfg.emit(State { current: arm, ..opened }, at, Ty.Int, Op.Literal(Literal.Int(ranked.index_of(name).unwrap())))
+      s = cfg.finish(filled, at, Exit.Jump(ir.Edge { target: rank, args: [n] }))
+    }
+    s = cfg.finish(State { current: start, ..s }, at, Exit.Switch(v, cases, None))
+    let (next, n) = joined(s, rank)
+    s = next
+    ranks = ranks.push(n)
+  }
+  let (s1, d) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", ranks))?
+  let (s1, zero) = cfg.emit(s1, at, Ty.Int, Op.Literal(Literal.Int(0)))
+  let (s1, same) = cfg.emit(s1, at, Ty.Bool, Op.Compare("eq", d, zero))
+  let start = s1.blocks.len()
+  s = cfg.finish(cfg.block(s1, at, []), at, Exit.Branch(same, cfg.plain(start), ir.Edge { target: dest, args: [d] }))
+  let mut cases: Array[ir.SwitchCase] = []
+  for (i, (_, fields)) in variants.iter().enumerate() {
+    if fields.is_empty() { continue }
+    let left = s.blocks.len()
+    let (opened, xs) = payload(cx, s, at, fields)?
+    let (opened, ys) = payload(cx, opened, at, fields)?
+    let rest = if variants.len() == 1 { None } else { Some(ir.Edge { target: dest, args: [zero] }) }
+    s = cfg.finish(State { current: left, ..opened }, at, Exit.Switch(vs[1], [ir.SwitchCase { variant: i, edge: cfg.plain(left + 1) }], rest))
+    let mut pairs: Array[(types.Ty, Int, Int)] = []
+    for j in 0..<fields.len() { pairs = pairs.push((fields[j].1, xs[j], ys[j])) }
+    s = compare_pairs(cx, State { current: left + 1, ..s }, at, dest, keys, pairs)?
+    cases = cases.push(ir.SwitchCase { variant: i, edge: cfg.plain(left) })
+  }
+  let rest = if cases.len() == variants.len() { None } else { Some(ir.Edge { target: dest, args: [zero] }) }
+  let end = if cases.is_empty() { Exit.Jump(ir.Edge { target: dest, args: [zero] }) } else { Exit.Switch(vs[0], cases, rest) }
+  Ok(joined(cfg.finish(State { current: start, ..s }, at, end), dest))
+}
+
+// A block that receives the fields of a variant.
+fn payload(cx: Context, s: State, at: ir.Span, fields: Array[(String, types.Ty)]) -> Result[(State, Array[Int]), Problem] {
+  let mut params: Array[ir.Definition] = []
+  for (_, t) in fields { params = params.push(ir.Definition { id: s.next + params.len(), ty: mono.close(cx.p, t, at)?, span: at }) }
+  Ok((cfg.block(s, at, params), params.iter().map(fn(d: ir.Definition) { d.id }).collect()))
+}
+
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
   cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && cx.p.g.functions.contains_key("<prelude>." + prelude_method(t, member))
 }
@@ -1494,6 +1779,185 @@ pub const FORMAT_PRELUDE: String = r"""
     }
     padding + s
   }
+
+  // Separate the integer digits into groups of three. NaN, infinities and
+  // exponent forms have no plain integer part and stay as they are.
+  pub fn format_group(s: String) -> String {
+    let end = s.byte_len()
+    let start = if end > 0 && intrinsic_str_byte(s, 0) == 45 { 1 } else { 0 }
+    let mut stop = start
+    while stop < end && intrinsic_str_byte(s, stop) >= 48 && intrinsic_str_byte(s, stop) <= 57 { stop += 1 }
+    if stop - start <= 3 || stop < end && intrinsic_str_byte(s, stop) != 46 { return s }
+    let mut at = start + (stop - start - 1) % 3 + 1
+    let mut out = intrinsic_str_bytes(s, 0, at)
+    while at < stop {
+      out = out + "," + intrinsic_str_bytes(s, at, at + 3)
+      at += 3
+    }
+    out + intrinsic_str_bytes(s, stop, end)
+  }
+
+  pub fn intrinsic_f64_bits(x: F64) -> Int { 0 }
+
+  // IEEE 754 totalOrder. Negative values order backwards by their size.
+  pub fn total_order(x: F64, y: F64) -> Int {
+    let a = intrinsic_f64_bits(x)
+    let b = intrinsic_f64_bits(y)
+    let left = if a < 0 { Int.MIN + (Int.MAX - (a - Int.MIN)) } else { a }
+    let right = if b < 0 { Int.MIN + (Int.MAX - (b - Int.MIN)) } else { b }
+    if left < right { -1 } else if left > right { 1 } else { 0 }
+  }
+
+  // Natural numbers with nine decimal digits in each item, lowest first.
+  fn format_times(xs: Array[Int], by: Int) -> Array[Int] {
+    let mut out: Array[Int] = []
+    let mut carry = 0
+    for x in xs {
+      let n = x * by + carry
+      out = out.push(n % 1000000000)
+      carry = n / 1000000000
+    }
+    if carry > 0 { out.push(carry) } else { out }
+  }
+
+  // The remainder of the division follows the quotient.
+  fn format_over(xs: Array[Int], by: Int) -> Array[Int] {
+    let mut out = xs
+    let mut rest = 0
+    let mut i = xs.len() - 1
+    while i >= 0 {
+      let n = rest * 1000000000 + xs[i]
+      out[i] = n / by
+      rest = n % by
+      i -= 1
+    }
+    out.push(rest)
+  }
+
+  // Round the exact binary value to `digits` places, ties to even, as the
+  // hosts with a formatter of their own do. WASI has none.
+  pub fn format_fixed(x: F64, digits: Int) -> String {
+    if x.is_nan() { return "NaN" }
+    let bits = intrinsic_f64_bits(x)
+    let sign = if bits < 0 { "-" } else { "" }
+    if !x.is_finite() { return sign + "inf" }
+    let size = if bits < 0 { bits - Int.MIN } else { bits }
+    let biased = size / 4503599627370496
+    let mantissa = size % 4503599627370496 + (if biased > 0 { 4503599627370496 } else { 0 })
+    let mut power = (if biased > 0 { biased } else { 1 }) - 1075
+    let mut xs = [mantissa % 1000000000, mantissa / 1000000000]
+    for i in 0..<digits { xs = format_times(xs, 10) }
+    while power > 0 {
+      let step = if power > 29 { 29 } else { power }
+      xs = format_times(xs, intrinsic_int_shl(1, step))
+      power -= step
+    }
+    let mut below = false
+    while power < 0 {
+      let step = if power < -30 { 29 } else if power < -1 { -1 - power } else { 1 }
+      let parts = format_over(xs, intrinsic_int_shl(1, step))
+      let n = parts.len() - 1
+      let rest = parts[n]
+      xs = []
+      for i in 0..<n { xs = xs.push(parts[i]) }
+      power += step
+      if power < 0 {
+        below = below || rest > 0
+      } else if rest > 0 && (below || xs[0] % 2 == 1) {
+        let mut i = 0
+        while i < n && xs[i] == 999999999 {
+          xs[i] = 0
+          i += 1
+        }
+        if i < n { xs[i] = xs[i] + 1 } else { xs = xs.push(1) }
+      }
+    }
+    let mut text = ""
+    for part in xs { text = format_zero(intrinsic_value_text(part), 9) + text }
+    text = format_zero(text, digits + 1)
+    let end = text.byte_len()
+    let mut start = 0
+    while start < end - digits - 1 && intrinsic_str_byte(text, start) == 48 { start += 1 }
+    let whole = intrinsic_str_bytes(text, start, end - digits)
+    if digits == 0 { return sign + whole }
+    sign + whole + "." + intrinsic_str_bytes(text, end - digits, end)
+  }
+
+  // `scale * 2^shift` times 5^-shift for a negative shift: every decimal
+  // digit of the value without its point.
+  fn format_exact(scale: Int, shift: Int) -> String {
+    let mut xs = [scale % 1000000000, scale / 1000000000]
+    let mut left = if shift < 0 { -shift } else { shift }
+    while left > 0 {
+      let step = if left > 12 { 12 } else { left }
+      let mut by = 1
+      for _ in 0..<step { by = by * (if shift < 0 { 5 } else { 2 }) }
+      xs = format_times(xs, by)
+      left -= step
+    }
+    let mut text = ""
+    for x in xs { text = format_zero(intrinsic_value_text(x), 9) + text }
+    text
+  }
+
+  // Whether every digit from `at` on is zero.
+  fn format_zeros(s: String, at: Int) -> Bool {
+    for i in at..<s.byte_len() { if intrinsic_str_byte(s, i) != 48 { return false } }
+    true
+  }
+
+  // The shortest decimal that reads back as `x`, and of those the closest,
+  // without an exponent: `value.text` of the hosts with a formatter of their
+  // own. WASI's stops after 16 digits. The decimals that read back as `x` lie
+  // between the middles of `x` and its neighbours, which count when the
+  // mantissa is even.
+  pub fn format_shortest(x: F64) -> String {
+    if x.is_nan() { return "NaN" }
+    let bits = intrinsic_f64_bits(x)
+    let sign = if bits < 0 { "-" } else { "" }
+    if !x.is_finite() { return sign + "inf" }
+    let size = if bits < 0 { bits - Int.MIN } else { bits }
+    if size == 0 { return sign + "0" }
+    let biased = size / 4503599627370496
+    let fraction = size % 4503599627370496
+    let mantissa = fraction + (if biased > 0 { 4503599627370496 } else { 0 })
+    let shift = (if biased > 0 { biased } else { 1 }) - 1077
+    let exact = format_exact(4 * mantissa, shift)
+    let high = format_exact(4 * mantissa + 2, shift)
+    let low = format_exact(4 * mantissa - (if fraction == 0 && biased > 1 { 1 } else { 2 }), shift)
+    // The same scale, so the same length after padding.
+    let end = high.byte_len()
+    let exact = format_zero(exact, end)
+    let low = format_zero(low, end)
+    let even = mantissa % 2 == 0
+    let mut i = 0
+    while intrinsic_str_byte(high, i) == 48 { i += 1 }
+    let mut a = 0
+    let mut v = 0
+    let mut b = 0
+    let mut digits = 0
+    while digits == 0 {
+      a = a * 10 + intrinsic_str_byte(low, i) - 48
+      v = v * 10 + intrinsic_str_byte(exact, i) - 48
+      b = b * 10 + intrinsic_str_byte(high, i) - 48
+      i += 1
+      let down = v > a || v == a && even && format_zeros(low, i)
+      let up = v + 1 < b || v + 1 == b && (even || !format_zeros(high, i))
+      let closer = i < end && intrinsic_str_byte(exact, i) >= 53
+      if up && (!down || closer) { digits = v + 1 } else if down { digits = v }
+    }
+    // `places` digits follow the point, or `-places` zeros the number.
+    let mut places = i - end - (if shift < 0 { shift } else { 0 })
+    while digits % 10 == 0 {
+      digits = digits / 10
+      places -= 1
+    }
+    let text = intrinsic_value_text(digits)
+    if places <= 0 { return sign + text + format_zero("", -places) }
+    let text = format_zero(text, places + 1)
+    let point = text.byte_len() - places
+    sign + intrinsic_str_bytes(text, 0, point) + "." + intrinsic_str_bytes(text, point, point + places)
+  }
   """
 
 fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
@@ -1502,35 +1966,60 @@ fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
   emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [bits]))
 }
 
-fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) -> Out {
+fn fixed_text(cx: Context, s: State, at: ir.Span, vs: Array[Int]) -> Out {
+  if !cx.p.table.soft_fixed {
+    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", vs))
+  }
+  if !cx.p.by_name.contains_key("<prelude>.format_fixed") {
+    return Err(hir.reject(at, "method to_fixed"))
+  }
+  prelude_apply(cx, s, at, "format_fixed", [types.Ty.TyF64, types.Ty.TyInt], vs, types.Ty.TyString)
+}
+
+fn shortest_text(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty) -> Out {
+  if t == types.Ty.TyF64 && cx.p.table.soft_fixed {
+    return prelude_apply(cx, s, at, "format_shortest", [t], [value], types.Ty.TyString)
+  }
+  emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
+}
+
+fn render_field(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty, spec: String) -> Out {
   if spec == "" {
     return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
   }
-  if spec.starts_with(".") {
-    let digits = spec[1..<spec.len()].replace("f", "").to_int().unwrap()
-    let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
-    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", [value, n]))
-  }
-  if !cx.p.table.ids.contains_key("<prelude>.WgOr") {
+  let f = lexer.format_spec(spec).unwrap()
+  let padded = f.width > 0 || f.zero
+  if (padded || f.group || f.radix != "") && !cx.p.table.ids.contains_key("<prelude>.WgOr") {
     return Err(hir.reject(at, "method to_string_radix or padding"))
   }
-  let radix = match spec { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
+  let radix = match f.radix { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
   if radix != 0 {
     let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(radix)))
     let (s, text) = prelude_apply(cx, s, at, "int_to_string_radix", [types.Ty.TyInt, types.Ty.TyInt], [value, n], types.Ty.TyString)?
-    if spec == "X" {
+    if f.radix == "X" {
       return emit(cx, s, at, Ty.String, Op.Intrinsic("str.upper", [text]))
     }
     return Ok((s, text))
   }
-  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
-  let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))?
-  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(width)))
-  if spec.starts_with("0") && cx.p.by_name.contains_key("<prelude>.format_zero") {
+  let (s, text) = match f.precision {
+    Some(digits) => {
+      let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
+      fixed_text(cx, s, at, [value, n])?
+    },
+    None => shortest_text(cx, s, at, value, t)?,
+  }
+  let (s, text) = if f.group {
+    prelude_apply(cx, s, at, "format_group", [types.Ty.TyString], [text], types.Ty.TyString)?
+  } else { (s, text) }
+  if !padded {
+    return Ok((s, text))
+  }
+  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(f.width)))
+  if f.zero && cx.p.by_name.contains_key("<prelude>.format_zero") {
     return prelude_apply(cx, s, at, "format_zero", [types.Ty.TyString, types.Ty.TyInt], [text, n], types.Ty.TyString)
   }
-  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if spec.starts_with("0") { 48 } else { 32 })))
-  let method = if spec.starts_with("<") { "string_pad_end" } else { "string_pad_start" }
+  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if f.zero { 48 } else { 32 })))
+  let method = if f.left { "string_pad_end" } else { "string_pad_start" }
   prelude_apply(cx, s, at, method, [types.Ty.TyString, types.Ty.TyInt, types.Ty.TyChar], [text, n, fill], types.Ty.TyString)
 }
 
@@ -1579,7 +2068,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
         unsigned_text(cx, b, at, vs[index])?
       } else if spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyNamed("std.octets.Bytes", []) {
         dispatch(cx, b, types.Ty.TyNamed("std.octets.Bytes", []), "render", [vs[index]], Ty.String, at)?
-      } else { render_field(cx, b, at, vs[index], spec)? }
+      } else { render_field(cx, b, at, vs[index], inferred(cx, cx.arena[id].children[index])?, spec)? }
       let (e, value) = emit(cx, d, at, Ty.String, Op.Concat(prefix, arg))?
       out = value
       s = e
@@ -1703,6 +2192,23 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     if f.name.starts_with("<prelude>.intrinsic_") {
       let raw = f.function.signature.name.text
       if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
+        if raw == "intrinsic_f64_fixed" {
+          return fixed_text(cx, s, at, vs)
+        }
+        if raw == "intrinsic_value_cmp" {
+          let t = inferred(cx, cx.arena[id].children[0])?
+          if cx.p.functions[cx.source].name == "<prelude>.derived_order" {
+            return expand_order(cx, s, at, false, t, vs)
+          }
+          return value_order(cx, s, at, t, vs)
+        }
+        if raw == "intrinsic_value_key" {
+          let t = inferred(cx, cx.arena[id].children[0])?
+          if cx.p.functions[cx.source].name == "<prelude>.canonical_key_order" {
+            return expand_order(cx, s, at, true, t, vs)
+          }
+          return key_order(cx, s, at, t, vs)
+        }
         return emit(cx, s, at, ty, Op.Intrinsic(group + "." + member, vs))
       }
     }
@@ -1845,7 +2351,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
           return prelude_call(cx, s, id, cx.arena[id].children, "binaryheap_" + member, vs)
         }
       }
-      if ["Map", "Set", "Array", "Char", "String", "Int"].contains(owner) {
+      if ["Map", "Set", "Deque", "Array", "Char", "String", "Int"].contains(owner) {
         return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
     }
@@ -4189,6 +4695,11 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyNarrow("F32") => Op.Intrinsic("f64.to_f32", vs),
       "to_f64" if cx.p.table.library && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
       _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
+      // A JavaScript number has no stable NaN sign, which this order needs.
+      "total_cmp" if (cx.p.table.native_user || cx.p.table.queues) && cx.p.by_name.contains_key("<prelude>.total_order") && inferred(cx, c[0])? == types.Ty.TyF64 => {
+        return prelude_apply(cx, s, at, "total_order", [types.Ty.TyF64, types.Ty.TyF64], vs, types.Ty.TyInt)
+      },
+      "cmp" if vs.len() == 2 && (!nominal(cx.p, inferred(cx, c[0])?) || derived_impl(cx.p, inferred(cx, c[0])?) == Some(true)) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       "slice" if vs.len() == 3 => return slice_value(cx, s, at, t, vs),
       "as_slice" | "as_view" => {
         let (next, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
@@ -4328,6 +4839,10 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
       dump.ty(params[0].ty) + "." + method.member
     } else { f.name }
   } else if shapes.single_file(p.g, file) { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
+  // Native replaces these functions by a table that compares keys in their
+  // declaration order. Another name keeps the tree for keys that need the
+  // order of their names.
+  let name = if ["<prelude>.tree_put", "<prelude>.tree_get", "<prelude>.tree_remove"].contains(f.name) && !structural_key(p, job.args[0]) { name + "_named" } else { name }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, job.rows, at)? }
   let cx = Context { row: signature.row, ..cx }
   let mut tys: Array[Ty] = []

@@ -390,6 +390,25 @@ fn pairs(p: ir.Program, t: ir.Ty) -> Bool {
   }
 }
 
+// The nodes of a type and `size` more, or 257 beyond 32 levels, as in mono.
+fn oversized(t: ir.Ty, depth: Int, size: Int) -> Int {
+  if depth > 32 {
+    return 257
+  }
+  let parts = match t {
+    ir.Ty.Adt(_, args) | ir.Ty.Dyn(_, args) => args,
+    ir.Ty.Array(e) | ir.Ty.Slice(e) => [e],
+    ir.Ty.Function(args, r, _) => args.push(r),
+    _ => [],
+  }
+  let mut size = size + 1
+  for part in parts {
+    if size > 256 { break }
+    size = oversized(part, depth + 1, size)
+  }
+  size
+}
+
 fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Table, Val), Unsupported] {
   if let ir.Ty.Tensor(dtype, _) = ty {
     if !TENSOR_DTYPES.contains(dtype) {
@@ -401,7 +420,8 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   if let Some(x) = value(start, ty) {
     return Ok((start, x))
   }
-  if start.indices.len() >= mono.MAX_INSTANCES {
+  // A polymorphically recursive type has no end. Rust's limits stop it early.
+  if start.indices.len() >= mono.MAX_INSTANCES || oversized(ty, 1, 0) > 256 {
     return Err(unsupported(span, "WasmGC type expansion"))
   }
   let (reserved, i) = append(start, subtype(record([])))
@@ -1360,6 +1380,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         }
         let (ready, depth) = depth_fn(b, t)
         return Ok(put(get(ready, xs[0]), [call(depth), i32c(VALUE_DEPTH_LIMIT), I32_LT_U]))
+      }
+      if name == "f64.bits" {
+        return Ok(put(get(b, xs[0]), [I64_REINTERPRET]))
       }
       if name == "value.eq" || name == "value.cmp" {
         let eq = name == "value.eq"
@@ -2716,7 +2739,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       raw_get(0), raw_get(1), compare_op("lt", true), IF_I32, i32c(-1), ELSE,
       raw_get(0), raw_get(1), compare_op("gt", true), IF_I32, i32c(1), ELSE,
       raw_get(1), sign, raw_get(0), sign, I32_SUB, END, END, END])
-  } else if t == ir.Ty.Octets || t == ir.Ty.String && (b.x.wasi || b.x.library) {
+  } else if t == ir.Ty.Octets || t == ir.Ty.String {
     let a = index_of(b.t, t)
     let j = raw_get(2)
     o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, array_get_u(a), raw_get(1), j, array_get_u(a), I32_SUB, ltee(5), IF, if eq { i32c(0) } else { flat([raw_get(5), i32c(0), [0x48], IF_I32, i32c(-1), ELSE, i32c(1), END]) }, RETURN, END, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4), I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END])
@@ -2868,6 +2891,12 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
         o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
         let h = Helper { code: o.concat(END), ..b.x.helpers[slot_at] }
         return Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, h), ..b.x }, ..b }, id))
+      }
+      if ["<prelude>::WgDeque", PRELUDE + "::WgDeque"].contains(b.p.adts[a].item.name) {
+        let (next, show) = printer(b, ir.Ty.Array(args[0]), span)?
+        o = flat([text(b.x, "Deque"), raw_get(0), read(base, 1), i32c(1), call(show)])
+        let h = Helper { code: o.concat(END), ..next.x.helpers[slot_at] }
+        return Ok((Body { x: Extra { helpers: ir.updated(next.x.helpers, slot_at, h), ..next.x }, ..next }, id))
       }
       if collection(b, a) {
         return Err(unsupported(span, "Console value"))
@@ -3863,7 +3892,7 @@ fn assertion_prelude() -> String {
   source += " ".repeat(8988 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
   source += " ".repeat(9817 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
   source += " ".repeat(14592 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(50129 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(50925 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 
@@ -3971,7 +4000,9 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
     Some(main) => async_legacy.specialize(checked, main)?,
     None => {
       let pkg = portable(checked, false, false, false)?
-      lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
+      // WASI has no host formatter, unlike the WasmGC embedder.
+      let table = shapes.Table { soft_fixed: wasi, ..pkg.table }
+      lower.reachable(hir.Package { table, trace_files, ..pkg }, "main")?
     },
   }
   if bundled && bulk_floats(p) {
@@ -4853,7 +4884,8 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
 
 // `host` is false for an HTTP handler, which has no files or console input.
 pub fn wasi_package(checked: infer.Checked, host: Bool) -> Result[hir.Package, resolve.Problem] {
-  portable(checked, true, true, host)
+  let p = portable(checked, true, true, host)?
+  Ok(hir.Package { table: shapes.Table { soft_fixed: true, ..p.table }, ..p })
 }
 
 // A sign, decimal mantissa and optional signed exponent. NaN is the
