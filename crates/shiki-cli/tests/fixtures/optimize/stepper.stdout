@@ -1,0 +1,21 @@
+(480, 395, 73, 7365, 0)
+[480, 6260, 603, 22]
+([4, 1], None)
+("nan", "non-finite objective at the initial point")
+("gradient nan", "non-finite gradient at the initial point")
+("gradient length", "gradient dimension mismatch")
+("solved", "converged", LbfgsbOutcome { evaluations: 1, grad_norm: 0, iterations: 0, stop_reason: None, value: 3, x: [4, 1] })
+("first", "evaluate", [-4, -1], Some(LbfgsbOutcome { evaluations: 1, grad_norm: 8, iterations: 1, stop_reason: Some("caller"), value: 17, x: [4, 1] }))
+("failed", "evaluate", [0, 0], Some(LbfgsbOutcome { evaluations: 2, grad_norm: 8, iterations: 1, stop_reason: Some("caller"), value: 17, x: [4, 1] }))
+("again", "evaluate", [0, 0], Some(LbfgsbOutcome { evaluations: 2, grad_norm: 8, iterations: 1, stop_reason: Some("caller"), value: 17, x: [4, 1] }))
+("stopped", "stopped", "non-finite gradient", LbfgsbOutcome { evaluations: 2, grad_norm: 8, iterations: 1, stop_reason: Some("non-finite gradient"), value: 17, x: [4, 1] })
+("wrong length", "gradient dimension mismatch")
+LbfgsbSnapshot { counts: [374, 1, 2, 0, 0, 500, 10, 1, 1, 1, 0, 0, 0, 1, 1, 0, 1], numbers: [0.00000001, 17, 1, 0, 0, 17, 0, 0, 4, 0, 4, 1, 8, 2, -8, -2, -4, -1, 4, 1, 8, 2] }
+Err("invalid L-BFGS-B state")
+Err("invalid L-BFGS-B state")
+Err("invalid L-BFGS-B state")
+Err("invalid L-BFGS-B state")
+true
+Err("invalid initial point or bounds")
+Err("optimization dimension must be in 1..=65536")
+(10000, 3, 4, Some("max_iter reached"), true)

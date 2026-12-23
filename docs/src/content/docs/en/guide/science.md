@@ -113,6 +113,93 @@ Native executables run `F64`, `Int` and `Bool` lane operations as batch loops in
 
 In [`std.data`](../../reference/std/data/), `Series[T].values` is an `Array[Option[T]]`. Use `None` for a missing value. The interpreter, native and WASI runtimes can store values separately from a validity bitmap and omit the bitmap when all values are present. Missing keys never form groups or match in joins. JavaScript follows the same rules ([ADR 0329](https://github.com/ks250206/shiki-lang/blob/main/specification/0329-packed-nullable-arrays-and-columnar-std-data.md)).
 
+## Minimize an expensive objective
+
+`lbfgsb` in [`std.optimize`](../../reference/std/optimize/) takes pure functions only. When the objective runs a program, calls a service or takes a measurement, use `lbfgsb_with_value_and_grad`. Its callback returns the value and the gradient together and may have any effect. No point is evaluated twice just to get both.
+
+```shiki
+import std.optimize as opt
+
+fn energy(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Console } {
+  println(format("x = {:.4f}", x[0]))
+  let d = x[0] - 2.0
+  Ok((d * d * d * d + d * d, [4.0 * d * d * d + 2.0 * d]))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let opts = opt.LbfgsbOptions.try_from(1e-6, 3, 10)?
+  let r = opt.lbfgsb_with_value_and_grad(energy, [0.5], [0.0], [5.0], opts)?
+  println((r.converged(), r.stop_reason))
+  println(format("x = {:.4f}, value = {:.4f}, {} evaluations", r.x[0], r.value, r.evaluations))
+  Ok(())
+}
+```
+
+```text title="Output"
+x = 0.5000
+x = 5.0000
+x = 4.6250
+x = 2.5625
+x = 2.3559
+x = 2.1608
+(false, Some("max_iter reached"))
+x = 2.1608, value = 0.0265, 6 evaluations
+```
+
+Reaching `max_iter` is not an `Err`. You get the last accepted point, which has the lowest value so far, so always check `converged()` and `stop_reason`. The same holds when the callback returns `Err` partway. A failure of the first evaluation is an `Err`. For a point that cannot be computed, return NaN as the value: the solver shortens the step and goes on.
+
+### Evaluate one point at a time and save the run
+
+To `await` an evaluation or to save the run, do the evaluations yourself. Create a state with `lbfgsb_start`, then give the value and gradient at `state.point()` to `lbfgsb_advance`. This example turns the state into JSON and back before every evaluation.
+
+```shiki
+import std.optimize as opt
+
+async fn measure(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Async, Clock } {
+  await Task.sleep(1)
+  let a = 1.0 - x[0]
+  let b = x[1] - x[0] * x[0]
+  Ok((a * a + 100.0 * b * b, [-2.0 * a - 400.0 * x[0] * b, 200.0 * b]))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let mut state = opt.lbfgsb_start([-1.2, 1.0], [-2.0, -2.0], [2.0, 2.0], opt.default_lbfgsb_options())?
+  while true {
+    let (value, grad) = await measure(state.point())?
+    match opt.lbfgsb_advance(state, value, grad)? {
+      opt.LbfgsbStep.Evaluate(_, next) => {
+        let saved = Json.encode(next.save())?
+        state = opt.lbfgsb_restore(Json.decode[opt.LbfgsbSnapshot](saved)?)?
+      },
+      opt.LbfgsbStep.Converged(r) => {
+        println(format("converged at ({:.5f}, {:.5f})", r.x[0], r.x[1]))
+        return Ok(())
+      },
+      opt.LbfgsbStep.Stopped(r, reason) => {
+        println((reason, r.x, r.value))
+        return Ok(())
+      },
+    }
+  }
+  Ok(())
+}
+```
+
+```text title="Output"
+converged at (1.00000, 1.00000)
+```
+
+A resumed run gives the same result, bit for bit, as one that never stopped. Write the `Json.encode` text to a file to resume another day. If an evaluation fails, evaluate again with the same `state`. To give up, `state.stop(reason)` returns the last accepted point.
+
+| Function | Most variables | When it does not converge |
+| --- | ---: | --- |
+| `bfgs` | 128 | `Err` |
+| `lbfgsb`, `lbfgsb_with_grad` | 65,536 | `Err` |
+| `lbfgsb_with_value_and_grad`, `lbfgsb_advance` | 65,536 | The last point and the reason |
+| `minimize_constrained` | 4,096 | `Err` |
+
+The interpreter and native executables evaluate the same points in the same order. [ADR 0374](https://github.com/ks250206/shiki-lang/blob/main/specification/0374-optimize-stateful-step.md) has the rules for evaluation counts and the reasons for the limits.
+
 ## Scientific Standard Library Highlights
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)

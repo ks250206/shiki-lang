@@ -198,6 +198,10 @@ name = "selfhost_reassignment_and_dbg"
 path = "tests/selfhost_reassignment_and_dbg.rs"
 
 [[test]]
+name = "selfhost_optimize"
+path = "tests/selfhost_optimize.rs"
+
+[[test]]
 name = "selfhost_phase8_1"
 path = "tests/selfhost_phase8_1.rs"
 

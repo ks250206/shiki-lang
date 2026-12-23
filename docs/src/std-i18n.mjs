@@ -119,7 +119,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   sql: 'Typed SQLite query helpers including optional single-row and strict exactly-one-row fetchers.',
   db: 'Unified SQLite/PostgreSQL `DbError` classification, SQLSTATE extraction, retryability checks, and mock responses for `Db.handle`.',
   uncertain: 'GUM-compliant uncertainty propagation (independent, correlated, autodiff, and Monte Carlo).',
-  optimize: 'Root finding (bisection, Brent, Newton), BFGS, L-BFGS-B, augmented Lagrangian constrained optimization, Nelder–Mead, differential evolution, and simplex.',
+  optimize: 'Root finding (bisection, Brent, Newton), BFGS, L-BFGS-B, step-by-step L-BFGS-B for effectful objectives, augmented Lagrangian constrained optimization, Nelder–Mead, differential evolution, and simplex.',
   geometry: '2D/3D vectors, quaternion rotations, bounding boxes, convex hulls, polygon tests, and 3D spatial grids.',
   audio: 'WAV (8/16/24/32-bit PCM, IEEE f32, WAVE_FORMAT_EXTENSIBLE) I/O and invariant-checked `Audio` buffers for use with `std.dsp`.',
   dsp: 'Butterworth IIR and zero-phase filters, convolution, window functions, Welch PSD, STFT, and resampling.',

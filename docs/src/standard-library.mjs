@@ -137,7 +137,7 @@ const descriptions = {
   sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
   db: ['database', 'SQLite と PostgreSQL に共通の Db 操作の誤りを分類する DbError、SQLSTATE の取り出し、再試行の判定、Db.handle で使う模擬応答の組み立て。'],
   uncertain: ['numerics', 'GUM 準拠の標準不確かさと誤差伝播（独立・相関・自動微分・モンテカルロ）。'],
-  optimize: ['numerics', '求根（二分法・Brent・Newton）、準ニュートン法 BFGS・範囲制約付き L-BFGS-B、等式・不等式制約付き最適化（拡張ラグランジュ法）、Nelder–Mead、差分進化と単体法。'],
+  optimize: ['numerics', '求根（二分法・Brent・Newton）、準ニュートン法 BFGS・範囲制約付き L-BFGS-B、評価を呼び出し側で行う L-BFGS-B の段階実行、等式・不等式制約付き最適化（拡張ラグランジュ法）、Nelder–Mead、差分進化と単体法。'],
   geometry: ['science', '2D/3D ベクトル、クォータニオン回転、境界ボックス、凸包、多角形判定と 3D 空間格子。'],
   audio: ['audio', 'WAV（PCM 8/16/24/32 ビット、IEEE 32 ビット浮動小数点、WAVE_FORMAT_EXTENSIBLE）の読み書きと、不変条件つきの音声サンプル列 Audio。std.dsp と組み合わせます。'],
   dsp: ['timeseries', 'Butterworth IIR・ゼロ位相フィルタ、畳み込み、窓関数、Welch PSD、STFT とリサンプリング。'],

@@ -1,0 +1,214 @@
+// ADR 0374: the stepper takes the path of lbfgsb_with_grad bit for bit,
+// survives a save before every evaluation, and wastes no evaluation.
+import std.optimize as opt
+
+fn bits(xs: Array[F64]) -> String { xs.iter().map(fn(v: F64) { v.to_bits().to_string() }).collect().join(" ") }
+
+fn value(kind: Int, x: Array[F64]) -> F64 {
+  let mut s = 0.0
+  if kind == 0 {
+    for i in 0..<x.len() {
+      let d = x[i] - 0.3 * i.to_f64()
+      s += (i.to_f64() + 1.0) * d * d
+    }
+  } else if kind == 1 {
+    for i in 0..<(x.len() - 1) {
+      let a = 1.0 - x[i]
+      let b = x[i + 1] - x[i] * x[i]
+      s += a * a + 100.0 * b * b
+    }
+  } else if kind == 2 {
+    for v in x { s += 2.0 * v - v.ln() }
+  } else if kind == 3 {
+    for v in x { s += v * v * v * v - 3.0 * v * v + v }
+  } else {
+    for v in x { s += (1.0 + (v - 7.0) * (v - 7.0)).sqrt() }
+  }
+  s
+}
+
+fn slope(kind: Int, x: Array[F64]) -> Array[F64] {
+  let n = x.len()
+  let mut g = Array.filled(n, 0.0)
+  for i in 0..<n {
+    let v = x[i]
+    if kind == 0 {
+      g[i] = 2.0 * (i.to_f64() + 1.0) * (v - 0.3 * i.to_f64())
+    } else if kind == 1 {
+      if i + 1 < n { g[i] += -2.0 * (1.0 - v) - 400.0 * v * (x[i + 1] - v * v) }
+      if i > 0 { g[i] += 200.0 * (v - x[i - 1] * x[i - 1]) }
+    } else if kind == 2 {
+      g[i] = 2.0 - 1.0 / v
+    } else if kind == 3 {
+      g[i] = 4.0 * v * v * v - 6.0 * v + 1.0
+    } else {
+      g[i] = (v - 7.0) / (1.0 + (v - 7.0) * (v - 7.0)).sqrt()
+    }
+  }
+  g
+}
+
+struct Run { outcome: Option[opt.LbfgsbOutcome], calls: Int, repeats: Int, phases: Array[Int] }
+
+// One evaluation per step. With `save`, the state goes through its saved form
+// before every evaluation.
+fn drive(kind: Int, x0: Array[F64], lower: Array[F64], upper: Array[F64], opts: opt.LbfgsbOptions, save: Bool) -> Result[Run, String] {
+  let mut state = opt.lbfgsb_start(x0, lower, upper, opts)?
+  let mut keys: Array[String] = []
+  let mut repeats = 0
+  let mut phases = [0, 0, 0, 0]
+  while true {
+    if save {
+      let saved = state.save()
+      phases[saved.counts[7]] += 1
+      state = opt.lbfgsb_restore(saved)?
+      assert state.save() == saved
+    }
+    let x = state.point()
+    let v = value(kind, x)
+    let key = bits(x)
+    if keys.contains(key) {
+      // Rounding lets a point as low as the best one be accepted again.
+      assert v == state.stop("").unwrap().value
+      repeats += 1
+    }
+    keys = keys.push(key)
+    match opt.lbfgsb_advance(state, v, slope(kind, x)) {
+      Ok(opt.LbfgsbStep.Evaluate(p, next)) => {
+        assert p == next.point()
+        state = next
+      },
+      Ok(opt.LbfgsbStep.Converged(o)) => {
+        assert o.converged()
+        return Ok(Run { outcome: Some(o), calls: keys.len(), repeats, phases })
+      },
+      Ok(opt.LbfgsbStep.Stopped(o, why)) => {
+        assert o.stop_reason == Some(why)
+        return Ok(Run { outcome: Some(o), calls: keys.len(), repeats, phases })
+      },
+      Err(_) => {
+        return Ok(Run { outcome: None, calls: keys.len(), repeats, phases })
+      },
+    }
+  }
+  unreachable()
+}
+
+fn grid() -> Result[Unit, String] effects { Console } {
+  let inf = 1.0 / 0.0
+  let mut runs = 0
+  let mut converged = 0
+  let mut stopped = 0
+  let mut calls = 0
+  let mut repeats = 0
+  let mut phases = [0, 0, 0, 0]
+  for kind in 0..<5 {
+    for n in [2, 5] {
+      for start in [-1.2, 0.05, 0.9, 60.0] {
+        for (lo, hi) in [(-inf, inf), (-1.0, 0.8), (0.01, 5.0), (0.5, inf)] {
+          for (tol, iters, hist) in [(1e-8, 200, 10), (1e-14, 40, 2), (1e-6, 7, 5)] {
+            let x0 = Array.filled(n, start)
+            let lower = Array.filled(n, lo)
+            let upper = Array.filled(n, hi)
+            let opts = opt.LbfgsbOptions.try_from(tol, iters, hist)?
+            let old = opt.lbfgsb_with_grad(fn(x: Array[F64]) { value(kind, x) }, fn(x: Array[F64]) { slope(kind, x) }, x0, lower, upper, opts)
+            let plain = drive(kind, x0, lower, upper, opts, false)?
+            let saved = drive(kind, x0, lower, upper, opts, true)?
+            runs += 1
+            calls += plain.calls
+            repeats += plain.repeats
+            for k in 0..<4 { phases[k] += saved.phases[k] }
+            assert plain.outcome == saved.outcome && plain.calls == saved.calls
+            match plain.outcome {
+              Some(o) => {
+                assert o.evaluations == plain.calls && o.value == value(kind, o.x)
+                match old {
+                  Ok(r) => {
+                    converged += 1
+                    assert o.converged() && bits(r.x) == bits(o.x) && bits([r.value]) == bits([o.value]) && r.iterations == o.iterations
+                  },
+                  Err(_) => {
+                    stopped += 1
+                    assert !o.converged()
+                  },
+                }
+              },
+              None => {
+                assert old.is_err()
+              },
+            }
+          }
+        }
+      }
+    }
+  }
+  println((runs, converged, stopped, calls, repeats))
+  println(phases)
+  Ok(())
+}
+
+fn show(name: String, step: Result[opt.LbfgsbStep, String]) effects { Console } {
+  match step {
+    Ok(opt.LbfgsbStep.Evaluate(x, state)) => println((name, "evaluate", x, state.stop("caller"))),
+    Ok(opt.LbfgsbStep.Converged(o)) => println((name, "converged", o)),
+    Ok(opt.LbfgsbStep.Stopped(o, why)) => println((name, "stopped", why, o)),
+    Err(e) => println((name, e)),
+  }
+}
+
+fn edges() -> Result[Unit, String] effects { Console } {
+  let inf = 1.0 / 0.0
+  let nan = 0.0 / 0.0
+  let opts = opt.default_lbfgsb_options()
+  let first = opt.lbfgsb_start([9.0, 1.0], [-inf, -inf], [4.0, inf], opts)?
+  println((first.point(), first.stop("early")))
+  show("nan", opt.lbfgsb_advance(first, nan, []))
+  show("gradient nan", opt.lbfgsb_advance(first, 1.0, [nan, 0.0]))
+  show("gradient length", opt.lbfgsb_advance(first, 1.0, [1.0]))
+  show("solved", opt.lbfgsb_advance(first, 3.0, [-1.0, 0.0]))
+  show("first", opt.lbfgsb_advance(first, 17.0, [8.0, 2.0]))
+  if let Ok(opt.LbfgsbStep.Evaluate(_, next)) = opt.lbfgsb_advance(first, 17.0, [8.0, 2.0]) {
+    // The same state may be advanced twice, for example after a retry.
+    show("failed", opt.lbfgsb_advance(next, inf, []))
+    show("again", opt.lbfgsb_advance(next, inf, []))
+    show("stopped", opt.lbfgsb_advance(next, 1.0, [nan, 0.0]))
+    show("wrong length", opt.lbfgsb_advance(next, 1.0, []))
+    let saved = next.save()
+    let counts = saved.counts
+    let numbers = saved.numbers
+    println(saved)
+    for (at, value) in [(0, 1), (1, 2), (2, 65537), (2, 0), (3, 1), (4, 9223372036854775807), (5, 0), (7, 4), (8, 501), (9, 0), (10, 2), (12, -1), (13, 7)] {
+      let mut wrong = counts
+      wrong[at] = value
+      assert opt.lbfgsb_restore(opt.LbfgsbSnapshot { counts: wrong, numbers }).is_err()
+    }
+    for (at, value) in [(0, 0.0), (0, nan), (1, inf), (numbers.len() - 1, nan)] {
+      let mut wrong = numbers
+      wrong[at] = value
+      assert opt.lbfgsb_restore(opt.LbfgsbSnapshot { counts, numbers: wrong }).is_err()
+    }
+    for cut in [[], numbers.slice(0, numbers.len() - 1).unwrap(), numbers.push(0.0)] {
+      println(opt.lbfgsb_restore(opt.LbfgsbSnapshot { counts, numbers: cut }).map(fn(s) { s.point() }))
+    }
+    println(opt.lbfgsb_restore(opt.LbfgsbSnapshot { counts: [], numbers }).map(fn(s) { s.point() }))
+  }
+  println(opt.lbfgsb_start([], [], [], opts).is_err())
+  println(opt.lbfgsb_start([1.0], [2.0], [0.0], opts).map(fn(s) { s.point() }))
+  println(opt.lbfgsb_start(Array.filled(65537, 0.0), [], [], opts).map(fn(s) { s.point() }))
+  // More variables than the 4096 that the limit was before.
+  let n = 10000
+  let big = opt.lbfgsb_with_value_and_grad(
+    fn(x: Array[F64]) -> Result[(F64, Array[F64]), String] { Ok((value(0, x), slope(0, x))) },
+    Array.filled(n, 1.0),
+    Array.filled(n, 0.0),
+    Array.filled(n, 5.0),
+    opt.LbfgsbOptions.try_from(1e-6, 3, 4)?,
+  )?
+  println((big.x.len(), big.iterations, big.evaluations, big.stop_reason, big.value < value(0, Array.filled(n, 1.0))))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  grid()?
+  edges()
+}

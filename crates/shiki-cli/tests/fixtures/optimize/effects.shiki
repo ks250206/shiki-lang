@@ -1,0 +1,80 @@
+// ADR 0374: objectives that print, fail and wait, and a run that is saved as
+// JSON in the middle and resumed.
+import std.optimize as opt
+
+fn rosenbrock(x: Array[F64]) -> (F64, Array[F64]) {
+  let a = 1.0 - x[0]
+  let b = x[1] - x[0] * x[0]
+  (a * a + 100.0 * b * b, [-2.0 * a - 400.0 * x[0] * b, 200.0 * b])
+}
+
+fn logged(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Console } {
+  println(("call", x))
+  Ok(rosenbrock(x))
+}
+
+async fn measured(x: Array[F64], log: Bool) -> Result[(F64, Array[F64]), String] effects { Async, Clock, Console } {
+  await Task.sleep(1)
+  if log { println(x) }
+  Ok(rosenbrock(x))
+}
+
+async fn relax(state0: opt.LbfgsbState, log: Bool) -> Result[opt.LbfgsbOutcome, String] effects { Async, Clock, Console } {
+  let mut state = state0
+  while true {
+    let (value, grad) = await measured(state.point(), log)?
+    match opt.lbfgsb_advance(state, value, grad)? {
+      opt.LbfgsbStep.Evaluate(_, next) => { state = next },
+      opt.LbfgsbStep.Converged(outcome) => {
+        return Ok(outcome)
+      },
+      opt.LbfgsbStep.Stopped(outcome, _) => {
+        return Ok(outcome)
+      },
+    }
+  }
+  unreachable()
+}
+
+// Run `count` evaluations and return the state as text.
+fn checkpoint(state0: opt.LbfgsbState, count: Int) -> Result[String, String] {
+  let mut state = state0
+  for _ in 0..<count {
+    let (value, grad) = rosenbrock(state.point())
+    match opt.lbfgsb_advance(state, value, grad)? {
+      opt.LbfgsbStep.Evaluate(_, next) => { state = next },
+      _ => {
+        return Err("ended early")
+      },
+    }
+  }
+  Json.encode(state.save())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let inf = 1.0 / 0.0
+  let lower = [-inf, -1.5]
+  let upper = [2.0, inf]
+  let opts = opt.default_lbfgsb_options()
+  let full = opt.lbfgsb_with_value_and_grad(logged, [-1.2, 1.0], lower, upper, opts)?
+  println((full.converged(), full.iterations, full.evaluations, full.x, full.value))
+  let start = opt.lbfgsb_start([-1.2, 1.0], lower, upper, opts)?
+  println(await relax(start, true)? == full)
+  for count in [0, 1, 2, 7, 19, 40] {
+    let saved = checkpoint(start, count)?
+    let snapshot: opt.LbfgsbSnapshot = Json.decode(saved)?
+    println((count, await relax(opt.lbfgsb_restore(snapshot)?, false)? == full))
+  }
+
+  let limited = opt.lbfgsb_with_value_and_grad(logged, [-1.2, 1.0], lower, upper, opt.LbfgsbOptions.try_from(1e-8, 2, 10)?)?
+  println(limited)
+  println((limited.converged(), limited.value == rosenbrock(limited.x).0, limited.value < rosenbrock([-1.2, 1.0]).0))
+
+  // A failed evaluation keeps the last accepted point.
+  let flaky = fn(x: Array[F64]) -> Result[(F64, Array[F64]), String] {
+    if x[1] > 1.5 && x[1] < 2.5 { Err("host is down") } else { Ok(rosenbrock(x)) }
+  }
+  println(opt.lbfgsb_with_value_and_grad(flaky, [-1.2, 1.0], lower, upper, opts))
+  println(opt.lbfgsb_with_value_and_grad(flaky, [-0.5, 2.0], lower, upper, opts))
+  Ok(())
+}
