@@ -68,6 +68,8 @@ struct Header {
   // Slots uses text_len and ascii_prefix for update_array_depth.
   size_t len, capacity, text_len;
   const char *descriptor;
+  // Next dead owner during release. A live text allocation keeps its lazily
+  // built rank directory here (utf8.c, ADR 0354). NULL for any other owner.
   Header *pending;
   Slot *fields;
   size_t stride; // Physical width, also used by CLIF for array windows.
@@ -290,6 +292,13 @@ static Slot retain(Frame *f, Slot v) {
   }
   return v;
 }
+// The rank directory dies with its text, or when unique growth moves it.
+static void drop_index(Header *h) {
+  if (h->pending) {
+    free(h->pending);
+    h->pending = NULL;
+  }
+}
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
   if (h && f->counts) {
@@ -299,6 +308,7 @@ static void release(Frame *f, Slot *v) {
   memset(v, 0, sizeof(*v));
   if (!h || dec_ref(h))
     return;
+  drop_index(h);
   while (h) {
     Header *next = h->pending;
     for (size_t i = h->len; i; --i) {
@@ -306,6 +316,7 @@ static void release(Frame *f, Slot *v) {
       if (child && f->counts)
         ++f->counts->release_count;
       if (child && !dec_ref(child)) {
+        drop_index(child);
         child->pending = next;
         next = child;
       }

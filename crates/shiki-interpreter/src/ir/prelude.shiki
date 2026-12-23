@@ -345,9 +345,11 @@ pub fn string_find(s: String, p: String) -> Option[Int] {
 pub fn string_rfind(s: String, p: String) -> Option[Int] {
   let n = s.byte_len()
   let m = p.byte_len()
+  // Most positions fail on the first byte, before a slice is made.
+  let first = if m == 0 { 0 } else { intrinsic_str_byte(p, 0) }
   let mut i = n - m
   while i >= 0 {
-    if slice(s, i, i + m) == p && (i == n || !continuation(intrinsic_str_byte(s, i)) || i == 0) {
+    if (m == 0 || intrinsic_str_byte(s, i) == first) && slice(s, i, i + m) == p && (i == n || !continuation(intrinsic_str_byte(s, i)) || i == 0) {
       return Some(chars_before(s, i))
     }
     i -= 1
@@ -584,13 +586,13 @@ pub fn string_to_f64(s: String) -> Option[F64] {
 }
 
 pub fn string_pad_start(s: String, width: Int, fill: Char) -> String {
-  let mut out = s
+  let mut padding = ""
   let mut k = s.len()
   while k < width {
-    out = char_to_string(fill) + out
+    padding = padding + char_to_string(fill)
     k += 1
   }
-  out
+  padding + s
 }
 
 pub fn string_pad_end(s: String, width: Int, fill: Char) -> String {
