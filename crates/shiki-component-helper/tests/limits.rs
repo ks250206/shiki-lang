@@ -3,7 +3,9 @@
 mod common;
 use common::*;
 use shiki_component_helper::{
-    Call, Failure, Outcome, Runtime, wasmtime::component::Component, wire,
+    Call, Failure, Outcome, Runtime,
+    wasmtime::component::Component,
+    wire::{self, Side},
 };
 use std::time::{Duration, Instant};
 
@@ -108,8 +110,9 @@ fn linear_memory() {
         32 << 20,
         "exactly 32 MiB is allowed"
     );
-    let e = fails(&grow(512), "f", &[], FUEL, "trap");
-    assert!(e.contains("refused growth to 33619968 bytes"), "{e}");
+    let e = fails(&grow(512), "f", &[], FUEL, "memory");
+    let want = "WIT guest exceeded its memory limit of 33554432 bytes (refused growth to 33619968 bytes): ";
+    assert!(e.starts_with(want), "{e}");
     let bytes = core(r#"(memory 513) (func (export "f"))"#, RUN);
     fails(&bytes, "f", &[], FUEL, "memory");
 }
@@ -129,7 +132,11 @@ fn store_total_table_and_counts() {
     run(&many("(memory 512)", 2), "f", &[], FUEL)
         .result
         .unwrap();
-    fails(&many("(memory 512)", 3), "f", &[], FUEL, "memory");
+    let e = fails(&many("(memory 512)", 3), "f", &[], FUEL, "memory");
+    assert!(
+        e.contains("all memories together may have 67108864 bytes"),
+        "{e}"
+    );
     for (body, n, reason) in [
         ("", 33, "instance count too high at 33"),
         ("(memory 1)", 9, "memory count too high at 9"),
@@ -241,8 +248,9 @@ fn data_in_and_out() {
     // 65,520 bytes and two string headers are exactly 64 KiB. The output has one.
     run(&bytes, "caption", &args(65_520), FUEL).result.unwrap();
     let e = fails(&bytes, "caption", &args(65_521), FUEL, "data");
-    assert_eq!(e, wire::TOO_MUCH_DATA);
-    fails(&bytes, "twice", &text(&"a".repeat(40_000)), FUEL, "data");
+    assert_eq!(e, wire::too_much_data(Side::Input, 65_536));
+    let e = fails(&bytes, "twice", &text(&"a".repeat(40_000)), FUEL, "data");
+    assert_eq!(e, wire::too_much_data(Side::Output, 65_536));
     // A guest that claims a huge list is stopped while it is being lifted.
     let bytes = core(
         r#"(memory (export "m") 512) (func (export "f") (result i32)
@@ -306,9 +314,9 @@ fn composite_data_boundaries() {
         let count = |n: usize| (n as u32).to_le_bytes();
         assert_eq!(run("make", &count(fits)), Ok(items(fits)));
         assert_eq!(run("take", &items(fits)), Ok(count(fits).to_vec()));
-        let over = Err(wire::TOO_MUCH_DATA.to_owned());
-        assert_eq!(run("make", &count(fits + 1)), over);
-        assert_eq!(run("take", &items(fits + 1)), over);
+        let over = |side| Err(wire::too_much_data(side, 65_536));
+        assert_eq!(run("make", &count(fits + 1)), over(Side::Output));
+        assert_eq!(run("take", &items(fits + 1)), over(Side::Input));
     }
     // To the byte: 5,957 records are 65,535.
     let padded = |s: &str| {
@@ -460,6 +468,52 @@ fn exports_have_one_exact_version() {
     run(&bytes, "acme:store/kv@1.2.0#scale", &args, FUEL)
         .result
         .unwrap();
+}
+
+/// The largest limits work together: `memory_limit` holds the most data that
+/// `transfer_limit` allows, in both directions.
+#[test]
+fn the_largest_limits() {
+    let grow = |pages: u32| {
+        let grow = format!(
+            r#"(memory 1) (func (export "f")
+        (if (i32.eq (memory.grow (i32.const {pages})) (i32.const -1)) (then unreachable)))"#
+        );
+        core(&grow, RUN)
+    };
+    let default = runtime();
+    let most = default.with_limits(wire::Limits::MAX);
+    let run = |r: &Runtime, bytes: &[u8]| {
+        let c = r.compile(bytes).unwrap();
+        call(r, &c, "f", &[], FUEL).result
+    };
+    run(&most, &grow(4095)).unwrap();
+    let e = run(&most, &grow(4096)).unwrap_err();
+    assert_eq!(e.kind, "memory");
+    let want = "WIT guest exceeded its memory limit of 268435456 bytes (refused growth to 268500992 bytes): ";
+    assert!(e.message.starts_with(want), "{e}");
+    // The other one shares the engine, but not the limits.
+    assert_eq!(run(&default, &grow(512)).unwrap_err().kind, "memory");
+
+    // Returns its argument, which is all that the 4,096 pages hold besides.
+    let echo = core(
+        r#"(memory (export "m") 4096)
+        (func (export "r") (param i32 i32 i32 i32) (result i32) (i32.const 16))
+        (func (export "f") (param i32 i32) (result i32)
+        (i32.store (i32.const 0) (local.get 0)) (i32.store (i32.const 4) (local.get 1)) (i32.const 0))"#,
+        r#"(func (export "f") (param "xs" (list f64)) (result (list f64))
+        (canon lift (core func $i "f") (memory (core memory $i "m")) (realloc (core func $i "r"))))"#,
+    );
+    let c = most.compile(&echo).unwrap();
+    let n = (wire::Limits::MAX.transfer - 8) / 8;
+    let xs = |n: usize| {
+        let items: Vec<u8> = (0..n).flat_map(|i| (i as f64).to_le_bytes()).collect();
+        list(n, &items)
+    };
+    let out = call(&most, &c, "f", &xs(n), FUEL).result.unwrap();
+    assert!(out == xs(n), "the list changed");
+    let e = call(&most, &c, "f", &xs(n + 1), FUEL).result.unwrap_err();
+    assert_eq!(e.message, wire::too_much_data(Side::Input, 8 << 20));
 }
 
 #[test]

@@ -176,6 +176,7 @@ pub(super) struct Request<'a> {
     pub exports: &'a [String],
     pub export: &'a str,
     pub args: &'a [u8],
+    pub limits: wire::Limits,
     pub fuel: u64,
 }
 
@@ -184,8 +185,16 @@ pub(super) struct Start<'a> {
     pub helper: Option<&'a Path>,
     pub component: &'a [u8],
     pub exports: &'a [String],
+    pub limits: wire::Limits,
     pub fuel: u64,
     pub max_resources: u32,
+}
+
+/// The fields of `load` after the number of the component.
+struct Loading<'a> {
+    exports: &'a str,
+    limits: [[u8; 8]; 3],
+    component: &'a [u8],
 }
 
 /// `shiki-component-helper` beside this program. `PATH` is never searched.
@@ -263,8 +272,12 @@ impl Sessions {
         let program = path.clone();
         let mut helper = within(control, deadline, move || Helper::start(&program))?;
         helper.greet(&path, control, deadline)?;
-        let exports = start.exports.join("\n");
-        let id = helper.load([0; 32], &exports, start.component, control, deadline)?;
+        let grant = Loading {
+            exports: &start.exports.join("\n"),
+            limits: start.limits.fields(),
+            component: start.component,
+        };
+        let id = helper.load([0; 32], &grant, control, deadline)?;
         let limit = u64::from(start.max_resources).to_le_bytes();
         let open = [b"open", &id.to_le_bytes()[..]];
         helper.request(&open, deadline, start.fuel, &[&limit]);
@@ -378,7 +391,14 @@ impl Lease<'_> {
         request: &Request<'_>,
     ) -> Result<Vec<u8>> {
         let exports = request.exports.join("\n");
+        let grant = Loading {
+            exports: &exports,
+            limits: request.limits.fields(),
+            component: request.component,
+        };
+        // Two entries of a policy can have the same file and other limits.
         let mut hash = Sha256::new();
+        hash.update(grant.limits.as_flattened());
         hash.update((exports.len() as u64).to_le_bytes());
         hash.update(&exports);
         hash.update(request.component);
@@ -398,7 +418,7 @@ impl Lease<'_> {
         };
         let helper = self.helper.insert(helper);
         helper.greet(path, control, deadline)?;
-        let id = helper.load(digest, &exports, request.component, control, deadline)?;
+        let id = helper.load(digest, &grant, control, deadline)?;
         stopped(control, deadline)?;
         let rest = [request.export.as_bytes(), request.args];
         helper.request(&[b"call", &id.to_le_bytes()], deadline, request.fuel, &rest);
@@ -647,8 +667,7 @@ impl Helper {
     fn load(
         &mut self,
         digest: Digest,
-        exports: &str,
-        component: &[u8],
+        grant: &Loading<'_>,
         control: &dyn Cancel,
         deadline: Instant,
     ) -> Result<u64> {
@@ -656,7 +675,16 @@ impl Helper {
             return Ok(*id);
         }
         let id = self.loaded.len() as u64;
-        self.send(&[b"load", &id.to_le_bytes(), exports.as_bytes(), component]);
+        let [memory, transfer, module] = &grant.limits;
+        self.send(&[
+            b"load",
+            &id.to_le_bytes(),
+            grant.exports.as_bytes(),
+            memory,
+            transfer,
+            module,
+            grant.component,
+        ]);
         let (reply, stop) = self.receive(None, control, deadline)?;
         if reply.is_ok() {
             self.loaded.insert(digest, id);

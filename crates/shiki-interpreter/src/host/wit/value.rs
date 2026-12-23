@@ -2,7 +2,7 @@
 use super::{Result, Shape, Value};
 use crate::value::{EnumLayout, EnumSet};
 use shiki_syntax::{Dtype, Fixed, Literal, Span, TUPLE, Width};
-use shiki_wit::{RAW_BYTES, Type};
+use shiki_wit::Type;
 use std::sync::Arc;
 
 pub(super) fn describe(shape: &Shape) -> Type {
@@ -75,14 +75,14 @@ fn take_fixed(width: Width, input: &mut &[u8]) -> Result<Fixed> {
     })
 }
 
-/// Stops when more bytes cannot change the answer.
-pub(super) fn encode(shapes: &[Shape], args: &[Value]) -> Result<Vec<u8>> {
+/// Stops after `most` bytes. More cannot change the answer then.
+pub(super) fn encode(shapes: &[Shape], args: &[Value], most: usize) -> Result<Vec<u8>> {
     if shapes.len() != args.len() {
         return Err("expected one WIT schema for each argument".into());
     }
     let mut out = Vec::new();
     for (shape, arg) in shapes.iter().zip(args) {
-        put(shape, arg, &mut out)?;
+        put(shape, arg, &mut out, most)?;
     }
     Ok(out)
 }
@@ -90,8 +90,8 @@ pub(super) fn encode(shapes: &[Shape], args: &[Value]) -> Result<Vec<u8>> {
 /// The checker derives the shape from the type of the value, so a value that
 /// does not fit is a defect of the interpreter. Bytes left out in silence would
 /// shift everything after them.
-fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) -> Result<()> {
-    if out.len() >= RAW_BYTES {
+fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>, most: usize) -> Result<()> {
+    if out.len() >= most {
         return Ok(());
     }
     let unexpected = || -> super::super::Error {
@@ -108,7 +108,7 @@ fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) -> Result<()> {
         shapes
             .iter()
             .zip(items)
-            .try_for_each(|(t, v)| put(t, v, out))
+            .try_for_each(|(t, v)| put(t, v, out, most))
     };
     match (shape, value) {
         (Shape::Unit, Value::Lit(Literal::Unit)) => {}
@@ -129,15 +129,15 @@ fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) -> Result<()> {
         }
         (Shape::Text, Value::Lit(Literal::String(s))) => {
             count(s.len(), out);
-            out.extend(&s.as_bytes()[..s.len().min(RAW_BYTES)]);
+            out.extend(&s.as_bytes()[..s.len().min(most)]);
         }
         (Shape::Array(t), Value::Array(values, _)) => {
             count(values.len(), out);
             for v in values.iter() {
-                if out.len() >= RAW_BYTES {
+                if out.len() >= most {
                     return Ok(());
                 }
-                put(t, v, out)?;
+                put(t, v, out, most)?;
             }
         }
         (Shape::Maybe(t), Value::Variant(tag, items, _)) => {
@@ -170,7 +170,7 @@ fn put(shape: &Shape, value: &Value, out: &mut Vec<u8>) -> Result<()> {
         }
         (Shape::Record(_, fields, _), Value::Record(_, values, _)) => {
             for (name, t) in fields {
-                put(t, values.get(name).ok_or_else(unexpected)?, out)?;
+                put(t, values.get(name).ok_or_else(unexpected)?, out, most)?;
             }
         }
         (Shape::Variants(_, tags, wire), Value::Variant(tag, items, _)) => {
@@ -298,6 +298,10 @@ fn take(shape: &Shape, input: &mut &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode(shapes: &[Shape], args: &[Value]) -> Result<Vec<u8>> {
+        super::encode(shapes, args, 1 << 20)
+    }
 
     #[test]
     fn a_value_that_does_not_fit_its_shape_is_an_error() {

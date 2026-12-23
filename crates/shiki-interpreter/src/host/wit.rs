@@ -48,7 +48,7 @@ pub(super) fn call(
             function: text(&args[1]),
             params: &types,
             result: result.as_ref(),
-            args: &value::encode(params, &args[2..])?,
+            args: &value::encode(params, &args[2..], grant.raw_bytes())?,
         },
     )?;
     value::decode(output, &bytes)

@@ -184,7 +184,7 @@ fn wit_flags_count_toward_the_payload_limit() {
             body += &format!("await g{n}(Array.filled({count}, EnumSet.single(P{n}.L0)))\n");
         }
         want.push(format!("Ok({most})"));
-        want.push("Err(\"WIT data exceeds 64 KiB\")".into());
+        want.push("Err(\"WIT input exceeds its transfer limit of 65536 bytes\")".into());
     }
     assert_eq!(outputs(&world, &funcs, &body), want);
 }

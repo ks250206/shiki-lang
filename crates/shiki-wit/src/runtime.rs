@@ -1,29 +1,106 @@
 //! Canonical wasm32 ABI for the bounded data profile in interface.rs.
 //! Lower and lift through the same field offsets, even for flat calls.
 use super::data::{
-    arg, arg_bytes, arg_fields, arg_flags, arg_size, finite, labelled, mismatch, put_fields,
-    put_text,
+    TooMuch, arg, arg_bytes, arg_fields, arg_flags, arg_size, exceeded, finite, labelled, mismatch,
+    put_fields, put_text,
 };
 use super::interface::{Function, Interface, Kind, Layout};
-use super::{Call, Cancel, Result, Type, wire};
+use super::{
+    Call, Cancel, Error, Result, Type, helper,
+    wire::{self, Side},
+};
 use shiki_syntax::Width;
+use std::time::Instant;
 use wasmi::{
-    Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Val,
-    core::ValType,
+    Config, Engine, Func, Instance, Linker, Module, ResumableCall, Store, Val,
+    core::{LimiterError, ResourceLimiter, TrapCode, ValType},
 };
 
 /// Only sessions have resources, and Wasmi has no sessions.
 const NO_SESSION: &str = "a call without a session has no resource";
 
+/// What one call may use.
+pub(super) struct Bounds<'a> {
+    pub control: &'a dyn Cancel,
+    pub deadline: Instant,
+    pub limits: wire::Limits,
+    pub fuel: u64,
+}
+
+/// The guest runs this long before anybody looks at the deadline and the
+/// cancellation. A policy without `fuel` never reaches the end of it.
+const SLICE: u64 = wire::FUEL;
+
+const TABLE_ELEMENTS: usize = 4096;
+
+struct Usage {
+    memory: usize,
+    /// The growth that this has refused.
+    refused: Option<usize>,
+}
+
+impl ResourceLimiter for Usage {
+    fn memory_growing(
+        &mut self,
+        _: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> std::result::Result<bool, LimiterError> {
+        // The guest chose `maximum` itself.
+        if desired > self.memory {
+            self.refused = Some(desired);
+            return Ok(false);
+        }
+        Ok(maximum.is_none_or(|max| desired <= max))
+    }
+
+    fn table_growing(
+        &mut self,
+        _: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> std::result::Result<bool, LimiterError> {
+        Ok(desired <= TABLE_ELEMENTS && maximum.is_none_or(|max| desired <= max))
+    }
+
+    fn instances(&self) -> usize {
+        1
+    }
+    fn tables(&self) -> usize {
+        1
+    }
+    fn memories(&self) -> usize {
+        1
+    }
+}
+
+/// Names the limit that a failure of the guest comes from.
+fn blame(e: impl Into<Error>, store: &Store<Usage>, fuel: u64) -> Error {
+    let e = e.into();
+    let trap = e
+        .downcast_ref::<wasmi::Error>()
+        .and_then(|e| e.as_trap_code());
+    match store.data().refused {
+        _ if trap == Some(TrapCode::OutOfFuel) => wire::out_of_fuel(fuel).into(),
+        Some(bytes) => {
+            let refused = wire::refused_growth(bytes);
+            wire::out_of_memory(store.data().memory, &refused, &e.to_string()).into()
+        }
+        None => e,
+    }
+}
+
 struct Guest<'a> {
-    store: Store<StoreLimits>,
+    store: Store<Usage>,
     instance: Instance,
-    control: &'a dyn Cancel,
+    bounds: &'a Bounds<'a>,
+    /// Fuel that the store does not have yet.
+    fuel: u64,
     remaining: usize,
 }
 
 fn spend(remaining: &mut usize, n: usize) -> Result<()> {
-    *remaining = remaining.checked_sub(n).ok_or(wire::TOO_MUCH_DATA)?;
+    *remaining = remaining.checked_sub(n).ok_or(TooMuch)?;
     Ok(())
 }
 
@@ -52,10 +129,38 @@ fn flat_fixed(width: Width, src: &[u8]) -> Val {
 
 impl Guest<'_> {
     fn check(&self) -> Result<()> {
-        if self.control.cancelled().is_some() {
+        if self.bounds.control.cancelled().is_some() {
             return Err(wire::CANCELLED.into());
         }
         Ok(())
+    }
+
+    fn blame(&self, e: impl Into<Error>) -> Error {
+        blame(e, &self.store, self.bounds.fuel)
+    }
+
+    /// Runs one export. All of a call share the fuel.
+    fn run(&mut self, function: Func, inputs: &[Val], outputs: &mut [Val]) -> Result<()> {
+        let mut call = function.call_resumable(&mut self.store, inputs, outputs);
+        loop {
+            match call.map_err(|e| self.blame(e))? {
+                ResumableCall::Finished => return Ok(()),
+                ResumableCall::HostTrap(_) => unreachable!("a guest has no imports"),
+                ResumableCall::OutOfFuel(paused) => {
+                    let kept = self.store.get_fuel()?;
+                    let needed = paused.required_fuel();
+                    if kept.saturating_add(self.fuel) < needed || self.fuel == 0 {
+                        return Err(wire::out_of_fuel(self.bounds.fuel).into());
+                    }
+                    helper::stopped(self.bounds.control, self.bounds.deadline)?;
+                    // One instruction can need more than a slice.
+                    let more = self.fuel.min(SLICE.max(needed));
+                    self.fuel -= more;
+                    self.store.set_fuel(kept + more)?;
+                    call = paused.resume(&mut self.store, outputs);
+                }
+            }
+        }
     }
 
     fn alloc(&mut self, data: &[u8], align: usize) -> Result<i32> {
@@ -63,19 +168,25 @@ impl Guest<'_> {
         if data.is_empty() {
             return Ok(align as i32);
         }
-        let alloc = self
+        let alloc = *self
             .instance
-            .get_typed_func::<(i32, i32, i32, i32), i32>(&self.store, "cabi_realloc")?;
-        let ptr = alloc.call(&mut self.store, (0, 0, align as i32, data.len() as i32))?;
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&self.store, "cabi_realloc")?
+            .func();
+        let inputs = [0, 0, align as i32, data.len() as i32].map(Val::I32);
+        let mut output = [Val::I32(0)];
+        self.run(alloc, &inputs, &mut output)?;
+        let ptr = output[0].i32().expect("checked type");
         let offset = ptr as u32 as usize;
         if !offset.is_multiple_of(align) {
-            return Err("misaligned WIT allocation".into());
+            return Err(self.blame("misaligned WIT allocation"));
         }
         let memory = self
             .instance
             .get_memory(&self.store, "memory")
             .ok_or("missing WIT memory")?;
-        memory.write(&mut self.store, offset, data)?;
+        memory
+            .write(&mut self.store, offset, data)
+            .map_err(|e| self.blame(wasmi::Error::from(e)))?;
         Ok(ptr)
     }
 
@@ -541,7 +652,7 @@ impl Layout {
 }
 
 pub(super) fn run(
-    control: &dyn Cancel,
+    bounds: &Bounds<'_>,
     bytes: &[u8],
     interface: &Interface,
     f: &Function,
@@ -552,18 +663,18 @@ pub(super) fn run(
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, bytes)?;
-    let limits = StoreLimitsBuilder::new()
-        .memory_size(32 << 20)
-        .table_elements(4096)
-        .memories(1)
-        .tables(1)
-        .instances(1)
-        .build();
-    let mut store = Store::new(&engine, limits);
-    store.limiter(|l| l);
-    store.set_fuel(10_000_000)?;
+    let limits = bounds.limits;
+    let usage = Usage {
+        memory: limits.memory,
+        refused: None,
+    };
+    let mut store = Store::new(&engine, usage);
+    store.limiter(|usage| usage);
+    let slice = bounds.fuel.min(SLICE);
+    store.set_fuel(slice)?;
     let instance = Linker::new(&engine)
-        .instantiate(&mut store, &module)?
+        .instantiate(&mut store, &module)
+        .map_err(|e| blame(e, &store, bounds.fuel))?
         .ensure_no_start(&mut store)?;
     let function = instance
         .get_func(&store, &f.name)
@@ -590,14 +701,16 @@ pub(super) fn run(
     let mut guest = Guest {
         store,
         instance,
-        control,
-        remaining: wire::DATA_BYTES,
+        bounds,
+        fuel: bounds.fuel - slice,
+        remaining: limits.transfer,
     };
     guest.check()?;
     let mut area = vec![0; f.area.0];
     let mut input = call.args;
     for (p, ty) in f.params.iter().zip(call.params) {
-        p.ty.lower(ty, &mut input, &mut guest, &mut area[p.offset..])?;
+        p.ty.lower(ty, &mut input, &mut guest, &mut area[p.offset..])
+            .map_err(exceeded(Side::Input, limits.transfer))?;
     }
     let values = if inputs.len() > 16 {
         vec![Val::I32(guest.alloc(&area, f.area.1)?)]
@@ -614,11 +727,11 @@ pub(super) fn run(
         .copied()
         .map(Val::default)
         .collect::<Vec<_>>();
-    function.call(&mut guest.store, &values, &mut results)?;
+    guest.run(function, &values, &mut results)?;
     guest.check()?;
     let mut result = Vec::new();
     if let (Some(layout), Some(ty)) = (&f.output, call.result) {
-        let mut remaining = wire::DATA_BYTES;
+        let mut remaining = limits.transfer;
         let mut direct = [0; 8];
         let data = if outputs.len() > 1 {
             let ptr = results[0].i32().unwrap() as u32;
@@ -627,12 +740,14 @@ pub(super) fn run(
             layout.unpack_single(&results[0], &mut direct)?;
             &direct
         };
-        layout.lift(ty, &guest, &mut remaining, data, &mut result)?;
+        layout
+            .lift(ty, &guest, &mut remaining, data, &mut result)
+            .map_err(exceeded(Side::Output, limits.transfer))?;
     }
     if post_return
         && let Some(post) = instance.get_func(&guest.store, &format!("cabi_post_{}", f.name))
     {
-        post.call(&mut guest.store, &results, &mut [])?;
+        guest.run(post, &results, &mut [])?;
     }
     Ok(result)
 }

@@ -928,7 +928,7 @@ impl Policy {
             }
             "Wit.call" | "Wit.call_unit" => {
                 let grant = self.wit_modules.get(text(&a[0])).ok_or_else(denied)?;
-                // Only the component helper needs it. Wasmi stops by fuel.
+                // Wasmi looks at it only with more `fuel` than the default.
                 let deadline = Instant::now() + self.timeout();
                 return wit::call(grant, ctrl, &self.wit_sessions, deadline, name, a, schema);
             }
