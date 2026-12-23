@@ -406,3 +406,62 @@ pub fn g(a: I128) -> Array[U8] { [1u8] }",
     }
     success(dir, &["check", "api.shiki"]);
 }
+
+/// The names of the policy's definition apply to a component, even if the
+/// component also exports a function that uses `s32`.
+#[test]
+fn a_component_with_more_exports_keeps_the_names_of_the_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let wit = "package acme:names;
+world w {
+  record i32 { n: s64 }
+  export echo: func(x: i32) -> i32;
+}";
+    fs::write(dir.join("w.wit"), wit).unwrap();
+    let mut core = wat::parse_str(
+        r#"(module
+            (func (export "echo") (param i64) (result i64) local.get 0)
+            (func (export "extra") (param i32) (result i32) local.get 0))"#,
+    )
+    .unwrap();
+    let full = wit.replace(
+        "  export echo",
+        "  export extra: func(x: s32) -> s32;\n  export echo",
+    );
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_str("w.wit", &full).unwrap();
+    let world = resolve.select_world(&[package], None).unwrap();
+    wit_component::embed_component_metadata(
+        &mut core,
+        &resolve,
+        world,
+        wit_component::StringEncoding::UTF8,
+    )
+    .unwrap();
+    let component = wit_component::ComponentEncoder::default()
+        .module(&core)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+    fs::write(dir.join("w.wasm"), component).unwrap();
+    success(dir, &["wit-bindings", "w.wit", "-o", "api.shiki"]);
+    fs::write(
+        dir.join("main.shiki"),
+        "import api
+async fn main() effects { Async, Unsafe, Console } {
+  println(await api.echo(api.I32 { n: 4 }) == Ok(api.I32 { n: 4 }))
+}",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("policy.json"),
+        r#"{"wit_modules":{"acme:names/w":{"module":"w.wasm","interface":"w.wit","exports":["echo"]}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(dir, &["run", "main.shiki", "--policy", "policy.json"]),
+        "true\n"
+    );
+}

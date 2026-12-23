@@ -266,7 +266,9 @@ impl Globals<'_> {
                         };
                         wire.serde_default.insert(key.clone(), fb);
                     }
-                    if wire.skip.contains(key) {
+                    // `Wit.call` moves every field and ignores the names and
+                    // options of data formats, so it needs the real type.
+                    if wire.skip.contains(key) && !cx.wit {
                         // Skipped fields never cross the wire; store a placeholder shape.
                         fields.insert(key.clone(), Shape::Bool);
                         continue;

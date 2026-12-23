@@ -61,7 +61,7 @@ Generated functions require `Async` and `Unsafe` and return `Result[T, String]`.
 
 Each key in `wit_modules` joins the package and world names. A versioned package adds a suffix such as `@1.0.0`. The first line of the generated module shows the exact name. Paths are relative to the policy file. List the WIT function names in `exports`. A function of an interface needs its full name, such as `acme:store/kv@1.2.0#get`. A bare name grants only a function that the world exports directly.
 
-The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. In the WIT, it compares the world name and the parameter and result types of the called function. It returns `Err` if the grant is missing, if any of these differ from the generated code, or if the guest fails. Changing the types of other functions does not affect the call, as long as the whole file stays within the supported subset. The older `Wit.apply`, which takes one integer, still works with its own grant.
+The generated code calls `Wit.call` or `Wit.call_unit`. Each call checks the grant, the WIT definition, the Shiki types and the signature of the implementation. In the WIT, it compares the world name and the parameter and result types of the called function. It returns `Err` if the grant is missing, if any of these differ from the generated code, or if the guest fails. Changing the types of other functions does not affect the call, as long as the whole file stays within the supported subset and the [Shiki names of the types](#importing) stay the same. The older `Wit.apply`, which takes one integer, still works with its own grant.
 
 ## Supported types
 
@@ -88,9 +88,9 @@ Two features read or write WIT, and they support different types.
 
 A `variant` case with several values carries one tuple, as it does in WIT. For example, `pair(tuple<s64, f32>)` becomes `Pair((Int, F32))`. If a function returns `result<s64, string>`, the generated function returns `Result[Result[Int, String], String]`. The outer `Err` reports a missing grant or a failed call. The inner `Err` is the error the guest returned.
 
-There is no implicit conversion between integer types. If you write `Wit.call` yourself and pass an `Int` for a `u8`, the call returns an outer `Err` with `WIT type mismatch`, even if the value would fit. Pass `5u8`, or convert with `to_u8()`. If a guest returns a flat value with bits above the declared width, those bits are dropped, as the Canonical ABI requires. For a `u8`, `0x100` becomes `0`.
+There is no implicit conversion between integer types. If you write `Wit.call` yourself and pass an `Int` for a `u8`, the call returns an outer `Err` with `WIT type mismatch`, even if the value would fit. Pass a typed literal such as `5u8`. To convert an `Int`, use `n.to_u8()`. It returns `Option[U8]`, which is `None` if the value is out of range, so take the value out first, for example with `if let Some(b) = n.to_u8() { … }`. If a guest returns a flat value with bits above the declared width, those bits are dropped, as the Canonical ABI requires. For a `u8`, `0x100` becomes `0`.
 
-A WIT type whose name would hide a Shiki number type gets a `Wit` prefix. For example, `record i32` becomes `WitI32`, because `s32` is already `I32`.
+A WIT type can have the name of a Shiki number type. For example, `record i32` becomes `I32`. If the exported functions also use `s32`, `I32` stands for that integer, and the record becomes `WitI32`. If another type already has that name, the prefix is repeated.
 
 Only finite `f32` and `f64` values can cross the boundary. NaN and infinities produce an outer `Err`.
 

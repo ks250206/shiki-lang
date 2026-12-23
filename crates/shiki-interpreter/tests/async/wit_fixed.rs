@@ -371,15 +371,31 @@ fn wit_fixed_compound_values_use_canonical_offsets() {
 fn wit_fixed_lists_count_bytes_and_check_alignment() {
     let world = "
         export count8: func(x: list<u8>) -> u32;
+        export count32: func(x: list<u32>) -> u32;
+        export count-s32: func(x: list<s32>) -> u32;
         export count64: func(x: list<u64>) -> u32;
+        export nested: func(x: list<list<u8>>) -> u32;
+        export two: func(x: list<u8>, y: list<u32>) -> u32;
+        export grid: func(n: u32) -> list<list<u8>>;
         export make8: func(at: u32, n: u32) -> list<u8>;
         export make16: func(at: u32, n: u32) -> list<s16>;
+        export make32: func(at: u32, n: u32) -> list<u32>;
+        export make-s32: func(at: u32, n: u32) -> list<s32>;
         export make64: func(at: u32, n: u32) -> list<u64>;";
-    let mut funcs = String::new();
-    for name in ["count8", "count64"] {
+    // `grid` returns two lists of `n` bytes, so the headers take 16 bytes.
+    let mut funcs = String::from(
+        r#"(func (export "two") (param i32 i32 i32 i32) (result i32)
+            local.get 1 local.get 3 i32.add)
+        (func (export "grid") (param i32) (result i32)
+            i32.const 0 i32.const 8 i32.store i32.const 4 i32.const 2 i32.store
+            i32.const 8 i32.const 1024 i32.store i32.const 12 local.get 0 i32.store
+            i32.const 16 i32.const 1024 i32.store i32.const 20 local.get 0 i32.store
+            i32.const 0)"#,
+    );
+    for name in ["count8", "count32", "count-s32", "count64", "nested"] {
         funcs += &format!("(func (export \"{name}\") (param i32 i32) (result i32) local.get 1)");
     }
-    for name in ["make8", "make16", "make64"] {
+    for name in ["make8", "make16", "make32", "make-s32", "make64"] {
         funcs += &format!(
             "(func (export \"{name}\") (param i32 i32) (result i32)
                 i32.const 0 local.get 0 i32.store i32.const 4 local.get 1 i32.store i32.const 0)"
@@ -388,12 +404,26 @@ fn wit_fixed_lists_count_bytes_and_check_alignment() {
     let body = "
         await count8(Array.filled(65536, 1u8))
         await count8(Array.filled(65537, 1u8))
+        await count32(Array.filled(16384, 1u32))
+        await count32(Array.filled(16385, 1u32))
+        await count_s32(Array.filled(16384, -1i32))
+        await count_s32(Array.filled(16385, -1i32))
+        await nested([Array.filled(32760, 1u8), Array.filled(32760, 1u8)])
+        await nested([Array.filled(32760, 1u8), Array.filled(32761, 1u8)])
+        await two(Array.filled(32768, 1u8), Array.filled(8192, 1u32))
+        await two(Array.filled(32769, 1u8), Array.filled(8192, 1u32))
         await count64(Array.filled(8192, 1u64))
         await count64(Array.filled(8193, 1u64))
         (await make8(8u32, 65536u32)).map(fn(x) { x.len() })
         (await make8(8u32, 65537u32)).map(fn(x) { x.len() })
         (await make16(8u32, 32768u32)).map(fn(x) { x.len() })
         (await make16(8u32, 32769u32)).map(fn(x) { x.len() })
+        (await make32(8u32, 16384u32)).map(fn(x) { x.len() })
+        (await make32(8u32, 16385u32)).map(fn(x) { x.len() })
+        (await make_s32(8u32, 16384u32)).map(fn(x) { x.len() })
+        (await make_s32(8u32, 16385u32)).map(fn(x) { x.len() })
+        (await grid(32760u32)).map(fn(x) { x[1].len() })
+        (await grid(32761u32)).map(fn(x) { x[1].len() })
         (await make64(8u32, 8192u32)).map(fn(x) { x.len() })
         (await make64(8u32, 8193u32)).map(fn(x) { x.len() })
         await make8(9u32, 1u32)
@@ -407,11 +437,25 @@ fn wit_fixed_lists_count_bytes_and_check_alignment() {
         [
             "Ok(65536)",
             limit,
+            "Ok(16384)",
+            limit,
+            "Ok(16384)",
+            limit,
+            "Ok(2)",
+            limit,
+            "Ok(40960)",
+            limit,
             "Ok(8192)",
             limit,
             "Ok(65536)",
             limit,
             "Ok(32768)",
+            limit,
+            "Ok(16384)",
+            limit,
+            "Ok(16384)",
+            limit,
+            "Ok(32760)",
             limit,
             "Ok(8192)",
             limit,
@@ -424,20 +468,154 @@ fn wit_fixed_lists_count_bytes_and_check_alignment() {
     );
 }
 
-/// `i32` is not a WIT keyword, but the Shiki type of `s32` has its name.
+const SCALARS: &str = r#"
+    (func (export "get") (param i32) (result i32) local.get 0)
+    (func (export "raw") (param f32) (result f32) local.get 0)
+    (func (export "echo") (param i64) (result i64) local.get 0)
+    (func (export "other") (param i64) (result i64) local.get 0)"#;
+
+/// Shiki allows `struct I32`. Bindings from before #671 use that name.
 #[test]
-fn wit_fixed_type_names_are_not_hidden_by_declarations() {
+fn wit_fixed_type_names_stay_if_no_function_uses_the_primitive() {
+    let world = "record i32 { n: s64 } record wit-i32 { n: s64 } record unused { a: s32 }
+        record %f32 { n: s64 } record %u8 { n: s64 } record f16 { n: s64 } record i128 { n: s64 }
+        export echo: func(x: i32) -> i32; export other: func(x: wit-i32) -> wit-i32;
+        export a: func(x: %f32); export b: func(x: %u8); export c: func(x: f16);
+        export d: func(x: i128);";
+    let bindings = wit_bindings(&format!("package t:fixed; world w {{ {world} }}")).unwrap();
+    for name in ["I32", "WitI32", "F32", "U8", "F16", "I128"] {
+        assert!(
+            bindings.contains(&format!("pub struct {name} {{\n  pub n: Int,\n}}")),
+            "{bindings}"
+        );
+    }
+    let body = "
+        await echo(I32 { n: 7 })
+        await other(WitI32 { n: 8 })";
+    assert_eq!(
+        outputs(world, SCALARS, body),
+        ["Ok(I32 { n: 7 })", "Ok(WitI32 { n: 8 })"]
+    );
+}
+
+#[test]
+fn wit_fixed_type_names_give_way_to_a_primitive_in_use() {
     let got = outputs(
-        "record i32 { n: s32 } record %f32 { x: f32 } variant v { i32(s32), %u8(u8) }
+        "record i32 { n: s32 } record %f32 { x: f32 } record i16 { n: s64 }
+         variant v { i32(s32), %u8(u8) }
          export get: func(r: i32) -> s32; export raw: func(r: %f32) -> f32;
-         export pick: func(x: v) -> u8;",
-        r#"(func (export "get") (param i32) (result i32) local.get 0)
-           (func (export "raw") (param f32) (result f32) local.get 0)
-           (func (export "pick") (param i32 i32) (result i32) local.get 1)"#,
+         export echo: func(x: i16) -> i16; export pick: func(x: v) -> u8;",
+        &format!(r#"{SCALARS} (func (export "pick") (param i32 i32) (result i32) local.get 1)"#),
         "await get(WitI32 { n: -7i32 })
          await raw(WitF32 { x: 1.5f32 })
+         await echo(I16 { n: 9 })
          await pick(V.U8(200u8))
          await pick(V.I32(-1i32))",
     );
-    assert_eq!(got, ["Ok(-7)", "Ok(1.5)", "Ok(200)", "Ok(255)"]);
+    assert_eq!(
+        got,
+        [
+            "Ok(-7)",
+            "Ok(1.5)",
+            "Ok(I16 { n: 9 })",
+            "Ok(200)",
+            "Ok(255)"
+        ]
+    );
+}
+
+#[test]
+fn wit_fixed_renamed_types_never_merge_with_another_type() {
+    for field in ["n", "m"] {
+        for order in [
+            "record i32 { n: s64 } record wit-i32 { F: s64 }",
+            "record wit-i32 { F: s64 } record i32 { n: s64 }",
+        ] {
+            let world = format!(
+                "{} export get: func(x: s32) -> s32; export echo: func(x: i32) -> i32;
+                 export other: func(x: wit-i32) -> wit-i32;",
+                order.replace('F', field)
+            );
+            let bindings =
+                wit_bindings(&format!("package t:fixed; world w {{ {world} }}")).unwrap();
+            for part in [
+                "pub async fn get(x: I32)",
+                "pub async fn echo(x: WitWitI32)",
+                "pub async fn other(x: WitI32)",
+            ] {
+                assert!(bindings.contains(part), "{bindings}");
+            }
+            let body = format!(
+                "await get(-3i32)\nawait echo(WitWitI32 {{ n: 1 }})\nawait other(WitI32 {{ {field}: 2 }})"
+            );
+            assert_eq!(
+                outputs(&world, SCALARS, &body),
+                [
+                    "Ok(-3)".to_string(),
+                    "Ok(WitWitI32 { n: 1 })".into(),
+                    format!("Ok(WitI32 {{ {field}: 2 }})"),
+                ]
+            );
+            let wrong = format!(
+                "{bindings}\nasync fn main() effects {{ Async, Unsafe }} {{ let _ = await echo(WitI32 {{ {field}: 2 }}) }}"
+            );
+            assert_eq!(
+                check(&parse(&wrong).unwrap()).err().unwrap().code,
+                "SHK-T001"
+            );
+        }
+    }
+}
+
+/// `@serde(skip)` belongs to data formats. `Wit.call` still moves the field,
+/// so its declared type must match.
+#[test]
+fn wit_fixed_records_check_fields_that_serde_skips() {
+    let wat = r#"(module (memory (export "memory") 1)
+        (func (export "make") (result i32)
+            i32.const 0 i32.const 5 i32.store8 i32.const 1 i32.const 1 i32.store8
+            i32.const 8 i64.const 6 i64.store i32.const 0)
+        (func (export "take") (param i32 WIDE) (result i32) local.get 0))"#;
+    let call = |shiki: &str, wit: &str, wide: &str, value: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(
+            path.join("g.wit"),
+            format!(
+                "package t:fixed; world w {{ record r {{ x: u8, y: {wit} }}
+                 export make: func() -> r; export take: func(r: r) -> u8; }}"
+            ),
+        )
+        .unwrap();
+        fs::write(path.join("g.wat"), wat.replace("WIDE", wide)).unwrap();
+        let policy = json!({"wit_modules":{"t:fixed/w":{
+            "module":path.join("g.wat"), "interface":path.join("g.wit"), "exports":["make", "take"]
+        }}});
+        let src = format!(
+            "struct R {{ x: U8, @serde(skip) y: {shiki} }}
+async fn main() effects {{ Async, Console, Unsafe }} {{
+  let made: Result[R, String] = await Wit.call(\"t:fixed/w\", \"make\")
+  println(made)
+  let taken: Result[U8, String] = await Wit.call(\"t:fixed/w\", \"take\", R {{ x: 7u8, y: {value} }})
+  println(taken)
+}}"
+        );
+        let mut out = vec![];
+        check(&parse(&src).unwrap())
+            .unwrap()
+            .run_with(&mut out, &serde_json::from_value(policy).unwrap())
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let mismatch = "Err(\"WIT type mismatch\")\n".repeat(2);
+    assert_eq!(call("Int", "bool", "i32", "1"), mismatch);
+    assert_eq!(call("Bool", "s64", "i64", "true"), mismatch);
+    assert_eq!(
+        call("Bool", "bool", "i32", "true"),
+        "Ok(R { x: 5, y: true })\nOk(7)\n"
+    );
+    assert_eq!(
+        call("Int", "s64", "i64", "1"),
+        "Ok(R { x: 5, y: 6 })\nOk(7)\n"
+    );
 }

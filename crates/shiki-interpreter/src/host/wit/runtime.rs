@@ -1,6 +1,6 @@
 //! Canonical wasm32 ABI for the bounded data profile in interface.rs.
 //! Lower and lift through the same field offsets, even for flat calls.
-use super::interface::{Function, Kind, Layout};
+use super::interface::{Function, Interface, Kind, Layout};
 use super::{Control, LIMIT, Result, Shape, Value};
 use shiki_syntax::{Dtype, Fixed, Literal, Span, TUPLE, Width};
 use std::collections::BTreeMap;
@@ -591,11 +591,12 @@ impl Layout {
 pub(super) fn run(
     control: &Control,
     bytes: &[u8],
+    interface: &Interface,
     f: &Function,
     args: &[Value],
     output: Option<&Shape>,
 ) -> Result<Value> {
-    let (bytes, post_return) = super::component::guest(bytes, f)?;
+    let (bytes, post_return) = super::component::guest(bytes, interface, f)?;
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
