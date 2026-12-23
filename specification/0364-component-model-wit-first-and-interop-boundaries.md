@@ -90,6 +90,14 @@ None of them walks a `Resolve` independently.
   rejected. Limits are 256 files, 1 MiB per file, 8 MiB in total, 4,096
   types, 1,024 functions and type depth 24. `Wit.call` keeps its smaller
   limits from the policy path (64 KiB, 256 functions, 64 parameters).
+* Four more limits protect the resolver. A type can take up to 2 GiB by a
+  conservative estimate, and so can all parameters of one function together.
+  A contract can expand to 2^20 nested types, for each named type and for all
+  functions of the world together. Worlds plus `include` statements, times
+  the declared items and parameters, can be at most 2^21. This is checked
+  before included worlds are copied. In a contract, the limits for a type also apply to types
+  that no function uses. `Wit.call` checks the size only of types that
+  functions use, and has its own expansion limit.
 
 **Diagnostics.** Contract errors use `SHK-B001` and I/O errors `SHK-B002`.
 WIT errors give the WIT file, line and column. Conformance errors give the
@@ -115,6 +123,9 @@ must hash the following, in this order, as length-prefixed fields:
    `/` separators, the path and SHA-256 of its bytes. This includes files
    whose items were not selected;
 4. the target, build options and embedded policy records (section 7).
+
+The file list and the option list each start with a tag and their number of
+elements. A path that is not valid UTF-8 is an error.
 
 The key contains no absolute path, modification time or directory order. The
 files are read once. The same bytes are hashed and parsed.

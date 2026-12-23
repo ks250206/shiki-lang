@@ -96,7 +96,7 @@ Only finite `f32` and `f64` values can cross the boundary. NaN and infinities pr
 shiki wit-bindings wit --world acme:app/service@1.0.0 -o service.shiki
 ```
 
-`--world` takes the name of a world in the package, or its full name with the version. You can leave it out if the package has only one world. Otherwise the error lists the candidates. `Wit.call` selects the world from the key in `wit_modules`.
+`--world` takes the name of a world in the package, or its full name with the version. You can leave it out if the package has only one world. Otherwise the error lists the candidates. `Wit.call` selects the world from the key in `wit_modules`, which must be the full name with the version.
 
 The generated names of exported interfaces depend only on the set of exports, not on their order.
 

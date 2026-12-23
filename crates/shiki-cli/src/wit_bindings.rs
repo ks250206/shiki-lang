@@ -15,10 +15,19 @@ pub fn command(args: &[String]) -> ExitCode {
             }
             _ => return super::usage(),
         };
-        // Every option takes one value and is given once.
+        // Every option takes one value and is given once. No world name
+        // starts with `-`. A file name can, unless it is another option.
+        let missing = |value: &String| match arg.as_str() {
+            "--world" => value.starts_with('-'),
+            _ => matches!(value.as_str(), "-o" | "--world"),
+        };
         match rest.next() {
-            Some(value) if slot.is_none() => *slot = Some(value),
-            _ => return super::usage(),
+            Some(value) if !missing(value) => {
+                if slot.replace(value).is_some() {
+                    return super::usage();
+                }
+            }
+            _ => return super::usage_error(&format!("missing value for '{arg}'")),
         }
     }
     let Some(source) = source else {

@@ -201,9 +201,85 @@ fn wit_bindings_selects_a_world_from_a_directory_with_deps() {
         &["wit-bindings"][..],
         &["wit-bindings", "wit", "--world"],
         &["wit-bindings", "wit", "--world", "one", "--world", "two"],
+        &["wit-bindings", "wit", "-o"],
         &["wit-bindings", "wit", "wit"],
         &["wit-bindings", "wit", "--other", "x"],
     ] {
         assert_eq!(cli(dir, args).status.code(), Some(2), "{args:?}");
     }
+
+    // The next option is not the value of this one.
+    for (args, option) in [
+        (
+            &["wit-bindings", "wit", "--world", "-o", "x.shiki"][..],
+            "--world",
+        ),
+        (&["wit-bindings", "wit", "--world", "--other"], "--world"),
+        (&["wit-bindings", "wit", "--world"], "--world"),
+        (&["wit-bindings", "wit", "-o", "--world", "one"], "-o"),
+    ] {
+        let out = cli(dir, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let e = String::from_utf8(out.stderr).unwrap();
+        assert!(e.contains(&format!("missing value for '{option}'")), "{e}");
+    }
+    assert!(!dir.join("x.shiki").exists());
+}
+
+/// `Wit.call` can call an exported interface of a core module, but not yet
+/// one of a component.
+#[test]
+fn a_component_that_exports_an_interface_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let wit = "package acme:store@1.0.0;
+interface kv { get: func(n: s64) -> s64; }
+world service { export kv; export plain: func(n: s64) -> s64; }";
+    fs::write(dir.join("kv.wit"), wit).unwrap();
+    let mut core = wat::parse_str(
+        r#"(module
+            (func (export "acme:store/kv@1.0.0#get") (param i64) (result i64) local.get 0)
+            (func (export "plain") (param i64) (result i64) local.get 0))"#,
+    )
+    .unwrap();
+    fs::write(dir.join("core.wasm"), &core).unwrap();
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_str("kv.wit", wit).unwrap();
+    let world = resolve.select_world(&[package], None).unwrap();
+    wit_component::embed_component_metadata(
+        &mut core,
+        &resolve,
+        world,
+        wit_component::StringEncoding::UTF8,
+    )
+    .unwrap();
+    let component = wit_component::ComponentEncoder::default()
+        .module(&core)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+    fs::write(dir.join("component.wasm"), component).unwrap();
+    success(dir, &["wit-bindings", "kv.wit", "-o", "api.shiki"]);
+    fs::write(
+        dir.join("main.shiki"),
+        "import api
+async fn main() effects { Async, Unsafe, Console } {
+  println(await api.kv_get(41))
+}",
+    )
+    .unwrap();
+    let run = |module: &str| {
+        let policy = serde_json::json!({"wit_modules":{"acme:store/service@1.0.0":{
+            "module":module, "interface":"kv.wit", "exports":["acme:store/kv@1.0.0#get"]
+        }}});
+        fs::write(dir.join("policy.json"), policy.to_string()).unwrap();
+        success(dir, &["run", "main.shiki", "--policy", "policy.json"])
+    };
+    assert_eq!(run("core.wasm"), "Ok(41)\n");
+    let out = run("component.wasm");
+    assert!(
+        out.contains("interface exports of a WIT component are unsupported (#674)"),
+        "{out}"
+    );
 }

@@ -31,10 +31,11 @@ impl Grant {
         if !self.exports.iter().any(|f| f == text(&args[1])) {
             return Err(format!("permission denied: {op}").into());
         }
-        // The policy key is a canonical world ID, so it also selects the world.
-        let interface = Interface::new(&Schema::load(
+        // The policy key is a canonical world ID, so it also selects the
+        // world. Only the command line accepts a short name.
+        let interface = Interface::new(&Schema::load_exact(
             &self.interface,
-            Some(text(&args[0])),
+            text(&args[0]),
             &Limits::CALL,
         )?)?;
         let f = interface

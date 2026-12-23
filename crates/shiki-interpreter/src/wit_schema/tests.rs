@@ -911,3 +911,327 @@ export one: func(v: r); export two: func(n: s64); export three: func(v: e); expo
         &["missing export five"],
     );
 }
+
+fn conform_error(expected: &str, actual: &str) -> Error {
+    let load = |text: &str| Schema::parse("app.wit", text, Some("w"), &Limits::CONTRACT).unwrap();
+    let (x, y) = (load(expected), load(actual));
+    x.conform(&x, Direction::Export).unwrap();
+    y.conform(&y, Direction::Export).unwrap();
+    x.conform(&y, Direction::Export).unwrap_err()
+}
+
+/// The definitions agree in every case here. Only the identity differs.
+#[test]
+fn conformance_compares_the_direction_owner_and_version_of_a_type() {
+    for definition in [
+        "record r { n: s64 }",
+        "variant r { a, b(s64) }",
+        "enum r { a, b }",
+        "flags r { a, b }",
+        "resource r;",
+    ] {
+        let direction = |exports: &str| {
+            format!(
+                "package a:b; interface x {{ {definition} }} interface y {{ use x.{{r}}; put: func(v: list<r>); }}
+world w {{ import x; {exports} export y; }}"
+            )
+        };
+        let e = conform_error(&direction(""), &direction("export x;"));
+        assert_eq!(e.problems.len(), 1, "{e}");
+        contains(
+            &e.to_string(),
+            &[
+                "app.wit:1:",
+                "export a:b/y#put: parameter 'v': expected 'r' of import a:b/x, found 'r' of export a:b/x",
+            ],
+        );
+        let owner = |from: &str| {
+            format!(
+                "package a:b; interface x {{ {definition} }} interface z {{ {definition} }}
+interface y {{ use {from}.{{r}}; put: func(v: r); }} world w {{ export y; }}"
+            )
+        };
+        contains(
+            &conform_error(&owner("x"), &owner("z")).to_string(),
+            &["expected 'r' of import a:b/x, found 'r' of import a:b/z"],
+        );
+        let version = |v: &str| {
+            format!(
+                "package a:b; package c:d@1.0.0 {{ interface x {{ {definition} }} }} package c:d@2.0.0 {{ interface x {{ {definition} }} }}
+world w {{ use c:d/x@{v}.{{r}}; export put: func(v: r); }}"
+            )
+        };
+        contains(
+            &conform_error(&version("1.0.0"), &version("2.0.0")).to_string(),
+            &["expected 'r' of import c:d/x@1.0.0, found 'r' of import c:d/x@2.0.0"],
+        );
+        let world = format!("package a:b; world w {{ {definition} export put: func(v: r); }}");
+        contains(
+            &conform_error(&world, &version("1.0.0")).to_string(),
+            &["expected 'r' of import world, found 'r' of import c:d/x@1.0.0"],
+        );
+    }
+    // A name for a structural type is only an alias.
+    let list = |body: &str| parse(&format!("package a:b; world w {{ {body} }}"), None);
+    list("type l = list<s64>; export f: func(v: l);")
+        .conform(&list("export f: func(v: list<s64>);"), Direction::Export)
+        .unwrap();
+}
+
+#[test]
+fn conformance_reports_independent_differences_together() {
+    let world = |body: &str| format!("package a:b; world w {{ {body} }}");
+    let lines = |x: &str, y: &str| {
+        let e = conform_error(&world(x), &world(y));
+        e.problems
+            .into_iter()
+            .map(|p| p.message)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(
+            "record r { a: s64, b: string } export f: func(v: r); export g: func(v: r);",
+            "record r { a: string, b: s64 } export f: func(v: r); export g: func(v: r);",
+        ),
+        [
+            "export f: parameter 'v': type 'r', field 'a': expected s64, found string",
+            "export f: parameter 'v': type 'r', field 'b': expected string, found s64",
+            "export g: parameter 'v': type 'r' differs as reported above",
+        ]
+    );
+    assert_eq!(
+        lines(
+            "export f: func() -> result<s64, string>;",
+            "export f: func() -> result<string, s64>;",
+        ),
+        [
+            "export f: result: ok value: expected s64, found string",
+            "export f: result: error value: expected string, found s64",
+        ]
+    );
+    // A renamed parameter does not hide its type or the next one.
+    assert_eq!(
+        lines(
+            "export f: func(a: s64, b: tuple<s64, u8>);",
+            "export f: func(c: string, b: tuple<u64, s8>);",
+        ),
+        [
+            "export f: expected the parameters (a, b), found (c, b)",
+            "export f: parameter 'a': expected s64, found string",
+            "export f: parameter 'b': element 1: expected s64, found u64",
+            "export f: parameter 'b': element 2: expected u8, found s8",
+        ]
+    );
+    // Fields are paired by name, and a renamed one by its position.
+    assert_eq!(
+        lines(
+            "record r { a: s64, b: string, c: bool } export f: func(v: r);",
+            "record r { b: s64, a: s64, d: char } export f: func(v: r);",
+        ),
+        [
+            "export f: parameter 'v': type 'r' has the fields a, b, c, found b, a, d",
+            "export f: parameter 'v': type 'r', field 'b': expected string, found s64",
+            "export f: parameter 'v': type 'r', field 'c': expected bool, found char",
+        ]
+    );
+}
+
+#[test]
+fn limits_and_versions_have_positions() {
+    let functions = (0..1025)
+        .map(|i| format!("export g{i}: func();\n"))
+        .collect::<String>();
+    // The first declaration past the limit is g1024.
+    let e = error(&format!("package a:b; world w {{\n{functions}}}"), None);
+    contains(&e, &["app.wit:1026:8: ", "1025 functions"]);
+    let types = (0..4097)
+        .map(|i| format!("type a{i} = s64;\n"))
+        .collect::<String>();
+    let e = error(&format!("package a:b; world w {{\n{types}}}"), None);
+    contains(&e, &["app.wit:4098:6: ", "4097 types"]);
+
+    let clocks = "package wasi:clocks@0.3.0 { interface t { now: func() -> u64; } world c {} }\n";
+    let e = error(
+        &format!("package a:b;\n{clocks}world w {{\n  import wasi:clocks/t@0.3.0;\n}}"),
+        None,
+    );
+    contains(&e, &["app.wit:2:39: import 'wasi:clocks/t@0.3.0' uses"]);
+    let e = error(
+        &format!("package a:b;\n{clocks}"),
+        Some("wasi:clocks/c@0.3.0"),
+    );
+    contains(&e, &["app.wit:2:71: world 'c' uses"]);
+}
+
+#[test]
+fn all_parameters_of_a_function_together_have_a_size_limit() {
+    // About 800 KB, so 6000 of them are more than wasm32 can address.
+    let record = |name: &str, inner: &str, n: usize| {
+        let fields = (0..n)
+            .map(|i| format!("m{i}: {inner}, "))
+            .collect::<String>();
+        format!("record {name} {{ {fields} }}\n")
+    };
+    let text = |params: usize| {
+        let params = (0..params)
+            .map(|i| format!("p{i}: b, "))
+            .collect::<String>();
+        format!(
+            "package a:b; world w {{\n{}{}export f: func({params}); }}",
+            record("a", "s64", 100),
+            record("b", "a", 1000)
+        )
+    };
+    let generated = |n| Schema::parse("app.wit", &text(n), None, &Limits::GENERATED);
+    // Every profile needs this one, because the layout code would overflow.
+    let e = generated(6000).err().unwrap().to_string();
+    contains(
+        &e,
+        &["app.wit:4:8: export f: its 6000 parameters are together larger than the memory"],
+    );
+    let schema = generated(1000).unwrap();
+    assert_eq!(schema.functions[0].params_size, 800_000 * 1000);
+    assert_eq!(schema.functions[0].params[999].offset, 800_000 * 999);
+
+    // A contract also limits the expanded types of all functions together.
+    let e = error(&text(6000), None);
+    contains(&e, &["together larger", "more than 1048576 nested types"]);
+    let split = (0..30)
+        .map(|i| format!("export f{i}: func(p: b) -> b;\n"))
+        .collect::<String>();
+    let split = text(1).replace("export f: func(p0: b, );", &split);
+    contains(
+        &error(&split, None),
+        &["app.wit:9:8: export f5: the functions of the world up to this one expand"],
+    );
+    Schema::parse("app.wit", &split, None, &Limits::CALL).unwrap();
+}
+
+#[test]
+fn repeated_includes_are_counted_before_they_are_copied() {
+    let functions = (0..1000)
+        .map(|i| format!("import g{i}: func();\n"))
+        .collect::<String>();
+    let worlds = |n: usize| {
+        let worlds = (0..n)
+            .map(|i| format!("world w{i} {{ include base; }}\n"))
+            .collect::<String>();
+        format!("package a:b; world base {{\n{functions}}}\n{worlds}")
+    };
+    // Resolved, this would have 200 million functions.
+    let start = std::time::Instant::now();
+    let e = error(&worlds(20_000), Some("base"));
+    contains(
+        &e,
+        &["app.wit:21002:7: resolving 40001 worlds and includes"],
+    );
+    // A few copies pass this check and fail the exact count.
+    let e = error(&worlds(2), Some("base"));
+    contains(&e, &["app.wit:", "3000 functions, and the limit is 1024"]);
+    // A renamed item is a new item.
+    let renames = (0..1000)
+        .map(|i| format!("g{i} as h{i}, "))
+        .collect::<String>();
+    let text = format!(
+        "package a:b; world base {{\n{functions}}} world w {{ include base; include base with {{ {renames} }} }}"
+    );
+    contains(&error(&text, Some("w")), &["3000 functions"]);
+    // Each world doubles the copies of `g0`, and each copy has all parameters.
+    let params = (0..5000)
+        .map(|i| format!("p{i}: s64, "))
+        .collect::<String>();
+    let mut text = format!("package a:b; world w0 {{ import g0: func({params}); }}\n");
+    for i in 0..9 {
+        let n = 1 << i;
+        let renames = (0..n)
+            .map(|f| format!("g{f} as g{}, ", f + n))
+            .collect::<String>();
+        text.push_str(&format!(
+            "world w{} {{ include w{i}; include w{i} with {{ {renames} }} }}\n",
+            i + 1
+        ));
+    }
+    contains(&error(&text, Some("w9")), &["app.wit:10:7: resolving 28"]);
+    assert!(start.elapsed().as_secs() < 30);
+}
+
+#[test]
+fn an_unused_error_context_follows_the_same_rule_as_other_types() {
+    let unused = "package a:b; world w { type e = error-context; export f: func(); }";
+    Schema::parse("a.wit", unused, None, &Limits::CALL).unwrap();
+    contains(&error(unused, None), &["app.wit:1:", "'error-context'"]);
+    for body in [
+        "type e = error-context; export f: func(x: e);",
+        "type e = error-context; export f: func() -> option<e>;",
+        "export f: func(x: error-context);",
+    ] {
+        let text = format!("package a:b; world w {{ {body} }}");
+        let e = Schema::parse("a.wit", &text, None, &Limits::CALL).err();
+        contains(&e.expect(body).to_string(), &["a.wit:1:", "#650"]);
+    }
+}
+
+#[test]
+fn a_granted_world_needs_its_exact_id() {
+    let dir = package(&[(
+        "app.wit",
+        "package acme:store@2.0.0; world service { export f: func(); }",
+    )]);
+    let load = |world: &str| Schema::load_exact(dir.path(), world, &Limits::CALL);
+    assert_eq!(
+        load("acme:store/service@2.0.0").unwrap().world,
+        "acme:store/service@2.0.0"
+    );
+    for world in [
+        "service",
+        "",
+        "acme:store/service",
+        "acme:store/service@2",
+        "acme:store/service@1.0.0",
+        "store/service@2.0.0",
+        "acme:store/service@2.0.0 ",
+    ] {
+        let e = load(world).err().expect(world).to_string();
+        contains(&e, &[&format!("unknown WIT world '{world}'")]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_that_are_not_utf_8_are_rejected() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let name = |bytes: &'static [u8]| OsStr::from_bytes(bytes);
+    let message = "must be valid UTF-8";
+    // This check comes before opening the file. macOS cannot create one.
+    let dir = package(&[("app.wit", "package a:b; world w {}")]);
+    let single = |path: &Path| Schema::load(path, None, &Limits::CONTRACT);
+    let e = single(&dir.path().join(name(b"a\xff.wit"))).err().unwrap();
+    assert!(!e.io, "{e}");
+    contains(&e.to_string(), &[message]);
+    single(&dir.path().join("app.wit")).unwrap();
+    // The helper that directories use.
+    let e = source::utf8(dir.path(), name(b"\xfe.wit")).unwrap_err();
+    contains(&e.to_string(), &[message]);
+    fs::create_dir(dir.path().join("deps")).unwrap();
+    for (path, file) in [
+        (name(b"b\xff.wit"), true),
+        (name(b"deps/b\xff.wit"), true),
+        (name(b"deps/b\xff"), false),
+    ] {
+        let path = dir.path().join(path);
+        let created = if file {
+            fs::write(&path, "")
+        } else {
+            fs::create_dir(&path)
+        };
+        if created.is_ok() {
+            contains(&load_error(&dir), &[message]);
+            if file {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::remove_dir(&path).unwrap();
+            }
+        }
+    }
+    load(&dir, None).unwrap();
+}

@@ -8,6 +8,8 @@ use shiki_interpreter::wit_schema::{
 use std::{collections::BTreeMap, fmt::Write, io, path::Path};
 use wit_parser::abi::{AbiVariant, WasmType};
 
+pub mod declared;
+
 // Keep the ordinary array iterator and ordered collection paths small.
 // Select whole declarations from the same trusted Shiki prelude used by
 // other targets. Any missing dependency triggers the full-prelude retry.
@@ -150,7 +152,9 @@ fn export_key(name: &str) -> Key {
     }
 }
 
-/// Pair every Shiki function with its row by direction, item and name. The
+/// Pair every Shiki function with its row by direction, item and name. This
+/// says nothing about types: the names are all that Stage 2 sends. See
+/// [`declared::check`] for the comparison of types and where it runs. The
 /// order of neither list matters. All missing, extra and duplicate items are
 /// reported together. The rows keep the order of the WIT world.
 fn link<'a>(schema: &'a Schema, names: &[&'a str]) -> io::Result<Vec<(&'a str, &'a FunctionRow)>> {
@@ -233,6 +237,8 @@ fn resolve(description: &str) -> io::Result<(Schema, Vec<&str>)> {
 }
 
 /// Compare the types of the encoded component with the WIT it was built from.
+/// The metadata comes from the same WIT, so this checks the encoder. It does
+/// not check that the WIT describes the Shiki declarations.
 fn check_component(expected: &Schema, component: &[u8]) -> io::Result<()> {
     let decoded = wit_parser::decoding::decode(component)
         .map_err(|e| io::Error::other(format!("component validation failed: {e:#}")))?;
@@ -253,6 +259,8 @@ fn token(value: &Value) -> String {
     }
 }
 
+// Stage 2 sends one line of function names and the WIT it wrote. The names are
+// matched here, but a wrong type in that WIT cannot be seen (#673).
 // A line per resolved type and function avoids requiring a JSON provider
 // inside the bootstrapping compiler. Type references are indices or atoms.
 pub fn layout(description: &str) -> io::Result<String> {
@@ -476,6 +484,54 @@ export %name-of: func(p: pair) -> string;
         let e = check_component(&first, &b).unwrap_err().to_string();
         assert!(
             e.contains("export f: parameter 'p': type 'p', field 'y': expected u8, found s8"),
+            "{e}"
+        );
+    }
+
+    /// Decoding renames the world to `root:component/root`, and must keep the
+    /// direction and owner of every type.
+    #[test]
+    fn a_decoded_component_keeps_nominal_identities() {
+        let build = |exports: &str, names: &[&str]| {
+            let wit = format!(
+                "package a:b@1.0.0;
+interface x {{ record r {{ n: s64 }} get: func() -> s64; }}
+interface y {{ use x.{{r}}; put: func(v: r); }}
+world w {{ import x; {exports} export y; record local {{ n: s64 }} export f: func(v: local); }}"
+            );
+            let schema = Schema::parse("w.wit", &wit, None, &Limits::CONTRACT).unwrap();
+            let functions = names
+                .iter()
+                .map(|name| format!("(func (export {name:?}) (result i64) i64.const 0)"))
+                .collect::<String>();
+            let mut core = wat::parse_str(format!(
+                r#"(module {functions}
+                    (func (export "a:b/y@1.0.0#put") (param i64))
+                    (func (export "f") (param i64)))"#
+            ))
+            .unwrap();
+            let (resolve, world) = schema.original();
+            wit_component::embed_component_metadata(
+                &mut core,
+                resolve,
+                world,
+                wit_component::StringEncoding::UTF8,
+            )
+            .unwrap();
+            let component = wit_component::ComponentEncoder::default()
+                .module(&core)
+                .unwrap()
+                .encode()
+                .unwrap();
+            (schema, component)
+        };
+        let (imported, a) = build("", &[]);
+        let (exported, b) = build("export x;", &["a:b/x@1.0.0#get"]);
+        check_component(&imported, &a).unwrap();
+        check_component(&exported, &b).unwrap();
+        let e = check_component(&imported, &b).unwrap_err().to_string();
+        assert!(
+            e.contains("expected 'r' of import a:b/x@1.0.0, found 'r' of export a:b/x@1.0.0"),
             "{e}"
         );
     }

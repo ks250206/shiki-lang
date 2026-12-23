@@ -1,6 +1,7 @@
 //! Trusted Stage 2 host services (ADR 0334). All cache operations are
 //! optional. Neither a failed write nor an incomplete entry affects a build.
 use sha2::{Digest, Sha256};
+use shiki_interpreter::wit_schema::SourceFile;
 use std::{env, fs, io::Write, path::PathBuf, sync::OnceLock};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,6 +135,9 @@ pub fn key(fields: &[&str]) -> Option<String> {
 /// schema hashed its files when it parsed them, so an edit between the two is
 /// impossible. `source` is the key of the source graph. Target, build options
 /// and embedded policy records follow in `options`.
+///
+/// No build calls this yet. It is prepared for `--target component --wit`
+/// (#673). Component builds have no artifact cache today.
 pub fn wit_key(
     source: &str,
     schema: &shiki_interpreter::wit_schema::Schema,
@@ -143,21 +147,30 @@ pub fn wit_key(
         return None;
     }
     let mut h = identity()?.clone();
-    field(&mut h, source.as_bytes());
-    field(&mut h, b"wit");
-    field(
-        &mut h,
-        &shiki_interpreter::wit_schema::VERSION.to_le_bytes(),
-    );
-    field(&mut h, schema.world.as_bytes());
-    for file in &schema.files {
-        field(&mut h, file.path.as_bytes());
-        field(&mut h, &file.sha256);
-    }
-    for option in options {
-        field(&mut h, option.as_bytes());
-    }
+    wit_fields(&mut h, source, &schema.world, &schema.files, options);
     Some(format!("{:x}", h.finalize()))
+}
+
+/// Both lists start with a tag and their length. Without them, a file and its
+/// digest could read as two options, and the other way round.
+fn wit_fields(h: &mut Sha256, source: &str, world: &str, files: &[SourceFile], options: &[&str]) {
+    let section = |h: &mut Sha256, tag: &str, count: usize| {
+        field(h, tag.as_bytes());
+        field(h, &(count as u64).to_le_bytes());
+    };
+    field(h, source.as_bytes());
+    field(h, b"wit");
+    field(h, &shiki_interpreter::wit_schema::VERSION.to_le_bytes());
+    field(h, world.as_bytes());
+    section(h, "files", files.len());
+    for file in files {
+        field(h, file.path.as_bytes());
+        field(h, &file.sha256);
+    }
+    section(h, "options", options.len());
+    for option in options {
+        field(h, option.as_bytes());
+    }
 }
 
 // The Shiki parser identifies ordinary function bodies. Preserve every
@@ -285,6 +298,33 @@ mod tests {
     fn key_of(dir: &Path, world: &str) -> String {
         let schema = Schema::load(dir, Some(world), &Limits::CONTRACT).unwrap();
         wit_key("source", &schema, &["component"]).unwrap()
+    }
+
+    #[test]
+    fn wit_files_and_options_are_separate_sections() {
+        let file = |path: &str, sha256| SourceFile {
+            path: path.into(),
+            sha256,
+        };
+        let digest = |files: &[SourceFile], options: &[&str]| {
+            let mut h = Sha256::new();
+            wit_fields(&mut h, "source", "a:b/w", files, options);
+            h.finalize()
+        };
+        let text = "x".repeat(32);
+        let sha = *b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+        let (a, b) = (file("a.wit", sha), file("b.wit", sha));
+        let digests = [
+            digest(&[a.clone(), b.clone()], &[]),
+            digest(std::slice::from_ref(&a), &["b.wit", &text]),
+            digest(&[], &["a.wit", &text, "b.wit", &text]),
+            // The words that introduce a section are ordinary values too.
+            digest(std::slice::from_ref(&a), &["options", "b.wit", &text]),
+            digest(&[a, file("options", sha)], &["b.wit"]),
+        ];
+        for (i, x) in digests.iter().enumerate() {
+            assert!(digests[..i].iter().all(|y| x != y), "{i}");
+        }
     }
 
     // The cache directory comes from the environment, so the assertions run

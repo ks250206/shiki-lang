@@ -72,6 +72,7 @@ pub use standard::plot::render_plot_json;
 pub struct Policy;
 mod hooks;
 pub use hooks::{is_hook, qualified as is_qualified};
+pub use schema::Boundary;
 mod atomic;
 mod byte_storage;
 pub mod bytes;

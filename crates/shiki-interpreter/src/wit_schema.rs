@@ -136,6 +136,14 @@ enum Checks {
 }
 
 /// Resolver limits. They depend on where the WIT came from.
+///
+/// Two more limits protect the layout code and have no field here. A type, or
+/// all parameters of a function together, can take up to 2 GiB by a
+/// conservative estimate. The parameter limit applies to every function of
+/// the world. The type limit applies to all named types of a contract, but
+/// only to the types that functions use in [`Limits::CALL`]. A contract can
+/// also expand to at most 2^20 nested types, for each named type whether used
+/// or not, and for all functions of the world together.
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub files: usize,
@@ -146,6 +154,9 @@ pub struct Limits {
     pub depth: usize,
     /// Nested `<`, checked before parsing, because the parser recurses.
     brackets: usize,
+    /// Worlds and `include`s, times the items that each could copy. Checked
+    /// before resolving, because the parser copies every included item.
+    work: u64,
     checks: Checks,
 }
 
@@ -159,6 +170,7 @@ impl Limits {
         functions: 1024,
         depth: 24,
         brackets: 24,
+        work: 1 << 21,
         checks: Checks::All,
     };
     /// `wit-bindings`, and the policy path of `Wit.call`. Existing input can
@@ -179,6 +191,7 @@ impl Limits {
         functions: usize::MAX,
         depth: usize::MAX,
         brackets: usize::MAX,
+        work: u64::MAX,
         checks: Checks::Used,
     };
     const DECODED: Self = Self {
@@ -254,6 +267,12 @@ pub struct TypeName {
     pub direction: Direction,
     pub owner: Item,
     pub name: String,
+}
+
+impl fmt::Display for TypeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "'{}' of {} {}", self.name, self.direction, self.owner)
+    }
 }
 
 /// A primitive, or an index into [`Schema::types`]. Aliases are resolved.
@@ -378,6 +397,29 @@ impl Schema {
         deep(|| Self::select(source::load(path, limits)?, world, limits))
     }
 
+    /// The same for a world ID that grants something, such as the key of a
+    /// policy. It must be the complete canonical ID with its version. The
+    /// short names that [`Schema::load`] accepts would keep matching after
+    /// the package or its version changes.
+    pub fn load_exact(path: &Path, world: &str, limits: &Limits) -> Result<Self, Error> {
+        let error = |found: &str| {
+            Error::one(
+                None,
+                format!(
+                    "unknown WIT world '{world}': a policy needs the full ID, such as 'ns:package/world@1.0.0'{found}"
+                ),
+            )
+        };
+        if !world.contains('/') {
+            return Err(error(""));
+        }
+        let schema = Self::load(path, Some(world), limits)?;
+        if schema.world != world {
+            return Err(error(&format!("; found '{}'", schema.world)));
+        }
+        Ok(schema)
+    }
+
     /// Resolve WIT text. The name is only used in diagnostics.
     pub fn parse(
         name: &str,
@@ -480,6 +522,9 @@ impl Schema {
         files: Vec<SourceFile>,
         limits: &Limits,
     ) -> Result<Self, Error> {
+        // Count before copying the graph. The separation then adds at most
+        // one copy of each exported interface, and those count as well.
+        count(&resolve, limits)?;
         // This only changes internal IDs. The WIT that is printed or embedded
         // comes from the original.
         let mut separated = resolve.clone();
@@ -576,28 +621,45 @@ fn position(resolve: &Resolve, span: Span) -> Option<String> {
     span.is_known().then(|| resolve.render_location(span))
 }
 
+/// Report a count above its limit at the first declaration past the limit.
 fn count(resolve: &Resolve, limits: &Limits) -> Result<(), Error> {
-    let functions = resolve
-        .interfaces
-        .iter()
-        .map(|(_, i)| i.functions.len())
-        .sum::<usize>()
-        + resolve
+    let functions = || {
+        let worlds = resolve
             .worlds
             .iter()
-            .flat_map(|(_, w)| w.imports.values().chain(w.exports.values()))
-            .filter(|item| matches!(item, WorldItem::Function(_)))
-            .count();
-    for (n, limit, what) in [
-        (resolve.types.len(), limits.types, "types"),
-        (functions, limits.functions, "functions"),
-    ] {
-        if n > limit {
-            return Err(Error::one(
-                None,
-                format!("the WIT packages define {n} {what}, and the limit is {limit}"),
-            ));
-        }
+            .flat_map(|(_, w)| w.imports.values().chain(w.exports.values()));
+        resolve
+            .interfaces
+            .iter()
+            .flat_map(|(_, i)| i.functions.values())
+            .chain(worlds.filter_map(|item| match item {
+                WorldItem::Function(f) => Some(f),
+                _ => None,
+            }))
+            .map(|f| f.span)
+    };
+    let types = || resolve.types.iter().map(|(_, t)| t.span);
+    check_count(resolve, &types, limits.types, "types")?;
+    check_count(resolve, &functions, limits.functions, "functions")
+}
+
+fn check_count<I: Iterator<Item = Span>>(
+    resolve: &Resolve,
+    spans: &dyn Fn() -> I,
+    limit: usize,
+    what: &str,
+) -> Result<(), Error> {
+    let n = spans().count();
+    if n <= limit {
+        return Ok(());
     }
-    Ok(())
+    // Anonymous types can lack a span. Use the nearest declaration then.
+    let at = spans()
+        .skip(limit)
+        .find_map(|span| position(resolve, span))
+        .or_else(|| spans().filter_map(|span| position(resolve, span)).last());
+    Err(Error::one(
+        at,
+        format!("the WIT packages define {n} {what}, and the limit is {limit}"),
+    ))
 }

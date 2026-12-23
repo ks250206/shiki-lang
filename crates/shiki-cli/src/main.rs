@@ -2994,8 +2994,16 @@ fn execute(
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
             if let Some(inputs) = diagnostics.library {
-                return interop::component(&inputs, &named, target.unwrap(), output, json)
-                    .map(|_| ExitCode::SUCCESS);
+                return interop::component(
+                    &program,
+                    &checked,
+                    &inputs,
+                    &named,
+                    target.unwrap(),
+                    output,
+                    json,
+                )
+                .map(|_| ExitCode::SUCCESS);
             }
             return interop::build(
                 &program,

@@ -4,12 +4,14 @@ use super::{Error, Limits};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     io::Read,
     path::{Path, PathBuf},
 };
 use wit_parser::{
-    PackageId, PackageName, Resolve, SourceMap, UnresolvedPackage, UnresolvedPackageGroup,
+    Function, PackageId, PackageName, Resolve, SourceMap, UnresolvedPackage,
+    UnresolvedPackageGroup, WorldItem,
 };
 
 /// One file of the resolved graph. The path is relative to the WIT root and
@@ -104,13 +106,11 @@ impl Loader<'_> {
         self.inside(dir)?;
         let mut names = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| Error::io(dir, e))? {
-            // A name that is not UTF-8 cannot end in `.wit` portably.
-            if let Ok(name) = entry
-                .map_err(|e| Error::io(dir, e))?
-                .file_name()
-                .into_string()
-            {
-                names.push(name);
+            let entry = entry.map_err(|e| Error::io(dir, e))?;
+            let name = entry.file_name();
+            // Other entries, such as notes, are not part of the package.
+            if name.as_encoded_bytes().ends_with(b".wit") || entry.path().is_dir() {
+                names.push(utf8(dir, &name)?);
             }
         }
         names.sort();
@@ -159,7 +159,23 @@ impl Loader<'_> {
     }
 }
 
+/// Paths are part of the cache key. A lossy conversion would give different
+/// files one path, and skipping a file would hide it.
+pub(super) fn utf8(dir: &Path, name: &OsStr) -> Result<String, Error> {
+    name.to_str().map(str::to_owned).ok_or_else(|| {
+        Error::at(
+            dir.join(name).display().to_string(),
+            "the name of a WIT file or directory must be valid UTF-8",
+        )
+    })
+}
+
 pub(super) fn load(path: &Path, limits: &Limits) -> Result<Resolved, Error> {
+    // The name of the root directory itself is not part of any path.
+    let name = match path.file_name() {
+        Some(name) if !path.is_dir() => utf8(path.parent().unwrap_or(Path::new("")), name)?,
+        _ => String::new(),
+    };
     let real = path.canonicalize().map_err(|e| Error::io(path, e))?;
     let directory = real.is_dir();
     let mut loader = Loader {
@@ -178,9 +194,6 @@ pub(super) fn load(path: &Path, limits: &Limits) -> Result<Resolved, Error> {
             )),
         )
     } else {
-        let name = path
-            .file_name()
-            .map_or("library.wit".into(), |n| n.to_string_lossy().into_owned());
         (vec![vec![loader.read(path, name)?]], None)
     };
     resolve(groups, searched, limits)
@@ -237,7 +250,7 @@ fn resolve(
         offsets: Vec::new(),
         done: BTreeSet::new(),
     };
-    let main = packages.parse()?;
+    let main = packages.parse(limits)?;
     // Visit the main package first, so a chain starts there if it can.
     let mut names = vec![main.clone()];
     names.extend(packages.pending.keys().cloned());
@@ -250,6 +263,72 @@ fn resolve(
         main,
         files,
     })
+}
+
+/// Resolving copies the items of every included world, and the interfaces that
+/// an item needs, into each world. A few megabytes of WIT could so ask for
+/// billions of copies. This upper bound takes linear time and runs first.
+#[derive(Default)]
+struct Work {
+    /// Worlds and `include` statements. Each copies any item at most once.
+    copies: u64,
+    items: u64,
+    /// `include w with { a as b }` can add an item that has as many
+    /// parameters as any function.
+    renames: u64,
+    parameters: u64,
+}
+
+impl Work {
+    fn add(
+        &mut self,
+        package: &UnresolvedPackage,
+        sources: &SourceMap,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        let parameters = &mut self.parameters;
+        let mut function = |f: &Function| {
+            *parameters = (*parameters).max(f.params.len() as u64);
+            1 + f.params.len() as u64
+        };
+        self.items += (package.types.len() + package.interfaces.len()) as u64;
+        for (_, interface) in package.interfaces.iter() {
+            self.items += interface.functions.values().map(&mut function).sum::<u64>();
+        }
+        let mut last = None;
+        for (_, world) in package.worlds.iter() {
+            self.copies += 1 + world.includes.len() as u64;
+            self.renames += world
+                .includes
+                .iter()
+                .map(|i| i.names.len() as u64)
+                .sum::<u64>();
+            for item in world.imports.values().chain(world.exports.values()) {
+                self.items += match item {
+                    WorldItem::Function(f) => function(f),
+                    _ => 1,
+                };
+            }
+            // The worlds of other packages are placeholders without a span.
+            if world.span.is_known() {
+                last = Some(world.span);
+            }
+        }
+        let items = self
+            .renames
+            .saturating_mul(1 + self.parameters)
+            .saturating_add(self.items);
+        if self.copies.saturating_mul(items) > limits.work {
+            return Err(Error::one(
+                last.map(|span| sources.render_location(span)),
+                format!(
+                    "resolving {} worlds and includes with {} items exceeds the limit of {} copies",
+                    self.copies, items, limits.work
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A dependency chain: each package and the group of files it came from.
@@ -266,8 +345,9 @@ struct Packages {
 }
 
 impl Packages {
-    fn parse(&mut self) -> Result<PackageName, Error> {
+    fn parse(&mut self, limits: &Limits) -> Result<PackageName, Error> {
         let mut main = None;
+        let mut work = Work::default();
         for (index, group) in self.groups.iter().enumerate() {
             let mut sources = SourceMap::default();
             for file in group {
@@ -283,6 +363,9 @@ impl Packages {
             let parsed: UnresolvedPackageGroup = sources
                 .parse()
                 .map_err(|e| Error::parser(&format!("{e:#}"), group_name))?;
+            for package in parsed.nested.iter().chain([&parsed.main]) {
+                work.add(package, &parsed.source_map, limits)?;
+            }
             self.offsets
                 .push(self.resolve.push_source_map(parsed.source_map));
             main.get_or_insert_with(|| parsed.main.name.clone());

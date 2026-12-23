@@ -411,6 +411,41 @@ async fn main() effects {{ Async, Console, Unsafe }} {{
 }
 
 #[test]
+fn a_policy_names_the_exact_world() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("store.wit"),
+        "package acme:store@2.0.0; world service { export get: func() -> s64; }",
+    )
+    .unwrap();
+    fs::write(
+        path.join("guest.wat"),
+        r#"(module (func (export "get") (result i64) i64.const 7))"#,
+    )
+    .unwrap();
+    let call = |world: &str| {
+        let policy = json!({"wit_modules":{world:{
+            "module":path.join("guest.wat"), "interface":path.join("store.wit"), "exports":["get"]
+        }}});
+        run(
+            &format!("let r: Result[Int, String] = await Wit.call({world:?}, \"get\")\nprintln(r)"),
+            policy,
+        )
+    };
+    assert_eq!(call("acme:store/service@2.0.0"), "Ok(7)\n");
+    // The grant and the call agree on these names, but they would also match
+    // another package or version later.
+    for world in ["service", "acme:store/service", "acme:store/service@1.0.0"] {
+        let out = call(world);
+        assert!(
+            out.starts_with("Err(") && out.contains(&format!("unknown WIT world '{world}'")),
+            "{out}"
+        );
+    }
+}
+
+#[test]
 fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
     let error = |body: &str| wit_bindings(&format!("package a:b;\n{body}")).unwrap_err();
     for (body, parts) in [
@@ -432,11 +467,24 @@ fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
         ),
         (
             "world w { export kv: interface { get: func(); } export kv-get: func(); }",
-            ["colliding WIT function names", "kv_get"],
+            [
+                "library.wit:2:34: colliding WIT function names: 'export kv#get' and 'export kv-get' (library.wit:2:56)",
+                "both become 'kv_get'",
+            ],
+        ),
+        (
+            "world w { export kv-get: func(); export kv: interface { get: func(); } }",
+            [
+                "library.wit:2:57: colliding WIT function names: 'export kv#get' and 'export kv-get' (library.wit:2:18)",
+                "both become 'kv_get'",
+            ],
         ),
         (
             "world w { record int { n: s64 } record wit-int { m: s64 } export f: func(a: int, b: wit-int); }",
-            ["library.wit:2:", "colliding WIT type names"],
+            [
+                "library.wit:2:40: colliding WIT type names: 'wit-int' of import world and 'int' of import world (library.wit:2:18)",
+                "both become 'WitInt'",
+            ],
         ),
     ] {
         let e = error(body);

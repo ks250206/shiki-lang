@@ -11,6 +11,8 @@ use wit_parser::Type;
 pub(super) struct Interface {
     pub name: String,
     pub functions: Vec<Function>,
+    /// The identity and position of each function, for messages.
+    origins: Vec<(String, Option<String>)>,
     records: BTreeMap<String, Declaration>,
 }
 
@@ -244,13 +246,23 @@ impl<'a> Builder<'a> {
         if old.row == row || world(old.row) && world(row) && old.source == source {
             return Ok(());
         }
-        let other = types[old.row]
+        let identity = |row: usize| {
+            types[row]
+                .name
+                .as_ref()
+                .map_or("an unnamed type".into(), ToString::to_string)
+        };
+        let other_at = types[old.row]
             .location
             .as_ref()
-            .map_or(String::new(), |at| format!(" at {at}"));
+            .map_or(String::new(), |at| format!(" ({at})"));
         Err(at(
             &types[row].location,
-            format!("colliding WIT type names: '{name}' is also needed by the type{other}"),
+            format!(
+                "colliding WIT type names: {} and {}{other_at} both become '{name}'",
+                identity(row),
+                identity(old.row)
+            ),
         ))
     }
 
@@ -456,6 +468,7 @@ impl Interface {
     pub fn new(schema: &Schema) -> Result<Self> {
         let mut builder = Builder::new(schema)?;
         let mut functions = Vec::new();
+        let mut origins = Vec::new();
         for f in &schema.functions {
             // Interfaces that only supply types ask for nothing at run time.
             if f.key.direction == Direction::Import {
@@ -477,6 +490,7 @@ impl Interface {
                 ));
             }
             functions.push(builder.function(f)?);
+            origins.push((f.key.to_string(), f.location.clone()));
         }
         if functions.is_empty() {
             return Err("expected a WIT function export".into());
@@ -484,6 +498,7 @@ impl Interface {
         Ok(Self {
             name: schema.world.clone(),
             functions,
+            origins,
             records: builder.records,
         })
     }
@@ -501,7 +516,7 @@ impl Interface {
         let mut reserved_fns: std::collections::HashSet<String> =
             fn_bases.iter().cloned().collect();
         let mut seen_fns = std::collections::HashSet::new();
-        for (f, base) in self.functions.iter().zip(fn_bases) {
+        for (index, (f, base)) in self.functions.iter().zip(fn_bases.clone()).enumerate() {
             let name = if seen_fns.insert(base.clone()) {
                 base
             } else if self
@@ -510,11 +525,21 @@ impl Interface {
                 .any(|f| f.binding.as_ref() == Some(&base))
             {
                 // Only functions of the world have the older numeric suffixes.
-                return Err(format!(
-                    "colliding WIT function names: '{}' and another export both become '{base}'",
-                    f.name
-                )
-                .into());
+                let first = fn_bases
+                    .iter()
+                    .position(|b| *b == base)
+                    .expect("seen before");
+                let ((other, other_at), (name, location)) =
+                    (&self.origins[first], &self.origins[index]);
+                let other_at = other_at
+                    .as_ref()
+                    .map_or(String::new(), |at| format!(" ({at})"));
+                return Err(at(
+                    location,
+                    format!(
+                        "colliding WIT function names: '{name}' and '{other}'{other_at} both become '{base}'"
+                    ),
+                ));
             } else {
                 let disambiguated = unique_ident(base, &mut reserved_fns);
                 seen_fns.insert(disambiguated.clone());

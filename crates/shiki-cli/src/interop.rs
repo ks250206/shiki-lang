@@ -279,6 +279,8 @@ fn binary_name(bytes: &[u8], extension: &str) -> String {
 // A source checkout interprets the same two Shiki passes. No consumer
 // manifest or compiler process is involved in the embedded Stage 2 path.
 pub fn component(
+    program: &Program,
+    checked: &Checked<'_>,
     sources: &[(String, String)],
     input: &Path,
     target: &str,
@@ -314,6 +316,25 @@ pub fn component(
     };
     let description = emit("emit-wit", &snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
+    // The WIT comes from the Shiki passes, and these types from the Rust
+    // checker. An embedded Stage 2 has only the first of the two (#673).
+    let api = exports(program, checked)?;
+    let declarations = api
+        .iter()
+        .map(|e| component::declared::Declaration {
+            name: e.name,
+            params: e
+                .function
+                .params
+                .iter()
+                .map(|p| p.0.text.as_str())
+                .zip(e.params)
+                .collect(),
+            result: e.result,
+        })
+        .collect::<Vec<_>>();
+    component::declared::check(checked, &declarations, &description)
+        .map_err(|e| unsupported(api[0].function.name.span, e.to_string()))?;
     let hex = if target == "wit" {
         String::new()
     } else {

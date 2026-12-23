@@ -21,6 +21,10 @@ pub(super) struct Tables {
 /// fully expanded type, which can be exponential in the depth.
 const MAX_EXPANSION: u64 = 1 << 20;
 
+/// `SizeAlign` adds sizes without checking for overflow. This also bounds the
+/// indirect area of all parameters of one function.
+const MAX_SIZE: u64 = i32::MAX as u64;
+
 #[derive(Clone, Default)]
 struct Measure {
     /// Levels of nesting, counting the innermost type.
@@ -57,21 +61,33 @@ fn children(kind: &TypeDefKind) -> Vec<Type> {
 
 const ASYNC: &str = "is an asynchronous WIT feature, which is deferred (#650)";
 
+/// A named type is measured before the types that contain it.
+fn measured(known: &[Measure], ty: &Type) -> Measure {
+    match ty {
+        Type::Id(id) => known[id.index()].clone(),
+        _ => Measure {
+            depth: 1,
+            size: 8,
+            expansion: 1,
+            flat: if *ty == Type::String { 2 } else { 1 },
+            error_context: *ty == Type::ErrorContext,
+            unsupported: None,
+        },
+    }
+}
+
+/// The size of fields in sequence. Each can need padding for its alignment.
+fn sequence(parts: &[Measure]) -> u64 {
+    parts
+        .iter()
+        .fold(0, |n, p| n.saturating_add(p.size).saturating_add(8))
+}
+
 fn measure(known: &[Measure], kind: &TypeDefKind) -> Measure {
     const UNMAPPED: &str = "has no Shiki type (ADR 0364, section 3)";
     let parts = children(kind)
         .iter()
-        .map(|ty| match ty {
-            Type::Id(id) => known[id.index()].clone(),
-            _ => Measure {
-                depth: 1,
-                size: 8,
-                expansion: 1,
-                flat: if *ty == Type::String { 2 } else { 1 },
-                error_context: *ty == Type::ErrorContext,
-                unsupported: None,
-            },
-        })
+        .map(|ty| measured(known, ty))
         .collect::<Vec<_>>();
     if let TypeDefKind::Type(_) = kind {
         return parts[0].clone();
@@ -79,9 +95,7 @@ fn measure(known: &[Measure], kind: &TypeDefKind) -> Measure {
     let sum = |f: fn(&Measure) -> u64| parts.iter().map(f).fold(0, u64::saturating_add);
     let max = |f: fn(&Measure) -> u64| parts.iter().map(f).max().unwrap_or(0);
     let (size, flat) = match kind {
-        TypeDefKind::Record(_) | TypeDefKind::Tuple(_) => {
-            (sum(|p| p.size.saturating_add(8)), sum(|p| p.flat))
-        }
+        TypeDefKind::Record(_) | TypeDefKind::Tuple(_) => (sequence(&parts), sum(|p| p.flat)),
         TypeDefKind::Variant(_)
         | TypeDefKind::Enum(_)
         | TypeDefKind::Option(_)
@@ -90,7 +104,7 @@ fn measure(known: &[Measure], kind: &TypeDefKind) -> Measure {
             max(|p| p.flat).saturating_add(1),
         ),
         TypeDefKind::FixedLengthList(_, n) => (
-            sum(|p| p.size.saturating_add(8)).saturating_mul((*n).into()),
+            sequence(&parts).saturating_mul((*n).into()),
             sum(|p| p.flat).saturating_mul((*n).into()),
         ),
         TypeDefKind::List(_) | TypeDefKind::Map(..) => (8, 2),
@@ -109,7 +123,7 @@ fn measure(known: &[Measure], kind: &TypeDefKind) -> Measure {
         )),
         _ => None,
     };
-    if size > i32::MAX as u64 {
+    if size > MAX_SIZE {
         unsupported = Some("this type is larger than the memory of a component".into());
     }
     if unsupported.is_none() && parts.iter().any(|p| p.error_context) {
@@ -280,12 +294,13 @@ pub(super) fn tables(
     // Types to put in the table, each with the position of its use.
     let mut used: Vec<(Type, Option<String>)> = Vec::new();
     let mut named: Vec<(Type, Option<String>)> = Vec::new();
-    let mut packages: Vec<(PackageId, String)> = Vec::new();
+    let mut packages: Vec<(PackageId, String, Option<String>)> = Vec::new();
 
     let selected = &resolve.worlds[world];
     packages.push((
         selected.package.expect("resolved world"),
         format!("world '{}'", selected.name),
+        position(resolve, selected.span),
     ));
     for (direction, entries) in [
         (Direction::Import, &selected.imports),
@@ -302,7 +317,7 @@ pub(super) fn tables(
                 WorldItem::Type { id, .. } => {
                     named.push((Type::Id(*id), position(resolve, resolve.types[*id].span)));
                 }
-                WorldItem::Interface { id, .. } => {
+                WorldItem::Interface { id, span, .. } => {
                     let interface = &resolve.interfaces[*id];
                     let item = match key {
                         WorldKey::Name(name) => Item::Inline(name.clone()),
@@ -313,6 +328,8 @@ pub(super) fn tables(
                     packages.push((
                         interface.package.expect("resolved interface"),
                         format!("{direction} '{item}'"),
+                        // The parser drops the span of most import statements.
+                        position(resolve, *span).or_else(|| position(resolve, interface.span)),
                     ));
                     owners.insert(*id, (direction, item.clone()));
                     items.push((direction, item.clone(), position(resolve, interface.span)));
@@ -333,7 +350,7 @@ pub(super) fn tables(
         }
     }
     if limits.checks != Checks::None {
-        for (package, what) in packages {
+        for (package, what, location) in packages {
             let name = &resolve.packages[package].name;
             let preview = name.namespace == "wasi"
                 && name
@@ -342,7 +359,7 @@ pub(super) fn tables(
                     .is_some_and(|v| (v.major, v.minor) == (0, 3));
             if preview {
                 problems.push(Problem {
-                    location: None,
+                    location,
                     message: format!("{what} uses '{name}', but WASI 0.3 is deferred (#650)"),
                 });
             }
@@ -374,6 +391,48 @@ pub(super) fn tables(
         measures.push(measure(&measures, &def.kind));
     }
 
+    // Each type can be small enough while all parameters together are not.
+    let mut expansion = 0u64;
+    for (direction, item, _, f) in &functions {
+        let params = f
+            .params
+            .iter()
+            .map(|p| measured(&measures, &p.ty))
+            .collect::<Vec<_>>();
+        let mut report = |message: String| {
+            let key = Key {
+                direction: *direction,
+                item: item.clone(),
+                function: f.name.clone(),
+            };
+            problems.push(Problem {
+                location: position(resolve, f.span),
+                message: format!("{key}: {message}"),
+            });
+        };
+        // A single type above a limit is reported at its definition below.
+        if sequence(&params) > MAX_SIZE && params.iter().all(|p| p.size <= MAX_SIZE) {
+            report(format!(
+                "its {} parameters are together larger than the memory of a component",
+                params.len()
+            ));
+        }
+        if limits.checks == Checks::All {
+            let result = f.result.map(|ty| measured(&measures, &ty));
+            let mut parts = params.iter().chain(&result);
+            let single = parts.clone().any(|p| p.expansion > MAX_EXPANSION);
+            expansion = parts
+                .by_ref()
+                .fold(expansion, |n, p| n.saturating_add(p.expansion));
+            if expansion > MAX_EXPANSION && !single {
+                report(format!(
+                    "the functions of the world up to this one expand to more than {MAX_EXPANSION} nested types"
+                ));
+                break;
+            }
+        }
+    }
+
     let mut rows = BTreeMap::new();
     let checked = used.len();
     let mut stack = used
@@ -384,8 +443,13 @@ pub(super) fn tables(
     // Take the uses by functions first. Their positions are more specific.
     stack.reverse();
     while let Some((root, (ty, at))) = stack.pop() {
+        let checks = match limits.checks {
+            Checks::None => false,
+            Checks::Used => root < checked,
+            Checks::All => true,
+        };
         let Type::Id(id) = definition(resolve, ty) else {
-            if definition(resolve, ty) == Type::ErrorContext && limits.checks != Checks::None {
+            if checks && definition(resolve, ty) == Type::ErrorContext {
                 problems.push(Problem {
                     location: at,
                     message: format!("'error-context' {ASYNC}"),
@@ -400,11 +464,6 @@ pub(super) fn tables(
         let def = &resolve.types[id];
         let at = position(resolve, def.span).or(at);
         let measure = &measures[id.index()];
-        let checks = match limits.checks {
-            Checks::None => false,
-            Checks::Used => root < checked,
-            Checks::All => true,
-        };
         let mut report = |message: String| {
             problems.push(Problem {
                 location: at.clone(),
@@ -440,7 +499,7 @@ pub(super) fn tables(
         .iter()
         .map(|(id, _)| id)
         .filter(|id| {
-            measures[id.index()].size > i32::MAX as u64
+            measures[id.index()].size > MAX_SIZE
                 && !matches!(resolve.types[*id].kind, TypeDefKind::Type(_))
         })
         .collect::<Vec<_>>();

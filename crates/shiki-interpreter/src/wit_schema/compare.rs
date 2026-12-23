@@ -1,8 +1,8 @@
 //! Conformance of two schemas. Functions are matched by key, and types by
-//! name and definition. Both sides are WIT here, so the order of record
+//! identity and definition. Both sides are WIT here, so the order of record
 //! fields and of cases is part of the ABI and has to agree.
 use super::{Direction, Error, FunctionRow, Kind, Problem, Schema, TypeRef};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use wit_parser::Type;
 
 pub(super) fn show(schema: &Schema, ty: TypeRef) -> String {
@@ -45,148 +45,221 @@ pub(super) fn show(schema: &Schema, ty: TypeRef) -> String {
     }
 }
 
-fn labels(names: &[String]) -> Vec<(&str, Option<TypeRef>)> {
+type Members<'a> = Vec<(&'a str, Option<TypeRef>)>;
+
+fn labels(names: &[String]) -> Members<'_> {
     names.iter().map(|s| (s.as_str(), None)).collect()
+}
+
+fn listed(names: impl Iterator<Item = impl AsRef<str>>) -> String {
+    names
+        .map(|n| n.as_ref().to_owned())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Kinds with an identity of their own. A name for any other kind, as in
+/// `type names = list<string>`, is only an alias.
+fn nominal(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Record(_)
+            | Kind::Variant { .. }
+            | Kind::Enum { .. }
+            | Kind::Flags(_)
+            | Kind::Resource
+    )
 }
 
 struct Comparison<'a> {
     expected: &'a Schema,
     actual: &'a Schema,
-    /// Pairs already compared. Their difference is reported once.
-    seen: HashSet<(usize, usize)>,
+    /// Pairs already compared, and whether they differ.
+    seen: HashMap<(usize, usize), bool>,
 }
 
+/// Every method adds one message for each difference that it finds. The path
+/// is a prefix that says where the types are used.
 impl Comparison<'_> {
-    fn optional(&mut self, x: Option<TypeRef>, y: Option<TypeRef>) -> Option<String> {
+    fn optional(
+        &mut self,
+        path: &str,
+        x: Option<TypeRef>,
+        y: Option<TypeRef>,
+        out: &mut Vec<String>,
+    ) {
         match (x, y) {
-            (None, None) => None,
-            (Some(x), Some(y)) => self.types(x, y),
-            (x, y) => Some(format!(
-                "expected {}, found {}",
+            (None, None) => {}
+            (Some(x), Some(y)) => self.types(path, x, y, out),
+            (x, y) => out.push(format!(
+                "{path}expected {}, found {}",
                 x.map_or("no value".into(), |t| show(self.expected, t)),
                 y.map_or("no value".into(), |t| show(self.actual, t))
             )),
         }
     }
 
-    /// Names in order, then the type of each.
-    fn members<'a>(
+    /// Names in order, then the type of each. If the names differ, compare
+    /// the members that both have, and pair a renamed one by its position.
+    fn members(
         &mut self,
         owner: &str,
         what: &str,
-        x: Vec<(&'a str, Option<TypeRef>)>,
-        y: Vec<(&'a str, Option<TypeRef>)>,
-    ) -> Option<String> {
-        let names = |list: &[(&str, _)]| {
-            list.iter()
-                .map(|(n, _)| (*n).to_owned())
-                .collect::<Vec<_>>()
-        };
-        if names(&x) != names(&y) {
-            return Some(format!(
+        x: Members<'_>,
+        y: Members<'_>,
+        out: &mut Vec<String>,
+    ) {
+        if !x.iter().map(|m| m.0).eq(y.iter().map(|m| m.0)) {
+            out.push(format!(
                 "{owner} has the {what}s {}, found {}",
-                names(&x).join(", "),
-                names(&y).join(", ")
+                listed(x.iter().map(|m| m.0)),
+                listed(y.iter().map(|m| m.0))
             ));
         }
-        x.into_iter().zip(y).find_map(|((name, x), (_, y))| {
-            self.optional(x, y)
-                .map(|d| format!("{owner}, {what} '{name}': {d}"))
-        })
+        let before = x.iter().map(|m| m.0).collect::<HashSet<_>>();
+        let after = y.iter().copied().collect::<HashMap<_, _>>();
+        for (i, (name, ty)) in x.iter().enumerate() {
+            let other = after.get(name).copied().or_else(|| {
+                y.get(i)
+                    .filter(|(renamed, _)| !before.contains(renamed))
+                    .map(|m| m.1)
+            });
+            if let Some(other) = other {
+                self.optional(&format!("{owner}, {what} '{name}': "), *ty, other, out);
+            }
+        }
     }
 
-    fn types(&mut self, x: TypeRef, y: TypeRef) -> Option<String> {
+    fn types(&mut self, path: &str, x: TypeRef, y: TypeRef, out: &mut Vec<String>) {
         let (expected, actual) = (self.expected, self.actual);
         let mismatch = || {
-            Some(format!(
-                "expected {}, found {}",
+            format!(
+                "{path}expected {}, found {}",
                 show(expected, x),
                 show(actual, y)
-            ))
+            )
         };
         let (i, j) = match (x, y) {
             (TypeRef::Id(i), TypeRef::Id(j)) => (i, j),
-            (x, y) => return if x == y { None } else { mismatch() },
+            (x, y) => {
+                if x != y {
+                    out.push(mismatch());
+                }
+                return;
+            }
         };
-        if !self.seen.insert((i, j)) {
-            return None;
+        match self.seen.get(&(i, j)) {
+            None => {}
+            Some(false) => return,
+            Some(true) => {
+                out.push(format!(
+                    "{path}type '{}' differs as reported above",
+                    show(expected, x)
+                ));
+                return;
+            }
         }
-        let (a, b) = (&expected.types[i], &actual.types[j]);
-        if a.name.as_ref().map(|n| &n.name) != b.name.as_ref().map(|n| &n.name) {
-            return mismatch();
+        // WIT types cannot contain themselves, so this pair is done before
+        // anything can ask for it.
+        let start = out.len();
+        self.definitions(path, (i, j), mismatch, out);
+        self.seen.insert((i, j), out.len() > start);
+    }
+
+    fn definitions(
+        &mut self,
+        path: &str,
+        (i, j): (usize, usize),
+        mismatch: impl Fn() -> String,
+        out: &mut Vec<String>,
+    ) {
+        let (a, b) = (&self.expected.types[i], &self.actual.types[j]);
+        // Equal definitions do not make two types equal. The direction and
+        // the owner with its version are part of the identity. A decoded
+        // component calls its world `root:component/root`, but the owner of
+        // the types of a world is always `Item::World`.
+        if (nominal(&a.kind) || nominal(&b.kind)) && a.name != b.name {
+            out.push(match (&a.name, &b.name) {
+                (Some(x), Some(y)) if x.name == y.name => {
+                    format!("{path}expected {x}, found {y}")
+                }
+                _ => mismatch(),
+            });
+            return;
         }
-        let owner = format!("type '{}'", show(expected, x));
+        let owner = format!("{path}type '{}'", show(self.expected, TypeRef::Id(i)));
         match (&a.kind, &b.kind) {
             (Kind::Record(p), Kind::Record(q)) => self.members(
                 &owner,
                 "field",
                 p.iter().map(|f| (f.name.as_str(), Some(f.ty))).collect(),
                 q.iter().map(|f| (f.name.as_str(), Some(f.ty))).collect(),
+                out,
             ),
             (Kind::Variant { cases: p, .. }, Kind::Variant { cases: q, .. }) => self.members(
                 &owner,
                 "case",
                 p.iter().map(|c| (c.name.as_str(), c.ty)).collect(),
                 q.iter().map(|c| (c.name.as_str(), c.ty)).collect(),
+                out,
             ),
             (Kind::Enum { cases: p, .. }, Kind::Enum { cases: q, .. }) => {
-                self.members(&owner, "case", labels(p), labels(q))
+                self.members(&owner, "case", labels(p), labels(q), out);
             }
-            (Kind::Flags(p), Kind::Flags(q)) => self.members(&owner, "label", labels(p), labels(q)),
-            (Kind::Tuple(p), Kind::Tuple(q)) if p.len() == q.len() => p
-                .iter()
-                .zip(q)
-                .find_map(|((_, x), (_, y))| self.types(*x, *y)),
+            (Kind::Flags(p), Kind::Flags(q)) => {
+                self.members(&owner, "label", labels(p), labels(q), out);
+            }
+            (Kind::Tuple(p), Kind::Tuple(q)) if p.len() == q.len() => {
+                for (n, ((_, x), (_, y))) in p.iter().zip(q).enumerate() {
+                    self.types(&format!("{path}element {}: ", n + 1), *x, *y, out);
+                }
+            }
             (Kind::List(x), Kind::List(y))
             | (Kind::Option { some: x, .. }, Kind::Option { some: y, .. })
             | (Kind::Own(x), Kind::Own(y))
-            | (Kind::Borrow(x), Kind::Borrow(y)) => self.types(*x, *y),
+            | (Kind::Borrow(x), Kind::Borrow(y)) => self.types(path, *x, *y, out),
             (
                 Kind::Result { ok, err, .. },
                 Kind::Result {
                     ok: ok2, err: err2, ..
                 },
-            ) => self
-                .optional(*ok, *ok2)
-                .or_else(|| self.optional(*err, *err2)),
-            (Kind::Resource, Kind::Resource) => None,
-            _ => Some(format!("{owner} is a different kind of type")),
+            ) => {
+                self.optional(&format!("{path}ok value: "), *ok, *ok2, out);
+                self.optional(&format!("{path}error value: "), *err, *err2, out);
+            }
+            (Kind::Resource, Kind::Resource) => {}
+            _ if nominal(&a.kind) => out.push(format!("{owner} is a different kind of type")),
+            _ => out.push(mismatch()),
         }
     }
 
     fn function(&mut self, x: &FunctionRow, y: &FunctionRow, problems: &mut Vec<Problem>) {
-        let mut report = |location: &Option<String>, message: String| {
-            problems.push(Problem {
+        let mut report = |location: &Option<String>, messages: Vec<String>| {
+            problems.extend(messages.into_iter().map(|message| Problem {
                 location: location.clone().or_else(|| x.location.clone()),
                 message: format!("{}: {message}", x.key),
-            });
+            }));
         };
-        let names = |f: &FunctionRow| {
-            f.params
-                .iter()
-                .map(|p| p.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let names = |f: &FunctionRow| listed(f.params.iter().map(|p| &p.name));
         if names(x) != names(y) {
             report(
                 &None,
-                format!(
+                vec![format!(
                     "expected the parameters ({}), found ({})",
                     names(x),
                     names(y)
-                ),
+                )],
             );
-        } else {
-            for (p, q) in x.params.iter().zip(&y.params) {
-                if let Some(d) = self.types(p.ty, q.ty) {
-                    report(&p.location, format!("parameter '{}': {d}", p.name));
-                }
-            }
         }
-        if let Some(d) = self.optional(x.result, y.result) {
-            report(&None, format!("result: {d}"));
+        // Parameters are matched by position, also if a name differs.
+        for (p, q) in x.params.iter().zip(&y.params) {
+            let mut out = Vec::new();
+            self.types(&format!("parameter '{}': ", p.name), p.ty, q.ty, &mut out);
+            report(&p.location, out);
         }
+        let mut out = Vec::new();
+        self.optional("result: ", x.result, y.result, &mut out);
+        report(&None, out);
     }
 }
 
@@ -199,7 +272,7 @@ pub(super) fn conform(
     let mut comparison = Comparison {
         expected,
         actual,
-        seen: HashSet::new(),
+        seen: HashMap::new(),
     };
     let rows = |schema: &'_ Schema| {
         schema
