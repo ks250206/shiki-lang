@@ -97,6 +97,7 @@ emitter だけが知る補助命令は `ad.buffer`（ゼロの配列）、`ad.se
 - `fft` と `ifft` はプレリュードの Shiki の関数なので、Core を使うインタプリタと Native と同様に中の演算を微分する。従来の評価器はエラーの値を返す。
 - 超越関数は Wasm の emitter の実装を使うため、最後の桁がインタプリタと異なることがある。試験は相対誤差 1e-10 で比べる。
 - 微分の外で `tanh` `asin` `log10` などを使うと、同じプログラムに微分があるときに限り `ad_runtime` の値の関数で計算する。損失の値を微分の外でも求められるようにするためで、微分のないプログラムでの対応は変えない。
+- Native の Core 経路の対象は F64 と `Array[F64]` だけで、Tensor、入れ子、`second_derivative`、`stop_gradient` を拒否し、`signum` はエラーの値にする。Wasm はこれらをインタプリタに合わせる。Native が扱う残りの微分則では、`wasm` と Native の値が一致することを手元で確かめた。
 - 微分の**外**の Tensor の演算は emitter の対応に従う。[#645](https://github.com/ks250206/shiki-lang/issues/645) の実装を含まない版では、`p - g * 0.1` のような更新を Wasm でビルドできない。
 
 ## 検証
