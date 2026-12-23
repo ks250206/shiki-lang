@@ -4372,7 +4372,8 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     }
     let bound = match kind {
       Syntax.Pat(Pattern.Bind(key)) if p.aliases.contains(key.text) => key.text,
-      Syntax.Stmt(Statement.Let(key, _, _)) if p.aliases.contains(key.text) || implicit_name(key.text) => key.text,
+      // `infer` resolves a local that hides a written alias, and explains it.
+      Syntax.Stmt(Statement.Let(key, _, _)) if implicit_name(key.text) => key.text,
       _ => "",
     }
     if bound != "" {

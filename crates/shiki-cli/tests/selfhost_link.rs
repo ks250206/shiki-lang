@@ -128,7 +128,12 @@ fn failures_preserve_output() {
     fail(&bad, None, "SHK-B002", "found 999");
     bad = v.clone();
     bad["core"]["functions"][0]["blocks"][0]["terminator"] = Value::Null;
-    fail(&bad, None, "SHK-B001", "MissingTerminator");
+    // An internal error is final, so it is no handoff record (#656).
+    let o = link(&bad, &out, None);
+    let error = String::from_utf8(o.stderr).unwrap();
+    assert!(!o.status.success() && error.starts_with("SHK-B006 internal compiler error"));
+    assert!(error.contains("MissingTerminator"), "{error}");
+    assert_eq!(fs::read(&out).unwrap(), b"original");
     fail(&request("fn other() {}"), None, "SHK-B001", "emission");
     let mut host = request("fn main() effects { Console } { println(1) }");
     host["profile"] = json!("user");
