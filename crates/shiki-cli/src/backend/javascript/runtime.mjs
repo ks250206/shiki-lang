@@ -1452,6 +1452,21 @@ const displayShapes = [];
 function shapeOf(id, build) {
   return displayShapes[id] ??= build();
 }
+// The shapes of one declaration by the shapes of its type arguments. `build`
+// gives the fields ("f") or payloads ("v") of an instance, once, when a value
+// first shows them: a polymorphically recursive type has no last instance.
+function declaredShape(key, build) {
+  const made = new Map();
+  return (...args) => {
+    let node = made;
+    for (const x of args) {
+      if (!node.has(x)) node.set(x, new Map());
+      node = node.get(x);
+    }
+    let parts;
+    return node.shape ??= { get [key]() { return parts ??= build(args); } };
+  };
+}
 // A string or char inside a structure prints as a quoted literal with the
 // escapes of value::write_quoted (ADR 0121). Both are JavaScript strings:
 // the static shape marks the chars with "c", and a string is the default.

@@ -54,6 +54,84 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+/// The older JavaScript backend, which a `Cell` selects, has one shape
+/// function for each declaration. The instances of a polymorphically recursive
+/// type have no end, and a Char keeps its quotes at every depth (ADR 0359).
+#[test]
+fn display_shapes_of_nested_instances() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let boxed = |value: &str| {
+        (0..40).fold(value.to_owned(), |inner, _| {
+            format!("Boxed {{ value: {inner} }}")
+        })
+    };
+    let (chars, strings) = (boxed("'x'"), boxed("\"x\""));
+    let nest = "enum Nest[T] { End(T), Left(Nest[Array[T]]), Right(Nest[Option[T]]) }\n";
+    let even = "enum Even[T] { Stop(T), ToOdd(Odd[Array[T]]) }
+enum Odd[T] { Halt(T), ToEven(Even[(T, Char)]) }\n";
+    let record = "struct Boxed[T] { value: T }\n";
+    let list = "enum List[T] { Nil, Cons(T, List[T]) }
+fn show[T](x: T) -> Unit effects { Console } { println((x, Cons(x, Cons(x, Nil)))) }\n";
+    for (items, declarations, values) in [
+        (nest, 1, vec!["End('x')"]),
+        (
+            nest,
+            1,
+            vec![
+                "Left(End(['x', 'y']))",
+                "Right(Left(End([Some('x'), None])))",
+                "Left(Right(End(Some([\"s\"]))))",
+            ],
+        ),
+        (
+            even,
+            2,
+            vec![
+                "ToOdd(ToEven(ToOdd(Halt([(['q'], 'z')]))))",
+                "ToOdd(ToEven(Stop(([\"q\"], 'z'))))",
+            ],
+        ),
+        (record, 1, vec![&chars, &strings]),
+        (list, 1, vec!["Cons('a', Cons('b', Nil))"]),
+    ] {
+        let mut body: String = values.iter().map(|v| format!("  println({v})\n")).collect();
+        let mut expected: String = values.iter().map(|v| format!("{v}\n")).collect();
+        if items == list {
+            for x in ["'g'", "\"g\"", "['g']"] {
+                body += &format!("  show({x})\n");
+                expected += &format!("({x}, Cons({x}, Cons({x}, Nil)))\n");
+            }
+        }
+        let source = format!(
+            "{items}fn main() effects {{ Console, State }} {{\n  let cell = Cell.new(0)\n{body}}}\n"
+        );
+        fs::write(dir.join("shapes.shiki"), &source).unwrap();
+        let reference = success(cli(dir, &["run", "shapes.shiki"]));
+        assert_eq!(reference, expected, "{source}");
+        success(cli(
+            dir,
+            &[
+                "build",
+                "shapes.shiki",
+                "--target",
+                "js",
+                "-o",
+                "shapes.mjs",
+            ],
+        ));
+        let js = fs::read_to_string(dir.join("shapes.mjs")).unwrap();
+        // Each use of a shape defines the functions it needs once.
+        for line in js.lines().filter(|line| line.contains("= declaredShape(")) {
+            let count = line.matches("= declaredShape(").count();
+            assert_eq!(count, declarations, "{line}");
+        }
+        assert!(js.contains("= declaredShape("), "{source}");
+        let out = success(cli(dir, &["run", "shapes.shiki", "--target", "js"]));
+        assert_eq!(out, expected, "{source}");
+    }
+}
+
 /// A module built with `shiki build` and run by plain `node` forgets the
 /// channels a program dropped, as `shiki run` does (issue #244, ADR 0175).
 #[test]

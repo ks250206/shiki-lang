@@ -553,14 +553,15 @@ struct Lower<'a> {
 /// both JavaScript strings, and a nested one prints quoted as a String
 /// unless the shape marks its position with `"c"`: `{i}` for the items of
 /// a sequence, set or `EnumMap`, `{k, i}` for a map, `{f}` for record
-/// fields and `{v}` for payloads by variant (`"@tuple"` for a tuple). A
-/// recursive type refers to its own shape object.
+/// fields and `{v}` for payloads by variant (`"@tuple"` for a tuple). Each
+/// declaration has one function from the shapes of its type arguments, which
+/// builds the parts of an instance when a value shows them: a type such as
+/// `enum Nest[T] { More(Nest[Array[T]]) }` has no last instance.
 struct Shapes<'c> {
     checked: &'c Checked<'c>,
+    /// The functions of the declarations, `$s0`, ...
     defs: Vec<String>,
     ids: HashMap<String, usize>,
-    /// The declarations around the type being built.
-    path: Vec<String>,
     /// Type parameters whose shapes the caller passes in `$shapes`.
     generic: &'c [String],
 }
@@ -577,12 +578,11 @@ impl Shapes<'_> {
     }
 
     /// Visits each declaration once, with open parameters, and the type
-    /// arguments apart: a type such as `enum Nest[T] { More(Nest[(T, T)]) }`
-    /// has no last instance.
+    /// arguments apart.
     fn has_shape(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Char | Ty::Narrow(_) => true,
-            Ty::Param(p) => self.generic.contains(p),
+            Ty::Param(p) => p.starts_with('#') || self.generic.contains(p),
             Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Deque(t)
@@ -621,7 +621,10 @@ impl Shapes<'_> {
         match ty {
             Ty::Char => "\"c\"".into(),
             Ty::Narrow(dt) => format!("\"{dt:?}\""),
-            Ty::Param(p) => format!("($shapes?.[{}] ?? 0)", quote(p)),
+            Ty::Param(p) => match p.strip_prefix('#') {
+                Some(i) => format!("p[{i}]"),
+                None => format!("($shapes?.[{}] ?? 0)", quote(p)),
+            },
             Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Deque(t)
@@ -636,64 +639,62 @@ impl Shapes<'_> {
             Ty::Named(n, args) if n == TUPLE => {
                 format!("{{v:{{\"@tuple\":[{}]}}}}", list(self, args))
             }
-            Ty::Named(n, _) => {
-                let key = ty.to_string();
-                if let Some(id) = self.ids.get(&key) {
-                    return format!("$s{id}");
-                }
-                // The instances of a polymorphically recursive type have no
-                // end. Values this deep show a Char like a String.
-                if key.len() > 4096 || self.path.iter().filter(|q| *q == n).count() >= 32 {
-                    return "0".into();
-                }
-                self.path.push(n.clone());
-                let id = self.defs.len();
-                self.ids.insert(key, id);
-                self.defs.push(String::new());
-                let body = if let Some(fields) = self.checked.display_fields(ty) {
-                    let mut parts = vec![];
-                    for (f, t) in fields {
-                        let shape = self.build(&t);
-                        if shape != "0" {
-                            parts.push(format!("{}:{shape}", quote(f)));
-                        }
-                    }
-                    format!("{{f:{{{}}}}}", parts.join(","))
-                } else if let Some(variants) = self.checked.display_variants(ty) {
-                    let mut parts = vec![];
-                    for (tag, payload) in variants {
-                        let tag = tag.rsplit("::").next().unwrap_or(tag);
-                        parts.push(format!("{}:[{}]", quote(tag), list(self, &payload)));
-                    }
-                    format!("{{v:{{{}}}}}", parts.join(","))
-                } else {
-                    "0".into()
-                };
-                self.path.pop();
-                self.defs[id] = body;
-                format!("$s{id}")
-            }
+            Ty::Named(n, args) => match self.declaration(n, args.len()) {
+                Some(id) => format!("$s{id}({})", list(self, args)),
+                None => "0".into(),
+            },
             _ => "0".into(),
         }
     }
+
+    /// The function `$s{id}` of the declaration `name`, whose body names the
+    /// shape of its type parameter `i` as `p[i]`.
+    fn declaration(&mut self, name: &str, arity: usize) -> Option<usize> {
+        if let Some(id) = self.ids.get(name) {
+            return Some(*id);
+        }
+        let checked = self.checked;
+        // `#` cannot occur in the name of a source type parameter.
+        let params = (0..arity).map(|i| Ty::Param(format!("#{i}"))).collect();
+        let open = Ty::Named(name.into(), params);
+        let (fields, variants) = (
+            checked.display_fields(&open),
+            checked.display_variants(&open),
+        );
+        if fields.is_none() && variants.is_none() {
+            return None;
+        }
+        let id = self.defs.len();
+        self.ids.insert(name.into(), id);
+        self.defs.push(String::new());
+        let mut parts = vec![];
+        for (f, t) in fields.iter().flatten() {
+            let shape = self.build(t);
+            if shape != "0" {
+                parts.push(format!("{}:{shape}", quote(f)));
+            }
+        }
+        for (tag, payload) in variants.iter().flatten() {
+            let tag = tag.rsplit("::").next().unwrap_or(tag);
+            let payload: Vec<_> = payload.iter().map(|t| self.build(t)).collect();
+            parts.push(format!("{}:[{}]", quote(tag), payload.join(",")));
+        }
+        let key = if fields.is_some() { "f" } else { "v" };
+        self.defs[id] = format!("declaredShape(\"{key}\", p => ({{{}}}))", parts.join(","));
+        Some(id)
+    }
 }
 
-/// A shape expression with the definitions of the recursive shapes it
-/// refers to (`$s0`, ...).
+/// A shape expression with the functions of the declarations it refers to
+/// (`$s0`, ...).
 fn with_definitions(root: String, defs: &[String]) -> String {
     if defs.is_empty() {
         return root;
     }
-    let names: Vec<_> = (0..defs.len()).map(|i| format!("$s{i} = {{}}")).collect();
-    let fills: String = defs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| format!(" Object.assign($s{i}, {d});"))
+    let defs: Vec<_> = (defs.iter().enumerate())
+        .map(|(i, d)| format!("$s{i} = {d}"))
         .collect();
-    format!(
-        "(() => {{ const {};{fills} return {root}; }})()",
-        names.join(", ")
-    )
+    format!("(() => {{ const {}; return {root}; }})()", defs.join(", "))
 }
 
 /// Bind the type parameters `names` that a declared parameter type
@@ -2304,7 +2305,6 @@ impl Lower<'_> {
             checked: self.checked,
             defs: vec![],
             ids: HashMap::new(),
-            path: vec![],
             generic: &self.generic,
         };
         if matches!(ty, Ty::Char) || !shapes.has_shape(ty, &mut HashSet::new()) {
@@ -2378,7 +2378,6 @@ impl Lower<'_> {
             checked: self.checked,
             defs: vec![],
             ids: HashMap::new(),
-            path: vec![],
             generic: &self.generic,
         };
         let mut entries = vec![];

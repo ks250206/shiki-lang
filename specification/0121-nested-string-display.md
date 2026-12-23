@@ -42,7 +42,7 @@ Rust の `Debug`（`{:?}`）や Python のコンテナの `repr` と同じ考え
 ## 実装
 
 - インタープリター、ネイティブの完全なランタイム、WASM AOT は `value.rs` の `Display` を共有する。入れ子の要素は `Nested` を通して表示し、引用符とエスケープは `write_quoted` が行う。ネイティブの direct 経路は `Show` トレイトの `nested` で配列の要素の `String` と `Char` を同じ規則で表示する。
-- JavaScript では `String` と `Char` がどちらも JavaScript の文字列なので、実行時の値からは区別できない。コンパイラーは `println`・`print`・`eprintln` の引数、`to_string()`・`@to_string` の受け手、`assert` の比較の左辺の静的な型から、`Char` が入れ子になっている位置を記した表示の形（shape）を作り、`display(value, shape)` に渡す。形は型ごとに 1 回だけ作り、再帰的な型は自分自身を参照する。`Char` を含まない型では形を渡さず、入れ子の文字列はすべて `String` として表示する。
+- JavaScript では `String` と `Char` がどちらも JavaScript の文字列なので、実行時の値からは区別できない。コンパイラーは `println`・`print`・`eprintln` の引数、`to_string()`・`@to_string` の受け手、`assert` の比較の左辺の静的な型から、`Char` が入れ子になっている位置を記した表示の形（shape）を作り、`display(value, shape)` に渡す。形は宣言ごとの関数が型引数の形から作り、再帰的な型の内側の形は値を表示するときに初めて作る（[ADR 0359](0359-practical-syntax-and-stdlib-additions.md)）。`Char` を含まない型では形を渡さず、入れ子の文字列はすべて `String` として表示する。
 - **制限**: JavaScript では総称関数の本体で型引数 `T` の値を表示すると、`T` が `Char` でも `"c"` と表示する（型引数は実行時に消えているため）。総称関数の呼び出し側で具体的な型の値を表示する場合（`println(wrap('c'))`）は他のターゲットと一致する。
 
 ## 互換性
