@@ -4126,8 +4126,8 @@ fn assign_all(previous: Array[Expr], extent: Span, left: Int, right: Int, staged
     // The write keeps its own nodes. The original path stays a read.
     let mut place = root
     if staged.contains(path_root(path)) {
-      let origin = arena[root].span
-      let key = Name { text: STAGE + path_root(path), span: Span { start: origin.start, end: extent.end } }
+      let first = arena[root].span
+      let key = Name { text: STAGE + path_root(path), span: Span { start: first.start, end: extent.end } }
       if !copies.contains_key(key.text) { copies = copies.insert(key.text, root) }
       place = arena.len()
       arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
