@@ -851,6 +851,144 @@ console.log(JSON.stringify(runs));
     });
 }
 
+/// Each `_start` reads its environment again. A later entry keeps neither
+/// the stack nor the grants of an earlier one.
+#[test]
+fn an_entry_does_not_keep_an_earlier_environment() {
+    if !tools() {
+        return;
+    }
+    let script = r#"
+import fs from "node:fs";
+const module = new WebAssembly.Module(fs.readFileSync("guest.wasm"));
+function start() {
+  let memory, env, log;
+  const view = () => new DataView(memory.buffer);
+  const known = {
+    fd_write(fd, iovs, count, written) {
+      let n = 0;
+      for (let i = 0; i < count; ++i) {
+        const at = view().getUint32(iovs + 8 * i, true), len = view().getUint32(iovs + 8 * i + 4, true);
+        log += Buffer.from(memory.buffer, at, len).toString();
+        n += len;
+      }
+      view().setUint32(written, n, true);
+      return 0;
+    },
+    proc_exit(code) { throw "exit " + code; },
+    environ_sizes_get(count, size) {
+      view().setUint32(count, env.length, true);
+      view().setUint32(size, env.reduce((n, s) => n + s.length + 1, 0), true);
+      return 0;
+    },
+    environ_get(table, at) {
+      for (const s of env) {
+        view().setUint32(table, at, true);
+        Buffer.from(memory.buffer).write(s + "\0", at);
+        table += 4;
+        at += s.length + 1;
+      }
+      return 0;
+    },
+  };
+  // Log every other call. A path call has the preopen as its first argument.
+  const host = {};
+  for (const { module: from, name } of WebAssembly.Module.imports(module)) {
+    (host[from] ??= {})[name] = known[name] ?? ((...args) => {
+      log += `<${name}${name.startsWith("path_") ? " " + args[0] : ""}>\n`;
+      if (name === "clock_time_get") view().setBigInt64(args[2], 5000000n, true);
+      if (name === "random_get") new Uint8Array(memory.buffer, ...args).fill(7);
+      return 0;
+    });
+  }
+  const instance = new WebAssembly.Instance(module, host);
+  memory = instance.exports.memory;
+  return next => {
+    env = next;
+    log = "";
+    try { instance.exports._start(); } catch (e) { log += e; }
+    return log;
+  };
+}
+const again = start();
+console.log(JSON.stringify(JSON.parse(process.argv[2]).map(env => [again(env), start()(env)])));
+"#;
+    let source = r#"fn d(n: Int) -> Int { if n == 0 { 0 } else { 1 + d(n - 1) } }
+async fn main() effects { Async, Clock, Console, FileSystem, Random } {
+  println(await Clock.now_millis())
+  println(await Random.bytes(2))
+  println(await Fs.exists("a"))
+  println(await Fs.create_dir("b"))
+  println(await Fs.rename("c", "e"))
+  let _ = dbg!(77)
+  println(d(1000))
+  println(d(4000))
+  println(1 / d(0))
+}
+"#;
+    let all = [
+        "SHIKI_WASM_STACK=8388608",
+        "SHIKI_DIAGNOSTIC_FORMAT=json",
+        "SHIKI_WASI_CLOCK=1",
+        "SHIKI_WASI_RANDOM=1",
+        "SHIKI_WASI_READ=3",
+        "SHIKI_WASI_CREATE=4",
+        "SHIKI_WASI_MODIFY=5",
+        "SHIKI_NO_DBG=1",
+    ];
+    let environments: Vec<Vec<&str>> = vec![
+        all.to_vec(),
+        vec![],
+        all.to_vec(),
+        vec!["SHIKI_WASM_STACK=99999999999999999999"],
+        vec!["SHIKI_WASM_STACK=131072"],
+        vec![],
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    fs::write(dir.path().join("env.mjs"), script).unwrap();
+    for seed in stages() {
+        let args = ["build", "main.shiki", "--target", "wasm", "-o"];
+        let out = shiki(dir.path(), seed, &[&args[..], &["guest.wasm"]].concat());
+        assert!(out.status.success(), "stage0={seed}: {out:?}");
+        let out = Command::new("node")
+            .current_dir(&dir)
+            .arg("env.mjs")
+            .arg(serde_json::to_string(&environments).unwrap())
+            .output()
+            .unwrap();
+        let at = format!("stage0={seed}: {out:?}");
+        assert!(out.status.success(), "{at}");
+        let runs: Vec<(String, String)> = serde_json::from_slice(&out.stdout).unwrap();
+        for (i, (again, fresh)) in runs.iter().enumerate() {
+            assert_eq!(again, fresh, "entry {i} {at}");
+        }
+        let granted = &runs[0].0;
+        for text in [
+            "<clock_time_get>\nOk(5)\n",
+            "<random_get>\nOk([7, 7])\n",
+            "<path_filestat_get 3>\nOk(true)\n",
+            "<path_create_directory 4>\nOk(())\n",
+            "<path_rename 5>\nOk(())\n",
+            "\n1000\n4000\n",
+            "\"code\":\"SHK-R002\"",
+        ] {
+            assert!(granted.contains(text), "{text} {at}");
+        }
+        assert!(!granted.contains("77"), "{at}");
+        for i in [1, 3, 5] {
+            let text = &runs[i].0;
+            assert!(text.matches("permission denied").count() == 5, "{at}");
+            assert!(text.contains("77") && !text.contains('<'), "{at}");
+            assert!(
+                text.contains("\n1000\nmain.shiki:1:4: error[SHK-R005]"),
+                "{at}"
+            );
+        }
+        assert!(!runs[4].0.contains("1000\n"), "{at}");
+    }
+}
+
 /// `shiki bench` measures on the same stack as `shiki run`.
 #[test]
 fn benchmarks_have_the_stack_of_the_cli() {

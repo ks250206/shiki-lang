@@ -3734,7 +3734,10 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
     raw_get(2), i32c(10), [0x6c], raw_get(3), I32_ADD, ltee(2), i32c(STACK_MAX), I32_GT_U, br_if(1),
     a1, i32c(1), I32_ADD, ltee(1), LOAD8, br_if(0), END,
     raw_get(2), i32c(STACK_MIN), I32_GE_U, IF, raw_get(2), i32c(STACK_RESERVE + CLEANUP), I32_SUB, gset(budget(next) + 3), END, END, END]))
-  let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
+  // An earlier entry can have had another environment. Restore the default
+  // budget and clear every word that `flags` can set (28 and 88..112).
+  let reset = flat([i32c(STACK_DEFAULT), gset(budget(next) + 3), assign_word(28, 0), i32c(88), i32c(0), i32c(28), [0xfc, 11, 0]])
+  let env = flat([reset, i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(4, i)], env))
   code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (2, i)], wasi_float(offset)))
   // The Component adapter reuses pages above the guest's highest reserved
