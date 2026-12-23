@@ -109,6 +109,7 @@ def expect(actual, wanted, what):
 def build(cli, out):
     if cli is None:
         raise SystemExit("build needs --cli")
+    check_gc_instructions(out)
     run("cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown", cwd=HERE)
     for name in ("sensors", "audit"):
         core = HERE / f"target/wasm32-unknown-unknown/release/wac_{name}.wasm"
@@ -120,14 +121,68 @@ def build(cli, out):
         print(job.result())
 
 
+GC = ("struct.new", "array.get", "array.set")
+# None of the names of GC instructions here is an instruction in a function.
+NO_GC = r"""(module $struct.new
+  (type $s (struct (field i32)))
+  (memory 1)
+  (global $array.set (ref $s) (struct.new $s (i32.const 1)))
+  (data (i32.const 0) "struct.new array.get array.set")
+  (data (i32.const 64) "(func\n    struct.new 0\n    array.get 0\n    array.set 0\n)")
+  (func $array.get (export "struct.new array.get array.set"))
+  (func (export "f")
+    call $array.get
+    i32.const 1
+    struct.new_default $s
+    drop
+    drop))
+"""
+SOME_GC = r"""(module
+  (type $s (struct (field i32)))
+  (type $a (array (mut i32)))
+  (func (param (ref $a)) (result (ref $s))
+    (array.set $a (local.get 0) (i32.const 0) (i32.const 7))
+    (struct.new $s (array.get $a (local.get 0) (i32.const 0)))))
+"""
+
+
+def gc_instructions(wasm):
+    """Count GC instructions in the bodies of Core functions.
+
+    `wasm-tools print` puts each instruction on a line of its own, below a
+    `(func` that has less indentation. Strings can contain anything.
+    """
+    used = dict.fromkeys(GC, 0)
+    function = None
+    for line in run("wasm-tools", "print", wasm).splitlines():
+        line = re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)
+        indent = len(line) - len(line.lstrip())
+        if function is not None and indent <= function:
+            function = None
+        if function is None:
+            if re.match(r"\s*\(func\b", line):
+                function = indent
+            continue
+        instruction = re.match(r"\s*([a-z][a-z0-9_.]*)(?:\s|\)|$)", line)
+        if instruction and instruction[1] in used:
+            used[instruction[1]] += 1
+    return used
+
+
+def check_gc_instructions(out):
+    for name, module, wanted in (("no-gc", NO_GC, 0), ("gc", SOME_GC, 1)):
+        path = out / f"{name}.wat"
+        path.write_text(module, encoding="utf-8")
+        expect(gc_instructions(path), dict.fromkeys(GC, wanted), f"instructions of {path.name}")
+
+
 def build_shiki(cli, out, name, world):
     target = out / f"{name}.wasm"
     run(cli, "build", HERE / f"shiki/{name}/app.shiki", "--target", "component",
         "--wit", WIT, "--world", world, "-o", target)
     # The point of these fixtures is the ordinary Wasm GC code, not the string
     # path of ADR 0336.
-    text = run("wasm-tools", "print", target)
-    used = {op: len(re.findall(rf"\b{op}\b", text)) for op in ("struct.new", "array.get", "array.set")}
+    used = gc_instructions(target)
     if not all(used.values()):
         raise Failed(f"{name}.wasm does not use Wasm GC: {used}")
     return f"{name}.wasm: {used}"
@@ -175,7 +230,11 @@ def jco(out, direction, method):
     # Without the flag jco refuses the Exception Handling proposal.
     run("jco", "transpile", target, "-o", js, "--name", "composed", "-q", "--bindgen-enable-wasm-exnref")
     (js / "package.json").write_text('{"type":"module"}')
-    return run("node", HERE / "check.mjs", direction, js / "composed.js").strip()
+    text = run("node", HERE / "check.mjs", direction, js / "composed.js")
+    # The script prints this line after its last check, so an early exit fails.
+    count = len(DIRECTIONS[direction]["calls"])
+    expect(text.splitlines()[-1:], [f"JCO_OK {direction} {count}"], "end of check.mjs")
+    return f"{count} calls, {text.splitlines()[0]}"
 
 
 def check(name, out):

@@ -20,29 +20,77 @@ function payload(call) {
   assert.fail("expected an error");
 }
 
-const checks = {
-  "rust-to-shiki"() {
-    assert.deepEqual(report.summarize({ tag: "named", val: "炉🌙" }), {
-      title: "炉🌙…",
-      lines: [{ label: "炉🌙[infrared]", total: -10n, peak: 9223372036854775806n, on: flags("infrared") }],
-      mean: 2.25,
-      seen: flags("infrared"),
-    });
-    const problem = payload(() => report.summarize({ tag: "named", val: "x" }));
-    assert.deepEqual(problem, { tag: "rejected", val: "no sensor x" });
-    assert.equal(report.shift(-1n), 36n);
-    assert.deepEqual(payload(() => report.shift(1n)).counts, new BigInt64Array([4n, 0n, 41n]));
-    assert.deepEqual(report.repeat(300), [4000n, [""]]);
-  },
-  "shiki-to-rust"() {
-    assert.deepEqual(audit.settle(), [
-      "rent -925 [-900, -50, 25] 3",
-      "food 0 [0] 0",
-      "給与🌙 4294967295 [4294967295] 0",
-    ]);
-    assert.equal(audit.verify(), 6);
-    assert.equal(audit.repeat(200), 858993274000n);
-  },
+const north = {
+  label: "north[red+blue]",
+  total: 420n,
+  peak: 40n,
+  on: flags("red", "blue"),
 };
-checks[direction]();
+const moon = {
+  label: "炉🌙[infrared]",
+  total: -10n,
+  peak: 9223372036854775806n,
+  on: flags("infrared"),
+};
+const empty = { label: "[]", total: 0n, peak: undefined, on: flags() };
+const summarize = (tag, val) => report.summarize(val === undefined ? { tag } : { tag, val });
+
+// The same calls and results as in run.py.
+const checks = {
+  "rust-to-shiki": [
+    [
+      () => summarize("all"),
+      {
+        title: "north…",
+        lines: [north, moon, empty],
+        mean: 2.25,
+        seen: flags("red", "blue", "infrared"),
+      },
+    ],
+    [() => summarize("above", 3), { title: "…", lines: [empty], mean: 4, seen: flags() }],
+    [
+      () => summarize("named", "炉🌙"),
+      { title: "炉🌙…", lines: [moon], mean: 2.25, seen: flags("infrared") },
+    ],
+    [
+      () => payload(() => summarize("named", "x🌙")),
+      { tag: "rejected", val: "no sensor x🌙" },
+    ],
+    [() => payload(() => summarize("above", 1000)), { tag: "nothing" }],
+    [() => payload(() => summarize("between", [3, 3])), { tag: "nothing" }],
+    [() => payload(() => summarize("between", [1, 4])), { tag: "too-many", val: 3 }],
+    [() => report.shift(-1n), 36n],
+    [
+      () => payload(() => report.shift(1n)),
+      {
+        id: 0,
+        label: "north!",
+        level: 0.5,
+        on: flags("red", "blue"),
+        counts: new BigInt64Array([4n, 0n, 41n]),
+      },
+    ],
+    [() => report.repeat(3000), [40000n, [""]]],
+  ],
+  "shiki-to-rust": [
+    [
+      () => audit.settle(),
+      [
+        "rent -925 [-900, -50, 25] 3",
+        "food 0 [0] 0",
+        "給与🌙 4294967295 [4294967295] 0",
+      ],
+    ],
+    [() => audit.verify(), 6],
+    [() => audit.repeat(2000), 8589932740000n],
+  ],
+};
+
 console.log(`Node.js ${process.versions.node}`);
+let passed = 0;
+for (const [call, wanted] of checks[direction]) {
+  assert.deepEqual(call(), wanted);
+  passed += 1;
+}
+// run.py requires this last line.
+console.log(`JCO_OK ${direction} ${passed}`);
