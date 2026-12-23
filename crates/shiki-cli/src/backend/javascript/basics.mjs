@@ -1,5 +1,7 @@
 // The Rust scalar/text runtime limits each newly produced string to 1 MiB.
 const textLimit = 1048576;
+// A replacement or a case conversion follows its input (ADR 0221): 16 MiB.
+const mappedLimit = 16777216;
 // The UTF-8 length of s, as TextEncoder would encode it (a lone surrogate
 // becomes U+FFFD, three bytes), without allocating the encoding.
 function textSize(s) {
@@ -20,12 +22,24 @@ function checkedText(s, span) {
     fail(span, "SHK-R007", "invalid string count or output exceeds 1 MiB");
   return s;
 }
+function tooLarge(op, size, span) {
+  fail(span, "SHK-R007", `String.${op} output is ${size} bytes, over the limit of ${mappedLimit} bytes (${mappedLimit / 1048576} MiB)`);
+}
+function mapCase(s, op, span) {
+  const out = op === "to_upper" ? s.toUpperCase() : s.toLowerCase();
+  // A UTF-16 code unit takes at most three UTF-8 bytes.
+  if (out.length > mappedLimit / 3) {
+    const size = textSize(out);
+    if (size > mappedLimit) tooLarge(op, size, span);
+  }
+  return out;
+}
 function sizedString(s, op, a, b, span) {
   const invalid = () => fail(span, "SHK-R007", "invalid string count or output exceeds 1 MiB");
   if (op === "replace") {
     // Split on scalar boundaries for the empty needle. Do not interpret
     // dollar signs in the replacement as JavaScript substitution syntax.
-    return replaceText(s, a, b, Infinity, span);
+    return replaceText(s, op, a, b, Infinity, span);
   }
   if (a < 0n || a > BigInt(textLimit)) invalid();
   const n = Number(a);
@@ -245,22 +259,30 @@ function utf8Length(s, start, end) {
   }
   return n;
 }
-// Like the Rust runtime, fail as soon as the output would exceed 1 MiB,
+// Like the Rust runtime, fail as soon as the output would exceed 16 MiB,
 // before allocating the oversized result.
-function replaceText(s, from, to, n, span) {
-  const invalid = () => fail(span, "SHK-R007", "invalid string count or output exceeds 1 MiB");
+function replaceText(s, op, from, to, n, span) {
   const toSize = utf8Length(to, 0, to.length);
+  // Only a failure counts the remaining matches.
+  const invalid = () => {
+    let count = 0;
+    for (const _ of matchOffsets(s, from)) {
+      if (count >= n) break;
+      count++;
+    }
+    tooLarge(op, textSize(s) + count * (toSize - textSize(from)), span);
+  };
   let size = 0, start = 0, count = 0;
   const pieces = [];
   for (const i of matchOffsets(s, from)) {
     if (count++ >= n) break;
     size += utf8Length(s, start, i) + toSize;
-    if (size > textLimit) invalid();
+    if (size > mappedLimit) invalid();
     pieces.push(s.slice(start, i), to);
     start = i + from.length;
   }
   size += utf8Length(s, start, s.length);
-  if (size > textLimit) invalid();
+  if (size > mappedLimit) invalid();
   pieces.push(s.slice(start));
   return pieces.join("");
 }

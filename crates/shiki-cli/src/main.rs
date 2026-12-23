@@ -2214,6 +2214,8 @@ fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
 #[derive(Default)]
 struct LoadReport {
     native: bool,
+    // Whether to link the prelude with the limits of Wasm.
+    wasm: bool,
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
@@ -2366,11 +2368,15 @@ fn load_snapshot(
         |package, module, id| {
             if prelude && package == 0 && module == prelude::MODULE {
                 debug_assert_eq!(id, sources.len());
+                let mut text = prelude::SOURCE.to_owned();
                 if let Some(r) = report.as_deref_mut() {
                     r.modules.push(module.into());
+                    if r.wasm {
+                        text = prelude::wasm_source();
+                    }
                 }
-                sources.push((format!("<{module}>"), prelude::SOURCE.into()));
-                return Ok(prelude::SOURCE.into());
+                sources.push((format!("<{module}>"), text.clone()));
+                return Ok(text);
             }
             let path = project.module_file(package, module);
             let mut content = if let Some(&index) = modules.get(&(package, module.to_owned())) {
@@ -2497,6 +2503,7 @@ fn execute(
     let mut diagnostics = LoadReport {
         native: matches!(target, Some("native" | "jit"))
             && pipeline::requested() != pipeline::Requested::Legacy,
+        wasm: wasmgc,
         library: library.then(Vec::new),
         ..Default::default()
     };

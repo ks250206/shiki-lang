@@ -320,7 +320,8 @@ pub fn component(
 
 fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Fallible<String> {
     use crate::backend::{emit_snapshot, source_emitter};
-    use shiki_compiler::compiler_host::{PRELUDE, component};
+    use shiki_compiler::compiler_host::component;
+    use shiki_interpreter::ir::prelude::wasm_source;
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
         emit_snapshot(command, data)
@@ -333,7 +334,7 @@ fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Falli
         let layout = component::layout(&description).map_err(invalid)?;
         emit(
             "emit-component",
-            &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+            &format!("{layout}\0{}\0{snapshot}", wasm_source()),
         )?
     };
     component::publish_library(target, path, &description, &hex, json).map_err(if target == "wit" {

@@ -456,6 +456,17 @@ function aggregate(value, parts, span) {
 }
 // Keep the normal JS Array protocol (including slice, map and iteration)
 // but store numeric elements in typed lanes. No complex objects are retained.
+// The Core prelude reads a text byte by byte. Keep the bytes of the last long
+// one: encoding it for every byte made a search in 1 MB of text take minutes.
+let utf8Text = "", utf8Cache = new Uint8Array();
+function utf8Bytes(s) {
+  if (s.length < 256) return new TextEncoder().encode(s);
+  if (s !== utf8Text) {
+    utf8Cache = new TextEncoder().encode(s);
+    utf8Text = s;
+  }
+  return utf8Cache;
+}
 // Synchronous scalar operations for the numeric Core prelude.
 function numericOp(ctx, name, args, span) {
   const [a, b] = args;
@@ -470,13 +481,13 @@ function numericOp(ctx, name, args, span) {
       const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
       return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
     }
-    case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
+    case "str.byte": return BigInt(utf8Bytes(a)[Number(b)]);
     case "str.bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-      .decode(new TextEncoder().encode(a).subarray(Number(b), Number(args[2])));
+      .decode(utf8Bytes(a).subarray(Number(b), Number(args[2])));
     case "str.from_bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
       .decode(Uint8Array.from(a, Number));
-    case "str.upper": return a.toUpperCase();
-    case "str.lower": return a.toLowerCase();
+    case "str.upper": return mapCase(a, "to_upper", span);
+    case "str.lower": return mapCase(a, "to_lower", span);
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
     case "char.is_whitespace": return /\p{White_Space}/u.test(a);
@@ -956,8 +967,8 @@ function denseBytes(op, [a, b, c], span) {
       const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
       return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
     }
-    case "str.bytes": return new TextDecoder().decode(new TextEncoder().encode(a).slice(Number(b), Number(c)));
-    case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
+    case "str.bytes": return new TextDecoder().decode(utf8Bytes(a).subarray(Number(b), Number(c)));
+    case "str.byte": return BigInt(utf8Bytes(a)[Number(b)]);
     case "str.from_bytes": return new TextDecoder().decode(Uint8Array.from(a, Number));
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
@@ -2684,8 +2695,8 @@ function method(ctx, v, op, args, bits, span) {
         }
       }
     };
-    case "to_lower": return checkedText(v.toLowerCase(), span);
-    case "to_upper": return checkedText(v.toUpperCase(), span);
+    case "to_lower":
+    case "to_upper": return mapCase(v, op, span);
     case "replace": case "pad_start": case "pad_end": case "repeat": return sizedString(v, op, a, b, span);
     case "split_whitespace": return array(v.match(/\P{White_Space}+/gu) ?? [], span);
     case "substring": {
@@ -2765,7 +2776,7 @@ function method(ctx, v, op, args, bits, span) {
       return none();
     }
     case "splitn": return array(splitText(v, b, countLimit(a, op, span)), span);
-    case "replacen": return replaceText(v, a, b, countLimit(args[2], op, span), span);
+    case "replacen": return replaceText(v, op, a, b, countLimit(args[2], op, span), span);
     case "is_ascii": return /^[\0-\x7f]*$/u.test(v);
     case "eq_ignore_case": return v.toLowerCase() === a.toLowerCase();
     case "lines": {

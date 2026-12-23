@@ -2916,6 +2916,55 @@ fn payload(cx: Context, s: State, at: ir.Span, fields: Array[(String, types.Ty)]
   Ok((cfg.block(s, at, params), params.iter().map(fn(d: ir.Definition) { d.id }).collect()))
 }
 
+// Whether `id` is the built-in `xs.push(v)` of an item without parts.
+fn pushes_scalar(cx: Context, id: Int) -> Bool {
+  let c = cx.arena[id].children
+  match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Method(n)) if n.text == "push" && c.len() == 2 && !coerced(cx, id) && !coerced(cx, c[1]) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (),
+    _ => return false,
+  }
+  match (inferred(cx, c[0]), inferred(cx, c[1])) {
+    (Ok(types.Ty.TyArray(item)), Ok(value)) => item == value && !has_prelude_method(cx, types.Ty.TyArray(item), "push") && [types.Ty.TyInt, types.Ty.TyF64, types.Ty.TyBool, types.Ty.TyChar, types.Ty.TyString].contains(value),
+    _ => false,
+  }
+}
+
+// `xs.push(a).push(b)`: evaluate every item, then push them. A later item can
+// read `xs`, so pushing in between would copy the whole array each time
+// (#689). These items have no depth to check, so no push traps and the order
+// does not show.
+fn push_chain(cx: Context, initial: State, id: Int) -> Out {
+  let mut calls: Array[Int] = []
+  let mut base = id
+  while pushes_scalar(cx, base) {
+    calls = calls.push(base)
+    base = cx.arena[base].children[0]
+  }
+  let (start, receiver) = expr(cx, initial, base)?
+  let mut s = start
+  let mut items: Array[Int] = []
+  for i in 0..<calls.len() {
+    if s.current < 0 {
+      return Ok((s, -1))
+    }
+    let (next, v) = expr(cx, s, cx.arena[calls[calls.len() - 1 - i]].children[1])?
+    s = next
+    items = items.push(v)
+  }
+  if s.current < 0 {
+    return Ok((s, -1))
+  }
+  let mut out = receiver
+  for (i, v) in items.iter().enumerate() {
+    let call = calls[calls.len() - 1 - i]
+    let at = site(cx, call)
+    let (next, grown) = emit(cx, s, at, mono.close(cx.p, inferred(cx, call)?, at)?, Op.Push(out, v))?
+    s = next
+    out = grown
+  }
+  Ok((s, out))
+}
+
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
   cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && cx.p.g.functions.contains_key("<prelude>." + prelude_method(t, member))
 }
@@ -5743,6 +5792,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return dispatch_in(cx, s, inferred(cx, c[1])?, n.text, owner, vs, t, at)
     },
+    ExprKind.Method(_) if pushes_scalar(cx, id) && pushes_scalar(cx, c[0]) => return push_chain(cx, initial, id),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
     ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => return branch(cx, initial, id, c, op),

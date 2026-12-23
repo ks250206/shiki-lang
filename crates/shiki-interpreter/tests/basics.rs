@@ -202,14 +202,63 @@ fn char_classification_and_codepoints() {
         ("'a'.is_digit(1)", "invalid radix"),
         ("\"a\".splitn(-1, \",\")", "invalid splitn count"),
         ("\"a\".replacen(\"a\", \"b\", -1)", "invalid replacen count"),
-        (
-            "\"a\".repeat(900000).replacen(\"\", \"b\", 200000)",
-            "exceeds 1 MiB",
-        ),
     ] {
         let err = run(&format!("println({expr})")).unwrap_err();
         assert_eq!(err.code, "SHK-R007", "{expr}");
         assert!(err.message.contains(msg), "{expr}: {}", err.message);
+    }
+}
+
+#[test]
+fn replacements_and_case_conversions_make_up_to_16_mib() {
+    // `text` is exactly 16 MiB. Growing one operation's output to the limit
+    // works; one byte more names the operation and both sizes (#691).
+    let text = r#"
+      let mb = "0123456789abcdef".repeat(65536)
+      let mut text = ""
+      for _ in 0..<16 { text = text + mb }
+    "#;
+    run(&format!(
+        r#"{text}
+      assert text.byte_len() == 16777216
+      assert text.replace("0", "1").byte_len() == 16777216
+      assert text.replace("01", "").byte_len() == 14680064
+      assert text.replace("zz", "long").byte_len() == 16777216
+      assert text.replacen("0", "00", 0) == text
+      assert (text.to_upper().byte_len(), text.to_lower().byte_len()) == (16777216, 16777216)
+      assert mb.replace("0", "00").byte_len() == 1114112
+      assert "a".repeat(900000).replacen("", "b", 200000).byte_len() == 1100000
+      assert "ß".repeat(500000).to_upper().byte_len() == 1000000
+    "#
+    ))
+    .unwrap();
+    for (expr, op, size) in [
+        (r#"text.replace("0", "00")"#, "replace", 17825792),
+        (r#"(text + "a").replace("0", "1")"#, "replace", 16777217),
+        (r#"text.replacen("0", "00", 1)"#, "replacen", 16777217),
+        (r#"text.replace("", "ab")"#, "replace", 50331650),
+        (r#"(text + "a").to_upper()"#, "to_upper", 16777217),
+        (r#"(text + "é").to_lower()"#, "to_lower", 16777218),
+    ] {
+        let err = run(&format!("{text}\nprintln({expr}.len())")).unwrap_err();
+        assert_eq!(err.code, "SHK-R007", "{expr}");
+        assert_eq!(
+            err.message.to_string(),
+            format!(
+                "String.{op} output is {size} bytes, over the limit of 16777216 bytes (16 MiB)"
+            ),
+            "{expr}"
+        );
+    }
+    // These multiply a small input, and keep the smaller limit.
+    for expr in [
+        "\"ab\".repeat(600000)",
+        "\"x\".pad_start(1100000, \"-\")",
+        "\"x\".pad_end(1100000, \"-\")",
+    ] {
+        let err = run(&format!("println({expr})")).unwrap_err();
+        assert_eq!(err.code, "SHK-R007", "{expr}");
+        assert!(err.message.contains("exceeds 1 MiB"), "{}", err.message);
     }
 }
 

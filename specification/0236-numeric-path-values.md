@@ -98,3 +98,28 @@ LangArena の 1 反復（`run.js` の大きさ、計測された時間。変更�
 ## 試験
 
 `crates/shiki-interpreter/src/eval/numeric.rs` の `values_compile_in_loops`、`value_places_trap_like_the_evaluator`、`value_paths_read_like_the_evaluator`、`recursive_methods_are_not_inlined`。`value_rejections_back_off` は構造体の配列が速い経路で動くようになったので、値によって拒否される例を文字列の配列に変えた。トレイトオブジェクトの配列は `tests/conformance/dyn-trait.shiki`（総称関数の中のループ）、先頭の `None` は `leading_nones_do_not_hide_the_payload_type`、組み込みの型のトレイトオブジェクトは `built_in_trait_objects_do_not_pin_the_element_type`、引数の順序は `crates/shiki-interpreter/tests/uniqueness.rs` の `variable_arguments_are_read_after_the_other_arguments` で確かめる。
+
+## 追記（2026-12-24、#689）：連鎖した `push`
+
+`xs = xs.push(a).push(b)..`（2 回以上の `push`、受け手は代入先と同じ変数）も速い経路で実行する。値の意味は次のとおりで、変換前と変わらない。
+
+- 引数を左から順にすべて評価してから、記憶域に順に追記する。追記を引数の評価の間に挟まないので、後の引数の中の `xs` は文の前の値を指す。`xs = xs.push(xs.len()).push(xs.len())` は同じ長さを 2 つ追加する。
+- 引数の評価がトラップすると `xs` は変わらない。追記そのものはトラップしない。値の深さの上限（`SHK-R005`）は、後の引数を評価する前に `CheckItem` で確かめ、診断の順序を保つ。
+- 記憶域を別の変数と共有していれば、最初の追記が一度だけ複製する。
+- 移動の解析（`uniqueness.rs`）は連鎖の引数にある `xs` の最後の読み取りを移動と見なすことがある。`MapInsert` と同じく、`xs` と評価済みの引数を文の終わりまで保持し、移動させない。
+- 引数が局所変数に代入しうる形（ブロック、分岐、ループ）、`push` 以外を含む連鎖、`s.items = s.items.push(a).push(b)` のようなフィールドや要素への代入は対象外で、これまでどおり一般の評価を使う。
+
+測定（2026-12-24、Windows 11、x86_64、release ビルド、変更前は `a176732f`、3 回の中央値、ms。別のビルドが同時に動いていた）：
+
+| 処理 | 実行先 | 変更前 | 変更後 | `push` を 1 つずつ書いた場合（変更後） |
+| --- | --- | ---: | ---: | ---: |
+| `a = a.push(i).push(i)` を 20 万回 | インタプリタ | 48.1 | 4.0 | 3.7 |
+| 同 | Native Core | 3.3 | 3.4 | 3.3 |
+| `c = c.push(c.len()).push(c.len())` を 2 万回 | インタプリタ | 169.7 | 0.43 | 0.38 |
+| 同 | Native Core | 137.6 | 0.26 | 0.25 |
+
+Native Core は連鎖をその場の追記として扱っていたが、後の引数が `xs` を読むと、最初の追記の時点で古い値がまだ生きているので、毎回配列全体を複製していた。`compiler/lower.shiki` の `push_chain` は、要素が `Int`・`F64`・`Bool`・`Char`・`String` の連鎖で、すべての引数を評価してから追記する命令を並べる。これらの要素の追記は深さを確かめる必要がなくトラップしないので、順序の違いは観測できない。それ以外の要素の連鎖は従来の順序のままで、後の引数が `xs` を読む場合は複製が残る。同じ中間表現を使う JavaScript・WasmGC・WASI の結果も変わらない。
+
+単純な同期の `main` を `shiki run` で実行する Core の仮想機械（[ADR 0263](0263-executing-verified-core-ir-on-phase0-vm.md)）は対象外である。ループが持ち回る配列をブロックの引数へ渡すたびに複製するので、`push` は 1 回でも連鎖でも要素数の二乗の時間になる。これは変更前からの制限で、変えていない。
+
+試験は `crates/shiki-interpreter/src/eval/numeric.rs` の `chained_pushes_compile_like_the_evaluator`、`crates/shiki-interpreter/tests/array_growth.rs` の 3 つ、`crates/shiki-cli/tests/selfhost_practical_additions.rs` の `chained_pushes`（インタプリタ、Native、Native Core、JavaScript、WasmGC、WASI の一致）である。

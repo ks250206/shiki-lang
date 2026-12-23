@@ -138,7 +138,13 @@ fn main() effects { Console } { println(binary(10)) }
 1010
 ```
 
-Methods that build a long string from a count, such as `repeat` and `pad_start`, limit the result to 1 MiB of UTF-8 and stop with `SHK-R007` beyond it. `+`, `f"..."` and `join` have no such limit.
+Methods that build a long string from a count, such as `repeat` and `pad_start`, limit the result to 1 MiB of UTF-8 and stop with `SHK-R007` beyond it. `replace`, `replacen`, `to_upper` and `to_lower` make up to 16 MiB (1 MiB for `replace` on Wasm), counted even when nothing matches. Their error names the operation, the size of the result and the limit:
+
+```text
+SHK-R007: String.replace output is 17825792 bytes, over the limit of 16777216 bytes (16 MiB)
+```
+
+`+`, `f"..."` and `join` have no such limit.
 
 ## Scan a string
 

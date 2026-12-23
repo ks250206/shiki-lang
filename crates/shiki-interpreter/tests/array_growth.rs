@@ -163,3 +163,83 @@ fn main() effects { Console } {
     assert_eq!(out, "200000\n");
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
+
+#[test]
+fn a_chain_of_pushes_equals_one_push_at_a_time() {
+    let out = run(r#"
+fn next(items: Array[Int]) -> Int effects { Console } {
+  println(items.len())
+  items.len()
+}
+fn main() effects { Console } {
+  let a = [1, 2]
+  let mut xs = a
+  for i in 0..<2 { xs = xs.push(i).push(i + 10).push(i + 20) }
+  println((a, xs))
+  let mut ys: Array[Int] = []
+  for _ in 0..<3 { ys = ys.push(ys.len()).push(ys.len()) }
+  println(ys)
+  for _ in 0..<2 { ys = ys.push(next(ys)).push(next(ys.push(0))) }
+  println(ys)
+  let mut zs = [1]
+  zs = zs.push({ zs = [7, 7]; 2 }).push(zs.len())
+  println(zs)
+}
+"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "([1, 2], [1, 2, 0, 10, 20, 1, 11, 21])\n[0, 0, 2, 2, 4, 4]\n\
+         6\n7\n8\n9\n[0, 0, 2, 2, 4, 4, 6, 7, 8, 9]\n[1, 2, 2]\n"
+    );
+}
+
+#[test]
+fn chained_pushes_are_linear() {
+    // The evaluator copied the array for every self-referencing chain: 200k
+    // of them took minutes (#689).
+    let start = std::time::Instant::now();
+    let out = run(r#"
+fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<200000 { xs = xs.push(xs.len()).push(xs.len() + i) }
+  println(xs.len())
+}
+"#)
+    .unwrap();
+    assert_eq!(out, "400000\n");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_chain_enforces_the_value_depth_limit_before_later_items() {
+    // The deepest value fits a variable but no array: its own push fails,
+    // before the next item divides by zero.
+    let src = r#"
+enum Tree { Leaf, Node(Array[Tree]) }
+fn main() effects { Console } {
+  let mut deep = Node([])
+  for _ in 0..<ROUNDS { deep = Node([deep]) }
+  println("built")
+  let mut xs: Array[Tree] = []
+  for i in 0..<1 { xs = xs.push(deep).push([Leaf][1 / i]) }
+  println(xs.len())
+}
+"#
+    .replace(
+        "ROUNDS",
+        &(shiki_interpreter::VALUE_DEPTH_LIMIT / 2 - 1).to_string(),
+    );
+    let (out, code) = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let program = parse(&src).unwrap();
+            let mut out = vec![];
+            let error = check(&program).unwrap().run(&mut out).unwrap_err();
+            (String::from_utf8(out).unwrap(), error.code.to_string())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!((out.as_str(), code.as_str()), ("built\n", "SHK-R005"));
+}
