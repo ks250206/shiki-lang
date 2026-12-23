@@ -295,3 +295,6 @@ mod boundary;
 
 #[path = "interop/component_numeric.rs"]
 mod component_numeric;
+
+#[path = "interop/imports.rs"]
+mod imports;

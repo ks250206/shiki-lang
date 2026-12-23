@@ -4360,6 +4360,10 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)
   let mut entry = cfg.block(start, extent, defs)
+  if p.stubs.contains(f.name) {
+    let blocks = cfg.finish(entry, extent, Exit.Unreachable).blocks
+    return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
+  }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
   let (s, value) = expr(cx, entry, src.body)?
   let mut end = leave(cx, s, extent, value)?

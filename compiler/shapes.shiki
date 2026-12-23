@@ -139,6 +139,8 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
     for (i, op) in imports(table).iter().enumerate() { if op.0 == "Wasi" { ops = ops.insert(i + 3) } }
   }
   for label in r.labels {
+    // ADR 0364. A typed component import is an ordinary call to its stub.
+    if table.library && label == "Unsafe" { continue }
     if table.bootstrap || table.native_user {
       if label == "Async" { continue }
       if label == "Unsafe" && table.native_user {
