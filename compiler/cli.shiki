@@ -158,7 +158,8 @@ async fn prepare_host(sources: Array[(String, String)], normalized: Array[(Strin
   let mut changed = false
   for (i, (_, source)) in sources.iter().enumerate() {
     // Leave malformed input to check_package for original byte spans and JSON.
-    let translated = match lexer.host_source(normalized[i].1) { Ok(s) => s, Err(_) => continue }
+    let plain = match parser.host_syntax(normalized[i].1) { Ok(s) => s, Err(_) => continue }
+    let translated = match lexer.host_source(plain) { Ok(s) => s, Err(_) => continue }
     if translated != source && (await Fs.read_text("\0version")).is_ok() {
       changed = true
       await Fs.write_text("\0host-source:" + source, translated)?
@@ -199,6 +200,9 @@ async fn register_host(sources: Array[(String, String)], normalized: Array[(Stri
 fn stage2_syntax(source: String) -> Bool {
   // The seed accepts ordinary trait objects. Only specialization rewrites them here.
   if parser.specialize_objects(source) != source {
+    return true
+  }
+  if parser.host_syntax(source).unwrap_or(source) != source {
     return true
   }
   let program = match parser.parse_syntax(source) { Ok(p) => p, Err(_) => return false }

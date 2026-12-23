@@ -551,6 +551,8 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
       Some(whole) => read(b, s, whole, typed(b, whole.span), true),
       None => expr(b, s, c[0]),
     },
+    // Only the type of the left operand is used.
+    ExprKind.Binary("@like") | ExprKind.Binary("@index") => expr(b, s, c[1]),
     // The right operand may be skipped.
     ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => {
       let left = expr(b, s, c[0])?

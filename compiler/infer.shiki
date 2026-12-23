@@ -3598,9 +3598,24 @@ fn index(st: St, base: Int, at: Int) -> Out {
   }
 }
 
+// `..xs` in an array literal (ADR 0359).
+fn is_spread(st: St, id: Int) -> Bool { kind_of(st, id) == Some(ExprKind.Unary("..")) }
+
+fn spread(st: St, id: Int, element: Ty) -> Out {
+  match expect(st, id, Ty.TyArray(element)) {
+    Err(d) if d.message.contains(", found Iterator[") => Err(resolve.Problem { message: d.message + "; use .collect() to spread an iterator", ..d }),
+    out => out,
+  }
+}
+
 fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
   if let Some(t) = hint {
     if tensor.sized(t) {
+      for i in items {
+        if is_spread(st, i) {
+          return Err(fail(st, st.arena[i].span, "SHK-T009", "an array literal with a spread has no static length, but " + types.show(t) + " has one"))
+        }
+      }
       let axes = types.parts(t)
       let item = tensor.row(t)
       let mut st = st
@@ -3624,7 +3639,7 @@ fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
   let mut st = st
   let mut diverges = false
   for i in items {
-    let (next, t) = expect(st, i, element)?
+    let (next, t) = if is_spread(st, i) { spread(st, i, element)? } else { expect(st, i, element)? }
     st = next
     diverges = diverges || t == Ty.TyNever
   }
@@ -3632,6 +3647,9 @@ fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
 }
 
 fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
+  if op == ".." {
+    return expr(with_hint(st, hint), v)
+  }
   if op == "!" {
     let (st, t) = expect(st, v, Ty.TyBool)?
     return Ok((st, if t == Ty.TyNever { Ty.TyNever } else { Ty.TyBool }))
@@ -4241,6 +4259,20 @@ fn lift(st: St, op: String, x: Ty, y: Ty, site: Span) -> Out {
 }
 
 fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
+  // The parts of a simultaneous assignment (`parser.assign_all`).
+  if op == "@like" {
+    let (st, t) = expr(st, left)?
+    let (st, value) = expect(st, right, t)?
+    return Ok((st, if value == Ty.TyNever { Ty.TyNever } else { res(st, t) }))
+  }
+  if op == "@index" {
+    let (st, item) = index(st, left, right)?
+    if item == Ty.TyNever {
+      return Ok((st, item))
+    }
+    let (st, t) = expr(st, left)?
+    return Ok((st, match res(st, t) { Ty.TyEnumMap(k, _) => k, _ => Ty.TyInt }))
+  }
   if op == "&&" || op == "||" {
     let (st, lhs) = expect(st, left, Ty.TyBool)?
     let (st, _) = expect(st, right, Ty.TyBool)?

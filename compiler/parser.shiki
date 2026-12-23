@@ -235,7 +235,11 @@ fn arguments(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
       return nodes.push(failure(p, i, "positional argument after a named argument"))
     }
     let pun = i > start && (i >= b || p.w[i] == ",")
-    let r = if pun { Parsed { nodes: [tagged(p, "Shorthand", start, start + 1, "Var " + p.w[start])], pos: i } } else { expr(p, i, b, 1, depth + 1) }
+    let spread = p.w[i] == ".." && a > 0 && p.w[a - 1] == "["
+    let r = if spread {
+      let part = expr(p, i + 1, b, 1, depth + 1)
+      Parsed { nodes: if has_failure(part.nodes) { part.nodes } else { part.nodes.push(tagged(p, "Expression", start, part.pos, "Unary ..")) }, pos: part.pos }
+    } else if pun { Parsed { nodes: [tagged(p, "Shorthand", start, start + 1, "Var " + p.w[start])], pos: i } } else { expr(p, i, b, 1, depth + 1) }
     nodes = nodes.concat(r.nodes)
     i = r.pos
     if named && !p.concrete { nodes = nodes.push(tagged(p, "Argument", start, i, "Argument")) }
@@ -253,6 +257,25 @@ fn arguments(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
     }
   }
   nodes
+}
+
+// The index of `a[...]`. ADR 0359 adds a range without one of its ends.
+fn subscript(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
+  let below = p.w[a] == "..<" || p.w[a] == "..="
+  let above = p.w[b - 1] == ".." && b - 1 > a
+  if below || above {
+    let end = if below { b } else { b - 1 }
+    let bound = pratt(p, if below { a + 1 } else { a }, end, 4, depth + 1, true)
+    if has_failure(bound.nodes) || bound.pos == end {
+      return bound.nodes
+    }
+    return bound.nodes.push(failure(p, bound.pos, "expected ']'"))
+  }
+  let at = until(p, a, b, ["..", ","])
+  if at < b && p.w[at] == ".." {
+    return [failure(p, at, if a + 1 == b { "a range needs an end: write `a[i..]`, `a[..<j]` or `a[..=j]`" } else { "a range with an end uses `..<` (exclusive) or `..=` (inclusive)" })]
+  }
+  arguments(p, a, b, depth)
 }
 
 fn coalesce(p: Input, i: Int, b: Int) -> Bool {
@@ -1554,7 +1577,7 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
       if op == "[" && p.close[i] == i + 1 {
         return Parsed { nodes: nodes.push(failure(p, i + 1, "expected expression")), pos: i + 1 }
       }
-      nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))
+      nodes = nodes.concat(if op == "[" { subscript(p, i + 1, p.close[i], depth) } else { arguments(p, i + 1, p.close[i], depth) })
       i = p.close[i] + 1
     } else if op == "." && i + 1 < b {
       i += 2
@@ -1633,6 +1656,24 @@ fn assignment(w: String) -> Bool {
     ".=" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => true,
     _ => false,
   }
+}
+
+// ADR 0359. Whether the tuple at `a` lists two or more places to assign.
+fn places(p: Input, nodes: Array[Node], a: Int) -> Bool {
+  let stop = p.close[a]
+  let mut count = 0
+  let mut i = a + 1
+  while i < stop {
+    let end = until(p, i, stop, [","])
+    let mut root = ""
+    for n in nodes { if n.start >= p.ts[i].start && n.span_end <= p.ts[end - 1].end { root = n.tag } }
+    if !root.starts_with("Var ") && !root.starts_with("Field ") && root != "Index" {
+      return false
+    }
+    count += 1
+    i = end + 1
+  }
+  count > 1
 }
 
 struct Region { pos: Int, nodes: Array[Node], errors: Array[Diagnostic] }
@@ -1753,7 +1794,8 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
         if !stmt && i < b && assignment(p.w[i]) {
           if !value.nodes.is_empty() {
             let last = value.nodes[value.nodes.len() - 1].tag
-            if !last.starts_with("Var ") && !last.starts_with("Field ") && last != "Index" && last != "" { issue = Some(error(p.ts[i], "expected a variable, field or element to assign")) }
+            let several = p.w[i] == "=" && last == "Tuple" && places(p, value.nodes, start)
+            if !several && !last.starts_with("Var ") && !last.starts_with("Field ") && last != "Index" && last != "" { issue = Some(error(p.ts[i], "expected a variable, field or element to assign")) }
           }
           stmt = true
           let head = nl(p, i + 1)
@@ -1781,7 +1823,7 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
           break
         }
       }
-      if issue == None && i < b && !sep(p.w[i]) { issue = Some(error(p.ts[i], "expected statement separator")) }
+      if issue == None && i < b && !sep(p.w[i]) { issue = Some(error(p.ts[i], if p.w[i] == ".." { "a range without an end is only an index: `a[i..]`" } else { "expected statement separator" })) }
     }
     match issue {
       Some(d) => {
@@ -3927,6 +3969,190 @@ fn chain_expr(p: Input, a: Int, n: Node, ids: Array[Int], previous: Array[Expr])
   arena
 }
 
+fn point(at: Int) -> Span { Span { start: at, end: at } }
+
+// Turn an expression into the chain of places it names.
+fn place_of(previous: Array[Expr], root: Int) -> Array[Expr] {
+  let mut arena = previous
+  let mut id = root
+  loop {
+    let step = arena[id]
+    let place = match step.kind {
+      Syntax.Expr(ExprKind.Field(n)) => Syntax.PlaceField(n),
+      Syntax.Expr(ExprKind.Index) => Syntax.PlaceIndex,
+      _ => break,
+    }
+    if step.children.is_empty() { break }
+    arena[id] = Expr { kind: place, ..step }
+    id = step.children[0]
+  }
+  arena
+}
+
+struct Target { read: Int, place: Int, path: String }
+
+fn path_root(path: String) -> String { path.split(".")[0] }
+
+// The fields and `[` of the place between `a` and `b`, and where it ends.
+fn steps_of(p: Input, a: Int, b: Int) -> (Array[String], Int) {
+  let mut out: Array[String] = []
+  let mut i = a + 1
+  while i < b {
+    if p.w[i] == "[" {
+      out = out.push("[")
+      i = p.close[i] + 1
+    } else if p.w[i] == "." && i + 1 < b {
+      out = out.push(p.w[i + 1])
+      i += 2
+    } else { break }
+  }
+  (out, i)
+}
+
+// The variables of the simultaneous assignment `a..<b` whose indices can
+// become invalid before they are written: the statement assigns the
+// variable elsewhere, or an earlier target contains a later element.
+fn staged(p: Input, a: Int, b: Int) -> Array[String] {
+  let mut out: Array[String] = []
+  let targets = segments(p, a)
+  for (n, (from, to)) in targets.iter().enumerate() {
+    let root = p.w[from]
+    let (steps, _) = steps_of(p, from, to)
+    if out.contains(root) || !steps.contains("[") { continue }
+    let mut unsafe_write = false
+    for (start, end) in targets[0..<n] {
+      let (outer, _) = steps_of(p, start, end)
+      unsafe_write = unsafe_write || p.w[start] == root && outer.len() < steps.len() && steps[0..<outer.len()] == outer && steps[outer.len()..<steps.len()].contains("[")
+    }
+    for i in a + 1..<b {
+      if p.w[i] == root && p.w[i - 1] != "." {
+        let (_, end) = steps_of(p, i, b)
+        unsafe_write = unsafe_write || end < b && assignment(p.w[end])
+      }
+      if p.w[i] == "(" && p.w[p.close[i] + 1] == "=" {
+        unsafe_write = unsafe_write || segments(p, i).iter().any(fn(s: (Int, Int)) { p.w[s.0] == root })
+      }
+    }
+    if unsafe_write { out = out.push(root) }
+  }
+  out
+}
+
+// ADR 0359. `(a, xs[i]) = (x, y)` evaluates into hidden bindings, then
+// writes the places in order:
+//
+//   { let @i = i; let @0 = x; let @1 = y; a = @0; xs[@i] = @1 }
+//
+// Two operators exist only here. `place @like value` is the value checked
+// against the type of the place, which is not read. `xs @index i` is the
+// index after a bounds check against `xs`.
+//
+// An index is valid when it is evaluated, but a write to a `staged`
+// variable can still fail. Those writes go to a copy, stored at the end.
+fn assign_all(previous: Array[Expr], extent: Span, left: Int, right: Int, staged: Array[String]) -> Result[Array[Expr], Diagnostic] {
+  let mut arena = previous
+  let mut steps: Array[Int] = []
+  let mut targets: Array[Target] = []
+  let mut written: Set[String] = Set.new()
+  let mut copies: Map[String, Int] = Map.new()
+  let count = arena[left].children.len()
+  for target in arena[left].children {
+    let mut chain: Array[Int] = []
+    let mut root = target
+    while arena[root].kind == Syntax.Expr(ExprKind.Index) || match arena[root].kind { Syntax.Expr(ExprKind.Field(_)) => true, _ => false } {
+      chain = [root].concat(chain)
+      root = arena[root].children[0]
+    }
+    let mut path = match arena[root].kind {
+      Syntax.Expr(ExprKind.Var(n)) => n.text,
+      _ => return Err(Diagnostic { code: "SHK-P001", start: arena[target].span.start, end: arena[target].span.end, message: "expected a variable, field or element to assign" }),
+    }
+    let mut fixed = true
+    for id in chain {
+      let e = arena[id]
+      match e.kind {
+        Syntax.Expr(ExprKind.Field(n)) => { path = path + "." + n.text },
+        _ => {
+          fixed = false
+          let at = arena[e.children[1]].span
+          let key = Name { text: "@i" + steps.len().to_string(), span: point(at.start) }
+          let use_at = point(at.end)
+          arena = arena.push(Expr { span: use_at, kind: Syntax.Expr(ExprKind.Binary("@index")), children: e.children })
+          steps = steps.push(arena.len())
+          arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Let(key, false, false)), children: [arena.len() - 1] })
+          arena = arena.push(Expr { span: use_at, kind: Syntax.Expr(ExprKind.Var(Name { span: use_at, ..key })), children: [] })
+          arena[id] = Expr { children: [e.children[0], arena.len() - 1], ..e }
+        },
+      }
+    }
+    if fixed && written.contains(path) {
+      return Err(Diagnostic { code: "SHK-N002", start: arena[target].span.start, end: arena[target].span.end, message: "'" + path + "' is assigned twice in one simultaneous assignment; write each variable or field once" })
+    }
+    if fixed { written = written.insert(path) }
+    // The write keeps its own nodes. The original path stays a read.
+    let mut place = root
+    if staged.contains(path_root(path)) {
+      let origin = arena[root].span
+      let key = Name { text: "@" + path_root(path), span: Span { start: origin.start, end: extent.end } }
+      if !copies.contains_key(key.text) { copies = copies.insert(key.text, root) }
+      place = arena.len()
+      arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+    }
+    for id in chain {
+      let e = arena[id]
+      arena = arena.push(Expr { children: [place].concat(e.children[1..<e.children.len()]), ..e })
+      place = arena.len() - 1
+    }
+    targets = targets.push(Target { read: target, place, path })
+  }
+  let mut reads: Array[Int] = []
+  let mut names: Array[Name] = []
+  for (i, t) in targets.iter().enumerate() {
+    reads = reads.push(t.read)
+    names = names.push(Name { text: "@" + i.to_string(), span: point(arena[t.read].span.start) })
+  }
+  if arena[right].kind == Syntax.Expr(ExprKind.Tuple) && arena[right].children.len() == count {
+    let values = arena[right].children
+    for (i, key) in names.iter().enumerate() {
+      arena = arena.push(Expr { span: arena[reads[i]].span, kind: Syntax.Expr(ExprKind.Binary("@like")), children: [reads[i], values[i]] })
+      steps = steps.push(arena.len())
+      arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Let(key, false, false)), children: [arena.len() - 1] })
+    }
+  } else {
+    let mut binds: Array[Int] = []
+    for key in names {
+      binds = binds.push(arena.len())
+      arena = arena.push(Expr { span: key.span, kind: Syntax.Pat(Pattern.Bind(key)), children: [] })
+    }
+    let whole = arena[left].span
+    arena = arena.push(Expr { span: whole, kind: Syntax.Pat(Pattern.Tuple), children: binds })
+    arena[left] = Expr { children: reads, ..arena[left] }
+    arena = arena.push(Expr { span: whole, kind: Syntax.Expr(ExprKind.Binary("@like")), children: [left, right] })
+    steps = steps.push(arena.len())
+    arena = arena.push(Expr { span: whole, kind: Syntax.Stmt(Statement.Bind), children: [arena.len() - 2, arena.len() - 1] })
+  }
+  for (text, root) in copies.iter() {
+    let key = Name { text, span: Span { start: arena[root].span.start, end: extent.end } }
+    steps = steps.push(arena.len())
+    arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Let(key, false, true)), children: [root] })
+  }
+  for (i, t) in targets.iter().enumerate() {
+    let at = arena[t.read].span
+    arena = place_of(arena, t.place)
+    arena = arena.push(Expr { span: point(at.end), kind: Syntax.Expr(ExprKind.Var(Name { span: point(at.end), ..names[i] })), children: [] })
+    steps = steps.push(arena.len())
+    arena = arena.push(Expr { span: at, kind: Syntax.Stmt(Statement.Assign("=")), children: [t.place, arena.len() - 1] })
+  }
+  for (text, root) in copies.iter() {
+    let key = Name { text, span: Span { start: arena[root].span.start, end: extent.end } }
+    arena = arena.push(arena[root])
+    arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+    steps = steps.push(arena.len())
+    arena = arena.push(Expr { span: arena[root].span, kind: Syntax.Stmt(Statement.Assign("=")), children: [arena.len() - 2, arena.len() - 1] })
+  }
+  Ok(arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Block), children: steps }))
+}
+
 fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Result[Array[Expr], Diagnostic] {
   let mut arena = previous
   let mut roots: Array[Int] = []
@@ -4255,24 +4481,61 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       children = [children[0], arena.len() - 1]
     }
     if n.tag == "Index" && children.len() == 2 {
+      let open = p.open[b - 1]
       let range = arena[children[1]]
-      if range.kind == Syntax.Expr(ExprKind.Binary("..<")) || range.kind == Syntax.Expr(ExprKind.Binary("..=")) {
-        let open = index(p, arena[children[0]].span.end)
-        let mut hi = range.children[1]
-        if range.kind == Syntax.Expr(ExprKind.Binary("..=")) {
+      let mut base = children[0]
+      let mut bounds: Array[Int] = []
+      let mut inclusive = false
+      let mut held = -1
+      if p.w[b - 2] == ".." {
+        // The length needs the sequence again. Only a variable that the
+        // bound cannot assign is read twice.
+        let mut key = match arena[base].kind {
+          Syntax.Expr(ExprKind.Var(v)) if !p.w[open + 1..<b - 2].contains("{") => v.text,
+          _ => "",
+        }
+        if key == "" {
+          key = "@slice"
+          let whole = Name { text: key, span: point(p.ts[open].start) }
+          held = arena.len()
+          arena = arena.push(Expr { span: whole.span, kind: Syntax.Stmt(Statement.Let(whole, false, false)), children: [base] })
+          base = arena.len()
+          arena = arena.push(Expr { span: whole.span, kind: Syntax.Expr(ExprKind.Var(whole)), children: [] })
+        }
+        let at = point(p.ts[b - 2].end)
+        let size = Name { text: "len", span: point(p.ts[b - 2].start) }
+        arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { text: key, span: at })), children: [] })
+        bounds = [children[1], arena.len()]
+        arena = arena.push(Expr { span: size.span, kind: Syntax.Expr(ExprKind.Method(size)), children: [arena.len() - 1] })
+      } else if p.w[open + 1] == "..<" || p.w[open + 1] == "..=" {
+        inclusive = p.w[open + 1] == "..="
+        bounds = [arena.len(), children[1]]
+        arena = arena.push(Expr { span: point(p.ts[open].end), kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(0))), children: [] })
+      } else if range.kind == Syntax.Expr(ExprKind.Binary("..<")) || range.kind == Syntax.Expr(ExprKind.Binary("..=")) {
+        inclusive = range.kind == Syntax.Expr(ExprKind.Binary("..="))
+        bounds = range.children
+      }
+      if !bounds.is_empty() {
+        let mut hi = bounds[1]
+        if inclusive {
           let extent = arena[hi].span
-          let at = Span { start: extent.end, end: extent.end }
+          let at = point(extent.end)
           arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(1))), children: [] })
           let saturate = Name { text: "saturating_add", span: at }
           arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Method(saturate)), children: [hi, arena.len() - 1] })
           hi = arena.len() - 1
         }
-        let slice = Name { text: "slice", span: range.span }
+        let slice = Name { text: "slice", span: span(p, open + 1, b - 1) }
         let close = name(p, b - 1).span
-        arena = arena.push(Expr { span: span(p, open, b), kind: Syntax.Expr(ExprKind.Method(slice)), children: [children[0], range.children[0], hi] })
+        arena = arena.push(Expr { span: span(p, open, b), kind: Syntax.Expr(ExprKind.Method(slice)), children: [base, bounds[0], hi] })
         arena = arena.push(Expr { span: close, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Text("slice range out of bounds"))), children: [] })
         children = [arena.len() - 2, arena.len() - 1]
         kind = Syntax.Expr(ExprKind.Method(Name { text: "expect", span: close }))
+        if held >= 0 {
+          arena = arena.push(Expr { span: Span { start: n.start, end: n.span_end }, kind, children })
+          children = [held, arena.len() - 1]
+          kind = Syntax.Expr(ExprKind.Block)
+        }
       }
     }
     if n.tag == "Binary ==>" && children.len() == 2 {
@@ -4343,18 +4606,11 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       arena = arena.push(Expr { span: name(p, if p.ts[a].kind == Kind.Label { a + 2 } else { a }).span, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(true))), children: [] })
     }
     if n.kind == "Statement" && children.len() == 2 && match kind { Syntax.Stmt(Statement.Assign(_)) => true, _ => false } {
-      let mut id = children[0]
-      loop {
-        let step = arena[id]
-        let place = match step.kind {
-          Syntax.Expr(ExprKind.Field(n)) => Syntax.PlaceField(n),
-          Syntax.Expr(ExprKind.Index) => Syntax.PlaceIndex,
-          _ => break,
-        }
-        if step.children.is_empty() { break }
-        arena[id] = Expr { kind: place, ..step }
-        id = step.children[0]
-      }
+      if arena[children[0]].kind == Syntax.Expr(ExprKind.Tuple) {
+        arena = assign_all(arena, Span { start: n.start, end: n.span_end }, children[0], children[1], staged(p, a, b))?
+        children = [arena.len() - 1]
+        kind = Syntax.Stmt(Statement.Discard)
+      } else { arena = place_of(arena, children[0]) }
     }
     if n.tag == "Match" && n.kind == "Expression" && children.len() == 2 {
       // Inline pattern test. Synthetic alternatives have zero width.
@@ -5461,4 +5717,188 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
     index += 1
   }
   (out, sites)
+}
+
+// ---- host source -----------------------------------------------------------
+
+// ADR 0359. The frozen parser knows neither simultaneous assignment, nor a
+// range without one end, nor a spread. Spell them with older forms before the
+// host parses a module. Edits hold character offsets, inner forms first.
+struct Edit { from: Int, to: Int, text: String }
+
+struct Host { p: Input, edits: Array[Edit], prefix: String, serial: Int }
+
+fn source_text(h: Host, from: Int, to: Int) -> String {
+  let mut out = ""
+  let mut pos = from
+  for e in h.edits {
+    if e.from < pos || e.to > to { continue }
+    out += lexer.slice(h.p.source.chars, pos, e.from) + e.text
+    pos = e.to
+  }
+  out + lexer.slice(h.p.source.chars, pos, to)
+}
+
+fn tokens_text(h: Host, a: Int, b: Int) -> String { source_text(h, h.p.ts[a].first, h.p.ts[b - 1].last) }
+
+// Keep the line count, so the host reports later lines unchanged.
+fn rewrite(h: Host, a: Int, b: Int, text: String, close: String) -> Host {
+  let from = h.p.ts[a].first
+  let to = h.p.ts[b - 1].last
+  let lines = lexer.slice(h.p.source.chars, from, to).split("\n").len() - text.split("\n").len()
+  let mut padded = text
+  for _ in 0..<lines { padded += "\n" }
+  let edits = h.edits.iter().filter(fn(e: Edit) { e.to <= from || e.from >= to }).collect()
+  Host { edits: edits.push(Edit { from, to, text: padded + close }).sort_by_key(fn(e: Edit) { e.from }), ..h }
+}
+
+// The elements of the list opened at `a`, as token ranges.
+fn segments(p: Input, a: Int) -> Array[(Int, Int)] {
+  let mut out: Array[(Int, Int)] = []
+  let mut i = a + 1
+  while i < p.close[a] {
+    let end = until(p, i, p.close[a], [","])
+    out = out.push((i, end))
+    i = end + 1
+  }
+  out
+}
+
+// A name with fields, calls and indices. Its type needs no hint.
+fn plain_path(p: Input, a: Int, b: Int) -> Bool {
+  let mut i = a + 1
+  while i < b {
+    if p.w[i] == "." { i += 2 } else if p.w[i] == "(" || p.w[i] == "[" { i = p.close[i] + 1 } else if p.w[i] == "?" { i += 1 } else {
+      return false
+    }
+  }
+  ident(p, a) && !lexer.is_reserved(p.w[a])
+}
+
+fn host_assign(start: Host, a: Int, b: Int) -> Host {
+  let p = start.p
+  let mut h = start
+  let mut out = "{ "
+  let mut places: Array[String] = []
+  let mut held: Array[Bool] = []
+  let values = nl(p, p.close[a] + 2)
+  let pairs = p.w[values] == "(" && p.close[values] == b - 1 && segments(p, values).len() == segments(p, a).len()
+  for (n, (from, to)) in segments(p, a).iter().enumerate() {
+    let mut place = p.w[from]
+    let mut i = from + 1
+    let mut indexed = false
+    while i < to {
+      if p.w[i] != "[" {
+        place += p.w[i]
+        i += 1
+        continue
+      }
+      if indexed { out += "let " + h.prefix + "at = " + place + "; " }
+      indexed = true
+      let stop = p.close[i]
+      let index = tokens_text(h, i + 1, stop)
+      // A literal is constant, and `.Red` needs the type of its container.
+      if p.w[i + 1] == "." || stop == i + 2 && lexer.is_literal(p.ts[i + 1].kind) { place += "[" + index + "]" } else {
+        let key = h.prefix + h.serial.to_string()
+        h.serial += 1
+        out += "let " + key + " = (" + index + "); "
+        place += "[" + key + "]"
+      }
+      i = stop + 1
+    }
+    let hint = pairs && !plain_path(p, segments(p, values)[n].0, segments(p, values)[n].1)
+    // Reading an element checks its bounds. A held value fixes a type.
+    if indexed || hint { out += "let mut " + h.prefix + "v" + n.to_string() + " = " + place + "; " }
+    places = places.push(place)
+    held = held.push(indexed || hint)
+  }
+  let mut names: Array[String] = []
+  for n in 0..<places.len() { names = names.push(h.prefix + (if pairs { "v" } else { "r" }) + n.to_string()) }
+  if pairs {
+    for (n, (from, to)) in segments(p, values).iter().enumerate() {
+      out += (if held[n] { "" } else { "let " }) + names[n] + " = (" + tokens_text(h, from, to) + "); "
+    }
+  } else { out += "let (" + names.join(", ") + ") = " + tokens_text(h, values, b) + "; " }
+  let copied = staged(p, a, b)
+  for root in copied { out += "let mut " + h.prefix + "_" + root + " = " + root + "; " }
+  for (n, place) in places.iter().enumerate() {
+    let root = p.w[segments(p, a)[n].0]
+    out += (if copied.contains(root) { h.prefix + "_" } else { "" }) + place + " = " + names[n] + "; "
+  }
+  for root in copied { out += root + " = " + h.prefix + "_" + root + "; " }
+  rewrite(h, a, b, out, "}")
+}
+
+fn host_index(h: Host, a: Int, open: Int) -> Host {
+  let p = h.p
+  let stop = p.close[open]
+  if p.w[open + 1] == "..<" || p.w[open + 1] == "..=" {
+    return rewrite(h, open, open + 1, "[0", "")
+  }
+  let bound = tokens_text(h, open + 1, stop - 1)
+  if open == a + 1 && ident(p, a) && !bound.contains("{") {
+    return rewrite(h, stop - 1, stop, "..<" + p.w[a] + ".len()", "")
+  }
+  let key = h.prefix + h.serial.to_string()
+  // The seed reads an adjacent `??(` as postfix operators and a call.
+  let first = p.ts[a].first
+  let gap = if first > 0 && p.source.chars[first - 1] == '?' { " " } else { "" }
+  rewrite(Host { serial: h.serial + 1, ..h }, a, stop + 1, gap + "({ let " + key + " = " + tokens_text(h, a, open) + "; " + key + "[(" + bound + ")..<" + key + ".len()] })", "")
+}
+
+fn host_array(h: Host, a: Int) -> Host {
+  let p = h.p
+  let mut out = ""
+  let mut run: Array[String] = []
+  for (from, to) in segments(p, a) {
+    if p.w[from] != ".." {
+      run = run.push(tokens_text(h, from, to))
+      continue
+    }
+    if out == "" { out = "[" + run.join(", ") + "]" } else if !run.is_empty() { out += ".concat([" + run.join(", ") + "])" }
+    run = []
+    out += ".concat(" + tokens_text(h, from + 1, to) + ")"
+  }
+  if !run.is_empty() { out += ".concat([" + run.join(", ") + "])" }
+  rewrite(h, a, p.close[a] + 1, out, "")
+}
+
+pub fn host_syntax(source: String) -> Result[String, Diagnostic] {
+  let l = lexer.lex(source)
+  let p = prepare(l)
+  let mut used = false
+  for i in 1..<p.w.len() {
+    used = used || match p.w[i] {
+      "=" => p.w[i - 1] == ")",
+      ".." => p.w[i - 1] == "[" || p.w[i - 1] == "," || p.w[i + 1] == "]",
+      "..<" | "..=" => p.w[i - 1] == "[",
+      _ => false,
+    }
+  }
+  if !used {
+    return Ok(source)
+  }
+  let tree = checked(inspect_input(l, p))?
+  let mut prefix = "__shikiSet"
+  while source.contains(prefix) { prefix += "_" }
+  let mut h = Host { p, edits: [], prefix, serial: 0 }
+  let mut done: Set[Int] = Set.new()
+  // A nested function loses its tags, so read the forms from the tokens.
+  for n in tree.nodes {
+    let a = index(p, n.start)
+    let mut b = index(p, n.end)
+    while b > a && p.w[b - 1] == "\n" { b -= 1 }
+    if b <= a { continue }
+    if n.kind == "Statement" && p.w[a] == "(" && p.w[p.close[a] + 1] == "=" {
+      h = host_assign(h, a, b)
+    } else if n.kind == "Expression" && p.w[b - 1] == "]" && p.open[b - 1] > a {
+      let open = p.open[b - 1]
+      if done.contains(open) || !["..<", "..="].contains(p.w[open + 1]) && p.w[b - 2] != ".." { continue }
+      done = done.insert(open)
+      h = host_index(h, a, open)
+    } else if n.kind == "Primary" && p.w[a] == "[" && segments(p, a).iter().any(fn(s: (Int, Int)) { p.w[s.0] == ".." }) {
+      h = host_array(h, a)
+    }
+  }
+  Ok(source_text(h, 0, p.source.chars.len()))
 }
