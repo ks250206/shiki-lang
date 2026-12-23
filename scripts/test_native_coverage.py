@@ -246,9 +246,9 @@ class Classification(unittest.TestCase):
         entries = nc.load_manifest(nc.MANIFEST)["examples"]
         loose = [k for k, e in entries.items() if e["outcome"] != "rejected" and not e.get("native")]
         self.assertEqual(loose, [])
+        # conformance/map-set-from.shiki now matches the interpreter and was promoted out of the manifest.
         enum_keys = [e for k, e in entries.items() if k.startswith("conformance/map-set-from.shiki#")]
-        self.assertEqual(len(enum_keys), 1)
-        self.assertIn("Map{Red: 2, Green: 1}\n", enum_keys[0]["native"]["stdout"])
+        self.assertEqual(enum_keys, [])
 
     def test_records_are_complete_and_unique(self):
         chosen = [example(HELLO, "a.md"), example(HELLO, "b.md")]
