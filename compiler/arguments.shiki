@@ -10,31 +10,118 @@ import lexer
 import resolve
 
 pub struct Edit { pub at: Span, pub text: String }
-pub struct Input { pub source: lexer.Source, pub offsets: Map[Int, Int], pub edits: Array[Edit] }
+// `edits` never overlap and are ordered by their start (ADR 0366).
+pub struct Input { pub source: lexer.Source, pub edits: Array[Edit] }
 
-pub fn input(l: lexer.Lexed) -> Input {
-  let mut offsets: Map[Int, Int] = Map.new()
-  for (i, byte) in l.source.offsets.iter().enumerate() { offsets = offsets.insert(byte, i) }
-  Input { source: l.source, offsets, edits: [] }
+pub fn input(l: lexer.Lexed) -> Input { Input { source: l.source, edits: [] } }
+
+// The index of the scalar value at a byte offset.
+fn scalar(input: Input, byte: Int) -> Int {
+  let mut lo = 0
+  let mut hi = input.source.offsets.len() - 1
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if input.source.offsets[mid] < byte { lo = mid + 1 } else { hi = mid }
+  }
+  lo
 }
 
 pub fn render(input: Input, start: Int, end: Int) -> String {
   let mut out = ""
   let mut pos = start
-  for edit in input.edits {
+  let mut lo = 0
+  let mut hi = input.edits.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if input.edits[mid].at.start < start { lo = mid + 1 } else { hi = mid }
+  }
+  while lo < input.edits.len() {
+    let edit = input.edits[lo]
+    if edit.at.start > end { break }
+    lo += 1
     if edit.at.start < pos || edit.at.end > end { continue }
-    out += lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(edit.at.start).unwrap()) + edit.text
+    out += lexer.slice(input.source.chars, scalar(input, pos), scalar(input, edit.at.start)) + edit.text
     pos = edit.at.end
   }
-  out + lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(end).unwrap())
+  out + lexer.slice(input.source.chars, scalar(input, pos), scalar(input, end))
 }
 
+fn apart(edit: Edit, at: Span) -> Bool { edit.at.end <= at.start || edit.at.start >= at.end }
+
+// Drop the edits inside `at` and add its text. Callers go from left to right
+// and from the inside out, so only the last edits can be affected.
 pub fn replace(input: Input, at: Span, text: String) -> Input {
-  let mut edits: Array[Edit] = []
-  for edit in input.edits {
-    if edit.at.end <= at.start || edit.at.start >= at.end { edits = edits.push(edit) }
+  let mut edits = input.edits
+  let mut later: Array[Edit] = []
+  while !edits.is_empty() && edits[edits.len() - 1].at.start > at.start {
+    let edit = edits[edits.len() - 1]
+    edits = edits[0..<edits.len() - 1]
+    if apart(edit, at) { later = later.push(edit) }
   }
-  Input { edits: edits.push(Edit { at, text }).sort_by_key(fn(e: Edit) { e.at.start }), ..input }
+  // Insertions at one offset can follow an edit that starts there. Every edit
+  // that starts before this group also ends before it.
+  let mut group: Array[Edit] = []
+  let first = if edits.is_empty() { 0 } else { edits[edits.len() - 1].at.start }
+  while !edits.is_empty() && edits[edits.len() - 1].at.start == first {
+    let edit = edits[edits.len() - 1]
+    edits = edits[0..<edits.len() - 1]
+    if apart(edit, at) { group = group.push(edit) }
+  }
+  for edit in group.iter().rev() { edits = edits.push(edit) }
+  edits = edits.push(Edit { at, text })
+  for edit in later.iter().rev() { edits = edits.push(edit) }
+  Input { edits, ..input }
+}
+
+// `replace` for each of `items`, which do not overlap, in one pass.
+fn replace_all(input: Input, items: Array[Edit]) -> Input {
+  let old = input.edits
+  let mut edits: Array[Edit] = []
+  let mut i = 0
+  for item in items.sort_by_key(fn(e: Edit) { e.at.start }) {
+    while i < old.len() && old[i].at.start <= item.at.start {
+      if apart(old[i], item.at) { edits = edits.push(old[i]) }
+      i += 1
+    }
+    edits = edits.push(item)
+    while i < old.len() && old[i].at.start < item.at.end { i += 1 }
+  }
+  while i < old.len() {
+    edits = edits.push(old[i])
+    i += 1
+  }
+  Input { edits, ..input }
+}
+
+// The first token that starts at or after a byte offset.
+fn token_at(ts: Array[lexer.Token], byte: Int) -> Int {
+  let mut lo = 0
+  let mut hi = ts.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if ts[mid].start < byte { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+fn significant(t: lexer.Token) -> Bool { t.kind != lexer.Kind.Trivia && t.kind != lexer.Kind.Newline }
+
+// The last pair that closes inside a call and opens after its name. `pairs`
+// are ordered by their end.
+fn call_pair(pairs: Array[(Int, Int)], from: Int, end: Int) -> (Int, Int) {
+  let mut lo = 0
+  let mut hi = pairs.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if pairs[mid].1 <= end { lo = mid + 1 } else { hi = mid }
+  }
+  while lo > 0 && pairs[lo - 1].1 > from {
+    lo -= 1
+    if pairs[lo].0 >= from {
+      return pairs[lo]
+    }
+  }
+  (-1, -1)
 }
 
 fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Int, prefix: String) -> Input {
@@ -112,45 +199,47 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
   }
   let l = lexer.lex(text)
   let mut input = input(l)
-  for at in labels {
-    if at.end <= text.byte_len() && at.start < at.end { input = replace(input, at, "") }
-  }
+  labels = labels.iter().filter(fn(at: Span) { at.end <= text.byte_len() && at.start < at.end }).collect().sort_by_key(fn(s: Span) { s.start })
   let mut stack: Array[Int] = []
   let mut pairs: Array[(Int, Int)] = []
+  let mut closing: Map[Int, Int] = Map.new()
   for t in l.tokens {
     if t.kind != lexer.Kind.Symbol { continue }
     let w = lexer.text(l.source, t)
     if w == "(" { stack = stack.push(t.start) }
     if w == ")" && !stack.is_empty() {
       pairs = pairs.push((stack.last().unwrap(), t.end))
+      closing = closing.insert(stack.last().unwrap(), t.end)
       stack = stack[0..<stack.len() - 1]
     }
   }
   let mut imports = ""
   let mut imported: Set[Int] = Set.new()
+  // Labels enter with the first call that ends after them, so that the
+  // edits of each call stay at the end of the list (ADR 0366).
+  let mut label = 0
   for call in calls.sort_by_key(fn(c: infer.Arguments) { (c.site.end, -c.site.start) }) {
+    while label < labels.len() && labels[label].start < call.site.end {
+      input = replace(input, labels[label], "")
+      label += 1
+    }
     // The last closing pair after the name belongs to the call, even
     // when explicit type arguments contain tuple or function types.
-    let mut open = -1
-    let mut close = -1
-    for (a, b) in pairs {
-      if a >= call.name_end && b <= call.site.end && b > close {
-        open = a
-        close = b
-      }
-    }
+    let (open, close) = call_pair(pairs, call.name_end, call.site.end)
     if open < 0 { continue }
     // Group nodes widen the AST span. Keep enclosing parentheses outside
     // the edit, including when the receiver itself is parenthesized.
     let mut start = call.site.start
     let mut awaited = -1
-    for t in l.tokens {
-      if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
-      if t.start < start {
-        awaited = if lexer.text(l.source, t) == "await" { t.start } else { -1 }
-        continue
-      }
-      if pairs.iter().any(fn(pair: (Int, Int)) { pair.0 == t.start && pair.1 > close }) { continue }
+    let first = token_at(l.tokens, start)
+    let mut k = first
+    while k > 0 && !significant(l.tokens[k - 1]) { k -= 1 }
+    if k > 0 && lexer.text(l.source, l.tokens[k - 1]) == "await" { awaited = l.tokens[k - 1].start }
+    k = first
+    while k < l.tokens.len() {
+      let t = l.tokens[k]
+      k += 1
+      if !significant(t) || closing.get(t.start).unwrap_or(-1) > close { continue }
       start = t.start
       break
     }
@@ -159,6 +248,10 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
       imports += "import " + call.path + " as " + prefix + "Mod" + call.home.to_string() + "\n"
       imported = imported.insert(call.home)
     }
+  }
+  while label < labels.len() {
+    input = replace(input, labels[label], "")
+    label += 1
   }
   if imports != "" {
     let mut at = 0
@@ -175,11 +268,12 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     input = replace(input, Span { start: at, end: at }, imports)
   }
   let mut helpers = ""
+  let mut parameters: Array[Edit] = []
   for f in functions {
     for p in f.signature.params {
       let ty = match p.annotation { Some(t) => t.span, None => continue }
       if p.name.text == "self" && ty.start == p.name.span.end {
-        input = replace(input, Span { start: ty.end, end: ty.end }, ": Self")
+        parameters = parameters.push(Edit { at: Span { start: ty.end, end: ty.end }, text: ": Self" })
       }
       if let Some(id) = p.default_value {
         let value = md.program.arena[id].span
@@ -189,10 +283,11 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
         for item in md.program.impls {
           if !item.methods.contains(f) && !f.signature.name.text.starts_with(resolve.head(item.target) + "@") { continue }
           let target = render(input, item.target.span.start, item.target.span.end)
-          for t in l.tokens {
-            if t.start >= ty.start && t.end <= value.end && lexer.text(l.source, t) == "Self" {
-              body = replace(body, Span { start: t.start, end: t.end }, target)
-            }
+          let mut k = token_at(l.tokens, ty.start)
+          while k < l.tokens.len() && l.tokens[k].end <= value.end {
+            let t = l.tokens[k]
+            if lexer.text(l.source, t) == "Self" { body = replace(body, Span { start: t.start, end: t.end }, target) }
+            k += 1
           }
           break
         }
@@ -209,11 +304,11 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
         }
         let params = if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }
         helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + " { " + render(body, value.start, value.end) + " }\n"
-        input = replace(input, Span { start: ty.end, end: value.end }, "")
+        parameters = parameters.push(Edit { at: Span { start: ty.end, end: value.end }, text: "" })
       }
     }
   }
-  render(input, 0, text.byte_len()) + helpers
+  render(replace_all(input, parameters), 0, text.byte_len()) + helpers
 }
 
 pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {

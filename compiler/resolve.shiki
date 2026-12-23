@@ -107,6 +107,11 @@ pub struct Globals {
   pub modules: Array[Module],
   pub has_traits: Bool,
   pub has_impls: Bool,
+  // The trait implementations of every type with their modules, and the
+  // names of the traits, both in declaration order. Each operator reads
+  // them, so they are collected once (ADR 0366).
+  pub implementations: Map[String, Array[(Int, ast.Impl)]],
+  pub interfaces: Map[String, Array[String]],
   pub functions: Map[String, FnSig],
   pub records: Map[String, Record],
   pub enums: Map[String, EnumInfo],
@@ -1486,17 +1491,24 @@ pub fn canonical(g: Globals, m: Int, raw: String) -> String {
   type_name(g, m, raw).unwrap_or(raw)
 }
 
-pub fn interfaces(g: Globals, owner: String) -> Array[String] {
-  if !g.has_impls {
-    return []
-  }
-  let mut out: Array[String] = []
+pub fn interfaces(g: Globals, owner: String) -> Array[String] { g.interfaces.get(owner).unwrap_or([]) }
+
+pub fn implementations(g: Globals, owner: String) -> Array[(Int, ast.Impl)] { g.implementations.get(owner).unwrap_or([]) }
+
+// Names resolve through the modules only, so these tables are complete
+// before any other part of `g`.
+fn implementation_tables(g: Globals) -> (Map[String, Array[(Int, ast.Impl)]], Map[String, Array[String]]) {
+  let mut items: Map[String, Array[(Int, ast.Impl)]] = Map.new()
+  let mut names: Map[String, Array[String]] = Map.new()
   for m in 0..<g.modules.len() {
     for i in g.modules[m].program.impls {
-      if i.interface != None && canonical(g, m, head(i.target)) == owner { out = out.push(canonical(g, m, interface_name(i))) }
+      if i.interface == None { continue }
+      let owner = canonical(g, m, head(i.target))
+      items = items.insert(owner, items.get(owner).unwrap_or([]).push((m, i)))
+      names = names.insert(owner, names.get(owner).unwrap_or([]).push(canonical(g, m, interface_name(i))))
     }
   }
-  out
+  (items, names)
 }
 
 pub fn arguments(t: TypeExpr) -> Array[TypeExpr] {
@@ -1657,7 +1669,9 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
+  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
+  let (implementations, interfaces) = implementation_tables(g)
+  g = Globals { implementations, interfaces, ..g }
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
   for m in 0..<count {

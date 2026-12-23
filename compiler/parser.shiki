@@ -18,6 +18,8 @@ struct Input {
   source: lexer.Source,
   ts: Array[Token],
   w: Array[String],
+  // Whether each token is an identifier that is not a reserved word.
+  names: Array[Bool],
   close: Array[Int],
   open: Array[Int],
   errors: Array[Diagnostic],
@@ -51,6 +53,8 @@ fn closer(w: String) -> String {
 fn prepare(l: Lexed) -> Input {
   let mut ts: Array[Token] = []
   let mut w: Array[String] = []
+  let reserved = lexer.reserved()
+  let mut names: Array[Bool] = []
   let mut close: Array[Int] = []
   let mut open: Array[Int] = []
   let mut stack: Array[Int] = []
@@ -75,6 +79,7 @@ fn prepare(l: Lexed) -> Input {
     let i = ts.len()
     ts = ts.push(t)
     w = w.push(s)
+    names = names.push(t.kind == Kind.Ident && !reserved.contains(s))
     close = close.push(i)
     open = open.push(i)
     if opening(s) || t.kind == Kind.FStart {
@@ -176,7 +181,7 @@ fn prepare(l: Lexed) -> Input {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  Input { concrete: true, source: l.source, ts, w, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
+  Input { concrete: true, source: l.source, ts, w, names, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
 }
 
 fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
@@ -441,7 +446,7 @@ fn failure(p: Input, i: Int, message: String) -> Node {
   Node { issue: Some(error(p.ts[i], message)), ..node(p, "Failure", i, i) }
 }
 
-fn ident(p: Input, i: Int) -> Bool { p.ts[i].kind == Kind.Ident && !lexer.is_reserved(p.w[i]) }
+fn ident(p: Input, i: Int) -> Bool { p.names[i] }
 
 // The matching closer, or the end of input for an unclosed opener. A
 // production that reaches the end then fails there, where the lexer has

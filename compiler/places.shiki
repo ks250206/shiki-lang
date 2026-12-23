@@ -18,9 +18,11 @@ import lexer
 import resolve
 import types.{Ty}
 
-fn is_map(tables: Map[Int, Ty], at: Span) -> Bool {
-  match tables.get(resolve.span_key(0, at.start, at.end)) { Some(Ty.TyMap(_, _)) => true, _ => false }
-}
+// The spans of one module that have a Map type. Every module reads the same
+// table of the whole program (ADR 0366).
+struct Tables { file: Int, maps: Set[Int] }
+
+fn is_map(tables: Tables, at: Span) -> Bool { tables.maps.contains(resolve.span_key(tables.file, at.start, at.end)) }
 
 fn source(input: Input, at: Span) -> String { arguments.render(input, at.start, at.end) }
 
@@ -41,7 +43,7 @@ fn path(arena: Array[ast.Expr], place: Int) -> (Int, Array[Int]) {
   (root, chain.iter().rev().collect())
 }
 
-fn assignment(input: Input, tables: Map[Int, Ty], arena: Array[ast.Expr], c: Array[Int], op: String, dots: Array[Span], prefix: String) -> Option[String] {
+fn assignment(input: Input, tables: Tables, arena: Array[ast.Expr], c: Array[Int], op: String, dots: Array[Span], prefix: String) -> Option[String] {
   let (root, steps) = path(arena, c[0])
   let keyed = fn(id: Int) { arena[id].kind == Syntax.PlaceIndex && is_map(tables, arena[arena[id].children[0]].span) }
   let receiver = ast.place_receiver(arena, c[0], c[1])
@@ -136,7 +138,7 @@ fn update_or(input: Input, arena: Array[ast.Expr], c: Array[Int], prefix: String
   out + map + ".__seed(" + key + ", " + value + ").update(" + key + ", " + source(input, arena[c[3]].span) + ") })"
 }
 
-fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: String) -> String {
+fn translate(text: String, md: resolve.Module, tables: Tables, prefix: String) -> String {
   let arena = md.program.arena
   let mut sites: Array[(Int, Int, Int)] = []
   for (i, e) in arena.iter().enumerate() {
@@ -153,10 +155,6 @@ fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: S
   }
   if sites.is_empty() {
     return text
-  }
-  let mut tables: Map[Int, Ty] = Map.new()
-  for (at, t) in checked.types {
-    if at.file == md.file { if let Ty.TyMap(_, _) = t { tables = tables.insert(resolve.span_key(0, at.start, at.end), t) } }
   }
   let l = lexer.lex(text)
   let dots = l.tokens.iter().filter(fn(t: lexer.Token) { t.kind == lexer.Kind.DotEq }).map(fn(t: lexer.Token) { Span { start: t.start, end: t.end } }).collect()
@@ -179,11 +177,15 @@ pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Ar
   let mut out = sources
   let mut prefix = "__shikiMap"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
+  let mut maps: Set[Int] = Set.new()
+  for (at, t) in checked.types {
+    if let Ty.TyMap(_, _) = t { maps = maps.insert(resolve.span_key(at.file, at.start, at.end)) }
+  }
   for md in checked.g.modules {
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, checked, prefix))
+        out[i] = (key, translate(text, md, Tables { file: md.file, maps }, prefix))
         break
       }
     }

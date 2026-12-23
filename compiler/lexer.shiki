@@ -124,14 +124,23 @@ pub const RESERVED: Array[String] = [
   "while",
 ]
 
+// Every use of a constant array builds it again, so one lookup binds it once,
+// and `reserved` serves a caller that tests every word of a source.
+pub fn reserved() -> Set[String] {
+  let mut words: Set[String] = Set.new()
+  for word in RESERVED { words = words.insert(word) }
+  words
+}
+
 pub fn is_reserved(word: String) -> Bool {
+  let words = RESERVED
   let mut lo = 0
-  let mut hi = RESERVED.len()
+  let mut hi = words.len()
   while lo < hi {
     let mid = (lo + hi) / 2
-    if word < RESERVED[mid] {
+    if word < words[mid] {
       hi = mid
-    } else if word > RESERVED[mid] {
+    } else if word > words[mid] {
       lo = mid + 1
     } else {
       return true

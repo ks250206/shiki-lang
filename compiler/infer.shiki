@@ -136,9 +136,11 @@ fn unify_in(st: St, expected: Ty, actual: Ty, s: Span, nested: Bool) -> Result[S
     },
     _ => (),
   }
+  // Nothing reads `st.inf` again, so its variables are bound in place.
+  let at = loc(st, s)
   match types.unify(st.inf, expected, actual) {
     Ok(inf) => Ok(St { inf, ..st }),
-    Err(m) => Err(fail(st, s, m.code, m.message)),
+    Err(m) => Err(resolve.problem(m.code, at, m.message)),
   }
 }
 
@@ -234,10 +236,13 @@ pub fn expect(st: St, id: Int, expected: Ty) -> Out {
   let st = match kind_of(st, id) { Some(ExprKind.Method(_)) if st.g.has_traits => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
   let (st, actual) = expr(st, id)?
   if actual != Ty.TyNever {
-    let st = match unify_at(st, expected, actual, st.arena[id].span) {
-      Ok(next) => next,
-      Err(p) => return recover(st, p),
-    }
+    let s = st.arena[id].span
+    let st = if st.lenient {
+      match unify_at(st, expected, actual, s) {
+        Ok(next) => next,
+        Err(p) => return recover(st, p),
+      }
+    } else { unify_at(st, expected, actual, s)? }
     return Ok((st, actual))
   }
   Ok((st, actual))
@@ -259,11 +264,17 @@ fn bind(st: St, n: Name, t: Ty, mutable: Bool) -> St {
   St { locals: st.locals.push(Local { name: n.text, ty: t, mutable, decl }), ..st }
 }
 
+// The number of locals in scope. As a call it only borrows `st`: a read of
+// `st.locals` in the block that binds the next name would share the array
+// with that binding, which then copies it (ADR 0366).
+fn depth(st: St) -> Int { st.locals.len() }
+
 fn find_local(st: St, name: String) -> Option[Int] {
-  let mut i = st.locals.len()
+  let locals = st.locals
+  let mut i = locals.len()
   while i > 0 {
     i -= 1
-    if st.locals[i].name == name {
+    if locals[i].name == name {
       return Some(i)
     }
   }
@@ -572,7 +583,9 @@ fn invalid(st: St, s: Span, op: String, t: Ty) -> Problem {
 fn unknown(st: St, n: Name) -> Problem { fail(st, n.span, "SHK-N001", "unknown name '" + display(n.text) + "'") }
 
 // `Globals::constructor`: the type that a variant builds and its fields.
-fn constructor(st: St, n: Name, count: Int) -> Result[(St, Ty, Array[Ty]), Problem] {
+// `value` selects the diagnostic of an expression, so its caller does not
+// have to keep `st` for one (ADR 0366).
+fn constructor(st: St, n: Name, count: Int, value: Bool) -> Result[(St, Ty, Array[Ty]), Problem] {
   let text = n.text
   if text == types.TUPLE {
     let mut st = st
@@ -601,7 +614,7 @@ fn constructor(st: St, n: Name, count: Int) -> Result[(St, Ty, Array[Ty]), Probl
       let fields = v.fields.iter().map(fn(f: Ty) { specialize(st, owner, f) }).collect()
       Ok((st, owner, fields))
     },
-    None => Err(unknown(st, n)),
+    None => Err(if value { unknown_name(st, n) } else { unknown(st, n) }),
   }
 }
 
@@ -817,10 +830,11 @@ fn unknown_name(st: St, n: Name) -> Problem {
 // Host intrinsics need not have Stage 2 signatures. Recover at the
 // smallest failing node so the surrounding lexical scope, calls and
 // object projections remain available to the source translators.
+// Continue from `st`, the state before the failure. Keeping that state makes
+// every array in it shared, so the first append afterwards copies the array.
+// Only lenient inference may hold it: a strict caller moves its state into
+// the step and returns the problem with `?` (ADR 0366).
 fn recover(st: St, p: Problem) -> Out {
-  if !st.lenient {
-    return Err(p)
-  }
   Ok(fresh(St { hint: None, problems: st.problems.push(p), ..st }))
 }
 
@@ -829,10 +843,12 @@ pub fn expr(st: St, id: Int) -> Out {
   let hint = st.hint
   let st = St { hint: None, ..st }
   let (st, t) = match e.kind {
-    Syntax.Expr(k) => match infer_kind(st, id, e, k, hint) {
-      Ok(pair) => pair,
-      Err(p) => return recover(st, p),
-    },
+    Syntax.Expr(k) => if st.lenient {
+      match infer_kind(st, id, e, k, hint) {
+        Ok(pair) => pair,
+        Err(p) => return recover(st, p),
+      }
+    } else { infer_kind(st, id, e, k, hint)? },
     _ => return Err(fail(st, e.span, "SHK-X000", "not an expression")),
   }
   // The checker rewrites `id[String]` to the instance, which keeps only
@@ -937,7 +953,9 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
     ExprKind.Field(n) => {
       let (st, owner, chain) = member_base(st, c[0])?
       let t = field_type(st, owner, n)?
-      Ok((field_reference(st, owner, loc(st, n.span), n.text, t), chained(st, t, chain)))
+      let result = chained(st, t, chain)
+      let at = loc(st, n.span)
+      Ok((field_reference(st, owner, at, n.text, t), result))
     },
     ExprKind.Index => index(st, c[0], c[1]),
     ExprKind.Array => array(st, c, hint, e.span),
@@ -1052,10 +1070,7 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
     },
     None => (),
   }
-  let (st, owner, fields) = match constructor(st, n, 0) {
-    Ok(found) => found,
-    Err(p) => return Err(unknown_name(st, n)),
-  }
+  let (st, owner, fields) = constructor(st, n, 0, true)?
   constructs(st, owner, n.span)?
   if fields.is_empty() {
     return Ok((st, owner))
@@ -1110,10 +1125,12 @@ fn bind_arguments(st: St, e: Expr, n: Name, home: Int, ps: Array[ast.Param], rec
     Some(pair) => pair,
     None => return apply(st, n, ty, args, true),
   }
-  let (next, result) = match apply(st, n, ty, ordered, true) {
-    Ok(pair) => pair,
-    Err(p) => recover(st, p)?,
-  }
+  let (next, result) = if st.lenient {
+    match apply(st, n, ty, ordered, true) {
+      Ok(pair) => pair,
+      Err(p) => recover(st, p)?,
+    }
+  } else { apply(st, n, ty, ordered, true)? }
   let mut defaults = plan.defaults
   let mut suffix = "()"
   if !actuals.is_empty() {
@@ -2052,10 +2069,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     },
     None => (),
   }
-  let (st, owner, fields) = match constructor(st, n, args.len()) {
-    Ok(found) => found,
-    Err(_) => return Err(unknown_name(st, n)),
-  }
+  let (st, owner, fields) = constructor(st, n, args.len(), true)?
   constructs(st, owner, n.span)?
   let signature = types.function(fields, owner)
   let st = adopted(st, signature, hint)
@@ -2142,16 +2156,26 @@ fn match_receiver(pattern: Ty, t: Ty, bound: Array[(String, Ty)]) -> Option[Arra
 }
 
 fn builtin_method(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
-  match builtin_method_with(st, receiver, name, None, Span { start: 0, end: 0 }) {
-    Ok(found) => found,
-    Err(_) => None,
+  match builtin_entry(st, receiver, name) {
+    Some((signature, bound)) => Some(instance_of(st, signature, bound)),
+    None => None,
+  }
+}
+
+// The signature that a lookup found, with fresh variables for the
+// parameters outside `bound`. No `bound` keeps the signature as it is.
+fn instance_of(st: St, signature: Ty, bound: Option[Array[(String, Ty)]]) -> (St, Ty) {
+  match bound {
+    Some(bound) => instantiate_builtin(st, signature, bound),
+    None => (st, signature),
   }
 }
 
 // A built-in method whose own type parameters, in the order its signature
 // introduces them, take the written types of `xs.map[String](f)` (ADR
-// 0169).
-fn builtin_method_with(st: St, receiver: Ty, name: String, explicit: Option[Array[TypeExpr]], site: Span) -> Result[Option[(St, Ty)], Problem] {
+// 0169). The lookup leaves the instance to its caller, which still needs
+// `st` when there is no such method.
+fn builtin_method_with(st: St, receiver: Ty, name: String, explicit: Option[Array[TypeExpr]], site: Span) -> Result[Option[(Ty, Option[Array[(String, Ty)]])], Problem] {
   let written = match explicit {
     Some(w) => w,
     None => return Ok(builtin_entry(st, receiver, name)),
@@ -2172,10 +2196,10 @@ fn builtin_method_with(st: St, receiver: Ty, name: String, explicit: Option[Arra
   let lowered = written_lowered(st, name, written)?
   let mut fixed = bound
   for i in 0..<own.len() { fixed = fixed.push((own[i], lowered[i])) }
-  Ok(Some(instantiate_builtin(st, b.signature, fixed)))
+  Ok(Some((b.signature, Some(fixed))))
 }
 
-fn builtin_entry(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
+fn builtin_entry(st: St, receiver: Ty, name: String) -> Option[(Ty, Option[Array[(String, Ty)]])] {
   match receiver {
     Ty.TyNamed("Soa", rows) if rows.len() == 1 => {
       let row = rows[0]
@@ -2189,12 +2213,12 @@ fn builtin_entry(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
         "to_array" => types.function([], Ty.TyArray(row)),
         _ => return None,
       }
-      return Some((st, sig))
+      return Some((sig, None))
     },
     _ => (),
   }
   match best_builtin(st, receiver, name) {
-    Some((b, bound)) => Some(instantiate_builtin(st, b.signature, bound)),
+    Some((b, bound)) => Some((b.signature, Some(bound))),
     None => None,
   }
 }
@@ -2417,15 +2441,13 @@ fn projection(st: St, t: Ty, interface: String, item: String) -> Result[Ty, Prob
     },
     _ => {
       let args = types.parts(t)
-      for home in 0..<st.g.modules.len() {
-        for i in st.g.modules[home].program.impls {
-          if resolve.canonical(st.g, home, resolve.interface_name(i)) != interface || resolve.canonical(st.g, home, resolve.head(i.target)) != trait_owner(t) { continue }
-          for (name, ty) in i.associated {
-            if name.text != item { continue }
-            let names = i.generics.iter().map(fn(p: ast.TypeParam) { p.name.text }).collect()
-            if names.len() == args.len() {
-              return Ok(types.substitute(resolve.lower(st.g, home, names, ty)?, names, args))
-            }
+      for (home, i) in resolve.implementations(st.g, trait_owner(t)) {
+        if resolve.canonical(st.g, home, resolve.interface_name(i)) != interface { continue }
+        for (name, ty) in i.associated {
+          if name.text != item { continue }
+          let names = i.generics.iter().map(fn(p: ast.TypeParam) { p.name.text }).collect()
+          if names.len() == args.len() {
+            return Ok(types.substitute(resolve.lower(st.g, home, names, ty)?, names, args))
           }
         }
       }
@@ -2818,24 +2840,22 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     let args = types.parts(t)
     let nominal = match t { Ty.TyNamed(_, _) => true, _ => false }
     if nominal || !args.is_empty() {
-      for m in 0..<st.g.modules.len() {
-        for i in st.g.modules[m].program.impls {
-          if resolve.canonical(st.g, m, resolve.head(i.target)) != q || resolve.canonical(st.g, m, resolve.interface_name(i)) != name { continue }
-          // Each recursive obligation is on a strictly smaller type argument.
-          let mut satisfied = true
-          for b in all_bounds(i.generics, i.bounds) {
-            for j in 0..<i.generics.len() {
-              if i.generics[j].name.text != b.param.text { continue }
-              if j >= args.len() || !implemented(st, args[j], resolve.canonical(st.g, m, resolve.head(b.bound))) {
-                satisfied = false
-                break
-              }
+      for (m, i) in resolve.implementations(st.g, q) {
+        if resolve.canonical(st.g, m, resolve.interface_name(i)) != name { continue }
+        // Each recursive obligation is on a strictly smaller type argument.
+        let mut satisfied = true
+        for b in all_bounds(i.generics, i.bounds) {
+          for j in 0..<i.generics.len() {
+            if i.generics[j].name.text != b.param.text { continue }
+            if j >= args.len() || !implemented(st, args[j], resolve.canonical(st.g, m, resolve.head(b.bound))) {
+              satisfied = false
+              break
             }
-            if !satisfied { break }
           }
-          if satisfied {
-            return true
-          }
+          if !satisfied { break }
+        }
+        if satisfied {
+          return true
         }
       }
       return false
@@ -2954,19 +2974,17 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
           let mut variants: Array[(String, FnSig)] = []
           let mut fitting: Array[(String, FnSig)] = []
           let mut results: Set[String] = Set.new()
-          for m in 0..<st.g.modules.len() {
-            for i in st.g.modules[m].program.impls {
-              if resolve.canonical(st.g, m, resolve.head(i.target)) != owner || resolve.canonical(st.g, m, resolve.interface_name(i)) != name { continue }
-              if owner == types.TUPLE && i.generics.len() != types.parts(t).len() { continue }
-              let key = resolve.member_key(st.g, m, i, n.text)
-              let candidate = match table.get(key) { Some(sig) => sig, None => continue }
-              let mut labels: Array[String] = []
-              for a in resolve.arguments(i.interface.unwrap()) { labels = labels.push(types.show(resolve.lower(st.g, m, resolve.generic_names(i.generics), a)?)) }
-              let label = if labels.is_empty() { name } else { name + "[" + labels.join(", ") + "]" }
-              variants = variants.push((label, candidate))
-              results = results.insert(types.show(candidate.result))
-              if hint == Some(candidate.result) { fitting = fitting.push((label, candidate)) }
-            }
+          for (m, i) in resolve.implementations(st.g, owner) {
+            if resolve.canonical(st.g, m, resolve.interface_name(i)) != name { continue }
+            if owner == types.TUPLE && i.generics.len() != types.parts(t).len() { continue }
+            let key = resolve.member_key(st.g, m, i, n.text)
+            let candidate = match table.get(key) { Some(sig) => sig, None => continue }
+            let mut labels: Array[String] = []
+            for a in resolve.arguments(i.interface.unwrap()) { labels = labels.push(types.show(resolve.lower(st.g, m, resolve.generic_names(i.generics), a)?)) }
+            let label = if labels.is_empty() { name } else { name + "[" + labels.join(", ") + "]" }
+            variants = variants.push((label, candidate))
+            results = results.insert(types.show(candidate.result))
+            if hint == Some(candidate.result) { fitting = fitting.push((label, candidate)) }
           }
           if fitting.len() == 1 { variants = fitting }
           if variants.len() > 1 {
@@ -3432,7 +3450,8 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     None => (),
   }
   match builtin_method_with(st, t, n.text, explicit, n.span)? {
-    Some((st, signature)) => {
+    Some((signature, bound)) => {
+      let (st, signature) = instance_of(st, signature, bound)
       let signature = eager_signature(t, n.text, signature)
       let st = match (signature, hint) {
         (Ty.TyFn(_, result, _), Some(target)) if n.text == "insert" && literal_target(st, target) => try_unify(st, target, result).0,
@@ -4324,20 +4343,18 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
   let interface = operator_name(op)
   if st.g.has_impls && interface != "" {
     let lhs = res(st, a)
-    for home in 0..<st.g.modules.len() {
-      for i in st.g.modules[home].program.impls {
-        if resolve.interface_name(i) != interface || resolve.canonical(st.g, home, resolve.head(i.target)) != trait_owner(lhs) { continue }
-        let names = resolve.generic_names(i.generics)
-        let values = types.parts(lhs)
-        if names.len() != values.len() { continue }
-        let args = resolve.arguments(i.interface.unwrap())
-        let rhs = if args.is_empty() { lhs } else { types.substitute(resolve.lower(st.g, home, names, args[0])?, names, values) }
-        if res(st, b) != rhs && !types.has_var(b) { continue }
-        let next = unify_at(st, rhs, b, st.arena[right].span)?
-        for (key, ty) in i.associated {
-          if key.text == "Output" {
-            return Ok((next, types.substitute(resolve.lower(st.g, home, names, ty)?, names, values)))
-          }
+    for (home, i) in resolve.implementations(st.g, trait_owner(lhs)) {
+      if resolve.interface_name(i) != interface { continue }
+      let names = resolve.generic_names(i.generics)
+      let values = types.parts(lhs)
+      if names.len() != values.len() { continue }
+      let args = resolve.arguments(i.interface.unwrap())
+      let rhs = if args.is_empty() { lhs } else { types.substitute(resolve.lower(st.g, home, names, args[0])?, names, values) }
+      if res(st, b) != rhs && !types.has_var(b) { continue }
+      let next = unify_at(st, rhs, b, st.arena[right].span)?
+      for (key, ty) in i.associated {
+        if key.text == "Output" {
+          return Ok((next, types.substitute(resolve.lower(st.g, home, names, ty)?, names, values)))
         }
       }
     }
@@ -4578,7 +4595,7 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
       return Err(fail(st, st.arena[c[1]].span, "SHK-T001", "cannot iterate over " + types.show(source) + hint))
     },
   }
-  let base = st.locals.len()
+  let base = depth(st)
   let st = bind_pattern(st, c[0], element)?
   let st = loop_spec(st, c, spec, 2)?
   let outer = st.loops
@@ -4590,18 +4607,16 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
 
 fn conversion(st: St, target: Ty, source: Ty, fallible: Bool) -> Bool {
   let name = if fallible { "TryFrom" } else { "From" }
-  for home in 0..<st.g.modules.len() {
-    for i in st.g.modules[home].program.impls {
-      if resolve.interface_name(i) != name || resolve.canonical(st.g, home, resolve.head(i.target)) != types.show(res(st, target)) { continue }
-      match i.interface {
-        Some(t) => match t.kind {
-          TypeKind.Named(_, args) if args.len() == 1 => if resolve.canonical(st.g, home, resolve.head(args[0])) == types.show(res(st, source)) {
-            return true
-          },
-          _ => (),
+  for (home, i) in resolve.implementations(st.g, types.show(res(st, target))) {
+    if resolve.interface_name(i) != name { continue }
+    match i.interface {
+      Some(t) => match t.kind {
+        TypeKind.Named(_, args) if args.len() == 1 => if resolve.canonical(st.g, home, resolve.head(args[0])) == types.show(res(st, source)) {
+          return true
         },
-        None => (),
-      }
+        _ => (),
+      },
+      None => (),
     }
   }
   false
@@ -4665,7 +4680,7 @@ fn unwrap_try(st: St, t: Ty, s: Span) -> Out {
 }
 
 fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeExpr]], result: Option[TypeExpr], row: ast.Effects, asynchronous: Bool, from_use: Bool, body: Int, hint: Option[Ty]) -> Out {
-  let base = st.locals.len()
+  let base = depth(st)
   let outer_closures = st.closures
   let mut st = St { closures: outer_closures.push(base), ..st }
   let context = match hint {
@@ -5032,7 +5047,7 @@ fn pattern(st: St, id: Int, t: Ty, names: Set[String]) -> Result[(St, Set[String
 }
 
 fn variant_pattern(st: St, n: Name, c: Array[Int], t: Ty, names: Set[String], s: Span) -> Result[(St, Set[String]), Problem] {
-  let (st, owner, params) = constructor(st, n, c.len())?
+  let (st, owner, params) = constructor(st, n, c.len(), false)?
   let st = unify_at(st, t, owner, s)?
   arity(st, n, params.len(), c.len())?
   let mut st = st
@@ -5122,8 +5137,9 @@ fn match_expr(st: St, value: Int, arms: Array[ast.Arm], hint: Option[Ty], s: Spa
   let mut st = st
   let mut bodies: Array[(Ty, Span)] = []
   let mut inferred: Option[Ty] = None
+  // Every arm leaves the locals as it found them.
+  let base = depth(st)
   for arm in arms {
-    let base = st.locals.len()
     st = bind_pattern(st, arm.pattern, t)?
     match arm.guard {
       Some(gid) => {
@@ -5418,17 +5434,19 @@ fn collection_index_assignment(st: St, target: Name, path: Array[Int], t: Ty) ->
 }
 
 fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
-  let base = st.locals.len()
+  let base = depth(st)
   let mut st = st
   let mut diverges = false
   let mut tail: Option[Int] = None
   for id in c {
     match st.arena[id].kind {
       Syntax.Stmt(stmt) => {
-        let (next, t) = match statement(st, id, stmt) {
-          Ok(pair) => pair,
-          Err(p) => recover(st, p)?,
-        }
+        let (next, t) = if st.lenient {
+          match statement(st, id, stmt) {
+            Ok(pair) => pair,
+            Err(p) => recover(st, p)?,
+          }
+        } else { statement(st, id, stmt)? }
         st = next
         diverges = diverges || t == Ty.TyNever
       },
@@ -5497,8 +5515,11 @@ fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
 }
 
 fn finish(st: St, sig: FnSig) -> Result[St, Problem] {
+  if !st.lenient {
+    return finish_checked(st, sig)
+  }
   match finish_checked(st, sig) {
-    Err(p) if st.lenient => Ok(St { problems: st.problems.push(p), ..st }),
+    Err(p) => Ok(St { problems: st.problems.push(p), ..st }),
     result => result,
   }
 }
@@ -5524,8 +5545,8 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
       return Err(fail(st, site, "SHK-T007", types.show(t) + " does not implement Send"))
     }
   }
-  let mut st = st
   let mut types_out = st.types
+  let mut st = St { types: Map.new(), ..st }
   let mut first: Option[Problem] = None
   for (l, t) in st.pending {
     let t = res(st, t)
@@ -5671,6 +5692,15 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   finish(st, sig)
 }
 
+// Strict inference needs no snapshot at every expression, and a body that it
+// accepts has no problem to report. Only a rejected body needs recovery.
+fn lenient_function(st: St, sig: FnSig) -> Result[St, Problem] {
+  match function(St { lenient: false, ..st }, sig) {
+    Ok(next) => Ok(St { lenient: true, ..next }),
+    Err(_) => function(st, sig),
+  }
+}
+
 // `reread` are the files whose check also depends on the body of a method.
 pub struct Checked { pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
@@ -5729,6 +5759,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
         }
       }
     }
+    let fixture = md.program.functions.iter().any(fn(h: ast.Function) { h.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "before_each" }) })
     for f in g.modules[m].program.functions {
       let signature = g.functions.get(prefix + f.signature.name.text).unwrap()
       if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" }) && (!signature.params.is_empty() || signature.result != Ty.TyUnit) {
@@ -5736,18 +5767,18 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
       }
       if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "test" && a.arguments.is_empty() }) {
         let valid = match signature.result { Ty.TyUnit | Ty.TyOption(Ty.TyUnit) | Ty.TyResult(Ty.TyUnit, _) => true, _ => false }
-        let fixture = md.program.functions.iter().any(fn(h: ast.Function) { h.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "before_each" }) })
         if !valid || (!fixture && !signature.params.is_empty()) {
           let detail = if signature.params.is_empty() { "this one returns " + types.show(signature.result) } else { "parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each" }
           return Err(resolve.problem("SHK-T002", signature.decl, "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; " + detail))
         }
       }
-      match function(st, signature) {
+      if !lenient {
+        st = function(st, signature)?
+        continue
+      }
+      match lenient_function(st, signature) {
         Ok(next) => { st = next },
         Err(p) => {
-          if !lenient {
-            return Err(p)
-          }
           st = host_calls(st, signature)
           problems = problems.push(p)
         },
@@ -5763,12 +5794,13 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
       }
       for f in i.methods {
         let signature = g.methods.get(owner).unwrap().get(resolve.member_key(g, m, i, f.signature.name.text)).unwrap()
-        match function(st, signature) {
+        if !lenient {
+          st = function(st, signature)?
+          continue
+        }
+        match lenient_function(st, signature) {
           Ok(next) => { st = next },
           Err(p) => {
-            if !lenient {
-              return Err(p)
-            }
             st = host_calls(st, signature)
             problems = problems.push(p)
           },
