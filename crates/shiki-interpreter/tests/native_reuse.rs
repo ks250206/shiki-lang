@@ -324,8 +324,8 @@ fn main() {
 }"#;
     let [off, on] = run("records_and_tuples_reuse_after_the_last_field", src, None);
     assert_eq!((on.reuse_hit_count, on.reuse_candidate_count), (22, 22));
-    // The array of the old record is unique in both runs: the token releases
-    // it, and without the pass the last field read does (#580).
+    // The array moves out of the state with or without reuse (#659), and the
+    // last field read releases the old record (#580).
     assert_eq!((off.cow_count, on.cow_count), (0, 0), "{on:?} {off:?}");
     assert_eq!(off.alloc_count - on.alloc_count, 22);
 }

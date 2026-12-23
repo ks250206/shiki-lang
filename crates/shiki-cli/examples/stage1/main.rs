@@ -96,12 +96,21 @@ fn build() {
         "-Copt-level=1",
         "-Ccodegen-units=64",
     ]);
-    for dir in dirs {
-        rustc.arg("-L").arg(dir);
+    // Every dependency adds a search path. In a deep checkout they exceed the
+    // 32 KiB command line of Windows, so pass them in an argument file.
+    let mut search = String::new();
+    for path in dirs
+        .iter()
+        .map(|dir| dir.to_str().expect("UTF-8 artifact path"))
+        .chain(linked_paths.iter().map(String::as_str))
+    {
+        search.push_str("-L\n");
+        search.push_str(path);
+        search.push('\n');
     }
-    for path in linked_paths {
-        rustc.arg("-L").arg(path);
-    }
+    let args = dir.path().join("search.args");
+    fs::write(&args, search).unwrap();
+    rustc.arg(format!("@{}", args.display()));
     let status = rustc
         .arg("--extern")
         .arg(format!("shiki_compiler={}", library.display()))

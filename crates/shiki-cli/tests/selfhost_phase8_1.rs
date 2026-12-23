@@ -63,6 +63,11 @@ fn all_five_features() {
                 "interpolation.shiki",
                 "{Ada} count=2 sum=7\nid=0007 hex=ff price=3.50\n",
             ),
+            (
+                "data.md",
+                "map-updates.shiki",
+                "(Map{\"pen\": 3}, Map{\"ink\": 1, \"pen\": 5})\n(Map{\"a\": [1, 3], \"b\": [2]}, Map{\"a\": 2, \"b\": 1})\n",
+            ),
         ] {
             let markdown = fs::read_to_string(docs.join(lang).join(page)).unwrap();
             let (_, body) = markdown

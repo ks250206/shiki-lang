@@ -27,8 +27,10 @@ assert snapshot == [0]
 
 The assignment checker handles mutability, field and element projections,
 and result type compatibility exactly as for `=`. The receiver is read as
-a value, and the completed result replaces the place. As with writing the
-expanded statement by hand, a computed index occurs in both places.
+a value, and the completed result replaces the place. The place is
+evaluated once, so a computed index runs once. (Originally it occurred in
+both places, as in the expanded statement;
+[ADR 0355](0355-map-element-update-syntax.md) changed this.)
 Earlier snapshots of arrays, maps, sets, strings and user records retain
 their contents. Any storage reuse must obey the existing uniqueness rules.
 

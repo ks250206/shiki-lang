@@ -189,6 +189,8 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 配列の `insert`、`remove_at`、`swap`、`fill`、`split_at`、`rotate_left`、`rotate_right`、`pop`、`is_sorted`、`flatten`、`Array.filled`、`Array.from_fn`、イテレータの `scan`、`cycle`、`flatten`、`unzip`、`collect_string`、`for_each`、`min_by`、`max_by`、集合演算、辞書の `get_or`、`update`、`upsert`、`merge`、`filter`、`map_values`、整数と浮動小数点数の補助メソッドと定数、`panic`、`todo`、`unreachable`（`SHK-R012`）、`String` と物理量の複合代入、即時に呼び出すコールバックのエフェクトは [ADR 0115](0115-collection-and-numeric-api-additions.md) に従う。ただし `Array.filled` と `Array.from_fn` の長さは 0〜16,777,216 とする（[ADR 0221](0221-larger-standard-library-limits.md)）。
 
+`Map` の要素を更新する代入 `m[k] = v`、`m[k] += v`、`m[k] .= f(x)` と、キーがなければ初期値に関数を適用する `Map.update_or` は [ADR 0355](0355-map-element-update-syntax.md) に従う。`m[k]` は代入の左辺にだけ書ける。
+
 ## フーリエ変換
 
 `F64` と `Array[F64]` の `grad` と `value_and_grad` は同型の入力から `F64` を返す純粋な関数を 1 回評価し、勾配または値と勾配の組を `Result` で返す。`F64.stop_gradient()` は値を変えずに依存を切る。自然指数関数 `exp`、自然対数 `ln`、双曲線正接 `tanh` を含む規則は [ADR 0024](0024-autodiff.md) に従う。

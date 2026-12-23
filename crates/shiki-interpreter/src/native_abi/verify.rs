@@ -404,6 +404,7 @@ pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) 
         return Err("function count");
     }
     reuse::verify_shapes(program, plan)?;
+    moves::verify_moves(program, plan)?;
     for (frame, func) in plan.functions.iter().zip(funcs) {
         if frame.declaration {
             continue;

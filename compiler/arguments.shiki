@@ -9,10 +9,16 @@ import infer
 import lexer
 import resolve
 
-struct Edit { at: Span, text: String }
-struct Input { source: lexer.Source, offsets: Map[Int, Int], edits: Array[Edit] }
+pub struct Edit { pub at: Span, pub text: String }
+pub struct Input { pub source: lexer.Source, pub offsets: Map[Int, Int], pub edits: Array[Edit] }
 
-fn render(input: Input, start: Int, end: Int) -> String {
+pub fn input(l: lexer.Lexed) -> Input {
+  let mut offsets: Map[Int, Int] = Map.new()
+  for (i, byte) in l.source.offsets.iter().enumerate() { offsets = offsets.insert(byte, i) }
+  Input { source: l.source, offsets, edits: [] }
+}
+
+pub fn render(input: Input, start: Int, end: Int) -> String {
   let mut out = ""
   let mut pos = start
   for edit in input.edits {
@@ -23,7 +29,7 @@ fn render(input: Input, start: Int, end: Int) -> String {
   out + lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(end).unwrap())
 }
 
-fn replace(input: Input, at: Span, text: String) -> Input {
+pub fn replace(input: Input, at: Span, text: String) -> Input {
   let mut edits: Array[Edit] = []
   for edit in input.edits {
     if edit.at.end <= at.start || edit.at.start >= at.end { edits = edits.push(edit) }
@@ -105,9 +111,7 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     return text
   }
   let l = lexer.lex(text)
-  let mut offsets: Map[Int, Int] = Map.new()
-  for (i, byte) in l.source.offsets.iter().enumerate() { offsets = offsets.insert(byte, i) }
-  let mut input = Input { source: l.source, offsets, edits: [] }
+  let mut input = input(l)
   for at in labels {
     if at.end <= text.byte_len() && at.start < at.end { input = replace(input, at, "") }
   }

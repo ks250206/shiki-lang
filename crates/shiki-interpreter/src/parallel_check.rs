@@ -1,10 +1,11 @@
-//! Additional post-inference checks for ADR 0327 on the frozen frontend.
+//! Additional post-inference checks for ADR 0327 and ADR 0355 on the frozen
+//! frontend.
 use crate::{Checked, Ty, parallel};
 use shiki_syntax::{Diagnostic, Expr, ExprKind, Fallible, Function, Program, Span, Statement};
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {
     let checked = crate::check::check(program)?;
-    if let Some(error) = checked.check_parallel_arrays().into_iter().next() {
+    if let Some(error) = checked.late_errors().into_iter().next() {
         return Err(error);
     }
     Ok(checked)
@@ -12,7 +13,7 @@ pub fn check(program: &Program) -> Fallible<Checked<'_>> {
 
 pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
     match crate::check::check(program) {
-        Ok(checked) => checked.check_parallel_arrays(),
+        Ok(checked) => checked.late_errors(),
         Err(_) => crate::check::diagnostics(program),
     }
 }
@@ -29,7 +30,7 @@ pub fn collect_diagnostics(mut program: Program) -> Vec<Diagnostic> {
 // same diagnostic-only program while its typing stubs are still installed.
 pub(crate) fn collect_in_place(program: &mut Program) -> Vec<Diagnostic> {
     let mut errors = match crate::check::check(program) {
-        Ok(checked) => return checked.check_parallel_arrays(),
+        Ok(checked) => return checked.late_errors(),
         Err(_) => crate::check::diagnostics(program),
     };
     let kernel = crate::ir::prelude::function("array_par_map");
@@ -86,7 +87,7 @@ pub(crate) fn collect_in_place(program: &mut Program) -> Vec<Diagnostic> {
         }
     }
     if skipped && let Ok(checked) = crate::check::check(program) {
-        errors.extend(checked.check_parallel_arrays());
+        errors.extend(checked.late_errors());
         errors.sort_by_key(|d| d.span);
         errors.dedup_by_key(|d| (d.span, d.code));
     }
@@ -188,6 +189,63 @@ impl Checked<'_> {
             }
         }
         false
+    }
+
+    fn late_errors(&self) -> Vec<Diagnostic> {
+        let mut errors = self.check_parallel_arrays();
+        errors.extend(self.map_helper_errors());
+        errors
+    }
+
+    /// Stage 2 spells the element updates of a Map with helper methods that
+    /// only this checker knows (ADR 0355). A program must not call them: some
+    /// skip a check that the rest of the update makes up for. Generated code
+    /// binds each key and value to a `__shikiMap` name, so accept that shape.
+    fn map_helper_errors(&self) -> Vec<Diagnostic> {
+        let generated = |name: &str| name.starts_with("__shikiMap");
+        let mut errors = vec![];
+        let p = self.program;
+        let defaults = p.traits.iter().chain(&p.templates);
+        for f in p
+            .functions
+            .iter()
+            .chain(p.impls.iter().flat_map(|i| &i.methods))
+            .chain(defaults.flat_map(|t| &t.defaults))
+        {
+            let mut bound = std::collections::HashSet::new();
+            f.body.any(&mut |e| {
+                match &e.kind {
+                    ExprKind::Block(statements, _) => {
+                        bound.extend(statements.iter().filter_map(|s| match s {
+                            Statement::Let { name, value, .. } if generated(&name.text) => {
+                                Some(value.span)
+                            }
+                            _ => None,
+                        }));
+                    }
+                    ExprKind::Method(receiver, name, args) => {
+                        let allowed = match name.text.as_str() {
+                            "__key" | "__value" => bound.contains(&e.span),
+                            "__entry" | "__seed" => matches!(
+                                args.first().map(|a| &a.kind),
+                                Some(ExprKind::Var(key)) if generated(&key.text)
+                            ),
+                            _ => true,
+                        };
+                        if !allowed && let Some(ty @ Ty::Map(..)) = self.types.get(&receiver.span) {
+                            errors.push(Diagnostic::new(
+                                "SHK-T001",
+                                p.origin(name.span),
+                                format!("no method '{}' on {ty}", name.text),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                false
+            });
+        }
+        errors
     }
 
     pub fn check_parallel_arrays(&self) -> Vec<Diagnostic> {

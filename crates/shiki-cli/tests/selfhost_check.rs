@@ -1994,16 +1994,25 @@ fn main() effects { Console } {
 }
 
 /// `compiler/signatures.shiki` lists the built-in method table of
-/// `shiki_interpreter::prelude::signatures`, entry for entry and in order.
+/// `shiki_interpreter::prelude::signatures`, entry for entry and in order,
+/// and the methods which only Stage 2 has: the checker of the seed is frozen.
 #[test]
 fn method_table_in_step() {
+    // ADR 0355. Stage 2 spells it with `upsert` and `update` for the host.
+    const STAGE2_ONLY: [(&str, &str); 1] =
+        [("Map[K, V].update_or", "fn(K, V, fn(V) -> V) -> Map[K, V]")];
     let source = std::fs::read_to_string(root().join("compiler/signatures.shiki")).unwrap();
     let listed = source
         .lines()
         .filter_map(|l| l.trim().strip_prefix('"')?.strip_suffix("\","))
         .map(|l| l.replace("\\\"", "\""))
         .collect::<Vec<_>>();
-    let expected = shiki_interpreter::prelude::signatures()
+    let mut table = shiki_interpreter::prelude::signatures();
+    for (name, signature) in STAGE2_ONLY {
+        let old = table.insert(name.into(), signature.into());
+        assert_eq!(old, None, "{name} is no longer limited to Stage 2");
+    }
+    let expected = table
         .into_iter()
         .map(|(name, signature)| format!("{name} => {signature}"))
         .collect::<Vec<_>>();

@@ -48,8 +48,9 @@ impl Route {
         step: &abi::Step,
     ) -> Option<Self> {
         use ir::intrinsic::Intrinsic::{CharFrom, ValueCmp, ValueEq};
-        // Only the generic operations keep or take a reuse token (#617).
-        if step.acquire.is_some() || step.consume.is_some() {
+        // Only the generic operations keep or take a reuse token (#617), or
+        // move a child out of its container (#659).
+        if step.acquire.is_some() || step.consume.is_some() || step.take {
             return None;
         }
         let d = i.result.id;

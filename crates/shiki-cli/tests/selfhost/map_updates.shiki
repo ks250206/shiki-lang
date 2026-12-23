@@ -1,0 +1,101 @@
+// Element updates of a Map (ADR 0355), alone and inside other places. Every
+// step keeps a copy, which must not change.
+struct Item { x: Int, tags: Array[String], m: Map[Int, Array[Int]] }
+struct Store { by: Map[Int, Item], rows: Array[Map[String, F64]], n: Int }
+
+fn side(n: Int) -> Int effects { Console } {
+  println(n)
+  n
+}
+
+fn count(words: Array[String]) -> Map[String, Int] {
+  let mut c: Map[String, Int] = Map.new()
+  for w in words {
+    if c.contains_key(w) { c[w] += 1 } else { c[w] = 1 }
+  }
+  c
+}
+
+fn stop(m: Map[Int, Int], k: Int) -> Option[Int] {
+  let mut m = m
+  m[1] = m.get(k)?
+  m[1] += m.get(k + 1)?
+  Some(m.len())
+}
+
+fn places() effects { Console } {
+  let mut g: Map[Int, Array[Int]] = Map.new()
+  for i in 0..<9 { g = g.update_or(i % 3, [], fn(a) { a.push(i) }) }
+  let whole = g
+  let child = g.get(1)
+  let see = fn() { g }
+  g[1] .= push(100)
+  g[2] = []
+  g[0][1] = 42
+  g[0][0] += 5
+  println((whole, child, see(), g))
+  let mut s = Store { by: Map.new(), rows: [Map.new()], n: 0 }
+  s.by[1] = Item { x: 1, tags: [], m: Map.new() }
+  let before = s
+  s.by[1].x = 250
+  s.by[1].x += 5
+  s.by[1].tags .= push("t")
+  s.by[1].m[4] = [1, 2]
+  let inner = s.by.get(1)
+  s.by[1].m[4][0] = 7
+  s.by[1].m[4] .= push(3).concat([8])
+  s.by[side(1)].m[side(4)][side(1)] *= side(10)
+  s.rows[0]["pi"] = 3.5
+  s.rows[0]["pi"] -= 1.0
+  println((before, inner))
+  println(s)
+}
+
+// The write goes to what the variable holds after the key and the right side.
+fn order() effects { Console } {
+  let mut r: Map[Int, Int] = Map.new()
+  r[1] = 1
+  r[2] = 2
+  let copy = r
+  r[1] = {
+    r[2] = 20
+    r[1] = 10
+    99
+  }
+  r[{
+    r[2] += 1
+    2
+  }] += 5
+  r[2] += {
+    r = copy
+    r[3] = 3
+    100
+  }
+  r[r.len()] += r.len() * r.get(3).unwrap()
+  println((r, copy))
+  let mut a = [1, 2, 3]
+  a[{
+    a[1] = 50
+    1
+  }] += 5
+  let kept = a
+  a[0] += {
+    a = [7, 8]
+    9
+  }
+  println((kept, a))
+}
+
+fn main() effects { Console } {
+  println(count(["a", "b", "a"]))
+  places()
+  order()
+  println((stop(Map.new().insert(5, 6), 1), stop(Map.new().insert(5, 6), 5), stop(Map.new().insert(5, 6).insert(6, 7), 5)))
+  let u: Map[Int, Int] = Map.new().insert(1, 1)
+  println((u.update_or(9, 1, fn(x) { x * 3 }), u.upsert(9, 1, fn(x) { x * 3 }), u.update_or(1, 5, fn(x) { x * 3 })))
+  let mut t: Map[(Int, Bool), Map[Char, String]] = Map.new()
+  t[(1, true)] = Map.new()
+  t[(1, true)]['c'] = "v" + (1 + 1).to_string()
+  t[(1, true)]['c'] += "!"
+  println(t)
+}

@@ -22,6 +22,38 @@ pub fn large_wasi_body(program: &shiki_syntax::Program) -> Option<shiki_syntax::
     program.functions.iter().find(large).map(|f| f.name.span)
 }
 
+// Only Stage 2 knows element updates of a Map (ADR 0355). Whether a place
+// names a Map needs types, so ask it about any indexed place. The source need
+// not mention the type: `xs.iter().counts()` makes a Map.
+fn updates_maps(text: &str, program: &shiki_syntax::Program) -> bool {
+    use shiki_syntax::{ExprKind, Place, Statement};
+    // The other names are helpers of the host. Only Stage 2 rewrites use them.
+    if ["update_or", "__key", "__value", "__entry", "__seed"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        return true;
+    }
+    let indexed = |e: &shiki_syntax::Expr| {
+        matches!(&e.kind, ExprKind::Block(statements, _) if statements.iter().any(|s| {
+            matches!(s, Statement::Assign(_, path, ..)
+                if path.iter().any(|p| matches!(p, Place::Index(_))))
+        }))
+    };
+    let defaults =
+        |t: &'_ shiki_syntax::Trait| t.defaults.iter().any(|f| f.body.any(&mut |e| indexed(e)));
+    program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .any(|f| f.body.any(&mut |e| indexed(e)))
+        || program
+            .traits
+            .iter()
+            .chain(&program.templates)
+            .any(defaults)
+}
+
 fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
     let mut args = args.take_while(|s| s != "--");
     args.any(|arg| arg == "--frontend") && args.next().as_deref() == Some("stage0")
@@ -118,7 +150,9 @@ pub fn prepare_host(
     use shiki_syntax::{Diagnostic, Span};
     let needed = primary() == "stage2"
         && files.iter().any(|(_, s)| {
-            s.contains("f\"") || s.contains("dyn") || shiki_syntax::parse_syntax(s).is_err()
+            s.contains("f\"")
+                || s.contains("dyn")
+                || shiki_syntax::parse_syntax(s).map_or(true, |p| updates_maps(s, &p))
         });
     if !needed {
         compiler_host::begin_preparation(Vec::new());
@@ -564,7 +598,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && !text.contains("dyn")
             && !text.contains("f\"")
             && !text.contains("import")
-            && shiki_syntax::parse_syntax(&text).is_ok()
+            && shiki_syntax::parse_syntax(&text).is_ok_and(|p| !updates_maps(&text, &p))
         {
             return None;
         }
@@ -612,6 +646,36 @@ mod tests {
             let (args, preflight) = route(&line).unwrap();
             assert!(!preflight, "{line}");
             assert_eq!(args[0], "build");
+        }
+    }
+
+    #[test]
+    fn map_element_updates_need_stage2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.shiki");
+        for (body, needed) in [
+            ("let mut m: Map[Int, Int] = Map.new(); m[1] = 2", true),
+            (
+                "let m: Map[Int, Int] = Map.new(); m.update_or(1, 2, fn(x) { x })",
+                true,
+            ),
+            ("let m: Map[Int, Int] = Map.new(); m.insert(1, 2)", false),
+            // Only types tell these from an array.
+            ("let mut a = [1]; a[0] = 2", true),
+            ("let mut c = [1].iter().counts(); c[1] += 1", true),
+            (
+                "let c = [1].iter().counts().update_or(2, 0, fn(n) { n + 1 })",
+                true,
+            ),
+            ("let mut a = [1]; a = a.push(2)", false),
+            ("let m: Map[Int, Int] = Map.new(); m.__seed(1, 2)", true),
+            ("let m: Map[Int, Int] = Map.new(); m.__key(1)", true),
+            ("let m: Map[Int, Int] = Map.new(); m.__value(1)", true),
+            ("let m: Map[Int, Int] = Map.new(); m.__entry(1)", true),
+        ] {
+            std::fs::write(&path, format!("fn main() {{ {body}; () }}")).unwrap();
+            let request = route(&format!("run {}", path.display()));
+            assert_eq!(request.is_some(), needed, "{body}");
         }
     }
 

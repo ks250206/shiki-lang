@@ -198,7 +198,7 @@ pub enum Op {
 }
 
 /// The scalar comparisons of [`Op::Compare`].
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Compare {
     Eq,
     Ne,

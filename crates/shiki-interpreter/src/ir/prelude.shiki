@@ -1084,6 +1084,20 @@ pub fn map_update[K, V](m: WgMap[K, V], k: K, f: fn(V) -> V) -> WgOr[WgMap[K, V]
 
 pub fn map_upsert[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V) -> WgOr[WgMap[K, V]] { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, v) } }
 
+pub fn map_update_or[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V) -> WgOr[WgMap[K, V]] { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, f(v)) } }
+
+// The entry that `m[k] += x` or `m[k] .= f()` changes. Only `m[k] = v` adds one.
+pub fn map_entry[K, V](o: Option[V], k: K) -> WgOr[V] {
+  match o { Some(x) => WgOk(x), None => WgFail("SHK-R007 key " + intrinsic_value_text(k) + " not found in Map") }
+}
+
+// The host spells the parts of an element update as methods.
+pub fn map___key[K, V](_m: WgMap[K, V], k: K) -> K { k }
+
+pub fn map___value[K, V](_m: WgMap[K, V], v: V) -> V { v }
+
+pub fn map___entry[K, V](m: WgMap[K, V], k: K) -> WgOr[V] { map_entry(map_get(m, k), k) }
+
 pub fn map_merge[K, V](m: WgMap[K, V], other: WgMap[K, V]) -> WgMap[K, V] {
   let mut out = m
   for (k, v) in map_items(other) { out = map_put(out, k, v) }
@@ -2286,9 +2300,12 @@ pub fn int_wrapping_mul(a: Int, b: Int) -> Int {
 }
 
 pub fn array_swap[T](xs: Array[T], i: Int, j: Int) -> Array[T] {
+  // Read both elements first: `xs` is then dead and `out` can own its buffer.
+  let a = xs[i]
+  let b = xs[j]
   let mut out = xs
-  out[i] = xs[j]
-  out[j] = xs[i]
+  out[i] = b
+  out[j] = a
   out
 }
 

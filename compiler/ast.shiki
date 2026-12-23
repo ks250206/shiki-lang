@@ -222,6 +222,24 @@ pub enum ExprKind {
   Perform(Name), Handle(Name), MacroCall(Name), Index, Try, Array, Tuple, Block, If, Match(Array[Arm]), Closure(Array[Name], Array[Option[TypeExpr]], Option[TypeExpr], Effects, Bool, Bool), Return, Break, Continue, While(LoopSpec), For(LoopSpec), Loop(LoopSpec),
   Record(RecordKind, Array[TypeExpr], Name, Array[String]), Comptime, Quantifier(Bool, Name, TypeExpr), LabeledExit(String, String),
 }
+// `p .= f(x)` assigns `p.f(x)`. The parser reads the place once more for this
+// receiver: the innermost first child of `rhs`, and the only node of a right
+// side that starts where the place does.
+pub fn place_receiver(arena: Array[Expr], place: Int, rhs: Int) -> Option[Int] {
+  let start = arena[place].span.start
+  let mut id = rhs
+  loop {
+    let c = arena[id].children
+    if c.is_empty() {
+      return None
+    }
+    if arena[c[0]].span.start == start {
+      return Some(id)
+    }
+    id = c[0]
+  }
+}
+
 pub enum Syntax { PlaceField(Name), PlaceIndex, Expr(ExprKind), Stmt(Statement), Pat(Pattern), Annotation(TypeExpr) }
 pub struct Expr { pub span: Span, pub kind: Syntax, pub children: Array[Int] }
 pub struct BitSlot { pub name: String, pub width: Int, pub shift: Int }

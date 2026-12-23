@@ -61,6 +61,9 @@ pub struct Step {
     pub last_projection: bool,
     // Other operands whose last use on any edge is this borrow.
     pub last_borrows: Vec<ValueId>,
+    /// Move the child out of a uniquely owned source. No later step, exit or
+    /// handler reads the hole that this leaves (see [`super::plan_moves`]).
+    pub take: bool,
     pub(super) operands: Vec<ValueId>,
     pub args: Vec<Action>,
     pub failure: Vec<Action>,
@@ -444,6 +447,7 @@ fn block(
             .collect();
         last_borrows.dedup();
         steps.push(Step {
+            take: false,
             acquire: None,
             consume: None,
             call_reasons: vec![],

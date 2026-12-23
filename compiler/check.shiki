@@ -12,6 +12,7 @@ import arguments
 import ast
 import lexer
 import parser
+import places
 import upcast
 import types
 import resolve
@@ -139,10 +140,14 @@ pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)
     }
   }
   let bound = arguments.normalize(files, c)
-  if bound == files {
-    return (project(files, c), problems)
+  let checked = if bound == files { c } else {
+    match check_lenient(bound) { Ok((checked, _)) => checked, Err(_) => return (bound, problems) }
   }
-  match check_lenient(bound) { Ok((checked, _)) => (project(bound, checked), problems), Err(_) => (bound, problems) }
+  let projected = project(bound, checked)
+  if projected == bound {
+    return (places.normalize(bound, checked), problems)
+  }
+  match check_lenient(projected) { Ok((checked, _)) => (places.normalize(projected, checked), problems), Err(_) => (projected, problems) }
 }
 
 // Best-effort body inference for host translation and differential tests.
