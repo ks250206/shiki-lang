@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  defer { println("last") }
+  let xs = [1, 2]
+  for i in 0..<3 {
+    defer { println(xs[i]) }
+    println(i) }
+}

@@ -396,20 +396,11 @@ fn intersect(idom: Array[Int], number: Array[Int], x: Int, y: Int) -> Int {
   a
 }
 
-// Immediate dominators by the Cooper-Harvey-Kennedy iteration; -1 marks an
-// unreachable block.
-pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
-  let n = succ.len()
+// The blocks that the entry reaches, each after its successors in the
+// depth-first tree.
+pub fn postorder(succ: Array[Array[Int]]) -> Array[Int] {
   let mut seen: Array[Bool] = []
-  let mut number: Array[Int] = []
-  let mut idom: Array[Int] = []
-  let mut preds: Array[Array[Int]] = []
-  for _ in 0..<n {
-    seen = seen.push(false)
-    number = number.push(-1)
-    idom = idom.push(-1)
-    preds = preds.push([])
-  }
+  for _ in succ { seen = seen.push(false) }
   let mut post: Array[Int] = []
   let mut stack: Array[(Int, Int)] = [(0, 0)]
   seen[0] = true
@@ -428,6 +419,22 @@ pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
       stack = stack[0..<top]
     }
   }
+  post
+}
+
+// Immediate dominators by the Cooper-Harvey-Kennedy iteration; -1 marks an
+// unreachable block.
+pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
+  let n = succ.len()
+  let mut number: Array[Int] = []
+  let mut idom: Array[Int] = []
+  let mut preds: Array[Array[Int]] = []
+  for _ in 0..<n {
+    number = number.push(-1)
+    idom = idom.push(-1)
+    preds = preds.push([])
+  }
+  let post = postorder(succ)
   for i in 0..<post.len() { number[post[i]] = i }
   for b in 0..<n {
     for c in succ[b] { preds[c] = preds[c].push(b) }
@@ -455,7 +462,7 @@ pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
   idom
 }
 
-fn dominates(idom: Array[Int], a: Int, b: Int) -> Bool {
+pub fn dominates(idom: Array[Int], a: Int, b: Int) -> Bool {
   if idom[b] < 0 {
     return true
   }

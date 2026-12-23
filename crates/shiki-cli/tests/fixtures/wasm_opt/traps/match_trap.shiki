@@ -1,0 +1,7 @@
+enum E { A(Int), B(Array[Int]), C }
+fn v(e: E, i: Int) -> Int { match e { A(n) => n / i, B(xs) => xs[i], C => 7 } }
+fn main() effects { Console } {
+  for i in 0..<4 {
+    for e in [E.C, E.B([5, 6]), E.A(3 - i)] { println(v(e, i)) }
+  }
+}

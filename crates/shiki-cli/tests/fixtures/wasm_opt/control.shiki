@@ -1,0 +1,91 @@
+// Control flow, traps that are caught by cleanup, and the order of effects
+// (#652).
+enum Shape { Dot, Line(Int), Box(Int, Int), Many(Array[Int]) }
+
+fn area(s: Shape) -> Int {
+  match s {
+    Dot => 0,
+    Line(n) if n > 10 => n * 100,
+    Line(n) => n,
+    Box(w, h) => w * h,
+    Many(xs) => { let mut t = 0
+      for x in xs { t += x }
+      t
+    },
+  }
+}
+fn found(grid: Array[Array[Int]], want: Int) -> (Int, Int) {
+  for r in 0..<grid.len() {
+    for c in 0..<grid[r].len() {
+      if grid[r][c] == want { return (r, c) }
+      if grid[r][c] < 0 { break }
+    }
+  }
+  (-1, -1)
+}
+fn collatz(n: Int) -> Int {
+  let mut x = n
+  let mut steps = 0
+  while x != 1 {
+    if x % 2 == 0 { x = x / 2 } else { x = 3 * x + 1 }
+    steps += 1
+    if steps > 1000 { break }
+  }
+  steps
+}
+fn say(what: String, value: Int) -> Int effects { Console } {
+  println(what)
+  value
+}
+fn order() -> Int effects { Console } {
+  let mut total = 0
+  for i in 0..<3 {
+    defer { println(f"defer {i}") }
+    if i == 1 { continue }
+    total += say(f"left {i}", i) - say(f"right {i}", 1) * say(f"last {i}", 2)
+  }
+  total
+}
+fn guarded(n: Int) -> Result[Int, String] effects { Console } {
+  defer { println(f"closed {n}") }
+  errdefer { println(f"undone {n}") }
+  let mut left = n
+  while true {
+    defer { println(f"step {left}") }
+    if left == 0 { return Err("empty") }
+    if left % 4 == 3 { return Ok(left) }
+    left -= 1
+  }
+  Ok(0)
+}
+fn ladder(n: Int) -> String {
+  if n < 0 { "negative" } else if n == 0 { "zero" } else if n < 10 && n % 2 == 1 { "odd digit" } else if n < 10 || n == 50 { "even digit or 50" } else { "large" }
+}
+fn even(n: Int) -> Bool { if n == 0 { true } else { odd(n - 1) } }
+fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n - 1) } }
+fn mixed(a: Int, b: Int) -> Int { (a + 1) * (b - 1) / 7 % 5 + a * 3 - (a * b) }
+
+// Calls through a trait object reach a declaration, which has no blocks.
+trait Sized { fn size(self: Self) -> Int }
+struct Pair { x: Int, y: Int }
+impl Sized for Pair { fn size(self: Self) -> Int { self.x + self.y } }
+impl Sized for Shape { fn size(self: Self) -> Int { area(self) } }
+fn total(xs: Array[dyn Sized]) -> Int {
+  let mut t = 0
+  for x in xs { t += x.size() }
+  t
+}
+
+fn main() effects { Console } {
+  for s in [Shape.Dot, Shape.Line(4), Shape.Line(11), Shape.Box(3, 4), Shape.Many([1, 2, 3])] { println(area(s)) }
+  let grid = [[1, 2], [3, -1, 9], [4, 9]]
+  println((found(grid, 9), found(grid, 4), found(grid, 77)))
+  println((collatz(27), collatz(1), collatz(97)))
+  println(order())
+  println((guarded(2), guarded(5), guarded(0)))
+  for n in [-3, 0, 7, 8, 50, 51] { println(ladder(n)) }
+  println((even(1001), odd(1001)))
+  println((mixed(12, 5), mixed(-12, 40), mixed(3000000000, 2)))
+  println((4611686018427387904 * -2, 3037000499 * 3037000499, -1 * 5, 65536 * 65536))
+  println(total([Pair { x: 3, y: 4 }, Shape.Box(5, 6)]))
+}

@@ -395,43 +395,20 @@ fn native_rejects_loop_contracts() {
     }
 }
 
-/// Programs that make more closures than ADR 0283 allows, because each step of
-/// an iterator makes some. The interpreter runs them in its legacy evaluator,
-/// which has no such limit. Each runs here with one edit that makes fewer, and
-/// stops at the limit without it.
+/// Long traversals that stopped at the closure limit of ADR 0283 while each
+/// step of an iterator made closures. Since ADR 0372 only a stage makes one.
 #[test]
-fn programs_over_the_closure_budget() {
+fn long_traversals_stay_within_the_closure_budget() {
     if !available() {
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let rows = ("let n = 20000\n", "let n = 1000\n");
-    for (name, (from, to)) in [
-        ("benchmarks/data/group_counts.shiki", rows),
-        ("benchmarks/data/nullable_rates.shiki", rows),
-        (
-            "tests/conformance/crypto.shiki",
-            ("aad, seq(6552", "aad, Array.filled(6552"),
-        ),
-        (
-            "tests/conformance/js-std-additions.shiki",
-            (
-                "for (i, b) in back.iter().enumerate() { sum",
-                "for i in 0..<back.len() { let b = back[i]\n sum",
-            ),
-        ),
+    for name in [
+        "benchmarks/data/group_counts.shiki",
+        "benchmarks/data/nullable_rates.shiki",
+        "tests/conformance/crypto.shiki",
+        "tests/conformance/js-std-additions.shiki",
     ] {
-        let source = fs::read_to_string(root().join(name)).unwrap();
-        assert!(source.contains(from), "{name}");
-        let path = tmp.path().join("program.shiki");
-        fs::write(&path, &source).unwrap();
-        let out = run(&path, "wasm-gc");
-        assert!(
-            text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
-            "{name}: {out:?}"
-        );
-        fs::write(&path, source.replace(from, to)).unwrap();
-        parity(&path, 0);
+        parity(&root().join(name), 0);
     }
 }
 

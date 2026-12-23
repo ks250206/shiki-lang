@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let mut i = 2
+  while i < 3 { println(xs[i])
+    i = i - 1 }
+}

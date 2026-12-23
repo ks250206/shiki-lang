@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  for i in 0..<4 { defer { println(i) }
+    assert i * i < 5 }
+}

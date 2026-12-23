@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let mut xs = [1, 2, 3]
+  for i in 0..<5 { println(xs)
+    xs[i] = i * 10 }
+}

@@ -13,6 +13,7 @@ module wasmgc
 
 import ir
 import core_opt
+import wasm_opt
 import dump
 import verify
 import wasi_host
@@ -668,6 +669,7 @@ pub struct Helper {
 }
 
 pub struct Extra {
+  pub tune: wasm_opt.Tuning,
   pub library: Bool,
   pub wasi: Bool,
   pub syscalls: Array[String],
@@ -713,7 +715,20 @@ struct Body {
   refs: Array[Bool],
   handler: Bool,
   out: Array[Int],
+  notes: Notes,
 }
+
+// What the analyses of ADR 0372 found in the function. Empty without them.
+struct Notes {
+  // Literals that are repeated instead of kept in a local.
+  literals: Map[Int, ir.Literal],
+  constants: Map[Int, Int],
+  proven: Set[Int],
+  // The growing buffer of an array value: the first of its four locals.
+  webs: Map[Int, Int],
+}
+
+fn no_notes() -> Notes { Notes { literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new() } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -745,7 +760,27 @@ fn local_ty(b: Body, x: Int) -> ir.Ty {
 }
 
 fn get(b: Body, x: Int) -> Body {
+  if let Some(l) = b.notes.literals.get(x) {
+    return put(b, [literal(l)])
+  }
+  if let Some(w) = b.notes.webs.get(x) {
+    // The value leaves its web: give it an array of its exact length. The
+    // buffer is shared from now on.
+    let (next, exact) = buffer_helper(b, local_ty(b, x), false)
+    let trimmed = put(lget(next, w), [raw_get(w + 1), call(exact), lset(w), i32c(0), lset(w + 2)])
+    return lget(trimmed, w)
+  }
   lget(b, slot(b, x))
+}
+
+fn literal(l: ir.Literal) -> Array[Int] {
+  match l {
+    ir.Literal.Unit => i32c(0),
+    ir.Literal.Bool(x) => i32c(if x { 1 } else { 0 }),
+    ir.Literal.Int(n) => i64c(n),
+    ir.Literal.F64(bits) => [0x44].concat(le64(bits)),
+    ir.Literal.Char(c) => i32c(c),
+  }
 }
 
 fn idx(b: Body, x: Int) -> Int {
@@ -782,19 +817,29 @@ fn push_wide(b: Body, x: Int) -> Body {
 }
 
 fn edge(start: Body, e: ir.Edge, depth: Int) -> Body {
+  let b = moves(start, e)
+  let extra = if b.handler { 2 } else { 0 }
+  put(b, [i32c(e.target), lset(b.pc), br(depth + extra)])
+}
+
+// Pass the arguments of an edge, after any payload already on the stack.
+fn moves(start: Body, e: ir.Edge) -> Body {
   let mut b = start
-  // Keep every source on the operand stack until the last read.
-  for x in e.args {
-    b = get(b, x)
-  }
   let params = b.f.blocks[e.target].params
+  let payload = params.len() - e.args.len()
+  // A web stays in its buffer.
+  let stays = fn(k: Int) -> Bool { k >= payload && b.notes.webs.contains_key(params[k].id) && b.notes.webs.get(params[k].id) == b.notes.webs.get(e.args[k - payload]) }
+  // Keep every source on the operand stack until the last read.
+  for (k, x) in e.args.iter().enumerate() {
+    if !stays(k + payload) { b = get(b, x) }
+  }
   let mut k = params.len()
   while k > 0 {
     k -= 1
-    b = put(b, [lset(slot(b, params[k].id))])
+    if stays(k) { continue }
+    b = match b.notes.webs.get(params[k].id) { Some(w) => adopt(b, w, params[k].ty), None => put(b, [lset(slot(b, params[k].id))]), }
   }
-  let extra = if b.handler { 2 } else { 0 }
-  put(b, [i32c(e.target), lset(b.pc), br(depth + extra)])
+  b
 }
 
 fn has_depth(t: ir.Ty) -> Bool {
@@ -1145,15 +1190,16 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       return Ok(done)
     }
   }
+  if b.notes.proven.contains(d.id) {
+    match o {
+      ir.Op.CheckedAdd(x, y) => return Ok(put(get(get(b, x), y), [I64_ADD])),
+      ir.Op.CheckedSub(x, y) => return Ok(put(get(get(b, x), y), [I64_SUB])),
+      _ => {},
+    }
+  }
   match o {
     ir.Op.Literal(l) => {
-      b = put(b, [match l {
-        ir.Literal.Unit => i32c(0),
-        ir.Literal.Bool(x) => i32c(if x { 1 } else { 0 }),
-        ir.Literal.Int(n) => i64c(n),
-        ir.Literal.F64(bits) => [0x44].concat(le64(bits)),
-        ir.Literal.Char(c) => i32c(c),
-      }])
+      b = put(b, [literal(l)])
     },
     ir.Op.Not(x) => {
       b = put(get(b, x), [I32_EQZ])
@@ -1177,6 +1223,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.CheckedSub(x, y) => {
       b = checked_add_sub(b, x, y, false, span)
+    },
+    ir.Op.CheckedMul(x, y) if b.x.tune.scalars => {
+      b = checked_mul(b, x, y, span)
     },
     ir.Op.CheckedMul(x, y) => {
       // Avoid a trapping division in the inverse check, even when the
@@ -2084,6 +2133,7 @@ const I64_LT_U: Array[Int] = [0x54]
 const I64_AND: Array[Int] = [0x83]
 const I64_SHL: Array[Int] = [0x86]
 const I64_SHR_U: Array[Int] = [0x88]
+const I64_OR: Array[Int] = [0x84]
 
 fn fixed_word(width: String, op: String, fail: Array[Int]) -> Array[Int] {
   let signed = width.starts_with("I")
@@ -2332,6 +2382,17 @@ fn unsigned_decimal(t: Int) -> Array[Int] {
 fn checked_add_sub(start: Body, x: Int, y: Int, add: Bool, span: ir.Span) -> Body {
   // Signed overflow iff the result crossed x in the wrong direction.
   let calc = if add { I64_ADD } else { I64_SUB }
+  if start.notes.constants.contains_key(x) && add && !start.notes.constants.contains_key(y) {
+    return checked_add_sub(start, y, x, add, span)
+  }
+  if let Some(c) = start.notes.constants.get(y) {
+    let sum = put(get(get(start, x), y), [calc])
+    if c == 0 {
+      return sum
+    }
+    let b = guard(put(get(sum, x), [if add == (c > 0) { I64_LT_S } else { I64_GT_S }]), span)
+    return put(get(get(b, x), y), [calc])
+  }
   let mut b = put(get(get(start, x), y), [calc])
   b = put(get(b, x), [if add { I64_LT_S } else { I64_GT_S }])
   b = put(get(b, y), [i64c(0), I64_LT_S, I32_NE])
@@ -2339,7 +2400,51 @@ fn checked_add_sub(start: Body, x: Int, y: Int, add: Bool, span: ir.Span) -> Bod
   put(get(get(b, x), y), [calc])
 }
 
+// A constant factor needs one comparison. Otherwise two factors of at most 32
+// bits skip the division of the general check.
+fn checked_mul(start: Body, x: Int, y: Int, span: ir.Span) -> Body {
+  if start.notes.constants.contains_key(x) && !start.notes.constants.contains_key(y) {
+    return checked_mul(start, y, x, span)
+  }
+  let mut b = start
+  match b.notes.constants.get(y) {
+    Some(0) | Some(1) => {},
+    Some(-1) => {
+      b = guard(put(get(b, x), [i64c(MIN), I64_EQ]), span)
+    },
+    Some(c) => {
+      let low = if c > 0 { MIN / c } else { Int.MAX / c }
+      let high = if c > 0 { Int.MAX / c } else { MIN / c }
+      b = guard(put(get(b, x), [i64c(low), I64_SUB, i64c(high - low), I64_GT_U]), span)
+    },
+    None => {
+      let mut id = b.x.named.get("int.mul_overflows").unwrap_or(-1)
+      if id < 0 {
+        let m = raw_get(0)
+        let n = raw_get(1)
+        let code = flat([n, i64c(-1), I64_EQ, IF_I32, m, i64c(MIN), I64_EQ, ELSE,
+          n, I64_EQZ, IF_I32, i32c(0), ELSE, m, n, I64_MUL, n, I64_DIV_S, m, I64_NE, END, END, END])
+        let (x1, sig) = add_type(b.x, func_type([Val.I64, Val.I64], [Val.I32]))
+        let (x2, helper) = add_helper(x1, sig, [], code)
+        id = helper
+        b = Body { x: Extra { named: x2.named.insert("int.mul_overflows", id), ..x2 }, ..b }
+      }
+      let bias = i64c(2147483648)
+      b = put(get(put(get(b, x), [bias, I64_ADD]), y), [bias, I64_ADD, I64_OR, i64c(32), I64_SHR_U, I64_EQZ, I32_EQZ, IF])
+      b = put(get(get(b, x), y), [call(id)])
+      b = put(guard(b, span), [END])
+    },
+  }
+  put(get(get(b, x), y), [I64_MUL])
+}
+
 fn checked_div_rem(start: Body, x: Int, y: Int, div: Bool, span: ir.Span) -> Body {
+  if let Some(c) = start.notes.constants.get(y) {
+    if c != 0 {
+      let b = if c == -1 { guard(put(get(start, x), [i64c(MIN), I64_EQ]), span) } else { start }
+      return put(get(get(b, x), y), [if div { I64_DIV_S } else { I64_REM_S }])
+    }
+  }
   let mut b = put(get(start, y), [I64_EQZ, IF])
   b = trap(b, span, "SHK-R002", "division by zero")
   b = put(get(put(b, [END]), x), [i64c(MIN), I64_EQ])
@@ -2367,6 +2472,9 @@ fn is_text(b: Body, x: Int) -> Bool {
 }
 
 fn data_of(b: Body, x: Int) -> Body {
+  if let Some(w) = b.notes.webs.get(x) {
+    return lget(b, w)
+  }
   let got = get(b, x)
   if is_view(b, x) { put(got, [read(idx(b, x), 0)]) } else { got }
 }
@@ -2376,6 +2484,9 @@ fn start_of(b: Body, x: Int) -> Body {
 }
 
 fn len_of(b: Body, x: Int) -> Body {
+  if let Some(w) = b.notes.webs.get(x) {
+    return put(b, [raw_get(w + 1)])
+  }
   let got = get(b, x)
   if is_view(b, x) { put(got, [read(idx(b, x), 2)]) } else if pairs(b.p, local_ty(b, x)) {
     put(got, [ARRAY_LEN, i32c(1), [0x76]])
@@ -2529,7 +2640,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       b = put(len_of(b, x), [I64_EXTEND_U])
     },
     ir.Op.Index(x, i) => {
-      b = bounds(b, x, i, None, span)
+      if is_text(b, x) || !b.notes.proven.contains(d.id) { b = bounds(b, x, i, None, span) }
       b = start_of(data_of(b, x), x)
       let t = index_of(b.t, ir.Ty.Array(d.ty))
       if pair(b.p, d.ty) {
@@ -2544,6 +2655,8 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
     },
     ir.Op.View(source, lo, hi) => {
       let t = index_of(b.t, d.ty)
+      // A view keeps the array, so it must not see later growth.
+      if b.notes.webs.contains_key(source) { b = put(get(b, source), [DROP]) }
       b = data_of(bounds(b, source, lo, Some(hi), span), source)
       b = lget(lget(lget(b, b.pc + 3), b.pc + 4), b.pc + 3)
       b = put(b, [I32_SUB, struct_new(t)])
@@ -2589,6 +2702,117 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
     b = lget(put(b2, [lset(dst)]), dst)
     b = check_depth(put(b, [call(depth)]), span)
     b = lget(b, dst)
+  }
+  b
+}
+
+// ---- growing buffers (ADR 0372) ------------------------------------------------
+// A web of `wasm_opt.growth` lives in four locals: the buffer, the length in
+// use, whether only the web refers to the buffer, and an upper bound of the
+// value depth or -1. A buffer that others can see is always full, so `push`
+// allocates before it writes. Spare room doubles, but only from the second
+// operation without a reader in between: a loop that reads the whole array
+// after each `push` allocates as before.
+
+// `exact(buffer, length)` or `grow(buffer, length, needed, owned)`.
+fn buffer_helper(b: Body, ty: ir.Ty, grow: Bool) -> (Body, Int) {
+  let name = (if grow { "buffer.grow " } else { "buffer.exact " }) + key(ty)
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let t = index_of(b.t, ty)
+  let v = value_of(b.t, ty)
+  let lanes = if pairs(b.p, ty) { i32c(1).concat([0x74]) } else { [] }
+  let array = raw_get(if grow { 4 } else { 2 })
+  let size = raw_get(if grow { 5 } else { 1 })
+  let copy = flat([size, lanes, array_new_default(t), ltee(if grow { 4 } else { 2 }), i32c(0), raw_get(0), i32c(0), raw_get(1), lanes, copy_elements(b, t), array, AS_NON_NULL, END])
+  let (params, code) = if grow {
+    let least = fn(a: Array[Int], c: Array[Int], test: Array[Int]) -> Array[Int] { flat([a, c, a, c, test, SELECT]) }
+    let step = least(least(raw_get(1), i32c(8), I32_GT_U), i32c(1048576), I32_LT_U)
+    // Spare room never passes the longest array of the language.
+    let ceiling = least(raw_get(2), i32c(16777216), I32_GT_U)
+    let room = flat([raw_get(1), step, I32_ADD, lset(5), least(raw_get(5), ceiling, I32_LT_U), lset(5), least(raw_get(2), raw_get(5), I32_GT_U), lset(5)])
+    ([v, Val.I32, Val.I32, Val.I32], flat([raw_get(2), lset(5), raw_get(3), IF, room, END]))
+  } else {
+    ([v, Val.I32], flat([raw_get(0), ARRAY_LEN, raw_get(1), lanes, I32_EQ, IF, raw_get(0), RETURN, END]))
+  }
+  let (x, sig) = add_type(b.x, func_type(params, [v]))
+  let (next, id) = add_helper(x, sig, if grow { [(1, nullable(v)), (1, Val.I32)] } else { [(1, nullable(v))] }, code.concat(copy))
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
+}
+
+fn capacity(b: Body, w: Int, ty: ir.Ty) -> Body {
+  let len = put(lget(b, w), [ARRAY_LEN])
+  if pairs(b.p, ty) { put(len, [i32c(1), I32_SHR_U]) } else { len }
+}
+
+fn deep_items(b: Body, ty: ir.Ty) -> Bool {
+  match ty {
+    ir.Ty.Array(e) => has_depth(e) && !in_prelude(b),
+    _ => false,
+  }
+}
+
+// The array on the stack starts the web `w`.
+fn adopt(start: Body, w: Int, ty: ir.Ty) -> Body {
+  let b = put(capacity(put(start, [lset(w)]), w, ty), [lset(w + 1), i32c(0), lset(w + 2)])
+  if deep_items(b, ty) { put(b, [i32c(-1), lset(w + 3)]) } else { b }
+}
+
+fn enlarge(b: Body, w: Int, ty: ir.Ty, need: Array[Int]) -> Body {
+  let (next, grow) = buffer_helper(b, ty, true)
+  put(lget(put(next, [IF]), w), [raw_get(w + 1), need, raw_get(w + 2), call(grow), lset(w), i32c(1), lset(w + 2), END])
+}
+
+fn writable(b: Body, w: Int, ty: ir.Ty) -> Body {
+  let t = index_of(b.t, ty)
+  if byte_view(b.t, t) { put(lget(b, w), [cast(t)]) } else { lget(b, w) }
+}
+
+fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
+  let ty = d.ty
+  let need = start.pc + 6
+  let x = match o { ir.Op.Push(x, _) => x, ir.Op.Update(x, _, _) => x, ir.Op.Concat(x, _) => x, _ => return start }
+  let mut b = match o { ir.Op.Update(_, i, _) => bounds(start, x, i, None, d.span), _ => start }
+  if b.notes.webs.get(x) != Some(w) { b = adopt(get(b, x), w, ty) }
+  let deep = deep_items(b, ty)
+  if deep {
+    // The buffer is still full here.
+    let (next, depth) = depth_fn(b, ty)
+    b = put(lget(put(next, [raw_get(w + 3), i32c(0), I32_LT_S, IF]), w), [call(depth), lset(w + 3), END])
+  }
+  let mut item = -1
+  match o {
+    ir.Op.Push(_, v) => {
+      item = v
+      b = put(capacity(put(b, [raw_get(w + 1)]), w, ty), [I32_GE_U])
+      b = enlarge(b, w, ty, raw_get(w + 1).concat(i32c(1)).concat(I32_ADD))
+      b = write_item(put(writable(b, w, ty), [raw_get(w + 1)]), ty, v)
+      b = put(b, [raw_get(w + 1), i32c(1), I32_ADD, lset(w + 1)])
+    },
+    ir.Op.Update(_, i, v) => {
+      item = v
+      b = enlarge(put(b, [raw_get(w + 2), I32_EQZ]), w, ty, raw_get(w + 1))
+      b = write_item(put(get(writable(b, w, ty), i), [I32_WRAP]), ty, v)
+    },
+    ir.Op.Concat(_, y) => {
+      b = put(len_of(put(b, [raw_get(w + 1)]), y), [I32_ADD, ltee(need)])
+      b = put(capacity(b, w, ty), [I32_GT_U, raw_get(w + 2), I32_EQZ, I32_OR])
+      b = enlarge(b, w, ty, raw_get(need))
+      b = data_of(put(lget(b, w), [raw_get(w + 1)]), y)
+      b = put(len_of(start_of(b, y), y), [array_copy(index_of(b.t, ty)), raw_get(need), lset(w + 1)])
+    },
+    _ => {},
+  }
+  if deep {
+    // The bound may be too high after an index assignment. Measure the array
+    // before the limit decides.
+    let (b1, inner) = depth_fn(b, local_ty(b, item))
+    b = put(get(b1, item), [call(inner), i32c(1), I32_ADD, ltee(need), raw_get(w + 3), I32_GT_U, IF, raw_get(need), ltee(w + 3), i32c(if b.x.wasi { 10000 } else { VALUE_DEPTH_LIMIT }), I32_GT_U, IF])
+    let (b2, exact) = buffer_helper(b, ty, false)
+    let (b3, outer) = depth_fn(b2, ty)
+    b = put(lget(b3, w), [raw_get(w + 1), call(exact), ltee(w), AS_NON_NULL, call(outer), ltee(w + 3)])
+    b = put(check_depth(b, d.span), [END, END])
   }
   b
 }
@@ -3438,6 +3662,176 @@ pub fn body_bytes(locals: Array[(Int, Val)], code: Array[Int]) -> Array[Int] {
   uleb(all.len()).concat(all)
 }
 
+fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
+  if b.notes.literals.contains_key(i.result.id) {
+    return Ok(b)
+  }
+  if let Some(w) = b.notes.webs.get(i.result.id) {
+    return Ok(grow_op(b, i.op, i.result, w))
+  }
+  let done = op(b, i.op, i.result)?
+  Ok(put(done, [lset(slot(done, i.result.id))]))
+}
+
+// An exit without a successor. `table` is the global of a table function.
+fn leave(b: Body, term: ir.Terminator, table: Int) -> Body {
+  match term.kind {
+    ir.Exit.Return(v) => {
+      let got = get(b, v)
+      put(if table >= 0 { put(got, [gset(table), gget(table), AS_NON_NULL]) } else { got }, [RETURN])
+    },
+    // Native accepts explicit traps. WasmGC marks the same prelude
+    // failure as computed so the host reads the captured diagnostic.
+    ir.Exit.Trap("SHK-R003", "prelude failure") => trap(b, term.span, "SHK-R012", "computed"),
+    ir.Exit.Trap(code, message) => trap(b, term.span, code, message),
+    ir.Exit.Resume => put(b, [THROW0]),
+    _ => put(b, [UNREACHABLE]),
+  }
+}
+
+// ---- structured control flow (ADR 0372) ----------------------------------------
+// Nested blocks and loops from the dominator tree (Ramsey, "Beyond Relooper",
+// ICFP 2022). A block that several forward edges enter follows a Wasm block
+// inside its immediate dominator. Any other block is part of its only
+// predecessor. An explicit stack replaces the recursion over deep trees.
+
+const TREE: Int = 0
+const WITHIN: Int = 1
+const EXITS: Int = 2
+const ARM: Int = 3
+const BYTES: Int = 4
+
+// `depth` counts the open labels. Control that falls off the end of the step
+// arrives at the block `next`, or nowhere if it is -1.
+struct Step { kind: Int, node: Int, item: Int, depth: Int, next: Int, to: ir.Edge, code: Array[Int] }
+
+struct Labels { loops: Array[Int], blocks: Array[Int] }
+
+// The label of a target that is already open, or -1 for one to emit here.
+fn label(g: wasm_opt.Flow, l: Labels, from: Int, to: Int, depth: Int) -> Int {
+  if g.number[to] <= g.number[from] { depth - 1 - l.loops[to] } else if g.merge[to] { depth - 1 - l.blocks[to] } else { -1 }
+}
+
+fn structured(start: Body, g: wasm_opt.Flow, table: Int) -> Result[(Body, Array[Array[Int]]), Unsupported] {
+  let f = start.f
+  let mut b = start
+  let mut chunks: Array[Array[Int]] = []
+  let mut l = Labels { loops: Array.filled(f.blocks.len(), 0), blocks: Array.filled(f.blocks.len(), 0) }
+  let nowhere = ir.Edge { target: 0, args: [] }
+  let end = Step { kind: BYTES, node: 0, item: 0, depth: 0, next: -1, to: nowhere, code: END }
+  let mut work = [Step { kind: TREE, ..end }]
+  while !work.is_empty() {
+    let s = work[work.len() - 1]
+    work = work[0..<work.len() - 1]
+    if b.out.len() >= 512 {
+      chunks = chunks.push(b.out)
+      b = Body { out: [], ..b }
+    }
+    if s.kind == BYTES {
+      b = put(b, [s.code])
+    } else if s.kind == TREE {
+      if g.header[s.node] {
+        l = Labels { loops: ir.updated(l.loops, s.node, s.depth), ..l }
+        b = put(b, [LOOP])
+        work = work.push(end).push(Step { kind: WITHIN, depth: s.depth + 1, ..s })
+      } else { work = work.push(Step { kind: WITHIN, ..s }) }
+    } else if s.kind == WITHIN && s.item < g.inner[s.node].len() {
+      let after = g.inner[s.node][s.item]
+      l = Labels { blocks: ir.updated(l.blocks, after, s.depth), ..l }
+      b = put(b, [BLOCK])
+      work = work.push(Step { kind: TREE, node: after, item: 0, ..s }).push(end)
+      work = work.push(Step { item: s.item + 1, depth: s.depth + 1, next: after, ..s })
+    } else if s.kind == WITHIN {
+      let block = f.blocks[s.node]
+      let term = block.terminator.unwrap()
+      let last = verify.successors(ir.Block { unwind: None, ..block }).is_empty()
+      let exits = Step { kind: EXITS, item: 0, ..s }
+      if let Some(h) = block.unwind {
+        b = put(b, [if last { [] } else { BLOCK }, BLOCK, [0x1f, 0x40, 1, 0, 0, 0]])
+        // The cleanup is an ordinary successor outside the handler.
+        let cleanup = Step { kind: ARM, depth: if last { s.depth } else { s.depth + 1 }, next: if last { s.next } else { -1 }, to: ir.Edge { target: h, args: [] }, ..s }
+        work = if last { work.push(cleanup) } else { work.push(exits).push(end).push(cleanup) }
+      } else if !last { work = work.push(exits) }
+      for i in block.instructions {
+        if b.out.len() >= 512 {
+          chunks = chunks.push(b.out)
+          b = Body { out: [], ..b }
+        }
+        b = instruction(b, i)?
+      }
+      if last { b = leave(b, term, table) }
+      if block.unwind.is_some() {
+        b = put(b, [END, if last { UNREACHABLE } else { br(1) }, END, i32c(-3)])
+        b = put(lget(b, b.pc + 1), [I32_SUB, call(runtime_index(b.x, FRAME)), DROP])
+      }
+    } else if s.kind == ARM {
+      b = moves(b, s.to)
+      let to = label(g, l, s.node, s.to.target, s.depth)
+      if to < 0 { work = work.push(Step { kind: TREE, node: s.to.target, item: 0, ..s }) } else if s.to.target != s.next || g.number[s.next] <= g.number[s.node] {
+        b = put(b, [br(to)])
+      }
+    } else {
+      match f.blocks[s.node].terminator.unwrap().kind {
+        ir.Exit.TailJump(e) => { work = work.push(Step { kind: ARM, to: e, ..s }) },
+        ir.Exit.Jump(e) => { work = work.push(Step { kind: ARM, to: e, ..s }) },
+        ir.Exit.Branch(cond, yes, no) => {
+          // An arm that only jumps needs no `if`.
+          let jump = fn(e: ir.Edge) -> Int { if moves(Body { out: [], ..b }, e).out.is_empty() { label(g, l, s.node, e.target, s.depth) } else { -1 } }
+          let falls = fn(e: ir.Edge) -> Bool { e.target == s.next && g.number[s.next] > g.number[s.node] && jump(e) >= 0 }
+          let arm = Step { kind: ARM, ..s }
+          let inside = Step { depth: s.depth + 1, ..arm }
+          b = get(b, cond)
+          if falls(no) && jump(yes) >= 0 {
+            b = put(b, [br_if(jump(yes))])
+          } else if falls(yes) && jump(no) >= 0 {
+            b = put(b, [I32_EQZ, br_if(jump(no))])
+          } else if falls(no) {
+            b = put(b, [IF])
+            work = work.push(end).push(Step { to: yes, ..inside })
+          } else if falls(yes) {
+            b = put(b, [I32_EQZ, IF])
+            work = work.push(end).push(Step { to: no, ..inside })
+          } else if jump(yes) >= 0 {
+            b = put(b, [br_if(jump(yes))])
+            work = work.push(Step { to: no, ..arm })
+          } else if jump(no) >= 0 {
+            b = put(b, [I32_EQZ, br_if(jump(no))])
+            work = work.push(Step { to: yes, ..arm })
+          } else {
+            b = put(b, [IF])
+            work = work.push(end).push(Step { to: no, ..inside }).push(Step { code: ELSE, ..end }).push(Step { to: yes, ..inside })
+          }
+        },
+        ir.Exit.Switch(v, cases, default) => {
+          if s.item < cases.len() {
+            let case = cases[s.item]
+            b = payload(b, v, case)
+            // The next case follows this one, so nothing falls off its end.
+            work = work.push(Step { item: s.item + 1, ..s }).push(end).push(Step { kind: ARM, depth: s.depth + 1, next: -1, to: case.edge, ..s })
+          } else {
+            match default {
+              Some(e) => { work = work.push(Step { kind: ARM, to: e, ..s }) },
+              None => { b = put(b, [UNREACHABLE]) },
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+  Ok((b, chunks))
+}
+
+// Open an `if` for one variant and read the fields that its block takes.
+fn payload(start: Body, v: Int, case: ir.SwitchCase) -> Body {
+  let ty = local_ty(start, v)
+  let variant = variant_index(start.t, ty, case.variant)
+  let mut b = put(get(start, v), [read(idx(start, v), 0), i32c(case.variant), I32_EQ, IF])
+  let fields = b.f.blocks[case.edge.target].params.len() - case.edge.args.len()
+  for j in 0..<fields { b = put(get(b, v), [cast(variant), read(variant, j + 2)]) }
+  b
+}
+
 // `sink` is the global that keeps the argument of `black_box` or the result
 // of a table of the compute runtime, or -1.
 fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Result[(Extra, Array[Int]), Unsupported] {
@@ -3451,8 +3845,33 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Resu
   for _ in 0..<8 {
     all = all.push(Val.I32)
   }
+  let mut b = Body { p, f, t, x, locals: c.locals, pc, refs, handler: false, out: [], notes: no_notes() }
+  let tune = x.tune
+  // A declaration has no blocks.
+  let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
+  if let Some(g) = flow {
+    let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new() } }
+    // These functions already write in place.
+    let name = f.signature.item.name
+    let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
+    let grown = if tune.growth && !fixed { wasm_opt.growth(f, g) } else { wasm_opt.Growth { webs: Map.new(), types: [] } }
+    let first = all.len()
+    let mut webs: Map[Int, Int] = Map.new()
+    for (id, web) in grown.webs.entries() { webs = webs.insert(id, first + 4 * web) }
+    while refs.len() < first && !grown.types.is_empty() { refs = refs.push(false) }
+    for ty in grown.types {
+      all = all.concat([nullable(value_of(t, ty)), Val.I32, Val.I32, Val.I32])
+      refs = refs.concat([true, false, false, false])
+    }
+    b = Body { refs, notes: Notes {
+      literals: if tune.scalars { wasm_opt.literals(f) } else { Map.new() },
+      constants: if tune.scalars { facts.constants } else { Map.new() },
+      proven: if tune.facts { facts.proven } else { Set.new() },
+      webs,
+    }, ..b
+    }
+  }
   let locals = runs(all.slice(f.signature.params.len(), all.len()).unwrap_or([]))
-  let mut b = Body { p, f, t, x, locals: c.locals, pc, refs, handler: false, out: [] }
   if f.declaration.is_some() {
     b = put(b, [UNREACHABLE, END])
     return Ok((b.x, body_bytes(locals, b.out)))
@@ -3476,6 +3895,14 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Resu
       },
     }
     b = put(b, [END])
+  }
+  if let Some(g) = flow && tune.structured && g.reducible {
+    let (done, chunks) = structured(b, g, if table { sink } else { -1 })?
+    let mut code: Array[Int] = []
+    for chunk in chunks.push(done.out) {
+      for byte in chunk { code = code.push(byte) }
+    }
+    return Ok((done.x, body_bytes(locals, code.concat(UNREACHABLE).concat(END))))
   }
   // A `br_table` dispatch loop jumps directly to each basic block.
   let n = f.blocks.len()
@@ -3503,16 +3930,10 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Resu
         chunks = chunks.push(b.out)
         b = Body { out: [], ..b }
       }
-      b = op(b, i.op, i.result)?
-      b = put(b, [lset(slot(b, i.result.id))])
+      b = instruction(b, i)?
     }
     let term = block.terminator.unwrap()
     match term.kind {
-      ir.Exit.Return(v) => {
-        b = get(b, v)
-        if table { b = put(b, [gset(sink), gget(sink), AS_NON_NULL]) }
-        b = put(b, [RETURN])
-      },
       ir.Exit.TailJump(e) => {
         b = edge(b, e, depth)
       },
@@ -3526,16 +3947,7 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Resu
         b = put(b, [END])
       },
       ir.Exit.Switch(v, cases, default) => {
-        let ty = local_ty(b, v)
-        for case in cases {
-          let variant = variant_index(b.t, ty, case.variant)
-          b = put(get(b, v), [read(idx(b, v), 0), i32c(case.variant), I32_EQ, IF])
-          let fields = f.blocks[case.edge.target].params.len() - case.edge.args.len()
-          for j in 0..<fields {
-            b = put(get(b, v), [cast(variant), read(variant, j + 2)])
-          }
-          b = put(edge(b, case.edge, depth + 1), [END])
-        }
+        for case in cases { b = put(edge(payload(b, v, case), case.edge, depth + 1), [END]) }
         match default {
           Some(e) => {
             b = edge(b, e, depth)
@@ -3545,19 +3957,8 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Resu
           },
         }
       },
-      // Native accepts explicit traps. WasmGC marks the same prelude
-      // failure as computed so the host reads the captured diagnostic.
-      ir.Exit.Trap("SHK-R003", "prelude failure") => {
-        b = trap(b, term.span, "SHK-R012", "computed")
-      },
-      ir.Exit.Trap(code, message) => {
-        b = trap(b, term.span, code, message)
-      },
-      ir.Exit.Unreachable => {
-        b = put(b, [UNREACHABLE])
-      },
-      ir.Exit.Resume => {
-        b = put(b, [THROW0])
+      _ => {
+        b = leave(b, term, if table { sink } else { -1 })
       },
     }
     if let Some(h) = block.unwind {
@@ -3627,7 +4028,7 @@ fn main_wrapper(p: ir.Program, main: Int, t: Table, start: Extra, ty_void: Int) 
   }
   // `Result[T, E]`: render `Err(e)` with the unquoted printer for `E`.
   let err_variant = variant_index(t, entry.result, k)
-  let b = Body { p, f: p.functions[main], t, x: start, locals: Map.new(), pc: 0, refs: [], handler: false, out: [] }
+  let b = Body { p, f: p.functions[main], t, x: start, locals: Map.new(), pc: 0, refs: [], handler: false, out: [], notes: no_notes() }
   let (b2, err_printer) = printer(b, args[1], span)?
   let x = Extra { diagnostics: b2.x.diagnostics.push((span, "SHK-R011", "computed")), sites: b2.x.sites.push("[" + display + at + ",\"SHK-R011\",\"computed\"]"), ..b2.x }
   let mut code = flat([call(main_fn), ltee(0), AS_NON_NULL, read(base, 0), i32c(k), I32_EQ, IF, i32c(0), i32c(9), i64c(0), call(runtime_index(start, PRINT))])
@@ -3644,11 +4045,11 @@ fn import_entry(module_name: String, field_name: String, ty: Int) -> Array[Int] 
 
 // The module bytes of a verified Core program with a `main`.
 pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
-  module_bytes(p, false, [], [])
+  module_bytes(p, false, [], [], "")
 }
 
-fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench: Array[Int]) -> Result[Array[Int], Unsupported] {
-  let obj = object(p, wasi, bench, false)?
+fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench: Array[Int], disabled: String) -> Result[Array[Int], Unsupported] {
+  let obj = object(p, wasi, bench, false, wasm_opt.tuning(disabled))?
   let (x, main) = if obj.x.syscalls.contains("shiki_incoming") { http_wrapper(p, obj)? } else { main_wrapper(p, obj.main, obj.t, obj.x, obj.ty_exn)? }
   Ok(assemble(obj, x, files, bench, main, []))
 }
@@ -3755,7 +4156,7 @@ pub struct Object {
   finish: Int,
 }
 
-pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Result[Object, Unsupported] {
+pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, tune: wasm_opt.Tuning) -> Result[Object, Unsupported] {
   let p = link_compute(source, wasi || library)?
   let mut main = if library { 0 } else { -1 }
   for (i, f) in p.functions.iter().enumerate() {
@@ -3824,7 +4225,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) 
     return Err(unsupported(entry.item.span, "host text or math import"))
   }
   let fn_base = if wasi { 15 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) + capabilities.len() }
-  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let mut x = Extra { tune, library, wasi, syscalls, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -3904,10 +4305,18 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
   let wasi = x.wasi
   let mut nfuncs = obj.count
   let mut funcs = obj.funcs
-  // The last runtime function has a body only if something prints a float.
-  // Its index stays reserved, since the functions after it are compiled first.
-  let decimal = if !wasi { [] } else if x.floats { body_bytes([(8, Val.I32), (4, Val.I64)], wasi_decimal(x.syscalls.len())) } else { body_bytes([], flat([UNREACHABLE, END])) }
-  let mut code = flat([obj.runtime, decimal, obj.code])
+  // Two runtime functions have a body only if something prints a float.
+  // Their indices stay reserved, since the functions after them are compiled
+  // first.
+  let mut floats: Array[Int] = []
+  if wasi {
+    let none = body_bytes([], flat([UNREACHABLE, END]))
+    let offset = x.syscalls.len()
+    let float = if x.floats { body_bytes([(1, Val.I64), (1, Val.I32), (1, Val.F64), (2, Val.I32)], wasi_float(offset)) } else { none }
+    let decimal = if x.floats { body_bytes([(8, Val.I32), (4, Val.I64)], wasi_decimal(offset)) } else { none }
+    floats = flat([float, body_bytes([], wasi_reserve()), decimal])
+  }
+  let mut code = flat([obj.runtime, floats, obj.code])
   let sinks = obj.sinks
   let ty_exn = obj.ty_exn
   let mut elements: Array[Int] = []
@@ -4091,7 +4500,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
       }
       let pkg = hir.Package { trace_files, ..wasi_package(checked, false)? }
       let program = lower.reachable(pkg, "handle")?
-      return module_bytes(core_opt.optimize(program, disabled)?, true, files, []).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
+      return module_bytes(core_opt.optimize(program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
   let p = match async_legacy.async_main(checked) {
@@ -4113,7 +4522,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
       lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
     },
   }
-  match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
+  match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, [], disabled) {
     Ok(bs) => Ok(bs),
     Err(u) if wasi => Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature)),
     Err(u) => Err(reject(u)),
@@ -4262,27 +4671,34 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   let write_fail = flat([IF, word(124), IF, i32c(1), call(1), UNREACHABLE, END, assign_word(108, 1), assign_word(16, 128), RETURN, END])
   let flush = flat([i32c(0), word(36), STORE32, BLOCK, LOOP, word(0), word(16), I32_GE_U, br_if(1), i32c(4), word(16), word(0), I32_SUB, STORE32, a0, i32c(0), i32c(1), i32c(8), call(0), write_fail, word(8), I32_EQZ, write_fail, i32c(0), word(0), word(8), I32_ADD, STORE32, br(0), END, END, assign_word(16, 128), END])
   code = code.concat(body_bytes([], flush))
-  let mut flags: Array[Int] = []
   let mut tokens = [("SHIKI_DIAGNOSTIC_FORMAT=json", 28, 1), ("SHIKI_WASI_RANDOM=1", 88, 1), ("SHIKI_WASI_CLOCK=1", 92, 1), ("SHIKI_NO_DBG=1", 112, 1)]
   for (name, address) in [("READ", 96), ("CREATE", 100), ("MODIFY", 104)] {
     for fd in 3..<6 { tokens = tokens.push(("SHIKI_WASI_" + name + "=" + fd.to_string(), address, fd)) }
   }
-  for (key, address, value) in tokens {
-    let mut compare = i32c(1)
-    for (j, byte) in bytes(key + "\0").iter().enumerate() {
-      compare = compare.concat(flat([a1, i32c(j), I32_ADD, LOAD8, i32c(byte), I32_EQ, I32_AND]))
-    }
-    flags = flags.concat(flat([compare, IF, assign_word(address, value), END]))
-  }
-  let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
-  code = code.concat(body_bytes([(2, i)], env))
-  code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (2, i)], wasi_float(offset)))
-  // The Component adapter reuses pages above the guest's highest reserved
-  // page (zero-based, word 120). Its transient allocations can grow memory
-  // before the guest reaches those pages, so memory.size alone is insufficient.
-  let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), word(120), I32_GT_U, IF, i32c(120), a0, STORE32, END, a0, [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
-  code = code.concat(body_bytes([], reserve))
+  // ADR 0372. A table of (address, value, text, 0), and one loop over it for
+  // each variable. An address of 0 ends the table.
+  let mut table: Array[Int] = []
+  for (key, address, value) in tokens { table = table.concat([address, value]).concat(bytes(key + "\0")) }
+  table = table.push(0)
+  let segment = next.data.len()
+  next = Extra { data: next.data.push(table), ..next }
+  let entry = fn(at: Int) { flat([raw_get(5), raw_get(2), i32c(at), I32_ADD, array_get_u(string)]) }
+  let letter = flat([raw_get(5), raw_get(2), raw_get(3), I32_ADD, i32c(2), I32_ADD, array_get_u(string)])
+  let flags = flat([i32c(0), lset(2), LOOP, entry(0), IF, i32c(0), lset(3), i32c(1), lset(4),
+    LOOP, raw_get(4), letter, a1, raw_get(3), I32_ADD, LOAD8, I32_EQ, I32_AND, lset(4), letter, raw_get(3), i32c(1), I32_ADD, lset(3), br_if(0), END,
+    raw_get(4), IF, entry(0), entry(1), STORE32, END, raw_get(2), raw_get(3), I32_ADD, i32c(2), I32_ADD, lset(2), br(1), END, END])
+  let env = flat([i32c(0), i32c(table.len()), gc(9), uleb(string), uleb(segment), lset(5), i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
+  code = code.concat(body_bytes([(5, i), (1, Val.Ref(true, string))], env))
   (next, imports, funcs, code)
+}
+
+// The Component adapter reuses pages above the guest's highest reserved
+// page (zero-based, word 120). Its transient allocations can grow memory
+// before the guest reaches those pages, so memory.size alone is insufficient.
+fn wasi_reserve() -> Array[Int] {
+  let a0 = raw_get(0)
+  let fail = flat([IF, i32c(1), call(1), UNREACHABLE, END])
+  flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), word(120), I32_GT_U, IF, i32c(120), a0, STORE32, END, a0, [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
 }
 
 fn wasi_print(offset: Int) -> Array[Int] {
@@ -4433,8 +4849,8 @@ fn wasi_decimal(offset: Int) -> Array[Int] {
     digits, places, END])
 }
 
-pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int) -> Result[Array[Int], String] {
-  module_bytes(p, true, files, [warmup, iterations]).map_err(fn(u: Unsupported) { "SHK-B001 unsupported WASI benchmark " + u.feature })
+pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int, disabled: String) -> Result[Array[Int], String] {
+  module_bytes(p, true, files, [warmup, iterations], disabled).map_err(fn(u: Unsupported) { "SHK-B001 unsupported WASI benchmark " + u.feature })
 }
 
 // Time complete batches inside the instance. Startup, compilation and warmup
@@ -4865,7 +5281,7 @@ fn network_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, payloa
 // No adapter allocations remain live across a nested outbound call.
 fn http_wrapper(p: ir.Program, obj: Object) -> Result[(Extra, Int), Unsupported] {
   let f = p.functions[obj.main]
-  let mut b = Body { p, f, t: obj.t, x: obj.x, locals: Map.new(), pc: 0, refs: [], handler: false, out: [] }
+  let mut b = Body { p, f, t: obj.t, x: obj.x, locals: Map.new(), pc: 0, refs: [], handler: false, out: [], notes: no_notes() }
   // Each request starts with fresh scratch and receives the proxy's Random
   // and Clock grants directly from the adapter, without a CLI environment.
   let mut code = flat([assign_word(12, 0), assign_word(16, 128), assign_word(120, 0), assign_word(36, 128), BLOCK, i32c(88), i32c(92), syscall(b.x, "shiki_incoming"), ltee(0), I32_EQZ, br_if(0), i32c(128)])

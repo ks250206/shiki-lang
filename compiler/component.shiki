@@ -14,6 +14,7 @@ import resolve
 import types
 import types.{Ty}
 import wasmgc
+import wasm_opt
 import wasmgc.{Val, Extra, flat, raw_get, lset, ltee, i32c, i64c, call, read, cast, struct_new, array_get, array_get_u, array_set, array_new_default, uleb}
 
 fn reject(message: String) -> resolve.Problem {
@@ -856,7 +857,7 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
   if let Some(bytes) = text_library(program, exports) {
     return Ok(bytes)
   }
-  let obj = wasmgc.object(program, false, [], true).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
+  let obj = wasmgc.object(program, false, [], true, wasm_opt.raw()).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
   let i = Val.I32
   let (a, allocator) = helper(obj.x, [i, i, i, i], [i], [(2, Val.I64), (1, i)], realloc())
   let (b, post) = helper(a, [i], [], [], RESET.concat(END))

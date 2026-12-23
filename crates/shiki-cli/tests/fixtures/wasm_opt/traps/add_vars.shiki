@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let mut a = 4611686018427387904
+  for i in 0..<3 { println(a)
+    a = a + a }
+}

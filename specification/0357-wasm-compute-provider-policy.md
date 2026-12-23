@@ -204,17 +204,15 @@ interpreter. A new operation is one line in each table.
 
 ### Limits that remain
 
-- **Closure budget.** Each step of a lazy iterator makes closures with
-  captures: `xs.iter().map(f).filter(g).count()` reaches the 65,536 of ADR 0283
-  before 21,000 elements. The interpreter runs a program that its Core VM does
-  not support in the legacy evaluator, which has no closure budget. Such a
-  program finishes there and stops with `SHK-R005` on Wasm. Examples are
-  `benchmarks/data/group_counts.shiki` and `nullable_rates.shiki` with their
-  20,000 rows and ten rounds, and `tests/conformance/crypto.shiki` and
-  `js-std-additions.shiki`. A `for` loop over a range or an array makes no
-  closures.
-- `push` and `collect` copy the array for each element on Wasm, so building n
-  elements is quadratic. `std.data` over 60,001 rows takes about 40 s on `wasm`.
+- **Closure budget.** A program that makes more closures than ADR 0283 allows
+  stops with `SHK-R005` on Wasm. The interpreter may finish it, because its
+  legacy evaluator has no closure budget. Since
+  [ADR 0372](0372-wasm-gc-and-size-optimizations.md) a traversal of a lazy
+  iterator makes no closure for an item, except in `scan`, `intersperse` and
+  for each outer item of `flat_map`.
+- An array or a text that a loop appends to grows in place (ADR 0372). A
+  `push` outside that pattern, such as one in a function that a loop calls,
+  still copies the array.
 - Typed `Csv`, `Json`, `Toml` and `Yaml` codecs, and the error text of
   `DataFrame.from_json`, belong to #644. `Linear`, `Cnn`, `Ai`, `Eis`,
   `Plot`, `Safetensors` and automatic differentiation belong to #645 and #646.
