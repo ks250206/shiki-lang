@@ -1,0 +1,5 @@
+module geo
+
+fn unit() -> Int { 1 }
+
+pub fn norm(x: Int, y: Int, z: Int = unit()) -> Int { x + y * z }

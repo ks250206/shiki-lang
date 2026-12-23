@@ -12,13 +12,3 @@ fn u_trim(text: String) -> String {
   while end > start && u_space(cs[end - 1]) { end -= 1 }
   slice(cs, start, end)
 }
-
-// The names of the prefixes are ASCII, and so is the folding of the reference.
-fn u_lower(text: String) -> String {
-  let mut out = ""
-  for c in text.chars() {
-    let n = c.to_int()
-    out += if n >= 65 && n <= 90 { Char.from_int(n + 32).unwrap_or(c).to_string() } else { c.to_string() }
-  }
-  out
-}

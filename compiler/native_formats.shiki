@@ -6,13 +6,13 @@ module native_formats
 // Slot offset assumptions, or interpreter fallback. The generated text is the same
 // for every target. Only `std.wire` below the providers of `std.serde` differs: it
 // reaches libshiki_providers.a (serde_json, toml, serde-saphyr) on Native, the
-// linked reactor on WASI and the `shiki:formats` host on wasm-gc (ADR 0368).
+// linked reactor on WASI and the `shiki:formats` host on wasm-gc (ADR 0371).
 import ast
 import codec
 import derive
+import drafts
 import infer
 import lexer
-import origins
 import resolve
 import types
 import types.{Ty}
@@ -25,7 +25,7 @@ struct Gen {
   csv_mod: String,
   prefix: String,
   ids: Map[String, String],
-  defs: origins.Draft,
+  defs: drafts.Draft,
   // The written call that requests the definitions.
   site: (Int, Int),
   need_serde: Bool,
@@ -293,7 +293,7 @@ fn reserve_id(gen: Gen, key: String) -> (Gen, String, Bool) {
 }
 
 fn push_def(gen: Gen, def: String) -> Gen {
-  Gen { defs: origins.generate(gen.defs, def, gen.site), ..gen }
+  Gen { defs: drafts.generate(gen.defs, def, gen.site), ..gen }
 }
 
 fn subst_fields(raw: Array[Ty], generics: Array[String], args: Array[Ty]) -> Array[Ty] {
@@ -473,6 +473,8 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let dom = gen.dom
   let declared = mode == "je_d"
   let kind = if mode == "se" { "serde" } else { "json" }
+  // The limit that the interpreter names for the documents of this format.
+  let full = "{ return Err(\"output exceeds " + (if mode == "se" { "4 MiB" } else { "16 MiB" }) + "\") }"
   let mut body = ""
   if units.dim(t) != "" {
     let sym = quote_lit(units.unit_name(units.canonical_name(units.dim(t))).2)
@@ -480,7 +482,7 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
     body = "let __si = __v.value()\nif !__si.is_finite() { return Err(\"expected finite quantity value\") }\nlet __n = " + dom + ".native_float(__si)?\n" + (if declared { "Ok(\"{\\\"value\\\":\" + __n + \",\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \"}\")" } else { "Ok(\"{\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \",\\\"value\\\":\" + __n + \"}\")" })
   } else {
     match t {
-      Ty.TyString => { body = "if __v.byte_len() > 16777216 { return Err(\"output exceeds 16 MiB\") }\nlet __q = " + dom + ".native_quote(__v)\nif __q.byte_len() > 16777216 { return Err(\"output exceeds 16 MiB\") }\nOk(__q)" },
+      Ty.TyString => { body = "if __v.byte_len() > 16777216 " + full + "\nlet __q = " + dom + ".native_quote(__v)\nif __q.byte_len() > 16777216 " + full + "\nOk(__q)" },
       Ty.TyChar => { body = "Ok(" + dom + ".native_quote(__v.to_string()))" },
       Ty.TyBool => { body = "Ok(if __v { \"true\" } else { \"false\" })" },
       Ty.TyInt => { body = "Ok(__v.to_string())" },
@@ -494,12 +496,12 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
       Ty.TyArray(x) => {
         let (g2, child) = ensure_encode(gen, mode, x)?
         gen = g2
-        body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor __x in __v {\n  let __s = " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 { return Err(\"output exceeds 16 MiB\") }\n  __out = __out.push(__s)\n}\nOk(\"[\" + __out.join(\",\") + \"]\")"
+        body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor __x in __v {\n  let __s = " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 " + full + "\n  __out = __out.push(__s)\n}\nOk(\"[\" + __out.join(\",\") + \"]\")"
       },
       Ty.TyMap(Ty.TyString, x) => {
         let (g2, child) = ensure_encode(gen, mode, x)?
         gen = g2
-        body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor (__k, __x) in __v.iter() {\n  let __s = " + dom + ".native_quote(__k) + \":\" + " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 { return Err(\"output exceeds 16 MiB\") }\n  __out = __out.push(__s)\n}\nOk(\"{\" + __out.join(\",\") + \"}\")"
+        body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor (__k, __x) in __v.iter() {\n  let __s = " + dom + ".native_quote(__k) + \":\" + " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 " + full + "\n  __out = __out.push(__s)\n}\nOk(\"{\" + __out.join(\",\") + \"}\")"
       },
       Ty.TyNamed(q, args) if q == types.TUPLE => {
         let mut parts: Array[String] = []
@@ -542,7 +544,7 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
             gen = g2
             parts = parts.push(dom + ".native_quote(" + quote_lit(ext) + ") + \":\" + " + expr)
           }
-          body = dom + ".j_check_enc_depth(__d + 1)?\nlet __fields: Array[String] = [" + parts.join(", ") + "]\nlet __res = \"{\" + __fields.join(\",\") + \"}\"\nif __res.byte_len() > 16777216 { return Err(\"output exceeds 16 MiB\") }\nOk(__res)"
+          body = dom + ".j_check_enc_depth(__d + 1)?\nlet __fields: Array[String] = [" + parts.join(", ") + "]\nlet __res = \"{\" + __fields.join(\",\") + \"}\"\nif __res.byte_len() > 16777216 " + full + "\nOk(__res)"
         }
       },
       Ty.TyNamed(q, args) if gen.g.enums.contains_key(q) => {
@@ -2509,7 +2511,7 @@ fn fn_span(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast
   Some((fstart, body_end))
 }
 
-fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast.Function, new_name: String, subs: Map[String, String]) -> Option[origins.Draft] {
+fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast.Function, new_name: String, subs: Map[String, String]) -> Option[drafts.Draft] {
   let (fstart, fend) = fn_span(md, src, offsets, f)?
   let fn_text = lexer.slice(src.chars, offsets.get(fstart)?, offsets.get(fend)?)
   let lexed = lexer.lex(fn_text)
@@ -2544,14 +2546,14 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
   if gen_start < 0 || gen_end < 0 {
     return None
   }
-  let mut out = origins.generate(origins.draft(), "\n", (fstart, fstart))
+  let mut out = drafts.generate(drafts.empty(), "\n", (fstart, fstart))
   let mut pos = 0
   let mut i = 0
-  let copied = fn(out: origins.Draft, from: Int, to: Int) { origins.copy(out, lexer.slice(lexed.source.chars, from, to), fstart + lexed.source.offsets[from]) }
+  let copied = fn(out: drafts.Draft, from: Int, to: Int) { drafts.copy(out, lexer.slice(lexed.source.chars, from, to), fstart + lexed.source.offsets[from]) }
   while i < lexed.tokens.len() {
     let tok = lexed.tokens[i]
     if tok.start == name_rel_start && tok.end == name_rel_end {
-      out = origins.generate(copied(out, pos, foff.get(tok.start)?), new_name, (fstart + tok.start, fstart + tok.end))
+      out = drafts.generate(copied(out, pos, foff.get(tok.start)?), new_name, (fstart + tok.start, fstart + tok.end))
       pos = foff.get(gen_end)?
       while i < lexed.tokens.len() && lexed.tokens[i].end <= gen_end { i += 1 }
       continue
@@ -2559,13 +2561,13 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
     if tok.start >= gen_end && tok.kind == lexer.Kind.Ident {
       let w = lexer.text(lexed.source, tok)
       if let Some(rep) = subs.get(w) {
-        out = origins.generate(copied(out, pos, foff.get(tok.start)?), rep, (fstart + tok.start, fstart + tok.end))
+        out = drafts.generate(copied(out, pos, foff.get(tok.start)?), rep, (fstart + tok.start, fstart + tok.end))
         pos = foff.get(tok.end)?
       }
     }
     i += 1
   }
-  Some(origins.generate(copied(out, pos, lexed.source.chars.len()), "\n", (fend, fend)))
+  Some(drafts.generate(copied(out, pos, lexed.source.chars.len()), "\n", (fend, fend)))
 }
 
 fn format_ops() -> Array[String] {
@@ -2641,7 +2643,7 @@ fn mono_codec_instance(
   }
   let fresh_name = prefix + "_m" + mono_clones.len().to_string()
   match clone_codec_fn(md, src, offsets, f, fresh_name, subs) {
-    Some(cloned) => (Gen { defs: origins.append(gen.defs, cloned), ..gen }, mono_clones.insert(mkey, fresh_name), fresh_name),
+    Some(cloned) => (Gen { defs: drafts.append(gen.defs, cloned), ..gen }, mono_clones.insert(mkey, fresh_name), fresh_name),
     None => (gen, mono_clones, ""),
   }
 }
@@ -2662,7 +2664,7 @@ fn specialize_module(
   table: Map[Int, Ty],
   defs_map: Map[Int, Int],
   ops: Array[String],
-) -> Option[origins.Draft] {
+) -> Option[drafts.Draft] {
   let has_codec_text = text.contains("Json.") || text.contains("Toml.") || text.contains("Yaml.") || text.contains("Csv.")
   let mut codec_fns: Map[Int, (ast.Function, resolve.FnSig)] = Map.new()
   for f in md.program.functions {
@@ -2701,7 +2703,7 @@ fn specialize_module(
     csv_mod,
     prefix,
     ids: Map.new(),
-    defs: origins.draft(),
+    defs: drafts.empty(),
     site: (0, 0),
     need_serde: false,
     need_csv: false,
@@ -2828,7 +2830,7 @@ fn specialize_module(
   if edits.is_empty() {
     return None
   }
-  let mut code = origins.draft()
+  let mut code = drafts.empty()
   let mut pos = 0
   let mut imports_add = ""
   if gen.need_serde && !has_serde_alias {
@@ -2838,22 +2840,9 @@ fn specialize_module(
     imports_add += "\nimport std.csv as " + csv_mod + "\n"
   }
   if imports_add != "" {
-    let mut insert = 0
-    for node in md.program.cst.nodes {
-      if node.kind == "Import" { insert = insert.max(node.span_end) }
-    }
-    if insert == 0 && md.program.module_name.is_some() {
-      let mut header = false
-      for token in md.program.cst.input.tokens {
-        if header && (token.kind == lexer.Kind.Newline || lexer.text(src, token) == ";") {
-          insert = token.end
-          break
-        }
-        if lexer.text(src, token) == "module" { header = true }
-      }
-    }
+    let insert = resolve.import_site(md.program, md.program.cst.input)
     pos = offsets.get(insert).unwrap()
-    code = origins.generate(origins.copy(code, lexer.slice(src.chars, 0, pos), 0), imports_add, (insert, insert))
+    code = drafts.generate(drafts.copy(code, lexer.slice(src.chars, 0, pos), 0), imports_add, (insert, insert))
   }
   let sorted_edits = edits.sort_by_key(fn(e: (Int, Int, String)) { e.0 })
   let mut last_end = pos
@@ -2861,23 +2850,23 @@ fn specialize_module(
     let s_idx = offsets.get(start).unwrap()
     let e_idx = offsets.get(end).unwrap()
     if s_idx < last_end { continue }
-    code = origins.generate(origins.copy(code, lexer.slice(src.chars, last_end, s_idx), src.offsets[last_end]), name, (start, end))
+    code = drafts.generate(drafts.copy(code, lexer.slice(src.chars, last_end, s_idx), src.offsets[last_end]), name, (start, end))
     last_end = e_idx
   }
-  code = origins.copy(code, lexer.slice(src.chars, last_end, src.chars.len()), src.offsets[last_end])
-  let defs_text = origins.text(gen.defs)
+  code = drafts.copy(code, lexer.slice(src.chars, last_end, src.chars.len()), src.offsets[last_end])
+  let defs_text = drafts.text(gen.defs)
   let def_helper = if defs_text.contains(prefix + "_default[") {
     let mut tp = "SkDefault"
     while text.contains(tp) || defs_text.contains(tp) || c.g.functions.contains_key(tp + "@default") { tp += "_" }
     "\nfn " + prefix + "_default[" + tp + ": Default]() -> " + tp + " { " + tp + ".default() }\n"
   } else { "" }
-  Some(origins.append(origins.generate(code, def_helper, gen.site), gen.defs))
+  Some(drafts.append(drafts.generate(code, def_helper, gen.site), gen.defs))
 }
 
 // The rewritten sources, and the parts of each file that changed.
-pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> (Array[(String, String)], Map[Int, Array[origins.Part]]) {
+pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> (Array[(String, String)], Map[Int, Array[drafts.Part]]) {
   let mut out = sources
-  let mut parts: Map[Int, Array[origins.Part]] = Map.new()
+  let mut parts: Map[Int, Array[drafts.Part]] = Map.new()
   let mut table: Map[Int, Ty] = Map.new()
   for (l, t) in c.types { table = table.insert(resolve.packed(l), t) }
   let mut defs_map: Map[Int, Int] = Map.new()
@@ -2888,7 +2877,7 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> (Array[
     let (key, text) = sources[md.file]
     if md.path == "std.serde" || md.path == "std.csv" || md.path == "std.octets" || md.path == "std.wire" { continue }
     if let Some(updated) = specialize_module(c, md, text, table, defs_map, ops) {
-      out[md.file] = (key, origins.text(updated))
+      out[md.file] = (key, drafts.text(updated))
       parts = parts.insert(md.file, updated.parts)
     }
   }

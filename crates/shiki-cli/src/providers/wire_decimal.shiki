@@ -1,6 +1,6 @@
 // `String.to_f64` of the WASI targets can miss the nearest F64 by some units
 // in the last place, and a codec must not return another number. Remove this
-// part when `to_f64` is correctly rounded there (ADR 0368).
+// part when `to_f64` is correctly rounded there (ADR 0371).
 //
 // Naturals are little-endian limbs of 28 bits without leading zeros.
 fn scaled(n: Array[Int], by: Int, add: Int) -> Array[Int] {

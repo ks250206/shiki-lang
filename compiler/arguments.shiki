@@ -5,25 +5,43 @@ module arguments
 // calls first so a containing argument can reuse their translations.
 import ast
 import ast.{Span}
+import drafts
+import drafts.{Draft, Part}
 import infer
 import lexer
 import resolve
 
-struct Edit { at: Span, text: String }
+struct Edit { at: Span, text: Draft }
 struct Input { source: lexer.Source, offsets: Map[Int, Int], edits: Array[Edit] }
 
-fn render(input: Input, start: Int, end: Int) -> String {
-  let mut out = ""
+fn original(input: Input, out: Draft, start: Int, end: Int) -> Draft {
+  drafts.copy(out, lexer.slice(input.source.chars, input.offsets.get(start).unwrap(), input.offsets.get(end).unwrap()), start)
+}
+
+fn render(input: Input, start: Int, end: Int) -> Draft {
+  let mut out = drafts.empty()
   let mut pos = start
   for edit in input.edits {
     if edit.at.start < pos || edit.at.end > end { continue }
-    out += lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(edit.at.start).unwrap()) + edit.text
+    out = drafts.append(original(input, out, pos, edit.at.start), edit.text)
     pos = edit.at.end
   }
-  out + lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(end).unwrap())
+  original(input, out, pos, end)
 }
 
-fn replace(input: Input, at: Span, text: String) -> Input {
+// Text without a source of its own stands for all of `at`.
+fn generated(text: String, at: Span) -> Draft { drafts.generate(drafts.empty(), text, (at.start, at.end)) }
+
+fn joined(items: Array[Draft], separator: String, at: Span) -> Draft {
+  let mut out = drafts.empty()
+  for (i, item) in items.iter().enumerate() {
+    if i > 0 { out = drafts.generate(out, separator, (at.start, at.end)) }
+    out = drafts.append(out, item)
+  }
+  out
+}
+
+fn replace(input: Input, at: Span, text: Draft) -> Input {
   let mut edits: Array[Edit] = []
   for edit in input.edits {
     if edit.at.end <= at.start || edit.at.start >= at.end { edits = edits.push(edit) }
@@ -43,46 +61,56 @@ fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int
     if omitted || slot < last { reorder = true }
     last = slot
   }
-  let mut before = ""
   let mut callee = render(input, start, open)
   let mut at = start
   let mut end = close
-  let mut args: Array[String] = []
+  if reorder && awaited >= 0 {
+    at = awaited
+    end = call.site.end
+  }
+  let site = Span { start: at, end }
+  let mut before = drafts.empty()
+  let mut args: Array[Draft] = []
   if reorder {
     // Parenthesize so an interpolation never starts with escaped "{{".
-    before = "({ "
-    if awaited >= 0 {
-      at = awaited
-      end = call.site.end
-    }
+    before = generated("({ ", site)
     if let Some(base) = call.receiver {
-      before += "let " + prefix + "receiver = " + render(input, base.start, base.end) + "; "
-      if base.start > open { args = args.push(prefix + "receiver") }
-      else { callee = prefix + "receiver" + render(input, base.end, open) }
+      let name = generated(prefix + "receiver", base)
+      before = drafts.append(before, bind(name, render(input, base.start, base.end), base))
+      if base.start > open { args = args.push(name) }
+      else { callee = drafts.append(name, render(input, base.end, open)) }
     }
-    if awaited >= 0 { callee = "await " + callee }
+    if awaited >= 0 { callee = drafts.append(generated("await ", site), callee) }
   } else if let Some(base) = call.receiver {
     // Trait.method(receiver, ...) spells the receiver inside the list.
     if base.start > open { args = args.push(render(input, base.start, base.end)) }
   }
-  let mut values: Array[String] = []
+  let mut values: Array[Draft] = []
   for v in call.values {
     let value = render(input, v.start, v.end)
     if reorder {
-      let name = prefix + values.len().to_string()
-      before += "let " + name + " = " + value + "; "
+      let name = generated(prefix + values.len().to_string(), v)
+      before = drafts.append(before, bind(name, value, v))
       values = values.push(name)
     } else { values = values.push(value) }
   }
   for i in 0..<call.slots.len() {
     let slot = call.slots[i]
-    args = args.push(if slot < 0 { call.defaults[i].replace("$", prefix) } else { values[slot] })
+    args = args.push(if slot < 0 { generated(call.defaults[i].replace("$", prefix), Span { start, end: close }) } else { values[slot] })
   }
-  let result = before + callee + "(" + args.join(", ") + ")" + if reorder { " })" } else { "" }
-  replace(input, Span { start: at, end }, result)
+  let mut result = drafts.append(before, callee)
+  result = drafts.append(result, generated("(", site))
+  result = drafts.append(result, joined(args, ", ", site))
+  result = drafts.append(result, generated(")" + if reorder { " })" } else { "" }, site))
+  replace(input, site, result)
 }
 
-fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> String {
+fn bind(name: Draft, value: Draft, at: Span) -> Draft {
+  let head = drafts.append(drafts.append(generated("let ", at), name), generated(" = ", at))
+  drafts.append(drafts.append(head, value), generated("; ", at))
+}
+
+fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> Option[Draft] {
   let mut functions = md.program.functions
   for item in md.program.impls { functions = functions.concat(item.methods) }
   // A label whose plan failed must not turn a semantic diagnostic into
@@ -102,14 +130,14 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     }
   }
   if !changed {
-    return text
+    return None
   }
   let l = lexer.lex(text)
   let mut offsets: Map[Int, Int] = Map.new()
   for (i, byte) in l.source.offsets.iter().enumerate() { offsets = offsets.insert(byte, i) }
   let mut input = Input { source: l.source, offsets, edits: [] }
   for at in labels {
-    if at.end <= text.byte_len() && at.start < at.end { input = replace(input, at, "") }
+    if at.end <= text.byte_len() && at.start < at.end { input = replace(input, at, drafts.empty()) }
   }
   let mut stack: Array[Int] = []
   let mut pairs: Array[(Int, Int)] = []
@@ -157,25 +185,17 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     }
   }
   if imports != "" {
-    let mut at = 0
-    if md.program.module_name != None {
-      let mut header = false
-      for t in l.tokens {
-        if lexer.text(l.source, t) == "module" { header = true }
-        if header && (t.kind == lexer.Kind.Newline || lexer.text(l.source, t) == ";") {
-          at = t.end
-          break
-        }
-      }
-    }
-    input = replace(input, Span { start: at, end: at }, imports)
+    // The resolver numbers modules in the order of the imports. These paths
+    // are in reach of the written imports, so after them they change no id.
+    let at = resolve.import_site(md.program, l)
+    input = replace(input, Span { start: at, end: at }, generated("\n" + imports, Span { start: at, end: at }))
   }
-  let mut helpers = ""
+  let mut helpers = drafts.empty()
   for f in functions {
     for p in f.signature.params {
       let ty = match p.annotation { Some(t) => t.span, None => continue }
       if p.name.text == "self" && ty.start == p.name.span.end {
-        input = replace(input, Span { start: ty.end, end: ty.end }, ": Self")
+        input = replace(input, Span { start: ty.end, end: ty.end }, generated(": Self", ty))
       }
       if let Some(id) = p.default_value {
         let value = md.program.arena[id].span
@@ -184,10 +204,10 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
         let mut body = input
         for item in md.program.impls {
           if !item.methods.contains(f) && !f.signature.name.text.starts_with(resolve.head(item.target) + "@") { continue }
-          let target = render(input, item.target.span.start, item.target.span.end)
+          let target = drafts.text(render(input, item.target.span.start, item.target.span.end))
           for t in l.tokens {
             if t.start >= ty.start && t.end <= value.end && lexer.text(l.source, t) == "Self" {
-              body = replace(body, Span { start: t.start, end: t.end }, target)
+              body = replace(body, Span { start: t.start, end: t.end }, generated(target, Span { start: t.start, end: t.end }))
             }
           }
           break
@@ -196,24 +216,29 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
         let mut names: Array[String] = []
         for g in f.signature.generics {
           let mut bounds: Array[String] = []
-          for bound in g.bounds { bounds = bounds.push(render(input, bound.span.start, bound.span.end)) }
+          for bound in g.bounds { bounds = bounds.push(drafts.text(render(input, bound.span.start, bound.span.end))) }
           for w in f.signature.bounds {
-            if w.param.text == g.name.text { bounds = bounds.push(render(input, w.bound.span.start, w.bound.span.end)) }
+            if w.param.text == g.name.text { bounds = bounds.push(drafts.text(render(input, w.bound.span.start, w.bound.span.end))) }
           }
           let label = if g.constant { "const " + g.name.text } else { g.name.text }
           names = names.push(label + if bounds.is_empty() { "" } else { ": " + bounds.join(" + ") })
         }
         let params = if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }
-        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + " { " + render(body, value.start, value.end) + " }\n"
-        input = replace(input, Span { start: ty.end, end: value.end }, "")
+        let head = "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> "
+        helpers = drafts.append(drafts.append(helpers, generated(head, p.name.span)), annotation)
+        helpers = drafts.append(drafts.append(helpers, generated(" { ", value)), render(body, value.start, value.end))
+        helpers = drafts.append(helpers, generated(" }\n", value))
+        input = replace(input, Span { start: ty.end, end: value.end }, drafts.empty())
       }
     }
   }
-  render(input, 0, text.byte_len()) + helpers
+  Some(drafts.append(render(input, 0, text.byte_len()), helpers))
 }
 
-pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+// The normalized sources, and the parts of each file that changed.
+pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> (Array[(String, String)], Map[Int, Array[Part]]) {
   let mut out = sources
+  let mut parts: Map[Int, Array[Part]] = Map.new()
   let mut prefix = "__shikiArg"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
   for md in checked.g.modules {
@@ -221,10 +246,13 @@ pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Ar
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, calls, prefix))
+        if let Some(next) = translate(text, md, calls, prefix) {
+          out[i] = (key, drafts.text(next))
+          parts = parts.insert(i, next.parts)
+        }
         break
       }
     }
   }
-  out
+  (out, parts)
 }

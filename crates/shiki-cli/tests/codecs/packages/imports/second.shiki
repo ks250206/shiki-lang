@@ -1,0 +1,9 @@
+module second
+
+fn unit() -> Int { 1 }
+
+fn scale(value: Int, by: Int = unit()) -> Int { value * by }
+
+pub fn div(over: Int, by: Int = unit()) -> Int {
+  /* 日本 */ scale(by: 2, value: over) / dbg!(scale(by))
+}

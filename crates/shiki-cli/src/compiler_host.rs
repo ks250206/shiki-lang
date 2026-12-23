@@ -381,7 +381,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
     })
 }
 
-/// The bundled modules of the Wasm targets (ADR 0368). Without the Unicode
+/// The bundled modules of the Wasm targets (ADR 0371). Without the Unicode
 /// tables of Native, the codecs spell out the few properties they need.
 /// `wasm-gc` has no linked provider, so the TOML and YAML texts of `std.serde`
 /// go to the `shiki:formats` host. WASI has the provider, but no exact
@@ -405,7 +405,6 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
             let mut edits = vec![
                 ("c.is_whitespace()", "u_space(c)"),
                 ("cs[i].is_whitespace()", "u_space(cs[i])"),
-                ("token.to_lower()", "u_lower(token)"),
                 ("raw.trim()", "u_trim(raw)"),
                 ("text.trim()", "u_trim(text)"),
                 ("slice(cs, 0, split).trim()", "u_trim(slice(cs, 0, split))"),

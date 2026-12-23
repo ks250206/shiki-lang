@@ -615,8 +615,8 @@ function formatCodec(vm, shape, op, args) {
       const item = pending.pop();
       if (typeof item === "number" && !Number.isFinite(item)) dataError("TOML: non-finite number");
       if (item instanceof TomlDatetime) dataError("TOML: quote dates and times");
-      if (Array.isArray(item)) pending.push(...item);
-      else if (fmtIsMap(item)) pending.push(...item.values());
+      if (Array.isArray(item)) for (const x of item) pending.push(x);
+      else if (fmtIsMap(item)) for (const x of item.values()) pending.push(x);
     }
     return tomlTable(vm, shape, doc, state);
   }

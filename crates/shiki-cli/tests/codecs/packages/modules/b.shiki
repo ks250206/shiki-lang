@@ -1,0 +1,7 @@
+module b
+
+// Neither the codec of a nor its providers may move this file.
+pub fn check(n: Int) -> Int {
+  let é = dbg!(n + 1)
+  /* 日本 */ 12 / dbg!(n) + é
+}

@@ -1,0 +1,21 @@
+struct Row { id: Int }
+
+fn show[T: Codec](x: T) -> String {
+  dbg!(
+    Json.encode(x),
+    dbg!(Json.encode([1, 2])),
+  ).0.unwrap()
+}
+
+fn main() effects { Console } {
+  let _ = dbg!(Json.encode(42))
+  dbg!()
+  let _ = dbg!(dbg!(Json.encode(Row { id: dbg!(1 + 2) })).unwrap())
+  let (a, b) = dbg!(
+    Json.encode("é"),
+    // A comment between them.
+    show(3) + show(Row { id: 9 }),
+  )
+  println(a)
+  println(b)
+}

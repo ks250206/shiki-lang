@@ -1,0 +1,8 @@
+module a
+
+struct Row { id: Int }
+
+pub fn read(text: String) -> Int {
+  let row: Result[Row, String] = Json.decode(text)
+  row.unwrap().id
+}

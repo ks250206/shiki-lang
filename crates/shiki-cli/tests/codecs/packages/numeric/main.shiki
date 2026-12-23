@@ -1,0 +1,7 @@
+import a
+import b
+struct Row { id: Int }
+fn main() effects { Console } {
+  println(a.go(2))
+  println(b.div(1, 0))
+}

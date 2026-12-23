@@ -1,11 +1,12 @@
 // The `shiki:formats` host of `wasm-gc`: TOML and YAML text for the static
-// codecs (#644, ADR 0357, ADR 0368). The module keeps the typed conversion and
+// codecs (#644, ADR 0357, ADR 0371). The module keeps the typed conversion and
 // sends one packet for each document, as the WASI targets send it to their
 // provider. The import is `call(op, value) -> i32`:
 //   call(0, n)  starts a packet of n bytes,
 //   call(1, w)  appends the next four bytes, little-endian,
 //   call(2, 0)  runs the operation and returns the reply length,
-//   call(3, i)  returns the four reply bytes at i.
+//   call(3, i)  returns the four reply bytes at i, from 0 in steps of 4.
+// Any other call, or one of these out of turn, is an error of the module.
 // A packet is a list of fields after u32 lengths: "formats", the operation and
 // its arguments. The reply is a status byte (0 for a known operation), then
 // 0 and the text, or 1 and the error message.
@@ -131,13 +132,18 @@ function formatDomain() {
     }
     return writeJson(doc);
   }
+  const operations = new Map([
+    ["encode_toml", { args: 1, run: text => encode(text, "TOML") }],
+    ["encode_yaml", { args: 1, run: text => encode(text, "YAML") }],
+    ["decode_toml", { args: 1, run: text => decode(text, "", "TOML") }],
+    ["decode_yaml", { args: 2, run: (text, hint) => decode(text, hint, "YAML") }],
+  ]);
   // Undefined for an operation that does not exist.
-  return (op, args) => {
-    const [action, name] = op.split("_"), format = name?.toUpperCase();
-    if (format !== "TOML" && format !== "YAML" || action !== "encode" && action !== "decode") return undefined;
-    if (args.length !== 1 && !(op === "decode_yaml" && args.length === 2)) return undefined;
+  return (name, args) => {
+    const operation = operations.get(name);
+    if (operation?.args !== args.length) return undefined;
     try {
-      return [0, action === "encode" ? encode(args[0], format) : decode(args[0], args[1], format)];
+      return [0, operation.run(...args)];
     } catch (e) {
       if (e instanceof CodecData) return [1, e.message];
       throw e;
@@ -147,21 +153,22 @@ function formatDomain() {
 
 let formatRun = null;
 
+function malformedPacket() { throw new RangeError("shiki:formats received a malformed packet"); }
+
 function formatPacket(packet) {
-  const malformed = () => { throw new RangeError("shiki:formats received a malformed packet"); };
   const view = new DataView(packet.buffer, packet.byteOffset, packet.length);
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const fields = [];
   for (let at = 0; at < packet.length;) {
-    if (packet.length - at < 4 || fields.length === 4) malformed();
+    if (packet.length - at < 4 || fields.length === 4) malformedPacket();
     const n = view.getUint32(at, true);
     at += 4;
-    if (n > packet.length - at) malformed();
-    fields.push(decoder.decode(packet.subarray(at, at + n)));
+    if (n > packet.length - at) malformedPacket();
+    try { fields.push(decoder.decode(packet.subarray(at, at + n))); } catch { malformedPacket(); }
     at += n;
   }
   const [domain, op, ...args] = fields;
-  if (domain !== "formats" || op === undefined) malformed();
+  if (domain !== "formats" || op === undefined) malformedPacket();
   const reply = (formatRun ??= formatDomain())(op, args);
   if (reply === undefined) return Uint8Array.of(1);
   const text = new TextEncoder().encode(reply[1]);
@@ -172,26 +179,37 @@ function formatPacket(packet) {
 }
 
 export function createFormatsHost() {
-  let packet = new Uint8Array(0), at = 0, reply = packet;
+  // A packet is written in full before it runs, and its reply is read in full
+  // before the next packet starts.
+  const none = new Uint8Array(0);
+  let state = "idle", bytes = none, at = 0;
+  const enter = (next, buffer) => { state = next; bytes = buffer; at = 0; };
   return {
     call(op, value) {
-      if (op === 0) {
-        if (value < 0 || value > FORMATS_PACKET_LIMIT) throw new RangeError("shiki:formats received a malformed packet");
-        packet = new Uint8Array(value);
-        at = 0;
-      } else if (op === 1) {
-        for (let k = 0; k < 4 && at < packet.length; k++) packet[at++] = value >>> (8 * k);
-      } else if (op === 2) {
-        const input = packet;
-        packet = new Uint8Array(0);
-        reply = formatPacket(input);
+      if (op === 0 && state === "idle") {
+        if (!Number.isInteger(value) || value < 0 || value > FORMATS_PACKET_LIMIT) malformedPacket();
+        enter("write", new Uint8Array(value));
+        return 0;
+      }
+      if (op === 1 && state === "write" && at < bytes.length) {
+        for (let k = 0; k < 4 && at < bytes.length; k++) bytes[at++] = value >>> (8 * k);
+        return 0;
+      }
+      if (op === 2 && state === "write" && at === bytes.length) {
+        const packet = bytes;
+        enter("idle", none);
+        const reply = formatPacket(packet);
+        enter("read", reply);
         return reply.length;
-      } else {
-        const word = (reply[value] ?? 0) | (reply[value + 1] ?? 0) << 8 | (reply[value + 2] ?? 0) << 16 | (reply[value + 3] ?? 0) << 24;
-        if (value + 4 >= reply.length) reply = new Uint8Array(0);
+      }
+      if (op === 3 && state === "read" && value === at) {
+        const word = bytes[at] | (bytes[at + 1] ?? 0) << 8 | (bytes[at + 2] ?? 0) << 16 | (bytes[at + 3] ?? 0) << 24;
+        at += 4;
+        if (at >= bytes.length) enter("idle", none);
         return word;
       }
-      return 0;
+      enter("idle", none);
+      return malformedPacket();
     },
   };
 }

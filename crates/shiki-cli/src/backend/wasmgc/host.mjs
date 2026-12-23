@@ -66,7 +66,7 @@ export function requiredCapabilities(module) {
       json: modules.has("shiki:json"),
       regex: modules.has("shiki:regex"),
       crypto: modules.has("shiki:crypto"),
-      // Listed only for a module that imports it (ADR 0368).
+      // Listed only for a module that imports it (ADR 0371).
       ...(modules.has("shiki:formats") ? { formats: true } : {}),
       math: hostNames.has("math"),
       jsStringBuiltins,

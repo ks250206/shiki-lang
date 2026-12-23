@@ -1,0 +1,3 @@
+module a
+import std.fft
+pub fn go(n: Int) -> String { dbg!(Json.encode([n, 1])).unwrap() + fft.fft([Complex.one()]).is_ok().to_string() }

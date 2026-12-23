@@ -7,6 +7,7 @@ import check
 import parser
 import infer
 import lexer
+import origins
 import resolve
 import resolve.{Loc}
 import types as ty
@@ -202,7 +203,7 @@ fn unpack(file: Int, data: String, d: Declarations) -> Tables {
 
 // Specialized objects have a different coordinate system. Use the mapped
 // diagnostics and normalization of the full checker for those packages.
-pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, Array[(String, String)]), resolve.Problem] effects { Async, Process } {
+pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, Array[(String, String)], origins.Origins), resolve.Problem] effects { Async, Process } {
   for (_, source) in sources {
     if parser.specialize_objects(source) != source {
       return check.prepare(sources)

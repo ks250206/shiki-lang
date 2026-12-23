@@ -33,7 +33,7 @@ Stage 0 の凍結ファイルは変更しない。
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
 | `features.native()` | `--target native --pipeline core` | 全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `codecs` だけ（[ADR 0368](0368-wasm-static-codecs.md)） |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `codecs` だけ（[ADR 0371](0371-wasm-static-codecs.md)） |
 | `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 

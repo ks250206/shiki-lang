@@ -2,6 +2,8 @@ module upcast
 
 import ast
 import ast.{Name, Span, TypeExpr, TypeKind, Program, Syntax, ExprKind, Prototype, Trait}
+import drafts
+import drafts.{Draft}
 import infer
 import lexer
 import resolve
@@ -242,7 +244,8 @@ fn import_site(source: String) -> Int {
   at
 }
 
-pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> String {
+// The text of `file` with its projections, or None when it has none.
+pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> Option[Draft] {
   let source = files[file].1
   let mut prefix = "ShikiProjection"
   while source.contains(prefix) { prefix += "X" }
@@ -258,7 +261,7 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
   }
   let mut names: Map[String, String] = Map.new()
   let mut edits: Map[Int, String] = Map.new()
-  let mut extra = ""
+  let mut extra = drafts.empty()
   for (_, (site, a, b)) in c.coercions.entries().collect().sort_by_key(fn(e: (Int, (resolve.Loc, Ty, Ty))) { e.0 }) {
     if site.file != file { continue }
     match (a, b) {
@@ -269,7 +272,7 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
           names = names.insert(pair, name)
           let (next, code) = adapter(c, files, scope, name, from, to)
           scope = next
-          extra += code
+          extra = drafts.generate(extra, code, (site.start, site.end))
         }
         if fields == None { fields = Some(shorthands(c.g.modules[m].program, src)) }
         let field = match fields.unwrap().get(site.start) {
@@ -284,8 +287,8 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
       _ => (),
     }
   }
-  if extra == "" {
-    return source
+  if extra.size == 0 {
+    return None
   }
   if !scope.imports.is_empty() {
     let at = import_site(source)
@@ -297,10 +300,14 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
       edits = edits.insert(at, text + edits.get(at).unwrap_or(""))
     }
   }
-  let mut out = ""
-  for (at, ch) in source.char_byte_indices() {
-    if let Some(edit) = edits.get(at) { out += edit }
-    out += ch.to_string()
+  let mut out = drafts.empty()
+  let mut start = 0
+  let mut from = 0
+  for (i, at) in src.offsets.iter().enumerate() {
+    let edit = match edits.get(at) { Some(text) => text, None => continue }
+    out = drafts.generate(drafts.copy(out, lexer.slice(src.chars, from, i), start), edit, (at, at))
+    from = i
+    start = at
   }
-  out + edits.get(source.byte_len()).unwrap_or("") + extra
+  Some(drafts.append(drafts.copy(out, lexer.slice(src.chars, from, src.chars.len()), start), extra))
 }

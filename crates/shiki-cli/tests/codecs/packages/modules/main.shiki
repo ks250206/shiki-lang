@@ -1,0 +1,8 @@
+import a
+import b
+
+fn main() effects { Console } {
+  println(a.read("{\"id\":4}"))
+  println(b.check(3))
+  println(b.check(0))
+}

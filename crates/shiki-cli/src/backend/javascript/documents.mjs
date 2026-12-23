@@ -1,5 +1,5 @@
 // TOML and YAML text of a JSON-like tree, for `Toml` and `Yaml` (ADR 0178) and
-// for the `shiki:formats` host of `wasm-gc` (ADR 0368). yamlread.mjs reads YAML.
+// for the `shiki:formats` host of `wasm-gc` (ADR 0371). yamlread.mjs reads YAML.
 class TomlDatetime {
   constructor(text) { this.text = text; }
 }
@@ -1193,7 +1193,7 @@ function yamlNode(v, prefix, column, bodyColumn, lines) {
   if (typeof v !== "string") { lines.push(head + yamlScalar(v)); return; }
   const text = yamlString(v, bodyColumn);
   if (typeof text === "string") lines.push(head + text);
-  else { lines.push(head + text[0]); lines.push(...text[1]); }
+  else { lines.push(head + text[0]); for (const line of text[1]) lines.push(line); }
 }
 function yamlWrite(tree) {
   const lines = [];

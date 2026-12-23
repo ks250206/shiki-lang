@@ -1,4 +1,4 @@
-// The document host of wasm-gc (ADR 0368), with the packets of `call_bytes`.
+// The document host of wasm-gc (ADR 0371), with the packets of `call_bytes`.
 fn exchange_formats(data: Bytes) -> Bytes { data }
 
 pub fn call_formats(op: String, fields: Array[Bytes]) -> Result[Bytes, String] {

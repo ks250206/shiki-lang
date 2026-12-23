@@ -1547,7 +1547,7 @@ class YrRead {
       if (!e) this.eof();
       if (e.k === "seqEnd" || e.k === "mapEnd") { this.next(); events.push(e); break; }
       const inner = this.keyNode();
-      events.push(...inner.events);
+      for (const event of inner.events) events.push(event);
       prints.push(inner.print);
     }
     return { events, print: first.k + "(" + (first.kind === "none" ? "" : first.kind) + ")[" + prints.join(",") + "]" };

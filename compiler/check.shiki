@@ -14,104 +14,75 @@ import lexer
 import parser
 import upcast
 import types
+import drafts
+import drafts.{Part}
+import origins
+import origins.{Origins}
 import resolve
 import resolve.{Loc, Problem}
 import infer
 import solver
 
-pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
-  let (checked, _) = prepare(sources)?
-  Ok(checked)
-}
+pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] { Ok(prepare(sources)?.0) }
 
-pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+// The checked package, the sources that its spans count in, and the way from
+// those back to `sources`. A problem is reported where `sources` has it.
+pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[(String, String)], Origins), Problem] { prepare_with(sources, Map.new()) }
+
+// `parsed` holds trees of `sources` by module path.
+pub fn prepare_with(sources: Array[(String, String)], parsed: Map[String, ast.Program]) -> Result[(infer.Checked, Array[(String, String)], Origins), Problem] {
   let mut specialized: Array[(String, String)] = []
-  let mut sites: Array[Array[(Int, Int, Int)]] = []
-  for (key, text) in sources {
-    let (code, moved) = parser.specialize_mapped(text)
+  let mut parts: Map[Int, Array[Part]] = Map.new()
+  for (i, (key, text)) in sources.iter().enumerate() {
+    let (code, changed) = parser.specialize_mapped(text)
     specialized = specialized.push((key, code))
-    sites = sites.push(moved)
+    if !changed.is_empty() { parts = parts.insert(i, changed) }
   }
-  // Report a problem where the source as written has it.
-  let shifts = sites
-  let written = fn(p: Problem) {
-    if p.at.file < 0 || p.at.file >= shifts.len() || shifts[p.at.file].is_empty() { p } else {
-      let moved = shifts[p.at.file]
-      let limit = sources[p.at.file].1.byte_len()
-      Problem { at: Loc { file: p.at.file, start: parser.unspecialize(moved, p.at.start, limit), end: parser.unspecialize(moved, p.at.end, limit) }, ..p }
-    }
-  }
-  let modules = resolve.load(specialized).map_err(written)?
-  let g = resolve.globals(modules).map_err(written)?
+  let way = origins.after(origins.none(), parts)
+  let written = fn(p: Problem) { origins.problem(way, p) }
+  let modules = resolve.load_with(specialized, if parts.is_empty() { parsed } else { Map.new() }).map_err(written)?
+  let g = resolve.globals(origins.spelled(way, modules, specialized, sources)).map_err(written)?
   let checked = infer.check(g).map_err(written)?
-  finish(specialized, checked)
+  let (bound, texts, later) = finish(specialized, checked).map_err(written)?
+  Ok((bound, texts, origins.then(way, later)))
 }
 
-pub fn finish(specialized: Array[(String, String)], checked: infer.Checked) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+pub fn finish(specialized: Array[(String, String)], checked: infer.Checked) -> Result[(infer.Checked, Array[(String, String)], Origins), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names
   // before projecting dyn arguments, then check the generated positional calls.
-  let normalized = arguments.normalize(specialized, checked)
-  let bound = if normalized == specialized { checked } else { recheck(normalized, checked)? }
-  let result = project(normalized, bound)
-  if result == normalized { Ok((bound, normalized)) } else { Ok((recheck(result, bound)?, result)) }
+  let (normalized, moved) = arguments.normalize(specialized, checked)
+  let way = origins.after(origins.none(), moved)
+  let bound = if moved.is_empty() { checked } else { recheck(normalized, moved, checked).map_err(fn(p: Problem) { origins.problem(way, p) })? }
+  let (result, projected) = project(normalized, bound)
+  if projected.is_empty() {
+    return Ok((bound, normalized, way))
+  }
+  let way = origins.after(way, projected)
+  Ok((recheck(result, projected, bound).map_err(fn(p: Problem) { origins.problem(way, p) })?, result, way))
 }
 
-// Explicit arguments stay in evaluation order. Default expressions move
-// to helper functions at the end of the module, in declaration order.
-fn traces(program: ast.Program) -> Array[(Int, ast.Name)] {
-  let mut calls: Array[(Int, ast.Name)] = []
-  for (i, e) in program.arena.iter().enumerate() {
-    if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
-      if n.text.starts_with("$dbg:") { calls = calls.push((i, n)) }
-    }
-  }
-  if calls.len() < 2 {
-    return calls
-  }
-  let mut defaults: Array[ast.Span] = []
-  let mut functions = program.functions
-  for item in program.impls { functions = functions.concat(item.methods) }
-  for f in functions {
-    for param in f.signature.params {
-      if let Some(id) = param.default_value { defaults = defaults.push(program.arena[id].span) }
-    }
-  }
-  calls.sort_by_key(fn(call: (Int, ast.Name)) {
-    let at = call.1.span.start
-    let mut group = 0
-    for (i, span) in defaults.iter().enumerate() {
-      if at >= span.start && at < span.end { group = i + 1 }
-    }
-    (group, at, call.0)
-  })
+// The rewritten AST supplies executable expressions and spans. Keep the trace
+// labels from the source, including nested and multi-value calls.
+fn recheck(sources: Array[(String, String)], parts: Map[Int, Array[Part]], original: infer.Checked) -> Result[infer.Checked, Problem] {
+  let labels = origins.traced(origins.none(), original.g.modules).labels
+  let way = Origins { labels, ..origins.after(origins.none(), parts) }
+  infer.check(resolve.globals(origins.relabel(way, resolve.load(sources)?))?)
 }
 
-fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[infer.Checked, Problem] {
-  let mut modules = resolve.load(sources)?
-  // The rewritten AST supplies executable expressions and spans. Keep
-  // diagnostic labels from the source, including nested and multi-value calls.
-  for (i, md) in modules.iter().enumerate() {
-    let before = match original.g.modules.iter().find(fn(m: resolve.Module) { m.path == md.path }) { Some(m) => traces(m.program), None => continue }
-    if before.is_empty() { continue }
-    let after = traces(md.program)
-    if before.len() != after.len() { continue }
-    let mut arena = md.program.arena
-    for (j, (id, n)) in after.iter().enumerate() {
-      let label = ast.Name { text: before[j].1.text, ..n }
-      arena[id] = ast.Expr { kind: ast.Syntax.Expr(ast.ExprKind.Call(label)), ..arena[id] }
-    }
-    modules[i] = resolve.Module { program: ast.Program { arena, ..md.program }, ..md }
-  }
-  infer.check(resolve.globals(modules)?)
-}
-
-fn project(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
+// The projected sources, and the parts of each file that changed.
+fn project(files: Array[(String, String)], c: infer.Checked) -> (Array[(String, String)], Map[Int, Array[Part]]) {
+  let mut parts: Map[Int, Array[Part]] = Map.new()
   if !c.coercions.entries().any(fn(e: (Int, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
-    return files
+    return (files, parts)
   }
-  let mut result: Array[(String, String)] = []
-  for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
-  result
+  let mut result = files
+  for i in 0..<files.len() {
+    if let Some(next) = upcast.elaborate(c, files, i) {
+      result[i] = (files[i].0, drafts.text(next))
+      parts = parts.insert(i, next.parts)
+    }
+  }
+  (result, parts)
 }
 
 // Only forward errors that positional seed syntax can no longer express.
@@ -133,16 +104,15 @@ pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)
     let source = sources[i].1
     if source == files[i].1 { problems = problems.push(p) } else {
       let (_, moved) = parser.specialize_mapped(source)
-      let start = parser.unspecialize(moved, p.at.start, source.byte_len())
-      let end = parser.unspecialize(moved, p.at.end, source.byte_len())
+      let (start, end) = drafts.place(moved, p.at.start, p.at.end)
       problems = problems.push(Problem { at: Loc { file: i, start, end }, ..p })
     }
   }
-  let bound = arguments.normalize(files, c)
-  if bound == files {
-    return (project(files, c), problems)
+  let (bound, moved) = arguments.normalize(files, c)
+  if moved.is_empty() {
+    return (project(files, c).0, problems)
   }
-  match check_lenient(bound) { Ok((checked, _)) => (project(bound, checked), problems), Err(_) => (bound, problems) }
+  match check_lenient(bound) { Ok((checked, _)) => (project(bound, checked).0, problems), Err(_) => (bound, problems) }
 }
 
 // Best-effort body inference for host translation and differential tests.
@@ -269,11 +239,31 @@ fn interpolation_types() {
 fn argument_binding() {
   let lib = ("lib", "module lib\nfn port() -> Int { 42 }\npub fn connect(a: Int, b: Int = port()) -> Int { a - b }")
   let src = "import lib\nfn f(a: Int) -> Int { lib.connect(b: lib.connect(a:), a:) }"
-  let (_, sources) = prepare([("@", src), lib]).unwrap()
+  let (_, sources, _) = prepare([("@", src), lib]).unwrap()
   assert sources[0].1.contains("let __shikiArg0 = lib.connect(a, lib.__shikiArgdefaultArg")
   assert sources[0].1.contains("lib.connect(__shikiArg1, __shikiArg0)")
   assert check_package([("@", "import lib.{connect}\nfn f() -> Int { connect(3) }"), lib]).is_ok()
   assert check_package([("@", "fn pad[T](xs: Array[T], extra: Array[T] = []) -> Int { xs.len() + extra.len() }\nfn f() -> Int { pad[Int](xs: [1]) }")]).is_ok()
+}
+
+@test
+fn problems_and_labels_keep_the_written_place() {
+  let src = "import a\nimport b\nfn pick(x: Int, y: Int = 2) -> Int { x - y }\nfn f() -> Int {\n  let é = pick(y: 1, x: 2)\n  dbg!(pick(y: é, x: 3),\n    b.g())\n  é\n}"
+  let lib = ("b", "module b\nfn two() -> Int { 2 }\npub fn g(n: Int = two()) -> Int { n }")
+  let (c, texts, way) = prepare([("@", src), ("a", "module a"), lib]).unwrap()
+  // The imports of a default value do not renumber the modules.
+  assert c.g.modules.iter().map(fn(m: resolve.Module) { m.path }).collect() == ["@", "a", "b"]
+  assert texts[0].1 != src
+  let labels = origins.traced(origins.none(), c.g.modules).labels.values().collect()
+  assert labels == [["$dbg:6] pick(y: é, x: 3) = ", "$dbg:6] b.g() = "]]
+  let written = lexer.source_of(src)
+  let moved = lexer.source_of(texts[0].1)
+  for (site, _) in c.types {
+    if site.file == 0 && site.start < texts[0].1.byte_len() && lexer.excerpt(moved, site.start, site.end) == "é" {
+      let at = origins.problem(way, resolve.problem("", site, "")).at
+      assert lexer.excerpt(written, at.start, at.end) == "é"
+    }
+  }
 }
 
 @test

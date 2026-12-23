@@ -1,0 +1,8 @@
+import first
+import second
+
+fn main() effects { Console } {
+  println(first.write(name: "日本", id: 1))
+  println(second.div(over: 2))
+  println(second.div(by: 0, over: 1))
+}

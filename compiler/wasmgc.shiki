@@ -3326,7 +3326,7 @@ pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, Str
 }
 
 // The files as the user wrote them. Generated codecs are not part of them, and
-// `origins` leads from the checked text back to these files (ADR 0368).
+// `origins` leads from the checked text back to these files (ADR 0371).
 pub struct Written {
   pub files: Array[(String, String)],
   pub trace_files: Array[(String, String)],
@@ -3334,16 +3334,16 @@ pub struct Written {
 }
 
 pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, written: Written, disabled: String) -> Result[Array[Int], resolve.Problem] {
-  let checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { origins.problem(written.origins, d) })?
-  generate_checked(checked, wasi, written, disabled)
+  let (checked, _, later) = check.prepare(sources).map_err(fn(d: resolve.Problem) { origins.problem(written.origins, d) })?
+  generate_checked(origins.checked(written.origins, checked), wasi, Written { origins: origins.then(written.origins, later), ..written }, disabled)
 }
 
 pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, disabled: String) -> Result[Array[Int], resolve.Problem] {
   let files = if wasi { written.files } else { [] }
-  let trace_files = written.trace_files
+  let trace_files = origins.listing(written.origins, written.trace_files)
   let placed = fn(result: Result[ir.Program, resolve.Problem]) {
     match result {
-      Ok(p) => Ok(origins.program(written.origins, p, written.files, trace_files)),
+      Ok(p) => Ok(origins.program(written.origins, p)),
       Err(d) => Err(origins.problem(written.origins, d)),
     }
   }
@@ -3867,7 +3867,7 @@ fn provider_helper(b: Body, name: String) -> (Body, Int) {
 }
 
 // Send a packet to the document host four bytes at a time and read the reply
-// the same way (ADR 0368). Locals: the byte count, the position, the current
+// the same way (ADR 0371). Locals: the byte count, the position, the current
 // word and the reply.
 fn formats_helper(b: Body) -> (Body, Int) {
   if let Some(id) = b.x.named.get("dense.formats") {

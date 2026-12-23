@@ -3,6 +3,8 @@ module parser
 import ast
 import units as si
 import derive
+import drafts
+import drafts.{Draft, Part}
 import layout
 import ast.{Tree, Node, Span, Name, TypeExpr, TypeKind, Effects, Visibility, Attribute, TypeParam, Param, Prototype, Function, Expr, ExprKind, Syntax, Statement, Pattern, Program}
 import lexer
@@ -5327,10 +5329,12 @@ fn closed(args: Array[String], open: Set[String]) -> Bool {
   true
 }
 
-fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String) -> (String, Array[Instance], Array[(Int, Int, Int)]) {
+// Characters `from..<to` as written.
+fn kept(p: Input, out: Draft, from: Int, to: Int) -> Draft { drafts.copy(out, lexer.slice(p.source.chars, from, to), p.source.offsets[from]) }
+
+fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String) -> (Draft, Array[Instance]) {
   let mut instances = known
-  let mut sites: Array[(Int, Int, Int)] = []
-  let mut out = ""
+  let mut out = drafts.empty()
   let mut pos = p.ts[a].first
   let mut i = a
   while i < b {
@@ -5345,38 +5349,23 @@ fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[Stri
         symbol = prefix + instances.len().to_string()
         instances = instances.push(Instance { head: word, args, symbol })
       }
-      out += lexer.slice(p.source.chars, pos, p.ts[i].first) + symbol
-      sites = sites.push((p.ts[i].start, p.ts[p.close[i + 1]].end, symbol.byte_len()))
+      let site = (p.ts[i].start, p.ts[p.close[i + 1]].end)
+      out = drafts.generate(kept(p, out, pos, p.ts[i].first), symbol, site)
       i = p.close[i + 1]
       pos = p.ts[i].last
     } else if bindings.contains_key(word) {
-      out += lexer.slice(p.source.chars, pos, p.ts[i].first) + bindings.get(word).unwrap()
+      out = drafts.generate(kept(p, out, pos, p.ts[i].first), bindings.get(word).unwrap(), (p.ts[i].start, p.ts[i].end))
       pos = p.ts[i].last
     }
     i += 1
   }
-  (out + lexer.slice(p.source.chars, pos, p.ts[b].first), instances, sites)
+  (kept(p, out, pos, p.ts[b].first), instances)
 }
 
 pub fn specialize_objects(source: String) -> String { specialize_mapped(source).0 }
 
-// Map a byte offset of the specialized source back to the source as
-// written: each site is (start, end, length of its replacement).
-pub fn unspecialize(sites: Array[(Int, Int, Int)], at: Int, limit: Int) -> Int {
-  let mut delta = 0
-  for (a, b, n) in sites {
-    if at < a + delta {
-      return at - delta
-    }
-    if at < a + delta + n {
-      return a
-    }
-    delta += n - (b - a)
-  }
-  if at - delta > limit { limit } else { at - delta }
-}
-
-pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
+// The specialized source and its parts, or no parts when nothing changed.
+pub fn specialize_mapped(source: String) -> (String, Array[Part]) {
   if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
     return (source, [])
   }
@@ -5426,8 +5415,7 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
   while source.contains(prefix) { prefix += "X" }
   // A reached declaration the parser cannot take as written, with a bound
   // on a parameter or a supertrait, is dropped; its lines stay.
-  let mut out = lexer.slice(p.source.chars, 0, p.ts[0].first)
-  let mut sites: Array[(Int, Int, Int)] = []
+  let mut out = kept(p, drafts.empty(), 0, p.ts[0].first)
   let mut instances: Array[Instance] = []
   let mut pos = 0
   for i in 0..<end - 2 {
@@ -5436,20 +5424,17 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
     let bounded = instance_args(p, i + 2, Map.new()).iter().any(fn(a: String) { a.contains(":") })
     if !bounded && p.w[p.close[i + 2] + 1] != ":" { continue }
     let start = if i > 0 && p.w[i - 1] == "pub" { i - 1 } else { i }
-    let (part, next, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, prefix)
+    let (part, next) = specialize_range(p, pos, start, names, open, Map.new(), instances, prefix)
     instances = next
-    sites = sites.concat(moved)
     let mut lines = ""
     for ch in p.source.chars[p.ts[start].first..<p.ts[after].first] {
       if ch == '\n' { lines += "\n" }
     }
-    out += part + lines
-    sites = sites.push((p.ts[start].start, p.ts[after].start, lines.byte_len()))
+    out = drafts.generate(drafts.append(out, part), lines, (p.ts[start].start, p.ts[after].start))
     pos = after
   }
-  let (part, initial, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, prefix)
-  out += part
-  sites = sites.concat(moved)
+  let (part, initial) = specialize_range(p, pos, end, names, open, Map.new(), instances, prefix)
+  out = drafts.append(out, part)
   instances = initial
   index = 0
   while index < instances.len() {
@@ -5464,10 +5449,12 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
     }
     let mut bindings: Map[String, String] = Map.new()
     for j in 0..<params.len() { bindings = bindings.insert(params[j], inst.args[j]) }
-    let (body, next, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, prefix)
+    let (body, next) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, prefix)
     instances = next
-    out += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
+    let site = (p.ts[i].start, p.ts[i + 1].end)
+    let head = "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " "
+    out = drafts.generate(drafts.append(drafts.generate(out, head, site), body), "\n", site)
     index += 1
   }
-  (out, sites)
+  (drafts.text(out), out.parts)
 }

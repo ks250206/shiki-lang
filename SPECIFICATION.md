@@ -1024,6 +1024,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | ADR | 項目 |
 | --- | --- |
 | [ADR 0367](specification/0367-wasm-core-lowering-and-ownership.md) | 共通の Core lowering と Native 専用機能の境界・Wasm の所有権 |
+| [ADR 0371](specification/0371-wasm-static-codecs.md) | Wasm の静的コーデックと、生成したコードの位置 |
 
 ## 15. 保留事項
 

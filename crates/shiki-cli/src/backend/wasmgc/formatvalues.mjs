@@ -1,5 +1,5 @@
 // The names that documents.mjs and yamlread.mjs take from the JavaScript
-// target's runtime, for the `shiki:formats` host (ADR 0368). There is no
+// target's runtime, for the `shiki:formats` host (ADR 0371). There is no
 // decoded type here: a YAML hint of `compiler/native_formats.shiki` stands in
 // for the shape that guides plain scalars (ADR 0144).
 class CodecData {

@@ -1,0 +1,36 @@
+struct Doc { text: String }
+
+fn filled(unit: String, doublings: Int) -> String {
+  let mut out = unit
+  for _ in 0..<doublings { out = out + out }
+  out
+}
+
+fn size(result: Result[String, String]) -> Result[Int, String] { result.map(fn(s: String) { s.byte_len() }) }
+
+fn read(result: Result[Doc, String]) -> Result[Int, String] { result.map(fn(d: Doc) { d.text.byte_len() }) }
+
+fn main() effects { Console } {
+  let half = filled("x", 21)
+  let whole = half + half
+  let head = "text = \"\""
+  let fits = whole.substring(0, whole.len() - head.len()).unwrap()
+  println(read(Toml.decode("text = \"" + fits + "\"")))
+  println(read(Toml.decode("text = \"" + fits + "x\"")))
+  let yaml = whole.substring(0, whole.len() - 6).unwrap()
+  println(read(Yaml.decode("text: " + yaml)))
+  println(read(Yaml.decode("text: " + yaml + "x")))
+  // Larger than the packet of any document that the limits admit.
+  let huge = filled(whole, 4) + "x"
+  println(read(Toml.decode(huge)))
+  println(read(Yaml.decode(huge)))
+  println(size(Toml.encode(Doc { text: fits })))
+  println(size(Toml.encode(Doc { text: whole })))
+  println(size(Yaml.encode(Doc { text: whole })))
+  // The text between the module and the engine is longer than the document.
+  let control = filled("\u{1}", 22)
+  println(size(Toml.encode(Doc { text: control })))
+  println(size(Yaml.encode(Doc { text: control })))
+  println(size(Toml.encode(Doc { text: huge })))
+  println(size(Yaml.encode(Doc { text: huge })))
+}

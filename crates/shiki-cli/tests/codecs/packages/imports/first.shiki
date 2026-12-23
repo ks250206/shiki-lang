@@ -1,0 +1,5 @@
+module first
+
+struct Row { id: Int }
+
+pub fn write(id: Int, name: String = "é") -> String { Json.encode(Row { id: id + name.len() }).unwrap() }
