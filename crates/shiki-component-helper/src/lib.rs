@@ -24,8 +24,7 @@ use wasmtime::{
     },
 };
 
-/// The locked version in Cargo.toml.
-pub const ENGINE: &str = "wasmtime/52.0.1";
+pub use wire::ENGINE;
 
 #[derive(Debug, Clone)]
 pub struct Failure {

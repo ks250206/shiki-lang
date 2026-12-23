@@ -1,25 +1,29 @@
 //! The parent's half of `"engine": "wasmtime"` (ADR 0364 section 7, ADR
-//! 0365). It checks the grant's component against the WIT, starts the helper
-//! with nothing but its pipes, and gives up on it after the deadline. The
-//! helper limits its own memory before it reads anything.
-use super::{Control, Result, wire};
-use crate::wit_schema::{Direction, Schema};
+//! 0365). It starts the helper with nothing but its pipes, and gives up on it
+//! after the deadline. The helper limits its own memory before it reads
+//! anything.
+//!
+//! No step can hold the caller for longer than the deadline and `GRACE`. Files,
+//! types and the start of a process are left to a thread ([`within`]), the
+//! pipes have threads of their own, and nobody waits for any of them to end.
+use super::{Control, Result, decode, wire};
+use crate::wit_schema::Schema;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     io::Read,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 /// How long the helper may take to report the end of a call that has to stop.
-/// After that it is killed.
+/// After that it is killed. One such time follows the deadline or the
+/// cancellation of a call, and nothing extends it.
 const GRACE: Duration = Duration::from_millis(250);
 /// How often a waiting call looks for a cancellation.
 const POLL: Duration = Duration::from_millis(5);
@@ -38,8 +42,52 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub(in crate::host) struct Sessions {
     helpers: Mutex<BTreeMap<PathBuf, Arc<Session>>>,
-    /// The types of each component, by the hash of its bytes.
-    components: Mutex<HashMap<Digest, Arc<Schema>>>,
+    types: Types,
+}
+
+/// The types of each component, by the hash of its bytes.
+#[derive(Clone, Default)]
+pub(super) struct Types(Arc<Mutex<HashMap<Digest, Arc<Schema>>>>);
+
+impl Types {
+    pub(super) fn get(&self, bytes: &[u8]) -> Result<Arc<Schema>> {
+        let digest = Sha256::digest(bytes).into();
+        if let Some(schema) = lock(&self.0).get(&digest) {
+            return Ok(schema.clone());
+        }
+        let schema = Arc::new(decode::schema(bytes)?);
+        let mut known = lock(&self.0);
+        if known.len() >= COMPONENTS {
+            known.clear();
+        }
+        known.insert(digest, schema.clone());
+        Ok(schema)
+    }
+}
+
+/// Runs a job that may block on a thread of its own. The caller leaves at the
+/// deadline or the cancellation. A result that comes later is dropped, and a
+/// helper that starts too late is killed by that.
+pub(super) fn within<T: Send + 'static>(
+    control: &Control,
+    deadline: Instant,
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    stopped(control, deadline)?;
+    let (send, done) = channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(job().map_err(|e| e.to_string()));
+    })?;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let result = done.recv_timeout(left.min(POLL));
+        stopped(control, deadline)?;
+        match result {
+            Ok(result) => return Ok(result?),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("WIT call failed to start".into()),
+        }
+    }
 }
 
 /// One helper process at a time, and one call at a time in it.
@@ -73,43 +121,8 @@ fn installed() -> Result<PathBuf> {
 }
 
 impl Sessions {
-    /// The types of a component. It must not ask the host for a function. The
-    /// helper checks the other imports before it compiles.
-    pub(super) fn types(&self, bytes: &[u8]) -> Result<Arc<Schema>> {
-        use wit_parser::decoding::{DecodedWasm, decode};
-        let digest = Sha256::digest(bytes).into();
-        if let Some(schema) = lock(&self.components).get(&digest) {
-            return Ok(schema.clone());
-        }
-        if !wasmparser::Parser::is_component(bytes) {
-            return Err("expected a WIT component, not a core module".into());
-        }
-        let DecodedWasm::Component(resolve, world) =
-            decode(bytes).map_err(|e| format!("invalid WIT component: {e:#}"))?
-        else {
-            return Err("expected executable WIT component".into());
-        };
-        let schema = Schema::decoded(resolve, world)?;
-        let imports = schema
-            .functions
-            .iter()
-            .filter(|f| f.key.direction == Direction::Import)
-            .map(|f| format!("'{}'", f.key.canonical()))
-            .collect::<Vec<_>>();
-        if !imports.is_empty() {
-            return Err(format!(
-                "WIT component imports capabilities that no policy grants: {}",
-                imports.join(", ")
-            )
-            .into());
-        }
-        let schema = Arc::new(schema);
-        let mut known = lock(&self.components);
-        if known.len() >= COMPONENTS {
-            known.clear();
-        }
-        known.insert(digest, schema.clone());
-        Ok(schema)
+    pub(super) fn types(&self) -> Types {
+        self.types.clone()
     }
 
     /// The deadline covers the whole request: the wait for another call, the
@@ -127,6 +140,17 @@ impl Sessions {
         let session = lock(&self.helpers).entry(path.clone()).or_default().clone();
         let mut lease = session.lease(control, deadline)?;
         lease.call(&path, control, deadline, request)
+    }
+}
+
+impl Drop for Session {
+    /// The program ends. Its helper should be gone by then, but a system that
+    /// takes long for that must not hold up the program.
+    fn drop(&mut self) {
+        let slot = self.slot.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(helper) = &mut slot.helper {
+            helper.finish();
+        }
     }
 }
 
@@ -160,6 +184,29 @@ fn stopped(control: &Control, deadline: Instant) -> Result<()> {
         Ok(())
     }
 }
+
+/// The whole reply to `hello`. A helper has to enforce a memory limit, and
+/// says which.
+fn greeting(reply: &[Vec<u8>]) -> Result<()> {
+    let limit = match reply {
+        [protocol, engine, limit]
+            if protocol == wire::PROTOCOL.as_bytes() && engine == wire::ENGINE.as_bytes() =>
+        {
+            limit.as_slice().try_into().map(u64::from_le_bytes).ok()
+        }
+        _ => None,
+    };
+    match limit {
+        None => Err("is not a WIT component helper for this version of shiki".into()),
+        Some(1..=MEMORY) => Ok(()),
+        Some(n) => Err(format!(
+            "does not limit its memory to {MEMORY} bytes. It reports {n}, where 0 means no limit"
+        )
+        .into()),
+    }
+}
+
+const MEMORY: u64 = wire::MEMORY as u64;
 
 /// The right to use the helper. A helper that broke is not returned.
 struct Lease<'a> {
@@ -200,20 +247,18 @@ impl Lease<'_> {
             .filter(|h| h.loaded.contains_key(&digest) || h.loaded.len() < COMPONENTS);
         let helper = match current {
             Some(helper) => helper,
-            None => Helper::start(path)?,
+            None => {
+                let path = path.to_owned();
+                within(control, deadline, move || Helper::start(&path))?
+            }
         };
         let helper = self.helper.insert(helper);
         if !helper.greeted {
             helper.send(&[b"hello"]);
             let (reply, stop) = helper.receive(None, control, deadline)?;
-            let reply = reply?;
-            if reply.first().map(Vec::as_slice) != Some(wire::PROTOCOL.as_bytes()) {
+            if let Err(why) = reply.and_then(|reply| greeting(&reply)) {
                 helper.kill();
-                return Err(format!(
-                    "{} is not a WIT component helper for this version of shiki",
-                    path.display()
-                )
-                .into());
+                return Err(format!("{} {why}", path.display()).into());
             }
             helper.greeted = true;
             stop?;
@@ -264,13 +309,15 @@ impl Lease<'_> {
 }
 
 struct Helper {
-    child: Child,
+    /// `None` after the kill. A thread then waits for the end.
+    child: Option<Child>,
     /// Frames for the thread that writes. A helper that does not read cannot
     /// block the caller then.
     requests: Option<Sender<Vec<u8>>>,
     replies: Receiver<(Instant, Frame)>,
-    threads: Vec<JoinHandle<()>>,
     errors: Arc<Mutex<Vec<u8>>>,
+    /// Disconnected when all of `errors` has arrived.
+    errors_end: Receiver<()>,
     greeted: bool,
     usable: bool,
     loaded: HashMap<Digest, u64>,
@@ -302,38 +349,40 @@ impl Helper {
         let (send, replies) = channel();
         let errors = Arc::new(Mutex::new(Vec::new()));
         let kept = errors.clone();
-        // All three end with the process, or when the pipe closes.
-        let threads = vec![
-            std::thread::spawn(move || {
-                for frame in frames {
-                    // The missing reply reports a failed write.
-                    if wire::write(&mut input, &frame).is_err() {
-                        return;
-                    }
+        let (errors_open, errors_end) = channel::<()>();
+        // All three end when their pipe closes. That is usually the end of the
+        // process, but a process that it started can keep the pipes open. So
+        // nothing waits for these threads.
+        std::thread::spawn(move || {
+            for frame in frames {
+                // The missing reply reports a failed write.
+                if wire::write(&mut input, &frame).is_err() {
+                    return;
                 }
-            }),
-            std::thread::spawn(move || {
-                while let Ok(Some(reply)) = wire::read(&mut output) {
-                    if send.send((Instant::now(), reply)).is_err() {
-                        return;
-                    }
+            }
+        });
+        std::thread::spawn(move || {
+            while let Ok(Some(reply)) = wire::read(&mut output) {
+                if send.send((Instant::now(), reply)).is_err() {
+                    return;
                 }
-            }),
-            std::thread::spawn(move || {
-                let mut chunk = [0; 1024];
-                while let Ok(n @ 1..) = stderr.read(&mut chunk) {
-                    let mut kept = lock(&kept);
-                    let room = 1024 - kept.len();
-                    kept.extend(&chunk[..n.min(room)]);
-                }
-            }),
-        ];
+            }
+        });
+        std::thread::spawn(move || {
+            let _open = errors_open;
+            let mut chunk = [0; 1024];
+            while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+                let mut kept = lock(&kept);
+                let room = 1024 - kept.len();
+                kept.extend(&chunk[..n.min(room)]);
+            }
+        });
         Ok(Self {
-            child,
+            child: Some(child),
             requests: Some(requests),
             replies,
-            threads,
             errors,
+            errors_end,
             greeted: false,
             usable: true,
             loaded: HashMap::new(),
@@ -342,7 +391,7 @@ impl Helper {
     }
 
     fn if_alive(mut self) -> Option<Self> {
-        let running = matches!(self.child.try_wait(), Ok(None));
+        let running = matches!(self.child.as_mut().map(Child::try_wait), Some(Ok(None)));
         (self.usable && running).then_some(self)
     }
 
@@ -402,7 +451,7 @@ impl Helper {
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    let message = self.ended();
+                    let message = self.ended(stop.map_or(deadline, |(at, _)| at) + GRACE);
                     return Err(stop.map_or(message, |(_, why)| why.to_owned()).into());
                 }
             }
@@ -425,19 +474,16 @@ impl Helper {
         }
     }
 
-    /// The output closed. Say why, with what the helper wrote to stderr.
-    fn ended(&mut self) -> String {
-        // One that ends by itself keeps its own exit status.
-        let limit = Instant::now() + GRACE;
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < limit {
-            std::thread::sleep(POLL);
-        }
+    /// The output closed. Say why, with what the helper wrote to stderr. One
+    /// that ends by itself keeps its own exit status, but it has to do so
+    /// before `kill_at`.
+    fn ended(&mut self, kill_at: Instant) -> String {
+        let limit = kill_at.min(Instant::now() + GRACE);
+        let status = self.wait(limit);
         self.kill();
-        let status = self
-            .child
-            .wait()
-            .map_or_else(|e| e.to_string(), |s| s.to_string());
-        self.join();
+        let left = limit.saturating_duration_since(Instant::now());
+        let _ = self.errors_end.recv_timeout(left);
+        let status = status.map_or("it closed its output".into(), |s| s.to_string());
         let errors = lock(&self.errors);
         let errors = String::from_utf8_lossy(&errors);
         match errors.trim() {
@@ -446,24 +492,171 @@ impl Helper {
         }
     }
 
-    fn kill(&mut self) {
-        self.usable = false;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn wait(&mut self, limit: Instant) -> Option<ExitStatus> {
+        loop {
+            match self.child.as_mut()?.try_wait() {
+                Ok(None) if Instant::now() < limit => std::thread::sleep(POLL),
+                status => return status.ok().flatten(),
+            }
+        }
     }
 
-    fn join(&mut self) {
+    /// Does not wait for the end of the process.
+    fn kill(&mut self) {
+        self.usable = false;
         self.requests = None;
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = std::thread::Builder::new().spawn(move || child.wait());
+            }
         }
+    }
+
+    fn finish(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
+        self.wait(Instant::now() + GRACE);
     }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.join();
+        self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn after(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn a_greeting_has_every_field_and_a_limit() {
+        let reply = |limit: u64| {
+            vec![
+                wire::PROTOCOL.into(),
+                wire::ENGINE.into(),
+                limit.to_le_bytes().to_vec(),
+            ]
+        };
+        for limit in [1, 100 << 20, MEMORY] {
+            greeting(&reply(limit)).unwrap();
+        }
+        for limit in [0, MEMORY + 1, u64::MAX] {
+            let e = greeting(&reply(limit)).unwrap_err().to_string();
+            assert!(e.contains(&format!("It reports {limit},")), "{e}");
+        }
+        let changed = |i: usize, field: &[u8]| {
+            let mut reply = reply(MEMORY);
+            reply[i] = field.into();
+            reply
+        };
+        for bad in [
+            vec![],
+            reply(MEMORY)[..1].to_vec(),
+            reply(MEMORY)[..2].to_vec(),
+            [reply(MEMORY), vec![vec![]]].concat(),
+            changed(0, b"shiki-component-helper/0"),
+            changed(1, b"wasmtime/52.0.0"),
+            changed(1, b""),
+            changed(2, &MEMORY.to_le_bytes()[..7]),
+            changed(2, &[1; 9]),
+        ] {
+            let e = greeting(&bad).unwrap_err().to_string();
+            assert!(e.starts_with("is not a WIT component helper"), "{e}");
+        }
+    }
+
+    /// Something that waits for its input, as an idle helper does.
+    fn idle() -> Helper {
+        let path = if cfg!(windows) {
+            Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32\\sort.exe")
+        } else {
+            "/bin/cat".into()
+        };
+        Helper::start(&path).unwrap()
+    }
+
+    fn running(pid: u32) -> bool {
+        let out = if cfg!(windows) {
+            Command::new("tasklist")
+                .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+                .output()
+        } else {
+            Command::new("ps").args(["-p", &pid.to_string()]).output()
+        };
+        String::from_utf8_lossy(&out.unwrap().stdout).contains(&pid.to_string())
+    }
+
+    fn gone(pid: u32) {
+        let limit = after(10_000);
+        while running(pid) {
+            assert!(Instant::now() < limit, "process {pid} still runs");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// The job is still busy when the caller leaves. The helper that it then
+    /// starts is killed, although nobody waits for it.
+    #[test]
+    fn a_helper_that_starts_too_late_is_killed() {
+        for (ms, why) in [(500, wire::TIMEOUT), (60_000, wire::CANCELLED)] {
+            let stop = Arc::new(OnceLock::new());
+            let mut control = Control::default();
+            control.groups.push((stop.clone(), 1));
+            let (begin, began) = channel::<()>();
+            std::thread::spawn(move || {
+                began.recv().unwrap();
+                if why == wire::CANCELLED {
+                    stop.set(Instant::now()).unwrap();
+                }
+            });
+            let (open, gate) = channel::<()>();
+            let (send, pid) = channel();
+            let start = Instant::now();
+            let result = within(&control, after(ms), move || {
+                begin.send(()).unwrap();
+                gate.recv().unwrap();
+                let helper = idle();
+                let pid = helper.child.as_ref().unwrap().id();
+                send.send((pid, running(pid))).unwrap();
+                Ok(helper)
+            });
+            assert_eq!(result.err().unwrap().to_string(), why);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            open.send(()).unwrap();
+            let (pid, ran) = pid.recv().unwrap();
+            assert!(ran);
+            gone(pid);
+        }
+    }
+
+    #[test]
+    fn within_passes_results_and_errors_on() {
+        let control = Control::default();
+        assert_eq!(within(&control, after(60_000), || Ok(1)).unwrap(), 1);
+        let e = within::<()>(&control, after(60_000), || Err("no".into())).unwrap_err();
+        assert_eq!(e.to_string(), "no");
+        // Nothing starts after the deadline.
+        let e = within::<()>(&control, Instant::now(), || unreachable!()).unwrap_err();
+        assert_eq!(e.to_string(), wire::TIMEOUT);
+    }
+
+    /// The end of the output does not start a new period.
+    #[test]
+    fn one_time_limits_the_wait_for_an_end() {
+        let mut helper = idle();
+        let pid = helper.child.as_ref().unwrap().id();
+        let start = Instant::now();
+        let message = helper.ended(start);
+        assert!(start.elapsed() < GRACE, "{:?}", start.elapsed());
+        assert_eq!(message, "WIT component helper ended: it closed its output");
+        gone(pid);
     }
 }

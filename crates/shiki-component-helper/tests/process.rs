@@ -4,12 +4,20 @@ mod churn;
 mod common;
 use churn::{CHURN, RUN};
 use common::*;
-use shiki_component_helper::{ENGINE, process::MEMORY, wire};
+use shiki_component_helper::{
+    ENGINE,
+    process::{Heap, MEMORY},
+    wire,
+};
 use std::{
     io::Read,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+
+/// As in the helper. Only a child of these tests lowers it.
+#[global_allocator]
+static HEAP: Heap = Heap::new(usize::MAX);
 
 struct Client(Child);
 
@@ -79,28 +87,28 @@ fn handshake_reports_the_memory_limit() {
     let reply = h.receive().unwrap();
     assert_eq!(reply[0], wire::PROTOCOL.as_bytes());
     assert_eq!(reply[1], ENGINE.as_bytes());
-    let limited = cfg!(any(windows, target_os = "linux"));
-    let want = if limited { MEMORY as u64 } else { 0 };
-    assert_eq!(reply[2], want.to_le_bytes());
+    assert_eq!(reply[2], (MEMORY as u64).to_le_bytes());
+    assert_eq!(reply.len(), 3);
+    let version = ENGINE.strip_prefix("wasmtime/").unwrap();
+    let locked = format!("wasmtime = {{ version = \"={version}\"");
+    assert!(include_str!("../Cargo.toml").contains(&locked));
     let with_argument = Command::new(HELPER).arg("x").output().unwrap();
     assert_eq!(with_argument.status.code(), Some(2));
 }
 
 /// One long function costs far more memory than many short ones. With a small
 /// limit the process ends, and the compiler cannot take more from the system.
-#[cfg(any(windows, target_os = "linux"))]
-#[test]
-fn compilation_cannot_exceed_the_memory_limit() {
+fn compile_with_a_limit(test: &str, set: impl Fn(usize)) {
     const CHILD: &str = "SHIKI_TEST_MEMORY_LIMIT";
     let bytes = bulky(1, 20_000);
     if let Ok(limit) = std::env::var(CHILD) {
-        assert!(shiki_component_helper::process::limit_memory(limit.parse().unwrap()).unwrap());
+        set(limit.parse().unwrap());
         runtime().compile(&bytes).unwrap();
         return;
     }
     let child = |limit: usize| {
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "compilation_cannot_exceed_the_memory_limit"])
+            .args(["--exact", test])
             .env(CHILD, limit.to_string())
             .output()
             .unwrap()
@@ -110,6 +118,23 @@ fn compilation_cannot_exceed_the_memory_limit() {
     let errors = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(errors.contains("memory allocation of"), "{errors}");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn compilation_cannot_exceed_the_limit_of_the_system() {
+    compile_with_a_limit("compilation_cannot_exceed_the_limit_of_the_system", |n| {
+        let set = shiki_component_helper::process::limit_memory(n).unwrap();
+        assert_eq!(set, Some(n));
+    });
+}
+
+/// The only one of the two that macOS has.
+#[test]
+fn compilation_cannot_exceed_the_limit_of_the_heap() {
+    compile_with_a_limit("compilation_cannot_exceed_the_limit_of_the_heap", |n| {
+        HEAP.lower(n);
+    });
 }
 
 #[test]
@@ -171,7 +196,11 @@ fn the_helper_ends_with_its_input() {
     let mut h = Client::start();
     h.load(0, "f", &core(CHURN, RUN)).unwrap();
     h.begin(0, 1, "f", &[], LONG);
-    std::thread::sleep(Duration::from_millis(100));
+    // The helper holds one request while it works. It reads the last frame,
+    // which no pipe can hold, only after it has put the second request there,
+    // and that has room only after the call left it.
+    h.send(&[b"nonsense"]);
+    h.send(&[b"cancel", &0u64.to_le_bytes(), &vec![0; 1 << 20]]);
     let (rest, took) = h.close();
     assert!(rest.is_empty(), "the call had already finished");
     assert!(took < Duration::from_millis(500), "{took:?}");

@@ -23,6 +23,12 @@ use std::io::{self, Read, Write};
 
 /// Changes with every incompatible change of this file.
 pub const PROTOCOL: &str = "shiki-component-helper/1";
+/// The version that Cargo.toml of the helper locks. The parent accepts no
+/// other engine.
+pub const ENGINE: &str = "wasmtime/52.0.1";
+/// The most memory that a helper may use. It reports what it enforces, and
+/// the parent refuses a helper that reports nothing or more than this.
+pub const MEMORY: usize = 512 << 20;
 
 pub const FUEL: u64 = 10_000_000;
 pub const MODULE_BYTES: usize = 1 << 20;

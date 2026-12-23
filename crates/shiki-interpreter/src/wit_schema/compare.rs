@@ -290,21 +290,23 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    fn key(&mut self, key: &Key, problems: &mut Vec<Problem>) {
-        let row = self.expected.function(key).expect("a row of this schema");
-        match self.actual.function(key) {
+    fn row(&mut self, row: &FunctionRow, problems: &mut Vec<Problem>) {
+        match self.actual.function(&row.key) {
             Some(found) => self.function(row, found, problems),
             None => problems.push(Problem {
                 location: row.location.clone(),
-                message: format!("missing {key}"),
+                message: format!("missing {}", row.key),
             }),
         }
     }
 }
 
 pub(super) fn conform_function(expected: &Schema, actual: &Schema, key: &Key) -> Result<(), Error> {
+    let row = expected
+        .function(key)
+        .ok_or_else(|| Error::one(None, format!("the expected WIT has no {key}")))?;
     let mut problems = Vec::new();
-    Comparison::new(expected, actual).key(key, &mut problems);
+    Comparison::new(expected, actual).row(row, &mut problems);
     Error::unless_empty(problems)
 }
 
@@ -315,23 +317,15 @@ pub(super) fn conform(
 ) -> Result<(), Error> {
     let mut problems = Vec::new();
     let mut comparison = Comparison::new(expected, actual);
-    let rows = |schema: &'_ Schema| {
-        schema
-            .functions
-            .iter()
-            .filter(|f| f.key.direction == direction)
-            .map(|f| f.key.clone())
-            .collect::<Vec<_>>()
-    };
-    for key in rows(expected) {
-        comparison.key(&key, &mut problems);
+    let wanted = |f: &&FunctionRow| f.key.direction == direction;
+    for row in expected.functions.iter().filter(wanted) {
+        comparison.row(row, &mut problems);
     }
-    for key in rows(actual) {
-        if expected.function(&key).is_none() {
-            let row = actual.function(&key).expect("a row of this schema");
+    for row in actual.functions.iter().filter(wanted) {
+        if expected.function(&row.key).is_none() {
             problems.push(Problem {
                 location: row.location.clone(),
-                message: format!("unexpected {key}"),
+                message: format!("unexpected {}", row.key),
             });
         }
     }

@@ -222,14 +222,14 @@ Copy `shiki-component-helper` (`shiki-component-helper.exe` on Windows) from `cr
 | Key | Meaning |
 | --- | --- |
 | `engine` | `"wasmi"` (default) or `"wasmtime"`. Neither replaces the other after a failure. |
-| `helper` | Absolute path of the program, if it is not beside `shiki`. Shiki does not search `PATH`. |
+| `helper` | Absolute path of the program, if it is not beside `shiki`. Shiki does not search `PATH`. The path must not contain `..`. A symbolic link is followed. |
 | `fuel` | Fuel for each call, 10 million by default and at most 100 billion. A loop of a million steps already needs more than the default. |
 
 `helper` and `fuel` are only valid with `"wasmtime"`. The generated module, its effects and the result types are the same for both engines. If the program is missing, the call returns an `Err` with the path.
 
 Before a call, Shiki compares the function and all its types in the component with the `.wit` file. Interface names must match exactly, including the version: a grant for `acme:store/kv@1.0.0#get` does not call `@1.2.0`. A component that imports a function or a resource is rejected. Imports that only name types are allowed.
 
-One helper process serves all calls of a program, one after another. It starts with the first call and keeps each component compiled, but every call gets a new instance. The policy's `timeout_ms` (10 seconds by default) covers everything from the wait for an earlier call to the result, including compilation. If the helper does not stop within 250 ms after the timeout or a cancellation, Shiki ends it and starts a new one for the next call.
+Within a policy, each `helper` path has one helper process, and entries with the same path share it. It serves their calls one after another. It starts with the first call and keeps each component compiled, but every call gets a new instance. The policy's `timeout_ms` (10 seconds by default) covers everything from reading the files to the result, including the wait for an earlier call and compilation. If the helper does not stop within 250 ms after the timeout or a cancellation, Shiki ends it and starts a new one for the next call.
 
 ### Limits
 
@@ -243,5 +243,5 @@ Each call creates a new guest instance. Start functions and host imports are not
 | Linear memory, and the Wasm GC heap | 32 MiB for each memory and for the heap, 64 MiB together |
 | Instances, memories and tables of a component | 32, 8 and 8 |
 | Data | 64 KiB for all arguments and for the result. Numbers and other fixed-size values count too. |
-| Memory of the helper process | 512 MiB on Windows and Linux. macOS does not enforce such a limit, so there only the other limits apply. |
+| Memory of the helper process | 512 MiB. On macOS it covers the memory for checking and compiling, but not the guest memory and Wasm GC heap in the row above or the compiled code. |
 | Time | `timeout_ms` of the policy |

@@ -7,6 +7,9 @@ use shiki_component_helper::{
 };
 use std::{collections::HashMap, io, sync::mpsc, time::Duration};
 
+#[global_allocator]
+static HEAP: process::Heap = process::Heap::new(process::MEMORY);
+
 fn main() {
     if std::env::args_os().len() != 1 {
         eprintln!("shiki starts this program for Wit.call. It takes no arguments.");
@@ -42,14 +45,16 @@ struct Loaded {
 }
 
 fn serve() {
-    // Where the system has a limit, there is no way to run without it.
-    let limited = match process::limit_memory(process::MEMORY) {
-        Ok(limited) => limited,
+    // Where the system has a limit, there is no way to run without it. The
+    // heap has one everywhere.
+    match process::limit_memory(process::MEMORY) {
+        Ok(Some(bytes)) => HEAP.lower(bytes),
+        Ok(None) => {}
         Err(e) => {
             eprintln!("cannot limit the memory of the process: {e}");
             std::process::exit(3);
         }
-    };
+    }
     let runtime = Runtime::new(Options::default()).expect("engine");
     let canceller = runtime.canceller.clone();
     let (send, requests) = mpsc::sync_channel(1);
@@ -77,7 +82,7 @@ fn serve() {
     let mut last = 0;
     let mut out = io::stdout().lock();
     for f in requests {
-        let frame = match answer(&runtime, limited, &mut loaded, &mut last, &f) {
+        let frame = match answer(&runtime, &mut loaded, &mut last, &f) {
             Ok(fields) => {
                 let mut all: Vec<&[u8]> = vec![b"ok"];
                 all.extend(fields.iter().map(Vec::as_slice));
@@ -93,20 +98,16 @@ fn serve() {
 
 fn answer(
     runtime: &Runtime,
-    limited: bool,
     loaded: &mut HashMap<u64, Loaded>,
     last: &mut u64,
     f: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>, Failure> {
     match f.first().map(Vec::as_slice) {
-        Some(b"hello") => {
-            let memory = if limited { process::MEMORY } else { 0 };
-            Ok(vec![
-                PROTOCOL.into(),
-                ENGINE.into(),
-                (memory as u64).to_le_bytes().into(),
-            ])
-        }
+        Some(b"hello") => Ok(vec![
+            PROTOCOL.into(),
+            ENGINE.into(),
+            (HEAP.limit() as u64).to_le_bytes().into(),
+        ]),
         Some(b"load") => {
             let id = number(f.get(1))?;
             let exports = text(f.get(2))?.lines().map(String::from).collect();

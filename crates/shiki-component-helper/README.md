@@ -24,15 +24,16 @@ or use the one that `SHIKI_BIN` names.
 | `src/check.rs` | Imports, start functions, tables and built-ins, before compilation |
 | `src/lib.rs` | Engine settings, limits, cancellation and one call |
 | `src/value.rs` | Values, and what counts towards the 64 KiB |
-| `src/process.rs` | The memory limit of the process |
+| `src/process.rs` | The memory limits of the process and its heap |
 | `src/main.rs` | The process: requests on stdin, replies on stdout |
 | `../shiki-interpreter/src/host/wit/wire.rs` | The protocol, shared with `shiki` |
-| `../shiki-interpreter/src/host/wit/helper.rs` | The parent: types, session, deadline and kill |
+| `../shiki-interpreter/src/host/wit/helper.rs` | The parent: session, deadline and kill |
+| `../shiki-interpreter/src/host/wit/decode.rs` | The parent: types of the component |
 | `examples/rogue.rs` | A helper that misbehaves, for the tests |
 
 `benchmarks/component_helper_eval` is the prototype behind the numbers of ADR
 0365. It is kept to reproduce them.
 
 A change to `wire.rs` that older helpers cannot read needs a new number in
-`PROTOCOL`. `ENGINE` in `src/lib.rs` repeats the version of Wasmtime in
-`Cargo.toml`.
+`PROTOCOL`. `ENGINE` in `wire.rs` repeats the version of Wasmtime in
+`Cargo.toml`, and `shiki` accepts no other.

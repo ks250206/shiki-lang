@@ -527,6 +527,10 @@ fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
             json!({"engine":"wasmtime", "helper":"helper"}),
             "absolute path",
         ),
+        (
+            json!({"engine":"wasmtime", "helper":std::env::temp_dir().join("a").join("..").join("helper")}),
+            "must not contain '..'",
+        ),
         (json!({"engine":"wasmtime", "fuel":0}), "expected 'fuel'"),
         (
             json!({"engine":"wasmtime", "fuel":100_000_000_001u64}),

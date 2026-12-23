@@ -43,7 +43,7 @@ def main():
     # The component helper has its own workspace (ADR 0365).
     helper = "crates/shiki-component-helper/Cargo.lock"
     scanned = scan(ROOT / Path(helper).parent, "cargo", "audit", "--deny", "warnings")
-    if scanned["warnings"] or scanned["settings"]["ignore"]:
+    if scanned["warnings"] or scanned["settings"]["ignore"] or not scanned["database"]["last-commit"]:
         raise ValueError("RustSec scan of the component helper is incomplete or has warnings")
     files[helper] = lock(helper, scanned["lockfile"]["dependency-count"],
                          scanned["vulnerabilities"]["count"])

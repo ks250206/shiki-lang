@@ -9,6 +9,7 @@ mod build;
 mod compare;
 mod names;
 mod source;
+pub(crate) use source::open_regular;
 #[cfg(test)]
 mod tests;
 

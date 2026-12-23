@@ -3,7 +3,10 @@ use shiki_component_helper::{Call, Options, Outcome, Runtime, wasmtime::componen
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{
+        Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
@@ -42,12 +45,17 @@ pub fn build(source: &str, target: &str) -> Vec<u8> {
     (source, target, program.len(), program.modified().unwrap()).hash(&mut hash);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{:016x}", hash.finish()));
     let kept = dir.join("out");
+    // The threads of one binary build one file at a time, and only once.
+    static BUILDING: Mutex<()> = Mutex::new(());
+    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Ok(bytes) = std::fs::read(&kept) {
         return bytes;
     }
     std::fs::create_dir_all(&dir).unwrap();
     // Another test binary may build the same file now.
-    let part = |name: &str| dir.join(format!("{}-{name}", std::process::id()));
+    static BUILDS: AtomicU64 = AtomicU64::new(0);
+    let number = BUILDS.fetch_add(1, Ordering::Relaxed);
+    let part = |name: &str| dir.join(format!("{}-{number}-{name}", std::process::id()));
     let (input, output) = (part("in.shiki"), part("out"));
     std::fs::write(&input, source).unwrap();
     let built = Command::new(shiki())
@@ -59,7 +67,12 @@ pub fn build(source: &str, target: &str) -> Vec<u8> {
         .unwrap();
     assert!(built.status.success(), "{built:?}");
     let bytes = std::fs::read(&output).unwrap();
-    std::fs::rename(output, kept).unwrap();
+    // Windows refuses to replace a file that someone reads. It is complete
+    // then, and has the same content.
+    if let Err(e) = std::fs::rename(&output, &kept) {
+        assert!(kept.exists(), "{e}");
+        let _ = std::fs::remove_file(output);
+    }
     bytes
 }
 
@@ -87,7 +100,6 @@ pub const LONG: Duration = Duration::from_secs(20);
 
 /// One call. The tests that count calls build their own [`Call`].
 pub fn call(r: &Runtime, c: &Component, export: &str, args: &[u8], fuel: u64) -> Outcome {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static NUMBER: AtomicU64 = AtomicU64::new(1);
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     r.call(
@@ -297,6 +309,26 @@ pub fn composed() -> Vec<u8> {
     )
 }
 
+/// Costs the compiler a large part of a second for each function, but little
+/// memory. Each of 1,000 jumps to the start of the loop carries 100 variables.
+pub fn slow(functions: usize) -> Vec<u8> {
+    let mut body = String::from("(loop ");
+    for i in 0..100 {
+        body += &format!("(local.set {i} (i64.add (local.get {i}) (i64.const 1)))");
+    }
+    body += &"(br_if 0 (i64.eqz (local.get 0)))".repeat(1000);
+    let locals = "i64 ".repeat(98);
+    let mut module = String::new();
+    for i in 0..functions {
+        module += &format!(
+            "(func (export \"f{i}\") (param i64 i64) (result i64) (local {locals}) {body}) (local.get 0))"
+        );
+    }
+    core(&module, BINARY)
+}
+
+const BINARY: &str = r#"(func (export "f") (param "x" s64) (param "y" s64) (result s64) (canon lift (core func $i "f0")))"#;
+
 /// A valid component with `functions` functions of `operations` steps each.
 pub fn bulky(functions: usize, operations: usize) -> Vec<u8> {
     let mut body = String::new();
@@ -312,8 +344,5 @@ pub fn bulky(functions: usize, operations: usize) -> Vec<u8> {
             "(func (export \"f{i}\") (param $x i64) (param $y i64) (result i64) {body} (local.get $x))"
         );
     }
-    core(
-        &module,
-        r#"(func (export "f") (param "x" s64) (param "y" s64) (result s64) (canon lift (core func $i "f0")))"#,
-    )
+    core(&module, BINARY)
 }

@@ -1,5 +1,6 @@
 //! Typed WIT imports for the native interpreter.
 mod component;
+mod decode;
 mod helper;
 mod interface;
 mod runtime;
@@ -11,7 +12,7 @@ pub(super) use helper::Sessions;
 use interface::Interface;
 use serde::Deserialize;
 use std::{
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
 
@@ -67,6 +68,14 @@ impl TryFrom<Entry> for Grant {
                 if e.helper.as_ref().is_some_and(|p| !p.is_absolute()) {
                     return Err("'helper' of a WIT module must be an absolute path".into());
                 }
+                // The policy has to name the program itself. A symbolic link
+                // is followed, because whoever wrote the policy chose it.
+                if e.helper
+                    .as_ref()
+                    .is_some_and(|p| p.components().any(|c| c == Component::ParentDir))
+                {
+                    return Err("'helper' of a WIT module must not contain '..'".into());
+                }
                 let fuel = e.fuel.unwrap_or(wire::FUEL);
                 if !(1..=MAX_FUEL).contains(&fuel) {
                     return Err(format!("expected 'fuel' of a WIT module in 1..={MAX_FUEL}"));
@@ -105,8 +114,16 @@ impl Grant {
         }
         // The policy key is a canonical world ID, so it also selects the
         // world. Only the command line accepts a short name.
-        let schema_of_wit = Schema::load_exact(&self.interface, text(&args[0]), &Limits::CALL)?;
-        let interface = Interface::new(&schema_of_wit)?;
+        let (path, world) = (self.interface.clone(), text(&args[0]).to_owned());
+        let load = move || {
+            let schema = Schema::load_exact(&path, &world, &Limits::CALL)?;
+            let interface = Interface::new(&schema)?;
+            Ok((schema, interface))
+        };
+        let (schema_of_wit, interface) = match &self.engine {
+            Engine::Wasmi => load()?,
+            Engine::Wasmtime { .. } => helper::within(ctrl, deadline, load)?,
+        };
         let f = interface
             .functions
             .iter()
@@ -129,17 +146,21 @@ impl Grant {
             return runtime::run(ctrl, &bytes, f, &args[2..], types.get(n));
         };
         let input = value::encode(f, &args[2..])?;
-        let bytes = read(&self.module, wire::MODULE_BYTES)?;
-        // The names are literal here, versions included. Wasmtime by itself
-        // would accept a compatible version (ADR 0365).
-        let row = schema_of_wit
-            .functions
-            .iter()
-            .find(|row| row.key.direction == Direction::Export && row.key.canonical() == f.name)
-            .ok_or("missing WIT export")?;
-        schema_of_wit
-            .conform_function(&*sessions.types(&bytes)?, &row.key)
-            .map_err(|e| format!("WIT component signature mismatch: {e}"))?;
+        let (path, name, types_of) = (self.module.clone(), f.name.clone(), sessions.types());
+        let bytes = helper::within(ctrl, deadline, move || {
+            let bytes = read(&path, wire::MODULE_BYTES)?;
+            // The names are literal here, versions included. Wasmtime by
+            // itself would accept a compatible version (ADR 0365).
+            let row = schema_of_wit
+                .functions
+                .iter()
+                .find(|row| row.key.direction == Direction::Export && row.key.canonical() == name)
+                .ok_or("missing WIT export")?;
+            schema_of_wit
+                .conform_function(&*types_of.get(&bytes)?, &row.key)
+                .map_err(|e| format!("WIT component signature mismatch: {e}"))?;
+            Ok(bytes)
+        })?;
         let output = sessions.call(
             ctrl,
             deadline,
@@ -158,10 +179,7 @@ impl Grant {
 
 fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err("expected a regular WIT file".into());
-    }
+    let file = crate::wit_schema::open_regular(path)?.ok_or("expected a regular WIT file")?;
     let mut data = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut data)?;
     if data.len() > max {

@@ -248,7 +248,7 @@ That decides against both, before size is considered.
 
 | Setting | Recommendation |
 | --- | --- |
-| Session | One helper for each run of a program, started at the first use. Restart after a kill. |
+| Session | One helper for each configured helper path of a policy, started at the first use. Restart after a kill. |
 | Store | Fresh for each `Wit.call`. Resource sessions (#679) are the exception. |
 | Linear memory and GC heap | 32 MiB each, by one limiter. `gc_heap_initial_size` 1 MiB. |
 | Whole store | 64 MiB, 32 instances, 8 memories, 8 tables |
@@ -281,7 +281,11 @@ describes its use. These points were open or differ from the text above:
 | Point | Choice |
 | --- | --- |
 | Wasmtime | 52.0.1, the version measured here. The LTS line 48 was not tried. |
-| Process memory | The helper sets its own limit of 512 MiB before it reads any input: a job object on Windows, `RLIMIT_DATA` on Linux. Its parents then need no platform code. It refuses to run if the system rejects the limit. macOS has none that is enforced, and the handshake reports that. |
+| Process memory | The helper sets its own limit of 512 MiB before it reads any input: a job object on Windows, `RLIMIT_DATA` on Linux. Its parents then need no platform code. It refuses to run if the system rejects the limit. macOS has none that is enforced. On every system the allocator of the helper also stops at 512 MiB, which bounds validation and compilation. On macOS, mapped memory comes on top: the linear memories and GC heaps (64 MiB for each store) and the compiled code. |
+| Handshake | The parent accepts one protocol, one version of Wasmtime and a reported limit of 1 byte to 512 MiB. A helper without a limit is refused. |
+| Deadline | Reading the files, decoding, the look at the helper and its start run on a thread that the caller leaves at the deadline or a cancellation. A helper that starts later is killed. The 250 ms before a kill are counted once, from the deadline or the cancellation, and the end of the output does not extend them. The caller does not wait for the threads of the pipes. |
+| Instances inside an imported instance | Accepted if they export only types and the component does not use them. WIT cannot describe them, so the parent removes them from the copy that it decodes. A component that uses one is refused. |
+| `helper` with `..` | Refused. A symbolic link is followed, because the author of the policy chose it. |
 | Policy | `engine`, `helper` (an absolute path) and `fuel` (up to 100 billion) in a `wit_modules` entry |
 | Comparison with the WIT | In the parent, before the helper starts. It covers the called function and the identity of every type it uses. |
 | Concurrent calls | They wait for each other. The wait counts towards the deadline. |
