@@ -1,14 +1,21 @@
 //! Accept the single-core, direct canonical lifts used by Shiki's component
 //! target. A component can otherwise remap names, supply different memories,
 //! import capabilities or run initialization code. Reject those compositions.
-use super::{Result, interface::Function};
+use super::{
+    Result,
+    interface::{Function, Interface},
+};
 use wasmparser::{
     CanonicalFunction, CanonicalOption, ComponentAlias, ComponentExternalKind, ComponentTypeRef,
     ExternalKind, Instance, Parser, Payload, TypeBounds,
 };
 use wit_parser::decoding::{DecodedWasm, decode};
 
-pub(super) fn guest<'a>(bytes: &'a [u8], f: &Function) -> Result<(&'a [u8], bool)> {
+pub(super) fn guest<'a>(
+    bytes: &'a [u8],
+    interface: &Interface,
+    f: &Function,
+) -> Result<(&'a [u8], bool)> {
     if !Parser::is_component(bytes) {
         return Ok((bytes, true));
     }
@@ -18,7 +25,7 @@ pub(super) fn guest<'a>(bytes: &'a [u8], f: &Function) -> Result<(&'a [u8], bool
     else {
         return Err("expected executable WIT component".into());
     };
-    f.check_component(&resolve, world)?;
+    f.check_component(interface, resolve, world)?;
 
     let mut module = None;
     let mut in_core = false;

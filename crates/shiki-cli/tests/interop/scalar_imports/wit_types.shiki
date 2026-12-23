@@ -1,0 +1,3 @@
+module wit_types
+
+pub newtype Percent = U8 where self <= 100u8

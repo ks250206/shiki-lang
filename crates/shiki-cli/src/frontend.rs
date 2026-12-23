@@ -330,7 +330,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     if args.first().is_some_and(|s| {
         matches!(
             s.as_str(),
-            "emit-wasi" | "emit-wit" | "emit-component" | "emit-library-source"
+            "emit-wasi" | "emit-wit" | "emit-outline" | "emit-component" | "emit-library-source"
         )
     }) {
         return embedded(args.to_vec()).map(ExitCode::from);
@@ -472,6 +472,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     let mut json = false;
     let mut policy = false;
     let mut native_options = false;
+    let (mut wit, mut world) = (0, 0);
     let routed = matches!(cmd, "run" | "build");
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
@@ -484,6 +485,8 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         };
         match flag.as_str() {
             "--policy" => policy = true,
+            "--wit" => wit += 1,
+            "--world" => world += 1,
             "--profile" if cmd == "build" && value == "compiler-bootstrap" => (),
             "--compiler-host" if cmd == "build" => (),
             "--wasi-bench" if cmd == "run" => {
@@ -508,6 +511,11 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             s if entry.is_none() => entry = Some(s),
             _ => return None,
         }
+    }
+    // The host reports every misuse of these options.
+    if wit + world > 0 && !(cmd == "build" && target == Some("component") && wit == 1 && world <= 1)
+    {
+        return None;
     }
     if cmd == "bench" && matches!(target, Some("cpu" | "gpu" | "cpu,gpu" | "gpu,cpu")) && !policy {
         return Some((args.to_vec(), false));
@@ -729,6 +737,29 @@ mod tests {
             let (args, preflight) = route(&format!("build --target={target} lib.shiki")).unwrap();
             assert!(!preflight);
             assert_eq!(args, ["build", "--target", target, "lib.shiki"]);
+        }
+    }
+
+    #[test]
+    fn wit_contracts_reach_stage2_and_misuse_reaches_the_host() {
+        let (args, preflight) =
+            route("build --target=component --wit=wit --world a:b/c@1.0.0 lib.shiki").unwrap();
+        assert!(!preflight);
+        assert_eq!(
+            args.join(" "),
+            "build --target component --wit wit --world a:b/c@1.0.0 lib.shiki"
+        );
+        for line in [
+            "build --target wit --wit a.wit lib.shiki",
+            "build --wit a.wit lib.shiki",
+            "build --target component --world w lib.shiki",
+            "build --target component --wit a --wit b lib.shiki",
+            "build --target component --wit a --world b --world c lib.shiki",
+            "build --target component lib.shiki --wit",
+            "run --target wasm --wit a.wit lib.shiki",
+            "check --wit a.wit lib.shiki",
+        ] {
+            assert_eq!(route(line), None, "{line}");
         }
     }
 

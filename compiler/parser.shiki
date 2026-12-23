@@ -5367,6 +5367,22 @@ pub fn unspecialize(sites: Array[(Int, Int, Int)], at: Int, limit: Int) -> Int {
   if at - delta > limit { limit } else { at - delta }
 }
 
+// The same for the end of a span. Text removed right after the span stays
+// outside, and an end inside a replacement covers the whole site.
+pub fn unspecialize_end(sites: Array[(Int, Int, Int)], at: Int, limit: Int) -> Int {
+  let mut delta = 0
+  for (a, b, n) in sites {
+    if at <= a + delta {
+      return at - delta
+    }
+    if at < a + delta + n {
+      return b
+    }
+    delta += n - (b - a)
+  }
+  if at - delta > limit { limit } else { at - delta }
+}
+
 pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
   if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
     return (source, [])

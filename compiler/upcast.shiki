@@ -242,7 +242,8 @@ fn import_site(source: String) -> Int {
   at
 }
 
-pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> String {
+// Also returns the inserted ranges for `parser.unspecialize`.
+pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> (String, Array[(Int, Int, Int)]) {
   let source = files[file].1
   let mut prefix = "ShikiProjection"
   while source.contains(prefix) { prefix += "X" }
@@ -285,7 +286,7 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
     }
   }
   if extra == "" {
-    return source
+    return (source, [])
   }
   if !scope.imports.is_empty() {
     let at = import_site(source)
@@ -302,5 +303,6 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
     if let Some(edit) = edits.get(at) { out += edit }
     out += ch.to_string()
   }
-  out + edits.get(source.byte_len()).unwrap_or("") + extra
+  let sites = edits.entries().map(fn(e: (Int, String)) { (e.0, e.0, e.1.byte_len()) }).collect().sort_by_key(fn(s: (Int, Int, Int)) { s.0 })
+  (out + edits.get(source.byte_len()).unwrap_or("") + extra, sites)
 }

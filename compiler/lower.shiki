@@ -2295,6 +2295,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
       types.Ty.TyDeque(t) if cx.p.table.queues => t,
+      types.Ty.TyEnumSet(t) => t,
       types.Ty.TyMap(t, _) => t,
       _ => return Err(hir.reject(extent, "iterator")),
     }
@@ -2303,6 +2304,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
       types.Ty.TyMap(_, _) => prelude_apply(cx, s, extent, "map_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TySet(_) => prelude_apply(cx, s, extent, "set_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TyDeque(_) => prelude_apply(cx, s, extent, "deque_for_items", [input], [seq], types.Ty.TyArray(item))?,
+      types.Ty.TyEnumSet(_) => prelude_apply(cx, s, extent, "enumset_items", [input], [seq], types.Ty.TyArray(item))?,
       _ => (s, seq),
     }
     let item = mono.close(cx.p, item, extent)?
@@ -3179,6 +3181,55 @@ pub const FORMAT_PRELUDE: String = r"""
   }
   """
 
+// ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
+// declaration order. Linked only after a library needs it, so the output of
+// every other program stays the same.
+pub const ENUM_SET_PRELUDE: String = r"""
+  pub struct WgEnumSet[T] { root: WgTree[T, Bool] }
+
+  fn enumset_set[T](s: WgEnumSet[T]) -> WgSet[T] { WgSet { root: s.root } }
+  fn enumset_of[T](s: WgSet[T]) -> WgEnumSet[T] { WgEnumSet { root: s.root } }
+
+  pub fn enumset_empty[T]() -> WgEnumSet[T] { WgEnumSet { root: WgEmpty } }
+  pub fn enumset_single[T](x: T) -> WgEnumSet[T] { enumset_insert(enumset_empty(), x) }
+  pub fn enumset_from_array[T](xs: Array[T]) -> WgEnumSet[T] {
+    let mut out: WgEnumSet[T] = enumset_empty()
+    for x in xs { out = enumset_insert(out, x) }
+    out
+  }
+  pub fn enumset_insert[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: tree_put(s.root, x, true) } }
+  pub fn enumset_remove[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: tree_remove(s.root, x) } }
+  pub fn enumset_items[T](s: WgEnumSet[T]) -> Array[T] { tree_keys(s.root, []) }
+  pub fn enumset_to_array[T](s: WgEnumSet[T]) -> Array[T] { enumset_items(s) }
+  pub fn enumset_iter[T](s: WgEnumSet[T]) -> WgIter[T] { set_iter(enumset_set(s)) }
+  pub fn enumset_len[T](s: WgEnumSet[T]) -> Int { set_len(enumset_set(s)) }
+  pub fn enumset_is_empty[T](s: WgEnumSet[T]) -> Bool { enumset_len(s) == 0 }
+  pub fn enumset_contains[T](s: WgEnumSet[T], x: T) -> Bool { set_contains(enumset_set(s), x) }
+  pub fn enumset_is_subset[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> Bool { set_is_subset(enumset_set(s), enumset_set(t)) }
+  pub fn enumset_is_superset[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> Bool { enumset_is_subset(t, s) }
+  pub fn enumset_union[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_union(enumset_set(s), enumset_set(t))) }
+  pub fn enumset_intersection[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_intersection(enumset_set(s), enumset_set(t))) }
+  pub fn enumset_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_difference(enumset_set(s), enumset_set(t))) }
+  pub fn enumset_symmetric_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_symmetric_difference(enumset_set(s), enumset_set(t))) }
+  """
+
+// Every case of the enum, in declaration order.
+fn every_case(cx: Context, initial: State, at: ir.Span, result: types.Ty) -> Out {
+  let key = types.parts(result)[0]
+  let ty = mono.close(cx.p, key, at)?
+  let mut count = 0
+  if let types.Ty.TyNamed(name, _) = key { if let Some(e) = cx.p.g.enums.get(name) { count = e.tags.len() } }
+  let mut s = initial
+  let mut cases: Array[Int] = []
+  for i in 0..<count {
+    let (next, value) = emit(cx, s, at, ty, Op.Variant(i, []))?
+    s = next
+    cases = cases.push(value)
+  }
+  let (ready, all) = emit(cx, s, at, Ty.Array(ty), Op.Array(cases))?
+  prelude_apply(cx, ready, at, "enumset_from_array", [types.Ty.TyArray(key)], [all], result)
+}
+
 fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
   let (s, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MIN)))
   let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_xor", [value, mask]))
@@ -3587,7 +3638,10 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
           return prelude_call(cx, s, id, cx.arena[id].children, "binaryheap_" + member, vs)
         }
       }
-      if ["Map", "Set", "Deque", "Array", "Char", "String", "Int"].contains(owner) {
+      if n.text == "EnumSet.all" && cx.p.by_name.contains_key("<prelude>.enumset_from_array") {
+        return every_case(cx, s, at, result)
+      }
+      if ["Map", "Set", "EnumSet", "Deque", "Array", "Char", "String", "Int"].contains(owner) {
         return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
     }
@@ -5915,6 +5969,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       Op.Record(fields)
     },
+    // The getter of a newtype has one synthetic span for `self` and the
+    // field, so the recorded type is not the type of the record.
+    ExprKind.Field(n) if n.text == "@inner" => Op.Field(vs[0], 0),
     ExprKind.Field(n) => Op.Field(vs[0], field_index(cx, mono.close(cx.p, inferred(cx, c[0])?, at)?, n.text, at)?),
     ExprKind.Index if inferred(cx, c[0])? == types.Ty.TyNamed("std.octets.Bytes", []) => {
       let (s, f) = method(cx, s, inferred(cx, c[0])?, "at", "", site(cx, id))?
@@ -6204,6 +6261,10 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)
   let mut entry = cfg.block(start, extent, defs)
+  if p.stubs.contains(f.name) {
+    let blocks = cfg.finish(entry, extent, Exit.Unreachable).blocks
+    return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
+  }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
   let (s, value) = expr(cx, entry, src.body)?
   let mut end = leave(cx, s, extent, value)?

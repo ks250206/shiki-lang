@@ -10,12 +10,17 @@ import wasi_host
 
 pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub queues: Bool, pub soft_fixed: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
+// Declared by lower.ENUM_SET_PRELUDE, which only a library build links. Any
+// other program reports the type as unsupported.
+const ENUM_SET: String = "<prelude>.WgEnumSet"
+
 fn key(t: Ty) -> String {
   match t {
     Ty.TyCell(_) => "$Cell",
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
     Ty.TyDeque(_) => "<prelude>.WgDeque",
+    Ty.TyEnumSet(_) => ENUM_SET,
     Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
     Ty.TyOption(_) => "Option",
@@ -37,7 +42,7 @@ fn reserve(table: Table, t: Ty) -> Table {
   for a in types.parts(t) { table = reserve(table, a) }
   let name = key(t)
   let mut ids = table.ids
-  if name != "" && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
+  if name != "" && name != ENUM_SET && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
   Table { ids, ..table }
 }
 
@@ -169,6 +174,8 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
     for (i, op) in imports(table).iter().enumerate() { if op.0 == "Wasi" { ops = ops.insert(i + 3) } }
   }
   for label in r.labels {
+    // ADR 0364. A typed component import is an ordinary call to its stub.
+    if table.library && label == "Unsafe" { continue }
     if table.bootstrap || table.native_user {
       // The operations of a language model are network operations.
       if label == "Async" || label == "LLM" && table.native_user { continue }
@@ -408,6 +415,9 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
   }
+  if g.records.contains_key(ENUM_SET) {
+    table = Table { ids: table.ids.insert(ENUM_SET, table.ids.len()), ..table }
+  }
   for home in order {
     let m = g.modules[home]
     for r in m.program.structs {
@@ -435,6 +445,14 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
         }
       }
     }
+  }
+  // The component adapter calls the refinement constructors of exported
+  // types, whose result may appear nowhere in the source. The new entry is
+  // last, so the other types keep their numbers.
+  if library && !table.ids.contains_key("Result") {
+    let mut guarded = false
+    for name in table.ids { guarded = guarded || g.functions.contains_key(name + "@try_from") }
+    if guarded { table = reserve(table, Ty.TyResult(Ty.TyString, Ty.TyString)) }
   }
   let mut names: Array[(String, Int)] = []
   for pair in table.ids.iter() { names = names.push(pair) }

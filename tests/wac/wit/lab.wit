@@ -1,0 +1,67 @@
+package acme:lab@1.0.0;
+
+// Direction A. Rust implements `sensors`. Shiki imports it and exports `report`.
+// Both use these types. If `report` took `sample` from `sensors` instead, no
+// component could export it alone: `sample` contains `channels`, which then
+// only the hidden instance of `sensors` names. `wac` would report `instance
+// not valid to be used as export`, for components of any language.
+interface types {
+  flags channels { red, green, blue, infrared }
+  record sample {
+    id: u32,
+    label: string,
+    level: f64,
+    on: channels,
+    counts: list<s64>,
+  }
+  variant query { all, above(f64), named(string), between(tuple<u32, u32>) }
+}
+
+interface sensors {
+  use types.{channels, query, sample};
+  variant failure { offline, unknown(string), limit(u32) }
+
+  scale: func(value: s64, by: u8, up: bool) -> s64;
+  describe: func(name: string, on: channels) -> string;
+  load: func(query: query) -> result<list<sample>, failure>;
+  // Rust reads what Shiki built: the sum of all counts, or the bad sample.
+  store: func(samples: list<sample>) -> result<s64, sample>;
+}
+
+interface report {
+  use types.{channels, query, sample};
+  record line { label: string, total: s64, peak: option<s64>, on: channels }
+  record summary { title: string, lines: list<line>, mean: f64, seen: channels }
+  variant problem { nothing, rejected(string), too-many(u32) }
+
+  summarize: func(query: query) -> result<summary, problem>;
+  // Loads all samples, adds `by` to each count and stores the new samples.
+  shift: func(by: s64) -> result<s64, sample>;
+  // Calls the import `rounds` times in one call of the export.
+  repeat: func(rounds: u32) -> tuple<s64, list<string>>;
+}
+
+world sensor-library { export sensors; }
+world reporter { import sensors; export report; }
+
+// Direction B. Shiki implements `ledger`. Rust imports it and exports `audit`.
+interface ledger {
+  flags marks { checked, disputed, closed }
+  record entry { account: string, amount: s64, marks: marks }
+  record balance { account: string, total: s64, history: list<s64>, marks: marks }
+  variant order { by-name, by-total, first(s64) }
+
+  settle: func(entries: list<entry>, order: order) -> result<list<balance>, string>;
+  mean: func(values: list<f64>) -> option<f64>;
+}
+
+interface audit {
+  // One line of text for each balance that Rust received.
+  settle: func() -> list<string>;
+  // Whether every other result was the expected Rust value.
+  verify: func() -> result<u32, string>;
+  repeat: func(rounds: u32) -> s64;
+}
+
+world ledger-library { export ledger; }
+world auditor { import ledger; export audit; }

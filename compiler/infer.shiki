@@ -5843,7 +5843,10 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
 }
 
 // `reread` are the files whose check also depends on the body of a method.
-pub struct Checked { pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+// Checking can rewrite the sources, for example to fill in default arguments.
+// `moved` has one layer per rewrite, the last one first. A layer has the
+// length of each file before the rewrite and the edited ranges.
+pub struct Checked { pub moved: Array[Array[(Int, Array[(Int, Int, Int)])]], pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -5974,5 +5977,5 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
   for (_, d) in st.defs.iter() { defs = defs.push(d) }
   let mut out: Array[(Loc, Ty)] = []
   for (_, t) in st.types.iter() { out = out.push(t) }
-  Ok((Checked { reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, calls: st.calls, coercions: st.coercions, g, defs, types: out }, problems.concat(st.problems)))
+  Ok((Checked { moved: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, calls: st.calls, coercions: st.coercions, g, defs, types: out }, problems.concat(st.problems)))
 }

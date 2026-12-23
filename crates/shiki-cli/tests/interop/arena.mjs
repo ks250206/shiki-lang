@@ -37,6 +37,8 @@ function cycle() {
   check(base + 8);
   w.cabi_post_strings(result);
 }
+// ADR 0364. Without a Core import the arena still starts at byte 32.
+assert.equal(fresh().cabi_realloc(0, 0, 1, 1), 32);
 cycle();
 const pages = w.memory.buffer.byteLength;
 for (let i = 0; i < 10_000; i++) cycle();

@@ -115,15 +115,15 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     return Ok(())
   }
-  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc", "emit-wasi", "emit-wit", "emit-component"].contains(stage) {
+  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc", "emit-wasi", "emit-wit", "emit-outline", "emit-component"].contains(stage) {
     await Cli.stderr("error: unknown command " + stage + "\n")?
     await Cli.exit(2)
     return Ok(())
   }
   let source = await Cli.stdin()?
-  if stage == "emit-wit" || stage == "emit-component" {
+  if stage == "emit-wit" || stage == "emit-outline" || stage == "emit-component" {
     let parts = source.split("\0")
-    let first = if stage == "emit-wit" { 0 } else { 2 }
+    let first = if stage == "emit-wit" { 0 } else if stage == "emit-outline" { 1 } else { 2 }
     if parts.len() <= first || (parts.len() - first) % 3 != 0 {
       return Err("invalid library snapshot")
     }
@@ -135,12 +135,23 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     let checked = check.check_package(sources).map_err(fn(d) { d.message })?
     if stage == "emit-wit" {
-      print(component.describe(checked).map_err(fn(d) { d.message })?)
+      match component.describe(checked) {
+        Ok(text) => print(text),
+        Err(d) => return await emit_failure(d),
+      }
+    } else if stage == "emit-outline" {
+      print(component.outline(checked, parts[0].split(" ")))
     } else {
       let mut result = component.generate(checked, parts[0])
       if let Err(d) = result {
-        if cli.needs_prelude(d) {
+        if cli.needs_prelude(d) && !cli.needs_enum_sets(d) {
           let c = check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE))).map_err(fn(e) { e.message })?
+          result = component.generate(c, parts[0])
+        }
+      }
+      if let Err(d) = result {
+        if cli.needs_enum_sets(d) {
+          let c = check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE + "\n" + lower.ENUM_SET_PRELUDE))).map_err(fn(e) { e.message })?
           result = component.generate(c, parts[0])
         }
       }

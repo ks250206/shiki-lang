@@ -62,13 +62,17 @@ pub use testing::Probes;
 pub use testing::TestCase;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
-pub use host::{Policy, wit::wit_bindings};
+pub use host::{
+    Policy,
+    wit::{wit_bindings, wit_bindings_from},
+};
 pub use standard::plot::render_plot_json;
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 pub struct Policy;
 mod hooks;
 pub use hooks::{is_hook, qualified as is_qualified};
+pub use schema::Boundary;
 mod atomic;
 mod byte_storage;
 pub mod bytes;
@@ -104,6 +108,8 @@ mod value;
 mod views;
 #[cfg(not(target_family = "wasm"))]
 pub mod wgsl;
+#[cfg(not(target_family = "wasm"))]
+pub mod wit_schema;
 pub use eval::{
     CacheStats, Cell, MAX_CELLS, Notebook, NotebookOptions, Session, TestOptions, Widget,
     WidgetInput,

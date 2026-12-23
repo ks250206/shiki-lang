@@ -1,0 +1,10 @@
+module impls.ops
+
+pub fn widen(a: I16, _: I32, c: U64) -> (I16, I32, U64) { (a, -1i32, c) }
+pub fn parse(text: String) -> Result[Int, Unit] {
+  match text.to_int() {
+    Some(n) => Ok(n)
+    None => Err(())
+  }
+}
+pub fn add(a: U8, b: U8) -> U8 { a + b }

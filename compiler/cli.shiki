@@ -54,22 +54,26 @@ fn requires_host(tree: ast.Program) -> Bool {
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  await gather(entry, docs, Map.new(), false, false, true)
+  await gather(entry, docs, Map.new(), None, false, false, true)
 }
 
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+// `contract` has the generated modules of a WIT contract (ADR 0364). They
+// have no file, and nothing else can supply a module below `wit`.
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
   let cache = caching && await incremental.request(["enabled"]) == "yes"
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
   let mut trace_files: Array[(String, String)] = []
-  let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
+  let origin = roots.get("src:").unwrap_or(parent(entry))
+  let mut pending = [("@", origin)]
   let mut seen: Map[String, String] = Map.new()
   let mut host_syntax = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
     let bundled = key.starts_with("std.")
-    let (dir, base) = packages.module_base(roots, key, if bundled { "" } else { owner })
+    let generated = contract != None && key.starts_with("wit.")
+    let (dir, base) = if generated { ("", key.replace(".", "/")) } else { packages.module_base(roots, key, if bundled { "" } else { owner }) }
     pending = pending.iter().take(pending.len() - 1).collect()
     if seen.get(key).unwrap_or(dir) != dir {
       return Err("ambiguous module " + key)
@@ -80,6 +84,11 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
       if bundled { logical = base + ".shiki";
         path = logical
+      } else if generated {
+        // The host reports an import that the contract does not have.
+        if !contract.unwrap().contains_key(key) { continue }
+        logical = base + ".shiki"
+        path = logical
       } else if key != "@" {
         logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
@@ -87,9 +96,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
       let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync"].contains(key)
-      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
-      let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
+      let qualified = if !bundled && !generated && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
       trace_files = trace_files.push((path, source))
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
@@ -121,7 +130,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         pending = pending.push(("std.octets", dir))
       }
       if entry != "-" {
-        for name in imports.iter().rev() { pending = pending.push((name, dir)) }
+        let from = if generated { origin } else { dir }
+        for name in imports.iter().rev() { pending = pending.push((name, from)) }
       }
     }
   }
@@ -317,7 +327,11 @@ async fn legacy_refused(action: String, target: String, webgpu: Bool) -> String 
 // A library has no host fallback, so a refusal is its final route.
 async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) -> String effects { Async, FileSystem } {
   await note("unsupported:generate", d, pkg)
-  diagnostic(d, pkg.files, entry, json)
+  // The host prints the text of a library error as it is.
+  match pkg.files.get(d.at.file) {
+    Some((name, source)) if !json && d.at.start <= source.byte_len() => located(d, name, source, entry),
+    _ => diagnostic(d, pkg.files, entry, json),
+  }
 }
 
 // Host-only packages still need declaration binding and interpolation
@@ -396,6 +410,11 @@ async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } 
   Ok(await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")?)
 }
 
+// No bundled prelude declares EnumSet, and only a library can use it.
+pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
+  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core EnumSet[") || d.message.starts_with("unsupported Core method <prelude>.enumset_"))
+}
+
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
   d.code == "SHK-B001" && (d.message.starts_with("unsupported Core prelude ") || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
@@ -421,27 +440,42 @@ fn position(text: String, offset: Int) -> (Int, Int) {
   (line, column)
 }
 
+fn shown(file: Int, name: String, entry: String) -> String {
+  let base = parent(entry)
+  if file == 0 { entry } else if name.starts_with("/") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
+}
+
+fn located(d: resolve.Problem, name: String, source: String, entry: String) -> String {
+  let (line, col) = position(source, d.at.start)
+  shown(d.at.file, name, entry) + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
+}
+
 fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
   if !json && d.code != "SHK-E001" && !map_read(d) {
     return problem(d)
   }
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
-  let base = parent(entry)
-  let path = if d.at.file == 0 { entry } else if name.starts_with("/") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
-  let (line, col) = position(source, d.at.start)
   if !json {
-    return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
+    return located(d, name, source, entry)
   }
+  let path = shown(d.at.file, name, entry)
+  let (line, col) = position(source, d.at.start)
   let (end, last) = position(source, d.at.end)
   "{\"code\":" + sourcemap.quote(d.code) + ",\"column\":" + col.to_string() + ",\"endColumn\":" + last.to_string() + ",\"endLine\":" + end.to_string() + ",\"line\":" + line.to_string() + ",\"message\":" + sourcemap.quote(d.message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + d.at.end.to_string() + ",\"file\":" + sourcemap.quote(path) + ",\"startByte\":" + d.at.start.to_string() + "},\"suggestedFixes\":[]}"
 }
 
 async fn service(name: String, flags: Array[String]) -> Result[Unit, String] effects { Async, Console, Process } {
+  print(await answer(name, flags)?)
+  Ok(())
+}
+
+// The host writes complete diagnostics.
+async fn answer(name: String, flags: Array[String]) -> Result[String, String] effects { Async, Console, Process } {
   let result = await Process.spawn(name, flags, "", [], "")?
-  print(result.stdout)
+  if result.code != 0 { print(result.stdout) }
   if result.stderr != "" { await Cli.stderr(result.stderr)? }
   if result.code != 0 { await Cli.exit(result.code) }
-  Ok(())
+  Ok(result.stdout)
 }
 
 pub fn error_text(args: Array[String], message: String) -> String {
@@ -604,10 +638,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let source = await testing.directory(root, primary)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
-      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false, true)?
+      await gather(entry, Map.new().insert(entry, source), graph.roots, None, false, false, true)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, false, false, true)?
+      await gather(graph.entry, Map.new(), graph.roots, None, false, false, true)?
     }
     if targets == "native" && (await extended_host(package)) {
       return Ok(())
@@ -664,6 +698,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut target = "host"
   let mut prefix = ""
   let mut save = ""
+  let mut wit = ""
+  let mut world = ""
   let mut explain = false
   let mut release = false
   let mut emit = "exe"
@@ -691,6 +727,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if arg == "--release" && !release {
       release = true
+      continue
+    }
+    if arg == "--wit" || arg == "--world" {
+      let value = args.get(i).unwrap_or("")
+      i += 1
+      if value == "" || value.starts_with("-") {
+        return Err("error: missing value for " + arg)
+      }
+      if (if arg == "--wit" { wit } else { world }) != "" {
+        return Err("error: duplicate " + arg)
+      }
+      if arg == "--wit" { wit = value } else { world = value }
       continue
     }
     if ["--target", "--format", "--timeout-ms", "--filter", "-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit", "--profile", "--compiler-host"].contains(arg) {
@@ -732,6 +780,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if entry == "" && await Fs.exists("shiki.toml")? { entry = "." }
   if entry == "" || !["host", "msvc"].contains(target) || !["core", "core-json", "clif", "obj", "exe"].contains(emit) {
     return Err("error: expected entry and valid --emit / --target-env")
+  }
+  if world != "" && wit == "" {
+    return Err("error: --world requires --wit")
+  }
+  if wit != "" && (action != "build" || backend != "component") {
+    return Err("error: --wit requires build --target component")
   }
   if action == "run" && (emit != "exe" || out != "") {
     return Err("error: run requires executable output in a temporary directory")
@@ -790,43 +844,75 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("expected src/main.shiki")
   }
   entry = graph.entry
+  let mut modules: Array[String] = []
+  let mut contract: Option[Map[String, String]] = None
+  if library && wit != "" {
+    let root = graph.roots.get("src:").unwrap_or(parent(entry))
+    let fields = (await answer("\0wit", ["open", wit, world, json.to_string(), root])?).split("\0")
+    modules = fields[0].split(" ")
+    let mut generated: Map[String, String] = Map.new()
+    for i in 0..<(fields.len() / 2) { generated = generated.insert(fields[2 * i + 1], fields[2 * i + 2]) }
+    contract = Some(generated)
+  }
   let pkg = if project && action == "check" {
     let root = parent(entry)
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
-    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, false, false, true)?
+  } else { await gather(entry, Map.new(), graph.roots, contract, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
     if out == entry || out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
       return Err("SHK-B002 refusing source or ambiguous output path")
     }
+    if wit != "" {
+      let mut request = ["sources", json.to_string()]
+      for (i, (name, source)) in pkg.sources.iter().enumerate() { request = request.push(name).push(shown(i, pkg.files[i].0, entry)).push(source) }
+      // The same sources and WIT already passed every check below.
+      if (await answer("\0wit", request)?) == "hit" {
+        return await service("\0wit", ["publish", json.to_string(), out, ""])
+      }
+    }
     // Hashing the entire compiler for an import cache lookup costs more
     // than parsing a small library. Reuse the syntax from gather directly.
     let checked = match component.checked(pkg.sources, pkg.parsed) { Ok(c) => c, Err(d) => return Err(await refused(d, pkg, entry, json)) }
-    let description = match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    let description = if wit != "" { component.outline(checked, modules) } else { match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) } }
     let mut hex = ""
     if backend != "wit" {
-      let layout = (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?
-      let mut result = component.generate(checked, layout.stdout)
+      let layout = if wit != "" {
+        let mut request = ["link", json.to_string(), description]
+        for (i, (name, source)) in pkg.files.iter().enumerate() { request = request.push(shown(i, name, entry)).push(source) }
+        await answer("\0wit", request)?
+      } else { (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?.stdout }
+      let mut result = component.generate(checked, layout)
       if let Err(d) = result {
-        if needs_prelude(d) {
+        if needs_prelude(d) && !needs_enum_sets(d) {
           // Try the collection primitives first. Other methods can still
           // require the full prelude, including its formatting extension.
           let iter = d.message.starts_with("unsupported Core Iterator[") || d.message == "unsupported Core method iter"
           let small = ("<prelude>", await Fs.read_text(if iter { "\0iterator-prelude" } else { "\0library-prelude" })?)
           if let Ok(c) = component.checked(pkg.sources.push(small), pkg.parsed) {
-            result = component.generate(c, layout.stdout)
+            result = component.generate(c, layout)
           }
           if result.is_err() {
             let prelude = ("<prelude>", await full_prelude()?)
             let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
-            result = component.generate(c, layout.stdout)
+            result = component.generate(c, layout)
           }
         }
       }
+      if let Err(d) = result {
+        if needs_enum_sets(d) {
+          let prelude = ("<prelude>", await full_prelude()? + "\n" + lower.ENUM_SET_PRELUDE)
+          let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
+          result = component.generate(c, layout)
+        }
+      }
       hex = match result { Ok(bytes) => wasmgc.hex(bytes), Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    }
+    if wit != "" {
+      return await service("\0wit", ["publish", json.to_string(), out, hex])
     }
     return (await service("\0component", [backend, out, description, hex, json.to_string()])).map_err(fn(e: String) { "SHK-B001 " + e })
   }

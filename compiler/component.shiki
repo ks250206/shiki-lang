@@ -81,6 +81,53 @@ fn labels(ps: Array[ast.Param]) -> Array[String] {
   out
 }
 
+// ADR 0364. A set of a unit enum is `flags`, which takes the enum's name.
+// The errors point to the declaration of the enum.
+fn flags(g: resolve.Globals, world: World, ty: Ty, key: Ty) -> Result[(World, String), resolve.Problem] {
+  let (n, e) = match key {
+    Ty.TyNamed(n, _) if g.enums.contains_key(n) => (n, g.enums.get(n).unwrap()),
+    _ => return Err(reject("unsupported WIT boundary type " + types.show(ty))),
+  }
+  let span = e.source.name.span
+  let at = resolve.Loc { file: g.modules[e.home].file, start: span.start, end: span.end }
+  let local = n.split(".").last().unwrap()
+  for tag in e.tags {
+    if !g.variants.get(n + "." + tag).unwrap().fields.is_empty() {
+      return Err(resolve.problem("SHK-T002", at, "EnumSet requires a unit-only enum; '" + local + "' has payload variant '" + tag.split("@").last().unwrap() + "'"))
+    }
+  }
+  if e.source.visibility != ast.Visibility.Public {
+    return Err(resolve.problem("SHK-B001", at, "private boundary enum " + local))
+  }
+  if e.tags.is_empty() || e.tags.len() > 32 {
+    return Err(resolve.problem("SHK-B001", at, "WIT flags " + local + " has " + e.tags.len().to_string() + " labels, expected 1 to 32"))
+  }
+  let name = "%" + match type_name(local) { Ok(text) => text, Err(d) => return Err(resolve.Problem { at, ..d }) }
+  if let Some(previous) = world.named.get(name) {
+    if previous == ty {
+      return Ok((world, name))
+    }
+    return Err(if previous == key { clash(g, key, local) } else { resolve.problem("SHK-B001", at, "ambiguous boundary type " + local) })
+  }
+  let mut body = "flags " + name + " {\n"
+  for tag in e.tags {
+    body += "%" + match type_name(tag.split("@").last().unwrap()) { Ok(text) => text, Err(d) => return Err(resolve.Problem { at, ..d }) } + ",\n"
+  }
+  Ok((World { named: world.named.insert(name, ty), definitions: world.definitions + body + "}\n" }, name))
+}
+
+// One WIT name cannot stand for both an enum and the flags made of it.
+fn clash(g: resolve.Globals, key: Ty, local: String) -> resolve.Problem {
+  if let Ty.TyNamed(n, _) = key {
+    if let Some(e) = g.enums.get(n) {
+      let span = e.source.name.span
+      let at = resolve.Loc { file: g.modules[e.home].file, start: span.start, end: span.end }
+      return resolve.problem("SHK-B001", at, "ambiguous boundary type " + local + ", which crosses both as an enum and as the flags of EnumSet[" + local + "]")
+    }
+  }
+  reject("ambiguous boundary type " + local)
+}
+
 struct World {
   definitions: String,
   named: Map[String, Ty],
@@ -101,6 +148,9 @@ fn wit(g: resolve.Globals, initial: World, ty: Ty, depth: Int) -> Result[(World,
       let name = "%" + type_name(local)?
       if let Some(previous) = world.named.get(name) {
         if previous != ty {
+          if previous == Ty.TyEnumSet(ty) {
+            return Err(clash(g, ty, local))
+          }
           return Err(reject("ambiguous boundary type " + local))
         }
         return Ok((world, name))
@@ -150,6 +200,7 @@ fn wit(g: resolve.Globals, initial: World, ty: Ty, depth: Int) -> Result[(World,
       world = World { named: world.named.insert(name, ty), definitions: world.definitions + body + "}\n" }
       return Ok((world, name))
     },
+    Ty.TyEnumSet(key) => return flags(g, world, ty, key),
     _ => {},
   }
   for t in types.parts(ty) {
@@ -200,6 +251,10 @@ pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program
 
 // First line preserves the exact Shiki spellings for the browser loader.
 pub fn describe(c: infer.Checked) -> Result[String, resolve.Problem] {
+  world(c).map_err(fn(d: resolve.Problem) { check.written(c, d) })
+}
+
+fn world(c: infer.Checked) -> Result[String, resolve.Problem] {
   let m = c.g.modules[0]
   let mut world = World { definitions: "", named: Map.new() }
   let mut names: Array[String] = []
@@ -234,6 +289,138 @@ pub fn describe(c: infer.Checked) -> Result[String, resolve.Problem] {
     return Err(reject("expected at least one pub fn in the entry module"))
   }
   Ok(names.join(" ") + "\npackage shiki:library;\nworld library {\n" + world.definitions + exports + "}\n")
+}
+
+// ADR 0364. The host compares these declarations with a WIT contract by name
+// and type. One line per import, function and type. A type is a primitive
+// name or the number of its line. The text after a tab is for messages.
+struct Outline { ids: Map[String, Int], types: Array[String] }
+
+fn flag(yes: Bool) -> String { if yes { "1" } else { "0" } }
+
+fn sketch(g: resolve.Globals, initial: Outline, ty: Ty, depth: Int) -> (Outline, String) {
+  let text = types.show(ty)
+  let kind = match ty {
+    Ty.TyUnit | Ty.TyInt | Ty.TyBool | Ty.TyF64 | Ty.TyChar | Ty.TyString | Ty.TyFixed(_) | Ty.TyNarrow(_) => return (initial, text),
+    Ty.TyArray(_) => "list",
+    Ty.TySet(_) => "set",
+    Ty.TyEnumSet(_) => "enumset",
+    Ty.TyMap(_, _) => "map",
+    Ty.TyOption(_) => "option",
+    Ty.TyResult(_, _) => "result",
+    Ty.TyNamed(n, _) if n == types.TUPLE => "tuple",
+    _ => "other",
+  }
+  if let Some(id) = initial.ids.get(text) {
+    return (initial, id.to_string())
+  }
+  // A contract has at most 24 levels and 4096 types. A generic type that
+  // grows in its own definition would never end.
+  if depth >= 64 || initial.types.len() >= 8192 {
+    return (initial, "...")
+  }
+  // Reserve the line first. A recursive type refers to itself.
+  let id = initial.types.len()
+  let mut out = Outline { ids: initial.ids.insert(text, id), types: initial.types.push("") }
+  let mut line = kind
+  let parts: Array[Ty] = if kind == "other" { [] } else { types.parts(ty) }
+  if let Ty.TyNamed(n, args) = ty {
+    let local = n.split(".").last().unwrap().replace("@", "")
+    if let Some(r) = g.records.get(n) {
+      // The payload record of an enum case has no visibility of its own.
+      let hidden = n.contains("@")
+      line = "record " + flag(hidden || r.source.visibility == ast.Visibility.Public) + " " + local
+      for f in r.fields {
+        let (next, item) = sketch(g, out, types.substitute(f.ty, r.generics, args), depth + 1)
+        out = next
+        line += " " + f.name + " " + flag(hidden || f.visibility == ast.Visibility.Public) + " " + item
+      }
+    } else if let Some(e) = g.enums.get(n) {
+      line = "enum " + flag(e.source.visibility == ast.Visibility.Public) + " " + local
+      for tag in e.tags {
+        let payload = g.variants.get(n + "." + tag).unwrap().fields
+        line += " " + tag.split("@").last().unwrap() + " " + payload.len().to_string()
+        for field in payload {
+          let (next, item) = sketch(g, out, types.substitute(field, e.generics, args), depth + 1)
+          out = next
+          line += " " + item
+        }
+      }
+    }
+  }
+  for part in parts {
+    let (next, item) = sketch(g, out, part, depth + 1)
+    out = next
+    line += " " + item
+  }
+  let mut lines = out.types
+  lines[id] = "type " + line + "\t" + text.replace("\n", " ")
+  (Outline { types: lines, ..out }, id.to_string())
+}
+
+// The functions of the entry module, of each module it imports whose last
+// path segment is in `wanted`, and of each generated module of the contract.
+// Then the types of the `wit_types` module.
+pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
+  let mut text = ""
+  let mut homes = [0]
+  for imp in c.g.modules[0].program.imports {
+    if imp.path.starts_with("wit.") { continue }
+    let mut index = 0
+    for (i, m) in c.g.modules.iter().enumerate() { if m.path == imp.path { index = i } }
+    if index == 0 || homes.contains(index) { continue }
+    text += "import " + imp.path + " " + index.to_string() + "\n"
+    if wanted.contains(imp.path.replace("/", ".").split(".").last().unwrap()) { homes = homes.push(index) }
+  }
+  for (i, m) in c.g.modules.iter().enumerate() {
+    if m.path.starts_with("wit.") && i > 0 {
+      text += "stub " + m.path + " " + i.to_string() + "\n"
+      homes = homes.push(i)
+    }
+  }
+  let mut out = Outline { ids: Map.new(), types: [] }
+  for home in homes {
+    let m = c.g.modules[home]
+    for f in m.program.functions {
+      let name = f.signature.name
+      let key = m.prefix + name.text
+      if f.test || hir.is_ghost(f) || name.text.contains("@") || c.g.records.contains_key(key) { continue }
+      let sig = c.g.functions.get(key).unwrap()
+      let mut flags = "-"
+      if f.visibility == ast.Visibility.Public { flags += "p" }
+      if !sig.generics.is_empty() { flags += "g" }
+      if sig.asynchronous { flags += "a" }
+      let labels = if sig.row.labels.is_empty() { "-" } else { sig.row.labels.join(",") }
+      let (next, result) = sketch(c.g, out, sig.result, 0)
+      out = next
+      let at = check.written_at(c, resolve.Loc { file: m.file, start: name.span.start, end: name.span.end })
+      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + at.start.to_string() + " " + at.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
+      for (i, p) in f.signature.params.iter().enumerate() {
+        let (next, item) = sketch(c.g, out, sig.params[i], 0)
+        out = next
+        line += " " + p.name.text + " " + item
+      }
+      text += line + "\n"
+    }
+  }
+  // What each name of `wit_types` stands for. An alias can lead elsewhere.
+  for (i, m) in c.g.modules.iter().enumerate() {
+    if m.path != "wit_types" || i == 0 { continue }
+    let mut named: Array[(String, Ty)] = []
+    for s in m.program.structs { if s.generics.is_empty() { named = named.push((s.name.text, Ty.TyNamed(m.prefix + s.name.text, []))) } }
+    for e in m.program.enums { if e.generics.is_empty() { named = named.push((e.name.text, Ty.TyNamed(m.prefix + e.name.text, []))) } }
+    for a in m.program.aliases {
+      if !a.generics.is_empty() { continue }
+      if let Ok(ty) = resolve.lower(c.g, i, [], a.target) { named = named.push((a.name.text, ty)) }
+    }
+    for (name, ty) in named {
+      if name.contains("@") { continue }
+      let (next, item) = sketch(c.g, out, ty, 0)
+      out = next
+      text += "refined " + name + " " + item + "\n"
+    }
+  }
+  text + out.types.join("\n")
 }
 
 // Rows from wit-parser. Fields of a variant use the shared payload offset.
@@ -275,6 +462,8 @@ struct Node {
 }
 
 struct Plan {
+  // WIT-first rows belong to one pair of a Shiki type and a WIT type.
+  exact: Bool,
   jobs: Array[mono.Job],
   nodes: Array[Node],
   ids: Map[String, Int],
@@ -287,7 +476,7 @@ fn request(p: hir.Package, plan: Plan, name: String, args: Array[Ty]) -> Result[
 }
 
 fn register(p: hir.Package, rows: Array[Layout], initial: Plan, ty: Ty, key: String) -> Result[(Plan, Int), resolve.Problem] {
-  let identity = types.show(ty)
+  let identity = if initial.exact { types.show(ty) + " " + key } else { types.show(ty) }
   if let Some(id) = initial.ids.get(identity) {
     return Ok((initial, id))
   }
@@ -315,6 +504,14 @@ fn register(p: hir.Package, rows: Array[Layout], initial: Plan, ty: Ty, key: Str
       members = [if map { types.tuple(args) } else { args[0] }]
       for op in ["new", if map { "put" } else { "insert" }, "items"] {
         let (next, method) = request(p, plan, "<prelude>." + kind + "_" + op, args)?
+        plan = next
+        methods = methods.push(method)
+      }
+    },
+    Ty.TyEnumSet(key) => {
+      kind = "flags"
+      for op in ["empty", "insert", "items"] {
+        let (next, method) = request(p, plan, "<prelude>.enumset_" + op, [key])?
         plan = next
         methods = methods.push(method)
       }
@@ -377,24 +574,51 @@ fn slot(name: String) -> Val {
   match name { "i64" => Val.I64, "f32" => Val.F32, "f64" => Val.F64, _ => Val.I32 }
 }
 
-struct Export {
-  name: String, function: Int, slots: Array[Val], results: Array[Val],
+// A function that crosses the boundary in either direction. `source` is the
+// Core module of an import and empty for an export.
+struct Crossing {
+  source: String, name: String, function: Int, slots: Array[Val], results: Array[Val],
   size: Int, alignment: Int, indirect: Bool, retptr: Bool,
   params: Array[(Int, Int)], result: Int,
 }
 
-fn bind(p: hir.Package, text: String) -> Result[(Plan, Array[Export]), resolve.Problem] {
+// The full names of the import rows' stubs, in resolver order.
+fn stubs(text: String) -> Array[String] {
+  let mut out: Array[String] = []
+  for line in text.split("\n") {
+    if line.starts_with("import ") { out = out.push(line.split(" ")[2]) }
+  }
+  out
+}
+
+// ADR 0364. An export row starts with `fn` and its name in the entry module,
+// or its full name if a WIT contract selected it (`wit` is the first line).
+// An import row starts with `import`, the Core module and the full name of
+// its stub. The rest is the same: Core name, parameter area size, alignment
+// of an indirect area or 0, return pointer, result, Core results and slots.
+// Only the imports in `linked` have a caller. The others leave no trace.
+fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Array[Crossing], Array[Crossing]), resolve.Problem] {
   let mut rows: Array[Layout] = []
-  let mut plan = Plan { nodes: [], ids: Map.new(), jobs: [] }
-  let mut exports: Array[Export] = []
+  let mut plan = Plan { exact: false, nodes: [], ids: Map.new(), jobs: [] }
+  let mut exports: Array[Crossing] = []
+  let mut imports: Array[Crossing] = []
   for line in text.split("\n") {
     if line == "" { continue }
-    let row = line.split(" ")
-    if row[0] != "fn" {
+    let mut row = line.split(" ")
+    if row[0] == "wit" {
+      plan = Plan { exact: true, ..plan }
+      continue
+    }
+    let imported = row[0] == "import"
+    if row[0] != "fn" && !imported {
       rows = rows.push(Layout { size: row[0].to_int().unwrap(), alignment: row[1].to_int().unwrap(), width: row[2].to_int().unwrap(), tag: row[3].to_int().unwrap(), fields: fields(row, 5) })
       continue
     }
-    let key = p.g.modules[0].prefix + row[1]
+    let source = if imported { row[1] } else { "" }
+    if imported { row = row.slice(1, row.len()).unwrap() }
+    if imported && !linked.contains(row[1]) { continue }
+    // A contract names the function together with its module.
+    let key = if imported || plan.exact { row[1] } else { p.g.modules[0].prefix + row[1] }
     let f = p.g.functions.get(key).ok_or(reject("missing export " + key))?
     let (start, function) = request(p, plan, key, [])?
     plan = start
@@ -411,9 +635,10 @@ fn bind(p: hir.Package, text: String) -> Result[(Plan, Array[Export]), resolve.P
       for name in row[8].split(",") { slots = slots.push(slot(name)) }
     }
     let results = if row[7] == "-" { [] } else { [slot(row[7])] }
-    exports = exports.push(Export { name: row[2], function, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result })
+    let crossing = Crossing { source, name: row[2], function, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result }
+    if imported { imports = imports.push(crossing) } else { exports = exports.push(crossing) }
   }
-  Ok((plan, exports))
+  Ok((plan, exports, imports))
 }
 
 const END: Array[Int] = [0x0b]
@@ -424,6 +649,31 @@ const STORE: Array[Int] = [0x36, 2, 0]
 const NON_NULL: Array[Int] = [0xd4]
 const LENGTH: Array[Int] = [0xfb, 0x0f]
 const RESET: Array[Int] = [0x41, 8, 0x41, 0, 0x36, 2, 0]
+// The arena of a library without Core imports starts at 32 (ADR 0336).
+const BASE: Int = 32
+// ADR 0364. Control words of a library with Core imports. PAGES holds the
+// highest page of the arena, which a WASI adapter must not reuse.
+const PAGES: Int = 120
+const STATE: Int = 132
+const HOST_FLOOR: Int = 140
+const IDLE: Int = 0
+const RUNNING: Int = 1
+const IMPORTING: Int = 2
+const RETURNED: Int = 3
+
+fn word(at: Int) -> Array[Int] { i32c(at).concat(LOAD) }
+
+fn set_word(at: Int, value: Array[Int]) -> Array[Int] { flat([i32c(at), value, STORE]) }
+
+// Every other order of calls traps, reentry included. A trap leaves the state
+// as it was. After a trap in guest code that is RUNNING, which closes every
+// entry point. After a trap in an import it is IMPORTING: the exports stay
+// closed, but cabi_realloc does not. Core code cannot observe that unwinding
+// and so cannot tell it from an import that still runs. The component host
+// invalidates the whole instance in both cases.
+fn transition(from: Int, to: Int) -> Array[Int] {
+  flat([word(STATE), i32c(from), [0x47], FAIL, set_word(STATE, i32c(to))])
+}
 
 fn address(base: Array[Int], offset: Int) -> Array[Int] {
   if offset == 0 { base } else { flat([base, i32c(offset), [0x6a]]) }
@@ -445,32 +695,109 @@ fn realloc() -> Array[Int] {
   let ptr = raw_get(4)
   let end = raw_get(5)
   let pages = raw_get(6)
-  let top = flat([i32c(8), LOAD, [0xad], i64c(32), [0x7c]])
+  let top = flat([i32c(8), LOAD, [0xad], i64c(BASE), [0x7c]])
   let mask = flat([align, [0xad], i64c(1), [0x7d]])
   let mut code = flat([align, [0x45], FAIL, align, align, i32c(1), [0x6b, 0x71], FAIL])
   // Resize the last allocation in place. Other old blocks die with
   // their siblings at the end of the lift or in cabi_post_*.
-  code = code.concat(flat([len, IF, old, i32c(32), [0x49], FAIL, old, [0xad], len, [0xad, 0x7c], top, [0x56], FAIL,
-    old, len, [0x6a], top, [0xa7, 0x46], old, align, i32c(1), [0x6b, 0x71, 0x45, 0x71], IF, i32c(8), old, i32c(32), [0x6b], STORE, END, END]))
-  code = code.concat(flat([size, [0x45], IF, align, i32c(32), align, i32c(32), [0x4b, 0x1b, 0x0f], END,
+  code = code.concat(flat([len, IF, old, i32c(BASE), [0x49], FAIL, old, [0xad], len, [0xad, 0x7c], top, [0x56], FAIL,
+    old, len, [0x6a], top, [0xa7, 0x46], old, align, i32c(1), [0x6b, 0x71, 0x45, 0x71], IF, i32c(8), old, i32c(BASE), [0x6b], STORE, END, END]))
+  code = code.concat(flat([size, [0x45], IF, align, i32c(BASE), align, i32c(BASE), [0x4b, 0x1b, 0x0f], END,
     top, mask, [0x7c], i64c(0), align, [0xad, 0x7d, 0x83], ltee(4),
     size, [0xad, 0x7c], ltee(5), i64c(4294967295), [0x56], FAIL,
     end, i64c(65535), [0x7c], i64c(16), [0x88, 0xa7], ltee(6), [0x3f, 0, 0x4b], IF,
     pages, [0x3f, 0, 0x6b, 0x40, 0], i32c(-1), [0x46], FAIL, END,
-    i32c(8), end, [0xa7], i32c(32), [0x6b], STORE,
+    i32c(8), end, [0xa7], i32c(BASE), [0x6b], STORE,
     len, IF, ptr, [0xa7], old, size, len, size, len, [0x49, 0x1b, 0xfc, 10, 0, 0], END,
     ptr, [0xa7], END]))
   code
+}
+
+// The allocator of a library with Core imports. The cursor is absolute and
+// parameter 4 is the lowest address that this caller may resize. A caller can
+// catch the trap of a refused request and go on, so nothing is stored before
+// every check and memory.grow have succeeded.
+fn linked_realloc() -> Array[Int] {
+  let old = raw_get(0)
+  let len = raw_get(1)
+  let align = raw_get(2)
+  let size = raw_get(3)
+  let floor = raw_get(4)
+  let ptr = raw_get(5)
+  let end = raw_get(6)
+  let top = raw_get(7)
+  let pages = raw_get(8)
+  let base = i32c(wasmgc.ARENA)
+  let last = flat([pages, i32c(1), [0x6b]])
+  flat([align, [0x45], FAIL, align, align, i32c(1), [0x6b, 0x71], FAIL,
+    word(wasmgc.CURSOR), [0xad], lset(7),
+    len, IF, old, floor, [0x49], FAIL, old, [0xad], len, [0xad, 0x7c], top, [0x56], FAIL,
+    // The last allocation resizes in place. Other old blocks die with
+    // their region.
+    old, len, [0x6a], top, [0xa7, 0x46], old, align, i32c(1), [0x6b, 0x71, 0x45, 0x71], IF, old, [0xad], lset(7), END, END,
+    size, [0x45], IF, set_cursor(true, top.push(0xa7)), align, base, align, base, [0x4b, 0x1b, 0x0f], END,
+    top, align, [0xad], i64c(1), [0x7d, 0x7c], i64c(0), align, [0xad, 0x7d, 0x83], ltee(5),
+    size, [0xad, 0x7c], ltee(6), i64c(4294967295), [0x56], FAIL,
+    end, i64c(65535), [0x7c], i64c(16), [0x88, 0xa7], ltee(8), [0x3f, 0, 0x4b], IF,
+    pages, [0x3f, 0, 0x6b, 0x40, 0], i32c(-1), [0x46], FAIL, END,
+    set_cursor(true, end.push(0xa7)),
+    // Pages that memory already had count as well, not only new ones.
+    last, word(PAGES), [0x4b], IF, set_word(PAGES, last), END,
+    len, IF, ptr, [0xa7], old, size, len, size, len, [0x49, 0x1b, 0xfc, 10, 0, 0], END,
+    ptr, [0xa7], END])
+}
+
+fn set_cursor(linked: Bool, value: Array[Int]) -> Array[Int] {
+  if linked { set_word(wasmgc.CURSOR, value) } else { set_word(8, flat([value, i32c(BASE), [0x6b]])) }
+}
+
+// The host allocates export parameters while the instance is idle, and
+// results during an import. In that case the outer data and the lowered
+// arguments below HOST_FLOOR are out of its reach.
+fn host_realloc(shared: Int) -> Array[Int] {
+  flat([raw_get(0), raw_get(1), raw_get(2), raw_get(3),
+    word(STATE), [0x45, 4, 0x7f], i32c(wasmgc.ARENA), [5], word(STATE), i32c(IMPORTING), [0x47], FAIL, word(HOST_FLOOR), END,
+    call(shared), END])
+}
+
+// Generated code allocates only while it runs, and never resizes.
+fn own_alloc(shared: Int) -> Array[Int] {
+  flat([word(STATE), i32c(RUNNING), [0x47], FAIL, i32c(0), i32c(0), raw_get(0), raw_get(1), i32c(wasmgc.ARENA), call(shared), END])
+}
+
+// Which export's result is live, counted from 1, and where it is. These are
+// private globals after those of the program, so no store in linear memory
+// can forge them.
+fn pending(c: Context, id: Array[Int], ptr: Array[Int]) -> Array[Int] {
+  flat([id, wasmgc.gset(c.pending), ptr, wasmgc.gset(c.pending + 1)])
+}
+
+// Post-return ends the lifetime of one result. Another export or pointer is
+// refused before anything changes.
+fn linked_post(global: Int) -> Array[Int] {
+  flat([word(STATE), i32c(RETURNED), [0x47], FAIL,
+    raw_get(1), wasmgc.gget(global), [0x47], FAIL,
+    raw_get(0), wasmgc.gget(global + 1), [0x47], FAIL,
+    i32c(0), wasmgc.gset(global), i32c(0), wasmgc.gset(global + 1),
+    set_cursor(true, i32c(wasmgc.ARENA)), set_word(STATE, i32c(IDLE)), END])
 }
 
 fn alloc(id: Int, alignment: Int, size: Array[Int]) -> Array[Int] {
   flat([i32c(0), i32c(0), i32c(alignment), size, call(id)])
 }
 
+fn reserve(c: Context, alignment: Int, size: Array[Int]) -> Array[Int] {
+  if c.linked { flat([i32c(alignment), size, call(c.alloc)]) } else { alloc(c.alloc, alignment, size) }
+}
+
+fn release(c: Context) -> Array[Int] {
+  if c.linked { set_cursor(true, i32c(wasmgc.ARENA)) } else { RESET }
+}
+
 // Validate before touching the UTF-8 cursor or following an indirect
 // pointer. Empty slices may point one past memory, never beyond it.
-fn check_range(ptr: Array[Int], bytes: Array[Int]) -> Array[Int] {
-  flat([bytes, IF, ptr, i32c(32), [0x49], FAIL, END,
+fn check_range(base: Int, ptr: Array[Int], bytes: Array[Int]) -> Array[Int] {
+  flat([bytes, IF, ptr, i32c(base), [0x49], FAIL, END,
     ptr, [0xad], bytes, [0xad, 0x7c, 0x3f, 0, 0xad], i64c(16), [0x86, 0x56], FAIL])
 }
 
@@ -513,7 +840,15 @@ struct Context {
   table: wasmgc.Table, program: ir.Program, nodes: Array[Node],
   base: Int, alloc: Int, utf8: Int, f16: Int, bf16: Int,
   lift: Array[Int], lower: Array[Int],
+  // Whether Core imports remain, the local that holds flat slot 0, and the
+  // first of the two globals that describe a pending result.
+  linked: Bool, first: Int, pending: Int,
+  // Whether the values come from an import, and the lifts for them. They only
+  // differ from `lift` for a type that contains a Bool.
+  inward: Bool, taken: Array[Int],
 }
+
+fn arena(c: Context) -> Int { if c.linked { wasmgc.ARENA } else { BASE } }
 
 fn round(c: Context, n: Node) -> Array[Int] {
   match n.kind { "F16" => call(c.f16), "BF16" => call(c.bf16), _ => [] }
@@ -528,6 +863,9 @@ fn scalar(c: Context, n: Node, lift: Bool) -> Array[Int] {
   let narrow = ["F16", "BF16", "F32"].contains(n.kind)
   if lift {
     let get = addr.concat(scalar_load(n))
+    if n.kind == "bool" && c.inward {
+      return flat([get, [0x45, 0x45], END])
+    }
     let check = match n.kind {
       "bool" => flat([get, i32c(1), [0x4b], FAIL]),
       "char" => flat([get, i32c(0x10ffff), [0x4b], FAIL, get, i32c(0xd800), [0x6b], i32c(0x800), [0x49], FAIL]),
@@ -624,15 +962,18 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
     code = flat([addr, LOAD, lset(2), addr, [0x28, 2, 4], lset(3),
       ptr, i32c(align - 1), [0x71], FAIL,
       count, i32c(2147483647 / stride), [0x4b], FAIL,
-      check_range(ptr, bytes)])
+      check_range(arena(c), ptr, bytes)])
     if text {
+      // The end is an i32. A text that ends at 2^32 would look empty to the
+      // UTF-8 check. The allocator never returns such a block.
+      if c.linked { code = code.concat(flat([count, IF, ptr, count, [0x6a, 0x45], FAIL, END])) }
       code = code.concat(flat([i32c(0), ptr, count, [0x6a], STORE, ptr, call(c.utf8), [0x45], FAIL]))
     }
     code = code.concat(if collection { call(c.base + n.methods[0]) } else { count.concat(array_new_default(index)) }).concat(lset(5))
   } else {
     code = flat([value, if collection { call(c.base + n.methods[2]) } else { [] }, ltee(5), LENGTH, ltee(3),
       i32c(2147483647 / stride), [0x4b], FAIL,
-      addr, alloc(c.alloc, align, bytes), ltee(2), STORE, addr, count, [0x36, 2, 4]])
+      addr, reserve(c, align, bytes), ltee(2), STORE, addr, count, [0x36, 2, 4]])
   }
   code = code.concat(flat([[2, 0x40, 3, 0x40], i, count, [0x4f, 0x0d, 1]]))
   if lift {
@@ -662,9 +1003,38 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
   (locals, code.concat(END))
 }
 
+// Bit i is case i of the enum. Lifting reads the known bits only, so it
+// ignores the unused ones, and lowering leaves them at 0.
+fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
+  let key = match n.ty { ir.Ty.Adt(_, args) => args[0], _ => n.ty }
+  if lift {
+    let set = wasmgc.nullable(wasmgc.value_of(c.table, n.ty))
+    let count = match key {
+      ir.Ty.Adt(id, _) => match c.program.adts[id].shape { ir.Shape.Enum(vs) => vs.len(), _ => 0 },
+      _ => 0,
+    }
+    let mut code = flat([raw_get(0), scalar_load(n), lset(1), call(c.base + n.methods[0]), lset(2)])
+    for k in 0..<count {
+      code = code.concat(flat([raw_get(1), i32c(k), [0x76], i32c(1), [0x71], IF, raw_get(2), NON_NULL,
+        i32c(k), i32c(1), struct_new(wasmgc.variant_index(c.table, key, k)), call(c.base + n.methods[1]), lset(2), END]))
+    }
+    return ([(1, Val.I32), (1, set)], flat([code, raw_get(2), NON_NULL, END]))
+  }
+  let items = c.program.functions[n.methods[2]].signature.result
+  let index = wasmgc.index_of(c.table, items)
+  let code = flat([raw_get(1), call(c.base + n.methods[2]), lset(4), [2, 0x40, 3, 0x40],
+    raw_get(3), raw_get(4), LENGTH, [0x4f, 0x0d, 1],
+    raw_get(2), i32c(1), raw_get(4), raw_get(3), array_get(index), read(wasmgc.index_of(c.table, key), 0), [0x74, 0x72], lset(2),
+    address(raw_get(3), 1), lset(3), [0x0c, 0, 11, 11], raw_get(0), raw_get(2), scalar_store(n), END])
+  ([(2, Val.I32), (1, wasmgc.nullable(wasmgc.value_of(c.table, items)))], code)
+}
+
 fn conversion(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
   if ["list", "string", "set", "map"].contains(n.kind) {
     return sequence(c, n, lift)
+  }
+  if n.kind == "flags" {
+    return bits(c, n, lift)
   }
   if n.kind == "variant" || n.kind == "record" || n.kind.ends_with("128") {
     let mut locals: Array[(Int, Val)] = []
@@ -679,9 +1049,9 @@ fn conversion(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]
 
 // Store the active flat slots in canonical memory. This lets flat and
 // indirect calls share one recursive lift, including every validation.
-fn unpack(slots: Array[Val], i: Int, wanted: Val) -> Array[Int] {
+fn unpack(c: Context, slots: Array[Val], i: Int, wanted: Val) -> Array[Int] {
   let actual = slots[i]
-  let mut code = raw_get(i)
+  let mut code = raw_get(c.first + i)
   if actual == wanted {
     return code
   }
@@ -699,30 +1069,82 @@ fn spill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int) -
     return []
   }
   if ["list", "string", "set", "map"].contains(n.kind) {
-    return flat([addr, unpack(slots, start, Val.I32), STORE, addr, unpack(slots, start + 1, Val.I32), [0x36, 2, 4]])
+    return flat([addr, unpack(c, slots, start, Val.I32), STORE, addr, unpack(c, slots, start + 1, Val.I32), [0x36, 2, 4]])
   }
   if n.kind != "record" && n.kind != "variant" && !n.kind.ends_with("128") {
     let wanted = match n.kind {
       "F16" | "BF16" | "F32" => Val.F32, "f64" => Val.F64, "s64" | "u64" | "U64" => Val.I64, _ => Val.I32,
     }
-    let value = unpack(slots, start, wanted)
-    let check = if n.kind == "bool" { flat([value, i32c(1), [0x4b], FAIL]) } else { [] }
+    let mut value = unpack(c, slots, start, wanted)
+    // The Canonical ABI lifts every nonzero value to true. A caller of an
+    // export must be exact (ADR 0336), but a host can return any of them.
+    if n.kind == "bool" && c.inward { value = value.concat([0x45, 0x45]) }
+    let check = if n.kind == "bool" && !c.inward { flat([value, i32c(1), [0x4b], FAIL]) } else { [] }
     return flat([check, addr, value, scalar_store(n)])
   }
   let variant = n.area.tag != 0
   let mut code: Array[Int] = []
   if variant {
-    let tag = unpack(slots, start, Val.I32)
+    let tag = unpack(c, slots, start, Val.I32)
     code = flat([tag, i32c(n.cases.len()), [0x4f], FAIL, addr, tag, store_int(n.area.tag)])
   }
   for (k, group) in n.cases.iter().enumerate() {
     let mut at = start
     if variant {
-      code = code.concat(flat([unpack(slots, start, Val.I32), i32c(k), [0x46], IF]))
+      code = code.concat(flat([unpack(c, slots, start, Val.I32), i32c(k), [0x46], IF]))
       at += 1
     }
-    for (offset, child) in group {
+    // Flat values follow the WIT, whose offsets increase. The members have
+    // the order of the Shiki declaration.
+    for (offset, child) in group.sort_by_key(fn(member: (Int, Int)) { member.0 }) {
       code = code.concat(spill(c, slots, at, address(addr, offset), child))
+      at += c.nodes[child].area.width
+    }
+    if variant { code = code.concat(END) }
+  }
+  code
+}
+
+// The reverse of `spill`: load the active flat slots of a lowered value.
+// The locals of the other slots keep their initial zero.
+// An i32 that shares its slot with a 64-bit case is zero-extended. This
+// applies to discriminants and pointers as well as to scalars.
+fn unspill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int) -> Array[Int] {
+  let n = c.nodes[id]
+  let widen = fn(i: Int) { if slots[i] == Val.I64 { [0xad] } else { [] } }
+  let keep = lset(c.first + start)
+  if n.kind == "-" {
+    return []
+  }
+  if ["list", "string", "set", "map"].contains(n.kind) {
+    return flat([addr, LOAD, widen(start), keep, addr, [0x28, 2, 4], widen(start + 1), lset(c.first + start + 1)])
+  }
+  if n.kind != "record" && n.kind != "variant" && !n.kind.ends_with("128") {
+    let mut value = addr.concat(scalar_load(n))
+    match n.kind {
+      "F16" | "BF16" | "F32" => {
+        if slots[start] != Val.F32 { value = value.push(0xbc) }
+        value = value.concat(widen(start))
+      },
+      "f64" => { if slots[start] == Val.I64 { value = value.push(0xbd) } },
+      "s64" | "u64" | "U64" => {},
+      _ => { value = value.concat(widen(start)) },
+    }
+    return value.concat(keep)
+  }
+  let variant = n.area.tag != 0
+  let tag = addr.concat(load_int(n.area.tag, false))
+  let mut code: Array[Int] = []
+  if variant { code = flat([tag, widen(start), keep]) }
+  for (k, group) in n.cases.iter().enumerate() {
+    let mut at = start
+    if variant {
+      code = code.concat(flat([tag, i32c(k), [0x46], IF]))
+      at += 1
+    }
+    // In WIT order, as in `spill`.
+    for (offset, child) in group.sort_by_key(fn(member: (Int, Int)) { member.0 }) {
+      code = code.concat(unspill(c, slots, at, address(addr, offset), child))
       at += c.nodes[child].area.width
     }
     if variant { code = code.concat(END) }
@@ -741,15 +1163,19 @@ fn direct(c: Context, id: Int) -> Array[Int] {
   scalar_load(n)
 }
 
-fn wrapper(c: Context, f: Export) -> Array[Int] {
+// `fresh` starts the budgets of a new entry. It follows the check of the
+// state: a rejected entry must not refill the budgets of the calls that wait
+// for an import.
+fn wrapper(c: Context, f: Crossing, id: Int, fresh: Array[Int]) -> Array[Int] {
   let local = f.slots.len()
   let ptr = raw_get(local)
-  let mut code: Array[Int] = []
+  let mut code = (if c.linked { transition(IDLE, RUNNING) } else { [] }).concat(fresh)
+  let finish = if c.linked { transition(RUNNING, if f.retptr { RETURNED } else { IDLE }) } else { [] }
   if f.indirect {
-    code = flat([raw_get(0), ltee(local), i32c(f.alignment - 1), [0x71], FAIL,
-      check_range(ptr, i32c(f.size))])
+    code = code.concat(flat([raw_get(0), ltee(local), i32c(f.alignment - 1), [0x71], FAIL,
+      check_range(arena(c), ptr, i32c(f.size))]))
   } else if !f.params.is_empty() {
-    code = alloc(c.alloc, 8, i32c(f.size)).concat(lset(local))
+    code = code.concat(reserve(c, 8, i32c(f.size))).concat(lset(local))
     let mut i = 0
     for (offset, id) in f.params {
       code = code.concat(spill(c, f.slots, i, address(ptr, offset), id))
@@ -759,16 +1185,87 @@ fn wrapper(c: Context, f: Export) -> Array[Int] {
   for (offset, id) in f.params {
     code = code.concat(address(ptr, offset)).concat(call(c.lift[id]))
   }
-  code = code.concat(RESET).concat(call(c.base + f.function))
+  // The parameters are GC values now, so the arena is empty for the body.
+  code = code.concat(release(c)).concat(call(c.base + f.function))
   if f.results.is_empty() {
-    return code.concat([0x1a, 11])
+    return flat([code, [0x1a], finish, END])
   }
   let area = c.nodes[f.result].area
-  code = code.concat(flat([lset(local + 1), alloc(c.alloc, area.alignment, i32c(area.size)), ltee(local), raw_get(local + 1)]))
+  code = code.concat(flat([lset(local + 1), reserve(c, area.alignment, i32c(area.size)), ltee(local), raw_get(local + 1)]))
   if wasmgc.scalar(c.nodes[f.result].ty).is_none() { code = code.concat(NON_NULL) }
   code = code.concat(call(c.lower[f.result])).concat(ptr)
-  if !f.retptr { code = code.concat(direct(c, f.result)).concat(RESET) }
-  code.concat(END)
+  if !f.retptr {
+    code = code.concat(direct(c, f.result)).concat(release(c))
+  } else if c.linked {
+    code = code.concat(pending(c, i32c(id), ptr))
+  }
+  code.concat(finish).concat(END)
+}
+
+// The body of an imported function. Its GC parameters come first, then the
+// saved cursor, the parameter area, the return area and the flat values.
+// Everything in the arena above the saved cursor belongs to this call,
+// including what the host allocates, and dies once the result is a GC value.
+fn import_body(outer: Context, f: Crossing, index: Int) -> Array[Int] {
+  let saved = f.params.len()
+  let area = saved + 1
+  let ret = saved + 2
+  let c = Context { first: saved + 3, ..outer }
+  let flats = if f.retptr { f.slots.slice(0, f.slots.len() - 1).unwrap() } else { f.slots }
+  let mut locals = [(3, Val.I32)]
+  for v in flats { locals = locals.push((1, v)) }
+  let mut code = word(wasmgc.CURSOR).concat(lset(saved))
+  let mut args: Array[Int] = []
+  if !f.params.is_empty() {
+    code = code.concat(reserve(c, 8, i32c(f.size))).concat(lset(area))
+    let mut i = 0
+    for (k, (offset, id)) in f.params.iter().enumerate() {
+      let at = address(raw_get(area), offset)
+      code = code.concat(flat([at, raw_get(k), call(c.lower[id])]))
+      if !f.indirect { code = code.concat(unspill(c, flats, i, at, id)) }
+      i += c.nodes[id].area.width
+    }
+    if f.indirect { args = raw_get(area) } else {
+      for i in 0..<flats.len() { args = args.concat(raw_get(c.first + i)) }
+    }
+  }
+  let result = c.nodes[f.result].area
+  let room = reserve(c, result.alignment, i32c(result.size)).concat(lset(ret))
+  if f.retptr {
+    code = code.concat(room)
+    args = args.concat(raw_get(ret))
+  }
+  code = code.concat(flat([set_word(HOST_FLOOR, word(wasmgc.CURSOR)), transition(RUNNING, IMPORTING), args, call(index)]))
+  let value = c.first + flats.len()
+  for v in f.results {
+    locals = locals.push((1, v))
+    code = code.concat(lset(value))
+  }
+  code = code.concat(flat([transition(IMPORTING, RUNNING), set_word(HOST_FLOOR, i32c(0))]))
+  if !f.results.is_empty() {
+    code = code.concat(room).concat(spill(Context { first: value, inward: true, ..c }, f.results, 0, raw_get(ret), f.result))
+  }
+  code = code.concat(if c.nodes[f.result].kind == "-" { i32c(0) } else { raw_get(ret).concat(call(c.taken[f.result])) })
+  wasmgc.body_bytes(locals, flat([code, set_word(wasmgc.CURSOR, raw_get(saved)), END]))
+}
+
+// The nodes that need another lift for a value from an import: every Bool that
+// a result contains, and what contains it. The members of a node come first.
+fn truthy(nodes: Array[Node], imports: Array[Crossing]) -> Array[Bool] {
+  let mut reached = nodes.iter().map(fn(_: Node) { false }).collect()
+  for f in imports { reached[f.result] = true }
+  for i in 0..<nodes.len() {
+    let k = nodes.len() - 1 - i
+    if reached[k] {
+      for group in nodes[k].cases {
+        for (_, child) in group { reached[child] = true }
+      }
+    }
+  }
+  for (k, n) in nodes.iter().enumerate() {
+    reached[k] = reached[k] && (n.kind == "bool" || n.cases.iter().any(fn(group: Array[(Int, Int)]) { group.iter().any(fn(member: (Int, Int)) { reached[member.1] }) }))
+  }
+  reached
 }
 
 fn export_bytes(name: String, index: Int) -> Array[Int] {
@@ -790,7 +1287,7 @@ fn text_body(f: ir.Function) -> Option[Array[Int]] {
     }
     let ptr = raw_get(2 * p.id)
     let len = raw_get(2 * p.id + 1)
-    code = code.concat(flat([len, i32c(2147483647), [0x4b], FAIL, check_range(ptr, len),
+    code = code.concat(flat([len, i32c(2147483647), [0x4b], FAIL, check_range(BASE, ptr, len),
       i32c(0), ptr, len, [0x6a], STORE, ptr, call(2), [0x45], FAIL]))
   }
   let mut next = 2 * b.params.len()
@@ -824,7 +1321,7 @@ fn text_body(f: ir.Function) -> Option[Array[Int]] {
   Some(wasmgc.body_bytes([(next + 1 - 2 * b.params.len(), Val.I32)], code))
 }
 
-fn text_library(program: ir.Program, exports: Array[Export]) -> Option[Array[Int]] {
+fn text_library(program: ir.Program, exports: Array[Crossing]) -> Option[Array[Int]] {
   let mut bodies: Array[Int] = []
   for f in exports {
     if f.indirect {
@@ -850,42 +1347,99 @@ fn text_library(program: ir.Program, exports: Array[Export]) -> Option[Array[Int
 }
 
 pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
-  let p = hir.configured(checked, false, true)?
-  let (plan, exports) = bind(p, text)?
-  let program = lower.instances(p, plan.jobs)?
-  if let Some(bytes) = text_library(program, exports) {
+  library(checked, text).map_err(fn(d: resolve.Problem) { check.written(checked, d) })
+}
+
+fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
+  let p = hir.Package { stubs: stubs(text), ..hir.configured(checked, false, true)? }
+  let (start, outward, _) = bind(p, text, [])?
+  let mut plan = start
+  let mut exports = outward
+  let mut imports: Array[Crossing] = []
+  let mut program = lower.instances(p, plan.jobs)?
+  // An import whose stub is unreachable would select the larger layout for
+  // nothing, so decide this before its types enter the program.
+  let mut used: Array[String] = []
+  for key in p.stubs {
+    if let Some(id) = p.by_name.get(key) {
+      let f = p.functions[id]
+      let span = hir.span(f.decl.file, f.function.signature.name.span)
+      if program.functions.iter().any(fn(g: ir.Function) { g.kind == ir.FunctionKind.Plain && g.signature.item.span == span }) { used = used.push(key) }
+    }
+  }
+  let linked = !used.is_empty()
+  if linked {
+    let (whole, outward, inward) = bind(p, text, used)?
+    plan = whole
+    exports = outward
+    imports = inward
+    program = lower.instances(p, plan.jobs)?
+  } else if let Some(bytes) = text_library(program, exports) {
     return Ok(bytes)
   }
-  let obj = wasmgc.object(program, false, [], true).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
+  let core = imports.iter().map(fn(f: Crossing) { wasmgc.Import { function: f.function, module_name: f.source, name: f.name, params: f.slots, results: f.results } }).collect()
+  let obj = wasmgc.object(program, false, [], true, core).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
   let i = Val.I32
-  let (a, allocator) = helper(obj.x, [i, i, i, i], [i], [(2, Val.I64), (1, i)], realloc())
-  let (b, post) = helper(a, [i], [], [], RESET.concat(END))
+  let params = if linked { [i, i, i, i, i] } else { [i, i, i, i] }
+  let (a, shared) = helper(obj.x, params, [i], [(if linked { 3 } else { 2 }, Val.I64), (1, i)], if linked { linked_realloc() } else { realloc() })
+  let pending = wasmgc.first_free_global(obj)
+  let (b, post) = helper(a, if linked { [i, i] } else { [i] }, [], [], if linked { linked_post(pending) } else { RESET.concat(END) })
   let (d, utf8) = helper(b, [i], [i], [(2, i)], wasmgc.wasi_utf8())
   let (e, f16) = wasmgc.round_helper(d, "f64.to_f16")
-  let (start, bf16) = wasmgc.round_helper(e, "f64.to_bf16")
-  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [] }
+  let (f, bf16) = wasmgc.round_helper(e, "f64.to_bf16")
+  let mut start = f
+  let mut allocator = shared
+  let mut entry = shared
+  if linked {
+    let (g, own) = helper(f, [i, i], [i], [], own_alloc(shared))
+    let (h, host) = helper(g, [i, i, i, i], [i], [], host_realloc(shared))
+    start = h
+    allocator = own
+    entry = host
+  }
+  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [], linked, first: 0, pending, inward: false, taken: [] }
   let mut x = start
-  for n in plan.nodes {
+  let special = truthy(plan.nodes, imports)
+  for (k, n) in plan.nodes.iter().enumerate() {
     let t = wasmgc.value_of(obj.t, n.ty)
     let (locals, code) = conversion(c, n, true)
     let (next, lift) = helper(x, [i], [t], locals, code)
     let (locals, code) = conversion(c, n, false)
     let (last, lower) = helper(next, [i, t], [], locals, code)
     x = last
-    c = Context { lift: c.lift.push(lift), lower: c.lower.push(lower), ..c }
+    let mut taken = lift
+    if special[k] {
+      let (locals, code) = conversion(Context { lift: c.taken, inward: true, ..c }, n, true)
+      let (next, own) = helper(x, [i], [t], locals, code)
+      x = next
+      taken = own
+    }
+    c = Context { lift: c.lift.push(lift), lower: c.lower.push(lower), taken: c.taken.push(taken), ..c }
   }
-  let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", allocator))
+  let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", entry))
   let mut count = 2
-  for f in exports {
+  for (k, f) in exports.iter().enumerate() {
     let result = wasmgc.value_of(obj.t, plan.nodes[f.result].ty)
-    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wasmgc.fresh(x).concat(wrapper(c, f)))
+    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wrapper(c, f, k + 1, wasmgc.fresh(x)))
     x = next
     names = names.concat(export_bytes(f.name, index))
     count += 1
     if f.retptr {
-      names = names.concat(export_bytes("cabi_post_" + f.name, post))
+      let mut done = post
+      if linked {
+        let (last, own) = helper(x, [i], [], [], flat([raw_get(0), i32c(k + 1), call(post), END]))
+        x = last
+        done = own
+      }
+      names = names.concat(export_bytes("cabi_post_" + f.name, done))
       count += 1
     }
   }
-  Ok(wasmgc.assemble(obj, x, [], [], 0, wasmgc.vector(count, names)))
+  let mut bodies: Array[Array[Int]] = []
+  for i in 0..<program.functions.len() {
+    for (k, f) in imports.iter().enumerate() {
+      if f.function == i { bodies = bodies.push(import_body(c, f, k)) }
+    }
+  }
+  Ok(wasmgc.assemble(obj, x, [], [], 0, wasmgc.vector(count, names), bodies))
 }

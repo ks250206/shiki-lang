@@ -1183,5 +1183,6 @@ fn resolve_root(
         source: None,
         loose: false,
         extra: vec![],
+        generated: Default::default(),
     })
 }

@@ -1,0 +1,30 @@
+import types
+import impls.store
+import impls.ops
+import area_v1_0_0
+import area_v2_0_0
+
+pub newtype Age = U8 where self < 150u8
+
+// The WIT declares the name first.
+pub struct Person {
+  pub age: Age
+  pub name: String
+  invariant !name.is_empty()
+}
+
+fn sum(values: Array[Int]) -> Int {
+  let mut n = 0
+  for v in values { n += v }
+  n
+}
+
+pub fn rename(e: types.Entry, wit_type: String) -> types.Entry { types.Entry { key: wit_type + e.key, ..e } }
+pub fn older(age: Age, by: U8) -> U8 { age.value() + by }
+pub fn birthday(who: Person) -> Person {
+  match Age.try_from(who.age.value() + 1u8) {
+    Ok(age) => Person { age, name: who.name }
+    Err(_) => Person { age: who.age, name: "" }
+  }
+}
+pub fn total(values: Array[Int]) -> Int { sum(values) }
