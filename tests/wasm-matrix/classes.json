@@ -1,7 +1,7 @@
 [
 {"id": "refusal-after-fallback", "owner": "#653", "title": "An intended refusal is given only after a fallback attempt", "pattern": "^intended refusal: (given only after a fallback|the bundled interpreter)", "reproduction": "tests/wasm-matrix/unsupported/sqlite.shiki"},
 {"id": "refusal-operation", "owner": "#653", "title": "An intended refusal stops at another reason, before the unsupported operation", "pattern": "^intended refusal: ", "reproduction": "tests/wasm-matrix/unsupported/sqlite.shiki"},
-{"id": "compile-error-stage0", "owner": "draft:stage2-checker-parity", "title": "Only Stage 0 rejects a program that must not compile", "pattern": "^compile error: Stage 2 ", "reproduction": "tests/compile-fail/match.shiki"},
+{"id": "compile-error-stage0", "owner": "draft:stage2-checker-parity", "title": "Only Stage 0 rejects a program that must not compile", "pattern": "^compile error: Stage 2 accepts it", "reproduction": "tests/compile-fail/match.shiki"},
 {"id": "compile-error-missed", "owner": "draft:stage2-checker-parity", "title": "Stage 2 accepts a program that must not compile", "pattern": "^compile error: .* was not reported", "reproduction": "tests/compile-fail/discarded_push.shiki"},
 {"id": "compile-error-differs", "owner": "draft:stage2-checker-parity", "title": "Stage 2 reports another code, message or position", "pattern": "^compile error: ", "reproduction": "tests/compile-fail/hole.shiki"},
 {"id": "permission-message", "owner": "#648", "title": "A denied operation reports a shorter message than the interpreter", "pattern": "^run: diagnostic message differs: 'permission denied", "reproduction": "tests/wasm-matrix/capability/clock.shiki"},

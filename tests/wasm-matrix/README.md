@@ -36,8 +36,9 @@ python3 scripts/wasm_matrix.py check --report
 ```
 
 `--stage2-object` and `--stage2-executable` default to the files of `scripts/selfhost_bootstrap.py` under
-`target/selfhost-bootstrap`. The report records a digest of each. The run stops if the CLI does not contain
-the object.
+`target/selfhost-bootstrap`. The report records a digest of each. The run stops if the CLI or the executable
+does not contain the object. The executable checks the programs that must not compile, because `shiki` can
+hand them over to Stage 0.
 
 One process runs at a time. An interrupted run resumes from `target/wasm-matrix/results.jsonl`, unless the
 CLI, a tool, a flag, a limit or the harness changed. `check --report` computes every verdict again from the

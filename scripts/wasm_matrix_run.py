@@ -239,11 +239,6 @@ def wasi_interfaces(artifact, grants):
     return args
 
 
-def text_of(data, limit=600):
-    text = data.decode("utf-8", "replace")
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
 def masked(item, data):
     """Replace what differs between two correct runs, such as the current time."""
     text = data.decode("utf-8", "replace")
@@ -252,15 +247,27 @@ def masked(item, data):
     return text.encode() if item.get("mask") else data
 
 
-def kept(row, stage, limit=600):
+def kept(row, stage, limit=matrix.STREAM_LIMIT):
     """What a report keeps of one execution: also what stood beside a diagnostic, and the files."""
     diag, rest = split_diagnostic(row["stderr"], stage)
     out = {"exit": row["exit"], "ms": row["ms"], "diagnostic": diag, "files": stage.files()}
+    out.update({k: row[k] for k in ("timeout", "error") if row.get(k)})
     for name, data in (("stdout", row["stdout"]), ("stderr", rest)):
         data = masked(stage.item, cleaned(data, stage))
-        out.update({name: text_of(data, limit), f"{name}Bytes": len(data), f"{name}Sha256": matrix.digest(data)})
-    out.update({k: row[k] for k in ("timeout", "error") if row.get(k)})
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            # A killed process can end inside a character. Anything else is not comparable, so it cannot pass.
+            data = data.decode("utf-8", "replace").encode()
+            if not row.get("timeout"):
+                out["error"] = f"{name} is not UTF-8"
+        out.update(matrix.stream(name, data, limit))
     return out
+
+
+def failed(why, stage):
+    """The record of what could not be started."""
+    return kept({"exit": None, "error": why, "stdout": b"", "stderr": b"", "ms": 0}, stage)
 
 
 HTTP_REFERENCE = """import std.http
@@ -301,7 +308,13 @@ def http_reference(item, stage, cli):
     return execute([cli, "run", main, "--format", "json", *stage.flags()], cwd=stage.dir, limit=RUN_LIMIT)
 
 
-def reference(item, cli, work):
+def standalone_check(stage2, stage):
+    """Stage 2 alone. `execute` passes on no SHIKI_ variable, so there is no SHIKI_STAGE2_HANDOFF: the compiler
+    has no parent that could take the program over (compiler_host.rs)."""
+    return execute([stage2, "check", stage.source, "--format", "json"], cwd=stage.dir, limit=RUN_LIMIT)
+
+
+def reference(item, cli, stage2, work):
     """The interpreter's behaviour. For a program that must not compile, the checker's."""
     with Stage(item, work) as stage:
         try:
@@ -311,10 +324,11 @@ def reference(item, cli, work):
                 elif item["mode"] == "prove":
                     row = execute([cli, "prove", stage.source, "--format", "json"], cwd=stage.dir, limit=BUILD_LIMIT)
                 elif item["category"] == "expected_compile_error":
-                    # Stage 0 defines the language. Stage 2 is what is measured, so its own answer is kept too:
-                    # a build also reports what only Stage 0 finds, and does not say which of them spoke.
-                    row, own = (execute([cli, "check", stage.source, *frontend, "--format", "json"],
-                                        cwd=stage.dir, limit=RUN_LIMIT) for frontend in (["--frontend", "stage0"], []))
+                    # Stage 0 defines the language. Stage 2 is what is measured. `shiki check` and `shiki build` can
+                    # hand a program over to Stage 0 without saying so, but the standalone Stage 2 cannot.
+                    row = execute([cli, "check", stage.source, "--frontend", "stage0", "--format", "json"],
+                                  cwd=stage.dir, limit=RUN_LIMIT)
+                    own = kept(standalone_check(stage2, stage), stage)
                 else:
                     row = execute([cli, "run", stage.source, "--format", "json", *stage.flags(),
                                    *(["--stdin"] if "stdin" in item else []), *(["--", *stage.args] if stage.args else [])],
@@ -322,9 +336,9 @@ def reference(item, cli, work):
         except OSError as e:
             row = {"exit": None, "error": f"peer: {e}", "stdout": b"", "stderr": b"", "ms": 0}
         # A proof is judged by its whole answer.
-        out = kept(row, stage, limit=1_000_000 if item["mode"] == "prove" else 600)
+        out = kept(row, stage, matrix.PROOF_LIMIT if item["mode"] == "prove" else matrix.STREAM_LIMIT)
         if item["category"] == "expected_compile_error" and "error" not in out:
-            out["stage2"] = {k: v for k, v in kept(own, stage).items() if k in ("exit", "diagnostic", "timeout", "error")}
+            out["stage2"] = {**own, "executableSha256": matrix.digest(stage2.read_bytes())}
         if item["mode"] == "prove" and b"not found on PATH" in row["stdout"]:
             out["error"] = "the solver is not installed"
         golden = (ROOT / item["path"]).with_suffix(".stdout")
@@ -343,24 +357,26 @@ def probe(want, item, cli, work):
         except OSError as e:
             row = {"exit": None, "error": f"peer: {e}", "stdout": b"", "stderr": b""}
         out = {"module": want["module"], "input": want["input"], "operation": want["operation"],
-               "inputSha256": matrix.input_digest(item), "exit": row["exit"], "calls": 0, "function": None}
+               "inputSha256": matrix.input_digest(item), "exit": row["exit"], "calls": 0, "function": None,
+               "file": None, "startByte": None, "refused": None}
         refused = re.search(rf"permission denied: (\w+\.{re.escape(want['operation'])});", row["stderr"].decode("utf-8", "replace"))
         if "stdin" in item and refused:
             # `profile` cannot grant standard input. The program is stopped at this very operation, so it got there.
-            out.update(calls=1, function=f"{refused[1]}, refused without --stdin")
+            out.update(calls=1, refused=refused[1])
             return out
         try:
             functions = json.loads(row["stdout"].decode("utf-8").splitlines()[-1])["functions"]
         except (ValueError, IndexError, KeyError, TypeError):
-            out["error"] = row.get("error") or text_of(cleaned(row["stderr"], stage) or b"no profile", 200)
+            out["error"] = row.get("error") or cleaned(row["stderr"], stage).decode("utf-8", "replace")[:200] or "no profile"
             return out
-        name = want["module"].replace(".", "::") + "::" + want["operation"]
-        path = "std/" + want["module"].removeprefix("std.").replace(".", "/") + ".shiki"
-        found = [f for f in functions if re.fullmatch(re.escape(name) + r"(\W.*)?", f["name"])]
-        if not found and want["operation"][0].isupper():
-            # A constructor is not a function. A method of its module, run on the value, shows that it was used.
-            found = [f for f in functions if (f.get("file") or "").endswith("/" + path)]
-        out.update(calls=sum(f["calls"] for f in found), function=found[0]["name"] if found else None)
+        # Of a program with a driver, only the directory differs: it was written to the stage.
+        here, listed = f"{stage.source.parent}/", f"{Path(item['path']).parent.as_posix()}/"
+        for f in functions:
+            f["file"] = (f.get("file") or "").replace(here, listed, 1)
+        found = [f for f in functions if matrix.is_module_function(want, item, f["name"], f["file"], f.get("startByte"))]
+        if found:
+            out.update(calls=sum(f["calls"] for f in found), **{k: found[0][k] for k in ("file", "startByte")},
+                       function=found[0]["name"])
         return out
 
 
@@ -422,7 +438,7 @@ def run_http(item, stage, artifact):
             p = subprocess.Popen(["wasmtime", "serve", "--addr", "127.0.0.1:0", *WASMTIME, *extra, str(artifact)],
                                  cwd=stage.dir, stdout=sink, stderr=sink, start_new_session=True)
         except OSError as e:
-            return {"exit": None, "error": str(e), "ms": 0}
+            return failed(str(e), stage)
     out = {"exit": 0}
     try:
         address = None
@@ -475,7 +491,7 @@ def measure(entry, cli, work):
                                   "wasip2:http": lambda: run_http(item, stage, artifact)}.get(
                         entry["target"], lambda: run_wasi(item, stage, artifact))()
             except OSError as e:
-                raw["run"] = {"exit": None, "error": f"peer: {e}"}
+                raw["run"] = failed(f"peer: {e}", stage)
     return raw
 
 
@@ -539,9 +555,9 @@ def write_report(report, path):
     path.write_text("\n".join(parts) + "\n", encoding="utf-8")
 
 
-def conditions(cli_sha, tools):
+def conditions(cli_sha, stage2_shas, tools):
     """Everything besides the input that an observation depends on."""
-    return {"cli": cli_sha, "tools": tools, "limits": {"build": BUILD_LIMIT, "run": RUN_LIMIT},
+    return {"cli": cli_sha, "stage2": stage2_shas, "tools": tools, "limits": {"build": BUILD_LIMIT, "run": RUN_LIMIT},
             "flags": {"wasmtime": WASMTIME, "node": [f"Worker resourceLimits.stackSizeMb={NODE_STACK}"],
                       "build": BUILD_FLAGS},
             "harness": matrix.harness_digests(), "host": matrix.digest(WASMGC_HOST.read_bytes())}
@@ -566,9 +582,17 @@ def main(args, manifest):
     if not embedded:
         print(f"{cli} does not contain {stage2_object}", file=sys.stderr)
         return 2
+    if not embedded_section(stage2_object, stage2_exe)[1]:
+        print(f"{stage2_exe} does not contain {stage2_object}", file=sys.stderr)
+        return 2
+    # The host services of the standalone compiler lie beside it.
+    bridge = next(p for p in sorted(stage2_exe.parent.iterdir()) if re.search(r"shiki_compiler\.(so|dylib|dll)$", p.name))
+    stage2_shas = {"programObjectSha256": matrix.digest(stage2_object.read_bytes()),
+                   "standaloneExecutableSha256": matrix.digest(stage2_exe.read_bytes()),
+                   "standaloneBridgeSha256": matrix.digest(bridge.read_bytes())}
     cli_sha = matrix.digest(cli.read_bytes())
     tools = [tool("node", "--version"), tool("wasmtime", "--version"), tool("z3", "--version")]
-    setting = conditions(cli_sha, tools)
+    setting = conditions(cli_sha, stage2_shas, tools)
     log = args.work / "results.jsonl"
     rows, refs, probes = {}, {}, {}
     if log.exists():
@@ -609,7 +633,7 @@ def main(args, manifest):
             if args.budget and time.monotonic() - start > args.budget:
                 continue
             if not current(refs.get(name), key):
-                save(refs, {"id": name, "key": key, "reference": reference(item, cli, scratch)})
+                save(refs, {"id": name, "key": key, "reference": reference(item, cli, stage2_exe, scratch)})
             save(rows, {"id": entry["id"], "key": key, "inputSha256": sha, "raw": measure(entry, cli, scratch)})
             done += 1
             status, reason, _ = matrix.evaluate(entry, rows[entry["id"]]["raw"], refs[name]["reference"],
@@ -624,9 +648,8 @@ def main(args, manifest):
             "compilerTree": {d: git("rev-parse", f"HEAD:{d}") for d in ("compiler", "crates")},
             "cliSha256": cli_sha, "harnessSha256": setting["harness"],
             "stage2": {"mode": modes.pop() if len(modes) == 1 else sorted(map(str, modes)),
-                       "programObjectSha256": matrix.digest(stage2_object.read_bytes()),
                        "programObjectEmbedded": embedded, "embeddedSection": section,
-                       "standaloneExecutableSha256": matrix.digest(stage2_exe.read_bytes())},
+                       "standaloneContainsObject": True, **stage2_shas},
             "node": tools[0], "wasmtime": tools[1], "z3": tools[2], "flags": setting["flags"],
             "limitsSeconds": setting["limits"],
             "platform": tool("uname", "-srm")}

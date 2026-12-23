@@ -5,10 +5,12 @@
 
 import copy
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wasm_matrix as matrix  # noqa: E402
@@ -22,7 +24,8 @@ MAIN = 'fn main() effects { Console } { println("ok") }\n'
 OK, NOTHING = matrix.digest(b"ok\n"), matrix.digest(b"")
 ARTIFACT = matrix.digest(b"artifact")
 OUTPUT = {"event": "output", "artifact": "direct", "by": "stage2", "bytes": 9}
-DIRECT = {"command": "build", "target": "wasm-gc", "actualRoute": "core", "frontend": "stage2", "stage2": "embedded",
+DIRECT = {"command": "build", "target": "wasm-gc", "requestedPipeline": "auto", "reason": None, "feature": None,
+          "line": None, "column": None, "actualRoute": "core", "frontend": "stage2", "stage2": "embedded",
           "events": [OUTPUT]}
 # ADR 0363. Written out again, so that a change of the list in wasm_matrix.py has to be made twice.
 ALLOWED = {
@@ -56,8 +59,9 @@ def built(target="wasm-gc", **changes):
     """The complete evidence of a direct artifact."""
     events, entry_point = [dict(OUTPUT)], matrix.ENTRY_POINTS.get(target)
     if target in matrix.WORLDS:
-        events.insert(0, {"event": "adapter_attached", "by": "stage2", "adapter": "a", "world": matrix.WORLDS[target]})
-    return {"exit": 0, "diagnostic": None, "stderr": "", "stderrBytes": 0, "stderrSha256": NOTHING,
+        events.insert(0, {"event": "adapter_attached", "by": "stage2", "adapter": "wasi_snapshot_preview1",
+                          "world": matrix.WORLDS[target]})
+    return {"exit": 0, "ms": 1, "diagnostic": None, **matrix.stream("stderr", b""),
             "route": route(target=target.split(":")[0], events=events), "bundled": False, "published": True,
             "publishedBytes": 9, "sha256": ARTIFACT, "format": matrix.FORMATS.get(target), "entryPoint": entry_point,
             **changes}
@@ -65,15 +69,17 @@ def built(target="wasm-gc", **changes):
 
 def refused(target, diag, **changes):
     """The complete evidence of Stage 2 refusing an operation."""
-    events = [{"event": "stage2_rejected", "by": "stage2", "feature": "Tcp.connect"}]
+    span = {k: diag.get(k) for k in ("file", "startByte", "endByte")}
+    events = [{"event": "stage2_rejected", "by": "stage2", "feature": "Tcp.connect", "code": diag["code"], "span": span}]
     return built(target, exit=1, diagnostic=diag, published=False, publishedBytes=None, sha256=None, format=None,
                  entryPoint=None, bundled=None,
-                 route=route(target=target.split(":")[0], actualRoute="unsupported", events=events), **changes)
+                 route=route(target=target.split(":")[0], actualRoute="unsupported", events=events,
+                             feature="Tcp.connect"), **changes)
 
 
 def ran(**changes):
-    return {"exit": 0, "diagnostic": None, "stdout": "ok\n", "stdoutBytes": 3, "stdoutSha256": OK, "stderr": "",
-            "stderrBytes": 0, "stderrSha256": NOTHING, "files": {}, **changes}
+    return {"exit": 0, "ms": 1, "diagnostic": None, **matrix.stream("stdout", b"ok\n"), **matrix.stream("stderr", b""),
+            "files": {}, **changes}
 
 
 class Repository(unittest.TestCase):
@@ -304,10 +310,13 @@ class Negative(unittest.TestCase):
         return {"environment": {"baseSha": "a", "mergedSha": "b", "measuredSha": "c", "node": "v26", "wasmtime": "52",
                                 "cliSha256": matrix.digest(b"cli"), "flags": {"build": [], "wasmtime": []}, "harnessSha256": {},
                                 "stage2": {"mode": "embedded", "programObjectEmbedded": True,
+                                           "standaloneContainsObject": True,
+                                           "standaloneBridgeSha256": matrix.digest(b"bridge"),
                                            "programObjectSha256": matrix.digest(b"object"),
                                            "standaloneExecutableSha256": matrix.digest(b"executable")}},
                 "classes": {}, "results": rows, "references": refs,
-                "probes": [{"module": "std.url", "input": "tests/probe.shiki", "operation": "parse", "calls": 1,
+                "probes": [{"module": "std.url", "input": "tests/probe.shiki", "operation": "parse", "calls": 1, "exit": 0,
+                            "refused": None, "function": "std::url::parse", "file": "tests/std/url.shiki", "startByte": 23,
                             "inputSha256": refs["tests/probe.shiki"]["inputSha256"]}]}
 
     def problems(self, report):
@@ -397,14 +406,151 @@ class Negative(unittest.TestCase):
     def test_forged_text(self):
         report = self.report()
         report["results"][0]["run"]["stdout"] = "no\n"
-        self.assertProblem("the digest of run stdout does not match its text", self.problems(report))
+        self.assertProblem("run stdout does not have its digest", self.problems(report))
+        # The text changed, and the size and digest of the right answer were left as they were.
+        for part in ("results", "references"):
+            report = self.report()
+            row = report["results"][0]["run"] if part == "results" else report["references"]["examples/a.shiki"]
+            row["stdout"] = "wrong\n"
+            self.assertProblem("stdout has 6 bytes, not 3", self.problems(report))
+        for change in ({"stdoutTruncated": None}, {"stdoutBytes": None}, {"stdout": None}, {"stdoutSha256": None},
+                       {"stdoutTruncated": 0}):
+            report = self.report()
+            report["results"][0]["run"].update(change)
+            self.assertProblem(f"run.{next(iter(change))} is", self.problems(report))
+            self.assertIn("needs its text", matrix.stream_problem("stdout", ran(**change)))
         report = self.report()
-        report["results"][0]["build"]["diagnostic"] = {"file": "a.shiki", "startByte": 0, "endByte": 2, "text": "xx"}
+        report["results"][0]["build"]["diagnostic"] = {
+            "code": "SHK-B001", "message": "m", "file": "a.shiki", "startByte": 0, "endByte": 2, "text": "xx"}
         self.assertProblem("does not quote its source", self.problems(report))
+
+    def test_every_field_of_a_record_is_needed(self):
+        """Whatever a record lacks, it is not taken for equal to another record that lacks it."""
+        def fields(value, path=()):
+            for key in value if isinstance(value, dict) else range(len(value)) if isinstance(value, list) else ():
+                yield (*path, key)
+                yield from fields(value[key], (*path, key))
+        whole = self.report()
+        last = next(i for i, r in enumerate(whole["results"]) if r["target"] == "wasip2:cli")
+        for base in (("results", 0), ("results", last), ("references", "examples/a.shiki"), ("probes", 0)):
+            top = whole[base[0]][base[1]]
+            for path in fields(top):
+                for value in ("gone", None, [], "x", True, -1):
+                    report = self.report()
+                    spot = report[base[0]][base[1]]
+                    for key in path[:-1]:
+                        spot = spot[key]
+                    if path[-1] == "ms" and value == -1 or type(spot[path[-1]]) is type(value) and spot[path[-1]] == value:
+                        continue
+                    if value == "gone":
+                        del spot[path[-1]]
+                    else:
+                        spot[path[-1]] = value
+                    if base[0] == "probes" and path == ("exit",):
+                        continue  # A probe may end with an error after its operation.
+                    if path[-1] in ("reason", "feature", "line", "column") and "route" in path and value != "gone":
+                        continue  # For the reader only, while the program was generated.
+                    self.assertTrue(self.problems(report), (base, path, value))
+
+    def test_nothing_published_has_no_properties(self):
+        for change, text in [({"published": False}, "published nothing, but has"),
+                             ({"format": None}, "published a file without format"),
+                             ({"bundled": None}, "published a file without bundled"),
+                             ({"route": {}}, "route lacks actualRoute"), ({"extra": 1}, "unknown field extra")]:
+            report = self.report()
+            report["results"][0]["build"].update(change)
+            self.assertProblem(text, self.problems(report))
+        report = self.report()
+        report["results"][0]["build"]["route"]["events"].append({"event": "fallbackx"})
+        self.assertProblem("has an unknown event", self.problems(report))
+        report = self.report()
+        report["results"][0]["build"]["diagnostic"] = {"code": "SHK-B001", "message": "m", "file": None,
+                                                       "startByte": None, "endByte": None, "text": None}
+        self.assertProblem("beside an artifact", self.problems(report))
+
+    def test_truncated_text_is_a_prefix_of_the_kept_length(self):
+        whole = ("雪" * matrix.STREAM_LIMIT + "x").encode()
+        good = matrix.stream("stdout", whole)
+        self.assertEqual((len(good["stdout"]), good["stdoutBytes"], good["stdoutTruncated"]),
+                         (matrix.STREAM_LIMIT, 3 * matrix.STREAM_LIMIT + 1, True))
+        self.assertIsNone(matrix.stream_problem("stdout", good))
+        self.assertFalse(matrix.stream("stdout", whole[:-1])["stdoutTruncated"])
+        for change, text in [({"stdout": "雪"}, "truncated at 1 characters"),
+                             ({"stdout": good["stdout"] + "x"}, "truncated at 601 characters"),
+                             ({"stdoutBytes": len(whole) - 1}, "yet the whole has"),
+                             ({"stdoutBytes": 3}, "yet the whole has"), ({"stdoutTruncated": False}, "bytes, not")]:
+            self.assertIn(text, matrix.stream_problem("stdout", {**good, **change}))
+            report = self.report()
+            report["results"][0]["run"].update({**good, **change})
+            self.assertProblem(text, self.problems(report))
+        # Claiming that a short output was cut does not excuse its size.
+        report = self.report()
+        report["results"][0]["run"].update(stdout="wrong\n", stdoutTruncated=True)
+        self.assertProblem("run stdout is truncated at 6 characters", self.problems(report))
+
+    def test_a_published_artifact_has_a_size(self):
+        """Both sizes gone, or both the same nonsense, are not two sizes that agree."""
+        for size in (None, 0, -9, True, "9", 9.0):
+            report = self.report()
+            made = report["results"][0]["build"]
+            made["publishedBytes"] = made["route"]["events"][-1]["bytes"] = size
+            self.assertProblem("sizes are positive numbers", self.problems(report))
+        report = self.report()
+        made = report["results"][0]["build"]
+        del made["publishedBytes"], made["route"]["events"][-1]["bytes"]
+        self.assertProblem("recorded as pass (None), the evidence says invalid_artifact", self.problems(report))
+
+    def test_a_refusal_in_a_report_names_the_program(self):
+        start = MAIN.index("println")
+        self.write("examples/a.shiki", MAIN.replace("println", "Tcp.connect"))
+        self.manifest["inputs"][0]["unsupported"] = {"wasm": dict(UNSUPPORTED)}
+        good = {"code": "SHK-B001", "message": "wasm does not support Tcp.connect", "file": "a.shiki",
+                "startByte": start, "endByte": start + 11, "text": "Tcp.connect"}
+        for name in ("a.shiki", None, "", "b.shiki", "std/net.shiki"):
+            report = self.report()
+            row = next(r for r in report["results"] if r["id"] == "examples/a.shiki@wasm")
+            row.update(build=refused("wasm", {**good, "file": name}), run=None, comparison={"diagnostic": True})
+            if name == "a.shiki":
+                self.assertEqual(self.problems(report), [])
+            else:
+                self.assertProblem("examples/a.shiki@wasm: recorded as pass", self.problems(report))
+
+    def test_compile_errors_are_checked_by_the_standalone_stage2(self):
+        self.write("tests/compile-fail/c.shiki", "fn main() { x }\n")
+        self.manifest["inputs"].append({"path": "tests/compile-fail/c.shiki", "category": "expected_compile_error",
+                                        "mode": "command", "diagnostic": "SHK-N001"})
+        diag = {"code": "SHK-N001", "message": "m", "file": "c.shiki", "startByte": 12, "endByte": 13, "text": "x"}
+        nothing = matrix.stream("stdout", b"")
+
+        def report(**own):
+            made = self.report()
+            sha = made["environment"]["stage2"]["standaloneExecutableSha256"]
+            for row in made["results"][-3:]:
+                row.update(run=None, comparison={"diagnostic": True, "exit": True, "published": True},
+                           build=built(row["target"], exit=1, diagnostic=diag, route=None, published=False, sha256=None,
+                                       publishedBytes=None, format=None, bundled=None, entryPoint=None))
+            made["references"]["tests/compile-fail/c.shiki"].update(
+                exit=1, diagnostic=diag, **nothing,
+                stage2=ran(exit=1, diagnostic=diag, executableSha256=sha, **nothing) | own)
+            return self.problems(made)
+        self.assertEqual(report(), [])
+        self.assertProblem("not checked by the recorded standalone Stage 2", report(executableSha256=OK))
+        self.assertProblem("no answer of the standalone Stage 2", report(executableSha256=None))
+        self.assertProblem("Stage 2 accepts it", report(exit=0, diagnostic=None))
+        self.assertProblem("Stage 2 says SHK-T001", report(diagnostic={**diag, "code": "SHK-T001"}))
+        self.assertProblem("Stage 2 gave no answer", report(exit=134))
+        self.assertProblem("Stage 2 gave no answer", report(timeout=True))
+        self.assertProblem("stage2 stdout has 0 bytes, not 9", report(stdoutBytes=9))
+
+    def test_references_match_the_recorded_output(self):
+        self.write("tests/conformance/b.stdout", "ok\n")
+        self.assertEqual(self.problems(self.report()), [])
+        self.write("tests/conformance/b.stdout", "other\n")
+        self.assertProblem("tests/conformance/b.shiki: the reference differs", self.problems(self.report()))
 
     def test_digests_are_whole(self):
         for where, key in (("run", "stdoutSha256"), ("build", "sha256"), ("run", "stderrSha256")):
-            for bad in ("ab", "g" * 64, OK.upper(), OK + "0", 7):
+            for bad in ("ab", "g" * 64, OK.upper(), OK + "0"):
                 report = self.report()
                 report["results"][0][where][key] = bad
                 self.assertProblem(f"{where}.{key} is not a SHA-256 digest", self.problems(report))
@@ -445,17 +591,74 @@ class Negative(unittest.TestCase):
                 self.assertProblem("tests/proof/p.shiki@prove: recorded as pass", self.problems(report))
 
     def test_probes_ran_their_operation(self):
-        for change, text in [({"calls": 0}, "never ran parse"), ({"calls": None}, "never ran parse"),
+        for change, text in [({"calls": 0}, "never ran parse"), ({"calls": None}, "a probe.calls is None"),
                              ({"operation": "other"}, "of another probe"), ({"inputSha256": OK}, "changed after"),
-                             ({"module": "std.x"}, "std.url: 0 records")]:
+                             ({"calls": True}, "a probe.calls is True"), ({"module": "std.x"}, "std.url: 0 records"),
+                             # The function has to be that of the library, by its name, file and position.
+                             ({"function": "@::main"}, "is not parse of the module"),
+                             ({"function": "std::url::parser"}, "is not parse of the module"),
+                             ({"file": "tests/probe.shiki"}, "is not parse of the module"),
+                             ({"file": None}, "is not parse of the module"),
+                             ({"startByte": 0}, "is not parse of the module"),
+                             ({"startByte": None}, "is not parse of the module"),
+                             ({"refused": "Url.parse"}, "does not show that parse ran")]:
             report = self.report()
             report["probes"][0].update(change)
             self.assertProblem(text, self.problems(report))
 
+    def test_a_probe_named_like_its_module_does_not_stand_for_it(self):
+        """tests/wasm-matrix/std/order.shiki ends in std/order.shiki, and its own main ran."""
+        order = ("module std.order\n\npub enum Reverse[T] { Reverse(T) }\n\nimpl[T] Reverse[T] {\n  // value\n"
+                 "  pub fn value(self: Self) -> T { self.0 }\n}\n\npub enum Other { Other }\n\nimpl Other {\n"
+                 "  pub fn value(self: Self) -> Int { 1 }\n}\n")
+        self.write("crates/shiki-syntax/std/order.shiki", order)
+        main = "import std.order\n\nfn main() effects { Console } { println(order.Reverse(1).value()) }\n"
+        self.write("tests/m/std/order.shiki", main)
+        want = {"module": "std.order", "class": "public", "input": "tests/m/std/order.shiki", "operation": "Reverse"}
+        item = {"path": "tests/m/std/order.shiki", "category": "required_ok", "mode": "command"}
+        self.manifest["std"].append(want)
+        self.manifest["inputs"].append(item)
+        self.assertEqual(self.check(), [])
+        beside, value = "tests/m/std/std/order.shiki", order.index("fn value") + 3
+
+        def shows(*found):
+            return matrix.is_module_function(want, item, *found, self.root)
+        self.assertTrue(shows("value", beside, value))
+        for found in (("@::main", item["path"], main.index("main")), ("value", item["path"], value),
+                      ("@::main", beside, value), ("@::main", beside, main.index("main")), ("value", beside, 0),
+                      ("value", "std/order.shiki", value), ("value", beside, order.rindex("value")),
+                      ("value", beside, order.index("value"))):
+            self.assertFalse(shows(*found), found)
+        report = self.report()
+        report["probes"].append({"module": "std.order", "input": item["path"], "operation": "Reverse", "calls": 2,
+                                 "exit": 0, "refused": None,
+                                 "function": "@::main", "file": item["path"], "startByte": main.index("main"),
+                                 "inputSha256": matrix.input_digest(item, self.root)})
+        self.assertProblem("std.order: @::main in tests/m/std/order.shiki is not Reverse", self.problems(report))
+        report["probes"][-1].update(function="value", file=beside, startByte=value)
+        self.assertEqual(self.problems(report), [])
+        # A real file of the program at that place could be what ran.
+        self.write(beside, order)
+        self.assertFalse(shows("value", beside, value))
+
+    def test_a_refused_host_operation_shows_its_module(self):
+        item = {"path": "tests/probe.shiki", "stdin": "a\n"}
+        want = {"module": "std.cli", "operation": "read_line"}
+        self.write("crates/shiki-syntax/std/cli.shiki", "module std.cli\n\npub fn args() { Cli.args() }\n\n"
+                   "pub fn read_line() { Cli.read_line() }\n")
+
+        def problem(host, **more):
+            return matrix.probe_problem(want, {**item, **more}, {"refused": host}, self.root)
+        self.assertIsNone(problem("Cli.read_line"))
+        self.assertIn("does not show", problem("Cli.args"))
+        self.write("tests/probe.shiki", "fn main() { Cli.read_line() }\n")
+        self.assertIn("does not show", problem("Cli.read_line"))
+
     def test_unusable_references_are_listed(self):
         report = self.report()
         report["references"] = {
-            "examples/a.shiki": {"exit": 1, "diagnostic": {"code": "SHK-R011", "message": "no"}},
+            "examples/a.shiki": {"exit": 1, "diagnostic": {"code": "SHK-R011", "message": "no", "file": "a.shiki",
+                                                           "startByte": 0, "endByte": 1}},
             "tests/conformance/b.shiki": {"exit": None, "timeout": True},
             "tests/probe.shiki": ran(stdout="Err(WebRTC requires a CLI built with --features webrtc)\n")}
         self.assertEqual(matrix.unusable_references(self.manifest, report), [
@@ -478,6 +681,8 @@ class Negative(unittest.TestCase):
                              ({"programObjectEmbedded": False}, "verified embedded Stage 2"),
                              ({"programObjectSha256": None}, "lacks programObjectSha256"),
                              ({"standaloneExecutableSha256": "ab"}, "lacks standaloneExecutableSha256"),
+                             ({"standaloneBridgeSha256": None}, "lacks standaloneBridgeSha256"),
+                             ({"standaloneContainsObject": False}, "was not shown to contain the same object"),
                              ({"programObjectSha256": matrix.digest(b"executable")}, "are different files")]:
             report = self.report()
             report["environment"]["stage2"].update(change)
@@ -501,7 +706,7 @@ class Evaluation(unittest.TestCase):
         self.ref = ran()
 
     def use(self, target, category="required_ok", **more):
-        self.entry = {"category": category, "target": target, "item": {"category": category}, "unsupported": None, **more}
+        self.entry = {"category": category, "target": target, "input": "examples/a.shiki", "item": {"category": category}, "unsupported": None, **more}
         self.raw = {"build": built(target), "run": ran()}
 
     def status(self):
@@ -527,8 +732,9 @@ class Evaluation(unittest.TestCase):
             ("wasm", {"format": "component"}, "needs a module"), ("wasm-gc", {"format": "unknown"}, "needs a module"),
             ("wasm-gc", {"publishedBytes": 0, "format": "empty"}, "needs a module"),
             ("wasm", {"publishedBytes": 8}, "8 bytes, the route record says [9]"),
-            ("wasip2:cli", {"entryPoint": "wasi:http/incoming-handler"}, "the component exports"),
-            ("wasip2:http", {"entryPoint": None}, "the component exports None")]:
+            ("wasip2:cli", {"entryPoint": "wasi:http/incoming-handler"}, "the file exports"),
+            ("wasm", {"entryPoint": "wasi:cli/run"}, "the file exports"),
+            ("wasip2:http", {"entryPoint": None}, "the file exports None")]:
             self.use(target)
             self.raw["build"].update(change)
             self.assertStatus("invalid_artifact", text)
@@ -549,8 +755,12 @@ class Evaluation(unittest.TestCase):
             del self.raw["build"]["route"]["events"][0]
             self.assertStatus("invalid_artifact", "world is []")
         self.use("wasm")
-        self.raw["build"]["route"]["events"].insert(0, {"event": "adapter_attached", "world": "command"})
+        self.raw["build"]["route"]["events"].insert(0, dict(built("wasip2:cli")["route"]["events"][0]))
         self.assertStatus("invalid_artifact", "world is ['command']")
+        for change in ({"by": "host"}, {"adapter": "other"}):
+            self.use("wasip2:cli")
+            self.raw["build"]["route"]["events"][0].update(change)
+            self.assertStatus("invalid_artifact", "an unknown adapter")
 
     def test_the_route_record_is_of_this_build(self):
         for change in ({"command": "run"}, {"target": "wasip2"}, {"target": None}):
@@ -685,7 +895,7 @@ class Evaluation(unittest.TestCase):
         diag = {"code": "SHK-T001", "message": "m", "file": "a.shiki", "startByte": 1, "endByte": 2}
         self.use("wasm", "expected_compile_error")
         self.entry["item"]["diagnostic"] = "SHK-T001"
-        self.ref = ran(exit=1, diagnostic=diag, stage2={"exit": 1, "diagnostic": dict(diag)})
+        self.ref = ran(exit=1, diagnostic=diag, stage2={"exit": 1, "diagnostic": dict(diag), "executableSha256": OK})
         self.raw = {"build": built("wasm", exit=1, diagnostic=dict(diag), route=None, published=False, sha256=None,
                                    publishedBytes=None, format=None, bundled=None)}
         self.assertStatus("pass")
@@ -720,11 +930,29 @@ class Evaluation(unittest.TestCase):
 
     def test_a_compile_error_of_stage0_is_not_one_of_stage2(self):
         self.compile_error()
-        self.ref["stage2"] = {"exit": 0, "diagnostic": None}
+        self.ref["stage2"] = {"exit": 0, "diagnostic": None, "executableSha256": OK}
         self.assertStatus("not_stage2", "Stage 2 accepts it")
-        for own in (None, {"exit": 2, "diagnostic": None}, {"exit": None, "diagnostic": None}):
-            self.ref["stage2"] = own
+        for own in ({"exit": 2, "diagnostic": None}, {"exit": None, "diagnostic": None}):
+            self.ref["stage2"] = {**own, "executableSha256": OK}
             self.assertStatus("env_error", "Stage 2 gave no answer")
+        self.ref["stage2"] = None
+        self.assertStatus("env_error", "no answer of the standalone Stage 2")
+
+    def test_a_diagnostic_handed_over_to_stage0_is_not_one_of_stage2(self):
+        """`shiki check` prints the better message of Stage 0. The standalone Stage 2 says something else."""
+        diag = self.compile_error()
+        for change in ({"code": "SHK-N001"}, {"message": "expected String"}, {"startByte": 0}, {"file": None}):
+            self.ref["stage2"]["diagnostic"] = {**diag, **change}
+            self.assertStatus("not_stage2", "and Stage 0 reported SHK-T001")
+
+    def test_the_standalone_stage2_has_no_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "stage2"
+            exe.write_text('#!/bin/sh\necho "$1 $3 $4"\nenv | grep -E "HANDOFF|PIPELINE"\nexit 0\n', encoding="utf-8")
+            exe.chmod(0o755)
+            with mock.patch.dict(os.environ, {"SHIKI_STAGE2_HANDOFF": "/tmp/marker", "SHIKI_PIPELINE_TRACE": "t"}), \
+                    runner.Stage({"path": "examples/hello.shiki"}, tmp) as stage:
+                self.assertEqual(runner.standalone_check(exe, stage)["stdout"], b"check --format json\n")
 
     def intended(self):
         self.source = 'fn main() effects { Network } { Tcp.connect("a") }\n'
@@ -741,11 +969,25 @@ class Evaluation(unittest.TestCase):
         for change, text in [({"endByte": good["startByte"]}, "position"), ({"startByte": 0, "endByte": 2}, "position"),
                              ({"message": "async state machine subset"}, "does not name"),
                              ({"message": "Tcp.connect_all"}, "does not name"),
+                             ({"file": None}, "the position is in None"), ({"file": "b.shiki"}, "in b.shiki"),
                              ({"code": "SHK-I001"}, "SHK-I001 for SHK-B001"), ({"code": None}, "None for SHK-B001"),
                              # The code has to be the code. It is not enough that the text mentions it.
                              ({"code": "SHK-R011", "message": "SHK-B001 Tcp.connect"}, "SHK-R011 for SHK-B001")]:
-            self.raw["build"]["diagnostic"] = {**good, **change}
+            self.raw["build"] = refused("wasm", {**good, **change})
             self.assertStatus("mismatch", text)
+        # The diagnostic that was printed and the one in the route record are the same event.
+        for change in ({"startByte": good["startByte"] + 4}, {"endByte": good["endByte"] - 1}):
+            self.intended()
+            self.raw["build"]["diagnostic"].update(change)
+            self.assertStatus("mismatch", "the diagnostic is not that of the route record")
+        for change in ({"feature": "Tcp.exchange"}, {"feature": None}):
+            self.intended()
+            self.raw["build"]["route"].update(change)
+            self.assertStatus("mismatch", "the diagnostic is not that of the route record")
+        self.intended()
+        self.raw["build"]["route"]["events"][0]["code"] = "SHK-R011"
+        self.assertStatus("mismatch", "the diagnostic is not that of the route record")
+        self.intended()
         self.raw["build"].update(diagnostic=good, exit=134)
         self.assertStatus("mismatch", "exit 134")
 
@@ -764,11 +1006,13 @@ class Evaluation(unittest.TestCase):
         self.intended()
         self.raw["build"]["route"] = None
         self.assertStatus("env_error", "no route record")
-        first = {"event": "stage2_rejected", "by": "stage2", "feature": "Tcp.connect"}
+        self.intended()
+        first = self.raw["build"]["route"]["events"][0]
         for change, want in [({"stage2": "absent"}, "not_stage2"), ({"frontend": "stage0"}, "not_stage2"),
                              ({"command": "run"}, "env_error"), ({"target": "wasm-gc"}, "env_error"),
                              ({"actualRoute": "core"}, "mismatch"), ({"events": []}, "mismatch"),
                              ({"events": [{**first, "by": "host"}]}, "mismatch"),
+                             ({"events": [{**first, "event": "host_rejected"}]}, "mismatch"),
                              ({"events": [{**first, "feature": "async state machine"}, first]}, "mismatch"),
                              ({"events": [first, OUTPUT]}, "mismatch")]:
             self.intended()
@@ -802,13 +1046,13 @@ class Evaluation(unittest.TestCase):
             self.assertIsNone(missing["exit"])
 
     def test_a_finished_entry_is_reused_only_under_the_same_conditions(self):
-        base = runner.conditions("cli", ["v26"])
+        base = runner.conditions("cli", {"standaloneExecutableSha256": "x"}, ["v26"])
         self.assertEqual(set(base["harness"]), {"scripts/wasm_matrix.py", "scripts/wasm_matrix_run.py"})
         self.assertEqual(base["flags"]["wasmtime"], runner.WASMTIME)
         key = runner.resume_key(base, "input")
-        self.assertEqual(key, runner.resume_key(runner.conditions("cli", ["v26"]), "input"))
+        self.assertEqual(key, runner.resume_key({**base}, "input"))
         self.assertNotEqual(key, runner.resume_key(base, "other"))
-        for name, value in (("cli", "x"), ("tools", ["v27"]), ("flags", {}), ("limits", {}), ("host", "x"),
+        for name, value in (("cli", "x"), ("stage2", {}), ("tools", ["v27"]), ("flags", {}), ("limits", {}), ("host", "x"),
                             ("harness", {**base["harness"], "scripts/wasm_matrix_run.py": OK})):
             self.assertNotEqual(key, runner.resume_key({**base, name: value}, "input"))
 

@@ -376,6 +376,8 @@ def fell_back(route):
 def record_problem(entry, route):
     """Why a route record does not describe this build, or None."""
     want = entry["target"].split(":")[0]
+    if route.get("requestedPipeline") != "auto":
+        return f"the route record is of --pipeline {route.get('requestedPipeline')}"
     if route.get("command") != "build" or route.get("target") != want:
         return f"the route record is of {route.get('command')} --target {route.get('target')}, not build --target {want}"
     return None
@@ -387,6 +389,10 @@ WORLDS = {"wasip2:cli": "command", "wasip2:http": "proxy"}
 ENTRY_POINTS = {"wasip2:cli": "wasi:cli/run", "wasip2:http": "wasi:http/incoming-handler"}
 
 
+def is_size(value):
+    return type(value) is int and value > 0
+
+
 def artifact_problem(entry, made):
     """Why the published file is not the direct artifact of this target, or None."""
     target, events = entry["target"], made["route"].get("events") or []
@@ -395,13 +401,18 @@ def artifact_problem(entry, made):
     if not is_sha256(made.get("sha256")):
         return "the file has no digest"
     recorded = [e.get("bytes") for e in events if e["event"] == "output"]
+    if not is_size(made.get("publishedBytes")) or not all(map(is_size, recorded)):
+        return f"sizes are positive numbers, not {made.get('publishedBytes')!r} and {recorded}"
     if recorded != [made.get("publishedBytes")]:
         return f"the file has {made.get('publishedBytes')} bytes, the route record says {recorded}"
+    adapters = [(e.get("adapter"), e.get("by")) for e in events if e["event"] == "adapter_attached"]
+    if any(a != ("wasi_snapshot_preview1", "stage2") for a in adapters):
+        return f"an unknown adapter: {adapters}"
     worlds = [e.get("world") for e in events if e["event"] == "adapter_attached"]
     if worlds != ([WORLDS[target]] if target in WORLDS else []):
         return f"the adapter's world is {worlds}, not {WORLDS.get(target)}"
-    if target in ENTRY_POINTS and made.get("entryPoint") != ENTRY_POINTS[target]:
-        return f"the component exports {made.get('entryPoint')}, not {ENTRY_POINTS[target]}"
+    if made.get("entryPoint") != ENTRY_POINTS.get(target):
+        return f"the file exports {made.get('entryPoint')}, not {ENTRY_POINTS.get(target)}"
     return None
 
 
@@ -449,7 +460,11 @@ def reference_problem(item, ref):
     said = "\n".join([ref.get("stdout") or "", ref.get("stderr") or "", (ref.get("diagnostic") or {}).get("message") or ""])
     if m := re.search(r"requires a CLI built with [-\w ]+", said):
         return "the interpreter lacks a feature: " + m[0].strip()
-    code = (ref.get("diagnostic") or {}).get("code")
+    diag = ref.get("diagnostic") or {}
+    if diag and not (isinstance(diag.get("file"), str) and diag["file"] and isinstance(diag.get("startByte"), int)
+                     and isinstance(diag.get("endByte"), int)):
+        return "a diagnostic without a source position"
+    code = diag.get("code")
     shown = f"{code}: {(ref.get('diagnostic') or {}).get('message')}" if code else f"status {ref['exit']}"
     if item["category"] == "required_ok" and ref["exit"] != 0:
         return shown
@@ -483,10 +498,14 @@ def evaluate_compile_error(item, made, ref):
     if (why := reference_problem(item, ref)) is not None:
         return "env_error", f"check: {why}", None
     own, diag, want = ref.get("stage2") or {}, made.get("diagnostic"), ref["diagnostic"]
-    if own.get("exit") != (1 if own.get("diagnostic") else 0):
+    if not is_sha256(own.get("executableSha256")):
+        return "env_error", "check: no answer of the standalone Stage 2", None
+    if own.get("timeout") or own.get("error") or own.get("exit") != (1 if own.get("diagnostic") else 0):
         return "env_error", f"check: Stage 2 gave no answer (exit {own.get('exit')})", None
     same = same_diagnostic(diag, want)
     compare = {"diagnostic": same, "exit": made["exit"] == ref["exit"], "published": not made["published"]}
+    if fell_back(made.get("route")):
+        return "legacy_fallback", "compile error: the compiler turned to the bundled interpreter", compare
     if made["published"] or diag is None:
         return "mismatch", f"compile error: {item['diagnostic']} was not reported", compare
     if diag["code"] != want["code"]:
@@ -496,9 +515,10 @@ def evaluate_compile_error(item, made, ref):
         return "mismatch", f"compile error: the {part} of {diag['code']} differs", compare
     if not compare["exit"]:
         return "mismatch", f"compile error: exit {made['exit']} for {ref['exit']}", compare
-    # Stage 0 also checks a program that Stage 2 hands over, and leaves no route record.
+    # Inside `shiki`, Stage 2 hands a program over to Stage 0, both when it accepts it and at several of its
+    # own errors, and leaves no route record. The standalone Stage 2 has nobody to hand it to.
     if not same_diagnostic(own.get("diagnostic"), diag):
-        said = f"reports {own['diagnostic']['code']} otherwise" if own.get("diagnostic") else "accepts it"
+        said = f"says {own['diagnostic']['code']}: {own['diagnostic']['message']}" if own.get("diagnostic") else "accepts it"
         return "not_stage2", f"compile error: Stage 2 {said}, and Stage 0 reported {diag['code']}", compare
     return "pass", None, compare
 
@@ -520,7 +540,7 @@ def evaluate_refusal(entry, made, source):
             e["event"] == "output" for e in route.get("events") or []):
         return "mismatch", "intended refusal: an artifact was published", no
     first = first_rejection(route)
-    if first is None or first.get("by") != "stage2" or not names_operation(operation, first["feature"]):
+    if first is None or first.get("event") != "stage2_rejected" or first.get("by") != "stage2" or not names_operation(operation, first["feature"]):
         return "mismatch", f"intended refusal: stopped before the operation: {(first or {}).get('feature')}"[:220], no
     if diag.get("code") != rule["expected_diagnostic"]:
         return "mismatch", f"intended refusal: {diag.get('code')} for {rule['expected_diagnostic']}", no
@@ -528,6 +548,12 @@ def evaluate_refusal(entry, made, source):
         return "mismatch", f"intended refusal: exit {made['exit']}", no
     if not names_operation(operation, diag.get("message")):
         return "mismatch", "intended refusal: the message does not name the operation", no
+    if diag.get("file") != Path(entry["input"]).name:
+        return "mismatch", f"intended refusal: the position is in {diag.get('file')}, not in the program", no
+    span = first.get("span") or {}
+    if (first.get("code"), Path(span.get("file") or "").name, span.get("startByte"), span.get("endByte"),
+            route.get("feature")) != (*(diag.get(k) for k in ("code", "file", "startByte", "endByte")), first["feature"]):
+        return "mismatch", "intended refusal: the diagnostic is not that of the route record", no
     if not points_at_operation(operation, diag, source):
         return "mismatch", "intended refusal: the position is not the operation", no
     return "pass", None, {"diagnostic": True}
@@ -567,6 +593,8 @@ def evaluate(entry, raw, ref, source=""):
         return "gap", shown or "build failed after its route was recorded", None
     if (why := artifact_problem(entry, made)) is not None:
         return "invalid_artifact", f"artifact: {why}", None
+    if diag is not None:
+        return "env_error", f"build: {shown}, beside an artifact", None
     if made.get("bundled") is not False:
         return "env_error", "the artifact was not searched for the interpreter", None
     if (why := reference_problem(item, ref)) is not None:
@@ -582,8 +610,7 @@ def evaluate(entry, raw, ref, source=""):
                  r"|matching implementation was not found|failed to instantiate", stderr):
         return "invalid_artifact", "engine: " + engine_error(stderr), None
     got, want = ran.get("diagnostic"), ref.get("diagnostic")
-    compare = {"stdout": is_sha256(ran.get("stdoutSha256")) and ran["stdoutSha256"] == ref.get("stdoutSha256"),
-               "stderr": is_sha256(ran.get("stderrSha256")) and ran["stderrSha256"] == ref.get("stderrSha256"),
+    compare = {"stdout": same_stream("stdout", ran, ref), "stderr": same_stream("stderr", ran, ref),
                "exit": ran["exit"] == ref["exit"], "diagnostic": same_diagnostic(got, want),
                "files": ran.get("files") is not None and ran["files"] == ref.get("files")}
     if all(compare.values()):
@@ -608,6 +635,12 @@ def evaluate(entry, raw, ref, source=""):
     return "mismatch", "run: " + why, compare
 
 
+def same_stream(name, got, want):
+    """Digest, size and kept text. The text is a prefix, so none of them stands for another."""
+    keys = [name, *(name + k for k in STREAM_FIELDS)]
+    return is_sha256(got.get(name + "Sha256")) and all(k in got and got[k] == want.get(k) for k in keys)
+
+
 def first_difference(got, want):
     """The first line that differs. It tells one cause of wrong output from another, so that a new one is
     not counted under a known one."""
@@ -623,6 +656,33 @@ def engine_error(text):
         if re.search(r"wasm trap|Error:|CompileError|unknown import|not found|exhausted", line):
             return line[:200]
     return lines[0][:200] if lines else "no message"
+
+
+# The text of an output that a report keeps, in characters.
+STREAM_LIMIT, PROOF_LIMIT = 600, 1_000_000
+STREAM_FIELDS = ("Bytes", "Sha256", "Truncated")
+
+
+def stream(name, data, limit=STREAM_LIMIT):
+    """An output as a report keeps it. `data` is valid UTF-8."""
+    text = data.decode("utf-8")
+    return {name: text[:limit], f"{name}Bytes": len(data), f"{name}Sha256": digest(data),
+            f"{name}Truncated": len(text) > limit}
+
+
+def stream_problem(name, row, limit=STREAM_LIMIT):
+    """Why the text, size and digest of an output do not belong together, or None."""
+    text, size, sha, cut = (row.get(k) for k in (name, *(name + k for k in STREAM_FIELDS)))
+    if not isinstance(text, str) or type(size) is not int or not is_sha256(sha) or type(cut) is not bool:
+        return "needs its text, size, digest and whether it was truncated"
+    kept = text.encode("utf-8", "surrogatepass")
+    if not cut:
+        if len(kept) != size:
+            return f"has {len(kept)} bytes, not {size}"
+        return None if digest(kept) == sha else "does not have its digest"
+    if len(text) != limit:
+        return f"is truncated at {len(text)} characters, not {limit}"
+    return None if size > len(kept) else f"is truncated, yet the whole has {size} bytes"
 
 
 def classify(reason, rules):
@@ -644,18 +704,86 @@ def digests(value, path=""):
                 yield from digests(v, f"{path}.{key}")
 
 
-def check_evidence(name, value, source, source_name):
-    """Records that contradict themselves or the source they talk about."""
+NULL = type(None)
+STREAM = {"": (str,), "Bytes": (int,), "Sha256": (str,), "Truncated": (bool,)}
+DIAGNOSTIC = {"code": (str,), "message": (str, NULL), "file": (str, NULL), "startByte": (int, NULL),
+              "endByte": (int, NULL), "text": (str, NULL)}
+ROUTE = {"command": (str,), "target": (str,), "requestedPipeline": (str,), "actualRoute": (str,), "frontend": (str,),
+         "stage2": (str,), "reason": (str, NULL), "feature": (str, NULL), "line": (int, NULL), "column": (int, NULL),
+         "events": (list,)}
+EVENTS = {"stage2_rejected", "validator_rejected", "host_rejected", "handoff", "fallback", "provider_linked",
+          "adapter_attached", "output"}
+RUN = {"exit": (int, NULL), "ms": (int,), "diagnostic": (dict, NULL), "files": (dict,),
+       **{f"stdout{k}": v for k, v in STREAM.items()}, **{f"stderr{k}": v for k, v in STREAM.items()}}
+ARTIFACT = {"sha256": (str, NULL), "publishedBytes": (int, NULL), "format": (str, NULL), "entryPoint": (str, NULL),
+            "bundled": (bool, NULL)}
+BUILD = {**{k: v for k, v in RUN.items() if k != "files" and not k.startswith("stdout")}, **ARTIFACT,
+         "published": (bool,), "route": (dict, NULL)}
+OPTIONAL = {"timeout": (bool,), "error": (str,), "inputSha256": (str,), "executableSha256": (str,), "stage2": (dict,)}
+ROW = {"id": (str,), "input": (str,), "variant": (str, NULL), "target": (str,), "mode": (str,), "category": (str,),
+       "grants": (dict,), "status": (str,), "reason": (str, NULL), "class": (str, NULL), "comparison": (dict, NULL),
+       "inputSha256": (str,), "build": (dict, NULL), "run": (dict, NULL)}
+
+
+PROBE = {"module": (str,), "input": (str,), "operation": (str,), "inputSha256": (str,), "exit": (int, NULL),
+         "calls": (int,), "function": (str, NULL), "file": (str, NULL), "startByte": (int, NULL), "refused": (str, NULL)}
+
+
+def shape_problems(value, shape, where, optional=None):
+    """Fields that are missing, unknown or of another type. An absent field must not compare equal to another
+    absent field, and `True` is not the number 1."""
+    if type(value) is not dict:
+        yield f"{where} is not a record"
+        return
+    known = {**shape, **(optional or {})}
+    for key in sorted(shape.keys() - value.keys()):
+        yield f"{where} lacks {key}"
+    for key, v in value.items():
+        if key not in known:
+            yield f"{where} has an unknown field {key}"
+        elif type(v) not in known[key]:
+            yield f"{where}.{key} is {v!r}"
+
+
+def record_problems(where, record, shape):
+    """The shape of one execution, with its diagnostic and its route."""
+    found = list(shape_problems(record, shape, where, OPTIONAL))
+    if found:
+        yield from found
+        return
+    if record["diagnostic"] is not None:
+        yield from shape_problems(record["diagnostic"], DIAGNOSTIC, f"{where}.diagnostic")
+    if shape is not BUILD:
+        return
+    left = {k for k in ARTIFACT if record[k] is not None}
+    if not record["published"] and left:
+        yield f"{where} published nothing, but has {', '.join(sorted(left))}"
+    if record["published"] and (gone := ARTIFACT.keys() - left - {"entryPoint"}):
+        yield f"{where} published a file without {', '.join(sorted(gone))}"
+    if record["route"] is not None:
+        found = list(shape_problems(record["route"], ROUTE, f"{where}.route"))
+        yield from found
+        for event in [] if found else record["route"]["events"]:
+            if type(event) is not dict or str(event.get("event")) not in EVENTS:
+                yield f"{where}.route has an unknown event {event!r}"
+
+
+def check_evidence(name, value, source, source_name, limit=STREAM_LIMIT):
+    """Records that contradict themselves or the source they talk about. Of a build only stderr is kept."""
+    broken = [p for part, row in value.items() if row is not None
+              for p in record_problems(part, row, BUILD if part == "build" else RUN)]
+    if broken:
+        yield from (f"{name}: {p}" for p in broken)
+        return
     for path, found in digests(value):
         if not is_sha256(found):
             yield f"{name}: {path.lstrip('.')} is not a SHA-256 digest: {found!r}"
     for part, row in value.items():
         if not isinstance(row, dict):
             continue
-        for stream in ("stdout", "stderr"):
-            text, size = row.get(stream), row.get(f"{stream}Bytes")
-            if text is not None and size == len(text.encode()) and digest(text.encode()) != row.get(f"{stream}Sha256"):
-                yield f"{name}: the digest of {part} {stream} does not match its text"
+        for kind in ("stderr",) if part == "build" else ("stdout", "stderr"):
+            if (why := stream_problem(kind, row, limit)) is not None:
+                yield f"{name}: {part} {kind} {why}"
         diag = row.get("diagnostic") or {}
         if diag.get("file") == source_name and isinstance(diag.get("startByte"), int):
             if diag.get("text") != span_text(source, diag["startByte"], diag["endByte"]):
@@ -665,6 +793,9 @@ def check_evidence(name, value, source, source_name):
 def check_result(entry, row, ref, source, rules):
     """Problems of one measurement. Its verdict is computed again from the recorded evidence."""
     name, status = entry["id"], row.get("status")
+    if broken := list(shape_problems(row, ROW, "the row")):
+        yield from (f"{name}: {p}" for p in broken)
+        return
     if status != "pass" and status not in UNMET:
         yield f"{name}: unknown status {status!r}"
         return
@@ -673,9 +804,11 @@ def check_result(entry, row, ref, source, rules):
             yield f"{name}: measured with {key} {row.get(key)!r}, the manifest says {entry[key]!r}"
     raw = {"build": row.get("build"), "run": row.get("run")}
     yield from check_evidence(name, raw, source, Path(entry["input"]).name)
+    if row["run"] is not None and (row["build"] is None or not row["build"].get("published")):
+        yield f"{name}: ran without a published artifact"
     try:
         want = evaluate(entry, raw, ref, source)
-    except (KeyError, TypeError, AttributeError) as e:
+    except (KeyError, TypeError, AttributeError, ValueError) as e:
         yield f"{name}: incomplete evidence ({type(e).__name__}: {e})"
         return
     if want != (status, row.get("reason"), row.get("comparison")):
@@ -690,11 +823,53 @@ def check_result(entry, row, ref, source, rules):
         yield f"{name}: class {row['class']} does not follow from its reason"
 
 
+def module_file(module):
+    return "std/" + module.removeprefix("std.").replace(".", "/") + ".shiki"
+
+
+def is_module_function(want, item, name, file, start, root=ROOT):
+    """Whether a profiled function is the operation of a standard module, or, for a constructor, a method of its
+    type. The interpreter names a library file as if it lay beside the program. A program can have such a name
+    too, so the position must also be that of the function in the library itself."""
+    module, operation = want["module"], want["operation"]
+    beside = Path(item["path"]).parent / module_file(module)
+    if file != beside.as_posix() or file == item["path"] or (root / beside).exists() or type(start) is not int:
+        return False
+    source = std_modules(root)[module].read_bytes()
+    before, after = source[:start].decode("utf-8", "replace"), source[start:].decode("utf-8", "replace")
+    declared = re.match(r"\w+", after)
+    if declared is None or not re.search(r"\bfn\s+$", before):
+        return False
+    if operation[0].isupper():
+        owners = re.findall(r"^impl(?:\[[^\n]*?\])?\s+(\w+)", before, re.M)
+        return name == declared[0] and owners[-1:] == [operation]
+    qualified = module.replace(".", "::") + "::" + operation
+    return declared[0] == operation and re.fullmatch(re.escape(qualified) + r"(\W.*)?", name) is not None
+
+
+def probe_problem(want, item, probe, root=ROOT):
+    """Why a record does not show that the operation of a standard module ran, or None."""
+    operation = want["operation"]
+    if probe.get("refused") is None:
+        if is_module_function(want, item, probe.get("function") or "", probe.get("file"), probe.get("startByte"), root):
+            return None
+        return f"{probe.get('function')} in {probe.get('file')} is not {operation} of the module"
+    # Stopped at a host operation. Only the module calls it, so the module was reached.
+    host = probe["refused"]
+    body = dict(functions(std_modules(root)[want["module"]].read_text("utf-8"))).get(operation, "")
+    if "stdin" in item and names_operation(host, body) and not names_operation(host, source_of(item, root)):
+        return None
+    return f"a refusal of {host} does not show that {operation} ran"
+
+
 def check_probes(manifest, report, root):
     """Each public standard module was observed to run the operation of its probe."""
     items = {input_id(i): i for i in manifest["inputs"]}
     rows = collections.defaultdict(list)
     for probe in report.get("probes") or []:
+        if broken := list(shape_problems(probe, PROBE, "a probe", {"error": (str,)})):
+            yield from broken
+            continue
         rows[probe.get("module")].append(probe)
     for want in manifest["std"]:
         if want.get("class") != "public" or want.get("input") not in items:
@@ -708,8 +883,10 @@ def check_probes(manifest, report, root):
             yield f"{name}: the record is of another probe"
         elif probe.get("inputSha256") != input_digest(items[want["input"]], root):
             yield f"{name}: the probe changed after the measurement"
-        elif not isinstance(probe.get("calls"), int) or probe["calls"] < 1:
+        elif type(probe.get("calls")) is not int or probe["calls"] < 1:
             yield f"{name}: {want['input']} never ran {want['operation']}"
+        elif (why := probe_problem(want, items[want["input"]], probe, root)) is not None:
+            yield f"{name}: {why}"
     for name in rows:
         yield f"{name}: probe of a module that is not public"
 
@@ -722,7 +899,9 @@ def check_environment(report, root):
     stage2 = meta.get("stage2") or {}
     if stage2.get("mode") != "embedded" or stage2.get("programObjectEmbedded") is not True:
         yield "report: not measured with a verified embedded Stage 2"
-    for key in ("programObjectSha256", "standaloneExecutableSha256"):
+    if stage2.get("standaloneContainsObject") is not True:
+        yield "report: the standalone Stage 2 was not shown to contain the same object"
+    for key in ("programObjectSha256", "standaloneExecutableSha256", "standaloneBridgeSha256"):
         if not is_sha256(stage2.get(key)):
             yield f"report: Stage 2 lacks {key}"
     if stage2.get("programObjectSha256") == stage2.get("standaloneExecutableSha256"):
@@ -735,6 +914,8 @@ def check_environment(report, root):
 
 def check_report(manifest, report, root=ROOT):
     problems = []
+    if unnamed := [r for r in report["results"] if not isinstance(r.get("id"), str)]:
+        return [f"{len(unnamed)} measurements without an id"]
     wanted = {e["id"]: e for e in entries(manifest)}
     rows = collections.Counter(r["id"] for r in report["results"])
     problems += [f"{i}: measured {n} times" for i, n in rows.items() if n > 1]
@@ -742,15 +923,29 @@ def check_report(manifest, report, root=ROOT):
     problems += [f"{i}: measurement of an unknown entry" for i in rows if i not in wanted]
     rules = load(root / CLASSES) if (root / CLASSES).is_file() else None
     refs, sources = report.get("references") or {}, {}
+    standalone = ((report.get("environment") or {}).get("stage2") or {}).get("standaloneExecutableSha256")
     for item in manifest["inputs"]:
         name = input_id(item)
         sources[name], ref = source_of(item, root), refs.get(name)
         if ref is None:
             problems.append(f"{name}: missing reference")
             continue
+        if type(ref) is not dict or type(ref.get("stage2", {})) is not dict:
+            problems.append(f"{name}: the reference is not a record")
+            refs = {**refs, name: {}}
+            continue
         if ref.get("inputSha256") != input_digest(item, root):
             problems.append(f"{name}: the reference is of another input")
-        problems += check_evidence(name, {"reference": ref}, sources[name], Path(item["path"]).name)
+        parts = {"reference": ref}
+        if item["category"] == "expected_compile_error":
+            own = parts["stage2"] = ref.get("stage2") or {}
+            if own.get("executableSha256") != standalone:
+                problems.append(f"{name}: not checked by the recorded standalone Stage 2")
+        limit = PROOF_LIMIT if item["mode"] == "prove" else STREAM_LIMIT
+        problems += check_evidence(name, parts, sources[name], Path(item["path"]).name, limit)
+        golden = (root / item["path"]).with_suffix(".stdout")
+        if golden.is_file() and not ref.get("error") and digest(golden.read_bytes()) != ref.get("stdoutSha256"):
+            problems.append(f"{name}: the reference differs from the recorded .stdout")
     problems += [f"{name}: reference of an unknown input" for name in refs if name not in sources]
     for row in report["results"]:
         if row["id"] in wanted:
@@ -829,7 +1024,7 @@ def summary(manifest, report):
            f"| Commit with #635 | `{env['mergedSha']}` |",
            f"| Compiler sources measured | `{env['measuredSha']}` |",
            f"| Stage 2 in the compiler | {stage2['mode']}: `program.o` `{stage2['programObjectSha256']}` |",
-           f"| Standalone Stage 2 executable, not used here | `{stage2['standaloneExecutableSha256']}` |",
+           f"| Standalone Stage 2 executable, only for `check` | `{stage2['standaloneExecutableSha256']}` |",
            f"| Compiler (`shiki`) | `{env['cliSha256']}` |",
            f"| Node.js | {env['node']} |", f"| Wasmtime | {env['wasmtime']} |",
            f"| Wasmtime flags | `{' '.join(env['flags']['wasmtime'])}` |", "",
@@ -931,7 +1126,7 @@ def main(argv=None):
     run.add_argument("--stage2-object", type=Path, default=ROOT / "target/selfhost-bootstrap/stage2/program.o",
                      help="the Stage 2 object linked into the compiler")
     run.add_argument("--stage2-executable", type=Path, default=ROOT / "target/selfhost-bootstrap/standalone/stage2",
-                     help="the standalone Stage 2, recorded beside the object")
+                     help="the standalone Stage 2, which checks the programs that must not compile")
     run.add_argument("--only", help="regular expression over entry ids. Writes no report")
     run.add_argument("--budget", type=float, help="stop after this many seconds. A later run resumes")
     args = parser.parse_args(argv)
