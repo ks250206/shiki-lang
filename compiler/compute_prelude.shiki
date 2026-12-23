@@ -461,7 +461,7 @@ pub fn string_join_path(s: String, part: String) -> Option[String] {
 
 // ---- Wasm: format fields (ADR 0123) ----------------------------------------
 
-struct WgSpec { fill: String, align: Int, plus: Bool, alternate: Bool, zero: Bool, width: Int, precision: Int, group: Int, kind: Int }
+struct WgFieldSpec { fill: String, align: Int, plus: Bool, alternate: Bool, zero: Bool, width: Int, precision: Int, group: Int, kind: Int }
 
 fn digits_end(s: String, at: Int) -> Int {
   let mut i = at
@@ -481,7 +481,7 @@ fn is_align_byte(b: Int) -> Bool { b == 60 || b == 62 || b == 94 }
 // `kind` is the type letter, 0 for the display form or 102 for a precision
 // without a letter. `width` and `precision` replace `N$` fields; -1 when the
 // template has none or the argument is out of range.
-fn format_spec(s: String, width: Int, precision: Int) -> Option[WgSpec] {
+fn field_spec(s: String, width: Int, precision: Int) -> Option[WgFieldSpec] {
   let n = s.byte_len()
   let at = fn(i: Int) -> Int { if i < n { intrinsic_str_byte(s, i) } else { 0 } }
   let mut i = 0
@@ -539,7 +539,7 @@ fn format_spec(s: String, width: Int, precision: Int) -> Option[WgSpec] {
   if letter == 63 && (digits >= 0 || plus || alternate || zero) || radix && digits >= 0 { return None }
   if group != 0 && (zero || exponent || letter == 63 || radix && group == 44) { return None }
   let kind = if letter == 0 && digits >= 0 { 102 } else { letter }
-  Some(WgSpec { fill, align, plus, alternate, zero, width: wide, precision: digits, group, kind })
+  Some(WgFieldSpec { fill, align, plus, alternate, zero, width: wide, precision: digits, group, kind })
 }
 
 fn is_radix(kind: Int) -> Bool { kind == 120 || kind == 88 || kind == 98 || kind == 111 }
@@ -566,7 +566,7 @@ fn digit_groups(digits: String, separator: String, size: Int) -> String {
   out + slice(digits, end, n)
 }
 
-fn write_field(spec: WgSpec, negative: Bool, body: String) -> Option[String] {
+fn write_field(spec: WgFieldSpec, negative: Bool, body: String) -> Option[String] {
   let mut digits = body
   let powers = is_radix(spec.kind)
   if spec.group != 0 && (powers || find_from(digits, "e", 0) < 0 && find_from(digits, "E", 0) < 0) {
@@ -608,7 +608,7 @@ fn trim_zeros(s: String) -> String {
 }
 
 // `{:g}`: fixed or exponent notation, whichever the precision asks for.
-fn general(x: F64, precision: Int, upper: Bool, keep: Bool) -> String {
+fn general_text(x: F64, precision: Int, upper: Bool, keep: Bool) -> String {
   let p = if precision < 0 { 6 } else if precision == 0 { 1 } else { precision }
   let text = intrinsic_f64_exp_fixed(x, p - 1)
   let mut cut = 0
@@ -623,7 +623,7 @@ fn general(x: F64, precision: Int, upper: Bool, keep: Bool) -> String {
 }
 
 pub fn format_float(x: F64, text: String, width: Int, precision: Int) -> Option[String] {
-  let spec = match format_spec(text, width, precision) { Some(s) => s, None => return None }
+  let spec = match field_spec(text, width, precision) { Some(s) => s, None => return None }
   let kind = spec.kind
   if is_radix(kind) || (kind == 0 && spec.alternate) { return None }
   if kind != 0 && kind != 63 && !x.is_finite() { return None }
@@ -632,8 +632,8 @@ pub fn format_float(x: F64, text: String, width: Int, precision: Int) -> Option[
     102 => intrinsic_f64_fixed(x, digits),
     101 => intrinsic_f64_exp_fixed(x, digits),
     69 => string_replace(intrinsic_f64_exp_fixed(x, digits), "e", "E"),
-    103 => general(x, spec.precision, false, spec.alternate),
-    71 => general(x, spec.precision, true, spec.alternate),
+    103 => general_text(x, spec.precision, false, spec.alternate),
+    71 => general_text(x, spec.precision, true, spec.alternate),
     63 => return write_field(spec, false, intrinsic_f64_text(x)),
     _ => intrinsic_f64_text(x),
   }
@@ -642,7 +642,7 @@ pub fn format_float(x: F64, text: String, width: Int, precision: Int) -> Option[
 
 // `radix` renders the magnitude in lowercase digits of a base.
 fn format_integer(text: String, decimal: String, width: Int, precision: Int, radix: fn(Int) -> String) -> Option[String] {
-  let spec = match format_spec(text, width, precision) { Some(s) => s, None => return None }
+  let spec = match field_spec(text, width, precision) { Some(s) => s, None => return None }
   if spec.kind == 63 { return write_field(spec, false, decimal) }
   if spec.kind == 0 {
     return if spec.alternate { None } else { write_field(spec, minus(decimal), unsigned_text(decimal)) }
@@ -670,7 +670,7 @@ pub fn wasm_format_int(n: Int, text: String, width: Int, precision: Int) -> Opti
 // Everything else: `shown` as println prints it and `nested` as a collection
 // does, with quotes.
 pub fn wasm_format_text(shown: String, nested: String, text: String, width: Int, precision: Int) -> Option[String] {
-  let spec = match format_spec(text, width, precision) { Some(s) => s, None => return None }
+  let spec = match field_spec(text, width, precision) { Some(s) => s, None => return None }
   if spec.kind == 63 { return write_field(spec, false, nested) }
   if spec.kind != 0 || spec.alternate || spec.plus || spec.zero || spec.group != 0 { return None }
   write_field(spec, false, shown)
@@ -690,7 +690,7 @@ pub fn int_format(n: Int, spec: String) -> Option[String] { wasm_format_int(n, s
 
 // ---- Wasm: fixed-width words ------------------------------------------------
 
-fn below(a: Int, b: Int) -> Bool { (a ^ F64_SIGN) < (b ^ F64_SIGN) }
+fn std_below(a: Int, b: Int) -> Bool { (a ^ F64_SIGN) < (b ^ F64_SIGN) }
 
 // The full 128-bit product of two unsigned words.
 fn word_product(a: Int, b: Int) -> (Int, Int) {
@@ -915,7 +915,7 @@ fn @w_from_words(high: Int, low: Int, signed: Bool) -> Option[@W] {
 }
 pub fn @w_wrapping_add(a: @W, b: @W) -> @W {
   let low = intrinsic_compute_add(@w_low(a), @w_low(b))
-  @w_join(intrinsic_compute_add(intrinsic_compute_add(@w_high(a), @w_high(b)), if below(low, @w_low(a)) { 1 } else { 0 }), low)
+  @w_join(intrinsic_compute_add(intrinsic_compute_add(@w_high(a), @w_high(b)), if std_below(low, @w_low(a)) { 1 } else { 0 }), low)
 }
 pub fn @w_wrapping_neg(x: @W) -> @W { @w_wrapping_add(@w_join(@w_high(x) ^ -1, @w_low(x) ^ -1), 1@w) }
 pub fn @w_wrapping_sub(a: @W, b: @W) -> @W { @w_wrapping_add(a, @w_wrapping_neg(b)) }

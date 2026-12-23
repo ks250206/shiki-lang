@@ -1008,8 +1008,9 @@ fn trap_if(cx: Context, s: State, at: ir.Span, bad: Int, code: String, message: 
 }
 
 // Native code keeps the bits of a U64 in an Int. Whatever depends on the
-// sign of the Int must be selected from the source type.
-fn unsigned(cx: Context, t: types.Ty) -> Bool { !cx.p.table.library && !cx.p.table.language.numbers && t == types.Ty.TyFixed("U64") }
+// sign of the Int must be selected from the source type. The other targets
+// flip the sign bit, so that the order of the Ints is that of the numbers.
+fn unsigned(cx: Context, t: types.Ty) -> Bool { !cx.p.table.fixed && !cx.p.table.language.numbers && t == types.Ty.TyFixed("U64") }
 
 // The source types which one value of `t` directly contains. A trait object
 // contains any type which the program converts to it.
@@ -3926,7 +3927,7 @@ fn structural_cmp(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int
     let (s, vs) = biased(s, at, vs)
     return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
   }
-  if !cx.p.table.library && unsigned_within(cx, t) {
+  if !cx.p.table.fixed && unsigned_within(cx, t) {
     return Err(hir.reject(at, "order of a value which holds U64"))
   }
   emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
@@ -4356,157 +4357,6 @@ pub const FORMAT_PRELUDE: String = r"""
     let left = if a < 0 { Int.MIN + (Int.MAX - (a - Int.MIN)) } else { a }
     let right = if b < 0 { Int.MIN + (Int.MAX - (b - Int.MIN)) } else { b }
     if left < right { -1 } else if left > right { 1 } else { 0 }
-  }
-
-  // Natural numbers with nine decimal digits in each item, lowest first.
-  fn format_times(xs: Array[Int], by: Int) -> Array[Int] {
-    let mut out: Array[Int] = []
-    let mut carry = 0
-    for x in xs {
-      let n = x * by + carry
-      out = out.push(n % 1000000000)
-      carry = n / 1000000000
-    }
-    if carry > 0 { out.push(carry) } else { out }
-  }
-
-  // The remainder of the division follows the quotient.
-  fn format_over(xs: Array[Int], by: Int) -> Array[Int] {
-    let mut out = xs
-    let mut rest = 0
-    let mut i = xs.len() - 1
-    while i >= 0 {
-      let n = rest * 1000000000 + xs[i]
-      out[i] = n / by
-      rest = n % by
-      i -= 1
-    }
-    out.push(rest)
-  }
-
-  // Round the exact binary value to `digits` places, ties to even, as the
-  // hosts with a formatter of their own do. WASI has none.
-  pub fn format_fixed(x: F64, digits: Int) -> String {
-    if x.is_nan() { return "NaN" }
-    let bits = intrinsic_f64_bits(x)
-    let sign = if bits < 0 { "-" } else { "" }
-    if !x.is_finite() { return sign + "inf" }
-    let size = if bits < 0 { bits - Int.MIN } else { bits }
-    let biased = size / 4503599627370496
-    let mantissa = size % 4503599627370496 + (if biased > 0 { 4503599627370496 } else { 0 })
-    let mut power = (if biased > 0 { biased } else { 1 }) - 1075
-    let mut xs = [mantissa % 1000000000, mantissa / 1000000000]
-    for i in 0..<digits { xs = format_times(xs, 10) }
-    while power > 0 {
-      let step = if power > 29 { 29 } else { power }
-      xs = format_times(xs, intrinsic_int_shl(1, step))
-      power -= step
-    }
-    let mut below = false
-    while power < 0 {
-      let step = if power < -30 { 29 } else if power < -1 { -1 - power } else { 1 }
-      let parts = format_over(xs, intrinsic_int_shl(1, step))
-      let n = parts.len() - 1
-      let rest = parts[n]
-      xs = []
-      for i in 0..<n { xs = xs.push(parts[i]) }
-      power += step
-      if power < 0 {
-        below = below || rest > 0
-      } else if rest > 0 && (below || xs[0] % 2 == 1) {
-        let mut i = 0
-        while i < n && xs[i] == 999999999 {
-          xs[i] = 0
-          i += 1
-        }
-        if i < n { xs[i] = xs[i] + 1 } else { xs = xs.push(1) }
-      }
-    }
-    let mut text = ""
-    for part in xs { text = format_zero(intrinsic_value_text(part), 9) + text }
-    text = format_zero(text, digits + 1)
-    let end = text.byte_len()
-    let mut start = 0
-    while start < end - digits - 1 && intrinsic_str_byte(text, start) == 48 { start += 1 }
-    let whole = intrinsic_str_bytes(text, start, end - digits)
-    if digits == 0 { return sign + whole }
-    sign + whole + "." + intrinsic_str_bytes(text, end - digits, end)
-  }
-
-  // `scale * 2^shift` times 5^-shift for a negative shift: every decimal
-  // digit of the value without its point.
-  fn format_exact(scale: Int, shift: Int) -> String {
-    let mut xs = [scale % 1000000000, scale / 1000000000]
-    let mut left = if shift < 0 { -shift } else { shift }
-    while left > 0 {
-      let step = if left > 12 { 12 } else { left }
-      let mut by = 1
-      for _ in 0..<step { by = by * (if shift < 0 { 5 } else { 2 }) }
-      xs = format_times(xs, by)
-      left -= step
-    }
-    let mut text = ""
-    for x in xs { text = format_zero(intrinsic_value_text(x), 9) + text }
-    text
-  }
-
-  // Whether every digit from `at` on is zero.
-  fn format_zeros(s: String, at: Int) -> Bool {
-    for i in at..<s.byte_len() { if intrinsic_str_byte(s, i) != 48 { return false } }
-    true
-  }
-
-  // The shortest decimal that reads back as `x`, and of those the closest,
-  // without an exponent: `value.text` of the hosts with a formatter of their
-  // own. WASI's stops after 16 digits. The decimals that read back as `x` lie
-  // between the middles of `x` and its neighbours, which count when the
-  // mantissa is even.
-  pub fn format_shortest(x: F64) -> String {
-    if x.is_nan() { return "NaN" }
-    let bits = intrinsic_f64_bits(x)
-    let sign = if bits < 0 { "-" } else { "" }
-    if !x.is_finite() { return sign + "inf" }
-    let size = if bits < 0 { bits - Int.MIN } else { bits }
-    if size == 0 { return sign + "0" }
-    let biased = size / 4503599627370496
-    let fraction = size % 4503599627370496
-    let mantissa = fraction + (if biased > 0 { 4503599627370496 } else { 0 })
-    let shift = (if biased > 0 { biased } else { 1 }) - 1077
-    let exact = format_exact(4 * mantissa, shift)
-    let high = format_exact(4 * mantissa + 2, shift)
-    let low = format_exact(4 * mantissa - (if fraction == 0 && biased > 1 { 1 } else { 2 }), shift)
-    // The same scale, so the same length after padding.
-    let end = high.byte_len()
-    let exact = format_zero(exact, end)
-    let low = format_zero(low, end)
-    let even = mantissa % 2 == 0
-    let mut i = 0
-    while intrinsic_str_byte(high, i) == 48 { i += 1 }
-    let mut a = 0
-    let mut v = 0
-    let mut b = 0
-    let mut digits = 0
-    while digits == 0 {
-      a = a * 10 + intrinsic_str_byte(low, i) - 48
-      v = v * 10 + intrinsic_str_byte(exact, i) - 48
-      b = b * 10 + intrinsic_str_byte(high, i) - 48
-      i += 1
-      let down = v > a || v == a && even && format_zeros(low, i)
-      let up = v + 1 < b || v + 1 == b && (even || !format_zeros(high, i))
-      let closer = i < end && intrinsic_str_byte(exact, i) >= 53
-      if up && (!down || closer) { digits = v + 1 } else if down { digits = v }
-    }
-    // `places` digits follow the point, or `-places` zeros the number.
-    let mut places = i - end - (if shift < 0 { shift } else { 0 })
-    while digits % 10 == 0 {
-      digits = digits / 10
-      places -= 1
-    }
-    let text = intrinsic_value_text(digits)
-    if places <= 0 { return sign + text + format_zero("", -places) }
-    let text = format_zero(text, places + 1)
-    let point = text.byte_len() - places
-    sign + intrinsic_str_bytes(text, 0, point) + "." + intrinsic_str_bytes(text, point, point + places)
   }
   """
 
@@ -5302,7 +5152,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       // The trace shows Core values, where a U64 is an Int. Build its text
       // here and make it a part of the label.
       let source = if vs.is_empty() { types.Ty.TyUnit } else { inferred(cx, cx.arena[id].children[0])? }
-      let (ready, shown) = if unsigned_within(cx, source) {
+      let (ready, shown) = if unsigned_within(cx, source) || coded(cx, source) {
         let (ready, text) = value_text(cx, ready, at, source, vs[0])?
         let (ready, line) = emit(cx, ready, at, Ty.String, Op.Concat(prefix, text))?
         (ready, [line])
@@ -6333,6 +6183,16 @@ fn free(cx: Context, s: State, id: Int, seen: Array[Int]) -> Array[Int] {
   }
   for child in e.children { out = free(cx, s, child, out) }
   out
+}
+
+// The number of the effect that `text` names in this function, and the key of
+// its declaration. The table is keyed like the labels of a row, since two
+// modules may declare effects of the same name.
+fn user_operation(cx: Context, text: String) -> Option[(Int, Int)] {
+  if cx.p.g.operations.is_empty() { return None }
+  let (home, op) = resolve.effect_of(cx.p.g, cx.p.functions[cx.source].home, text)?
+  let m = cx.p.g.modules[home]
+  Some((cx.p.table.operations.get(m.prefix + op.name.text)?, hir.key(hir.span(m.file, op.name.span))))
 }
 
 fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
@@ -8091,12 +7951,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
       // Lift an operation item as a closure whose only instruction is
       // perform. Resolve by declaration so a lexical shadow stays local.
-      if let Some(op) = cx.p.table.operations.get(n.text) {
-        for decl in cx.p.g.modules[cx.p.functions[cx.source].home].program.operations {
-          if target == Some(hir.key(hir.span(cx.file, decl.name.span))) {
-            return lift(cx, initial, id, mono.Target.Operation(op))
-          }
-        }
+      if let Some((op, at)) = user_operation(cx, n.text) {
+        if target == Some(at) { return lift(cx, initial, id, mono.Target.Operation(op)) }
       }
       // The synthetic self parameter of a refinement has the same
       // declaration span as its constructor. Prefer the lexical binding.
@@ -8194,7 +8050,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Handle(_) if c.len() == 3 => {
       let n = match cx.arena[c[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "handler")) }
-      let index = match cx.p.table.operations.get(n.text) { Some(i) => i, None => return Err(hir.reject(at, "operation")) }
+      let index = match user_operation(cx, n.text) { Some((i, _)) => i, None => return Err(hir.reject(at, "operation")) }
       let (s, a) = expr(cx, initial, c[1])?
       let (s, b) = expr(cx, s, c[2])?
       if s.current < 0 {
@@ -8401,7 +8257,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Unary("!") => Op.Not(vs[0]),
     ExprKind.Unary("-") => return negated(cx, s, at, t, inferred(cx, c[0])?, vs[0]),
-    ExprKind.Perform(n) if cx.p.table.operations.contains_key(n.text) => Op.Perform(cx.p.table.operations.get(n.text).unwrap(), vs),
+    ExprKind.Perform(n) if user_operation(cx, n.text).is_some() => Op.Perform(user_operation(cx, n.text).unwrap().0, vs),
     ExprKind.Call(n) => return invoke(cx, s, id, n, vs),
     ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
       Ty.Function(_, _, row) => Op.Call(ir.Callee.Closure(vs[0]), vs[1..<vs.len()], row),
@@ -8692,7 +8548,6 @@ fn forever(cx: Context, before: State, id: Int, body_id: Int, spec: ast.LoopSpec
   }
   let s = cfg.join(initial, at, None, ids)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [], ids)))
-  let k = s.loops.len()
   let frame = cfg.LoopFrame { at, result, depth: s.cleanups.len(), label: spec.label, header, done: -1, carried: ids }
   let start = cfg.enter(State { loops: s.loops.push(frame), ..s }, header, ids, 0)
   let (next, _) = expr(cx, measured(cx, check_clauses(cx, start, held)?, held, -1)?, body_id)?
@@ -8701,12 +8556,12 @@ fn forever(cx: Context, before: State, id: Int, body_id: Int, spec: ast.LoopSpec
   let done = end.loops[s.loops.len()].done
   let state = State { loops: end.loops[0..<s.loops.len()], locals: start.locals, ..end }
   if done < 0 {
-    return Ok((end, -1))
+    return Ok((state, -1))
   }
   if result.is_some() {
-    return Ok((cfg.enter(end, done, ids, 1), end.blocks[done].params[0].id))
+    return Ok((cfg.enter(state, done, ids, 1), state.blocks[done].params[0].id))
   }
-  unit_value(cfg.enter(end, done, ids, 0), at)
+  unit_value(cfg.enter(state, done, ids, 0), at)
 }
 
 fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool, c: Array[Int]) -> Out {
@@ -8958,7 +8813,7 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
       let mut ps: Array[Ty] = []
       for a in op.params { ps = ps.push(mono.close(p, resolve.lower(p.g, home, [], a.annotation.unwrap())?, at)?) }
       let result = match op.result { Some(t) => mono.close(p, resolve.lower(p.g, home, [], t)?, at)?, None => Ty.Unit }
-      operations = operations.push(ir.Operation { item: ir.Named { name: op.name.text, span: at }, signature: Some((ps, result)) })
+      operations = operations.push(ir.Operation { item: ir.Named { name: m.prefix + op.name.text, span: at }, signature: Some((ps, result)) })
     }
   }
   // During bootstrap, audit each independently queued function even
@@ -9071,10 +8926,10 @@ pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[
   for home in p.order {
     let m = p.g.modules[home]
     for op in m.program.operations {
-      if operations.contains_key(op.name.text) {
+      if operations.contains_key(m.prefix + op.name.text) {
         return Err(hir.reject(hir.span(m.file, op.name.span), "duplicate operation " + op.name.text))
       }
-      operations = operations.insert(op.name.text, operations.len() + 3)
+      operations = operations.insert(m.prefix + op.name.text, operations.len() + 3)
     }
   }
   let table = shapes.Table { bootstrap: false, operations, ..p.table }

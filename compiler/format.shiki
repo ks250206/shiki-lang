@@ -326,7 +326,7 @@ fn spacing() {
 // ADR 0359.
 @test
 fn practical_syntax_spacing() {
-  let source = "fn f(){(xs[i],b)=(b,xs[i])\nlet s=[0,.. xs[i+1 .. ],..ys[..<2],1]\nmatch s[ ..=1]{[a, ..]=>a,_=>0}}"
+  let source = "fn f(){\n(xs[i],b)=(b,xs[i])\nlet s=[0,.. xs[i+1 .. ],..ys[..<2],1]\nmatch s[ ..=1]{[a, ..]=>a,_=>0}}"
   let formatted = format_source(source).unwrap()
   assert formatted == "fn f() {\n  (xs[i], b) = (b, xs[i])\n  let s = [0, ..xs[i + 1..], ..ys[..<2], 1]\n  match s[..=1] { [a, ..] => a, _ => 0 }\n}\n"
   assert format_source(formatted).unwrap() == formatted

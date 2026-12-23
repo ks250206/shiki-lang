@@ -106,7 +106,7 @@ pub fn array_sort_by_key[T, K](xs: Array[T], f: fn(T) -> K effects { | e }) -> A
   array_values(sorted)
 }
 
-fn array_keyed[T, K](xs: Array[T], f: fn(T) -> K) -> Array[(K, T)] {
+fn array_keyed[T, K](xs: Array[T], f: fn(T) -> K effects { | e }) -> Array[(K, T)] effects { | e } {
   let n = xs.len()
   if n == 0 { return [] }
   let first = (f(xs[0]), xs[0])
@@ -581,11 +581,11 @@ pub fn iter_step_by[T](it: WgIter[T], step: Int) -> WgOr[WgIter[T]] {
   if step <= 0 { return count_error("step_by") }
   WgOk(iter_stepped(it, 0, step, if it.bound > 0 { (it.bound - 1) / step + 1 } else { it.bound }))
 }
-fn cycle_next[T](it: WgIter[T], all: WgIter[T]) -> Option[(T, WgIter[T])] {
+fn std_cycle_next[T](it: WgIter[T], all: WgIter[T]) -> Option[(T, WgIter[T])] {
   match iter_pull(it) {
-    Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(rest, all) }))),
+    Some((x, rest)) => Some((x, iter_rest(fn() { std_cycle_next(rest, all) }))),
     None => match iter_pull(all) {
-      Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(rest, all) }))),
+      Some((x, rest)) => Some((x, iter_rest(fn() { std_cycle_next(rest, all) }))),
       None => None,
     },
   }
@@ -594,7 +594,7 @@ pub fn iter_cycle[T](it: WgIter[T]) -> WgIter[T] {
   WgIter {
     next: fn() {
       match iter_pull(it) {
-        Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(rest, it) }))),
+        Some((x, rest)) => Some((x, iter_rest(fn() { std_cycle_next(rest, it) }))),
         None => None,
       }
     },

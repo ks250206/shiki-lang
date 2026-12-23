@@ -495,7 +495,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   for (_, name) in if chosen.host.services { host_operations() } else { imports(table) } { operations = operations.insert(name, operations.len() + 3) }
   for home in order {
     let m = g.modules[home]
-    for op in m.program.operations { operations = operations.insert(op.name.text, operations.len() + 3) }
+    for op in m.program.operations { operations = operations.insert(m.prefix + op.name.text, operations.len() + 3) }
   }
   table = Table { operations, ..table }
   if library { table = reserve(table, types.tuple([Ty.TyInt, Ty.TyInt])) }

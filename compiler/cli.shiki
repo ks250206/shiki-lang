@@ -506,8 +506,16 @@ fn linked[T](prelude: (String, String), sources: Array[(String, String)], attemp
   }
 }
 
-// `text` without the functions and structures that `own` defines too. Blanks
-// replace them, as in `reachable`.
+// `lines` with blanks of the same length from the line `first` on.
+fn blanked(lines: Array[String], first: Int) -> Array[String] {
+  let mut lines = lines
+  for i in first..<lines.len() { lines[i] = " ".repeat(lines[i].byte_len()) }
+  lines
+}
+
+// `text` without the functions and structures that `own` defines too, and
+// without those of WgU64: only a native program carries a U64 as that
+// record. Blanks replace them, as in `reachable`.
 fn without(text: String, own: String) -> String {
   let mut names: Map[String, Bool] = Map.new()
   for line in own.split("\n") {
@@ -515,13 +523,25 @@ fn without(text: String, own: String) -> String {
     if name != "" { names = names.insert(name, true) }
   }
   let mut out: Array[String] = []
+  // The definition that `line` belongs to starts at `first`.
+  let mut first = -1
   let mut blank = false
   for line in text.split("\n") {
     let name = defined(line)
-    if name != "" { blank = names.contains_key(name) }
-    out = out.push(if blank { " ".repeat(line.byte_len()) } else { line })
-    if blank && line.ends_with("}") && !line.starts_with(" ") { blank = false }
+    if name != "" {
+      // The last line of a definition may be indented (`  … } }`).
+      if first >= 0 && blank { out = blanked(out, first) }
+      first = out.len()
+      blank = names.contains_key(name)
+    }
+    if first >= 0 && line.contains("WgU64") { blank = true }
+    out = out.push(line)
+    if first >= 0 && line.ends_with("}") && !line.starts_with(" ") {
+      if blank { out = blanked(out, first) }
+      first = -1
+    }
   }
+  if first >= 0 && blank { out = blanked(out, first) }
   out.join("\n")
 }
 
@@ -542,7 +562,10 @@ async fn wasm_linked(prelude: (String, String), pkg: Package, wasi: Bool, attemp
       Ok((c, _)) => attempt(c, lib),
       Err(d) => Err(d),
     }
-    match last { Err(d) if needs_wasm_prelude(d) => (), _ => { return last } }
+    match last { Err(d) if needs_wasm_prelude(d) => (), _ => {
+      return last
+    }
+    }
   }
   last
 }
@@ -1347,6 +1370,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let handed = await link.build_or_handoff(request, options, !bootstrap)?
   if !handed && cached == "" { await incremental.write(key, request) }
   Ok(())
+}
+
+@test fn a_wasm_prelude_replaces_functions_in_place() {
+  let shared = "// é\npub fn a(\n  n: Int,\n) -> Int {\n  n\n}\npub fn b() -> Int { 1 }\nstruct WgU64 { high: Int }\nfn c(n: Int) -> Int {\n  WgU64 { high: n }.high\n}\nfn d(n: WgU64) -> Int { let high = n.high\n  { high } }\nfn e() -> Int { 1 }\n// end"
+  let text = without(shared, "fn a() -> Int { 2 }")
+  assert text.byte_len() == shared.byte_len()
+  assert text.split("\n").iter().map(fn(line: String) { line.trim() }).filter(fn(line: String) { line != "" }).collect() == ["// é", "pub fn b() -> Int { 1 }", "fn e() -> Int { 1 }", "// end"]
 }
 
 @test

@@ -2635,7 +2635,6 @@ fn tensor_op(start: Body, name: String, xs: Array[Int], ty: ir.Ty, span: ir.Span
       let item = flat([raw_get(1), read(closure, 1), raw_get(0), raw_get(2), array_get(index_of(b.t, array)), raw_get(1), read(closure, 0), call_ref(sig), round])
       let (next, map) = tensor_lanes(ready, "map:" + dtype + ":" + key(callback), [value_of(b.t, callback)], item)
       // As for a closure call, a WASI callee at a limit reports this site.
-      let left = budget(next.x)
       b = lifted_site(next, span)
       b = put(b, [call(runtime_index(b.x, FRAME)), DROP, charge(b.x)])
       return Ok(put(get(get(b, xs[0]), xs[1]), [map, refund(b.x), i32c(-1), call(runtime_index(b.x, FRAME)), DROP]))
