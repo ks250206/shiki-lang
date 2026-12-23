@@ -30,6 +30,7 @@ import shapes
 import types as source_types
 import wasm_iters
 import wasm_tasks
+import wasm_sync
 import wasm_code.{uleb, sleb, le64, bytes, name, vector, section, hex, Val, enc_val, val_key, is_ref, nullable, reference, Storage, FieldType, Composite, SubType, field, record, subtype, enc_composite, enc_subtype, func_type, i32c, i64c, call, return_call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, cast, array_get, array_get_u, array_set, array_new_default, array_copy, ref_func, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_GT_S, I64_GT_U, I64_GE_U, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I32_WRAP, I64_EXTEND_U, I64_REINTERPRET, flat}
 
 const FRAME: Int = 0
@@ -317,10 +318,11 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
 // `Channel` and the types of `std.sync`: opaque to Core (ADR 0352), here a
 // reference to an object of wasm_tasks.shiki.
 fn task_handle(p: ir.Program, t: ir.Ty) -> Bool {
-  match t {
-    ir.Ty.Adt(id, _) => ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(p.adts[id].item.name.strip_prefix("@host::").unwrap_or("")),
-    _ => false,
-  }
+  ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle_name(p, t))
+}
+
+fn handle_name(p: ir.Program, t: ir.Ty) -> String {
+  match t { ir.Ty.Adt(id, _) => p.adts[id].item.name.strip_prefix("@host::").unwrap_or(""), _ => "" }
 }
 
 fn uses_byte_views(p: ir.Program) -> Bool {
@@ -2022,9 +2024,6 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
   if let Some(i) = start.x.printers.get(key(t)) {
     return Ok((start, i))
   }
-  if task_handle(start.p, t) {
-    return Err(unsupported(span, "display of a task handle"))
-  }
   let (x1, sig) = add_type(start.x, func_type([value_of(start.t, t), Val.I32], []))
   let slot_at = x1.helpers.len()
   let (x2, id) = add_helper(x1, sig, [(2, Val.I32)], [])
@@ -2065,6 +2064,9 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
     // Printing is pure, so it never reads the value.
     _ if is_cell(b.p, t) => {
       o = text(b.x, "<Cell>")
+    },
+    _ if task_handle(b.p, t) => {
+      o = text(b.x, "<" + handle_name(b.p, t) + ">")
     },
     ir.Ty.Adt(a, args) => {
       let label = tree_label(b, t)
@@ -2953,12 +2955,12 @@ fn task_runtime(p: ir.Program, t: Table, start: Extra) -> Extra {
   let (b, take) = string_helper(b, "take")
   let mut x = b.x
   let h = wasm_tasks.Host {
-    wasi: x.wasi, frame: runtime_index(x, FRAME), trap: runtime_index(x, TRAP), print: runtime_index(x, PRINT), take,
+    wasi: x.wasi, sync: shapes.performs(p, fn(name: String) { name == "Task.guard" || !name.starts_with("Task.") }), frame: runtime_index(x, FRAME), trap: runtime_index(x, TRAP), print: runtime_index(x, PRINT), take,
     string: index_of(t, ir.Ty.String), types: x.next, globals: if x.wasi { 3 } else { 2 }, helpers: x.first + x.helpers.len(), data: x.data.len(),
   }
   x = Extra { types: x.types.concat(wasm_tasks.types(h)), type_count: x.type_count + 1, next: x.next + wasm_tasks.TYPES, tasks: Some(h), ..x }
   for text in wasm_tasks.TEXTS { if text != "" { x = Extra { data: x.data.push(bytes(text)), ..x } } }
-  runtime_functions(x, wasm_tasks.functions(h))
+  runtime_functions(x, wasm_tasks.functions(h).concat(if h.sync { wasm_sync.functions(h) } else { [] }))
 }
 
 fn runtime_functions(start: Extra, functions: Array[wasm_tasks.Function]) -> Extra {
@@ -3679,6 +3681,8 @@ fn task_op(start: Body, name: String, args: Array[Int], d: ir.Definition) -> Res
   let count = fn(b: Body, x: Int) {
     put(trap(put(get(b, x), [i64c(1), I64_SUB, i64c(31), I64_GT_U, IF]), span, "SHK-R005", "Task.all limit must be 1..32"), [END])
   }
+  // The module keeps no reference to a value that the program has taken.
+  let forget = wasm_tasks.assign(h, wasm_tasks.PAYLOAD, [0xd0, 0x6b])
   let mut b = start
   if name == "Task.spawn" || name == "Task.each" {
     let (next, step) = task_step(b, h, local_ty(b, args[0]))
@@ -3705,10 +3709,10 @@ fn task_op(start: Body, name: String, args: Array[Int], d: ir.Definition) -> Res
   }
   if name == "Task.payload" {
     let (next, carrier) = box_type(b, d.ty)
-    return Ok(put(next, [wasm_tasks.global(h, wasm_tasks.PAYLOAD), cast(carrier), read(carrier, 0)]))
+    return Ok(put(next, [wasm_tasks.global(h, wasm_tasks.PAYLOAD), cast(carrier), read(carrier, 0), forget]))
   }
   if name == "Task.handle" {
-    return Ok(put(b, [i32c(1), wasm_tasks.global(h, wasm_tasks.PAYLOAD), struct_new(index_of(b.t, d.ty))]))
+    return Ok(put(b, [i32c(1), wasm_tasks.global(h, wasm_tasks.PAYLOAD), struct_new(index_of(b.t, d.ty)), forget]))
   }
   if name == "Task.error" {
     return Ok(put(b, [run("error")]))
@@ -3719,22 +3723,214 @@ fn task_op(start: Body, name: String, args: Array[Int], d: ir.Definition) -> Res
   if name == "Task.sleep" {
     return Ok(put(get(b, args[0]), [run("sleep")]))
   }
-  if name == "Channel.new" {
-    return Ok(put(get(b, args[0]), [run("channel")]))
-  }
-  let channel = fn(b: Body) { put(get(b, args[0]), [read(idx(b, args[0]), 1), cast(wasm_tasks.channel(h))]) }
-  let waits = i32c(if name.starts_with("Channel.try_") { 0 } else { 1 })
+  sync_op(b, h, name, args, span)
+}
+
+// The operations of `Channel` and `std.sync`. Each leaves a status.
+fn sync_op(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int], span: ir.Span) -> Result[Body, Unsupported] {
+  let b = start
+  let run = fn(helper: String) { call(wasm_tasks.index(h, helper)) }
+  let handle = fn(b: Body, t: Int) { put(get(b, args[0]), [read(idx(b, args[0]), 1), cast(t)]) }
+  let resource = fn(b: Body) { handle(b, wasm_tasks.channel(h)) }
+  let field = fn(k: Int) { read(wasm_tasks.channel(h), k) }
+  let word = fn() { handle(Body { out: [], ..b }, wasm_tasks.atomic(h)).out }
+  let waits = i32c(if name.contains(".try_") { 0 } else { 1 })
   Ok(match name {
-    "Channel.send" | "Channel.try_send" => {
-      let (next, carrier) = box_type(b, local_ty(b, args[1]))
-      put(get(channel(next), args[1]), [struct_new(carrier), waits, run("send")])
+    "Channel.new" => put(get(b, args[0]), [run("channel")]),
+    "Channel.send" | "Channel.try_send" => put(pack_message(resource(b), h, args[1], span)?, [waits, run("send")]),
+    "Channel.recv" | "Channel.try_recv" => put(resource(b), [waits, run("recv")]),
+    "Channel.select_from" => {
+      let (next, id) = channel_list(b, h, local_ty(b, args[0]))
+      put(get(put(get(next, args[0]), [call(id)]), args[1]), [run("select")])
     },
-    "Channel.recv" | "Channel.try_recv" => put(channel(b), [waits, run("recv")]),
-    "Channel.close" => put(channel(b), [run("close")]),
-    "Channel.is_closed" => put(channel(b), [read(wasm_tasks.channel(h), wasm_tasks.OPEN), I32_EQZ, I64_EXTEND_U]),
-    "Channel.len" => put(channel(b), [read(wasm_tasks.channel(h), wasm_tasks.LENGTH), I64_EXTEND_U, wasm_tasks.assign(h, wasm_tasks.NUMBER, []), i64c(0)]),
+    "Channel.len" => put(resource(b), [field(wasm_tasks.LENGTH), I64_EXTEND_U, wasm_tasks.assign(h, wasm_tasks.NUMBER, []), i64c(0)]),
+    "Channel.is_closed" | "Watch.is_closed" => put(resource(b), [field(wasm_tasks.OPEN), I32_EQZ, I64_EXTEND_U]),
+    "Channel.close" | "Watch.close" | "Broadcast.close" => put(resource(b), [run("close")]),
+    "Watch.new" => put(pack_message(put(b, [i64c(1)]), h, args[0], span)?, [run("topic")]),
+    "Watch.get" => put(resource(b), [i64c(-1), run("watch")]),
+    "Watch.version" => put(resource(b), [field(wasm_tasks.VERSION), wasm_tasks.assign(h, wasm_tasks.NUMBER, []), i64c(0)]),
+    "Watch.changed" => put(get(resource(b), args[1]), [run("watch")]),
+    "Watch.send" => put(pack_message(resource(b), h, args[1], span)?, [i32c(wasm_tasks.WATCH_CLOSED), run("publish")]),
+    "Broadcast.new" => put(get(b, args[0]), [wasm_tasks.nil(wasm_tasks.message(h)), run("topic")]),
+    "Broadcast.subscribe" => put(resource(b), [run("subscribe")]),
+    "Broadcast.send" => put(pack_message(resource(b), h, args[1], span)?, [i32c(wasm_tasks.BROADCAST_CLOSED), run("publish")]),
+    "Broadcast.recv" | "Broadcast.try_recv" => put(handle(b, wasm_tasks.receiver(h)), [waits, run("listen")]),
+    "Mutex.new" if args.is_empty() => put(b, [i64c(1), run("gate")]),
+    "Mutex.new" => put(pack_message(b, h, args[0], span)?, [run("hold")]),
+    "Mutex.read" => put(resource(b), [run("read")]),
+    "Mutex.write" => put(pack_message(resource(b), h, args[1], span)?, [run("store")]),
+    "Semaphore.new" => put(get(b, args[0]), [run("gate")]),
+    "Task.guard" => put(resource(b), [run("guard")]),
+    "Atomic.new" => put(atomic_word(b, args[0]), [struct_new(wasm_tasks.atomic(h)), wasm_tasks.assign(h, wasm_tasks.PAYLOAD, []), i64c(0)]),
+    "Atomic.load" => {
+      let item = match local_ty(b, args[0]) { ir.Ty.Adt(_, ts) if !ts.is_empty() => ts[0], _ => ir.Ty.Int }
+      let (next, carrier) = box_type(b, item)
+      let typed = match item { ir.Ty.Bool => I32_WRAP, ir.Ty.F64 => [0xbf], _ => [] }
+      put(next, [word(), read(wasm_tasks.atomic(h), 0), typed, struct_new(carrier), wasm_tasks.assign(h, wasm_tasks.PAYLOAD, []), i64c(0)])
+    },
+    "Atomic.store" => put(atomic_word(handle(b, wasm_tasks.atomic(h)), args[1]), [wasm_tasks.store(wasm_tasks.atomic(h), 0), i64c(0)]),
+    "Atomic.fetch_add" => put(get(handle(b, wasm_tasks.atomic(h)), args[1]), [run("add")]),
+    // One thread runs, so nothing comes between the comparison and the store.
+    "Atomic.compare_exchange" => {
+      let equal = put(atomic_word(put(b, [word(), read(wasm_tasks.atomic(h), 0)]), args[1]), [I64_EQ, [0x04, 0x7e], word()])
+      put(atomic_word(equal, args[2]), [wasm_tasks.store(wasm_tasks.atomic(h), 0), i64c(1), ELSE, i64c(0), END])
+    },
     _ => return Err(unsupported(span, name)),
   })
+}
+
+// The bits of an `Int`, `Bool` or `F64` as one word.
+fn atomic_word(b: Body, x: Int) -> Body {
+  put(get(b, x), [match local_ty(b, x) { ir.Ty.Bool => I64_EXTEND_U, ir.Ty.F64 => I64_REINTERPRET, _ => [] }])
+}
+
+// The channels of an `Array[Channel[T]]`.
+fn channel_list(start: Body, h: wasm_tasks.Host, array: ir.Ty) -> (Body, Int) {
+  let name = "channels:" + key(array)
+  if let Some(id) = start.x.named.get(name) {
+    return (start, id)
+  }
+  let item = match array { ir.Ty.Array(t) => index_of(start.t, t), _ => -1 }
+  let list = wasm_tasks.channels(h)
+  let count = raw_get(0).concat(ARRAY_LEN)
+  let code = flat([
+    count, array_new_default(list), lset(2),
+    BLOCK, LOOP, raw_get(1), count, I32_GE_U, br_if(1),
+    raw_get(2), raw_get(1), raw_get(0), raw_get(1), array_get(index_of(start.t, array)), read(item, 1), cast(wasm_tasks.channel(h)), array_set(list),
+    raw_get(1), i32c(1), I32_ADD, lset(1), br(0), END, END, raw_get(2), AS_NON_NULL, END,
+  ])
+  let (x, sig) = add_type(start.x, func_type([value_of(start.t, array)], [Val.Ref(false, list)]))
+  let (next, id) = add_helper(x, sig, [(1, Val.I32), (1, Val.Ref(true, list))], code)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..start }, id)
+}
+
+// Leave a message with the value of `x`, measured like
+// crates/shiki-interpreter/src/ownership.rs. The value itself starts at depth
+// 8 of the ownership graph.
+fn pack_message(start: Body, h: wasm_tasks.Host, x: Int, span: ir.Span) -> Result[Body, Unsupported] {
+  let ty = local_ty(start, x)
+  let (b, carrier) = box_type(start, ty)
+  let value = get(Body { out: [], ..b }, x).out
+  let (b, weigh) = measured(b, h, ty, value, i32c(8), false, span)?
+  Ok(put(b, [weigh, value, struct_new(carrier), call(wasm_tasks.index(h, "pack"))]))
+}
+
+fn word_sized(t: ir.Ty) -> Bool {
+  match t { ir.Ty.Unit | ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.F32 | ir.Ty.Char => true, _ => false }
+}
+
+// Instructions that charge for the value which `value` puts on the stack.
+fn measured(b: Body, h: wasm_tasks.Host, t: ir.Ty, value: Array[Int], depth: Array[Int], last: Bool, span: ir.Span) -> Result[(Body, Array[Int]), Unsupported] {
+  let charge = call(wasm_tasks.index(h, "charge"))
+  if word_sized(t) {
+    return Ok((b, i32c(8).concat(charge)))
+  }
+  if t == ir.Ty.String || t == ir.Ty.Octets {
+    return Ok((b, flat([value, ARRAY_LEN, charge])))
+  }
+  let (b, id) = message_size(b, h, t, span)?
+  // The end of a long list needs no stack.
+  Ok((b, flat([value, depth, if last { return_call(id) } else { call(id) }])))
+}
+
+// A helper (value, depth) that charges for a value and notes its handles. One
+// for each type, reserved before its fields are visited.
+fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsupported] {
+  let name = "measure:" + key(t)
+  if let Some(id) = start.x.named.get(name) {
+    return Ok((start, id))
+  }
+  let run = fn(helper: String) { call(wasm_tasks.index(h, helper)) }
+  let (x1, sig) = add_type(start.x, func_type([value_of(start.t, t), Val.I32], []))
+  let slot_at = x1.helpers.len()
+  let (x2, id) = add_helper(x1, sig, [(2, Val.I32)], [])
+  let mut b = Body { x: Extra { named: x2.named.insert(name, id), ..x2 }, ..start }
+  let deeper = raw_get(1).concat(i32c(1)).concat(I32_ADD)
+  let refuse = wasm_tasks.assign(h, wasm_tasks.REFUSED, i32c(1))
+  // A larger message is refused, so the rest of it is not read.
+  let mut o = flat([wasm_tasks.global(h, wasm_tasks.COST), i32c(65536), I32_GT_U, IF, RETURN, END])
+  let each = fn(body: Array[Int]) { flat([BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), body, raw_get(2), i32c(1), I32_ADD, lset(2), wasm_tasks.global(h, wasm_tasks.COST), i32c(65537), I32_LT_U, br_if(0), END, END]) }
+  let base = if word_sized(t) { -1 } else { index_of(b.t, t) }
+  let handle = handle_name(b.p, t)
+  match t {
+    ir.Ty.StrView => { o = o.concat(flat([raw_get(0), read(base, 2), run("charge")])) },
+    ir.Ty.Tensor(_, _) => { o = o.concat(flat([raw_get(0), ARRAY_LEN, i32c(8), [0x6c], run("charge")])) },
+    ir.Ty.Function(_, _, _) => { o = refuse },
+    _ if is_cell(b.p, t) => { o = refuse },
+    _ if task_handle(b.p, t) => {
+      let object = flat([raw_get(0), read(base, 1)])
+      let holder = if handle == "BroadcastReceiver" {
+        flat([object, cast(wasm_tasks.receiver(h)), read(wasm_tasks.receiver(h), 0)])
+      } else if ["Channel", "Watch", "Broadcast"].contains(handle) || handle == "Mutex" && match t { ir.Ty.Adt(_, ts) => !ts.is_empty(), _ => false } {
+        flat([object, cast(wasm_tasks.channel(h))])
+      } else { [] }
+      o = o.concat(flat([i32c(8), run("charge"), if holder.is_empty() { [] } else { flat([holder, raw_get(1), run("note")]) }]))
+    },
+    ir.Ty.Array(item) | ir.Ty.Slice(item) => {
+      let slice = match t { ir.Ty.Slice(_) => true, _ => false }
+      let array = index_of(b.t, ir.Ty.Array(item))
+      let size = if slice { flat([raw_get(0), read(base, 2)]) } else { raw_get(0).concat(ARRAY_LEN) }
+      let whole = if word_sized(item) { 9 } else if pair(b.p, item) { 18 } else { 1 }
+      o = o.concat(flat([size, ltee(3), i32c(whole), [0x6c], run("charge")]))
+      if whole == 1 {
+        let value = if slice { flat([raw_get(0), read(base, 0), raw_get(0), read(base, 1), raw_get(2), I32_ADD, array_get(array)]) } else { flat([raw_get(0), raw_get(2), array_get(array)]) }
+        let (next, code) = measured(b, h, item, value.concat(AS_NON_NULL), deeper, false, span)?
+        b = next
+        o = o.concat(each(code))
+      }
+    },
+    ir.Ty.Adt(a, args) if !tree_label(b, t).is_empty() => {
+      let (ready, node, size, at) = tree_access(b, a, args)
+      b = ready
+      o = o.concat(flat([raw_get(0), read(base, 1), call(size), ltee(3), run("charge")]))
+      let part = fn(j: Int) { flat([raw_get(0), read(base, 1), raw_get(2), call(at), cast(node), read(node, 4 + j)]) }
+      let mut body = if args[0] == ir.Ty.String { part(0).concat(ARRAY_LEN) } else { i32c(8) }
+      body = body.concat(run("charge"))
+      if args.len() > 1 {
+        let (next, code) = measured(b, h, args[1], part(1), deeper, false, span)?
+        b = next
+        body = body.concat(code)
+      }
+      o = o.concat(each(body))
+    },
+    ir.Ty.Adt(a, args) => match b.p.adts[a].shape {
+      ir.Shape.Record(fs) => {
+        let (next, code) = measured_fields(b, h, fs, args, fn(k: Int) { raw_get(0).concat(read(base, k + 1)) }, deeper, span)?
+        b = next
+        o = o.concat(code)
+      },
+      ir.Shape.Enum(vs) => {
+        for (k, v) in vs.iter().enumerate() {
+          if v.fields.is_empty() { continue }
+          let variant = variant_index(b.t, t, k)
+          let (next, code) = measured_fields(b, h, v.fields, args, fn(j: Int) { flat([raw_get(0), cast(variant), read(variant, j + 2)]) }, deeper, span)?
+          b = next
+          o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF, code, RETURN, END]))
+        }
+      },
+    },
+    _ => return Err(unsupported(span, "message of a trait object")),
+  }
+  let done = Helper { code: o.concat(END), ..b.x.helpers[slot_at] }
+  Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, done), ..b.x }, ..b }, id))
+}
+
+// One byte for each field, and the fields.
+fn measured_fields(start: Body, h: wasm_tasks.Host, fs: Array[ir.Field], args: Array[ir.Ty], value: fn(Int) -> Array[Int], depth: Array[Int], span: ir.Span) -> Result[(Body, Array[Int]), Unsupported] {
+  let mut b = start
+  let mut fixed = fs.len()
+  let mut parts: Array[(ir.Ty, Int)] = []
+  for (k, f) in fs.iter().enumerate() {
+    let ty = verify.subst(f.ty, args)
+    if word_sized(ty) { fixed += 8 } else { parts = parts.push((ty, k)) }
+  }
+  let mut o = i32c(fixed).concat(call(wasm_tasks.index(h, "charge")))
+  for (i, (ty, k)) in parts.iter().enumerate() {
+    let (next, code) = measured(b, h, ty, value(k), depth, i == parts.len() - 1, span)?
+    b = next
+    o = o.concat(code)
+  }
+  Ok((b, o))
 }
 
 fn provider_helper(b: Body, name: String) -> (Body, Int) {

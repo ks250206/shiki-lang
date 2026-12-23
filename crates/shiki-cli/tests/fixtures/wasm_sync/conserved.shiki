@@ -1,0 +1,38 @@
+// Senders and receivers that keep running out of time. Every message that was
+// sent is received once or still in its channel.
+
+async fn produce(ch: Channel[Int], base: Int, n: Int, gap: Int) -> Int effects { Async, Clock } {
+  let mut sent = 0
+  for i in 0..<n {
+    let _ = await Task.sleep((i * 7 + base) % gap)
+    match await Task.timeout(3, Channel.send(ch, base + i)) { Ok(Ok(_)) => { sent += base + i }, _ => () }
+  }
+  sent
+}
+
+async fn consume(a: Channel[Int], b: Channel[Int], n: Int, gap: Int) -> Int effects { Async, Clock } {
+  let mut got = 0
+  for i in 0..<n {
+    let _ = await Task.sleep((i * 5) % gap)
+    match await Task.timeout(2, Channel.select_from([a, b], i)) { Ok(Ok((_, Some(v)))) => { got += v }, _ => () }
+  }
+  got
+}
+
+async fn left(ch: Channel[Int]) -> Int effects { Async } {
+  let mut t = 0
+  while true { match await Channel.try_recv(ch) { Ok(Some(v)) => { t += v }, _ => break } }
+  t
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  for cap in [0, 1, 3] {
+    for gap in 2..<9 {
+      let a = await Channel.new[Int](cap)?
+      let b = await Channel.new[Int](cap)?
+      let (p, q, r, x, y, z) = await Task.zip(produce(a, 100, 60, gap), produce(b, 1000, 60, gap + 1), produce(a, 5000, 40, 3), consume(a, b, 70, gap), consume(b, a, 70, 4), consume(a, a, 50, 5))
+      println(p + q + r == x + y + z + await left(a) + await left(b))
+    }
+  }
+  Ok(())
+}

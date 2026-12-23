@@ -1,0 +1,70 @@
+// The largest message of each shape. Every value costs what it costs in the
+// interpreter, or one of the two answers differs.
+struct Row { name: String, id: Int, on: Bool, mark: Char }
+
+struct Deep { row: Row, more: Option[Row], pair: (Int, String) }
+
+enum Shape { Empty, Text(String), Both(String, Array[Int]), Nested(Option[Option[String]]) }
+
+enum List { Nil, Cons(Int, List) }
+
+async fn accepts[T: Send](ch: Channel[T], value: T) -> Bool effects { Async } {
+  let sent = await Channel.try_send(ch, value)
+  let _ = await Channel.try_recv(ch)
+  sent == Ok(true)
+}
+
+// Whether a message of size `n` passes, and one of the next size.
+async fn edge[T: Send](label: String, n: Int, make: fn(Int) -> T) -> Unit effects { Async, Console } {
+  match await Channel.new[T](1) {
+    Err(e) => println(e),
+    Ok(ch) => {
+      let fits = await accepts(ch, make(n))
+      println((label, n, fits, await accepts(ch, make(n + 1))))
+    },
+  }
+}
+
+fn text(n: Int) -> String { "x".repeat(n) }
+
+fn repeated[T](n: Int, x: T) -> Array[T] {
+  let mut out: Array[T] = []
+  for i in 0..<n { out = out.push(x) }
+  out
+}
+
+fn row(n: Int) -> Row { Row { name: text(n), id: 1, on: true, mark: 'é' } }
+
+fn list(n: Int) -> List {
+  let mut out = List.Nil
+  for i in 0..<n { out = List.Cons(i, out) }
+  out
+}
+
+fn numbers(n: Int) -> Map[Int, String] {
+  let mut out: Map[Int, String] = Map.new()
+  out = out.insert(1, "one")
+  out.insert(2, text(n))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  await edge("String", 65536, text)
+  await edge("Array[Int]", 7281, fn(n: Int) { repeated(n, 1) })
+  await edge("Array[Bool]", 7281, fn(n: Int) { repeated(n, true) })
+  await edge("Array[F64]", 7281, fn(n: Int) { repeated(n, 0.5) })
+  await edge("Array[String]", 21845, fn(n: Int) { repeated(n, "ab") })
+  await edge("Array[(Int, String)]", 5041, fn(n: Int) { repeated(n, (1, "ab")) })
+  await edge("Array[Array[Int]]", 3449, fn(n: Int) { repeated(n, [1, 2]) })
+  await edge("Array[Unit]", 7281, fn(n: Int) { repeated(n, ()) })
+  await edge("Row", 65508, row)
+  await edge("Deep", 65462, fn(n: Int) { Deep { row: row(3), more: Some(row(n)), pair: (1, "p") } })
+  await edge("Deep None", 65494, fn(n: Int) { Deep { row: row(n), more: None, pair: (1, "p") } })
+  await edge("Option", 65535, fn(n: Int) { Some(text(n)) })
+  await edge("Text", 65535, fn(n: Int) { Shape.Text(text(n)) })
+  await edge("Both", 65516, fn(n: Int) { Shape.Both(text(n), [1, 2]) })
+  await edge("Nested", 65533, fn(n: Int) { Shape.Nested(Some(Some(text(n)))) })
+  await edge("Empty", 65533, fn(n: Int) { [Shape.Empty, Shape.Text(text(n))] })
+  await edge("List", 6553, list)
+  await edge("Map Int", 65515, numbers)
+  Ok(())
+}

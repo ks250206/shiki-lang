@@ -223,21 +223,20 @@ fn stage2_syntax(source: String) -> Bool {
   false
 }
 
-// ADR 0326. Outside Native Core, the host owns the nominal subscription
-// prelude and the move analysis for affine channel payloads. Match
-// identifier tokens so a comment or string in the compiler itself cannot
-// request a handoff. Native Core lowers `generator fn` (ADR 0351) and the
-// synchronization primitives (ADR 0352) itself: only `Simd` and the stream of
-// an async generator have no Core type. `coroutines` says that the target
-// lowers `generator fn`, as Wasm does too (ADR 0367).
-fn host_requirement(pkg: Package, native: Bool, coroutines: Bool) -> Option[resolve.Problem] {
-  let generators = pkg.host_syntax && !coroutines
-  let streams = pkg.host_syntax && coroutines
+// ADR 0326. Without `tasks` the host owns `generator fn`, the nominal
+// subscription prelude and the move analysis for affine channel payloads.
+// Match identifier tokens so a comment or string in the compiler itself cannot
+// request a handoff. Native and Wasm lower `generator fn` (ADR 0351) and the
+// synchronization primitives (ADR 0352, ADR 0367) themselves: only `Simd` and
+// the stream of an async generator have no Core type.
+fn host_requirement(pkg: Package, tasks: Bool) -> Option[resolve.Problem] {
+  let generators = pkg.host_syntax && !tasks
+  let streams = pkg.host_syntax && tasks
   let mut used: Map[String, resolve.Loc] = Map.new()
   let mut declared: Set[String] = Set.new()
-  let names = if native { ["Simd"] } else { ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"] }
+  let names = if tasks { ["Simd"] } else { ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"] }
   for (file, (name, source)) in pkg.sources.iter().enumerate() {
-    if name == "std.sync" && !native {
+    if name == "std.sync" && !tasks {
       return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
     if !generators && !streams && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
@@ -285,8 +284,8 @@ fn host_requirement(pkg: Package, native: Bool, coroutines: Bool) -> Option[reso
 
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
-async fn extended_host(pkg: Package, coroutines: Bool) -> Bool effects { Async, FileSystem } {
-  if host_requirement(pkg, false, coroutines).is_none() {
+async fn extended_host(pkg: Package, tasks: Bool) -> Bool effects { Async, FileSystem } {
+  if host_requirement(pkg, tasks).is_none() {
     return false
   }
   if (await translate_host(pkg.sources)).is_err() {
@@ -886,7 +885,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
-    if let Some(d) = host_requirement(pkg, true, true) {
+    if let Some(d) = host_requirement(pkg, true) {
       let _ = await translate_host(pkg.sources)?
       return await rejected(d, pkg, pipeline, out, emit, json)
     }

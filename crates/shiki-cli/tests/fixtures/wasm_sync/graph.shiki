@@ -1,0 +1,52 @@
+// Which resource holds which: a cycle and a chain that is too deep are
+// refused, also through a lock, a subscription and a value of a `Watch`.
+enum Link { End, Next(Channel[Link]), Locked(Mutex[Array[Link]]), Seen(Watch[Link]), Heard(BroadcastReceiver[Link]) }
+
+// Each channel is dropped after the next one has been sent into it.
+async fn relay(n: Int) -> Result[Int, String] effects { Async } {
+  let mut current = await Channel.new[Link](1)?
+  for i in 0..<n {
+    let next = await Channel.new[Link](1)?
+    (await Channel.send(current, Link.Next(next)))?
+    current = next
+  }
+  Ok(n)
+}
+
+// Each channel is sent into the next one.
+async fn chain() -> Result[Int, String] effects { Async } {
+  let mut last = await Channel.new[Link](1)?
+  for i in 0..<100 {
+    let next = await Channel.new[Link](1)?
+    if (await Channel.send(next, Link.Next(last))).is_err() {
+      return Ok(i)
+    }
+    last = next
+  }
+  Ok(100)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(await relay(2000))
+  println(await chain())
+  let ch = await Channel.new[Link](2)?
+  println(await Channel.send(ch, Link.Next(ch)))
+  let lock = await Mutex.new([Link.Next(ch)])?
+  println(await Channel.try_send(ch, Link.Locked(lock)))
+  let w = await Watch.new(Link.Locked(lock))?
+  println(await Channel.send(ch, Link.Seen(w)))
+  let bus = await Broadcast.new[Link](1)?
+  let rx = await Broadcast.subscribe(bus)?
+  println(await Broadcast.send(bus, Link.Heard(rx)))
+  println(await Broadcast.send(bus, Link.Seen(w)))
+  println(await Channel.send(ch, Link.Heard(rx)))
+  // The refused messages left no trace.
+  println(await Channel.len(ch))
+  println(await Mutex.with(lock, fn(v: Array[Link]) { ([], v.len()) }))
+  println(await Channel.send(ch, Link.Locked(lock)))
+  println(await Mutex.with(lock, fn(v: Array[Link]) { (v.push(Link.Next(ch)), ()) }))
+  println(await Watch.send(w, Link.End))
+  println(await Channel.send(ch, Link.Seen(w)))
+  println(await Watch.send(w, Link.Next(ch)))
+  Ok(())
+}
