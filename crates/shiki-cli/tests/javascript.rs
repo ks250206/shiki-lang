@@ -122,14 +122,56 @@ fn show[T](x: T) -> Unit effects { Console } { println((x, Cons(x, Cons(x, Nil))
         ));
         let js = fs::read_to_string(dir.join("shapes.mjs")).unwrap();
         // Each use of a shape defines the functions it needs once.
-        for line in js.lines().filter(|line| line.contains("= declaredShape(")) {
-            let count = line.matches("= declaredShape(").count();
+        let function = "= (...p) => ({get ";
+        for line in js.lines().filter(|line| line.contains(function)) {
+            let count = line.matches(function).count();
             assert_eq!(count, declarations, "{line}");
         }
-        assert!(js.contains("= declaredShape("), "{source}");
+        assert!(js.contains(function), "{source}");
         let out = success(cli(dir, &["run", "shapes.shiki", "--target", "js"]));
         assert_eq!(out, expected, "{source}");
     }
+}
+
+/// Each value below shows another instance of `Nest`. A program keeps none of
+/// their shapes: these filled a heap of 400 MB (ADR 0359).
+#[test]
+fn display_shapes_of_many_instances_are_not_kept() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"enum Nest[T] { End(T), Left(Nest[Array[T]]), Right(Nest[Option[T]]) }
+fn make[T](x: T, depth: Int, path: Int) -> Nest[T] {
+  if depth == 0 { End(x) }
+  else if path % 2 == 0 { Left(make([x], depth - 1, path / 2)) }
+  else { Right(make(Some(x), depth - 1, path / 2)) }
+}
+fn main() effects { Console, State } {
+  let size = Cell.new(0)
+  let mut path = 0
+  while path < 131072 {
+    let text = make('x', 17, path).to_string()
+    size.set(size.get() + text.len())
+    if path % 10000 == 0 { println(text) }
+    path += 1
+  }
+  println(size.get())
+}
+"#;
+    fs::write(dir.join("paths.shiki"), source).unwrap();
+    let expected = success(cli(dir, &["run", "paths.shiki"]));
+    assert!(expected.contains("'x'"), "{expected}");
+    success(cli(
+        dir,
+        &["build", "paths.shiki", "--target", "js", "-o", "paths.mjs"],
+    ));
+    let js = fs::read_to_string(dir.join("paths.mjs")).unwrap();
+    assert!(js.contains("= (...p) => ({get "), "{source}");
+    let out = Command::new("node")
+        .current_dir(dir)
+        .args(["--max-old-space-size=64", "paths.mjs"])
+        .output()
+        .unwrap();
+    assert_eq!(success(out), expected);
 }
 
 /// A module built with `shiki build` and run by plain `node` forgets the

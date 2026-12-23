@@ -554,9 +554,10 @@ struct Lower<'a> {
 /// unless the shape marks its position with `"c"`: `{i}` for the items of
 /// a sequence, set or `EnumMap`, `{k, i}` for a map, `{f}` for record
 /// fields and `{v}` for payloads by variant (`"@tuple"` for a tuple). Each
-/// declaration has one function from the shapes of its type arguments, which
-/// builds the parts of an instance when a value shows them: a type such as
-/// `enum Nest[T] { More(Nest[Array[T]]) }` has no last instance.
+/// declaration has one function from the shapes of its type arguments, whose
+/// getter builds the parts of an instance each time a value shows them: a type
+/// such as `enum Nest[T] { More(Nest[Array[T]]) }` has no last instance, so
+/// keeping the instances could fill the memory.
 struct Shapes<'c> {
     checked: &'c Checked<'c>,
     /// The functions of the declarations, `$s0`, ...
@@ -680,7 +681,10 @@ impl Shapes<'_> {
             parts.push(format!("{}:[{}]", quote(tag), payload.join(",")));
         }
         let key = if fields.is_some() { "f" } else { "v" };
-        self.defs[id] = format!("declaredShape(\"{key}\", p => ({{{}}}))", parts.join(","));
+        self.defs[id] = format!(
+            "(...p) => ({{get {key}() {{ return {{{}}}; }}}})",
+            parts.join(",")
+        );
         Some(id)
     }
 }

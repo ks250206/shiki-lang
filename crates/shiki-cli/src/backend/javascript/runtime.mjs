@@ -1452,21 +1452,6 @@ const displayShapes = [];
 function shapeOf(id, build) {
   return displayShapes[id] ??= build();
 }
-// The shapes of one declaration by the shapes of its type arguments. `build`
-// gives the fields ("f") or payloads ("v") of an instance, once, when a value
-// first shows them: a polymorphically recursive type has no last instance.
-function declaredShape(key, build) {
-  const made = new Map();
-  return (...args) => {
-    let node = made;
-    for (const x of args) {
-      if (!node.has(x)) node.set(x, new Map());
-      node = node.get(x);
-    }
-    let parts;
-    return node.shape ??= { get [key]() { return parts ??= build(args); } };
-  };
-}
 // A string or char inside a structure prints as a quoted literal with the
 // escapes of value::write_quoted (ADR 0121). Both are JavaScript strings:
 // the static shape marks the chars with "c", and a string is the default.
@@ -1597,8 +1582,8 @@ function showValue(out, value, shape) {
   if (value.tag) {
     // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
     const key = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1), name = variantName(key);
-    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], shape?.v?.[key]?.[0]);
     const fields = shape?.v?.[key || "@tuple"];
+    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], fields?.[0]);
     out.push(name);
     if (!value.fields.length) return;
     out.push("(");
@@ -1611,23 +1596,25 @@ function showValue(out, value, shape) {
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
     if (exactKind(value)) return out.push(value.fields.canonical);
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
+    // The getter of a shape builds its parts anew: read it once.
+    const parts = shape?.f;
     // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
     if (keys.length === 1 && keys[0] === "@inner") {
       out.push(name + "(");
-      showNested(out, value.fields["@inner"], shape?.f?.["@inner"]);
+      showNested(out, value.fields["@inner"], parts?.["@inner"]);
       return out.push(")");
     }
     if (!keys.length) return out.push(name + " {}");
     // A tuple struct shows as its constructor call: `P(1, 2)` (#216).
     if ("0" in value.fields) {
       out.push(name + "(");
-      showItems(out, keys, (_, i) => showNested(out, value.fields[i], shape?.f?.[i]));
+      showItems(out, keys, (_, i) => showNested(out, value.fields[i], parts?.[i]));
       return out.push(")");
     }
     out.push(name + " { ");
     showItems(out, keys.sort(compare), k => {
       out.push(k + ": ");
-      showNested(out, value.fields[k], shape?.f?.[k]);
+      showNested(out, value.fields[k], parts?.[k]);
     });
     return out.push(" }");
   }
