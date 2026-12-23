@@ -77,9 +77,10 @@ fn a_component_keeps_only_the_imports_with_a_caller() {
     let dir = fixture();
     for component in build(dir.path(), &["--wit", "wit"]) {
         let names = imports(&component);
-        assert_eq!(names.len(), 20, "{names:?}");
+        assert_eq!(names.len(), 21, "{names:?}");
         for name in [
             "echo-char",
+            "wit-types",
             "tools#flip",
             "acme:app/rates@1.0.0#half",
             "acme:app/signed@1.0.0#echo-s8",
@@ -179,6 +180,26 @@ fn a_call_needs_the_effect_and_the_types_of_the_wit() {
             "pub fn run(x: U32) -> U32 effects { Unsafe } { math.add(x, 1i16) }".into(),
             "SHK-T001",
             "{ math.add",
+        ),
+        // A closure and a reference to the function keep the effect.
+        (
+            "fn call(f: fn(U32) -> U64, x: U32) -> U64 { f(x) }
+pub fn run(x: U32) -> U64 { call(fn(y: U32) { math.add(y, 1i16) }, x) }"
+                .into(),
+            "SHK-E001",
+            "math.add",
+        ),
+        (
+            "fn call(f: fn() -> Unit) -> U64 { f()\n 1u64 }
+pub fn run(x: U32) -> U64 { call(world.tick) }"
+                .into(),
+            "SHK-E001",
+            "world.tick",
+        ),
+        (
+            "pub fn run(x: U32) -> U64 { let f = world.tick\n f()\n 1u64 }".into(),
+            "SHK-E001",
+            "f()\n 1u64",
         ),
     ] {
         let source = program(&source);
@@ -442,6 +463,171 @@ pub fn add(a: U32, b: I16) -> U64 effects { Unsafe } { panic(\"import\") }
         format!(
             "{file}: error[SHK-B001]: this file is stale: it differs from the module 'wit.acme.app.math' that the WIT generates; delete it or generate it again\n"
         )
+    );
+}
+
+/// Build a package `app` with the dependency `help` on every route.
+fn builds(dir: &Path, alias: &str, files: &[(&str, &str)]) -> Vec<Result<Vec<u8>, String>> {
+    let manifest = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    };
+    let app = manifest("app") + &format!("[dependencies]\n{alias} = {{ path = \"../help\" }}\n");
+    let manifests = [
+        ("app/shiki.toml", app.as_str()),
+        ("help/shiki.toml", &manifest("help")),
+    ];
+    write(dir, &manifests);
+    write(dir, files);
+    let output = dir.join("app/out.wasm");
+    let build = |(flags, stage): (Vec<&str>, Option<PathBuf>)| {
+        let _ = fs::remove_file(&output);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        command
+            .current_dir(dir.join("app"))
+            .args(["build", ".", "--target", "component", "--wit", "app.wit"])
+            .args(["-o", "out.wasm"])
+            .args(&flags)
+            .env("SHIKI_CACHE_DIR", dir.join("cache"))
+            .env_remove("SHIKI_STAGE2_BIN");
+        if let Some(stage) = &stage {
+            command.env("SHIKI_STAGE2_BIN", stage);
+        }
+        let out = command.output().unwrap();
+        if out.status.success() {
+            return Ok(fs::read(&output).unwrap());
+        }
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!output.exists());
+        // The start of an absolute path depends on the platform.
+        let text = String::from_utf8(out.stderr).unwrap().replace('\\', "/");
+        let start = text.find("/src/").map_or(0, |at| at + "/src/".len());
+        Err(text[start..].to_owned())
+    };
+    routes().into_iter().map(build).collect()
+}
+
+/// The components of [`builds`], or the one error that all routes report.
+fn package(dir: &Path, alias: &str, files: &[(&str, &str)]) -> Result<Vec<Vec<u8>>, String> {
+    let results = builds(dir, alias, files);
+    if let Err(first) = &results[0] {
+        assert!(results.iter().all(|r| r == &results[0]), "{results:?}");
+        return Err(first.clone());
+    }
+    results.into_iter().collect()
+}
+
+const RATES: &str =
+    "package a:b; interface rates { type percent = u8; half: func(p: percent) -> percent; }
+world w { import rates; export run: func(x: u8) -> u8; }";
+const HALF: &str = "import wit.a.b.rates
+import wit_types
+pub fn run(x: U8) -> U8 effects { Unsafe } {
+  match wit_types.Percent.try_from(x) { Ok(p) => rates.half(p).value(), Err(_) => 0u8 }
+}
+";
+const REPLACED: &str = "wit_types.shiki: error[SHK-B001]: this file refines the types of WIT imports, but the program has another module 'wit_types'; rename that dependency or module\n";
+
+/// Another module must never supply a weaker rule than the inspected one.
+#[test]
+fn a_dependency_cannot_replace_the_refinements() {
+    let own = "pub newtype Percent = U8 where self <= 100u8\n";
+    let weak = "pub newtype Percent = U8 where self <= 200u8\n";
+    let direct = "import wit.a.b.rates\npub fn run(x: U8) -> U8 effects { Unsafe } { 0u8 }\n";
+    for entry in [HALF, direct] {
+        let dir = tempdir().unwrap();
+        let files = [
+            ("app/app.wit", RATES),
+            ("app/src/lib.shiki", entry),
+            ("app/src/wit_types.shiki", own),
+            ("help/src/lib.shiki", weak),
+        ];
+        assert_eq!(
+            package(dir.path(), "wit_types", &files).unwrap_err(),
+            REPLACED
+        );
+        // Another alias is no conflict.
+        package(dir.path(), "help", &files).unwrap();
+        // Without a file of the program, nothing is refined.
+        if entry == direct {
+            fs::remove_file(dir.path().join("app/src/wit_types.shiki")).unwrap();
+            package(dir.path(), "wit_types", &files[..2]).unwrap();
+        }
+    }
+}
+
+/// Like the alias, but the dependency only has a module with this name.
+#[test]
+fn a_module_of_a_dependency_cannot_replace_the_refinements() {
+    let dir = tempdir().unwrap();
+    let entry = format!("import help\n{HALF}");
+    let files = [
+        ("app/app.wit", RATES),
+        ("app/src/lib.shiki", &entry),
+        (
+            "app/src/wit_types.shiki",
+            "pub newtype Percent = U8 where self <= 100u8\n",
+        ),
+        (
+            "help/src/wit_types.shiki",
+            "pub newtype Percent = U8 where self <= 200u8\n",
+        ),
+        (
+            "help/src/lib.shiki",
+            "import wit_types\npub fn f(p: wit_types.Percent) -> U8 { p.value() }\n",
+        ),
+    ];
+    for result in builds(dir.path(), "help", &files) {
+        let error = result.unwrap_err();
+        // Stage 2 already refuses two files for one module when it loads them.
+        assert!(
+            error == REPLACED || error.contains("ambiguous module wit_types"),
+            "{error}"
+        );
+    }
+}
+
+/// `wit` is only reserved without the name of a package before it.
+#[test]
+fn a_dependency_can_have_its_own_wit_modules() {
+    let dir = tempdir().unwrap();
+    let files = [
+        (
+            "app/app.wit",
+            "package a:b; world w { import tick: func(); export run: func() -> s64; }",
+        ),
+        (
+            "app/src/lib.shiki",
+            "import help.wit.util
+import help.wit.world as other
+import wit.world
+pub fn run() -> Int effects { Unsafe } {
+  world.tick()
+  util.one() + other.tick()
+}
+",
+        ),
+        ("help/src/lib.shiki", "pub fn unused() {}\n"),
+        (
+            "help/src/wit/util.shiki",
+            "module wit.util\npub fn one() -> Int { 1 }\n",
+        ),
+        // The same path as the generated module inside its package.
+        (
+            "help/src/wit/world.shiki",
+            "module wit.world\npub fn tick() -> Int { 2 }\n",
+        ),
+    ];
+    for component in package(dir.path(), "help", &files).unwrap() {
+        assert_eq!(imports(&component), ["tick"]);
+    }
+    // Without the name, a dependency also means the contract.
+    let util = [(
+        "help/src/wit/util.shiki",
+        "module wit.util\nimport wit.other\npub fn one() -> Int { 1 }\n",
+    )];
+    assert_eq!(
+        package(dir.path(), "help", &util).unwrap_err(),
+        "wit/util.shiki:2:12: error[SHK-I002]: cannot import 'wit.other': WIT world 'a:b/w' has no such import; expected 'wit.world'\n"
     );
 }
 

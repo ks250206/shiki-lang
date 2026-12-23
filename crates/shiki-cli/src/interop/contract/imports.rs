@@ -19,6 +19,10 @@ use wit_parser::{Type, abi::AbiVariant};
 pub const PREFIX: &str = "wit.";
 /// The optional module that refines named types of imported interfaces.
 const REFINED: &str = "wit_types";
+/// Its name in a generated module. No WIT name gives `__`, so it differs from
+/// every function there, such as `wit-types`. It does not begin with `_`,
+/// because the compiler does not resolve a type behind such an alias.
+const ALIAS: &str = "shiki__wit_types";
 
 /// The Shiki module of every imported item, also of interfaces without
 /// functions, which have no source.
@@ -178,13 +182,57 @@ fn place(root: &Path, file: &str) -> PathBuf {
     path
 }
 
+/// The `wit_types` module of the root package.
+pub struct Refinements {
+    path: PathBuf,
+    text: String,
+}
+
+impl Refinements {
+    /// Both frontends find a module by the path of its import. A dependency
+    /// with the alias `wit_types`, or a module of a dependency with that name,
+    /// could therefore replace the refinements without a message. `files` are
+    /// the same as in [`check`].
+    pub fn check(
+        &self,
+        sources: &BTreeMap<String, String>,
+        files: &[(&str, &str)],
+    ) -> Option<Problem> {
+        let import = format!("import {REFINED} as {ALIAS}\n");
+        let refined = |key: &str| sources.get(key).is_some_and(|s| s.contains(&import));
+        if !files.iter().any(|(key, _)| refined(key)) {
+            return None;
+        }
+        // The key of a dependency's module also has its name in the package.
+        let mut found = files
+            .iter()
+            .filter(|(key, _)| key.split('\0').next() == Some(REFINED));
+        let own = |(key, text): &(&str, &str)| *key == REFINED && *text == self.text;
+        // The frontend reports a missing module.
+        let first = found.next()?;
+        if own(first) && found.next().is_none() {
+            return None;
+        }
+        Some(Problem::wit(
+            Some(self.path.display().to_string()),
+            format!(
+                "this file refines the types of WIT imports, but the program has another module '{REFINED}'; rename that dependency or module"
+            ),
+        ))
+    }
+}
+
+type Declared = BTreeMap<String, Option<Problem>>;
+/// The text of every module, and the refinements that it can refer to.
+type Generated = (BTreeMap<String, String>, Option<Refinements>);
+
 /// The types that `wit_types.shiki` declares, each with an error if it is
 /// private.
-fn refinements(root: &Path) -> Result<BTreeMap<String, Option<Problem>>, Vec<Problem>> {
+fn refinements(root: &Path) -> Result<Option<(Refinements, Declared)>, Vec<Problem>> {
     let path = place(root, &format!("{REFINED}.shiki"));
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(vec![Problem::file(&path, &e)]),
     };
     // The frontend reports a syntax error.
@@ -209,7 +257,7 @@ fn refinements(root: &Path) -> Result<BTreeMap<String, Option<Problem>>, Vec<Pro
         });
         types.insert(name_text, private);
     }
-    Ok(types)
+    Ok(Some((Refinements { path, text }, types)))
 }
 
 fn declares(schema: &Schema, item: &Item, name: &str) -> bool {
@@ -222,13 +270,15 @@ pub fn sources(
     schema: &Schema,
     modules: &BTreeMap<Item, String>,
     root: &Path,
-) -> Result<BTreeMap<String, String>, Vec<Problem>> {
+) -> Result<Generated, Vec<Problem>> {
     let mut sources = BTreeMap::new();
-    let mut refined = if rows(schema).next().is_some() {
+    let found = if rows(schema).next().is_some() {
         refinements(root)?
     } else {
-        BTreeMap::new()
+        None
     };
+    let (own, mut refined) = found.unzip();
+    let refined = refined.get_or_insert_default();
     let mut problems = Vec::new();
     for (item, module) in modules {
         let mut aliases = BTreeSet::new();
@@ -282,9 +332,9 @@ pub fn sources(
             schema.world
         );
         if !aliases.is_empty() {
-            writeln!(text, "import {REFINED}\n").unwrap();
+            writeln!(text, "import {REFINED} as {ALIAS}\n").unwrap();
             for name in &aliases {
-                writeln!(text, "pub type {name} = {REFINED}.{name}").unwrap();
+                writeln!(text, "pub type {name} = {ALIAS}.{name}").unwrap();
             }
             text.push('\n');
         }
@@ -293,7 +343,7 @@ pub fn sources(
         sources.insert(module.clone(), text);
     }
     if problems.is_empty() {
-        Ok(sources)
+        Ok((sources, own))
     } else {
         Err(problems)
     }

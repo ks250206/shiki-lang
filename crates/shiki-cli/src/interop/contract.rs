@@ -303,6 +303,8 @@ pub struct Contract {
     /// have functions.
     imported: BTreeMap<Item, String>,
     sources: BTreeMap<String, String>,
+    /// The `wit_types` module that `sources` refer to.
+    refinements: Option<imports::Refinements>,
     /// Every WIT file that was read, without symbolic links.
     inputs: Vec<PathBuf>,
 }
@@ -325,7 +327,7 @@ impl Contract {
         }
         let modules = schema.modules(Direction::Export).map_err(resolved)?;
         let imported = imports::modules(&schema).map_err(resolved)?;
-        let sources = imports::sources(&schema, &imported, packages)?;
+        let (sources, refinements) = imports::sources(&schema, &imported, packages)?;
         let root = Path::new(path);
         let directory = root.is_dir();
         let inputs = schema.files.iter().map(|file| {
@@ -343,6 +345,7 @@ impl Contract {
             modules,
             imported,
             sources,
+            refinements,
             inputs,
         })
     }
@@ -353,9 +356,13 @@ impl Contract {
         &self.sources
     }
 
-    /// Report every import of a module that the world does not have.
+    /// Report every import of a module that the world does not have, and a
+    /// `wit_types` module that is not the one of the program.
     pub fn check(&self, files: &[(&str, &str)]) -> Result<(), Vec<Problem>> {
-        let problems = imports::check(&self.schema, &self.imported, &self.sources, files);
+        let mut problems = imports::check(&self.schema, &self.imported, &self.sources, files);
+        if let Some(refinements) = &self.refinements {
+            problems.extend(refinements.check(&self.sources, files));
+        }
         if problems.is_empty() {
             Ok(())
         } else {

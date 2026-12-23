@@ -180,7 +180,8 @@ without knowing about WIT. `shiki wit-bindings` gains a mode that writes the
 same files under `wit/` for the editor and `shiki check`. During a build, a
 file already at such a path must equal the generated text, otherwise the
 build stops and says it is stale. Any other local module under `wit` is
-rejected with `--wit`.
+rejected with `--wit`. A path with the name of a dependency, such as
+`help.wit.util`, is no such module and leads to the file of the dependency.
 
 **Exports.** World-level functions are `pub fn` declarations of the entry
 module. An exported interface is implemented by a module that the entry
@@ -317,6 +318,9 @@ results, at any depth, and also values that the caller claims are valid.
   generated module then declares an alias to that type. The unrefined shape
   must match. An alias of a scalar such as `type percent = u8` has no row of
   its own, so the name of its original definition selects the type (#675).
+  The rules must come from the file that the build inspected. A dependency
+  with the alias `wit_types`, or a second module with that name, is an error,
+  because it could supply a weaker rule.
 * The value is lifted completely, then the generated `Name@try_from` runs
   for inner types before outer types. The user body never sees an unchecked
   value.

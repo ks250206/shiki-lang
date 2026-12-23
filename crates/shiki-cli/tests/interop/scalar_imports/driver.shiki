@@ -25,4 +25,5 @@ pub fn halved(p: U8) -> U8 effects { Unsafe } {
     Err(_) => 255u8,
   }
 }
+pub fn capped() -> U8 effects { Unsafe } { host.wit_types().value() }
 pub fn safe() -> Bool { true }

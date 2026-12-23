@@ -219,13 +219,16 @@ impl Project {
         out
     }
 
-    /// The generated modules, if `module` can only be one of them.
-    fn generated(&self, module: &str) -> Option<&BTreeMap<String, String>> {
-        self.generated.get().filter(|_| module.starts_with("wit."))
+    /// The generated modules, if `module` of `package` can only be one of them.
+    /// They belong to the root package. `import help.wit.util` still leads to
+    /// a file of the dependency `help`.
+    fn generated(&self, package: usize, module: &str) -> Option<&BTreeMap<String, String>> {
+        let generated = self.generated.get();
+        generated.filter(|_| package == 0 && module.starts_with("wit."))
     }
 
     fn module_file(&self, package: usize, module: &str) -> PathBuf {
-        if self.generated(module).is_some() {
+        if self.generated(package, module).is_some() {
             return PathBuf::from(module.replace('.', "/")).with_extension("shiki");
         }
         self.packages[package]
@@ -240,7 +243,7 @@ impl Project {
         module: &str,
         fallback: impl FnOnce() -> io::Result<String>,
     ) -> io::Result<String> {
-        if let Some(generated) = self.generated(module) {
+        if let Some(generated) = self.generated(package, module) {
             let source = generated.get(module).cloned();
             return source.ok_or_else(|| io::ErrorKind::NotFound.into());
         }
@@ -295,7 +298,8 @@ impl Project {
     }
 
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {
-        if self.generated(import).is_some() {
+        // Every package names them without a prefix.
+        if self.generated(0, import).is_some() {
             return (0, import.into());
         }
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
@@ -2378,7 +2382,7 @@ fn load_snapshot(
                 let (id, module) = project.resolve(from, &name);
                 // The contract reports an import that it does not have.
                 if project
-                    .generated(&module)
+                    .generated(id, &module)
                     .is_some_and(|generated| !generated.contains_key(&module))
                 {
                     return None;

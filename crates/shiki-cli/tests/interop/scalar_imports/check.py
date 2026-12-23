@@ -18,7 +18,7 @@ component = Component(engine, data)
 # The encoder keeps only the interfaces and functions with a caller.
 APP = "acme:app/%s@1.0.0"
 names = set(component.type.imports(engine))
-world = {"echo-f32", "echo-f64", "echo-bool", "echo-char", "tick", "seed", "every", "sixteen"}
+world = {"echo-f32", "echo-f64", "echo-bool", "echo-char", "tick", "seed", "every", "sixteen", "wit-types"}
 assert names == world | {APP % "unsigned", APP % "signed", APP % "rates", "tools",
                          "acme:clock/now@1.0.0", "acme:clock/now@2.0.0"}, names
 
@@ -130,13 +130,15 @@ check(DRIVER + "safe", [], [], True)
 # ADR 0364, section 3. A refined type is checked in both directions.
 check(DRIVER + "halved", [100], [50], 50)
 check(DRIVER + "halved", [101], [], 255)
-answers[:] = [101]
-refused(call, DRIVER + "halved", 100)
-refused(call, DRIVER + "safe")
+check(DRIVER + "capped", [], [100], 100)
+for path, args in (("halved", [100]), ("capped", [])):
+    answers[:] = [101]
+    refused(call, DRIVER + path, *args)
+    refused(call, DRIVER + "safe")
+    store, instance = start()
 
 # A host that calls the same instance again gets an error, and an error of an
 # import that the host does not handle ends the instance.
-store, instance = start()
 errors = []
 
 

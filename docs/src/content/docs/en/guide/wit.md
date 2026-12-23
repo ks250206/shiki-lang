@@ -178,7 +178,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 
 - **Effects**: Every call needs the effect `Unsafe`, because Shiki cannot check what the host does.
 - **Types**: Parameters and results can be integers of 8 to 64 bits, `f32`, `f64`, `bool` and `char`. A function can take up to 16 parameters. Any other type in an imported function is an error, even if the program does not call the function ([#677](https://github.com/ks250206/shiki-lang/issues/677), `resource`: [#679](https://github.com/ks250206/shiki-lang/issues/679)).
-- **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps.
+- **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps. No dependency can then have the alias `wit_types` or a module with this name that the program uses: the build stops with an error.
 - **Failures**: A call has no `Result` of its own. If the host function fails, or calls the same component instance again, the component traps and cannot be used afterwards.
 - **Unused imports**: The component only imports the functions that the program can call.
 - **WASI**: `wasi:*` interfaces cannot be called this way ([#680](https://github.com/ks250206/shiki-lang/issues/680)).

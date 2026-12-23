@@ -27,6 +27,7 @@ interface driver {
   both: func() -> s64;
   inline: func(x: s32) -> s32;
   halved: func(p: u8) -> u8;
+  capped: func() -> u8;
   safe: func() -> bool;
 }
 
@@ -44,6 +45,9 @@ world service {
   import seed: func() -> u64;
   import every: func(a: u8, b: u16, c: u32, d: u64, e: s8, f: s16, g: s32, h: s64, i: f32, j: f64, k: bool, l: char) -> bool;
   import sixteen: func(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8, m: u8, n: u8, o: u8, p: u8) -> s64;
+  // Its Shiki name is that of the module with the refinements.
+  type percent = u8;
+  import wit-types: func() -> percent;
   import never-called: func(x: u8);
   import tools: interface { flip: func(x: s32) -> s32; }
 

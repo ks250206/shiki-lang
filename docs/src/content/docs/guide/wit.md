@@ -178,7 +178,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 
 - **効果**: ホストの動作は Shiki では検査できないため、呼び出しには必ず `Unsafe` が必要です。
 - **型**: 引数と戻り値に使えるのは、8〜64ビットの整数、`f32`、`f64`、`bool`、`char` です。引数は16個までです。それ以外の型を使う関数が `import` にあると、呼び出していなくてもエラーになります（[#677](https://github.com/ks250206/shiki-lang/issues/677)、`resource` は [#679](https://github.com/ks250206/shiki-lang/issues/679)）。
-- **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。
+- **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。この場合、依存パッケージの別名や、プログラムが使う依存パッケージのモジュール名に `wit_types` は使えず、ビルドはエラーで止まります。
 - **失敗**: 呼び出しの結果は `Result` で包まれません。ホストの関数が失敗したときや、ホストが同じインスタンスを呼び返したときはトラップし、そのインスタンスは以後使えなくなります。
 - **使わない import**: 完成したコンポーネントが `import` するのは、プログラムから呼ばれる関数だけです。
 - **WASI**: `wasi:*` の interface は、この方法では呼び出せません（[#680](https://github.com/ks250206/shiki-lang/issues/680)）。
