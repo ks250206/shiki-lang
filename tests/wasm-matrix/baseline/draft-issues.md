@@ -75,7 +75,7 @@ fn main() effects { Console } {
 
 ## 4. Stage 2 の検査器を Stage 0 に合わせる
 
-- **キー** `stage2-checker-parity` ・ 優先度の案 P1 ・ 未達 75 件
+- **キー** `stage2-checker-parity` ・ 優先度の案 P1 ・ 未達 96 件
 
 Stage 2 が受理してしまう不正なプログラム（`shiki check --frontend stage0` は拒否する）：
 
@@ -100,6 +100,17 @@ Stage 2 が受理し、`build` の中で Stage 0 だけが拒否するプログ�
 利用者には正しい診断が出るが、既定の `shiki check` はこれらを受理し、経路の記録も残らない。#653 で Stage 0 への
 引き渡しをやめると、誤ったプログラムがそのまま生成される。
 
+Stage 2 も拒否するが、診断が Stage 0 と異なるプログラム（7 例、21 件）。`shiki` の中では Stage 0 に引き渡されるため、
+Stage 0 の診断に置き換わって見える。単独の Stage 2 で検査すると違いが分かる：
+
+| 入力 | Stage 2 | Stage 0 |
+| --- | --- | --- |
+| `alias_shadowed.shiki` | `SHK-T001`、短い文言 | `SHK-T001`、別名の隠蔽を説明する |
+| `error-type.shiki`、`try_without_from.shiki` | `SHK-T001: expected …, found Bool` | `SHK-T001: '?' cannot convert the error …` |
+| `iterator_index.shiki` | `SHK-T001: operator '[]' is not defined …` | `SHK-T001: indexing is not defined …; use .nth(i) …` |
+| `quantity_args.shiki`、`tensor_args.shiki` | `SHK-N001: unknown type …` | `SHK-T002: wrong number of type arguments …` |
+| `rpc_result.shiki` | `SHK-E002: expected a direct async call` | `SHK-T001: expected String, found Int` |
+
 診断が異なるもの：`hole.shiki`（`SHK-H001` のはずが `SHK-P001`）、`unknown_label.shiki`（`SHK-T005` の位置と文言）。
 
 Stage 2 が拒否する正しいプログラム：
@@ -111,7 +122,7 @@ Stage 2 が拒否する正しいプログラム：
 | `examples/reexports/main.shiki` | `unknown name 'shapes.Dir'` |
 
 - **影響** 出力先に関係なく、Native Core でも同じ拒否が起きる。
-- **完了条件** `tests/compile-fail/` の全例が、Stage 2 の全出力先で同じコードと位置になる。上の 3 例を受理する。
+- **完了条件** `tests/compile-fail/` の全例が、単独の Stage 2 で Stage 0 と同じコード、文言、位置になる。上の 3 例を受理する。
 
 ## 5. wasm-gc で複合値の順序と等値を生成する
 
