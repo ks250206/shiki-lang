@@ -111,7 +111,7 @@ fn enqueue(jobs: Array[Job], source: Int, values: Array[Ty], rows: Array[types.R
 }
 
 pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
-  if f.asynchronous && !p.table.bootstrap && !p.table.native_user {
+  if f.asynchronous && !p.table.bootstrap && !p.table.native_user && !shapes.hosted(p.table) {
     return Err(hir.reject(at, "effects"))
   }
   // An async function can await a synchronization primitive without

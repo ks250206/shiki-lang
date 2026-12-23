@@ -153,6 +153,9 @@ pub fn host_stream(ids: Map[String, Int]) -> Option[ir.Ty] {
   }
 }
 
+// ADR 0364. Whether this is a component library whose WIT world imports WASI.
+pub fn hosted(table: Table) -> Bool { table.library && table.wasi }
+
 pub fn imports(table: Table) -> Array[(String, String)] {
   if table.native_user {
     return user_operations()
@@ -177,7 +180,7 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   for label in r.labels {
     // ADR 0364. A typed component import is an ordinary call to its stub.
     if table.library && label == "Unsafe" { continue }
-    if table.bootstrap || table.native_user {
+    if table.bootstrap || table.native_user || hosted(table) {
       // The operations of a language model are network operations.
       if label == "Async" || label == "LLM" && table.native_user { continue }
       if label == "Unsafe" && table.native_user {
@@ -387,7 +390,8 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   }
   // The handles of the host provider are opaque to Core.
   let handle = if name == "@Mutex" { "Mutex" } else { name }
-  if table.bootstrap && ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle) {
+  // A hosted library rejects each use of them at its position.
+  if (table.bootstrap || hosted(table)) && ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle) {
     let plain = name == "Mutex" || name == "Semaphore"
     let params = if plain { [] } else { [generated("T")] }
     let fs = if plain { [] } else { [field("value", 0)] }
@@ -404,7 +408,7 @@ pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, wasi: Bool, g
   }
   let mut table = Table { library, native_user: false, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
   let mut operations: Map[String, Int] = Map.new()
-  if bootstrap {
+  if bootstrap || hosted(table) {
     for (_, name) in imports(table) { operations = operations.insert(name, operations.len() + 3) }
   }
   for home in order {

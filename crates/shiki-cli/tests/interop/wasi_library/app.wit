@@ -1,0 +1,34 @@
+package a:b;
+
+interface notes {
+  join: func(parts: list<string>, sep: string) -> string;
+}
+
+world full {
+  include quiet;
+  import notes;
+  export mix: func(parts: list<string>, path: string) -> result<list<string>, string>;
+}
+
+// Everything that a host without own functions can run.
+world quiet {
+  import wasi:clocks/wall-clock@0.2.6;
+  import wasi:clocks/monotonic-clock@0.2.6;
+  import wasi:random/random@0.2.6;
+  import wasi:filesystem/preopens@0.2.6;
+  import wasi:http/outgoing-handler@0.2.6;
+  export now: func() -> result<s64, string>;
+  export tick: func() -> result<s64, string>;
+  export roll: func(n: s64) -> result<list<s64>, string>;
+  export uuid: func() -> result<string, string>;
+  export copy: func(source: string, to: string) -> result<s64, string>;
+  export read: func(path: string) -> result<string, string>;
+  export listing: func(path: string) -> result<list<string>, string>;
+  export measure: func(path: string) -> result<s64, string>;
+  export create: func(path: string, texts: list<string>, close: bool) -> result<_, string>;
+  export change: func(path: string) -> result<bool, string>;
+  export fetch: func(authority: string, path: string) -> result<tuple<s64, s64, s64>, string>;
+  export send: func(authority: string, size: s64) -> result<tuple<s64, s64, s64>, string>;
+  export big: func(parts: list<string>, n: s64) -> result<list<string>, string>;
+  export plain: func(text: string) -> string;
+}

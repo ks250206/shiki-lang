@@ -44,6 +44,32 @@ pub fn unavailable(name: String) -> String {
   }
 }
 
+// ADR 0364. The WASI interfaces of an operation that a component library can
+// use. Empty if the library cannot use it. They come from the WIT world, and
+// importing one also imports the interfaces whose types it uses.
+pub fn interfaces(name: String) -> Array[String] {
+  match name {
+    "Clock.now_millis" => ["wasi:clocks/wall-clock"],
+    "Clock.monotonic_nanos" => ["wasi:clocks/monotonic-clock"],
+    "Random.bytes" | "Uuid.v4" => ["wasi:random/random"],
+    "Http.get" | "Http.post" | "Http.request" => ["wasi:http/outgoing-handler", "wasi:http/types"],
+    // A library has no standard streams, and no process whose end removes a
+    // temporary entry.
+    "Io.stdin" | "Io.stdout" | "Io.stderr" | "Fs.create_temp_dir" | "Fs.create_temp_file" | "Fs.remove_temp" => [],
+    _ if OPERATIONS.contains(name) && (name.starts_with("Fs.") || name.starts_with("Io.")) => ["wasi:filesystem/preopens", "wasi:filesystem/types"],
+    _ => [],
+  }
+}
+
+// SOURCE for a component library. Its scratch area is a frame of the arena
+// whose base is word 136, and the policy is known when it is built.
+pub fn library(limit: Int, unified: Bool) -> String {
+  let start = SOURCE.split_once("fn settings() -> Settings effects { Async } {\n").unwrap()
+  let rest = start.1.split_once("\n}\n").unwrap().1
+  let settings = "fn settings() -> Settings effects { Async } {\n  Settings { limit: " + limit.to_string() + ", wait: 10000, unified: " + unified.to_string() + ", temp: None, platform: false, plain: false, keys: [], values: [] }\n}\n"
+  (start.0 + settings + rest).replace("const SCRATCH: Int = 128\nconst NAME: Int = 192\n", "").replace("SCRATCH", "load32(136)").replace("NAME", "(load32(136) + 64)")
+}
+
 // The function of SOURCE for an operation: `Fs.read_text` is `fs_read_text`.
 pub fn entry(name: String) -> String {
   match name.split_once(".") {

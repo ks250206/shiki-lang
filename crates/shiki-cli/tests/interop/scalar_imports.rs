@@ -249,7 +249,7 @@ world bare { export api; }
     error(
         "wit.wasi.clocks.monotonic_clock",
         "app",
-        "WASI interfaces are not callable modules; use a standard operation such as Clock or Random (#680)",
+        "WASI interfaces are not callable modules; use a standard operation such as Clock.now_millis or Clock.monotonic_nanos",
     );
     error(
         "wit.world",
@@ -381,13 +381,10 @@ world w { import wasi:clocks/wall@0.2.0; import timer; export run: func(); }
         ("app.shiki", "pub fn run() {}\n"),
     ];
     let text = case(&files, &["--wit", "wit"]);
-    for message in [
-        "unsupported WIT import wasi:clocks/wall@0.2.0#now: WASI interfaces supply standard operations and are not callable (#680)",
-        "unsupported WIT import a:b/timer#wait: parameter 'until' has the type 'instant' of wasi:clocks/wall@0.2.0, which only standard operations can use (#680)",
-    ] {
-        assert!(text.contains(message), "{text}");
-    }
-    assert_eq!(text.lines().count(), 2, "{text}");
+    // Its import alone is allowed. `wasi_library.rs` has the operations.
+    let message = "unsupported WIT import a:b/timer#wait: parameter 'until' has the type 'instant' of wasi:clocks/wall@0.2.0, which only standard operations can use (#680)";
+    assert!(text.contains(message), "{text}");
+    assert_eq!(text.lines().count(), 1, "{text}");
 }
 
 /// Section 3. `wit_types` can refine a named scalar, and nothing else.

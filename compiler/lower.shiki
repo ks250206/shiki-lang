@@ -3647,6 +3647,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       }
     }
   }
+  if shapes.hosted(cx.p.table) && n.text.contains(".") {
+    supplied(cx, at, n.text)?
+  }
   Err(hir.reject(at, "call " + n.text))
 }
 
@@ -4662,7 +4665,7 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
   }
   let n = match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => n,
-    Syntax.Expr(ExprKind.Method(n)) if cx.p.table.native_user => {
+    Syntax.Expr(ExprKind.Method(n)) if cx.p.table.native_user || shapes.hosted(cx.p.table) => {
       let receiver = inferred(cx, async_sm.values(cx.arena, id)[0])?
       if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
         for slot in cx.p.slots[tr] {
@@ -4719,6 +4722,53 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
     return hosted(cx, s, id, n.text, vs, ty, at)
   }
   perform(cx, s, at, n.text, vs, ty)
+}
+
+// ADR 0364, section 4. A component library has no scheduler: each `await`
+// must finish before the next expression runs.
+fn confined(at: ir.Span, what: String) -> Problem {
+  let rule = "an export of a WIT world can only await a permitted standard operation or a call of an async fn"
+  Problem { message: what + " is not available in a component library; " + rule, ..hir.reject(at, "") }
+}
+
+// Whether the world supplies a standard operation.
+fn supplied(cx: Context, at: ir.Span, name: String) -> Result[Unit, Problem] {
+  let needed = wasi_host.interfaces(name)
+  if needed.is_empty() {
+    return Err(confined(at, name))
+  }
+  for interface in needed {
+    if !cx.p.interfaces.contains(interface) {
+      return Err(Problem { message: name + " needs the WASI interface " + interface + ", which the WIT world does not import", ..hir.reject(at, "") })
+    }
+  }
+  Ok(())
+}
+
+fn library_await(cx: Context, initial: State, id: Int, child: Int) -> Out {
+  let at = site(cx, child)
+  match cx.arena[child].kind {
+    Syntax.Expr(ExprKind.Call(n)) => {
+      if let Some(source) = callee(cx, n) {
+        if async_sm.is_generator(cx.p.functions[source]) {
+          return Err(confined(at, "the generator " + n.text))
+        }
+      } else if lookup(cx, initial, n).is_ok() {
+        return Err(confined(at, "await of the function value " + n.text))
+      } else { supplied(cx, at, n.text)? }
+    },
+    Syntax.Expr(ExprKind.Method(n)) => {
+      let direct = match method_index(cx, initial, child, n, at) {
+        Some((next, index)) => cx.p.functions[next.jobs[index].source].asynchronous,
+        None => false,
+      }
+      if !direct {
+        return Err(confined(at, "await of the method " + n.text))
+      }
+    },
+    _ => return Err(confined(at, "await of this expression")),
+  }
+  await_direct(cx, initial, child, "", inferred(cx, id)?, site(cx, id))
 }
 
 fn wasi_reject(at: ir.Span, feature: String) -> Problem {
@@ -5896,6 +5946,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   }
   match k {
     ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.native_user) => return awaited(cx, initial, id, c[0]),
+    ExprKind.Unary("await") if shapes.hosted(cx.p.table) => return library_await(cx, initial, id, c[0]),
+    ExprKind.Unary("yield") | ExprKind.Closure(_, _, _, _, true, _) if shapes.hosted(cx.p.table) => {
+      return Err(confined(at, match k { ExprKind.Unary(_) => "a generator", _ => "an async closure" }))
+    },
     ExprKind.Unary("yield") if initial.coroutine => {
       let co = match cx.co { Some(co) => co, None => return Err(coro_reject(at, "yield")) }
       let s = yield_point(cx, co, initial, id, c[0])?
@@ -6558,7 +6612,7 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
       operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
     }
   }
-  if p.table.bootstrap || p.table.native_user {
+  if p.table.bootstrap || p.table.native_user || shapes.hosted(p.table) {
     for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
   }
   if p.table.native_user {

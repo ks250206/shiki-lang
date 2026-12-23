@@ -6,6 +6,7 @@ use shiki_interpreter::wit_schema::{
     Direction, FunctionRow, Item, Key, Kind, Limits, Schema, TypeRef, TypeRow,
 };
 use std::{collections::BTreeMap, fmt::Write, io, path::Path};
+use wasmparser::{Parser, Payload};
 use wit_parser::abi::{AbiVariant, WasmType};
 
 pub mod contract;
@@ -298,6 +299,25 @@ fn check_component(expected: &Schema, component: &[u8]) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("component does not match its WIT: {e}")))
 }
 
+/// The names of all imports of a component.
+fn imported(component: &[u8]) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut depth = 0;
+    for part in Parser::new(0).parse_all(component) {
+        match part.map_err(io::Error::other)? {
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+            Payload::End(_) if depth > 0 => depth -= 1,
+            Payload::ComponentImportSection(section) if depth == 0 => {
+                for item in section {
+                    names.push(item.map_err(io::Error::other)?.name.0.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(names)
+}
+
 fn token(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -370,9 +390,12 @@ pub fn layout(description: &str) -> io::Result<String> {
 }
 
 /// The core module with its embedded WIT, and the validated component.
-fn encode(schema: &Schema, hex: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
+fn encode(
+    schema: &Schema,
+    mut core: Vec<u8>,
+    adapter: Option<&[u8]>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let (resolve, world) = schema.original();
-    let mut core = super::decode_hex(hex)?;
     wit_component::embed_component_metadata(
         &mut core,
         resolve,
@@ -382,6 +405,10 @@ fn encode(schema: &Schema, hex: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
     .map_err(io::Error::other)?;
     let component = wit_component::ComponentEncoder::default()
         .module(&core)
+        .and_then(|encoder| match adapter {
+            Some(adapter) => encoder.adapter("wasi_snapshot_preview1", adapter),
+            None => Ok(encoder),
+        })
         .and_then(|encoder| encoder.validate(true).encode())
         .map_err(|e| io::Error::other(format!("component validation failed: {e:#}")))?;
     check_component(schema, &component)?;
@@ -408,7 +435,7 @@ pub fn publish_library(
             .map_err(io::Error::other)?;
         String::from(printer.output).into_bytes()
     } else {
-        let (core, component) = encode(&resolved, hex)?;
+        let (core, component) = encode(&resolved, super::decode_hex(hex)?, None)?;
         if target == "component" {
             component
         } else {

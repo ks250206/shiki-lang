@@ -3,7 +3,7 @@
 //! its named types, and functions that declare the effect `Unsafe` and panic.
 //! Both frontends check calls against it without knowing about WIT, and
 //! `component.generate` replaces the bodies with import wrappers.
-use super::{Direction, FunctionRow, Item, Problem, Schema};
+use super::{Direction, FunctionRow, Interfaces, Item, Problem, Schema};
 use crate::{imports::parse_imports, lines::line_column};
 use shiki_interpreter::wit_schema::{Body, Named, Spelling, case_name, ident, type_name};
 use shiki_syntax::{Kind as Token, Span};
@@ -13,7 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use wit_parser::Type;
+use wit_parser::{Type, WorldItem};
 
 /// Everything below this name belongs to the contract.
 pub const PREFIX: &str = "wit.";
@@ -35,9 +35,13 @@ pub fn modules(schema: &Schema) -> Result<BTreeMap<Item, String>, super::wit_sch
     Ok(modules)
 }
 
+/// The typed imports. Functions of `wasi:*` supply standard operations.
 pub fn rows(schema: &Schema) -> impl Iterator<Item = &FunctionRow> {
     let functions = schema.functions.iter();
-    functions.filter(|f| f.key.direction == Direction::Import)
+    functions.filter(|f| {
+        f.key.direction == Direction::Import
+            && !matches!(&f.key.item, Item::Interface(id) if is_wasi(id))
+    })
 }
 
 /// The Core module name of an import. The Canonical ABI reserves `$root` for
@@ -49,8 +53,54 @@ pub fn core_module(item: &Item) -> &str {
     }
 }
 
-fn is_wasi(interface: &str) -> bool {
+/// The resolved package decides, so no alias or `include` hides an interface.
+pub fn is_wasi(interface: &str) -> bool {
     interface.starts_with("wasi:")
+}
+
+/// The `wasi:*` interfaces that the world imports, also those that only
+/// supply the types of another one.
+pub fn wasi(schema: &Schema) -> Result<Interfaces, Vec<Problem>> {
+    let (resolve, world) = schema.original();
+    let mut out = Interfaces::new();
+    let mut problems = Vec::new();
+    for item in resolve.worlds[world].imports.values() {
+        let WorldItem::Interface { id, span, .. } = item else {
+            continue;
+        };
+        let interface = &resolve.interfaces[*id];
+        let (Some(package), Some(name)) = (interface.package, &interface.name) else {
+            continue;
+        };
+        let package = &resolve.packages[package].name;
+        if package.namespace != "wasi" {
+            continue;
+        }
+        let supported = package
+            .version
+            .as_ref()
+            .is_some_and(|v| (v.major, v.minor) == (0, 2) && v.pre.is_empty());
+        if let Some(version) = package.version.as_ref().filter(|_| supported) {
+            let versions = out.entry(format!("wasi:{}/{name}", package.name));
+            versions.or_default().insert(version.to_string());
+        } else {
+            // The import itself can lack a position. The interface has one.
+            let span = [*span, interface.span].into_iter().find(|s| s.is_known());
+            let location = span.map(|span| resolve.render_location(span));
+            problems.push(Problem::wit(
+                location,
+                format!(
+                    "unsupported WIT import {}: a library can only import wasi:*@0.2.x",
+                    resolve.id_of(*id).unwrap_or_else(|| name.clone())
+                ),
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(out)
+    } else {
+        Err(problems)
+    }
 }
 
 fn primitive(ty: Type) -> Option<&'static str> {
@@ -159,13 +209,6 @@ pub fn unsupported(schema: &Schema) -> Vec<Problem> {
             let message = format!("unsupported WIT {}: {text}", f.key);
             problems.push(Problem::wit(location, message));
         };
-        if matches!(&f.key.item, Item::Interface(id) if is_wasi(id)) {
-            report(
-                &None,
-                "WASI interfaces supply standard operations and are not callable (#680)".into(),
-            );
-            continue;
-        }
         // The resource itself is reported as a type.
         if f.resource.is_some() {
             continue;
@@ -564,8 +607,17 @@ fn missing(
     sources: &BTreeMap<String, String>,
     module: &str,
 ) -> String {
-    if module.starts_with("wit.wasi.") {
-        return "WASI interfaces are not callable modules; use a standard operation such as Clock or Random (#680)".into();
+    if let Some(name) = module.strip_prefix("wit.wasi.") {
+        let operation = match name.split('.').next().unwrap_or(name) {
+            "clocks" => "Clock.now_millis or Clock.monotonic_nanos",
+            "random" => "Random.bytes or Uuid.v4",
+            "http" => "Http.get, Http.post or Http.request",
+            "filesystem" | "io" => "Fs.read_text or Fs.write_text",
+            _ => "Clock.now_millis or Random.bytes",
+        };
+        return format!(
+            "WASI interfaces are not callable modules; use a standard operation such as {operation}"
+        );
     }
     if let Some((item, _)) = modules.iter().find(|(_, name)| *name == module) {
         return format!(

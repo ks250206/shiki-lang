@@ -306,9 +306,10 @@ pub fn open_contract(
     wit: &str,
     world: Option<&str>,
     packages: &Path,
+    policy: Option<&str>,
     json: bool,
 ) -> Result<contract::Contract, ExitCode> {
-    contract::Contract::open(wit, world, packages)
+    contract::Contract::open(wit, world, packages, policy)
         .map_err(|problems| contract_failed(&problems, &[], json))
 }
 
