@@ -238,7 +238,7 @@ interface の import は、型だけを提供するものに対応していま�
 
 ### 呼び出せる実装
 
-`module` には、`.wit` と同じ ABI で書いたコアモジュール（WAT または Wasm）か、コンポーネントを指定します。コンポーネントは、1個のコアモジュールの関数を同名で直接公開し、UTF-8 の Canonical ABI を使うものが対象です。コンポーネントでは WIT の型も照合します。コアモジュールでは `.wit` だけが型情報になるため、実装と定義を一緒に管理し、信頼する組み合わせだけを許可してください。
+`module` には、`.wit` と同じ ABI で書いたコアモジュール（WAT または Wasm）か、コンポーネントを指定します。コンポーネントは、1個のコアモジュールの関数を同名で直接公開し、UTF-8 の Canonical ABI を使うものが対象です。コンポーネントでは WIT の型も照合します。データのない `variant` と `enum` は別の型として扱います。コアモジュールでは `.wit` だけが型情報になるため、実装と定義を一緒に管理し、信頼する組み合わせだけを許可してください。
 
 :::caution[`--target component` の出力は、ほとんどが `Wit.call` で動きません]
 `Wit.call` は Wasmi でゲストを実行します。Wasmi は Wasm GC と例外処理（Exception Handling）のどちらの拡張にも対応していません。一方、`--target component` は通常、この両方を使うコンポーネントを作ります。`pub fn add(a: Int, b: Int) -> Int` だけのライブラリでも、呼び出すと `exceptions proposal not enabled` や ``rec group usage requires `gc` proposal to be enabled`` を含む `Err` になります。両方に対応した Wasmtime 51 以降などで実行してください。

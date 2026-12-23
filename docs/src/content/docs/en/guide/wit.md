@@ -238,7 +238,7 @@ If a definition is not supported, `wit-bindings` prints a message such as `unsup
 
 ### Implementations you can call
 
-`module` names a core module (WAT or Wasm) with the ABI that the `.wit` file describes, or a component. A component must export the functions of one core module directly, under the same names, and use the UTF-8 Canonical ABI. Shiki also checks the WIT types stored in a component. For a core module, the `.wit` file is the only source of type information, so keep the two together and allow only pairs you trust.
+`module` names a core module (WAT or Wasm) with the ABI that the `.wit` file describes, or a component. A component must export the functions of one core module directly, under the same names, and use the UTF-8 Canonical ABI. Shiki also checks the WIT types stored in a component. An `enum` and a `variant` without data are different types there. For a core module, the `.wit` file is the only source of type information, so keep the two together and allow only pairs you trust.
 
 :::caution[Most `--target component` output does not run through `Wit.call`]
 `Wit.call` runs guests in Wasmi, which supports neither the Wasm GC nor the Exception Handling proposal. `--target component` normally produces a component that uses both. Even a library with only `pub fn add(a: Int, b: Int) -> Int` returns an `Err` that contains `exceptions proposal not enabled` or ``rec group usage requires `gc` proposal to be enabled``. Run these components in a host that supports both, such as Wasmtime 51 or later.

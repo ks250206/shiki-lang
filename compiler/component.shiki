@@ -91,6 +91,11 @@ fn flags(g: resolve.Globals, world: World, ty: Ty, key: Ty) -> Result[(World, St
   let span = e.source.name.span
   let at = resolve.Loc { file: g.modules[e.home].file, start: span.start, end: span.end }
   let local = n.split(".").last().unwrap()
+  for tag in e.tags {
+    if !g.variants.get(n + "." + tag).unwrap().fields.is_empty() {
+      return Err(resolve.problem("SHK-T002", at, "EnumSet requires a unit-only enum; '" + local + "' has payload variant '" + tag.split("@").last().unwrap() + "'"))
+    }
+  }
   if e.source.visibility != ast.Visibility.Public {
     return Err(resolve.problem("SHK-B001", at, "private boundary enum " + local))
   }
@@ -246,6 +251,10 @@ pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program
 
 // First line preserves the exact Shiki spellings for the browser loader.
 pub fn describe(c: infer.Checked) -> Result[String, resolve.Problem] {
+  world(c).map_err(fn(d: resolve.Problem) { check.written(c, d) })
+}
+
+fn world(c: infer.Checked) -> Result[String, resolve.Problem] {
   let m = c.g.modules[0]
   let mut world = World { definitions: "", named: Map.new() }
   let mut names: Array[String] = []
@@ -376,7 +385,8 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
       let labels = if sig.row.labels.is_empty() { "-" } else { sig.row.labels.join(",") }
       let (next, result) = sketch(c.g, out, sig.result, 0)
       out = next
-      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + name.span.start.to_string() + " " + name.span.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
+      let at = check.written_at(c, resolve.Loc { file: m.file, start: name.span.start, end: name.span.end })
+      let mut line = "fn " + home.to_string() + " " + m.file.to_string() + " " + at.start.to_string() + " " + at.end.to_string() + " " + key + " " + name.text + " " + flags + " " + labels + " " + result
       for (i, p) in f.signature.params.iter().enumerate() {
         let (next, item) = sketch(c.g, out, sig.params[i], 0)
         out = next
@@ -1048,6 +1058,10 @@ fn text_library(program: ir.Program, exports: Array[Export]) -> Option[Array[Int
 }
 
 pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
+  library(checked, text).map_err(fn(d: resolve.Problem) { check.written(checked, d) })
+}
+
+fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
   let p = hir.configured(checked, false, true)?
   let (plan, exports) = bind(p, text)?
   let program = lower.instances(p, plan.jobs)?

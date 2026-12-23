@@ -61,6 +61,9 @@ struct Identity {
     direction: Direction,
     owner: Item,
     name: String,
+    /// An `enum` and a `variant` without data have the same layout, but they
+    /// are different types.
+    form: std::mem::Discriminant<WitKind>,
     /// Fields, cases or flags as written in WIT.
     labels: Vec<String>,
 }
@@ -79,6 +82,7 @@ impl Identity {
             direction: name.direction,
             owner: name.owner.clone(),
             name: name.name.clone(),
+            form: std::mem::discriminant(&row.kind),
             labels,
         })
     }

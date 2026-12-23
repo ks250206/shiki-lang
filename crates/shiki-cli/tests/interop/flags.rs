@@ -236,6 +236,27 @@ fn the_interpreter_agrees_on_enum_set_operations() {
     assert_eq!(String::from_utf8(success(out)).unwrap().trim(), expected);
 }
 
+/// Standard error of a build that stops.
+fn refused(
+    dir: &Path,
+    (flags, stage): &(Vec<&str>, Option<PathBuf>),
+    target: &str,
+    args: &[&str],
+) -> String {
+    let mut build = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    build
+        .current_dir(dir)
+        .args(["build", "app.shiki", "--target", target])
+        .args(args)
+        .args(flags);
+    if let Some(stage) = stage {
+        build.env("SHIKI_STAGE2_BIN", stage);
+    }
+    let out = build.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{target} {args:?}: {out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
 /// The error of a code-first build, which is the same for every target and
 /// route.
 fn rejected(files: &[(&str, &str)]) -> String {
@@ -243,19 +264,9 @@ fn rejected(files: &[(&str, &str)]) -> String {
     let dir = tmp.path();
     write(dir, files);
     let mut errors = Vec::new();
-    for (flags, stage) in routes() {
+    for route in routes() {
         for target in ["wit", "component", "browser"] {
-            let mut build = Command::new(env!("CARGO_BIN_EXE_shiki"));
-            build
-                .current_dir(dir)
-                .args(["build", "app.shiki", "--target", target])
-                .args(&flags);
-            if let Some(stage) = &stage {
-                build.env("SHIKI_STAGE2_BIN", stage);
-            }
-            let out = build.output().unwrap();
-            assert_eq!(out.status.code(), Some(1));
-            errors.push(String::from_utf8(out.stderr).unwrap());
+            errors.push(refused(dir, &route, target, &[]));
         }
     }
     errors.dedup();
@@ -382,6 +393,107 @@ fn wit_first_flags_have_1_to_32_labels() {
             text.contains(&format!(
                 "'flags' with {n} labels is invalid, expected 1 to 32"
             )),
+            "{text}"
+        );
+    }
+}
+
+/// Nothing constructs the set, so only the boundary can find the payload.
+#[test]
+fn flags_need_an_enum_without_payloads() {
+    let enum_ = "pub enum Access { Read(Int), Write }\n";
+    let message = "EnumSet requires a unit-only enum; 'Access' has payload variant 'Read'\n";
+    let wit =
+        |body: &str| format!("package a:b;\nworld w {{ flags access {{ read, write }}\n{body} }}");
+    for (function, wit, nested) in [
+        (
+            "pub fn echo(x: EnumSet[Access]) -> EnumSet[Access] { x }\n",
+            wit("export echo: func(x: access) -> access;"),
+            "",
+        ),
+        (
+            "pub fn echo(x: Array[Option[EnumSet[Access]]]) -> Int { x.len() }\n",
+            wit("export echo: func(x: list<option<access>>) -> s64;"),
+            "",
+        ),
+        (
+            "pub struct Box { pub a: EnumSet[Access] }\npub fn echo(x: Box) -> Int { 1 }\n",
+            wit("record box { a: access } export echo: func(x: box) -> s64;"),
+            ", field 'Box.a'",
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let source = format!("{enum_}{function}");
+        write(dir, &[("app.shiki", &source), ("a.wit", &wit)]);
+        for route in routes() {
+            for (target, args) in [
+                ("component", &[][..]),
+                ("wit", &[]),
+                ("browser", &[]),
+                ("component", &["--wit", "a.wit"]),
+            ] {
+                let text = refused(dir, &route, target, args);
+                if !route.0.is_empty() {
+                    // The seed reports the annotation.
+                    assert!(text.starts_with("app.shiki:2:"), "{text}");
+                    assert!(
+                        text.ends_with(&format!("error[SHK-T002]: {message}")),
+                        "{text}"
+                    );
+                } else if !args.is_empty() {
+                    let line = source.lines().count();
+                    let want = format!(
+                        "app.shiki:{line}:8: error[SHK-B001]: Shiki function 'echo', WIT export echo, parameter 'x'{nested}: {message}"
+                    );
+                    assert!(text.starts_with(&want), "{text}\n{want}");
+                } else {
+                    let want = format!("app.shiki:1:10: error[SHK-T002]: {message}");
+                    assert_eq!(text, want, "{target}");
+                }
+                assert!(!dir.join("app.component.wasm").exists());
+            }
+        }
+    }
+}
+
+/// Filling in default arguments moves the declarations after them. An error
+/// still has the position in the source as written.
+#[test]
+fn errors_have_written_positions_after_default_arguments() {
+    let source = "fn helper(n: Int = 1) -> Int { n }
+enum Access { Read, Write }
+pub fn echo(x: EnumSet[Access]) -> EnumSet[Access] { x }
+";
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let want = "app.shiki:2:6: error[SHK-B001]: private boundary enum Access\n";
+    // The frozen seed has no default arguments. It reports the same position
+    // for a source with the same layout.
+    let plain = source.replace(" = 1", "    ");
+    write(dir, &[("app.shiki", &plain)]);
+    for route in routes() {
+        assert_eq!(refused(dir, &route, "component", &[]), want);
+    }
+    let wit = "package a:b; world w { flags access { read, wrote }
+export echo: func(x: access) -> access; }";
+    write(dir, &[("app.shiki", source), ("a.wit", wit)]);
+    for route in routes().iter().filter(|r| r.0.is_empty()) {
+        for target in ["component", "wit", "browser"] {
+            assert_eq!(refused(dir, route, target, &[]), want);
+            let json = refused(dir, route, target, &["--format", "json"]);
+            let json: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+            let start = source.find("Access").unwrap();
+            assert_eq!(json["line"], 2);
+            assert_eq!(json["column"], 6);
+            assert_eq!(json["endColumn"], 12);
+            assert_eq!(json["span"]["startByte"], start);
+            assert_eq!(json["span"]["endByte"], start + "Access".len());
+        }
+        // A contract error points to the function.
+        let text = refused(dir, route, "component", &["--wit", "a.wit"]);
+        assert!(
+            text.starts_with("app.shiki:3:8: error[SHK-B001]: Shiki function 'echo'"),
             "{text}"
         );
     }

@@ -44,16 +44,42 @@ pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array
   let modules = resolve.load(specialized).map_err(written)?
   let g = resolve.globals(modules).map_err(written)?
   let checked = infer.check(g).map_err(written)?
-  finish(specialized, checked)
+  let (c, result) = finish(specialized, checked)?
+  Ok((infer.Checked { moved: c.moved.push(layer(sources, sites)), ..c }, result))
 }
+
+fn layer(sources: Array[(String, String)], sites: Array[Array[(Int, Int, Int)]]) -> Array[(Int, Array[(Int, Int, Int)])] {
+  sources.iter().enumerate().map(fn(s: (Int, (String, String))) { (s.1.1.byte_len(), sites[s.0]) }).collect()
+}
+
+// The position in the source as written of a span in the checked program.
+pub fn written_at(c: infer.Checked, at: Loc) -> Loc {
+  let mut start = at.start
+  let mut end = at.end
+  // A synthetic span is past the end of every file.
+  if at.file < 0 || start >= 2147483648 {
+    return at
+  }
+  for files in c.moved {
+    if at.file < files.len() && !files[at.file].1.is_empty() {
+      let (limit, sites) = files[at.file]
+      start = parser.unspecialize(sites, start, limit)
+      end = if at.end > at.start { parser.unspecialize_end(sites, end, limit) } else { start }
+    }
+  }
+  Loc { file: at.file, start, end }
+}
+
+pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), ..p } }
 
 pub fn finish(specialized: Array[(String, String)], checked: infer.Checked) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names
   // before projecting dyn arguments, then check the generated positional calls.
-  let normalized = arguments.normalize(specialized, checked)
+  let (normalized, edited) = arguments.normalize_mapped(specialized, checked)
   let bound = if normalized == specialized { checked } else { recheck(normalized, checked)? }
-  let result = project(normalized, bound)
-  if result == normalized { Ok((bound, normalized)) } else { Ok((recheck(result, bound)?, result)) }
+  let (result, inserted) = project(normalized, bound)
+  let c = if result == normalized { bound } else { recheck(result, bound)? }
+  Ok((infer.Checked { moved: [layer(normalized, inserted), layer(specialized, edited)], ..c }, result))
 }
 
 // Explicit arguments stay in evaluation order. Default expressions move
@@ -105,13 +131,18 @@ fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[
   infer.check(resolve.globals(modules)?)
 }
 
-fn project(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
+fn project(files: Array[(String, String)], c: infer.Checked) -> (Array[(String, String)], Array[Array[(Int, Int, Int)]]) {
   if !c.coercions.entries().any(fn(e: (Int, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
-    return files
+    return (files, files.iter().map(fn(f: (String, String)) { [] }).collect())
   }
   let mut result: Array[(String, String)] = []
-  for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
-  result
+  let mut sites: Array[Array[(Int, Int, Int)]] = []
+  for i in 0..<files.len() {
+    let (code, moved) = upcast.elaborate(c, files, i)
+    result = result.push((files[i].0, code))
+    sites = sites.push(moved)
+  }
+  (result, sites)
 }
 
 // Only forward errors that positional seed syntax can no longer express.
@@ -140,9 +171,9 @@ pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)
   }
   let bound = arguments.normalize(files, c)
   if bound == files {
-    return (project(files, c), problems)
+    return (project(files, c).0, problems)
   }
-  match check_lenient(bound) { Ok((checked, _)) => (project(bound, checked), problems), Err(_) => (bound, problems) }
+  match check_lenient(bound) { Ok((checked, _)) => (project(bound, checked).0, problems), Err(_) => (bound, problems) }
 }
 
 // Best-effort body inference for host translation and differential tests.
@@ -316,4 +347,27 @@ fn sync_handles_have_no_structural_equality() {
   let tree = "enum Tree[T] { Leaf(T), Branch(Array[Tree[T]]) }\nfn eq(t: Tree[Int]) -> Bool { t == t }"
   assert check_package([("@", tree)]).is_ok()
   assert check_package([("@", tree.replace("Tree[Int]", "Tree[Broadcast[Int]]"))]).unwrap_err().code == "SHK-T001"
+}
+
+@test
+fn declarations_keep_their_written_positions() {
+  let head = "import lib\ntrait Named { fn name(self) -> String }\ntrait Loud: Named { }\n"
+  let body = "fn helper(n: Int = 1, s: String = \"é\") -> Int { n }\nfn narrow(x: dyn Loud) -> dyn Named { x }\nfn g() -> Int { helper() + helper(s: \"b\", n: 2) + lib.k() }\nenum Access { Read, Write }\n"
+  let lib = ("lib", "pub fn k(n: Int = 3) -> Int { n }\npub enum Late { A }\n")
+  for source in ["import lib\n" + body.replace("fn narrow(x: dyn Loud) -> dyn Named { x }\n", ""), head + body] {
+    let c = check_package([("@", source), lib]).unwrap()
+    for m in c.g.modules {
+      let text = if m.file == 0 { source } else { lib.1 }
+      for e in m.program.enums {
+        let start = text.split(e.name.text)[0].byte_len()
+        assert written_at(c, Loc { file: m.file, start: e.name.span.start, end: e.name.span.end }) == Loc { file: m.file, start, end: start + e.name.text.byte_len() }
+        assert e.name.span.start != start
+      }
+      for f in m.program.functions {
+        if f.signature.name.text.contains("__") || f.signature.name.text.contains("project") || f.signature.name.text.contains("@") { continue }
+        let start = text.split("fn " + f.signature.name.text)[0].byte_len() + 3
+        assert written_at(c, Loc { file: m.file, start: f.signature.name.span.start, end: f.signature.name.span.end }) == Loc { file: m.file, start, end: start + f.signature.name.text.byte_len() }
+      }
+    }
+  }
 }

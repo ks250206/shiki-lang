@@ -1161,6 +1161,14 @@ impl<'a> Linker<'a> {
                 self.row(area, members)
             }
             (Shape::Enum { cases, .. }, kind) => {
+                if matches!(kind, Kind::Flags(_))
+                    && let Some((tag, _)) = cases.iter().find(|(_, types)| !types.is_empty())
+                {
+                    self.problem(format!(
+                        "{at}: EnumSet requires a unit-only enum; '{name}' has payload variant '{tag}'"
+                    ));
+                    return "-".into();
+                }
                 let labels: Vec<(&str, Option<TypeRef>)> = match kind {
                     Kind::Variant { cases, .. } => {
                         cases.iter().map(|c| (c.name.as_str(), c.ty)).collect()

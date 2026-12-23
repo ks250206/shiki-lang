@@ -82,7 +82,8 @@ fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int
   replace(input, Span { start: at, end }, result)
 }
 
-fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> String {
+// Also returns the edited ranges for `parser.unspecialize`.
+fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> (String, Array[(Int, Int, Int)]) {
   let mut functions = md.program.functions
   for item in md.program.impls { functions = functions.concat(item.methods) }
   // A label whose plan failed must not turn a semantic diagnostic into
@@ -102,7 +103,7 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     }
   }
   if !changed {
-    return text
+    return (text, [])
   }
   let l = lexer.lex(text)
   let mut offsets: Map[Int, Int] = Map.new()
@@ -209,11 +210,17 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
       }
     }
   }
-  render(input, 0, text.byte_len()) + helpers
+  let sites = input.edits.iter().map(fn(e: Edit) { (e.at.start, e.at.end, e.text.byte_len()) }).collect()
+  (render(input, 0, text.byte_len()) + helpers, sites)
 }
 
 pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+  normalize_mapped(sources, checked).0
+}
+
+pub fn normalize_mapped(sources: Array[(String, String)], checked: infer.Checked) -> (Array[(String, String)], Array[Array[(Int, Int, Int)]]) {
   let mut out = sources
+  let mut sites: Array[Array[(Int, Int, Int)]] = sources.iter().map(fn(s: (String, String)) { [] }).collect()
   let mut prefix = "__shikiArg"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
   for md in checked.g.modules {
@@ -221,10 +228,12 @@ pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Ar
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, calls, prefix))
+        let (code, moved) = translate(text, md, calls, prefix)
+        out[i] = (key, code)
+        sites[i] = moved
         break
       }
     }
   }
-  out
+  (out, sites)
 }

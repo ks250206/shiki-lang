@@ -559,12 +559,37 @@ fn a_component_matches_the_labels_of_flags_and_enums() {
         (cases.clone(), plain, "Ok(Exec)\n"),
         (cases.clone(), core, "Err(\"invalid WIT variant\")\n"),
         (world("enum", "write-all, read, exec"), plain, mismatch),
+        // The same layout, but another WIT type.
+        (world("variant", "read, write-all, exec"), plain, mismatch),
         (flags, plain, mismatch),
     ] {
         assert_eq!(
             call_component(&cases, &actual, core, call),
             want,
             "{actual}"
+        );
+    }
+    let variant = world("variant", "read, write-all, exec");
+    assert_eq!(
+        call_component(&variant, &variant, plain, call),
+        "Ok(Exec)\n"
+    );
+    assert_eq!(call_component(&variant, &cases, plain, call), mismatch);
+    // Also inside another type.
+    let nested = |kind: &str| {
+        format!("{kind} mode {{ read, write }} export echo: func(x: option<mode>) -> s32;")
+    };
+    let core = r#"(module (func (export "echo") (param i32 i32) (result i32) local.get 1))"#;
+    let call = "await api.echo(Some(api.Mode.Write))";
+    for (wit, actual, want) in [
+        ("enum", "enum", "Ok(1)\n"),
+        ("enum", "variant", mismatch),
+        ("variant", "enum", mismatch),
+    ] {
+        assert_eq!(
+            call_component(&nested(wit), &nested(actual), core, call),
+            want,
+            "{wit} {actual}"
         );
     }
 }
