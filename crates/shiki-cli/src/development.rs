@@ -1,8 +1,9 @@
 //! Developer commands share the loader and type checker with execution. Only
 //! debug and bench run user code, with the default host policy.
 use super::*;
+use crate::fmt::format_host;
 use shiki_interpreter::{Checked, Ty};
-use shiki_syntax::{Expr, ExprKind, Name, Program, format_source, parse_recovering};
+use shiki_syntax::{Expr, ExprKind, Name, Program, parse_recovering};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -694,7 +695,10 @@ fn unused_imports(src: &str, program: &Program, checked: &Checked<'_>) -> Vec<Un
             t.span.start >= after
                 && t.identifier(src).as_deref() == Some(text)
                 && !local_spans.contains(&t.span)
-                && idx.checked_sub(1).is_none_or(|p| words[p].text(src) != ".")
+                && idx.checked_sub(1).is_none_or(|p| {
+                    words[p].text(src) != "."
+                        || p > 0 && words[p - 1].text(src).starts_with(crate::bindings::ALIAS)
+                })
         })
     };
     let mut found = vec![];
@@ -1400,7 +1404,7 @@ fn lint(
     // Seed formatting and fix offsets are only valid for untranslated
     // source. Never diagnose or write the layout of generated helpers.
     let formatted = if original == src {
-        format_source(src)?
+        format_host(src)?
     } else {
         src.to_owned()
     };
@@ -1414,7 +1418,7 @@ fn lint(
             if patched == current {
                 break;
             }
-            let Ok(formatted_step) = format_source(&patched) else {
+            let Ok(formatted_step) = format_host(&patched) else {
                 break;
             };
             let mut check_files = vec![(path.display().to_string(), String::new())];

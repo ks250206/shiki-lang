@@ -209,7 +209,6 @@ impl Server {
             // Implicit dot `.Variant`: suggest enum variants in scope when `.`
             // has no receiver (#447).
             if receiver_text.is_empty() && !optional_chain {
-                let mut files = vec![];
                 let hole_src = format!("{}?{}", &text[..dot.start], &text[rest..]);
                 let fallback_src = format!("{}todo(){}", &text[..dot.start], &text[rest..]);
                 for cand in [
@@ -218,8 +217,7 @@ impl Server {
                     fallback_src.clone(),
                     closed(&fallback_src),
                 ] {
-                    files.clear();
-                    if let Ok(program) = self.program_source(path, &cand, &mut files) {
+                    if let Ok(program) = self.program_source(path, &cand, &mut Loaded::default()) {
                         let mut variants = vec![];
                         for e in &program.enums {
                             for (v, _) in &e.variants {
@@ -247,7 +245,7 @@ impl Server {
                 (format!("{head}{receiver_text};{tail}"), start),
                 (format!("{head}{receiver_text}{open}{tail}"), start),
             ];
-            let mut files = vec![];
+            let mut loaded = Loaded::default();
             let mut found = None;
             // The first candidate that parses, for the declarations when no
             // candidate checks (`Type.` inside an argument list or array).
@@ -256,8 +254,7 @@ impl Server {
                 .iter()
                 .flat_map(|(s, at)| [(s.clone(), *at), (closed(s), *at)])
             {
-                files.clear();
-                let Ok(p) = self.program_source(path, &source, &mut files) else {
+                let Ok(p) = self.program_source(path, &source, &mut loaded) else {
                     continue;
                 };
                 if shiki_interpreter::check(&p).is_ok() {
@@ -271,13 +268,11 @@ impl Server {
             let chosen = found.as_ref().map(|(s, _)| s).or(parsed.as_ref());
             let mut program = Err(Diagnostic::new("SHK-P001", dot, ""));
             if let Some(source) = chosen {
-                files.clear();
-                program = self.program_source(path, source, &mut files);
+                program = self.program_source(path, source, &mut loaded);
             }
             if let Ok(program) = program {
                 let spelled = |n: &shiki_syntax::Name| {
-                    !n.span.is_synthetic()
-                        && files[n.span.file].1.get(n.span.start..n.span.end) == Some(receiver)
+                    !n.span.is_synthetic() && loaded.slice(n.span) == Some(receiver)
                 };
                 let mut statics = vec![];
                 for e in program.enums.iter().filter(|e| spelled(&e.name)) {
@@ -315,6 +310,7 @@ impl Server {
                     let end = start + receiver_text.len();
                     let ty = checked
                         .typed_spans()
+                        .filter_map(|(s, ty)| Some((loaded.written(s)?, ty)))
                         .filter(|(s, _)| s.file == 0 && s.end == end && s.start >= start)
                         .min_by_key(|(s, _)| (s.start != start, s.end - s.start))
                         .map(|(_, ty)| {

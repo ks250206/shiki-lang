@@ -3569,7 +3569,7 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
         return Err(hir.reject(at, "dynamic method with a local parameter"))
       }
       let (next, first) = declarations(cx, s, tr, at)?
-      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(slots[j].effect_row), at)?))
+      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(cx.p.g, cx.p.owners[tr][j].1, slots[j].effect_row), at)?))
     }
     return Err(hir.reject(at, "dynamic method"))
   }
@@ -3610,7 +3610,7 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let file = p.g.modules[home].file
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
-  let row = resolve.row_of(proto.effect_row)
+  let row = resolve.row_of(p.g, home, proto.effect_row)
   if !p.table.native_user && !row.labels.is_empty() || row.tail != None || proto.asynchronous {
     return Err(hir.reject(at, "method effects"))
   }
@@ -6591,7 +6591,7 @@ fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], 
 fn wasi_finish(p: hir.Package, jobs: Array[mono.Job]) -> Option[Int] {
   let finish = p.by_name.get(wasi_host.PATH + ".finish")?
   let owns = [wasi_host.PATH + ".fresh", wasi_host.PATH + ".create_temporary"]
-  if !jobs.iter().any(fn(j: mono.Job) { owns.contains(p.functions[j.source].name) }) || jobs.iter().any(fn(j: mono.Job) { j.source == finish }) {
+  if !jobs.iter().any(fn(j: mono.Job) { j.source >= 0 && owns.contains(p.functions[j.source].name) }) || jobs.iter().any(fn(j: mono.Job) { j.source == finish }) {
     return None
   }
   Some(finish)

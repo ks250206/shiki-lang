@@ -206,6 +206,10 @@ name = "selfhost_phase8_1"
 path = "tests/selfhost_phase8_1.rs"
 
 [[test]]
+name = "selfhost_bindings"
+path = "tests/selfhost_bindings.rs"
+
+[[test]]
 name = "selfhost_dyn_upcast"
 path = "tests/selfhost_dyn_upcast.rs"
 

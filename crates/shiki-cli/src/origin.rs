@@ -155,6 +155,13 @@ pub fn apply(source: &str, edits: &[(usize, usize, String)]) -> (String, Origin)
     out.finish()
 }
 
+/// The `text` of an edit without the marks of its copied parts.
+pub fn plain(source: &str, text: &str) -> String {
+    let mut out = Rewrite::new(source);
+    out.replace(0..0, text);
+    out.out
+}
+
 impl Origin {
     /// A text that no pass changed.
     pub fn same(source: &str) -> Self {

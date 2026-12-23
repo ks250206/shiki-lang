@@ -74,8 +74,14 @@ pub struct Module {
   pub defines_macros: Bool,
   // Import aliases (`fmt`, and `%lexer` of `import lexer.{...}`) and the
   // names imported one by one, each with its module path.
+  // A re-exported name has the path of the module that declares it.
   pub aliases: Map[String, String],
   pub selected: Map[String, String],
+  // The names of `pub import`, each with the module that declares it.
+  pub reexports: Map[String, String],
+  // The package id, "" for the entry's package. pub(pkg) names are visible
+  // in modules with the same id.
+  pub package: String,
   pub types: Map[String, Visibility],
   pub values: Map[String, Visibility],
 }
@@ -147,7 +153,8 @@ pub struct Globals {
 
 struct Loader {
   libraries: Map[String, comptime.Library],
-  external: Set[String],
+  // The package id of every module outside the entry's package.
+  packages: Map[String, String],
   parsed: Map[String, Program],
   constants: Map[String, Map[String, comptime.Constant]],
   sources: Array[(String, String)],
@@ -182,6 +189,7 @@ fn declared_names(p: Program) -> Array[Name] {
     for v in e.variants { out = out.push(v.name) }
   }
   for c in p.consts { out = out.push(c.name) }
+  for op in p.operations { out = out.push(op.name) }
   out
 }
 
@@ -199,6 +207,7 @@ fn declared(p: Program) -> (Map[String, Visibility], Map[String, Visibility]) {
   for t in p.traits { kinds = kinds.insert(t.name.text, t.visibility) }
   for f in p.functions { values = values.insert(f.signature.name.text, f.visibility) }
   for c in p.consts { values = values.insert(c.name.text, c.visibility) }
+  for (name, visibility) in p.effect_visibility.iter() { values = values.insert(name, visibility) }
   (kinds, values)
 }
 
@@ -281,6 +290,38 @@ fn rgb_adapter(adapter: Name, child: Int) -> ast.Expr {
   ast.Expr { kind: Syntax.Expr(ExprKind.Call(adapter)), children: [child], span: adapter.span }
 }
 
+// The declaration that `Shape.Circle` or `Shape@new` belongs to.
+fn owner_of(text: String) -> String {
+  let owner = match text.split_once(".") { Some((h, _)) => h, None => text }
+  match owner.split_once("@") { Some((h, _)) => h, None => owner }
+}
+
+// The module that declares the `raw` of the module `dep`: `dep` itself, or
+// the end of a chain of `pub import`.
+fn declaring_path(dep: Module, raw: String) -> String {
+  dep.reexports.get(owner_of(raw)).unwrap_or(dep.path)
+}
+
+// The declaring module and the raw name of `text`, a selected name or
+// `alias::name`.
+fn imported(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Option[(Module, String)] {
+  let (path, raw) = match text.split_once("::") {
+    Some((alias, name)) => match aliases.get(alias) {
+      Some(dep) => (declaring_path(module_at(l, l.ids.get(dep).unwrap()), name), name),
+      None => return None,
+    },
+    None => match selected.get(text) {
+      Some(dep) => (dep, text),
+      None => return None,
+    },
+  }
+  Some((module_at(l, l.ids.get(path).unwrap()), raw))
+}
+
+fn imports_effect(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
+  imported(l, aliases, selected, text).is_some_and(fn(found: (Module, String)) { found.0.program.effect_visibility.contains_key(found.1) })
+}
+
 fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
   if file >= 16384 || source.byte_len() >= 16777216 {
     return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
@@ -322,6 +363,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   }
   let mut aliases: Map[String, String] = Map.new()
   let mut selected: Map[String, String] = Map.new()
+  let mut reexports: Map[String, String] = Map.new()
   for imp in program.imports {
     let site = at(file, imp.alias.span)
     // Its packet functions trust the bundled modules to pass valid UTF-8.
@@ -343,7 +385,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       if dep_source == None {
         for (key, text) in l.sources {
           if key.starts_with(imp.path + "\0") {
-            local = key.split("\0")[1]
+            local = key.split("\0")[1].split("#")[0]
             dep_source = Some(text)
             break
           }
@@ -361,8 +403,9 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     aliases = aliases.insert(imp.alias.text, imp.path)
     for n in imp.names {
       // The portable std.bytes aliases name the same records and statics.
-      let home = if imp.path == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { provider(l, imp.path, n.text) }
+      let home = if imp.path == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(imp.path).unwrap()), n.text) }
       selected = selected.insert(n.text, home)
+      if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
     }
   }
   // Evaluate after visiting imports, retaining the original DFS file ids.
@@ -371,25 +414,31 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut exports: Map[String, comptime.Constant] = Map.new()
   let mut libraries: Map[String, comptime.Library] = Map.new()
   let mut external: Set[String] = Set.new()
+  let mut internal: Set[String] = Set.new()
+  let package = l.packages.get(path).unwrap_or("")
   for imp in program.imports {
     let dep = module_at(l, l.ids.get(imp.path).unwrap())
     libraries = libraries.insert(imp.alias.text, l.libraries.get(imp.path).unwrap())
-    if l.external.contains(imp.path) { external = external.insert(imp.alias.text) }
+    if dep.package != package { external = external.insert(imp.alias.text) }
     let constants = l.constants.get(imp.path).unwrap()
     for (name, value) in constants.iter() {
       let visibility = dep.values.get(name)
-      let visible = if visibility == Some(Visibility.Private) { None } else { Some(value) }
+      let foreign = visibility == Some(Visibility.Package) && dep.package != package
+      let visible = if foreign || visibility == Some(Visibility.Private) { None } else { Some(value) }
+      let known = if imp.names.is_empty() { imp.alias.text + "::" + name } else { name }
       if imp.names.is_empty() {
-        imports = imports.insert(imp.alias.text + "::" + name, visible)
+        imports = imports.insert(known, visible)
+        if foreign { internal = internal.insert(known) }
       } else if imp.names.iter().any(fn(n: Name) { n.text == name }) {
-        imports = imports.insert(name, visible)
+        imports = imports.insert(known, visible)
+        if foreign { internal = internal.insert(known) }
         if imp.visibility == Visibility.Public && visibility == Some(Visibility.Public) {
           exports = exports.insert(name, value)
         }
       }
     }
   }
-  let evaluated = match comptime.evaluate_loaded(program, file, comptime.MacroImports { libraries, external }, imports) {
+  let evaluated = match comptime.evaluate_loaded(program, file, comptime.MacroImports { libraries, external, internal }, imports) {
     Ok(e) => e,
     Err(d) => {
       let (owner, issue) = comptime.diagnostic_location(file, d)
@@ -402,6 +451,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   // built-in calls (e.g. a selected Watch.new). Only a method has a
   // receiver child. Keep the written owner for origin() to qualify.
   let mut arena = program.arena
+  let captured = local_callees(program, aliases, selected)
   for index in 0..<program.arena.len() {
     let node = program.arena[index]
     // Edition 2026 Image literals omit the new metadata. The adapter
@@ -421,6 +471,35 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
         continue
       }
     }
+    // `Cell.len()` calls a method of the parameter or local `Cell`, if
+    // there is one. The parser may have read the name of a type instead.
+    if let Some(value) = captured.get(index) {
+      if let Syntax.Expr(ExprKind.Call(n)) = node.kind && value {
+        let owner = owner_of(n.text)
+        if owner != n.text && !n.text.contains("::") {
+          let member = n.text.substring(owner.len() + 1, n.text.len()).unwrap()
+          let receiver = Name { text: owner, span: Span { start: n.span.start, end: n.span.start + owner.byte_len() } }
+          let name = Name { text: member, span: Span { start: n.span.end - member.byte_len(), end: n.span.end } }
+          let child = arena.len()
+          arena = arena.push(ast.Expr { span: receiver.span, kind: Syntax.Expr(ExprKind.Var(receiver)), children: [] })
+          arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Method(name)), children: [child].concat(node.children), ..node }
+        }
+      }
+      continue
+    }
+    // `Ask(1)`, `a.Ask(1)` and `Ask.handle(...)` of an imported effect.
+    let performed = match node.kind {
+      Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some(ExprKind.Perform(n)),
+      Syntax.Expr(ExprKind.Method(n)) if n.text == "handle" => match arena[node.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(v)) if imports_effect(l, aliases, selected, v.text) => Some(ExprKind.Handle(n)),
+        _ => None,
+      },
+      _ => None,
+    }
+    if let Some(kind) = performed {
+      arena[index] = ast.Expr { kind: Syntax.Expr(kind), ..node }
+      continue
+    }
     let (owner, method, site, first) = match node.kind {
       Syntax.Expr(ExprKind.Method(n)) => match arena[node.children[0]].kind {
         Syntax.Expr(ExprKind.Var(v)) => (v.text, n.text, Span { start: v.span.start, end: n.span.end }, 1),
@@ -433,19 +512,17 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       },
       _ => continue,
     }
-    let (dep, raw) = match owner.split_once("::") {
-      Some((alias, name)) => (match aliases.get(alias) { Some(path) => Some(provider(l, path, name)), None => None }, name),
-      None => (selected.get(owner), owner),
-    }
-    let key = match dep { Some(path) => path, None => continue }
+    let (found, raw) = match imported(l, aliases, selected, owner) { Some(parts) => parts, None => continue }
     // Qualified statics on the std.bytes aliases belong to std.octets.
     // Use an internal qualifier so a local Bytes cannot capture the call.
-    let octet = key == "std.bytes" && signatures.octet_types().contains(raw) && l.ids.contains_key("std.octets")
-    let home = module_at(l, l.ids.get(if octet { "std.octets" } else { key }).unwrap())
+    let octet = found.path == "std.bytes" && signatures.octet_types().contains(raw) && l.ids.contains_key("std.octets")
+    let home = if octet { module_at(l, l.ids.get("std.octets").unwrap()) } else { found }
     let visibility = home.values.get(raw + "@" + method)
     if home.types.contains_key(raw) && visibility.is_some() {
-      if visibility == Some(Visibility.Private) || home.types.get(raw) == Some(Visibility.Private) {
-        return Err(problem("SHK-N004", at(file, site), "'" + owner.replace("::", ".") + "." + method + "' is private"))
+      for v in [visibility, home.types.get(raw)] {
+        if let Some(reason) = hidden_name(home, v.unwrap(), package) {
+          return Err(problem("SHK-N004", at(file, site), "'" + owner.replace("::", ".") + "." + method + "' is " + reason))
+        }
       }
       if octet { aliases = aliases.insert("#octets", "std.octets") }
       let callee = Name { text: (if octet { "#octets::" + raw } else { owner }) + "@" + method, span: site }
@@ -455,7 +532,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let program = Program { arena, ..program }
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
-  let md = Module { file, path, prefix, program, defines_macros, aliases, selected, types: kinds, values }
+  let md = Module { file, path, prefix, program, defines_macros, aliases, selected, reexports, package, types: kinds, values }
   let mut modules = l.modules
   modules[file] = Some(md)
   let l = Loader { modules, ..l }
@@ -480,24 +557,37 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
 fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: String) -> Result[Unit, Problem] {
   let m = module_at(l, file)
   let path = match m.aliases.get(alias) {
-    Some(p) => provider(l, p, raw),
+    Some(p) => p,
     None => return Ok(()),
   }
   let dep = module_at(l, l.ids.get(path).unwrap())
-  check_member(dep, file, n, raw, kind)
+  let home = module_at(l, l.ids.get(declaring_path(dep, raw)).unwrap())
+  check_member(home, m.package, file, n, raw, kind)
 }
 
-pub fn check_member(dep: Module, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
+// Why another module, of `package`, cannot use a declaration of `dep`, if it
+// cannot. `dep` declares the name itself: a re-export does not move it to
+// another package.
+pub fn hidden_name(dep: Module, v: Visibility, package: String) -> Option[String] {
+  match v {
+    Visibility.Public => None,
+    Visibility.Package => if dep.package != package { Some("package-internal (pub(pkg))") } else { None },
+    Visibility.Private => Some("private"),
+  }
+}
+
+pub fn check_member(dep: Module, package: String, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
   let path = dep.path
-  let table = if kind == "type" { dep.types } else { dep.values }
+  let table = if kind == "type" { dep.types } else if kind == "effect" { dep.program.effect_visibility } else { dep.values }
   match table.get(raw) {
-    Some(Visibility.Public) => Ok(()),
-    Some(Visibility.Package) => Ok(()),
-    Some(Visibility.Private) => Err(problem("SHK-N004", at(file, n.span), "'" + path + "." + raw + "' is private")),
+    Some(v) => match hidden_name(dep, v, package) {
+      Some(reason) => Err(problem("SHK-N004", at(file, n.span), "'" + path + "." + raw + "' is " + reason)),
+      None => Ok(()),
+    },
     None => {
       let mut visible: Array[String] = []
       for (k, v) in table.iter() {
-        if v != Visibility.Private { visible = visible.push(k) }
+        if hidden_name(dep, v, package) == None { visible = visible.push(k) }
       }
       let hint = match suggest.closest(raw, visible) {
         Some(c) => "; did you mean '" + path + "." + c + "'?",
@@ -524,6 +614,33 @@ fn linked(l: Loader, file: Int, n: Name, kind: String) -> Result[Unit, Problem] 
   }
 }
 
+// The parser accepts every selected name in an effect row, because only
+// the module that declares the name can tell whether it is an effect. It
+// cannot tell either that `Ask` and `a.Ask` are the same effect.
+fn linked_row(l: Loader, file: Int, row: ast.Effects) -> Result[Unit, Problem] {
+  let m = module_at(l, file)
+  let mut seen: Set[String] = Set.new()
+  for n in row.labels {
+    let mut key = n.text
+    if !parser.builtin_effect(n.text) && !m.program.effect_visibility.contains_key(n.text) {
+      if n.text.contains("::") { linked(l, file, n, "effect")? }
+      key = match imported(l, m.aliases, m.selected, n.text) {
+        Some((home, raw)) if home.program.effect_visibility.contains_key(raw) => home.path + "::" + raw,
+        _ => {
+          let mut known: Array[String] = m.program.effect_visibility.keys().collect()
+          for name in m.selected.keys() { if imports_effect(l, m.aliases, m.selected, name) { known = known.push(name) } }
+          return Err(problem("SHK-E001", at(file, n.span), parser.unknown_effect(n.text.replace("::", "."), known)))
+        },
+      }
+    }
+    if seen.contains(key) {
+      return Err(problem("SHK-E001", at(file, n.span), "duplicate effect"))
+    }
+    seen = seen.insert(key)
+  }
+  Ok(())
+}
+
 fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
   match t.kind {
     TypeKind.Named(n, args) => {
@@ -535,8 +652,9 @@ fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
       for a in items { linked_type(l, file, a)? }
       Ok(())
     },
-    TypeKind.Function(params, result, _, _) => {
+    TypeKind.Function(params, result, row, _) => {
       for a in params { linked_type(l, file, a)? }
+      linked_row(l, file, row)?
       linked_type(l, file, result)
     },
     _ => Ok(()),
@@ -550,6 +668,7 @@ fn linked_prototype(l: Loader, file: Int, f: ast.Prototype) -> Result[Unit, Prob
       None => (),
     }
   }
+  linked_row(l, file, f.effect_row)?
   match f.result {
     Some(t) => linked_type(l, file, t),
     None => Ok(()),
@@ -568,36 +687,14 @@ fn shadowed_alias(locals: Set[String], n: Name) -> Bool {
   }
 }
 
-// The names a function body sees on entry: its parameters.
-fn parameters(f: ast.Function) -> Set[String] {
-  let mut out: Set[String] = Set.new()
-  for p in f.signature.params { out = out.insert(p.name.text) }
-  out
-}
-
 // A local binding keeps ordinary indexing even when its name is
 // also a type or a module alias.
 fn type_receiver(l: Loader, file: Int, locals: Set[String], n: Name) -> Bool {
   let md = module_at(l, file)
-  let (dep, raw) = match n.text.split_once("::") {
-    Some((alias, raw)) => {
-      if locals.contains(alias) {
-        return false
-      }
-      (md.aliases.get(alias), raw)
-    },
-    None => {
-      if locals.contains(n.text) {
-        return false
-      }
-      if md.types.contains_key(n.text) {
-        return true
-      }
-      (md.selected.get(n.text), n.text)
-    },
+  if locals.contains(n.text) || shadowed_alias(locals, n) {
+    return false
   }
-  let path = match dep { Some(p) => provider(l, p, raw), None => return false }
-  module_at(l, l.ids.get(path).unwrap()).types.contains_key(raw)
+  md.types.contains_key(n.text) || imported(l, md.aliases, md.selected, n.text).is_some_and(fn(found: (Module, String)) { found.0.types.contains_key(found.1) })
 }
 
 // Brackets on a type receiver contain type names. Leave invalid
@@ -621,19 +718,78 @@ fn linked_argument(l: Loader, file: Int, arena: Array[ast.Expr], id: Int) -> Res
   Ok(())
 }
 
-// Links one node in scope `locals` and returns the scope that follows
-// it: a pattern or a statement adds its bindings for the nodes after it,
-// and an expression keeps what it binds inside to itself.
-fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: Set[String]) -> Result[Set[String], Problem] {
+// The names that a pattern or a statement adds for the nodes after it. An
+// expression keeps what it binds inside to itself.
+fn bindings(arena: Array[ast.Expr], id: Int) -> Array[String] {
+  let e = arena[id]
+  let mut out: Array[String] = []
+  match e.kind {
+    Syntax.Expr(_) => return [],
+    Syntax.Annotation(_) => return [],
+    Syntax.Stmt(ast.Statement.Let(n, _, _)) => return [n.text],
+    Syntax.Stmt(ast.Statement.Bind) => return if e.children.is_empty() { [] } else { bindings(arena, e.children[0]) },
+    Syntax.Pat(Pattern.Bind(n)) => { out = [n.text] },
+    Syntax.Pat(Pattern.At(n)) => { out = [n.text] },
+    _ => (),
+  }
+  for child in e.children { out = out.concat(bindings(arena, child)) }
+  out
+}
+
+// The children of one node in the order that they see each other's
+// bindings, each with its scope.
+fn scoped(arena: Array[ast.Expr], root: Int, locals: Set[String]) -> Array[(Int, Set[String])] {
+  let e = arena[root]
+  let c = e.children
+  let mut out: Array[(Int, Set[String])] = []
+  let mut order = c
+  let mut inner = locals
+  match e.kind {
+    // `let pattern: T = v`: the annotation and `v` first, then the pattern.
+    Syntax.Stmt(ast.Statement.Bind) => if !c.is_empty() { order = c[1..<c.len()].push(c[0]) },
+    Syntax.Pat(Pattern.At(n)) => { inner = inner.insert(n.text) },
+    Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) => for n in names { inner = inner.insert(n.text) },
+    Syntax.Expr(ExprKind.Quantifier(_, n, _)) => { inner = inner.insert(n.text) },
+    // `for pattern in items`: `items` sees the scope before the pattern.
+    Syntax.Expr(ExprKind.For(_)) => if c.len() >= 2 { order = [c[1], c[0]].concat(c[2..<c.len()]) },
+    // Each arm's pattern binds for its guard and body only.
+    Syntax.Expr(ExprKind.Match(arms)) => {
+      let mut parts: Set[Int] = Set.new()
+      for arm in arms {
+        parts = parts.insert(arm.pattern).insert(arm.body)
+        if let Some(g) = arm.guard { parts = parts.insert(g) }
+      }
+      for id in c { if !parts.contains(id) { out = out.push((id, locals)) } }
+      for arm in arms {
+        let mut inner = locals
+        for name in bindings(arena, arm.pattern) { inner = inner.insert(name) }
+        out = out.push((arm.pattern, locals))
+        if let Some(g) = arm.guard { out = out.push((g, inner)) }
+        out = out.push((arm.body, inner))
+      }
+      return out
+    },
+    _ => (),
+  }
+  for id in order {
+    out = out.push((id, inner))
+    for name in bindings(arena, id) { inner = inner.insert(name) }
+  }
+  out
+}
+
+fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: Set[String]) -> Result[Unit, Problem] {
   let e = arena[root]
   match e.kind {
     Syntax.Expr(ExprKind.Var(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
     Syntax.Expr(ExprKind.Call(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
+    Syntax.Expr(ExprKind.Perform(n)) => linked(l, file, n, "value")?,
     Syntax.Expr(ExprKind.Record(_, args, n, _)) => {
       linked(l, file, n, "type")?
       for a in args { linked_type(l, file, a)? }
     },
-    Syntax.Expr(ExprKind.Closure(_, annotations, result, _, _, _)) => {
+    Syntax.Expr(ExprKind.Closure(_, annotations, result, row, _, _)) => {
+      linked_row(l, file, row)?
       for a in annotations {
         match a {
           Some(t) => linked_type(l, file, t)?,
@@ -663,111 +819,96 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
       if (indexed || n.text.contains("::")) && type_receiver(l, file, locals, n) {
         linked(l, file, n, "type")?
         if indexed { linked_argument(l, file, arena, base.children[1])? }
-        linked_children(l, file, arena, c[1..<c.len()], locals)?
-        return Ok(locals)
+        for id in c[1..<c.len()] { linked_node(l, file, arena, id, locals)? }
+        return Ok(())
       }
     }
   }
-  match e.kind {
-    // `let x = v`: `v` sees the scope before the binding.
-    Syntax.Stmt(ast.Statement.Let(n, _, _)) => {
-      linked_children(l, file, arena, c, locals)?
-      Ok(locals.insert(n.text))
-    },
-    // `let pattern: T = v`: the annotation and `v` first, then the pattern.
-    Syntax.Stmt(ast.Statement.Bind) => {
-      if c.is_empty() {
-        return Ok(locals)
-      }
-      linked_children(l, file, arena, c[1..<c.len()], locals)?
-      linked_node(l, file, arena, c[0], locals)
-    },
-    Syntax.Stmt(_) => linked_children(l, file, arena, c, locals),
-    Syntax.Pat(Pattern.Bind(n)) => Ok(linked_children(l, file, arena, c, locals)?.insert(n.text)),
-    Syntax.Pat(Pattern.At(n)) => linked_children(l, file, arena, c, locals.insert(n.text)),
-    Syntax.Pat(_) => linked_children(l, file, arena, c, locals),
-    Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) => {
-      let mut inner = locals
-      for n in names { inner = inner.insert(n.text) }
-      linked_children(l, file, arena, c, inner)?
-      Ok(locals)
-    },
-    Syntax.Expr(ExprKind.Quantifier(_, n, _)) => {
-      linked_children(l, file, arena, c, locals.insert(n.text))?
-      Ok(locals)
-    },
-    // `for pattern in items`: `items` sees the scope before the pattern.
-    Syntax.Expr(ExprKind.For(_)) => {
-      if c.len() < 2 {
-        linked_children(l, file, arena, c, locals)?
-        return Ok(locals)
-      }
-      linked_node(l, file, arena, c[1], locals)?
-      let inner = linked_node(l, file, arena, c[0], locals)?
-      linked_children(l, file, arena, c[2..<c.len()], inner)?
-      Ok(locals)
-    },
-    // Each arm's pattern binds for its guard and body only.
-    Syntax.Expr(ExprKind.Match(arms)) => {
-      let mut parts: Set[Int] = Set.new()
-      for arm in arms {
-        parts = parts.insert(arm.pattern).insert(arm.body)
-        match arm.guard {
-          Some(g) => { parts = parts.insert(g) },
-          None => (),
-        }
-      }
-      for id in c {
-        if !parts.contains(id) {
-          let _ = linked_node(l, file, arena, id, locals)?
-        }
-      }
-      for arm in arms {
-        let inner = linked_node(l, file, arena, arm.pattern, locals)?
-        match arm.guard {
-          Some(g) => {
-            let _ = linked_node(l, file, arena, g, inner)?
-          },
-          None => (),
-        }
-        let _ = linked_node(l, file, arena, arm.body, inner)?
-      }
-      Ok(locals)
-    },
-    // A block (and any other expression) threads its statements' bindings
-    // to the statements after them and drops them where it ends.
-    _ => {
-      linked_children(l, file, arena, c, locals)?
-      Ok(locals)
-    },
-  }
-}
-
-fn linked_children(l: Loader, file: Int, arena: Array[ast.Expr], ids: Array[Int], locals: Set[String]) -> Result[Set[String], Problem] {
-  let mut scope = locals
-  for id in ids { scope = linked_node(l, file, arena, id, scope)? }
-  Ok(scope)
-}
-
-// A function's contracts and body: `requires` and `decreases` see the
-// parameters, `ensures` also sees `result`.
-fn linked_function(l: Loader, file: Int, arena: Array[ast.Expr], f: ast.Function) -> Result[Unit, Problem] {
-  let params = parameters(f)
-  for id in f.preconditions {
-    let _ = linked_node(l, file, arena, id, params)?
-  }
-  match f.measure {
-    Some(id) => {
-      let _ = linked_node(l, file, arena, id, params)?
-    },
-    None => (),
-  }
-  let after = params.insert("result")
-  for id in f.postconditions {
-    let _ = linked_node(l, file, arena, id, after)?
-  }
-  linked_node(l, file, arena, f.body, params)?
+  for (id, inner) in scoped(arena, root, locals) { linked_node(l, file, arena, id, inner)? }
   Ok(())
+}
+
+// The contracts and the body of a function, each with its scope: `requires`
+// and `decreases` see the parameters, `ensures` also sees `result`.
+fn function_scopes(f: ast.Function, outer: Set[String]) -> Array[(Int, Set[String])] {
+  let mut params = outer
+  for p in f.signature.params { params = params.insert(p.name.text) }
+  let mut out: Array[(Int, Set[String])] = []
+  for id in f.preconditions { out = out.push((id, params)) }
+  if let Some(id) = f.measure { out = out.push((id, params)) }
+  for id in f.postconditions { out = out.push((id, params.insert("result"))) }
+  out.push((f.body, params))
+}
+
+fn linked_function(l: Loader, file: Int, arena: Array[ast.Expr], f: ast.Function) -> Result[Unit, Problem] {
+  linked_prototype(l, file, f.signature)?
+  for (id, scope) in function_scopes(f, Set.new()) { linked_node(l, file, arena, id, scope)? }
+  Ok(())
+}
+
+// The name before `.member(...)`, or the name of a direct call.
+fn callee(arena: Array[ast.Expr], e: ast.Expr) -> String {
+  let text = match e.kind {
+    Syntax.Expr(ExprKind.Call(n)) => n.text,
+    Syntax.Expr(ExprKind.Method(_)) => match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(v)) => v.text,
+      _ => return "",
+    },
+    _ => return "",
+  }
+  match text.split_once("::") { Some((alias, _)) => alias, None => owner_of(text) }
+}
+
+// The calls whose callee starts with a name that is bound where the call is
+// written: true for a parameter or local, false for a type parameter, which
+// `scope` marks with `[`. Imports and types of the same name do not apply.
+fn mark_locals(arena: Array[ast.Expr], root: Int, scope: Set[String], names: Set[String], marked: Map[Int, Bool]) -> Map[Int, Bool] {
+  let mut out = marked
+  let owner = callee(arena, arena[root])
+  if names.contains(owner) {
+    if scope.contains(owner) { out = out.insert(root, true) } else if scope.contains("[" + owner) { out = out.insert(root, false) }
+  }
+  for (id, inner) in scoped(arena, root, scope) { out = mark_locals(arena, id, inner, names, out) }
+  out
+}
+
+fn local_callees(p: Program, aliases: Map[String, String], selected: Map[String, String]) -> Map[Int, Bool] {
+  let mut functions: Array[(ast.Function, Array[ast.TypeParam])] = []
+  for f in p.functions { functions = functions.push((f, [])) }
+  for i in p.impls {
+    for f in i.methods { functions = functions.push((f, i.generics)) }
+  }
+  for t in p.traits {
+    for f in t.defaults { functions = functions.push((f, t.generics)) }
+  }
+  // Most files bind no such name. Scopes matter only in the other files.
+  let mut names: Set[String] = Set.new()
+  let hides = fn(text: String) -> Bool { selected.contains_key(text) || aliases.contains_key(text) || text.get(0).is_some_and(fn(c: Char) { c.is_uppercase() }) }
+  for (f, outer) in functions {
+    for x in f.signature.params { if hides(x.name.text) { names = names.insert(x.name.text) } }
+    for x in outer.concat(f.signature.generics) { if selected.contains_key(x.name.text) { names = names.insert(x.name.text) } }
+  }
+  for e in p.arena {
+    match e.kind {
+      Syntax.Stmt(ast.Statement.Let(n, _, _)) => if hides(n.text) { names = names.insert(n.text) },
+      Syntax.Pat(Pattern.Bind(n)) => if hides(n.text) { names = names.insert(n.text) },
+      Syntax.Pat(Pattern.At(n)) => if hides(n.text) { names = names.insert(n.text) },
+      Syntax.Expr(ExprKind.Quantifier(_, n, _)) => if hides(n.text) { names = names.insert(n.text) },
+      Syntax.Expr(ExprKind.Closure(params, _, _, _, _, _)) => for n in params { if hides(n.text) { names = names.insert(n.text) } },
+      _ => (),
+    }
+  }
+  let mut marked: Map[Int, Bool] = Map.new()
+  if !p.arena.iter().any(fn(e: ast.Expr) { names.contains(callee(p.arena, e)) }) {
+    return marked
+  }
+  for c in p.consts { marked = mark_locals(p.arena, c.value, Set.new(), names, marked) }
+  for (f, outer) in functions {
+    let mut scope: Set[String] = Set.new()
+    for x in outer.concat(f.signature.generics) { scope = scope.insert("[" + x.name.text) }
+    for (id, inner) in function_scopes(f, scope) { marked = mark_locals(p.arena, id, inner, names, marked) }
+  }
+  marked
 }
 
 // `link::Scope::link`: every name that a module writes through an import
@@ -783,42 +924,23 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
     }
   }
   for a in p.aliases { linked_type(l, file, a.target)? }
-  for f in p.functions {
-    linked_prototype(l, file, f.signature)?
-    linked_function(l, file, p.arena, f)?
+  for op in p.operations { linked_prototype(l, file, op)? }
+  for c in p.consts { linked_type(l, file, c.ty)? }
+  for t in p.traits {
+    for req in t.methods { linked_prototype(l, file, req)? }
+    for d in t.defaults { linked_function(l, file, p.arena, d)? }
   }
+  for f in p.functions { linked_function(l, file, p.arena, f)? }
   for i in p.impls {
     linked_type(l, file, i.target)?
-    for f in i.methods {
-      linked_prototype(l, file, f.signature)?
-      linked_function(l, file, p.arena, f)?
-    }
+    if let Some(t) = i.interface { linked_type(l, file, t)? }
+    for (_, t) in i.associated { linked_type(l, file, t)? }
+    for f in i.methods { linked_function(l, file, p.arena, f)? }
   }
   Ok(())
 }
 
 fn module_at(l: Loader, file: Int) -> Module { l.modules[file].unwrap() }
-
-// The module whose `pub import` gave `m` the public name `raw`, or None for
-// a name of `m` itself (ADR 0167). `selected` already names the module that
-// declares it, however often it was re-exported.
-fn reexport(m: Module, raw: String) -> Option[String] {
-  if m.types.contains_key(raw) || m.values.contains_key(raw) || m.selected.is_empty() {
-    return None
-  }
-  let mut name = raw
-  for mark in [".", "@"] {
-    if let Some((head, _)) = name.split_once(mark) { name = head }
-  }
-  if m.types.contains_key(name) || !m.program.imports.iter().any(fn(i: ast.Import) { i.visibility == Visibility.Public && i.names.iter().any(fn(n: Name) { n.text == name }) }) {
-    return None
-  }
-  m.selected.get(name)
-}
-
-fn provider(l: Loader, path: String, raw: String) -> String {
-  match l.ids.get(path) { Some(id) => reexport(module_at(l, id), raw).unwrap_or(path), None => path }
-}
 
 // `import m.{Name}` names a declaration that `m` exports (ADR 0167).
 fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
@@ -832,13 +954,13 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
         return Err(problem("SHK-N002", site, "'" + n.text + "' is imported or declared twice"))
       }
       seen = seen.insert(n.text)
-      let source = match reexport(dep, n.text) { Some(path) => module_at(l, l.ids.get(path).unwrap()), None => dep }
-      let visible = [source.types.get(n.text), source.values.get(n.text)]
+      let home = module_at(l, l.ids.get(declaring_path(dep, n.text)).unwrap())
+      let visible = [home.types.get(n.text), home.values.get(n.text)]
       let vis = comptime.macro_visibility(l.libraries.get(imp.path).unwrap(), n.text)
       if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
       }
-      if vis == Some(Visibility.Public) || vis == Some(Visibility.Package) && !l.external.contains(imp.path) { continue }
+      if vis == Some(Visibility.Public) || vis == Some(Visibility.Package) && dep.package == m.package { continue }
       if vis == Some(Visibility.Package) {
         return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is package-internal (pub(pkg))"))
       }
@@ -848,9 +970,18 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       if visible[0] == None && visible[1] == None {
         return Err(problem("SHK-N001", site, "unknown name '" + imp.path + "." + n.text + "'"))
       }
-      let open = visible.iter().any(fn(v: Option[Visibility]) { v == Some(Visibility.Public) || v == Some(Visibility.Package) })
+      let mut reason: Option[String] = None
+      let mut open = false
+      for v in visible {
+        if let Some(v) = v {
+          match hidden_name(home, v, m.package) { Some(text) => { reason = Some(text) }, None => { open = true } }
+        }
+      }
       if !open {
-        return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is private"))
+        return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is " + reason.unwrap()))
+      }
+      if imp.visibility == Visibility.Public && !visible.contains(Some(Visibility.Public)) {
+        return Err(problem("SHK-N004", site, "cannot re-export package-internal '" + imp.path + "." + n.text + "' as pub"))
       }
     }
   }
@@ -868,13 +999,18 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
   load_with(sources, Map.new())
 }
 
+// A key is `path`, or `path\0local#id` for a module of a dependency: `local`
+// is its name in its own package, and `id` that package. Two dependencies can
+// name one package differently, so `path` does not identify it.
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
   let (_, entry) = sources[0]
-  let mut external: Set[String] = Set.new()
+  let mut packages: Map[String, String] = Map.new()
   for (key, _) in sources {
-    if key.contains("\0") { external = external.insert(key.split("\0")[0]) }
+    if let Some((path, local)) = key.split_once("\0") {
+      if let Some((_, id)) = local.split_once("#") { packages = packages.insert(path, id) }
+    }
   }
-  let l = Loader { parsed, sources, external, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
+  let l = Loader { parsed, sources, packages, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
   let mut l = visit(l, entry, 0, "@", None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
@@ -890,10 +1026,115 @@ fn macro_visibility_follows_the_package_boundary() {
   let source = "pub(pkg) macro inc(x: Int) -> Int { x + 1 }"
   let entry = ("@", "import dep as d\nfn f() -> Int { d.inc!(1) }")
   assert load([entry, ("dep", source)]).is_ok()
-  let foreign = ("dep\0lib", source)
+  let foreign = ("dep\0lib#1", source)
   let err = load([entry, foreign]).unwrap_err()
   assert err.code == "SHK-N004" && err.message == "macro 'd.inc!' is package-internal (pub(pkg))"
   assert load([("@", "import dep.{inc}\nfn main() {}"), foreign]).unwrap_err().code == "SHK-N004"
+}
+
+@test
+fn package_visibility_follows_the_package_boundary() {
+  let source = "pub(pkg) struct P { x: Int }\nimpl P { pub(pkg) fn new() -> P { P { x: 1 } } }\npub struct Q { x: Int }\nimpl Q { pub(pkg) fn new() -> Q { Q { x: 1 } } }\npub(pkg) fn f() -> Int { 1 }\npub(pkg) const N: Int = 1\npub(pkg) effect Ask() -> Int"
+  for code in ["import dep.{P}", "import dep.{f}", "import dep.{N}\nfn g() -> Int { N }", "import dep\nfn g() -> Int { dep.N }", "import dep\nconst M: Int = dep.N + 1", "import dep.{Ask}\nfn g() -> Int effects { Ask } { Ask() }", "import dep\nfn g(p: dep.P) {}", "import dep\nfn g() -> Int { dep.f() }", "import dep\nfn g() effects { dep.Ask } {}", "import dep\nfn g() { let _ = dep.Q.new() }", "import dep.{Q}\nfn g() { let _ = Q.new() }"] {
+    assert load([("@", code), ("dep", source)]).is_ok()
+    let err = load([("@", code), ("dep\0lib#1", source)]).unwrap_err()
+    assert err.code == "SHK-N004" && err.message.ends_with("is package-internal (pub(pkg))")
+  }
+  let err = load([("@", "pub import dep.{P}"), ("dep", source)]).unwrap_err()
+  assert err.code == "SHK-N004" && err.message == "cannot re-export package-internal 'dep.P' as pub"
+}
+
+@test
+fn a_reexport_keeps_the_package_of_its_declaration() {
+  let source = "pub struct Open { x: Int }\nimpl Open { pub(pkg) fn hidden() -> Open { Open { x: 1 } } }\npub(pkg) fn f() -> Int { 1 }\npub(pkg) macro inc(x: Int) -> Int { x + 1 }\npub(pkg) const N: Int = 1"
+  let inner = ("inner\0inner#1", source)
+  // Two names of one package, and the first import comes from the first.
+  let lib = ("lib\0lib#1", "import inner\npub import inner.{Open}\npub fn g() -> Int { let _ = Open.hidden()\n inner.f() + inner.inc!(inner.N) }")
+  let other = ("other\0api#1", "import inner\npub import inner.{Open}\npub fn g() -> Int { let _ = inner.Open.hidden()\n inner.f() + inner.inc!(inner.N) }")
+  let facade = ("facade\0lib#2", "pub import lib.{Open}")
+  for code in ["import lib.{Open}\nfn g() { let _ = Open.hidden() }", "import lib\nfn g() { let _ = lib.Open.hidden() }", "import other.{Open}\nfn g() { let _ = Open.hidden() }", "import facade.{Open}\nfn g() { let _ = Open.hidden() }"] {
+    let err = load([("@", code), lib, inner, other, facade]).unwrap_err()
+    assert err.code == "SHK-N004" && err.message.ends_with("is package-internal (pub(pkg))")
+  }
+  assert load([("@", "import lib\nimport other\nimport facade\nfn g() -> Int { lib.g() + other.g() }"), lib, inner, other, facade]).is_ok()
+  assert load([("@", "import lib.{Open}\nfn g() { let _ = Open.hidden() }"), ("lib", "pub import inner.{Open}"), ("inner", source)]).is_ok()
+}
+
+@test
+fn reexported_names_belong_to_the_module_that_declares_them() {
+  let base = ("base", "module base\npub struct Cell { n: Int }\nimpl Cell { pub fn new(n: Int) -> Cell { Cell { n } } }\npub effect Ask() -> Int")
+  let one = ("one", "module one\npub import base.{Cell, Ask}")
+  let two = ("two", "module two\npub import one.{Cell, Ask}")
+  for code in ["import two.{Cell, Ask}\nfn f() -> Cell effects { Ask } { Cell.new(Ask()) }", "import two as t\nfn f() -> t.Cell effects { t.Ask } { t.Cell.new(t.Ask()) }"] {
+    let modules = load([("@", code), two, one, base]).unwrap()
+    let entry = modules[0]
+    let calls = entry.program.arena.iter().filter(fn(e: ast.Expr) { match e.kind { Syntax.Expr(ExprKind.Call(n)) => n.text.ends_with("Cell@new"), Syntax.Expr(ExprKind.Perform(_)) => true, _ => false } }).collect()
+    assert calls.len() == 2
+  }
+  let err = load([("@", "import two as t\nfn f() -> t.Cel {}"), two, one, base]).unwrap_err()
+  assert err.code == "SHK-N001"
+}
+
+@test
+fn effect_rows_are_checked_everywhere() {
+  let a = ("a", "module a\npub struct Foo {}\npub effect Ask() -> Int\neffect Hidden() -> Int")
+  let ty = "fn() -> Int effects { Foo }"
+  for (code, message) in [
+    ("trait T { fn run(self: Self, cb: $) -> Int }", "unknown effect 'Foo'"),
+    ("trait T { fn run(self: Self) -> $ }", "unknown effect 'Foo'"),
+    ("trait T { fn run(self: Self, cb: $) -> Int { 1 } }", "unknown effect 'Foo'"),
+    ("trait T { fn run(self: Self) -> Int { let f: Option[$] = None\n 1 } }", "unknown effect 'Foo'"),
+    ("struct S {}\nimpl S { fn run(self: S, cb: $) -> Int { 1 } }", "unknown effect 'Foo'"),
+    ("type F = $", "unknown effect 'Foo'"),
+    ("struct S { f: $ }", "unknown effect 'Foo'"),
+    ("enum E { A($) }", "unknown effect 'Foo'"),
+    ("fn f(g: Array[$]) {}", "unknown effect 'Foo'"),
+    ("fn f() { let g: Option[$] = None }", "unknown effect 'Foo'"),
+    ("fn f() { let g = fn(h: $) { 1 } }", "unknown effect 'Foo'"),
+  ] {
+    let source = "import a\nimport a.{Foo, Ask}\n" + code
+    let err = load([("@", source.replace("$", ty)), a]).unwrap_err()
+    assert err.code == "SHK-E001" && err.message.starts_with(message)
+    let err = load([("@", source.replace("$", "fn() -> Int effects { Ask, a.Ask }")), a]).unwrap_err()
+    assert err.code == "SHK-E001" && err.message == "duplicate effect"
+    assert load([("@", source.replace("$", "fn() -> Int effects { a.Ask, State }")), a]).is_ok()
+  }
+  assert load([("@", "import a\nfn f() effects { a.Foo } {}"), a]).unwrap_err().code == "SHK-N001"
+  assert load([("@", "import a\nfn f() effects { a.Hidden } {}"), a]).unwrap_err().code == "SHK-N004"
+}
+
+@test
+fn local_names_hide_imported_types() {
+  let geo = ("geo", "module geo\npub struct Random { n: Int }\nimpl Random { pub fn len() -> Int { 1 } }\npub effect Ask(x: Int) -> Int")
+  let calls = fn(code: String) -> String {
+    let p = load([("@", "import geo.{Random, Ask}\n" + code), geo]).unwrap()[0].program
+    let mut out = ""
+    for e in p.arena {
+      match e.kind {
+        Syntax.Expr(ExprKind.Method(n)) => { out += "m" },
+        Syntax.Expr(ExprKind.Call(n)) => { out += "c" },
+        Syntax.Expr(ExprKind.Perform(n)) => { out += "p" },
+        _ => (),
+      }
+    }
+    out
+  }
+  assert calls("fn f() -> Int { Random.len() }") == "c"
+  assert calls("fn f(Random: Array[Int]) -> Int { Random.len() }") == "m"
+  assert calls("fn f(x: Array[Int]) -> Int { let n = Random.len()\n let Random = x\n Random.len() }") == "cm"
+  assert calls("fn f(x: Array[Int]) -> Int { let Random = [Random.len()]\n Random.len() }") == "cm"
+  assert calls("fn f(x: Array[Int]) -> Int { { let Random = x\n Random.len() }\n Random.len() }") == "mc"
+  assert calls("fn f() -> fn(Array[Int]) -> Int { fn(Random: Array[Int]) { Random.len() } }") == "m"
+  assert calls("fn f(x: Array[Int]) -> Int { match x { Random @ [_] => Random.len(), _ => Random.len() } }") == "mc"
+  assert calls("fn f(x: Array[Array[Int]]) { for mut Random in x { Random.len() }\n Random.len() }") == "mc"
+  assert calls("fn f(x: Option[Array[Int]]) { if let Some(mut Random) = x { Random.len() } else { Random.len() } }") == "mc"
+  assert calls("fn f(x: Array[Int]) requires Random.len() == 1 { }") == "c"
+  assert calls("fn f(Random: Array[Int]) requires Random.len() == 1 { }") == "m"
+  assert calls("struct S {}\nimpl S { fn f(self: S, Random: Array[Int]) -> Int { Random.len() } }") == "m"
+  assert calls("trait T { fn f(self: Self, Random: Array[Int]) -> Int { Random.len() } }") == "m"
+  assert calls("struct Cell {}\nimpl Cell { fn len() -> Int { 1 } }\nfn f(Cell: Array[Int]) -> Int { Cell.len() }\nfn g() -> Int { Cell.len() }") == "mc"
+  assert calls("fn f(Ask: fn(Int) -> Int) -> Int { Ask(1) }") == "c"
+  assert calls("fn f() -> Int effects { Ask } { Ask(1) }") == "p"
 }
 
 @test
@@ -967,31 +1208,19 @@ pub fn module_by_path(g: Globals, path: String) -> Option[Int] {
 // The module and raw name that `text`, written in module `m`, names:
 // `alias::raw`, a name imported one by one, or a name of `m` itself.
 pub fn origin(g: Globals, m: Int, text: String) -> (Int, String) {
-  match text.split_once("::") {
+  let (path, raw) = match text.split_once("::") {
     Some((alias, raw)) => match alias_module(g, m, alias) {
-      Some(dep) => match reexport(g.modules[dep], raw) {
-        Some(path) => (module_by_path(g, path).unwrap_or(dep), raw),
-        None => (dep, raw),
-      },
+      Some(dep) => (Some(declaring_path(g.modules[dep], raw)), raw),
+      None => (None, text),
+    },
+    None => (g.modules[m].selected.get(owner_of(text)), text),
+  }
+  match path {
+    Some(path) => match module_by_path(g, path) {
+      Some(dep) => (dep, raw),
       None => (m, text),
     },
-    None => {
-      let head = match text.split_once(".") {
-        Some((h, _)) => h,
-        None => text,
-      }
-      let head = match head.split_once("@") {
-        Some((h, _)) => h,
-        None => head,
-      }
-      match g.modules[m].selected.get(head) {
-        Some(path) => match module_by_path(g, path) {
-          Some(dep) => (dep, text),
-          None => (m, text),
-        },
-        None => (m, text),
-      }
-    },
+    None => (m, text),
   }
 }
 
@@ -1043,9 +1272,24 @@ pub fn value_name(g: Globals, m: Int, text: String) -> String {
 
 // ------------------------------------------------------------- lowering
 
-pub fn row_of(e: ast.Effects) -> Row {
+// The module that declares the effect that `text` names in `m`.
+pub fn effect_of(g: Globals, m: Int, text: String) -> Option[(Int, ast.Prototype)] {
+  let (home, raw) = origin(g, m, text)
+  match operation(g, home, raw) { Some(op) => Some((home, op)), None => None }
+}
+
+// A label is named after the declaration, like a type, so that `Ask`,
+// `a.Ask` and the `Ask` of the module `a` itself are one effect.
+fn effect_label(g: Globals, m: Int, text: String) -> String {
+  if parser.builtin_effect(text) {
+    return text
+  }
+  match effect_of(g, m, text) { Some((home, op)) => g.modules[home].prefix + op.name.text, None => text }
+}
+
+pub fn row_of(g: Globals, m: Int, e: ast.Effects) -> Row {
   let mut labels: Array[String] = []
-  for n in e.labels { labels = labels.push(n.text) }
+  for n in e.labels { labels = labels.push(effect_label(g, m, n.text)) }
   let tail = match e.tail {
     Some(n) => Some(n.text),
     None => None,
@@ -1147,7 +1391,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
     TypeKind.Function(params, result, eff, asynchronous) => {
       let mut out: Array[Ty] = []
       for i in params { out = out.push(lower(g, m, generics, i)?) }
-      let row = row_of(eff)
+      let row = row_of(g, m, eff)
       Ok(Ty.TyFn(out, lower(g, m, generics, result)?, Row { callback: asynchronous, ..row }))
     },
     TypeKind.Dyn(bounds) => {
@@ -1397,7 +1641,8 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
   let mut params: Array[Ty] = []
   let mut seen: Set[String] = Set.new()
   for p in s.params {
-    seen = unique(seen, p.name.text, at(g.modules[m].file, p.name.span))?
+    // `_` binds no name, so a signature can repeat it.
+    if p.name.text != "_" { seen = unique(seen, p.name.text, at(g.modules[m].file, p.name.span))? }
     params = match p.annotation {
       Some(t) => params.push(lower(g, m, generics, t)?),
       None => params.push(Ty.TyOther("_")),
@@ -1407,7 +1652,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
     Some(t) => lower(g, m, generics, t)?,
     None => Ty.TyUnit,
   }
-  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
 }
 
 // The built-in method table, by method name, and the static functions.
@@ -1744,7 +1989,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
               return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
             }
           }
-          let row = row_of(req.effect_row)
+          let row = row_of(g, home, req.effect_row)
           let extra = actual.row.labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
           if actual.row.tail != None && row.tail == None && extra.is_empty() {
             return Err(problem("SHK-T007", actual.decl, prefix + " must keep the effects of the trait declaration" + types.show_row(row)))
@@ -1901,7 +2146,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       if f.test || name == "main" {
         for label in f.signature.effect_row.labels {
           if !parser.builtin_effect(label.text) {
-            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text + " at entry point"))
+            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text.replace("::", ".") + " at entry point"))
           }
         }
       }
