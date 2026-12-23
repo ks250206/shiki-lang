@@ -1,15 +1,40 @@
 //! Where the text that the frozen frontend reads was written. Each host pass
 //! before the parser records what it replaced, so that an editor can send its
 //! cursor through all of them and read the answer back in its own text.
+use crate::origin::Origin;
 use shiki_syntax::{Kind, Span, Token};
 use std::ops::Range;
 
 /// The replacements of one pass, in order. The text between them is the same.
-type Step = Vec<(Range<usize>, Range<usize>)>;
+type Edits = Vec<(Range<usize>, Range<usize>)>;
+
+#[derive(Clone, Debug, Default)]
+struct Step {
+    edits: Edits,
+    /// What the pass recorded itself. It also knows the names that the pass
+    /// moved or copied twice, which the comparison of two texts cannot tell.
+    origin: Option<Origin>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Rewrite {
     steps: Vec<Step>,
+}
+
+impl Step {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn forward(&self, at: usize) -> usize {
+        let origin = self.origin.as_ref();
+        if let Some(found) = origin.and_then(|o| o.copy_of(at..at + 1)) {
+            return found.start;
+        }
+        let before = self.edits.partition_point(|(old, _)| old.start <= at);
+        match before.checked_sub(1).map(|i| &self.edits[i]) {
+            Some((old, new)) if at < old.end => new.start,
+            Some((old, new)) => new.end + (at - old.end),
+            None => at,
+        }
+    }
 }
 
 impl Rewrite {
@@ -21,7 +46,7 @@ impl Rewrite {
         }
         edits.sort_by_key(|(old, _)| old.start);
         let mut out = String::with_capacity(source.len() + edits.len() * 20);
-        let mut step = Step::with_capacity(edits.len());
+        let mut step = Edits::with_capacity(edits.len());
         let mut last = 0;
         for (old, text) in edits {
             out.push_str(&source[last..old.start]);
@@ -32,7 +57,18 @@ impl Rewrite {
         }
         out.push_str(&source[last..]);
         *source = out;
-        self.steps.push(step);
+        self.steps.push(Step {
+            edits: step,
+            origin: None,
+        });
+    }
+
+    /// Record a pass that returns its new text and the origin of its parts.
+    pub fn trace(&mut self, old: &str, new: &str, origin: &Origin) {
+        if old != new {
+            self.compare(old, new);
+            self.steps.last_mut().expect("a new step").origin = Some(origin.clone());
+        }
     }
 
     /// Record a pass that only returns its new text. Tokens that both texts
@@ -81,7 +117,7 @@ impl Rewrite {
             }
         }
         pairs.extend((1..=tail).rev().map(|i| (a.len() - i, b.len() - i)));
-        let mut step = Step::new();
+        let mut step = Edits::new();
         let mut last = (0, 0);
         let mut starts: Vec<_> = pairs.iter().map(|&(i, j)| (a[i].span, b[j].span)).collect();
         let end = |text: &str| Span {
@@ -96,34 +132,37 @@ impl Rewrite {
             }
             last = (x.end, y.end);
         }
-        self.steps.push(step);
+        self.steps.push(Step {
+            edits: step,
+            origin: None,
+        });
     }
 
     /// The offset in the new text of the token that starts at `at`, or that
     /// has `at` inside.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub fn forward(&self, mut at: usize) -> usize {
         for step in &self.steps {
-            let before = step.partition_point(|(old, _)| old.start <= at);
-            if let Some((old, new)) = before.checked_sub(1).map(|i| &step[i]) {
-                at = if at < old.end {
-                    new.start
-                } else {
-                    new.end + (at - old.end)
-                };
-            }
+            at = step.forward(at);
         }
         at
     }
 
     /// The span in the new text of a token of the old text.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub fn forward_span(&self, span: Span) -> Span {
-        let start = self.forward(span.start);
-        let last = self.forward(span.end.saturating_sub(1).max(span.start));
-        // A replaced token ends where its replacement ends.
-        let mut end = span.end;
+        let (mut start, mut end) = (span.start, span.end);
+        let mut last = span.end.saturating_sub(1).max(span.start);
         for step in &self.steps {
-            let before = step.partition_point(|(old, _)| old.start < end);
-            if let Some((old, new)) = before.checked_sub(1).map(|i| &step[i]) {
+            if let Some(found) = step.origin.as_ref().and_then(|o| o.copy_of(start..end)) {
+                (start, end) = (found.start, found.end);
+                last = end - 1;
+                continue;
+            }
+            (start, last) = (step.forward(start), step.forward(last));
+            // A replaced token ends where its replacement ends.
+            let before = step.edits.partition_point(|(old, _)| old.start < end);
+            if let Some((old, new)) = before.checked_sub(1).map(|i| &step.edits[i]) {
                 end = new.end + end.saturating_sub(old.end);
             }
         }
@@ -137,7 +176,18 @@ impl Rewrite {
     /// The span in the old text, or `None` for text that a pass added. The
     /// name that replaced a whole token stands for that token.
     pub fn back(&self, mut span: Span) -> Option<Span> {
-        for step in self.steps.iter().rev() {
+        for Step {
+            edits: step,
+            origin,
+        } in self.steps.iter().rev()
+        {
+            let exact = origin
+                .as_ref()
+                .and_then(|o| o.copied_from(span.start..span.end));
+            if let Some(found) = exact {
+                (span.start, span.end) = (found.start, found.end);
+                continue;
+            }
             let before = step.partition_point(|(_, new)| new.start <= span.start);
             let first = before.checked_sub(1).map(|i| &step[i]);
             let start = match first {
@@ -215,6 +265,33 @@ mod tests {
             rewrite.back(at(&lowered, "alias.Cell.new")),
             Some(at(old, "Cell.new"))
         );
+    }
+
+    // Two texts alone do not tell which `b` was moved.
+    #[test]
+    fn a_recorded_pass_keeps_moved_names() {
+        let old = "(a, b) = (b, a)";
+        let mut out = crate::origin::Rewrite::new(old);
+        out.insert("{ let t = ");
+        out.copy(10..11);
+        out.insert("; b = ");
+        out.copy(13..14);
+        out.insert(" }");
+        let (new, origin) = out.finish();
+        let mut rewrite = Rewrite::default();
+        rewrite.trace(old, &new, &origin);
+        let span = |start: usize| Span {
+            file: 0,
+            start,
+            end: start + 1,
+        };
+        let (b, a) = (new.find("= b").unwrap() + 2, new.rfind('a').unwrap());
+        for (written, made) in [(10, b), (13, a)] {
+            assert_eq!(rewrite.back(span(made)), Some(span(written)));
+            assert_eq!(rewrite.forward_span(span(written)), span(made));
+            assert_eq!(rewrite.forward(written), made);
+        }
+        assert_eq!(rewrite.back(span(new.find('t').unwrap())), None);
     }
 
     #[test]

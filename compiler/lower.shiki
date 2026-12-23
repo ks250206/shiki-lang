@@ -1026,7 +1026,7 @@ fn trap_if(cx: Context, s: State, at: ir.Span, bad: Int, code: String, message: 
 // Native code keeps the bits of a U64 in an Int. Whatever depends on the
 // sign of the Int must be selected from the source type. The other targets
 // flip the sign bit, so that the order of the Ints is that of the numbers.
-fn unsigned(cx: Context, t: types.Ty) -> Bool { !cx.p.table.fixed && !cx.p.table.language.numbers && t == types.Ty.TyFixed("U64") }
+fn unsigned(cx: Context, t: types.Ty) -> Bool { !cx.p.table.fixed && !cx.p.table.native.numbers && t == types.Ty.TyFixed("U64") }
 
 // The source types which one value of `t` directly contains. A trait object
 // contains any type which the program converts to it.
@@ -1056,7 +1056,7 @@ fn unsigned_within(cx: Context, t: types.Ty) -> Bool { unsigned_in(cx, t, [], []
 // checked, so only the arguments are new. Its instances have no end.
 fn unsigned_in(cx: Context, t: types.Ty, seen: Array[types.Ty], path: Array[String]) -> (Bool, Array[types.Ty]) {
   // A native program holds a U64 in a record, which renders and compares itself.
-  if cx.p.table.language.numbers {
+  if cx.p.table.native.numbers {
     return (false, seen)
   }
   match t {
@@ -1174,14 +1174,14 @@ fn has_basic(cx: Context) -> Bool { cx.p.by_name.contains_key("<prelude>.order_o
 // The width of a type that an Int carries in a native program (#657).
 fn carried_width(cx: Context, t: types.Ty) -> Option[String] {
   match t {
-    types.Ty.TyFixed(w) if cx.p.table.language.numbers && shapes.limits(w).is_some() => Some(w),
+    types.Ty.TyFixed(w) if cx.p.table.native.numbers && shapes.limits(w).is_some() => Some(w),
     _ => None,
   }
 }
 
 // A U64 of a native program is the record WgU64 of basic.shiki. A place of
 // that type has no source type, only the name of the record.
-fn is_u64(cx: Context, t: types.Ty) -> Bool { cx.p.table.language.numbers && (t == types.Ty.TyFixed("U64") || t == types.Ty.TyNamed(shapes.U64, [])) }
+fn is_u64(cx: Context, t: types.Ty) -> Bool { cx.p.table.native.numbers && (t == types.Ty.TyFixed("U64") || t == types.Ty.TyNamed(shapes.U64, [])) }
 
 fn u64_literal(cx: Context, s: State, at: ir.Span, text: String) -> Out {
   let bits = ir.unsigned(text).ok().ok_or(hir.reject(at, "integer literal"))?
@@ -4387,7 +4387,8 @@ fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
 // types.
 fn coded(cx: Context, t: types.Ty) -> Bool { cx.p.table.fixed && coded_in(cx, t, []) }
 
-fn coded_in(cx: Context, t: types.Ty, seen: Array[types.Ty]) -> Bool {
+// `path` holds the declarations around `t`, as in `unsigned_in`.
+fn coded_in(cx: Context, t: types.Ty, path: Array[String]) -> Bool {
   match t {
     types.Ty.TyFixed(w) => w == "U64" || w.ends_with("128"),
     types.Ty.TyNarrow(w) => w != "F32",
@@ -4397,17 +4398,17 @@ fn coded_in(cx: Context, t: types.Ty, seen: Array[types.Ty]) -> Bool {
     types.Ty.TyNamed("Quantity", _) if units.dim(t) != "" => true,
     types.Ty.TyNamed("Complex", args) => args != [types.Ty.TyF64],
     types.Ty.TyNamed(q, args) if q != types.TUPLE => {
-      if seen.contains(t) {
-        return false
-      }
-      let seen = seen.push(t)
-      if args.iter().any(fn(a: types.Ty) { coded_in(cx, a, seen) }) {
+      if args.iter().any(fn(a: types.Ty) { coded_in(cx, a, path) }) {
         return true
       }
+      if path.contains(q) {
+        return false
+      }
+      let path = path.push(q)
       let fields = variants_of(cx, q, args)
-      fields.iter().any(fn(f: (String, Array[(String, types.Ty)])) { f.1.iter().any(fn(x: (String, types.Ty)) { coded_in(cx, x.1, seen) }) })
+      fields.iter().any(fn(f: (String, Array[(String, types.Ty)])) { f.1.iter().any(fn(x: (String, types.Ty)) { coded_in(cx, x.1, path) }) })
     },
-    _ => types.parts(t).iter().any(fn(a: types.Ty) { coded_in(cx, a, seen) }),
+    _ => types.parts(t).iter().any(fn(a: types.Ty) { coded_in(cx, a, path) }),
   }
 }
 
@@ -4916,7 +4917,7 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
   match result {
     types.Ty.TyInt => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     types.Ty.TyF64 => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
-    types.Ty.TyNarrow(_) if cx.p.table.language.numbers => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
+    types.Ty.TyNarrow(_) if cx.p.table.native.numbers => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
     _ if carried_width(cx, result).is_some() => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     _ if is_u64(cx, result) => Ok(Some(u64_literal(cx, s, at, "0")?)),
     types.Ty.TyBool => Ok(Some(literal(s, at, lexer.Literal.Bool(false))?)),
@@ -5069,12 +5070,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
           if spec != "" && !lexer.valid_spec(spec) {
             return Err(hir.reject(at, "format specifier"))
           }
-          let ready = if spec.starts_with(".") && !interpolated && (cx.p.table.language.formatting || cx.p.table.wasm) { finite(cx, s, at, vs[index])? } else if cx.p.table.wasm && interpolated && spec.contains(".") {
-            // The interpolated form is `to_fixed` and `unwrap`.
-            let (s, finite) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("f64.is_finite", [vs[index]]))?
-            let (s, bad) = cfg.emit(s, at, Ty.Bool, Op.Not(finite))
-            trap_if(cx, s, at, bad, "SHK-R003", "called unwrap on None")?
-          } else { s }
+          let ready = if spec.starts_with(".") && !interpolated && (cx.p.table.language.formatting || cx.p.table.wasm) { finite(cx, s, at, vs[index])? } else { s }
           render_field(cx, ready, at, vs[index], t, spec)?
         }
         let (e, value) = append_text(cx, d, at, out, arg)?
@@ -5251,10 +5247,10 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     let (s, word) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_xor", [vs[0], mask]))
     return emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", [word]))
   }
-  if cx.p.table.language.numbers && n.text == "F64.from_bits" && vs.len() == 1 {
+  if cx.p.table.native.numbers && n.text == "F64.from_bits" && vs.len() == 1 {
     return u64_call(cx, s, at, "f64_bits", [types.Ty.TyFixed("U64")], vs, types.Ty.TyF64)
   }
-  if (cx.p.table.bootstrap || cx.p.table.language.numbers) && n.text == "F64.from_bits" {
+  if (cx.p.table.bootstrap || cx.p.table.native.numbers) && n.text == "F64.from_bits" {
     return emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", vs))
   }
   if cx.p.table.language.cells && n.text == "Cell.new" && vs.len() == 1 {
@@ -5616,7 +5612,7 @@ fn same_pattern(cx: Context, a: Int, b: Int) -> Bool {
 // Patterns compare the ordered word inside a U64.
 fn u64_word(cx: Context, s: State, at: ir.Span, d: ir.Definition) -> Result[Option[(State, Int)], Problem] {
   match d.ty {
-    Ty.Adt(i, _) if cx.p.table.language.numbers && cx.p.table.ids.get(shapes.U64) == Some(i) => Ok(Some(emit(cx, s, at, Ty.Int, Op.Field(d.id, 0))?)),
+    Ty.Adt(i, _) if cx.p.table.native.numbers && cx.p.table.ids.get(shapes.U64) == Some(i) => Ok(Some(emit(cx, s, at, Ty.Int, Op.Field(d.id, 0))?)),
     _ => Ok(None),
   }
 }
@@ -5646,7 +5642,7 @@ fn range_case(cx: Context, initial: State, tree: Tree, pending: Array[Row], d: i
     if let Some(n) = pattern_number(l) { ends = ends.push(match l { lexer.Literal.Int(_) if wide.is_some() => n ^ Int.MIN, _ => n }) }
     let (next, bound) = match l {
       _ if wide.is_some() => u64_bound(s, at, l)?,
-      lexer.Literal.Fixed(w, text) if cx.p.table.language.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+      lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
       _ => literal(s, at, l)?,
     }
     let (end, inside) = cfg.emit(next, at, Ty.Bool, if i == 0 { Op.Compare("le", bound, word) } else { Op.Compare(if inclusive { "le" } else { "lt" }, word, bound) })
@@ -5887,7 +5883,7 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       cond = eq
     } else if d.ty == Ty.Int || d.ty == Ty.Char || d.ty == Ty.String || width != "" {
       let (next, v) = match l {
-        lexer.Literal.Fixed(w, text) if cx.p.table.language.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+        lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
         lexer.Literal.Int(n) if width != "" => library_number(cx, s, at, width, n.to_string())?,
         lexer.Literal.Fixed(w, text) if cx.p.table.fixed => library_number(cx, s, at, w, text)?,
         _ => literal(s, at, l)?,
@@ -7962,9 +7958,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return literal(initial, at, lexer.Literal.Int(x))
     },
-    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.language.numbers && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
-    ExprKind.Lit(lexer.Literal.Fixed("U64", x)) if cx.p.table.language.numbers => return u64_literal(cx, initial, at, x),
-    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.language.numbers && is_u64(cx, inferred(cx, id)?) => return u64_literal(cx, initial, at, x.to_string()),
+    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.native.numbers && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
+    ExprKind.Lit(lexer.Literal.Fixed("U64", x)) if cx.p.table.native.numbers => return u64_literal(cx, initial, at, x),
+    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.native.numbers && is_u64(cx, inferred(cx, id)?) => return u64_literal(cx, initial, at, x.to_string()),
     ExprKind.Lit(l) => return literal(initial, at, l),
     ExprKind.Closure(_, _, _, _, asynchronous, _) if !asynchronous || cx.p.table.language.coroutines => return lift(cx, initial, id, mono.Target.Lambda),
     ExprKind.Method(n) if n.text == "@to" || n.text == "@format_unit" => return converted(cx, initial, id, c, n.text == "@format_unit"),
@@ -8023,7 +8019,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           }
         }
         if let Some((name, member)) = n.text.split_once(".") {
-          if cx.p.table.language.numbers {
+          if cx.p.table.native.numbers {
             if let Some((lo, hi, _)) = shapes.limits(name) {
               if member == "MIN" || member == "MAX" {
                 return literal(initial, at, lexer.Literal.Int(if member == "MIN" { lo } else { hi }))
@@ -8037,13 +8033,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         if let Some(limit) = comptime.float_limit(n.text) {
           return literal(initial, at, lexer.Literal.Float(limit))
         }
-        if cx.p.table.language.numbers {
+        if cx.p.table.native.numbers {
           if let Some(limit) = narrow_limit(n.text) {
             let (s, wide) = literal(initial, at, lexer.Literal.Float(limit))?
             return emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Intrinsic("f64.to_f32", [wide]))
           }
         }
-        if cx.p.table.language.numbers && (n.text == "U64.MIN" || n.text == "U64.MAX") {
+        if cx.p.table.native.numbers && (n.text == "U64.MIN" || n.text == "U64.MAX") {
           return u64_literal(cx, initial, at, if n.text == "U64.MIN" { "0" } else { "18446744073709551615" })
         }
         if n.text == "Int.MIN" || n.text == "Int.MAX" {
@@ -8067,7 +8063,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
                   }
                 }
                 if let lexer.Literal.Fixed("U64", x) = l {
-                  if cx.p.table.language.numbers {
+                  if cx.p.table.native.numbers {
                     return u64_literal(cx, initial, at, x)
                   }
                 }
@@ -8544,12 +8540,12 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       "to_upper" | "to_uppercase" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
-      "to_bits" if (cx.p.table.bootstrap || cx.p.table.language.numbers) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
-      "to_f32" | "to_f16" | "to_bf16" if (n.text == "to_f32" || cx.p.table.fixed || cx.p.table.bootstrap || cx.p.table.language.numbers) => Op.Intrinsic("f64." + n.text, vs),
+      "to_bits" if (cx.p.table.bootstrap || cx.p.table.native.numbers) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
+      "to_f32" | "to_f16" | "to_bf16" if (n.text == "to_f32" || cx.p.table.fixed || cx.p.table.bootstrap || cx.p.table.native.numbers) => Op.Intrinsic("f64." + n.text, vs),
       "is_infinite" | "is_finite" | "is_nan" if ["F32", "F16", "BF16"].iter().any(fn(w: String) { inferred(cx, c[0]) == Ok(types.Ty.TyNarrow(w)) }) => Op.Intrinsic("f64." + n.text, vs),
-      "is_infinite" if inferred(cx, c[0])? == types.Ty.TyF64 || cx.p.table.bootstrap || cx.p.table.language.numbers => Op.Intrinsic("f64.is_infinite", vs),
+      "is_infinite" if inferred(cx, c[0])? == types.Ty.TyF64 || cx.p.table.bootstrap || cx.p.table.native.numbers => Op.Intrinsic("f64.is_infinite", vs),
       "to_f64" if unsigned(cx, inferred(cx, c[0])?) => return prelude_apply(cx, s, at, "unsigned_to_f64", [types.Ty.TyInt], vs, types.Ty.TyF64),
-      "to_f64" if (cx.p.table.bootstrap || cx.p.table.language.numbers) && inferred(cx, c[0])? != types.Ty.TyInt && !(cx.p.table.fixed && (match inferred(cx, c[0])? { types.Ty.TyFixed(_) => true, _ => false })) => return Ok((s, vs[0])),
+      "to_f64" if (cx.p.table.bootstrap || cx.p.table.native.numbers) && inferred(cx, c[0])? != types.Ty.TyInt && !(cx.p.table.fixed && (match inferred(cx, c[0])? { types.Ty.TyFixed(_) => true, _ => false })) => return Ok((s, vs[0])),
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyInt => Op.Intrinsic("int.to_f64", vs),
       _ if inferred(cx, c[0])? == types.Ty.TyChar && yields("char." + n.text, t) => Op.Intrinsic("char." + n.text, vs),
       _ if inferred(cx, c[0])? == types.Ty.TyF64 && yields("f64." + n.text, t) => Op.Intrinsic("f64." + n.text, vs),

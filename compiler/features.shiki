@@ -24,8 +24,6 @@ pub struct Language {
   pub console_handlers: Bool,
   // `Cell` and the three `$cell` operations (#640).
   pub cells: Bool,
-  // Integers below 64 bits as Int, U64 as a prelude record, F16 and BF16 (#643).
-  pub numbers: Bool,
   // Operators of declared types, elementwise arrays, `**`, `Ord` order (#643).
   pub operators: Bool,
   // Associated, trait-qualified and generic calls, function values, `a?.b` (#643).
@@ -55,6 +53,9 @@ pub struct Native {
   pub slot_assertions: Bool,
   // `main` starts its frame on the executor of the host provider.
   pub executor_entry: Bool,
+  // Integers below 64 bits as Int, U64 as a prelude record, F16 and BF16. The
+  // Wasm targets have carriers of their own for every fixed width (#643).
+  pub numbers: Bool,
 }
 
 pub struct Host {
@@ -68,7 +69,7 @@ pub struct Features { pub language: Language, pub native: Native, pub host: Host
 
 fn language(on: Bool) -> Language {
   Language {
-    coroutines: on, tasks: on, effect_rows: on, console_handlers: on, cells: on, numbers: on, operators: on, members: on,
+    coroutines: on, tasks: on, effect_rows: on, console_handlers: on, cells: on, operators: on, members: on,
     conversions: on, formatting: on, collections: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
   }
 }
@@ -78,7 +79,7 @@ fn language(on: Bool) -> Language {
 pub fn native() -> Features {
   Features {
     language: Language { console_handlers: false, ..language(true) },
-    native: Native { c_calls: true, slot_assertions: true, executor_entry: true },
+    native: Native { c_calls: true, slot_assertions: true, executor_entry: true, numbers: true },
     host: Host { services: true, streams: true },
   }
 }
@@ -87,7 +88,7 @@ pub fn native() -> Features {
 pub fn portable(language: Language) -> Features {
   Features {
     language,
-    native: Native { c_calls: false, slot_assertions: false, executor_entry: false },
+    native: Native { c_calls: false, slot_assertions: false, executor_entry: false, numbers: false },
     host: Host { services: false, streams: false },
   }
 }
@@ -112,7 +113,6 @@ pub fn named(names: Array[String]) -> Option[Language] {
       "effect_rows" => Language { effect_rows: true, ..out },
       "console_handlers" => Language { console_handlers: true, ..out },
       "cells" => Language { cells: true, ..out },
-      "numbers" => Language { numbers: true, ..out },
       "operators" => Language { operators: true, ..out },
       "members" => Language { members: true, ..out },
       "conversions" => Language { conversions: true, ..out },

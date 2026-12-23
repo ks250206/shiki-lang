@@ -27,7 +27,7 @@ Stage 0 の凍結ファイルは変更しない。
 | レコード | 内容 | 選べる出力先 |
 | --- | --- | --- |
 | `Language` | 結果が普通の Core になる言語機能。16 個（#637 の 15 個と、#639 の `console_handlers`） | すべて |
-| `Native` | `c_calls`、`slot_assertions`、`executor_entry` | Native だけ |
+| `Native` | `c_calls`、`slot_assertions`、`executor_entry`、`numbers` | Native だけ |
 | `Host` | `services`、`streams` | Native だけ |
 
 | 構成 | 使う経路 | 内容 |
@@ -58,7 +58,6 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | `effect_rows` | trait オブジェクトのメソッドの効果、プレリュードのコールバックの効果 | `lower.declaration` 2136、`hir.configured_with` 141 | [#639](https://github.com/ks250206/shiki-lang/issues/639) |
 | `console_handlers` | `Console.capture` と `Console.handle` を抽象操作 `$console.capture`・`$console.handle` へ変換（[ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)）。Native の後段は未対応で、選ばない | #639 で追加（旧参照なし） | #639 |
 | `cells` | `Cell` と `$cell.get`・`$cell.set`・`$cell.take` | `lower.invoke` 2801、`raw_expr` 5729、操作の登録（下記） | [#640](https://github.com/ks250206/shiki-lang/issues/640) |
-| `numbers` | 64 ビット未満の整数を `Int` で、`U64` をプレリュードのレコードで、`F16`・`BF16` を `F64` で運ぶ | `lower.carried_width` 904、`is_u64` 911、`default_value` 2589、`invoke` 2795・2798、`u64_word` 3114、`range_case` 3144、`decision` 3385、`raw_expr` 5285・5286・5287・5348・5362・5368・5392・5787・5788・5789・5791・5792・5795、`shapes.lower` 176・178・179・180、`shapes.collect` 382（`U64` の予約）、`hir.configured_with` 223 | [#643](https://github.com/ks250206/shiki-lang/issues/643) |
 | `operators` | 宣言した型の演算子、配列の要素ごとの演算、`**`、`Ord` による順序 | `lower.array_binary` 271、`mixed_binary` 503、`binary_expr` 523、`scalar_binary` 618・623、`typed_binary` 858、`updated` 880、`raw_expr` 5585 | #643 |
 | `members` | 関連関数、trait 名で修飾した呼び出し、型引数を持つ関数値、`a?.b` | `lower.trait_receiver` 1988、`optional_access` 5118、`generic_function` 5205、`explicit_method` 5240、`raw_expr` 5440・5754・5799 | #643 |
 | `conversions` | `parse`、`from`、`try_from`、`into` | `lower.invoke` 2856・2932、`raw_expr` 5548 | #643 |
@@ -66,7 +65,7 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | `collections` | 要素の型で選ぶプレリュードのメソッド、範囲の値、`in` | `lower.stepped` 1540、`basic_method` 2296、`invoke` 2965、`raw_expr` 5457・5576 | #643 |
 | `records` | 契約付きレコード、newtype、フィールドの既定値、affine なレコード | `lower.inferred` 104、`default_value` 2601、`raw_expr` 5312・5430・5626・5659、`shapes.declaration`（affine） | #643 |
 | `matching` | ワイルドカードのない整数の網羅 `match` | `lower.decision` 3266 | #643 |
-| `diverging` | `Never`、`panic`、`todo`、`unreachable` | `lower.raw_expr` 5429、`shapes.lower` 185 | #643 |
+| `diverging` | 値の型としての `Never`（WasmGC の生成器はまだ拒否する）。`panic`・`todo`・`unreachable` の後始末と停止（Wasm は #641 の停止処理を使い、このフラグなしでも変換する） | `lower.raw_expr` 5429、`shapes.lower` 185 | #643 |
 | `test_functions` | `@test` の関数を普通の関数としても変換 | `lower.function` 5878 | #643 |
 | `codecs` | Json・Toml・Yaml・Csv の静的コーデック | `lower.invoke` 2727、`cli.command` の `native &&`（同種のフラグ） | [#644](https://github.com/ks250206/shiki-lang/issues/644) |
 
@@ -77,6 +76,7 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | `native.c_calls` | `extern "C"` を `$c.` の操作として登録し、`Unsafe` で許す | `lower.await_direct` 4307、`instances` 6030、`shapes.row` 127 | 使わない |
 | `native.slot_assertions` | 失敗した `assert` が被演算子を Slot から描画する Core の形 | `lower.lower_assert` 656、`assertion` 701、`statement` 1260 | 使わない。診断は #641 が検証する |
 | `native.executor_entry` | `main` のフレームをホストプロバイダーの実行器で始める | `lower.function` 5941 | 使わない。入口の駆動は #638 が決める |
+| `native.numbers` | 64 ビット未満の整数を `Int` で、`U64` をプレリュードのレコードで、`F16`・`BF16` を `F64` で運ぶ | `lower.carried_width` 904、`is_u64` 911、`default_value` 2589、`invoke` 2795・2798、`u64_word` 3114、`range_case` 3144、`decision` 3385、`raw_expr` 5285・5286・5287・5348・5362・5368・5392・5787・5788・5789・5791・5792・5795、`shapes.lower` 176・178・179・180、`shapes.collect` 382（`U64` の予約）、`hir.configured_with` 223 | 使わない。すべての固定幅と `F16`・`BF16` を Wasm の運び方で表す（#643） |
 
 ### 3. ホスト操作
 

@@ -2238,7 +2238,7 @@ fn adapt_text(
         let (text, passes) = shiki_compiler::compiler_host::host_origin(source);
         *place =
             Origin::parse(&passes, &text, source).unwrap_or_else(|| Origin::between(&text, source));
-        rewrite.compare(source, &text);
+        rewrite.trace(source, &text, place);
         *source = text;
     }
     *place = bindings::adapt(source, rewrite, effect).after(place);
@@ -2249,14 +2249,17 @@ fn adapt_text(
         trace,
         original.as_deref(),
     );
-    rewrite.compare(source, &text);
+    rewrite.trace(source, &text, &pass);
     *source = text;
     *place = pass.after(place);
     // Keep the translated text available for diagnostics if a cursor is invalid.
     let before = source.contains("generator").then(|| source.clone());
     let lowered = streams::lower(source);
     if let Some(before) = before {
-        rewrite.compare(&before, source);
+        match &lowered {
+            Ok(origin) => rewrite.trace(&before, source, origin),
+            Err(_) => rewrite.compare(&before, source),
+        }
     }
     *place = lowered?.after(place);
     Ok(())

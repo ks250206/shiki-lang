@@ -733,7 +733,6 @@ fn padding_limits() {
 }
 
 /// The rendering of interpolated fields never changes the public `.format()`.
-/// The Wasm targets reject that method, as before.
 #[test]
 fn public_format_keeps_its_grammar() {
     let cli = Cli::new();
@@ -747,20 +746,12 @@ fn public_format_keeps_its_grammar() {
 }
 "#,
     );
-    for target in ["interpreter", "native", "js"] {
+    for target in ["interpreter", "native", "js", "wasm-gc", "wasip2"] {
         let out = cli.run(&["run", "main.shiki", "--target", target]);
         assert_eq!(
             text(out),
             "(Some(\"~~42\"), Some(\"42~~\"), None, None)\n(None, None, None, None)\n(Some(\"    1.50\"), Some(\"1,234,567\"))\n[inf] [     inf]\n",
             "{target}"
-        );
-    }
-    for target in ["wasm-gc", "wasip2"] {
-        let out = cli.run(&["run", "main.shiki", "--target", target]);
-        assert!(!out.status.success(), "{target}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("SHK-B001"),
-            "{target}: {out:?}"
         );
     }
 }

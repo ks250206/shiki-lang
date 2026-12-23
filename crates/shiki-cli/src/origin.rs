@@ -278,6 +278,31 @@ impl Origin {
         Self(out)
     }
 
+    /// The source range that `range` of this text is a copy of, if one piece
+    /// holds all of it.
+    pub fn copied_from(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let [p] = self.within(range.clone()) else {
+            return None;
+        };
+        let inside = p.kind == Kind::Copied
+            && !range.is_empty()
+            && p.at <= range.start
+            && range.end <= p.at + p.len;
+        inside.then(|| p.from + (range.start - p.at)..p.from + (range.end - p.at))
+    }
+
+    /// The first copy in this text of `range` of the source.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub fn copy_of(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let p = self.0.iter().find(|p| {
+            p.kind == Kind::Copied
+                && !range.is_empty()
+                && p.from <= range.start
+                && range.end <= p.from + p.len
+        })?;
+        Some(p.at + (range.start - p.from)..p.at + (range.end - p.from))
+    }
+
     fn within(&self, range: Range<usize>) -> &[Piece] {
         let first = self.0.partition_point(|p| p.at + p.len <= range.start);
         let last = self.0.partition_point(|p| p.at < range.end);

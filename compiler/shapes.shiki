@@ -273,11 +273,11 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyFixed(_) if table.library => return Ok(ir.Ty.Int),
     // Issue #657. An Int carries every width below 64 bits. Arithmetic is
     // selected from the source type, which checks the result.
-    Ty.TyFixed(w) if table.language.numbers && limits(w).is_some() => return Ok(ir.Ty.Int),
+    Ty.TyFixed(w) if table.native.numbers && limits(w).is_some() => return Ok(ir.Ty.Int),
     Ty.TyNarrow("F32") => return Ok(ir.Ty.F32),
-    Ty.TyNarrow(_) if table.fixed || table.bootstrap || table.language.numbers => return Ok(ir.Ty.F64),
-    Ty.TyFixed("U64") if table.bootstrap && !table.language.numbers => return Ok(ir.Ty.Int),
-    Ty.TyFixed("U64") if table.language.numbers => return match table.ids.get(U64) {
+    Ty.TyNarrow(_) if table.fixed || table.bootstrap || table.native.numbers => return Ok(ir.Ty.F64),
+    Ty.TyFixed("U64") if table.bootstrap && !table.native.numbers => return Ok(ir.Ty.Int),
+    Ty.TyFixed("U64") if table.native.numbers => return match table.ids.get(U64) {
       Some(i) => Ok(ir.Ty.Adt(i, [])),
       None => Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core prelude U64")),
     },
@@ -502,7 +502,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
   }
-  if chosen.language.numbers && g.records.contains_key(U64) { table = reserve(table, Ty.TyNamed(U64, [])) }
+  if chosen.native.numbers && g.records.contains_key(U64) { table = reserve(table, Ty.TyNamed(U64, [])) }
   for home in order {
     let m = g.modules[home]
     for r in m.program.structs {

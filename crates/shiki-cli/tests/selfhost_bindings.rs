@@ -789,13 +789,10 @@ fn f(cb: fn() -> Int effects { Ask }) -> Int effects { Ask, Console } {
         );
         let (ok, stdout, stderr) = host.shiki(stage2, &["fmt", "--stdout", "main.shiki"]);
         assert!(!ok && stdout.is_empty(), "{stdout}");
-        // Stage 2 prints byte offsets here.
-        let place = if stage2 {
-            "SHK-P001 44 45"
-        } else {
-            "main.shiki:2:30"
-        };
-        assert!(stderr.contains(place), "stage2={stage2}: {stderr}");
+        assert!(
+            stderr.contains("main.shiki:2:30"),
+            "stage2={stage2}: {stderr}"
+        );
     }
 }
 

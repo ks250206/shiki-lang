@@ -223,7 +223,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
       if name == modules[i].name { ids = ids.insert(m.file, i) }
     }
   }
-  let mut ts: Map[Int, types.Ty] = if library || chosen.language.numbers { c.pattern_types } else { Map.new() }
+  let mut ts: Map[Int, types.Ty] = if library || chosen.native.numbers { c.pattern_types } else { Map.new() }
   for (l, t) in c.types { ts = ts.insert(resolve.packed(l), t) }
   let mut ds: Map[Int, Int] = Map.new()
   let mut spans: Map[Int, ir.Span] = Map.new()
