@@ -208,7 +208,132 @@ fn edges() -> Result[Unit, String] effects { Console } {
   Ok(())
 }
 
+// A state that a run can reach comes back from its saved form.
+fn kept(state: opt.LbfgsbState) -> Bool {
+  match opt.lbfgsb_restore(state.save()) {
+    Ok(back) => back.save() == state.save(),
+    Err(_) => false,
+  }
+}
+
+fn restores(counts: Array[Int], numbers: Array[F64]) -> Bool { opt.lbfgsb_restore(opt.LbfgsbSnapshot { counts, numbers }).is_ok() }
+
+// Change one entry at a time. Either the data is refused, or the state goes on
+// and stays restorable.
+fn tamper(state: opt.LbfgsbState) -> Result[(Int, Int), String] {
+  let saved = state.save()
+  let mut refused = 0
+  let mut usable = 0
+  let mut all: Array[opt.LbfgsbSnapshot] = []
+  for at in 0..<saved.counts.len() {
+    for v in [-9223372036854775807, -1, 0, 1, 2, 3, 60, 9223372036854775807] {
+      let mut counts = saved.counts
+      counts[at] = v
+      all = all.push(opt.LbfgsbSnapshot { counts, numbers: saved.numbers })
+    }
+  }
+  for at in 0..<saved.numbers.len() {
+    for v in [-1e308, -1.0, 0.0, 0.5, 2.0, 1e308] {
+      let mut numbers = saved.numbers
+      numbers[at] = v
+      all = all.push(opt.LbfgsbSnapshot { counts: saved.counts, numbers })
+    }
+  }
+  for snapshot in all {
+    match opt.lbfgsb_restore(snapshot) {
+      Ok(back) => {
+        usable += 1
+        for (v, g) in [(-1.0, 1.0), (0.0 / 0.0, 0.0), (-1e308, -1e308), (1e308, 1.0)] {
+          if let Ok(opt.LbfgsbStep.Evaluate(_, next)) = opt.lbfgsb_advance(back, v, Array.filled(back.point().len(), g)) {
+            assert kept(next)
+          }
+        }
+      },
+      Err(_) => { refused += 1 },
+    }
+  }
+  Ok((refused, usable))
+}
+
+fn snapshots() -> Result[Unit, String] effects { Console } {
+  let inf = 1.0 / 0.0
+  let nan = 0.0 / 0.0
+  let opts = opt.default_lbfgsb_options()
+  let first = opt.lbfgsb_start([0.5], [0.0], [1.0], opts)?
+  println(("initial", kept(first), tamper(first)?))
+  if let Ok(opt.LbfgsbStep.Evaluate(_, next)) = opt.lbfgsb_advance(first, 1.0, [0.25]) {
+    let saved = next.save()
+    let mut count = saved.counts
+    count[9] = 9223372036854775807
+    let mut early = saved.counts
+    early[7] = 0
+    let mut outside = saved.numbers
+    outside[11] = 2.0
+    println((next.point(), kept(next), restores(count, saved.numbers), restores(early, saved.numbers), restores(saved.counts, outside)))
+  }
+  // A state from each later phase and from a line search that has history.
+  let free = opt.lbfgsb_start([-1.2, 1.0], [-inf, -2.0], [2.0, 2.0], opts)?
+  let mut state = free
+  let mut done = [false, false, false, false]
+  for _ in 0..<40 {
+    let saved = state.save()
+    let phase = saved.counts[7]
+    if !done[phase] && (phase != 1 || saved.counts[3] > 1) {
+      done[phase] = true
+      println((phase, saved.counts[8], tamper(state)?))
+    }
+    let x = state.point()
+    if let Ok(opt.LbfgsbStep.Evaluate(_, next)) = opt.lbfgsb_advance(state, value(1, x), slope(1, x)) { state = next }
+  }
+  assert done == [true, true, true, false]
+  // The full step and its slope ask for twice the step, which is too far.
+  let mut halving = opt.lbfgsb_start([0.0], [-inf], [inf], opts)?
+  for v in [0.0, -1.0, 5.0] {
+    if let Ok(opt.LbfgsbStep.Evaluate(_, next)) = opt.lbfgsb_advance(halving, v, [-1.0]) { halving = next }
+  }
+  println((halving.save().counts[7], halving.point(), tamper(halving)?))
+
+  // Steps, slopes and tolerances near the largest F64.
+  let far = opt.lbfgsb_start([-1e308], [-inf], [inf], opts)?
+  show("overflow", opt.lbfgsb_advance(far, 0.0, [1e308]))
+  if let Ok(opt.LbfgsbStep.Evaluate(x, next)) = opt.lbfgsb_advance(opt.lbfgsb_start([-1.7e308, 0.0], [-inf, -inf], [inf, inf], opts)?, 0.0, [1e307, 1.0]) {
+    println((x.len(), x[0].is_finite(), x[1], next.save().counts[12], kept(next)))
+  } else { println("no finite step") }
+  println(opt.lbfgsb_start([1.0], [0.0], [2.0], opt.LbfgsbOptions.try_from(inf, 5, 5)?).map(fn(s) { s.point() }))
+  println(opt.lbfgsb_with_grad(fn(x: Array[F64]) { x[0] }, fn(_x: Array[F64]) { [1.0] }, [1.0], [0.0], [2.0], opt.LbfgsbOptions.try_from(inf, 5, 5)?))
+  println(kept(opt.lbfgsb_start([1.0], [0.0], [2.0], opt.LbfgsbOptions.try_from(1.7976931348623157e308, 5, 5)?)?))
+  let mut huge = 0
+  for x0 in [-1.7e308, -1e200, 0.0, 1e308] {
+    for g in [-1.7e308, -1e160, 1e-300, 1e200, 1.7e308] {
+      for (lo, hi) in [(-inf, inf), (-1.7e308, 1.7e308), (-inf, 0.0)] {
+        let mut state = opt.lbfgsb_start([x0, 1.0], [lo, lo], [hi, hi], opts)?
+        for k in 0..<30 {
+          assert kept(state)
+          let v = if k % 3 == 1 { nan } else { -1e300 * k.to_f64() }
+          match opt.lbfgsb_advance(state, v, [g / (1.0 + k.to_f64()), -g])? {
+            opt.LbfgsbStep.Evaluate(_, next) => {
+              huge += 1
+              state = next
+            },
+            opt.LbfgsbStep.Converged(o) => {
+              assert o.grad_norm.is_finite() && o.value.is_finite()
+              break
+            },
+            opt.LbfgsbStep.Stopped(o, _) => {
+              assert o.grad_norm.is_finite() && o.value.is_finite()
+              break
+            },
+          }
+        }
+      }
+    }
+  }
+  println(("huge", huge))
+  Ok(())
+}
+
 fn main() -> Result[Unit, String] effects { Console } {
   grid()?
-  edges()
+  edges()?
+  snapshots()
 }

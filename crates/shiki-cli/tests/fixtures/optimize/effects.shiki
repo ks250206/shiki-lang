@@ -76,5 +76,22 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   }
   println(opt.lbfgsb_with_value_and_grad(flaky, [-1.2, 1.0], lower, upper, opts))
   println(opt.lbfgsb_with_value_and_grad(flaky, [-0.5, 2.0], lower, upper, opts))
+
+  // The gradient fails at 2, where the first step is being doubled, or at 1.5,
+  // where the doubled step is being halved. No point is asked for again.
+  for hole in [2.0, 1.5] {
+    println(opt.lbfgsb_with_value_and_grad(fn(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Console } {
+      println(("ask", x[0]))
+      let v = if hole == 1.5 && x[0] == 2.0 { 5.0 } else { -x[0] }
+      Ok((v, [if x[0] == hole { 0.0 / 0.0 } else { -1.0 }]))
+    }, [0.0], [-inf], [inf], opts))
+  }
+
+  // A gradient of the wrong length is a finished evaluation; `Err` is not.
+  for fail in [false, true] {
+    println(opt.lbfgsb_with_value_and_grad(fn(x: Array[F64]) -> Result[(F64, Array[F64]), String] {
+      if x[0] == 0.0 { Ok((0.0, [-1.0])) } else if fail { Err("offline") } else { Ok((0.0, [])) }
+    }, [0.0], [-inf], [inf], opts))
+  }
   Ok(())
 }

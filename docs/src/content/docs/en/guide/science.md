@@ -146,7 +146,7 @@ x = 2.1608
 x = 2.1608, value = 0.0265, 6 evaluations
 ```
 
-Reaching `max_iter` is not an `Err`. You get the last accepted point, which has the lowest value so far, so always check `converged()` and `stop_reason`. The same holds when the callback returns `Err` partway. A failure of the first evaluation is an `Err`. For a point that cannot be computed, return NaN as the value: the solver shortens the step and goes on.
+Reaching `max_iter` is not an `Err`. You get the last accepted point, so always check `converged()` and `stop_reason`. Its value is the lowest of all accepted points. A point that was turned down for too small a decrease may have had a lower value. The same holds when the callback returns `Err` or a gradient of the wrong length partway. A failure of the first evaluation is an `Err`. For a point that cannot be computed, return NaN as the value: the solver shortens the step and goes on.
 
 ### Evaluate one point at a time and save the run
 
