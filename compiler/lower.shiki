@@ -4015,13 +4015,32 @@ fn prelude_call(cx: Context, s: State, id: Int, children: Array[Int], name: Stri
 
 // Methods whose prelude function depends on more than the receiver's head.
 fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, member: String, vs: Array[Int]) -> Result[Option[(State, Int)], Problem] {
-  if !cx.p.table.native_user || !has_basic(cx) {
+  if !has_basic(cx) {
     return Ok(None)
   }
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let mut args: Array[types.Ty] = []
   for child in c { args = args.push(inferred(cx, child)?) }
+  // The pattern of a view method is a String, a StrView or a Char.
+  if t == types.Ty.TyStrView && args.len() == 2 && args[1] != types.Ty.TyInt {
+    let (s, pattern) = match args[1] {
+      types.Ty.TyStrView => emit(cx, s, at, Ty.String, Op.Own(vs[1]))?,
+      types.Ty.TyChar => emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [vs[1]]))?,
+      _ => (s, vs[1]),
+    }
+    return Ok(Some(prelude_apply(cx, s, at, "strview_" + member, [t, types.Ty.TyString], [vs[0], pattern], result)?))
+  }
+  if member == "join" {
+    if let types.Ty.TyArray(item) = t {
+      if item != types.Ty.TyString {
+        return Ok(Some(prelude_apply(cx, s, at, "array_join_text", args, vs, result)?))
+      }
+    }
+  }
+  if !cx.p.table.native_user {
+    return Ok(None)
+  }
   if member == "to_u64" && t != types.Ty.TyFixed("U64") {
     if t == types.Ty.TyString || t == types.Ty.TyInt || carried_width(cx, t).is_some() {
       return Ok(Some(u64_call(cx, s, at, if t == types.Ty.TyString { "from_string" } else { "from_int" }, args, vs, result)?))
@@ -4057,13 +4076,6 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
     let (s, hi) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MAX)))
     let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(64)))
     return Ok(Some(prelude_apply(cx, s, at, "fixed_" + member, args.concat([types.Ty.TyInt, types.Ty.TyInt, types.Ty.TyInt]), vs.concat([lo, hi, bits]), result)?))
-  }
-  if member == "join" {
-    if let types.Ty.TyArray(item) = t {
-      if item != types.Ty.TyString {
-        return Ok(Some(prelude_apply(cx, s, at, "array_join_text", args, vs, result)?))
-      }
-    }
   }
   if let types.Ty.TyIter(item) = t {
     if member == "sum" || member == "product" {
@@ -4104,15 +4116,6 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
       }
       return Ok(Some(prelude_apply(cx, s, at, "f64_total_cmp", [types.Ty.TyF64, types.Ty.TyF64], wide, result)?))
     }
-  }
-  // The pattern of a view method is a String, a StrView or a Char.
-  if t == types.Ty.TyStrView && args.len() == 2 && args[1] != types.Ty.TyInt {
-    let (s, pattern) = match args[1] {
-      types.Ty.TyStrView => emit(cx, s, at, Ty.String, Op.Own(vs[1]))?,
-      types.Ty.TyChar => emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [vs[1]]))?,
-      _ => (s, vs[1]),
-    }
-    return Ok(Some(prelude_apply(cx, s, at, "strview_" + member, [t, types.Ty.TyString], [vs[0], pattern], result)?))
   }
   if member == "cmp" && vs.len() == 2 {
     return Ok(Some(value_order(cx, s, at, t, vs)?))
