@@ -64,11 +64,21 @@ None of them walks a `Resolve` independently.
 * The schema contains the canonical world ID, and imports and exports as
   rows of `(direction, WorldKey, function name, parameters, result)`.
   `WorldKey` keeps the two cases described in section 2.
-  Each named type has an ID of its owner interface or world plus its name.
+  Each named type has an ID of its direction, its owner interface or world,
+  and its name.
   Layouts come from `SizeAlign`, and signatures from
   `Resolve::wasm_signature` for the variant in use.
+* Before assigning type IDs and layouts, the resolver separates imported and
+  exported interfaces, as `Resolve::generate_nominal_type_ids` does. An
+  interface that is both imported and exported gets a second identity for the
+  export. So does each exported interface that depends on it. In
+  `interface x { resource r; } world example { import x; export x; }`, the
+  imported `r` and the exported `r` are different resource types. This changes
+  only internal IDs, not the canonical strings or the WIT that is emitted.
 * `use` and `type a = b` never create a type. Identity belongs to the
-  original owner. A renamed `use` keeps that identity.
+  original owner after that separation. An alias in an exported interface
+  refers to the exported owner if there is one, and otherwise to the imported
+  owner. A renamed `use` keeps that identity.
 * A version is part of the package identity and must match exactly. There
   is no range selection or implicit upgrade. Two versions of a package can
   coexist and their types are distinct.
@@ -184,16 +194,16 @@ ambiguous form is an error that lists the expected names. Imports use the same
 version suffix. A world with one exported interface and no exported functions
 can use the entry module itself.
 
-**Matching.** Build a map from `WorldKey` and function name to the Shiki
-declaration. Use it for every later step. The rules are:
+**Matching.** Build a map from `(direction, WorldKey, function name)` to the
+Shiki declaration. Use it for every later step. The rules are:
 
 | Item | Rule |
 | --- | --- |
-| Function | Matched by `WorldKey` and function name. Declaration order is irrelevant. |
+| Function | Matched by direction, `WorldKey` and function name. Declaration order is irrelevant. |
 | Parameters | Matched by position. The converted names must agree. A Shiki parameter named `_` matches any name. |
 | Record | Matched by field name. Shiki order can differ. Each lift and lower uses the WIT offset of the named field. |
 | `variant`, `enum`, `flags` | Names must agree in the same order, because the order determines the ABI value. |
-| Named type | One WIT type ID maps to one Shiki type in the whole build. |
+| Named type | One type ID maps to one Shiki type in the whole build. The ID includes the direction, so `wit.….x.R` and the exported `x.R` are different types. Passing one as the other is a type error. |
 
 Missing, extra, duplicate and mismatched items are errors. An extra item is
 a `pub fn` in a module that implements an exported interface but is absent
@@ -335,9 +345,12 @@ export is an error. This includes a world without WASI imports and a pure
 function marked `async`.
 
 Such an export is still a synchronous WIT `func` and uses the synchronous
-Canonical ABI. The adapter blocks on `wasi:io/poll` inside each operation, so
+Canonical ABI. Every permitted operation returns only when it has finished, so
 `await` completes before the next expression, as it does for the handlers of
-ADR 0337. There is no suspension, scheduler, callback or interleaving, and the
+ADR 0337. Clock reads and random bytes are direct synchronous WASI calls. Only
+operations that wait, such as network requests, block on `wasi:io/poll` inside
+the adapter. A world that imports only clocks and random values does not need
+`wasi:io/poll`. There is no suspension, scheduler, callback or interleaving, and the
 call state of section 5 stays at 1. A WIT `async func` remains rejected. An
 `async fn` export can call typed imports, which stay synchronous.
 
@@ -393,10 +406,17 @@ overlap the adapter.
 
 #### Unified layout
 
-Zero-import library modules keep their current layout and bytes. Commands and
-proxies keep theirs. A module with at least one component import uses this
-layout from the start (#669), even if it does not use WASI, so #680 does not
-move anything:
+The trigger is a **runtime import**: a Core function import that remains in
+the library module after unused imports are removed. Typed imports, adapter
+functions and resource intrinsics are runtime imports. A component-level type
+import with `TypeBounds::Eq` is not, and neither is an instance that contains
+only such types. A code-first component with a public record has such a type
+import today and keeps its layout (C1).
+
+Libraries without runtime imports keep their current layout and bytes, with
+or without `--wit`. Commands and proxies keep theirs. A library with at least
+one runtime import uses this layout from the start (#669), even if it does not
+use WASI, so #680 does not move anything:
 
 | Bytes | Owner and use |
 | --- | --- |
@@ -450,8 +470,8 @@ export must not increase the memory size after the first iteration. Larger
 inputs or outputs can grow memory. Those pages are reused later, and the
 growth follows the largest call rather than the number of calls.
 
-**Allocators.** Generated code and the host use different entry points to the
-same bump allocator:
+**Allocators.** In a library with runtime imports, generated code and the
+host use different entry points to the same bump allocator:
 
 | Entry point | Caller | Valid states |
 | --- | --- | --- |
@@ -459,7 +479,7 @@ same bump allocator:
 | Exported `cabi_realloc` | The host: export parameters, import results | 0 and 2 |
 
 The export checks the state first and traps in states 1 and 3. Today both
-uses share function 0, so #669 must split them. For `old_len > 0` the whole
+uses share the same allocator function, so #669 must split them. For `old_len > 0` the whole
 range from `old` to `old + old_len` must lie between a lower limit and the
 cursor, checked in 64-bit arithmetic:
 
@@ -477,7 +497,7 @@ one pointer. A result with more than one flat value uses a return pointer
 supplied by the caller and appended as the last parameter.
 
 The pointer-based path for string concatenation keeps its inputs alive until
-post-return. It remains limited to zero-import modules.
+post-return. It remains limited to libraries without runtime imports.
 
 #### Reentry
 
@@ -828,17 +848,17 @@ The adapter for libraries does not contain `_start`, `wasi:cli/run` or
 | ADR | Existing rule | Change | Migration |
 | --- | --- | --- | --- |
 | 0335 | `wasip2` builds a command with `_start` and `wasi:cli/run` | None. #680 adds a separate library adapter. | None |
-| 0335 | Adapter starts above the page at byte 120 | Library modules with imports now maintain that word | None for commands |
+| 0335 | Adapter starts above the page at byte 120 | Libraries with runtime imports now maintain that word | None for commands |
 | 0335 | Build embeds no grants | Custom worlds embed grant classes, not paths or secrets | Applies only to `--wit` builds |
 | 0336 | World is always `shiki:library/library` | `--wit` selects another contract | Without `--wit`, output stays byte-identical |
-| 0336 | No imports, so no reentry | Imports, call state and saved cursors | Zero-import modules keep the 32-byte header |
+| 0336 | No runtime imports, so no reentry | Runtime imports, call state, saved cursors and the 256-byte header | Libraries without runtime imports keep the 32-byte header, including those with type-only component imports |
 | 0336 | Function rows in declaration order | Rows with explicit WIT and Shiki names | Internal interface; host and compiler change together |
 | 0336 | `EnumSet` rejected | WIT `flags` | Programs that failed now build |
 | 0336 | Component build rejects effects | WIT-first exports allow `Unsafe` and permitted host effects. `Async` is allowed only under the rule in section 4. | Code-first exports stay pure |
 | 0337 | A `handle` function selects the proxy world | None. `--wit` is not valid with `wasip2`. | None |
 | 0337 | Network records embedded at build | The same method for all grants in custom worlds | None |
 | 0337 | Proxies without a policy allow clocks and random values | Not extended to custom worlds | None |
-| 0336 | `cabi_realloc` also serves generated code | Separate internal allocator in modules with imports | Zero-import modules are unchanged |
+| 0336 | `cabi_realloc` also serves generated code | Separate internal allocator in libraries with runtime imports | Other libraries are unchanged |
 | 0349 | Native operations | New component operations under new names | No version change |
 | 0356 ([#650](https://github.com/ks250206/shiki-lang/issues/650), not merged yet) | WASI and WIT 0.3 deferred | Unchanged. The resolver rejects them. | A later ADR and target |
 
@@ -886,7 +906,7 @@ ADR.
 - [ ] **R3** All missing, extra, duplicate and mismatched items are reported with positions. (#668, #673)
 - [ ] **R4** The cache key covers the bytes of the whole WIT graph and the selected world, without absolute paths or times. (#668, #673)
 - [ ] **R5** Versions match exactly. WIT async features and WASI 0.3 are rejected. (#668)
-- [ ] **R6** Named interfaces, inline interfaces and world-level functions have distinct identities. Module names do not depend on order, and two versions of one interface can be exported together. (#668, #673)
+- [ ] **R6** Named interfaces, inline interfaces and world-level functions have distinct identities. The import and export of one interface have distinct type identities. Module names do not depend on order, and two versions of one interface can be exported together. (#668, #673)
 
 **Types**
 
@@ -904,12 +924,12 @@ ADR.
 **Memory**
 
 - [ ] **M1** Every function index comes from the table of section 5. No literal index remains. (#669, #675)
-- [ ] **M2** Modules with imports use the unified layout. Bytes 0–127 belong to WASI and the arena starts at 256. (#669, #680)
+- [ ] **M2** Libraries with at least one runtime Core function import use the unified layout. Bytes 0–127 belong to WASI, 128–255 to the component control block, and the arena starts at 256. Type-only component imports do not select it. (#669, #680)
 - [ ] **M3** Import temporaries are released after copying to GC values. Ten thousand calls with values of the same bounded size do not grow memory after the first. (#669, #677)
 - [ ] **M4** An export return stays intact until `cabi_post_*`. (#669, #677)
 - [ ] **M5** Every illegal state transition traps. (#669, #675)
 - [ ] **M6** Byte 120 covers every live arena and scratch page before each adapter call, even without memory growth. No arena, scratch or adapter range overlaps. (#669, #680)
-- [ ] **M7** In state 2, `cabi_realloc` can reallocate only blocks at or above the start of the current import region. A pointer to outer live data traps. (#669, #677)
+- [ ] **M7** In state 2, `cabi_realloc` can reallocate only blocks at or above `word[140]`, which is set after the lowered arguments and the return area. A pointer to those or to outer live data traps. (#669, #677)
 - [ ] **M8** Generated code uses the internal allocator in state 1. The exported `cabi_realloc` traps outside states 0 and 2. (#669)
 - [ ] **M9** No other adapter call, allocation or user code runs until an adapter result is copied into GC values. (#680)
 
