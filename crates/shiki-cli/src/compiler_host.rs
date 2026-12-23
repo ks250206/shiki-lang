@@ -1000,6 +1000,9 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
 mod bindings;
 #[path = "builtin_args.rs"]
 mod builtin_args;
+#[path = "rewrite.rs"]
+#[allow(dead_code)]
+mod rewrite;
 
 fn verify(args: &[&str]) -> io::Result<bool> {
     let [ms, json, filter, vc, rest @ ..] = args else {
@@ -1046,10 +1049,11 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     };
     for (path, source) in &mut sources {
         *source = host_source(std::mem::take(source));
-        bindings::adapt(source, |module, name| {
+        let mut rewrite = rewrite::Rewrite::default();
+        bindings::adapt(source, &mut rewrite, |module, name| {
             bindings::exports_effect(&open, (), module, name)
         });
-        builtin_args::translate(source).map_err(|d| io::Error::other(d.message))?;
+        builtin_args::translate(source, &mut rewrite).map_err(|d| io::Error::other(d.message))?;
         *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
     }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];

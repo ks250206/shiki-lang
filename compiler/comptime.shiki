@@ -78,7 +78,9 @@ struct Template { signature: Prototype, visibility: ast.Visibility, root: Int, s
 // Template roots index the defining file's immutable tree arena. It contains
 // validated slots, including earlier helpers expanded in that file's scope.
 pub struct Library { file: Int, templates: Map[String, Template], trees: Array[Tree] }
-pub struct MacroImports { pub libraries: Map[String, Library], pub external: Set[String] }
+// `external` holds the aliases of other packages, and `internal` the names of
+// their constants that only their own package may use.
+pub struct MacroImports { pub libraries: Map[String, Library], pub external: Set[String], pub internal: Set[String] }
 struct Definition { file: Int, template: Template, trees: Array[Tree] }
 
 pub fn macro_visibility(lib: Library, name: String) -> Option[ast.Visibility] {
@@ -1241,7 +1243,10 @@ fn charge_text(st: St, len: Int, span: Span) -> Result[St, Diagnostic] {
 fn imported(st: St, n: Name) -> Result[Option[Constant], Diagnostic] {
   match st.imports.get(n.text) {
     Some(Some(value)) => return Ok(Some(value)),
-    Some(None) => return Err(diag("SHK-N004", n.span, "const '" + n.text.replace("::", ".") + "' is private; declare it with pub const")),
+    Some(None) => {
+      let reason = if st.macro_imports.internal.contains(n.text) { "package-internal (pub(pkg))" } else { "private; declare it with pub const" }
+      return Err(diag("SHK-N004", n.span, "const '" + n.text.replace("::", ".") + "' is " + reason))
+    },
     None => (),
   }
   if !n.text.contains("::") {
@@ -1810,7 +1815,7 @@ fn initial(program: Program) -> St {
   }
   St {
     file: 0,
-    macro_imports: MacroImports { libraries: Map.new(), external: Set.new() },
+    macro_imports: MacroImports { libraries: Map.new(), external: Set.new(), internal: Set.new() },
     arena: program.arena,
     trees: [],
     templates: Map.new(),

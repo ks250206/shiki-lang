@@ -101,9 +101,25 @@ fn format_stage0(source: &str) -> Fallible<String> {
     Ok(output)
 }
 
+/// Format with the frozen formatter, also where only Stage 2 reads the
+/// syntax. An error has its place in `source`.
+pub fn format_host(source: &str) -> Fallible<String> {
+    let Some(declared) = crate::bindings::declare_effects(source) else {
+        return format_modifiers(source);
+    };
+    let mut output = format_modifiers(&declared)?;
+    let end = output
+        .rfind(crate::bindings::DECLARED)
+        .expect("the formatter keeps comments");
+    output.truncate(end);
+    output.truncate(output.trim_end().len());
+    output.push('\n');
+    Ok(output)
+}
+
 // Stage 0 accepts either modifier alone. Preserve async as a unique inline
 // comment while formatting the generator, without touching strings or trivia.
-pub fn format_host(source: &str) -> Fallible<String> {
+fn format_modifiers(source: &str) -> Fallible<String> {
     if !source.contains("generator") || !source.contains("async") {
         return format_stage0(source);
     }

@@ -2988,7 +2988,7 @@ fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], 
 fn wasi_finish(p: hir.Package, jobs: Array[mono.Job]) -> Option[Int] {
   let finish = p.by_name.get(wasi_host.PATH + ".finish")?
   let owns = [wasi_host.PATH + ".fresh", wasi_host.PATH + ".create_temporary"]
-  if !jobs.iter().any(fn(j: mono.Job) { owns.contains(p.functions[j.source].name) }) || jobs.iter().any(fn(j: mono.Job) { j.source == finish }) {
+  if !jobs.iter().any(fn(j: mono.Job) { j.source >= 0 && owns.contains(p.functions[j.source].name) }) || jobs.iter().any(fn(j: mono.Job) { j.source == finish }) {
     return None
   }
   Some(finish)

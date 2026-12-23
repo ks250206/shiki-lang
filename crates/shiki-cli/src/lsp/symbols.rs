@@ -32,6 +32,16 @@ fn token_type(name: &str) -> u32 {
     TOKEN_TYPES.iter().position(|t| *t == name).unwrap_or(0) as u32
 }
 
+/// The declarations of one file. Its imports are not read.
+fn parse(text: &str) -> Option<Program> {
+    let declared = crate::bindings::declare_effects(text);
+    let mut program = shiki_syntax::parse(declared.as_deref().unwrap_or(text)).ok()?;
+    program
+        .operations
+        .retain(|op| op.name.span.start < text.len());
+    Some(program)
+}
+
 /// The end of the item declared at `name`: the brace that closes its
 /// first block, else the end of its line.
 fn item_end(tokens: &[Token], text: &str, name: Span) -> usize {
@@ -109,7 +119,7 @@ impl Server {
         let path = file(params)?;
         let text = &self.docs.get(&path)?.text;
         let lines = Positions::new(text);
-        let program = shiki_syntax::parse(text).ok()?;
+        let program = parse(text)?;
         let tokens: Vec<Token> = lex(text)
             .ok()?
             .into_iter()
@@ -317,7 +327,7 @@ impl Server {
             let Ok(text) = self.read(&path) else {
                 continue;
             };
-            let Ok(program) = shiki_syntax::parse(&text) else {
+            let Some(program) = parse(&text) else {
                 continue;
             };
             let location = uri(&path);
@@ -371,14 +381,14 @@ impl Server {
         let text = &self.docs.get(&path)?.text;
         let lines = Positions::new(text);
         let tokens = lex(text).ok()?;
-        let mut files = vec![];
-        let program = self.program(&path, &mut files).ok();
+        let mut loaded = Loaded::default();
+        let program = self.program(&path, &mut loaded).ok();
         let checked = program
             .as_ref()
             .and_then(|p| shiki_interpreter::check(p).ok());
         let index = program
             .as_ref()
-            .map(|p| Index::new(&files, p, checked.as_ref(), &|_, _| None));
+            .map(|p| Index::new(&loaded, p, checked.as_ref(), &|_, _| None));
         let params_of: HashSet<Span> = program
             .iter()
             .flat_map(|p| {
@@ -436,11 +446,11 @@ impl Server {
                 Kind::Ident => {
                     let decl = index
                         .as_ref()
-                        .and_then(|index| index.resolve(0, t.span.start))
+                        .and_then(|index| index.resolve(0, loaded.checked_offset(t.span.start)))
                         .map(|(_, decl)| decl);
                     let item = decl
                         .and_then(|d| index.as_ref()?.decl(d).map(|x| (x.item, x.owner.is_some())));
-                    let declaration = u32::from(decl == Some(t.span));
+                    let declaration = u32::from(decl == Some(loaded.checked_span(t.span)));
                     let type_kind = |d: Span| {
                         if types[0].contains(&d) {
                             "struct"

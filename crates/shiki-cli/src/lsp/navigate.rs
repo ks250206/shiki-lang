@@ -59,7 +59,8 @@ pub(super) fn normalize(text: &str, cursor: usize) -> usize {
 }
 
 pub(super) struct Index<'a> {
-    pub files: &'a Sources,
+    pub loaded: &'a Loaded,
+    files: &'a Sources,
     pub program: &'a Program,
     pub checked: Option<&'a Checked<'a>>,
     pub decls: Vec<Decl>,
@@ -84,11 +85,12 @@ impl<'a> Index<'a> {
     /// `module_file(file, import path)` is the URI of the module an import
     /// of that file names.
     pub fn new(
-        files: &'a Sources,
+        loaded: &'a Loaded,
         program: &'a Program,
         checked: Option<&'a Checked<'a>>,
         module_file: &dyn Fn(usize, &str) -> Option<String>,
     ) -> Self {
+        let files = &loaded.files;
         let mut decls = vec![];
         let real = |n: &Name| !n.span.is_synthetic() && n.span.start < n.span.end;
         let owner = |n: &Name| spelling(files, n.span).map(str::to_owned);
@@ -212,6 +214,7 @@ impl<'a> Index<'a> {
             }
         }
         Self {
+            loaded,
             files,
             program,
             checked,
@@ -429,13 +432,16 @@ impl<'a> Index<'a> {
 
     /// The declaration as written: the line of `decl` up to its body.
     pub fn signature(&self, decl: Span) -> String {
-        let source = self.text(decl.file);
-        let start = source[..decl.start].rfind('\n').map_or(0, |i| i + 1);
+        let Some(at) = self.loaded.written(decl) else {
+            return String::new();
+        };
+        let source = self.loaded.text(decl.file);
+        let start = source[..at.start].rfind('\n').map_or(0, |i| i + 1);
         let line = source[start..].lines().next().unwrap_or("");
         let head = match self.decl(decl).map(|d| d.item) {
             // `x: Int,` and `Circle(Int),` stand alone.
             Some(Item::Field | Item::Variant) => {
-                let from = decl.start - start;
+                let from = at.start - start;
                 let rest = &line[from..];
                 let mut depth = 0i32;
                 let end = rest
@@ -463,20 +469,23 @@ impl<'a> Index<'a> {
     /// `///` comments above the declaration and, for a function, its
     /// contracts, as Markdown paragraphs.
     pub fn documentation(&self, decl: Span) -> String {
-        let source = self.text(decl.file);
+        let Some(at) = self.loaded.written(decl) else {
+            return String::new();
+        };
+        let source = self.loaded.text(decl.file);
         // A field or variant has `///` lines of its own only on a line of
         // its own; above the type's line they document the type (ADR 0133).
         let member = self
             .decl(decl)
             .is_some_and(|d| matches!(d.item, Item::Field | Item::Variant));
-        let before = source[..decl.start].rsplit('\n').next().unwrap_or("");
+        let before = source[..at.start].rsplit('\n').next().unwrap_or("");
         let own_line = before
             .trim()
             .strip_prefix("pub")
             .unwrap_or(before.trim())
             .trim()
             .is_empty();
-        let mut lines = source[..decl.start]
+        let mut lines = source[..at.start]
             .lines()
             .rev()
             .skip(1)
@@ -500,9 +509,8 @@ impl<'a> Index<'a> {
             .find(|f| f.name.span == decl);
         if let Some(f) = function {
             let clause = |kind: &str, e: &shiki_syntax::Expr| {
-                source
-                    .get(e.span.start..e.span.end)
-                    .map(|text| format!("{kind} {text}"))
+                let text = self.loaded.slice(e.span);
+                text.map(|text| format!("{kind} {text}"))
             };
             let clauses: Vec<String> = f
                 .requires

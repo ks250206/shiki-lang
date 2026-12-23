@@ -662,6 +662,71 @@ fn unit_failure(p: Input, i: Int, message: String) -> Parsed {
   Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i) }], pos: i }
 }
 
+// The parameters of a closure up to `stop`, also those between `use` and
+// `<-`, and the scope of its body.
+fn closure_params(p: Input, a: Int, stop: Int, depth: Int) -> (Parsed, Input) {
+  let mut nodes: Array[Node] = []
+  let mut scope = p
+  let mut i = a
+  while i < stop {
+    if ident(p, i) && [",", ":", ")"].contains(p.w[i + 1]) {
+      scope = Input { locals: scope.locals.insert(p.w[i]), ..scope }
+      i += 1
+    }
+    else {
+      let binding = read_pattern(p, i, stop, depth + 1)
+      if binding.pos == i {
+        return (binding, scope)
+      }
+      scope = bind_pattern(scope, binding.nodes)
+      if p.concrete { nodes = nodes.concat(binding.nodes) }
+      i = binding.pos
+    }
+    if p.w[i] == ":" {
+      let t = read_type(p, i + 1, stop, depth + 1)
+      nodes = nodes.concat(t.nodes)
+      i = t.pos
+    }
+    if i < stop && p.w[i] == "=" {
+      return (invalid(p, i, "closure parameters cannot have defaults"), scope)
+    }
+    if i < stop && p.w[i] != "," {
+      return (Parsed { nodes: nodes.push(failure(p, i, "expected ','")), pos: i }, scope)
+    }
+    i += 1
+  }
+  (Parsed { nodes, pos: stop }, scope)
+}
+
+struct ClosureParams { names: Array[Name], annotations: Array[Option[TypeExpr]], binds: Array[Int], arena: Array[Expr] }
+
+// Each parameter that is a pattern becomes `param$i`, and `binds` holds a
+// `let pattern = param$i` for the start of the body.
+fn lower_closure_params(l: Lexed, p: Input, a: Int, limit: Int, previous: Array[Expr]) -> Result[ClosureParams, Diagnostic] {
+  let mut arena = previous
+  let mut names: Array[Name] = []
+  let mut annotations: Array[Option[TypeExpr]] = []
+  let mut binds: Array[Int] = []
+  let mut i = a
+  while i < limit {
+    let end = until(p, i, limit, [","])
+    let stop = until(p, i, end, [":"])
+    // Like the reference parser, read the `x` of `use x <-` as a pattern.
+    if stop > i + 1 || p.w[stop] == "<" {
+      let key = Name { text: "param$" + names.len().to_string(), span: span(p, i, stop) }
+      names = names.push(key)
+      arena = lower(l, p, pattern(p, i, stop, 0), arena)?
+      let pat = arena.len() - 1
+      arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+      binds = binds.push(arena.len())
+      arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Bind), children: [pat, pat + 1] })
+    } else { names = names.push(name(p, i)) }
+    annotations = annotations.push(if stop < end { Some(ty(p, stop + 1, end)) } else { None })
+    i = end + 1
+  }
+  Ok(ClosureParams { names, annotations, binds, arena })
+}
+
 // Pattern nodes include nested payloads and shorthand fields. Each caller
 // extends its own copy of the scope, leaving siblings and initializers intact.
 fn bind_pattern(p: Input, nodes: Array[Node]) -> Input {
@@ -1240,34 +1305,10 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       return Parsed { nodes: nodes.push(failure(p, params, "expected '('")), pos: params }
     }
     let stop = p.close[params]
-    let mut scope = p
-    i = params + 1
-    while i < stop {
-      if ident(p, i) && [",", ":", ")"].contains(p.w[i + 1]) {
-        scope = Input { locals: scope.locals.insert(p.w[i]), ..scope }
-        i += 1
-      }
-      else {
-        let binding = read_pattern(p, i, stop, depth + 1)
-        if binding.pos == i {
-          return binding
-        }
-        scope = bind_pattern(scope, binding.nodes)
-        if p.concrete { nodes = nodes.concat(binding.nodes) }
-        i = binding.pos
-      }
-      if p.w[i] == ":" {
-        let t = read_type(p, i + 1, stop, depth + 1)
-        nodes = nodes.concat(t.nodes)
-        i = t.pos
-      }
-      if i < stop && p.w[i] == "=" {
-        return invalid(p, i, "closure parameters cannot have defaults")
-      }
-      if i < stop && p.w[i] != "," {
-        return Parsed { nodes: nodes.push(failure(p, i, "expected ','")), pos: i }
-      }
-      i += 1
+    let (head, scope) = closure_params(p, params + 1, stop, depth)
+    nodes = nodes.concat(head.nodes)
+    if has_failure(head.nodes) {
+      return Parsed { nodes, pos: head.pos }
     }
     i = stop + 1
     if i < b && p.w[i] == "->" {
@@ -1698,14 +1739,8 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
     if p.w[i] == "use" {
       let arrow = until(p, i + 1, b, ["<", "\n", ";"])
       if arrow + 2 < b && p.w[arrow] == "<" && p.w[arrow + 1] == "-" {
-        let mut scope = p
-        let mut at = i + 1
-        while at < arrow {
-          let binding = read_pattern(p, at, arrow, depth + 1)
-          scope = bind_pattern(scope, binding.nodes)
-          if p.concrete { nodes = nodes.concat(binding.nodes) }
-          at = binding.pos + 1
-        }
+        let (head, scope) = closure_params(p, i + 1, arrow, depth)
+        if p.concrete || has_failure(head.nodes) { nodes = nodes.concat(head.nodes) }
         let call = expr(p, arrow + 2, b, 1, depth + 1)
         nodes = nodes.concat(call.nodes).push(tagged(p, "Statement", i, call.pos, "Use"))
         p = scope
@@ -4072,30 +4107,12 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     }
     if n.tag == "Closure" && !children.is_empty() {
       let params = if p.w[a] == "async" { a + 2 } else { a + 1 }
-      let mut i = params + 1
-      let mut names: Array[Name] = []
-      let mut annotations: Array[Option[TypeExpr]] = []
-      let mut ordinal = 0
-      let mut binds: Array[Int] = []
-      while i < p.close[params] {
-        let end = until(p, i, p.close[params], [","])
-        let stop = until(p, i, end, [":"])
-        if stop > i + 1 {
-          let key = Name { text: "param$" + ordinal.to_string(), span: span(p, i, stop) }
-          names = names.push(key)
-          arena = lower(l, p, pattern(p, i, stop, 0), arena)?
-          let pat = arena.len() - 1
-          arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
-          binds = binds.push(arena.len())
-          arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Bind), children: [pat, pat + 1] })
-        } else { names = names.push(name(p, i)) }
-        annotations = annotations.push(if stop < end { Some(ty(p, stop + 1, end)) } else { None })
-        ordinal += 1
-        i = end + 1
-      }
+      let head = lower_closure_params(l, p, params + 1, p.close[params], arena)?
+      let binds = head.binds
+      arena = head.arena
       let effects_at = until(p, p.close[params] + 1, b, ["effects", "{"])
       let result = if p.w[p.close[params] + 1] == "->" { Some(ty(p, p.close[params] + 2, effects_at)) } else { None }
-      kind = Syntax.Expr(ExprKind.Closure(names, annotations, result, row(p, effects_at), p.w[a] == "async", false))
+      kind = Syntax.Expr(ExprKind.Closure(head.names, head.annotations, result, row(p, effects_at), p.w[a] == "async", false))
       let pos = children.len() - 1
       let tail = children[pos]
       let extent = Span { start: arena[tail].span.start, end: n.span_end }
@@ -4450,20 +4467,12 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
           let rest = Span { start: item.span.end, end: n.span_end }
           let extent = Span { start: item.span.start, end: n.span_end }
           arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: children[j + 1..<children.len()] })
-          let mut names: Array[Name] = []
-          if p.w[start + 1] != "<" {
-            let tail = arena.len() - 1
-            let stop = until(p, start + 1, b, ["<"])
-            let key = Name { text: "param$0", span: span(p, start + 1, stop) }
-            names = names.push(key)
-            arena = lower(l, p, pattern(p, start + 1, stop, 0), arena)?
-            let pat = arena.len() - 1
-            arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
-            arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Bind), children: [pat, pat + 1] })
-            arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: [arena.len() - 1, tail] })
-          }
+          let tail = arena.len() - 1
+          let head = lower_closure_params(l, p, start + 1, until(p, start + 1, b, ["<"]), arena)?
+          arena = head.arena
+          if !head.binds.is_empty() { arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: head.binds.push(tail) }) }
           let closure = arena.len()
-          arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Closure(names, names.iter().map(fn(n: Name) -> Option[TypeExpr] { None }).collect(), None, Effects { labels: [], tail: None }, false, true)), children: [closure - 1] })
+          arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Closure(head.names, head.annotations, None, Effects { labels: [], tail: None }, false, true)), children: [if head.binds.is_empty() { tail } else { closure - 1 }] })
           let mut args = callee.children
           let mut found = false
           for k in 0..<args.len() {
@@ -5489,4 +5498,27 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) {
     index += 1
   }
   (out, sites)
+}
+
+@test
+fn use_binds_every_parameter() {
+  let closure = fn(head: String) -> (Array[String], Array[Bool], Int) {
+    let p = parse_syntax("fn f() -> Int {\n  use " + head + "<- g()\n  1\n}").unwrap()
+    for e in p.arena {
+      match e.kind {
+        Syntax.Expr(ExprKind.Closure(names, annotations, _, _, _, _)) => {
+          let body = p.arena[e.children[0]]
+          return (names.iter().map(fn(n: Name) { n.text }).collect(), annotations.iter().map(fn(t: Option[TypeExpr]) { t.is_some() }).collect(), body.children.len())
+        },
+        _ => (),
+      }
+    }
+    panic("no closure")
+  }
+  assert closure("") == ([], [], 1)
+  assert closure("x ") == (["param$0"], [false], 2)
+  assert closure("_: Int, _: Int ") == (["_", "_"], [true, true], 1)
+  assert closure("_, _ ") == (["_", "param$1"], [false, false], 2)
+  assert closure("a: Map[String, Int], (_, b): (Int, Int), _: fn(Int, Int) -> Int ") == (["a", "param$1", "_"], [true, true, true], 2)
+  assert parse_syntax("fn f() -> Int {\n  use x = 1 <- g()\n  1\n}").is_err()
 }

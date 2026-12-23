@@ -34,10 +34,12 @@ mod plot_export;
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
+mod rewrite;
 mod streams;
 mod testing;
 #[cfg(not(target_family = "wasm"))]
 mod wit_bindings;
+use rewrite::Rewrite;
 use serde_json::json;
 use shiki_syntax::{Diagnostic, Fallible, Span};
 use std::{
@@ -182,8 +184,9 @@ impl Project {
                 .iter()
                 .find_map(|p| p.deps.iter().find(|(_, d)| **d == id).map(|(a, _)| a))
         };
+        let message = bindings::user_names(message);
         let mut out = String::with_capacity(message.len());
-        let mut rest = message;
+        let mut rest = message.as_str();
         while let Some(at) = rest.find('#') {
             out.push_str(&rest[..at]);
             let tail = &rest[at + 1..];
@@ -2193,24 +2196,34 @@ fn open_project(
 fn adapt_module(
     path: &Path,
     source: &mut String,
+    rewrite: &mut Rewrite,
     effect: impl Fn(&str, &str) -> bool,
 ) -> Fallible<()> {
     let trace = NO_DBG.get() != Some(&true);
     let original = (trace && source.contains("dbg")).then(|| source.clone());
     #[cfg(not(target_family = "wasm"))]
     {
-        *source = shiki_compiler::compiler_host::host_source(std::mem::take(source));
+        let next = shiki_compiler::compiler_host::host_source(source.clone());
+        rewrite.compare(source, &next);
+        *source = next;
     }
-    bindings::adapt(source, effect);
-    builtin_args::translate(source)?;
-    *source = host_source::prepare_translated(
+    bindings::adapt(source, rewrite, effect);
+    builtin_args::translate(source, rewrite)?;
+    let next = host_source::prepare_translated(
         &path.display().to_string(),
-        std::mem::take(source),
+        source.clone(),
         trace,
         original.as_deref(),
     );
+    rewrite.compare(source, &next);
+    *source = next;
     // Keep the translated text available for diagnostics if a cursor is invalid.
-    streams::lower(source)
+    let before = source.contains("generator").then(|| source.clone());
+    let lowered = streams::lower(source);
+    if let Some(before) = before {
+        rewrite.compare(&before, source);
+    }
+    lowered
 }
 
 // Keep the text the caller supplied separate from the seed's rewritten
@@ -2222,6 +2235,8 @@ struct LoadReport {
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
     original: Vec<(String, String)>,
+    // How the seed's text of each of these files follows from the original.
+    rewrites: Vec<Rewrite>,
     #[cfg(not(target_family = "wasm"))]
     virtual_files: std::collections::BTreeSet<usize>,
     bindings: Vec<Diagnostic>,
@@ -2229,12 +2244,37 @@ struct LoadReport {
 }
 
 impl LoadReport {
-    fn merge(self, mut errors: Vec<Diagnostic>, files: &mut [(String, String)]) -> Vec<Diagnostic> {
-        errors.extend(self.additional);
+    /// The span in the text that the caller supplied, or `None` for text
+    /// that only the seed reads.
+    fn original_span(&self, span: Span) -> Option<Span> {
+        let (Some((_, text)), Some(rewrite)) =
+            (self.original.get(span.file), self.rewrites.get(span.file))
+        else {
+            return Some(span);
+        };
+        if span.is_synthetic() {
+            return Some(span);
+        }
+        rewrite
+            .back(span)
+            .filter(|s| text.get(s.start..s.end).is_some())
+    }
+
+    /// As `original_span`, or else the closest original text.
+    fn closest_span(&self, files: &[(String, String)], span: Span) -> Span {
+        self.original_span(span).unwrap_or_else(|| {
+            host_source::original_span(&files[span.file].1, &self.original[span.file].1, span)
+        })
+    }
+
+    fn merge(
+        mut self,
+        mut errors: Vec<Diagnostic>,
+        files: &mut [(String, String)],
+    ) -> Vec<Diagnostic> {
+        errors.extend(std::mem::take(&mut self.additional));
         for d in &mut errors {
-            if let Some((_, original)) = self.original.get(d.span.file) {
-                d.span = host_source::original_span(&files[d.span.file].1, original, d.span);
-            }
+            d.span = self.closest_span(files, d.span);
         }
         for (file, original) in files.iter_mut().zip(self.original) {
             file.1 = original.1;
@@ -2338,7 +2378,12 @@ fn load_snapshot(
     let effect = |package: usize| {
         move |module: &str, name: &str| bindings::exports_effect(&open, package, module, name)
     };
-    if let Err(d) = adapt_module(&project.entry, &mut source, effect(0)) {
+    let mut rewrite = Rewrite::default();
+    let adapted = adapt_module(&project.entry, &mut source, &mut rewrite, effect(0));
+    if let Some(r) = report.as_deref_mut() {
+        r.rewrites.push(rewrite);
+    }
+    if let Err(d) = adapted {
         sources[0].1 = source;
         return Err(d);
     }
@@ -2394,6 +2439,12 @@ fn load_snapshot(
                     .read_module(package, module, || read(&path))
                     .map_err(|e| project.not_found(package, module, &path, e))?
             };
+            let standard = shiki_interpreter::standard_module(module) == Some(content.as_str());
+            // The frozen syntax library must also load std.sync on its own.
+            // Link the wrappers that require the extended prelude here.
+            if standard && module == "std.sync" {
+                content.push_str(include_str!("sync_extensions.shiki.in"));
+            }
             if let Some(r) = report.as_deref_mut() {
                 r.modules.push(
                     modules
@@ -2401,25 +2452,20 @@ fn load_snapshot(
                         .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
                 );
                 #[cfg(not(target_family = "wasm"))]
-                if project.packages[package].registry
-                    || shiki_interpreter::standard_module(module) == Some(content.as_str())
-                {
+                if project.packages[package].registry || standard {
                     r.virtual_files.insert(id);
                 }
                 r.original
                     .push((path.display().to_string(), content.clone()));
             }
             debug_assert_eq!(id, sources.len());
-            // The frozen syntax library must also load std.sync on its own.
-            // Link the wrappers that require the extended prelude here.
-            if module == "std.sync"
-                && shiki_interpreter::standard_module(module) == Some(content.as_str())
-            {
-                content.push_str(include_str!("sync_extensions.shiki.in"));
-            }
-            if let Err(mut d) = adapt_module(&path, &mut content, effect(package)) {
+            let mut rewrite = Rewrite::default();
+            if let Err(mut d) = adapt_module(&path, &mut content, &mut rewrite, effect(package)) {
                 d.span.file = id;
                 translation_error.get_or_insert(d);
+            }
+            if let Some(r) = report.as_deref_mut() {
+                r.rewrites.push(rewrite);
             }
             sources.push((path.display().to_string(), content.clone()));
             Ok(sync.prepare(&content))

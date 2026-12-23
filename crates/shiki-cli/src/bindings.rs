@@ -1,8 +1,10 @@
 //! Names that the frozen Stage 0 frontend (ADR 0310) binds differently from
 //! Stage 2 (`compiler/parser.shiki`). Rewrite them at the shared host package
 //! boundary to a spelling that both frontends bind alike.
-use shiki_syntax::{Kind, Span, Token};
+use super::rewrite::Rewrite;
+use shiki_syntax::{Kind, Token};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 /// The prefix of the aliases that this pass adds. `shiki lint` counts a name
 /// after such an alias as a use of the selected import.
@@ -79,6 +81,27 @@ const NAMESPACES: &[&str] = &[
     "Yaml",
 ];
 
+// Stage 0 reads these as built-in even where a local has the same name.
+const ALWAYS_BUILTIN: &[&str] = &[
+    "Ai",
+    "C",
+    "Calendar",
+    "Cli",
+    "Clock",
+    "EventStore",
+    "Fs",
+    "Http",
+    "Process",
+    "Raster",
+    "Rpc",
+    "Serial",
+    "Sql",
+    "Task",
+    "Tcp",
+    "WebSocket",
+    "Wit",
+];
+
 /// Whether `source` declares `effect name`.
 pub fn declares_effect(source: &str, name: &str) -> bool {
     source.contains("effect")
@@ -128,54 +151,121 @@ fn words(tokens: Vec<Token>) -> Vec<Token> {
         .collect()
 }
 
+/// The comment before the declarations of `declare_effects`.
+pub const DECLARED: &str = "// shiki: imported effects";
+
+/// The frozen parser rejects a selected effect in `effects { Ask }`, because
+/// it does not know that `Ask` is one. Return `source` with a declaration
+/// of each such name at its end, for a caller that only needs the syntax.
+pub fn declare_effects(source: &str) -> Option<String> {
+    if !source.contains("import") || !source.contains("effects") {
+        return None;
+    }
+    let imports = crate::imports::parse_imports(source).ok()?;
+    let input = Input::new(source)?;
+    let mut names = BTreeSet::new();
+    for i in input.labels() {
+        let name = input.word(i);
+        if !shiki_syntax::EFFECTS.contains(&name)
+            && imports
+                .iter()
+                .any(|import| import.names.iter().any(|n| n.text == name))
+        {
+            names.insert(name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut out = format!("{}\n{DECLARED}\n", source.trim_end());
+    for name in names {
+        out.push_str(&format!("effect {name}() -> Unit\n"));
+    }
+    Some(out)
+}
+
+/// Write the aliases of `adapt` out of a message, as the user wrote them.
+pub fn user_names(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find(ALIAS) {
+        out.push_str(&rest[..at]);
+        rest =
+            rest[at + ALIAS.len()..].trim_start_matches(|c: char| c == '_' || c.is_ascii_digit());
+        rest = rest
+            .strip_prefix("::")
+            .or(rest.strip_prefix('.'))
+            .unwrap_or(rest);
+    }
+    out + rest
+}
+
 /// `effect` tells whether a module exports an effect with a name.
-pub fn adapt(source: &mut String, effect: impl Fn(&str, &str) -> bool) {
+pub fn adapt(source: &mut String, rewrite: &mut Rewrite, effect: impl Fn(&str, &str) -> bool) {
     let selective = source.contains("import") && source.contains('{');
     if !selective && !source.contains('_') {
         return;
     }
-    let Ok(tokens) = shiki_syntax::lex(source) else {
+    let Some(mut input) = Input::new(source) else {
         return;
     };
-    let mut input = Input {
-        source,
-        tokens: words(tokens),
-        close: HashMap::new(),
-        edits: vec![],
-    };
-    if !input.pair() {
-        return;
-    }
     if selective {
         input.imports(effect);
     }
     input.parameters();
-    let mut edits = input.edits;
-    if edits.is_empty() {
-        return;
-    }
-    edits.sort_by_key(|(span, _)| span.start);
-    let mut out = String::with_capacity(source.len() + edits.len() * 20);
-    let mut last = 0;
-    for (span, text) in edits {
-        out.push_str(&source[last..span.start]);
-        out.push_str(&text);
-        last = span.end;
-    }
-    out.push_str(&source[last..]);
-    *source = out;
+    let edits = input.edits;
+    rewrite.apply(source, edits);
 }
 
 struct Input<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     close: HashMap<usize, usize>,
-    edits: Vec<(Span, String)>,
+    open: HashMap<usize, usize>,
+    edits: Vec<(Range<usize>, String)>,
+}
+
+/// The tokens where a name means a parameter or local, or a type parameter.
+struct Hidden {
+    name: usize,
+    scope: Range<usize>,
+    value: bool,
 }
 
 impl<'a> Input<'a> {
     fn word(&self, i: usize) -> &'a str {
         self.tokens.get(i).map_or("", |t| t.text(self.source))
+    }
+
+    fn new(source: &'a str) -> Option<Self> {
+        let mut input = Input {
+            source,
+            tokens: words(shiki_syntax::lex(source).ok()?),
+            close: HashMap::new(),
+            open: HashMap::new(),
+            edits: vec![],
+        };
+        input.pair().then_some(input)
+    }
+
+    // The unqualified labels of effect rows. A row variable after `|` is
+    // not a label.
+    fn labels(&self) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        for i in 0..self.tokens.len() {
+            if self.word(i) == "effects" && self.word(i + 1) == "{" {
+                out.extend(
+                    (i + 2..self.close[&(i + 1)])
+                        .take_while(|&j| self.word(j) != "|")
+                        .filter(|&j| {
+                            self.tokens[j].kind == Kind::Ident
+                                && self.word(j - 1) != "."
+                                && self.word(j + 1) != "."
+                        }),
+                );
+            }
+        }
+        out
     }
 
     fn pair(&mut self) -> bool {
@@ -188,6 +278,7 @@ impl<'a> Input<'a> {
                         return false;
                     };
                     self.close.insert(open, i);
+                    self.open.insert(i, open);
                 }
                 _ => (),
             }
@@ -196,12 +287,7 @@ impl<'a> Input<'a> {
     }
 
     fn insert(&mut self, at: usize, text: String) {
-        let at = Span {
-            start: at,
-            end: at,
-            ..self.tokens[0].span
-        };
-        self.edits.push((at, text));
+        self.edits.push((at..at, text));
     }
 
     // Stage 0 reads `Cell.new(1)` as a built-in and `effects { Ask }` as an
@@ -231,13 +317,9 @@ impl<'a> Input<'a> {
             prefix.push('_');
         }
         let mut used = BTreeSet::new();
-        let mut row_end = 0;
+        let mut hidden = None;
+        let labels = self.labels();
         for i in 0..self.tokens.len() {
-            if self.word(i) == "effects" && self.word(i + 1) == "{" {
-                // A row variable after `|` is not a label.
-                let end = self.close[&(i + 1)];
-                row_end = (i + 2..end).find(|&j| self.word(j) == "|").unwrap_or(end);
-            }
             let Some(&(import, path)) = selected.get(self.word(i)) else {
                 continue;
             };
@@ -245,13 +327,27 @@ impl<'a> Input<'a> {
                 continue;
             }
             let name = self.word(i);
-            let conflict = if i < row_end {
-                self.word(i + 1) != "."
-                    && !shiki_syntax::EFFECTS.contains(&name)
-                    && effect(path, name)
+            let label = labels.contains(&i);
+            let conflict = if label {
+                !shiki_syntax::EFFECTS.contains(&name) && effect(path, name)
             } else {
                 NAMESPACES.contains(&name) && !path.starts_with("std.") && self.is_call(i + 1)
             };
+            if conflict && !label {
+                let hidden =
+                    hidden.get_or_insert_with(|| self.hidden(|name| selected.contains_key(name)));
+                let local = hidden
+                    .iter()
+                    .rfind(|h| h.scope.contains(&i) && self.word(h.name) == name);
+                if let Some(local) = local {
+                    if local.value && ALWAYS_BUILTIN.contains(&name) {
+                        let span = self.tokens[i].span;
+                        self.insert(span.start, "(".into());
+                        self.insert(span.end, ")".into());
+                    }
+                    continue;
+                }
+            }
             if conflict {
                 used.insert(import);
                 self.insert(self.tokens[i].span.start, format!("{prefix}{import}."));
@@ -291,6 +387,12 @@ impl<'a> Input<'a> {
         let mut next = 1;
         for i in 0..self.tokens.len() {
             let keyword = self.word(i);
+            if keyword == "use"
+                && let Some(arrow) = self.arrow(i)
+            {
+                let items = self.items(i + 1, arrow);
+                self.ignore(items, &mut next);
+            }
             if !matches!(keyword, "fn" | "effect") {
                 continue;
             }
@@ -302,26 +404,226 @@ impl<'a> Input<'a> {
             if self.word(open) != "(" || !named && !self.is_closure(i, self.close[&open]) {
                 continue;
             }
-            let mut ignored = vec![];
-            let mut j = open + 1;
-            while j < self.close[&open] {
-                let first = matches!(self.word(j - 1), "(" | "," | "mut" | "local");
-                if self.word(j) == "_" && first && matches!(self.word(j + 1), ":" | "," | ")") {
-                    ignored.push(self.tokens[j].span);
-                }
-                j = self.close.get(&j).map_or(j, |&end| end) + 1;
+            let items = self.items(open + 1, self.close[&open]);
+            self.ignore(items, &mut next);
+        }
+    }
+
+    // The first token of each part of a list, without `mut` or `local`.
+    fn items(&self, mut i: usize, end: usize) -> Vec<usize> {
+        let mut items = vec![];
+        let mut first = true;
+        while i < end {
+            let modifier = matches!(self.word(i), "mut" | "local")
+                && !matches!(self.word(i + 1), ":" | "," | ")");
+            if first && !modifier {
+                items.push(i);
+                first = false;
             }
-            if ignored.len() < 2 {
-                continue;
+            first |= self.word(i) == ",";
+            i = self.after(i);
+        }
+        items
+    }
+
+    fn ignore(&mut self, items: Vec<usize>, next: &mut usize) {
+        let ignored: Vec<_> = items
+            .into_iter()
+            .filter(|&i| self.word(i) == "_" && matches!(self.word(i + 1), ":" | "," | ")"))
+            .collect();
+        if ignored.len() < 2 {
+            return;
+        }
+        for i in ignored {
+            while self.source.contains(&format!("_ignored{next}")) {
+                *next += 1;
             }
-            for span in ignored {
-                while self.source.contains(&format!("_ignored{next}")) {
-                    next += 1;
+            let span = self.tokens[i].span;
+            self.edits
+                .push((span.start..span.end, format!("_ignored{next}")));
+            *next += 1;
+        }
+    }
+
+    // The token after `i`, or after the group that it opens.
+    fn after(&self, i: usize) -> usize {
+        self.close.get(&i).map_or(i, |&end| end) + 1
+    }
+
+    fn find(&self, mut i: usize, stops: &[&str]) -> Option<usize> {
+        while i < self.tokens.len() && !matches!(self.word(i), ")" | "]" | "}") {
+            if stops.contains(&self.word(i)) {
+                return Some(i);
+            }
+            i = self.after(i);
+        }
+        None
+    }
+
+    fn new_line(&self, i: usize) -> bool {
+        self.source[self.tokens[i - 1].span.end..self.tokens[i].span.start].contains('\n')
+    }
+
+    // The `<-` of `use a, b <- call()`.
+    fn arrow(&self, at: usize) -> Option<usize> {
+        let arrow = self.find(at + 1, &["<", "=", ";"])?;
+        (self.word(arrow) == "<"
+            && self.word(arrow + 1) == "-"
+            && !(at + 1..=arrow).any(|i| self.new_line(i)))
+        .then_some(arrow)
+    }
+
+    // The end of the expression that starts at `i`. A line break ends it,
+    // except after an operator and before `else`.
+    fn expression_end(&self, mut i: usize) -> usize {
+        let start = i;
+        while i < self.tokens.len() && !matches!(self.word(i), ")" | "]" | "}" | "," | ";") {
+            let continues = |i: usize| {
+                self.word(i) == "else"
+                    || self.tokens[i - 1].kind == Kind::Symbol
+                        && !matches!(self.word(i - 1), ")" | "]" | "}" | "?")
+            };
+            if i > start && self.new_line(i) && !continues(i) {
+                break;
+            }
+            i = self.after(i);
+        }
+        i
+    }
+
+    // The end of the innermost group around `i`.
+    fn block_end(&self, mut i: usize) -> usize {
+        while i < self.tokens.len() && !matches!(self.word(i), ")" | "]" | "}") {
+            i = self.after(i);
+        }
+        i
+    }
+
+    // The body of a function, after its result type, effects and contracts.
+    // `if` and `match` in a contract have braces of their own.
+    fn body(&self, mut i: usize) -> Option<usize> {
+        let mut inner = 0u32;
+        while i < self.tokens.len() {
+            match self.word(i) {
+                "{" if inner == 0 => return Some(i),
+                "{" => inner -= 1,
+                "effects" | "match" | "if" | "else" if self.word(i + 1) != "if" => inner += 1,
+                "fn" | "struct" | "enum" | "impl" | "trait" | ";" | ")" | "]" | "}" | "=" => {
+                    return None;
                 }
-                self.edits.push((span, format!("_ignored{next}")));
-                next += 1;
+                "->" if self.word(i + 1) == "fn" => i += 1,
+                _ => (),
+            }
+            i = self.after(i);
+        }
+        None
+    }
+
+    // Where parameters, locals and type parameters hide the selected names.
+    // An uppercase name in a pattern is a variant, unless `mut`, `@` or `..`
+    // binds it. The scopes are those of `linked_node` in the resolver.
+    fn hidden(&self, name: impl Fn(&str) -> bool) -> Vec<Hidden> {
+        let mut out: Vec<Hidden> = vec![];
+        let mut bind = |names: Vec<usize>, scope: Range<usize>, value: bool| {
+            out.extend(names.into_iter().map(|name| Hidden {
+                name,
+                scope: scope.clone(),
+                value,
+            }));
+        };
+        let pattern = |start: usize, end: usize| -> Vec<usize> {
+            (start..end)
+                .filter(|&i| {
+                    name(self.word(i))
+                        && (self.word(i + 1) == "@" || matches!(self.word(i - 1), "mut" | ".."))
+                })
+                .collect()
+        };
+        let list = |start: usize, end: usize| -> Vec<usize> {
+            let plain = self.items(start, end).into_iter().filter(|&i| {
+                name(self.word(i)) && matches!(self.word(i + 1), ":" | "," | ")" | "=" | "]")
+            });
+            plain.chain(pattern(start, end)).collect()
+        };
+        for i in 0..self.tokens.len() {
+            match self.word(i) {
+                "fn" | "macro" => {
+                    let mut open = i + 1 + usize::from(self.word(i + 1) != "(");
+                    let mut types = vec![];
+                    if self.word(open) == "[" {
+                        types = list(open + 1, self.close[&open]);
+                        open = self.close[&open] + 1;
+                    }
+                    if self.word(open) == "("
+                        && let Some(body) = self.body(self.close[&open] + 1)
+                    {
+                        let close = self.close[&open];
+                        bind(types, open..self.close[&body], false);
+                        bind(list(open + 1, close), close..self.close[&body], true);
+                    }
+                }
+                "impl" | "trait" => {
+                    let open = i + 1 + usize::from(self.word(i) == "trait");
+                    if self.word(open) == "["
+                        && let Some(body) = self.find(open, &["{"])
+                    {
+                        let types = list(open + 1, self.close[&open]);
+                        bind(types, open..self.close[&body], false);
+                    }
+                }
+                // `if let P = v && c {`, and `while let`.
+                "let" if i > 0 && matches!(self.word(i - 1), "if" | "while" | "&&") => {
+                    if let Some(equal) = self.find(i, &["="])
+                        && let Some(start) = self.find(equal, &["&&", "{"])
+                        && let Some(body) = self.find(start, &["{"])
+                    {
+                        bind(pattern(i + 1, equal), start..self.close[&body], true);
+                    }
+                }
+                "let" => {
+                    if let Some(equal) = self.find(i, &["="]) {
+                        let end = self.expression_end(equal + 1);
+                        bind(list(i + 1, equal), end..self.block_end(end), true);
+                    }
+                }
+                "for" => {
+                    if let Some(keyword) = self.find(i, &["in", "{"])
+                        && self.word(keyword) == "in"
+                        && let Some(body) = self.find(keyword, &["{"])
+                    {
+                        bind(pattern(i + 1, keyword), body..self.close[&body], true);
+                    }
+                }
+                "use" => {
+                    if let Some(arrow) = self.arrow(i) {
+                        let end = self.expression_end(arrow + 2);
+                        bind(list(i + 1, arrow), end..self.block_end(end), true);
+                    }
+                }
+                "forall" | "exists" if self.word(i + 2) == ":" => {
+                    let end = self.expression_end(i + 3);
+                    bind(list(i + 1, i + 2), i + 3..end, true);
+                }
+                "=>" if i > 0 => {
+                    let mut start = i;
+                    while start > 0 {
+                        let last = start - 1;
+                        let joined = self.word(last) == "|" || self.word(start) == "|";
+                        if matches!(self.word(last), "{" | "(" | "[" | ",")
+                            || start < i && self.new_line(start) && !joined
+                        {
+                            break;
+                        }
+                        start = self.open.get(&last).copied().unwrap_or(last);
+                    }
+                    let guard = self.find(start, &["if", "=>"]).unwrap_or(i);
+                    let end = self.expression_end(i + 1);
+                    bind(pattern(start, guard), guard..end, true);
+                }
+                _ => (),
             }
         }
+        out
     }
 
     // A function type has no body. Leave it alone, so that the message for
@@ -349,7 +651,9 @@ mod tests {
 
     fn adapted(source: &str) -> String {
         let mut out = source.to_owned();
-        adapt(&mut out, |module, name| module == "geo" && name == "Ask");
+        adapt(&mut out, &mut Rewrite::default(), |module, name| {
+            module == "geo" && name == "Ask"
+        });
         out
     }
 
@@ -373,15 +677,74 @@ mod tests {
     }
 
     #[test]
+    fn names_of_locals_stay_unqualified() {
+        // `!` marks the uses that must name the import.
+        for code in [
+            "fn f(Cell: Array[Int]) -> Int { Cell.len() }\nfn g() { !Cell.len() }",
+            "fn f(x: Int, mut Cell: Array[Int]) -> Int requires Cell.len() > 1 { Cell.len() }",
+            "fn f() -> Int requires match 1 { _ => true } { let Cell = [1]\n Cell.len() }",
+            "fn f() { let g = fn(Cell) { Cell.len() }\n !Cell.len() }",
+            "fn f() { let g: fn(Cell) -> Int = h\n !Cell.len() }",
+            "fn f() { let Cell = [!Cell.len()]; Cell.len() }",
+            "fn f() { let mut Cell: Array[Int] =\n [!Cell.len(),\n !Cell.len()]\n Cell.len() }",
+            "fn f() { { let Cell = [1]\n Cell.len() }\n !Cell.len() }",
+            "fn f() { let (x, mut Cell) = y\n Cell.len() }",
+            "fn f() { for mut Cell in [!Cell.len()] { Cell.len() }\n !Cell.len() }",
+            "fn f() { match !Cell.len() { Cell @ 1 if Cell.len() > 0 => Cell.len(), _ => !Cell.len() } }",
+            "fn f() { match x {\n Cell @ (1 | 2)\n | Cell @ 3 => {\n Cell.len()\n }\n [.. Cell] => Cell.len()\n _ => !Cell.len()\n } }",
+            "fn f() { match x { Some(Cell) => !Cell.len() } }",
+            "fn f() { if let Some(mut Cell) = !Cell.len() && Cell.len() > 1 { Cell.len() } else { !Cell.len() } }",
+            "fn f() { while let Cell @ 1 = !Cell.len() { Cell.len() }\n !Cell.len() }",
+            "fn f() {\n use Cell: Array[Int] <- g(!Cell.len())\n Cell.len()\n}",
+            "fn f() { assert forall Cell: Int :: Cell.len() == 1\n !Cell.len() }",
+            "impl[Cell: Default] P[Cell] { fn f() { Cell.make() } }\nfn f() { !Cell.make() }",
+            "trait T { fn f(Cell: Int)\n fn g() { !Cell.len() } }",
+            "fn f[Cell: Make](x: Cell) -> Cell { Cell.make() }",
+            "import a.{Task}\nfn f(Task: Array[Int]) { (Task).len()\n fn(x) { (Task).len() } }",
+        ] {
+            let source = format!("import geo.{{Cell}}\n{}", code.replace(['!'], ""));
+            let source = source.replace("(Task).", "Task.");
+            let alias = if code.contains('!') {
+                "; import geo as __shiki_import_0"
+            } else {
+                ""
+            };
+            assert_eq!(
+                adapted(&source),
+                format!(
+                    "import geo.{{Cell}}{alias}\n{}",
+                    code.replace('!', "__shiki_import_0.")
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn messages_have_no_alias() {
+        assert_eq!(
+            user_names("duplicate effect '__shiki_import_0::Ask' of __shiki_import__12.Cell"),
+            "duplicate effect 'Ask' of Cell"
+        );
+        assert_eq!(user_names("é"), "é");
+    }
+
+    #[test]
     fn repeated_ignored_parameters_get_unused_names() {
         assert_eq!(
             adapted("fn f(_: Int, x: Int, _: Int) { fn(_, mut _) { _ignored1 } }"),
             "fn f(_ignored2: Int, x: Int, _ignored3: Int) { fn(_ignored4, mut _ignored5) { _ignored1 } }"
         );
+        assert_eq!(
+            adapted("fn f() {\n  use _: Int, _: fn(_, _) -> Int, x <- g(_, 1)\n  x\n}"),
+            "fn f() {\n  use _ignored1: Int, _ignored2: fn(_, _) -> Int, x <- g(_, 1)\n  x\n}"
+        );
         for same in [
             "fn f(_: Int) { fn(_) { fn(_) { 1 } } }",
             "fn f(g: fn(_, _) -> Int) -> fn(_, _) -> Int { g }",
             "fn f() { let (_, _) = (1, 2) }",
+            "fn f() { use _: Int, x <- g(_)\n 1 }",
+            "fn f() { use _: Int, (_, _): P <- g(_)\n 1 }",
+            "fn f(use: Int) { use < -1 }",
         ] {
             assert_eq!(adapted(same), same);
         }

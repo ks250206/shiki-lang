@@ -1,6 +1,7 @@
 //! ADR 0320. Adapt explicit builtin calls at the shared host package boundary.
 //! Insert typed blocks around calls and their inputs. Arguments stay in
 //! place, so nested calls, short circuiting and early returns keep their scope.
+use super::rewrite::Rewrite;
 use shiki_syntax::{Diagnostic, Fallible, Kind, Token, lex};
 
 enum Annotation {
@@ -54,7 +55,7 @@ fn constructor_input(owner: &str, member: &str, ty: &str, comma: Option<usize>) 
     })
 }
 
-pub fn translate(source: &mut String) -> Fallible<()> {
+pub fn translate(source: &mut String, rewrite: &mut Rewrite) -> Fallible<()> {
     if !source.contains('.') {
         return Ok(());
     }
@@ -286,14 +287,10 @@ pub fn translate(source: &mut String) -> Fallible<()> {
     // Equal offsets close the innermost expression first.
     edits.reverse();
     edits.sort_by_key(|edit| edit.0);
-    let mut out = String::new();
-    let mut last = 0;
-    for (start, end, text) in edits {
-        out.push_str(&source[last..start]);
-        out.push_str(&text);
-        last = end;
-    }
-    out.push_str(&source[last..]);
-    *source = out;
+    let edits = edits
+        .into_iter()
+        .map(|(start, end, text)| (start..end, text))
+        .collect();
+    rewrite.apply(source, edits);
     Ok(())
 }

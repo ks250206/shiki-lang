@@ -36,6 +36,43 @@ struct Document {
 }
 type Sources = Vec<(String, String)>;
 
+/// The files of one checked document. The program has the offsets of
+/// `files`, which the host may have rewritten for the frozen parser. The
+/// client only knows the offsets of `text`.
+#[derive(Default)]
+struct Loaded {
+    files: Sources,
+    report: crate::LoadReport,
+}
+
+impl Loaded {
+    fn text(&self, file: usize) -> &str {
+        let original = self.report.original.get(file);
+        original.map_or(&self.files[file].1, |(_, text)| text)
+    }
+
+    /// The span in `text`, or `None` if only the frozen parser reads it.
+    fn written(&self, span: Span) -> Option<Span> {
+        self.report.original_span(span)
+    }
+
+    /// The source text of a span as the user wrote it.
+    fn slice(&self, span: Span) -> Option<&str> {
+        let span = self.written(span)?;
+        self.text(span.file).get(span.start..span.end)
+    }
+
+    /// An offset, and a token, of the open document in the program.
+    fn checked_offset(&self, at: usize) -> usize {
+        self.report.rewrites.first().map_or(at, |r| r.forward(at))
+    }
+
+    fn checked_span(&self, span: Span) -> Span {
+        let rewrite = self.report.rewrites.first();
+        rewrite.map_or(span, |r| r.forward_span(span))
+    }
+}
+
 /// Documents without a file (`untitled:`, notebook cells) are keyed by a
 /// path that no file system holds, and published under their own URI.
 static VIRTUAL: std::sync::Mutex<BTreeMap<PathBuf, String>> =
@@ -222,19 +259,13 @@ impl Server {
         }
         Ok(Project::file(entry.to_str().expect("UTF-8 file URI")))
     }
-    fn program(&self, entry: &Path, files: &mut Sources) -> Fallible<Program> {
-        self.program_source(entry, &self.docs[entry].text, files)
+    fn program(&self, entry: &Path, loaded: &mut Loaded) -> Fallible<Program> {
+        self.program_source(entry, &self.docs[entry].text, loaded)
     }
-    fn program_source(&self, entry: &Path, source: &str, files: &mut Sources) -> Fallible<Program> {
-        self.snapshot(entry, source, files, &mut crate::LoadReport::default())
-    }
-    fn snapshot(
-        &self,
-        entry: &Path,
-        source: &str,
-        files: &mut Sources,
-        report: &mut crate::LoadReport,
-    ) -> Fallible<Program> {
+    /// Load `source` as the text of `entry`. Replaces what `loaded` holds.
+    fn program_source(&self, entry: &Path, source: &str, loaded: &mut Loaded) -> Fallible<Program> {
+        *loaded = Loaded::default();
+        let Loaded { files, report } = loaded;
         files.push((uri(entry), source.to_owned()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
@@ -275,9 +306,9 @@ impl Server {
         for (path, doc) in &self.docs {
             versions.insert(uri(path), doc.version);
             messages.entry(uri(path)).or_default();
-            let mut files = vec![];
-            let mut report = crate::LoadReport::default();
-            let result = self.snapshot(path, &doc.text, &mut files, &mut report);
+            let mut loaded = Loaded::default();
+            let result = self.program(path, &mut loaded);
+            let Loaded { mut files, report } = loaded;
             let key = if result.is_ok()
                 && report.bindings.is_empty()
                 && !shiki_compiler::incremental::disabled()
@@ -309,7 +340,7 @@ impl Server {
                 let lines = Positions::new(&doc.text);
                 for mut f in crate::development::findings(&files[0].1, program, &checked) {
                     if f.suppressed.is_none() {
-                        f.span = crate::host_source::original_span(&files[0].1, &doc.text, f.span);
+                        f.span = report.closest_span(&files, f.span);
                         list.push(actions::diagnostic(&lines, &f));
                     }
                 }
@@ -410,13 +441,14 @@ impl Server {
             // interpret a client-supplied virtual URI as a filesystem path.
             let requested = p["uri"].as_str()?.strip_prefix("shiki-source:/")?;
             for path in self.docs.keys() {
-                let mut files = vec![];
-                let _ = self.program(path, &mut files);
-                if let Some((_, text)) = files
-                    .into_iter()
-                    .find(|(url, _)| url.strip_prefix("shiki-source:/") == Some(requested))
-                {
-                    return Some(Value::String(text));
+                let mut loaded = Loaded::default();
+                let _ = self.program(path, &mut loaded);
+                let file = loaded
+                    .files
+                    .iter()
+                    .position(|(url, _)| url.strip_prefix("shiki-source:/") == Some(requested));
+                if let Some(file) = file {
+                    return Some(json!(loaded.text(file)));
                 }
             }
             return None;
@@ -439,9 +471,10 @@ impl Server {
             });
         }
         if method == "textDocument/inlayHint" {
-            let program = self.program(&path, &mut vec![]).ok()?;
+            let mut loaded = Loaded::default();
+            let program = self.program(&path, &mut loaded).ok()?;
             let checked = shiki_interpreter::check(&program).ok()?;
-            return editor::hints(text, &checked, &p["range"]);
+            return editor::hints(&loaded, &checked, &p["range"]);
         }
         let cursor = offset(text, &p["position"])?;
         if method == "textDocument/signatureHelp" {
@@ -450,9 +483,10 @@ impl Server {
         if method == "textDocument/completion" {
             return Some(self.complete(&path, text, cursor));
         }
-        let cursor = navigate::normalize(text, cursor);
-        let mut files = vec![];
-        let program = self.program(&path, &mut files).ok()?;
+        let mut loaded = Loaded::default();
+        let program = self.program(&path, &mut loaded).ok()?;
+        let cursor = loaded.checked_offset(navigate::normalize(text, cursor));
+        let files = &loaded.files;
         if method == "textDocument/definition"
             && let Some(expansion) = program.expansions.iter().find(|m| {
                 m.reference.file == 0 && (m.reference.start..m.reference.end).contains(&cursor)
@@ -460,14 +494,14 @@ impl Server {
         {
             // Keep the original reference, even if comptime folded the
             // expression away. Argument references still use the checker.
-            let target = expansion.definition.name.span;
-            let (file, source) = &files[target.file];
-            return Some(json!({"uri":file,"range":range(source,target)}));
+            let target = loaded.written(expansion.definition.name.span)?;
+            let file = &files[target.file].0;
+            return Some(json!({"uri":file,"range":range(loaded.text(target.file),target)}));
         }
         // Still answer from the declarations while the file has errors.
         let checked = shiki_interpreter::check(&program).ok();
         if method == "shiki/proof" {
-            return editor::proof(&files, &program, checked.as_ref()?, cursor);
+            return editor::proof(&loaded, &program, checked.as_ref()?, cursor);
         }
         let project = self.project(&path).ok();
         // An import resolves in the package of the file that declares it:
@@ -489,21 +523,29 @@ impl Server {
             let (id, module) = project.resolve(from, import);
             Some(uri(&project.module_file(id, &module)))
         };
-        let index = navigate::Index::new(&files, &program, checked.as_ref(), &module_file);
-        let lines: Vec<Positions> = files.iter().map(|(_, s)| Positions::new(s)).collect();
-        let location = |s: Span| json!({"uri":files[s.file].0,"range":lines[s.file].range(s)});
+        let index = navigate::Index::new(&loaded, &program, checked.as_ref(), &module_file);
+        let lines: Vec<Positions> = (0..files.len())
+            .map(|file| Positions::new(loaded.text(file)))
+            .collect();
+        // Text that only the frozen parser reads has no location.
+        let location = |s: Span| {
+            let s = loaded.written(s)?;
+            Some(json!({"uri":files[s.file].0,"range":lines[s.file].range(s)}))
+        };
         let resolved = index.resolve(0, cursor);
         match method {
-            "textDocument/definition" => Some(location(resolved?.1)),
+            "textDocument/definition" => location(resolved?.1),
             "textDocument/references" => {
                 let (_, decl) = resolved?;
                 let mut sites = index.uses(decl);
                 if p["context"]["includeDeclaration"] == true {
                     sites.insert(0, decl);
                 }
-                Some(Value::Array(sites.into_iter().map(location).collect()))
+                Some(Value::Array(
+                    sites.into_iter().filter_map(location).collect(),
+                ))
             }
-            "textDocument/hover" => self.hover(&index, text, cursor, resolved),
+            "textDocument/hover" => self.hover(&index, cursor, resolved),
             _ => None,
         }
     }
@@ -514,11 +556,10 @@ impl Server {
     fn hover(
         &self,
         index: &navigate::Index<'_>,
-        text: &str,
         cursor: usize,
         resolved: Option<(Span, Span)>,
     ) -> Option<Value> {
-        let files = index.files;
+        let loaded = index.loaded;
         let typed = index.checked.and_then(|c| c.symbol_at(0, cursor));
         let (span, label, docs) = match resolved {
             // Generated layout code (ADR 0108) shows its type alone.
@@ -543,7 +584,7 @@ impl Server {
                     )
                 );
                 let label = match ty {
-                    Some(ty) if !declared => match files[decl.file].1.get(decl.start..decl.end) {
+                    Some(ty) if !declared => match loaded.slice(decl) {
                         Some(name) if !decl.is_synthetic() => format!("{name}: {ty}"),
                         _ => ty.to_string(),
                     },
@@ -568,7 +609,8 @@ impl Server {
         } else {
             json!({"kind":"plaintext","value":format!("{label}\n\n{docs}")})
         };
-        Some(json!({"contents":value,"range":range(text,span)}))
+        let span = loaded.written(span)?;
+        Some(json!({"contents":value,"range":range(loaded.text(0),span)}))
     }
 }
 

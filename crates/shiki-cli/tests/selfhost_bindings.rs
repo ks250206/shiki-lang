@@ -54,7 +54,7 @@ impl Host {
         cmd.current_dir(self.path())
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_STAGE2_BIN")
-            .env_remove("SHIKI_PIPELINE_TRACE")
+            .env("SHIKI_PIPELINE_TRACE", self.path().join("trace.jsonl"))
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env("SHIKI_TEST_CACHE", self.path().join("cache"));
         if stage2 && cfg!(not(shiki_embedded_stage2)) {
@@ -63,6 +63,38 @@ impl Host {
         let out = cmd.args(args).output().unwrap();
         let text = |b: &[u8]| String::from_utf8_lossy(b).replace("\r\n", "\n");
         (out.status.success(), text(&out.stdout), text(&out.stderr))
+    }
+
+    /// Run `code` as `prints` does, and require Stage 2 and the Core backends
+    /// to build it themselves: the output is right after a handoff to the host
+    /// too.
+    fn direct(&self, code: &str, expected: &str) {
+        self.direct_on(&["native", "wasm", "js"], code, expected);
+    }
+
+    fn direct_on(&self, targets: &[&str], code: &str, expected: &str) {
+        self.prints(code, expected);
+        let trace = self.path().join("trace.jsonl");
+        for target in targets {
+            let mut args = vec!["build", "main.shiki", "--target", target, "-o"];
+            args.extend(match *target {
+                "native" => &["out", "--pipeline", "core"][..],
+                "wasm" => &["out.wasm"],
+                _ => &["out.mjs"],
+            });
+            let _ = fs::remove_file(&trace);
+            let (ok, _, stderr) = self.shiki(true, &args);
+            assert!(ok, "{args:?}: {stderr}\n{code}");
+            let route = fs::read_to_string(&trace).unwrap();
+            for key in [
+                "\"frontend\":\"stage2\"",
+                "\"actualRoute\":\"core\"",
+                "\"reason\":null",
+            ] {
+                assert!(route.contains(key), "{args:?}: {route}\n{code}");
+            }
+            assert!(!route.contains("handoff"), "{args:?}: {route}\n{code}");
+        }
     }
 
     /// Run `code` on every target, and without Stage 2 on the host.
@@ -192,16 +224,96 @@ fn a_reexported_type_replaces_the_builtin_namespace() {
         "geo.shiki",
         "pub struct Cell { pub n: Int }\nimpl Cell { pub fn new(n: Int) -> Cell { Cell { n: n * 100 } } }\n",
     );
-    host.write("api.shiki", "pub import geo.{Cell}\n");
-    // Direct backends do not link re-exported types.
-    host.write(
-        "main.shiki",
-        "import api.{Cell}\nfn main() effects { Console } { println(Cell.new(2).n) }\n",
+    host.write("mid.shiki", "pub import geo.{Cell}\n");
+    host.write("api.shiki", "pub import mid.{Cell}\n");
+    for (import, cell) in [
+        ("mid.{Cell}", "Cell"),
+        // Through two modules.
+        ("api.{Cell}", "Cell"),
+        ("api", "api.Cell"),
+    ] {
+        host.direct(
+            &format!(
+                "import {import}\nfn twice(c: {cell}) -> Int {{ c.n * 2 }}
+fn main() effects {{ Console }} {{ println(f\"{{{cell}.new(2).n}} {{twice({cell}.new(1))}}\") }}\n"
+            ),
+            "200 200\n",
+        );
+    }
+}
+
+/// The names of `import geo.{Random, Task}`, used as local names.
+const LOCALS: &str = "
+fn size(Random: Array[Int]) -> Int { Random.len() }
+fn sizes(Random: Array[Int], Task: Array[Int]) -> Int { Random.len() * 10 + Task.len() }
+fn closure() -> Int { (fn(Random: Array[Int]) { Random.len() })([1, 2]) }
+fn shadowed() -> Int {
+  let before = Random.new(7).n
+  let Random = [1, 2, 3]
+  before * 10 + Random.len()
+}
+fn block() -> Int {
+  let inner = if true {
+    let Random = [1]
+    Random.len()
+  } else {
+    0
+  }
+  inner * 10 + Random.new(4).n
+}
+fn main() effects { Console } {
+  println(size([1, 2]))
+  println(sizes([1], [1, 2]))
+  println(closure())
+  println(shadowed())
+  println(block())
+}
+";
+
+#[test]
+fn local_names_hide_imported_types() {
+    let host = Host::new();
+    let expected = "2\n12\n2\n73\n14\n";
+    for statics in ["", "  pub fn len() -> Int { 100 }\n"] {
+        host.write(
+            "geo.shiki",
+            &["Random", "Task"].map(|n| {
+                format!(
+                    "pub struct {n} {{ pub n: Int }}\nimpl {n} {{\n  pub fn new(n: Int) -> {n} {{ {n} {{ n }} }}\n{statics}}}\n"
+                )
+            }).concat(),
+        );
+        host.direct(&format!("import geo.{{Random, Task}}{LOCALS}"), expected);
+    }
+    // The static function stays reachable where no local has its name.
+    host.direct(
+        "import geo.{Random}\nfn size(Random: Array[Int]) -> Int { Random.len() }
+fn main() effects { Console } { println(size([1]) + Random.len()) }\n",
+        "101\n",
     );
-    for stage2 in [false, true] {
-        let (ok, stdout, stderr) = host.shiki(stage2, &["run", "main.shiki"]);
-        assert!(ok, "{stderr}");
-        assert_eq!(stdout, "200\n");
+    // Locals hide the built-in namespaces and the module's own types too.
+    host.direct(
+        "fn size(Random: Array[Int]) -> Int { Random.len() }
+fn main() effects { Console } { println(size([1])) }\n",
+        "1\n",
+    );
+    host.direct(
+        "struct Mine { n: Int }\nimpl Mine { fn len() -> Int { 100 } }
+fn size(Mine: Array[Int]) -> Int { Mine.len() }
+fn main() effects { Console } { println(size([1]) + Mine.len()) }\n",
+        "101\n",
+    );
+    // In a pattern, an uppercase name is a value and not a binding.
+    for code in [
+        "let (Random, n) = ([1], 2)",
+        "for Random in [[1]] {}",
+        "let n = match Some([1]) { Some(Random) => 1, None => 0 }",
+    ] {
+        host.fails(
+            &format!("import geo.{{Random}}\nfn main() {{ {code} }}\n"),
+            "SHK-N001",
+            "",
+        );
     }
 }
 
@@ -363,6 +475,177 @@ fn an_unknown_effect_is_still_an_error() {
     }
 }
 
+#[test]
+fn effect_rows_are_checked_in_every_declaration() {
+    let host = Host::new();
+    host.write(
+        "a.shiki",
+        "pub struct Foo { pub n: Int }\npub effect Ask(x: Int) -> Int\n",
+    );
+    // `ROW` is the only effect row of each declaration.
+    let declarations = [
+        "fn f() -> Int effects { ROW } { 1 }",
+        "fn f(cb: fn() -> Int effects { ROW }) -> Int { 1 }",
+        "fn f() -> Option[fn() -> Int effects { ROW }] { None }",
+        "trait T { fn run(self: Self) -> Int effects { ROW } }",
+        "trait T { fn run(self: Self, cb: fn() -> Int effects { ROW }) -> Int }",
+        "trait T { fn run(self: Self, cb: fn() -> Int effects { ROW }) -> Int { 1 } }",
+        "trait T { fn run(self: Self) -> Option[fn() -> Int effects { ROW }] }",
+        "struct S {}\nimpl S { fn run(self: S, cb: fn() -> Int effects { ROW }) -> Int { 1 } }",
+        "struct S {}\nimpl S { fn run(self: S) -> Int effects { ROW } { 1 } }",
+        "type F = fn() -> Int effects { ROW }",
+        "type F = Array[fn(fn() -> Int effects { ROW }) -> Int]",
+        "struct S { cb: fn() -> Int effects { ROW } }",
+        "enum E { On(fn() -> Int effects { ROW }), Off }",
+        "fn f() { let g = fn(cb: fn() -> Int effects { ROW }) { 1 } }",
+    ];
+    for declaration in declarations {
+        let source = |import: &str, row: &str| {
+            format!(
+                "import {import}\n{}\nfn main() {{}}\n",
+                declaration.replace("ROW", row)
+            )
+        };
+        for (import, row, code, message) in [
+            // A struct, and a name that nothing declares.
+            ("a.{Foo}", "Foo", "SHK-E001", "unknown effect 'Foo'"),
+            ("a.{Ask}", "Ask, Nope", "SHK-E001", "unknown effect 'Nope'"),
+            // One effect under two names.
+            (
+                "a\nimport a.{Ask}",
+                "Ask, a.Ask",
+                "SHK-E001",
+                "duplicate effect",
+            ),
+            ("a", "a.Ask, a.Ask", "SHK-E001", "duplicate effect"),
+        ] {
+            let source = source(import, row);
+            host.fails(&source, code, "");
+            let (_, _, stderr) = host.shiki(true, &["check", "main.shiki"]);
+            assert!(stderr.contains(message), "{stderr}\n{source}");
+        }
+        for (import, row) in [
+            ("a.{Ask}", "Ask"),
+            ("a\nimport a.{Ask}", "a.Ask"),
+            ("a", "a.Ask, Console"),
+        ] {
+            host.write("main.shiki", &source(import, row));
+            for stage2 in [false, true] {
+                let (ok, _, stderr) = host.shiki(stage2, &["check", "main.shiki"]);
+                assert!(ok, "stage2={stage2}: {stderr}\n{}", source(import, row));
+            }
+        }
+    }
+}
+
+#[test]
+fn package_internal_names_stop_at_the_package() {
+    let host = Host::new();
+    let write = |name: &str, code: &str| {
+        let path = host.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, code).unwrap();
+    };
+    write(
+        "lib/shiki.toml",
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        "app/shiki.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nlib = { path = \"../lib\" }\n",
+    );
+    let inner = "pub(pkg) effect Ask(x: Int) -> Int
+pub(pkg) struct Cell { pub n: Int }
+pub(pkg) fn one() -> Int { 1 }
+pub(pkg) const LIMIT: Int = 5
+pub struct Open { pub n: Int }
+impl Open {
+  pub(pkg) fn hidden(n: Int) -> Open { Open { n } }
+  pub fn new(n: Int) -> Open { Open { n } }
+}
+";
+    // The same package may use every name.
+    let user = "import inner
+import inner.{Ask, Cell, one, LIMIT, Open}
+pub fn total() -> Int { Cell { n: one() }.n + LIMIT + Open.hidden(1).n + inner.one() }
+pub(pkg) fn asks(f: fn() -> Int effects { Ask }) -> Int { Ask.handle(f, fn(x: Int) { x }) }
+";
+    write("lib/src/inner.shiki", inner);
+    write("lib/src/user.shiki", user);
+    write(
+        "lib/src/lib.shiki",
+        &format!("import user\n{inner}pub fn total() -> Int {{ user.total() }}\n"),
+    );
+    write(
+        "app/src/main.shiki",
+        "import lib\nimport lib.{Open}\nfn main() effects { Console } { println(lib.total() + Open.new(2).n) }\n",
+    );
+    for stage2 in [false, true] {
+        let (ok, stdout, stderr) = host.shiki(stage2, &["run", "app"]);
+        assert!(ok, "stage2={stage2}: {stderr}");
+        assert_eq!(stdout, "10\n", "stage2={stage2}");
+    }
+    for (import, body) in [
+        ("lib.{Ask}", "pub fn f() -> Int effects { Ask } { 1 }"),
+        ("lib", "pub fn f() -> Int effects { lib.Ask } { 1 }"),
+        (
+            "lib",
+            "pub fn f(cb: fn() -> Int effects { lib.Ask }) -> Int { 1 }",
+        ),
+        ("lib.{Cell}", "pub fn f(c: Cell) -> Int { c.n }"),
+        ("lib", "pub fn f(c: lib.Cell) -> Int { c.n }"),
+        ("lib.{one}", "pub fn f() -> Int { one() }"),
+        ("lib", "pub fn f() -> Int { lib.one() }"),
+        ("lib.{Open}", "pub fn f() -> Int { Open.hidden(1).n }"),
+        ("lib.{LIMIT}", "pub fn f() -> Int { LIMIT }"),
+        ("lib", "pub fn f() -> Int { lib.LIMIT }"),
+    ] {
+        let source = format!("import {import}\n{body}\nfn main() {{}}\n");
+        write("app/src/main.shiki", &source);
+        for stage2 in [false, true] {
+            let (ok, _, stderr) = host.shiki(stage2, &["check", "app"]);
+            assert!(
+                !ok && stderr.contains("SHK-N004") && !stderr.contains("__shiki"),
+                "stage2={stage2}: {stderr}\n{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn formatting_accepts_an_imported_effect() {
+    let host = Host::new();
+    host.write("a.shiki", EFFECTS);
+    let expected = "import a.{Ask}
+fn f(cb: fn() -> Int effects { Ask }) -> Int effects { Ask, Console } {
+  1 + 2
+}
+";
+    let flat = expected.replace("  1 + 2", "1+2").replace(" -> ", "->");
+    for stage2 in [false, true] {
+        for input in [flat.as_str(), expected] {
+            host.write("main.shiki", input);
+            let (ok, stdout, stderr) = host.shiki(stage2, &["fmt", "--stdout", "main.shiki"]);
+            assert!(ok, "stage2={stage2}: {stderr}");
+            assert_eq!(stdout, expected, "stage2={stage2}");
+        }
+        // Errors keep the place that the user wrote.
+        host.write(
+            "main.shiki",
+            "import a.{Ask}\nfn f() effects { Ask } { let }\n",
+        );
+        let (ok, stdout, stderr) = host.shiki(stage2, &["fmt", "--stdout", "main.shiki"]);
+        assert!(!ok && stdout.is_empty(), "{stdout}");
+        // Stage 2 prints byte offsets here.
+        let place = if stage2 {
+            "SHK-P001 44 45"
+        } else {
+            "main.shiki:2:30"
+        };
+        assert!(stderr.contains(place), "stage2={stage2}: {stderr}");
+    }
+}
+
 const QUANTIFIERS: &str = "fn count(n: Int) -> Int
   requires forall i: Int ::
   // The body starts after a comment.
@@ -455,14 +738,7 @@ fn generic[U](_: U, _: U, z: U) -> U { z }
 fn apply(f: fn(Int, Int) -> Int) -> Int { f(1, 2) }
 fn apply3(f: fn(Int, String, Int) -> Int) -> Int { f(1, "a", 3) }
 fn dynamic(t: dyn T) -> Int { t.f(1, 2) }
-async fn wait(_: Int, _: String, x: Int) -> Int effects { Async, Clock } {
-  await Task.sleep(1)
-  x + 1
-}
-generator fn count(_: Int, _: Int, n: Int) -> Iterator[Int] {
-  for i in 0..<n { yield i }
-}
-async fn main() effects { Async, Clock, Console } {
+fn main() effects { Console } {
   let a = A { x: 4 }
   let k = 10
   let _ignored1 = 1
@@ -477,15 +753,43 @@ async fn main() effects { Async, Clock, Console } {
   println(A.h(1, 2))
   println(a.m(1, 6, "x"))
   println(dynamic(A { x: 8 }))
-  println(await wait(1, "a", 4))
-  for i in count(1, 2, 2) { println(i) }
 }
 "#;
 
 #[test]
 fn ignored_parameters_can_repeat() {
     let host = Host::new();
-    host.prints(IGNORED, "7\n7\nc\n7\n11\n13\n7\n9\n9\n24\n8\n5\n0\n1\n");
+    host.direct(IGNORED, "7\n7\nc\n7\n11\n13\n7\n9\n9\n24\n8\n");
+    // The JS backend hands every async function over to the host. The trait
+    // object is there because its thunk is a job without a source function.
+    host.direct_on(
+        &["native", "wasm"],
+        "trait T { fn f(self: Self, _: Int, _: Int) -> Int }
+struct A { x: Int }
+impl T for A { fn f(self: A, _: Int, _: Int) -> Int { self.x } }
+fn dynamic(t: dyn T) -> Int { t.f(1, 2) }
+async fn wait(_: Int, _: String, x: Int) -> Int effects { Async, Clock } {
+  await Task.sleep(1)
+  x + 1
+}
+async fn main() effects { Async, Clock, Console } {
+  println(dynamic(A { x: 8 }))
+  println(await wait(1, \"a\", 4))
+}
+",
+        "8\n5\n",
+    );
+    // Generators may take another route.
+    host.prints(
+        "generator fn count(_: Int, _: Int, n: Int) -> Iterator[Int] {
+  for i in 0..<n { yield i }
+}
+fn main() effects { Console } {
+  for i in count(1, 2, 2) { println(i) }
+}
+",
+        "0\n1\n",
+    );
     // User effects have no direct backend.
     host.write(
         "main.shiki",
@@ -499,6 +803,51 @@ fn main() effects { Console } { println(Two.handle(g, fn(_: Int, _: Int) { 3 }))
         assert!(ok, "{stderr}");
         assert_eq!(stdout, "3\n");
     }
+}
+
+#[test]
+fn use_ignores_repeated_parameters() {
+    let host = Host::new();
+    host.direct(
+        "fn apply(f: fn(Int, Int) -> Int) -> Int { f(3, 4) }
+fn apply3(f: fn(Int, Int, Int) -> Int) -> Int { f(3, 4, 5) }
+fn typed() -> Int {
+  use _: Int, _: Int <- apply()
+  5
+}
+fn plain() -> Int {
+  use _, _ <- apply()
+  6
+}
+fn some() -> Int {
+  use _, x: Int, _ <- apply3()
+  x
+}
+fn all() -> Int {
+  use a, b <- apply()
+  use _, _ <- apply()
+  a * 10 + b
+}
+fn main() effects { Console } {
+  println(typed())
+  println(plain())
+  println(some())
+  println(all())
+}
+",
+        "5\n6\n4\n34\n",
+    );
+    host.fails(
+        "fn apply(f: fn(Int, Int) -> Int) -> Int { f(3, 4) }
+fn f() -> Int {
+  use _: Int, _: Int <- apply()
+  _
+}
+fn main() {}
+",
+        "SHK-N001",
+        "unknown name '_'",
+    );
 }
 
 #[test]
