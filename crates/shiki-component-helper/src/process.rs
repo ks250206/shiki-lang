@@ -138,7 +138,9 @@ pub fn limit_memory(bytes: usize) -> std::io::Result<Option<usize>> {
         if libc::getrlimit(libc::RLIMIT_DATA, &mut limit) != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let bytes = (bytes as libc::rlim_t).min(limit.rlim_max);
+        let bytes = (bytes as libc::rlim_t)
+            .min(limit.rlim_cur)
+            .min(limit.rlim_max);
         limit.rlim_cur = bytes;
         limit.rlim_max = bytes;
         if libc::setrlimit(libc::RLIMIT_DATA, &limit) != 0 {
@@ -172,13 +174,16 @@ mod tests {
             assert!(heap.alloc(layout(401)).is_null());
             assert!(heap.alloc_zeroed(layout(401)).is_null());
             let b = heap.alloc_zeroed(layout(400));
+            assert!(!b.is_null());
             assert_eq!(std::slice::from_raw_parts(b, 400), [0; 400]);
             // A refused growth keeps the block.
             b.write_bytes(7, 400);
             assert!(heap.realloc(b, layout(400), 401).is_null());
             assert_eq!(std::slice::from_raw_parts(b, 400), [7; 400]);
             let b = heap.realloc(b, layout(400), 100);
+            assert!(!b.is_null());
             let b = heap.realloc(b, layout(100), 400);
+            assert!(!b.is_null());
             assert_eq!(std::slice::from_raw_parts(b, 100), [7; 100]);
             assert!(heap.alloc(layout(1)).is_null());
             heap.dealloc(a, layout(600));

@@ -6,16 +6,18 @@
 //! No step can hold the caller for longer than the deadline and `GRACE`. Files,
 //! types and the start of a process are left to a thread ([`within`]), the
 //! pipes have threads of their own, and nobody waits for any of them to end.
+//! One more thread waits for the processes that were killed.
 use super::{Control, Result, decode, wire};
 use crate::wit_schema::Schema;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
@@ -30,6 +32,9 @@ const POLL: Duration = Duration::from_millis(5);
 /// Components that one helper or one session remembers. A program with more,
 /// or one that replaces its files, starts again.
 const COMPONENTS: usize = 64;
+/// Jobs of [`within`] that may run or hang at the same time in this process. A
+/// program has at most this many tasks, and each waits for one job.
+const WORKERS: usize = crate::check::MAX_TASKS;
 
 type Digest = [u8; 32];
 type Frame = Vec<Vec<u8>>;
@@ -42,6 +47,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub(in crate::host) struct Sessions {
     helpers: Mutex<BTreeMap<PathBuf, Arc<Session>>>,
+    /// The default path, once it is known.
+    installed: OnceLock<PathBuf>,
     types: Types,
 }
 
@@ -65,19 +72,65 @@ impl Types {
     }
 }
 
+fn spawn(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new().spawn(job).map(drop)
+}
+
+/// Counts the jobs that have not finished.
+struct Permits(AtomicUsize);
+
+struct Permit(&'static Permits);
+
+impl Permits {
+    fn take(&'static self) -> Option<Permit> {
+        let mut n = self.0.load(Relaxed);
+        while n < WORKERS {
+            match self.0.compare_exchange_weak(n, n + 1, Relaxed, Relaxed) {
+                Ok(_) => return Some(Permit(self)),
+                Err(now) => n = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// Runs a job that may block on a thread of its own. The caller leaves at the
 /// deadline or the cancellation. A result that comes later is dropped, and a
-/// helper that starts too late is killed by that.
+/// helper that starts too late is killed by that. A job that hangs keeps its
+/// permit, so calls that hang again and again end in an error.
 pub(super) fn within<T: Send + 'static>(
     control: &Control,
     deadline: Instant,
     job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    static PERMITS: Permits = Permits(AtomicUsize::new(0));
+    within_permits(&PERMITS, control, deadline, job)
+}
+
+fn within_permits<T: Send + 'static>(
+    permits: &'static Permits,
+    control: &Control,
+    deadline: Instant,
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     stopped(control, deadline)?;
+    let permit = permits
+        .take()
+        .ok_or_else(|| format!("too many WIT calls are still starting (limit {WORKERS})"))?;
     let (send, done) = channel();
-    std::thread::Builder::new().spawn(move || {
-        let _ = send.send(job().map_err(|e| e.to_string()));
-    })?;
+    spawn(move || {
+        let result = job().map_err(|e| e.to_string());
+        // The caller may start its next job as soon as it has the result.
+        drop(permit);
+        let _ = send.send(result);
+    })
+    .map_err(|e| format!("cannot start a thread for a WIT call: {e}"))?;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let result = done.recv_timeout(left.min(POLL));
@@ -135,7 +188,13 @@ impl Sessions {
     ) -> Result<Vec<u8>> {
         let path = match request.helper {
             Some(path) => path.to_owned(),
-            None => installed()?,
+            None => match self.installed.get() {
+                Some(path) => path.clone(),
+                None => {
+                    let path = within(control, deadline, installed)?;
+                    self.installed.get_or_init(|| path).clone()
+                }
+            },
         };
         let session = lock(&self.helpers).entry(path.clone()).or_default().clone();
         let mut lease = session.lease(control, deadline)?;
@@ -149,7 +208,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         let slot = self.slot.get_mut().unwrap_or_else(PoisonError::into_inner);
         if let Some(helper) = &mut slot.helper {
-            helper.finish();
+            helper.process.finish();
         }
     }
 }
@@ -308,9 +367,98 @@ impl Lease<'_> {
     }
 }
 
-struct Helper {
-    /// `None` after the kill. A thread then waits for the end.
+/// Waits for killed processes, so that none stays a zombie. All helpers share
+/// the thread. It runs before the first of them, because a kill must not
+/// depend on a new thread.
+fn reaper() -> io::Result<Sender<Child>> {
+    static REAPER: Mutex<Option<Sender<Child>>> = Mutex::new(None);
+    let mut reaper = lock(&REAPER);
+    if let Some(send) = &*reaper {
+        return Ok(send.clone());
+    }
+    let (send, killed) = channel::<Child>();
+    spawn(move || {
+        let mut children = Vec::new();
+        // One that takes long does not hold up the others.
+        loop {
+            let next = if children.is_empty() {
+                killed.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                killed.recv_timeout(POLL)
+            };
+            match next {
+                Ok(child) => children.push(child),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        }
+    })?;
+    Ok(reaper.insert(send).clone())
+}
+
+/// Owns a process from its start. Every way out kills and reaps it.
+struct Process {
+    /// `None` after the kill.
     child: Option<Child>,
+    reaper: Sender<Child>,
+}
+
+impl Process {
+    fn start(command: &mut Command) -> io::Result<Self> {
+        let reaper = reaper()?;
+        Ok(Self {
+            child: Some(command.spawn()?),
+            reaper,
+        })
+    }
+
+    fn wait(&mut self, limit: Instant) -> Option<ExitStatus> {
+        wait(self.child.as_mut()?, limit)
+    }
+
+    /// Does not wait for the end of the process.
+    fn kill(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.kill();
+        if matches!(child.try_wait(), Ok(None))
+            && let Err(back) = self.reaper.send(child)
+        {
+            // The reaper never ends, so this is only a precaution.
+            let mut child = back.0;
+            wait(&mut child, Instant::now() + GRACE);
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
+        self.wait(Instant::now() + GRACE);
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn wait(child: &mut Child, limit: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < limit => std::thread::sleep(POLL),
+            status => return status.ok().flatten(),
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+struct Helper {
+    process: Process,
     /// Frames for the thread that writes. A helper that does not read cannot
     /// block the caller then.
     requests: Option<Sender<Vec<u8>>>,
@@ -339,9 +487,19 @@ impl Helper {
         if let Some(dir) = path.parent() {
             command.current_dir(dir);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("cannot start WIT component helper {}: {e}", path.display()))?;
+        Process::start(&mut command)
+            .and_then(|process| Self::connect(process, spawn))
+            .map_err(|e| {
+                format!("cannot start WIT component helper {}: {e}", path.display()).into()
+            })
+    }
+
+    /// An error ends the process, and with it the threads that already run.
+    fn connect(
+        mut process: Process,
+        mut spawn: impl FnMut(Job) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let child = process.child.as_mut().expect("just started");
         let mut input = child.stdin.take().expect("piped");
         let mut output = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
@@ -353,22 +511,22 @@ impl Helper {
         // All three end when their pipe closes. That is usually the end of the
         // process, but a process that it started can keep the pipes open. So
         // nothing waits for these threads.
-        std::thread::spawn(move || {
+        spawn(Box::new(move || {
             for frame in frames {
                 // The missing reply reports a failed write.
                 if wire::write(&mut input, &frame).is_err() {
                     return;
                 }
             }
-        });
-        std::thread::spawn(move || {
+        }))?;
+        spawn(Box::new(move || {
             while let Ok(Some(reply)) = wire::read(&mut output) {
                 if send.send((Instant::now(), reply)).is_err() {
                     return;
                 }
             }
-        });
-        std::thread::spawn(move || {
+        }))?;
+        spawn(Box::new(move || {
             let _open = errors_open;
             let mut chunk = [0; 1024];
             while let Ok(n @ 1..) = stderr.read(&mut chunk) {
@@ -376,9 +534,9 @@ impl Helper {
                 let room = 1024 - kept.len();
                 kept.extend(&chunk[..n.min(room)]);
             }
-        });
+        }))?;
         Ok(Self {
-            child: Some(child),
+            process,
             requests: Some(requests),
             replies,
             errors,
@@ -391,7 +549,10 @@ impl Helper {
     }
 
     fn if_alive(mut self) -> Option<Self> {
-        let running = matches!(self.child.as_mut().map(Child::try_wait), Some(Ok(None)));
+        let running = matches!(
+            self.process.child.as_mut().map(Child::try_wait),
+            Some(Ok(None))
+        );
         (self.usable && running).then_some(self)
     }
 
@@ -479,7 +640,7 @@ impl Helper {
     /// before `kill_at`.
     fn ended(&mut self, kill_at: Instant) -> String {
         let limit = kill_at.min(Instant::now() + GRACE);
-        let status = self.wait(limit);
+        let status = self.process.wait(limit);
         self.kill();
         let left = limit.saturating_duration_since(Instant::now());
         let _ = self.errors_end.recv_timeout(left);
@@ -492,45 +653,17 @@ impl Helper {
         }
     }
 
-    fn wait(&mut self, limit: Instant) -> Option<ExitStatus> {
-        loop {
-            match self.child.as_mut()?.try_wait() {
-                Ok(None) if Instant::now() < limit => std::thread::sleep(POLL),
-                status => return status.ok().flatten(),
-            }
-        }
-    }
-
     /// Does not wait for the end of the process.
     fn kill(&mut self) {
         self.usable = false;
         self.requests = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = std::thread::Builder::new().spawn(move || child.wait());
-            }
-        }
-    }
-
-    fn finish(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-        }
-        self.wait(Instant::now() + GRACE);
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        self.kill();
+        self.process.kill();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::OnceLock;
 
     fn after(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
@@ -574,13 +707,26 @@ mod tests {
     }
 
     /// Something that waits for its input, as an idle helper does.
-    fn idle() -> Helper {
+    fn idle() -> Process {
         let path = if cfg!(windows) {
             Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32\\sort.exe")
         } else {
             "/bin/cat".into()
         };
-        Helper::start(&path).unwrap()
+        let mut command = Command::new(path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Process::start(&mut command).unwrap()
+    }
+
+    fn connected() -> Helper {
+        Helper::connect(idle(), spawn).unwrap()
+    }
+
+    fn pid(process: &Process) -> u32 {
+        process.child.as_ref().unwrap().id()
     }
 
     fn running(pid: u32) -> bool {
@@ -594,6 +740,7 @@ mod tests {
         String::from_utf8_lossy(&out.unwrap().stdout).contains(&pid.to_string())
     }
 
+    /// A zombie still counts as running, so this shows that it was reaped.
     fn gone(pid: u32) {
         let limit = after(10_000);
         while running(pid) {
@@ -618,20 +765,20 @@ mod tests {
                 }
             });
             let (open, gate) = channel::<()>();
-            let (send, pid) = channel();
+            let (send, started) = channel();
             let start = Instant::now();
             let result = within(&control, after(ms), move || {
                 begin.send(()).unwrap();
                 gate.recv().unwrap();
-                let helper = idle();
-                let pid = helper.child.as_ref().unwrap().id();
+                let helper = connected();
+                let pid = pid(&helper.process);
                 send.send((pid, running(pid))).unwrap();
                 Ok(helper)
             });
             assert_eq!(result.err().unwrap().to_string(), why);
             assert!(start.elapsed() < Duration::from_secs(5));
             open.send(()).unwrap();
-            let (pid, ran) = pid.recv().unwrap();
+            let (pid, ran) = started.recv().unwrap();
             assert!(ran);
             gone(pid);
         }
@@ -648,11 +795,95 @@ mod tests {
         assert_eq!(e.to_string(), wire::TIMEOUT);
     }
 
+    /// Jobs that hang use up the permits. Then calls fail at once and start no
+    /// thread, until a job ends, whether or not anybody waits for it.
+    #[test]
+    fn hanging_jobs_are_limited() {
+        static PERMITS: Permits = Permits(AtomicUsize::new(0));
+        let control = Control::default();
+        let mut gates = Vec::new();
+        for _ in 0..WORKERS {
+            let (open, gate) = channel::<()>();
+            gates.push(open);
+            let e = within_permits(&PERMITS, &control, after(20), move || {
+                let _ = gate.recv();
+                Ok(())
+            });
+            assert_eq!(e.unwrap_err().to_string(), wire::TIMEOUT);
+        }
+        let refused = || {
+            let start = Instant::now();
+            let e = within_permits::<()>(&PERMITS, &control, after(60_000), || unreachable!());
+            assert_eq!(
+                e.unwrap_err().to_string(),
+                format!("too many WIT calls are still starting (limit {WORKERS})")
+            );
+            assert!(start.elapsed() < Duration::from_secs(5));
+        };
+        refused();
+        let released = |held: usize| {
+            let limit = after(10_000);
+            while PERMITS.0.load(Relaxed) > held {
+                assert!(Instant::now() < limit, "a permit was not released");
+                std::thread::sleep(POLL);
+            }
+        };
+        gates.pop();
+        released(WORKERS - 1);
+        // One permit is enough for any number of calls in turn. The result
+        // never arrives before the release.
+        for i in 0..100 {
+            let result = within_permits(&PERMITS, &control, after(60_000), move || Ok(i));
+            assert_eq!(result.unwrap(), i);
+        }
+        // A panic releases it as well.
+        let e = within_permits::<()>(&PERMITS, &control, after(60_000), || panic!("on purpose"));
+        assert_eq!(e.unwrap_err().to_string(), "WIT call failed to start");
+        released(WORKERS - 1);
+        drop(gates);
+        released(0);
+    }
+
+    /// No thread for one of the pipes: the process must not stay.
+    #[test]
+    fn a_missing_pipe_thread_ends_the_process() {
+        for working in 0..3 {
+            let process = idle();
+            let pid = pid(&process);
+            assert!(running(pid));
+            let mut left = working;
+            let result = Helper::connect(process, |job| {
+                if left == 0 {
+                    return Err(io::Error::other("no thread"));
+                }
+                left -= 1;
+                spawn(job)
+            });
+            assert_eq!(result.err().unwrap().to_string(), "no thread");
+            gone(pid);
+        }
+    }
+
+    #[test]
+    fn killed_processes_are_reaped() {
+        // All at once, through the shared thread.
+        let processes: Vec<_> = (0..4).map(|_| idle()).collect();
+        let pids: Vec<_> = processes.iter().map(pid).collect();
+        drop(processes);
+        pids.into_iter().for_each(gone);
+        // And without it.
+        let mut process = idle();
+        process.reaper = channel().0;
+        let pid = pid(&process);
+        drop(process);
+        gone(pid);
+    }
+
     /// The end of the output does not start a new period.
     #[test]
     fn one_time_limits_the_wait_for_an_end() {
-        let mut helper = idle();
-        let pid = helper.child.as_ref().unwrap().id();
+        let mut helper = connected();
+        let pid = pid(&helper.process);
         let start = Instant::now();
         let message = helper.ended(start);
         assert!(start.elapsed() < GRACE, "{:?}", start.elapsed());
