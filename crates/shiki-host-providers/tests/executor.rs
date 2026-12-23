@@ -893,8 +893,20 @@ mod waits {
                     let op = exchange(task, cancel);
                     unsafe {
                         if suspended {
-                            assert_eq!(shiki_host_v2_op_wait(op, task, 1), BUSY);
+                            // A loopback connect can complete between poll and
+                            // inspection, waking and clearing the waiter before
+                            // the op parks on read. Re-poll until parked with a
+                            // live waiter so the synchronous wait below still
+                            // tears down an active event and waiter.
+                            for _ in 0..8 {
+                                assert_eq!(shiki_host_v2_op_wait(op, task, 1), BUSY);
+                                if counters().waiters == 1 {
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
                             assert_eq!(counters().waiters, 1);
+                            assert_eq!(counters().handles, 1);
                         }
                         assert_eq!(shiki_host_v2_op_wait(op, task, 0), CLOSED);
                         shiki_host_v2_op_drop(op);
@@ -903,7 +915,7 @@ mod waits {
                     assert_eq!((c.waiters, c.handles), (0, 0));
                     STOPPED
                 });
-                let result = group(&s, TIMEOUT, 1, 50 * MS, 0, &[task]);
+                let result = group(&s, TIMEOUT, 1, 200 * MS, 0, &[task]);
                 assert_eq!(result, (4, 0, "timeout".into()));
                 drop(accept());
             }
