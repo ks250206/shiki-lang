@@ -13,7 +13,7 @@ Every Shiki function is **pure by default**. Any operation that touches the outs
 | `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `std.time` | No |
 | `Random` | `Random.bytes`, `Uuid.v4` | No |
 | `FileSystem` | `Fs.*`, `std.fs`, file `Io` | Yes (`files`) |
-| `Network` | `Http.*`, `Https.*`, `Tcp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | Yes (`network`) |
+| `Network` | `Http.*`, `Https.*`, `Tcp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | Yes (`network`, and `tcp_listen` for TCP servers) |
 | `Database` | `Sql.*`, `Db.*`, `std.eventstore` | Yes (`databases`) |
 | `Environment` | `Env.get`, `Env.list` | Yes (`environment`) |
 | `Process` | `Process.*`, `std.process` | Yes (`spawns`) |

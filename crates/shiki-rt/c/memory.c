@@ -107,7 +107,7 @@ static int task_owned(const Header *h) {
 static const char net_types[][24] = {
   "<TcpStream>", "<TcpChunks>", "<UdpSocket>", "<HttpClient>", "<HttpServer>",
   "<HttpExchange>", "<WebSocket>", "<WebSocketMessages>", "<DbTransaction>",
-  "<SerialPort>", "<AiStream>"
+  "<SerialPort>", "<AiStream>", "<TcpListener>"
 };
 static int net_kind(const Header *h) {
   uintptr_t at = (uintptr_t)h->descriptor - (uintptr_t)net_types;

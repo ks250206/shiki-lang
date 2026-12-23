@@ -256,6 +256,7 @@ C 側で配列のコピーを書き換えたり解放したりしないでくだ
 | [`Ai.generate(prompt)`、`Ai.generate_int(prompt)`](../assist/) | LLM・Network | `ai`・`network` |
 | `Http.get(addr, "/")` | Network | `network` |
 | `Tcp.exchange(addr, "ping")`、`Tcp.connect(addr)` | Network | `network` |
+| `Tcp.listen(addr)` | Network | `tcp_listen` |
 | `WebSocket.exchange(addr, "/", "hello")`、`WebSocket.connect(addr, "/")` | Network | `network` |
 | `Http.listen(addr)`、`Http.serve_once(addr, handler)` | Network | `listen`、ループバック以外ではさらに `http_clients` |
 | `Rpc.call(addr, "read", [1])` | Network | `network` |

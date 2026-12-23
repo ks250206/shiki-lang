@@ -36,6 +36,10 @@ pub const NET_HOST: &[(&str, &str, char, &str)] = &[
     ("Tcp.chunks", "Ti", 'C', "tcp_chunks"),
     ("Tcp.next", "C", 'O', "tcp_next"),
     ("Tcp.close", "T", 'u', "tcp_close"),
+    ("Tcp.listen", "s", 'L', "tcp_listen"),
+    ("Tcp.accept", "L", 'T', "tcp_accept"),
+    ("Tcp.local_address", "L", 's', "tcp_address"),
+    ("Tcp.read_exact", "Ti", 'y', "tcp_read_exact"),
     ("Udp.bind", "s", 'U', "udp_bind"),
     ("Udp.send_to", "Usd", 'u', "udp_send"),
     ("Udp.recv_from", "U?i", 'g', "udp_receive"),
@@ -143,6 +147,7 @@ const HANDLES: &[(char, &str)] = &[
     ('D', "DbTransaction"),
     ('S', "SerialPort"),
     ('A', "AiStream"),
+    ('L', "TcpListener"),
 ];
 
 /// `Io` on a TCP stream. The same names also take files and buffers, whose
@@ -248,6 +253,10 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
             // The kind of the message follows from the type of the value.
             row(name, "Ws", result, entry);
             row(name, "Wb", result, "websocket_send_binary");
+        } else if name == "Tcp.close" && names.contains("Tcp.listen") {
+            // Only a program that listens has a listener to close.
+            row(name, args, result, entry);
+            row(name, "L", result, "tcp_unlisten");
         } else {
             row(name, args, result, entry);
         }
@@ -420,10 +429,11 @@ pub(super) fn signature(
     let required = params.split('?').next().unwrap_or_default().len();
     let letters = params.chars().filter(|&c| c != '?').collect::<Vec<_>>();
     if !(required..=letters.len()).contains(&args.len())
-        || !letters
-            .iter()
-            .zip(0..args.len())
-            .all(|(&letter, i)| operand(f, args, i).is_some_and(|t| accepts(core, letter, t, time)))
+        || !letters.iter().zip(0..args.len()).all(|(&letter, i)| {
+            operand(f, args, i).is_some_and(|t| {
+                accepts(core, letter, t, time) || name == "Tcp.close" && is_handle(core, t, 'L')
+            })
+        })
     {
         return false;
     }

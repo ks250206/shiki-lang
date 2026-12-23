@@ -1,7 +1,10 @@
 //! `Tcp`, and `Io` on its streams. A plain stream reads and writes at the
 //! same time through separate locks; a TLS session does one thing at a time.
 use crate::{
-    host::{LIMIT, network::policy},
+    host::{
+        LIMIT,
+        network::{TCP_EXACT, policy},
+    },
     net::{Transport, later, read_text},
     op::{Args, Reply, Result, Work, entries},
 };
@@ -15,7 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit},
 };
 
 pub struct Session {
@@ -23,9 +26,23 @@ pub struct Session {
     reader: Reader,
 }
 
+/// A connected socket. One from `Tcp.accept` counts for its listener until it
+/// closes (ADR 0377).
+pub struct Open {
+    socket: TcpStream,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl std::ops::Deref for Open {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.socket
+    }
+}
+
 pub enum Stream {
     Plain {
-        socket: Mutex<Option<Arc<TcpStream>>>,
+        socket: Mutex<Option<Arc<Open>>>,
         reader: AsyncMutex<Reader>,
         writer: AsyncMutex<()>,
     },
@@ -53,7 +70,7 @@ enum Scan {
 }
 
 /// One direction of a shared socket. Its lock holder is the only user.
-struct Half(Arc<TcpStream>);
+struct Half(Arc<Open>);
 
 impl AsyncRead for Half {
     fn poll_read(
@@ -93,7 +110,7 @@ impl AsyncWrite for Half {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(socket2::SockRef::from(&*self.0).shutdown(Shutdown::Write))
+        Poll::Ready(socket2::SockRef::from(&self.0.socket).shutdown(Shutdown::Write))
     }
 }
 
@@ -141,6 +158,28 @@ impl Reader {
         Ok(Some(data))
     }
 
+    /// Exactly `count` bytes. Memory grows with what arrives, not with the
+    /// count, which often comes from the peer.
+    async fn exact(
+        &mut self,
+        socket: &mut (impl AsyncRead + Unpin + ?Sized),
+        count: usize,
+    ) -> Result<Vec<u8>> {
+        let ready = count.min(self.pending.len());
+        let mut out: Vec<u8> = self.pending.drain(..ready).collect();
+        while out.len() < count {
+            let missing = (count - out.len()).min(LIMIT);
+            out.reserve(missing);
+            let mut source = (&mut *socket).take(missing as u64);
+            if self.eof || source.read_buf(&mut out).await? == 0 {
+                self.eof = true;
+                let got = out.len();
+                return Err(format!("unexpected end of stream: {got} of {count} bytes").into());
+            }
+        }
+        Ok(out)
+    }
+
     /// Through `delimiter`, without returning more than `cap` bytes.
     async fn scan(
         &mut self,
@@ -183,9 +222,13 @@ impl Stream {
         })))
     }
 
-    fn plain(socket: TcpStream) -> Self {
+    /// `slot` is that of an accepted connection.
+    pub fn plain(socket: TcpStream, slot: Option<OwnedSemaphorePermit>) -> Self {
         Self::Plain {
-            socket: Mutex::new(Some(Arc::new(socket))),
+            socket: Mutex::new(Some(Arc::new(Open {
+                socket,
+                _slot: slot,
+            }))),
             reader: AsyncMutex::default(),
             writer: AsyncMutex::default(),
         }
@@ -197,7 +240,7 @@ impl Stream {
             Self::Plain { socket, .. } => {
                 let taken = socket.lock().unwrap_or_else(PoisonError::into_inner).take();
                 if let Some(socket) = taken {
-                    let _ = socket2::SockRef::from(&*socket).shutdown(Shutdown::Both);
+                    let _ = socket2::SockRef::from(&socket.socket).shutdown(Shutdown::Both);
                 }
             }
             Self::Tls(slot) => {
@@ -351,6 +394,36 @@ fn size(args: &Args<'_>, i: usize) -> Result<usize> {
         .ok_or_else(|| format!("expected a read size of 1..{limit}").into())
 }
 
+/// `Tcp.read_exact` (ADR 0377). Bytes of an incomplete read are lost, so it
+/// closes the connection unless every byte arrived.
+fn exact(args: &Args<'_>) -> Result<Work> {
+    let stream = args.resource::<Stream>(0)?;
+    let count = usize::try_from(args.number(1)?)
+        .ok()
+        .filter(|n| *n <= TCP_EXACT)
+        .ok_or_else(|| format!("expected a byte count of 0..{TCP_EXACT}"))?;
+    later(async move {
+        let data = match &*stream {
+            Stream::Plain { reader, .. } => {
+                let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
+                let mut socket = stream.half()?;
+                let mut close = Close(Some(&stream));
+                let data = reader.exact(&mut socket, count).await?;
+                close.0 = None;
+                data
+            }
+            Stream::Tls(slot) => {
+                let mut slot = slot.try_lock().map_err(|_| "TCP stream busy")?;
+                let mut session = slot.take().ok_or("stream closed")?;
+                let data = session.reader.exact(&mut *session.socket, count).await?;
+                *slot = Some(session);
+                data
+            }
+        };
+        Ok(Reply::body(data))
+    })
+}
+
 /// `Io.read_until`, or `Io.read_line` without a delimiter.
 fn scan(args: &Args<'_>) -> Result<Work> {
     let stream = args.resource::<Stream>(0)?;
@@ -432,10 +505,14 @@ entries! {
     shiki_host_v2_tcp_connect => |args| {
         let target = policy().target("Tcp.connect", args.text(0)?)?;
         later(async move {
-            Ok(Reply::handle(Stream::plain(TcpStream::connect(target).await?)))
+            Ok(Reply::handle(Stream::plain(
+                TcpStream::connect(target).await?,
+                None,
+            )))
         })
     };
     shiki_host_v2_tcp_read => |args| read(args.resource(0)?, size(args, 1)?, Read::Raw);
+    shiki_host_v2_tcp_read_exact => exact;
     shiki_host_v2_tcp_recv => |args| read(args.resource(0)?, size(args, 1)?, Read::Bytes);
     shiki_host_v2_tcp_recv_text => |args| read(args.resource(0)?, size(args, 1)?, Read::Text);
     shiki_host_v2_tcp_send => send;

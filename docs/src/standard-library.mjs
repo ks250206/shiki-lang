@@ -132,7 +132,7 @@ const descriptions = {
   csv: ['data-exchange', 'CSV の方言（区切り・引用符・小数点・見出し・BOM・未知の列）のオプションと、引用符内の改行を含むレコードを 1 件ずつ読むファイルリーダー。Csv.decode_options などの型付き変換に渡します。'],
   fs: ['files', '権限付き Fs 操作の標準ラッパーに加え、再帰探索、glob 検索、行一括読込とファイル複製を提供します。fs.glob は {a,b} を展開し、一致し得ないディレクトリに入りません。'],
   io: ['files', 'ファイル・標準入出力・TCP・メモリ上のバッファに共通の Reader / Writer。上限付きの読み取り、行と区切りによる読み取り、バッファ付きのファイル書き込みと copy。'],
-  net: ['reference/http', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
+  net: ['reference/http', '権限付き DNS 解決、TCP のクライアントとサーバー、WebSocket 接続の型付き標準ラッパー。'],
   sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],
   sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
   db: ['database', 'SQLite と PostgreSQL に共通の Db 操作の誤りを分類する DbError、SQLSTATE の取り出し、再試行の判定、Db.handle で使う模擬応答の組み立て。'],

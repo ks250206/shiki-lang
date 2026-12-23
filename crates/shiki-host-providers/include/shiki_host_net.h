@@ -83,6 +83,10 @@ ShikiHostV2Begin shiki_host_v2_tcp_exchange, shiki_host_v2_tcp_connect;
 ShikiHostV2Begin shiki_host_v2_tcp_read, shiki_host_v2_tcp_recv, shiki_host_v2_tcp_recv_text;
 ShikiHostV2Begin shiki_host_v2_tcp_send, shiki_host_v2_tcp_close;
 ShikiHostV2Begin shiki_host_v2_tcp_chunks, shiki_host_v2_tcp_next;
+ShikiHostV2Begin shiki_host_v2_tcp_read_exact;
+/* A TCP listener (ADR 0377). tcp_unlisten closes it. */
+ShikiHostV2Begin shiki_host_v2_tcp_listen, shiki_host_v2_tcp_accept;
+ShikiHostV2Begin shiki_host_v2_tcp_address, shiki_host_v2_tcp_unlisten;
 /* `Io` on a TCP stream. io_scan reads a line, or through a delimiter. */
 ShikiHostV2Begin shiki_host_v2_io_read, shiki_host_v2_io_scan, shiki_host_v2_io_flush;
 ShikiHostV2Begin shiki_host_v2_udp_bind, shiki_host_v2_udp_send, shiki_host_v2_udp_receive;

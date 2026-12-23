@@ -37,6 +37,84 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 200
 ```
 
+## TCP servers
+
+`Tcp.listen` opens a port and `Tcp.accept` returns one connection at a time. The `TcpStream` works like one from `Tcp.connect`. This server receives one message with its length in the first four bytes and returns the content in reverse order.
+
+```shiki title="tcp-server.shiki"
+import std.net
+
+fn frame(body: Array[Int]) -> Array[Int] {
+  let n = body.len()
+  [n / 16777216 % 256, n / 65536 % 256, n / 256 % 256, n % 256].concat(body)
+}
+
+async fn message(s: TcpStream) -> Result[Array[Int], String] effects { Async, Network } {
+  let head = await Tcp.read_exact(s, 4)?
+  await Tcp.read_exact(s, head.iter().fold(0, fn(n: Int, b: Int) { n * 256 + b }))
+}
+
+async fn serve(l: TcpListener) -> Result[Unit, String] effects { Async, Network } {
+  let s = await Tcp.accept(l)?
+  defer {
+    let _ = await Tcp.close(s)
+  }
+  let request = await message(s)?
+  await Tcp.write(s, frame(request.reverse()))
+}
+
+async fn run() -> Result[Unit, String] effects { Async, Console, Network } {
+  let l = await Tcp.listen("127.0.0.1:0")?
+  println(await net.tcp_local_port(l)?)
+  let served = await serve(l)
+  (await Tcp.close(l))?
+  served
+}
+
+async fn main() effects { Async, Console, Network } {
+  println(await run())
+}
+```
+
+```json title="policy.json"
+{"tcp_listen":[{"address":"127.0.0.1:0"}],"timeout_ms":60000}
+```
+
+```sh
+shiki run tcp-server.shiki --policy policy.json
+```
+
+With port 0 the system chooses a free port. `net.tcp_local_port(l)` returns its number and `Tcp.local_address(l)` the whole address. Connect from another terminal and replace `PORT` with the printed number.
+
+```sh
+python3 -c 'import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(bytes([0, 0, 0, 3, 1, 2, 3]))
+print(list(s.recv(16)))' PORT
+```
+
+```text
+[0, 0, 0, 3, 3, 2, 1]
+```
+
+`Tcp.read_exact(s, n)` waits until exactly `n` bytes have arrived, however the peer splits them. `n` is 0 to 16,777,216. If the peer disconnects early, the error tells how much arrived, for example `Err("unexpected end of stream: 3 of 8 bytes")`. After a disconnect, a timeout or a cancellation the partial data is lost and the stream is closed. For files and other inputs use `io.read_exact(r, n)` of `std.io`.
+
+Listening needs a grant in `tcp_listen`, which is separate from `listen` for HTTP and `network` for outbound connections. Other addresses return `Err("permission denied: Tcp.listen")`. To accept clients from other computers, list their networks in `allow`. Clients outside them are disconnected and never reach the program.
+
+```json
+{
+  "tcp_listen": [
+    {"address": "0.0.0.0:31415", "allow": ["10.1.0.0/16"], "max_connections": 8}
+  ]
+}
+```
+
+- `Tcp.accept` waits for `timeout_ms`, 10 seconds by default, and returns `Err("timeout or cancellation")`. `Task.timeout` and `Task.select` can end it earlier. The listener stays open in each case and the next `Tcp.accept` can receive a client.
+- A listener has at most `max_connections` open streams, 32 by default and 1024 at most. At the limit `Tcp.accept` returns `Err("TCP connection limit exceeded")` without waiting. A program has at most 16 listeners.
+- `Tcp.close(l)` closes only the listener. Waiting accepts end with `Err("listener closed")` and accepted streams stay usable. Listeners and streams that are not closed explicitly close with their last reference.
+
+The interpreter and `--target native --pipeline core` support TCP servers. Other targets fail to build with `SHK-B001`. The connection is not encrypted, so use it on trusted networks. [ADR 0377](https://github.com/ks250206/shiki-lang/blob/main/specification/0377-tcp-server-listen-accept.md) has the complete rules.
+
 ## WASI 0.2 HTTP handlers
 
 [Build a handler](../../guide/build/#serve-an-http-handler-with-wasmtime) with `--target wasip2`. A public `handle(req: http.Request)` can also take `scheme: String, authority: String` after the request. Missing values become empty strings. Return `http.Response` or `Result[http.Response, String]`. An `Err` produces an empty 500. Header values must be UTF-8. The adapter buffers up to 16 MiB of input, subject to host memory limits. It writes the response byte array to the host stream in blocks of at most 4096 bytes.

@@ -36,16 +36,28 @@ fn verify_page(path: &Path, fence: &str) -> usize {
             source.push_str(s);
             source.push('\n');
         }
-        let mut program = load(&source, |path, _| {
-            with_standard_module(
+        // The declarations that `shiki` adds before the frozen checker runs
+        // (ADR 0326, ADR 0377).
+        let mut sync = shiki_interpreter::sync_api::Prelude::default();
+        let mut sources = vec![(location.clone(), source.clone())];
+        let entry = sync.prepare(&source);
+        let mut program = load(&entry, |path, _| {
+            let mut text = with_standard_module(
                 path,
                 modules
                     .get(path)
                     .cloned()
                     .ok_or(std::io::ErrorKind::NotFound.into()),
-            )
+            )?;
+            if path == "std.net" {
+                text.push_str(include_str!("../../shiki-cli/src/net_extensions.shiki.in"));
+            }
+            sources.push((path.to_owned(), text.clone()));
+            Ok(sync.prepare(&text))
         })
         .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        sync.install(&mut program, &mut sources)
+            .unwrap_or_else(|e| panic!("{location}: {e:?}"));
         simd(&mut program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
         // A fence titled "<package>/src/lib.shiki" defines that package's entry point.
         let library = opener

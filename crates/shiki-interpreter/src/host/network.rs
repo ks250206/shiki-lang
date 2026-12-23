@@ -3,6 +3,7 @@
 //! granted numeric address, with a separately granted certificate identity.
 mod datagram;
 mod http3;
+mod listener;
 mod peers;
 mod smtp;
 mod tcp;
@@ -11,7 +12,7 @@ mod udp;
 
 use super::{Control, Error, LIMIT, Policy, Result, Value, array, files, http, string, text};
 pub(super) use datagram::Grants as UdpGrants;
-pub(super) use peers::{HttpClients, Peers};
+pub(super) use peers::{HttpClients, Peers, TcpListeners};
 use shiki_syntax::Literal;
 pub(super) use smtp::Grant as SmtpGrant;
 use std::{

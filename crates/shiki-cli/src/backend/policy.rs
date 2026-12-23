@@ -30,6 +30,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "network",
             "listen",
             "http_clients",
+            "tcp_listen",
             "tls",
             "tls_listen",
             "dns",

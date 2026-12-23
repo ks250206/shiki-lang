@@ -311,6 +311,8 @@ impl Vm<'_> {
             Job::Call { callee, args } => {
                 if let Some(op) = crate::sync_api::operation(&callee.text) {
                     crate::host::outcome(self.policy.call(&self.control, &op, &args, None), t.span)?
+                } else if let Some(op) = crate::sync_api::tcp_operation(&callee.text) {
+                    crate::host::outcome(self.policy.call(&self.control, op, &args, None), t.span)?
                 } else if let Some(sig) = self.globals.functions.get(&callee.text) {
                     self.invoke_at(sig.function, args, t.span)?
                 } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {

@@ -15,13 +15,15 @@ mod tls;
 
 use super::{Bound, LIMIT, Result};
 use datagram::Grants;
-use peers::HttpClients;
 pub(crate) use peers::Peers;
+use peers::{HttpClients, TcpListeners};
 use std::{net::SocketAddr, sync::OnceLock, time::Duration};
 #[cfg(feature = "tls")]
 pub(in crate::host) use tls::{Endpoint, client_config, dns_name};
 
 pub(crate) const DATAGRAM: usize = datagram::DATAGRAM;
+pub(crate) const TCP_LISTENERS: usize = peers::TCP_LISTENERS;
+pub(crate) const TCP_EXACT: usize = peers::TCP_EXACT;
 
 pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
     datagram::canonical(address)
@@ -34,6 +36,7 @@ pub(crate) struct Policy {
     pub dns: Vec<String>,
     listen: Vec<SocketAddr>,
     http_clients: HttpClients,
+    tcp_listen: TcpListeners,
     udp: Grants,
     timeout_ms: Bound<10_000, 600_000>,
     receive_limit: Bound<LIMIT, 524_288>,
@@ -77,6 +80,10 @@ impl Policy {
     }
     pub fn http_peers(&self, address: SocketAddr) -> Option<Peers> {
         self.http_clients.peers(&self.listen, address)
+    }
+    /// The clients and the open streams of an approved `Tcp.listen` address.
+    pub fn tcp_listener(&self, address: SocketAddr) -> Option<(Peers, usize)> {
+        self.tcp_listen.grant(address)
     }
     /// The peers of an approved UDP bind address.
     pub fn datagrams(&self, bind: SocketAddr) -> Option<Vec<SocketAddr>> {

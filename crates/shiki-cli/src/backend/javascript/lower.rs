@@ -2565,6 +2565,9 @@ impl Lower<'_> {
                 site(n.span)
             ));
         }
+        if let Some(op) = shiki_interpreter::sync_api::tcp_operation(&n.text) {
+            return Err(unsupported(n.span, op));
+        }
         if let Some(id) = self.reference(&n.text, n.span) {
             // A generic async function receives the shapes of its
             // instantiation after its arguments, as in a direct call: a

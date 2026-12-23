@@ -58,7 +58,8 @@ pub const SUSPENDING: Array[String] = [
 // the executor lets another one run tasks meanwhile.
 pub const NETWORK: Array[String] = [
   "Dns.resolve", "Tcp.exchange", "Tcp.connect", "Tcp.connect_tls", "Tcp.read", "Tcp.recv", "Tcp.recv_binary",
-  "Tcp.recv_text", "Tcp.send", "Tcp.write", "Tcp.send_binary", "Tcp.send_text", "Tcp.next", "Udp.send_to",
+  "Tcp.recv_text", "Tcp.send", "Tcp.write", "Tcp.send_binary", "Tcp.send_text", "Tcp.next", "Tcp.accept",
+  "Tcp.read_exact", "Udp.send_to",
   "Udp.recv_from", "Http.get", "Http.request", "Http.connect", "Http.send", "Http.accept", "Http.close",
   "Http.shutdown", "Http.drain", "Https.get", "Https.request", "Https.connect", "WebSocket.exchange",
   "WebSocket.connect", "WebSocket.connect_tls", "WebSocket.accept", "WebSocket.accept_tls", "WebSocket.send",

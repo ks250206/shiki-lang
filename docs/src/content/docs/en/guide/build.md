@@ -282,6 +282,7 @@ Without a policy `Http.listen` returns `Err("permission denied: Http.listen")` a
 | --- | --- |
 | `network` | Peers as `IP:port` for `Tcp`, `Http` and `WebSocket` clients |
 | `listen`, `http_clients` | Addresses to listen on, and the clients they accept |
+| `tcp_listen` | Addresses for `Tcp.listen`, the clients they accept and the number of open connections |
 | `tls`, `tls_listen` | Name and certificate of a TLS peer, certificate and key of a server |
 | `dns`, `udp` | Names to look up. UDP addresses and their peers |
 | `body_limit`, `receive_limit`, `timeout_ms` | Maximum size of a sent and a received body, and the time for one operation |

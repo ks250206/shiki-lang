@@ -455,11 +455,15 @@ impl<'a> Vm<'a> {
                         Some(Value::NamedFn(target)) => target,
                         _ => &name.text,
                     };
-                    let Some(sig) = self.globals.functions.get(target) else {
+                    // A TCP server call has a signature only (ADR 0377).
+                    let operation = crate::sync_api::tcp_operation(target);
+                    let sig = self.globals.functions.get(target);
+                    let Some(sig) = sig.filter(|_| operation.is_none()) else {
+                        let name_text = operation.unwrap_or(&name.text);
                         return Err(Diagnostic::new(
                             "SHK-B001",
                             name.span,
-                            format!("{} requires the native interpreter", name.text),
+                            format!("{name_text} requires the native interpreter"),
                         )
                         .into());
                     };

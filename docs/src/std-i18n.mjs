@@ -114,7 +114,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   csv: 'CSV dialect options (delimiter, quote, decimal, header, BOM) and streaming file reader supporting multiline quoted fields.',
   fs: 'Policy-gated file system wrappers, recursive directory walks, brace-expanding `fs.glob`, line readers, and file copying.',
   io: 'Unified `Reader` and `Writer` interfaces over files, stdio, TCP, and memory buffers with bounded reads, line splitting, and `copy`.',
-  net: 'Typed, policy-gated DNS resolution, TCP streams, and WebSocket clients.',
+  net: 'Typed, policy-gated DNS resolution, TCP clients and servers, and WebSocket clients.',
   sync: 'Send-safe channels, mutexes, semaphores, and atomic integers for structured concurrency.',
   sql: 'Typed SQLite query helpers including optional single-row and strict exactly-one-row fetchers.',
   db: 'Unified SQLite/PostgreSQL `DbError` classification, SQLSTATE extraction, retryability checks, and mock responses for `Db.handle`.',

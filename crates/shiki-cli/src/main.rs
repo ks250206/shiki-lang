@@ -1461,6 +1461,7 @@ fn permission_hint(message: &str) -> Option<&'static str> {
         }
         "Env" => "pass --policy FILE with environment",
         "Process" => "pass --policy FILE with processes",
+        "Tcp" if operation.starts_with("Tcp.listen") => "pass --policy FILE with tcp_listen",
         "Http" | "Tcp" | "Udp" | "Dns" | "HTTP" | "TLS" | "WebSocket" | "Http3" => {
             "pass --policy FILE with network"
         }
@@ -1475,8 +1476,23 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
         return None;
     }
     shiki_interpreter::all_standard_modules()
-        .find(|(_, text)| *text == source)
+        .find(|(name, text)| {
+            source
+                .strip_prefix(text)
+                .is_some_and(|rest| rest.is_empty() || Some(rest) == standard_extension(name))
+        })
         .map(|(name, _)| name)
+}
+
+/// Wrappers that need the extended prelude (ADR 0326, ADR 0377). The frozen
+/// syntax library must also load these modules on its own, so they are
+/// linked after it.
+fn standard_extension(module: &str) -> Option<&'static str> {
+    match module {
+        "std.sync" => Some(include_str!("sync_extensions.shiki.in")),
+        "std.net" => Some(include_str!("net_extensions.shiki.in")),
+        _ => None,
+    }
 }
 
 /// A backend limit met inside a bundled standard module (SHK-B001) is
@@ -2397,12 +2413,10 @@ fn load_snapshot(
                     .push((path.display().to_string(), content.clone()));
             }
             debug_assert_eq!(id, sources.len());
-            // The frozen syntax library must also load std.sync on its own.
-            // Link the wrappers that require the extended prelude here.
-            if module == "std.sync"
+            if let Some(more) = standard_extension(module)
                 && shiki_interpreter::standard_module(module) == Some(content.as_str())
             {
-                content.push_str(include_str!("sync_extensions.shiki.in"));
+                content.push_str(more);
             }
             if let Err(mut d) = adapt_module(&path, &mut content) {
                 d.span.file = id;
