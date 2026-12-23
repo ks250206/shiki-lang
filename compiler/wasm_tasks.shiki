@@ -93,6 +93,8 @@ const SELECT: Int = 1
 const TIMEOUT: Int = 2
 const BATCH: Int = 3
 const GUARD: Int = 4
+// `lower.HOSTED`: the child is one operation of the host.
+const HOSTED: Int = 5
 
 // The nanoseconds of a unit of `NOW`, and the most units of one wait.
 pub const MILLISECOND: Int = 1000000
@@ -792,18 +794,21 @@ pub fn functions(h: Host) -> Array[Function] {
   ]))
 
   // block(kind, x) -> status: a synchronous call runs its group to the end on
-  // this stack, together with every other task that is ready meanwhile.
-  out = out.push(define([int, int], [int], [(1, some)], [
-    me, lset(2),
+  // this stack, together with every other task that is ready meanwhile. In a
+  // task that is cancelled already, only a cleanup can ask for an operation of
+  // the host. It runs to its end, as it does where the cleanup performs it.
+  let stops = flat([field(h, c, CANCELLED), d, I32_EQZ, I32_AND])
+  out = out.push(define([int, int], [int], [(1, some), (1, i)], [
+    me, lset(2), field(h, c, CANCELLED), a, i64c(HOSTED), [0x51], I32_AND, lset(3),
     when(field(h, c, SETTLED), on(h, "clear", c)),
     when(zero(size(h, c)), i64c(0).concat(RETURN)),
     configure, mark(h, c, STATUS, BLOCKED),
-    choose(field(h, c, CANCELLED), on(h, "stop", c), on(h, "start", c)),
+    choose(stops, on(h, "stop", c), on(h, "start", c)),
     while_(zero(ended(c)), call(index(h, "turn"))),
     mark(h, c, STATUS, RUNNING),
     on(h, "outcome", c), lset(0),
     // The group was cancelled together with this task, which unwinds now.
-    when(field(h, c, CANCELLED), THROW0),
+    when(stops, THROW0),
     a,
   ]))
 

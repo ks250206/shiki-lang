@@ -4357,11 +4357,13 @@ fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Opt
 
 fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Out {
   let name = task_name(cx, id)
-  if async_sm.NETWORK.contains(name) {
+  let hosted = async_sm.NETWORK.contains(name)
+  let suspendable = match cx.co { Some(co) => co.gen.is_none(), None => false }
+  if hosted && (cx.cleanup || suspendable) {
     return network(cx, initial, id, name, output, at)
   }
   let nested = cx.p.table.language.coroutines && name == "" && framed(cx, initial, id, at)
-  if !nested && !async_sm.SUSPENDING.contains(name) {
+  if !nested && !hosted && !async_sm.SUSPENDING.contains(name) {
     return await_direct(cx, initial, id, name, output, at)
   }
   let co = match cx.co {
@@ -4372,7 +4374,8 @@ fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Spa
       let (s, c) = child(cx, initial, id, output, at)?
       let s = spawn(cx, s, at, c)?
       let (s, zero) = int_value(s, at, 0)
-      let (s, _) = perform(cx, s, at, "Task.run", [zero, zero], Ty.Int)?
+      let (s, kind) = int_value(s, at, if hosted { HOSTED } else { 0 })
+      let (s, _) = perform(cx, s, at, "Task.run", [kind, zero], Ty.Int)?
       return take(cx, s, at, c, zero)
     },
   }
@@ -4538,7 +4541,7 @@ fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.
 
 // An operation of the host is performed for its status until it has an
 // outcome, which the task keeps, and then for its result, which takes it.
-// Where the caller cannot suspend, the second alone waits for the outcome.
+// In a cleanup, which cannot suspend, the second alone waits for the outcome.
 fn network(cx: Context, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
   let mut s = initial
   let mut vs: Array[Int] = []
@@ -4553,7 +4556,7 @@ fn network(cx: Context, initial: State, id: Int, name: String, output: types.Ty,
     tys = tys.push(value_ty(cx, arg)?)
   }
   let (s, args) = match cx.co {
-    Some(co) if co.gen.is_none() && !cx.cleanup => {
+    Some(co) if !cx.cleanup => {
       let (s, _, args) = blocking(cx, co, s, at, name, vs, tys)?
       (s, args)
     },
@@ -4739,6 +4742,8 @@ const TIMEOUT: Int = 2
 // The runtime's own kind: wait once as many children as the limit started,
 // and keep their results for the end of the loop.
 pub const BATCH: Int = 3
+// `Task.run` for an operation of the host, which a cleanup can reach too.
+const HOSTED: Int = 5
 
 fn wait(cx: Context, co: Coro, s: State, at: ir.Span, kind: Int, x: Int) -> Out {
   let (s, k) = int_value(s, at, kind)

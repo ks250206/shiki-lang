@@ -515,6 +515,144 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console, Clock
     }
 }
 
+/// One datagram readies every receiver of a socket. The first closes it while
+/// the others are still queued, so they must not hold a pollable of it.
+#[test]
+fn a_ready_receiver_closes_the_socket_of_the_others() {
+    for g in guests() {
+        let peer = Peer::new();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(LIMIT)).unwrap();
+        let datagrams = udp.local_addr().unwrap();
+        let echo = thread::spawn(move || {
+            let mut buf = [0; 16];
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                udp.send_to(&buf[..n], from).unwrap();
+            }
+        });
+        g.file(
+            "grants.json",
+            &serde_json::json!({
+                "network": [peer.address],
+                "udp": [{ "bind": "127.0.0.1:0", "peers": [datagrams] }],
+            })
+            .to_string(),
+        );
+        build(
+            &g,
+            &peer,
+            &r#"
+async fn receive(socket: UdpSocket, k: Int) -> Int effects { Async, Network, Clock } {
+  // The last one starts the echo when all the others wait.
+  if k == 0 {
+    await Task.sleep(2)
+    return if (await Udp.send_to(socket, "ECHO", [7])).is_ok() { 0 } else { -2 }
+  }
+  match await Udp.recv_from(socket) {
+    Ok(got) => {
+      if (await Udp.close(socket)).is_err() { return -3 }
+      got.1[0]
+    },
+    Err(_) => -1,
+  }
+}
+async fn tcp(path: String) -> String effects { Async, Network } {
+  (await Tcp.exchange("PEER", "tcp " + path + "\n")).unwrap_or("failed")
+}
+async fn http(path: String) -> String effects { Async, Network } {
+  (await Http.get("PEER", path)).unwrap_or("failed")
+}
+async fn main() -> Result[Unit, String] effects { Async, Network, Console, Clock } {
+  for i in 0..<65 {
+    let two = await Udp.bind("127.0.0.1:0")?
+    assert (await Task.join([receive(two, 1), receive(two, 2), receive(two, 0)])) == [7, -1, 0]
+  }
+  // More tokens than the space before the record of an operation holds.
+  let many = await Udp.bind("127.0.0.1:0")?
+  println(await Task.all([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0], 21, fn(k: Int) { receive(many, k) }))
+  // The other operations share no handle. A winner drops a ready loser.
+  for i in 0..<65 {
+    assert (await Task.select(tcp("/hello"), tcp("/hello"))).1 == "hello"
+    assert (await Task.select(http("/hello"), http("/hello"))).1 == "hello"
+  }
+  let last = await Udp.bind("127.0.0.1:0")?
+  await Udp.send_to(last, "ECHO", [])?
+  println("done")
+  Ok(())
+}
+"#
+            .replace("ECHO", &datagrams.to_string()),
+        );
+        // A poll lends each of the 20 pollables a second handle.
+        let flags = [
+            "-W",
+            "timeout=60000ms",
+            "-S",
+            "inherit-network,http,max-resources=60,max-component-handles=60",
+        ];
+        assert_eq!(
+            stdout(g.standalone(&flags).output().unwrap()),
+            format!("[7{}, 0]\ndone\n", ", -1".repeat(19))
+        );
+        echo.join().unwrap();
+    }
+}
+
+/// An async closure has no frame, so its await runs as a child task. That task
+/// is interrupted and lets the others run like the task of a function.
+#[test]
+fn an_async_closure_that_waits_is_interrupted() {
+    for g in guests() {
+        let peer = Peer::new();
+        let out = command(
+            &g,
+            &peer,
+            r#"
+async fn soon() -> String effects { Async, Clock } {
+  await Task.sleep(20)
+  "soon"
+}
+async fn cleaned(f: async fn(String) -> String effects { Async, Network }) -> Int effects { Async, Network, Console, Clock } {
+  defer { println("cleanup " + await f("/hello")) }
+  await Task.sleep(5000)
+  1
+}
+async fn main() effects { Async, Network, Console, Clock } {
+  let http = async fn(path: String) -> String effects { Async, Network } {
+    (await Http.get("PEER", path)).unwrap_or("failed")
+  }
+  let tcp = async fn(path: String) -> String effects { Async, Network } {
+    (await Tcp.exchange("PEER", "tcp " + path + "\n")).unwrap_or("failed")
+  }
+  println(await Task.timeout(20, http("/stall")))
+  println(await Task.timeout(20, http("/stall-body")))
+  println(await Task.timeout(20, tcp("/stall")))
+  println(await Task.select(http("/stall"), soon()))
+  println(await Task.select(soon(), tcp("/stall")))
+  println(await Task.zip(http("/gate"), http("/open")))
+  println(await Task.zip(tcp("/gate"), tcp("/open")))
+  println(await Task.timeout(5, cleaned(http)))
+  for i in 0..<45 {
+    let a = await Task.timeout(2, http("/stall"))
+    let b = await Task.timeout(2, tcp("/stall"))
+    assert a.is_err() && b.is_err()
+  }
+  println(await http("/hello"))
+}
+"#,
+        );
+        assert_eq!(
+            stdout(out),
+            "Err(\"timeout\")\nErr(\"timeout\")\nErr(\"timeout\")\n(1, \"soon\")\n(0, \"soon\")\n(\"passed\", \"opened\")\n(\"passed\", \"opened\")\ncleanup hello\nErr(\"timeout\")\nhello\n"
+        );
+        peer.wait("the peer saw no disconnect", |e| e.abandoned >= 5);
+    }
+}
+
 struct Server {
     child: Child,
     address: String,
@@ -621,6 +759,10 @@ pub async fn handle(req: http.Request) -> Result[http.Response, String] effects 
     },
     "/timeout" => match await Task.timeout(2, get("/stall-body")) { Ok(x) => x, Err(e) => e },
     "/select" => (await Task.select(tcp("/stall"), soon())).1,
+    "/closure" => {
+      let ask = async fn(path: String) -> String effects { Async, Network } { (await Http.get("PEER", path)).unwrap_or("failed") }
+      match await Task.timeout(2, ask("/stall")) { Ok(x) => x, Err(e) => e }
+    },
     "/write" => match await Task.timeout(50, post()) { Ok(x) => x, Err(e) => e },
     "/cut" => await get("/cut"),
     "/error" => {
@@ -647,6 +789,7 @@ pub async fn handle(req: http.Request) -> Result[http.Response, String] effects 
         for _ in 0..45 {
             single(&server.get("/timeout"), 200, "timeout");
             single(&server.get("/select"), 200, "soon");
+            single(&server.get("/closure"), 200, "timeout");
             single(&server.get("/cut"), 200, "failed");
             single(&server.get("/error"), 500, "\r\n\r\n");
             single(&server.get("/status"), 500, "\r\n\r\n");

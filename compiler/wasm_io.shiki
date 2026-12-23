@@ -13,6 +13,8 @@ module wasm_io
 // - A task whose operation waits for a token is parked. `idle` waits for the
 //   tokens of all parked tasks and for the next timer together, and readies
 //   the tasks in the order of the tree.
+// - Only a parked task has a token. It is released before the task is readied,
+//   because the tasks that run first may close what it belongs to.
 // - What an operation holds is in GC memory between two calls. Linear memory
 //   is shared by all tasks, so nothing stays there while a task is suspended.
 // - A cancelled task gives up its operation at once, before its cleanups run
@@ -208,7 +210,7 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
     choose(empty(d), assign(h, wasm_tasks.PARKED_IO, b), put(h, d, NEXT, b)),
   ]))
 
-  // io_unpark(task): it no longer waits for its token.
+  // io_unpark(task): it no longer waits, so its token goes.
   let last = d
   out = out.push(define([one], [], [(3, op)], [
     own(a), lset(1), when(empty(b), RETURN), when(zero(part(h, b, LISTED)), RETURN),
@@ -216,6 +218,7 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
     while_(zero(flat([c, b, wasm_tasks.REF_EQ])), flat([c, lset(3), part(h, c, NEXT), lset(2)])),
     choose(empty(last), assign(h, wasm_tasks.PARKED_IO, part(h, b, NEXT)), put(h, last, NEXT, part(h, b, NEXT))),
     put(h, b, NEXT, nil(wasm_tasks.operation(h))),
+    run(h, "io_load", [b, AS_NON_NULL]), ask(io.release), DROP, part(h, b, WORDS), i32c(0), i32c(0), array_set(wasm_tasks.words(h)),
   ]))
 
   // io_tick(): move the time to that of the host. It never goes back.
@@ -228,7 +231,8 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
   ]))
 
   // io_wait(limit): wait for a token of a parked task, at most `limit`
-  // nanoseconds unless it is negative. Ready tasks continue in list order.
+  // nanoseconds unless it is negative. Ready tasks continue in list order. All
+  // of them are marked first: a release uses the memory of the answer.
   let slot = flat([d, SHL2, i32c(ARGUMENTS), I32_ADD])
   let after = raw_get(2)
   out = out.push(define([int], [], [(2, op), (1, i)], [
@@ -239,9 +243,11 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
     i32c(ARGUMENTS), d, a, call(io.wait), DROP,
     i32c(0), lset(3), parked, lset(1),
     while_(zero(empty(b)), flat([
-      part(h, b, NEXT), lset(2),
-      when(slot.concat(LOAD), put(h, b, CODE, i32c(MORE)).concat(on(h, "ready", part(h, b, TASK)))),
-      step_by(3), after, lset(1),
+      when(slot.concat(LOAD), put(h, b, CODE, i32c(MORE))), step_by(3), part(h, b, NEXT), lset(1),
+    ])),
+    parked, lset(1),
+    while_(zero(empty(b)), flat([
+      part(h, b, NEXT), lset(2), when(equal(part(h, b, CODE), MORE), on(h, "ready", part(h, b, TASK))), after, lset(1),
     ])),
   ]))
 
@@ -258,9 +264,7 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
   // task gives up its token and looks again.
   out = out.push(define([], [], [(1, op)], [
     while_(zero(empty(parked)), flat([
-      parked, lset(0), run(h, "io_load", [a, AS_NON_NULL]), ask(io.release), DROP,
-      part(h, a, WORDS), i32c(0), i32c(0), array_set(wasm_tasks.words(h)),
-      put(h, a, CODE, i32c(MORE)), on(h, "ready", part(h, a, TASK)),
+      parked, lset(0), put(h, a, CODE, i32c(MORE)), on(h, "ready", part(h, a, TASK)),
     ])),
   ]))
 
