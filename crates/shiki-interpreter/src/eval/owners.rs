@@ -11,7 +11,7 @@ pub(super) struct Owners {
     opened: Vec<i64>,
     /// Owners without a name, from which the running expression borrows.
     kept: Vec<Value>,
-    /// What each field read does, by its span.
+    /// What each field read does, by its span, if every call agrees on it.
     reads: crate::types::SpanMap<Read>,
 }
 
@@ -132,6 +132,17 @@ fn borrowed(globals: &Globals, ty: &crate::Ty) -> bool {
     owners.any(|name| handle(globals, &crate::Ty::Named(name.clone(), vec![])) == Some(ty))
 }
 
+/// Whether the type still depends on the call of a generic function.
+#[cfg(not(target_family = "wasm"))]
+fn open(ty: &crate::Ty) -> bool {
+    let mut found = false;
+    ty.substitute(&mut |t| {
+        found |= matches!(t, crate::Ty::Param(_) | crate::Ty::Projection(..));
+        None
+    });
+    found
+}
+
 /// Whether a value of the type can own a session: `holds` of owners.shiki.
 #[cfg(not(target_family = "wasm"))]
 fn holds(globals: &Globals, ty: &crate::Ty, seen: &mut Vec<crate::Ty>) -> bool {
@@ -223,15 +234,26 @@ impl Vm<'_> {
         owns(self.globals, slot).then(|| std::mem::replace(slot, UNIT))
     }
 
-    fn read(&mut self, span: Span) -> Read {
+    /// `value` is what the field at `span` has now.
+    fn read(&mut self, span: Span, value: &Value) -> Read {
         if let Some(read) = self.owners.reads.get(&span) {
             return *read;
         }
-        // The checker has typed every field. `Copy` never ends a session early.
-        let read = match self.types.get(&span) {
+        let ty = self.types.get(&span);
+        let read = match ty {
             Some(ty) if holds(self.globals, ty, &mut Vec::new()) => Read::Move,
             Some(ty) if borrowed(self.globals, ty) => Read::Borrow,
-            _ => Read::Copy,
+            Some(ty) if !open(ty) => Read::Copy,
+            // Calls of a generic function share this span, and each has types
+            // of its own, so only the value tells what this one needs. An
+            // empty value hides nothing: the checker lets no owner stand for
+            // a type parameter of a function.
+            _ if owns(self.globals, value) => return Read::Move,
+            _ => {
+                let handle = matches!(value, Value::Record(name, ..)
+                    if borrowed(self.globals, &crate::Ty::Named(name.to_string(), vec![])));
+                return if handle { Read::Borrow } else { Read::Copy };
+            }
         };
         self.owners.reads.insert(span, read);
         read
@@ -253,18 +275,21 @@ impl Vm<'_> {
             let Some(slot) = slot.filter(|slot| owns(self.globals, slot)) else {
                 return Ok(None);
             };
-            if self.read(span) == Read::Move {
-                return Ok(Some(std::mem::replace(slot, UNIT).into_field(&field.text)));
+            let part = slot.field(&field.text);
+            if self.read(span, &part) == Read::Move {
+                *slot = UNIT;
             }
-            return Ok(Some(slot.field(&field.text)));
-        }
-        let value = self.expr(base, env)?;
-        if owns(self.globals, &value) && self.read(span) == Read::Borrow {
-            let part = value.field(&field.text);
-            self.owners.kept.push(value);
             return Ok(Some(part));
         }
-        Ok(Some(value.into_field(&field.text)))
+        let value = self.expr(base, env)?;
+        if !owns(self.globals, &value) {
+            return Ok(Some(value.into_field(&field.text)));
+        }
+        let part = value.field(&field.text);
+        if self.read(span, &part) == Read::Borrow {
+            self.owners.kept.push(value);
+        }
+        Ok(Some(part))
     }
 
     /// A new variable hides an older one of the same scope, which still owns

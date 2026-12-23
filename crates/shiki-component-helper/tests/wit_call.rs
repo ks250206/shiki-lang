@@ -1731,6 +1731,123 @@ async fn cleanup() -> Result[Int, String] effects { Async, Unsafe, Console } {
     );
 }
 
+/// The same field of a generic function is a handle in one call and a number
+/// in another. Only the handle keeps the session of its record.
+#[test]
+fn a_generic_field_read_belongs_to_its_call() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"affine struct Wrap[T] { value: T, session: api.Session }
+affine struct Outer[T] { inner: Wrap[T], n: Int }
+affine struct Pair[T] { primary: Option[T], fallback: api.Session }
+affine struct Nest[T] { inner: Option[Wrap[T]], fallback: api.Session }
+async fn through[T](p: Outer[T], body: async fn(T) -> Result[Int, String] effects { Async, Unsafe }) -> Result[Int, String] effects { Async, Unsafe } {
+  let result = await body(p.inner.value)
+  // The session has ended with the call at the latest.
+  let next = (await api.session_open())?
+  result
+}
+async fn again[T](p: Wrap[T]) -> Bool effects { Async, Unsafe } {
+  let _ = p.value
+  (await api.session_open()).is_err()
+}
+async fn primary[T](p: Pair[T]) -> Bool effects { Async, Unsafe } {
+  let _ = p.primary
+  (await api.session_open()).is_err()
+}
+// This field can own a session for every `T`, so it moves.
+async fn nested[T](p: Nest[T]) -> Bool effects { Async, Unsafe } {
+  let _ = p.inner
+  (await api.session_open()).is_err()
+}
+async fn number() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Outer { inner: Wrap { value: 1, session: (await api.session_open())? }, n: 0 }
+  // A number needs no session, so this one can open its own.
+  await through(p, async fn(n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+    let s = (await api.session_open())?
+    await api.desk_twice(s.handle, n)
+  })
+}
+async fn handle() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  let p = Outer { inner: Wrap { value: s.handle, session: s }, n: 0 }
+  await through(p, async fn(h: api.SessionRef) -> Result[Int, String] effects { Async, Unsafe } {
+    await api.desk_twice(h, 2)
+  })
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  for _ in 0..<2 {
+    println(await number())
+    println(await handle())
+  }
+  println(await again(Wrap { value: 1, session: (await api.session_open())? }))
+  let s = (await api.session_open())?
+  println(await again(Wrap { value: s.handle, session: s }))
+  let none: Option[Int] = None
+  println(await primary(Pair { primary: none, fallback: (await api.session_open())? }))
+  let none: Option[Wrap[Int]] = None
+  println(await nested(Nest { inner: none, fallback: (await api.session_open())? }))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(2)\nOk(4)\nOk(2)\nOk(4)\ntrue\ntrue\ntrue\nfalse\ndone\n"
+    );
+}
+
+/// No type parameter of a function stands for an owner, so a field with such
+/// a type never owns a session. The number is accepted, and then the session
+/// is not.
+#[test]
+fn a_generic_function_takes_no_session() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = "import api
+affine struct Wrap[T] { value: T }
+affine struct Pair[T] { primary: Option[T], fallback: api.Session }
+async fn reopen[T](p: Wrap[T]) -> Result[Unit, String] effects { Async, Unsafe } {
+  let _ = p.value
+  let next = (await api.session_open())?
+  Ok(())
+}
+async fn empty[T](p: Pair[T]) -> Result[Unit, String] effects { Async, Unsafe } {
+  let _ = p.primary
+  let next = (await api.session_open())?
+  Ok(())
+}
+async fn body() -> Result[Unit, String] effects { Async, Unsafe } {
+  (await reopen(Wrap { value: 1 }))?
+  LAST
+}
+async fn main() effects { Async, Unsafe, Console } { println(await body()) }
+";
+    let build = |last: &str| {
+        fs::write(project.path("main.shiki"), items.replace("LAST", last)).unwrap();
+        let mut commands = vec![project.shiki()];
+        commands[0].args(["check", "main.shiki"]);
+        if NATIVE {
+            commands.push(native_build(project.dir.path(), "main"));
+        }
+        commands.into_iter().map(|mut c| c.output().unwrap())
+    };
+    for out in build("Ok(())") {
+        assert!(out.status.success(), "{out:?}");
+    }
+    for last in [
+        "await reopen(Wrap { value: (await api.session_open())? })",
+        "await reopen[api.Session](Wrap { value: (await api.session_open())? })",
+        "let none: Option[api.Session] = None\n  \
+         await empty(Pair { primary: none, fallback: (await api.session_open())? })",
+    ] {
+        for out in build(last) {
+            let e = String::from_utf8_lossy(&out.stderr);
+            let reason = "generic function arguments must be copyable: api.Session is affine";
+            assert!(!out.status.success(), "{last}");
+            assert!(e.contains("SHK-T013") && e.contains(reason), "{e}");
+        }
+    }
+}
+
 /// A task that ends without its result, or before its first step, keeps no
 /// session.
 #[test]
