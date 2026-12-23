@@ -81,28 +81,33 @@ use damping `1e-24`, the smallest the solver takes. Both tests fail if that
 damping still affects a direction (a diagonal of the scaled triangular factor
 below `1e-10`), unless the parameter has no influence at all.
 
-At a degenerate root such as `x² = 0` the gradient test never passes. There
-it suffices that every residual is below `sqrt(m) * F64.EPSILON` times its
-initial value and that the last step of every parameter is at most
-`sqrt(tolerance)` times the distance it has covered, or a rounding error.
-This excludes `exp(-x)`, whose residual vanishes only at infinity, even if
-other parameters have settled. For the same reason the gradient test compares
-each component with the norm of its own terms `J_ij r_i` in addition to `|r|`.
+The gradient test compares each component with the norm of its own terms
+`J_ij r_i` in addition to `|r|`. A component can be small next to `|r|` but
+not next to its own terms: with the residuals `(1, p)` the rounded cost stops
+changing at `p ≈ 1e-8`, although every step is still as large as `p`. The size
+of a step says nothing there, since the optimum may be zero, and neither does
+the distance covered, since the start may be far away. The solver instead
+checks how much of the component a nearly undamped step (damping at most
+`1e-3`) leaves. A residual `x^k` leaves `(1 - 1/k)^k < 1/e`, while `exp(-x)`
+and `x^-k` leave at least `1/e`, however far `x` has gone.
 
-A component can be small next to `|r|` but not next to its own terms: with the
-residuals `(1, p)` the rounded cost stops changing at `p ≈ 1e-8`, although
-every step is still as large as `p`. The size of a step next to `|x_j|` says
-nothing there, since the optimum may be zero. The solver instead checks how
-much of the component a nearly undamped step leaves. A residual `x^k` leaves
-at most `(1 - 1/k)^k < 1/e`, while `exp(-x)` and `x^-k` leave at least `1/e`,
-however far `x` has gone. If at most 0.3 is left and the cost is unchanged up
-to rounding, the solver takes the step. It has converged once such a step is
-at most `sqrt(tolerance) * s_j`, or the component is below `F64.EPSILON * |r|`.
-Otherwise, unless the step is below `tolerance * s_j`, the parameter still
-drifts and the fit has not converged.
+If at most a third is left, or a rounding error, and the cost does not rise
+beyond rounding, the solver takes the step. It has converged only if each such
+step was also at most `sqrt(tolerance) * |x_j|`, or its component before the
+step was at most `F64.EPSILON * |r|`. Otherwise it goes on from the new point.
+If more is left, only a step of at most `tolerance * |x_j|` counts as
+converged. Any larger one means that the parameter still drifts.
 
-All limits are relative, so the units of the parameters do not matter. If
-observations that share parameters differ in weight by more than about `1e10`,
+At a degenerate root such as `x² = 0`, no component ever becomes small next to
+its own terms. There it suffices that every residual is at most
+`F64.EPSILON^3` times its initial value (`F64.EPSILON^2` if all parameters are
+below `1e-6`, where finite differences lose the shape of `x^k`) and that the
+last step removed each component in the sense above. This excludes `exp(-x)`,
+whose residual vanishes only at infinity, even if other parameters have
+settled.
+
+Apart from that `1e-6`, all limits are relative, so the units of the
+parameters do not matter. If observations that share parameters differ in weight by more than about `1e10`,
 the damping hides the lighter ones from every step, and only the relative
 gradient test remains.
 

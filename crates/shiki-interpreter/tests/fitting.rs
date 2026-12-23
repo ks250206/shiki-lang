@@ -445,3 +445,35 @@ fn main() {{
 "#
     ));
 }
+
+/// A distant start must not make the remaining steps look short.
+#[test]
+fn distant_starts_reach_the_optimum() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  for start in [3.0, -40.0, 1.0e6, 1.0e8] {{
+    for floor in [0.0, 1.0, 1.0e4, 1.0e8, 1.0e12] {{
+      let root = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] * p[0] - 1.0]) }}, [start])
+      assert root.converged && (root.values[0].abs() - 1.0).abs() < 1.0e-9
+      let pair = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] * p[0] - 1.0, p[1] - 2.0]) }}, [start, start])
+      assert pair.converged && (pair.values[0].abs() - 1.0).abs() < 1.0e-9 && (pair.values[1] - 2.0).abs() < 1.0e-9
+      // The square is lost in the rounding of the other residual. Without
+      // one, only the start gives a scale.
+      let reach = 1.0e-15 * start
+      let square = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] * p[0]]) }}, [start])
+      assert square.converged && square.values[0] * square.values[0] <= (F64.EPSILON * floor).max(reach * reach)
+      let drift = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] - 1.0, (-p[1]).exp()]) }}, [start, 0.0])
+      assert !drift.converged
+    }}
+  }}
+  let cube = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] * p[0] * p[0] - 1.0]) }}, [1.0e9])
+  assert cube.converged && close(cube.values, [1.0], 1.0e-9)
+  for start in [3.0, 1.0e6] {{
+    let flat = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0].powi(4)]) }}, [start])
+    assert flat.converged && flat.values[0].abs() <= 1.0e-7 * start
+  }}
+}}
+"#
+    ));
+}

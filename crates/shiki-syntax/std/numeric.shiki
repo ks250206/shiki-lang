@@ -1087,6 +1087,16 @@ fn negligible_step(jac: Array[F64], residuals: Array[F64], scales: Array[F64], h
   true
 }
 
+// Whether the step to the residuals `next` removes component `j` of the
+// gradient, up to a third or to `floor`. Near an optimum where the residual
+// behaves like x^k, (1 - 1/k)^k < 1/e of `slope` is left. For exp(-x) or x^-k
+// at least 1/e remains, however far x has gone.
+fn step_removes(jac: Array[F64], next: Array[F64], scale: F64, slope: F64, floor: F64, n: Int, j: Int) -> Bool {
+  let mut left = 0.0
+  for i in 0..<next.len() { left += (jac[i * n + j] / scale) * next[i] }
+  left.abs() <= (slope / 3.0).max(floor)
+}
+
 // `magnitudes` are the absolute values of the data the residuals are
 // differences from, or empty when they are unknown.
 fn lm_core(
@@ -1200,19 +1210,16 @@ fn lm_core(
       if small && stationary {
         for j in 0..<n {
           if !steep[j] { continue }
-          let mut left = 0.0
-          for i in 0..<m { left += (jac[i * n + j] / scales[j]) * next[i] }
           let step = (trial[j] - x[j]).abs()
-          let scale = x[j].abs().max((x[j] - initial[j]).abs())
-          // Near an optimum the step removes the component, or leaves at most
-          // (1 - 1/k)^k < 1/e of it if the residual behaves like x^k. For
-          // exp(-x) or x^-k at least 1/e remains, however far x has gone.
-          if penalty <= 0.001 && value <= cost * (1.0 + 16.0 * F64.EPSILON) && left.abs() <= (0.3 * slopes[j]).max(floors[j]) {
-            solved = true
-            if step > loose * scale && slopes[j] > F64.EPSILON * (2.0 * cost).sqrt() { arrived = false }
-          } else if penalty > 0.001 || step > options.tolerance * scale {
-            stationary = false
-          }
+          if penalty <= 0.001 && value <= cost * (1.0 + 16.0 * F64.EPSILON) &&
+            step_removes(jac, next, scales[j], slopes[j], floors[j], n, j) {
+              solved = true
+              // A good step is not the last one while it still changes the
+              // parameter, unless its component is lost in the rounding of |r|.
+              if step > loose * x[j].abs() && slopes[j] > F64.EPSILON * (2.0 * cost).sqrt() { arrived = false }
+            } else if penalty > 0.001 || step > options.tolerance * x[j].abs() {
+              stationary = false
+            }
         }
       }
       if small && stationary && solved {
@@ -1241,15 +1248,18 @@ fn lm_core(
         converged = small && stationary
         if !converged {
           // At a degenerate root such as x² = 0 the gradient test never
-          // passes. Accept residuals that all vanished, unless a parameter
-          // still moves: those of exp(-x) vanish too, but only at infinity.
-          let mut vanished = true
+          // passes. Accept residuals that all vanished, by far more than a
+          // distant start alone would explain, unless a parameter
+          // still drifts: those of exp(-x) vanish too, but only at infinity.
+          let mut vanished = penalty <= 0.001
+          // Finite differences cannot follow parameters below 1e-6 as far.
+          let mut limit = F64.EPSILON * F64.EPSILON
+          for v in trial { if v.abs() > 1.0e-6 { limit = F64.EPSILON.powi(3) } }
           for i in 0..<m {
-            if next[i].abs() > F64.EPSILON * m.to_f64().sqrt() * first[i].abs() { vanished = false }
+            if next[i].abs() > limit * first[i].abs() { vanished = false }
           }
           for j in 0..<n {
-            let step = (trial[j] - x[j]).abs()
-            if step > (loose * (trial[j] - initial[j]).abs()).max(4.0 * F64.EPSILON * x[j].abs()) { vanished = false }
+            if vanished && !held[j] && !step_removes(jac, next, scales[j], slopes[j], floors[j], n, j) { vanished = false }
           }
           converged = vanished
         }
