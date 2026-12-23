@@ -1,20 +1,24 @@
 //! Additional post-inference checks for ADRs 0327, 0355, 0359 and 0375 on
 //! the frozen frontend.
-use crate::{Checked, Ty, parallel};
+use crate::{Checked, Hole, Ty, parallel, types::ModuleLayout};
 use shiki_syntax::{Diagnostic, Expr, ExprKind, Fallible, Function, Program, Span, Statement};
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {
-    let checked = crate::check::check(program).map_err(|error| {
-        // Diagnostics come in source order, also across the two checks.
-        crate::c_import::declaration_errors(program)
-            .into_iter()
-            .find(|d| d.span < error.span)
-            .unwrap_or(error)
-    })?;
+    // Diagnostics come in source order, also across the two checks.
+    let checked = match crate::check::check(program) {
+        Ok(checked) => checked,
+        error => crate::c_import::verify(program, ModuleLayout::ByFile, error)?,
+    };
     if let Some(error) = checked.extra_errors().into_iter().next() {
         return Err(error);
     }
     Ok(checked)
+}
+
+/// The holes of an incomplete program.
+pub fn inspect(program: &Program) -> Fallible<Vec<Hole>> {
+    let holes = crate::check::inspect(program);
+    crate::c_import::verify(program, ModuleLayout::ByFile, holes)
 }
 
 pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {

@@ -14,11 +14,21 @@ int fused(const double *a, size_t n, const double *b, size_t m, double k,
     for (size_t i = 0; i < n; ++i) out[i] = a[i] * k + b[i];
     return 0;
 }
-/* Eight scalars of every kind: narrow stack arguments on arm64 Apple. */
+/* Eight scalars of every kind, all in registers on arm64. */
 double mixed(int a, double b, uint8_t c, float d, int64_t e, int f, double g,
              int h) {
     return a + 10 * b + 100.0 * c + 1000.0 * d + 1e4 * (double)e + 1e5 * f +
            1e6 * g + 1e7 * h;
+}
+/* The arrays fill x0 to x7 on arm64, so the scalars go to the stack. Apple
+ * packs them at offsets 0, 4, 8 and 12. Elsewhere each has eight bytes. */
+int64_t packed(const double *a, size_t na, const int64_t *b, size_t nb,
+               const float *c, size_t nc, const uint8_t *d, size_t nd,
+               uint8_t p, int q, uint8_t r, int s) {
+    if (na != 1 || nb != 2 || nc != 3 || nd != 4) return -1;
+    if (a[0] != 0.5 || b[1] != -2 || c[2] != 2.5f || !d[3]) return -2;
+    if (p > 1 || r > 1) return -3;
+    return p + 2 * r + 10 * (int64_t)q + 10000 * (int64_t)s;
 }
 /* Eight Shiki parameters, sixteen C arguments. */
 int arrays(const int64_t *a, size_t na, const double *b, size_t nb,

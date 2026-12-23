@@ -12,7 +12,7 @@ use crate::{
     types::{Globals, ModuleLayout, Signature},
 };
 use shiki_syntax::{
-    Diagnostic, Dtype, Expr, ExprKind, Function, Literal, Name, Program, Span, TUPLE,
+    Diagnostic, Dtype, Expr, ExprKind, Fallible, Function, Literal, Name, Program, Span, TUPLE,
 };
 
 /// The most Shiki parameters of a declaration. An array takes two C arguments.
@@ -199,9 +199,28 @@ fn invalid(program: &Program, globals: &Globals<'_>) -> Vec<Diagnostic> {
 /// The invalid declarations of a program that the seed rejects for another
 /// reason, such as a call. Only the declared types matter here.
 pub(crate) fn declaration_errors(program: &Program) -> Vec<Diagnostic> {
+    declarations(program, ModuleLayout::ByFile)
+}
+
+fn declarations(program: &Program, layout: ModuleLayout) -> Vec<Diagnostic> {
     if !program.functions.iter().any(is_c_import) {
         return vec![];
     }
-    Globals::collect(program, ModuleLayout::ByFile)
-        .map_or_else(|_| vec![], |globals| invalid(program, &globals))
+    Globals::collect(program, layout).map_or_else(|_| vec![], |globals| invalid(program, &globals))
+}
+
+/// Complete the `result` of a seed check that does not go through
+/// [`crate::check()`]: the first error in source order, which can be an
+/// invalid declaration of a [`prepare`]d program.
+pub(crate) fn verify<T>(
+    program: &Program,
+    layout: ModuleLayout,
+    result: Fallible<T>,
+) -> Fallible<T> {
+    let invalid = declarations(program, layout).into_iter().next();
+    match (invalid, result) {
+        (Some(d), Ok(_)) => Err(d),
+        (Some(d), Err(e)) if d.span < e.span => Err(d),
+        (_, result) => result,
+    }
 }

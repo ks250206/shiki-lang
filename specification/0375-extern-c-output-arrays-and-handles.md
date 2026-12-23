@@ -36,8 +36,17 @@ upper half of the 64-bit result register undefined, so declaring it as `Int`
 would read garbage. `CInt` is not an array element.
 
 `ffi.success` maps status 0 to `Ok` of the arrays and any other status to
-`Err("C status N")`. It is an ordinary Shiki function. The call itself does
-not interpret the status, because conventions differ between libraries.
+`Err("C status N")`. It is an ordinary Shiki function of one argument, the
+pair `(CInt, T)`. The result of a call with one `Out` has this shape. With
+several outputs, take the result apart and pack the arrays again:
+
+```shiki
+let (status, energy, force) = await evaluate(x, ffi.out(1), ffi.out(n))?
+let (energy, force) = ffi.success((status, (energy, force)))?
+```
+
+The call itself does not interpret the status, because conventions differ
+between libraries.
 
 ## Memory
 
@@ -53,9 +62,22 @@ not interpret the status, because conventions differ between libraries.
 * A `Bool` output with a byte other than 0 or 1 fails the call before a
   `Bool` is constructed.
 * All arrays of a call are released on every path: success, an invalid
-  value, a missing library and the cancellation of the surrounding task. A
-  running C function cannot be interrupted. A deadline takes effect at the
-  next suspension after the call.
+  value, a missing library and the cancellation of the surrounding task.
+
+## Cancellation
+
+A running C function cannot be interrupted, and awaiting an `extern "C"`
+call is not a cancellation point on either route. If a deadline passes, or
+a sibling task wins, while C runs, the caller still receives the result. The
+functions of `std.ffi` are not cancellation points either. Cancellation takes
+effect at the next loop iteration, call of another function or closure, or
+`await` of another operation. Consecutive C calls therefore all run.
+`Task.timeout` still answers `Err("timeout")` when such a block ends after
+its deadline.
+
+Native Core only checks at those places. The interpreter normally checks
+before every expression under a deadline, and suspends this check from the
+return of a C call to the next of those places.
 
 ## Policy and errors
 
@@ -95,7 +117,8 @@ parser accepts these declarations, but its checker allows two parameters.
 Before the check, `c_import::prepare` gives a declaration an ordinary body
 that fits any result. The seed then checks names, effects and calls, and
 `Checked::c_import_errors` checks the C signature afterwards. The evaluator
-recognizes the body and calls the host, so the body never runs.
+recognizes the body and calls the host, so the body never runs. `inspect`
+and the REPL use the frozen checker directly and add the same C check.
 `compiler/infer.shiki` applies the same rule directly.
 
 | | Interpreter | Native Core |
@@ -134,10 +157,27 @@ defer { let _ = await potential_free(p) }
 ```
 
 An `extern "C"` call never suspends, so Core lowering accepts its `await` in
-a cleanup, where it rejects one that can suspend. The release therefore runs
-exactly once on both routes: at the end of the block, after `?` and when
-`Task.timeout` cancels the task. The tests count the live C objects in all
-three cases. To pass an object out of the function that creates it, wrap the
+a cleanup, where it rejects one that can suspend. Once the `defer` is
+registered, the release runs exactly once on both routes: at the end of the
+block, after `?` and when `Task.timeout` cancels the task.
+
+The `defer` always registers if the function that registers it also awaits
+the constructor, and only `?`, `match`, indexing and functions of `std.ffi`
+stand between the two, as above. This holds even if the deadline passes
+inside a slow constructor, because none of these is a cancellation point.
+The tests count the live C objects in all of these cases, with a constructor
+of 20 ms under a deadline of 5 ms. There is no such guarantee in these cases,
+where a cancellation can leak the object:
+
+* A call of another function, a loop or an `await` of anything but an
+  `extern "C"` call stands between the constructor and the `defer`.
+* The constructor is itself the task of `Task.timeout`, `Task.join` or a
+  similar operation, which discards a late result.
+* An `async` helper creates the object and returns it. A cancellation while
+  the helper runs can discard its result. Create such an object outside the
+  scope of a deadline.
+
+To pass an object out of the function that creates it, wrap the
 `Int` in a user-defined `affine struct` with a consuming `close`. The type
 checker then rejects a second release.
 
@@ -156,7 +196,9 @@ it fits:
   the pairing. An `Int` that is not a live pointer is undefined behavior in
   C, as is every other false input to a trusted library.
 
-Automatic release needs a runtime object with a finalizer for its last
+The three leaks above have the same cause: between the constructor and
+the `defer`, only the program knows about the object. Automatic release
+closes that window. It needs a runtime object with a finalizer for its last
 reference, including in the frame of a cancelled task, and a grant that
 pairs `init` with `destroy`. Both change the private runtime ABI and the
 frozen checker. This is left to a later decision.
@@ -173,7 +215,9 @@ targets still reject `extern "C"` calls, as in ADR 0350.
 `cargo test -p shiki-cli --test selfhost_user_c -- --test-threads=1`. The
 module `outputs` runs one set of programs with one set of expected lines on
 the interpreter, on a dynamic native build and on a static native build. It
-covers eight scalars of mixed width, sixteen C arguments, zero lengths,
+covers eight scalars of mixed width, narrow scalars on the packed stack of
+arm64 macOS, sixteen C arguments, zero lengths,
 length mismatches, invalid and over-limit lengths, missing and different
 grants, input immutability, zero-filled outputs, status codes, the
-release of C objects, cancellation and balanced allocation counts.
+release of C objects, cancellation during a slow constructor and a slow
+cleanup, and balanced allocation counts.

@@ -154,6 +154,15 @@ fn patches_check_c_declarations() {
     fs::write(dir.join("edits.json"), patch.to_string()).unwrap();
     let out = run(&["patch", "main.shiki", "edits.json"]);
     assert!(out.status.success(), "{out:?}");
+    // Both commands check the C signature, with and without a hole.
+    let bad = "extern \"C\" fn bad(x: String) -> Int effects { Unsafe }\n";
+    for rest in ["", "fn n() -> Int { ?n }\n", "fn n() -> Int { true }\n"] {
+        fs::write(dir.join("main.shiki"), format!("{bad}{rest}")).unwrap();
+        let out = run(&["inspect", "main.shiki"]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("SHK-T011"), "{rest}: {error}");
+    }
 }
 
 #[test]

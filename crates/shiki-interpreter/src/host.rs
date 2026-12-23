@@ -132,6 +132,10 @@ pub(super) struct Control {
     pub deadlines: Vec<Deadline>,
     pub clock_depth: usize,
     pub cleaning: Option<Cleanup>,
+    /// The program just received the result of a C call (ADR 0375). It may
+    /// hold a C object without a `defer` yet, so expressions do not check for
+    /// cancellation until a loop iteration, a call or another await.
+    pub held: bool,
     /// Temporary entries of this execution, shared by its tasks (ADR 0081).
     pub temporaries: files::Temporaries,
     /// Runnable-task accounting for deadlock detection and the policy's

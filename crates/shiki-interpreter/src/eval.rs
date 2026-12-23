@@ -1749,6 +1749,10 @@ impl<'a> Vm<'a> {
         {
             return result;
         }
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.held && !f.name.text.starts_with("std::ffi::") {
+            self.control.held = false;
+        }
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
         // A built-in written in Shiki takes no frame (ADR 0291).
@@ -2201,6 +2205,10 @@ impl<'a> Operations for Vm<'a> {
                     let mut d = Diagnostic::new("SHK-R005", span, "call depth limit exceeded");
                     self.attach_backtrace(&mut d);
                     return Err(d.into());
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.control.held = false;
                 }
                 self.depth += 1;
                 self.call_stack.push((None, span));
@@ -2707,7 +2715,9 @@ impl Vm<'_> {
     #[cold]
     #[inline(never)]
     fn hooks(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
-        if !self.control.deadlines.is_empty() || !self.control.groups.is_empty() {
+        if !self.control.held
+            && (!self.control.deadlines.is_empty() || !self.control.groups.is_empty())
+        {
             self.check_cancelled(expr.span)?;
         }
         if let Some(probes) = &self.control.coverage {
@@ -3835,6 +3845,10 @@ impl Vm<'_> {
                 reusable.insert(name.to_owned(), UNIT);
             }
             self.traverse(&pipeline, span, |vm, item| {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    vm.control.held = false;
+                }
                 if let Some(name) = simple_bind {
                     if let Some(slot) = reusable.get_mut(name) {
                         *slot = item;
@@ -3870,7 +3884,14 @@ impl Vm<'_> {
     fn while_expr(&mut self, cond: &Expr, spec: &LoopSpec, body: &Expr, env: &mut Env) -> Eval {
         Ok({
             self.contract(&spec.invariants, env, "invariant")?;
-            while self.expr(cond, env)?.truth() {
+            loop {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.control.held = false;
+                }
+                if !self.expr(cond, env)?.truth() {
+                    break;
+                }
                 let before = if let Some(m) = &spec.decreases {
                     Some(self.measure(m, env, None)?)
                 } else {
@@ -4197,7 +4218,9 @@ impl Session {
         // expanded here as `parse` does for a file (ADR 0161).
         expand_generic_traits(&mut program)?;
         crate::c_import::prepare(&mut program);
-        let checked = crate::check::check_with_layout(&program, crate::types::ModuleLayout::Repl)?;
+        let layout = crate::types::ModuleLayout::Repl;
+        let checked = crate::check::check_with_layout(&program, layout);
+        let checked = crate::c_import::verify(&program, layout, checked)?;
         if type_only {
             let ty = tail_span.and_then(|s| checked.type_at(s)).ok_or_else(|| {
                 Diagnostic::new("SHK-P001", Span::default(), ":type expects an expression")

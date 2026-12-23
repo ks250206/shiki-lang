@@ -3,6 +3,7 @@
 use super::{SHIKI, app, balanced, build, failed, ok};
 use std::{fs, path::Path, process::Command};
 
+const SLOW: &str = include_str!("outputs/slow.shiki");
 const POLICY: &str = include_str!("outputs/policy.json");
 const CALLS: &str = include_str!("outputs/calls.shiki");
 const HANDLES: &str = include_str!("outputs/handles.shiki");
@@ -16,7 +17,11 @@ Ok((CInt { value: 3 }, [0, 0]))
 Ok((CInt { value: 0 }, [4, -2, 3.5]))
 Err("C status -7")
 Ok(-29379376)
+Ok(119931)
+Ok(-21453361643528)
 Ok((CInt { value: 0 }, [3, 2, 1], [0.5, 1.5], [1.5], [false, true]))
+Ok([false, true])
+Err("C status 1")
 Ok((CInt { value: 0 }, [0, 0, 0], [false, false]))
 Err("invalid C Bool result")
 Ok(CInt { value: -2147483647 })
@@ -40,6 +45,22 @@ Ok(0)
 Ok(1)
 Ok(0)
 Ok(0)
+"#;
+// The deadline of 5 ms passes during a C call of 20 ms.
+const SLOW_OUTPUT: &str = r#"registered
+Err("timeout")
+Ok(0)
+Err("timeout")
+Ok(0)
+Err("timeout")
+Ok(0)
+Ok(2)
+Err("timeout")
+Ok(0)
+Err("timeout")
+Ok(0)
+Err("timeout")
+Ok(1)
 "#;
 const CANCEL_OUTPUT: &str = "Err(\"timeout\")\n1500\nOk(-3000)\n";
 
@@ -90,6 +111,7 @@ fn interpreter_calls_outputs_and_statuses() {
         (CALLS, CALLS_OUTPUT),
         (HANDLES, HANDLES_OUTPUT),
         (CANCEL, CANCEL_OUTPUT),
+        (SLOW, SLOW_OUTPUT),
     ] {
         fs::write(dir.join("main.shiki"), src).unwrap();
         assert_eq!(text(ok(&mut seed(dir, Some("dynamic.json")))), expected);
@@ -105,6 +127,7 @@ fn native_calls_match_the_interpreter() {
         (CALLS, CALLS_OUTPUT),
         (HANDLES, HANDLES_OUTPUT),
         (CANCEL, CANCEL_OUTPUT),
+        (SLOW, SLOW_OUTPUT),
     ] {
         fs::write(dir.join("main.shiki"), src).unwrap();
         for policy in ["dynamic.json", "static.json"] {

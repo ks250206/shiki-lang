@@ -239,6 +239,7 @@ impl Vm<'_> {
     }
 
     fn start(&mut self, t: Task) -> Fallible<Value> {
+        self.control.held = false;
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
@@ -439,7 +440,23 @@ impl Vm<'_> {
             return Ok(crate::host::outcome(result, expr.span)?);
         }
         let task = self.prepare(expr, env)?;
-        Ok(self.start(task)?)
+        // A C call never suspends, so awaiting one is no cancellation point
+        // (ADR 0375). The caller must see the result of a constructor whose
+        // deadline passed, or nothing could release the C object.
+        let foreign = match &task.job {
+            Job::Call { callee, .. } => self.globals.functions.get(&callee.text),
+            _ => None,
+        }
+        .map(|sig| sig.function)
+        .filter(|f| crate::is_c_import(f));
+        match (foreign, task.job) {
+            (Some(f), Job::Call { args, .. }) => {
+                let value = self.invoke_at(f, args, task.span)?;
+                self.control.held = true;
+                Ok(value)
+            }
+            (_, job) => Ok(self.start(Task { job, ..task })?),
+        }
     }
 
     fn timeout(&mut self, ms: i64, task: Task, span: Span) -> Fallible<Value> {

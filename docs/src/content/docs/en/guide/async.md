@@ -207,6 +207,10 @@ The program prints `Ok([-3, 4])` and `Err("C status 3")`.
 - `ffi.success` treats 0 as success and turns any other status into
   `Err("C status N")`. Read `status.value` if your library uses another
   convention.
+- `ffi.success` takes a pair `(CInt, T)`. With two or more `Out` parameters,
+  take the result apart and pack the arrays into one value:
+  `let (status, a, b) = await f(...)?`, then
+  `let (a, b) = ffi.success((status, (a, b)))?`.
 - C receives a copy of each input array, so a stray write never changes the
   original.
 - `array_limit` caps the elements of each array. It defaults to 65,536 and
@@ -238,9 +242,20 @@ async fn forces(k: F64, x: Array[F64]) -> Result[Array[F64], String] effects { A
 }
 ```
 
-`potential_free` runs exactly once: at the end of the function, after `?`
-and when `Task.timeout` cancels the call. Without the `defer` nothing
-releases the object. To hand an object to other functions, wrap the `Int` in
+Once the `defer` is registered, `potential_free` runs exactly once: at the
+end of the function, after `?` and when `Task.timeout` cancels the call.
+Without the `defer` nothing releases the object.
+
+A running C function cannot be interrupted. If the deadline passes inside
+`potential_new`, the function still receives the pointer and registers the
+`defer`, because an `extern "C"` call and the functions of `std.ffi` are not
+cancellation points. Keep it that way: put only `?`, `match`, indexing and
+`std.ffi` functions between the constructor and the `defer`. A loop, another
+`await` or a call of another function there can end the task first and leak
+the object. The same happens if you pass `potential_new(...)` itself to
+`Task.timeout`, or create the object in an `async` helper under a deadline.
+
+To hand an object to other functions, wrap the `Int` in
 an `affine struct` and release it in a function that consumes
 the struct. Closing twice then does not compile. See
 [ADR 0375](https://github.com/ks250206/shiki-lang/blob/main/specification/0375-extern-c-output-arrays-and-handles.md).

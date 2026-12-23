@@ -277,6 +277,7 @@ async fn main() effects { Async, Unsafe, Console } {
 - `ffi.out(n)` で長さを決めます。C には、全要素を0（`Bool` は `false`）で初期化した領域へのポインターと要素数 `n` が渡ります。C が書かなかった要素は0のままです。
 - 戻り値の型は、C の戻り値を先頭に、`Out` 引数と同じ順番で配列を並べたタプルです。ポリシーの `result` には C の戻り値だけを書きます。
 - 状態コードの意味はライブラリごとに異なります。`ffi.success` は0を成功とみなし、それ以外を `Err("C status N")` にします。値を直接調べるには `status.value` を使います。
+- `ffi.success` の引数は `(CInt, T)` の組です。`Out` 引数が2個以上あるときは、`let (status, a, b) = await f(...)?` で分解し、`let (a, b) = ffi.success((status, (a, b)))?` のように配列を1つの値へまとめ直して渡します。
 - 入力配列はコピーを渡すので、C 側が誤って書き換えても元の配列は変わりません。
 - `array_limit` は配列1個あたりの要素数の上限です。省略時は65,536で、1から16,777,216まで指定できます。
 
@@ -303,7 +304,11 @@ async fn forces(k: F64, x: Array[F64]) -> Result[Array[F64], String] effects { A
 }
 ```
 
-`potential_free` は、関数の終わりに達したとき、`?` で抜けたとき、`Task.timeout` で中断されたときのいずれでも1回だけ呼ばれます。`defer` を書かなければ解放されません。関数の外へオブジェクトを渡す場合は、`Int` を [`affine struct`](../typestate/) で包み、値を消費する関数で解放すると、二重解放がコンパイルエラーになります。詳細は [ADR 0375](https://github.com/ks250206/shiki-lang/blob/main/specification/0375-extern-c-output-arrays-and-handles.md) にあります。
+`defer` が登録された後は、関数の終わりに達したとき、`?` で抜けたとき、`Task.timeout` で中断されたときのいずれでも、`potential_free` が1回だけ呼ばれます。`defer` を書かなければ解放されません。
+
+実行中の C 関数は中断できません。`potential_new` の実行中に期限が過ぎても、呼び出し元はポインターを受け取り、`defer` を登録します。`extern "C"` の呼び出しと `std.ffi` の関数では、タスクが中断されないためです。この保証を保つには、オブジェクトを作ってから `defer` までの間に、`?`、`match`、添字、`std.ffi` の関数だけを置いてください。ループ、ほかの `await`、ほかの関数の呼び出しを挟むと、`defer` の前にタスクが中断され、オブジェクトが解放されないことがあります。`potential_new(...)` 自体を `Task.timeout` に渡した場合や、期限のある処理の中で `async` の補助関数にオブジェクトを作らせた場合も同様です。
+
+関数の外へオブジェクトを渡す場合は、`Int` を [`affine struct`](../typestate/) で包み、値を消費する関数で解放すると、二重解放がコンパイルエラーになります。詳細は [ADR 0375](https://github.com/ks250206/shiki-lang/blob/main/specification/0375-extern-c-output-arrays-and-handles.md) にあります。
 
 ### Native AOT で実行する
 

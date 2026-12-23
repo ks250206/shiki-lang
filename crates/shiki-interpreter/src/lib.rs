@@ -94,9 +94,9 @@ mod types;
 mod uniqueness;
 pub use uniqueness::{CopyNote, CopyReason};
 
-pub use check::{Checked, Hole, handler_shape, inspect, worker_body};
+pub use check::{Checked, Hole, handler_shape, worker_body};
 pub use method_checks::explain_map_loops;
-pub use parallel_check::{check, collect_diagnostics, diagnostics};
+pub use parallel_check::{check, collect_diagnostics, diagnostics, inspect};
 pub use types::{Markers, Ty, display_name};
 mod graph;
 mod linear;

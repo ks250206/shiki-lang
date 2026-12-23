@@ -1,0 +1,85 @@
+import std.ffi as ffi
+
+extern "C" fn potential_new(k: F64, handle: ffi.Out[Int]) -> (ffi.CInt, Array[Int]) effects { Unsafe }
+extern "C" fn potential_slow_new(k: F64, handle: ffi.Out[Int]) -> (ffi.CInt, Array[Int]) effects { Unsafe }
+extern "C" fn potential_eval(handle: Int, x: Array[F64], f: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+extern "C" fn potential_evals() -> Int effects { Unsafe }
+extern "C" fn potential_free(handle: Int) -> ffi.CInt effects { Unsafe }
+extern "C" fn potential_slow_free(handle: Int) -> ffi.CInt effects { Unsafe }
+extern "C" fn potential_live() -> Int effects { Unsafe }
+
+// The deadline passes inside the constructor. The object exists, so its
+// `defer` must still register. The deadline ends the task at the sleep.
+async fn suspends() -> Result[Int, String] effects { Async, Unsafe, Clock, Console } {
+  let handle = ffi.success(await potential_slow_new(2.0, ffi.out(1))?)?
+  let p = handle[0]
+  defer { let _ = await potential_free(p) }
+  println("registered")
+  await Task.sleep(5000)?
+  println("not reached")
+  Ok(1)
+}
+
+// The status is read without a function of std.ffi.
+async fn matches() -> Result[Int, String] effects { Async, Unsafe, Clock } {
+  match await potential_slow_new(2.0, ffi.out(1)) {
+    Ok((_, handle)) => {
+      let p = handle[0]
+      defer { let _ = await potential_free(p) }
+      await Task.sleep(5000)?
+      Ok(2)
+    },
+    Err(e) => Err(e),
+  }
+}
+
+// C calls in a row all run. The block ends normally, but too late.
+async fn finishes() -> Result[Int, String] effects { Async, Unsafe } {
+  let handle = ffi.success(await potential_slow_new(2.0, ffi.out(1))?)?
+  let p = handle[0]
+  defer { let _ = await potential_free(p) }
+  let f = ffi.success(await potential_eval(p, [1.0], ffi.out(1))?)?
+  let g = ffi.success(await potential_eval(p, f, ffi.out(1))?)?
+  Ok(g.len())
+}
+
+// A loop is a cancellation point, also when it only calls C.
+async fn loops() -> Result[Int, String] effects { Async, Unsafe } {
+  let handle = ffi.success(await potential_slow_new(2.0, ffi.out(1))?)?
+  let p = handle[0]
+  defer { let _ = await potential_free(p) }
+  while true {
+    let _ = await potential_eval(p, [1.0], ffi.out(1))?
+  }
+  Ok(4)
+}
+
+// The deadline passes inside a cleanup. The rest of it runs, and the others.
+async fn cleans() -> Result[Int, String] effects { Async, Unsafe } {
+  let a = ffi.success(await potential_new(1.0, ffi.out(1))?)?[0]
+  defer { let _ = await potential_free(a) }
+  let b = ffi.success(await potential_new(1.0, ffi.out(1))?)?[0]
+  let c = ffi.success(await potential_new(1.0, ffi.out(1))?)?[0]
+  defer {
+    let _ = await potential_slow_free(b)
+    let _ = await potential_free(c)
+  }
+  Ok(5)
+}
+
+async fn main() effects { Async, Unsafe, Clock, Console } {
+  println(await Task.timeout(5, suspends()))
+  println(await potential_live())
+  println(await Task.timeout(5, matches()))
+  println(await potential_live())
+  println(await Task.timeout(5, finishes()))
+  println(await potential_live())
+  println(await potential_evals())
+  println(await Task.timeout(5, loops()))
+  println(await potential_live())
+  println(await Task.timeout(5, cleans()))
+  println(await potential_live())
+  // Nothing owns the result of a constructor that is itself the task.
+  println((await Task.timeout(5, potential_slow_new(2.0, ffi.out(1)))).map(fn(r) { r.is_ok() }))
+  println(await potential_live())
+}
