@@ -245,8 +245,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       return Ok(ir.Ty.Tensor(types.show(args[0]), axes))
     },
     // Removing the first item of the prelude's queue copies the rest. Only
-    // the Wasm targets, which have no other queue, use it (ADR 0359).
-    Ty.TyDeque(_) if !table.queues => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
+    // the Wasm targets (ADR 0359) and native programs (ADR 0362) use it.
+    Ty.TyDeque(_) if !table.queues && !table.native_user => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {

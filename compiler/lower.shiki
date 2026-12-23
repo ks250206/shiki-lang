@@ -3035,7 +3035,6 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       types.Ty.TyArray(t) => t,
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
-      types.Ty.TyDeque(t) if cx.p.table.queues => t,
       types.Ty.TyMap(t, _) => t,
       types.Ty.TyDeque(t) => t,
       types.Ty.TyHeap(t) => t,
