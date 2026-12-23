@@ -129,17 +129,22 @@ backslash, a colon or a NUL, on every host. Preopens confine what remains:
 * A trailing `/` or `/.` asks for a directory, and follows a link to one inside
   the root, so `Fs.metadata` reports `directory` there. If the entry is a file,
   the error is `not a directory`, also for `Fs.exists` and when a file is
-  renamed to such a name. `Fs.remove` and `Fs.rename` do not follow the link:
-  with a trailing `/` it is `not a directory`, and by its bare name `expected a
-  regular file or directory`. Neither removes or moves a link.
-* No file is created or replaced under such a name. With a trailing `/` the
-  error is `is a directory`, even if the name is a file or missing, so
-  `Fs.replace_text("f.txt/", s)` says so too. If the parent is missing or a
-  file, creating reports that instead. With `/.` a file is `not a directory` and
-  a missing name `file not found`. The interpreter checks all this before it
-  changes anything. On WASI the package checks only `Fs.replace_text` and
-  `Fs.replace_bytes` with a trailing `/`, and leaves the rest to the WASI
-  runtime and its host. These results were compared on Linux.
+  renamed to such a name.
+* `Fs.remove` and `Fs.rename` do not follow a link given as the entry to remove
+  or rename, and refuse it: by its bare name it is `expected a regular file or
+  directory`, and with a trailing `/` `not a directory`, or `file not found` if
+  its target is missing. A link with a trailing `/` as the destination of
+  `Fs.rename` is `not a directory`. By its bare name the destination follows
+  POSIX: a file replaces the link itself, not its target, and a directory is
+  `not a directory`.
+* No file is created or replaced under a name that asks for a directory. With a
+  trailing `/` the error is `is a directory`, even if the name is a file or
+  missing, so `Fs.replace_text("f.txt/", s)` says so too. If the parent is
+  missing or a file, creating reports that instead. With `/.` a file is `not a
+  directory` and a missing name `file not found`. The interpreter checks all
+  this before it changes anything. On WASI the package checks only
+  `Fs.replace_text` and `Fs.replace_bytes` with a trailing `/`, and leaves the
+  rest to the WASI runtime and its host. These results were compared on Linux.
 * On Windows a directory junction behaves like a link, except that Wasmtime
   does not follow it even if its target is inside the root.
 * A temporary area that is a link out of the root is `permission denied`.
