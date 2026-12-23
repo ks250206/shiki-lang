@@ -1,0 +1,42 @@
+fn numbers(xs: Array[String]) -> Result[Int, String] {
+  let ns: Result[Array[Int], String] = xs.iter().map(fn(s) { s.to_int().ok_or("bad") }).collect()
+  Ok(ns?.len())
+}
+
+fn main() effects { Console } {
+  println(["a", "b", "c"].iter().collect_string())
+  println("abc".chars().rev().collect_string())
+  println([1, 2].iter().flat_map(fn(x) { [x, x] }).collect())
+  println([1, 2].iter().flat_map(fn(x) { [x, x].iter() }).collect())
+  println([1, 2].iter().flat_map(fn(x) { [x, x * 10] }).map(fn(x) { x + 1 }).filter(fn(x) { x > 2 }).collect())
+  let a: Option[Array[Int]] = [Some(1), Some(2)].iter().collect()
+  let b: Option[Array[Int]] = [Some(1), None].iter().collect()
+  let c: Array[Option[Int]] = [Some(1), None].iter().collect()
+  let d: Result[Array[Int], String] = ["1", "x"].iter().map(fn(s) { s.to_int().ok_or("bad " + s) }).collect()
+  let e: Result[Array[Int], String] = [Ok(1), Ok(2)].iter().collect()
+  println((a, b, c, d, e))
+  println(numbers(["4", "5"]))
+  println(numbers(["4", "y"]))
+  // An inner loop leaves the place where the outer loop continues.
+  let it = [1, 2, 3].iter().map(fn(x) { 6 / x })
+  'outer: for i in 1..=2 {
+    for x in it {
+      if x == 3 { continue 'outer }
+      println(i * x)
+    }
+  }
+  'rows: for i in [1, 2] {
+    for x in it {
+      for y in it {
+        if y == 2 { continue 'rows }
+        println((i, x, y))
+      }
+    }
+  }
+  'pulled: for i in it {
+    for x in it {
+      if x == i { continue 'pulled }
+      println((i, x))
+    }
+  }
+}

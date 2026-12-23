@@ -37,6 +37,7 @@ module main
 import lsp
 import cli
 import lexer
+import origin
 import link
 import verify
 import ast
@@ -45,6 +46,7 @@ import format as fmt
 import comptime
 import check
 import lower
+import core_opt
 import core_bin
 import core_js
 import wasmgc
@@ -52,25 +54,28 @@ import component
 import testing
 import resolve
 
-fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
+fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)], fault: String) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
     if args.get(2) == Some("--gc") {
-      return wasmgc.generate(sources, "")
+      return wasmgc.generate(sources, "", fault)
     }
-    return wasmgc.generate_wasi(sources, files, files, "")
+    return wasmgc.generate_wasi(sources, files, files, "", fault)
   }
-  testing.wasi_bench(sources, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "")
+  testing.wasi_bench(sources, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
 }
 
-// One line on stderr. The host reads the code and the position from it.
-async fn emit_failure(d: resolve.Problem) -> Result[Unit, String] effects { Async, Console, Process } {
-  await Cli.stderr(d.code + " " + resolve.key(d.at) + " " + d.message + "\n")?
+// The process that sent a snapshot reads this back (`emitter_error` in
+// backend.rs): the place in the sources it sent, the code and the message.
+async fn refuse(d: resolve.Problem) -> Result[Unit, String] effects { Async, Console, Process } {
+  await Cli.stderr(format("{}:{}:{}: error[{}]: {}\n", d.at.file, d.at.start, d.at.end, d.code, d.message))?
   await Cli.exit(1)
   Ok(())
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process, Unsafe, Environment, FileSystem } {
   let args = await Cli.args()?
+  // Tests break the Core of a snapshot with `STAGE --core-fault NAME ...`.
+  let (args, fault) = if args.get(1) == Some("--core-fault") && args.len() > 2 { ([args[0]].concat(args[3..<args.len()]), args[2]) } else { (args, "") }
   let stage = match args.get(0) {
     Some(s) => s,
     None => "lex",
@@ -85,7 +90,12 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
   }
   if stage == "emit-library-source" {
     let source = await Cli.stdin()?
-    print(lexer.host_source(source).map_err(fn(d) { d.message })?)
+    let marked = match lexer.host_source_marked(source, origin.markable(source)) {
+      Ok(s) => s,
+      Err(d) => return await refuse(resolve.problem(d.code, resolve.Loc { file: 0, start: d.start, end: d.end }, d.message)),
+    }
+    let (text, pieces) = origin.collect(source, marked)
+    print(text + "\0" + pieces)
     return Ok(())
   }
   if stage == "prepare-host" {
@@ -133,18 +143,26 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       let local = parts[first + i * 3 + 1]
       sources = sources.push((if local == "" { key } else { key + "\0" + local }, parts[first + i * 3 + 2]))
     }
-    let checked = check.check_package(sources).map_err(fn(d) { d.message })?
+    let checked = match check.check_package(sources) { Ok(c) => c, Err(d) => return await refuse(d) }
     if stage == "emit-wit" {
-      print(component.describe(checked).map_err(fn(d) { d.message })?)
+      match component.describe(checked) {
+        Ok(text) => print(text),
+        Err(d) => return await refuse(d),
+      }
     } else {
       let mut result = component.generate(checked, parts[0])
       if let Err(d) = result {
         if cli.needs_prelude(d) {
-          let c = check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE))).map_err(fn(e) { e.message })?
-          result = component.generate(c, parts[0])
+          result = match check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE))) {
+            Ok(c) => component.generate(c, parts[0]),
+            Err(e) => Err(e),
+          }
         }
       }
-      print(wasmgc.hex(result.map_err(fn(d) { d.message })?))
+      match result {
+        Ok(bytes) => print(wasmgc.hex(bytes)),
+        Err(d) => return await refuse(d),
+      }
     }
     return Ok(())
   }
@@ -173,22 +191,22 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     if args.get(2) == Some("--core") {
       let lib = ("<prelude>", prelude + "\n" + lower.FORMAT_PRELUDE)
-      match lower.native_user(sources.push(lib), []) {
+      match core_opt.faulty(lower.native_user(sources.push(lib), []), fault == "main-result") {
         Ok(program) => print(core_bin.request(program, files.push(lib), false)),
-        Err(d) => return await emit_failure(d),
+        Err(d) => return await refuse(d),
       }
       return Ok(())
     }
-    let mut result = emit_snapshot(args, sources, files)
+    let mut result = emit_snapshot(args, sources, files, fault)
     if let Err(d) = result {
       if prelude != "" && cli.needs_prelude(d) {
         let lib = ("<prelude>", prelude + "\n" + lower.FORMAT_PRELUDE)
-        result = emit_snapshot(args, sources.push(lib), files.push(lib))
+        result = emit_snapshot(args, sources.push(lib), files.push(lib), fault)
       }
     }
     match result {
       Ok(bytes) => print(wasmgc.hex(bytes)),
-      Err(d) => return await emit_failure(d),
+      Err(d) => return await refuse(d),
     }
     return Ok(())
   }
@@ -201,16 +219,16 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       sources = sources.push(extra)
       files = files.push(extra)
     }
-    match wasmgc.generate_wasi(sources, files, files, "") {
+    match wasmgc.generate_wasi(sources, files, files, "", fault) {
       Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
         let prelude = ("<prelude>", await cli.full_prelude()?)
-        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "") {
+        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "", fault) {
           Ok(bytes) => print(wasmgc.hex(bytes)),
-          Err(e) => return await emit_failure(e),
+          Err(e) => return await refuse(e),
         }
       },
       Ok(bytes) => print(wasmgc.hex(bytes)),
-      Err(d) => return await emit_failure(d),
+      Err(d) => return await refuse(d),
     }
     return Ok(())
   }

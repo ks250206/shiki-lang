@@ -1,0 +1,68 @@
+module origin
+
+// Where the parts of a rewritten module were written. A pass that adapts a
+// module for the host marks each text it copies or replaces, and `collect`
+// removes the marks and lists the pieces in order. The host composes the
+// lists of all passes (`crates/shiki-cli/src/origin.rs`), so an error in the
+// result points at the text a user wrote.
+//
+// A piece is one of these, with lengths and offsets in bytes:
+//   c<length>:<start>         a copy of the source from <start>
+//   r<length>:<start>:<size>  stands for <size> bytes from <start>
+//   i<length>                 inserted text
+
+// Unicode reserves these characters for such internal use.
+const BEGIN: String = "\u{FDD0}"
+const HEAD: String = "\u{FDD1}"
+const CLOSE: String = "\u{FDD2}"
+
+// Whether marks can be told apart from the text of `source`. Without marks
+// a pass keeps no record.
+pub fn markable(source: String) -> Bool { !source.contains(BEGIN) && !source.contains(HEAD) && !source.contains(CLOSE) }
+
+pub fn copied(on: Bool, start: Int, text: String) -> String {
+  if on && text != "" { BEGIN + start.to_string() + HEAD + text + CLOSE } else { text }
+}
+
+// `text` stands for the source from `start` to `end`.
+pub fn replaced(on: Bool, start: Int, end: Int, text: String) -> String {
+  if on && text != "" { BEGIN + start.to_string() + ":" + (end - start).to_string() + HEAD + text + CLOSE } else { text }
+}
+
+// The record of a pass over a source which cannot carry marks. The host
+// then finds the changed part of the module by comparing both texts.
+const UNKNOWN: String = "?"
+
+// The text without its marks, and its pieces. `source` is the text the pass
+// read: without `markable` there, characters like the marks are its own.
+pub fn collect(source: String, marked: String) -> (String, String) {
+  if !markable(source) {
+    return (marked, if marked == source { "" } else { UNKNOWN })
+  }
+  let parts = marked.split(BEGIN)
+  let mut texts = [parts[0]]
+  let mut pieces: Array[String] = []
+  if parts[0] != "" { pieces = pieces.push("i" + parts[0].byte_len().to_string()) }
+  for part in parts[1..<parts.len()] {
+    let (head, rest) = part.split_once(HEAD).unwrap()
+    let (text, tail) = rest.split_once(CLOSE).unwrap()
+    pieces = pieces.push((if head.contains(":") { "r" } else { "c" }) + text.byte_len().to_string() + ":" + head)
+    if tail != "" { pieces = pieces.push("i" + tail.byte_len().to_string()) }
+    texts = texts.push(text).push(tail)
+  }
+  (texts.join(""), pieces.join(" "))
+}
+
+@test fn collects_pieces_in_bytes() {
+  let marked = "x" + copied(true, 7, "日本") + replaced(true, 1, 4, "b") + "yz"
+  assert collect("", marked) == ("x日本byz", "i1 c6:7 r1:1:3 i2")
+  assert copied(false, 7, "a") == "a" && copied(true, 7, "") == ""
+  assert !markable("a" + CLOSE) && markable("日本")
+}
+
+@test fn keeps_a_source_which_holds_marks() {
+  for source in [BEGIN, "a" + HEAD, CLOSE + "b", BEGIN + "7" + HEAD + "x" + CLOSE] {
+    assert collect(source, copied(markable(source), 0, source)) == (source, "")
+    assert collect(source, source + "y") == (source + "y", UNKNOWN)
+  }
+}

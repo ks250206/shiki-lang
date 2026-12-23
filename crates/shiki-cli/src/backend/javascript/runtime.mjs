@@ -1590,6 +1590,30 @@ function showValue(out, value, shape) {
     showItems(out, value.fields, (x, j) => showNested(out, x, fields?.[j]));
     return out.push(")");
   }
+  // An iterator of the Core prelude shows no state (#656).
+  if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return out.push("<iterator>");
+  // Its Map and Set are balanced trees: height, size, key, value, left, right.
+  const tree = /^(?:<prelude>|std::wasmgc_prelude)::Wg(Map|Set)$/.exec(value.name);
+  if (tree) {
+    const map = tree[1] === "Map", part = shape?.f?.root?.v?.WgNode;
+    let first = true;
+    const walk = node => {
+      if (node.fields.length !== 6) return;
+      const [, , key, item, left, right] = node.fields;
+      walk(left);
+      if (!first) out.push(", ");
+      first = false;
+      showNested(out, key, part?.[2]);
+      if (map) {
+        out.push(": ");
+        showNested(out, item, part?.[3]);
+      }
+      walk(right);
+    };
+    out.push(tree[1] + "{");
+    walk(value.fields.root);
+    return out.push("}");
+  }
   if (value.name) {
     const kind = CORE_COLLECTIONS.get(value.name);
     if (kind) return showCoreCollection(out, kind, value.fields, shape);

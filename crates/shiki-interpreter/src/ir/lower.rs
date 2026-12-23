@@ -1260,6 +1260,29 @@ fn copy_obligations(os: &[hir::Obligation]) -> Vec<hir::Obligation> {
         .collect()
 }
 
+/// A part of an evaluated `comptime` block. All parts have the span `whole` of
+/// the block, where the checker recorded the type of the complete value.
+fn folded(e: &ast::Expr, whole: Span, ty: &IrTy) -> Option<Expr> {
+    use ast::{ExprKind as A, Literal as L};
+    if e.span != whole {
+        return None;
+    }
+    let kind = match (&e.kind, ty) {
+        (A::Lit(L::Unit), IrTy::Unit) => H::Literal(Literal::Unit),
+        (A::Lit(L::Int(n)), IrTy::Int) => H::Literal(Literal::Int(*n)),
+        (A::Lit(L::Bool(b)), IrTy::Bool) => H::Literal(Literal::Bool(*b)),
+        (A::Lit(L::String(t)), IrTy::String) => H::Text(t.as_str().to_owned()),
+        (A::Array(items), IrTy::Array(item)) => H::Array(
+            items
+                .iter()
+                .map(|x| folded(x, whole, item))
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    };
+    Some(Expr::new(whole, ty.clone(), kind))
+}
+
 /// Wrap `e` in a coercion when it flows into a trait object slot.
 fn coerce(e: Expr, expected: &IrTy) -> Expr {
     if matches!(expected, IrTy::Dyn(..)) && e.ty != *expected && e.ty != IrTy::Never {
@@ -1667,8 +1690,12 @@ impl<'a> Builder<'a, '_> {
             None
         };
         if let Some(op) = scientific.or_else(|| {
+            // A field of that name is called like any other function field.
+            let field = matches!(&recv.ty, IrTy::Adt(id, _)
+                if matches!(&self.adts.borrow().adts[id.0].shape, Shape::Record(fields)
+                    if fields.iter().any(|f| f.item.name == name.text)));
             N::from_name(&format!("ad.{}", name.text))
-                .filter(|_| self.checked.definition(name.span).is_none())
+                .filter(|_| !field && self.checked.definition(name.span).is_none())
         }) {
             let mut operands = vec![recv];
             for a in args {
@@ -2165,7 +2192,10 @@ impl<'a> Builder<'a, '_> {
                 H::Array(
                     items
                         .iter()
-                        .map(|x| Ok(coerce(self.expr(x, scope)?, &element)))
+                        .map(|x| match folded(x, span, &element) {
+                            Some(x) => Ok(x),
+                            None => Ok(coerce(self.expr(x, scope)?, &element)),
+                        })
                         .collect::<Result<_>>()?,
                 )
             }
@@ -3118,7 +3148,16 @@ impl<'a> Builder<'a, '_> {
                 // `x op= v` reads `x` first and reports the operator at
                 // the target, as the evaluator does.
                 let old = self.place(target, name.span, &tys, &index, n);
-                let kind = self.binary(&op[..op.len() - 1], old, rhs, name.span)?;
+                let operator = &op[..op.len() - 1];
+                // The target has the type of the result. No type is
+                // recorded for the operator, which `binary` would read.
+                let kind = if self.is_quantity(&tys[n]) {
+                    let (old, rhs) = (self.magnitude(old), self.magnitude(rhs));
+                    let h = self.binary(operator, old, rhs, name.span)?;
+                    self.as_quantity(&tys[n], name.span, h)
+                } else {
+                    self.binary(operator, old, rhs, name.span)?
+                };
                 // The evaluator reports an overflow at the target's name.
                 let result = self.made(
                     name.span,
@@ -3351,6 +3390,13 @@ impl<'a> Builder<'a, '_> {
         let mut operands = vec![recv];
         for a in args {
             operands.push(self.expr(a, scope)?);
+        }
+        // The checker accepts a String or a Char as the fill.
+        if name.starts_with("pad_")
+            && let Some(fill) = operands.pop_if(|x| x.ty == IrTy::Char)
+        {
+            let text = H::Intrinsic(N::ValueText, vec![fill]);
+            operands.push(self.made(span, IrTy::String, text));
         }
         self.prelude_call(span, id, operands, scope).map(Ok)
     }

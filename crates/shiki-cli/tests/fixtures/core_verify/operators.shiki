@@ -1,0 +1,78 @@
+struct V2 { x: Int, y: Int }
+
+impl Add for V2 {
+  type Output = V2
+
+  fn add(self: Self, o: V2) -> V2 { V2 { x: self.x + o.x, y: self.y + o.y } }
+}
+
+impl Mul[Int] for V2 {
+  type Output = V2
+
+  fn mul(self: Self, k: Int) -> V2 { V2 { x: self.x * k, y: self.y * k } }
+}
+
+impl Mul[V2] for V2 {
+  type Output = V2
+
+  fn mul(self: Self, k: V2) -> V2 { V2 { x: self.x * k.x, y: self.y * k.y } }
+}
+
+impl Neg for V2 {
+  type Output = V2
+
+  fn neg(self: Self) -> V2 { V2 { x: 0 - self.x, y: 0 - self.y } }
+}
+
+impl Mul[V2] for Int {
+  type Output = V2
+
+  fn mul(self: Self, v: V2) -> V2 { v * self }
+}
+
+struct Holder { v: V2, vs: Array[V2] }
+
+fn sum[T: Add[Output = T]](xs: Array[T], zero: T) -> T {
+  let mut acc = zero
+  for x in xs { acc += x }
+  acc
+}
+
+fn flip[T: Neg[Output = T]](x: T) -> T { -x }
+
+fn main() effects { Console } {
+  let a = V2 { x: 1, y: 2 }
+  let mut v = a
+  v += a
+  v = v * 3
+  v *= a
+  println(v)
+  println(-v)
+  println(a * a)
+  println(a * 4)
+  println(5 * a)
+  let mut h = Holder { v: a, vs: [a, a] }
+  h.v += a
+  h.vs[1] = h.vs[1] * a
+  h.vs[0] = h.vs[0] + a
+  println(h)
+  println(sum([a, a, a], V2 { x: 0, y: 0 }))
+  println(sum([1, 2, 3], 0))
+  println(sum(["a", "b"], ""))
+  println(flip(a))
+  println(flip(2.5))
+  let mut s = "x"
+  s += "y"
+  let mut n = 5
+  n -= 2
+  n %= 7
+  println((s, n))
+  // `Int` also has an operator trait impl, which must not take these over.
+  let mut n = 3
+  n *= 2
+  n += 1
+  h.vs[n - 7].x *= 2
+  let mut ns = [n, 2]
+  ns[1] *= n
+  println((n, ns, h.vs[0], n * a))
+}

@@ -13,10 +13,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<super::Input> {
         bytes: bytes.strip_prefix(b"SHKC\x01").ok_or_else(invalid)?,
         depth: 0,
     };
-    let input = super::Input::deserialize(&mut r)?;
+    let mut input = super::Input::deserialize(&mut r)?;
     if !r.bytes.is_empty() {
         return Err(invalid());
     }
+    // Behind the self-hosted verifier, only the verifier of the host sees it.
+    super::compiler_host::test_fault("decoded-main-result", &mut input.core);
     Ok(input)
 }
 

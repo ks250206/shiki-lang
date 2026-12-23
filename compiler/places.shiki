@@ -15,6 +15,7 @@ import ast
 import ast.{ExprKind, Span, Statement, Syntax}
 import infer
 import lexer
+import origin
 import resolve
 import types.{Ty}
 
@@ -136,7 +137,7 @@ fn update_or(input: Input, arena: Array[ast.Expr], c: Array[Int], prefix: String
   out + map + ".__seed(" + key + ", " + value + ").update(" + key + ", " + source(input, arena[c[3]].span) + ") })"
 }
 
-fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: String) -> String {
+fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: String, on: Bool) -> String {
   let arena = md.program.arena
   let mut sites: Array[(Int, Int, Int)] = []
   for (i, e) in arena.iter().enumerate() {
@@ -152,7 +153,7 @@ fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: S
     }
   }
   if sites.is_empty() {
-    return text
+    return origin.copied(on, 0, text)
   }
   let mut tables: Map[Int, Ty] = Map.new()
   for (at, t) in checked.types {
@@ -160,7 +161,7 @@ fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: S
   }
   let l = lexer.lex(text)
   let dots = l.tokens.iter().filter(fn(t: lexer.Token) { t.kind == lexer.Kind.DotEq }).map(fn(t: lexer.Token) { Span { start: t.start, end: t.end } }).collect()
-  let mut input = arguments.input(l)
+  let mut input = arguments.input(l, on)
   // Inner sites first, so that an outer one includes their translations.
   for (end, start, i) in sites.sorted() {
     let e = arena[i]
@@ -170,20 +171,21 @@ fn translate(text: String, md: resolve.Module, checked: infer.Checked, prefix: S
     }
     if let Some(code) = code { input = arguments.replace(input, Span { start: -start, end }, code) }
   }
-  if input.edits.is_empty() { text } else { arguments.render(input, 0, text.byte_len()) }
+  arguments.render(input, 0, text.byte_len())
 }
 
-// `checked` must describe exactly these sources. Its types decide which
+// The rewritten modules with the marks of `origin`. `checked` must describe
+// exactly these sources. Its types decide which
 // places name a Map: the source need not mention the type.
-pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
-  let mut out = sources
+pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+  let mut out = sources.iter().map(fn(s: (String, String)) { (s.0, origin.copied(origin.markable(s.1), 0, s.1)) }).collect()
   let mut prefix = "__shikiMap"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
   for md in checked.g.modules {
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, checked, prefix))
+        out[i] = (key, translate(text, md, checked, prefix, origin.markable(text)))
         break
       }
     }

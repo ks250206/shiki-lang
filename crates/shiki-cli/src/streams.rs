@@ -1,6 +1,7 @@
 //! Host lowering for ADR 0325. Keep the stage-0 syntax and checker intact.
 //! A suspended producer has a program counter and its live local bindings.
 //! Construction, resume and cleanup retain the producer's effect row.
+use crate::origin::{self, Origin};
 use shiki_syntax::{
     Diagnostic, Expr, ExprKind as E, Fallible, Function, Kind, Literal, Span, Statement, Type,
 };
@@ -27,6 +28,21 @@ fn ty(t: &Type) -> Fallible<String> {
 }
 fn text(src: &str, s: Span) -> &str {
     &src[s.start..s.end]
+}
+// Copied text and renamed bindings keep the place where they were written.
+fn copied(src: &str, start: usize, end: usize) -> String {
+    if origin::markable(src) {
+        origin::copied(src, start..end)
+    } else {
+        src[start..end].to_owned()
+    }
+}
+fn renamed(src: &str, s: Span, name: &str) -> String {
+    if origin::markable(src) {
+        origin::renamed(s.start..s.end, name)
+    } else {
+        name.to_owned()
+    }
 }
 // A binding becomes visible after its initializer, up to the end of its block.
 #[derive(Default)]
@@ -296,7 +312,7 @@ impl Producer {
             if !*mutable && !spans_segments {
                 continue;
             }
-            let v = text(src, value.span);
+            let v = copied(src, value.span.start, value.span.end);
             let t = if let Some(t) = annotation {
                 ty(t)?
             } else {
@@ -363,18 +379,18 @@ impl Producer {
                     continue;
                 }
                 if let Some((span, access)) = reads.get(&n.span.start) {
-                    out += &src[pos..span.start];
-                    out += access;
+                    out += &copied(src, pos, span.start);
+                    out += &renamed(src, *span, access);
                     pos = span.end;
                 } else if let Some(id) = scopes.resolve(&n.text, n.span.start)
                     && let Some(alias) = names.get(&id)
                 {
-                    out += &src[pos..n.span.start];
-                    out += alias;
+                    out += &copied(src, pos, n.span.start);
+                    out += &renamed(src, n.span, alias);
                     pos = n.span.end;
                 }
             }
-            out += &src[pos..b];
+            out += &copied(src, pos, b);
             out
         };
         let mut iteration = String::new();
@@ -563,9 +579,9 @@ fn zzclose{n}(zzframe: ZzFrame{n}){effects} {{ {load} {restore} {cleanup} }}
     }
 }
 
-pub fn lower(src: &mut String) -> Fallible<()> {
+pub fn lower(src: &mut String) -> Fallible<Origin> {
     if !src.contains("generator") {
-        return Ok(());
+        return Ok(Origin::same(src));
     }
     let tokens = shiki_syntax::lex(src)?
         .into_iter()
@@ -587,7 +603,7 @@ pub fn lower(src: &mut String) -> Fallible<()> {
         }
     }
     if starts.is_empty() {
-        return Ok(());
+        return Ok(Origin::same(src));
     }
     let program = shiki_syntax::parse_syntax(&input)?;
     let mut scopes = Scopes::default();
@@ -662,7 +678,7 @@ pub fn lower(src: &mut String) -> Fallible<()> {
         defs.insert(f.name.text.clone(), def);
     }
     if defs.is_empty() {
-        return Ok(());
+        return Ok(Origin::same(src));
     }
     // A frame is an implementation detail. Only a lexical cursor may own it.
     // Reject unbound constructor calls and references to the generated symbols.
@@ -851,7 +867,7 @@ pub fn lower(src: &mut String) -> Fallible<()> {
         }
         let close =
             format!("if {active} {{ {active} = false; zzclose{n}({state}); {state}.pc = -1 }}");
-        let constructor = text(src, call);
+        let constructor = copied(src, call.start, call.end);
         let init = if args.is_empty() {
             format!("let mut {state} = {constructor}")
         } else {
@@ -864,7 +880,7 @@ pub fn lower(src: &mut String) -> Fallible<()> {
             let (whole, pattern, body) = loops[&at];
             edits.push((whole.start,body.start+1,format!(
                 "{{ {setup} defer {{ {close} }}; loop {{ let zzhead = {step}; if zzhead.is_none() {{ break }}; let {} = zzhead.unwrap();",
-                text(src,pattern))));
+                copied(src, pattern.start, pattern.end))));
             edits.push((body.end, body.end, " }".into()));
         };
         let Some(binding) = binding else {
@@ -962,13 +978,10 @@ pub fn lower(src: &mut String) -> Fallible<()> {
         }
     }
     edits.sort_by_key(|e| e.0);
-    let mut limit = src.len();
-    for (a, b, replacement) in edits.into_iter().rev() {
-        if b > limit {
-            return Err(error(Span::default(), "overlapping stream scopes"));
-        }
-        src.replace_range(a..b, &replacement);
-        limit = a;
+    if edits.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(error(Span::default(), "overlapping stream scopes"));
     }
-    Ok(())
+    let (out, origin) = origin::apply(src, &edits);
+    *src = out;
+    Ok(origin)
 }

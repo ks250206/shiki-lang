@@ -10,6 +10,8 @@ module sourcemap
 // astral characters all map to the column a browser shows.
 
 import ir
+import lexer
+import resolve
 
 const DIGITS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -249,4 +251,48 @@ pub fn render(files: Array[Source], file: String, prefix: Int, positions: Array[
 
 @test fn quotes_like_serde_json() {
   assert quote("a\"\\\n\u{1}\u{7f}é\u{2028}") == "\"a\\\"\\\\\\n\\u0001\u{7f}é\\u2028\""
+}
+
+// The directory of `path`, with its trailing separator.
+pub fn parent(path: String) -> String {
+  let parts = path.replace("\\", "/").split("/")
+  let mut root = ""
+  for i in 0..<parts.len() - 1 { root += parts[i] + "/" }
+  root
+}
+
+// The line and column of a byte offset, both from 1 as in the host.
+fn line_column(text: String, offset: Int) -> (Int, Int) {
+  let mut line = 1
+  let mut column = 1
+  let mut byte = 0
+  let mut cr = false
+  for c in text.chars() {
+    if byte >= offset { break }
+    byte += utf8_len(c)
+    if c == '\n' || c == '\r' { if !cr || c != '\n' { line += 1 }
+      column = 1
+    } else { column += 1 }
+    cr = c == '\r'
+  }
+  (line, column)
+}
+
+// Every command names the place of an error as the host does:
+// `file:line:column: error[code]: message`, or the same in JSON.
+pub fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
+  let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
+  let base = parent(entry)
+  let path = if d.at.file == 0 { entry } else if name.starts_with("/") || name.starts_with("<") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
+  let (line, col) = line_column(source, d.at.start)
+  if !json {
+    return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
+  }
+  let (end, last) = line_column(source, d.at.end)
+  "{\"code\":" + quote(d.code) + ",\"column\":" + col.to_string() + ",\"endColumn\":" + last.to_string() + ",\"endLine\":" + end.to_string() + ",\"line\":" + line.to_string() + ",\"message\":" + quote(d.message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + d.at.end.to_string() + ",\"file\":" + quote(path) + ",\"startByte\":" + d.at.start.to_string() + "},\"suggestedFixes\":[]}"
+}
+
+// A syntax error of file `file`, before any module graph exists.
+pub fn syntax(d: lexer.Diagnostic, file: Int, files: Array[(String, String)], entry: String) -> String {
+  diagnostic(resolve.problem(d.code, resolve.Loc { file, start: d.start, end: d.end }, d.message), files, entry, false)
 }

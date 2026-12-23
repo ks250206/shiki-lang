@@ -1,0 +1,29 @@
+// `try_from` of a type without an invariant is an ordinary function. It can
+// have other parameters than the type has fields.
+struct Options { now: Int, leeway: Int, strict: Bool, name: Option[String] }
+
+impl Options {
+  pub fn try_from(now: Int, leeway: Int) -> Result[Options, String] {
+    if leeway < 0 {
+      return Err("negative leeway")
+    }
+    Ok(Options { now: now, leeway: leeway, strict: false, name: None })
+  }
+}
+
+struct Span {
+  start: Int,
+  end: Int,
+  invariant start <= end
+}
+
+fn strict(o: Options) -> Options { Options { strict: true, ..o } }
+
+fn main() effects { Console } {
+  println(Options.try_from(1, -1))
+  println(Options.try_from(1, 2))
+  println(strict(Options { now: 3, leeway: 4, strict: false, name: Some("n") }))
+  println(Span { start: 1, end: 2 })
+  println(Span.try_from(1, 2))
+  println(Span.try_from(2, 1))
+}

@@ -1,0 +1,14 @@
+fn warm(t: Quantity[F64, Kelvin]) -> Bool { t > Quantity[F64, Celsius](10.0) }
+
+fn main() effects { Console } {
+  let t = Quantity[F64, Celsius](20.0)
+  println(t)
+  println(Quantity[F64, Fahrenheit](50.0))
+  println(Quantity[F64, DeltaCelsius](5.0))
+  let k: Quantity[F64, Kelvin] = Quantity[F64, Celsius](25.0)
+  println(k)
+  println(warm(t))
+  println(k + Quantity[F64, DeltaKelvin](1.0))
+  println(Quantity[F64, Hertz](2.0))
+  println(Quantity[F64, Kilo[Hz]](2.0))
+}

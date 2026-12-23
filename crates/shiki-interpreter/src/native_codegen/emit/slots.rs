@@ -1065,7 +1065,8 @@ fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
         unreachable!("checked record")
     };
     if (matches!(name, "WgMap" | "WgSet" | "WgDeque" | "WgU64") && fields.len() == 1
-        || name == "WgKeyHeap" && fields.len() == 3)
+        || name == "WgKeyHeap" && fields.len() == 3
+        || name == "WgIter")
         && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))
     {
         data.push(b'@');

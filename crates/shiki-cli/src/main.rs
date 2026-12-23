@@ -410,6 +410,8 @@ fn broken_pipe(message: &str) -> bool {
 }
 
 mod host_source;
+mod origin;
+use origin::Origin;
 static NO_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
@@ -1610,7 +1612,7 @@ fn frame_location(
         .map_or((path, source), |(p, s)| (p.as_str(), s.as_str()));
     let fmod = bundled_module(fpath, fsource).map(|m| format!("<{m}>"));
     let display_path = fmod.unwrap_or_else(|| fpath.to_owned());
-    let (line, col) = line_column(fsource, span.start);
+    let (line, col) = host_source::location(fpath, fsource, span);
     (display_path, line, col)
 }
 
@@ -1679,6 +1681,18 @@ fn report_inner(
     mut d: Diagnostic,
     json: bool,
 ) -> ExitCode {
+    // Report the text and location the user wrote, not those of a module
+    // that a host pass rewrote for the seed (ADR 0321).
+    let generated = lines.text;
+    let written = host_source::written(path, generated, d.span);
+    let mapped;
+    let lines = if let Some((text, span)) = &written {
+        d.span = *span;
+        mapped = Lines::new(text);
+        &mapped
+    } else {
+        lines
+    };
     let source = lines.text;
     // A bundled standard module is named as such, not by a path under
     // src/ that does not exist (#250).
@@ -1693,7 +1707,7 @@ fn report_inner(
     }
     if json {
         let mut value = located_json_in(path, lines, &d);
-        attach_backtrace_json(&mut value, path, source, sources, &d);
+        attach_backtrace_json(&mut value, path, generated, sources, &d);
         eprintln!("{value}");
     } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
         // A manifest, lock, policy or directory: no source position. Nor
@@ -1708,7 +1722,7 @@ fn report_inner(
             d.message,
             excerpt_in(lines, d.span)
         );
-        print_backtrace_text(path, source, sources, &d);
+        print_backtrace_text(path, generated, sources, &d);
     }
     ExitCode::FAILURE
 }
@@ -2192,21 +2206,36 @@ fn open_project(
 // Resolve the exact Stage 2 snapshot before any byte-changing host pass.
 // Entry points and imported modules must go through the same sequence.
 fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
+    let written = source.clone();
+    let mut place = Origin::same(source);
+    let result = adapt_text(path, source, &mut place);
+    host_source::record(&path.display().to_string(), source, written, place);
+    result
+}
+
+// `place` follows the text, also when a later pass fails.
+fn adapt_text(path: &Path, source: &mut String, place: &mut Origin) -> Fallible<()> {
     let trace = NO_DBG.get() != Some(&true);
     let original = (trace && source.contains("dbg")).then(|| source.clone());
     #[cfg(not(target_family = "wasm"))]
     {
-        *source = shiki_compiler::compiler_host::host_source(std::mem::take(source));
+        let (text, passes) = shiki_compiler::compiler_host::host_origin(source);
+        *place =
+            Origin::parse(&passes, &text, source).unwrap_or_else(|| Origin::between(&text, source));
+        *source = text;
     }
-    builtin_args::translate(source)?;
-    *source = host_source::prepare_translated(
+    *place = builtin_args::translate(source)?.after(place);
+    let (text, pass) = host_source::prepare_translated(
         &path.display().to_string(),
         std::mem::take(source),
         trace,
         original.as_deref(),
     );
+    *source = text;
+    *place = pass.after(place);
     // Keep the translated text available for diagnostics if a cursor is invalid.
-    streams::lower(source)
+    *place = streams::lower(source)?.after(place);
+    Ok(())
 }
 
 // Keep the text the caller supplied separate from the seed's rewritten
@@ -2307,12 +2336,18 @@ fn load_snapshot(
     // for the frozen parser only, using the same lexer as Stage 2.
     #[cfg(not(target_family = "wasm"))]
     if frontend::primary() == "stage0" {
-        for (_, text) in &inputs {
+        for (file, (_, text)) in inputs.iter().enumerate() {
             if text.contains("f\"")
                 && shiki_syntax::parse_syntax(text).is_err()
                 && let Some(cmd) = backend::source_emitter("emit-library-source")?
             {
-                let translated = backend::emit_snapshot(cmd, text)?;
+                let translated = backend::emit_snapshot(cmd, text).map_err(|mut d| {
+                    // Only the entry is among the sources by now.
+                    if file > 0 {
+                        d.span = Span::default();
+                    }
+                    d
+                })?;
                 shiki_compiler::compiler_host::register_source(text.clone(), translated);
             }
         }
@@ -2369,8 +2404,8 @@ fn load_snapshot(
                 if let Some(r) = report.as_deref_mut() {
                     r.modules.push(module.into());
                 }
-                sources.push((format!("<{module}>"), prelude::SOURCE.into()));
-                return Ok(prelude::SOURCE.into());
+                sources.push((format!("<{module}>"), prelude::stage0().into()));
+                return Ok(prelude::stage0().into());
             }
             let path = project.module_file(package, module);
             let mut content = if let Some(&index) = modules.get(&(package, module.to_owned())) {
@@ -2579,6 +2614,10 @@ fn execute(
         return Ok(status);
     }
     if let Some(d) = diagnostics.bindings.into_iter().next() {
+        // Stage 2 located this error in the text before any host rewrite.
+        for (file, (_, text)) in sources.iter_mut().zip(diagnostics.original) {
+            file.1 = text;
+        }
         return Err(d);
     }
     let mut program = result?;
@@ -2597,6 +2636,18 @@ fn execute(
     if cmd != "profile" {
         pipeline::trace_sources(sources);
     }
+    // The direct emitters read the original text, where the frozen frontend
+    // can need a rewrite. The places they report are in the former.
+    #[cfg(not(target_family = "wasm"))]
+    let emitted = |d: Diagnostic| -> Fallible<ExitCode> {
+        let file = d.span.file;
+        match diagnostics.original.get(file) {
+            Some(written) if sources.get(file).is_none_or(|s| s.1 != written.1) => {
+                Ok(report_with_sources(&diagnostics.original, d, json))
+            }
+            _ => Err(standard_caller(&program, sources, located(d))),
+        }
+    };
     #[cfg(not(target_family = "wasm"))]
     let loaded = allocations::Sample::now();
     // Diagnose command-only effects before the frozen seed tries to resolve
@@ -2732,6 +2783,8 @@ fn execute(
                 )
             });
         let numeric = has_numeric_imports() || packed_lanes;
+        // Another emitter would only hide a compiler bug in this one.
+        let bug = |d: &Diagnostic| d.code == shiki_interpreter::ir::INTERNAL;
         let bytes = if packed_lanes
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy
@@ -2741,10 +2794,21 @@ fn execute(
                     pipeline::enter_direct(cmd, "wasm-gc");
                     bytes
                 }
-                Err(e) => pipeline::try_wasmgc(cmd, &checked, false).map_err(|second| {
-                    pipeline::unsupported_twice(cmd, "wasm-gc", &e, &second);
-                    located(e)
-                })?,
+                Err(e) if bug(&e) => {
+                    pipeline::unsupported(cmd, "wasm-gc", &e);
+                    return emitted(e);
+                }
+                Err(e) => match pipeline::try_wasmgc(cmd, &checked, false) {
+                    Ok(bytes) => bytes,
+                    Err(second) => {
+                        pipeline::unsupported_twice(cmd, "wasm-gc", &e, &second);
+                        return if bug(&second) {
+                            Err(located(second))
+                        } else {
+                            emitted(e)
+                        };
+                    }
+                },
             }
         } else if numeric
             && bindings.is_none()
@@ -2752,6 +2816,10 @@ fn execute(
         {
             match pipeline::try_wasmgc(cmd, &checked, false) {
                 Ok(bytes) => bytes,
+                Err(d) if bug(&d) => {
+                    pipeline::unsupported(cmd, "wasm-gc", &d);
+                    return Err(located(d));
+                }
                 Err(first) => {
                     match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
                         Ok(bytes) => {
@@ -2760,7 +2828,7 @@ fn execute(
                         }
                         Err(e) => {
                             pipeline::unsupported_twice(cmd, "wasm-gc", &first, &e);
-                            return Err(located(e));
+                            return emitted(e);
                         }
                     }
                 }
@@ -2805,7 +2873,10 @@ fn execute(
                     shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
                 )
             })) {
-        Some(backend::numeric_core(&diagnostics.original, &diagnostics.modules).map_err(located)?)
+        match backend::numeric_core(&diagnostics.original, &diagnostics.modules) {
+            Ok(package) => Some(package),
+            Err(d) => return emitted(d),
+        }
     } else {
         None
     };
@@ -2814,7 +2885,7 @@ fn execute(
         let config = shiki_interpreter::ir::opt::OptConfig::from_env()
             .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
         let verified = shiki_interpreter::ir::opt::verify_native(&mut package.core, &config)
-            .map_err(|_| Diagnostic::new("SHK-B001", Span::default(), "invalid numeric Core"))?;
+            .map_err(|errors| shiki_interpreter::ir::internal(&errors))?;
         (Some(verified), package.sources.as_slice())
     } else {
         (None, sources.as_slice())
@@ -2918,7 +2989,7 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         if let Some(verified) = &specialized {
             let vm = shiki_interpreter::ir::compile(verified)
-                .map_err(|u| Diagnostic::new("SHK-B001", u.span, u.feature))?;
+                .map_err(|u| u.diagnostic(str::to_owned))?;
             let main = vm
                 .function("main")
                 .or_else(|| vm.function("@::main"))
@@ -2961,11 +3032,7 @@ fn execute(
             }
             let program =
                 shiki_interpreter::ir::lower_reachable(&checked, &["main"]).map_err(|u| {
-                    located(Diagnostic::new(
-                        "SHK-B001",
-                        u.span,
-                        format!("unsupported GPU Core {}", u.feature),
-                    ))
+                    located(u.diagnostic(|feature| format!("unsupported GPU Core {feature}")))
                 })?;
             let destination = if cmd == "build" {
                 Some(match output {
@@ -3026,8 +3093,18 @@ fn execute(
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
             if let Some(inputs) = diagnostics.library {
-                return interop::component(&inputs, &named, target.unwrap(), output, json)
-                    .map(|_| ExitCode::SUCCESS);
+                return match interop::component(&inputs, &named, target.unwrap(), output, json) {
+                    Ok(()) => Ok(ExitCode::SUCCESS),
+                    // The snapshot has the modules in the order of `inputs`.
+                    Err(mut d) => {
+                        let text = inputs.get(d.span.file).map(|i| &i.1);
+                        match sources.iter().position(|s| Some(&s.1) == text) {
+                            Some(file) => d.span.file = file,
+                            None => d.span = Span::default(),
+                        }
+                        Err(d)
+                    }
+                };
             }
             return interop::build(
                 &program,
@@ -3156,17 +3233,31 @@ fn execute(
             } else if explain && result.is_ok() {
                 explain_wasm(&checked, sources, true, json);
             }
+            // The frontend accepted this program, so an error of the emitter's
+            // own checker means that the emitter does not support it.
+            let refused = |d: &Diagnostic| {
+                d.code == "SHK-B001"
+                    || matches!(backend, "wasm" | "wasip2")
+                        && ["SHK-E", "SHK-M", "SHK-N", "SHK-P", "SHK-T"]
+                            .iter()
+                            .any(|kind| d.code.starts_with(kind))
+            };
             if backend == "wasip2"
                 && let Err(d) = &result
-                && d.code == "SHK-B001"
+                && (refused(d) || d.code == shiki_interpreter::ir::INTERNAL)
             {
                 pipeline::wasip2_unsupported(cmd, d);
             }
             let object = pipeline::native_object(output);
             if !matches!(backend, "native" | "wasm")
-                || !matches!(&result, Err(d) if d.code == "SHK-B001")
+                || !matches!(&result, Err(d) if refused(d))
                 || (object && !native)
             {
+                if matches!(backend, "wasm" | "wasip2")
+                    && let Err(d) = result
+                {
+                    return emitted(d);
+                }
                 return result
                     .map(ExitCode::from)
                     .map_err(|d| standard_caller(&program, sources, located(d)));
@@ -3399,20 +3490,25 @@ fn dump_core_ir(
     };
     let lowered = match ir::lower_checked_to_core(checked) {
         Ok(core) => core,
-        Err(u) => return refuse(u.span, format!("unsupported {}", u.feature)),
+        Err(u) => {
+            if let Some(d) = u.internal() {
+                return Ok(report_with_sources(sources, located(d), json));
+            }
+            return refuse(u.span, format!("unsupported {}", u.feature));
+        }
     };
     let verified = match ir::verify(&lowered) {
         Ok(v) => v,
         Err(violations) => {
-            let v = &violations[0];
-            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+            let d = ir::internal(&violations);
+            return Ok(report_with_sources(sources, located(d), json));
         }
     };
     let (core, _) = match ir::opt::optimize(&verified, &opt_config) {
         Ok(out) => out,
         Err(violations) => {
-            let v = &violations[0];
-            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+            let d = ir::internal(&violations);
+            return Ok(report_with_sources(sources, located(d), json));
         }
     };
     let text = ir::dump_core(&core);

@@ -1,0 +1,84 @@
+// Int and U64 share one Core type. The source type selects the impl.
+enum E { Signed, Unsigned }
+
+impl From[Int] for E {
+  fn from(x: Int) -> E { Signed }
+}
+
+impl From[U64] for E {
+  fn from(x: U64) -> E { Unsigned }
+}
+
+fn bits() -> Result[Int, U64] { Err(1.0.to_bits()) }
+
+fn int() -> Result[Int, Int] { Err(1) }
+
+fn from_bits() -> Result[Int, E] { Ok(bits()?) }
+
+fn from_int() -> Result[Int, E] { Ok(int()?) }
+
+fn generic[T](r: Result[T, U64]) -> Result[T, E] { Ok(r?) }
+
+struct V { x: Int }
+
+impl Add for V {
+  type Output = Array[Int]
+  fn add(self: V, o: V) -> Array[Int] { [self.x, o.x] }
+}
+
+impl Add[Int] for V {
+  type Output = String
+  fn add(self: V, o: Int) -> String { "int" }
+}
+
+impl Add[U64] for V {
+  type Output = String
+  fn add(self: V, o: U64) -> String { "u64" }
+}
+
+impl Mul[Array[Int]] for V {
+  type Output = Array[Int]
+  fn mul(self: V, o: Array[Int]) -> Array[Int] { o.push(self.x) }
+}
+
+impl Neg for V {
+  type Output = Array[Int]
+  fn neg(self: V) -> Array[Int] { [-self.x] }
+}
+
+struct Pair[T] { a: T }
+
+impl[T] Add[Pair[T]] for Pair[T] {
+  type Output = Array[T]
+  fn add(self: Pair[T], o: Pair[T]) -> Array[T] { [self.a, o.a] }
+}
+
+struct Sum { total: Array[Int] }
+
+impl Add[Int] for Sum {
+  type Output = Sum
+  fn add(self: Sum, o: Int) -> Sum { Sum { total: self.total.push(o) } }
+}
+
+impl Add[U64] for Sum {
+  type Output = Sum
+  fn add(self: Sum, o: U64) -> Sum { Sum { total: self.total.push(-1) } }
+}
+
+fn main() effects { Console } {
+  println((from_bits(), from_int(), generic(bits())))
+  let convert = fn(r: Result[Int, U64]) -> Result[Int, E] { Ok(r? + 1) }
+  println((convert(Ok(1)), convert(bits())))
+  let v = V { x: 1 }
+  println(v + V { x: 2 })
+  println(v + 1)
+  println(v + 1.0.to_bits())
+  println(v * [3, 4])
+  println(-v)
+  println(Pair { a: 2.0.to_bits() } + Pair { a: 0.0.to_bits() })
+  println(Pair { a: "x" } + Pair { a: "y" })
+  let mut s = Sum { total: [] }
+  s += 1
+  s += 1.0.to_bits()
+  println(s)
+}

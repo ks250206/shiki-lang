@@ -62,8 +62,8 @@ pub fn fold_constants(program: &mut Program<core::Function>) -> bool {
 }
 
 /// Run Sparse Conditional Constant Propagation (SCCP) on a single Core
-/// function. Never deletes definitions or blocks, preserving dense `ValueId`
-/// and `BlockId` numbering directly.
+/// function. Deletes no definitions or blocks, preserving dense `ValueId` and
+/// `BlockId` numbering directly, unless it cuts off the end of a cleanup.
 pub fn fold_function_constants(function: &mut core::Function) -> bool {
     fold(function, false)
 }
@@ -266,8 +266,28 @@ pub(super) fn fold(function: &mut core::Function, preserve_assertions: bool) -> 
             changed = true;
         }
     }
-
+    if changed && stranded(function) {
+        super::dce::eliminate_function_unreachable_blocks(function);
+    }
     changed
+}
+
+/// Whether no path reaches a `resume`: a cleanup such as
+/// `defer { while true {} }` never ends. Core has no such block
+/// (`ResumeOutsideHandler`), so it cannot wait for the pass that removes the
+/// others.
+fn stranded(function: &core::Function) -> bool {
+    let resumes = |b: &BasicBlock| {
+        b.terminator
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, Exit::Resume))
+    };
+    function.blocks.iter().any(resumes)
+        && function
+            .blocks
+            .iter()
+            .zip(super::dce::reachable_blocks(function))
+            .any(|(b, live)| !live && resumes(b))
 }
 
 fn eval_op(op: &Op, state: &[Lattice], shapes: &[DefShape]) -> Lattice {

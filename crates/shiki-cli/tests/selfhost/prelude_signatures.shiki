@@ -1,0 +1,161 @@
+module driver
+
+// Issue #656. The checker reads a builtin method's type from
+// compiler/signatures.shiki, and lowering calls a function of
+// ir/prelude.shiki or an intrinsic. Report how each method is lowered and
+// every pair that disagrees. PRELUDE is appended by selfhost_core_verify.rs.
+
+import infer
+import ir
+import lower
+import resolve
+import types
+import types.{Ty, Row}
+
+// Signatures which infer.shiki gives a method besides its table entry.
+fn extra() -> Array[(String, String, String)] {
+  [
+    ("collect", "Iterator[Option[T]]", "fn() -> Option[Array[T]]"),
+    ("collect", "Iterator[Result[T, E]]", "fn() -> Result[Array[T], E]"),
+    ("flat_map", "Iterator[T]", "fn(fn(T) -> Array[U]) -> Iterator[U]"),
+    ("pad_start", "String", "fn(Int, Char) -> String"),
+    ("pad_end", "String", "fn(Int, Char) -> String"),
+  ]
+}
+
+// The builtin head that a struct of the prelude stands for.
+fn head(t: Ty) -> String {
+  match t {
+    Ty.TyNamed(name, _) => match name {
+      "<prelude>.WgIter" => "Iterator",
+      "<prelude>.WgKeyHeap" => "BinaryHeap",
+      _ if name.starts_with("<prelude>.Wg") => name[12..<name.len()],
+      _ => name,
+    },
+    _ => types.head(t),
+  }
+}
+
+// Each type parameter of the prelude function stands for one parameter of the
+// signature, or for the element type of a signature like `Array[Int].sorted`.
+// No two parameters stand for the same one, and the same holds for rows.
+struct Names { types: Map[String, String], rows: Map[String, String] }
+
+fn pair(known: Map[String, String], p: String, s: String) -> Option[Map[String, String]] {
+  match known.get(p) {
+    Some(t) => if t == s { Some(known) } else { None },
+    None => if known.entries().any(fn(e: (String, String)) { e.1 == s }) { None } else { Some(known.insert(p, s)) },
+  }
+}
+
+fn same_row(p: Row, s: Row, names: Names) -> Option[Names] {
+  if Set.from(p.labels) != Set.from(s.labels) {
+    return None
+  }
+  match (p.tail, s.tail) {
+    (None, None) => Some(names),
+    (Some(a), Some(b)) => Some(Names { rows: pair(names.rows, a, b)?, ..names }),
+    _ => None,
+  }
+}
+
+fn same(p: Ty, s: Ty, names: Names) -> Option[Names] {
+  match (p, s) {
+    (Ty.TyParam(a), _) => return Some(Names { types: pair(names.types, a, types.show(s))?, ..names }),
+    (_, Ty.TyParam(_)) => return None,
+    (Ty.TyFn(ps, pr, pe), Ty.TyFn(ss, sr, se)) => {
+      if ps.len() != ss.len() {
+        return None
+      }
+      let mut names = same_row(pe, se, names)?
+      for i in 0..<ps.len() { names = same(ps[i], ss[i], names)? }
+      return same(pr, sr, names)
+    },
+    _ => (),
+  }
+  let a = types.parts(p)
+  let b = types.parts(s)
+  if head(p) != head(s) || a.len() != b.len() || a.is_empty() && p != s && !types.show(p).starts_with("<prelude>.") {
+    return None
+  }
+  let mut names = names
+  for i in 0..<a.len() { names = same(a[i], b[i], names)? }
+  Some(names)
+}
+
+fn prelude_type(f: resolve.FnSig) -> Ty {
+  // `WgOr[T]` traps in the caller.
+  let result = match f.result { Ty.TyNamed("<prelude>.WgOr", args) => args[0], t => t }
+  Ty.TyFn(f.params, result, f.row)
+}
+
+fn core(t: Ty) -> ir.Ty {
+  match t {
+    Ty.TyInt => ir.Ty.Int,
+    Ty.TyF64 => ir.Ty.F64,
+    Ty.TyBool => ir.Ty.Bool,
+    Ty.TyString => ir.Ty.String,
+    Ty.TyChar => ir.Ty.Char,
+    _ => ir.Ty.Unit,
+  }
+}
+
+fn main() effects { Console } {
+  let source = PRELUDE
+  let modules = match resolve.load([("@", "fn main() {}\n"), ("<prelude>", source)]) {
+    Ok(ms) => ms,
+    Err(d) => {
+      println("! " + d.message)
+      return
+    },
+  }
+  let g = match resolve.globals(modules) {
+    Ok(g) => g,
+    Err(d) => {
+      println("! " + d.message)
+      return
+    },
+  }
+  let mut methods: Array[(String, Ty, Ty)] = []
+  for (name, entries) in g.builtins.entries() {
+    for b in entries { methods = methods.push((name, b.receiver, b.signature)) }
+  }
+  for (name, receiver, signature) in extra() { methods = methods.push((name, types.parse(receiver), types.parse(signature))) }
+  for (name, receiver, signature) in methods {
+    let (ps, result, row) = match infer.eager_signature(receiver, name, signature) {
+      Ty.TyFn(ps, r, row) => (ps, r, row),
+      _ => {
+        println("! " + types.show(receiver) + "." + name + " is not a function")
+        continue
+      },
+    }
+    // Two entries may differ in their parameters only.
+    let label = types.show(receiver) + "." + name + ": " + types.show(Ty.TyFn(ps, result, row))
+    let base = lower.prelude_method(receiver, name)
+    let args = [receiver].concat(ps)
+    let target = lower.overload(base, args, result)
+    if let Some(f) = g.functions.get("<prelude>." + target) {
+      let wanted = Ty.TyFn(lower.prelude_arguments(target, args), result, row)
+      if same(prelude_type(f), wanted, Names { types: Map.new(), rows: Map.new() }).is_none() { println("mismatch " + label + ", " + target + ": " + types.show(prelude_type(f))) }
+      println("prelude " + label)
+      continue
+    }
+    // The base function has another signature, so it must not be called.
+    if base != target {
+      println("missing " + label + ", " + target)
+      continue
+    }
+    // A method of a scalar can also be an intrinsic of the same name.
+    let intrinsic = types.show(receiver).to_lower() + "." + name
+    if let Some((params, _, _)) = ir.intrinsic(intrinsic) {
+      if lower.yields(intrinsic, core(result)) {
+        if params != args.iter().map(fn(t: Ty) { types.show(t) }).collect() { println("mismatch " + label + ", intrinsic " + intrinsic + ": " + params.join(", ")) }
+        // Core gives an intrinsic no effects at all.
+        if !types.is_empty_row(row) { println("mismatch " + label + ", intrinsic " + intrinsic + " has no effects") }
+        println("intrinsic " + label)
+        continue
+      }
+    }
+    println("absent " + types.head(receiver) + "." + name + "\t" + label)
+  }
+}

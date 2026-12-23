@@ -241,6 +241,13 @@ static int show(Sink *file, Slot root) {
       continue;
     }
     if (v.kind == RECORD && v.owner->descriptor) {
+      // A generator's state and the thunks of a pipeline are not data.
+      if (!strcmp(v.owner->descriptor, "@WgIter")) {
+        put_string("<iterator>", file);
+        if (!top) break;
+        --top;
+        continue;
+      }
       const char *queue = queue_name(v.owner->descriptor);
       if (queue) {
         Slot items = logical_field(v, v.u.len - 1);

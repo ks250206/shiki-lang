@@ -15,6 +15,16 @@ pub const SOURCE: &str = concat!(
     include_str!("parallel.shiki")
 );
 
+/// The prelude as the frozen seed lowers it. The seed has no effect rows, and
+/// it runs programs with effectful callbacks in the evaluator. Blanks keep the
+/// byte offsets of trap sites equal to those of `SOURCE`.
+pub fn stage0() -> &'static str {
+    const ROW: &str = "effects { | e }";
+    static TEXT: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| SOURCE.replace(ROW, &" ".repeat(ROW.len())));
+    &TEXT
+}
+
 /// The host needs only the parallel functions for ordinary Core programs.
 pub const PARALLEL: &str = concat!(
     "module std.wasmgc_prelude\n",

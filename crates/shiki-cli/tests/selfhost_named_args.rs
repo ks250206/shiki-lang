@@ -266,7 +266,11 @@ fn named_and_default_arguments() {
                     .replace("size()", "size(1)");
                 fs::write(&src, positional).unwrap();
                 let baseline = cli(&["run", "main.shiki", "--target", target]);
-                assert_eq!(baseline.stderr, error.as_bytes());
+                let baseline = String::from_utf8(baseline.stderr).unwrap();
+                // The same refusal, at the `unwrap` that each program wrote.
+                let named = error.strip_prefix("main.shiki:8:70: ");
+                assert!(named.is_some(), "{error}");
+                assert_eq!(baseline.strip_prefix("main.shiki:8:56: "), named);
                 fs::write(&src, program).unwrap();
                 continue;
             }

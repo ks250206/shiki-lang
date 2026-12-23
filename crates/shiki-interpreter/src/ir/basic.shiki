@@ -448,42 +448,10 @@ pub fn iter_intersperse[T](it: WgIter[T], sep: T) -> WgIter[T] {
   }
 }
 
-pub fn iter_flat_map_array[T, U](it: WgIter[T], f: fn(T) -> Array[U]) -> WgIter[U] {
-  iter_flat_map(it, fn(x: T) { array_iter(f(x)) })
-}
-
 pub fn iter_flatten_array[T](it: WgIter[Array[T]]) -> WgIter[T] { iter_flat_map(it, fn(xs: Array[T]) { array_iter(xs) }) }
 pub fn iter_flatten_iter[T](it: WgIter[WgIter[T]]) -> WgIter[T] { iter_flat_map(it, fn(xs: WgIter[T]) { xs }) }
 pub fn iter_flatten_option[T](it: WgIter[Option[T]]) -> WgIter[T] { iter_filter_map(it, fn(x: Option[T]) { x }) }
 pub fn iter_flatten_result[T, E](it: WgIter[Result[T, E]]) -> WgIter[T] { iter_filter_map(it, fn(x: Result[T, E]) { result_ok(x) }) }
-
-pub fn iter_collect_option[T](it: WgIter[Option[T]]) -> Option[Array[T]] {
-  let mut out: Array[T] = []
-  let mut cur = it
-  loop {
-    match iter_pull(cur) {
-      Some((item, rest)) => {
-        match item { Some(x) => { out = out.push(x) }, None => { return None } }
-        cur = rest
-      },
-      None => { return Some(out) },
-    }
-  }
-}
-
-pub fn iter_collect_result[T, E](it: WgIter[Result[T, E]]) -> Result[Array[T], E] {
-  let mut out: Array[T] = []
-  let mut cur = it
-  loop {
-    match iter_pull(cur) {
-      Some((item, rest)) => {
-        match item { Ok(x) => { out = out.push(x) }, Err(e) => { return Err(e) } }
-        cur = rest
-      },
-      None => { return Ok(out) },
-    }
-  }
-}
 
 pub fn iter_try_fold[T, U, E](it: WgIter[T], init: U, f: fn(U, T) -> Result[U, E]) -> Result[U, E] {
   let mut acc = init
@@ -807,9 +775,6 @@ fn length_error[T](a: Int, b: Int) -> WgOr[T] {
   WgFail("SHK-R007 array lengths differ: " + int_to_string(a) + " and " + int_to_string(b))
 }
 
-// Elementwise operators on arrays (ADR 0107) check this first.
-pub fn same_length(a: Int, b: Int) -> WgOr[Int] { if a == b { WgOk(a) } else { length_error(a, b) } }
-
 fn bulk_zip(a: Array[F64], b: Array[F64], f: fn(F64, F64) -> F64) -> WgOr[Array[F64]] {
   if a.len() != b.len() { return length_error(a.len(), b.len()) }
   let mut out: Array[F64] = []
@@ -1072,28 +1037,6 @@ pub fn string_parent(s: String) -> Option[String] {
 pub fn string_join_path(s: String, other: String) -> Option[String] {
   if relative_path(s) && relative_path(other) { Some(s + "/" + other) } else { None }
 }
-
-// `width` characters of `fill`, repeated and cut to the missing length.
-fn padding(s: String, width: Int, fill: String) -> WgOr[String] {
-  let missing = int_max(width - s.len(), 0)
-  if width < 0 || width > 1048576 { return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB") }
-  if missing == 0 || fill == "" { return WgOk("") }
-  let whole = missing / fill.len()
-  let part = match string_substring(fill, 0, missing % fill.len()) { Some(t) => t, None => "" }
-  if fill.byte_len() * whole + part.byte_len() + s.byte_len() > 1048576 { return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB") }
-  let mut out: Array[String] = []
-  for _ in 0..<whole { out = out.push(fill) }
-  WgOk(array_join(out, "") + part)
-}
-pub fn string_pad_start_text(s: String, width: Int, fill: String) -> WgOr[String] {
-  match padding(s, width, fill) { WgOk(t) => WgOk(t + s), WgFail(e) => WgFail(e) }
-}
-pub fn string_pad_end_text(s: String, width: Int, fill: String) -> WgOr[String] {
-  match padding(s, width, fill) { WgOk(t) => WgOk(s + t), WgFail(e) => WgFail(e) }
-}
-pub fn string_pad_start_checked(s: String, width: Int, fill: Char) -> WgOr[String] { string_pad_start_text(s, width, char_to_string(fill)) }
-pub fn string_pad_end_checked(s: String, width: Int, fill: Char) -> WgOr[String] { string_pad_end_text(s, width, char_to_string(fill)) }
-pub fn iter_collect_strings(it: WgIter[String]) -> String { array_join(iter_collect(it), "") }
 
 // ---- format specifiers (ADR 0123) ------------------------------------------
 
