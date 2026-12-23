@@ -126,7 +126,8 @@
   },
   "inputs": {
     "tests/native-std/cli.shiki": {
-      "format": "text"
+      "format": "text",
+      "exit": 3
     },
     "tests/native-std/database.shiki": {
       "policy": {
@@ -192,8 +193,27 @@
     "crates/shiki-cli/tests/fixtures/native_basic/interleaving.shiki": 17
   },
   "proofs": {
-    "examples/verified-stdlib.shiki": 0,
-    "tests/proof/overflow.shiki": 1
+    "examples/verified-stdlib.shiki": {
+      "proven": [
+        "@::midpoint",
+        "@::last_digit",
+        "@::largest",
+        "@::total",
+        "@::reduced_denominator",
+        "@::is_png"
+      ]
+    },
+    "tests/proof/overflow.shiki": {
+      "function": "next",
+      "violation": {
+        "kind": "overflow",
+        "line": 4,
+        "column": 3
+      },
+      "values": {
+        "x": "9223372036854775807"
+      }
+    }
   },
   "gaps": {
     "diagnostics/builtin_trait_indistinct.shiki": {
@@ -204,7 +224,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"c06e7eda47853203743681dd507316d994565aac5390e3f1f80b00b5607ce3fa\",\"target\":\"aarch64-apple-darwin\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -216,7 +236,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"7f4c9e54320faa7f4a6bb5ca6f457d76df13277ea79f6c416e3a8a91a8ff21d3\",\"target\":\"aarch64-apple-darwin\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -228,7 +248,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"2ee90e725ab939deec51d532d468eff382c9efaa430898d24cfa9a86dea7e8d4\",\"target\":\"aarch64-apple-darwin\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -252,7 +272,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"73053cedc14edc351cca12e9b145e9df05fc487d40cc04875d9c927463227d5a\",\"target\":\"aarch64-apple-darwin\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -264,7 +284,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"c8fc3726873984f9665dc9f2ff184ce921cd5be942d72d5632c3db3fb3ad291e\",\"target\":\"aarch64-apple-darwin\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },

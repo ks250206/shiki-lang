@@ -53,14 +53,18 @@ shiki build square.shiki --target native --pipeline auto --explain
 SHIKI_PIPELINE_TRACE=routes.jsonl shiki build square.shiki --target native --pipeline core
 ```
 
-`shiki build --target native` は、既定で機械語だけの実行ファイルを作ります。インタプリタもソース本文も入りません。直接出力の対応範囲を超えたプログラムは、位置を示す `SHK-B001` でビルドを止め、ファイルを書きません（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）。型エラーなど、プログラム自体の誤りは `shiki check` と同じ診断になります。`--pipeline core` は同じ経路を明示する指定で、`--explain` は選んだ経路を表示します。`SHIKI_PIPELINE_TRACE` で指定したファイルには、経路が JSON で 1 行ずつ追記されます。この記録はすべてのターゲットで使え、ビルドの内容には影響しません。
+`shiki build --target native` は、既定で機械語だけの実行ファイルを作ります。インタプリタもソース本文も入りません。直接出力の対応範囲を超えたプログラムは、位置を示す `SHK-B001` でビルドを止め、実行ファイルを書きません（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）。型エラーなど、プログラム自体の誤りでもビルドは止まります。`--pipeline core` は同じ経路を明示する指定で、`--explain` は選んだ経路を表示します。`SHIKI_PIPELINE_TRACE` で指定したファイルには、経路が JSON で 1 行ずつ追記されます。この記録はすべてのターゲットで使え、ビルドの内容には影響しません。
 
 ```text title="対応範囲を超えたとき"
 $ shiki build wide.shiki --target native
-wide.shiki:2:11: error[SHK-B001]: unsupported Core I128
+wide.shiki:2:17: error[SHK-B001]: stage2 unsupported: unsupported native build: unsupported Core literal; `shiki run` can still run this program
 ```
 
-開発中の実行、`@test`、証明には、これまでどおり `shiki run`・`shiki test`・`shiki prove` を使います。これらは参照実装のインタプリタで動くため、`SHK-B001` になるプログラムも実行できます。
+ビルドが失敗したとき、`-o` の場所に以前の実行ファイルがあれば、そのまま残ります。新しいファイルができたかどうかは、ファイルの有無ではなく終了コードで確かめてください。
+
+ネイティブビルドは Stage 2 の検査器を使います。ほとんどの誤りは `shiki check` と同じ診断になりますが、文面や位置が違うものや、`@no_alloc` の違反のように Stage 2 がまだ見つけない誤りもあります。配布の前には `shiki check` も実行してください。違いの一覧は ADR 0368 にあります。
+
+開発中の実行と `@test` には、これまでどおり `shiki run` と `shiki test` を使います。どちらも参照実装のインタプリタで動くため、`SHK-B001` になるプログラムも実行できます。証明は `shiki prove` が Z3 などのソルバーで確かめます。プログラムは実行しません。
 
 Preview 1 モジュール（`--target wasm`）の `auto` は、直接出力の範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。
 

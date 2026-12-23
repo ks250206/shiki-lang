@@ -379,9 +379,8 @@ fn native_problem(message: String) -> resolve.Problem {
 fn authored(d: resolve.Problem, pkg: Package) -> (resolve.Problem, Package) {
   let file = d.at.file
   let at = if file < 0 || file >= pkg.sources.len() { d.at } else {
-    let source = pkg.sources[file].1
-    let start = parser.written(source, d.at.start)
-    if start == d.at.start { d.at } else { resolve.Loc { file, start, end: parser.written(source, d.at.end) } }
+    let (start, end) = parser.written(parser.copies(pkg.sources[file].1), d.at.start, d.at.end)
+    resolve.Loc { file, start, end }
   }
   (resolve.Problem { at, ..d }, Package { sources: pkg.sources.iter().map(fn(s: (String, String)) { (s.0, parser.authored(s.1)) }).collect(), ..pkg })
 }
@@ -399,18 +398,14 @@ fn instantiated(pkg: Package) -> Package {
 }
 
 fn authored_spans(p: ir.Program, sources: Array[(String, String)]) -> ir.Program {
-  let ends = sources.iter().map(fn(s: (String, String)) {
-    let end = parser.authored(s.1).byte_len()
-    if end == s.1.byte_len() { Int.MAX } else { end }
-  }).collect()
-  if ends.iter().all(fn(end: Int) { end == Int.MAX }) {
+  let maps = sources.iter().map(fn(s: (String, String)) { parser.copies(s.1) }).collect()
+  if maps.iter().all(fn(m: Array[parser.Piece]) { m.is_empty() }) {
     return p
   }
   let moved = fn(s: ir.Span) {
-    if ir.is_synthetic(s) || s.file >= ends.len() || s.start < ends[s.file] { s } else {
-      let source = sources[s.file].1
-      let start = parser.written(source, s.start)
-      ir.Span { start, end: start.max(parser.written(source, s.end)), ..s }
+    if ir.is_synthetic(s) || s.file >= maps.len() { s } else {
+      let (start, end) = parser.written(maps[s.file], s.start, s.end)
+      ir.Span { start, end, ..s }
     }
   }
   let mut functions = p.functions
@@ -542,6 +537,30 @@ fn linked[T](prelude: (String, String), sources: Array[(String, String)], attemp
     Err(d) if needs_prelude(d) => attempt(sources.push(("<prelude>", prelude.0 + prelude.1))),
     result => result,
   }
+}
+
+// The result of a second attempt with the prelude, after the refusal `first`.
+// Unless the prelude was expected to help, its own refusal says less about the
+// program than `first`. Any other error, above all invalid Core, stays.
+fn retried[T](first: resolve.Problem, retry: Result[T, resolve.Problem]) -> Result[T, resolve.Problem] {
+  match retry {
+    Err(d) if d.code == "SHK-B001" && !needs_prelude(first) => Err(first),
+    result => result,
+  }
+}
+
+@test
+fn a_retry_never_hides_a_compiler_bug() {
+  let problem = fn(code: String, message: String) { resolve.problem(code, resolve.Loc { file: 0, start: 0, end: 0 }, message) }
+  let first = problem("SHK-B001", "unsupported Core I128")
+  let missing = problem("SHK-B001", "unsupported Core Map")
+  let other = problem("SHK-B001", "unsupported Core F128")
+  let bug = problem(core_opt.INTERNAL, "internal compiler error")
+  let code = fn(r: Result[Int, resolve.Problem]) { match r { Ok(_) => "", Err(d) => d.code + d.message } }
+  assert code(retried(first, Ok(1))) == ""
+  assert code(retried(first, Err(other))) == code(Err(first))
+  assert code(retried(missing, Err(other))) == code(Err(other))
+  assert code(retried(first, Err(bug))) == code(Err(bug)) && code(retried(missing, Err(bug))) == code(Err(bug))
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
@@ -1202,10 +1221,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
         let prelude = await prelude_parts()?
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
-        match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { if direct { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) } }) {
-          Err(_) if !needs_prelude(d) => Err(d),
-          result => result,
-        }
+        let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { if direct { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) } })
+        retried(d, core_opt.faulty(retry, fault == "prelude-main-result"))
       },
       Err(d) => Err(d),
     }

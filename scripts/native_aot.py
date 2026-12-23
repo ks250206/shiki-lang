@@ -4,9 +4,11 @@
 Every input is built with `--pipeline core` and with the default (`auto`). Both
 builds must report `frontend=stage2` and the same route: `actualRoute=core`, or,
 for a listed gap, `unsupported` with a positioned SHK-B001 and no output file.
-`legacy_fallback`, a missing route record and another frontend always fail; no
-entry of a manifest excuses them. The executables must then write the bytes of the
-interpreter behind the Stage 0 frontend and exit with its code.
+`legacy_fallback`, a missing route record, another frontend, and a build report
+that does not describe the file and this host always fail; no entry of a manifest
+excuses them, nor a process that a signal or the time limit ended. The executables
+must then write the bytes of the interpreter behind the Stage 0 frontend and exit
+with its code.
 
 Suites, and the category that each record counts for:
 
@@ -18,11 +20,16 @@ Suites, and the category that each record counts for:
     diagnostics  tests/compile-fail/*.shiki: programs with an intended error.
                  The build must report what `shiki check` reports,
                  and write no file                                      diagnostic
-    proof        `shiki prove`, and apart from it the executable     proof/program
+    proof        `shiki prove` with Z3: the functions that must be proven, and
+                 the counterexample that must be found; apart from it the
+                 executable                                          proof/program
     langarena    the 50 items of the one runner in benchmarks/langarena    program
     techempower  the four responses of one native server                    server
     external     the 11 programs of benchmarks-shiki (--external DIR)      program
     verifythis   its six problems (--external DIR)                   proof/program
+
+CI runs all but the last two, which need a checkout of another repository, in
+shards, and checks with --combine that the shards cover every input.
 
 A diagnostic never counts as a passing program, nor does a proof.
 
@@ -132,7 +139,7 @@ def check_std(inventory, modules):
 
 def category(reference):
     """A run that ends in a runtime diagnostic is a trap. `Cli.exit(3)` is not."""
-    return "trap" if reference["exit"] != 0 and "SHK-R" in reference["stderr"] else "program"
+    return "program" if nc.runtime_problem(reference) else "trap"
 
 
 # ---- one program -----------------------------------------------------------
@@ -205,9 +212,11 @@ class Program:
             record["category"] = category(reference)
             native = self.native(root, "core", case) if built else None
             record["native"] = native
-            record["outcome"], record["detail"] = nc.judge(core, reference, native)
-            if self.cases and reference["exit"] == 0:
-                record.update(outcome="mismatch", detail="the interpreter did not stop")
+            record["outcome"], record["detail"] = nc.judge(core, reference, native, self.options.get("exit"))
+            # A numbered case is there to trap, so its success is no reference.
+            stopped = nc.runtime_problem(reference) if self.cases and record["outcome"] not in ("timeout", "crash") else ""
+            if stopped:
+                record.update(outcome="invalid", detail=f"interpreter: {stopped}")
             if built and not problem and not auto["sameBinary"]:
                 again = self.native(root, "auto", case)
                 if nc.observed(again) != nc.observed(native):
@@ -273,9 +282,9 @@ def diagnostic_units():
             core, auto = program.build(cli, root, "core"), program.build(cli, root, "auto")
             record = {**program.record(key, "diagnostics"), "category": "diagnostic", "code": code,
                       "interpreter": check, "core": core, "auto": auto}
-            record["native"] = {"exit": auto["exit"], "stdout": auto["stdout"], "stderr": auto["stderr"]}
+            record["native"] = nc.portable(auto)
             record["outcome"], record["detail"] = judge_diagnostic(code, check, core, auto)
-            record["routeProblem"] = refusal_problem(core, auto)
+            record["routeProblem"] = diagnostic_problem(core, auto)
             return [record]
         return Unit("diagnostics", [key], run)
     return [unit(p) for p in sorted((ROOT / "tests/compile-fail").glob("*.shiki"))]
@@ -284,8 +293,11 @@ def diagnostic_units():
 def judge_diagnostic(code, check, core, auto):
     """The default build reports a user error exactly as `shiki check` does. An
     explicit `core` may stop earlier, at a missing `main` for example."""
-    if check["exit"] != 1 or (nc.diagnostic(check) or {}).get("code") != code:
-        return "mismatch", f"stage0 does not report {code}"
+    if bad := nc.ended((("stage0", check), ("core", core), ("auto", auto))):
+        return bad
+    found = nc.diagnostic(check) or {}
+    if check["exit"] != 1 or found.get("code") != code or not nc.positioned(found):
+        return "invalid", f"stage0 does not report {code}"
     if nc.observed(auto) != nc.observed(check):
         return "mismatch", f"auto: {nc.reason(auto)}" if auto["exit"] else "auto: built"
     if core["exit"] == 0:
@@ -293,14 +305,69 @@ def judge_diagnostic(code, check, core, auto):
     return "pass", ""
 
 
-def refusal_problem(core, auto):
-    """A refused program leaves no file, and no build bundles the runner."""
+def user_error_problem(b):
+    """Why a build without a route did not stop at an error in the program, or "".
+    SHK-B is about the target and SHK-I about the machine: both come after a
+    route was chosen, or from a failure."""
+    d = nc.diagnostic(b) or {}
+    if b["exit"] != 1 or b["stdout"] or not re.fullmatch(r"SHK-(?![BI])[A-Z]\d{3}", d.get("code", "")):
+        return f"no route record: exit {b['exit']} and {d.get('code')}"
+    if not nc.positioned(d):
+        return f"{d['code']} without a position"
+    return "refused, but wrote an executable" if b["executable"] else ""
+
+
+def diagnostic_problem(core, auto, target=None):
+    """What no entry excuses in the two builds of a wrong program. A build that
+    misses the error must still be a sound one. One that finds it has no route,
+    and only then: the driver chooses a route after the checks."""
     for name, b in (("core", core), ("auto", auto)):
-        if b["exit"] != 0 and b["executable"]:
-            return f"{name}: refused, but wrote an executable"
-        if b.get("actualRoute") not in (None, "core", "unsupported"):
-            return f"{name}: actualRoute={b['actualRoute']}"
+        user = b.get("actualRoute") is None and not nc.abnormal(b)
+        if problem := user_error_problem(b) if user else nc.build_problem(b, target):
+            return f"{name}: {problem}"
+    one, two = core.get("actualRoute"), auto.get("actualRoute")
+    if one == two == "unsupported":
+        return nc.route_problem(core, auto, target)
+    # `core` ends at its own refusal, where the default asks the host checker.
+    if one != two and (one, two) != ("unsupported", None):
+        return f"core took {one}, auto took {two}"
+    if one is None and nc.observed(core) != nc.observed(auto):
+        return "core and auto report different errors"
     return ""
+
+
+# ---- proofs ----------------------------------------------------------------
+
+
+def judge_proof(expected, result):
+    """`expected` names the functions that Z3 must prove, or the one violation
+    that it must find. An exit code alone does not tell a counterexample from a
+    missing solver, a syntax error or a proof that ran out of time."""
+    if bad := nc.ended((("prove", result),)):
+        return bad
+    try:
+        report = json.loads(result["stdout"])
+        # Two methods of one name in different impls have the same path.
+        functions = [(f["function"], f, f["status"]) for f in report["functions"]]
+    except (ValueError, KeyError, TypeError):
+        return "mismatch", f"prove: exit {result['exit']} without a report: {nc.reason(result)}"
+    if report.get("solver") != "Z3" or result["stderr"]:
+        return "mismatch", f"prove: no clean result of Z3: {result['stderr'][:200]}"
+    bad = [(name, f.get("reason") or status) for name, f, status in functions
+           if not (status == "typed" or status == "proven" and f.get("obligations", 0) > 0)]
+    if "proven" in expected:
+        proven = [name for name, _, status in functions if status == "proven"]
+        missing = [name for name in expected["proven"] if name not in proven]
+        if result["exit"] != 0 or report["status"] != "verified" or bad or missing or not proven:
+            return "mismatch", f"prove: exit {result['exit']}, {report['status']}, not proven: {bad or missing}"
+        return "pass", ""
+    wrong = next((f for name, f, _ in functions if name == expected["function"]), {})
+    violations = [{k: v[k] for k in ("kind", "line", "column")} for v in wrong.get("violations", [])]
+    values = {v["name"]: v["value"] for v in wrong.get("counterexample", {}).get("values", [])}
+    if (result["exit"] != 1 or report["status"] != "unverified" or [name for name, _ in bad] != [expected["function"]]
+            or wrong.get("status") != "disproven" or violations != [expected["violation"]] or values != expected["values"]):
+        return "mismatch", f"prove: exit {result['exit']}, {bad}, {violations} with {values} instead of {expected}"
+    return "pass", ""
 
 
 def proof_units(suite, paths, options=None):
@@ -312,19 +379,20 @@ def proof_units(suite, paths, options=None):
 
         def run(cli, root):
             folder = program.folder(root / "prove")
-            command = ["prove", path.name]
+            command = ["prove", path.name, "--format", "json"]
             result = nc.execute([str(cli), *command], folder, plain_env(), timeout=300)
-            ok = result["exit"] == expected
+            outcome, detail = judge_proof(expected, result)
             records = [{**program.record(keys[0], suite), "category": "proof", "command": command, "prove": result,
-                        "outcome": "pass" if ok else "timeout" if result["exit"] == "timeout" else "mismatch",
-                        "detail": "" if ok else f"prove: exit {result['exit']} instead of {expected}"}]
+                        "outcome": outcome, "detail": detail}]
             return records + (program.compare(cli, root, suite, keys[1:]) if runnable else [])
         return Unit(suite, keys, run)
     return [unit(Path(p), expected) for p, expected in paths]
 
 
 def verified_program(cli, root, suite, key, program):
-    """A program of bench_external, which checks its own output."""
+    """A program of bench_external, which checks its own output. It passes only
+    when every executable ends with 0 and its whole output is right. Returns the
+    record and what each executable wrote."""
     import bench_external as be
     record = {"suite": suite, "category": "program", "location": key, "inputSha256": sha256(program.source)}
     for pipeline in ("core", "auto"):
@@ -332,25 +400,38 @@ def verified_program(cli, root, suite, key, program):
         record[pipeline] = nc.build(cli, root / pipeline, pipeline, source=program.source)
     core, auto = record["core"], record["auto"]
     record["routeProblem"] = nc.route_problem(core, auto)
-    exes = [root / name / f"{name}.exe" for name in ("core", "auto")]
-    if core["exit"] != 0 or record["routeProblem"]:
+    if record["routeProblem"] or core["actualRoute"] != "core":
         record.update(outcome="rejected", detail=nc.reason(core))
-        return record, ""
-    auto["sameBinary"] = exes[0].read_bytes() == exes[1].read_bytes()
-    output = ""
-    for exe in exes[:1] if auto["sameBinary"] else exes:
-        env = {k: v for k, v in be.clean_env().items() if k != "SHIKI_STAGE2_BIN"}
-        result = nc.execute([str(exe), *map(str, program.args)], program.cwd, env, timeout=600)
-        ok = result["exit"] == 0 and program.verify(result["stdout"])[0]
-        if exe is exes[0]:
-            output = result["stdout"]
-            record["native"] = result
-        if not ok:
-            late = result["exit"] == "timeout"
-            record.update(outcome="timeout" if late else "mismatch", detail=f"{exe.stem}: exit {result['exit']}, unexpected output")
-            return record, output
-    record.update(outcome="pass", detail="")
-    return record, output
+        return record, []
+    auto["sameBinary"] = core["artifact"] == auto["artifact"]
+    env = {k: v for k, v in be.clean_env().items() if k != "SHIKI_STAGE2_BIN"}
+    runs = {name: nc.execute([str(root / name / f"{name}.exe"), *map(str, program.args)], program.cwd, env, timeout=600)
+            for name in (("core",) if auto["sameBinary"] else ("core", "auto"))}
+    record["native"], record["nativeAuto"] = runs["core"], runs.get("auto")
+    record["outcome"], record["detail"] = judge_verified(runs, program.verify)
+    return record, [run["stdout"] for run in runs.values()]
+
+
+def judge_verified(runs, verify):
+    if bad := nc.ended(runs.items()):
+        return bad
+    wrong = [f"{name}: exit {run['exit']}, unexpected output" for name, run in runs.items()
+             if run["exit"] != 0 or not verify(run["stdout"])[0]]
+    return ("mismatch", "; ".join(wrong)) if wrong else ("pass", "")
+
+
+def arena_records(shared, outputs, names):
+    """A record for each task. An `OK` line of one says nothing about a run that
+    ended early or whose summary is wrong, so it never improves the outcome."""
+    import bench_external as be
+    passed = [{name for name, verdict, _ in be.TASK_RE.findall(text) if verdict == "OK"} for text in outputs]
+    records = []
+    for name in names:
+        record = {**shared, "id": f"langarena/{name}"}
+        if shared["outcome"] == "pass" and not (passed and all(name in tasks for tasks in passed)):
+            record.update(outcome="mismatch", detail=f"no OK of {name}")
+        records.append(record)
+    return records
 
 
 def langarena_unit():
@@ -358,21 +439,12 @@ def langarena_unit():
     names = [c["name"] for c in json.loads((be.ARENA_DIR / "test.js").read_text())]
     if len(names) != 50:
         raise ValueError(f"LangArena has 50 items, found {len(names)}")
-    keys = [f"langarena/{name}" for name in names]
 
     def run(cli, root):
         program = be.Program(be.ARENA, be.ARENA_DIR / "main.shiki", be.ARENA_DIR,
                              ["--policy", "policy.json", "--", "test.js"], lambda text: be.arena_result(text, names))
-        shared, text = verified_program(cli, root, "langarena", be.ARENA, program)
-        passed = {name for name, verdict, _ in be.TASK_RE.findall(text) if verdict == "OK"}
-        records = []
-        for key, name in zip(keys, names):
-            record = {**shared, "id": key}
-            if name in passed and shared["outcome"] == "mismatch":
-                record.update(outcome="pass", detail="")
-            records.append(record)
-        return records
-    return Unit("langarena", keys, run)
+        return arena_records(*verified_program(cli, root, "langarena", be.ARENA, program), names)
+    return Unit("langarena", [f"langarena/{name}" for name in names], run)
 
 
 def external_units(folder):
@@ -485,7 +557,7 @@ def techempower_unit():
         core, auto = program.build(cli, root, "core"), program.build(cli, root, "auto")
         shared = {**program.record("", "techempower"), "category": "server", "core": core, "auto": auto,
                   "routeProblem": nc.route_problem(core, auto)}
-        if core["exit"] != 0 or shared["routeProblem"]:
+        if shared["routeProblem"] or core["actualRoute"] != "core":
             return [{**shared, "id": key, "outcome": "rejected", "detail": nc.reason(core)} for key in keys]
         auto["sameBinary"] = (root / "core/core.exe").read_bytes() == (root / "auto/auto.exe").read_bytes()
         records = []
@@ -508,7 +580,7 @@ def techempower_unit():
 
 
 def load_inventory(path):
-    inventory = json.loads(path.read_text(encoding="utf-8"))
+    inventory = nc.load_json(path)
     if sorted(inventory) != ["gaps", "inputs", "proofs", "std", "traps"]:
         raise ValueError(f"{path}: sections {sorted(inventory)}")
     return inventory
@@ -524,7 +596,7 @@ def units(suite, inventory, external=None):
     if suite == "diagnostics":
         return diagnostic_units()
     if suite == "proof":
-        return proof_units(suite, [(ROOT / p, code) for p, code in inventory["proofs"].items()], inventory["inputs"])
+        return proof_units(suite, [(ROOT / p, expected) for p, expected in inventory["proofs"].items()], inventory["inputs"])
     if suite == "langarena":
         return [langarena_unit()]
     if suite == "techempower":
@@ -536,7 +608,7 @@ def units(suite, inventory, external=None):
     problems = sorted((external / "verifythis").glob("*.shiki"))
     if len(problems) != 6:
         raise ValueError(f"expected the six VerifyThis problems, found {len(problems)}")
-    return proof_units(suite, [(p, 0) for p in problems])
+    return proof_units(suite, [(p, {"proven": []}) for p in problems])
 
 
 def require_complete(records, expected):
@@ -564,6 +636,36 @@ def routes(records):
     return {name: dict(sorted(c.items())) for name, c in found.items()}
 
 
+def combined(paths, every, suites):
+    """The records of all shards of one run, after checking that together they
+    are the whole inventory."""
+    reports = [nc.load_json(p) for p in paths]
+    for key in ("sha", "stage2Sha256", "host", "schemaVersion"):
+        found = {json.dumps(r[key]) for r in reports}
+        if len(found) != 1:
+            raise ValueError(f"shards of different runs: {key} {sorted(found)}")
+    if any(set(r["suites"]) != set(suites) for r in reports):
+        raise ValueError(f"shards of other suites than {suites}")
+    records = [r for report in reports for r in report["results"]]
+    require_complete(records, [k for u in every for k in u.ids])
+    return records, reports[0]
+
+
+def classify(records, every, suites, examples, gaps):
+    """The problems of all records, against the manifests of the known gaps."""
+    problems = []
+    for docs, manifest in ((True, nc.load_manifest(examples)), (False, nc.load_manifest(gaps, "gaps"))):
+        part = [r for r in records if (r["suite"] in ("docs", "conformance")) == docs]
+        known = {k for u in every for k in u.ids if (u.suite in ("docs", "conformance")) == docs}
+        entries = manifest["examples"]
+        # Entries of a suite that did not run are not stale.
+        skipped = {k for k in entries if docs and k.startswith("conformance/") and "conformance" not in suites
+                   or docs and not k.startswith("conformance/") and "docs" not in suites
+                   or not docs and k.split("/")[0] not in suites}
+        problems += nc.classify(part, manifest, known | skipped)
+    return problems
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cli", type=Path, default=ROOT / "target/release/shiki")
@@ -574,9 +676,11 @@ def main(argv=None):
     parser.add_argument("--external", type=Path, help="checkout of ks250206/benchmarks-shiki")
     parser.add_argument("--only", help="regular expression over record ids")
     parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--shard", default="1/1", help="K/N: every N-th build")
+    parser.add_argument("--shard", type=nc.shard, default="1/1", help="K/N: every N-th build")
+    parser.add_argument("--combine", type=Path, nargs="+", metavar="REPORT",
+                        help="build nothing: check that the reports of all shards cover every input once")
     args = parser.parse_args(argv)
-    if not os.environ.get("SHIKI_STAGE2_BIN") and not os.environ.get("SHIKI_EMBEDDED_STAGE2"):
+    if not args.combine and not os.environ.get("SHIKI_STAGE2_BIN") and not os.environ.get("SHIKI_EMBEDDED_STAGE2"):
         print("warning: SHIKI_STAGE2_BIN is unset; only a packaged CLI has Stage 2", file=sys.stderr)
     cli = args.cli.resolve()
     if args.external:
@@ -586,46 +690,41 @@ def main(argv=None):
     suites = args.suite or SUITES + (EXTERNAL if args.external else ())
     inventory = load_inventory(args.manifest)
     every = [u for s in suites for u in units(s, inventory, args.external)]
-    index, count = map(int, args.shard.split("/"))
-    chosen = [u for i, u in enumerate(every) if i % count == index - 1]
-    if args.only:
-        chosen = [u for u in chosen if any(re.search(args.only, k) for k in u.ids)]
+    chosen = nc.select(every, (1, 1) if args.combine else args.shard, args.only, lambda u: u.ids)
 
-    with tempfile.TemporaryDirectory(prefix="shiki-aot-") as tmp:
-        def work(item):
-            i, u = item
-            root = Path(tmp) / str(i)
-            try:
-                return u.run(cli, root)
-            finally:
-                shutil.rmtree(root, ignore_errors=True)
-        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            records = [r for found in pool.map(work, enumerate(chosen)) for r in found]
-    require_complete(records, [k for u in chosen for k in u.ids])
-
-    problems = []
-    for examples, manifest in ((True, nc.load_manifest(args.examples)),
-                               (False, nc.load_manifest(args.manifest, "gaps"))):
-        part = [r for r in records if (r["suite"] in ("docs", "conformance")) == examples]
-        known = {k for u in every for k in u.ids if (u.suite in ("docs", "conformance")) == examples}
-        entries = manifest["examples"]
-        # Entries of a suite that did not run are not stale.
-        skipped = {k for k in entries if examples and k.startswith("conformance/") and "conformance" not in suites
-                   or examples and not k.startswith("conformance/") and "docs" not in suites
-                   or not examples and k.split("/")[0] not in suites}
-        problems += nc.classify(part, manifest, known | skipped)
+    def work(item):
+        i, u = item
+        root = Path(tmp) / str(i)
+        try:
+            return u.run(cli, root)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+    built = {
+        "sha": subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
+        "host": f"{platform.system()} {platform.machine()}",
+        "stage2Sha256": sha256(os.environ["SHIKI_STAGE2_BIN"]) if os.environ.get("SHIKI_STAGE2_BIN") else None,
+    }
+    if args.combine:
+        records, first = combined(args.combine, chosen, suites)
+        if first["sha"] != built["sha"]:
+            raise ValueError(f"the reports are of {first['sha']}, not of {built['sha']}")
+        built = {key: first[key] for key in built}
+    else:
+        with tempfile.TemporaryDirectory(prefix="shiki-aot-") as tmp:
+            with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+                records = [r for found in pool.map(work, enumerate(chosen)) for r in found]
+        require_complete(records, [k for u in chosen for k in u.ids])
+    problems = classify(records, every, suites, args.examples, args.manifest)
 
     totals = Counter(r["status"] for r in records)
     table = {s: dict(sorted(Counter(f"{r['category']} {r['status']}" for r in records if r["suite"] == s).items()))
              for s in suites}
     report = {
-        "schemaVersion": 1,
-        "sha": subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
+        "schemaVersion": 2,
+        **built,
         "dirty": bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
                                      capture_output=True, text=True).stdout.strip()),
-        "host": f"{platform.system()} {platform.machine()}",
         "command": [Path(sys.argv[0]).name, *(sys.argv[1:] if argv is None else argv)],
-        "stage2Sha256": sha256(os.environ["SHIKI_STAGE2_BIN"]) if os.environ.get("SHIKI_STAGE2_BIN") else None,
         "records": len(records), "totals": dict(sorted(totals.items())), "suites": table, "routes": routes(records),
         "problems": [dict(zip(("kind", "id", "detail"), p)) for p in problems],
         "results": records,

@@ -41,14 +41,18 @@ shiki build app.shiki --target native --pipeline auto --explain
 SHIKI_PIPELINE_TRACE=routes.jsonl shiki build app.shiki --target native --pipeline core
 ```
 
-By default, `shiki build --target native` writes an executable of machine code only. It contains neither the interpreter nor your source text. If a program is outside the range of the direct emitter, the build stops with a positioned `SHK-B001` and writes no file. ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) Errors in the program itself, such as type errors, are reported as `shiki check` reports them. `--pipeline core` names the same route explicitly. `--explain` prints the route, and `SHIKI_PIPELINE_TRACE` appends a JSON record of it to the named file. The trace works for every target and never changes the build.
+By default, `shiki build --target native` writes an executable of machine code only. It contains neither the interpreter nor your source text. If a program is outside the range of the direct emitter, the build stops with a positioned `SHK-B001` and writes no executable. ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) Errors in the program itself, such as type errors, also stop the build. `--pipeline core` names the same route explicitly. `--explain` prints the route, and `SHIKI_PIPELINE_TRACE` appends a JSON record of it to the named file. The trace works for every target and never changes the build.
 
 ```text title="Outside the supported range"
 $ shiki build wide.shiki --target native
-wide.shiki:2:11: error[SHK-B001]: unsupported Core I128
+wide.shiki:2:17: error[SHK-B001]: stage2 unsupported: unsupported native build: unsupported Core literal; `shiki run` can still run this program
 ```
 
-Keep using `shiki run`, `shiki test` and `shiki prove` for development runs, `@test` functions and proofs. They run on the reference interpreter, so they also accept programs that report `SHK-B001`.
+A failed build leaves an executable from an earlier build at the `-o` path as it was. Check the exit code, not whether the file exists, to know if the build succeeded.
+
+Native builds use the Stage 2 checker. It reports most errors as `shiki check` does, but some have another message or position, and it does not find every error yet, such as a violation of `@no_alloc`. Run `shiki check` as well before you distribute a program. ADR 0368 lists the differences.
+
+Keep using `shiki run` and `shiki test` for development runs and `@test` functions. Both use the reference interpreter, so they also accept programs that report `SHK-B001`. `shiki prove` checks proofs with a solver such as Z3 and does not run the program.
 
 For Preview 1 modules (`--target wasm`), `auto` bundles the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md) when a program is outside the range of the direct emitter. `core` rejects that fallback and `legacy` explicitly selects the runner.
 

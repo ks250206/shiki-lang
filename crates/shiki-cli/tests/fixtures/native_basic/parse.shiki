@@ -7,4 +7,13 @@ fn main() effects { Console } {
   println("true".parse[Bool]())
   println("c".parse[Char]())
   println("word".parse[String]())
+  for text in ["9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809", "99999999999999999999999", "-0", "+7", "", "-", "+", " 1", "1_000", "0x10"] {
+    println((text, text.parse[Int]()))
+  }
+  for text in ["NaN", "-NaN", "nan", "Inf", "-Inf", "inf", "-inf", "-0.0", "0.0", "1e308", "1.7976931348623157e308", "1.7976931348623159e308", "-1e400", "5e-324", "2e-324", "2.2250738585072014e-308", "2.225073858507201e-308", ".5", "5.", "1e", "", "-"] {
+    println((text, text.parse[F64]()))
+  }
+  println("9223372036854775807".parse[Int]() == Ok(Int.MAX))
+  println("-9223372036854775808".parse[Int]() == Ok(Int.MIN))
+  println("-0.0".parse[F64]().map(fn(x: F64) { 1.0 / x }))
 }

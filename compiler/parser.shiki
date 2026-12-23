@@ -5486,9 +5486,16 @@ fn specialize_with(source: String, on: Bool) -> (String, Array[(Int, Int, Int)])
 // two instances of a generic trait. Write a copy of the default body for each
 // of them, and an impl of its own for each type a blanket impl covers. The
 // copies follow the module, so no offset of the source changes. The line
-// before each names the impl it extends (0 for an impl of its own) and where
-// its text was written; `extended` and `written` read it.
+// before each names the impl it extends (0 for an impl of its own), which
+// `extended` reads, and where each part of its text was written (`copies`).
 const COPY: String = "//\u{FDD3}"
+
+// A part of a copy: `text` stands for the bytes [start, end) of the source.
+// It is either these bytes or, if `replaced`, other text in their place.
+struct Part { text: String, start: Int, end: Int, replaced: Bool }
+
+// A part that begins at the byte offset `at` and has `len` bytes.
+pub struct Piece { at: Int, len: Int, start: Int, end: Int, replaced: Bool }
 
 struct Site { start: Int, interface: Int, target: Int, open: Int, methods: Array[String] }
 
@@ -5496,13 +5503,22 @@ fn sliced(p: Input, a: Int, b: Int) -> String {
   if a < b { lexer.slice(p.source.chars, p.ts[a].first, p.ts[b - 1].last) } else { "" }
 }
 
+fn kept(p: Input, a: Int, b: Int) -> Part {
+  let start = p.ts[a].start
+  Part { text: sliced(p, a, b), start, end: if a < b { p.ts[b - 1].end } else { start }, replaced: false }
+}
+
+// Text that the source does not have, at the byte offset `at` of it.
+fn inserted(text: String, at: Int) -> Part { Part { text, start: at, end: at, replaced: true } }
+
 // The tokens [a, b) with the type names of `types` replaced. None when a
 // binding hides such a name in a way that needs the real scopes.
-fn retyped(p: Input, a: Int, b: Int, types: Map[String, String]) -> Option[String] {
+fn retyped(p: Input, a: Int, b: Int, types: Map[String, String]) -> Option[Array[Part]] {
   // Parameters that hide a type name, with the end of their function.
   let mut hidden: Array[(String, Int)] = []
-  let mut out = ""
-  let mut from = p.ts[a].first
+  let mut out: Array[Part] = []
+  // The end of the text so far, in characters and in bytes.
+  let mut from = (p.ts[a].first, p.ts[a].start)
   for i in a..<b {
     if p.w[i] == "fn" {
       let open = until(p, i + 1, b, ["(", "\n", "{"])
@@ -5529,10 +5545,11 @@ fn retyped(p: Input, a: Int, b: Int, types: Map[String, String]) -> Option[Strin
       let list = p.w[j] == "[" && p.w[j - 1].chars().first().is_some_and(fn(c: Char) { c.is_uppercase() })
       if before != ":" && before != "->" && !list { continue }
     }
-    out += lexer.slice(p.source.chars, from, p.ts[i].first) + to
-    from = p.ts[i].last
+    out = out.push(Part { text: lexer.slice(p.source.chars, from.0, p.ts[i].first), start: from.1, end: p.ts[i].start, replaced: false })
+      .push(Part { text: to, start: p.ts[i].start, end: p.ts[i].end, replaced: true })
+    from = (p.ts[i].last, p.ts[i].end)
   }
-  Some(out + lexer.slice(p.source.chars, from, p.ts[b - 1].last))
+  Some(out.push(Part { text: lexer.slice(p.source.chars, from.0, p.ts[b - 1].last), start: from.1, end: p.ts[b - 1].end, replaced: false }))
 }
 
 // The items `fn name ...` of a body, each with the token after its last.
@@ -5567,7 +5584,30 @@ fn implementations(p: Input) -> Array[Site] {
   out
 }
 
-fn copy_line(target: Int, start: Int) -> String { "\n" + COPY + target.to_string() + ":" + start.to_string() + "\n" }
+fn copy(target: Int, parts: Array[Part], outer: Array[Piece]) -> String {
+  let mut map = ""
+  let mut text = ""
+  for part in parts {
+    let len = part.text.byte_len()
+    if len == 0 { continue }
+    text += part.text
+    // The impl of a copied default method can itself be a copy.
+    let pieces = if part.replaced || outer.is_empty() || part.end <= outer[0].at { [Piece { at: 0, len, start: part.start, end: part.end, replaced: part.replaced }] } else { through(outer, part) }
+    for q in pieces { map += " " + q.len.to_string() + "," + q.start.to_string() + "," + q.end.to_string() + (if q.replaced { ",r" } else { "" }) }
+  }
+  "\n" + COPY + target.to_string() + ":" + map + "\n" + text
+}
+
+// The parts of a copy which make up the text of `part`.
+fn through(outer: Array[Piece], part: Part) -> Array[Piece] {
+  let mut out: Array[Piece] = []
+  for q in outer {
+    let a = part.start.max(q.at)
+    let b = part.end.min(q.at + q.len)
+    if a < b { out = out.push(if q.replaced { Piece { len: b - a, ..q } } else { Piece { len: b - a, start: q.start + a - q.at, end: q.start + b - q.at, ..q } }) }
+  }
+  out
+}
 
 fn list_of(p: Input, open: Int) -> Array[(Int, Int)] {
   let mut out: Array[(Int, Int)] = []
@@ -5597,6 +5637,8 @@ fn blankets(p: Input) -> String {
       bounds = bounds.push((i, end))
       i = end + 1
     }
+    // The parser reports a missing bound.
+    if bounds.is_empty() || p.w[params[0].1 - 1] == "+" || bounds.iter().any(fn(r: (Int, Int)) { r.0 == r.1 }) { continue }
     let interface = p.w[site.interface..<site.target - 1]
     let has = fn(words: Array[String], target: Array[String]) { sites.iter().any(fn(s: Site) { p.w[s.interface..<s.target - 1] == words && p.w[s.target..<s.open] == target }) }
     let mut own = ""
@@ -5606,10 +5648,14 @@ fn blankets(p: Input) -> String {
       let (a, b) = bounds[0]
       if item.start == site.start || p.w[item.interface..<item.target - 1] != p.w[a..<b] || !bounds.iter().all(fn(r: (Int, Int)) { has(p.w[r.0..<r.1], target) }) { continue }
       // The checker reports an overlap, so it must see the blanket impl.
-      if has(interface, target) { conflict = true }
-      let text = sliced(p, item.target, item.open)
-      if let Some(body) = retyped(p, site.open, p.close[site.open] + 1, Map.new().insert(p.w[site.target], text)) {
-        own += copy_line(0, p.ts[site.open].start) + "impl" + sliced(p, item.start + 1, item.interface) + " " + sliced(p, site.interface, site.target - 1) + " for " + text + " " + body + "\n"
+      let mut same: Array[String] = []
+      for word in interface { same = same.concat(if word == p.w[site.target] { target } else { [word] }) }
+      if has(same, target) { conflict = true }
+      let types = Map.new().insert(p.w[site.target], sliced(p, item.target, item.open))
+      if let (Some(name), Some(body)) = (retyped(p, site.interface, site.target - 1, types), retyped(p, site.open, p.close[site.open] + 1, types)) {
+        let at = p.ts[site.start].start
+        let head = [inserted("impl", at), kept(p, item.start + 1, item.interface), inserted(" ", at)].concat(name)
+        own += copy(0, head.push(inserted(" for ", at)).push(kept(p, item.target, item.open)).push(inserted(" ", at)).concat(body), []) + "\n"
       }
     }
     if !conflict { out += own }
@@ -5617,7 +5663,8 @@ fn blankets(p: Input) -> String {
   out
 }
 
-fn defaults(p: Input) -> String {
+// `outer` are the copies which the source already has.
+fn defaults(p: Input, outer: Array[Piece]) -> String {
   let sites = implementations(p)
   let end = p.w.len() - 1
   let mut out = ""
@@ -5625,13 +5672,13 @@ fn defaults(p: Input) -> String {
   if p.w.contains("source") && !p.w.iter().enumerate().any(fn(e: (Int, String)) { e.1 == "trait" && e.0 < end && p.w[e.0 + 1] == "Error" }) {
     for s in sites {
       if p.w[s.interface] == "Error" && s.interface + 2 == s.target && !s.methods.contains("source") {
-        out += copy_line(p.ts[s.start].start + 1, p.ts[s.start].start) + sliced(p, s.start, s.open) + " { fn source(self: Self) -> Option[String] { None } }\n"
+        out += copy(p.ts[s.start].start + 1, [kept(p, s.start, s.open), inserted(" { fn source(self: Self) -> Option[String] { None } }\n", p.ts[s.start].start)], outer)
       }
     }
   }
   let mut i = 0
   while i < end {
-    if p.w[i] == "trait" && p.w[i + 2] == "[" {
+    if p.w[i] == "trait" && i + 2 < end && p.w[i + 2] == "[" {
       let open = until(p, p.close[i + 2] + 1, end, ["{"])
       let params = parameter_names(p, i + 2)
       let users = sites.iter().filter(fn(s: Site) { p.w[s.interface] == p.w[i + 1] && p.w[s.interface + 1] == "[" }).collect()
@@ -5647,7 +5694,8 @@ fn defaults(p: Input) -> String {
           let mut types: Map[String, String] = Map.new()
           for k in 0..<params.len() { types = types.insert(params[k], sliced(p, args[k].0, args[k].1)) }
           if let Some(body) = retyped(p, start, after, types) {
-            out += copy_line(p.ts[s.start].start + 1, p.ts[start].start) + sliced(p, s.start, s.open) + " { " + body + " }\n"
+            let at = p.ts[start].start
+            out += copy(p.ts[s.start].start + 1, [kept(p, s.start, s.open), inserted(" { ", at)].concat(body).push(inserted(" }\n", at)), outer)
           }
         }
       }
@@ -5667,49 +5715,61 @@ pub fn instantiated(source: String) -> String {
     return source
   }
   let extra = blankets(p)
-  let p = if extra == "" { p } else { prepare(lexer.lex(source + extra)) }
-  source + extra + defaults(p)
+  if extra == "" {
+    return source + defaults(p, [])
+  }
+  let text = source + extra
+  text + defaults(prepare(lexer.lex(text)), copies(text))
 }
 
 // The source without its copies.
 pub fn authored(source: String) -> String { source.split("\n" + COPY)[0] }
 
-// The copied line that has the byte offset `at`: where the text of its copy
-// was written, the lines after that text starts and the bytes before `at`.
-fn copied_at(source: String, at: Int) -> Option[(Int, Int, Int)] {
-  let mut end = 0
-  let mut found: Option[(Int, Int, Int)] = None
-  for line in source.split("\n") {
-    let begin = end
-    end += line.byte_len() + 1
-    if line.starts_with(COPY) { found = Some((line.split(":").last().unwrap_or("").to_int().unwrap_or(0), -1, 0)) }
-    else if let Some((start, lines, _)) = found { found = Some((start, lines + 1, at - begin)) }
-    if at < end { break }
+// Where each byte of the copies was written, in the order of the text.
+pub fn copies(source: String) -> Array[Piece] {
+  let mut out: Array[Piece] = []
+  let parts = source.split("\n" + COPY)
+  let mut end = parts[0].byte_len()
+  for part in parts[1..<parts.len()] {
+    let line = part.split("\n")[0]
+    let mut at = end + 1 + COPY.byte_len() + line.byte_len() + 1
+    for piece in line.split(" ") {
+      let n = piece.split(",")
+      if n.len() < 3 { continue }
+      let len = number_of(n[0])
+      out = out.push(Piece { at, len, start: number_of(n[1]), end: number_of(n[2]), replaced: n.len() > 3 })
+      at += len
+    }
+    end += 1 + COPY.byte_len() + part.byte_len()
   }
-  found
+  out
 }
 
-// Where the text at the byte offset `at` of a source with copies was
-// written. A type argument can change the length of a line, but not the
-// number of lines, so the line is exact and the column can be off.
-pub fn written(source: String, at: Int) -> Int {
-  let (start, lines, column) = match if source.contains(COPY) { copied_at(source, at) } else { None } { Some(c) => c, None => return at }
-  if lines <= 0 {
-    return start
+fn number_of(s: String) -> Int { s.to_int().unwrap_or(0) }
+
+// The piece with the byte offset `at`.
+fn piece_at(map: Array[Piece], at: Int) -> Option[Piece] {
+  let mut low = 0
+  let mut high = map.len()
+  while low < high {
+    let mid = (low + high) / 2
+    if map[mid].at + map[mid].len <= at { low = mid + 1 } else { high = mid }
   }
-  let mut begin = 0
-  let mut left = lines
-  for line in source.split("\n") {
-    let end = begin + line.byte_len()
-    if end >= start {
-      if left == 0 {
-        return if begin + column < end { begin + column } else { end }
-      }
-      left -= 1
-    }
-    begin = end + 1
+  if low < map.len() && map[low].at <= at { Some(map[low]) } else { None }
+}
+
+// Where the text [start, end) of a source with the copies `map` was written.
+// A place in replaced text is the whole text that it replaces.
+pub fn written(map: Array[Piece], start: Int, end: Int) -> (Int, Int) {
+  if map.is_empty() || start < map[0].at {
+    return (start, end)
   }
-  start
+  let from = match piece_at(map, start) { Some(q) => if q.replaced { q.start } else { q.start + start - q.at }, None => return (start, end) }
+  if end <= start {
+    return (from, from)
+  }
+  let to = match piece_at(map, end - 1) { Some(q) => if q.replaced { q.end } else { q.start + end - q.at }, None => from }
+  (from, from.max(to))
 }
 
 // Move each copied default method to the impl that inherits it.
@@ -5759,9 +5819,63 @@ fn default_bodies_and_blanket_impls_have_a_copy_for_each_instance() {
   assert text.contains("fn all(self: Self, x: String) -> Array[String] {\n    let f = fn(T: Int) { T + 1 }\n    [x]\n  } }")
   let program = parse_syntax(text).unwrap()
   assert program.impls.iter().map(fn(i: ast.Impl) { i.methods.len() }).collect() == [2, 2]
+  let map = copies(text)
   let copy = text.byte_len() - text.split("[x]").last().unwrap().byte_len() - 3
-  assert written(text, copy) == source.split("[x]")[0].byte_len()
-  assert written(text, 5) == 5 && instantiated(text) == text && authored(text) == source && authored("a\n") == "a\n"
+  let x = source.split("[x]")[0].byte_len()
+  assert written(map, copy, copy + 3) == (x, x + 3)
+  assert written(map, 5, 9) == (5, 9) && instantiated(text) == text && authored(text) == source && authored("a\n") == "a\n"
   let blanket = "trait A { fn a(self: Self) -> Int }\ntrait B { fn b(self: Self) -> Int }\nimpl[T: A] B for T { fn b(self: Self) -> Int { self.a() } }\nimpl A for Int { fn a(self: Self) -> Int { self } }\nimpl A for Array[Int] { fn a(self: Self) -> Int { 0 } }\n"
   assert instantiated(blanket).contains("impl B for Int { fn b") && instantiated(blanket).contains("impl B for Array[Int] { fn b")
+}
+
+// The names q0, q1, ... stand in the default bodies and blanket impls. Each
+// copy of one must lead back to that name, in lines of any number and length.
+@test
+fn copies_map_each_byte_to_where_it_was_written() {
+  for source in [
+    "trait Get[T] { fn get(self: Self) -> T\n fn all(self: Self, x: T, y: T) -> Array[T] { let q1: T = x; [x, q1, q2(1)] } }\nstruct P { v: Int }\nimpl Get[Array[Int]] for P { fn get(self: Self) -> Array[Int] { [] } }\nimpl Get[String] for P { fn get(self: Self) -> String { \"\" } }\n",
+    "trait Get[T] {\n  fn get(self: Self) -> T\n  fn all(\n    self: Self, // 式 T\n    q0: T, q1: T) -> Array[T] {\n    [q0,\n      q1, q2(\"式\")]\n  }\n}\nstruct P { v: Int }\nimpl Get[Array[Int]] for P { fn get(self: Self) -> Array[Int] { [] } }\nimpl Get[String] for P { fn get(self: Self) -> String { \"\" } }\n",
+    "trait A { fn a(self: Self) -> Int }\ntrait Get[T] { fn get(self: Self) -> T { q1(self, 1) } }\nimpl[T: A] Get[T] for T { fn q2(self: T) -> T { q3(self) } }\nimpl A for Int { fn a(self: Self) -> Int { self } }\nimpl A for Array[Int] { fn a(self: Self) -> Int { 0 } }\n",
+  ] {
+    let text = instantiated(source)
+    let map = copies(text)
+    let mut found = 0
+    let whole = lexer.lex(source).source
+    let mut starts: Map[Int, Int] = Map.new()
+    for (k, at) in whole.offsets.iter().enumerate() { starts = starts.insert(at, k) }
+    let cs = lexer.lex(text)
+    for t in cs.tokens {
+      let word = lexer.text(cs.source, t)
+      let (start, end) = written(map, t.start, t.end)
+      if t.start < source.byte_len() {
+        assert (start, end) == (t.start, t.end)
+      } else if word.len() == 2 && word.starts_with("q") {
+        found += 1
+        assert starts.contains_key(start) && starts.contains_key(end) && lexer.slice(whole.chars, starts.get(start).unwrap(), starts.get(end).unwrap()) == word
+      } else if ![Kind.Trivia, Kind.Newline, Kind.Eof].contains(t.kind) {
+        assert start <= end && end <= source.byte_len()
+      }
+    }
+    assert found >= 6
+  }
+}
+
+// `instantiated` runs before the parser reports an error, so no source may
+// stop it, whatever it lacks.
+@test
+fn a_source_with_a_missing_token_gets_no_copy_and_no_trap() {
+  let bad = "trait A { fn a(self: Self) -> Int }\ntrait B { fn b(self: Self) -> Int }\n%\nimpl A for Int { fn a(self: Self) -> Int { self } }\n"
+  for head in ["impl[T:] B for T", "impl[T: ] B for T", "impl[T: +] B for T", "impl[T: A +] B for T", "impl[T: + A] B for T", "impl[T: A + + A] B for T", "impl[:] B for T", "impl[] B for T"] {
+    let source = bad.replace("%", head + " { fn b(self: Self) -> Int { 1 } }")
+    assert instantiated(source) == source
+    assert parse_syntax(source).is_err()
+  }
+  let good = "trait A { fn a(self: Self) -> Int }\ntrait G[T] { fn g(self: Self) -> T\n fn h(self: Self, x: T) -> T effects { Console } { x } }\nimpl[T: A] G[T] for T { fn g(self: Self) -> T { self } }\nimpl A for Int { fn a(self: Self) -> Int { self } }\nimpl G[Bool] for Int { fn g(self: Self) -> Bool { true } }\n"
+  let l = lexer.lex(good)
+  for t in l.tokens {
+    if t.kind == Kind.Trivia { continue }
+    let before = lexer.slice(l.source.chars, 0, t.first)
+    let _ = instantiated(before + lexer.slice(l.source.chars, t.last, l.source.chars.len()))
+    let _ = instantiated(before)
+  }
 }

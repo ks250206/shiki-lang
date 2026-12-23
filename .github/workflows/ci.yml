@@ -231,7 +231,28 @@ jobs:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
           SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
 
-      # Fails on any `legacy_fallback` of a default Native build (ADR 0368).
+      - id: z3-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/z3-debs
+          key: z3-debs-${{ runner.os }}-${{ env.ImageOS }}-${{ env.ImageVersion }}-v1
+      - name: Install Z3
+        run: |
+          if [ "${{ steps.z3-cache.outputs.cache-hit }}" = "true" ] && sudo dpkg -i ~/.cache/z3-debs/*.deb; then
+            true
+          else
+            sudo apt-get update -qq
+            sudo apt-get -f install -y -qq
+            sudo apt-get clean
+            sudo apt-get install -y --download-only z3
+            mkdir -p ~/.cache/z3-debs
+            rm -f ~/.cache/z3-debs/*.deb
+            cp /var/cache/apt/archives/*.deb ~/.cache/z3-debs/
+            sudo dpkg -i ~/.cache/z3-debs/*.deb
+          fi
+      # Fails on any `legacy_fallback` of a default Native build (ADR 0368). All
+      # suites of the repository, with its proofs; the programs and proofs of
+      # benchmarks-shiki (--external) are checked by hand.
       - name: Check that default Native builds are pure AOT
         env:
           SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
@@ -240,8 +261,7 @@ jobs:
         run: |
           ulimit -s 65536 || true
           cargo +stable build --locked --release -p shiki-cli --bin shiki
-          python3 -B scripts/native_aot.py --shard "$COVERAGE_SHARD" --jobs 4 --report "target/native-aot-${COVERAGE_SHARD%/*}.json" \
-            --suite std --suite docs --suite conformance --suite traps --suite diagnostics --suite langarena --suite techempower
+          python3 -B scripts/native_aot.py --shard "$COVERAGE_SHARD" --jobs 4 --report "target/native-aot-${COVERAGE_SHARD%/*}.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -272,6 +292,24 @@ jobs:
           name: shiki-wasm-check
           path: target/wasm-check.json
           if-no-files-found: ignore
+
+  # A shard cannot tell that another one lost an input.
+  native-aot:
+    needs: [scope, selfhost]
+    if: needs.scope.outputs.selfhost == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: shiki-native-aot-*
+          merge-multiple: true
+          path: target/native-aot
+      - run: python3 -B scripts/native_aot.py --combine target/native-aot/native-aot-[1-4].json
 
   rust:
     needs: [scope, wasi-artifacts]
