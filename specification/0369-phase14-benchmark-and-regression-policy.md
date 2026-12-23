@@ -204,12 +204,20 @@ HTTP が上の表のとおりである。
 | #658 | 遅延イテレータの融合と整列 | 採用 | [ADR 0282](0282-core-ir-iterator-fusion-and-bounds-check-elimination.md) |
 | #659 | コンテナの入れ子の更新 | 採用 | ADR 0348、[ADR 0355](0355-map-element-update-syntax.md) |
 | #660 | 文字列の位置と蓄積 | 採用 | [ADR 0354](0354-linear-string-positions-and-accumulation.md) |
-| #661 | 型付き JSON の復号 | 実装と ADR 0360 は別のブランチにあり、**この基点には入っていない** | ADR 0360 |
+| #661 | 型付き JSON の復号 | 採用。#620 の後の統合で入った（下記） | [ADR 0360](0360-native-json-token-readers.md) |
 
-#661 のブランチは `compiler/lower.shiki` と `compiler/native_formats.shiki` でウェーブ 2 と衝突する。
-同じ関数を両方が書き換えており、統合にはコンパイラの変更とブートストラップが要る。#620 は
-コンパイラを変えない issue なので、ここでは統合しない。`regression/json` の予算と時間は統合前の値で、
-統合する PR が `update-budgets` で下げる。
+#620 の基点には #661 が入っていなかった。その後の統合ブランチには両方があり、Linux の予算はそこで
+初めて作った。`regression/json` は Windows の予算が統合前の値、Linux の予算が統合後の値である。
+ホストが違うので大きさは比べられないが、回数は比べられる。
+
+| `regression/json` の指標 | 統合前（Windows） | 統合後（Linux） |
+| --- | ---: | ---: |
+| `alloc_count` | 328,852 | 142,178 |
+| `retain_count` | 2,071,123 | 270,351 |
+| `frame_count` | 1,098,882 | 210,680 |
+| `opcode_count` | 1,983,696 | 308,694 |
+
+Windows の予算は、その機械での次の `update-budgets` で下げる。今のままでも合格するが、改善を守れない。
 
 ### ABI v3 を維持する理由の現状
 
@@ -245,10 +253,11 @@ ADR 0353 は G0（#609、#611、#615、#616 の決着）を満たさないこと
 
 | 対象 | 状態 |
 | --- | --- |
-| Linux、macOS の予算と時間 | この道具では未計測。予算は最初の CI の報告から `update-budgets --report` で作る。それまで構造の判定は記録だけになる |
+| Linux の時間 | 未計測。予算（構造の指標）は計測した。gcc 15 で作り、2 回の値がすべて一致し、gcc 13 でも合格した |
+| macOS の予算と時間 | 未計測。予算は `check --allow-missing-budget` の報告から `update-budgets --report` で作る |
 | 前の版との時間の比較 | 未計測。前の版の Stage 2 をこの機械で作っていない |
 | 前の版との差（#609〜#617、#658〜#660） | 上の「各 issue が記録した前後の値」の引用だけ |
-| #661 を統合した後の JSON | 未計測 |
+| #661 を統合した後の JSON の時間 | 未計測。構造の指標は上の表にある |
 | ABI v4 の G1〜G3 | 未計測。上の「ABI v3 を維持する理由の現状」を参照 |
 | LangArena の完全な入力、外部の 11 プログラム、Go、CPython | 未計測。`bench_external.py` を使う |
 | TechEmpower の `/db` と `/fortunes`、wrk | 未計測。`bench_web.py` を使う |
