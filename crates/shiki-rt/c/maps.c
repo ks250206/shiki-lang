@@ -426,9 +426,30 @@ static int edit_tree(Frame *f, Slot root, int consume, Slot key, Slot value,
   return 1;
 }
 
-static int get_tree(Frame *f, Slot root, Slot key, int repr, Slot *out) {
-  Slot value = {0};
+// Whether a write of `hash` would change every node on its path in place.
+static int sole_path(Table *t, uint64_t hash) {
+  Hamt *node = (Hamt *)t->trie.owner;
+  for (unsigned shift = 0; node; shift += 5) {
+    if (!unique(&node->h)) return 0;
+    if (!node->bitmap) return 1;
+    if (!(node->bitmap & hamt_bit(hash, shift))) return 0;
+    node = (Hamt *)node->slots[hamt_index(node->bitmap, hash, shift)].owner;
+  }
+  return 0;
+}
+
+// `repr` + 64 reads through the record of a Map instead of its tree. With
+// `taken`, the plan writes this key back next: move the value out of the leaf
+// if the source is the only way to reach it (#659).
+static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot *out) {
+  Slot value = {0}, root = *source, *entry = NULL;
   int found = 0;
+  taken = taken && sole(source);
+  if (repr >= 64) {
+    repr -= 64;
+    taken = taken && fixed_slots(source);
+    root = project(root, 0);
+  }
   if (hashed(root) && !root.ptr) {
     Table *t = (Table *)root.owner;
     uint64_t hash;
@@ -437,7 +458,11 @@ static int get_tree(Frame *f, Slot root, Slot key, int repr, Slot *out) {
     Hamt *leaf = hamt_leaf(t, hash);
     if (leaf && !leaf_index(f->counts, leaf, key, &at)) return 0;
     found = leaf && at < leaf->h.len;
-    if (found) value = leaf->slots[at+1];
+    if (found) {
+      value = leaf->slots[at+1];
+      if (taken && value.owner && unique(&t->h) && sole_path(t, hash))
+        entry = &leaf->slots[at+1];
+    }
   } else {
     while (root.word) {
       int64_t cmp;
@@ -449,7 +474,7 @@ static int get_tree(Frame *f, Slot root, Slot key, int repr, Slot *out) {
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   const char *name = found ? "Some" : "None";
   if (repr == 33) {
-    *out = retain(f, value);
+    *out = entry ? vacate(entry) : retain(f, value);
     out->inner = value.kind;
     out->kind = NICHE_OPT;
   } else if (repr == 32) {
@@ -462,7 +487,7 @@ static int get_tree(Frame *f, Slot root, Slot key, int repr, Slot *out) {
     h->len = found;
     h->depth = depth(value) + 1;
     h->descriptor = name;
-    if (found) h->fields[0] = retain(f, value);
+    if (found) h->fields[0] = entry ? vacate(entry) : retain(f, value);
     *out = (Slot){.kind = VARIANT, .word = found, .owner = h,
                   .ptr = h->fields, .u.len = found};
   }

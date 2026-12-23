@@ -49,6 +49,7 @@ enum {
   OCTETS,
   BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
   SPENT, // #617: the slot of a dead owner, holding only its empty storage
+  VACANT, // #659: a child moved out of its container, `word` is its depth
   CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 122, TENSOR = 121
 };
 // ADR 0333 (#606). Where an owner's payload lives. Every constructor
@@ -639,6 +640,8 @@ static U depth(Slot v) {
     return v.owner->depth + 1;
   if (v.owner)
     return v.owner->depth;
+  // The container keeps its cached depth until the write fills the hole.
+  if (v.kind == VACANT) return (U)v.word;
   return v.kind == TAG || v.kind == INLINE;
 }
 // Exact depth of an array of Slots after an element that reached h->depth was
@@ -716,6 +719,40 @@ static Slot project(Slot v, size_t i) {
                   .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};
   }
   return v.owner->fields[i];
+}
+// #659. A read whose child the plan writes back, or never reads again. The
+// plan proves that no code can name the hole. Here the container must also be
+// the only reference to its owner, or another value could see the hole. Every
+// other case, and every layout without child Slots, retains the child.
+#define TAKE_VALUE 1024u
+static int sole(const Slot *v) {
+  return v->owner && !v->borrowed && unique(v->owner);
+}
+static Slot vacate(Slot *child) {
+  Slot v = *child;
+  *child = (Slot){.kind = VACANT, .word = (int64_t)depth(v)};
+  return v;
+}
+static int fixed_slots(const Slot *v) {
+  const Header *h = v->owner;
+  return (v->kind == RECORD || v->kind == VARIANT) && h &&
+         h->layout == PAYLOAD_INLINE && h->stride == sizeof(Slot) &&
+         h->fields == ((const FixedObject *)h)->slots;
+}
+static Slot take_field(Frame *f, Slot *src, size_t i) {
+  if (fixed_slots(src) && i < src->owner->len && src->owner->fields[i].owner &&
+      sole(src))
+    return vacate(&src->owner->fields[i]);
+  return retain(f, project(*src, i));
+}
+static Slot take_item(Frame *f, Slot *src, size_t i) {
+  Slot *child = (Slot *)src->ptr + i;
+  Header *h = src->owner;
+  // The write must be able to fill the hole in the same buffer.
+  if (child->owner && h->layout == PAYLOAD_SEPARATE && src->ptr == h->fields &&
+      src->u.len == h->len && sole(src))
+    return vacate(child);
+  return retain(f, *child);
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {
   Trap t = {code, s->span, msg, strlen(msg), ctx->frame};

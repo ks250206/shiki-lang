@@ -1,0 +1,135 @@
+// An update of a child changes only the variable it is written to (#659).
+// Every step keeps the container, the child or a closure over it, updates,
+// and prints both. A copy may be skipped only when nobody can see it.
+struct St { xs: Array[Int], k: Int }
+struct Text { o: String, k: Int }
+struct Opt { xs: Option[Array[Int]], k: Int }
+struct Grid { rows: Array[Array[Int]], w: Int }
+struct Table { m: Map[Int, Array[Int]], n: Int }
+
+impl St {
+  fn add(self: St, i: Int) -> St { St { xs: self.xs.push(i), ..self } }
+  fn pair(self: St, i: Int) -> (St, St) { (self, St { xs: self.xs.push(i), k: self.k + 1 }) }
+}
+
+fn grow(s: St, n: Int) -> St {
+  let mut s = s
+  for i in 0..<n { s.xs = s.xs.push(i) }
+  s
+}
+
+fn records() effects { Console } {
+  let mut s = St { xs: [1, 2], k: 7 }
+  let whole = s
+  s.xs = s.xs.push(3)
+  let child = s.xs
+  s.xs[0] = 9
+  let see = fn() { s }
+  s = St { xs: s.xs.push(4), ..s }
+  println((whole, child, see(), s))
+  let before = s
+  s = s.add(5)
+  println((before, s, s.pair(6), s))
+  println((grow(before, 2), before, grow(St { xs: [], k: 0 }, 3)))
+  let St { xs, k } = s
+  let rebuilt = St { xs: xs.push(8), k: k + 1 }
+  println((s, xs, rebuilt))
+  let moved = s.xs
+  s.xs = []
+  println((moved.push(10), moved, s))
+  s.xs = moved.push(11)
+  s.xs = s.xs.concat(s.xs)
+  println((moved, s))
+  s = St { xs: s.xs.push(s.xs.len()), k: s.xs.len() }
+  s = St { xs: s.xs, k: s.k }
+  println(s)
+}
+
+fn texts() effects { Console } {
+  let mut t = Text { o: "a", k: 1 }
+  let whole = t
+  t.o += "b"
+  let child = t.o
+  t.o += t.o
+  t = Text { o: t.o + "c", ..t }
+  println((whole, child, t))
+}
+
+fn tuples() effects { Console } {
+  let mut st = ([1], 0)
+  let whole = st
+  for i in 2..<5 {
+    let (a, k) = st
+    st = (a.push(i), k + 1)
+  }
+  let (a, k) = st
+  let next = (a.push(9), k)
+  println((whole, st, a, next))
+}
+
+fn options() effects { Console } {
+  let mut s = Opt { xs: None, k: 3 }
+  let none = s
+  s.xs = Some(s.xs.unwrap_or([]).push(1))
+  let one = s
+  let child = s.xs
+  s.xs = Some(s.xs.unwrap_or([]).push(2))
+  s = match s.xs { Some(xs) => Opt { xs: Some(xs.push(3)), ..s }, None => s }
+  println((none, one, child, s))
+}
+
+fn arrays() effects { Console } {
+  let mut g = [[1], [2]]
+  let outer = g
+  let row = g[1]
+  g[1] = g[1].push(3)
+  g[0] = g[1]
+  g[0][1] = 30
+  println((outer, row, g))
+  let mut s = Grid { rows: g, w: 2 }
+  let whole = s
+  s.rows[1][0] = s.rows[0][1]
+  s.rows[1] = s.rows[1].push(s.w)
+  println((whole, g, s))
+  let mut a = [1, 2, 3, 4]
+  let kept = a
+  a = a.swap(0, 3)
+  a = a.swap(1, 1)
+  println((kept, a))
+  a = a.take(a.len() - 1)
+  let short = a
+  a = a.take(1)
+  println((kept, short, a, a.take(0), a))
+}
+
+fn maps() effects { Console } {
+  let mut m: Map[Int, Array[Int]] = Map.new()
+  for i in 0..<9 { m = m.insert(i % 3, m.get(i % 3).unwrap_or([]).push(i)) }
+  let whole = m
+  let child = m.get(1).unwrap()
+  m = m.insert(1, m.get(1).unwrap_or([]).push(100))
+  println((whole, child, m))
+  let again = m
+  m = m.update(1, fn(a: Array[Int]) { a.push(200) })
+  m = m.update(7, fn(a: Array[Int]) { a.push(300) })
+  m = m.upsert(2, [], fn(a: Array[Int]) { a.push(400) })
+  m = m.upsert(8, [0], fn(a: Array[Int]) { a.push(500) })
+  println((again, m))
+  if let Some(a) = m.get(0) { m = m.insert(0, a.push(600)) }
+  if let Some(a) = m.get(9) { m = m.insert(9, a.push(700)) }
+  let mut t = Table { m, n: 1 }
+  let table = t
+  t.m = t.m.insert(0, t.m.get(0).unwrap_or([]).push(t.n))
+  let first = t.m.get(0)
+  t.m = t.m.insert(0, t.m.get(0).unwrap_or([]).push(t.m.len()))
+  println((table.m.get(0), first, t.m.get(0), m.get(0), again.get(0)))
+}
+
+fn main() effects { Console } {
+  records()
+  texts()
+  tuples()
+  options()
+  arrays()
+  maps()
+}

@@ -39,6 +39,56 @@ fn main() effects { Console } {
 (12.56, 12)
 ```
 
+## Updating fields, elements and Map entries
+
+A `let mut` variable accepts assignments to a place inside it: `p.x = v`,
+`p.xs[i] += v`, `t.0 = v`. For a `Map`, write a key as the index. `m[k] = v`
+inserts or replaces an entry. `m[k] += v` and `m[k] .= push(x)` update an
+existing one.
+
+```text title="map-updates.shiki"
+struct Shelf { name: String, stock: Map[String, Int] }
+
+fn count(words: Array[String]) -> Map[String, Int] {
+  let mut counts: Map[String, Int] = Map.new()
+  for w in words { counts = counts.update_or(w, 0, fn(n) { n + 1 }) }
+  counts
+}
+
+fn main() effects { Console } {
+  let mut s = Shelf { name: "A", stock: Map.new() }
+  s.stock["pen"] = 3
+  let before = s
+  s.stock["pen"] += 2
+  s.stock["ink"] = 1
+  println((before.stock, s.stock))
+
+  let mut lines: Map[String, Array[Int]] = Map.new()
+  for (i, w) in ["a", "b", "a"].iter().enumerate() {
+    if !lines.contains_key(w) { lines[w] = [] }
+    lines[w] .= push(i + 1)
+  }
+  println((lines, count(["a", "b", "a"])))
+}
+```
+
+```text
+(Map{"pen": 3}, Map{"ink": 1, "pen": 5})
+(Map{"a": [1, 3], "b": [2]}, Map{"a": 2, "b": 1})
+```
+
+- Assignments that use the old value, such as `+=`, `.=` and `m[k].x = v`, trap
+  with `SHK-R007` (`key ... not found in Map`) when the key is absent. Only `=` on
+  the last index inserts.
+- Read a value with `m.get(k)`. Reading `m[k]` is `SHK-T001`, because a missing key
+  is an ordinary case that `Option` makes you handle.
+- `update_or(k, init, f)` applies `f` on the first insertion too. `upsert(k, init, f)`
+  stores `init` as it is and does not call `f` when the key is absent, so counting with
+  `upsert(w, 0, fn(n) { n + 1 })` misses the first word.
+
+Assignments change only the variable. Copies made earlier, like `before` above,
+keep their value. See [ADR 0355](https://github.com/ks250206/shiki-lang/blob/main/specification/0355-map-element-update-syntax.md).
+
 ## Choosing a decode type
 
 Use `Json.decode[Config](text)?` inside a function returning a compatible

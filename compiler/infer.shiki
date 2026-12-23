@@ -74,6 +74,8 @@ pub struct St {
   // Every function's resolved references and types, by span key.
   pub defs: Map[Int, (Loc, Loc)],
   pub types: Map[Int, (Loc, Ty)],
+  // The keys through which the receiver of `m[k] .= f()` reads a Map entry.
+  pub entries: Array[Int],
 }
 
 type Out = Result[(St, Ty), Problem]
@@ -3026,7 +3028,7 @@ fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
   let eager = match t {
     Ty.TyIter(_) => ["all", "any", "find", "position", "rfind", "rposition", "find_map", "fold", "try_fold", "try_for_each", "reduce", "for_each", "min_by_key", "max_by_key", "min_by", "max_by", "partition", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
     Ty.TyArray(_) => ["sort_by", "retain", "dedup_by_key", "unique_by_key", "sort_by_key", "binary_search_by_key", "partition", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
-    Ty.TyMap(_, _) => ["update", "upsert", "filter", "map_values"].contains(member),
+    Ty.TyMap(_, _) => ["update", "update_or", "upsert", "filter", "map_values"].contains(member),
     Ty.TyOption(_) | Ty.TyResult(_, _) => ["map", "and_then", "filter", "or_else", "unwrap_or_else", "map_err"].contains(member),
     _ => false,
   }
@@ -3536,7 +3538,11 @@ fn index(st: St, base: Int, at: Int) -> Out {
       let (st, _) = expect(st, at, Ty.TyInt)?
       Ok((st, Ty.TyNever))
     },
-    Ty.TyMap(k, v) => Err(fail(st, st.arena[base].span, "SHK-T001", types.show(Ty.TyMap(k, v)) + " does not support indexing; use .get(key), which returns an Option")),
+    Ty.TyMap(k, v) if st.entries.contains(at) => {
+      let (st, i) = expect(st, at, k)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { v }))
+    },
+    Ty.TyMap(k, v) => Err(fail(st, st.arena[base].span, "SHK-T001", types.show(Ty.TyMap(k, v)) + " does not support indexing; use .get(key), which returns an Option (an index can only be assigned: `m[key] = value`, `m[key] += value` or `m[key] .= method()`)")),
     Ty.TySet(k) => Err(fail(st, st.arena[base].span, "SHK-T001", types.show(Ty.TySet(k)) + " does not support indexing; use .contains(item)")),
     Ty.TyString => Err(fail(st, st.arena[base].span, "SHK-T001", "String does not support indexing; use .get(i) for a character or .substring(start, end)")),
     other => {
@@ -5260,7 +5266,6 @@ fn assign(st: St, e: Expr, op: String) -> Out {
     let p = places[k]
     current = res(st, current)
     let collection = match current {
-      Ty.TyMap(_, _) => st.arena[p].kind == Syntax.PlaceIndex,
       Ty.TySet(_) => st.arena[p].kind == Syntax.PlaceIndex,
       _ => false,
     }
@@ -5286,6 +5291,14 @@ fn assign(st: St, e: Expr, op: String) -> Out {
           st = next
           diverges = diverges || i == Ty.TyNever
           item
+        },
+        Ty.TyMap(k, v) => {
+          let (next, i) = expect(st, st.arena[p].children[1], k)?
+          // Lowering calls Map methods with these types.
+          let owner = st.arena[st.arena[p].children[0]].span
+          st = note(note(next, loc(st, owner), current), loc(st, st.arena[p].span), v)
+          diverges = diverges || i == Ty.TyNever
+          v
         },
         Ty.TyEnumMap(k, v) => {
           let (next, i) = expect(st, st.arena[p].children[1], k)?
@@ -5361,7 +5374,17 @@ fn assign(st: St, e: Expr, op: String) -> Out {
       }
     }
   }
-  let (st, actual) = expect(st, c[c.len() - 1], rhs)?
+  let outer = st.entries
+  let mut entries: Array[Int] = []
+  if let Some(receiver) = ast.place_receiver(st.arena, c[0], c[c.len() - 1]) {
+    let mut id = receiver
+    while !st.arena[id].children.is_empty() {
+      if st.arena[id].children.len() == 2 { entries = entries.push(st.arena[id].children[1]) }
+      id = st.arena[id].children[0]
+    }
+  }
+  let (st, actual) = expect(St { entries, ..st }, c[c.len() - 1], rhs)?
+  let st = St { entries: outer, ..st }
   if op != "=" {
     let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
     if !compound && !types.exact_operator(resolved, op.replace("=", "")) && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
@@ -5372,8 +5395,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   Ok((st, if diverges { Ty.TyNever } else { actual }))
 }
 
-// `m["a"] = 1` on a Map or Set names the method that makes the updated
-// collection.
+// `s[x] = v` on a Set names the method that makes the updated collection.
 fn collection_index_assignment(st: St, target: Name, path: Array[Int], t: Ty) -> Problem {
   let mut place = target.text
   for p in path {
@@ -5391,10 +5413,7 @@ fn collection_index_assignment(st: St, target: Name, path: Array[Int], t: Ty) ->
       },
     }
   }
-  let fix = match t {
-    Ty.TyMap(_, _) => place + " = " + place + ".insert(key, value)",
-    _ => place + " = " + place + ".insert(item)",
-  }
+  let fix = place + " = " + place + ".insert(item)"
   fail(st, target.span, "SHK-T001", types.show(t) + " does not support index assignment; insert returns the updated collection: write `" + fix + "`")
 }
 
@@ -5670,7 +5689,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { lenient, problems: [], pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  let mut st = St { lenient, problems: [], pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
