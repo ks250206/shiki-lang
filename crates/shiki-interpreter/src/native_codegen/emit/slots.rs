@@ -719,7 +719,7 @@ impl<M: Module> Slots<'_, '_, M> {
                     .next()
                     .unwrap();
                 if (matches!(name, "WgMap" | "WgSet" | "WgDeque" | "WgU64") && names.len() == 1
-                    || name == "WgKeyHeap" && names.len() == 2)
+                    || name == "WgKeyHeap" && names.len() == 3)
                     && (adt.item.name.starts_with("std::wasmgc_prelude::")
                         || adt.item.name.starts_with("<prelude>::"))
                     // Shown as its canonical text.

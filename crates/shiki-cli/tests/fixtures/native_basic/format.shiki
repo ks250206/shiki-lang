@@ -17,4 +17,9 @@ fn main() effects { Console } {
   println([(255).format("#x"), (255).format("q"), (1234567).format(",")])
   println([1.5.format(".3"), (1.0 / 0.0).format(".3"), 1.5.format("x")])
   println(format("{:5}|{:.3}|{:+e}", -0.0, -0.0004, 12.0))
+  println(format("[{:>05}] [{:<05}] [{:*>06}] [{:05}] [{:>5}] [{:+05}]", -3, -3, -3, -3, -3, 3))
+  println(format("[{0:1$}] [{0:<1$}] [{0:01$}]", 7, 5u64))
+  println(format("[{:.1$}] [{2:>06.2}]", 1.2345, 2u64, 2.5))
+  let half = "a".repeat(524288)
+  println(format("{}{}", half, half).len())
 }

@@ -118,11 +118,12 @@ pub(super) fn calendar(op: &str, args: &[&[u8]]) -> Output {
     answer(op, types, args, standard::calendar::call)
 }
 
-/// The pixel operations of `std.image`, for the `raster` provider.
+/// The operations of `std.image`, for the `raster` provider.
 #[cfg(feature = "raster")]
 pub(super) fn raster(op: &str, args: &[&[u8]]) -> Output {
     let types = match op {
-        "Raster.gray" => "iiy",
+        "Raster.decode" => "y",
+        "Raster.rgb" | "Raster.png" | "Raster.jpeg" | "Raster.gray" => "iiy",
         "Raster.resize" => "iiyii",
         "Raster.crop" => "iiyiiii",
         "Raster.convolve" => "iiy[f]",
@@ -207,7 +208,26 @@ fn calendar_and_raster_packets() {
     };
     assert_eq!(crop(1), ok([n(1), n(1), n(3), vec![4, 5, 6]].concat()));
     assert_eq!(crop(2), err("crop outside image"));
-    // The encoders keep the raw operations with the provider's larger limits.
-    assert_eq!(raster("Raster.png", &[&image]), None);
+    // `std.image` has the interpreter's limits, not those of the raw codecs.
+    let png = raster("Raster.png", &[&image]).unwrap();
+    assert_eq!(png[0], 0);
+    assert_eq!(raster("Raster.decode", &[&png[1..]]), ok(image.clone()));
+    let wide = [n(4097), n(1), n(0)].concat();
+    let limit = if cfg!(target_family = "wasm") {
+        4096
+    } else {
+        65_536
+    };
+    assert_eq!(
+        raster("Raster.rgb", &[&wide]),
+        err(&format!(
+            "expected positive dimensions up to 4096, at most {limit} pixels"
+        ))
+    );
+    assert_eq!(
+        raster("Raster.decode", &[&[n(1), vec![0]].concat()]),
+        err("invalid image format")
+    );
+    assert_eq!(raster("Raster.unknown", &[&image]), None);
     assert_eq!(calendar("Calendar.date", &[b"\xff"]), None);
 }

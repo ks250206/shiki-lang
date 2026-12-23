@@ -5,6 +5,28 @@ fn b(xs: Array[Int]) -> Int { match xs { [] => 0, [x] => x, [x, .., y] => x + y 
 fn c(v: Bool, n: I8) -> Int { match (v, n) { (true, -128i8..=0i8) => 1, (true, 1i8..=127i8) => 2, (false, _) => 3 } }
 fn e(n: U64) -> Int { match n { 0 => 1, 1u64..=18446744073709551615u64 => 2 } }
 fn f(xs: Array[String]) -> Option[String] { match xs { [.., l] => Some(l), [] => None } }
+// A guard that fails leaves the later arms of the same number, however the
+// literal is written.
+fn guarded(v: U8, flag: Bool) -> Int {
+  match v {
+    1 if flag => 1,
+    1u8 => 2,
+    2u8 if flag => 3,
+    2 | 9u8 => 4,
+    0..=5 if !flag => 5,
+    _ => 6,
+  }
+}
+
+fn signed(v: I8, flag: Bool) -> Int {
+  match v {
+    -128 if flag => 1,
+    -128i8 => 2,
+    -127..=-1 => 3,
+    0i8..=127 => 4,
+  }
+}
+
 fn main() effects { Console } {
   println((a(0u8), a(127u8), a(128u8), a(255u8)))
   println((b([]), b([4]), b([1, 2, 3])))
@@ -24,4 +46,6 @@ fn main() effects { Console } {
   for s in ["ΑΣ", "ΑΣΑ", "Σ", " Σ", "Α.Σ", "ΑΣ.", "ΑΣ.Α", "ΟΔΥΣΣΕΥΣ ΣΑΣ", "1Σ"] { println((s.to_lower(), s.to_upper(), s.eq_ignore_case("ας"))) }
   let small = Complex(5e-324, 5e-324)
   println((small / small, Complex(1e300, 1e300) / Complex(1e300, 1e300), Complex(3.0, 4.0) / Complex(0.0, 1.0)))
+  println([guarded(1u8, true), guarded(1u8, false), guarded(2u8, true), guarded(2u8, false), guarded(9u8, true), guarded(3u8, true)])
+  println([signed(-128i8, false), signed(-128i8, true), signed(0i8, false), signed(127i8, true)])
 }

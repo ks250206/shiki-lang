@@ -366,7 +366,26 @@ fn raster(source: Packet, op: String) -> Result[(Int, Int, Array[Int]), String] 
   Ok((int(d, 1), int(d, 9), octets(d, 17).0))
 }
 fn pixels(width: Int, height: Int, data: Array[Int]) -> Result[Packet, String] {
-  packet().int(width).int(height).octets(data)
+  let size = packet().int(width).int(height)
+  match size.octets(data) {
+    Ok(source) => Ok(source),
+    // A bad size is reported before a bad sample.
+    Err(sample) => match raster(size.octets([])?, "Raster.rgb") {
+      Err(m) if m.starts_with("expected positive") || m.starts_with("invalid pixel") => Err(m),
+      _ => Err(sample),
+    },
+  }
+}
+fn encoded(source: Packet, op: String) -> Result[Array[Int], String] { Ok(octets(send_to(source, "raster", op)?, 1).0) }
+pub fn raster_rgb(width: Int, height: Int, data: Array[Int]) -> Result[(Int, Int, Array[Int]), String] {
+  raster(pixels(width, height, data)?, "Raster.rgb")
+}
+pub fn raster_decode(data: Array[Int]) -> Result[(Int, Int, Array[Int]), String] { raster(packet().octets(data)?, "Raster.decode") }
+pub fn raster_png(width: Int, height: Int, data: Array[Int]) -> Result[Array[Int], String] {
+  encoded(pixels(width, height, data)?, "Raster.png")
+}
+pub fn raster_jpeg(width: Int, height: Int, data: Array[Int]) -> Result[Array[Int], String] {
+  encoded(pixels(width, height, data)?, "Raster.jpeg")
 }
 pub fn raster_crop(width: Int, height: Int, data: Array[Int], x: Int, y: Int, w: Int, h: Int) -> Result[(Int, Int, Array[Int]), String] {
   raster(pixels(width, height, data)?.int(x).int(y).int(w).int(h), "Raster.crop")

@@ -555,6 +555,120 @@ fn main() {
     ]);
 }
 
+/// Issue #657. Programs that Stage 0 rejects must not reach Native Core.
+#[test]
+fn compile_fail_fixtures() {
+    macro_rules! files {
+        ($($name:literal),* $(,)?) => {
+            &[$(include_str!(concat!("../../../tests/compile-fail/", $name, ".shiki"))),*]
+        };
+    }
+    assert_same(files![
+        "literal_width",
+        "literal_width_negative",
+        "literal_width_unsigned",
+        "literal_width_pattern",
+        "or_pattern_bindings",
+        "or_pattern_names",
+        "or_pattern_types",
+        "format_specifier",
+        "format_unused_argument",
+    ]);
+}
+
+/// The bounds of every width, and one past them, with and without a suffix.
+#[test]
+fn literal_widths() {
+    let mut cases = vec![];
+    for (width, min, max) in [
+        ("I8", i128::from(i8::MIN), i128::from(i8::MAX)),
+        ("I16", i16::MIN.into(), i16::MAX.into()),
+        ("I32", i32::MIN.into(), i32::MAX.into()),
+        ("U8", 0, u8::MAX.into()),
+        ("U16", 0, u16::MAX.into()),
+        ("U32", 0, u32::MAX.into()),
+        ("U64", 0, u64::MAX.into()),
+    ] {
+        let suffix = width.to_lowercase();
+        for value in [min, max, min - 1, max + 1] {
+            cases.push(format!("fn main() {{\n  let x = {value}{suffix}\n}}\n"));
+            cases.push(format!("fn main() {{\n  let x: {width} = {value}\n}}\n"));
+        }
+        let past = (max + 1).min(i64::MAX.into());
+        cases.push(format!(
+            "fn f(x: {width}) -> Int {{ match x {{ {past} => 1, _ => 2 }} }}\nfn main() {{}}\n"
+        ));
+        cases.push(format!(
+            "fn f(x: {width}) -> {width} {{ x }}\nfn main() {{\n  let x = f({past})\n}}\n"
+        ));
+    }
+    let cases = cases.iter().map(String::as_str).collect::<Vec<_>>();
+    assert_same(&cases);
+}
+
+/// Bindings of or-patterns, range patterns and `format` templates.
+#[test]
+fn pattern_and_template_cases() {
+    let or = |arm: &str| {
+        format!(
+            "enum E {{ A(Int, String), B(String, Int), C(Int), D }}\n\
+             fn f(v: E) -> Int {{\n  match v {{\n    {arm}\n    _ => 0,\n  }}\n}}\nfn main() {{}}\n"
+        )
+    };
+    let format = |call: &str| format!("fn main() {{\n  let s = format({call})\n}}\n");
+    let mut cases = vec![
+        or("A(n, s) | B(s, n) => n + s.len(),"),
+        or("A(n, s) | B(n, s) => 1,"),
+        or("A(n, _) | B(_, n) | C(n) => n,"),
+        or("A(n, _) | C(m) => n,"),
+        or("C(n) | D => n,"),
+        or("D | C(n) => 1,"),
+    ];
+    for range in [
+        "0..=9",
+        "9..=0",
+        "3..3",
+        "3..=3",
+        "0..=300",
+        "'a'..='z'",
+        "'z'..='a'",
+    ] {
+        let subject = if range.starts_with('\'') {
+            "Char"
+        } else {
+            "U8"
+        };
+        cases.push(format!(
+            "fn f(x: {subject}) -> Int {{ match x {{ {range} => 1, _ => 2 }} }}\nfn main() {{}}\n"
+        ));
+    }
+    cases.extend(
+        [
+            r#""{:>05}", -3"#,
+            r#""{0:1$}", 7, 5u64"#,
+            r#""{:q}", 1"#,
+            r#""{}", 1, 2"#,
+            r#""{} {}", 1"#,
+            r#""{1} {0}", 1, 2"#,
+            r#""{1}", 1, 2"#,
+            r#""{", 1"#,
+            r#""}", 1"#,
+            r#""{{}}""#,
+            r#""{:x}", "a""#,
+            r#""{:x}", 255u8"#,
+            r#""{:e}", "a""#,
+            r#""{:.2}", 1.5"#,
+            r#""{:+}", "a""#,
+            r#""{0:1$}", 7, "wide""#,
+            r#""{:.1$}", 1.5, 2.5"#,
+            r#""{:?}", "a""#,
+        ]
+        .map(format),
+    );
+    let cases = cases.iter().map(String::as_str).collect::<Vec<_>>();
+    assert_same(&cases);
+}
+
 /// Duplicate declarations, parameters, fields, variants and members
 /// are rejected (`SHK-N002`, `SHK-T007`); `let` shadowing stays legal.
 #[test]

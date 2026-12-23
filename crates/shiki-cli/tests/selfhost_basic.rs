@@ -45,9 +45,23 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "access",
     "matching",
     "compress",
+    "dispatch",
+    "priorities",
 ];
 
-const TRAPS: &str = include_str!("fixtures/native_basic/traps.shiki");
+/// Programs whose first argument selects a case. Every case stops.
+const TRAPS: &[(&str, &str)] = fixtures!["traps", "diverging", "interleaving"];
+
+/// Named arguments are syntax that only the self-hosted frontend knows.
+const NAMED: &str = r#"import std.image as image
+
+fn main() effects { Console } {
+  println(image.decode(bytes: [0]).map(fn(im) { im.width }))
+  println(image.rgb(width: 4097, height: 1, pixels: Array.filled(12291, 0)).map(fn(im) { im.width }))
+  println(image.rgb(width: 300, height: 300, pixels: Array.filled(270000, 0)).map(fn(im) { im.width }))
+  println(image.rgb(width: 2, height: 1, pixels: [1, 2, 3, 4, 5, 6]).map(fn(im) { image.gray(im: im).unwrap().pixels }))
+}
+"#;
 
 fn compiler() -> &'static Path {
     static STAGE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
@@ -118,18 +132,38 @@ fn programs_match_the_interpreter() {
 fn traps_report_the_same_message_and_position() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    fs::write(dir.join("traps.shiki"), TRAPS).unwrap();
-    let exe = build(dir, "traps");
-    let cases = TRAPS
-        .lines()
-        .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
-        .count();
-    assert_eq!(cases, 52);
-    for case in 0..cases {
-        let case = case.to_string();
-        let expected = interpreter(dir, "traps", &[&case]);
-        assert!(!expected.status.success(), "case {case} did not stop");
-        let native = run(Command::new(&exe).current_dir(dir).arg(&case));
-        same(&format!("case {case}"), &native, &expected);
+    let mut counts = vec![];
+    for (name, source) in TRAPS {
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+        let exe = build(dir, name);
+        let cases = source
+            .lines()
+            .filter_map(|line| line.split_once(" => "))
+            .filter(|(case, _)| case.trim().parse::<usize>().is_ok())
+            .count();
+        counts.push(cases);
+        for case in 0..cases {
+            let case = case.to_string();
+            let expected = interpreter(dir, name, &[&case]);
+            assert!(!expected.status.success(), "{name} {case} did not stop");
+            let native = run(Command::new(&exe).current_dir(dir).arg(&case));
+            same(&format!("{name} {case}"), &native, &expected);
+        }
     }
+    assert_eq!(counts, [52, 78, 17]);
+}
+
+#[test]
+fn image_functions_take_named_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("named.shiki"), NAMED).unwrap();
+    let exe = build(dir, "named");
+    let output = run(Command::new(exe).current_dir(dir));
+    assert_eq!(text(&output.stderr), "");
+    let limit = "Err(\"expected positive dimensions up to 4096, at most 65536 pixels\")\n";
+    assert_eq!(
+        text(&output.stdout),
+        format!("Err(\"invalid image format\")\n{limit}{limit}Ok([2, 2, 2, 5, 5, 5])\n")
+    );
 }

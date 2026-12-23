@@ -2315,6 +2315,8 @@ pub fn array_binary_search[T](xs: Array[T], x: T) -> Result[Int, Int] {
 // The constructors are in basic.shiki.
 pub struct WgKeyHeap[T] {
   order: fn(T, T) -> Int,
+  // Compute the key of an item, which can trap, without comparing it.
+  enter: fn(T) -> Unit,
   items: Array[T],
 }
 
@@ -2325,19 +2327,20 @@ pub fn binaryheap_is_empty[T](h: WgKeyHeap[T]) -> Bool { h.items.len() == 0 }
 pub fn binaryheap_push[T](h: WgKeyHeap[T], x: T) -> WgOr[WgKeyHeap[T]] {
   if !intrinsic_value_nests(x) { return nested(x, h) }
   let order = h.order
-  // The evaluator computes the key even for the first item: let it trap.
-  let mut lo = if h.items.len() == 0 { 0 * order(x, x) } else { 0 }
+  let enter = h.enter
+  enter(x)
+  let mut lo = 0
   let mut hi = h.items.len()
   while lo < hi {
     let mid = lo + (hi - lo) / 2
     if order(h.items[mid], x) <= 0 { lo = mid + 1 } else { hi = mid }
   }
-  WgOk(WgKeyHeap { order, items: insert_at(h.items, lo, x) })
+  WgOk(WgKeyHeap { order, enter, items: insert_at(h.items, lo, x) })
 }
 
 pub fn binaryheap_pop[T](h: WgKeyHeap[T]) -> Option[(T, WgKeyHeap[T])] {
   let n = h.items.len()
-  if n == 0 { None } else { Some((h.items[0], WgKeyHeap { order: h.order, items: range_of(h.items, 1, n) })) }
+  if n == 0 { None } else { Some((h.items[0], WgKeyHeap { order: h.order, enter: h.enter, items: range_of(h.items, 1, n) })) }
 }
 
 pub fn binaryheap_peek[T](h: WgKeyHeap[T]) -> Option[T] { array_first(h.items) }

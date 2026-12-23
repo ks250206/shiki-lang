@@ -112,7 +112,7 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` の出力は Cranelift だけが扱います。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
 
-`--target native --pipeline core` では、次の基本操作も Stage 2 がそのまま変換します。結果、診断の文面と位置はインタプリタと同じです（[ADR 0353](https://github.com/ks250206/shiki-lang/blob/main/specification/0353-native-basic-operations.md)）。ただし、列挙型をキーにした `Map`・`Set` の並びは、インタプリタではバリアント名の順、ネイティブでは宣言の順になります。
+`--target native --pipeline core` では、次の基本操作も Stage 2 がそのまま変換します。結果、診断の文面と位置はインタプリタと同じです（[ADR 0362](https://github.com/ks250206/shiki-lang/blob/main/specification/0362-native-basic-operations.md)）。ただし、構造体や列挙型をキーに含む `Map`・`Set` の並びは異なります。インタプリタはバリアント名とフィールド名の順、ネイティブは宣言の順に比べます。`keys()`・`values()`・`for` と表示の順序に影響します。どちらの実行方法でも同じ順序が必要なら、`Int` や `String` をキーにするか、結果を整列してください（[#591](https://github.com/ks250206/shiki-lang/issues/591) で扱います）。
 
 - `Int` の `**`・`gcd`・`clamp`・`checked_*` などと、`F64` の数学関数。
 - `U8`〜`U64` と `I8`〜`I32` の範囲検査付き演算、単位付きの数と複素数の演算、`std.exact` の演算子。

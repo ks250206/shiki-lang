@@ -1,0 +1,261 @@
+module template
+
+// The templates of `format` (ADR 0123): text and fields, each with the
+// position of its argument and a specifier. A port of `parse_template`
+// and `FormatSpec::parse` of `shiki_interpreter::basics`.
+
+pub const LIMIT: Int = 1048576
+
+pub enum Class { Integer, Float, Other, Unknown }
+
+pub struct Spec {
+  pub plus: Bool,
+  pub alternate: Bool,
+  pub zero: Bool,
+  pub width: Int,
+  // The argument that gives the width or the precision, or -1.
+  pub width_arg: Int,
+  pub precision_arg: Int,
+  pub group: String,
+  // "", "?", "f", "e", "E", "g", "G", "x", "X", "b" or "o".
+  pub kind: String,
+}
+
+pub enum Piece { Text(String), Field(Int, String, Spec) }
+
+fn at(cs: Array[Char], i: Int, c: Char) -> Bool { i < cs.len() && cs[i] == c }
+
+fn aligns(cs: Array[Char], i: Int) -> Bool { at(cs, i, '<') || at(cs, i, '>') || at(cs, i, '^') }
+
+fn slice(cs: Array[Char], from: Int, to: Int) -> String {
+  let mut out = ""
+  for i in from..<to { out += cs[i].to_string() }
+  out
+}
+
+fn digits(cs: Array[Char], from: Int) -> Int {
+  let mut i = from
+  while i < cs.len() && cs[i].is_ascii_digit() { i += 1 }
+  i
+}
+
+// The decimal number at `from..<to`, or None above `limit`.
+fn number(cs: Array[Char], from: Int, to: Int, limit: Int) -> Option[Int] {
+  let mut n = 0
+  for i in from..<to {
+    n = n * 10 + cs[i].to_int() - 48
+    if n > limit {
+      return None
+    }
+  }
+  Some(n)
+}
+
+fn is_radix(kind: String) -> Bool { ["x", "X", "b", "o"].contains(kind) }
+
+fn is_real(kind: String) -> Bool { ["f", "e", "E", "g", "G"].contains(kind) }
+
+pub fn parse_spec(text: String) -> Option[Spec] {
+  let cs = text.chars().collect()
+  let mut i = if aligns(cs, 1) { 2 } else if aligns(cs, 0) { 1 } else { 0 }
+  let plus = at(cs, i, '+')
+  if plus { i += 1 }
+  let alternate = at(cs, i, '#')
+  if alternate { i += 1 }
+  // `0$` takes the width from argument 0; it is not the zero flag.
+  let zero = at(cs, i, '0') && !at(cs, i + 1, '$')
+  if zero { i += 1 }
+  let mut width = 0
+  let mut width_arg = -1
+  let mut end = digits(cs, i)
+  if end > i {
+    let argument = at(cs, end, '$')
+    match number(cs, i, end, LIMIT) {
+      Some(n) => {
+        if argument { width_arg = n } else { width = n }
+      },
+      None => return None,
+    }
+    i = if argument { end + 1 } else { end }
+  }
+  let mut group = ""
+  if at(cs, i, ',') || at(cs, i, '_') {
+    group = cs[i].to_string()
+    i += 1
+  }
+  let mut precise = false
+  let mut precision_arg = -1
+  if at(cs, i, '.') {
+    precise = true
+    i += 1
+    end = digits(cs, i)
+    if end == i {
+      return None
+    }
+    let argument = at(cs, end, '$')
+    match number(cs, i, end, if argument { LIMIT } else { 18 }) {
+      Some(n) => {
+        if argument { precision_arg = n }
+      },
+      None => return None,
+    }
+    i = if argument { end + 1 } else { end }
+  }
+  let rest = slice(cs, i, cs.len())
+  if !(rest == "" || rest == "?" || is_radix(rest) || is_real(rest)) {
+    return None
+  }
+  if is_radix(rest) && precise {
+    return None
+  }
+  if rest == "?" && (precise || plus || alternate || zero) {
+    return None
+  }
+  if group != "" && (zero || rest == "e" || rest == "E" || rest == "?" || is_radix(rest) && group == ",") {
+    return None
+  }
+  let kind = if rest == "" && precise { "f" } else { rest }
+  Some(Spec { plus, alternate, zero, width, width_arg, precision_arg, group, kind })
+}
+
+// None for a malformed template. A field keeps the text of its specifier.
+pub fn parse(text: String) -> Option[Array[Piece]] {
+  let cs = text.chars().collect()
+  let mut pieces: Array[Piece] = []
+  let mut part = ""
+  let mut next = 0
+  let mut i = 0
+  while i < cs.len() {
+    let c = cs[i]
+    i += 1
+    if c != '{' && c != '}' {
+      part += c.to_string()
+      continue
+    }
+    if at(cs, i, c) {
+      part += c.to_string()
+      i += 1
+      continue
+    }
+    if c == '}' {
+      return None
+    }
+    let from = i
+    while i < cs.len() && cs[i] != '}' {
+      if cs[i] == '{' {
+        return None
+      }
+      i += 1
+    }
+    if i == cs.len() {
+      return None
+    }
+    let mut colon = from
+    while colon < i && cs[colon] != ':' { colon += 1 }
+    let mut position = next
+    if colon == from { next += 1 } else {
+      if digits(cs, from) != colon {
+        return None
+      }
+      match number(cs, from, colon, LIMIT) { Some(n) => { position = n }, None => return None }
+    }
+    let written = if colon < i { slice(cs, colon + 1, i) } else { "" }
+    match parse_spec(written) {
+      Some(spec) => {
+        if part != "" { pieces = pieces.push(Piece.Text(part)) }
+        part = ""
+        pieces = pieces.push(Piece.Field(position, written, spec))
+      },
+      None => return None,
+    }
+    i += 1
+  }
+  if part != "" { pieces = pieces.push(Piece.Text(part)) }
+  Some(pieces)
+}
+
+// Whether the fields use exactly the arguments 0..<count, each at least
+// once, as a value, width or precision.
+pub fn uses_all(pieces: Array[Piece], count: Int) -> Bool {
+  let mut used = Array.filled(count, false)
+  for piece in pieces {
+    if let Piece.Field(i, _, spec) = piece {
+      for index in [i, spec.width_arg, spec.precision_arg] {
+        if index >= count {
+          return false
+        }
+        if index >= 0 { used[index] = true }
+      }
+    }
+  }
+  used.iter().all(fn(u: Bool) { u })
+}
+
+pub fn accepts(spec: Spec, class: Class) -> Bool {
+  if class == Class.Unknown || spec.kind == "?" {
+    return true
+  }
+  if is_real(spec.kind) {
+    return class == Class.Float
+  }
+  if is_radix(spec.kind) {
+    return class == Class.Integer
+  }
+  !spec.alternate && (class != Class.Other || !(spec.plus || spec.zero || spec.group != ""))
+}
+
+// What a field with this specifier shows, for a diagnostic.
+pub fn wanted(spec: Spec) -> String {
+  if is_real(spec.kind) {
+    return "a floating-point value"
+  }
+  if spec.kind == "" && !spec.alternate {
+    return "a number"
+  }
+  "an integer"
+}
+
+fn show(text: String) -> String {
+  match parse(text) {
+    None => "invalid",
+    Some(pieces) => {
+      let mut out = ""
+      for piece in pieces {
+        out += match piece {
+          Piece.Text(s) => "[" + s + "]",
+          Piece.Field(i, written, spec) => "<" + i.to_string() + " " + written + " " + spec.kind + " " + spec.width_arg.to_string() + " " + spec.precision_arg.to_string() + ">",
+        }
+      }
+      out
+    },
+  }
+}
+
+@test
+fn templates() {
+  assert show("a{{{}}}b{0:x}{:>5}") == "[a{]<0   -1 -1>[}b]<0 x x -1 -1><1 >5  -1 -1>"
+  assert show("{:0$.1$}") == "<0 0$.1$ f 0 1>"
+  assert show("{:0<4}") == "<0 0<4  -1 -1>"
+  for bad in ["{", "}", "{a}", "{:q}", "{:.}", "{:.19}", "{:1048577}", "{:.2x}", "{:+?}", "{:,x}", "{:0,}", "{:,e}", "{ {}"] {
+    assert show(bad) == "invalid"
+  }
+}
+
+@test
+fn usage() {
+  assert uses_all(parse("{0:1$}").unwrap(), 2)
+  assert !uses_all(parse("{}").unwrap(), 2)
+  assert !uses_all(parse("{} {}").unwrap(), 1)
+  assert !uses_all(parse("{:3$}").unwrap(), 1)
+}
+
+@test
+fn classes() {
+  assert accepts(parse_spec("05").unwrap(), Class.Integer)
+  assert !accepts(parse_spec("05").unwrap(), Class.Other)
+  assert !accepts(parse_spec(".2").unwrap(), Class.Integer)
+  assert !accepts(parse_spec("x").unwrap(), Class.Float)
+  assert !accepts(parse_spec("#").unwrap(), Class.Integer)
+  assert accepts(parse_spec(">5").unwrap(), Class.Other)
+  assert accepts(parse_spec("x").unwrap(), Class.Unknown)
+}

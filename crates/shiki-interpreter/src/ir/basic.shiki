@@ -643,27 +643,56 @@ pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
   None
 }
 
-pub fn iter_group_by_key[T, G](it: WgIter[T], f: fn(T) -> G) -> Array[(G, Array[T])] { array_group_by_key(iter_collect(it), f) }
+pub fn iter_group_by_key[T, G](it: WgIter[T], f: fn(T) -> G) -> Array[(G, Array[T])] {
+  let mut groups: WgGroups[T, G] = WgGroups { done: [], key: [], run: [] }
+  let mut cur = it
+  loop {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        groups = grouped_with(groups, f(x), x)
+        cur = rest
+      },
+      None => { return groups_done(groups) },
+    }
+  }
+}
 
 pub fn iter_top_k[T](it: WgIter[T], k: Int) -> WgOr[Array[T]] { best_iter(it, k, fn(x: T) { x }, true, "top_k") }
 pub fn iter_bottom_k[T](it: WgIter[T], k: Int) -> WgOr[Array[T]] { best_iter(it, k, fn(x: T) { x }, false, "bottom_k") }
 pub fn iter_top_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { best_iter(it, k, f, true, "top_k_by_key") }
 pub fn iter_bottom_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { best_iter(it, k, f, false, "bottom_k_by_key") }
 
-// k = 0 reads no input.
+// k = 0 reads no input. Each key is computed before the next pull, and all
+// of them before a source `cmp` runs.
 fn best_iter[T, K](it: WgIter[T], k: Int, f: fn(T) -> K, top: Bool, op: String) -> WgOr[Array[T]] {
-  best_of(if k > 0 { iter_collect(it) } else { [] }, k, f, top, op)
+  let mut pairs: Array[(K, T)] = []
+  let mut cur = it
+  while k > 0 {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        pairs = pairs.push((f(x), x))
+        cur = rest
+      },
+      None => { break },
+    }
+  }
+  best_pairs(pairs, k, top, op)
 }
 
 // ---- Array -----------------------------------------------------------------
 
 // The k best elements, best first; equal keys keep their input order.
 fn best_of[T, K](xs: Array[T], k: Int, f: fn(T) -> K, top: Bool, op: String) -> WgOr[Array[T]] {
+  let mut pairs: Array[(K, T)] = []
+  if k > 0 { for x in xs { pairs = pairs.push((f(x), x)) } }
+  best_pairs(pairs, k, top, op)
+}
+
+fn best_pairs[T, K](pairs: Array[(K, T)], k: Int, top: Bool, op: String) -> WgOr[Array[T]] {
   if k < 0 { return count_error(op) }
   let mut kept: Array[(K, T)] = []
   if k == 0 { return WgOk([]) }
-  for x in xs {
-    let key = f(x)
+  for (key, x) in pairs {
     let mut lo = 0
     let mut hi = kept.len()
     while lo < hi {
@@ -695,21 +724,22 @@ pub fn array_partition[T](xs: Array[T], f: fn(T) -> Bool) -> (Array[T], Array[T]
   (yes, no)
 }
 
+// The finished runs of equal keys, then the key (none before the first
+// element) and the elements of the current run.
+struct WgGroups[T, G] { done: Array[(G, Array[T])], key: Array[G], run: Array[T] }
+
+fn grouped_with[T, G](g: WgGroups[T, G], key: G, x: T) -> WgGroups[T, G] {
+  if g.key.len() == 0 { return WgGroups { done: g.done, key: [key], run: [x] } }
+  if intrinsic_value_eq(g.key[0], key) { return WgGroups { done: g.done, key: g.key, run: g.run.push(x) } }
+  WgGroups { done: g.done.push((g.key[0], g.run)), key: [key], run: [x] }
+}
+
+fn groups_done[T, G](g: WgGroups[T, G]) -> Array[(G, Array[T])] { if g.key.len() == 0 { g.done } else { g.done.push((g.key[0], g.run)) } }
+
 pub fn array_group_by_key[T, G](xs: Array[T], f: fn(T) -> G) -> Array[(G, Array[T])] {
-  let mut out: Array[(G, Array[T])] = []
-  let mut keys: Array[G] = []
-  let mut run: Array[T] = []
-  for x in xs {
-    let key = f(x)
-    if keys.len() > 0 && !intrinsic_value_eq(keys[0], key) {
-      out = out.push((keys[0], run))
-      run = []
-      keys = [key]
-    } else if keys.len() == 0 { keys = [key] }
-    run = run.push(x)
-  }
-  if keys.len() > 0 { out = out.push((keys[0], run)) }
-  out
+  let mut groups: WgGroups[T, G] = WgGroups { done: [], key: [], run: [] }
+  for x in xs { groups = grouped_with(groups, f(x), x) }
+  groups_done(groups)
 }
 
 pub fn array_windows[T](xs: Array[T], width: Int) -> WgOr[Array[Array[T]]] {
@@ -1032,21 +1062,39 @@ pub fn set_range_inclusive[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] {
 pub fn deque_from[T](xs: Array[T]) -> WgDeque[T] { WgDeque { items: xs } }
 
 pub fn binaryheap_new[T]() -> WgKeyHeap[T] { binaryheap_max() }
-pub fn binaryheap_min[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(a, b) }, items: [] } }
-pub fn binaryheap_max[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(b, a) }, items: [] } }
+pub fn binaryheap_min[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(a, b) }, enter: fn(_: T) { () }, items: [] } }
+pub fn binaryheap_max[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(b, a) }, enter: fn(_: T) { () }, items: [] } }
 pub fn binaryheap_min_by_key[T, K](key: fn(T) -> K) -> WgKeyHeap[T] {
-  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(a), key(b)) }, items: [] }
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(a), key(b)) }, enter: fn(x: T) { compute(key(x)) }, items: [] }
 }
 pub fn binaryheap_max_by_key[T, K](key: fn(T) -> K) -> WgKeyHeap[T] {
-  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(b), key(a)) }, items: [] }
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(b), key(a)) }, enter: fn(x: T) { compute(key(x)) }, items: [] }
 }
 
+fn compute[K](_: K) -> Unit { () }
+
+// Each item enters before the next pull, so a key or a `cmp` that traps
+// does so where the evaluator's insertions would.
 fn heap_of[T](heap: WgKeyHeap[T], it: WgIter[T]) -> WgKeyHeap[T] {
   let order = heap.order
-  let xs = iter_collect(it)
-  // One item is never compared, but its key must still be computed.
-  let first = if xs.len() == 1 { order(xs[0], xs[0]) } else { 0 }
-  WgKeyHeap { order, items: if first == 0 { merge_sort(xs, order) } else { xs } }
+  let enter = heap.enter
+  let mut items: Array[T] = []
+  let mut kept = 0
+  let mut cur = it
+  loop {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        enter(x)
+        if items.len() > 0 && order(items[items.len() - 1], x) <= 0 { kept += 1 }
+        items = items.push(x)
+        cur = rest
+      },
+      None => { break },
+    }
+  }
+  // Items that arrive in order need no sort.
+  if kept + 1 < items.len() { items = merge_sort(items, order) }
+  WgKeyHeap { order, enter, items }
 }
 pub fn iter_to_min_heap[T](it: WgIter[T]) -> WgKeyHeap[T] { heap_of(binaryheap_min(), it) }
 pub fn iter_to_max_heap[T](it: WgIter[T]) -> WgKeyHeap[T] { heap_of(binaryheap_max(), it) }

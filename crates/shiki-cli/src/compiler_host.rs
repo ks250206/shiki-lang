@@ -259,33 +259,18 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             &[("Hash.", "native_"), ("Digest.", "science.digest_")],
             include_str!("providers/hash.shiki"),
         ),
-        // The codecs work on dense bytes with the provider's own limits. The
-        // pixel operations keep the arrays and limits of the interpreter.
-        "std.image" => {
-            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            SOURCE.get_or_init(|| {
-                let source = patched(
-                    key,
-                    "import std.wire\nimport std.science\n",
-                    &[
-                        ("Raster.crop(", "science.raster_crop("),
-                        ("Raster.resize(", "science.raster_resize("),
-                        ("Raster.gray(", "science.raster_gray("),
-                        ("Raster.convolve(", "science.raster_convolve("),
-                        (
-                            "Cnn.batch(limit, s, images.values)?",
-                            "let checked = nn.batch_with_limit(s, images.values, limit)?",
-                        ),
-                    ],
-                    include_str!("providers/image.shiki"),
-                );
-                let (head, rest) = source.split_once("pub fn decode_bytes(").unwrap();
-                let (_, rest) = rest.split_once("fn unpack(").unwrap();
-                let (unpack, rest) = rest.split_once("pub fn rgb(").unwrap();
-                let (_, tail) = rest.split_once("pub fn crop(").unwrap();
-                format!("{head}fn unpack({unpack}pub fn crop({tail}")
-            })
-        }
+        // The provider runs the interpreter's own code, with its limits.
+        "std.image" => patched!(
+            SCIENCE,
+            &[
+                ("Raster.", "science.raster_"),
+                (
+                    "Cnn.batch(limit, s, images.values)?",
+                    "let checked = nn.batch_with_limit(s, images.values, limit)?",
+                ),
+            ],
+            "",
+        ),
         "std.nn" => patched!(
             "",
             &[("Cnn.batch(", "native_batch(")],
@@ -1488,46 +1473,321 @@ pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use shiki_syntax::{EffectRow, Function, Name, Prototype, Type, TypeParam};
     use std::collections::BTreeSet;
 
-    /// The public items a module declares at the top level, such as `fn crop`.
-    fn surface(source: &str) -> BTreeSet<String> {
-        source
-            .lines()
-            .filter_map(|line| line.strip_prefix("pub "))
-            .map(|line| line.strip_prefix("async ").unwrap_or(line))
-            .filter_map(|line| {
-                let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
-                Some(format!("{} {}", words.next()?, words.next()?))
-            })
-            .collect()
+    /// The standard modules that Native Core replaces. A module missing here
+    /// or without a provider fails the audit instead of being skipped.
+    const REPLACED: &[&str] = &[
+        "std.bytes",
+        "std.compress",
+        "std.crypto",
+        "std.csv",
+        "std.data",
+        "std.email",
+        "std.exact",
+        "std.hash",
+        "std.hdf5",
+        "std.ident",
+        "std.image",
+        "std.io",
+        "std.linalg",
+        "std.nanoid",
+        "std.netcdf",
+        "std.nn",
+        "std.numpy",
+        "std.otp",
+        "std.parquet",
+        "std.pde",
+        "std.random",
+        "std.regex",
+        "std.retry",
+        "std.serde",
+        "std.sparse",
+        "std.sync",
+        "std.tiff",
+        "std.time",
+        "std.ui",
+        "std.ulid",
+        "std.url",
+        "std.uuid",
+        "std.webformat",
+        "std.zarr",
+    ];
+
+    /// Modules that only the providers import. No program can name them.
+    const INTERNAL: &[&str] = &["std.octets", "std.science", "std.wire"];
+
+    /// A name without its module: `octets.Bytes` and `Bytes` are one type.
+    fn last(name: &str) -> &str {
+        name.rsplit(['.', ':']).next().unwrap()
     }
 
-    // Issue #657. A module that Native Core replaces keeps every public item
-    // of the module that `shiki check` and the interpreter read.
+    fn types(list: &[Type]) -> String {
+        let list: Vec<_> = list.iter().map(ty).collect();
+        list.join(", ")
+    }
+
+    fn ty(t: &Type) -> String {
+        match t {
+            Type::Const(n, _) => n.to_string(),
+            Type::Tensor(dtype, shape, _) => format!("Tensor[{dtype:?}, {}]", types(shape)),
+            // `T.Item` names its parameter; `octets.Bytes` only its module.
+            Type::Projection(name) if name.text.starts_with(char::is_uppercase) => {
+                name.text.clone()
+            }
+            Type::Projection(name) => last(&name.text).to_owned(),
+            Type::Numeric(n) => format!("{n:?}"),
+            Type::Named(name, args) if args.is_empty() => last(&name.text).to_owned(),
+            Type::Named(name, args) => format!("{}[{}]", last(&name.text), types(args)),
+            Type::Function(params, result, row) => {
+                format!("fn({}) -> {}{}", types(params), ty(result), effects(row))
+            }
+            Type::Dyn(names, _) => {
+                let names: Vec<_> = names.iter().map(|n| last(&n.text)).collect();
+                format!("dyn {}", names.join(" + "))
+            }
+        }
+    }
+
+    fn effects(row: &EffectRow) -> String {
+        let is_async = if row.async_callback { " async" } else { "" };
+        format!("{is_async}{row}")
+    }
+
+    fn generics(params: &[TypeParam], bounds: &[(Name, Name)]) -> String {
+        let params: Vec<_> = params
+            .iter()
+            .map(|p| {
+                let kind = if p.constant { "const " } else { "" };
+                let mut traits: Vec<_> = bounds
+                    .iter()
+                    .filter(|(name, _)| name.text == p.text)
+                    .map(|(_, bound)| last(&bound.text))
+                    .collect();
+                traits.sort_unstable();
+                format!("{kind}{}: {}", p.text, traits.join(" + "))
+            })
+            .collect();
+        format!("[{}]", params.join(", "))
+    }
+
+    fn params(list: &[(Name, Type)], local: &[usize]) -> String {
+        let list: Vec<_> = list
+            .iter()
+            .enumerate()
+            .map(|(i, (name, t))| {
+                let kind = if local.contains(&i) { "local " } else { "" };
+                format!("{kind}{}: {}", name.text, ty(t))
+            })
+            .collect();
+        format!("({})", list.join(", "))
+    }
+
+    fn result(t: Option<&Type>) -> String {
+        t.map_or("Unit".to_owned(), ty)
+    }
+
+    fn function(f: &Function) -> String {
+        let equations: Vec<_> = f
+            .equations
+            .iter()
+            .map(|e| {
+                let trait_name = last(&e.interface.text);
+                format!(
+                    "{}: {trait_name}.{} = {}",
+                    e.param.text,
+                    e.item.text,
+                    ty(&e.ty)
+                )
+            })
+            .collect();
+        format!(
+            "{}{}{}fn {}{}{} -> {}{} where [{}]",
+            if f.no_alloc { "@no_alloc " } else { "" },
+            if f.asynchronous { "async " } else { "" },
+            if f.generator { "gen " } else { "" },
+            last(&f.name.text),
+            generics(&f.generics, &f.bounds),
+            params(&f.params, &f.local_params),
+            result(f.result.as_ref()),
+            effects(&f.effects),
+            equations.join(", "),
+        )
+    }
+
+    fn prototype(f: &Prototype) -> String {
+        format!(
+            "{}{}fn {}{}{} -> {}{}",
+            if f.no_alloc { "@no_alloc " } else { "" },
+            if f.asynchronous { "async " } else { "" },
+            last(&f.name.text),
+            generics(&f.generics, &[]),
+            params(&f.params, &f.local_params),
+            result(f.result.as_ref()),
+            effects(&f.effects),
+        )
+    }
+
+    /// Everything a module's users can name, with its whole signature.
+    fn surface(source: &str) -> BTreeSet<String> {
+        let program = shiki_syntax::parse_syntax(source).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut items = BTreeSet::new();
+        // A type that is not public cannot be named, so neither can its methods.
+        let mut open: BTreeSet<&str> = BTreeSet::new();
+        for f in program.functions.iter().filter(|f| f.name.public) {
+            items.insert(function(f));
+        }
+        for op in program.operations.iter().filter(|op| op.name.public) {
+            items.insert(format!("effect {}", prototype(op)));
+        }
+        for s in program.structs.iter().filter(|s| s.name.public) {
+            open.insert(&s.name.text);
+            let kind = if s.affine { "affine " } else { "" };
+            let head = format!("{}{}", s.name.text, generics(&s.generics, &s.bounds));
+            items.insert(format!("{kind}struct {head}"));
+            for (name, t) in s.fields.iter().filter(|(name, _)| name.public) {
+                let default = s.defaults.contains_key(&name.text);
+                items.insert(format!(
+                    "field {}.{}: {} (default: {default})",
+                    s.name.text,
+                    name.text,
+                    ty(t)
+                ));
+            }
+        }
+        for e in program.enums.iter().filter(|e| e.name.public) {
+            open.insert(&e.name.text);
+            let kind = if e.affine { "affine " } else { "" };
+            let variants: Vec<_> = e
+                .variants
+                .iter()
+                .map(|(name, fields)| format!("{}({})", name.text, types(fields)))
+                .collect();
+            items.insert(format!(
+                "{kind}enum {}{} {{ {} }}",
+                e.name.text,
+                generics(&e.generics, &[]),
+                variants.join(", ")
+            ));
+        }
+        for t in program.declared_traits().filter(|t| t.name.public) {
+            open.insert(&t.name.text);
+            let supers: Vec<_> = t.supertraits.iter().map(|n| last(&n.text)).collect();
+            let head = format!("{}{}", t.name.text, generics(&t.generics, &[]));
+            items.insert(format!("trait {head}: {}", supers.join(" + ")));
+            for name in &t.associated {
+                items.insert(format!("type {}.{}", t.name.text, name.text));
+            }
+            for method in &t.methods {
+                let default = t.defaults.iter().any(|d| d.name.text == method.name.text);
+                items.insert(format!(
+                    "{} of {} (default: {default})",
+                    prototype(method),
+                    t.name.text
+                ));
+            }
+        }
+        for a in program.aliases.iter().filter(|a| a.name.public) {
+            open.insert(&a.name.text);
+            let head = format!("{}{}", a.name.text, generics(&a.generics, &[]));
+            items.insert(format!("type {head} = {}", ty(&a.target)));
+        }
+        for c in program.consts.iter().filter(|c| c.name.public) {
+            // `parse_syntax` leaves initializers unevaluated.
+            items.insert(format!("const {}: {}", c.name.text, ty(&c.ty)));
+        }
+        for i in &program.impls {
+            let builtin = !program.type_names().any(|n| n.text == i.target.text);
+            if !builtin && !open.contains(i.target.text.as_str()) {
+                continue;
+            }
+            let target = format!(
+                "{}{}",
+                last(&i.target.text),
+                generics(&i.generics, &i.bounds)
+            );
+            let head = match &i.interface {
+                Some(name) => {
+                    let args = types(&i.interface_args);
+                    format!("impl {}[{args}] for {target}", last(&name.text))
+                }
+                None => format!("impl {target}"),
+            };
+            if i.interface.is_some() {
+                items.insert(head.clone());
+            }
+            for (name, t) in &i.associated {
+                items.insert(format!("{head}: type {} = {}", name.text, ty(t)));
+            }
+            for f in &i.methods {
+                if i.interface.is_some() || f.name.public {
+                    items.insert(format!("{head}: {}", function(f)));
+                }
+            }
+        }
+        items
+    }
+
+    #[test]
+    fn surface_sees_every_part_of_a_signature() {
+        let base = "pub fn f[T: Ord](local a: Slice[T], b: Int) -> Int effects { Console } { b }\n\
+                    pub struct S { pub x: Int, y: Int }\n\
+                    impl S { pub fn m(self: S, k: Int) -> Int { k } fn hidden(self: S) -> Int { 1 } }\n\
+                    pub enum E { A(Int), B }\nfn private() -> Int { 1 }\npub fn g(x: E) {}\n";
+        let items = surface(base);
+        assert_eq!(items.len(), 6, "{items:?}");
+        for (from, to) in [
+            ("b: Int)", "c: Int)"),
+            ("b: Int)", "b: U8)"),
+            ("-> Int effects", "-> U8 effects"),
+            ("effects { Console }", ""),
+            ("[T: Ord]", "[T: Eq]"),
+            ("local a", "a"),
+            ("k: Int", "n: Int"),
+            ("pub fn m", "fn m"),
+            ("pub x: Int", "pub x: U8"),
+            ("A(Int)", "A(U8)"),
+            ("A(Int), B", "A(Int), B, C"),
+        ] {
+            assert!(base.contains(from), "{from}");
+            assert_ne!(surface(&base.replace(from, to)), items, "{from} -> {to}");
+        }
+        for same in [("y: Int", "z: U8"), ("x: E", "x: other.E")] {
+            assert_eq!(surface(&base.replace(same.0, same.1)), items, "{same:?}");
+        }
+    }
+
+    // Issue #657. A module that Native Core replaces keeps every public
+    // signature of the module that `shiki check` and the interpreter read,
+    // parameter names included: they are part of a named argument.
     #[test]
     fn provider_modules_keep_the_public_surface() {
-        assert_eq!(
-            surface("pub fn a[T](x: T) {}\npub async fn b() {}\n  pub fn c() {}\npub struct D {}"),
-            ["fn a", "fn b", "struct D"].map(String::from).into()
-        );
-        let mut checked = 0;
-        for (name, source) in shiki_interpreter::all_standard_modules() {
-            let Some(provider) = super::provider_source(name) else {
-                continue;
-            };
+        let replaced: Vec<_> = shiki_interpreter::all_standard_modules()
+            .map(|(name, _)| name)
+            .filter(|name| super::provider_source(name).is_some())
+            .collect();
+        for name in &replaced {
+            assert!(
+                REPLACED.contains(name) || INTERNAL.contains(name),
+                "{name} is replaced but not audited"
+            );
+        }
+        let mut problems = vec![];
+        for name in REPLACED {
+            let source = shiki_interpreter::standard_module(name)
+                .unwrap_or_else(|| panic!("{name} is not a standard module"));
+            let provider = super::provider_source(name)
+                .unwrap_or_else(|| panic!("{name} has no replacement on Native Core"));
             let mut provided = surface(provider);
-            if name == "std.bytes" {
+            if *name == "std.bytes" {
                 // `Bytes` and `ByteBuf` come from the bundled `std.octets`.
                 provided.extend(surface(super::provider_source("std.octets").unwrap()));
             }
-            let missing: Vec<_> = surface(source).difference(&provided).cloned().collect();
-            assert!(
-                missing.is_empty(),
-                "{name} on Native Core lacks {missing:?}"
-            );
-            checked += 1;
+            for item in surface(source).difference(&provided) {
+                problems.push(format!("{name}: {item}"));
+            }
         }
-        assert!(checked > 20, "only {checked} modules");
+        assert!(problems.is_empty(), "missing:\n{}", problems.join("\n"));
     }
 }

@@ -20,5 +20,15 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(image.to_nhwc(planes)?.values == batch.values)
   println(image.nhwc([im], true, 5).map(fn(x: image.NHWC) { x.shape }))
   println(image.decode(im.to_png()?)?.pixels == im.pixels)
+  // The limits of the interpreter: 4096 per side and 65536 pixels.
+  let width = fn(x: image.Image) { x.width }
+  println(image.rgb(4097, 1, Array.filled(12291, 0)).is_ok())
+  println(image.rgb(4096, 16, Array.filled(196608, 0)).map(width))
+  println(image.rgb(4096, 17, Array.filled(208896, 0)).map(width))
+  println([image.rgb(0, 1, [256]).map(width), image.rgb(1, 1, [256, 1, 2]).map(width), image.rgb(1, 1, [255, 1]).map(width)])
+  println([image.decode([]).map(width), image.decode([256]).map(width), image.decode([137, 80, 78, 71, 13, 10, 26, 10]).map(width)])
+  println([image.png(image.Image { width: 5, ..im }), image.jpeg(image.Image { width: 5000, ..im })])
+  println(image.png(im)?)
+  println(image.decode(image.jpeg(im)?)?.pixels)
   Ok(())
 }

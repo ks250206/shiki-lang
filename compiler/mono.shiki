@@ -48,17 +48,26 @@ fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> 
 
 fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
   let args = types.parts(t)
+  let mut found: Option[Ty] = None
   for home in 0..<p.g.modules.len() {
     for i in p.g.modules[home].program.impls {
       for (name, ty) in i.associated {
         if name.text != item || resolve.canonical(p.g, home, resolve.head(i.target)) != infer.trait_owner(t) { continue }
         let names = resolve.generic_names(i.generics)
         if names.len() != args.len() { continue }
-        if let Ok(found) = resolve.lower(p.g, home, names, ty) {
-          return Some(types.substitute(found, names, args))
+        if let Ok(written) = resolve.lower(p.g, home, names, ty) {
+          let value = types.substitute(written, names, args)
+          // Two impls of one trait can name different types.
+          if found.is_some() && found != Some(value) {
+            return None
+          }
+          found = Some(value)
         }
       }
     }
+  }
+  if found.is_some() {
+    return found
   }
   // The operators of the built-in types keep their type.
   if item == "Output" && (types.is_numeric(t) || t == Ty.TyString) { Some(t) } else { None }

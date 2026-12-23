@@ -3,16 +3,19 @@
 Every ```shiki fence of docs/src/content/docs/{guide,next,reference} and every
 tests/conformance/*.shiki becomes one record. An example counts as `pass` only
 when `shiki build --target native --pipeline core` reported `actualRoute=core`
-from Stage 2 and the executable printed what the interpreter printed, with the
-same exit code and diagnostics. The runner that `auto` bundles is never a pass.
+from Stage 2 and the executable wrote, byte for byte, the stdout and stderr of
+the interpreter behind the Stage 0 frontend, with the same exit code. The runner
+that `auto` bundles is never a pass, and neither is a run that hit the time limit.
+A declaration without an entry point is `check_only` when both frontends accept it.
 
 The rest must be listed in scripts/native_coverage.json, either under the issue
 that owns the gap (`assigned_issue`) or as `intentional_out_of_scope` with its
 reason. The check fails on
 
-- `rejected` / `mismatch`: an unlisted example no longer passes,
+- `rejected` / `mismatch` / `timeout`: an unlisted example no longer passes,
 - `promoted`: a listed example passes now, so its entry must go,
-- `changed`: a listed example fails with another diagnostic,
+- `changed`: a listed example fails in another way: another outcome or
+  diagnostic, or, after a mismatch or timeout, output other than the recorded one,
 - `stale`: an entry names an example that no longer exists.
 
 Entries are keyed by the page and a digest of the source, so moving an example
@@ -38,6 +41,8 @@ DOCS = ROOT / "docs/src/content/docs"
 PAGES = ("guide", "next", "reference")
 MANIFEST = ROOT / "scripts/native_coverage.json"
 STATUSES = ("assigned_issue", "intentional_out_of_scope")
+OUTCOMES = ("rejected", "mismatch", "timeout")
+STREAMS = ("exit", "stdout", "stderr")
 TIMEOUT = 60
 MAIN = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+main\s*\(", re.M)
 MODULE = re.compile(r"^\s*module\s+([\w.]+)", re.M)
@@ -134,37 +139,28 @@ def examples():
     return found
 
 
+def text(data):
+    """Lossless: two outputs are equal only when their bytes are."""
+    return (data or b"").decode("utf-8", errors="surrogateescape")
+
+
 def execute(args, cwd, env=None, timeout=TIMEOUT):
     try:
         p = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
-        return {"exit": "timeout", "stdout": (e.stdout or b"").decode(errors="replace"), "stderr": ""}
-    return {
-        "exit": p.returncode,
-        "stdout": p.stdout.decode(errors="replace"),
-        "stderr": p.stderr.decode(errors="replace"),
-    }
-
-
-def diagnostics(stderr):
-    """What must agree between the routes: code, message and position."""
-    out = []
-    for line in stderr.splitlines():
-        try:
-            d = json.loads(line)
-        except ValueError:
-            out.append(line)
-            continue
-        if not isinstance(d, dict):
-            out.append(line)
-            continue
-        span = d.get("span") or {}
-        out.append([d.get("code"), d.get("message"), span.get("startByte"), span.get("endByte")])
-    return out
+        return {"exit": "timeout", "stdout": text(e.stdout), "stderr": text(e.stderr)}
+    return {"exit": p.returncode, "stdout": text(p.stdout), "stderr": text(p.stderr)}
 
 
 def observed(result):
-    return [result["exit"], result["stdout"], diagnostics(result["stderr"])]
+    """Everything a run shows, undecoded: a diagnostic that differs only in its
+    file, its fixes or a field this script does not know is still different."""
+    return {key: result[key] for key in STREAMS}
+
+
+def difference(native, reference):
+    names = {"exit": "exit code"}
+    return ", ".join(names.get(key, key) for key in STREAMS if native[key] != reference[key])
 
 
 def materialize(e, root):
@@ -185,7 +181,7 @@ def build(cli, root, pipeline, extra_env=None):
             "--format", "json", "-o", f"{pipeline}.exe"]
     result = execute(args, root, env, timeout=300)
     routes = [json.loads(x) for x in trace.read_text().splitlines()] if trace.exists() else []
-    record = {"command": args[1:], "exit": result["exit"], "stderr": result["stderr"][-2000:]}
+    record = {"command": args[1:], "exit": result["exit"], "stderr": result["stderr"]}
     if len(routes) > 1:
         raise ValueError(f"{root}: more than one route record: {routes}")
     if routes:
@@ -209,14 +205,30 @@ def reason(record):
 def judge(core, reference, native):
     """(outcome, detail). Only the Stage 2 Core route can pass: a program that
     `auto` runs by bundling the interpreter also prints the right text."""
+    late = [name for name, run in (("interpreter", reference), ("build", core), ("native", native))
+            if run and run["exit"] == "timeout"]
+    if late:
+        return "timeout", ", ".join(late)
     if core.get("actualRoute") == "unsupported" or core["exit"] != 0:
         return "rejected", reason(core)
     if core.get("actualRoute") != "core" or core.get("frontend") != "stage2":
         return "rejected", f"route {core.get('frontend')}/{core.get('actualRoute')} is not stage2/core"
     if observed(native) != observed(reference):
-        return "mismatch", "exit code" if native["exit"] != reference["exit"] else (
-            "stdout" if native["stdout"] != reference["stdout"] else "diagnostics")
+        return "mismatch", difference(native, reference)
     return "pass", ""
+
+
+def judge_check(stage0, stage2):
+    """An example without an entry point. Two equal rejections agree, but they
+    show a broken example, not one that both frontends accept."""
+    late = [name for name, run in (("stage0", stage0), ("stage2", stage2)) if run["exit"] == "timeout"]
+    if late:
+        return "timeout", ", ".join(late)
+    if stage0["exit"] != 0 and stage2["exit"] != 0:
+        return "rejected", "both frontends: " + reason(stage2)
+    if observed(stage0) != observed(stage2):
+        return "mismatch", "check: " + (reason(stage2) if stage2["exit"] != 0 else difference(stage2, stage0))
+    return "check_only", ""
 
 
 def compare(e, cli, work, auto=False, extra_env=None):
@@ -224,27 +236,20 @@ def compare(e, cli, work, auto=False, extra_env=None):
     materialize(e, root)
     record = {"id": e.id, "location": e.location, "kind": e.kind}
     # The reference is the Stage 0 frontend and the evaluator, which does not
-    # share the frontend under test.
+    # share the frontend under test. Name it: a packaged CLI has Stage 2 built in.
     plain = {k: v for k, v in os.environ.items() if k not in ("SHIKI_STAGE2_BIN", "SHIKI_PIPELINE")}
+    stage0 = ["--frontend", "stage0"]
     try:
         if e.kind == "check":
-            stage0 = execute([str(cli), "check", "example_main.shiki", "--format", "json"], root, plain)
-            stage2 = execute([str(cli), "check", "example_main.shiki", "--format", "json"], root)
-            same = observed(stage0) == observed(stage2)
-            record["interpreter"], record["native"] = stage0, stage2
-            record["outcome"] = "check_only" if same else "mismatch"
-            record["detail"] = "" if same else "SHK check: " + reason(stage2)
+            command = [str(cli), "check", "example_main.shiki", "--format", "json"]
+            record["interpreter"] = execute(command + stage0, root, plain)
+            record["native"] = execute(command, root)
+            record["outcome"], record["detail"] = judge_check(record["interpreter"], record["native"])
             return record
-        run = [str(cli), "run", "example_main.shiki", "--format", "json"]
-        reference = execute(run, root, plain)
+        reference = execute([str(cli), "run", "example_main.shiki", "--format", "json", *stage0], root, plain)
         core = build(cli, root, "core", extra_env)
         native = execute([str(root / "core.exe"), "--format=json"], root) if core["exit"] == 0 else None
         outcome, detail = judge(core, reference, native)
-        if outcome == "mismatch":
-            # A clock or random source differs between two interpreter runs too.
-            again = execute(run, root, plain)
-            if observed(again) != observed(reference) and native["exit"] == reference["exit"]:
-                outcome, detail = "pass", "nondeterministic"
         record.update(interpreter=reference, core=core, native=native, outcome=outcome, detail=detail)
         if auto and outcome != "pass":
             fallback = build(cli, root, "auto", extra_env)
@@ -278,8 +283,14 @@ def classify(records, manifest, known=None):
             r["status"] = entry["status"]
             r["why"] = entry.get("reason", "")
             r["issue"] = entry.get("issue")
-            if entry["diagnostic"] != r["detail"]:
-                problems.append(("changed", r["id"], f"{entry['diagnostic']!r} became {r['detail']!r}"))
+            for name, was, now in (
+                ("outcome", entry["outcome"], r["outcome"]),
+                ("diagnostic", entry["diagnostic"], r["detail"]),
+                # An allowed difference is one exact output, not any output.
+                ("native", entry.get("native"), entry.get("native") and r.get("native") and observed(r["native"])),
+            ):
+                if was != now:
+                    problems.append(("changed", r["id"], f"{name} {was!r} became {now!r}"))
     if known is None:
         known = {r["id"] for r in records}
     problems += [("stale", key, "no such example") for key in entries if key not in known]
@@ -301,6 +312,14 @@ def load_manifest(path):
             raise ValueError(f"{key}: status {entry.get('status')!r}")
         if not entry.get("reason") or not entry.get("diagnostic"):
             raise ValueError(f"{key}: needs a reason and its expected diagnostic")
+        if entry.get("outcome") not in OUTCOMES:
+            raise ValueError(f"{key}: outcome {entry.get('outcome')!r}")
+        # A wrong output is excused only as it was recorded.
+        pinned = entry.get("native")
+        if entry["outcome"] == "rejected" and pinned is not None:
+            raise ValueError(f"{key}: a rejected example has no native output")
+        if entry["outcome"] != "rejected" and (not isinstance(pinned, dict) or sorted(pinned) != sorted(STREAMS)):
+            raise ValueError(f"{key}: needs the exact native exit, stdout and stderr")
         if entry["status"] == "assigned_issue" and not re.fullmatch(r"#\d+", entry.get("issue") or ""):
             raise ValueError(f"{key}: needs the owning issue")
     return manifest
@@ -332,7 +351,7 @@ def main():
     totals = Counter(r["status"] for r in records)
     sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     report = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "sha": sha,
         "extracted": len(every),
         "compared": len(records),
@@ -341,7 +360,7 @@ def main():
         "examples": records,
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    args.report.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     for kind, key, detail in problems:
         print(f"{kind}: {key}: {detail}", file=sys.stderr)
     print(f"{len(every)} extracted, {len(records)} compared: "
