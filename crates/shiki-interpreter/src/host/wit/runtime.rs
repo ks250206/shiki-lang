@@ -2,8 +2,9 @@
 //! Lower and lift through the same field offsets, even for flat calls.
 use super::interface::{Function, Interface, Kind, Layout};
 use super::{Control, LIMIT, Result, Shape, Value};
+use crate::value::{EnumLayout, EnumSet};
 use shiki_syntax::{Dtype, Fixed, Literal, Span, TUPLE, Width};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use wasmi::{
     Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Val,
     core::ValType,
@@ -186,7 +187,7 @@ impl Layout {
             Kind::Int | Kind::Fixed(Width::U64) => out.push(ValType::I64),
             Kind::Float => out.push(ValType::F64),
             Kind::F32 => out.push(ValType::F32),
-            Kind::Bool | Kind::Char | Kind::Fixed(_) => out.push(ValType::I32),
+            Kind::Bool | Kind::Char | Kind::Fixed(_) | Kind::Flags(..) => out.push(ValType::I32),
             Kind::Text | Kind::List(_) => {
                 out.push(ValType::I32);
                 out.push(ValType::I32);
@@ -224,6 +225,7 @@ impl Layout {
             Kind::Char => out.push(Val::I32(u32_at(bytes) as i32)),
             Kind::Int => out.push(Val::I64(i64::from_le_bytes(bytes[..8].try_into().unwrap()))),
             Kind::Fixed(w) => out.push(flat_fixed(load_fixed(*w, bytes))),
+            Kind::Flags(..) => out.push(Val::I32(read_disc(bytes, self.size) as i32)),
             Kind::Float => out.push(Val::F64(
                 f64::from_le_bytes(bytes[..8].try_into().unwrap()).into(),
             )),
@@ -311,8 +313,9 @@ impl Layout {
             (Kind::Char, Val::I32(v)) => dst[..4].copy_from_slice(&v.to_le_bytes()),
             (Kind::Int, Val::I64(v)) => dst[..8].copy_from_slice(&v.to_le_bytes()),
             // The guest can leave any bits above the declared width. The
-            // Canonical ABI drops them, and `lift` restores the sign.
-            (Kind::Fixed(_), Val::I32(v)) => {
+            // Canonical ABI drops them, and `lift` restores the sign. It also
+            // ignores the bits of `flags` that have no label.
+            (Kind::Fixed(_) | Kind::Flags(..), Val::I32(v)) => {
                 dst[..self.size].copy_from_slice(&v.to_le_bytes()[..self.size]);
             }
             (Kind::Fixed(Width::U64), Val::I64(v)) => dst[..8].copy_from_slice(&v.to_le_bytes()),
@@ -453,6 +456,16 @@ impl Layout {
                     t.lower(&items[0], guest, &mut dst[*payload_offset..])?;
                 }
             }
+            (Kind::Flags(_, cases), Value::EnumSet(set)) => {
+                let mut bits = 0;
+                for index in set.iter_indices() {
+                    if index >= cases.len() {
+                        return Err("invalid WIT flags input".into());
+                    }
+                    bits |= 1 << index;
+                }
+                write_disc(dst, self.size, bits);
+            }
             _ => return Err("invalid WIT input".into()),
         }
         Ok(())
@@ -581,6 +594,16 @@ impl Layout {
                     None => vec![],
                 };
                 Value::variant(vtag, values, span).map_err(|e| e.message)?
+            }
+            (Kind::Flags(_, cases), Shape::EnumSet(name, tags)) => {
+                let bits = read_disc(src, self.size);
+                let layout = EnumLayout::new(name.as_str(), tags.clone());
+                let mut set = EnumSet::empty(layout);
+                // A bit without a label has no meaning and is not an error.
+                for index in (0..cases.len()).filter(|i| bits >> i & 1 == 1) {
+                    set.set_bit(index);
+                }
+                Value::EnumSet(Arc::new(set))
             }
             _ => unreachable!("checked WIT shape"),
         };

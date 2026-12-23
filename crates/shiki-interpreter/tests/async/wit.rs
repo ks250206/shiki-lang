@@ -319,7 +319,7 @@ fn wit_lifted_variants_preserve_qualified_and_disambiguated_tags() {
 fn wit_rejects_unavailable_profiles() {
     for wit in [
         "package x:y; world w { import anything: func(); export ok: func(); }",
-        "package x:y; world w { flags f { a } export big: func() -> f; }",
+        "package x:y; world w { resource r; export big: func() -> r; }",
     ] {
         assert!(wit_bindings(wit).is_err());
     }
@@ -456,10 +456,6 @@ fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
         (
             "world w { import g: func(); export f: func(); }",
             ["library.wit:2:", "WIT imports are not supported"],
-        ),
-        (
-            "world w { flags p { a } export f: func(x: p); }",
-            ["library.wit:2:17", "#672"],
         ),
         (
             "world w { export i: interface { resource r; } export f: func(); export j: interface { resource s; f: func(x: s); } }",

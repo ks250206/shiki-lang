@@ -123,9 +123,10 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 ### How Shiki matches the WIT
 
 - **Names**: Functions, parameters and fields are compared in `snake_case`, types and cases in `PascalCase`. A name that is a Shiki keyword gets the prefix `wit_`. A parameter named `_` matches any name.
-- **Order**: Functions and record fields can be declared in any order. Parameters and the cases of an `enum` or `variant` must have the same order as in the WIT.
+- **Order**: Functions and record fields can be declared in any order. Parameters, the cases of an `enum` or `variant` and the labels of `flags` must have the same order as in the WIT.
 - **Modules**: A module has the prefix shown in the table below. To export `kv` in the versions 1.2.0 and 2.0.0, write the modules `kv_v1_2_0` and `kv_v2_0_0`. Only the last part of the path counts, so `import impls.kv` also works. Importing a module named `kv` is then an error, because the name could mean either version.
 - **Types**: Integer widths and signs, fields and cases must agree. The fields of an exported struct also need `pub`. A `newtype` matches its base type.
+- **Flags**: WIT `flags` is `EnumSet[E]`. `E` has the name of the `flags` and one case for each label.
 - **Refinements**: If an argument violates the `where` clause of a `newtype` or the `invariant` of a struct, the call traps before the function body runs. It does not return a WIT `Err`.
 - **Effects**: Functions must be synchronous and cannot have effects such as `Async` or `Console`.
 - **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions. The entry file can have other `pub fn` declarations if it implements no part of the world, that is, if modules implement every exported function.
@@ -138,7 +139,7 @@ app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, 
 
 Cached builds depend on every WIT file, including those in `deps/`. After you edit one of them, the next build checks the code again.
 
-`--wit` only builds components that export functions. A world that imports functions ([#675](https://github.com/ks250206/shiki-lang/issues/675), [#677](https://github.com/ks250206/shiki-lang/issues/677)) or uses `flags` ([#672](https://github.com/ks250206/shiki-lang/issues/672)) or `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error. A world also cannot export a function named `memory` directly, because the component uses that name. A function of an interface can have it.
+`--wit` only builds components that export functions. A world that imports functions ([#675](https://github.com/ks250206/shiki-lang/issues/675), [#677](https://github.com/ks250206/shiki-lang/issues/677)) or uses `resource` ([#679](https://github.com/ks250206/shiki-lang/issues/679)) is an error. A world also cannot export a function named `memory` directly, because the component uses that name. A function of an interface can have it.
 
 ## Supported types
 
@@ -161,13 +162,16 @@ Two features read or write WIT, and they support different types.
 | Non-empty `record` | `pub struct` |
 | Non-empty `variant` | `pub enum`; a case with data has one argument |
 | Non-empty `enum` | `pub enum` without arguments |
+| `flags` with 1 to 32 labels | `EnumSet[E]`, where `E` is a generated `pub enum` with one case for each label |
 | `type alias = T` | The type behind the alias |
 
 A `variant` case with several values carries one tuple, as it does in WIT. For example, `pair(tuple<s64, f32>)` becomes `Pair((Int, F32))`. If a function returns `result<s64, string>`, the generated function returns `Result[Result[Int, String], String]`. The outer `Err` reports a missing grant or a failed call. The inner `Err` is the error the guest returned.
 
 There is no implicit conversion between integer types. If you write `Wit.call` yourself and pass an `Int` for a `u8`, the call returns an outer `Err` with `WIT type mismatch`, even if the value would fit. Pass a typed literal such as `5u8`. To convert an `Int`, use `n.to_u8()`. It returns `Option[U8]`, which is `None` if the value is out of range, so take the value out first, for example with `if let Some(b) = n.to_u8() { … }`. If a guest returns a flat value with bits above the declared width, those bits are dropped, as the Canonical ABI requires. For a `u8`, `0x100` becomes `0`.
 
-A WIT type can have the name of a Shiki number type. For example, `record i32` becomes `I32`. If the exported functions also use `s32`, `I32` stands for that integer, and the record becomes `WitI32`. If another type already has that name, the prefix is repeated. This applies only to the fixed-width integers in the table: `record %f32` is always `F32`. Then `f32` has no separate name in the generated module, so give the record another name in the WIT file if you need both.
+If a guest returns `flags` with bits that have no label, those bits are ignored. If it returns a case number that an `enum` or `variant` does not have, the call returns an outer `Err` with `invalid WIT variant`.
+
+A WIT type can have the name of a Shiki number type. For example, `record i32` becomes `I32`. If the exported functions also use `s32`, `I32` stands for that integer, and the record becomes `WitI32`. If another type already has that name, the prefix is repeated. In the same way, `record enum-set` becomes `WitEnumSet` if the functions use `flags`. No other names change: `record %f32` is always `F32`. Then `f32` has no separate name in the generated module, so give the record another name in the WIT file if you need both.
 
 Only finite `f32` and `f64` values can cross the boundary. NaN and infinities produce an outer `Err`.
 
@@ -209,8 +213,13 @@ An imported interface can supply types, but no functions. As with exported inter
 | `Map[K, V]` | `list<tuple<K, V>>` |
 | Tuples, `Option[T]`, `Result[T, E]` | `tuple`, `option<T>`, `result<T, E>` without the `Unit` side |
 | `pub struct` | `record` |
-| `pub enum`, even without arguments | `variant` |
+| `pub enum`, even without arguments | `variant`; with `--wit`, `enum` also matches |
+| `EnumSet[E]` with 1 to 32 cases | `flags` with the name of `E` |
 | `pub newtype` | `record` with a `value` field |
+
+The labels of `flags` have the declaration order of `E`, so the first case is bit 0. Without `--wit`, `E` can cross only inside `EnumSet[E]`. If a function also takes or returns a plain `E`, the build stops, because both types would need the same WIT name.
+
+In a library from `--target browser`, `EnumSet[E]` is an object such as `{ Read: true, Write: false }`. It uses the names of the Shiki cases. Arguments can leave out labels that are false, or be a bitmask such as `3`. Results always contain every label.
 
 The [target reference](../../reference/targets/) lists the requirements for exported functions. `wit-bindings` accepts every type in this table, but the output of `--target component` usually needs [another host](#implementations-you-can-call).
 
@@ -218,14 +227,14 @@ The [target reference](../../reference/targets/) lists the requirements for expo
 
 | Item | Importing | Generating |
 | --- | --- | --- |
-| `flags` | No | Never emitted; `EnumSet` cannot be exported |
+| `flags` with more than 32 labels | No | No |
 | `resource`, `own<T>`, `borrow<T>` | No | Never emitted |
 | Runtime `import` | No | Never emitted |
 | Exporting an `interface` | From a core module only | Only with `--wit` |
 | `async` functions, `stream`, `future`, `error-context` | No | Never emitted |
 | Implementing an existing WIT file | N/A | [With `--wit`](#build-a-component-for-an-existing-wit), for exported functions |
 
-If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT flags in Wit.call` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
+If a definition is not supported, `wit-bindings` prints a message such as `unsupported WIT resource in Wit.call` or `WIT imports are not supported`, with the file, line and column. It exits with status 1 and writes no file. The build targets stop with `SHK-B001`.
 
 ### Implementations you can call
 

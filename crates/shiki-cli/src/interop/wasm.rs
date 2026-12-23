@@ -116,6 +116,12 @@ fn type_layout(row: &TypeRow) -> io::Result<Value> {
             *payload,
             cases.iter().map(|c| (shiki_case(&c.name), c.ty)).collect(),
         ),
+        // The accessors of the browser loader read `data`.
+        Kind::Flags(names) => json!({
+            "kind":"flags",
+            "names":names.iter().map(|n| shiki_case(n)).collect::<Vec<_>>(),
+            "data":format!("Uint{}", 8 * row.size),
+        }),
         _ => return Err(io::Error::other("unsupported canonical type")),
     };
     if let Some(width) = row.flat {
@@ -248,6 +254,22 @@ fn schema(schema: &Schema, names: &[&str]) -> io::Result<Value> {
         }));
     }
     Ok(json!({"types":types,"functions":functions}))
+}
+
+/// The browser loader for a schema. Libraries without flags keep the exact
+/// text of the loader before #672.
+fn loader(schema: &Value) -> String {
+    let base = include_str!("browser.mjs");
+    let types = schema["types"].as_array().into_iter().flatten();
+    if !types.into_iter().any(|t| t["kind"] == "flags") {
+        return base.into();
+    }
+    const SNAPSHOT: &str = "function snapshot(t, v) {\n  switch (t.kind) {\n";
+    const LIFT: &str = "      if (t.kind === \"u64\") return BigInt.asUintN(64, v);\n";
+    let snapshot = format!("{SNAPSHOT}    case \"flags\": return mask(t, v);\n");
+    let lift = format!("{LIFT}      if (t.kind === \"flags\") return labels(t, v);\n");
+    let code = base.replacen(SNAPSHOT, &snapshot, 1);
+    code.replacen(LIFT, &lift, 1) + "\n" + include_str!("browser_flags.mjs").trim_end() + "\n"
 }
 
 fn resolve(description: &str) -> io::Result<(Schema, Vec<&str>)> {
@@ -395,7 +417,7 @@ pub fn publish_library(
             }
             super::publish(&binary, &core)?;
             library = Some(binary);
-            format!("export const url = new URL({name:?}, import.meta.url);\nconst schema = {schema};\n{}",include_str!("browser.mjs")).into_bytes()
+            format!("export const url = new URL({name:?}, import.meta.url);\nconst schema = {schema};\n{}",loader(&schema)).into_bytes()
         }
     };
     super::publish(path, &bytes)?;
@@ -440,6 +462,15 @@ export %name-of: func(p: pair) -> string;
                 .unwrap()
                 .contains("fn addOne addone ")
         );
+    }
+
+    #[test]
+    fn only_a_library_with_flags_has_their_loader() {
+        let base = include_str!("browser.mjs");
+        assert_eq!(loader(&json!({"types":[{"kind":"list"}]})), base);
+        let flags = loader(&json!({"types":[{"kind":"flags"}]}));
+        assert!(flags.contains("case \"flags\": return mask(t, v);"));
+        assert!(flags.contains("return labels(t, v);"));
     }
 
     #[test]

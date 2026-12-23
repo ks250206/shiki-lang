@@ -882,7 +882,7 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
   let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
   if rest == "Deque" || rest == "Heap" {
     find("items")
-  } else if rest == "Set" {
+  } else if rest == "Set" || rest == "EnumSet" {
     -2
   } else {
     -1
@@ -2632,7 +2632,7 @@ fn tree_label(b: Body, t: ir.Ty) -> String {
   match t {
     ir.Ty.Adt(a, _) => {
       let name = b.p.adts[a].item.name
-      if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else { "" }
+      if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else if name == "<prelude>::WgEnumSet" { "EnumSet" } else { "" }
     },
     _ => "",
   }

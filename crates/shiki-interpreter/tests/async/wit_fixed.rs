@@ -16,9 +16,15 @@ const MEMORY: &str = r#"
 "#;
 
 /// Print each expression, called on the generated bindings of `world`.
-fn outputs(world: &str, funcs: &str, body: &str) -> Vec<String> {
+pub(super) fn outputs(world: &str, funcs: &str, body: &str) -> Vec<String> {
     let wit = format!("package t:fixed; world w {{ {world} }}");
     let bindings = wit_bindings(&wit).unwrap_or_else(|e| panic!("{e}\n{wit}"));
+    run_bindings(&bindings, world, funcs, body)
+}
+
+/// The same with bindings that need not come from `world`.
+pub(super) fn run_bindings(bindings: &str, world: &str, funcs: &str, body: &str) -> Vec<String> {
+    let wit = format!("package t:fixed; world w {{ {world} }}");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     fs::write(path.join("g.wit"), &wit).unwrap();

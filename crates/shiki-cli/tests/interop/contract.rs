@@ -6,7 +6,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 /// The arguments and variables of every compiler route.
-fn routes() -> Vec<(Vec<&'static str>, Option<PathBuf>)> {
+pub(super) fn routes() -> Vec<(Vec<&'static str>, Option<PathBuf>)> {
     let mut routes = vec![(vec!["--frontend", "stage0"], None)];
     if cfg!(shiki_embedded_stage2) {
         routes.push((vec![], None));
@@ -16,7 +16,11 @@ fn routes() -> Vec<(Vec<&'static str>, Option<PathBuf>)> {
     routes
 }
 
-fn command(dir: &Path, (flags, stage): &(Vec<&str>, Option<PathBuf>), args: &[&str]) -> Command {
+pub(super) fn command(
+    dir: &Path,
+    (flags, stage): &(Vec<&str>, Option<PathBuf>),
+    args: &[&str],
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
     command
         .current_dir(dir)
@@ -34,7 +38,7 @@ fn command(dir: &Path, (flags, stage): &(Vec<&str>, Option<PathBuf>), args: &[&s
     command
 }
 
-fn write(dir: &Path, files: &[(&str, &str)]) {
+pub(super) fn write(dir: &Path, files: &[(&str, &str)]) {
     for (path, text) in files {
         let path = dir.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -56,7 +60,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// The text output of a failed build, which is the same on every route.
-fn failure(dir: &Path, args: &[&str]) -> String {
+pub(super) fn failure(dir: &Path, args: &[&str]) -> String {
     let mut first = None;
     for route in routes() {
         let out = command(dir, &route, args).output().unwrap();
@@ -756,11 +760,6 @@ fn worlds_outside_this_version_name_the_item_and_its_issue() {
             "export files: interface { resource file; open: func() -> file; }",
             "2:36",
             "unsupported WIT resource 'file' of export files (#679)",
-        ),
-        (
-            "flags access { read, write }",
-            "2:7",
-            "unsupported WIT flags 'access' of import world a:b/w (#672)",
         ),
     ] {
         let wit = format!("package a:b; world w {{\n{items}\nexport run: func(); }}");

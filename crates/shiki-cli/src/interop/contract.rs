@@ -140,7 +140,7 @@ struct Row<'a> {
 }
 
 enum Shape<'a> {
-    /// `list`, `set`, `map`, `option`, `result` or `tuple`.
+    /// `list`, `set`, `enumset`, `map`, `option`, `result` or `tuple`.
     Structural(&'a str, Vec<Ref<'a>>),
     Record {
         public: bool,
@@ -672,7 +672,6 @@ fn unsupported(schema: &Schema) -> Vec<Problem> {
     }
     for row in &schema.types {
         let (what, issue) = match &row.kind {
-            Kind::Flags(_) => ("flags", "#672"),
             Kind::Resource => ("resource", "#679"),
             _ => continue,
         };
@@ -994,6 +993,16 @@ impl<'a> Linker<'a> {
             | (Shape::Enum { .. }, Some((id, Kind::Variant { .. } | Kind::Enum { .. }))) => {
                 self.nominal(at, ty, id)
             }
+            (Shape::Structural("enumset", _), Some((id, Kind::Flags(_)))) => {
+                self.nominal(at, ty, id)
+            }
+            (Shape::Enum { name, .. }, Some((_, Kind::Flags(_)))) => {
+                self.problem(format!(
+                    "{at}: Shiki type {name} does not match WIT type {}; WIT flags are 'EnumSet[{name}]' in Shiki",
+                    schema.show(wit)
+                ));
+                "-".into()
+            }
             _ => self.mismatch(at, ty, Some(wit)),
         }
     }
@@ -1047,11 +1056,22 @@ impl<'a> Linker<'a> {
         }
     }
 
+    /// The type that has the name and the members of `ty`. For `EnumSet[E]`
+    /// it is `E`.
+    fn owner(&self, ty: Ref<'a>) -> Ref<'a> {
+        if let Ref::Id(id) = ty
+            && let Shape::Structural("enumset", parts) = &self.outline.types[id].shape
+        {
+            return parts[0];
+        }
+        ty
+    }
+
     fn nominal(&mut self, at: &str, ty: Ref<'a>, id: usize) -> String {
         let (schema, outline) = (self.schema, self.outline);
         let wit = TypeRef::Id(id);
         let row = &schema.types[id];
-        let Ref::Id(shape) = ty else {
+        let Ref::Id(shape) = self.owner(ty) else {
             return self.mismatch(at, ty, Some(wit));
         };
         let shape = &outline.types[shape].shape;
@@ -1085,7 +1105,7 @@ impl<'a> Linker<'a> {
             return "-".into();
         }
         let before = self.failures;
-        self.public(at, ty);
+        self.public(at, self.owner(ty));
         let done = self.members(at, ty, id);
         if self.failures != before {
             self.reported.insert((ty, id));
@@ -1098,7 +1118,7 @@ impl<'a> Linker<'a> {
         let (schema, outline) = (self.schema, self.outline);
         let wit = TypeRef::Id(id);
         let row = &schema.types[id];
-        let Ref::Id(shape) = ty else {
+        let Ref::Id(shape) = self.owner(ty) else {
             return self.mismatch(at, ty, Some(wit));
         };
         let shape = &outline.types[shape].shape;
@@ -1145,7 +1165,9 @@ impl<'a> Linker<'a> {
                     Kind::Variant { cases, .. } => {
                         cases.iter().map(|c| (c.name.as_str(), c.ty)).collect()
                     }
-                    Kind::Enum { cases, .. } => cases.iter().map(|c| (c.as_str(), None)).collect(),
+                    Kind::Enum { cases, .. } | Kind::Flags(cases) => {
+                        cases.iter().map(|c| (c.as_str(), None)).collect()
+                    }
                     _ => return self.mismatch(at, ty, Some(wit)),
                 };
                 let found = labels.iter().map(|c| case_name(c.0)).collect::<Vec<_>>();
@@ -1158,6 +1180,9 @@ impl<'a> Linker<'a> {
                         schema.show(wit),
                         found.join(", ")
                     ));
+                }
+                if matches!(kind, Kind::Flags(_)) {
+                    return self.row(area, []);
                 }
                 let mut members = Vec::new();
                 for (tag, types) in cases {

@@ -51,7 +51,7 @@ pub(super) struct Layout {
     pub size: usize,
     pub align: usize,
     pub kind: Kind,
-    /// Set for a record, variant or enum. Several WIT types can share a
+    /// Set for a record, variant, enum or flags. Several WIT types can share a
     /// Shiki name, so a component is compared by this identity.
     identity: Option<Identity>,
 }
@@ -61,7 +61,7 @@ struct Identity {
     direction: Direction,
     owner: Item,
     name: String,
-    /// Fields or cases as written in WIT.
+    /// Fields, cases or flags as written in WIT.
     labels: Vec<String>,
 }
 
@@ -71,7 +71,7 @@ impl Identity {
         let labels = match &row.kind {
             WitKind::Record(fields) => fields.iter().map(|f| f.name.clone()).collect(),
             WitKind::Variant { cases, .. } => cases.iter().map(|c| c.name.clone()).collect(),
-            WitKind::Enum { cases, .. } => cases.clone(),
+            WitKind::Enum { cases, .. } | WitKind::Flags(cases) => cases.clone(),
             _ => return None,
         };
         let name = row.name.as_ref()?;
@@ -115,6 +115,8 @@ pub(super) enum Kind {
         payload_offset: usize,
         cases: Vec<Case>,
     },
+    /// `EnumSet` of a generated enum. Bit `i` is case `i`.
+    Flags(String, Vec<Case>),
 }
 
 fn unique_case(base: String, used: &mut std::collections::HashSet<String>) -> String {
@@ -386,8 +388,11 @@ impl<'a> Builder<'a> {
                     cases,
                 }
             }
-            WitKind::Flags(_) => {
-                return Err(at(used, "unsupported WIT flags in Wit.call (#672)"));
+            WitKind::Flags(labels) => {
+                let name = named(self)?;
+                let items = labels.iter().map(|l| (l.as_str(), None)).collect();
+                let cases = self.cases(&name, id, items, depth, used)?;
+                Kind::Flags(name, cases)
             }
             WitKind::Resource | WitKind::Own(_) | WitKind::Borrow(_) => {
                 return Err(at(used, "unsupported WIT resource in Wit.call (#679)"));
@@ -396,7 +401,7 @@ impl<'a> Builder<'a> {
             _ => {
                 return Err(at(
                     used,
-                    "expected a WIT record, variant, enum, list, option, result, tuple or scalar",
+                    "expected a WIT record, variant, enum, flags, list, option, result, tuple or scalar",
                 ));
             }
         };
@@ -468,12 +473,12 @@ fn primitive(ty: Type) -> Option<(Kind, usize)> {
 /// types.
 ///
 /// Shiki lets a declaration hide a numeric type, so `record i32` is `I32`.
-/// Only if the functions also use `s32` does the record give way and become
-/// `WitI32`. It repeats the prefix while another type has that name. This
+/// Only if the functions use `s32` does it give way and become `WitI32`, and
+/// `EnumSet` likewise for `flags`. The prefix repeats while it is taken. This
 /// never applies to `F32`: files with `f32` were accepted before #671, and
 /// their generated code must not change.
 fn names(schema: &Schema, modules: &Modules) -> Names {
-    let (types, integers) = used_types(schema);
+    let (types, builtins) = used_types(schema);
     let mut seen = BTreeSet::new();
     let shared = types
         .iter()
@@ -496,7 +501,7 @@ fn names(schema: &Schema, modules: &Modules) -> Names {
         })
         .collect::<Names>();
     let mut taken = names.values().cloned().collect::<BTreeSet<_>>();
-    for name in names.values_mut().filter(|n| integers.contains(n.as_str())) {
+    for name in names.values_mut().filter(|n| builtins.contains(n.as_str())) {
         while !taken.insert(name.clone()) {
             name.insert_str(0, "Wit");
         }
@@ -505,7 +510,7 @@ fn names(schema: &Schema, modules: &Modules) -> Names {
 }
 
 /// The named types that exported functions use, and the Shiki names of the
-/// fixed-width integers. Other types need no name.
+/// fixed-width integers and of `flags`. Other types need no name.
 fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<&'static str>) {
     let mut stack = schema
         .functions
@@ -514,16 +519,20 @@ fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<&'static str>) {
         .flat_map(|f| f.params.iter().map(|p| p.ty).chain(f.result))
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
-    let mut integers = BTreeSet::new();
+    let mut builtins = BTreeSet::new();
     while let Some(ty) = stack.pop() {
         match ty {
             TypeRef::Id(id) if seen.insert(id) => {
-                stack.extend(schema.types[id].kind.children());
+                let kind = &schema.types[id].kind;
+                if matches!(kind, WitKind::Flags(_)) {
+                    builtins.insert("EnumSet");
+                }
+                stack.extend(kind.children());
             }
             TypeRef::Id(_) => {}
             TypeRef::Primitive(ty) => {
                 if let Some((Kind::Fixed(width), _)) = primitive(ty) {
-                    integers.insert(width.name());
+                    builtins.insert(width.name());
                 }
             }
         }
@@ -532,7 +541,7 @@ fn used_types(schema: &Schema) -> (Vec<&TypeName>, BTreeSet<&'static str>) {
         .into_iter()
         .filter_map(|id| schema.types[id].name.as_ref())
         .collect();
-    (types, integers)
+    (types, builtins)
 }
 
 impl Interface {
@@ -669,6 +678,7 @@ impl Layout {
                 err.as_deref().map_or_else(|| "Unit".into(), Layout::source),
             ),
             Kind::Record(name, _) | Kind::Variant { name, .. } => name.clone(),
+            Kind::Flags(name, _) => format!("EnumSet[{name}]"),
         }
     }
 
@@ -718,6 +728,14 @@ impl Layout {
                                 _ => false,
                             }
                     })
+            }
+            (Kind::Flags(name, cases), Shape::EnumSet(path, tags)) => {
+                path.rsplit("::").next() == Some(name.as_str())
+                    && cases.len() == tags.len()
+                    && cases
+                        .iter()
+                        .zip(tags)
+                        .all(|(c, tag)| crate::codec::short(tag) == c.name)
             }
             _ => false,
         }
