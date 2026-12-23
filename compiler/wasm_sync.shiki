@@ -213,22 +213,28 @@ pub fn functions(h: Host) -> Array[Function] {
   // detach(task): it was cancelled and waits for nothing any more.
   out = out.push(define([one], [], [], [on(h, "leave", a), mark(h, a, wasm_tasks.GIVEN, 0)]))
 
-  // notify(resource): every waiter tries again, in the order it came.
-  let rouse = fn(first: Int) {
-    let at = res(h, a, first)
-    while_(zero(empty(at)), flat([
-      place(h, at, TASK), lset(1), on(h, "leave", b), when(waits(b), on(h, "enqueue", b)),
-    ]))
-  }
-  out = out.push(define([r], [], [(1, some)], [rouse(RECEIVERS), rouse(SENDERS)]))
+  // notify(resource): every waiter tries again, in the order it came. The
+  // receivers of a channel, which was closed, keep their places and claims.
+  let after = raw_get(2)
+  let again = when(waits(b), on(h, "enqueue", b))
+  out = out.push(define([r], [], [(1, some), (1, line)], [
+    res(h, a, RECEIVERS), lset(2),
+    while_(zero(empty(after)), flat([
+      place(h, after, TASK), lset(1), place(h, after, INDEX), place(h, after, AFTER), lset(2),
+      i32c(0), I32_LT_S, IF, on(h, "leave", b), END, again,
+    ])),
+    while_(zero(empty(sender)), flat([place(h, sender, TASK), lset(1), on(h, "leave", b), again])),
+  ]))
 
   // take(channel): the oldest message as the payload. There is one, in the
-  // queue or, without a queue, with the first sender.
+  // queue or, without a queue, with the first sender. After the last one of a
+  // closed channel, the receivers that wait behind it have their answer.
   let queued = fn(x: Array[Int], offset: Array[Int]) { slot(h, x, offset).concat(array_get(wasm_tasks.slots(h))) }
+  let drained = fn(x: Array[Int]) { zero(flat([res(h, x, wasm_tasks.OPEN), res(h, x, wasm_tasks.LENGTH), I32_OR])) }
   let deliver = fn(m: Array[Int]) { assign(h, wasm_tasks.PAYLOAD, part(h, m, VALUE)) }
   out = out.push(define([r], [], [(1, letter), (1, some)], [
     when(res(h, a, wasm_tasks.LENGTH), flat([
-      queued(a, i32c(0)), lset(1), deliver(b), drop_first(h, a, part(h, b, SIZE)), run(h, "nudge", [a]), RETURN,
+      queued(a, i32c(0)), lset(1), deliver(b), drop_first(h, a, part(h, b, SIZE)), choose(drained(a), run(h, "notify", [a]), run(h, "nudge", [a])), RETURN,
     ])),
     place(h, sender, TASK), lset(2), deliver(place(h, sender, MESSAGE)), mark(h, c, wasm_tasks.GIVEN, 1), on(h, "leave", c),
     when(waits(c), on(h, "enqueue", c)),
@@ -242,7 +248,6 @@ pub fn functions(h: Host) -> Array[Function] {
   ]))
 
   // recv(channel, wait) -> 1 with the payload, 0 when closed or nothing yet
-  let drained = fn(x: Array[Int]) { zero(flat([res(h, x, wasm_tasks.OPEN), res(h, x, wasm_tasks.LENGTH), I32_OR])) }
   let first_attempt = empty(field(h, me, wasm_tasks.WAITS))
   out = out.push(define([r, i], [int], [(1, i)], [
     when(b.concat(I32_EQZ), flat([
@@ -251,7 +256,7 @@ pub fn functions(h: Host) -> Array[Function] {
     ])),
     run(h, "dead", []), lset(2),
     when(run(h, "claim", [a, me]), flat([run(h, "take", [a]), on(h, "leave", me), returned(1)])),
-    when(drained(a), returned(0)),
+    when(drained(a), on(h, "leave", me).concat(returned(0))),
     wait_or_fail(c),
     when(first_attempt, run(h, "enlist", [me, a, nil(wasm_tasks.message(h)), i32c(0), i32c(0)])), i64c(-2),
   ]))
@@ -309,7 +314,7 @@ pub fn functions(h: Host) -> Array[Function] {
     wait_or_fail(raw_get(5)), line_up, i64c(-2),
   ]))
 
-  // close(resource): receivers still get what was sent before.
+  // close(resource): receivers still get what was sent before, in their order.
   out = out.push(define([r], [int], [], [keep(h, a, wasm_tasks.OPEN, i32c(0)), run(h, "notify", [a]), i64c(0)]))
 
   // charge(bytes): add to the size of the message that is being measured.

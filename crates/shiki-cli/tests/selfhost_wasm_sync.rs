@@ -81,6 +81,7 @@ fn lines_and_handoffs_are_exact() {
             "locks",
             "conserved",
             "claims",
+            "closing",
             "scan",
             "afresh"
         ] {

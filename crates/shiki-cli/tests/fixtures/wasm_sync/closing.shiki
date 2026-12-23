@@ -1,0 +1,83 @@
+// `close` wakes the receivers and takes no claim from them. Whoever comes
+// later waits behind them and learns that nothing is left.
+async fn get(ch: Channel[Int], ms: Int) -> Result[Option[Int], String] effects { Async, Clock } {
+  if ms > 0 { await Task.sleep(ms)? }
+  await Channel.recv(ch)
+}
+
+async fn pick(channels: Array[Channel[Int]]) -> Result[(Int, Option[Int]), String] effects { Async } {
+  await Channel.select(channels)
+}
+
+// Sends, closes and receives without a pause.
+async fn finish(ch: Channel[Int], values: Array[Int]) -> Result[Option[Int], String] effects { Async, Clock } {
+  await Task.sleep(2)?
+  for v in values { await Channel.send(ch, v)? }
+  (await Channel.close(ch))?
+  await Channel.recv(ch)
+}
+
+async fn finish_select(ch: Channel[Int], other: Channel[Int]) -> Result[(Int, Option[Int]), String] effects { Async, Clock } {
+  await Task.sleep(2)?
+  (await Channel.send(ch, 1))?
+  (await Channel.close(ch))?
+  await Channel.select([other, ch])
+}
+
+async fn flag(quick: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  let _ = await Channel.recv(quick)?
+  Ok(None)
+}
+
+async fn race(quick: Channel[Int], ch: Channel[Int]) -> Int effects { Async, Clock } {
+  let (winner, _) = await Task.select(flag(quick), get(ch, 0))
+  winner
+}
+
+async fn lose(quick: Channel[Int], ch: Channel[Int]) -> Result[Option[Int], String] effects { Async, Clock } {
+  await Task.sleep(2)?
+  (await Channel.send(quick, 0))?
+  (await Channel.send(ch, 1))?
+  (await Channel.close(ch))?
+  await Channel.recv(ch)
+}
+
+async fn put(ch: Channel[Int], n: Int) -> Result[Unit, String] effects { Async } { await Channel.send(ch, n) }
+
+async fn shut(ch: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(2)?
+  await Channel.close(ch)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let a = await Channel.new[Int](1)?
+  println(await Task.zip(get(a, 0), finish(a, [1])))
+  println((await Channel.recv(a), await Channel.try_recv(a)))
+  // More receivers than messages, and as many. The later argument came first.
+  let b = await Channel.new[Int](1)?
+  println(await Task.zip(get(b, 1), get(b, 0), finish(b, [1])))
+  let c = await Channel.new[Int](2)?
+  println(await Task.zip(get(c, 1), get(c, 0), finish(c, [1, 2])))
+  let d = await Channel.new[Int](3)?
+  println(await Task.zip(get(d, 1), get(d, 0), finish(d, [1, 2, 3])))
+  // The same for `select`, which leaves its other channel at once.
+  let e = await Channel.new[Int](1)?
+  let other = await Channel.new[Int](1)?
+  println(await Task.zip(pick([other, e]), finish_select(e, other)))
+  println((await Channel.try_send(other, 5), await Channel.len(other), await Channel.recv(other)))
+  // A claim that is given up passes to the receiver behind it.
+  let quick = await Channel.new[Int](1)?
+  let f = await Channel.new[Int](1)?
+  println(await Task.zip(race(quick, f), lose(quick, f)))
+  // Nobody has sent anything, and senders that wait are refused at once.
+  let g = await Channel.new[Int](1)?
+  println(await Task.zip(get(g, 0), pick([other, g]), finish(g, [])))
+  let i = await Channel.new[Int](1)?
+  (await Channel.send(i, 1))?
+  println(await Task.zip(put(i, 2), put(i, 3), shut(i)))
+  println((await Channel.recv(i), await Channel.recv(i)))
+  let zero = await Channel.new[Int](0)?
+  println(await Task.zip(put(zero, 1), shut(zero)))
+  println(await Task.zip(get(zero, 0), get(zero, 1)))
+  Ok(())
+}

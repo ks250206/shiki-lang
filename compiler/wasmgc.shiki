@@ -1845,10 +1845,10 @@ fn collection(b: Body, a: Int) -> Bool {
   n.starts_with(QUANTITY) || n.starts_with(PRELUDE + "::Wg")
 }
 
-fn tree_label(b: Body, t: ir.Ty) -> String {
+fn tree_label(p: ir.Program, t: ir.Ty) -> String {
   match t {
     ir.Ty.Adt(a, _) => {
-      let name = b.p.adts[a].item.name
+      let name = p.adts[a].item.name
       if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else { "" }
     },
     _ => "",
@@ -1965,7 +1965,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     }
     o = o.concat(flat([compare, raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)]))
     o = o.concat(if eq { I32_EQ } else { flat([I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END]) })
-  } else if !tree_label(b, t).is_empty() {
+  } else if !tree_label(b.p, t).is_empty() {
     if let ir.Ty.Adt(a, args) = t {
       let base = index_of(b.t, t)
       let (ready, node, size, at) = tree_access(b, a, args)
@@ -2069,7 +2069,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       o = text(b.x, "<" + handle_name(b.p, t) + ">")
     },
     ir.Ty.Adt(a, args) => {
-      let label = tree_label(b, t)
+      let label = tree_label(b.p, t)
       if !label.is_empty() {
         let (ready, node, size, at) = tree_access(b, a, args)
         b = ready
@@ -3832,7 +3832,7 @@ fn check_messages(p: ir.Program, wasi: Bool, moved: Array[ir.Span]) -> Result[Un
       ir.Ty.Dyn(_, _) => "a trait object",
       ir.Ty.Adt(a, _) if moved.contains(p.adts[a].item.span) => "an affine record",
       // The order of the keys needs `value.cmp` for strings.
-      ir.Ty.Adt(a, args) if !wasi && ["WgMap", "WgSet"].contains(p.adts[a].item.name.split("::").last().unwrap_or("")) && inside(p, args[0], text) != "" => "a collection with String keys",
+      ir.Ty.Adt(_, args) if !wasi && tree_label(p, t) != "" && !args.is_empty() && inside(p, args[0], text) != "" => "a collection with String keys",
       _ => "",
     }
   }
@@ -3998,7 +3998,7 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
         o = o.concat(each(code))
       }
     },
-    ir.Ty.Adt(a, args) if !tree_label(b, t).is_empty() => {
+    ir.Ty.Adt(a, args) if !tree_label(b.p, t).is_empty() => {
       let (ready, node, size, at) = tree_access(b, a, args)
       b = ready
       o = o.concat(flat([raw_get(0), read(base, 1), call(size), ltee(3), run("charge")]))
