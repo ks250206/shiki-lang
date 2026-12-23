@@ -1,0 +1,21 @@
+// The two TechEmpower endpoints that need no database. The harness checks the
+// status, the headers and the body before it measures any throughput.
+import std.http
+import std.web
+
+struct Message { message: String }
+
+fn handle(req: http.Request) -> http.Response {
+  let answer = match req.path {
+    "/plaintext" => http.text(200, "Hello, World!"),
+    "/json" => http.json(200, Json.encode(Message { message: "Hello, World!" }).unwrap_or("")),
+    _ => Ok(http.empty(404)),
+  }
+  answer.unwrap_or(http.empty(500))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let args = await Cli.args()?
+  let server = await Http.listen(args[0])?
+  await web.serve(server, handle, 0)
+}

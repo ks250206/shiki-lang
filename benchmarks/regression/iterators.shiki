@@ -1,0 +1,14 @@
+// Issue #658. The pipeline and the sorts may not allocate per element.
+fn main() effects { Console } {
+  let n = 200000
+  let xs: Array[Int] = Array.from_fn(n, fn(i: Int) { i * 7919 % 100003 })
+  let mut total = 0
+  for round in 0..<10 {
+    total += xs.iter().map(fn(x: Int) { x + round }).filter(fn(x: Int) { x % 3 == 0 }).fold(0, fn(a: Int, x: Int) { a + x % 7 })
+    for (i, x) in xs.iter().enumerate() { if x % 11 == round { total += i % 5 } }
+  }
+  println(total)
+  let sorted = xs.sorted()
+  let by_key = xs.sort_by_key(fn(x: Int) { 0 - x % 1000 })
+  println((sorted[0], sorted[n / 2], sorted[n - 1], by_key[0], by_key[n - 1]))
+}
