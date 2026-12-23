@@ -109,32 +109,44 @@ pub(super) struct HostNeeds {
 }
 
 fn contains_string(p: &crate::ir::Program<core::Function>, ty: &IrTy) -> bool {
-    fn go(p: &crate::ir::Program<core::Function>, t: &IrTy, seen: &mut Vec<IrTy>) -> bool {
+    // As in `ir::intrinsic::opaque`, `path` ends polymorphic recursion.
+    fn go(
+        p: &crate::ir::Program<core::Function>,
+        t: &IrTy,
+        seen: &mut Vec<IrTy>,
+        path: &mut Vec<ir::AdtId>,
+    ) -> bool {
         match t {
             IrTy::String | IrTy::StrView => true,
-            IrTy::Array(e) | IrTy::Slice(e) => go(p, e, seen),
+            IrTy::Array(e) | IrTy::Slice(e) => go(p, e, seen, path),
             IrTy::Adt(id, args) => {
                 if seen.contains(t) {
                     return false;
+                }
+                if path.contains(id) {
+                    return args.iter().any(|t| go(p, t, seen, path));
                 }
                 seen.push(t.clone());
                 let Some(adt) = p.adts.get(id.0) else {
                     return false;
                 };
-                match &adt.shape {
-                    ir::Shape::Record(fs) => {
-                        fs.iter().any(|f| go(p, &ir::subst(&f.ty, args), seen))
-                    }
+                path.push(*id);
+                let found = match &adt.shape {
+                    ir::Shape::Record(fs) => fs
+                        .iter()
+                        .any(|f| go(p, &ir::subst(&f.ty, args), seen, path)),
                     ir::Shape::Enum(vs) => vs
                         .iter()
                         .flat_map(|(_, fs)| fs.iter())
-                        .any(|f| go(p, &ir::subst(&f.ty, args), seen)),
-                }
+                        .any(|f| go(p, &ir::subst(&f.ty, args), seen, path)),
+                };
+                path.pop();
+                found
             }
             _ => false,
         }
     }
-    go(p, ty, &mut vec![])
+    go(p, ty, &mut vec![], &mut vec![])
 }
 
 /// Compute the exact capability-gated host imports `p` reaches.

@@ -1261,6 +1261,9 @@ fn method(cx: Context, s: State, receiver: types.Ty, name: String, wanted: Strin
     let f = cx.p.functions[m.source]
     let args = if m.owner == "" { [receiver] } else { types.parts(receiver) }
     if f.generics.len() != args.len() { continue }
+    if mono.oversized(args) {
+      return Err(hir.reject(at, "type limit"))
+    }
     let job = mono.Job { rows: [], declaration: None, lifted: None, source: m.source, args }
     for i in 0..<s.jobs.len() { if s.jobs[i] == job {
       return Ok((s, i))
@@ -1425,6 +1428,15 @@ fn members(p: hir.Package, t: types.Ty) -> Array[(String, Array[(String, types.T
   }
 }
 
+// A declared type at its own parameters.
+fn open_type(p: hir.Package, q: String) -> types.Ty {
+  let generics = match p.g.records.get(q) {
+    Some(r) => r.generics,
+    None => match p.g.enums.get(q) { Some(e) => e.generics, None => [] },
+  }
+  types.Ty.TyNamed(q, generics.iter().map(fn(g) { types.Ty.TyParam(g) }).collect())
+}
+
 fn nominal(p: hir.Package, t: types.Ty) -> Bool {
   match t {
     types.Ty.TyNamed(q, _) => q != types.TUPLE && (p.g.records.contains_key(q) || p.g.enums.contains_key(q)),
@@ -1432,24 +1444,25 @@ fn nominal(p: hir.Package, t: types.Ty) -> Bool {
   }
 }
 
-// Whether `found` holds for `t` or a type inside it. `seen` ends the walk of
-// a recursive type.
+// Whether `found` holds for `t` or a type inside it. `found` looks only at
+// the declaration of a nominal type, so visit each declaration once, with its
+// parameters open, and the type arguments apart. The instances of a
+// polymorphically recursive type such as `Nest[Array[T]]` have no end.
 fn inside(p: hir.Package, t: types.Ty, seen: Set[String], found: fn(types.Ty) -> Bool) -> (Bool, Set[String]) {
-  let name = types.show(t)
-  if seen.contains(name) {
-    return (false, seen)
-  }
-  // Core rejects a type that grows without end; stop looking into it.
-  if seen.len() > 256 || found(t) {
-    return (true, seen)
-  }
-  let mut seen = seen.insert(name)
-  let mut next: Array[types.Ty] = []
+  let mut seen = seen
+  let mut next = types.parts(t)
   match t {
-    types.Ty.TyNamed(q, args) if q == types.TUPLE => { next = args },
-    types.Ty.TyArray(x) => { next = [x] },
-    _ => for (_, fields) in members(p, t) {
-      for (_, f) in fields { next = next.push(f) }
+    types.Ty.TyNamed(q, _) if q != types.TUPLE => if !seen.contains(q) {
+      if found(t) {
+        return (true, seen)
+      }
+      seen = seen.insert(q)
+      for (_, fields) in members(p, open_type(p, q)) {
+        for (_, f) in fields { next = next.push(f) }
+      }
+    },
+    _ => if found(t) {
+      return (true, seen)
     },
   }
   for x in next {

@@ -194,20 +194,21 @@ expected String, found (_, _); a for loop over a map yields only its keys; use .
 ## 実装
 
 - **メソッド表**: `prelude.rs` の `signature` と `compiler/signatures.shiki` に `group_by`、`sorted_desc`、`then`、`to_map` を加える。凍結した検査器は要素とキーの条件を知らないので、型推論の後に `method_checks.rs` が検査する。Stage 2 は `finish_checked` で同じ条件を検査する。
-- **Core**: `ir/prelude.shiki` の末尾に Shiki で書いた実装を置く。`assertion_prelude` が使う UTF-8 の位置は変わらない。`group_by` はキーで安定に整列してから組を作るので、O(n log n) で終わり、組の配列を途中で複製しない。
+- **Core**: `ir/prelude.shiki` の末尾に Shiki で書いた実装を置く。表明の失敗を示す `assertion_prelude` の UTF-8 の位置は、`pad_start` と `pad_end` の変更に合わせて直す。`group_by` はキーで安定に整列してから組を作るので、O(n log n) で終わり、組の配列を途中で複製しない。
 - **`Deque.from`**: Stage 0 にはない。`builtin_args` が `((xs).iter().to_deque())` に変換してから渡す。Stage 2 の Core には `Deque` の型がなく、`wasip2` では `Deque` を使うプログラムをコンパイルできなかった。`wasm-gc` と `wasip2` では Core のプレリュードの `Deque` に変換する。この実装は `pop_front` のたびに残りの要素を複製するので、`native` と `js` では先頭を O(1) で取り出す従来の経路を使い続ける。
-- **書式**: `lexer.shiki` の `format_spec` が指定子を 1 か所で解析し、検査、Core、インタープリター向けの変換が共有する。インタープリター向けには、`NaN` と無限大も受け付ける内部のメソッド `__shiki_field("8,.2")` に変換する。公開メソッドの `format` とは名前が違うので、`~` を埋め文字に使う書式と衝突しない。
+- **書式**: `lexer.shiki` の `format_spec` が指定子を 1 か所で解析し、検査、Core、インタープリター向けの変換が共有する。インタープリター向けには、式の値を 1 度だけ束縛し、公開メソッドの `format` を呼ぶ `match` 式に変換する。`format` は `NaN` と無限大に `None` を返すので、その場合は `to_string` と `pad_start` か `pad_end` で幅だけを整える。補間専用のメソッドや書式の印は作らない。プログラムから呼べる隠れた名前はなく、`~` を埋め文字に使う書式とも衝突しない。
 - **`for` の案内**: 凍結した検査器は走査した値の型を報告しない。ホストは同じ式を `m.entries()` に置き換えて検査し直す。組み込みでは `Map` と `EnumMap` にだけあるメソッドなので、エラーが消えたときに限って案内を付ける。プログラム自身が `entries` という名前を宣言しているときは、検査した式の型が `Map` か `EnumMap` であることも確かめ、確かめられなければ案内を付けない。追加の検査はエラーの後だけに行う。
 
 調べる中で見つかった次の不一致も直した。いずれも新しい API の結果に現れる。
 
 - Stage 2 の Core に `cmp` の変換がなく、`a.cmp(b)` を含むプログラムは従来の経路に切り替わっていた。整数、`Bool`、`Char`、`String` とそれらのタプルを Core の比較に変換する。F64 の `total_cmp` も Core で計算する。JavaScript の数値は NaN の符号を保つとは限らないので、`js` の `total_cmp` は従来の経路のままにする。
-- Core は、利用者が書いた `Ord` の実装を使わず構造の順に比べていた。`cmp`、`<`、`sorted`、`sorted_desc`、`sort_by_key`、`min_by_key`、`max_by_key` などが使う Core の比較 `value.cmp` を、型ごとの比較関数に展開する。展開は型の中を再帰的に調べ、手書きの `cmp` を持つ型があれば必ずそれを呼ぶ。再帰する列挙型は、調べた型の集合と型ごとに 1 つの関数で扱う。`order.Reverse` も同じで、`sort_by_key(fn(x) { order.Reverse(x) })` が昇順になっていた。
+- Core は、利用者が書いた `Ord` の実装を使わず構造の順に比べていた。`cmp`、`<`、`sorted`、`sorted_desc`、`sort_by_key`、`min_by_key`、`max_by_key` などが使う Core の比較 `value.cmp` を、型ごとの比較関数に展開する。展開は型の中を再帰的に調べ、手書きの `cmp` を持つ型があれば必ずそれを呼ぶ。比較関数は型ごとに 1 つ作り、再帰する列挙型も扱う。どの比較を使うかは宣言だけで決まるので、各宣言を型引数を代入せずに 1 度だけ調べる。`enum Nest[T] { End(T), More(Nest[(T, T)]) }` のように自身を別の型引数で含む型は、具体化した型に終わりがないからである。`order.Reverse` も同じで、`sort_by_key(fn(x) { order.Reverse(x) })` が昇順になっていた。
 - Core から生成した JavaScript の値は宣言の順を持たないので、導出した `Ord` が名前の順で比べていた。`js` でも宣言の順で比べる関数に展開する。
 - Core の `Map` と `Set` は、列挙型と構造体のキーを宣言の順で反復していた。[ADR 0104](0104-standard-traits-and-derive.md) は、`Ord` と関係なく型・ヴァリアント・フィールドの名前と値で決まる順序を定めている。`Map`、`Set`、`group_by` のキーの比較を `value.cmp` から分ける。名前の順が宣言の順と同じ型では `value.cmp` のままで、違う型では、Stage 2 は型ごとの比較関数に展開し、Rust 版の変換は Core の比較 `value.key` を使う。Native のハッシュ表は宣言の順で並べるので、そのような型のキーには使わない。`enum Key { Z, A }` のキーは、どの環境でも `A`、`Z` の順になる。
-- Stage 2 の検査器は、総称型の `Ord` の実装があれば型引数の条件を確かめずに `sorted` などを認めていた。
+- Stage 2 の検査器は、総称型の `Ord` の実装があれば型引数の条件を確かめずに `sorted` などと、値どうしの `cmp`、`min`、`max` を認めていた。
 - Core から生成した JavaScript が `Map` と `Set` を内部の木（`WgMap { ... }`）として表示し、同じ要素でも挿入順が違うと等しくないと判定することがあった。
 - `wasip2` には小数点以下の桁数を指定する整形がなく、`{x:.2}` と `to_fixed` をコンパイルできなかった。WASI には書式のホスト関数がないので、書式用プレリュードの `format_fixed` が F64 の正確な値を整数で計算し、ほかの環境と同じく偶数への丸めで整形する。精度のない `{x:,}` や `{x:30}` では `format_shortest` が、読み戻すと同じ値になる最短の 10 進表記を整数の計算で求める。
+- Core の `pad_start` と `pad_end` は、負の幅や 1 MiB を超える結果を受け付け、`Int.MIN` では引き算がオーバーフローしていた。インタープリターと同じ `SHK-R007` で停止する。
 - Stage 2 の `wasm-gc` は文字列の大小を比べられず、文字列をキーに持つ `Map` や文字列の整列を Rust 版の変換に任せていた。
 
 次の制限は以前からあり、この ADR では変えない。
@@ -215,9 +216,11 @@ expected String, found (_, _); a for loop over a map yields only its keys; use .
 - `wasip2` の `println(x)`、`f"{x}"`、`to_string` は、`F64` を最大 16 桁ほどで打ち切る。書式指定のある補間だけが正確な最短表記になる。
 - `wasm-gc` と `wasip2` は公開メソッド `format` をコンパイルできない（`SHK-B001`）。
 - Core には要素を直接比べる `is_sorted`、`min`、`max`、`top_k` がない。`native` と `js` は従来の経路で処理し、`wasm-gc` と `wasip2` は `SHK-B001` で断る。
+- `wasm-gc` と `wasip2` は型引数ごとに Wasm の型を作るので、`Nest[(T, T)]` を含む `Nest[T]` のように具体化に終わりがない型をコンパイルできない（`SHK-B001`）。Stage 2 は、この型の `==` や表示でも検査が終わらなかった。Rust 版と同じ深さ 32、大きさ 256 の上限で断る。
 - `wasip2` は、名前付きのフィールドを持つヴァリアント（`Named { y: Int }`）を含むプログラムをコンパイルできない。
 - `F64` の最短表記が 2 つあるとき（`1000000000000000.25` の `.2` と `.3`）、Native の表示はほかの環境と違うことがある。
-- Stage 2 の検査器は、`cmp`、`<`、`sort_by_key`、`top_k` の条件をホストより緩く調べる。
+- Stage 2 の検査器は、`<`、`sort_by_key`、`top_k` の条件をホストより緩く調べる。
+- Stage 2 の検査器は、`@derive(Eq, Ord)` などを付けた型のフィールドが、そのトレイトを実装するかを調べない。ホストは `SHK-T007` で拒否する。
 - `wasm-gc` と `wasip2` の `async fn main` は、プレリュードを必要とする操作（整列、`Map`、幅の指定など）をコンパイルできない。
 - `wasm-gc` と `wasip2` は、`sort_by_key` や `group_by` のようなプレリュードのメソッドにエフェクトを持つ関数を渡せない。
 

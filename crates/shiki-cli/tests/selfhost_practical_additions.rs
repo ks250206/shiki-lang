@@ -7,7 +7,8 @@
 mod stage1;
 use std::{
     fs,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 struct Cli {
@@ -37,6 +38,25 @@ impl Cli {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
+    }
+
+    /// Like `run`, but fail a command that does not end in time.
+    fn finish(&self, args: &[&str]) -> Output {
+        let mut child = self
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(60) {
+                let _ = child.kill();
+                panic!("{args:?} does not end");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
     }
 
     fn source(&self, text: &str) {
@@ -676,7 +696,41 @@ xéé|xyz|xyz|🌸🌸🌸🌸🌸🌸🌸x
     );
 }
 
-/// The marker of an interpolated field never reaches the public `.format()`.
+/// A width out of range stops the program at the call on every target,
+/// before any arithmetic on it.
+#[test]
+fn padding_limits() {
+    let cli = Cli::new();
+    let mut targets = vec!["interpreter", "native", "js", "wasm-gc"];
+    if Command::new("wasmtime").arg("--version").output().is_ok() {
+        targets.push("wasip2");
+    }
+    for call in [
+        "pad_start(Int.MIN, ' ')",
+        "pad_end(Int.MIN, ' ')",
+        "pad_start(-1, ' ')",
+        "pad_end(Int.MAX, ' ')",
+        "pad_end(1048577, ' ')",
+        "pad_start(1048576, 'é')",
+    ] {
+        cli.source(&format!(
+            "fn main() effects {{ Console }} {{\n  println(\"before\")\n  println(\"x\".{call}.len())\n}}\n"
+        ));
+        for target in &targets {
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}: {call}");
+            assert_eq!(out.stdout, b"before\n", "{target}: {call}");
+            assert!(
+                error.contains("SHK-R007")
+                    && error.contains("invalid string count or output exceeds 1 MiB"),
+                "{target}: {call}: {error}"
+            );
+        }
+    }
+}
+
+/// The rendering of interpolated fields never changes the public `.format()`.
 /// The Wasm targets reject that method, as before.
 #[test]
 fn public_format_keeps_its_grammar() {
@@ -802,6 +856,24 @@ fn diagnostics_agree_in_both_checkers() {
             "min",
         ),
         (
+            format!("{boxed}{}", main("let b = Boxed { value: 2.5 }\n  let x = Boxed { value: 1.5 }.min(b)")),
+            "SHK-T007",
+            "Boxed[F64] does not implement Ord".into(),
+            "min",
+        ),
+        (
+            format!("{boxed}{}", main("let b = Boxed { value: 2.5 }\n  let x = Boxed { value: 1.5 }.max(b)")),
+            "SHK-T007",
+            "Boxed[F64] does not implement Ord".into(),
+            "max",
+        ),
+        (
+            format!("{boxed}{}", main("let b = Boxed { value: 2.5 }\n  let x = Boxed { value: 1.5 }.cmp(b)")),
+            "SHK-T007",
+            "Boxed[F64] does not implement Ord".into(),
+            "cmp",
+        ),
+        (
             main("let g = [1.5].group_by(fn(x) { x })"),
             "SHK-T008",
             "expected an integer, Bool, Char, String, a struct or enum with @derive(Eq, Hash), or a tuple of these as collection key, found F64".into(),
@@ -907,4 +979,165 @@ impl Bag {
         lines[2].starts_with("main.shiki:13:28: warning[SHK-W010]"),
         "{found}"
     );
+    // The built-in `to_map` belongs to iterators. A trait of the program can
+    // give arrays their own.
+    cli.source(
+        r#"trait Sink { fn to_map(self: Self) -> Int }
+impl[T] Sink for Array[T] { fn to_map(self: Array[T]) -> Int { self.len() } }
+fn main() effects { Console } { println([1, 2, 1].group_by_key(fn(x) { x }).to_map()) }
+"#,
+    );
+    let out = cli.run(&["lint", "main.shiki"]);
+    let found = String::from_utf8_lossy(&out.stderr);
+    assert!(!found.contains("SHK-W010"), "{found}");
+    assert_eq!(text(cli.run(&["run", "main.shiki"])), "3\n");
+}
+
+/// An interpolated field uses no hidden method that a program could call, and
+/// a program can use the name that was one for its own methods.
+#[test]
+fn interpolation_adds_no_method() {
+    let cli = Cli::new();
+    for value in ["(1.0 / 0.0)", "1"] {
+        let source = format!(
+            "fn main() effects {{ Console }} {{ println({value}.__shiki_field(\".2\")) }}\n"
+        );
+        let ty = if value == "1" { "Int" } else { "F64" };
+        for host in [false, true] {
+            let (code, message, at) = cli.error(&source, host);
+            assert_eq!(code, "SHK-T001", "host: {host}");
+            assert_eq!(message, format!("no method '__shiki_field' on {ty}"));
+            assert_eq!(at, "__shiki_field");
+        }
+        for args in [
+            &["run", "main.shiki"][..],
+            &["run", "main.shiki", "--frontend", "stage0"],
+            &["run", "main.shiki", "--target", "js"],
+            &["run", "main.shiki", "--target", "native"],
+            &["run", "main.shiki", "--target", "wasm-gc"],
+            &["run", "main.shiki", "--target", "wasip2"],
+        ] {
+            let out = cli.run(args);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
+            assert!(
+                error.contains("no method '__shiki_field'"),
+                "{args:?}: {error}"
+            );
+        }
+    }
+    cli.agree(
+        r#"trait Field { fn __shiki_field(self: Self, spec: String) -> String }
+struct Own { n: Int }
+impl Own { fn __shiki_field(self: Own, spec: String) -> String { spec + "!" } }
+impl Field for Int { fn __shiki_field(self: Int, spec: String) -> String { "int " + spec } }
+impl Field for F64 { fn __shiki_field(self: F64, spec: String) -> String { "f64 " + spec } }
+fn seen(x: F64) -> F64 effects { Console } {
+  println("once")
+  x
+}
+"#,
+        r#"  println((Own { n: 1 }.__shiki_field(".2"), 5.__shiki_field("04"), 1.5.__shiki_field(".2")))
+  let __shiki_v = 7
+  let __shiki_s = "s"
+  println(f"[{__shiki_v:04}] [{__shiki_s:4}] [{seen(2.5):.2}] [{f"{__shiki_v + 1:,}{0.5:.1}":>8}]")
+  for x in [1234.5, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0] { println(f"[{x:0}] [{x:01}] [{x:09}] [{x:<9.1}] [{x:,}]") }"#,
+        "(\".2!\", \"int 04\", \"f64 .2\")
+once
+[0007] [   s] [2.50] [    80.5]
+[1234.5] [1234.5] [0001234.5] [1234.5   ] [1,234.5]
+[NaN] [NaN] [000000NaN] [NaN      ] [NaN]
+[inf] [inf] [000000inf] [inf      ] [inf]
+[-inf] [-inf] [-00000inf] [-inf     ] [-inf]
+",
+    );
+}
+
+/// The instances of a polymorphically recursive type have no end, so nothing
+/// may visit them all to choose an order. The Wasm targets have a type for
+/// each instance and reject these programs at once.
+#[test]
+fn polymorphic_recursion_has_an_order() {
+    let cli = Cli::new();
+    let keys = |more: &str, one: &str, two: &str, names: [&str; 2], order: &str| {
+        let [end, next] = names;
+        let source = format!(
+            r#"@derive(Eq, Hash)
+enum Nest[T] {{ {end}(T), {next}(Nest[{more}]) }}
+fn main() effects {{ Console }} {{
+  let m = Map.new().insert({next}({end}({one})), 1).insert({end}(3), 2).insert({next}({end}({two})), 3).insert({end}(1), 4)
+  println((m.values().collect(), m.get({next}({end}({two}))), m.remove({end}(1)).len()))
+  println(({end}(1) == {end}(2), Set.from([{end}(2), {next}({end}({one})), {end}(1)]).len()))
+}}
+"#
+        );
+        (source, format!("({order}, Some(3), 3)\n(false, 3)\n"))
+    };
+    let (up, down) = (["End", "More"], ["Z", "A"]);
+    for (source, expected) in [
+        keys("Array[T]", "[2, 1]", "[1]", up, "[4, 2, 3, 1]"),
+        keys("(T, T)", "(2, 1)", "(1, 9)", up, "[4, 2, 3, 1]"),
+        keys("Array[T]", "[2, 1]", "[1]", down, "[3, 1, 4, 2]"),
+        keys("(T, T)", "(2, 1)", "(1, 9)", down, "[3, 1, 4, 2]"),
+        // A derived `Ord`, one around a handwritten one, and a handwritten
+        // one that calls itself at the next instance.
+        (
+            r#"@derive(Eq, Ord)
+enum Nest[T] { More(Nest[(T, T)]), End(T) }
+@derive(Eq)
+struct Low { n: Int }
+impl Ord for Low { fn cmp(self: Low, other: Low) -> Int { other.n.cmp(self.n) } }
+fn main() effects { Console } {
+  let xs = [End(3), More(End((2, 1))), End(1), More(End((1, 9))), More(More(End(((1, 2), (3, 4)))))]
+  println(xs.sorted())
+  println(xs.sorted_desc().first())
+  println((xs[0] < xs[1], xs[0].cmp(xs[2]), xs[1].max(xs[3])))
+  println([End(Low { n: 1 }), More(End((Low { n: 2 }, Low { n: 1 }))), End(Low { n: 3 })].sorted())
+}
+"#
+            .into(),
+            "[More(More(End(((1, 2), (3, 4))))), More(End((1, 9))), More(End((2, 1))), End(1), End(3)]
+Some(End(3))
+(false, 1, More(End((2, 1))))
+[More(End((Low { n: 2 }, Low { n: 1 }))), End(Low { n: 3 }), End(Low { n: 1 })]
+"
+            .into(),
+        ),
+        (
+            r#"@derive(Eq)
+enum Nest[T] { End(T), More(Nest[(T, T)]) }
+impl[T: Ord] Ord for Nest[T] {
+  fn cmp(self: Nest[T], other: Nest[T]) -> Int {
+    match (self, other) {
+      (End(a), End(b)) => b.cmp(a),
+      (More(a), More(b)) => a.cmp(b),
+      (End(_), More(_)) => 1,
+      (More(_), End(_)) => -1,
+    }
+  }
+}
+fn main() effects { Console } {
+  println([End('a'), More(End(('a', 'b'))), End('c'), More(End(('b', 'b')))].sorted())
+}
+"#
+            .into(),
+            "[More(End(('b', 'b'))), More(End(('a', 'b'))), End('c'), End('a')]\n".into(),
+        ),
+    ] {
+        cli.source(&source);
+        for target in ["interpreter", "native", "js"] {
+            let out = cli.finish(&["run", "main.shiki", "--target", target]);
+            assert_eq!(text(out), expected, "{target}: {source}");
+        }
+        for target in ["wasm-gc", "wasip2"] {
+            let out = cli.finish(&["build", "main.shiki", "--target", target, "-o", "out.wasm"]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}: {source}");
+            assert!(error.contains("SHK-B001"), "{target}: {error}\n{source}");
+        }
+    }
+    // An array has no `Ord`, so neither has a type that holds one. Only the
+    // host checks the fields of a derived type.
+    let source = "@derive(Eq, Ord)\nenum Nest[T] { End(T), More(Nest[Array[T]]) }\nfn main() {}\n";
+    assert_eq!(cli.error(source, true).0, "SHK-T007");
 }

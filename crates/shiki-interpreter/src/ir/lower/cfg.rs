@@ -45,15 +45,20 @@ pub(in crate::ir) trait Resolve {
 /// closed effect row, and closed instances of declared ADTs (#465).
 /// Whether the names of the fields and variants inside `t` ascend. Then the
 /// order of `Map` keys (ADR 0104) is that of `value.cmp`, which every
-/// backend has; Stage 2 makes the same choice.
-fn declared_key_order(adts: &[Adt], t: &IrTy, seen: &mut Vec<IrTy>) -> bool {
-    if seen.contains(t) {
-        return true;
-    }
-    seen.push(t.clone());
+/// backend has; Stage 2 makes the same choice. The names belong to the
+/// declarations, so visit each declaration once with its parameters open: the
+/// instances of a polymorphically recursive type have no end.
+fn declared_key_order(adts: &[Adt], t: &IrTy, seen: &mut Vec<AdtId>) -> bool {
     match t {
         IrTy::Array(x) => declared_key_order(adts, x, seen),
         IrTy::Adt(id, args) => {
+            if !args.iter().all(|t| declared_key_order(adts, t, seen)) {
+                return false;
+            }
+            if seen.contains(id) {
+                return true;
+            }
+            seen.push(*id);
             let adt = &adts[id.0];
             let (names, fields): (Vec<&str>, Vec<&IrTy>) = match &adt.shape {
                 Shape::Record(fs) => (
@@ -72,10 +77,7 @@ fn declared_key_order(adts: &[Adt], t: &IrTy, seen: &mut Vec<IrTy>) -> bool {
                         .collect(),
                 ),
             };
-            names.is_sorted()
-                && fields
-                    .iter()
-                    .all(|f| declared_key_order(adts, &super::subst(f, args), seen))
+            names.is_sorted() && fields.iter().all(|f| declared_key_order(adts, f, seen))
         }
         _ => true,
     }

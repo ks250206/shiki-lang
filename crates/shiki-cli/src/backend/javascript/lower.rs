@@ -559,6 +559,8 @@ struct Shapes<'c> {
     checked: &'c Checked<'c>,
     defs: Vec<String>,
     ids: HashMap<String, usize>,
+    /// The declarations around the type being built.
+    path: Vec<String>,
     /// Type parameters whose shapes the caller passes in `$shapes`.
     generic: &'c [String],
 }
@@ -574,6 +576,9 @@ impl Shapes<'_> {
         }
     }
 
+    /// Visits each declaration once, with open parameters, and the type
+    /// arguments apart: a type such as `enum Nest[T] { More(Nest[(T, T)]) }`
+    /// has no last instance.
     fn has_shape(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Char | Ty::Narrow(_) => true,
@@ -589,14 +594,15 @@ impl Shapes<'_> {
             | Ty::EnumMap(_, t) => self.has_shape(t, seen),
             Ty::Map(k, v) | Ty::Result(k, v) => self.has_shape(k, seen) || self.has_shape(v, seen),
             Ty::Named(n, args) if n == TUPLE => args.iter().any(|t| self.has_shape(t, seen)),
-            Ty::Named(..) => {
-                let key = ty.to_string();
-                if !seen.insert(key.clone()) {
-                    return false;
-                }
-                let found = self.parts(ty).iter().any(|t| self.has_shape(t, seen));
-                seen.remove(&key);
-                found
+            Ty::Named(n, args) => {
+                // No type parameter has an empty name.
+                let open = vec![Ty::Param(String::new()); args.len()];
+                args.iter().any(|t| self.has_shape(t, seen))
+                    || seen.insert(n.clone())
+                        && self
+                            .parts(&Ty::Named(n.clone(), open))
+                            .iter()
+                            .any(|t| self.has_shape(t, seen))
             }
             _ => false,
         }
@@ -630,11 +636,17 @@ impl Shapes<'_> {
             Ty::Named(n, args) if n == TUPLE => {
                 format!("{{v:{{\"@tuple\":[{}]}}}}", list(self, args))
             }
-            Ty::Named(..) => {
+            Ty::Named(n, _) => {
                 let key = ty.to_string();
                 if let Some(id) = self.ids.get(&key) {
                     return format!("$s{id}");
                 }
+                // The instances of a polymorphically recursive type have no
+                // end. Values this deep show a Char like a String.
+                if key.len() > 4096 || self.path.iter().filter(|q| *q == n).count() >= 32 {
+                    return "0".into();
+                }
+                self.path.push(n.clone());
                 let id = self.defs.len();
                 self.ids.insert(key, id);
                 self.defs.push(String::new());
@@ -657,6 +669,7 @@ impl Shapes<'_> {
                 } else {
                     "0".into()
                 };
+                self.path.pop();
                 self.defs[id] = body;
                 format!("$s{id}")
             }
@@ -2291,6 +2304,7 @@ impl Lower<'_> {
             checked: self.checked,
             defs: vec![],
             ids: HashMap::new(),
+            path: vec![],
             generic: &self.generic,
         };
         if matches!(ty, Ty::Char) || !shapes.has_shape(ty, &mut HashSet::new()) {
@@ -2364,6 +2378,7 @@ impl Lower<'_> {
             checked: self.checked,
             defs: vec![],
             ids: HashMap::new(),
+            path: vec![],
             generic: &self.generic,
         };
         let mut entries = vec![];
@@ -3378,7 +3393,6 @@ impl Lower<'_> {
             | "pad_start"
             | "pad_end"
             | "format"
-            | "__shiki_field"
             | "coordinates"
             | "sort_by"
             | "sort_by_key"

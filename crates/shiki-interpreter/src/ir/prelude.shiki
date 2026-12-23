@@ -597,12 +597,29 @@ fn filling(fill: Char, n: Int) -> String {
   out
 }
 
-pub fn string_pad_start(s: String, width: Int, fill: Char) -> String {
-  filling(fill, width - s.len()) + s
+// The limits of the interpreter. They also keep `width - s.len()` in range.
+fn padding(s: String, width: Int, fill: Char) -> WgOr[String] {
+  if width >= 0 && width <= 1048576 {
+    let n = if width > s.len() { width - s.len() } else { 0 }
+    if n * char_to_string(fill).byte_len() + s.byte_len() <= 1048576 {
+      return WgOk(filling(fill, n))
+    }
+  }
+  WgFail("SHK-R007 invalid string count or output exceeds 1 MiB")
 }
 
-pub fn string_pad_end(s: String, width: Int, fill: Char) -> String {
-  s + filling(fill, width - s.len())
+pub fn string_pad_start(s: String, width: Int, fill: Char) -> WgOr[String] {
+  match padding(s, width, fill) {
+    WgOk(more) => WgOk(more + s),
+    WgFail(message) => WgFail(message),
+  }
+}
+
+pub fn string_pad_end(s: String, width: Int, fill: Char) -> WgOr[String] {
+  match padding(s, width, fill) {
+    WgOk(more) => WgOk(s + more),
+    WgFail(message) => WgFail(message),
+  }
 }
 
 // ---- Option and Result -----------------------------------------------------

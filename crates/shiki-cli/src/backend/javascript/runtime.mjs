@@ -2647,14 +2647,9 @@ function method(ctx, v, op, args, bits, span) {
     case "clamp":
       if (!(a <= b)) fail(span, "SHK-R007", "invalid clamp bounds");
       return v < a ? a : v > b ? b : v;
-    // The second name is a field of an f-string, as basics::numeric_format.
-    case "format": case "__shiki_field": {
-      let spec = a;
-      if (typeof v === "number" && !Number.isFinite(v)) {
-        if (op === "format") return none();
-        spec = spec.replace(/\.[0-9]+$/u, "");
-      }
-      const text = formatField(v, spec);
+    case "format": {
+      if (typeof v === "number" && !Number.isFinite(v)) return none();
+      const text = formatField(v, a);
       return text === null ? none() : some(text);
     }
     case "chars": return {

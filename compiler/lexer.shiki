@@ -825,27 +825,34 @@ pub fn template_part(spec: String, part: String, first: Bool) -> String {
 }
 
 // A bare format call can resolve to a user function or local. Render each
-// field through the receiver instead, evaluating it once in the caller.
-fn host_field(spec: String) -> String {
+// field through the receiver instead, evaluating it once in the caller. The
+// result is the text before and after the parenthesized receiver.
+fn host_field(spec: String) -> (String, String) {
   if spec == "" {
-    return ".to_string()"
+    return ("", ".to_string()")
   }
   let f = format_spec(spec).unwrap()
   if f.radix != "" {
-    return ".format(\"" + spec + "\").unwrap()"
+    return ("", ".format(\"" + spec + "\").unwrap()")
   }
   if f.zero || f.group || f.precision.is_some() {
-    // Unlike the public `format`, this method of the host only also accepts
-    // NaN and the infinities, as Core does (ADR 0359).
+    // The public `format` gives None for NaN and the infinities. A field
+    // shows them without a precision, as Core does (ADR 0359). The generated
+    // names are not in scope of the expression of the field.
     let align = if f.left { "<" } else if f.zero { "0" } else { "" }
     let width = if f.width > 0 { f.width.to_string() } else { "" }
     let group = if f.group { "," } else { "" }
     let precision = f.precision.map(fn(n) { "." + n.to_string() }).unwrap_or("")
-    return ".__shiki_field(\"" + align + width + group + precision + "\").unwrap()"
+    let plain = "__shiki_v.to_string()"
+    let other = if f.zero && f.width > 0 {
+      "if " + plain + " == \"-inf\" { \"-\" + \"inf\".pad_start(" + (f.width - 1).to_string() + ", '0') } else { " + plain + ".pad_start(" + width + ", '0') }"
+    } else if f.width == 0 { plain } else { plain + padding(f) }
+    return ("(match ", " { __shiki_v => match __shiki_v.format(\"" + align + width + group + precision + "\") { __shiki_s => if __shiki_s.is_some() { __shiki_s.unwrap() } else { " + other + " } } })")
   }
-  let pad = if f.left { "pad_end" } else { "pad_start" }
-  ".to_string()." + pad + "(" + f.width.to_string() + ", ' ')"
+  ("", ".to_string()" + padding(f))
 }
+
+fn padding(f: FormatSpec) -> String { (if f.left { ".pad_end(" } else { ".pad_start(" }) + f.width.to_string() + ", ' ')" }
 
 pub fn host_source(source: String) -> Result[String, Diagnostic] {
   if !source.contains("f\"") {
@@ -859,6 +866,8 @@ pub fn host_source(source: String) -> Result[String, Diagnostic] {
     return Ok(source)
   }
   let mut parts: Array[String] = []
+  // The part that opens each unfinished field. Its format follows it.
+  let mut fields: Array[Int] = []
   for t in l.tokens {
     if t.kind != Kind.FStart && t.kind != Kind.FPlain && t.kind != Kind.FMiddle && t.kind != Kind.FEnd {
       parts = parts.push(text(l.source, t))
@@ -871,10 +880,19 @@ pub fn host_source(source: String) -> Result[String, Diagnostic] {
     } else if t.kind == Kind.FStart {
       // Stage 0 reads adjacent ??( as postfix operators followed by a call.
       let open = if t.first > 0 && l.source.chars[t.first - 1] == '?' { " (" } else { "(" }
-      parts = parts.push(open + literal + " + (")
+      parts = parts.push(open + literal + " + ")
+      fields = fields.push(parts.len())
+      parts = parts.push("(")
     } else {
-      let suffix = if t.kind == Kind.FEnd { ")" } else { " + (" }
-      parts = parts.push(")" + host_field(spec) + " + " + literal + suffix)
+      let (before, after) = host_field(spec)
+      let field = fields[fields.len() - 1]
+      if before != "" { parts[field] = before + "(" }
+      fields = fields[0..<fields.len() - 1]
+      parts = parts.push(")" + after + " + " + literal + (if t.kind == Kind.FEnd { ")" } else { " + " }))
+      if t.kind == Kind.FMiddle {
+        fields = fields.push(parts.len())
+        parts = parts.push("(")
+      }
     }
   }
   Ok(parts.join(""))
@@ -1244,7 +1262,8 @@ pub fn fixed_bound(name: String, member: String) -> Option[Literal] {
 @test
 fn interpolation_host_translation() {
   let s = r#"f"{{x}}=\x41\u{7b} {f"{x:04}"}""#
-  assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).__shiki_field("04").unwrap() + "")).to_string() + "")"#
+  let (before, after) = host_field("04")
+  assert host_source(s).unwrap() == "(\"{x}=A{ \" + ((\"\" + " + before + "(x)" + after + " + \"\")).to_string() + \"\")"
   assert host_source(r#""f\"{x}""#).unwrap() == r#""f\"{x}""#
 }
 
@@ -1258,9 +1277,12 @@ fn interpolation_format_specs() {
   for spec in invalid {
     assert !valid_spec(spec)
   }
-  assert host_field(">8.2f") == ".__shiki_field(\"8.2\").unwrap()"
-  assert host_field("<08,.2") == ".__shiki_field(\"<8,.2\").unwrap()"
-  assert host_field(">08") == ".to_string().pad_start(8, ' ')"
+  assert host_field(">08") == ("", ".to_string().pad_start(8, ' ')")
+  assert host_field("X") == ("", ".format(\"X\").unwrap()")
+  for (spec, translated) in [(">8.2f", "8.2"), ("<08,.2", "<8,.2"), ("08", "08"), (",", ",")] {
+    let (before, after) = host_field(spec)
+    assert before == "(match " && after.contains(".format(\"" + translated + "\")")
+  }
 }
 
 @test

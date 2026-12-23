@@ -3393,6 +3393,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     }
   }
   if ["cmp", "min", "max"].contains(n.text) && (candidates(st, t).contains("Ord") || n.text == "cmp" && (ordered(t) || sortable(st, t))) {
+    let st = St { keys: st.keys.push((n.span, t, "Bound")), ..st }
     return apply(st, n, types.function([t], if n.text == "cmp" { Ty.TyInt } else { t }), args, true)
   }
 

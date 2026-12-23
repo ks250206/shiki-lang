@@ -1168,7 +1168,7 @@ fn lost_groups(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
             let pairs = match &e.kind {
                 ExprKind::Method(base, name, _)
                     if matches!(name.text.as_str(), "to_map" | "to_sorted_map")
-                        && sequence(base) =>
+                        && matches!(checked.type_at(base.span), Some(Ty::Iterator(_))) =>
                 {
                     Some(&**base)
                 }
