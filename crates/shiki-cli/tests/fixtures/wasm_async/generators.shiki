@@ -1,0 +1,91 @@
+// Generators with cleanups that hold: complete, abandoned and restarted
+// traversals, alone, nested, recursive, and inside a suspending function.
+generator fn count(n: Int) -> Iterator[Int] {
+  let mut open = 1
+  defer {
+    assert open == 1
+  }
+  for i in 0..<n {
+    open += 1
+    defer { open -= 1 }
+    yield i
+  }
+}
+
+generator fn pairs(n: Int) -> Iterator[(Int, Int)] {
+  defer {
+    assert n >= 0
+  }
+  for a in count(n) {
+    for b in count(n) {
+      let pair = (a, b)
+      if b > a {
+        yield pair
+      }
+    }
+  }
+}
+
+generator fn deep(n: Int) -> Iterator[Int] {
+  defer {
+    assert n >= 0
+  }
+  if n > 0 {
+    for v in deep(n - 1) {
+      yield v
+    }
+  }
+  yield n
+}
+
+fn first(it: Iterator[Int]) -> Option[Int] { it.first() }
+
+fn find(n: Int) -> Int {
+  'outer: for a in count(n) {
+    for b in count(n) {
+      if a == 0 { continue 'outer }
+      if a * b == 6 {
+        return a * 10 + b
+      }
+    }
+  }
+  -1
+}
+
+// Closed traversals give their handles back.
+fn many(n: Int) -> Int {
+  let mut total = 0
+  for i in 0..<n { total += count(5).skip(1).first().unwrap_or(0) + count(3).zip(count(4)).count() }
+  total
+}
+
+async fn sum(n: Int, limit: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("sum " + n.to_string()) }
+  let mut total = 0
+  for v in count(n) {
+    await Task.sleep(10)
+    if v == limit { break }
+    total += v
+  }
+  total
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(count(4).collect())
+  println(count(0).collect())
+  let it = count(9)
+  println(it.take(2).collect())
+  println(it.take(3).collect())
+  println(first(it))
+  println(pairs(4).take(4).collect())
+  println(deep(30).nth(3))
+  println(find(7))
+  println(many(1000))
+  println(count(3).chain(count(2)).take(4).collect())
+  println(count(4).flat_map(fn(x: Int) { count(x) }).take(5).collect())
+  println(count(5).take(3).rev().first())
+  println(count(5).map(fn(x: Int) { x * x }).filter(fn(x: Int) { x % 2 == 0 }).any(fn(x: Int) { x == 4 }))
+  println(await sum(5, 3))
+  println(await Task.zip(sum(4, 9), sum(9, 2)))
+  println(await Task.timeout(35, sum(90, 90)))
+}

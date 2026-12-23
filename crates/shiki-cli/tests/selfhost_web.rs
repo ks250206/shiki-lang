@@ -4,8 +4,9 @@
 //! --pipeline core` and `SHIKI_WASMGC_JS_STRING=off shiki build --target
 //! wasm-gc`) and through `compiler/core_js.shiki` / `compiler/wasmgc.shiki`.
 //! The outputs must be byte-identical (the JS after the shared runtime
-//! prefix, the source map after its source-less runtime lines) and must
-//! behave the same on Node: stdout, stderr, exit status and trap reports.
+//! prefix, the source map after its source-less runtime lines, and the Wasm
+//! of a program without `async`) and must behave the same on Node: stdout,
+//! stderr, exit status and trap reports.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -316,7 +317,7 @@ pub fn f() -> Int { call_b(5) }",
         name: "unsupported",
         files: &[(
             "main.shiki",
-            "async fn main() effects { Async, Clock } { while true { let r = await Task.sleep(1) } }",
+            "async fn main() effects { Async, Clock } { let mut i = 0; while i < 2 { i += 1; let r = await Task.sleep(1) } }",
         )],
         expect: "SHK-B001",
     },
@@ -573,13 +574,6 @@ fn same_rejection(case: &Case, ours: &str, rust: &Output, target: &str) {
         "{}/{target}: want {place} ({message}) in {stderr}",
         case.name
     );
-    if target == "wasm-gc" && case.name == "unsupported" {
-        assert_eq!(
-            message,
-            "wasm-gc does not support async state machine subset (core_unsupported)"
-        );
-        assert!(stderr.contains(message));
-    }
     let feature = message
         .rsplit(": ")
         .next()
@@ -735,17 +729,28 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
         same_rejection(case, ours, &built, "wasm-gc");
         return "rejected";
     }
-    assert!(built.status.success(), "{}/wasm-gc: {built:?}", case.name);
     let bytes = decode_wasm(ours);
-    let expected_bytes = fs::read(rust.join("out.wasm")).unwrap();
-    assert!(
-        bytes == expected_bytes,
-        "{}/wasm-gc: bytes differ",
-        case.name
-    );
     let shiki_dir = dir.join("shiki");
     fs::write(shiki_dir.join("out.wasm"), &bytes).unwrap();
     let runner = runner.to_str().unwrap();
+    if case.name == "unsupported" {
+        // The Core state machine suspends in a loop (#638). The source-level
+        // one of the Rust backend, which JS still uses, does not.
+        assert!(!built.status.success(), "{built:?}");
+        let out = run_node(&shiki_dir, &[runner, "out.wasm"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(text(&out.stderr).lines().next(), Some("valid true"));
+        return "accepted";
+    }
+    assert!(built.status.success(), "{}/wasm-gc: {built:?}", case.name);
+    // An async program is another state machine on another executor, so only
+    // its behavior is compared.
+    let suspends = case.files[0].1.contains("async fn main");
+    assert!(
+        suspends || bytes == fs::read(rust.join("out.wasm")).unwrap(),
+        "{}/wasm-gc: bytes differ",
+        case.name
+    );
     let a = run_node(&rust, &[runner, "out.wasm"]);
     let b = run_node(&shiki_dir, &[runner, "out.wasm"]);
     assert!(a.status.success(), "{}/wasm-gc: {a:?}", case.name);

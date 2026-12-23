@@ -127,6 +127,7 @@ export function createHost(options = {}) {
   let pending = false;
   let trapReport = null;
   let computed = null;
+  const saved = [];
   let bytes = [];
   let output = "";
   const marks = [];
@@ -355,6 +356,11 @@ export function createHost(options = {}) {
       return captured();
     },
     trap(id, a, b, length) {
+      // Around each poll of a task: what the cleanups of a cancelled one trap
+      // with is not reported (compiler/wasm_tasks.shiki).
+      if (id === -2) { saved.push([pending, trapReport, computed]); return; }
+      if (id === -3) { [pending, trapReport, computed] = saved.pop(); return; }
+      if (id === -4) { saved.pop(); return; }
       if (pending) return;
       pending = true;
       const [data] = WebAssembly.Module.customSections(boundModule, "shiki.sites");

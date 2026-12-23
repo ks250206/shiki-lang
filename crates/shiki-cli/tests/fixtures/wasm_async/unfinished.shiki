@@ -1,0 +1,28 @@
+// The frame of a cancelled task closes the generator it was pulling. A trap
+// of that cleanup does not replace the cancellation.
+generator fn guarded(open: Int) -> Iterator[Int] {
+  defer {
+    assert open == 0
+  }
+  for i in 0..<100 {
+    yield i
+  }
+}
+
+async fn drain(open: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("drain " + open.to_string()) }
+  for v in guarded(open) {
+    let _ = await Task.sleep(20)
+  }
+  open
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.timeout(50, drain(0)))
+  println(await Task.timeout(50, drain(1)))
+  for v in guarded(1) {
+    await Task.sleep(1)
+    if v == 2 { break }
+  }
+  println("not reached")
+}

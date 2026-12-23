@@ -14,8 +14,12 @@ module features
 pub struct Language {
   // Frames for async functions and generators, `await`, async closures (#638).
   pub coroutines: Bool,
+  // `defer` across `yield`. An iterator that ends early closes its frames
+  // through the `iter.` intrinsics of the target (#638).
+  pub closing: Bool,
   // `Task`, `Channel` and `std.sync`, as the abstract operations of
-  // `shapes.TASK_OPERATIONS`. The target supplies the scheduler (#647).
+  // `shapes.TASK_OPERATIONS`. The target supplies the scheduler, on which a
+  // suspending `main` starts its frame (#638, #647).
   pub tasks: Bool,
   // Effects of trait object methods and of prelude callbacks (#639).
   pub effect_rows: Bool,
@@ -50,8 +54,6 @@ pub struct Native {
   pub c_calls: Bool,
   // The trap of a failed `assert` renders its scalar operands from Slots.
   pub slot_assertions: Bool,
-  // `main` starts its frame on the executor of the host provider.
-  pub executor_entry: Bool,
 }
 
 pub struct Host {
@@ -65,16 +67,18 @@ pub struct Features { pub language: Language, pub native: Native, pub host: Host
 
 fn language(on: Bool) -> Language {
   Language {
-    coroutines: on, tasks: on, effect_rows: on, cells: on, numbers: on, operators: on, members: on, conversions: on,
+    coroutines: on, closing: on, tasks: on, effect_rows: on, cells: on, numbers: on, operators: on, members: on, conversions: on,
     formatting: on, collections: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
   }
 }
 
 // Native user programs. The compiler itself (`compiler-bootstrap`) uses `none`.
+// Native releases a dropped frame by reference count and cannot run its
+// cleanup there, so it rejects `defer` across `yield`.
 pub fn native() -> Features {
   Features {
-    language: language(true),
-    native: Native { c_calls: true, slot_assertions: true, executor_entry: true },
+    language: Language { closing: false, ..language(true) },
+    native: Native { c_calls: true, slot_assertions: true },
     host: Host { services: true, streams: true },
   }
 }
@@ -83,7 +87,7 @@ pub fn native() -> Features {
 pub fn portable(language: Language) -> Features {
   Features {
     language,
-    native: Native { c_calls: false, slot_assertions: false, executor_entry: false },
+    native: Native { c_calls: false, slot_assertions: false },
     host: Host { services: false, streams: false },
   }
 }
@@ -91,7 +95,7 @@ pub fn portable(language: Language) -> Features {
 pub fn none() -> Features { portable(language(false)) }
 
 // wasm-gc, wasip1 and wasip2. The follow-up issues above turn fields on here.
-pub fn wasm() -> Features { none() }
+pub fn wasm() -> Features { portable(Language { coroutines: true, closing: true, tasks: true, ..language(false) }) }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
 // of main.shiki. The empty name selects nothing, and any other name that is
@@ -102,6 +106,7 @@ pub fn named(names: Array[String]) -> Option[Language] {
     out = match name {
       "" => out,
       "coroutines" => Language { coroutines: true, ..out },
+      "closing" => Language { closing: true, ..out },
       "tasks" => Language { tasks: true, ..out },
       "effect_rows" => Language { effect_rows: true, ..out },
       "cells" => Language { cells: true, ..out },

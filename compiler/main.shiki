@@ -57,6 +57,7 @@ import core_js
 import dump
 import features
 import wasmgc
+import wasm_code
 import component
 import testing
 import resolve
@@ -146,7 +147,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
           result = component.generate(c, parts[0])
         }
       }
-      print(wasmgc.hex(result.map_err(fn(d) { d.message })?))
+      print(wasm_code.hex(result.map_err(fn(d) { d.message })?))
     }
     return Ok(())
   }
@@ -187,7 +188,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       }
     }
     let bytes = result.map_err(fn(d) { d.message })?
-    print(wasmgc.hex(bytes))
+    print(wasm_code.hex(bytes))
     return Ok(())
   }
   if stage == "lower-wasi" && args.get(1) != Some("--features") {
@@ -232,11 +233,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
         let prelude = ("<prelude>", await cli.full_prelude()?)
         match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "") {
-          Ok(bytes) => print(wasmgc.hex(bytes)),
+          Ok(bytes) => print(wasm_code.hex(bytes)),
           Err(e) => return Err(e.message),
         }
       },
-      Ok(bytes) => print(wasmgc.hex(bytes)),
+      Ok(bytes) => print(wasm_code.hex(bytes)),
       Err(d) => return Err(d.message),
     }
     return Ok(())

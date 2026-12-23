@@ -44,7 +44,8 @@ const fn case(feature: &'static str, with: &'static str, wasm: Option<&'static s
 
 const CASES: &[Case] = &[
     case("coroutines", "", Some("0\n1\n4\n9\n")),
-    case("tasks", "coroutines", None),
+    case("closing", "coroutines", Some("[0, 1]\n0\n1\n2\n")),
+    case("tasks", "coroutines", Some("42\n")),
     case("effect_rows", "", Some("n = 42\n")),
     case("cells", "", None),
     case("numbers", "", Some("42\ntrue\n65535\ntwo\n")),
@@ -359,7 +360,10 @@ fn c_functions_stay_native() {
         // The emitter must not be the first to notice the function.
         let message = refused_wasi(name);
         assert!(!message.contains("shiki_emit"), "{name}: {message}");
-        assert!(message.contains("core_unsupported"), "{name}: {message}");
+        assert!(
+            message.contains("unsupported Core extern C"),
+            "{name}: {message}"
+        );
     }
 }
 
@@ -384,15 +388,15 @@ fn native_streams_stay_native() {
 #[test]
 fn assertions_and_main_keep_their_portable_form() {
     let name = "probes/native_forms";
-    // `slot_assertions` calls a helper of the full prelude, and
-    // `executor_entry` keeps `main` apart from the poll function of its frame.
+    // `slot_assertions` calls a helper of the full prelude. With `tasks`, every
+    // target starts the frame of `main` on its executor (#638).
     let native = stage("lower", "native", name);
     assert!(native.contains("::assertion_message\""), "{native}");
     assert!(native.contains("main$poll\""), "{native}");
     let core = stage("lower", &all_features(), name);
     assert!(core.starts_with("shiki-core "), "{core}");
     assert!(!core.contains("assertion_message"), "{core}");
-    assert!(!core.contains("main$poll"), "{core}");
+    assert!(core.contains("main$poll\""), "{core}");
 }
 
 /// The numbers in the first effect row of a dump line.

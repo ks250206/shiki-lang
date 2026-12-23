@@ -13,6 +13,7 @@ module wasmgc
 
 import ir
 import core_opt
+import async_sm
 import dump
 import verify
 import hir
@@ -23,11 +24,13 @@ import infer
 import ast
 import resolve
 import core_js
-import async_legacy
 import sourcemap
 import features
 import shapes
 import types as source_types
+import wasm_iters
+import wasm_tasks
+import wasm_code.{uleb, sleb, le64, bytes, name, vector, section, hex, Val, enc_val, val_key, is_ref, nullable, reference, Storage, FieldType, Composite, SubType, field, record, subtype, enc_composite, enc_subtype, func_type, i32c, i64c, call, return_call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, cast, array_get, array_get_u, array_set, array_new_default, array_copy, ref_func, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_GT_S, I64_GT_U, I64_GE_U, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I32_WRAP, I64_EXTEND_U, I64_REINTERPRET, flat}
 
 const FRAME: Int = 0
 const TRAP: Int = 1
@@ -45,84 +48,6 @@ pub struct Unsupported {
 
 fn unsupported(span: ir.Span, feature: String) -> Unsupported {
   Unsupported { span, feature }
-}
-
-// ---- binary encoding -------------------------------------------------------
-
-pub fn uleb(n: Int) -> Array[Int] {
-  let mut v = n
-  let mut out: Array[Int] = []
-  loop {
-    let byte = v % 128
-    v = v / 128
-    if v == 0 {
-      out = out.push(byte)
-      break
-    }
-    out = out.push(byte + 128)
-  }
-  out
-}
-
-pub fn sleb(n: Int) -> Array[Int] {
-  let mut v = n
-  let mut out: Array[Int] = []
-  loop {
-    let byte = (v % 128 + 128) % 128
-    v = (v - byte) / 128
-    let sign = byte >= 64
-    if v == 0 && !sign || v == -1 && sign {
-      out = out.push(byte)
-      break
-    }
-    out = out.push(byte + 128)
-  }
-  out
-}
-
-// The eight little-endian bytes of `bits`.
-fn le64(bits: Int) -> Array[Int] {
-  let mut v = bits
-  let mut out: Array[Int] = []
-  for _ in 0..<8 {
-    let byte = (v % 256 + 256) % 256
-    v = (v - byte) / 256
-    out = out.push(byte)
-  }
-  out
-}
-
-fn utf8(n: Int) -> Array[Int] {
-  if n < 0x80 {
-    [n]
-  } else if n < 0x800 {
-    [0xc0 + n / 64, 0x80 + n % 64]
-  } else if n < 0x10000 {
-    [0xe0 + n / 4096, 0x80 + n / 64 % 64, 0x80 + n % 64]
-  } else {
-    [0xf0 + n / 262144, 0x80 + n / 4096 % 64, 0x80 + n / 64 % 64, 0x80 + n % 64]
-  }
-}
-
-pub fn bytes(s: String) -> Array[Int] {
-  let mut out: Array[Int] = []
-  for c in s.chars() {
-    out = out.concat(utf8(c.to_int()))
-  }
-  out
-}
-
-pub fn name(s: String) -> Array[Int] {
-  let b = bytes(s)
-  uleb(b.len()).concat(b)
-}
-
-pub fn vector(count: Int, body: Array[Int]) -> Array[Int] {
-  uleb(count).concat(body)
-}
-
-pub fn section(id: Int, body: Array[Int]) -> Array[Int] {
-  [id].concat(uleb(body.len())).concat(body)
 }
 
 // `serde_json` string quoting.
@@ -152,148 +77,6 @@ fn json(s: String) -> String {
     }
   }
   out + "\""
-}
-
-pub fn hex(bs: Array[Int]) -> String {
-  let digits: Array[Char] = "0123456789abcdef".chars().collect()
-  let mut out = ""
-  for b in bs {
-    out += digits[b / 16].to_string() + digits[b % 16].to_string()
-  }
-  out
-}
-
-// ---- value and composite types ----------------------------------------------
-
-pub enum Val {
-  I32,
-  I64,
-  F32,
-  F64,
-  // Nullable, concrete type index.
-  Ref(Bool, Int),
-  // `(ref null struct)`, the closure environment.
-  AnyStruct,
-}
-
-fn enc_val(v: Val) -> Array[Int] {
-  match v {
-    Val.I32 => [0x7f],
-    Val.I64 => [0x7e],
-    Val.F32 => [0x7d],
-    Val.F64 => [0x7c],
-    Val.Ref(n, i) => [if n { 0x63 } else { 0x64 }].concat(sleb(i)),
-    Val.AnyStruct => [0x6b],
-  }
-}
-
-fn val_key(v: Val) -> String {
-  hex(enc_val(v))
-}
-
-fn is_ref(v: Val) -> Bool {
-  match v {
-    Val.Ref(_, _) => true,
-    Val.AnyStruct => true,
-    _ => false,
-  }
-}
-
-pub fn nullable(v: Val) -> Val {
-  match v {
-    Val.Ref(_, i) => Val.Ref(true, i),
-    _ => v,
-  }
-}
-
-fn reference(i: Int) -> Val {
-  Val.Ref(false, i)
-}
-
-pub enum Storage {
-  S8,
-  S16,
-  SVal(Val),
-}
-
-pub struct FieldType {
-  pub storage: Storage,
-  pub mutable: Bool,
-}
-
-pub enum Composite {
-  CStruct(Array[FieldType]),
-  CArray(FieldType),
-  CFunc(Array[Val], Array[Val]),
-}
-
-pub struct SubType {
-  pub is_final: Bool,
-  pub supertype: Option[Int],
-  pub composite: Composite,
-}
-
-fn field(v: Val) -> FieldType {
-  FieldType { storage: Storage.SVal(v), mutable: false }
-}
-
-fn record(fields: Array[Val]) -> Composite {
-  let mut fs: Array[FieldType] = []
-  for v in fields {
-    fs = fs.push(field(v))
-  }
-  Composite.CStruct(fs)
-}
-
-fn subtype(c: Composite) -> SubType {
-  SubType { is_final: true, supertype: None, composite: c }
-}
-
-fn enc_field(f: FieldType) -> Array[Int] {
-  let s = match f.storage {
-    Storage.S8 => [0x78],
-    Storage.S16 => [0x77],
-    Storage.SVal(v) => enc_val(v),
-  }
-  s.push(if f.mutable { 1 } else { 0 })
-}
-
-fn enc_vals(vs: Array[Val]) -> Array[Int] {
-  let mut out: Array[Int] = []
-  for v in vs {
-    out = out.concat(enc_val(v))
-  }
-  vector(vs.len(), out)
-}
-
-fn enc_composite(c: Composite) -> Array[Int] {
-  match c {
-    Composite.CStruct(fs) => {
-      let mut out: Array[Int] = []
-      for f in fs {
-        out = out.concat(enc_field(f))
-      }
-      [0x5f].concat(vector(fs.len(), out))
-    },
-    Composite.CArray(f) => [0x5e].concat(enc_field(f)),
-    Composite.CFunc(ps, rs) => [0x60].concat(enc_vals(ps)).concat(enc_vals(rs)),
-  }
-}
-
-fn enc_subtype(s: SubType) -> Array[Int] {
-  let mut out: Array[Int] = []
-  if s.supertype.is_some() || !s.is_final {
-    out = out.push(if s.is_final { 0x4f } else { 0x50 })
-    out = match s.supertype {
-      Some(i) => out.concat([1]).concat(uleb(i)),
-      None => out.push(0),
-    }
-  }
-  out.concat(enc_composite(s.composite))
-}
-
-pub fn func_type(params: Array[Val], results: Array[Val]) -> Array[Int] {
-  enc_composite(Composite.CFunc(params, results))
 }
 
 // ---- the type table (`types.rs`) --------------------------------------------
@@ -480,6 +263,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
       t = Table { vtables: t5.vtables.insert(key(ty), (vt, sigs)), ..t5 }
       record([env, reference(vt)])
     },
+    ir.Ty.Adt(_, _) if task_handle(p, ty) => record([Val.I32, Val.AnyStruct]),
     ir.Ty.Adt(id, args) => {
       match p.adts[id].shape {
         ir.Shape.Record(fs) => {
@@ -511,6 +295,15 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
     _ => return Err(unsupported(span, "uninhabited or unresolved type")),
   }
   Ok((Table { definitions: ir.updated(t.definitions, i, subtype(inner)), ..t }, storage_ref(t, ty, i)))
+}
+
+// `Channel` and the types of `std.sync`: opaque to Core (ADR 0352), here a
+// reference to an object of wasm_tasks.shiki.
+fn task_handle(p: ir.Program, t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Adt(id, _) => ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(p.adts[id].item.name.strip_prefix("@host::").unwrap_or("")),
+    _ => false,
+  }
 }
 
 fn uses_byte_views(p: ir.Program) -> Bool {
@@ -550,10 +343,6 @@ pub fn build(p: ir.Program) -> Result[Table, Unsupported] {
   Ok(t)
 }
 
-// ---- instructions ------------------------------------------------------------
-
-pub fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
-
 // The operand count and instructions of an intrinsic that needs no host
 // import or helper; host-backed intrinsics stay outside the port.
 fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
@@ -587,74 +376,6 @@ fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
   }
   None
 }
-pub fn i64c(n: Int) -> Array[Int] { [0x42].concat(sleb(n)) }
-pub fn call(f: Int) -> Array[Int] { [0x10].concat(uleb(f)) }
-fn return_call(f: Int) -> Array[Int] { [0x12].concat(uleb(f)) }
-fn call_ref(t: Int) -> Array[Int] { [0x14].concat(uleb(t)) }
-pub fn lset(i: Int) -> Array[Int] { [0x21].concat(uleb(i)) }
-pub fn ltee(i: Int) -> Array[Int] { [0x22].concat(uleb(i)) }
-pub fn raw_get(i: Int) -> Array[Int] { [0x20].concat(uleb(i)) }
-fn gget(i: Int) -> Array[Int] { [0x23].concat(uleb(i)) }
-fn gset(i: Int) -> Array[Int] { [0x24].concat(uleb(i)) }
-fn br(d: Int) -> Array[Int] { [0x0c].concat(uleb(d)) }
-fn br_if(d: Int) -> Array[Int] { [0x0d].concat(uleb(d)) }
-fn gc(op: Int) -> Array[Int] { [0xfb].concat(uleb(op)) }
-pub fn read(t: Int, k: Int) -> Array[Int] { gc(2).concat(uleb(t)).concat(uleb(k)) }
-pub fn struct_new(t: Int) -> Array[Int] { gc(0).concat(uleb(t)) }
-pub fn cast(t: Int) -> Array[Int] { gc(0x16).concat(sleb(t)) }
-pub fn array_get(t: Int) -> Array[Int] { gc(0x0b).concat(uleb(t)) }
-pub fn array_get_u(t: Int) -> Array[Int] { gc(0x0d).concat(uleb(t)) }
-pub fn array_set(t: Int) -> Array[Int] { gc(0x0e).concat(uleb(t)) }
-pub fn array_new_default(t: Int) -> Array[Int] { gc(0x07).concat(uleb(t)) }
-fn array_copy(t: Int) -> Array[Int] { gc(0x11).concat(uleb(t)).concat(uleb(t)) }
-fn ref_func(f: Int) -> Array[Int] { [0xd2].concat(uleb(f)) }
-
-const BLOCK: Array[Int] = [0x02, 0x40]
-const LOOP: Array[Int] = [0x03, 0x40]
-const IF: Array[Int] = [0x04, 0x40]
-const IF_I32: Array[Int] = [0x04, 0x7f]
-const ELSE: Array[Int] = [0x05]
-const END: Array[Int] = [0x0b]
-const UNREACHABLE: Array[Int] = [0x00]
-const RETURN: Array[Int] = [0x0f]
-const DROP: Array[Int] = [0x1a]
-const THROW0: Array[Int] = [0x08, 0x00]
-const AS_NON_NULL: Array[Int] = [0xd4]
-const ARRAY_LEN: Array[Int] = [0xfb, 0x0f]
-const I32_EQZ: Array[Int] = [0x45]
-const I32_EQ: Array[Int] = [0x46]
-const I32_NE: Array[Int] = [0x47]
-const I32_LT_U: Array[Int] = [0x49]
-const I32_GT_U: Array[Int] = [0x4b]
-const I32_GE_U: Array[Int] = [0x4f]
-const I32_ADD: Array[Int] = [0x6a]
-const I32_SUB: Array[Int] = [0x6b]
-const I32_AND: Array[Int] = [0x71]
-const I32_OR: Array[Int] = [0x72]
-const I64_EQZ: Array[Int] = [0x50]
-const I64_EQ: Array[Int] = [0x51]
-const I64_NE: Array[Int] = [0x52]
-const I64_LT_S: Array[Int] = [0x53]
-const I64_GT_S: Array[Int] = [0x55]
-const I64_GT_U: Array[Int] = [0x56]
-const I64_GE_U: Array[Int] = [0x5a]
-const I64_ADD: Array[Int] = [0x7c]
-const I64_SUB: Array[Int] = [0x7d]
-const I64_MUL: Array[Int] = [0x7e]
-const I64_DIV_S: Array[Int] = [0x7f]
-const I64_REM_S: Array[Int] = [0x81]
-const I32_WRAP: Array[Int] = [0xa7]
-const I64_EXTEND_U: Array[Int] = [0xad]
-const I64_REINTERPRET: Array[Int] = [0xbd]
-
-pub fn flat(ops: Array[Array[Int]]) -> Array[Int] {
-  let mut out: Array[Int] = []
-  for o in ops {
-    out = out.concat(o)
-  }
-  out
-}
-
 // ---- module-wide state (`Extra`) ---------------------------------------------
 
 pub struct Helper {
@@ -683,6 +404,9 @@ pub struct Extra {
   pub named: Map[String, Int],
   pub printers: Map[String, Int],
   pub trees: Map[Int, (Int, Int)],
+  // The task executor of a program that uses one.
+  pub tasks: Option[wasm_tasks.Host],
+  pub iters: Option[wasm_iters.Host],
 }
 
 pub fn add_type(x: Extra, entry: Array[Int]) -> (Extra, Int) {
@@ -1286,6 +1010,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         b = put(trap(b, span, "SHK-R011", "exit code must be 0..255"), [END])
         return Ok(put(get(b, args[0]), [I32_WRAP, call(1), UNREACHABLE]))
       }
+      if shapes.TASK_OPERATIONS.contains(b.p.operations[id].item.name) {
+        return task_op(b, b.p.operations[id].item.name, args, d)
+      }
       if b.x.wasi && console_kind(b.p.operations[id].item.name).is_none() {
         return wasi_effect(b, b.p.operations[id].item.name, args, ty, span)
       }
@@ -1297,7 +1024,12 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         None => return Err(unsupported(span, "effect")),
       }
       let (b2, show) = printer(b, local_ty(b, args[0]), span)?
-      b = put(get(b2, args[0]), [i32c(0), call(show), i32c(kind), i32c(5), i64c(0), call(runtime_index(b.x, PRINT))])
+      let (before, after) = match b2.x.tasks {
+        // Text of a task may have to wait for the tasks before it.
+        Some(h) if kind < 2 => (call(wasm_tasks.index(h, "before")), flat([i32c(kind), call(wasm_tasks.index(h, "after"))])),
+        _ => ([], flat([i32c(kind), i32c(5), i64c(0), call(runtime_index(b.x, PRINT))])),
+      }
+      b = put(get(put(b2, [before]), args[0]), [i32c(0), call(show), after])
       if b.x.wasi {
         b = put(trap(put(b, [word(108), IF, assign_word(108, 0)]), span, "SHK-R006", "console write failed"), [END])
       }
@@ -1305,6 +1037,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
     ir.Op.Intrinsic(name, xs) => {
+      if ir.iterator(name).is_some() {
+        return iter_op(b, name, xs, span)
+      }
       // minNum/maxNum: raw Wasm min/max propagate a single NaN.
       // Keep their signed-zero semantics when both operands are numbers.
       if name == "f64.min" || name == "f64.max" {
@@ -2115,6 +1850,9 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   if eq && t == ir.Ty.String {
     return Ok(string_helper(start, "value.eq"))
   }
+  if task_handle(start.p, t) {
+    return Err(unsupported(span, "comparison of a task handle"))
+  }
   let name = (if eq { "eq:" } else { "cmp:" }) + key(t)
   if let Some(id) = start.x.named.get(name) {
     return Ok((start, id))
@@ -2228,6 +1966,9 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
 fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsupported] {
   if let Some(i) = start.x.printers.get(key(t)) {
     return Ok((start, i))
+  }
+  if task_handle(start.p, t) {
+    return Err(unsupported(span, "display of a task handle"))
   }
   let (x1, sig) = add_type(start.x, func_type([value_of(start.t, t), Val.I32], []))
   let slot_at = x1.helpers.len()
@@ -3075,6 +2816,9 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
       }
     }
   }
+  let tasks = !library && shapes.uses_tasks(p)
+  if tasks { take = true }
+  let closing = !library && uses_iterators(p)
   if library && (math || take) {
     return Err(unsupported(entry.item.span, "host text or math import"))
   }
@@ -3082,7 +2826,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     return Err(unsupported(entry.item.span, "Unicode character properties"))
   }
   let fn_base = if wasi { 14 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
-  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -3118,6 +2862,8 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     x = next
   }
   if t.byte_views { x = byte_view_helpers(t, x) }
+  if tasks { x = task_runtime(p, t, x) }
+  if closing { x = iter_runtime(x, tasks) }
   let mut sinks: Array[Val] = []
   for f in p.functions {
     let sig = f.signature
@@ -3132,7 +2878,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     // Reserve both capture counters before the sinks, even for a later closure.
     let mut sink = -1
     if core_opt.barrier(sig.item.name) && params.len() == 1 {
-      sink = (if wasi { 3 } else { 2 }) + sinks.len()
+      sink = (if wasi { 3 } else { 2 }) + (if tasks { wasm_tasks.GLOBALS } else { 0 }) + (if closing { wasm_iters.GLOBALS } else { 0 }) + sinks.len()
       sinks = sinks.push(nullable(params[0]))
     }
     let (x6, body) = compile(p, f, t, x5, sink)?
@@ -3140,6 +2886,50 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     code = code.concat(body)
   }
   Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, code, sinks })
+}
+
+// The types and functions of the executor, before any function that calls them.
+fn task_runtime(p: ir.Program, t: Table, start: Extra) -> Extra {
+  let b = Body { p, f: p.functions[0], t, x: start, locals: Map.new(), pc: 0, refs: [], handler: false, out: [] }
+  let (b, take) = string_helper(b, "take")
+  let mut x = b.x
+  let h = wasm_tasks.Host {
+    wasi: x.wasi, frame: runtime_index(x, FRAME), trap: runtime_index(x, TRAP), print: runtime_index(x, PRINT), take,
+    string: index_of(t, ir.Ty.String), types: x.next, globals: if x.wasi { 3 } else { 2 }, helpers: x.first + x.helpers.len(), data: x.data.len(),
+  }
+  x = Extra { types: x.types.concat(wasm_tasks.types(h)), type_count: x.type_count + 1, next: x.next + wasm_tasks.TYPES, tasks: Some(h), ..x }
+  for text in wasm_tasks.TEXTS { if text != "" { x = Extra { data: x.data.push(bytes(text)), ..x } } }
+  runtime_functions(x, wasm_tasks.functions(h))
+}
+
+fn runtime_functions(start: Extra, functions: Array[wasm_tasks.Function]) -> Extra {
+  let mut x = start
+  let mut sigs: Map[String, Int] = Map.new()
+  for f in functions {
+    let entry = func_type(f.params, f.results)
+    let known = sigs.get(hex(entry))
+    let sig = known.unwrap_or(x.next)
+    if known.is_none() {
+      x = add_type(x, entry).0
+      sigs = sigs.insert(hex(entry), sig)
+    }
+    x = add_helper(x, sig, f.locals, f.code).0
+  }
+  x
+}
+
+fn uses_iterators(p: ir.Program) -> Bool {
+  p.functions.iter().any(fn(f: ir.Function) { f.blocks.iter().any(fn(b: ir.Block) { b.instructions.iter().any(fn(i: ir.Instruction) {
+    match i.op { ir.Op.Intrinsic(name, _) => ir.iterator(name).is_some(), _ => false }
+  }) }) })
+}
+
+fn iter_runtime(start: Extra, tasks: Bool) -> Extra {
+  let mut x = start
+  let globals = (if x.wasi { 3 } else { 2 }) + (if tasks { wasm_tasks.GLOBALS } else { 0 })
+  let h = wasm_iters.Host { types: x.next, globals, helpers: x.first + x.helpers.len() }
+  x = Extra { types: x.types.concat(wasm_iters.types(h)), type_count: x.type_count + 1, next: x.next + wasm_iters.TYPES, iters: Some(h), ..x }
+  runtime_functions(x, wasm_iters.functions(h))
 }
 
 pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench: Array[Int], main_export: Int, library_exports: Array[Int]) -> Array[Int] {
@@ -3173,11 +2963,19 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
     globals = flat([enc_val(Val.Ref(true, string)), [1, 0xd0], sleb(string), END])
     nglobals = 1
   }
-  if x.captures || !sinks.is_empty() {
+  if x.captures || x.tasks.is_some() || x.iters.is_some() || !sinks.is_empty() {
     for limit in [65536, 1048576] {
       globals = globals.concat([0x7f, 1]).concat(i32c(limit)).concat(END)
       nglobals += 1
     }
+  }
+  if let Some(h) = x.tasks {
+    globals = globals.concat(wasm_tasks.globals(h))
+    nglobals += wasm_tasks.GLOBALS
+  }
+  if let Some(h) = x.iters {
+    globals = globals.concat(wasm_iters.globals(h))
+    nglobals += wasm_iters.GLOBALS
   }
   for ty in sinks {
     let init = match ty {
@@ -3275,8 +3073,7 @@ fn portable(c: infer.Checked, wasi: Bool, chosen: features.Features) -> Result[h
   hir.portable_wasm(c, wasi, chosen)
 }
 
-// Check, lower what `main` reaches (or the async state machine of an
-// `async fn main`) and emit the module.
+// Check, lower what `main` reaches and emit the module.
 pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
   generate_mode(sources, false, [], [], disabled)
 }
@@ -3308,17 +3105,10 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
       return module_bytes(core_opt.optimize(program, disabled)?, true, files, []).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
-  let p = match async_legacy.async_main(checked) {
-    Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main") {
-      Ok(program) => program,
-      Err(_) => async_legacy.specialize(checked, main)?,
-    },
-    Some(main) => async_legacy.specialize(checked, main)?,
-    None => {
-      let pkg = portable(checked, false, features.wasm())?
-      lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
-    },
-  }
+  // Only an async `main` can await the operations of the WASI host.
+  let asynchronous = ["main", "@::main"].iter().any(fn(name: String) { checked.g.functions.get(name).is_some_and(fn(f: resolve.FnSig) { f.asynchronous }) })
+  let pkg = portable(checked, wasi && asynchronous, features.wasm())?
+  let p = lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
     Ok(bs) => Ok(bs),
     Err(u) if wasi => Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature)),
@@ -3724,6 +3514,169 @@ fn series(name: String) -> Array[Int] {
 
 // Provider memory is private memory 1 after in-process linking.
 // Exchange consumes the input. Copy status and data into a GC array before release.
+// ---- tasks (ADR 0352) ------------------------------------------------------
+
+// The adapter through which the executor polls a frame of one type.
+fn task_step(start: Body, h: wasm_tasks.Host, f: ir.Ty) -> (Body, Int) {
+  let name = "step:" + key(f)
+  if let Some(id) = start.x.named.get(name) {
+    return (start, id)
+  }
+  let frame = match f { ir.Ty.Function(_, frame, _) => frame, _ => f }
+  let closure = index_of(start.t, f)
+  // The result replaces the frame, in a box that depends on its own type
+  // alone: the children of `Task.select` have different frames.
+  let result = match frame {
+    ir.Ty.Adt(id, _) => match start.p.adts[id].shape { ir.Shape.Enum(vs) => vs[async_sm.DONE].fields[0].ty, _ => frame },
+    _ => frame,
+  }
+  let (start, carrier) = box_type(start, result)
+  let done = variant_index(start.t, frame, async_sm.DONE)
+  let code = flat([
+    raw_get(0), read(wasm_tasks.task(h), wasm_tasks.POLL), cast(closure), ltee(2), read(closure, 1),
+    raw_get(0), read(wasm_tasks.task(h), wasm_tasks.STATE), cast(index_of(start.t, frame)), raw_get(1),
+    raw_get(2), read(closure, 0), call_ref(start.t.closures.get(key(f)).unwrap_or(-1)), lset(3),
+    raw_get(0), raw_get(3), wasm_tasks.store(wasm_tasks.task(h), wasm_tasks.STATE), raw_get(3), read(index_of(start.t, frame), 0), I32_EQZ, IF,
+    raw_get(0), raw_get(3), cast(done), read(done, 2), struct_new(carrier), wasm_tasks.store(wasm_tasks.task(h), wasm_tasks.STATE), END,
+    raw_get(3), read(index_of(start.t, frame), 0), END,
+  ])
+  let locals = [(1, Val.Ref(true, closure)), (1, Val.Ref(true, index_of(start.t, frame)))]
+  let (x, id) = add_helper(start.x, wasm_tasks.step(h), locals, code)
+  (Body { x: Extra { named: x.named.insert(name, id), declared: x.declared.push(id), ..x }, ..start }, id)
+}
+
+// ---- traversals (ADR 0367) -------------------------------------------------
+
+// Pull a suspended generator of closure type `f` and drop the result.
+fn iter_closer(start: Body, h: wasm_iters.Host, f: ir.Ty) -> (Body, Int) {
+  let name = "close:" + key(f)
+  if let Some(id) = start.x.named.get(name) {
+    return (start, id)
+  }
+  let closure = index_of(start.t, f)
+  let code = flat([
+    raw_get(0), cast(closure), ltee(1), read(closure, 1), raw_get(1), read(closure, 0),
+    call_ref(start.t.closures.get(key(f)).unwrap_or(-1)), DROP, END,
+  ])
+  let (x, id) = add_helper(start.x, wasm_iters.closer(h), [(1, Val.Ref(true, closure))], code)
+  (Body { x: Extra { named: x.named.insert(name, id), declared: x.declared.push(id), ..x }, ..start }, id)
+}
+
+fn iter_op(start: Body, name: String, args: Array[Int], span: ir.Span) -> Result[Body, Unsupported] {
+  let h = match start.x.iters { Some(h) => h, None => return Err(unsupported(span, "intrinsic " + name)) }
+  let mut b = start
+  for a in args { b = get(b, a) }
+  if name == "iter.suspend" {
+    let (next, id) = iter_closer(b, h, local_ty(b, args[1]))
+    b = put(next, [ref_func(id)])
+  }
+  let unit = match ir.iterator(name) { Some((_, "Unit")) => i32c(0), _ => [] }
+  Ok(put(b, [call(wasm_iters.index(h, name.substring(5, name.len()).unwrap())), unit]))
+}
+
+// A value as `structref`: a message of a channel or the result of a task.
+fn box_type(b: Body, t: ir.Ty) -> (Body, Int) {
+  let name = "box:" + key(t)
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let (x, id) = add_type(b.x, enc_composite(record([value_of(b.t, t)])))
+  (Body { x: Extra { named: x.named.insert(name, id), ..x }, ..b }, id)
+}
+
+// The results of every child of the current task, as `Array[T]`.
+fn task_results(start: Body, h: wasm_tasks.Host, array: ir.Ty) -> (Body, Int) {
+  let name = "results:" + key(array)
+  if let Some(id) = start.x.named.get(name) {
+    return (start, id)
+  }
+  let item = match array { ir.Ty.Array(t) => t, _ => array }
+  let (start, carrier) = box_type(start, item)
+  let result = index_of(start.t, array)
+  let value = flat([raw_get(1), call(wasm_tasks.index(h, "state")), cast(carrier), read(carrier, 0)])
+  let two = pair(start.p, item)
+  let count = flat([raw_get(0), read(wasm_tasks.task(h), wasm_tasks.COUNT)])
+  let write = if two {
+    let lanes = index_of(start.t, item)
+    let at = flat([raw_get(1), i32c(1), [0x74]])
+    flat([raw_get(2), at, value, read(lanes, 1), array_set(result), raw_get(2), at, i32c(1), I32_ADD, value, read(lanes, 2), array_set(result)])
+  } else { flat([raw_get(2), raw_get(1), value, if item == ir.Ty.F32 { [0xb6] } else { [] }, array_set(result)]) }
+  let code = flat([
+    call(wasm_tasks.index(h, "current")), lset(0), count, if two { i32c(1).push(0x74) } else { [] }, array_new_default(result), lset(2),
+    BLOCK, LOOP, raw_get(1), count, I32_GE_U, br_if(1), write, raw_get(1), i32c(1), I32_ADD, lset(1), br(0), END, END,
+    raw_get(0), AS_NON_NULL, call(wasm_tasks.index(h, "clear")), raw_get(2), AS_NON_NULL, END,
+  ])
+  let (x, sig) = add_type(start.x, func_type([], [value_of(start.t, array)]))
+  let locals = [(1, Val.Ref(true, wasm_tasks.task(h))), (1, Val.I32), (1, Val.Ref(true, result))]
+  let (next, id) = add_helper(x, sig, locals, code)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..start }, id)
+}
+
+fn task_op(start: Body, name: String, args: Array[Int], d: ir.Definition) -> Result[Body, Unsupported] {
+  let span = d.span
+  let h = match start.x.tasks { Some(h) => h, None => return Err(unsupported(span, "effect")) }
+  let run = fn(helper: String) { call(wasm_tasks.index(h, helper)) }
+  let count = fn(b: Body, x: Int) {
+    put(trap(put(get(b, x), [i64c(1), I64_SUB, i64c(31), I64_GT_U, IF]), span, "SHK-R005", "Task.all limit must be 1..32"), [END])
+  }
+  let mut b = start
+  if name == "Task.spawn" || name == "Task.each" {
+    let (next, step) = task_step(b, h, local_ty(b, args[0]))
+    b = if name == "Task.each" { count(next, args[3]) } else { next }
+    b = put(get(get(b, args[0]), args[1]), [ref_func(step)])
+    if name == "Task.each" { b = get(b, args[2]) }
+    return Ok(put(b, [run(if name == "Task.each" { "each" } else { "spawn" }), i32c(0)]))
+  }
+  if name == "Task.wait" {
+    b = put(get(b, args[0]), [i64c(lower.BATCH), I64_EQ, IF])
+    return Ok(put(get(get(put(count(b, args[1]), [END]), args[0]), args[1]), [run("wait")]))
+  }
+  if name == "Task.run" {
+    b = put(site(b, span, "", ""), [call(runtime_index(b.x, FRAME)), DROP])
+    return Ok(put(get(get(b, args[0]), args[1]), [run("block"), i32c(-1), call(runtime_index(b.x, FRAME)), DROP]))
+  }
+  if name == "Task.take" {
+    let (next, carrier) = box_type(b, d.ty)
+    return Ok(put(get(next, args[1]), [I32_WRAP, run("state"), cast(carrier), read(carrier, 0)]))
+  }
+  if name == "Task.results" {
+    let (next, id) = task_results(b, h, d.ty)
+    return Ok(put(next, [call(id)]))
+  }
+  if name == "Task.payload" {
+    let (next, carrier) = box_type(b, d.ty)
+    return Ok(put(next, [wasm_tasks.global(h, wasm_tasks.PAYLOAD), cast(carrier), read(carrier, 0)]))
+  }
+  if name == "Task.handle" {
+    return Ok(put(b, [i32c(1), wasm_tasks.global(h, wasm_tasks.PAYLOAD), struct_new(index_of(b.t, d.ty))]))
+  }
+  if name == "Task.error" {
+    return Ok(put(b, [run("error")]))
+  }
+  if name == "Task.number" {
+    return Ok(put(b, [wasm_tasks.global(h, wasm_tasks.NUMBER)]))
+  }
+  if name == "Task.sleep" {
+    return Ok(put(get(b, args[0]), [run("sleep")]))
+  }
+  if name == "Channel.new" {
+    return Ok(put(get(b, args[0]), [run("channel")]))
+  }
+  let channel = fn(b: Body) { put(get(b, args[0]), [read(idx(b, args[0]), 1), cast(wasm_tasks.channel(h))]) }
+  let waits = i32c(if name.starts_with("Channel.try_") { 0 } else { 1 })
+  Ok(match name {
+    "Channel.send" | "Channel.try_send" => {
+      let (next, carrier) = box_type(b, local_ty(b, args[1]))
+      put(get(channel(next), args[1]), [struct_new(carrier), waits, run("send")])
+    },
+    "Channel.recv" | "Channel.try_recv" => put(channel(b), [waits, run("recv")]),
+    "Channel.close" => put(channel(b), [run("close")]),
+    "Channel.is_closed" => put(channel(b), [read(wasm_tasks.channel(h), wasm_tasks.OPEN), I32_EQZ, I64_EXTEND_U]),
+    "Channel.len" => put(channel(b), [read(wasm_tasks.channel(h), wasm_tasks.LENGTH), I64_EXTEND_U, wasm_tasks.assign(h, wasm_tasks.NUMBER, []), i64c(0)]),
+    _ => return Err(unsupported(span, name)),
+  })
+}
+
 fn provider_helper(b: Body, name: String) -> (Body, Int) {
   if let Some(id) = b.x.named.get(name) {
     return (b, id)

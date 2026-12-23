@@ -210,12 +210,29 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
     let i = s.cleanups.len() - 1
     let (id, err) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
-    if fault || !err {
-      let (next, _) = expr(cx, s, id)?
-      s = next
-    }
+    if fault || !err { s = cleanup(cx, s, id)? }
   }
   Ok(s)
+}
+
+// Open a traversal. Its handle is a hidden local, which survives `await` and
+// `yield`, and the cleanup that closes it is `-1 - i` for the local `i`.
+fn open_traversal(cx: Context, s: State, at: ir.Span) -> Result[State, Problem] {
+  let (s, value) = iter_op(cx, s, at, "open", [], Ty.Int)?
+  let hidden = Binding { key: TRAVERSAL, ty: Ty.Int, mutable: false, value }
+  Ok(State { cleanups: s.cleanups.push((-1 - s.locals.len(), false)), locals: s.locals.push(hidden), ..s })
+}
+
+fn traverse(cx: Context, s: State, at: ir.Span, name: String, traversal: Int) -> Result[State, Problem] {
+  Ok(iter_op(cx, s, at, name, [s.locals[traversal].value], Ty.Unit)?.0)
+}
+
+fn cleanup(cx: Context, s: State, id: Int) -> Result[State, Problem] {
+  if id >= 0 {
+    return Ok(expr(cx, s, id)?.0)
+  }
+  let at = s.blocks[s.current].span
+  Ok(prelude_apply(cx, s, at, "closing_end", [types.Ty.TyInt], [s.locals[-1 - id].value], types.Ty.TyUnit)?.0)
 }
 
 fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
@@ -232,7 +249,8 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
     }
     if want.is_none() {
       let h = s.blocks.len()
-      let extent = site(cx, s.cleanups[s.cleanups.len() - 1].0)
+      let last = s.cleanups[s.cleanups.len() - 1].0
+      let extent = if last < 0 { at } else { site(cx, last) }
       let start = cfg.block(State { current: h, ..s }, extent, [])
       let done = cfg.finish(unwind(cx, start, 0, true)?, extent, Exit.Resume)
       s = State { current: s.current, locals: s.locals, cleanups: s.cleanups, handlers: done.handlers.push((s.cleanups, snapshot, h)), ..done }
@@ -809,10 +827,7 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int,
       let next = cfg.finish(cfg.join(done, at, None, ids), extent, Exit.Jump(cfg.edge(done, dest, [], ids)))
       let skip = State { current: yes + 1, locals: s.locals, ..next }
       s = cfg.enter(cfg.finish(skip, at, Exit.Jump(cfg.edge(skip, dest, [], ids))), dest, ids, 0)
-    } else {
-      let (next, _) = expr(cx, s, id)?
-      s = next
-    }
+    } else { s = cleanup(cx, s, id)? }
   }
   Ok(s)
 }
@@ -1504,12 +1519,18 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.
     prelude_apply(cx, s, extent, "strview_chars", [source], [seq], it)?
   } else { (s, seq) }
   let (s, held) = clauses(cx, s, at, spec, c[3..<c.len()])
+  let outer = s.cleanups
+  let traversal = if cx.plan.closing { s.locals.len() } else { -1 }
+  let s = if traversal < 0 { s } else { open_traversal(cx, s, extent)? }
   let ids = cfg.carried(s)
   let header = s.blocks.len()
   let s = cfg.join(s, at, Some(mono.close(cx.p, it, at)?), ids)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [seq], ids)))
   let s = cfg.enter(s, header, ids, 1)
-  let (s, opt) = prelude_apply(cx, s, extent, "iter_pull", [it], [s.blocks[header].params[0].id], types.Ty.TyOption(pair))?
+  let current = s.blocks[header].params[0].id
+  let s = if traversal < 0 { s } else { traverse(cx, s, extent, "enter", traversal)? }
+  let (s, opt) = prelude_apply(cx, s, extent, "iter_pull", [it], [current], types.Ty.TyOption(pair))?
+  let s = if traversal < 0 { s } else { traverse(cx, s, extent, "leave", traversal)? }
   let run = s.blocks.len()
   let done = run + 1
   let s = cfg.join(cfg.join(s, at, Some(mono.close(cx.p, pair, at)?), []), at, None, ids)
@@ -1528,12 +1549,12 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.
     end = cfg.finish(end, at, Exit.Jump(cfg.edge(end, end.loops[k].header, [], ids)))
   }
   let step = end.loops[k].header
-  end = State { loops: s.loops, locals: s.locals, ..end }
+  end = State { loops: end.loops[0..<k], locals: s.locals, ..end }
   if step >= 0 {
     end = protect(cx, cfg.enter(end, step, ids, 0), at)?
     end = cfg.finish(end, at, Exit.Jump(cfg.edge(end, header, [rest], ids)))
   }
-  unit_value(cfg.enter(end, done, ids, 0), at)
+  unit_value(unwind(cx, cfg.enter(end, done, ids, 0), outer.len(), false)?, at)
 }
 
 // The prelude function for a range whose items no Int carries, or "".
@@ -2419,7 +2440,47 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
   Ok(None)
 }
 
-fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[types.Ty], vs: Array[Int], result: types.Ty) -> Out {
+// The prelude functions that end a traversal of their own before the outer
+// one ends: `chain` closes its first part before it opens the second.
+fn closing_name(name: String) -> String {
+  match name {
+    "iter_chain" => "closing_chain",
+    "iter_flat_map" => "closing_flat_map",
+    "iter_flatten_iter" => "closing_flatten",
+    "iter_cycle" => "closing_cycle",
+    "iter_rev" => "closing_rev",
+    _ => name,
+  }
+}
+
+fn iterates(t: types.Ty) -> Bool {
+  match t { types.Ty.TyIter(_) => true, _ => false }
+}
+
+fn iter_op(cx: Context, s: State, at: ir.Span, name: String, args: Array[Int], ty: Ty) -> Out { emit(cx, s, at, ty, Op.Intrinsic("iter." + name, args)) }
+
+// A call that consumes an iterator is one traversal: the frames it leaves
+// suspended are closed when it returns or fails.
+fn prelude_apply(cx: Context, initial: State, at: ir.Span, name: String, args: Array[types.Ty], vs: Array[Int], result: types.Ty) -> Out {
+  if !cx.plan.closing || name == "iter_pull" || !args.iter().any(iterates) || cx.p.g.modules[cx.file].path == hir.PRELUDE {
+    return prelude_target(cx, initial, at, name, args, vs, result)
+  }
+  if iterates(result) {
+    return prelude_target(cx, initial, at, closing_name(name), args, vs, result)
+  }
+  // The rest of the iterator would outlive the traversal.
+  if name == "iter_next" {
+    return Err(hir.reject(at, "next with a generator that has a cleanup"))
+  }
+  let depth = initial.cleanups.len()
+  let size = initial.locals.len()
+  let s = traverse(cx, open_traversal(cx, initial, at)?, at, "enter", size)?
+  let (s, value) = prelude_target(cx, s, at, name, args, vs, result)?
+  let s = unwind(cx, s, depth, false)?
+  Ok((State { locals: s.locals[0..<size], ..s }, value))
+}
+
+fn prelude_target(cx: Context, s: State, at: ir.Span, name: String, args: Array[types.Ty], vs: Array[Int], result: types.Ty) -> Out {
   let ty = mono.close(cx.p, result, at)?
   if let Some(i) = cx.p.by_name.get("<prelude>." + name) {
     let f = cx.p.functions[i]
@@ -2473,6 +2534,59 @@ pub const FORMAT_PRELUDE: String = r"""
       return "-" + padding + intrinsic_str_bytes(s, 1, s.byte_len())
     }
     padding + s
+  }
+
+  // ADR 0367. The traversals of `Language.closing`. `closing_end` closes the
+  // frames that a traversal left suspended, the last opened first, and goes
+  // on when a cleanup fails.
+  pub fn intrinsic_iter_open() -> Int { 0 }
+  pub fn intrinsic_iter_enter(t: Int) -> Unit { () }
+  pub fn intrinsic_iter_last(t: Int) -> Int { t }
+  pub fn intrinsic_iter_drop(c: Int) -> Unit { () }
+
+  pub fn closing_end(t: Int) -> Unit {
+    let c = intrinsic_iter_last(t)
+    if c == 0 { return () }
+    defer { closing_end(t) }
+    intrinsic_iter_drop(c)
+  }
+
+  pub generator fn closing_chain[T](a: Iterator[T], b: Iterator[T]) -> Iterator[T] {
+    for x in a { yield x }
+    for x in b { yield x }
+  }
+
+  pub generator fn closing_flat_map[T, U](it: Iterator[T], f: fn(T) -> Iterator[U]) -> Iterator[U] {
+    for x in it { for y in f(x) { yield y } }
+  }
+
+  pub generator fn closing_flatten[T](it: Iterator[Iterator[T]]) -> Iterator[T] {
+    for x in it { for y in x { yield y } }
+  }
+
+  pub generator fn closing_cycle[T](it: Iterator[T]) -> Iterator[T] {
+    let mut found = true
+    while found {
+      found = false
+      for x in it {
+        found = true
+        yield x
+      }
+    }
+  }
+
+  pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
+    match it.back {
+      Some(_) => iter_rev(it),
+      None => WgIter { next: fn() { iter_pull(array_iter(array_reverse(closing_collect(it)))) }, bound: it.bound, back: None },
+    }
+  }
+
+  fn closing_collect[T](it: WgIter[T]) -> Array[T] {
+    let t = intrinsic_iter_open()
+    defer { closing_end(t) }
+    intrinsic_iter_enter(t)
+    iter_collect(it)
   }
   """
 
@@ -3890,13 +4004,15 @@ const UPDATE: Int = -7
 // Hidden binding keys: the awaited child, the arguments of an operation that
 // is performed again, and the evaluated operands of a thunk by expression.
 const CHILD: Int = -4
+const TRAVERSAL: Int = -5
 const ARGUMENT: Int = -100
 const OPERAND: Int = -1000
 
 struct Gen { item: Ty, iter: Ty, option: Ty, pair: Ty, next: Ty, back: Ty, job: Int }
 
 // `gen` is None in an async frame.
-struct Coro { frame: Ty, mode: Int, cancel: Int, gen: Option[Gen], names: Map[Int, String] }
+// The cursor is the handle of a generator in its traversal, or -1.
+struct Coro { frame: Ty, mode: Int, cancel: Int, cursor: Int, gen: Option[Gen], names: Map[Int, String] }
 
 fn is_thunk(marker: Int) -> Bool { marker == THUNK || marker == EACH || marker == UPDATE }
 
@@ -3959,7 +4075,7 @@ fn stop(cx: Context, initial: State, at: ir.Span, name: String, c: Array[Int]) -
   Ok((cfg.finish(s, at, Exit.Trap("SHK-R012", "computed")), -1))
 }
 
-fn coro_reject(at: ir.Span, what: String) -> Problem { hir.reject(at, what + " in a Native coroutine") }
+fn coro_reject(at: ir.Span, what: String) -> Problem { hir.reject(at, what + " in a coroutine") }
 
 fn find_local(s: State, key: Int) -> Int {
   let mut i = s.locals.len()
@@ -4589,7 +4705,7 @@ const SELECT: Int = 1
 const TIMEOUT: Int = 2
 // The runtime's own kind: wait once as many children as the limit started,
 // and keep their results for the end of the loop.
-const BATCH: Int = 3
+pub const BATCH: Int = 3
 
 fn wait(cx: Context, co: Coro, s: State, at: ir.Span, kind: Int, x: Int) -> Out {
   let (s, k) = int_value(s, at, kind)
@@ -4829,9 +4945,9 @@ fn mk_iter(cx: Context, g: Gen, s: State, at: ir.Span, frame: Int) -> Out {
 fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Result[State, Problem] {
   let at = site(cx, id)
   let g = match co.gen { Some(g) => g, None => return Err(coro_reject(at, "yield")) }
-  // A dropped iterator never resumes its frame, so a registered cleanup
-  // would be skipped silently (the interpreter runs it). Reject instead.
-  if let Some((c, _)) = initial.cleanups.get(0) {
+  // Without `closing`, a dropped iterator never resumes its frame, so a
+  // registered cleanup would be skipped silently. Reject instead.
+  if let Some((c, _)) = initial.cleanups.get(0) && co.cursor < 0 {
     return Err(hir.reject(site(cx, c), "defer across yield in a Native generator"))
   }
   let (s, v) = expr(cx, initial, value)?
@@ -4842,8 +4958,28 @@ fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Re
   let (s, it) = mk_iter(cx, g, s, at, packed)?
   let (s, pair) = emit(cx, s, at, g.pair, Op.Record([(0, v), (1, it)]))?
   let (s, some) = emit(cx, s, at, g.option, Op.Variant(1, [pair]))?
-  let s = cfg.finish(s, at, Exit.Return(some))
-  Ok(resume(co, s, at))
+  if co.cursor < 0 {
+    return Ok(resume(co, cfg.finish(s, at, Exit.Return(some)), at))
+  }
+  // The traversal pulls the frame again, or closes it with `iter.drop`.
+  let (s, next) = emit(cx, s, at, g.next, Op.Field(it, 0))?
+  let (s, _) = iter_op(cx, s, at, "suspend", [co.cursor, next], Ty.Unit)?
+  let s = resume(co, cfg.finish(s, at, Exit.Return(some)), at)
+  let (s, how) = iter_op(cx, s, at, "resume", [co.cursor], Ty.Int)?
+  let (s, one) = int_value(s, at, 1)
+  let (s, again) = cfg.emit(s, at, Ty.Bool, Op.Compare("eq", how, one))
+  let (s, other) = when(s, at, again)
+  let s = State { current: other, ..coro_trap(cx, s, at, "resumed a finished generator")? }
+  let (s, minus) = int_value(s, at, async_sm.CANCEL)
+  let (s, stop) = cfg.emit(s, at, Ty.Bool, Op.Compare("eq", how, minus))
+  let (s, live) = when(s, at, stop)
+  let before = s
+  let s = unwind(cx, s, 0, false)?
+  let s = if s.current < 0 { s } else {
+    let (s, none) = emit(cx, s, at, g.option, Op.Variant(0, []))?
+    cfg.finish(s, at, Exit.Return(none))
+  }
+  Ok(State { current: live, locals: before.locals, cleanups: before.cleanups, ..s })
 }
 
 fn coro_leave(cx: Context, co: Coro, initial: State, at: ir.Span, value: Int) -> Result[State, Problem] {
@@ -4896,7 +5032,7 @@ fn fresh_state(jobs: Array[mono.Job], coroutine: Bool) -> State {
 fn generator_call(cx: Context, jobs: Array[mono.Job], index: Int, signature: ir.Signature, defs: Array[ir.Definition], instance: Option[ir.Instance]) -> Lowered {
   let at = signature.item.span
   if !cx.posts.is_empty() {
-    return Err(hir.reject(at, "ensures in a Native generator"))
+    return Err(hir.reject(at, "ensures in a generator"))
   }
   let (jobs, next) = helper_job(jobs, NEXT, index, at)?
   let g = Gen { job: next, ..generator_types(cx, cx.result, at)? }
@@ -4988,7 +5124,7 @@ fn coroutine(cx0: Context, jobs: Array[mono.Job], index: Int, owner: Int, signat
   let s = cfg.block(fresh_state(jobs, true), extent, param_defs(signature.params))
   let (s, fr) = if asynchronous { (s, first) } else { cfg.emit(s, at, frame, Op.Capture(0, 0)) }
   let (s, cancel) = int_value(s, at, async_sm.CANCEL)
-  let co = Coro { frame, mode: first + 1, cancel, gen, names: async_sm.names(p, p.functions[cx0.source]) }
+  let co = Coro { frame, mode: first + 1, cancel, cursor: -1, gen, names: async_sm.names(p, p.functions[cx0.source]) }
   let result = if asynchronous { cx0.result } else { Ty.Unit }
   let cx = Context { co: Some(co), result, ..cx0 }
   let finished = s.blocks.len()
@@ -5016,6 +5152,9 @@ fn coroutine(cx0: Context, jobs: Array[mono.Job], index: Int, owner: Int, signat
     let (x, next) = when(x, at, stop)
     s = State { current: next, ..gone(cx, co, x, at)? }
   }
+  let (x, cursor) = if asynchronous || !cx.plan.closing { (s, -1) } else { iter_op(cx, s, at, "begin", [], Ty.Int)? }
+  s = x
+  let cx = Context { co: Some(Coro { cursor, ..co }), ..cx }
   let (s, value) = match info {
     Some(l) => thunk_body(cx, co, s, l, at)?,
     None => {
@@ -5942,7 +6081,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
     let sig = ir.Signature { item: ir.Named { name: "<generator>", span: at }, params: env, result: g.option, row, ..signature }
     return coroutine(Context { posts: [], ..cx }, jobs, index, owner, sig, defs, locals, generic, Some(g), name, None)
   }
-  if marker == POLL || owns_frame(plan, job) && !plan.generators.contains(job.source) && !(p.table.native.executor_entry && marker == 0 && (f.name == "main" || f.name == "@::main")) {
+  if marker == POLL || owns_frame(plan, job) && !plan.generators.contains(job.source) && !(p.table.language.tasks && marker == 0 && (f.name == "main" || f.name == "@::main")) {
     let frame = frame_ty(p, plan, jobs, owner)
     let label = if marker == POLL { name + "$poll" } else { name }
     let sig = ir.Signature { item: ir.Named { name: label, span: at }, params: poll_params(at, None, frame), result: frame, ..signature }

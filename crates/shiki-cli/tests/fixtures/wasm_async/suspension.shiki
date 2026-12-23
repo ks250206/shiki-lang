@@ -1,0 +1,54 @@
+// Locals, closures and `?` across suspension points, with the cleanups of
+// every way out of a function.
+async fn half(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(5)
+  if n % 2 == 0 { Ok(n / 2) } else { Err("odd " + n.to_string()) }
+}
+
+async fn chain(n: Int) -> Result[Int, String] effects { Async, Clock, Console } {
+  defer { println("first " + n.to_string()) }
+  errdefer { println("failed " + n.to_string()) }
+  let mut seen = [n]
+  let add = fn(x: Int) { x + n }
+  let a = await half(n)?
+  seen = seen.push(add(a))
+  {
+    defer { println("inner " + seen.len().to_string()) }
+    await Task.sleep(5)
+    seen = seen.push(add(seen[1]))
+  }
+  let b = await half(a)?
+  defer { println("last " + b.to_string()) }
+  await Task.sleep(5)
+  println(seen)
+  Ok(add(b))
+}
+
+async fn early(limit: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("early") }
+  let mut total = 0
+  for i in 0..<10 {
+    defer { println("step " + i.to_string()) }
+    await Task.sleep(1)
+    if i == 1 { continue }
+    if i == limit {
+      return total
+    }
+    total += i
+  }
+  total
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await chain(8))
+  println(await chain(6))
+  println(await chain(3))
+  println(await early(3))
+  let scale = 3
+  let work = async fn(x: Int) -> Int effects { Async, Clock } {
+    let before = x * scale
+    await Task.sleep(10 * x)
+    before + scale
+  }
+  println(await Task.all([3, 1, 2], 2, work))
+}
