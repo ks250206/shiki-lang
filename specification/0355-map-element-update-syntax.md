@@ -1,6 +1,6 @@
 # ADR 0355 — Map の要素を更新する代入
 
-採択（#659、Epic #654）。[ADR 0088](0088-field-assignment-and-struct-update.md) の
+採択（#659、Epic #654）。[ADR 0088](0088-struct-field-updates.md) の
 場所への代入を `Map` のキーに広げ、`Map.update_or` を加える。[ADR 0191](0191-diagnostics-at-the-written-code.md)
 が案内していた「`Map` は添字の代入に対応しない」という診断は `Set` にだけ残す。
 参照型と可変借用は導入しない。`Map` は値のままで、Runtime ABI 3、Slot ABI 3、
