@@ -579,7 +579,12 @@ fn has_field(cx: Context, t: types.Ty, name: String) -> Bool {
 // builtin method of that name, which the bound hides. The checker records
 // no definition for such a call.
 fn bound_trait(cx: Context, id: Int, name: String) -> String {
-  let param = match cx.p.types.get(hir.key(site(cx, id))) {
+  let mut t = cx.p.types.get(hir.key(site(cx, id)))
+  // In `x?.m()` the checker gives `x?` no type; it is the payload of `x`.
+  if t == None && cx.arena[id].kind == Syntax.Expr(ExprKind.Try) {
+    if let Some(types.Ty.TyOption(item)) = cx.p.types.get(hir.key(site(cx, cx.arena[id].children[0]))) { t = Some(item) }
+  }
+  let param = match t {
     Some(types.Ty.TyParam(n)) => n,
     _ => return "",
   }
@@ -7903,7 +7908,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     }
   }
   if let ExprKind.Method(n) = k {
-    if !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) {
+    // A bound or a trait object decides below, before any of these methods.
+    if !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) && bound_trait(cx, c[0], n.text) == "" && !dynamic(cx, c[0], n.text, at)? {
       if n.text == "into" && c.len() == 1 && cx.p.table.native_user {
         if let Some(value) = lossless(cx, s, at, inferred(cx, c[0])?, inferred(cx, id)?, vs[0])? {
           return Ok(value)

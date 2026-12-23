@@ -334,6 +334,7 @@ macro_rules! fixtures {
 
 const PROGRAMS: &[(&str, &str)] = fixtures![
     "arrays",
+    "bounds",
     "callbacks",
     "complex",
     "constructors",
