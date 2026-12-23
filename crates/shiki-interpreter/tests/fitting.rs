@@ -195,3 +195,285 @@ fn main() {
 "#,
     );
 }
+
+const DECAY: &str = r#"
+import std.numeric
+
+fn decay(x: F64, p: Array[F64]) -> F64 { p[0] * (-p[1] * x).exp() + p[2] }
+
+fn grid() -> Array[F64] { (0..<9).map(fn(i: Int) { 0.25 * i.to_f64() }).collect() }
+
+fn lm(residual: fn(Array[F64]) -> Result[Array[F64], String], start: Array[F64]) -> numeric.LeastSquaresResult {
+  let params = start.iter().map(fn(v: F64) { numeric.parameter(v, -1.0e9, 1.0e9).unwrap() }).collect()
+  numeric.levenberg_marquardt(residual, params, numeric.LmOptions { max_iterations: 200, max_evaluations: 10000, tolerance: 1.0e-10 }).unwrap()
+}
+
+fn close(actual: Array[F64], expected: Array[F64], tolerance: F64) -> Bool {
+  for i in 0..<expected.len() {
+    if (actual[i] - expected[i]).abs() > tolerance { return false }
+  }
+  actual.len() == expected.len()
+}
+"#;
+
+/// #694: residuals at the roundoff of `y` used to look like a stall.
+#[test]
+fn near_exact_fits_converge_from_any_start() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  let x = grid()
+  for offset in [0.0, 1.0, 100.0] {{
+    let truth = [2.0, 1.3, offset]
+    let y = x.iter().map(fn(t: F64) {{ decay(t, truth) }}).collect()
+    let tolerance = 1.0e-14 * (1.0 + 10.0 * offset)
+    for near in [0.0, 0.1, 1.0e-3, 1.0e-5, 1.0e-7, 1.0e-9, 1.0e-12] {{
+      let start = truth.iter().map(fn(v: F64) {{ v + near }}).collect()
+      let fit = numeric.curve_fit(decay, x, y, start).unwrap()
+      assert close(fit.params, truth, tolerance) && fit.iterations < 20
+      let general = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{
+        let mut r: Array[F64] = []
+        for i in 0..<x.len() {{ r = r.push(y[i] - decay(x[i], p)) }}
+        Ok(r)
+      }}, start)
+      assert general.converged && close(general.values, truth, tolerance)
+      assert general.iterations < 20
+    }}
+  }}
+}}
+"#
+    ));
+}
+
+#[test]
+fn near_exact_weighted_fits_converge() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  let x = grid()
+  let truth = [2.0, 1.3, 100.0]
+  let y = x.iter().map(fn(t: F64) {{ decay(t, truth) }}).collect()
+  let base = numeric.fit_options(3)
+  for scale in [1.0e-9, 1.0, 1.0e9] {{
+    let options = numeric.FitOptions {{ sigma: x.iter().map(fn(t: F64) {{ scale * (1.0 + t) }}).collect(), ..base }}
+    for near in [0.0, 0.1, 1.0e-3, 1.0e-5, 1.0e-7, 1.0e-9] {{
+      let start = truth.iter().map(fn(v: F64) {{ v + near }}).collect()
+      let fit = numeric.curve_fit_with(decay, x, y, start, options).unwrap()
+      assert close(fit.params, truth, 1.0e-11)
+    }}
+  }}
+}}
+"#
+    ));
+}
+
+/// The residuals hide an offset that neither they nor the parameters show.
+#[test]
+fn cancelled_offsets_and_degenerate_roots_converge() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  let x = grid()
+  for near in [0.1, 1.0e-3, 1.0e-5, 1.0e-7] {{
+    let fit = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{
+      Ok(x.iter().map(fn(t: F64) {{ (p[0] * (-p[1] * t).exp() + 1.0e6) - (2.0 * (-1.3 * t).exp() + 1.0e6) }}).collect())
+    }}, [2.0 + near, 1.3 + near])
+    assert fit.converged && close(fit.values, [2.0, 1.3], 1.0e-9)
+  }}
+  let zeros = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0], 3.0 * p[1]]) }}, [5.0, 1.0e5])
+  assert zeros.converged && close(zeros.values, [0.0, 0.0], 1.0e-12)
+  let square = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] * p[0]]) }}, [1.0])
+  assert square.converged && close(square.values, [0.0], 1.0e-7)
+}}
+"#
+    ));
+}
+
+#[test]
+fn noisy_fits_keep_their_solution() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  let x = grid()
+  for offset in [0.0, 1.0, 100.0] {{
+    let y = x.iter().map(fn(t: F64) {{ decay(t, [2.0, 1.3, offset]) + 0.01 * (17.0 * t).sin() }}).collect()
+    let fit = numeric.curve_fit(decay, x, y, [2.1, 1.4, offset + 0.1]).unwrap()
+    assert close(fit.params, [1.99807082, 1.29865951, offset - 0.00014222], 1.0e-7)
+    assert fit.reduced_chi_square > 1.0e-6
+  }}
+}}
+"#
+    ));
+}
+
+#[test]
+fn stalled_and_diverging_fits_are_not_converged() {
+    let out = output(&format!(
+        r#"{DECAY}
+fn main() effects {{ Console }} {{
+  // The gradient points into a jump, so every step raises the cost.
+  let jump = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([if p[0] <= 1.0 {{ 3.0 - p[0] }} else {{ 5.0 }}]) }}, [1.0])
+  // The same with a parameter far below 1: tolerances must be relative.
+  let tiny = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([if p[0] <= 1.0e-18 {{ 3.0 - p[0] * 1.0e18 }} else {{ 5.0 }}]) }}, [1.0e-18])
+  let kink = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0].abs().sqrt() + 1.0]) }}, [0.7])
+  let diverging = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([(-p[0]).exp()]) }}, [0.0])
+  println([jump.converged, tiny.converged, kink.converged, diverging.converged])
+  let x = [0.0, 1.0, 2.0]
+  println(numeric.curve_fit(fn(_: F64, p: Array[F64]) {{ if p[0] <= 1.0 {{ p[0] }} else {{ 10.0 }} }}, x, [2.0, 2.0, 2.0], [1.0]).map(fn(f: numeric.CurveFit) {{ f.params }}))
+  println(numeric.curve_fit(fn(_: F64, p: Array[F64]) {{ (-p[0]).exp() }}, x, [0.0, 0.0, 0.0], [0.0]).map(fn(f: numeric.CurveFit) {{ f.params }}))
+}}
+"#
+    ));
+    assert_eq!(
+        out,
+        "[false, false, false, false]\n\
+         Err(\"fit did not converge: no step reduces the residuals after 19 iterations\")\n\
+         Err(\"fit did not converge within 200 iterations\")\n"
+    );
+}
+
+/// One tightly weighted observation must not hide what the others say about
+/// a parameter that it does not depend on.
+#[test]
+fn a_dominant_weight_does_not_hide_other_parameters() {
+    let out = output(
+        r#"
+import std.numeric
+
+fn mixed(t: F64, p: Array[F64]) -> F64 { (1.0 - t) * p[0] + t * p[1] * p[1] }
+
+fn fit(sigma: F64, start: F64) -> Result[numeric.CurveFit, String] {
+  let options = numeric.FitOptions { sigma: [sigma, 1.0, 1.0], ..numeric.fit_options(2) }
+  numeric.curve_fit_with(mixed, [0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, start], options)
+}
+
+fn main() effects { Console } {
+  for sigma in [1.0e-16, 1.0e-12, 1.0e-6, 1.0] {
+    for start in [0.1, 1.0e-3, 0.9999] {
+      let p = fit(sigma, start).unwrap().params
+      assert (p[0] - 1.0).abs() < 1.0e-12 && (p[1] - 1.0).abs() < 1.0e-12
+    }
+  }
+  println(fit(1.0e-12, 1.0e-18).map(fn(f: numeric.CurveFit) { f.params }))
+  // Conflicting tight observations leave a residual so large that the cost
+  // does not show the other parameter.
+  let heavy = numeric.FitOptions { sigma: [1.0e-12, 1.0e-12, 1.0, 1.0], ..numeric.fit_options(2) }
+  let p = numeric.curve_fit_with(mixed, [0.0, 0.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.1], [1.0, 0.1], heavy).unwrap().params
+  assert (p[0] - 1.5).abs() < 1.0e-12 && (p[1] - 1.05.sqrt()).abs() < 1.0e-9
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "Err(\"fit did not converge: no step reduces the residuals after 19 iterations\")\n"
+    );
+}
+
+/// A settled parameter must not hide one that still moves.
+#[test]
+fn every_parameter_must_settle() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  let mixed = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] - 1.0, (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !mixed.converged && mixed.values[0] == 1.0
+  // The first two residuals stay at a rounding error, or stay large.
+  let rounded = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([3.0 * p[0] - 1.0, 7.0 * p[0] - 7.0 / 3.0, (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !rounded.converged
+  let noisy = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] - 1.0, p[0] - 1.1, (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !noisy.converged
+  let scaled = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0e9 * p[0] - 1.0e9, 1.0e-6 * (-p[1]).exp()]) }}, [0.0, 0.0])
+  assert !scaled.converged
+  // Parameters without influence do not prevent convergence.
+  let unused = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] - 3.1, 0.7 * p[0] - 0.7 * 3.1]) }}, [2.0, 0.9])
+  assert unused.converged && close(unused.values, [3.1, 0.9], 1.0e-14)
+}}
+"#
+    ));
+}
+
+/// Near an optimum at zero every step is as large as the parameter, and a
+/// residual that cannot vanish hides the parameter from the rounded cost.
+#[test]
+fn zero_optima_converge_beside_an_irreducible_residual() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  for start in [1.0, -3.0, 1.0e6, 1.0e-3, 1.0e-9, 1.0e-20, 0.0] {{
+    let slope = numeric.curve_fit(fn(t: F64, p: Array[F64]) {{ t * p[0] }}, [0.0, 1.0], [1.0, 0.0], [start]).unwrap()
+    assert close(slope.params, [0.0], 1.0e-12) && slope.chi_square == 1.0
+    let two = numeric.curve_fit(fn(t: F64, p: Array[F64]) {{ if t < 2.0 {{ t * p[0] }} else {{ p[1] }} }}, [0.0, 1.0, 2.0, 3.0], [1.0, 0.0, 2.0, 2.0], [start, 1.0]).unwrap()
+    assert close(two.params, [0.0, 2.0], 1.0e-12)
+    for floor in [1.0, 1.0e8] {{
+      let single = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0]]) }}, [start])
+      assert single.converged && close(single.values, [0.0], 1.0e-12)
+      let pair = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0], p[1] - 2.0]) }}, [start, 1.0])
+      assert pair.converged && close(pair.values, [0.0, 2.0], 1.0e-12)
+    }}
+    let noisy = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0], p[1] - 2.0, p[1] - 2.1]) }}, [start, 1.0])
+    assert noisy.converged && close(noisy.values, [0.0, 2.05], 1.0e-12)
+    let tiny = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, 1.0e18 * p[0] - 1.0]) }}, [start * 1.0e-18])
+    assert tiny.converged && close(tiny.values, [1.0e-18], 1.0e-28)
+    // A degenerate optimum: the steps shrink with the parameter.
+    let square = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, p[0] * p[0]]) }}, [start])
+    assert square.converged && close(square.values, [0.0], 1.0e-9 * start.abs() + 1.0e-4)
+  }}
+  // One step from here is far from enough: 5 is not reached at once.
+  let far = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0e10, p[0] - 5.0]) }}, [0.0])
+  assert far.converged && close(far.values, [5.0], 1.0e-9)
+}}
+"#
+    ));
+}
+
+/// The same residual must not turn a parameter that drifts to infinity into
+/// a converged one, wherever it starts.
+#[test]
+fn drifting_parameters_are_not_converged_beside_an_irreducible_residual() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  for start in [0.0, 1.0, -3.0] {{
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, (-p[0]).exp()]) }}, [start]).converged
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, p[0], (-p[1]).exp()]) }}, [1.0, start]).converged
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, (1.0e6 - p[0]).exp()]) }}, [1.0e6 + start]).converged
+  }}
+  for start in [1.0, -3.0, 1000.0] {{
+    assert !lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([1.0, 1.0 / (1.0 + p[0] * p[0])]) }}, [start]).converged
+  }}
+}}
+"#
+    ));
+}
+
+/// A distant start must not make the remaining steps look short.
+#[test]
+fn distant_starts_reach_the_optimum() {
+    verify(&format!(
+        r#"{DECAY}
+fn main() {{
+  for start in [3.0, -40.0, 1.0e6, 1.0e8] {{
+    for floor in [0.0, 1.0, 1.0e4, 1.0e8, 1.0e12] {{
+      let root = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] * p[0] - 1.0]) }}, [start])
+      assert root.converged && (root.values[0].abs() - 1.0).abs() < 1.0e-9
+      let pair = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] * p[0] - 1.0, p[1] - 2.0]) }}, [start, start])
+      assert pair.converged && (pair.values[0].abs() - 1.0).abs() < 1.0e-9 && (pair.values[1] - 2.0).abs() < 1.0e-9
+      // The square is lost in the rounding of the other residual. Without
+      // one, only the start gives a scale.
+      let reach = 1.0e-15 * start
+      let square = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] * p[0]]) }}, [start])
+      assert square.converged && square.values[0] * square.values[0] <= (F64.EPSILON * floor).max(reach * reach)
+      let drift = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([floor, p[0] - 1.0, (-p[1]).exp()]) }}, [start, 0.0])
+      assert !drift.converged
+    }}
+  }}
+  let cube = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0] * p[0] * p[0] - 1.0]) }}, [1.0e9])
+  assert cube.converged && close(cube.values, [1.0], 1.0e-9)
+  for start in [3.0, 1.0e6] {{
+    let flat = lm(fn(p: Array[F64]) -> Result[Array[F64], String] {{ Ok([p[0].powi(4)]) }}, [start])
+    assert flat.converged && flat.values[0].abs() <= 1.0e-7 * start
+  }}
+}}
+"#
+    ));
+}

@@ -875,6 +875,24 @@ fn statement_span(stmt: &shiki_syntax::Statement) -> Span {
     }
 }
 
+/// Whether renaming the binding `name` to `_name` could capture a reference:
+/// `_name` is written somewhere in a function around it, be it a parameter,
+/// a local, a global or an interpolation. Only text is compared, so a comment
+/// withholds a fix too, but no reference is missed.
+fn captures(src: &str, p: &Program, name: &shiki_syntax::Name) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let renamed = format!("_{}", name.text);
+    source_functions(p)
+        .map(|(_, f)| f.name.span.start..f.body.span.end)
+        .filter(|range| range.contains(&name.span.start))
+        .any(|range| {
+            let text = &src[range];
+            text.match_indices(&renamed).any(|(at, _)| {
+                !text[..at].ends_with(word) && !text[at + renamed.len()..].starts_with(word)
+            })
+        })
+}
+
 /// Local bindings that are never read (`let`, patterns of `match`,
 /// `let ... else`, `if let`, `for` and destructuring `let`), `let mut`
 /// bindings that are never assigned, and code after an expression that
@@ -988,6 +1006,9 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
         fix,
         suppressed: None,
     };
+    // `self` is a method's receiver, also as `mut self`, which the parser
+    // rebinds: renaming it would turn the method into an associated function.
+    let unused = |n: &shiki_syntax::Name| n.text != "self" && checked.references(n.span).is_empty();
     let local = |n: &shiki_syntax::Name| {
         !n.text.starts_with('_')
             && !n.text.starts_with('$')
@@ -1005,16 +1026,28 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
         )]
     };
     let tokens = shiki_syntax::lex(src).unwrap_or_default();
+    bound.sort_by_key(|(n, _)| n.span);
+    bound.dedup_by_key(|(n, _)| n.span);
     for (mutable, name) in lets.into_iter().filter(|(_, n)| local(n)) {
         let uses = checked.references(name.span);
-        if uses.is_empty() {
+        if unused(&name) {
+            // The parser rebinds `mut x` in a pattern with `let mut x = x` at
+            // the same span: the loop over patterns below reports it.
+            if bound.iter().any(|(n, _)| n.span == name.span) {
+                continue;
+            }
+            let fix = if captures(src, p, &name) {
+                vec![]
+            } else {
+                prefix(&name)
+            };
             out.push(finding(
                 name.span,
                 "SHK-W003",
                 format!("unused variable {}", name.text),
-                prefix(&name),
+                fix,
             ));
-        } else if mutable && !uses.iter().any(|u| assigned.contains(u)) {
+        } else if mutable && !uses.is_empty() && !uses.iter().any(|u| assigned.contains(u)) {
             // Remove `mut` and the space after it.
             let fix = tokens
                 .iter()
@@ -1038,12 +1071,29 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
             ));
         }
     }
-    bound.sort_by_key(|(n, _)| n.span);
-    bound.dedup_by_key(|(n, _)| n.span);
     for (name, _) in bound.into_iter().filter(|(n, _)| local(n)) {
-        if checked.references(name.span).is_empty() {
+        if unused(&name) {
             let rename = |n: &shiki_syntax::Name| {
-                if short.contains(&n.span) {
+                if !short.contains(&n.span) {
+                    return prefix(n);
+                }
+                // `P { mut x }` abbreviates `P { x: mut x }`.
+                let before = tokens.partition_point(|t| t.span.end <= n.span.start);
+                let marker = tokens[..before].iter().rev().find(|t| {
+                    !matches!(
+                        t.kind,
+                        shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+                    )
+                });
+                if let Some(marker) = marker.filter(|t| t.text(src) == "mut") {
+                    let at = Span {
+                        end: marker.span.start,
+                        ..marker.span
+                    };
+                    let mut fix = vec![(at, format!("{}: ", n.text))];
+                    fix.extend(prefix(n));
+                    fix
+                } else {
                     vec![(
                         Span {
                             start: n.span.end,
@@ -1051,13 +1101,14 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
                         },
                         format!(": _{}", n.text),
                     )]
-                } else {
-                    prefix(n)
                 }
             };
-            let mut fix = rename(&name);
-            for (_, same) in alternatives.iter().filter(|(s, _)| *s == name.span) {
-                fix.extend(same.iter().flat_map(rename));
+            let mut fix = vec![];
+            if !captures(src, p, &name) {
+                fix = rename(&name);
+                for (_, same) in alternatives.iter().filter(|(s, _)| *s == name.span) {
+                    fix.extend(same.iter().flat_map(rename));
+                }
             }
             out.push(finding(
                 name.span,
@@ -1206,26 +1257,34 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
     let mut found = vec![];
     for (_, f) in source_functions(p) {
         for (name, _) in &f.params {
-            // `self` is part of a method's calling convention.
+            // `self` is part of a method's calling convention. A pattern
+            // parameter is the parser's `param$N` (ADR 0118), which nobody
+            // wrote; `locals` reports the names it binds as SHK-W003.
             if name.text.starts_with('_')
                 || name.text == "self"
+                || name.text.starts_with("param$")
                 || !checked.references(name.span).is_empty()
             {
                 continue;
             }
+            let fix = if captures(src, p, name) {
+                vec![]
+            } else {
+                vec![(
+                    Span {
+                        end: name.span.start,
+                        ..name.span
+                    },
+                    "_".into(),
+                )]
+            };
             // The reason sits on the line before the declaration.
             found.push(Finding {
                 anchor: f.name.span,
                 span: name.span,
                 code: "SHK-W001",
                 message: format!("unused parameter {}", name.text),
-                fix: vec![(
-                    Span {
-                        end: name.span.start,
-                        ..name.span
-                    },
-                    "_".into(),
-                )],
+                fix,
                 suppressed: None,
             });
         }
