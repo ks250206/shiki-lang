@@ -72,6 +72,7 @@ pub use hooks::{is_hook, qualified as is_qualified};
 mod atomic;
 mod byte_storage;
 pub mod bytes;
+mod channels;
 mod method_checks;
 mod operations;
 mod ownership;

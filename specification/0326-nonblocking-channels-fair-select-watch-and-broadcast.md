@@ -18,6 +18,12 @@ must use `try_send` itself to test and claim capacity atomically.
 | `Channel.is_closed(ch)` | `Bool` | whether close has taken effect |
 | `Channel.select_from(channels, start)` | `(Int, Option[T])` | original index and the same receive result as select |
 
+A channel of capacity 0 is a rendezvous (ADR 0181). There `try_send` is true
+only when a receiver already waits, `try_recv` returns Some only when a
+sender already waits, and `len` is 0 while no cancelled transfer is left.
+Select treats a channel with a waiting sender as ready in the same scan
+order. `Broadcast.new` and `Semaphore.new` do not accept 0.
+
 Both tries report `Err("channel closed")` on a closed channel once the
 operation cannot succeed. A closed channel still yields buffered items.
 Blocking recv and select keep their existing drained result of `Ok(None)`
@@ -30,8 +36,9 @@ The input length must be in 1..32, with the existing error
 `expected 1..32 channels`. Each attempt starts at the Euclidean remainder
 of start by the length, including for negative inputs, then wraps once.
 The threaded and JS schedulers subscribe to shared progress before retrying.
-The cooperative scheduler repeats the scan on each poll. No channel reserves
-a message for a parked task. The finite scheduler checks the queued program
+The cooperative scheduler repeats the scan on each poll. A channel with a
+buffer reserves no message for a parked task. At capacity 0 a sender hands its
+message to one parked task, and a cancellation passes it on. The finite scheduler checks the queued program
 counter before a claim. Cancellation drops or revokes the wait, leaving the
 item in the queue until a live task takes it. Among continuously ready
 inputs, advancing start to the last returned index plus one visits every

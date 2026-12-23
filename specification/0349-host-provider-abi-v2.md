@@ -46,6 +46,7 @@ The following status names have the prefix `SHIKI_HOST_V2_`.
 | 6 | FINISHED | Completion or cancellation already won for this ticket |
 | 7 | DENIED | Policy rejected the operation |
 | 8 | FAILED | Initialization, OS or provider failure |
+| 9 | OFFERED | A send at capacity 0 waits as for BUSY, but the provider owns the message ([ADR 0352](0352-native-task-executor.md)) |
 
 The caller supplies fresh, writable, aligned, disjoint out storage and valid
 regions for the stated lengths. A null required out returns ARGUMENT.

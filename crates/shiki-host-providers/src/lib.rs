@@ -62,7 +62,10 @@ const INVALID: u32 = 3;
 const CLOSED: u32 = 4;
 const BUSY: u32 = 5;
 const FAILED: u32 = 8;
+/// The task waits as for BUSY, but the provider keeps the message.
+const OFFERED: u32 = 9;
 const CAPACITY: &CStr = c"expected a capacity of 1..1024";
+const CHANNEL_CAPACITY: &CStr = c"expected a capacity of 0..1024";
 
 #[repr(C)]
 pub struct Edge {
@@ -180,7 +183,11 @@ pub extern "C" fn shiki_host_v2_close(handle: u64) -> u32 {
     guard(|| {
         with(|state| {
             match state.body(handle) {
-                Some(Body::Channel { closed, .. } | Body::Topic { closed, .. }) => *closed = true,
+                Some(Body::Channel { .. }) => {
+                    state.shut(handle);
+                    return OK;
+                }
+                Some(Body::Topic { closed, .. }) => *closed = true,
                 Some(_) => return ARGUMENT,
                 None => return INVALID,
             }
@@ -377,9 +384,10 @@ pub unsafe extern "C" fn shiki_host_v2_channel_new(
     error: *mut *const c_char,
 ) -> u32 {
     guard(|| {
-        let Some(capacity) = capacity(size) else {
+        // 0 is a rendezvous: a message only passes from one task to another.
+        let Some(capacity) = (0..=1024).contains(&size).then_some(size as usize) else {
             // SAFETY: by this function's contract.
-            return unsafe { fail(error, CAPACITY) };
+            return unsafe { fail(error, CHANNEL_CAPACITY) };
         };
         let handle = with(|state| {
             state.insert(Body::Channel {
@@ -387,6 +395,8 @@ pub unsafe extern "C" fn shiki_host_v2_channel_new(
                 items: VecDeque::new(),
                 bytes: 0,
                 closed: false,
+                offers: VecDeque::new(),
+                handoffs: vec![],
             })
         });
         // SAFETY: by this function's contract.
@@ -395,8 +405,10 @@ pub unsafe extern "C" fn shiki_host_v2_channel_new(
     })
 }
 
+/// A null `item` asks for the result of the offer that this task made.
+///
 /// # Safety
-/// `item` is readable, `error` is writable or null.
+/// `item` is null or readable, `error` is writable or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shiki_host_v2_channel_send(
     task: u64,
@@ -406,6 +418,14 @@ pub unsafe extern "C" fn shiki_host_v2_channel_send(
     error: *mut *const c_char,
 ) -> u32 {
     guard(|| {
+        if item.is_null() {
+            return match attempt(task, wait, |state| state.offered(task, handle)) {
+                None => ARGUMENT,
+                Some(Ok(taken)) => [OFFERED, OK][usize::from(taken)],
+                // SAFETY: by this function's contract.
+                Some(Err(text)) => unsafe { fail(error, text) },
+            };
+        }
         // SAFETY: by this function's contract.
         let Some(message) = (unsafe { offer(item) }) else {
             return ARGUMENT;
@@ -419,6 +439,7 @@ pub unsafe extern "C" fn shiki_host_v2_channel_send(
                 items,
                 bytes,
                 closed,
+                ..
             }) = state.body(handle)
             else {
                 return Ok(INVALID);
@@ -428,6 +449,13 @@ pub unsafe extern "C" fn shiki_host_v2_channel_send(
             }
             if *closed {
                 return Err(c"channel closed");
+            }
+            if *capacity == 0 {
+                return Ok(match state.meet(task, handle, &message, wait != 0)? {
+                    true => OK,
+                    false if wait != 0 => OFFERED,
+                    false => BUSY,
+                });
             }
             if items.len() == *capacity || *bytes + message.cost > graph::LIMIT {
                 if wait != 0 {
@@ -470,10 +498,21 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
         let handles = handles.to_vec();
         let start = start.rem_euclid(count as i64) as usize;
         let result = attempt(task, wait, |state| {
+            if let Some((from, item)) = state.given(task, &handles) {
+                let mut order = (0..handles.len()).map(|n| (start + n) % handles.len());
+                let i = order.find(|&i| handles[i] == from).unwrap_or(0);
+                return Ok((OK, i, Some(item.payload)));
+            }
             for offset in 0..handles.len() {
                 let i = (start + offset) % handles.len();
                 let ended = match state.body(handles[i]) {
-                    Some(Body::Channel { items, closed, .. }) => items.is_empty() && *closed,
+                    // A message that is still on its way may come back.
+                    Some(Body::Channel {
+                        items,
+                        closed,
+                        handoffs,
+                        ..
+                    }) => items.is_empty() && handoffs.is_empty() && *closed,
                     _ => return Ok((INVALID, 0, None)),
                 };
                 if let Some(item) = state.pop(handles[i]) {

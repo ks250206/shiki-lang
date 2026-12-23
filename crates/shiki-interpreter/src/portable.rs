@@ -1,6 +1,7 @@
 //! Cooperative tasks shared by standalone Rust output and the Wasm evaluator.
 //! The only external wakeups are monotonic timers. A browser requests one poll
 //! per event-loop turn, while standalone programs park the current thread.
+use crate::channels;
 use crate::value::Value;
 use shiki_syntax::{Diagnostic, Fallible, Literal, Span, TUPLE};
 use std::{
@@ -1383,7 +1384,7 @@ impl Item {
     fn new(value: &Value) -> Result<Self, String> {
         let (bytes, targets) = crate::ownership::measure(value, |data| {
             data.downcast_ref::<Channel>()
-                .map(|c| c.node.0)
+                .map(|c| c.id())
                 .or_else(|| data.downcast_ref::<StateCell>().map(|c| c.node.0))
                 .or_else(|| crate::pubsub::node::<Node>(data))
         })?;
@@ -1395,54 +1396,7 @@ impl Item {
     }
 }
 
-struct Queue {
-    capacity: usize,
-    items: VecDeque<Item>,
-    bytes: usize,
-    closed: bool,
-}
-
-struct Channel {
-    node: Node,
-    queue: Mutex<Queue>,
-}
-
-impl Channel {
-    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
-        self.queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn try_send(&self, msg: &mut Option<Item>) -> Result<bool, String> {
-        let mut queue = self.queue();
-        if queue.closed {
-            return Err("channel closed".into());
-        }
-        let size = msg.as_ref().map_or(0, |m| m.bytes);
-        if queue.items.len() == queue.capacity || queue.bytes + size > crate::ownership::LIMIT {
-            return Ok(false);
-        }
-        let item = msg.take().unwrap();
-        OWNERS.with_borrow_mut(|graph| graph.attach(self.node.0, &item.targets))?;
-        queue.bytes += item.bytes;
-        queue.items.push_back(item);
-        Ok(true)
-    }
-
-    fn try_receive(&self) -> Option<Option<Value>> {
-        let mut queue = self.queue();
-        match queue.items.pop_front() {
-            Some(item) => {
-                OWNERS.with_borrow_mut(|graph| graph.detach(self.node.0, &item.targets));
-                queue.bytes -= item.bytes;
-                Some(Some(item.value))
-            }
-            None if queue.closed => Some(None),
-            None => None,
-        }
-    }
-}
+type Channel = channels::Channel<Node>;
 
 fn channel_of(v: &Value) -> Arc<Channel> {
     let Value::Handle(_, data) = v else {
@@ -1455,7 +1409,17 @@ fn channel_of(v: &Value) -> Arc<Channel> {
 /// interpreter's waits, cancellation of the task's scope and the 10 s wait
 /// limit end the wait first; a wait outside `Task.timeout` reports a
 /// deadlock once no task can make progress.
-async fn wait_for<T>(mut attempt: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
+async fn wait_for<T>(attempt: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
+    wait_until(attempt, |attempt| attempt(), |_| false).await
+}
+
+/// `wait_for` on the state `s`. `settled`: another task completed this
+/// operation since the last poll, so it does not report a deadlock.
+async fn wait_until<S, T>(
+    mut s: S,
+    mut attempt: impl FnMut(&mut S) -> Result<Option<T>, String>,
+    settled: impl Fn(&S) -> bool,
+) -> Result<T, String> {
     let limit = Instant::now() + channel_wait();
     // Whether this wait was counted as blocked in the previous poll.
     let mut blocked = false;
@@ -1469,10 +1433,10 @@ async fn wait_for<T>(mut attempt: impl FnMut() -> Result<Option<T>, String>) -> 
         // the deadlock, even if a task that reported it earlier in this
         // poll released what it waits for: the interpreter's waiters all
         // see the deadlock at once (ADR 0186).
-        if std::mem::take(&mut blocked) && DEADLOCK.get().is_some() {
+        if std::mem::take(&mut blocked) && DEADLOCK.get().is_some() && !settled(&s) {
             return Poll::Ready(Err(DEADLOCKED.into()));
         }
-        match attempt() {
+        match attempt(&mut s) {
             Err(e) => return Poll::Ready(Err(e)),
             Ok(Some(value)) => {
                 PROGRESS.set(PROGRESS.get() + 1);
@@ -1506,60 +1470,46 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
             op if op.starts_with("Watch.") || op.starts_with("Broadcast.") => {
                 wait_for(|| crate::pubsub::attempt(op, &args, Node::new)).await
             }
-            "Channel.len" => Ok(Value::Lit(Literal::Int(
-                channel_of(&args[0]).queue().items.len() as i64,
-            ))),
-            "Channel.is_closed" => Ok(Value::Lit(Literal::Bool(
-                channel_of(&args[0]).queue().closed,
-            ))),
-            "Channel.try_send" => {
-                let target = channel_of(&args[0]);
-                Item::new(&args[1])
-                    .and_then(|item| target.try_send(&mut Some(item)))
-                    .map(|sent| {
-                        if sent {
-                            PROGRESS.set(PROGRESS.get() + 1)
-                        }
-                        Value::Lit(Literal::Bool(sent))
-                    })
-            }
-            "Channel.try_recv" => match channel_of(&args[0]).try_receive() {
-                Some(None) => Err("channel closed".into()),
-                Some(Some(v)) => {
-                    PROGRESS.set(PROGRESS.get() + 1);
-                    Value::variant("Some", vec![v], span).map_err(|e| e.message)
+            "Channel.len" => Ok(Value::Lit(Literal::Int(channel_of(&args[0]).len() as i64))),
+            "Channel.is_closed" => Ok(Value::Lit(Literal::Bool(channel_of(&args[0]).is_closed()))),
+            "Channel.try_send" => channels::Sender::new(channel_of(&args[0]), &args[1], progress)
+                .and_then(|mut sender| sender.attempt(false))
+                .map(|sent| {
+                    if sent {
+                        progress()
+                    }
+                    Value::Lit(Literal::Bool(sent))
+                }),
+            "Channel.try_recv" => {
+                match channels::Receiver::new(vec![channel_of(&args[0])], 0, progress)
+                    .map(|mut receiver| receiver.attempt(false))
+                {
+                    Ok(Some((_, None))) => Err("channel closed".into()),
+                    Ok(Some((_, Some(v)))) => {
+                        progress();
+                        Value::variant("Some", vec![v], span).map_err(|e| e.message)
+                    }
+                    Ok(None) => Value::variant("None", vec![], span).map_err(|e| e.message),
+                    Err(e) => Err(e),
                 }
-                None => Value::variant("None", vec![], span).map_err(|e| e.message),
-            },
-            "Channel.new" => match args[0].integer() {
-                n @ 1..=1024 => Ok(Value::Handle(
-                    "Channel",
-                    Arc::new(Channel {
-                        node: Node::new(),
-                        queue: Mutex::new(Queue {
-                            capacity: n as usize,
-                            items: VecDeque::new(),
-                            bytes: 0,
-                            closed: false,
-                        }),
-                    }),
-                )),
-                _ => Err("expected a capacity of 1..1024".into()),
-            },
+            }
+            "Channel.new" => channels::capacity(args[0].integer()).map(|capacity| {
+                Value::Handle("Channel", Arc::new(Channel::new(Node::new(), capacity)))
+            }),
             "Channel.close" => {
-                channel_of(&args[0]).queue().closed = true;
-                PROGRESS.set(PROGRESS.get() + 1);
+                channel_of(&args[0]).close();
+                progress();
                 Ok(unit)
             }
             "Channel.send" => {
-                let target = channel_of(&args[0]);
-                match Item::new(&args[1]) {
-                    Ok(item) => {
-                        let mut msg = Some(item);
-                        wait_for(|| Ok(target.try_send(&mut msg)?.then_some(())))
-                            .await
-                            .map(|()| unit)
-                    }
+                match channels::Sender::new(channel_of(&args[0]), &args[1], progress) {
+                    Ok(sender) => wait_until(
+                        sender,
+                        |sender| Ok(sender.attempt(true)?.then_some(())),
+                        |sender| sender.settled(),
+                    )
+                    .await
+                    .map(|()| unit),
                     Err(e) => Err(e),
                 }
             }
@@ -1578,40 +1528,32 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                 } else {
                     args
                 };
-                if (1..=32).contains(&channels.len()) {
-                    let queues: Vec<_> = channels.iter().map(channel_of).collect();
-                    match wait_for(|| {
-                        let first = start.rem_euclid(queues.len() as i64) as usize;
-                        Ok((0..queues.len()).find_map(|offset| {
-                            let i = (first + offset) % queues.len();
-                            queues[i].try_receive().map(|item| (i, item))
-                        }))
-                    })
-                    .await
-                    {
-                        Ok((i, item)) => {
-                            let value = match item {
-                                Some(v) => Value::variant("Some", vec![v], span),
-                                None => Value::variant("None", vec![], span),
-                            };
-                            let value = if select {
-                                value.and_then(|v| {
-                                    Value::variant(
-                                        TUPLE,
-                                        vec![Value::Lit(Literal::Int(i as i64)), v],
-                                        span,
-                                    )
-                                })
-                            } else {
-                                value
-                            };
-                            value.map_err(|e| e.message)
-                        }
-                        Err(e) => Err(e),
+                let channels = channels.iter().map(channel_of).collect();
+                let received = match channels::Receiver::new(channels, start, progress) {
+                    Ok(receiver) => {
+                        wait_until(
+                            receiver,
+                            |receiver| Ok(receiver.attempt(true)),
+                            |receiver| receiver.settled(),
+                        )
+                        .await
                     }
-                } else {
-                    Err("expected 1..32 channels".into())
-                }
+                    Err(e) => Err(e),
+                };
+                received.and_then(|(i, item)| {
+                    let value = match item {
+                        Some(v) => Value::variant("Some", vec![v], span),
+                        None => Value::variant("None", vec![], span),
+                    };
+                    let value = if select {
+                        value.and_then(|v| {
+                            Value::variant(TUPLE, vec![Value::Lit(Literal::Int(i as i64)), v], span)
+                        })
+                    } else {
+                        value
+                    };
+                    value.map_err(|e| e.message)
+                })
             }
             _ => unreachable!("checked channel operation"),
         };
@@ -1871,15 +1813,20 @@ impl crate::pubsub::Storage for Node {
     fn id(&self) -> usize {
         self.0
     }
-    fn store(&self, value: &Value) -> Result<Item, String> {
-        let item = Item::new(value)?;
+    fn measure(value: &Value) -> Result<Item, String> {
+        Item::new(value)
+    }
+    fn attach(&self, item: &Item) -> Result<(), String> {
         OWNERS.with_borrow_mut(|graph| graph.attach(self.0, &item.targets))?;
-        Ok(item)
+        Ok(())
     }
     fn remove(&self, item: &Item) {
         OWNERS.with_borrow_mut(|graph| graph.detach(self.0, &item.targets))
     }
     fn read(item: &Item) -> (&Value, usize) {
         (&item.value, item.bytes)
+    }
+    fn take(item: Item) -> Value {
+        item.value
     }
 }

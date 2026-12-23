@@ -1,12 +1,9 @@
 //! Cancellation-aware synchronization primitives for the native interpreter.
 mod storage;
-use super::{Control, LIMIT, Result, Value, array, int};
-use crate::atomic::Atomic;
+use super::{Control, Result, Value, array, int};
+use crate::{atomic::Atomic, channels};
 use shiki_syntax::{Literal, Span, TUPLE};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 pub(crate) use storage::Graph;
 use storage::{Item, Node};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -25,10 +22,7 @@ fn capacity(v: &Value) -> Result<usize> {
     }
 }
 
-struct Channel {
-    node: Node,
-    queue: Mutex<Queue>,
-}
+type Channel = channels::Channel<Node>;
 
 pub(crate) struct Cell {
     node: Node,
@@ -71,48 +65,6 @@ impl Cell {
         self.node.detach(&state);
         *state = item;
         Ok(())
-    }
-}
-
-struct Queue {
-    capacity: usize,
-    items: VecDeque<Item>,
-    bytes: usize,
-    closed: bool,
-}
-
-impl Queue {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            items: VecDeque::new(),
-            bytes: 0,
-            closed: false,
-        }
-    }
-    fn try_send(&mut self, node: &Node, msg: &mut Option<Item>) -> Result<bool> {
-        if self.closed {
-            return Err("channel closed".into());
-        }
-        if self.items.len() == self.capacity || self.bytes + msg.as_ref().unwrap().bytes > LIMIT {
-            return Ok(false);
-        }
-        let item = msg.take().unwrap();
-        node.attach(&item)?;
-        self.bytes += item.bytes;
-        self.items.push_back(item);
-        Ok(true)
-    }
-    fn try_receive(&mut self, node: &Node) -> Option<Option<Value>> {
-        match self.items.pop_front() {
-            Some(v) => {
-                node.detach(&v);
-                self.bytes -= v.bytes;
-                Some(Some(v.value))
-            }
-            None if self.closed => Some(None),
-            None => None,
-        }
     }
 }
 
@@ -170,6 +122,12 @@ impl Control {
         })
     }
 
+    /// Something changed that a waiter may have waited for.
+    fn changed(&self) {
+        self.waits.progress();
+        self.ready.notify_waiters();
+    }
+
     /// Wait for a channel change, or report a deadlock when no task can
     /// make progress (ADR 0136). `seen` is the generation read before the
     /// caller checked its queues. A wait under Task.timeout is bounded by
@@ -221,103 +179,94 @@ impl Control {
                 let seen = self.waits.generation();
                 if let Some(value) = crate::pubsub::attempt(op, a, || Node::new(self))? {
                     if op.ends_with(".send") || op.ends_with(".close") {
-                        self.waits.progress();
-                        self.ready.notify_waiters();
+                        self.changed();
                     }
                     return Ok(value);
                 }
                 self.park(ready, seen).await?;
             },
-            "Channel.len" => Ok(int(
-                handle::<Channel>(&a[0]).queue.lock().unwrap().items.len() as i64,
-            )),
+            "Channel.len" => Ok(int(handle::<Channel>(&a[0]).len() as i64)),
             "Channel.is_closed" => Ok(Value::Lit(Literal::Bool(
-                handle::<Channel>(&a[0]).queue.lock().unwrap().closed,
+                handle::<Channel>(&a[0]).is_closed(),
             ))),
-            "Channel.new" => Ok(Value::Handle(
-                "Channel",
-                Arc::new(Channel {
-                    node: Node::new(self),
-                    queue: Mutex::new(Queue::new(capacity(&a[0])?)),
-                }),
-            )),
+            "Channel.new" => {
+                let capacity = channels::capacity(a[0].integer())?;
+                Ok(Value::Handle(
+                    "Channel",
+                    Arc::new(Channel::new(Node::new(self), capacity)),
+                ))
+            }
             "Channel.close" => {
-                handle::<Channel>(&a[0]).queue.lock().unwrap().closed = true;
-                self.waits.progress();
-                self.ready.notify_waiters();
+                handle::<Channel>(&a[0]).close();
+                self.changed();
                 Ok(unit)
             }
             "Channel.send" | "Channel.try_send" => {
                 let channel = handle::<Channel>(&a[0]);
-                let mut msg = Some(Item::new(&a[1])?);
+                let mut sender = channels::Sender::new(channel, &a[1], || self.changed())?;
+                let wait = op == "Channel.send";
                 loop {
                     // Register before checking capacity so a receive between
                     // the check and the await cannot be missed.
                     let ready = self.ready.notified();
                     let seen = self.waits.generation();
-                    if channel
-                        .queue
-                        .lock()
-                        .unwrap()
-                        .try_send(&channel.node, &mut msg)?
-                    {
-                        self.waits.progress();
-                        self.ready.notify_waiters();
-                        return Ok(if op == "Channel.try_send" {
-                            Value::Lit(Literal::Bool(true))
-                        } else {
-                            unit
-                        });
+                    let sent = sender.attempt(wait)?;
+                    if sent {
+                        self.changed();
                     }
-                    if op == "Channel.try_send" {
-                        return Ok(Value::Lit(Literal::Bool(false)));
+                    if !wait {
+                        return Ok(Value::Lit(Literal::Bool(sent)));
                     }
-                    self.park(ready, seen).await?;
+                    if sent {
+                        return Ok(unit);
+                    }
+                    let parked = self.park(ready, seen).await;
+                    // A transfer that has happened is never reported as a
+                    // deadlock.
+                    if !sender.settled() {
+                        parked?;
+                    }
                 }
             }
             "Channel.recv" | "Channel.try_recv" | "Channel.select" | "Channel.select_from" => {
                 let select = op.starts_with("Channel.select");
-                let channels = if select { array(&a[0]) } else { a };
-                if !(1..=crate::check::MAX_TASKS).contains(&channels.len()) {
-                    return Err("expected 1..32 channels".into());
-                }
-                let queues: Vec<_> = channels.iter().map(handle::<Channel>).collect();
                 let start = if op == "Channel.select_from" {
-                    a[1].integer().rem_euclid(queues.len() as i64) as usize
+                    a[1].integer()
                 } else {
                     0
                 };
+                let channels = if select { array(&a[0]) } else { a };
+                let channels = channels.iter().map(handle::<Channel>).collect();
+                let mut receiver = channels::Receiver::new(channels, start, || self.changed())?;
                 loop {
                     let ready = self.ready.notified();
                     let seen = self.waits.generation();
-                    for offset in 0..queues.len() {
-                        let i = (start + offset) % queues.len();
-                        let q = &queues[i];
-                        if let Some(item) = q.queue.lock().unwrap().try_receive(&q.node) {
-                            self.waits.progress();
-                            self.ready.notify_waiters();
-                            let span = Span::default();
-                            let v = match item {
-                                Some(v) => Value::variant("Some", vec![v], span),
-                                None if op == "Channel.try_recv" => {
-                                    return Err("channel closed".into());
-                                }
-                                None => Value::variant("None", vec![], span),
+                    if let Some((i, item)) = receiver.attempt(op != "Channel.try_recv") {
+                        self.changed();
+                        let span = Span::default();
+                        let v = match item {
+                            Some(v) => Value::variant("Some", vec![v], span),
+                            None if op == "Channel.try_recv" => {
+                                return Err("channel closed".into());
                             }
-                            .map_err(|e| e.message)?;
-                            return if select {
-                                Value::variant(TUPLE, vec![int(i as i64), v], span)
-                                    .map_err(|e| e.message.into())
-                            } else {
-                                Ok(v)
-                            };
+                            None => Value::variant("None", vec![], span),
                         }
+                        .map_err(|e| e.message)?;
+                        return if select {
+                            Value::variant(TUPLE, vec![int(i as i64), v], span)
+                                .map_err(|e| e.message.into())
+                        } else {
+                            Ok(v)
+                        };
                     }
                     if op == "Channel.try_recv" {
                         return Value::variant("None", vec![], Span::default())
                             .map_err(|e| e.message.into());
                     }
-                    self.park(ready, seen).await?;
+                    let parked = self.park(ready, seen).await;
+                    if !receiver.settled() {
+                        parked?;
+                    }
                 }
             }
             _ => unreachable!("checked resource operation"),

@@ -66,7 +66,7 @@ In `await Task.timeout(200, Task.timeout(20, work()))`, an inner timeout returns
 Inside `Clock.handle`, a successful `Task.sleep(n)` advances deadlines on that clock by up to `n` milliseconds, stopping at the first deadline. A failed sleep leaves the clock unchanged. JavaScript supports handlers for clocks, randomness, file reads, HTTP and database calls.
 
 - `let (item, rest) = it.next()` reads an iterator snapshot. The original iterator remains reusable. A single-pass `Stream[T]` advances with `s.next()`. An `async generator fn` returns an `AsyncStream[T]` that advances with `await s.next()`. Both return `None` at exhaustion.
-- `Channel.try_send` and `Channel.try_recv` make one attempt. On an open channel, a full queue gives `Ok(false)` and an empty queue gives `Ok(None)`. Pass the previous index plus one to `Channel.select_from(channels, start)` to rotate among ready inputs.
+- `Channel.try_send` and `Channel.try_recv` make one attempt. On an open channel, a full queue gives `Ok(false)` and an empty queue gives `Ok(None)`. A channel of capacity 0 stores nothing: a send ends when a receiver has the message, and both tries succeed only when the other side already waits. Pass the previous index plus one to `Channel.select_from(channels, start)` to rotate among ready inputs.
 - `Watch.changed(w, seen)` reports the latest generation and value. Each `Broadcast.subscribe(bus)` creates a cursor. A slow subscriber receives `Lagged(k)` before the next retained item if the ring overwrote `k` unread messages.
 
 ## Waiting and cancellation on Core VM and WasmGC
@@ -78,7 +78,7 @@ shiki run examples/concurrency.shiki --pipeline core
 shiki run examples/concurrency.shiki --target wasm-gc
 ```
 
-The compiler expands straight-line async functions into at most 32 frames and 128 temporary slots. It supports direct await, join, select, timeout, Channel.new with a literal capacity of 1–1024 and `?`, send, recv and close. Structured calls start children. There is no standalone Task.spawn. An empty channel with a waiting peer transfers directly and marks both frames ready together. Zero capacity remains outside this subset. Cancellation removes pending waits and runs registered defer and errdefer actions in reverse order.
+The compiler expands straight-line async functions into at most 32 frames and 128 temporary slots. It supports direct await, join, select, timeout, Channel.new with a literal capacity of 1–1024 and `?` (capacity 0 runs in the regular interpreter), send, recv and close. Structured calls start children. There is no standalone Task.spawn. An empty channel with a waiting peer transfers directly and marks both frames ready together. Zero capacity remains outside this subset. Cancellation removes pending waits and runs registered defer and errdefer actions in reverse order.
 
 Core VM and WasmGC support nested timeouts in a closed task tree and synchronization with statically known handles and capacities. Their logical clock advances to the next deadline when all tasks wait. Use the regular CLI for dynamic host handlers and resumable streams.
 

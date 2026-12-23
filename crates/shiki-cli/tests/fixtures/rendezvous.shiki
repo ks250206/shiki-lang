@@ -1,0 +1,157 @@
+// Channels of capacity 0 (ADR 0181): a send ends when a receiver has the
+// message. The pauses fix which side waits first.
+enum Link { End, Next(Channel[Link]) }
+
+async fn put(c: Channel[Int], ms: Int, v: Int) -> Result[Unit, String] effects { Async, Clock } {
+  if ms > 0 { (await Task.sleep(ms))? }
+  await Channel.send(c, v)
+}
+
+async fn get(c: Channel[Int], ms: Int) -> Result[Option[Int], String] effects { Async, Clock } {
+  if ms > 0 { (await Task.sleep(ms))? }
+  await Channel.recv(c)
+}
+
+async fn offer(c: Channel[Int], ms: Int, v: Int) -> Result[Bool, String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.try_send(c, v)
+}
+
+async fn poll(c: Channel[Int], ms: Int) -> Result[(Int, Option[Int]), String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  let waiting = (await Channel.len(c))?
+  let item = (await Channel.try_recv(c))?
+  Ok((waiting, item))
+}
+
+async fn several(c: Channel[Int], ms: Int, n: Int) -> Result[Array[Int], String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  let mut out: Array[Int] = []
+  for _ in 0..<n {
+    match (await Channel.recv(c))? {
+      Some(v) => { out = out.push(v) },
+      None => break,
+    }
+  }
+  Ok(out)
+}
+
+async fn choose(channels: Array[Channel[Int]], ms: Int, start: Int) -> Result[(Int, Option[Int]), String] effects { Async, Clock } {
+  if ms > 0 { (await Task.sleep(ms))? }
+  if start == 0 { await Channel.select(channels) } else { await Channel.select_from(channels, start) }
+}
+
+async fn finish(c: Channel[Int], ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.close(c)
+}
+
+async fn produce(c: Channel[Int], n: Int) -> Result[Unit, String] effects { Async } {
+  for i in 0..<n { (await Channel.send(c, i))? }
+  Ok(())
+}
+
+async fn total(c: Channel[Int], n: Int) -> Result[Int, String] effects { Async } {
+  let mut sum = 0
+  for _ in 0..<n {
+    match (await Channel.recv(c))? {
+      Some(v) => { sum = sum + v },
+      None => break,
+    }
+  }
+  Ok(sum)
+}
+
+async fn relay(a: Channel[Int], b: Channel[Int], n: Int) -> Result[Int, String] effects { Async } {
+  let mut sum = 0
+  for i in 0..<n {
+    let (_, item) = (await Channel.select_from([a, b], i))?
+    sum = sum + item.unwrap_or(0)
+  }
+  Ok(sum)
+}
+
+async fn text(c: Channel[String], ms: Int, v: String) -> Result[Unit, String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.send(c, v)
+}
+
+async fn size(c: Channel[String]) -> Result[Int, String] effects { Async } {
+  Ok((await Channel.recv(c))?.unwrap_or("").len())
+}
+
+async fn winner(ms: Int) -> Result[Option[Int], String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  Ok(None)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  for n in [0, 1024, 1025, -1] {
+    println(await Channel.new[Int](n))
+  }
+  println(await Semaphore.new(0))
+  println(await Semaphore.new(1025))
+  println(await Broadcast.new[Int](1025))
+  let c = (await Channel.new[Int](0))?
+  println("idle")
+  println((await Channel.len(c), await Channel.is_closed(c)))
+  println(await Channel.try_send(c, 1))
+  println(await Channel.try_recv(c))
+  println("either side first")
+  println(await Task.zip(put(c, 0, 1), get(c, 30)))
+  println(await Task.zip(put(c, 30, 2), get(c, 0)))
+  println(await Task.zip(put(c, 0, 1), put(c, 30, 2), put(c, 60, 3), several(c, 90, 3)))
+  println("try")
+  println(await Task.zip(get(c, 0), offer(c, 30, 3), offer(c, 60, 4)))
+  println(await Task.zip(put(c, 0, 5), poll(c, 30), poll(c, 60)))
+  println("select")
+  let a = (await Channel.new[Int](0))?
+  let b = (await Channel.new[Int](0))?
+  println(await Task.zip(put(b, 0, 1), put(c, 0, 2), choose([a, b, c], 30, 0), choose([a, b, c], 60, 0)))
+  println(await Task.zip(put(b, 0, 1), put(c, 0, 2), choose([a, b, c], 30, 2), choose([a, b, c], 60, -1)))
+  println(await Task.zip(choose([a, b, c], 0, 0), offer(c, 30, 7), offer(a, 60, 8)))
+  let queued = (await Channel.new[Int](1))?
+  println(await Task.zip(choose([a, queued], 0, 1), put(a, 30, 6), offer(queued, 60, 9)))
+  println(await choose([a, queued], 0, 0))
+  println("cancelled")
+  println(await Task.timeout(30, put(c, 0, 1)))
+  println(await Channel.try_recv(c))
+  println(await Task.timeout(30, get(c, 0)))
+  println(await Channel.try_send(c, 1))
+  println(await Task.select(choose([a, b], 0, 0), choose([queued, c], 0, 0), offer_some(30)))
+  println((await Channel.try_send(a, 1), await Channel.try_send(c, 1)))
+  println(await Task.select(get(c, 0), winner(30)))
+  println(await Task.zip(put(c, 30, 4), get(c, 0)))
+  println("deadlock")
+  println(await Task.join(put(c, 0, 1), put(c, 0, 2)))
+  println(await Task.join(get(c, 0), get(c, 0)))
+  println(await Task.zip(choose([a, b, c], 0, 0), put(queued, 0, 3)))
+  println(await Channel.try_recv(queued))
+  println("many")
+  println(await Task.zip(produce(c, 300), total(c, 300)))
+  let (_, _, x, y) = await Task.zip(produce(c, 100), produce(c, 100), total(c, 80), total(c, 120))
+  println(x? + y?)
+  println(await Task.zip(produce(a, 100), produce(b, 100), relay(a, b, 200)))
+  println("limits")
+  let links = (await Channel.new[Link](0))?
+  println(await Channel.send(links, Link.Next(links)))
+  let texts = (await Channel.new[String](0))?
+  let mut long = "a"
+  for _ in 0..<15 { long = long + long }
+  println(await Channel.send(texts, long + long + "a"))
+  let part = long + "a"
+  println(await Task.zip(size(texts), size(texts), text(texts, 30, part), text(texts, 30, part)))
+  println("closed")
+  println(await Task.zip(put(c, 0, 1), put(c, 0, 2), finish(c, 30), get(c, 60)))
+  println(await Channel.send(c, 1))
+  println(await Channel.try_send(c, 1))
+  println(await Channel.try_recv(c))
+  println(await Task.zip(get(b, 0), choose([a, b], 0, 0), finish(b, 30)))
+  println((await Channel.len(c), await Channel.is_closed(c)))
+  Ok(())
+}
+
+async fn offer_some(ms: Int) -> Result[(Int, Option[Int]), String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  Ok((-1, None))
+}

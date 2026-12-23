@@ -174,6 +174,88 @@ fn main() effects { Console, State } {
     assert_eq!(success(out), expected);
 }
 
+/// Channels of capacity 0 in `sync.mjs` when the events of one turn meet: a
+/// receiver that is cancelled after a sender chose it passes the message on,
+/// and nothing stays registered (ADR 0181).
+#[test]
+fn a_cancelled_rendezvous_loses_no_message() {
+    let temp = tempdir().unwrap();
+    let source = [
+        // The parts of runtime.mjs that sync.mjs uses.
+        r#"
+import assert from "node:assert/strict";
+const threads = { workers: 0, joining: 0, progress() {}, reconsider() {} };
+const clock = () => performance.now();
+const limitOf = scope => scope.end ?? Infinity;
+const check = () => {}, share = value => value;
+const variant = (tag, fields) => ({ tag, fields });
+"#,
+        include_str!("../src/backend/javascript/sync.mjs"),
+        r#"
+const op = (name, ctx, ...args) => channelOp(ctx, name, undefined, args);
+const free = {}, open = { tag: "None", fields: [] };
+const some = value => ({ tag: "Some", fields: [value] });
+const turn = () => new Promise(resolve => setTimeout(resolve, 0));
+const idle = c => assert.deepEqual(
+  [c.size, c.bytes, c.offers.length, c.receivers.length, c.handoffs, sync.parked.size], [0, 0, 0, 0, 0, 0]);
+// A task that can be cancelled before its next turn.
+function task(name, ...args) {
+  const scope = { waiters: new Set(), end: undefined };
+  const result = op(name, { scope }, ...args).then(value => ({ value }), error => ({ error: error.message }));
+  return { result, cancel() { scope.end = 0; for (const wake of [...scope.waiters]) wake(); } };
+}
+threads.workers = 100; // No wait below is a deadlock.
+const c = await op("Channel.new", free, 0n), d = await op("Channel.new", free, 0n);
+
+let r = task("Channel.select", [d, c]);
+await turn();
+let sent = op("Channel.try_send", free, c, 1n);
+r.cancel();
+assert.equal(await sent, true);
+// The receiver had resumed: the transfer won.
+assert.deepEqual(await r.result, { value: { tag: "@tuple", fields: [1n, some(1n)] } });
+idle(c); idle(d);
+
+r = task("Channel.select", [d, c]);
+await turn();
+r.cancel();
+sent = op("Channel.try_send", free, c, 2n);
+assert.equal(await sent, true);
+assert.equal((await r.result).error, "timeout or cancellation");
+assert.equal(c.size, 1);
+assert.equal(await op("Channel.try_send", free, c, 3n), false);
+assert.deepEqual(await op("Channel.try_recv", free, c), some(2n));
+idle(c); idle(d);
+
+// The next receiver gets it. The channel is not drained before that.
+r = task("Channel.recv", c);
+const next = task("Channel.recv", c);
+await turn();
+r.cancel();
+sent = op("Channel.try_send", free, c, 4n);
+const closed = op("Channel.close", free, c), late = op("Channel.try_recv", free, c);
+assert.deepEqual(await late, open);
+assert.equal(await sent, true);
+await closed;
+assert.equal((await r.result).error, "timeout or cancellation");
+assert.deepEqual(await next.result, { value: some(4n) });
+await assert.rejects(op("Channel.try_recv", free, c), { message: "channel closed" });
+idle(c);
+
+const s = task("Channel.send", d, 5n);
+await turn();
+assert.equal(d.offers.length, 1);
+s.cancel();
+assert.equal((await s.result).error, "timeout or cancellation");
+assert.deepEqual(await op("Channel.try_recv", free, d), open);
+idle(d);
+console.log("ok");
+"#,
+    ]
+    .concat();
+    assert_eq!(node(temp.path(), &source), "ok\n");
+}
+
 /// A module built with `shiki build` and run by plain `node` forgets the
 /// channels a program dropped, as `shiki run` does (issue #244, ADR 0175).
 #[test]
@@ -757,6 +839,11 @@ fn compare_execution_and_trap_spans() {
     compare(
         &root,
         "crates/shiki-cli/tests/fixtures/channels.shiki",
+        true,
+    );
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/rendezvous.shiki",
         true,
     );
     // Dropped channels leave the ownership graph (issue #244).

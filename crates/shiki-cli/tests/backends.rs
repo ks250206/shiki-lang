@@ -139,6 +139,7 @@ fn differential_execution_shard(shard: usize, shards: usize) {
     cases.push(root.join("examples/induction.shiki"));
     // Channels on the cooperative scheduler (ADR 0181).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/channels.shiki"));
+    cases.push(root.join("crates/shiki-cli/tests/fixtures/rendezvous.shiki"));
     // Mutex, Semaphore and Atomic on the same scheduler (ADR 0186).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/locks.shiki"));
     cases.sort();

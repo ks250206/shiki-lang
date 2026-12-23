@@ -342,7 +342,7 @@ shiki run examples/concurrency.shiki --pipeline core
 shiki run examples/concurrency.shiki --target wasm-gc
 ```
 
-直線的な async 関数を最大32フレーム、補助スロット128個まで展開します。直接の await、join、select、timeout と、容量が整数リテラルの Channel.new（1〜1024、`?` で展開）、send、recv、close が対象です。子の起動は構造化された呼び出しに含まれ、独立した Task.spawn はありません。空のキューに相手が待っている場合はバッファを経由せず、両者を一度に再開可能にします。容量0の作成は従来どおり対象外です。キャンセルは未確定の待機を取り消し、登録済みの defer と errdefer を逆順に実行します。
+直線的な async 関数を最大32フレーム、補助スロット128個まで展開します。直接の await、join、select、timeout と、容量が整数リテラルの Channel.new（1〜1024、`?` で展開。容量0は通常のインタープリターで実行）、send、recv、close が対象です。子の起動は構造化された呼び出しに含まれ、独立した Task.spawn はありません。空のキューに相手が待っている場合はバッファを経由せず、両者を一度に再開可能にします。容量0の作成は従来どおり対象外です。キャンセルは未確定の待機を取り消し、登録済みの defer と errdefer を逆順に実行します。
 
 Core VM と WasmGC では、閉じたタスクの木に収まる期限の入れ子と、容量やチャネルの組がコンパイル時に決まる同期操作を使えます。論理時計は全員が待つと次の期限に進みます。動的なホスト効果の差し替えやストリームの再開には通常の CLI を使います。
 

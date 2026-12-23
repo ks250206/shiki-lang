@@ -26,8 +26,12 @@ fn success(file: &Path, args: &[&str]) -> String {
 }
 
 fn across_targets(file: &Path, expected: &str) {
+    on_targets(file, expected, &["interpreter", "native", "js", "wasm"]);
+}
+
+fn on_targets(file: &Path, expected: &str, targets: &[&str]) {
     success(file, &["check"]);
-    for target in ["interpreter", "native", "js", "wasm"] {
+    for target in targets {
         assert_eq!(
             success(file, &["run", "--target", target]),
             expected,
@@ -48,6 +52,17 @@ fn fair_select_notifications_lag_and_cancellation() {
     across_targets(
         Path::new("tests/fixtures/sync-445.shiki"),
         include_str!("fixtures/sync-445.stdout"),
+    );
+}
+
+/// Capacity 0 (ADR 0181). `selfhost_sync.rs` runs the same program on the
+/// executor of Native AOT builds.
+#[test]
+fn rendezvous_channels() {
+    on_targets(
+        Path::new("tests/fixtures/rendezvous.shiki"),
+        include_str!("fixtures/rendezvous.stdout"),
+        &["interpreter", "native", "js"],
     );
 }
 
