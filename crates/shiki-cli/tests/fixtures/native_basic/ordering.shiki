@@ -1,0 +1,48 @@
+import std.order
+
+@derive(Eq, Hash, Ord)
+enum Level { Low, High(Int) }
+
+@derive(Eq)
+struct Task { name: String, rank: Int }
+
+// The source order compares ranks only, from high to low.
+impl Ord for Task {
+  fn cmp(self: Self, other: Self) -> Int { other.rank.cmp(self.rank) }
+}
+
+fn main() effects { Console } {
+  println([(1).cmp(2), (2).cmp(2), (3).cmp(2), Int.MIN.cmp(Int.MAX)])
+  println([false.cmp(true), true.cmp(true), true.cmp(false)])
+  println(["".cmp("a"), "a".cmp("a"), "b".cmp("a"), "あ".cmp("い"), "ab".cmp("b")])
+  println(['a'.cmp('b'), 'b'.cmp('b')])
+  println([[[1, 2], [1]], [[1, 3], [0]]].iter().max())
+  println([(1, "b"), (1, "a")].iter().min())
+  println([Low.cmp(High(0)), High(3).cmp(High(2)), High(1).cmp(High(1))])
+  println([Some(1), None, Some(2)].iter().min())
+  println([(5).clamp(0, 3), (-5).clamp(0, 3), (2).clamp(0, 3), (7).clamp(7, 7)])
+  println([Int.MAX.clamp(Int.MIN, 0), Int.MIN.clamp(Int.MIN, 0)])
+  println([2.5.clamp(0.0, 1.0), (-1.0).clamp(0.0, 1.0), 0.5.clamp(0.0, 1.0)])
+  println(["m".clamp("a", "c"), "b".min("a"), "b".max("a")])
+  let a = Task { name: "a", rank: 1 }
+  let b = Task { name: "b", rank: 2 }
+  let c = Task { name: "c", rank: 2 }
+  println([a.cmp(b), b.cmp(a), b.cmp(c)])
+  println(a.min(b).name + b.min(c).name + b.max(c).name + a.max(b).name)
+  println([a, b, c].iter().min().unwrap().name)
+  println([a, b, c].iter().max().unwrap().name)
+  println([a, b, c].sorted().iter().map(fn(t: Task) { t.name }).collect())
+  println([3, 1, 2].iter().map(fn(x: Int) { order.Reverse(x) }).min().unwrap().value())
+  let heap = [a, b, c].iter().to_min_heap()
+  println(heap.peek().unwrap().name)
+  println([(1).eq(2), (1).ne(2), "a".eq("a"), "a".ne("b"), true.eq(true), 'x'.eq('y')])
+  println([[1, 2].eq([1, 2]), (1, "a").ne((1, "a")), Some(1).eq(None), Low.eq(Low)])
+  println([(-5).hash(), "".hash(), "日本".hash(), 'あ'.hash(), true.hash(), (200).to_u8().unwrap().hash()])
+  for x in [1.0, -0.0, F64.NAN] {
+    for y in [0.0, 1.0, F64.NAN] {
+      let a = (x, 1, (y, "a"))
+      let b = (y, 1, (x, "b"))
+      println(((x, 1) < (y, 1), (x, 1) <= (y, 1), (x, 2) > (y, 1), (x, 1) >= (y, 1), a < b, a <= b, a > b, a >= b))
+    }
+  }
+}

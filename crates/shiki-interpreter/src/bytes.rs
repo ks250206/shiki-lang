@@ -113,7 +113,12 @@ pub fn prelude() -> &'static str {
             .unwrap()
             .split_once("// ADR 0342. Shared byte prelude.")
             .unwrap();
-        format!("module std.octets\n{body}").replace("pub fn from_text(", "pub fn from_utf8(")
+        // `Bytes.from_utf8` is the spelling of programs and `from_text` the
+        // one `std.bytes` declares. Both are callable.
+        let text = "pub fn from_text(s: String) -> Bytes { from_string(s) }";
+        assert!(body.contains(text), "std.bytes lacks {text}");
+        let both = format!("{text}\n  {}", text.replace("from_text", "from_utf8"));
+        format!("module std.octets\n{}", body.replace(text, &both))
     })
 }
 pub const MODULE: &str = "std.bytes";

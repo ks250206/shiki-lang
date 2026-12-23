@@ -1,0 +1,28 @@
+import std.time
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let d = time.date("2026-01-31")?
+  println(d.add_months(1)?)
+  println(d.add_days(30)?.to_string())
+  println(d.sub_days(31)?)
+  println(d.add_years(-2)?)
+  println(d.parts()?)
+  println(time.days_between(d, time.date("2026-03-01")?)?)
+  println(d.weekday()?)
+  println([time.date("2026-2-1"), time.date("2026-02-30"), time.from_ymd(2024, 2, 29)])
+  let t = time.parse("2026-07-01T12:34:56.789+09:00")?
+  println([t.format("UTC")?, t.format("Asia/Tokyo")?, t.format_millis("America/New_York")?])
+  println(t.parts_in_zone("Asia/Tokyo")?)
+  println(t.to_date("Asia/Tokyo")?)
+  println(t.add(time.hours(2)?)?.format("UTC")?)
+  println([time.seconds(Int.MAX).is_err(), time.minutes(1)?.to_millis() == 60000])
+  println(time.resolve("2026-03-08T02:30:00", "America/New_York")?)
+  println(time.resolve("2026-11-01T01:30:00", "America/New_York")?)
+  println(d.at_midnight("UTC")?)
+  println(time.parse_with("31/01/2026 08:05", "%d/%m/%Y %H:%M", "UTC")?)
+  println(t.format_with("%Y/%m/%d %H:%M:%S %:z", "Asia/Tokyo")?)
+  println([time.parse("2026-07-01"), time.from_millis(Int.MAX)])
+  println([t.format("Nowhere/City"), t.format_with("%Q", "UTC")])
+  println(t.elapsed(time.from_millis(0)?)?.is_negative())
+  Ok(())
+}

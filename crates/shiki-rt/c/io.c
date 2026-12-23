@@ -133,6 +133,11 @@ static int tree_width(Slot v) {
   const char *name = v.owner->descriptor;
   return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
 }
+// The prelude records of Deque and BinaryHeap keep their items in the last
+// field, a heap with the best item last.
+static const char *queue_name(const char *name) {
+  return !strcmp(name, "@WgDeque") ? "Deque" : !strcmp(name, "@WgKeyHeap") ? "BinaryHeap" : NULL;
+}
 static int prepare_order(Counts *counts, Slot t);
 static int prepare_collection(Counts *counts, Slot v) {
   return !tree_width(v) || prepare_order(counts, v.owner->fields[0]);
@@ -234,6 +239,39 @@ static int show(Sink *file, Slot root) {
       if (!top) break;
       --top;
       continue;
+    }
+    if (v.kind == RECORD && v.owner->descriptor) {
+      const char *queue = queue_name(v.owner->descriptor);
+      if (queue) {
+        Slot items = logical_field(v, v.u.len - 1);
+        size_t n = logical_len(items);
+        if (!c->i) {
+          put_string(queue, file);
+          put_byte('[', file);
+        }
+        if (c->i < n) {
+          if (c->i) put_string(", ", file);
+          size_t i = *queue == 'B' ? n - 1 - c->i : c->i;
+          c->i++;
+          Cursor child = {logical_field(items, i), 0, NULL};
+          stack[++top] = child;
+          continue;
+        }
+        put_byte(']', file);
+        if (!top) break;
+        --top;
+        continue;
+      }
+      // The word of a U64 is stored with its top bit flipped.
+      if (!strcmp(v.owner->descriptor, "@WgU64")) {
+        char text[24];
+        snprintf(text, sizeof text, "%llu",
+                 (unsigned long long)logical_field(v, 0).word ^ (1ull << 63));
+        put_string(text, file);
+        if (!top) break;
+        --top;
+        continue;
+      }
     }
     int width = tree_width(v);
     if (width) {
@@ -343,6 +381,28 @@ static int show(Sink *file, Slot root) {
           --top;
           continue;
         }
+#ifdef SHIKI_BOOTSTRAP_TEXT
+        // One unit follows both parts: Complex(3, -4) Ohm.
+        if (v.kind == VARIANT && v.u.len == 2 &&
+            !strcmp(c->name + (*c->name == '@'), "ComplexQuantity")) {
+          Slot part = logical_field(v, 0);
+          for (size_t i = 0; i < 2; ++i) {
+            unsigned char text[384];
+            put_string(i ? ", " : "Complex(", file);
+            write_bytes(file, text,
+                        decimal_text(logical_field(logical_field(v, i), 0).word,
+                                     text, sizeof text, 0, 0));
+          }
+          put_string(") ", file);
+          put_string(strchr(part.owner->descriptor, ':') + 1, file);
+          if (!top) {
+            free(stack);
+            return 1;
+          }
+          --top;
+          continue;
+        }
+#endif
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
         if (v.kind == RECORD && *v.owner->descriptor == '<') break; // a handle

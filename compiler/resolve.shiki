@@ -340,7 +340,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     aliases = aliases.insert(imp.alias.text, imp.path)
     for n in imp.names {
       // The portable std.bytes aliases name the same records and statics.
-      let home = if imp.path == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { imp.path }
+      let home = if imp.path == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { provider(l, imp.path, n.text) }
       selected = selected.insert(n.text, home)
     }
   }
@@ -413,7 +413,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       _ => continue,
     }
     let (dep, raw) = match owner.split_once("::") {
-      Some((alias, name)) => (aliases.get(alias), name),
+      Some((alias, name)) => (match aliases.get(alias) { Some(path) => Some(provider(l, path, name)), None => None }, name),
       None => (selected.get(owner), owner),
     }
     let key = match dep { Some(path) => path, None => continue }
@@ -459,7 +459,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
 fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: String) -> Result[Unit, Problem] {
   let m = module_at(l, file)
   let path = match m.aliases.get(alias) {
-    Some(p) => p,
+    Some(p) => provider(l, p, raw),
     None => return Ok(()),
   }
   let dep = module_at(l, l.ids.get(path).unwrap())
@@ -575,7 +575,7 @@ fn type_receiver(l: Loader, file: Int, locals: Set[String], n: Name) -> Bool {
       (md.selected.get(n.text), n.text)
     },
   }
-  let path = match dep { Some(p) => p, None => return false }
+  let path = match dep { Some(p) => provider(l, p, raw), None => return false }
   module_at(l, l.ids.get(path).unwrap()).types.contains_key(raw)
 }
 
@@ -778,6 +778,27 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
 
 fn module_at(l: Loader, file: Int) -> Module { l.modules[file].unwrap() }
 
+// The module whose `pub import` gave `m` the public name `raw`, or None for
+// a name of `m` itself (ADR 0167). `selected` already names the module that
+// declares it, however often it was re-exported.
+fn reexport(m: Module, raw: String) -> Option[String] {
+  if m.types.contains_key(raw) || m.values.contains_key(raw) || m.selected.is_empty() {
+    return None
+  }
+  let mut name = raw
+  for mark in [".", "@"] {
+    if let Some((head, _)) = name.split_once(mark) { name = head }
+  }
+  if m.types.contains_key(name) || !m.program.imports.iter().any(fn(i: ast.Import) { i.visibility == Visibility.Public && i.names.iter().any(fn(n: Name) { n.text == name }) }) {
+    return None
+  }
+  m.selected.get(name)
+}
+
+fn provider(l: Loader, path: String, raw: String) -> String {
+  match l.ids.get(path) { Some(id) => reexport(module_at(l, id), raw).unwrap_or(path), None => path }
+}
+
 // `import m.{Name}` names a declaration that `m` exports (ADR 0167).
 fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
   let m = module_at(l, file)
@@ -790,7 +811,8 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
         return Err(problem("SHK-N002", site, "'" + n.text + "' is imported or declared twice"))
       }
       seen = seen.insert(n.text)
-      let visible = [dep.types.get(n.text), dep.values.get(n.text)]
+      let source = match reexport(dep, n.text) { Some(path) => module_at(l, l.ids.get(path).unwrap()), None => dep }
+      let visible = [source.types.get(n.text), source.values.get(n.text)]
       let vis = comptime.macro_visibility(l.libraries.get(imp.path).unwrap(), n.text)
       if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
@@ -866,6 +888,18 @@ fn only_bundled_modules_import_octets() {
 }
 
 @test
+fn re_exported_names_are_their_declarations() {
+  let geo = ("geo", "module geo\npub struct Point { pub x: Int }\npub fn norm(p: Point) -> Int { p.x }\npub fn other() {}")
+  let shapes = ("shapes", "module shapes\npub import geo.{Point, norm}\nimport geo.{other}")
+  let outer = ("outer", "module outer\npub import shapes.{Point}")
+  assert load([("@", "import shapes.{Point, norm}\nfn f(p: Point) -> Int { norm(p) }"), shapes, geo]).unwrap()[0].selected.get("Point") == Some("geo")
+  assert load([("@", "import outer.{Point}\nfn f(p: Point) -> Int { p.x }"), outer, shapes, geo]).unwrap()[0].selected.get("Point") == Some("geo")
+  assert load([("@", "import shapes\nfn f(p: shapes.Point) -> Int { shapes.norm(p) }"), shapes, geo]).is_ok()
+  let hidden = load([("@", "import shapes.{other}\nfn f() { other() }"), shapes, geo]).unwrap_err()
+  assert hidden.code == "SHK-N001" && hidden.message == "unknown name 'shapes.other'"
+}
+
+@test
 fn folds_imported_constants_in_dependency_order() {
   let base = ("base", "module base\npub const STEP: Int = HIDDEN + 1\nconst HIDDEN: Int = 2\npub const ITEMS: Array[Int] = [STEP, HIDDEN]")
   let config = ("config", "module config\nimport base as b\npub import base.{STEP}\npub const SIZE: Int = comptime { b.ITEMS[0] } * STEP")
@@ -914,7 +948,10 @@ pub fn module_by_path(g: Globals, path: String) -> Option[Int] {
 pub fn origin(g: Globals, m: Int, text: String) -> (Int, String) {
   match text.split_once("::") {
     Some((alias, raw)) => match alias_module(g, m, alias) {
-      Some(dep) => (dep, raw),
+      Some(dep) => match reexport(g.modules[dep], raw) {
+        Some(path) => (module_by_path(g, path).unwrap_or(dep), raw),
+        None => (dep, raw),
+      },
       None => (m, text),
     },
     None => {

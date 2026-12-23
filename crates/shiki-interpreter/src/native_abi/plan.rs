@@ -247,6 +247,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "f64.is_nan"
                         | "f64.text"
                         | "f64.fixed"
+                        | "f64.exp_fixed"
                 ) =>
             {
                 (Kind::Read, args.clone())

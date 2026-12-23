@@ -1,0 +1,6 @@
+// SHK-T001
+// The smallest I8 is -128: the sign belongs to the literal.
+fn main() {
+  let low: I8 = -128i8
+  let b: I8 = -129
+}

@@ -86,7 +86,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
-      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync"].contains(key)
+      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key)
       let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
@@ -392,17 +392,114 @@ fn numeric_type(t: types.Ty) -> Bool {
     types.parts(t).iter().any(numeric_type)
 }
 
-async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } {
-  Ok(await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")?)
+pub async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } {
+  let (shared, basic) = await prelude_parts()?
+  Ok(shared + basic)
+}
+
+async fn prelude_parts() -> Result[(String, String), String] effects { Async, FileSystem } {
+  Ok((await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")? + "\n", await Fs.read_text("\0basic-prelude")?))
+}
+
+// The name that a top-level line of basic.shiki defines, or "".
+fn defined(line: String) -> String {
+  let line = line.strip_prefix("pub ").unwrap_or(line)
+  let rest = match line.strip_prefix("fn ") {
+    Some(rest) => rest,
+    None => line.strip_prefix("struct ").unwrap_or(""),
+  }
+  let mut name = ""
+  for c in rest.chars() {
+    if c == '(' || c == '[' || c == ' ' { break }
+    name += c.to_string()
+  }
+  name
+}
+
+// Whether a source may call the basic function `name` as a method. The first
+// word is the receiver (`array_top_k`), and the lowering may add a suffix to
+// the member (`iter_sum_f64`), so any run of words after the first counts.
+fn mentioned(name: String, sources: Array[(String, String)]) -> Bool {
+  // The lowering calls the first group without a source name, and prefers
+  // the second to a shared function when it exists.
+  if name.starts_with("order_") || name.ends_with("_checked") {
+    return true
+  }
+  if name.starts_with("u64_") {
+    return sources.iter().any(fn(source: (String, String)) { ["u64", "U64", "to_bits"].iter().any(fn(w: String) { source.1.contains(w) }) })
+  }
+  if name == "char_range" {
+    return sources.iter().any(fn(source: (String, String)) { source.1.contains("'..") })
+  }
+  let words = name.split("_")
+  let mut run = ""
+  for i in 1..<words.len() {
+    run = if i == 1 { words[i] } else { run + "_" + words[i] }
+    if sources.iter().any(fn(source: (String, String)) { source.1.contains(run) }) {
+      return true
+    }
+  }
+  false
+}
+
+// Checking all of basic.shiki makes a small build take 1.7 times as long
+// (#657). Keep the functions that the sources mention and those they call.
+// Blanks replace the others, so every offset is that of the whole text.
+pub fn reachable(basic: String, sources: Array[(String, String)]) -> String {
+  let mut names: Array[String] = [""]
+  let mut texts: Array[String] = [""]
+  for line in basic.split("\n") {
+    let name = defined(line)
+    if name != "" {
+      names = names.push(name)
+      texts = texts.push("")
+    }
+    let last = texts.len() - 1
+    texts[last] = texts[last] + line + "\n"
+  }
+  let mut kept: Array[Bool] = []
+  let mut work: Array[Int] = []
+  for i in 0..<names.len() {
+    let keep = i > 0 && mentioned(names[i], sources)
+    kept = kept.push(keep)
+    if keep { work = work.push(i) }
+  }
+  let mut next = 0
+  while next < work.len() {
+    let text = texts[work[next]]
+    next += 1
+    for i in 1..<names.len() {
+      if !kept[i] && text.contains(names[i]) {
+        kept[i] = true
+        work = work.push(i)
+      }
+    }
+  }
+  let mut out: Array[String] = []
+  for i in 0..<names.len() {
+    let lines = texts[i].split("\n").len() - 1
+    out = out.push(if kept[i] { texts[i] } else { " ".repeat(texts[i].byte_len() - lines) + "\n".repeat(lines) })
+  }
+  out.join("")
+}
+
+// Run `attempt` with the reachable prelude. If it still lacks a function,
+// which an implicit call in the source can cause, use the whole prelude.
+fn linked[T](prelude: (String, String), sources: Array[(String, String)], attempt: fn(Array[(String, String)]) -> Result[T, resolve.Problem]) -> Result[T, resolve.Problem] {
+  match attempt(sources.push(("<prelude>", prelude.0 + reachable(prelude.1, sources)))) {
+    Err(d) if needs_prelude(d) => attempt(sources.push(("<prelude>", prelude.0 + prelude.1))),
+    result => result,
+  }
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core prelude ") || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
-}
-
-// Only the Wasm targets lower a queue to the prelude's (see shapes.lower).
-pub fn needs_wasm_prelude(d: resolve.Problem) -> Bool {
-  needs_prelude(d) || d.code == "SHK-B001" && d.message.starts_with("unsupported Core Deque[")
+  // A program that needs no prelude is rejected with one of these. Try it
+  // again with the prelude, which then either lowers or explains the reason.
+  let prefixes = ["prelude ", "BinaryHeap", "Deque", "Map", "Set", "Iterator[", "method ", "call Array.", "call Map", "call Set", "call SortedMap", "call SortedSet", "call Deque", "call BinaryHeap", "call Int.", "**", "fixed ", "format specifier", "Complex["]
+  d.code == "SHK-B001" && match d.message.strip_prefix("unsupported Core ") {
+    Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }),
+    None => false,
+  }
 }
 
 fn position(text: String, offset: Int) -> (Int, Int) {
@@ -974,8 +1071,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     None => false,
   }
   let initial = if numeric {
-    let lib = ("<prelude>", await full_prelude()?)
-    Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
+    let (shared, basic) = await prelude_parts()?
+    Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
     let lib = ("<prelude>", await Fs.read_text("\0parallel-prelude")?)
     Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
@@ -1002,8 +1099,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await full_prelude()?)
-          match core_js.configured(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, trace_files, disabled) {
+          let prelude = await prelude_parts()?
+          let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
+          match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.configured(sources, files, file, lines, trace_files, disabled) }) {
             Ok(value) => value,
             Err(e) => {
               if await handoff("generate", e, pkg) {
@@ -1026,9 +1124,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let generated = wasmgc.generate_checked(checked.unwrap(), wasi, if wasi { initial.files } else { [] }, trace_files, disabled, backend == "wasm")
       let bytes = match generated {
         Ok(value) => value,
-        Err(d) if needs_wasm_prelude(d) => {
-          let prelude = ("<prelude>", await full_prelude()?)
-          let retry = wasmgc.generate_mode(pkg.sources.push(prelude), wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled, backend == "wasm")
+        Err(d) if needs_prelude(d) => {
+          let prelude = await prelude_parts()?
+          let files = if wasi { pkg.files.push(("<prelude>", prelude.0 + prelude.1)) } else { [] }
+          let browser = backend == "wasm"
+          let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { wasmgc.generate_mode(sources, wasi, files, trace_files, disabled, browser) })
           match retry {
             Ok(value) => value,
             Err(e) => {
@@ -1070,10 +1170,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     } else { match if backend == "native" || backend == "jit" || device { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
       Ok(p) => Ok(p),
       Err(d) if needs_prelude(d) => {
-        let prelude = await full_prelude()?
-        files = pkg.files.push(("<prelude>", prelude))
-        let sources = pkg.sources.push(("<prelude>", prelude))
-        if backend == "native" || backend == "jit" || device { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) }
+        let prelude = await prelude_parts()?
+        files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
+        let direct = backend == "native" || backend == "jit" || device
+        linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { if direct { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) } })
       },
       Err(d) => Err(d),
     }
@@ -1211,4 +1311,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let handed = await link.build_or_handoff(request, options, !bootstrap)?
   if !handed && cached == "" { await incremental.write(key, request) }
   Ok(())
+}
+
+@test
+fn links_the_reachable_basic_functions() {
+  let basic = "// é\npub fn order_of(a: Int) -> Int { a }\n\npub fn array_top_k(n: Int) -> Int { best(n) }\n\nfn best(n: Int) -> Int {\n  n\n}\n\npub fn iter_sum_int(n: Int) -> Int { n }\n\npub fn array_swap_checked(n: Int) -> Int { n }\n\nstruct Unused { x: Int }\n"
+  let kept = fn(source: String) {
+    let text = reachable(basic, [("@", source)])
+    // The offsets are those of the whole text.
+    assert text.byte_len() == basic.byte_len() + 1
+    assert text.split("\n").len() == basic.split("\n").len() + 1
+    ["order_of", "array_top_k", "best", "iter_sum_int", "array_swap_checked", "Unused"].iter().filter(fn(name: String) { text.contains(name) }).collect()
+  }
+  assert kept("fn main() { }") == ["order_of", "array_swap_checked"]
+  assert kept("fn main() { xs.top_k(1) }") == ["order_of", "array_top_k", "best", "array_swap_checked"]
+  assert kept("fn main() { xs.iter().sum() }") == ["order_of", "iter_sum_int", "array_swap_checked"]
 }

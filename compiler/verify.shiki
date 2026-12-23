@@ -1415,12 +1415,15 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
   }
 }
 
-fn rest_ty(sig: ir.Signature) -> ir.Ty {
+// The type without the receiver, with the row of `declared` when `sig`
+// performs a part of it.
+fn rest_ty(sig: ir.Signature, declared: ir.Effects) -> ir.Ty {
   let mut params: Array[ir.Ty] = []
   for i in 1..<sig.params.len() {
     params = params.push(sig.params[i].ty)
   }
-  ir.Ty.Function(params, sig.result, sig.row)
+  let part = sig.row.tail == declared.tail && ir.ascending(sig.row.operations).iter().all(fn(op: Int) { declared.operations.contains(op) })
+  ir.Ty.Function(params, sig.result, if part { declared } else { sig.row })
 }
 
 // `methods` implements, in order, every declaration of the result's trait
@@ -1469,7 +1472,7 @@ fn check_make_dyn(c: Check, b: Int, position: Int, value: Int, methods: Array[In
       },
       None => {},
     }
-    out = out.concat(same(r, rest_ty(decl.signature), rest_ty(imp.signature)))
+    out = out.concat(same(r, rest_ty(decl.signature, decl.signature.row), rest_ty(imp.signature, decl.signature.row)))
   }
   out
 }

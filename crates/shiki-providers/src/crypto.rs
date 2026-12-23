@@ -3,7 +3,7 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -32,6 +32,20 @@ fn mac<M: Mac + KeyInit>(key: &[u8], msg: &[u8], tag: Option<(&[u8], usize)>) ->
         }
         None => h.finalize().into_bytes().to_vec(),
     })
+}
+
+/// As `canonical_point` of the interpreter's `standard/crypto_portable.rs`.
+fn canonical_point(bytes: &[u8; 32]) -> bool {
+    let negative = bytes[31] & 0x80 != 0;
+    let top = bytes[31] & 0x7f;
+    let full = top == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff);
+    if full && bytes[0] >= 0xed {
+        return false;
+    }
+    // y = 1 or y = p - 1 gives x = 0, which has no negative form.
+    let one = bytes[0] == 1 && top == 0 && bytes[1..31].iter().all(|&b| b == 0);
+    let minus_one = full && bytes[0] == 0xec;
+    !(negative && (one || minus_one))
 }
 
 pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
@@ -68,6 +82,16 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
             let mut out = vec![0; 32];
             pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, rounds, &mut out);
             Some(out)
+        }
+        ("pbkdf2_sha256_verify", [password, salt, rounds, digest]) => {
+            let mut derived = run("pbkdf2_sha256", &[password, salt, rounds])?;
+            // Compare in constant time, then clear the derived key.
+            let mut difference = u8::from(derived.len() != digest.len());
+            for (x, y) in derived.iter().zip(*digest) {
+                difference |= x ^ y;
+            }
+            zeroize::Zeroize::zeroize(&mut derived);
+            Some(vec![(std::hint::black_box(difference) == 0) as u8])
         }
         ("aes256gcm_seal" | "aes256gcm_open", [key, nonce, aad, msg]) if nonce.len() == 12 => {
             let max = if op == "aes256gcm_seal" {
@@ -120,6 +144,18 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
                 k.to_edwards().compress().as_bytes() == k.as_bytes()
                     && k.verify_strict(msg, &signature).is_ok()
             });
+            Some(vec![valid as u8])
+        }
+        // The rule of std.crypto on every target (ADR 0182): small-order points
+        // are accepted, non-canonical public keys are not.
+        ("ed25519_verify_portable", [pk, msg, sig]) => {
+            if msg.len() > INPUT_LIMIT {
+                return None;
+            }
+            let signature = Signature::from_slice(sig).ok()?;
+            let pk: [u8; 32] = (*pk).try_into().ok()?;
+            let valid = canonical_point(&pk)
+                && VerifyingKey::from_bytes(&pk).is_ok_and(|k| k.verify(msg, &signature).is_ok());
             Some(vec![valid as u8])
         }
         ("rs256_sign" | "rs256_verify" | "es256_sign" | "es256_verify", args) => {
@@ -204,4 +240,26 @@ fn input_bounds_match_standard_crypto() {
     );
     assert!(run("es256_sign", &[&scalar, &over]).is_none());
     assert!(run("es256_sign", &[&[0u8; 31], &max]).is_none());
+}
+
+#[test]
+fn portable_verification_accepts_small_order_points() {
+    let identity = [&[1u8][..], &[0; 31]].concat();
+    let negative = [&[1u8][..], &[0; 30], &[128]].concat();
+    let sig = [&identity[..], &[0; 32]].concat();
+    let check = |op, pk: &[u8]| run(op, &[pk, b"", &sig]);
+    assert_eq!(check("ed25519_verify_portable", &identity), Some(vec![1]));
+    assert_eq!(check("ed25519_verify_portable", &negative), Some(vec![0]));
+    assert_eq!(check("ed25519_verify", &identity), Some(vec![0]));
+}
+
+#[test]
+fn verify_password_digest() {
+    let args: [&[u8]; 3] = [b"password", b"salt", b"2"];
+    let mut digest = run("pbkdf2_sha256", &args).unwrap();
+    let check = |d: &[u8]| run("pbkdf2_sha256_verify", &[args[0], args[1], args[2], d]);
+    assert_eq!(check(&digest), Some(vec![1]));
+    assert_eq!(check(&digest[1..]), Some(vec![0]));
+    digest[31] ^= 1;
+    assert_eq!(check(&digest), Some(vec![0]));
 }

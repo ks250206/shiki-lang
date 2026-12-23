@@ -46,8 +46,8 @@ fn indices(v: &V, max: usize) -> Data<Vec<usize>> {
             }
         }
         _ => {
-            for x in xs.iter() {
-                out.push(index(x)?);
+            for i in 0..xs.len() {
+                out.push(index(&xs.item(i))?);
             }
         }
     }
@@ -68,8 +68,8 @@ fn values(v: &V, max: usize) -> Data<Vec<f64>> {
             }
         }
         _ => {
-            for x in xs.iter() {
-                out.push(number(x)?);
+            for i in 0..xs.len() {
+                out.push(number(&xs.item(i))?);
             }
         }
     }

@@ -1,0 +1,87 @@
+// Two impls of a generic trait can have the same Core shape: Int and U8 are
+// both carried as machine integers. The source types select the impl.
+@derive(Eq)
+struct P { n: Int }
+
+trait Conv[T] { fn conv(self: Self) -> T }
+impl Conv[Int] for P { fn conv(self: Self) -> Int { 300 } }
+impl Conv[U8] for P { fn conv(self: Self) -> U8 { 7u8 } }
+
+fn wide[T: Conv[Int]](x: T) -> Int { x.conv() }
+fn small[T: Conv[U8]](x: T) -> U8 { x.conv() }
+
+trait Put[T] { fn put(self: Self, v: T) -> String }
+impl Put[Int] for P { fn put(self: P, v: Int) -> String { "Int" } }
+impl Put[U8] for P { fn put(self: P, v: U8) -> String { "U8" } }
+
+fn put_int[T: Put[Int]](x: T) -> String { x.put(1) }
+fn put_u8[T: Put[U8]](x: T) -> String { x.put(1u8) }
+
+// The impl decides, not the bound of the caller.
+trait Two { fn go(self: Self) -> Int }
+impl Two for P {
+  fn go(self: P) -> Int {
+    let a: Int = self.conv()
+    let b: U8 = self.conv()
+    a * 1000 + Int.from(b)
+  }
+}
+fn both[T: Conv[U8] + Two](x: T) -> Int { Int.from(x.conv()) + x.go() }
+
+struct Holder[T] { v: T }
+trait Name[T] { fn name(self: Self) -> T }
+impl[T] Name[Int] for Holder[T] { fn name(self: Holder[T]) -> Int { 1 } }
+impl[T] Name[U8] for Holder[T] { fn name(self: Holder[T]) -> U8 { 2u8 } }
+
+trait Tagged[T] { fn tagged[A](self: Self, a: A) -> T }
+impl Tagged[Int] for P { fn tagged[A](self: P, a: A) -> Int { 300 } }
+impl Tagged[U8] for P { fn tagged[A](self: P, a: A) -> U8 { 7u8 } }
+fn tag[T: Tagged[U8]](x: T) -> U8 { x.tagged("s") }
+
+impl Mul[Int] for P {
+  type Output = P
+  fn mul(self: P, o: Int) -> P { P { n: self.n * o } }
+}
+impl Mul[U8] for P {
+  type Output = P
+  fn mul(self: P, o: U8) -> P { P { n: 0 - self.n } }
+}
+impl Mul[P] for Int {
+  type Output = P
+  fn mul(self: Int, o: P) -> P { P { n: self + o.n } }
+}
+impl Mul[P] for U8 {
+  type Output = P
+  fn mul(self: U8, o: P) -> P { P { n: 77 } }
+}
+
+struct Failure { n: Int }
+impl From[Int] for Failure { fn from(n: Int) -> Failure { Failure { n } } }
+impl From[U8] for Failure { fn from(n: U8) -> Failure { Failure { n: 1000 } } }
+fn lift_int(v: Result[Int, Int]) -> Result[Int, Failure] { Ok(v?) }
+fn lift_u8(v: Result[Int, U8]) -> Result[Int, Failure] { Ok(v?) }
+
+impl From[P] for Int { fn from(p: P) -> Int { p.n } }
+impl From[P] for U8 { fn from(p: P) -> U8 { 9u8 } }
+
+fn main() effects { Console } {
+  let p = P { n: 3 }
+  let a: Int = p.conv()
+  let b: U8 = p.conv()
+  println((a, b))
+  println((wide(p), small(p), both(p)))
+  println((put_int(p), put_u8(p)))
+  let h = Holder { v: "s" }
+  let c: Int = h.name()
+  let d: U8 = h.name()
+  println((c, d, small(Holder { v: p }.v)))
+  let e: Int = p.tagged(1)
+  let f: U8 = p.tagged(1)
+  println((e, f, tag(p)))
+  println(((p * 2).n, (p * 2u8).n, (2 * p).n, (2u8 * p).n))
+  println((lift_int(Err(1)).unwrap_err().n, lift_u8(Err(1u8)).unwrap_err().n))
+  println((Failure.from(5).n, Failure.from(5u8).n))
+  let i: Int = p.into()
+  let j: U8 = p.into()
+  println((i, j))
+}

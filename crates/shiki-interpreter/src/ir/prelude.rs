@@ -34,3 +34,7 @@ pub fn name(t: &str) -> String {
 
 /// Shared functions for the numeric method bridge (ADR 0343).
 pub const COMPLEX: &str = include_str!("complex.shiki");
+
+/// Basic operations for native programs (#657). Linked after [`SOURCE`]
+/// and [`COMPLEX`] by the self-hosted frontend only.
+pub const BASIC: &str = include_str!("basic.shiki");

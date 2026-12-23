@@ -1,0 +1,11 @@
+// SHK-T001
+enum E {
+  A(U8),
+  B(I8),
+}
+fn f(v: E) -> U8 {
+  match v {
+    A(x) | B(x) => x,
+  }
+}
+fn main() {}

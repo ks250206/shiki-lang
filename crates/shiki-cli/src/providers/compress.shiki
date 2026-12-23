@@ -1,25 +1,60 @@
 module std.compress
 import std.wire
+import std.bytes
+
+// A provider call only succeeds or fails. The first byte of these results
+// tells why, so the messages are those of the evaluator.
+fn check_size(size: Int, max_bytes: Int) -> Result[Unit, String] {
+  if size > 16777216 { Err("byte limit exceeded") } else if max_bytes < 0 { Err("invalid decompression limit") } else if max_bytes == 0 || max_bytes > 16777216 { Err("decompression limit out of range") } else { Ok(()) }
+}
+
+fn reason(code: Int) -> String {
+  match code {
+    1 => "decompressed data exceeds limit",
+    2 => "trailing compressed data",
+    _ => "invalid compressed data",
+  }
+}
+
+fn unpacked(op: String, data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] {
+  if data.len() <= 16777216 {
+    for b in data {
+      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    }
+  }
+  check_size(data.len(), max_bytes)?
+  let out = wire.call("compress", op + "_decompress_checked", [data, wire.utf8(max_bytes.to_string())])?
+  if out[0] == 0 { Ok(out.view(1, out.len()).to_array()) } else { Err(reason(out[0])) }
+}
+
+fn unpacked_bytes(op: String, data: Bytes, max_bytes: Int) -> Result[Bytes, String] {
+  check_size(data.len(), max_bytes)?
+  let out = wire.call_bytes("compress", op + "_decompress_checked", [data, Bytes.from_utf8(max_bytes.to_string())])?
+  if out.at(0) == 0 { out.slice(1, out.len()) } else { Err(reason(out.at(0))) }
+}
 
 pub fn gzip_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "gzip_compress", [data]) }
-pub fn gzip_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { wire.call("compress", "gzip_decompress", [data, wire.utf8(max_bytes.to_string())]) }
+pub fn gzip_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { unpacked("gzip", data, max_bytes) }
 pub fn gzip_decompress(data: Array[Int]) -> Result[Array[Int], String] { gzip_decompress_limit(data, 65536) }
 pub fn zstd_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "zstd_compress", [data]) }
-pub fn zstd_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { wire.call("compress", "zstd_decompress", [data, wire.utf8(max_bytes.to_string())]) }
+pub fn zstd_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { unpacked("zstd", data, max_bytes) }
 pub fn zstd_decompress(data: Array[Int]) -> Result[Array[Int], String] { zstd_decompress_limit(data, 65536) }
 pub fn zlib_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "zlib_compress", [data]) }
-pub fn zlib_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { wire.call("compress", "zlib_decompress", [data, wire.utf8(max_bytes.to_string())]) }
+pub fn zlib_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { unpacked("zlib", data, max_bytes) }
 pub fn zlib_decompress(data: Array[Int]) -> Result[Array[Int], String] { zlib_decompress_limit(data, 65536) }
 pub fn deflate_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "deflate_compress", [data]) }
-pub fn deflate_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { wire.call("compress", "deflate_decompress", [data, wire.utf8(max_bytes.to_string())]) }
+pub fn deflate_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { unpacked("deflate", data, max_bytes) }
 pub fn deflate_decompress(data: Array[Int]) -> Result[Array[Int], String] { deflate_decompress_limit(data, 65536) }
+
+pub fn gzip_text(text: String) -> Result[Array[Int], String] { gzip_compress(wire.utf8(text)) }
+pub fn gunzip_text(data: Array[Int]) -> Result[String, String] { bytes.from_utf8(gzip_decompress(data)?) }
 
 pub fn gzip_bytes(data: Bytes) -> Result[Bytes, String] {
   wire.call_bytes("compress", "gzip_compress", [data])
 }
 
 pub fn gunzip_bytes_limit(data: Bytes, max_bytes: Int) -> Result[Bytes, String] {
-  wire.call_bytes("compress", "gzip_decompress", [data, Bytes.from_utf8(max_bytes.to_string())])
+  unpacked_bytes("gzip", data, max_bytes)
 }
 
 pub fn gunzip_bytes(data: Bytes) -> Result[Bytes, String] { gunzip_bytes_limit(data, 65536) }
@@ -29,7 +64,7 @@ pub fn zstd_bytes(data: Bytes) -> Result[Bytes, String] {
 }
 
 pub fn unzstd_bytes_limit(data: Bytes, max_bytes: Int) -> Result[Bytes, String] {
-  wire.call_bytes("compress", "zstd_decompress", [data, Bytes.from_utf8(max_bytes.to_string())])
+  unpacked_bytes("zstd", data, max_bytes)
 }
 
 pub fn unzstd_bytes(data: Bytes) -> Result[Bytes, String] { unzstd_bytes_limit(data, 65536) }
@@ -39,7 +74,7 @@ pub fn zlib_bytes(data: Bytes) -> Result[Bytes, String] {
 }
 
 pub fn unzlib_bytes_limit(data: Bytes, max_bytes: Int) -> Result[Bytes, String] {
-  wire.call_bytes("compress", "zlib_decompress", [data, Bytes.from_utf8(max_bytes.to_string())])
+  unpacked_bytes("zlib", data, max_bytes)
 }
 
 pub fn unzlib_bytes(data: Bytes) -> Result[Bytes, String] { unzlib_bytes_limit(data, 65536) }
@@ -49,7 +84,7 @@ pub fn deflate_bytes(data: Bytes) -> Result[Bytes, String] {
 }
 
 pub fn inflate_bytes_limit(data: Bytes, max_bytes: Int) -> Result[Bytes, String] {
-  wire.call_bytes("compress", "deflate_decompress", [data, Bytes.from_utf8(max_bytes.to_string())])
+  unpacked_bytes("deflate", data, max_bytes)
 }
 
 pub fn inflate_bytes(data: Bytes) -> Result[Bytes, String] { inflate_bytes_limit(data, 65536) }

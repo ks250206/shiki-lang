@@ -1,0 +1,11 @@
+// SHK-M004
+enum E {
+  A(Int, Int),
+  B(Int),
+}
+fn f(v: E) -> Int {
+  match v {
+    B(x) | A(x, y) => x,
+  }
+}
+fn main() {}

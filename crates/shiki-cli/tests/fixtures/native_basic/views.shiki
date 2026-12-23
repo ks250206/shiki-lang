@@ -1,0 +1,42 @@
+// Slice and StrView: empty views, struct and String elements, and views that
+// outlive an update of the value they came from.
+struct Item { name: String, n: Int }
+
+fn words(text: String) -> Array[StrView] { text.as_view().trim().split(" ") }
+
+fn main() effects { Console } {
+  let mut items = [Item { name: "a", n: 1 }, Item { name: "b", n: 2 }, Item { name: "c", n: 3 }]
+  let tail = items.view(1, 3)
+  items[1] = Item { name: "changed", n: 20 }
+  items = items.push(Item { name: "d", n: 4 })
+  println(tail.first())
+  println(tail.last())
+  println((tail.len(), tail.get(2) == None, tail[0].name, items[1].name))
+  println(tail.contains(Item { name: "b", n: 2 }))
+  println(tail.index_of(Item { name: "c", n: 3 }))
+  println(tail.iter().map(fn(i: Item) { i.n }).sum())
+  let mut total = 0
+  for item in tail { total += item.n }
+  println(total)
+
+  let empty = [1, 2, 3].view(1, 1)
+  println((empty, empty.is_empty(), empty.first(), empty.last(), empty.contains(2), empty.iter().sum()))
+  println(empty.split_at(0))
+  println([1, 2, 3].as_slice().split_at(3))
+  println([1, 2, 3].as_slice().starts_with(empty))
+
+  let mut text = "  alpha beta  gamma "
+  let view = text.as_view().trim()
+  text += "delta"
+  println(view)
+  println((view.len(), view.byte_len(), view.find("beta"), view.find('z'), view.rfind("a")))
+  println((view.starts_with("alpha"), view.ends_with(view.view(12, 17)), view.contains('m')))
+  println((view.strip_prefix("alpha "), view.strip_suffix("x"), view.split_once("  "), view.rsplit_once(" ")))
+  println((words(" x yy é "), words("")))
+  println(("".as_view().is_empty(), "".as_view().split_whitespace(), "a\nb\n".as_view().lines()))
+  println(("-12".as_view().to_int(), "".as_view().to_int(), "1e3".as_view().to_f64()))
+  let mut marks = 0
+  for c in "a-b-c".as_view() { if c == '-' { marks += 1 } }
+  println(marks)
+  println(view.chars().rev().take(3).collect())
+}

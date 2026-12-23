@@ -19,6 +19,7 @@ import moves
 import resolve
 import signatures
 import suggest
+import template
 import resolve.{Loc, Problem, Globals, FnSig}
 
 pub struct Local { pub name: String, pub ty: Ty, pub mutable: Bool, pub decl: Loc }
@@ -190,6 +191,11 @@ fn fixed_payload(st: St, t: Ty) -> Bool {
   }
 }
 
+// `x.into()` in tail position needs the type of the block around it.
+fn converted_target(st: St, t: Ty) -> Bool {
+  st.g.has_impls && match follow(st, t) { Ty.TyNamed(q, _) => st.g.records.contains_key(q) && resolve.interfaces(st.g, q).contains("From"), _ => false }
+}
+
 fn literal_target(st: St, t: Ty) -> Bool {
   match follow(st, t) {
     Ty.TyFixed(_) => true,
@@ -222,7 +228,7 @@ fn enum_collection(st: St, t: Ty) -> Bool {
 }
 
 fn set_hint(st: St, expected: Ty) -> St {
-  let keep = tensor.sized(expected) || mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected)
+  let keep = tensor.sized(expected) || mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected) || converted_target(st, expected)
   St { hint: if keep { Some(res(st, expected)) } else { None }, ..st }
 }
 
@@ -231,7 +237,7 @@ fn with_hint(st: St, hint: Option[Ty]) -> St { St { hint, ..st } }
 // ------------------------------------------------------------ checking
 
 pub fn expect(st: St, id: Int, expected: Ty) -> Out {
-  let st = match kind_of(st, id) { Some(ExprKind.Method(_)) if st.g.has_traits => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
+  let st = match kind_of(st, id) { Some(ExprKind.Method(n)) if st.g.has_traits || n.text == "into" => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
   let (st, actual) = expr(st, id)?
   if actual != Ty.TyNever {
     let st = match unify_at(st, expected, actual, st.arena[id].span) {
@@ -245,7 +251,7 @@ pub fn expect(st: St, id: Int, expected: Ty) -> Out {
 
 // Infer an argument, letting the parameter steer literals and closures.
 fn hinted(st: St, id: Int, expected: Ty) -> Out {
-  let st = match kind_of(st, id) { Some(ExprKind.Method(_)) if st.g.has_traits => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
+  let st = match kind_of(st, id) { Some(ExprKind.Method(n)) if st.g.has_traits || n.text == "into" => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
   expr(st, id)
 }
 
@@ -922,7 +928,11 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
       Ok((st, t))
     },
     ExprKind.Unit => Ok((st, Ty.TyUnit)),
-    ExprKind.Lit(v) => Ok((st, literal(v, hint))),
+    ExprKind.Lit(v) => {
+      let t = literal(v, hint)
+      in_range(st, v, t, e.span)?
+      Ok((st, t))
+    },
     ExprKind.Var(n) => var(st, e, n, hint),
     ExprKind.Call(n) => call(st, e, n, c, hint),
     ExprKind.Method(n) => method_with(st, e, n, c[0], c[1..<c.len()], hint, None),
@@ -986,6 +996,42 @@ fn literal(v: lexer.Literal, hint: Option[Ty]) -> Ty {
     lexer.Literal.Bool(_) => Ty.TyBool,
   }
 }
+
+// An unsuffixed literal takes the expected width only where it fits.
+fn in_range(st: St, v: lexer.Literal, t: Ty, s: Span) -> Result[Unit, Problem] {
+  if let Ty.TyFixed(w) = t {
+    if let lexer.Literal.Int(n) = v {
+      let (min, max) = width_bounds(w)
+      if below(n.to_string(), min) || below(max, n.to_string()) {
+        return Err(fail(st, s, "SHK-T001", "integer literal " + n.to_string() + " is out of range for " + w + " (" + min + "..=" + max + ")"))
+      }
+    }
+  }
+  Ok(())
+}
+
+fn width_bounds(w: String) -> (String, String) { (width_bound(w, "MIN"), width_bound(w, "MAX")) }
+
+fn width_bound(w: String, member: String) -> String {
+  match lexer.fixed_bound(w, member) {
+    Some(lexer.Literal.Fixed(_, text)) => text,
+    _ => "0",
+  }
+}
+
+// Compare two decimal integers of any size, without leading zeros.
+fn below(a: String, b: String) -> Bool {
+  let negative = a.starts_with("-")
+  if negative != b.starts_with("-") {
+    return negative
+  }
+  if negative {
+    return smaller(b, a)
+  }
+  smaller(a, b)
+}
+
+fn smaller(a: String, b: String) -> Bool { a.len() < b.len() || a.len() == b.len() && a < b }
 
 fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
   // `.Pending` (#447).
@@ -1985,6 +2031,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let (st, first) = expect(st, args[0], Ty.TyString)?
     let mut st = st
     let mut diverges = first == Ty.TyNever
+    let mut classes: Array[template.Class] = []
     for a in args[1..<args.len()] {
       let (next, t) = expr(st, a)?
       st = next
@@ -2019,7 +2066,12 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
         }
       }
       slot += 1
+      classes = classes.push(format_class(t))
       diverges = diverges || t == Ty.TyNever
+    }
+    match kind_of(st, args[0]) {
+      Some(ExprKind.Lit(lexer.Literal.Text(text))) if n.text == "format" => check_template(st, text, args, classes)?,
+      _ => (),
     }
     return Ok((st, if diverges { Ty.TyNever } else { Ty.TyString }))
   }
@@ -2315,6 +2367,10 @@ fn guarded_method(st: St, t: Ty, name: String) -> Option[Ty] {
     Ty.TyIter(item) => if (name == "min" || name == "max") && (sortable(st, item) || candidates(st, item).contains("Ord")) { Some(types.function([], Ty.TyOption(item))) } else { None },
     Ty.TyOption(inner) => match inner {
       Ty.TyOption(_) => if name == "flatten" { Some(types.function([], inner)) } else { None },
+      _ => None,
+    },
+    Ty.TyResult(inner, e) => match inner {
+      Ty.TyResult(_, nested) => if name == "flatten" && nested == e { Some(types.function([], inner)) } else { None },
       _ => None,
     },
     _ => None,
@@ -2708,7 +2764,7 @@ fn shadowed_member(st: St, e: Expr, owner: Name, member: Name, args: Option[Arra
   }
 }
 
-fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
+pub fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
   all_bounds(proto.generics, proto.bounds)
 }
 
@@ -2720,7 +2776,7 @@ fn all_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Arr
   out.concat(extra)
 }
 
-fn trait_owner(t: Ty) -> String {
+pub fn trait_owner(t: Ty) -> String {
   match t {
     Ty.TyNamed(q, _) => q, Ty.TyArray(_) => "Array", Ty.TyOption(_) => "Option", Ty.TyResult(_, _) => "Result", Ty.TyMap(_, _) => "Map", Ty.TySet(_) => "Set", _ => types.show(t),
   }
@@ -2913,6 +2969,23 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
   types.parts(t).iter().all(fn(x: Ty) { transferable(st, x, marker, seen, template) })
 }
 
+// The methods that Ord, Eq and Hash provide (`types::traits::standard`). A
+// built-in type implements those traits without an impl.
+fn provided(st: St, t: Ty, name: String) -> Option[Ty] {
+  let required = match name { "cmp" | "min" | "max" | "clamp" => "Ord", "eq" | "ne" => "Eq", "hash" => "Hash", _ => "" }
+  let known = match t { Ty.TyVar(_) | Ty.TyNever => false, _ => true }
+  if required == "" || !known || !implemented(st, t, required) {
+    return None
+  }
+  Some(match name {
+    "cmp" => types.function([t], Ty.TyInt),
+    "min" | "max" => types.function([t], t),
+    "clamp" => types.function([t, t], t),
+    "hash" => types.function([], Ty.TyInt),
+    _ => types.function([t], Ty.TyBool),
+  })
+}
+
 fn implemented(st: St, t: Ty, name: String) -> Bool {
   if candidates(st, t).contains(name) {
     let q = trait_owner(t)
@@ -2973,6 +3046,7 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyNamed("Quantity", _) | Ty.TyNamed("Complex", _) => comparable,
     Ty.TyNamed("Tensor", _) => name == "Display",
     Ty.TyNamed(q, args) if tensor.sized(t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
+    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
     Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
     Ty.TyNamed(q, _) if ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q) => comparable,
     Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, name),
@@ -3453,6 +3527,11 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   if !inherent && st.g.has_traits && best_builtin(st, t, n.text) == None && guarded_method(st, t, n.text) == None && !(n.text == "slice" && t == Ty.TyString) {
     match trait_method(st, e, n, t, args, None, hint)? { Some(found) => return Ok(found), None => () }
   }
+  if !inherent && best_builtin(st, t, n.text) == None {
+    if let Some(sig) = provided(st, t, n.text) {
+      return apply(st, n, sig, args, true)
+    }
+  }
   if !inherent && ["grad", "value_and_grad", "hvp"].contains(n.text) {
     match tensor.gradient(st.g, st.m, t, n.text) {
       Ok(Some(sig)) => return apply(st, n, sig, args, true),
@@ -3687,6 +3766,23 @@ fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
   Ok((st, if diverges { Ty.TyNever } else { Ty.TyArray(res(st, element)) }))
 }
 
+// The result of an operator on two std.exact numbers (ADR 0086), or None for
+// the ordinary rules. BigFloat has no operators.
+fn exact_operator(st: St, op: String, t: Ty, at: Span) -> Result[Option[Ty], Problem] {
+  let kind = match t { Ty.TyNamed(q, args) if args.is_empty() => q.strip_prefix("std.exact.").unwrap_or(""), _ => "" }
+  if !["BigInt", "Rational", "Decimal"].contains(kind) {
+    return Ok(None)
+  }
+  match op {
+    "+" | "-" | "*" => Ok(Some(t)),
+    "<" | "<=" | ">" | ">=" => Ok(Some(Ty.TyBool)),
+    "/" if kind != "Decimal" => Ok(Some(t)),
+    "%" if kind == "BigInt" => Ok(Some(t)),
+    "/" | "%" if kind == "Decimal" => Err(fail(st, at, "SHK-T001", "operator '" + op + "' needs an explicit scale and rounding for std.exact.Decimal; use div(other, scale, rounding)")),
+    _ => Ok(None),
+  }
+}
+
 fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   if op == "!" {
     let (st, t) = expect(st, v, Ty.TyBool)?
@@ -3735,7 +3831,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     Ty.TyFixed(w) => w.starts_with("I"),
     Ty.TyNever => true,
     Ty.TyVar(_) => op == "-",
-    Ty.TyNamed(_, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf) || types.exact_operator(t, "-"),
+    Ty.TyNamed(q, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf) || ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q),
     _ => false,
   }
   if !negatable && candidates(st, t).contains("Neg") {
@@ -4533,13 +4629,13 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
   if t == Ty.TyNever {
     return Ok((st, t))
   }
+  if let Some(result) = exact_operator(st, op, t, st.arena[right].span)? {
+    return Ok((st, if diverges { Ty.TyNever } else { result }))
+  }
   let integer = match t {
     Ty.TyInt => true,
     Ty.TyFixed(_) => true,
     _ => false,
-  }
-  if types.exact_operator(t, op) {
-    return Ok((st, if diverges { Ty.TyNever } else if ["<", "<=", ">", ">="].contains(op) { Ty.TyBool } else { t }))
   }
   if operator_name(op) != "" && candidates(st, t).contains(operator_name(op)) {
     let result = match t { Ty.TyParam(_) => projection(st, t, interface, "Output")?, _ => t }
@@ -5094,15 +5190,138 @@ fn pattern_of(st: St, id: Int) -> Pattern {
   }
 }
 
+fn format_class(t: Ty) -> template.Class {
+  match t {
+    Ty.TyInt => template.Class.Integer,
+    Ty.TyFixed(_) => template.Class.Integer,
+    Ty.TyF64 => template.Class.Float,
+    Ty.TyNarrow(_) => template.Class.Float,
+    Ty.TyNever => template.Class.Unknown,
+    _ => template.Class.Other,
+  }
+}
+
+// A literal `format` template must parse, use every argument, and give
+// each field a value it can render: the runtime would report SHK-R007.
+fn check_template(st: St, text: String, args: Array[Int], classes: Array[template.Class]) -> Result[Unit, Problem] {
+  let at = st.arena[args[0]].span
+  let pieces = match template.parse(text) {
+    Some(pieces) => pieces,
+    None => return Err(fail(st, at, "SHK-T001", "invalid format template; a field is {}, {0}, {name} or {:spec}, and braces are written {{ and }}")),
+  }
+  let count = classes.len()
+  if !template.uses_all(pieces, count) {
+    let mut fields = 0
+    let mut highest = 0
+    for piece in pieces {
+      if let template.Piece.Field(i, _, _) = piece {
+        fields += 1
+        highest = highest.max(i + 1)
+      }
+    }
+    return Err(fail(st, at, "SHK-T002", if highest > count {
+      "format template needs " + highest.to_string() + " argument(s), found " + count.to_string()
+    } else {
+      "format template has " + fields.to_string() + " field(s) but not every one of the " + count.to_string() + " argument(s) is used"
+    }))
+  }
+  // `{:1$}` and `{:.2$}` take the width or precision from an integer.
+  for piece in pieces {
+    if let template.Piece.Field(_, _, spec) = piece {
+      for i in [spec.width_arg, spec.precision_arg] {
+        if i >= 0 && classes[i] != template.Class.Integer && classes[i] != template.Class.Unknown {
+          return Err(fail(st, st.arena[args[i + 1]].span, "SHK-T001", "a width or precision argument (`N$`) must be an integer"))
+        }
+      }
+    }
+  }
+  for piece in pieces {
+    if let template.Piece.Field(i, _, spec) = piece {
+      if !template.accepts(spec, classes[i]) {
+        return Err(fail(st, st.arena[args[i + 1]].span, "SHK-T001", "this format field expects " + template.wanted(spec)))
+      }
+    }
+  }
+  Ok(())
+}
+
 fn literal_pattern(st: St, v: lexer.Literal, t: Ty, s: Span) -> Result[St, Problem] {
   match v {
     lexer.Literal.Int(_) => match res(st, t) {
-      Ty.TyFixed(_) => return Ok(st),
+      Ty.TyFixed(w) => {
+        in_range(st, v, Ty.TyFixed(w), s)?
+        return Ok(st)
+      },
       _ => (),
     },
     _ => (),
   }
   unify_at(st, t, literal(v, None), s)
+}
+
+// `p | q | ...`: each alternative binds the same names at the same types
+// (ADR 0099). The bindings of the first alternative stay in scope.
+fn or_pattern(st: St, c: Array[Int], t: Ty, names: Set[String]) -> Result[(St, Set[String]), Problem] {
+  let start = st.locals.len()
+  let (st, first) = pattern(st, c[0], t, names)?
+  let kept = st.locals
+  let expected = kept[start..<kept.len()]
+  let mut st = st
+  for alt in c[1..<c.len()] {
+    let (next, _) = pattern(st, alt, t, names)?
+    st = next
+    let bound = st.locals[kept.len()..<st.locals.len()]
+    for local in expected {
+      if !bound.iter().any(fn(b: Local) { b.name == local.name }) {
+        return Err(fail(st, st.arena[alt].span, "SHK-M004", "variable '" + local.name + "' is bound by the first alternative of this or-pattern but not by this one; bind it in every alternative or use _ in all of them"))
+      }
+    }
+    for local in bound {
+      let at = Span { start: local.decl.start, end: local.decl.end }
+      match expected.iter().find(fn(b: Local) { b.name == local.name }) {
+        None => return Err(fail(st, at, "SHK-M004", "variable '" + local.name + "' is not bound by the first alternative of this or-pattern; every alternative must bind the same names")),
+        Some(wanted) => {
+          let (next, ok) = try_unify(st, wanted.ty, local.ty)
+          st = next
+          if !ok {
+            return Err(fail(st, at, "SHK-T001", "variable '" + local.name + "' has type " + types.show(res(st, wanted.ty)) + " in the first alternative of this or-pattern but " + types.show(res(st, local.ty)) + " here"))
+          }
+        },
+      }
+    }
+    st = St { locals: kept, ..st }
+  }
+  Ok((st, first))
+}
+
+// The bounds of a range pattern (ADR 0118), low to high. A named constant
+// is replaced later, with the patterns.
+fn range_bounds(st: St, e: Expr, inclusive: Bool) -> Result[Unit, Problem] {
+  let (lo, hi) = match (pattern_of(st, e.children[0]), pattern_of(st, e.children[1])) {
+    (Pattern.Lit(a), Pattern.Lit(b)) => (a, b),
+    _ => return Ok(()),
+  }
+  let (less, equal) = match (lo, hi) {
+    (lexer.Literal.Character(a), lexer.Literal.Character(b)) => (a < b, a == b),
+    _ => {
+      match (decimal(lo), decimal(hi)) {
+        (Some(a), Some(b)) => (below(a, b), a == b),
+        _ => return Err(fail(st, e.span, "SHK-T001", "range patterns match Int, fixed-width integers and Char")),
+      }
+    },
+  }
+  if !(less || inclusive && equal) {
+    return Err(fail(st, e.span, "SHK-T001", "this range pattern matches no value: its lower bound must not exceed the upper bound"))
+  }
+  Ok(())
+}
+
+pub fn decimal(v: lexer.Literal) -> Option[String] {
+  match v {
+    lexer.Literal.Int(n) => Some(n.to_string()),
+    lexer.Literal.Fixed(_, text) => Some(text),
+    _ => None,
+  }
 }
 
 fn bind_pattern(st: St, id: Int, t: Ty) -> Result[St, Problem] {
@@ -5140,20 +5359,13 @@ fn pattern(st: St, id: Int, t: Ty, names: Set[String]) -> Result[(St, Set[String
     Pattern.Tuple => if c.is_empty() { Ok((unify_at(st, t, Ty.TyUnit, e.span)?, names)) } else { variant_pattern(st, Name { text: types.TUPLE, span: e.span }, c, t, names, e.span) },
     Pattern.Variant(n) => if n.text.starts_with(".") { implicit_pattern(st, n, c, t, names, e.span) } else { variant_pattern(st, n, c, t, names, e.span) },
     Pattern.Record(n, rest, keys) => struct_pattern(st, e, n, rest, keys, c, t, names),
-    Pattern.Range(_) => {
+    Pattern.Range(inclusive) => {
       let (st, names) = pattern(st, c[0], t, names)?
-      pattern(st, c[1], t, names)
+      let (st, names) = pattern(st, c[1], t, names)?
+      range_bounds(st, e, inclusive)?
+      Ok((st, names))
     },
-    Pattern.Or => {
-      let (st, first) = pattern(st, c[0], t, names)?
-      let kept = st.locals
-      let mut st = st
-      for alt in c[1..<c.len()] {
-        let (next, _) = pattern(st, alt, t, names)?
-        st = St { locals: kept, ..next }
-      }
-      Ok((st, first))
-    },
+    Pattern.Or => or_pattern(st, c, t, names),
     Pattern.StrPrefix(_) => {
       let (st, ok) = try_unify(st, t, Ty.TyString)
       if !ok {
@@ -5538,8 +5750,8 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   let (st, actual) = expect(St { entries, ..st }, c[c.len() - 1], rhs)?
   let st = St { entries: outer, ..st }
   if op != "=" {
-    let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
-    if !compound && !types.exact_operator(resolved, op.replace("=", "")) && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
+    let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved) || exact_operator(st, op.replace("=", ""), resolved, target.span)?.is_some()
+    if !compound && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
       return Err(invalid(st, target.span, op, current))
     }
   }

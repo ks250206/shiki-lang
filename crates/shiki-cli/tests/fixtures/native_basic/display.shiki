@@ -1,0 +1,26 @@
+// The outermost value uses its own `to_string`; a value inside another one
+// shows its fields. Generic code decides after its types are known.
+struct L { name: String }
+impl Display for L { fn to_string(self: Self) -> String { "<" + self.name + ">" } }
+enum E { A, B(L) }
+fn ts[T](x: T) -> String { x.to_string() }
+fn show[T](x: T) effects { Console } { println(x) }
+fn f[T](x: T) -> String { format("{}|{:>5}|{:?}", x, x, x) }
+fn main() effects { Console } {
+  let l = L { name: "n" }
+  println(l)
+  println([l])
+  println((l, 1))
+  println(E.B(l))
+  println(Some(l))
+  println(l.to_string())
+  println([l].to_string())
+  println(format("{} {:?} {}", l, l, [l]))
+  println(ts(l))
+  println(ts([l]))
+  println(ts(Some(l)))
+  show(l)
+  show([l])
+  println(f(l))
+  println(f([l]))
+}

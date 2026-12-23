@@ -1,0 +1,4 @@
+// SHK-L002
+fn main() {
+  let b = -1u8
+}

@@ -9,6 +9,8 @@ pub enum Value {
     Lit(Literal),
     Array(array::Buffer, usize),
     Variant(&'static str, Vec<Value>, usize),
+    /// Differentiated numbers never cross the provider boundary.
+    Tracked(std::convert::Infallible, ()),
 }
 
 impl Value {
@@ -108,6 +110,12 @@ pub mod array {
     }
 }
 
+pub mod autodiff {
+    pub fn unsupported() {
+        unreachable!("no differentiated values")
+    }
+}
+
 pub mod bytes {
     use super::{Value, array};
     pub fn dense(data: Vec<u8>) -> Value {
@@ -118,6 +126,7 @@ pub mod bytes {
 /// Append one value. Dense bytes become a counted run of octets.
 pub fn encode(value: &Value, out: &mut Vec<u8>) {
     match value {
+        Value::Tracked(never, ()) => match *never {},
         Value::Lit(literal) => match literal {
             Literal::Int(n) => out.extend(n.to_le_bytes()),
             Literal::Float(x) => out.extend(x.to_bits().to_le_bytes()),
