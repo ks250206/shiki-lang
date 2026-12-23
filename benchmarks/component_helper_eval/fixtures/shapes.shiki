@@ -1,0 +1,63 @@
+// Issue #670: values that need the Wasm GC path of --target component.
+pub struct Point { pub x: F64, pub y: F64 }
+
+pub enum Shape { Dot, Circle(F64), Path(Array[Point]) }
+
+pub fn scale(p: Point, k: F64) -> Point { Point { x: p.x * k, y: p.y * k } }
+
+pub fn sum(xs: Array[Int]) -> Int {
+  let mut total = 0
+  for x in xs { total += x }
+  total
+}
+
+pub fn divide(a: Int, b: Int) -> Result[Int, String] {
+  if b == 0 { Err("division by zero") } else { Ok(a / b) }
+}
+
+pub fn grow(s: Shape, k: F64) -> Shape {
+  match s {
+    Shape.Dot => Shape.Dot,
+    Shape.Circle(r) => Shape.Circle(r * k),
+    Shape.Path(ps) => Shape.Path(ps.iter().map(fn(p: Point) { scale(p, k) }).collect()),
+  }
+}
+
+pub fn first(ps: Array[Point]) -> Option[Point] {
+  if ps.len() > 0 { Some(ps[0]) } else { None }
+}
+
+pub fn count_up(n: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut i = 0
+  while i < n {
+    out = out.push(i)
+    i += 1
+  }
+  out
+}
+
+pub fn caption(a: String, b: String) -> String { a + b }
+
+// The remaining functions exercise the limits.
+pub fn spin(n: Int) -> Int {
+  let mut i = 0
+  while i < n { i += 1 }
+  i
+}
+
+pub fn depth(n: Int) -> Int { if n == 0 { 0 } else { 1 + depth(n - 1) } }
+
+pub fn hoard(n: Int) -> Int {
+  let mut kept: Array[Array[Int]] = []
+  let mut i = 0
+  while i < n {
+    kept = kept.push(count_up(200))
+    i += 1
+  }
+  kept.len()
+}
+
+pub fn overflow(x: Int) -> Int { x + 9223372036854775807 }
+
+pub fn twice(a: String) -> String { a + a }

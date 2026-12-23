@@ -1,6 +1,6 @@
 //! Host providers for Native AOT programs, behind the C ABI of ADR 0349: the
-//! task executor and synchronization primitives of ADR 0352, and the network
-//! and database operations. `include/shiki_host_tasks.h` and
+//! task executor and synchronization primitives of ADR 0352, the network
+//! and database operations, and the WIT calls of ADR 0365. `include/shiki_host_tasks.h` and
 //! `include/shiki_host_net.h` document the contract of every function.
 // A build with some of the features leaves shared helpers unused.
 #![cfg_attr(
@@ -14,10 +14,13 @@
         feature = "serial",
         feature = "rpc",
         feature = "webrtc",
-        feature = "ai"
+        feature = "ai",
+        feature = "component"
     )),
     allow(dead_code, unused_imports)
 )]
+#[cfg(feature = "component")]
+mod component;
 #[doc(hidden)]
 pub mod exec;
 mod graph;
@@ -61,6 +64,7 @@ const ARGUMENT: u32 = 2;
 const INVALID: u32 = 3;
 const CLOSED: u32 = 4;
 const BUSY: u32 = 5;
+const FINISHED: u32 = 6;
 const FAILED: u32 = 8;
 const CAPACITY: &CStr = c"expected a capacity of 1..1024";
 

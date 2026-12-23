@@ -96,22 +96,18 @@ fn build() {
         "-Copt-level=1",
         "-Ccodegen-units=64",
     ]);
-    // Every dependency adds a search path. In a deep checkout they exceed the
-    // 32 KiB command line of Windows, so pass them in an argument file.
-    let mut search = String::new();
-    for path in dirs
+    // Cargo may give every package its own directory. Together their paths can
+    // exceed the longest command line of Windows.
+    let paths: String = dirs
         .iter()
-        .map(|dir| dir.to_str().expect("UTF-8 artifact path"))
+        .map(|dir| dir.to_str().expect("UTF-8 path"))
         .chain(linked_paths.iter().map(String::as_str))
-    {
-        search.push_str("-L\n");
-        search.push_str(path);
-        search.push('\n');
-    }
-    let args = dir.path().join("search.args");
-    fs::write(&args, search).unwrap();
-    rustc.arg(format!("@{}", args.display()));
+        .map(|path| format!("-L\n{path}\n"))
+        .collect();
+    let search = dir.path().join("search.args");
+    fs::write(&search, paths).unwrap();
     let status = rustc
+        .arg(format!("@{}", search.display()))
         .arg("--extern")
         .arg(format!("shiki_compiler={}", library.display()))
         .arg(file)

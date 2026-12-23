@@ -1,0 +1,993 @@
+//! `Wit.call` and `Wit.call_unit` from a Shiki program, through the real
+//! `shiki` and the real helper. `native_wit_call.rs` runs the same tests with
+//! native programs.
+#[path = "common/churn.rs"]
+mod churn;
+pub mod common;
+use churn::{CHURN, RUN};
+use common::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{Duration, Instant},
+};
+
+/// Whether the programs are native. Each one then also runs in the
+/// interpreter, which must print the same.
+const NATIVE: bool = matches!(env!("CARGO_CRATE_NAME").as_bytes(), b"native_wit_call");
+
+pub struct Project {
+    dir: tempfile::TempDir,
+    world: String,
+    pub grant: Value,
+    /// A second world of the same policy.
+    other: Option<(&'static str, Value)>,
+    timeout_ms: u64,
+    /// Relative to the directory of the program.
+    policy: &'static str,
+    /// Further entries of the policy.
+    pub more: Value,
+}
+
+fn shapes_wit() -> String {
+    String::from_utf8(build(SHAPES, "wit")).unwrap()
+}
+
+#[track_caller]
+pub fn success(command: &mut Command) -> String {
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{command:?}\n{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+impl Project {
+    pub fn new(wit: &str, world: &str, component: &[u8], exports: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("api.wit"), wit).unwrap();
+        fs::write(dir.path().join("guest.wasm"), component).unwrap();
+        let project = Self {
+            dir,
+            world: world.into(),
+            grant: json!({
+                "interface": "api.wit", "module": "guest.wasm", "exports": exports,
+                "engine": "wasmtime", "helper": HELPER,
+            }),
+            other: None,
+            timeout_ms: 20_000,
+            policy: "policy.json",
+            more: json!({}),
+        };
+        success(
+            project
+                .shiki()
+                .args(["wit-bindings", "api.wit", "-o", "api.shiki"]),
+        );
+        project
+    }
+
+    pub fn shapes(exports: &[&str]) -> Self {
+        let world = "shiki:library/library";
+        Self::new(&shapes_wit(), world, &shapes(), exports)
+    }
+
+    /// One function without parameters or a result.
+    fn unit(component: &[u8]) -> Self {
+        let wit = "package t:t; world w { export f: func(); }";
+        Self::new(wit, "t:t/w", component, &["f"])
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn shiki(&self) -> Command {
+        let mut command = Command::new(shiki());
+        command.current_dir(self.dir.path());
+        command
+    }
+
+    pub fn set(mut self, key: &str, value: impl Into<Value>) -> Self {
+        self.grant[key] = value.into();
+        self
+    }
+
+    fn timeout(mut self, ms: u64) -> Self {
+        self.timeout_ms = ms;
+        self
+    }
+
+    fn output(&self, body: &str) -> Output {
+        self.output_with("", body)
+    }
+
+    fn output_with(&self, imports: &str, body: &str) -> Output {
+        let out = self.program(imports, body).output().unwrap();
+        // A stand-in for the helper counts its starts.
+        if NATIVE && self.grant["helper"] == HELPER {
+            let expected = self.interpreter().output().unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(text(&out.stdout), text(&expected.stdout));
+            assert_eq!(out.status.success(), expected.status.success(), "{out:?}");
+        }
+        out
+    }
+
+    pub fn program(&self, imports: &str, body: &str) -> Command {
+        let mut policy = json!({
+            "timeout_ms": self.timeout_ms,
+            "read_root": ".",
+            "wit_modules": { &self.world: self.grant },
+        });
+        for (key, value) in self.more.as_object().unwrap() {
+            policy[key] = value.clone();
+        }
+        if let Some((world, grant)) = &self.other {
+            policy["wit_modules"][world] = grant.clone();
+        }
+        fs::write(self.path(self.policy), policy.to_string()).unwrap();
+        let main = format!(
+            "import api\n{imports}async fn main() effects {{ Async, Clock, FileSystem, Network, Process, Unsafe, Console }} {{\n{body}\n}}\n"
+        );
+        fs::write(self.path("main.shiki"), main).unwrap();
+        if NATIVE {
+            success(&mut native_build(self.dir.path(), "main"));
+            let mut run = Command::new(self.path(PROGRAM));
+            run.current_dir(self.dir.path());
+            run.args(["--policy", self.policy]);
+            return run;
+        }
+        self.interpreter()
+    }
+
+    fn interpreter(&self) -> Command {
+        let mut run = self.shiki();
+        run.args(["run", "main.shiki", "--policy", self.policy]);
+        run
+    }
+
+    #[track_caller]
+    pub fn run(&self, body: &str) -> String {
+        self.run_with("", body)
+    }
+
+    #[track_caller]
+    pub fn run_with(&self, imports: &str, body: &str) -> String {
+        let out = self.output_with(imports, body);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The `Err` of one expression.
+    #[track_caller]
+    fn error(&self, call: &str) -> String {
+        let out = self.run(&format!(
+            "match await {call} {{ Ok(_) => println(\"no error\"), Err(e) => println(e) }}"
+        ));
+        println!("{call:.60}: {out:.300}");
+        out.trim_end().to_owned()
+    }
+}
+
+/// A stand-in for the helper in a directory of its own.
+pub fn rogue(mode: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::consts::EXE_SUFFIX;
+    let built = Path::new(HELPER).with_file_name("examples");
+    let path = dir.path().join(format!("{mode}{exe}"));
+    fs::copy(built.join(format!("rogue{exe}")), &path).unwrap();
+    fs::write(dir.path().join("real"), HELPER).unwrap();
+    (dir, path)
+}
+
+fn starts(dir: &tempfile::TempDir) -> usize {
+    fs::read(dir.path().join("started")).unwrap().len()
+}
+
+/// What the helper `trace` saw.
+fn traced(dir: &tempfile::TempDir) -> Vec<String> {
+    let log = fs::read_to_string(dir.path().join("trace.log")).unwrap();
+    log.lines().map(String::from).collect()
+}
+
+const TIMEOUT: &str = "WIT call timed out";
+const TOO_MUCH: &str = "WIT data exceeds 64 KiB";
+
+#[test]
+fn shiki_gc_values_round_trip() {
+    let all = [
+        "scale", "sum", "divide", "grow", "first", "count-up", "caption", "depth",
+    ];
+    let project = Project::shapes(&all);
+    let out = project.run(
+        r#"let p = api.Point { x: 1.5, y: -2.0 }
+  match await api.scale(p, 2.0) { Ok(q) => println(f"{q.x} {q.y}"), Err(e) => println(e) }
+  println(await api.sum([1, 2, 39]))
+  println(await api.sum([]))
+  println(await api.divide(84, 2))
+  println(await api.divide(1, 0))
+  println(await api.grow(api.Shape.Dot, 2.0))
+  println(await api.grow(api.Shape.Circle(1.5), 2.0))
+  println(await api.grow(api.Shape.Path([p, p]), 10.0) == Ok(api.Shape.Path([api.Point { x: 15.0, y: -20.0 }, api.Point { x: 15.0, y: -20.0 }])))
+  println(await api.first([p]) == Ok(Some(p)))
+  println(await api.first([]) == Ok(None))
+  println(await api.count_up(4))
+  println(await api.caption("north", "🌙"))
+  println(await api.depth(100))"#,
+    );
+    assert_eq!(
+        out,
+        "3 -4\nOk(42)\nOk(0)\nOk(Ok(42))\nOk(Err(\"division by zero\"))\nOk(Dot)\nOk(Circle(3))\n\
+         true\ntrue\ntrue\nOk([0, 1, 2, 3])\nOk(\"north🌙\")\nOk(100)\n"
+    );
+    // The same policy without the engine still uses Wasmi, which has no GC.
+    let mut wasmi = project;
+    for key in ["engine", "helper"] {
+        wasmi.grant.as_object_mut().unwrap().remove(key);
+    }
+    let e = wasmi.error("api.sum([1])");
+    assert!(e.contains("proposal"), "{e}");
+}
+
+/// Every scalar, an enum, a tuple and nested options, from Shiki code.
+#[test]
+fn every_supported_type_round_trips() {
+    let source = r#"pub enum Color { Red, Green, Blue }
+pub enum Status { Good, Bad(Int), Pair(Int, F32) }
+pub fn next(c: Color) -> Color {
+  match c { Color.Red => Color.Green, Color.Green => Color.Blue, Color.Blue => Color.Red }
+}
+pub fn echo(s: Status) -> Status { s }
+pub fn nested(x: Option[Option[Int]]) -> Option[Option[Int]] { x }
+pub fn swap(p: (Int, Bool)) -> (Bool, Int) { (p.1, p.0) }
+pub fn half(x: F32) -> F32 { x / 2.0f32 }
+pub fn same(c: Char) -> Char { c }
+pub fn unit(ok: Bool) -> Result[Unit, String] { if ok { Ok(()) } else { Err("no") } }
+pub fn words(xs: Array[String]) -> Array[String] { xs.push("end") }
+pub fn infinite(x: F64) -> F64 { x / 0.0 }
+"#;
+    let wit = String::from_utf8(build(source, "wit")).unwrap();
+    let names = [
+        "next", "echo", "nested", "swap", "half", "same", "unit", "words", "infinite",
+    ];
+    let component = build(source, "component");
+    let project = Project::new(&wit, "shiki:library/library", &component, &names);
+    let out = project.run(
+        r#"println(await api.next(api.Color.Green))
+  println(await api.echo(api.Status.Good))
+  println(await api.echo(api.Status.Bad(-7)))
+  println(await api.echo(api.Status.Pair((9, 2.5f32))))
+  println(await api.nested(None))
+  println(await api.nested(Some(None)))
+  println(await api.nested(Some(Some(42))))
+  println(await api.swap((11, true)))
+  println(await api.half(3.0f32))
+  println(await api.same('夢'))
+  println(await api.unit(true))
+  println(await api.unit(false))
+  println(await api.words(["北", ""]))
+  println(await api.infinite(1.0))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(Blue)\nOk(Good)\nOk(Bad(-7))\nOk(Pair((9, 2.5)))\nOk(None)\nOk(Some(None))\n\
+         Ok(Some(Some(42)))\nOk((true, 11))\nOk(1.5)\nOk('夢')\nOk(Ok(()))\nOk(Err(\"no\"))\n\
+         Ok([\"北\", \"\", \"end\"])\nErr(\"non-finite WIT float\")\n"
+    );
+}
+
+/// The largest values of each integer, and `flags` of every size, alone and in
+/// other types. Native Core has no such values, so there the program does not
+/// build. `U64` is the exception, see the next test.
+#[test]
+fn fixed_width_integers_and_flags_round_trip() {
+    let mut source = String::from(
+        "pub struct Both { pub before: U8, pub small: EnumSet[S], pub after: I16 }\n\
+         pub fn both(x: Both) -> Both { x }\n\
+         pub fn many(xs: Array[EnumSet[M]]) -> Array[EnumSet[M]] { xs }\n\
+         pub fn maybe(x: Option[EnumSet[S]]) -> Option[EnumSet[S]] { x }\n\
+         pub fn less(x: I8) -> I8 { x - 1i8 }\n",
+    );
+    for (name, labels) in [("S", 8), ("M", 9), ("L", 32)] {
+        let cases: Vec<_> = (0..labels).map(|i| format!("{name}{i}")).collect();
+        source += &format!("pub enum {name} {{ {} }}\n", cases.join(", "));
+        let lower = name.to_lowercase();
+        source += &format!("pub fn set_{lower}(x: EnumSet[{name}]) -> EnumSet[{name}] {{ x }}\n");
+    }
+    let mut names: Vec<String> = ["both", "many", "maybe", "less", "set-s", "set-m", "set-l"]
+        .map(String::from)
+        .into();
+    let mut body = String::new();
+    let mut expected = String::new();
+    for (ty, min, max) in [
+        ("U8", "0", "255"),
+        ("U16", "0", "65535"),
+        ("U32", "0", "4294967295"),
+        ("U64", "0", "18446744073709551615"),
+        ("I8", "-128", "127"),
+        ("I16", "-32768", "32767"),
+        ("I32", "-2147483648", "2147483647"),
+    ] {
+        let suffix = ty.to_lowercase();
+        source += &format!("pub fn id_{suffix}(x: {ty}) -> {ty} {{ x }}\n");
+        names.push(format!("id-{suffix}"));
+        for value in [min, max] {
+            body += &format!("println(await api.id_{suffix}({value}{suffix}))\n");
+            expected += &format!("Ok({value})\n");
+        }
+    }
+    for (name, last) in [("S", 7), ("M", 8), ("L", 31)] {
+        let lower = name.to_lowercase();
+        for set in [
+            "EnumSet.empty()".into(),
+            format!("EnumSet.from_array([api.{name}.{name}{last}])"),
+            format!("EnumSet.from_array([api.{name}.{name}0, api.{name}.{name}{last}])"),
+        ] {
+            body += &format!("println(await api.set_{lower}({set}) == Ok({set}))\n");
+            expected += "true\n";
+        }
+    }
+    body += r#"let small: EnumSet[api.S] = EnumSet.from_array([api.S.S1, api.S.S7])
+  let b = api.Both { before: 255u8, small: small, after: -2i16 }
+  println(await api.both(b) == Ok(b))
+  println(await api.maybe(Some(small)) == Ok(Some(small)))
+  println(await api.maybe(None) == Ok(None))
+  let sets: Array[EnumSet[api.M]] = [EnumSet.empty(), EnumSet.from_array([api.M.M8])]
+  println(await api.many(sets) == Ok(sets))
+  println(await api.less(-1i8))
+  let wrong: Result[U8, String] = await Wit.call("shiki:library/library", "id-u8", 5)
+  println(wrong)"#;
+    expected += "true\ntrue\ntrue\ntrue\nOk(-2)\nErr(\"WIT type mismatch\")\n";
+    let wit = String::from_utf8(build(&source, "wit")).unwrap();
+    let component = build(&source, "component");
+    let exports: Vec<&str> = names.iter().map(String::as_str).collect();
+    let project = Project::new(&wit, "shiki:library/library", &component, &exports);
+    if !NATIVE {
+        assert_eq!(project.run(&body), expected);
+        return;
+    }
+    for call in [
+        "api.id_u8(1u8)",
+        "api.id_i32(1i32)",
+        "api.set_s(EnumSet.empty())",
+        "api.maybe(None)",
+        "api.many([])",
+    ] {
+        fs::write(
+            project.path("main.shiki"),
+            format!(
+                "import api\nasync fn main() effects {{ Async, Unsafe, Console }} {{ println((await {call}).is_ok()) }}\n"
+            ),
+        )
+        .unwrap();
+        let out = native_build(project.dir.path(), "main").output().unwrap();
+        let e = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && e.contains("SHK-B001"),
+            "{call}: {e}"
+        );
+    }
+}
+
+/// The unsigned integer that native programs also have.
+#[test]
+fn u64_values_round_trip() {
+    let source = "pub struct Id { pub n: U64, pub name: String }\n\
+                  pub fn same(x: U64) -> U64 { x }\n\
+                  pub fn ids(xs: Array[Id]) -> Array[Id] { xs }\n";
+    let wit = String::from_utf8(build(source, "wit")).unwrap();
+    let component = build(source, "component");
+    let world = "shiki:library/library";
+    let project = Project::new(&wit, world, &component, &["same", "ids"]);
+    let out = project.run(
+        r#"for n in [0u64, 1u64, 9223372036854775807u64, 9223372036854775808u64, 18446744073709551615u64] {
+    match await api.same(n) { Ok(m) => println(f"{m.to_string()} {m == n}"), Err(e) => println(e) }
+  }
+  let xs = [api.Id { n: 18446744073709551615u64, name: "a" }]
+  match await api.ids(xs) { Ok(ys) => println(f"{ys[0].n.to_string()} {ys[0].name}"), Err(e) => println(e) }
+  let wrong: Result[Int, String] = await Wit.call("shiki:library/library", "same", 5)
+  println(wrong)"#,
+    );
+    assert_eq!(
+        out,
+        "0 true\n1 true\n9223372036854775807 true\n9223372036854775808 true\n\
+         18446744073709551615 true\n18446744073709551615 a\nErr(\"WIT type mismatch\")\n"
+    );
+}
+
+/// Serialization has nothing to do with a call: every field has its declared
+/// type, also one that JSON leaves out or takes apart.
+#[test]
+fn serde_attributes_do_not_change_a_call() {
+    let source = "pub struct Place { pub x: Int }\n\
+                  pub struct Note { pub id: Int, pub internal: Int, pub place: Place }\n\
+                  pub fn same(n: Note) -> Note { Note { id: n.id + 1, ..n } }\n";
+    let wit = String::from_utf8(build(source, "wit")).unwrap();
+    let component = build(source, "component");
+    let project = Project::new(&wit, "shiki:library/library", &component, &["same"]);
+    let call = |internal: &str, value: &str| {
+        project.run_with(
+            &format!(
+                "struct Place {{ x: Int }}\nstruct Note {{ id: Int, @serde(skip) internal: {internal}, \
+                 @serde(flatten) place: Place }}\n"
+            ),
+            &format!(
+                r#"let n = Note {{ id: 1, internal: {value}, place: Place {{ x: 3 }} }}
+  let r: Result[Note, String] = await Wit.call("shiki:library/library", "same", n)
+  match r {{ Ok(m) => println(f"{{m.id}} {{m.internal}} {{m.place.x}}"), Err(e) => println(e) }}"#
+            ),
+        )
+    };
+    assert_eq!(call("Int", "42"), "2 42 3\n");
+    // JSON has no place for this field, but the WIT record has another type.
+    assert_eq!(call("Bool", "true"), "WIT type mismatch\n");
+}
+
+/// The path of the policy leads to every file that it names.
+#[test]
+fn a_policy_path_can_have_any_characters() {
+    let mut project = Project::shapes(&["sum"]);
+    project.policy = "方針 é 🌙/規則.json";
+    let place = project.path("方針 é 🌙");
+    fs::create_dir(&place).unwrap();
+    for name in ["api.wit", "guest.wasm"] {
+        fs::rename(project.path(name), place.join(name)).unwrap();
+    }
+    fs::write(place.join("note.txt"), "found").unwrap();
+    let out =
+        project.run("println(await api.sum([1, 2]))\nprintln(await Fs.read_text(\"note.txt\"))");
+    assert_eq!(out, "Ok(3)\nOk(\"found\")\n");
+}
+
+/// The kill of the helper breaks the pipe while the program writes to it. On
+/// Unix that raises a signal, whose default action would end the program.
+#[test]
+fn a_broken_pipe_does_not_end_the_program() {
+    let (_dir, helper) = rogue("deaf");
+    let component = bulky(40, 800);
+    assert!(component.len() > 1 << 18, "{}", component.len());
+    let wit = "package t:t; world w { export f: func(x: s64, y: s64) -> s64; }";
+    let project = Project::new(wit, "t:t/w", &component, &["f"])
+        .set("helper", helper.to_str().unwrap())
+        .timeout(500);
+    let out = project.run("println(await api.f(1, 2))\nprintln(await api.f(1, 2))");
+    assert_eq!(out, format!("Err(\"{TIMEOUT}\")\n").repeat(2));
+}
+
+#[test]
+fn a_function_without_a_result_uses_call_unit() {
+    let project = Project::unit(&core(r#"(func (export "f"))"#, RUN));
+    let api = fs::read_to_string(project.path("api.shiki")).unwrap();
+    assert!(api.contains("Wit.call_unit("), "{api}");
+    assert_eq!(project.run("println(await api.f())"), "Ok(())\n");
+}
+
+const DIVIDE: &str = "eval:geometry/shapes@1.2.0#divide";
+
+/// Shiki code behind `export eval:geometry/shapes@1.2.0`.
+#[test]
+fn interface_exports() {
+    let exports =
+        ["scale", "grow", "divide", "first"].map(|f| format!("eval:geometry/shapes@1.2.0#{f}"));
+    let exports = exports.each_ref().map(String::as_str);
+    let world = "eval:geometry/geometry@1.2.0";
+    let project = Project::new(GEOMETRY, world, &geometry(), &exports);
+    let out = project.run(
+        r#"let p = api.Point { x: 1.0, y: 2.0 }
+  println(await api.shapes_scale(p, 3.0) == Ok(api.Point { x: 3.0, y: 6.0 }))
+  println(await api.shapes_grow(api.Shape.Path([p]), 2.0) == Ok(api.Shape.Path([api.Point { x: 2.0, y: 4.0 }])))
+  println(await api.shapes_divide(1, 0))
+  println(await api.shapes_first([p]) == Ok(Some(p)))"#,
+    );
+    assert_eq!(out, "true\ntrue\nOk(Err(\"division by zero\"))\ntrue\n");
+}
+
+/// Two core modules, one of them written in Shiki.
+#[test]
+fn composed_components() {
+    let report = "eval:consumer/report@2.0.0#scaled";
+    let world = "eval:consumer/composed@2.0.0";
+    let project = Project::new(COMPOSED, world, &composed(), &["run", report]);
+    // 40 + 2 + (1.5 + 2.5) * 10
+    let out = project.run(
+        r#"println(await api.run(10.0))
+  println(await api.report_scaled(api.Point { x: 1.0, y: 2.0 }, 3.0) == Ok(api.Point { x: 3.0, y: 6.0 }))"#,
+    );
+    assert_eq!(out, "Ok(82)\ntrue\n");
+}
+
+#[test]
+fn a_grant_names_one_function() {
+    let denied = "permission denied: Wit.call";
+    let project = Project::shapes(&["sum"]);
+    assert_eq!(project.error("api.divide(1, 1)"), denied);
+    // A bare name, no version and another version grant nothing.
+    let world = "eval:geometry/geometry@1.2.0";
+    for grant in [
+        "divide",
+        "eval:geometry/shapes#divide",
+        "eval:geometry/shapes@1.0.0#divide",
+    ] {
+        let project = Project::new(GEOMETRY, world, &geometry(), &[grant]);
+        assert_eq!(project.error("api.shapes_divide(1, 1)"), denied);
+    }
+}
+
+/// Wasmtime would call `@1.2.0` for `@1.0.0`. The WIT and the policy agree on
+/// the older version here, and only the component differs.
+#[test]
+fn a_compatible_version_is_not_the_granted_one() {
+    let wit = GEOMETRY.replace("@1.2.0", "@1.0.0");
+    let export = DIVIDE.replace("@1.2.0", "@1.0.0");
+    let world = "eval:geometry/geometry@1.0.0";
+    let e = Project::new(&wit, world, &geometry(), &[&export]).error("api.shapes_divide(1, 1)");
+    assert!(e.starts_with("WIT component signature mismatch: "), "{e}");
+    assert!(e.contains(&format!("missing export {export}")), "{e}");
+}
+
+#[test]
+fn the_component_must_match_the_wit() {
+    let wit = shapes_wit();
+    let world = "shiki:library/library";
+    for (from, to, call, parts) in [
+        (
+            "b: s64",
+            "b: f64",
+            "api.divide(1, 1.0)",
+            ["parameter 'b'", "expected f64, found s64"],
+        ),
+        (
+            "result<s64, string>",
+            "result<s64, char>",
+            "api.divide(1, 1)",
+            ["error value", "expected char, found string"],
+        ),
+        (
+            "x: f64,",
+            "z: f64,",
+            "api.first([])",
+            ["type 'point' has the fields z, y", "found x, y"],
+        ),
+    ] {
+        let changed = wit.replace(from, to);
+        assert_ne!(changed, wit, "{from}");
+        let names = ["divide", "first"];
+        let e = Project::new(&changed, world, &shapes(), &names).error(call);
+        assert!(e.starts_with("WIT component signature mismatch: "), "{e}");
+        assert!(parts.iter().all(|p| e.contains(p)), "{e}");
+    }
+    // Equal fields do not make two types equal: this `point` is the world's.
+    let own = GEOMETRY.replace(
+        "  use types.{point};\n",
+        "  record point { x: f64, y: f64 }\n",
+    );
+    let world = "eval:geometry/geometry@1.2.0";
+    let scale = "eval:geometry/shapes@1.2.0#scale";
+    let e = Project::new(&own, world, &geometry(), &[scale])
+        .error("api.shapes_scale(api.Point { x: 1.0, y: 2.0 }, 3.0)");
+    assert!(e.contains("expected 'point' of export"), "{e}");
+}
+
+#[test]
+fn components_that_ask_for_capabilities_or_start_code() {
+    let import = "WIT component imports capabilities that no policy grants: ";
+    let with = |outer: &str, module: &str| {
+        Project::unit(&wat(&format!(
+            r#"(component {outer} (core module $m {module} (func (export "f")))
+            (core instance $i (instantiate $m)) {RUN})"#
+        )))
+        .error("api.f()")
+    };
+    assert_eq!(
+        with(
+            r#"(import "wasi:cli/exit@0.2.0" (instance (export "exit" (func))))"#,
+            ""
+        ),
+        format!("{import}'wasi:cli/exit@0.2.0#exit'")
+    );
+    // No function here, so only the helper's check finds this one.
+    let e = with(r#"(import "r" (type (sub resource)))"#, "");
+    assert_eq!(e, format!("{import}'r'"));
+    let e = with("", "(func $s) (start $s)");
+    assert_eq!(e, "start functions are not allowed in a WIT component");
+    let e = Project::unit(&wat(r#"(module (func (export "f")))"#)).error("api.f()");
+    assert_eq!(e, "expected a WIT component, not a core module");
+    let e = Project::unit(&vec![0; (1 << 20) + 1]).error("api.f()");
+    assert_eq!(e, "WIT file too large");
+}
+
+#[test]
+fn data_limits() {
+    let project = Project::shapes(&["caption", "twice", "count-up", "sum"]);
+    // 65,520 bytes and two headers of 8 are exactly 64 KiB.
+    let text = |n: usize| format!("\"{}\"", "a".repeat(n));
+    let ok = format!(
+        "println(match await api.caption({}, \"\") {{ Ok(s) => s.len(), Err(_) => 0 }})",
+        text(65_520)
+    );
+    assert_eq!(project.run(&ok), "65520\n");
+    let over = format!("api.caption({}, \"\")", text(65_521));
+    assert_eq!(project.error(&over), TOO_MUCH);
+    assert_eq!(
+        project.error(&format!("api.twice({})", text(40_000))),
+        TOO_MUCH
+    );
+    let list = format!("api.sum([{}])", vec!["1"; 8192].join(", "));
+    assert_eq!(project.error(&list), TOO_MUCH);
+}
+
+#[test]
+fn fuel_and_memory_limits() {
+    let project = Project::shapes(&["spin", "hoard", "depth", "overflow", "sum"]);
+    let e = project.error("api.spin(9000000000000)");
+    assert_eq!(e, "WIT guest used up its fuel of 10000000");
+    // Generated code counts its own stack (#641), so it ends in its own trap.
+    let e = project.error("api.depth(1000000)");
+    assert!(e.starts_with("WIT guest trapped: "), "{e}");
+    let endless = core(r#"(func $f (export "f") (call $f))"#, RUN);
+    assert_eq!(
+        Project::unit(&endless).error("api.f()"),
+        "WIT guest used up its call stack"
+    );
+    let project = project.set("fuel", 100_000_000_000u64);
+    assert_eq!(
+        project.run("println(await api.spin(1000000))"),
+        "Ok(1000000)\n"
+    );
+    let e = project.error("api.hoard(1000000)");
+    assert!(
+        e.starts_with("WIT guest exceeded its memory limit: "),
+        "{e}"
+    );
+    // The session continues after a trap.
+    let out = project.run("println(await api.overflow(1))\n  println(await api.sum([1, 2]))");
+    assert!(out.starts_with("Err(\"WIT guest trapped: "), "{out}");
+    assert!(out.ends_with("Ok(3)\n"), "{out}");
+    let memory = core(r#"(memory 513) (func (export "f"))"#, RUN);
+    let e = Project::unit(&memory).error("api.f()");
+    assert!(
+        e.starts_with("WIT guest exceeded its memory limit: "),
+        "{e}"
+    );
+}
+
+/// The helper stops the guest at the deadline and stays usable, so one
+/// program can see a timeout, a cancellation and then a result.
+#[test]
+fn deadline_and_cancellation_of_a_running_guest() {
+    let project = Project::unit(&core(CHURN, RUN)).timeout(400);
+    let start = Instant::now();
+    assert_eq!(project.error("api.f()"), TIMEOUT);
+    println!("with a program start: {:?}", start.elapsed());
+    let out = project.run("println(await Task.timeout(50, api.f()))");
+    assert_eq!(out, "Err(\"timeout\")\n");
+
+    let mut project = Project::shapes(&["spin", "sum"]).set("fuel", 100_000_000_000u64);
+    project.timeout_ms = 1500;
+    let out = project.run(
+        r#"println(await api.sum([1]))
+  println(await Task.timeout(100, api.spin(9000000000000)))
+  println(await api.spin(9000000000000))
+  println(await api.sum([1, 2]))"#,
+    );
+    assert_eq!(
+        out,
+        format!("Ok(1)\nErr(\"timeout\")\nErr(\"{TIMEOUT}\")\nOk(3)\n")
+    );
+}
+
+/// No epoch interrupts compilation. The parent kills the helper after the
+/// grace period, and the next call starts another one.
+#[test]
+fn deadline_during_compilation() {
+    let wit = "package t:t; world w { export f: func(x: s64, y: s64) -> s64; }";
+    let (dir, helper) = rogue("trace");
+    let mut project = Project::new(wit, "t:t/w", &slow(20), &["f"])
+        .set("helper", helper.to_str().unwrap())
+        .timeout(1500);
+    // An inexpensive component for the same helper.
+    let wit = "package t:u; world w { export g: func(); }";
+    fs::write(project.path("cheap.wit"), wit).unwrap();
+    let lift = r#"(func (export "g") (canon lift (core func $i "f")))"#;
+    let cheap = core(r#"(func (export "f"))"#, lift);
+    fs::write(project.path("cheap.wasm"), cheap).unwrap();
+    let mut grant = project.grant.clone();
+    grant["interface"] = "cheap.wit".into();
+    grant["module"] = "cheap.wasm".into();
+    grant["exports"] = json!(["g"]);
+    project.other = Some(("t:u/w", grant));
+    let mut bindings = project.shiki();
+    success(bindings.args(["wit-bindings", "cheap.wit", "-o", "cheap.shiki"]));
+    let out = project.run_with(
+        "import cheap\n",
+        "println(await api.f(1, 2))\nprintln(await cheap.g())\nprintln(await cheap.g())",
+    );
+    assert_eq!(out, format!("Err(\"{TIMEOUT}\")\nOk(())\nOk(())\n"));
+    // The first helper got the component and never answered. The second one
+    // served both other calls.
+    let first = ["start", "hello", "ok", "load"];
+    let second = [
+        "start", "hello", "ok", "load", "ok", "call", "ok", "call", "ok",
+    ];
+    assert_eq!(traced(&dir), [&first[..], &second[..]].concat());
+}
+
+#[test]
+fn calls_from_several_tasks_share_the_helper() {
+    let (dir, helper) = rogue("trace");
+    let project = Project::shapes(&["sum", "divide"]).set("helper", helper.to_str().unwrap());
+    let out = project.run("println(await Task.zip(api.sum([1, 2]), api.divide(9, 3)))");
+    assert!(out.contains("Ok(3)") && out.contains("Ok(Ok(3))"), "{out}");
+    // One process, one compilation, and no request before the last answer.
+    let want = [
+        "start", "hello", "ok", "load", "ok", "call", "ok", "call", "ok",
+    ];
+    assert_eq!(traced(&dir), want);
+}
+
+/// An imported instance may contain another one. WIT cannot say that, but the
+/// component asks for nothing.
+#[test]
+fn type_only_instances_in_an_imported_instance() {
+    let with = |types: &str, rest: &str| {
+        let bytes = wat(&format!(
+            r#"(component (type $unused (list u8)) {types}
+            (core module $m (func (export "f"))) (core instance $i (instantiate $m)) {rest} {RUN})"#
+        ));
+        Project::unit(&bytes)
+    };
+    let nested = |inner: &str| {
+        format!(
+            r#"(import "i" (instance $x (type $t (record (field "x" s64))) (export "t" (type (eq $t)))
+            (export "j" (instance {inner}))))"#
+        )
+    };
+    let inner = r#"(type $u (enum "a")) (export "u" (type (eq $u)))"#;
+    for (inner, more) in [
+        (inner.to_owned(), ""),
+        ("".into(), ""),
+        (format!(r#"{inner} (export "k" (instance {inner}))"#), ""),
+        // Items after the changed type, and more of them than one byte counts.
+        (
+            inner.into(),
+            r#"(import "a:b/c@1.0.0" (instance (type $t (enum "b")) (export "k" (instance)) (export "t" (type (eq $t)))))
+            (import "n" (type (eq $unused)))"#,
+        ),
+    ] {
+        let project = with(&format!("{}{more}", nested(&inner)), "");
+        assert_eq!(project.run("println(await api.f())"), "Ok(())\n");
+    }
+    // The types next to it still count.
+    let bytes = wat(&format!(
+        r#"(component {} (core module $m (func (export "f") (param i64) (result i64) local.get 0))
+        (core instance $i (instantiate $m)) (alias export $x "t" (type $t))
+        (func (export "f") (param "t" $t) (result s64) (canon lift (core func $i "f"))))"#,
+        nested(inner)
+    ));
+    let wit = "package t:t; world w { record t { x: s64 } export f: func(t: t) -> s64; }";
+    let e = Project::new(wit, "t:t/w", &bytes, &["f"]).error("api.f(api.T { x: 1 })");
+    assert!(e.starts_with("WIT component signature mismatch: "), "{e}");
+    // Capabilities stay refused at every depth.
+    for inner in [
+        r#"(export "g" (func))"#,
+        r#"(export "r" (type (sub resource)))"#,
+        r#"(export "k" (instance (export "g" (func))))"#,
+    ] {
+        let e = with(&nested(inner), "").error("api.f()");
+        assert_eq!(
+            e,
+            "WIT component imports capabilities that no policy grants: 'i'"
+        );
+    }
+    // A component that uses the inner instance cannot match any WIT.
+    let e = with(
+        &nested(inner),
+        r#"(alias export $x "j" (instance $j)) (alias export $j "u" (type $u))"#,
+    )
+    .error("api.f()");
+    assert!(
+        e.starts_with("WIT component uses an instance inside an imported instance"),
+        "{e}"
+    );
+}
+
+/// Helpers that hang, lie or answer late. The caller gets an error in time.
+#[test]
+fn the_parent_does_not_trust_the_helper() {
+    let wit = "package t:t; world w { export f: func() -> s64; }";
+    // A module that is larger than any pipe buffer.
+    let module = format!(
+        r#"(memory 16) (data (i32.const 0) "{}") (func (export "f") (result i64) i64.const 7)"#,
+        "a".repeat(900_000)
+    );
+    let lift = r#"(func (export "f") (result s64) (canon lift (core func $i "f")))"#;
+    let bytes = core(&module, lift);
+    for (mode, want) in [
+        ("mute", TIMEOUT),
+        ("deaf", TIMEOUT),
+        ("late", TIMEOUT),
+        (
+            "old",
+            "is not a WIT component helper for this version of shiki",
+        ),
+        ("garbage", "malformed value from the WIT component helper"),
+        ("unlimited", "It reports 0, where 0 means no limit"),
+        ("generous", "It reports 536870913, where 0 means no limit"),
+    ] {
+        let (_dir, helper) = rogue(mode);
+        let project = Project::new(wit, "t:t/w", &bytes, &["f"])
+            .set("helper", helper.to_str().unwrap())
+            .timeout(1000);
+        let start = Instant::now();
+        let e = project.error("api.f()");
+        assert!(e.contains(want), "{mode}: {e}");
+        assert!(start.elapsed() < Duration::from_secs(6), "{mode}");
+        // A cancellation does not wait for the helper either.
+        if matches!(mode, "mute" | "deaf") {
+            let project = project.timeout(60_000);
+            let start = Instant::now();
+            let out = project.run("println(await Task.timeout(100, api.f()))");
+            assert_eq!(out, "Err(\"timeout\")\n", "{mode}");
+            assert!(start.elapsed() < Duration::from_secs(6), "{mode}");
+        }
+    }
+}
+
+/// The helper closes its output late in the grace period and stays. That does
+/// not start another period.
+#[test]
+fn the_end_of_the_output_does_not_extend_the_grace_period() {
+    let (dir, helper) = rogue("linger");
+    let project = Project::unit(&core(r#"(func (export "f"))"#, RUN))
+        .set("helper", helper.to_str().unwrap())
+        .timeout(1000);
+    assert_eq!(project.error("api.f()"), TIMEOUT);
+    let beats = fs::read_to_string(dir.path().join("beats")).unwrap();
+    let last: u64 = beats.lines().last().unwrap().parse().unwrap();
+    println!("killed {last} ms after the deadline");
+    // Two periods would end at 450.
+    assert!((200..400).contains(&last), "{last}");
+}
+
+/// A process that the helper left behind holds the pipes open. The caller
+/// waits for neither, and the next call has a new helper.
+#[test]
+fn open_pipes_do_not_hold_the_caller() {
+    let (dir, helper) = rogue("orphan");
+    let project = Project::unit(&core(r#"(func (export "f"))"#, RUN))
+        .set("helper", helper.to_str().unwrap())
+        .timeout(1000);
+    // Windows lets every descendant inherit a pipe of `shiki` as well, so the
+    // test must not wait for the end of one.
+    let printed = project.path("printed");
+    let mut run = project.program("", "println(await api.f())\nprintln(await api.f())");
+    run.stdout(fs::File::create(&printed).unwrap());
+    let start = Instant::now();
+    assert!(run.status().unwrap().success());
+    let took = start.elapsed();
+    fs::write(dir.path().join("release"), "").unwrap();
+    let out = fs::read_to_string(printed).unwrap();
+    assert_eq!(out, format!("Err(\"{TIMEOUT}\")\n").repeat(2));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(starts(&dir), 2);
+    // The directory can only be deleted after both have ended.
+    let limit = Instant::now() + Duration::from_secs(10);
+    while fs::remove_file(&helper).is_err() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Opening a FIFO waits for a writer that never comes.
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_not_a_file() {
+    for (key, want) in [
+        ("module", "expected a regular WIT file"),
+        ("interface", "expected a regular WIT file"),
+        ("helper", "WIT component helper not found: "),
+    ] {
+        let project = Project::unit(&core(r#"(func (export "f"))"#, RUN));
+        let (fifo, link) = (project.path("fifo"), project.path("link"));
+        success(Command::new("mkfifo").arg(&fifo));
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        for path in [fifo, link] {
+            let project = Project::unit(&core(r#"(func (export "f"))"#, RUN))
+                .set(key, path.to_str().unwrap());
+            let e = project.error("api.f()");
+            assert!(e.contains(want), "{key}: {e}");
+        }
+    }
+}
+
+/// The call that loses its helper fails. The next one starts a new helper
+/// and loads the component again.
+#[test]
+fn a_crash_is_reported_and_the_next_call_recovers() {
+    let (dir, helper) = rogue("crash-once");
+    let project = Project::shapes(&["sum"]).set("helper", helper.to_str().unwrap());
+    let out = project.run(
+        "println(await api.sum([1]))\nprintln(await api.sum([1, 2]))\nprintln(await api.sum([3]))",
+    );
+    let mut lines = out.lines();
+    let first = lines.next().unwrap();
+    assert!(
+        first.starts_with("Err(\"WIT component helper ended: exit"),
+        "{out}"
+    );
+    assert!(first.contains("70: out of luck"), "{out}");
+    assert_eq!(lines.collect::<Vec<_>>(), ["Ok(3)", "Ok(3)"]);
+    assert_eq!(starts(&dir), 2, "one crash, then one session");
+}
+
+/// There is no fallback and no search. The error names the missing file.
+#[test]
+fn selection_and_location() {
+    let mut project = Project::shapes(&["sum"]);
+    let missing = project.path("missing");
+    project = project.set("helper", missing.to_str().unwrap());
+    let e = project.error("api.sum([1])");
+    assert_eq!(
+        e,
+        format!("WIT component helper not found: {}", missing.display())
+    );
+
+    // Without a path the helper is beside the program, and nowhere else.
+    let program = if NATIVE {
+        project.path(PROGRAM)
+    } else {
+        shiki().to_owned()
+    };
+    let beside = program.with_file_name(Path::new(HELPER).file_name().unwrap());
+    if !beside.exists() {
+        project.grant.as_object_mut().unwrap().remove("helper");
+        let e = project.error("api.sum([1])");
+        assert!(e.starts_with("WIT component helper not found: "), "{e}");
+        let copy = tempfile::tempdir().unwrap();
+        let name = program.file_name().unwrap();
+        fs::copy(&program, copy.path().join(name)).unwrap();
+        fs::copy(HELPER, copy.path().join(beside.file_name().unwrap())).unwrap();
+        let mut run = Command::new(copy.path().join(name));
+        run.current_dir(project.dir.path());
+        if !NATIVE {
+            run.args(["run", "main.shiki"]);
+        }
+        run.args(["--policy", "policy.json"]);
+        assert_eq!(success(&mut run), "no error\n");
+    }
+
+    let refused = |project: Project, want: &str| {
+        let out = project.output("println(1)\nprintln(await api.sum([1]))");
+        let e = String::from_utf8_lossy(&out.stderr);
+        // Native programs report every invalid policy like this.
+        let want = if NATIVE { "invalid policy" } else { want };
+        assert!(!out.status.success() && e.contains(want), "{e}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    };
+    let shapes = || Project::shapes(&["sum"]);
+    refused(shapes().set("helper", "helper"), "must be an absolute path");
+    let up = Path::new(HELPER).parent().unwrap().join("..").join("x");
+    refused(
+        shapes().set("helper", up.to_str().unwrap()),
+        "must not contain '..'",
+    );
+    // A symbolic link is followed.
+    #[cfg(unix)]
+    {
+        let project = shapes();
+        let link = project.path("link");
+        std::os::unix::fs::symlink(HELPER, &link).unwrap();
+        let project = project.set("helper", link.to_str().unwrap());
+        assert_eq!(project.run("println(await api.sum([1]))"), "Ok(1)\n");
+    }
+    refused(
+        shapes().set("engine", "wasmi"),
+        "need \"engine\": \"wasmtime\"",
+    );
+    refused(shapes().set("engine", "v8"), "unknown variant `v8`");
+    refused(shapes().set("fuel", 0), "expected 'fuel'");
+}

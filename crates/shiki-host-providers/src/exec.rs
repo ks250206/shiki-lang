@@ -7,6 +7,7 @@
 use crate::graph::{Graph, LIMIT};
 use crate::slab::Slab;
 use std::{
+    any::Any,
     collections::{BTreeMap, VecDeque},
     ffi::{CStr, c_void},
     sync::{
@@ -107,6 +108,20 @@ pub enum Body {
         scopes: Vec<u64>,
         io: bool,
     },
+    /// Work outside the executor, which notifies the handle when it is done.
+    External(Box<dyn External>),
+}
+
+/// The executor cancels and drops it under its lock, so neither may wait.
+pub trait External: Any + Send {
+    fn cancel(&self);
+}
+
+#[cfg(test)]
+impl Resource {
+    pub fn waiters(&self) -> usize {
+        self.waiters.len()
+    }
 }
 
 pub struct Resource {
@@ -181,6 +196,10 @@ struct Task {
     /// Resumed by the deadlock detector.
     dead: bool,
     waits: Vec<u64>,
+    /// The external work that this task waits for. A cancellation reaches it
+    /// at once: the task may still have a long cleanup before it drops it.
+    /// The handle stays here after the wait, which does no harm.
+    external: u64,
     timer: Option<(u64, u64)>,
     group: Option<Group>,
     out: Vec<u8>,
@@ -399,6 +418,23 @@ impl State {
         Ok(())
     }
 
+    /// As [`State::park`], for the end of external work.
+    pub fn park_external(&mut self, id: u64, handle: u64) -> Result<(), &'static CStr> {
+        self.park(id, &[handle])?;
+        let task = self.task(id);
+        task.external = handle;
+        if task.cancelled {
+            self.cancel_external(handle);
+        }
+        Ok(())
+    }
+
+    fn cancel_external(&mut self, handle: u64) {
+        if let Some(Body::External(work)) = self.body(handle) {
+            work.cancel();
+        }
+    }
+
     /// Every waiter tries again: a waiter never owns a delivery it might
     /// lose to a cancellation.
     pub fn notify(&mut self, handle: u64) {
@@ -457,6 +493,7 @@ impl State {
             woken: false,
             dead: false,
             waits: vec![],
+            external: 0,
             timer: None,
             group: None,
             out: vec![],
@@ -671,6 +708,9 @@ impl State {
             return;
         }
         task.cancelled = true;
+        let external = task.external;
+        self.cancel_external(external);
+        let task = self.task(id);
         let grouped = task
             .group
             .as_ref()
@@ -996,7 +1036,7 @@ impl State {
                 self.release(topic);
             }
             Body::Event { io, .. } => self.external -= usize::from(io),
-            Body::Atomic(_) => {}
+            Body::Atomic(_) | Body::External(_) => {}
         }
         true
     }
@@ -1014,7 +1054,12 @@ impl State {
         for &(handle, depth) in &offer.edges {
             match self.body(handle) {
                 Some(Body::Receiver { topic, .. }) => edges.push((*topic, depth)),
-                Some(Body::Gate { state: None, .. } | Body::Atomic(_) | Body::Event { .. })
+                Some(
+                    Body::Gate { state: None, .. }
+                    | Body::Atomic(_)
+                    | Body::Event { .. }
+                    | Body::External(_),
+                )
                 | None => {}
                 Some(_) => edges.push((handle, depth)),
             }
@@ -1230,6 +1275,7 @@ pub fn open(callbacks: Callbacks, workers: usize) -> Option<u64> {
         woken: false,
         dead: false,
         waits: vec![],
+        external: 0,
         timer: None,
         group: None,
         out: vec![],

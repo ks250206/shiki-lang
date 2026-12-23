@@ -3,7 +3,7 @@ title: WIT から型付きの呼び出しを生成する
 description: WebAssembly のインターフェース定義から Shiki のモジュールを生成し、許可した関数に文字列やレコードを渡します。
 ---
 
-標準インタプリタで WebAssembly の関数を呼ぶには、関数の定義を記した `.wit`、実装を含む WebAssembly ファイル、実行を許可するポリシーの3つを用意します。生成した Shiki のモジュールは通常の `import` で使えます。
+Shiki から WebAssembly の関数を呼ぶには、関数の定義を記した `.wit`、実装を含む WebAssembly ファイル、実行を許可するポリシーの3つを用意します。生成した Shiki のモジュールは通常の `import` で使えます。
 
 ## 文字列とレコードを渡す
 
@@ -61,7 +61,22 @@ async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
 
 `wit_modules` のキーにはパッケージと world をつなげた名前を指定します。バージョンがある場合は末尾に `@1.0.0` などが付きます。生成コードの先頭で確認できます。パスはポリシーファイルの位置を基準に解決します。`exports` には WIT 側の関数名を列挙します。interface の関数は `acme:store/kv@1.2.0#get` のように完全な名前で指定します。`get` だけを書いた場合に許可されるのは、world が直接公開する関数だけです。
 
-生成コード内部の `Wit.call` と `Wit.call_unit` は、呼び出すたびに許可、WIT の定義、Shiki の型、実装のシグネチャを確認します。WIT のうち照合するのは、world の名前と、呼び出す関数の引数と戻り値の型です。許可がない場合、これらが生成時と変わった場合、ゲストの実行が失敗した場合は `Err` を返します。ほかの関数の型が変わっても、WIT 全体が対応範囲にあり、[型の Shiki での名前](#取り込み側で使える型)が変わらない限り呼び出せます。整数1個の既存の `Wit.apply` とその許可設定も引き続き利用できます。
+生成コード内部の `Wit.call` と `Wit.call_unit` は、呼び出すたびに許可、WIT の定義、Shiki の型、実装のシグネチャを確認します。WIT のうち照合するのは、world の名前と、呼び出す関数の引数と戻り値の型です。許可がない場合、これらが生成時と変わった場合、ゲストの実行が失敗した場合は `Err` を返します。ほかの関数の型が変わっても、WIT 全体が対応範囲にあり、[型の Shiki での名前](#取り込み側で使える型)が変わらない限り呼び出せます。整数1個の既存の `Wit.apply` とその許可設定も、インタプリタでは引き続き利用できます。
+
+## ネイティブのプログラムから呼び出す
+
+ネイティブのプログラムからも同じように呼び出せます。ビルドしたプログラムに、実行時にポリシーを渡します。
+
+```sh
+shiki build main.shiki --target native -o main
+./main --policy policy.json
+```
+
+ポリシー、`.wit`、WebAssembly ファイルは実行時に読み込まれ、実行ファイルには埋め込まれません。許可の判定、上限、結果、`Err` のメッセージは `shiki run` と同じです。WIT の関数を呼ばないプログラムには、そのためのコードは含まれません。
+
+ネイティブのプログラムで使える型は、インタプリタより少なくなります。`EnumSet` は使えず、固定幅の整数は `U64` だけです。それ以外を受け渡すと、レコードや配列の中にある場合も含めて、ビルドは `SHK-B001` で止まります。生成したモジュールにあっても、プログラムが使わない関数は影響しません。
+
+ポリシーで [Wasmtime](#wasm-gc-のコンポーネントを実行する) を選ぶ場合は、`shiki-component-helper` もプログラムと一緒に配布してください。`helper` を省略すると、`shiki` ではなく、そのプログラムと同じディレクトリから探します。
 
 ## 用意した WIT に合わせてコンポーネントを作る
 
@@ -239,7 +254,7 @@ wasmtime run -W gc=y,function-references=y,exceptions=y --invoke 'summarize(all)
 
 WIT を扱う機能は2つあり、対応する型が異なります。
 
-- **取り込み側**: `shiki wit-bindings` と、生成コードが呼ぶ `Wit.call`・`Wit.call_unit`。WIT の関数を標準インタプリタから呼びます。
+- **取り込み側**: `shiki wit-bindings` と、生成コードが呼ぶ `Wit.call`・`Wit.call_unit`。WIT の関数を標準インタプリタと[ネイティブのプログラム](#ネイティブのプログラムから呼び出す)から呼びます。
 - **生成側**: `shiki build --target wit` と `--target component`。Shiki の公開関数から WIT とコンポーネントを作ります。`--wit` を付けると、用意した WIT に合わせます。
 
 ### 取り込み側で使える型
@@ -290,7 +305,7 @@ shiki wit-bindings wit --world acme:app/service@1.0.0 -o service.shiki
 
 `use` や `type` で別名を付けても、型は定義元の名前のままです。1つの world の中で Shiki の型名が重なる場合、interface の型には `KvV1_2_0Entry` のように同じ接頭辞が付きます。フィールドが同じでも別の型として扱います。
 
-interface の import は、型だけを提供するものに対応しています。関数を含む import には対応していません。interface を import または export する場合、実装に指定できるのはコアモジュールだけです。
+interface の import は、型だけを提供するものに対応しています。関数を含む import には対応していません。interface を import または export する場合、実装に指定できるのは、コアモジュールか、[Wasmtime](#wasm-gc-のコンポーネントを実行する) で動かすコンポーネントです。
 
 ### 生成側で使える型
 
@@ -323,8 +338,8 @@ interface の import は、型だけを提供するものに対応していま�
 | --- | --- | --- |
 | ラベルが33個以上の `flags` | 非対応 | 非対応 |
 | `resource`, `own<T>`, `borrow<T>` | 非対応 | 出力しない |
-| 実行時の `import` | 非対応 | 出力しない |
-| `interface` 単位の export | コアモジュールのみ対応 | `--wit` を付けたときだけ対応 |
+| 実行時の `import` | 非対応 | `--wit` を付けたときだけ対応 |
+| `interface` 単位の export | コアモジュールと、[Wasmtime](#wasm-gc-のコンポーネントを実行する) で動かすコンポーネントに対応 | `--wit` を付けたときだけ対応 |
 | `async` の関数、`stream`, `future`, `error-context` | 非対応 | 出力しない |
 | 用意した WIT に合わせた実装 | ― | [`--wit`](#用意した-wit-に合わせてコンポーネントを作る) で対応。公開する関数のみ |
 
@@ -332,10 +347,10 @@ interface の import は、型だけを提供するものに対応していま�
 
 ### 呼び出せる実装
 
-`module` には、`.wit` と同じ ABI で書いたコアモジュール（WAT または Wasm）か、コンポーネントを指定します。コンポーネントは、1個のコアモジュールの関数を同名で直接公開し、UTF-8 の Canonical ABI を使うものが対象です。コンポーネントでは WIT の型も照合します。データのない `variant` と `enum` は別の型として扱います。コアモジュールでは `.wit` だけが型情報になるため、実装と定義を一緒に管理し、信頼する組み合わせだけを許可してください。
+ここでは既定のエンジン Wasmi について説明します。`module` には、`.wit` と同じ ABI で書いたコアモジュール（WAT または Wasm）か、コンポーネントを指定します。コンポーネントは、1個のコアモジュールの関数を同名で直接公開し、UTF-8 の Canonical ABI を使うものが対象です。コンポーネントでは WIT の型も照合します。データのない `variant` と `enum` は別の型として扱います。コアモジュールでは `.wit` だけが型情報になるため、実装と定義を一緒に管理し、信頼する組み合わせだけを許可してください。
 
-:::caution[`--target component` の出力は、ほとんどが `Wit.call` で動きません]
-`Wit.call` は Wasmi でゲストを実行します。Wasmi は Wasm GC と例外処理（Exception Handling）のどちらの拡張にも対応していません。一方、`--target component` は通常、この両方を使うコンポーネントを作ります。`pub fn add(a: Int, b: Int) -> Int` だけのライブラリでも、呼び出すと `exceptions proposal not enabled` や ``rec group usage requires `gc` proposal to be enabled`` を含む `Err` になります。両方に対応した Wasmtime 51 以降などで実行してください。
+:::caution[`--target component` の出力は、ほとんどが Wasmi で動きません]
+`Wit.call` は、既定では Wasmi でゲストを実行します。Wasmi は Wasm GC と例外処理（Exception Handling）のどちらの拡張にも対応していません。一方、`--target component` は通常、この両方を使うコンポーネントを作ります。`pub fn add(a: Int, b: Int) -> Int` だけのライブラリでも、呼び出すと `exceptions proposal not enabled` や ``rec group usage requires `gc` proposal to be enabled`` を含む `Err` になります。呼び出すには、ポリシーで [Wasmtime を選びます](#wasm-gc-のコンポーネントを実行する)。
 :::
 
 例外は、文字列の連結だけのライブラリです。次の条件をすべての公開関数が満たすと、Wasm GC も例外処理も使わないコンポーネントになり、`Wit.call` から呼べます。
@@ -379,6 +394,54 @@ shiki wit-bindings greeting.wit -o greeting_api.shiki
 shiki run main.shiki --policy greeting.json
 ```
 
+### Wasm GC のコンポーネントを実行する
+
+別のプログラム `shiki-component-helper` を使うと、コンポーネントを Wasmtime で実行できます。Wasmi では動かない Wasm GC、例外処理、`interface` 単位の export、複数のコアモジュールを合成したコンポーネントに対応します。既定は Wasmi のままで、`shiki` 本体に Wasmtime は含まれません。
+
+プログラムはリポジトリからビルドします。Rust が必要です。
+
+```sh
+cargo build --release --locked --manifest-path crates/shiki-component-helper/Cargo.toml
+```
+
+`crates/shiki-component-helper/target/release` にできた `shiki-component-helper`（Windows では `shiki-component-helper.exe`）を、`shiki` か[ネイティブのプログラム](#ネイティブのプログラムから呼び出す)の実行ファイルと同じディレクトリにコピーします。次に、必要な項目へ `"engine": "wasmtime"` を加えます。
+
+```json title="policy.json"
+{
+  "wit_modules": {
+    "shiki:library/library": {
+      "interface": "library.wit",
+      "module": "library.component.wasm",
+      "exports": ["add"],
+      "engine": "wasmtime"
+    }
+  }
+}
+```
+
+| キー | 意味 |
+| --- | --- |
+| `engine` | `"wasmi"`（既定）または `"wasmtime"`。失敗しても、もう一方には切り替わらない |
+| `helper` | プログラムが `shiki` やネイティブのプログラムと同じ場所にないときの絶対パス。`PATH` は検索しない。`..` は使えない。シンボリックリンクはたどる |
+| `fuel` | 1回の呼び出しに使える fuel。既定は1,000万、最大は1,000億。100万回のループでも既定値では足りない |
+
+`helper` と `fuel` は `"wasmtime"` のときだけ指定できます。生成したモジュール、エフェクト、結果の型は、どちらのエンジンでも同じです。プログラムが見つからないときは、そのパスを含む `Err` を返します。
+
+Shiki は呼び出しの前に、関数とそのすべての型を、コンポーネントと `.wit` の間で照合します。インターフェース名はバージョンまで完全に一致する必要があります。`acme:store/kv@1.0.0#get` を許可しても、`@1.2.0` は呼び出しません。関数やリソースを import するコンポーネントは拒否します。型だけの import は使えます。
+
+ヘルパープロセスは、実行中のプログラムの中で `helper` のパスごとに1つです。同じパスを使う項目はプロセスを共有し、呼び出しは順に処理されます。プロセスは最初の呼び出しで起動し、コンパイル済みのコンポーネントを保持しますが、インスタンスは呼び出しごとに作り直します。ポリシーの `timeout_ms`（既定は10秒）は、ファイルの読み込みから結果が届くまでの全体に適用され、前の呼び出しを待つ時間やコンパイルも含みます。時間切れやキャンセルから 250 ms 以内にヘルパーが止まらなければ、Shiki がプロセスを終了し、次の呼び出しで新しく起動します。
+
 ### 上限
 
+ここに挙げるのは Wasmi の上限です。Wasmtime で異なるものは下の表にまとめています。
+
 ゲストのインスタンスは呼び出しごとに作り直します。開始関数やホストへの import は実行できません。定義は、ディレクトリ内の全ファイルを合わせて 64 KiB まで、公開関数は256個まで、引数は各64個までです。型の入れ子は末端の型を含めて、引数では20段まで、戻り値では21段までです。公開関数の引数と戻り値から展開する型は、1ファイルの合計で2,048個までです。同じ型でも、使うたびに中の型まで数えます。公開関数が使わない型は数えません。モジュールは 4 MiB、ゲストのメモリは 32 MiB、可変長データの受け渡しは入力と出力それぞれ 64 KiB が上限です。実行には1回あたり 1,000 万 fuel の制限があります。
+
+| 項目 | Wasmtime の場合 |
+| --- | --- |
+| コンポーネント | 1 MiB |
+| 線形メモリと Wasm GC のヒープ | 各メモリとヒープがそれぞれ 32 MiB、合計 64 MiB |
+| コンポーネント内のインスタンス、メモリ、テーブル | 32個、8個、8個 |
+| データ | すべての引数の合計と結果が、それぞれ 64 KiB。数値などの固定長の値も数える |
+| ヘルパープロセスのメモリ | 512 MiB。macOS では検査とコンパイルに使うメモリが対象で、上の行のゲストのメモリと Wasm GC のヒープ、コンパイル済みのコードは含まない |
+| 時間 | ポリシーの `timeout_ms` |

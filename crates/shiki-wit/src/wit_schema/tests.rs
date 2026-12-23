@@ -1396,3 +1396,28 @@ fn paths_that_are_not_utf_8_are_rejected() {
     }
     load(&dir, None).unwrap();
 }
+
+#[test]
+fn conformance_of_an_unknown_function_is_an_error() {
+    let schema = parse("package a:b; world w { export f: func(); }", None);
+    let mut key = schema.functions[0].key.clone();
+    schema.conform_function(&schema, &key).unwrap();
+    key.function = "g".into();
+    let e = schema.conform_function(&schema, &key).unwrap_err();
+    assert_eq!(e.to_string(), "the expected WIT has no export g");
+}
+
+#[test]
+fn only_regular_files_are_opened() {
+    let dir = package(&[("a.wit", "")]);
+    assert!(open_regular(&dir.path().join("a.wit")).unwrap().is_some());
+    assert!(open_regular(dir.path()).unwrap().is_none());
+    assert!(open_regular(&dir.path().join("none")).is_err());
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        assert!(open_regular(&fifo).unwrap().is_none());
+    }
+}

@@ -6,9 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 # The archive is linked only into programs that start tasks, use a
-# synchronization primitive (ADR 0352) or perform a network or database
-# operation (ADR 0349). A program links the sections it reaches, so every
-# feature has entry points of its own and no table names them all.
+# synchronization primitive (ADR 0352), perform a network or database
+# operation (ADR 0349) or call a WIT component (ADR 0365). A program links the
+# sections it reaches, so every feature has entry points of its own and no
+# table names them all.
 [lib]
 crate-type = ["staticlib", "rlib"]
 
@@ -16,6 +17,7 @@ crate-type = ["staticlib", "rlib"]
 default = [
     "tasks", "net", "http", "tls", "https", "websocket", "sql", "db",
     "http2", "http3", "eventstore", "smtp", "serial", "rpc", "webrtc", "ai",
+    "component",
 ]
 # Tasks, channels and locks need only the standard library.
 tasks = []
@@ -49,6 +51,8 @@ rpc = ["http", "serde_json/raw_value"]
 webrtc = ["net", "dep:str0m"]
 # Ai services, over TLS for generation.
 ai = ["http", "tls", "dep:base64", "dep:zeroize", "serde_json/raw_value", "serde_json/float_roundtrip"]
+# Wit.call and Wit.call_unit, through the crate that the interpreter uses.
+component = ["dep:serde", "dep:serde_json", "dep:shiki-wit"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io-util", "macros", "sync"], optional = true }
@@ -79,6 +83,7 @@ h3 = { version = "0.0.9", optional = true }
 h3-quinn = { version = "0.0.12", optional = true }
 serial2 = { version = "0.2.40", optional = true }
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
+shiki-wit = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures-util = "0.3"

@@ -2,8 +2,11 @@
 //! permission never enables guest stdin, environment, cwd or stderr access.
 use super::{Control, LIMIT, Policy, Result, Span, Value, array, int, read_text, string, text};
 use serde::Deserialize;
-use std::{collections::BTreeMap, io::ErrorKind, path::Path, process::Stdio};
+use shiki_wit::spawning::Turn;
+use std::{collections::BTreeMap, io::ErrorKind, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
+
+const STOPPED: &str = "timeout or cancellation";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +81,30 @@ impl Policy {
             }
             command.stdin(Stdio::null()).stderr(Stdio::null());
         }
-        let mut child = command.spawn()?;
+        // One limit for the wait before the start and for the child.
+        let stopped = ctrl.interrupt();
+        tokio::pin!(stopped);
+        // The helper of a concurrent `Wit.call` must not inherit the pipes.
+        // Its start can take long, so this wait ends like any other.
+        let turn = tokio::select! {
+            biased;
+            _ = &mut stopped => return Err(STOPPED.into()),
+            turn = async {
+                loop {
+                    if let Some(turn) = Turn::try_now() {
+                        return turn;
+                    }
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            } => turn,
+        };
+        // The request may have come after the last look at it.
+        if ctrl.cancelled() {
+            return Err(STOPPED.into());
+        }
+        let child = command.spawn();
+        drop(turn);
+        let mut child = child?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("stdout unavailable")?;
         let stderr = child.stderr.take();
@@ -102,7 +128,7 @@ impl Policy {
         };
         let result = tokio::select! {
             biased;
-            _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+            _ = &mut stopped => Err(STOPPED.into()),
             result = async {
                 let (_, out, err) = tokio::try_join!(write,read_text(stdout,limit),errors)?;
                 let status = child.wait().await?;
@@ -123,5 +149,128 @@ impl Policy {
             child.wait().await?;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{Arc, OnceLock},
+        time::Instant,
+    };
+
+    /// A command that leaves a file behind, called through both operations.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        policy: Policy,
+        args: Vec<Value>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let shell = if cfg!(windows) {
+                let root = std::env::var("SystemRoot").unwrap();
+                [format!("{root}\\System32\\cmd.exe"), "/c".into()]
+            } else {
+                ["/bin/sh".into(), "-c".into()]
+            };
+            let script = format!("echo x>{}", dir.path().join("ran").display());
+            let argv = [&shell[..], &[script]].concat();
+            let policy = serde_json::from_value(serde_json::json!({
+                "processes": [argv], "spawns": [{ "argv": argv }],
+            }));
+            let list = |items: Vec<Value>| Value::Array(items.into(), 1);
+            let words = argv[1..].iter().cloned().map(string).collect();
+            let args = vec![
+                string(argv[0].clone()),
+                list(words),
+                string(String::new()),
+                list(vec![]),
+                string(String::new()),
+            ];
+            Self {
+                dir,
+                policy: policy.unwrap(),
+                args,
+            }
+        }
+
+        fn call(&self, name: &str, ctrl: &Control) -> std::result::Result<(), String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let called = runtime.block_on(self.policy.process(ctrl, name, &self.args));
+            called.map(drop).map_err(|e| e.to_string())
+        }
+
+        fn ran(&self) -> bool {
+            self.dir.path().join("ran").exists()
+        }
+    }
+
+    fn control(timeout: Duration) -> (Control, Arc<OnceLock<Instant>>) {
+        let stop = Arc::new(OnceLock::new());
+        let ctrl = Control {
+            host_timeout: Some(timeout),
+            groups: vec![(stop.clone(), 1)],
+            ..Control::default()
+        };
+        (ctrl, stop)
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+    const NAMES: [&str; 2] = ["Process.run", "Process.spawn"];
+
+    /// The start of a helper that hangs holds the lock for as long.
+    #[test]
+    fn a_held_spawn_lock_stops_neither_the_timeout_nor_a_cancellation() {
+        for name in NAMES {
+            let fixture = Fixture::new();
+            let turn = Turn::try_now().unwrap();
+            let start = Instant::now();
+            let (ctrl, _) = control(Duration::from_millis(100));
+            assert_eq!(fixture.call(name, &ctrl), Err(STOPPED.into()));
+            assert!(start.elapsed() >= Duration::from_millis(100));
+
+            let (ctrl, stop) = control(LONG);
+            let canceller = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                stop.set(Instant::now()).unwrap();
+            });
+            assert_eq!(fixture.call(name, &ctrl), Err(STOPPED.into()));
+            canceller.join().unwrap();
+            assert!(start.elapsed() < LONG / 4, "{:?}", start.elapsed());
+            drop(turn);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!fixture.ran(), "{name}");
+
+            // The failed calls left the lock free, and the command works.
+            assert_eq!(fixture.call(name, &control(LONG).0), Ok(()));
+            assert!(fixture.ran(), "{name}");
+        }
+    }
+
+    /// The lock becomes free right after the cancellation, so the waiting call
+    /// can get it before it sees the request.
+    #[test]
+    fn a_cancelled_call_does_not_start_its_child() {
+        for name in NAMES {
+            let fixture = Fixture::new();
+            for i in 0..20 {
+                let turn = Turn::try_now().unwrap();
+                let (ctrl, stop) = control(LONG);
+                let other = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_micros(10_000 + 300 * i));
+                    stop.set(Instant::now()).unwrap();
+                    drop(turn);
+                });
+                assert_eq!(fixture.call(name, &ctrl), Err(STOPPED.into()));
+                other.join().unwrap();
+            }
+            assert!(!fixture.ran(), "{name}");
+        }
     }
 }

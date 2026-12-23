@@ -38,6 +38,36 @@ pub(super) struct Resolved {
     pub files: Vec<SourceFile>,
 }
 
+/// `None` for everything but a regular file. Opening a FIFO blocks until
+/// someone writes to it, so this looks before it opens. On Unix the open does
+/// not block either, in case the file was replaced in between.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<Option<fs::File>> {
+    if !fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // `libc` is not a dependency of this crate.
+        const O_NONBLOCK: i32 = if cfg!(target_vendor = "apple") {
+            0x4
+        } else {
+            0o4000
+        };
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
 struct Loader<'a> {
     limits: &'a Limits,
     root: PathBuf,
@@ -70,14 +100,11 @@ impl Loader<'_> {
         }
         let real = self.inside(path)?;
         let io = |e| Error::io(path, e);
-        // Check the type before opening. Opening a FIFO would block.
-        if !fs::metadata(&real).map_err(io)?.is_file() {
+        let Some(file) = open_regular(&real).map_err(io)? else {
             return Err(Error::at(shown, "expected a regular WIT file"));
-        }
+        };
         let mut data = Vec::new();
-        fs::File::open(&real)
-            .map_err(io)?
-            .take(self.limits.file_bytes + 1)
+        file.take(self.limits.file_bytes + 1)
             .read_to_end(&mut data)
             .map_err(io)?;
         self.bytes += data.len() as u64;

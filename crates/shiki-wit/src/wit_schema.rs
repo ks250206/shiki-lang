@@ -10,6 +10,7 @@ mod compare;
 mod names;
 mod source;
 mod spelling;
+pub(crate) use source::open_regular;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,13 @@ use wit_parser::{
     Function, Resolve, Span, Type, WorldId, WorldItem, WorldKey,
     abi::{AbiVariant, WasmSignature},
 };
+
+/// The prelude of Shiki, whose names a generated type must not take. The
+/// interpreter tests that its own list is the same.
+pub const PRELUDE_TYPES: &[&str] = &[
+    "Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char", "Option", "Result", "Array",
+    "Iterator", "Map", "Set", "Tensor", "Quantity",
+];
 
 /// Part of every cache key. Increase it when the same files resolve to a
 /// different schema.
@@ -617,6 +625,11 @@ impl Schema {
     /// that the core module does not use.
     pub fn conform_imports(&self, actual: &Self) -> Result<(), Error> {
         compare::conform(self, actual, Direction::Import, true)
+    }
+
+    /// The same for one function, as a grant names it.
+    pub fn conform_function(&self, actual: &Self, key: &Key) -> Result<(), Error> {
+        compare::conform_function(self, actual, key)
     }
 
     /// The WIT as written, for `wit-component`.

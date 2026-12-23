@@ -1,7 +1,7 @@
 //! Conformance of two schemas. Functions are matched by key, and types by
 //! identity and definition. Both sides are WIT here, so the order of record
 //! fields and of cases is part of the ABI and has to agree.
-use super::{Direction, Error, FunctionRow, Kind, Problem, Schema, TypeName, TypeRef};
+use super::{Direction, Error, FunctionRow, Key, Kind, Problem, Schema, TypeName, TypeRef};
 use std::collections::{HashMap, HashSet};
 use wit_parser::Type;
 
@@ -281,6 +281,35 @@ impl Comparison<'_> {
     }
 }
 
+impl<'a> Comparison<'a> {
+    fn new(expected: &'a Schema, actual: &'a Schema) -> Self {
+        Self {
+            expected,
+            actual,
+            seen: HashMap::new(),
+        }
+    }
+
+    fn row(&mut self, row: &FunctionRow, problems: &mut Vec<Problem>) {
+        match self.actual.function(&row.key) {
+            Some(found) => self.function(row, found, problems),
+            None => problems.push(Problem {
+                location: row.location.clone(),
+                message: format!("missing {}", row.key),
+            }),
+        }
+    }
+}
+
+pub(super) fn conform_function(expected: &Schema, actual: &Schema, key: &Key) -> Result<(), Error> {
+    let row = expected
+        .function(key)
+        .ok_or_else(|| Error::one(None, format!("the expected WIT has no {key}")))?;
+    let mut problems = Vec::new();
+    Comparison::new(expected, actual).row(row, &mut problems);
+    Error::unless_empty(problems)
+}
+
 pub(super) fn conform(
     expected: &Schema,
     actual: &Schema,
@@ -288,36 +317,19 @@ pub(super) fn conform(
     partial: bool,
 ) -> Result<(), Error> {
     let mut problems = Vec::new();
-    let mut comparison = Comparison {
-        expected,
-        actual,
-        seen: HashMap::new(),
-    };
-    let rows = |schema: &'_ Schema| {
-        schema
-            .functions
-            .iter()
-            .filter(|f| f.key.direction == direction)
-            .map(|f| f.key.clone())
-            .collect::<Vec<_>>()
-    };
-    for key in rows(expected) {
-        let row = expected.function(&key).expect("a row of this schema");
-        match actual.function(&key) {
-            Some(found) => comparison.function(row, found, &mut problems),
-            None if partial => {}
-            None => problems.push(Problem {
-                location: row.location.clone(),
-                message: format!("missing {key}"),
-            }),
+    let mut comparison = Comparison::new(expected, actual);
+    let wanted = |f: &&FunctionRow| f.key.direction == direction;
+    for row in expected.functions.iter().filter(wanted) {
+        if partial && actual.function(&row.key).is_none() {
+            continue;
         }
+        comparison.row(row, &mut problems);
     }
-    for key in rows(actual) {
-        if expected.function(&key).is_none() {
-            let row = actual.function(&key).expect("a row of this schema");
+    for row in actual.functions.iter().filter(wanted) {
+        if expected.function(&row.key).is_none() {
             problems.push(Problem {
                 location: row.location.clone(),
-                message: format!("unexpected {key}"),
+                message: format!("unexpected {}", row.key),
             });
         }
     }

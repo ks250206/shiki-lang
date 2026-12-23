@@ -23,7 +23,7 @@ current behavior.
 | --- | --- |
 | Generator | [component.shiki](../compiler/component.shiki) always emits `package shiki:library; world library`. Exports are pure, synchronous, non-generic `pub fn` declarations of the entry module. There are no imports, interfaces, resources or flags. |
 | Schema | [wasm.rs](../crates/shiki-cli/src/interop/wasm.rs) pairs the Shiki function list with the world's exports using `zip`. Only the number of functions is checked. Field and case rows are also positional. |
-| Importer | [host/wit](../crates/shiki-interpreter/src/host/wit/interface.rs) reads one file with one world, direct function exports and no imports. It rejects fixed-width integers, flags and resources. Every call creates a new instance. |
+| Importer | [shiki-wit](../crates/shiki-wit/src/interface.rs) reads one file with one world, direct function exports and no imports. It rejects fixed-width integers, flags and resources. Every call creates a new instance. |
 | Host | Wasmi, without Wasm GC or Exception Handling. It rejects ordinary `--target component` output, at the exceptions or GC section. The exception is the string concatenation path of ADR 0336, for functions with at most 8 `String` parameters (16 flat slots). |
 | Memory | The library arena and the WASI scratch area claim the same bytes. See [Memory](#5-linear-memory-and-arena-lifetimes). |
 

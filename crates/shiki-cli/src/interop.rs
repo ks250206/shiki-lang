@@ -452,12 +452,6 @@ fn emit_component(
             &format!("{layout}\0{PRELUDE}\0{snapshot}"),
         )?
     };
-    component::publish_library(target, path, &description, &hex, json).map_err(|e| {
-        if target == "wit" {
-            invalid(e)
-        } else {
-            error(e)
-        }
-        .into()
-    })
+    let report = component::publish_library(target, path, &description, &hex, json);
+    Ok(report.map_err(if target == "wit" { invalid } else { error })?)
 }

@@ -113,6 +113,8 @@ pub struct Policy {
     c_functions: std::collections::BTreeMap<String, c::Grant>,
     wit: Option<PathBuf>,
     wit_modules: std::collections::BTreeMap<String, wit::Grant>,
+    #[serde(skip)]
+    wit_sessions: wit::Sessions,
 }
 
 #[derive(Clone, Default)]
@@ -409,22 +411,35 @@ impl Control {
     }
 
     pub fn cancelled(&self) -> bool {
+        self.cancelled_at().is_some()
+    }
+
+    /// When the cancellation took effect. A cleanup has some time of its own
+    /// before one from outside reaches it.
+    pub(super) fn cancelled_at(&self) -> Option<Instant> {
         const GRACE: Duration = Duration::from_millis(250);
-        self.deadlines.iter().enumerate().any(|(i, deadline)| {
-            if !deadline.expired() {
-                return false;
+        let cleaning = self.cleaning.as_ref();
+        let deadlines = self.deadlines.iter().enumerate().filter_map(|(i, d)| {
+            if !d.expired() {
+                return None;
             }
-            let since = deadline.since.get_or_init(Instant::now);
-            self.cleaning
-                .as_ref()
-                .is_none_or(|c| i >= c.outer_deadlines)
-                || since.elapsed() >= GRACE
-        }) || self.groups.iter().enumerate().any(|(i, (stop, _))| {
-            stop.get().is_some_and(|since| {
-                self.cleaning.as_ref().is_none_or(|c| i >= c.outer_groups)
-                    || since.elapsed() >= GRACE
+            let since = *d.since.get_or_init(Instant::now);
+            if cleaning.is_some_and(|c| i < c.outer_deadlines) {
+                return (since.elapsed() >= GRACE).then(|| since + GRACE);
+            }
+            Some(match d.end {
+                End::Real(end) => end,
+                End::Virtual { .. } => since,
             })
-        })
+        });
+        let groups = self.groups.iter().enumerate().filter_map(|(i, (stop, _))| {
+            let since = *stop.get()?;
+            if cleaning.is_some_and(|c| i < c.outer_groups) {
+                return (since.elapsed() >= GRACE).then(|| since + GRACE);
+            }
+            Some(since)
+        });
+        deadlines.chain(groups).min()
     }
     async fn interrupt(&self) {
         let limit = tokio::time::Instant::now() + self.host_timeout.unwrap_or(self.waits.limit);
@@ -857,7 +872,9 @@ impl Policy {
             }
             "Wit.call" | "Wit.call_unit" => {
                 let grant = self.wit_modules.get(text(&a[0])).ok_or_else(denied)?;
-                return grant.call(ctrl, name, a, schema);
+                // Only the component helper needs it. Wasmi stops by fuel.
+                let deadline = Instant::now() + self.timeout();
+                return wit::call(grant, ctrl, &self.wit_sessions, deadline, name, a, schema);
             }
             "Wit.apply" => {
                 return apply(self.wit.as_deref().ok_or_else(denied)?, a[0].integer()).map(int);

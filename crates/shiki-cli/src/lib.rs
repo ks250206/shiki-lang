@@ -406,6 +406,9 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
             .replacen("#include <shiki_host_tasks.h>", TASKS_HEADER, 1)
             .replacen("#include <shiki_host_net.h>", NET_HEADER, 1)
             .into();
+        if native_codegen::uses_wit(&input.core) {
+            prefix.push_str("#define SHIKI_WIT 1\n");
+        }
         stage_archive(dir, target, "host_providers", provider_link::host())?;
     }
     // Task.sleep follows the policy that the host module loads.
