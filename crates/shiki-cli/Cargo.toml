@@ -310,6 +310,10 @@ name = "selfhost_async"
 path = "tests/selfhost_async.rs"
 
 [[test]]
+name = "selfhost_process"
+path = "tests/selfhost_process.rs"
+
+[[test]]
 name = "selfhost_sync"
 path = "tests/selfhost_sync.rs"
 

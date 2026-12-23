@@ -60,7 +60,7 @@ Interpreter supports every row. "Native" is the Stage 2 native target of
 | `Cli.read_line`, `is_terminal`, `color`, `progress` | yes | yes | yes | `fd_read`, `fd_fdstat_get`, `NO_COLOR` |
 | `Sys.platform` | yes | yes | yes | The compile target, one CPU |
 | `Cli.read_frame` | SHK-B001 | SHK-B001 | SHK-B001 | Framed input is a compiler service |
-| `Process.run`, `Process.spawn` | yes | SHK-B001 | SHK-B001 | WASI cannot start a process |
+| `Process.run`, `Process.spawn`, `std.process.start` | yes | SHK-B001 | SHK-B001 | WASI cannot start a process |
 | `Signal.listen`, `Signal.next` | yes | SHK-B001 | SHK-B001 | WASI delivers no signals |
 | `Sys.hostname`, `Sys.pid` | yes | SHK-B001 | SHK-B001 | WASI exposes neither |
 | `Sys.cwd` | yes | SHK-B001 | SHK-B001 | Paths are relative to a granted root |

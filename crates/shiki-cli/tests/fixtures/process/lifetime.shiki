@@ -1,0 +1,99 @@
+// #685, ADR 0376. No child outlives its owner, however the owner ends. Each
+// job writes its own process ID and that of a child of its own, so the test
+// can look for both. `kill -0` also finds a zombie.
+import std.process as process
+
+async fn job(name: String) -> Result[process.Child, String] effects { Async, Clock, FileSystem, Process } {
+  let run = process.command("/bin/sh").with_args(["-c", "sleep 60 & echo $$ $! ready; wait"])
+  let child = await process.start(run, process.to_file(name))?
+  while !(await Fs.read_text("runs/" + name)?.contains("ready")) { await Task.sleep(5)? }
+  Ok(child)
+}
+
+async fn alive(name: String) -> Result[Bool, String] effects { Async, FileSystem, Process } {
+  let probe = process.command("/bin/sh").with_args(["-c", "read a b c < \"$0\"; kill -0 $a || kill -0 $b", name])
+  let child = await process.start(probe, process.discard())?
+  Ok(await child.wait()? == 0)
+}
+
+// The first process is gone with its owner. The system then reaps the other.
+async fn gone(name: String) -> Result[String, String] effects { Async, Clock, FileSystem, Process } {
+  for _ in 0..<1000 {
+    if !(await alive(name)?) {
+      return Ok(name + " gone")
+    }
+    await Task.sleep(5)?
+  }
+  Ok(name + " ALIVE")
+}
+
+async fn falls_through(name: String) -> Result[Unit, String] effects { Async, Clock, FileSystem, Process, Console } {
+  let child = await job(name)?
+  println(await child.try_wait())
+  Ok(())
+}
+
+async fn returns(name: String) -> Result[Int, String] effects { Async, Clock, FileSystem, Process } {
+  let child = await job(name)?
+  if await child.try_wait()? == None {
+    return Ok(1)
+  }
+  Ok(2)
+}
+
+async fn fails(name: String) -> Result[Int, String] effects { Async, Clock, FileSystem, Process } {
+  let child = await job(name)?
+  let text = await Fs.read_text("runs/no-such-file")?
+  await child.wait()
+}
+
+async fn keeps(name: String) -> Result[Int, String] effects { Async, Clock, FileSystem, Process } {
+  let child = await job(name)?
+  await child.wait()
+}
+
+async fn sleeps(name: String) -> Result[Int, String] effects { Async, Clock, FileSystem, Process } {
+  let child = await job(name)?
+  await Task.sleep(9000)?
+  await child.wait()
+}
+
+async fn wins(name: String) -> Result[Int, String] effects { Async, Clock, FileSystem } {
+  while !(await Fs.exists("runs/" + name)?) { await Task.sleep(5)? }
+  while !(await Fs.read_text("runs/" + name)?.contains("ready")) { await Task.sleep(5)? }
+  Ok(0)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, FileSystem, Process, Console } {
+  println(await falls_through("scope"))
+  println(await gone("scope"))
+  println(await returns("return"))
+  println(await gone("return"))
+  println(await fails("question"))
+  println(await gone("question"))
+  let killed = await job("kill")?
+  println(await alive("kill"))
+  println(await killed.kill())
+  println(await gone("kill"))
+  println(await killed.wait())
+  println(await killed.kill())
+  let late = await job("timeout")?
+  println(await Task.timeout(50, late.wait()))
+  println(await gone("timeout"))
+  println(await late.wait())
+  println(await Task.timeout(1500, keeps("timeout-owner")))
+  println(await gone("timeout-owner"))
+  println(await Task.timeout(1500, sleeps("timeout-sleep")))
+  println(await gone("timeout-sleep"))
+  println(await Task.select(keeps("select"), wins("select")))
+  println(await gone("select"))
+  println(await Task.select(sleeps("select-sleep"), wins("select-sleep")))
+  println(await gone("select-sleep"))
+  // Copies of a handle stand for one child.
+  let first = await job("copies")?
+  let copies = [first, first]
+  println(await copies[0].kill())
+  println(await copies[1].wait())
+  println(await gone("copies"))
+  Ok(())
+}

@@ -16,7 +16,7 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 | `Environment` | `Env.get`, `Env.list` | `"environment": ["VAR_NAME"]` |
 | `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | `"network": { "clients": [...], "servers": [...] }` |
 | `Database` | `Sql.*`, `Db.*`, `EventStore.*` | `"databases": { "app": { "engine": "sqlite", ... } }` |
-| `Process` | `Process.*`, `Sys.*`, `Signal.*` | `"spawns": [...]` |
+| `Process` | `Process.*`, `std.process`, `Sys.*`, `Signal.*` | `"spawns": [...]`, [`"starts": [...]`](../../guide/process/) |
 | `Serial` | `Serial.*` | `"serial": [...]` |
 | `Ai` / `Llm` | `Ai.*` (remote calls) | `"ai": [...]` |
 

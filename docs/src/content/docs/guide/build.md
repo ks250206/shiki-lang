@@ -205,6 +205,7 @@ Ok(())
 | `file_limit` | 1 回で読み書きする量の上限。既定は 4 MiB |
 | `environment` | `Env.get`・`Env.list` に見せる変数名 |
 | `processes`、`spawns` | `Process.run`、`Process.spawn`。引数全体、環境変数、作業ディレクトリ、標準入力の有無まで一致する場合だけ起動 |
+| `starts` | [`std.process` の `start`](../process/)。ディレクトリ単位の許可、ファイルへの出力、最大 7 日の期限 |
 | `timeout_ms` | 子プロセスを待つ時間。10 秒を超える値は `Task.sleep` の上限にもなる |
 | `system`、`signals` | `Sys.*` の項目と、`Signal.listen` で受け取るシグナル |
 | `random` | `Random.bytes`、`std.uuid`・`std.ulid`・`std.nanoid` の生成関数 |
