@@ -19,6 +19,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki run file.shiki --target wasm-gc` | Run in Node.js 24+ with `auto` or `core`. Unsupported programs and `legacy` produce `SHK-B001` |
 | `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|wasip2\|wasm-gc\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
 | `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, Core IR, or Python/Rust/C# FFI |
+| `shiki wit-bindings FILE.wit [-o FILE.shiki]` | [Generate typed calls from WIT](../../guide/wit/) on standard output or in a new file |
 | `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
