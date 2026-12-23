@@ -9,8 +9,22 @@ use super::*;
 pub(super) struct Owners {
     /// Sessions that this machine opened and no record owns yet.
     opened: Vec<i64>,
-    /// Owners without a name, from which the running statement borrows.
+    /// Owners without a name, from which the running expression borrows.
     kept: Vec<Value>,
+    /// What each field read does, by its span.
+    reads: crate::types::SpanMap<Read>,
+}
+
+/// What reading a field does to the owner that it is read from. The type
+/// decides, as in `owned_field` of lower.shiki: an empty Option moves too.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+enum Read {
+    /// The field can own a session, so the read takes the whole value apart.
+    Move,
+    /// The field is a handle, which needs the session that it came from.
+    Borrow,
+    Copy,
 }
 
 impl Vm<'_> {
@@ -19,7 +33,7 @@ impl Vm<'_> {
         self.owners.kept.len()
     }
 
-    /// The end of the statement or expression that borrowed from these.
+    /// The end of the expression that borrowed from these.
     #[inline(always)]
     pub(super) fn settle(&mut self, mark: usize) {
         self.owners.kept.truncate(mark);
@@ -44,12 +58,15 @@ impl Vm<'_> {
         &mut self,
         _: &Expr,
         _: &Name,
+        _: Span,
         _: &mut Env,
     ) -> Result<Option<Value>, Exit> {
         Ok(None)
     }
 
     pub(super) fn keep_shadowed(&self, _: &ScopeFrame, _: &mut ScopeFrame) {}
+
+    pub(super) fn keep_borrowed(&mut self, _: usize, _: &mut ScopeFrame) {}
 }
 
 /// Whether `v` owns a session. Only an affine type can, or an Option, Result
@@ -72,6 +89,83 @@ fn owns(globals: &Globals, v: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// The number of distinct types that `holds` looks into. Native code has the
+/// same limit, and refuses a program with a larger type.
+#[cfg(not(target_family = "wasm"))]
+const BREADTH: usize = 256;
+
+/// The type of the only field of a record.
+#[cfg(not(target_family = "wasm"))]
+fn only<'g>(globals: &'g Globals, record: &str, field: &str) -> Option<&'g crate::Ty> {
+    let fields = globals.records.get(record).filter(|f| f.len() == 1)?;
+    fields.get(field)
+}
+
+/// The handle of the sessions that `owner` owns, if it is the `Session` type
+/// of a generated module. Only such a module has a function that opens one.
+#[cfg(not(target_family = "wasm"))]
+fn handle<'g>(globals: &'g Globals, owner: &crate::Ty) -> Option<&'g crate::Ty> {
+    let crate::Ty::Named(name, args) = owner else {
+        return None;
+    };
+    if !args.is_empty() || !globals.affine.contains(name) {
+        return None;
+    }
+    let handle = only(globals, name, "handle")?;
+    let crate::Ty::Named(reference, _) = handle else {
+        return None;
+    };
+    let number = only(globals, reference, "session")?;
+    let opens = |f: &crate::types::Signature| {
+        f.params.is_empty()
+            && matches!(&f.result, crate::Ty::Result(t, e) if **t == *owner && **e == crate::Ty::String)
+    };
+    (*number == crate::Ty::Int && globals.functions.values().any(opens)).then_some(handle)
+}
+
+/// Whether `ty` is the type of the handle of a session.
+#[cfg(not(target_family = "wasm"))]
+fn borrowed(globals: &Globals, ty: &crate::Ty) -> bool {
+    let mut owners = globals.affine.iter();
+    owners.any(|name| handle(globals, &crate::Ty::Named(name.clone(), vec![])) == Some(ty))
+}
+
+/// Whether a value of the type can own a session: `holds` of owners.shiki.
+#[cfg(not(target_family = "wasm"))]
+fn holds(globals: &Globals, ty: &crate::Ty, seen: &mut Vec<crate::Ty>) -> bool {
+    use crate::Ty;
+    let (name, args) = match ty {
+        Ty::Option(t) => return holds(globals, t, seen),
+        Ty::Result(t, e) => return holds(globals, t, seen) || holds(globals, e, seen),
+        Ty::Named(name, args) if name == TUPLE => {
+            return args.iter().any(|t| holds(globals, t, seen));
+        }
+        Ty::Named(name, args) if globals.affine.contains(name) => (name, args),
+        _ => return false,
+    };
+    if handle(globals, ty).is_some() {
+        return true;
+    }
+    if seen.len() >= BREADTH || seen.contains(ty) {
+        return false;
+    }
+    seen.push(ty.clone());
+    let params = globals.type_parameters(name).unwrap_or_default();
+    let mut part = |t: &Ty| {
+        let t = t.substitute(&mut |t| match t {
+            Ty::Param(p) => args.get(params.iter().position(|q| q == p)?).cloned(),
+            _ => None,
+        });
+        holds(globals, &t, seen)
+    };
+    if let Some(fields) = globals.records.get(name) {
+        return fields.values().any(part);
+    }
+    let tags = globals.enums.get(name).into_iter().flatten();
+    let payloads = tags.filter_map(|tag| globals.variants.get(tag));
+    payloads.flat_map(|(_, ts)| ts).any(&mut part)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -129,13 +223,29 @@ impl Vm<'_> {
         owns(self.globals, slot).then(|| std::mem::replace(slot, UNIT))
     }
 
-    /// `base.field` if `base` owns a session. Reading another owner out of it
-    /// moves the whole value. Any other read borrows from it.
+    fn read(&mut self, span: Span) -> Read {
+        if let Some(read) = self.owners.reads.get(&span) {
+            return *read;
+        }
+        // The checker has typed every field. `Copy` never ends a session early.
+        let read = match self.types.get(&span) {
+            Some(ty) if holds(self.globals, ty, &mut Vec::new()) => Read::Move,
+            Some(ty) if borrowed(self.globals, ty) => Read::Borrow,
+            _ => Read::Copy,
+        };
+        self.owners.reads.insert(span, read);
+        read
+    }
+
+    /// `base.field` if `base` owns a session. Reading a part that can own one
+    /// moves the whole value. Any other read leaves it to its variable, and a
+    /// value without a name ends, unless the result borrows from it.
     #[inline(never)]
     pub(super) fn owned_field(
         &mut self,
         base: &Expr,
         field: &Name,
+        span: Span,
         env: &mut Env,
     ) -> Result<Option<Value>, Exit> {
         if let ExprKind::Var(name) = &base.kind {
@@ -143,21 +253,18 @@ impl Vm<'_> {
             let Some(slot) = slot.filter(|slot| owns(self.globals, slot)) else {
                 return Ok(None);
             };
-            let part = slot.field(&field.text);
-            if owns(self.globals, &part) {
-                *slot = UNIT;
+            if self.read(span) == Read::Move {
+                return Ok(Some(std::mem::replace(slot, UNIT).into_field(&field.text)));
             }
-            return Ok(Some(part));
+            return Ok(Some(slot.field(&field.text)));
         }
         let value = self.expr(base, env)?;
-        if !owns(self.globals, &value) {
-            return Ok(Some(value.into_field(&field.text)));
-        }
-        let part = value.field(&field.text);
-        if !owns(self.globals, &part) {
+        if owns(self.globals, &value) && self.read(span) == Read::Borrow {
+            let part = value.field(&field.text);
             self.owners.kept.push(value);
+            return Ok(Some(part));
         }
-        Ok(Some(part))
+        Ok(Some(value.into_field(&field.text)))
     }
 
     /// A new variable hides an older one of the same scope, which still owns
@@ -174,12 +281,26 @@ impl Vm<'_> {
                 continue;
             }
             let old = std::mem::replace(slot, UNIT);
-            // No name of a program has this form.
-            let mut hidden = format!("{name}@");
-            while frame.get(&hidden).is_some() {
-                hidden.push('@');
-            }
-            frame.insert(hidden, old);
+            hide(frame, &name, old);
         }
     }
+
+    /// The statement has borrowed from these for a variable, as in
+    /// `let h = open()?.handle`. They end with the scope.
+    #[inline(always)]
+    pub(super) fn keep_borrowed(&mut self, mark: usize, frame: &mut ScopeFrame) {
+        for owner in self.owners.kept.drain(mark..) {
+            hide(frame, "", owner);
+        }
+    }
+}
+
+/// Leaves `owner` to the scope under a name that no program can have.
+#[cfg(not(target_family = "wasm"))]
+fn hide(frame: &mut ScopeFrame, name: &str, owner: Value) {
+    let mut hidden = format!("{name}@");
+    while frame.get(&hidden).is_some() {
+        hidden.push('@');
+    }
+    frame.insert(hidden, owner);
 }

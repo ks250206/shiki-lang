@@ -1565,6 +1565,172 @@ async fn parts() -> Result[Unit, String] effects { Async, Clock, Unsafe, Console
     );
 }
 
+/// Taking a field that can own a session takes its record apart, even if the
+/// field has no session now. The type decides, and not the value.
+#[test]
+fn an_empty_field_still_moves_its_owner() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"affine struct Pair { primary: Option[api.Session], fallback: api.Session }
+affine struct Good { primary: Result[api.Session, String], fallback: api.Session }
+affine struct Bad { primary: Result[Int, api.Session], fallback: api.Session }
+affine struct Outer { inner: Pair, n: Int }
+affine struct Box[T] { value: T, fallback: api.Session }
+affine enum Slot { Full(api.Session), Empty }
+affine struct Slots { slot: Slot, fallback: api.Session }
+affine struct Lock { id: Int }
+affine struct Locked { lock: Lock, n: Int, fallback: api.Session }
+async fn pair() -> Result[Pair, String] effects { Async, Unsafe } {
+  Ok(Pair { primary: None, fallback: (await api.session_open())? })
+}
+async fn next() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, 1)
+}
+async fn option() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Pair { primary: None, fallback: (await api.session_open())? }
+  let selected = p.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 2)
+}
+async fn error() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Good { primary: Err("none"), fallback: (await api.session_open())? }
+  let selected = p.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 3)
+}
+async fn value() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Bad { primary: Ok(4), fallback: (await api.session_open())? }
+  let selected = p.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, match selected { Ok(n) => n, Err(_) => 0 })
+}
+async fn matched() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = (await pair())?
+  match p.primary {
+    Some(_) => Ok(0),
+    None => {
+      let next = (await api.session_open())?
+      await api.desk_twice(next.handle, 5)
+    },
+  }
+}
+async fn tuple() -> Result[Int, String] effects { Async, Unsafe } {
+  let none: Option[api.Session] = None
+  let p = (none, (await api.session_open())?)
+  let selected = p.0
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 6)
+}
+async fn nested() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Outer { inner: (await pair())?, n: 1 }
+  let selected = p.inner.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 7)
+}
+async fn generic() -> Result[Int, String] effects { Async, Unsafe } {
+  let none: Option[api.Session] = None
+  let p = Box { value: none, fallback: (await api.session_open())? }
+  let selected = p.value
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 8)
+}
+async fn variant() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Slots { slot: Slot.Empty, fallback: (await api.session_open())? }
+  let selected = p.slot
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 9)
+}
+fn is_empty(s: Option[api.Session]) -> Bool { match s { Some(_) => false, None => true } }
+// The rest of a value without a name ends before the next operand.
+async fn unnamed() -> Result[(Bool, Result[Int, String]), String] effects { Async, Unsafe } {
+  Ok((is_empty((await pair())?.primary), await next()))
+}
+// None of these fields can own a session, so the record keeps its own.
+async fn kept() -> Result[Int, String] effects { Async, Unsafe, Console } {
+  let p = Locked { lock: Lock { id: 1 }, n: 10, fallback: (await api.session_open())? }
+  let n = p.n
+  println((await api.session_open()).is_err())
+  let handle = p.fallback.handle
+  await api.desk_twice(handle, n)
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await option())
+  println(await error())
+  println(await value())
+  println(await matched())
+  println(await tuple())
+  println(await nested())
+  println(await generic())
+  println(await variant())
+  println(await unnamed())
+  println(await kept())
+  println(await next())"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(4)\nOk(6)\nOk(8)\nOk(10)\nOk(12)\nOk(14)\nOk(16)\nOk(18)\n\
+         Ok((true, Ok(2)))\ntrue\nOk(20)\nOk(2)\ndone\n"
+    );
+}
+
+/// An owner without a name lives as long as what borrows from it: a call, or
+/// the scope of the variable that has the handle.
+#[test]
+fn an_unnamed_owner_ends_with_its_borrow() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"affine struct Both { handle: api.SessionRef, session: api.Session }
+async fn both() -> Result[Both, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  Ok(Both { handle: s.handle, session: s })
+}
+async fn next(n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  await api.desk_twice((await api.session_open())?.handle, n)
+}
+async fn calls() -> Result[(Result[Int, String], Result[Int, String]), String] effects { Async, Unsafe } {
+  Ok((await api.desk_twice((await api.session_open())?.handle, 1), await next(2)))
+}
+async fn bound() -> Result[Int, String] effects { Async, Unsafe, Console } {
+  {
+    let h = (await api.session_open())?.handle
+    println((await api.session_open()).is_err())
+    println(await api.desk_twice(h, 3))
+  }
+  {
+    let h = (await both())?.handle
+    let h2 = h
+    println((await api.session_open()).is_err())
+    println(await api.desk_twice(h2, 4))
+  }
+  await next(5)
+}
+async fn cleanup() -> Result[Int, String] effects { Async, Unsafe, Console } {
+  for i in 0..<2 {
+    defer { println("end") }
+    let h = (await api.session_open())?.handle
+    println(await api.desk_twice(h, i))
+    if i == 1 { return await api.desk_twice(h, 6) }
+  }
+  Ok(0)
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await calls())
+  println(await bound())
+  println(await cleanup())
+  println(await next(7))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok((Ok(2), Ok(4)))\ntrue\nOk(6)\ntrue\nOk(8)\nOk(10)\n\
+         Ok(0)\nend\nOk(2)\nend\nOk(12)\nOk(14)\ndone\n"
+    );
+}
+
 /// A task that ends without its result, or before its first step, keeps no
 /// session.
 #[test]

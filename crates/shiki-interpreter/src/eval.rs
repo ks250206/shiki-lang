@@ -2447,7 +2447,6 @@ impl Vm<'_> {
             return self.deferring_region(stmts, tail, env, repl);
         }
         let base = env.len();
-        let kept = self.kept();
         let result = (|| {
             for stmt in stmts {
                 self.statement(stmt, env)?;
@@ -2455,7 +2454,6 @@ impl Vm<'_> {
             tail.map_or(Ok(UNIT), |t| self.expr(t, env))
         })();
         env.truncate(base);
-        self.settle(kept);
         result
     }
 
@@ -2539,7 +2537,7 @@ impl Vm<'_> {
         } else {
             self.plain_statement(stmt, env)
         };
-        self.settle(kept);
+        self.keep_borrowed(kept, env.last_mut().unwrap());
         result
     }
 
@@ -2996,6 +2994,7 @@ impl Vm<'_> {
         #[cfg(target_family = "wasm")]
         crate::portable::check(expr.span)?;
         self.expr_depth += 1;
+        let kept = self.kept();
         // Check on first entry (`expr_depth == 1`) and every 8 levels so
         // small-stack worker threads grow immediately without overflowing.
         let res = if (self.expr_depth & 7) == 1 {
@@ -3004,6 +3003,10 @@ impl Vm<'_> {
             self.eval(expr, env)
         };
         self.expr_depth -= 1;
+        // A field may borrow from its base for the expression around it.
+        if self.kept() > kept && !matches!(expr.kind, ExprKind::Field(..)) {
+            self.settle(kept);
+        }
         if self.fuel.is_some()
             && let Ok(ref value) = res
         {
@@ -3395,7 +3398,7 @@ impl Vm<'_> {
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
             Update(_, fields, base) => self.update_expr(fields, base, span, env),
-            Field(base, n) => self.field_expr(base, n, env),
+            Field(base, n) => self.field_expr(base, n, span, env),
             #[cfg(not(target_family = "wasm"))]
             Unary(op, v) if op == "await" => self.await_task(v, env),
             Unary(op, v) => self.unary_expr(op, v, span, env),
@@ -3792,10 +3795,10 @@ impl Vm<'_> {
     }
 
     #[inline(never)]
-    fn field_expr(&mut self, base: &Expr, n: &Name, env: &mut Env) -> Eval {
+    fn field_expr(&mut self, base: &Expr, n: &Name, span: Span, env: &mut Env) -> Eval {
         use ExprKind::Var;
         if self.owning()
-            && let Some(value) = self.owned_field(base, n, env)?
+            && let Some(value) = self.owned_field(base, n, span, env)?
         {
             return Ok(value);
         }
@@ -3971,7 +3974,6 @@ impl Vm<'_> {
             break;
         }
         let (arm, pushed) = chosen.expect("checked exhaustive match");
-        let kept = self.kept();
         // The bindings hold their own references: release the
         // scrutinee so that a bound payload can be updated in place.
         drop(v);
@@ -3979,7 +3981,6 @@ impl Vm<'_> {
         if pushed {
             env.pop();
         }
-        self.settle(kept);
         result
     }
 }
