@@ -1079,7 +1079,10 @@ def version(*args):
 
 def provenance(cli):
     def git(*args):
-        result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, encoding="utf-8")
+        try:
+            result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, encoding="utf-8")
+        except OSError:
+            return None  # As in `metadata`
         return result.stdout.strip() if not result.returncode else None
 
     host = metadata("release")
