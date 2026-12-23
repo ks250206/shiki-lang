@@ -75,9 +75,15 @@ fn build(target: Target, dir: &Path) -> Output {
         .unwrap()
 }
 
-/// `limit` bounds the memory of a Wasm guest in MiB: the heap of its garbage
-/// collector and, for WASI, the linear memory.
+/// `limit` bounds the heap of the garbage collector of a Wasm guest in MiB:
+/// the old space of V8, or each memory of Wasmtime, which keeps that heap in
+/// one.
 fn execute(target: Target, dir: &Path, limit: Option<u32>) -> Output {
+    command(target, dir, limit, false).output().unwrap()
+}
+
+/// `json` asks a Wasm guest for its diagnostic with the span in bytes.
+fn command(target: Target, dir: &Path, limit: Option<u32>, json: bool) -> Command {
     let mut command = match target {
         Interpreter => {
             let mut c = Command::new(env!("CARGO_BIN_EXE_shiki"));
@@ -102,8 +108,10 @@ fn execute(target: Target, dir: &Path, limit: Option<u32>) -> Output {
                     stderr: s => process.stderr.write(s),
                 })
                 if (!result.ok) {
-                    const [, , , , code, message] = result.trap[0]
-                    process.stderr.write("error[" + code + "]: " + message)
+                    const [, , startByte, endByte, code, message] = result.trap[0]
+                    process.stderr.write(process.argv[2] === "json"
+                        ? JSON.stringify({ code, message, span: { startByte, endByte } })
+                        : "error[" + code + "]: " + message)
                     process.exitCode = 1
                 }
             "#;
@@ -112,6 +120,9 @@ fn execute(target: Target, dir: &Path, limit: Option<u32>) -> Output {
                 c.arg(format!("--max-old-space-size={mb}"));
             }
             c.args(["--input-type=module", "-e", script]).arg(host);
+            if json {
+                c.arg("json");
+            }
             c
         }
         Wasi1 | Wasi2 => {
@@ -119,6 +130,9 @@ fn execute(target: Target, dir: &Path, limit: Option<u32>) -> Output {
             c.args(["run", "-W", "gc=y,function-references=y,exceptions=y"]);
             if let Some(mb) = limit {
                 c.args(["-W", &format!("max-memory-size={}", mb << 20)]);
+            }
+            if json {
+                c.args(["--env", "SHIKI_DIAGNOSTIC_FORMAT=json"]);
             }
             c.arg(if target == Wasi1 {
                 "wasi1.wasm"
@@ -128,7 +142,8 @@ fn execute(target: Target, dir: &Path, limit: Option<u32>) -> Output {
             c
         }
     };
-    command.current_dir(dir).output().unwrap()
+    command.current_dir(dir);
+    command
 }
 
 /// Run `source` on every target at once.
@@ -315,6 +330,126 @@ fn main() -> Result[Unit, String] effects { Console, State } {
 }
 
 #[test]
+fn a_nested_cleanup_reads_the_cell_of_its_own_copy() {
+    // Each exit lowers the outer cleanup again, so `c` has one definition per
+    // exit. The handler of the inner cleanup must not be shared between them.
+    prints(
+        &ALL,
+        r#"fn work(stop: Bool) effects { Console, State } {
+  defer {
+    let c = Cell.new(1)
+    defer { println(c.get()) }
+    c.set(2)
+  }
+  if stop { return }
+}
+fn main() effects { Console, State } {
+  work(true)
+  work(false)
+}"#,
+        "2\n2\n",
+    );
+    // The same for a plain value, whose handler runs on the last call.
+    traps(
+        r#"fn work(stop: Bool, zero: Int) effects { Console } {
+  defer {
+    let xs = [zero, 7]
+    defer { println(xs) }
+    println(6 / xs[0])
+  }
+  if stop { return }
+}
+fn main() effects { Console } {
+  work(true, 1)
+  work(false, 2)
+  work(false, 0)
+}"#,
+        "6\n[1, 7]\n3\n[2, 7]\n[0, 7]\n",
+        "error[SHK-R002]",
+    );
+    let (source, expected) = program!("nested");
+    traps(source, expected, "error[SHK-R002]");
+}
+
+#[test]
+fn a_failed_cleanup_does_not_replace_the_first_trap() {
+    let source = r#"fn main() effects { State } {
+  let c = Cell.new(1)
+  defer { assert 3 == 4 }
+  c.update(fn(n: Int) {
+    assert n == 2
+    n
+  })
+}"#;
+    let message = "assertion failed: left == right; left: 1, right: 2";
+    traps(source, "", &format!("error[SHK-R003]: {message}"));
+    let start = source.find("n == 2").unwrap();
+    on(&WASM, source, |target, dir| {
+        let out = command(target, dir, None, true).output().unwrap();
+        let trap: serde_json::Value = serde_json::from_slice(&out.stderr)
+            .unwrap_or_else(|e| panic!("{target:?}: {e}: {out:?}"));
+        assert_eq!(
+            (
+                &trap["code"],
+                &trap["message"],
+                &trap["span"]["startByte"],
+                &trap["span"]["endByte"]
+            ),
+            (
+                &"SHK-R003".into(),
+                &message.into(),
+                &start.into(),
+                &(start + "n == 2".len()).into()
+            ),
+            "{target:?}"
+        );
+    });
+    // A message that is computed later does not replace the operands of an
+    // index either.
+    traps(
+        r#"fn main() effects { Console, State } {
+  let xs = [1, 2]
+  let c = Cell.new(7)
+  defer { println("end") }
+  defer { assert c.get() == 9 }
+  println(xs[c.get()])
+}"#,
+        "end\n",
+        "error[SHK-R007]: index 7 out of bounds for length 2",
+    );
+}
+
+#[test]
+fn a_cell_holds_a_type_with_variants_that_are_never_built() {
+    // `Detail` occurs only in the declaration of `Packet`.
+    prints(
+        &ALL,
+        r#"struct Detail { n: Int }
+enum Packet { Empty, Full(Detail) }
+fn main() effects { Console, State } {
+  let c = Cell.new(Packet.Empty)
+  println(c.get())
+}"#,
+        "Empty\n",
+    );
+    // Through a generic record, an array, an option and the type itself.
+    prints(
+        &ALL,
+        r#"struct Leaf { n: Int, tags: Array[String] }
+struct Mid[T] { value: Option[T], leaf: Leaf }
+enum Tree { Nil, One(Mid[Int]), Two(Leaf, Array[(Int, Leaf)]), Rec(Array[Tree]) }
+struct Holder { tree: Tree, spare: Option[(Int, Leaf)] }
+fn main() effects { Console, State } {
+  let c = Cell.new(Tree.Nil)
+  c.set(Tree.Rec([Tree.Nil, c.get()]))
+  println(c.get())
+  println(Cell.new(Holder { tree: c.get(), spare: None }).get())
+}"#,
+        "Rec([Nil, Nil])\nHolder { spare: None, tree: Rec([Nil, Nil]) }\n",
+    );
+}
+
+#[test]
 fn an_async_wasi_program_uses_cells() {
     // `await` completes in order on WASI, so a cleanup sees its own frame.
     prints(
@@ -400,9 +535,26 @@ fn a_loop_of_cells_runs_in_bounded_memory() {
         );
         assert!(out.status.success(), "{target:?}: {out:?}");
     });
-    // The limit is real: the same loop fails once it keeps the arrays.
+    // The limit is what stops a program that keeps the arrays: it completes
+    // under 1 GiB, and under 32 MiB the engine reports that its heap is full.
+    // That heap is the old space of V8, and in Wasmtime the linear memory
+    // that holds the objects of the garbage collector.
     on(&WASM, &rounds("kept = kept.push(old)"), |target, dir| {
+        let out = execute(target, dir, Some(1024));
+        assert_eq!(
+            text(&out.stdout),
+            "(50005000, 1000, 10000)\n",
+            "{target:?}: {out:?}"
+        );
         let out = execute(target, dir, Some(32));
-        assert!(!out.status.success(), "{target:?}: {out:?}");
+        let full = if target == WasmGc {
+            "JavaScript heap out of memory"
+        } else {
+            "GC heap out of memory"
+        };
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && text(&out.stderr).contains(full),
+            "{target:?}: {out:?}"
+        );
     });
 }

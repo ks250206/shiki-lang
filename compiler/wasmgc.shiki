@@ -3555,7 +3555,9 @@ fn wasi_print(offset: Int) -> Array[Int] {
   for (k, body) in cases.iter().enumerate() {
     out = out.concat(flat([tag, i32c(k), I32_EQ, IF, body, RETURN, END]))
   }
-  out.concat(flat([tag, i32c(11), I32_EQ, IF, call(7 + offset), gset(0), END, END]))
+  // ADR 0269. A cleanup that fails during a trap must not replace the captured
+  // message of the first one. `take` runs in any case, to reset the scratch.
+  out.concat(flat([tag, i32c(11), I32_EQ, IF, word(124), IF, call(7 + offset), DROP, ELSE, call(7 + offset), gset(0), END, END, END]))
 }
 
 fn double(bits: Int) -> Array[Int] { [0x44].concat(le64(bits)) }

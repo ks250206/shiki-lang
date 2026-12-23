@@ -268,6 +268,7 @@ fn fold(defs: Ops, op: Op) -> Option[Literal] {
 
 fn const_fold(f: Function) -> Function {
   let mut defs = definitions(f)
+  let mut decided = false
   let mut blocks: Array[Block] = []
   for b in f.blocks {
     let mut instructions: Array[Instruction] = []
@@ -284,11 +285,17 @@ fn const_fold(f: Function) -> Function {
     let t = b.terminator.unwrap()
     let mut kind = t.kind
     if let Exit.Branch(v, a, no) = kind {
-      if let Some(Op.Literal(Literal.Bool(yes))) = defs.get(v) { kind = Exit.Jump(if yes { a } else { no }) }
+      if let Some(Op.Literal(Literal.Bool(yes))) = defs.get(v) {
+        decided = true
+        kind = Exit.Jump(if yes { a } else { no })
+      }
     }
     blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
   }
-  Function { blocks, ..f }
+  let folded = Function { blocks, ..f }
+  // The side not taken can hold the `Resume` of a cleanup, as in
+  // `defer { assert false }`. It is valid only while a handler reaches it.
+  if decided { unreachable_blocks(folded) } else { folded }
 }
 
 // The reference counts include dynamic tables and closure constructors.

@@ -394,7 +394,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, close_fields: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
   for home in order {
     let m = g.modules[home]
@@ -426,21 +426,20 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, close_fields: Bool, c
   for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
     table = reserve(table, t)
   }
-  // Exported types and synthetic named variant payloads need not have
-  // their own expression span. Close over field types before assigning
-  // shapes, preserving the existing order of all expression types.
-  if library || bootstrap || close_fields {
-    let mut seen: Set[String] = Set.new()
-    while seen.len() < table.ids.len() {
-      for name in table.ids {
-        if seen.contains(name) { continue }
-        seen = seen.insert(name)
-        if let Some(r) = g.records.get(name) {
-          for f in r.fields { table = reserve(table, f.ty) }
-        } else if let Some(e) = g.enums.get(name) {
-          for tag in e.tags {
-            for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, t) }
-          }
+  // Exported types and the payloads of variants that the program never builds
+  // need not have an expression of their own, but `declaration` lowers every
+  // field. Close over field types before assigning shapes, preserving the
+  // existing order of all expression types.
+  let mut seen: Set[String] = Set.new()
+  while seen.len() < table.ids.len() {
+    for name in table.ids {
+      if seen.contains(name) { continue }
+      seen = seen.insert(name)
+      if let Some(r) = g.records.get(name) {
+        for f in r.fields { table = reserve(table, f.ty) }
+      } else if let Some(e) = g.enums.get(name) {
+        for tag in e.tags {
+          for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, t) }
         }
       }
     }
