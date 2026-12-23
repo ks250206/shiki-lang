@@ -51,7 +51,22 @@ FAILURES = {"unrecorded": "route_missing", "legacy_fallback": "fallback", "legac
 NATIVE_PASSES = {"slot-sync", "value-ops", "option-repr", "simd"}
 # `record` measures these besides the cases. --case selects them by name.
 WHOLE = ("cli-check", "self-build", "web")
-ROUTE_FAILURES = {"route_missing", "fallback", "route_refused"}
+ROUTE_FAILURES = {"route_missing", "fallback", "route_refused", "wrong_frontend"}
+
+
+def read_json(path):
+    """Standard JSON only: no NaN or Infinity, and no key twice, as a bad merge would leave it."""
+    def refuse(text):
+        raise ValueError(f"{text} is not JSON")
+
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("repeated key")
+        return dict(pairs)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=refuse, object_pairs_hook=unique)
+    except (OSError, ValueError) as exc:
+        raise policy.PolicyError(f"{path.name}: {exc}") from exc
 
 
 def relative(path):
@@ -83,7 +98,7 @@ class Case:
 
 
 def load_suite(path=FOLDER / "suite.json"):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = read_json(path)
     if data["schemaVersion"] != SCHEMA:
         raise policy.PolicyError("suite.json: unknown schemaVersion")
     cases, seen = [], set()
@@ -130,7 +145,8 @@ class Arm:
 
     def env(self):
         # None removes the variable: a baseline must not reach the Stage 2 of the current arm.
-        env = {"SHIKI_STAGE2_BIN": str(self.stage2) if self.stage2 else None}
+        # A `stage0` from the shell of the user must not reach any arm.
+        env = {"SHIKI_STAGE2_BIN": str(self.stage2) if self.stage2 else None, "SHIKI_FRONTEND": "stage2"}
         passes = [p for p in self.disabled.split(",") if p]
         for name, chosen in (("SHIKI_OPT_DISABLE", [p for p in passes if p not in NATIVE_PASSES]),
                              ("SHIKI_NATIVE_OPT_DISABLE", [p for p in passes if p in NATIVE_PASSES])):
@@ -232,6 +248,13 @@ def explain(row):
     return "; ".join(dict.fromkeys([str(row["reason"]), *lines]))[-600:]
 
 
+def failure_kind(row):
+    # The program ran and printed the right output, but not its counters or times.
+    if row["status"] == "unrecorded" and row["executionStatus"] == "verified":
+        return "missing_metric"
+    return FAILURES[row["status"]]
+
+
 def own_cache(folder):
     """Variables that keep a build apart from the cache of the user."""
     return {"SHIKI_CACHE_DIR": str(folder), "SHIKI_BUILD_CACHE": str(folder)}
@@ -254,9 +277,9 @@ def structure_of(row, functions):
     counts = row.get("counts") or {}
     values = {k: counts.get(k) for k in policy.STRUCTURE}
     kinds = ("malloc", "calloc", "realloc")
-    if counts:
-        values.update(requests=sum(counts[k + "_count"] for k in kinds),
-                      requested_bytes=sum(counts[k + "_bytes"] for k in kinds))
+    for name, unit in (("requests", "_count"), ("requested_bytes", "_bytes")):
+        parts = [counts.get(k + unit) for k in kinds]
+        values[name] = None if None in parts else sum(parts)
     return dict(values, core_functions=functions)
 
 
@@ -280,12 +303,12 @@ def probe(case, arm, work, info, timeout, caches=None):
         if row["status"] == "unverified":
             run(row, exe)
         if row["status"] != "verified":
-            fail(FAILURES[row["status"]], f"--pipeline {requested}: {explain(row)}")
+            fail(failure_kind(row), f"--pipeline {requested}: {explain(row)}")
         return row, exe
 
     def run(row, exe):
-        native_measure.execute(row, exe, case.stdout, timeout=timeout, args=case.args, cwd=case.directory,
-                               normalize=case.normalize)
+        return native_measure.execute(row, exe, case.stdout, timeout=timeout, args=case.args, cwd=case.directory,
+                                      normalize=case.normalize)
 
     routes = {}
     for requested, purpose in (("core", "build"), ("auto", "reachability")):
@@ -299,23 +322,26 @@ def probe(case, arm, work, info, timeout, caches=None):
     measured, unstable = {}, []
     if not failures:
         row, exe = built("counts", "core", "counts")
-        first = row.get("counts")
-        if first:
-            run(row, exe)
-        second = row.get("counts") or {}
-        if first and row["status"] == "verified":
+        # Both runs have to succeed on their own. `built` has reported a failure of the first one.
+        first = row.pop("counts", None)
+        if first and not run(row, exe):
+            fail(failure_kind(row), f"second counted run: {explain(row)}")
+        if not failures:
+            second = row["counts"]
             measured = structure_of(row, core_functions(arm, case.source, work, (caches or work) / "cache-temps", timeout))
-            unstable = sorted(k for k in first if first[k] != second.get(k))
+            unstable = sorted(k for k in first.keys() | second.keys() if first.get(k) != second.get(k))
             measured["binary_bytes"] = size
             if case.scheduled:
                 # Threads claim work by the clock. Two equal runs would be luck.
                 measured = {k: v for k, v in measured.items() if k in policy.SCHEDULED}
             elif unstable:
                 fail("unstable", ", ".join(unstable))
-            for name in (k for k, v in measured.items() if v is None):
+            for name in sorted({k for k, v in measured.items() if v is None} | (first.keys() ^ second.keys())):
                 fail("missing_metric", name)
-            if first["alloc_count"] != first["free_count"]:
-                fail("leak", f"alloc_count {first['alloc_count']}, free_count {first['free_count']}")
+            for counts in (first, second):
+                if counts.get("alloc_count") != counts.get("free_count"):
+                    fail("leak", f"alloc_count {counts.get('alloc_count')}, free_count {counts.get('free_count')}")
+                    break
             # A counter that depends on the scheduler has no budget. It must not reach one by accident.
             measured = {k: v for k, v in measured.items() if k not in unstable and not (
                 k in ("requests", "requested_bytes") and any(u.split("_")[0] in ("malloc", "calloc", "realloc")
@@ -329,28 +355,46 @@ def diagnose(row, arm, work, info, timeout):
     """One program that has to fail, with its exact messages and exit status."""
     source = ROOT / row["source"]
     failures = []
-    record, exe = native_measure.build(arm.cli, source, row["stdout"].encode(), work / "app", "core", "cold",
-                                       "build", info, timeout=timeout, extra_env=arm.env())
-    if row["phase"] == "build":
-        # `build` asks for the trace of the cache, which shares stderr with the diagnostics.
-        stderr = "".join(line for line in record.get("diagnostic", "").splitlines(keepends=True)
+
+    def fail(kind, detail):
+        failures.append(dict(case=row["source"], kind=kind, detail=str(detail)[-600:]))
+
+    def expect(command, env):
+        env = {k: v for k, v in env.items() if k != "SHIKI_DIAGNOSTIC_FORMAT"}
+        result, *_ = native_measure.observed(command, {**env, "SHIKI_BACKTRACE": "0"}, timeout)
+        # The trace of the cache shares stderr with the diagnostics.
+        stderr = "".join(line for line in result.stderr.decode(errors="replace").splitlines(keepends=True)
                          if not line.startswith("shiki cache "))
-        want, got = (True, row["stderr"]), (not exe.is_file(), stderr)
-        if record["status"] == "timeout":
-            failures.append(dict(case=row["source"], kind="timeout", detail=record["reason"]))
-    else:
-        if (record["frontend"], record["actualRoute"]) != ("stage2", "core") or not exe.is_file():
-            failures.append(dict(case=row["source"], kind=FAILURES.get(record["status"], "route_refused"),
-                                 detail=record["reason"]))
-            return dict(source=row["source"], phase=row["phase"], failures=failures)
-        env = {**native_measure.clean_env(), "SHIKI_BACKTRACE": "0"}
-        env.pop("SHIKI_DIAGNOSTIC_FORMAT", None)
-        result, *_ = native_measure.observed([exe], env, timeout)
+        got = (result.returncode, plain(result.stdout.decode(errors="replace"), source), plain(stderr, source))
+        # Exit 1 is an ordinary error. A panic, a trap of the compiler and a signal all have other codes.
         want = (1, row["stdout"], row["stderr"])
-        got = (result.returncode, result.stdout.decode(), result.stderr.decode())
-    got = tuple(plain(g, source) if isinstance(g, str) else g for g in got)
-    if not failures and got != want:
-        failures.append(dict(case=row["source"], kind="diagnostic_mismatch", detail=f"got {got}, expected {want}"))
+        if result.timed_out:
+            fail("timeout", f"{row['phase']} exceeded {timeout} s")
+        elif got != want:
+            fail("diagnostic_mismatch", f"got {got}, expected {want}")
+        return result
+
+    if row["phase"] == "build":
+        # The launcher turns a Stage 2 that was ended by a signal into exit 1, so ask Stage 2 itself as well.
+        for i, compiler in enumerate(c for c in (arm.cli, arm.stage2) if c):
+            folder = work / str(i)
+            folder.mkdir(parents=True)
+            exe = folder / ("app" + EXE)
+            result = expect([compiler, "build", source, "--target", "native", "--pipeline", "core", "-o", exe],
+                            {**arm.full_env(), **own_cache(folder / "cache"), "SHIKI_CACHE_TRACE": "1"})
+            if exe.exists():
+                fail("diagnostic_mismatch", "the rejected program has an executable")
+            if not failures and not re.search(rb"^shiki cache miss graph build ", result.stderr, re.M):
+                fail("wrong_frontend", "Stage 2 did not read the program")
+    else:
+        record, exe = native_measure.build(arm.cli, source, row["stdout"].encode(), work / "app", "core", "cold",
+                                           "build", info, timeout=timeout, extra_env=arm.env())
+        # `unverified` means exit 0, a new executable and one trace of the Core route.
+        if record["status"] != "unverified" or record["frontend"] != "stage2":
+            fail("route_refused" if record["status"] == "unverified" else FAILURES[record["status"]],
+                 explain(record) if record["reason"] else f"frontend {record['frontend']}")
+        else:
+            expect([exe], native_measure.clean_env())
     return dict(source=row["source"], phase=row["phase"], failures=failures)
 
 
@@ -362,21 +406,20 @@ def plain(text, source):
 
 
 def load_budgets(path):
-    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    if data and data.get("schemaVersion") != SCHEMA:
-        raise policy.PolicyError(f"{path.name}: unknown schemaVersion")
-    return data or dict(schemaVersion=SCHEMA, units=policy.STRUCTURE, platforms={}, tolerance={
+    if os.path.lexists(path):
+        return policy.check_budgets(read_json(path))
+    return dict(schemaVersion=SCHEMA, units=policy.STRUCTURE, platforms={}, tolerance={
         "count": {"percent": 1, "absolute": 16}, "bytes": {"percent": 1, "absolute": 4096}})
 
 
 def apply_budgets(rows, budgets, key, complete, allow_missing):
     failures, notes = [], []
-    known = budgets["platforms"].get(key)
-    if known is None:
+    if key not in budgets["platforms"]:
         text = f"no budget for {key}: structural metrics are recorded but not checked"
         (notes if allow_missing else failures).append(
             text if allow_missing else dict(case="*", kind="no_budget", detail=text))
         return failures, notes
+    known = budgets["platforms"][key]
     for row in rows:
         if row["failures"]:
             continue
@@ -408,7 +451,7 @@ def verdicts(report):
         routes=dict(ok=not kinds & ROUTE_FAILURES and core == len(routes), core=core, total=len(routes),
                     fallback=fallback),
         output=dict(ok=not kinds - ROUTE_FAILURES - structure - {"diagnostic_mismatch"}),
-        diagnostics=dict(ok="diagnostic_mismatch" not in kinds, total=len(report["diagnostics"])),
+        diagnostics=dict(ok=not any(r["failures"] for r in report["diagnostics"]), total=len(report["diagnostics"])),
         structure=dict(ok=not kinds & structure, checked=report["budgeted"]))
 
 
@@ -437,7 +480,7 @@ def check(args):
 
 
 def update_budgets(args):
-    report = json.loads(args.report.read_text(encoding="utf-8")) if args.report else check(args)
+    report = read_json(args.report) if args.report else check(args)
     if report["mode"] != "check":
         raise SystemExit("--report needs a report of check")
     # Everything but the comparison with the old budgets has to pass.
@@ -452,7 +495,7 @@ def update_budgets(args):
                   for r in report["cases"] if r["case"] in gated})
     entry.update(revision=report["compilers"]["current"]["revision"], cc=report["host"]["cc"],
                  rustc=report["host"]["rustc"], cases=dict(sorted(known.items())))
-    write_json(args.budgets, budgets)
+    write_json(args.budgets, policy.check_budgets(budgets))
     print(f"{len(known)} budgets for {report['host']['platformKey']}")
 
 
@@ -469,6 +512,14 @@ def fields(case, info, **more):
     return dict(dict(case=case.id, scale=case.scale, target="native", frontend="stage2", route="core",
                      threads=info["dataThreads"], cache="none", inputSha256=file_digest(case.source),
                      expectedSha256=digest(case.stdout)), **more)
+
+
+def add_series(rows, failures, **values):
+    """A sample that is no measurement is a failure of its arm, not of the whole report."""
+    try:
+        rows.append(policy.series(**values))
+    except policy.PolicyError as exc:
+        failures.append(dict(case=values["case"], arm=values["arm"], kind="invalid_sample", detail=str(exc)))
 
 
 def time_case(case, arms, work, info, args):
@@ -489,8 +540,7 @@ def time_case(case, arms, work, info, args):
                 builds[arm.name, cache].append((row["build"]["medianNs"], row["build"]["peakRssBytes"]))
     for name, (row, _) in jobs.items():
         if row["status"] != "unverified":
-            failures.append(dict(case=case.id, arm=name, kind=FAILURES[row["status"]],
-                                 detail=explain(row)))
+            failures.append(dict(case=case.id, arm=name, kind=failure_kind(row), detail=explain(row)))
     commands["build"] = ["shiki", "build", relative(case.source), "--target", "native", "--pipeline", "core",
                          "-o", "app"]
     commands["run"] = ["app", *case.args]
@@ -503,8 +553,7 @@ def time_case(case, arms, work, info, args):
                     continue
                 if not native_measure.execute(row, exe, case.stdout, warmup=warmup, timeout=args.timeout,
                                               args=case.args, cwd=case.directory, normalize=case.normalize):
-                    failures.append(dict(case=case.id, arm=arm.name, kind=FAILURES.get(row["status"], row["status"]),
-                                         detail=explain(row)))
+                    failures.append(dict(case=case.id, arm=arm.name, kind=failure_kind(row), detail=explain(row)))
     rows = []
     for name, (row, exe) in jobs.items():
         if row["status"] != "verified":
@@ -513,21 +562,28 @@ def time_case(case, arms, work, info, args):
                       binarySha256=file_digest(exe), revision=by_name[name].revision, warmup=row["warmup"],
                       rssSource=row["rssSource"])
         samples = row["samples"]
-        rows.append(policy.series(metric="main", unit="ns", kind="aot-run",
-                                  samples=[s["executionNs"] for s in samples], **base))
-        rows.append(policy.series(metric="process", unit="ns", kind="aot-process",
-                                  samples=[s["processNs"] for s in samples], **base))
+        add_series(rows, failures, metric="main", unit="ns", kind="aot-run",
+                   samples=[s["executionNs"] for s in samples], **base)
+        add_series(rows, failures, metric="process", unit="ns", kind="aot-process",
+                   samples=[s["processNs"] for s in samples], **base)
         if all(s["peakRssBytes"] for s in samples):
-            rows.append(policy.series(metric="peak_rss", unit="bytes", kind="aot-process",
-                                      samples=[s["peakRssBytes"] for s in samples], **base))
+            add_series(rows, failures, metric="peak_rss", unit="bytes", kind="aot-process",
+                       samples=[s["peakRssBytes"] for s in samples], **base)
         for cache in ("cold", "warm"):
             times, memory = zip(*builds[name, cache])
             built = {**base, "cache": cache, "rssSource": info["rssSource"]}
-            rows.append(policy.series(metric="build", unit="ns", kind="build-" + cache, samples=list(times), **built))
+            add_series(rows, failures, metric="build", unit="ns", kind="build-" + cache, samples=list(times), **built)
             if info["rssSource"] == "wait4" and all(memory):
-                rows.append(policy.series(metric="peak_rss", unit="bytes", kind="build-" + cache,
-                                          samples=list(memory), **built))
+                add_series(rows, failures, metric="peak_rss", unit="bytes", kind="build-" + cache,
+                           samples=list(memory), **built)
     return rows, failures, commands
+
+
+def checked_by_stage2(stderr, cache):
+    """`check` writes no route trace. Only Stage 2 asks the cache for the program (ADR 0334), and it saves
+    the answer only if it finished the check itself instead of handing it to Stage 0."""
+    asked = re.findall(rb"^shiki cache miss graph check ([0-9a-f]{64})\r?$", stderr, re.M)
+    return any(path.is_file() for key in asked for path in cache.rglob(key.decode()))
 
 
 def time_check(arms, work, info, args):
@@ -537,12 +593,17 @@ def time_check(arms, work, info, args):
     command = ["check", COMPILER]
     for i in range(args.check_rounds):
         for arm in order(arms, i):
-            env = {**arm.full_env(), **own_cache(work / f"{i}-{arm.name.replace(' ', '-')}")}
+            cache = work / f"{i}-{arm.name.replace(' ', '-')}"
+            env = {**arm.full_env(), **own_cache(cache), "SHIKI_CACHE_TRACE": "1"}
             result, _, wall, rss = native_measure.observed([arm.cli, "check", source], env, args.timeout * 5)
             if result.returncode or result.timed_out:
                 failures.append(dict(case=COMPILER, arm=arm.name, kind="timeout" if result.timed_out else "check_failed",
                                      detail=result.stderr.decode(errors="replace")[-600:]))
-                return rows, failures, command
+                return rows, failures, ["shiki", *command]
+            if not checked_by_stage2(result.stderr, cache):
+                failures.append(dict(case=COMPILER, arm=arm.name, kind="wrong_frontend",
+                                     detail="Stage 2 did not finish the check"))
+                return rows, failures, ["shiki", *command]
             samples[arm.name].append((wall, rss))
     sources = compiler_digest()
     for arm in arms:
@@ -550,10 +611,10 @@ def time_check(arms, work, info, args):
                     threads=info["dataThreads"], cache="cold", inputSha256=sources, expectedSha256=digest(b""),
                     revision=arm.revision, rssSource=info["rssSource"])
         got = samples[arm.name]
-        rows.append(policy.series(metric="check", unit="ns", kind="cli-check", samples=[w for w, _ in got], **base))
+        add_series(rows, failures, metric="check", unit="ns", kind="cli-check", samples=[w for w, _ in got], **base)
         if info["rssSource"] == "wait4" and got and all(r for _, r in got):
-            rows.append(policy.series(metric="peak_rss", unit="bytes", kind="cli-check",
-                                      samples=[r for _, r in got], **base))
+            add_series(rows, failures, metric="peak_rss", unit="bytes", kind="cli-check",
+                       samples=[r for _, r in got], **base)
     return rows, failures, ["shiki", *command]
 
 
@@ -602,11 +663,11 @@ def time_self_build(arms, work, info, args):
                         inputSha256=compiler_digest(), expectedSha256=digest(b""), revision=arm.revision,
                         settings=dict(profile=toolchain["profile"], optimization=toolchain["optimization"]),
                         outputSha256=output, binaryBytes=size, rssSource=info["rssSource"])
-            rows.append(policy.series(metric="self_build", unit="ns", kind="self-build",
-                                      samples=[w for w, _ in samples[arm.name]], **base))
+            add_series(rows, failures, metric="self_build", unit="ns", kind="self-build",
+                       samples=[w for w, _ in samples[arm.name]], **base)
             if all(r for _, r in samples[arm.name]):
-                rows.append(policy.series(metric="peak_rss", unit="bytes", kind="self-build",
-                                          samples=[r for _, r in samples[arm.name]], **base))
+                add_series(rows, failures, metric="peak_rss", unit="bytes", kind="self-build",
+                           samples=[r for _, r in samples[arm.name]], **base)
     return rows, failures
 
 
@@ -656,7 +717,7 @@ def load_server(port, path, connections, seconds):
         while (start := time.perf_counter()) < stop:
             try:
                 ok = fetch(connection, path) == want
-            except (OSError, http.client.HTTPException):
+            except Exception:  # Whatever it is, this request failed. A dead thread would hide it.
                 ok = False
                 connection.close()
             if ok:
@@ -735,19 +796,20 @@ def time_web(suite, arms, work, info, args):
                     return dict(error=wrong)
                 found = {}
                 for path in ENDPOINTS:
-                    load_server(port, path, args.connections, args.web_warmup)
-                    found[path] = load_server(port, path, args.connections, args.web_seconds)
+                    for phase, seconds in (("warmup", args.web_warmup), ("load", args.web_seconds)):
+                        found[path] = load_server(port, path, args.connections, seconds)
+                        if rate := found[path]["error_rate"]:
+                            return dict(kind="request_errors", error=f"{path}: error rate {rate:.4%} in the {phase}")
                 return found
             found = serve(exes[arm.name][1], exes[arm.name][1].parent, visit)
             if "error" in found:
-                failures.append(dict(case=case.id, arm=arm.name, kind="output_mismatch", detail=found["error"]))
+                # The numbers of its earlier rounds go as well.
+                failures.append(dict(case=case.id, arm=arm.name, kind=found.get("kind", "output_mismatch"),
+                                     detail=found["error"]))
                 del exes[arm.name]
                 continue
             for path, values in found.items():
                 samples[arm.name, path].append(values)
-                if values["error_rate"]:
-                    failures.append(dict(case=f"{case.id} {path}", arm=arm.name, kind="request_errors",
-                                         detail=f"error rate {values['error_rate']:.4%}"))
     rows = []
     for name, (row, exe) in exes.items():
         for path in ENDPOINTS:
@@ -756,9 +818,8 @@ def time_web(suite, arms, work, info, args):
                 binaryBytes=row["binaryBytes"], binarySha256=file_digest(exe),
                 revision=next(a.revision for a in arms if a.name == name))
             for metric in ("throughput", "p50", "p99", "error_rate"):
-                values = [s[metric] for s in samples[name, path] if s[metric] is not None]
-                rows.append(policy.series(metric=metric, unit=policy.METRICS[metric][0], kind="web",
-                                          samples=values, **base))
+                add_series(rows, failures, metric=metric, unit=policy.METRICS[metric][0], kind="web",
+                           samples=[s[metric] for s in samples[name, path]], **base)
     return rows, failures
 
 
@@ -840,12 +901,16 @@ def record(args):
         work = Path(tmp)
         for i, case in enumerate(chosen):
             print(case.id, file=sys.stderr, flush=True)
+            before = len(report["failures"])
             for arm in arms:
                 if arm.name != "control":
                     row = probe(case, arm, work / f"p{i}-{arm.name.replace(' ', '-')}", info, args.timeout)
                     report["structure"].append(dict(row, arm=arm.name))
                     report["failures"] += [dict(f, arm=arm.name) for f in row.pop("failures")]
-            add(time_case(case, arms, work / f"t{i}", info, args), case.id)
+            if len(report["failures"]) == before:
+                add(time_case(case, arms, work / f"t{i}", info, args), case.id)
+            else:  # The time of a wrong program means nothing.
+                report["unmeasured"].append(dict(what=f"Times of {case.id}", reason="its probe failed"))
         if args.check_rounds and picked("cli-check"):
             print("check " + COMPILER, file=sys.stderr, flush=True)
             add(time_check(arms, work / "check", info, args), COMPILER)
@@ -867,14 +932,18 @@ def record(args):
         # Only a run is repeated: one more build or server round costs as much as the first one.
         flagged = {v["case"] for v in report["verdicts"] if v["kind"] == "aot-run"
                    and v["verdict"] in ("regression", "inconclusive")}
-        again = []
+        again, lost = [], set()
         for i, case in enumerate(c for c in chosen if c.id in flagged):
             print("again: " + case.id, file=sys.stderr, flush=True)
             rows, failures, _ = time_case(case, arms, work / f"r{i}", info, args)
             report["failures"] += failures
             again += rows
+            if failures:
+                lost.add(case.id)
         second = {identity(v): v for v in decide(again)}
-        report["repeated"] = again
+        report["repeated"] = [s for s in again if s["case"] not in lost]
+        for key in ("series", "verdicts"):  # A program that fails the second time has no times either.
+            report[key] = [row for row in report[key] if row["case"] not in lost]
         report["verdicts"] = [policy.confirm(v, second[identity(v)]) if identity(v) in second else v
                               for v in report["verdicts"]]
     if not info["rssSource"]:
@@ -1034,8 +1103,8 @@ def write_json(path, data):
     """Long lists have one row on each line, so that a diff shows the cases that changed."""
     def dump(name, value):
         if name in ("series", "repeated", "noise", "structure", "cases", "verdicts") and isinstance(value, list) and value:
-            return "[\n  " + ",\n  ".join(json.dumps(row, ensure_ascii=False) for row in value) + "\n ]"
-        return json.dumps(value, indent=1, ensure_ascii=False).replace("\n", "\n ")
+            return "[\n  " + ",\n  ".join(json.dumps(row, ensure_ascii=False, allow_nan=False) for row in value) + "\n ]"
+        return json.dumps(value, indent=1, ensure_ascii=False, allow_nan=False).replace("\n", "\n ")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{\n" + ",\n".join(f" {json.dumps(k)}: {dump(k, v)}" for k, v in data.items()) + "\n}\n",
                     encoding="utf-8", newline="\n")
@@ -1084,13 +1153,26 @@ def arguments(argv):
     args = parser.parse_args(argv)
     if args.mode == "record" and (args.warmup < 1 or args.rounds < policy.DEFAULTS["minPairs"] or args.build_rounds < 1):
         parser.error(f"need a warmup, a build and {policy.DEFAULTS['minPairs']} rounds")
+    if args.mode == "record":
+        if args.web_rounds and not (args.web_warmup > 0 and args.web_seconds > 0 and args.connections > 0):
+            parser.error("the web server needs a warmup, a load and a connection")
+        # The names become parts of folder names.
+        for name in (n for passes in args.without for n in passes.split(",")):
+            if not re.fullmatch("[a-z][a-z0-9-]*", name):
+                parser.error(f"--without: not the name of a pass: {name!r}")
     return args
 
 
 def main(argv=None):
-    args = arguments(argv)
+    try:
+        return work_on(arguments(argv))
+    except policy.PolicyError as exc:
+        raise SystemExit(f"error: {exc}") from exc
+
+
+def work_on(args):
     if args.mode == "compare":
-        lines, worse = compare(*(json.loads(p.read_text(encoding="utf-8")) for p in (args.old, args.new)))
+        lines, worse = compare(read_json(args.old), read_json(args.new))
         print("\n".join(lines) or "no difference")
         return int(worse)
     if os.name == "posix":

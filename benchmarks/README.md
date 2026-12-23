@@ -67,22 +67,27 @@ To add a case, write the source and its exact output to `suite.json`, take the o
 - **diagnostics**: message, position, code and exit status are exact.
 - **structure**: allocations, retains, copies, Slot traffic, frame bytes, executable size and the number of Core functions (Stage 2 instances) stay within the budget. All allocations are freed.
 
-[`regression/budgets.json`](regression/budgets.json) has fixed numbers for each platform. A limit is the budget plus 1%, or 16 for counts and 4 KiB for bytes if that is more. Small increases therefore cannot add up over several pull requests. The counted executable runs twice, and a counter that differs between the runs is a failure too. Only the programs under `scheduled` in `suite.json`, which compute on several threads, are held to the metrics that do not depend on the schedule.
+[`regression/budgets.json`](regression/budgets.json) has fixed numbers for each platform. A limit is the budget plus 1%, or 16 for counts and 4 KiB for bytes if that is more. Small increases therefore cannot add up over several pull requests. The counted executable runs twice. Both runs have to succeed, and a counter that differs between them is a failure too. Only the programs under `scheduled` in `suite.json`, which compute on several threads, are held to the metrics that do not depend on the schedule.
+
+`--allow-missing-budget` accepts a platform that has no entry yet, or a missing file. It covers nothing else: a file that is damaged or incomplete, or that contains `null` or `NaN` where a number belongs, stops `check` with an error.
 
 ### When it fails
 
 | Kind | Meaning | First step |
 | --- | --- | --- |
 | `route_missing` | no trace, or more than one | Look for a crash of the build, then for a second writer of `SHIKI_PIPELINE_TRACE` |
-| `fallback`, `route_refused` | Stage 2 did not build the program | Read the reason. This is a coverage bug for #591, whatever the speed |
+| `fallback`, `route_refused`, `wrong_frontend` | Stage 2 did not build or check the program | Read the reason. This is a coverage bug for #591, whatever the speed |
 | `route_difference` | `core` and `auto` built different files | Compare both builds with `--save-temps` |
 | `output_mismatch`, `execution_failed`, `diagnostic_mismatch` | wrong result | Run the interpreter. Ignore every number until this is fixed |
 | `timeout` | a build or run passed `--timeout` | Run it alone. A program that is quadratic again often ends here |
 | `leak` | `alloc_count` differs from `free_count` | See [ADR 0348](../specification/0348-liveness-and-ownership.md) |
 | `structure_regression` | more work than the budget allows | See the next table |
 | `unstable` | a counter differs between two runs of one executable | Look for a dependence on time, addresses or threads. Add the program to `scheduled` only if it uses threads on purpose |
-| `missing_metric` | a counter of the budget is gone | Look at `native_counts` in the runtime |
+| `missing_metric` | a counter or time is gone or invalid | Look at `native_counts` in the runtime |
 | `no_budget`, `stale_budget` | the case or its source is new | Run `update-budgets` |
+| `request_errors` (`record`) | the web server gave a wrong answer or none under load | Read the detail for the endpoint and the phase. All numbers of that compiler are dropped |
+| `invalid_sample` (`record`) | a time or size of zero | Look at `native_measure.py`. Such a value was not measured |
+| `check_failed` (`record`) | `shiki check` rejected the compiler | Read the message. A baseline may be too old for the current sources |
 | `no_fixed_point` (`record`) | Stage 2 did not reproduce itself | Check that `--stage2` was built from the checked-out sources |
 
 | Metric that grew | Look at | Switch off to compare |
@@ -103,11 +108,11 @@ An intended increase is accepted with `update-budgets`. Give the reason and the 
 
 ## Measurements
 
-`record` first runs the same probes as the gate. A case that fails has no times. Then:
+`record` first runs the same probes as the gate. If one compiler fails the probe of a case, the case has no times and no verdict. Then:
 
 - Every compiler ("arm") builds its own executable. `control` is the current compiler a second time, so the report shows how much two identical arms differ.
 - Each round runs all arms once, and the order rotates. Verdicts use the ratio within a round, so a slow minute hits all arms alike.
-- A regression needs a median ratio beyond the threshold and a 95% interval that excludes 1. The threshold is 5% or twice the bound of the control, whichever is larger. If the control differs by more than 15%, the result is "inconclusive".
+- A regression needs a median ratio beyond the threshold and a 95% interval that excludes 1. The threshold is 5% or twice the bound of the control, whichever is larger. If the control differs by more than 15%, the result is "inconclusive", however small the difference is.
 - A case that looks slower is built and measured again. It counts only if both runs agree.
 
 One table holds one kind of measurement. The harness refuses to compare series that differ in kind, unit, input, target, route, threads, cache or input size:
@@ -117,11 +122,11 @@ One table holds one kind of measurement. The harness refuses to compare series t
 | `aot-run` | `main` of the executable |
 | `aot-process` | the whole process, and its peak memory |
 | `build-cold`, `build-warm` | `shiki build` with an empty cache, and again |
-| `cli-check` | `shiki check compiler/main.shiki`, without code generation |
+| `cli-check` | `shiki check compiler/main.shiki`, without code generation. The cache has to show that Stage 2 finished it |
 | `self-build` | Stage 2 compiles Stage 3 as `selfhost_bootstrap.py --release` does. Both must be identical |
 | `web` | requests per second, p50, p99 and error rate |
 
-The server has to answer six requests exactly right before any load. During the load every answer is compared, and one wrong answer fails the run. The load generator is written in Python and is itself the limit at high rates, so compare its numbers only with each other. For absolute numbers use wrk with [`bench_web.py`](../scripts/bench_web.py).
+The server has to answer six requests exactly right before any load. During the warmup and the load every answer is compared. One wrong answer fails the run, and that compiler gets no numbers. The load generator is written in Python and is itself the limit at high rates, so compare its numbers only with each other. For absolute numbers use wrk with [`bench_web.py`](../scripts/bench_web.py).
 
 `compare OLD.json NEW.json` reads two reports. Structure is exact, so any increase fails. A different time only tells you to measure again with `--baseline-cli`: two runs on different days prove nothing.
 
@@ -197,8 +202,10 @@ jobs:
         run: |
           git worktree add ../baseline "$(git rev-parse --verify "$BASELINE^{commit}")"
           for tree in . ../baseline; do
-            (cd "$tree" && python3 scripts/selfhost_bootstrap.py --release --report target/bootstrap.json \
-              --keep-stage2-standalone target/selfhost-bootstrap/standalone)
+            # LangArena and the web server link the provider archives next to their compiler.
+            (cd "$tree" && cargo build --release --locked -p shiki-providers -p shiki-host-providers &&
+              python3 scripts/selfhost_bootstrap.py --release --report target/bootstrap.json \
+                --keep-stage2-standalone target/selfhost-bootstrap/standalone)
           done
       - name: Measure
         env:
@@ -239,4 +246,4 @@ python3 -B scripts/test_bench_regression.py
 SHIKI_BENCH_REGRESSION_CLI=target/release/shiki python3 -B scripts/test_bench_regression.py Live
 ```
 
-The first command needs no compiler. It feeds the harness a missing route, a fallback, a wrong output, a wrong unit, a hung build and program, a leak, a program that allocates more and one that is 30% slower, and requires each to be reported by name. The second repeats the important ones with a real compiler.
+The first command needs no compiler. It feeds the harness a missing route, a fallback, a wrong output, a wrong unit, a hung build and program, a leak, a program that allocates more, one that is 30% slower, a second run that crashes, damaged budgets and a compiler that crashes after a correct message, and requires each to be reported by name. The second repeats the important ones with a real compiler.

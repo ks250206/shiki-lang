@@ -57,6 +57,11 @@ class PolicyError(ValueError):
     """A report or budget that must not be interpreted at all."""
 
 
+def finite(x):
+    """A number from 0 up. `True`, NaN and the infinities are none."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < float("inf")
+
+
 def series(*, case, metric, unit, kind, arm, samples, scale, target, frontend, route, threads, cache,
            inputSha256, expectedSha256, settings=None, **extra):
     """One arm of one measurement. All fields of IDENTITY have to be given."""
@@ -66,7 +71,8 @@ def series(*, case, metric, unit, kind, arm, samples, scale, target, frontend, r
         raise PolicyError(f"{case} {metric}: unit mismatch: got {unit}, expected {METRICS[metric][0]}")
     if scale not in ("full", "reduced"):
         raise PolicyError(f"{case}: scale must be full or reduced: {scale}")
-    if any(not isinstance(x, (int, float)) or isinstance(x, bool) or not 0 <= x < float("inf") for x in samples):
+    # Only an error rate can be zero. A time or size of zero was not measured.
+    if any(not finite(x) or not x and metric != "error_rate" for x in samples):
         raise PolicyError(f"{case} {metric}: invalid sample")
     return dict(case=case, metric=metric, unit=unit, kind=kind, arm=arm, scale=scale, target=target,
                 frontend=frontend, route=route, threads=threads, cache=cache, inputSha256=inputSha256,
@@ -102,7 +108,11 @@ def slowdowns(new, old):
         raise PolicyError(f"{new['case']} {new['metric']}: samples are missing: {new['n']} and {old['n']}")
     if METRICS[new["metric"]][1]:
         new, old = old, new
-    return [a / b if b else 1.0 if not a else float("inf") for a, b in zip(new["samples"], old["samples"])]
+    pairs = list(zip(new["samples"], old["samples"]))
+    ratios = [a / b for a, b in pairs if finite(a) and finite(b) and b]
+    if len(ratios) != len(pairs) or not all(finite(r) and r for r in ratios):
+        raise PolicyError(f"{new['case']} {new['metric']}: a sample is not a positive number")
+    return ratios
 
 
 def judge(new, old, control, policy=None):
@@ -118,10 +128,11 @@ def judge(new, old, control, policy=None):
     threshold = max(p["minEffect"], p["noiseFactor"] * noise)
     result.update(ratio=middle, low=low, high=high, noise=noise, threshold=threshold)
     small = abs(new["median"] - old["median"]) < p["minAbsolute"][new["unit"]]
-    if small:
-        verdict, reason = "unchanged", "below the smallest absolute difference"
-    elif noise > p["maxNoise"]:
+    # First of all: such a run cannot prove "unchanged" either.
+    if noise > p["maxNoise"]:
         verdict, reason = "inconclusive", "the control arms differ too much"
+    elif small:
+        verdict, reason = "unchanged", "below the smallest absolute difference"
     elif low > 1 and middle >= 1 + threshold:
         verdict, reason = "regression", None
     elif high < 1 and middle <= 1 / (1 + threshold):
@@ -142,6 +153,38 @@ def confirm(first, second):
     verdict = "unchanged" if settled and second["verdict"] == "unchanged" else "inconclusive"
     return dict(second, verdict=verdict, confirmed=False,
                 reason=f"first run: {first['verdict']}, second run: {second['verdict']}")
+
+
+def check_budgets(data):
+    """Return budgets only if every part is well-formed. A damaged file must never mean "no limit"."""
+    def shape(value, where, *keys):
+        if not isinstance(value, dict) or keys and value.keys() != set(keys):
+            raise PolicyError(f"budgets: {where} must be an object" + (f" with {', '.join(keys)}" if keys else ""))
+        return value
+
+    def require(ok, where, what):
+        if not ok:
+            raise PolicyError(f"budgets: {where} must be {what}")
+
+    shape(data, "the file", "schemaVersion", "units", "platforms", "tolerance")
+    require(type(data["schemaVersion"]) is int and data["schemaVersion"] == 1, "schemaVersion", "1")
+    for name, unit in shape(data["units"], "units").items():
+        require(unit in ("count", "bytes"), f"the unit of {name}", "count or bytes")
+    for unit, tolerance in shape(data["tolerance"], "tolerance", "count", "bytes").items():
+        for key, value in shape(tolerance, f"tolerance of {unit}", "percent", "absolute").items():
+            require(finite(value) and (key != "percent" or value <= 100), f"{key} of {unit}", "a valid tolerance")
+    for key, entry in shape(data["platforms"], "platforms").items():
+        shape(entry, key, "revision", "cc", "rustc", "cases")
+        for name in ("revision", "cc", "rustc"):
+            require(entry[name] is None or isinstance(entry[name], str), f"{key} {name}", "text")
+        for case, budget in shape(entry["cases"], f"{key} cases").items():
+            shape(budget, f"{key} {case}", "inputSha256", "metrics")
+            sha = budget["inputSha256"]
+            require(isinstance(sha, str) and len(sha) == 64 and not set(sha) - set("0123456789abcdef"),
+                    f"{key} {case} inputSha256", "a SHA-256")
+            for name, value in shape(budget["metrics"], f"{key} {case} metrics").items():
+                require(name in data["units"] and finite(value), f"{key} {case} {name}", "a count with a unit")
+    return data
 
 
 def limit(value, unit, tolerance):

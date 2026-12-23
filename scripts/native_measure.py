@@ -264,6 +264,8 @@ def execute(row, exe, expected, *, warmup=False, timeout=None, args=(), cwd=None
                       for s in line.removeprefix("native_counts ").split())}
             if purpose == "counts":
                 calls = values["frame_count"] - values["worker_count"] + values["frameless_count"]
+                if min(values.values()) < 0:
+                    raise ValueError("negative counter")
                 if row["frontend"] == "stage2" and "folded_checks" not in values:
                     raise ValueError("missing instrumented build marker")
                 row["framelessRate"] = values["frameless_count"] / calls if calls else None
