@@ -317,7 +317,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
-       shiki wit-bindings FILE.wit [-o FILE.shiki]
+       shiki wit-bindings FILE.wit|directory [--world NAME] [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
@@ -1879,6 +1879,7 @@ const OPTIONS: &[&str] = &[
     "--target",
     "--pipeline",
     "--bindings",
+    "--world",
     "--format",
     "--help",
     "--version",

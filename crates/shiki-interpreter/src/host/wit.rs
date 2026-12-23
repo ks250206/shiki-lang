@@ -3,6 +3,7 @@ mod component;
 mod interface;
 mod runtime;
 use super::{Control, LIMIT, Result, Shape, Value, text};
+use crate::wit_schema::{Limits, Schema};
 use interface::Interface;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -30,11 +31,12 @@ impl Grant {
         if !self.exports.iter().any(|f| f == text(&args[1])) {
             return Err(format!("permission denied: {op}").into());
         }
-        let source = read(&self.interface, LIMIT)?;
-        let interface = Interface::parse(std::str::from_utf8(&source)?)?;
-        if interface.name != text(&args[0]) {
-            return Err("WIT world mismatch".into());
-        }
+        // The policy key is a canonical world ID, so it also selects the world.
+        let interface = Interface::new(&Schema::load(
+            &self.interface,
+            Some(text(&args[0])),
+            &Limits::CALL,
+        )?)?;
         let f = interface
             .functions
             .iter()
@@ -73,8 +75,20 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
 
 /// Generate and type-check a Shiki module for one import-free WIT world.
 pub fn wit_bindings(source: &str) -> std::result::Result<String, String> {
-    let world = Interface::parse(source).map_err(|e| e.to_string())?;
-    let generated = world.source();
+    generate(Interface::parse(source))
+}
+
+/// The same for a file or a directory with `deps`, and a selected world.
+pub fn wit_bindings_from(path: &Path, world: Option<&str>) -> std::result::Result<String, String> {
+    generate(
+        Schema::load(path, world, &Limits::CALL)
+            .map_err(Into::into)
+            .and_then(|schema| Interface::new(&schema)),
+    )
+}
+
+fn generate(world: Result<Interface>) -> std::result::Result<String, String> {
+    let generated = world.and_then(|w| w.source()).map_err(|e| e.to_string())?;
     shiki_syntax::parse(&generated)
         .and_then(|p| crate::check(&p).map(|_| ()))
         .map_err(|e| format!("cannot represent WIT declaration in Shiki: {}", e.message))?;

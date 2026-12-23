@@ -2,8 +2,7 @@
 
 - **Status:** Accepted for Phase 16.0b
   ([#667](https://github.com/ks250206/shiki-lang/issues/667), part of
-  [#665](https://github.com/ks250206/shiki-lang/issues/665)). Accepted once
-  the independent review required by #667 is complete. Design only.
+  [#665](https://github.com/ks250206/shiki-lang/issues/665)). Design only.
 - **Date:** 2026-12-23
 - **Extends:** [ADR 0335](0335-wasip2-direct-component-target.md),
   [ADR 0336](0336-pure-shiki-canonical-abi-components.md),

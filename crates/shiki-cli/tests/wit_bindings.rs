@@ -131,3 +131,79 @@ pub fn unit_results(flag: Bool) -> Result[Unit, String] {
     assert!(client.contains("Result[Unit, String]"), "{client}");
     success(dir, &["check", "client.shiki"]);
 }
+
+#[test]
+fn wit_bindings_selects_a_world_from_a_directory_with_deps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("wit/deps/types")).unwrap();
+    for (path, text) in [
+        (
+            "wit/a.wit",
+            "package acme:app@1.0.0;\nworld one { export f: func() -> s64; }",
+        ),
+        (
+            "wit/b.wit",
+            "world two { use acme:types/t@0.1.0.{size as extent}; export g: func(s: extent) -> s64; }",
+        ),
+        (
+            "wit/deps/types/t.wit",
+            "package acme:types@0.1.0; interface t { type unit = s64; record size { width: unit } }",
+        ),
+    ] {
+        fs::write(dir.join(path), text).unwrap();
+    }
+    let failure = |args: &[&str]| {
+        let out = cli(dir, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let e = failure(&["wit-bindings", "wit"]);
+    for part in [
+        "--world",
+        "acme:app/one@1.0.0",
+        "acme:app/two@1.0.0",
+        "b.wit:1:7",
+    ] {
+        assert!(e.contains(part), "{e}");
+    }
+    let e = failure(&["wit-bindings", "wit", "--world", "three"]);
+    assert!(e.contains("unknown WIT world 'three'"), "{e}");
+
+    let source = success(dir, &["wit-bindings", "wit", "--world", "two"]);
+    assert!(source.contains("acme:app/two@1.0.0"), "{source}");
+    // The alias of a `use` keeps the name of its definition.
+    assert!(
+        source.contains("pub struct Size {\n  pub width: Int,"),
+        "{source}"
+    );
+    let qualified = [
+        "wit-bindings",
+        "--world",
+        "acme:app/two@1.0.0",
+        "-o",
+        "api.shiki",
+        "wit",
+    ];
+    assert!(success(dir, &qualified).is_empty());
+    assert_eq!(fs::read_to_string(dir.join("api.shiki")).unwrap(), source);
+    success(dir, &["check", "api.shiki"]);
+
+    fs::remove_file(dir.join("wit/deps/types/t.wit")).unwrap();
+    let e = failure(&["wit-bindings", "wit", "--world", "one"]);
+    assert!(
+        e.contains("b.wit:1:17: package 'acme:types@0.1.0' was not found"),
+        "{e}"
+    );
+
+    for args in [
+        &["wit-bindings"][..],
+        &["wit-bindings", "wit", "--world"],
+        &["wit-bindings", "wit", "--world", "one", "--world", "two"],
+        &["wit-bindings", "wit", "wit"],
+        &["wit-bindings", "wit", "--other", "x"],
+    ] {
+        assert_eq!(cli(dir, args).status.code(), Some(2), "{args:?}");
+    }
+}

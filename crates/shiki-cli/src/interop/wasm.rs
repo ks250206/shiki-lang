@@ -2,11 +2,11 @@
 //! validate the freestanding core module before publishing either artifact.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fmt::Write, io, path::Path};
-use wit_parser::{
-    Int, Resolve, SizeAlign, Type, TypeDefKind, WorldId, WorldItem,
-    abi::{AbiVariant, FlatTypes, WasmType},
+use shiki_interpreter::wit_schema::{
+    Direction, FunctionRow, Item, Key, Kind, Limits, Schema, TypeRef, TypeRow,
 };
+use std::{collections::BTreeMap, fmt::Write, io, path::Path};
+use wit_parser::abi::{AbiVariant, WasmType};
 
 // Keep the ordinary array iterator and ordered collection paths small.
 // Select whole declarations from the same trusted Shiki prelude used by
@@ -64,170 +64,185 @@ fn slot(ty: WasmType) -> &'static str {
 
 // Keep references to named types instead of duplicating their definitions
 // for each field, case and function. All offsets are canonical wasm32 offsets.
-fn reference(ty: &Type) -> Value {
+fn reference(ty: &TypeRef) -> Value {
     match ty {
-        Type::Id(id) => json!(id.index()),
-        Type::String => json!("string"),
-        Type::Bool => json!("bool"),
-        Type::Char => json!("char"),
-        Type::S8
-        | Type::S16
-        | Type::S32
-        | Type::S64
-        | Type::U8
-        | Type::U16
-        | Type::U32
-        | Type::U64 => json!(format!("{ty:?}").to_ascii_lowercase()),
-        Type::F32 => json!("f32"),
-        Type::F64 => json!("f64"),
-        _ => unreachable!("checked WIT primitive"),
+        TypeRef::Id(id) => json!(id),
+        TypeRef::Primitive(ty) => json!(format!("{ty:?}").to_ascii_lowercase()),
     }
 }
 
-fn variant_layout(
-    sizes: &SizeAlign,
-    kind: &str,
-    tag: Int,
-    cases: Vec<(String, Option<&Type>)>,
-) -> Value {
-    let payload = sizes.payload_offset(tag, cases.iter().map(|(_, ty)| *ty));
-    let width = match tag {
-        Int::U8 => 1,
-        Int::U16 => 2,
-        Int::U32 => 4,
-        Int::U64 => unreachable!("WIT variant tag"),
-    };
-    let cases = cases
-        .into_iter()
-        .map(|(name, ty)| json!([name, ty.map(reference)]))
-        .collect::<Vec<_>>();
-    json!({"kind":kind, "tagBytes":width, "payload":payload.size_wasm32(), "cases":cases})
-}
-
-fn type_layout(resolve: &Resolve, sizes: &SizeAlign, id: wit_parser::TypeId) -> io::Result<Value> {
-    let ty = Type::Id(id);
-    let fields = |types: Vec<&Type>| {
-        sizes
-            .field_offsets(types)
-            .into_iter()
-            .map(|(offset, ty)| json!([offset.size_wasm32(), reference(ty)]))
-            .collect::<Vec<_>>()
-    };
-    let mut layout = match &resolve.types[id].kind {
-        TypeDefKind::List(element) => json!({"kind":"list", "element":reference(element)}),
-        TypeDefKind::Record(record) => {
-            let names = record
-                .fields
-                .iter()
-                .map(|f| f.name.replace('-', "_"))
+fn type_layout(row: &TypeRow) -> io::Result<Value> {
+    let variant =
+        |kind: &str, tag: usize, payload: usize, cases: Vec<(String, Option<TypeRef>)>| {
+            let cases = cases
+                .into_iter()
+                .map(|(name, ty)| json!([name, ty.as_ref().map(reference)]))
                 .collect::<Vec<_>>();
-            let fields = fields(record.fields.iter().map(|f| &f.ty).collect());
-            json!({"kind":"record", "names":names, "fields":fields})
-        }
-        TypeDefKind::Tuple(tuple) => {
-            json!({"kind":"tuple", "fields":fields(tuple.types.iter().collect())})
-        }
-        TypeDefKind::Option(element) => variant_layout(
-            sizes,
+            json!({"kind":kind, "tagBytes":tag, "payload":payload, "cases":cases})
+        };
+    let mut layout = match &row.kind {
+        Kind::List(element) => json!({"kind":"list", "element":reference(element)}),
+        Kind::Record(fields) => json!({
+            "kind":"record",
+            "names":fields.iter().map(|f| f.name.replace('-', "_")).collect::<Vec<_>>(),
+            "fields":fields.iter().map(|f| json!([f.offset, reference(&f.ty)])).collect::<Vec<_>>(),
+        }),
+        Kind::Tuple(items) => json!({
+            "kind":"tuple",
+            "fields":items.iter().map(|(offset, ty)| json!([offset, reference(ty)])).collect::<Vec<_>>(),
+        }),
+        Kind::Option { payload, some } => variant(
             "option",
-            Int::U8,
-            vec![("none".into(), None), ("some".into(), Some(element))],
+            1,
+            *payload,
+            vec![("none".into(), None), ("some".into(), Some(*some))],
         ),
-        TypeDefKind::Result(result) => variant_layout(
-            sizes,
+        Kind::Result { payload, ok, err } => variant(
             "result",
-            Int::U8,
-            vec![
-                ("ok".into(), result.ok.as_ref()),
-                ("err".into(), result.err.as_ref()),
-            ],
+            1,
+            *payload,
+            vec![("ok".into(), *ok), ("err".into(), *err)],
         ),
-        TypeDefKind::Variant(variant) => {
-            let cases = variant
-                .cases
-                .iter()
-                .map(|case| {
-                    let mut name = String::new();
-                    for part in case.name.split('-') {
-                        name.push(part.as_bytes()[0].to_ascii_uppercase() as char);
-                        name.push_str(&part[1..]);
-                    }
-                    (name, case.ty.as_ref())
-                })
-                .collect();
-            variant_layout(sizes, "variant", variant.tag(), cases)
-        }
+        Kind::Variant {
+            tag_bytes,
+            payload,
+            cases,
+        } => variant(
+            "variant",
+            *tag_bytes,
+            *payload,
+            cases.iter().map(|c| (shiki_case(&c.name), c.ty)).collect(),
+        ),
         _ => return Err(io::Error::other("unsupported canonical type")),
     };
-    let mut storage = [WasmType::I32; Resolve::MAX_FLAT_PARAMS];
-    let mut flat = FlatTypes::new(&mut storage);
-    if resolve.push_flat(&ty, &mut flat) {
+    if let Some(width) = row.flat {
         // Variants with shorter cases require padding in a flat call.
-        layout["width"] = json!(flat.to_vec().len());
+        layout["width"] = json!(width);
     }
-    layout["size"] = json!(sizes.size(&ty).size_wasm32());
-    layout["align"] = json!(sizes.align(&ty).align_wasm32());
+    layout["size"] = json!(row.size);
+    layout["align"] = json!(row.align);
     Ok(layout)
+}
+
+/// The case names of `browser.mjs`. Generated bindings add prefixes to some
+/// names, but a value here has the exact Shiki spelling.
+fn shiki_case(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split('-') {
+        out.push(part.as_bytes()[0].to_ascii_uppercase() as char);
+        out.push_str(&part[1..]);
+    }
+    out
+}
+
+/// The export that a code-first build declares for a Shiki function. This is
+/// the conversion of `kebab` in `component.shiki`.
+fn export_key(name: &str) -> Key {
+    Key {
+        direction: Direction::Export,
+        item: Item::World,
+        function: name
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_ascii_lowercase(),
+    }
+}
+
+/// Pair every Shiki function with its row by direction, item and name. The
+/// order of neither list matters. All missing, extra and duplicate items are
+/// reported together. The rows keep the order of the WIT world.
+fn link<'a>(schema: &'a Schema, names: &[&'a str]) -> io::Result<Vec<(&'a str, &'a FunctionRow)>> {
+    let mut problems = Vec::new();
+    let mut declared = BTreeMap::new();
+    for name in names {
+        let key = export_key(name);
+        if schema.function(&key).is_none() {
+            problems.push(format!(
+                "Shiki function '{name}' has no {key} in WIT world '{}'",
+                schema.world
+            ));
+        }
+        if let Some(other) = declared.insert(key.clone(), *name) {
+            problems.push(format!(
+                "Shiki functions '{other}' and '{name}' both implement {key}"
+            ));
+        }
+    }
+    let mut pairs = Vec::new();
+    for row in &schema.functions {
+        match declared.get(&row.key) {
+            Some(name) => pairs.push((*name, row)),
+            None => {
+                let at = row
+                    .location
+                    .as_ref()
+                    .map_or(String::new(), |at| format!("{at}: "));
+                let message = if row.key.direction == Direction::Import {
+                    "a library cannot implement the WIT"
+                } else {
+                    "no Shiki function implements the WIT"
+                };
+                problems.push(format!("{at}{message} {}", row.key));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(pairs)
+    } else {
+        Err(io::Error::other(problems.join("\n")))
+    }
 }
 
 // Use a single resolver for the browser and guest parameter area, return
 // pointer and variant slot joins. Large argument lists pass indirectly.
-fn schema(resolve: &Resolve, world: WorldId, api: &[&str]) -> io::Result<Value> {
-    let mut sizes = SizeAlign::default();
-    sizes.fill(resolve);
-    let types = resolve
+fn schema(schema: &Schema, names: &[&str]) -> io::Result<Value> {
+    let types = schema
         .types
         .iter()
-        .map(|(id, _)| type_layout(resolve, &sizes, id))
+        .map(type_layout)
         .collect::<io::Result<Vec<_>>>()?;
     let mut functions = Vec::new();
-    for (key, (name, function)) in
-        api.iter().zip(
-            resolve.worlds[world]
-                .exports
-                .iter()
-                .filter_map(|(key, item)| match item {
-                    WorldItem::Function(function) => Some((resolve.name_world_key(key), function)),
-                    _ => None,
-                }),
-        )
-    {
-        let signature = resolve.wasm_signature(AbiVariant::GuestExport, function);
+    for (key, row) in link(schema, names)? {
+        let signature = schema.signature(row, AbiVariant::GuestExport);
         let slots = signature.params.into_iter().map(slot).collect::<Vec<_>>();
         let results = signature.results.into_iter().map(slot).collect::<Vec<_>>();
-        let params = function.params.iter().map(|p| &p.ty);
-        let area = signature.indirect_params.then(|| {
-            let layout = sizes.params(params.clone());
-            json!({"size": layout.size.size_wasm32(), "align": layout.align.align_wasm32()})
-        });
-        let fields = sizes
-            .field_offsets(params)
-            .into_iter()
-            .map(|(offset, ty)| json!([offset.size_wasm32(), reference(ty)]))
+        let area = signature
+            .indirect_params
+            .then(|| json!({"size": row.params_size, "align": row.params_align}));
+        let fields = row
+            .params
+            .iter()
+            .map(|p| json!([p.offset, reference(&p.ty)]))
             .collect::<Vec<_>>();
         functions.push(json!({
-            "name": name, "key": key, "results":results, "size":sizes.params(function.params.iter().map(|p| &p.ty)).size.size_wasm32(), "fields":fields, "area":area,
-            "slots":slots, "result":function.result.as_ref().map(reference), "retptr":signature.retptr
+            "name": row.key.canonical(), "key": key, "results":results, "size":row.params_size, "fields":fields, "area":area,
+            "slots":slots, "result":row.result.as_ref().map(reference), "retptr":signature.retptr
         }));
-    }
-    if functions.len() != api.len() {
-        return Err(io::Error::other("missing canonical export"));
     }
     Ok(json!({"types":types,"functions":functions}))
 }
 
-fn resolve(description: &str) -> io::Result<(Resolve, WorldId, Vec<&str>)> {
+fn resolve(description: &str) -> io::Result<(Schema, Vec<&str>)> {
     let (names, wit) = description
         .split_once('\n')
         .ok_or_else(|| io::Error::other("missing library WIT"))?;
-    let mut resolve = Resolve::default();
-    let package = resolve
-        .push_str("library.wit", wit)
-        .map_err(|e| io::Error::other(format!("invalid WIT export: {e:#}")))?;
-    let world = resolve
-        .select_world(&[package], None)
-        .map_err(io::Error::other)?;
-    Ok((resolve, world, names.split_whitespace().collect()))
+    let schema = Schema::parse("library.wit", wit, None, &Limits::GENERATED)?;
+    Ok((schema, names.split_whitespace().collect()))
+}
+
+/// Compare the types of the encoded component with the WIT it was built from.
+fn check_component(expected: &Schema, component: &[u8]) -> io::Result<()> {
+    let decoded = wit_parser::decoding::decode(component)
+        .map_err(|e| io::Error::other(format!("component validation failed: {e:#}")))?;
+    let wit_parser::decoding::DecodedWasm::Component(resolve, world) = decoded else {
+        return Err(io::Error::other("expected a component"));
+    };
+    let actual = Schema::decoded(resolve, world)?;
+    expected
+        .conform(&actual, Direction::Export)
+        .map_err(|e| io::Error::other(format!("component does not match its WIT: {e}")))
 }
 
 fn token(value: &Value) -> String {
@@ -241,8 +256,8 @@ fn token(value: &Value) -> String {
 // A line per resolved type and function avoids requiring a JSON provider
 // inside the bootstrapping compiler. Type references are indices or atoms.
 pub fn layout(description: &str) -> io::Result<String> {
-    let (resolve, world, names) = resolve(description)?;
-    let schema = schema(&resolve, world, &names)?;
+    let (resolved, names) = resolve(description)?;
+    let schema = schema(&resolved, &names)?;
     let mut text = String::new();
     let fields = |out: &mut String, node: &Value| {
         if let Some(fields) = node["fields"].as_array() {
@@ -307,21 +322,23 @@ pub fn publish_library(
     hex: &str,
     json: bool,
 ) -> io::Result<String> {
-    let (resolve, world, names) = resolve(description)?;
+    let (resolved, names) = resolve(description)?;
+    link(&resolved, &names)?;
+    let (resolve, world) = resolved.original();
     let path = Path::new(out);
     super::check_output(path)?;
     let mut library = None;
     let bytes = if target == "wit" {
         let mut printer = wit_component::WitPrinter::default();
         printer
-            .print(&resolve, resolve.worlds[world].package.unwrap(), &[])
+            .print(resolve, resolve.worlds[world].package.unwrap(), &[])
             .map_err(io::Error::other)?;
         String::from(printer.output).into_bytes()
     } else {
         let mut core = super::decode_hex(hex)?;
         wit_component::embed_component_metadata(
             &mut core,
-            &resolve,
+            resolve,
             world,
             wit_component::StringEncoding::UTF8,
         )
@@ -330,10 +347,11 @@ pub fn publish_library(
             .module(&core)
             .and_then(|encoder| encoder.validate(true).encode())
             .map_err(|e| io::Error::other(format!("component validation failed: {e:#}")))?;
+        check_component(&resolved, &component)?;
         if target == "component" {
             component
         } else {
-            let schema = schema(&resolve, world, &names)?;
+            let schema = schema(&resolved, &names)?;
             let name = format!("shiki-{:x}.wasm", Sha256::digest(&core));
             let binary = path.with_file_name(&name);
             if binary == path {
@@ -355,4 +373,110 @@ pub fn publish_library(
     } else {
         format!("{}\n", path.display())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIT: &str = "package shiki:library;\nworld library {
+record pair { left: s64, right: string }
+export %add-one: func(x: s64) -> s64;
+export %name-of: func(p: pair) -> string;
+}\n";
+
+    fn error(names: &str, wit: &str) -> String {
+        layout(&format!("{names}\n{wit}")).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn functions_are_linked_by_name_in_any_order() {
+        let forward = layout(&format!("add_one name_of\n{WIT}")).unwrap();
+        // The old `zip` gave `add_one` the string signature of `name-of`.
+        let reversed = layout(&format!("name_of add_one\n{WIT}")).unwrap();
+        assert_eq!(forward, reversed);
+        assert!(forward.contains("\nfn add_one add-one 8 0 false s64 i64 i64 0 s64\n"));
+        assert!(forward.contains("\nfn name_of name-of 16 0 true string i32 i64,i32,i32 0 0\n"));
+        // Spellings that differ from the reversed WIT name also link.
+        let camel = WIT.replace("add-one", "addone");
+        assert!(
+            layout(&format!("name_of addOne\n{camel}"))
+                .unwrap()
+                .contains("fn addOne addone ")
+        );
+    }
+
+    #[test]
+    fn every_missing_extra_and_duplicate_function_is_reported() {
+        let e = error("add_one other", WIT);
+        assert!(
+            e.contains(
+                "Shiki function 'other' has no export other in WIT world 'shiki:library/library'"
+            ),
+            "{e}"
+        );
+        assert!(
+            e.contains("library.wit:5:8: no Shiki function implements the WIT export name-of"),
+            "{e}"
+        );
+        // The count agrees, so the old check accepted this.
+        let e = error("add_one add__one", WIT);
+        assert!(
+            e.contains("'add_one' and 'add__one' both implement export add-one"),
+            "{e}"
+        );
+        assert!(e.contains("export name-of"), "{e}");
+        let e = error(
+            "run",
+            "package a:b; world w { export run: interface { run: func(); } }",
+        );
+        assert!(e.contains("Shiki function 'run' has no export run"), "{e}");
+        assert!(e.contains("implements the WIT export run#run"), "{e}");
+        let e = error(
+            "run",
+            "package a:b; world w { import now: func(); export run: func(); }",
+        );
+        assert!(e.contains("cannot implement the WIT import now"), "{e}");
+    }
+
+    #[test]
+    fn a_component_with_other_types_is_rejected() {
+        let encode = |wit: &str, params: &str| {
+            let mut core = wat::parse_str(format!(
+                "(module (func (export \"f\") (param {params}) (result i64) (i64.const 0)))"
+            ))
+            .unwrap();
+            let (schema, _) = resolve(&format!("f\n{wit}")).unwrap();
+            let (resolve, world) = schema.original();
+            wit_component::embed_component_metadata(
+                &mut core,
+                resolve,
+                world,
+                wit_component::StringEncoding::UTF8,
+            )
+            .unwrap();
+            let component = wit_component::ComponentEncoder::default()
+                .module(&core)
+                .unwrap()
+                .encode()
+                .unwrap();
+            (schema, component)
+        };
+        let world = |body: &str| format!("package shiki:library; world library {{ {body} }}");
+        let (first, a) = encode(
+            &world("record p { x: s64, y: u8 } export f: func(p: p) -> s64;"),
+            "i64 i32",
+        );
+        let (_, b) = encode(
+            &world("record p { x: s64, y: s8 } export f: func(p: p) -> s64;"),
+            "i64 i32",
+        );
+        check_component(&first, &a).unwrap();
+        // Both have the same core signature. Only the WIT types differ.
+        let e = check_component(&first, &b).unwrap_err().to_string();
+        assert!(
+            e.contains("export f: parameter 'p': type 'p', field 'y': expected u8, found s8"),
+            "{e}"
+        );
+    }
 }

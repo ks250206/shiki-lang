@@ -1,18 +1,32 @@
-//! One bounded, concrete projection of a WIT world drives both the generated
-//! signatures and the runtime canonical ABI adapter.
-use super::{LIMIT, Result, Shape};
-use std::collections::BTreeMap;
-use wit_parser::{FunctionKind, Resolve, Type, TypeDefKind, WorldItem};
+//! One bounded, concrete projection of the shared WIT schema drives both the
+//! generated signatures and the runtime canonical ABI adapter.
+use super::{Result, Shape};
+use crate::wit_schema::{
+    self, Direction, FunctionRow, Item, Kind as WitKind, Limits, Schema, TypeName, TypeRef,
+    case_name, ident, type_name,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use wit_parser::Type;
 
 pub(super) struct Interface {
     pub name: String,
     pub functions: Vec<Function>,
-    records: BTreeMap<String, String>,
+    records: BTreeMap<String, Declaration>,
+}
+
+/// Generated source of a named type, with the type that it belongs to.
+struct Declaration {
+    row: usize,
+    source: String,
 }
 
 #[derive(PartialEq)]
 pub(super) struct Function {
+    /// `get`, or `acme:store/kv@1.2.0#get` for a function of an interface.
+    /// The policy, `Wit.call` and the core module use this name.
     pub name: String,
+    /// The Shiki name of a function of an interface.
+    binding: Option<String>,
     pub params: Vec<Field>,
     pub output: Option<Layout>,
     pub area: (usize, usize),
@@ -63,57 +77,6 @@ pub(super) enum Kind {
     },
 }
 
-fn ident(name: &str) -> String {
-    let name = name.to_ascii_lowercase().replace('-', "_");
-    if shiki_syntax::RESERVED.contains(&name.as_str()) || name == "main" {
-        format!("wit_{name}")
-    } else {
-        name
-    }
-}
-
-fn record_name(name: &str) -> String {
-    let mut out = String::new();
-    for word in name.split('-') {
-        if word.is_empty() {
-            continue;
-        }
-        out.push(word.as_bytes()[0].to_ascii_uppercase() as char);
-        out.push_str(&word[1..].to_ascii_lowercase());
-    }
-    if crate::PRELUDE_TYPES.contains(&out.as_str())
-        || shiki_syntax::RESERVED.contains(&out.as_str())
-        || matches!(out.as_str(), "Self" | "Wit")
-    {
-        format!("Wit{out}")
-    } else {
-        out
-    }
-}
-
-fn case_name(name: &str) -> String {
-    let mut out = String::new();
-    for word in name.split('-') {
-        if word.is_empty() {
-            continue;
-        }
-        out.push(word.as_bytes()[0].to_ascii_uppercase() as char);
-        out.push_str(&word[1..].to_ascii_lowercase());
-    }
-    if out.is_empty()
-        || crate::PRELUDE_TYPES.contains(&out.as_str())
-        || shiki_syntax::RESERVED.contains(&out.as_str())
-        || matches!(
-            out.as_str(),
-            "Self" | "Wit" | "Some" | "None" | "Ok" | "Err"
-        )
-    {
-        format!("Case{out}")
-    } else {
-        out
-    }
-}
-
 fn unique_case(base: String, used: &mut std::collections::HashSet<String>) -> String {
     if used.insert(base.clone()) {
         return base;
@@ -142,47 +105,103 @@ fn unique_ident(base: String, used: &mut std::collections::HashSet<String>) -> S
     }
 }
 
-fn align(size: usize, alignment: usize) -> usize {
-    size.next_multiple_of(alignment)
+fn at(location: &Option<String>, message: impl std::fmt::Display) -> super::super::Error {
+    match location {
+        Some(at) => format!("{at}: {message}").into(),
+        None => message.to_string().into(),
+    }
+}
+
+/// `kv_v1_2_0` and `entry` give `KvV1_2_0Entry`. An underscore stays between
+/// digits, so versions 1.20.0 and 12.0.0 differ.
+fn qualified(module: &str, name: &str) -> String {
+    let mut out = String::new();
+    for word in module.split(['.', '_']) {
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        if digit(out.chars().last()) && digit(word.chars().next()) {
+            out.push('_');
+        }
+        let mut chars = word.chars();
+        out.extend(chars.next().map(|c| c.to_ascii_uppercase()));
+        out.push_str(chars.as_str());
+    }
+    out + &type_name(name)
+}
+
+/// The module of each interface, for names that need a qualifier.
+struct Modules {
+    import: BTreeMap<Item, String>,
+    export: BTreeMap<Item, String>,
 }
 
 // Limit expansion of deeply nested or repeatedly aliased data independently
 // of the byte length of the source file.
 struct Builder<'a> {
-    resolve: &'a Resolve,
-    records: BTreeMap<String, String>,
+    schema: &'a Schema,
+    records: BTreeMap<String, Declaration>,
+    /// Shiki type names that several types of this world share.
+    shared: BTreeSet<String>,
+    modules: Modules,
     budget: usize,
 }
 
-impl Builder<'_> {
-    fn function(&mut self, f: &wit_parser::Function) -> Result<Function> {
-        let (params, area) = self.fields(f.params.iter().map(|p| (p.name.as_str(), &p.ty)), 0)?;
-        let output = f.result.as_ref().map(|ty| self.layout(ty, 0)).transpose()?;
-        Ok(Function {
-            name: f.name.clone(),
-            params,
-            area,
-            output,
+impl<'a> Builder<'a> {
+    fn new(schema: &'a Schema) -> Result<Self> {
+        let mut seen = BTreeSet::new();
+        let shared = used_types(schema)
+            .into_iter()
+            .map(|n| type_name(&n.name))
+            .filter(|n| !seen.insert(n.clone()))
+            .collect();
+        Ok(Self {
+            schema,
+            records: BTreeMap::new(),
+            shared,
+            modules: Modules {
+                import: schema.modules(Direction::Import)?,
+                export: schema.modules(Direction::Export)?,
+            },
+            budget: 2048,
         })
     }
 
-    fn fields<'a>(
+    fn function(&mut self, f: &FunctionRow) -> Result<Function> {
+        let params = f
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.offset, p.ty, &p.location))
+            .collect();
+        Ok(Function {
+            name: f.key.canonical(),
+            binding: self
+                .modules
+                .export
+                .get(&f.key.item)
+                .map(|module| format!("{module}_{}", ident(&f.key.function))),
+            params: self.fields(params, 0, &f.location)?,
+            area: (f.params_size, f.params_align),
+            output: f
+                .result
+                .map(|ty| self.layout(ty, 0, &f.location))
+                .transpose()?,
+        })
+    }
+
+    fn fields(
         &mut self,
-        fields: impl Iterator<Item = (&'a str, &'a Type)>,
+        items: Vec<(&str, usize, TypeRef, &Option<String>)>,
         depth: usize,
-    ) -> Result<(Vec<Field>, (usize, usize))> {
-        let items: Vec<(&'a str, &'a Type)> = fields.collect();
-        let bases: Vec<String> = items.iter().map(|(key, _)| ident(key)).collect();
+        used: &Option<String>,
+    ) -> Result<Vec<Field>> {
         // Reserve every exact sanitized name first so colliding names (e.g. `x`, `X`, `x-2`)
         // keep the literal `x_2` intact and suffix the collision instead (#430).
+        let bases: Vec<String> = items.iter().map(|(key, ..)| ident(key)).collect();
         let mut reserved: std::collections::HashSet<String> = bases.iter().cloned().collect();
         let mut seen = std::collections::HashSet::new();
-        let (mut fields_out, mut size, mut alignment) = (Vec::new(), 0, 1);
-        for ((_, ty), base) in items.into_iter().zip(bases) {
-            let ty = self.layout(ty, depth + 1)?;
-            let offset = align(size, ty.align);
-            size = offset + ty.size;
-            alignment = alignment.max(ty.align);
+        let mut fields = Vec::new();
+        for ((_, offset, ty, location), base) in items.into_iter().zip(bases) {
+            let location = if location.is_some() { location } else { used };
+            let ty = self.layout(ty, depth + 1, location)?;
             let name = if seen.insert(base.clone()) {
                 base
             } else {
@@ -190,205 +209,211 @@ impl Builder<'_> {
                 seen.insert(disambiguated.clone());
                 disambiguated
             };
-            fields_out.push(Field { name, offset, ty });
+            fields.push(Field { name, offset, ty });
         }
-        Ok((fields_out, (align(size, alignment), alignment)))
+        Ok(fields)
     }
 
-    fn layout(&mut self, ty: &Type, depth: usize) -> Result<Layout> {
+    /// The Shiki name of a type. If several types of the world share it, the
+    /// types of interfaces add the name of their module. Two versions of an
+    /// interface therefore keep distinct types.
+    fn name(&self, name: &TypeName) -> String {
+        let short = type_name(&name.name);
+        if !self.shared.contains(&short) {
+            return short;
+        }
+        let modules = match name.direction {
+            Direction::Import => &self.modules.import,
+            Direction::Export => &self.modules.export,
+        };
+        match modules.get(&name.owner) {
+            Some(module) => qualified(module, &name.name),
+            None => short,
+        }
+    }
+
+    fn declare(&mut self, name: &str, row: usize, source: String) -> Result<()> {
+        let Some(old) = self.records.get(name) else {
+            self.records
+                .insert(name.to_owned(), Declaration { row, source });
+            return Ok(());
+        };
+        let types = &self.schema.types;
+        // Equal definitions in one world have always shared a declaration.
+        let world = |row: usize| types[row].name.as_ref().map(|n| &n.owner) == Some(&Item::World);
+        if old.row == row || world(old.row) && world(row) && old.source == source {
+            return Ok(());
+        }
+        let other = types[old.row]
+            .location
+            .as_ref()
+            .map_or(String::new(), |at| format!(" at {at}"));
+        Err(at(
+            &types[row].location,
+            format!("colliding WIT type names: '{name}' is also needed by the type{other}"),
+        ))
+    }
+
+    fn layout(&mut self, ty: TypeRef, depth: usize, used: &Option<String>) -> Result<Layout> {
         if self.budget == 0 || depth > 20 {
-            return Err("WIT schema exceeds expansion limits".into());
+            return Err(at(used, "WIT schema exceeds expansion limits"));
         }
         self.budget -= 1;
-        let (kind, size, alignment) = match ty {
-            Type::S64 => (Kind::Int, 8, 8),
-            Type::F64 => (Kind::Float, 8, 8),
-            Type::F32 => (Kind::F32, 4, 4),
-            Type::Bool => (Kind::Bool, 1, 1),
-            Type::Char => (Kind::Char, 4, 4),
-            Type::String => (Kind::Text, 8, 4),
-            Type::Id(id) => {
-                let def = &self.resolve.types[*id];
-                match &def.kind {
-                    TypeDefKind::Type(t) => return self.layout(t, depth + 1),
-                    TypeDefKind::List(t) => {
-                        (Kind::List(Box::new(self.layout(t, depth + 1)?)), 8, 4)
-                    }
-                    TypeDefKind::Option(t) => {
-                        let inner = self.layout(t, depth + 1)?;
-                        let align = inner.align;
-                        let size = align + inner.size;
-                        (Kind::Maybe(Box::new(inner)), size, align)
-                    }
-                    TypeDefKind::Tuple(tuple) if (2..=12).contains(&tuple.types.len()) => {
-                        let mut items = Vec::with_capacity(tuple.types.len());
-                        let (mut size, mut alignment) = (0, 1);
-                        for elem in &tuple.types {
-                            let elem = self.layout(elem, depth + 1)?;
-                            let offset = align(size, elem.align);
-                            size = offset + elem.size;
-                            alignment = alignment.max(elem.align);
-                            items.push((offset, elem));
-                        }
-                        (Kind::Tuple(items), align(size, alignment), alignment)
-                    }
-                    TypeDefKind::Result(r) => {
-                        let ok =
-                            r.ok.as_ref()
-                                .map(|t| self.layout(t, depth + 1))
-                                .transpose()?
-                                .map(Box::new);
-                        let err = r
-                            .err
-                            .as_ref()
-                            .map(|t| self.layout(t, depth + 1))
-                            .transpose()?
-                            .map(Box::new);
-                        let payload_align = ok
-                            .as_ref()
-                            .map_or(1, |t| t.align)
-                            .max(err.as_ref().map_or(1, |t| t.align));
-                        let payload_size = ok
-                            .as_ref()
-                            .map_or(0, |t| t.size)
-                            .max(err.as_ref().map_or(0, |t| t.size));
-                        let payload_offset = align(1, payload_align);
-                        let size = align(payload_offset + payload_size, payload_align);
-                        (
-                            Kind::Result {
-                                ok,
-                                err,
-                                payload_offset,
-                            },
-                            size,
-                            payload_align,
-                        )
-                    }
-                    TypeDefKind::Record(record) if !record.fields.is_empty() => {
-                        let name =
-                            record_name(def.name.as_deref().ok_or("expected a named WIT record")?);
-                        let (fields, (size, alignment)) = self.fields(
-                            record.fields.iter().map(|f| (f.name.as_str(), &f.ty)),
-                            depth,
-                        )?;
-                        let mut declaration = format!("pub struct {name} {{\n");
-                        for f in &fields {
-                            declaration.push_str(&format!(
-                                "  pub {}: {},\n",
-                                f.name,
-                                f.ty.source()
-                            ));
-                        }
-                        declaration.push_str("}\n\n");
-                        if self
-                            .records
-                            .insert(name.clone(), declaration.clone())
-                            .is_some_and(|old| old != declaration)
-                        {
-                            return Err("colliding WIT record names".into());
-                        }
-                        (Kind::Record(name, fields), size, alignment)
-                    }
-                    TypeDefKind::Variant(variant) if !variant.cases.is_empty() => {
-                        let name =
-                            record_name(def.name.as_deref().ok_or("expected a named WIT variant")?);
-                        let (cases, disc_size, payload_offset, size, alignment) = self
-                            .variant_layout(
-                                &name,
-                                variant
-                                    .cases
-                                    .iter()
-                                    .map(|c| (c.name.as_str(), c.ty.as_ref())),
-                                depth,
-                            )?;
-                        (
-                            Kind::Variant {
-                                name,
-                                disc_size,
-                                payload_offset,
-                                cases,
-                            },
-                            size,
-                            alignment,
-                        )
-                    }
-                    TypeDefKind::Enum(wit_enum) if !wit_enum.cases.is_empty() => {
-                        let name =
-                            record_name(def.name.as_deref().ok_or("expected a named WIT enum")?);
-                        let (cases, disc_size, payload_offset, size, alignment) = self
-                            .variant_layout(
-                                &name,
-                                wit_enum.cases.iter().map(|c| (c.name.as_str(), None)),
-                                depth,
-                            )?;
-                        (
-                            Kind::Variant {
-                                name,
-                                disc_size,
-                                payload_offset,
-                                cases,
-                            },
-                            size,
-                            alignment,
-                        )
-                    }
+        let id = match ty {
+            TypeRef::Id(id) => id,
+            TypeRef::Primitive(ty) => {
+                let (kind, size) = match ty {
+                    Type::S64 => (Kind::Int, 8),
+                    Type::F64 => (Kind::Float, 8),
+                    Type::F32 => (Kind::F32, 4),
+                    Type::Bool => (Kind::Bool, 1),
+                    Type::Char => (Kind::Char, 4),
+                    Type::String => (Kind::Text, 8),
                     _ => {
-                        return Err(
-                            "expected a WIT record, variant, enum, list, option, result, tuple or scalar"
-                                .into(),
-                        );
+                        return Err(at(
+                            used,
+                            format!("unsupported WIT type {ty:?} in Wit.call (#671)"),
+                        ));
                     }
+                };
+                return Ok(Layout {
+                    kind,
+                    size,
+                    align: if ty == Type::String { 4 } else { size },
+                });
+            }
+        };
+        let schema = self.schema;
+        let row = &schema.types[id];
+        let used = if row.location.is_some() {
+            &row.location
+        } else {
+            used
+        };
+        let named = |this: &Self| {
+            row.name
+                .as_ref()
+                .map(|n| this.name(n))
+                .ok_or_else(|| at(used, "expected a named WIT type"))
+        };
+        let arm = |this: &mut Self, ty: &Option<TypeRef>| {
+            ty.map(|t| this.layout(t, depth + 1, used).map(Box::new))
+                .transpose()
+        };
+        let kind = match &row.kind {
+            WitKind::List(t) => Kind::List(Box::new(self.layout(*t, depth + 1, used)?)),
+            WitKind::Option { some, .. } => {
+                Kind::Maybe(Box::new(self.layout(*some, depth + 1, used)?))
+            }
+            WitKind::Tuple(items) if (2..=12).contains(&items.len()) => Kind::Tuple(
+                items
+                    .iter()
+                    .map(|(offset, t)| Ok((*offset, self.layout(*t, depth + 1, used)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            WitKind::Result { payload, ok, err } => Kind::Result {
+                ok: arm(self, ok)?,
+                err: arm(self, err)?,
+                payload_offset: *payload,
+            },
+            WitKind::Record(fields) if !fields.is_empty() => {
+                let name = named(self)?;
+                let fields = self.fields(
+                    fields
+                        .iter()
+                        .map(|f| (f.name.as_str(), f.offset, f.ty, &f.location))
+                        .collect(),
+                    depth,
+                    used,
+                )?;
+                let mut declaration = format!("pub struct {name} {{\n");
+                for f in &fields {
+                    declaration.push_str(&format!("  pub {}: {},\n", f.name, f.ty.source()));
+                }
+                declaration.push_str("}\n\n");
+                self.declare(&name, id, declaration)?;
+                Kind::Record(name, fields)
+            }
+            WitKind::Variant {
+                tag_bytes,
+                payload,
+                cases,
+            } if !cases.is_empty() => {
+                let name = named(self)?;
+                let cases = self.cases(
+                    &name,
+                    id,
+                    cases.iter().map(|c| (c.name.as_str(), c.ty)).collect(),
+                    depth,
+                    used,
+                )?;
+                Kind::Variant {
+                    name,
+                    disc_size: *tag_bytes,
+                    payload_offset: *payload,
+                    cases,
                 }
             }
-            _ => return Err(format!("unsupported WIT type {ty:?}").into()),
+            WitKind::Enum { tag_bytes, cases } if !cases.is_empty() => {
+                let name = named(self)?;
+                let cases = self.cases(
+                    &name,
+                    id,
+                    cases.iter().map(|c| (c.as_str(), None)).collect(),
+                    depth,
+                    used,
+                )?;
+                Kind::Variant {
+                    name,
+                    disc_size: *tag_bytes,
+                    payload_offset: *tag_bytes,
+                    cases,
+                }
+            }
+            WitKind::Flags(_) => {
+                return Err(at(used, "unsupported WIT flags in Wit.call (#672)"));
+            }
+            WitKind::Resource | WitKind::Own(_) | WitKind::Borrow(_) => {
+                return Err(at(used, "unsupported WIT resource in Wit.call (#679)"));
+            }
+            WitKind::Unsupported(message) => return Err(at(used, message)),
+            _ => {
+                return Err(at(
+                    used,
+                    "expected a WIT record, variant, enum, list, option, result, tuple or scalar",
+                ));
+            }
         };
         Ok(Layout {
             kind,
-            size,
-            align: alignment,
+            size: row.size,
+            align: row.align,
         })
     }
 
-    fn variant_layout<'a>(
+    fn cases(
         &mut self,
         name: &str,
-        raw_cases: impl Iterator<Item = (&'a str, Option<&'a Type>)>,
+        row: usize,
+        items: Vec<(&str, Option<TypeRef>)>,
         depth: usize,
-    ) -> Result<(Vec<Case>, usize, usize, usize, usize)> {
-        let items: Vec<(&'a str, Option<&'a Type>)> = raw_cases.collect();
+        used: &Option<String>,
+    ) -> Result<Vec<Case>> {
         let bases: Vec<String> = items.iter().map(|(key, _)| case_name(key)).collect();
         let mut reserved: std::collections::HashSet<String> = bases.iter().cloned().collect();
         let mut seen = std::collections::HashSet::new();
         let mut cases = Vec::with_capacity(items.len());
-        let (mut payload_size, mut payload_align) = (0usize, 1usize);
         for ((_, ty), base) in items.into_iter().zip(bases) {
-            let cname = if seen.insert(base.clone()) {
+            let name = if seen.insert(base.clone()) {
                 base
             } else {
                 let disambiguated = unique_case(base, &mut reserved);
                 seen.insert(disambiguated.clone());
                 disambiguated
             };
-            let layout = ty.map(|t| self.layout(t, depth + 1)).transpose()?;
-            if let Some(ref l) = layout {
-                payload_size = payload_size.max(l.size);
-                payload_align = payload_align.max(l.align);
-            }
-            cases.push(Case {
-                name: cname,
-                ty: layout,
-            });
+            let ty = ty.map(|t| self.layout(t, depth + 1, used)).transpose()?;
+            cases.push(Case { name, ty });
         }
-        let disc_size = if cases.len() <= 256 {
-            1
-        } else if cases.len() <= 65536 {
-            2
-        } else {
-            4
-        };
-        let overall_align = disc_size.max(payload_align);
-        let payload_offset = align(disc_size, payload_align);
-        let size = align(payload_offset + payload_size, overall_align);
         let mut declaration = format!("pub enum {name} {{\n");
         for c in &cases {
             match &c.ty {
@@ -397,55 +422,59 @@ impl Builder<'_> {
             }
         }
         declaration.push_str("}\n\n");
-        if self
-            .records
-            .insert(name.to_owned(), declaration.clone())
-            .is_some_and(|old| old != declaration)
-        {
-            return Err("colliding WIT type names".into());
-        }
-        Ok((cases, disc_size, payload_offset, size, overall_align))
+        self.declare(name, row, declaration)?;
+        Ok(cases)
     }
+}
+
+/// The named types that exported functions use. The others need no name.
+fn used_types(schema: &Schema) -> Vec<&TypeName> {
+    let mut stack = schema
+        .functions
+        .iter()
+        .filter(|f| f.key.direction == Direction::Export)
+        .flat_map(|f| f.params.iter().map(|p| p.ty).chain(f.result))
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = stack.pop() {
+        if let TypeRef::Id(id) = ty
+            && seen.insert(id)
+        {
+            stack.extend(schema.types[id].kind.children());
+        }
+    }
+    seen.into_iter()
+        .filter_map(|id| schema.types[id].name.as_ref())
+        .collect()
 }
 
 impl Interface {
     pub fn parse(source: &str) -> Result<Self> {
-        if source.len() > LIMIT {
-            return Err("WIT file exceeds 64 KiB".into());
-        }
-        let mut resolve = Resolve::default();
-        let package = resolve
-            .push_str("library.wit", source)
-            .map_err(|e| format!("invalid WIT: {e:#}"))?;
-        let world = resolve
-            .select_world(&[package], None)
-            .map_err(|e| format!("expected one WIT world: {e}"))?;
-        let world = &resolve.worlds[world];
-        if world
-            .imports
-            .values()
-            .any(|item| !matches!(item, WorldItem::Type { .. }))
-        {
-            return Err("WIT imports are not supported".into());
-        }
-        let mut builder = Builder {
-            resolve: &resolve,
-            records: BTreeMap::new(),
-            budget: 2048,
-        };
+        Self::new(&Schema::parse("library.wit", source, None, &Limits::CALL)?)
+    }
+
+    pub fn new(schema: &Schema) -> Result<Self> {
+        let mut builder = Builder::new(schema)?;
         let mut functions = Vec::new();
-        for item in world.exports.values() {
-            let WorldItem::Function(f) = item else {
-                return Err("expected direct WIT function exports".into());
-            };
-            if !matches!(f.kind, FunctionKind::Freestanding)
-                || f.params.len() > 64
-                || functions.len() >= 256
-            {
-                return Err(
-                    "expected at most 256 synchronous WIT functions with at most 64 parameters"
-                        .into(),
-                );
+        for f in &schema.functions {
+            // Interfaces that only supply types ask for nothing at run time.
+            if f.key.direction == Direction::Import {
+                return Err(at(
+                    &f.location,
+                    format!("WIT imports are not supported: {}", f.key),
+                ));
+            }
+            if f.resource.is_some() {
+                return Err(at(
+                    &f.location,
+                    "unsupported WIT resource in Wit.call (#679)",
+                ));
+            }
+            if f.params.len() > 64 || functions.len() >= 256 {
+                return Err(at(
+                    &f.location,
+                    "expected at most 256 synchronous WIT functions with at most 64 parameters",
+                ));
             }
             functions.push(builder.function(f)?);
         }
@@ -453,24 +482,39 @@ impl Interface {
             return Err("expected a WIT function export".into());
         }
         Ok(Self {
-            name: resolve.id_of_name(package, &world.name),
+            name: schema.world.clone(),
             functions,
             records: builder.records,
         })
     }
 
-    pub fn source(&self) -> String {
+    pub fn source(&self) -> Result<String> {
         let mut out = format!("// Generated WIT bindings for {}\n", self.name);
         for record in self.records.values() {
-            out.push_str(record);
+            out.push_str(&record.source);
         }
-        let fn_bases: Vec<String> = self.functions.iter().map(|f| ident(&f.name)).collect();
+        let fn_bases: Vec<String> = self
+            .functions
+            .iter()
+            .map(|f| f.binding.clone().unwrap_or_else(|| ident(&f.name)))
+            .collect();
         let mut reserved_fns: std::collections::HashSet<String> =
             fn_bases.iter().cloned().collect();
         let mut seen_fns = std::collections::HashSet::new();
         for (f, base) in self.functions.iter().zip(fn_bases) {
             let name = if seen_fns.insert(base.clone()) {
                 base
+            } else if self
+                .functions
+                .iter()
+                .any(|f| f.binding.as_ref() == Some(&base))
+            {
+                // Only functions of the world have the older numeric suffixes.
+                return Err(format!(
+                    "colliding WIT function names: '{}' and another export both become '{base}'",
+                    f.name
+                )
+                .into());
             } else {
                 let disambiguated = unique_ident(base, &mut reserved_fns);
                 seen_fns.insert(disambiguated.clone());
@@ -494,7 +538,7 @@ impl Interface {
             out.push_str(&format!("pub async fn {name}({params}) -> Result[{output}, String] effects {{ Async, Unsafe }} {{\n  await Wit.{method}({args})\n}}\n\n"));
         }
         out.pop();
-        out
+        Ok(out)
     }
 }
 
@@ -577,17 +621,24 @@ impl Layout {
 }
 
 impl Function {
-    pub fn check_component(&self, resolve: &Resolve, id: wit_parser::WorldId) -> Result<()> {
-        let key = wit_parser::WorldKey::Name(self.name.clone());
-        let Some(WorldItem::Function(f)) = resolve.worlds[id].exports.get(&key) else {
+    pub fn check_component(
+        &self,
+        resolve: wit_parser::Resolve,
+        world: wit_parser::WorldId,
+    ) -> Result<()> {
+        if self.binding.is_some() {
+            return Err("interface exports of a WIT component are unsupported (#674)".into());
+        }
+        let schema = Schema::decoded(resolve, world)?;
+        let key = wit_schema::Key {
+            direction: Direction::Export,
+            item: Item::World,
+            function: self.name.clone(),
+        };
+        let Some(row) = schema.function(&key) else {
             return Err("missing WIT component export".into());
         };
-        let mut builder = Builder {
-            resolve,
-            records: BTreeMap::new(),
-            budget: 2048,
-        };
-        if builder.function(f)? != *self {
+        if Builder::new(&schema)?.function(row)? != *self {
             return Err("WIT component signature mismatch".into());
         }
         Ok(())
