@@ -1,0 +1,43 @@
+module main
+
+import std.ai
+import std.numpy as np
+import std.random
+
+// `std.ai` has its own arithmetic in a native program: every bit must agree.
+fn weights(seed: Int, rows: Int, cols: Int) -> Result[np.NDArray, String] {
+  np.array(random.uniform(seed, rows * cols)?.iter().map(fn(x: F64) { x * 4.0 - 2.0 }).collect(), [rows, cols])
+}
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let t = ai.tokenizer(["a", "b", "ab", "雨"])?
+  println(ai.encode(t, "abab雨a")?)
+  println(ai.encode(t, "abc"))
+  println(ai.decode(t, [2, 0, 3])?)
+  let m = ai.model(t, weights(1, 4, 6)?, weights(2, 6, 4)?)?
+  println(ai.logits(m, [0, 3, 1])?)
+  println(ai.logits(m, [4]))
+  println(ai.logits(m, []))
+  println(ai.generate(m, "ab", 9)?)
+  let small = ai.quantize(m)?
+  println(format("{} {} {}", ai.packed_bytes(small), small.embedding_scale, small.projection_scale))
+  println(ai.quantized_logits(small, [2, 2, 0])?)
+  println(ai.generate_quantized(small, "ab", 9)?)
+  let (q, k, v) = (weights(3, 5, 6)?, weights(4, 5, 6)?, weights(5, 5, 6)?)
+  println(np.values(ai.multi_head(q, k, v, 3, true)?))
+  println(np.values(ai.multi_head(q, k, v, 1, false)?))
+  println(ai.multi_head(q, k, v, 4, false).err())
+  println(np.values(ai.attention(q, k, v, true)?))
+  let deep = ai.transformer(m, weights(6, 6, 6)?, weights(7, 6, 6)?, weights(8, 6, 6)?, weights(9, 16, 6)?, 2)?
+  println(ai.transformer_logits(deep, [1, 2, 3])?)
+  println(ai.generate_sampled(deep, "a", 12, 0.8, 3, 42)?)
+  let scores = [0.0, -0.0, 3.0, 1.5, 3.0, -7.0]
+  println((0..<20).map(fn(seed: Int) { ai.sample(scores, 2.0, 5, seed).unwrap_or(-1) }).collect())
+  println(ai.sample(scores, 0.0, 5, 1).err())
+  Ok(())
+}
+
+async fn main() effects { Async, Console, LLM, Network } {
+  println(run())
+  println(await Ai.embed("beside the service"))
+}

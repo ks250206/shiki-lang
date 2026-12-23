@@ -186,14 +186,13 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         let allowed = if host.is_some() {
             native_codegen::COMPILER_HOST.contains(&name)
         } else {
-            native_codegen::USER_HOST.contains(&name) || native_codegen::TASK_HOST.contains(&name)
+            native_codegen::is_user_host(name)
         };
         // User operations have a checked signature and dispatch only to
         // scoped closures. Never authorize a host import by name alone.
         let user = op.signature.is_some()
             && !native_codegen::COMPILER_HOST.contains(&name)
-            && !native_codegen::USER_HOST.contains(&name)
-            && !native_codegen::TASK_HOST.contains(&name)
+            && !native_codegen::is_user_host(name)
             && !console
             && !name.starts_with('$');
         // ADR 0148. Cells are private records, not host imports.
@@ -385,16 +384,29 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         }
     });
     let mut source = std::borrow::Cow::Borrowed(shiki_rt::c_runtime_source());
-    if imports.tasks {
+    // ADR 0349. A network operation may suspend its task, also in a program
+    // that starts none itself. A database operation needs no executor.
+    let net = host
+        .is_none()
+        .then(|| native_codegen::net::defines(&input.core))
+        .flatten();
+    let tasks = imports.tasks || net.as_ref().is_some_and(|(_, network)| *network);
+    if tasks {
         // ADR 0352. A task may run on any thread, so counters are atomic.
         prefix.push_str("#define SHIKI_TASKS 1\n");
+    }
+    if let Some((defines, _)) = &net {
+        prefix.push_str(defines);
+    }
+    if tasks || net.is_some() {
         source = source
             .replacen("#include <shiki_host_tasks.h>", TASKS_HEADER, 1)
+            .replacen("#include <shiki_host_net.h>", NET_HEADER, 1)
             .into();
         stage_archive(dir, target, "host_providers", provider_link::host())?;
     }
     // Task.sleep follows the policy that the host module loads.
-    if host.is_none() && (imports.user_host || imports.tasks) {
+    if host.is_none() && (imports.user_host || tasks) {
         prefix.push_str("#define SHIKI_USER_HOST 1\n");
         if native_codegen::uses_process(&input.core) {
             prefix.push_str("#define SHIKI_HOST_PROCESS 1\n");
@@ -404,7 +416,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     {
         prefix.push_str(&format!("#define SHIKI_FOLDED_CHECKS {folded}\n"));
     }
-    if imports.parallel || imports.tasks {
+    if imports.parallel || tasks {
         prefix.push_str("#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;
     }
@@ -424,6 +436,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     )
 }
 
+const NET_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_net.h");
 const TASKS_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_tasks.h");
 
 fn stage_archive(

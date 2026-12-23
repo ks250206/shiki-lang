@@ -1,0 +1,31 @@
+module main
+
+// Operations without a grant. None reaches the network or a database.
+struct Item { id: Int }
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Database, Network } {
+  let address = (await Cli.args()?)[0]
+  println((await Tcp.connect(address)).err())
+  println((await Tcp.connect_tls("localhost", address)).err())
+  println((await Tcp.exchange(address, "x")).err())
+  println((await Dns.resolve("localhost", 80)).err())
+  println((await Udp.bind(address)).err())
+  println((await Http.get(address, "/")).err())
+  println((await Http.request(address, "GET", "/", [], [])).err())
+  println((await Http.connect(address)).err())
+  println((await Http.listen(address)).err())
+  println((await Https.get("localhost", address, "/")).err())
+  println((await Https.connect("localhost", address)).err())
+  println((await Https.listen(address)).err())
+  println((await WebSocket.connect(address, "/")).err())
+  println((await WebSocket.connect_tls("localhost", address, "/")).err())
+  println((await WebSocket.accept(address, "/")).err())
+  println((await WebSocket.accept_tls(address, "/")).err())
+  println((await WebSocket.exchange(address, "/", "x")).err())
+  println((await Sql.query_int("SELECT 1", [])).err())
+  let rows: Result[Array[Item], String] = await Sql.transaction("all", [[]])
+  println(rows.err())
+  println((await Db.execute("app", "add", ())).err())
+  println((await Db.begin("app")).err())
+  Ok(())
+}

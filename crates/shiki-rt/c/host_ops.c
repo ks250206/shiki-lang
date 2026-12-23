@@ -17,8 +17,21 @@ static int load_grants(const char *path) {
             buf[n] = 0;
             char *p = buf;
             grants.text = buf; // the parsed names point into the document
-            ok = !memchr(buf, 0, n) && host_utf8((unsigned char *)buf, n) &&
-                 policy_document(&p, &grants);
+            ok = !memchr(buf, 0, n) && host_utf8((unsigned char *)buf, n);
+#ifdef SHIKI_NET
+            // The names are decoded in place.
+            char *json = ok ? host_copy(buf, n) : NULL;
+            ok = json != NULL;
+#endif
+            ok = ok && policy_document(&p, &grants);
+#ifdef SHIKI_NET
+            if (ok) {
+                const char *error = net_policy(json, n, path);
+                if (error) fprintf(stderr, "error: %s\n", error);
+                ok = !error;
+            }
+            free(json);
+#endif
             for (int root = 0; ok && root < ROOTS; ++root)
                 ok = !grants.root[root] || policy_root(path, root);
             fclose(file);
@@ -35,7 +48,13 @@ static int load_grants(const char *path) {
     return 0;
 }
 
+#ifdef SHIKI_NET
+static void net_finish(int counted);
+#endif
 static void host_finish(void) {
+#ifdef SHIKI_NET
+    net_finish(getenv("SHIKI_NATIVE_COUNTS") != NULL);
+#endif
     resources_finish(getenv("SHIKI_NATIVE_COUNTS") != NULL);
     files_finish();
     policy_free(&grants);
@@ -44,6 +63,9 @@ static void host_finish(void) {
 static int host_start(int argc, char **argv) {
     grants = (HostPolicy){.limit = 4*MIB, .clock_allowed = 1,
                           .timeout_ms = 10000, .receive_limit = HOST_LIMIT};
+#if defined(SHIKI_NET) && !defined(_WIN32)
+    host_pipes(1); // for the whole run: sockets stay open between calls
+#endif
     if (argc <= 0) {
         host_argc = 0;
         host_argv = NULL;
@@ -566,29 +588,9 @@ static int host_accepts(char kind, Slot v) {
     }
 }
 
-U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
-    const char *name = (const char *)(s->ids+s->n);
-    Slot a = s->n ? f->slots[s->ids[0]] : (Slot){0};
-    if (shiki_rt_poll(ctx)) return 1;
-    if (!strcmp(name, "Cli.exit") && a.kind == INTEGER) {
-        if ((uint64_t)a.word > 255) return report(ctx, s, 9, "SHK-R011 exit code must be 0..255");
-        host_lock();
-        if (host_exit < 0) host_exit = (int)a.word;
-        host_unlock();
-        return 1; // Take the normal unwind edge to release frames and handles.
-    }
-    size_t op = 0, count = sizeof host_table / sizeof *host_table;
-    while (op < count && strcmp(name, host_table[op].name)) ++op;
-    int valid = op < count && strlen(host_table[op].args) == s->n;
-    HostCall call = {.ctx = ctx, .f = f, .name = name};
-    for (U i = 0; valid && i < s->n; ++i) {
-        call.a[i] = f->slots[s->ids[i]];
-        valid = host_accepts(host_table[op].args[i], call.a[i]);
-    }
-    if (!valid) return report(ctx, s, 9, "invalid native host call");
-    const char *error = host_allowed(host_table[op].grant) ? host_table[op].call(&call)
-        : host_error("permission denied: %s", name);
-    Slot v = call.out;
+// End an operation: the value or the error in the shape its site expects.
+// `error` may be the text of host_error. Takes ownership of `v`.
+static U host_answer(Context *ctx, Frame *f, const Site *s, Slot v, const char *error) {
     int stopped = shiki_rt_poll(ctx) != 0, copied = 1;
     if (stopped || error) release(f, &v);
     if (error && !stopped)
@@ -608,5 +610,38 @@ U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
 oom:
     release(f, &v);
     return report(ctx, s, 7, "allocation failed");
+}
+#ifdef SHIKI_NET
+// Returns -1 for an operation of another module.
+static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, Slot a);
+#endif
+
+U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
+    const char *name = (const char *)(s->ids+s->n);
+    Slot a = s->n ? f->slots[s->ids[0]] : (Slot){0};
+    if (shiki_rt_poll(ctx)) return 1;
+    if (!strcmp(name, "Cli.exit") && a.kind == INTEGER) {
+        if ((uint64_t)a.word > 255) return report(ctx, s, 9, "SHK-R011 exit code must be 0..255");
+        host_lock();
+        if (host_exit < 0) host_exit = (int)a.word;
+        host_unlock();
+        return 1; // Take the normal unwind edge to release frames and handles.
+    }
+#ifdef SHIKI_NET
+    int answered = net_perform(ctx, f, s, name, a);
+    if (answered >= 0) return (U)answered;
+#endif
+    size_t op = 0, count = sizeof host_table / sizeof *host_table;
+    while (op < count && strcmp(name, host_table[op].name)) ++op;
+    int valid = op < count && strlen(host_table[op].args) == s->n;
+    HostCall call = {.ctx = ctx, .f = f, .name = name};
+    for (U i = 0; valid && i < s->n; ++i) {
+        call.a[i] = f->slots[s->ids[i]];
+        valid = host_accepts(host_table[op].args[i], call.a[i]);
+    }
+    if (!valid) return report(ctx, s, 9, "invalid native host call");
+    const char *error = host_allowed(host_table[op].grant) ? host_table[op].call(&call)
+        : host_error("permission denied: %s", name);
+    return host_answer(ctx, f, s, call.out, error);
 }
 #endif

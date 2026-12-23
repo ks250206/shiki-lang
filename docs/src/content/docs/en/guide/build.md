@@ -215,9 +215,90 @@ Relative paths start at the directory of the policy file. An unknown key or inva
 Copies of a handle such as `FileReader`, `FileWriter` or `FileLines` share one position, and closing one closes all of them. Open handles and temporary entries are released whether the program ends with `Err`, a trap or `Cli.exit`. Handles have no equality.
 
 - Environment variables, OS randomness, child processes, `Sys.*`, `Signal.*` and `Fs` operations other than reading files require Linux or macOS. Windows builds report `SHK-B001`.
-- `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding, `std.sys.with_temp_dir`, test handlers, networking and databases are not available. With `--pipeline core` they report `SHK-B001`.
+- `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding, `std.sys.with_temp_dir` and test handlers are not available. With `--pipeline core` they report `SHK-B001`.
 - Native file operations never follow symbolic links. `cpu_count` is the number of usable CPUs and ignores cgroup quotas.
 - `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. `std.columnar` and `std.hdf5` still run their Python scripts as child processes.
+
+## Native servers and databases
+
+`Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql` and `Db`, and the modules `std.net`, `std.http`, `std.web`, `std.sql` and `std.db` built on them, also run in standalone executables on Linux. They have not been tested on macOS and Windows yet. The executable contains SQLite and the TLS implementation, so the target machine needs no other library.
+
+```shiki title="server.shiki"
+module main
+
+import std.http
+import std.web
+
+struct Note { id: Int, title: String }
+
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Database } {
+  if req.path != "/notes" {
+    return http.text(404, "not found")
+  }
+  let rows: Array[Note] = await Sql.transaction("notes", [[]])?
+  http.json(200, Json.encode(rows)?)
+}
+
+async fn serve() -> Result[Unit, String] effects { Async, Database, Network } {
+  let server = await Http.listen("127.0.0.1:18082")?
+  await web.serve_async(server, handle, 0)
+}
+
+async fn main() effects { Async, Console, Database, Network } {
+  println(await serve())
+}
+```
+
+```json title="policy.json"
+{
+  "listen": ["127.0.0.1:18082"],
+  "database": {
+    "path": "notes.sqlite3",
+    "transactions": {"notes": ["SELECT id, title FROM note ORDER BY id"]}
+  }
+}
+```
+
+```sh
+python3 - <<'PY'
+import sqlite3
+with sqlite3.connect("notes.sqlite3") as db:
+    db.executescript("""CREATE TABLE note(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+INSERT INTO note(title) VALUES ('first'), ('second');""")
+PY
+shiki build server.shiki --target native --pipeline core -o server
+./server --policy policy.json
+```
+
+From another terminal, `curl http://127.0.0.1:18082/notes` returns both notes as JSON.
+
+```json
+[{"id":1,"title":"first"},{"id":2,"title":"second"}]
+```
+
+Without a policy `Http.listen` returns `Err("permission denied: Http.listen")` and opens no port. The keys and their checks are those of the interpreter.
+
+| Policy key | Allows |
+| --- | --- |
+| `network` | Peers as `IP:port` for `Tcp`, `Http` and `WebSocket` clients |
+| `listen`, `http_clients` | Addresses to listen on, and the clients they accept |
+| `tls`, `tls_listen` | Name and certificate of a TLS peer, certificate and key of a server |
+| `dns`, `udp` | Names to look up. UDP addresses and their peers |
+| `body_limit`, `receive_limit`, `timeout_ms` | Maximum size of a sent and a received body, and the time for one operation |
+| `sqlite`, `database` | In-memory queries and the registered operations of `Sql` |
+| `databases` | Connections and statements of `Db` |
+| `http3` | QUIC addresses for `Http3`, together with `network` and `tls` |
+| `smtp` | Mail servers for `std.email`, their security and the environment variables of the credentials. The address must also be in `network` |
+| `event_store` | The one file of `std.eventstore` |
+| `serial_ports` | Device paths for `Serial`, `std.modbus` and `std.scpi` |
+| `webrtc` | Pairs of loopback addresses for `WebRtc` |
+| `ai`, `ai_embed`, `ai_rerank`, `ai_stream`, `ai_tools` | Address and model of each kind of `Ai` call, and the tools it may run |
+
+- The linker keeps only what a program uses. An HTTP server contains neither SQLite nor TLS. [ADR 0349](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) lists the sizes.
+- A task that waits with `await` releases its thread. `Sql`, `Db`, `EventStore` and `Serial`, and `Io` on a `TcpStream`, keep it until they finish.
+- `Task.timeout` ends cancelled I/O at once and frees its buffers. A socket closes with its last reference, and an unfinished `Db` transaction rolls back.
+- `std.email`, `std.eventstore`, `std.mqtt`, `std.modbus`, `std.opcua`, `std.scpi` and `std.ai` work in the same way, as do `Http2`, `Http3`, `Rpc` and `WebRtc`.
+- `Http.serve_once`, and the replacements for tests such as `Http.handle` and `Db.handle`, report `SHK-B001` with `--pipeline core`. Use `web.serve_async` for a server, and run tests that replace operations with the interpreter.
 
 ## Native and WASI tool requirements
 

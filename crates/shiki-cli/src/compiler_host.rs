@@ -279,6 +279,58 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             include_str!("providers/uuid.shiki"),
         ),
+        "std.ai" => patched!(
+            "",
+            &[
+                ("Ai.logits(", "native_logits("),
+                ("Ai.logits_i8(", "native_logits_i8("),
+                ("Ai.quantize_i8(", "native_quantize_i8("),
+                ("Ai.multi_head(", "native_multi_head("),
+                (
+                    "(0..<scores.len()).top_k_by_key(top_k, fn(i: Int) { scores[i] + 0.0 })",
+                    "native_top(scores, top_k)",
+                ),
+            ],
+            include_str!("providers/ai.shiki"),
+        ),
+        // Core has no Deque. An array takes the same pushes at its end.
+        "std.html" => patched!(
+            "",
+            &[
+                ("Deque.new().push_back(parts[0])", "[parts[0]]"),
+                (".push_back(", ".push("),
+                ("chunks.iter().collect().join", "chunks.join"),
+            ],
+            "",
+        ),
+        "std.binary" => patched!(
+            "",
+            &[
+                ("Deque[", "Array["),
+                ("Deque.new()", "[]"),
+                (".push_back(", ".push("),
+            ],
+            "",
+        ),
+        "std.email" => patched!(
+            "import std.bytes as native_text\n",
+            &[("Bytes.", "native_text.")],
+            "",
+        ),
+        "std.webformat" => patched!(
+            "import std.bytes as native_text\n",
+            &[("Bytes.", "native_text.")],
+            "",
+        ),
+        "std.http" | "std.url" => {
+            static HTTP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let slot = if key == "std.url" { &URL } else { &HTTP };
+            slot.get_or_init(|| {
+                let forms = [("WebFormat.", "webformat.")];
+                patched(key, "import std.webformat\n", &forms, "")
+            })
+        }
         "std.octets" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {

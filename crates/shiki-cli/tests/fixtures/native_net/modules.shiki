@@ -1,0 +1,70 @@
+module main
+
+// The standard modules over the host operations. Arguments: the address of
+// an echo server and one to listen on.
+import std.db
+import std.http
+import std.net
+import std.sql
+import std.web
+
+struct Item { id: Int, name: String }
+
+async fn stream(address: String) -> Result[String, String] effects { Async, Network } {
+  let s = await net.tcp_connect(address)?
+  (await net.tcp_send_text(s, "one"))?
+  let one = await net.tcp_recv_text(s, 100)?
+  (await net.tcp_send_binary(s, [1, 2, 3, 4]))?
+  let chunks = await net.tcp_chunks(s, 3)?
+  let two = await net.tcp_next_chunk(chunks)?
+  (await net.tcp_close(s))?
+  let last = await net.tcp_exchange(address, "last")?
+  Ok(format("{} {} {}", one, two, last))
+}
+
+async fn tables() -> Result[Unit, String] effects { Async, Console, Database } {
+  println(await sql.query_int("SELECT ?1 * 2", [21])?)
+  let two: Array[Item] = await Sql.query("SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b'", [])?
+  println(sql.first_row(two)?.map(fn(i: Item) { i.name }))
+  println(sql.exact_one(two).err())
+  println(await Db.execute("app", "add", (1, "one"))?)
+  let again = db.check(await Db.execute("app", "add", (1, "one")))
+  println(match again { Ok(_) => "added", Err(db.Constraint(_)) => "constraint", Err(e) => db.describe(e) })
+  let found: Array[Item] = await Db.query("app", "one", 1)?
+  println(db.optional(found).map_err(db.describe)?.map(fn(i: Item) { i.name }))
+  let missing = db.check(await Db.execute("app", "none", ()))
+  println(missing.map_err(db.describe).err())
+  Ok(())
+}
+
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+  // The later a request starts, the earlier it ends.
+  let wait = 60 - req.body.len() * 10
+  (await Task.sleep(wait))?
+  http.text(200, req.path)
+}
+
+async fn ask(address: String, i: Int) -> Result[Int, String] effects { Async, Network } {
+  let body = (0..<i).collect()
+  let reply = await web.request(address, http.Request { method: "POST", path: format("/{}", i), headers: [], body })?
+  Ok(reply.status * 10 + i)
+}
+
+async fn clients(server: HttpServer, address: String) -> Result[Array[Int], String] effects { Async, Clock, Network } {
+  await Task.sleep(50)?
+  let got = await Task.all([0, 1, 2, 3, 4], 5, async fn(i: Int) -> Result[Int, String] effects { Async, Network } { await ask(address, i) })
+  // Ends serve_concurrent: no request follows.
+  (await Http.shutdown(server))?
+  Ok(got.iter().map(fn(r: Result[Int, String]) { r.unwrap_or(0) }).collect())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Database, Network } {
+  let args = await Cli.args()?
+  println(await stream(args[0])?)
+  (await tables())?
+  let server = await Http.listen(args[1])?
+  let options = web.ServeOptions { limit: 4, ..web.serve_options() }
+  let (served, got) = await Task.zip(web.serve_concurrent(server, handle, options), clients(server, args[1]))
+  println(format("{} {}", served, got))
+  Ok(())
+}

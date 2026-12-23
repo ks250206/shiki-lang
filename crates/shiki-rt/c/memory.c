@@ -12,8 +12,11 @@
 #include <string.h>
 U shiki_rt_version(void) { return SHIKI_RT_ABI_VERSION; }
 U shiki_rt_check_abi(U expected) { return expected == SHIKI_RT_ABI_VERSION; }
-#ifdef SHIKI_TASKS
+#if defined(SHIKI_TASKS) || defined(SHIKI_NET)
 #include <shiki_host_tasks.h>
+#endif
+#ifdef SHIKI_NET
+#include <shiki_host_net.h>
 #endif
 typedef struct Header Header;
 typedef struct Slot Slot;
@@ -96,6 +99,19 @@ static const char task_types[][20] = {
 };
 static int task_owned(const Header *h) {
   return (uintptr_t)h->descriptor - (uintptr_t)task_types < sizeof task_types;
+}
+#endif
+
+#ifdef SHIKI_NET
+// The same for the resources of host_net.c. The order of NET_HANDLES.
+static const char net_types[][24] = {
+  "<TcpStream>", "<TcpChunks>", "<UdpSocket>", "<HttpClient>", "<HttpServer>",
+  "<HttpExchange>", "<WebSocket>", "<WebSocketMessages>", "<DbTransaction>",
+  "<SerialPort>", "<AiStream>"
+};
+static int net_kind(const Header *h) {
+  uintptr_t at = (uintptr_t)h->descriptor - (uintptr_t)net_types;
+  return at < sizeof net_types ? (int)(at / sizeof net_types[0]) : -1;
 }
 #endif
 
@@ -329,6 +345,9 @@ static void release(Frame *f, Slot *v) {
 #endif
 #ifdef SHIKI_TASKS
     if (task_owned(h)) shiki_host_v2_release((uint64_t)h->fields[0].word);
+#endif
+#ifdef SHIKI_NET
+    if (net_kind(h) >= 0) shiki_host_v2_resource_release((uint64_t)h->fields[0].word);
 #endif
     switch (h->layout) {
     case PAYLOAD_SEPARATE: free(h->fields); break;

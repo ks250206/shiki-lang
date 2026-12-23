@@ -1,6 +1,7 @@
 //! Host operations for the native interpreter. An effect annotation never grants access.
 use crate::{codec::Shape, value::Value};
 mod ai;
+mod bound;
 mod c;
 mod cli;
 mod database;
@@ -12,6 +13,7 @@ mod io;
 pub(crate) use io::stdout as io_stdout;
 mod network;
 mod process;
+mod rpc;
 mod serial;
 mod structured;
 mod sync;
@@ -23,6 +25,7 @@ pub(crate) use web::server_stop;
 mod webrtc;
 mod websocket;
 pub(crate) mod wit;
+use bound::Bound;
 use files::Files;
 use serde::Deserialize;
 use shiki_syntax::{Fallible, Literal, Span};
@@ -38,6 +41,8 @@ use tokio::{
 };
 
 const LIMIT: usize = 65536;
+/// Open AI streams of one policy.
+const AI_STREAMS: usize = crate::check::MAX_TASKS;
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -85,9 +90,9 @@ pub struct Policy {
     /// SMTP submission servers, their security and credential sources (ADR 0076).
     smtp: Vec<network::SmtpGrant>,
     tls_listen: Vec<network::Identity>,
-    ai: Option<Ai>,
-    ai_embed: Option<Ai>,
-    ai_rerank: Option<Ai>,
+    ai: Option<ai::Service>,
+    ai_embed: Option<ai::Service>,
+    ai_rerank: Option<ai::Service>,
     ai_stream: Option<ai::Streaming>,
     ai_tools: Option<ai::Tools>,
     processes: Vec<Vec<String>>,
@@ -108,28 +113,6 @@ pub struct Policy {
     c_functions: std::collections::BTreeMap<String, c::Grant>,
     wit: Option<PathBuf>,
     wit_modules: std::collections::BTreeMap<String, wit::Grant>,
-}
-
-// Validate both Policy::load and direct serde deserialization, before
-// converting to a duration or allocating a buffer.
-#[derive(Deserialize)]
-#[serde(try_from = "usize")]
-struct Bound<const DEFAULT: usize, const MAX: usize>(usize);
-
-impl<const D: usize, const M: usize> Default for Bound<D, M> {
-    fn default() -> Self {
-        Self(D)
-    }
-}
-impl<const D: usize, const M: usize> TryFrom<usize> for Bound<D, M> {
-    type Error = String;
-    fn try_from(n: usize) -> std::result::Result<Self, String> {
-        if (1..=M).contains(&n) {
-            Ok(Self(n))
-        } else {
-            Err(format!("expected a limit in 1..={M}"))
-        }
-    }
 }
 
 #[derive(Clone, Default)]
@@ -418,6 +401,11 @@ impl Control {
         for mut t in timers {
             *t -= step;
         }
+    }
+
+    /// Between two attempts of a call that polls for a lock.
+    pub fn pause(&self, wait: Duration) {
+        std::thread::sleep(wait);
     }
 
     pub fn cancelled(&self) -> bool {
@@ -957,7 +945,7 @@ impl Policy {
             let body = structured::rpc_request(text(&a[1]), &pair[0], &a[2])?;
             let stream = TcpStream::connect(addr).await?;
             let reply = http(stream, addr, "/", Some(body), self.receive_limit.0).await?;
-            return structured::rpc(&reply, Some(&pair[1]));
+            return structured::rpc_value(&reply, Some(&pair[1]));
         }
         let mut stream = TcpStream::connect(addr).await?;
         let s = text(&a[1]);
@@ -974,17 +962,9 @@ impl Policy {
                 .await
                 .map(string),
             "Rpc.call_int" | "Rpc.call" => {
-                let body =
-                    serde_json::json!({"jsonrpc":"2.0","method":s,"params":ints(&a[2]),"id":1});
-                let reply = http(
-                    stream,
-                    addr,
-                    "/",
-                    Some(body.to_string()),
-                    self.receive_limit.0,
-                )
-                .await?;
-                structured::rpc(&reply, schema)
+                let body = rpc::positional_request(s, serde_json::json!(ints(&a[2])))?;
+                let reply = http(stream, addr, "/", Some(body), self.receive_limit.0).await?;
+                structured::rpc_value(&reply, schema)
             }
             "WebSocket.exchange" => {
                 websocket::exchange(stream, addr, s, text(&a[2]), self.receive_limit.0).await
@@ -1074,46 +1054,11 @@ fn query(
     control: &Control,
     schema: Option<&Shape>,
 ) -> Result<Value> {
-    use rusqlite::{
-        Connection,
-        hooks::{AuthAction, AuthContext, Authorization},
-        limits::Limit,
-    };
-    let mut db = Connection::open_in_memory()?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LIMIT as i32)?;
-    db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, LIMIT as i32)?;
-    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::Select | AuthAction::Read { .. } => Authorization::Allow,
-        AuthAction::Function {
-            function_name: "sum" | "min" | "max" | "count" | "abs",
-        } => Authorization::Allow,
-        _ => Authorization::Deny,
-    }))?;
-    let guard = control.clone();
-    let mut remaining = 1000;
-    db.progress_handler(
-        1000,
-        Some(move || {
-            remaining -= 1;
-            remaining <= 0 || guard.cancelled()
-        }),
-    )?;
-    let mut stmt = db.prepare(sql)?;
-    if !stmt.readonly() {
-        return Err("expected a read-only query".into());
+    let db = database::memory(control)?;
+    match schema {
+        Some(shape) => structured::rows(&mut database::readable(&db, sql)?, args, shape, control),
+        None => database::single(&db, sql, args).map(int),
     }
-    if let Some(shape) = schema {
-        return structured::rows(&mut stmt, args, shape, control);
-    }
-    if stmt.column_count() != 1 {
-        return Err("expected one read-only column".into());
-    }
-    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
-    let n = rows.next()?.ok_or("missing row")?.get(0)?;
-    if rows.next()?.is_some() {
-        return Err("expected one row".into());
-    }
-    Ok(int(n))
 }
 
 // The flat canonical ABI for the single WIT scalar signature is (i64) -> i64.
@@ -1141,15 +1086,4 @@ fn apply(path: &Path, input: i64) -> Result<i64> {
         .ensure_no_start(&mut store)?;
     let f = instance.get_typed_func::<i64, i64>(&store, "apply")?;
     Ok(f.call(&mut store, input)?)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ai {
-    address: SocketAddr,
-    model: String,
-    #[serde(default)]
-    tls_name: Option<String>,
-    #[serde(default)]
-    api_key_env: Option<String>,
 }

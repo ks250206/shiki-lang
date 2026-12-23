@@ -1,0 +1,80 @@
+module main
+
+// SQLite through `Sql` and `Db`. Every line is what the interpreter prints.
+struct Cell { id: Int, name: String, score: Option[F64], raw: Option[Array[Int]], mark: Char, ok: Bool }
+struct Item { id: Int, name: String }
+struct Count { n: Int }
+struct Wrong { id: String }
+
+async fn pure() -> Result[Unit, String] effects { Async, Console, Database } {
+  println((await Sql.query_int("SELECT ?1 + ?2", [40, 2])?).to_string())
+  let rows: Array[Cell] = await Sql.query_params("SELECT ?1 AS id, ?2 AS name, ?3 AS score, ?4 AS raw, 'x' AS mark, 1 AS ok UNION ALL SELECT 2, 'é', NULL, NULL, 'あ', 0", (1, "one", Some(1.5), Some([0, 255])))?
+  for r in rows {
+    println(format("{} {} {} {} {} {}", r.id, r.name, r.score, r.raw, r.mark, r.ok))
+  }
+  let missing: Result[Array[Item], String] = await Sql.query("SELECT 1 AS id", [])
+  println(missing.is_err())
+  let typed: Result[Array[Wrong], String] = await Sql.query("SELECT 1 AS id", [])
+  println(typed.is_err())
+  println((await Sql.query_int("SELECT 'text'", [])).is_err())
+  println((await Sql.query_int("CREATE TABLE t(x)", [])).is_err())
+  println((await Sql.query_int("SELECT ?1", [])).is_err())
+  Ok(())
+}
+
+async fn stored() -> Result[Unit, String] effects { Async, Console, Database } {
+  let added: Array[Count] = await Sql.transaction_params("add", ((1, "東京"), ()))?
+  println(added[0].n)
+  let again: Result[Array[Count], String] = await Sql.transaction_params("add", ((1, "twice"), ()))
+  println(again.is_err())
+  let all: Array[Item] = await Sql.transaction("all", [[]])?
+  println(format("{} {}", all.len(), all[0].name))
+  // More byte arrays in one call than usual.
+  let b = [0, 255, 7]
+  let ten = (b, b, b, b, b, b, b, b, b, b)
+  let same: Array[Count] = await Sql.transaction_params("blobs", (ten, ten, ten, ten, ten, ten, ten, ten, ten))?
+  println(same[0].n)
+  let denied: Result[Array[Item], String] = await Sql.transaction("drop", [[]])
+  println(format("{}", denied.map(fn(rows: Array[Item]) { rows.len() })))
+  Ok(())
+}
+
+async fn drivers() -> Result[Unit, String] effects { Async, Console, Database } {
+  println(await Db.execute("app", "add", (2, "二"))?)
+  let one: Array[Item] = await Db.query("app", "one", 2)?
+  println(format("{} {}", one[0].id, one[0].name))
+  let tx = await Db.begin("app")?
+  println(await Db.execute_in(tx, "add", (3, "three"))?)
+  let seen: Array[Item] = await Db.query_in(tx, "one", 3)?
+  println(seen.len())
+  (await Db.rollback(tx))?
+  println((await Db.commit(tx)).is_err())
+  let gone: Array[Item] = await Db.query("app", "one", 3)?
+  println(gone.len())
+  let kept = await Db.begin("app")?
+  println(await Db.execute_in(kept, "add", (4, "four"))?)
+  (await Db.commit(kept))?
+  let after: Array[Item] = await Db.query("app", "one", 4)?
+  println(after.len())
+  println(format("{}", await Db.execute("app", "drop", ())))
+  println(format("{}", await Db.execute("other", "add", ())))
+  println((await Db.execute("app", "add", (2, "again"))).is_err())
+  println((await Db.execute("app", "one", 2)).is_err())
+  Ok(())
+}
+
+// A transaction that is never finished rolls back with its last reference.
+async fn abandoned() -> Result[Int, String] effects { Async, Database } {
+  let tx = await Db.begin("app")?
+  await Db.execute_in(tx, "add", (5, "five"))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+  await pure()?
+  (await stored())?
+  (await drivers())?
+  println(await abandoned()?)
+  let left: Array[Item] = await Db.query("app", "one", 5)?
+  println(left.len())
+  Ok(())
+}

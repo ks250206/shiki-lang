@@ -48,6 +48,8 @@ static SHIKI_TLS int task_stopped;
 // request stays pending until shiki_rt_task performs it.
 static SHIKI_TLS int task_resuming;
 static void task_finish(Counts *);
+// The task unwinds: what it waited for is gone before its cleanups run.
+static void task_interrupted(void);
 #ifdef _WIN32
 #define LOCK SRWLOCK
 #define LOCK_INIT SRWLOCK_INIT
@@ -233,20 +235,26 @@ U shiki_rt_enter(Context *ctx, U id) {
     return 0;
 }
 
+static U interrupted(Context *ctx, const char *text) {
+#ifdef SHIKI_TASKS
+    task_interrupted();
+#endif
+    return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", text, strlen(text));
+}
+
 U shiki_rt_poll(Context *ctx) {
-    if (ctx->cancel && requested(ctx->cancel))
-        return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", "cancelled", 9);
+    if (ctx->cancel && requested(ctx->cancel)) return interrupted(ctx, "cancelled");
 #ifdef SHIKI_TASKS
     if (task_cancel && !task_resuming && !failed && consume(task_cancel)) {
         task_stopped = 1;
-        return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", "task cancelled", 14);
+        return interrupted(ctx, "task cancelled");
     }
 #endif
     if (timeout_ms && !(++ticks % 1024) &&
         (double)(clock() - started) * 1000 / CLOCKS_PER_SEC >= timeout_ms) {
         char message[80];
         snprintf(message, sizeof message, "test timed out after %u ms", timeout_ms);
-        return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", message, strlen(message));
+        return interrupted(ctx, message);
     }
     return 0;
 }

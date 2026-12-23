@@ -45,6 +45,7 @@ mod columnar;
 mod emit;
 #[cfg(feature = "gpu")]
 mod gpu;
+pub mod net;
 mod sequence;
 #[cfg(feature = "gpu")]
 pub use gpu::gpu_object;
@@ -356,7 +357,15 @@ pub const TASK_HOST: &[&str] = &[
     "Atomic.store",
     "Atomic.fetch_add",
     "Atomic.compare_exchange",
+    "Task.suspend",
+    "Task.blocked",
+    "Task.until",
 ];
+
+/// Every operation a standalone program may import from its runtime.
+pub fn is_user_host(name: &str) -> bool {
+    USER_HOST.contains(&name) || TASK_HOST.contains(&name) || net::contains(name)
+}
 
 /// Operations whose C runtime uses POSIX interfaces. A Windows program that
 /// performs one is an unsupported program, never one with weaker checks.
@@ -389,7 +398,7 @@ pub fn uses_process(core: &ir::Program<ir::core::Function>) -> bool {
     })
 }
 
-fn performs(core: &ir::Program<ir::core::Function>, wanted: impl Fn(&str) -> bool) -> bool {
+fn performs(core: &ir::Program<ir::core::Function>, mut wanted: impl FnMut(&str) -> bool) -> bool {
     core.functions
         .iter()
         .flat_map(|f| &f.blocks)
@@ -709,6 +718,7 @@ fn task_signature(
         }
         "Task.handle" => return n == 0 && handle(core, Some(ty), SYNC).is_some(),
         "Task.error" => return n == 0 && *ty == IrTy::String,
+        "Task.suspend" => return n == 0 && *ty == IrTy::Unit,
         _ => {}
     }
     if *ty != IrTy::Int {
@@ -722,7 +732,8 @@ fn task_signature(
     match name {
         "Task.wait" | "Task.run" => n == 2 && int(0) && int(1),
         "Task.guard" => n == 1 && handle(core, operand(0), &["Mutex", "Semaphore"]).is_some(),
-        "Task.number" => n == 0,
+        "Task.number" | "Task.blocked" => n == 0,
+        "Task.until" => n == 1 && operand(0).is_some_and(|t| net::is_server(core, t)),
         "Task.sleep" | "Channel.new" | "Broadcast.new" | "Semaphore.new" => n == 1 && int(0),
         "Watch.new" => n == 1,
         "Mutex.new" => n <= 1,
@@ -779,7 +790,7 @@ fn check_with(
                     || matches!(name, "$cell.get" | "$cell.set" | "$cell.take")
                     || ir::CONSOLE.contains(&name)
                     || name.starts_with("$c.")
-                    || !bootstrap && (USER_HOST.contains(&name) || TASK_HOST.contains(&name))
+                    || !bootstrap && is_user_host(name)
                     || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
@@ -880,15 +891,13 @@ fn check_with(
                     }
                     Op::Perform(op, args)
                         if !bootstrap
-                            && [USER_HOST, TASK_HOST].iter().any(|host| {
-                                host.contains(
-                                    &program.program().operations[op.0].item.name.as_str(),
-                                )
-                            }) =>
+                            && is_user_host(&program.program().operations[op.0].item.name) =>
                     {
                         let name = &program.program().operations[op.0].item.name;
                         let valid = if TASK_HOST.contains(&name.as_str()) {
                             task_signature(program.program(), f, name, args, &i.result.ty)
+                        } else if net::contains(name) {
+                            net::signature(program.program(), f, name, args, &i.result.ty)
                         } else {
                             host_result(program.program(), name, args.len(), &i.result.ty)
                         };
@@ -1525,10 +1534,13 @@ fn emit_verified_object(
         import(&mut m, "shiki_rt_parallel")?;
     }
     for (host, name) in [
-        (USER_HOST, "shiki_rt_perform"),
-        (TASK_HOST, "shiki_rt_task"),
+        (
+            (|name| USER_HOST.contains(&name) || net::contains(name)) as fn(&str) -> bool,
+            "shiki_rt_perform",
+        ),
+        (|name| TASK_HOST.contains(&name), "shiki_rt_task"),
     ] {
-        if !bootstrap && performs(core, |name| host.contains(&name)) {
+        if !bootstrap && performs(core, host) {
             let mut sig = m.make_signature();
             sig.params
                 .extend([AbiParam::new(m.isa().pointer_type()); 3]);
@@ -1553,7 +1565,7 @@ fn emit_verified_object(
             )
         })
         .collect::<Vec<_>>();
-    if m.get_name("shiki_rt_task").is_some() {
+    if m.get_name("shiki_rt_task").is_some() || !bootstrap && net::network(core) {
         export_functions(&mut m, core, &generated.functions)?;
     }
     // Inspectable without executing or disassembling the version function.

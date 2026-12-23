@@ -33,6 +33,13 @@ typedef struct {
     HostBlock *blocks;
 } HostPolicy;
 
+#ifdef SHIKI_NET
+// The grants of host_net.c belong to the host provider. It reads the
+// whole document again, with the interpreter's rules for these fields.
+// The reason, or NULL.
+static const char *net_policy(const char *json, size_t n, const char *path);
+#endif
+
 static const char *const host_facts[] = {
     "platform", "hostname", "pid", "cwd", "home_dir", "temp_dir", NULL
 };
@@ -157,7 +164,7 @@ typedef struct {
     U arg;
 } PolicyField;
 
-static int policy_fields(char **p, PolicyScope *scope, const PolicyField *fields, U *seen) {
+static int policy_fields(char **p, PolicyScope *scope, const PolicyField *fields, uint64_t *seen) {
     *seen = 0;
     if (!policy_take(p, '{')) return 0;
     if (policy_take(p, '}')) return 1;
@@ -166,8 +173,8 @@ static int policy_fields(char **p, PolicyScope *scope, const PolicyField *fields
         if (!key || !policy_take(p, ':')) return 0;
         U k = 0;
         while (fields[k].key && strcmp(key, fields[k].key)) ++k;
-        if (!fields[k].key || (*seen & (1u << k))) return 0;
-        *seen |= 1u << k;
+        if (!fields[k].key || (*seen & (UINT64_C(1) << k))) return 0;
+        *seen |= UINT64_C(1) << k;
         if (!fields[k].read(p, scope, fields[k].arg)) return 0;
     } while (policy_take(p, ','));
     return policy_take(p, '}');
@@ -277,7 +284,7 @@ static int policy_files(char **p, PolicyScope *scope, U arg) {
         {"root", policy_unified_root, 0}, {"allow", policy_allow, 0},
         {"temp", policy_temp, 0}, {NULL, NULL, 0}
     };
-    U seen;
+    uint64_t seen;
     if (!policy_fields(p, scope, fields, &seen) || (seen & 3) != 3) return 0;
     for (int i = 0; i < ROOTS; ++i)
         if (!(scope->policy->unified & (1 << i))) scope->policy->root[i] = NULL;
@@ -343,7 +350,7 @@ static int policy_spawns(char **p, PolicyScope *scope, U arg) {
     if (!policy_take(p, '[')) return 0;
     if (policy_take(p, ']')) return 1;
     do {
-        U seen;
+        uint64_t seen;
         scope->command = policy_command(scope, &end);
         if (!scope->command || !policy_fields(p, scope, fields, &seen) || !(seen & 1)) return 0;
     } while (policy_take(p, ','));
@@ -374,11 +381,58 @@ static int policy_grants(char **p, PolicyScope *scope, U arg) {
     if (!policy_take(p, '{')) return 0;
     if (policy_take(p, '}')) return 1;
     do {
-        U seen;
+        uint64_t seen;
         if (!policy_string(p) || !policy_take(p, ':') ||
             !policy_fields(p, scope, fields, &seen) || seen != 7) return 0;
     } while (policy_take(p, ','));
     return policy_take(p, '}');
+}
+
+static size_t policy_digits(char **p) {
+    size_t digits = strspn(*p, "0123456789");
+    *p += digits;
+    return digits;
+}
+// Any JSON value, for a grant that this module does not use itself.
+// Every number is a count without a sign, except in an argument of ai_tools.
+static int policy_value(char **p, U depth, int real) {
+    *p += strspn(*p, " \n\r\t");
+    char c = **p;
+    if (c == '"') return policy_string(p) != NULL;
+    if (c == '{' || c == '[') {
+        char end = c == '{' ? '}' : ']';
+        if (!depth) return 0;
+        ++*p;
+        if (policy_take(p, end)) return 1;
+        do {
+            if (c == '{' && (!policy_string(p) || !policy_take(p, ':'))) return 0;
+            if (!policy_value(p, depth-1, real)) return 0;
+        } while (policy_take(p, ','));
+        return policy_take(p, end);
+    }
+    static const char *const words[] = {"true", "false", "null"};
+    for (int i = 0; i < 3; ++i)
+        if (!strncmp(*p, words[i], strlen(words[i]))) { *p += strlen(words[i]); return 1; }
+    *p += real && c == '-';
+    c = **p;
+    size_t digits = policy_digits(p);
+    if (!digits || (digits > 1 && c == '0')) return 0;
+    if (!real) return 1;
+    if (**p == '.' && (++*p, !policy_digits(p))) return 0;
+    if (**p != 'e' && **p != 'E') return 1;
+    ++*p;
+    *p += **p == '-' || **p == '+';
+    return policy_digits(p) != 0;
+}
+// The outer type of the grant is a list, an object, a number, a flag or a text.
+// null is the absent grant where the interpreter has an optional field.
+enum { GRANT_LIST, GRANT_OBJECT, GRANT_COUNT, GRANT_FLAG, GRANT_TEXT, GRANT_OPTIONAL = 8, GRANT_REAL = 16 };
+static int policy_provider(char **p, PolicyScope *scope, U arg) {
+    static const char *const first[] = {"[", "{", "0123456789", "tf", "\""};
+    (void)scope;
+    *p += strspn(*p, " \n\r\t");
+    if (!**p || !(strchr(first[arg & 7], **p) || ((arg & GRANT_OPTIONAL) && **p == 'n'))) return 0;
+    return policy_value(p, 8, arg & GRANT_REAL);
 }
 
 static int policy_document(char **p, HostPolicy *policy) {
@@ -398,10 +452,31 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"processes", policy_processes, 0},
         {"spawns", policy_spawns, 0},
         {"c_functions", policy_grants, 0},
+        {"network", policy_provider, GRANT_LIST},
+        {"listen", policy_provider, GRANT_LIST},
+        {"http_clients", policy_provider, GRANT_LIST},
+        {"tls", policy_provider, GRANT_LIST},
+        {"tls_listen", policy_provider, GRANT_LIST},
+        {"dns", policy_provider, GRANT_LIST},
+        {"udp", policy_provider, GRANT_LIST},
+        {"body_limit", policy_provider, GRANT_COUNT | GRANT_OPTIONAL},
+        {"sqlite", policy_provider, GRANT_FLAG},
+        {"database", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
+        {"databases", policy_provider, GRANT_OBJECT},
+        {"http3", policy_provider, GRANT_LIST},
+        {"webrtc", policy_provider, GRANT_LIST},
+        {"smtp", policy_provider, GRANT_LIST},
+        {"serial_ports", policy_provider, GRANT_LIST},
+        {"event_store", policy_provider, GRANT_TEXT | GRANT_OPTIONAL},
+        {"ai", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
+        {"ai_embed", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
+        {"ai_rerank", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
+        {"ai_stream", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
+        {"ai_tools", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL | GRANT_REAL},
         {NULL, NULL, 0}
     };
     PolicyScope scope = {policy, NULL};
-    U seen;
+    uint64_t seen;
     // `files` names one root for every operation. It cannot be combined
     // with the separate roots, in either order.
     return policy_fields(p, &scope, fields, &seen) && policy_take(p, 0) &&

@@ -1,10 +1,50 @@
-//! Host providers for Native AOT programs: the task executor and
-//! synchronization primitives of ADR 0352, behind the C ABI of ADR 0349.
-//! `include/shiki_host_tasks.h` documents the contract of every function.
+//! Host providers for Native AOT programs, behind the C ABI of ADR 0349: the
+//! task executor and synchronization primitives of ADR 0352, and the network
+//! and database operations. `include/shiki_host_tasks.h` and
+//! `include/shiki_host_net.h` document the contract of every function.
+// A build with some of the features leaves shared helpers unused.
+#![cfg_attr(
+    not(all(
+        feature = "http2",
+        feature = "http3",
+        feature = "websocket",
+        feature = "db",
+        feature = "eventstore",
+        feature = "smtp",
+        feature = "serial",
+        feature = "rpc",
+        feature = "webrtc",
+        feature = "ai"
+    )),
+    allow(dead_code, unused_imports)
+)]
 #[doc(hidden)]
 pub mod exec;
 mod graph;
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
+mod host;
+#[cfg(feature = "http")]
+mod http;
+#[cfg(feature = "https")]
+mod https;
+#[cfg(feature = "net")]
+mod net;
+#[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
+#[doc(hidden)]
+pub mod op;
+#[cfg(any(feature = "sql", feature = "ai"))]
+mod rows;
 mod slab;
+#[cfg(feature = "sql")]
+mod sql;
+#[cfg(feature = "net")]
+mod tcp;
+#[cfg(feature = "tls")]
+mod tls;
+#[cfg(feature = "net")]
+mod udp;
+#[cfg(feature = "websocket")]
+mod websocket;
 
 use exec::{Body, Callbacks, Kind, Offer, Payload, attempt, block, close, drain, open, with};
 use std::{
@@ -60,6 +100,24 @@ fn guard(call: impl FnOnce() -> u32) -> u32 {
     catch_unwind(AssertUnwindSafe(call)).unwrap_or(INVALID)
 }
 
+/// The entries a caller lends, or None for a pointer or a length that no
+/// Rust slice can have.
+///
+/// # Safety
+/// `data[0..count]` is readable for the lifetime the caller chooses, unless
+/// `data` is null.
+unsafe fn lent<'a, T>(data: *const T, count: u64) -> Option<&'a [T]> {
+    if count == 0 {
+        return Some(&[]);
+    }
+    let count = usize::try_from(count).ok()?;
+    if data.is_null() || !data.is_aligned() || count > isize::MAX as usize / size_of::<T>() {
+        return None;
+    }
+    // SAFETY: by this function's contract and the checks above.
+    Some(unsafe { std::slice::from_raw_parts(data, count) })
+}
+
 /// # Safety
 /// `out` is null or valid for one write.
 unsafe fn put<T>(out: *mut T, value: T) {
@@ -82,15 +140,11 @@ unsafe fn fail(error: *mut *const c_char, text: &'static CStr) -> u32 {
 unsafe fn offer(item: *const ItemArg) -> Option<Offer> {
     // SAFETY: by this function's contract.
     let item = unsafe { item.as_ref() }?;
-    let edges = if item.edge_count == 0 {
-        vec![]
-    } else {
-        // SAFETY: by this function's contract.
-        unsafe { std::slice::from_raw_parts(item.edges, item.edge_count as usize) }
-            .iter()
-            .map(|e| (e.handle, e.depth))
-            .collect()
-    };
+    // SAFETY: by this function's contract.
+    let edges = unsafe { lent(item.edges, item.edge_count) }?
+        .iter()
+        .map(|e| (e.handle, e.depth))
+        .collect();
     Some(Offer {
         data: item.data,
         cost: item.cost,
@@ -247,6 +301,7 @@ pub extern "C" fn shiki_host_v2_task_group(
             1 => Kind::Select,
             2 => Kind::Timeout,
             3 => Kind::Guard,
+            4 => Kind::Until,
             _ => return ARGUMENT,
         };
         let width = usize::try_from(width).unwrap_or(usize::MAX);
@@ -296,7 +351,9 @@ pub unsafe extern "C" fn shiki_host_v2_task_write(task: u64, data: *const u8, le
             return OK;
         }
         // SAFETY: by this function's contract.
-        let text = unsafe { std::slice::from_raw_parts(data, len as usize) };
+        let Some(text) = (unsafe { lent(data, len) }) else {
+            return ARGUMENT;
+        };
         if with(|state| state.write(task, text)) && drain() {
             OK
         } else {
@@ -407,7 +464,10 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
             return unsafe { fail(error, c"expected 1..32 channels") };
         }
         // SAFETY: by this function's contract.
-        let handles = unsafe { std::slice::from_raw_parts(handles, count as usize) }.to_vec();
+        let Some(handles) = (unsafe { lent(handles, count) }) else {
+            return ARGUMENT;
+        };
+        let handles = handles.to_vec();
         let start = start.rem_euclid(count as i64) as usize;
         let result = attempt(task, wait, |state| {
             for offset in 0..handles.len() {

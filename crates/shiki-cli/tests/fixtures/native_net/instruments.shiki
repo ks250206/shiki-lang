@@ -1,0 +1,89 @@
+module main
+
+import std.modbus
+import std.mqtt
+import std.opcua
+import std.scpi
+
+// The instrument protocols over TCP and a serial port. Arguments: the
+// addresses of a SCPI, a Modbus, an MQTT and an OPC UA server.
+async fn scope(address: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  let s = await scpi.tcp_connect(address)?
+  defer {
+    let _ = await Tcp.close(s)
+  }
+  let opts = scpi.default_options()
+  let id = await scpi.stream_idn(s, s, opts)?
+  println(id.manufacturer + " " + id.model)
+  (await scpi.stream_reset(s, opts))?
+  println(await scpi.stream_opc(s, s, opts)?)
+  let volt = await scpi.stream_query_voltage(s, s, "MEAS:VOLT:DC?", opts)?
+  println((volt.value() - 12.345).abs() < 1e-9)
+  println(await scpi.stream_query_binary(s, s, "TRAC:DATA?", opts)?)
+  for e in await scpi.stream_drain_errors(s, s, opts, 10)? { println(format("{} {}", e.code, e.message)) }
+  Ok(())
+}
+
+async fn registers(address: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  let s = await modbus.tcp_connect(address)?
+  defer {
+    let _ = await Tcp.close(s)
+  }
+  (await modbus.tcp_write_multiple_coils(s, s, 1, 1, 4, [true, false, true]))?
+  println(await modbus.tcp_read_coils(s, s, 2, 1, 2, 5)?)
+  (await modbus.tcp_write_single_register(s, s, 3, 1, 0, 1234))?
+  (await modbus.tcp_write_multiple_registers(s, s, 4, 1, 1, [2345, 3456]))?
+  println(await modbus.tcp_read_holding_registers(s, s, 5, 1, 0, 4)?)
+  println(await modbus.tcp_read_input_registers(s, s, 6, 1, 0, 4)?)
+  println((await modbus.tcp_read_holding_registers(s, s, 7, 1, 0, 99)).err())
+  Ok(())
+}
+
+async fn topics(address: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  let limit = mqtt.default_max_packet_bytes()
+  let s = await mqtt.tcp_connect(address)?
+  defer {
+    let _ = await Tcp.close(s)
+  }
+  println(await mqtt.connect(s, s, mqtt.connect_options("native"))? == mqtt.Accepted)
+  let (codes, _) = await mqtt.subscribe(s, s, 1, [mqtt.topic_filter("lab/#", mqtt.AtLeastOnce)?], limit)?
+  println(codes == [mqtt.GrantedQoS1])
+  let _ = await mqtt.ping(s, s, limit)?
+  let _ = await mqtt.publish_text(s, s, "lab/a", "3.30V", mqtt.AtMostOnce, false, 0, limit)?
+  // The broker sends lab/a before it acknowledges lab/b.
+  for m in await mqtt.publish_text(s, s, "lab/b", "温度", mqtt.AtLeastOnce, false, 2, limit)? {
+    println(m.topic + " " + m.payload_text()?)
+  }
+  await mqtt.disconnect(s)
+}
+
+async fn nodes(address: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  let s = await opcua.tcp_connect(address, false)?
+  defer {
+    let _ = await Tcp.close(s)
+  }
+  let session = await opcua.connect_session(s, s, "opc.tcp://" + address, false)?
+  let ids = [opcua.parse_node_id("ns=2;i=1001")?, opcua.parse_node_id("ns=2;s=Reactor.Label")?, opcua.parse_node_id("ns=2;i=404")?]
+  let (values, session) = await opcua.read_nodes(s, s, session, ids)?
+  println(values[0].value == Some(opcua.Double(23.75)))
+  println(values[1].value == Some(opcua.StringVal("Furnace-A")))
+  println(values[2].status.is_bad())
+  await opcua.close_session(s, s, session)
+}
+
+async fn devices() -> Result[Unit, String] effects { Async, Console, Serial } {
+  let opened = await scpi.serial_open("/dev/shiki-absent", 9600, 100)
+  println(opened.is_err() && opened.err() != Some("permission denied: Serial.open"))
+  println((await modbus.rtu_serial_open("/dev/shiki-other", 9600, "none", 1, 100)).err())
+  println((await Serial.open("/dev/shiki-absent", 0, 100)).is_err())
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Network, Serial } {
+  let args = await Cli.args()?
+  (await scope(args[0]))?
+  (await registers(args[1]))?
+  (await topics(args[2]))?
+  (await nodes(args[3]))?
+  await devices()
+}
