@@ -1,0 +1,41 @@
+// A guarded task that loses its race fails while it unwinds. Its permit is
+// free afterwards, and nobody hears of the failure.
+fn fails(n: Int) -> Unit {
+  let _ = 1 / n
+}
+
+async fn trapped() -> Int effects { Async, Clock } {
+  defer { fails(0) }
+  let _ = await Task.sleep(100)
+  1
+}
+
+async fn work(n: Int) -> Int effects { Async, Clock } {
+  let _ = await Task.sleep(1)
+  n
+}
+
+async fn nap(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(2)?
+  Ok(n)
+}
+
+async fn race(m: Mutex) -> (Int, Result[Int, String]) effects { Async, Clock } {
+  await Task.select(nap(0), Mutex.with(m, trapped()))
+}
+
+async fn permits(s: Semaphore) -> (Int, Result[Int, String]) effects { Async, Clock } {
+  await Task.select(nap(0), Semaphore.with(s, trapped()))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let m = await Mutex.new()?
+  println(await race(m))
+  println(await Mutex.with(m, work(1)))
+  // Somebody waits for the lock while its holder fails.
+  println(await Task.zip(race(m), Mutex.with(m, work(2))))
+  let s = await Semaphore.new(2)?
+  println(await Task.zip(permits(s), permits(s), Semaphore.with(s, work(3))))
+  println(await Task.zip(Semaphore.with(s, work(4)), Semaphore.with(s, work(5))))
+  Ok(())
+}

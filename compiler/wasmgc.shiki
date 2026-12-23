@@ -2791,6 +2791,7 @@ pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
 }
 
 fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench: Array[Int]) -> Result[Array[Int], Unsupported] {
+  check_messages(p, wasi, [])?
   let obj = object(p, wasi, bench, false)?
   let (x, main) = if obj.x.syscalls.contains("shiki_incoming") { http_wrapper(p, obj)? } else { main_wrapper(p, obj.main, obj.t, obj.x, obj.ty_exn)? }
   Ok(assemble(obj, x, files, bench, main, []))
@@ -3167,8 +3168,12 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
   }
   // Only an async `main` can await the operations of the WASI host.
   let asynchronous = ["main", "@::main"].iter().any(fn(name: String) { checked.g.functions.get(name).is_some_and(fn(f: resolve.FnSig) { f.asynchronous }) })
-  let pkg = portable(checked, wasi && asynchronous, features.wasm())?
-  let p = lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
+  let lowered = portable(checked, wasi && asynchronous, features.wasm()).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { trace_files, ..pkg }, "main") })
+  let p = match lowered {
+    Ok(p) => p,
+    Err(d) if !wasi && d.message == "unsupported Core record" => return Err(affine_message(checked, trace_files, d)),
+    Err(d) => return Err(d),
+  }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
     Ok(bs) => Ok(bs),
     Err(u) if wasi => Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature)),
@@ -3779,6 +3784,104 @@ fn sync_op(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int], span
   })
 }
 
+// The first reason that `reason` gives for `start` or a type inside it, or an
+// empty text. What another resource holds was a message of its own.
+fn inside(p: ir.Program, start: ir.Ty, reason: fn(ir.Ty) -> String) -> String {
+  let mut todo = [start]
+  let mut seen: Set[String] = Set.new()
+  let mut i = 0
+  while i < todo.len() {
+    let t = todo[i]
+    i += 1
+    if seen.contains(key(t)) { continue }
+    seen = seen.insert(key(t))
+    let found = reason(t)
+    if found != "" {
+      return found
+    }
+    match t {
+      ir.Ty.Array(item) | ir.Ty.Slice(item) => { todo = todo.push(item) },
+      ir.Ty.Adt(a, args) if !task_handle(p, t) => {
+        let fields = match p.adts[a].shape {
+          ir.Shape.Record(fs) => fs,
+          ir.Shape.Enum(vs) => vs.iter().map(fn(v: ir.Variant) { v.fields }).collect().flatten(),
+        }
+        for f in fields { todo = todo.push(verify.subst(f.ty, args)) }
+      },
+      _ => {},
+    }
+  }
+  ""
+}
+
+// The words that mark a deliberate limit of `Channel` and `std.sync`. The
+// Rust backend must not answer for it (`limit`).
+const MESSAGE: String = "message of "
+
+// Whether `d` is such a limit, and no reason to try another backend.
+pub fn limit(d: resolve.Problem) -> Bool { d.code == "SHK-B001" && d.message.contains(" " + MESSAGE) }
+
+// ADR 0367. The messages that Wasm does not take, at the operation that sends
+// or, in a program that never sends one, receives them. `moved` names the
+// affine records of a target without them (#643).
+fn check_messages(p: ir.Program, wasi: Bool, moved: Array[ir.Span]) -> Result[Unit, Unsupported] {
+  let text = fn(t: ir.Ty) { if t == ir.Ty.String || t == ir.Ty.StrView { "text" } else { "" } }
+  let reason = fn(t: ir.Ty) {
+    match t {
+      // Without its type at run time, it cannot be measured.
+      ir.Ty.Dyn(_, _) => "a trait object",
+      ir.Ty.Adt(a, _) if moved.contains(p.adts[a].item.span) => "an affine record",
+      // The order of the keys needs `value.cmp` for strings.
+      ir.Ty.Adt(a, args) if !wasi && ["WgMap", "WgSet"].contains(p.adts[a].item.name.split("::").last().unwrap_or("")) && inside(p, args[0], text) != "" => "a collection with String keys",
+      _ => "",
+    }
+  }
+  for sends in [true, false] {
+    for f in p.functions {
+      let mut types: Map[Int, ir.Ty] = Map.new()
+      for block in f.blocks {
+        for d in block.params { types = types.insert(d.id, d.ty) }
+        for i in block.instructions { types = types.insert(i.result.id, i.result.ty) }
+      }
+      for block in f.blocks {
+        for i in block.instructions {
+          if let ir.Op.Perform(k, args) = i.op {
+            let name = p.operations[k].item.name
+            if !shapes.TASK_OPERATIONS.contains(name) || name.starts_with("Task.") || args.is_empty() { continue }
+            let sent = if name.ends_with(".new") { args[0] } else if [".send", ".try_send", ".write"].iter().any(fn(end: String) { name.ends_with(end) }) { args[1] } else { -1 }
+            let mut found = ""
+            if sends && sent >= 0 {
+              found = inside(p, types.get(sent).unwrap_or(ir.Ty.Unit), reason)
+            } else if !sends {
+              if let Some(ir.Ty.Adt(_, held)) = types.get(args[0]) {
+                for t in held { if found == "" { found = inside(p, t, reason) } }
+              }
+            }
+            if found != "" {
+              return Err(unsupported(i.result.span, MESSAGE + found))
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+// Lowering stopped with `stop` at an affine record of `checked`. When a message
+// contains one, that limit is the reason. It takes the types of the whole
+// program to know, which may need the prelude first.
+fn affine_message(checked: infer.Checked, trace_files: Array[(String, String)], stop: resolve.Problem) -> resolve.Problem {
+  let mut moved: Array[ir.Span] = []
+  for m in checked.g.modules {
+    for r in m.program.structs { if r.affine { moved = moved.push(hir.span(m.file, r.name.span)) } }
+  }
+  match portable(checked, false, features.complete()).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { trace_files, ..pkg }, "main") }) {
+    Ok(p) => match check_messages(p, false, moved) { Ok(_) => stop, Err(u) => reject(u) },
+    Err(d) => if hir.needs_prelude(d) { d } else { stop },
+  }
+}
+
 // The bits of an `Int`, `Bool` or `F64` as one word.
 fn atomic_word(b: Body, x: Int) -> Body {
   put(get(b, x), [match local_ty(b, x) { ir.Ty.Bool => I64_EXTEND_U, ir.Ty.F64 => I64_REINTERPRET, _ => [] }])
@@ -3815,15 +3918,25 @@ fn pack_message(start: Body, h: wasm_tasks.Host, x: Int, span: ir.Span) -> Resul
   Ok(put(b, [weigh, value, struct_new(carrier), call(wasm_tasks.index(h, "pack"))]))
 }
 
-fn word_sized(t: ir.Ty) -> Bool {
-  match t { ir.Ty.Unit | ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.F32 | ir.Ty.Char => true, _ => false }
+// The bytes of a scalar, or 0. A quantity and a complex number are numbers in
+// the interpreter too, so their fields cost no slots.
+fn scalar_bytes(p: ir.Program, t: ir.Ty) -> Int {
+  match t {
+    ir.Ty.Unit | ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.F32 | ir.Ty.Char => 8,
+    ir.Ty.Adt(id, _) => {
+      let name = p.adts[id].item.name
+      if name.starts_with("@quantity:") { 8 } else if name == "@Complex" || name == "@ComplexQuantity" { 16 } else { 0 }
+    },
+    _ => 0,
+  }
 }
 
 // Instructions that charge for the value which `value` puts on the stack.
 fn measured(b: Body, h: wasm_tasks.Host, t: ir.Ty, value: Array[Int], depth: Array[Int], last: Bool, span: ir.Span) -> Result[(Body, Array[Int]), Unsupported] {
   let charge = call(wasm_tasks.index(h, "charge"))
-  if word_sized(t) {
-    return Ok((b, i32c(8).concat(charge)))
+  let bytes = scalar_bytes(b.p, t)
+  if bytes > 0 {
+    return Ok((b, i32c(bytes).concat(charge)))
   }
   if t == ir.Ty.String || t == ir.Ty.Octets {
     return Ok((b, flat([value, ARRAY_LEN, charge])))
@@ -3850,7 +3963,7 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
   // A larger message is refused, so the rest of it is not read.
   let mut o = flat([wasm_tasks.global(h, wasm_tasks.COST), i32c(65536), I32_GT_U, IF, RETURN, END])
   let each = fn(body: Array[Int]) { flat([BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), body, raw_get(2), i32c(1), I32_ADD, lset(2), wasm_tasks.global(h, wasm_tasks.COST), i32c(65537), I32_LT_U, br_if(0), END, END]) }
-  let base = if word_sized(t) { -1 } else { index_of(b.t, t) }
+  let base = index_of(b.t, t)
   let handle = handle_name(b.p, t)
   match t {
     ir.Ty.StrView => { o = o.concat(flat([raw_get(0), read(base, 2), run("charge")])) },
@@ -3870,9 +3983,15 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
       let slice = match t { ir.Ty.Slice(_) => true, _ => false }
       let array = index_of(b.t, ir.Ty.Array(item))
       let size = if slice { flat([raw_get(0), read(base, 2)]) } else { raw_get(0).concat(ARRAY_LEN) }
-      let whole = if word_sized(item) { 9 } else if pair(b.p, item) { 18 } else { 1 }
-      o = o.concat(flat([size, ltee(3), i32c(whole), [0x6c], run("charge")]))
-      if whole == 1 {
+      // Each item takes one slot. A flat array of complex numbers has two
+      // lanes for each, and a view of bytes has only the bytes.
+      let bytes = scalar_bytes(b.p, item)
+      let count = if pair(b.p, item) && !slice { flat([size, i32c(1), [0x76]]) } else { size }
+      if !slice && byte_view(b.t, array) {
+        o = o.concat(flat([raw_get(0), gc(0x14), sleb(index_of(b.t, ir.Ty.Octets)), IF, size, run("charge"), RETURN, END]))
+      }
+      o = o.concat(flat([count, ltee(3), i32c(bytes + 1), [0x6c], run("charge")]))
+      if bytes == 0 {
         let value = if slice { flat([raw_get(0), read(base, 0), raw_get(0), read(base, 1), raw_get(2), I32_ADD, array_get(array)]) } else { flat([raw_get(0), raw_get(2), array_get(array)]) }
         let (next, code) = measured(b, h, item, value.concat(AS_NON_NULL), deeper, false, span)?
         b = next
@@ -3922,7 +4041,8 @@ fn measured_fields(start: Body, h: wasm_tasks.Host, fs: Array[ir.Field], args: A
   let mut parts: Array[(ir.Ty, Int)] = []
   for (k, f) in fs.iter().enumerate() {
     let ty = verify.subst(f.ty, args)
-    if word_sized(ty) { fixed += 8 } else { parts = parts.push((ty, k)) }
+    let bytes = scalar_bytes(start.p, ty)
+    if bytes > 0 { fixed += bytes } else { parts = parts.push((ty, k)) }
   }
   let mut o = i32c(fixed).concat(call(wasm_tasks.index(h, "charge")))
   for (i, (ty, k)) in parts.iter().enumerate() {

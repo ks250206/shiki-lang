@@ -1,0 +1,65 @@
+// The deadlock detector resumes every task. One that can continue after all
+// starts its next wait afresh, while another task still has work to do.
+type Text = Result[String, String]
+
+fn show[T](x: Result[T, String]) -> Result[String, String] { x.map(fn(v: T) { format("{}", v) }) }
+
+async fn stuck(never: Channel[Int]) -> Text effects { Async } { show(await Channel.recv(never)) }
+
+struct All { ch: Channel[Int], full: Channel[Int], w: Watch[Int], bus: Broadcast[Int] }
+
+// The first task gets the error, lets the others continue at once, and again
+// when its timer has fired.
+async fn lead(never: Channel[Int], all: All) -> Text effects { Async, Clock } {
+  let got = show(await Channel.recv(never))
+  for i in 0..<2 {
+    if i == 1 { await Task.sleep(5)? }
+    (await Channel.send(all.ch, i))?
+    (await Watch.send(all.w, i))?
+    let _ = await Broadcast.send(all.bus, i)?
+    let _ = await Channel.recv(all.full)?
+  }
+  got
+}
+
+async fn receives(all: All) -> Text effects { Async } { show(Ok((await Channel.recv(all.ch)?, await Channel.recv(all.ch)?))) }
+
+async fn selects(all: All) -> Text effects { Async } { show(Ok((await Channel.select([all.ch])?, await Channel.select([all.ch])?))) }
+
+async fn sends(all: All) -> Text effects { Async } {
+  await Channel.send(all.full, 1)?
+  show(await Channel.send(all.full, 2))
+}
+
+async fn watches(all: All) -> Text effects { Async } { show(Ok((await Watch.changed(all.w, 0)?, await Watch.changed(all.w, 1)?))) }
+
+async fn hears(all: All, rx: BroadcastReceiver[Int]) -> Text effects { Async } {
+  show(Ok((await Broadcast.recv(rx)?, await Broadcast.recv(rx)?)))
+}
+
+// A closed resource is an answer too.
+async fn closes(never: Channel[Int], a: Channel[Int]) -> Text effects { Async, Clock } {
+  let got = show(await Channel.recv(never))
+  (await Channel.close(a))?
+  await Task.sleep(5)?
+  (await Channel.send(never, 3))?
+  got
+}
+
+async fn drained(never: Channel[Int], a: Channel[Int]) -> Text effects { Async } { show(Ok((await Channel.recv(a)?, await Channel.recv(never)?))) }
+
+async fn fixture() -> Result[(All, BroadcastReceiver[Int]), String] effects { Async } {
+  let all = All { ch: await Channel.new[Int](4)?, full: await Channel.new[Int](1)?, w: await Watch.new(0)?, bus: await Broadcast.new[Int](4)? }
+  (await Channel.send(all.full, 0))?
+  Ok((all, await Broadcast.subscribe(all.bus)?))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let never = await Channel.new[Int](1)?
+  let (all, rx) = await fixture()?
+  println(await Task.join(lead(never, all), receives(all), sends(all), watches(all), hears(all, rx), stuck(never)))
+  let (more, _) = await fixture()?
+  println(await Task.zip(lead(never, more), selects(more), stuck(never)))
+  println(await Task.zip(closes(never, more.ch), drained(never, more.ch)))
+  Ok(())
+}

@@ -20,6 +20,7 @@ import core_bin
 import dump
 import features
 import format as fmt
+import hir
 import link
 import lexer
 import lower
@@ -304,6 +305,10 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   // The full checker resolves traits, host effects and generic decoders that
   // the bootstrap checker cannot yet model. The host rechecks the whole
   // package before compiling it or considering a runner.
+  // A limit that ADR 0367 states for messages on Wasm is the final answer.
+  if wasmgc.limit(d) {
+    return false
+  }
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002" || d.code == "SHK-M001"
   if d.code == "SHK-I002" && d.message.contains("imported constants") { host = true }
   if !host {
@@ -440,18 +445,8 @@ pub fn reachable(basic: String, sources: Array[(String, String)]) -> String {
 // which an implicit call in the source can cause, use the whole prelude.
 fn linked[T](prelude: (String, String), sources: Array[(String, String)], attempt: fn(Array[(String, String)]) -> Result[T, resolve.Problem]) -> Result[T, resolve.Problem] {
   match attempt(sources.push(("<prelude>", prelude.0 + reachable(prelude.1, sources)))) {
-    Err(d) if needs_prelude(d) => attempt(sources.push(("<prelude>", prelude.0 + prelude.1))),
+    Err(d) if hir.needs_prelude(d) => attempt(sources.push(("<prelude>", prelude.0 + prelude.1))),
     result => result,
-  }
-}
-
-pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  // A program that needs no prelude is rejected with one of these. Try it
-  // again with the prelude, which then either lowers or explains the reason.
-  let prefixes = ["prelude ", "BinaryHeap", "Deque", "Map", "Set", "Iterator[", "method ", "call Array.", "call Map", "call Set", "call SortedMap", "call SortedSet", "call Deque", "call BinaryHeap", "call Int.", "**", "fixed ", "format specifier", "Complex["]
-  d.code == "SHK-B001" && match d.message.strip_prefix("unsupported Core ") {
-    Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }),
-    None => false,
   }
 }
 
@@ -854,7 +849,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let layout = (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?
       let mut result = component.generate(checked, layout.stdout)
       if let Err(d) = result {
-        if needs_prelude(d) {
+        if hir.needs_prelude(d) {
           // Try the collection primitives first. Other methods can still
           // require the full prelude, including its formatting extension.
           let iter = d.message.starts_with("unsupported Core Iterator[") || d.message == "unsupported Core method iter"
@@ -937,7 +932,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let iterations = sample[2].to_int().ok_or("invalid iterations")?
     let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
       Ok(bs) => bs,
-      Err(d) if needs_prelude(d) => {
+      Err(d) if hir.needs_prelude(d) => {
         let prelude = ("<prelude>", await full_prelude()?)
         testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
@@ -1044,7 +1039,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
         Ok(pair) => pair,
-        Err(d) if needs_prelude(d) => {
+        Err(d) if hir.needs_prelude(d) => {
           let prelude = await prelude_parts()?
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
           match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.configured(sources, files, file, lines, trace_files, disabled) }) {
@@ -1070,7 +1065,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let generated = wasmgc.generate_checked(checked.unwrap(), wasi, if wasi { initial.files } else { [] }, trace_files, disabled)
       let bytes = match generated {
         Ok(value) => value,
-        Err(d) if needs_prelude(d) => {
+        Err(d) if hir.needs_prelude(d) => {
           let prelude = await prelude_parts()?
           let files = if wasi { pkg.files.push(("<prelude>", prelude.0 + prelude.1)) } else { [] }
           let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { wasmgc.generate_mode(sources, wasi, files, trace_files, disabled) })
@@ -1114,7 +1109,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
     } else { match if backend == "native" || backend == "jit" || device { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
       Ok(p) => Ok(p),
-      Err(d) if needs_prelude(d) => {
+      Err(d) if hir.needs_prelude(d) => {
         let prelude = await prelude_parts()?
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let direct = backend == "native" || backend == "jit" || device

@@ -1,0 +1,100 @@
+// A message stays in its channel until a receiver takes it. A receiver that is
+// awake but loses its race leaves no gap in the limits, the order or the
+// ownership graph.
+enum Link { End, Next(Channel[Link]) }
+
+async fn get[T: Send](ch: Channel[T], ms: Int) -> Result[Option[T], String] effects { Async, Clock } {
+  if ms > 0 { await Task.sleep(ms)? }
+  await Channel.recv(ch)
+}
+
+async fn flag[T: Send](quick: Channel[Int], none: Channel[T]) -> Result[Option[T], String] effects { Async } {
+  let _ = await Channel.recv(quick)?
+  Ok(None)
+}
+
+// The first branch wins while the second one is awake for a message.
+async fn race[T: Send](quick: Channel[Int], ch: Channel[T]) -> Int effects { Async, Clock } {
+  let (winner, _) = await Task.select(flag(quick, ch), get(ch, 0))
+  winner
+}
+
+async fn reversed(quick: Channel[Int], ch: Channel[Int]) -> Int effects { Async, Clock } {
+  let (winner, _) = await Task.select(flag(quick, ch), get(ch, 1), get(ch, 0))
+  winner
+}
+
+async fn state(ch: Channel[Int]) -> Result[(Int, Bool), String] effects { Async } {
+  Ok((await Channel.len(ch)?, await Channel.try_send(ch, 9)?))
+}
+
+async fn counted(quick: Channel[Int], ch: Channel[Int]) -> Result[((Int, Bool), (Int, Bool)), String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  (await Channel.send(quick, 0))?
+  (await Channel.send(ch, 1))?
+  let claimed = await state(ch)?
+  await Task.sleep(1)?
+  Ok((claimed, await state(ch)?))
+}
+
+async fn weighed(quick: Channel[Int], ch: Channel[String]) -> Result[(Bool, Bool, Bool, Int), String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  (await Channel.send(quick, 0))?
+  (await Channel.send(ch, "a".repeat(40000)))?
+  let claimed = await Channel.try_send(ch, "b".repeat(25537))?
+  await Task.sleep(1)?
+  let over = await Channel.try_send(ch, "b".repeat(25537))?
+  let exact = await Channel.try_send(ch, "b".repeat(25536))?
+  Ok((claimed, over, exact, await Channel.len(ch)?))
+}
+
+async fn burst(quick: Channel[Int], ch: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(3)?
+  (await Channel.send(quick, 0))?
+  (await Channel.send(ch, 1))?
+  await Channel.send(ch, 2)
+}
+
+async fn two(ch: Channel[Int], ms: Int) -> Result[Array[Option[Int]], String] effects { Async, Clock } {
+  let first = await get(ch, ms)?
+  Ok([first, await Channel.recv(ch)?])
+}
+
+async fn tie(quick: Channel[Int], a: Channel[Link], b: Channel[Link]) -> Result[Array[Result[Unit, String]], String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  (await Channel.send(quick, 0))?
+  (await Channel.send(a, Link.Next(b)))?
+  let claimed = await Channel.send(b, Link.Next(a))
+  await Task.sleep(1)?
+  Ok([claimed, await Channel.send(b, Link.Next(a))])
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let quick = await Channel.new[Int](1)?
+  // The count and the bytes of a message that was claimed and given up.
+  let one = await Channel.new[Int](1)?
+  println(await Task.zip(race(quick, one), counted(quick, one)))
+  println((await Channel.recv(one), await Channel.try_recv(one)))
+  let text = await Channel.new[String](4)?
+  println(await Task.zip(race(quick, text), weighed(quick, text)))
+  let kept = await Channel.recv(text)?
+  println(kept.map(fn(s: String) { s.len() }))
+
+  // The later argument waits first, and both are cancelled in the order of
+  // the arguments.
+  let ch = await Channel.new[Int](4)?
+  println(await Task.zip(reversed(quick, ch), burst(quick, ch)))
+  println((await Channel.recv(ch), await Channel.recv(ch)))
+  // A receiver that stays gets the first message, whether it waited before or
+  // after the cancelled one.
+  println(await Task.zip(race(quick, ch), two(ch, 1), burst(quick, ch)))
+  println(await Task.zip(two(ch, 0), race(quick, ch), burst(quick, ch)))
+  println(await Channel.try_recv(ch))
+
+  let a = await Channel.new[Link](1)?
+  let b = await Channel.new[Link](1)?
+  println(await Task.zip(race(quick, a), tie(quick, a, b)))
+  let held = await Channel.recv(a)?
+  println((held.is_some(), await Channel.send(b, Link.Next(a))))
+  Ok(())
+}

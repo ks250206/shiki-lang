@@ -43,6 +43,16 @@ pub fn reject(s: ir.Span, feature: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: s.file, start: s.start, end: s.end }, "unsupported Core " + feature)
 }
 
+pub fn needs_prelude(d: resolve.Problem) -> Bool {
+  // A program that needs no prelude is rejected with one of these. Try it
+  // again with the prelude, which then either lowers or explains the reason.
+  let prefixes = ["prelude ", "BinaryHeap", "Deque", "Map", "Set", "Iterator[", "method ", "call Array.", "call Map", "call Set", "call SortedMap", "call SortedSet", "call Deque", "call BinaryHeap", "call Int.", "**", "fixed ", "format specifier", "Complex["]
+  d.code == "SHK-B001" && match d.message.strip_prefix("unsupported Core ") {
+    Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }),
+    None => false,
+  }
+}
+
 pub const PRELUDE: String = "std::wasmgc_prelude"
 
 // The linker appends dependencies after their imports. File IDs stay in

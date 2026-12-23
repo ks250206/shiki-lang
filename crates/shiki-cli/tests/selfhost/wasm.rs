@@ -103,19 +103,14 @@ pub fn build(dir: &Path, target: &str) -> PathBuf {
     path
 }
 
-/// The diagnostic with which Stage 2 refuses `main.shiki` for `target`. Without
-/// a place for the request it cannot ask for the Rust backend.
+/// The diagnostic with which Stage 2 refuses `main.shiki` for `target`. It could
+/// ask for the Rust backend, and does not.
 pub fn refusal(dir: &Path, target: &str) -> String {
     let file = format!("refused-{target}.wasm");
-    let output = Command::new(compiler())
-        .current_dir(dir)
-        .env_remove("SHIKI_STAGE2_HANDOFF")
-        .env_remove("SHIKI_STAGE2_BIN")
-        .env_remove("SHIKI_PIPELINE")
-        .env("SHIKI_NO_CACHE", "1")
-        .args(["build", "main.shiki", "--target", target, "-o", &file])
-        .output()
-        .unwrap();
+    let output = stage2(
+        dir,
+        &["build", "main.shiki", "--target", target, "-o", &file],
+    );
     assert!(!output.status.success(), "{target}: {output:?}");
     assert!(!dir.join(file).exists(), "{target}");
     text(&output.stdout) + &text(&output.stderr)
@@ -187,16 +182,18 @@ pub fn interpret(dir: &Path) -> Outcome {
 
 /// Run a module that `build` wrote, without any compiler.
 pub fn execute(dir: &Path, target: &str, module: &Path) -> Outcome {
-    execute_with(dir, target, module, &[])
+    execute_within(dir, target, module, None)
 }
 
-/// Likewise with options for Node.
-pub fn execute_with(dir: &Path, target: &str, module: &Path, node: &[&str]) -> Outcome {
+/// Likewise with a limit in MB for the heap: the old space of V8, or the memory
+/// in which Wasmtime keeps it.
+pub fn execute_within(dir: &Path, target: &str, module: &Path, limit: Option<u32>) -> Outcome {
     if target != "wasm-gc" {
         let output = Command::new("wasmtime")
             .current_dir(dir)
             .args(["run", "-W"])
             .arg("gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608")
+            .args(limit.map(|mb| format!("-Wmax-memory-size={}", mb << 20)))
             .arg(module)
             .output()
             .unwrap();
@@ -205,7 +202,7 @@ pub fn execute_with(dir: &Path, target: &str, module: &Path, node: &[&str]) -> O
     let report = dir.join("trap.json");
     let output = Command::new("node")
         .current_dir(dir)
-        .args(node)
+        .args(limit.map(|mb| format!("--max-old-space-size={mb}")))
         .arg(runner())
         .arg(module)
         .arg(&report)

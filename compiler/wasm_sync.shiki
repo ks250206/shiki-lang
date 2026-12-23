@@ -7,22 +7,33 @@ module wasm_sync
 //
 // A task that has to wait takes a place in a line of the resource (`enlist`)
 // and returns pending. The places of a task are linked, and every way in which
-// it stops waiting unlinks all of them at once: `unregister` runs before the
-// task is polled, and at the moment it is cancelled.
+// it stops waiting gives up all of them at once (`leave`), also at the moment
+// it is cancelled.
 //
-// - A receiver gets its message from the sender, in the order of the line.
-//   `give` stores it in the task. A receiver that is cancelled before it
-//   resumes hands it to the next one or back to the channel (`detach`), so no
-//   accepted message is lost.
-// - A sender keeps its place and performs its own send when it is first and
-//   there is room (`nudge`), so the message of a cancelled sender never
-//   arrives. Capacity 0 has room exactly while a receiver waits.
+// - A message stays in the queue of its channel until a receiver takes it, so
+//   the length, the bytes and the ownership graph count it (ADR 0326). As many
+//   receivers from the front of the line as there are messages are awake and
+//   have a claim (`claim`), which their place in the line expresses. When one
+//   leaves without a message, the claim passes to the next (`nudge`), and the
+//   order of the messages does not change.
+// - A receiver that resumes looks at its channels again, in its own order. It
+//   takes the oldest message of the first one in which it has a claim.
+// - A sender keeps its place too and performs its own send when it is first and
+//   there is room, so the message of a cancelled sender never arrives.
+// - A channel of capacity 0 has no room for a sender that waits. A receiver
+//   takes the message from the sender in the line (`take`). Only `try_send`,
+//   which cannot wait, puts one message into the queue for a receiver that has
+//   nothing to take yet.
+// - The operations that never wait act on what is there now. They may pass the
+//   tasks in a line, which keep their places.
 // - The waiters of a `Watch` or `Broadcast` all try again (`notify`).
 // - A lock hands its permit to the first waiter (`wasm_tasks.unlock`).
 
-import wasm_code.{Val, i32c, i64c, call, lset, ltee, raw_get, read, struct_new, array_get, array_set, array_new_default, IF, IF_I32, ELSE, END, RETURN, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_LT_U, I32_GT_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_LT_S, I64_GT_S, I64_ADD, I64_SUB, I64_REM_S, I32_WRAP, flat}
+import wasm_code.{Val, i32c, i64c, call, lset, ltee, br, raw_get, read, struct_new, array_get, array_set, array_new_default, LOOP, DROP, UNREACHABLE, IF, IF_I32, ELSE, END, RETURN, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_LT_U, I32_GT_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQ, I64_LT_S, I64_GT_S, I64_ADD, I64_SUB, I64_REM_S, I32_WRAP, flat}
 import wasm_tasks
 import wasm_tasks.{Host, Function, define, field, set, mark, global, assign, store, nil, empty, zero, when, choose, equal, plus, while_, on, REF_EQ, I32_REM_U, I64_EXTEND_S, RECEIVERS, SENDERS}
+
+const I32_LT_S: Array[Int] = [0x48]
 
 // The bytes of one message, and of all in one channel.
 const LIMIT: Int = 65536
@@ -43,7 +54,6 @@ const NEXT: Int = 7
 const VALUE: Int = 0
 const SIZE: Int = 1
 const HOLDS: Int = 2
-const BEHIND: Int = 3
 
 const TO: Int = 0
 const WEIGHT: Int = 1
@@ -91,12 +101,12 @@ fn push(h: Host, r: Array[Int], m: Array[Int]) -> Array[Int] {
 // Remember an error text and end the operation with the status -1.
 fn fail(h: Host, e: Array[Int]) -> Array[Int] { flat([assign(h, wasm_tasks.PROBLEM, e), i64c(-1), RETURN]) }
 
-fn fresh(h: Host, items: Array[Int], permits: Array[Int]) -> Array[Int] {
+fn fresh(h: Host, items: Array[Int], permits: Array[Int], direct: Array[Int]) -> Array[Int] {
   let none = nil(wasm_tasks.waiter(h))
   let sent = nil(wasm_tasks.message(h))
   let nothing = i32c(0)
   flat([
-    items, nothing, nothing, i32c(1), none, none, none, none, nothing, permits, i64c(0), i64c(0), sent, sent, nothing, nothing,
+    items, nothing, nothing, i32c(1), none, none, none, none, nothing, permits, i64c(0), i64c(0), sent, direct, nothing, nothing,
     struct_new(wasm_tasks.channel(h)),
   ])
 }
@@ -123,7 +133,8 @@ pub fn functions(h: Host) -> Array[Function] {
   let link = fn(x: Array[Int], k: Int) { x.concat(read(wasm_tasks.edge(h), k)) }
   let me = call(wasm_tasks.index(h, "current"))
   let bad = fn(n: Int) { fail(h, i32c(n)) }
-  let wait_or_fail = when(zero(run(h, "patient", [])), returned(-1))
+  let wait_or_fail = fn(dead: Array[Int]) { when(zero(run(h, "patient", [dead])), returned(-1)) }
+  let waits = fn(t: Array[Int]) { equal(field(h, t, wasm_tasks.STATUS), wasm_tasks.PARKED) }
   let mut out: Array[Function] = []
 
   // unlink(place): take one place out of its line.
@@ -137,11 +148,7 @@ pub fn functions(h: Host) -> Array[Function] {
   }
   out = out.push(define([line], [], [], [choose(place(h, a, SENDS), cut(SENDERS), cut(RECEIVERS))]))
 
-  // unregister(task): give up every place.
   let mine = field(h, a, wasm_tasks.WAITS)
-  out = out.push(define([one], [], [], [
-    while_(zero(empty(mine)), flat([run(h, "unlink", [mine]), set(h, a, wasm_tasks.WAITS, place(h, mine, NEXT))])),
-  ]))
 
   // enlist(task, resource, message, index, sends): go to the end of a line.
   let added = raw_get(5)
@@ -158,107 +165,95 @@ pub fn functions(h: Host) -> Array[Function] {
     set(h, a, wasm_tasks.WAITS, added), choose(e, tail(SENDERS), tail(RECEIVERS)),
   ]))
 
-  // patient() -> 1 when the current task may wait. The root task, and one that
-  // the deadlock detector resumed, may not.
-  out = out.push(define([], [i], [(1, some)], [
-    me, lset(0),
-    when(flat([empty(field(h, a, wasm_tasks.PARENT)), field(h, a, wasm_tasks.DEAD), I32_OR]), flat([
-      mark(h, a, wasm_tasks.DEAD, 0), assign(h, wasm_tasks.PROBLEM, i32c(wasm_tasks.DEADLOCK)), i32c(0), RETURN,
-    ])),
+  // dead() -> whether the deadlock detector resumed the current task for the
+  // operation that asks. The next operation of the task waits afresh.
+  out = out.push(define([], [i], [(1, some)], [me, lset(0), field(h, a, wasm_tasks.DEAD), mark(h, a, wasm_tasks.DEAD, 0)]))
+
+  // patient(dead) -> 1 when the current task may wait. The root task may not.
+  out = out.push(define([i], [i], [], [
+    when(flat([empty(field(h, me, wasm_tasks.PARENT)), a, I32_OR]), flat([assign(h, wasm_tasks.PROBLEM, i32c(wasm_tasks.DEADLOCK)), i32c(0), RETURN])),
     i32c(1),
   ]))
 
-  // give(resource, message): to the receiver that waited longest.
+  // claim(channel, task) -> 1 when there is a message for `task` after the
+  // tasks before it in the line have theirs. A task without a place comes
+  // last. The tasks before it are awake afterwards.
+  let supply = raw_get(3)
+  let offer = raw_get(4)
   let first = res(h, a, RECEIVERS)
-  out = out.push(define([r, letter], [], [(1, some)], [
-    place(h, first, TASK), lset(2),
-    set(h, c, wasm_tasks.GIVEN, plus(place(h, first, INDEX), 1)), set(h, c, wasm_tasks.GIFT, b), set(h, c, wasm_tasks.FROM, a),
-    on(h, "ready", c),
+  let sender = res(h, a, SENDERS)
+  out = out.push(define([r, some], [i], [(1, line), (1, i), (1, line)], [
+    first, lset(2), res(h, a, wasm_tasks.LENGTH), lset(3), when(res(h, a, wasm_tasks.DIRECT), sender.concat(lset(4))),
+    LOOP,
+    when(flat([supply, I32_EQZ, empty(offer), I32_AND]), i32c(0).concat(RETURN)),
+    when(empty(c), i32c(1).concat(RETURN)),
+    when(flat([place(h, c, TASK), b, REF_EQ]), i32c(1).concat(RETURN)),
+    when(waits(place(h, c, TASK)), on(h, "enqueue", place(h, c, TASK))),
+    choose(supply, plus(supply, -1).concat(lset(3)), place(h, offer, AFTER).concat(lset(4))),
+    place(h, c, AFTER), lset(2), br(0), END, UNREACHABLE,
   ]))
 
-  // nudge(resource): let the first sender try again if it would succeed. It
-  // keeps its place, so a later sender cannot overtake it.
-  let sender = res(h, a, SENDERS)
-  let waits = fn(t: Array[Int]) { equal(field(h, t, wasm_tasks.STATUS), wasm_tasks.PARKED) }
+  // nudge(channel): wake the receivers that have a claim, and the first sender
+  // if it would succeed.
   out = out.push(define([r], [], [], [
-    when(empty(sender), RETURN),
-    when(zero(waits(place(h, sender, TASK))), RETURN),
-    when(flat([zero(empty(first)), room(h, a, part(h, place(h, sender, MESSAGE), SIZE)), I32_OR]), on(h, "enqueue", place(h, sender, TASK))),
+    run(h, "claim", [a, nil(wasm_tasks.task(h))]), DROP,
+    when(flat([empty(sender), res(h, a, wasm_tasks.DIRECT), I32_OR]), RETURN),
+    when(both(waits(place(h, sender, TASK)), room(h, a, part(h, place(h, sender, MESSAGE), SIZE))), on(h, "enqueue", place(h, sender, TASK))),
+  ]))
+
+  // leave(task): give up every place, and with it the claims of the task.
+  let was = raw_get(1)
+  out = out.push(define([one], [], [(1, line)], [
+    while_(zero(empty(mine)), flat([
+      mine, lset(1), run(h, "unlink", [was]), set(h, a, wasm_tasks.WAITS, place(h, was, NEXT)),
+      when(flat([place(h, was, INDEX), i32c(0), I32_LT_S, I32_EQZ]), on(h, "nudge", place(h, was, AT))),
+    ])),
   ]))
 
   // detach(task): it was cancelled and waits for nothing any more.
-  let behind = fn(m: Array[Int]) { part(h, m, BEHIND) }
-  out = out.push(define([one], [], [(1, maybe), (2, letter), (1, i)], [
-    when(zero(empty(mine)), flat([
-      place(h, mine, AT), lset(1), place(h, mine, SENDS), lset(4), on(h, "unregister", a),
-      when(e, run(h, "nudge", [b, AS_NON_NULL])),
-    ])),
-    field(h, a, wasm_tasks.GIFT), lset(2),
-    when(zero(empty(c)), flat([
-      field(h, a, wasm_tasks.FROM), lset(1),
-      set(h, a, wasm_tasks.GIFT, nil(wasm_tasks.message(h))), set(h, a, wasm_tasks.FROM, nil(wasm_tasks.channel(h))),
-      choose(zero(empty(res(h, b, RECEIVERS))), run(h, "give", [b, AS_NON_NULL, c]), flat([
-        res(h, b, wasm_tasks.RETURNED), lset(3),
-        choose(empty(d), keep(h, b, wasm_tasks.RETURNED, c), flat([
-          while_(zero(empty(behind(d))), behind(d).concat(lset(3))), d, c, store(wasm_tasks.message(h), BEHIND),
-        ])),
-      ])),
-    ])),
-    mark(h, a, wasm_tasks.GIVEN, 0),
-  ]))
+  out = out.push(define([one], [], [], [on(h, "leave", a), mark(h, a, wasm_tasks.GIVEN, 0)]))
 
   // notify(resource): every waiter tries again, in the order it came.
   let rouse = fn(first: Int) {
     let at = res(h, a, first)
     while_(zero(empty(at)), flat([
-      place(h, at, TASK), lset(1), on(h, "unregister", b), when(waits(b), on(h, "enqueue", b)),
+      place(h, at, TASK), lset(1), on(h, "leave", b), when(waits(b), on(h, "enqueue", b)),
     ]))
   }
   out = out.push(define([r], [], [(1, some)], [rouse(RECEIVERS), rouse(SENDERS)]))
 
-  // take(resource) -> 1 with the oldest message as the payload, 2 when the
-  // channel is closed and empty, or 0
+  // take(channel): the oldest message as the payload. There is one, in the
+  // queue or, without a queue, with the first sender.
   let queued = fn(x: Array[Int], offset: Array[Int]) { slot(h, x, offset).concat(array_get(wasm_tasks.slots(h))) }
   let deliver = fn(m: Array[Int]) { assign(h, wasm_tasks.PAYLOAD, part(h, m, VALUE)) }
-  out = out.push(define([r], [i], [(1, letter)], [
-    res(h, a, wasm_tasks.RETURNED), lset(1),
-    when(zero(empty(b)), flat([
-      keep(h, a, wasm_tasks.RETURNED, behind(b)), b, nil(wasm_tasks.message(h)), store(wasm_tasks.message(h), BEHIND), deliver(b), i32c(1), RETURN,
-    ])),
+  out = out.push(define([r], [], [(1, letter), (1, some)], [
     when(res(h, a, wasm_tasks.LENGTH), flat([
-      queued(a, i32c(0)), lset(1), deliver(b), drop_first(h, a, part(h, b, SIZE)), run(h, "nudge", [a]), i32c(1), RETURN,
+      queued(a, i32c(0)), lset(1), deliver(b), drop_first(h, a, part(h, b, SIZE)), run(h, "nudge", [a]), RETURN,
     ])),
-    res(h, a, wasm_tasks.OPEN), IF_I32, i32c(0), ELSE, i32c(2), END,
+    place(h, sender, TASK), lset(2), deliver(place(h, sender, MESSAGE)), mark(h, c, wasm_tasks.GIVEN, 1), on(h, "leave", c),
+    when(waits(c), on(h, "enqueue", c)),
   ]))
 
-  // collect() -> 0, or 1 + the index of the channel whose message was given to
-  // the current task while it waited, with the message as the payload
-  out = out.push(define([], [i], [(1, some), (1, i)], [
-    me, lset(0), field(h, a, wasm_tasks.GIVEN), lset(1),
-    when(b, flat([
-      deliver(field(h, a, wasm_tasks.GIFT)), mark(h, a, wasm_tasks.GIVEN, 0),
-      set(h, a, wasm_tasks.GIFT, nil(wasm_tasks.message(h))), set(h, a, wasm_tasks.FROM, nil(wasm_tasks.channel(h))),
-    ])),
-    b,
+  // free(channel) -> 1 when a receiver waits that has no claim anywhere
+  out = out.push(define([r], [i], [(1, line)], [
+    first, lset(1),
+    while_(zero(empty(b)), flat([when(waits(place(h, b, TASK)), i32c(1).concat(RETURN)), place(h, b, AFTER), lset(1)])),
+    i32c(0),
   ]))
 
   // recv(channel, wait) -> 1 with the payload, 0 when closed or nothing yet
-  let direct = place(h, sender, TASK)
-  out = out.push(define([r, i], [int], [(1, i), (1, some)], [
-    when(b, when(run(h, "collect", []), returned(1))),
-    run(h, "take", [a]), lset(2), when(equal(c, 1), returned(1)),
+  let drained = fn(x: Array[Int]) { zero(flat([res(h, x, wasm_tasks.OPEN), res(h, x, wasm_tasks.LENGTH), I32_OR])) }
+  let first_attempt = empty(field(h, me, wasm_tasks.WAITS))
+  out = out.push(define([r, i], [int], [(1, i)], [
     when(b.concat(I32_EQZ), flat([
-      // A sender of an unbuffered channel hands over its message here, as
-      // this task does not wait for it.
-      when(both(flat([full(h, a), I32_EQZ, zero(empty(sender)), I32_AND]), empty(first)), flat([
-        direct, lset(3), deliver(place(h, sender, MESSAGE)), mark(h, d, wasm_tasks.GIVEN, 1), on(h, "unregister", d),
-        when(waits(d), on(h, "enqueue", d)), returned(1),
-      ])),
-      when(c, bad(wasm_tasks.CLOSED)), returned(0),
+      when(flat([res(h, a, wasm_tasks.LENGTH), res(h, a, wasm_tasks.DIRECT), zero(empty(sender)), I32_AND, I32_OR]), flat([run(h, "take", [a]), returned(1)])),
+      when(drained(a), bad(wasm_tasks.CLOSED)), returned(0),
     ])),
-    when(c, returned(0)),
-    wait_or_fail,
-    run(h, "enlist", [me, a, nil(wasm_tasks.message(h)), i32c(0), i32c(0)]), run(h, "nudge", [a]), i64c(-2),
+    run(h, "dead", []), lset(2),
+    when(run(h, "claim", [a, me]), flat([run(h, "take", [a]), on(h, "leave", me), returned(1)])),
+    when(drained(a), returned(0)),
+    wait_or_fail(c),
+    when(first_attempt, run(h, "enlist", [me, a, nil(wasm_tasks.message(h)), i32c(0), i32c(0)])), i64c(-2),
   ]))
 
   // select(channels, start) -> like recv, with the index as the number. The
@@ -271,37 +266,47 @@ pub fn functions(h: Host) -> Array[Function] {
   let size = count.push(0xad)
   out = out.push(define([Val.Ref(false, wasm_tasks.channels(h)), int], [int], [(3, i)], [
     when(flat([count, i32c(1), I32_SUB, i32c(31), I32_GT_U]), bad(wasm_tasks.CHANNELS)),
-    run(h, "collect", []), ltee(4), IF, number(plus(e, -1)), returned(1), END,
+    run(h, "dead", []), lset(4),
     b, size, I64_REM_S, size, I64_ADD, size, I64_REM_S, I32_WRAP, lset(2),
     each(flat([
-      run(h, "take", [chosen_channel]), ltee(4), IF, number(chosen), equal(e, 1), [0xad], RETURN, END,
+      when(run(h, "claim", [chosen_channel, me]), flat([run(h, "take", [chosen_channel]), on(h, "leave", me), number(chosen), returned(1)])),
+      when(drained(chosen_channel), flat([on(h, "leave", me), number(chosen), returned(0)])),
     ])),
-    wait_or_fail,
-    each(flat([run(h, "enlist", [me, chosen_channel, nil(wasm_tasks.message(h)), chosen, i32c(0)]), run(h, "nudge", [chosen_channel])])),
+    wait_or_fail(e),
+    when(first_attempt, each(run(h, "enlist", [me, chosen_channel, nil(wasm_tasks.message(h)), chosen, i32c(0)]))),
     i64c(-2),
   ]))
 
   // send(channel, message, wait) -> 1 sent, 0 no room, -2 blocked, -1 error
   let bytes = part(h, b, SIZE)
-  let receivers = zero(empty(first))
+  let waited = field(h, d, wasm_tasks.WAITS)
+  let line_up = when(empty(waited), run(h, "enlist", [d, AS_NON_NULL, a, b, i32c(0), i32c(1)]))
   // Only `try_send` passes the senders that wait.
   let overtakes = flat([c, zero(empty(sender)), I32_AND, IF_I32, zero(flat([place(h, sender, TASK), d, REF_EQ])), ELSE, i32c(0), END])
   let sound = when(flat([bytes, i32c(-1), I32_EQ]), bad(wasm_tasks.OPAQUE))
-  out = out.push(define([r, sent, i], [int], [(1, some), (1, i)], [
+  let vacant = flat([
+    res(h, a, wasm_tasks.DIRECT), IF_I32, zero(res(h, a, wasm_tasks.LENGTH)), run(h, "free", [a]), I32_AND, ELSE, room(h, a, bytes), zero(overtakes), I32_AND, END,
+  ])
+  out = out.push(define([r, sent, i], [int], [(1, some), (2, i)], [
     me, lset(3),
-    when(c, when(field(h, d, wasm_tasks.GIVEN), mark(h, d, wasm_tasks.GIVEN, 0).concat(returned(1)))),
+    when(c, flat([
+      run(h, "dead", []), lset(5),
+      when(field(h, d, wasm_tasks.GIVEN), mark(h, d, wasm_tasks.GIVEN, 0).concat(returned(1))),
+    ])),
     sound, when(flat([bytes, i32c(LIMIT), I32_GT_U]), bad(wasm_tasks.TOO_LARGE)),
     when(zero(res(h, a, wasm_tasks.OPEN)), bad(wasm_tasks.CLOSED)),
-    when(both(flat([receivers, room(h, a, bytes), I32_OR]), zero(overtakes)), flat([
+    when(both(c, res(h, a, wasm_tasks.DIRECT)), flat([
+      when(empty(waited), flat([run(h, "accept", [a, b]), ltee(4), IF, fail(h, e), END])),
+      wait_or_fail(raw_get(5)), line_up, run(h, "nudge", [a]), returned(-2),
+    ])),
+    when(vacant, flat([
       run(h, "accept", [a, b]), lset(4),
-      when(e.concat(I32_EQZ), choose(receivers, run(h, "give", [a, b]), push(h, a, b))),
-      on(h, "unregister", d), run(h, "nudge", [a]),
+      when(e.concat(I32_EQZ), push(h, a, b)),
+      on(h, "leave", d), run(h, "nudge", [a]),
       when(e, fail(h, e)), returned(1),
     ])),
     when(c.concat(I32_EQZ), returned(0)),
-    wait_or_fail,
-    when(empty(field(h, d, wasm_tasks.WAITS)), run(h, "enlist", [d, AS_NON_NULL, a, b, i32c(0), i32c(1)])),
-    i64c(-2),
+    wait_or_fail(raw_get(5)), line_up, i64c(-2),
   ]))
 
   // close(resource): receivers still get what was sent before.
@@ -323,7 +328,7 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // pack(value) -> message, from what was measured
   out = out.push(define([Val.AnyStruct], [sent], [], [
-    a, global(h, wasm_tasks.REFUSED), IF_I32, i32c(-1), ELSE, cost, END, edges, nil(wasm_tasks.message(h)), struct_new(wasm_tasks.message(h)),
+    a, global(h, wasm_tasks.REFUSED), IF_I32, i32c(-1), ELSE, cost, END, edges, struct_new(wasm_tasks.message(h)),
     assign(h, wasm_tasks.COST, i32c(0)), assign(h, wasm_tasks.REFUSED, i32c(0)), assign(h, wasm_tasks.EDGES, nil(wasm_tasks.edge(h))),
   ]))
 
@@ -338,7 +343,7 @@ pub fn functions(h: Host) -> Array[Function] {
     part(h, d, HOLDS), lset(5),
     while_(zero(empty(hop)), flat([
       run(h, "height", [link(hop, TO), AS_NON_NULL, b, plus(c, 1)]), lset(7),
-      when(flat([below, i32c(0), [0x48]]), below.concat(RETURN)),
+      when(flat([below, i32c(0), I32_LT_S]), below.concat(RETURN)),
       flat([below, link(hop, WEIGHT), I32_ADD, lset(7)]),
       when(flat([below, best, I32_GT_U]), below.concat(lset(6))),
       link(hop, MORE), lset(5),
@@ -349,8 +354,6 @@ pub fn functions(h: Host) -> Array[Function] {
     when(flat([c, i32c(LEVELS), I32_GT_U]), i32c(-wasm_tasks.TOO_DEEP).concat(RETURN)),
     when(flat([height(wasm_tasks.SEEN), global(h, wasm_tasks.EPOCH), I32_EQ]), height(wasm_tasks.HEIGHT).concat(RETURN)),
     while_(flat([e, height(wasm_tasks.LENGTH), I32_LT_U]), flat([queued(a, e), lset(3), through, plus(e, 1), lset(4)])),
-    height(wasm_tasks.RETURNED), lset(3),
-    while_(zero(empty(d)), flat([through, behind(d), lset(3)])),
     height(wasm_tasks.HELD_VALUE), lset(3), when(zero(empty(d)), through),
     keep(h, a, wasm_tasks.SEEN, global(h, wasm_tasks.EPOCH)), keep(h, a, wasm_tasks.HEIGHT, best), best,
   ]))
@@ -365,7 +368,7 @@ pub fn functions(h: Host) -> Array[Function] {
     assign(h, wasm_tasks.EPOCH, plus(global(h, wasm_tasks.EPOCH), 1)),
     while_(zero(empty(c)), flat([
       run(h, "height", [link(c, TO), AS_NON_NULL, a, i32c(1)]), lset(3),
-      when(flat([d, i32c(0), [0x48]]), flat([i32c(0), d, I32_SUB, RETURN])),
+      when(flat([d, i32c(0), I32_LT_S]), flat([i32c(0), d, I32_SUB, RETURN])),
       when(flat([d, link(c, WEIGHT), I32_ADD, i32c(DEPTH), I32_GT_U]), i32c(wasm_tasks.TOO_DEEP).concat(RETURN)),
       link(c, MORE), lset(2),
     ])),
@@ -378,17 +381,18 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // channel(capacity) -> status, with the channel as the payload
   let ring = fn(n: Array[Int]) { n.concat(array_new_default(wasm_tasks.slots(h))) }
+  let none = i32c(0)
   let outside = fn(low: Int) { flat([a, i64c(low), I64_LT_S, a, i64c(MOST), I64_GT_S, I32_OR]) }
   out = out.push(define([int], [int], [], [
     when(outside(0), bad(wasm_tasks.CAPACITY)),
-    assign(h, wasm_tasks.PAYLOAD, fresh(h, ring(a.concat(I32_WRAP)), i32c(0))), i64c(0),
+    assign(h, wasm_tasks.PAYLOAD, fresh(h, ring(flat([a, I32_WRAP, a, [0x50], I32_ADD])), none, a.push(0x50))), i64c(0),
   ]))
 
   // topic(capacity, first) -> status, with a `Watch` when it has a first value
   out = out.push(define([int, letter], [int], [(1, maybe), (1, i)], [
     when(flat([a, i64c(1), I64_LT_S]), bad(wasm_tasks.NOT_POSITIVE)),
     when(outside(1), bad(wasm_tasks.CAPACITY)),
-    fresh(h, ring(a.concat(I32_WRAP)), i32c(0)), lset(2),
+    fresh(h, ring(a.concat(I32_WRAP)), none, none), lset(2),
     when(zero(empty(b)), flat([
       run(h, "accept", [c, AS_NON_NULL, b, AS_NON_NULL]), lset(3), when(d, fail(h, d)), push(h, c, b),
     ])),
@@ -401,6 +405,7 @@ pub fn functions(h: Host) -> Array[Function] {
   let version = res(h, a, wasm_tasks.VERSION)
   out = out.push(define([r, sent, i], [int], [(1, i)], [
     sound, when(zero(res(h, a, wasm_tasks.OPEN)), fail(h, reason)),
+    when(flat([version, i64c(9223372036854775807), I64_EQ]), bad(wasm_tasks.EXHAUSTED)),
     run(h, "accept", [a, b]), lset(3), when(d, fail(h, d)),
     while_(zero(room(h, a, bytes)), drop_first(h, a, part(h, queued(a, i32c(0)), SIZE))),
     push(h, a, b), keep(h, a, wasm_tasks.VERSION, flat([version, i64c(1), I64_ADD])),
@@ -409,11 +414,11 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // watch(topic, seen) -> 1 with the version and the value of a newer state,
   // 0 when closed
-  out = out.push(define([r, int], [int], [], [
-    assign(h, wasm_tasks.NUMBER, version),
+  out = out.push(define([r, int], [int], [(1, i)], [
+    run(h, "dead", []), lset(2), assign(h, wasm_tasks.NUMBER, version),
     when(flat([version, b, I64_GT_S]), deliver(queued(a, i32c(0))).concat(returned(1))),
     when(zero(res(h, a, wasm_tasks.OPEN)), returned(0)),
-    wait_or_fail, run(h, "enlist", [me, a, nil(wasm_tasks.message(h)), i32c(0), i32c(0)]), i64c(-2),
+    wait_or_fail(c), run(h, "enlist", [me, a, nil(wasm_tasks.message(h)), i32c(-1), i32c(0)]), i64c(-2),
   ]))
 
   // subscribe(topic): the payload is a subscription that starts now.
@@ -429,7 +434,8 @@ pub fn functions(h: Host) -> Array[Function] {
   let missed = raw_get(3)
   let oldest = flat([topic(wasm_tasks.VERSION), topic(wasm_tasks.LENGTH), [0xad], I64_SUB])
   let move_to = fn(n: Array[Int]) { flat([a, n, store(wasm_tasks.receiver(h), CURSOR)]) }
-  out = out.push(define([Val.Ref(false, wasm_tasks.receiver(h)), i], [int], [(1, maybe), (1, int)], [
+  out = out.push(define([Val.Ref(false, wasm_tasks.receiver(h)), i], [int], [(1, maybe), (1, int), (1, i)], [
+    when(b, run(h, "dead", []).concat(lset(4))),
     a, read(wasm_tasks.receiver(h), 0), lset(2),
     oldest, cursor, I64_SUB, lset(3),
     when(flat([missed, i64c(0), I64_GT_S]), flat([assign(h, wasm_tasks.NUMBER, missed), move_to(oldest), returned(1)])),
@@ -438,18 +444,18 @@ pub fn functions(h: Host) -> Array[Function] {
     ])),
     when(zero(topic(wasm_tasks.OPEN)), returned(2)),
     when(b.concat(I32_EQZ), returned(3)),
-    wait_or_fail, run(h, "enlist", [me, c, AS_NON_NULL, nil(wasm_tasks.message(h)), i32c(0), i32c(0)]), i64c(-2),
+    wait_or_fail(e), run(h, "enlist", [me, c, AS_NON_NULL, nil(wasm_tasks.message(h)), i32c(-1), i32c(0)]), i64c(-2),
   ]))
 
   // gate(permits) -> status, with a lock as the payload
   out = out.push(define([int], [int], [], [
     when(outside(1), bad(wasm_tasks.CAPACITY)),
-    assign(h, wasm_tasks.PAYLOAD, fresh(h, nil(wasm_tasks.slots(h)), a.concat(I32_WRAP))), i64c(0),
+    assign(h, wasm_tasks.PAYLOAD, fresh(h, nil(wasm_tasks.slots(h)), a.concat(I32_WRAP), none)), i64c(0),
   ]))
 
   // hold(message) -> status, with a `Mutex[T]` as the payload
   out = out.push(define([sent], [int], [(1, maybe)], [
-    fresh(h, nil(wasm_tasks.slots(h)), i32c(1)), lset(1),
+    fresh(h, nil(wasm_tasks.slots(h)), i32c(1), none), lset(1),
     run(h, "store", [b, AS_NON_NULL, a]), I32_WRAP, IF, i64c(-1), RETURN, END,
     assign(h, wasm_tasks.PAYLOAD, b), i64c(0),
   ]))

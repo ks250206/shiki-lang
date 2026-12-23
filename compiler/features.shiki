@@ -92,6 +92,10 @@ pub fn portable(language: Language) -> Features {
   }
 }
 
+// Everything that lowers without the Native host, to look at the types of a
+// program that a target refuses.
+pub fn complete() -> Features { portable(language(true)) }
+
 pub fn none() -> Features { portable(language(false)) }
 
 // wasm-gc, wasip1 and wasip2. The follow-up issues above turn fields on here.

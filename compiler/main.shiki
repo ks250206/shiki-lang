@@ -43,6 +43,7 @@ module main
 
 import lsp
 import cli
+import hir
 import lexer
 import link
 import verify
@@ -142,7 +143,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     } else {
       let mut result = component.generate(checked, parts[0])
       if let Err(d) = result {
-        if cli.needs_prelude(d) {
+        if hir.needs_prelude(d) {
           let c = check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE))).map_err(fn(e) { e.message })?
           result = component.generate(c, parts[0])
         }
@@ -182,7 +183,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     let mut result = emit_snapshot(args, sources, files)
     if let Err(d) = result {
-      if prelude != "" && cli.needs_prelude(d) {
+      if prelude != "" && hir.needs_prelude(d) {
         let lib = ("<prelude>", prelude)
         result = emit_snapshot(args, sources.push(lib), files.push(lib))
       }
@@ -212,7 +213,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     let select = fn(all: Array[(String, String)]) { if wasi { wasmgc.wasi_selected(all, chosen) } else { lower.selected_sources(all, chosen) } }
     let mut result = select(sources)
     if let Err(d) = result {
-      if cli.needs_prelude(d) { result = select(sources.push(("<prelude>", await cli.full_prelude()?))) }
+      if hir.needs_prelude(d) { result = select(sources.push(("<prelude>", await cli.full_prelude()?))) }
     }
     match result {
       Ok(p) => print(if stage.starts_with("lower") { dump.core(p) } else { wasmgc.describe_core(p, wasi) }),
@@ -230,7 +231,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       files = files.push(extra)
     }
     match wasmgc.generate_wasi(sources, files, files, "") {
-      Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
+      Err(d) if hir.needs_prelude(d) && args.get(2) == Some("--prelude") => {
         let prelude = ("<prelude>", await cli.full_prelude()?)
         match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "") {
           Ok(bytes) => print(wasm_code.hex(bytes)),

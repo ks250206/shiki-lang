@@ -65,16 +65,12 @@ const DEPTH: Int = 32
 // What it trapped with: on WASI a `fault`, and in the JavaScript host the
 // number of one, or 0. Only a parent that fails with it reports it.
 const FAULT: Int = 33
-// What another task did for it while it waited: 1 + the index of the channel
-// that sent `GIFT`, or 1 when its own message was taken. `FROM` is the channel.
-// A task that is cancelled before it resumes hands the message back.
-pub const GIFT: Int = 34
-pub const GIVEN: Int = 35
-pub const FROM: Int = 36
+// A receiver took the message with which it waited (capacity 0).
+pub const GIVEN: Int = 34
 // The lock of its group, and whether the group holds a permit of it.
-pub const GATE: Int = 37
-const PERMIT: Int = 38
-const FIELDS: Int = 39
+pub const GATE: Int = 35
+const PERMIT: Int = 36
+const FIELDS: Int = 37
 
 const HELD: Int = 0
 const READY: Int = 1
@@ -100,7 +96,8 @@ pub const TEXTS: Array[String] = [
   "", "timeout", "negative timeout", "deadlock: every task is waiting on a channel or lock", "negative duration",
   "duration exceeds 10 seconds; raise timeout_ms in the policy", "channel closed", "expected a capacity of 1..1024",
   "message exceeds 64 KiB", "value cannot be transferred", "expected 1..32 channels", "broadcast capacity must be positive",
-  "watch closed", "broadcast closed", "atomic integer overflow", "cyclic resource ownership", "resource ownership is too deep"
+  "watch closed", "broadcast closed", "atomic integer overflow", "cyclic resource ownership", "resource ownership is too deep",
+  "sequence exhausted"
 ]
 const TIMED_OUT: Int = 1
 const NEGATIVE_TIMEOUT: Int = 2
@@ -118,6 +115,7 @@ pub const BROADCAST_CLOSED: Int = 13
 pub const OVERFLOW: Int = 14
 pub const CYCLE: Int = 15
 pub const TOO_DEEP: Int = 16
+pub const EXHAUSTED: Int = 17
 
 // Requests to the `trap` import of the JavaScript host. A poll starts without
 // a recorded trap (BEGIN) and leaves the one from before it (END). Between
@@ -168,9 +166,10 @@ pub const PERMITS: Int = 9
 // The number of messages sent so far, and of subscriptions.
 pub const VERSION: Int = 10
 pub const COUNTED: Int = 11
-// The value of a `Mutex[T]`, and messages that cancelled receivers returned.
+// The value of a `Mutex[T]`.
 pub const HELD_VALUE: Int = 12
-pub const RETURNED: Int = 13
+// Whether it is a channel of capacity 0.
+pub const DIRECT: Int = 13
 // Its height in the ownership graph as of search `SEEN`.
 pub const SEEN: Int = 14
 pub const HEIGHT: Int = 15
@@ -230,8 +229,7 @@ pub fn types(h: Host) -> Array[Int] {
       KIDS => Val.Ref(true, kids(h)),
       FIRST | LAST => Val.Ref(true, chunk(h)),
       WAITS => place,
-      GIFT => sent,
-      FROM | GATE => at,
+      GATE => at,
       _ => Val.I32,
     }
     fields = fields.push(mutable(v))
@@ -245,14 +243,15 @@ pub fn types(h: Host) -> Array[Int] {
     [0x5e], mutable(some),
     [0x5f, 2], enc_val(Val.Ref(false, h.string)), [0], mutable(Val.Ref(true, chunk(h))),
     func_type([Val.Ref(false, task(h)), Val.I64], [Val.I32]),
-    [0x5f, 16], mutable(Val.Ref(true, slots(h))), i, i, i, line, line, line, line, i, i, mutable(Val.I64), mutable(Val.I64), mutable(sent), mutable(sent), i, i,
+    [0x5f, 16], mutable(Val.Ref(true, slots(h))), i, i, i, line, line, line, line, i, i, mutable(Val.I64), mutable(Val.I64), mutable(sent), i, i, i,
     [0x5e], mutable(sent),
     // A place in a line: the task, the resource, whether it sends, the index
-    // of the channel, the message, the neighbours, the task's next place.
+    // of the channel or -1 for another resource, the message, the neighbours,
+    // the task's next place.
     [0x5f, 8], fixed(live(h)), fixed(at), fixed(Val.I32), fixed(Val.I32), fixed(sent), line, line, line,
     [0x5f, 5], mutable(Val.I32), mutable(Val.I64), mutable(Val.I64), mutable(Val.I64), mutable(Val.Ref(true, h.string)),
-    // A message: the value in a box, its bytes, the resources in it, a link.
-    [0x5f, 4], fixed(Val.AnyStruct), fixed(Val.I32), fixed(Val.Ref(true, edge(h))), mutable(sent),
+    // A message: the value in a box, its bytes, the resources in it.
+    [0x5f, 3], fixed(Val.AnyStruct), fixed(Val.I32), fixed(Val.Ref(true, edge(h))),
     [0x5f, 3], fixed(at), fixed(Val.I32), fixed(Val.Ref(true, edge(h))),
     // A subscription: the resource and the number of the next message.
     [0x5f, 2], fixed(at), mutable(Val.I64),
@@ -324,7 +323,7 @@ pub fn unlock(h: Host) -> Function {
   let first = a.concat(read(channel(h), RECEIVERS))
   define([Val.Ref(false, channel(h))], [], [(1, Val.Ref(true, task(h)))], [
     when(empty(first), flat([a, plus(a.concat(read(channel(h), PERMITS)), 1), store(channel(h), PERMITS), RETURN])),
-    first, read(waiter(h), 0), lset(1), on(h, "unregister", b), mark(h, b, PERMIT, 1), on(h, "launch", b),
+    first, read(waiter(h), 0), lset(1), on(h, "leave", b), mark(h, b, PERMIT, 1), on(h, "launch", b),
   ])
 }
 
@@ -352,8 +351,8 @@ const NAMES: Array[String] = [
 ]
 // In the order of `wasm_sync.functions`, after the ones above.
 const SYNC: Array[String] = [
-  "unlink", "unregister", "enlist", "patient", "give", "nudge", "detach", "notify", "take", "collect", "recv", "select", "send",
-  "close", "charge", "note", "pack", "height", "accept", "store", "channel", "topic", "publish", "watch", "subscribe", "listen",
+  "unlink", "enlist", "dead", "patient", "claim", "nudge", "leave", "detach", "notify", "take", "free", "recv", "select",
+  "send", "close", "charge", "note", "pack", "height", "accept", "store", "channel", "topic", "publish", "watch", "subscribe", "listen",
   "gate", "hold", "read", "guard", "unlock", "add"
 ]
 
@@ -436,7 +435,7 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // ready: append to the queue, no longer waiting for anything.
   out = out.push(define([one], [], [], [
-    sync("unregister", a), on(h, "disarm", a), on(h, "enqueue", a),
+    sync("leave", a), on(h, "disarm", a), on(h, "enqueue", a),
   ]))
 
   // disarm: take the task out of the timers.
@@ -483,7 +482,7 @@ pub fn functions(h: Host) -> Array[Function] {
       let permits = gate(PERMITS)
       when(equal(field(h, a, KIND), GUARD), choose(permits,
         flat([field(h, a, GATE), plus(permits, -1), store(channel(h), PERMITS), mark(h, a, PERMIT, 1)]),
-        run(h, "enlist", [a, AS_NON_NULL, field(h, a, GATE), AS_NON_NULL, nil(message(h)), i32c(0), i32c(0)]).concat(RETURN)))
+        run(h, "enlist", [a, AS_NON_NULL, field(h, a, GATE), AS_NON_NULL, nil(message(h)), i32c(-1), i32c(0)]).concat(RETURN)))
     } else { [] },
     when(equal(field(h, a, KIND), TIMEOUT), flat([
       when(flat([field(h, a, DEADLINE), i64c(1), I64_LT_S]), flat([
@@ -517,7 +516,7 @@ pub fn functions(h: Host) -> Array[Function] {
   // in argument order. The group ends when the last of them has unwound.
   out = out.push(define([one], [], [(2, i)], [
     when(ended(a), RETURN),
-    mark(h, a, STOPPED, 1), field(h, a, LAUNCHED), lset(1), set(h, a, LAUNCHED, size(h, a)), on(h, "disarm", a), sync("unregister", a),
+    mark(h, a, STOPPED, 1), field(h, a, LAUNCHED), lset(1), set(h, a, LAUNCHED, size(h, a)), on(h, "disarm", a), sync("leave", a),
     b, lset(2),
     while_(flat([c, size(h, a), I32_LT_U]), flat([mark(h, child(h, a, c), STATUS, DONE), plus(c, 1), lset(2)])),
     i32c(0), lset(2),
@@ -648,7 +647,7 @@ pub fn functions(h: Host) -> Array[Function] {
     assign(h, CURRENT, b), mark(h, a, DEAD, 0),
     when(flat([failed, field(h, a, CANCELLED), I32_EQZ, I32_AND]), keep), restore,
     when(flat([asked, failed, I32_OR, tag, i32c(2), I32_LT_U, I32_OR]), flat([
-      sync("unregister", a), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
+      sync("leave", a), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
     ])),
     on(h, "suspended", a),
   ]))
