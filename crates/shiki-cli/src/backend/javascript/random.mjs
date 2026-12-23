@@ -398,3 +398,6 @@ function fdlibmCos(x) {
     default: return fdlibmKernelSin(y0, y1);
   }
 }
+
+export { randomOp };
+import { array, variant } from "../wasmgc/values.mjs";

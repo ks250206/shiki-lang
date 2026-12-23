@@ -58,10 +58,6 @@ pub(super) fn normalize(text: &str, cursor: usize) -> usize {
     ident_at(text, cursor).map_or(cursor, |t| t.span.start.max(cursor.min(t.span.end - 1)))
 }
 
-pub(super) fn name_at(text: &str, cursor: usize) -> Option<Span> {
-    ident_at(text, cursor).map(|t| t.span)
-}
-
 pub(super) struct Index<'a> {
     pub loaded: &'a Loaded,
     files: &'a Sources,

@@ -73,11 +73,11 @@ The diagnostic points at the operation and names it together with the reason:
 main.shiki:2:21: error[SHK-B001]: unsupported WASI Process.run: WASI cannot start a process
 ```
 
-Three limits of the language on WASI are older than this change and are not
-host operations: `await` of a program's own async method, an async closure
-with parameters, and `String.to_lower` and `to_upper`, which `fs.glob` needs.
-Each is SHK-B001 at the expression. Use an async function for the first two,
-and `fs.walk` instead of `fs.glob`.
+Two limits of the language on WASI are older than this change and are not
+host operations: `await` of a program's own async method and an async closure
+with parameters. Each is SHK-B001 at the expression. Use an async function
+instead. `fs.glob` was a third until `String.to_lower` reached Wasm
+([ADR 0357](0357-wasm-compute-provider-policy.md), #643).
 
 wasip1 accepted a program with imports only through Stage 2. It now takes the
 package route of wasip2 with `--pipeline core`, or when it uses an operation

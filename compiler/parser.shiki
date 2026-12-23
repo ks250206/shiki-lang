@@ -1143,11 +1143,17 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
 
 fn clauses(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
   let mut nodes: Array[Node] = []
+  let mut measured = false
   let mut i = nl(p, a)
   while i < b && (p.w[i] == "invariant" || p.w[i] == "decreases") {
+    let repeated = measured && p.w[i] == "decreases"
+    measured = measured || p.w[i] == "decreases"
     let clause = pratt(p, nl(p, i + 1), b, 1, depth + 1, false)
     nodes = nodes.concat(clause.nodes)
     i = clause.pos
+    if repeated {
+      return Parsed { nodes: nodes.push(failure(p, i, "duplicate decreases")), pos: i }
+    }
     while i < b && sep(p.w[i]) { i += 1 }
   }
   Parsed { nodes, pos: i }
@@ -1208,7 +1214,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   if lexer.is_reserved(w) && !["fn", "async", "await", "match", "if", "while", "for", "loop", "break", "return", "continue", "true", "false"].contains(w) {
     return Parsed { nodes: nodes.push(failure(p, a, "expected identifier")), pos: a }
   }
-  if w == "loop" && p.w[i] != "{" && !["invariant", "decreases"].contains(p.w[nl(p, i)]) {
+  if w == "loop" && !["{", "invariant", "decreases"].contains(p.w[nl(p, i)]) {
     return Parsed { nodes: nodes.push(failure(p, i, "expected '{'")), pos: i }
   }
   if i == b && ["if", "match", "while", "!", "-", "~", "await"].contains(w) {
@@ -1302,19 +1308,21 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   } else if p.contextual_records.contains(w) && i < b && p.w[i] == "{" && nl(p, i + 1) == p.close[i] {
     special = "Record"
     i = p.close[i] + 1
-  } else if (w == "loop" || w == "comptime") && i < b && p.w[i] == "{" && p.close[i] > i {
+  } else if w == "comptime" && i < b && p.w[i] == "{" && p.close[i] > i {
     nodes = block(p, i, p.close[i], depth + 1).nodes
-    special = if w == "loop" { "Loop" } else { "Comptime" }
+    special = "Comptime"
     i = p.close[i] + 1
-  } else if w == "loop" && i < b && ["invariant", "decreases"].contains(p.w[nl(p, i)]) {
+  } else if w == "loop" {
     let spec = clauses(p, i, b, depth)
-    let open = spec.pos
-    if open >= b || p.w[open] != "{" || p.close[open] <= open {
-      return Parsed { nodes: spec.nodes.push(failure(p, open, "expected '{'")), pos: open }
+    i = spec.pos
+    if i >= b || p.w[i] != "{" {
+      return Parsed { nodes: spec.nodes.push(failure(p, i, "expected '{'")), pos: i }
     }
-    nodes = spec.nodes.concat(block(p, open, p.close[open], depth + 1).nodes)
-    special = "Loop"
-    i = p.close[open] + 1
+    if p.close[i] > i {
+      nodes = spec.nodes.concat(block(p, i, p.close[i], depth + 1).nodes)
+      special = "Loop"
+      i = p.close[i] + 1
+    }
   } else if w == "break" || w == "return" || w == "continue" {
     if w != "return" && i < b && p.ts[i].kind == Kind.Label { i += 1 }
     if w != "continue" && i < b && !sep(p.w[i]) && ![")", "]", "}"].contains(p.w[i]) {
@@ -1423,7 +1431,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     let spec = clauses(p, cond.pos, b, depth)
     let open = spec.pos
     if open >= b || p.w[open] != "{" {
-      return Parsed { nodes: cond.nodes.push(failure(p, open, "expected '{'")), pos: open }
+      return Parsed { nodes: cond.nodes.concat(spec.nodes).push(failure(p, open, "expected '{'")), pos: open }
     }
     if open < b && p.w[open] == "{" && p.close[open] > open && p.close[open] < b {
       let stop = p.close[open]
@@ -3627,6 +3635,37 @@ fn literal(l: Lexed, p: Input, i: Int) -> Result[lexer.Literal, Diagnostic] {
 }
 
 // Keep built-in paths in sync with qualified_name_in in crates/shiki-syntax/src/parser.rs.
+// ADR 0291. The namespaces that stand for a standard module.
+pub fn implicit_modules() -> Array[(String, String)] { [("WebFormat", "std.webformat"), ("Ident", "std.ident")] }
+
+fn implicit_name(name: String) -> Bool { name == "WebFormat" || name == "Ident" }
+
+// Whether a parameter named like the namespace at token `a` hides it there. A
+// `let` hides it from the next statement to the end of its block.
+fn shadows(p: Input, a: Int) -> Bool {
+  if !implicit_name(p.w[a]) {
+    return false
+  }
+  if p.locals.contains(p.w[a]) {
+    return true
+  }
+  for i in 0..<a {
+    // A closure around the use: `fn`, its parameters, its result and effects.
+    if p.w[i] != "fn" || p.w[i + 1] != "(" || p.close[i + 1] >= a { continue }
+    let mut open = p.close[i + 1] + 1
+    while open < a && (p.w[open] != "{" || p.w[open - 1] == "effects") { open = p.close[open] + 1 }
+    if open >= a || p.close[open] < a { continue }
+    let mut j = i + 2
+    while j < p.close[i + 1] {
+      if p.w[j] == p.w[a] {
+        return true
+      }
+      j = until(p, j, p.close[i + 1], [","]) + 1
+    }
+  }
+  false
+}
+
 fn qualified(p: Input, a: Int, b: Int) -> Name {
   let mut n = name(p, a)
   if n.text == "." && a + 1 < b {
@@ -3659,7 +3698,7 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
     let label = if p.shared.contains(member) && unqualified { scoped } else { member }
     let subscription = signatures.subscription(owner, member) && (!p.declared.contains(owner) || member == "new" || member == "subscribe") && !p.statics.contains(scoped)
     let builtin_owner = ["Map", "Set", "SortedMap", "SortedSet", "Deque", "EnumMap", "EnumSet", "Array", "Char", "Int", "F64", "Soa", "BinaryHeap", "Csv", "Json", "Toml", "Yaml", "Io", "Udp", "Task", "Serial", "Tcp", "Http", "WebSocket", "Rpc", "EventStore", "Sql", "Db", "Cli", "Process", "Fs", "Clock", "Calendar", "Raster", "C", "Wit", "Ai", "Channel", "Gc", "Mutex", "Semaphore", "Atomic", "Cell", "Dns", "Smtp", "Sys", "Signal", "Https", "Http2", "Http3", "Env", "Uuid", "Random", "Crypto", "Bytes", "Compress", "WebFormat", "Hash", "Digest", "Ident", "Regex", "Safetensors", "SciFormat", "Linear", "Cnn", "Eis", "BigInt", "BigFloat", "Decimal", "Rational", "Interval", "Plot", "WebRtc", "Console"].contains(owner)
-    let builtin = unqualified && !user && !p.statics.contains(scoped) && (subscription || (owner == "Simd" && !p.declared.contains(owner)) || builtin_owner)
+    let builtin = unqualified && !user && !p.statics.contains(scoped) && (subscription || (owner == "Simd" && !p.declared.contains(owner)) || builtin_owner && !(implicit_name(owner) && p.declared.contains(owner)))
     if p.const_names.contains(owner) || member == "zero" && (owner == "Int" || owner == "F64") {
       return n
     }
@@ -3986,7 +4025,8 @@ fn chain_expr(p: Input, a: Int, n: Node, ids: Array[Int], previous: Array[Expr])
   if j >= ids.len() {
     return arena
   }
-  let yes = ids[j]
+  let yes = if repeated { ids[ids.len() - 1] } else { ids[j] }
+  let contract = if repeated { ids[j..<ids.len() - 1] } else { [] }
   let has_else = !repeated && j + 1 < ids.len()
   let keyword = name(p, a).span
   let extent = Span { start: n.start, end: n.span_end }
@@ -4045,7 +4085,7 @@ fn chain_expr(p: Input, a: Int, n: Node, ids: Array[Int], previous: Array[Expr])
   if repeated {
     arena[success] = Expr { span: Span { start: fallback.span.start, end: n.span_end }, ..arena[success] }
     arena = arena.push(Expr { span: keyword, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(true))), children: [] })
-    arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.While(loop_spec(p, a, index(p, n.end)))), children: [arena.len() - 1, success] })
+    arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.While(loop_spec(p, a, index(p, n.end)))), children: [arena.len() - 1].concat(contract).push(success) })
   } else if has_else && binding >= 0 {
     let no = ids[j + 1]
     let other = arena.len()
@@ -4054,6 +4094,20 @@ fn chain_expr(p: Input, a: Int, n: Node, ids: Array[Int], previous: Array[Expr])
     arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Match(arms)), children: [success, binding, yes, other, no] })
   } else { arena[success] = Expr { span: extent, ..arena[success] } }
   arena
+}
+
+// The text of a loop has its contract in any order. Its node has the
+// invariants before the measure, and the body last.
+fn measure_last(p: Input, arena: Array[Expr], children: Array[Int]) -> Array[Int] {
+  let body = children.len() - 1
+  for i in 0..<body {
+    let mut before = index(p, arena[children[i]].span.start) - 1
+    while before > 0 && p.w[before] == "\n" { before -= 1 }
+    if before > 0 && p.w[before] == "decreases" {
+      return children[0..<i].concat(children[i + 1..<body]).push(children[i]).push(children[body])
+    }
+  }
+  children
 }
 
 fn point(at: Int) -> Span { Span { start: at, end: at } }
@@ -4273,7 +4327,7 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     while first > 0 && arena[roots[first - 1]].span.start >= n.start { first -= 1 }
     let mut children = roots[first..<roots.len()]
     if (n.tag == "IfChain" || n.tag == "WhileChain") && children.len() >= 3 {
-      arena = chain_expr(p, a, n, children, arena)
+      arena = chain_expr(p, a, n, measure_last(p, arena, children), arena)
       roots = roots[0..<first].push(arena.len() - 1)
       continue
     }
@@ -4316,19 +4370,21 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         }
       }
     }
-    match kind {
-      Syntax.Pat(Pattern.Bind(key)) if p.aliases.contains(key.text) => {
-        let mut open = a
-        while open > 0 && (p.w[open] != "{" || p.close[open] < a) { open -= 1 }
-        shadowed_until = shadowed_until.insert(key.text, p.close[open])
-      },
-      _ => (),
+    let bound = match kind {
+      Syntax.Pat(Pattern.Bind(key)) if p.aliases.contains(key.text) => key.text,
+      Syntax.Stmt(Statement.Let(key, _, _)) if p.aliases.contains(key.text) || implicit_name(key.text) => key.text,
+      _ => "",
+    }
+    if bound != "" {
+      let mut open = a
+      while open > 0 && (p.w[open] != "{" || p.close[open] < a) { open -= 1 }
+      shadowed_until = shadowed_until.insert(bound, p.close[open])
     }
     if n.kind == "Statement" && p.w[a] == "let" && p.w[a + 1] == "format" { local_format = true }
     if n.kind == "Expression" && (n.tag.starts_with("Method ") || n.tag.starts_with("Field ")) && !children.is_empty() {
       let receiver = arena[children[0]]
       let path = qualified(p, a, b)
-      let shadowed = shadowed_until.get(p.w[a]).unwrap_or(0) > a
+      let shadowed = shadowed_until.get(p.w[a]).unwrap_or(0) > a || shadows(p, a)
       if !shadowed && path.span.end > receiver.span.end {
         let call = n.tag.starts_with("Method ")
         kind = Syntax.Expr(if call { ExprKind.Call(path) } else { ExprKind.Var(path) })
@@ -4680,6 +4736,7 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       children = [arena.len() - 1]
       kind = Syntax.Expr(ExprKind.Block)
     }
+    if ["While", "For", "Loop"].contains(n.tag) { children = measure_last(p, arena, children) }
     if n.tag == "Loop" {
       children = [arena.len()].concat(children)
       arena = arena.push(Expr { span: name(p, if p.ts[a].kind == Kind.Label { a + 2 } else { a }).span, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(true))), children: [] })
@@ -5018,9 +5075,13 @@ fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
   shared
 }
 
-pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_with(source, []) }
+
+// `implicit` lists imports that the text does not write: (alias, path).
+pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
   let l = lexer.lex(source)
-  let initial = prepare(l)
+  let mut initial = prepare(l)
+  for (alias, _) in implicit { initial = Input { aliases: initial.aliases.insert(alias), ..initial } }
   let tree = checked(inspect_input(l, initial))?
   let shared = shared_tags(initial, tree.nodes)
   let mut p = Input { concrete: false, shared, ..initial }
@@ -5357,6 +5418,9 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
   for s in structs { declared = declared.push(s.name.text) }
   for e in enums { declared = declared.push(e.name.text) }
   for a in aliases { declared = declared.push(a.name.text) }
+  for (alias, path) in implicit {
+    imports = imports.push(ast.Import { path, alias: Name { text: alias, span: Span { start: 0, end: 0 } }, names: [], visibility: Visibility.Private })
+  }
   let layouts = layout.expand(declared, structs, arena, p.ts)?
   arena = layouts.arena
   functions = functions.concat(layouts.functions)

@@ -70,7 +70,7 @@ fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: A
     }
     return wasmgc.generate_wasi(sources, files, files, "", fault)
   }
-  testing.wasi_bench(sources, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
+  testing.wasi_bench(check.check_package(sources)?, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
 }
 
 // The process that sent a snapshot reads this back (`emitter_error` in
@@ -216,8 +216,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     let mut result = emit_snapshot(args, sources, files, fault)
     if let Err(d) = result {
-      if prelude != "" && cli.needs_prelude(d) {
-        let lib = ("<prelude>", prelude + "\n" + lower.FORMAT_PRELUDE)
+      if prelude != "" && cli.needs_wasm_prelude(d) {
+        let lib = cli.wasm_library((prelude + "\n" + lower.FORMAT_PRELUDE, ""), sources, args.get(2) != Some("--gc"), true)
         result = emit_snapshot(args, sources.push(lib), files.push(lib), fault)
       }
     }
@@ -248,7 +248,9 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     let select = fn(all: Array[(String, String)]) { if wasi { wasmgc.wasi_selected(all, chosen) } else { lower.selected_sources(all, chosen) } }
     let mut result = select(sources)
     if let Err(d) = result {
-      if cli.needs_prelude(d) { result = select(sources.push(("<prelude>", await cli.full_prelude()?))) }
+      if wasi {
+        if cli.needs_wasm_prelude(d) { result = select(sources.push(cli.wasm_library((await cli.full_prelude()?, ""), sources, wasi, true))) }
+      } else if cli.needs_prelude(d) { result = select(sources.push(("<prelude>", await cli.full_prelude()?))) }
     }
     match result {
       Ok(p) => print(if stage.starts_with("lower") { dump.core(p) } else { wasmgc.describe_core(p, wasi) }),
@@ -266,8 +268,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       files = files.push(extra)
     }
     match wasmgc.generate_wasi(sources, files, files, "", fault) {
-      Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
-        let prelude = ("<prelude>", await cli.full_prelude()?)
+      Err(d) if cli.needs_wasm_prelude(d) && args.get(2) == Some("--prelude") => {
+        let prelude = cli.wasm_library((await cli.full_prelude()?, ""), sources, true, true)
         match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "", fault) {
           Ok(bytes) => print(wasmgc.hex(bytes)),
           Err(e) => return await refuse(e),

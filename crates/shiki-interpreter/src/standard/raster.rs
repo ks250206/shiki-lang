@@ -6,11 +6,7 @@ use image::{ImageFormat, ImageReader, Limits, RgbImage, imageops};
 use shiki_syntax::{Span, TUPLE};
 use std::io::Cursor;
 
-const PIXEL_LIMIT: u32 = if cfg!(target_family = "wasm") {
-    4096
-} else {
-    65_536
-};
+const PIXEL_LIMIT: u32 = if super::PLAYGROUND { 4096 } else { 65_536 };
 
 fn dimension(v: &V) -> Data<u32> {
     v.integer()

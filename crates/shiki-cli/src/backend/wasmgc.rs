@@ -3,6 +3,7 @@ use super::{
     ABI_VERSION, Command, Diagnostic, Digest, Fallible, Path, Sha256, Span, err, fs, json,
     output_error, output_parent,
 };
+use shiki_compiler::compiler_host::compute;
 use shiki_compiler::compiler_host::sites::{Site, nearest, position};
 use std::io::Write;
 
@@ -98,6 +99,8 @@ pub fn portable_host() -> String {
     out.push_str(&inline_esm_helper(include_str!("wasmgc/regex.mjs")));
     out.push('\n');
     out.push_str(&inline_esm_helper(include_str!("wasmgc/crypto.mjs")));
+    out.push('\n');
+    out.push_str(&inline_esm_helper(&compute::module()));
     out.push('\n');
     out.push_str(&strip_relative_imports(include_str!("wasmgc/host.mjs")));
     out

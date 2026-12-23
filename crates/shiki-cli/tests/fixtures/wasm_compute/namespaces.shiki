@@ -1,0 +1,32 @@
+// `WebFormat` and `Ident` without an import (ADR 0291). A local variable of
+// that name hides the namespace in its own scope and nowhere else.
+struct R { decode: Int }
+
+fn hidden(x: Int) -> Int {
+  let WebFormat = R { decode: x }
+  let k = fn(y: Int) {
+    let Ident = R { decode: y }
+    Ident.decode
+  }
+  fn inner(Ident: R) -> Int { Ident.decode }
+  WebFormat.decode + k(20) + inner(R { decode: 300 })
+}
+
+fn parameter(WebFormat: R) -> Int { WebFormat.decode }
+
+fn closure(xs: Array[R]) -> Int { xs.iter().map(fn(Ident) { Ident.decode }).sum() }
+
+fn visible(text: String) -> Result[String, String] { WebFormat.encode(text) }
+
+fn main() effects { Console } {
+  println((hidden(1), parameter(R { decode: 4 }), closure([R { decode: 5 }, R { decode: 6 }])))
+  println(visible("a b&c"))
+  println((WebFormat.encode("a b"), WebFormat.decode("a%20b"), Ident.ulid_decode("x")))
+  println(WebFormat // the namespace
+      .encode("c d"))
+  if true {
+    let Ident = R { decode: 9 }
+    println(Ident.decode)
+  }
+  println(Ident.ulid_decode("y"))
+}

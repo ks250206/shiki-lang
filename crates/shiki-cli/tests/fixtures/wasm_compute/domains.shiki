@@ -1,0 +1,20 @@
+// A call into every host capability of ADR 0357, for a host without bundler.
+import std.crypto
+import std.exact
+import std.hash
+import std.random
+import std.time
+import std.uuid
+
+fn main() effects { Console } {
+  println(time.resolve("2024-03-10T02:30:00", "America/New_York"))
+  println(time.format(time.from_millis(1720000000000).unwrap(), "Asia/Tokyo"))
+  println((exact.bigint("123456789012345678901234567890"), exact.rational("6/-4"), exact.interval(0.5, 1.5)))
+  println((hash.blake3([1, 2]), hash.xxh64([1, 2, 3], 0)))
+  println(uuid.v5_text(uuid.namespace_dns(), "example.org"))
+  println((random.poisson(5, 4, 3.5), random.shuffle(1, [1, 2, 3, 4])))
+  println((Bytes.to_shift_jis("日本"), Bytes.from_windows1252([128, 233])))
+  println((Regex.find_all("[a-c]+", "abc xx ca"), Regex.captures("(a)(z)?", "ab")))
+  println((crypto.hmac_sha256([1], [2]), crypto.es256_sign(Array.filled(32, 1), [2])))
+  println(SciFormat.pack_int([1, -2], "<i2"))
+}

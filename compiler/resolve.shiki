@@ -10,6 +10,7 @@ module resolve
 // `path.Name`, one of the entry `Name`, which is how `Ty` displays them.
 
 import ir
+import compute_std
 import lexer
 import layout
 import ast
@@ -238,6 +239,57 @@ fn with_octets(program: Program) -> Program {
   // virtual source still occupies its file id in the CLI source list.
   let imp = ast.Import { path: "std.octets", alias: Name { text: "#octets", span: zero }, names, visibility: Visibility.Private }
   Program { imports: program.imports.push(imp), ..program }
+}
+
+// ADR 0291. `WebFormat.encode` and `Ident.nanoid` stand for functions of a
+// standard module. A Wasm program that writes one imports the module under
+// that alias. A file that declares or imports the name itself does not. A
+// local variable only shadows the alias in its scope (`parser.shadows`).
+pub fn implicit_imports(source: String) -> Array[(String, String)] {
+  parser.implicit_modules().iter().filter(fn(i: (String, String)) { source.contains(i.0) && names_module(source, i.0) }).collect()
+}
+
+// `namespace_site` and `implicit_candidates` of the Rust parser: some
+// `alias.member`, and neither a declaration nor an import of `alias`.
+fn names_module(source: String, alias: String) -> Bool {
+  let input = lexer.lex(source)
+  let mut words: Array[String] = []
+  let mut previous = "\n"
+  // Inside an import line, and inside its braces.
+  let mut importing = false
+  let mut selecting = false
+  for t in input.tokens {
+    if t.kind == lexer.Kind.Trivia { continue }
+    let word = lexer.text(input.source, t)
+    let start = previous == "\n" || previous == ";" || previous == "pub"
+    if word == "import" && start && !selecting { importing = true }
+    if t.kind == lexer.Kind.Newline || word == ";" {
+      importing = importing && selecting
+      previous = if t.kind == lexer.Kind.Newline { "\n" } else { word }
+      continue
+    }
+    if importing {
+      if word == "{" { selecting = true }
+      if word == "}" { selecting = false }
+    }
+    previous = word
+    words = words.push(if importing { "import " + word } else { word })
+  }
+  let mut found = false
+  for (i, word) in words.iter().enumerate() {
+    let after = words.get(i + 1).unwrap_or("")
+    let before = if i > 0 { words[i - 1] } else { "" }
+    // The alias of an import is its last segment. A brace may follow it.
+    if word == "import " + alias && (after != "import ." || words.get(i + 2) == Some("import {")) {
+      return false
+    }
+    if word != alias { continue }
+    if ["struct", "enum", "trait", "type", "newtype", "effect", "fn", "const"].contains(before) {
+      return false
+    }
+    found = found || before != "." && after == "."
+  }
+  found
 }
 
 // ADR 0352. `BroadcastRecv` belongs to the prelude of the reference
@@ -1521,6 +1573,9 @@ pub fn subscription_handle(name: String) -> Bool { ["Watch", "Broadcast", "Broad
 // Opaque host streams. They have an identity but no value to compare or print.
 pub fn stream_handle(name: String) -> Bool { ["@host::FileReader", "@host::FileWriter", "@host::FileLines", "@host::CsvRecords", "@host::ByteBuffer", "@host::Stdin", "@host::Stdout", "@host::Stderr"].contains(name) }
 
+// The records of std.exact, whose one field is the canonical text.
+pub fn exact_number(name: String) -> Bool { ["std.exact::BigInt", "std.exact::Rational", "std.exact::Decimal", "std.exact::BigFloat"].contains(name) }
+
 // A built-in type of a name that no module declares, after the prelude
 // and standard types of `Globals::lower_type`: each takes its exact count
 // of type arguments; an undeclared name is unknown.
@@ -1678,6 +1733,7 @@ fn builtin_table(used: Option[Set[String]]) -> (Map[String, Array[Builtin]], Map
     let entry = Builtin { receiver: types.parse(receiver), signature: types.parse(sig) }
     methods = methods.insert(method, methods.get(method).unwrap_or([]).push(entry))
   }
+  for (name, signature) in compute_std.signatures() { statics = statics.insert(name, types.parse(signature)) }
   for (name, signature) in ir.scientific_signatures() { statics = statics.insert(name, types.parse(signature)) }
   (methods, statics)
 }

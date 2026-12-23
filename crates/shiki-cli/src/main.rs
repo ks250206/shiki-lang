@@ -3348,7 +3348,8 @@ fn execute(
             } else {
                 if direct
                     && !pipeline::native_core()
-                    && error.message.starts_with("unsupported WASI ")
+                    && (error.message.starts_with("unsupported WASI ")
+                        || error.message.starts_with("unsupported Core "))
                 {
                     pipeline::unsupported(cmd, backend, &error);
                     return Err(standard_caller(&program, sources, located(error)));

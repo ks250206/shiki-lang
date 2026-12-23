@@ -23,6 +23,9 @@ object layout crosses a Wasm host boundary.
 
 ## Current connection status
 
+The two tables below record the status when #642 fixed this policy.
+[Implementation of #643](#implementation-of-643) describes what changed since.
+
 ### WASI (`--target wasm` / `--target wasip2`)
 
 `compiler/wasmgc.shiki` emits `shiki:providers` calls only when a reachable
@@ -121,6 +124,110 @@ behavior and capability gating for the heavy domains; pure Shiki covers the
 small ones. If a future function has no acceptable JS/pure implementation, it
 must be added as an explicit ADR decision, not silently linked as a hidden
 provider.
+
+## Implementation of #643
+
+The compute-only standard library now lowers to Core on `wasm-gc`, `wasm` and
+`wasip2`. No program needs the bundled interpreter for it, and results, error
+texts and limits are those of the interpreter.
+
+### Where each operation runs
+
+| Family | `wasm` and `wasip2` | `wasm-gc` |
+| --- | --- | --- |
+| `F64` functions, decimal conversion, `Char` and `String` Unicode operations, `Int` and fixed-width methods | Shiki code in the module (`compiler/compute_host.shiki`) | The same code. Only `f64.fixed`, `f64.parse` and three character classes use `shiki:host`, as before |
+| Collection methods, quantities, complex numbers with a unit, `from` and `try_from` between scalars, format specifiers, ordering by `Ord` | Shiki prelude (`compute_prelude.shiki`, `compute_collections.shiki`) | The same code |
+| `Bytes` UTF-8, Latin-1, hex, base64 and float conversions, `Hash.crc32`, pixel operations of `Raster` | Shiki prelude (`PURE` in `compute_std.shiki`) | The same code |
+| `Regex`, `Crypto`, `Hash`, `Digest`, `Uuid`, `Compress`, `Calendar`, exact numbers, `Random`, `SciFormat`, Shift_JIS and Windows-1252, PNG and JPEG | `provider.call` with the domain `science` | One import per capability: `shiki:regex`, `crypto`, `digest`, `compress`, `calendar`, `exact`, `random`, `science`, `encoding`, `raster` |
+
+`TABLE` in `compute_std.shiki` gives one signature to each of the 147
+operations of the last row. `crates/shiki-providers/src/science/builtins.txt`
+is the same table for the provider and for the JavaScript host, and a test
+compares the two. Another test compares both with the type checker of the
+interpreter. A new operation is one line in each table.
+
+### Choices made here
+
+- On WASI the `science` domain compiles the interpreter's own source files for
+  these operations, as it already did for `SciFormat`, `Digest` and `Random`.
+  The other provider domains keep their operations. The Wasm facades no longer
+  call them where the interpreter reports a richer error. The error of a
+  rejected call is therefore the interpreter's text and not
+  `<domain>.<op> failed` as in point 4 below.
+- Only the Wasm build of the archive contains these files. The Native archives,
+  Provider ABI v1 and their exports do not change.
+- **Limits.** SHA-256, SHA-512 and all codecs take at most 16 MiB on the three
+  Wasm targets, as in the interpreter. `std.compress` on WASI accepted 64 MiB
+  before. **Native keeps the 64 MiB of ADR 0313**, so a program that compresses
+  between 16 and 64 MiB still works there and returns `Err` elsewhere. The Wasm
+  dispatcher of the archive applies the limit itself to `compress` and
+  `crypto`: arguments, the decompression limit and the result. A guest that
+  does not use the facades cannot pass it. Base64 text is measured before the
+  result is allocated.
+- **Packets.** The JavaScript host checks a packet before it reads it: every
+  field length against its field, every count against the bytes that remain,
+  the exact end, and UTF-8 in fatal mode. Decoders stop storing output at the
+  limit of the call, also when one block of the input expands to much more.
+- The `*_bytes` functions of `std.compress` send packed bytes through
+  `dense.exchange` on WASI. `wasm-gc` converts them to an array first.
+- `wasm-gc` reuses the modules of the JavaScript target (`exact`, `calendar`,
+  `digest`, `random`, `compress`). JOSE signatures, Zstandard, PNG, JPEG, TIFF,
+  NetCDF and Parquet are new portable modules without Node.js APIs. Encoders
+  produce the bytes of the Rust encoders. A program with none of these imports
+  loads and runs none of them, and `requiredCapabilities` lists the new
+  capabilities only for a module that imports them.
+- These files are ES modules with exports. `wasmgc/compute.mjs` works when a
+  program imports it from the source tree and when the build puts everything
+  into one `host.mjs`. `wasmgc/tzdata.mjs` is generated from the time zone data
+  of the interpreter; `SHIKI_BLESS=1` with the test `time_zone_data` writes it
+  again.
+- The Unicode tables in `compute_tables.shiki` come from the Rust standard
+  library that builds the interpreter. `SHIKI_BLESS=1` with the test
+  `unicode_tables` writes them again after a toolchain update.
+- `Ord.cmp` of the program decides `<`, sorting, `min`, `max` and
+  `BinaryHeap`. Keys of `Map` and `Set` keep the structural order.
+- `invariant` and `decreases` of `while`, `while let`, `for` and `loop` run on
+  Wasm as in the interpreter, because `std.bytes`, `std.math` and `std.random`
+  use them. All invariants are tested before the measure, whatever the order in
+  the source. Clauses with a quantifier or a ghost call are not executed.
+  Native still rejects them.
+- The closure budgets of ADR 0283 (65,536 environments, 1,048,576 captures)
+  apply to all standard modules. A program that creates more stops with
+  `SHK-R005`, as in the Core VM of the interpreter.
+- `WebFormat.*` and `Ident.*` stand for `std.webformat` and `std.ident` (ADR
+  0291). A user file that names one without an import gets the import when the
+  target is Wasm, and no source position changes. A file that declares or
+  imports the name itself does not. A parameter or a local binding hides the
+  name only in its own scope.
+- `/` and `.abs()` on `Complex[F64]` follow the interpreter's own division and
+  `hypot`, which differ from the shared prelude in the last bit.
+
+### Limits that remain
+
+- **Closure budget.** Each step of a lazy iterator makes closures with
+  captures: `xs.iter().map(f).filter(g).count()` reaches the 65,536 of ADR 0283
+  before 21,000 elements. The interpreter runs a program that its Core VM does
+  not support in the legacy evaluator, which has no closure budget. Such a
+  program finishes there and stops with `SHK-R005` on Wasm. Examples are
+  `benchmarks/data/group_counts.shiki` and `nullable_rates.shiki` with their
+  20,000 rows and ten rounds, and `tests/conformance/crypto.shiki` and
+  `js-std-additions.shiki`. A `for` loop over a range or an array makes no
+  closures.
+- `push` and `collect` copy the array for each element on Wasm, so building n
+  elements is quadratic. `std.data` over 60,001 rows takes about 40 s on `wasm`.
+- Typed `Csv`, `Json`, `Toml` and `Yaml` codecs, and the error text of
+  `DataFrame.from_json`, belong to #644. `Linear`, `Cnn`, `Ai`, `Eis`,
+  `Plot`, `Safetensors` and automatic differentiation belong to #645 and #646.
+- Newtypes, generators, bit fields and `E@B` records are missing from the Core
+  language subset on Wasm. They are not standard library operations.
+- An f-string such as `f"{x:.2}"` traps when `x` is not finite. The interpreter
+  reports a column inside its translation of the f-string. Wasm reports the
+  start of the f-string.
+
+`crates/shiki-cli/tests/wasm_compute.rs` runs its fixtures on the interpreter
+and the three targets with `--pipeline core` and compares every byte. The
+fixtures cover every Unicode scalar value, `F64` results by their bits, all
+fixed-width types, codec output, missing values, empty columns and limits.
 
 ## Boundary copy, error, and release contract
 

@@ -12,8 +12,9 @@ import wasi_host
 // `language`, `native` and `host` are what the target selected (ADR 0367).
 // `bootstrap` adds the services of the compiler, `wasi` replaces them with
 // those of WASI, and `library` adds the value carriers of a component.
-// `queues` admits Deque, and `soft_fixed` formats digits without a host.
-pub struct Table { pub library: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub queues: Bool, pub soft_fixed: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+// `wasm` is any Wasm target. `fixed`: the target carries fixed-width integers
+// and narrow floats, as the component library and every Wasm target do.
+pub struct Table { pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
 fn key(t: Ty) -> String {
   match t {
@@ -35,13 +36,22 @@ fn key(t: Ty) -> String {
   }
 }
 
+fn heap_key(table: Table, t: Ty) -> String {
+  match t { Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap", _ => key(t) }
+}
+
 fn reserve(table: Table, t: Ty) -> Table {
   let mut table = table
   if let Ty.TyNamed("Tensor", _) = t {
     return table
   }
+  if let Ty.TyFixed(w) = t {
+    if table.fixed && w.ends_with("128") {
+      return reserve(table, types.tuple([Ty.TyInt, Ty.TyInt]))
+    }
+  }
   for a in types.parts(t) { table = reserve(table, a) }
-  let name = key(t)
+  let name = heap_key(table, t)
   let mut ids = table.ids
   if name != "" && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
   Table { ids, ..table }
@@ -253,13 +263,15 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     // Library carriers preserve order even after type erasure. U64
     // and each unsigned wide limb are biased by the sign bit. Arithmetic
     // is selected from the source type before lowering to these carriers.
+    Ty.TyFixed(w) if table.fixed && w.ends_with("128") => return Ok(ir.Ty.Adt(table.ids.get(types.TUPLE + "2").unwrap(), [ir.Ty.Int, ir.Ty.Int])),
+    Ty.TyFixed(_) if table.fixed => return Ok(ir.Ty.Int),
     Ty.TyFixed(w) if table.library && w.ends_with("128") => return Ok(ir.Ty.Adt(table.ids.get(types.TUPLE + "2").unwrap(), [ir.Ty.Int, ir.Ty.Int])),
     Ty.TyFixed(_) if table.library => return Ok(ir.Ty.Int),
     // Issue #657. An Int carries every width below 64 bits. Arithmetic is
     // selected from the source type, which checks the result.
     Ty.TyFixed(w) if table.language.numbers && limits(w).is_some() => return Ok(ir.Ty.Int),
     Ty.TyNarrow("F32") => return Ok(ir.Ty.F32),
-    Ty.TyNarrow(_) if table.library || table.bootstrap || table.language.numbers => return Ok(ir.Ty.F64),
+    Ty.TyNarrow(_) if table.fixed || table.bootstrap || table.language.numbers => return Ok(ir.Ty.F64),
     Ty.TyFixed("U64") if table.bootstrap && !table.language.numbers => return Ok(ir.Ty.Int),
     Ty.TyFixed("U64") if table.language.numbers => return match table.ids.get(U64) {
       Some(i) => Ok(ir.Ty.Adt(i, [])),
@@ -281,7 +293,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     // Removing the first item of the prelude's queue copies the rest. Only
     // the Wasm targets (ADR 0359) and native programs (ADR 0362) use it.
-    Ty.TyDeque(_) if !table.queues && !table.language.collections => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
+    Ty.TyDeque(_) if !table.wasm && !table.language.collections => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
@@ -297,7 +309,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     _ => (),
   }
-  if let Some(id) = table.ids.get(key(t)) {
+  if let Some(id) = table.ids.get(heap_key(table, t)) {
     if units.dim(t) != "" {
       return Ok(ir.Ty.Adt(id, []))
     }
@@ -464,13 +476,13 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, close_fields: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, close_fields: Bool, wasm: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
   for home in order {
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { library, language: chosen.language, native: chosen.native, host: chosen.host, wasi, queues: false, soft_fixed: false, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  let mut table = Table { library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
   // Function types of fields take the numbers of this map, so it must already
   // be the final table. Native counts from the services of the compiler, not
   // from its own operations, and therefore rejects a field whose function

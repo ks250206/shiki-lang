@@ -645,6 +645,10 @@ fn bundle_portable_host() -> String {
         "../src/backend/wasmgc/crypto.mjs"
     )));
     out.push('\n');
+    out.push_str(&inline_esm_helper(
+        &shiki_compiler::compiler_host::compute::module(),
+    ));
+    out.push('\n');
     out.push_str(&strip_relative_imports(include_str!(
         "../src/backend/wasmgc/host.mjs"
     )));
