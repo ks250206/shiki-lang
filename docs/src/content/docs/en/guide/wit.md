@@ -219,6 +219,22 @@ Name the cases of an `enum` or `variant`, and create structs, through the module
 
 The modules exist only during the build, so `shiki check` and the editor cannot find them yet. Files of your own below `wit/` cannot replace them.
 
+### Composing with a Rust component
+
+A component can get its imports from another component instead of the host. The other one can be written in any language, and it does not need Wasm GC, because only Canonical ABI values cross between them. CI composes Shiki with Rust in both directions with `wac` 0.12.1 and runs the results in Wasmtime 51. In these commands, `sensors.wasm` is a Rust component that exports the interface that `report.wasm` imports:
+
+```sh
+shiki build app.shiki --target component --wit wit --world reporter -o report.wasm
+wac plug --plug sensors.wasm report.wasm -o composed.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y --invoke 'summarize(all)' composed.wasm
+```
+
+For the other direction, pass the Shiki component to `--plug`. The host of the composed component needs Wasm GC, function references and Exception Handling, even if a Rust component is on the outside.
+
+If both interfaces use the same record, declare it in a third interface that only contains types. If the exported interface takes it from the imported one with `use`, `wac` can stop with `instance not valid to be used as export`. This happens when the record contains another named type, in components of any language.
+
+The complete example is in [`tests/wac`](https://github.com/ks250206/shiki-lang/tree/main/tests/wac). As a reference, it also runs the composed components in Node.js 24 after `jco transpile --bindgen-enable-wasm-exnref`. Without this option, `jco` 1.44 refuses them.
+
 ## Supported types
 
 Two features read or write WIT, and they support different types.

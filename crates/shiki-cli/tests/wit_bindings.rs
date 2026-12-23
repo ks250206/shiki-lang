@@ -91,6 +91,136 @@ async fn main() effects { Async, Unsafe, Console } {
     );
 }
 
+/// How many instructions of each kind the Core modules of a component have.
+fn gc_operations(component: &[u8]) -> [usize; 2] {
+    use wasmparser::{Operator, Parser, Payload};
+    let [mut structs, mut arrays] = [0, 0];
+    for payload in Parser::new(0).parse_all(component) {
+        let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+            continue;
+        };
+        for operator in body.get_operators_reader().unwrap() {
+            match operator.unwrap() {
+                Operator::StructNew { .. } | Operator::StructGet { .. } => structs += 1,
+                Operator::ArrayNew { .. }
+                | Operator::ArrayNewDefault { .. }
+                | Operator::ArrayGet { .. }
+                | Operator::ArraySet { .. } => arrays += 1,
+                _ => {}
+            }
+        }
+    }
+    [structs, arrays]
+}
+
+/// Records and lists on the ordinary Wasm GC path (#678). The test above only
+/// covers string concatenation, which uses neither Wasm GC nor exceptions.
+#[test]
+fn a_gc_component_round_trips_records_and_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("guest.shiki"),
+        "pub struct Reading { pub name: String, pub values: Array[Int], pub scale: F64 }
+pub struct Total { pub name: String, pub sum: Int, pub scaled: Array[F64] }
+pub fn totals(readings: Array[Reading]) -> Result[Array[Total], String] {
+  let mut out = []
+  for r in readings {
+    if r.values.is_empty() { return Err(\"empty: \" + r.name) }
+    let mut sum = 0
+    for x in r.values { sum += x }
+    out = out.push(Total { name: r.name + \"!\", sum, scaled: r.values.iter().map(fn(x) { x.to_f64() * r.scale }).collect() })
+  }
+  Ok(out)
+}
+pub fn echo(reading: Reading) -> Reading { reading }
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("text.shiki"),
+        "pub fn caption(a: String, b: String) -> String { a + b }",
+    )
+    .unwrap();
+    for name in ["guest", "text"] {
+        let source = format!("{name}.shiki");
+        let output = format!("{name}.component.wasm");
+        let args = ["build", &source, "--target", "component", "-o", &output];
+        success(dir, &args);
+    }
+    let component = fs::read(dir.join("guest.component.wasm")).unwrap();
+    let [structs, arrays] = gc_operations(&component);
+    assert!(structs > 0 && arrays > 0, "{structs} {arrays}");
+    let text = fs::read(dir.join("text.component.wasm")).unwrap();
+    assert_eq!(gc_operations(&text), [0, 0]);
+
+    // The types return through generated bindings.
+    success(dir, &["build", "guest.shiki", "--target", "wit"]);
+    success(dir, &["wit-bindings", "guest.wit", "-o", "api.shiki"]);
+    let api = fs::read_to_string(dir.join("api.shiki")).unwrap();
+    for part in [
+        "pub struct Reading {\n  pub name: String,\n  pub values: Array[Int],\n  pub scale: F64,\n}",
+        "(readings: Array[Reading]) -> Result[Result[Array[Total], String], String]",
+    ] {
+        assert!(api.contains(part), "{api}");
+    }
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import api
+async fn main() effects { Async, Unsafe, Console } {
+  println(await api.echo(api.Reading { name: "a", values: [1, 2], scale: 0.5 }))
+}"#,
+    )
+    .unwrap();
+    success(dir, &["check", "main.shiki"]);
+    fs::write(dir.join("policy.json"), r#"{"wit_modules":{"shiki:library/library":{"interface":"guest.wit","module":"guest.component.wasm","exports":["echo"]}}}"#).unwrap();
+    // Wasmi has no Wasm GC, so the call ends in an `Err` (see #674).
+    let out = success(dir, &["run", "main.shiki", "--policy", "policy.json"]);
+    assert!(
+        out.starts_with("Err(") && (out.contains("exceptions") || out.contains("gc")),
+        "{out}"
+    );
+
+    // The values return through a host that has Wasm GC.
+    if Command::new("wasmtime").arg("--version").output().is_err() {
+        assert!(
+            std::env::var_os("SHIKI_REQUIRE_WASI").is_none(),
+            "missing Wasmtime"
+        );
+        eprintln!("Wasmtime unavailable");
+        return;
+    }
+    for (call, want) in [
+        (
+            r#"totals([{name: "炉", values: [3, -5, 9007199254740993], scale: 0.5}, {name: "", values: [1], scale: -2}])"#,
+            r#"ok([{name: "炉!", sum: 9007199254740991, scaled: [1.5, -2.5, 4503599627370496]}, {name: "!", sum: 1, scaled: [-2]}])"#,
+        ),
+        (
+            r#"totals([{name: "a", values: [1], scale: 1}, {name: "b", values: [], scale: 1}])"#,
+            r#"err("empty: b")"#,
+        ),
+        ("totals([])", "ok([])"),
+        (
+            r#"echo({name: "🌙", values: [], scale: 0.1})"#,
+            r#"{name: "🌙", values: [], scale: 0.1}"#,
+        ),
+    ] {
+        let out = Command::new("wasmtime")
+            .current_dir(dir)
+            .args(["run", "-C", "cache=n", "-W"])
+            .arg("gc=y,function-references=y,exceptions=y")
+            .args(["--invoke", call, "guest.component.wasm"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{call}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim_end(),
+            want,
+            "{call}"
+        );
+    }
+}
+
 #[test]
 fn wit_bindings_round_trips_shiki_build_wit_types_427() {
     let tmp = tempfile::tempdir().unwrap();

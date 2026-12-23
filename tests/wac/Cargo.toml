@@ -1,0 +1,14 @@
+# The Rust components of #678. This is a workspace of its own, so the root
+# Cargo.toml and Cargo.lock do not contain it. `run.py` builds it.
+[workspace]
+members = ["rust/*"]
+resolver = "3"
+
+[workspace.dependencies]
+wit-bindgen = { version = "=0.64.1", default-features = false, features = ["bitflags", "macros", "realloc"] }
+
+[profile.release]
+opt-level = "s"
+debug = false
+strip = true
+panic = "abort"

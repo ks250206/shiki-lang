@@ -219,6 +219,22 @@ pub fn book_price(name: String) -> U32 effects { Unsafe } {
 
 これらのモジュールはビルド中にだけ存在します。`shiki check` やエディタからはまだ見えません。`wit/` の下に自分で置いたファイルで置き換えることもできません。
 
+### Rust のコンポーネントと合成する
+
+`import` する関数は、ホストの代わりに別のコンポーネントからも渡せます。受け渡すのは Canonical ABI の値だけなので、相手の言語は問わず、相手側に Wasm GC は要りません。CI では Rust との合成を双方向とも `wac` 0.12.1 で行い、Wasmtime 51 で実行しています。次の例の `sensors.wasm` は、`report.wasm` が `import` する interface を公開する Rust のコンポーネントです。
+
+```sh
+shiki build app.shiki --target component --wit wit --world reporter -o report.wasm
+wac plug --plug sensors.wasm report.wasm -o composed.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y --invoke 'summarize(all)' composed.wasm
+```
+
+逆向きに合成するときは、Shiki のコンポーネントを `--plug` に渡します。外側が Rust でも、合成したコンポーネントを実行するホストには Wasm GC、function references、例外処理が必要です。
+
+2つの interface で同じ `record` を使うときは、型だけを置く3つ目の interface で定義してください。公開する interface が `import` する側から `use` で取り込むと、`wac` が `instance not valid to be used as export` で止まることがあります。`record` の中に別の名前付きの型があると起こり、どの言語のコンポーネントでも同じです。
+
+全体の例は [`tests/wac`](https://github.com/ks250206/shiki-lang/tree/main/tests/wac) にあります。参考として、`jco transpile --bindgen-enable-wasm-exnref` で変換し、Node.js 24 でも実行しています。このオプションがないと、`jco` 1.44 は変換を拒否します。
+
 ## 対応範囲
 
 WIT を扱う機能は2つあり、対応する型が異なります。

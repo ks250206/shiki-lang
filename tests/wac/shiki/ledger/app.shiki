@@ -1,0 +1,43 @@
+// Direction B: implements `ledger`, which the Rust component calls.
+pub enum Marks { Checked, Disputed, Closed }
+pub struct Entry { pub account: String, pub amount: Int, pub marks: EnumSet[Marks] }
+pub struct Balance { pub account: String, pub total: Int, pub history: Array[Int], pub marks: EnumSet[Marks] }
+pub enum Order { ByName, ByTotal, First(Int) }
+
+fn add(balances: Array[Balance], e: Entry) -> Array[Balance] {
+  let mut found = false
+  let mut out = []
+  for b in balances {
+    if b.account == e.account {
+      found = true
+      out = out.push(Balance { account: b.account, total: b.total + e.amount, history: b.history.push(e.amount), marks: b.marks.union(e.marks) })
+    } else {
+      out = out.push(b)
+    }
+  }
+  if found { out } else { out.push(Balance { account: e.account, total: e.amount, history: [e.amount], marks: e.marks }) }
+}
+
+pub fn settle(entries: Array[Entry], order: Order) -> Result[Array[Balance], String] {
+  let mut balances = []
+  for e in entries {
+    if e.marks.contains(Marks.Closed) {
+      return Err("closed: " + e.account)
+    }
+    balances = add(balances, e)
+  }
+  Ok(match order {
+    Order.ByName => balances.sort_by_key(fn(b) { b.account }),
+    Order.ByTotal => balances.sort_by_key(fn(b) { b.total }),
+    Order.First(n) => balances.take(n),
+  })
+}
+
+pub fn mean(values: Array[F64]) -> Option[F64] {
+  if values.is_empty() {
+    return None
+  }
+  let mut sum = 0.0
+  for x in values { sum += x }
+  Some(sum / values.len().to_f64())
+}
