@@ -74,7 +74,7 @@ shiki build main.shiki --target native -o main
 
 The program reads the policy, the `.wit` file and the WebAssembly file at run time, and none of them become part of the executable. The grants, limits, results and `Err` messages are the same as with `shiki run`. A program that never calls a WIT function contains no code for it.
 
-Native programs support fewer types. They have no `EnumSet`, and `U64` is their only fixed-width integer. A program that passes or receives another one, also inside a record or a list, does not build and stops with `SHK-B001`. The functions in the generated module that the program does not use do not matter.
+Native programs support fewer types. They cannot pass or receive an `EnumSet` or a fixed-width integer such as `U8` or `U64`. A program that does so, also inside a record or a list, does not build and stops with `SHK-B001`. The functions in the generated module that the program does not use do not matter.
 
 If the policy uses [Wasmtime](#run-wasm-gc-components), distribute `shiki-component-helper` with the program. Without a `helper` path, the program looks for it in its own directory, not beside `shiki`.
 

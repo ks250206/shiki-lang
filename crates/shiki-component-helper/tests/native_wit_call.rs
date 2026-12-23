@@ -81,10 +81,10 @@ fn a_selected_task_cancels_the_call() {
     // This one does not react to the request, so it is killed.
     let (dir, helper) = rogue("deaf");
     let project = project.set("helper", helper.to_str().unwrap());
-    let start = std::time::Instant::now();
     let out = project.run("println(await Task.timeout(100, api.sum([1])))");
     assert_eq!(out, "Err(\"timeout\")\n");
-    assert!(start.elapsed().as_secs() < 6);
+    let took = project.took.get();
+    assert!(took.as_secs() < 6, "{took:?}");
     // An open file of a running program could not be deleted on Windows.
     fs::remove_file(helper).unwrap();
     drop(dir);

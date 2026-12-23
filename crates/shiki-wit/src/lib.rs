@@ -16,7 +16,6 @@ pub use data::{RAW_BYTES, Type};
 pub use helper::Sessions;
 pub use interface::Interface;
 use serde::Deserialize;
-pub use shiki_syntax::Width;
 use std::{
     path::{Component, Path, PathBuf},
     sync::OnceLock,

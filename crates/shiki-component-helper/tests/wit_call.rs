@@ -8,6 +8,7 @@ use churn::{CHURN, RUN};
 use common::*;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -29,6 +30,8 @@ pub struct Project {
     policy: &'static str,
     /// Further entries of the policy.
     pub more: Value,
+    /// How long the last program ran, without its native build.
+    pub took: Cell<Duration>,
 }
 
 fn shapes_wit() -> String {
@@ -58,6 +61,7 @@ impl Project {
             timeout_ms: 20_000,
             policy: "policy.json",
             more: json!({}),
+            took: Cell::default(),
         };
         success(
             project
@@ -103,7 +107,10 @@ impl Project {
     }
 
     fn output_with(&self, imports: &str, body: &str) -> Output {
-        let out = self.program(imports, body).output().unwrap();
+        let mut program = self.program(imports, body);
+        let start = Instant::now();
+        let out = program.output().unwrap();
+        self.took.set(start.elapsed());
         // A stand-in for the helper counts its starts.
         if NATIVE && self.grant["helper"] == HELPER {
             let expected = self.interpreter().output().unwrap();
@@ -282,8 +289,8 @@ pub fn infinite(x: F64) -> F64 { x / 0.0 }
 }
 
 /// The largest values of each integer, and `flags` of every size, alone and in
-/// other types. Native Core has no such values, so there the program does not
-/// build. `U64` is the exception, see the next test.
+/// other types. Native Core cannot pass such values, so there the program does
+/// not build.
 #[test]
 fn fixed_width_integers_and_flags_round_trip() {
     let mut source = String::from(
@@ -291,7 +298,10 @@ fn fixed_width_integers_and_flags_round_trip() {
          pub fn both(x: Both) -> Both { x }\n\
          pub fn many(xs: Array[EnumSet[M]]) -> Array[EnumSet[M]] { xs }\n\
          pub fn maybe(x: Option[EnumSet[S]]) -> Option[EnumSet[S]] { x }\n\
-         pub fn less(x: I8) -> I8 { x - 1i8 }\n",
+         pub fn less(x: I8) -> I8 { x - 1i8 }\n\
+         pub struct Id { pub n: U64, pub name: String }\n\
+         pub fn ids(xs: Array[Id]) -> Array[Id] { xs }\n\
+         pub fn top() -> U64 { 18446744073709551615u64 }\n",
     );
     for (name, labels) in [("S", 8), ("M", 9), ("L", 32)] {
         let cases: Vec<_> = (0..labels).map(|i| format!("{name}{i}")).collect();
@@ -299,9 +309,11 @@ fn fixed_width_integers_and_flags_round_trip() {
         let lower = name.to_lowercase();
         source += &format!("pub fn set_{lower}(x: EnumSet[{name}]) -> EnumSet[{name}] {{ x }}\n");
     }
-    let mut names: Vec<String> = ["both", "many", "maybe", "less", "set-s", "set-m", "set-l"]
-        .map(String::from)
-        .into();
+    let mut names: Vec<String> = [
+        "both", "many", "maybe", "less", "ids", "top", "set-s", "set-m", "set-l",
+    ]
+    .map(String::from)
+    .into();
     let mut body = String::new();
     let mut expected = String::new();
     for (ty, min, max) in [
@@ -340,9 +352,15 @@ fn fixed_width_integers_and_flags_round_trip() {
   let sets: Array[EnumSet[api.M]] = [EnumSet.empty(), EnumSet.from_array([api.M.M8])]
   println(await api.many(sets) == Ok(sets))
   println(await api.less(-1i8))
+  println(await api.top())
+  let ids = [api.Id { n: 9223372036854775808u64, name: "a" }]
+  println(await api.ids(ids) == Ok(ids))
   let wrong: Result[U8, String] = await Wit.call("shiki:library/library", "id-u8", 5)
-  println(wrong)"#;
-    expected += "true\ntrue\ntrue\ntrue\nOk(-2)\nErr(\"WIT type mismatch\")\n";
+  println(wrong)
+  let signed: Result[Int, String] = await Wit.call("shiki:library/library", "id-u64", 5)
+  println(signed)"#;
+    expected += "true\ntrue\ntrue\ntrue\nOk(-2)\nOk(18446744073709551615)\ntrue\n\
+                 Err(\"WIT type mismatch\")\nErr(\"WIT type mismatch\")\n";
     let wit = String::from_utf8(build(&source, "wit")).unwrap();
     let component = build(&source, "component");
     let exports: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -354,6 +372,10 @@ fn fixed_width_integers_and_flags_round_trip() {
     for call in [
         "api.id_u8(1u8)",
         "api.id_i32(1i32)",
+        // Native programs have this value, but only as the bits of an F64.
+        "api.id_u64(1.0.to_bits())",
+        "api.top()",
+        "api.ids([])",
         "api.set_s(EnumSet.empty())",
         "api.maybe(None)",
         "api.many([])",
@@ -372,32 +394,6 @@ fn fixed_width_integers_and_flags_round_trip() {
             "{call}: {e}"
         );
     }
-}
-
-/// The unsigned integer that native programs also have.
-#[test]
-fn u64_values_round_trip() {
-    let source = "pub struct Id { pub n: U64, pub name: String }\n\
-                  pub fn same(x: U64) -> U64 { x }\n\
-                  pub fn ids(xs: Array[Id]) -> Array[Id] { xs }\n";
-    let wit = String::from_utf8(build(source, "wit")).unwrap();
-    let component = build(source, "component");
-    let world = "shiki:library/library";
-    let project = Project::new(&wit, world, &component, &["same", "ids"]);
-    let out = project.run(
-        r#"for n in [0u64, 1u64, 9223372036854775807u64, 9223372036854775808u64, 18446744073709551615u64] {
-    match await api.same(n) { Ok(m) => println(f"{m.to_string()} {m == n}"), Err(e) => println(e) }
-  }
-  let xs = [api.Id { n: 18446744073709551615u64, name: "a" }]
-  match await api.ids(xs) { Ok(ys) => println(f"{ys[0].n.to_string()} {ys[0].name}"), Err(e) => println(e) }
-  let wrong: Result[Int, String] = await Wit.call("shiki:library/library", "same", 5)
-  println(wrong)"#,
-    );
-    assert_eq!(
-        out,
-        "0 true\n1 true\n9223372036854775807 true\n9223372036854775808 true\n\
-         18446744073709551615 true\n18446744073709551615 a\nErr(\"WIT type mismatch\")\n"
-    );
 }
 
 /// Serialization has nothing to do with a call: every field has its declared
@@ -823,17 +819,17 @@ fn the_parent_does_not_trust_the_helper() {
         let project = Project::new(wit, "t:t/w", &bytes, &["f"])
             .set("helper", helper.to_str().unwrap())
             .timeout(1000);
-        let start = Instant::now();
         let e = project.error("api.f()");
         assert!(e.contains(want), "{mode}: {e}");
-        assert!(start.elapsed() < Duration::from_secs(6), "{mode}");
+        let took = project.took.get();
+        assert!(took < Duration::from_secs(6), "{mode}: {took:?}");
         // A cancellation does not wait for the helper either.
         if matches!(mode, "mute" | "deaf") {
             let project = project.timeout(60_000);
-            let start = Instant::now();
             let out = project.run("println(await Task.timeout(100, api.f()))");
             assert_eq!(out, "Err(\"timeout\")\n", "{mode}");
-            assert!(start.elapsed() < Duration::from_secs(6), "{mode}");
+            let took = project.took.get();
+            assert!(took < Duration::from_secs(6), "{mode}: {took:?}");
         }
     }
 }

@@ -10,9 +10,7 @@ use crate::{
     guard, put,
 };
 use serde::Deserialize;
-use shiki_wit::{
-    Call, Cancel, Grant, MAX_CALLS, RAW_BYTES, Sessions, Type, Width, denied, spawning,
-};
+use shiki_wit::{Call, Cancel, Grant, MAX_CALLS, RAW_BYTES, Sessions, Type, denied, spawning};
 use std::{
     any::Any,
     collections::{BTreeMap, VecDeque},
@@ -480,7 +478,6 @@ const DEPTH: usize = 64;
 /// | Text | Type |
 /// | --- | --- |
 /// | `u b c i f s t` | Unit, Bool, Char, Int, F64, F32, String |
-/// | `N`*name*`;` | a fixed-width integer such as `U64` |
 /// | `L` `O` | a list or an option, then its item |
 /// | `R` | a result, then both types |
 /// | `T`*n*`:` | a tuple, then *n* types |
@@ -524,7 +521,6 @@ fn ty(input: &mut &str, depth: usize) -> Option<Type> {
         'b' => Type::Bool,
         'c' => Type::Char,
         'i' => Type::Int,
-        'N' => Type::Fixed(Width::named(until(input, ';')?)?),
         'f' => Type::Float,
         's' => Type::F32,
         't' => Type::Text,
@@ -759,11 +755,10 @@ mod tests {
     #[test]
     fn signatures_describe_every_type() {
         let (params, result) =
-            signature("4:NU64;LOiSm::Point;2:x;fy;sRuT2:bc+VShape;3:Dot;-Path;+LtOdd;+x").unwrap();
+            signature("3:LOiSm::Point;2:x;fy;sRuT2:bc+VShape;3:Dot;-Path;+LtOdd;+x").unwrap();
         assert_eq!(
             params,
             [
-                Type::Fixed(Width::U64),
                 Type::List(Box::new(Type::Maybe(Box::new(Type::Int)))),
                 Type::Record(
                     "m::Point".into(),
@@ -787,8 +782,7 @@ mod tests {
             ))
         );
         for bad in [
-            "", "1:", "1:ii-", "1:i", "0:", "0:+", "0:-i", "1:q-", "1:T9:i-", "x", "1:NInt;-",
-            "1:NU64-",
+            "", "1:", "1:ii-", "1:i", "0:", "0:+", "0:-i", "1:q-", "1:T9:i-", "x",
         ] {
             assert_eq!(signature(bad), None, "{bad}");
         }

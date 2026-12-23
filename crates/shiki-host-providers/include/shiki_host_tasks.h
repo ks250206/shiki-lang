@@ -121,10 +121,11 @@ uint32_t shiki_host_v2_atomic_exchange(uint64_t handle, int64_t current, int64_t
  * ARGUMENT refuses a null pointer and a text that cannot be read: `data` may
  * be null only if `len` is 0, and `len` is at most INT64_MAX (on a 32-bit
  * system INT32_MAX). Nothing has happened then, and an output is empty. */
-typedef struct {
-    const uint8_t *data;
-    uint64_t len;
-} ShikiHostV2Text;
+#ifndef SHIKI_HOST_V2_TEXT
+#define SHIKI_HOST_V2_TEXT
+/* Both headers define it, because each can be used alone. */
+typedef struct { const uint8_t *data; uint64_t len; } ShikiHostV2Text;
+#endif
 typedef struct {
     /* `types` is the signature of component.rs in shiki-host-providers.
      * `args` has the values of the arguments as data.rs in shiki-wit

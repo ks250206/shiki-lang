@@ -870,9 +870,13 @@ pub fn flat_keys(g: resolve.Globals, q: String, args: Array[Ty], kind: String) -
   (out, has_map)
 }
 
+// Starts the reason for a type that only the interpreter can pass (SHK-B001).
+pub const NO_CORE: String = "unsupported Core "
+
 // The type of a `Wit.call` argument or result as component.rs of
 // shiki-host-providers reads it, and whether a WIT type can match. The
-// interpreter refuses the same types before the program runs.
+// interpreter refuses the same types before the program runs, except for
+// those of NO_CORE.
 pub fn component_type(g: resolve.Globals, t: Ty, seen: Array[String]) -> Result[(String, Bool), String] {
   let large = "recursive or excessively large data schema"
   let other: Result[(String, Bool), String] = Ok(("x", false))
@@ -884,16 +888,16 @@ pub fn component_type(g: resolve.Globals, t: Ty, seen: Array[String]) -> Result[
     Ty.TyBool => ("b", []),
     Ty.TyChar => ("c", []),
     Ty.TyInt => ("i", []),
-    Ty.TyFixed("U64") => ("NU64;", []),
     Ty.TyF64 => ("f", []),
     Ty.TyNarrow("F32") => ("s", []),
     Ty.TyString => ("t", []),
     Ty.TyArray(x) => ("L", [("", x)]),
     Ty.TyOption(x) => ("O", [("", x)]),
     Ty.TyResult(x, e) => ("R", [("", x), ("", e)]),
-    // Native Core has no form for `EnumSet` and the other widths, so a program
-    // that holds such a value does not compile (SHK-B001).
-    Ty.TyMap(Ty.TyString, _) | Ty.TyEnumSet(_) | Ty.TyEnumMap(_, _) | Ty.TyFixed(_) => return other,
+    // WIT has these types, but native Core does not. It has a U64 for the bits
+    // of an F64 only, which compares as an Int.
+    Ty.TyFixed(_) | Ty.TyEnumSet(_) => return Err(NO_CORE + types.show(t)),
+    Ty.TyMap(Ty.TyString, _) | Ty.TyEnumMap(_, _) => return other,
     Ty.TyNamed(q, args) if q == types.TUPLE => {
       let mut items: Array[(String, Ty)] = []
       for x in args { items = items.push(("", x)) }

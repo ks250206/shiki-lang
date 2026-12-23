@@ -4981,7 +4981,10 @@ fn wit_call(cx: Context, initial: State, id: Int, vs: Array[Int], output: types.
 fn wit_text(cx: Context, t: types.Ty, at: ir.Span) -> Result[(String, Bool), Problem] {
   match codec.component_type(cx.p.g, t, []) {
     Ok(x) => Ok(x),
-    Err(message) => Err(Problem { code: "SHK-T011", message, ..hir.reject(at, "") }),
+    Err(message) => {
+      let code = if message.starts_with(codec.NO_CORE) { "SHK-B001" } else { "SHK-T011" }
+      Err(Problem { code, message, ..hir.reject(at, "") })
+    },
   }
 }
 
@@ -5021,8 +5024,7 @@ fn wit_cases(cx: Context, t: types.Ty) -> Array[Array[types.Ty]] {
 // The operation that reads a scalar.
 fn wit_scalar(t: types.Ty) -> String {
   match t {
-    // A U64 is an Int with the same bits.
-    types.Ty.TyInt | types.Ty.TyFixed("U64") => "Wit.int",
+    types.Ty.TyInt => "Wit.int",
     types.Ty.TyF64 => "Wit.f64",
     types.Ty.TyNarrow(_) => "Wit.f32",
     types.Ty.TyBool => "Wit.bool",
