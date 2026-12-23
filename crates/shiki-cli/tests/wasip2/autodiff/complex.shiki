@@ -1,0 +1,12 @@
+fn main() effects { Console } {
+  println([0.5, -1.0, 2.0, 0.25].grad(fn(p: Array[F64]) {
+    let mut e = 0.0
+    for z in p.rfft().unwrap() { e += z.real() * z.real() + 2.0 * z.imag() * z.imag() }
+    e
+  }))
+  println([0.5, -1.0, 2.0].hvp(fn(p: Array[F64]) {
+    let mut e = 0.0
+    for z in [Complex(p[0], p[1]), Complex(p[1], p[2]), Complex(p[2], 1.0)].fft().unwrap() { e += z.abs() }
+    e
+  }, [1.0, 0.0, -1.0]))
+}

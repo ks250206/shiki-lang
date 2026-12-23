@@ -1,0 +1,30 @@
+// Each derivative records about a megabyte. Only the last tape may be alive.
+fn long(x: F64) -> F64 {
+  let mut y = x
+  for i in 0..<4000 { y = y * 0.999 + x }
+  y
+}
+
+fn chain(x: F64, n: Int) -> F64 {
+  let mut y = x
+  for i in 0..<n { y = y + 1.0 }
+  y
+}
+
+fn main() effects { Console } {
+  let mut total = 0.0
+  for i in 0..<300 { total += (1.0 + i.to_f64()).grad(long).unwrap() }
+  println(total)
+  let mut start: Array[F64] = []
+  for i in 0..<256 { start = start.push(i.to_f64() * 0.001) }
+  let mut t = Tensor[F64, 16, 16](start)
+  for i in 0..<60 {
+    t = t.grad(fn(p: Tensor[F64, 16, 16]) { p.matmul(p).tanh().sum() }).unwrap()
+  }
+  println(t.data()[0].is_finite())
+  println(2.0.hvp(long, 1.0))
+  // The tape has a limit, and an exceeded one leaves nothing behind.
+  println(0.0.grad(fn(x: F64) { chain(x, 262144) }))
+  println(0.0.grad(fn(x: F64) { chain(x, 262145) }))
+  println(0.0.grad(fn(x: F64) { chain(x, 10) }))
+}

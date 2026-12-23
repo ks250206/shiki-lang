@@ -295,7 +295,8 @@ pub fn compile(
     let parallel_prelude =
         sources.len() == 2 && sources[1].1 == shiki_interpreter::ir::prelude::PARALLEL;
     let numeric_package = target == "wasm"
-        && (sources.iter().any(|(p, _)| p == "<complex>")
+        && (differentiates(sources)
+            || sources.iter().any(|(p, _)| p == "<complex>")
             || modules
                 .iter()
                 .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy")));
@@ -532,6 +533,20 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     command.args(["--package", "--gc"]);
     let hex = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
     shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
+}
+
+/// Whether a source may take a derivative. Only the Shiki emitter transforms
+/// those (ADR 0370), so a false positive merely tries it as well.
+pub fn differentiates(sources: &[(String, String)]) -> bool {
+    use shiki_syntax::Kind;
+    const METHODS: [&str; 4] = ["grad", "value_and_grad", "hvp", "second_derivative"];
+    sources.iter().any(|(_, text)| {
+        METHODS.iter().any(|m| text.contains(m))
+            && shiki_syntax::lex_recovering(text)
+                .0
+                .iter()
+                .any(|t| t.kind == Kind::Ident && METHODS.contains(&t.text(text)))
+    })
 }
 
 /// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.

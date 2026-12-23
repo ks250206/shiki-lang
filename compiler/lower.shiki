@@ -5789,6 +5789,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
       "to_bits" if (cx.p.table.bootstrap || cx.p.table.language.numbers) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
+      // Native has no Core for this one, and keeps rejecting it (ADR 0370).
+      "stop_gradient" if inferred(cx, c[0])? == types.Ty.TyF64 && !cx.p.table.bootstrap && !cx.p.table.host.services => Op.Intrinsic("ad.stop_gradient", vs),
       "to_string" if (cx.p.table.bootstrap || cx.p.table.language.numbers) && inferred(cx, c[0])? == types.Ty.TyFixed("U64") => Op.Intrinsic("int.unsigned_text", vs),
       "to_f32" | "to_f16" | "to_bf16" if (n.text == "to_f32" || cx.p.table.bootstrap || cx.p.table.language.numbers) => Op.Intrinsic("f64." + n.text, vs),
       "is_infinite" | "is_finite" | "is_nan" if ["F32", "F16", "BF16"].iter().any(fn(w: String) { inferred(cx, c[0]) == Ok(types.Ty.TyNarrow(w)) }) => Op.Intrinsic("f64." + n.text, vs),

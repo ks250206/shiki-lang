@@ -1,0 +1,111 @@
+// Scalar reverse mode: every rule against central differences, closures that
+// capture values, control flow and the errors of a derivative.
+struct Fit { rate: F64, bias: F64, points: Array[F64] }
+enum Shape { Line(F64), Curve(F64, F64) }
+
+fn near(a: F64, b: F64, tolerance: F64) -> Bool { (a - b).abs() <= tolerance * (1.0 + b.abs()) }
+
+fn agrees(name: String, points: Array[F64], f: fn(F64) -> F64) effects { Console } {
+  for x in points {
+    let value = fn(at: F64) { at.value_and_grad(f).unwrap().0 }
+    let h = 0.00001
+    let slope = (value(x + h) - value(x - h)) / (2.0 * h)
+    let bend = (value(x + h) - 2.0 * value(x) + value(x - h)) / (h * h)
+    let d = x.grad(f).unwrap()
+    let dd = x.second_derivative(f).unwrap()
+    if !near(d, slope, 0.000001) { println((name, x, d, "is not", slope)) }
+    if !near(dd, bend, 0.001) { println((name, x, dd, "is not", bend)) }
+    println((name, d, dd))
+  }
+}
+
+fn power(x: F64, n: Int) -> F64 { if n == 0 { 1.0 } else { x * power(x, n - 1) } }
+
+fn area(s: Shape) -> F64 {
+  match s {
+    Shape.Line(a) => a * 2.0,
+    Shape.Curve(a, b) => a * a * b,
+  }
+}
+
+fn main() effects { Console } {
+  let xs = [0.2, 0.7, 0.9]
+  agrees("arithmetic", xs, fn(x: F64) { -x / (1.0 + x) + 2.0 / x - x * x })
+  agrees("exp ln", xs, fn(x: F64) { x.exp() * x.ln() })
+  agrees("sin cos tan", xs, fn(x: F64) { x.sin() * x.cos() + x.tan() })
+  agrees("inverse", xs, fn(x: F64) { x.asin() * x.acos() + x.atan() })
+  agrees("hyperbolic", xs, fn(x: F64) { x.sinh() / x.cosh() + x.tanh() * x })
+  agrees("logs", xs, fn(x: F64) { x.log2() * x.log10() })
+  agrees("sqrt abs", xs, fn(x: F64) { x.sqrt() * (-x).abs() })
+  agrees("powi", xs, fn(x: F64) { x.powi(3) + x.powi(-2) + x.powi(1) + x.powi(0) })
+  agrees("pow", xs, fn(x: F64) { x.pow(2.5) + (2.0).pow(x) + x ** x })
+  agrees("atan2", xs, fn(x: F64) { x.atan2(1.2) + (1.2).atan2(x) + (x * x).atan2(x + 1.0) })
+  agrees("hypot", xs, fn(x: F64) { x.hypot(1.7) + (2.0 * x).hypot(x * x) })
+  agrees("min max", xs, fn(x: F64) { (x * x).max(0.05) + (x * 3.0).min(2.0) + (x * 3.0).clamp(0.0, 1.0) })
+  agrees("steps", xs, fn(x: F64) { x * x + x.floor() + x.round() + x.signum() })
+  agrees("recursion", xs, fn(x: F64) { power(x, 5) })
+  // The parameter is differentiated, what the closure captures is a constant.
+  let scale = 3.0
+  let table = [0.5, 2.0]
+  let captured = fn(x: F64) { scale * x * x + table[0] * x + table[1] }
+  println(2.0.value_and_grad(captured))
+  println(scale.grad(fn(k: F64) { k * 4.0 + table[0] * 2.0 + table[1] }))
+  println(2.0.grad(fn(x: F64) {
+    let inner = fn(y: F64) { y * x * scale }
+    inner(inner(x))
+  }))
+  // The path that ran, not the one that did not.
+  let steps = fn(x: F64) {
+    let mut s = 0.0
+    for i in 0..<5 { if i % 2 == 0 { s += x * i.to_f64() } else { s = s * x } }
+    let mut n = 0
+    while s < 100.0 { s = s * (1.0 + x)
+      n += 1
+    }
+    s + n.to_f64()
+  }
+  println(1.5.value_and_grad(steps))
+  println(3.0.grad(fn(x: F64) { area(if x > 1.0 { Shape.Curve(x, x) } else { Shape.Line(x) }) }))
+  println(0.5.grad(fn(x: F64) { area(if x > 1.0 { Shape.Curve(x, x) } else { Shape.Line(x) }) }))
+  println((1.0, 2.0).value_and_grad(fn(p: (F64, F64)) { p.0 * p.0 * p.1 }))
+  let fit = Fit { rate: 0.5, bias: -1.0, points: [1.0, 2.0, 4.0] }
+  let g = fit.grad(fn(f: Fit) {
+    let mut loss = 0.0
+    for p in f.points {
+      let e = p * f.rate + f.bias
+      loss += e * e
+    }
+    loss
+  }).unwrap()
+  println((g.rate, g.bias, g.points))
+  println([3.0, 1.0].grad(fn(p: Array[F64]) {
+    let mut copy = p
+    copy[1] = copy[0] * 2.0
+    if p[0] >= 3.0 && p == [3.0, 1.0] { copy[1] } else { p[1] }
+  }))
+  println([3.0, 1.0].grad(fn(p: Array[F64]) { p.sorted()[0] }))
+  println([3.0, 4.0].grad(fn(p: Array[F64]) {
+    p.iter().map(fn(x: F64) { x * x }).fold(0.0, fn(a: F64, b: F64) { a + b })
+  }))
+  println(4.0.grad(fn(x: F64) { x * x.stop_gradient() }))
+  println(1.0.value_and_grad(fn(x: F64) { 4.0 }))
+  let empty: Array[F64] = []
+  println(empty.value_and_grad(fn(p: Array[F64]) { scale }))
+  // Errors are values. What the result does not use cannot cause one.
+  println(0.0.grad(fn(x: F64) { x.sqrt() }))
+  println(0.0.grad(fn(x: F64) { x.abs() }))
+  println(0.0.grad(fn(x: F64) { x.ln() }))
+  println(1.0.grad(fn(x: F64) { x / 0.0 }))
+  println((0.0 / 0.0).grad(fn(x: F64) { x }))
+  println(1.0.grad(fn(x: F64) { (-2.0).pow(x) }))
+  println(0.0.grad(fn(x: F64) {
+    let z = x * 1.0e308
+    z + z
+  }))
+  println(0.0.grad(fn(x: F64) { x.sqrt().stop_gradient() + x }))
+  println(1.0.grad(fn(x: F64) { x.to_string().to_f64().unwrap_or(0.0) }))
+  println((-2.0).grad(fn(x: F64) { x.pow(2.0) }))
+  println(0.0.grad(fn(x: F64) { x.atan2(0.0) }))
+  println(0.6.grad(fn(x: F64) { x.recip() }))
+  println(0.6.grad(fn(x: F64) { x.to_f32().to_f64() * x }))
+}

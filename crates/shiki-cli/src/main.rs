@@ -2701,7 +2701,8 @@ fn execute(
                         )
                 )
             });
-        let numeric = has_numeric_imports() || packed_lanes;
+        let numeric =
+            has_numeric_imports() || packed_lanes || backend::differentiates(&diagnostics.original);
         let bytes = if packed_lanes
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy

@@ -12,6 +12,7 @@ module wasmgc
 // are reported at the instruction span.
 
 import ir
+import ad
 import core_opt
 import dump
 import verify
@@ -322,6 +323,10 @@ pub struct Table {
   pub variants: Map[String, Int],
   pub closures: Map[String, Int],
   pub vtables: Map[String, (Int, Array[Int])],
+  // Function types whose values can be differentiated, with the type of the
+  // tracked copy, and the signature of the function that makes it (ADR 0370).
+  pub lifts: Map[String, ir.Ty],
+  pub lift_types: Map[String, Int],
 }
 
 fn index(t: Table, ty: ir.Ty) -> Option[Int] {
@@ -376,7 +381,7 @@ fn append(t: Table, s: SubType) -> (Table, Int) {
 // Array lengths, slice boundaries and all source indices count pairs.
 fn pair(p: ir.Program, t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.Adt(id, _) => p.adts[id].item.name == "@Complex",
+    ir.Ty.Adt(id, args) => p.adts[id].item.name == "@Complex" && args == [ir.Ty.F64],
     _ => false,
   }
 }
@@ -447,7 +452,14 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
       let (t3, result) = intern(p, t, r, span)?
       let (t4, sig) = append(t3, subtype(Composite.CFunc(params, [result])))
       t = Table { closures: t4.closures.insert(key(ty), sig), ..t4 }
-      record([reference(sig), env])
+      if let Some(copy) = t.lifts.get(key(ty)) {
+        let (t5, made) = intern(p, t, copy, span)?
+        let (t6, lift) = append(t5, subtype(Composite.CFunc([env], [made])))
+        t = Table { lift_types: t6.lift_types.insert(key(ty), lift), ..t6 }
+        record([reference(sig), env, reference(lift)])
+      } else {
+        record([reference(sig), env])
+      }
     },
     ir.Ty.Dyn(id, _) => {
       let mut methods: Array[Val] = []
@@ -526,8 +538,8 @@ fn uses_byte_views(p: ir.Program) -> Bool {
   false
 }
 
-pub fn build(p: ir.Program) -> Result[Table, Unsupported] {
-  let mut t = Table { byte_views: uses_byte_views(p), indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
+pub fn build(p: ir.Program, lifts: Map[String, ir.Ty]) -> Result[Table, Unsupported] {
+  let mut t = Table { lifts, lift_types: Map.new(), byte_views: uses_byte_views(p), indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
   for f in p.functions {
     let sig = f.signature
     for a in sig.params {
@@ -558,7 +570,7 @@ pub fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
 // import or helper; host-backed intrinsics stay outside the port.
 fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
   let infinity = [0x44].concat(le64(0x7ff0000000000000))
-  let unary = [("f64.neg", 0x9a), ("f64.abs", 0x99), ("f64.sqrt", 0x9f), ("f64.floor", 0x9c), ("f64.ceil", 0x9b), ("f64.trunc", 0x9d), ("int.to_f64", 0xb9), ("char.code", 0xad), ("char.from", 0xa7)]
+  let unary = [("f64.neg", 0x9a), ("f64.abs", 0x99), ("f64.sqrt", 0x9f), ("f64.floor", 0x9c), ("f64.ceil", 0x9b), ("f64.trunc", 0x9d), ("int.to_f64", 0xb9), ("char.code", 0xad), ("char.from", 0xa7), ("f64.bits", 0xbd), ("f64.from_bits", 0xbf)]
   for (n, op) in unary {
     if n == name {
       return Some(([0], [op]))
@@ -683,6 +695,8 @@ pub struct Extra {
   pub named: Map[String, Int],
   pub printers: Map[String, Int],
   pub trees: Map[Int, (Int, Int)],
+  // The functions that make tracked copies, by `ad.lifter_key`.
+  pub lifters: Map[String, Int],
 }
 
 pub fn add_type(x: Extra, entry: Array[Int]) -> (Extra, Int) {
@@ -787,9 +801,10 @@ fn edge(start: Body, e: ir.Edge, depth: Int) -> Body {
   put(b, [i32c(e.target), lset(b.pc), br(depth + extra)])
 }
 
-fn has_depth(t: ir.Ty) -> Bool {
+// A tracked number counts as the number it stands for (ADR 0370).
+fn has_depth(p: ir.Program, t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.Adt(_, _) => true,
+    ir.Ty.Adt(id, _) => !p.adts[id].item.name.starts_with(ad.MODULE),
     ir.Ty.Array(_) => true,
     ir.Ty.Slice(_) => true,
     _ => false,
@@ -807,6 +822,12 @@ fn in_prelude(b: Body) -> Bool {
     None => false,
   }
 }
+
+fn in_derivative(b: Body) -> Bool { b.p.modules[b.f.signature.module_id].name == ad.MODULE }
+
+// The runtime of derivatives neither recurses without the bound of its tape
+// nor traps, so its calls push no frame.
+fn quiet(p: ir.Program, f: ir.Function) -> Bool { f.signature.item.name.starts_with(ad.MODULE + "::ad_") }
 
 fn check_depth(b: Body, span: ir.Span) -> Body {
   put(trap(put(b, [i32c(if b.x.wasi { 10000 } else { VALUE_DEPTH_LIMIT }), I32_GT_U, IF]), span, "SHK-R005", "value depth limit exceeded"), [END])
@@ -837,7 +858,7 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
     },
     ir.Ty.Array(e) => {
       ops = ops.concat(flat([DROP, i32c(1), lset(1)]))
-      if has_depth(e) && !pair(b.p, e) {
+      if has_depth(b.p, e) && !pair(b.p, e) {
         ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i), AS_NON_NULL]))
         let (b2, inner) = depth_fn(b, e)
         b = b2
@@ -891,7 +912,7 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
   let mut b = put(start, [i32c(0), lset(max)])
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
-    if has_depth(ty) && (mode == -1 || mode == -3 && i >= 3) || mode == i {
+    if has_depth(b.p, ty) && (mode == -1 || mode == -3 && i >= 3) || mode == i {
       let (b2, depth) = depth_fn(b, ty)
       b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
       b = lget(b, max)
@@ -1172,7 +1193,8 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(get(b, x), [read(idx(b, x), 0), i32c(k), I32_EQ])
     },
     ir.Op.Environment(_, xs) => {
-      if !xs.is_empty() {
+      // The copy of a captured function value is not one of the program's.
+      if !xs.is_empty() && !in_derivative(b) {
         // Per-entry Core environment and capture budgets. Empty
         // environments are free.
         b = Body { x: Extra { captures: true, ..b.x }, ..b }
@@ -1193,7 +1215,13 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     ir.Op.Closure(id, env) => {
       let sig = b.t.closures.get(key(ty)).unwrap_or(-1)
       b = adapter(b, id, idx(b, env), sig, false)
-      b = put(get(b, env), [struct_new(index_of(b.t, ty))])
+      b = get(b, env)
+      if let Some(lift) = b.t.lift_types.get(key(ty)) {
+        let code = flat([raw_get(0), cast(idx(b, env)), return_call(b.x.fn_base + b.x.lifters.get(ad.lifter_key(id, ty)).unwrap()), END])
+        let (x, helper) = add_helper(b.x, lift, [], code)
+        b = put(Body { x: Extra { declared: x.declared.push(helper), ..x }, ..b }, [ref_func(helper)])
+      }
+      b = put(b, [struct_new(index_of(b.t, ty))])
     },
     ir.Op.MakeDyn(x, methods) => {
       let (x1, boxed) = add_type(b.x, enc_composite(record([value_of(b.t, local_ty(b, x))])))
@@ -1220,6 +1248,12 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
             b = put(get(b, args[0]), [i32c(0)])
             return Ok(put(get(b, args[0]), [ARRAY_LEN, gc(0x11), uleb(dest), uleb(src), raw_get(dst), AS_NON_NULL]))
           }
+        }
+      }
+      if let ir.Callee.Direct(id) = target {
+        if quiet(b.p, b.p.functions[id]) {
+          for a in args { b = get(b, a) }
+          return Ok(put(b, [call(b.x.fn_base + id)]))
         }
       }
       b = put(site(b, span, "", ""), [call(runtime_index(b.x, FRAME)), DROP])
@@ -1305,6 +1339,23 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
     ir.Op.Intrinsic(name, xs) => {
+      // ADR 0370. `ad.set` gets only buffers that the runtime allocated.
+      match name {
+        "ad.stop_gradient" => return Ok(get(b, xs[0])),
+        "ad.buffer" => return Ok(put(lane_count(put(get(b, xs[0]), [I32_WRAP]), ty), [array_new_default(index_of(b.t, ty))])),
+        "ad.set" => {
+          let t = index_of(b.t, ty)
+          b = get(b, xs[0])
+          if byte_view(b.t, t) { b = put(b, [cast(t)]) }
+          return Ok(get(write_item(put(get(b, xs[1]), [I32_WRAP]), ty, xs[2]), xs[0]))
+        },
+        "ad.lift" => {
+          let t = idx(b, xs[0])
+          b = put(get(b, xs[0]), [read(t, 1)])
+          return Ok(put(get(b, xs[0]), [read(t, 2), call_ref(b.t.lift_types.get(key(local_ty(b, xs[0]))).unwrap())]))
+        },
+        _ => {},
+      }
       // minNum/maxNum: raw Wasm min/max propagate a single NaN.
       // Keep their signed-zero semantics when both operands are numbers.
       if name == "f64.min" || name == "f64.max" {
@@ -1373,7 +1424,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
       if name == "value.nests" {
         let t = local_ty(b, xs[0])
-        if !has_depth(t) {
+        if !has_depth(b.p, t) {
           return Ok(put(b, [i32c(1)]))
         }
         let (ready, depth) = depth_fn(b, t)
@@ -1976,7 +2027,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
   let checked = match o {
     ir.Op.Index(_, _) => false,
     _ => match d.ty {
-      ir.Ty.Array(e) => has_depth(e) && !in_prelude(b),
+      ir.Ty.Array(e) => has_depth(b.p, e) && !in_prelude(b),
       _ => false,
     },
   }
@@ -2804,22 +2855,25 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Resu
     return Ok((b.x, body_bytes(locals, b.out)))
   }
   if sink >= 0 { b = put(b, [raw_get(0), gset(sink)]) }
+  let bounded = !quiet(p, f)
   // Check depth at the real callee, including indirect dispatch.
   // Reserve room for spills in large dispatch functions before Wasmtime's
   // 8 MiB stack guard can terminate the guest without a located diagnostic.
   let frame_budget = 4194304 / (256 + 16 * pc + 8 * f.blocks.len())
   let depth_limit = if b.x.wasi && frame_budget < CALL_DEPTH_LIMIT { frame_budget } else { CALL_DEPTH_LIMIT }
-  b = put(b, [i32c(-2), call(runtime_index(b.x, FRAME)), ltee(pc + 1), i32c(depth_limit), I32_GE_U, IF])
-  match f.kind {
-    ir.FunctionKind.Plain => {
-      b = trap(b, f.signature.item.span, "SHK-R005", "call depth limit exceeded")
-    },
-    // Like `Vm::apply`, report the caller site before entering a lifted function.
-    _ => {
-      b = put(b, [i32c(-1), i64c(0), i64c(0), i64c(0), call(runtime_index(b.x, TRAP)), THROW0])
-    },
+  if bounded {
+    b = put(b, [i32c(-2), call(runtime_index(b.x, FRAME)), ltee(pc + 1), i32c(depth_limit), I32_GE_U, IF])
+    match f.kind {
+      ir.FunctionKind.Plain => {
+        b = trap(b, f.signature.item.span, "SHK-R005", "call depth limit exceeded")
+      },
+      // Like `Vm::apply`, report the caller site before entering a lifted function.
+      _ => {
+        b = put(b, [i32c(-1), i64c(0), i64c(0), i64c(0), call(runtime_index(b.x, TRAP)), THROW0])
+      },
+    }
+    b = put(b, [END])
   }
-  b = put(b, [END])
   // A `br_table` dispatch loop jumps directly to each basic block.
   let n = f.blocks.len()
   b = put(b, [LOOP])
@@ -3030,7 +3084,9 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   if !library && !proxy && !entry.params.is_empty() {
     return Err(unsupported(entry.item.span, "main parameters"))
   }
-  let initial = build(p)?
+  let derivatives = ad.transform(p, if library { [] } else { [main] }).map_err(fn(e: ad.Failure) { unsupported(e.span, e.feature) })?
+  let p = derivatives.program
+  let initial = build(p, derivatives.lifts)?
   let t = if wasi { intern(p, initial, ir.Ty.String, entry.item.span)?.0 } else { initial }
   let mut syscalls: Array[String] = if bench.is_empty() { [] } else { ["clock_time_get"] }
   if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
@@ -3082,7 +3138,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     return Err(unsupported(entry.item.span, "Unicode character properties"))
   }
   let fn_base = if wasi { 14 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
-  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), lifters: derivatives.lifters }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))

@@ -1,0 +1,96 @@
+// Tensor reverse mode. A derivative records tensors, so the values come from
+// value_and_grad and nothing here calls a kernel outside of one.
+struct Layer { w: Tensor[F64, 2, 2], b: Tensor[F64, 2] }
+struct Model { layer: Layer, scale: F64, extra: Array[F64], pair: (F64, Tensor[F32, 1]) }
+
+fn loss(m: Model) -> F64 {
+  let x = Tensor[F64, 1, 2]([1.0, 2.0])
+  let h = x.matmul(m.layer.w).add_bias(m.layer.b).tanh()
+  let s = m.extra[0] * m.extra[1]
+  h.sum() * m.scale + s * s + m.pair.0 * m.pair.1.sum()
+}
+
+fn shared(p: Array[F64]) -> F64 {
+  let a = Tensor[F64, 2, 3](p)
+  let z = a.matmul(a.transpose()).add_bias(Tensor[F64, 2]([p[2], p[4]]))
+  let h = z.tanh()
+  (h * h + z).mean()
+}
+
+fn layers(v: Array[F64]) -> F64 {
+  let t = Tensor[F64, 2, 3](v)
+  let p = (t.exp() / t.sqrt()).softmax()
+  (p * t.tanh().relu()).row_sum().mean() + t.row_max().sum() + t.row_mean().max()
+}
+
+fn check(name: String, p: Array[F64], f: fn(Array[F64]) -> F64) effects { Console } {
+  let h = 0.000001
+  let (value, g) = p.value_and_grad(f).unwrap()
+  let mut v: Array[F64] = []
+  for i in 0..<p.len() { v = v.push(if i % 2 == 0 { 1.0 } else { -2.0 }) }
+  let hv = p.hvp(f, v).unwrap()
+  let mut up = p
+  let mut down = p
+  for i in 0..<p.len() {
+    let mut hi = p
+    let mut lo = p
+    hi[i] = hi[i] + h
+    lo[i] = lo[i] - h
+    let slope = (hi.value_and_grad(f).unwrap().0 - lo.value_and_grad(f).unwrap().0) / (2.0 * h)
+    if (slope - g[i]).abs() > 0.0000001 { println((name, i, g[i], "is not", slope)) }
+    up[i] = up[i] + h * v[i]
+    down[i] = down[i] - h * v[i]
+  }
+  let a = up.grad(f).unwrap()
+  let b = down.grad(f).unwrap()
+  for i in 0..<p.len() {
+    let bend = (a[i] - b[i]) / (2.0 * h)
+    if (bend - hv[i]).abs() > 0.000001 { println((name, i, hv[i], "is not", bend)) }
+  }
+  println((name, value, g, hv))
+}
+
+fn main() effects { Console } {
+  check("shared", [0.1, 0.2, 0.8, -0.4, 0.5, 0.0], shared)
+  check("layers", [0.1, 0.25, 1.0, 0.5, 1.7, 0.75], layers)
+  check("scaled", [0.5, -1.0], fn(p: Array[F64]) {
+    let t = Tensor[F64, 2](p)
+    (t * t - t * 3.0 + t.exp()).sum() + (t * -1.0).mean()
+  })
+  let a = Tensor[F64, 3]([-2.0, 0.0, 3.0])
+  println(a.grad(fn(t: Tensor[F64, 3]) { (t.relu() * t.stop_gradient()).sum() }).unwrap().data())
+  println(Tensor[F64, 3]([3.0, 3.0, -1.0]).grad(fn(t: Tensor[F64, 3]) { t.max() }).unwrap().data())
+  // F32 rounds each value and each gradient.
+  let f = Tensor[F32, 2, 2]([0.1, 0.2, 0.3, 0.4])
+  let (y, df) = f.value_and_grad(fn(t: Tensor[F32, 2, 2]) { (t.matmul(t) / t).sum() }).unwrap()
+  println((y, df.data()))
+  println(f.grad(fn(t: Tensor[F32, 2, 2]) { t.map(fn(x: F64) { x / 3.0 }).sum() }).unwrap().data())
+  println(f.hvp(fn(t: Tensor[F32, 2, 2]) { (t * t * t).sum() }, f).unwrap().data())
+  // Elements are scalars of the same derivative, and back.
+  println([2.0, 3.0].hvp(fn(x: Array[F64]) {
+    let t = Tensor[F64, 1, 2](x)
+    let s = t.matmul(t.transpose()).sum()
+    s * s
+  }, [1.0, -1.0]))
+  println(0.0.second_derivative(fn(x: F64) {
+    let a = Tensor[F64, 1, 1]([x + 1.0])
+    let b = Tensor[F64, 1, 2]([x, x.sqrt()])
+    a.matmul(b).data()[0] + b.transpose().matmul(a).data()[0]
+  }))
+  let t = Tensor[F64, 2, 2]([0.5, -1.0, 2.0, 0.0])
+  println(t.hvp(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x * x * x }).sum() }, t).unwrap().data())
+  match t.grad(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x.sqrt() }).sum() }) {
+    Ok(g) => println(g.data()),
+    Err(e) => println(e),
+  }
+  let m = Model {
+    layer: Layer { w: Tensor[F64, 2, 2]([0.1, -0.2, 0.3, 0.4]), b: Tensor[F64, 2]([0.0, 0.5]) },
+    scale: 2.0,
+    extra: [1.5, -1.0],
+    pair: (3.0, Tensor[F32, 1]([0.25])),
+  }
+  let (l, g) = m.value_and_grad(loss).unwrap()
+  println((l, g.layer.w.data(), g.layer.b.data(), g.scale, g.extra, g.pair.0, g.pair.1.data()))
+  let hv = m.hvp(loss, m).unwrap()
+  println((hv.layer.w.data(), hv.layer.b.data(), hv.scale, hv.extra, hv.pair.0, hv.pair.1.data()))
+}

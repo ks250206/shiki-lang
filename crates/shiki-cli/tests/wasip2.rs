@@ -2,6 +2,8 @@
 //! capture embedded. Guest compilation and execution never get Rust tools.
 #![cfg(not(target_family = "wasm"))]
 use serde_json::Value;
+#[path = "wasip2/autodiff.rs"]
+mod autodiff;
 #[path = "wasip2/support.rs"]
 mod support;
 use std::fs;
