@@ -421,3 +421,108 @@ fn only_a_file_reader_has_a_position() {
         "accepted"
     );
 }
+
+/// `write_at` is the only operation here whose path the native runtime also
+/// resolves without links, so both hosts refuse the same paths (ADR 0381).
+#[test]
+#[cfg(unix)]
+fn write_at_passes_through_no_link() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir_all(base.join("real/deep")).unwrap();
+    fs::write(base.join("real/f"), "abc").unwrap();
+    for (to, link) in [
+        ("real", "alias"),
+        ("real/f", "file"),
+        ("nowhere", "dangling"),
+        ("..", "real/up"),
+    ] {
+        symlink(to, base.join(link)).unwrap();
+    }
+    let denied = "Err(\"permission denied: ";
+    for (path, expected) in [
+        ("alias/f", denied),
+        ("./alias/f", denied),
+        ("alias/deep/missing", denied),
+        ("alias/missing", denied),
+        ("alias/", denied),
+        ("alias/.", denied),
+        ("dangling/f", denied),
+        ("dangling/", denied),
+        ("file/", denied),
+        ("real/up/real/f", denied),
+        ("alias", r#"Err("expected a regular file")"#),
+        ("file", r#"Err("expected a regular file")"#),
+        ("dangling", r#"Err("expected a regular file")"#),
+        ("real/deep", r#"Err("expected a regular file")"#),
+        ("real/deep/", r#"Err("expected a regular file")"#),
+        ("real/f/", "Err(\"not a directory: "),
+        ("real/f/g", "Err(\"not a directory: "),
+        ("real/missing/f", "Err(\"file not found: "),
+        ("missing", "Err(\"file not found: "),
+        (".", r#"Err("cannot modify the granted root")"#),
+    ] {
+        let out = run(
+            base,
+            all(None),
+            &format!("println(await fs.write_at({path:?}, 0, [90]))"),
+        );
+        let expected = if expected.ends_with(": ") {
+            format!("{expected}{path}\")")
+        } else {
+            expected.into()
+        };
+        assert_eq!(out, format!("{expected}\nOk(())\n"), "{path}");
+    }
+    assert_eq!(fs::read(base.join("real/f")).unwrap(), b"abc");
+    for path in ["real/f", "./real//f", "real/./f"] {
+        let body = format!("await fs.write_at({path:?}, 1, [90])?");
+        assert_eq!(run(base, all(None), &body), "Ok(())\n", "{path}");
+        assert_eq!(fs::read(base.join("real/f")).unwrap(), b"aZc", "{path}");
+        fs::write(base.join("real/f"), "abc").unwrap();
+    }
+}
+
+/// The frozen checker sees the new operations as declarations, so the Rust
+/// backend itself must find that a program needs the file runtime.
+#[test]
+fn a_program_with_only_a_new_operation_carries_the_file_runtime() {
+    let lower = |source: &str| {
+        let program = load_extended(source, |_| None).unwrap();
+        let checked = check(&program).unwrap();
+        (
+            checked.lower_native().unwrap().0,
+            checked.runtime_features().contains(&"files"),
+        )
+    };
+    for (body, call) in [
+        (
+            r#"async fn main() -> Result[Unit, String] effects { Async, FileSystem } { await Fs.write_at("f", 0, [65]) }"#,
+            r#"host::fs("Fs.write_at""#,
+        ),
+        (
+            r#"
+async fn all(r: FileReader) effects { Async, FileSystem } { let _ = await Task.all([r], 1, Fs.position) }
+async fn main() -> Result[Unit, String] effects { Async, FileSystem } { await all(await Fs.open_reader("a")?); Ok(()) }"#,
+            r#"host::fs("Fs.position""#,
+        ),
+        (
+            r#"
+struct Log { path: String }
+impl Log {
+  async fn mark(self: Log) -> Result[Unit, String] effects { Async, FileSystem } { await Fs.write_at(self.path, 0, [35]) }
+}
+async fn main() -> Result[Unit, String] effects { Async, FileSystem } { await Log { path: "f" }.mark() }"#,
+            r#"host::fs("Fs.write_at""#,
+        ),
+    ] {
+        let (code, files) = lower(body);
+        assert!(code.contains("pub mod host {"), "{body}");
+        assert!(code.contains(call), "{body}");
+        assert!(!code.contains("unavailable file operation"), "{body}");
+        assert!(files, "{body}");
+    }
+    let (code, files) = lower("async fn main() effects { Async, Console } { println(1) }");
+    assert!(!code.contains("pub mod host {") && !files);
+}

@@ -5,6 +5,7 @@ use crate::codec::Dialect;
 use crate::standard::{self, TextEncoding};
 use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use std::{
+    ffi::OsStr,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -140,6 +141,33 @@ fn inspect(dir: &Dir, path: &Path) -> std::io::Result<Metadata> {
     } else {
         dir.symlink_metadata(path)
     }
+}
+
+/// The metadata of a component of a path that may not pass through a symbolic
+/// link. `directory` tells whether the path needs a directory here.
+fn unlinked(dir: &Dir, name: &OsStr, directory: bool) -> std::io::Result<Metadata> {
+    let meta = dir.symlink_metadata(name)?;
+    if !directory || meta.is_dir() {
+        Ok(meta)
+    } else if meta.is_symlink() {
+        Err(ErrorKind::PermissionDenied.into())
+    } else {
+        Err(ErrorKind::NotADirectory.into())
+    }
+}
+
+/// Open the directory of the last component without passing through a link,
+/// like the native runtime (ADR 0381). Each directory is opened from the one
+/// before it, so a link that replaces one meanwhile cannot lead out of it.
+fn unlinked_parent(dir: &Dir, path: &Path) -> std::io::Result<Dir> {
+    let mut dir = dir.try_clone()?;
+    for part in path.parent().into_iter().flat_map(Path::components) {
+        if let Component::Normal(name) = part {
+            unlinked(&dir, name, true)?;
+            dir = dir.open_dir(name)?;
+        }
+    }
+    Ok(dir)
 }
 
 /// The directory in which the last component is looked up must exist.
@@ -859,34 +887,36 @@ impl Files {
                     }
                 }
             }
-            "Fs.append_writer" | "Fs.write_at" => {
-                let patch = if name == "Fs.write_at" {
-                    let data = standard::bytes(&args[2])?;
-                    if data.len() > limit {
-                        return Err("byte limit exceeded".into());
-                    }
-                    Some(data)
-                } else {
-                    None
-                };
+            "Fs.append_writer" => {
                 if path.file_name().is_none() {
                     return Err("cannot modify the granted root".into());
                 }
                 if !inspect(dir, path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
-                let mut options = OpenOptions::new();
-                match patch {
-                    Some(_) => options.write(true),
-                    None => options.append(true),
+                let file = dir.open_with(path, OpenOptions::new().append(true))?;
+                let stat = file.metadata()?;
+                if !stat.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                return Ok(super::io::Writer::handle(file, true, limit));
+            }
+            "Fs.write_at" => {
+                let data = standard::bytes(&args[2])?;
+                if data.len() > limit {
+                    return Err("byte limit exceeded".into());
+                }
+                let Some(leaf) = path.file_name() else {
+                    return Err("cannot modify the granted root".into());
                 };
-                let file = dir.open_with(path, &options)?;
+                let dir = unlinked_parent(dir, path)?;
+                if !unlinked(&dir, leaf, asks_directory(path))?.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                let file = dir.open_with(leaf, OpenOptions::new().write(true))?;
                 if !file.metadata()?.is_file() {
                     return Err("expected a regular file".into());
                 }
-                let Some(data) = patch else {
-                    return Ok(super::io::Writer::handle(file, true, limit));
-                };
                 super::io::write_at(file, args[1].integer(), &data, limit)?;
             }
             "Fs.create_writer" => {

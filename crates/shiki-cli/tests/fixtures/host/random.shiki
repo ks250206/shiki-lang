@@ -118,6 +118,18 @@ async fn write() effects { Async, FileSystem, Console } {
   println(await fs.write_at("empty.txt", 0, page.push(0)))
 }
 
+// No component of the path may be a link, even inside the root.
+async fn links() effects { Async, FileSystem, Console } {
+  let paths = [
+    "alias/f", "./alias/f", "alias/missing", "alias/", "alias/.", "alias", "file", "file/", "dangling/f",
+    "dangling/", "dangling", "real/up/real/f", "real/", "real/f/", "real/f/g", "real/missing/f",
+  ]
+  for path in paths {
+    println((path, await fs.write_at(path, 0, [88])))
+  }
+  println(await fs.write_at("./real//f", 1, [78]))
+}
+
 async fn shared() -> Result[Unit, String] effects { Async, FileSystem, Console } {
   let r = await Fs.open_reader("large.bin")?
   println(await Task.join(io.read_at(r, 16777216, 3), io.read_at(r, 0, 2)))
@@ -131,5 +143,6 @@ async fn main() effects { Async, FileSystem, Console } {
   println(await cursor())
   println(await invalid())
   await write()
+  await links()
   println(await shared())
 }

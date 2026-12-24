@@ -3000,9 +3000,23 @@ fn host_handles() {
     cases.push(
         "async fn go(r: Stdin) -> Result[Option[String], String] effects { Async, FileSystem } { await Io.read_line(r) }".into(),
     );
+    // ADR 0381. A socket has no position.
+    let sockets = cases.len();
+    for (call, result) in [
+        ("seek(s, \"start\", 0)", "Int"),
+        ("read_at(s, 0, 1)", "Array[Int]"),
+        ("position(s)", "Int"),
+    ] {
+        cases.push(format!(
+            "async fn go(s: TcpStream) -> Result[{result}, String] effects {{ Async, FileSystem }} {{ await Fs.{call} }}"
+        ));
+    }
     for (i, src) in cases.iter().enumerate() {
         let report = reference(&vec![("@".into(), src.clone())]);
         assert_eq!(report.starts_with('!'), i >= accepted, "{src} {report}");
+        if i >= sockets {
+            assert!(report.contains("SHK-T001"), "{src} {report}");
+        }
     }
     let cases: Vec<&str> = cases.iter().map(String::as_str).collect();
     assert_same(&cases);

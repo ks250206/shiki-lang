@@ -108,6 +108,14 @@ empty write performs all of them. The bytes are written in place, so an error
 of the operating system can leave a part of them. `Fs.replace_bytes` remains
 the atomic way to replace a file.
 
+No component of the path may be a symbolic link. A link to the file itself is
+`Err("expected a regular file")`. A link where the path needs a directory is
+`Err("permission denied: <path>")`, also when it stays inside the root. The C
+runtime opens every path this way (ADR 0349), so the interpreter does the same
+for `write_at` and both hosts refuse the same paths. The older operations of
+the interpreter still follow such a directory link through cap-std. Changing
+them would break programs that run today.
+
 `write_at` takes a path, like `Fs.append_text`. The alternatives were:
 
 - **A handle that reads and writes at positions.** It needs a new built-in type
@@ -144,10 +152,17 @@ of the interpreter.
 | --- | --- | --- |
 | Interpreter | yes | yes |
 | Native, Core and legacy pipelines, Linux and macOS | yes | yes |
-| Native, Windows | yes | SHK-B001, like every other native write |
+| Native, Windows, Core pipeline | yes | SHK-B001, like every other write |
+| Native, Windows, legacy pipeline | yes | yes |
 | WASI P1, WASI P2 | SHK-B001 | SHK-B001 |
 | Wasm-GC, JavaScript, browser, component | SHK-B001 | SHK-B001 |
 | Playground | no file access | no file access |
+
+The legacy pipeline bundles the interpreter, which uses cap-std on Windows. The
+C runtime of Native Core has only file reading there (ADR 0349). `--pipeline
+core` and object output therefore report SHK-B001 for `write_at`, as for
+`Fs.write_bytes` and `Fs.create_writer`. `--pipeline auto` falls back to the
+bundled interpreter. None of this was run on Windows.
 
 Preview 1 has `fd_pread` and `fd_pwrite`, so WASI can follow. Its stream
 runtime (ADR 0358) needs the changes to the buffer described above first.
@@ -157,13 +172,15 @@ runtime (ADR 0358) needs the changes to the buffer described above first.
 - `crates/shiki-interpreter/tests/file_random_access.rs`: files of 16 MiB + 5,
   33 MiB and 5 GiB + 1 read from their end under the default limit and a limit
   of 64 bytes, stale read-ahead, the end and appended data, concurrent reads,
-  invalid positions and sizes, closed readers, each permission, and the type
-  error for every other handle.
+  invalid positions and sizes, closed readers, each permission, paths through
+  symbolic links, the type error for every other handle, and the file runtime
+  in the Rust source of a program that only calls `write_at`.
 - `crates/shiki-rt/tests/host_ops.c`: the same rules in the C runtime,
   including a sparse file of 5 GiB.
 - `crates/shiki-cli/tests/selfhost/host_ops.rs` with
   `tests/fixtures/host/random.shiki`: Native Core and the interpreter print the
-  same results and leave the same files under nine policies.
+  same results and leave the same files under nine policies, also for paths
+  through symbolic links inside the root.
 - The rejection of the operations on each other target is checked in
   `crates/shiki-cli/tests/portable_standard.rs` and
   `crates/shiki-cli/tests/wasi_host.rs`. The type errors of the Stage 2 checker

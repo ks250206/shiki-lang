@@ -448,6 +448,8 @@ struct Lower<'a> {
     coop_sync: HashSet<usize>,
     /// A WASI module, which has no file access (ADR 0183).
     wasm: bool,
+    /// Whether the program uses file access, so its streams are files.
+    files: bool,
     /// Host operations that an enclosing handler of the task being lowered
     /// answers, as in `Http.handle(Http.get(..), get)` (ADR 0183).
     answered: Vec<&'static str>,
@@ -1199,11 +1201,40 @@ impl Checked<'_> {
         Ok(out)
     }
 
+    /// Whether the program uses file access. The checker records the `Fs`
+    /// operations it knows. Those of [`crate::sync_api::file_operation`] are
+    /// declarations to it, so their calls are found here (ADR 0381).
+    fn uses_files(&self) -> bool {
+        let found = |f: &Function| {
+            f.body.any(&mut |e: &Expr| {
+                let name = match &e.kind {
+                    ExprKind::Call(n, _) => &n.text,
+                    ExprKind::Var(n) => &n.text,
+                    _ => return false,
+                };
+                crate::sync_api::file_operation(name)
+            })
+        };
+        self.runtime.contains("files")
+            || self.program.functions.iter().any(found)
+            || self
+                .program
+                .impls
+                .iter()
+                .flat_map(|i| &i.methods)
+                .any(found)
+            || self.globals.inherited.iter().any(|(_, _, f)| found(f))
+    }
+
     /// The runtime modules a program carries: the standard modules it uses,
     /// the codec runtime and file access (ADR 0183).
     fn runtime_modules(&self, wasm: bool) -> Modules {
-        let files = self.runtime.contains("files") && !wasm;
+        let uses_files = self.uses_files();
+        let files = uses_files && !wasm;
         let mut standard = self.runtime.clone();
+        if uses_files {
+            standard.insert("files");
+        }
         // Scene imports the byte and image types even for the Edition 2026
         // plotting APIs. Retain their host codecs only for reachable calls.
         // Library builds without an entry must keep all exported roots.
@@ -1343,6 +1374,7 @@ impl Checked<'_> {
                 .collect(),
             coop_sync: HashSet::new(),
             wasm,
+            files: self.uses_files(),
             answered: Vec::new(),
             always_answered: compute_always_answered(self.program, self, |_, _| {}),
             current_always_answered: 0,
@@ -3853,6 +3885,11 @@ impl Lower<'_> {
             writeln!(out,"pub(crate) fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{crate::bytes::run({:?},&args,{:?})}}",op.name(),f.name.span).unwrap();
             return;
         }
+        // Reached when the operation is passed as a function value.
+        if self.files && !self.wasm && crate::sync_api::file_operation(&f.name.text) {
+            writeln!(out,"pub(crate) async fn {id}(args:Vec<V>,_:usize)->Fallible<V>{{host::fs({:?},args,{:?}).await}}",f.name.text,f.name.span).unwrap();
+            return;
+        }
         self.current_always_answered = self
             .always_answered
             .get(&(std::ptr::from_ref(f) as usize))
@@ -4403,7 +4440,7 @@ impl Lower<'_> {
                 "Io.read" | "Io.read_line" | "Io.read_until" | "Io.write" | "Io.flush"
                 | "Io.close"
                     if !self.wasm
-                        && self.checked.runtime.contains("files")
+                        && self.files
                         && !self.checked.globals.functions.contains_key(name)
                         && !self.locals.contains(name) =>
                 {

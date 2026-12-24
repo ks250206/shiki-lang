@@ -26,7 +26,8 @@ struct Suite<'a> {
     src: &'a Path,
     exe: &'a Path,
     build: &'a dyn Fn(),
-    /// Whether each run starts with large.bin, a sparse file over 16 MiB.
+    /// Whether each run starts with large.bin, a sparse file over 16 MiB, and
+    /// links inside the granted directory.
     large: Cell<bool>,
 }
 
@@ -104,6 +105,17 @@ impl Suite<'_> {
             file.set_len(16 * 1024 * 1024 + 3).unwrap();
             file.seek(std::io::SeekFrom::End(0)).unwrap();
             file.write_all(b"last\n!").unwrap();
+            // Links that stay inside the granted directory.
+            fs::create_dir(self.work.join("real")).unwrap();
+            fs::write(self.work.join("real/f"), "inside").unwrap();
+            for (to, link) in [
+                ("real", "alias"),
+                ("real/f", "file"),
+                ("nowhere", "dangling"),
+                ("..", "real/up"),
+            ] {
+                std::os::unix::fs::symlink(to, self.work.join(link)).unwrap();
+            }
         }
         let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         fs::set_permissions(self.python(), executable).unwrap();
@@ -326,6 +338,10 @@ fn random_access(suite: &Suite, policy: &str) {
         let (output, tree) = suite.compare(true, &policy, &[]);
         success(output);
         assert!(!tree.iter().any(|(p, _)| p == "/missing.txt"), "{policy}");
+        // Only the write that passes through no link reaches the file.
+        let inside = tree.iter().find(|(p, _)| p == "/real/f").unwrap();
+        let expected: &[u8] = if changes { b"iNside" } else { b"inside" };
+        assert_eq!(inside.1.as_deref(), Some(expected), "{policy}");
         suite.reset(&policy);
         let mut before = Vec::new();
         entries(&suite.work, "", &mut before);

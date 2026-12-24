@@ -345,7 +345,7 @@ const MODULE_OVERRIDES = {
   // ---- Filesystem & Environment ----
   fs: {
     interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
-    native: full('完全対応（--policy 必須・同梱: files）', 'Full support (requires --policy & bundled: files)'),
+    native: full('完全対応（--policy 必須・同梱: files。Windows の Native Core は読み取りのみで、Fs.write_at などの書き込みは SHK-B001。--pipeline legacy では可）', 'Full support (requires --policy & bundled: files; on Windows, Native Core only reads and rejects writes such as Fs.write_at with SHK-B001, while --pipeline legacy runs them)'),
     wasm: partial('一部対応（直接出力で許可したルートのみ。Fs.write_at は未実装）', 'Partial (granted roots on the direct backend; no Fs.write_at)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob/write_at 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob/write_at unsupported)'),

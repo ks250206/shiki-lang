@@ -69,9 +69,10 @@ async fn tail(path: String, bytes: Int) -> Result[Array[String], String] effects
   defer { let _ = await Io.close(r) }
   let size = await io.seek(r, io.SeekFrom.End(0))?
   if size > bytes {
-    let _ = await io.seek(r, io.SeekFrom.End(0 - bytes))?
-    // The position may be inside a line, so skip to the next one.
-    let _ = await io.read_line(r)?
+    // Skip the rest of a line that starts earlier. Starting one byte
+    // before the range keeps a line that begins exactly there.
+    let _ = await io.seek(r, io.SeekFrom.End(0 - bytes - 1))?
+    let _ = await Io.read_until(r, 10, bytes + 1)?
   } else {
     let _ = await io.seek(r, io.SeekFrom.Start(0))?
   }
@@ -100,14 +101,16 @@ async fn main() effects { Async, FileSystem, Console } {
 
 - `read_at` neither uses nor changes the position of `Io.read` and the other reads. Tasks can share one `FileReader` and read separate ranges at the same time with `Task.all`.
 - `seek` drops the bytes that were read ahead, so the next read returns the current contents of the file. `position` does not count bytes read ahead. After `Io.read_line` it is the start of the next line.
+- A position counts bytes, so it can be inside a line or a UTF-8 character. `Io.read_line` from the middle of a character fails with `invalid UTF-8 line` and closes the reader. The example skips to the next line with `Io.read_until`, which reads bytes.
 - Once a read has returned `None`, later reads do too until a `seek`. To read what was appended since, call `io.seek(r, io.SeekFrom.Current(0))` first.
 - A position is valid from 0 to the size of the file. Anything else, including an overflow, is `Err("position is before the start of the file")` or `Err("position is past the end of the file")`. After a failure the reader is still open at the same position.
 - `n` in `read_at` ranges from 1 to the smaller of `file_limit` and 16 MiB. The size of the file is not limited, so the end of a much larger file can be read.
 - `write_at` needs the `modify` permission. `create` alone is not enough, and even with it `write_at` never creates a file. It never truncates one either, and it rejects a position that would leave a gap after the end. One call writes at most the smaller of `file_limit` and 16 MiB. If the file grows, its new size must be within `file_limit`.
+- `write_at` follows no symbolic link, neither as the file nor as a directory on the way. A path through a linked directory is `Err("permission denied: …")`, even if the link stays inside the root.
 - `write_at` changes the file in place, so a failure can leave part of the data written. Use `Fs.replace_bytes` to replace a whole file atomically.
 - A handle without a position, such as `TcpStream` or `Stdin`, is a type error (`SHK-T001`).
 
-The interpreter and native builds, including `--pipeline core`, give the same results. Like other writes, `write_at` is not available in native Windows builds. WebAssembly, JavaScript and browser builds report `SHK-B001`. [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) explains the design.
+The interpreter and native builds, including `--pipeline core`, give the same results. On Windows, `write_at` works in the interpreter and in builds that bundle it (`--pipeline legacy`, or `auto` as its fallback). Native Core for Windows only reads files, so `--pipeline core` and object files report `SHK-B001`, as for every other write. WebAssembly, JavaScript and browser builds report `SHK-B001`. [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) explains the design.
 
 ## Accept any source of input
 

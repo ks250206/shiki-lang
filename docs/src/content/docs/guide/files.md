@@ -224,9 +224,10 @@ async fn tail(path: String, bytes: Int) -> Result[Array[String], String] effects
   defer { let _ = await Io.close(r) }
   let size = await io.seek(r, io.SeekFrom.End(0))?
   if size > bytes {
-    let _ = await io.seek(r, io.SeekFrom.End(0 - bytes))?
-    // 行の途中から始まるため、次の改行まで読み飛ばす。
-    let _ = await io.read_line(r)?
+    // 範囲より前から続く行の残りを読み飛ばす。1 バイト手前から始めると、
+    // 範囲の先頭がちょうど行頭でも、その行を失わない。
+    let _ = await io.seek(r, io.SeekFrom.End(0 - bytes - 1))?
+    let _ = await Io.read_until(r, 10, bytes + 1)?
   } else {
     let _ = await io.seek(r, io.SeekFrom.Start(0))?
   }
@@ -255,14 +256,16 @@ async fn main() effects { Async, FileSystem, Console } {
 
 - `read_at` は `Io.read` などの読み取り位置を使わず、変えもしません。1 つの `FileReader` を複数のタスクで共有し、`Task.all` で別々の範囲を同時に読めます。
 - `seek` は先読みしたバイトを捨てるので、その後の読み取りはファイルの現在の内容を返します。`position` は先読みした分を数えません。`Io.read_line` で 1 行読んだ直後なら、次の行の先頭です。
+- 位置はバイト単位なので、行や UTF-8 の文字の途中にもなります。文字の途中から `Io.read_line` を呼ぶと `invalid UTF-8 line` で失敗し、`FileReader` は閉じます。例では、バイト単位で読む `Io.read_until` を使って次の行頭まで進めています。
 - 終端の `None` は、`seek` するまで変わりません。読み終えたファイルに追記された分は、`io.seek(r, io.SeekFrom.Current(0))` の後に読めます。
 - 指定できる位置は 0 からファイルの大きさまでです。範囲外と桁あふれは `Err("position is before the start of the file")` または `Err("position is past the end of the file")` です。これらの操作が失敗しても `FileReader` は開いたままで、位置も変わりません。
 - `read_at` の `n` は 1 から、`file_limit` と 16 MiB の小さい方までです。ファイル自体の大きさは制限しないので、上限より大きなファイルの末尾も読めます。
 - `write_at` には `modify` 権限が必要です。`create` だけでは使えず、`create` があってもファイルを作りません。切り詰めることもなく、終端より先に隙間を作る位置は `Err` です。1 回に書けるのは `file_limit` と 16 MiB の小さい方までで、ファイルが大きくなる場合だけ、書いた後の大きさが `file_limit` 以内かを確かめます。
+- `write_at` はシンボリックリンクをたどりません。ファイル自体だけでなく途中のディレクトリがリンクの場合も同じで、リンク先がルートの中でも `Err("permission denied: …")` です。
 - `write_at` は書き換えを直接行うため、途中で失敗すると一部だけが書き換わることがあります。全体を原子的に置き換えるには `Fs.replace_bytes` を使ってください。
 - `TcpStream` や `Stdin` のように位置を持たないハンドルを渡すと、型検査で `SHK-T001` になります。
 
-インタプリタとネイティブ（`--pipeline core` を含む）で同じ結果になります。ただし `write_at` は、ほかの書き込みと同じくネイティブの Windows では使えません。WASM・JavaScript・ブラウザ向けのビルドは `SHK-B001` を返します。設計の理由は [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) にあります。
+インタプリタとネイティブ（`--pipeline core` を含む）で同じ結果になります。Windows では、`write_at` はインタプリタと、インタプリタを同梱するビルド（`--pipeline legacy`、または `auto` が切り替えた場合）で動きます。Windows の Native Core はファイルの読み取りにだけ対応するため、`--pipeline core` とオブジェクトファイルの出力は、ほかの書き込みと同じく `SHK-B001` になります。WASM・JavaScript・ブラウザ向けのビルドは `SHK-B001` を返します。設計の理由は [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) にあります。
 
 ## 入力の種類によらずに読み書きする
 
