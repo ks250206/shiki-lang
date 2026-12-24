@@ -16,6 +16,7 @@ fn run(source: &str, args: &[&str], stage: Option<&std::path::Path>) -> String {
         .current_dir(dir.path())
         .args(["run", "main.shiki"])
         .args(args)
+        .env("SHIKI_CACHE_DIR", dir.path().join("cache"))
         .env_remove("SHIKI_STAGE2_BIN")
         .env_remove("SHIKI_FRONTEND");
     if let Some(stage) = stage {
@@ -36,8 +37,16 @@ fn interpreter_and_native_core_agree() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(not(shiki_embedded_stage2))]
     let stage = {
-        let path = dir.path().join("stage.exe");
-        stage1::build(&path);
+        let path = std::env::var_os("SHIKI_TEST_STAGE2").map_or_else(
+            || {
+                let seed = dir
+                    .path()
+                    .join(format!("stage{}", std::env::consts::EXE_SUFFIX));
+                stage1::build(&seed);
+                seed
+            },
+            |p| std::fs::canonicalize(p).expect("SHIKI_TEST_STAGE2"),
+        );
         Some(path)
     };
     #[cfg(shiki_embedded_stage2)]

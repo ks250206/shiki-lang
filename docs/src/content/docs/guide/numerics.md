@@ -408,7 +408,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
     match opt.lbfgsb_advance(state, value, grad)? {
       opt.LbfgsbStep.Evaluate(_, next) => {
         let saved = Json.encode(next.save())?
-        state = opt.lbfgsb_restore(Json.decode[opt.LbfgsbSnapshot](saved)?)?
+        let snap: opt.LbfgsbSnapshot = Json.decode(saved)?
+        state = opt.lbfgsb_restore(snap)?
       },
       opt.LbfgsbStep.Converged(r) => {
         println(format("converged at ({:.5f}, {:.5f})", r.x[0], r.x[1]))

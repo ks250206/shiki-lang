@@ -135,12 +135,12 @@ HDF5 のグループ、データセット、属性を、Python も libhdf5 も�
 ```shiki
 import std.hdf5
 
-async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
-  let file = await hdf5.inspect_file("run.h5")?
+async fn read_run(path: String) -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let file = await hdf5.inspect_file(path)?
   for d in file.datasets {
     println(d.path + " " + d.shape.to_string() + " " + d.unsupported)
   }
-  let x = await hdf5.read_dataset("run.h5", "/run/positions")?
+  let x = await hdf5.read_dataset(path, "/run/positions")?
   println(x.at([0, 0, 2])?)
   if let Some(units) = x.attribute("units") { println(units.text()) }
   Ok(())

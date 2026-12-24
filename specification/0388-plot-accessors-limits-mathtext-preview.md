@@ -338,7 +338,7 @@ and a comparison of an exported file with `shiki run` output.
 
 ## Verification
 
-`cargo test -p shiki-cli --test plot_core` runs
+`cargo test -p shiki-cli --test selfhost_plot_core` runs
 [`plot_series.shiki`](../crates/shiki-cli/tests/fixtures/plot_series.shiki) and
 [`plot_mathtext.shiki`](../crates/shiki-cli/tests/fixtures/plot_mathtext.shiki)
 in the interpreter and with `--target native --pipeline core`, and requires

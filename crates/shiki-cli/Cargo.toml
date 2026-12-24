@@ -138,8 +138,8 @@ name = "plot"
 path = "tests/plot.rs"
 
 [[test]]
-name = "plot_core"
-path = "tests/plot_core.rs"
+name = "selfhost_plot_core"
+path = "tests/selfhost_plot_core.rs"
 
 [[test]]
 name = "portable_standard"
