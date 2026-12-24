@@ -14,6 +14,7 @@ from update_readme import check_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_TAG_RE = re.compile(r"^v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RELEASE_TARGETS = (
     "x86_64-unknown-linux-gnu",
     "aarch64-apple-darwin",
@@ -90,7 +91,10 @@ def stage_release_assets(candidates_dir, vsix_path, output_dir, version, revisio
     candidates_dir = Path(candidates_dir)
     vsix_path = Path(vsix_path)
     output_dir = Path(output_dir)
-    require(bool(revision) and len(revision) == 40, f"expected 40-char commit SHA, got {revision!r}")
+    require(
+        isinstance(revision, str) and COMMIT_SHA_RE.fullmatch(revision) is not None,
+        f"expected 40-char lowercase hex commit SHA, got {revision!r}",
+    )
     require(vsix_path.is_file() and vsix_path.stat().st_size > 0, f"missing VSIX artifact: {vsix_path}")
 
     output_dir.mkdir(parents=True, exist_ok=True)

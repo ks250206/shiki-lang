@@ -141,6 +141,11 @@ class ReleaseTagTests(unittest.TestCase):
         meta["revision"] = revision
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
+        # Invalid commit SHA formats must fail strictly (40-char lowercase hex only)
+        for bad_rev in ("", "abc123", "g" * 40, "A" * 40, "a" * 39 + " "):
+            with self.subTest(bad_rev=bad_rev), self.assertRaisesRegex(ValueError, "40-char lowercase hex"):
+                stage_release_assets(candidates, vsix, self.base / "staged-bad-sha", self.version, bad_rev)
+
         # Missing OS archive must fail (no partial release)
         (candidates / f"shiki-{self.version}-{RELEASE_TARGETS[1]}.zip").unlink()
         with self.assertRaisesRegex(ValueError, "missing release artifact"):

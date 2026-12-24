@@ -1015,8 +1015,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIsInstance(job["timeout-minutes"], int, name)
             self.assertGreater(job["timeout-minutes"], 0, name)
 
-    def test_minimal_permissions_only_on_publish_job(self):
+    def test_minimal_permissions_and_read_only_stage_separation(self):
         self.assertEqual(self.release["permissions"], {"contents": "read"})
+        self.assertIn("stage", self.jobs)
         for name, job in self.jobs.items():
             if name == "publish":
                 self.assertEqual(
@@ -1029,6 +1030,34 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 )
             else:
                 self.assertNotIn("permissions", job, f"{name} must inherit read-only permissions")
+
+        stage = self.jobs["stage"]
+        self.assertEqual(
+            set(stage["needs"]),
+            {
+                "verify-tag",
+                "editor",
+                "build-linux",
+                "verify-linux-glibc",
+                "build-macos",
+                "build-windows",
+            },
+        )
+        stage_runs = "\n".join(s.get("run", "") for s in stage["steps"])
+        self.assertIn("scripts/release_tag.py stage", stage_runs)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", stage_runs)
+        self.assertTrue(
+            any(s.get("with", {}).get("name") == "release-staged-bundle" for s in stage["steps"])
+        )
+
+    def test_no_raw_github_context_interpolation_in_run_blocks(self):
+        for name, job in self.jobs.items():
+            for idx, step in enumerate(job.get("steps", [])):
+                run = step.get("run", "")
+                self.assertNotIn("${{ github.ref", run, f"{name} step {idx} interpolates github.ref")
+                self.assertNotIn("${{ github.event", run, f"{name} step {idx} interpolates github.event")
+                self.assertNotIn("${{ github.sha", run, f"{name} step {idx} interpolates github.sha")
+                self.assertNotIn("${{", run, f"{name} step {idx} must pass expressions via env:")
 
     def test_all_external_actions_are_sha_pinned_and_wasmtime_uses_composite_action(self):
         sha_pin = re.compile(r"^[^/]+/[^@]+@[0-9a-f]{40}$")
@@ -1047,7 +1076,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 f"{os_job} must install Wasmtime via SHA-256-pinned composite action",
             )
 
-    def test_all_or_nothing_three_os_gate_and_supply_chain_attestation(self):
+    def test_publish_requires_protected_tag_all_three_os_and_remote_tag_match(self):
         pub = self.jobs["publish"]
         self.assertEqual(
             set(pub["needs"]),
@@ -1058,8 +1087,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "verify-linux-glibc",
                 "build-macos",
                 "build-windows",
+                "stage",
             },
         )
+        job_if = pub.get("if", "")
+        self.assertIn("github.event_name == 'push'", job_if)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", job_if)
+        self.assertIn("github.ref_protected == true", job_if)
+
         steps = pub["steps"]
         attest_steps = [
             s for s in steps
@@ -1069,23 +1104,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
         subject_path = attest_steps[0]["with"]["subject-path"]
         self.assertIn("dist/release/shiki-*.zip", subject_path)
         self.assertIn("dist/release/shiki-lang.vsix", subject_path)
-        self.assertEqual(
-            attest_steps[0]["if"],
-            "needs.verify-tag.outputs.should_publish == 'true'",
-        )
         runs = "\n".join(s.get("run", "") for s in steps)
-        self.assertIn("scripts/release_tag.py stage", runs)
+        self.assertIn("git ls-remote origin", runs)
+        self.assertIn("EXPECTED_SHA", runs)
         self.assertIn("sha256sum -c SHA256SUMS.txt", runs)
         self.assertIn("gh release create", runs)
         self.assertIn("--verify-tag", runs)
 
-    def test_tag_check_linux_glibc_and_windows_offline_isolation(self):
+    def test_tag_check_linux_glibc_bash_and_windows_offline_isolation(self):
         verify_runs = "\n".join(s.get("run", "") for s in self.jobs["verify-tag"]["steps"])
         self.assertIn("scripts/release_tag.py check", verify_runs)
 
         glibc = self.jobs["verify-linux-glibc"]
         self.assertEqual(glibc["container"]["image"], "ubuntu:24.04")
-        glibc_runs = "\n".join(s.get("run", "") for s in glibc["steps"])
+        glibc_run_steps = [s for s in glibc["steps"] if "run" in s]
+        self.assertTrue(glibc_run_steps)
+        for step in glibc_run_steps:
+            self.assertEqual(step.get("shell"), "bash", "container step using pipefail must set shell: bash")
+        glibc_runs = "\n".join(s["run"] for s in glibc_run_steps)
         self.assertIn("GLIBC_", glibc_runs)
         self.assertIn("--version", glibc_runs)
         self.assertIn("--verbose", glibc_runs)
@@ -1096,10 +1132,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("cleanroom_e2e.py", runs, os_job)
             self.assertIn("--revision", runs, os_job)
 
-        win_runs = "\n".join(s.get("run", "") for s in self.jobs["build-windows"]["steps"])
-        self.assertIn("New-NetFirewallRule", win_runs)
-        self.assertIn("Remove-NetFirewallRule", win_runs)
-        self.assertIn("--work-dir", win_runs)
+        win_steps = self.jobs["build-windows"]["steps"]
+        win_cleanroom = next(s for s in win_steps if "cleanroom_e2e.py" in s.get("run", ""))
+        self.assertEqual(win_cleanroom.get("env", {}).get("SHIKI_OFFLINE_VERIFY"), "1")
+        win_run = win_cleanroom["run"]
+        self.assertIn("New-NetFirewallRule", win_run)
+        self.assertIn("Remove-NetFirewallRule", win_run)
+        self.assertIn("-RemoteAddress", win_run)
+        for tool in ("$pythonExe", "$nodeExe", "$wasmtimeExe", "$cliExe", "calendar.exe", "main-app.exe"):
+            self.assertIn(tool, win_run)
+        self.assertIn("--work-dir", win_run)
 
 
 if __name__ == "__main__":

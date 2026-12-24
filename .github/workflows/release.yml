@@ -33,7 +33,10 @@ jobs:
           python-version: '3.13'
       - id: tag
         name: Validate release tag and workspace version
-        run: python3 -B scripts/release_tag.py check --ref "${{ github.ref }}" --event "${{ github.event_name }}" --github-output "$GITHUB_OUTPUT"
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_EVENT: ${{ github.event_name }}
+        run: python3 -B scripts/release_tag.py check --ref "$RELEASE_REF" --event "$RELEASE_EVENT" --github-output "$GITHUB_OUTPUT"
       - name: Run release guardrail checks
         run: |
           python3 -B scripts/test_version_sync.py
@@ -157,12 +160,14 @@ jobs:
       - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python3 scripts/candidate.py --target x86_64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2
       - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
       - name: Verify Linux release ZIP offline in empty network namespace
+        env:
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
-            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 /usr/bin/python3 scripts/cleanroom_e2e.py \
+            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 SHIKI_OFFLINE_VERIFY=1 /usr/bin/python3 scripts/cleanroom_e2e.py \
             --zip target/candidate/shiki-*.zip \
             --target x86_64-unknown-linux-gnu \
-            --revision "${{ github.sha }}"
+            --revision "$RELEASE_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-cli-x86_64-unknown-linux-gnu
@@ -184,6 +189,7 @@ jobs:
           name: release-cli-x86_64-unknown-linux-gnu
           path: dist/linux
       - name: Verify minimum glibc compatibility, CLI startup, and Native AOT link
+        shell: bash
         env:
           EXPECTED_VERSION: ${{ needs.verify-tag.outputs.version }}
           EXPECTED_SHA: ${{ github.sha }}
@@ -273,12 +279,15 @@ jobs:
       - run: python3 scripts/candidate.py --target aarch64-apple-darwin --wasi-dir dist/wasi --stage2-dir dist/stage2
       - name: Verify macOS release ZIP offline under sandbox-exec
         shell: bash
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          SHIKI_OFFLINE_VERIFY: '1'
         run: |
           sandbox-exec -p '(version 1)(allow default)(deny network*)' \
             python3 scripts/cleanroom_e2e.py \
             --zip target/candidate/shiki-*.zip \
             --target aarch64-apple-darwin \
-            --revision "${{ github.sha }}"
+            --revision "$RELEASE_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-cli-aarch64-apple-darwin
@@ -346,6 +355,9 @@ jobs:
       - run: python scripts/candidate.py --target x86_64-pc-windows-msvc --wasi-dir dist/wasi --stage2-dir dist/stage2 --prepared-dir dist/prepared
       - name: Verify Windows release ZIP offline without Rust or outbound network
         shell: pwsh
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          SHIKI_OFFLINE_VERIFY: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           $zip = (Get-Item target\candidate\shiki-*.zip).FullName
@@ -353,14 +365,55 @@ jobs:
           $work = Join-Path $env:RUNNER_TEMP "shiki-win-cleanroom-$env:GITHUB_RUN_ID"
           if (Test-Path $work) { Remove-Item -Recurse -Force $work }
           New-Item -ItemType Directory -Path $work | Out-Null
+
+          $pythonExe = (Get-Command python).Source
+          $nodeExe = (Get-Command node).Source
+          $wasmtimeExe = (Get-Command wasmtime).Source
           $cliExe = Join-Path (Join-Path $work $stem) "shiki.exe"
-          $ruleName = "shiki-release-cleanroom-block-$env:GITHUB_RUN_ID"
-          New-NetFirewallRule -DisplayName $ruleName -Direction Outbound -Action Block -Program $cliExe -Profile Any | Out-Null
+          $blockedPrograms = @(
+            $pythonExe,
+            $nodeExe,
+            $wasmtimeExe,
+            $cliExe,
+            (Join-Path $work "calendar.exe"),
+            (Join-Path $work "gpu model.exe"),
+            (Join-Path $work "main-app.exe"),
+            (Join-Path $work "providers-app.exe"),
+            (Join-Path $work "typed-app.exe")
+          )
+          foreach ($tool in @("clang", "clang++")) {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+            if ($cmd) { $blockedPrograms += $cmd.Source }
+          }
+          $blockedPrograms = $blockedPrograms | Sort-Object -Unique
+          foreach ($prog in $blockedPrograms) {
+            if ($prog -like "*\actions-runner\*" -or $prog -like "*\externals\*") {
+              throw "Refusing to add firewall rule for GitHub Actions runner binary: $prog"
+            }
+          }
+
+          $externalRanges = @(
+            '0.0.0.0-126.255.255.255',
+            '128.0.0.0-255.255.255.255',
+            '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+          )
+          $rulePrefix = "ShikiCleanroomOffline-$env:GITHUB_RUN_ID"
           try {
-            python scripts/cleanroom_e2e.py --zip $zip --target x86_64-pc-windows-msvc --revision $env:GITHUB_SHA --work-dir $work
+            $idx = 0
+            foreach ($prog in $blockedPrograms) {
+              $idx += 1
+              New-NetFirewallRule `
+                -DisplayName "$rulePrefix-$idx" `
+                -Direction Outbound `
+                -Action Block `
+                -Program $prog `
+                -RemoteAddress $externalRanges `
+                -Profile Any | Out-Null
+            }
+            python scripts/cleanroom_e2e.py --zip $zip --target x86_64-pc-windows-msvc --revision $env:RELEASE_SHA --work-dir $work
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
-            Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+            Get-NetFirewallRule -DisplayName "$rulePrefix-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
             Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -370,9 +423,9 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Minimal-privilege publish job: runs ONLY when all 3 OS builds, cleanroom checks,
-  # Linux minimum-glibc verification, and the VS Code VSIX package have succeeded.
-  publish:
+  # Read-only staging job: runs on both tag pushes and workflow_dispatch dry-runs
+  # ONLY after all 3 OS builds, cleanroom checks, Linux glibc check, and VSIX succeed.
+  stage:
     needs:
       - verify-tag
       - editor
@@ -382,10 +435,6 @@ jobs:
       - build-windows
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -401,23 +450,72 @@ jobs:
           name: release-vscode
           path: dist/vscode
       - name: Verify and stage all 3 OS archives, VSIX, and SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ needs.verify-tag.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           python3 -B scripts/release_tag.py stage \
             --candidates-dir dist/candidates \
             --vsix dist/vscode/shiki-lang.vsix \
             --output-dir dist/release \
-            --version "${{ needs.verify-tag.outputs.version }}" \
-            --revision "${{ github.sha }}"
+            --version "$RELEASE_VERSION" \
+            --revision "$RELEASE_SHA"
           (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-staged-bundle
+          path: dist/release
+          retention-days: 1
+          if-no-files-found: error
+
+  # Privileged publish job: runs ONLY on protected v*.*.* tag pushes (never workflow_dispatch)
+  # after read-only staging and all 3 OS + glibc + VSIX verifications have succeeded.
+  publish:
+    needs:
+      - verify-tag
+      - editor
+      - build-linux
+      - verify-linux-glibc
+      - build-macos
+      - build-windows
+      - stage
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && github.ref_protected == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staged-bundle
+          path: dist/release
+      - name: Re-verify staged checksums and remote tag commit identity
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+          peeled="$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
+          direct="$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')"
+          resolved="${peeled:-$direct}"
+          if [[ -z "$resolved" || "$resolved" != "$EXPECTED_SHA" ]]; then
+            echo "Remote tag refs/tags/${TAG} resolved to '${resolved:-<missing>}', expected '${EXPECTED_SHA}'" >&2
+            exit 1
+          fi
       - name: Attest build provenance for release archives and VSIX
-        if: needs.verify-tag.outputs.should_publish == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/release/shiki-*.zip
             dist/release/shiki-lang.vsix
       - name: Publish GitHub Release
-        if: needs.verify-tag.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify-tag.outputs.tag }}
@@ -426,11 +524,3 @@ jobs:
             --verify-tag \
             --title "Shiki $TAG" \
             --generate-notes
-      - name: Upload dry-run release bundle
-        if: needs.verify-tag.outputs.should_publish != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-dry-run-${{ needs.verify-tag.outputs.tag }}
-          path: dist/release
-          retention-days: 1
-          if-no-files-found: error

@@ -402,7 +402,7 @@ shiki doctor --format json
 
 `--format json` の診断は `code`・`message`・`span`（`file`・`startByte`・`endByte`）に加えて、ソース上の位置を持つものには lint の JSON と同じ 1 から数える `line`・`column`・`endLine`・`endColumn` が入ります（形式は `specification/diagnostic.schema.json`）。テキストの診断は `file:line:column: error[CODE]: message` の 1 行で、標準エラーが端末のときはその下にソースの行と範囲を示す `^` を表示します。環境変数 `SHIKI_EXCERPT=1` で端末以外でも表示し、`SHIKI_EXCERPT=0` で端末でも表示しません。
 
-`shiki doctor --format json` は対応表の JSON に `commit`、`stage2Embedded`、`primaryPipeline`、`warnings`（Stage 0 ビルド時は公式配布 CLI との違いを警告）と `environment` 配列を加えます。各要素の `name` はツール名、`status` は `found`・`missing`・`outdated`（`node` が 24.2 未満、または `wasmtime` が 51 未満の場合）、`detail` は版または入手方法です。情報表示のみで、ツールがなくても終了コードは `0` です。`shiki prove` は Z3 が見つからないとき、`z3 not found on PATH; install Z3 (e.g. apt install z3)` のように入手方法を示します。
+`shiki doctor --format json` は対応表の JSON に `commit`、`stage2Embedded`、`primaryPipeline`、`warnings`（Stage 0 ビルド時は公式配布 CLI との違いを警告）と `environment` 配列を加えます。各要素の `name` はツール名、`status` は `found`・`missing`・`outdated`（`node` が 24.2 未満、または `wasmtime` が 51.0.0 未満の場合）・`unknown`（`wasmtime --version` の出力を解釈できない場合）、`detail` は版または入手方法です。情報表示のみで、ツールがなくても終了コードは `0` です。`shiki prove` は Z3 が見つからないとき、`z3 not found on PATH; install Z3 (e.g. apt install z3)` のように入手方法を示します。
 
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 

@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "examples/database/schema.sql",
+SAMPLES = ("examples/hello.shiki", "examples/database/main.shiki", "examples/database/policy.json", "examples/database/schema.sql",
            "examples/ai-services.shiki", "examples/ai-services-policy.json", "examples/gpu_inference.shiki",
            "examples/interop/csharp/Calibration.csproj", "examples/interop/csharp/Program.cs",
            "examples/bigfloat.shiki", "examples/timeseries.shiki", "examples/hdf5.shiki", "scripts/hdf5.py",
@@ -468,6 +468,7 @@ def smoke(work, version, target, revision=None):
         "examples/plot/publication.shiki",
     ]
     runs = [
+        ("examples/hello.shiki", "Hello, Shiki!\n"),
         ("examples/current-ramp.shiki", "2.00 µA/s\n6.00 µC\n"),
         ("examples/imported-macro/main.shiki", "40\n8\n7\n"),
         ("examples/gpu_inference.shiki", "16\n式言語。\n式言語。\n"),

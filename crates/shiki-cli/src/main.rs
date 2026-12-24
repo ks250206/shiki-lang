@@ -861,6 +861,7 @@ fn command() -> ExitCode {
         let extra_flags = extra_flags
             || input.stdin
             || input.release
+            || tests.watch
             || opts.locked
             || opts.offline
             || opts.registry.is_some();
@@ -1477,38 +1478,41 @@ fn version_metadata() -> serde_json::Value {
 }
 
 #[cfg(not(target_family = "wasm"))]
-const MIN_WASMTIME_MAJOR: u32 = 51;
-
-#[cfg(not(target_family = "wasm"))]
-fn parse_wasmtime_major(version_line: &str) -> Option<u32> {
-    for token in version_line.split_whitespace() {
-        let stripped = token.strip_prefix('v').unwrap_or(token);
-        let head = stripped.split(['.', '-', '+']).next()?;
-        if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
-            return head.parse::<u32>().ok();
-        }
+fn parse_wasmtime_version(version_line: &str) -> Option<semver::Version> {
+    let mut tokens = version_line.split_whitespace();
+    let program = tokens.next()?;
+    if program != "wasmtime" && program != "wasmtime-cli" {
+        return None;
     }
-    None
+    let raw = tokens.next()?;
+    let raw = raw.strip_prefix('v').unwrap_or(raw);
+    semver::Version::parse(raw).ok()
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn wasmtime_environment_row(version: Option<String>) -> serde_json::Value {
+    let min = semver::Version::new(51, 0, 0);
     match version {
         None => json!({
             "name": "wasmtime",
             "status": "missing",
-            "detail": format!("install Wasmtime {MIN_WASMTIME_MAJOR} or later for shiki run --target wasm or wasip2")
+            "detail": format!("install Wasmtime {min} or later for shiki run --target wasm or wasip2")
         }),
-        Some(v) => match parse_wasmtime_major(&v) {
-            Some(major) if major < MIN_WASMTIME_MAJOR => json!({
+        Some(v) => match parse_wasmtime_version(&v) {
+            Some(parsed) if parsed < min => json!({
                 "name": "wasmtime",
                 "status": "outdated",
-                "detail": format!("{v}; --target wasm and wasip2 need Wasmtime {MIN_WASMTIME_MAJOR} or later")
+                "detail": format!("{v}; --target wasm and wasip2 need Wasmtime {min} or later")
             }),
-            _ => json!({
+            Some(_) => json!({
                 "name": "wasmtime",
                 "status": "found",
                 "detail": v
+            }),
+            None => json!({
+                "name": "wasmtime",
+                "status": "unknown",
+                "detail": format!("{v}; unrecognized Wasmtime version output (need Wasmtime {min} or later)")
             }),
         },
     }
@@ -4053,44 +4057,69 @@ mod tests {
     }
 
     #[test]
-    fn parse_wasmtime_major_handles_common_version_formats() {
+    fn parse_wasmtime_version_handles_semver_and_rejects_unrecognized() {
         assert_eq!(
-            parse_wasmtime_major("wasmtime 51.0.0 (abc1234 2026-01-01)"),
-            Some(51)
+            parse_wasmtime_version("wasmtime 51.0.0 (abc1234 2026-01-01)"),
+            Some(semver::Version::new(51, 0, 0))
         );
         assert_eq!(
-            parse_wasmtime_major("wasmtime-cli 50.2.1 (deadbeef 2025-12-01)"),
-            Some(50)
+            parse_wasmtime_version("wasmtime-cli 50.9.0 (deadbeef 2025-12-01)"),
+            Some(semver::Version::new(50, 9, 0))
         );
-        assert_eq!(parse_wasmtime_major("wasmtime v52.1.0-rc.1"), Some(52));
-        assert_eq!(parse_wasmtime_major("wasmtime 24.0.0"), Some(24));
-        assert_eq!(parse_wasmtime_major("wasmtime 51"), Some(51));
-        assert_eq!(parse_wasmtime_major("wasmtime unknown"), None);
-        assert_eq!(parse_wasmtime_major(""), None);
+        assert_eq!(
+            parse_wasmtime_version("wasmtime 51.0.0-rc.1 (abc1234 2026-01-01)"),
+            Some(semver::Version::parse("51.0.0-rc.1").unwrap())
+        );
+        assert_eq!(
+            parse_wasmtime_version("wasmtime v52.0.0-dev"),
+            Some(semver::Version::parse("52.0.0-dev").unwrap())
+        );
+        assert_eq!(parse_wasmtime_version("wasmtime 51"), None);
+        assert_eq!(parse_wasmtime_version("other-tool 51.0.0"), None);
+        assert_eq!(parse_wasmtime_version("wasmtime unknown"), None);
+        assert_eq!(parse_wasmtime_version(""), None);
     }
 
     #[test]
-    fn wasmtime_environment_row_flags_missing_outdated_and_supported() {
+    fn wasmtime_environment_row_flags_missing_unknown_outdated_prerelease_and_supported() {
         let missing = wasmtime_environment_row(None);
         assert_eq!(missing["name"], "wasmtime");
         assert_eq!(missing["status"], "missing");
-        assert!(missing["detail"].as_str().unwrap().contains("51"));
+        assert!(missing["detail"].as_str().unwrap().contains("51.0.0"));
 
-        let outdated = wasmtime_environment_row(Some("wasmtime 50.0.1 (abc)".into()));
+        let unknown = wasmtime_environment_row(Some("wasmtime unknown".into()));
+        assert_eq!(unknown["status"], "unknown");
+        assert!(
+            unknown["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unrecognized Wasmtime version")
+        );
+
+        let wrong_tool = wasmtime_environment_row(Some("custom-runtime 99.0.0".into()));
+        assert_eq!(wrong_tool["status"], "unknown");
+
+        let outdated = wasmtime_environment_row(Some("wasmtime 50.9.0 (abc)".into()));
         assert_eq!(outdated["status"], "outdated");
-        assert!(outdated["detail"].as_str().unwrap().contains("50.0.1"));
+        assert!(outdated["detail"].as_str().unwrap().contains("50.9.0"));
         assert!(
             outdated["detail"]
                 .as_str()
                 .unwrap()
-                .contains("Wasmtime 51 or later")
+                .contains("Wasmtime 51.0.0 or later")
         );
+
+        let prerelease_51 = wasmtime_environment_row(Some("wasmtime 51.0.0-rc.1 (abc)".into()));
+        assert_eq!(prerelease_51["status"], "outdated");
 
         let exact = wasmtime_environment_row(Some("wasmtime 51.0.0 (abc)".into()));
         assert_eq!(exact["status"], "found");
         assert_eq!(exact["detail"], "wasmtime 51.0.0 (abc)");
 
-        let newer = wasmtime_environment_row(Some("wasmtime 52.3.0".into()));
+        let next_dev = wasmtime_environment_row(Some("wasmtime 52.0.0-dev (abc)".into()));
+        assert_eq!(next_dev["status"], "found");
+
+        let newer = wasmtime_environment_row(Some("wasmtime 52.0.0".into()));
         assert_eq!(newer["status"], "found");
     }
 

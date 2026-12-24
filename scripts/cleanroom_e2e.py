@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import zipfile
@@ -208,6 +209,29 @@ def verify_gpu(work, cli, env):
         print("GPU native: adapter unavailable, verified SHK-B002", flush=True)
 
 
+def verify_offline_isolation(env, node):
+    """When SHIKI_OFFLINE_VERIFY=1, assert outbound non-loopback TCP fails for Python and Node."""
+    if os.environ.get("SHIKI_OFFLINE_VERIFY") != "1":
+        return
+    try:
+        sock = socket.create_connection(("1.1.1.1", 443), timeout=2.0)
+    except OSError:
+        pass
+    else:
+        sock.close()
+        raise ValueError("offline isolation breach: Python opened an outbound connection to 1.1.1.1:443")
+
+    probe = (
+        "const net = require('node:net');"
+        "const s = net.connect({host:'1.1.1.1', port:443});"
+        "const t = setTimeout(() => { s.destroy(); process.exit(2); }, 2000);"
+        "s.on('connect', () => { clearTimeout(t); s.destroy(); process.exit(0); });"
+        "s.on('error', () => { clearTimeout(t); process.exit(3); });"
+    )
+    result = subprocess.run([node, "-e", probe], env=env, capture_output=True, timeout=10)
+    require(result.returncode != 0, "offline isolation breach: Node opened an outbound connection to 1.1.1.1:443")
+
+
 def exercise(work, cli, version, revision=None):
     env = environment(work)
 
@@ -291,6 +315,8 @@ def exercise(work, cli, version, revision=None):
     node = shutil.which("node", path=env["PATH"])
     wasmtime = shutil.which("wasmtime", path=env["PATH"])
     require(node and wasmtime, "Node 24+ and Wasmtime are required for shiki run")
+    verify_offline_isolation(env, node)
+    expect("Hello, Shiki!\n", cli, "run", cli.parent / "examples/hello.shiki")
     expect("42\n", cli, "run", sample, "--target", "jit")
     policy = work / "policy.json"
     policy.write_text(json.dumps(dict(read_root=".", environment=["SHIKI_MODE"], clock=True)), encoding="utf-8")

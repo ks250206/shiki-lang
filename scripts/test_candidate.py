@@ -9,9 +9,9 @@ import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 
-from candidate import (CLI_BIN_ARGS, CLI_GPU_BRIDGE_PACKAGES, EXE, NATIVE_PROVIDER_PACKAGES, build,
-                       main, notices, pack, prepare_stage2, reuse_stage2, smoke, stage_prepared,
-                       stage_wasi, target_dependencies, unpack)
+from candidate import (CLI_BIN_ARGS, CLI_GPU_BRIDGE_PACKAGES, EXE, NATIVE_PROVIDER_PACKAGES, ROOT,
+                       SAMPLES, build, main, notices, pack, prepare_stage2, reuse_stage2, smoke,
+                       stage_prepared, stage_wasi, target_dependencies, unpack)
 
 
 class CandidateTest(unittest.TestCase):
@@ -164,6 +164,10 @@ class CandidateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "member mismatch"):
             unpack(self.zip, self.files, self.work)
         self.assertFalse((self.work / EXE).exists())
+
+    def test_quickstart_hello_example_is_packaged(self):
+        self.assertIn("examples/hello.shiki", SAMPLES)
+        self.assertTrue((ROOT / "examples/hello.shiki").is_file())
 
 
 class Stage2Test(unittest.TestCase):

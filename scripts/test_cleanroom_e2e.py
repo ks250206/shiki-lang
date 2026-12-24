@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from candidate import pack
 from cleanroom_e2e import (EXE, ROOT, RUST, WINDOWS, environment, frame, gpu_result, rust_free,
-                           unpack, verify_lsp)
+                           unpack, verify_lsp, verify_offline_isolation)
 
 
 class Cleanroom(unittest.TestCase):
@@ -101,6 +101,29 @@ class Cleanroom(unittest.TestCase):
         caps["hoverProvider"] = False
         with self.assertRaisesRegex(ValueError, "hover"):
             verify_lsp(frame(dict(id=1, result=dict(capabilities=caps))) + shutdown)
+
+    def test_verify_offline_isolation(self):
+        env = {}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SHIKI_OFFLINE_VERIFY", None)
+            verify_offline_isolation(env, "node")
+
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
+                patch("cleanroom_e2e.subprocess.run", return_value=subprocess.CompletedProcess([], 3)):
+            verify_offline_isolation(env, "node")
+
+        fake_sock = type("Sock", (), {"close": lambda self: None})()
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", return_value=fake_sock), \
+                self.assertRaisesRegex(ValueError, "Python opened an outbound connection"):
+            verify_offline_isolation(env, "node")
+
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
+                patch("cleanroom_e2e.subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
+                self.assertRaisesRegex(ValueError, "Node opened an outbound connection"):
+            verify_offline_isolation(env, "node")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,10 @@ GPU 用の単体実行ファイルをビルドするには、CLI と `lib/shiki/
 
 ## CLI を入手する
 
-タグ付きリリースは [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) から Linux x86-64・macOS（Apple Silicon）・Windows x64 の 3 OS 分のアーカイブ、`shiki-lang.vsix`、`SHA256SUMS.txt` を一括配布します（3 OS と VSIX の全検証に通ったコミットのみ公開）。
+Shiki には 2 種類の配布経路があります。
+
+- **タグ付きリリース（推奨: [GitHub Releases](https://github.com/ks250206/shiki-lang/releases)）**: `v*.*.*` 保護タグのルールセット配下で、Linux x86-64・macOS（Apple Silicon）・Windows x64 の 3 OS アーカイブ、`shiki-lang.vsix`、`SHA256SUMS.txt`、および GitHub Artifact Attestations を全検証合格後に一括公開します（メンテナー向け前提: GitHub リポジトリ設定で `v*.*.*` タグを保護する Ruleset を有効にしておく必要があります）。
+- **ローリング開発版（このページの GitHub Pages 一覧）**: `main` ブランチの CI 実行ごとに更新されるスナップショットです。個別の `.zip.sha256` は付属しますが、リリースタグと GitHub Artifact Attestations は付与されません。
 
 <Candidate />
 
@@ -23,34 +26,50 @@ Linux は glibc 2.39 以降（Ubuntu 24.04 LTS 以降基準）、macOS は Apple
 
 ## ダウンロードを検証する
 
-### 1. SHA-256 チェックサムの照合
+### 1. SHA-256 チェックサムの照合（単一 OS のみ取得した場合にも対応）
 
-ZIP と対応する `.sha256`（または GitHub Releases の `SHA256SUMS.txt`）を同じ空のフォルダに保存します。Linux と macOS では、そのフォルダで次を実行します。Linux で `shasum` がない場合は `sha256sum -c shiki-*.zip.sha256`（または `sha256sum -c SHA256SUMS.txt`）でも照合できます。
+自分の OS 用の ZIP と、同じリリースの `SHA256SUMS.txt`（または個別 `.zip.sha256`）を空のフォルダに保存します。`SHA256SUMS.txt` には 3 OS 分と VSIX の全行が含まれるため、1 ファイルだけ検証する場合は対象行を抽出して照合します。
 
 ```sh
+# Linux (GitHub Releases の SHA256SUMS.txt から単一ファイルを照合)
+grep "shiki-X.Y.Z-x86_64-unknown-linux-gnu.zip" SHA256SUMS.txt | sha256sum -c -
+
+# macOS (GitHub Releases の SHA256SUMS.txt から単一ファイルを照合)
+grep "shiki-X.Y.Z-aarch64-apple-darwin.zip" SHA256SUMS.txt | shasum -a 256 -c -
+
+# 個別の .zip.sha256 ファイルを使う場合（Pages 開発版でも共通）
 shasum -a 256 -c shiki-*.zip.sha256
+# または Linux では: sha256sum -c shiki-*.zip.sha256
 ```
 
-Windows の PowerShell では、次のコマンドで表示した値をこのページまたは `SHA256SUMS.txt` の SHA-256 と照合します。英字の大文字と小文字は区別しません。
+Windows の PowerShell では、次のコマンドで表示した値を `SHA256SUMS.txt`（または `.zip.sha256`）の該当行と照合します。英字の大文字と小文字は区別しません。
 
 ```powershell
-Get-FileHash .\shiki-*.zip -Algorithm SHA256
+Get-FileHash .\shiki-X.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
-### 2. GitHub Artifact Attestations によるビルド来歴の検証
+### 2. GitHub Artifact Attestations によるビルド来歴の検証（GitHub Releases のみ）
 
-GitHub Releases から取得した ZIP と `shiki-lang.vsix` には、`actions/attest-build-provenance` による暗号学的なビルド来歴証明（SLSA build provenance）が付与されています。[GitHub CLI (`gh`)](https://cli.github.com/) で以下を実行し、`ks250206/shiki-lang` のリリースワークフローから生成されたことを検証してください。
+タグ付き GitHub Releases で公開される各 ZIP と `shiki-lang.vsix` には、`actions/attest-build-provenance` による暗号学的なビルド来歴証明（SLSA build provenance）が付与されています。[GitHub CLI (`gh`)](https://cli.github.com/) で対象ファイルごとにワークフローとリリースタグを固定して検証してください（コミットハッシュまで厳密に固定する場合は `--source-digest <40文字のSHA>` を併用できます）。
 
 ```sh
-gh attestation verify shiki-*.zip --repo ks250206/shiki-lang
-gh attestation verify shiki-lang.vsix --repo ks250206/shiki-lang
+# 例: Linux ZIP と VSIX（X.Y.Z と vX.Y.Z は取得した版に読み替え）
+gh attestation verify shiki-X.Y.Z-x86_64-unknown-linux-gnu.zip \
+  --repo ks250206/shiki-lang \
+  --signer-workflow ks250206/shiki-lang/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+
+gh attestation verify shiki-lang.vsix \
+  --repo ks250206/shiki-lang \
+  --signer-workflow ks250206/shiki-lang/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
 ```
 
 ### SHA-256 単体の脅威モデル上の限界
 
 SHA-256 の照合だけで検出できるのは **転送時の破損**、および **信頼できる別経路で得たハッシュ値との不一致** に限られます。配布サーバーやリリース資産が侵害された場合、攻撃者はアーカイブ本体と `.sha256` / `SHA256SUMS.txt` を同時に差し替えることができるため、SHA-256 単体では「正規の CI ワークフローがリポジトリの該当コミットからビルドした」ことを証明できません。
 
-そのため、GitHub Releases の配布物には `gh attestation verify` による来歴証明の検証を併用してください。値が一致しない場合や attestation の検証に失敗した場合は実行を中止してください。なお、現時点の配布 ZIP には OS 固有のコード署名（macOS の公証・Windows Authenticode）はありません。OS が実行を制限する場合や、手元でソースから再現したい場合は、[ソースからのビルド](../start/)を利用してください。
+そのため、タグ付き GitHub Releases の配布物には上記の `gh attestation verify` による来歴証明の検証を併用してください。値が一致しない場合や attestation の検証に失敗した場合は実行を中止してください。なお、現時点の配布 ZIP には OS 固有のコード署名（macOS の公証・Windows Authenticode）はありません。OS が実行を制限する場合や、手元でソースから再現したい場合は、[ソースからのビルド](../start/)を利用してください。
 
 ## サンプルを実行する
 

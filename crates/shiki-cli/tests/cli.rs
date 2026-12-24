@@ -1235,7 +1235,10 @@ fn version_flag_preserves_plain_output_and_supports_verbose_and_json() {
         assert!(!commit.is_empty(), "{meta}");
         assert!(
             commit == "unknown"
-                || (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())),
+                || (commit.len() == 40
+                    && commit
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
             "unexpected commit value: {commit}"
         );
         assert_eq!(meta["stage2Embedded"], false);
@@ -1258,6 +1261,7 @@ fn version_flag_preserves_plain_output_and_supports_verbose_and_json() {
         &["--json"],
         &["--version", "check"],
         &["--version", "--all"],
+        &["--version", "--watch"],
     ] {
         let out = shiki(invalid);
         assert_eq!(out.status.code(), Some(2), "{invalid:?}: {out:?}");
@@ -1319,11 +1323,22 @@ fn doctor_warns_about_stage0_build_and_checks_wasmtime_version() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for (version_str, expected_status) in [
-            ("wasmtime 50.0.1 (old 2025-12-01)", "outdated"),
-            ("wasmtime 51.0.0 (new 2026-01-01)", "found"),
+        for (case_dir, version_str, expected_status) in [
+            ("unknown", "wasmtime unknown", "unknown"),
+            (
+                "outdated-50",
+                "wasmtime 50.9.0 (old 2025-12-01)",
+                "outdated",
+            ),
+            (
+                "outdated-rc",
+                "wasmtime 51.0.0-rc.1 (pre 2026-01-01)",
+                "outdated",
+            ),
+            ("found-51", "wasmtime 51.0.0 (rel 2026-01-01)", "found"),
+            ("found-52", "wasmtime 52.0.0 (new 2026-06-01)", "found"),
         ] {
-            let bin_dir = dir.path().join(expected_status);
+            let bin_dir = dir.path().join(case_dir);
             fs::create_dir_all(&bin_dir).unwrap();
             let shim = bin_dir.join("wasmtime");
             fs::write(&shim, format!("#!/bin/sh\necho '{version_str}'\n")).unwrap();
@@ -1336,7 +1351,7 @@ fn doctor_warns_about_stage0_build_and_checks_wasmtime_version() {
                 .env("PATH", &bin_dir)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{out:?}");
+            assert!(out.status.success(), "{case_dir}: {out:?}");
             let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
             let row = doc["environment"]
                 .as_array()
@@ -1344,13 +1359,16 @@ fn doctor_warns_about_stage0_build_and_checks_wasmtime_version() {
                 .iter()
                 .find(|t| t["name"] == "wasmtime")
                 .unwrap();
-            assert_eq!(row["status"], expected_status, "{row}");
+            assert_eq!(row["status"], expected_status, "{case_dir}: {row}");
             assert!(
                 row["detail"].as_str().unwrap().contains(version_str),
-                "{row}"
+                "{case_dir}: {row}"
             );
-            if expected_status == "outdated" {
-                assert!(row["detail"].as_str().unwrap().contains("51"), "{row}");
+            if matches!(expected_status, "outdated" | "unknown") {
+                assert!(
+                    row["detail"].as_str().unwrap().contains("51.0.0"),
+                    "{case_dir}: {row}"
+                );
             }
         }
     }
