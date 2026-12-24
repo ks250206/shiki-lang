@@ -1,0 +1,10 @@
+// A generator suspends without any operation of a scheduler.
+generator fn count(n: Int) -> Iterator[Int] {
+  for i in 0..<n {
+    yield i * i
+  }
+}
+
+fn main() effects { Console } {
+  for x in count(4) { println(x) }
+}

@@ -318,7 +318,7 @@
    "issue": "#591",
    "reason": "user code calls the host primitive Bytes.utf8, which the self-hosted frontend does not know",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unknown name 'Bytes.utf8'"
+   "diagnostic": "SHK-B001 unsupported Core call Bytes.utf8"
   },
   "guide/errors.md#2506176b7e": {
    "status": "assigned_issue",

@@ -1,0 +1,37 @@
+fn work(k: Int, zero: Int) -> Result[Int, String] effects { Console, State } {
+  let base = Cell.new(k)
+  defer {
+    let c = Cell.new(base.get())
+    defer {
+      let d = Cell.new(c.get() * 10)
+      defer { println(("d", d.get(), c.get(), base.get())) }
+      errdefer { println("inner err") }
+      d.set(d.get() + 1)
+    }
+    c.set(c.get() + 1)
+    println(12 / c.get())
+  }
+  for i in 0..<3 {
+    let c = Cell.new(i + 100)
+    defer {
+      let c = Cell.new(i)
+      defer { println(("loop", c.get())) }
+      c.set(c.get() + 5)
+    }
+    errdefer { println("loop err") }
+    if k == 1 && i == 1 { continue }
+    if k == 2 && i == 1 { break }
+    if k == 3 && i == 1 {
+      return Ok(c.get())
+    }
+    if k == 4 && i == 1 {
+      return Err("four")
+    }
+    if k == 5 { println(1 / zero) }
+  }
+  base.set(k + 20)
+  Ok(k)
+}
+fn main() effects { Console, State } {
+  for k in 0..<6 { println(work(k, 0)) }
+}

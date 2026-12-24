@@ -10,13 +10,9 @@ use crate::value::Value as V;
 use shiki_syntax::{Fallible, Literal as L, Span, TUPLE};
 
 /// Decoded samples per call, across all pages, columns or variables.
-pub(crate) const ELEMENT_LIMIT: usize = if cfg!(target_family = "wasm") {
-    65_536
-} else {
-    1_048_576
-};
+pub(crate) const ELEMENT_LIMIT: usize = if super::PLAYGROUND { 65_536 } else { 1_048_576 };
 /// Bytes produced by decompression or reassembly inside one call.
-pub(crate) const DECODED_LIMIT: usize = if cfg!(target_family = "wasm") {
+pub(crate) const DECODED_LIMIT: usize = if super::PLAYGROUND {
     524_288
 } else {
     8_388_608

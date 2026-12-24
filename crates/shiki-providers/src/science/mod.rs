@@ -72,8 +72,20 @@ fn arguments(name: &str) -> Option<&'static str> {
         | "Random.fill_poisson" => "iif",
         "Random.normal" | "Random.fill_normal" => "iiff",
         "Random.fill_weighted" => "ii[f]",
-        _ => return None,
+        _ => return builtin(name),
     })
+}
+
+#[cfg(any(target_family = "wasm", test))]
+fn builtin(name: &str) -> Option<&'static str> {
+    include_str!("builtins.txt")
+        .lines()
+        .map(|line| line.split(' '))
+        .find_map(|mut line| (line.next() == Some(name)).then(|| line.next())?)
+}
+#[cfg(not(any(target_family = "wasm", test)))]
+fn builtin(_: &str) -> Option<&'static str> {
+    None
 }
 
 /// The first byte tells Ok (0) from Err (1), whose payload is the message.
@@ -99,7 +111,22 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
         "Digest" => standard::digest::call,
         "Random" => standard::random::call,
         "Linear" => standard::discrete::call,
-        _ => standard::sciformat::call,
+        "SciFormat" => standard::sciformat::call,
+        #[cfg(any(target_family = "wasm", test))]
+        "Bytes" | "Hash" | "Uuid" => standard::binary::call,
+        #[cfg(any(target_family = "wasm", test))]
+        "Calendar" => standard::calendar::call,
+        #[cfg(any(target_family = "wasm", test))]
+        "Compress" => standard::compress::call,
+        #[cfg(any(target_family = "wasm", test))]
+        "Crypto" => standard::crypto::call,
+        #[cfg(any(target_family = "wasm", test))]
+        "Raster" => standard::raster::call,
+        #[cfg(any(target_family = "wasm", test))]
+        "Regex" => standard::pattern::call,
+        #[cfg(any(target_family = "wasm", test))]
+        "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => standard::exact::call,
+        _ => return None,
     };
     answer(op, arguments(op)?, args, call)
 }

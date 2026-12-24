@@ -1,0 +1,33 @@
+// Quantities: arithmetic, conversion and text (#643, ADR 0288).
+fn show(q: Quantity[F64, Meter]) effects { Console } { println(q) }
+fn main() effects { Console } {
+  let a = Quantity[F64, Meter](3.0)
+  let b = Quantity[F64, Centi[Meter]](-50.0)
+  let n = 0.0 / 0.0
+  let q = Quantity[F64, Meter](n)
+  println((a + b, a - b, a * b, a / b, a * 2.0, 2.0 * a, a / 4.0, 1.0 / a))
+  println((a < b, a > b, a <= a, a >= b, a == a, a != b, q == q, q < a, q >= a))
+  println((a.min(b), a.max(b), q.min(a), a.min(q), q.max(a), a.max(q)))
+  println((a.pow(3), a.powi(-2), a ** 3, a ** -1, b.abs(), (a * a).sqrt(), -b))
+  println((a.value(), b.is_finite(), q.is_finite(), a.to_string()))
+  println((a.in_milli(), a.in_kilo(), a.to(Kilo[Meter]), a.to(Centi[Meter])))
+  println(Quantity[F64, Celsius](25.0).to(Kelvin))
+  println(Quantity[F64, Kelvin](300.0).to(Celsius))
+  println(Quantity[F64, Celsius](25.0).format_unit(Celsius, 3))
+  println(a.format_unit(Kilo[Meter], 17))
+  let mut s = a
+  s += b
+  s -= a
+  show(s)
+  println([a, b, a].iter().map(fn(x: Quantity[F64, Meter]) { x * x }).collect())
+  println(f"{a} {b}")
+  println(Some(a))
+  more()
+}
+struct Cell { mass: Quantity[F64, Gram], n: Int }
+fn more() effects { Console } {
+  for x in [1e-7, 1e-6, 999999999.0, 1e9, -1e12, 0.0, -0.0, 1.0 / 0.0] { println(Quantity[F64, Meter](x)) }
+  println(Quantity[F64, One](0.5))
+  println(Cell { mass: Quantity[F64, Gram](2.0), n: 3 })
+  println(format("{} {}", Quantity[F64, Volt](0.1), Quantity[F64, Volt](0.1) * Quantity[F64, Ampere](0.2)))
+}

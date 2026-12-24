@@ -1,0 +1,22 @@
+import std.compress
+import std.bytes
+fn main() effects { Console } {
+  let z = Bytes.filled(16777216, 0).unwrap()
+  let g = compress.gzip_bytes(z).unwrap()
+  println(g.len())
+  println(compress.gunzip_bytes_limit(g, 16777216).unwrap() == z)
+  println(compress.gunzip_bytes_limit(g, 16777217))
+  println(compress.gunzip_bytes_limit(g, 16777215))
+  println(compress.gunzip_bytes_limit(g, -1))
+  println(compress.gunzip_bytes(Bytes.from_utf8("oops")))
+  println(compress.gunzip_bytes(Bytes.empty()))
+  println(compress.gzip_bytes(Bytes.filled(16777217, 1).unwrap()).is_ok())
+  println(compress.gzip_bytes(Bytes.filled(16777217, 1).unwrap()).map(fn(b: Bytes) { b.len() }))
+  for p in [compress.zstd_bytes(Bytes.from_utf8("héllo")).unwrap(), compress.zlib_bytes(Bytes.from_utf8("héllo")).unwrap(), compress.deflate_bytes(Bytes.from_utf8("héllo")).unwrap(), Bytes.empty()] {
+    println(p)
+    println(compress.unzstd_bytes(p))
+    println(compress.unzlib_bytes(p))
+    println(compress.inflate_bytes(p))
+    println(compress.inflate_bytes_limit(p, 3))
+  }
+}

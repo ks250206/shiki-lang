@@ -1,0 +1,73 @@
+// Every F64 function over special and pseudo-random values, by its bits (#643).
+fn values() -> Array[F64] {
+  let mut out = [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 3.0, 0.1, 0.2, F64.NAN, F64.INFINITY, -F64.INFINITY, F64.MAX, -F64.MAX, F64.MIN_POSITIVE, 5.0e-324, -5.0e-324, 1.0e-310, F64.EPSILON, F64.PI, F64.E, 1.0e300, 1.0e-300, 709.78, 710.0, -745.2, 1024.0, 0.7853981633974483, 1.5707963267948966, 3.141592653589793, 1.0e22, 6381956970095103.0, 4503599627370497.5, 0.9999999999999999, 1.0000000000000002]
+  let mut x = 88172645463325252
+  for _ in 0..<60 {
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & 144115188075855871)
+    x = x ^ (x << 17)
+    let u = (x & 4503599627370495).to_f64() / 4503599627370496.0
+    let e = ((x >> 52) & 15) - 8
+    out = out.push((u * 2.0 - 1.0) * (2.0).powi(e))
+    out = out.push((u * 2.0 - 1.0) * (10.0).powi(((x >> 40) & 511) - 255))
+  }
+  out
+}
+fn show(name: String, x: F64, y: F64) effects { Console } { println(f"{name} {x} {if y.is_nan() { "NaN" } else { y.to_bits().to_string() }}") }
+fn main() effects { Console } {
+  let vs = values()
+  for x in vs {
+    show("sin", x, x.sin())
+    show("cos", x, x.cos())
+    show("tan", x, x.tan())
+    show("asin", x, x.asin())
+    show("acos", x, x.acos())
+    show("atan", x, x.atan())
+    show("sinh", x, x.sinh())
+    show("cosh", x, x.cosh())
+    show("tanh", x, x.tanh())
+    show("exp", x, x.exp())
+    show("ln", x, x.ln())
+    show("log2", x, x.log2())
+    show("log10", x, x.log10())
+    show("cbrt", x, x.cbrt())
+    show("exp2", x, x.exp2())
+    show("ln_1p", x, x.ln_1p())
+    show("exp_m1", x, x.exp_m1())
+    show("asinh", x, x.asinh())
+    show("acosh", x, x.acosh())
+    show("atanh", x, x.atanh())
+    show("fract", x, x.fract())
+    show("recip", x, x.recip())
+    show("deg", x, x.to_degrees())
+    show("rad", x, x.to_radians())
+    show("signum", x, x.signum())
+    show("floor", x, x.floor())
+    show("ceil", x, x.ceil())
+    show("round", x, x.round())
+    show("trunc", x, x.trunc())
+    show("sqrt", x, x.sqrt())
+    println(f"{x.is_sign_negative()} {x.is_sign_positive()} {x.is_nan()} {x.is_finite()} {x.is_infinite()} {x.to_int()}")
+    show("f16", x, x.to_f16().to_f64())
+    show("bf16", x, x.to_bf16().to_f64())
+    show("f32", x, x.to_f32().to_f64())
+    for n in [0, 1, 2, 3, -1, -5, 37, 1000, Int.MIN, Int.MAX] { show("powi", x, x.powi(n)) }
+  }
+  for i in 0..<vs.len() {
+    for k in 0..<vs.len() {
+      if (i * 7 + k) % 5 != 0 && (i > 40 || k > 40) { continue }
+      let x = vs[i]
+      let y = vs[k]
+      show(f"pow {y}", x, x.pow(y))
+      show(f"atan2 {y}", x, x.atan2(y))
+      show(f"hypot {y}", x, x.hypot(y))
+      show(f"log {y}", x, x.log(y))
+      show(f"rem {y}", x, x % y)
+      show(f"cs {y}", x, x.copysign(y))
+      show(f"min {y}", x, x.min(y))
+      show(f"max {y}", x, x.max(y))
+      show(f"fma {y}", x, x.mul_add(y, vs[(i + k * 3) % vs.len()]))
+      println(x.total_cmp(y))
+    }
+  }
+}

@@ -959,7 +959,9 @@ fn column_norms(jac: Array[F64], n: Int) -> Result[Array[F64], String] {
     scales[j] = math.hypot(scales[j], jac[i])
   }
   for j in 0..<n {
-    if !scales[j].is_finite() { return Err("invalid Jacobian") }
+    if !scales[j].is_finite() {
+      return Err("invalid Jacobian")
+    }
     if scales[j] == 0.0 { scales[j] = 1.0 }
   }
   Ok(scales)
@@ -998,48 +1000,172 @@ struct FitState {
   iterations: Int,
   evaluations: Int,
   converged: Bool,
+  // No trial step lowered the cost, as opposed to running out of budget.
+  stalled: Bool,
 }
 
+// A bound for the rounding error of each residual: rounding the data it is a
+// difference from (`magnitudes`, empty when unknown), rounding x, and the
+// residual itself. An unusable bound is zero, which no test below accepts.
+fn residual_noise(jac: Array[F64], residuals: Array[F64], x: Array[F64], magnitudes: Array[F64]) -> Array[F64] {
+  let n = x.len()
+  let mut noise: Array[F64] = []
+  for i in 0..<residuals.len() {
+    let mut size = residuals[i].abs()
+    if !magnitudes.is_empty() { size += magnitudes[i] }
+    for j in 0..<n { size += (jac[i * n + j] * x[j]).abs() }
+    let bound = 8.0 * F64.EPSILON * size
+    noise = noise.push(if bound.is_finite() { bound } else { 0.0 })
+  }
+  noise
+}
+
+// Whether the damping 1e-24 leaves the factor `upper` of `rows` unchanged. A
+// direction it does change, as when one row outweighs the others by 1e10,
+// cannot be judged. A column of zeros has no effect on the residuals.
+fn resolved(upper: Array[F64], rows: Array[F64], held: Array[Bool]) -> Bool {
+  let n = held.len()
+  let mut used = Array.filled(n, false)
+  for i in 0..<rows.len() { if rows[i] != 0.0 { used[i % n] = true } }
+  for j in 0..<n {
+    if used[j] && !held[j] && upper[j * (n + 1) + j] < 1.0e-10 {
+      return false
+    }
+  }
+  true
+}
+
+// Whether rounding explains the gradient in every direction v, that is
+// |r . J v| <= |N J v| for N = diag(noise). The largest ratio is the length of
+// the projection of N^-1 r on the columns of N J. Scaling by row keeps a noisy
+// observation from hiding what the others still determine.
+fn only_noise(jac: Array[F64], residuals: Array[F64], noise: Array[F64], held: Array[Bool]) -> Bool {
+  let n = held.len()
+  let mut rows: Array[F64] = []
+  let mut relative: Array[F64] = []
+  for i in 0..<residuals.len() {
+    if noise[i] == 0.0 && residuals[i] != 0.0 {
+      return false
+    }
+    for j in 0..<n { rows = rows.push(jac[i * n + j] * noise[i]) }
+    relative = relative.push(if noise[i] == 0.0 { 0.0 } else { residuals[i] / noise[i] })
+  }
+  let Ok(scales) = column_norms(rows, n) else {
+    return false
+  }
+  let Ok(qr) = fit_qr(rows, relative, scales, held, 1.0e-24) else {
+    return false
+  }
+  if !resolved(qr, rows, held) {
+    return false
+  }
+  let mut length = 0.0
+  for i in 0..<n { length = math.hypot(length, qr[i * (n + 1) + n]) }
+  length <= 1.0
+}
+
+// Whether the nearly undamped step (damping 1e-24) changes every parameter by
+// at most `tolerance` of its own value or of the distance it has covered.
+fn negligible_step(jac: Array[F64], residuals: Array[F64], scales: Array[F64], held: Array[Bool], x: Array[F64], initial: Array[F64], tolerance: F64) -> Bool {
+  let n = x.len()
+  let Ok(qr) = fit_qr(jac, residuals, scales, held, 1.0e-24) else {
+    return false
+  }
+  if !resolved(qr, jac, held) {
+    return false
+  }
+  let mut rhs: Array[F64] = []
+  for i in 0..<n { rhs = rhs.push(qr[i * (n + 1) + n]) }
+  let Ok(delta) = back_substitute(qr, rhs) else {
+    return false
+  }
+  for j in 0..<n {
+    if !((delta[j] / scales[j]).abs() <= tolerance * x[j].abs().max((x[j] - initial[j]).abs())) {
+      return false
+    }
+  }
+  true
+}
+
+// Whether the step to the residuals `next` removes component `j` of the
+// gradient, up to a third or to `floor`. Near an optimum where the residual
+// behaves like x^k, (1 - 1/k)^k < 1/e of `slope` is left. For exp(-x) or x^-k
+// at least 1/e remains, however far x has gone.
+fn step_removes(jac: Array[F64], next: Array[F64], scale: F64, slope: F64, floor: F64, n: Int, j: Int) -> Bool {
+  let mut left = 0.0
+  for i in 0..<next.len() { left += (jac[i * n + j] / scale) * next[i] }
+  left.abs() <= (slope / 3.0).max(floor)
+}
+
+// `magnitudes` are the absolute values of the data the residuals are
+// differences from, or empty when they are unknown.
 fn lm_core(
   residual: fn(Array[F64]) -> Result[Array[F64], String],
   derivative: fn(Array[F64], Int) -> Result[Array[F64], String],
   initial: Array[F64], lower: Array[F64], upper: Array[F64],
-  options: LmOptions, derivative_evals: Int,
+  options: LmOptions, derivative_evals: Int, magnitudes: Array[F64],
 ) -> Result[FitState, String] {
   let n = initial.len()
   let mut x = initial
   let mut r = residual(x)?
   let m = r.len()
-  if n + 1 > 16777216 / n || m > 16777216 / n { return Err("Jacobian exceeds the array limit") }
-  if m < n { return Err("underdetermined fit") }
+  if n + 1 > 16777216 / n || m > 16777216 / n {
+    return Err("Jacobian exceeds the array limit")
+  }
+  if m < n {
+    return Err("underdetermined fit")
+  }
   let mut cost = 0.5 * math.compensated_dot(r, r)?
-  // Allow one roundoff-sized residual per observation. For nearly exact
-  // fits, the relative gradient need not vanish once rounding dominates.
-  let roundoff = F64.EPSILON * F64.EPSILON * m.to_f64() * cost
+  let first = r
+  let loose = options.tolerance.sqrt()
   let mut damping = 0.001
   let mut evaluations = 1
   let mut iterations = 0
   let mut converged = false
+  let mut stalled = false
   let mut jac: Array[F64] = []
   while evaluations <= options.max_evaluations - derivative_evals {
     jac = derivative(x, m)?
     evaluations += derivative_evals
     let scales = column_norms(jac, n)?
+    let noise = residual_noise(jac, r, x, magnitudes)
     let mut held: Array[Bool] = []
     let mut grad = 0.0
+    // Compare each component of the gradient with its own terms as well, so
+    // that a large residual elsewhere cannot make it look small.
+    let mut level = true
+    let mut steep: Array[Bool] = []
+    let mut slopes: Array[F64] = []
+    let mut floors: Array[F64] = []
     for j in 0..<n {
       let mut g = 0.0
-      for i in 0..<m { g += (jac[i * n + j] / scales[j]) * r[i] }
+      let mut terms = 0.0
+      let mut rounding = 0.0
+      for i in 0..<m {
+        let a = jac[i * n + j] / scales[j]
+        g += a * r[i]
+        terms = math.hypot(terms, a * r[i])
+        rounding += a.abs() * noise[i]
+      }
+      terms *= m.to_f64().sqrt()
       let blocked = (x[j] <= lower[j] && g >= 0.0) || (x[j] >= upper[j] && g <= 0.0)
       held = held.push(blocked)
-      if !blocked { grad = grad.max(g.abs()) }
+      if !blocked {
+        grad = grad.max(g.abs())
+        if g.abs() > (options.tolerance * terms).max(rounding) { level = false }
+      }
+      slopes = slopes.push(g.abs())
+      floors = floors.push(rounding)
+      steep = steep.push(!blocked && g.abs() > (loose * terms).max(rounding))
     }
-    if converged || grad <= options.tolerance * (2.0 * cost).sqrt() {
+    if converged || (level && grad <= options.tolerance * (2.0 * cost).sqrt()) {
       converged = true
       break
     }
+    let mut examined = false
     let mut accepted = false
     let mut probing = false
+    let mut probed = false
     let mut saved_cost = cost
     let mut saved_values = x
     let mut saved_residuals = r
@@ -1058,19 +1184,54 @@ fn lm_core(
       }
       let next = residual(trial)?
       evaluations += 1
-      if next.len() != m { return Err("residual length changed") }
+      if next.len() != m {
+        return Err("residual length changed")
+      }
       let value = 0.5 * math.compensated_dot(next, next).unwrap_or(F64.INFINITY)
       let small = (cost - value).abs() <= options.tolerance * cost
-      let stationary = grad <= options.tolerance.sqrt() * (2.0 * cost).sqrt()
-      if small && stationary && !probing && damping > 1.0e-24 &&
+      let coarse = grad <= loose * (2.0 * cost).sqrt()
+      if small && coarse && !probing && !probed && damping > 1.0e-24 &&
         iterations < options.max_iterations && evaluations < options.max_evaluations {
-        if value < cost {
-          saved_values = trial
-          saved_residuals = next
-          saved_cost = value
+          if value < cost {
+            saved_values = trial
+            saved_residuals = next
+            saved_cost = value
+          }
+          probing = true
+          continue
         }
-        probing = true
-        continue
+      // The gradient is small next to |r|, but a steep component is not small
+      // next to its own terms: the cost is too coarse to show whether that
+      // parameter is at its optimum or still moves. Only a step that damping
+      // hardly shortens can tell.
+      let mut stationary = coarse && !probed
+      let mut solved = false
+      let mut arrived = true
+      if small && stationary {
+        for j in 0..<n {
+          if !steep[j] { continue }
+          let step = (trial[j] - x[j]).abs()
+          if penalty <= 0.001 && value <= cost * (1.0 + 16.0 * F64.EPSILON) &&
+            step_removes(jac, next, scales[j], slopes[j], floors[j], n, j) {
+              solved = true
+              // A good step is not the last one while it still changes the
+              // parameter, unless its component is lost in the rounding of |r|.
+              if step > loose * x[j].abs() && slopes[j] > F64.EPSILON * (2.0 * cost).sqrt() { arrived = false }
+            } else if penalty > 0.001 || step > options.tolerance * x[j].abs() {
+              stationary = false
+            }
+        }
+      }
+      if small && stationary && solved {
+        // The cost cannot rank the two points; the gradient prefers this one.
+        // Go on from here until nothing worth a step is left.
+        x = trial
+        r = next
+        cost = value
+        converged = arrived
+        damping = (penalty / 3.0).max(1e-24)
+        accepted = true
+        break
       }
       if probing && saved_cost < cost && value >= saved_cost {
         // A more aggressive step can overshoot. Keep the better of the two
@@ -1078,13 +1239,30 @@ fn lm_core(
         x = saved_values
         r = saved_residuals
         cost = saved_cost
-        converged = true
+        converged = small && stationary
         accepted = true
         break
       }
       if value < cost {
         // Tiny gain alone can signal a heavily damped stall (science PR 2).
-        converged = value <= roundoff || (small && stationary)
+        converged = small && stationary
+        if !converged {
+          // At a degenerate root such as x² = 0 the gradient test never
+          // passes. Accept residuals that all vanished, by far more than a
+          // distant start alone would explain, unless a parameter
+          // still drifts: those of exp(-x) vanish too, but only at infinity.
+          let mut vanished = penalty <= 0.001
+          // Finite differences cannot follow parameters below 1e-6 as far.
+          let mut limit = F64.EPSILON * F64.EPSILON
+          for v in trial { if v.abs() > 1.0e-6 { limit = F64.EPSILON.powi(3) } }
+          for i in 0..<m {
+            if next[i].abs() > limit * first[i].abs() { vanished = false }
+          }
+          for j in 0..<n {
+            if vanished && !held[j] && !step_removes(jac, next, scales[j], slopes[j], floors[j], n, j) { vanished = false }
+          }
+          converged = vanished
+        }
         x = trial
         r = next
         cost = value
@@ -1093,14 +1271,32 @@ fn lm_core(
         break
       }
       if probing {
-        if small { converged = true }
-        break
+        if small && stationary { converged = true }
+        if converged || !steep.contains(true) { break }
+        // Look for a shorter step that improves the steep component.
+        probing = false
+        probed = true
+      }
+      if !examined {
+        examined = true
+        // In a nearly exact fit the residuals are rounding errors, so
+        // neither the relative gradient nor the gain vanishes.
+        if only_noise(jac, r, noise, held) {
+          converged = true
+          break
+        }
       }
       damping *= 10.0
     }
     if !accepted {
-      if damping >= 1.0e16 && grad <= options.tolerance.sqrt() * (2.0 * cost).sqrt() {
+      stalled = !converged && (probing || damping >= 1.0e16)
+      if damping >= 1.0e16 && !steep.contains(true) && grad <= loose * (2.0 * cost).sqrt() {
         converged = true
+      }
+      if stalled && !converged {
+        // The residuals may be differences of larger values than lm_core can
+        // see. Damping shortens every step, so judge the undamped one.
+        converged = only_noise(jac, r, noise, held) || negligible_step(jac, r, scales, held, x, initial, options.tolerance)
       }
       break
     }
@@ -1108,6 +1304,7 @@ fn lm_core(
   Ok(FitState {
     values: x, residuals: r, cost: cost, jac: jac,
     iterations: iterations, evaluations: evaluations, converged: converged,
+    stalled: stalled && !converged,
   })
 }
 
@@ -1130,15 +1327,19 @@ pub fn levenberg_marquardt(residual: fn(Array[F64]) -> Result[Array[F64], String
       low[j] = (x[j] - h).max(lower[j])
       high[j] = (x[j] + h).min(upper[j])
       let step = high[j] - low[j]
-      if !(step > 0.0 && step.is_finite()) { return Err("invalid differentiation step") }
+      if !(step > 0.0 && step.is_finite()) {
+        return Err("invalid differentiation step")
+      }
       let a = residual(low)?
       let b = residual(high)?
-      if a.len() != m || b.len() != m { return Err("residual length changed") }
+      if a.len() != m || b.len() != m {
+        return Err("residual length changed")
+      }
       for i in 0..<m { jac[i * n + j] = (b[i] - a[i]) / step }
     }
     Ok(jac)
   }
-  let state = lm_core(residual, derivative, initial, lower, upper, options, 2 * n)?
+  let state = lm_core(residual, derivative, initial, lower, upper, options, 2 * n, [])?
   let m = state.residuals.len()
   let mut interior = true
   for j in 0..<n {
@@ -1170,7 +1371,9 @@ pub fn nnls(matrix: linalg.Matrix, b: Array[F64], free: Array[Int]) -> Result[Nn
     return Err("invalid NNLS dimensions")
   }
   for i in free {
-    if i < 0 || i >= n { return Err("invalid free column") }
+    if i < 0 || i >= n {
+      return Err("invalid free column")
+    }
   }
   let mut active: Array[Bool] = []
   for i in 0..<n { active = active.push(free.contains(i)) }
@@ -1303,7 +1506,12 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
     max_iterations: options.max_iterations, max_evaluations: options.max_iterations + 1,
     tolerance: options.tolerance,
   }
-  let state = lm_core(residual, derivative, start, lower, upper, budget, 0)?
+  let mut magnitudes: Array[F64] = []
+  for i in 0..<n { magnitudes = magnitudes.push((y[i] / w[i]).abs()) }
+  let state = lm_core(residual, derivative, start, lower, upper, budget, 0, magnitudes)?
+  if state.stalled {
+    return Err("fit did not converge: no step reduces the residuals after " + state.iterations.to_string() + " iterations")
+  }
   if !state.converged {
     return Err("fit did not converge within " + options.max_iterations.to_string() + " iterations")
   }

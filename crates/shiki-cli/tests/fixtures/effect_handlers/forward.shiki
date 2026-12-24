@@ -1,0 +1,17 @@
+// A clause performs its own operation, which reaches the outer handler, and
+// another operation. The clause is visible again after it returned.
+effect Ask(x: Int) -> Int
+effect Other(x: Int) -> Int
+
+fn inner() -> Int effects { Ask, Console } {
+  defer { println(Ask(3)) }
+  Ask(1) + Ask(2)
+}
+
+fn middle() -> Int effects { Ask, Other, Console } {
+  Ask.handle(inner, fn(x: Int) effects { Ask, Other } { Other(Ask(x)) })
+}
+
+fn outer() -> Int effects { Other, Console } { Ask.handle(middle, fn(x: Int) { x + 10 }) }
+
+fn main() effects { Console } { println(Other.handle(outer, fn(x: Int) { x * 2 })) }

@@ -10,6 +10,7 @@ import {
 import { createJsonHost } from "./json.mjs";
 import { createRegexHost } from "./regex.mjs";
 import { createCryptoHost } from "./crypto.mjs";
+import { COMPUTE_CAPABILITIES, createComputeHost } from "./compute.mjs";
 
 const UTF8_ENC = new TextEncoder();
 // `ignoreBOM: true` ensures leading U+FEFF is preserved verbatim across UTF-8 bridge.
@@ -65,6 +66,8 @@ export function requiredCapabilities(module) {
       json: modules.has("shiki:json"),
       regex: modules.has("shiki:regex"),
       crypto: modules.has("shiki:crypto"),
+      // The other compute domains (ADR 0357) appear only when they are needed.
+      ...Object.fromEntries(COMPUTE_CAPABILITIES.filter(name => modules.has("shiki:" + name)).map(name => [name, true])),
       math: hostNames.has("math"),
       jsStringBuiltins,
     },
@@ -116,8 +119,7 @@ export function createHost(options = {}) {
   const writeErr = options.stderr ?? (() => {});
   const permissions = {
     json: true,
-    regex: true,
-    crypto: true,
+    ...Object.fromEntries(COMPUTE_CAPABILITIES.map(name => [name, true])),
     ...(options.permissions ?? {}),
   };
 
@@ -130,6 +132,8 @@ export function createHost(options = {}) {
   let bytes = [];
   let output = "";
   const marks = [];
+  // The UTF-8 size of the output since a measured mark, or -1.
+  let size = -1;
   let taken = new Uint8Array(0);
   let useJsStrings = options.useJsStrings ?? true;
 
@@ -144,8 +148,13 @@ export function createHost(options = {}) {
     return q + s.replace(/["'\\\p{Cc}]/gu, c =>
       escapes[c] ?? (c === '"' || c === "'" ? c : "\\u{" + c.codePointAt(0).toString(16) + "}")) + q;
   }
+  function append(text) {
+    output += text;
+    if (size >= 0) size += UTF8_ENC.encode(text).length;
+  }
   function captured() {
     output += flush();
+    size = -1;
     const start = marks.pop();
     const text = output.slice(start);
     output = output.slice(0, start);
@@ -306,8 +315,8 @@ export function createHost(options = {}) {
     print(op, type, value) {
       if (type === 3) { bytes.push(Number(value)); return; }
       const chunk = flush();
-      output += type === 4 && op ? quote(chunk) : chunk;
-      if (type < 3) output += type === 0 ? String(value) : type === 1 ? String(!!value) : "()";
+      append(type === 4 && op ? quote(chunk) : chunk);
+      if (type < 3) append(type === 0 ? String(value) : type === 1 ? String(!!value) : "()");
       if (type === 5) {
         const text = output + (op ? "\n" : "");
         output = "";
@@ -322,18 +331,21 @@ export function createHost(options = {}) {
         }
         if (op < 0) {
           const debug = op !== -1;
-          output += debug && x && (Math.abs(x) < 1e-4 || Math.abs(x) >= 1e16)
-            ? exponent(x) : display(x) + (debug && Number.isInteger(x) ? ".0" : "");
+          append(debug && x && (Math.abs(x) < 1e-4 || Math.abs(x) >= 1e16)
+            ? exponent(x) : display(x) + (debug && Number.isInteger(x) ? ".0" : ""));
           return;
         }
-        output += op === 0 ? display(x) : op === 1 ? exponent(x) : op === 32 ? magnitude(x)
-          : op >= 64 ? exponentFixed(x, op - 64) : fixed(x, op - 2);
+        append(op === 0 ? display(x) : op === 1 ? exponent(x) : op === 32 ? magnitude(x)
+          : op >= 64 ? exponentFixed(x, op - 64) : fixed(x, op - 2));
       }
       if (type === 8) {
         const c = String.fromCodePoint(Number(value));
-        output += op ? quote(c, "'") : c;
+        append(op ? quote(c, "'") : c);
       }
-      if (type === 9) marks.push(output.length);
+      if (type === 9) {
+        marks.push(output.length);
+        size = op ? 0 : -1;
+      }
       if (type === 11) {
         // A trap in a cleanup must not replace the text of the first one.
         const text = captured();
@@ -346,8 +358,8 @@ export function createHost(options = {}) {
       }
     },
     print_str(op, str) {
-      output += flush();
-      output += op ? quote(str) : str;
+      append(flush());
+      append(op ? quote(str) : str);
     },
     math(op, a, b) {
       if (op < 32) return mathOps[op](a, b);
@@ -359,6 +371,7 @@ export function createHost(options = {}) {
       return Number(properties[op].test(String.fromCodePoint(a)));
     },
     take(i) {
+      if (i === -2) return size + bytes.length;
       if (i >= 0) return taken[i];
       taken = UTF8_ENC.encode(captured());
       return taken.length;
@@ -382,7 +395,7 @@ export function createHost(options = {}) {
       if (computed !== null && id >= 0) {
         site[4] = computed.slice(0, 8);
         site[5] = computed.slice(9);
-      } else if (site[4] === "SHK-R007") {
+      } else if (site[4] === "SHK-R007" && (site[5] === "index" || site[5] === "view")) {
         const what = site[5] === "view" ? "view " + a + "..<" + b : "index " + a;
         site[5] = what + " out of bounds for length " + length;
       }
@@ -394,6 +407,9 @@ export function createHost(options = {}) {
   if (permissions.json) imports["shiki:json"] = createJsonHost(bridge);
   if (permissions.regex) imports["shiki:regex"] = createRegexHost(bridge);
   if (permissions.crypto) imports["shiki:crypto"] = createCryptoHost(bridge);
+  for (const name of COMPUTE_CAPABILITIES) {
+    if (permissions[name]) imports["shiki:" + name] = { ...imports["shiki:" + name], ...createComputeHost(name) };
+  }
 
   return {
     imports,
@@ -492,9 +508,9 @@ export async function instantiate(source, options = {}) {
   const host = createHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
 
   // Enforce explicit host capability permissions before linking.
-  for (const [cap, ns] of [["json", "shiki:json"], ["regex", "shiki:regex"], ["crypto", "shiki:crypto"]]) {
+  for (const cap of ["json", ...COMPUTE_CAPABILITIES]) {
     if (capabilities[cap] && !host.permissions[cap]) {
-      throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability '${ns}'`);
+      throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability 'shiki:${cap}'`);
     }
   }
 

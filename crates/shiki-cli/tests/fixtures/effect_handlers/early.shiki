@@ -1,0 +1,20 @@
+// Loops with break and continue around performs, unwinding many scopes.
+effect E(n: Int) -> Result[Int, String]
+
+fn scan(xs: Array[Int]) -> Result[Int, String] effects { E, Console } {
+  let mut sum = 0
+  for x in xs {
+    defer { println("done " + x.to_string()) }
+    if x == 2 { continue }
+    if x == 5 { break }
+    let y = E(x)?
+    sum += y
+  }
+  Ok(sum)
+}
+
+fn main() effects { Console } {
+  for limit in [3, 9] {
+    println(E.handle(fn() effects { E, Console } { scan([1, 2, 3, 4, 5, 6]) }, fn(n: Int) { if n > limit { Err("over " + n.to_string()) } else { Ok(n * 10) } }))
+  }
+}

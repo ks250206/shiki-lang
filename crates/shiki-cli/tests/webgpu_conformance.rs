@@ -18,9 +18,13 @@ use std::{
 
 const SHIKI: &str = env!("CARGO_BIN_EXE_shiki");
 const SOURCE: &str = include_str!("webgpu/workload.shiki");
+/// The F32 values select the numeric prelude, which must not be the one of
+/// `--target wasm-gc`.
 const DOUBLE: &str = r#"fn main() effects { Console } {
   let v = Tensor[F64, 3]([0.125, 0.75, 2.0000000002])
   println((v * v).exp().data())
+  let x = [1.5, 2.5, 3.5].iter().map(fn(n: F64) { n.to_f32() }).collect()
+  println(x.chunks(2).iter().map(fn(c: Array[F32]) { c.len() }).collect())
 }"#;
 
 fn success(output: Output) -> String {
@@ -122,7 +126,7 @@ fn webgpu_conformance() {
         );
         assert_eq!(
             reference.lines().count(),
-            if mode == "workload" { 12 } else { 1 }
+            if mode == "workload" { 12 } else { 2 }
         );
         #[cfg(feature = "gpu")]
         if mode == "workload" {

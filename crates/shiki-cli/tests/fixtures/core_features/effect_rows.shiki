@@ -1,0 +1,13 @@
+trait Reporter {
+  fn report(self: Self, n: Int) -> Unit effects { Console }
+}
+
+struct Plain { prefix: String }
+
+impl Reporter for Plain {
+  fn report(self: Self, n: Int) -> Unit effects { Console } { println(self.prefix + n.to_string()) }
+}
+
+fn run(r: dyn Reporter) effects { Console } { r.report(42) }
+
+fn main() effects { Console } { run(Plain { prefix: "n = " }) }

@@ -213,6 +213,10 @@ name = "selfhost_phase8_1"
 path = "tests/selfhost_phase8_1.rs"
 
 [[test]]
+name = "selfhost_bindings"
+path = "tests/selfhost_bindings.rs"
+
+[[test]]
 name = "selfhost_dyn_upcast"
 path = "tests/selfhost_dyn_upcast.rs"
 
@@ -239,6 +243,10 @@ path = "tests/selfhost_link.rs"
 [[test]]
 name = "wasmgc"
 path = "tests/wasmgc.rs"
+
+[[test]]
+name = "wasm_compute"
+path = "tests/wasm_compute.rs"
 
 [[test]]
 name = "wasm_provider_contract"
@@ -323,6 +331,18 @@ path = "tests/selfhost_async.rs"
 [[test]]
 name = "selfhost_core_verify"
 path = "tests/selfhost_core_verify.rs"
+
+[[test]]
+name = "selfhost_effects"
+path = "tests/selfhost_effects.rs"
+
+[[test]]
+name = "selfhost_features"
+path = "tests/selfhost_features.rs"
+
+[[test]]
+name = "selfhost_wasm_cells"
+path = "tests/selfhost_wasm_cells.rs"
 
 [[test]]
 name = "selfhost_basic"

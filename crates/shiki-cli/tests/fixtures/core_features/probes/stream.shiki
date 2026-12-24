@@ -1,0 +1,7 @@
+// A stream of the Native host provider.
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let input = await Io.stdin()?
+  let line = await Io.read_line(input)?
+  println(line.unwrap_or(""))
+  Ok(())
+}

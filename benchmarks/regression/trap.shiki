@@ -1,0 +1,7 @@
+// A failing index has to be reported at the index, by optimized code too.
+fn pick(xs: Array[Int], i: Int) -> Int { xs[i] }
+
+fn main() effects { Console } {
+  println("before")
+  println(pick([1, 2, 3], 3))
+}

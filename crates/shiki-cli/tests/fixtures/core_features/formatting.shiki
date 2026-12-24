@@ -1,0 +1,10 @@
+struct Point { x: Int, y: Int }
+
+impl Display for Point {
+  fn to_string(self: Self) -> String { "<" + self.x.to_string() + "," + self.y.to_string() + ">" }
+}
+
+fn main() effects { Console } {
+  println(Point { x: 1, y: 2 })
+  println(format("{:>+6}|{:^5}", 42, "ab"))
+}

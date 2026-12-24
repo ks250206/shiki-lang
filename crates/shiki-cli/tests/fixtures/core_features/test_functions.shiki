@@ -1,0 +1,8 @@
+@test fn holds() {
+  let n = 1 + 1
+}
+
+fn main() effects { Console } {
+  holds()
+  println("called")
+}

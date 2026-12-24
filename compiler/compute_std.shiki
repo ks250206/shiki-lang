@@ -1,0 +1,768 @@
+module compute_std
+
+// The standard builtins that compute outside the program on Wasm (#643).
+// `Digest.hash(…)` lowers to `<prelude>.std_digest_hash`, which packs its
+// arguments, makes one call and unpacks the result or the error text. WASI
+// calls the `science` provider, which runs the interpreter's own functions.
+// `wasm-gc` calls the host capability of the operation (ADR 0357). Only the
+// builtins that a source names are written, each with one signature here:
+// `i` Int, `f` F64, `b` Bool, `s` String, `y` bytes, `[x]` an array, `(x…)`
+// a tuple and `?x` an option. crates/shiki-providers/src/science/builtins.txt
+// is the same table for the provider.
+pub const TABLE: String = r"""
+Bytes.from_shift_jis y s
+Bytes.from_windows1252 y s
+Bytes.to_shift_jis s y
+Bytes.to_windows1252 s y
+BigFloat.add ssis s
+BigFloat.compare ss i
+BigFloat.div ssis s
+BigFloat.mul ssis s
+BigFloat.parse sis s
+BigFloat.sub ssis s
+BigFloat.to_decimal sis s
+BigInt.add ss s
+BigInt.compare ss i
+BigInt.div ss s
+BigInt.gcd ss s
+BigInt.isqrt s s
+BigInt.mul ss s
+BigInt.parse s s
+BigInt.pow si s
+BigInt.rem ss s
+BigInt.sub ss s
+Calendar.date s s
+Calendar.format is s
+Calendar.format_millis is s
+Calendar.parse s i
+Calendar.parts is (iiiiiii)
+Calendar.resolve ss [i]
+Calendar.strftime iss s
+Calendar.strptime sss [i]
+Compress.deflate_compress y y
+Compress.deflate_decompress yi y
+Compress.gzip_compress y y
+Compress.gzip_decompress yi y
+Compress.zlib_compress y y
+Compress.zlib_decompress yi y
+Compress.zstd_compress y y
+Compress.zstd_decompress yi y
+Crypto.aes256gcm_open yyyy y
+Crypto.aes256gcm_seal yyyy y
+Crypto.ed25519_public y y
+Crypto.ed25519_sign yy y
+Crypto.ed25519_verify yyy b
+Crypto.es256_sign yy y
+Crypto.es256_verify yyy b
+Crypto.hkdf_sha256 yyyi y
+Crypto.hmac_sha256 yy y
+Crypto.hmac_sha256_verify yyy b
+Crypto.hmac_sha512 yy y
+Crypto.hmac_sha512_verify yyy b
+Crypto.password_hash yy y
+Crypto.password_verify yyy b
+Crypto.rs256_sign yy y
+Crypto.rs256_verify yyyy b
+Decimal.add ss s
+Decimal.compare ss i
+Decimal.div ssis s
+Decimal.mul ss s
+Decimal.parse s s
+Decimal.round sis s
+Decimal.sub ss s
+Digest.algorithm y s
+Digest.blake3_derive_key sy y
+Digest.blake3_keyed yy y
+Digest.blake3_xof yi y
+Digest.finish y y
+Digest.hash siy y
+Digest.hmac syy y
+Digest.hmac_verify syyy b
+Digest.init si y
+Digest.length y i
+Digest.siphash24 yy i
+Digest.update yy y
+Hash.sha256 y s
+Hash.sha256_bytes y y
+Hash.sha512 y s
+Hash.sha512_bytes y y
+Interval.add ffff (ff)
+Interval.div ffff (ff)
+Interval.mul ffff (ff)
+Interval.new ff (ff)
+Interval.sub ffff (ff)
+Random.bernoulli iif [b]
+Random.fill_bernoulli iif ([b]i)
+Random.fill_exponential iif ([f]i)
+Random.fill_integers iiii ([i]i)
+Random.fill_normal iiff ([f]i)
+Random.fill_poisson iif ([i]i)
+Random.fill_sample_indices iii ([i]i)
+Random.fill_uniform ii ([f]i)
+Random.fill_weighted ii[f] ([i]i)
+Random.integers iiii [i]
+Random.next_bernoulli if (bi)
+Random.next_exponential if (fi)
+Random.next_f64 i (fi)
+Random.next_int iii (ii)
+Random.next_normal iff (fi)
+Random.next_poisson if (ii)
+Random.next_range iff (fi)
+Random.next_u64 i (ii)
+Random.next_weighted i[f] (ii)
+Random.normal iiff [f]
+Random.sample_indices iii [i]
+Random.uniform ii [f]
+Raster.decode y (iiy)
+Raster.jpeg iiy y
+Raster.png iiy y
+Rational.add ss s
+Rational.compare ss i
+Rational.div ss s
+Rational.mul ss s
+Rational.parse s s
+Rational.sub ss s
+Rational.to_bigfloat sis s
+Rational.to_decimal sis s
+Regex.capture ssi ?s
+Regex.capture_named sss ?s
+Regex.captures ss ?[?s]
+Regex.captures_all ss [[?s]]
+Regex.escape s s
+Regex.find ss ?s
+Regex.find_all ss [s]
+Regex.find_all_spans ss [(siiii)]
+Regex.find_span ss ?(siiii)
+Regex.is_match ss b
+Regex.replace sss s
+Regex.replace_all sss s
+Regex.replace_all_expand sss s
+Regex.replace_expand sss s
+Regex.segments ss ([(s[?s])]s)
+Regex.split ss [s]
+SciFormat.netcdf_decode y (i[(sib)][(ss[f]s)][(s[i][i][(ss[f]s)]s[f]s)])
+SciFormat.netcdf_encode i[(sib)][(ss[f]s)][(s[i][(ss[f]s)]s[f]s)] y
+SciFormat.pack [f]s y
+SciFormat.pack_int [i]s y
+SciFormat.parquet_decode y (i[(ssssb[b][i][f][s][b])][(ss)]s)
+SciFormat.parquet_encode [(ssb[b][i][f][s][b])]sb[(ss)] y
+SciFormat.tiff_decode yi [(iiiisiii[(ii[f]s)][f])]
+SciFormat.tiff_decode_raw yi [(iiiisiii[(ii[f]s)]y)]
+SciFormat.tiff_encode [(iiiiss[f])]sb y
+SciFormat.tiff_encode_raw [(iiiissyiff)]sb y
+SciFormat.tiff_encode_strips [(iiiiss[f]iff)]sb y
+SciFormat.unpack ys [f]
+SciFormat.unpack_int ys [i]
+Uuid.bytes s y
+Uuid.from_bytes y s
+Uuid.parse s s
+Uuid.v7 iy s
+"""
+
+// The builtins that BYTES and RASTER below write in Shiki.
+const PURE: String = r"""
+Bytes.base64 y s
+Bytes.base64url y s
+Bytes.f32_from_be y f
+Bytes.f32_from_le y f
+Bytes.f32_to_be f y
+Bytes.f32_to_le f y
+Bytes.f64_from_be y f
+Bytes.f64_from_le y f
+Bytes.f64_to_be f y
+Bytes.f64_to_le f y
+Bytes.from_base64 s y
+Bytes.from_base64url s y
+Bytes.from_hex s y
+Bytes.from_latin1 y s
+Bytes.from_utf8 y s
+Bytes.hex y s
+Bytes.to_latin1 s y
+Bytes.utf8 s y
+Hash.crc32 y i
+Raster.convolve iiy[f] (iiy)
+Raster.crop iiyiiii (iiy)
+Raster.gray iiy (iiy)
+Raster.resize iiyii (iiy)
+Raster.rgb iiy (iiy)
+"""
+
+// The signatures of both tables, for the checker.
+pub fn signatures() -> Array[(String, String)] {
+  let mut out: Array[(String, String)] = []
+  for e in entries(TABLE).concat(entries(PURE)) {
+    out = out.push((e.name, "fn(" + items(e.args).iter().map(written).collect().join(", ") + ") -> Result[" + written(e.result) + ", String]"))
+  }
+  out
+}
+
+// The host capability of a builtin on `wasm-gc`.
+pub fn capability(owner: String) -> String {
+  match owner {
+    "BigFloat" | "BigInt" | "Decimal" | "Interval" | "Rational" => "exact",
+    "Bytes" => "encoding",
+    "Hash" | "Crypto" => "crypto",
+    "SciFormat" => "science",
+    "Uuid" => "digest",
+    _ => owner.to_lower(),
+  }
+}
+
+pub const CAPABILITIES: Array[String] = ["calendar", "compress", "crypto", "digest", "encoding", "exact", "random", "raster", "regex", "science"]
+
+pub fn member(name: String) -> String { "std_" + name.to_lower().replace(".", "_") }
+
+struct Entry { name: String, args: String, result: String }
+
+fn entries(table: String) -> Array[Entry] {
+  let mut out: Array[Entry] = []
+  for line in table.split("\n") {
+    let parts = line.split(" ")
+    if parts.len() == 3 { out = out.push(Entry { name: parts[0], args: parts[1], result: parts[2] }) }
+  }
+  out
+}
+
+// The items of a type list, such as ["i", "[f]"] for "i[f]".
+fn items(types: String) -> Array[String] {
+  let mut out: Array[String] = []
+  let mut depth = 0
+  let mut item = ""
+  for c in types.chars() {
+    item += c.to_string()
+    if c == '[' || c == '(' { depth += 1 }
+    if c == ']' || c == ')' { depth -= 1 }
+    if depth == 0 && c != '?' {
+      out = out.push(item)
+      item = ""
+    }
+  }
+  out
+}
+
+fn inner(t: String) -> String { t.substring(1, t.len() - 1).unwrap() }
+
+fn written(t: String) -> String {
+  match t {
+    "i" => "Int",
+    "f" => "F64",
+    "b" => "Bool",
+    "s" => "String",
+    "y" => "Array[Int]",
+    _ if t.starts_with("[") => "Array[" + written(inner(t)) + "]",
+    _ if t.starts_with("?") => "Option[" + written(t.substring(1, t.len()).unwrap()) + "]",
+    _ => "(" + items(inner(t)).iter().map(written).collect().join(", ") + ")",
+  }
+}
+
+fn mangled(t: String) -> String {
+  t.replace("[", "l").replace("]", "").replace("(", "p").replace(")", "q").replace("?", "o")
+}
+
+struct Out { text: String, made: Array[String] }
+
+fn put_text(start: Out, t: String) -> Out {
+  let key = "put " + t
+  if t.len() == 1 || start.made.contains(key) {
+    return start
+  }
+  let mut o = Out { made: start.made.push(key), ..start }
+  let m = mangled(t)
+  let ty = written(t)
+  if t.starts_with("[") {
+    let e = inner(t)
+    o = put_text(o, e)
+    let k = mangled(e)
+    let text = "\nfn std_size_" + m + "(v: " + ty + ") -> Int {\n  let mut n = 8\n  for i in 0..<v.len() { n += std_size_" + k + "(v[i]) }\n  n\n}\nfn std_put_" + m + "(out: Array[Int], at: Int, v: " + ty + ") -> Array[Int] {\n  let mut p = std_put_i(out, at, v.len())\n  let mut n = at + 8\n  for i in 0..<v.len() {\n    p = std_put_" + k + "(p, n, v[i])\n    n += std_size_" + k + "(v[i])\n  }\n  p\n}\n"
+    return Out { text: o.text + text, ..o }
+  }
+  let fields = items(inner(t))
+  let mut size = "0"
+  let mut body = ""
+  for (i, f) in fields.iter().enumerate() {
+    o = put_text(o, f)
+    let k = mangled(f)
+    size += " + std_size_" + k + "(v." + i.to_string() + ")"
+    body += "  p = std_put_" + k + "(p, n, v." + i.to_string() + ")\n  n += std_size_" + k + "(v." + i.to_string() + ")\n"
+  }
+  Out { text: o.text + "\nfn std_size_" + m + "(v: " + ty + ") -> Int { " + size + " }\nfn std_put_" + m + "(out: Array[Int], at: Int, v: " + ty + ") -> Array[Int] {\n  let mut p = out\n  let mut n = at\n" + body + "  p\n}\n", ..o }
+}
+
+fn get_text(start: Out, t: String) -> Out {
+  let key = "get " + t
+  if t.len() == 1 || start.made.contains(key) {
+    return start
+  }
+  let mut o = Out { made: start.made.push(key), ..start }
+  let head = "\nfn std_get_" + mangled(t) + "(r: Array[Int], at: Int) -> (" + written(t) + ", Int) {\n"
+  if t.starts_with("[") {
+    let e = inner(t)
+    o = get_text(o, e)
+    let k = mangled(e)
+    let text = head + "  let n = std_get_i(r, at).0\n  if n == 0 { return ([], at + 8) }\n  let (first, start) = std_get_" + k + "(r, at + 8)\n  let mut out = std_filled(n, first)\n  let mut next = start\n  for i in 1..<n {\n    let (v, end) = std_get_" + k + "(r, next)\n    out = std_write(out, i, v)\n    next = end\n  }\n  (out, next)\n}\n"
+    return Out { text: o.text + text, ..o }
+  }
+  if t.starts_with("?") {
+    let e = t.substring(1, t.len()).unwrap()
+    o = get_text(o, e)
+    return Out { text: o.text + head + "  if r[at] == 0 { return (None, at + 1) }\n  let (v, end) = std_get_" + mangled(e) + "(r, at + 1)\n  (Some(v), end)\n}\n", ..o }
+  }
+  let fields = items(inner(t))
+  let mut body = ""
+  let mut at = "at"
+  let mut names: Array[String] = []
+  for (i, f) in fields.iter().enumerate() {
+    o = get_text(o, f)
+    let n = i.to_string()
+    body += "  let (v" + n + ", e" + n + ") = std_get_" + mangled(f) + "(r, " + at + ")\n"
+    at = "e" + n
+    names = names.push("v" + n)
+  }
+  Out { text: o.text + head + body + "  ((" + names.join(", ") + "), " + at + ")\n}\n", ..o }
+}
+
+const EXACT: String = r"""
+
+// A sign flip on the canonical text; zero of any scale stays unsigned.
+pub fn exact_neg(a: String) -> String {
+  let n = a.byte_len()
+  if n > 0 && intrinsic_str_byte(a, 0) == 45 { return intrinsic_str_bytes(a, 1, n) }
+  for i in 0..<n {
+    let b = intrinsic_str_byte(a, i)
+    if b == 47 { return a }
+    if b != 48 && b != 46 { return "-" + a }
+  }
+  a
+}
+"""
+
+// The wrappers of the builtins that a program names.
+pub fn source(files: Array[(String, String)], wasi: Bool) -> String {
+  let mut o = Out { text: "", made: [] }
+  for e in entries(TABLE) {
+    if !files.iter().any(fn(f: (String, String)) { f.0 != "<prelude>" && f.1.contains(e.name + "(") }) { continue }
+    let (owner, op) = e.name.split_once(".").unwrap()
+    let args = items(e.args)
+    let mut params: Array[String] = []
+    let mut size = "0"
+    let mut body = ""
+    for (i, t) in args.iter().enumerate() {
+      o = put_text(o, t)
+      let a = "a" + i.to_string()
+      let k = mangled(t)
+      params = params.push(a + ": " + written(t))
+      size += " + std_size_" + k + "(" + a + ")"
+      body += "  p = std_put_" + k + "(p, at, " + a + ")\n  at += std_size_" + k + "(" + a + ")\n"
+    }
+    o = get_text(o, e.result)
+    let call = if wasi { "intrinsic_provider_call" } else { "intrinsic_host_" + capability(owner) }
+    o = Out {
+      text: o.text + "\npub fn " + member(e.name) + "(" + params.join(", ") + ") -> Result[" + written(e.result) + ", String] {\n  let n = " + size + "\n  let mut p = std_packet(\"" + e.name + "\", n)\n  let mut at = p.len() - n\n" + body + "  let r = " + call + "(p)\n  if r[0] != 0 { return Err(\"" + e.name + " failed\") }\n  if r[1] != 0 { return Err(std_get_s(r, 2).0) }\n  Ok(std_get_" + mangled(e.result) + "(r, 2).0)\n}\n",
+      made: o.made,
+    }
+  }
+  if files.iter().any(fn(f: (String, String)) { f.0 == "std.exact" }) { o = Out { text: o.text + EXACT, ..o } }
+  let mut stubs = ""
+  if !wasi {
+    for c in CAPABILITIES { stubs += "pub fn intrinsic_host_" + c + "(data: Array[Int]) -> Array[Int] { data }\n" }
+  } else { stubs = "pub fn intrinsic_provider_call(data: Array[Int]) -> Array[Int] { data }\n" }
+  // A program names these too, through std.bytes or its own calls.
+  let bytes = files.iter().any(fn(f: (String, String)) { f.0 != "<prelude>" && (f.1.contains("Bytes.") || f.1.contains("Hash.crc32(")) })
+  let raster = files.iter().any(fn(f: (String, String)) { f.0 != "<prelude>" && f.1.contains("Raster.") })
+  if o.text == "" && !bytes && !raster {
+    return ""
+  }
+  CODEC + (if bytes { BYTES } else { "" }) + (if raster { RASTER } else { "" }) + stubs + o.text
+}
+
+const CODEC: String = r"""
+
+// ---- Wasm: packets of the standard builtins --------------------------------
+
+fn std_size_i(v: Int) -> Int { 8 }
+fn std_size_f(v: F64) -> Int { 8 }
+fn std_size_b(v: Bool) -> Int { 1 }
+fn std_size_s(v: String) -> Int { 8 + v.byte_len() }
+fn std_octets(v: Array[Int]) -> Bool {
+  for i in 0..<v.len() {
+    if v[i] < 0 || v[i] > 255 { return false }
+  }
+  true
+}
+fn std_size_y(v: Array[Int]) -> Int { 8 + (if std_octets(v) { v.len() } else { 8 * v.len() }) }
+
+fn std_put_i(out: Array[Int], at: Int, v: Int) -> Array[Int] {
+  let mut p = out
+  for k in 0..<8 { p = std_write(p, at + k, v >> (8 * k) & 255) }
+  p
+}
+fn std_put_f(out: Array[Int], at: Int, v: F64) -> Array[Int] { std_put_i(out, at, intrinsic_compute_bits(v)) }
+fn std_put_b(out: Array[Int], at: Int, v: Bool) -> Array[Int] { std_write(out, at, if v { 1 } else { 0 }) }
+fn std_put_s(out: Array[Int], at: Int, v: String) -> Array[Int] {
+  let n = v.byte_len()
+  let mut p = std_put_i(out, at, n)
+  for i in 0..<n { p = std_write(p, at + 8 + i, intrinsic_str_byte(v, i)) }
+  p
+}
+// Values outside 0..255 cross as words, so the operation itself reports them
+// in the order of its own checks. A negative length marks this form.
+fn std_put_y(out: Array[Int], at: Int, v: Array[Int]) -> Array[Int] {
+  let n = v.len()
+  if std_octets(v) {
+    let mut p = std_put_i(out, at, n)
+    for i in 0..<n { p = std_write(p, at + 8 + i, v[i]) }
+    return p
+  }
+  let mut p = std_put_i(out, at, -1 - n)
+  for i in 0..<n { p = std_put_i(p, at + 8 + 8 * i, v[i]) }
+  p
+}
+
+fn std_get_i(r: Array[Int], at: Int) -> (Int, Int) {
+  let mut n = 0
+  for k in 0..<8 { n = n << 8 | r[at + 7 - k] }
+  (n, at + 8)
+}
+fn std_get_f(r: Array[Int], at: Int) -> (F64, Int) { (intrinsic_compute_from_bits(std_get_i(r, at).0), at + 8) }
+fn std_get_b(r: Array[Int], at: Int) -> (Bool, Int) { (r[at] != 0, at + 1) }
+fn std_get_y(r: Array[Int], at: Int) -> (Array[Int], Int) {
+  let n = std_get_i(r, at).0
+  if n == 0 { return ([], at + 8) }
+  let mut out = std_filled(n, 0)
+  for i in 0..<n { out = std_write(out, i, r[at + 8 + i]) }
+  (out, at + 8 + n)
+}
+fn std_get_s(r: Array[Int], at: Int) -> (String, Int) {
+  let (data, end) = std_get_y(r, at)
+  (intrinsic_str_from_bytes(data), end)
+}
+
+// The provider envelope: three fields after little-endian u32 lengths.
+fn std_field(out: Array[Int], at: Int, n: Int) -> Array[Int] {
+  let mut p = out
+  for k in 0..<4 { p = std_write(p, at + k, n >> (8 * k) & 255) }
+  p
+}
+fn std_packet(op: String, n: Int) -> Array[Int] {
+  let m = op.byte_len()
+  let mut p = std_field(std_filled(19 + m + n, 0), 0, 7)
+  for i in 0..<7 { p = std_write(p, 4 + i, intrinsic_str_byte("science", i)) }
+  p = std_field(p, 11, m)
+  for i in 0..<m { p = std_write(p, 15 + i, intrinsic_str_byte(op, i)) }
+  std_field(p, 15 + m, n)
+}
+"""
+
+// The conversions between text and bytes, with the interpreter's checks in
+// its order: the limit, the range of each value, then the encoding.
+const BYTES: String = r"""
+
+fn std_checked(v: Array[Int]) -> Option[String] {
+  if v.len() > 16777216 { return Some("byte limit exceeded") }
+  if std_octets(v) { None } else { Some("byte outside 0..255") }
+}
+pub fn std_bytes_utf8(text: String) -> Result[Array[Int], String] {
+  let n = text.byte_len()
+  if n > 16777216 { return Err("byte limit exceeded") }
+  let mut out = std_filled(n, 0)
+  for i in 0..<n { out = std_write(out, i, intrinsic_str_byte(text, i)) }
+  Ok(out)
+}
+pub fn std_bytes_from_utf8(data: Array[Int]) -> Result[String, String] { bytes_from_utf8(data) }
+pub fn std_bytes_from_latin1(data: Array[Int]) -> Result[String, String] {
+  if let Some(e) = std_checked(data) { return Err(e) }
+  let mut n = data.len()
+  for i in 0..<data.len() { n += data[i] >> 7 }
+  let mut out = std_filled(n, 0)
+  let mut at = 0
+  for i in 0..<data.len() {
+    let b = data[i]
+    if b < 128 { out = std_write(out, at, b) } else {
+      out = std_write(out, at, 192 + (b >> 6))
+      out = std_write(out, at + 1, 128 + (b & 63))
+      at += 1
+    }
+    at += 1
+  }
+  Ok(intrinsic_str_from_bytes(out))
+}
+pub fn std_bytes_to_latin1(text: String) -> Result[Array[Int], String] {
+  let m = text.byte_len()
+  if m > 16777216 { return Err("byte limit exceeded") }
+  let mut n = 0
+  for i in 0..<m {
+    let b = intrinsic_str_byte(text, i)
+    if b >= 196 { return Err("character outside Latin-1") }
+    if b < 128 || b >= 192 { n += 1 }
+  }
+  let mut out = std_filled(n, 0)
+  let mut at = 0
+  let mut i = 0
+  while i < m {
+    let b = intrinsic_str_byte(text, i)
+    if b < 128 { out = std_write(out, at, b) } else {
+      i += 1
+      out = std_write(out, at, (b & 3) << 6 | intrinsic_str_byte(text, i) & 63)
+    }
+    at += 1
+    i += 1
+  }
+  Ok(out)
+}
+
+fn std_hex_digit(b: Int) -> Int {
+  if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { -1 }
+}
+pub fn std_bytes_hex(data: Array[Int]) -> Result[String, String] {
+  if let Some(e) = std_checked(data) { return Err(e) }
+  let n = data.len()
+  let mut out = std_filled(2 * n, 0)
+  for i in 0..<n {
+    let high = data[i] >> 4
+    let low = data[i] & 15
+    out = std_write(out, 2 * i, high + (if high < 10 { 48 } else { 87 }))
+    out = std_write(out, 2 * i + 1, low + (if low < 10 { 48 } else { 87 }))
+  }
+  Ok(intrinsic_str_from_bytes(out))
+}
+pub fn std_bytes_from_hex(text: String) -> Result[Array[Int], String] {
+  let m = text.byte_len()
+  if m > 33554432 { return Err("byte limit exceeded") }
+  if m % 2 != 0 { return Err("invalid hex") }
+  let mut out = std_filled(m / 2, 0)
+  for i in 0..<m / 2 {
+    let high = std_hex_digit(intrinsic_str_byte(text, 2 * i))
+    let low = std_hex_digit(intrinsic_str_byte(text, 2 * i + 1))
+    if high < 0 || low < 0 { return Err("invalid hex") }
+    out = std_write(out, i, high << 4 | low)
+  }
+  Ok(out)
+}
+
+// The two alphabets differ in the last two digits and in the padding.
+fn std_digit64(v: Int, url: Bool) -> Int {
+  if v < 26 { v + 65 } else if v < 52 { v + 71 } else if v < 62 { v - 4 } else if v == 62 { if url { 45 } else { 43 } } else if url { 95 } else { 47 }
+}
+fn std_value64(b: Int, url: Bool) -> Int {
+  if b >= 65 && b <= 90 { b - 65 } else if b >= 97 && b <= 122 { b - 71 } else if b >= 48 && b <= 57 { b + 4 } else if b == (if url { 45 } else { 43 }) { 62 } else if b == (if url { 95 } else { 47 }) { 63 } else { -1 }
+}
+fn std_encode64(data: Array[Int], url: Bool) -> Result[String, String] {
+  if let Some(e) = std_checked(data) { return Err(e) }
+  let n = data.len()
+  let digits = (4 * n + 2) / 3
+  let mut out = std_filled(if url { digits } else { (n + 2) / 3 * 4 }, 61)
+  for i in 0..<digits {
+    let at = i / 4 * 3 + i % 4 * 6 / 8
+    let word = data[at] << 8 | (if at + 1 < n { data[at + 1] } else { 0 })
+    out = std_write(out, i, std_digit64(word >> (10 - i % 4 * 6 % 8) & 63, url))
+  }
+  Ok(intrinsic_str_from_bytes(out))
+}
+fn std_decode64(text: String, url: Bool, error: String) -> Result[Array[Int], String] {
+  let mut m = text.byte_len()
+  if m > 22369624 { return Err("byte limit exceeded") }
+  if !url && m > 0 {
+    if m % 4 != 0 { return Err(error) }
+    if intrinsic_str_byte(text, m - 1) == 61 { m -= 1 }
+    if intrinsic_str_byte(text, m - 1) == 61 { m -= 1 }
+  }
+  if m % 4 == 1 { return Err(error) }
+  let n = m * 3 / 4
+  // Text that is too long is still tested in full: the interpreter reports
+  // invalid text before it reports the limit.
+  let kept = n <= 16777216
+  let mut out = std_filled(if kept { n } else { 0 }, 0)
+  let mut word = 0
+  for i in 0..<m {
+    let v = std_value64(intrinsic_str_byte(text, i), url)
+    if v < 0 { return Err(error) }
+    word = (word << 6 | v) & 65535
+    // The digit completes a byte unless it is the first of its group.
+    if kept && i % 4 != 0 { out = std_write(out, i / 4 * 3 + i % 4 - 1, word >> (6 - 2 * (i % 4)) & 255) }
+  }
+  if m % 4 == 2 && word & 15 != 0 || m % 4 == 3 && word & 3 != 0 { return Err(error) }
+  if kept { Ok(out) } else { Err("byte limit exceeded") }
+}
+pub fn std_bytes_base64(data: Array[Int]) -> Result[String, String] { std_encode64(data, false) }
+pub fn std_bytes_base64url(data: Array[Int]) -> Result[String, String] { std_encode64(data, true) }
+pub fn std_bytes_from_base64(text: String) -> Result[Array[Int], String] { std_decode64(text, false, "invalid base64") }
+pub fn std_bytes_from_base64url(text: String) -> Result[Array[Int], String] { std_decode64(text, true, "invalid base64url") }
+
+// NaN is always written as the canonical quiet NaN (ADR 0134).
+fn std_word(word: Int, n: Int, big: Bool) -> Array[Int] {
+  let mut out = std_filled(n, 0)
+  for i in 0..<n { out = std_write(out, i, word >> (8 * (if big { n - 1 - i } else { i })) & 255) }
+  out
+}
+fn std_unword(data: Array[Int], n: Int, big: Bool, error: String) -> Result[Int, String] {
+  if let Some(e) = std_checked(data) { return Err(e) }
+  if data.len() != n { return Err(error) }
+  let mut word = 0
+  for i in 0..<n { word = word << 8 | data[if big { i } else { n - 1 - i }] }
+  Ok(word)
+}
+fn std_f64_word(x: F64) -> Int { if x != x { 9221120237041090560 } else { intrinsic_compute_bits(x) } }
+fn std_f64_value(word: Int) -> F64 {
+  let x = intrinsic_compute_from_bits(word)
+  if x != x { intrinsic_compute_from_bits(9221120237041090560) } else { x }
+}
+// Binary32 has 23 bits below the point and an exponent bias of 127. The value
+// is rounded to even by hand, because a tie is an odd multiple of half a step.
+fn std_f32_word(x: F64) -> Result[Int, String] {
+  let b = intrinsic_compute_bits(x)
+  let sign = (b >> 63 & 1) << 31
+  let e = (b >> 52 & 2047) - 1023
+  let m = b & 4503599627370495
+  if x != x { return Ok(2143289344) }
+  if e == 1024 { return Ok(sign | 2139095040) }
+  if e < -150 { return Ok(sign) }
+  let shift = if e < -126 { 29 - 126 - e } else { 29 }
+  let full = m | 4503599627370496
+  let kept = full >> shift
+  let rest = full & (1 << shift) - 1
+  let half = 1 << (shift - 1)
+  let up = if rest > half || rest == half && kept & 1 == 1 { 1 } else { 0 }
+  let word = (if e < -126 { 0 } else { (e + 126) << 23 }) + kept + up
+  if word >= 2139095040 { return Err("float overflows F32") }
+  Ok(sign | word)
+}
+fn std_f32_value(w: Int) -> F64 {
+  let sign = if w >> 31 == 0 { 1.0 } else { -1.0 }
+  let e = w >> 23 & 255
+  let m = w & 8388607
+  if e == 255 { return if m == 0 { sign / 0.0 } else { intrinsic_compute_from_bits(9221120237041090560) } }
+  if e == 0 { return sign * intrinsic_int_to_f64(m) * intrinsic_compute_from_bits(874 << 52) }
+  sign * intrinsic_int_to_f64(m | 8388608) * intrinsic_compute_from_bits((e + 873) << 52)
+}
+pub fn std_bytes_f64_to_be(x: F64) -> Result[Array[Int], String] { Ok(std_word(std_f64_word(x), 8, true)) }
+pub fn std_bytes_f64_to_le(x: F64) -> Result[Array[Int], String] { Ok(std_word(std_f64_word(x), 8, false)) }
+pub fn std_bytes_f64_from_be(v: Array[Int]) -> Result[F64, String] { Ok(std_f64_value(std_unword(v, 8, true, "expected 8 bytes for F64")?)) }
+pub fn std_bytes_f64_from_le(v: Array[Int]) -> Result[F64, String] { Ok(std_f64_value(std_unword(v, 8, false, "expected 8 bytes for F64")?)) }
+pub fn std_bytes_f32_to_be(x: F64) -> Result[Array[Int], String] { Ok(std_word(std_f32_word(x)?, 4, true)) }
+pub fn std_bytes_f32_to_le(x: F64) -> Result[Array[Int], String] { Ok(std_word(std_f32_word(x)?, 4, false)) }
+pub fn std_bytes_f32_from_be(v: Array[Int]) -> Result[F64, String] { Ok(std_f32_value(std_unword(v, 4, true, "expected 4 bytes for F32")?)) }
+pub fn std_bytes_f32_from_le(v: Array[Int]) -> Result[F64, String] { Ok(std_f32_value(std_unword(v, 4, false, "expected 4 bytes for F32")?)) }
+
+// CRC-32 of zlib and gzip, one bit at a time through a table of 16 entries.
+pub fn std_hash_crc32(data: Array[Int]) -> Result[Int, String] {
+  if let Some(e) = std_checked(data) { return Err(e) }
+  let table = [0, 498536548, 997073096, 651767980, 1994146192, 1802195444, 1303535960, 1342533948, 3988292384, 4027552580, 3604390888, 3412177804, 2607071920, 2262029012, 2685067896, 3183342108]
+  let mut c = 4294967295
+  for i in 0..<data.len() {
+    c = c ^ data[i]
+    c = table[c & 15] ^ c >> 4
+    c = table[c & 15] ^ c >> 4
+  }
+  Ok(c ^ 4294967295)
+}
+"""
+
+const RASTER: String = r"""
+
+// Pixels are 8-bit RGB in rows. The checks come in the interpreter's order.
+fn std_raster_size(w: Int, h: Int) -> Option[String] {
+  if w < 0 || w > 4294967295 || h < 0 || h > 4294967295 { return Some("invalid pixel coordinate") }
+  if w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 65536 { return Some("expected positive dimensions up to 4096, at most 65536 pixels") }
+  None
+}
+fn std_raster_check(w: Int, h: Int, rgb: Array[Int]) -> Option[String] {
+  if let Some(e) = std_raster_size(w, h) { return Some(e) }
+  if rgb.len() > 16777216 { return Some("byte limit exceeded") }
+  if !std_octets(rgb) { return Some("byte outside 0..255") }
+  if rgb.len() < 3 * w * h { return Some("incomplete RGB data") }
+  if rgb.len() > 3 * w * h { Some("unexpected RGB length") } else { None }
+}
+pub fn std_raster_rgb(w: Int, h: Int, rgb: Array[Int]) -> Result[(Int, Int, Array[Int]), String] {
+  match std_raster_check(w, h, rgb) { Some(e) => Err(e), None => Ok((w, h, rgb)) }
+}
+// The pixels at the given columns and rows.
+fn std_raster_pick(w: Int, rgb: Array[Int], xs: Array[Int], ys: Array[Int]) -> (Int, Int, Array[Int]) {
+  let columns = xs.len()
+  let mut out = std_filled(3 * columns * ys.len(), 0)
+  for y in 0..<ys.len() {
+    for x in 0..<columns {
+      let from = 3 * (ys[y] * w + xs[x])
+      let to = 3 * (y * columns + x)
+      for c in 0..<3 { out = std_write(out, to + c, rgb[from + c]) }
+    }
+  }
+  (columns, ys.len(), out)
+}
+pub fn std_raster_crop(w: Int, h: Int, rgb: Array[Int], x: Int, y: Int, width: Int, height: Int) -> Result[(Int, Int, Array[Int]), String] {
+  if let Some(e) = std_raster_check(w, h, rgb) { return Err(e) }
+  if x < 0 || x > 4294967295 || y < 0 || y > 4294967295 { return Err("invalid pixel coordinate") }
+  if let Some(e) = std_raster_size(width, height) { return Err(e) }
+  if x >= w || y >= h || width > w - x || height > h - y { return Err("crop outside image") }
+  let mut xs = std_filled(width, x)
+  for i in 0..<width { xs = std_write(xs, i, x + i) }
+  let mut ys = std_filled(height, y)
+  for i in 0..<height { ys = std_write(ys, i, y + i) }
+  Ok(std_raster_pick(w, rgb, xs, ys))
+}
+// A positive number rounded to the precision of F32.
+fn std_raster_f32(x: F64) -> F64 {
+  let step = intrinsic_compute_from_bits((intrinsic_compute_bits(x) >> 52) + 29 << 52)
+  x + step - step
+}
+// The source line under the centre of each line of the result, found in F32.
+fn std_raster_nearest(from: Int, to: Int) -> Array[Int] {
+  let ratio = std_raster_f32(intrinsic_int_to_f64(from) / intrinsic_int_to_f64(to))
+  let mut out = std_filled(to, 0)
+  let mut at = 0
+  for i in 0..<to {
+    let centre = std_raster_f32((intrinsic_int_to_f64(i) + 0.5) * ratio)
+    while at < from - 1 && intrinsic_int_to_f64(at + 1) <= centre { at += 1 }
+    out = std_write(out, i, at)
+  }
+  out
+}
+pub fn std_raster_resize(w: Int, h: Int, rgb: Array[Int], width: Int, height: Int) -> Result[(Int, Int, Array[Int]), String] {
+  if let Some(e) = std_raster_check(w, h, rgb) { return Err(e) }
+  if let Some(e) = std_raster_size(width, height) { return Err(e) }
+  Ok(std_raster_pick(w, rgb, std_raster_nearest(w, width), std_raster_nearest(h, height)))
+}
+pub fn std_raster_gray(w: Int, h: Int, rgb: Array[Int]) -> Result[(Int, Int, Array[Int]), String] {
+  if let Some(e) = std_raster_check(w, h, rgb) { return Err(e) }
+  let mut out = std_filled(rgb.len(), 0)
+  for i in 0..<w * h {
+    let luma = (2126 * rgb[3 * i] + 7152 * rgb[3 * i + 1] + 722 * rgb[3 * i + 2] + 5000) / 10000
+    for c in 0..<3 { out = std_write(out, 3 * i + c, luma) }
+  }
+  Ok((w, h, out))
+}
+// The kernel is flipped, pixels outside the image are zero.
+pub fn std_raster_convolve(w: Int, h: Int, rgb: Array[Int], kernel: Array[F64]) -> Result[(Int, Int, Array[Int]), String] {
+  if let Some(e) = std_raster_check(w, h, rgb) { return Err(e) }
+  if kernel.len() != 9 { return Err("expected a 3 by 3 kernel") }
+  for i in 0..<9 {
+    if kernel[i] - kernel[i] != 0.0 { return Err("expected finite kernel") }
+  }
+  let mut out = std_filled(rgb.len(), 0)
+  for y in 0..<h {
+    for x in 0..<w {
+      for c in 0..<3 {
+        let mut sum = 0.0
+        for i in 0..<9 {
+          let sx = x + 1 - i % 3
+          let sy = y + 1 - i / 3
+          if sx >= 0 && sy >= 0 && sx < w && sy < h { sum += intrinsic_int_to_f64(rgb[3 * (sy * w + sx) + c]) * kernel[i] }
+        }
+        if sum - sum != 0.0 { return Err("convolution overflow") }
+        let value = if sum <= 0.0 { 0 } else if sum >= 255.0 { 255 } else { std_raster_round(sum) }
+        out = std_write(out, 3 * (y * w + x) + c, value)
+      }
+    }
+  }
+  Ok((w, h, out))
+}
+// A number between 0 and 255 to the nearest integer, halves up.
+fn std_raster_round(x: F64) -> Int {
+  let mut low = 0
+  let mut high = 255
+  while low < high {
+    let middle = (low + high + 1) / 2
+    if x - intrinsic_int_to_f64(middle - 1) >= 0.5 { low = middle } else { high = middle - 1 }
+  }
+  low
+}
+"""

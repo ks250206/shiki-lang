@@ -1,0 +1,7 @@
+// A C function that no program but a native one may declare.
+extern "C" fn negative() -> Int effects { Unsafe }
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  println(await negative())
+  Ok(())
+}

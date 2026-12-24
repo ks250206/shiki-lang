@@ -208,7 +208,7 @@ expected String, found (_, _); a for loop over a map yields only its keys; use .
 - Core の `Map` と `Set` は、列挙型と構造体のキーを宣言の順で反復していた。[ADR 0104](0104-standard-traits-and-derive.md) は、`Ord` と関係なく型・ヴァリアント・フィールドの名前と値で決まる順序を定めている。`Map`、`Set`、`group_by` のキーの比較を `value.cmp` から分ける。名前の順が宣言の順と同じ型では `value.cmp` のままで、違う型では、Stage 2 は型ごとの比較関数に展開し、Rust 版の変換は Core の比較 `value.key` を使う。Native のハッシュ表は宣言の順で並べるので、そのような型のキーには使わない。`enum Key { Z, A }` のキーは、どの環境でも `A`、`Z` の順になる。
 - Stage 2 の検査器は、総称型の `Ord` の実装があれば型引数の条件を確かめずに `sorted` などと、値どうしの `cmp`、`min`、`max` を認めていた。
 - Core から生成した JavaScript が `Map` と `Set` を内部の木（`WgMap { ... }`）として表示し、同じ要素でも挿入順が違うと等しくないと判定することがあった。
-- `wasip2` には小数点以下の桁数を指定する整形がなく、`{x:.2}` と `to_fixed` をコンパイルできなかった。WASI には書式のホスト関数がないので、書式用プレリュードの `format_fixed` が F64 の正確な値を整数で計算し、ほかの環境と同じく偶数への丸めで整形する。精度のない `{x:,}` や `{x:30}` では `format_shortest` が、読み戻すと同じ値になる最短の 10 進表記を整数の計算で求める。
+- `wasip2` には小数点以下の桁数を指定する整形がなく、`{x:.2}` と `to_fixed` をコンパイルできなかった。WASI には書式のホスト関数がないので、書式用プレリュードの `format_fixed` が F64 の正確な値を整数で計算し、ほかの環境と同じく偶数への丸めで整形する。精度のない `{x:,}` や `{x:30}` では `format_shortest` が、読み戻すと同じ値になる最短の 10 進表記を整数の計算で求める。[ADR 0357](0357-wasm-compute-provider-policy.md) の #643 の実装からは、`compiler/compute_host.shiki` の同じ結果になる関数が両方の代わりをする。
 - Core の `pad_start` と `pad_end` は、負の幅や 1 MiB を超える結果を受け付け、`Int.MIN` では引き算がオーバーフローしていた。インタープリターと同じ `SHK-R007` で停止する。
 - Stage 2 の `wasm-gc` は文字列の大小を比べられず、文字列をキーに持つ `Map` や文字列の整列を Rust 版の変換に任せていた。
 

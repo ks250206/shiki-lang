@@ -611,59 +611,108 @@ fn names_outside_their_segment_are_not_masked() {
 
 const EXAMPLES: [&str; 4] = ["hello", "dataframe", "effects", "portable_async"];
 
+fn check_target_example(target: &str, name: &str) {
+    let Some((build, row)) = compare_modes(name, target) else {
+        return;
+    };
+    if target == "native" {
+        // Native keeps the record it had before events were added.
+        assert_eq!(row["frontend"], "stage2");
+        for key in ["stage2", "events"] {
+            assert!(row.get(key).is_none(), "{row}");
+        }
+        return;
+    }
+    if name == "hello" || name == "dataframe" && target == "wasm" {
+        assert_eq!(row["actualRoute"], "core", "{name} {target}: {row}");
+    }
+    if target == "js" {
+        // What is compared above must not be two missing files.
+        assert_eq!(build.artifact.is_some(), build.status == Some(0));
+        assert!(name != "hello" || build.size() > 0, "{}", build.stderr);
+        if build.artifact.is_some() {
+            let names: Vec<_> = build.companions.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["out.mjs.map"]);
+        }
+    } else {
+        assert_eq!(row["frontend"], "stage2", "{row}");
+        assert_eq!(
+            build.size() > BUNDLE,
+            row["actualRoute"] == "legacy_fallback",
+            "{name} {target}: {} bytes, {row}",
+            build.size()
+        );
+    }
+}
+
 fn check_target(target: &str) {
     for name in EXAMPLES {
         // By far the slowest to compile. It covers the WASM targets.
         if name == "dataframe" && matches!(target, "js" | "native") {
             continue;
         }
-        let Some((build, row)) = compare_modes(name, target) else {
-            return;
-        };
-        if target == "native" {
-            // Native keeps the record it had before events were added.
-            assert_eq!(row["frontend"], "stage2");
-            for key in ["stage2", "events"] {
-                assert!(row.get(key).is_none(), "{row}");
-            }
-            continue;
-        }
-        if name == "hello" || name == "dataframe" && target == "wasm" {
-            assert_eq!(row["actualRoute"], "core", "{name} {target}: {row}");
-        }
-        if target == "js" {
-            // What is compared above must not be two missing files.
-            assert_eq!(build.artifact.is_some(), build.status == Some(0));
-            assert!(name != "hello" || build.size() > 0, "{}", build.stderr);
-            if build.artifact.is_some() {
-                let names: Vec<_> = build.companions.iter().map(|(n, _)| n.as_str()).collect();
-                assert_eq!(names, ["out.mjs.map"]);
-            }
-        } else {
-            assert_eq!(row["frontend"], "stage2", "{row}");
-            assert_eq!(
-                build.size() > BUNDLE,
-                row["actualRoute"] == "legacy_fallback",
-                "{name} {target}: {} bytes, {row}",
-                build.size()
-            );
-        }
+        check_target_example(target, name);
     }
 }
 
 #[test]
-fn tracing_preserves_preview1_builds() {
-    check_target("wasm");
+fn tracing_preserves_preview1_builds_hello() {
+    check_target_example("wasm", "hello");
 }
 
 #[test]
-fn tracing_preserves_wasip2_builds() {
-    check_target("wasip2");
+fn tracing_preserves_preview1_builds_dataframe() {
+    check_target_example("wasm", "dataframe");
 }
 
 #[test]
-fn tracing_preserves_wasmgc_builds() {
-    check_target("wasm-gc");
+fn tracing_preserves_preview1_builds_effects() {
+    check_target_example("wasm", "effects");
+}
+
+#[test]
+fn tracing_preserves_preview1_builds_portable_async() {
+    check_target_example("wasm", "portable_async");
+}
+
+#[test]
+fn tracing_preserves_wasip2_builds_hello() {
+    check_target_example("wasip2", "hello");
+}
+
+#[test]
+fn tracing_preserves_wasip2_builds_dataframe() {
+    check_target_example("wasip2", "dataframe");
+}
+
+#[test]
+fn tracing_preserves_wasip2_builds_effects() {
+    check_target_example("wasip2", "effects");
+}
+
+#[test]
+fn tracing_preserves_wasip2_builds_portable_async() {
+    check_target_example("wasip2", "portable_async");
+}
+
+#[test]
+fn tracing_preserves_wasmgc_builds_hello() {
+    check_target_example("wasm-gc", "hello");
+}
+
+#[test]
+fn tracing_preserves_wasmgc_builds_dataframe() {
+    check_target_example("wasm-gc", "dataframe");
+}
+
+#[test]
+fn tracing_preserves_wasmgc_builds_effects() {
+    check_target_example("wasm-gc", "effects");
+}
+
+#[test]
+fn tracing_preserves_wasmgc_builds_portable_async() {
+    check_target_example("wasm-gc", "portable_async");
 }
 
 #[test]

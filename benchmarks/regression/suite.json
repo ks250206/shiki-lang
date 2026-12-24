@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "groups": [
+    {"id": "baseline", "suite": "small", "issues": [598, 614]},
+    {"id": "direct calls", "manifest": "benchmarks/native/direct_calls/paths.json", "issues": [609, 610]},
+    {"id": "fixed ADT", "manifest": "benchmarks/native/fixed_adt/paths.json", "issues": [606, 618]},
+    {"id": "SROA", "manifest": "benchmarks/native/sroa/manifest.json", "issues": [615, 616]},
+    {"id": "reuse", "manifest": "benchmarks/native/reuse/manifest.json", "issues": [617]},
+    {
+      "id": "values",
+      "issues": [611],
+      "cases": [
+        {"source": "benchmarks/native/value_adt.shiki", "stdout": "100883\n9424000\n"},
+        {"source": "benchmarks/native/value_text.shiki", "stdout": "52200\ncount=400\nelse=400\nfn=400\nif=400\nlet=400\nmatch=400\nprice=400\nreturn=400\ntax=400\ntotal_sum=400\n雪=400\n"}
+      ]
+    },
+    {
+      "id": "SIMD",
+      "issues": [613],
+      "cases": [
+        {"source": "benchmarks/simd/dot_scalar.shiki", "stdout": "16380625\n"}
+      ]
+    },
+    {
+      "id": "practical",
+      "cases": [
+        {"source": "benchmarks/regression/iterators.shiki", "issues": [658], "stdout": "2363638\n(0, 50000, 100002, 26999, 6000)\n"},
+        {"source": "benchmarks/regression/containers.shiki", "issues": [659], "stdout": "(20000, 39998, 20000, \"state\", 200119024)\n(50, 400, 207)\n"},
+        {"source": "benchmarks/regression/text.shiki", "issues": [660], "stdout": "(14890, 8834817, 8001, 12003, 1602000)\n"},
+        {"source": "benchmarks/regression/json.shiki", "issues": [661], "stdout": "(152788, 2000, 499750, \"item 7\", Some(2))\n"}
+      ]
+    },
+    {"id": "arrays", "suite": "arrays", "gate": false, "issues": [612, 613]},
+    {"id": "collections", "suite": "collections", "gate": false, "issues": [659]},
+    {
+      "id": "LangArena",
+      "gate": false,
+      "issues": [580],
+      "cases": [
+        {
+          "source": "benchmarks/langarena/main.shiki",
+          "scale": "reduced",
+          "directory": "benchmarks/langarena",
+          "args": ["--policy", "policy.json", "--", "test.js"],
+          "stdoutFile": "benchmarks/regression/langarena-test.stdout",
+          "mask": [["^start: \\d+$", "start: <time>"], ["in \\d+\\.\\d+s$", "in <time>"], ["^Summary: \\d+\\.\\d+s,", "Summary: <time>,"]]
+        }
+      ]
+    }
+  ],
+  "scheduled": ["benchmarks/native/baseline/parallel.shiki"],
+  "diagnostics": [
+    {"source": "benchmarks/regression/trap.shiki", "phase": "run", "stdout": "before\n",
+     "stderr": "trap.shiki:2:45: error[SHK-R007]: index 3 out of bounds for length 3\n"},
+    {"source": "benchmarks/regression/rejected.shiki", "phase": "build", "stdout": "",
+     "stderr": "rejected.shiki:2:20: error[SHK-T001]: expected Int, found String\n"}
+  ],
+  "web": {"source": "benchmarks/regression/web.shiki", "issues": [579, 590]},
+  "unmeasured": [
+    {"what": "Explicit `Simd[T, N]` (benchmarks/simd/dot_simd_*.shiki)", "reason": "Native Core refuses the type, so the host route compiles it (#652). It cannot be in a gate for the Core route"},
+    {"what": "LangArena with the full inputs (`run.js`)", "reason": "minutes per task. Measure it with the commands of benchmarks/native/phase-12.md"},
+    {"what": "The 11 external programs, Go and CPython", "reason": "need the pinned checkouts and Unix. Use scripts/bench_external.py"},
+    {"what": "TechEmpower `/db` and `/fortunes`, and wrk", "reason": "need a seeded database and wrk. Use scripts/bench_web.py"},
+    {"what": "WasmGC, WASI Preview 1 and 2", "reason": "have their own gate and weekly run. Use scripts/bench_wasm.py"},
+    {"what": "GPU and Tensor kernels", "reason": "need a device. Use scripts/bench_tensor.py"},
+    {"what": "Interpreter and JIT", "reason": "not Native AOT. Use scripts/bench_arrays.py and scripts/bench_jit.py"}
+  ]
+}

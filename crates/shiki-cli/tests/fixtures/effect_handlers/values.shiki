@@ -1,0 +1,16 @@
+// Records, options, arrays and nested results through a capture and a handler.
+effect Get(key: String) -> Option[Array[(String, Int)]]
+effect Put(p: P) -> P
+
+struct P { a: Array[P], n: Int }
+
+fn main() effects { Console } {
+  let r = Get.handle(fn() effects { Get } { (Get("a"), Get("b").is_none()) }, fn(k: String) { if k == "a" { Some([(k, 1), (k, 2)]) } else { None } })
+  println(r)
+  println(Put.handle(fn() effects { Put } { Put(Put(P { a: [], n: 1 })) }, fn(p: P) { P { a: [p], n: p.n + 1 } }))
+  println(Console.capture(fn() effects { Console } { Put.handle(fn() effects { Put, Console } { println(Put(P { a: [], n: 1 }).n);
+    Put(P { a: [], n: 5 })
+  }, fn(p: P) { P { a: [p, p], n: p.n + 1 } }) }))
+  let fs = Get.handle(fn() effects { Get } { fn(x: Int) { x + 1 } }, fn(k: String) { None })
+  println(fs(4))
+}

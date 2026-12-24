@@ -1,0 +1,10 @@
+effect Ask() -> Int
+
+fn body() -> Int effects { Ask } { Ask() }
+
+fn again() -> Int { Ask.handle(body, again) }
+
+fn main() effects { Console } {
+  println("start")
+  println(again())
+}
