@@ -52,8 +52,15 @@ fn the_whole_module_is_covered() {
     let extensions = include_str!("../src/sync_extensions.shiki.in");
     let module = fs::read_to_string(root().join("crates/shiki-syntax/std/sync.shiki")).unwrap();
     let mut names = 0;
+    let mut types = 0;
     for source in [module.as_str(), extensions] {
         for line in source.lines() {
+            if let Some(rest) = line.strip_prefix("pub struct ") {
+                let name = rest.split(['[', ' ', '{']).next().unwrap();
+                assert!(used.contains(&format!("sync.{name}")), "{name}");
+                types += 1;
+                continue;
+            }
             let Some(rest) = line.strip_prefix("pub async fn ") else {
                 assert!(!line.starts_with("pub "), "{line}");
                 continue;
@@ -64,7 +71,8 @@ fn the_whole_module_is_covered() {
             names += 1;
         }
     }
-    assert_eq!(names, 38);
+    assert_eq!(types, 1);
+    assert_eq!(names, 41);
 }
 
 /// A sender and a receiver meet, waiters are served in the order they came,
