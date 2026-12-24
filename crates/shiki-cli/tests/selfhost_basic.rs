@@ -173,6 +173,40 @@ fn normalization_in_direct_javascript_matches_the_interpreter() {
     same("forms", &node, &expected);
 }
 
+/// The JIT has no providers. Stage 2 itself refuses the program with the code
+/// that the host driver uses, before the first line is printed.
+#[test]
+fn the_jit_refuses_a_program_that_normalizes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let fixture = include_str!("fixtures/native_basic/numeric_normalization.shiki");
+    fs::write(dir.join("mixed.shiki"), fixture).unwrap();
+    let trace = dir.join("trace");
+    let refused = |format: &[&str]| {
+        let _ = fs::remove_file(&trace);
+        let o = run(Command::new(compiler())
+            .current_dir(dir)
+            .args(["run", "mixed.shiki", "--target", "jit"])
+            .args(format)
+            .env("SHIKI_PIPELINE_TRACE", &trace));
+        assert_eq!((o.status.code(), &*text(&o.stdout)), (Some(1), ""));
+        let route = fs::read_to_string(&trace).unwrap();
+        for key in [
+            "\"actualRoute\":\"unsupported\"",
+            "\"reason\":\"core_unsupported\"",
+            "\"feature\":\"provider call\"",
+        ] {
+            assert!(route.contains(key), "{route}");
+        }
+        text(&o.stderr)
+    };
+    let plain = refused(&[]);
+    assert!(plain.contains(": error[SHK-B001]: "), "{plain}");
+    assert!(plain.contains("provider call"), "{plain}");
+    let json = refused(&["--format=json"]);
+    assert!(json.contains("\"code\":\"SHK-B001\""), "{json}");
+}
+
 /// The tables belong to a domain of their own in the archive.
 #[test]
 fn only_a_program_that_normalizes_links_the_tables() {
