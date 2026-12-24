@@ -52,6 +52,7 @@ use std::{
 #[cfg(not(target_family = "wasm"))]
 mod package;
 
+#[derive(Clone)]
 struct Package {
     src: PathBuf,
     deps: BTreeMap<String, usize>,
@@ -73,6 +74,9 @@ struct Project {
     /// The generated modules of `--wit` (ADR 0364) by path. They have no file,
     /// and nothing else supplies a module below `wit`.
     generated: std::cell::OnceCell<BTreeMap<String, String>>,
+    /// Per-rule lint severities from `[lint]` in `shiki.toml`.
+    #[cfg(not(target_family = "wasm"))]
+    lint: package::LintConfig,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -91,6 +95,8 @@ impl Project {
             loose: true,
             extra: vec![],
             generated: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            lint: package::LintConfig::default(),
         }
     }
 

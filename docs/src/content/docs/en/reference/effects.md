@@ -5,6 +5,8 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 
 ## Built-in Effects & Policy Grants
 
+> **Important**: `[capabilities]` and `[permissions]` in `shiki.toml` are **self-declared metadata only** (shown during `shiki add` for dependency review) and grant **zero runtime permissions**. Runtime access is strictly enforced through `--policy`.
+
 | Effect | Host Namespaces | `policy.json` Section |
 | :--- | :--- | :--- |
 | `Console` | `print`, `println`, `eprintln`, `Cli.stderr` | *(always allowed)* |

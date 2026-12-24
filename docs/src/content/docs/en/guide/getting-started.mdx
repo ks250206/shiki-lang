@@ -82,6 +82,8 @@ name = "my-app"
 version = "0.1.0"
 edition = "2026"
 license = "MIT"
+# Optional: minimum required Shiki toolchain version (SemVer requirement)
+shiki = ">=0.9"
 
 [dependencies]
 # Aliases must be valid Shiki identifiers
@@ -89,7 +91,14 @@ mylib = { path = "../my-lib" }
 utils = { git = "github.com/owner/shiki-utils", tag = "v1.0.0" }
 # Hyphenated registry packages map cleanly via `package`
 stats_extra = { package = "stats-extra", version = "^0.2" }
+
+[lint]
+# Optional: per-rule lint severity ("allow" / "warn" / "deny")
+unused_variable = "warn"
+SHK-W004 = "deny"
 ```
+
+> **Note (`[capabilities]` / `[permissions]`)**: `[capabilities]` and `[permissions]` in `shiki.toml` are **self-declared metadata only** displayed for review during `shiki add` — they grant **zero runtime permissions**. Runtime host access is strictly enforced via `--policy`. Unknown sections and keys emit warnings on stderr.
 
 Dependency commands:
 

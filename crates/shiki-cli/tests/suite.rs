@@ -35,6 +35,8 @@ mod layouts;
 mod local_packages;
 #[path = "local_views.rs"]
 mod local_views;
+#[path = "manifest_lint_caps.rs"]
+mod manifest_lint_caps;
 #[path = "native_fastpath.rs"]
 mod native_fastpath;
 #[path = "notebook.rs"]

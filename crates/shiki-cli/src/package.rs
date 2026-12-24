@@ -3,9 +3,11 @@
 mod bundle;
 mod git;
 mod graph;
+mod manifest;
 mod mirror;
 use super::Project;
 pub use graph::{LOCK_SCHEMA, Options, open, resolve, resolve_file};
+pub use manifest::{LintConfig, LintSeverity, ManifestWarning};
 pub use mirror::mirror;
 use semver::Version;
 use semver::VersionReq;
@@ -224,7 +226,14 @@ enum Dependency {
     Git(git::GitSpec),
 }
 
-fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Dependency>> {
+fn parse_manifest(
+    doc: &DocumentMut,
+    file: &Path,
+) -> Result<(
+    BTreeMap<String, Dependency>,
+    LintConfig,
+    Vec<ManifestWarning>,
+)> {
     let invalid = |msg: &str| error(file, msg);
     let package = doc
         .get("package")
@@ -253,6 +262,8 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
     {
         return Err(invalid("invalid package.license"));
     }
+    let (lint, warnings) =
+        manifest::validate_manifest(doc, file, &manifest::current_cli_version())?;
     let mut deps = BTreeMap::new();
     if let Some(table) = doc.get("dependencies") {
         let table = table
@@ -336,7 +347,7 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
             deps.insert(alias.to_owned(), dep);
         }
     }
-    Ok(deps)
+    Ok((deps, lint, warnings))
 }
 
 pub fn root(dir: Option<&Path>) -> Result<PathBuf> {
@@ -363,9 +374,14 @@ fn print_effect_summary(
         println!("  effects: {list}");
     }
     if permissions.is_empty() {
-        println!("  permissions: none");
+        println!(
+            "  declared permissions: none (self-declared metadata only; grants no runtime permissions — runtime access requires --policy)"
+        );
     } else {
-        println!("  permissions: {}", permissions.join(", "));
+        println!(
+            "  declared permissions: {} (self-declared metadata only; grants no runtime permissions — runtime access requires --policy)",
+            permissions.join(", ")
+        );
     }
     for (name, ver, effs) in transitive_effects {
         let list = effs.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -377,7 +393,7 @@ fn print_effect_summary(
     }
     for (name, ver, perms) in transitive_permissions {
         println!(
-            "  transitive permissions ({} {}): {}",
+            "  transitive declared permissions ({} {}): {} (self-declared metadata only; runtime access requires --policy)",
             git::sanitize_terminal(name),
             git::sanitize_terminal(ver),
             perms.join(", ")

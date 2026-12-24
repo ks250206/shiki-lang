@@ -61,6 +61,7 @@ mod package;
 mod prove;
 use std::{collections::BTreeMap, io, path::PathBuf};
 #[allow(dead_code)]
+#[derive(Clone)]
 struct Package {
     src: PathBuf,
     deps: BTreeMap<String, usize>,
@@ -83,6 +84,8 @@ struct Project {
     /// The generated modules of `--wit` (ADR 0364) by path. They have no file,
     /// and nothing else supplies a module below `wit`.
     generated: std::cell::OnceCell<BTreeMap<String, String>>,
+    /// Per-rule lint severities from `[lint]` in `shiki.toml`.
+    lint: package::LintConfig,
 }
 #[allow(dead_code)]
 /// The weakest evidence `--proof-terms` accepts for an obligation (ADR 0095).

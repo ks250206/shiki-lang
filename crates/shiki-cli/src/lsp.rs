@@ -309,11 +309,13 @@ impl Server {
             let mut loaded = Loaded::default();
             let result = self.program(path, &mut loaded);
             let Loaded { mut files, report } = loaded;
+            let lint_config = self.project(path).map(|p| p.lint).unwrap_or_default();
+            let lint_key = format!("{:?}", lint_config.rules);
             let key = if result.is_ok()
                 && report.bindings.is_empty()
                 && !shiki_compiler::incremental::disabled()
             {
-                let mut fields = vec!["editor"];
+                let mut fields = vec!["editor", lint_key.as_str()];
                 for (name, source) in &report.original {
                     fields.extend([name.as_str(), source.as_str()]);
                 }
@@ -339,9 +341,17 @@ impl Server {
                 let start = list.len();
                 let lines = Positions::new(&doc.text);
                 for mut f in crate::development::findings(&files[0].1, program, &checked) {
-                    if f.suppressed.is_none() {
+                    if f.suppressed.is_none()
+                        && lint_config.get(f.code) != Some(package::LintSeverity::Allow)
+                    {
+                        let severity =
+                            if lint_config.get(f.code) == Some(package::LintSeverity::Deny) {
+                                1
+                            } else {
+                                2
+                            };
                         f.span = report.closest_span(&files, f.span);
-                        list.push(actions::diagnostic(&lines, &f));
+                        list.push(actions::diagnostic(&lines, &f, severity));
                     }
                 }
                 if let Some(key) = key {

@@ -1,9 +1,9 @@
 use super::{
-    Dependency, MANIFEST, Project, Result,
+    Dependency, LintConfig, MANIFEST, Project, Result,
     bundle::{self, Bundle, LIMIT, digest, directory},
-    dependencies, error,
+    error,
     git::{self, GitSelector, TrackMap},
-    root,
+    parse_manifest, root,
 };
 use crate::Package;
 use semver::{Version, VersionReq};
@@ -233,8 +233,10 @@ struct Graph<'a> {
     pinned: Option<&'a Lock>,
     preserve_lock: Option<&'a Lock>,
     updating: bool,
+    emit_warnings: bool,
     skip_external: bool,
     skip_registry: bool,
+    root_lint: LintConfig,
     packages: Vec<Package>,
     permissions: Vec<Vec<String>>,
     old_lock_ids: Vec<Option<usize>>,
@@ -254,8 +256,10 @@ impl<'a> Graph<'a> {
             pinned,
             preserve_lock: None,
             updating,
+            emit_warnings: true,
             skip_external: false,
             skip_registry: false,
+            root_lint: LintConfig::default(),
             packages: vec![],
             permissions: vec![],
             old_lock_ids: vec![],
@@ -722,7 +726,15 @@ impl<'a> Graph<'a> {
             .manifest
             .parse::<DocumentMut>()
             .map_err(|e| error(&file, e))?;
-        let deps = dependencies(&doc, &file)?;
+        let (deps, lint_config, warnings) = parse_manifest(&doc, &file)?;
+        if self.emit_warnings {
+            for w in &warnings {
+                eprintln!("{}", w.display_line());
+            }
+        }
+        if id == 0 {
+            self.root_lint = lint_config;
+        }
         let pkg = &doc["package"];
         let pkg_name = pkg["name"].as_str().unwrap().to_owned();
         let pkg_version = pkg["version"].as_str().unwrap().to_owned();
@@ -958,6 +970,7 @@ pub(super) fn prepare_add_git(
                 // Project has an unpinned registry dependency and no --registry was given;
                 // still validate all local + git dependencies and print the effects summary.
                 let mut partial = Graph::new(root, options, None, true);
+                partial.emit_warnings = false;
                 partial.preserve_lock = previous.as_ref();
                 partial.skip_registry = true;
                 partial.visit(Source::Local(root.into()), None, root_old_id, Some(doc))?;
@@ -1024,6 +1037,7 @@ impl Relock {
         }
         let previous = Lock::read(&path)?;
         let mut graph = Graph::new(root, options, None, true);
+        graph.emit_warnings = false;
         graph.preserve_lock = Some(&previous);
         match graph.visit(Source::Local(root.into()), None, Some(0), doc) {
             Ok(_) => {}
@@ -1184,5 +1198,6 @@ fn resolve_root(
         loose: false,
         extra: vec![],
         generated: Default::default(),
+        lint: graph.root_lint,
     })
 }

@@ -11,8 +11,8 @@ fn unnecessary(code: &str) -> bool {
     )
 }
 
-pub(super) fn diagnostic(lines: &Positions<'_>, f: &Finding) -> Value {
-    let mut value = json!({"source":"Shiki","severity":2,"code":f.code,"message":f.message,
+pub(super) fn diagnostic(lines: &Positions<'_>, f: &Finding, severity: u8) -> Value {
+    let mut value = json!({"source":"Shiki","severity":severity,"code":f.code,"message":f.message,
         "range":lines.range(f.span)});
     if unnecessary(f.code) {
         value["tags"] = json!([1]);
@@ -48,9 +48,13 @@ impl Server {
         let Ok(checked) = shiki_interpreter::check(&program) else {
             return vec![];
         };
+        let lint_config = self.project(path).map(|p| p.lint).unwrap_or_default();
         findings(&loaded.files[0].1, &program, &checked)
             .into_iter()
-            .filter(|f| f.suppressed.is_none())
+            .filter(|f| {
+                f.suppressed.is_none()
+                    && lint_config.get(f.code) != Some(package::LintSeverity::Allow)
+            })
             .filter_map(|mut f| {
                 f.span = loaded.written(f.span)?;
                 // An edit of text that the user did not write is no fix.
@@ -71,10 +75,16 @@ impl Server {
         let url = params["textDocument"]["uri"].as_str()?;
         let mut actions = vec![];
         let lines = Positions::new(text);
+        let lint_config = self.project(&path).map(|p| p.lint).unwrap_or_default();
         for f in self.lint(&path) {
             if f.fix.is_empty() || f.span.end < start || f.span.start > end {
                 continue;
             }
+            let severity = if lint_config.get(f.code) == Some(package::LintSeverity::Deny) {
+                1
+            } else {
+                2
+            };
             let edits: Vec<Value> = f
                 .fix
                 .iter()
@@ -86,7 +96,7 @@ impl Server {
                 json!({"changes":{(url):edits}})
             };
             actions.push(json!({"title":title(&f, text),"kind":"quickfix",
-                "diagnostics":[diagnostic(&lines,&f)],"isPreferred":true,"edit":edit}));
+                "diagnostics":[diagnostic(&lines,&f,severity)],"isPreferred":true,"edit":edit}));
         }
         Some(Value::Array(actions))
     }

@@ -187,7 +187,23 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             project.source = Some(source.to_owned());
             vec![project]
         }
-        Some(path) if !Path::new(path).is_dir() => vec![Project::file(path)],
+        Some(path) if !Path::new(path).is_dir() => {
+            if cmd == "lint"
+                && let Some(root) = owning_package_dir(Path::new(path))
+            {
+                match package::resolve_file(
+                    &root,
+                    Path::new(path),
+                    &package::Options::default(),
+                    "lint",
+                ) {
+                    Ok(project) => vec![project],
+                    Err(e) => return package_error(e, opts.json),
+                }
+            } else {
+                vec![Project::file(path)]
+            }
+        }
         path if matches!(cmd.as_str(), "lint" | "doc") => match modules(path) {
             Ok(projects) => projects,
             Err(e) => return package_error(e, opts.json),
@@ -285,11 +301,19 @@ fn modules(path: Option<&str>) -> Result<Vec<Project>, package::Error> {
     let project = package::open(path.map(Path::new))?;
     let src = project.packages[0].src.clone();
     let entry = project.entry.clone();
+    let packages = project.packages.clone();
+    let lint = project.lint.clone();
     let mut projects = vec![project];
     for file in shiki_files(&src).into_iter().filter(|f| *f != entry) {
-        let mut module = package::open(path.map(Path::new))?;
-        module.entry = file;
-        projects.push(module);
+        projects.push(Project {
+            entry: file,
+            packages: packages.clone(),
+            source: None,
+            loose: false,
+            extra: vec![],
+            generated: Default::default(),
+            lint: lint.clone(),
+        });
     }
     Ok(projects)
 }
@@ -1380,6 +1404,14 @@ fn apply_lint_fixes(src: &str, list: &[Finding]) -> String {
     out
 }
 
+fn apply_lint_config(found: &mut [Finding], config: &package::LintConfig) {
+    for f in found {
+        if f.suppressed.is_none() && config.get(f.code) == Some(package::LintSeverity::Allow) {
+            f.suppressed = Some("allowed by [lint] in shiki.toml".to_owned());
+        }
+    }
+}
+
 fn lint(
     project: &Project,
     (src, original): (&str, &str),
@@ -1391,9 +1423,11 @@ fn lint(
     let path = &project.entry;
     let mut warnings = vec![];
     let mut suppressed = vec![];
+    let mut has_failure = false;
     // Line starts found once for every warning (ADR 0213).
     let lines = super::Lines::new(original);
-    let found = findings(src, p, checked);
+    let mut found = findings(src, p, checked);
+    apply_lint_config(&mut found, &project.lint);
     for f in &found {
         let span = host_source::original_span(src, original, f.span);
         let mut record = warning(&lines, span, f.code, f.message.clone());
@@ -1401,7 +1435,25 @@ fn lint(
             record["reason"] = json!(why);
             suppressed.push(record)
         } else {
-            warnings.push(record)
+            match project.lint.get(f.code) {
+                Some(package::LintSeverity::Allow) => {
+                    record["reason"] = json!("allowed by [lint] in shiki.toml");
+                    suppressed.push(record);
+                }
+                Some(package::LintSeverity::Warn) => {
+                    record["severity"] = json!("warning");
+                    warnings.push(record);
+                }
+                Some(package::LintSeverity::Deny) => {
+                    record["severity"] = json!("error");
+                    warnings.push(record);
+                    has_failure = true;
+                }
+                None => {
+                    warnings.push(record);
+                    has_failure = true;
+                }
+            }
         }
     }
     // Seed formatting and fix offsets are only valid for untranslated
@@ -1411,6 +1463,7 @@ fn lint(
     } else {
         src.to_owned()
     };
+    let format_allowed = project.lint.get("SHK-W002") == Some(package::LintSeverity::Allow);
     if o.fix && original == src {
         // Iterate apply -> re-lint up to 8 passes so overlapping edits (e.g.
         // multiple unused items in one selected import list) finish in one run (#405).
@@ -1421,8 +1474,13 @@ fn lint(
             if patched == current {
                 break;
             }
-            let Ok(formatted_step) = format_host(&patched) else {
-                break;
+            let formatted_step = if format_allowed {
+                patched
+            } else {
+                let Ok(step) = format_host(&patched) else {
+                    break;
+                };
+                step
             };
             let mut check_files = vec![(path.display().to_string(), String::new())];
             let Ok(fresh) =
@@ -1435,9 +1493,12 @@ fn lint(
             };
             current = check_files[0].1.clone();
             cur_found = findings(&current, &fresh, &rechecked);
+            apply_lint_config(&mut cur_found, &project.lint);
         }
         let next = if current != src {
             current
+        } else if format_allowed {
+            src.to_owned()
         } else {
             formatted.clone()
         };
@@ -1475,12 +1536,26 @@ fn lint(
             start: 0,
             end: 0,
         };
-        warnings.push(warning(
-            &lines,
-            all,
-            "SHK-W002",
-            "formatting differs".into(),
-        ));
+        let mut record = warning(&lines, all, "SHK-W002", "formatting differs".into());
+        match project.lint.get("SHK-W002") {
+            Some(package::LintSeverity::Allow) => {
+                record["reason"] = json!("allowed by [lint] in shiki.toml");
+                suppressed.push(record);
+            }
+            Some(package::LintSeverity::Warn) => {
+                record["severity"] = json!("warning");
+                warnings.push(record);
+            }
+            Some(package::LintSeverity::Deny) => {
+                record["severity"] = json!("error");
+                warnings.push(record);
+                has_failure = true;
+            }
+            None => {
+                warnings.push(record);
+                has_failure = true;
+            }
+        }
     }
     if o.json {
         let report = json!({"path":path,"diagnostics":warnings,"suppressed":suppressed});
@@ -1493,6 +1568,7 @@ fn lint(
         // The same shape as check: `file:line:column: warning[CODE]: message`.
         for w in &warnings {
             let code = w["code"].as_str().unwrap();
+            let severity = w["severity"].as_str().unwrap_or("warning");
             let span = Span {
                 file: 0,
                 start: w["span"]["startByte"].as_u64().unwrap_or(0) as usize,
@@ -1505,7 +1581,7 @@ fn lint(
                 super::excerpt_in(&lines, span)
             };
             eprint!(
-                "{}:{}:{}: warning[{code}]: {}\n{excerpt}",
+                "{}:{}:{}: {severity}[{code}]: {}\n{excerpt}",
                 path.display(),
                 w["line"],
                 w["column"],
@@ -1513,7 +1589,7 @@ fn lint(
             );
         }
     }
-    Ok(warnings.is_empty())
+    Ok(!has_failure)
 }
 
 /// The text of a declaration that starts on the line of `name`: up to the

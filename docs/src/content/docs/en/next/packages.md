@@ -34,4 +34,11 @@ shiki run --offline
 shiki sbom --offline
 ```
 
+## Manifest Validation, Minimum Shiki Version, `[lint]`, and `[capabilities]`
+
+- **Unknown section & key warnings**: Unknown top-level sections (such as `[workspace]` or `[dev-dependencies]`) and unknown keys inside known sections in `shiki.toml` emit structured warnings to stderr naming the manifest path and exact section/key without breaking existing manifests.
+- **Minimum Shiki toolchain version (`[package].shiki`)**: Declare an optional SemVer requirement such as `shiki = ">=0.11"` under `[package]`. Opening the package with an incompatible CLI version fails with `SHK-I004`, naming the package, declared requirement, and running CLI version.
+- **Per-rule lint severities (`[lint]`)**: Configure `SHK-W001`–`SHK-W010` (or rule names such as `unused_parameter`, `formatting`, `unused_variable`, `unused_mut`, `unused_import`, `dead_function`, `unreachable_code`, `invalid_allow`, `unreachable_arm`, `lost_groups`) as `"allow"` (suppress), `"warn"` (emit warning without failing exit code), or `"deny"` (emit error and exit with code 1).
+- **`[capabilities]` / `[permissions]` are self-declared metadata only**: Entries under `[capabilities]` or `[permissions]` in `shiki.toml` are **self-declared metadata only** shown during `shiki add` for review — they grant **zero runtime permissions**. Runtime enforcement is strictly controlled by `--policy` (see [Effects, Capabilities & Policy Reference](../../reference/effects/)).
+
 See also [Project Setup & Complete Toolchain Guide](../../guide/getting-started/).
