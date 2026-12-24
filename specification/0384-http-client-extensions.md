@@ -45,7 +45,7 @@ Shiki のネットワーク権限モデルでは、数値の `IP:port`（`networ
    - `await Dns.resolve(host, port)` を呼び出す。
    - `policy.dns` に `host` が含まれず、または解決された `IP:port` のいずれも `policy.network` に含まれない場合、`Dns.resolve` が `Err("permission denied: Dns.resolve")` を返す。
    - 返された許可済みアドレス列の先頭 `addresses[0]` を決定的に選択する。
-   - `scheme == "http"` なら、URL の authority（`host`、非既定ポート時は `host:port`）または呼び出し側が明示した単一の `Host` ヘッダーを送る。`Host` が解決済み `IP:port` と一致する場合は `Http.request(addresses[0], ...)` を、異なる場合（例: `http://localhost:8080/app` に対する `Host: localhost:8080` や明示 `Host`）は `Tcp.connect(addresses[0])` 上の HTTP/1.1 トランスポートで元の `Host` を保持して送信する。`scheme == "https"` なら `Https.request(host, addresses[0], ...)` を呼び出し、`policy.network` に加え `policy.tls` に `(address == addresses[0], name == host)` の組が存在し、かつ証明書検証が通らなければ `Err` となる。
+   - `scheme == "http"` なら、URL の authority（`host`、非既定ポート時は `host:port`）または呼び出し側が明示した単一の `Host` ヘッダーを添えて `Http.request(addresses[0], ...)` を呼び出す。直接 HTTP は数値 IP でもホスト名でも同じ `Http.request` 経路を通るため、`policy.network`・`policy.body_limit`・`policy.receive_limit` が完全に同一に適用される。`scheme == "https"` なら `Https.request(host, addresses[0], ...)` を呼び出し、`policy.network` に加え `policy.tls` に `(address == addresses[0], name == host)` の組が存在し、かつ証明書検証が通らなければ `Err` となる。
 
 ### 3. リダイレクトの安全性とメソッド・本文規則
 

@@ -665,9 +665,8 @@ async fn send_all_binary(stream: TcpStream, data: Array[Int]) -> Result[Unit, St
   Ok(())
 }
 
-// Send an HTTP/1.1 request over a policy-authorized TcpStream. Used for
-// explicit HTTP proxy (absolute-form target) and direct HTTP requests whose
-// Host header differs from the resolved numeric IP:port (ADR 0384).
+// Send an HTTP/1.1 absolute-form request through an explicitly configured,
+// policy-authorized HTTP proxy over TcpStream (ADR 0384).
 async fn http1_tcp_request(connect_addr: String, request_target: String, host_header: String, method: String, headers: Array[(String, String)], body: Array[Int], wire_limit: Int) -> Result[http.Response, String] effects { Async, Network } {
   if !is_supported_method(method) {
     return Err("unsupported HTTP method")
@@ -1008,16 +1007,14 @@ async fn send_single_hop(options: ClientOptions, current_url: url.Url, pinned_ad
   if caller_hosts.len() > 1 {
     return Err("duplicate Host header")
   }
-  if caller_hosts.len() == 1 {
-    let custom_host = caller_hosts[0]
-    let stripped = strip_headers(headers, ["host"])
-    return await http1_tcp_request(addr, target, custom_host, method, stripped, body, wire_limit)
+  let mut direct_headers = headers
+  if caller_hosts.is_empty() {
+    let authority = url_authority(current_url)
+    if authority != addr {
+      direct_headers = direct_headers.push(("host", authority))
+    }
   }
-  let authority = url_authority(current_url)
-  if authority != addr {
-    return await http1_tcp_request(addr, target, authority, method, headers, body, wire_limit)
-  }
-  let req = http.Request { method: method, path: target, headers: headers, body: body }
+  let req = http.Request { method: method, path: target, headers: direct_headers, body: body }
   await request(addr, req)
 }
 

@@ -1104,6 +1104,22 @@ fn http_client_extensions_match_the_interpreter() {
             .find(|(k, _)| k == "host")
             .map(|(_, v)| v.as_str())
             .unwrap_or("none");
+        if target == "/big" {
+            let big = "R".repeat(2048);
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+                big.len()
+            )
+            .into_bytes();
+        }
+        if target == "/echo" {
+            let payload = format!("host={host} len={}", body.len());
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .into_bytes();
+        }
         let auth = headers
             .iter()
             .find(|(k, _)| k == "authorization")
@@ -1382,5 +1398,32 @@ fn http_client_extensions_match_the_interpreter() {
     assert_eq!(
         blocked_proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
         0
+    );
+
+    // Second policy run on the SAME compiled binary: non-default body_limit & receive_limit
+    // must apply identically to hostname URLs (http://localhost:<port>) and numeric IP URLs!
+    let limits_policy = json!({
+        "network": [&addr_b],
+        "dns": ["localhost"],
+        "body_limit": 1024,
+        "receive_limit": 1024,
+    });
+    fs::write(case.path("policy.json"), limits_policy.to_string()).unwrap();
+    let limits_args = [
+        addr_a.as_str(),
+        addr_b.as_str(),
+        addr_denied.as_str(),
+        tls_addr.as_str(),
+        proxy_addr.as_str(),
+        blocked_proxy.as_str(),
+        port_b.as_str(),
+        "limits",
+    ];
+    let limits_out = case.compare(&limits_args, || {});
+    assert_eq!(
+        limits_out,
+        format!(
+            "limits_small:host=localhost:{port_b} len=512\nlimits_post_eq:true true\nlimits_recv_eq:true true\n"
+        )
     );
 }

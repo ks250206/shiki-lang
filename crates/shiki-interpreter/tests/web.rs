@@ -2099,3 +2099,76 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
 
     assert_eq!(run(&src, &policy), "clock_and_cap_ok\n");
 }
+
+#[test]
+fn http_client_hostname_enforces_body_limit_and_receive_limit() {
+    let addr = spawn_raw_http_server(|req_line, headers, body| {
+        let target = req_line.split_whitespace().nth(1).unwrap_or("");
+        let host = headers
+            .iter()
+            .find(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        if target == "/big" {
+            let big = "R".repeat(2048);
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+                big.len()
+            )
+            .into_bytes();
+        }
+        let payload = format!("host={host} len={}", body.len());
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .into_bytes()
+    });
+    let port = addr.rsplit_once(':').unwrap().1.to_owned();
+    let policy: Policy = serde_json::from_value(json!({
+        "network": [&addr],
+        "dns": ["localhost"],
+        "body_limit": 1024,
+        "receive_limit": 1024
+    }))
+    .unwrap();
+
+    let src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let c = web.client(web.client_options())?
+
+  // Small POST to hostname succeeds and preserves Host: localhost:<port>.
+  let small = "a".repeat(512)
+  let r_ok = await web.fetch_at(c, "http://localhost:PORT/echo", http.post("/").with_text_body(small)?, 0)?
+  assert bytes.from_utf8(r_ok.response.body)? == "host=localhost:PORT len=512"
+
+  // 2048-byte POST exceeds policy body_limit (1024) on BOTH hostname and numeric IP identically!
+  let big_body = "b".repeat(2048)
+  let e_host_post = await web.fetch_at(c, "http://localhost:PORT/echo", http.post("/").with_text_body(big_body)?, 0)
+  let e_ip_post = await web.fetch_at(c, "http://ADDR/echo", http.post("/").with_text_body(big_body)?, 0)
+  assert e_host_post.is_err() && e_host_post == e_ip_post
+
+  // 2048-byte response exceeds policy receive_limit (1024) on BOTH hostname and numeric IP identically!
+  let e_host_recv = await web.fetch_at(c, "http://localhost:PORT/big", http.get("/"), 0)
+  let e_ip_recv = await web.fetch_at(c, "http://ADDR/big", http.get("/"), 0)
+  assert e_host_recv.is_err() && e_host_recv == e_ip_recv
+
+  // Duplicate and invalid Host headers are rejected.
+  let dup = http.get("/echo").with_header("Host", "a.local").with_header("host", "b.local")
+  assert (await web.fetch_at(c, "http://localhost:PORT/echo", dup, 0)).is_err()
+  let bad = http.get("/echo").with_header("Host", "bad host")
+  assert (await web.fetch_at(c, "http://localhost:PORT/echo", bad, 0)).is_err()
+
+  println("limits_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr)
+    .replace("PORT", &port);
+
+    assert_eq!(run(&src, &policy), "limits_ok\n");
+}
