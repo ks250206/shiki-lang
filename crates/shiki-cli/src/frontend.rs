@@ -107,7 +107,10 @@ fn find_manifest_root(entry: &Path) -> Option<std::path::PathBuf> {
     }
 }
 
-fn stale_wasm_build_target(flags: &[String]) -> Option<(std::path::PathBuf, Option<&Path>)> {
+fn stale_wasm_build_target(
+    flags: &[String],
+    stage2_direct: bool,
+) -> Option<(std::path::PathBuf, Option<&Path>)> {
     if flags.first().map(String::as_str) != Some("build") {
         return None;
     }
@@ -134,12 +137,13 @@ fn stale_wasm_build_target(flags: &[String]) -> Option<(std::path::PathBuf, Opti
         return None;
     }
     let entry_path = entry.map(Path::new);
-    // Match `compiler/cli.shiki`: an explicit `.shiki` path (`!project`) writes
-    // a sibling `.wasm` even inside a package directory; only non-`.shiki`
-    // package targets (directories, `shiki.toml`, or omitted entry) write to
-    // `<package_root>/target/main.wasm`.
+    // Match `compiler/cli.shiki:1051,1230` when Stage 2 owns the build: an
+    // explicit `.shiki` path (`!project`) writes a sibling `.wasm` even inside
+    // a package directory. When the host owns the build (preflight for
+    // `--pipeline legacy`, `--offline`, etc.), `main.rs` writes under
+    // `<package_root>/target/<stem>.wasm`.
     let explicit_shiki = entry_path.is_some_and(|p| p.extension().is_some_and(|e| e == "shiki"));
-    let package_root = if explicit_shiki {
+    let package_root = if stage2_direct && explicit_shiki {
         None
     } else {
         entry_path.and_then(find_manifest_root)
@@ -166,8 +170,8 @@ fn stale_wasm_build_target(flags: &[String]) -> Option<(std::path::PathBuf, Opti
     Some((dest, entry_path))
 }
 
-fn cleanup_stale_wasm_build_output(flags: &[String]) {
-    if let Some((dest, entry_path)) = stale_wasm_build_target(flags) {
+fn cleanup_stale_wasm_build_output(flags: &[String], stage2_direct: bool) {
+    if let Some((dest, entry_path)) = stale_wasm_build_target(flags, stage2_direct) {
         remove_stale_wasm_output(&dest, entry_path);
     }
 }
@@ -584,7 +588,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
         let code = invoke(direct).unwrap_or(ExitCode::FAILURE);
         if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
-            cleanup_stale_wasm_build_output(args);
+            cleanup_stale_wasm_build_output(args, true);
         }
         return Some(code);
     }
@@ -633,7 +637,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             ));
         }
         shiki_compiler::compiler_host::set_stage2_stale_wasm(
-            stale_wasm_build_target(args).map(|(dest, _)| dest),
+            stale_wasm_build_target(args, true).map(|(dest, _)| dest),
         );
         let result = invoke(request);
         shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
@@ -645,7 +649,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         return result;
     }
     shiki_compiler::compiler_host::set_stage2_stale_wasm(
-        stale_wasm_build_target(args).map(|(dest, _)| dest),
+        stale_wasm_build_target(args, !preflight).map(|(dest, _)| dest),
     );
     let result = invoke(request);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
@@ -656,7 +660,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         if let Some(code) = failed
             && code != ExitCode::from(2)
         {
-            cleanup_stale_wasm_build_output(args);
+            cleanup_stale_wasm_build_output(args, false);
         }
         return failed;
     }
@@ -664,7 +668,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         && code != ExitCode::SUCCESS
         && code != ExitCode::from(2)
     {
-        cleanup_stale_wasm_build_output(args);
+        cleanup_stale_wasm_build_output(args, true);
     }
     if result.is_none() {
         crate::pipeline::handoff();
@@ -892,28 +896,39 @@ mod tests {
 
         let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 
-        // Explicit .shiki inside a package writes a sibling .wasm, NOT target/main.wasm.
+        // Explicit .shiki inside a package writes a sibling .wasm under Stage 2,
+        // and target/main.wasm when host-routed (e.g. --pipeline legacy).
         let (dest, _) =
-            stale_wasm_build_target(&args(&["build", main_src.to_str().unwrap()])).unwrap();
+            stale_wasm_build_target(&args(&["build", main_src.to_str().unwrap()]), true).unwrap();
         assert_eq!(dest, root.join("src/main.wasm"));
+        let (dest, _) = stale_wasm_build_target(
+            &args(&["build", main_src.to_str().unwrap(), "--pipeline", "legacy"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dest, root.join("target/main.wasm"));
 
         // Package directory writes target/main.wasm.
-        let (dest, _) = stale_wasm_build_target(&args(&["build", root.to_str().unwrap()])).unwrap();
+        let (dest, _) =
+            stale_wasm_build_target(&args(&["build", root.to_str().unwrap()]), true).unwrap();
         assert_eq!(dest, root.join("target/main.wasm"));
 
         // Explicit shiki.toml writes target/main.wasm.
         let (dest, _) =
-            stale_wasm_build_target(&args(&["build", manifest.to_str().unwrap()])).unwrap();
+            stale_wasm_build_target(&args(&["build", manifest.to_str().unwrap()]), true).unwrap();
         assert_eq!(dest, root.join("target/main.wasm"));
 
         // Explicit -o always wins.
         let custom = root.join("custom.wasm");
-        let (dest, _) = stale_wasm_build_target(&args(&[
-            "build",
-            main_src.to_str().unwrap(),
-            "-o",
-            custom.to_str().unwrap(),
-        ]))
+        let (dest, _) = stale_wasm_build_target(
+            &args(&[
+                "build",
+                main_src.to_str().unwrap(),
+                "-o",
+                custom.to_str().unwrap(),
+            ]),
+            true,
+        )
         .unwrap();
         assert_eq!(dest, custom);
     }

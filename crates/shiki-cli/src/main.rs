@@ -1189,7 +1189,7 @@ fn command() -> ExitCode {
     }
     #[cfg(not(target_family = "wasm"))]
     let stage2_explicit_shiki =
-        frontend::primary() == "stage2" && matches!(rest, [file] if file.ends_with(".shiki"));
+        pipeline::route::seen("handoff") && matches!(rest, [file] if file.ends_with(".shiki"));
     #[cfg(not(target_family = "wasm"))]
     let cleanup_failed_wasm = |entry: Option<&Path>, pkg_root: Option<&Path>| {
         if *cmd == "build"

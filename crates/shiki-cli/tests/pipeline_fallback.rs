@@ -1310,6 +1310,35 @@ fn wasip1_explicit_shiki_file_vs_package_dir_cleanup_preserves_other_artifact() 
         wasm_magic,
         "failed `shiki build <pkg-dir>` must preserve sibling src/main.wasm untouched"
     );
+
+    // Host-routed `--pipeline legacy` publishes to `target/main.wasm` (main.rs:2972),
+    // NOT sibling `src/main.wasm`. A failing `shiki build src/main.shiki --pipeline legacy`
+    // (both type error and host check_bundle refusal) MUST remove ONLY `target/main.wasm`
+    // and preserve sibling `src/main.wasm` untouched.
+    let bundle_refused = "async fn main() -> Result[Unit, String] effects { Async, Database, Console } {\n  println(await Sql.query_int(\"SELECT 1\", [])?)\n  Ok(())\n}\n";
+    for (label, source) in [
+        ("legacy-type-error", type_error),
+        ("legacy-bundle-refused", bundle_refused),
+    ] {
+        fs::write(&main_src, source).unwrap();
+        fs::write(&sibling_wasm, wasm_magic).unwrap();
+        fs::write(&target_wasm, wasm_magic).unwrap();
+        let fail_legacy = shiki(
+            root,
+            &["build", main_src.to_str().unwrap(), "--pipeline", "legacy"],
+            &[],
+        );
+        assert_eq!(fail_legacy.status, 1, "{label}: {}", fail_legacy.stderr);
+        assert!(
+            !target_wasm.exists(),
+            "{label}: failed `shiki build src/main.shiki --pipeline legacy` must remove stale target/main.wasm"
+        );
+        assert_eq!(
+            fs::read(&sibling_wasm).unwrap(),
+            wasm_magic,
+            "{label}: failed `shiki build src/main.shiki --pipeline legacy` must preserve sibling src/main.wasm untouched"
+        );
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
