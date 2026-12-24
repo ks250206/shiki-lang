@@ -164,7 +164,8 @@ pub const TASK_OPERATIONS: Array[String] = [
   "Broadcast.send", "Broadcast.close", "Broadcast.recv", "Broadcast.try_recv", "Mutex.new", "Mutex.read",
   "Mutex.write", "Semaphore.new", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add",
   "Atomic.compare_exchange", "Task.suspend", "Task.blocked", "Task.until", "Wit.call", "Wit.put", "Wit.put_f32",
-  "Wit.count", "Wit.int", "Wit.f64", "Wit.f32", "Wit.bool", "Wit.char", "Wit.text", "Wit.size"
+  "Wit.count", "Wit.int", "Wit.f64", "Wit.f32", "Wit.bool", "Wit.char", "Wit.text", "Wit.size",
+  "Wit.end"
 ]
 
 pub fn uses_tasks(p: ir.Program) -> Bool { performs(p, fn(name: String) { true }) }
@@ -231,7 +232,8 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   }
   for label in r.labels {
     // ADR 0364. A typed component import is an ordinary call to its stub.
-    if table.library && label == "Unsafe" { continue }
+    // A Cell belongs to the values of the component, so it needs no operation.
+    if table.library && (label == "Unsafe" || label == "State") { continue }
     if label == "Async" && (table.bootstrap || table.language.coroutines || table.language.tasks) { continue }
     // The operations of a language model are network operations.
     if label == "LLM" && table.host.services { continue }
@@ -464,7 +466,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
     for r in m.program.structs {
       if m.prefix + r.name.text != name { continue }
       // `moves` already checked every use; Core has no affine types.
-      if r.affine && !table.bootstrap && !table.language.records {
+      if r.affine && !table.bootstrap && !table.library && !table.language.records {
         return Err(resolve.problem("SHK-B001", resolve.Loc { file: m.file, start: r.name.span.start, end: r.name.span.end }, "unsupported Core record"))
       }
       for a in r.generics { params = params.push(named(m.file, a.name)) }

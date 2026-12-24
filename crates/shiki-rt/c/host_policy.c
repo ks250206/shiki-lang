@@ -457,6 +457,12 @@ static int policy_fuel(char **p, PolicyScope *scope, U arg) {
     for (int i = 0; i < 12 && **p >= '0' && **p <= '9'; ++i) fuel = fuel*10 + (uint64_t)(*(*p)++ - '0');
     return fuel <= UINT64_C(100000000000);
 }
+static int policy_wit_limit(char **p, PolicyScope *scope, U arg) {
+    (void)scope;
+    U limit;
+    if (policy_null(p)) return 1;
+    return policy_take(p, '0') || policy_number(p, arg, &limit);
+}
 static int policy_engine(char **p, PolicyScope *scope, U arg) {
     (void)scope; (void)arg;
     char *s = policy_string(p);
@@ -468,6 +474,7 @@ static int policy_wit_modules(char **p, PolicyScope *scope, U arg) {
         {"interface", policy_text, 0}, {"module", policy_text, 0},
         {"exports", policy_params, 0}, {"engine", policy_engine, 0},
         {"helper", policy_helper, 0}, {"fuel", policy_fuel, 0},
+        {"max_sessions", policy_wit_limit, 32}, {"max_resources", policy_wit_limit, 65535},
         {NULL, NULL, 0}
     };
     if (!policy_take(p, '{')) return 0;

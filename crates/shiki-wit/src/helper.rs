@@ -7,7 +7,12 @@
 //! types and the start of a process are left to a thread ([`within`]), the
 //! pipes have threads of their own, and nobody waits for any of them to end.
 //! One more thread waits for the processes that were killed.
-use super::{Cancel, Result, decode, spawning::Turn, wire};
+use super::{
+    Cancel, Result, decode,
+    session::{Refused, Table},
+    spawning::Turn,
+    wire,
+};
 use crate::wit_schema::Schema;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -16,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
@@ -26,9 +31,9 @@ use std::{
 /// How long the helper may take to report the end of a call that has to stop.
 /// After that it is killed. One such time follows the deadline or the
 /// cancellation of a call, and nothing extends it.
-const GRACE: Duration = Duration::from_millis(250);
+pub(super) const GRACE: Duration = Duration::from_millis(250);
 /// How often a waiting call looks for a cancellation.
-const POLL: Duration = Duration::from_millis(5);
+pub(super) const POLL: Duration = Duration::from_millis(5);
 /// Components that one helper or one session remembers. A program with more,
 /// or one that replaces its files, starts again.
 const COMPONENTS: usize = 64;
@@ -50,6 +55,13 @@ pub struct Sessions {
     /// The default path, once it is known.
     installed: OnceLock<PathBuf>,
     types: Types,
+    pub(super) table: Arc<Table>,
+}
+
+impl Drop for Sessions {
+    fn drop(&mut self) {
+        self.table.close_all();
+    }
 }
 
 /// The types of each component, by the hash of its bytes.
@@ -72,7 +84,7 @@ impl Types {
     }
 }
 
-fn spawn(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
+pub(super) fn spawn(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
     std::thread::Builder::new().spawn(job).map(drop)
 }
 
@@ -167,15 +179,97 @@ pub(super) struct Request<'a> {
     pub fuel: u64,
 }
 
+/// What a session starts with. The fields are those of a [`Request`].
+pub(super) struct Start<'a> {
+    pub helper: Option<&'a Path>,
+    pub component: &'a [u8],
+    pub exports: &'a [String],
+    pub fuel: u64,
+    pub max_resources: u32,
+}
+
 /// `shiki-component-helper` beside this program. `PATH` is never searched.
 fn installed() -> Result<PathBuf> {
     let name = format!("shiki-component-helper{}", std::env::consts::EXE_SUFFIX);
     Ok(std::env::current_exe()?.with_file_name(name))
 }
 
+/// Ends its session, if the sessions still exist.
+pub struct Owner {
+    pub(super) table: Weak<Table>,
+    pub(super) session: i64,
+}
+
+impl Owner {
+    /// Something else owns the session from here.
+    pub fn forget(mut self) {
+        self.table = Weak::new();
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.upgrade() {
+            table.release(self.session);
+        }
+    }
+}
+
 impl Sessions {
+    /// The scope of the variable that owns this session ends. This needs no
+    /// grant, does not wait, and ignores a session that is closed.
+    pub fn release(&self, session: i64) {
+        self.table.release(session);
+    }
+
+    /// The same when the result is dropped.
+    pub fn owner(&self, session: i64) -> Owner {
+        Owner {
+            table: Arc::downgrade(&self.table),
+            session,
+        }
+    }
+
     pub(super) fn types(&self) -> Types {
         self.types.clone()
+    }
+
+    fn path(
+        &self,
+        helper: Option<&Path>,
+        control: &dyn Cancel,
+        deadline: Instant,
+    ) -> Result<PathBuf> {
+        Ok(match helper {
+            Some(path) => path.to_owned(),
+            None => match self.installed.get() {
+                Some(path) => path.clone(),
+                None => {
+                    let path = within(control, deadline, installed)?;
+                    self.installed.get_or_init(|| path).clone()
+                }
+            },
+        })
+    }
+
+    /// A new helper with an instance for a session.
+    pub(super) fn open(
+        &self,
+        control: &dyn Cancel,
+        deadline: Instant,
+        start: &Start<'_>,
+    ) -> Result<Helper> {
+        let path = self.path(start.helper, control, deadline)?;
+        let program = path.clone();
+        let mut helper = within(control, deadline, move || Helper::start(&program))?;
+        helper.greet(&path, control, deadline)?;
+        let exports = start.exports.join("\n");
+        let id = helper.load([0; 32], &exports, start.component, control, deadline)?;
+        let limit = u64::from(start.max_resources).to_le_bytes();
+        let open = [b"open", &id.to_le_bytes()[..]];
+        helper.request(&open, deadline, start.fuel, &[&limit]);
+        helper.finish(control, deadline)?;
+        Ok(helper)
     }
 
     /// The deadline covers the whole request: the wait for another call, the
@@ -186,16 +280,7 @@ impl Sessions {
         deadline: Instant,
         request: &Request<'_>,
     ) -> Result<Vec<u8>> {
-        let path = match request.helper {
-            Some(path) => path.to_owned(),
-            None => match self.installed.get() {
-                Some(path) => path.clone(),
-                None => {
-                    let path = within(control, deadline, installed)?;
-                    self.installed.get_or_init(|| path).clone()
-                }
-            },
-        };
+        let path = self.path(request.helper, control, deadline)?;
         let session = lock(&self.helpers).entry(path.clone()).or_default().clone();
         let mut lease = session.lease(control, deadline)?;
         lease.call(&path, control, deadline, request)
@@ -234,7 +319,7 @@ impl Session {
     }
 }
 
-fn stopped(control: &dyn Cancel, deadline: Instant) -> Result<()> {
+pub(super) fn stopped(control: &dyn Cancel, deadline: Instant) -> Result<()> {
     if control.cancelled().is_some() {
         Err(wire::CANCELLED.into())
     } else if Instant::now() >= deadline {
@@ -312,52 +397,12 @@ impl Lease<'_> {
             }
         };
         let helper = self.helper.insert(helper);
-        if !helper.greeted {
-            helper.send(&[b"hello"]);
-            let (reply, stop) = helper.receive(None, control, deadline)?;
-            if let Err(why) = reply.and_then(|reply| greeting(&reply)) {
-                helper.kill();
-                return Err(format!("{} {why}", path.display()).into());
-            }
-            helper.greeted = true;
-            stop?;
-        }
-        let id = match helper.loaded.get(&digest) {
-            Some(id) => *id,
-            None => {
-                let id = helper.loaded.len() as u64;
-                helper.send(&[
-                    b"load",
-                    &id.to_le_bytes(),
-                    exports.as_bytes(),
-                    request.component,
-                ]);
-                let (reply, stop) = helper.receive(None, control, deadline)?;
-                if reply.is_ok() {
-                    helper.loaded.insert(digest, id);
-                }
-                stop?;
-                reply?;
-                id
-            }
-        };
+        helper.greet(path, control, deadline)?;
+        let id = helper.load(digest, &exports, request.component, control, deadline)?;
         stopped(control, deadline)?;
-        helper.calls += 1;
-        let call = helper.calls;
-        let left = deadline.saturating_duration_since(Instant::now());
-        helper.send(&[
-            b"call",
-            &id.to_le_bytes(),
-            &call.to_le_bytes(),
-            &request.fuel.to_le_bytes(),
-            &(left.as_micros() as u64).to_le_bytes(),
-            request.export.as_bytes(),
-            request.args,
-        ]);
-        let (reply, stop) = helper.receive(Some(call), control, deadline)?;
-        // A result that arrives too late is dropped.
-        stop?;
-        match <[Vec<u8>; 1]>::try_from(reply?) {
+        let rest = [request.export.as_bytes(), request.args];
+        helper.request(&[b"call", &id.to_le_bytes()], deadline, request.fuel, &rest);
+        match <[Vec<u8>; 1]>::try_from(helper.finish(control, deadline)?) {
             Ok([value]) => Ok(value),
             Err(_) => {
                 helper.kill();
@@ -489,7 +534,7 @@ fn no_signal(pipe: &std::process::ChildStdin) -> io::Result<()> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-struct Helper {
+pub(super) struct Helper {
     process: Process,
     /// Frames for the thread that writes. A helper that does not read cannot
     /// block the caller then.
@@ -584,6 +629,83 @@ impl Helper {
         })
     }
 
+    fn greet(&mut self, path: &Path, control: &dyn Cancel, deadline: Instant) -> Result<()> {
+        if self.greeted {
+            return Ok(());
+        }
+        self.send(&[b"hello"]);
+        let (reply, stop) = self.receive(None, control, deadline)?;
+        if let Err(why) = reply.and_then(|reply| greeting(&reply)) {
+            self.kill();
+            return Err(format!("{} {why}", path.display()).into());
+        }
+        self.greeted = true;
+        stop
+    }
+
+    /// The number of the component, which it may know already.
+    fn load(
+        &mut self,
+        digest: Digest,
+        exports: &str,
+        component: &[u8],
+        control: &dyn Cancel,
+        deadline: Instant,
+    ) -> Result<u64> {
+        if let Some(id) = self.loaded.get(&digest) {
+            return Ok(*id);
+        }
+        let id = self.loaded.len() as u64;
+        self.send(&[b"load", &id.to_le_bytes(), exports.as_bytes(), component]);
+        let (reply, stop) = self.receive(None, control, deadline)?;
+        if reply.is_ok() {
+            self.loaded.insert(digest, id);
+        }
+        stop?;
+        reply?;
+        Ok(id)
+    }
+
+    /// Everything that runs guest code has the number of the call, the fuel
+    /// and the time left between the first fields and the rest.
+    fn request(&mut self, first: &[&[u8]], deadline: Instant, fuel: u64, rest: &[&[u8]]) {
+        self.calls += 1;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (call, fuel) = (self.calls.to_le_bytes(), fuel.to_le_bytes());
+        let left = (left.as_micros() as u64).to_le_bytes();
+        self.send(&[first, &[&call, &fuel, &left], rest].concat());
+    }
+
+    /// The reply to the last `request`. One that arrives too late is dropped.
+    pub fn finish(&mut self, control: &dyn Cancel, deadline: Instant) -> Result<Frame> {
+        let (reply, stop) = self.receive(Some(self.calls), control, deadline)?;
+        stop?;
+        reply
+    }
+
+    /// The same for the operations of a session.
+    pub fn begin(&mut self, op: &[u8], deadline: Instant, fuel: u64, rest: &[&[u8]]) {
+        self.request(&[op], deadline, fuel, rest);
+    }
+
+    pub fn step(
+        &mut self,
+        op: &[u8],
+        control: &dyn Cancel,
+        deadline: Instant,
+        fuel: u64,
+        rest: &[&[u8]],
+    ) -> Result<Frame> {
+        // Nothing has happened to the session then.
+        stopped(control, deadline).map_err(|e| Refused(e.to_string()))?;
+        self.begin(op, deadline, fuel, rest);
+        self.finish(control, deadline)
+    }
+
+    pub fn usable(&self) -> bool {
+        self.usable
+    }
+
     fn if_alive(mut self) -> Option<Self> {
         let running = matches!(
             self.process.child.as_mut().map(Child::try_wait),
@@ -662,6 +784,9 @@ impl Helper {
                 reply.remove(0);
                 Ok(reply)
             }
+            Some(b"err") if reply.len() == 3 && reply[1] == wire::REFUSED.as_bytes() => {
+                Err(Refused(String::from_utf8_lossy(&reply[2]).into_owned()).into())
+            }
             Some(b"err") if reply.len() == 3 => {
                 Err(String::from_utf8_lossy(&reply[2]).into_owned().into())
             }
@@ -699,7 +824,7 @@ impl Helper {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn after(ms: u64) -> Instant {
@@ -758,15 +883,19 @@ mod tests {
         Process::start(&mut command).unwrap()
     }
 
-    fn connected() -> Helper {
+    pub fn connected() -> Helper {
         Helper::connect(idle(), spawn).unwrap()
     }
 
-    fn pid(process: &Process) -> u32 {
+    fn pid_of(process: &Process) -> u32 {
         process.child.as_ref().unwrap().id()
     }
 
-    fn running(pid: u32) -> bool {
+    pub fn pid(helper: &Helper) -> u32 {
+        pid_of(&helper.process)
+    }
+
+    pub fn running(pid: u32) -> bool {
         let out = if cfg!(windows) {
             Command::new("tasklist")
                 .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
@@ -778,7 +907,7 @@ mod tests {
     }
 
     /// A zombie still counts as running, so this shows that it was reaped.
-    fn gone(pid: u32) {
+    pub fn gone(pid: u32) {
         let limit = after(10_000);
         while running(pid) {
             assert!(Instant::now() < limit, "process {pid} still runs");
@@ -807,7 +936,7 @@ mod tests {
                 begin.send(()).unwrap();
                 gate.recv().unwrap();
                 let helper = connected();
-                let pid = pid(&helper.process);
+                let pid = pid(&helper);
                 send.send((pid, running(pid))).unwrap();
                 Ok(helper)
             });
@@ -885,7 +1014,7 @@ mod tests {
     fn a_missing_pipe_thread_ends_the_process() {
         for working in 0..3 {
             let process = idle();
-            let pid = pid(&process);
+            let pid = pid_of(&process);
             assert!(running(pid));
             let mut left = working;
             let result = Helper::connect(process, |job| {
@@ -904,13 +1033,13 @@ mod tests {
     fn killed_processes_are_reaped() {
         // All at once, through the shared thread.
         let processes: Vec<_> = (0..4).map(|_| idle()).collect();
-        let pids: Vec<_> = processes.iter().map(pid).collect();
+        let pids: Vec<_> = processes.iter().map(pid_of).collect();
         drop(processes);
         pids.into_iter().for_each(gone);
         // And without it.
         let mut process = idle();
         process.reaper = channel().0;
-        let pid = pid(&process);
+        let pid = pid_of(&process);
         drop(process);
         gone(pid);
     }
@@ -921,7 +1050,7 @@ mod tests {
     fn the_time_to_stop_begins_with_the_cancellation() {
         for (ago, left) in [(250, 0), (150, 100), (0, 250)] {
             let mut helper = connected();
-            let pid = pid(&helper.process);
+            let pid = pid(&helper);
             let control = OnceLock::new();
             let ago = Duration::from_millis(ago);
             control
@@ -982,7 +1111,7 @@ mod tests {
     #[test]
     fn one_time_limits_the_wait_for_an_end() {
         let mut helper = connected();
-        let pid = pid(&helper.process);
+        let pid = pid(&helper);
         let start = Instant::now();
         let message = helper.ended(start);
         assert!(start.elapsed() < GRACE, "{:?}", start.elapsed());

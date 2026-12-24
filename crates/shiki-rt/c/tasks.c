@@ -29,7 +29,7 @@ enum TaskOp {
     ATOMIC_NEW, ATOMIC_LOAD, ATOMIC_STORE, ATOMIC_ADD, ATOMIC_EXCHANGE,
     TASK_SUSPEND, TASK_BLOCKED, TASK_UNTIL,
     WIT_CALL, WIT_PUT, WIT_PUT_F32, WIT_COUNT, WIT_INT, WIT_F64, WIT_F32,
-    WIT_BOOL, WIT_CHAR, WIT_TEXT, WIT_SIZE,
+    WIT_BOOL, WIT_CHAR, WIT_TEXT, WIT_SIZE, WIT_END,
     TASK_OPS
 };
 
@@ -71,7 +71,12 @@ typedef struct Task {
         uint64_t ticket;       // the running call
         ShikiHostV2Bytes out;  // the result, or the text of the error
         size_t at;             // what was read of it
+        int opens;             // the call opens a session
     } wit;
+    // The sessions that this task opened or got from its children. They end
+    // with the task, unless its parent takes the result.
+    int64_t *sessions;
+    size_t open, room;
 #endif
 } Task;
 
@@ -138,6 +143,33 @@ static void wit_drop(Task *t) {
     t->wit.out = (ShikiHostV2Bytes){0};
     t->wit.at = 0;
 }
+static int wit_own(Task *t, const int64_t *ids, size_t n) {
+    if (n > t->room - t->open) {
+        size_t room = t->room ? t->room : 4;
+        while (n > room - t->open) room *= 2;
+        int64_t *more = realloc(t->sessions, room * sizeof *more);
+        if (!more) return 0;
+        t->sessions = more;
+        t->room = room;
+    }
+    if (n) memcpy(t->sessions + t->open, ids, n * sizeof *ids);
+    t->open += n;
+    return 1;
+}
+// The parent takes the result of a child, and its sessions with it.
+static int wit_adopt(Task *t, Task *child) {
+    if (!wit_own(t, child->sessions, child->open)) return 0;
+    child->open = 0;
+    return 1;
+}
+static void wit_end(Task *t, int64_t id) {
+    for (size_t i = t ? t->open : 0; i-- > 0;)
+        if (t->sessions[i] == id) {
+            t->sessions[i] = t->sessions[--t->open];
+            break;
+        }
+    shiki_host_v2_component_end(id);
+}
 static void wit_clear(Task *t) {
     if (t->wit.ticket) shiki_host_v2_release(t->wit.ticket);
     wit_drop(t);
@@ -147,6 +179,9 @@ static void wit_clear(Task *t) {
 
 // The error of a call has its text in `wit.out`.
 static const char wit_error[] = "WIT";
+
+// OPEN of session.rs in shiki-wit.
+static const char wit_open[] = "[session-open]";
 
 // Text cannot be longer than this either, so one more value always fits.
 enum { WIT_ARGS = 1 << 20 };
@@ -202,6 +237,8 @@ static void task_free(Frame *f, Task *t) {
     release(f, &t->payload);
 #ifdef SHIKI_WIT
     wit_clear(t);
+    while (t->open) shiki_host_v2_component_end(t->sessions[--t->open]);
+    free(t->sessions);
 #endif
     if (f->counts) merge_counts(f->counts, &t->counts);
     free(t->trap.message);
@@ -334,6 +371,7 @@ static void task_finish(Counts *counts) {
     free(root_task.children);
 #ifdef SHIKI_WIT
     wit_clear(&root_task);
+    free(root_task.sessions);
     shiki_host_v2_component_close();
 #endif
     shiki_host_v2_executor_close(root_task.id);
@@ -570,6 +608,14 @@ static const char *sleep_error(int64_t millis) {
 }
 
 U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
+#ifdef SHIKI_WIT
+    // The end of a scope: this neither waits nor stops for a cancellation.
+    if (s->imm == WIT_END) {
+        wit_end(current, f->slots[s->ids[0]].word);
+        f->slots[s->dst] = (Slot){0};
+        return 0;
+    }
+#endif
     task_resuming = 0;
     if (shiki_rt_poll(ctx)) return 1;
     if (!current && !task_open(ctx)) return report(ctx, s, 7, "cannot start the task executor");
@@ -663,11 +709,18 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         if ((uint64_t)b.word >= t->count) goto invalid;
         Task *child = t->children[b.word];
         if (child->state.word || child->state.kind == UNIT) goto invalid;
+#ifdef SHIKI_WIT
+        if (!wit_adopt(t, child)) goto oom;
+#endif
         *dst = retain(f, project(child->state, 0));
         release(f, &child->state);
         return 0;
     }
     case TASK_RESULTS: {
+#ifdef SHIKI_WIT
+        for (size_t i = 0; i < t->count; ++i)
+            if (!wit_adopt(t, t->children[i])) goto oom;
+#endif
         Header *h = allocate(f, t->count, sizeof(Slot));
         if (!h) goto oom;
         h->depth = 1;
@@ -858,6 +911,8 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         result = flag;
         break;
 #ifdef SHIKI_WIT
+    case WIT_END:
+        goto invalid;
     case WIT_CALL:
         if (!t->wit.ticket) {
             ShikiHostV2ComponentCall call = {
@@ -867,6 +922,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
             wit_clear(t);
             if (status) break;
             t->wit.ticket = made;
+            t->wit.opens = b.u.len == sizeof wit_open - 1 && !memcmp(b.ptr, wit_open, b.u.len);
         }
         status = shiki_host_v2_component_poll(t->id, t->wit.ticket, &t->wit.out);
         if (status == SHIKI_HOST_V2_BUSY) {
@@ -882,6 +938,14 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         if (status == SHIKI_HOST_V2_FAILED) {
             error = wit_error;
             status = 0;
+        } else if (!status && t->wit.opens && t->wit.out.len >= 8) {
+            // The result has only the number of the session.
+            int64_t id = 0;
+            for (int i = 0; i < 8; ++i) id |= (int64_t)((uint64_t)t->wit.out.data[i] << 8*i);
+            if (!wit_own(t, &id, 1)) {
+                shiki_host_v2_component_end(id);
+                goto oom;
+            }
         }
         break;
     case WIT_PUT:
@@ -939,6 +1003,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
 #else
     case WIT_CALL: case WIT_PUT: case WIT_PUT_F32: case WIT_COUNT: case WIT_INT:
     case WIT_F64: case WIT_F32: case WIT_BOOL: case WIT_CHAR: case WIT_TEXT: case WIT_SIZE:
+    case WIT_END:
 #endif
     case TASK_OPS:
         goto invalid;

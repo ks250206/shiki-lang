@@ -143,7 +143,7 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 - **型**: 整数の幅と符号、フィールド、ケースまで一致させます。公開する構造体のフィールドにも `pub` が必要です。`newtype` は元の型として照合します。
 - **フラグ**: WIT の `flags` は `EnumSet[E]` です。`E` は `flags` と同じ名前で、ラベルと同じケースを持つ列挙型にします。
 - **制約**: `newtype` の `where` や構造体の `invariant` を満たさない引数を受け取ると、関数の本体を実行せずにトラップします。WIT の `Err` にはなりません。
-- **効果**: 関数は同期的に書きます。宣言できる効果は、[`import` した関数の呼び出し](#import-した関数を呼び出す)に必要な `Unsafe` だけです。`Async` や `Console` は使えません。
+- **効果**: 関数は同期的に書きます。宣言できる効果は、[`import` した関数の呼び出し](#import-した関数を呼び出す)に必要な `Unsafe` と、`State` だけです。`Async` や `Console` は使えません。
 - **過不足**: WIT にない `pub fn` もエラーです。補助の関数からは `pub` を外します。ただし、公開する関数をすべてモジュールで実装し、入口のファイルでは何も実装しない場合、入口に別の `pub fn` があっても構いません。
 
 照合に失敗すると、問題をすべて位置付きで表示し、ファイルを書かずに終了コード1で終わります。読み込んだ WIT ファイルを出力先にした場合も、上書きせずに失敗します。たとえば `Age` を `U16` から作ると、次のように表示します。
@@ -154,7 +154,7 @@ app.shiki:6:8: error[SHK-B001]: Shiki function 'next_age', WIT export next-age, 
 
 ビルド結果のキャッシュは `deps/` を含むすべての WIT ファイルに依存します。どれかを編集すると、次のビルドで照合し直します。
 
-world は関数を1つ以上公開する必要があります。`resource`（[#679](https://github.com/ks250206/shiki-lang/issues/679)）を使う world はエラーになります。world が直接公開する関数に `memory` という名前は使えません。コンポーネント自身が使う名前だからです。interface の関数なら使えます。
+world は関数を1つ以上公開する必要があります。world が直接公開する関数に `memory` という名前は使えません。コンポーネント自身が使う名前だからです。interface の関数なら使えます。
 
 ### import した関数を呼び出す
 
@@ -193,7 +193,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 | 1.0.0 と 2.0.0 の `acme:clock/now` | `wit.acme.clock.now_v1_0_0` と `wit.acme.clock.now_v2_0_0` |
 
 - **効果**: ホストの動作は Shiki では検査できないため、呼び出しには必ず `Unsafe` が必要です。
-- **型**: 引数と戻り値には、[取り込み側の表](#取り込み側で使える型)にある型をすべて使えます。入れ子にしても構いません。引数の数に独自の上限はありません。それ以外の型を使う関数が `import` にあると、呼び出していなくてもエラーになります（`resource` は [#679](https://github.com/ks250206/shiki-lang/issues/679)）。
+- **型**: 引数と戻り値には、[取り込み側の表](#取り込み側で使える型)にある型をすべて使えます。入れ子にしても構いません。引数の数に独自の上限はありません。それ以外の型を使う関数が `import` にあると、呼び出していなくてもエラーになります。
 - **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。同じように、`record` を `invariant` 付きの構造体にもできます。制約は、リストなどの中にある値にも適用されます。その構造体に `percent` 型のフィールドがあるときは、`Percent` と書きます。ただの `U32` にすると制約が失われるため、ビルドはエラーで止まります。`wit_types.shiki` を使う場合、依存パッケージの別名や、プログラムが使う依存パッケージのモジュール名に `wit_types` は使えず、ビルドはエラーで止まります。
 - **失敗**: 呼び出しの結果は、失敗に備えた `Result` では包まれません。WIT の `result` は普通の `Result` になります。ホストの関数が失敗したとき、壊れた UTF-8 や存在しないケースのような不正な値を返したとき、同じインスタンスを呼び返したときはトラップし、そのインスタンスは以後使えなくなります。
 - **使わない import**: 完成したコンポーネントが `import` するのは、プログラムから呼ばれる関数だけです。
@@ -233,6 +233,93 @@ pub fn book_price(name: String) -> U32 effects { Unsafe } {
 `enum`・`variant` のケースを書くときや構造体を作るときは、型を定義した interface のモジュールを通します。`catalog` が `use types.{category};` で `types` の `category` を使う場合は、`wit.acme.shelf.types` を `import` して `types.Category.Book` と書きます。引数や変数の型としてなら `catalog.Category` も使えます。`wit_types.shiki` で定義した型は `wit_types` を通します。公開する関数が `import` と同じ型を使う場合は、自分で定義した型ではなく、この生成された型を使います。
 
 これらのモジュールはビルド中にだけ存在します。`shiki check` やエディタからはまだ見えません。`wit/` の下に自分で置いたファイルで置き換えることもできません。
+
+### リソースを使う
+
+`--wit` を付けると、コンポーネントは WIT の `resource` を import も export もできます。以下の例では、このファイルを使います。
+
+```wit title="count.wit"
+package acme:count@1.0.0;
+
+interface meter {
+  resource counter {
+    constructor(start: s64);
+    add: func(n: s64) -> s64;
+    join: static func(first: counter, second: borrow<counter>) -> counter;
+  }
+}
+
+world library { export meter; }
+world app { import meter; export run: func() -> s64; }
+```
+
+リソース `counter` は、Shiki では2つの型になります。`Counter` は所有者で、コピーできず、移動だけができます。`CounterRef` は1回の呼び出しの間だけ借りる参照です。`b.handle` と書くと `b` を貸し出します。
+
+| WIT | Shiki |
+| --- | --- |
+| `counter`, `own<counter>` | `Counter` |
+| `borrow<counter>` | `local b: CounterRef` |
+| コンストラクタ | `counter_new` |
+| `join: static func(…)` | `counter_join` |
+| メソッド `add` | `CounterRef` のメソッド |
+| リソースの終了 | `counter_drop` |
+
+#### import したリソースを使う
+
+```text title="app.shiki"
+import wit.acme.count.meter
+
+pub fn run() -> Int effects { Unsafe } {
+  let a = meter.counter_new(1)
+  let b = meter.counter_new(10)
+  let sum = meter.counter_join(a, b.handle)
+  sum.handle.add(100)
+}
+```
+
+スコープの終わりまで残っている所有者は、Shiki が自動で破棄します。`return`、`?`、`break`、`continue` で抜けるとき、変数に別の値を代入するとき、戻り値を使わないときも同じです。所有者の破棄と `defer` は、書いた順の逆に実行します。早めに破棄するには `meter.counter_drop(b)` を呼びます。コンポーネントがトラップすると、内部での破棄は行わず、ホストがインスタンスとともに片付けます。
+
+- **効果**: 自動の破棄もホストを呼び出すため、`Unsafe` が必要です。関数が宣言していなければ、変数名と破棄の位置を示す `SHK-E001` でビルドが止まります。
+- **借用**: `CounterRef` は、呼び出しの引数かレシーバーにだけ使えます。保存する、返す、クロージャで捕捉すると `SHK-T016` になります。`b.handle` を借りている呼び出しの中で、`b` の移動、破棄、代入はできません（`SHK-T013`）。
+- **置ける場所**: `own` は、引数、戻り値、および `option`、`result`、`tuple` の直下に置けます。`list`、`record`、`variant` の中ではエラーになります。`borrow` は引数にだけ使えます。
+
+生成するモジュールはビルド中にしか存在しないため、`shiki check` とエディターではこれらを検査できません。
+
+#### リソースを export する
+
+```shiki title="library.shiki"
+pub struct CounterRef { count: Cell[Int] }
+pub affine struct Counter { pub handle: CounterRef }
+
+pub fn counter_new(start: Int) -> Counter effects { State } {
+  Counter { handle: CounterRef { count: Cell.new(start) } }
+}
+
+impl CounterRef {
+  pub fn add(local self: Self, n: Int) -> Int effects { State } {
+    self.count.set(self.count.get() + n)
+    self.count.get()
+  }
+}
+
+pub fn counter_join(first: Counter, local second: CounterRef) -> Counter effects { State } {
+  first.handle.add(second.count.get())
+  first
+}
+```
+
+状態は `CounterRef` に持たせます。フィールドは非公開で構いません。`Counter` のフィールドは `pub handle: CounterRef` の1つだけです。コンストラクタ、メソッド、静的関数では `State` の効果も使えます。
+
+リソースが終わるときの処理は、`pub fn counter_drop(counter: Counter) -> Unit` に書きます。ホストと Shiki のどちらが破棄しても、リソースごとに1回だけ呼ばれ、`counter.handle` を読めます。`Counter` を破棄する Shiki の関数には、`counter_drop` の効果が必要です。この関数の実行中、ホストはコンポーネントを呼び返せません。
+
+次のコマンドで、2つのコンポーネントを合成します。最後のコマンドは `111` を表示します。
+
+```sh
+shiki build library.shiki --target component --wit count.wit --world library -o library.component.wasm
+shiki build app.shiki --target component --wit count.wit --world app -o app.component.wasm
+wac plug --plug library.component.wasm app.component.wasm -o composed.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y --invoke 'run()' composed.wasm
+```
 
 ### Rust のコンポーネントと合成する
 
@@ -337,13 +424,13 @@ interface の import は、型だけを提供するものに対応していま�
 | 項目 | 取り込み側 | 生成側 |
 | --- | --- | --- |
 | ラベルが33個以上の `flags` | 非対応 | 非対応 |
-| `resource`, `own<T>`, `borrow<T>` | 非対応 | 出力しない |
+| `resource`, `own<T>`, `borrow<T>` | [セッション](#呼び出しをまたいでリソースを使う)で対応 | [`--wit`](#リソースを使う) を付けたときだけ対応 |
 | 実行時の `import` | 非対応 | `--wit` を付けたときだけ対応 |
 | `interface` 単位の export | コアモジュールと、[Wasmtime](#wasm-gc-のコンポーネントを実行する) で動かすコンポーネントに対応 | `--wit` を付けたときだけ対応 |
 | `async` の関数、`stream`, `future`, `error-context` | 非対応 | 出力しない |
 | 用意した WIT に合わせた実装 | ― | [`--wit`](#用意した-wit-に合わせてコンポーネントを作る) で対応。公開する関数のみ |
 
-`wit-bindings` は対応していない定義を見つけると、`unsupported WIT resource in Wit.call` や `WIT imports are not supported` などのメッセージをファイル名・行・列とともに表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
+`wit-bindings` は対応していない定義を見つけると、`unsupported WIT resource inside a list, record or variant in Wit.call` や `WIT imports are not supported` などのメッセージをファイル名・行・列とともに表示し、ファイルを書かずに終了コード1で終わります。生成側は `SHK-B001` で止まります。
 
 ### 呼び出せる実装
 
@@ -424,12 +511,67 @@ cargo build --release --locked --manifest-path crates/shiki-component-helper/Car
 | `engine` | `"wasmi"`（既定）または `"wasmtime"`。失敗しても、もう一方には切り替わらない |
 | `helper` | プログラムが `shiki` やネイティブのプログラムと同じ場所にないときの絶対パス。`PATH` は検索しない。`..` は使えない。シンボリックリンクはたどる |
 | `fuel` | 1回の呼び出しに使える fuel。既定は1,000万、最大は1,000億。100万回のループでも既定値では足りない |
+| `max_sessions`、`max_resources` | [セッション](#呼び出しをまたいでリソースを使う)の上限。既定はどちらも0 |
 
-`helper` と `fuel` は `"wasmtime"` のときだけ指定できます。生成したモジュール、エフェクト、結果の型は、どちらのエンジンでも同じです。プログラムが見つからないときは、そのパスを含む `Err` を返します。
+`helper`、`fuel`、`max_sessions`、`max_resources` は `"wasmtime"` のときだけ指定できます。生成したモジュール、エフェクト、結果の型は、どちらのエンジンでも同じです。プログラムが見つからないときは、そのパスを含む `Err` を返します。
 
 Shiki は呼び出しの前に、関数とそのすべての型を、コンポーネントと `.wit` の間で照合します。インターフェース名はバージョンまで完全に一致する必要があります。`acme:store/kv@1.0.0#get` を許可しても、`@1.2.0` は呼び出しません。関数やリソースを import するコンポーネントは拒否します。型だけの import は使えます。
 
-ヘルパープロセスは、実行中のプログラムの中で `helper` のパスごとに1つです。同じパスを使う項目はプロセスを共有し、呼び出しは順に処理されます。プロセスは最初の呼び出しで起動し、コンパイル済みのコンポーネントを保持しますが、インスタンスは呼び出しごとに作り直します。ポリシーの `timeout_ms`（既定は10秒）は、ファイルの読み込みから結果が届くまでの全体に適用され、前の呼び出しを待つ時間やコンパイルも含みます。時間切れやキャンセルから 250 ms 以内にヘルパーが止まらなければ、Shiki がプロセスを終了し、次の呼び出しで新しく起動します。
+ヘルパープロセスは、実行中のプログラムの中で `helper` のパスごとに1つです。同じパスを使う項目は、セッションの外での呼び出しにプロセスを共有し、順に処理されます。プロセスは最初の呼び出しで起動し、コンパイル済みのコンポーネントを保持しますが、インスタンスは呼び出しごとに作り直します。ポリシーの `timeout_ms`（既定は10秒）は、ファイルの読み込みから結果が届くまでの全体に適用され、前の呼び出しを待つ時間やコンパイルも含みます。時間切れやキャンセルから 250 ms 以内にヘルパーが止まらなければ、Shiki がプロセスを終了し、次の呼び出しで新しく起動します。
+
+### 呼び出しをまたいでリソースを使う
+
+`Wit.call` は通常、呼び出しごとにインスタンスを作り直し、リソースはインスタンスとともに終わります。そのため、リソースを export する world では、生成した関数がセッションを受け取ります。セッションは1つのインスタンスを保持します。Wasmtime でだけ使えます。次の例は、[リソースを使う](#リソースを使う)で作った `library.component.wasm` を呼び出します。
+
+```text title="main.shiki"
+import meter
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  let sum = await meter.with_session(async fn(s) effects { Async, Unsafe } {
+    let a = await meter.meter_counter_new(s, 1)?
+    let b = await meter.meter_counter_new(s, 10)?
+    await meter.meter_counter_add(s, a.handle, 100)?
+    let c = await meter.meter_counter_join(s, a, b.handle)?
+    await meter.meter_counter_add(s, c.handle, 0)
+  })?
+  println(sum)
+  Ok(())
+}
+```
+
+```json title="policy.json"
+{
+  "wit_modules": {
+    "acme:count/library@1.0.0": {
+      "interface": "count.wit",
+      "module": "library.component.wasm",
+      "exports": [
+        "acme:count/meter@1.0.0#[constructor]counter",
+        "acme:count/meter@1.0.0#[method]counter.add",
+        "acme:count/meter@1.0.0#[static]counter.join"
+      ],
+      "engine": "wasmtime",
+      "max_sessions": 1,
+      "max_resources": 100
+    }
+  }
+}
+```
+
+```sh
+shiki wit-bindings count.wit --world library -o meter.shiki
+shiki run main.shiki --policy policy.json
+```
+
+実行すると `111` を表示します。`with_session` は、渡した関数が `Err` を返しても、終了時にセッションを閉じます。`session_open` と `session_close` を直接呼ぶこともできます。
+
+`session_open` で開いたセッションは、それを所有する変数がスコープを抜けると閉じます。`return` や `?`、`break` で抜けたときも同じです。セッションを関数から返したり、別の関数に渡したりすると、所有権が移り、開いたままになります。スコープを抜けるときの終了処理は、デストラクタの完了を待たず、エラーも報告しません。完了を待つときや結果を確認するときは、`session_close` を呼んでください。
+
+- **上限**: `max_sessions`（最大32）はこの項目で同時に開けるセッション数、`max_resources`（最大65,535）は各セッションのリソース数です。どちらも既定は0なので、ポリシーで許可するまでセッションは使えません。セッションごとに専用のヘルパープロセスが動きます。
+- **リソースの終了**: コンポーネントの中とは違い、呼び出す側のプログラムで所有者がスコープを抜けても、すぐには破棄しません。`meter_counter_drop` を呼ぶか、セッションに任せます。セッションを閉じたとき、呼び出しの合間にキャンセルされたとき、プログラムが終わるときに、残りを新しい順に破棄します。破棄の関数を `exports` に書く必要はありません。
+- **エラー**: 破棄や移動をしたリソース、別のセッションのリソース、型の違うリソースを渡すと、ゲストを実行する前に `Err` を返します。セッションは開いたままです。ゲストのトラップ、fuel 切れ、時間切れ、キャンセルではセッションが閉じ、以後の呼び出しは `WIT session is closed` を返します。トラップの後にデストラクタは動きません。
+- **同時に1つ**: 同じセッションで呼び出しの実行中に次を呼ぶと、`Err` を返します。別のセッションどうしは独立しています。
+- **呼び出しごとの上限**: `fuel` と `timeout_ms` は、各呼び出しと、セッションを閉じる処理全体のそれぞれに適用します。
 
 ### 上限
 

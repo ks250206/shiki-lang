@@ -1,0 +1,243 @@
+module app
+import wit.acme.store.kv
+import wit.world
+
+pub fn run(n: Int) -> Int effects { Unsafe } {
+  let b = kv.bucket_new("a")
+  b.handle.set("k", n)
+  let c = kv.bucket_new("b")
+  c.handle.set("k", n + 1)
+  let d = kv.bucket_merge(b, c.handle)
+  kv.size(d.handle) + d.handle.get("k")
+}
+
+pub fn early(n: Int) -> Int effects { Unsafe } {
+  let b = kv.bucket_new("early")
+  if n > 3 {
+    return n
+  }
+  let mut i = 0
+  while i < n {
+    let c = kv.bucket_new("loop")
+    i += 1
+    if i == 1 { continue }
+    if i == 2 { break }
+    c.handle.set("k", i)
+  }
+  kv.bucket_drop(b)
+  world.log("end")
+  i
+}
+
+pub fn attempt(name: String) -> Result[Int, String] effects { Unsafe } {
+  let a = kv.bucket_new("first")
+  let b = kv.open(name)?
+  Ok(b.handle.get("k") + kv.size(a.handle))
+}
+
+pub fn order(n: Int) -> Int effects { Unsafe } {
+  let a = kv.bucket_new("a")
+  defer { world.log("defer 1") }
+  let b = kv.bucket_new("b")
+  defer { world.log("defer 2") }
+  let mut c = kv.bucket_new("c")
+  c = kv.bucket_new("d")
+  kv.bucket_new("unused")
+  n
+}
+
+pub fn make(name: String) -> kv.Bucket effects { Unsafe } { kv.bucket_new(name) }
+
+pub fn keep(b: kv.Bucket, n: Int) -> Option[kv.Bucket] effects { Unsafe } {
+  if n > 0 { Some(b) } else { None }
+}
+
+pub fn look(local b: kv.BucketRef, key: String) -> Int effects { Unsafe } { b.get(key) + kv.size(b) }
+
+pub fn pair(a: kv.Bucket, local b: kv.BucketRef) -> (kv.Bucket, Int) effects { Unsafe } {
+  let n = b.get("k")
+  a.handle.set("k", n + 1)
+  (a, n)
+}
+
+affine struct Two { first: kv.Bucket, second: kv.Bucket, n: Int }
+
+enum Failure { Bad(String) }
+
+fn fresh(name: String) -> kv.Bucket effects { Unsafe } { kv.bucket_new(name) }
+
+fn two(a: String, b: String) -> Two effects { Unsafe } { Two { first: fresh(a), second: fresh(b), n: 7 } }
+
+fn take(b: kv.Bucket) -> Int effects { Unsafe } {
+  world.log("take")
+  b.handle.get("k")
+}
+
+fn look_twice(local a: kv.BucketRef, local b: kv.BucketRef, n: Int) -> Int effects { Unsafe } { a.get("k") + b.get("k") + n }
+
+fn nested(n: Int) -> Int effects { Unsafe } {
+  let a = fresh("a")
+  let mut i = 0
+  'outer: while i < 3 {
+    let b = fresh("b")
+    defer {
+      world.log("defer b")
+      b.handle.set("k", i)
+    }
+    i += 1
+    let mut j = 0
+    while j < 3 {
+      let c = fresh("c")
+      j += 1
+      if n == 1 { continue 'outer }
+      if n == 2 { break 'outer }
+      if n == 3 {
+        return c.handle.get("k")
+      }
+      if j == 2 { break }
+    }
+  }
+  i
+}
+
+fn maybe_moved(n: Int) -> Int effects { Unsafe } {
+  let mut b = fresh("one")
+  if n > 1 { kv.bucket_drop(b) } else { world.log("kept") }
+  if n > 2 { b = fresh("two") } else {
+    return n
+  }
+  world.log("tail")
+  n
+}
+
+fn attempts(name: String, n: Int) -> Result[Int, String] effects { Unsafe } {
+  let a = fresh("a")
+  defer { world.log("defer") }
+  let m = kv.bucket_merge(fresh("x"), kv.open(name)?.handle)
+  Ok(look_twice(a.handle, m.handle, kv.open(name)?.handle.get("k")))
+}
+
+fn arms(o: Option[kv.Bucket], n: Int) -> Int effects { Unsafe } {
+  match o {
+    Some(b) if n > 5 => b.handle.get("k"),
+    Some(b) if n > 4 => take(b),
+    Some(_) => 40,
+    None => 50,
+  }
+}
+
+fn closing(n: Int) -> Int effects { Unsafe } {
+  let f = fn(b: kv.Bucket) effects { Unsafe } {
+    if n > 1 {
+      return 1
+    }
+    take(b)
+  }
+  f(fresh("closure")) + f(fresh("again"))
+}
+
+fn identity(b: kv.Bucket) -> kv.Bucket { b }
+
+fn second(a: kv.Bucket, b: kv.Bucket) -> kv.Bucket effects { Unsafe } { b }
+
+fn consumed(f: fn(kv.Bucket) -> Int effects { Unsafe }, name: String) -> Int effects { Unsafe } { f(fresh(name)) }
+
+fn late(n: Int) -> Int effects { Unsafe } {
+  let b = fresh("late")
+  defer { b.handle.set("k", n) }
+  if n > 1 { kv.bucket_drop(b) }
+  n
+}
+
+fn failing(n: Int) -> Result[Int, Failure] effects { Unsafe } {
+  let a = fresh("a")
+  errdefer { world.log("errdefer") }
+  if n > 1 {
+    return Err(Failure.Bad("no"))
+  }
+  let b = fresh("b")
+  Ok(2)
+}
+
+pub fn scenario(name: String, n: Int) -> Int effects { Unsafe } {
+  match name {
+    "nested" => nested(n),
+    "moved" => maybe_moved(n),
+    "tried" => match attempts(if n > 1 { "missing" } else { "there" }, n) { Ok(v) => v, Err(_) => -9 },
+    "arms" => arms(if n > 0 { Some(fresh("o")) } else { None }, n),
+    "closure" => closing(n),
+    "items" => {
+      let f = take
+      let g = identity
+      let h = second
+      let b = g(fresh("i"))
+      b.handle.set("k", 1)
+      let a = f(b)
+      a + consumed(take, "j") + take(h(fresh("k"), fresh("l")))
+    },
+    "whole" => {
+      let b = fresh("a")
+      let _ = b
+      world.log("wild")
+      let c = fresh("b")
+      match c { _ => world.log("arm") }
+      let d = fresh("c")
+      match d { e => e.handle.get("k") }
+    },
+    "late" => late(n),
+    "errdefer" => match failing(n) { Ok(v) => v, Err(_) => -1 },
+    "parts" => {
+      let t = two("a", "b")
+      let v = t.n
+      let b = t.second
+      world.log("between")
+      v + b.handle.get("k")
+    },
+    "destructure" => {
+      let (a, _) = (fresh("a"), fresh("b"))
+      let Two { second, .. } = two("c", "d")
+      world.log("bound")
+      a.handle.get("k") + second.handle.get("k")
+    },
+    "loop" => {
+      let mut last = fresh("start")
+      for i in 0..<n {
+        last = fresh("next")
+        if i == 2 { break }
+      }
+      world.log("done")
+      last.handle.get("k")
+    },
+    "block" => {
+      let v = {
+        let a = fresh("inner")
+        a.handle.set("k", 5)
+        a.handle.get("k")
+      }
+      world.log("after")
+      v
+    },
+    "temporary" => fresh("t").handle.get("k") + two("p", "q").first.handle.get("k") + two("r", "s").n,
+    "nested defer" => {
+      let a = fresh("a")
+      defer {
+        let b = fresh("b")
+        defer { world.log("inner") }
+        world.log("outer")
+        b.handle.set("k", a.handle.get("k"))
+      }
+      if n > 1 {
+        return 3
+      }
+      4
+    },
+    "swap" => {
+      let mut t = two("a", "b")
+      t.first = fresh("c")
+      let t = Two { second: fresh("d"), ..t }
+      world.log("end")
+      t.n
+    },
+    _ => -100,
+  }
+}

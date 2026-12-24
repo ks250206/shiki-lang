@@ -1,0 +1,28 @@
+package acme:desk@1.0.0;
+/// It imports nothing, so `Wit.call` can run it. A `log` shows the order of
+/// the destructors.
+interface desk {
+  resource log {
+    constructor();
+    text: func() -> string;
+  }
+  resource item {
+    constructor(log: borrow<log>, name: string);
+    name: func() -> string;
+    count: func(by: s64) -> s64;
+    join: static func(a: item, b: borrow<item>) -> item;
+  }
+  find: func(log: borrow<log>, name: string) -> result<item, string>;
+  pair: func(log: borrow<log>, a: string, b: string) -> tuple<item, s64, item>;
+  many: func(log: borrow<log>, n: s64) -> option<item>;
+  finish: func(i: item) -> string;
+  maybe: func(i: option<item>) -> s64;
+  both: func(a: borrow<item>, b: item) -> s64;
+  same: func(a: borrow<item>, b: borrow<item>) -> s64;
+  twice: func(n: s64) -> s64;
+  spin: func(n: s64) -> s64;
+  crash: func();
+}
+world app {
+  export desk;
+}

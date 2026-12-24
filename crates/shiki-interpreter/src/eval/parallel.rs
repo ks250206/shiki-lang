@@ -51,6 +51,7 @@ impl Vm<'_> {
                     numeric_cache: Default::default(),
                     constants: Default::default(),
                     resolved: Default::default(),
+                    owners: Default::default(),
                     envs: Vec::new(),
                     fuel: None,
                     call_stack: call_stack.clone(),

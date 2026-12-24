@@ -13,6 +13,10 @@ impl Cancel for Control {
     fn cancelled(&self) -> Option<Instant> {
         self.cancelled_at()
     }
+
+    fn watch(&self) -> Option<shiki_wit::Watch> {
+        Self::watch(self)
+    }
 }
 
 pub(super) fn call(

@@ -326,7 +326,11 @@ fn types_outside_this_version_are_positioned_even_without_a_caller() {
     write(dir.path(), &[("app.shiki", "pub fn run() {}\n")]);
     let types = "record pair { a: u8, b: r } variant choice { a(tuple<r, u8>), b }
 resource r; type alias = list<pair>;";
-    let resource = "the resource 'r', which cannot cross the boundary yet (#679)";
+    let own = |place: &str| {
+        format!(
+            "contains an owned 'r' in a {place}; a resource can only be inside option, result and tuple"
+        )
+    };
     for (ty, reason) in [
         (
             "tuple<u8>",
@@ -336,11 +340,10 @@ resource r; type alias = list<pair>;";
             "list<tuple<u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8>>",
             "contains a tuple of size 13, and a Shiki tuple has 2 to 12 elements".into(),
         ),
-        ("r", format!("has {resource}")),
-        ("own<r>", format!("has {resource}")),
-        ("pair", format!("contains {resource}")),
-        ("result<_, option<choice>>", format!("contains {resource}")),
-        ("alias", format!("contains {resource}")),
+        ("list<own<r>>", own("list")),
+        ("pair", own("record")),
+        ("result<_, option<choice>>", own("variant")),
+        ("alias", own("record")),
     ] {
         for (function, at) in [
             (format!("f: func(x: {ty});"), "parameter 'x'"),
@@ -354,12 +357,25 @@ resource r; type alias = list<pair>;";
             let line = format!("error[SHK-B001]: unsupported WIT import a:b/i#f: {at} {reason}\n");
             assert!(text.starts_with("a.wit:4:"), "{text}");
             assert!(text.contains(&line), "{line}{text}");
-            // The resource itself is an error at its own position.
-            assert!(
-                text.contains("a.wit:2:10: error[SHK-B001]: unsupported WIT resource"),
-                "{text}"
-            );
         }
+    }
+    // A borrow ends with its call, so it cannot be a part of anything.
+    for (function, message) in [
+        (
+            "f: func(x: option<borrow<r>>);",
+            "a.wit:4:9: error[SHK-B001]: unsupported WIT import a:b/i#f: parameter 'x' contains a borrowed 'r' inside another type; a borrow can only be a parameter\n",
+        ),
+        (
+            "f: func() -> borrow<r>;",
+            "a.wit:4:1: error[SHK-B001]: invalid WIT: failed to update function `f`: function returns a type which contains a `borrow<T>`",
+        ),
+    ] {
+        let wit = format!(
+            "package a:b; interface i {{ {types}\n\n{function}\n}}\nworld w {{ import i; export run: func(); }}"
+        );
+        write(dir.path(), &[("a.wit", &wit)]);
+        let text = failure(dir.path(), &["--wit", "a.wit"]);
+        assert!(text.starts_with(message), "{text}");
     }
 }
 

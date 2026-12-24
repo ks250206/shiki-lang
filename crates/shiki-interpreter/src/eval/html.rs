@@ -129,7 +129,9 @@ async fn main() effects { Async, Console } {
         };
         let stop = Arc::new(OnceLock::new());
         let mut control = Control::default();
-        control.groups.push((stop.clone(), 2));
+        control
+            .groups
+            .push(crate::host::Scope::new(stop.clone(), 2));
         let span = Span::default();
         let args = [text("{}"), Value::array(vec![text("<")], span).unwrap()];
         assert_eq!(

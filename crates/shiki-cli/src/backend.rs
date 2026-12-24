@@ -548,7 +548,8 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
 }
 
 /// What `refuse` in compiler/main.shiki wrote. The place is in the snapshot,
-/// and the code must survive: SHK-B006 is final, SHK-B001 is not.
+/// and the code must survive: SHK-B006 and WIT resource checks (SHK-E001,
+/// SHK-T011, SHK-T013, SHK-T016) are final, SHK-B001 is not.
 fn emitter_error(stderr: &str) -> Option<Diagnostic> {
     let (position, rest) = stderr.split_once(": error[")?;
     let (code, message) = rest.split_once("]: ")?;
@@ -617,6 +618,19 @@ fn emitter_failures_keep_their_position() {
         end: 14,
     };
     assert_eq!((d.code, d.span, &*d.message), ("SHK-B006", at, "no tensor"));
+    let d2 = emitter_error("0:1:4: error[SHK-T016]: no borrow\n").unwrap();
+    assert_eq!(
+        (d2.code, d2.span, &*d2.message),
+        (
+            "SHK-T016",
+            Span {
+                file: 0,
+                start: 1,
+                end: 4,
+            },
+            "no borrow",
+        )
+    );
     for text in [
         "",
         "stack overflow in emitter",

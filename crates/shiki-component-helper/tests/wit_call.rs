@@ -986,3 +986,981 @@ fn selection_and_location() {
     refused(shapes().set("engine", "v8"), "unknown variant `v8`");
     refused(shapes().set("fuel", 0), "expected 'fuel'");
 }
+
+const DESK: &str = "acme:desk/desk@1.0.0";
+
+/// A component with two resources. The names are those of its interface.
+pub fn desk(names: &[&str]) -> Project {
+    let wit = include_str!("fixtures/desk.wit");
+    let bytes = component(include_str!("fixtures/desk.shiki"), wit);
+    let names: Vec<_> = names.iter().map(|n| format!("{DESK}#{n}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    Project::new(wit, "acme:desk/app@1.0.0", &bytes, &names)
+        .set("max_sessions", 2)
+        .set("max_resources", 4)
+}
+
+const ITEMS: [&str; 4] = [
+    "[constructor]log",
+    "[method]log.text",
+    "[constructor]item",
+    "[method]item.name",
+];
+
+/// Runs `body` as a function that can use `?`, and prints its result.
+#[track_caller]
+fn session(project: &Project, body: &str) -> String {
+    session_with(project, "", body)
+}
+
+#[track_caller]
+fn session_with(project: &Project, items: &str, body: &str) -> String {
+    let effects = "Async, Clock, Unsafe, Console";
+    let items = format!(
+        "{items}\nasync fn body() -> Result[Unit, String] effects {{ {effects} }} {{\n{body}\n  Ok(())\n}}\n"
+    );
+    let main =
+        "match await body() { Ok(_) => println(\"done\"), Err(e) => println(\"failed: \" + e) }";
+    let out = project.run_with(&items, main);
+    println!("{out}");
+    out
+}
+
+/// State, `own`, `borrow` and drops through the generated bindings.
+#[test]
+fn a_session_keeps_state_and_resources() {
+    let more = [
+        "[method]item.count",
+        "[static]item.join",
+        "find",
+        "pair",
+        "many",
+        "finish",
+        "maybe",
+        "both",
+        "same",
+        "twice",
+    ];
+    let project = desk(&[&ITEMS[..], &more[..]].concat());
+    let out = session(
+        &project,
+        r#"  let s = (await api.session_open())?
+  let h = s.handle
+  println(await api.desk_twice(h, 21))
+  let log = (await api.desk_log_new(h))?
+  let l = log.handle
+  let a = (await api.desk_item_new(h, l, "a"))?
+  println(await api.desk_item_count(h, a.handle, 3))
+  println(await api.desk_item_count(h, a.handle, 4))
+  println(await api.desk_same(h, a.handle, a.handle))
+  let stale = a.handle
+  (await api.desk_item_drop(h, a))?
+  println(await api.desk_item_name(h, stale))
+  println(await api.desk_log_text(h, l))
+  let (x, n, y) = (await api.desk_pair(h, l, "x", "y"))?
+  println(n)
+  println(await api.desk_item_count(h, y.handle, 30))
+  let stale = y.handle
+  println(await api.desk_both(h, x.handle, y))
+  println(await api.desk_item_name(h, stale))
+  let y = match (await api.desk_find(h, l, "y2"))? { Ok(y) => y, Err(e) => return Err(e) }
+  println(await api.desk_item_name(h, stale))
+  let joined = (await api.desk_item_join(h, x, y.handle))?
+  println(await api.desk_item_name(h, joined.handle))
+  println(await api.desk_finish(h, joined))
+  println(match (await api.desk_find(h, l, ""))? { Ok(_) => "found", Err(e) => e })
+  println(match (await api.desk_many(h, l, 0))? { Some(_) => "some", None => "none" })
+  println(await api.desk_maybe(h, (await api.desk_many(h, l, 1))?))
+  println(await api.desk_maybe(h, None))
+  println(await api.desk_log_text(h, l))
+  println(await api.session_close(s))
+  println(await api.desk_twice(h, 21))"#,
+    );
+    let gone = "Err(\"WIT resource was dropped or transferred\")";
+    assert_eq!(
+        out,
+        format!(
+            "Ok(42)\nOk(3)\nOk(7)\nOk(9)\n{gone}\nOk(\"-a\")\n7\nOk(30)\nOk(32)\n{gone}\n{gone}\n\
+             Ok(\"x\")\nOk(\"x\")\nno name\nnone\nOk(1)\nOk(-1)\nOk(\"-a-y-x-many\")\nOk(())\n\
+             Err(\"WIT session is closed\")\ndone\n"
+        )
+    );
+}
+
+/// The handles of the generated bindings are private, so these types have the
+/// same names and forge what no binding would pass.
+const FORGE: &str = r#"struct SessionRef { session: Int }
+struct ItemRef { session: Int, kind: Int, id: Int }
+struct LogRef { session: Int, kind: Int, id: Int }
+async fn open() -> Result[SessionRef, String] effects { Async, Unsafe } {
+  await Wit.call("acme:desk/app@1.0.0", "[session-open]")
+}
+async fn close(s: SessionRef) -> Result[Unit, String] effects { Async, Unsafe } {
+  await Wit.call_unit("acme:desk/app@1.0.0", "[session-close]", s)
+}
+async fn log(s: SessionRef) -> Result[LogRef, String] effects { Async, Unsafe } {
+  await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#[constructor]log", s)
+}
+async fn text(s: SessionRef, l: LogRef) -> Result[String, String] effects { Async, Unsafe } {
+  await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#[method]log.text", s, l)
+}
+async fn item(s: SessionRef, l: LogRef, name: String) -> Result[ItemRef, String] effects { Async, Unsafe } {
+  await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#[constructor]item", s, l, name)
+}
+async fn name(s: SessionRef, i: ItemRef) -> Result[String, String] effects { Async, Unsafe } {
+  await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#[method]item.name", s, i)
+}
+async fn drop(s: SessionRef, i: ItemRef) -> Result[Unit, String] effects { Async, Unsafe } {
+  await Wit.call_unit("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#[resource-drop]item", s, i)
+}
+async fn both(s: SessionRef, a: ItemRef, b: ItemRef) -> Result[Int, String] effects { Async, Unsafe } {
+  await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#both", s, a, b)
+}
+"#;
+
+/// Every part of a handle is checked before the guest runs. The session stays
+/// as it was.
+#[test]
+fn stale_and_forged_handles_are_refused() {
+    let project = desk(&[&ITEMS[..], &["both", "twice"]].concat());
+    let out = session_with(
+        &project,
+        FORGE,
+        r#"  let s = (await open())?
+  let t = (await open())?
+  let l = (await log(s))?
+  let i = (await item(s, l, "i"))?
+  let next = 4294967296
+  // Another session, also with the right slot, generation and type.
+  println(await name(t, i))
+  let m = (await log(t))?
+  let j = (await item(t, m, "j"))?
+  println(j.id == i.id && j.kind == i.kind)
+  println(await name(t, i))
+  println(await name(s, j))
+  println(await name(s, ItemRef { session: t.session, ..i }))
+  // Generation, slot and type.
+  println(await name(s, ItemRef { id: i.id + next, ..i }))
+  println(await name(s, ItemRef { id: i.id - next, ..i }))
+  println(await name(s, ItemRef { id: i.id + 1, ..i }))
+  println(await name(s, ItemRef { id: -1, ..i }))
+  println(await name(s, ItemRef { kind: l.kind, ..i }))
+  println(await name(s, ItemRef { kind: -1, ..i }))
+  println(await name(s, ItemRef { kind: next, ..i }))
+  println(await name(s, ItemRef { session: l.session, kind: l.kind, id: l.id }))
+  println(await drop(s, ItemRef { session: l.session, kind: l.kind, id: l.id }))
+  // The same resource twice in one call.
+  println(await both(s, i, i))
+  println(await name(s, i))
+  // Dropped twice, and used after that and after the slot is used again.
+  println(await drop(s, i))
+  println(await drop(s, i))
+  println(await name(s, i))
+  let k = (await item(s, l, "k"))?
+  println(k.id - i.id == next)
+  println(await name(s, i))
+  println(await name(s, k))
+  println(await text(s, l))
+  // The session itself.
+  println(await name(SessionRef { session: s.session + next }, i))
+  println(await name(SessionRef { session: 0 }, i))
+  println(await close(SessionRef { session: s.session + next }))
+  println(await close(s))
+  println(await close(s))
+  let u = (await open())?
+  println(u.session - s.session == next)
+  println(await text(s, l))
+  println(await text(u, l))
+  println(await close(s))
+  println(await name(t, j))"#,
+    );
+    let e = |text: &str| format!("Err(\"{text}\")");
+    let other = e("WIT resource belongs to another session");
+    let invalid = e("invalid WIT resource");
+    let kind = e("WIT resource has another type");
+    let gone = e("WIT resource was dropped or transferred");
+    let closed = e("WIT session is closed");
+    let no_session = e("invalid WIT session");
+    let lent = e("WIT resource is borrowed by the same call");
+    let want = [
+        &other,
+        "true",
+        &other,
+        &other,
+        &other,
+        &invalid,
+        &invalid,
+        &invalid,
+        &invalid,
+        &kind,
+        &invalid,
+        &invalid,
+        &kind,
+        &kind,
+        &lent,
+        "Ok(\"i\")",
+        "Ok(())",
+        &gone,
+        &gone,
+        "true",
+        &gone,
+        "Ok(\"k\")",
+        "Ok(\"-i\")",
+        &no_session,
+        &no_session,
+        &no_session,
+        "Ok(())",
+        "Ok(())",
+        "true",
+        &closed,
+        &other,
+        "Ok(())",
+        "Ok(\"j\")",
+        "done",
+        "",
+    ];
+    assert_eq!(out.split('\n').collect::<Vec<_>>(), want);
+}
+
+/// A trap ends its session and no other, and no destructor runs after it.
+#[test]
+fn a_trap_closes_the_session() {
+    let project = desk(&[&ITEMS[..], &["crash", "twice"]].concat());
+    let trap = "Err(\"WIT guest trapped: wasm trap: wasm `unreachable` instruction executed\")";
+    let out = session(
+        &project,
+        r#"  let s = (await api.session_open())?
+  let t = (await api.session_open())?
+  let log = (await api.desk_log_new(s.handle))?
+  println(await api.desk_crash(s.handle))
+  println(await api.desk_log_text(s.handle, log.handle))
+  println(await api.desk_twice(t.handle, 4))
+  println(await api.session_close(s))
+  // Its place is free again.
+  let s = (await api.session_open())?
+  println(await api.desk_twice(s.handle, 5))
+  // The destructor of one item traps, so the log does not end.
+  let log = (await api.desk_log_new(s.handle))?
+  let bad = (await api.desk_item_new(s.handle, log.handle, "bad"))?
+  println(await api.session_close(s))
+  let log = (await api.desk_log_new(t.handle))?
+  let bad = (await api.desk_item_new(t.handle, log.handle, "bad"))?
+  println(await api.desk_item_drop(t.handle, bad))
+  println(await api.desk_twice(t.handle, 4))"#,
+    );
+    let closed = "Err(\"WIT session is closed\")";
+    let want = format!("{trap}\n{closed}\nOk(8)\nOk(())\nOk(10)\n{trap}\n{trap}\n{closed}\ndone\n");
+    assert_eq!(out, want);
+}
+
+/// `close` drops what is left, the newest first. The items of the component
+/// trap if their log ended before them.
+#[test]
+fn a_session_drops_its_resources_in_reverse_order() {
+    let project = desk(&ITEMS);
+    let out = session(
+        &project,
+        r#"  let s = (await api.session_open())?
+  let log = (await api.desk_log_new(s.handle))?
+  let a = (await api.desk_item_new(s.handle, log.handle, "a"))?
+  let b = (await api.desk_item_new(s.handle, log.handle, "b"))?
+  // The next item takes this place in the table, but it is still the newest.
+  (await api.desk_item_drop(s.handle, a))?
+  let c = (await api.desk_item_new(s.handle, log.handle, "c"))?
+  println(await api.session_close(s))
+  // In the order of the slots the log would end after its item here.
+  let s = (await api.session_open())?
+  let first = (await api.desk_log_new(s.handle))?
+  let second = (await api.desk_log_new(s.handle))?
+  (await api.desk_log_drop(s.handle, first))?
+  let item = (await api.desk_item_new(s.handle, second.handle, "d"))?
+  println(await api.session_close(s))
+  let s = (await api.session_open())?
+  let log = (await api.desk_log_new(s.handle))?
+  let item = (await api.desk_item_new(s.handle, log.handle, "e"))?
+  (await api.desk_log_drop(s.handle, log))?
+  println(await api.session_close(s))"#,
+    );
+    let trap = "Err(\"WIT guest trapped: wasm trap: wasm `unreachable` instruction executed\")";
+    assert_eq!(out, format!("Ok(())\nOk(())\n{trap}\ndone\n"));
+}
+
+#[test]
+fn the_policy_limits_sessions_and_resources() {
+    let open = r#"  let s = (await api.session_open())?
+  let log = (await api.desk_log_new(s.handle))?
+  println("a log")
+  let item = (await api.desk_item_new(s.handle, log.handle, "a"))?"#;
+    let denied = "failed: permission denied: Wit.call session\n";
+    let mut project = desk(&[&ITEMS[..], &["twice"]].concat());
+    let full =
+        |n: usize| format!("failed: WIT session has no room for another resource (limit {n})\n");
+    for (sessions, resources, want) in [
+        (Value::Null, 4.into(), denied.to_owned()),
+        (0.into(), 4.into(), denied.to_owned()),
+        (1.into(), Value::Null, denied.to_owned()),
+        (1.into(), 0.into(), denied.to_owned()),
+        (1.into(), 1.into(), format!("a log\n{}", full(1))),
+        (1.into(), 2.into(), "a log\ndone\n".to_owned()),
+    ] {
+        project = project
+            .set("max_sessions", sessions)
+            .set("max_resources", resources);
+        assert_eq!(session(&project, open), want);
+    }
+    // The refused resource has ended, and the session goes on.
+    let out = session(
+        &project,
+        r#"  let s = (await api.session_open())?
+  println(match await api.session_open() { Ok(_) => "opened", Err(e) => e })
+  let log = (await api.desk_log_new(s.handle))?
+  let a = (await api.desk_item_new(s.handle, log.handle, "a"))?
+  println(match await api.desk_item_new(s.handle, log.handle, "b") { Ok(_) => "new", Err(e) => e })
+  println(await api.desk_log_text(s.handle, log.handle))
+  (await api.desk_item_drop(s.handle, a))?
+  let c = (await api.desk_item_new(s.handle, log.handle, "c"))?
+  println(await api.desk_item_name(s.handle, c.handle))"#,
+    );
+    assert_eq!(
+        out,
+        "too many WIT sessions are open (limit 1)\n\
+         WIT session has no room for another resource (limit 2)\n\
+         Ok(\"-b\")\nOk(\"c\")\ndone\n"
+    );
+    // Without a session there is no place for a resource.
+    let out = session_with(
+        &project,
+        FORGE,
+        r#"  let i = ItemRef { session: 1, kind: 0, id: 1 }
+  let r: Result[String, String] = await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#[method]item.name", i)
+  println(r)
+  let r: Result[Int, String] = await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#twice", 4)
+  println(r)
+  let s = (await open())?
+  let r: Result[Int, String] = await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#spin", s, 4)
+  println(r)
+  let r: Result[Int, String] = await Wit.call("acme:desk/app@1.0.0", "acme:desk/desk@1.0.0#twice", s, true)
+  println(r)
+  println(await Wit.call_unit("acme:desk/app@1.0.0", "[session-open]"))
+  println(await Wit.call_unit("acme:desk/app@1.0.0", "[session-close]", 4))"#,
+    );
+    let mismatch = "Err(\"WIT type mismatch\")\n";
+    assert_eq!(
+        out,
+        format!(
+            "Err(\"WIT function '{DESK}#[method]item.name' needs a session\")\nOk(8)\n\
+             Err(\"permission denied: Wit.call\")\n{mismatch}{mismatch}{mismatch}done\n"
+        )
+    );
+}
+
+#[test]
+fn a_session_serves_one_call_at_a_time() {
+    let project = desk(&["spin", "twice"]).set("fuel", 100_000_000_000u64);
+    let out = session_with(
+        &project,
+        "async fn later(h: api.SessionRef) -> Result[Int, String] effects { Async, Clock, Unsafe } {
+  await Task.sleep(200)
+  await api.desk_twice(h, 4)
+}",
+        r#"  let s = (await api.session_open())?
+  let (a, b) = await Task.zip(api.desk_spin(s.handle, 600000000), later(s.handle))
+  println(a)
+  println(b)
+  println(await api.desk_twice(s.handle, 4))
+  println(await api.session_close(s))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(600000000)\nErr(\"WIT session is busy with another call\")\nOk(8)\nOk(())\ndone\n"
+    );
+}
+
+/// Only one session is allowed, so a second one shows that the first ended.
+#[test]
+fn a_cancellation_closes_the_session() {
+    let project = desk(&[&ITEMS[..], &["spin", "twice"]].concat())
+        .set("fuel", 100_000_000_000u64)
+        .set("max_sessions", 1);
+    let items = r#"async fn hold(spin: Bool) -> Result[Int, String] effects { Async, Clock, Unsafe } {
+  let s = (await api.session_open())?
+  let log = (await api.desk_log_new(s.handle))?
+  if spin { return await api.desk_spin(s.handle, 9000000000000) }
+  await Task.sleep(10000)
+  await api.session_close(s)
+  Ok(0)
+}
+async fn soon() -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(300)
+  Ok(1)
+}
+async fn next() -> Result[Int, String] effects { Async, Clock, Unsafe } {
+  await Task.sleep(600)
+  let s = (await api.session_open())?
+  let n = (await api.desk_twice(s.handle, 4))?
+  (await api.session_close(s))?
+  Ok(n)
+}
+async fn give() -> Result[api.Session, String] effects { Async, Clock, Unsafe } { await api.session_open() }
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await Task.timeout(300, hold(false)))
+  println(await next())
+  println(await Task.timeout(300, hold(true)))
+  println(await next())
+  println(await Task.select(soon(), hold(false)))
+  println(await next())
+  // The scope that opened this one ended with a value.
+  let s = match await Task.timeout(300, give()) { Ok(s) => s?, Err(e) => return Err(e) }
+  await Task.sleep(600)
+  println(await api.desk_twice(s.handle, 5))"#,
+    );
+    assert_eq!(
+        out,
+        "Err(\"timeout\")\nOk(8)\nErr(\"timeout\")\nOk(8)\n(0, Ok(1))\nOk(8)\nOk(10)\ndone\n"
+    );
+}
+
+/// Only one session is allowed, so each new one shows that the owner of the
+/// last one has ended.
+#[test]
+fn a_session_ends_with_the_scope_of_its_owner() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"async fn plain(n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, n)
+}
+async fn leave(how: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  let n = (await api.desk_twice(s.handle, how))?
+  if how == 1 { return Err("early") }
+  if how == 2 { return Ok(n) }
+  if how == 3 {
+    let failed: Result[Int, String] = Err("question")
+    let _ = failed?
+  }
+  Err("end")
+}
+fn eat(s: api.Session) -> Int { 7 }
+async fn eat_later(s: api.Session, n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  await api.desk_twice(s.handle, n)
+}
+fn some(yes: Bool, s: api.Session) -> Option[api.Session] { if yes { Some(s) } else { None } }
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await plain(1))
+  for how in 1..=4 { println(await leave(how)) }
+  let s = (await api.session_open())?
+  println(eat(s))
+  let s = (await api.session_open())?
+  println(await eat_later(s, 5))
+  let s = (await api.session_open())?
+  println(match some(false, s) { Some(_) => "some", None => "none" })
+  let s = (await api.session_open())?
+  println(match some(true, s) { Some(t) => eat(t), None => 0 })
+  println(match await api.session_open() { Ok(_) => "opened", Err(e) => e })
+  let _ = (await api.session_open())?
+  println(await api.desk_twice((await api.session_open())?.handle, 6))
+  println({
+    let s = (await api.session_open())?
+    await api.desk_twice(s.handle, 7)
+  })
+  for i in 0..<4 {
+    let s = (await api.session_open())?
+    if i == 1 { continue }
+    if i == 2 { break }
+    println(await api.desk_twice(s.handle, i))
+  }
+  let end = fn(s: api.Session) -> Int { 8 }
+  println(end((await api.session_open())?))
+  let mut s = (await api.session_open())?
+  for i in 0..<2 {
+    println(eat(s))
+    s = (await api.session_open())?
+  }
+  println(await api.desk_twice(s.handle, 9))
+  let _ = s
+  println(await plain(10))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(2)\nErr(\"early\")\nOk(4)\nErr(\"question\")\nErr(\"end\")\n7\nOk(10)\nnone\n7\n\
+         opened\nOk(12)\nOk(14)\nOk(0)\n8\n7\n7\nOk(18)\nOk(20)\ndone\n"
+    );
+}
+
+/// A session that moved is still open where it is now.
+#[test]
+fn a_session_outlives_the_scopes_that_it_leaves() {
+    let project = desk(&["twice"]);
+    let items = r#"affine struct Pair { a: api.Session, b: api.Session, n: Int }
+async fn give(n: Int) -> Result[api.Session, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  let _ = (await api.desk_twice(s.handle, n))?
+  if n == 1 { return Ok(s) }
+  Ok(s)
+}
+fn pass(s: api.Session) -> api.Session { s }
+async fn pair() -> Result[Pair, String] effects { Async, Unsafe } {
+  let a = (await give(1))?
+  let b = (await give(2))?
+  Ok(Pair { a: a, b: b, n: 3 })
+}
+// How many more sessions can be open.
+async fn room() -> Int effects { Async, Unsafe } {
+  let a = await api.session_open()
+  let b = await api.session_open()
+  if a.is_err() { return 0 }
+  if b.is_err() { 1 } else { 2 }
+}
+async fn moved() -> Result[Unit, String] effects { Async, Clock, Unsafe, Console } {
+  let s = pass((await give(1))?)
+  println(await api.desk_twice(s.handle, 1))
+  let t = if await room() == 1 { s } else { return Err("room") }
+  // A new variable hides `t`, which still owns its session.
+  let h = t.handle
+  let t = 3
+  println(await api.desk_twice(h, t))
+  {
+    let u = (await give(2))?
+    println(await room())
+  }
+  println(await room())
+  Ok(())
+}
+async fn parts() -> Result[Unit, String] effects { Async, Clock, Unsafe, Console } {
+  // Reading one part ends the rest of the pair.
+  let p = (await pair())?
+  println(p.n)
+  println(await room())
+  println(await api.desk_twice(p.b.handle, 3))
+  println(await room())
+  let p = (await pair())?
+  let a = p.a
+  println(await room())
+  println(await api.desk_twice(a.handle, 4))
+  Ok(())
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  (await moved())?
+  println(await room())
+  (await parts())?
+  println(await room())
+  let x = (await Task.timeout(5000, give(1)))?
+  println(await room())
+  println(await api.desk_twice(x?.handle, 6))
+  println(await room())"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(2)\nOk(6)\n0\n1\n2\n3\n0\nOk(6)\n2\n1\nOk(8)\n2\n1\nOk(12)\n2\ndone\n"
+    );
+}
+
+/// Taking a field that can own a session takes its record apart, even if the
+/// field has no session now. The type decides, and not the value.
+#[test]
+fn an_empty_field_still_moves_its_owner() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"affine struct Pair { primary: Option[api.Session], fallback: api.Session }
+affine struct Good { primary: Result[api.Session, String], fallback: api.Session }
+affine struct Bad { primary: Result[Int, api.Session], fallback: api.Session }
+affine struct Outer { inner: Pair, n: Int }
+affine struct Box[T] { value: T, fallback: api.Session }
+affine enum Slot { Full(api.Session), Empty }
+affine struct Slots { slot: Slot, fallback: api.Session }
+affine struct Lock { id: Int }
+affine struct Locked { lock: Lock, n: Int, fallback: api.Session }
+async fn pair() -> Result[Pair, String] effects { Async, Unsafe } {
+  Ok(Pair { primary: None, fallback: (await api.session_open())? })
+}
+async fn next() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, 1)
+}
+async fn option() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Pair { primary: None, fallback: (await api.session_open())? }
+  let selected = p.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 2)
+}
+async fn error() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Good { primary: Err("none"), fallback: (await api.session_open())? }
+  let selected = p.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 3)
+}
+async fn value() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Bad { primary: Ok(4), fallback: (await api.session_open())? }
+  let selected = p.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, match selected { Ok(n) => n, Err(_) => 0 })
+}
+async fn matched() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = (await pair())?
+  match p.primary {
+    Some(_) => Ok(0),
+    None => {
+      let next = (await api.session_open())?
+      await api.desk_twice(next.handle, 5)
+    },
+  }
+}
+async fn tuple() -> Result[Int, String] effects { Async, Unsafe } {
+  let none: Option[api.Session] = None
+  let p = (none, (await api.session_open())?)
+  let selected = p.0
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 6)
+}
+async fn nested() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Outer { inner: (await pair())?, n: 1 }
+  let selected = p.inner.primary
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 7)
+}
+async fn generic() -> Result[Int, String] effects { Async, Unsafe } {
+  let none: Option[api.Session] = None
+  let p = Box { value: none, fallback: (await api.session_open())? }
+  let selected = p.value
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 8)
+}
+async fn variant() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Slots { slot: Slot.Empty, fallback: (await api.session_open())? }
+  let selected = p.slot
+  let next = (await api.session_open())?
+  await api.desk_twice(next.handle, 9)
+}
+fn is_empty(s: Option[api.Session]) -> Bool { match s { Some(_) => false, None => true } }
+// The rest of a value without a name ends before the next operand.
+async fn unnamed() -> Result[(Bool, Result[Int, String]), String] effects { Async, Unsafe } {
+  Ok((is_empty((await pair())?.primary), await next()))
+}
+// None of these fields can own a session, so the record keeps its own.
+async fn kept() -> Result[Int, String] effects { Async, Unsafe, Console } {
+  let p = Locked { lock: Lock { id: 1 }, n: 10, fallback: (await api.session_open())? }
+  let n = p.n
+  println((await api.session_open()).is_err())
+  let handle = p.fallback.handle
+  await api.desk_twice(handle, n)
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await option())
+  println(await error())
+  println(await value())
+  println(await matched())
+  println(await tuple())
+  println(await nested())
+  println(await generic())
+  println(await variant())
+  println(await unnamed())
+  println(await kept())
+  println(await next())"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(4)\nOk(6)\nOk(8)\nOk(10)\nOk(12)\nOk(14)\nOk(16)\nOk(18)\n\
+         Ok((true, Ok(2)))\ntrue\nOk(20)\nOk(2)\ndone\n"
+    );
+}
+
+/// An owner without a name lives as long as what borrows from it: a call, or
+/// the scope of the variable that has the handle.
+#[test]
+fn an_unnamed_owner_ends_with_its_borrow() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"affine struct Both { handle: api.SessionRef, session: api.Session }
+async fn both() -> Result[Both, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  Ok(Both { handle: s.handle, session: s })
+}
+async fn next(n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+  await api.desk_twice((await api.session_open())?.handle, n)
+}
+async fn calls() -> Result[(Result[Int, String], Result[Int, String]), String] effects { Async, Unsafe } {
+  Ok((await api.desk_twice((await api.session_open())?.handle, 1), await next(2)))
+}
+async fn bound() -> Result[Int, String] effects { Async, Unsafe, Console } {
+  {
+    let h = (await api.session_open())?.handle
+    println((await api.session_open()).is_err())
+    println(await api.desk_twice(h, 3))
+  }
+  {
+    let h = (await both())?.handle
+    let h2 = h
+    println((await api.session_open()).is_err())
+    println(await api.desk_twice(h2, 4))
+  }
+  await next(5)
+}
+async fn cleanup() -> Result[Int, String] effects { Async, Unsafe, Console } {
+  for i in 0..<2 {
+    defer { println("end") }
+    let h = (await api.session_open())?.handle
+    println(await api.desk_twice(h, i))
+    if i == 1 { return await api.desk_twice(h, 6) }
+  }
+  Ok(0)
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await calls())
+  println(await bound())
+  println(await cleanup())
+  println(await next(7))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok((Ok(2), Ok(4)))\ntrue\nOk(6)\ntrue\nOk(8)\nOk(10)\n\
+         Ok(0)\nend\nOk(2)\nend\nOk(12)\nOk(14)\ndone\n"
+    );
+}
+
+/// The same field of a generic function is a handle in one call and a number
+/// in another. Only the handle keeps the session of its record.
+#[test]
+fn a_generic_field_read_belongs_to_its_call() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"affine struct Wrap[T] { value: T, session: api.Session }
+affine struct Outer[T] { inner: Wrap[T], n: Int }
+affine struct Pair[T] { primary: Option[T], fallback: api.Session }
+affine struct Nest[T] { inner: Option[Wrap[T]], fallback: api.Session }
+async fn through[T](p: Outer[T], body: async fn(T) -> Result[Int, String] effects { Async, Unsafe }) -> Result[Int, String] effects { Async, Unsafe } {
+  let result = await body(p.inner.value)
+  // The session has ended with the call at the latest.
+  let next = (await api.session_open())?
+  result
+}
+async fn again[T](p: Wrap[T]) -> Bool effects { Async, Unsafe } {
+  let _ = p.value
+  (await api.session_open()).is_err()
+}
+async fn primary[T](p: Pair[T]) -> Bool effects { Async, Unsafe } {
+  let _ = p.primary
+  (await api.session_open()).is_err()
+}
+// This field can own a session for every `T`, so it moves.
+async fn nested[T](p: Nest[T]) -> Bool effects { Async, Unsafe } {
+  let _ = p.inner
+  (await api.session_open()).is_err()
+}
+async fn number() -> Result[Int, String] effects { Async, Unsafe } {
+  let p = Outer { inner: Wrap { value: 1, session: (await api.session_open())? }, n: 0 }
+  // A number needs no session, so this one can open its own.
+  await through(p, async fn(n: Int) -> Result[Int, String] effects { Async, Unsafe } {
+    let s = (await api.session_open())?
+    await api.desk_twice(s.handle, n)
+  })
+}
+async fn handle() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  let p = Outer { inner: Wrap { value: s.handle, session: s }, n: 0 }
+  await through(p, async fn(h: api.SessionRef) -> Result[Int, String] effects { Async, Unsafe } {
+    await api.desk_twice(h, 2)
+  })
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  for _ in 0..<2 {
+    println(await number())
+    println(await handle())
+  }
+  println(await again(Wrap { value: 1, session: (await api.session_open())? }))
+  let s = (await api.session_open())?
+  println(await again(Wrap { value: s.handle, session: s }))
+  let none: Option[Int] = None
+  println(await primary(Pair { primary: none, fallback: (await api.session_open())? }))
+  let none: Option[Wrap[Int]] = None
+  println(await nested(Nest { inner: none, fallback: (await api.session_open())? }))"#,
+    );
+    assert_eq!(
+        out,
+        "Ok(2)\nOk(4)\nOk(2)\nOk(4)\ntrue\ntrue\ntrue\nfalse\ndone\n"
+    );
+}
+
+/// No type parameter of a function stands for an owner, so a field with such
+/// a type never owns a session. The number is accepted, and then the session
+/// is not.
+#[test]
+fn a_generic_function_takes_no_session() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = "import api
+affine struct Wrap[T] { value: T }
+affine struct Pair[T] { primary: Option[T], fallback: api.Session }
+async fn reopen[T](p: Wrap[T]) -> Result[Unit, String] effects { Async, Unsafe } {
+  let _ = p.value
+  let next = (await api.session_open())?
+  Ok(())
+}
+async fn empty[T](p: Pair[T]) -> Result[Unit, String] effects { Async, Unsafe } {
+  let _ = p.primary
+  let next = (await api.session_open())?
+  Ok(())
+}
+async fn body() -> Result[Unit, String] effects { Async, Unsafe } {
+  (await reopen(Wrap { value: 1 }))?
+  LAST
+}
+async fn main() effects { Async, Unsafe, Console } { println(await body()) }
+";
+    let build = |last: &str| {
+        fs::write(project.path("main.shiki"), items.replace("LAST", last)).unwrap();
+        let mut commands = vec![project.shiki()];
+        commands[0].args(["check", "main.shiki"]);
+        if NATIVE {
+            commands.push(native_build(project.dir.path(), "main"));
+        }
+        commands.into_iter().map(|mut c| c.output().unwrap())
+    };
+    for out in build("Ok(())") {
+        assert!(out.status.success(), "{out:?}");
+    }
+    for last in [
+        "await reopen(Wrap { value: (await api.session_open())? })",
+        "await reopen[api.Session](Wrap { value: (await api.session_open())? })",
+        "let none: Option[api.Session] = None\n  \
+         await empty(Pair { primary: none, fallback: (await api.session_open())? })",
+    ] {
+        for out in build(last) {
+            let e = String::from_utf8_lossy(&out.stderr);
+            let reason = "generic function arguments must be copyable: api.Session is affine";
+            assert!(!out.status.success(), "{last}");
+            assert!(e.contains("SHK-T013") && e.contains(reason), "{e}");
+        }
+    }
+}
+
+/// A task that ends without its result, or before its first step, keeps no
+/// session.
+#[test]
+fn a_task_without_a_result_ends_its_sessions() {
+    let project = desk(&["twice", "spin"])
+        .set("fuel", 100_000_000_000u64)
+        .set("max_sessions", 1);
+    let items = r#"async fn wait(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(n)
+  Ok(n)
+}
+async fn hold(s: api.Session, n: Int) -> Result[Int, String] effects { Async, Clock, Unsafe } {
+  await Task.sleep(n)
+  await api.desk_twice(s.handle, n)
+}
+async fn both(s: api.Session, n: Result[Int, String]) -> Result[Int, String] effects { Async, Unsafe } {
+  await api.desk_twice(s.handle, n?)
+}
+async fn slow() -> Result[Int, String] effects { Async, Clock, Unsafe } {
+  await both((await api.session_open())?, await wait(5000))
+}
+async fn fails() -> Result[Int, String] effects { Async, Unsafe } { Err("failed") }
+async fn stop() -> Result[Int, String] effects { Async, Unsafe } {
+  await both((await api.session_open())?, Ok((await fails())?))
+}
+async fn next() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, 1)
+}
+async fn first() -> Result[Int, String] effects { Async, Clock, Unsafe } { Ok(0) }
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  println(await Task.timeout(300, slow()))
+  println(await next())
+  println(await stop())
+  println(await next())
+  let s = (await api.session_open())?
+  println(await Task.timeout(300, hold(s, 5000)))
+  println(await next())
+  let s = (await api.session_open())?
+  println(await Task.select(wait(100), hold(s, 5000)))
+  println(await next())
+  let s = (await api.session_open())?
+  println(await Task.select(first(), hold(s, 5000)))
+  println(await next())"#,
+    );
+    assert_eq!(
+        out,
+        "Err(\"timeout\")\nOk(2)\nErr(\"failed\")\nOk(2)\nErr(\"timeout\")\nOk(2)\n\
+         (0, Ok(100))\nOk(2)\n(0, Ok(0))\nOk(2)\ndone\n"
+    );
+}
+
+/// The time ends before, while and after the session opens. Nobody has the
+/// session that opens too late.
+#[test]
+fn a_late_session_is_closed() {
+    let project = desk(&["twice"]).set("max_sessions", 1);
+    let items = r#"async fn next() -> Result[Int, String] effects { Async, Unsafe } {
+  let s = (await api.session_open())?
+  await api.desk_twice(s.handle, 1)
+}
+"#;
+    let out = session_with(
+        &project,
+        items,
+        r#"  for i in 0..<16 {
+    let _ = await Task.timeout(i * 8, api.session_open())
+    println(await next())
+  }"#,
+    );
+    assert_eq!(out, "Ok(2)\n".repeat(16) + "done\n");
+}
+
+/// The end of the program closes what is open. The helper sees `close`, so
+/// the destructors run.
+#[test]
+fn the_end_of_the_program_closes_its_sessions() {
+    let (dir, helper) = rogue("trace");
+    let project = desk(&ITEMS).set("helper", helper.to_str().unwrap());
+    let out = session(
+        &project,
+        r#"  let s = (await api.session_open())?
+  let log = (await api.desk_log_new(s.handle))?"#,
+    );
+    assert_eq!(out, "done\n");
+    let want = [
+        "start", "hello", "ok", "load", "ok", "open", "ok", "enter", "ok", "close", "ok",
+    ];
+    assert_eq!(traced(&dir), want);
+}
+
+#[test]
+fn with_session_closes_on_every_way_out() {
+    let project = desk(&[&ITEMS[..], &["crash"]].concat()).set("max_sessions", 1);
+    let items = r#"async fn use(how: Int) -> Result[String, String] effects { Async, Unsafe } {
+  await api.with_session(async fn(s: api.SessionRef) -> Result[String, String] effects { Async, Unsafe } {
+    let log = (await api.desk_log_new(s))?
+    let i = (await api.desk_item_new(s, log.handle, if how == 1 { "bad" } else { "i" }))?
+    if how == 2 { return Err("early") }
+    if how == 3 { (await api.desk_crash(s))? }
+    await api.desk_item_name(s, i.handle)
+  })
+}
+"#;
+    let items = items.replace("fn use(", "fn work(");
+    let out = session_with(
+        &project,
+        &items,
+        "  for how in 0..<4 { println(await work(how)) }\n  println(await work(0))",
+    );
+    let trap = "Err(\"WIT guest trapped: wasm trap: wasm `unreachable` instruction executed\")";
+    let want = format!("Ok(\"i\")\n{trap}\nErr(\"early\")\n{trap}\nOk(\"i\")\ndone\n");
+    assert_eq!(out, want);
+}

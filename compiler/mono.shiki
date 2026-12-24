@@ -186,9 +186,17 @@ pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span
   if rows.len() != f.params.len() {
     return Err(hir.reject(at, "open effect instance"))
   }
-  // The fixed labels on a callback are discharged by the callee. Only
-  // additional labels instantiate the common tail (see infer.apply).
+  shapes.row(p.table, types.Row { labels: labels(f, rows), callback: f.asynchronous, ..types.pure() }, at)
+}
+
+// The effects of an instance in the source language. The fixed labels on a
+// callback are discharged by the callee. Only additional labels instantiate
+// the common tail (see infer.apply).
+pub fn labels(f: resolve.FnSig, rows: Array[types.Row]) -> Array[String] {
   let mut labels = f.row.labels
+  if f.row.tail.is_none() || rows.len() != f.params.len() {
+    return labels
+  }
   for (i, t) in f.params.iter().enumerate() {
     if let Ty.TyFn(_, _, limit) = t {
       if limit.tail == f.row.tail {
@@ -198,5 +206,5 @@ pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span
       }
     }
   }
-  shapes.row(p.table, types.Row { labels, callback: f.asynchronous, ..types.pure() }, at)
+  labels
 }

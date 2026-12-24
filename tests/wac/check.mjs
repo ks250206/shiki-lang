@@ -1,10 +1,10 @@
-// Reference check of #678: calls a composed component that jco transpiled.
+// Reference check of #678 and #679: calls a composed component that jco transpiled.
 //   node check.mjs <direction> <composed.js>
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 
 const [direction, file] = process.argv.slice(2);
-const { report, audit } = await import(pathToFileURL(file));
+const { report, audit, teller, census } = await import(pathToFileURL(file));
 
 const flags = (...on) =>
   Object.fromEntries(["red", "green", "blue", "infrared"].map((k) => [k, on.includes(k)]));
@@ -34,6 +34,8 @@ const moon = {
 };
 const empty = { label: "[]", total: 0n, peak: undefined, on: flags() };
 const summarize = (tag, val) => report.summarize(val === undefined ? { tag } : { tag, val });
+
+const outcome = (value, ...events) => ({ value, live: 0, events });
 
 // The same calls and results as in run.py.
 const checks = {
@@ -83,6 +85,39 @@ const checks = {
     ],
     [() => audit.verify(), 6],
     [() => audit.repeat(2000), 8589932740000n],
+  ],
+  "rust-resource": [
+    [
+      () => teller.run("early", 0n),
+      outcome(1n, "new a", "new b", "drop b 0", "new b", "drop b 0", "new c", "new d", "drop c 0",
+        "new unused", "drop unused 0", "drop d 1", "drop a 0"),
+    ],
+    [
+      () => teller.run("early", 2n),
+      outcome(3n, "new a", "new b", "drop b 0", "new b", "drop b 1", "drop a 3"),
+    ],
+    [
+      () => teller.run("tried", 3n),
+      outcome(3n, "new first", "new second", "close", "drop first 0", "drop second 3"),
+    ],
+    [() => teller.run("tried", 0n), outcome(-7n, "new first", "drop first 0")],
+    [
+      () => teller.run("ordered", 7n),
+      outcome(7n, "new a", "new b", "new c", "drop c 0", "drop b 7", "drop a 107"),
+    ],
+    [
+      () => teller.run("moved", 5n),
+      outcome(16n, "new 炉🌙", "new b", "drop b 10", "drop 炉🌙 16"),
+    ],
+    [() => teller.run("rounds", 3000n), outcome(4498500n)],
+  ],
+  "shiki-resource": [
+    [
+      () => census.tour(),
+      ["add 15 20", "total 17", "same 40", "join 17", "split 7 10", "refused only a part", "finish 10",
+        "drop below zero 月🌙", "drop north", "drop north'", "late 2"],
+    ],
+    [() => census.churn(3000), 45015001n],
   ],
 };
 

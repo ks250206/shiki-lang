@@ -683,6 +683,7 @@ impl Notebook {
                     numeric_cache: Default::default(),
                     constants: Default::default(),
                     resolved: Default::default(),
+                    owners: Default::default(),
                     envs: Vec::new(),
                     fuel: None,
                     call_stack: Vec::new(),

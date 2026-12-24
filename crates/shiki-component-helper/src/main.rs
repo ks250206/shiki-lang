@@ -1,7 +1,7 @@
 //! The helper process. `shiki` starts it. Requests arrive on stdin and
 //! replies leave on stdout, as `wire` describes.
 use shiki_component_helper::{
-    Call, ENGINE, Failure, Options, Runtime, process,
+    Bounds, Call, ENGINE, Failure, Options, Runtime, Session, process,
     wasmtime::component::Component,
     wire::{self, PROTOCOL},
 };
@@ -44,6 +44,51 @@ struct Loaded {
     exports: Vec<String>,
 }
 
+/// With the exports that the policy grants.
+struct Open {
+    session: Session,
+    exports: Vec<String>,
+}
+
+/// The components, the session and the number of the last call.
+#[derive(Default)]
+struct Served {
+    loaded: HashMap<u64, Loaded>,
+    open: Option<Open>,
+    last: u64,
+}
+
+impl Served {
+    /// The fields `at..at + 3`: call, fuel and time.
+    fn bounds(&mut self, f: &[Vec<u8>], at: usize) -> Result<Bounds, Failure> {
+        let call = number(f.get(at))?;
+        // Early and late cancellations are told apart by this order.
+        if call <= self.last {
+            return Err(protocol("call numbers must increase"));
+        }
+        self.last = call;
+        Ok(Bounds {
+            number: call,
+            fuel: number(f.get(at + 1))?,
+            timeout: Duration::from_micros(number(f.get(at + 2))?),
+        })
+    }
+
+    fn component(&self, field: Option<&Vec<u8>>) -> Result<&Loaded, Failure> {
+        self.loaded
+            .get(&number(field)?)
+            .ok_or_else(|| protocol("unknown component"))
+    }
+}
+
+fn granted(exports: &[String], export: &str) -> Result<(), Failure> {
+    if exports.iter().any(|e| e == export) {
+        Ok(())
+    } else {
+        Err(Failure::new("denied", "permission denied: Wit.call"))
+    }
+}
+
 fn serve() {
     // Where the system has a limit, there is no way to run without it. The
     // heap has one everywhere.
@@ -78,11 +123,10 @@ fn serve() {
             }
         }
     });
-    let mut loaded = HashMap::new();
-    let mut last = 0;
+    let mut served = Served::default();
     let mut out = io::stdout().lock();
     for f in requests {
-        let frame = match answer(&runtime, &mut loaded, &mut last, &f) {
+        let frame = match answer(&runtime, &mut served, &f) {
             Ok(fields) => {
                 let mut all: Vec<&[u8]> = vec![b"ok"];
                 all.extend(fields.iter().map(Vec::as_slice));
@@ -96,12 +140,7 @@ fn serve() {
     }
 }
 
-fn answer(
-    runtime: &Runtime,
-    loaded: &mut HashMap<u64, Loaded>,
-    last: &mut u64,
-    f: &[Vec<u8>],
-) -> Result<Vec<Vec<u8>>, Failure> {
+fn answer(runtime: &Runtime, served: &mut Served, f: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Failure> {
     match f.first().map(Vec::as_slice) {
         Some(b"hello") => Ok(vec![
             PROTOCOL.into(),
@@ -113,31 +152,60 @@ fn answer(
             let exports = text(f.get(2))?.lines().map(String::from).collect();
             let bytes = f.get(3).ok_or_else(|| protocol("missing component"))?;
             let component = runtime.compile(bytes)?;
-            loaded.insert(id, Loaded { component, exports });
+            served.loaded.insert(id, Loaded { component, exports });
             Ok(vec![])
         }
         Some(b"call") => {
-            let call = number(f.get(2))?;
-            // Early and late cancellations are told apart by this order.
-            if call <= *last {
-                return Err(protocol("call numbers must increase"));
-            }
-            *last = call;
-            let entry = loaded
-                .get(&number(f.get(1))?)
-                .ok_or_else(|| protocol("unknown component"))?;
+            let bounds = served.bounds(f, 2)?;
+            let entry = served.component(f.get(1))?;
             let export = text(f.get(5))?;
-            if !entry.exports.iter().any(|e| e == export) {
-                return Err(Failure::new("denied", "permission denied: Wit.call"));
-            }
+            granted(&entry.exports, export)?;
             let request = Call {
-                number: call,
+                number: bounds.number,
                 export,
                 args: f.get(6).ok_or_else(|| protocol("missing arguments"))?,
-                fuel: number(f.get(3))?,
-                timeout: Duration::from_micros(number(f.get(4))?),
+                fuel: bounds.fuel,
+                timeout: bounds.timeout,
             };
             Ok(vec![runtime.call(&entry.component, request).result?])
+        }
+        Some(b"open") => {
+            let bounds = served.bounds(f, 2)?;
+            if served.open.is_some() {
+                return Err(protocol("a session is open"));
+            }
+            let limit = u32::try_from(number(f.get(5))?).map_err(|_| protocol("limit"))?;
+            let entry = served.component(f.get(1))?;
+            let session = runtime.open(&entry.component, limit as usize, bounds)?;
+            let exports = entry.exports.clone();
+            served.open = Some(Open { session, exports });
+            Ok(vec![])
+        }
+        Some(b"enter") => {
+            let bounds = served.bounds(f, 1)?;
+            // Only an error that says so returns it to its place.
+            let mut open = served.open.take().ok_or_else(|| protocol("no session"))?;
+            let export = text(f.get(4))?;
+            // The owner of a resource can always drop it.
+            let function = export.rsplit('#').next().unwrap_or(export);
+            if !function.starts_with(wire::DROP) {
+                granted(&open.exports, export)?;
+            }
+            let args = f.get(5).ok_or_else(|| protocol("missing arguments"))?;
+            let result = runtime.enter(&mut open.session, export, args, bounds);
+            if result
+                .as_ref()
+                .map_or_else(|e| e.kind == wire::REFUSED, |_| true)
+            {
+                served.open = Some(open);
+            }
+            Ok(vec![result?])
+        }
+        Some(b"close") => {
+            let bounds = served.bounds(f, 1)?;
+            let open = served.open.take().ok_or_else(|| protocol("no session"))?;
+            runtime.close(open.session, bounds)?;
+            Ok(vec![])
         }
         _ => Err(protocol("unknown request")),
     }

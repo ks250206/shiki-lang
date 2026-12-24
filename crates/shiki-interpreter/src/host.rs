@@ -114,7 +114,7 @@ pub struct Policy {
     wit: Option<PathBuf>,
     wit_modules: std::collections::BTreeMap<String, wit::Grant>,
     #[serde(skip)]
-    wit_sessions: wit::Sessions,
+    pub(crate) wit_sessions: wit::Sessions,
 }
 
 #[derive(Clone, Default)]
@@ -130,7 +130,7 @@ pub(super) struct Control {
     pub coverage: Option<crate::testing::Probes>,
     pub ready: Arc<tokio::sync::Notify>,
     pub storage: Arc<std::sync::Mutex<sync::Graph>>,
-    pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,
+    pub groups: Vec<Scope>,
     pub deadlines: Vec<Deadline>,
     pub clock_depth: usize,
     pub cleaning: Option<Cleanup>,
@@ -139,6 +139,35 @@ pub(super) struct Control {
     /// Runnable-task accounting for deadlock detection and the policy's
     /// wait limit for Channel, Mutex, Semaphore and Task.sleep (ADR 0136).
     pub waits: Arc<Waits>,
+}
+
+/// A task group around the current task, or the wait for a server.
+#[derive(Clone)]
+pub(super) struct Scope {
+    pub stop: Arc<OnceLock<Instant>>,
+    pub width: usize,
+    /// The task ended with a value. A later stop is not meant for what it
+    /// returned.
+    pub left: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Scope {
+    pub fn new(stop: Arc<OnceLock<Instant>>, width: usize) -> Self {
+        Self {
+            stop,
+            width,
+            left: Arc::default(),
+        }
+    }
+
+    pub fn leave(&self) {
+        self.left.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn stopped(&self) -> Option<Instant> {
+        let left = self.left.load(std::sync::atomic::Ordering::Acquire);
+        self.stop.get().copied().filter(|_| !left)
+    }
 }
 
 /// Tasks that can still make progress (ADR 0136). Every worker thread of a
@@ -310,6 +339,11 @@ impl Deadline {
         }
     }
 
+    /// The scope ends with an error now, whether or not its task saw why.
+    pub fn end(&self) {
+        self.since.get_or_init(Instant::now);
+    }
+
     pub fn new(end: Instant) -> Self {
         Self {
             end: End::Real(end),
@@ -361,8 +395,8 @@ impl Control {
     pub fn worker_limit(&self) -> usize {
         self.groups
             .iter()
-            .fold(crate::check::MAX_TASKS, |remaining, (_, width)| {
-                remaining / width
+            .fold(crate::check::MAX_TASKS, |remaining, scope| {
+                remaining / scope.width
             })
     }
 
@@ -432,8 +466,8 @@ impl Control {
                 End::Virtual { .. } => since,
             })
         });
-        let groups = self.groups.iter().enumerate().filter_map(|(i, (stop, _))| {
-            let since = *stop.get()?;
+        let groups = self.groups.iter().enumerate().filter_map(|(i, scope)| {
+            let since = *scope.stop.get()?;
             if cleaning.is_some_and(|c| i < c.outer_groups) {
                 return (since.elapsed() >= GRACE).then(|| since + GRACE);
             }
@@ -441,6 +475,22 @@ impl Control {
         });
         deadlines.chain(groups).min()
     }
+
+    /// Tells from another thread that a scope around this task was cancelled.
+    /// A deadline counts only if it ended its scope, because the task can
+    /// leave the scope before that.
+    pub(super) fn watch(&self) -> Option<shiki_wit::Watch> {
+        if self.deadlines.is_empty() && self.groups.is_empty() {
+            return None;
+        }
+        let groups = self.groups.clone();
+        let ends: Vec<_> = self.deadlines.iter().map(|d| d.since.clone()).collect();
+        Some(Box::new(move || {
+            let ends = ends.iter().filter_map(|since| since.get().copied());
+            groups.iter().filter_map(Scope::stopped).chain(ends).min()
+        }))
+    }
+
     async fn interrupt(&self) {
         let limit = tokio::time::Instant::now() + self.host_timeout.unwrap_or(self.waits.limit);
         while !self.cancelled() && tokio::time::Instant::now() < limit {
@@ -556,6 +606,12 @@ fn with_closest(message: String) -> String {
 }
 
 impl Policy {
+    /// Whether `Wit.call` can reach a component.
+    #[inline(always)]
+    pub(crate) fn grants_components(&self) -> bool {
+        !self.wit_modules.is_empty()
+    }
+
     /// The host interpreter may run a WASI fallback without starting Wasmtime.
     pub fn wasi_defaults(mut self) -> Self {
         self.clock.get_or_insert(false);

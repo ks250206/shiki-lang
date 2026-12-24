@@ -41,8 +41,29 @@ pub enum Type {
     Other,
 }
 
-/// What is left of the 64 KiB, in canonical bytes without padding (ADR 0365).
-struct Budget(usize);
+/// What is left of the 64 KiB, in canonical bytes without padding (ADR 0365),
+/// and the session of the resources.
+struct Budget(usize, Option<i64>);
+
+/// The bytes of a session, which is a record of one `Int`. The name of the
+/// record is that of the caller.
+pub(super) const SESSION_BYTES: usize = 8;
+
+pub(super) fn is_session(ty: &Type) -> bool {
+    matches!(ty, Type::Record(_, fields) if matches!(&fields[..], [(name, Type::Int)] if name == "session"))
+}
+
+/// The session in front of other arguments.
+pub(super) fn session(ty: &Type, mut args: &[u8]) -> Option<i64> {
+    if !is_session(ty) {
+        return None;
+    }
+    wire::take(&mut args).map(i64::from_le_bytes)
+}
+
+/// The fields of a resource, each an `Int`: the session, the number of its
+/// type there, and its generation above its slot number.
+pub(super) const RESOURCE: [&str; 3] = ["session", "kind", "id"];
 
 impl Budget {
     fn spend(&mut self, n: usize) -> Result<()> {
@@ -52,9 +73,9 @@ impl Budget {
 }
 
 /// The matching of the types with the WIT is complete before this.
-pub(super) fn encode(f: &Function, call: &Call<'_>) -> Result<Vec<u8>> {
+pub(super) fn encode(f: &Function, call: &Call<'_>, session: Option<i64>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut budget = Budget(wire::DATA_BYTES);
+    let mut budget = Budget(wire::DATA_BYTES, session);
     let mut input = call.args;
     for (p, ty) in f.params.iter().zip(call.params) {
         p.ty.encode(ty, &mut input, &mut out, &mut budget)?;
@@ -62,10 +83,20 @@ pub(super) fn encode(f: &Function, call: &Call<'_>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn decode(f: &Function, ty: Option<&Type>, mut bytes: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn decode(
+    f: &Function,
+    ty: Option<&Type>,
+    mut bytes: &[u8],
+    session: Option<i64>,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     if let (Some(layout), Some(ty)) = (&f.output, ty) {
-        layout.decode(ty, &mut bytes, &mut out, &mut Budget(wire::DATA_BYTES))?;
+        layout.decode(
+            ty,
+            &mut bytes,
+            &mut out,
+            &mut Budget(wire::DATA_BYTES, session),
+        )?;
     }
     if !bytes.is_empty() {
         return Err(malformed());
@@ -322,6 +353,21 @@ impl Layout {
                     t.encode(ty, input, out, budget)?;
                 }
             }
+            (Kind::Resource { .. }, Type::Record(_, types)) => {
+                budget.spend(4)?;
+                let mut parts = [0; 3];
+                for (name, _) in types {
+                    let i = RESOURCE.iter().position(|n| n == name);
+                    parts[i.expect("checked WIT resource")] = i64::from_le_bytes(arg(input)?);
+                }
+                let [session, kind, id] = parts;
+                if Some(session) != budget.1 {
+                    return Err("WIT resource belongs to another session".into());
+                }
+                let kind = u32::try_from(kind).map_err(|_| "invalid WIT resource")?;
+                out.extend(kind.to_le_bytes());
+                out.extend(id.to_le_bytes());
+            }
             _ => return Err(mismatch()),
         }
         Ok(())
@@ -427,6 +473,16 @@ impl Layout {
                     t.decode(ty, input, out, budget)?;
                 }
             }
+            (Kind::Resource { .. }, Type::Record(_, types)) => {
+                budget.spend(4)?;
+                let kind = i64::from(u32::from_le_bytes(take(input)?));
+                let id = i64::from_le_bytes(take(input)?);
+                let parts = [budget.1.ok_or_else(mismatch)?, kind, id];
+                for (name, _) in types {
+                    let i = RESOURCE.iter().position(|n| n == name);
+                    out.extend(parts[i.expect("checked WIT resource")].to_le_bytes());
+                }
+            }
             _ => return Err(mismatch()),
         }
         Ok(())
@@ -450,6 +506,14 @@ fn flag(input: &mut &[u8]) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::Interface;
+
+    fn encode(f: &Function, call: &Call<'_>) -> Result<Vec<u8>> {
+        super::encode(f, call, None)
+    }
+
+    fn decode(f: &Function, ty: Option<&Type>, bytes: &[u8]) -> Result<Vec<u8>> {
+        super::decode(f, ty, bytes, None)
+    }
 
     const WORLD: &str = "package a:b; world w {
         record inner { n: s64, ok: bool }

@@ -16,6 +16,7 @@ import tensor
 import units
 import compute_std
 import comptime
+import owners
 import resolve
 import resolve.{Problem}
 import check
@@ -235,15 +236,20 @@ fn library_number(cx: Context, s: State, at: ir.Span, width: String, text: Strin
   emit(cx, s, at, mono.close(cx.p, types.Ty.TyFixed(width), at)?, Op.Record([(0, a), (1, b)]))
 }
 
+// The closing brace of a block, where the values of its scope end.
+fn closing(at: ir.Span) -> ir.Span { ir.Span { start: at.end - 1, ..at } }
+
 // Pop before lowering a cleanup so faults in it see only outer handlers.
-fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State, Problem] {
+fn unwind(cx: Context, initial: State, depth: Int, fault: Bool, at: ir.Span) -> Result[State, Problem] {
   let cx = Context { cleanup: true, ..cx }
   let mut s = initial
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
     let (id, err, _) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
-    if fault || !err { s = cleanup(cx, s, id)? }
+    if id < 0 && s.locals[-1 - id].key != TRAVERSAL {
+      if !fault { s = owners.release(cx.p, s, -1 - id, at)? }
+    } else if fault || !err { s = cleanup(cx, s, id)? }
   }
   Ok(s)
 }
@@ -269,22 +275,27 @@ fn cleanup(cx: Context, s: State, id: Int) -> Result[State, Problem] {
 }
 
 fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
-  if initial.current < 0 {
+  // A component with resources ends its instance at a trap and runs no
+  // cleanup (ADR 0364), so nothing could enter a handler.
+  if initial.current < 0 || owners.strict(cx.p) {
     return Ok(initial)
   }
   let mut s = initial
   let mut want: Option[Int] = None
-  if !s.cleanups.is_empty() {
-    let snapshot = cfg.visible(s)
+  // The program or its task ends after a fault, and its sessions with it.
+  let cleanups = s.cleanups.iter().filter(fn(c: (Int, Bool, Int)) { c.0 >= 0 || s.locals[-1 - c.0].key == TRAVERSAL }).collect()
+  if !cleanups.is_empty() {
+    let snapshot = cfg.visible(State { cleanups, ..s }).iter().filter(fn(pair: (Int, Int)) { !owners.is_flag(pair.0) }).collect()
     for (active, values, handler) in s.handlers {
-      if active == s.cleanups && values == snapshot { want = Some(handler) }
+      if active == cleanups && values == snapshot { want = Some(handler) }
     }
     if want.is_none() {
       let h = s.blocks.len()
+      let last = cleanups[cleanups.len() - 1].0
       let extent = if last < 0 { at } else { site(cx, last) }
-      let start = cfg.block(State { current: h, ..s }, extent, [])
-      let done = cfg.finish(unwind(cx, start, 0, true)?, extent, Exit.Resume)
-      s = State { current: s.current, locals: s.locals, cleanups: s.cleanups, handlers: done.handlers.push((s.cleanups, snapshot, h)), ..done }
+      let start = cfg.block(State { current: h, cleanups, ..s }, extent, [])
+      let done = cfg.finish(unwind(cx, start, 0, true, extent)?, extent, Exit.Resume)
+      s = State { current: s.current, locals: s.locals, cleanups: s.cleanups, handlers: done.handlers.push((cleanups, snapshot, h)), ..done }
       want = Some(h)
     }
   }
@@ -1012,10 +1023,10 @@ fn check_clauses(cx: Context, initial: State, k: Clauses) -> Result[State, Probl
   Ok(State { current: again + 1, locals: s.locals, ..end })
 }
 
-fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
+fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, scope: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
   let tag = variant(cx, ty, "Err")
   if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool, Int)) { c.1 }) {
-    return unwind(cx, initial, depth, false)
+    return unwind(cx, initial, depth, false, scope)
   }
   let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
   let cx = Context { cleanup: true, ..cx }
@@ -1024,7 +1035,7 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int,
     let i = s.cleanups.len() - 1
     let (id, err, _) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
-    if err {
+    if id < 0 && s.locals[-1 - id].key != TRAVERSAL { s = owners.release(cx.p, s, -1 - id, scope)? } else if err {
       let extent = site(cx, id)
       let yes = s.blocks.len()
       let ids = cfg.carried(s)
@@ -1043,7 +1054,7 @@ fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, 
   if initial.current < 0 {
     return Ok(initial)
   }
-  let s = normal_exit(cx, initial, 0, at, value, cx.result)?
+  let s = normal_exit(cx, initial, 0, at, at, value, cx.result)?
   // A cleanup that always traps never returns.
   if s.current < 0 {
     return Ok(s)
@@ -1320,19 +1331,34 @@ fn destructure(cx: Context, initial: State, id: Int, ty: Ty, value: Int) -> Resu
   let at = site(cx, id)
   let pat = pattern(cx, id)
   if pat == ast.Pattern.Wild {
-    return Ok(initial)
+    return owners.discard(cx.p, initial, ty, value, "_", at)
   }
   if let ast.Pattern.Bind(n) = pat {
     let key = hir.key(hir.span(cx.file, n.span))
-    return Ok(State { locals: initial.locals.push(Binding { key, ty, value, mutable: false }), ..initial })
+    let s = State { locals: initial.locals.push(Binding { key, ty, value, mutable: false }), ..initial }
+    return Ok(owners.adopt(cx.p, s, s.locals.len() - 1, n.text, at))
+  }
+  // `borrows` has refused this. A part of an owner owns nothing.
+  if owners.resource(cx.p, ty) >= 0 {
+    return Err(hir.reject(at, "pattern that takes a resource apart"))
   }
   let (index, args) = match ty { Ty.Adt(i, ts) => (i, ts), _ => return Err(hir.reject(at, "binding")) }
   let fields = match cx.p.table.items[index].shape { ir.Shape.Record(fs) => fs, _ => return Err(hir.reject(at, "binding")) }
   let mut s = initial
   let children = cx.arena[id].children
+  if owners.holds(cx.p, ty) {
+    // What the pattern does not name ends here.
+    for (f, field) in fields.iter().enumerate() {
+      let t = verify.subst(field.ty, args)
+      let named = match pat { ast.Pattern.Record(_, _, keys) => keys.contains(field.item.name), _ => true }
+      if named || !owners.holds(cx.p, t) { continue }
+      let (next, v) = cfg.emit(s, at, t, Op.Field(value, f))
+      s = owners.discard(cx.p, next, t, v, field.item.name, at)?
+    }
+  }
   for i in 0..<children.len() {
     let child = children[i]
-    if pattern(cx, child) == ast.Pattern.Wild { continue }
+    if pattern(cx, child) == ast.Pattern.Wild && !owners.any(cx.p) { continue }
     let f = match pat {
       ast.Pattern.Tuple => i,
       ast.Pattern.Record(_, _, keys) => field_index(cx, ty, keys[i], at)?,
@@ -1566,6 +1592,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
     parents = containers
     base = item
   }
+  if op == "=" { state = owners.discard(cx.p, state, ty, base, "", at)? }
   let mut value = result
   for k in 0..<steps.len() {
     let n = steps.len() - k - 1
@@ -1621,7 +1648,11 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
         let s = cfg.finish(s, site(cx, rhs), Exit.Jump(cfg.edge(s, dest, [value], [])))
         (State { current: dest, ..s }, s.blocks[dest].params[0].id)
       } else { (s, value) }
-      Ok(State { locals: s.locals.push(Binding { key, ty, mutable, value }), ..s })
+      if n.text == "_" && owners.any(cx.p) {
+        return owners.discard(cx.p, s, ty, value, "_", at)
+      }
+      let s = State { locals: s.locals.push(Binding { key, ty, mutable, value }), ..s }
+      Ok(owners.adopt(cx.p, s, s.locals.len() - 1, n.text, span))
     },
     Statement.Bind => {
       let rhs = c[c.len() - 1]
@@ -1662,6 +1693,8 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
         let s = cfg.finish(s, site(cx, c[1]), Exit.Jump(cfg.edge(s, dest, [v], [])))
         (State { current: dest, ..s }, s.blocks[dest].params[0].id)
       } else { (s, v) }
+      // The right side can use the old value, so that ends only now.
+      let s = owners.revive(owners.release(cx.p, s, i, at)?, i, at)
       let mut locals = s.locals
       locals[i] = Binding { value, ..old }
       Ok(State { locals, ..s })
@@ -1675,8 +1708,11 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
     Statement.Assert if cx.p.table.native.slot_assertions || assertion_owner(cx).is_some() => lower_assert(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
-      let (s, _) = expr(cx, s, c[0])?
-      Ok(s)
+      let (s, v) = expr(cx, s, c[0])?
+      if !owners.any(cx.p) {
+        return Ok(s)
+      }
+      owners.discard(cx.p, s, mono.close(cx.p, inferred(cx, c[0])?, at)?, v, "", site(cx, c[0]))
     },
     _ => Err(hir.reject(at, "statement")),
   }
@@ -1711,6 +1747,7 @@ fn body(cx: Context, initial: State, at: ir.Span, c: Array[Int]) -> Out {
         let (next, v) = expr(cx, s, id)?
         s = next
         tail = v
+        if owners.any(cx.p) && id != c[c.len() - 1] { s = owners.discard(cx.p, s, mono.close(cx.p, inferred(cx, id)?, at)?, v, "", site(cx, id))? }
       },
     }
   }
@@ -1725,7 +1762,7 @@ fn body(cx: Context, initial: State, at: ir.Span, c: Array[Int]) -> Out {
       Syntax.Expr(_) => mono.close(cx.p, inferred(cx, last)?, at)?,
       _ => Ty.Unit,
     }
-    s = normal_exit(cx, s, initial.cleanups.len(), site(cx, last), tail, ty)?
+    s = normal_exit(cx, s, initial.cleanups.len(), site(cx, last), closing(at), tail, ty)?
   }
   Ok((State { locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..s }, tail))
 }
@@ -1753,6 +1790,7 @@ fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic:
   }
   let s = cfg.finish(s, at, exit)
   let (mut_state, v) = expr(cx, State { current: yes, ..s }, rhs)?
+  let mut_state = unwind(cx, mut_state, s.cleanups.len(), false, right)?
   let next = if mut_state.current < 0 { mut_state } else { cfg.finish(mut_state, right, Exit.Jump(cfg.edge(mut_state, dest, [v], ids))) }
   return Ok((cfg.enter(State { cleanups: s.cleanups, ..next }, dest, ids, 1), next.blocks[dest].params[0].id))
 }
@@ -1790,6 +1828,7 @@ fn branch(cx: Context, s: State, id: Int, c: Array[Int], logic: String) -> Out {
     // An early return unwinds only its own control-flow path.
     let arm = State { current: yes + i, locals: s.locals, cleanups: s.cleanups, ..state }
     let (next, v) = if i + 1 < c.len() { expr(cx, arm, c[i + 1])? } else { unit_value(arm, other)? }
+    let next = unwind(cx, next, s.cleanups.len(), false, other)?
     state = State { cleanups: s.cleanups, ..next }
     if state.current >= 0 {
       if dest < 0 {
@@ -1954,7 +1993,7 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.
     end = protect(cx, cfg.enter(end, step, ids, 0), at)?
     end = cfg.finish(end, at, Exit.Jump(cfg.edge(end, header, [rest], ids)))
   }
-  unit_value(unwind(cx, cfg.enter(end, done, ids, 0), outer.len(), false)?, at)
+  unit_value(unwind(cx, cfg.enter(end, done, ids, 0), outer.len(), false, at)?, at)
 }
 
 // ---- iterator pipelines as one loop (ADR 0282) ------------------------------
@@ -3250,7 +3289,7 @@ fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
   }
   let mut ids: Array[Int] = []
   for i in cfg.carried(s) {
-    if keys.contains_key(s.locals[i].key) {
+    if keys.contains_key(s.locals[i].key) || owners.is_flag(s.locals[i].key) {
       ids = ids.push(i)
     }
   }
@@ -3492,7 +3531,7 @@ fn propagate(cx: Context, s: State, at: ir.Span, operand: Int, t: Ty, v: Int) ->
     args = [value]
   }
   let (next, returned) = emit(cx, next, at, cx.result, Op.Variant(1 - ok, args))?
-  let end = leave(cx, unwind(cx, next, 0, payload.is_some())?, at, returned)?
+  let end = leave(cx, unwind(cx, next, 0, payload.is_some(), at)?, at, returned)?
   Ok((State { current: cont, locals: s.locals, cleanups: s.cleanups, ..end }, s.blocks[cont].params[0].id))
 }
 
@@ -4389,7 +4428,7 @@ fn prelude_apply(cx: Context, initial: State, at: ir.Span, name: String, args: A
   let size = initial.locals.len()
   let s = traverse(cx, open_traversal(cx, initial, at)?, at, "enter", size)?
   let (s, value) = prelude_target(cx, s, at, name, args, vs, result)?
-  let s = unwind(cx, s, depth, false)?
+  let s = unwind(cx, s, depth, false, at)?
   Ok((State { locals: s.locals[0..<size], ..s }, value))
 }
 
@@ -5492,7 +5531,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   if (cx.p.table.bootstrap || cx.p.table.native.numbers) && n.text == "F64.from_bits" {
     return emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", vs))
   }
-  if cx.p.table.language.cells && n.text == "Cell.new" && vs.len() == 1 {
+  if (cx.p.table.language.cells || cx.p.table.library) && n.text == "Cell.new" && vs.len() == 1 {
     if let types.Ty.TyCell(_) = result {
       return emit(cx, s, at, ty, Op.Record([(0, vs[0])]))
     }
@@ -6327,6 +6366,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
     _ => return Err(hir.reject(pat, "string pattern")),
   }
   let (next, v) = expr(cx, s, a.body)?
+  let next = unwind(cx, next, initial.cleanups.len(), false, body_at)?
   s = State { locals: next.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..next }
   let mut dest = -1
   if s.current >= 0 {
@@ -6386,6 +6426,9 @@ fn choose(cx: Context, initial: State, id: Int, source: Int, arms: Array[ast.Arm
     return Ok((start, -1))
   }
   let ty = mono.close(cx.p, inferred(cx, source)?, at)?
+  // A guard can leave the function before an arm takes the value.
+  let owning = start.current >= 0 && owners.holds(cx.p, ty)
+  let start = if owning { owners.hold(cx.p, start, ty, v, "", site(cx, source)) } else { start }
   if arms.is_empty() && uninhabited(cx, ty, Set.new()) {
     return Ok((cfg.finish(start, at, Exit.Unreachable), -1))
   }
@@ -6420,8 +6463,14 @@ fn choose(cx: Context, initial: State, id: Int, source: Int, arms: Array[ast.Arm
       let count = ps.len() - carried.len()
       let mut locals = start.locals
       for d in ps[0..<count] { locals = locals.push(Binding { key: hir.key(d.span), value: d.id, mutable: false, ty: d.ty }) }
-      let entry = cfg.enter(State { locals, ..s }, block, carried, count)
+      let mut entry = cfg.enter(State { locals, ..s }, block, carried, count)
+      if owning {
+        let pat = arms[i].pattern
+        entry = residue(cx, owners.consume(entry, initial.locals.len(), at), pat, ty, v)?
+        for k in 0..<count { entry = owners.adopt(cx.p, entry, start.locals.len() + k, bound_name(cx, pat, ps[k].span), ps[k].span) }
+      }
       let (next, value) = expr(cx, entry, arms[i].body)?
+      let next = if next.cleanups.len() > start.cleanups.len() { unwind(cx, next, start.cleanups.len(), false, closing(site(cx, arms[i].body)))? } else { next }
       s = State { locals: next.locals[0..<start.locals.len()], cleanups: start.cleanups, ..next }
       if s.current >= 0 {
         if dest < 0 {
@@ -6432,10 +6481,150 @@ fn choose(cx: Context, initial: State, id: Int, source: Int, arms: Array[ast.Arm
       }
     }
   }
+  if owning { s = State { cleanups: initial.cleanups, ..s } }
   if dest < 0 {
     return Ok((s, -1))
   }
-  Ok((cfg.enter(s, dest, ids, 1), s.blocks[dest].params[0].id))
+  let end = cfg.enter(s, dest, ids, 1)
+  let end = if owning { State { locals: end.locals[0..<initial.locals.len()], ..end } } else { end }
+  Ok((end, s.blocks[dest].params[0].id))
+}
+
+fn bound_name(cx: Context, id: Int, at: ir.Span) -> String {
+  match pattern(cx, id) {
+    ast.Pattern.Bind(n) | ast.Pattern.At(n) if hir.span(cx.file, n.span) == at => return n.text,
+    _ => (),
+  }
+  for child in cx.arena[id].children {
+    let name = bound_name(cx, child, at)
+    if name != "" {
+      return name
+    }
+  }
+  ""
+}
+
+// Whether a pattern binds a part of its value that owns a resource.
+fn binds(cx: Context, id: Int) -> Bool {
+  match pattern(cx, id) {
+    ast.Pattern.Bind(_) | ast.Pattern.At(_) => true,
+    _ => cx.arena[id].children.iter().any(fn(child: Int) { binds(cx, child) }),
+  }
+}
+
+// The arm of `id` runs, so `value` has this shape. Drop what it does not bind.
+fn residue(cx: Context, initial: State, id: Int, ty: Ty, value: Int) -> Result[State, Problem] {
+  if initial.current < 0 || !owners.holds(cx.p, ty) {
+    return Ok(initial)
+  }
+  let at = site(cx, id)
+  let pat = pattern(cx, id)
+  let children = cx.arena[id].children
+  match pat {
+    ast.Pattern.Bind(_) | ast.Pattern.At(_) => return Ok(initial),
+    ast.Pattern.Wild => return owners.discard(cx.p, initial, ty, value, "_", at),
+    ast.Pattern.Or => {
+      if children.iter().all(fn(child: Int) { !binds(cx, child) }) {
+        return owners.discard(cx.p, initial, ty, value, "_", at)
+      }
+      return Err(hir.reject(at, "alternatives that bind a part of a value that owns a resource"))
+    },
+    _ => {},
+  }
+  if owners.resource(cx.p, ty) >= 0 {
+    return Err(hir.reject(at, "pattern that takes a resource apart"))
+  }
+  let (index, args) = match ty { Ty.Adt(i, ts) => (i, ts), _ => return Err(hir.reject(at, "pattern")) }
+  match cx.p.table.items[index].shape {
+    ir.Shape.Record(fields) => {
+      let mut s = initial
+      for (f, field) in fields.iter().enumerate() {
+        let t = verify.subst(field.ty, args)
+        if !owners.holds(cx.p, t) { continue }
+        let mut child = -1
+        match pat {
+          ast.Pattern.Tuple => { child = children[f] },
+          ast.Pattern.Record(_, _, keys) => {
+            for (k, key) in keys.iter().enumerate() { if key == field.item.name { child = children[k] } }
+          },
+          _ => return Err(hir.reject(at, "record pattern")),
+        }
+        let (next, v) = cfg.emit(s, at, t, Op.Field(value, f))
+        s = if child < 0 { owners.discard(cx.p, next, t, v, field.item.name, at)? } else { residue(cx, next, child, t, v)? }
+      }
+      Ok(s)
+    },
+    ir.Shape.Enum(vs) => {
+      let (name, parts) = match pat {
+        ast.Pattern.Variant(n) => (n.text, children),
+        ast.Pattern.Constant(n) => (n.text, children),
+        ast.Pattern.Record(n, _, _) => (n.text, [id]),
+        _ => return Err(hir.reject(at, "variant pattern")),
+      }
+      let tag = match variant(cx, ty, name) { Some(tag) => tag, None => return Err(hir.reject(at, "variant pattern")) }
+      let held = vs[tag].fields.iter().map(fn(f: ir.Field) { verify.subst(f.ty, args) }).collect()
+      if !held.iter().any(fn(t: Ty) { owners.holds(cx.p, t) }) {
+        return Ok(initial)
+      }
+      let block = initial.blocks.len()
+      let mut params: Array[ir.Definition] = []
+      for t in held { params = params.push(ir.Definition { id: initial.next + params.len(), ty: t, span: at }) }
+      let next = cfg.block(cfg.block(initial, at, params), at, [])
+      let next = cfg.finish(next, at, Exit.Switch(value, [ir.SwitchCase { variant: tag, edge: cfg.plain(block) }], if vs.len() > 1 { Some(cfg.plain(block + 1)) } else { None }))
+      let next = cfg.finish(State { current: block + 1, ..next }, at, Exit.Unreachable)
+      let mut s = State { current: block, ..next }
+      for k in 0..<parts.len() { s = residue(cx, s, parts[k], held[k], params[k].id)? }
+      Ok(s)
+    },
+  }
+}
+
+// Whether the function can end inside this expression.
+fn exits(cx: Context, id: Int) -> Bool {
+  match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) => false,
+    // A task that waits can be cancelled.
+    Syntax.Expr(ExprKind.Unary("await")) | Syntax.Expr(ExprKind.Try) | Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Break) | Syntax.Expr(ExprKind.Continue) | Syntax.Expr(ExprKind.LabeledExit(_, _)) => true,
+    _ => cx.arena[id].children.iter().any(fn(child: Int) { exits(cx, child) }),
+  }
+}
+
+// `base.field` of a value that owns a resource. A copyable field of a binding
+// is read in place. Any other read takes the value apart.
+fn owned_field(cx: Context, initial: State, base: Int, name: String, t: Ty, at: ir.Span) -> Out {
+  let ty = mono.close(cx.p, inferred(cx, base)?, at)?
+  let field = field_index(cx, ty, name, at)?
+  let moves = owners.holds(cx.p, t)
+  if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[base].kind {
+    if !moves {
+      let i = lookup(cx, initial, n)?
+      // The checker accepts a cleanup that reads what the block moved later.
+      let s = if cx.cleanup && owners.strict(cx.p) && owners.borrowed(cx.p, t) { owners.require(initial, i, n.text, at)? } else { initial }
+      return Ok(cfg.emit(s, at, t, Op.Field(s.locals[i].value, field)))
+    }
+  }
+  let (s, v) = expr(cx, initial, base)?
+  if s.current < 0 {
+    return Ok((s, -1))
+  }
+  let (s, part) = cfg.emit(s, at, t, Op.Field(v, field))
+  if moves {
+    return Ok((owners.discard_rest(cx.p, s, ty, v, field, "", at)?, part))
+  }
+  // The call that borrows from a temporary value ends it (see `settle`).
+  if owners.borrowed(cx.p, t) {
+    return Ok((owners.hold(cx.p, s, ty, v, "", site(cx, base)), part))
+  }
+  Ok((owners.discard(cx.p, s, ty, v, "", at)?, part))
+}
+
+// The end of a call or another operation: its operands moved into it, and the
+// temporary values that they borrowed from end here.
+fn conclude(cx: Context, initial: State, done: (State, Int), at: ir.Span) -> Out {
+  let (s, value) = done
+  let s = unwind(cx, s, initial.cleanups.len(), false, at)?
+  let locals = if s.locals.len() > initial.locals.len() { s.locals[0..<initial.locals.len()] } else { s.locals }
+  Ok((State { locals, cleanups: initial.cleanups, ..s }, value))
 }
 
 // Capture at the first resolved read, including reads in nested lambdas.
@@ -6527,7 +6716,7 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
     locals = locals.push(Binding { key: hir.key(span), ty, mutable: false, value: i + 1 })
     args = args.push(i + 1)
   }
-  let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
+  let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [], known: Map.new(), owned: Map.new(), sites: [] }
   let mut s = cfg.block(start, extent, defs)
   let mut captures: Array[Ty] = []
   for (key, ty, span) in info.captures {
@@ -6537,6 +6726,10 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
   }
   let output = match raw_fn { types.Ty.TyFn(_, r, _) => r, _ => cx.output }
   let child = Context { result, output, posts: [], co: None, row, ..cx }
+  // The wrapper of a function item only passes its arguments on.
+  if lambda && owners.any(cx.p) {
+    for i in 0..<inputs.len() { s = owners.adopt(cx.p, s, i, params[i + 1].item.name, params[i + 1].item.span) }
+  }
   let (next, v) = match info.target {
     mono.Target.Operation(op) => emit(child, s, at, result, Op.Perform(op, args))?,
     mono.Target.Function(f) if owns_frame(cx.plan, s.jobs[f]) && !cx.plan.generators.contains(s.jobs[f].source) => {
@@ -6553,7 +6746,12 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
     mono.Target.Function(f) => emit(child, s, at, result, Op.Call(ir.Callee.Direct(f), args, row))?,
     _ => expr(child, s, body_id)?,
   }
+  let next = if owners.any(cx.p) { unwind(child, next, 0, false, closing(extent))? } else { next }
   let end = leave(child, next, extent, v)?
+  if owners.any(cx.p) {
+    let source = match raw_fn { types.Ty.TyFn(_, _, r) => r.labels, _ => [] }
+    owners.audit(cx.p, end, "this closure", source)?
+  }
   let name = if lambda { "<closure>" } else { "<function item>" }
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name, span: at }, params, result, row }
   let kind = if lambda { ir.FunctionKind.Lambda } else { ir.FunctionKind.FunctionItem }
@@ -6627,7 +6825,9 @@ fn aggregate_fields(cx: Context, k: ExprKind, t: Ty, at: ir.Span) -> Result[Arra
 
 // The checker admits async invocations only in task position.
 fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
-  await_task(cx, initial, child, inferred(cx, id)?, site(cx, id))
+  let at = site(cx, id)
+  let done = await_task(cx, initial, child, inferred(cx, id)?, at)?
+  if done.0.cleanups.len() > initial.cleanups.len() { conclude(cx, initial, done, at) } else { Ok(done) }
 }
 
 // ---- coroutines (ADR 0351) -------------------------------------------------
@@ -6783,7 +6983,7 @@ fn merged(s: State, m: Merge) -> (State, Int) {
 
 // Cancellation consumes the frame: run every registered cleanup, then Gone.
 fn cancelled(cx: Context, co: Coro, s: State, at: ir.Span) -> Result[State, Problem] {
-  let s = unwind(cx, s, 0, true)?
+  let s = unwind(cx, s, 0, true, ir.synthetic())?
   if s.current < 0 {
     return Ok(s)
   }
@@ -6875,7 +7075,9 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
   let mut s = initial
   let mut vs: Array[Int] = []
   let mut ts: Array[types.Ty] = []
-  for arg in async_sm.values(cx.arena, id) {
+  let args = async_sm.values(cx.arena, id)
+  let mut held: Array[Int] = []
+  for (place, arg) in args.iter().enumerate() {
     let (next, v) = expr(cx, s, arg)?
     if next.current < 0 {
       return Err(coro_reject(at, "diverging task argument"))
@@ -6883,7 +7085,12 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
     s = next
     vs = vs.push(v)
     ts = ts.push(inferred(cx, arg)?)
+    if owners.any(cx.p) && args[place + 1..<args.len()].iter().any(fn(later: Int) { exits(cx, later) }) {
+      held = held.push(s.locals.len())
+      s = owners.hold(cx.p, s, value_ty(cx, arg)?, v, "", site(cx, arg))
+    }
   }
+  for i in held { s = owners.consume(s, i, at) }
   match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => match callee(cx, n) {
       Some(source) => instance_call(cx, s, at, source, vs, ts, output),
@@ -7754,6 +7961,17 @@ fn wait(cx: Context, co: Coro, s: State, at: ir.Span, kind: Int, x: Int) -> Out 
   Ok((s, status))
 }
 
+// Whether a task takes an argument that owns something.
+fn gives(cx: Context, id: Int) -> Bool {
+  let nested = tasks(cx, id, task_name(cx, id))
+  if !nested.is_empty() {
+    return nested.iter().any(fn(task: Int) { gives(cx, task) })
+  }
+  async_sm.values(cx.arena, id).iter().any(fn(arg: Int) {
+    match value_ty(cx, arg) { Ok(t) => owners.holds(cx.p, t), Err(_) => false }
+  })
+}
+
 fn group(cx: Context, co: Coro, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
   let ty = mono.close(cx.p, output, at)?
   let args = async_sm.values(cx.arena, id)
@@ -7783,6 +8001,10 @@ fn group(cx: Context, co: Coro, initial: State, id: Int, name: String, output: t
     cs = [c]
   }
   for j in 0..<nested.len() {
+    // Nothing would run a frame that has the value already.
+    if owners.any(cx.p) && gives(cx, nested[j]) && nested[j + 1..<nested.len()].iter().any(fn(later: Int) { exits(cx, later) }) {
+      return Err(hir.reject(site(cx, nested[j]), "task that takes a session before an argument that can leave; bind that argument first"))
+    }
     let (next, c) = child(cx, s, nested[j], member(name, output, j), site(cx, nested[j]))?
     s = next
     cs = cs.push(c)
@@ -7990,8 +8212,13 @@ fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Re
   let g = match co.gen { Some(g) => g, None => return Err(coro_reject(at, "yield")) }
   // Without `closing`, a dropped iterator never resumes its frame, so a
   // registered cleanup would be skipped silently. Reject instead.
-  if let Some((c, _, _)) = initial.cleanups.get(0) && co.cursor < 0 {
-    return Err(hir.reject(site(cx, c), "defer across yield in a Native generator"))
+  if let Some((c, _, _)) = initial.cleanups.get(0) {
+    if c < 0 && initial.locals[-1 - c].key != TRAVERSAL {
+      return Err(hir.reject(at, "session across yield in a Native generator"))
+    }
+    if co.cursor < 0 {
+      return Err(hir.reject(if c < 0 { at } else { site(cx, c) }, "defer across yield in a Native generator"))
+    }
   }
   let (s, v) = expr(cx, initial, value)?
   if s.current < 0 {
@@ -8017,7 +8244,7 @@ fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Re
   let (s, stop) = cfg.emit(s, at, Ty.Bool, Op.Compare("eq", how, minus))
   let (s, live) = when(s, at, stop)
   let before = s
-  let s = unwind(cx, s, 0, false)?
+  let s = unwind(cx, s, 0, false, at)?
   let s = if s.current < 0 { s } else {
     let (s, none) = emit(cx, s, at, g.option, Op.Variant(0, []))?
     cfg.finish(s, at, Exit.Return(none))
@@ -8068,7 +8295,7 @@ fn helper_job(jobs: Array[mono.Job], marker: Int, owner: Int, at: ir.Span) -> Re
 type Lowered = Result[(ir.Function, Array[mono.Job], Option[(Int, ir.Adt)]), Problem]
 
 fn fresh_state(jobs: Array[mono.Job], coroutine: Bool) -> State {
-  State { coroutine, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals: [], loops: [] }
+  State { coroutine, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals: [], loops: [], known: Map.new(), owned: Map.new(), sites: [] }
 }
 
 // The generator call: check `requires`, then return the iterator of Start.
@@ -8190,10 +8417,14 @@ fn coroutine(cx0: Context, jobs: Array[mono.Job], index: Int, owner: Int, signat
   let mut locals: Array[Binding] = []
   for j in 0..<params.len() { locals = locals.push(Binding { value: ps[j].id, ..params[j] }) }
   s = State { current: begin, locals, ..s }
+  if owners.any(p) {
+    for i in 0..<params.len() { s = owners.adopt(p, s, i, co.names.get(params[i].key).unwrap_or(""), ps[i].span) }
+  }
   if asynchronous {
     let (x, stop) = is_cancel(co, s, at)
     let (x, next) = when(x, at, stop)
-    s = State { current: next, ..gone(cx, co, x, at)? }
+    let x = cancelled(cx, co, x, at)?
+    s = State { current: next, locals: s.locals, cleanups: s.cleanups, ..x }
   }
   let (x, cursor) = if asynchronous || !cx.plan.closing { (s, -1) } else { iter_op(cx, s, at, "begin", [], Ty.Int)? }
   s = x
@@ -8385,7 +8616,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
   if cx.held {
     let i = find_local(initial, OPERAND - id)
     if i >= 0 {
-      return Ok((initial, initial.locals[i].value))
+      return Ok((owners.consume(initial, i, site(cx, id)), initial.locals[i].value))
     }
   }
   for (node, v, _) in cx.given { if node == id && v >= 0 {
@@ -8565,7 +8796,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       // declaration span as its constructor. Prefer the lexical binding.
       if (cx.p.table.library || cx.p.table.language.records) && n.text == "self" {
         if let Ok(i) = lookup(cx, initial, n) {
-          return Ok((initial, initial.locals[i].value))
+          return Ok((owners.consume(initial, i, at), initial.locals[i].value))
         }
       }
       if let Some(source) = cx.p.by_decl.get(target.unwrap_or(-1)) {
@@ -8653,7 +8884,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           }
         }
       }
-      return Ok((initial, initial.locals[lookup(cx, initial, n)?].value))
+      let i = lookup(cx, initial, n)?
+      return Ok((owners.consume(initial, i, at), initial.locals[i].value))
     },
     ExprKind.Handle(_) if c.len() == 3 => {
       let n = match cx.arena[c[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "handler")) }
@@ -8675,10 +8907,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         if next.current < 0 {
           return Ok((next, -1))
         }
+        if owners.strict(cx.p) && next.cleanups.len() > initial.cleanups.len() {
+          return Err(hir.reject(site(cx, child), "borrow of a temporary resource in this call; bind the owner first"))
+        }
         s = next
         vs = vs.push(v)
       }
-      return dispatch_in(cx, s, inferred(cx, c[1])?, n.text, owner, call_pick(cx, id, n, c[1..<c.len()]), vs, t, at)
+      return conclude(cx, initial, dispatch_in(cx, s, inferred(cx, c[1])?, n.text, owner, call_pick(cx, id, n, c[1..<c.len()]), vs, t, at)?, at)
     },
     // A lemma call is a proof step. Nothing of it runs (ADR 0089).
     ExprKind.Call(n) if cx.p.functions.get(callee(cx, n).unwrap_or(-1)).is_some_and(fn(f: resolve.FnSig) { f.function.is_lemma }) => return unit_value(initial, at),
@@ -8705,7 +8940,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         s = next
         vs = vs.push(v)
       }
-      return dispatch_in(cx, s, owner, n.text, "", Pick { site: hir.key(hir.span(cx.file, n.span)), result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)
+      return conclude(cx, initial, dispatch_in(cx, s, owner, n.text, "", Pick { site: hir.key(hir.span(cx.file, n.span)), result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)?, at)
     },
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
@@ -8753,8 +8988,16 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     _ => (),
   }
+  if owners.any(cx.p) {
+    if let ExprKind.Field(n) = k {
+      if cx.p.types.contains_key(hir.key(site(cx, c[0]))) && owners.holds(cx.p, mono.close(cx.p, inferred(cx, c[0])?, at)?) {
+        return owned_field(cx, initial, c[0], n.text, mono.close(cx.p, inferred(cx, id)?, at)?, at)
+      }
+    }
+  }
   let mut s = initial
   let mut vs: Array[Int] = []
+  let mut held: Array[Int] = []
   let mut expected: Array[types.Ty] = []
   if let ExprKind.Call(n) = k {
     if n.text != "@default" && !n.text.contains("@default$") {
@@ -8779,7 +9022,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Record(ast.RecordKind.Struct, _, _, _) => guarded(cx, inferred(cx, id)?),
     _ => false,
   }
-  for child in c {
+  for (place, child) in c.iter().enumerate() {
     if let Syntax.Annotation(_) = cx.arena[child].kind { continue }
     let (next, v) = expr(cx, s, child)?
     if next.current < 0 {
@@ -8794,7 +9037,22 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     let (state, value) = if cx.p.coercions.contains_key(hir.key(site(cx, child))) { (next, v) } else { coerce(cx, next, child, v, target)? }
     s = state
     vs = vs.push(value)
+    // An operand waits for the later ones, and one of them can leave.
+    if owners.any(cx.p) && c[place + 1..<c.len()].iter().any(fn(later: Int) { exits(cx, later) }) {
+      held = held.push(s.locals.len())
+      s = owners.hold(cx.p, s, mono.close(cx.p, inferred(cx, child)?, at)?, value, "", site(cx, child))
+    }
   }
+  if owners.any(cx.p) {
+    for i in held { s = owners.consume(s, i, at) }
+    return conclude(cx, initial, operate(cx, s, id, k, c, vs, t, record, wrap)?, at)
+  }
+  operate(cx, s, id, k, c, vs, t, record, wrap)
+}
+
+// Apply the operation of `raw_expr` to its operands.
+fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array[Int], t: Ty, record: Ty, wrap: Option[Int]) -> Out {
+  let at = site(cx, id)
   if cx.p.table.fixed {
     if let ExprKind.Unary(u) = k {
       if let types.Ty.TyFixed(w) = inferred(cx, id)? {
@@ -8925,6 +9183,12 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         supplied = supplied.insert(j)
       }
       let mut state = s
+      for (j, _) in fields {
+        let part = verify.subst(fs[j].ty, args)
+        if !owners.holds(cx.p, part) { continue }
+        let (next, old) = cfg.emit(state, at, part, Op.Field(vs[names.len()], j))
+        state = owners.discard(cx.p, next, part, old, fs[j].item.name, at)?
+      }
       for j in 0..<fs.len() {
         if supplied.contains(j) { continue }
         let (next, value) = cfg.emit(state, at, verify.subst(fs[j].ty, args), Op.Field(vs[names.len()], j))
@@ -9059,6 +9323,19 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Method(n) if ir.scientific("ad." + n.text).is_some() && !has_field(cx, inferred(cx, c[0])?, n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Intrinsic("ad." + n.text, vs),
     ExprKind.Method(n) if ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
+    ExprKind.Method(n) if cx.p.table.library && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
+      let item = match inferred(cx, c[0])? {
+        types.Ty.TyCell(a) => mono.close(cx.p, a, at)?,
+        _ => return Err(hir.reject(at, "Cell")),
+      }
+      let (s, previous) = cfg.emit(s, at, item, Op.Field(vs[0], 0))
+      if n.text == "get" {
+        return Ok((s, previous))
+      }
+      let (s, value) = if n.text == "update" { emit(cx, s, at, item, Op.Call(ir.Callee.Closure(vs[1]), [previous], ir.pure()))? } else { (s, vs[1]) }
+      let (s, unit) = emit(cx, s, at, Ty.Unit, Op.Intrinsic(ir.CELL_SET, [vs[0], value]))?
+      return Ok((s, if n.text == "replace" { previous } else { unit }))
+    },
     ExprKind.Method(n) if cx.p.table.language.cells && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
       let item = match inferred(cx, c[0])? {
         types.Ty.TyCell(a) => mono.close(cx.p, a, at)?,
@@ -9208,7 +9485,7 @@ fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool,
       s = next
       if frame.result.is_some() { args = [value] }
     }
-    s = unwind(cx, s, frame.depth, false)?
+    s = unwind(cx, s, frame.depth, false, at)?
     if s.current < 0 {
       return Ok((s, -1))
     }
@@ -9321,7 +9598,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
     }
     return driver(cx, jobs, index, signature, generic)
   }
-  let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
+  let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [], known: Map.new(), owned: Map.new(), sites: [] }
   let extent = site(cx, src.body)
   let mut entry = cfg.block(start, extent, defs)
   if p.stubs.contains(f.name) {
@@ -9329,7 +9606,11 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
     return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
   }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
+  if owners.any(p) && !p.resources.iter().any(fn(r: hir.Resource) { r.drop == job.source }) {
+    for i in 0..<params.len() { entry = owners.adopt(p, entry, i, params[i].item.name, params[i].item.span) }
+  }
   let (s, value) = expr(cx, entry, src.body)?
+  let s = if owners.any(p) { unwind(cx, s, 0, false, closing(extent))? } else { s }
   let mut end = leave(cx, s, extent, value)?
   if end.ret >= 0 {
     let b = end.blocks[end.ret]
@@ -9339,6 +9620,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
     for id in posts { end = contract(cx, end, id, "postcondition failed")? }
     end = cfg.finish(end, b.span, Exit.Return(v))
   }
+  if owners.any(p) { owners.audit(p, end, "'" + src.signature.name.text + "'", mono.labels(f, job.rows))? }
   Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: generic, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs, None))
 }
 
@@ -9387,12 +9669,17 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
   instances(p, jobs)
 }
 
-// A problem inside the prelude belongs to the user's call which requested
-// that instance. `functions` holds every earlier instance.
-fn requested(p: hir.Package, functions: Array[ir.Function], index: Int, d: Problem) -> Problem {
+// A problem inside the prelude (or a bundled std module dropping a WIT
+// resource) belongs to the user's call which requested that instance.
+fn requested(p: hir.Package, jobs: Array[mono.Job], functions: Array[ir.Function], index: Int, d: Problem) -> Problem {
   let mut at = d.at
   let mut target = index
-  while p.g.modules.iter().any(fn(m: resolve.Module) { m.file == at.file && m.path == "<prelude>" }) {
+  while true {
+    let in_prelude = p.g.modules.iter().any(fn(m: resolve.Module) { m.file == at.file && m.path == "<prelude>" })
+    let path = p.g.modules[p.functions[jobs[target].source].home].path
+    if !in_prelude && !(owners.any(p) && path.starts_with("std.")) {
+      return Problem { at, ..d }
+    }
     let mut found: Option[(resolve.Loc, Int)] = None
     for k in 0..<target {
       for b in functions[k].blocks {
@@ -9409,10 +9696,11 @@ fn requested(p: hir.Package, functions: Array[ir.Function], index: Int, d: Probl
       }
     }
     match found {
-      Some((span, k)) => { at = span
+      Some((span, k)) => {
+        at = span
         target = k
       },
-      None => return d,
+      None => return Problem { at, ..d },
     }
   }
   Problem { at, ..d }
@@ -9458,7 +9746,7 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
   let mut index = 0
   let plan = if p.table.language.coroutines { async_sm.plan(p) } else { async_sm.empty() }
   // The frame enum of each coroutine owner, by owner job.
-  let mut owners: Array[Int] = []
+  let mut framed: Array[Int] = []
   let mut frames: Array[ir.Adt] = []
   while index < jobs.len() {
     match function(p, plan, jobs, index) {
@@ -9466,12 +9754,12 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
         functions = functions.push(f)
         jobs = next
         if let Some((owner, adt)) = frame {
-          owners = owners.push(owner)
+          framed = framed.push(owner)
           frames = frames.push(adt)
         }
       },
       Err(d) if p.table.bootstrap => { errors = errors.push(d) },
-      Err(d) => return Err(requested(p, functions, index, d)),
+      Err(d) => return Err(requested(p, jobs, functions, index, d)),
     }
     index += 1
     if index == jobs.len() && p.table.wasi {
@@ -9510,7 +9798,7 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
     for i in 0..<jobs.len() {
       if !owns_frame(plan, jobs[i]) { continue }
       let mut found = -1
-      for k in 0..<owners.len() { if owners[k] == i { found = k } }
+      for k in 0..<framed.len() { if framed[k] == i { found = k } }
       if found < 0 {
         return Err(hir.reject(ir.synthetic(), "coroutine frame"))
       }
@@ -9569,7 +9857,7 @@ pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[
     }
   }
   let table = shapes.Table { bootstrap: false, operations, ..p.table }
-  reachable(hir.Package { table, trace_files, ..p }, "main")
+  reachable(owners.sessions(hir.Package { table, trace_files, ..p }), "main")
 }
 
 pub fn selected_sources(sources: Array[(String, String)], chosen: features.Features) -> Result[ir.Program, Problem] {

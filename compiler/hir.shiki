@@ -15,6 +15,20 @@ import ast
 // type parameters of the impl: `Conv[Int]` and `Conv[U8]` can have one Core
 // signature, so only the source types tell their methods apart.
 pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int, pub arguments: Array[types.Ty] }
+// ADR 0364. A WIT resource. `owner` is the affine type that holds `own` and
+// `reference` is the type of its `handle`, which stands for `borrow`. `drop` is
+// the function that ends a value: the import of a foreign resource, or the
+// optional cleanup of one that this component defines. It is -1 if absent, and
+// SESSION for a session of `Wit.call` in a native program.
+pub const SESSION: Int = -2
+pub struct Resource {
+  pub defined: Bool,
+  pub module_name: String,
+  pub name: String,
+  pub owner: String,
+  pub reference: String,
+  pub drop: Int,
+}
 pub struct Package {
   pub trace_files: Array[(String, String)],
   pub g: resolve.Globals,
@@ -24,6 +38,12 @@ pub struct Package {
   pub by_name: Map[String, Int],
   // ADR 0364. Functions that a component imports. Their bodies are never lowered.
   pub stubs: Array[String],
+  // Empty unless a WIT contract has resources. Only then does a scope drop
+  // what it still owns.
+  pub resources: Array[Resource],
+  // The affine types, if there are resources. No other type can hold one,
+  // except as the argument of a generic type.
+  pub affine: Set[Int],
   pub method_module: Int,
   pub methods: Array[Method],
   pub traits: Array[ir.Named],
@@ -54,6 +74,20 @@ pub fn needs_prelude(d: resolve.Problem) -> Bool {
     Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }),
     None => false,
   }
+}
+
+// Give the program resources, which only an affine type can own.
+pub fn own(p: Package, resources: Array[Resource]) -> Package {
+  let mut affine: Set[Int] = Set.new()
+  for m in p.g.modules {
+    let mut names: Array[String] = []
+    for item in m.program.structs { if item.affine { names = names.push(item.name.text) } }
+    for item in m.program.enums { if item.affine { names = names.push(item.name.text) } }
+    for name in names {
+      if let Some(id) = p.table.ids.get(m.prefix + name) { affine = affine.insert(id) }
+    }
+  }
+  Package { resources, affine, ..p }
 }
 
 pub const PRELUDE: String = "std::wasmgc_prelude"
@@ -255,7 +289,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { stubs: [], trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, wasi, library, wasm, chosen, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { stubs: [], resources: [], affine: Set.new(), trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, wasi, library, wasm, chosen, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

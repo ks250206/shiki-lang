@@ -3,7 +3,7 @@
 use super::{Result, Type as Data};
 use crate::wit_schema::{
     self, Direction, FunctionRow, Item, Kind as WitKind, Limits, Schema, TypeName, TypeRef,
-    TypeRow, case_name, ident, type_name,
+    TypeRow, callee, case_name, ident, resource_function, type_name,
 };
 use shiki_syntax::Width;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,8 @@ pub struct Interface {
     origins: Vec<(String, Option<String>)>,
     records: BTreeMap<String, Declaration>,
     names: Names,
+    /// What drops each resource, by the names of its functions.
+    drops: Vec<Function>,
 }
 
 /// The Shiki name of each type that exported functions use.
@@ -121,6 +123,31 @@ pub(super) enum Kind {
     },
     /// `EnumSet` of a generated enum. Bit `i` is case `i`.
     Flags(String, Vec<Case>),
+    /// The Shiki name of the resource. Only a session has values of it.
+    Resource {
+        name: String,
+        owned: bool,
+    },
+}
+
+/// Where a type stands. The Component Model allows more places for `own`, but
+/// Shiki has no name for an owner inside data that it can copy.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// A parameter itself.
+    Param,
+    /// A result, or an item of an `option`, `result` or `tuple`.
+    Direct,
+    Inside,
+}
+
+impl Place {
+    fn item(self) -> Self {
+        match self {
+            Self::Param | Self::Direct => Self::Direct,
+            Self::Inside => Self::Inside,
+        }
+    }
 }
 
 fn unique_case(base: String, used: &mut std::collections::HashSet<String>) -> String {
@@ -213,24 +240,97 @@ impl<'a> Builder<'a> {
             .collect();
         Ok(Function {
             name: f.key.canonical(),
-            binding: self
-                .modules
-                .export
-                .get(&f.key.item)
-                .map(|module| format!("{module}_{}", ident(&f.key.function))),
-            params: self.fields(params, 0, &f.location)?,
+            binding: self.binding(&f.key.item, &f.key.function),
+            params: self.fields(params, 0, Place::Param, &f.location)?,
             area: (f.params_size, f.params_align),
             output: f
                 .result
-                .map(|ty| self.layout(ty, 0, &f.location))
+                .map(|ty| self.layout(ty, 0, Place::Direct, &f.location))
                 .transpose()?,
         })
+    }
+
+    /// `kv_get`, and `kv_bucket_new` or `kv_bucket_get` for functions of a
+    /// resource. A resource of the world itself has no module in front.
+    fn binding(&self, item: &Item, function: &str) -> Option<String> {
+        let name = if function.starts_with('[') {
+            let (kind, name) = function.split_once(']').expect("a WIT name");
+            match name.split_once('.') {
+                Some((resource, member)) => resource_function(resource, member),
+                None if kind == "[constructor" => callee(function).1,
+                None => resource_function(name, "drop"),
+            }
+        } else {
+            ident(function)
+        };
+        match self.modules.export.get(item) {
+            Some(module) => Some(format!("{module}_{name}")),
+            None => function.starts_with('[').then_some(name),
+        }
+    }
+
+    /// `[resource-drop]bucket`, for each resource that a function can return.
+    fn drops(&mut self) -> Result<Vec<Function>> {
+        let schema = self.schema;
+        let mut all = Vec::new();
+        for (id, row) in schema.types.iter().enumerate() {
+            let (WitKind::Resource, Some(name)) = (&row.kind, &row.name) else {
+                continue;
+            };
+            let Some(shiki) = self.names.get(name).cloned() else {
+                continue;
+            };
+            // A resource of the world itself, too, is one that the host supplies.
+            if name.direction == Direction::Import {
+                return Err(at(
+                    &row.location,
+                    format!("WIT imports are not supported: resource {name}"),
+                ));
+            }
+            let handle = borrowed(&shiki);
+            let int = |name| format!("{name}: Int");
+            let fields = super::data::RESOURCE.map(int).join(", ");
+            self.declare(
+                &handle,
+                id,
+                format!("pub struct {handle} {{ {fields} }}\n\n"),
+            )?;
+            let owner = format!("pub affine struct {shiki} {{ pub handle: {handle} }}\n\n");
+            self.declare(&shiki, id, owner)?;
+            let function = format!("{}{}", super::wire::DROP, name.name);
+            let key = wit_schema::Key {
+                direction: Direction::Export,
+                item: name.owner.clone(),
+                function,
+            };
+            all.push(Function {
+                name: key.canonical(),
+                binding: self.binding(&key.item, &key.function),
+                params: vec![Field {
+                    name: ident(&name.name),
+                    offset: 0,
+                    ty: Layout {
+                        size: 4,
+                        align: 4,
+                        kind: Kind::Resource {
+                            name: shiki,
+                            owned: true,
+                        },
+                        identity: None,
+                    },
+                }],
+                output: None,
+                area: (4, 4),
+            });
+        }
+        Ok(all)
     }
 
     fn fields(
         &mut self,
         items: Vec<(&str, usize, TypeRef, &Option<String>)>,
         depth: usize,
+        place: Place,
         used: &Option<String>,
     ) -> Result<Vec<Field>> {
         // Reserve every exact sanitized name first so colliding names (e.g. `x`, `X`, `x-2`)
@@ -241,7 +341,7 @@ impl<'a> Builder<'a> {
         let mut fields = Vec::new();
         for ((_, offset, ty, location), base) in items.into_iter().zip(bases) {
             let location = if location.is_some() { location } else { used };
-            let ty = self.layout(ty, depth + 1, location)?;
+            let ty = self.layout(ty, depth + 1, place, location)?;
             let name = if seen.insert(base.clone()) {
                 base
             } else {
@@ -286,7 +386,13 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    fn layout(&mut self, ty: TypeRef, depth: usize, used: &Option<String>) -> Result<Layout> {
+    fn layout(
+        &mut self,
+        ty: TypeRef,
+        depth: usize,
+        place: Place,
+        used: &Option<String>,
+    ) -> Result<Layout> {
         if self.budget == 0 || depth > 20 {
             return Err(at(used, "WIT schema exceeds expansion limits"));
         }
@@ -319,18 +425,25 @@ impl<'a> Builder<'a> {
                 .ok_or_else(|| at(used, "expected a named WIT type"))
         };
         let arm = |this: &mut Self, ty: &Option<TypeRef>| {
-            ty.map(|t| this.layout(t, depth + 1, used).map(Box::new))
+            ty.map(|t| this.layout(t, depth + 1, place.item(), used).map(Box::new))
                 .transpose()
         };
         let kind = match &row.kind {
-            WitKind::List(t) => Kind::List(Box::new(self.layout(*t, depth + 1, used)?)),
-            WitKind::Option { some, .. } => {
-                Kind::Maybe(Box::new(self.layout(*some, depth + 1, used)?))
+            WitKind::List(t) => {
+                Kind::List(Box::new(self.layout(*t, depth + 1, Place::Inside, used)?))
             }
+            WitKind::Option { some, .. } => Kind::Maybe(Box::new(self.layout(
+                *some,
+                depth + 1,
+                place.item(),
+                used,
+            )?)),
             WitKind::Tuple(items) if (2..=12).contains(&items.len()) => Kind::Tuple(
                 items
                     .iter()
-                    .map(|(offset, t)| Ok((*offset, self.layout(*t, depth + 1, used)?)))
+                    .map(|(offset, t)| {
+                        Ok((*offset, self.layout(*t, depth + 1, place.item(), used)?))
+                    })
                     .collect::<Result<_>>()?,
             ),
             WitKind::Result { payload, ok, err } => Kind::Result {
@@ -346,6 +459,7 @@ impl<'a> Builder<'a> {
                         .map(|f| (f.name.as_str(), f.offset, f.ty, &f.location))
                         .collect(),
                     depth,
+                    Place::Inside,
                     used,
                 )?;
                 let mut declaration = format!("pub struct {name} {{\n");
@@ -398,8 +512,30 @@ impl<'a> Builder<'a> {
                 let cases = self.cases(&name, id, items, depth, used)?;
                 Kind::Flags(name, cases)
             }
-            WitKind::Resource | WitKind::Own(_) | WitKind::Borrow(_) => {
-                return Err(at(used, "unsupported WIT resource in Wit.call (#679)"));
+            WitKind::Own(resource) | WitKind::Borrow(resource) => {
+                let owned = matches!(row.kind, WitKind::Own(_));
+                match (place, owned) {
+                    (Place::Param, _) | (Place::Direct, true) => {}
+                    (Place::Direct, false) => {
+                        return Err(at(
+                            used,
+                            "unsupported 'borrow' in Wit.call: a borrowed resource must be a parameter itself",
+                        ));
+                    }
+                    (Place::Inside, _) => {
+                        return Err(at(
+                            used,
+                            "unsupported WIT resource inside a list, record or variant in Wit.call",
+                        ));
+                    }
+                }
+                let TypeRef::Id(id) = *resource else {
+                    return Err(at(used, "expected a WIT resource"));
+                };
+                let name = schema.types[id].name.as_ref();
+                let name = name.and_then(|n| self.names.get(n).cloned());
+                let name = name.ok_or_else(|| at(used, "expected a named WIT resource"))?;
+                Kind::Resource { name, owned }
             }
             WitKind::Unsupported(message) => return Err(at(used, message)),
             _ => {
@@ -437,7 +573,9 @@ impl<'a> Builder<'a> {
                 seen.insert(disambiguated.clone());
                 disambiguated
             };
-            let ty = ty.map(|t| self.layout(t, depth + 1, used)).transpose()?;
+            let ty = ty
+                .map(|t| self.layout(t, depth + 1, Place::Inside, used))
+                .transpose()?;
             cases.push(Case { name, ty });
         }
         let mut declaration = format!("pub enum {name} {{\n");
@@ -565,12 +703,6 @@ impl Interface {
                     format!("WIT imports are not supported: {}", f.key),
                 ));
             }
-            if f.resource.is_some() {
-                return Err(at(
-                    &f.location,
-                    "unsupported WIT resource in Wit.call (#679)",
-                ));
-            }
             if f.params.len() > 64 || functions.len() >= 256 {
                 return Err(at(
                     &f.location,
@@ -583,19 +715,41 @@ impl Interface {
         if functions.is_empty() {
             return Err("expected a WIT function export".into());
         }
+        let drops = builder.drops()?;
+        if let Some(i) = functions.iter().position(|f| f.params.len() > 63)
+            && !drops.is_empty()
+        {
+            return Err(at(
+                &origins[i].1,
+                "expected at most 63 parameters beside the session of a WIT resource",
+            ));
+        }
         Ok(Self {
             name: schema.world.clone(),
             functions,
             origins,
+            drops,
             records: builder.records,
             names: builder.names,
         })
+    }
+
+    /// A function of the world, or what drops one of its resources.
+    pub(crate) fn function(&self, name: &str) -> Option<&Function> {
+        self.functions
+            .iter()
+            .chain(&self.drops)
+            .find(|f| f.name == name)
     }
 
     pub fn source(&self) -> Result<String> {
         let mut out = format!("// Generated WIT bindings for {}\n", self.name);
         for record in self.records.values() {
             out.push_str(&record.source);
+        }
+        if !self.drops.is_empty() {
+            self.sessions(&mut out)?;
+            return Ok(out);
         }
         let fn_bases: Vec<String> = self
             .functions
@@ -656,8 +810,178 @@ impl Interface {
     }
 }
 
+/// Bindings of a world with resources. Every function takes a session, because
+/// a resource and the state of its instance end with the instance.
+impl Interface {
+    fn sessions(&self, out: &mut String) -> Result<()> {
+        let functions: Vec<_> = self.functions.iter().chain(&self.drops).collect();
+        let bases: Vec<String> = functions
+            .iter()
+            .map(|f| f.binding.clone().unwrap_or_else(|| ident(&f.name)))
+            .collect();
+        let mut seen = BTreeMap::new();
+        for (f, base) in functions.iter().zip(&bases) {
+            if let Some(other) = seen.insert(base, &f.name) {
+                return Err(format!(
+                    "colliding WIT function names: '{}' and '{other}' both become '{base}'",
+                    f.name
+                )
+                .into());
+            }
+        }
+        let free = |name: &str, taken: &dyn Fn(&str) -> bool, prefix: &str| {
+            let mut name = name.to_owned();
+            while taken(&name) {
+                name.insert_str(0, prefix);
+            }
+            name
+        };
+        let function = |name| free(name, &|n| bases.iter().any(|b| b == n), "wit_");
+        let ty = |name| free(name, &|n| self.records.contains_key(n), "Wit");
+        let (session, handle) = (ty("Session"), ty("SessionRef"));
+        let (open, close, with) = (
+            function("session_open"),
+            function("session_close"),
+            function("with_session"),
+        );
+        let world = &self.name;
+        let (opening, closing) = (super::OPEN, super::CLOSE);
+        out.push_str(&format!(
+            "/// One instance of the component. It lives until `{close}`, a trap or the end of
+/// the scope that owns it, and then drops the resources that are left. The end
+/// of a scope neither waits for the destructors nor reports their errors.
+pub affine struct {session} {{ pub handle: {handle} }}
+
+pub struct {handle} {{ session: Int }}
+
+pub async fn {open}() -> Result[{session}, String] effects {{ Async, Unsafe }} {{
+  let opened: Result[{handle}, String] = await Wit.call({world:?}, {opening:?})
+  match opened {{ Ok(handle) => Ok({session} {{ handle: handle }}), Err(e) => Err(e) }}
+}}
+
+pub async fn {close}(session: {session}) -> Result[Unit, String] effects {{ Async, Unsafe }} {{
+  await Wit.call_unit({world:?}, {closing:?}, session.handle)
+}}
+
+/// Closes the session after `body`, whether or not it fails.
+pub async fn {with}[T](body: async fn({handle}) -> Result[T, String] effects {{ Async, Unsafe }}) -> Result[T, String] effects {{ Async, Unsafe }} {{
+  let session = (await {open}())?
+  let result = await body(session.handle)
+  match await {close}(session) {{
+    Ok(_) => result,
+    Err(e) => match result {{ Ok(_) => Err(e), Err(first) => Err(first) }},
+  }}
+}}
+
+"
+        ));
+        for (f, name) in functions.iter().zip(&bases) {
+            let taken = |n: &str| f.params.iter().any(|p| p.name == n);
+            let session = free("session", &taken, "wit_");
+            let mut params = format!("{session}: {handle}");
+            let mut args = format!("{world:?}, {:?}, {session}", f.name);
+            for p in &f.params {
+                params.push_str(&format!(", {}: {}", p.name, p.ty.owners()));
+                args.push_str(", ");
+                args.push_str(&p.ty.convert(&p.name, false, 0));
+            }
+            let head = |output: &str| {
+                format!(
+                    "pub async fn {name}({params}) -> Result[{output}, String] effects {{ Async, Unsafe }} {{\n"
+                )
+            };
+            match &f.output {
+                None => {
+                    out.push_str(&head("Unit"));
+                    out.push_str(&format!("  await Wit.call_unit({args})\n}}\n\n"));
+                }
+                Some(ty) if ty.owns() => {
+                    out.push_str(&head(&ty.owners()));
+                    out.push_str(&format!(
+                        "  let result: Result[{}, String] = await Wit.call({args})\n  match result {{ Ok(v) => Ok({}), Err(e) => Err(e) }}\n}}\n\n",
+                        ty.source(),
+                        ty.convert("v", true, 0)
+                    ));
+                }
+                Some(ty) => {
+                    out.push_str(&head(&ty.source()));
+                    out.push_str(&format!("  await Wit.call({args})\n}}\n\n"));
+                }
+            }
+        }
+        out.pop();
+        Ok(())
+    }
+}
+
 impl Layout {
+    /// Whether a value contains an `own`.
+    fn owns(&self) -> bool {
+        self.any(&|kind| matches!(kind, Kind::Resource { owned: true, .. }))
+    }
+
+    /// A resource inside data that Shiki can copy is refused before this.
+    fn any(&self, found: &dyn Fn(&Kind) -> bool) -> bool {
+        found(&self.kind)
+            || match &self.kind {
+                Kind::Maybe(t) => t.any(found),
+                Kind::Tuple(items) => items.iter().any(|(_, t)| t.any(found)),
+                Kind::Result { ok, err, .. } => {
+                    [ok, err].into_iter().flatten().any(|t| t.any(found))
+                }
+                _ => false,
+            }
+    }
+
+    /// The type of the bindings, with `Bucket` for an `own`. [`Layout::source`]
+    /// has the type of `Wit.call`, which passes the handle.
+    fn owners(&self) -> String {
+        self.spell(true)
+    }
+
+    /// A value of `Wit.call` as one of the bindings, or the other way.
+    fn convert(&self, value: &str, to_owner: bool, depth: usize) -> String {
+        if !self.owns() {
+            return value.into();
+        }
+        let inner = |t: &Self, value: &str| t.convert(value, to_owner, depth + 1);
+        let v = format!("v{depth}");
+        match &self.kind {
+            Kind::Resource { name, .. } if to_owner => format!("{name} {{ handle: {value} }}"),
+            Kind::Resource { .. } => format!("{value}.handle"),
+            Kind::Maybe(t) => format!(
+                "match {value} {{ Some({v}) => Some({}), None => None }}",
+                inner(t, &v)
+            ),
+            Kind::Tuple(items) => {
+                let names: Vec<_> = (0..items.len()).map(|i| format!("{v}_{i}")).collect();
+                let values = items.iter().zip(&names).map(|((_, t), n)| inner(t, n));
+                format!(
+                    "match {value} {{ ({}) => ({}) }}",
+                    names.join(", "),
+                    values.collect::<Vec<_>>().join(", ")
+                )
+            }
+            Kind::Result { ok, err, .. } => {
+                let arm = |t: &Option<Box<Self>>| match t {
+                    Some(t) => inner(t, &v),
+                    None => v.clone(),
+                };
+                format!(
+                    "match {value} {{ Ok({v}) => Ok({}), Err({v}) => Err({}) }}",
+                    arm(ok),
+                    arm(err)
+                )
+            }
+            _ => value.into(),
+        }
+    }
+
     fn source(&self) -> String {
+        self.spell(false)
+    }
+
+    fn spell(&self, owners: bool) -> String {
         match &self.kind {
             Kind::Int => "Int".into(),
             Kind::Float => "F64".into(),
@@ -666,23 +990,27 @@ impl Layout {
             Kind::Bool => "Bool".into(),
             Kind::Char => "Char".into(),
             Kind::Text => "String".into(),
-            Kind::List(t) => format!("Array[{}]", t.source()),
-            Kind::Maybe(t) => format!("Option[{}]", t.source()),
+            Kind::List(t) => format!("Array[{}]", t.spell(owners)),
+            Kind::Maybe(t) => format!("Option[{}]", t.spell(owners)),
             Kind::Tuple(items) => format!(
                 "({})",
                 items
                     .iter()
-                    .map(|(_, t)| t.source())
+                    .map(|(_, t)| t.spell(owners))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
             Kind::Result { ok, err, .. } => format!(
                 "Result[{}, {}]",
-                ok.as_deref().map_or_else(|| "Unit".into(), Layout::source),
-                err.as_deref().map_or_else(|| "Unit".into(), Layout::source),
+                ok.as_deref()
+                    .map_or_else(|| "Unit".into(), |t| t.spell(owners)),
+                err.as_deref()
+                    .map_or_else(|| "Unit".into(), |t| t.spell(owners)),
             ),
             Kind::Record(name, _) | Kind::Variant { name, .. } => name.clone(),
             Kind::Flags(name, _) => format!("EnumSet[{name}]"),
+            Kind::Resource { name, owned: true } if owners => name.clone(),
+            Kind::Resource { name, .. } => borrowed(name),
         }
     }
 
@@ -739,12 +1067,30 @@ impl Layout {
                     && cases.len() == tags.len()
                     && cases.iter().zip(tags).all(|(c, tag)| *tag == c.name)
             }
+            (Kind::Resource { name, .. }, Data::Record(path, members)) => {
+                let parts = super::data::RESOURCE;
+                named(path, &borrowed(name))
+                    && members.len() == parts.len()
+                    && parts
+                        .iter()
+                        .all(|part| members.iter().any(|(m, d)| m == part && *d == Data::Int))
+            }
             _ => false,
         }
     }
 }
 
+/// The Shiki type of a handle. `name` is already the Shiki name of the owner.
+fn borrowed(name: &str) -> String {
+    format!("{name}Ref")
+}
+
 impl Function {
+    pub fn uses_resources(&self) -> bool {
+        let resource = |ty: &Layout| ty.any(&|kind| matches!(kind, Kind::Resource { .. }));
+        self.params.iter().any(|p| resource(&p.ty)) || self.output.as_ref().is_some_and(resource)
+    }
+
     pub fn check_component(
         &self,
         interface: &Interface,
