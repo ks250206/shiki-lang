@@ -13,16 +13,19 @@ This guide walks through installing Shiki, creating a project, managing dependen
 
 <Steps>
 
-1. **Install the Shiki CLI**
+1. **Install the Shiki CLI (recommended: GitHub Releases archive)**
 
-   Prebuilt development binaries are listed in [Release Candidates](../../../guide/rc/). To build from source, install stable Rust, Git, and a C compiler (GCC/Clang on Linux, Xcode CLT on macOS, MSVC on Windows):
+   Download the prebuilt Stage 2 CLI archive for your OS from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or see [Try the development CLI](../rc/)), verify its SHA-256 and GitHub Artifact Attestation (`gh attestation verify`), extract it, add the extracted folder to `PATH`, and check:
 
    ```sh
-   git clone https://github.com/ks250206/shiki-lang.git
-   cd shiki-lang
-   cargo install --locked --path crates/shiki-cli
-   shiki --version
+   shiki --version --verbose
    ```
+
+   Confirm that `stage2-embedded: true` and `primary-pipeline: stage2` are reported.
+
+   <Aside type="caution" title="Developers only: building from source (Stage 0)">
+     If you are developing the compiler itself, you can build from source with stable Rust, Git, and a C compiler using `cargo install --locked --path crates/shiki-cli`. Without `SHIKI_STAGE2_DIR`, that installs a **Stage 0** bootstrap binary without embedded Stage 2, which differs from the official distributed CLI (`shiki doctor` emits a warning). Everyday users should use the release archives above.
+   </Aside>
 
 2. **Check external tools with `shiki doctor`**
 
@@ -30,6 +33,8 @@ This guide walks through installing Shiki, creating a project, managing dependen
    shiki doctor
    shiki doctor --format json
    ```
+
+   `shiki doctor` reports built-in capabilities, whether Stage 2 is embedded (warning on Stage 0 builds), and external tool status (including Wasmtime 51+ and Node.js 24.2+).
 
    | Tool / Target | Required For | Install |
    | :--- | :--- | :--- |

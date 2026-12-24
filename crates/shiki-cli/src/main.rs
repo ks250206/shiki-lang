@@ -392,7 +392,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki doctor [--format json]
        shiki help [COMMAND]
        shiki <COMMAND> --help
-       shiki --version";
+       shiki --version [--verbose] [--format json|--json]";
 const DIAGNOSTIC_SCHEMA: u32 = 1;
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
@@ -605,6 +605,9 @@ fn command() -> ExitCode {
     let input = RunInput::default();
     let mut positional = vec![];
     let mut json = false;
+    let mut show_version = false;
+    let mut verbose = false;
+    let mut version_json = false;
     let mut timeout = None;
     let mut seed = None;
     #[cfg(not(target_family = "wasm"))]
@@ -808,10 +811,9 @@ fn command() -> ExitCode {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
             }
-            "-V" | "--version" => {
-                println!("shiki {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
+            "-V" | "--version" if !show_version => show_version = true,
+            "-v" | "--verbose" if !verbose => verbose = true,
+            "--json" if !version_json => version_json = true,
             #[cfg(not(target_family = "wasm"))]
             "--stdio" if positional == ["lsp"] => continue,
             #[cfg(not(target_family = "wasm"))]
@@ -834,6 +836,60 @@ fn command() -> ExitCode {
             }
             _ => positional.push(arg),
         }
+    }
+    if show_version {
+        let extra_flags = timeout.is_some()
+            || seed.is_some()
+            || policy_file.is_some()
+            || profile.is_some()
+            || proof.terms
+            || proof.lean
+            || proof.emit
+            || proof.replay.is_some()
+            || proof.trust_set
+            || proof.solvers.is_some()
+            || all
+            || explain
+            || tests.any()
+            || target.is_some()
+            || bindings.is_some()
+            || output.is_some()
+            || wit.is_some()
+            || world.is_some()
+            || pipeline_flag.is_some();
+        #[cfg(not(target_family = "wasm"))]
+        let extra_flags = extra_flags
+            || input.stdin
+            || input.release
+            || opts.locked
+            || opts.offline
+            || opts.registry.is_some();
+        if !positional.is_empty() || extra_flags {
+            return usage_error("usage: shiki --version [--verbose] [--format json|--json]");
+        }
+        if json || version_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&version_metadata()).unwrap()
+            );
+        } else if verbose {
+            println!("shiki {}", env!("CARGO_PKG_VERSION"));
+            println!("commit: {}", env!("SHIKI_GIT_COMMIT"));
+            println!("stage2-embedded: {}", stage2_embedded());
+            println!("primary-pipeline: {}", primary_pipeline());
+            println!("target: {}", env!("SHIKI_TARGET"));
+        } else {
+            println!("shiki {}", env!("CARGO_PKG_VERSION"));
+        }
+        return ExitCode::SUCCESS;
+    }
+    if verbose {
+        return usage_error("--verbose is only supported with --version");
+    }
+    if version_json {
+        return usage_error(
+            "--json is only supported with --version (use --format json for commands)",
+        );
     }
     #[cfg(not(target_family = "wasm"))]
     if input.stdin
@@ -1052,17 +1108,27 @@ fn command() -> ExitCode {
         let tools = environment();
         #[cfg(target_family = "wasm")]
         let tools: Vec<serde_json::Value> = vec![];
+        let stage0_warning = stage0_build_warning_for(stage2_embedded());
+        let warnings: Vec<&str> = stage0_warning.into_iter().collect();
         if json {
+            data["commit"] = json!(env!("SHIKI_GIT_COMMIT"));
+            data["stage2Embedded"] = json!(stage2_embedded());
             #[cfg(not(target_family = "wasm"))]
             {
                 data["primaryPipeline"] = json!(frontend::primary());
             }
+            data["warnings"] = json!(warnings);
             data["environment"] = json!(tools);
             println!("{}", serde_json::to_string_pretty(&data).unwrap());
         } else {
             println!("shiki {} (interpreter)", env!("CARGO_PKG_VERSION"));
+            println!("commit: {}", env!("SHIKI_GIT_COMMIT"));
+            println!("stage2 embedded: {}", stage2_embedded());
             #[cfg(not(target_family = "wasm"))]
             println!("primary pipeline: {}", frontend::primary());
+            if let Some(warning) = stage0_warning {
+                println!("warning: {warning}");
+            }
             for row in data["features"].as_array().unwrap() {
                 println!("{}: {}", row[0].as_str().unwrap(), row[1].as_str().unwrap());
             }
@@ -1372,12 +1438,80 @@ fn environment() -> Vec<serde_json::Value> {
             "--target js and wasm-gc need Node.js 24.2 or later",
         ),
     });
-    rows.push(row(
+    rows.push(wasmtime_environment_row(tool_version(
         "wasmtime",
-        tool_version("wasmtime", &["--version"]),
-        "install Wasmtime for shiki run --target wasm or wasip2",
-    ));
+        &["--version"],
+    )));
     rows
+}
+
+fn stage2_embedded() -> bool {
+    cfg!(shiki_embedded_stage2)
+}
+
+fn primary_pipeline() -> &'static str {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        frontend::primary()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        "stage0"
+    }
+}
+
+fn stage0_build_warning_for(embedded: bool) -> Option<&'static str> {
+    (!embedded).then_some(
+        "Stage 0 build without embedded Stage 2 compiler; behavior and available pipelines differ from the official distributed CLI (download an official release archive from GitHub Releases, or build with SHIKI_STAGE2_DIR)",
+    )
+}
+
+fn version_metadata() -> serde_json::Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("SHIKI_GIT_COMMIT"),
+        "stage2Embedded": stage2_embedded(),
+        "primaryPipeline": primary_pipeline(),
+        "target": env!("SHIKI_TARGET"),
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+const MIN_WASMTIME_MAJOR: u32 = 51;
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_wasmtime_major(version_line: &str) -> Option<u32> {
+    for token in version_line.split_whitespace() {
+        let stripped = token.strip_prefix('v').unwrap_or(token);
+        let head = stripped.split(['.', '-', '+']).next()?;
+        if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+            return head.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn wasmtime_environment_row(version: Option<String>) -> serde_json::Value {
+    match version {
+        None => json!({
+            "name": "wasmtime",
+            "status": "missing",
+            "detail": format!("install Wasmtime {MIN_WASMTIME_MAJOR} or later for shiki run --target wasm or wasip2")
+        }),
+        Some(v) => match parse_wasmtime_major(&v) {
+            Some(major) if major < MIN_WASMTIME_MAJOR => json!({
+                "name": "wasmtime",
+                "status": "outdated",
+                "detail": format!("{v}; --target wasm and wasip2 need Wasmtime {MIN_WASMTIME_MAJOR} or later")
+            }),
+            _ => json!({
+                "name": "wasmtime",
+                "status": "found",
+                "detail": v
+            }),
+        },
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2016,6 +2150,8 @@ const OPTIONS: &[&str] = &[
     "--format",
     "--help",
     "--version",
+    "--verbose",
+    "--json",
     "--lib",
     "--name",
     "--package",
@@ -3914,5 +4050,55 @@ mod tests {
         assert_eq!((&first["line"], &first["column"]), (&json!(3), &json!(10)));
         first["message"] = value["message"].clone();
         assert_eq!(value, first);
+    }
+
+    #[test]
+    fn parse_wasmtime_major_handles_common_version_formats() {
+        assert_eq!(
+            parse_wasmtime_major("wasmtime 51.0.0 (abc1234 2026-01-01)"),
+            Some(51)
+        );
+        assert_eq!(
+            parse_wasmtime_major("wasmtime-cli 50.2.1 (deadbeef 2025-12-01)"),
+            Some(50)
+        );
+        assert_eq!(parse_wasmtime_major("wasmtime v52.1.0-rc.1"), Some(52));
+        assert_eq!(parse_wasmtime_major("wasmtime 24.0.0"), Some(24));
+        assert_eq!(parse_wasmtime_major("wasmtime 51"), Some(51));
+        assert_eq!(parse_wasmtime_major("wasmtime unknown"), None);
+        assert_eq!(parse_wasmtime_major(""), None);
+    }
+
+    #[test]
+    fn wasmtime_environment_row_flags_missing_outdated_and_supported() {
+        let missing = wasmtime_environment_row(None);
+        assert_eq!(missing["name"], "wasmtime");
+        assert_eq!(missing["status"], "missing");
+        assert!(missing["detail"].as_str().unwrap().contains("51"));
+
+        let outdated = wasmtime_environment_row(Some("wasmtime 50.0.1 (abc)".into()));
+        assert_eq!(outdated["status"], "outdated");
+        assert!(outdated["detail"].as_str().unwrap().contains("50.0.1"));
+        assert!(
+            outdated["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Wasmtime 51 or later")
+        );
+
+        let exact = wasmtime_environment_row(Some("wasmtime 51.0.0 (abc)".into()));
+        assert_eq!(exact["status"], "found");
+        assert_eq!(exact["detail"], "wasmtime 51.0.0 (abc)");
+
+        let newer = wasmtime_environment_row(Some("wasmtime 52.3.0".into()));
+        assert_eq!(newer["status"], "found");
+    }
+
+    #[test]
+    fn stage0_warning_triggers_only_when_stage2_not_embedded() {
+        let warning = stage0_build_warning_for(false).expect("Stage 0 should warn");
+        assert!(warning.contains("Stage 0"));
+        assert!(warning.contains("Stage 2"));
+        assert!(stage0_build_warning_for(true).is_none());
     }
 }

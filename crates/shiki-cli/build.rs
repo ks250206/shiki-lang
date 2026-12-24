@@ -83,4 +83,75 @@ fn main() {
         "cargo:rustc-env=SHIKI_TARGET={}",
         std::env::var("TARGET").unwrap()
     );
+    emit_git_commit();
+}
+
+fn emit_git_commit() {
+    println!("cargo:rerun-if-env-changed=SHIKI_GIT_COMMIT");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    if let Some(commit) = non_empty_env("SHIKI_GIT_COMMIT") {
+        println!("cargo:rustc-env=SHIKI_GIT_COMMIT={commit}");
+        return;
+    }
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR");
+    let git_output = |args: &[&str]| -> Option<String> {
+        let mut cmd = std::process::Command::new("git");
+        if let Some(dir) = &manifest_dir {
+            cmd.current_dir(dir);
+        }
+        let output = cmd.args(args).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        (!value.is_empty()).then_some(value)
+    };
+    if let Some(commit) = git_output(&["rev-parse", "HEAD"]) {
+        // Track HEAD and the active branch ref (works in both normal checkouts and worktrees).
+        if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
+            let head = resolve_git_path(&manifest_dir, &head_path);
+            if head.is_file() {
+                println!("cargo:rerun-if-changed={}", head.display());
+                if let Ok(contents) = std::fs::read_to_string(&head)
+                    && let Some(reference) = contents.trim().strip_prefix("ref:")
+                {
+                    let reference = reference.trim();
+                    if let Some(ref_path) = git_output(&["rev-parse", "--git-path", reference]) {
+                        let resolved = resolve_git_path(&manifest_dir, &ref_path);
+                        if resolved.is_file() {
+                            println!("cargo:rerun-if-changed={}", resolved.display());
+                        }
+                    }
+                    if let Some(packed) = git_output(&["rev-parse", "--git-path", "packed-refs"]) {
+                        let resolved = resolve_git_path(&manifest_dir, &packed);
+                        if resolved.is_file() {
+                            println!("cargo:rerun-if-changed={}", resolved.display());
+                        }
+                    }
+                }
+            }
+        }
+        println!("cargo:rustc-env=SHIKI_GIT_COMMIT={commit}");
+        return;
+    }
+    let fallback = non_empty_env("GITHUB_SHA").unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=SHIKI_GIT_COMMIT={fallback}");
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_git_path(manifest_dir: &Option<std::ffi::OsString>, raw: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else if let Some(dir) = manifest_dir {
+        std::path::Path::new(dir).join(path)
+    } else {
+        path
+    }
 }

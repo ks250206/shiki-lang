@@ -56,13 +56,16 @@ class Cleanroom(unittest.TestCase):
         version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
         path = self.work / "candidate.zip"
         files = {EXE: b"binary"}
-        manifest = dict(version=version, target="host",
+        revision = "a" * 40
+        manifest = dict(version=version, target="host", revision=revision,
                         files={EXE: hashlib.sha256(files[EXE]).hexdigest()})
         files["manifest.json"] = json.dumps(manifest).encode()
         pack(path, files)
         with self.assertRaisesRegex(ValueError, "target"):
             unpack(path, self.work, "other")
-        cli, actual = unpack(path, self.work, None)
+        with self.assertRaisesRegex(ValueError, "revision"):
+            unpack(path, self.work, "host", revision="b" * 40)
+        cli, actual = unpack(path, self.work, None, revision=revision)
         self.assertEqual(cli.read_bytes(), files[EXE])
         self.assertEqual(actual, version)
         pack(path, {**files, EXE: b"broken"})

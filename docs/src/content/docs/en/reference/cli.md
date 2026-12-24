@@ -32,7 +32,8 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki debug FILE --interactive [--break LINE]` | Interactive step debugger |
 | `shiki bench FILE` / `shiki profile FILE` | Measure mean, median, p95 and calls per second for each `@bench` function (the Rust CLI times main when none are present) / profile allocations |
 | `shiki add` / `remove` / `lock` / `update` / `publish` / `mirror` / `sbom` | Dependency, lockfile, registry, and CycloneDX SBOM management |
-| `shiki doctor [--format json]` | List enabled features and external toolchain availability |
+| `shiki doctor [--format json]` | List enabled features, Stage 2 embedding status (warns on Stage 0 builds), and external toolchain availability (including Wasmtime 51+ and Node.js 24.2+) |
+| `shiki --version [--verbose] [--format json\|--json]` | Print version (`--verbose` / `--json` also report commit SHA, `stage2Embedded`, and effective `primaryPipeline`) |
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
@@ -307,7 +308,7 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 
 ## Which compiler runs?
 
-The distributed `shiki` embeds Stage 2 in one executable. Check `primaryPipeline` with `shiki doctor --format=json` or `shiki abi`. A plain Cargo build starts with Stage 0. For recovery use `shiki --frontend stage0 check app.shiki` or set `SHIKI_FRONTEND=stage0`. Developers can select a trusted external Stage 2 with `SHIKI_STAGE2_BIN`.
+The distributed `shiki` embeds Stage 2 in one executable. Check `commit`, `stage2Embedded`, and `primaryPipeline` with `shiki --version --verbose`, `shiki --version --json`, `shiki doctor --format=json`, or `shiki abi`. A plain Cargo build starts with Stage 0 and `shiki doctor` warns that it differs from the official distributed CLI. For recovery use `shiki --frontend stage0 check app.shiki` or set `SHIKI_FRONTEND=stage0`. Developers can select a trusted external Stage 2 with `SHIKI_STAGE2_BIN`.
 
 Stage 2 checks source before the Rust Host Bridge handles the default interpreter, explicit pipelines and tracing, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. Package editing, notebooks and environment commands run on the host. Standalone Stage 2 defaults to native execution.
 

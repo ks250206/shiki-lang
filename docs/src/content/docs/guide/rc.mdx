@@ -15,25 +15,42 @@ GPU 用の単体実行ファイルをビルドするには、CLI と `lib/shiki/
 
 ## CLI を入手する
 
+タグ付きリリースは [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) から Linux x86-64・macOS（Apple Silicon）・Windows x64 の 3 OS 分のアーカイブ、`shiki-lang.vsix`、`SHA256SUMS.txt` を一括配布します（3 OS と VSIX の全検証に通ったコミットのみ公開）。
+
 <Candidate />
 
-Linux は glibc 用、macOS は Apple Silicon 用、Windows は x64 の MSVC 用です。いずれも GPU 機能を含まないビルドです。動作確認した環境は [GitHub Actions の各ジョブ](https://github.com/ks250206/shiki-lang/actions/workflows/ci.yml) で確認できます。
+Linux は glibc 2.39 以降（Ubuntu 24.04 LTS 以降基準）、macOS は Apple Silicon 用、Windows は x64 の MSVC 用です。動作確認した環境は [GitHub Actions の各ジョブ](https://github.com/ks250206/shiki-lang/actions/workflows/ci.yml) および [Release ワークフロー](https://github.com/ks250206/shiki-lang/actions/workflows/release.yml) で確認できます。
 
 ## ダウンロードを検証する
 
-ZIP と対応する `.sha256` を同じ空のフォルダに保存します。Linux と macOS では、そのフォルダで次を実行します。Linux で `shasum` がない場合は `sha256sum -c shiki-*.zip.sha256` でも照合できます。
+### 1. SHA-256 チェックサムの照合
+
+ZIP と対応する `.sha256`（または GitHub Releases の `SHA256SUMS.txt`）を同じ空のフォルダに保存します。Linux と macOS では、そのフォルダで次を実行します。Linux で `shasum` がない場合は `sha256sum -c shiki-*.zip.sha256`（または `sha256sum -c SHA256SUMS.txt`）でも照合できます。
 
 ```sh
 shasum -a 256 -c shiki-*.zip.sha256
 ```
 
-Windows の PowerShell では、次のコマンドで表示した値をこのページの SHA-256 と照合します。英字の大文字と小文字は区別しません。
+Windows の PowerShell では、次のコマンドで表示した値をこのページまたは `SHA256SUMS.txt` の SHA-256 と照合します。英字の大文字と小文字は区別しません。
 
 ```powershell
 Get-FileHash .\shiki-*.zip -Algorithm SHA256
 ```
 
-値が一致しなければ実行を中止してください。チェックサムでダウンロードの破損を検出できます。配布中の ZIP にはコード署名がありません。OS が実行を制限する場合や、発行元を自分で確認したい場合は、[ソースからのビルド](../start/)を利用してください。
+### 2. GitHub Artifact Attestations によるビルド来歴の検証
+
+GitHub Releases から取得した ZIP と `shiki-lang.vsix` には、`actions/attest-build-provenance` による暗号学的なビルド来歴証明（SLSA build provenance）が付与されています。[GitHub CLI (`gh`)](https://cli.github.com/) で以下を実行し、`ks250206/shiki-lang` のリリースワークフローから生成されたことを検証してください。
+
+```sh
+gh attestation verify shiki-*.zip --repo ks250206/shiki-lang
+gh attestation verify shiki-lang.vsix --repo ks250206/shiki-lang
+```
+
+### SHA-256 単体の脅威モデル上の限界
+
+SHA-256 の照合だけで検出できるのは **転送時の破損**、および **信頼できる別経路で得たハッシュ値との不一致** に限られます。配布サーバーやリリース資産が侵害された場合、攻撃者はアーカイブ本体と `.sha256` / `SHA256SUMS.txt` を同時に差し替えることができるため、SHA-256 単体では「正規の CI ワークフローがリポジトリの該当コミットからビルドした」ことを証明できません。
+
+そのため、GitHub Releases の配布物には `gh attestation verify` による来歴証明の検証を併用してください。値が一致しない場合や attestation の検証に失敗した場合は実行を中止してください。なお、現時点の配布 ZIP には OS 固有のコード署名（macOS の公証・Windows Authenticode）はありません。OS が実行を制限する場合や、手元でソースから再現したい場合は、[ソースからのビルド](../start/)を利用してください。
 
 ## サンプルを実行する
 
@@ -41,12 +58,14 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 
 ```sh
 ./shiki --version
+./shiki --version --verbose
+./shiki doctor
 ./shiki compat --against specification/edition-2026.json
 ./shiki run examples/text.shiki
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 0.9.0` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 0.9.0` が表示され、`--version --verbose`（または `--version --json`）でコミット SHA、`stage2-embedded: true`、`primary-pipeline: stage2` が確認できます。互換性の結果に `"compatible":true` が含まれることも確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)

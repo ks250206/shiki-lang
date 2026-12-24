@@ -2,9 +2,11 @@
 
 Shiki（式）の公式 VS Code 拡張です。拡張子が `.shiki` のファイルで構文を色分けし、型情報、補完、定義への移動、診断、保存時の整形を提供します。
 
-1. [shiki-lang](https://github.com/ks250206/shiki-lang) のルートで `cargo install --locked --path crates/shiki-cli` を実行します。
-2. VS Code のコマンドパレットで「拡張機能: VSIX からのインストール」を選び、`shiki-lang.vsix` を指定します。
+1. [GitHub Releases](https://github.com/ks250206/shiki-lang/releases)（または [開発版 CLI の配布ページ](https://ks250206.github.io/shiki-lang/guide/rc/)）から OS に合う配布 ZIP をダウンロード・検証して展開し、中の `shiki`（Windows は `shiki.exe`）に PATH を通します。
+2. VS Code のコマンドパレットで「拡張機能: VSIX からのインストール」を選び、同じリリースに含まれる `shiki-lang.vsix` を指定します。
 3. 信頼したワークスペースで `.shiki` ファイルを開きます。CLI にパスが通っていない場合は、ユーザー設定の `shiki.executablePath` に実行ファイルの絶対パスを指定し、ウィンドウを再読み込みします。
+
+> **開発者向け（ソースビルド）:** `cargo install --locked --path crates/shiki-cli` は Stage 2 を埋め込まない Stage 0 ビルドをインストールします（`shiki doctor` が警告を表示します）。通常利用では上記の配布アーカイブを使ってください。
 
 ## Notebook
 

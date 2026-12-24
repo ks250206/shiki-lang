@@ -101,13 +101,14 @@ def environment(work):
     return env
 
 
-def unpack(path, work, target):
+def unpack(path, work, target, revision=None):
     version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
     with zipfile.ZipFile(path) as archive:
         prefix = path.stem + "/"
         manifest = json.loads(archive.read(prefix + "manifest.json"))
         require(manifest["version"] == version, "wrong release")
         require(not target or manifest["target"] == target, "wrong target")
+        require(not revision or manifest.get("revision") == revision, "wrong revision")
         files = manifest["files"]
         require(sorted(archive.namelist()) == sorted(prefix + f for f in [*files, "manifest.json"]),
                 "unexpected ZIP contents")
@@ -207,7 +208,7 @@ def verify_gpu(work, cli, env):
         print("GPU native: adapter unavailable, verified SHK-B002", flush=True)
 
 
-def exercise(work, cli, version):
+def exercise(work, cli, version, revision=None):
     env = environment(work)
 
     def run(*args, stdin=b"", fails=False):
@@ -225,6 +226,34 @@ def exercise(work, cli, version):
     manifest = json.loads((cli.parent / "manifest.json").read_bytes())
     require(abi["primaryPipeline"] == "stage2" and abi["targets"]["native"] == manifest["target"],
             "wrong embedded compiler")
+    expected_revision = revision or manifest.get("revision")
+    version_meta = json.loads(run(cli, "--version", "--json").stdout)
+    require(
+        version_meta["version"] == version
+        and version_meta["stage2Embedded"] is True
+        and version_meta["primaryPipeline"] == "stage2"
+        and version_meta["target"] == manifest["target"]
+        and (not expected_revision or version_meta["commit"] == expected_revision),
+        f"wrong version metadata: {version_meta}",
+    )
+    verbose_text = run(cli, "--version", "--verbose").stdout.decode().replace("\r\n", "\n")
+    require(
+        verbose_text.startswith(f"shiki {version}\n")
+        and "stage2-embedded: true\n" in verbose_text
+        and "primary-pipeline: stage2\n" in verbose_text,
+        f"wrong verbose version: {verbose_text!r}",
+    )
+    doctor = json.loads(run(cli, "doctor", "--format=json").stdout)
+    require(
+        doctor["version"] == version
+        and doctor["stage2Embedded"] is True
+        and doctor["primaryPipeline"] == "stage2"
+        and not doctor.get("warnings"),
+        f"unexpected doctor output: {doctor}",
+    )
+    wasmtime_row = next((t for t in doctor["environment"] if t["name"] == "wasmtime"), None)
+    require(wasmtime_row is not None and wasmtime_row["status"] == "found",
+            f"expected Wasmtime >= 51 in cleanroom: {wasmtime_row}")
     inventory = json.loads((cli.parent / "dependencies.json").read_bytes())
     notices = (cli.parent / "THIRD-PARTY.txt").read_text(encoding="utf-8")
     for name in ("providers", "host_providers", "gpu"):
@@ -321,14 +350,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--zip", type=Path, required=True)
     parser.add_argument("--target")
+    parser.add_argument("--revision", help="require manifest.json and CLI commit to match this SHA")
+    parser.add_argument("--work-dir", type=Path,
+                        help="optional pre-created empty cleanroom directory outside the checkout")
     args = parser.parse_args()
-    base = Path(tempfile.gettempdir()).resolve()
-    if base.is_relative_to(ROOT):
-        base = ROOT.parent
-    with tempfile.TemporaryDirectory(prefix="shiki offline ", dir=base, ignore_cleanup_errors=True) as tmp:
-        work = Path(tmp).resolve()
+    if args.work_dir:
+        work = args.work_dir.resolve()
         require(not work.is_relative_to(ROOT), "temporary directory inside checkout")
-        exercise(work, *unpack(args.zip, work, args.target))
+        work.mkdir(parents=True, exist_ok=True)
+        require(not any(work.iterdir()), f"cleanroom work directory is not empty: {work}")
+        exercise(work, *unpack(args.zip, work, args.target, args.revision), revision=args.revision)
+    else:
+        base = Path(tempfile.gettempdir()).resolve()
+        if base.is_relative_to(ROOT):
+            base = ROOT.parent
+        with tempfile.TemporaryDirectory(prefix="shiki offline ", dir=base, ignore_cleanup_errors=True) as tmp:
+            work = Path(tmp).resolve()
+            require(not work.is_relative_to(ROOT), "temporary directory inside checkout")
+            exercise(work, *unpack(args.zip, work, args.target, args.revision), revision=args.revision)
     print("Cleanroom passed")
 
 

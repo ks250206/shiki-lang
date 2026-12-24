@@ -7,8 +7,29 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 
 Keep the CLI together with its `lib/shiki/` directory for standalone GPU builds. The archive includes the native and GPU providers. The CLI embeds the WASI runner and provider. See [target support](../../reference/targets/) for WASI 0.2, typed components and WebGPU.
 
-Download `0.9.0` from the [archive list](../../../guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. Save the ZIP and its matching SHA-256 file together. On Linux, run `sha256sum -c shiki-*.zip.sha256` before extracting the archive into an empty directory.
+Download `0.9.0` from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (all 3 OS archives, `shiki-lang.vsix`, and `SHA256SUMS.txt` are published together only after every OS build and cleanroom check succeeds) or from the [archive list](../../../guide/rc/) for Linux x86-64 (glibc 2.39+ / Ubuntu 24.04 LTS+), macOS on Apple Silicon, or Windows x64.
 
-Run `./shiki --version` in the extracted directory (use `.\shiki.exe --version` on Windows). Expect `shiki 0.9.0`. See [Edition compatibility](../../reference/compatibility/) for the review history.
+## Verify downloads
+
+1. **Verify SHA-256 checksums** — Save the ZIP and its matching `.sha256` file (or `SHA256SUMS.txt` from GitHub Releases) in the same empty directory:
+   ```sh
+   sha256sum -c shiki-*.zip.sha256
+   # or, for a GitHub Release bundle:
+   sha256sum -c SHA256SUMS.txt
+   ```
+   On macOS you can also run `shasum -a 256 -c shiki-*.zip.sha256`. On Windows PowerShell, compare `Get-FileHash .\shiki-*.zip -Algorithm SHA256` against the published digest.
+2. **Verify build provenance with GitHub Artifact Attestations** — Tagged GitHub Release ZIPs and `shiki-lang.vsix` carry signed build provenance attestations (`actions/attest-build-provenance`). Verify them with the [GitHub CLI (`gh`)](https://cli.github.com/):
+   ```sh
+   gh attestation verify shiki-*.zip --repo ks250206/shiki-lang
+   gh attestation verify shiki-lang.vsix --repo ks250206/shiki-lang
+   ```
+
+### Threat-model limits of SHA-256 alone
+
+SHA-256 checksums alone only detect accidental download corruption or changes relative to an independently trusted digest. If the download host or release storage were compromised, an attacker could replace both an archive and its `.sha256` / `SHA256SUMS.txt` file simultaneously. Always verify GitHub Release artifacts with `gh attestation verify` so the artifact is cryptographically bound to the exact `ks250206/shiki-lang` release workflow run and source commit. Note that OS-level code signing (macOS notarization / Windows Authenticode) is still separate; stop immediately if checksum or attestation verification fails.
+
+## Inspect the extracted CLI
+
+Run `./shiki --version` in the extracted directory (use `.\shiki.exe --version` on Windows). Expect `shiki 0.9.0`. Use `./shiki --version --verbose` or `./shiki --version --json` to inspect the embedded commit SHA, `stage2Embedded: true`, and `primaryPipeline: "stage2"`, and run `./shiki doctor` to verify local toolchains (including Wasmtime 51+). See [Edition compatibility](../../reference/compatibility/) for the review history.
 
 ADR 0317 adopted SemVer 0.x. The milestones are `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0` for Phases 6–11. Version 0.8.0 covered Phases 9 and 10. Phase 11 adds dense bytes, packed numeric arrays, scientific computing and publication graphics in 0.9.0.

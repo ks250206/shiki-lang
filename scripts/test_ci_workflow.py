@@ -1001,5 +1001,106 @@ class RetryUnacquiredRunnerTests(unittest.TestCase):
         self.assertFalse(should)
 
 
+class ReleaseWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.release = _load_yaml(WORKFLOWS_DIR / "release.yml")
+        self.jobs = self.release["jobs"]
+
+    def test_triggers_concurrency_and_timeouts(self):
+        self.assertEqual(self.release["on"]["push"]["tags"], ["v*.*.*"])
+        self.assertIn("workflow_dispatch", self.release["on"])
+        self.assertIs(self.release["concurrency"]["cancel-in-progress"], False)
+        for name, job in self.jobs.items():
+            self.assertIn("timeout-minutes", job, f"release job {name!r} missing timeout-minutes")
+            self.assertIsInstance(job["timeout-minutes"], int, name)
+            self.assertGreater(job["timeout-minutes"], 0, name)
+
+    def test_minimal_permissions_only_on_publish_job(self):
+        self.assertEqual(self.release["permissions"], {"contents": "read"})
+        for name, job in self.jobs.items():
+            if name == "publish":
+                self.assertEqual(
+                    job.get("permissions"),
+                    {
+                        "contents": "write",
+                        "id-token": "write",
+                        "attestations": "write",
+                    },
+                )
+            else:
+                self.assertNotIn("permissions", job, f"{name} must inherit read-only permissions")
+
+    def test_all_external_actions_are_sha_pinned_and_wasmtime_uses_composite_action(self):
+        sha_pin = re.compile(r"^[^/]+/[^@]+@[0-9a-f]{40}$")
+        for name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if not uses or uses.startswith("./"):
+                    continue
+                self.assertRegex(uses, sha_pin, f"{name}: unpinned action {uses!r}")
+        text = (WORKFLOWS_DIR / "release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("wasmtime-v51.0.0", text)
+        for os_job in ("build-linux", "build-macos", "build-windows"):
+            steps = self.jobs[os_job]["steps"]
+            self.assertTrue(
+                any(s.get("uses") == "./.github/actions/install-wasmtime" for s in steps),
+                f"{os_job} must install Wasmtime via SHA-256-pinned composite action",
+            )
+
+    def test_all_or_nothing_three_os_gate_and_supply_chain_attestation(self):
+        pub = self.jobs["publish"]
+        self.assertEqual(
+            set(pub["needs"]),
+            {
+                "verify-tag",
+                "editor",
+                "build-linux",
+                "verify-linux-glibc",
+                "build-macos",
+                "build-windows",
+            },
+        )
+        steps = pub["steps"]
+        attest_steps = [
+            s for s in steps
+            if s.get("uses", "").startswith("actions/attest-build-provenance@")
+        ]
+        self.assertEqual(len(attest_steps), 1)
+        subject_path = attest_steps[0]["with"]["subject-path"]
+        self.assertIn("dist/release/shiki-*.zip", subject_path)
+        self.assertIn("dist/release/shiki-lang.vsix", subject_path)
+        self.assertEqual(
+            attest_steps[0]["if"],
+            "needs.verify-tag.outputs.should_publish == 'true'",
+        )
+        runs = "\n".join(s.get("run", "") for s in steps)
+        self.assertIn("scripts/release_tag.py stage", runs)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", runs)
+        self.assertIn("gh release create", runs)
+        self.assertIn("--verify-tag", runs)
+
+    def test_tag_check_linux_glibc_and_windows_offline_isolation(self):
+        verify_runs = "\n".join(s.get("run", "") for s in self.jobs["verify-tag"]["steps"])
+        self.assertIn("scripts/release_tag.py check", verify_runs)
+
+        glibc = self.jobs["verify-linux-glibc"]
+        self.assertEqual(glibc["container"]["image"], "ubuntu:24.04")
+        glibc_runs = "\n".join(s.get("run", "") for s in glibc["steps"])
+        self.assertIn("GLIBC_", glibc_runs)
+        self.assertIn("--version", glibc_runs)
+        self.assertIn("--verbose", glibc_runs)
+        self.assertIn("--target native", glibc_runs)
+
+        for os_job in ("build-linux", "build-macos", "build-windows"):
+            runs = "\n".join(s.get("run", "") for s in self.jobs[os_job]["steps"])
+            self.assertIn("cleanroom_e2e.py", runs, os_job)
+            self.assertIn("--revision", runs, os_job)
+
+        win_runs = "\n".join(s.get("run", "") for s in self.jobs["build-windows"]["steps"])
+        self.assertIn("New-NetFirewallRule", win_runs)
+        self.assertIn("Remove-NetFirewallRule", win_runs)
+        self.assertIn("--work-dir", win_runs)
+
+
 if __name__ == "__main__":
     unittest.main()

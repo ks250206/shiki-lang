@@ -117,16 +117,23 @@ class Bootstrap(unittest.TestCase):
                 (artifacts / name).write_bytes(data)
             (artifacts / "core.txt").write_bytes(b"intermediate dump")
             host = "x86_64-unknown-linux-gnu"
+            revision = "1234567890abcdef1234567890abcdef12345678"
             destination = root / "dist/stage2"
-            keep_stage2_artifacts(artifacts, destination, host)
+            keep_stage2_artifacts(artifacts, destination, host, revision=revision)
             self.assertEqual(
                 {path.name: path.read_bytes() for path in destination.iterdir()},
-                {**content, "host": host.encode()},
+                {**content, "host": host.encode(), "revision": revision.encode()},
             )
             # The exported bundle must feed candidate packaging without re-emission.
             with patch("sys.platform", "linux"), patch("candidate.emit_stage2") as emit:
-                output = reuse_stage2(destination, root / "work", root / "cargo", host)
+                output = reuse_stage2(
+                    destination, root / "work", root / "cargo", host, revision=revision
+                )
                 emit.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "revision mismatch"):
+                reuse_stage2(
+                    destination, root / "work-bad", root / "cargo", host, revision="0" * 40
+                )
             self.assertEqual(
                 {path.name: path.read_bytes() for path in output.iterdir()},
                 {name: content[name] for name in ("program.o", "runtime.c", "compiler_host.c")},

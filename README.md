@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **0.9.0** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **0.9.0** and verify its SHA-256 and provenance attestation](https://ks250206.github.io/shiki-lang/guide/rc/) or get tagged releases from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) for Linux x86-64 (glibc 2.39+), macOS on Apple Silicon, or Windows x64. The official release archive includes the Stage 2 embedded CLI, native/GPU providers, and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
 
@@ -69,24 +69,39 @@ Browse the [standard library reference](https://ks250206.github.io/shiki-lang/re
 
 ## Try Shiki
 
-Install stable Rust with Cargo and a C toolchain. From the repository root, run
+For everyday use, download the prebuilt Stage 2 CLI archive for Linux x86-64, macOS (Apple Silicon), or Windows x64 from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or the [download and verification guide](https://ks250206.github.io/shiki-lang/guide/rc/)), extract it, and run:
 
 ~~~sh
-cargo run -- run examples/hello.shiki
-cargo run -- run examples/modules/main.shiki
-cargo run -- run examples/traits.shiki
-cargo run -- run examples/collections.shiki
-cargo run -- check examples/tree.shiki
-cargo run -- run examples/factorial.shiki
-cargo run -- test examples/factorial.shiki
+./shiki --version --verbose
+./shiki doctor
+./shiki run examples/hello.shiki
+./shiki test examples/factorial.shiki
 ~~~
 
-The first command prints `Hello, Shiki!`. The factorial example prints `3628800` and contains a separate `@test` function. To install the CLI locally, use `cargo install --locked --path crates/shiki-cli`.
+The first example prints `Hello, Shiki!`. The factorial example prints `3628800` and contains a separate `@test` function.
 
 ~~~shiki
 fn main() effects { Console } {
   println("Hello, Shiki!")
 }
+~~~
+
+### Building from source (developers / Stage 0 bootstrap)
+
+> **Note:** A plain `cargo run` or `cargo install --locked --path crates/shiki-cli` builds the **Stage 0** Rust bootstrap CLI without the embedded Stage 2 compiler (`stage2Embedded: false`). It differs from the official distributed CLI (`shiki doctor` emits a warning on Stage 0 builds). Use a release archive from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) unless you are developing the compiler or building with `SHIKI_STAGE2_DIR`.
+
+Install stable Rust with Cargo and a C toolchain. From the repository root, run:
+
+~~~sh
+cargo run --locked -- run examples/hello.shiki
+cargo run --locked -- run examples/modules/main.shiki
+cargo run --locked -- run examples/traits.shiki
+cargo run --locked -- run examples/collections.shiki
+cargo run --locked -- check examples/tree.shiki
+cargo run --locked -- run examples/factorial.shiki
+cargo run --locked -- test examples/factorial.shiki
+# Developer-only Stage 0 CLI install (no embedded Stage 2):
+cargo install --locked --path crates/shiki-cli
 ~~~
 
 ## Guide development
