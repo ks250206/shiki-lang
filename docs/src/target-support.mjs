@@ -390,9 +390,15 @@ const MODULE_OVERRIDES = {
   sys: cliOnlyModule('システム情報・シグナル・一時ファイル (--policy system/signals/files)', 'System info, signals & temp files (--policy system/signals/files)', {
     browser: NO_CARGO_LIB('files'),
   }),
-  web: cliOnlyModule('HTTP/1.1・HTTP/2・HTTP/3 サーバ/クライアント (--policy listen/network)', 'HTTP/1.1, HTTP/2 & HTTP/3 servers/clients (--policy listen/network)', {
-    browser: NO_CARGO_LIB('binary, files'),
-  }),
+  web: {
+    interpreter: full('完全対応（HTTP/1.1・HTTP/2・HTTP/3 サーバ/クライアント、設定付きクライアント: リダイレクト・gzip 自動展開・Cookie・明示的プロキシ。--policy 要）', 'Full support (HTTP/1.1, HTTP/2 & HTTP/3 servers/clients, configurable client with redirects, gzip auto-decompress, cookies & explicit proxy; requires --policy)'),
+    native: full('完全対応（--pipeline core で単体実行ファイルに対応。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core; requires --policy; gzip auto-decompress bundles compress)'),
+    wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
+    wasm_gc: WASM_GC_NO,
+    js: no('未対応（JS ターゲットでは利用不可）', 'Unsupported on the JS target'),
+    playground: no('未対応（ブラウザ Playground にはホスト権限なし）', 'Unsupported (no host capabilities in Playground)'),
+    browser: NO_CARGO_LIB('binary, compress, files'),
+  },
   email: {
     interpreter: full('完全対応（MIME メッセージ構築は純粋、SMTP 送信は --policy smtp 要）', 'Full support (MIME builder is pure; SMTP delivery requires --policy smtp)'),
     native: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は CLI 専用・同梱: binary）', 'Partial (pure MIME builder only; SMTP delivery is CLI-only; bundled: binary)'),

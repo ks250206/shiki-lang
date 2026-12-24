@@ -868,3 +868,488 @@ impl Response {
     Ok(with_cors(self, opts.allow_origin, opts.allow_methods, opts.allow_headers))
   }
 }
+
+// --- Pure in-memory Cookie Jar & HTTP-date parsing (ADR 0384) ---
+
+pub struct StoredCookie {
+  pub name: String,
+  pub value: String,
+  pub domain: String,
+  pub path: String,
+  pub secure: Bool,
+  pub http_only: Bool,
+  pub expires_at_ms: Option[Int],
+}
+
+pub struct CookieJar {
+  pub cookies: Array[StoredCookie],
+}
+
+pub fn cookie_jar() -> CookieJar {
+  CookieJar { cookies: [] }
+}
+
+fn split_non_empty_spaces(s: String) -> Array[String] {
+  let mut out: Array[String] = []
+  for part in s.split(" ") {
+    let trimmed = part.trim()
+    if !trimmed.is_empty() {
+      out = out.push(trimmed)
+    }
+  }
+  out
+}
+
+fn parse_ascii_uint(s: String) -> Option[Int] {
+  if s.is_empty() {
+    return None
+  }
+  for c in s.chars() {
+    if !(c >= '0' && c <= '9') {
+      return None
+    }
+  }
+  s.to_int()
+}
+
+fn parse_http_month(mon: String) -> Option[Int] {
+  match ascii_lower(mon) {
+    "jan" => Some(1),
+    "feb" => Some(2),
+    "mar" => Some(3),
+    "apr" => Some(4),
+    "may" => Some(5),
+    "jun" => Some(6),
+    "jul" => Some(7),
+    "aug" => Some(8),
+    "sep" => Some(9),
+    "oct" => Some(10),
+    "nov" => Some(11),
+    "dec" => Some(12),
+    _ => None,
+  }
+}
+
+fn http_days_in_month(year: Int, month: Int) -> Int {
+  if month == 2 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    return if leap { 29 } else { 28 }
+  }
+  if month == 4 || month == 6 || month == 9 || month == 11 {
+    return 30
+  }
+  31
+}
+
+fn days_from_civil(year_in: Int, month: Int, day: Int) -> Int {
+  let y = if month <= 2 { year_in - 1 } else { year_in }
+  let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+  let yoe = y - era * 400
+  let m_adj = if month > 2 { month - 3 } else { month + 9 }
+  let doy = (153 * m_adj + 2) / 5 + day - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+}
+
+fn parse_hms(s: String) -> Option[(Int, Int, Int)] {
+  let parts = s.split(":")
+  if parts.len() != 3 {
+    return None
+  }
+  let h = parse_ascii_uint(parts[0])?
+  let m = parse_ascii_uint(parts[1])?
+  let sec = parse_ascii_uint(parts[2])?
+  if h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 59 {
+    return None
+  }
+  Some((h, m, sec))
+}
+
+fn build_http_timestamp(year: Int, month: Int, day: Int, hms: (Int, Int, Int)) -> Result[Int, String] {
+  if year < 1601 || year > 9999 || month < 1 || month > 12 {
+    return Err("invalid HTTP date")
+  }
+  if day < 1 || day > http_days_in_month(year, month) {
+    return Err("invalid HTTP date")
+  }
+  let days = days_from_civil(year, month, day)
+  let secs = days * 86400 + hms.0 * 3600 + hms.1 * 60 + hms.2
+  Ok(secs * 1000)
+}
+
+// Parse an RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, RFC 850, or asctime)
+// into Unix epoch milliseconds.
+pub fn parse_http_date(text: String) -> Result[Int, String] {
+  if text.byte_len() > 128 {
+    return Err("invalid HTTP date")
+  }
+  let trimmed = text.trim()
+  let tokens = split_non_empty_spaces(trimmed)
+  // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+  if tokens.len() == 6 && tokens[0].ends_with(",") {
+    let tz = ascii_lower(tokens[5])
+    if tz != "gmt" && tz != "utc" {
+      return Err("invalid HTTP date timezone")
+    }
+    let day = parse_ascii_uint(tokens[1]).ok_or("invalid HTTP date")?
+    let month = parse_http_month(tokens[2]).ok_or("invalid HTTP date")?
+    let year = parse_ascii_uint(tokens[3]).ok_or("invalid HTTP date")?
+    let hms = parse_hms(tokens[4]).ok_or("invalid HTTP date")?
+    return build_http_timestamp(year, month, day, hms)
+  }
+  // Obsolete RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+  if tokens.len() == 4 && tokens[0].ends_with(",") {
+    let tz = ascii_lower(tokens[3])
+    if tz != "gmt" && tz != "utc" {
+      return Err("invalid HTTP date timezone")
+    }
+    let dmy = tokens[1].split("-")
+    if dmy.len() != 3 {
+      return Err("invalid HTTP date")
+    }
+    let day = parse_ascii_uint(dmy[0]).ok_or("invalid HTTP date")?
+    let month = parse_http_month(dmy[1]).ok_or("invalid HTTP date")?
+    let yy = parse_ascii_uint(dmy[2]).ok_or("invalid HTTP date")?
+    let year = if dmy[2].len() == 2 {
+      if yy >= 70 { 1900 + yy } else { 2000 + yy }
+    } else {
+      yy
+    }
+    let hms = parse_hms(tokens[2]).ok_or("invalid HTTP date")?
+    return build_http_timestamp(year, month, day, hms)
+  }
+  // Obsolete asctime: "Sun Nov  6 08:49:37 1994"
+  if tokens.len() == 5 && !tokens[0].ends_with(",") {
+    let month = parse_http_month(tokens[1]).ok_or("invalid HTTP date")?
+    let day = parse_ascii_uint(tokens[2]).ok_or("invalid HTTP date")?
+    let hms = parse_hms(tokens[3]).ok_or("invalid HTTP date")?
+    let year = parse_ascii_uint(tokens[4]).ok_or("invalid HTTP date")?
+    return build_http_timestamp(year, month, day, hms)
+  }
+  Err("invalid HTTP date")
+}
+
+fn is_cookie_token(name: String) -> Bool {
+  if name.is_empty() || name.byte_len() > 256 {
+    return false
+  }
+  for c in name.chars() {
+    let b = c.to_int()
+    let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 33 || (b >= 35 && b <= 39) || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn is_cookie_value(val: String) -> Bool {
+  if val.byte_len() > 4000 {
+    return false
+  }
+  let inner = if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+    val.substring(1, val.len() - 1).unwrap_or("")
+  } else {
+    val
+  }
+  for c in inner.chars() {
+    let b = c.to_int()
+    if !(b >= 33 && b <= 126 && b != 34 && b != 44 && b != 59 && b != 92) {
+      return false
+    }
+  }
+  true
+}
+
+// RFC 6265 §5.1.4 default cookie path from a request path.
+fn default_cookie_path(request_path: String) -> String {
+  let path_part = match request_path.split_once("?") {
+    Some(p) => p.0,
+    None => request_path,
+  }
+  if path_part.is_empty() || !path_part.starts_with("/") {
+    return "/"
+  }
+  let parts = path_part.split("/")
+  if parts.len() <= 2 {
+    return "/"
+  }
+  let mut prefix: Array[String] = []
+  for i in 0..<(parts.len() - 1) {
+    prefix = prefix.push(parts[i])
+  }
+  let joined = prefix.join("/")
+  if joined.is_empty() { "/" } else { joined }
+}
+
+fn cookie_path_matches(request_path: String, cookie_path: String) -> Bool {
+  let req = match request_path.split_once("?") {
+    Some(p) => p.0,
+    None => request_path,
+  }
+  let norm = if req.is_empty() || !req.starts_with("/") { "/" } else { req }
+  if norm == cookie_path {
+    return true
+  }
+  if cookie_path.ends_with("/") {
+    return norm.starts_with(cookie_path)
+  }
+  norm.starts_with(cookie_path + "/")
+}
+
+fn parse_signed_int(s: String) -> Option[Int] {
+  if s.is_empty() {
+    return None
+  }
+  let neg = s.starts_with("-")
+  let digits = if neg { s.substring(1, s.len()).unwrap_or("") } else { s }
+  if digits.is_empty() {
+    return None
+  }
+  for c in digits.chars() {
+    if !(c >= '0' && c <= '9') {
+      return None
+    }
+  }
+  let parsed = digits.to_int()
+  match parsed {
+    Some(v) => Some(if neg { 0 - v } else { v }),
+    None => Some(if neg { -1 } else { 9223372036854775 }),
+  }
+}
+
+fn has_header_ctl(s: String) -> Bool {
+  for c in s.chars() {
+    let b = c.to_int()
+    if b < 32 || b == 127 {
+      return true
+    }
+  }
+  false
+}
+
+pub fn prune_cookies(jar: CookieJar, now_ms: Int) -> CookieJar {
+  let mut kept: Array[StoredCookie] = []
+  for c in jar.cookies {
+    let alive = match c.expires_at_ms {
+      Some(exp) => exp > now_ms,
+      None => true,
+    }
+    if alive {
+      kept = kept.push(c)
+    }
+  }
+  CookieJar { cookies: kept }
+}
+
+// Parse one Set-Cookie header value and update the jar (ADR 0384).
+// Without a Public Suffix List, any explicit Domain attribute must match
+// the issuing host exactly (case-insensitive, optional leading dot).
+pub fn store_set_cookie(jar: CookieJar, header_value: String, request_host: String, request_path: String, request_secure: Bool, now_ms: Int) -> CookieJar {
+  if header_value.byte_len() > 4096 || has_header_ctl(header_value) {
+    return jar
+  }
+  let origin_host = ascii_lower(request_host.trim())
+  if origin_host.is_empty() || has_header_ctl(origin_host) {
+    return jar
+  }
+  let segments = header_value.split(";")
+  if segments.is_empty() {
+    return jar
+  }
+  let first = segments[0].trim()
+  let pair = match first.split_once("=") {
+    Some(p) => p,
+    None => return jar,
+  }
+  let name = pair.0.trim()
+  let value = pair.1.trim()
+  if !is_cookie_token(name) || !is_cookie_value(value) || name.byte_len() + value.byte_len() > 4000 {
+    return jar
+  }
+  let mut domain = origin_host
+  let mut has_domain = false
+  let mut path = default_cookie_path(request_path)
+  let mut secure = false
+  let mut http_only = false
+  let mut max_age_ms: Option[Int] = None
+  let mut expires_ms: Option[Int] = None
+
+  for i in 1..<segments.len() {
+    let seg = segments[i].trim()
+    if seg.is_empty() { continue }
+    match seg.split_once("=") {
+      None => {
+        let flag = ascii_lower(seg)
+        if flag == "secure" {
+          secure = true
+        } else if flag == "httponly" {
+          http_only = true
+        }
+      }
+      Some((raw_k, raw_v)) => {
+        let attr = ascii_lower(raw_k.trim())
+        let val = raw_v.trim()
+        if attr == "domain" {
+          let stripped = match val.strip_prefix(".") {
+            Some(rest) => rest,
+            None => val,
+          }
+          let norm_domain = ascii_lower(stripped)
+          // Conservative no-PSL rule (ADR 0384): reject any Domain that does
+          // not exactly match the issuing host.
+          if norm_domain.is_empty() || norm_domain != origin_host {
+            return jar
+          }
+          domain = norm_domain
+          has_domain = true
+        } else if attr == "path" {
+          if val.starts_with("/") && val.byte_len() <= 1024 && !has_header_ctl(val) {
+            path = val
+          }
+        } else if attr == "max-age" {
+          match parse_signed_int(val) {
+            Some(secs) => {
+              if secs <= 0 {
+                max_age_ms = Some(now_ms)
+              } else {
+                let max_i64 = 9223372036854775807
+                let room = if now_ms >= 0 { max_i64 - now_ms } else { max_i64 }
+                let delta = secs.checked_mul(1000).unwrap_or(room)
+                let exp = if delta > room { max_i64 } else { now_ms + delta }
+                max_age_ms = Some(exp)
+              }
+            }
+            None => (),
+          }
+        } else if attr == "expires" {
+          match parse_http_date(val) {
+            Ok(ts) => { expires_ms = Some(ts) },
+            Err(_) => (),
+          }
+        }
+      }
+    }
+  }
+
+  // RFC 6265bis cookie name prefixes.
+  if name.starts_with("__Secure-") && (!secure || !request_secure) {
+    return jar
+  }
+  if name.starts_with("__Host-") && (!secure || !request_secure || has_domain || path != "/") {
+    return jar
+  }
+
+  let effective_expiry = match max_age_ms {
+    Some(ts) => Some(ts),
+    None => expires_ms,
+  }
+  let expired = match effective_expiry {
+    Some(ts) => ts <= now_ms,
+    None => false,
+  }
+
+  // Prune expired entries and remove any previous entry with the same key.
+  let mut next: Array[StoredCookie] = []
+  for existing in jar.cookies {
+    let still_alive = match existing.expires_at_ms {
+      Some(exp) => exp > now_ms,
+      None => true,
+    }
+    let same_key = existing.domain == domain && existing.path == path && existing.name == name
+    if still_alive && !same_key {
+      next = next.push(existing)
+    }
+  }
+  if expired {
+    return CookieJar { cookies: next }
+  }
+  // Enforce the 256-cookie cap (evict oldest when full).
+  if next.len() >= 256 {
+    let mut trimmed: Array[StoredCookie] = []
+    for i in 1..<next.len() {
+      trimmed = trimmed.push(next[i])
+    }
+    next = trimmed
+  }
+  next = next.push(StoredCookie {
+    name: name,
+    value: value,
+    domain: domain,
+    path: path,
+    secure: secure,
+    http_only: http_only,
+    expires_at_ms: effective_expiry,
+  })
+  CookieJar { cookies: next }
+}
+
+pub fn store_response_cookies(jar: CookieJar, headers: Array[(String, String)], request_host: String, request_path: String, request_secure: Bool, now_ms: Int) -> CookieJar {
+  let mut current = jar
+  for value in header_values(headers, "set-cookie") {
+    current = store_set_cookie(current, value, request_host, request_path, request_secure, now_ms)
+  }
+  current
+}
+
+// Build the Cookie request header value for (request_host, request_path, request_secure)
+// at timestamp now_ms, ordered by descending path length (RFC 6265 §5.4).
+pub fn cookie_header_for(jar: CookieJar, request_host: String, request_path: String, request_secure: Bool, now_ms: Int) -> Option[String] {
+  let host = ascii_lower(request_host.trim())
+  if host.is_empty() {
+    return None
+  }
+  let mut matched: Array[StoredCookie] = []
+  for c in jar.cookies {
+    let alive = match c.expires_at_ms {
+      Some(exp) => exp > now_ms,
+      None => true,
+    }
+    if alive && c.domain == host && (!c.secure || request_secure) && cookie_path_matches(request_path, c.path) {
+      matched = matched.push(c)
+    }
+  }
+  if matched.is_empty() {
+    return None
+  }
+  // Stable insertion sort by descending path byte length.
+  let mut i = 1
+  while i < matched.len() {
+    let cur = matched[i]
+    let cur_len = cur.path.byte_len()
+    let mut j = i
+    while j > 0 && matched[j - 1].path.byte_len() < cur_len {
+      matched[j] = matched[j - 1]
+      j -= 1
+    }
+    matched[j] = cur
+    i += 1
+  }
+  let mut parts: Array[String] = []
+  let mut total_bytes = 0
+  for c in matched {
+    let pair = c.name + "=" + c.value
+    let add = pair.byte_len() + (if parts.is_empty() { 0 } else { 2 })
+    if total_bytes + add > 8192 {
+      break
+    }
+    total_bytes += add
+    parts = parts.push(pair)
+  }
+  if parts.is_empty() { None } else { Some(parts.join("; ")) }
+}
+
+impl CookieJar {
+  pub fn len(self: Self) -> Int { self.cookies.len() }
+  pub fn is_empty(self: Self) -> Bool { self.cookies.is_empty() }
+  pub fn prune(self: Self, now_ms: Int) -> Self { prune_cookies(self, now_ms) }
+  pub fn store_set_cookie(self: Self, header_value: String, host: String, path: String, secure: Bool, now_ms: Int) -> Self {
+    store_set_cookie(self, header_value, host, path, secure, now_ms)
+  }
+  pub fn store_response(self: Self, res: Response, host: String, path: String, secure: Bool, now_ms: Int) -> Self {
+    store_response_cookies(self, res.headers, host, path, secure, now_ms)
+  }
+  pub fn header_for(self: Self, host: String, path: String, secure: Bool, now_ms: Int) -> Option[String] {
+    cookie_header_for(self, host, path, secure, now_ms)
+  }
+}

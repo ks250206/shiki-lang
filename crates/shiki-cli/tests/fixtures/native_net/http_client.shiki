@@ -1,0 +1,89 @@
+module main
+import std.bytes
+import std.http
+import std.web
+
+// Issue #706 / ADR 0384 parity fixture (Interpreter == Native Core).
+// Args: addr_a, addr_b, addr_denied, tls_addr, proxy_addr, blocked_proxy, port_b
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  let addr_a = args[0]
+  let addr_b = args[1]
+  let addr_denied = args[2]
+  let tls_addr = args[3]
+  let proxy_addr = args[4]
+  let blocked_proxy = args[5]
+
+  // 1. Default max_redirects = 0 does not follow redirects.
+  let c0 = web.client(web.client_options())?
+  let r0 = await web.client_request_at(c0, addr_a, http.get("/r302"), 1000)?
+  println(format("default:{} {}", r0.response.status, r0.redirects))
+
+  // 2. Redirects: same-origin, cross-origin stripping, 301/302/303 vs 307/308,
+  //    DNS hop, disallowed target, loop, max_redirects exceeded.
+  let cr = web.client(web.ClientOptions { max_redirects: 5, .. })?
+  let r_same = await web.client_request_at(cr, addr_a, http.get("/r302").with_header("authorization", "Bearer tok").with_header("cookie", "k=1"), 1000)?
+  println("same:" + bytes.from_utf8(r_same.response.body)?)
+
+  let r_cross = await web.client_request_at(cr, addr_a, http.get("/cross").with_header("authorization", "Bearer secret").with_header("cookie", "sid=secret"), 1000)?
+  println("cross:" + bytes.from_utf8(r_cross.response.body)?)
+
+  let r_dns = await web.client_request_at(cr, addr_a, http.get("/cross-dns").with_header("authorization", "Bearer s"), 1000)?
+  println("dns:" + bytes.from_utf8(r_dns.response.body)?)
+
+  let r301 = await web.client_request_at(cr, addr_a, http.post("/r301").with_text_body("drop1")?, 1000)?
+  let r303 = await web.client_request_at(cr, addr_a, http.post("/r303").with_text_body("drop3")?, 1000)?
+  let r307 = await web.client_request_at(cr, addr_a, http.post("/r307").with_text_body("keep7")?, 1000)?
+  let r308 = await web.client_request_at(cr, addr_a, http.post("/r308").with_text_body("keep8")?, 1000)?
+  println("301:" + bytes.from_utf8(r301.response.body)?)
+  println("303:" + bytes.from_utf8(r303.response.body)?)
+  println("307:" + bytes.from_utf8(r307.response.body)?)
+  println("308:" + bytes.from_utf8(r308.response.body)?)
+
+  println(format("denied_net:{}", (await web.client_request_at(cr, addr_a, http.get("/to-denied"), 1000)).is_err()))
+  println(format("denied_dns:{}", (await web.client_request_at(cr, addr_a, http.get("/to-denied-dns"), 1000)).is_err()))
+  println(format("loop:{}", await web.client_request_at(cr, addr_a, http.get("/loop-a"), 1000)))
+  let c2 = web.client(web.ClientOptions { max_redirects: 2, .. })?
+  println(format("max:{}", await web.client_request_at(c2, addr_a, http.get("/chain-1"), 1000)))
+
+  // 3. HTTPS -> HTTP downgrade rejected & Secure cookie honored.
+  let cs = web.client(web.ClientOptions { max_redirects: 3, use_cookies: true, .. })?
+  println(format("downgrade:{}", await web.client_https_at(cs, "localhost", tls_addr, http.get("/downgrade"), 1000)))
+  let r_tls = await web.client_https_at(cs, "localhost", tls_addr, http.get("/login"), 1000)?
+  println("tls_cookie:" + bytes.from_utf8(r_tls.response.body)?)
+  println(format("secure_http:{}", r_tls.client.cookies.header_for("localhost", "/me", false, 1000)))
+  println(format("secure_https:{}", r_tls.client.cookies.header_for("localhost", "/me", true, 1000)))
+
+  // 4. Auto-decompression + gzip bomb limit enforcement.
+  let cg = web.client(web.ClientOptions { auto_decompress: true, max_response_bytes: 512, .. })?
+  let r_gz = await web.client_request_at(cg, addr_a, http.get("/gz"), 1000)?
+  println("gz:" + bytes.from_utf8(r_gz.response.body)? + " ce=" + r_gz.response.header("content-encoding").unwrap_or("none"))
+  println(format("bomb:{}", await web.client_request_at(cg, addr_a, http.get("/bomb"), 1000)))
+
+  // 5. CookieJar Domain / Path / Max-Age / Expires enforcement.
+  let now = 1700000000000
+  let mut jar = http.cookie_jar()
+  jar = jar.store_set_cookie("a=1; Path=/app; Max-Age=60", "api.example.com", "/app", false, now)
+  jar = jar.store_set_cookie("bad=1; Domain=example.com; Path=/", "api.example.com", "/", false, now)
+  jar = jar.store_set_cookie("exp=1; Path=/; Expires=Sun, 06 Nov 1994 08:49:37 GMT", "api.example.com", "/", false, now)
+  println(format("jar_app:{}", jar.header_for("api.example.com", "/app/x", false, now + 30000)))
+  println(format("jar_apple:{}", jar.header_for("api.example.com", "/apple", false, now + 30000)))
+  println(format("jar_expired:{}", jar.header_for("api.example.com", "/app/x", false, now + 60000)))
+
+  // 6. Explicit HTTP proxy + chunked + blocked proxy + HTTP_PROXY env var ignored.
+  let cp = web.client(web.ClientOptions { proxy: Some("http://" + proxy_addr), use_cookies: true, auto_decompress: true, .. })?
+  let rp1 = await web.fetch_at(cp, "http://origin.example:8080/chunked", http.get("/"), 1000)?
+  let rp2 = await web.fetch_at(rp1.client, "http://origin.example:8080/chunked", http.get("/"), 1000)?
+  println("proxy1:" + bytes.from_utf8(rp1.response.body)?)
+  println("proxy2:" + bytes.from_utf8(rp2.response.body)?)
+  println(format("proxy_https:{}", await web.fetch_at(rp2.client, "https://origin.example:443/x", http.get("/"), 1000)))
+
+  let cp_bad = web.client(web.ClientOptions { proxy: Some("http://" + blocked_proxy), .. })?
+  println(format("proxy_denied:{}", await web.fetch_at(cp_bad, "http://origin.example:8080/x", http.get("/"), 1000)))
+
+  // Direct fetch works even when HTTP_PROXY / HTTPS_PROXY env vars point to blocked_proxy!
+  let r_direct = await web.fetch(c0, "http://" + addr_b + "/direct", http.get("/"))?
+  println("direct_env_ignored:" + bytes.from_utf8(r_direct.response.body)?)
+  let _ = addr_denied
+  Ok(())
+}

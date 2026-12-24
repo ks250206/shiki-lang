@@ -98,6 +98,36 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 - 要求ごとに非同期の処理を挟むときは `await web.accept(server)` を繰り返します。1 秒間要求がなければ `Ok(None)`、`Ok(Some(item))` なら `item.request` を読み、10 秒以内に `await web.respond(item, reply)` で一度だけ応答します。終了時は `await Http.close(server)` が新規接続の受付を止め、進行中の接続を最大 2 秒待ちます。
 - Ctrl-C や SIGTERM を受けて処理中の要求を返し終えてから止めるには、`web.serve_until_signal` か `Http.shutdown` を使います（[OS の情報・一時ファイル・シグナル](../system/#http-サーバーを段階的に止める)）。
 - 単発の送信には `await web.request(address, req)` または `await web.https(name, address, req)` が使えます。受信できた 404 や 500 も `Ok` の中の `status` で区別します。接続や変換の失敗は `Err` です。
+- リダイレクト追従、gzip 自動展開、Cookie ジャー、明示的 HTTP プロキシが必要な場合は、下の[設定付き HTTP クライアント](#設定付き-http-クライアント)を使ってください。
+
+## 設定付き HTTP クライアント
+
+`web.request`・`web.https`・`web.send` は 1 往復の低水準 API のまま維持されます。リダイレクト追従・gzip 自動展開・メモリ内 Cookie ジャー・明示的 HTTP プロキシを使うには、`web.ClientOptions` で必要な機能だけを個別に有効にして `web.client` を作ります（いずれも既定は無効です。仕様詳細は [ADR 0384](https://github.com/ks250206/shiki-lang/blob/main/specification/0384-http-client-extensions.md)）。
+
+```shiki
+import std.bytes
+import std.http
+import std.web
+
+async fn fetch_example() -> Result[String, String] effects { Async, Clock, Network } {
+  let c = web.client(web.ClientOptions {
+    max_redirects: 5,
+    auto_decompress: true,
+    max_response_bytes: 65536,
+    use_cookies: true,
+    proxy: None,
+  })?
+  let first = await web.fetch(c, "https://localhost:8443/login", http.post("/").with_text_body("u=a")?)?
+  let second = await web.fetch(first.client, "https://localhost:8443/me", http.get("/"))?
+  bytes.from_utf8(second.response.body)
+}
+```
+
+- **呼び出し方**: URL 文字列を渡す `web.fetch(client, url, req)`、数値アドレス指定の `web.client_request(client, address, req)`、TLS 名と数値アドレスを分けて指定する `web.client_https(client, name, address, req)` があります。システム時刻に依存せず `Clock` エフェクトも使わない `*_at(..., now_ms)` 変種も用意しています。
+- **リダイレクト（`max_redirects`: 既定 `0`、上限 `20`）**: `301`・`302`・`303`・`307`・`308` を追従します。`301`・`302` は `POST` を `GET` に切り替え本文を破棄し、`303` は `GET`・`HEAD` 以外を `GET` に切り替えます。`307`・`308` はメソッドと本文をそのまま保ちます。すべてのホップをポリシー（`network`・`tls`・`dns`）で毎回検証し、HTTPS から HTTP へのダウングレード、別スキーム、循環、回数超過は `Err` にします。別オリジンへの移動時は `Authorization` と `Cookie` を自動で除去します。
+- **自動展開（`auto_decompress`: 既定 `false`）**: `Accept-Encoding: gzip` を付与し、`Content-Encoding: gzip`（または `x-gzip`）の応答本文を `max_response_bytes`（既定 64 KiB、上限 512 KiB）を上限として展開します。上限は展開後のサイズに適用されるため、小さな圧縮データから大きな出力を作る応答も上限で停止します。
+- **Cookie ジャー（`use_cookies`: 既定 `false`、`http.CookieJar`）**: `Set-Cookie` の `Domain`・`Path`・`Secure`・`Max-Age`・`Expires` を解釈し、応答の `FetchResult.client` に更新後のジャーを返します。公開サフィックス一覧を持たないため、`Domain` は発行元ホストと完全一致する場合のみ受理します。`http.CookieJar` は純粋な値型なので、ネットワークなしで単体テストできます。
+- **HTTP プロキシ（`proxy`: 既定 `None`）**: `Some("http://127.0.0.1:8888")` のように明示的に指定した場合のみ使用し、`HTTP_PROXY` や `HTTPS_PROXY` などの環境変数は一切読みません。プロキシ宛先も `policy.network`（ホスト名なら `policy.dns` も）で許可されている必要があります。平文 HTTP プロキシ経由の `https://` 要求は拒否します。
 
 ## TLS を終端して HTTP/2 で接続する
 
@@ -119,7 +149,7 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 
 ## 送受信の範囲
 
-- GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS を扱います。クライアントのパスは `/` から始め、フラグメントを含めません。リダイレクトは自動で追いません。
+- GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS を扱います。クライアントのパスは `/` から始め、フラグメントを含めません。`web.request`・`web.https`・`web.send` はリダイレクトを自動で追いません（リダイレクト追従・自動展開・Cookie・プロキシには `web.client` と `web.fetch` を使います）。
 - ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体は 64 KiB までです。本文の上限はポリシーの `body_limit`（1 バイト〜1 MiB）で決まり、サーバーの受信と送信、クライアントの送信に使います。指定しない場合、サーバーの受信本文は `receive_limit`（既定 64 KiB）、送信本文は 64 KiB です。上限を超える要求は 413、送信できない大きさの応答は 500 になります。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
 - `listen` だけを指定した場合の待受はループバックに限ります。ほかの端末から接続するには [`http_clients` で接続元の範囲を指定](../concurrency/)します。サーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、処理中 64 件、受信キュー 32 件が上限です。
 
