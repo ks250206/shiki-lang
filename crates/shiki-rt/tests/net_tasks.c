@@ -35,6 +35,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/sequence.c"
 #include "../c/startup.c"
 #include "../c/host_policy.c"
+#include "../c/jobs.c"
 #include "../c/host_resources.c"
 #include "../c/host_files.c"
 #include "../c/host_process.c"

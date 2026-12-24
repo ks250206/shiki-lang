@@ -61,3 +61,71 @@ impl Command {
   pub fn with_env(self: Self, key: String, value: String) -> Self { with_env(self, key, value) }
   pub fn with_cwd(self: Self, dir: String) -> Self { with_cwd(self, dir) }
 }
+
+// Long-running children (ADR 0376). The module holds a stream handle for each
+// one. `Fs.open_reader("\0process")` opens it empty, so the child has an owner
+// from its first moment.
+
+// Files below `output` of the grant that receive the streams. The files must
+// not exist yet. An empty name discards the stream, and two equal names share
+// one file.
+pub struct Redirect {
+  pub stdout: String,
+  pub stderr: String,
+}
+
+pub fn discard() -> Redirect {
+  Redirect { stdout: "", stderr: "" }
+}
+
+pub fn to_files(stdout: String, stderr: String) -> Redirect {
+  Redirect { stdout: stdout, stderr: stderr }
+}
+
+pub fn to_file(path: String) -> Redirect {
+  Redirect { stdout: path, stderr: path }
+}
+
+// A running or ended child. All copies stand for the same child. It is stopped
+// and reaped with the last copy, at the latest when their scope ends.
+pub struct Child {
+  handle: FileReader,
+}
+
+// Start a program that a `starts` grant allows and return without waiting.
+pub async fn start(cmd: Command, files: Redirect) -> Result[Child, String] effects { Async, FileSystem, Process } {
+  let handle = await Fs.open_reader("\0process")?
+  let id = await Io.read_line(handle)?.unwrap_or("")
+  let request = [id, files.stdout, files.stderr, cmd.path].concat(cmd.args)
+  await Process.spawn("\0start", request, cmd.stdin, cmd.env, cmd.cwd)?
+  Ok(Child { handle: handle })
+}
+
+// The exit code, once the child has ended. A wait that Task.timeout or a
+// cancellation interrupts stops the child.
+pub async fn wait(child: Child) -> Result[Int, String] effects { Async, FileSystem, Process } {
+  match await Io.read_until(child.handle, 0, 1)? {
+    Some(code) => Ok(code[0]),
+    None => Err("process not started"),
+  }
+}
+
+// None while the child runs. This never waits.
+pub async fn try_wait(child: Child) -> Result[Option[Int], String] effects { Async, FileSystem, Process } {
+  match await Io.read(child.handle, 1)? {
+    Some(code) => Ok(Some(code[0])),
+    None => Ok(None),
+  }
+}
+
+// Stop the child and what it started in its process group, and wait until it
+// is gone. An ended child keeps its exit code.
+pub async fn kill(child: Child) -> Result[Unit, String] effects { Async, FileSystem, Process } {
+  await Io.close(child.handle)
+}
+
+impl Child {
+  pub async fn wait(self: Self) -> Result[Int, String] effects { Async, FileSystem, Process } { await wait(self) }
+  pub async fn try_wait(self: Self) -> Result[Option[Int], String] effects { Async, FileSystem, Process } { await try_wait(self) }
+  pub async fn kill(self: Self) -> Result[Unit, String] effects { Async, FileSystem, Process } { await kill(self) }
+}

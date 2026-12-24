@@ -215,6 +215,7 @@ The run writes `data/report.txt` and removes the temporary directory on exit.
 | `file_limit` | Maximum bytes for one read or write, 4 MiB by default |
 | `environment` | Variable names visible to `Env.get` and `Env.list` |
 | `processes`, `spawns` | `Process.run` and `Process.spawn`. The full argument list, environment, working directory and use of standard input must match |
+| `starts` | [`start` of `std.process`](../process/): grants per directory, output to files and deadlines of up to 7 days |
 | `timeout_ms` | Time to wait for a child process, and the longest `Task.sleep` if it exceeds 10 seconds |
 | `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
 | `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |

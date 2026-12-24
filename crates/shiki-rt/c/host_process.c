@@ -164,7 +164,7 @@ static const char *child_run(Context *ctx, Child *c, Slot input, Bytes *out, Byt
     if (!input.u.len) close_end(&c->input);
     while (!error && !ended) {
         int64_t left = deadline - monotonic_ms();
-        if (left <= 0 || shiki_rt_poll(ctx)) { error = "timeout or cancellation"; break; }
+        if (left <= 0 || host_poll(ctx)) { error = "timeout or cancellation"; break; }
         struct pollfd fds[3] = {
             {.fd = c->input, .events = POLLOUT}, {.fd = c->output, .events = POLLIN},
             {.fd = c->errors, .events = POLLIN}
@@ -238,6 +238,22 @@ static const char *process_execute(Context *ctx, Frame *f, char **argv, char **e
     return error;
 }
 
+static const char *write_pairs(char **envp, const EnvPair *pairs, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        Slot k = pairs[i].key, w = pairs[i].value;
+        if (!(envp[i] = malloc(k.u.len + w.u.len + 2))) return "allocation failed";
+        memcpy(envp[i], k.ptr, k.u.len);
+        envp[i][k.u.len] = '=';
+        if (w.u.len) memcpy(envp[i]+k.u.len+1, w.ptr, w.u.len);
+        envp[i][k.u.len+1+w.u.len] = 0;
+    }
+    return NULL;
+}
+static void free_strings(char **list) {
+    for (size_t i = 0; list && list[i]; ++i) free(list[i]);
+    free(list);
+}
+
 // Process.run and Process.spawn have separate grants. Both need the exact
 // argument vector; spawn also needs the exact environment and directory.
 static const char *host_process(Context *ctx, Frame *f, const char *name, const Slot *a, Slot *v) {
@@ -271,20 +287,196 @@ static const char *host_process(Context *ctx, Frame *f, const char *name, const 
         Slot s = i ? array_item(a[1], i-1) : a[0];
         if (!(argv[i] = host_copy(s.ptr, s.u.len))) error = "allocation failed";
     }
-    for (i = 0; !error && i < n; ++i) {
-        Slot k = pairs[i].key, w = pairs[i].value;
-        if (!(envp[i] = malloc(k.u.len + w.u.len + 2))) { error = "allocation failed"; break; }
-        memcpy(envp[i], k.ptr, k.u.len);
-        envp[i][k.u.len] = '=';
-        if (w.u.len) memcpy(envp[i]+k.u.len+1, w.ptr, w.u.len);
-        envp[i][k.u.len+1+w.u.len] = 0;
-    }
+    if (!error) error = write_pairs(envp, pairs, n);
     if (!error) error = process_execute(ctx, f, argv, envp, dir, detailed, input, v);
-    for (i = 0; argv && argv[i]; ++i) free(argv[i]);
-    for (i = 0; envp && envp[i]; ++i) free(envp[i]);
-    free(argv);
-    free(envp);
+    free_strings(argv);
+    free_strings(envp);
     free(dir);
+    free(pairs);
+    return error;
+}
+
+// Child handles of std.process (ADR 0376). The Rust frontend has no type for
+// a process, so the module holds a FileReader that reads no file. It opens an
+// empty handle, starts a child into it with Process.spawn and then uses the
+// stream operations: read_line returns the number of an empty handle, read
+// looks at the child, read_until waits for it and close stops it. The last
+// release of the handle also stops the child.
+static int same_job(Slot v, const char *name, size_t n) {
+    return v.u.len == n && !memcmp(v.ptr, name, n);
+}
+static const char *host_job_open(Frame *f, Slot *v) {
+    Resource *r;
+    host_lock();
+    const char *error = host_open(f, FILE_READER, -1, v, &r);
+    if (!error) r->started = JOB_READY;
+    host_unlock();
+    return error;
+}
+static int host_is_job(Slot v) {
+    Resource *r;
+    host_lock();
+    int job = v.owner && host_lookup((uint64_t)v.owner->fields[0].word, &r) == HOST_OK && r->started;
+    host_unlock();
+    return job;
+}
+
+static const char *host_job(Context *ctx, Frame *f, const char *name, Slot v, Slot *out) {
+    uint64_t handle = (uint64_t)v.owner->fields[0].word;
+    int wait = !strcmp(name, "Io.read_until"), stop = !strcmp(name, "Io.close");
+    int interrupted = 0, state = JOB_RUNNING, code = 0;
+    if (!strcmp(name, "Io.read_line")) {
+        char text[24];
+        int n = snprintf(text, sizeof text, "%" PRIu64, handle);
+        return host_some(f, out, TEXT, text, (size_t)n);
+    }
+    if (!wait && !stop && strcmp(name, "Io.read")) return "process handle is not a stream";
+    for (int64_t pause = 1;; pause = pause < 20 ? pause+1 : 20) {
+        Resource *r = NULL;
+        int empty = 1;
+        host_lock();
+        if (host_lookup(handle, &r) == HOST_OK && r->job) {
+            empty = 0;
+            if (stop) shiki_job_kill(r->job);
+            state = shiki_job_poll(r->job, &code);
+        } else if (stop && r) r->started = JOB_USED;
+        host_unlock();
+        if (empty) return stop ? NULL : "process not started";
+        if (state != JOB_RUNNING) break;
+        if (!wait && !stop) return host_none(out);
+        // An interrupted wait stops the child, as in Process.spawn.
+        if (wait && !stop && host_poll(ctx)) stop = interrupted = 1;
+        else shiki_job_pause(pause);
+    }
+    if (interrupted) return "timeout or cancellation";
+    if (stop) return NULL;
+    unsigned char byte = (unsigned char)code;
+    switch (state) {
+    case JOB_EXITED: return host_some(f, out, BYTE_ARRAY, &byte, 1);
+    case JOB_EXPIRED: return "process deadline exceeded";
+    case JOB_KILLED: return "process killed";
+    default: return "process terminated without exit code";
+    }
+}
+
+// Also the text of a path that leaves its directory.
+static const char *scope_error(int code, const char *path) {
+    if (code == JOB_OUTSIDE) return "expected a relative path inside the permitted directory";
+    if (code == JOB_LINK) return host_error("path contains a symbolic link: %s", path);
+    host_lock(); // strerror may share its buffer
+    const char *error = host_error("%s: %s (os error %d)", path, strerror(code), code);
+    host_unlock();
+    return error;
+}
+static const char *scope_text(Slot v, char **out) {
+    int nul = v.u.len && memchr(v.ptr, 0, v.u.len);
+    *out = nul ? NULL : host_copy(v.ptr, v.u.len);
+    return nul ? scope_error(JOB_OUTSIDE, NULL) : *out ? NULL : "allocation failed";
+}
+
+// Compare everything of a grant that is fixed. `args` starts with the
+// program at index 3.
+static int start_matches(const HostCommand *grant, Slot args, const EnvPair *pairs, size_t n, Slot cwd) {
+    const HostName *a = grant->argv;
+    size_t i = 3;
+    for (; a && i < args.u.len; a = a->next, ++i)
+        if (!a->scope && !same_text(array_item(args, i), a->text)) return 0;
+    return !a && i == args.u.len && same_env(grant->env, pairs, n) &&
+           (grant->below || same_text(cwd, grant->cwd)) &&
+           (grant->output || (!array_item(args, 1).u.len && !array_item(args, 2).u.len));
+}
+// Resolve what may vary: the directory, and the arguments as absolute paths.
+static const char *start_resolve(const HostCommand *grant, Slot args, const char *dir, int *cwd, char **argv) {
+    const char *error = NULL;
+    int code = 0;
+    if (grant->below) code = shiki_job_directory(grant->below->fd, dir, cwd);
+    else if (*dir && (*cwd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) code = errno;
+    if (code) return scope_error(code, dir);
+    size_t i = 0;
+    for (const HostName *a = grant->argv; a && !error; a = a->next, ++i) {
+        char *text;
+        if ((error = scope_text(array_item(args, i+3), &text))) break;
+        argv[i] = text;
+        if (!a->scope) continue;
+        if ((code = shiki_job_argument(a->scope->fd, text))) { error = scope_error(code, text); break; }
+        size_t n = strlen(a->scope->full), m = strlen(text);
+        char *full = malloc(n + m + 2);
+        if (!full) { error = "allocation failed"; break; }
+        memcpy(full, a->scope->full, n);
+        n -= full[n-1] == '/'; // the root directory
+        full[n] = '/';
+        memcpy(full+n+1, text, m+1);
+        free(text);
+        argv[i] = full;
+    }
+    return error;
+}
+
+// Process.spawn("\0start", [handle, stdout, stderr, program, args...], stdin,
+// env, cwd). An empty output name discards the stream.
+static const char *host_job_start(Frame *f, const Slot *a, Slot *v) {
+    static const char type[] = "ProcessOutput\0000\0code\0002\0stderr\0001\0stdout\0";
+    Slot args = a[1], env = a[3];
+    char *dir = NULL, *names[2] = {NULL, NULL}, **argv = NULL, **envp = NULL, *id = NULL;
+    int cwd = -1, out[2] = {-1, -1}, made[2] = {0, 0}, granted = 0, code = 0;
+    if (args.u.len < 4) return "invalid native host call";
+    if (a[2].u.len) return "Process.start does not take standard input";
+    EnvPair *pairs = env.u.len ? calloc(env.u.len, sizeof *pairs) : NULL;
+    if (env.u.len && !pairs) return "allocation failed";
+    const char *error = read_pairs(env, pairs);
+    if (!error) error = scope_text(a[4], &dir);
+    for (int i = 0; !error && i < 2; ++i) error = scope_text(array_item(args, (size_t)i+1), &names[i]);
+    if (error) goto done;
+    error = "permission denied: Process.start";
+    for (const HostCommand *grant = grants.starts; grant && !granted; grant = grant->next) {
+        if (!start_matches(grant, args, pairs, env.u.len, a[4])) continue;
+        // A later grant with other directories may still fit.
+        free_strings(argv);
+        if (cwd >= 0) close(cwd);
+        cwd = -1;
+        if (!(argv = calloc(args.u.len-2, sizeof *argv))) { error = "allocation failed"; break; }
+        if ((error = start_resolve(grant, args, dir, &cwd, argv))) continue;
+        granted = 1;
+        for (int i = 0; !error && i < 2; ++i) {
+            if (!*names[i]) continue;
+            // Both streams may share one file.
+            if (i && *names[0] && !strcmp(names[0], names[1])) out[1] = out[0];
+            else if ((code = shiki_job_output(grant->output->fd, names[i], &out[i])))
+                error = scope_error(code, names[i]);
+            else made[i] = 1;
+        }
+        if (!error && !(envp = calloc(env.u.len+1, sizeof *envp))) error = "allocation failed";
+        if (!error) error = write_pairs(envp, pairs, env.u.len);
+        if (!error) error = scope_text(array_item(args, 0), &id);
+        if (!error) {
+            U limit = grant->deadline_ms ? grant->deadline_ms : grants.timeout_ms;
+            Resource *r;
+            host_lock();
+            if (host_lookup(strtoull(id, NULL, 10), &r) != HOST_OK || r->started != JOB_READY)
+                error = "process handle already used";
+            else if ((r->job = shiki_job_start(argv, envp, cwd, out[0], out[1], limit, &code)))
+                r->started = JOB_USED;
+            else error = host_os(code, NULL);
+            host_unlock();
+        }
+        for (int i = 0; error && i < 2; ++i) if (made[i]) shiki_job_forget(grant->output->fd, names[i], out[i]);
+    }
+    if (!error) {
+        Slot fields[3] = {{.kind = INTEGER}};
+        // The child belongs to the handle, also if this result is lost.
+        if (host_bytes(f, &fields[1], TEXT, NULL, 0) && host_bytes(f, &fields[2], TEXT, NULL, 0))
+            error = host_record(f, type, fields, 3, v);
+        else { release(f, &fields[1]); error = "allocation failed"; }
+    }
+    for (int i = 0; i < 2; ++i) if (made[i]) close(out[i]);
+done:
+    if (cwd >= 0) close(cwd);
+    free_strings(argv);
+    free_strings(envp);
+    free(id);
+    free(dir);
+    free(names[0]);
+    free(names[1]);
     free(pairs);
     return error;
 }
@@ -328,7 +520,7 @@ static const char *host_signal(Context *ctx, Frame *f, const char *name, Slot *v
     if (error || !strcmp(name, "Signal.listen")) return error;
     fflush(stdout); // the wait has no end of its own
     for (;;) {
-        if (shiki_rt_poll(ctx)) return "timeout or cancellation";
+        if (host_poll(ctx)) return "timeout or cancellation";
         const char *taken = NULL;
         for (int i = 0; i < 3 && !taken; ++i)
             if (signal_swap(i, 0)) taken = host_signals[i];

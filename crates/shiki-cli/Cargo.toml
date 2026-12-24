@@ -326,6 +326,10 @@ name = "selfhost_basic"
 path = "tests/selfhost_basic.rs"
 
 [[test]]
+name = "selfhost_process"
+path = "tests/selfhost_process.rs"
+
+[[test]]
 name = "selfhost_sync"
 path = "tests/selfhost_sync.rs"
 

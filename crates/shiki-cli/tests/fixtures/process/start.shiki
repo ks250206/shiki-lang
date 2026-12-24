@@ -1,0 +1,155 @@
+// #685, ADR 0376. What a started child may do, and what its owner sees.
+import std.process as process
+
+fn show(result: Result[process.Child, String]) -> String {
+  match result {
+    Ok(_) => "started",
+    Err(message) => message,
+  }
+}
+
+fn sh(script: String) -> process.Command {
+  process.command("/bin/sh").with_args(["-c", script])
+}
+
+fn cat(path: String) -> process.Command {
+  process.command("/bin/cat").with_arg(path)
+}
+
+// Bytes and lines of a file that is larger than any one read may be.
+async fn measure(path: String) -> Result[(Int, Int), String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(path)?
+  let mut bytes = 0
+  let mut lines = 0
+  while true {
+    match await Io.read(file, 65536)? {
+      Some(part) => {
+        bytes += part.len()
+        for b in part { if b == 10 { lines += 1 } }
+      },
+      None => { break },
+    }
+  }
+  Ok((bytes, lines))
+}
+
+async fn large(dir: String) -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  let job = sh("yes 0123456789abcde | head -c 1048576; echo done >&2")
+  let child = await process.start(job, process.to_files(dir + "/large.txt", dir + "/large.err"))?
+  println(await child.wait())
+  println(await measure("runs/" + dir + "/large.txt"))
+  println(await Fs.read_text("runs/" + dir + "/large.err"))
+  Ok(())
+}
+
+async fn places(dir: String) -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  let here = sh("pwd; ls; echo ${NAME-none} ${SHIKI_PARENT-none}; exit 7")
+  let named = here.with_env("NAME", "試料")
+  let child = await process.start(named.with_cwd(dir), process.to_file(dir + "/place.log"))?
+  println(await child.wait())
+  println(await child.try_wait())
+  println(await child.kill())
+  println(await child.wait())
+  let log = await Fs.read_text("runs/" + dir + "/place.log")?
+  let rows = log.split("\n")
+  println(rows[0].ends_with("/runs/" + dir))
+  for i in 1..<rows.len() { println(rows[i]) }
+  for cwd in ["", ".", "..", "../outside", dir + "/..", dir + "/../../outside", "/", "/tmp", "./" + dir, dir + "/", dir + "//x", "missing", "escape", "inner", "escape/deep", "plain.txt", "*", "a\0b", "a\\b", "c:x"] {
+    println((cwd, show(await process.start(named.with_cwd(cwd), process.discard()))))
+  }
+  println(show(await process.start(here.with_cwd(dir), process.discard())))
+  println(show(await process.start(named.with_env("MORE", "1").with_cwd(dir), process.discard())))
+  Ok(())
+}
+
+async fn paths(dir: String) -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  await Fs.write_text("runs/" + dir + "/in.txt", "input\n")?
+  let child = await process.start(cat(dir + "/in.txt"), process.to_file(dir + "/copy.txt"))?
+  println(await child.wait())
+  println(await Fs.read_text("runs/" + dir + "/copy.txt"))
+  for path in ["", ".", "..", "../outside/secret.txt", dir + "/../../outside/secret.txt", "/etc/hosts", "missing.txt", "escape/secret.txt", "secret-link", "inner/plain.txt", "*", "pl*n.txt", "plain.txt/x", "a\0b", "-n"] {
+    println((path, show(await process.start(cat(path), process.discard()))))
+  }
+  println(show(await process.start(cat("plain.txt").with_arg("plain.txt"), process.discard())))
+  println(show(await process.start(process.command("/bin/cat"), process.discard())))
+  Ok(())
+}
+
+async fn outputs(dir: String) -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  let job = cat("plain.txt")
+  for path in ["..", "../outside/new.txt", "/tmp/new.txt", "escape/new.txt", "inner/new.txt", "secret-link", "plain.txt", "missing/new.txt", dir, "a\0b"] {
+    println((path, show(await process.start(job, process.to_files(path, "")))))
+    println((path, show(await process.start(job, process.to_files("", path)))))
+  }
+  // Neither stream keeps a file when the other one cannot have its own.
+  println(show(await process.start(job, process.to_files(dir + "/half.txt", "plain.txt"))))
+  println(await Fs.exists("runs/" + dir + "/half.txt"))
+  println(await Fs.read_text("runs/plain.txt"))
+  // This grant names no directory for output.
+  let quiet = process.command("/bin/sleep").with_arg("0")
+  println(show(await process.start(quiet, process.to_file(dir + "/quiet.txt"))))
+  let child = await process.start(quiet, process.discard())?
+  println(await child.wait())
+  // Two names keep the streams apart. One name keeps their order.
+  let both = sh("echo one; echo two >&2; echo three")
+  let one = await process.start(both, process.to_file(dir + "/one.txt"))?
+  println((await one.wait(), await Fs.read_text("runs/" + dir + "/one.txt")))
+  let two = await process.start(both, process.to_files(dir + "/out.txt", dir + "/err.txt"))?
+  println((await two.wait(), await Fs.read_text("runs/" + dir + "/out.txt"), await Fs.read_text("runs/" + dir + "/err.txt")))
+  Ok(())
+}
+
+async fn grants() -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  // `starts` allows nothing else, and nothing else allows a start.
+  println(await Process.spawn("/bin/sleep", ["0"], "", [], ""))
+  println(await Process.run("/bin/sleep", ["0"]))
+  println(show(await process.start(process.command("/bin/echo").with_arg("spawned"), process.discard())))
+  println(await Process.spawn("/bin/echo", ["spawned"], "", [], ""))
+  println(show(await process.start(process.command("/bin/sleep").with_arg("1"), process.discard())))
+  println(show(await process.start(process.command("/bin/sleep").with_arg("0").with_stdin("x"), process.discard())))
+  println(show(await process.start(process.command("/bin/missing"), process.discard())))
+  Ok(())
+}
+
+async fn progress(dir: String) -> Result[Unit, String] effects { Async, Clock, FileSystem, Process, Console } {
+  let job = sh("until [ -e go ]; do sleep 0.02; done; exit 5")
+  let child = await process.start(job.with_cwd(dir), process.discard())?
+  println(await child.try_wait())
+  println(await child.try_wait())
+  await Fs.write_text("runs/" + dir + "/go", "")?
+  let mut code = await child.try_wait()?
+  while code == None {
+    await Task.sleep(5)?
+    code = await child.try_wait()?
+  }
+  println(code)
+  println(await child.wait())
+  // A signal is no exit code.
+  let killed = await process.start(sh("kill -9 $$"), process.discard())?
+  println(await killed.wait())
+  println(await killed.try_wait())
+  println(await killed.kill())
+  // This also holds when nobody looks before the deadline.
+  let early = await process.start(sh("kill -9 $$"), process.discard())?
+  await Task.sleep(1400)?
+  println(await early.wait())
+  // One day is above the limit of every other operation.
+  let long = await process.start(process.command("/bin/sleep").with_arg("0.01"), process.discard())?
+  println(await long.wait())
+  let late = await process.start(process.command("/bin/sleep").with_arg("31"), process.discard())?
+  println(await late.wait())
+  println(await late.try_wait())
+  println(await late.kill())
+  println(await late.wait())
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, FileSystem, Process, Console } {
+  await Fs.create_dir("runs/new")?
+  await large("new")?
+  await places("new")?
+  await paths("new")?
+  await outputs("new")?
+  await grants()?
+  await progress("new")
+}

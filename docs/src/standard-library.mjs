@@ -111,7 +111,7 @@ const descriptions = {
   pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式の反復・疎直接解法、行列を組み立てないステンシル、風上差分の移流と非線形問題の陽的な時間発展。'],
   'plot.export': ['plot', 'Scene から SVG、PDF、EPS、PNG、TIFF、JPEG、BMP を Bytes に出力します。ラスター画像は 72〜2400 dpi、最大 2400 万画素です。'],
   plot: ['plot', 'Scene にパス、テキスト、画像とクリップを配置します。用紙は mm、描画座標は pt で指定し、最大 12 パネルを組み合わせます。'],
-  process: ['async', '許可されたコマンドを実行し、終了コードが 0 のとき標準出力を返します。spawns と従来の processes に対応します。'],
+  process: ['async', '許可されたコマンドを実行し、終了コードが 0 のとき標準出力を返します。spawns と従来の processes に対応します。長時間のコマンドは start で起動し、出力をファイルに書きながら監視・停止できます（starts）。'],
   random: ['crypto', 'シードを固定して再現できる一様分布、正規分布、ベルヌーイ分布、指数分布、ポアソン分布、重み付き抽出、非復元抽出とシャッフル。状態を受け渡す生成器 Rng も使えます。暗号用の乱数には使えません。'],
   regex: ['standard', '正規表現の検索、番号・名前付きグループの抽出、分割と置換（`$1`・`${name}` の参照と関数による置換）。find は一致しないときに Ok(None) を返します。Match の start / end は String の chars や substring と同じ Unicode スカラー単位、byte_start / byte_end は UTF-8 のバイト位置です。入力は 16 MiB、一致は 1,048,576 件まで（WASM と Playground では 1 MiB と 65,536 件）。'],
   safetensors: ['data-science', '名前で重みを読み込みます。load_as は指定した要素型と形状も検査します。'],

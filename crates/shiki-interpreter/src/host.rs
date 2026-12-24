@@ -10,6 +10,7 @@ mod eventstore;
 mod files;
 mod gc;
 mod io;
+mod jobs;
 pub(crate) use io::stdout as io_stdout;
 mod network;
 mod process;
@@ -97,6 +98,9 @@ pub struct Policy {
     ai_tools: Option<ai::Tools>,
     processes: Vec<Vec<String>>,
     spawns: Vec<process::Grant>,
+    /// Long-running children: directories that may vary, output files and a
+    /// deadline of their own (ADR 0376).
+    starts: Vec<jobs::Grant>,
     timeout_ms: Bound<10_000, 600_000>,
     receive_limit: Bound<LIMIT, 524_288>,
     /// HTTP server request and reply bodies, and client request bodies (ADR
@@ -136,6 +140,8 @@ pub(super) struct Control {
     pub cleaning: Option<Cleanup>,
     /// Temporary entries of this execution, shared by its tasks (ADR 0081).
     pub temporaries: files::Temporaries,
+    /// Child handles of this execution, shared by its tasks (ADR 0376).
+    pub jobs: jobs::Jobs,
     /// Runnable-task accounting for deadlock detection and the policy's
     /// wait limit for Channel, Mutex, Semaphore and Task.sleep (ADR 0136).
     pub waits: Arc<Waits>,
@@ -590,6 +596,9 @@ impl Policy {
         for identity in &mut policy.tls_listen {
             identity.resolve(base).map_err(|e| e.to_string())?;
         }
+        for grant in &mut policy.starts {
+            grant.open(base)?;
+        }
         policy.files = match &policy.file_grant {
             Some(grant) => {
                 if policy.read_root.is_some()
@@ -711,6 +720,9 @@ impl Policy {
         schema: Option<&Shape>,
     ) -> Result<Value> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
+        if let Some(result) = self.job_op(ctrl, name, a) {
+            return result;
+        }
         match name {
             "Http.worker_limit" => {
                 if server_stop(&a[0]).get().is_some() {

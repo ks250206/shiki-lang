@@ -16,7 +16,7 @@ Every Shiki function is **pure by default**. Any operation that touches the outs
 | `Network` | `Http.*`, `Https.*`, `Tcp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | Yes (`network`) |
 | `Database` | `Sql.*`, `Db.*`, `std.eventstore` | Yes (`databases`) |
 | `Environment` | `Env.get`, `Env.list` | Yes (`environment`) |
-| `Process` | `Process.*`, `std.process` | Yes (`spawns`) |
+| `Process` | `Process.*`, `std.process` | Yes (`spawns`, [`starts`](../process/)) |
 
 ## Polymorphic Effects
 
