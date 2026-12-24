@@ -3,6 +3,7 @@
 use super::{ir, native_codegen, write};
 use ir::{IrTy, core::Op};
 use object::read::archive::ArchiveFile;
+use shiki_interpreter::c_import::{Param, Scalar};
 use shiki_syntax::Span;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,17 +20,29 @@ struct Grant {
     library: PathBuf,
     params: Vec<String>,
     result: String,
+    // The interpreter's loader has validated it. Only the executable, with
+    // the policy of its own run, applies the limit (ADR 0375).
+    #[serde(default, rename = "array_limit")]
+    _array_limit: Option<u64>,
 }
 
-// (policy spelling, C type, private runtime kind)
-fn scalar(t: &IrTy) -> (&'static str, &'static str, &'static str) {
+// (C type, private runtime kind)
+fn scalar(t: Scalar) -> (&'static str, &'static str) {
     match t {
-        IrTy::Int => ("Int", "int64_t", "INTEGER"),
-        IrTy::F64 => ("F64", "double", "FLOAT64"),
-        IrTy::F32 => ("F32", "float", "FLOAT32"),
-        IrTy::Bool => ("Bool", "uint8_t", "BOOLEAN"),
-        _ => unreachable!("validated C signature"),
+        Scalar::Int => ("int64_t", "INTEGER"),
+        Scalar::CInt => ("int", "INTEGER"),
+        Scalar::F64 => ("double", "FLOAT64"),
+        Scalar::F32 => ("float", "FLOAT32"),
+        Scalar::Bool => ("uint8_t", "BOOLEAN"),
     }
+}
+
+// Escape all bytes, including quotes, newlines and trigraphs.
+fn literal(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut out, b| {
+        write!(out, "\\{b:03o}").unwrap();
+        out
+    })
 }
 
 fn exports(bytes: &[u8]) -> Option<BTreeSet<Vec<u8>>> {
@@ -107,12 +120,11 @@ impl Archives {
         if !self.indices[&path].contains(symbol(name).as_bytes()) {
             return Err(format!("missing approved C symbol: {name}"));
         }
-        // Escape all bytes, including quotes, newlines and trigraphs.
-        let mut literal = String::new();
-        for b in path.to_str().ok_or("expected UTF-8 archive path")?.bytes() {
-            write!(literal, "\\{b:03o}").unwrap();
-        }
-        Ok(literal)
+        Ok(literal(
+            path.to_str()
+                .ok_or("expected UTF-8 archive path")?
+                .as_bytes(),
+        ))
     }
 }
 
@@ -170,7 +182,7 @@ pub(super) fn stage(
     // Reserve runtime and bridge names even in unused declarations. The
     // compiler bootstrap uses its own operations, never user C imports.
     for op in &p.operations {
-        if let Some(name) = native_codegen::c_import(p, op)
+        if let Some((name, ..)) = native_codegen::c_import(p, op)
             && name.starts_with("shiki_")
         {
             return Err((op.item.span, format!("reserved C symbol: {name}")));
@@ -192,40 +204,76 @@ pub(super) fn stage(
             continue;
         }
         let span = op.item.span;
-        let name =
+        let (name, params, result) =
             native_codegen::c_import(p, op).ok_or_else(|| (span, "invalid C signature".into()))?;
-        let Some((params, IrTy::Adt(_, types))) = &op.signature else {
-            unreachable!()
+        let Some((types, IrTy::Adt(_, answer))) = &op.signature else {
+            unreachable!("validated C signature")
         };
-        let (result, ret, kind) = scalar(&types[0]);
+        let descriptor = |t: &IrTy| {
+            let IrTy::Adt(id, _) = t else {
+                unreachable!("validated C signature")
+            };
+            literal(&native_codegen::record_descriptor(&p.adts[id.0]))
+        };
+        let (ret, kind) = scalar(result);
         let mut signature = Vec::new();
         let mut abi = Vec::new();
         let mut args = Vec::new();
-        let mut oversized = String::from("0");
+        let mut validate = String::new();
         let mut prepare = String::new();
-        for (j, t) in params.iter().enumerate() {
-            if let IrTy::Array(element) = t {
-                let (label, c, k) = scalar(element);
-                signature.push(format!("Array[{label}]"));
-                abi.push(format!("const {c} *"));
-                abi.push("size_t".into());
-                args.push(format!("copy[{j}], args[{j}].u.len"));
-                write!(oversized, " || args[{j}].u.len > 65536").unwrap();
-                writeln!(
-                    prepare,
-                    "    if (!(copy[{j}] = user_c_array(args[{j}], {k}))) goto oom;"
-                )
-                .unwrap();
-            } else {
-                let (label, c, _) = scalar(t);
-                signature.push(label.to_owned());
-                abi.push(c.to_owned());
-                args.push(match t {
-                    IrTy::F64 | IrTy::F32 => format!("({c})ad_float(args[{j}])"),
-                    _ => format!("({c})args[{j}].word"),
-                });
+        let mut outputs = 0;
+        for (j, param) in params.iter().enumerate() {
+            signature.push(param.label());
+            match *param {
+                Param::Scalar(t) => {
+                    abi.push(scalar(t).0.to_owned());
+                    args.push(match t {
+                        Scalar::F64 | Scalar::F32 => {
+                            format!("({})ad_float(args[{j}])", scalar(t).0)
+                        }
+                        Scalar::CInt => format!("(int)project(args[{j}], 0).word"),
+                        _ => format!("({})args[{j}].word", scalar(t).0),
+                    });
+                    if t == Scalar::CInt {
+                        writeln!(validate, "    user_c_int(args[{j}], &invalid);").unwrap();
+                    }
+                }
+                Param::Array(t) => {
+                    let (c, k) = scalar(t);
+                    abi.extend([format!("const {c} *"), "size_t".into()]);
+                    args.push(format!("copy[{j}], args[{j}].u.len"));
+                    writeln!(
+                        validate,
+                        "    if (args[{j}].u.len > longest) longest = args[{j}].u.len;"
+                    )
+                    .unwrap();
+                    writeln!(
+                        prepare,
+                        "    if (!(copy[{j}] = user_c_array(args[{j}], {k}))) goto oom;"
+                    )
+                    .unwrap();
+                }
+                Param::Out(t) => {
+                    let (c, k) = scalar(t);
+                    outputs += 1;
+                    abi.extend([format!("{c} *"), "size_t".into()]);
+                    args.push(format!(
+                        "({c} *)out[{outputs}].owner->fields, out[{outputs}].u.len"
+                    ));
+                    writeln!(
+                        validate,
+                        "    user_c_length(args[{j}], &longest, &invalid);"
+                    )
+                    .unwrap();
+                    writeln!(
+                        prepare,
+                        "    if (!user_c_output(f, args[{j}], {k}, &out[{outputs}])) goto oom;"
+                    )
+                    .unwrap();
+                }
             }
         }
+        debug_assert_eq!(types.len(), params.len());
         let prototype = if abi.is_empty() {
             "void".into()
         } else {
@@ -237,27 +285,44 @@ pub(super) fn stage(
             format!("(({ret} (*)({prototype}))address)")
         } else {
             archive = archives
-                .select(dir, Path::new(policy), name, &signature, result)
+                .select(dir, Path::new(policy), name, &signature, result.label())
                 .map_err(|e| (span, e))?;
             let trampoline = static_trampoline(&mut imports, id.0, name, ret, &abi, &prototype);
             writeln!(calls, "    extern {ret} {trampoline}({prototype});").unwrap();
             trampoline
         };
-        let descriptor = [vec![name.to_owned(), result.to_owned()], signature]
+        let request = [vec![name.to_owned(), result.label().to_owned()], signature]
             .concat()
             .join(",");
-        writeln!(calls, r#"    error = shiki_user_c_resolve("{descriptor}", "{archive}", "permission denied: C.{name}", {oversized}, &address);
+        writeln!(calls, r#"{validate}    error = shiki_user_c_resolve("{request}", "{archive}", "permission denied: C.{name}", invalid, longest, &address);
     if (error) break;
 {prepare}    {ret} value = {target}({args});
     result.kind = {kind};"#, args = args.join(", ")).unwrap();
-        match types[0] {
-            IrTy::F32 | IrTy::F64 => {
-                calls.push_str("    result.word = (int64_t)fmBits((double)value);\n")
-            }
-            IrTy::Bool => calls.push_str(
-                "    if (value > 1) error = \"invalid C Bool result\";\n    result.word = value;\n",
-            ),
-            _ => calls.push_str("    result.word = value;\n"),
+        calls.push_str(match result {
+            Scalar::F32 | Scalar::F64 => "    result.word = (int64_t)fmBits((double)value);\n",
+            Scalar::Bool => "    if (value > 1) error = user_c_bool;\n    result.word = value;\n",
+            Scalar::Int | Scalar::CInt => "    result.word = value;\n",
+        });
+        let status = match &answer[0] {
+            IrTy::Adt(_, fields) if outputs > 0 => &fields[0],
+            t => t,
+        };
+        if result == Scalar::CInt {
+            writeln!(
+                calls,
+                "    if (!user_c_record(f, &result, 1, RECORD, \"{}\")) goto oom;",
+                descriptor(status)
+            )
+            .unwrap();
+        }
+        if outputs > 0 {
+            writeln!(
+                calls,
+                "    if (!error) error = user_c_check(out + 1, {outputs});\n    out[0] = result;\n    result = (Slot){{0}};\n    if (error) break;\n    if (!user_c_record(f, out, {}, VARIANT, \"{}\")) goto oom;\n    result = out[0];\n    out[0] = (Slot){{0}};",
+                outputs + 1,
+                descriptor(&answer[0])
+            )
+            .unwrap();
         }
         calls.push_str("    break;\n  }\n");
     }

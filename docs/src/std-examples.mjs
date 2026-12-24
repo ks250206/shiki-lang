@@ -674,6 +674,22 @@ fn main() effects { Console } {
     output: `[0, 0.5, 1]`,
     runnable: true,
   }],
+  ffi: [{
+    title: 'C 関数の出力配列と状態コード（CLI 実行）',
+    titleEn: 'Output array and status of a C function (CLI only)',
+    code: `import std.ffi as ffi
+
+extern "C" fn forces(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  let x = [1.5, -2.0]
+  let f = ffi.success(await forces(x, ffi.out(x.len()))?)?
+  println(f)
+  Ok(())
+}`,
+    output: null,
+    runnable: false,
+  }],
   integrate: [{
     title: '多項式のガウス求積',
     titleEn: 'Integrate a polynomial by Gaussian quadrature',

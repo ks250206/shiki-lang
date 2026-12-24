@@ -1,0 +1,38 @@
+module std.ffi
+
+// ADR 0375. Types that only have a meaning in an `extern "C"` declaration.
+// The compiler and the policy spell them `CInt` and `Out[T]`. Both are
+// plain values: no pointer or address is visible to a program.
+
+/// C `int`, for a parameter, a scalar result or a status code. A value
+/// outside the 32-bit range is an error of the call, never truncated.
+@derive(Eq, Hash, Ord)
+pub struct CInt {
+  pub value: Int,
+}
+
+/// `n` as a C `int`.
+pub fn int(n: Int) -> CInt {
+  CInt { value: n }
+}
+
+/// A caller-sized output array of an `extern "C"` function. C receives
+/// `T *` and `size_t`. The array comes back in the result of the call.
+pub struct Out[T] {
+  len: Int,
+}
+
+/// An output array of exactly `len` elements. C sees it zero-filled.
+pub fn out[T](len: Int) -> Out[T] {
+  Out { len: len }
+}
+
+/// The outputs of a call that returned status 0, or `Err("C status N")`.
+pub fn success[T](result: (CInt, T)) -> Result[T, String] {
+  let (status, value) = result
+  let code = status.value
+  if code != 0 {
+    return Err("C status " + code.to_string())
+  }
+  Ok(value)
+}

@@ -225,10 +225,90 @@ double total(const double *xs, size_t n, double bias) {
 }
 ```
 
-- 引数は0〜2個です。`Int` と `I64`（ポリシーでは `Int`）は `int64_t`、`F64` は `double`、`F32` は `float`、`Bool` は0か1の `uint8_t` に対応します。戻り値はこれらのスカラーです。
-- 引数には上記の各型の1次元配列も使えます。C 側では読み取り専用の先頭ポインターと `size_t` の要素数をこの順で受け取ります。上限は65,536要素です。長さ0のときはポインターを読み出さず、呼び出し終了後まで保持しないでください。
+- 引数は8個までです。`Int` と `I64`（ポリシーでは `Int`）は `int64_t`、`F64` は `double`、`F32` は `float`、`Bool` は0か1の `uint8_t`、`std.ffi` の `CInt` は `int` に対応します。戻り値はこれらのスカラーです。
+- 引数には `Int`・`F64`・`F32`・`Bool` の1次元配列も使えます。C 側では読み取り専用の先頭ポインターと `size_t` の要素数をこの順で受け取ります。上限は既定で65,536要素です。長さ0のときはポインターを読み出さず、呼び出し終了後まで保持しないでください。
 - ホストは共有ライブラリと依存先、配置場所、実際の C シグネチャを管理します。Shiki は C 側の宣言を検証できません。ライブラリは全入力と並行実行を安全に扱い、呼び出し元に制御を返す必要があります。ネイティブコードは同じプロセスの権限で実行され、実行中の C 関数は期限を過ぎても強制停止できません。
 - 相対パスはポリシーファイルのあるディレクトリを基準に解決します。Rust 側で直接ポリシーをデシリアライズするときは絶対パスを指定します。
+
+### 配列を受け取り、状態コードを調べる
+
+数値計算ライブラリでは、呼び出し側が結果の置き場所を渡し、関数が `int` の状態コードを返す形がよく使われます。`std.ffi` の `Out[T]` が出力配列、`CInt` が C の `int` に対応します。次を `forces.c` として保存し、共有ライブラリ `forces.so` を作ります。
+
+```c
+#include <stddef.h>
+
+int forces(const double *x, size_t n, double *out, size_t m) {
+    if (m != n) return 3;
+    for (size_t i = 0; i < n; ++i) out[i] = -2.0 * x[i];
+    return 0;
+}
+```
+
+```shiki
+import std.ffi as ffi
+
+extern "C" fn forces(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+
+async fn run(x: Array[F64], n: Int) -> Result[Array[F64], String] effects { Async, Unsafe } {
+  ffi.success(await forces(x, ffi.out(n))?)
+}
+
+async fn main() effects { Async, Unsafe, Console } {
+  println(await run([1.5, -2.0], 2))
+  println(await run([1.5, -2.0], 3))
+}
+```
+
+```json
+{
+  "c_functions": {
+    "forces": {
+      "library": "forces.so",
+      "params": ["Array[F64]", "Out[F64]"],
+      "result": "CInt",
+      "array_limit": 1000000
+    }
+  }
+}
+```
+
+出力は `Ok([-3, 4])` と `Err("C status 3")` です。
+
+- `ffi.out(n)` で長さを決めます。C には、全要素を0（`Bool` は `false`）で初期化した領域へのポインターと要素数 `n` が渡ります。C が書かなかった要素は0のままです。
+- 戻り値の型は、C の戻り値を先頭に、`Out` 引数と同じ順番で配列を並べたタプルです。ポリシーの `result` には C の戻り値だけを書きます。
+- 状態コードの意味はライブラリごとに異なります。`ffi.success` は0を成功とみなし、それ以外を `Err("C status N")` にします。値を直接調べるには `status.value` を使います。
+- `ffi.success` の引数は `(CInt, T)` の組です。`Out` 引数が2個以上あるときは、`let (status, a, b) = await f(...)?` で分解し、`let (a, b) = ffi.success((status, (a, b)))?` のように配列を1つの値へまとめ直して渡します。
+- 入力配列はコピーを渡すので、C 側が誤って書き換えても元の配列は変わりません。
+- `array_limit` は配列1個あたりの要素数の上限です。省略時は65,536で、1から16,777,216まで指定できます。
+
+負の長さ、`int` に収まらない `CInt`、上限を超えた配列は、C を呼ぶ前に `Err` になります。
+
+### C 側のオブジェクトを使う
+
+ポインターを `Int` で受け取り、`defer` で解放します。C 側の `potential_new` は、作ったポインターを `int64_t` として出力配列に書きます。
+
+```shiki
+import std.ffi as ffi
+
+extern "C" fn potential_new(k: F64, handle: ffi.Out[Int]) -> (ffi.CInt, Array[Int]) effects { Unsafe }
+extern "C" fn potential_eval(handle: Int, x: Array[F64], f: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+extern "C" fn potential_free(handle: Int) -> ffi.CInt effects { Unsafe }
+
+async fn forces(k: F64, x: Array[F64]) -> Result[Array[F64], String] effects { Async, Unsafe } {
+  let handle = ffi.success(await potential_new(k, ffi.out(1))?)?
+  let p = handle[0]
+  defer {
+    let _ = await potential_free(p)
+  }
+  ffi.success(await potential_eval(p, x, ffi.out(x.len()))?)
+}
+```
+
+`defer` が登録された後は、関数の終わりに達したとき、`?` で抜けたとき、`Task.timeout` で中断されたときのいずれでも、`potential_free` が1回だけ呼ばれます。`defer` を書かなければ解放されません。
+
+実行中の C 関数は中断できません。`potential_new` の実行中に期限が過ぎても、呼び出し元はポインターを受け取り、`defer` を登録します。`extern "C"` の呼び出しと `std.ffi` の関数では、タスクが中断されないためです。この保証を保つには、オブジェクトを作ってから `defer` までの間に、`?`、`match`、添字、`std.ffi` の関数だけを置いてください。ループ、ほかの `await`、ほかの関数の呼び出しを挟むと、`defer` の前にタスクが中断され、オブジェクトが解放されないことがあります。`potential_new(...)` 自体を `Task.timeout` に渡した場合や、期限のある処理の中で `async` の補助関数にオブジェクトを作らせた場合も同様です。
+
+関数の外へオブジェクトを渡す場合は、`Int` を [`affine struct`](../typestate/) で包み、値を消費する関数で解放すると、二重解放がコンパイルエラーになります。詳細は [ADR 0375](https://github.com/ks250206/shiki-lang/blob/main/specification/0375-extern-c-output-arrays-and-handles.md) にあります。
 
 ### Native AOT で実行する
 
@@ -239,13 +319,13 @@ shiki build total.shiki --target native --pipeline core -o total
 ./total --policy policy.json
 ```
 
-実行時のポリシーで共有ライブラリを選びます。x86-64 Linux で動作を確認しました。macOS・Windows MSVC への移植も想定した設計で、両環境での検証は別途行います。許可がない場合は `Err("permission denied: C.total")` を返します。`--` の後ろに置いたプログラム引数で権限を付与することはできません。
+実行時のポリシーで共有ライブラリを選びます。x86-64 Linux と arm64 macOS で動作を確認しました。Windows MSVC での検証は別途行います。許可がない場合は `Err("permission denied: C.total")` を返します。`--` の後ろに置いたプログラム引数で権限を付与することはできません。
 
 Linux・macOS で静的リンクするには、`cc -fPIC -c total.c -o total.o` と `ar rcs total.a total.o` を実行し、ポリシー内のライブラリ名を `total.a` に変えます。`--policy policy.json` を**ビルド時と実行時の両方**に指定してください。ビルド時にシンボルが見つからない場合は宣言位置に `SHK-B002` が出ます。
 
 実行時にはアーカイブを開き直さず、`std::path::absolute` で字句的に正規化した絶対パスを比較します。同じファイルを指すシンボリックリンクなどでも、正規化後のパスが異なると呼び出しを拒否します。内部用の接頭辞 `shiki_` は、インポート名にもアーカイブの公開シンボルにも使用できません。
 
-C 側で配列のコピーを書き換えたり解放したりしないでください。文字列、生ポインター、`void` 戻り値、可変長引数、境界を越える例外やパニックには対応していません。詳細は [ADR 0350](https://github.com/ks250206/shiki-lang/blob/main/specification/0350-user-extern-c-ffi.md) を参照してください。
+C 側で配列のコピーを書き換えたり解放したりしないでください。文字列、生ポインター、`void` 戻り値、可変長引数、境界を越える例外やパニックには対応していません。詳細は [ADR 0350](https://github.com/ks250206/shiki-lang/blob/main/specification/0350-user-extern-c-ffi.md) と [ADR 0375](https://github.com/ks250206/shiki-lang/blob/main/specification/0375-extern-c-output-arrays-and-handles.md) を参照してください。
 
 ## 外部操作の一覧
 

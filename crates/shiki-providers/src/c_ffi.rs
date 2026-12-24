@@ -4,7 +4,7 @@ use libloading::Library;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    ffi::{CStr, c_char},
+    ffi::{CStr, CString, c_char},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -15,8 +15,33 @@ struct Grant {
     library: PathBuf,
     params: Vec<String>,
     result: String,
+    #[serde(default)]
+    array_limit: ArrayLimit,
+    #[serde(skip)]
+    exceeded: OnceLock<CString>,
     #[serde(skip)]
     loaded: OnceLock<Result<Library, &'static CStr>>,
+}
+
+/// The most elements of one array of a call (ADR 0375). The interpreter's
+/// loader has the same default and the same highest value.
+#[derive(Deserialize)]
+#[serde(try_from = "usize")]
+struct ArrayLimit(usize);
+
+impl Default for ArrayLimit {
+    fn default() -> Self {
+        Self(65_536)
+    }
+}
+impl TryFrom<usize> for ArrayLimit {
+    type Error = &'static str;
+    fn try_from(n: usize) -> Result<Self, Self::Error> {
+        (1..=1 << 24)
+            .contains(&n)
+            .then_some(Self(n))
+            .ok_or("expected a limit in 1..=16777216")
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,7 +77,8 @@ fn resolve(
     descriptor: &str,
     archive: &str,
     denied: &'static CStr,
-    oversized: bool,
+    invalid: Option<&'static CStr>,
+    longest: usize,
 ) -> Result<Option<Address>, &'static CStr> {
     let mut parts = descriptor.split(',');
     let name = parts.next().unwrap();
@@ -63,8 +89,14 @@ fn resolve(
     if parts.next() != Some(&grant.result) || !parts.eq(grant.params.iter().map(String::as_str)) {
         return Err(c"C signature does not match the host grant");
     }
-    if oversized {
-        return Err(c"C array exceeds 65536 elements");
+    if let Some(error) = invalid {
+        return Err(error);
+    }
+    let limit = grant.array_limit.0;
+    if longest > limit {
+        return Err(grant
+            .exceeded
+            .get_or_init(|| CString::new(format!("C array exceeds {limit} elements")).unwrap()));
     }
     if !archive.is_empty() {
         if grant.library != Path::new(archive) {
@@ -94,14 +126,16 @@ fn resolve(
         .ok_or(c"missing approved C symbol")
 }
 
-// SAFETY: generated code supplies static NUL-terminated strings and an
-// aligned writable function pointer. Errors are borrowed static strings.
+// SAFETY: generated code supplies static NUL-terminated strings, where a null
+// `invalid` means valid arguments, and an aligned writable function pointer.
+// Errors are borrowed static strings.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn shiki_user_c_resolve(
     descriptor: *const c_char,
     archive: *const c_char,
     denied: *const c_char,
-    oversized: u32,
+    invalid: *const c_char,
+    longest: usize,
     out: *mut Option<Address>,
 ) -> *const c_char {
     match std::panic::catch_unwind(|| unsafe {
@@ -109,7 +143,8 @@ unsafe extern "C" fn shiki_user_c_resolve(
             CStr::from_ptr(descriptor).to_str().unwrap(),
             CStr::from_ptr(archive).to_str().unwrap(),
             CStr::from_ptr(denied),
-            oversized != 0,
+            (!invalid.is_null()).then(|| CStr::from_ptr(invalid)),
+            longest,
         )
     }) {
         Ok(Ok(address)) => {

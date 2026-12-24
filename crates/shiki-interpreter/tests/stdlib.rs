@@ -15,6 +15,7 @@ fn imports_preserve_local_sources_and_io_errors() {
         "std.nn",
         "std.special",
         "std.fft",
+        "std.ffi",
         "std.integrate",
         "std.autodiff",
     ] {

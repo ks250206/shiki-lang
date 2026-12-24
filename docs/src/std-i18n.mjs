@@ -84,6 +84,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   nn: 'Dense layers, dropout, losses, SGD/Adam/AdamW optimizers, and CNN/MSE training with seeded initialization.',
   special: 'Bessel and Faddeeva functions, Voigt profiles, inverse error functions, Fermi–Dirac and Boys integrals, and orthogonal polynomials.',
   fft: 'Multidimensional FFTs, cosine and sine transforms, Hilbert and Kramers–Kronig transforms, chirp Z transforms and frequency bins.',
+  ffi: 'C `int` and output arrays for `extern "C"` declarations. `out` sets the length, the call returns the arrays that C filled, and `success` unwraps them when the status is 0.',
   integrate: 'Gaussian and Clenshaw–Curtis quadrature, double integrals over rectangles and Lebedev integration over a sphere. Sampled rules take coordinates before values.',
   autodiff: 'Forward differentiation with dual numbers, Jacobian-vector products, gradients and sparse Jacobians using graph coloring.',
   numeric: 'Cubic splines, Simpson & adaptive Gauss–Kronrod quadrature (`quad`), adaptive/stiff Rosenbrock ODEs, multivariate optimization, and nonlinear least squares (`curve_fit`).',

@@ -4666,7 +4666,7 @@ fn compute_coop_sync_js(
     };
 
     for (i, f) in program.functions.iter().enumerate() {
-        if f.ghost || f.extern_c {
+        if f.ghost || shiki_interpreter::is_c_import(f) {
             continue;
         }
         let mut calls = Vec::new();

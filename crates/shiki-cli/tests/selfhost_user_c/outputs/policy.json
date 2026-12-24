@@ -1,0 +1,22 @@
+{
+  "clock": true,
+  "c_functions": {
+    "forces": {"library":"fixture.so","params":["Array[F64]","Out[F64]"],"result":"CInt"},
+    "fused": {"library":"fixture.so","params":["Array[F64]","Array[F64]","F64","Out[F64]"],"result":"CInt"},
+    "mixed": {"library":"fixture.so","params":["CInt","F64","Bool","F32","Int","CInt","F64","CInt"],"result":"F64"},
+    "arrays": {"library":"fixture.so","params":["Array[Int]","Array[F64]","Array[F32]","Array[Bool]","Out[Int]","Out[F64]","Out[F32]","Out[Bool]"],"result":"CInt"},
+    "packed": {"library":"fixture.so","params":["Array[F64]","Array[Int]","Array[F32]","Array[Bool]","Bool","CInt","Bool","CInt"],"result":"Int"},
+    "untouched": {"library":"fixture.so","params":["Out[F64]","Out[Bool]"],"result":"CInt"},
+    "bad_flags": {"library":"fixture.so","params":["Out[Bool]"],"result":"CInt"},
+    "negate": {"library":"fixture.so","params":["CInt"],"result":"CInt"},
+    "scribble": {"library":"fixture.so","params":["Array[F64]","Out[F64]"],"result":"CInt"},
+    "lengths": {"library":"fixture.so","params":["Array[F64]","Out[F64]"],"result":"Int"},
+    "potential_new": {"library":"fixture.so","params":["F64","Out[Int]"],"result":"CInt"},
+    "potential_slow_new": {"library":"fixture.so","params":["F64","Out[Int]"],"result":"CInt"},
+    "potential_slow_free": {"library":"fixture.so","params":["Int"],"result":"CInt"},
+    "potential_evals": {"library":"fixture.so","params":[],"result":"Int"},
+    "potential_eval": {"library":"fixture.so","params":["Int","Array[F64]","Out[F64]"],"result":"CInt"},
+    "potential_free": {"library":"fixture.so","params":["Int"],"result":"CInt"},
+    "potential_live": {"library":"fixture.so","params":[],"result":"Int"}
+  }
+}

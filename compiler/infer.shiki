@@ -6330,6 +6330,58 @@ fn obligations(st: St) -> Result[Unit, Problem] {
   Ok(())
 }
 
+// ADR 0375. Elements of a C array have one contiguous layout on both sides.
+fn c_element(t: Ty) -> Bool { [Ty.TyInt, Ty.TyBool, Ty.TyF64, Ty.TyNarrow("F32")].contains(t) }
+
+fn c_scalar(t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(n, _) => n == "std.ffi.CInt",
+    _ => c_element(t),
+  }
+}
+
+// Whether the resolved types of an `extern "C"` declaration have a C
+// prototype. The host repeats the rule for the interpreter (c_import.rs).
+fn c_signature(sig: FnSig) -> Bool {
+  if sig.params.len() > 8 {
+    return false
+  }
+  let mut outputs: Array[Ty] = []
+  for t in sig.params {
+    let valid = match t {
+      Ty.TyArray(a) => c_element(a),
+      Ty.TyNamed("std.ffi.Out", args) => {
+        outputs = outputs.concat(args)
+        args.iter().all(fn(a: Ty) { c_element(a) })
+      },
+      _ => c_scalar(t),
+    }
+    if !valid {
+      return false
+    }
+  }
+  let result = match sig.result {
+    Ty.TyResult(t, Ty.TyString) => t,
+    _ => return false,
+  }
+  if outputs.is_empty() {
+    return c_scalar(result)
+  }
+  let fields = match result {
+    Ty.TyNamed(n, args) if n == types.TUPLE => args,
+    _ => return false,
+  }
+  if fields.len() != outputs.len() + 1 || !c_scalar(fields[0]) {
+    return false
+  }
+  for i in 0..<outputs.len() {
+    if fields[i + 1] != Ty.TyArray(outputs[i]) {
+      return false
+    }
+  }
+  true
+}
+
 fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
@@ -6351,10 +6403,8 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   for i in 0..<params.len() { st = bind(st, params[i].name, sig.params[i], params[i].mutable) }
   if f.extern_c {
     let name = f.signature.name
-    let scalar = fn(t: Ty) { [Ty.TyInt, Ty.TyBool, Ty.TyF64, Ty.TyNarrow("F32")].contains(t) }
-    let valid = match sig.result { Ty.TyResult(t, Ty.TyString) => scalar(t), _ => false }
-    if name.text == "main" || name.text.byte_len() != name.text.len() || !valid || sig.params.len() > 2 || !sig.params.iter().all(fn(t: Ty) { match t { Ty.TyArray(a) => scalar(a), _ => scalar(t) } }) {
-      return Err(fail(st, name.span, "SHK-T011", "extern C expects an ASCII name, up to two Int, Bool, F32, F64 or array parameters and a scalar return"))
+    if name.text == "main" || name.text.byte_len() != name.text.len() || !c_signature(sig) {
+      return Err(fail(st, name.span, "SHK-T011", "extern C expects an ASCII name, up to eight Int, CInt, Bool, F32, F64, array or Out parameters and a scalar return, or (scalar, arrays...) with one array for each Out parameter"))
     }
     return finish(st, sig)
   }

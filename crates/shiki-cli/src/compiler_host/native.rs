@@ -283,10 +283,11 @@ fn copy_notes(files: &[&str], json: bool) {
             Ok(file[2].to_owned())
         },
     );
-    if let Ok(program) = program
-        && let Ok(checked) = shiki_interpreter::check(&program)
-    {
-        explain_copies(&checked, &sources, json);
+    if let Ok(mut program) = program {
+        shiki_interpreter::c_import::prepare(&mut program);
+        if let Ok(checked) = shiki_interpreter::check(&program) {
+            explain_copies(&checked, &sources, json);
+        }
     }
 }
 
