@@ -533,7 +533,7 @@ fn screen_label(plain: String, x: F64, y: F64, size: F64, anchor: String, value:
   }
   let mut parts: Array[String] = []
   for mark in math_marks(translate(x, y), "system-ui,sans-serif", size, anchor, value, bold, Rgba.from_hex(ink)?)? {
-    parts = parts.push(match mark { Draw(s) => path_svg(s), Label(t) => text_svg(t), _ => "" })
+    parts = parts.push(match mark { Draw(s) => path_svg(s), Label(t) => text_svg(t.styled()), Styled(t) => text_svg(t), _ => "" })
   }
   Ok(parts.join(""))
 }
