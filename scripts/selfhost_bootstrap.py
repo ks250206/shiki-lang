@@ -278,6 +278,63 @@ def keep_stage2_standalone(binary, library, destination):
     shutil.copy2(runtime, destination / runtime.name)
 
 
+def _elapsed_ms(start_ns):
+    return round((time.monotonic_ns() - start_ns) / 1_000_000)
+
+
+def run_timed_cargo(label, args):
+    """Run a cargo build command while streaming stderr and counting shiki-interpreter compiles."""
+    start_ns = time.monotonic_ns()
+    shiki_interpreter_compiles = 0
+    with subprocess.Popen(
+        args,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ) as proc:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            if "Compiling shiki-interpreter" in line:
+                shiki_interpreter_compiles += 1
+        code = proc.wait()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, args)
+    return {
+        "label": label,
+        "args": [str(a) for a in args],
+        "elapsedMs": _elapsed_ms(start_ns),
+        "shikiInterpreterCompiles": shiki_interpreter_compiles,
+    }
+
+
+def stage0_cargo_command(release):
+    """Build Stage 0 CLI, bridge library, and stage1 builder in one normal-feature pass.
+
+    Building `stage1` as a feature-gated `[[bin]]` instead of `--example stage1`
+    avoids dev-dependency feature unification, so `shiki-interpreter` and shared
+    dependencies compile once instead of twice.
+    """
+    flags = ["--release"] if release else []
+    return [
+        "cargo",
+        "build",
+        "--locked",
+        "-p",
+        "shiki-cli",
+        *flags,
+        "--features",
+        "stage1-builder",
+        "--lib",
+        "--bin",
+        "shiki",
+        "--bin",
+        "stage1",
+    ]
+
+
 def bootstrap(
     work,
     release,
@@ -287,10 +344,12 @@ def bootstrap(
     keep_standalone=None,
     keep_artifacts=None,
 ):
+    bootstrap_start = time.monotonic_ns()
     report["sources"] = compiler_sources()
     stages = report["stages"]
     host = metadata("release" if release else "debug")
     measurements = report["measurements"] = []
+    timings = report["timings"] = {}
     peak = None
 
     def run_build(args, check):
@@ -300,12 +359,11 @@ def bootstrap(
             result.check_returncode()
         return result
 
-    flags = ["--release"] if release else []
     start = time.monotonic_ns()
-    cargo = ["cargo", "build", "--locked", "-p", "shiki-cli", *flags]
-    subprocess.run([*cargo, "--bin", "shiki", "--example", "stage1"], check=True)
-    # Match the library-only build selected by the Stage 0 builder.
-    subprocess.run([*cargo, "--lib"], check=True)
+    cargo_builds = [
+        run_timed_cargo("stage0_unified", stage0_cargo_command(release)),
+    ]
+    meta_start = time.monotonic_ns()
     target = Path(
         json.loads(
             subprocess.check_output(
@@ -313,6 +371,7 @@ def bootstrap(
             )
         )["target_directory"]
     )
+    metadata_ms = _elapsed_ms(meta_start)
     base = target / ("release" if release else "debug")
     suffix = ".exe" if sys.platform == "win32" else ""
     lib = base / {
@@ -322,18 +381,32 @@ def bootstrap(
     roots = [work / "s2", work / "independent-longer-stage3"]
     # Candidate packaging can replace Cargo's unversioned CLI and bridge
     # while Stage 3 is compiling. Pin the exact seed and host being compared.
+    copy_start = time.monotonic_ns()
     seed = work / ("stage0" + suffix)
     shutil.copy2(base / ("shiki" + suffix), seed)
     shutil.copy2(lib, work / lib.name)
     if suffix:
         shutil.copy2(lib.with_suffix(""), work / lib.with_suffix("").name)
+    copy_seed_ms = _elapsed_ms(copy_start)
     lib = work / lib.name
+    stage0_total_ms = _elapsed_ms(start)
+    timings["stage0"] = {
+        "cargoBuilds": cargo_builds,
+        "shikiInterpreterCompiles": sum(b["shikiInterpreterCompiles"] for b in cargo_builds),
+        "metadataMs": metadata_ms,
+        "copySeedMs": copy_seed_ms,
+        "totalMs": stage0_total_ms,
+    }
     binaries = [seed, work / ("stage1" + suffix)]
     for i in range(4):
         if i == 1:
             start = time.monotonic_ns()
+            stage1_timings_path = work / "stage1-timings.json"
+            stage1_env = dict(os.environ, SHIKI_STAGE1_TIMINGS_PATH=str(stage1_timings_path))
             subprocess.run(
-                [base / "examples" / ("stage1" + suffix), binaries[1]], check=True
+                [base / ("stage1" + suffix), binaries[1]],
+                env=stage1_env,
+                check=True,
             )
         if i >= 2:
             start = time.monotonic_ns()
@@ -353,9 +426,22 @@ def bootstrap(
             binaries.append(root / name)
             report["toolchain"] = meta["toolchain"]
         elapsed = time.monotonic_ns() - start
-        stages[f"stage{i}"] = dict(buildMs=round(elapsed / 1_000_000), **info(binaries[i]))
+        build_ms = stage0_total_ms if i == 0 else round(elapsed / 1_000_000)
+        stages[f"stage{i}"] = dict(buildMs=build_ms, **info(binaries[i]))
+        if i == 1:
+            stage1_phases = (
+                json.loads(stage1_timings_path.read_text(encoding="utf-8"))
+                if stage1_timings_path.is_file()
+                else None
+            )
+            timings["stage1"] = {"totalMs": build_ms, "phases": stage1_phases}
         if i >= 2:
             stage = stages[f"stage{i}"]
+            timings[f"stage{i}"] = {
+                "totalMs": build_ms,
+                "compileMs": round(meta["seconds"] * 1000),
+                "probeMs": max(0, build_ms - round(meta["seconds"] * 1000)),
+            }
             measurements.append(dict(
                 host, target="native", purpose=f"stage{i-1}_to_stage{i}",
                 frontend=f"stage{i-1}", requestedRoute="compiler-bootstrap",
@@ -370,21 +456,29 @@ def bootstrap(
         if i == 0:
             stages["stage0"]["library"] = info(lib)
         print(f"Stage {i}", stages[f"stage{i}"], flush=True)
+    parity_start = time.monotonic_ns()
     report["parity"] = parity(*roots)
+    timings["parityMs"] = _elapsed_ms(parity_start)
     diff = report["parity"]["firstDifference"]
     for row in measurements:
         row.update(outputVerified=diff is None,
                    status="verified" if diff is None else "checksum_mismatch")
     require(diff is None, f"Stage 2/3 first difference: {diff}")
     reference = None
+    conformance_timings = {}
+    conformance_start = time.monotonic_ns()
     for i, binary in enumerate(binaries):
+        case_start = time.monotonic_ns()
         tests = suite(binary, work / f"cases{i}", reference)
+        conformance_timings[f"stage{i}Ms"] = _elapsed_ms(case_start)
         stages[f"stage{i}"]["conformance"] = tests
         if i == 0:
             reference = tests["cases"]
         print(
             f"Stage {i}: {tests['passed']} passed, {tests['failed']} failed", flush=True
         )
+    conformance_timings["totalMs"] = _elapsed_ms(conformance_start)
+    timings["conformance"] = conformance_timings
     require(
         all(not s["conformance"]["failed"] for s in stages.values()),
         "conformance failure",
@@ -393,6 +487,7 @@ def bootstrap(
         compiler_sources() == report["sources"],
         "compiler sources changed during bootstrap",
     )
+    export_start = time.monotonic_ns()
     if keep_stage1:
         keep_stage1.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binaries[1], keep_stage1)
@@ -402,6 +497,9 @@ def bootstrap(
         keep_stage2_artifacts(roots[0] / "artifacts", keep_artifacts)
     if keep_standalone:
         keep_stage2_standalone(binaries[2], lib, keep_standalone)
+    timings["exportMs"] = _elapsed_ms(export_start)
+    timings["totalMs"] = _elapsed_ms(bootstrap_start)
+    print("Timings", json.dumps(timings), flush=True)
 
 
 def main():
