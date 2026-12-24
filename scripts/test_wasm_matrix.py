@@ -247,6 +247,7 @@ class Negative(unittest.TestCase):
 
     def test_incomplete_intentional_unsupported(self):
         item = self.manifest["inputs"][0]
+        self.write(item["path"], "async fn main() effects { Async, Network } { let _ = await Tcp.connect(\"127.0.0.1:80\") }\n")
         item["unsupported"] = {"wasm": dict(UNSUPPORTED)}
         self.assertEqual(self.check(), [])
         self.assertEqual(len(matrix.UNSUPPORTED_FIELDS), 7)
@@ -274,6 +275,7 @@ class Negative(unittest.TestCase):
 
     def test_a_probe_that_cannot_run_anywhere(self):
         probe = self.manifest["inputs"][2]
+        self.write(probe["path"], 'import std.url\n\nfn main() effects { Console } { println(url.parse("a")); let _ = Tcp.connect("127.0.0.1:80") }\n')
         probe["unsupported"] = {"wasm": dict(UNSUPPORTED)}
         self.assertEqual(self.check(), [])
         probe["unsupported"] = {t: {**UNSUPPORTED, "target": t} for t in matrix.COMMAND_TARGETS}
@@ -1343,6 +1345,73 @@ class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
                 any("automatic fallback detected on wasm (required_ok)" in p for p in problems),
                 problems,
             )
+
+    def test_reclassification_swap_keeps_count_but_is_caught_by_pin(self):
+        """Reclassifying one required entry while adding another keeps aggregate totals flat,
+        yet the pinned required-entry table MUST detect the swap (B5)."""
+        swapped = copy.deepcopy(self.manifest)
+        target_item = next(i for i in swapped["inputs"]
+                           if i["category"] == "required_ok" and i["mode"] == "command" and not i.get("unsupported"))
+        target_item["unsupported"] = {"wasm": dict(UNSUPPORTED)}
+        # Add a synthetic replacement input to keep the aggregate wasm required_ok count >= floor.
+        swapped["inputs"].append({
+            "path": "examples/synthetic_replacement.shiki",
+            "category": "required_ok",
+            "mode": "command",
+        })
+        problems = matrix.check_denominators(swapped)
+        self.assertTrue(
+            any("pinned required entry reclassified:" in p and target_item["path"] in p for p in problems),
+            problems,
+        )
+
+    def test_grant_and_form_changes_on_pinned_entries_are_detected(self):
+        """Weakening grants or changing mode on a pinned required entry MUST fail (B5)."""
+        altered = copy.deepcopy(self.manifest)
+        granted = next(i for i in altered["inputs"]
+                       if i["category"] == "required_ok" and i.get("grants") and not i.get("unsupported"))
+        granted["grants"] = {}
+        problems = matrix.check_denominators(altered)
+        self.assertTrue(
+            any("pinned required entry grants changed:" in p and granted["path"] in p for p in problems),
+            problems,
+        )
+
+        morphed = copy.deepcopy(self.manifest)
+        cmd_item = next(i for i in morphed["inputs"]
+                        if i["category"] == "required_ok" and i["mode"] == "command" and not i.get("unsupported"))
+        cmd_item["mode"] = "http"
+        problems = matrix.check_denominators(morphed)
+        self.assertTrue(
+            any("pinned required entry removed:" in p and cmd_item["path"] in p for p in problems),
+            problems,
+        )
+
+    def test_mismatched_unsupported_claim_is_detected(self):
+        """Claiming an unsupported operation not referenced in the input or its imports MUST fail (B5)."""
+        fake = copy.deepcopy(self.manifest)
+        plain = next(i for i in fake["inputs"]
+                     if i["path"] == "examples/hello.shiki")
+        plain["unsupported"] = {"wasm": dict(UNSUPPORTED)}
+        problems = matrix.check_manifest(fake)
+        self.assertTrue(
+            any("examples/hello.shiki" in p and "not referenced by the input or its imports" in p for p in problems),
+            problems,
+        )
+
+    def test_shard_parsing_slicing_and_combine_validation(self):
+        self.assertEqual(matrix.parse_shard("2/4"), (2, 4))
+        for bad in ("0/4", "5/4", "1/0", "abc", ""):
+            with self.assertRaises(ValueError):
+                matrix.parse_shard(bad)
+        items = list(range(10))
+        combined = [x for k in range(1, 5) for x in matrix.shard_slice(items, (k, 4))]
+        self.assertEqual(sorted(combined), items)
+        # Missing shard is caught by combine_shards.
+        _, problems = matrix.combine_shards(self.manifest, [
+            {"shard": {"index": 1, "total": 2}, "environment": {}, "probes": [], "references": {}, "results": []}
+        ])
+        self.assertTrue(any("missing shards [2] of 2" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

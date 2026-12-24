@@ -52,29 +52,31 @@ $ cat trace.jsonl
 
 監査し、自動フォールバックを排除した全経路は次のとおりである。
 
-1. **通常の直接コード生成拒否**（`crates/shiki-cli/src/main.rs`, `crates/shiki-cli/src/pipeline.rs`）: `cmd == "build"` かつ `backend == "wasm"` では `direct = true` を `auto`・`core` の両方で有効にし、`pipeline::enter_runner` が `use_runner()` 偽の `build` を必ず `actualRoute = "unsupported"` + `SHK-B001` で拒否する。
-2. **`--target` 省略時の既定 `shiki build`**（`frontend.rs`, `main.rs`）: `target.unwrap_or("wasm")` でポリシー検査、巨大関数検査、直接生成、拒否処理、古い成果物削除を一貫して `wasm` として扱う。
-3. **巨大関数ショートカット**（`frontend.rs::large_wasi_body`, `main.rs`）: 50,000 式超の単一関数を含む `build` は、`auto`・`core` とも `large_function` イベントを元関数名のバイト範囲で記録したうえで `SHK-B001`（`function exceeds direct WASI expression budget`）で拒否し、同梱しない。
-4. **検証器拒否（`validator_rejected`）とキャッシュ経路**（`compiler_host.rs`, `main.rs`）: Stage 2 出力やキャッシュ済みモジュールが `wasmparser::Validator` に通らずホストへ引き渡された場合も、`auto` は `core` と同じ直接再生成を行い、再生成できない場合は `SHK-B001` で終了する。同梱ランナーは増分キャッシュへ書き込まない。
-5. **プロバイダー利用プログラム**（`compiler_host.rs`, `provider_link.rs`）: `std.crypto`・`std.regex`・`std.compress` 等は直接モジュールへ `shiki_providers.wasm` を静的に結合し（ゲストメモリ 0 とリアクターメモリ 1 を分離）、`shiki:providers` インポートを残さず、`SHIKI_BUNDLE` も持たない。
-6. **最下層防御**（`crates/shiki-cli/src/backend/bundle.rs`）: `bundle::publish` 自体が `target` が `wasm` または `native` のとき `!pipeline::use_runner()` であれば `SHK-B001` を返す。
+1. **通常の直接コード生成拒否**（`crates/shiki-cli/src/main.rs`, `crates/shiki-cli/src/pipeline.rs`）: `cmd == "build"` かつ `backend == "wasm"` では `direct = true` を `auto`・`core` の両方で有効にし、`pipeline::use_wasm_build_runner()`（明示的 `--pipeline legacy` / `SHIKI_PIPELINE=legacy` のみ真、`SHIKI_TEST_FORCE_LEGACY_FALLBACK=1` では偽）が偽の `build` は `pipeline::enter_runner` が必ず `actualRoute = "unsupported"` + `SHK-B001` で拒否する。
+2. **`--target` 省略時の既定 `shiki build` と出力先解決**（`frontend.rs::wasm_build_destination`, `main.rs`）: `target.unwrap_or("wasm")` でポリシー検査、巨大関数検査、直接生成、拒否処理、古い成果物削除を一貫して `wasm` として扱う。出力先解決は `compiler/cli.shiki` と一致させ、パッケージ／`shiki.toml`／ディレクトリは `target/main.wasm`、単体 `.shiki` は `<stem>.wasm`、明示 `-o` はその指定先とする。
+3. **WASI Preview 1 ネットワーク拒否の位置保全**（`compiler/wasmgc.shiki`, `compiler/main.shiki`, `crates/shiki-cli/src/backend/wasip2.rs`, `crates/shiki-cli/src/compiler_host.rs`, `crates/shiki-cli/src/backend.rs`）: `--target wasm` で `Http.get`・`Tcp.exchange` 等の WASI ネットワーク操作を呼ぶ場合、IR 段階およびリンク段階で操作名と元ソース位置（`Span::default()` に潰さない）を保持した `SHK-B001` を返す。
+4. **巨大関数ショートカット**（`frontend.rs::large_wasi_body`, `main.rs`）: 50,000 式超の単一関数を含む `build` は、`auto`・`core` とも `large_function` イベントを元関数名のバイト範囲で記録したうえで `SHK-B001`（`function exceeds direct WASI expression budget`）で拒否し、同梱しない。
+5. **検証器拒否（`validator_rejected`）とキャッシュ経路**（`compiler_host.rs`, `main.rs`）: Stage 2 出力やキャッシュ済みモジュールが `wasmparser::Validator` に通らずホストへ引き渡された場合も、`auto` は `core` と同じ直接再生成を行い、再生成できない場合は `SHK-B001` で終了する。同梱ランナーは増分キャッシュへ書き込まない。
+6. **プロバイダー利用プログラム**（`compiler_host.rs`, `provider_link.rs`）: `std.crypto`・`std.regex`・`std.compress` 等は直接モジュールへ `shiki_providers.wasm` を静的に結合し（ゲストメモリ 0 とリアクターメモリ 1 を分離）、`shiki:providers` インポートを残さず、`SHIKI_BUNDLE` も持たない。
+7. **最下層防御**（`crates/shiki-cli/src/backend/bundle.rs`）: `bundle::publish` 自体が `target == "wasm"` で `!pipeline::use_wasm_build_runner()`（および `target == "native"` で `!pipeline::use_runner()`）であれば `SHK-B001` を返し、テスト用環境変数 `SHIKI_TEST_FORCE_LEGACY_FALLBACK=1` でも Wasm ビルドに同梱ランナーを公開できない。
 
 ### 2. 失敗したビルドは古い出力ファイルを残さない
 
-Wasm 系ビルド（`--target` 省略、`wasm`、`wasip2`、`wasm-gc`）が診断エラー（終了コード `1`、usage エラー `2` を除く）で失敗したとき、出力先（`-o` 指定先または既定の `*.wasm`）に前回の通常ファイルが残っていれば削除する（`frontend::remove_stale_wasm_output`）。これにより、失敗したビルドのあとに古い `.wasm` を成功成果物として誤実行する事故を防ぐ。
+Wasm 系ビルド（`--target` 省略、`wasm`、`wasip2`、`wasm-gc`）がホスト側のパッケージ解決エラーや診断エラー（終了コード `1`、usage エラー `2` を除く）で失敗したとき、`frontend::wasm_build_destination` で解決した出力先に前回の WebAssembly バイナリが残っていれば削除する（`frontend::remove_stale_wasm_output`）。これにより、失敗したビルドのあとに古い `.wasm` を成功成果物として誤実行する事故を防ぐ。
 
-安全制約として、`.shiki` 拡張子を持つファイル、入力ファイルと同一のパス（正規化後の一致を含む）、シンボリックリンク、およびディレクトリは決して削除しない。
+安全制約として、通常ファイル（非シンボリックリンク）であり、先頭 4 バイトが WebAssembly マジックヘッダ `\0asm`（`0x00 0x61 0x73 0x6d`）に一致するファイルのみを削除対象とする。`README.md`・`policy.json`・`shiki.toml`・`shiki.lock`・`.shiki` ソースファイル、入力ファイルと同一のパス（正規化後の一致を含む）、シンボリックリンク、およびディレクトリは決して削除しない。
 
 ### 3. 明示的 `--pipeline legacy` の維持方針と廃止レビュー条件
 
 - **維持**: `--pipeline legacy` および `SHIKI_PIPELINE=legacy` は削除しない。`shiki build`（`--target` 省略または `--target wasm`）で明示指定された場合に限り、`shiki.wasm` + ソース本文を同梱し、毎回標準エラーへ警告 `SHK-B007`（テキスト形式 `warning[SHK-B007]: ...`、JSON 形式 `{"schemaVersion":1,"severity":"warning","code":"SHK-B007",...}`）を出力する。
 - **変更しないコマンド**: `shiki run`（既定インタプリタ）、`shiki test`、`shiki prove` の挙動は変更しない。
-- **廃止レビュー条件と責任者（Epic #634）**:
+- **廃止レビュー条件・非 GC ランタイム利用者評価プロセスと責任者（Epic #634）**:
   - **責任者**: `#653`（Epic `#634` / Phase 15 メンテナー）
-  - **見直し条件**: 次の 3 条件をすべて満たした次期メジャー／マイナー版（`v0.10.0` 以降）で、`--pipeline legacy` および `shiki.wasm` ランナー同梱の完全削除を別 Issue で審議する。
+  - **見直し条件**: 次の 4 条件をすべて満たした次期メジャー／マイナー版（`v0.10.0` 以降）で、`--pipeline legacy` および `shiki.wasm` ランナー同梱の完全削除を別 Issue で審議する。
     1. 少なくとも 1 リリースサイクルの間、`SHK-B007` 警告付きで運用されていること。
     2. 3 ターゲット Wasm マトリクス（`wasm-gc`・`wasm`・`wasip2`）の必須入力に対する直接生成が CI で継続的に 100% かつ自動フォールバック 0 件であること。
     3. `--pipeline legacy` に依存する回避策報告（GitHub Issues）が未解決で残っていないこと。
+    4. **非 GC ランタイム利用者評価（Epic #634）**: WasmGC・Typed Function References・Exception Handling に未対応の旧 Wasm ランタイムや組込み実行環境で `--pipeline legacy` を必要とする利用者が残っていないかを、リリースノート（本リポジトリには追跡管理された `CHANGELOG.md` がないため、`v0.10.0` リリースノートおよび移行ガイドに記載）での告知・GitHub Discussions / Issues でのフィードバック収集期間（最低 1 リリースサイクル）を通じて評価し、継続需要が確認された場合は廃止を延期または代替手段（WasmGC 非対応環境向けの別ターゲット／ランタイム要件更新）を設計すること。
 
 ### 4. 必要な Wasm エンジン機能
 
@@ -90,14 +92,15 @@ Wasm 系ビルド（`--target` 省略、`wasm`、`wasip2`、`wasm-gc`）が診�
 
 [ADR 0363](0363-wasm-target-matrix.md) の規則に従い、未実装を意図的非対応へ移してはならない。Phase 15 完了時点で許容する意図的非対応は次の組に限る。すべて `SHK-B001` を元ソース位置付きで報告し、成果物を残さない。
 
-| 操作 | ターゲット | 区分 | 理由 | 根拠 ADR | 期待診断 | 担当 / 見直し条件 |
+| 操作 | ターゲット | 区分 | 理由 | 根拠 ADR | 期待診断 | 担当 / 見直し条件（`tests/wasm-matrix/manifest.json` と 1:1 対応） |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Http.listen`、`Http.serve_once`、`WebSocket.accept` | `wasm` | `impossible` | WASI Preview 1 にリスナーソケット API が存在しない | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / Preview 1 廃止時 |
 | `Ai.embed`、`Http.connect`、`Http.get`、`Http3.request`、`Tcp.connect`、`Tcp.exchange`、`WebRtc.loopback`、`WebSocket.connect` | `wasm` | `impossible` | WASI Preview 1 に外向きソケット／HTTP 接続 API が存在しない | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / Preview 1 廃止時 |
-| `Http.listen`、`Http.serve_once`、`WebSocket.accept` | `wasip2:cli`、`wasm-gc` | `out_of_scope` | サーバー待ち受けはホスト（`wasip2:http` の `wasi:http/incoming-handler`）が担う | [ADR 0337](0337-wasi-http-and-sockets-components.md)・[ADR 0363](0363-wasm-target-matrix.md) | `SHK-B001` | `#649` / 受信ソケット要件追加時 |
-| `FileSystem` 効果 | `wasip2:http` | `impossible` | `wasi:http/proxy` world にファイルシステムが存在しない | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#648` / proxy world 規格改定時 |
-| `Sql.query_int`、`Sql.transaction`、`EventStore.load` | `wasm-gc`、`wasm`、`wasip2:cli` | `out_of_scope` | 組み込み SQLite エンジンは Wasm ターゲットの対象外 | [ADR 0363](0363-wasm-target-matrix.md) | `SHK-B001` | `#648` / Wasm 向け DB 拡張設計時 |
-| `extern "C"` 静的ライブラリ | `wasm-gc`、`wasm`、`wasip2:cli` | `out_of_scope` | ネイティブ C ABI リンクは Wasm ターゲットの対象外 | [ADR 0350](0350-user-extern-c-ffi.md) | `SHK-B001` | `#653` / Wasm FFI 設計時 |
+| `Http.listen`、`Http.serve_once`、`WebSocket.accept` | `wasip2:cli` | `out_of_scope` | サーバー待ち受けはホスト（`wasip2:http` の `wasi:http/incoming-handler`）が担う | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / `wasi:http/proxy` または受信ソケット要件改定時 |
+| `Http.listen`、`Http.serve_once`、`WebSocket.accept` | `wasm-gc` | `out_of_scope` | `wasm-gc` ホストはリスナーソケットを提供しない | [ADR 0363](0363-wasm-target-matrix.md) | `SHK-B001` | `#634` / `wasm-gc` ホスト要件改定時 |
+| `FileSystem` 効果 | `wasip2:http` | `impossible` | `wasi:http/proxy` world にファイルシステムが存在しない | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / proxy world 規格改定時 |
+| `Sql.query_int`、`Sql.transaction`、`EventStore.load` | `wasm-gc`、`wasm`、`wasip2:cli` | `out_of_scope` | 組み込み SQLite エンジンは Wasm ターゲットの対象外 | [ADR 0363](0363-wasm-target-matrix.md) | `SHK-B001` | `#634` / Wasm 向け DB 拡張設計時 |
+| `extern "C"` 静的ライブラリ | `wasm-gc`、`wasm`、`wasip2:cli` | `out_of_scope` | ネイティブ C ABI リンクは Wasm ターゲットの対象外 | [ADR 0350](0350-user-extern-c-ffi.md) | `SHK-B001` | `#634` / Wasm FFI 設計時 |
 
 ### 6. 構造的非同梱検証と CI ゲート
 
@@ -111,7 +114,7 @@ Wasm 系ビルド（`--target` 省略、`wasm`、`wasip2`、`wasm-gc`）が診�
   - `DataSection` に元の Shiki ソース断片やコメントが埋め込まれていない。
 - **CI ゲート**:
   - `scripts/bench_wasm.py`（CI `selfhost-wasi` ジョブで毎実行）は `core`・`auto` の両方で `legacy_fallback` と `bundled_runner` を禁止し、自動フォールバック 0 件を強制する。
-  - `scripts/wasm_matrix.py check`（CI `scope` ジョブで毎実行）は `DENOMINATOR_FLOORS`（`wasm-gc`: `required_ok >= 479`・`required_runtime_error >= 18`、`wasm`: `required_ok >= 469`・`required_runtime_error >= 16`、`wasip2:cli`: `required_ok >= 479`・`required_runtime_error >= 18`、`wasip2:http`: `required_ok >= 5`）を検証し、分母縮小や正当な理由・有効な ADR リンクを欠く新規 `intentional_unsupported` 追加を検出する。さらに `--no-fallback`（および `--strict`）で測定レポート上の自動フォールバック 0 件を検証する。
+  - `scripts/wasm_matrix.py check`（CI `scope` ジョブで毎実行）は `DENOMINATOR_FLOORS`（`wasm-gc`: `required_ok >= 479`・`required_runtime_error >= 18`、`wasm`: `required_ok >= 469`・`required_runtime_error >= 16`、`wasip2:cli`: `required_ok >= 479`・`required_runtime_error >= 18`、`wasip2:http`: `required_ok >= 5`）と固定エントリ表 `tests/wasm-matrix/required-entries.json`（全 1,484 必須エントリの ID・区分・`mode`・`grants`）を検証し、分母縮小・必須エントリの差し替え／再分類・権限緩和、および元ソースまたはインポート先に存在しない操作を主張する `intentional_unsupported` や有効な ADR リンクを欠く変更を検出する。さらに `--no-fallback`（および `--strict`、`combine`）で測定レポート上の自動フォールバック 0 件を検証する。
   - `scripts/test_ci_workflow.py` は上記ゲートが `.github/workflows/ci.yml` に配線され続けていることを検証する。
 
 ## 影響

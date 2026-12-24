@@ -636,6 +636,15 @@ pub fn use_runner() -> bool {
     requested() == Requested::Legacy || requested() == Requested::Core && forced_legacy()
 }
 
+/// Only explicit `--pipeline legacy` / `SHIKI_PIPELINE=legacy` may publish a
+/// bundled WASI interpreter on `shiki build --target wasm` (ADR 0373).
+/// The conformance test hook `SHIKI_TEST_FORCE_LEGACY_FALLBACK=1` applies to
+/// `shiki run` and non-Wasm conformance checks, never to Wasm build publication.
+#[cfg(not(target_family = "wasm"))]
+pub fn use_wasm_build_runner() -> bool {
+    requested() == Requested::Legacy
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub const LARGE_FUNCTION: &str = "function exceeds direct WASI expression budget";
 
@@ -683,7 +692,7 @@ pub fn warn_deprecated_wasm_legacy(json: bool) {
 /// and `core` never falls back (ADR 0373).
 #[cfg(not(target_family = "wasm"))]
 pub fn enter_large(command: &str) {
-    debug_assert!(command != "build" || use_runner());
+    debug_assert!(command != "build" || use_wasm_build_runner());
     let _ = FALLBACK.set(CORE_UNSUPPORTED);
     fall_back(command, "wasm", "bundled_runner");
 }
@@ -708,12 +717,17 @@ pub fn handoff() {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn enter_runner(command: &str, target: &str, d: &Diagnostic) -> Result<(), Diagnostic> {
+    let runner = if command == "build" && target == "wasm" {
+        use_wasm_build_runner()
+    } else {
+        use_runner()
+    };
     // An explicit runner request rejected nothing.
-    if !use_runner() {
+    if !runner {
         reject(d.code, &d.message, d.span);
     }
     if (command == "build" && matches!(target, "wasm" | "native") || requested() == Requested::Core)
-        && !use_runner()
+        && !runner
     {
         record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
         let message = if requested() == Requested::Core {

@@ -2,16 +2,74 @@
 use crate::pipeline::Requested;
 use std::{env, path::Path, process::ExitCode};
 
-/// Remove a stale regular Wasm output artifact after a failed build (ADR 0373).
-/// Never removes `.shiki` source files, symlinks, directories, or the input file.
+/// Return whether `dest` is a regular non-symlink WebAssembly binary (`\0asm`)
+/// safe to remove as a stale build artifact (ADR 0373).
+fn is_wasm_artifact(dest: &Path) -> bool {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(dest) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\0asm"
+}
+
+/// Centralized Wasm build output path resolution matching `compiler/cli.shiki`
+/// and host builds (ADR 0373):
+/// - explicit `-o` when given
+/// - `<package_root>/target/<stem>.wasm` (or `target/main.wasm` for `shiki.toml` / directory)
+/// - `<stem>.wasm` for standalone `.shiki` files
+pub fn wasm_build_destination(
+    entry: Option<&Path>,
+    package_root: Option<&Path>,
+    output: Option<&str>,
+) -> std::path::PathBuf {
+    if let Some(out) = output {
+        return std::path::PathBuf::from(out);
+    }
+    if let Some(root) = package_root {
+        let name = entry
+            .and_then(Path::file_name)
+            .filter(|n| *n != "shiki.toml")
+            .unwrap_or_else(|| std::ffi::OsStr::new("main.wasm"));
+        return root.join("target").join(name).with_extension("wasm");
+    }
+    if let Some(p) = entry {
+        if p.is_dir() {
+            return p.join("target").join("main.wasm");
+        }
+        if p.file_name().is_some_and(|n| n == "shiki.toml") {
+            let root = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            return root.join("target").join("main.wasm");
+        }
+        return p.with_extension("wasm");
+    }
+    if Path::new("shiki.toml").is_file() {
+        Path::new("target").join("main.wasm")
+    } else {
+        Path::new("main.wasm").to_path_buf()
+    }
+}
+
+/// Remove a stale regular Wasm output artifact (`\0asm`) after a failed build (ADR 0373).
+/// Never removes non-Wasm files (such as `README.md`, `policy.json`, `shiki.toml`),
+/// `.shiki` source files, symlinks, directories, or the input file.
 pub fn remove_stale_wasm_output(dest: &Path, input: Option<&Path>) {
     if dest
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("shiki"))
+        || dest
+            .file_name()
+            .is_some_and(|n| n == "shiki.toml" || n == "shiki.lock")
     {
         return;
     }
-    if !std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file()) {
+    if !is_wasm_artifact(dest) {
         return;
     }
     if let Some(src) = input
@@ -24,6 +82,31 @@ pub fn remove_stale_wasm_output(dest: &Path, input: Option<&Path>) {
         return;
     }
     let _ = std::fs::remove_file(dest);
+}
+
+fn find_manifest_root(entry: &Path) -> Option<std::path::PathBuf> {
+    let mut dir = if entry.is_dir() {
+        entry
+    } else {
+        entry
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    loop {
+        if dir.join("shiki.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        let Some(parent) = dir.parent() else {
+            return None;
+        };
+        if parent.as_os_str().is_empty() {
+            return Path::new("shiki.toml")
+                .is_file()
+                .then(|| Path::new(".").to_path_buf());
+        }
+        dir = parent;
+    }
 }
 
 fn cleanup_stale_wasm_build_output(flags: &[String]) {
@@ -53,19 +136,8 @@ fn cleanup_stale_wasm_build_output(flags: &[String]) {
         return;
     }
     let entry_path = entry.map(Path::new);
-    let dest = if let Some(out) = output {
-        std::path::PathBuf::from(out)
-    } else if let Some(p) = entry_path {
-        if p.is_dir() {
-            p.join("target").join("main.wasm")
-        } else {
-            p.with_extension("wasm")
-        }
-    } else if Path::new("shiki.toml").is_file() {
-        Path::new("target").join("main.wasm")
-    } else {
-        Path::new("main.wasm").to_path_buf()
-    };
+    let package_root = entry_path.and_then(find_manifest_root);
+    let dest = wasm_build_destination(entry_path, package_root.as_deref(), output);
     remove_stale_wasm_output(&dest, entry_path);
 }
 
@@ -498,7 +570,15 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     } else {
         Ok(Requested::Auto)
     };
-    let host = env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
+    let wasm_build = args[0] == "build"
+        && matches!(
+            flags
+                .windows(2)
+                .find(|a| a[0] == "--target")
+                .map(|a| a[1].as_str()),
+            None | Some("wasm" | "wasip2" | "wasm-gc")
+        );
+    let host = !wasm_build && env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
     let pipeline = *selected.as_ref().unwrap_or(&Requested::Auto);
     let (request, preflight) = request(args, host, pipeline)?;
     if let Err((opt, value)) = selected {

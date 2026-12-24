@@ -522,7 +522,7 @@ def embedded_section(program_object, cli):
     raise ValueError(f"{program_object}: no .rodata section")
 
 
-def assemble(manifest, rows, refs, probes, meta, rules):
+def assemble(manifest, rows, refs, probes, meta, rules, shard=None):
     results = []
     for entry in matrix.entries(manifest):
         row = rows.get(entry["id"])
@@ -537,16 +537,22 @@ def assemble(manifest, rows, refs, probes, meta, rules):
         results.append(out)
     used = {r["class"] for r in results if r["class"]}
     classes = {r["id"]: {k: r[k] for k in ("title", "owner", "reproduction")} for r in rules if r["id"] in used}
-    return {"schemaVersion": 1, "environment": meta, "classes": classes,
-            "probes": [probes[r["module"]]["probe"] for r in manifest["std"] if r["module"] in probes],
-            "references": {k: v["reference"] for k, v in sorted(refs.items())}, "results": results}
+    out = {"schemaVersion": 1, "environment": meta, "classes": classes,
+           "probes": [probes[r["module"]]["probe"] for r in manifest["std"] if r["module"] in probes],
+           "references": {k: v["reference"] for k, v in sorted(refs.items())}, "results": results}
+    if shard is not None:
+        out["shard"] = {"index": shard[0], "total": shard[1]}
+    return out
 
 
 def write_report(report, path):
     """One line per result, so that a later change has a readable diff."""
     def line(value):
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    parts = ['{"schemaVersion":1,', f'"environment":{json.dumps(report["environment"], indent=1, sort_keys=True)},',
+    header = ['{"schemaVersion":1,']
+    if "shard" in report:
+        header.append(f'"shard":{line(report["shard"])},')
+    parts = [*header, f'"environment":{json.dumps(report["environment"], indent=1, sort_keys=True)},',
              '"classes":{', ",\n".join(f"{json.dumps(k)}:{line(v)}" for k, v in sorted(report["classes"].items())),
              '},"probes":[', ",\n".join(line(p) for p in report["probes"]),
              '],"references":{', ",\n".join(f"{json.dumps(k)}:{line(v)}" for k, v in report["references"].items()),
@@ -600,7 +606,12 @@ def main(args, manifest):
             row = json.loads(text)
             (refs if "reference" in row else probes if "probe" in row else rows)[row["id"]] = row
     start, done, total = time.monotonic(), 0, 0
-    todo = [e for e in matrix.entries(manifest) if not args.only or re.search(args.only, e["id"])]
+    shard = matrix.parse_shard(args.shard) if getattr(args, "shard", None) else None
+    all_entries = list(matrix.entries(manifest))
+    selected_entries = matrix.shard_slice(all_entries, shard) if shard else all_entries
+    todo = [e for e in selected_entries if not args.only or re.search(args.only, e["id"])]
+    public_probes = [w for w in manifest["std"] if w["class"] == "public"]
+    selected_probes = matrix.shard_slice(public_probes, shard) if shard else public_probes
 
     def current(row, key):
         return row is not None and row["key"] == key
@@ -612,8 +623,8 @@ def main(args, manifest):
             sink.flush()
 
         items = {matrix.input_id(i): i for i in manifest["inputs"]}
-        for want in manifest["std"]:
-            if want["class"] != "public" or (args.only and not re.search(args.only, want["module"])):
+        for want in selected_probes:
+            if args.only and not re.search(args.only, want["module"]):
                 continue
             total, item = total + 1, items[want["input"]]
             key = resume_key(setting, matrix.input_digest(item) + want["operation"])
@@ -642,6 +653,13 @@ def main(args, manifest):
     print(f"{done}/{total} entries measured in {time.monotonic() - start:.0f} s", file=sys.stderr)
     if done < total or args.only:
         return 0 if args.only and done == total else 3
+    if shard:
+        todo_ids = {e["id"] for e in todo}
+        todo_ref_ids = {matrix.input_id(e["item"]) for e in todo}
+        todo_probe_mods = {w["module"] for w in selected_probes}
+        rows = {k: v for k, v in rows.items() if k in todo_ids}
+        refs = {k: v for k, v in refs.items() if k in todo_ref_ids}
+        probes = {k: v for k, v in probes.items() if k in todo_probe_mods}
     modes = {r["raw"]["build"]["route"]["stage2"] for r in rows.values()
              if r["raw"].get("build") and r["raw"]["build"].get("route")}
     meta = {"baseSha": args.base_sha, "mergedSha": args.merged_sha, "measuredSha": git("rev-parse", "HEAD"),
@@ -654,6 +672,9 @@ def main(args, manifest):
             "limitsSeconds": setting["limits"],
             "platform": tool("uname", "-srm")}
     rules = matrix.load(ROOT / matrix.CLASSES)
-    write_report(assemble(manifest, rows, refs, probes, meta, rules), ROOT / matrix.REPORT)
-    print(f"wrote {matrix.REPORT}", file=sys.stderr)
+    dest = getattr(args, "report_out", None) or (
+        args.work / f"shard-{shard[0]}-of-{shard[1]}.json" if shard else ROOT / matrix.REPORT
+    )
+    write_report(assemble(manifest, rows, refs, probes, meta, rules, shard=shard), dest)
+    print(f"wrote {dest}", file=sys.stderr)
     return 0

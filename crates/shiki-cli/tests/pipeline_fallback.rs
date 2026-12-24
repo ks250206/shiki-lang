@@ -1034,6 +1034,213 @@ fn wasip1_failed_build_removes_stale_previous_artifact_and_protects_sources() {
     let protect = shiki(root, &["build", "@", "-o", src.to_str().unwrap()], &[]);
     assert_eq!(protect.status, 1);
     assert_eq!(fs::read_to_string(&src).unwrap(), unsupported);
+
+    // Non-Wasm user files (README.md, policy.json) must NEVER be deleted on failed build (B1).
+    let readme = root.join("README.md");
+    let policy = root.join("policy.json");
+    fs::write(&readme, "# Keep me\n").unwrap();
+    fs::write(&policy, "{\"clock\": true}\n").unwrap();
+    let keep_readme = shiki(root, &["build", "@", "-o", readme.to_str().unwrap()], &[]);
+    assert_eq!(keep_readme.status, 1);
+    assert_eq!(fs::read_to_string(&readme).unwrap(), "# Keep me\n");
+    let keep_policy = shiki(root, &["build", "@", "-o", policy.to_str().unwrap()], &[]);
+    assert_eq!(keep_policy.status, 1);
+    assert_eq!(fs::read_to_string(&policy).unwrap(), "{\"clock\": true}\n");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_forced_legacy_env_cannot_bypass_explicit_legacy_on_build() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("main.shiki");
+    let out = root.join("forced.wasm");
+
+    // Unsupported program: SHIKI_TEST_FORCE_LEGACY_FALLBACK=1 with --pipeline core must NOT publish a bundle (B3).
+    fs::write(
+        &src,
+        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n",
+    )
+    .unwrap();
+    let run = shiki(
+        root,
+        &[
+            "build",
+            "@",
+            "--target",
+            "wasm",
+            "--pipeline",
+            "core",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[("SHIKI_TEST_FORCE_LEGACY_FALLBACK", "1")],
+    );
+    assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{}", run.stderr);
+    assert!(run.stderr.contains("SHK-B001"), "{}", run.stderr);
+    assert!(!run.stderr.contains("SHK-B007"), "{}", run.stderr);
+    assert!(
+        !out.exists(),
+        "SHIKI_TEST_FORCE_LEGACY_FALLBACK=1 must never publish a bundled runner"
+    );
+
+    // Direct-compilable program: builds directly without bundling even if env hook is set.
+    fs::write(&src, "fn main() effects { Console } { println(42) }\n").unwrap();
+    let direct = shiki(
+        root,
+        &[
+            "build",
+            "@",
+            "--target",
+            "wasm",
+            "--pipeline",
+            "core",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[("SHIKI_TEST_FORCE_LEGACY_FALLBACK", "1")],
+    );
+    assert_eq!(
+        (direct.status, direct.stderr.as_str()),
+        (0, ""),
+        "{}",
+        direct.stderr
+    );
+    assert_direct_wasi_module(&fs::read(&out).unwrap(), &[]);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_network_refusal_preserves_source_span_and_operation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/wasm-matrix/capability/http-client.shiki");
+    let source_text = fs::read_to_string(&src).unwrap();
+    let out = root.join("http-client.wasm");
+
+    for pipeline in ["auto", "core"] {
+        let _ = fs::remove_file(&out);
+        let run = shiki(
+            root,
+            &[
+                "build",
+                src.to_str().unwrap(),
+                "--target",
+                "wasm",
+                "--pipeline",
+                pipeline,
+                "--no-cache",
+                "--format=json",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            (run.status, run.stdout.as_str()),
+            (1, ""),
+            "{pipeline}: {}",
+            run.stderr
+        );
+        assert!(!out.exists(), "{pipeline} must not publish an artifact");
+        let d: Value = serde_json::from_str(run.stderr.trim()).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{pipeline}: {d}");
+        let msg = d["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("Http.get"),
+            "{pipeline}: expected operation-specific message naming Http.get, got {msg:?}"
+        );
+        let file = d["span"]["file"].as_str().unwrap_or("");
+        assert!(
+            file.ends_with("http-client.shiki"),
+            "{pipeline}: unexpected span file {file:?}"
+        );
+        let start = d["span"]["startByte"].as_u64().unwrap_or(0) as usize;
+        let end = d["span"]["endByte"].as_u64().unwrap_or(0) as usize;
+        assert!(
+            start > 0 && end > start && end <= source_text.len(),
+            "{pipeline}: invalid span {start}..{end} (must not be Span::default())"
+        );
+        let line = source_text[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+        assert_eq!(line, 3, "{pipeline}: expected line 3, got {d}");
+        assert!(
+            source_text[start..end].contains("Http.get"),
+            "{pipeline}: span {:?} does not cover Http.get",
+            &source_text[start..end]
+        );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_package_manifest_and_resolution_failure_clean_target_main_wasm() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let manifest = root.join("shiki.toml");
+    let main_src = root.join("src/main.shiki");
+    let target_wasm = root.join("target/main.wasm");
+
+    fs::write(
+        &manifest,
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_src,
+        "fn main() effects { Console } { println(\"ok\") }\n",
+    )
+    .unwrap();
+
+    // Building the package directory produces target/main.wasm.
+    let ok = shiki(root, &["build", root.to_str().unwrap()], &[]);
+    assert_eq!((ok.status, ok.stderr.as_str()), (0, ""), "{}", ok.stderr);
+    assert!(target_wasm.is_file(), "expected {}", target_wasm.display());
+
+    // Failing build invoked via `shiki build <dir>/shiki.toml` removes stale target/main.wasm
+    // and leaves shiki.toml untouched (B6).
+    fs::write(
+        &main_src,
+        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n",
+    )
+    .unwrap();
+    let fail_manifest = shiki(root, &["build", manifest.to_str().unwrap()], &[]);
+    assert_eq!(fail_manifest.status, 1, "{}", fail_manifest.stderr);
+    assert!(
+        !target_wasm.exists(),
+        "stale target/main.wasm must be removed when `shiki build shiki.toml` fails"
+    );
+    assert!(manifest.is_file(), "shiki.toml must remain untouched");
+
+    // Host package-resolution failure (invalid shiki.toml) also cleans stale target/main.wasm (B6).
+    fs::create_dir_all(target_wasm.parent().unwrap()).unwrap();
+    fs::write(&target_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
+    fs::write(&manifest, "[package\nbroken = true\n").unwrap();
+    let fail_resolve = shiki(root, &["build", root.to_str().unwrap()], &[]);
+    assert_eq!(fail_resolve.status, 1, "{}", fail_resolve.stderr);
+    assert!(
+        !target_wasm.exists(),
+        "stale target/main.wasm must be removed on host package-resolution failure"
+    );
+    assert!(
+        manifest.is_file(),
+        "broken shiki.toml must remain untouched"
+    );
+
+    // Package-resolution failure via `shiki build <dir>/src/main.shiki` with an import also cleans target/main.wasm.
+    fs::write(&target_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
+    fs::write(
+        &main_src,
+        "import helper\nfn main() effects { Console } { println(1) }\n",
+    )
+    .unwrap();
+    let fail_file_resolve = shiki(root, &["build", main_src.to_str().unwrap()], &[]);
+    assert_eq!(fail_file_resolve.status, 1, "{}", fail_file_resolve.stderr);
+    assert!(
+        !target_wasm.exists(),
+        "stale target/main.wasm must be removed on file package-resolution failure"
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]

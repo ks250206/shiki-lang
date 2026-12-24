@@ -1759,20 +1759,19 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                 wasi_policy::snapshot(policy, *target == "wasip2").map_err(io::Error::other)?;
             let services = wasip2::Services::inspect(&bytes)?;
             if *target == "wasm" && services.required() {
-                // Preview 1 shares the direct emitter. Let its existing host
-                // checker report the unsupported operation at the call site.
-                reject(
-                    by,
-                    "link",
-                    "WASI network operations require --target wasip2",
-                );
+                // Preview 1 shares the direct emitter. Preserve the specific
+                // operation name when present so the host can pair it with the
+                // original source span (ADR 0373).
+                let message = if let Some(op) = services.operation() {
+                    format!("unsupported WASI network operation {op} (requires --target wasip2)")
+                } else {
+                    "WASI network operations require --target wasip2".to_owned()
+                };
+                reject(by, "link", &message);
                 if handoff() {
                     return Ok(status(true));
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SHK-B001 WASI network operations require --target wasip2",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, message));
             }
             let bytes = if matches!(*target, "wasm" | "wasip2") {
                 // A rejected direct module must never reach Wasmtime or be

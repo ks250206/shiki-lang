@@ -156,7 +156,12 @@ pub(crate) fn publish(
     output: Option<&str>,
     json: bool,
 ) -> Fallible<u8> {
-    if matches!(target, "wasm" | "native") && !crate::pipeline::use_runner() {
+    let allowed = if target == "wasm" {
+        crate::pipeline::use_wasm_build_runner()
+    } else {
+        crate::pipeline::use_runner()
+    };
+    if matches!(target, "wasm" | "native") && !allowed {
         return Err(Diagnostic::new(
             "SHK-B001",
             Span::default(),

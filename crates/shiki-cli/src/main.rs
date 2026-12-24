@@ -1187,12 +1187,29 @@ fn command() -> ExitCode {
     if project_only && rest.first().is_some_and(|file| !Path::new(file).is_dir()) {
         return usage();
     }
+    #[cfg(not(target_family = "wasm"))]
+    let cleanup_failed_wasm = |entry: Option<&Path>, pkg_root: Option<&Path>| {
+        if *cmd == "build"
+            && bindings.is_none()
+            && matches!(
+                target.as_deref(),
+                None | Some("wasm" | "wasip2" | "wasm-gc")
+            )
+        {
+            let dest = frontend::wasm_build_destination(entry, pkg_root, output.as_deref());
+            frontend::remove_stale_wasm_output(&dest, entry);
+        }
+    };
     let project = match rest {
         #[cfg(not(target_family = "wasm"))]
         [file] if !file.starts_with('-') && !Path::new(file).is_dir() => {
             match open_file(file, &opts, cmd) {
                 Ok(project) => project,
-                Err(e) => return package_error(e, json),
+                Err(e) => {
+                    let path = Path::new(file);
+                    cleanup_failed_wasm(Some(path), owning_package_dir(path).as_deref());
+                    return package_error(e, json);
+                }
             }
         }
         #[cfg(target_family = "wasm")]
@@ -1201,7 +1218,10 @@ fn command() -> ExitCode {
         [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
             match open_project(rest.first().copied(), &opts, cmd) {
                 Ok(project) => project,
-                Err(e) => return package_error(e, json),
+                Err(e) => {
+                    cleanup_failed_wasm(rest.first().map(Path::new), None);
+                    return package_error(e, json);
+                }
             }
         }
         _ => return usage(),
@@ -1295,28 +1315,8 @@ fn command() -> ExitCode {
         Err(d) => report_project_diagnostic(&project, &sources, d, json),
     };
     #[cfg(not(target_family = "wasm"))]
-    if code != ExitCode::SUCCESS
-        && code != ExitCode::from(2)
-        && *cmd == "build"
-        && bindings.is_none()
-        && matches!(
-            target.as_deref(),
-            None | Some("wasm" | "wasip2" | "wasm-gc")
-        )
-    {
-        let dest = output.as_deref().map_or_else(
-            || {
-                let stem = if let Some(root) = project.package_root() {
-                    root.join("target")
-                        .join(project.entry.file_name().unwrap_or_default())
-                } else {
-                    project.entry.clone()
-                };
-                stem.with_extension("wasm")
-            },
-            PathBuf::from,
-        );
-        frontend::remove_stale_wasm_output(&dest, Some(&project.entry));
+    if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
+        cleanup_failed_wasm(Some(&project.entry), project.package_root().as_deref());
     }
     code
 }
@@ -3081,17 +3081,18 @@ fn execute(
         if cmd == "run" {
             backend::wasmgc::run(&bytes).map_err(located)?;
         } else {
-            let dest = if let Some(path) = output {
-                PathBuf::from(path)
-            } else if let Some(root) = project.package_root() {
-                let dir = root.join("target");
-                fs::create_dir_all(&dir)
+            let dest = frontend::wasm_build_destination(
+                Some(&project.entry),
+                project.package_root().as_deref(),
+                output,
+            );
+            if output.is_none()
+                && let Some(dir) = dest.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                fs::create_dir_all(dir)
                     .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
-                dir.join(project.entry.file_name().unwrap_or_default())
-                    .with_extension("wasm")
-            } else {
-                project.entry.with_extension("wasm")
-            };
+            }
             backend::wasmgc::build(&project.entry, &dest, &bytes, json)?;
         }
         return Ok(ExitCode::SUCCESS);
@@ -3404,8 +3405,12 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         if let Some(p) = policy_file
             && let Err(e) = if target == Some("wasip2")
-                || target.unwrap_or("wasm") == "wasm" && !pipeline::use_runner()
-            {
+                || target.unwrap_or("wasm") == "wasm"
+                    && !(if cmd == "build" {
+                        pipeline::use_wasm_build_runner()
+                    } else {
+                        pipeline::use_runner()
+                    }) {
                 // The direct emitter gives both WASI targets one runtime.
                 shiki_compiler::compiler_host::wasi_policy::snapshot(p, target == Some("wasip2"))
                     .map(drop)
@@ -3422,7 +3427,7 @@ fn execute(
             && input.args.is_empty()
             && let Some(span) = frontend::large_wasi_body(&program)
         {
-            if cmd == "build" && !pipeline::use_runner() {
+            if cmd == "build" && !pipeline::use_wasm_build_runner() {
                 pipeline::large_function(span, sources);
                 let d = Diagnostic::new("SHK-B001", span, pipeline::LARGE_FUNCTION);
                 pipeline::unsupported(cmd, "wasm", &d);
@@ -3473,10 +3478,12 @@ fn execute(
         // Derivatives always take the emitter for closed packages, as wasip2 does.
         #[cfg(not(target_family = "wasm"))]
         let direct = target.unwrap_or("wasm") == "wasm"
-            && !pipeline::use_runner()
-            && (cmd == "build"
-                || pipeline::native_core()
-                || checked.check_runner(true, false).is_err());
+            && if cmd == "build" {
+                !pipeline::use_wasm_build_runner()
+            } else {
+                !pipeline::use_runner()
+                    && (pipeline::native_core() || checked.check_runner(true, false).is_err())
+            };
         #[cfg(not(target_family = "wasm"))]
         let result = match compile(
             target == Some("wasip2")
@@ -3593,8 +3600,7 @@ fn execute(
                             explain_copies(&checked, sources, json);
                         }
                     } else {
-                        if backend == "wasm" && pipeline::requested() == pipeline::Requested::Legacy
-                        {
+                        if backend == "wasm" && pipeline::use_wasm_build_runner() {
                             pipeline::warn_deprecated_wasm_legacy(json);
                         }
                         if explain {
