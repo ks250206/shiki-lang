@@ -59,6 +59,7 @@ typedef struct Task {
     // result is a value (host_net.c).
     void *op;            // the pending operation
     int suspend, blocked;
+    int offered;         // the provider keeps the message of a pending send
     int cancelling;      // cleanup cannot suspend
 #ifdef SHIKI_WIT
     struct {
@@ -117,7 +118,7 @@ static void task_abandon(Task *t) {
     shiki_host_v2_op_drop(t->op);
 #endif
     t->op = NULL;
-    t->suspend = t->blocked = 0;
+    t->suspend = t->blocked = t->offered = 0;
 }
 static void task_interrupted(void) {
     if (current) task_abandon(current);
@@ -720,17 +721,22 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         break;
     }
     case CHANNEL_NEW:
-        status = shiki_host_v2_channel_new(a.word, &made, &error);
+        status = shiki_host_v2_rendezvous_channel_new(a.word, &made, &error);
         if (!error && !status && !task_handle(f, t, made, CHANNEL, 0)) goto oom;
         break;
     case CHANNEL_SEND:
     case CHANNEL_TRY_SEND:
-        if (!message_make(f, b, &m)) goto oom;
-        error = m.error;
-        if (!error) status = shiki_host_v2_channel_send(t->id, handle, &m.item, s->imm == CHANNEL_SEND, &error);
-        message_done(f, &m, !error && !status);
+        if (t->offered && s->imm == CHANNEL_SEND) {
+            status = shiki_host_v2_channel_send(t->id, handle, NULL, 1, &error);
+        } else {
+            if (!message_make(f, b, &m)) goto oom;
+            error = m.error;
+            if (!error) status = shiki_host_v2_channel_send(t->id, handle, &m.item, s->imm == CHANNEL_SEND, &error);
+            message_done(f, &m, !error && (!status || status == SHIKI_HOST_V2_OFFERED));
+        }
+        t->offered = status == SHIKI_HOST_V2_OFFERED;
         result = 1;
-        if (status == SHIKI_HOST_V2_BUSY) {
+        if (status == SHIKI_HOST_V2_BUSY || t->offered) {
             result = s->imm == CHANNEL_SEND ? BLOCKED_STATUS : 0;
             status = 0;
         }

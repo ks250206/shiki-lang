@@ -20,6 +20,7 @@ use std::{
 
 pub const DEADLOCK: &CStr = c"deadlock: every task is waiting on a channel or lock";
 pub const TIMEOUT: &CStr = c"timeout";
+pub const STOPPED: &CStr = c"timeout or cancellation";
 /// `Http.while_open` is the only scope that ends with a resource.
 const ENDED: &CStr = c"HTTP server closed";
 const STACK: usize = 16 << 20;
@@ -76,11 +77,18 @@ pub struct Offer {
 }
 
 pub enum Body {
+    /// A channel of capacity 0 keeps in `items` only messages whose receiver
+    /// was cancelled after the transfer.
     Channel {
         capacity: usize,
         items: VecDeque<Item>,
+        /// Bytes of `items` and `handoffs`.
         bytes: u64,
         closed: bool,
+        /// Capacity 0: messages of waiting senders, oldest first.
+        offers: VecDeque<(u64, Item)>,
+        /// Capacity 0: messages on their way to a resumed receiver.
+        handoffs: Vec<(u64, Item)>,
     },
     Topic {
         watch: bool,
@@ -153,6 +161,23 @@ pub enum Kind {
     Until,
 }
 
+/// What a task waits for at a channel of capacity 0.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meeting {
+    None,
+    /// Its message is among the offers of this channel.
+    Offered(u64),
+    /// A receiver took the offer.
+    Taken,
+    /// The channel closed first.
+    Refused,
+    /// A message waits for it among the handoffs of this channel.
+    Given(u64),
+    /// It was cancelled while it ran, which withdrew its offer. It may still
+    /// ask for the result.
+    Withdrawn,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Collecting,
@@ -200,6 +225,7 @@ struct Task {
     /// at once: the task may still have a long cleanup before it drops it.
     /// The handle stays here after the wait, which does no harm.
     external: u64,
+    meeting: Meeting,
     timer: Option<(u64, u64)>,
     group: Option<Group>,
     out: Vec<u8>,
@@ -442,15 +468,214 @@ impl State {
             return;
         };
         for id in std::mem::take(&mut resource.waiters) {
-            match self.task(id).status {
-                Status::Parked => self.ready(id),
-                Status::Running => {
-                    self.unregister(id);
-                    self.task(id).woken = true;
+            self.resume(id);
+        }
+    }
+
+    /// Let a registered waiter try again.
+    fn resume(&mut self, id: u64) {
+        match self.task(id).status {
+            Status::Parked => self.ready(id),
+            Status::Running => {
+                self.unregister(id);
+                self.task(id).woken = true;
+            }
+            _ => {}
+        }
+    }
+
+    // ---- channels of capacity 0 --------------------------------------------
+
+    /// The oldest task that waits to receive from `handle`. A cancelled task
+    /// is not going to.
+    fn receiver(&mut self, handle: u64) -> Option<u64> {
+        let waiters = self.resources.get(handle)?.waiters.iter();
+        waiters.copied().find(|&id| {
+            self.tasks
+                .get(id)
+                .is_some_and(|t| t.meeting == Meeting::None && !t.cancelled)
+        })
+    }
+
+    /// Leave a message, still linked to the channel, for `receiver`. It is
+    /// resumed and no longer waits at any channel, so it gets no second one.
+    fn give(&mut self, handle: u64, receiver: u64, item: Item) {
+        if let Some(Body::Channel { handoffs, .. }) = self.body(handle) {
+            handoffs.push((receiver, item));
+        }
+        self.task(receiver).meeting = Meeting::Given(handle);
+        self.resume(receiver);
+    }
+
+    /// Send at capacity 0. `Ok(true)`: a waiting receiver gets the message.
+    /// `Ok(false)`: with `wait` the message is an offer now, else nothing
+    /// happened. A cancelled task makes no offer: its cleanup cannot wait.
+    pub fn meet(
+        &mut self,
+        id: u64,
+        handle: u64,
+        offer: &Offer,
+        wait: bool,
+    ) -> Result<bool, &'static CStr> {
+        if wait && self.cancelled(id) {
+            return Err(STOPPED);
+        }
+        let receiver = self.receiver(handle);
+        let Some(Body::Channel { bytes, offers, .. }) = self.body(handle) else {
+            return Ok(false);
+        };
+        // An older offer that did not fit goes to a receiver first.
+        if let Some(receiver) = receiver
+            && offers.is_empty()
+            && *bytes + offer.cost <= LIMIT
+        {
+            let item = self.accept(handle, offer)?;
+            if let Some(Body::Channel { bytes, .. }) = self.body(handle) {
+                *bytes += item.cost;
+            }
+            self.give(handle, receiver, item);
+            return Ok(true);
+        }
+        if !wait {
+            return Ok(false);
+        }
+        if self.tasks.get(id).is_some_and(|t| t.cancelled) {
+            return Err(STOPPED);
+        }
+        // Receivers wait although the messages on their way to others use up
+        // the bytes: an offer is not charged, so one of them takes this one.
+        if receiver.is_some() {
+            self.notify(handle);
+        }
+        self.park(id, &[handle])?;
+        self.withdraw(id);
+        match self.accept(handle, offer) {
+            Ok(item) => {
+                if let Some(Body::Channel { offers, .. }) = self.body(handle) {
+                    offers.push_back((id, item));
                 }
-                _ => {}
+                self.task(id).meeting = Meeting::Offered(handle);
+                Ok(false)
+            }
+            Err(text) => {
+                self.unregister(id);
+                Err(text)
             }
         }
+    }
+
+    /// The state of the offer that `id` made: whether it was taken. The
+    /// provider keeps the message in every case.
+    pub fn offered(&mut self, id: u64, handle: u64) -> Option<Result<bool, &'static CStr>> {
+        let task = self.tasks.get_mut(id)?;
+        let result = match task.meeting {
+            Meeting::Taken => Ok(true),
+            Meeting::Refused => Err(c"channel closed"),
+            Meeting::Withdrawn => Err(STOPPED),
+            Meeting::Offered(at) if at == handle => match self.park(id, &[handle]) {
+                Ok(()) => return Some(Ok(false)),
+                Err(text) => {
+                    self.withdraw(id);
+                    Err(text)
+                }
+            },
+            _ => return None,
+        };
+        self.task(id).meeting = Meeting::None;
+        Some(result)
+    }
+
+    /// The message that a sender left for `id`, and its channel, which is one
+    /// of `handles`.
+    pub fn given(&mut self, id: u64, handles: &[u64]) -> Option<(u64, Item)> {
+        let task = self.tasks.get_mut(id)?;
+        let Meeting::Given(handle) = task.meeting else {
+            return None;
+        };
+        if !handles.contains(&handle) {
+            return None;
+        }
+        task.meeting = Meeting::None;
+        let Some(Body::Channel {
+            handoffs, bytes, ..
+        }) = self.body(handle)
+        else {
+            return None;
+        };
+        let at = handoffs.iter().position(|(to, _)| *to == id)?;
+        let item = handoffs.remove(at).1;
+        *bytes -= item.cost;
+        self.graph.detach(handle, &item.edges);
+        // A receiver of a closed channel waits for the end of this transfer.
+        self.notify_drained(handle);
+        Some((handle, item))
+    }
+
+    fn notify_drained(&mut self, handle: u64) {
+        if let Some(Body::Channel { closed: true, .. }) = self.body(handle) {
+            self.notify(handle);
+        }
+    }
+
+    /// Take the oldest offer and let its sender continue.
+    fn take_offer(&mut self, handle: u64) -> Option<Item> {
+        let Some(Body::Channel { offers, .. }) = self.body(handle) else {
+            return None;
+        };
+        let (sender, item) = offers.pop_front()?;
+        self.graph.detach(handle, &item.edges);
+        self.task(sender).meeting = Meeting::Taken;
+        self.resume(sender);
+        Some(item)
+    }
+
+    /// End a wait of a task that does not try again: its offer leaves the
+    /// channel, and a message on its way to it goes to the next receiver.
+    fn withdraw(&mut self, id: u64) {
+        match std::mem::replace(&mut self.task(id).meeting, Meeting::None) {
+            Meeting::Offered(handle) => {
+                if let Some(Body::Channel { offers, .. }) = self.body(handle)
+                    && let Some(at) = offers.iter().position(|(from, _)| *from == id)
+                    && let Some((_, item)) = offers.remove(at)
+                {
+                    self.discard(handle, item);
+                }
+            }
+            Meeting::Given(handle) => {
+                let next = self.receiver(handle);
+                let Some(Body::Channel {
+                    handoffs, items, ..
+                }) = self.body(handle)
+                else {
+                    return;
+                };
+                let Some(at) = handoffs.iter().position(|(to, _)| *to == id) else {
+                    return;
+                };
+                let item = handoffs.remove(at).1;
+                match next {
+                    Some(next) => self.give(handle, next, item),
+                    None => {
+                        items.push_back(item);
+                        self.notify_drained(handle);
+                    }
+                }
+            }
+            Meeting::None | Meeting::Taken | Meeting::Refused | Meeting::Withdrawn => {}
+        }
+    }
+
+    /// Later sends fail and offers are refused. Messages that were already
+    /// transferred stay available.
+    pub fn shut(&mut self, handle: u64) {
+        if let Some(Body::Channel { closed, offers, .. }) = self.body(handle) {
+            *closed = true;
+            for (sender, item) in std::mem::take(offers) {
+                self.discard(handle, item);
+                self.task(sender).meeting = Meeting::Refused;
+            }
+        }
+        self.notify(handle);
     }
 
     // ---- task groups -------------------------------------------------------
@@ -494,6 +719,7 @@ impl State {
             dead: false,
             waits: vec![],
             external: 0,
+            meeting: Meeting::None,
             timer: None,
             group: None,
             out: vec![],
@@ -709,7 +935,19 @@ impl State {
         }
         task.cancelled = true;
         let external = task.external;
+        let status = task.status;
+        let meeting = task.meeting;
         self.cancel_external(external);
+        // No partner may choose it from now on. A running task may be about
+        // to ask for the result of its offer, so a decided one stays.
+        match (status, meeting) {
+            (Status::Running, Meeting::Offered(_)) => {
+                self.withdraw(id);
+                self.task(id).meeting = Meeting::Withdrawn;
+            }
+            (Status::Running, Meeting::Taken | Meeting::Refused) => {}
+            _ => self.withdraw(id),
+        }
         let task = self.task(id);
         let grouped = task
             .group
@@ -783,6 +1021,7 @@ impl State {
     }
 
     fn complete(&mut self, id: u64, end: u32) {
+        self.withdraw(id);
         let task = self.task(id);
         task.status = Status::Done;
         let (parent, index, asked) = (task.parent, task.index, task.cancelled);
@@ -962,6 +1201,9 @@ impl State {
         let woken = std::mem::take(&mut task.woken);
         let (cancelled, group) = (task.cancelled, task.group.is_some());
         let waiting = !task.waits.is_empty();
+        if cancelled {
+            self.withdraw(id);
+        }
         if group && cancelled {
             self.stop(id);
         } else if group {
@@ -1027,7 +1269,17 @@ impl State {
         let body = self.resources.remove(handle).unwrap().body;
         self.graph.release(handle);
         match body {
-            Body::Channel { items, .. } | Body::Topic { items, .. } => self.garbage.extend(items),
+            Body::Channel {
+                items,
+                offers,
+                handoffs,
+                ..
+            } => {
+                self.garbage.extend(items);
+                let waiting = offers.into_iter().chain(handoffs);
+                self.garbage.extend(waiting.map(|(_, item)| item));
+            }
+            Body::Topic { items, .. } => self.garbage.extend(items),
             Body::Gate { state, .. } => self.garbage.extend(state),
             Body::Receiver { topic, .. } => {
                 if let Some(Body::Topic { subscribers, .. }) = self.body(topic) {
@@ -1097,7 +1349,13 @@ impl State {
         }
     }
 
+    /// The next message of a channel: a queued one, or that of a waiting
+    /// sender.
     pub fn pop(&mut self, handle: u64) -> Option<Item> {
+        self.dequeue(handle).or_else(|| self.take_offer(handle))
+    }
+
+    fn dequeue(&mut self, handle: u64) -> Option<Item> {
         let Some(Body::Channel { items, bytes, .. } | Body::Topic { items, bytes, .. }) =
             self.body(handle)
         else {
@@ -1276,6 +1534,7 @@ pub fn open(callbacks: Callbacks, workers: usize) -> Option<u64> {
         dead: false,
         waits: vec![],
         external: 0,
+        meeting: Meeting::None,
         timer: None,
         group: None,
         out: vec![],

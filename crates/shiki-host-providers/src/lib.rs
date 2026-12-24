@@ -66,7 +66,10 @@ const CLOSED: u32 = 4;
 const BUSY: u32 = 5;
 const FINISHED: u32 = 6;
 const FAILED: u32 = 8;
+/// The task waits as for BUSY, but the provider keeps the message.
+const OFFERED: u32 = 9;
 const CAPACITY: &CStr = c"expected a capacity of 1..1024";
+const CHANNEL_CAPACITY: &CStr = c"expected a capacity of 0..1024";
 
 #[repr(C)]
 pub struct Edge {
@@ -168,6 +171,18 @@ const EMPTY: View = View {
     pin: std::ptr::null_mut(),
 };
 
+/// Pass a message, or nothing, to the caller. Without a place for it the
+/// message is dropped, because nobody would drop its pin.
+///
+/// # Safety
+/// `out` is null or valid for one write.
+unsafe fn hand(out: *mut View, payload: Option<Arc<Payload>>) {
+    if !out.is_null() {
+        // SAFETY: by this function's contract.
+        unsafe { out.write(payload.map_or(EMPTY, view)) }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn shiki_host_v2_abi_version() -> u32 {
     ABI
@@ -184,7 +199,11 @@ pub extern "C" fn shiki_host_v2_close(handle: u64) -> u32 {
     guard(|| {
         with(|state| {
             match state.body(handle) {
-                Some(Body::Channel { closed, .. } | Body::Topic { closed, .. }) => *closed = true,
+                Some(Body::Channel { .. }) => {
+                    state.shut(handle);
+                    return OK;
+                }
+                Some(Body::Topic { closed, .. }) => *closed = true,
                 Some(_) => return ARGUMENT,
                 None => return INVALID,
             }
@@ -372,6 +391,22 @@ fn capacity(n: i64) -> Option<usize> {
     (1..=1024).contains(&n).then_some(n as usize)
 }
 
+fn new_channel(capacity: usize) -> u64 {
+    with(|state| {
+        state.insert(Body::Channel {
+            capacity,
+            items: VecDeque::new(),
+            bytes: 0,
+            closed: false,
+            offers: VecDeque::new(),
+            handoffs: vec![],
+        })
+    })
+}
+
+/// Capacity 0 stays an error here: a caller built before OFFERED existed
+/// would free a message that the provider keeps.
+///
 /// # Safety
 /// `out` and `error` are writable or null.
 #[unsafe(no_mangle)]
@@ -385,22 +420,38 @@ pub unsafe extern "C" fn shiki_host_v2_channel_new(
             // SAFETY: by this function's contract.
             return unsafe { fail(error, CAPACITY) };
         };
-        let handle = with(|state| {
-            state.insert(Body::Channel {
-                capacity,
-                items: VecDeque::new(),
-                bytes: 0,
-                closed: false,
-            })
-        });
         // SAFETY: by this function's contract.
-        unsafe { put(out, handle) };
+        unsafe { put(out, new_channel(capacity)) };
         OK
     })
 }
 
+/// Like `channel_new`, for callers that handle OFFERED. At 0 a message only
+/// passes from one task to another.
+///
 /// # Safety
-/// `item` is readable, `error` is writable or null.
+/// `out` and `error` are writable or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shiki_host_v2_rendezvous_channel_new(
+    size: i64,
+    out: *mut u64,
+    error: *mut *const c_char,
+) -> u32 {
+    guard(|| {
+        let Some(capacity) = (0..=1024).contains(&size).then_some(size as usize) else {
+            // SAFETY: by this function's contract.
+            return unsafe { fail(error, CHANNEL_CAPACITY) };
+        };
+        // SAFETY: by this function's contract.
+        unsafe { put(out, new_channel(capacity)) };
+        OK
+    })
+}
+
+/// A null `item` asks for the result of the offer that this task made.
+///
+/// # Safety
+/// `item` is null or readable, `error` is writable or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shiki_host_v2_channel_send(
     task: u64,
@@ -410,6 +461,14 @@ pub unsafe extern "C" fn shiki_host_v2_channel_send(
     error: *mut *const c_char,
 ) -> u32 {
     guard(|| {
+        if item.is_null() {
+            return match attempt(task, wait, |state| state.offered(task, handle)) {
+                None => ARGUMENT,
+                Some(Ok(taken)) => [OFFERED, OK][usize::from(taken)],
+                // SAFETY: by this function's contract.
+                Some(Err(text)) => unsafe { fail(error, text) },
+            };
+        }
         // SAFETY: by this function's contract.
         let Some(message) = (unsafe { offer(item) }) else {
             return ARGUMENT;
@@ -423,6 +482,7 @@ pub unsafe extern "C" fn shiki_host_v2_channel_send(
                 items,
                 bytes,
                 closed,
+                ..
             }) = state.body(handle)
             else {
                 return Ok(INVALID);
@@ -432,6 +492,13 @@ pub unsafe extern "C" fn shiki_host_v2_channel_send(
             }
             if *closed {
                 return Err(c"channel closed");
+            }
+            if *capacity == 0 {
+                return Ok(match state.meet(task, handle, &message, wait != 0)? {
+                    true => OK,
+                    false if wait != 0 => OFFERED,
+                    false => BUSY,
+                });
             }
             if items.len() == *capacity || *bytes + message.cost > graph::LIMIT {
                 if wait != 0 {
@@ -474,10 +541,26 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
         let handles = handles.to_vec();
         let start = start.rem_euclid(count as i64) as usize;
         let result = attempt(task, wait, |state| {
+            // A task that is told to stop would lose the message. It resumes
+            // as soon as it has suspended.
+            if wait != 0 && state.cancelled(task) {
+                return Ok((BUSY, 0, None));
+            }
+            if let Some((from, item)) = state.given(task, &handles) {
+                let mut order = (0..handles.len()).map(|n| (start + n) % handles.len());
+                let i = order.find(|&i| handles[i] == from).unwrap_or(0);
+                return Ok((OK, i, Some(item.payload)));
+            }
             for offset in 0..handles.len() {
                 let i = (start + offset) % handles.len();
                 let ended = match state.body(handles[i]) {
-                    Some(Body::Channel { items, closed, .. }) => items.is_empty() && *closed,
+                    // A message that is still on its way may come back.
+                    Some(Body::Channel {
+                        items,
+                        closed,
+                        handoffs,
+                        ..
+                    }) => items.is_empty() && handoffs.is_empty() && *closed,
                     _ => return Ok((INVALID, 0, None)),
                 };
                 if let Some(item) = state.pop(handles[i]) {
@@ -498,7 +581,7 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
                 // SAFETY: by this function's contract.
                 unsafe {
                     put(index, i as u64);
-                    put(out, payload.map_or(EMPTY, view));
+                    hand(out, payload);
                 }
                 status
             }
@@ -732,7 +815,7 @@ pub unsafe extern "C" fn shiki_host_v2_watch_read(
                 // SAFETY: by this function's contract.
                 unsafe {
                     put(version, tail);
-                    put(out, payload.map_or(EMPTY, view));
+                    hand(out, payload);
                 }
                 status
             }
@@ -793,7 +876,7 @@ pub unsafe extern "C" fn shiki_host_v2_receiver_recv(
                 // SAFETY: by this function's contract.
                 unsafe {
                     put(lagged, missed);
-                    put(out, payload.map_or(EMPTY, view));
+                    hand(out, payload);
                 }
                 status
             }
@@ -883,7 +966,7 @@ pub unsafe extern "C" fn shiki_host_v2_gate_read(handle: u64, out: *mut View) ->
             return INVALID;
         };
         // SAFETY: by this function's contract.
-        unsafe { put(out, view(payload)) };
+        unsafe { hand(out, Some(payload)) };
         OK
     })
 }

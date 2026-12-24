@@ -60,7 +60,7 @@ JavaScript の出力は `Task.join`・`Task.zip`・`Task.all` をイベントル
 
 ### チャネル
 
-- `Channel.new`・`send`・`recv`・`select`・`close` を `sync.mjs` で実装する。容量 1〜1024、1 通と 1 本の待ち行列あたり 64 KiB の上限（`storage.rs` と同じ数え方で、`Char` は型から区別する）、閉じたチャネルへの送信、1〜32 本の `select`、チャネルを運ぶ値の循環と深さ 512 の上限の文言を合わせる。
+- `Channel.new`・`send`・`recv`・`select`・`close` を `sync.mjs` で実装する。容量 0〜1024（0 は[ランデブー](0181-aot-channels.md#容量-0-のランデブー)）、1 通と 1 本の待ち行列あたり 64 KiB の上限（`storage.rs` と同じ数え方で、`Char` は型から区別する）、閉じたチャネルへの送信、1〜32 本の `select`、チャネルを運ぶ値の循環と深さ 512 の上限の文言を合わせる。
 - 誰も持たなくなったチャネルの関係は、ホストの回収の後に外す（[ADR 0175](0175-javascript-dropped-channels.md)）。
 - 待ちの上限は `Task.sleep` と同じ `max(10000, timeout_ms)` ミリ秒である。
 - 行き詰まりの報告（[ADR 0136](0136-wait-limits-and-deadlock-detection.md)）のため、インタプリタと同じ数え方でタスクを数える。組の最初のタスクは親が、ほかのタスクはワーカーが動かし、自分のタスクを終えて組を待つ親と `Task.timeout` の外でチャネルを待つタスクが、ワーカーの数より多い状態が変化なく 200 ms 続くと、待っているタスクの操作が `Err("deadlock: every task is waiting on a channel or lock")` で終わる。

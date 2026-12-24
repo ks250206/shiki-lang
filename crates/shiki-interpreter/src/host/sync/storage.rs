@@ -53,7 +53,7 @@ impl Item {
     pub(super) fn new(value: &Value) -> Result<Self> {
         let (bytes, targets) = crate::ownership::measure(value, |data| {
             if let Some(channel) = data.downcast_ref::<super::Channel>() {
-                Some(channel.node.id)
+                Some(channel.id())
             } else {
                 data.downcast_ref::<super::Cell>()
                     .map(|cell| cell.node.id)
@@ -73,15 +73,19 @@ impl crate::pubsub::Storage for Node {
     fn id(&self) -> usize {
         self.id
     }
-    fn store(&self, value: &Value) -> std::result::Result<Item, String> {
-        let item = Item::new(value).map_err(|e| e.to_string())?;
-        self.attach(&item).map_err(|e| e.to_string())?;
-        Ok(item)
+    fn measure(value: &Value) -> std::result::Result<Item, String> {
+        Item::new(value).map_err(|e| e.to_string())
+    }
+    fn attach(&self, item: &Item) -> std::result::Result<(), String> {
+        Node::attach(self, item).map_err(|e| e.to_string())
     }
     fn remove(&self, item: &Item) {
         self.detach(item)
     }
     fn read(item: &Item) -> (&Value, usize) {
         (&item.value, item.bytes)
+    }
+    fn take(item: Item) -> Value {
+        item.value
     }
 }

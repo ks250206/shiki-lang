@@ -31,6 +31,7 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "native_sync/cancellation",
     "native_sync/loops",
     "channels",
+    "rendezvous",
     "locks",
     "channel-chain",
     "sync-445",
