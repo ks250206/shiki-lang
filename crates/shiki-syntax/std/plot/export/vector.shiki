@@ -201,7 +201,7 @@ fn eps_linear_gradient(g: s.LinearGradient, bounds: Option[s.Rect], vis: Option[
   if u_min < 0.0 {
     let c0 = g.stops[0].color
     ops = ops.push(paint_color(c0, c0.a, cmyk) + col_op)
-    ops = ops.push(n(u_min - 1.0) + " " + n(v0) + " " + n(-u_min + 1.01) + " " + n(vh) + " rectfill")
+    ops = ops.push(n(u_min - 1.0) + " " + n(v0) + " " + n(-u_min + 1.0) + " " + n(vh) + " rectfill")
   }
   let steps = 128
   let du = len / steps.to_f64()
@@ -210,8 +210,9 @@ fn eps_linear_gradient(g: s.LinearGradient, bounds: Option[s.Rect], vis: Option[
     let u0 = k.to_f64() * du
     let t = (k.to_f64() + 0.5) / steps.to_f64()
     let c = s.eval_gradient(g.stops, t)
+    let strip_w = if k + 1 == steps { du } else { du + overlap }
     ops = ops.push(paint_color(c, c.a, cmyk) + col_op)
-    ops = ops.push(n(u0) + " " + n(v0) + " " + n(du + overlap) + " " + n(vh) + " rectfill")
+    ops = ops.push(n(u0) + " " + n(v0) + " " + n(strip_w) + " " + n(vh) + " rectfill")
   }
   if u_max > len {
     let cl = g.stops[g.stops.len() - 1].color
@@ -470,6 +471,103 @@ fn pdf_stop_vec(c: color.Rgba, cmyk: Bool, alpha_only: Bool) -> String {
 fn stop_tick(x: F64) -> Int {
   (x.max(0.0).min(1.0) * 1000000.0).round().to_int().unwrap_or(0)
 }
+// Detect duplicate stops at offset 0 or 1 whose extreme stop color differs from
+// the interior endpoint color; PDF /Extend repeats f(0)/f(1), so those cases
+// disable the affected /Extend flag and paint the half-plane explicitly.
+fn gradient_endpoint_dups(stops: Array[s.GradientStop]) -> (Bool, Bool) {
+  let n_stops = stops.len()
+  let mut dup_start = false
+  if stop_tick(stops[0].offset) == 0 {
+    let mut lo0 = 0
+    for i in 1..<n_stops {
+      if stop_tick(stops[i].offset) == 0 { lo0 = i } else { break }
+    }
+    if lo0 > 0 && stops[0].color != stops[lo0].color {
+      dup_start = true
+    }
+  }
+  let mut dup_end = false
+  if stop_tick(stops[n_stops - 1].offset) == 1000000 {
+    let mut hi1 = n_stops - 1
+    let mut j = n_stops - 2
+    while j >= 0 {
+      if stop_tick(stops[j].offset) == 1000000 { hi1 = j } else { break }
+      j -= 1
+    }
+    if hi1 < n_stops - 1 && stops[hi1].color != stops[n_stops - 1].color {
+      dup_end = true
+    }
+  }
+  (dup_start, dup_end)
+}
+fn pdf_gradient_ext_halfplanes(g: s.LinearGradient, gm: s.Matrix, bounds: Option[s.Rect], dup_start: Bool, dup_end: Bool, cmyk: Bool, alphas: Array[Int], states: Array[String]) -> (Array[String], Array[Int], Array[String]) {
+  let mut out: Array[String] = []
+  let mut cur_alphas = alphas
+  let mut cur_states = states
+  if !dup_start && !dup_end {
+    return (out, cur_alphas, cur_states)
+  }
+  let r = match bounds { Some(b) => b, None => return (out, cur_alphas, cur_states) }
+  let dx = g.x2 - g.x1
+  let dy = g.y2 - g.y1
+  let len = dx.hypot(dy)
+  if len <= 1e-12 {
+    return (out, cur_alphas, cur_states)
+  }
+  let ux = dx / len
+  let uy = dy / len
+  let aligned = gm.mul(s.Matrix { a: ux, b: uy, c: -uy, d: ux, x: g.x1, y: g.y1 })
+  let inv = match aligned.invert() { Some(im) => im, None => return (out, cur_alphas, cur_states) }
+  let corners = [
+    inv.apply(r.x, r.y),
+    inv.apply(r.x + r.w, r.y),
+    inv.apply(r.x + r.w, r.y + r.h),
+    inv.apply(r.x, r.y + r.h),
+  ]
+  let mut u_min = corners[0].x
+  let mut u_max = corners[0].x
+  let mut v_min = corners[0].y
+  let mut v_max = corners[0].y
+  for p in corners {
+    u_min = u_min.min(p.x)
+    u_max = u_max.max(p.x)
+    v_min = v_min.min(p.y)
+    v_max = v_max.max(p.y)
+  }
+  let pad_v = (v_max - v_min).max(1.0) * 0.05 + 1.0
+  let v0 = v_min - pad_v
+  let vh = (v_max - v_min) + 2.0 * pad_v
+  let fill_op = if cmyk { " k" } else { " rg" }
+  if dup_start && u_min < 0.0 {
+    let c0 = g.stops[0].color
+    let a = (c0.a * 1000.0).round().to_int().unwrap_or(1000)
+    let gs = if a == 1000 { "" } else {
+      let key = "/A" + a.to_string()
+      if !cur_alphas.contains(a) {
+        let v = n(a.to_f64() / 1000.0)
+        cur_states = cur_states.push(key + " << /ca " + v + " /CA " + v + " >>")
+        cur_alphas = cur_alphas.push(a)
+      }
+      key + " gs\n"
+    }
+    out = out.push("q\n" + gs + mat_str(aligned) + " cm\n" + paint_color(c0, 1.0, cmyk) + fill_op + "\n" + n(u_min - 1.0) + " " + n(v0) + " " + n(-u_min + 1.0) + " " + n(vh) + " re f\nQ")
+  }
+  if dup_end && u_max > len {
+    let cl = g.stops[g.stops.len() - 1].color
+    let a = (cl.a * 1000.0).round().to_int().unwrap_or(1000)
+    let gs = if a == 1000 { "" } else {
+      let key = "/A" + a.to_string()
+      if !cur_alphas.contains(a) {
+        let v = n(a.to_f64() / 1000.0)
+        cur_states = cur_states.push(key + " << /ca " + v + " /CA " + v + " >>")
+        cur_alphas = cur_alphas.push(a)
+      }
+      key + " gs\n"
+    }
+    out = out.push("q\n" + gs + mat_str(aligned) + " cm\n" + paint_color(cl, 1.0, cmyk) + fill_op + "\n" + n(len) + " " + n(v0) + " " + n(u_max - len + 1.0) + " " + n(vh) + " re f\nQ")
+  }
+  (out, cur_alphas, cur_states)
+}
 fn pdf_gradient_func(stops: Array[s.GradientStop], cmyk: Bool, alpha_only: Bool) -> String {
   // Collapse stops on integer 1e-6 ticks matching n6() formatting so /Bounds
   // is always strictly increasing and coincident stops use the later stop for >= offset.
@@ -617,12 +715,18 @@ fn pdf_with_color(page: s.Scene, faces: Array[fonts.Face], cmyk: Bool) -> Result
                   commands = commands.push((cl.a, "q\n" + paint_color(cl, 1.0, cmyk) + fill_op + "\n" + path + "\n" + fop + "\nQ"))
                 } else {
                   let gm = gm_opt.unwrap()
+                  let (dup_start, dup_end) = gradient_endpoint_dups(g.stops)
+                  let ext_str = "[" + (if dup_start { "false" } else { "true" }) + " " + (if dup_end { "false" } else { "true" }) + "]"
+                  let (ext_ops, na, ns) = pdf_gradient_ext_halfplanes(g, gm, bounds, dup_start, dup_end, cmyk, alphas, states)
+                  alphas = na
+                  states = ns
+                  let ext_prefix = if ext_ops.is_empty() { "" } else { ext_ops.join("\n") + "\n" }
                   let sh_id = extra_base + extras.len()
                   let sh_key = "/Sh" + shading_count.to_string()
                   shading_count += 1
                   let cs = if cmyk { "/DeviceCMYK" } else { "/DeviceRGB" }
                   let func = pdf_gradient_func(g.stops, cmyk, false)
-                  let sh_dict = "<< /ShadingType 2 /ColorSpace " + cs + " /Coords [" + n(g.x1) + " " + n(g.y1) + " " + n(g.x2) + " " + n(g.y2) + "] /Function " + func + " /Extend [true true] >>"
+                  let sh_dict = "<< /ShadingType 2 /ColorSpace " + cs + " /Coords [" + n(g.x1) + " " + n(g.y1) + " " + n(g.x2) + " " + n(g.y2) + "] /Function " + func + " /Extend " + ext_str + " >>"
                   extras = extras.push(ascii(sh_dict))
                   shadings = shadings.push(sh_key + " " + sh_id.to_string() + " 0 R")
                   let a0 = (g.stops[0].color.a * 1000.0).round().to_int().unwrap_or(1000)
@@ -632,12 +736,17 @@ fn pdf_with_color(page: s.Scene, faces: Array[fonts.Face], cmyk: Bool) -> Result
                   }
                   let clip_op = if ps.fill_rule == s.FillRule.EvenOdd { "W* n" } else { "W n" }
                   if same_alpha {
-                    let cmd = "q\n" + path + "\n" + clip_op + "\n" + mat_str(gm) + " cm\n" + sh_key + " sh\nQ"
+                    let sh_part = "q\n" + mat_str(gm) + " cm\n" + sh_key + " sh\nQ"
+                    let cmd = if ext_ops.is_empty() {
+                      "q\n" + path + "\n" + clip_op + "\n" + mat_str(gm) + " cm\n" + sh_key + " sh\nQ"
+                    } else {
+                      "q\n" + path + "\n" + clip_op + "\n" + ext_prefix + sh_part + "\nQ"
+                    }
                     commands = commands.push((g.stops[0].color.a, cmd))
                   } else {
                     let alpha_sh_id = extra_base + extras.len()
                     let alpha_func = pdf_gradient_func(g.stops, false, true)
-                    let alpha_sh_dict = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [" + n(g.x1) + " " + n(g.y1) + " " + n(g.x2) + " " + n(g.y2) + "] /Function " + alpha_func + " /Extend [true true] >>"
+                    let alpha_sh_dict = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [" + n(g.x1) + " " + n(g.y1) + " " + n(g.x2) + " " + n(g.y2) + "] /Function " + alpha_func + " /Extend " + ext_str + " >>"
                     extras = extras.push(ascii(alpha_sh_dict))
                     let form_id = extra_base + extras.len()
                     let form_ops = mat_str(gm) + " cm\n/ShA sh"
@@ -646,7 +755,11 @@ fn pdf_with_color(page: s.Scene, faces: Array[fonts.Face], cmyk: Bool) -> Result
                     let sm_key = "/SM" + smask_count.to_string()
                     smask_count += 1
                     states = states.push(sm_key + " << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G " + form_id.to_string() + " 0 R >> >>")
-                    ops = ops.push("q\n" + sm_key + " gs\n" + path + "\n" + clip_op + "\n" + mat_str(gm) + " cm\n" + sh_key + " sh\nQ")
+                    if ext_ops.is_empty() {
+                      ops = ops.push("q\n" + sm_key + " gs\n" + path + "\n" + clip_op + "\n" + mat_str(gm) + " cm\n" + sh_key + " sh\nQ")
+                    } else {
+                      ops = ops.push("q\n" + path + "\n" + clip_op + "\n" + ext_prefix + "q\n" + sm_key + " gs\n" + mat_str(gm) + " cm\n" + sh_key + " sh\nQ\nQ")
+                    }
                   }
                 }
               },

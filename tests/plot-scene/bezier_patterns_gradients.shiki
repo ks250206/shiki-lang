@@ -589,7 +589,7 @@ fn check_review_regressions() -> Result[bytes.Bytes, String] {
   assert huge_eps.contains("6.0000 6.0000 24.0600 {")
   assert !huge_eps.contains("-1000000.0000 6.0000")
 
-  // B3: Coincident duplicate stops semantics: last stop with offset <= t governs [offset, next].
+  // B3: Coincident duplicate stops & duplicate endpoint extensions (0 and 1) across Bitmap, PDF, and EPS.
   let hard_stops = [
     p.GradientStop { offset: 0.0, color: red },
     p.GradientStop { offset: 0.5, color: red },
@@ -601,29 +601,60 @@ fn check_review_regressions() -> Result[bytes.Bytes, String] {
     p.GradientStop { offset: 0.0, color: blue },
     p.GradientStop { offset: 1.0, color: green },
   ]
+  let dup1_stops = [
+    p.GradientStop { offset: 0.0, color: red },
+    p.GradientStop { offset: 1.0, color: blue },
+    p.GradientStop { offset: 1.0, color: green },
+  ]
   assert p.eval_gradient(hard_stops, 0.49) == red
   assert p.eval_gradient(hard_stops, 0.5) == blue
+  assert p.eval_gradient(dup0_stops, -0.1) == red
   assert p.eval_gradient(dup0_stops, 0.0) == blue
+  assert p.eval_gradient(dup1_stops, 0.999).b > 0.99
+  assert p.eval_gradient(dup1_stops, 1.0) == green
+  assert p.eval_gradient(dup1_stops, 1.1) == green
+  // Wider rectangles [4..64] with user-space gradient spanning [20..40] test leading (t<0),
+  // interior (0<=t<=1), and trailing (t>1) pad extensions across Bitmap, PDF, and EPS.
   let b3_scene = p.Scene {
     width_mm: 25.4,
     height_mm: 25.4,
     title: "B3",
     marks: [
-      p.DrawPath(p.PathShape { segments: rect_segs(0.0, 0.0, 60.0, 30.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: hard_stops, .. })), .. }),
-      p.DrawPath(p.PathShape { segments: rect_segs(0.0, 36.0, 60.0, 30.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: dup0_stops, .. })), .. }),
+      p.DrawPath(p.PathShape { segments: rect_segs(0.0, 0.0, 60.0, 20.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: hard_stops, .. })), .. }),
+      p.DrawPath(p.PathShape { segments: rect_segs(4.0, 24.0, 60.0, 20.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 20.0, y1: 24.0, x2: 40.0, y2: 24.0, units: p.GradientUnits.UserSpaceOnUse, stops: dup0_stops, .. })), .. }),
+      p.DrawPath(p.PathShape { segments: rect_segs(4.0, 48.0, 60.0, 20.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 20.0, y1: 48.0, x2: 40.0, y2: 48.0, units: p.GradientUnits.UserSpaceOnUse, stops: dup1_stops, .. })), .. }),
     ],
   }
   let b3_im = ex.rasterize(b3_scene, 72)?
   // Hard stop at x=30 (t=0.5): left of 30 is pure red, right of 30 is pure blue!
-  assert pixel(b3_im, 29, 15) == (255, 0, 0) && pixel(b3_im, 30, 15) == (0, 0, 255)
-  // Duplicate 0 stop (red, blue -> green): pixel at x=0 (t ~ 0.008) is blue, NOT red!
-  assert pixel(b3_im, 0, 50).0 == 0 && pixel(b3_im, 0, 50).2 > 240
+  assert pixel(b3_im, 29, 10) == (255, 0, 0) && pixel(b3_im, 30, 10) == (0, 0, 255)
+  // dup0 (0:red, 0:blue, 1:green) over [20..40] inside [4..64]:
+  // leading x=10 -> red, interior x=21 -> blue, x=30 -> 50% blue/green, trailing x=55 -> green!
+  assert pixel(b3_im, 10, 34) == (255, 0, 0)
+  assert pixel(b3_im, 21, 34).0 == 0 && pixel(b3_im, 21, 34).2 > 220
+  assert pixel(b3_im, 30, 34).1 > 110 && pixel(b3_im, 30, 34).2 > 110
+  assert pixel(b3_im, 55, 34) == (0, 255, 0)
+  // dup1 (0:red, 1:blue, 1:green) over [20..40] inside [4..64]:
+  // leading x=10 -> red, interior x=30 -> 50% red/blue, x=39 -> blue, trailing x=55 -> green!
+  assert pixel(b3_im, 10, 58) == (255, 0, 0)
+  assert pixel(b3_im, 30, 58).0 > 110 && pixel(b3_im, 30, 58).2 > 110
+  assert pixel(b3_im, 39, 58).1 == 0 && pixel(b3_im, 39, 58).2 > 220
+  assert pixel(b3_im, 55, 58) == (0, 255, 0)
+  // PDF checks: /Extend [false true] + red leading half-plane for dup0, /Extend [true false] + green trailing half-plane for dup1.
   let b3_pdf = ex.pdf(b3_scene)?
   assert has(b3_pdf, "/Bounds [0.500000]")
-  // dup0 collapses [0, 0] to a single Type 2 function starting at blue (0, 0, 1) -> green (0, 1, 0)!
-  assert has(b3_pdf, "/C0 [0.0000 0.0000 1.0000] /C1 [0.0000 1.0000 0.0000]")
+  assert has(b3_pdf, "/C0 [0.0000 0.0000 1.0000] /C1 [0.0000 1.0000 0.0000] /N 1 >> /Extend [false true]")
+  assert has(b3_pdf, "/C0 [1.0000 0.0000 0.0000] /C1 [0.0000 0.0000 1.0000] /N 1 >> /Extend [true false]")
+  let (_, b3_p4) = pdf_stream(b3_pdf, 4, 65536)?
+  let b3_ops = b3_p4.to_utf8()?
+  assert b3_ops.contains("1.0000 0.0000 0.0000 rg\n-17.0000")
+  assert b3_ops.contains("0.0000 1.0000 0.0000 rg\n20.0000")
+  // EPS checks: leading red & trailing green extension rectfills present for both dup0 and dup1.
+  let b3_eps = ex.eps(b3_scene)?.to_utf8()?
+  assert b3_eps.contains("1.0000 0.0000 0.0000 setrgbcolor\n-17.0000")
+  assert b3_eps.contains("0.0000 1.0000 0.0000 setrgbcolor\n20.0000")
 
-  // B4: Closed dashed strokes preserve starting corner miter join (both uninterrupted and seam-wrapping dashes).
+  // B4: Closed dashed strokes preserve starting corner miter join (uninterrupted, exact perimeter, and seam-wrapping).
   let sq = rect_segs(10.0, 10.0, 20.0, 20.0)
   let b4_uninterrupted = p.Scene {
     width_mm: 25.4,
@@ -631,16 +662,21 @@ fn check_review_regressions() -> Result[bytes.Bytes, String] {
     title: "B4a",
     marks: [p.DrawPath(p.PathShape { segments: sq, stroke: Some(black), width: 6.0, dash: [100.0, 10.0], cap: p.LineCap.Butt, join: p.LineJoin.Miter, .. })],
   }
-  let b4_im_a = ex.rasterize(b4_uninterrupted, 72)?
-  assert pixel(b4_im_a, 8, 8) == (0, 0, 0)
+  assert pixel(ex.rasterize(b4_uninterrupted, 72)?, 8, 8) == (0, 0, 0)
+  let b4_exact = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B4exact",
+    marks: [p.DrawPath(p.PathShape { segments: sq, stroke: Some(black), width: 6.0, dash: [80.0, 10.0], cap: p.LineCap.Butt, join: p.LineJoin.Miter, .. })],
+  }
+  assert pixel(ex.rasterize(b4_exact, 72)?, 8, 8) == (0, 0, 0)
   let b4_wrap = p.Scene {
     width_mm: 25.4,
     height_mm: 25.4,
     title: "B4b",
     marks: [p.DrawPath(p.PathShape { segments: sq, stroke: Some(black), width: 6.0, dash: [25.0, 10.0], cap: p.LineCap.Butt, join: p.LineJoin.Miter, .. })],
   }
-  let b4_im_b = ex.rasterize(b4_wrap, 72)?
-  assert pixel(b4_im_b, 8, 8) == (0, 0, 0)
+  assert pixel(ex.rasterize(b4_wrap, 72)?, 8, 8) == (0, 0, 0)
 
   // B5: Round join on 180-degree reversal M10 10 L30 10 L20 10 sweeps outward (31, 10 is black).
   let rev_segs = [p.PathSeg.MoveTo(pt(10.0, 10.0)), p.PathSeg.LineTo(pt(30.0, 10.0)), p.PathSeg.LineTo(pt(20.0, 10.0))]
@@ -711,9 +747,49 @@ fn check_review_regressions() -> Result[bytes.Bytes, String] {
   assert pixel(b9_im, 30, 12).0 > 230 && pixel(b9_im, 30, 12).2 < 25
   assert pixel(b9_im, 30, 40).0 > 110 && pixel(b9_im, 30, 40).0 < 145 && pixel(b9_im, 30, 40).2 > 110 && pixel(b9_im, 30, 40).2 < 145
   assert pixel(b9_im, 30, 66).2 > 220 && pixel(b9_im, 30, 66).0 < 35
-  // Direct cubic analytical extrema check: y(t) for (0,0)-(0,10)-(10,10)-(10,0) peaks at t=0.5 -> y=7.5.
+  // Direct cubic analytical extrema check, including Astra's cancellation counterexample:
+  // M0 .1 C0 1 1 1 1 .1 L1 0 H0 Z under scale(60) has exact height 46.5 (y = 0..46.5).
   let cb = p.path_bounds([p.PathSeg.MoveTo(pt(0.0, 0.0)), p.PathSeg.CubicTo(pt(0.0, 10.0), pt(10.0, 10.0), pt(10.0, 0.0))]).unwrap()
   assert (cb.h - 7.5).abs() < 1e-9
+  let cancel_svg = sheet(
+    "<defs><linearGradient id='cg' x1='0' y1='0' x2='0' y2='1'>"
+    + "<stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/>"
+    + "</linearGradient></defs>"
+    + "<g transform='scale(60)'>"
+    + "<path d='M0 .1 C0 1 1 1 1 .1 L1 0 H0 Z' fill='url(#cg)'/>"
+    + "</g>"
+  )
+  let cancel_scene = ex.parse_svg(cancel_svg)?
+  match cancel_scene.marks[0] {
+    p.DrawPath(ps) => {
+      let cbb = p.path_bounds(ps.segments).unwrap()
+      assert (cbb.h - 46.5).abs() < 1e-6
+    },
+    _ => return Err("expected DrawPath for cubic cancellation test"),
+  }
+  let cancel_im = ex.rasterize(cancel_scene, 72)?
+  // Exact Y span [0, 46.5]: top (30, 2) red, mid (30, 23) ~50/50 purple, apex (30, 44) blue!
+  assert pixel(cancel_im, 30, 2).0 > 235 && pixel(cancel_im, 30, 2).2 < 20
+  assert pixel(cancel_im, 30, 23).0 > 110 && pixel(cancel_im, 30, 23).0 < 145 && pixel(cancel_im, 30, 23).2 > 110 && pixel(cancel_im, 30, 23).2 < 145
+  assert pixel(cancel_im, 30, 44).2 > 230 && pixel(cancel_im, 30, 44).0 < 25
+
+  // Deduplicated & bounded pattern tile cache: 64 repeated marks sharing one pattern render identically.
+  let shared_pat = p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Diagonal, spacing: 6.0, stroke_width: 1.5, ink: black, .. })
+  let mut rep_marks: Array[p.Mark] = []
+  for row in 0..<8 {
+    for col in 0..<8 {
+      let x = (col * 8 + 2).to_f64()
+      let y = (row * 8 + 2).to_f64()
+      rep_marks = rep_marks.push(p.DrawPath(p.PathShape { segments: rect_segs(x, y, 6.0, 6.0), fill: Some(p.FillPaint.Pattern(shared_pat)), .. }))
+    }
+  }
+  let rep_im = ex.rasterize(p.Scene { width_mm: 25.4, height_mm: 25.4, title: "TileCache", marks: rep_marks }, 72)?
+  // Every tile box (6x6 at period 6) has identical pattern pixels at the same phase (e.g. col=0 vs col=3 -> dx=24=4*6).
+  for dy in 0..<6 {
+    for dx in 0..<6 {
+      assert pixel(rep_im, 2 + dx, 2 + dy) == pixel(rep_im, 26 + dx, 26 + dy)
+    }
+  }
 
   // Polish: long 64-entry EPS dash array stays <= 255 bytes per line.
   let mut dash64: Array[F64] = []

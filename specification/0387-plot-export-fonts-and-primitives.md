@@ -335,9 +335,11 @@ byte-identical:
   fill rule, optional stroke, width, dash, cap, join and miter limit) and
   `Mark.DrawPath(PathShape)`.
 * Shared helpers in `std.plot`: `Matrix.mul`, `Matrix.invert`, `hatch_to_tile`,
-  `flatten_segments` (bounded De Casteljau), `path_bounds` (exact analytical
-  quadratic and cubic curve extrema), `eval_gradient` (coincident stops
-  resolved by the last stop at `offset <= t`) and `gradient_matrix`.
+  `flatten_segments` (bounded De Casteljau), `path_bounds` (numerically stable
+  analytical quadratic and cubic extrema with relative degeneracy checks and
+  Citardauq's formula), `eval_gradient` (SVG/CSS pad-extension: `stops[0]` for
+  `t < 0`, `stops[last]` for `t > 1`, and last stop with `offset <= t` inside
+  `[0, 1]`) and `gradient_matrix`.
 
 `validate_scene` checks every `DrawPath`: non-empty path (at most 262,144
 segments) starting with `MoveTo`, no `Close` without an active subpath, all
@@ -360,9 +362,10 @@ serialized SVG/PDF/EPS dimensions and steps stay strictly positive) with
   and `f`/`f*`/`B`/`B*`/`S` inside isolated `q … Q` states. `LinearGradient`
   emits PDF Type 2 Axial Shading (`/ShadingType 2`) with Type 2 or stitched
   Type 3 interpolation functions (normalized on 10⁻⁶ ticks matching 6-decimal
-  `/Bounds` so bounds are strictly increasing and coincident stops match
-  `eval_gradient`) in `/DeviceRGB` or `/DeviceCMYK`, clipped to the path (`W n`
-  / `W* n`) with `/SMask` luminosity groups when stop opacity varies.
+  `/Bounds` so bounds are strictly increasing, with explicit clipped half-planes
+  and `/Extend` flags adjusted when duplicate `0` or `1` stops differ from the
+  interior endpoint) in `/DeviceRGB` or `/DeviceCMYK`, clipped to the path
+  (`W n` / `W* n`) with `/SMask` luminosity groups when stop opacity varies.
   `PatternFill` emits real PDF Tiling Patterns (`/Type /Pattern`,
   `/PatternType 1`, `/PaintType 1`, `/TilingType 1`) in RGB or CMYK, mapped to
   default page space via `/Matrix`, applying `TilePattern.opacity` once via
@@ -382,8 +385,9 @@ serialized SVG/PDF/EPS dimensions and steps stay strictly positive) with
   reversals) into positively oriented quads, `Butt`/`Round`/`Square` caps and
   `Miter` (with miter-limit bevel fallback), `Round` and `Bevel` joins,
   interpolates multi-stop `LinearGradient`s per pixel with alpha compositing
-  and clip-mask attenuation, and rasterizes each `PatternFill` tile once per
-  page before strip rendering into an oversampled RGBA tile buffer sampled with
+  and clip-mask attenuation, and caches deduplicated `PatternFill` tiles
+  (bounded to 4M `Int` entries across the page, falling back to on-demand
+  rasterization above the cap) into an oversampled RGBA tile buffer sampled with
   2×2 supersampling, modulo wrapping, and a single `TilePattern.opacity` pass.
 
 ### SVG importer (`std.plot.export.svg`)

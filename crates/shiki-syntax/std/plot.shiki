@@ -1014,8 +1014,9 @@ pub fn flatten_segments(segments: Array[PathSeg], tolerance: F64) -> Array[(Arra
 fn quad_extrema_1d(p0: F64, p1: F64, p2: F64, lo: F64, hi: F64) -> (F64, F64) {
   let mut mn = lo.min(p0).min(p2)
   let mut mx = hi.max(p0).max(p2)
+  let scale = p0.abs().max(p1.abs()).max(p2.abs()).max(1.0)
   let denom = p0 - 2.0 * p1 + p2
-  if denom.abs() > 1e-18 {
+  if denom.abs() > 1e-12 * scale {
     let t = (p0 - p1) / denom
     if t > 0.0 && t < 1.0 {
       let u = 1.0 - t
@@ -1035,12 +1036,14 @@ fn cubic_eval_1d(p0: F64, p1: F64, p2: F64, p3: F64, t: F64) -> F64 {
 fn cubic_extrema_1d(p0: F64, p1: F64, p2: F64, p3: F64, lo: F64, hi: F64) -> (F64, F64) {
   let mut mn = lo.min(p0).min(p3)
   let mut mx = hi.max(p0).max(p3)
+  let scale = p0.abs().max(p1.abs()).max(p2.abs()).max(p3.abs()).max(1.0)
+  // Solve B'(t)/3 = a*t^2 + b*t + c = 0 with relative degeneracy check and Citardauq's formula.
   let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3
-  let b = p0 - 2.0 * p1 + p2
+  let b = 2.0 * (p0 - 2.0 * p1 + p2)
   let c = p1 - p0
-  if a.abs() <= 1e-18 {
-    if b.abs() > 1e-18 {
-      let t = -c / (2.0 * b)
+  if a.abs() <= 1e-12 * scale {
+    if b.abs() > 1e-12 * scale {
+      let t = -c / b
       if t > 0.0 && t < 1.0 {
         let v = cubic_eval_1d(p0, p1, p2, p3, t)
         mn = mn.min(v)
@@ -1048,12 +1051,20 @@ fn cubic_extrema_1d(p0: F64, p1: F64, p2: F64, p3: F64, lo: F64, hi: F64) -> (F6
       }
     }
   } else {
-    let disc = b * b - a * c
+    let disc = b * b - 4.0 * a * c
     if disc >= 0.0 {
-      let sq = disc.sqrt()
-      for t in [(-b - sq) / a, (-b + sq) / a] {
-        if t > 0.0 && t < 1.0 {
-          let v = cubic_eval_1d(p0, p1, p2, p3, t)
+      let s = disc.sqrt()
+      let q = -0.5 * (b + (if b >= 0.0 { s } else { -s }))
+      let t1 = q / a
+      if t1 > 0.0 && t1 < 1.0 {
+        let v = cubic_eval_1d(p0, p1, p2, p3, t1)
+        mn = mn.min(v)
+        mx = mx.max(v)
+      }
+      if q.abs() > 1e-30 {
+        let t2 = c / q
+        if t2 > 0.0 && t2 < 1.0 {
+          let v = cubic_eval_1d(p0, p1, p2, p3, t2)
           mn = mn.min(v)
           mx = mx.max(v)
         }
@@ -1148,17 +1159,22 @@ pub fn path_bounds(segments: Array[PathSeg]) -> Option[Rect] {
   Some(Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y })
 }
 
-/// Evaluate a linear gradient's color (including alpha) at clamped parameter t in [0, 1].
-/// At coincident stops, the last stop with offset <= t governs [offset, next].
+/// Evaluate a linear gradient's color (including alpha) at parameter t.
+/// Follows SVG/CSS pad-extension: t < 0 (or < first offset) yields stops[0],
+/// t > 1 (or > last offset) yields stops[last], and coincident interior stops
+/// use the last stop with offset <= t for [offset, next].
 pub fn eval_gradient(stops: Array[GradientStop], t: F64) -> Rgba {
-  let u = t.max(0.0).min(1.0)
   let first = stops[0]
-  if u < first.offset {
+  if t < 0.0 || t < first.offset {
     return first.color
+  }
+  let last = stops[stops.len() - 1]
+  if t > 1.0 || t > last.offset {
+    return last.color
   }
   let mut lo = 0
   for i in 1..<stops.len() {
-    if stops[i].offset <= u { lo = i } else { break }
+    if stops[i].offset <= t { lo = i } else { break }
   }
   if lo + 1 >= stops.len() {
     return stops[lo].color
@@ -1169,7 +1185,7 @@ pub fn eval_gradient(stops: Array[GradientStop], t: F64) -> Rgba {
   if span <= 1e-18 {
     return b.color
   }
-  let f = (u - a.offset) / span
+  let f = (t - a.offset) / span
   Rgba {
     r: a.color.r + (b.color.r - a.color.r) * f,
     g: a.color.g + (b.color.g - a.color.g) * f,
