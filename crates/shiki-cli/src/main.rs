@@ -1189,7 +1189,7 @@ fn command() -> ExitCode {
     }
     #[cfg(not(target_family = "wasm"))]
     let stage2_explicit_shiki =
-        pipeline::route::seen("handoff") && matches!(rest, [file] if file.ends_with(".shiki"));
+        frontend::handed_off() && matches!(rest, [file] if file.ends_with(".shiki"));
     #[cfg(not(target_family = "wasm"))]
     let cleanup_failed_wasm = |entry: Option<&Path>, pkg_root: Option<&Path>| {
         if *cmd == "build"
@@ -1215,7 +1215,7 @@ fn command() -> ExitCode {
                 Ok(project) => project,
                 Err(e) => {
                     let path = Path::new(file);
-                    cleanup_failed_wasm(Some(path), owning_package_dir(path).as_deref());
+                    cleanup_failed_wasm(Some(path), frontend::owning_package_dir(path).as_deref());
                     return package_error(e, json);
                 }
             }
@@ -2141,20 +2141,10 @@ fn load_entry(
     result
 }
 
-/// The package root directory whose `src/` holds `file`, if any.
-#[cfg(not(target_family = "wasm"))]
-fn owning_package_dir(file: &Path) -> Option<PathBuf> {
-    let file = fs::canonicalize(file).ok()?;
-    file.ancestors()
-        .skip(1)
-        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))
-        .map(Path::to_owned)
-}
-
 /// The package directory whose `src/` holds `file`, as the user would type it.
 #[cfg(not(target_family = "wasm"))]
 fn owning_package(file: &Path) -> Option<String> {
-    let root = owning_package_dir(file)?;
+    let root = frontend::owning_package_dir(file)?;
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|d| fs::canonicalize(d).ok());
@@ -2175,7 +2165,7 @@ fn owning_package(file: &Path) -> Option<String> {
 #[cfg(not(target_family = "wasm"))]
 fn open_file(file: &str, options: &package::Options, cmd: &str) -> Result<Project, package::Error> {
     let path = Path::new(file);
-    if let Some(root) = owning_package_dir(path) {
+    if let Some(root) = frontend::owning_package_dir(path) {
         match package::resolve_file(&root, path, options, cmd) {
             Ok(project) => return Ok(project),
             Err(err) => {

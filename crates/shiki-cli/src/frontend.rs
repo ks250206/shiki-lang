@@ -1,6 +1,29 @@
 //! ADR 0310. Select the compiler once, before any host command consumes argv.
 use crate::pipeline::Requested;
-use std::{env, path::Path, process::ExitCode};
+use std::{
+    env,
+    path::Path,
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Records whether `frontend::dispatch` handed a Stage 2 build off to the host
+/// in this process, independent of `SHIKI_PIPELINE_TRACE` (ADR 0373).
+static STAGE2_HANDOFF_RECORDED: AtomicBool = AtomicBool::new(false);
+
+pub fn handed_off() -> bool {
+    STAGE2_HANDOFF_RECORDED.load(Ordering::SeqCst)
+}
+
+/// The package root directory whose `src/` holds `file`, if any (single source
+/// of truth shared with host `open_file` in `main.rs`).
+pub fn owning_package_dir(file: &Path) -> Option<std::path::PathBuf> {
+    let file = std::fs::canonicalize(file).ok()?;
+    file.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))
+        .map(Path::to_owned)
+}
 
 /// Return whether `dest` is a regular non-symlink WebAssembly binary (`\0asm`)
 /// safe to remove as a stale build artifact (ADR 0373).
@@ -140,11 +163,16 @@ fn stale_wasm_build_target(
     // Match `compiler/cli.shiki:1051,1230` when Stage 2 owns the build: an
     // explicit `.shiki` path (`!project`) writes a sibling `.wasm` even inside
     // a package directory. When the host owns the build (preflight for
-    // `--pipeline legacy`, `--offline`, etc.), `main.rs` writes under
-    // `<package_root>/target/<stem>.wasm`.
+    // `--pipeline legacy`, `--offline`, etc.), `main.rs` only treats a file as
+    // belonging to a package when it lives under `<package_root>/src/`
+    // (`owning_package_dir`).
     let explicit_shiki = entry_path.is_some_and(|p| p.extension().is_some_and(|e| e == "shiki"));
-    let package_root = if stage2_direct && explicit_shiki {
-        None
+    let package_root = if explicit_shiki {
+        if stage2_direct {
+            None
+        } else {
+            entry_path.and_then(owning_package_dir)
+        }
     } else {
         entry_path.and_then(find_manifest_root)
     };
@@ -496,6 +524,7 @@ pub fn debug_options(args: &mut Vec<String>) {
 }
 
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
+    STAGE2_HANDOFF_RECORDED.store(false, Ordering::SeqCst);
     let flags = args.split(|s| s == "--").next()?;
     let webgpu = flags.iter().any(|s| s == "--webgpu");
     if primary() != "stage2" {
@@ -671,6 +700,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         cleanup_stale_wasm_build_output(args, true);
     }
     if result.is_none() {
+        STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
         crate::pipeline::handoff();
     }
     result
@@ -785,6 +815,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && let Some(span) = large_wasi_body(&program)
         {
             crate::pipeline::large_function(span, &[(path.to_owned(), text)]);
+            STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
             crate::pipeline::handoff();
             return None;
         }
@@ -885,19 +916,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("examples")).unwrap();
         let manifest = root.join("shiki.toml");
         let main_src = root.join("src/main.shiki");
+        let example_src = root.join("examples/main.shiki");
         std::fs::write(
             &manifest,
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         std::fs::write(&main_src, "fn main() {}\n").unwrap();
+        std::fs::write(&example_src, "fn main() {}\n").unwrap();
 
         let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 
         // Explicit .shiki inside a package writes a sibling .wasm under Stage 2,
-        // and target/main.wasm when host-routed (e.g. --pipeline legacy).
+        // and target/main.wasm under host-routed builds only when inside `src/`.
         let (dest, _) =
             stale_wasm_build_target(&args(&["build", main_src.to_str().unwrap()]), true).unwrap();
         assert_eq!(dest, root.join("src/main.wasm"));
@@ -906,7 +940,25 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(dest, root.join("target/main.wasm"));
+        assert_eq!(
+            dest,
+            std::fs::canonicalize(root)
+                .unwrap()
+                .join("target/main.wasm")
+        );
+
+        // Explicit .shiki outside `src/` (e.g. examples/main.shiki) writes sibling .wasm even when host-routed.
+        let (dest, _) = stale_wasm_build_target(
+            &args(&[
+                "build",
+                example_src.to_str().unwrap(),
+                "--pipeline",
+                "legacy",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dest, root.join("examples/main.wasm"));
 
         // Package directory writes target/main.wasm.
         let (dest, _) =

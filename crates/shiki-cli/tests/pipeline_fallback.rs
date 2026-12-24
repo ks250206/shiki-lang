@@ -1339,6 +1339,72 @@ fn wasip1_explicit_shiki_file_vs_package_dir_cleanup_preserves_other_artifact() 
             "{label}: failed `shiki build src/main.shiki --pipeline legacy` must preserve sibling src/main.wasm untouched"
         );
     }
+
+    // Trace-disabled Stage 2 handoff regression: `SHIKI_PIPELINE_TRACE` is unset,
+    // so handoff tracking must NOT depend on route tracing. Failing `shiki build src/main.shiki`
+    // after Stage 2 handoff MUST still remove ONLY `src/main.wasm` and preserve `target/main.wasm`.
+    if cfg!(shiki_embedded_stage2) {
+        fs::write(&main_src, type_error).unwrap();
+        fs::write(&sibling_wasm, wasm_magic).unwrap();
+        fs::write(&target_wasm, wasm_magic).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["build", main_src.to_str().unwrap()])
+            .env_remove("SHIKI_PIPELINE_TRACE")
+            .env_remove("SHIKI_PIPELINE")
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !sibling_wasm.exists(),
+            "trace-disabled Stage 2 handoff failure must remove stale sibling src/main.wasm"
+        );
+        assert_eq!(
+            fs::read(&target_wasm).unwrap(),
+            wasm_magic,
+            "trace-disabled Stage 2 handoff failure must preserve target/main.wasm untouched"
+        );
+    }
+
+    // Host-routed `--pipeline legacy` on a `.shiki` file outside `src/` (e.g. `examples/main.shiki`)
+    // publishes sibling `examples/main.wasm` (not `target/main.wasm`), so a preflight parse error
+    // MUST remove ONLY `examples/main.wasm` and preserve `target/main.wasm` untouched.
+    fs::create_dir_all(root.join("examples")).unwrap();
+    let example_src = root.join("examples/main.shiki");
+    let example_wasm = root.join("examples/main.wasm");
+    fs::write(&example_src, "fn main( {\n").unwrap();
+    fs::write(&example_wasm, wasm_magic).unwrap();
+    fs::write(&target_wasm, wasm_magic).unwrap();
+    let fail_example_legacy = shiki(
+        root,
+        &[
+            "build",
+            example_src.to_str().unwrap(),
+            "--pipeline",
+            "legacy",
+        ],
+        &[],
+    );
+    assert_eq!(
+        fail_example_legacy.status, 1,
+        "{}",
+        fail_example_legacy.stderr
+    );
+    assert!(
+        !example_wasm.exists(),
+        "failed `shiki build examples/main.shiki --pipeline legacy` must remove stale sibling examples/main.wasm"
+    );
+    assert_eq!(
+        fs::read(&target_wasm).unwrap(),
+        wasm_magic,
+        "failed `shiki build examples/main.shiki --pipeline legacy` must preserve package target/main.wasm untouched"
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]
