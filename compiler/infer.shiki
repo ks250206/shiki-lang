@@ -1620,6 +1620,10 @@ fn stream_operation(name: String) -> (String, Int) {
     "Io.write" => ("Writer", 2),
     "Io.flush" => ("Writer", 1),
     "Io.close" => ("Stream", 1),
+    // ADR 0382. A wrapped stream has the type of the one inside it.
+    "Compress.open_reader" | "Compress.read_frame" => ("Reader", 3),
+    "Compress.open_writer" | "Compress.write_frame" => ("Writer", 3),
+    "Compress.finish" => ("Writer", 1),
     _ => ("", 0),
   }
 }
@@ -1630,6 +1634,10 @@ fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
   let (st, handle) = expr(st, args[0])?
   let mut st = st
   for arg in args[1..<count] {
+    if n.text.starts_with("Compress.") {
+      st = expect(st, arg, if arg == args[1] { Ty.TyString } else { Ty.TyArray(Ty.TyInt) })?.0
+      continue
+    }
     let (next, t) = expr(st, arg)?
     // Io.write takes UTF-8 text or bytes.
     st = if n.text != "Io.write" { unify_at(next, Ty.TyInt, t, next.arena[arg].span)? } else if res(next, t) == Ty.TyString { next } else { unify_at(next, Ty.TyArray(Ty.TyInt), t, next.arena[arg].span)? }
@@ -1642,6 +1650,8 @@ fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
   let output = match n.text {
     "Io.read" | "Io.read_until" => Ty.TyOption(Ty.TyArray(Ty.TyInt)),
     "Io.read_line" => Ty.TyOption(Ty.TyString),
+    "Compress.open_reader" | "Compress.open_writer" => res(st, t),
+    "Compress.read_frame" | "Compress.write_frame" => Ty.TyArray(Ty.TyInt),
     _ => Ty.TyUnit,
   }
   Ok((st, Ty.TyResult(output, Ty.TyString)))

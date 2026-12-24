@@ -156,3 +156,92 @@ Ok("the longest line")
 ```
 
 Copies of a handle share one position, and closing one closes all of them.
+
+## Compress and decompress while streaming
+
+`std.compress` wraps a `Reader` or `Writer` in one that decompresses or compresses. The result has the type of the handle inside, so every `Io` operation and `std.io` function works on it and needs the same effect. Memory use does not depend on the size of the data.
+
+```shiki title="compressed.shiki"
+import std.compress
+import std.io
+
+async fn export(path: String, rows: Int) -> Result[Unit, String] effects { Async, FileSystem } {
+  let file = await Fs.create_writer(path)?
+  defer { let _ = await Io.close(file) }
+  let w = await compress.gzip_writer(file)?
+  for i in 0..<rows { await io.write_line(w, i.to_string())? }
+  await compress.finish(w)
+}
+
+async fn total(path: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(file) }
+  let r = await compress.gzip_reader(file, 64 * 1024 * 1024)?
+  let mut sum = 0
+  while let Some(line) = await io.read_line(r)? { sum += line.to_int().ok_or("not a number")? }
+  Ok(sum)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await export("rows.gz", 1000))
+  println(await total("rows.gz"))
+}
+```
+
+| Function | Behavior |
+| --- | --- |
+| `gzip_reader(r, max_total_bytes)`, `zstd_reader`, `zlib_reader`, `deflate_reader` | Reads the decompressed data. The limit is required and may exceed the 16 MiB of `gzip_decompress_limit` |
+| `gzip_writer(w)`, `zstd_writer`, `zlib_writer`, `deflate_writer` | Compresses what is written |
+| `finish(w)` | Writes the end of the compressed data and flushes the inner writer, which stays open |
+
+- **Call `finish` when all data is written.** A writer that was dropped, cancelled or closed before it leaves an incomplete stream, which every reader rejects. `Io.close` reports `Err("compressed stream closed before finish")`.
+- **Only a read that returns `None` proves that the data is complete.** Truncated or corrupt input returns the valid bytes before it, then `Err("invalid compressed data")`. Do not commit a result before the end.
+- Data beyond the limit is `Err("decompressed data exceeds limit")` after the bytes up to it.
+- Concatenated gzip members are one stream. gzip and zstd reject other bytes after the end, while zlib and deflate ignore them, as the buffered functions do.
+- gzip and zstd look for more data after the end. On a socket that stays open, stop after the last expected line and close the reader.
+- `Io.flush` makes the written bytes readable on the other side, except with zstd, whose decoder holds back up to 128 KiB until the end.
+- `Io.close` on the wrapper leaves the handle inside open. Close that one too.
+
+## Read and write archives of any size
+
+`std.archive` reads and writes tar and zip one entry at a time. This program unpacks a `.tar.gz`.
+
+```shiki title="unpack.shiki"
+import std.archive
+import std.io
+
+async fn unpack(path: String, dir: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(file) }
+  let limits = archive.StreamLimits { max_entries: 100, max_entry_bytes: 64 * 1024 * 1024, max_total_bytes: 256 * 1024 * 1024 }
+  let t = await archive.tar_gz_reader(file, limits)?
+  let mut n = 0
+  while let Some(e) = await archive.tar_next(t)? {
+    let out = await Fs.create_writer(dir + "/" + e.name.replace("/", "_"))?
+    await io.copy(e.reader, out, e.size.max(1))?
+    await Io.close(out)?
+    n += 1
+  }
+  Ok(n)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await unpack("backup.tar.gz", "restored"))
+}
+```
+
+| Task | Functions |
+| --- | --- |
+| Read tar | `tar_reader(r, limits)` or `tar_gz_reader(r, limits)`, then `tar_next(t)` until `None` |
+| Write tar | `tar_writer(w)` or `tar_gz_writer(w)`, then `tar_create(t, archive.tar_header(name, size))` or `tar_add(t, entry)`, then `tar_finish(t)` |
+| Read zip | `zip_reader(file, limits)`, then `zip_open(z, e)` for the entries of `z.entries`, in any order |
+| Write zip | `zip_writer(w)`, then `zip_create(z, archive.zip_header(name))` or `zip_add(z, entry)`, then `zip_finish(z)` |
+
+- All three limits are required. An archive that exceeds one, or names a path with `..`, a leading `/`, `\`, `:` or a NUL, is an error before any data of the entry.
+- An entry reader or writer is valid until the next entry. `tar_next` skips data that was not read.
+- A tar writer takes exactly the declared size. A zip writer needs no size.
+- An archive without its end, for example from a writer that was never finished, is an error.
+- `zip_reader` needs a `FileReader`, because the list of entries is at the end of the file. It does not change the position of the reader.
+- ZIP64, encryption, links and other special files are not supported.
+
+Streaming works in the interpreter and in Native Core (`--target native --pipeline core`), and in builds that bundle the interpreter (`--pipeline legacy`, or `auto` as its fallback) for programs that use files. WebAssembly, JavaScript and browser builds report `SHK-B001`. The buffered functions of both modules work there as before. [ADR 0382](https://github.com/ks250206/shiki-lang/blob/main/specification/0382-streaming-compress-and-archive.md) explains the design.

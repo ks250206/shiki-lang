@@ -4336,6 +4336,18 @@ impl Lower<'_> {
                 {
                     format!("bootstrap_host({name:?},{},{span:?})", self.args(args))
                 }
+                // Only the interpreter and the runtime of Native Core link
+                // the codecs of wrapped streams (ADR 0382).
+                _ if crate::sync_api::stream_operation(name) => {
+                    self.unsupported.get_or_insert_with(|| {
+                        Diagnostic::new(
+                            "SHK-B001",
+                            n.span,
+                            format!("{name} requires the native interpreter or --target native with --pipeline core"),
+                        )
+                    });
+                    String::new()
+                }
                 "Task.join" | "Task.select" | "Task.zip" => {
                     if name != "Task.select"
                         && !self.wasm

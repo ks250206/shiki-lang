@@ -72,6 +72,8 @@ pub fn user_operations() -> Array[(String, String)] {
     ("Stream", "Io.buffer"), ("Stream", "Io.contents"), ("Stream", "Io.read"),
     ("Stream", "Io.read_until"), ("Stream", "Io.read_line"), ("Stream", "Io.write"),
     ("Stream", "Io.flush"), ("Stream", "Io.close"),
+    ("Stream", "Compress.open_reader"), ("Stream", "Compress.open_writer"), ("Stream", "Compress.finish"),
+    ("Stream", "Compress.read_frame"), ("Stream", "Compress.write_frame"),
     ("Environment", "Env.get"), ("Environment", "Env.list"),
     ("Random", "Random.bytes"), ("Random", "Uuid.v4"),
     ("Environment", "Sys.platform"), ("Environment", "Sys.hostname"), ("Environment", "Sys.pid"),

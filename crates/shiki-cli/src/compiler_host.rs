@@ -407,7 +407,13 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 format!("{}{algorithms}", include_str!("providers/bytes.shiki"))
             })
         }
-        "std.compress" => include_str!("providers/compress.shiki"),
+        "std.compress" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let extension = shiki_interpreter::standard_extension(key).unwrap();
+                format!("{}{extension}", include_str!("providers/compress.shiki"))
+            })
+        }
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),
         "std.hash" => patched!(

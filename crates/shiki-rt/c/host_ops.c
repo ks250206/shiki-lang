@@ -627,7 +627,13 @@ oom:
 }
 #ifdef SHIKI_NET
 // Returns -1 for an operation of another module.
-static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, Slot a);
+static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name);
+#endif
+#ifdef SHIKI_STREAMS
+static int stream_wrapped(Slot v) {
+    return v.kind == RECORD && v.owner && stream_owned(v.owner);
+}
+static int stream_perform(Context *ctx, Frame *f, const Site *s, const char *name);
 #endif
 
 U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
@@ -641,8 +647,12 @@ U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
         host_unlock();
         return 1; // Take the normal unwind edge to release frames and handles.
     }
+#ifdef SHIKI_STREAMS
+    int streamed = stream_perform(ctx, f, s, name);
+    if (streamed >= 0) return (U)streamed;
+#endif
 #ifdef SHIKI_NET
-    int answered = net_perform(ctx, f, s, name, a);
+    int answered = net_perform(ctx, f, s, name);
     if (answered >= 0) return (U)answered;
 #endif
     size_t op = 0, count = sizeof host_table / sizeof *host_table;

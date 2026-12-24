@@ -104,6 +104,7 @@ int main(void) {
     assert!(!symbols.contains("shiki_host_v2_"));
     for domain in [
         "crypto", "calendar", "pattern", "formats", "compress", "raster", "exact", "science",
+        "stream",
     ] {
         assert!(
             !symbols.contains(&format!("shiki_provider_v1_{domain}")),

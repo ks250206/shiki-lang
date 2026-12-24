@@ -361,7 +361,7 @@ impl<'a> Vm<'a> {
                         }
                     })
                 }
-                s if crate::sync_api::file_operation(s) => {
+                s if crate::sync_api::file_operation(s) || crate::sync_api::stream_operation(s) => {
                     return Err(Diagnostic::new(
                         "SHK-B001",
                         span,

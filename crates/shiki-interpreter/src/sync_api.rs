@@ -31,10 +31,23 @@ pub fn file_operation(name: &str) -> bool {
     )
 }
 
+/// Streams that wrap a Reader or Writer (ADR 0382). `std.compress` and
+/// `std.archive` are the public interface.
+pub fn stream_operation(name: &str) -> bool {
+    matches!(
+        name,
+        "Compress.open_reader"
+            | "Compress.open_writer"
+            | "Compress.finish"
+            | "Compress.read_frame"
+            | "Compress.write_frame"
+    )
+}
+
 /// Whether a declaration only carries the signature of a host operation. Its
 /// body never runs, so a backend must implement or reject the call.
 pub fn stub(name: &str) -> bool {
-    operation(name).is_some() || file_operation(name)
+    operation(name).is_some() || file_operation(name) || stream_operation(name)
 }
 
 #[derive(Default)]
@@ -45,6 +58,7 @@ pub struct Prelude {
     watch: bool,
     broadcast: bool,
     files: bool,
+    streams: bool,
 }
 
 impl Prelude {
@@ -71,7 +85,7 @@ impl Prelude {
 
     pub fn prepare(&mut self, source: &str) -> String {
         self.declare(source);
-        if !["Channel", "Watch", "Broadcast", "Sys", "Fs"]
+        if !["Channel", "Watch", "Broadcast", "Sys", "Fs", "Compress"]
             .iter()
             .any(|s| source.contains(s))
         {
@@ -103,6 +117,10 @@ impl Prelude {
             }
             if owner == "Fs" {
                 self.files |= file_operation(&format!("Fs.{}", ts[2].text(source)));
+                continue;
+            }
+            if owner == "Compress" {
+                self.streams |= stream_operation(&format!("Compress.{}", ts[2].text(source)));
                 continue;
             }
             let prefix = match owner {
@@ -141,7 +159,7 @@ impl Prelude {
     ) -> Fallible<()> {
         self.watch &= !self.user_watch;
         self.broadcast &= !self.user_broadcast;
-        if !(self.channel || self.watch || self.broadcast || self.files) {
+        if !(self.channel || self.watch || self.broadcast || self.files || self.streams) {
             return Ok(());
         }
         let api = shiki_syntax::parse_file(API, sources.len())?;
@@ -174,6 +192,8 @@ impl Prelude {
                 )
             } else if let Some(m) = key.strip_prefix("file_") {
                 (self.files, "Fs.", m)
+            } else if let Some(m) = key.strip_prefix("stream_") {
+                (self.streams, "Compress.", m)
             } else {
                 (self.channel, "Channel.", key)
             };

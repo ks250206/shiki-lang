@@ -55,11 +55,13 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
     all_standard_modules().find_map(|(name, source)| (name == path).then_some(source))
 }
 
-/// Wrappers that call operations the frozen checker does not know (ADRs 0326
-/// and 0381). A loader that installs `sync_api::Prelude` appends them to the
+/// Wrappers that call operations the frozen checker does not know (ADRs 0326,
+/// 0381 and 0382). A loader that installs `sync_api::Prelude` appends them to the
 /// bundled module of that name. The module also has to load without them.
 pub fn standard_extension(path: &str) -> Option<&'static str> {
     Some(match path {
+        "std.archive" => include_str!("std_extensions/archive.shiki.in"),
+        "std.compress" => include_str!("std_extensions/compress.shiki.in"),
         "std.fs" => include_str!("std_extensions/fs.shiki.in"),
         "std.io" => include_str!("std_extensions/io.shiki.in"),
         "std.sync" => include_str!("../../shiki-cli/src/sync_extensions.shiki.in"),

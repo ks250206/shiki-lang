@@ -1,0 +1,185 @@
+whole gzip: end true 68628
+empty gzip: end true 0
+limit gzip: decompressed data exceeds limit | decompressed data exceeds limit
+cut gzip: invalid compressed data | invalid compressed data
+no end gzip: invalid compressed data | invalid compressed data
+nothing gzip: invalid compressed data | invalid compressed data
+garbage gzip: invalid compressed data | invalid compressed data
+trailing gzip: invalid compressed data | invalid compressed data
+twice gzip: end true 137256
+twice, limit gzip: decompressed data exceeds limit | decompressed data exceeds limit
+sum gzip: invalid compressed data | invalid compressed data
+gzip 0: Err("decompression limit out of range") | Err("decompression limit out of range")
+gzip -1: Err("invalid decompression limit") | Err("invalid decompression limit")
+Ok(68628)
+Ok(())
+Err("byte outside 0..255")
+Ok(())
+Err("stream closed")
+Err("stream closed")
+true
+drop gzip: Err("invalid compressed data") invalid compressed data
+flush gzip: Err("invalid compressed data") invalid compressed data
+Err("compressed stream closed before finish")
+close gzip: Err("invalid compressed data") invalid compressed data
+whole zstd: end true 68628
+empty zstd: end true 0
+limit zstd: decompressed data exceeds limit | decompressed data exceeds limit
+cut zstd: invalid compressed data | invalid compressed data
+no end zstd: invalid compressed data | invalid compressed data
+nothing zstd: invalid compressed data | invalid compressed data
+garbage zstd: invalid compressed data | invalid compressed data
+trailing zstd: trailing compressed data | trailing compressed data
+twice zstd: trailing compressed data | trailing compressed data
+twice, limit zstd: trailing compressed data | trailing compressed data
+sum zstd: invalid compressed data true 68628
+zstd 0: Err("decompression limit out of range") | Err("decompression limit out of range")
+zstd -1: Err("invalid decompression limit") | Err("invalid decompression limit")
+Ok(68628)
+Ok(())
+Err("byte outside 0..255")
+Ok(())
+Err("stream closed")
+Err("stream closed")
+true
+drop zstd: Err("invalid compressed data") invalid compressed data
+flush zstd: Err("invalid compressed data") invalid compressed data
+Err("compressed stream closed before finish")
+close zstd: Err("invalid compressed data") invalid compressed data
+whole zlib: end true 68628
+empty zlib: end true 0
+limit zlib: decompressed data exceeds limit | decompressed data exceeds limit
+cut zlib: invalid compressed data | invalid compressed data
+no end zlib: invalid compressed data | invalid compressed data
+nothing zlib: invalid compressed data | invalid compressed data
+garbage zlib: invalid compressed data | invalid compressed data
+trailing zlib: end true 68628
+twice zlib: end true 68628
+twice, limit zlib: end true 68628
+sum zlib: invalid compressed data | invalid compressed data
+zlib 0: Err("decompression limit out of range") | Err("decompression limit out of range")
+zlib -1: Err("invalid decompression limit") | Err("invalid decompression limit")
+Ok(68628)
+Ok(())
+Err("byte outside 0..255")
+Ok(())
+Err("stream closed")
+Err("stream closed")
+true
+drop zlib: Err("invalid compressed data") invalid compressed data
+flush zlib: Err("invalid compressed data") invalid compressed data
+Err("compressed stream closed before finish")
+close zlib: Err("invalid compressed data") invalid compressed data
+whole deflate: end true 68628
+empty deflate: end true 0
+limit deflate: decompressed data exceeds limit | decompressed data exceeds limit
+cut deflate: invalid compressed data | invalid compressed data
+no end deflate: invalid compressed data | invalid compressed data
+nothing deflate: invalid compressed data | invalid compressed data
+garbage deflate: invalid compressed data | invalid compressed data
+trailing deflate: end true 68628
+twice deflate: end true 68628
+twice, limit deflate: end true 68628
+deflate 0: Err("decompression limit out of range") | Err("decompression limit out of range")
+deflate -1: Err("invalid decompression limit") | Err("invalid decompression limit")
+Ok(68628)
+Ok(())
+Err("byte outside 0..255")
+Ok(())
+Err("stream closed")
+Err("stream closed")
+true
+drop deflate: Err("invalid compressed data") invalid compressed data
+flush deflate: Err("invalid compressed data") invalid compressed data
+Err("compressed stream closed before finish")
+close deflate: Err("invalid compressed data") invalid compressed data
+Err("expected a stream from std.compress or std.archive")
+Ok(())
+<FileReader>
+<FileReader>
+Ok(Some("first"))
+Err("operation unavailable on a wrapped stream")
+Err("operation unavailable on a wrapped stream")
+Ok(Some([10]))
+Ok(Some([116, 104, 105]))
+Ok(Some("rd é"))
+Ok(Some("no newline"))
+Ok(None)
+Ok(())
+Err("stream closed")
+Ok(())
+Ok(())
+Err("stream closed")
+Err("stream closed")
+Err("stream closed")
+Err("invalid UTF-8 line")
+Err("stream closed")
+<Stdout>
+Err("compressed stream closed before finish")
+Ok(())
+18432 18874368 end
+18431 18873344 decompressed data exceeds limit
+Err("decompressed data exceeds limit")
+Ok(())
+Ok(["5 a.txt 63 420 0 63 end", "5 empty 0 420 0 0 end", "93 dir/éééééééé 4569 493 1700000000 4569 end"])
+Err("tar entry exceeds its declared size")
+Err("tar entry exceeds its declared size")
+Err("archive entry is no longer current")
+Err("unsafe archive entry segment: ../up")
+Err("unsafe archive entry path: /root")
+Err("unsafe archive entry segment: a//b")
+Err("unsafe archive entry path: a\0b")
+Err("unsafe archive entry path: c:x")
+Err("archive entry name must be 1..=4096 UTF-8 bytes")
+Ok(4569)
+Err("stream closed")
+true
+Err("tar entry is shorter than its declared size")
+Err("stream closed")
+Err("tar archive has no end marker")
+Err("truncated tar entry payload")
+Err("tar header checksum mismatch")
+Err("archive entry limit exceeded")
+Err("archive entry size limit exceeded")
+Err("archive total size limit exceeded")
+Err("invalid archive limits")
+Err("tar archive has no end marker")
+Err("unsafe archive entry segment: ../../etc/x") | Err("unsafe archive entry segment: ../../etc/x")
+Err("unsafe archive entry path: /etc/passwd") | Err("unsafe archive entry path: /etc/passwd")
+Err("unsafe archive entry segment: a/../b") | Err("unsafe archive entry segment: a/../b")
+true
+Ok(Some("line 0 of the sample"))
+Ok(Some("line 1 of the sample"))
+4569
+true
+true
+Err("invalid compressed data")
+Err("stream closed")
+Ok(())
+Ok(["a.txt 63 420 0 63 end", "empty 0 420 0 0 end", "dir/é.txt 45748 493 1700000000 45748 end"])
+Err("unsafe archive entry segment: ../up")
+Err("unsafe archive entry path: /root")
+Err("archive entry is no longer current")
+Ok(45748)
+Err("stream closed")
+true
+Ok(["a.txt 63 420 0 63 end", "empty 0 420 0 0 end", "dir/é.txt 45748 493 1700000000 45748 end"])
+Err("missing zip end-of-central-directory record")
+Err("archive entry limit exceeded")
+Err("archive entry size limit exceeded")
+Err("archive total size limit exceeded")
+0: Ok(["a.txt 63 420 0 0 open: invalid zip local file header signature", "empty 0 420 0 0 end", "dir/é.txt 45748 493 1700000000 45748 end"]) | Err("invalid zip local file header signature")
+1: Ok(["a.txt 63 420 0 0 open: zip local/central compression method mismatch", "empty 0 420 0 0 end", "dir/é.txt 45748 493 1700000000 45748 end"]) | Err("zip local/central compression method mismatch")
+2: Ok(["a.txt 63 420 0 0 open: zip local/central filename mismatch", "empty 0 420 0 0 end", "dir/é.txt 45748 493 1700000000 45748 end"]) | Err("zip local/central filename mismatch")
+3: Ok(["a.txt 63 420 0 0 invalid compressed data", "empty 0 420 0 0 end", "dir/é.txt 45748 493 1700000000 45748 end"]) | Err("invalid compressed data")
+4: Err("missing zip end-of-central-directory record") | Err("missing zip end-of-central-directory record")
+5: Err("missing zip end-of-central-directory record") | Err("missing zip end-of-central-directory record")
+Err("missing zip end-of-central-directory record") | Err("missing zip end-of-central-directory record")
+Err("unsafe archive entry segment: ../xx") | Err("unsafe archive entry segment: ../xx")
+Ok(2)
+Ok(Some("line 0 of the sample"))
+Ok(Some("line 0 of the sample"))
+Ok(Some("line 1 of the sample"))
+Ok(Some("line 1 of the sample"))
+Ok(Some([3, 4]))
+Ok(())

@@ -1,0 +1,521 @@
+
+// Streaming archives (ADR 0382). Entries pass through one bounded piece at a
+// time, so neither an archive nor an entry has to fit in memory. The checks
+// and messages are those of the functions above, and names longer than 100
+// bytes use the same PAX headers.
+
+// Every reader needs explicit limits. An archive that exceeds one fails before
+// the data of the entry is delivered. Directories do not count as entries.
+pub struct StreamLimits {
+  pub max_entries: Int,
+  pub max_entry_bytes: Int,
+  pub max_total_bytes: Int,
+}
+
+fn check_limits(limits: StreamLimits) -> Result[Unit, String] {
+  if limits.max_entries < 1 || limits.max_entries > 2147483647 || limits.max_entry_bytes < 0 || limits.max_total_bytes < 0 || limits.max_total_bytes > 4611686018427387904 {
+    return Err("invalid archive limits")
+  }
+  Ok(())
+}
+
+// What a writer has to know before the data of an entry.
+pub struct TarHeader {
+  pub name: String,
+  pub size: Int,
+  pub mode: Int,
+  pub mtime: Int,
+}
+
+// The mode and time of `entry`.
+pub fn tar_header(name: String, size: Int) -> TarHeader { TarHeader { name: name, size: size, mode: 420, mtime: 0 } }
+
+pub struct TarReader[R] {
+  stream: R,
+  limits: StreamLimits,
+  drain: Bool,
+}
+
+// `reader` ends after `size` bytes and stays valid until the next `tar_next`.
+pub struct TarEntry[R] {
+  pub name: String,
+  pub size: Int,
+  pub mode: Int,
+  pub mtime: Int,
+  pub reader: R,
+}
+
+pub async fn tar_reader[R: Reader](r: R, limits: StreamLimits) -> Result[TarReader[R], String] effects { Async } {
+  check_limits(limits)?
+  let stream = await Compress.open_reader(r, "archive", [])?
+  Ok(TarReader { stream: stream, limits: limits, drain: false })
+}
+
+// The archive inside gzip data. Its end also verifies the end of the gzip data.
+pub async fn tar_gz_reader[R: Reader](r: R, limits: StreamLimits) -> Result[TarReader[R], String] effects { Async } {
+  check_limits(limits)?
+  // Headers and padding, as in `from_tar_gz`, and the zeros after the end.
+  let raw = limits.max_total_bytes + limits.max_entries * 2560 + 65536
+  let unpacked = await Compress.open_reader(r, "gzip", [raw])?
+  let stream = await Compress.open_reader(unpacked, "archive", [])?
+  Ok(TarReader { stream: stream, limits: limits, drain: true })
+}
+
+// The next regular file, or None at the end marker of the archive. What was
+// not read of the entry before it is skipped. An archive that stops without
+// the marker was not finished and is an error, after which the reader is closed.
+pub async fn tar_next[R: Reader](t: TarReader[R]) -> Result[Option[TarEntry[R]], String] effects { Async } {
+  let state = await Compress.read_frame(t.stream, "begin", [])?
+  let result = await tar_step(t, if state.is_empty() { [0, 0, 0, 0] } else { state })
+  match result {
+    Ok(found) => Ok(found),
+    Err(e) => {
+      let _ = await Io.close(t.stream)
+      Err(e)
+    }
+  }
+}
+
+async fn tar_step[R: Reader](t: TarReader[R], state: Array[Int]) -> Result[Option[TarEntry[R]], String] effects { Async } {
+  let limits = t.limits
+  let mut count = state[0]
+  let mut total = state[1]
+  let mut meta_headers = state[2]
+  if state[3] == 1 {
+    let _ = await Compress.read_frame(t.stream, "end", state)?
+    return Ok(None)
+  }
+  let mut pax_path: Option[String] = None
+  let mut pax_size: Option[Int] = None
+  while true {
+    let hdr = await Compress.read_frame(t.stream, "take", [512])?
+    if hdr.is_empty() {
+      return Err("tar archive has no end marker")
+    }
+    if hdr.len() < 512 {
+      return Err("truncated tar header")
+    }
+    if is_zero_block(hdr, 0) {
+      if t.drain {
+        let _ = await Compress.read_frame(t.stream, "drain", [])?
+      }
+      let _ = await Compress.read_frame(t.stream, "end", [count, total, meta_headers, 1])?
+      return Ok(None)
+    }
+    let stored_sum = parse_octal(hdr, 148, 8)?
+    let mut calc_sum = 256
+    for i in 0..<512 {
+      if i < 148 || i >= 156 { calc_sum += hdr[i] }
+    }
+    if stored_sum != calc_sum {
+      return Err("tar header checksum mismatch")
+    }
+    let typeflag = hdr[156]
+    let hdr_size = parse_octal(hdr, 124, 12)?
+    let mode = parse_octal(hdr, 100, 8)?
+    let mtime = parse_octal(hdr, 136, 12)?
+
+    if typeflag == 120 || typeflag == 103 {
+      meta_headers += 1
+      if meta_headers > limits.max_entries * 4 + 16 {
+        return Err("too many tar metadata headers")
+      }
+      if hdr_size > 16384 {
+        return Err("PAX extended header exceeds 16 KiB limit")
+      }
+      let padded = (hdr_size + 511) / 512 * 512
+      let block = await Compress.read_frame(t.stream, "take", [padded])?
+      if block.len() < padded {
+        return Err("truncated PAX extended header")
+      }
+      let parsed = parse_pax_records(block.slice(0, hdr_size).ok_or("truncated PAX extended header")?)?
+      if typeflag == 120 {
+        if parsed.0.is_some() { pax_path = parsed.0 }
+        if parsed.1.is_some() { pax_size = parsed.1 }
+      }
+      continue
+    }
+
+    let name = match pax_path {
+      Some(p) => p,
+      None => {
+        let base = field_text(hdr, 0, 100)?
+        let is_ustar = hdr[257] == 117 && hdr[258] == 115 && hdr[259] == 116 && hdr[260] == 97 && hdr[261] == 114
+        let prefix = if is_ustar { field_text(hdr, 345, 155)? } else { "" }
+        if prefix.is_empty() { base } else { prefix + "/" + base }
+      }
+    }
+    let size = pax_size.unwrap_or(hdr_size)
+    pax_path = None
+    pax_size = None
+
+    if typeflag == 53 {
+      meta_headers += 1
+      if meta_headers > limits.max_entries * 4 + 16 {
+        return Err("too many tar directory/metadata headers")
+      }
+      validate_dir_path(name, 4096)?
+      if size != 0 {
+        return Err("tar directory entry must have zero size")
+      }
+      continue
+    }
+    if typeflag != 0 && typeflag != 48 {
+      return Err("unsupported tar entry type (only regular files, directories, and PAX headers are allowed)")
+    }
+    validate_path(name, 4096)?
+    if count >= limits.max_entries {
+      return Err("archive entry limit exceeded")
+    }
+    if size > limits.max_entry_bytes {
+      return Err("archive entry size limit exceeded")
+    }
+    total = total.checked_add(size).ok_or("archive size overflow")?
+    if total > limits.max_total_bytes {
+      return Err("archive total size limit exceeded")
+    }
+    let opened = await Compress.read_frame(t.stream, "open", [size, (512 - size % 512) % 512])?
+    let reader = await Compress.open_reader(t.stream, "entry", opened)?
+    let _ = await Compress.read_frame(t.stream, "end", [count + 1, total, meta_headers, 0])?
+    return Ok(Some(TarEntry { name: name, size: size, mode: mode, mtime: mtime, reader: reader }))
+  }
+  Ok(None)
+}
+
+pub struct TarWriter[W] {
+  stream: W,
+  inner: W,
+  gzip: Bool,
+}
+
+pub async fn tar_writer[W: Writer](w: W) -> Result[TarWriter[W], String] effects { Async } {
+  let stream = await Compress.open_writer(w, "archive", [])?
+  Ok(TarWriter { stream: stream, inner: w, gzip: false })
+}
+
+pub async fn tar_gz_writer[W: Writer](w: W) -> Result[TarWriter[W], String] effects { Async } {
+  let packed = await Compress.open_writer(w, "gzip", [])?
+  let stream = await Compress.open_writer(packed, "archive", [])?
+  Ok(TarWriter { stream: stream, inner: packed, gzip: true })
+}
+
+// End the entry before and fill its last block.
+async fn tar_end_entry[W: Writer](stream: W) -> Result[Unit, String] effects { Async } {
+  let _ = await Compress.write_frame(stream, "close", [])?
+  let at = await Compress.write_frame(stream, "written", [])?
+  let rest = at[0] % 512
+  if rest > 0 {
+    let _ = await Compress.write_frame(stream, "put", zeros(512 - rest))?
+  }
+  Ok(())
+}
+
+// Start an entry. The returned writer takes exactly `size` bytes and is valid
+// until the next entry. An unsafe name or a bad field changes nothing.
+pub async fn tar_create[W: Writer](t: TarWriter[W], h: TarHeader) -> Result[W, String] effects { Async } {
+  validate_path(h.name, 4096)?
+  let name = bytes.utf8(h.name)?
+  let mut blocks: Array[Int] = []
+  if name.len() > 100 {
+    let payload = pax_record("path", h.name)?
+    blocks = tar_header_raw(bytes.utf8("PaxHeader")?, payload.len(), 420, h.mtime, 120)?
+    blocks = blocks.concat(payload).concat(zeros((512 - payload.len() % 512) % 512))
+  }
+  let short_name = if name.len() <= 100 { name } else { bytes.utf8("pax-entry")? }
+  blocks = blocks.concat(tar_header_raw(short_name, h.size, h.mode, h.mtime, 48)?)
+  let _ = await Compress.write_frame(t.stream, "begin", [])?
+  await tar_end_entry(t.stream)?
+  let _ = await Compress.write_frame(t.stream, "put", blocks)?
+  let opened = await Compress.write_frame(t.stream, "exact", [h.size])?
+  let w = await Compress.open_writer(t.stream, "entry", opened)?
+  let _ = await Compress.write_frame(t.stream, "end", [])?
+  Ok(w)
+}
+
+// One entry whose data is in memory.
+pub async fn tar_add[W: Writer](t: TarWriter[W], e: Entry) -> Result[Unit, String] effects { Async } {
+  let w = await tar_create(t, TarHeader { name: e.name, size: e.data.len(), mode: e.mode, mtime: e.mtime })?
+  await Io.write(w, e.data)
+}
+
+// Write the end marker. Without it every streaming reader rejects the
+// archive. The writer given to `tar_writer` is flushed and stays open.
+pub async fn tar_finish[W: Writer](t: TarWriter[W]) -> Result[Unit, String] effects { Async } {
+  let _ = await Compress.write_frame(t.stream, "begin", [])?
+  await tar_end_entry(t.stream)?
+  let _ = await Compress.write_frame(t.stream, "put", zeros(1024))?
+  if t.gzip {
+    await Compress.finish(t.inner)?
+  } else {
+    let _ = await Compress.write_frame(t.stream, "flush", [])?
+  }
+  await Io.close(t.stream)
+}
+
+pub struct ZipHeader {
+  pub name: String,
+  pub mode: Int,
+  pub mtime: Int,
+}
+
+pub fn zip_header(name: String) -> ZipHeader { ZipHeader { name: name, mode: 420, mtime: 0 } }
+
+pub struct ZipWriter[W] {
+  stream: W,
+}
+
+pub async fn zip_writer[W: Writer](w: W) -> Result[ZipWriter[W], String] effects { Async } {
+  let stream = await Compress.open_writer(w, "archive", [])?
+  Ok(ZipWriter { stream: stream })
+}
+
+// End the entry before with its data descriptor and remember its directory
+// record. `state` holds the number of entries, then the offset, time, date,
+// mode and name bytes of that entry.
+async fn zip_end_entry[W: Writer](stream: W, state: Array[Int]) -> Result[Unit, String] effects { Async } {
+  let sums = await Compress.write_frame(stream, "close", [])?
+  if sums.is_empty() {
+    return Ok(())
+  }
+  if sums[1] >= 4294967295 || sums[2] >= 4294967295 {
+    let _ = await Io.close(stream)
+    return Err("ZIP64 entries are unsupported")
+  }
+  let mut sizes: Array[Int] = []
+  for sum in sums { sizes = push_u32_le(sizes, sum) }
+  let _ = await Compress.write_frame(stream, "put", [80, 75, 7, 8].concat(sizes))?
+  let name = state.slice(5, state.len()).unwrap_or([])
+  let mut cd: Array[Int] = [80, 75, 1, 2]
+  cd = push_u16_le(cd, 788) // version made by: Unix, 2.0
+  cd = push_u16_le(cd, 20)
+  cd = push_u16_le(cd, 2056)
+  cd = push_u16_le(cd, 8)
+  cd = push_u16_le(cd, state[2])
+  cd = push_u16_le(cd, state[3])
+  cd = cd.concat(sizes)
+  cd = push_u16_le(cd, name.len())
+  // No extra field, comment, disk number or internal attributes.
+  cd = push_u32_le(push_u32_le(cd, 0), 0)
+  cd = push_u32_le(cd, (32768 | (state[4] & 511)) << 16)
+  cd = push_u32_le(cd, state[1])
+  let _ = await Compress.write_frame(stream, "note", cd.concat(name))?
+  Ok(())
+}
+
+// Start an entry of any size below 4 GiB. Its data is deflated, and its sizes
+// and CRC-32 follow it in a data descriptor. The returned writer is valid
+// until the next entry. An unsafe name changes nothing.
+pub async fn zip_create[W: Writer](z: ZipWriter[W], h: ZipHeader) -> Result[W, String] effects { Async } {
+  validate_path(h.name, 4096)?
+  let name = bytes.utf8(h.name)?
+  let state = await Compress.write_frame(z.stream, "begin", [])?
+  let count = if state.is_empty() { 0 } else { state[0] }
+  if count >= 65534 {
+    let _ = await Compress.write_frame(z.stream, "end", state)?
+    return Err("too many archive entries")
+  }
+  await zip_end_entry(z.stream, state)?
+  let at = (await Compress.write_frame(z.stream, "written", [])?)[0]
+  if at >= 4294967295 {
+    let _ = await Io.close(z.stream)
+    return Err("ZIP64 archives are unsupported")
+  }
+  let (dos_time, dos_date) = unix_to_dos_datetime(h.mtime)
+  let mut lh: Array[Int] = [80, 75, 3, 4]
+  lh = push_u16_le(lh, 20)
+  // UTF-8 name (bit 11), sizes and CRC-32 in a data descriptor (bit 3).
+  lh = push_u16_le(lh, 2056)
+  lh = push_u16_le(lh, 8)
+  lh = push_u16_le(lh, dos_time)
+  lh = push_u16_le(lh, dos_date)
+  lh = push_u32_le(push_u32_le(push_u32_le(lh, 0), 0), 0)
+  lh = push_u32_le(lh, name.len()) // and no extra field
+  let _ = await Compress.write_frame(z.stream, "put", lh.concat(name))?
+  let opened = await Compress.write_frame(z.stream, "deflate", [])?
+  let w = await Compress.open_writer(z.stream, "entry", opened)?
+  let _ = await Compress.write_frame(z.stream, "end", [count + 1, at, dos_time, dos_date, h.mode].concat(name))?
+  Ok(w)
+}
+
+// One entry whose data is in memory.
+pub async fn zip_add[W: Writer](z: ZipWriter[W], e: Entry) -> Result[Unit, String] effects { Async } {
+  let w = await zip_create(z, ZipHeader { name: e.name, mode: e.mode, mtime: e.mtime })?
+  await Io.write(w, e.data)
+}
+
+// Write the central directory. Without it every reader rejects the archive.
+// The writer given to `zip_writer` is flushed and stays open.
+pub async fn zip_finish[W: Writer](z: ZipWriter[W]) -> Result[Unit, String] effects { Async } {
+  let state = await Compress.write_frame(z.stream, "begin", [])?
+  await zip_end_entry(z.stream, state)?
+  let count = if state.is_empty() { 0 } else { state[0] }
+  let at = (await Compress.write_frame(z.stream, "written", [])?)[0]
+  let size = (await Compress.write_frame(z.stream, "directory", [])?)[0]
+  if at >= 4294967295 || size >= 4294967295 {
+    let _ = await Io.close(z.stream)
+    return Err("ZIP64 archives are unsupported")
+  }
+  let mut eocd: Array[Int] = [80, 75, 5, 6, 0, 0, 0, 0]
+  eocd = push_u16_le(push_u16_le(eocd, count), count)
+  eocd = push_u16_le(push_u32_le(push_u32_le(eocd, size), at), 0)
+  let _ = await Compress.write_frame(z.stream, "put", eocd)?
+  let _ = await Compress.write_frame(z.stream, "flush", [])?
+  await Io.close(z.stream)
+}
+
+// A regular file of a zip archive, as its central directory describes it.
+pub struct ZipEntry {
+  pub name: String,
+  pub size: Int,
+  pub mode: Int,
+  pub mtime: Int,
+  offset: Int,
+  packed: Int,
+  method: Int,
+  crc: Int,
+}
+
+pub struct ZipReader {
+  pub entries: Array[ZipEntry],
+  file: FileReader,
+  end: Int,
+}
+
+// The bytes of a part of the file, which has to be complete.
+async fn read_part[R: Reader](r: R, n: Int, message: String) -> Result[Array[Int], String] effects { Async } {
+  let mut out: Array[Int] = []
+  while out.len() < n {
+    match await Io.read(r, (n - out.len()).min(65536))? {
+      Some(data) => { out = out.concat(data) }
+      None => return Err(message),
+    }
+  }
+  Ok(out)
+}
+
+// Read the central directory at the end of the file. Memory grows with the
+// names of the directory, not with the archive or its entries. The limits
+// apply to the sizes that the directory declares, and an entry never delivers
+// more than that. Neither this nor `zip_open` moves the position of the file.
+pub async fn zip_reader(file: FileReader, limits: StreamLimits) -> Result[ZipReader, String] effects { Async, FileSystem } {
+  check_limits(limits)?
+  let position = await Fs.position(file)?
+  let n = await Fs.seek(file, "end", 0)?
+  let _ = await Fs.seek(file, "start", position)?
+  if n < 22 {
+    return Err("invalid zip archive length")
+  }
+  let tail_len = n.min(65557)
+  let base = n - tail_len
+  let tail = await read_part(await Compress.open_reader(file, "range", [base, tail_len])?, tail_len, "missing zip end-of-central-directory record")?
+  let mut at = -1
+  let mut scan = tail_len - 22
+  while scan >= 0 {
+    if tail[scan] == 80 && tail[scan + 1] == 75 && tail[scan + 2] == 5 && tail[scan + 3] == 6 && scan + 22 + read_u16_le(tail, scan + 20) == tail_len {
+      at = scan
+      break
+    }
+    scan -= 1
+  }
+  if at < 0 {
+    return Err("missing zip end-of-central-directory record")
+  }
+  let total_entries = read_u16_le(tail, at + 10)
+  let cd_size = read_u32_le(tail, at + 12)
+  let cd_offset = read_u32_le(tail, at + 16)
+  if read_u32_le(tail, at + 4) != 0 || read_u16_le(tail, at + 8) != total_entries {
+    return Err("multi-disk zip archives are unsupported")
+  }
+  if total_entries > limits.max_entries * 4 + 64 {
+    return Err("archive entry limit exceeded")
+  }
+  if cd_offset + cd_size > base + at {
+    return Err("corrupt zip central directory bounds")
+  }
+
+  let directory = await Compress.open_reader(file, "range", [cd_offset, cd_size])?
+  let mut entries: Deque[ZipEntry] = Deque.new()
+  let mut total = 0
+  for _ in 0..<total_entries {
+    let cd = await read_part(directory, 46, "truncated zip central directory header")?
+    if cd[0] != 80 || cd[1] != 75 || cd[2] != 1 || cd[3] != 2 {
+      return Err("invalid zip central directory signature")
+    }
+    let packed = read_u32_le(cd, 20)
+    let size = read_u32_le(cd, 24)
+    let offset = read_u32_le(cd, 42)
+    if (cd[8] & 1) != 0 {
+      return Err("encrypted zip entries are unsupported")
+    }
+    if packed == 4294967295 || size == 4294967295 || offset == 4294967295 {
+      return Err("ZIP64 entries are unsupported")
+    }
+    let name_len = read_u16_le(cd, 28)
+    let rest_len = read_u16_le(cd, 30) + read_u16_le(cd, 32)
+    let rest = await read_part(directory, name_len + rest_len, "truncated zip central directory entry")?
+    let name = bytes.from_utf8(rest.slice(0, name_len).ok_or("invalid zip entry name")?)?
+    if name.ends_with("/") {
+      validate_dir_path(name, 4096)?
+      if size != 0 {
+        return Err("zip directory entry must have zero size")
+      }
+      continue
+    }
+    // Unix entries other than regular files, such as symbolic links.
+    let unix_mode = if cd[5] == 3 { read_u16_le(cd, 40) } else { 0 }
+    let kind = unix_mode & 61440
+    if kind != 0 && kind != 32768 {
+      return Err("unsupported zip entry file type (only regular files and directories are allowed)")
+    }
+    validate_path(name, 4096)?
+    if entries.len() >= limits.max_entries {
+      return Err("archive entry limit exceeded")
+    }
+    if size > limits.max_entry_bytes {
+      return Err("archive entry size limit exceeded")
+    }
+    total += size
+    if total > limits.max_total_bytes {
+      return Err("archive total size limit exceeded")
+    }
+    let mode = if (unix_mode & 511) != 0 { unix_mode & 511 } else { 420 }
+    let mtime = dos_to_unix_datetime(read_u16_le(cd, 12), read_u16_le(cd, 14))
+    entries = entries.push_back(ZipEntry { name: name, size: size, mode: mode, mtime: mtime, offset: offset, packed: packed, method: read_u16_le(cd, 10), crc: read_u32_le(cd, 16) })
+  }
+  Ok(ZipReader { entries: entries.iter().collect(), file: file, end: cd_offset })
+}
+
+// A reader of one entry. Several can be open at the same time and need no
+// order. Its last read fails if the size or CRC-32 is wrong.
+pub async fn zip_open(z: ZipReader, e: ZipEntry) -> Result[FileReader, String] effects { Async, FileSystem } {
+  if e.offset + 30 > z.end {
+    return Err("truncated zip local file header")
+  }
+  let header = await Compress.open_reader(z.file, "range", [e.offset, z.end - e.offset])?
+  let lh = await read_part(header, 30, "truncated zip local file header")?
+  if lh[0] != 80 || lh[1] != 75 || lh[2] != 3 || lh[3] != 4 {
+    return Err("invalid zip local file header signature")
+  }
+  let name_len = read_u16_le(lh, 26)
+  let name = await read_part(header, name_len, "truncated zip local file header name")?
+  if name != bytes.utf8(e.name)? {
+    return Err("zip local/central filename mismatch")
+  }
+  if read_u16_le(lh, 8) != e.method {
+    return Err("zip local/central compression method mismatch")
+  }
+  if (lh[6] & 8) == 0 && (read_u32_le(lh, 14) != e.crc || read_u32_le(lh, 18) != e.packed || read_u32_le(lh, 22) != e.size) {
+    return Err("zip local/central header metadata mismatch")
+  }
+  let start = e.offset + 30 + name_len + read_u16_le(lh, 28)
+  if start + e.packed > z.end {
+    return Err("truncated zip entry payload")
+  }
+  if e.method == 0 && e.packed != e.size {
+    return Err("stored zip entry size mismatch")
+  }
+  if e.method != 0 && e.method != 8 {
+    return Err("unsupported zip compression method: " + e.method.to_string())
+  }
+  await Compress.open_reader(z.file, "zip", [start, e.packed, e.method, e.crc, e.size])
+}

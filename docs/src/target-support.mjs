@@ -121,6 +121,13 @@ function cargoFeatureModule(feat, extra = {}) {
   }
 }
 
+/** std.compress and std.archive: the streaming functions (ADR 0382) need the interpreter, bundled or not, or Native Core. */
+const STREAMS = {
+  native: full('完全対応（ストリームは --pipeline core。--pipeline legacy ではファイルを使うプログラムのみ・同梱: binary, compress）', 'Full support (streams with --pipeline core, or with --pipeline legacy in programs that use files; bundled: binary, compress)'),
+  wasm: partial('一部対応（一括処理のみ。gzip_reader などのストリームは未実装。WASI P1・同梱: binary, compress）', 'Partial (buffered functions only, no streams such as gzip_reader; WASI P1; bundled: binary, compress)'),
+  playground: partial('一部対応（一括処理のみ。ストリームは未実装）', 'Partial (buffered functions only, no streams)'),
+}
+
 /** Scientific/data module combining in-memory codecs (Cargo compress/sciformat + files) with file helpers. */
 function sciFormatModule(feat = 'compress, files', extra = {}) {
   return {
@@ -254,10 +261,12 @@ const MODULE_OVERRIDES = {
     js: no('未対応（Uuid.* 組み込みは JS ターゲット未実装）', 'Unsupported (Uuid.* builtins are not lowered to JS)'),
   }),
   compress: cargoFeatureModule('binary, compress', {
+    ...STREAMS,
     js: no('未対応（Compress.* 組み込みは JS ターゲット未実装）', 'Unsupported (Compress.* builtins are not lowered to JS)'),
   }),
   archive: cargoFeatureModule('binary, compress', {
-    js: partial('一部対応（非圧縮 tar は動作。tar.gz の Compress.* は JS 未実装）', 'Partial (uncompressed tar works; tar.gz Compress.* builtins unsupported on JS)'),
+    ...STREAMS,
+    js: partial('一部対応（一括処理の非圧縮 tar は動作。tar.gz の Compress.* とストリームは JS 未実装）', 'Partial (buffered uncompressed tar works; tar.gz Compress.* builtins and streams are unsupported on JS)'),
   }),
   regex: cargoFeatureModule('pattern'),
   exact: cargoFeatureModule('exact'),

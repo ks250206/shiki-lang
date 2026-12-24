@@ -172,6 +172,8 @@ mod stdlib_tier2;
 mod stdlib_tier3;
 #[path = "stiff.rs"]
 mod stiff;
+#[path = "streaming_compression.rs"]
+mod streaming_compression;
 #[path = "struct_defaults.rs"]
 mod struct_defaults;
 #[path = "system.rs"]

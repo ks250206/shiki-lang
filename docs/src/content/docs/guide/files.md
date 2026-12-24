@@ -321,6 +321,95 @@ Ok("the longest line")
 - `Reader` と `Writer` を利用者の型に実装することはできません（`SHK-T007`）。
 - `longest` のように `Reader` / `Writer` 制約を持つ総称関数は、直接呼び出します。コールバックとして値で渡すと、ハンドルの効果を関数型に書けないため `SHK-E001` になります。渡したい場合は `async fn line(r: FileReader) -> Result[Option[String], String] effects { Async, FileSystem }` のように、ハンドルの型と効果を宣言した関数で包んでください。
 
+## 圧縮しながら読み書きする
+
+`std.compress` は、`Reader` や `Writer` を、展開しながら読む Reader や圧縮しながら書く Writer で包みます。結果の型は中のハンドルと同じです。そのため `Io` の操作と `std.io` の関数をすべて使え、必要な効果も変わりません。メモリ使用量はデータの大きさによりません。
+
+```shiki title="compressed.shiki"
+import std.compress
+import std.io
+
+async fn export(path: String, rows: Int) -> Result[Unit, String] effects { Async, FileSystem } {
+  let file = await Fs.create_writer(path)?
+  defer { let _ = await Io.close(file) }
+  let w = await compress.gzip_writer(file)?
+  for i in 0..<rows { await io.write_line(w, i.to_string())? }
+  await compress.finish(w)
+}
+
+async fn total(path: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(file) }
+  let r = await compress.gzip_reader(file, 64 * 1024 * 1024)?
+  let mut sum = 0
+  while let Some(line) = await io.read_line(r)? { sum += line.to_int().ok_or("not a number")? }
+  Ok(sum)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await export("rows.gz", 1000))
+  println(await total("rows.gz"))
+}
+```
+
+| 関数 | 動作 |
+| --- | --- |
+| `gzip_reader(r, max_total_bytes)`・`zstd_reader`・`zlib_reader`・`deflate_reader` | 展開したデータを読む。上限は必須で、`gzip_decompress_limit` の 16 MiB を超えてもよい |
+| `gzip_writer(w)`・`zstd_writer`・`zlib_writer`・`deflate_writer` | 書いたデータを圧縮する |
+| `finish(w)` | 圧縮データの終わりを書き、中の Writer を flush する。中の Writer は開いたまま残る |
+
+- **すべて書き終えたら `finish` を呼びます。** その前に破棄・キャンセル・クローズした Writer は未完成のデータを残し、どの Reader もそれを拒否します。`Io.close` は `Err("compressed stream closed before finish")` を返します。
+- **データが最後まで正しいと分かるのは、読み取りが `None` を返したときだけです。** 途中で切れた入力や壊れた入力では、その手前の正しいバイトを返した後に `Err("invalid compressed data")` になります。終わりに達する前の結果を確定させないでください。
+- 上限を超えるデータは、上限までのバイトを返した後に `Err("decompressed data exceeds limit")` になります。
+- 連結した gzip は 1 つのデータとして読みます。終わりの後の余分なバイトは、gzip と zstd では拒否し、zlib と deflate では無視します。一括で展開する関数と同じです。
+- gzip と zstd は、終わりの後に続きがあるかを確かめます。開いたままのソケットから読むときは、最後の行を読んだところで止めて Reader を閉じてください。
+- `Io.flush` までに書いたバイトは相手側で読めます。ただし zstd の展開は、終わりまで最大 128 KiB を保留します。
+- 包んだ側の `Io.close` は中のハンドルを閉じません。中のハンドルも閉じてください。
+
+## 大きなアーカイブを読み書きする
+
+`std.archive` は tar と zip を 1 エントリずつ読み書きします。次のプログラムは `.tar.gz` を展開します。
+
+```shiki title="unpack.shiki"
+import std.archive
+import std.io
+
+async fn unpack(path: String, dir: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(file) }
+  let limits = archive.StreamLimits { max_entries: 100, max_entry_bytes: 64 * 1024 * 1024, max_total_bytes: 256 * 1024 * 1024 }
+  let t = await archive.tar_gz_reader(file, limits)?
+  let mut n = 0
+  while let Some(e) = await archive.tar_next(t)? {
+    let out = await Fs.create_writer(dir + "/" + e.name.replace("/", "_"))?
+    await io.copy(e.reader, out, e.size.max(1))?
+    await Io.close(out)?
+    n += 1
+  }
+  Ok(n)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await unpack("backup.tar.gz", "restored"))
+}
+```
+
+| 目的 | 関数 |
+| --- | --- |
+| tar を読む | `tar_reader(r, limits)` または `tar_gz_reader(r, limits)` の後、`None` になるまで `tar_next(t)` |
+| tar を書く | `tar_writer(w)` または `tar_gz_writer(w)` の後、`tar_create(t, archive.tar_header(name, size))` か `tar_add(t, entry)`、最後に `tar_finish(t)` |
+| zip を読む | `zip_reader(file, limits)` の後、`z.entries` の要素を `zip_open(z, e)` で開く。順序は自由 |
+| zip を書く | `zip_writer(w)` の後、`zip_create(z, archive.zip_header(name))` か `zip_add(z, entry)`、最後に `zip_finish(z)` |
+
+- 3 つの上限はすべて必須です。上限を超えるアーカイブと、`..`・先頭の `/`・`\`・`:`・NUL を含むパスは、そのエントリのデータを読む前にエラーになります。
+- エントリの Reader と Writer は、次のエントリに進むまで有効です。`tar_next` は読み残したデータを飛ばします。
+- tar の Writer には、宣言した大きさちょうどのデータを書きます。zip の Writer に大きさの指定は要りません。
+- 終わりのないアーカイブはエラーです。`finish` しなかった Writer が残したものも同じです。
+- エントリの一覧はファイルの末尾にあるため、`zip_reader` には `FileReader` が必要です。Reader の位置は変わりません。
+- ZIP64・暗号化・リンクなどの特殊なファイルには対応していません。
+
+ストリームで使えるのは、インタプリタと Native Core（`--target native --pipeline core`）です。ファイルを使うプログラムなら、インタプリタを同梱するビルド（`--pipeline legacy`、またはそこへ切り替わった `auto`）でも使えます。WebAssembly・JavaScript・ブラウザでは `SHK-B001` になります。両モジュールの一括処理の関数は、これまでどおり使えます。設計は [ADR 0382](https://github.com/ks250206/shiki-lang/blob/main/specification/0382-streaming-compress-and-archive.md) を参照してください。
+
 ## パターンでファイルを探す
 
 `std.fs` の `fs.glob(pattern)` は、ファイルのルートからの相対パターンに一致するパスを昇順で返します。`*` と `?` は 1 つの要素の中で、`**` は 0 個以上のディレクトリにわたって一致します。`{a,b}` はいずれかの候補に展開され、入れ子や `/` を含む候補も使えます。

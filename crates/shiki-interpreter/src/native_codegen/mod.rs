@@ -284,6 +284,11 @@ pub const USER_HOST: &[&str] = &[
     "Fs.create_temp_dir",
     "Fs.create_temp_file",
     "Fs.remove_temp",
+    "Compress.open_reader",
+    "Compress.open_writer",
+    "Compress.finish",
+    "Compress.read_frame",
+    "Compress.write_frame",
     "Io.stdin",
     "Io.stdout",
     "Io.stderr",
@@ -402,6 +407,11 @@ pub fn uses_process(core: &ir::Program<ir::core::Function>) -> bool {
     })
 }
 
+/// Whether the runtime must include wrapped streams and their codecs.
+pub fn uses_streams(core: &ir::Program<ir::core::Function>) -> bool {
+    performs(core, crate::sync_api::stream_operation)
+}
+
 fn performs(core: &ir::Program<ir::core::Function>, mut wanted: impl FnMut(&str) -> bool) -> bool {
     core.functions
         .iter()
@@ -486,6 +496,21 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
         "Io.write" | "Fs.write_text" | "Fs.write_bytes" | "Fs.replace_text"
         | "Fs.replace_bytes" | "Fs.append_text" | "Fs.rename" => (2, *ok == IrTy::Unit),
         "Cli.progress" => (3, *ok == IrTy::Unit),
+        // The result is the type of the handle inside.
+        "Compress.open_reader" => (
+            3,
+            ["FileReader", "ByteBuffer", "Stdin", "TcpStream"]
+                .into_iter()
+                .any(handle),
+        ),
+        "Compress.open_writer" => (
+            3,
+            ["FileWriter", "ByteBuffer", "Stdout", "Stderr", "TcpStream"]
+                .into_iter()
+                .any(handle),
+        ),
+        "Compress.finish" => (1, *ok == IrTy::Unit),
+        "Compress.read_frame" | "Compress.write_frame" => (3, bytes(ok)),
         "Fs.open_reader" => (1, handle("FileReader")),
         "Fs.create_writer" | "Fs.append_writer" => (1, handle("FileWriter")),
         "Fs.lines" => (1, handle("FileLines")),

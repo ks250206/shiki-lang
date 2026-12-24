@@ -355,6 +355,12 @@ static int message_measure(Counts *counts, Slot value, Message *m) {
             continue;
         }
 #endif
+#ifdef SHIKI_STREAMS
+        if (v.kind == RECORD && v.owner && stream_owned(v.owner)) {
+            bytes += 8;
+            continue;
+        }
+#endif
         if (wrapped) n = 1;
         else if (v.kind == TEXT || v.kind == BYTE_ARRAY || v.kind == OCTETS) bytes += v.u.len;
         else if (v.kind == TENSOR) bytes += v.u.len * 8;

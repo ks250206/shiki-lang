@@ -46,3 +46,13 @@ async fn file_seek(reader: FileReader, origin: String, offset: Int) -> Result[In
 async fn file_position(reader: FileReader) -> Result[Int, String] effects { Async, FileSystem } { Err("unavailable file operation") }
 
 async fn file_write_at(path: String, offset: Int, data: Array[Int]) -> Result[Unit, String] effects { Async, FileSystem } { Err("unavailable file operation") }
+
+async fn stream_open_reader[R: Reader](reader: R, kind: String, params: Array[Int]) -> Result[R, String] effects { Async } { Err("unavailable stream operation") }
+
+async fn stream_open_writer[W: Writer](writer: W, kind: String, params: Array[Int]) -> Result[W, String] effects { Async } { Err("unavailable stream operation") }
+
+async fn stream_finish[W: Writer](writer: W) -> Result[Unit, String] effects { Async } { Err("unavailable stream operation") }
+
+async fn stream_read_frame[R: Reader](reader: R, action: String, args: Array[Int]) -> Result[Array[Int], String] effects { Async } { Err("unavailable stream operation") }
+
+async fn stream_write_frame[W: Writer](writer: W, action: String, args: Array[Int]) -> Result[Array[Int], String] effects { Async } { Err("unavailable stream operation") }
