@@ -69,13 +69,37 @@ Browse the [standard library reference](https://ks250206.github.io/shiki-lang/re
 
 ## Try Shiki
 
-For everyday use, download the prebuilt Stage 2 CLI archive for Linux x86-64, macOS (Apple Silicon), or Windows x64 from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or the [download and verification guide](https://ks250206.github.io/shiki-lang/guide/rc/)), extract it, and run:
+For everyday use, install the prebuilt Stage 2 CLI for Linux x86-64, macOS (Apple Silicon), or Windows x64 without `sudo` or Administrator privileges. Both official installers verify the archive's SHA-256 checksum against `SHA256SUMS.txt` before extracting and perform an atomic swap into the user-local directory:
 
 ~~~sh
-./shiki --version --verbose
-./shiki doctor
-./shiki run examples/hello.shiki
-./shiki test examples/factorial.shiki
+# Linux (x86-64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+
+# Pin a specific release and verify GitHub Artifact Attestation (requires `gh`)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version v0.10.0 --verify-attestation
+~~~
+
+~~~powershell
+# Windows (x64, PowerShell)
+irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+~~~
+
+In GitHub Actions (Linux, macOS, and Windows), use the official `setup-shiki` composite action (`ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0`):
+
+~~~yaml
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+  with:
+    version: v0.10.0
+    verify-attestation: 'true'
+~~~
+
+You can also download release archives manually from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or the [download and verification guide](https://ks250206.github.io/shiki-lang/guide/rc/)). Once installed, run:
+
+~~~sh
+shiki --version --verbose
+shiki doctor
+shiki run examples/hello.shiki
+shiki test examples/factorial.shiki
 ~~~
 
 The first example prints `Hello, Shiki!`. The factorial example prints `3628800` and contains a separate `@test` function.

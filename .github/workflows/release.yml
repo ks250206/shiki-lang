@@ -43,6 +43,7 @@ jobs:
           python3 -B scripts/test_candidate.py
           python3 -B scripts/test_cleanroom_e2e.py
           python3 -B scripts/test_ci_workflow.py
+          python3 -B scripts/test_installers.py
           python3 scripts/check_stage0_freeze.py
 
   wasi-artifacts:

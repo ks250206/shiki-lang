@@ -43,6 +43,7 @@ jobs:
           fi
       - run: python3 -B scripts/test_ci_scope.py
       - run: python3 -B scripts/test_ci_workflow.py
+      - run: python3 -B scripts/test_installers.py
       - run: python3 -B scripts/test_pre_ci.py
       - run: python3 -B scripts/test_selfhost_bootstrap.py
       - run: python3 -B scripts/test_stage2_native.py

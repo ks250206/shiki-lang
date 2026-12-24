@@ -13,9 +13,63 @@ This guide walks through installing Shiki, creating a project, managing dependen
 
 <Steps>
 
-1. **Install the Shiki CLI (recommended: GitHub Releases archive)**
+1. **Install the Shiki CLI (recommended: official installer / `setup-shiki` / GitHub Releases)**
 
-   Download the prebuilt Stage 2 CLI archive for your OS from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or see [Try the development CLI](../rc/)), verify its SHA-256 and GitHub Artifact Attestation (`gh attestation verify`), extract it, add the extracted folder to `PATH`, and check:
+   The official installers (`install.sh` / `install.ps1`) require no `sudo` or Administrator privileges, verify the archive's SHA-256 digest against `SHA256SUMS.txt` before extracting (fail-closed), and atomically swap the bundle into a user-local directory.
+
+   <Tabs>
+     <TabItem label="Linux / macOS (install.sh)">
+       ```sh
+       # Install the latest release (default: ~/.local/share/shiki + ~/.local/bin/shiki)
+       curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+
+       # Pin a version, choose an install directory, and verify provenance attestation (`gh` required)
+       curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- \
+         --version v0.10.0 \
+         --dir "$HOME/.local/share/shiki" \
+         --verify-attestation
+       ```
+     </TabItem>
+     <TabItem label="Windows PowerShell (install.ps1)">
+       ```powershell
+       # Install the latest release (default: %LOCALAPPDATA%\Shiki, updates User PATH)
+       irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+
+       # Pin a version and verify provenance attestation (`gh` required)
+       $env:SHIKI_VERSION = "v0.10.0"
+       $env:SHIKI_VERIFY_ATTESTATION = "1"
+       irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+       ```
+     </TabItem>
+     <TabItem label="GitHub Actions (setup-shiki)">
+       Example workflow for downstream repositories (such as `shiki-ext` or application/library repos) installing Shiki across all 3 OSes:
+
+       ```yaml title=".github/workflows/ci.yml"
+       name: Shiki CI
+       on: [push, pull_request]
+       jobs:
+         test:
+           strategy:
+             matrix:
+               os: [ubuntu-24.04, macos-15, windows-2025]
+           runs-on: ${{ matrix.os }}
+           steps:
+             - uses: actions/checkout@v4
+             - uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+               with:
+                 version: v0.10.0
+                 verify-attestation: 'true'
+             - run: shiki fmt --check .
+             - run: shiki check
+             - run: shiki test
+       ```
+     </TabItem>
+     <TabItem label="Manual archive">
+       Download the prebuilt Stage 2 CLI archive for your OS from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or see [Try the development CLI](../rc/)), verify its SHA-256 and GitHub Artifact Attestation (`gh attestation verify`), extract it, and add the extracted folder to `PATH`.
+     </TabItem>
+   </Tabs>
+
+   Verify the installation:
 
    ```sh
    shiki --version --verbose

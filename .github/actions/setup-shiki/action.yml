@@ -1,0 +1,188 @@
+name: Setup Shiki
+description: Download, SHA-256 verify, and install the official Shiki CLI on Linux, macOS, and Windows.
+
+inputs:
+  version:
+    description: Release tag to install (e.g. v0.10.0) or latest
+    required: false
+    default: latest
+  token:
+    description: GitHub token for release downloads and optional attestation verification
+    required: false
+    default: ${{ github.token }}
+  verify-attestation:
+    description: Verify GitHub Artifact Attestation with gh before installing (fail-closed)
+    required: false
+    default: 'false'
+  cache:
+    description: Cache the verified Shiki installation when a concrete version is pinned
+    required: false
+    default: 'true'
+  base-url:
+    description: Optional override for the release base URL (for mirrors or local testing)
+    required: false
+    default: ''
+  repo:
+    description: GitHub repository in owner/name format
+    required: false
+    default: ks250206/shiki-lang
+
+outputs:
+  version:
+    description: Installed Shiki release tag (e.g. v0.10.0)
+    value: ${{ steps.install-posix.outputs.version || steps.install-windows.outputs.version }}
+  shiki-path:
+    description: Absolute path to the installed shiki executable
+    value: ${{ steps.install-posix.outputs.shiki-path || steps.install-windows.outputs.shiki-path }}
+  bin-dir:
+    description: Directory added to GITHUB_PATH containing the shiki executable
+    value: ${{ steps.install-posix.outputs.bin-dir || steps.install-windows.outputs.bin-dir }}
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      if: >-
+        inputs.cache == 'true'
+        && inputs.version != 'latest'
+        && inputs.verify-attestation != 'true'
+        && inputs.base-url == ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/shiki-install
+        key: setup-shiki-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-${{ inputs.version }}
+
+    - id: install-posix
+      name: Install Shiki CLI (Linux / macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        SHIKI_INPUT_VERSION: ${{ inputs.version }}
+        SHIKI_INPUT_TOKEN: ${{ inputs.token }}
+        SHIKI_INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        SHIKI_INPUT_BASE_URL: ${{ inputs.base-url }}
+        SHIKI_INPUT_REPO: ${{ inputs.repo }}
+        SHIKI_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        if [[ "$SHIKI_INPUT_VERIFY_ATTESTATION" != "true" && "$SHIKI_INPUT_VERIFY_ATTESTATION" != "false" ]]; then
+          echo "Invalid verify-attestation input: '$SHIKI_INPUT_VERIFY_ATTESTATION' (expected 'true' or 'false')" >&2
+          exit 1
+        fi
+
+        install_dir="$RUNNER_TEMP/shiki-install"
+        shiki_path="$install_dir/shiki"
+
+        if [[ "$SHIKI_CACHE_HIT" != "true" || ! -x "$shiki_path" ]]; then
+          args=(
+            --version "$SHIKI_INPUT_VERSION"
+            --dir "$install_dir"
+            --bin-dir "$install_dir"
+            --no-shim
+            --repo "$SHIKI_INPUT_REPO"
+          )
+          if [[ -n "$SHIKI_INPUT_BASE_URL" ]]; then
+            args+=(--base-url "$SHIKI_INPUT_BASE_URL")
+          fi
+          if [[ "$SHIKI_INPUT_VERIFY_ATTESTATION" == "true" ]]; then
+            args+=(--verify-attestation)
+          fi
+          GITHUB_TOKEN="$SHIKI_INPUT_TOKEN" GH_TOKEN="$SHIKI_INPUT_TOKEN" \
+            sh "$ACTION_PATH/../../../install.sh" "${args[@]}"
+        fi
+
+        test -x "$shiki_path"
+        echo "$install_dir" >> "$GITHUB_PATH"
+
+        ver_line="$("$shiki_path" --version)"
+        raw_ver="$(printf '%s\n' "$ver_line" | awk '{print $2}')"
+        if [[ -z "$raw_ver" ]]; then
+          echo "Unexpected shiki --version output: $ver_line" >&2
+          exit 1
+        fi
+
+        {
+          echo "version=v${raw_ver}"
+          echo "shiki-path=${shiki_path}"
+          echo "bin-dir=${install_dir}"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: install-windows
+      name: Install Shiki CLI (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        SHIKI_INPUT_VERSION: ${{ inputs.version }}
+        SHIKI_INPUT_TOKEN: ${{ inputs.token }}
+        SHIKI_INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        SHIKI_INPUT_BASE_URL: ${{ inputs.base-url }}
+        SHIKI_INPUT_REPO: ${{ inputs.repo }}
+        SHIKI_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+        if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -notin @('true', 'false')) {
+          throw "Invalid verify-attestation input: '$env:SHIKI_INPUT_VERIFY_ATTESTATION' (expected 'true' or 'false')"
+        }
+
+        $installDir = Join-Path $env:RUNNER_TEMP 'shiki-install'
+        $shikiPath = Join-Path $installDir 'shiki.exe'
+
+        if ($env:SHIKI_CACHE_HIT -ne 'true' -or -not (Test-Path -Path $shikiPath -PathType Leaf)) {
+          $installer = [System.IO.Path]::GetFullPath((Join-Path $env:ACTION_PATH '..\..\..\install.ps1'))
+          $installParams = @{
+            Version      = $env:SHIKI_INPUT_VERSION
+            InstallDir   = $installDir
+            Repo         = $env:SHIKI_INPUT_REPO
+            NoModifyPath = $true
+          }
+          if (-not [string]::IsNullOrEmpty($env:SHIKI_INPUT_TOKEN)) {
+            $installParams['Token'] = $env:SHIKI_INPUT_TOKEN
+            $env:GH_TOKEN = $env:SHIKI_INPUT_TOKEN
+            $env:GITHUB_TOKEN = $env:SHIKI_INPUT_TOKEN
+          }
+          if (-not [string]::IsNullOrEmpty($env:SHIKI_INPUT_BASE_URL)) {
+            $installParams['BaseUrl'] = $env:SHIKI_INPUT_BASE_URL
+          }
+          if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -eq 'true') {
+            $installParams['VerifyAttestation'] = $true
+          }
+          & $installer @installParams
+        }
+
+        if (-not (Test-Path -Path $shikiPath -PathType Leaf)) {
+          throw "Installed shiki.exe not found at $shikiPath"
+        }
+        Add-Content -Path $env:GITHUB_PATH -Value $installDir -Encoding UTF8
+
+        $verLine = (& $shikiPath --version).Trim()
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $parts = $verLine.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+        if ($parts.Length -lt 2) {
+          throw "Unexpected shiki --version output: $verLine"
+        }
+        $resolvedTag = "v$($parts[1])"
+
+        @(
+          "version=$resolvedTag"
+          "shiki-path=$shikiPath"
+          "bin-dir=$installDir"
+        ) | Add-Content -Path $env:GITHUB_OUTPUT -Encoding UTF8
+
+    - name: Verify Shiki CLI on PATH (Linux / macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        shiki --version --verbose
+
+    - name: Verify Shiki CLI on PATH (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+        shiki --version --verbose
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

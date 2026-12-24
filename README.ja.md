@@ -18,14 +18,38 @@ fn main() effects { Console } {
 }
 ~~~
 
-配布 ZIP を展開したディレクトリで次を実行できます（Windows では `./shiki` を `.\shiki.exe` に読み替えます）。
+公式インストーラーを使うと、`sudo` や管理者権限なしでユーザーローカルに Stage 2 組み込み済み CLI を導入できます（展開前に `SHA256SUMS.txt` で SHA-256 を検証し、一時ディレクトリからアトミックに入れ替えます）。
 
 ~~~sh
-./shiki --version --verbose
-./shiki doctor
-./shiki run examples/hello.shiki
-./shiki run examples/factorial.shiki
-./shiki test examples/factorial.shiki
+# Linux (x86-64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+
+# バージョン固定 + GitHub Artifact Attestation 検証（`gh` が必要）
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version v0.10.0 --verify-attestation
+~~~
+
+~~~powershell
+# Windows (x64, PowerShell)
+irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+~~~
+
+GitHub Actions（Linux・macOS・Windows）では公式の `setup-shiki` コンポジットアクションを利用できます。
+
+~~~yaml
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+  with:
+    version: v0.10.0
+    verify-attestation: 'true'
+~~~
+
+導入後（または配布 ZIP を展開したディレクトリで）次を実行できます（Windows で直接実行する場合は `./shiki` を `.\shiki.exe` に読み替えます）。
+
+~~~sh
+shiki --version --verbose
+shiki doctor
+shiki run examples/hello.shiki
+shiki run examples/factorial.shiki
+shiki test examples/factorial.shiki
 ~~~
 
 最初の例は `Hello, Shiki!`、次の例は `3628800` を表示します。最後の行は独立した `@test` 関数を実行します。

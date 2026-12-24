@@ -13,9 +13,63 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
 <Steps>
 
-1. **Shiki CLI をインストールする（推奨: GitHub Releases の配布アーカイブ）**
+1. **Shiki CLI をインストールする（推奨: 公式インストーラー / `setup-shiki` / GitHub Releases）**
 
-   [GitHub Releases](https://github.com/ks250206/shiki-lang/releases)（または [開発版 CLI を試す](../rc/)）から OS に合う配布 ZIP を入手し、SHA-256 と来歴証明（`gh attestation verify`）を検証して展開します。展開したディレクトリに PATH を通して次を実行してください。
+   公式インストーラー（`install.sh` / `install.ps1`）は `sudo` や管理者権限を必要とせず、展開前に `SHA256SUMS.txt` で SHA-256 を必須検証したうえでユーザーローカルのディレクトリへアトミックに導入します。
+
+   <Tabs>
+     <TabItem label="Linux / macOS (install.sh)">
+       ```sh
+       # 最新リリースを導入（既定: ~/.local/share/shiki + ~/.local/bin/shiki）
+       curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+
+       # 版の固定・インストール先指定・来歴証明検証（gh が必要）
+       curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- \
+         --version v0.10.0 \
+         --dir "$HOME/.local/share/shiki" \
+         --verify-attestation
+       ```
+     </TabItem>
+     <TabItem label="Windows PowerShell (install.ps1)">
+       ```powershell
+       # 最新リリースを導入（既定: %LOCALAPPDATA%\Shiki、ユーザー PATH を自動更新）
+       irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+
+       # 版の固定・PATH 変更なし・来歴証明検証（gh が必要）
+       $env:SHIKI_VERSION = "v0.10.0"
+       $env:SHIKI_VERIFY_ATTESTATION = "1"
+       irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+       ```
+     </TabItem>
+     <TabItem label="GitHub Actions (setup-shiki)">
+       外部リポジトリ（`shiki-ext` やアプリ/ライブラリのリポジトリ）の CI で 3 OS に Shiki CLI を導入するワークフロー例です。
+
+       ```yaml title=".github/workflows/ci.yml"
+       name: Shiki CI
+       on: [push, pull_request]
+       jobs:
+         test:
+           strategy:
+             matrix:
+               os: [ubuntu-24.04, macos-15, windows-2025]
+           runs-on: ${{ matrix.os }}
+           steps:
+             - uses: actions/checkout@v4
+             - uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+               with:
+                 version: v0.10.0
+                 verify-attestation: 'true'
+             - run: shiki fmt --check .
+             - run: shiki check
+             - run: shiki test
+       ```
+     </TabItem>
+     <TabItem label="手動ダウンロード">
+       [GitHub Releases](https://github.com/ks250206/shiki-lang/releases)（または [開発版 CLI を試す](../rc/)）から OS に合う配布 ZIP を入手し、SHA-256 と来歴証明（`gh attestation verify`）を検証して展開し、展開したディレクトリに PATH を通します。
+     </TabItem>
+   </Tabs>
+
+   導入後、次を実行して動作を確認してください。
 
    ```sh
    shiki --version --verbose

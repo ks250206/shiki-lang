@@ -615,6 +615,18 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertNotIn("wasmtime-v51.0.0", text, wf_name)
             self.assertIn("./.github/actions/install-wasmtime", text, wf_name)
 
+    def test_setup_shiki_composite_action_security_and_scope_wiring(self):
+        action = _load_yaml(ACTIONS_DIR / "setup-shiki" / "action.yml")
+        self.assertEqual(action["runs"]["using"], "composite")
+        sha_pin = re.compile(r"^[^/]+/[^@]+@[0-9a-f]{40}$")
+        for idx, step in enumerate(action["runs"]["steps"]):
+            uses = step.get("uses")
+            if uses and not uses.startswith("./"):
+                self.assertRegex(uses, sha_pin, f"setup-shiki step {idx}: unpinned action {uses!r}")
+            self.assertNotIn("${{", step.get("run", ""), f"setup-shiki step {idx} must pass inputs via env:")
+        scope_runs = "\n".join(s.get("run", "") for s in self.jobs["scope"]["steps"])
+        self.assertIn("scripts/test_installers.py", scope_runs)
+
     def test_wasm_perf_installs_wasmtime_before_historical_checkout(self):
         wf = _load_yaml(WORKFLOWS_DIR / "wasm-perf.yml")
         steps = wf["jobs"]["measure"]["steps"]

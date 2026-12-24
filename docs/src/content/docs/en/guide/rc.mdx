@@ -12,6 +12,22 @@ Download `0.9.0` from [GitHub Releases](https://github.com/ks250206/shiki-lang/r
 - **Tagged GitHub Releases (recommended)**: Published all-or-nothing only after all 3 OS builds, offline cleanroom checks, Linux glibc checks, and the VS Code VSIX package succeed from a protected `v*.*.*` tag (maintainers must configure a one-time GitHub repository ruleset protecting `v*.*.*` tags so `github.ref_protected == true` holds for release tags). Includes `SHA256SUMS.txt` and GitHub Artifact Attestations.
 - **Rolling GitHub Pages candidates**: Latest checked `main` snapshot built by `ci.yml`. Includes individual `.zip.sha256` files only — no immutable release tag or build-provenance attestation.
 
+## Official installers & GitHub Actions
+
+For tagged GitHub Releases, you can install without `sudo` or Administrator privileges using `install.sh` (Linux x86-64 / macOS arm64), `install.ps1` (Windows x64), or the `setup-shiki` composite action (`ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z`). Both installers verify SHA-256 against `SHA256SUMS.txt` before extraction and perform an atomic swap into a user-local directory (pass `--verify-attestation`, `-VerifyAttestation`, or `verify-attestation: 'true'` to also enforce `gh attestation verify`):
+
+```sh
+# Linux (x86-64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+```
+
+```powershell
+# Windows (x64, PowerShell)
+irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+```
+
+See [Project Setup & Complete Toolchain Guide](../getting-started/) for version pinning and a multi-OS `setup-shiki` workflow example.
+
 ## Verify downloads
 
 1. **Verify SHA-256 checksums (single-OS download supported)** — Save your OS archive and `SHA256SUMS.txt` (or its individual `.zip.sha256` file) in an empty directory. Because `SHA256SUMS.txt` lists all 3 OS ZIPs plus `shiki-lang.vsix`, filter the line for your downloaded file when you did not download every asset:
