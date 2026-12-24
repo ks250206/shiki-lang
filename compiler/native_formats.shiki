@@ -3163,7 +3163,6 @@ fn specialize_module(
   defs_map: Map[Int, Int],
   ops: Array[String],
 ) -> Option[drafts.Draft] {
-  let has_codec_text = text.contains("Json.") || text.contains("Toml.") || text.contains("Yaml.") || text.contains("Csv.")
   let mut codec_fns: Map[Int, (ast.Function, resolve.FnSig)] = Map.new()
   for f in md.program.functions {
     if has_codec_bound(f) {
@@ -3172,7 +3171,7 @@ fn specialize_module(
       }
     }
   }
-  if !has_codec_text && codec_fns.is_empty() {
+  if !has_codec_text(text) && codec_fns.is_empty() {
     return None
   }
   let src = lexer.source_of(text)

@@ -1242,7 +1242,7 @@ fn lost_groups(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
                 }
                 _ => None,
             };
-            if let Some(name) = pairs.and_then(&grouped) {
+            if let Some(name) = pairs.and_then(grouped) {
                 found.push(Finding {
                     anchor: name.span,
                     span: name.span,

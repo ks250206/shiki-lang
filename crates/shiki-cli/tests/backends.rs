@@ -217,13 +217,20 @@ fn differential_execution_shard(shard: usize, shards: usize) {
             } else {
                 assert_eq!(out.stdout, reference.stdout, "{target} {file}");
             }
-            if !(target == "wasm" && preemptive) {
-                assert_eq!(
-                    String::from_utf8_lossy(&out.stderr),
-                    String::from_utf8_lossy(&reference.stderr),
-                    "{target} {file}"
-                );
-            }
+            let actual_stderr = String::from_utf8_lossy(&out.stderr);
+            let actual_stderr = if target == "wasm" && preemptive {
+                actual_stderr
+                    .split_inclusive('\n')
+                    .filter(|line| !line.starts_with("warning[SHK-B007]:"))
+                    .collect::<String>()
+            } else {
+                actual_stderr.into_owned()
+            };
+            assert_eq!(
+                actual_stderr,
+                String::from_utf8_lossy(&reference.stderr),
+                "{target} {file}"
+            );
         }
     };
     if shard == 0 {
