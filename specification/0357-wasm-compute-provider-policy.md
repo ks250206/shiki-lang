@@ -205,14 +205,19 @@ interpreter. A new operation is one line in each table.
 ### Limits that remain
 
 - **Closure budget.** Each step of a lazy iterator makes closures with
-  captures: `xs.iter().map(f).filter(g).count()` reaches the 65,536 of ADR 0283
-  before 21,000 elements. The interpreter runs a program that its Core VM does
+  captures: `xs.iter().map(f).filter(g).sum()` reaches the 65,536 of ADR 0283
+  before 21,000 elements. So do `min` and `max`. The terminals that Core
+  lowering turns into a loop, such as `fold`, `count`, `collect` and `find`, do
+  not. The interpreter runs a program that its Core VM does
   not support in the legacy evaluator, which has no closure budget. Such a
-  program finishes there and stops with `SHK-R005` on Wasm. Examples are
-  `benchmarks/data/group_counts.shiki` and `nullable_rates.shiki` with their
-  20,000 rows and ten rounds, and `tests/conformance/crypto.shiki` and
-  `js-std-additions.shiki`. A `for` loop over a range or an array makes no
-  closures.
+  program finishes there and stops with `SHK-R005` on Wasm. The test
+  `programs_over_the_closure_budget` keeps an example, which builds the longest
+  inputs of `tests/conformance/crypto.shiki` with `map`. A `for` loop over a
+  range or an array makes no closures.
+- **Call depth.** A library function takes frames of the 10,000 on Wasm. The
+  legacy evaluator gives it none, so recursion through a callback of `and_then`
+  or an iterator ends sooner on Wasm. `SHK-R005` can then name another call, or
+  a position in `<prelude>`.
 - `push` and `collect` copy the array for each element on Wasm, so building n
   elements is quadratic. `std.data` over 60,001 rows takes about 40 s on `wasm`.
 - Typed `Csv`, `Json`, `Toml` and `Yaml` codecs, and the error text of

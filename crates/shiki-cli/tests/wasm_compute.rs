@@ -400,11 +400,10 @@ fn native_checks_loop_contracts() {
     }
 }
 
-/// A program that makes more closures than ADR 0283 allows, because each step
-/// of an iterator makes some. The interpreter runs it in its legacy evaluator,
-/// which has no such limit. It runs here with one edit that makes fewer, and
-/// stops at the limit without it. The other programs stay below the limit
-/// since the prelude walks arrays by position.
+/// These programs walk many elements and stay below the closure budget of ADR
+/// 0283, since the prelude walks arrays by position. `crypto.shiki` exceeds it
+/// when `map` builds its two longest inputs, because each step makes a closure.
+/// The interpreter runs that version in its legacy evaluator without a limit.
 #[test]
 fn programs_over_the_closure_budget() {
     if !available() {
@@ -414,22 +413,60 @@ fn programs_over_the_closure_budget() {
         "benchmarks/data/group_counts.shiki",
         "benchmarks/data/nullable_rates.shiki",
         "tests/conformance/js-std-additions.shiki",
+        "tests/conformance/crypto.shiki",
     ] {
         parity(&root().join(name), 0);
     }
     let tmp = tempfile::tempdir().unwrap();
     let source = fs::read_to_string(root().join("tests/conformance/crypto.shiki")).unwrap();
-    let edited = source.replace("aad, seq(6552", "aad, Array.filled(6552");
+    let edited = source.replace("aad, Array.filled(6552", "aad, seq(6552");
     assert_ne!(source, edited);
     let path = tmp.path().join("program.shiki");
-    fs::write(&path, source).unwrap();
-    let out = run(&path, "wasm-gc");
+    fs::write(&path, edited).unwrap();
+    for target in ["wasm-gc", "wasm", "wasip2"] {
+        let out = run(&path, target);
+        assert!(
+            !out.status.success()
+                && text(&out.stderr)
+                    .contains("error[SHK-R005]: closure environment limit exceeded"),
+            "{target}: {out:?}"
+        );
+    }
+}
+
+/// Core lowering turns these chains into loops (ADR 0362), so they make no
+/// closure for an element. A range is a source like an array.
+#[test]
+fn fused_chains_have_no_closure_budget() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("chains.shiki");
+    fs::write(
+        &path,
+        "fn main() effects { Console } {
+  let n = 100000
+  println((0..<n).count())
+  println((0..<n).filter(fn(x: Int) { x % 3 == 0 }).count())
+  println((0..=n).map(fn(x: Int) { x * 2 }).fold(0, fn(a: Int, x: Int) { a + x }))
+  println((0..<n).find(fn(x: Int) { x * x > 9000000000 }))
+  println(Array.filled(n, 1).iter().map(fn(x: Int) { x + 1 }).fold(0, fn(a: Int, x: Int) { a + x }))
+}
+",
+    )
+    .unwrap();
+    parity(&path, 0);
+    fs::write(
+        &path,
+        "fn main() effects { Console } { println((Int.MIN..=Int.MAX).count()) }\n",
+    )
+    .unwrap();
+    let out = parity(&path, 1);
     assert!(
-        text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
+        text(&out.stderr).contains("error[SHK-R001]: iterator count overflow"),
         "{out:?}"
     );
-    fs::write(&path, edited).unwrap();
-    parity(&path, 0);
 }
 
 /// ADR 0283: an instance makes at most 65,536 closures with captures. The

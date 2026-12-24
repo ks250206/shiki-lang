@@ -5,7 +5,9 @@ fn parts(z: Complex[F64]) -> String { bits(z.real()) + "," + bits(z.imag()) }
 fn main() effects { Console } {
   let special = [0.0, -0.0, 1.0, -1.5, 5e-324, 1e-310, 1e-160, 1e160, 1e300, -1e308, F64.INFINITY, -F64.INFINITY]
   let mut zs: Array[Complex[F64]] = []
-  for x in special { for y in special { zs = zs.push(Complex(x, y)) } }
+  for x in special {
+    for y in special { zs = zs.push(Complex(x, y)) }
+  }
   let mut seed = 12345
   for i in 0..<120 {
     let mut p: Array[F64] = []
@@ -34,8 +36,15 @@ fn main() effects { Console } {
   }
   for n in [1, 2, 3, 8, 12, 31, 64] {
     let part = zs[150..<150 + n]
-    match part.fft() { Ok(ys) => { for y in ys { println(parts(y)) }; println(ys.ifft().unwrap().iter().map(parts).collect()) }, Err(e) => println(e) }
+    match part.fft() { Ok(ys) => {
+      for y in ys { println(parts(y)) };
+      println(ys.ifft().unwrap().iter().map(parts).collect())
+    }, Err(e) => println(e)
+    }
     let real = part.iter().map(fn(z: Complex[F64]) { z.real() }).collect()
-    match real.rfft() { Ok(ys) => { for y in ys { println(parts(y)) } }, Err(e) => println(e) }
+    match real.rfft() { Ok(ys) => {
+      for y in ys { println(parts(y)) }
+    }, Err(e) => println(e)
+    }
   }
 }

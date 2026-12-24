@@ -421,6 +421,23 @@ fn standalone_modules_match_without_host_access() {
     }
 }
 
+/// The diagnostic without the position where `deep` reaches the depth limit on
+/// Wasm. `deep` recurses through a library function, which takes a frame of its
+/// own there and none in the evaluator, so another call is the last one
+/// (ADR 0357).
+fn comparable(target: &str, source: &str, stderr: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(stderr);
+    if target != "wasm" || !source.contains("println(deep(") {
+        return serde_json::Value::String(text.into_owned());
+    }
+    let mut diagnostic: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(diagnostic["code"], "SHK-R005", "{text}");
+    for key in ["line", "column", "endLine", "endColumn", "span"] {
+        assert!(diagnostic.as_object_mut().unwrap().remove(key).is_some());
+    }
+    diagnostic
+}
+
 /// Traps inside impl methods, iterator callbacks, options, results and
 /// map lookups on the direct path have the interpreter's codes, messages
 /// and positions on native and WASM (ADR 0217).
@@ -457,7 +474,11 @@ fn direct_path_traps_agree_on_native_and_wasm() {
                 "{target} {source}"
             );
             assert_eq!(out.stdout, reference.stdout, "{target} {source}");
-            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+            assert_eq!(
+                comparable(target, &source, &out.stderr),
+                comparable(target, &source, &reference.stderr),
+                "{target} {source}"
+            );
         }
     }
 }
@@ -512,7 +533,11 @@ fn enums_and_results_agree_on_native_and_wasm() {
                 "{target} {source}"
             );
             assert_eq!(out.stdout, reference.stdout, "{target} {source}");
-            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+            assert_eq!(
+                comparable(target, &source, &out.stderr),
+                comparable(target, &source, &reference.stderr),
+                "{target} {source}"
+            );
         }
     }
 }

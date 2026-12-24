@@ -2257,7 +2257,7 @@ fn traversable(cx: Context, id: Int) -> Bool {
   }
   let n = match cx.arena[id].kind {
     // Ranges are values only where the range prelude is (see `raw_expr`).
-    Syntax.Expr(ExprKind.Binary(op)) if op == "..<" || op == "..=" => return (cx.p.table.language.collections || cx.p.g.modules[cx.file].path == "std.octets") && typed(cx, c[0], types.Ty.TyInt) && typed(cx, c[1], types.Ty.TyInt),
+    Syntax.Expr(ExprKind.Binary(op)) if op == "..<" || op == "..=" => return (cx.p.table.language.collections || cx.p.table.wasm || cx.p.g.modules[cx.file].path == "std.octets") && typed(cx, c[0], types.Ty.TyInt) && typed(cx, c[1], types.Ty.TyInt),
     Syntax.Expr(ExprKind.Method(n)) => n,
     _ => return false,
   }

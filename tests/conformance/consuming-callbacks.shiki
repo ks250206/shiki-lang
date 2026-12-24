@@ -78,8 +78,9 @@ fn main() effects { Console, State } {
   let frozen = index.get()
   index.update(fn(m: Map[String, Int]) { m.remove("a") })
   println(format("{} {}", frozen, index.get()))
-  // Large inputs take linear time.
-  let n = 100000
+  // Large inputs take linear time. The loop makes a closure for each step, and
+  // an instance on Wasm makes at most 65,536 of them (ADR 0283).
+  let n = 60000
   let big = (0..<n).fold([], fn(acc: Array[Int], i: Int) { acc.push(i) })
   let total = Cell.new([])
   for i in 0..<n {
