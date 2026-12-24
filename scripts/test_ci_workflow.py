@@ -550,6 +550,7 @@ class WorkflowStructureTests(unittest.TestCase):
             "selfhost",
             "native-coverage",
             "selfhost-wasi",
+            "wasm-matrix",
             "backends",
             "portable",
             "package-linux",
@@ -615,7 +616,7 @@ class WorkflowStructureTests(unittest.TestCase):
     def test_phase15_wasm_matrix_and_zero_fallback_gates_are_wired(self):
         scope_runs = "\n".join(s.get("run", "") for s in self.jobs["scope"]["steps"])
         for cmd in (
-            "python3 scripts/wasm_matrix.py check",
+            "python3 scripts/wasm_matrix.py check --report --no-fallback",
             "python3 -B scripts/test_wasm_matrix.py",
             "python3 -B scripts/test_bench_wasm.py",
             "python3 scripts/check_stage0_freeze.py",
@@ -626,6 +627,20 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertIn("scripts/bench_wasm.py --check", wasi_runs)
         self.assertIn("scripts/test_bench_wasm.py Live", wasi_runs)
         self.assertIn("--test selfhost_routes", wasi_runs)
+
+        matrix_job = self.jobs["wasm-matrix"]
+        self.assertEqual(set(matrix_job["needs"]), {"scope", "selfhost-bootstrap", "wasi-artifacts"})
+        self.assertEqual(len(matrix_job["strategy"]["matrix"]["shard"]), 8)
+        matrix_runs = "\n".join(s.get("run", "") for s in matrix_job["steps"])
+        self.assertIn("scripts/wasm_matrix.py run", matrix_runs)
+        self.assertIn("--shard", matrix_runs)
+
+        gate_job = self.jobs["wasm-matrix-gate"]
+        self.assertEqual(set(gate_job["needs"]), {"scope", "wasm-matrix"})
+        gate_runs = "\n".join(s.get("run", "") for s in gate_job["steps"])
+        self.assertIn("scripts/wasm_matrix_gate.py", gate_runs)
+        self.assertIn("--no-fallback", gate_runs)
+        self.assertIn("--no-regressions", gate_runs)
 
     def test_retry_workflow_permissions_and_triggers(self):
         retry_wf = _load_yaml(WORKFLOWS_DIR / "retry-unacquired-runner.yml")

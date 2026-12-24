@@ -112,10 +112,19 @@ Wasm 系ビルド（`--target` 省略、`wasm`、`wasip2`、`wasm-gc`）がホ�
   - `ImportSection` が `wasi_snapshot_preview1` を参照し、未解決の `shiki:providers` を残さない。
   - `CustomSection` に `shiki.sites` を持つ。
   - `DataSection` に元の Shiki ソース断片やコメントが埋め込まれていない。
+- **埋め込み Stage 2 実測ベースライン（`4f560096`、`program.o` `dfba4eef08c8`、Node `v26.15.1`、Wasmtime `52.0.0`、Z3 `5.5.0`）**:
+  - **自動 `wasip1` フォールバック**: 全 1,798 エントリ中 **0 件**（試行 0、同梱公開 0、失敗試行 0 — 基準 `d4419f37` の 300 試行／252 同梱から完全ゼロ化）。
+  - `wasm-gc`: `required_ok` 367 / 479（76.6%、変更前 96 / 406 = 23.6%）、`required_runtime_error` 11 / 18、`expected_compile_error` 62 / 88、`intentional_unsupported` 0 / 11。
+  - `wasm`: `required_ok` 391 / 469（83.4%、変更前 114 / 396 = 28.8%）、`required_runtime_error` 11 / 16、`expected_compile_error` 63 / 88、`intentional_unsupported` 16 / 23（変更前 0 / 21）。
+  - `wasip2:cli`: `required_ok` 394 / 479（82.3%、変更前 116 / 406 = 28.6%）、`required_runtime_error` 11 / 18、`expected_compile_error` 63 / 88、`intentional_unsupported` 6 / 11。
+  - `wasip2:http`: `required_ok` 5 / 5（100.0%）、`intentional_unsupported` 1 / 1（100.0%）。
+  - `prove`: `proof_only` 4 / 4（100.0%）。公開標準モジュールプローブ: 111 / 111 検証済。
+  - 残存ギャップ（`tests/wasm-matrix/baseline/summary.md` に全件記録）は未実装のまま分母に保持しており、`intentional_unsupported` への移管や分母縮小は一切行っていない。
 - **CI ゲート**:
-  - `scripts/bench_wasm.py`（CI `selfhost-wasi` ジョブで毎実行）は `core`・`auto` の両方で `legacy_fallback` と `bundled_runner` を禁止し、自動フォールバック 0 件を強制する。
-  - `scripts/wasm_matrix.py check`（CI `scope` ジョブで毎実行）は `DENOMINATOR_FLOORS`（`wasm-gc`: `required_ok >= 479`・`required_runtime_error >= 18`、`wasm`: `required_ok >= 469`・`required_runtime_error >= 16`、`wasip2:cli`: `required_ok >= 479`・`required_runtime_error >= 18`、`wasip2:http`: `required_ok >= 5`）と固定エントリ表 `tests/wasm-matrix/required-entries.json`（全 1,484 必須エントリの ID・区分・`mode`・`grants`）を検証し、分母縮小・必須エントリの差し替え／再分類・権限緩和、および元ソースまたはインポート先に存在しない操作を主張する `intentional_unsupported` や有効な ADR リンクを欠く変更を検出する。さらに `--no-fallback`（および `--strict`、`combine`）で測定レポート上の自動フォールバック 0 件を検証する。
-  - `scripts/test_ci_workflow.py` は上記ゲートが `.github/workflows/ci.yml` に配線され続けていることを検証する。
+  - `scope` ジョブ: `python3 scripts/wasm_matrix.py check --report --no-fallback` を毎実行し、`DENOMINATOR_FLOORS`・固定エントリ表 `tests/wasm-matrix/required-entries.json`（全 1,484 必須エントリの ID・区分・`mode`・`grants`）・`intentional_unsupported` のソース参照および ADR リンク・ベースラインレポートの自動フォールバック 0 件を検証する。
+  - `selfhost-wasi` ジョブ: `scripts/bench_wasm.py --check` および `scripts/test_bench_wasm.py Live` で代表 7 プログラムの `core`・`auto` 双方の自動フォールバック 0 件とサイズ予算を検証する。
+  - `wasm-matrix`（8 シャード並列、`needs: [scope, selfhost-bootstrap, wasi-artifacts]`）+ `wasm-matrix-gate`（`needs: [scope, wasm-matrix]`、ともに `ci-required` および `scripts/ci_gate.py` へ登録）: 埋め込み Stage 2 で全 3 ターゲット（`wasm-gc`・`wasm`・`wasip2:cli`・`wasip2:http`・`prove`）の全 1,798 エントリ + 111 プローブを実測し、`scripts/wasm_matrix_gate.py --no-fallback --no-regressions` で自動フォールバック 0 件とベースラインからの退行 0 件を毎実行で強制する（残存ギャップ解消後は `--strict` へ昇格する）。
+  - `scripts/test_ci_workflow.py` は上記すべてのゲートが `.github/workflows/ci.yml` および `ci-required` に配線され続けていることを検証する。
 
 ## 影響
 

@@ -95,6 +95,7 @@ pub fn wasm_stack_args() -> [&'static str; 3] {
 // Requests run serially on the CLI's large-stack worker.
 thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static STAGE2_STALE_WASM: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
@@ -138,8 +139,32 @@ pub fn set_stage2_args(args: Vec<String>) {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
 }
 
+/// Register a validated candidate stale Wasm build artifact path for cleanup if
+/// embedded Stage 2 exits early via `Cli.exit(1)` (ADR 0373).
+pub fn set_stage2_stale_wasm(dest: Option<std::path::PathBuf>) {
+    STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = dest);
+}
+
+fn cleanup_stage2_stale_wasm() {
+    use std::io::Read;
+    let Some(dest) = STAGE2_STALE_WASM.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    if !fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    let Ok(mut file) = fs::File::open(&dest) else {
+        return;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() && magic == *b"\0asm" {
+        let _ = fs::remove_file(&dest);
+    }
+}
+
 pub fn finish_stage2() -> bool {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
+    STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = None);
     HOST_REQUIRED.replace(false)
 }
 
@@ -976,8 +1001,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             vec![]
         }
         "Cli.exit" => {
+            let code: i32 = arg(0)?.parse().unwrap_or(1);
+            if code != 0 && code != 2 {
+                cleanup_stage2_stale_wasm();
+            }
             route::flush();
-            std::process::exit(arg(0)?.parse().unwrap_or(1))
+            std::process::exit(code)
         }
         "Env.list" => vec![],
         "Fs.read_text" if arg(0)? == "\0bench-driver" => {

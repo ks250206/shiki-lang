@@ -1413,6 +1413,38 @@ class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
         ])
         self.assertTrue(any("missing shards [2] of 2" in p for p in problems), problems)
 
+    def test_wasm_matrix_gate_detects_regressions_and_allows_improvements(self):
+        import wasm_matrix_gate as gate
+        baseline = {
+            "results": [
+                {"id": "a@wasm", "status": "pass", "reason": None},
+                {"id": "b@wasm", "status": "gap", "reason": "unsupported Core Foo"},
+            ]
+        }
+        # Same pass set + an improvement passes.
+        improved = {
+            "results": [
+                {"id": "a@wasm", "status": "pass", "reason": None},
+                {"id": "b@wasm", "status": "pass", "reason": None},
+            ]
+        }
+        self.assertEqual(gate.check_regressions(improved, baseline), [])
+
+        # Regressing a baseline-passing entry is caught.
+        regressed = {
+            "results": [
+                {"id": "a@wasm", "status": "gap", "reason": "broken"},
+                {"id": "b@wasm", "status": "pass", "reason": None},
+            ]
+        }
+        problems = gate.check_regressions(regressed, baseline)
+        self.assertTrue(any("regression: a@wasm" in p for p in problems), problems)
+
+        # Dropping a baseline-passing entry is caught.
+        dropped = {"results": [{"id": "b@wasm", "status": "pass", "reason": None}]}
+        problems = gate.check_regressions(dropped, baseline)
+        self.assertTrue(any("baseline passing entry missing: a@wasm" in p for p in problems), problems)
+
 
 if __name__ == "__main__":
     unittest.main()

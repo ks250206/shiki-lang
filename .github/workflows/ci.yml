@@ -56,7 +56,7 @@ jobs:
       - run: python3 scripts/check_stage0_freeze.py
       - run: python3 scripts/check_spec_links.py
       - run: python3 -B scripts/test_version_sync.py
-      - run: python3 scripts/wasm_matrix.py check
+      - run: python3 scripts/wasm_matrix.py check --report --no-fallback
       - run: python3 -B scripts/test_wasm_matrix.py
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md README.ja.md
       - id: plots
@@ -406,6 +406,125 @@ jobs:
           merge-multiple: true
           path: target/native-aot
       - run: python3 -B scripts/native_aot.py --combine target/native-aot/native-aot-[1-4].json
+
+  # Live sharded 3-target Wasm matrix measurement on embedded Stage 2 (#653, ADR 0373).
+  wasm-matrix:
+    needs: [scope, selfhost-bootstrap, wasi-artifacts]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-release
+          cache-bin: false
+          save-if: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: ./.github/actions/install-wasmtime
+      - id: z3-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/z3-debs
+          key: z3-debs-${{ runner.os }}-${{ env.ImageOS }}-${{ env.ImageVersion }}-v1
+      - name: Install Z3
+        run: |
+          if [ "${{ steps.z3-cache.outputs.cache-hit }}" = "true" ] && sudo dpkg -i ~/.cache/z3-debs/*.deb; then
+            true
+          else
+            sudo apt-get update -qq
+            sudo apt-get -f install -y -qq
+            sudo apt-get clean
+            sudo apt-get install -y --download-only z3
+            mkdir -p ~/.cache/z3-debs
+            rm -f ~/.cache/z3-debs/*.deb
+            cp /var/cache/apt/archives/*.deb ~/.cache/z3-debs/
+            sudo dpkg -i ~/.cache/z3-debs/*.deb
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: target/wasm32-wasip1/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2
+          path: target/selfhost-bootstrap/stage2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
+      - name: Build native provider archives and embedded Stage 2 CLI
+        env:
+          SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
+          SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
+          cargo +stable build --locked --release -p shiki-cli --bin shiki
+      - name: Measure 3-target Wasm matrix shard
+        env:
+          WASM_MATRIX_SHARD: ${{ matrix.shard }}
+        run: |
+          ulimit -s 65536 || true
+          SHARD_NUM="${WASM_MATRIX_SHARD%/*}"
+          python3 -B scripts/wasm_matrix.py run \
+            --cli "${{ github.workspace }}/target/release/shiki" \
+            --work "${{ github.workspace }}/target/wasm-matrix" \
+            --stage2-object "${{ github.workspace }}/target/selfhost-bootstrap/stage2/program.o" \
+            --stage2-executable "${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2" \
+            --base-sha "${{ github.sha }}" \
+            --merged-sha "${{ github.sha }}" \
+            --shard "$WASM_MATRIX_SHARD" \
+            --report-out "target/wasm-matrix-shard-${SHARD_NUM}.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-wasm-matrix-${{ strategy.job-index }}
+          path: target/wasm-matrix-shard-*.json
+          if-no-files-found: ignore
+
+  # Combine all 8 Wasm matrix shards and enforce zero automatic wasip1 fallback + no regressions (ADR 0373).
+  wasm-matrix-gate:
+    needs: [scope, wasm-matrix]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: shiki-wasm-matrix-*
+          merge-multiple: true
+          path: target/wasm-matrix
+      - name: Verify full 3-target matrix, zero automatic fallbacks, and zero regressions
+        run: |
+          python3 -B scripts/wasm_matrix_gate.py target/wasm-matrix/wasm-matrix-shard-[1-8].json \
+            --out target/wasm-matrix-combined.json \
+            --baseline tests/wasm-matrix/baseline/report.json \
+            --no-fallback \
+            --no-regressions
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-wasm-matrix-combined
+          path: target/wasm-matrix-combined.json
+          if-no-files-found: ignore
 
   # Designated writer for `linux-dev` rust-cache on main (shard 1/2 only).
   # Runs on Draft PRs as well for fast feedback.
@@ -1294,6 +1413,8 @@ jobs:
       - native-coverage
       - native-aot
       - selfhost-wasi
+      - wasm-matrix
+      - wasm-matrix-gate
       - backends
       - portable
       - component-helper

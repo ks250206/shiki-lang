@@ -31,8 +31,8 @@ pub fn wasm_build_destination(
     }
     if let Some(root) = package_root {
         let name = entry
+            .filter(|p| !p.is_dir() && p.extension().is_some_and(|e| e == "shiki"))
             .and_then(Path::file_name)
-            .filter(|n| *n != "shiki.toml")
             .unwrap_or_else(|| std::ffi::OsStr::new("main.wasm"));
         return root.join("target").join(name).with_extension("wasm");
     }
@@ -97,9 +97,7 @@ fn find_manifest_root(entry: &Path) -> Option<std::path::PathBuf> {
         if dir.join("shiki.toml").is_file() {
             return Some(dir.to_path_buf());
         }
-        let Some(parent) = dir.parent() else {
-            return None;
-        };
+        let parent = dir.parent()?;
         if parent.as_os_str().is_empty() {
             return Path::new("shiki.toml")
                 .is_file()
@@ -109,9 +107,9 @@ fn find_manifest_root(entry: &Path) -> Option<std::path::PathBuf> {
     }
 }
 
-fn cleanup_stale_wasm_build_output(flags: &[String]) {
+fn stale_wasm_build_target(flags: &[String]) -> Option<(std::path::PathBuf, Option<&Path>)> {
     if flags.first().map(String::as_str) != Some("build") {
-        return;
+        return None;
     }
     let mut target: Option<&str> = None;
     let mut output: Option<&str> = None;
@@ -124,7 +122,7 @@ fn cleanup_stale_wasm_build_output(flags: &[String]) {
             None
         };
         match arg.as_str() {
-            "--bindings" | "--emit" | "--save-temps" | "--compiler-host" => return,
+            "--bindings" | "--emit" | "--save-temps" | "--compiler-host" => return None,
             "--target" => target = value,
             "-o" => output = value,
             s if s.starts_with('-') => {}
@@ -133,12 +131,36 @@ fn cleanup_stale_wasm_build_output(flags: &[String]) {
         }
     }
     if !matches!(target, None | Some("wasm" | "wasip2" | "wasm-gc")) {
-        return;
+        return None;
     }
     let entry_path = entry.map(Path::new);
     let package_root = entry_path.and_then(find_manifest_root);
     let dest = wasm_build_destination(entry_path, package_root.as_deref(), output);
-    remove_stale_wasm_output(&dest, entry_path);
+    if dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("shiki"))
+        || dest
+            .file_name()
+            .is_some_and(|n| n == "shiki.toml" || n == "shiki.lock")
+    {
+        return None;
+    }
+    if let Some(src) = entry_path
+        && (dest == src
+            || std::fs::canonicalize(&dest)
+                .ok()
+                .zip(std::fs::canonicalize(src).ok())
+                .is_some_and(|(a, b)| a == b))
+    {
+        return None;
+    }
+    Some((dest, entry_path))
+}
+
+fn cleanup_stale_wasm_build_output(flags: &[String]) {
+    if let Some((dest, entry_path)) = stale_wasm_build_target(flags) {
+        remove_stale_wasm_output(&dest, entry_path);
+    }
 }
 
 // Bound direct WASI compilation by the size of a single function. Expanded
@@ -551,7 +573,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 );
             }
         }
-        return Some(invoke(direct).unwrap_or(ExitCode::FAILURE));
+        let code = invoke(direct).unwrap_or(ExitCode::FAILURE);
+        if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
+            cleanup_stale_wasm_build_output(args);
+        }
+        return Some(code);
     }
     let native = args[0] == "build" && flags.windows(2).any(|a| a == ["--target", "native"]);
     // Only the pipeline decides whether the host compiles instead. Tracing
@@ -597,7 +623,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 flags.windows(2).any(|a| a == ["--format", "json"]),
             ));
         }
+        shiki_compiler::compiler_host::set_stage2_stale_wasm(
+            stale_wasm_build_target(args).map(|(dest, _)| dest),
+        );
         let result = invoke(request);
+        shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
         if result.is_none() {
             // Even an older compiler returning a bare handoff must not
             // silently retry Core lowering in the seed.
@@ -605,7 +635,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
         return result;
     }
+    shiki_compiler::compiler_host::set_stage2_stale_wasm(
+        stale_wasm_build_target(args).map(|(dest, _)| dest),
+    );
     let result = invoke(request);
+    shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
     if preflight {
         // The check is not an attempt to build. The host starts afresh.
         crate::pipeline::route::discard();
@@ -613,7 +647,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         if let Some(code) = failed
             && code != ExitCode::from(2)
         {
-            cleanup_stale_wasm_build_output(flags);
+            cleanup_stale_wasm_build_output(args);
         }
         return failed;
     }
@@ -621,7 +655,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         && code != ExitCode::SUCCESS
         && code != ExitCode::from(2)
     {
-        cleanup_stale_wasm_build_output(flags);
+        cleanup_stale_wasm_build_output(args);
     }
     if result.is_none() {
         crate::pipeline::handoff();
