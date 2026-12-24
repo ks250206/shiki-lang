@@ -124,10 +124,10 @@ async fn fetch_example() -> Result[String, String] effects { Async, Clock, Netwo
 ```
 
 - **呼び出し方**: URL 文字列を渡す `web.fetch(client, url, req)`、数値アドレス指定の `web.client_request(client, address, req)`、TLS 名と数値アドレスを分けて指定する `web.client_https(client, name, address, req)` があります。システム時刻に依存せず `Clock` エフェクトも使わない `*_at(..., now_ms)` 変種も用意しています。
-- **リダイレクト（`max_redirects`: 既定 `0`、上限 `20`）**: `301`・`302`・`303`・`307`・`308` を追従します。`301`・`302` は `POST` を `GET` に切り替え本文を破棄し、`303` は `GET`・`HEAD` 以外を `GET` に切り替えます。`307`・`308` はメソッドと本文をそのまま保ちます。すべてのホップをポリシー（`network`・`tls`・`dns`）で毎回検証し、HTTPS から HTTP へのダウングレード、別スキーム、循環、回数超過は `Err` にします。別オリジンへの移動時は `Authorization` と `Cookie` を自動で除去します。
+- **リダイレクト（`max_redirects`: 既定 `0`、上限 `20`）**: `301`・`302`・`303`・`307`・`308` を追従します。`301`・`302` は `POST` を `GET` に切り替え本文を破棄し、`303` は `GET`・`HEAD` 以外を `GET` に切り替えます。`307`・`308` はメソッドと本文をそのまま保ちます。すべてのホップをポリシー（`network`・`tls`・`dns`）で毎回検証し、HTTPS から HTTP へのダウングレード、別スキーム、循環、回数超過は `Err` にします。別オリジンへの移動時は `Authorization`・`Proxy-Authorization`・`Cookie`・`Host` を自動で除去します。
 - **自動展開（`auto_decompress`: 既定 `false`）**: `Accept-Encoding: gzip` を付与し、`Content-Encoding: gzip`（または `x-gzip`）の応答本文を `max_response_bytes`（既定 64 KiB、上限 512 KiB）を上限として展開します。上限は展開後のサイズに適用されるため、小さな圧縮データから大きな出力を作る応答も上限で停止します。
 - **Cookie ジャー（`use_cookies`: 既定 `false`、`http.CookieJar`）**: `Set-Cookie` の `Domain`・`Path`・`Secure`・`Max-Age`・`Expires` を解釈し、応答の `FetchResult.client` に更新後のジャーを返します。公開サフィックス一覧を持たないため、`Domain` は発行元ホストと完全一致する場合のみ受理します。`http.CookieJar` は純粋な値型なので、ネットワークなしで単体テストできます。
-- **HTTP プロキシ（`proxy`: 既定 `None`）**: `Some("http://127.0.0.1:8888")` のように明示的に指定した場合のみ使用し、`HTTP_PROXY` や `HTTPS_PROXY` などの環境変数は一切読みません。プロキシ宛先も `policy.network`（ホスト名なら `policy.dns` も）で許可されている必要があります。平文 HTTP プロキシ経由の `https://` 要求は拒否します。
+- **HTTP プロキシ（`proxy`: 既定 `None`）**: `Some("http://127.0.0.1:8888")` のように明示的に指定した場合のみ使用し、`HTTP_PROXY` や `HTTPS_PROXY` などの環境変数は一切読みません。プロキシ宛先に加えて、ターゲット宛先（初期要求と各リダイレクト先）も毎回ポリシー（`dns`・`network`）で検証します（数値 IP ターゲットと `https://` ターゲットはプロキシ経由では拒否します）。
 
 ## TLS を終端して HTTP/2 で接続する
 

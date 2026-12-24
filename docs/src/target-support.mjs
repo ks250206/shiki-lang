@@ -391,8 +391,8 @@ const MODULE_OVERRIDES = {
     browser: NO_CARGO_LIB('files'),
   }),
   web: {
-    interpreter: full('完全対応（HTTP/1.1・HTTP/2・HTTP/3 サーバ/クライアント、設定付きクライアント: リダイレクト・gzip 自動展開・Cookie・明示的プロキシ。--policy 要）', 'Full support (HTTP/1.1, HTTP/2 & HTTP/3 servers/clients, configurable client with redirects, gzip auto-decompress, cookies & explicit proxy; requires --policy)'),
-    native: full('完全対応（--pipeline core で単体実行ファイルに対応。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core; requires --policy; gzip auto-decompress bundles compress)'),
+    interpreter: full('完全対応（HTTP/1.1・HTTP/2 サーバ/クライアント、設定付きクライアント: リダイレクト・gzip 自動展開・Cookie・明示的プロキシ。HTTP/3 は http3 機能有効時のみ。--policy 要）', 'Full support (HTTP/1.1 & HTTP/2 servers/clients, configurable client with redirects, gzip auto-decompress, cookies & explicit proxy; HTTP/3 behind the `http3` Cargo feature; requires --policy)'),
+    native: full('完全対応（--pipeline core で単体実行ファイルに対応。HTTP/3 は http3 機能有効時のみ。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core; HTTP/3 behind the `http3` Cargo feature; requires --policy; gzip auto-decompress bundles compress)'),
     wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（JS ターゲットでは利用不可）', 'Unsupported on the JS target'),

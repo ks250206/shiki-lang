@@ -479,6 +479,16 @@ fn canonical_url(u: url.Url) -> String {
   url.origin(u) + url_request_target(u)
 }
 
+fn has_target_ws_or_ctl(s: String) -> Bool {
+  for c in s.chars() {
+    let b = c.to_int()
+    if b <= 32 || b == 127 {
+      return true
+    }
+  }
+  false
+}
+
 fn validate_http_url(u: url.Url) -> Result[url.Url, String] {
   if u.scheme != "http" && u.scheme != "https" {
     return Err("unsupported URL scheme")
@@ -486,12 +496,15 @@ fn validate_http_url(u: url.Url) -> Result[url.Url, String] {
   if u.userinfo.is_some() {
     return Err("URL userinfo is not allowed")
   }
-  if u.host.is_empty() {
+  if u.host.is_empty() || has_target_ws_or_ctl(u.host) {
     return Err("missing URL host")
   }
   let target = url_request_target(u)
   if !target.starts_with("/") || target.byte_len() > 65536 {
     return Err("expected an origin-form HTTP target")
+  }
+  if has_target_ws_or_ctl(target) {
+    return Err("invalid character in HTTP request target")
   }
   Ok(url.Url { fragment: None, ..u })
 }
@@ -652,14 +665,18 @@ async fn send_all_binary(stream: TcpStream, data: Array[Int]) -> Result[Unit, St
   Ok(())
 }
 
-// Send an HTTP/1.1 absolute-form request through an explicitly configured,
-// policy-authorized HTTP proxy over TcpStream (ADR 0384).
-async fn proxy_http_request(proxy_host: String, proxy_port: Int, target: url.Url, method: String, headers: Array[(String, String)], body: Array[Int], wire_limit: Int) -> Result[http.Response, String] effects { Async, Network } {
-  if target.scheme == "https" {
-    return Err("HTTPS via HTTP proxy (CONNECT tunnel) is not supported")
-  }
+// Send an HTTP/1.1 request over a policy-authorized TcpStream. Used for
+// explicit HTTP proxy (absolute-form target) and direct HTTP requests whose
+// Host header differs from the resolved numeric IP:port (ADR 0384).
+async fn http1_tcp_request(connect_addr: String, request_target: String, host_header: String, method: String, headers: Array[(String, String)], body: Array[Int], wire_limit: Int) -> Result[http.Response, String] effects { Async, Network } {
   if !is_supported_method(method) {
     return Err("unsupported HTTP method")
+  }
+  if request_target.is_empty() || request_target.byte_len() > 65536 || has_target_ws_or_ctl(request_target) {
+    return Err("invalid character in HTTP request target")
+  }
+  if host_header.is_empty() || host_header.byte_len() > 1024 || has_target_ws_or_ctl(host_header) {
+    return Err("invalid Host header")
   }
   if body.len() > 65536 {
     return Err("HTTP body exceeds 65536 bytes")
@@ -673,12 +690,7 @@ async fn proxy_http_request(proxy_host: String, proxy_port: Int, target: url.Url
     return Err("too many HTTP headers")
   }
   let mut header_size = 0
-  let authority = url_authority(target)
-  let abs_uri = "http://" + authority + url_request_target(target)
-  if abs_uri.byte_len() > 65536 {
-    return Err("HTTP request target too large")
-  }
-  let mut head = method + " " + abs_uri + " HTTP/1.1\r\nHost: " + authority + "\r\nConnection: close\r\n"
+  let mut head = method + " " + request_target + " HTTP/1.1\r\nHost: " + host_header + "\r\nConnection: close\r\n"
   if !body.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" {
     head = head + "Content-Length: " + body.len().to_string() + "\r\n"
   }
@@ -699,8 +711,7 @@ async fn proxy_http_request(proxy_host: String, proxy_port: Int, target: url.Url
   }
   head = head + "\r\n"
   let head_bytes = bytes.utf8(head)?
-  let proxy_addr = await resolve_socket_addr(proxy_host, proxy_port)?
-  let stream = await Tcp.connect(proxy_addr)?
+  let stream = await Tcp.connect(connect_addr)?
   defer {
     let _ = await Tcp.close(stream)
   }
@@ -775,30 +786,13 @@ async fn proxy_http_request(proxy_host: String, proxy_port: Int, target: url.Url
     resp_headers = resp_headers.push((name, value))
   }
 
+  // Validate framing headers unconditionally (including on HEAD / 204 / 205 / 304).
   let te_values = http.header_values(resp_headers, "transfer-encoding")
   let cl_values = http.header_values(resp_headers, "content-length")
   if !te_values.is_empty() && !cl_values.is_empty() {
     return Err("conflicting Transfer-Encoding and Content-Length")
   }
-  let mut body_buf = buf.slice(head_end + 4, buf.len()).unwrap_or([])
-
-  if method == "HEAD" || status == 204 || status == 205 || status == 304 {
-    if status == 204 || status == 205 || status == 304 {
-      if !body_buf.is_empty() {
-        return Err("invalid HTTP response status or body")
-      }
-      for raw_cl in cl_values {
-        for part in raw_cl.split(",") {
-          let n = parse_decimal_uint(part.trim()).ok_or("invalid Content-Length")?
-          if n != 0 {
-            return Err("invalid HTTP response status or body")
-          }
-        }
-      }
-    }
-    return Ok(http.Response { status: status, headers: resp_headers, body: [] })
-  }
-
+  let mut is_chunked = false
   if !te_values.is_empty() {
     let mut te_tokens: Array[String] = []
     for raw_te in te_values {
@@ -809,9 +803,49 @@ async fn proxy_http_request(proxy_host: String, proxy_port: Int, target: url.Url
         }
       }
     }
-    if te_tokens.is_empty() || te_tokens[te_tokens.len() - 1] != "chunked" {
+    // Reject stacked encodings (e.g. "gzip, chunked") and duplicate "chunked, chunked".
+    if te_tokens.len() != 1 || te_tokens[0] != "chunked" {
       return Err("unsupported Transfer-Encoding")
     }
+    is_chunked = true
+  }
+  let mut expected_len: Option[Int] = None
+  if !cl_values.is_empty() {
+    for raw_cl in cl_values {
+      for part in raw_cl.split(",") {
+        let n = parse_decimal_uint(part.trim()).ok_or("invalid Content-Length")?
+        match expected_len {
+          None => { expected_len = Some(n) },
+          Some(prev) if prev != n => return Err("conflicting Content-Length"),
+          _ => (),
+        }
+      }
+    }
+    if expected_len.is_none() {
+      return Err("invalid Content-Length")
+    }
+  }
+
+  let mut body_buf = buf.slice(head_end + 4, buf.len()).unwrap_or([])
+
+  // Bodyless responses: HEAD and 304 may carry a non-zero Content-Length metadata
+  // header without sending body bytes; 204 and 205 require empty body and zero CL.
+  if method == "HEAD" || status == 204 || status == 205 || status == 304 {
+    if status == 204 || status == 205 {
+      if !body_buf.is_empty() {
+        return Err("invalid HTTP response status or body")
+      }
+      match expected_len {
+        Some(n) if n != 0 => return Err("invalid HTTP response status or body"),
+        _ => (),
+      }
+    } else if status == 304 && !body_buf.is_empty() {
+      return Err("invalid HTTP response status or body")
+    }
+    return Ok(http.Response { status: status, headers: resp_headers, body: [] })
+  }
+
+  if is_chunked {
     let mut decoded: Array[Int] = []
     let mut pos = 0
     while true {
@@ -891,30 +925,21 @@ async fn proxy_http_request(proxy_host: String, proxy_port: Int, target: url.Url
     return Ok(http.Response { status: status, headers: resp_headers, body: decoded })
   }
 
-  if !cl_values.is_empty() {
-    let mut expected_len: Option[Int] = None
-    for raw_cl in cl_values {
-      for part in raw_cl.split(",") {
-        let n = parse_decimal_uint(part.trim()).ok_or("invalid Content-Length")?
-        match expected_len {
-          None => { expected_len = Some(n) },
-          Some(prev) if prev != n => return Err("conflicting Content-Length"),
-          _ => (),
+  match expected_len {
+    Some(cl) => {
+      if cl > wire_limit {
+        return Err("invalid or oversized HTTP response")
+      }
+      while body_buf.len() < cl {
+        match await Tcp.recv_binary(stream)? {
+          Some(chunk) => { body_buf = body_buf.concat(chunk) },
+          None => return Err("incomplete HTTP response body"),
         }
       }
+      let body_out = body_buf.slice(0, cl).unwrap_or([])
+      return Ok(http.Response { status: status, headers: resp_headers, body: body_out })
     }
-    let cl = expected_len.ok_or("invalid Content-Length")?
-    if cl > wire_limit {
-      return Err("invalid or oversized HTTP response")
-    }
-    while body_buf.len() < cl {
-      match await Tcp.recv_binary(stream)? {
-        Some(chunk) => { body_buf = body_buf.concat(chunk) },
-        None => return Err("incomplete HTTP response body"),
-      }
-    }
-    let body_out = body_buf.slice(0, cl).unwrap_or([])
-    return Ok(http.Response { status: status, headers: resp_headers, body: body_out })
+    None => (),
   }
 
   // Close-delimited response body.
@@ -935,18 +960,35 @@ async fn proxy_http_request(proxy_host: String, proxy_port: Int, target: url.Url
   Ok(http.Response { status: status, headers: resp_headers, body: body_buf })
 }
 
+async fn authorize_proxied_target(target: url.Url) -> Result[Unit, String] effects { Async, Network } {
+  if target.scheme == "https" {
+    return Err("HTTPS via HTTP proxy (CONNECT tunnel) is not supported")
+  }
+  if is_ip_host(target.host) {
+    return Err("proxied requests require a policy-authorized DNS hostname")
+  }
+  let addrs = await Dns.resolve(target.host, effective_port(target))?
+  if addrs.is_empty() {
+    return Err("permission denied: Dns.resolve")
+  }
+  Ok(())
+}
+
 async fn send_single_hop(options: ClientOptions, current_url: url.Url, pinned_addr: Option[String], method: String, headers: Array[(String, String)], body: Array[Int]) -> Result[http.Response, String] effects { Async, Network } {
+  let wire_limit = if options.max_response_bytes > 65536 { options.max_response_bytes } else { 65536 }
   match options.proxy {
     Some(proxy_raw) => {
       let (proxy_host, proxy_port) = parse_proxy_url(proxy_raw)?
-      let wire_limit = if options.max_response_bytes > 65536 { options.max_response_bytes } else { 65536 }
-      return await proxy_http_request(proxy_host, proxy_port, current_url, method, headers, body, wire_limit)
+      await authorize_proxied_target(current_url)?
+      let proxy_addr = await resolve_socket_addr(proxy_host, proxy_port)?
+      let authority = url_authority(current_url)
+      let abs_uri = "http://" + authority + url_request_target(current_url)
+      return await http1_tcp_request(proxy_addr, abs_uri, authority, method, headers, body, wire_limit)
     }
     None => (),
   }
   let target = url_request_target(current_url)
   let port = effective_port(current_url)
-  let req = http.Request { method: method, path: target, headers: headers, body: body }
   if current_url.scheme == "https" {
     if is_ip_host(current_url.host) {
       return Err("HTTPS requires a DNS hostname")
@@ -955,12 +997,27 @@ async fn send_single_hop(options: ClientOptions, current_url: url.Url, pinned_ad
       Some(a) => a,
       None => await resolve_socket_addr(current_url.host, port)?,
     }
+    let req = http.Request { method: method, path: target, headers: headers, body: body }
     return await https(current_url.host, addr, req)
   }
   let addr = match pinned_addr {
     Some(a) => a,
     None => await resolve_socket_addr(current_url.host, port)?,
   }
+  let caller_hosts = http.header_values(headers, "host")
+  if caller_hosts.len() > 1 {
+    return Err("duplicate Host header")
+  }
+  if caller_hosts.len() == 1 {
+    let custom_host = caller_hosts[0]
+    let stripped = strip_headers(headers, ["host"])
+    return await http1_tcp_request(addr, target, custom_host, method, stripped, body, wire_limit)
+  }
+  let authority = url_authority(current_url)
+  if authority != addr {
+    return await http1_tcp_request(addr, target, authority, method, headers, body, wire_limit)
+  }
+  let req = http.Request { method: method, path: target, headers: headers, body: body }
   await request(addr, req)
 }
 
@@ -981,10 +1038,10 @@ fn maybe_decompress(res: http.Response, method: String, options: ClientOptions) 
   let tokens = content_encoding_tokens(res.headers)
   let is_gzip = tokens.len() == 1 && (tokens[0] == "gzip" || tokens[0] == "x-gzip")
   if options.auto_decompress && is_gzip {
-    let cleaned_headers = strip_headers(res.headers, ["content-encoding", "content-length"])
     if res.body.is_empty() && (method == "HEAD" || res.status == 204 || res.status == 205 || res.status == 304) {
-      return Ok(http.Response { status: res.status, headers: cleaned_headers, body: [] })
+      return Ok(res)
     }
+    let cleaned_headers = strip_headers(res.headers, ["content-encoding", "content-length"])
     let decoded = compress.gzip_decompress_limit(res.body, options.max_response_bytes)?
     return Ok(http.Response { status: res.status, headers: cleaned_headers, body: decoded })
   }
@@ -994,31 +1051,45 @@ fn maybe_decompress(res: http.Response, method: String, options: ClientOptions) 
   Ok(res)
 }
 
-fn prepare_hop_headers(req_headers: Array[(String, String)], options: ClientOptions, jar: http.CookieJar, current_url: url.Url, now_ms: Int) -> Array[(String, String)] {
+fn prepare_hop_headers(req_headers: Array[(String, String)], options: ClientOptions, jar: http.CookieJar, current_url: url.Url, now_ms: Int) -> Result[Array[(String, String)], String] {
   let mut out = req_headers
   if options.auto_decompress && !has_header(out, "accept-encoding") {
     out = out.push(("accept-encoding", "gzip"))
   }
   if options.use_cookies {
+    let manual = http.header_values(out, "cookie")
+    let manual_joined = manual.join("; ")
+    if !manual.is_empty() && manual_joined.byte_len() > 8192 {
+      return Err("Cookie header exceeds 8192 bytes")
+    }
     let path = if current_url.path.is_empty() { "/" } else { current_url.path }
     match http.cookie_header_for(jar, current_url.host, path, current_url.scheme == "https", now_ms) {
       Some(jar_val) => {
-        let manual = http.header_values(out, "cookie")
         if manual.is_empty() {
+          if jar_val.byte_len() > 8192 {
+            return Err("Cookie header exceeds 8192 bytes")
+          }
           out = out.push(("cookie", jar_val))
         } else {
           let stripped = strip_headers(out, ["cookie"])
-          let combined = manual.join("; ") + "; " + jar_val
+          let combined = manual_joined + "; " + jar_val
+          if combined.byte_len() > 8192 {
+            return Err("Cookie header exceeds 8192 bytes")
+          }
           out = stripped.push(("cookie", combined))
         }
       }
       None => (),
     }
   }
-  out
+  Ok(out)
 }
 
-async fn execute_client(c: Client, initial_url: url.Url, initial_pinned: Option[String], req: http.Request, now_ms: Int) -> Result[FetchResult, String] effects { Async, Network } {
+async fn system_clock_ms() -> Result[Int, String] effects { Async, Clock } {
+  await Clock.now_millis()
+}
+
+async fn execute_client(c: Client, initial_url: url.Url, initial_pinned: Option[String], req: http.Request, read_now: async fn() -> Result[Int, String] effects { Async | e }) -> Result[FetchResult, String] effects { Async, Network | e } {
   validate_client_options(c.options)?
   let mut current_url = validate_http_url(initial_url)?
   let mut pinned_addr = initial_pinned
@@ -1030,11 +1101,13 @@ async fn execute_client(c: Client, initial_url: url.Url, initial_pinned: Option[
   let mut visited: Array[String] = [method + " " + canonical_url(current_url)]
 
   while true {
-    let hop_headers = prepare_hop_headers(req_headers, c.options, jar, current_url, now_ms)
+    let send_now = if c.options.use_cookies { await read_now()? } else { 0 }
+    let hop_headers = prepare_hop_headers(req_headers, c.options, jar, current_url, send_now)?
     let res = await send_single_hop(c.options, current_url, pinned_addr, method, hop_headers, body)?
     if c.options.use_cookies {
+      let recv_now = await read_now()?
       let path = if current_url.path.is_empty() { "/" } else { current_url.path }
-      jar = http.store_response_cookies(jar, res.headers, current_url.host, path, current_url.scheme == "https", now_ms)
+      jar = http.store_response_cookies(jar, res.headers, current_url.host, path, current_url.scheme == "https", recv_now)
     }
 
     let is_redirect = res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308
@@ -1089,7 +1162,7 @@ async fn execute_client(c: Client, initial_url: url.Url, initial_pinned: Option[
 
     let same_origin = url.origin(next_url) == url.origin(current_url)
     if !same_origin {
-      next_headers = strip_headers(next_headers, ["authorization", "cookie"])
+      next_headers = strip_headers(next_headers, ["authorization", "proxy-authorization", "cookie", "host"])
       pinned_addr = None
     }
 
@@ -1109,12 +1182,13 @@ async fn execute_client(c: Client, initial_url: url.Url, initial_pinned: Option[
 
 pub async fn fetch_at(c: Client, target_url: String, req: http.Request, now_ms: Int) -> Result[FetchResult, String] effects { Async, Network } {
   let parsed = url.parse(target_url)?
-  await execute_client(c, parsed, None, req, now_ms)
+  let fixed = async fn() -> Result[Int, String] effects { Async } { Ok(now_ms) }
+  await execute_client(c, parsed, None, req, fixed)
 }
 
 pub async fn fetch(c: Client, target_url: String, req: http.Request) -> Result[FetchResult, String] effects { Async, Clock, Network } {
-  let now_ms = if c.options.use_cookies { await Clock.now_millis()? } else { 0 }
-  await fetch_at(c, target_url, req, now_ms)
+  let parsed = url.parse(target_url)?
+  await execute_client(c, parsed, None, req, system_clock_ms)
 }
 
 pub async fn client_request_at(c: Client, address: String, req: http.Request, now_ms: Int) -> Result[FetchResult, String] effects { Async, Network } {
@@ -1124,12 +1198,18 @@ pub async fn client_request_at(c: Client, address: String, req: http.Request, no
   }
   let parsed = url.parse("http://" + host + ":" + port.to_string() + req.path)?
   let pinned = host + ":" + port.to_string()
-  await execute_client(c, parsed, Some(pinned), req, now_ms)
+  let fixed = async fn() -> Result[Int, String] effects { Async } { Ok(now_ms) }
+  await execute_client(c, parsed, Some(pinned), req, fixed)
 }
 
 pub async fn client_request(c: Client, address: String, req: http.Request) -> Result[FetchResult, String] effects { Async, Clock, Network } {
-  let now_ms = if c.options.use_cookies { await Clock.now_millis()? } else { 0 }
-  await client_request_at(c, address, req, now_ms)
+  let (host, port) = parse_socket_address(address)?
+  if !req.path.starts_with("/") || req.path.contains("#") {
+    return Err("expected an origin-form HTTP target")
+  }
+  let parsed = url.parse("http://" + host + ":" + port.to_string() + req.path)?
+  let pinned = host + ":" + port.to_string()
+  await execute_client(c, parsed, Some(pinned), req, system_clock_ms)
 }
 
 pub async fn client_https_at(c: Client, name: String, address: String, req: http.Request, now_ms: Int) -> Result[FetchResult, String] effects { Async, Network } {
@@ -1142,10 +1222,19 @@ pub async fn client_https_at(c: Client, name: String, address: String, req: http
   }
   let parsed = url.parse("https://" + name + ":" + port.to_string() + req.path)?
   let pinned = ip_host + ":" + port.to_string()
-  await execute_client(c, parsed, Some(pinned), req, now_ms)
+  let fixed = async fn() -> Result[Int, String] effects { Async } { Ok(now_ms) }
+  await execute_client(c, parsed, Some(pinned), req, fixed)
 }
 
 pub async fn client_https(c: Client, name: String, address: String, req: http.Request) -> Result[FetchResult, String] effects { Async, Clock, Network } {
-  let now_ms = if c.options.use_cookies { await Clock.now_millis()? } else { 0 }
-  await client_https_at(c, name, address, req, now_ms)
+  let (ip_host, port) = parse_socket_address(address)?
+  if name.is_empty() || is_ip_host(name) {
+    return Err("HTTPS requires a DNS hostname")
+  }
+  if !req.path.starts_with("/") || req.path.contains("#") {
+    return Err("expected an origin-form HTTP target")
+  }
+  let parsed = url.parse("https://" + name + ":" + port.to_string() + req.path)?
+  let pinned = ip_host + ":" + port.to_string()
+  await execute_client(c, parsed, Some(pinned), req, system_clock_ms)
 }

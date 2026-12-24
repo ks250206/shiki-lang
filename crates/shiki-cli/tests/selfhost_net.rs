@@ -1099,9 +1099,19 @@ fn http_client_extensions_match_the_interpreter() {
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("");
+        let host = headers
+            .iter()
+            .find(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
         let auth = headers
             .iter()
             .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let pauth = headers
+            .iter()
+            .find(|(k, _)| k == "proxy-authorization")
             .map(|(_, v)| v.as_str())
             .unwrap_or("none");
         let cookie = headers
@@ -1110,7 +1120,7 @@ fn http_client_extensions_match_the_interpreter() {
             .map(|(_, v)| v.as_str())
             .unwrap_or("none");
         let payload = format!(
-            "{method} {target} auth={auth} cookie={cookie} body={}",
+            "{method} {target} host={host} auth={auth} pauth={pauth} cookie={cookie} body={}",
             String::from_utf8_lossy(body)
         );
         format!(
@@ -1135,7 +1145,8 @@ fn http_client_extensions_match_the_interpreter() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNOPE".to_vec()
     });
 
-    let proxy_addr = serve_raw_http(|req_line, headers, _| {
+    let port_b_for_proxy = port_b.clone();
+    let proxy_addr = serve_raw_http(move |req_line, headers, _| {
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("");
@@ -1149,6 +1160,18 @@ fn http_client_extensions_match_the_interpreter() {
             .find(|(k, _)| k == "cookie")
             .map(|(_, v)| v.as_str())
             .unwrap_or("none");
+        if target.ends_with("/redir-denied") {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{port_b_for_proxy}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if target.ends_with("/not-modified") {
+            return b"HTTP/1.1 304 Not Modified\r\nContent-Length: 123\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        if target.ends_with("/te-stacked") {
+            return b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec();
+        }
         let chunk = format!("{method} {target} host={host} cookie={cookie}");
         format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: px=1; Path=/\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
@@ -1159,6 +1182,7 @@ fn http_client_extensions_match_the_interpreter() {
 
     let addr_b_c = addr_b.clone();
     let addr_denied_c = addr_denied.clone();
+    let port_b_for_a = port_b.clone();
     let addr_a = serve_raw_http(move |req_line, headers, body| {
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("");
@@ -1188,14 +1212,15 @@ fn http_client_extensions_match_the_interpreter() {
                 "HTTP/1.1 302 Found\r\nLocation: http://{addr_b_c}/land\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
             "/cross-dns" => format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port_b}/via-dns\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port_b_for_a}/via-dns\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
             "/to-denied" => format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://{addr_denied_c}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
             "/to-denied-dns" => format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{port_b}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{port_b_for_a}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
+            "/space-loc" => b"HTTP/1.1 302 Found\r\nLocation: /a b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             "/loop-a" => b"HTTP/1.1 302 Found\r\nLocation: /loop-b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             "/loop-b" => b"HTTP/1.1 302 Found\r\nLocation: /loop-a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             "/chain-1" => b"HTTP/1.1 302 Found\r\nLocation: /chain-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
@@ -1258,6 +1283,7 @@ fn http_client_extensions_match_the_interpreter() {
         tls_addr.as_str(),
         proxy_addr.as_str(),
         blocked_proxy.as_str(),
+        port_b.as_str(),
     ];
     let env_proxy = format!("http://{blocked_proxy}");
     let mut interp_cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
@@ -1295,17 +1321,35 @@ fn http_client_extensions_match_the_interpreter() {
         balanced(&text(&o.stderr));
     }
 
+    let cross_expected =
+        format!("cross:GET /land host={addr_b} auth=none pauth=none cookie=none body=\n");
+    let dns_expected = format!(
+        "dns:GET /via-dns host=localhost:{port_b} auth=none pauth=none cookie=none body=\n"
+    );
+    let vhost_expected =
+        format!("vhost:GET /app host=localhost:{port_b} auth=none pauth=none cookie=none body=\n");
+    let proxy1_expected = format!(
+        "proxy1:GET http://localhost:{port_b}/chunked host=localhost:{port_b} cookie=none\n"
+    );
+    let proxy2_expected = format!(
+        "proxy2:GET http://localhost:{port_b}/chunked host=localhost:{port_b} cookie=px=1\n"
+    );
+    let direct_expected = format!(
+        "direct_env_ignored:GET /direct host={addr_b} auth=none pauth=none cookie=none body=\n"
+    );
     for line in [
         "default:302 0\n",
         "same:GET /done auth=Bearer tok cookie=k=1 ct=none body=\n",
-        "cross:GET /land auth=none cookie=none body=\n",
-        "dns:GET /via-dns auth=none cookie=none body=\n",
+        cross_expected.as_str(),
+        dns_expected.as_str(),
+        vhost_expected.as_str(),
         "301:GET /done auth=none cookie=none ct=none body=\n",
         "303:GET /done auth=none cookie=none ct=none body=\n",
         "307:POST /done auth=none cookie=none ct=text/plain; charset=utf-8 body=keep7\n",
         "308:POST /done auth=none cookie=none ct=text/plain; charset=utf-8 body=keep8\n",
         "denied_net:true\n",
         "denied_dns:true\n",
+        "space_loc:true\n",
         "loop:Err(\"redirect loop detected\")\n",
         "max:Err(\"too many redirects\")\n",
         "downgrade:Err(\"refusing HTTPS to HTTP downgrade redirect\")\n",
@@ -1315,13 +1359,19 @@ fn http_client_extensions_match_the_interpreter() {
         "gz:hello-gzip ce=none\n",
         "bomb:Err(\"decompressed data exceeds limit\")\n",
         "jar_app:Some(\"a=1\")\n",
+        "jar_app_tls:Some(\"a=1; seq=1\")\n",
         "jar_apple:None\n",
         "jar_expired:None\n",
-        "proxy1:GET http://origin.example:8080/chunked host=origin.example:8080 cookie=none\n",
-        "proxy2:GET http://origin.example:8080/chunked host=origin.example:8080 cookie=px=1\n",
+        "bogus_date:true\n",
+        "cookie_cap:Err(\"Cookie header exceeds 8192 bytes\")\n",
+        proxy1_expected.as_str(),
+        proxy2_expected.as_str(),
+        "proxy_redir_denied:true\n",
+        "proxy_304:304 0 123\n",
+        "proxy_te_stacked:true\n",
         "proxy_https:Err(\"HTTPS via HTTP proxy (CONNECT tunnel) is not supported\")\n",
         "proxy_denied:Err(\"permission denied: Tcp.connect\")\n",
-        "direct_env_ignored:GET /direct auth=none cookie=none body=\n",
+        direct_expected.as_str(),
     ] {
         assert!(
             expected_out.contains(line),

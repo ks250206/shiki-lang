@@ -977,6 +977,20 @@ fn build_http_timestamp(year: Int, month: Int, day: Int, hms: (Int, Int, Int)) -
   Ok(secs * 1000)
 }
 
+fn valid_short_weekday(s: String) -> Bool {
+  match ascii_lower(s) {
+    "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun" => true,
+    _ => false,
+  }
+}
+
+fn valid_long_weekday(s: String) -> Bool {
+  match ascii_lower(s) {
+    "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" => true,
+    _ => false,
+  }
+}
+
 // Parse an RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, RFC 850, or asctime)
 // into Unix epoch milliseconds.
 pub fn parse_http_date(text: String) -> Result[Int, String] {
@@ -987,6 +1001,10 @@ pub fn parse_http_date(text: String) -> Result[Int, String] {
   let tokens = split_non_empty_spaces(trimmed)
   // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
   if tokens.len() == 6 && tokens[0].ends_with(",") {
+    let dow = tokens[0].substring(0, tokens[0].len() - 1).unwrap_or("")
+    if !valid_short_weekday(dow) {
+      return Err("invalid HTTP date")
+    }
     let tz = ascii_lower(tokens[5])
     if tz != "gmt" && tz != "utc" {
       return Err("invalid HTTP date timezone")
@@ -999,6 +1017,10 @@ pub fn parse_http_date(text: String) -> Result[Int, String] {
   }
   // Obsolete RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
   if tokens.len() == 4 && tokens[0].ends_with(",") {
+    let dow = tokens[0].substring(0, tokens[0].len() - 1).unwrap_or("")
+    if !valid_long_weekday(dow) {
+      return Err("invalid HTTP date")
+    }
     let tz = ascii_lower(tokens[3])
     if tz != "gmt" && tz != "utc" {
       return Err("invalid HTTP date timezone")
@@ -1020,6 +1042,9 @@ pub fn parse_http_date(text: String) -> Result[Int, String] {
   }
   // Obsolete asctime: "Sun Nov  6 08:49:37 1994"
   if tokens.len() == 5 && !tokens[0].ends_with(",") {
+    if !valid_short_weekday(tokens[0]) {
+      return Err("invalid HTTP date")
+    }
     let month = parse_http_month(tokens[1]).ok_or("invalid HTTP date")?
     let day = parse_ascii_uint(tokens[2]).ok_or("invalid HTTP date")?
     let hms = parse_hms(tokens[3]).ok_or("invalid HTTP date")?
@@ -1170,6 +1195,7 @@ pub fn store_set_cookie(jar: CookieJar, header_value: String, request_host: Stri
   let mut domain = origin_host
   let mut has_domain = false
   let mut path = default_cookie_path(request_path)
+  let mut has_explicit_path = false
   let mut secure = false
   let mut http_only = false
   let mut max_age_ms: Option[Int] = None
@@ -1190,7 +1216,11 @@ pub fn store_set_cookie(jar: CookieJar, header_value: String, request_host: Stri
       Some((raw_k, raw_v)) => {
         let attr = ascii_lower(raw_k.trim())
         let val = raw_v.trim()
-        if attr == "domain" {
+        if attr == "secure" {
+          secure = true
+        } else if attr == "httponly" {
+          http_only = true
+        } else if attr == "domain" {
           let stripped = match val.strip_prefix(".") {
             Some(rest) => rest,
             None => val,
@@ -1206,6 +1236,7 @@ pub fn store_set_cookie(jar: CookieJar, header_value: String, request_host: Stri
         } else if attr == "path" {
           if val.starts_with("/") && val.byte_len() <= 1024 && !has_header_ctl(val) {
             path = val
+            has_explicit_path = true
           }
         } else if attr == "max-age" {
           match parse_signed_int(val) {
@@ -1236,7 +1267,7 @@ pub fn store_set_cookie(jar: CookieJar, header_value: String, request_host: Stri
   if name.starts_with("__Secure-") && (!secure || !request_secure) {
     return jar
   }
-  if name.starts_with("__Host-") && (!secure || !request_secure || has_domain || path != "/") {
+  if name.starts_with("__Host-") && (!secure || !request_secure || has_domain || !has_explicit_path || path != "/") {
     return jar
   }
 

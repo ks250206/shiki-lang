@@ -1312,6 +1312,10 @@ fn main() effects { Console } {
   assert http.parse_http_date("Sun Nov  6 08:49:37 1994") == Ok(784111777000)
   assert http.parse_http_date("not-a-date").is_err()
   assert http.parse_http_date("Sun, 31 Feb 2026 00:00:00 GMT").is_err()
+  // Polish: invalid weekday names must be rejected.
+  assert http.parse_http_date("Bogus, 06 Nov 1994 08:49:37 GMT").is_err()
+  assert http.parse_http_date("Funday, 06-Nov-94 08:49:37 GMT").is_err()
+  assert http.parse_http_date("Bog Nov  6 08:49:37 1994").is_err()
 
   let now = 1700000000000
   let mut jar = http.cookie_jar()
@@ -1325,16 +1329,20 @@ fn main() effects { Console } {
   jar = jar.store_set_cookie("tld=bad; Domain=com; Path=/", "api.example.com", "/", true, now)
   jar = jar.store_set_cookie("other=bad; Domain=other.example.com; Path=/", "api.example.com", "/", true, now)
 
-  // Secure cookie + __Secure- / __Host- prefix enforcement.
+  // Secure cookie + __Secure- / __Host- prefix enforcement (B4).
   jar = jar.store_set_cookie("sec=yes; Path=/; Secure", "api.example.com", "/", true, now)
+  // B4(a): Secure=1 must still be recognized as Secure per RFC 6265!
+  jar = jar.store_set_cookie("sec_eq=1; Path=/; Secure=1; HttpOnly=yes", "api.example.com", "/", true, now)
   jar = jar.store_set_cookie("__Secure-bad=1; Path=/; Secure", "api.example.com", "/", false, now)
   jar = jar.store_set_cookie("__Host-ok=1; Path=/; Secure", "api.example.com", "/", true, now)
   jar = jar.store_set_cookie("__Host-bad=1; Domain=api.example.com; Path=/; Secure", "api.example.com", "/", true, now)
+  // B4(b): __Host- without explicit Path=/ must be rejected even when default path is /.
+  jar = jar.store_set_cookie("__Host-nopath=1; Secure", "api.example.com", "/login", true, now)
 
   // Path matching: /app matches /app and /app/x, NOT /apple; longest path first.
-  assert jar.header_for("api.example.com", "/app/items", true, now) == Some("sid=abc; exact=1; sec=yes; __Host-ok=1")
-  assert jar.header_for("api.example.com", "/apple", true, now) == Some("exact=1; sec=yes; __Host-ok=1")
-  // Secure cookies omitted over plain http://.
+  assert jar.header_for("api.example.com", "/app/items", true, now) == Some("sid=abc; exact=1; sec=yes; sec_eq=1; __Host-ok=1")
+  assert jar.header_for("api.example.com", "/apple", true, now) == Some("exact=1; sec=yes; sec_eq=1; __Host-ok=1")
+  // Secure cookies (including Secure=1) omitted over plain http://.
   assert jar.header_for("api.example.com", "/app", false, now) == Some("sid=abc; exact=1")
   // Different host gets nothing.
   assert jar.header_for("other.example.com", "/app", true, now) == None
@@ -1421,9 +1429,19 @@ fn http_client_redirects_security_and_semantics() {
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("");
+        let host = headers
+            .iter()
+            .find(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
         let auth = headers
             .iter()
             .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let pauth = headers
+            .iter()
+            .find(|(k, _)| k == "proxy-authorization")
             .map(|(_, v)| v.as_str())
             .unwrap_or("none");
         let cookie = headers
@@ -1437,8 +1455,9 @@ fn http_client_redirects_security_and_semantics() {
             .map(|(_, v)| v.as_str())
             .unwrap_or("none");
         let body_str = String::from_utf8_lossy(body);
-        let payload =
-            format!("{method} {target} auth={auth} cookie={cookie} ct={ct} body={body_str}");
+        let payload = format!(
+            "{method} {target} host={host} auth={auth} pauth={pauth} cookie={cookie} ct={ct} body={body_str}"
+        );
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             payload.len(),
@@ -1458,6 +1477,7 @@ fn http_client_redirects_security_and_semantics() {
     let addr_b_for_a = addr_b.clone();
     let addr_denied_for_a = addr_denied.clone();
     let port_b = addr_b.rsplit_once(':').unwrap().1.to_owned();
+    let port_b_for_a = port_b.clone();
     let addr_a = spawn_raw_http_server(move |req_line, headers, body| {
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("");
@@ -1489,13 +1509,13 @@ fn http_client_redirects_security_and_semantics() {
                 "HTTP/1.1 302 Found\r\nLocation: http://{addr_b_for_a}/land\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
             "/cross-dns" => format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port_b}/via-dns\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port_b_for_a}/via-dns\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
             "/to-denied" => format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://{addr_denied_for_a}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
             "/to-denied-dns" => format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{port_b}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{port_b_for_a}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ).into_bytes(),
             "/loop-a" => b"HTTP/1.1 302 Found\r\nLocation: /loop-b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             "/loop-b" => b"HTTP/1.1 302 Found\r\nLocation: /loop-a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
@@ -1504,6 +1524,7 @@ fn http_client_redirects_security_and_semantics() {
             "/chain-3" => b"HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             "/no-loc" => b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             "/bad-scheme" => b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/space-loc" => b"HTTP/1.1 302 Found\r\nLocation: /a b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             _ => {
                 let payload = format!("{method} {target} auth={auth} cookie={cookie} ct={ct} body={body_str}");
                 format!(
@@ -1545,16 +1566,22 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
   assert r_same.response.status == 200 && r_same.redirects == 1
   assert bytes.from_utf8(r_same.response.body)? == "GET /done auth=Bearer tok cookie=k=1 ct=none body="
 
-  // Cross-origin redirect MUST strip Authorization and Cookie!
-  let cross_req = http.get("/cross").with_header("authorization", "Bearer secret").with_header("cookie", "sid=secret")
+  // Cross-origin redirect MUST strip Authorization, Proxy-Authorization (mixed-case), and Cookie! (B3)
+  let cross_req = http.get("/cross").with_header("authorization", "Bearer secret").with_header("PrOxY-AuThOrIzAtIoN", "Basic secret").with_header("cookie", "sid=secret")
   let r_cross = await web.client_request_at(c, "ADDR_A", cross_req, 0)?
   assert r_cross.response.status == 200 && r_cross.redirects == 1
-  assert bytes.from_utf8(r_cross.response.body)? == "GET /land auth=none cookie=none ct=none body="
+  assert bytes.from_utf8(r_cross.response.body)? == "GET /land host=ADDR_B auth=none pauth=none cookie=none ct=none body="
 
-  // Cross-origin hostname redirect resolves via Dns.resolve (policy.dns + policy.network).
-  let r_dns = await web.client_request_at(c, "ADDR_A", http.get("/cross-dns").with_header("authorization", "Bearer s"), 0)?
+  // B1: Direct HTTP to hostname preserves Host: localhost:<port> (not resolved numeric IP) & strips auth/pauth!
+  let r_dns = await web.client_request_at(c, "ADDR_A", http.get("/cross-dns").with_header("authorization", "Bearer s").with_header("Proxy-Authorization", "Basic p"), 0)?
   assert r_dns.response.status == 200 && r_dns.redirects == 1
-  assert bytes.from_utf8(r_dns.response.body)? == "GET /via-dns auth=none cookie=none ct=none body="
+  assert bytes.from_utf8(r_dns.response.body)? == "GET /via-dns host=localhost:PORT_B auth=none pauth=none cookie=none ct=none body="
+
+  // B1: Direct fetch to http://localhost:<port>/app preserves Host: localhost:<port>, and custom Host is respected.
+  let r_vhost = await web.fetch_at(c, "http://localhost:PORT_B/app", http.get("/"), 0)?
+  assert bytes.from_utf8(r_vhost.response.body)? == "GET /app host=localhost:PORT_B auth=none pauth=none cookie=none ct=none body="
+  let r_custom_host = await web.fetch_at(c, "http://localhost:PORT_B/app", http.get("/").with_header("Host", "custom.local"), 0)?
+  assert bytes.from_utf8(r_custom_host.response.body)? == "GET /app host=custom.local auth=none pauth=none cookie=none ct=none body="
 
   // 301 / 302 / 303 switch POST -> GET and drop body + Content-Type.
   let p301 = await web.client_request_at(c, "ADDR_A", http.post("/r301-post").with_text_body("hello")?, 0)?
@@ -1588,15 +1615,19 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
   let e_max = await web.client_request_at(c2, "ADDR_A", http.get("/chain-1"), 0)
   assert e_max == Err("too many redirects")
 
-  // Missing Location & disallowed scheme -> Err.
+  // Missing Location, disallowed scheme, and unescaped whitespace in Location (B7) -> Err.
   assert (await web.client_request_at(c, "ADDR_A", http.get("/no-loc"), 0)).is_err()
   assert (await web.client_request_at(c, "ADDR_A", http.get("/bad-scheme"), 0)).is_err()
+  assert (await web.client_request_at(c, "ADDR_A", http.get("/space-loc"), 0)).is_err()
+  assert (await web.fetch_at(c, "http://localhost:PORT_B/a b", http.get("/"), 0)).is_err()
 
   println("redirects_ok")
   Ok(())
 }
 "#
-    .replace("ADDR_A", &addr_a);
+    .replace("ADDR_A", &addr_a)
+    .replace("ADDR_B", &addr_b)
+    .replace("PORT_B", &port_b);
 
     assert_eq!(run(&src, &policy), "redirects_ok\n");
     assert_eq!(disallowed_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1764,9 +1795,11 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
   // Corrupt gzip fails cleanly.
   assert (await web.client_request_at(c, "ADDR", http.get("/corrupt"), 0)).is_err()
 
-  // HEAD response with Content-Encoding: gzip and empty body succeeds.
+  // HEAD response with Content-Encoding: gzip and empty body succeeds and preserves metadata headers.
   let r_head = await web.client_request_at(c, "ADDR", http.request("HEAD", "/head-gz"), 0)?
   assert r_head.response.status == 200 && r_head.response.body.is_empty()
+  assert r_head.response.header("content-encoding") == Some("gzip")
+  assert r_head.response.header("content-length") == Some("0")
 
   // Uncompressed response larger than max_response_bytes fails.
   let tiny = web.client(web.ClientOptions { max_response_bytes: 5, .. })?
@@ -1791,6 +1824,17 @@ fn http_client_proxy_policy_and_env_isolation() {
     let gz_body = enc.finish().unwrap();
 
     // Explicit proxy server (granted in policy.network).
+    let target_ok_addr = address();
+    let target_ok_port = target_ok_addr.rsplit_once(':').unwrap().1.to_owned();
+    let target_hop2_addr = address();
+    let target_hop2_port = target_hop2_addr.rsplit_once(':').unwrap().1.to_owned();
+    let target_denied_addr = address();
+    let target_denied_port = target_denied_addr.rsplit_once(':').unwrap().1.to_owned();
+    let target_hop2_port_c = target_hop2_port.clone();
+    let target_denied_port_c = target_denied_port.clone();
+    let target_denied_addr_c = target_denied_addr.clone();
+    let unpermitted_proxy_forwards = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unpermitted_forwards_c = unpermitted_proxy_forwards.clone();
     let proxy_addr = spawn_raw_http_server(move |req_line, headers, body| {
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("");
@@ -1805,6 +1849,11 @@ fn http_client_proxy_policy_and_env_isolation() {
             .find(|(k, _)| k == "cookie")
             .map(|(_, v)| v.as_str())
             .unwrap_or("none");
+        if target.contains(&format!(":{target_denied_port_c}/"))
+            || target.contains("denied.invalid")
+        {
+            unpermitted_forwards_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if target.ends_with("/chunked") {
             let chunk = format!("{method} {target} host={host} cookie={cookie}");
             return format!(
@@ -1822,6 +1871,45 @@ fn http_client_proxy_policy_and_env_isolation() {
             .into_bytes();
             resp.extend_from_slice(&gz_body);
             return resp;
+        }
+        if target.ends_with("/redir-ok") {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_hop2_port_c}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if target.ends_with("/redir-denied-port") {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_denied_port_c}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if target.ends_with("/redir-denied-dns") {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{target_hop2_port_c}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if target.ends_with("/redir-ip") {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_denied_addr_c}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if target.ends_with("/redir-space") {
+            return b"HTTP/1.1 302 Found\r\nLocation: /a b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        if target.ends_with("/not-modified") {
+            return b"HTTP/1.1 304 Not Modified\r\nContent-Length: 123\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        if target.ends_with("/head-bad-cl") {
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        if target.ends_with("/te-gzip-chunked") {
+            return b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec();
+        }
+        if target.ends_with("/te-double-chunked") {
+            return b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec();
         }
         if target.ends_with("/smuggle") {
             return b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec();
@@ -1849,9 +1937,11 @@ fn http_client_proxy_policy_and_env_isolation() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nDIRECT".to_vec()
     });
 
-    // Policy grants ONLY proxy_addr and direct_addr — NOT blocked_proxy!
+    // Policy grants proxy_addr, direct_addr, target_ok_addr, target_hop2_addr + dns:["localhost"]
+    // — NOT blocked_proxy and NOT target_denied_addr!
     let policy: Policy = serde_json::from_value(json!({
-        "network": [&proxy_addr, &direct_addr]
+        "network": [&proxy_addr, &direct_addr, &target_ok_addr, &target_hop2_addr],
+        "dns": ["localhost"]
     }))
     .unwrap();
 
@@ -1866,37 +1956,59 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
   assert web.client(web.ClientOptions { proxy: Some("http://127.0.0.1"), .. }).is_err()
   assert web.client(web.ClientOptions { proxy: Some("http://u:p@127.0.0.1:8080"), .. }).is_err()
 
-  // Allowed proxy: sends absolute-form HTTP/1.1 request, handles chunked + cookies + gzip.
+  // Allowed proxy + allowed destination: sends absolute-form HTTP/1.1 request, handles chunked + cookies + gzip.
   let c = web.client(web.ClientOptions {
+    max_redirects: 3,
     proxy: Some("http://PROXY_ADDR"),
     use_cookies: true,
     auto_decompress: true,
     ..
   })?
-  let r1 = await web.fetch_at(c, "http://origin.example:8080/chunked", http.get("/"), 1000)?
+  let r1 = await web.fetch_at(c, "http://localhost:PORT_OK/chunked", http.get("/"), 1000)?
   assert r1.response.status == 200
-  assert bytes.from_utf8(r1.response.body)? == "GET http://origin.example:8080/chunked host=origin.example:8080 cookie=none"
+  assert bytes.from_utf8(r1.response.body)? == "GET http://localhost:PORT_OK/chunked host=localhost:PORT_OK cookie=none"
 
-  // Second request through proxy carries the cookie stored for origin.example!
-  let r2 = await web.fetch_at(r1.client, "http://origin.example:8080/chunked", http.get("/"), 1000)?
-  assert bytes.from_utf8(r2.response.body)? == "GET http://origin.example:8080/chunked host=origin.example:8080 cookie=px=1"
+  // Second request through proxy carries the cookie stored for localhost!
+  let r2 = await web.fetch_at(r1.client, "http://localhost:PORT_OK/chunked", http.get("/"), 1000)?
+  assert bytes.from_utf8(r2.response.body)? == "GET http://localhost:PORT_OK/chunked host=localhost:PORT_OK cookie=px=1"
 
   // POST body through proxy + gzip response through proxy.
-  let r3 = await web.fetch_at(r2.client, "http://origin.example:8080/echo", http.post("/").with_text_body("abc")?, 1000)?
-  assert bytes.from_utf8(r3.response.body)? == "POST http://origin.example:8080/echo host=origin.example:8080 body=abc"
-  let r4 = await web.fetch_at(r3.client, "http://origin.example:8080/gz", http.get("/"), 1000)?
+  let r3 = await web.fetch_at(r2.client, "http://localhost:PORT_OK/echo", http.post("/").with_text_body("abc")?, 1000)?
+  assert bytes.from_utf8(r3.response.body)? == "POST http://localhost:PORT_OK/echo host=localhost:PORT_OK body=abc"
+  let r4 = await web.fetch_at(r3.client, "http://localhost:PORT_OK/gz", http.get("/"), 1000)?
   assert bytes.from_utf8(r4.response.body)? == "proxied-gzip"
 
-  // Smuggling response (TE + CL) rejected.
-  assert (await web.fetch_at(r4.client, "http://origin.example:8080/smuggle", http.get("/"), 1000)).is_err()
+  // B2: Proxied redirect to policy-authorized target succeeds; unpermitted targets ALWAYS return Err!
+  let r_redir_ok = await web.fetch_at(r4.client, "http://localhost:PORT_OK/redir-ok", http.get("/"), 1000)?
+  assert r_redir_ok.response.status == 200 && r_redir_ok.redirects == 1
+  assert bytes.from_utf8(r_redir_ok.response.body)? == "GET http://localhost:PORT_HOP2/landed host=localhost:PORT_HOP2 body="
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/redir-denied-port", http.get("/"), 1000)).is_err()
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/redir-denied-dns", http.get("/"), 1000)).is_err()
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/redir-ip", http.get("/"), 1000)).is_err()
+  assert (await web.fetch_at(r4.client, "http://127.0.0.1:PORT_OK/echo", http.get("/"), 1000)).is_err()
+
+  // B6: Framing validation — 304 + Content-Length: 123 accepted (preserving headers);
+  // HEAD with conflicting CL, TE: gzip, chunked, TE: chunked, chunked, and TE+CL rejected!
+  let r304 = await web.fetch_at(r4.client, "http://localhost:PORT_OK/not-modified", http.get("/"), 1000)?
+  assert r304.response.status == 304 && r304.response.body.is_empty()
+  assert r304.response.header("content-length") == Some("123")
+  assert r304.response.header("content-encoding") == Some("gzip")
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/head-bad-cl", http.request("HEAD", "/"), 1000)).is_err()
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/te-gzip-chunked", http.get("/"), 1000)).is_err()
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/te-double-chunked", http.get("/"), 1000)).is_err()
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/smuggle", http.get("/"), 1000)).is_err()
+
+  // B7: Unescaped whitespace in proxied URL and proxied redirect Location rejected!
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/a b", http.get("/"), 1000)).is_err()
+  assert (await web.fetch_at(r4.client, "http://localhost:PORT_OK/redir-space", http.get("/"), 1000)).is_err()
 
   // HTTPS via plaintext HTTP proxy rejected (no plaintext fallback).
-  let r_https = await web.fetch_at(r4.client, "https://origin.example:443/x", http.get("/"), 1000)
+  let r_https = await web.fetch_at(r4.client, "https://localhost:443/x", http.get("/"), 1000)
   assert r_https == Err("HTTPS via HTTP proxy (CONNECT tunnel) is not supported")
 
   // Blocked proxy (not in policy.network) fails with permission denied!
   let c_blocked = web.client(web.ClientOptions { proxy: Some("http://BLOCKED_PROXY"), .. })?
-  let r_blocked = await web.fetch_at(c_blocked, "http://origin.example:8080/x", http.get("/"), 1000)
+  let r_blocked = await web.fetch_at(c_blocked, "http://localhost:PORT_OK/x", http.get("/"), 1000)
   assert r_blocked == Err("permission denied: Tcp.connect")
 
   // Without explicit proxy, direct request ignores HTTP_PROXY / HTTPS_PROXY env vars!
@@ -1910,8 +2022,80 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
 "#
     .replace("PROXY_ADDR", &proxy_addr)
     .replace("BLOCKED_PROXY", &blocked_proxy)
-    .replace("DIRECT_ADDR", &direct_addr);
+    .replace("DIRECT_ADDR", &direct_addr)
+    .replace("PORT_OK", &target_ok_port)
+    .replace("PORT_HOP2", &target_hop2_port);
 
     assert_eq!(run(&src, &policy), "proxy_ok\n");
     assert_eq!(blocked_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        unpermitted_proxy_forwards.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+fn http_client_clock_refresh_and_cookie_header_cap() {
+    let addr = spawn_raw_http_server(|req_line, headers, _| {
+        let target = req_line.split_whitespace().nth(1).unwrap_or("");
+        let cookie = headers
+            .iter()
+            .find(|(k, _)| k == "cookie")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        match target {
+            "/start" => b"HTTP/1.1 302 Found\r\nLocation: /delay\r\nSet-Cookie: short=alive; Path=/; Max-Age=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/delay" => {
+                // Verify cookie was sent while still fresh, then sleep past Max-Age=1!
+                assert_eq!(cookie, "short=alive");
+                std::thread::sleep(std::time::Duration::from_millis(1150));
+                b"HTTP/1.1 302 Found\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+            "/after" => {
+                let payload = format!("after:{cookie}");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .into_bytes()
+            }
+            _ => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        }
+    });
+
+    let policy: Policy = serde_json::from_value(json!({
+        "clock": true,
+        "network": [&addr]
+    }))
+    .unwrap();
+
+    let src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  // B5: Clock-aware fetch refreshes Clock.now_millis() on every hop across a delayed redirect.
+  let c = web.client(web.ClientOptions { max_redirects: 5, use_cookies: true, .. })?
+  let r = await web.client_request(c, "ADDR", http.get("/start"))?
+  assert r.response.status == 200 && r.redirects == 2
+  assert bytes.from_utf8(r.response.body)? == "after:none"
+
+  // B8: Combined manual (8190 bytes) + jar ("; a=1") Cookie header exceeding 8192 bytes returns Err!
+  let mut jar = http.cookie_jar()
+  jar = jar.store_set_cookie("a=1; Path=/", "127.0.0.1", "/", false, 1000)
+  let c_cap = web.client_with_cookies(web.ClientOptions { use_cookies: true, .. }, jar)?
+  let big_val = "x".repeat(8188)
+  let manual_8190 = "m=" + big_val
+  assert manual_8190.byte_len() == 8190
+  let over = await web.client_request_at(c_cap, "ADDR", http.get("/ok").with_header("cookie", manual_8190), 1000)
+  assert over == Err("Cookie header exceeds 8192 bytes")
+
+  println("clock_and_cap_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr);
+
+    assert_eq!(run(&src, &policy), "clock_and_cap_ok\n");
 }
