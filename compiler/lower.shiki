@@ -3994,6 +3994,11 @@ fn number_read(cx: Context, s: State, id: Int, inner: types.Ty, parse: Bool, val
 }
 
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
+  // The `u64_` functions take the record of a native program. Elsewhere a U64
+  // is an Int.
+  if !cx.p.table.native_user && t == types.Ty.TyFixed("U64") {
+    return false
+  }
   let name = "<prelude>." + prelude_method(t, member)
   cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && (cx.p.g.functions.contains_key(name) || cx.p.g.functions.contains_key(name + "_checked"))
 }
