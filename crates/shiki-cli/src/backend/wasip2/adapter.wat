@@ -22,8 +22,8 @@
   (import "wasi:random/random@0.2.0" "get-random-bytes" (func $random (param i64 i32)))
   (import "wasi:io/poll@0.2.0" "[method]pollable.block" (func $block (param i32)))
   (import "wasi:io/poll@0.2.0" "[resource-drop]pollable" (func $drop-poll (param i32)))
-  ;; Begin command
   (import "wasi:clocks/monotonic-clock@0.2.0" "subscribe-duration" (func $after (param i64) (result i32)))
+  ;; Begin command
   (import "wasi:cli/terminal-stdout@0.2.0" "get-terminal-stdout" (func $tty-out (param i32)))
   (import "wasi:cli/terminal-stderr@0.2.0" "get-terminal-stderr" (func $tty-err (param i32)))
   (import "wasi:cli/terminal-output@0.2.0" "[resource-drop]terminal-output" (func $drop-tty (param i32)))

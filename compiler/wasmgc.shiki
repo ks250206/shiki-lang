@@ -33,6 +33,7 @@ import types as source_types
 import wasm_iters
 import wasm_tasks
 import wasm_sync
+import wasm_io
 import wasm_code.{uleb, sleb, le64, bytes, name, vector, section, hex, Val, enc_val, val_key, is_ref, nullable, reference, Storage, FieldType, Composite, SubType, field, record, subtype, enc_composite, enc_subtype, func_type, i32c, i64c, call, return_call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, cast, array_get, array_get_u, array_set, array_new_default, array_copy, ref_func, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_GT_S, I64_GT_U, I64_GE_U, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I32_WRAP, I64_EXTEND_U, I64_REINTERPRET, flat}
 
 const FRAME: Int = 0
@@ -588,7 +589,8 @@ fn budget(x: Extra) -> Int {
 fn after_handlers(x: Extra) -> Int { handler_global(x) + if x.consoles { 3 } else if x.handlers >= 0 { 1 } else { 0 } }
 
 fn host_state(x: Extra) -> Int {
-  after_handlers(x) + (if x.tasks.is_some() { wasm_tasks.GLOBALS } else { 0 }) + (if x.iters.is_some() { wasm_iters.GLOBALS } else { 0 })
+  let task_globals = match x.tasks { Some(h) => wasm_tasks.global_count(h), None => 0 }
+  after_handlers(x) + task_globals + (if x.iters.is_some() { wasm_iters.GLOBALS } else { 0 })
 }
 
 // Start an entry from the host. A trap can leave the state of an earlier
@@ -4357,7 +4359,10 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if (wasi || library) && !capabilities.is_empty() {
     return Err(unsupported(entry.item.span, "host capability import"))
   }
-  let tasks = !library && shapes.uses_tasks(p)
+  // The operations that can wait share the calls that continue them.
+  let waits = async_sm.WASI_NETWORK.iter().any(fn(op: String) { syscalls.contains("shiki_" + op) })
+  if waits { syscalls = syscalls.concat(["shiki_io_step", "shiki_io_finish", "shiki_io_release", "shiki_io_cancel", "shiki_io_wait", "shiki_io_now"]) }
+  let tasks = !library && (waits || shapes.uses_tasks(p))
   if tasks { take = true }
   let closing = !library && uses_iterators(p)
   if library && (math || take) {
@@ -4435,7 +4440,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if consoles && !wasi { x = bounded_print(x, ty_print) }
   if t.byte_views { x = byte_view_helpers(t, x) }
   if tasks { x = task_runtime(p, t, x) }
-  if closing { x = iter_runtime(x, tasks) }
+  let task_globals = match x.tasks { Some(h) => wasm_tasks.global_count(h), None => 0 }
+  if closing { x = iter_runtime(x, task_globals) }
   // The state of the WASI host runtime is the first global after the stack,
   // capture budgets, handlers, tasks and iterators. The sinks follow.
   let mut sinks = if shared == Val.I32 { [] } else { [nullable(shared)] }
@@ -4485,13 +4491,18 @@ fn task_runtime(p: ir.Program, t: Table, start: Extra) -> Extra {
   let b = Body { p, f: p.functions[0], t, x: start, locals: Map.new(), pc: 0, refs: [], handler: false, out: [] }
   let (b, take) = string_helper(b, "take")
   let mut x = b.x
+  let io = if x.syscalls.contains("shiki_io_step") {
+    let at = fn(name: String) { syscall_index(b.x, "shiki_io_" + name) }
+    Some(wasm_tasks.Io { step: at("step"), finish: at("finish"), release: at("release"), cancel: at("cancel"), wait: at("wait"), now: at("now"), reserve: runtime_index(b.x, 9) })
+  } else { None }
   let h = wasm_tasks.Host {
-    wasi: x.wasi, sync: shapes.performs(p, fn(name: String) { name == "Task.guard" || !name.starts_with("Task.") }), frame: runtime_index(x, FRAME), trap: runtime_index(x, TRAP), print: runtime_index(x, PRINT), take,
+    wasi: x.wasi, io, sync: shapes.performs(p, fn(name: String) { name == "Task.guard" || !name.starts_with("Task.") }), frame: runtime_index(x, FRAME), trap: runtime_index(x, TRAP), print: runtime_index(x, PRINT), take,
     string: index_of(t, ir.Ty.String), types: x.next, globals: after_handlers(x), helpers: x.first + x.helpers.len(), data: x.data.len(),
   }
-  x = Extra { types: x.types.concat(wasm_tasks.types(h)), type_count: x.type_count + 1, next: x.next + wasm_tasks.TYPES, tasks: Some(h), ..x }
+  x = Extra { types: x.types.concat(wasm_tasks.types(h)), type_count: x.type_count + 1, next: x.next + wasm_tasks.type_count(h), tasks: Some(h), ..x }
   for text in wasm_tasks.TEXTS { if text != "" { x = Extra { data: x.data.push(bytes(text)), ..x } } }
-  runtime_functions(x, wasm_tasks.functions(h).concat(if h.sync { wasm_sync.functions(h) } else { [] }))
+  let hosted = match io { Some(calls) => wasm_io.functions(h, calls), None => [] }
+  runtime_functions(x, wasm_tasks.functions(h).concat(if h.sync { wasm_sync.functions(h) } else { [] }).concat(hosted))
 }
 
 fn runtime_functions(start: Extra, functions: Array[wasm_tasks.Function]) -> Extra {
@@ -4516,9 +4527,9 @@ fn uses_iterators(p: ir.Program) -> Bool {
   }) }) })
 }
 
-fn iter_runtime(start: Extra, tasks: Bool) -> Extra {
+fn iter_runtime(start: Extra, task_globals: Int) -> Extra {
   let mut x = start
-  let globals = after_handlers(x) + (if tasks { wasm_tasks.GLOBALS } else { 0 })
+  let globals = after_handlers(x) + task_globals
   let h = wasm_iters.Host { types: x.next, globals, helpers: x.first + x.helpers.len() }
   x = Extra { types: x.types.concat(wasm_iters.types(h)), type_count: x.type_count + 1, next: x.next + wasm_iters.TYPES, iters: Some(h), ..x }
   runtime_functions(x, wasm_iters.functions(h))
@@ -4581,7 +4592,7 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
   }
   if let Some(h) = x.tasks {
     globals = globals.concat(wasm_tasks.globals(h))
-    nglobals += wasm_tasks.GLOBALS
+    nglobals += wasm_tasks.global_count(h)
   }
   if let Some(h) = x.iters {
     globals = globals.concat(wasm_iters.globals(h))
@@ -4883,6 +4894,7 @@ fn preview(name: String) -> Array[Val] {
     "path_rename" => [i, i, i, i, i, i],
     "fd_readdir" => [i, i, i, Val.I64, i],
     "clock_time_get" => [i, Val.I64, i],
+    "shiki_io_wait" => [i, i, Val.I64],
     _ => [],
   }
 }
@@ -4908,6 +4920,11 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
     let params = preview(name)
     if !params.is_empty() {
       let (updated, ty) = add_type(next, func_type(params, [i]))
+      next = updated
+      sig = ty
+    }
+    if name == "shiki_io_now" {
+      let (updated, ty) = add_type(next, func_type([], [Val.I64]))
       next = updated
       sig = ty
     }
@@ -5771,13 +5788,20 @@ fn capability_helper(b: Body, name: String) -> (Body, Int) {
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 
-fn imported(x: Extra, name: String) -> Array[Int] {
+fn syscall_index(x: Extra, name: String) -> Int {
   for (k, s) in x.imports.iter().enumerate() {
     if s == name {
-      return call(k)
+      return k
     }
   }
-  UNREACHABLE
+  -1
+}
+
+fn imported(x: Extra, name: String) -> Array[Int] { call(syscall_index(x, name)) }
+
+fn syscall(x: Extra, name: String) -> Array[Int] {
+  let i = syscall_index(x, name)
+  if i < 0 { UNREACHABLE } else { call(i) }
 }
 
 // Materialize a byte range in the GC heap. Locals 0 and 1 are the
@@ -6037,6 +6061,99 @@ fn network_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, payloa
   Ok(put(b, [call(id)]))
 }
 
+// The bytes of the last argument, which stay in the heap until the host has
+// taken them. A number that is not a byte sets the codec error.
+fn network_bytes(b: Body, ty: ir.Ty) -> (Body, Array[Int]) {
+  if ty == ir.Ty.String {
+    return (b, [])
+  }
+  let name = "network:bytes"
+  if let Some(id) = b.x.named.get(name) {
+    return (b, call(id))
+  }
+  let t = index_of(b.t, ty)
+  let string = index_of(b.t, ir.Ty.String)
+  let j = raw_get(1)
+  let item = flat([raw_get(0), j, read_element(b, t)])
+  let code = flat([
+    raw_get(0), ARRAY_LEN, array_new_default(string), lset(2),
+    BLOCK, LOOP, j, raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1),
+    item, i64c(255), I64_GT_U, IF, assign_word(12, 1), END,
+    raw_get(2), j, item, I32_WRAP, array_set(string), j, i32c(1), I32_ADD, lset(1), br(0), END, END, raw_get(2), AS_NON_NULL, END,
+  ])
+  let (x, sig) = add_type(b.x, func_type([value_of(b.t, ty)], [Val.Ref(false, string)]))
+  let (next, id) = add_helper(x, sig, [(1, Val.I32), (1, Val.Ref(true, string))], code)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, call(id))
+}
+
+// ADR 0367. An operation that can wait: `lower.network` performs it for a
+// status until it is not -2 and then for its result. The first of these
+// starts it. Where the caller cannot suspend, the second alone starts it and
+// waits for it on this stack.
+fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
+  let run = fn(helper: String) { call(wasm_tasks.index(h, helper)) }
+  let string = index_of(start.t, ir.Ty.String)
+  let streamed = ["Http.post", "Http.request", "Tcp.exchange", "Udp.send_to"].contains(name)
+  let mut b = start
+  let mut params: Array[Val] = []
+  for arg in args { params = params.push(value_of(b.t, local_ty(b, arg))) }
+  let cache = "network:start:" + name
+  if b.x.named.get(cache).is_none() {
+    let out = args.len()
+    let mut code = flat([
+      run("current"), read(wasm_tasks.task(h), wasm_tasks.OPERATION), wasm_tasks.IS_NULL, I32_EQZ, IF, RETURN, END,
+      i32c(wasm_io.DATA), call(runtime_index(b.x, 9)), assign_word(12, 0), assign_word(16, wasm_io.DATA),
+      i32c(wasm_io.RECORD), i32c(0), i32c(wasm_io.DATA - wasm_io.RECORD), [0xfc, 11, 0], i32c(0), array_new_default(string), lset(out),
+    ])
+    for (i, arg) in args.iter().enumerate() {
+      let slot = wasm_io.ARGUMENTS + i * 8
+      if streamed && i + 1 == args.len() {
+        let (next, pack) = network_bytes(b, local_ty(b, arg))
+        b = next
+        code = code.concat(flat([raw_get(i), pack, lset(out), i32c(slot), raw_get(out), ARRAY_LEN, [0x36, 2, 4]]))
+      } else {
+        let (next, codec) = network_codec(b, local_ty(b, arg), false, span)?
+        b = next
+        code = code.concat(flat([i32c(slot), raw_get(i), call(codec)]))
+      }
+    }
+    code = code.concat(flat([
+      assign_word(16, 128), raw_get(out), AS_NON_NULL, word(12), IF_I32, i32c(0), ELSE,
+      i32c(wasm_io.ARGUMENTS), i32c(wasm_io.RECORD), syscall(b.x, "shiki_" + name), END, assign_word(12, 0), run("io_attach"), END,
+    ]))
+    let (x, sig) = add_type(b.x, func_type(params, []))
+    let (next, id) = add_helper(x, sig, [(1, Val.Ref(true, string))], code)
+    b = Body { x: Extra { named: next.named.insert(cache, id), ..next }, ..b }
+  }
+  let begin = call(b.x.named.get(cache).unwrap())
+  if ty == ir.Ty.Int {
+    for arg in args { b = get(b, arg) }
+    return Ok(put(b, [begin, run("io_poll")]))
+  }
+  let payload = match ty {
+    ir.Ty.Adt(id, ts) if b.p.adts[id].item.name == "Result" => ts[0],
+    _ => return Err(unsupported(span, name)),
+  }
+  let cached = "network:result:" + name
+  if b.x.named.get(cached).is_none() {
+    let (a, denied) = wasi_error(b, ty, "permission denied: " + name)
+    let (ready, failed) = wasi_error(a, ty, "network operation failed: " + name)
+    let (next, lift) = network_codec(ready, payload, true, span)?
+    let ret = args.len()
+    let mut code: Array[Int] = []
+    for i in 0..<args.len() { code = code.concat(raw_get(i)) }
+    code = code.concat(flat([
+      begin, run("io_settle"), run("io_take"), ltee(ret), i32c(wasm_io.DENIED), I32_EQ, IF, denied, END, raw_get(ret), I32_EQZ, IF, failed, END,
+      i32c(0), i32c(4), raw_get(ret), call(lift), word(12), IF, assign_word(12, 0), failed, END, struct_new(variant_index(b.t, ty, 0)), END,
+    ]))
+    let (x, sig) = add_type(next.x, func_type(params, [value_of(b.t, ty)]))
+    let (done, id) = add_helper(x, sig, [(1, Val.I32)], code)
+    b = Body { x: Extra { named: done.named.insert(cached, id), ..done }, ..b }
+  }
+  for arg in args { b = get(b, arg) }
+  Ok(put(b, [call(b.x.named.get(cached).unwrap())]))
+}
+
 // The proxy entry consumes the incoming request before user code runs.
 // No adapter allocations remain live across a nested outbound call.
 fn http_wrapper(p: ir.Program, obj: Object) -> Result[(Extra, Int), Unsupported] {
@@ -6068,6 +6185,9 @@ fn http_wrapper(p: ir.Program, obj: Object) -> Result[(Extra, Int), Unsupported]
 }
 
 fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
+  if let Some(h) = start.x.tasks && async_sm.NETWORK.contains(name) {
+    return network_task(start, h, name, args, ty, span)
+  }
   let payload = match ty {
     ir.Ty.Adt(id, ts) if start.p.adts[id].item.name == "Result" => ts[0],
     _ => return Err(unsupported(span, name)),
@@ -6076,7 +6196,12 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
   let fail = flat([IF, i32c(1), imported(b.x, "proc_exit"), UNREACHABLE, END])
   let grow = call(runtime_index(b.x, RESERVE))
   if b.x.imports.contains("shiki_" + name) {
-    return network_effect(start, name, args, ty, payload, span)
+    // The streams of the socket are the parents of what its waiters hold.
+    let ready = match start.x.tasks {
+      Some(h) if h.io.is_some() => put(start, [call(wasm_tasks.index(h, "io_refresh"))]),
+      _ => start,
+    }
+    return network_effect(ready, name, args, ty, payload, span)
   }
   if name == "Cli.stderr" {
     let (next, show) = printer(b, ir.Ty.String, span)?

@@ -406,6 +406,10 @@ name = "wasi_http_sockets"
 path = "tests/wasi_http_sockets.rs"
 
 [[test]]
+name = "wasip2_interruptible_net"
+path = "tests/wasip2_interruptible_net.rs"
+
+[[test]]
 name = "webgpu_conformance"
 path = "tests/webgpu_conformance.rs"
 

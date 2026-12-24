@@ -353,6 +353,7 @@ fn wasm_generation_never_imports_async_legacy() {
         "wasmgc",
         "wasm_tasks",
         "wasm_sync",
+        "wasm_io",
         "wasm_iters",
         "component",
         "testing",
