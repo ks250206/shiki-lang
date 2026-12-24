@@ -19,6 +19,7 @@ use std::{
 };
 
 pub const DEADLOCK: &CStr = c"deadlock: every task is waiting on a channel or lock";
+pub const REENTRANT_ACQUIRE: &CStr = c"semaphore: re-entrant acquire";
 pub const TIMEOUT: &CStr = c"timeout";
 /// `Http.while_open` is the only scope that ends with a resource.
 const ENDED: &CStr = c"HTTP server closed";
@@ -96,9 +97,13 @@ pub enum Body {
         cursor: i64,
     },
     Gate {
+        /// Free permits.
         permits: usize,
+        capacity: usize,
         waiting: VecDeque<u64>,
         state: Option<Item>,
+        /// How many permits each task (group id) currently holds.
+        holders: BTreeMap<u64, usize>,
     },
     Atomic(i64),
     /// Something outside the program ends the wait: an I/O completion, or
@@ -543,16 +548,29 @@ impl State {
             }
             Kind::Guard => {
                 let gate = group.gate;
-                match self.resources.get_mut(gate).map(|r| &mut r.body) {
-                    Some(Body::Gate { permits, .. }) if *permits > 0 => {
-                        *permits -= 1;
-                        self.group(id).permit = true;
-                    }
-                    Some(Body::Gate { waiting, .. }) => return waiting.push_back(id),
+                let free = match self.resources.get(gate).map(|r| &r.body) {
+                    Some(Body::Gate { permits, .. }) => *permits,
                     _ => {
                         self.group(id).error = Some(c"invalid lock handle");
                         return self.stop(id);
                     }
+                };
+                if free > 0 {
+                    if let Some(Body::Gate { permits, .. }) =
+                        self.resources.get_mut(gate).map(|r| &mut r.body)
+                    {
+                        *permits -= 1;
+                    }
+                    self.gate_hold(gate, id);
+                    self.group(id).permit = true;
+                } else if self.gate_held_by(gate, id) {
+                    self.group(id).error = Some(REENTRANT_ACQUIRE);
+                    return self.stop(id);
+                } else if let Some(Body::Gate { waiting, .. }) =
+                    self.resources.get_mut(gate).map(|r| &mut r.body)
+                {
+                    waiting.push_back(id);
+                    return;
                 }
             }
             Kind::Until => {
@@ -742,7 +760,7 @@ impl State {
         group.phase = Phase::Settled;
         let (kind, gate) = (group.kind, group.gate);
         if std::mem::take(&mut group.permit) {
-            self.unlock(gate);
+            self.unlock(gate, id);
         }
         if kind == Kind::Until
             && let Some(Body::Event { scopes, .. }) = self.body(gate)
@@ -767,18 +785,66 @@ impl State {
         }
     }
 
-    fn unlock(&mut self, gate: u64) {
+    fn gate_hold(&mut self, gate: u64, id: u64) {
+        if let Some(Body::Gate { holders, .. }) = self.resources.get_mut(gate).map(|r| &mut r.body)
+        {
+            *holders.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    fn gate_release(&mut self, gate: u64, id: u64) {
+        if let Some(Body::Gate { holders, .. }) = self.resources.get_mut(gate).map(|r| &mut r.body)
+            && let Some(count) = holders.get_mut(&id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                holders.remove(&id);
+            }
+        }
+    }
+
+    /// Whether `id` or a structured parent already holds every permit of
+    /// `gate`. Such an acquire cannot ever be granted.
+    fn gate_held_by(&self, gate: u64, id: u64) -> bool {
         let Some(Body::Gate {
+            capacity, holders, ..
+        }) = self.resources.get(gate).map(|r| &r.body)
+        else {
+            return false;
+        };
+        let total: usize = holders.values().sum();
+        if total < *capacity {
+            return false;
+        }
+        let mut held = 0;
+        let mut current = id;
+        while current != 0 {
+            held += holders.get(&current).copied().unwrap_or(0);
+            let Some(task) = self.tasks.get(current) else {
+                break;
+            };
+            current = task.parent;
+        }
+        held >= *capacity
+    }
+
+    fn unlock(&mut self, gate: u64, owner: u64) {
+        self.gate_release(gate, owner);
+        let mut next = None;
+        if let Some(Body::Gate {
             permits, waiting, ..
         }) = self.resources.get_mut(gate).map(|r| &mut r.body)
-        else {
-            return;
-        };
-        if let Some(next) = waiting.pop_front() {
+        {
+            if let Some(waiter) = waiting.pop_front() {
+                next = Some(waiter);
+            } else {
+                *permits += 1;
+            }
+        }
+        if let Some(next) = next {
+            self.gate_hold(gate, next);
             self.group(next).permit = true;
             self.launch(next);
-        } else {
-            *permits += 1;
         }
     }
 

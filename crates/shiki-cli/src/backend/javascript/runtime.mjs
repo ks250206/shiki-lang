@@ -97,7 +97,7 @@ function enter(parent, span) {
   if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
   entered = span;
   if (parent.scope !== undefined) tick(parent, span);
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, span };
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, task: parent.task ?? (parent.task = newTask(null)), span };
 }
 function leave(parent, result) {
   entered = parent.span ?? "0:0:0";
@@ -185,7 +185,9 @@ let writeOutput = text => {
   if (typeof process !== "undefined" && process.stdout?.write) process.stdout.write(text);
   else console.log(text.replace(/\n$/, ""));
 };
-function root() { return { depth: 0, workers: 1, emit: writeOutput }; }
+let nextTask = 1;
+function newTask(parent) { return { id: nextTask++, parent }; }
+function root() { return { depth: 0, workers: 1, emit: writeOutput, task: newTask(null) }; }
 // Cancellation (ADR 0172). A task inside `Task.timeout`, `Task.select` or
 // `Task.join` runs in a scope: `{ parent, end, waiters }` for a deadline
 // or a group that stops at `end`, `{ parent, grace: true }` for a `defer`
@@ -383,11 +385,13 @@ async function join(ctx, jobs, span, select = false) {
   };
   const tasks = [];
   const captureErr = ctx.error === ctx.emit;
+  const parentTask = ctx.task ?? (ctx.task = newTask(null));
   for (let i = 0; i < jobs.length; i++) {
     const emit = text => { if (i === head) pass(text); else buffers[i].push(text); };
+    const childTask = newTask(parentTask);
     const childCtx = captureErr
-      ? { ...ctx, workers, emit, error: emit, scope }
-      : { ...ctx, workers, emit, scope };
+      ? { ...ctx, workers, emit, error: emit, scope, task: childTask }
+      : { ...ctx, workers, emit, scope, task: childTask };
     tasks.push(runJob(childCtx, jobs[i], span).then(
       value => { settle(i, false); return value; },
       error => { settle(i, true); throw error; }));
@@ -1254,7 +1258,7 @@ function permutationOf(a, b) {
 // as hooks.rs does for the native targets.
 const HOOKS = new Map();
 function registerHooks(entries) { for (const [key, fn] of entries) HOOKS.set(key, fn); }
-const hookRoot = { depth: 0, workers: 1, emit: text => writeOutput(text) };
+const hookRoot = { depth: 0, workers: 1, emit: text => writeOutput(text), task: newTask(null) };
 const EXACT_KINDS = ["std::exact::BigInt", "std::exact::Rational", "std::exact::Decimal", "std::exact::BigFloat"];
 function shortName(name) { return name.split("::").at(-1); }
 // A variant that several enums of its module declare is tagged `Enum@Tag`

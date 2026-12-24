@@ -19,7 +19,7 @@ mod serial;
 mod structured;
 mod sync;
 mod system;
-pub(crate) use sync::Cell;
+pub(crate) use sync::{Cell, child_task_chain, current_task_chain, with_task_chain};
 mod web;
 pub(crate) use system::requeue as requeue_signal;
 pub(crate) use web::server_stop;
