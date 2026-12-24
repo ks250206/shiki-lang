@@ -174,7 +174,7 @@ def main():
 
         check_package(shiki, work)
         print("Both frontends, four targets and font isolation OK", flush=True)
-        for name in ("greek", "fonts", "clip_rgba_cmyk"):
+        for name in ("greek", "fonts", "clip_rgba_cmyk", "bezier_patterns_gradients"):
             rows = [
                 shiki("run", FIXTURES / f"{name}.shiki", "--no-cache", *extra)
                 for extra in (

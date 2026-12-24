@@ -191,6 +191,15 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 - **透過ラスタタイル**: `plot.Bitmap(plot.RasterTile { …, image })` と `plot.rgba_tile(box, im)` はストレートアルファの `image.Rgba8` をそのまま受け付けます。ラスター出力は背景との Porter-Duff アルファ合成、PDF は `/SMask` ソフトマスク、SVG は透過 PNG のデータ URI（`parse_svg` での往復も保持）として書き出します。EPS は PostScript Level 2 に透過マスクがないため白背景に合成します（既存の `plot.image_tile` は従来どおり白合成の `Rgb8` を返します）。
 - **CMYK PDF / EPS と PDF 圧縮**: `ex.pdf_cmyk(page)`、`ex.eps_cmyk(page)`、または `ex.encode_options(page, ex.Pdf, ex.ExportOptions { color_space: ex.Cmyk, .. })` で、PDF は `/DeviceCMYK`（`k` / `K`）、EPS は `setcmykcolor` と 4 チャネル `colorimage` を出力します。既定の `encode`・`pdf`・`eps` は従来どおり RGB です。PDF のコンテンツ・画像・`/SMask` ストリームは zlib（`/Filter /FlateDecode`）で圧縮されます。
 
+### 曲線パス・グラデーション・ハッチング
+
+`plot.DrawPath(plot.PathShape { … })` は、既存の `plot.Draw(plot.Shape { … })` の互換性を保ったまま、論文図に必要な曲線・線端・グラデーション・ハッチングを全バックエンド（SVG / PDF / EPS / ラスタ）で出力します。
+
+- **ベジェ曲線・線端・線結合・塗り規則**: `PathSeg`（`MoveTo` / `LineTo` / `QuadTo` / `CubicTo` / `Close`）、`LineCap`（`Butt` / `Round` / `Square`）、`LineJoin`（`Miter` / `Round` / `Bevel` + `miter_limit`）、`FillRule`（`NonZero` / `EvenOdd`）を指定できます。PDF は 3 次ベジェ `c`・`J`/`j`/`M`・`f*`/`B*`、EPS は `curveto`・`setlinecap`/`setlinejoin`・`eofill`、ラスタは De Casteljau 分割と正確なキャップ・ジョイン展開で描画します。
+- **線形グラデーション (`LinearGradient`)**: 2〜256 個の `GradientStop`（`offset` と透過付き `Rgba`）、`GradientUnits`（`ObjectBoundingBox` / `UserSpaceOnUse`）、および任意の `transform` を指定できます。PDF は Type 2 軸シェーディング（複数ストップ時は Type 3 ステッチ関数、RGB / CMYK 対応）、EPS はクリップされた平滑帯、ラスタは画素単位の線形補間、SVG は `<defs><linearGradient>` で出力します。
+- **ハッチング・パターン塗り (`PatternFill`)**: 白黒印刷や色覚多様性対応向けの `HatchPattern`（`Diagonal` / `BackDiagonal` / `Cross` / `Horizontal` / `Vertical` / `Dots`、間隔・線幅・背景色）および汎用タイル `TilePattern` に対応します。PDF はネイティブの `/PatternType 1` タイリングパターン（RGB / CMYK 対応）、EPS はクリップ内ベクタ反復、ラスタはタイル塗り、SVG は `<defs><pattern>` で出力します。
+- **SVG 取り込み (`parse_svg`)**: `C`/`c`/`S`/`s`/`Q`/`q`/`T`/`t` と一般楕円弧 `A`/`a`、`stroke-linecap`/`stroke-linejoin`/`stroke-miterlimit`/`fill-rule`、前方参照を含む `<linearGradient>`・`<pattern>`（`gradientTransform`/`patternTransform`・入れ子 `<g>` を含む）、および `scale`/`matrix` 変換を往復保持して読み込みます。不正なストップ・循環参照・未知の `url(#…)`・非有限座標は `Err` を返します。
+
 ### Scene の書き出しに使える文字
 
 [`std.plot.export`](../../reference/std/plot.export/) は、書体を指定しなければ PDF・EPS・ラスター画像に Plate Sans を使います。Plate Sans は Liberation Sans 2.1.5 のサブセットで、標準体と太字に次の文字があります。

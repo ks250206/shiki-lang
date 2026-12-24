@@ -182,6 +182,15 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 - **Transparent raster tiles**: `plot.Bitmap(plot.RasterTile { …, image })` and `plot.rgba_tile(box, im)` accept `image.Rgba8` with straight alpha. Bitmap output composites over existing shapes with Porter-Duff source-over, PDF writes a `/SMask` soft-mask XObject, SVG embeds an RGBA PNG data URI (preserved on `parse_svg` round-trip), and EPS mattes against white. `plot.image_tile` keeps matting to opaque `Rgb8` for compatibility.
 - **CMYK PDF and EPS**: use `ex.pdf_cmyk(page)`, `ex.eps_cmyk(page)`, or `ex.encode_options(page, ex.Pdf, ex.ExportOptions { color_space: ex.Cmyk, .. })` to emit `/DeviceCMYK` (`k`/`K`) in PDF and `setcmykcolor` / 4-channel `colorimage` in EPS. PDF content, image and `/SMask` streams are compressed with zlib (`/Filter /FlateDecode`).
 
+## Bezier curves, linear gradients and hatching patterns
+
+`plot.DrawPath(plot.PathShape { … })` adds curved paths, stroke styles, linear gradients and repeating hatch/tile patterns across SVG, PDF, EPS and bitmap export while keeping existing `plot.Draw(plot.Shape { … })` output unchanged.
+
+- **Bezier curves, caps, joins and fill rules**: `PathSeg` (`MoveTo`, `LineTo`, `QuadTo`, `CubicTo`, `Close`), `LineCap` (`Butt`, `Round`, `Square`), `LineJoin` (`Miter`, `Round`, `Bevel`, with `miter_limit`) and `FillRule` (`NonZero`, `EvenOdd`) emit native cubic Beziers (`c` / `curveto`), `J`/`j`/`M` and `setlinecap`/`setlinejoin`/`setmiterlimit`, and `f*`/`B*`/`eofill` in PDF and EPS, with bounded De Casteljau flattening and cap/join expansion in bitmap output.
+- **Linear gradients**: `FillPaint.Linear(LinearGradient { … })` supports 2 to 256 `GradientStop`s (with alpha), `ObjectBoundingBox` or `UserSpaceOnUse` units, and optional `transform`. PDF emits Type 2 axial shading with Type 3 stitched functions (in `/DeviceRGB` or `/DeviceCMYK`), EPS clips smooth axial bands, bitmap interpolates per pixel, and SVG writes `<defs><linearGradient>`.
+- **Hatching and tiled patterns**: `FillPaint.Pattern` offers `HatchPattern` (`Diagonal`, `BackDiagonal`, `Cross`, `Horizontal`, `Vertical`, `Dots` with spacing, stroke width and optional background) for B&W print and colorblind-safe figures, plus general `TilePattern` tiles. PDF emits `/PatternType 1` tiling patterns (RGB and CMYK), EPS tiles vector marks inside `clip`, bitmap rasterizes oversampled tiles, and SVG writes `<defs><pattern>`.
+- **SVG import (`parse_svg`)**: parses `C`/`c`/`S`/`s`/`Q`/`q`/`T`/`t` and general elliptical `A`/`a` arcs, `stroke-linecap`/`stroke-linejoin`/`stroke-miterlimit`/`fill-rule`, forward-referenced `<linearGradient>` and `<pattern>` definitions (with `gradientTransform`, `patternTransform` and nested groups), and full `scale`/`matrix` transforms, rejecting invalid stops, cyclic or unknown `url(#…)` references and non-finite coordinates.
+
 ## Characters available in exported plots
 
 [`std.plot.export`](../../reference/std/plot.export/) uses Plate Sans for PDF, EPS and raster output unless you supply fonts. It is a subset of Liberation Sans 2.1.5 with these characters in regular and bold.

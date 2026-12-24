@@ -608,3 +608,14 @@ fn plot_clips_rgba_cmyk_and_compression_711_713() {
     let native = repo_fixture("plot-scene/clip_rgba_cmyk.shiki", &["--target", "native"]);
     assert_eq!(interpreted, native);
 }
+
+#[test]
+fn plot_bezier_patterns_gradients_and_transforms_712() {
+    let interpreted = repo_fixture("plot-scene/bezier_patterns_gradients.shiki", INTERPRETER);
+    assert!(interpreted.ends_with("ok\n"));
+    let native = repo_fixture(
+        "plot-scene/bezier_patterns_gradients.shiki",
+        &["--target", "native"],
+    );
+    assert_eq!(interpreted, native);
+}

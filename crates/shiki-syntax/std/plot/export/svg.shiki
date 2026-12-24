@@ -7,10 +7,14 @@ import std.image
 import std.color
 import std.color.{Rgba}
 import std.plot
-import std.plot.{Point, Matrix, Mark, Shape, Scene, Text, Span, StyledSpan, StyledText, RasterTile}
+import std.plot.{
+  Point, Matrix, Mark, Shape, Scene, Text, Span, StyledSpan, StyledText, RasterTile,
+  PathSeg, LineCap, LineJoin, FillRule, GradientUnits, GradientStop, LinearGradient,
+  PatternShape, TilePattern, PatternFill, FillPaint, PathShape,
+}
 
 struct Paint {
-  matrix: Matrix, font: String, fill: String, stroke: String, alpha: F64, fa: F64, sa: F64, width: F64, dash: Array[F64], size: F64, weight: Bool, italic: Bool, anchor: String, dy: F64
+  matrix: Matrix, font: String, fill: String, stroke: String, alpha: F64, fa: F64, sa: F64, width: F64, dash: Array[F64], size: F64, weight: Bool, italic: Bool, anchor: String, dy: F64, cap: LineCap, join: LineJoin, miter_limit: F64, fill_rule: FillRule
 }
 fn number(s: String) -> Result[F64, String] {
   let x = s.to_f64().ok_or("expected number: " + s)?
@@ -130,6 +134,36 @@ fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
       "opacity" => { style.alpha = parent.alpha * number(v)? },
       "stroke-width" => { style.width = number(v)? },
       "stroke-dasharray" => { style.dash = if v == "none" { [] } else { numbers(v)? } },
+      "stroke-linecap" => {
+        style.cap = match v.trim() {
+          "butt" => LineCap.Butt,
+          "round" => LineCap.Round,
+          "square" => LineCap.Square,
+          _ => return Err("unsupported stroke-linecap: " + v.trim()),
+        }
+      },
+      "stroke-linejoin" => {
+        style.join = match v.trim() {
+          "miter" => LineJoin.Miter,
+          "round" => LineJoin.Round,
+          "bevel" => LineJoin.Bevel,
+          _ => return Err("unsupported stroke-linejoin: " + v.trim()),
+        }
+      },
+      "stroke-miterlimit" => {
+        let ml = number(v)?
+        if ml < 1.0 {
+          return Err("invalid miter limit")
+        }
+        style.miter_limit = ml
+      },
+      "fill-rule" => {
+        style.fill_rule = match v.trim() {
+          "nonzero" => FillRule.NonZero,
+          "evenodd" => FillRule.EvenOdd,
+          _ => return Err("unsupported fill-rule: " + v.trim()),
+        }
+      },
       "font-weight" => { style.weight = v == "bold" || v == "bolder" || v.to_f64().unwrap_or(0.0) >= 600.0 },
       "font-family" => { style.font = v },
       "font-style" => { style.italic = v == "italic" || v.starts_with("oblique") },
@@ -173,77 +207,459 @@ fn oval(m: Matrix, rx: F64, ry: F64) -> Array[Point] {
   }
   pts.push(pts[0])
 }
-fn parse_path(m: Matrix, raw: String, limit: Int) -> Result[Array[Array[Point]], String] {
-  let mut remaining = limit
-  let mut s = raw.replace(",", " ")
-  for c in ["M", "L", "H", "V", "h", "v", "Z", "z", "A"] { s = s.replace(c, " " + c + " ") }
-  let words = s.split_whitespace()
-  if words.is_empty() {
-    return Err("empty path")
+fn oval_segs(m: Matrix, rx: F64, ry: F64) -> Array[PathSeg] {
+  let kx = 0.5522847498307936 * rx
+  let ky = 0.5522847498307936 * ry
+  [
+    PathSeg.MoveTo(m.apply(rx, 0.0)),
+    PathSeg.CubicTo(m.apply(rx, ky), m.apply(kx, ry), m.apply(0.0, ry)),
+    PathSeg.CubicTo(m.apply(-kx, ry), m.apply(-rx, ky), m.apply(-rx, 0.0)),
+    PathSeg.CubicTo(m.apply(-rx, -ky), m.apply(-kx, -ry), m.apply(0.0, -ry)),
+    PathSeg.CubicTo(m.apply(kx, -ry), m.apply(rx, -ky), m.apply(rx, 0.0)),
+    PathSeg.Close,
+  ]
+}
+
+fn is_path_ws(c: Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ','
+}
+
+fn is_path_cmd(c: Char) -> Bool {
+  match c {
+    'M' | 'm' | 'L' | 'l' | 'H' | 'h' | 'V' | 'v' | 'C' | 'c' | 'S' | 's' | 'Q' | 'q' | 'T' | 't' | 'A' | 'a' | 'Z' | 'z' => true,
+    _ => false,
   }
-  let mut parts: Array[Array[Point]] = []
-  let mut path: Array[Point] = []
-  let mut x = 0.0
-  let mut y = 0.0
-  let mut i = 0
-  let mut cmd = ""
-  while i < words.len() {
-    if words[i].to_f64().is_none() { cmd = words[i]
+}
+
+fn is_digit_char(c: Char) -> Bool {
+  let code = c.to_int()
+  code >= 48 && code <= 57
+}
+
+fn skip_path_ws(chars: Array[Char], start: Int) -> Int {
+  let mut i = start
+  while i < chars.len() && is_path_ws(chars[i]) { i += 1 }
+  i
+}
+
+fn read_path_num(chars: Array[Char], start: Int) -> Result[(F64, Int), String] {
+  let mut i = skip_path_ws(chars, start)
+  if i >= chars.len() {
+    return Err("missing coordinate")
+  }
+  let mut tok = ""
+  if chars[i] == '+' || chars[i] == '-' {
+    tok += chars[i].to_string()
+    i += 1
+  }
+  let mut digits = 0
+  while i < chars.len() && is_digit_char(chars[i]) {
+    tok += chars[i].to_string()
+    i += 1
+    digits += 1
+  }
+  if i < chars.len() && chars[i] == '.' {
+    tok += "."
+    i += 1
+    while i < chars.len() && is_digit_char(chars[i]) {
+      tok += chars[i].to_string()
+      i += 1
+      digits += 1
+    }
+  }
+  if digits == 0 {
+    return Err("expected number in path")
+  }
+  if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+    tok += chars[i].to_string()
+    i += 1
+    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+      tok += chars[i].to_string()
       i += 1
     }
-    // A half arc adds eleven samples plus its endpoint. Closing a path
-    // repeats the first point. Charge them before growing the contour.
-    remaining -= if cmd == "A" { 12 } else { 1 }
-    if remaining < 0 {
-      return Err("SVG point limit exceeded")
+    let mut exp_digits = 0
+    while i < chars.len() && is_digit_char(chars[i]) {
+      tok += chars[i].to_string()
+      i += 1
+      exp_digits += 1
     }
-    if cmd == "Z" || cmd == "z" {
-      if path.is_empty() {
+    if exp_digits == 0 {
+      return Err("expected exponent in path")
+    }
+  }
+  Ok((number(tok)?, i))
+}
+
+fn read_arc_flag(chars: Array[Char], start: Int) -> Result[(Int, Int), String] {
+  let i = skip_path_ws(chars, start)
+  if i >= chars.len() {
+    return Err("missing arc flag")
+  }
+  if chars[i] == '0' {
+    return Ok((0, i + 1))
+  }
+  if chars[i] == '1' {
+    return Ok((1, i + 1))
+  }
+  Err("invalid arc flag")
+}
+
+// W3C SVG 1.1 Appendix F.6 endpoint-to-center elliptical arc conversion into cubic Beziers.
+fn arc_to_cubics(m: Matrix, x1: F64, y1: F64, rx_in: F64, ry_in: F64, phi_deg: F64, large_arc: Int, sweep: Int, x2: F64, y2: F64) -> Array[PathSeg] {
+  if (x1 - x2).abs() < 1e-12 && (y1 - y2).abs() < 1e-12 {
+    return []
+  }
+  let mut rx = rx_in.abs()
+  let mut ry = ry_in.abs()
+  if rx < 1e-12 || ry < 1e-12 {
+    return [PathSeg.LineTo(m.apply(x2, y2))]
+  }
+  let phi = phi_deg * 0.017453292519943295
+  let cos_p = phi.cos()
+  let sin_p = phi.sin()
+  let dx2 = (x1 - x2) * 0.5
+  let dy2 = (y1 - y2) * 0.5
+  let x1p = cos_p * dx2 + sin_p * dy2
+  let y1p = -sin_p * dx2 + cos_p * dy2
+  let mut rx2 = rx * rx
+  let mut ry2 = ry * ry
+  let x1p2 = x1p * x1p
+  let y1p2 = y1p * y1p
+  let lam = x1p2 / rx2 + y1p2 / ry2
+  if lam > 1.0 {
+    let s = lam.sqrt()
+    rx *= s
+    ry *= s
+    rx2 = rx * rx
+    ry2 = ry * ry
+  }
+  let den = rx2 * y1p2 + ry2 * x1p2
+  let num = (rx2 * ry2 - den).max(0.0)
+  let sign = if large_arc == sweep { -1.0 } else { 1.0 }
+  let coef = if den <= 1e-18 { 0.0 } else { sign * (num / den).sqrt() }
+  let cxp = coef * (rx * y1p / ry)
+  let cyp = coef * (-ry * x1p / rx)
+  let cx = cos_p * cxp - sin_p * cyp + (x1 + x2) * 0.5
+  let cy = sin_p * cxp + cos_p * cyp + (y1 + y2) * 0.5
+  let ux = (x1p - cxp) / rx
+  let uy = (y1p - cyp) / ry
+  let vx = (-x1p - cxp) / rx
+  let vy = (-y1p - cyp) / ry
+  let theta1 = uy.atan2(ux)
+  let mut dtheta = (ux * vy - uy * vx).atan2(ux * vx + uy * vy)
+  let two_pi = 6.283185307179586
+  if sweep == 0 && dtheta > 0.0 { dtheta -= two_pi }
+  if sweep == 1 && dtheta < 0.0 { dtheta += two_pi }
+  let n_segs = ((dtheta.abs() / 0.7853981633974483 - 1e-9).ceil().to_int().unwrap_or(1)).max(1).min(8)
+  let step = dtheta / n_segs.to_f64()
+  let alpha = (4.0 / 3.0) * (step * 0.25).tan()
+  let map_ellipse = fn(u: F64, v: F64) -> Point {
+    m.apply(cx + cos_p * rx * u - sin_p * ry * v, cy + sin_p * rx * u + cos_p * ry * v)
+  }
+  let mut out: Array[PathSeg] = []
+  for k in 0..<n_segs {
+    let a1 = theta1 + k.to_f64() * step
+    let a2 = theta1 + (k + 1).to_f64() * step
+    let ca1 = a1.cos()
+    let sa1 = a1.sin()
+    let ca2 = a2.cos()
+    let sa2 = a2.sin()
+    let c1 = map_ellipse(ca1 - alpha * sa1, sa1 + alpha * ca1)
+    let c2 = map_ellipse(ca2 + alpha * sa2, sa2 - alpha * ca2)
+    let p2 = if k + 1 == n_segs { m.apply(x2, y2) } else { map_ellipse(ca2, sa2) }
+    out = out.push(PathSeg.CubicTo(c1, c2, p2))
+  }
+  out
+}
+
+// Parse full SVG path data (M/m, L/l, H/h, V/v, C/c, S/s, Q/q, T/t, A/a, Z/z).
+// Returns `(segments, has_curves, point_cost)`.
+fn parse_path_segs(m: Matrix, raw: String, limit: Int) -> Result[(Array[PathSeg], Bool, Int), String] {
+  let chars = raw.chars().collect()
+  let mut i = skip_path_ws(chars, 0)
+  if i >= chars.len() {
+    return Err("empty path")
+  }
+  let mut segs: Array[PathSeg] = []
+  let mut has_curves = false
+  let mut cost = 0
+  let mut remaining = limit
+  let mut cur_x = 0.0
+  let mut cur_y = 0.0
+  let mut start_x = 0.0
+  let mut start_y = 0.0
+  let mut has_point = false
+  let mut active = false
+  let mut cmd = ' '
+  let mut prev_cmd = ' '
+  let mut prev_c2_x = 0.0
+  let mut prev_c2_y = 0.0
+  let mut prev_q_x = 0.0
+  let mut prev_q_y = 0.0
+  while i < chars.len() {
+    if is_path_cmd(chars[i]) {
+      cmd = chars[i]
+      i = skip_path_ws(chars, i + 1)
+    } else if cmd == ' ' {
+      return Err("unsupported path operation " + chars[i].to_string())
+    }
+    if cmd == 'Z' || cmd == 'z' {
+      remaining -= 1
+      if remaining < 0 {
+        return Err("SVG point limit exceeded")
+      }
+      if !active {
         return Err("close without point")
       }
-      parts = parts.push(path.push(path[0]))
-      path = []
-      cmd = ""
+      segs = segs.push(PathSeg.Close)
+      cost += 1
+      cur_x = start_x
+      cur_y = start_y
+      active = false
+      prev_cmd = cmd
+      cmd = ' '
       continue
     }
-    let u = number(words.get(i).ok_or("missing coordinate")?)?
-    i += 1
-    if cmd != "M" && path.is_empty() {
+    if cmd != 'M' && cmd != 'm' && !has_point {
       return Err("expected moveto")
     }
     match cmd {
-      "M" | "L" => {
-        if cmd == "M" && !path.is_empty() { parts = parts.push(path)
+      'M' | 'm' => {
+        let (u, i1) = read_path_num(chars, i)?
+        let (v, i2) = read_path_num(chars, i1)?
+        i = skip_path_ws(chars, i2)
+        remaining -= 1
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        cur_x = if cmd == 'm' && has_point { cur_x + u } else { u }
+        cur_y = if cmd == 'm' && has_point { cur_y + v } else { v }
+        start_x = cur_x
+        start_y = cur_y
+        has_point = true
+        active = true
+        segs = segs.push(PathSeg.MoveTo(m.apply(cur_x, cur_y)))
+        cost += 1
+        prev_cmd = cmd
+        cmd = if cmd == 'm' { 'l' } else { 'L' }
+      },
+      'L' | 'l' => {
+        let (u, i1) = read_path_num(chars, i)?
+        let (v, i2) = read_path_num(chars, i1)?
+        i = skip_path_ws(chars, i2)
+        remaining -= 1
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        cur_x = if cmd == 'l' { cur_x + u } else { u }
+        cur_y = if cmd == 'l' { cur_y + v } else { v }
+        active = true
+        segs = segs.push(PathSeg.LineTo(m.apply(cur_x, cur_y)))
+        cost += 1
+        prev_cmd = cmd
+      },
+      'H' | 'h' => {
+        let (u, i1) = read_path_num(chars, i)?
+        i = skip_path_ws(chars, i1)
+        remaining -= 1
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        cur_x = if cmd == 'h' { cur_x + u } else { u }
+        active = true
+        segs = segs.push(PathSeg.LineTo(m.apply(cur_x, cur_y)))
+        cost += 1
+        prev_cmd = cmd
+      },
+      'V' | 'v' => {
+        let (v, i1) = read_path_num(chars, i)?
+        i = skip_path_ws(chars, i1)
+        remaining -= 1
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        cur_y = if cmd == 'v' { cur_y + v } else { v }
+        active = true
+        segs = segs.push(PathSeg.LineTo(m.apply(cur_x, cur_y)))
+        cost += 1
+        prev_cmd = cmd
+      },
+      'C' | 'c' => {
+        let (x1, i1) = read_path_num(chars, i)?
+        let (y1, i2) = read_path_num(chars, i1)?
+        let (x2, i3) = read_path_num(chars, i2)?
+        let (y2, i4) = read_path_num(chars, i3)?
+        let (x, i5) = read_path_num(chars, i4)?
+        let (y, i6) = read_path_num(chars, i5)?
+        i = skip_path_ws(chars, i6)
+        remaining -= 3
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        let rel = cmd == 'c'
+        let c1x = if rel { cur_x + x1 } else { x1 }
+        let c1y = if rel { cur_y + y1 } else { y1 }
+        let c2x = if rel { cur_x + x2 } else { x2 }
+        let c2y = if rel { cur_y + y2 } else { y2 }
+        cur_x = if rel { cur_x + x } else { x }
+        cur_y = if rel { cur_y + y } else { y }
+        prev_c2_x = c2x
+        prev_c2_y = c2y
+        has_curves = true
+        active = true
+        segs = segs.push(PathSeg.CubicTo(m.apply(c1x, c1y), m.apply(c2x, c2y), m.apply(cur_x, cur_y)))
+        cost += 3
+        prev_cmd = cmd
+      },
+      'S' | 's' => {
+        let (x2, i1) = read_path_num(chars, i)?
+        let (y2, i2) = read_path_num(chars, i1)?
+        let (x, i3) = read_path_num(chars, i2)?
+        let (y, i4) = read_path_num(chars, i3)?
+        i = skip_path_ws(chars, i4)
+        remaining -= 3
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        let rel = cmd == 's'
+        let is_cubic = prev_cmd == 'C' || prev_cmd == 'c' || prev_cmd == 'S' || prev_cmd == 's'
+        let c1x = if is_cubic { 2.0 * cur_x - prev_c2_x } else { cur_x }
+        let c1y = if is_cubic { 2.0 * cur_y - prev_c2_y } else { cur_y }
+        let c2x = if rel { cur_x + x2 } else { x2 }
+        let c2y = if rel { cur_y + y2 } else { y2 }
+        cur_x = if rel { cur_x + x } else { x }
+        cur_y = if rel { cur_y + y } else { y }
+        prev_c2_x = c2x
+        prev_c2_y = c2y
+        has_curves = true
+        active = true
+        segs = segs.push(PathSeg.CubicTo(m.apply(c1x, c1y), m.apply(c2x, c2y), m.apply(cur_x, cur_y)))
+        cost += 3
+        prev_cmd = cmd
+      },
+      'Q' | 'q' => {
+        let (qx, i1) = read_path_num(chars, i)?
+        let (qy, i2) = read_path_num(chars, i1)?
+        let (x, i3) = read_path_num(chars, i2)?
+        let (y, i4) = read_path_num(chars, i3)?
+        i = skip_path_ws(chars, i4)
+        remaining -= 2
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        let rel = cmd == 'q'
+        let cx = if rel { cur_x + qx } else { qx }
+        let cy = if rel { cur_y + qy } else { qy }
+        cur_x = if rel { cur_x + x } else { x }
+        cur_y = if rel { cur_y + y } else { y }
+        prev_q_x = cx
+        prev_q_y = cy
+        has_curves = true
+        active = true
+        segs = segs.push(PathSeg.QuadTo(m.apply(cx, cy), m.apply(cur_x, cur_y)))
+        cost += 2
+        prev_cmd = cmd
+      },
+      'T' | 't' => {
+        let (x, i1) = read_path_num(chars, i)?
+        let (y, i2) = read_path_num(chars, i1)?
+        i = skip_path_ws(chars, i2)
+        remaining -= 2
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        let rel = cmd == 't'
+        let is_quad = prev_cmd == 'Q' || prev_cmd == 'q' || prev_cmd == 'T' || prev_cmd == 't'
+        let cx = if is_quad { 2.0 * cur_x - prev_q_x } else { cur_x }
+        let cy = if is_quad { 2.0 * cur_y - prev_q_y } else { cur_y }
+        cur_x = if rel { cur_x + x } else { x }
+        cur_y = if rel { cur_y + y } else { y }
+        prev_q_x = cx
+        prev_q_y = cy
+        has_curves = true
+        active = true
+        segs = segs.push(PathSeg.QuadTo(m.apply(cx, cy), m.apply(cur_x, cur_y)))
+        cost += 2
+        prev_cmd = cmd
+      },
+      'A' | 'a' => {
+        let (rx, i1) = read_path_num(chars, i)?
+        let (ry, i2) = read_path_num(chars, i1)?
+        let (rot, i3) = read_path_num(chars, i2)?
+        let (large_arc, i4) = read_arc_flag(chars, i3)?
+        let (sweep, i5) = read_arc_flag(chars, i4)?
+        let (x, i6) = read_path_num(chars, i5)?
+        let (y, i7) = read_path_num(chars, i6)?
+        i = skip_path_ws(chars, i7)
+        let rel = cmd == 'a'
+        let nx = if rel { cur_x + x } else { x }
+        let ny = if rel { cur_y + y } else { y }
+        let arc_segs = arc_to_cubics(m, cur_x, cur_y, rx, ry, rot, large_arc, sweep, nx, ny)
+        let arc_cost = if arc_segs.is_empty() { 0 } else {
+          let mut c = 0
+          for s in arc_segs {
+            c += match s { PathSeg.CubicTo(_, _, _) => 3, _ => 1 }
+          }
+          c
+        }
+        remaining -= arc_cost
+        if remaining < 0 {
+          return Err("SVG point limit exceeded")
+        }
+        for s in arc_segs { segs = segs.push(s) }
+        cost += arc_cost
+        cur_x = nx
+        cur_y = ny
+        has_curves = true
+        active = true
+        prev_cmd = cmd
+      },
+      _ => return Err("unsupported path operation " + cmd.to_string()),
+    }
+  }
+  if segs.is_empty() {
+    return Err("empty path")
+  }
+  Ok((segs, has_curves, cost))
+}
+
+fn segs_to_contours(segs: Array[PathSeg]) -> Array[Array[Point]] {
+  let mut parts: Array[Array[Point]] = []
+  let mut path: Array[Point] = []
+  let mut start = Point { x: 0.0, y: 0.0 }
+  for seg in segs {
+    match seg {
+      PathSeg.MoveTo(p) => {
+        if !path.is_empty() { parts = parts.push(path) }
+        path = [p]
+        start = p
+      },
+      PathSeg.LineTo(p) => {
+        if path.is_empty() { path = [start] }
+        path = path.push(p)
+      },
+      PathSeg.Close => {
+        if !path.is_empty() {
+          parts = parts.push(path.push(path[0]))
           path = []
         }
-        x = u
-        y = number(words.get(i).ok_or("expected y")?)?
-        i += 1
-        cmd = "L"
       },
-      "H" => { x = u }, "V" => { y = u }, "h" => { x += u }, "v" => { y += u },
-      "A" => {
-        // std.plot's circle marker consists of two horizontal half arcs.
-        if i + 6 > words.len() || number(words[i])? != u || words[i + 1] != "0" || words[i + 2] != "1" || words[i + 3] != "0" || number(words[i + 5])? != y {
-          return Err("unsupported arc")
-        }
-        let end = number(words[i + 4])?
-        if ((x - end).abs() - 2.0 * u).abs() > 0.003 {
-          return Err("unsupported arc radius")
-        }
-        for j in 1..<12 {
-          let t = j.to_f64() * 3.141592653589793 / 12.0
-          path = path.push(m.apply((x + end + (x - end) * t.cos()) / 2.0, y + (end - x) * 0.5 * t.sin()))
-        }
-        x = end
-        i += 6
-      },
-      _ => return Err("unsupported path operation " + cmd),
+      _ => (),
     }
-    path = path.push(m.apply(x, y))
   }
   if !path.is_empty() { parts = parts.push(path) }
-  Ok(parts)
+  parts
+}
+
+fn parse_path(m: Matrix, raw: String, limit: Int) -> Result[Array[Array[Point]], String] {
+  let (segs, has_curves, _) = parse_path_segs(m, raw, limit)?
+  if !has_curves {
+    return Ok(segs_to_contours(segs))
+  }
+  let flat = plot.flatten_segments(segs, 0.25)
+  let mut out: Array[Array[Point]] = []
+  for item in flat { out = out.push(item.0) }
+  Ok(out)
 }
 
 fn be32(b: bytes.Bytes, at: Int) -> Int {
@@ -697,13 +1113,141 @@ fn shade(stops: Array[(F64, Rgba)], t: F64) -> Result[Rgba, String] {
   }
   Ok(stops[stops.len() - 1].1)
 }
-fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradient], limit: Int, href_override: Option[String]) -> Result[(Array[Mark], Int), String] {
+fn parse_url_id(raw: String) -> Result[Option[String], String] {
+  let s = raw.trim()
+  if !s.starts_with("url(") {
+    return Ok(None)
+  }
+  if s.starts_with("url(#") && s.ends_with(")") {
+    let id = s.substring(5, s.len() - 1).unwrap_or("")
+    if id.is_empty() {
+      return Err("invalid paint server reference")
+    }
+    return Ok(Some(id))
+  }
+  Err("unsupported paint server: " + s)
+}
+
+fn is_identity(m: Matrix) -> Bool {
+  m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.x == 0.0 && m.y == 0.0
+}
+
+struct Defs {
+  clips: Array[ClipDef],
+  lin_grads: Array[(String, LinearGradient)],
+  rad_grads: Array[Gradient],
+  patterns: Array[(String, TilePattern)],
+}
+
+fn find_lin_grad(defs: Defs, id: String) -> Option[LinearGradient] {
+  for item in defs.lin_grads {
+    if item.0 == id {
+      return Some(item.1)
+    }
+  }
+  None
+}
+
+fn find_pattern(defs: Defs, id: String) -> Option[TilePattern] {
+  for item in defs.patterns {
+    if item.0 == id {
+      return Some(item.1)
+    }
+  }
+  None
+}
+
+fn find_rad_grad(defs: Defs, id: String) -> Option[Gradient] {
+  for g in defs.rad_grads {
+    if g.name == id {
+      return Some(g)
+    }
+  }
+  None
+}
+
+fn contours_to_segs(contours: Array[Array[Point]]) -> Array[PathSeg] {
+  let mut segs: Array[PathSeg] = []
+  for path in contours {
+    if path.is_empty() { continue }
+    segs = segs.push(PathSeg.MoveTo(path[0]))
+    for i in 1..<path.len() {
+      if i == path.len() - 1 && path[i] == path[0] {
+        segs = segs.push(PathSeg.Close)
+      } else {
+        segs = segs.push(PathSeg.LineTo(path[i]))
+      }
+    }
+  }
+  segs
+}
+
+fn element_local_bounds(el: xml.Element, w: F64, h: F64) -> Result[Option[plot.Rect], String] {
+  let id = plot.translate(0.0, 0.0)
+  match el.name {
+    "rect" => {
+      let x = num(el, "x", 0.0)?
+      let y = num(el, "y", 0.0)?
+      let dx = if el.attr("width") == Some("100%") { w } else { num(el, "width", 0.0)? }
+      let dy = if el.attr("height") == Some("100%") { h } else { num(el, "height", 0.0)? }
+      Ok(Some(plot.Rect { x, y, w: dx, h: dy }))
+    },
+    "circle" | "ellipse" => {
+      let cx = num(el, "cx", 0.0)?
+      let cy = num(el, "cy", 0.0)?
+      let r = num(el, "r", 0.0)?
+      let a = num(el, "rx", r)?
+      let b = num(el, "ry", r)?
+      Ok(Some(plot.Rect { x: cx - a, y: cy - b, w: 2.0 * a, h: 2.0 * b }))
+    },
+    "polygon" => {
+      let coords = numbers(el.attr("points").ok_or("missing polygon points")?)?
+      let mut min_x = coords[0]
+      let mut min_y = coords[1]
+      let mut max_x = min_x
+      let mut max_y = min_y
+      let mut k = 2
+      while k < coords.len() {
+        min_x = min_x.min(coords[k])
+        max_x = max_x.max(coords[k])
+        min_y = min_y.min(coords[k + 1])
+        max_y = max_y.max(coords[k + 1])
+        k += 2
+      }
+      Ok(Some(plot.Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }))
+    },
+    "path" => {
+      let (segs, _, _) = parse_path_segs(id, el.attr("d").ok_or("missing path")?, 262144)?
+      Ok(plot.path_bounds(segs))
+    },
+    _ => Ok(None),
+  }
+}
+
+fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, href_override: Option[String]) -> Result[(Array[Mark], Int), String] {
   let mut remaining = limit
   let mut result: Array[Mark] = []
   let m = style.matrix
-  let mut contours: Array[Array[Point]] = []
-  let radial = style.fill.starts_with("url(")
-  let fill = !radial && style.fill != "none" && el.name != "line"
+  let url_id = parse_url_id(style.fill)?
+  let is_url = url_id.is_some()
+  let mut lin_fill: Option[LinearGradient] = None
+  let mut pat_fill: Option[TilePattern] = None
+  let mut rad_fill: Option[Gradient] = None
+  if let Some(id) = url_id {
+    if let Some(lg) = find_lin_grad(defs, id) {
+      lin_fill = Some(lg)
+    } else if let Some(tp) = find_pattern(defs, id) {
+      pat_fill = Some(tp)
+    } else if let Some(rg) = find_rad_grad(defs, id) {
+      rad_fill = Some(rg)
+    } else {
+      return Err("unknown paint server: " + id)
+    }
+  }
+  let radial = rad_fill.is_some()
+  let paint_server_fill = (lin_fill.is_some() || pat_fill.is_some()) && el.name != "line"
+  let solid_fill = !is_url && style.fill != "none" && el.name != "line"
+  let fill = solid_fill || paint_server_fill
   let stroke = style.stroke != "none" && style.width > 0.0
   // Fill and stroke are separate marks. Even an unpainted path costs one
   // traversal, so it cannot bypass the document's expansion limit.
@@ -711,6 +1255,10 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
   if radial && el.name != "circle" && el.name != "ellipse" {
     return Err("radial fill requires an ellipse")
   }
+  let mut contours: Array[Array[Point]] = []
+  let mut segs: Array[PathSeg] = []
+  let mut has_curves = false
+  let mut seg_cost = 0
   match el.name {
     "image" => {
       let src = match href_override { Some(s) => s, None => el.attr("href").ok_or("missing embedded image")? }
@@ -735,26 +1283,26 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
       if a <= 0.0 || b <= 0.0 {
         return Err("invalid ellipse")
       }
-      if !radial || stroke { contours = [oval(center, a, b)] }
-      if radial {
-        for g in gradients {
-          if style.fill != "url(#" + g.name + ")" { continue }
-          // Nested ellipses converge on the highlight, never crossing the silhouette.
-          for i in 0..<32 {
-            let t = 1.0 - i.to_f64() / 32.0
-            let ink = shade(g.stops, t)?
-            let at = center.shift(-0.34 * a * (1.0 - t), -0.42 * b * (1.0 - t))
-            let ring = oval(at, a * t, b * t)
-            remaining -= ring.len()
-            if remaining < 0 {
-              return Err("SVG point limit exceeded")
-            }
-            result = result.push(plot.Draw(Shape { contours: [ring], ink: ink, width: 0.0, dash: [] }))
+      if let Some(g) = rad_fill {
+        if stroke { contours = [oval(center, a, b)] }
+        // Nested ellipses converge on the highlight, never crossing the silhouette.
+        for i in 0..<32 {
+          let t = 1.0 - i.to_f64() / 32.0
+          let ink = shade(g.stops, t)?
+          let at = center.shift(-0.34 * a * (1.0 - t), -0.42 * b * (1.0 - t))
+          let ring = oval(at, a * t, b * t)
+          remaining -= ring.len()
+          if remaining < 0 {
+            return Err("SVG point limit exceeded")
           }
+          result = result.push(plot.Draw(Shape { contours: [ring], ink: ink, width: 0.0, dash: [] }))
         }
-        if result.is_empty() {
-          return Err("unknown gradient")
-        }
+      } else if paint_server_fill {
+        segs = oval_segs(center, a, b)
+        has_curves = true
+        seg_cost = 14
+      } else {
+        contours = [oval(center, a, b)]
       }
     },
     "rect" => {
@@ -782,19 +1330,113 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
       contours = [pts]
     },
     "line" => { contours = [[m.apply(num(el, "x1", 0.0)?, num(el, "y1", 0.0)?), m.apply(num(el, "x2", 0.0)?, num(el, "y2", 0.0)?)]] },
-    "path" => { contours = parse_path(m, el.attr("d").ok_or("missing path")?, remaining / copies)? },
+    "path" => {
+      let (parsed_segs, curves, cost) = parse_path_segs(m, el.attr("d").ok_or("missing path")?, remaining / copies)?
+      if curves {
+        segs = parsed_segs
+        has_curves = true
+        seg_cost = cost
+      } else {
+        contours = segs_to_contours(parsed_segs)
+      }
+    },
     _ => return Err("unsupported SVG element " + el.name),
   }
-  for path in contours { remaining -= copies * path.len() }
+  if has_curves {
+    remaining -= copies * seg_cost
+  } else {
+    for path in contours { remaining -= copies * path.len() }
+  }
   if remaining < 0 {
     return Err("SVG point limit exceeded")
   }
+  let non_default_stroke = style.cap != LineCap.Round || style.join != LineJoin.Round || (style.miter_limit - 4.0).abs() > 1e-6
+  let use_path_fill = has_curves || paint_server_fill || style.fill_rule == FillRule.EvenOdd
+  let use_path_stroke = has_curves || non_default_stroke
   if fill {
-    result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.fill, style.alpha * style.fa)?, width: 0.0, dash: [] }))
+    let path_segs = if has_curves { segs } else { contours_to_segs(contours) }
+    if let Some(lg) = lin_fill {
+      let eff_a = style.alpha * style.fa
+      let stops = if eff_a < 1.0 {
+        lg.stops.iter().map(fn(st: GradientStop) {
+          GradientStop { offset: st.offset, color: Rgba { r: st.color.r, g: st.color.g, b: st.color.b, a: st.color.a * eff_a } }
+        }).collect()
+      } else { lg.stops }
+      let g_final = if is_identity(m) {
+        LinearGradient { stops, ..lg }
+      } else {
+        match lg.units {
+          GradientUnits.UserSpaceOnUse => {
+            let tf = match lg.transform { Some(t) => mul(m, t), None => m }
+            LinearGradient { stops, transform: Some(tf), ..lg }
+          },
+          GradientUnits.ObjectBoundingBox => {
+            match element_local_bounds(el, w, h)? {
+              Some(lb) => {
+                if lb.w > 1e-12 && lb.h > 1e-12 {
+                  let bbox_m = Matrix { a: lb.w, b: 0.0, c: 0.0, d: lb.h, x: lb.x, y: lb.y }
+                  let inner = match lg.transform { Some(t) => mul(bbox_m, t), None => bbox_m }
+                  LinearGradient { stops, units: GradientUnits.UserSpaceOnUse, transform: Some(mul(m, inner)), ..lg }
+                } else {
+                  LinearGradient { stops, ..lg }
+                }
+              },
+              None => LinearGradient { stops, ..lg },
+            }
+          },
+        }
+      }
+      result = result.push(plot.DrawPath(PathShape { segments: path_segs, fill: Some(FillPaint.Linear(g_final)), fill_rule: style.fill_rule, .. }))
+    } else if let Some(tp) = pat_fill {
+      let eff_a = style.alpha * style.fa
+      let shapes = if eff_a < 1.0 {
+        tp.shapes.iter().map(fn(ps: PatternShape) {
+          PatternShape {
+            fill: ps.fill.map(fn(c: Rgba) { Rgba { r: c.r, g: c.g, b: c.b, a: c.a * eff_a } }),
+            stroke: ps.stroke.map(fn(c: Rgba) { Rgba { r: c.r, g: c.g, b: c.b, a: c.a * eff_a } }),
+            ..ps,
+          }
+        }).collect()
+      } else { tp.shapes }
+      let tf = if is_identity(m) { tp.transform } else {
+        Some(match tp.transform { Some(t) => mul(m, t), None => m })
+      }
+      result = result.push(plot.DrawPath(PathShape {
+        segments: path_segs,
+        fill: Some(FillPaint.Pattern(PatternFill.Tiled(TilePattern { shapes, transform: tf, ..tp }))),
+        fill_rule: style.fill_rule,
+        ..,
+      }))
+    } else if use_path_fill {
+      result = result.push(plot.DrawPath(PathShape {
+        segments: path_segs,
+        fill: Some(FillPaint.Solid(color_value(style.fill, style.alpha * style.fa)?)),
+        fill_rule: style.fill_rule,
+        ..,
+      }))
+    } else {
+      result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.fill, style.alpha * style.fa)?, width: 0.0, dash: [] }))
+    }
   }
   if stroke {
     let k = pen_scale(m)?
-    result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.stroke, style.alpha * style.sa)?, width: k * style.width, dash: style.dash.iter().map(fn(d: F64) { k * d }).collect() }))
+    let sc = color_value(style.stroke, style.alpha * style.sa)?
+    let scaled_dash = style.dash.iter().map(fn(d: F64) { k * d }).collect()
+    if use_path_stroke {
+      let path_segs = if has_curves { segs } else { contours_to_segs(contours) }
+      result = result.push(plot.DrawPath(PathShape {
+        segments: path_segs,
+        stroke: Some(sc),
+        width: k * style.width,
+        dash: scaled_dash,
+        cap: style.cap,
+        join: style.join,
+        miter_limit: style.miter_limit,
+        ..,
+      }))
+    } else {
+      result = result.push(plot.Draw(Shape { contours: contours, ink: sc, width: k * style.width, dash: scaled_dash }))
+    }
   }
   Ok((result, remaining))
 }
@@ -862,15 +1504,144 @@ fn tag_is(tag: String, name: String) -> Bool {
   tag == name || tag.starts_with(name + " ") || tag.starts_with(name + "\t") || tag.starts_with(name + "\n") || tag.starts_with(name + "\r") || tag.starts_with(name + "/")
 }
 
-// First pass: collect all <clipPath> definitions in document order so forward
-// clip-path="url(#...)" references resolve cleanly across the entire SVG.
-fn collect_clip_defs(tokens: Array[String], initial: Paint) -> Result[Array[ClipDef], String] {
+fn grad_coord(el: xml.Element, key: String, fallback_bbox: F64, fallback_user: F64, user_space: Bool, axis_len: F64) -> Result[F64, String] {
+  match el.attr(key) {
+    None => Ok(if user_space { fallback_user } else { fallback_bbox }),
+    Some(raw) => {
+      let s = raw.trim()
+      if s.ends_with("%") {
+        let p = number(s.substring(0, s.len() - 1).unwrap_or(""))? / 100.0
+        Ok(if user_space { p * axis_len } else { p })
+      } else {
+        number(s)
+      }
+    },
+  }
+}
+
+fn has_paint_id(lin: Array[(String, LinearGradient)], rad: Array[Gradient], pats: Array[(String, TilePattern)], id: String) -> Bool {
+  lin.iter().any(fn(x: (String, LinearGradient)) { x.0 == id }) || rad.iter().any(fn(x: Gradient) { x.name == id }) || pats.iter().any(fn(x: (String, TilePattern)) { x.0 == id })
+}
+
+fn pattern_leaf_shape(el: xml.Element, style: Paint, w: F64, h: F64, limit: Int) -> Result[(PatternShape, Int), String] {
+  let m = style.matrix
+  let mut remaining = limit
+  let segs = match el.name {
+    "rect" => {
+      let x = num(el, "x", 0.0)?
+      let y = num(el, "y", 0.0)?
+      let dx = if el.attr("width") == Some("100%") { w } else { num(el, "width", 0.0)? }
+      let dy = if el.attr("height") == Some("100%") { h } else { num(el, "height", 0.0)? }
+      if dx <= 0.0 || dy <= 0.0 {
+        return Err("invalid rectangle")
+      }
+      remaining -= 5
+      [
+        PathSeg.MoveTo(m.apply(x, y)),
+        PathSeg.LineTo(m.apply(x + dx, y)),
+        PathSeg.LineTo(m.apply(x + dx, y + dy)),
+        PathSeg.LineTo(m.apply(x, y + dy)),
+        PathSeg.Close,
+      ]
+    },
+    "line" => {
+      remaining -= 2
+      [PathSeg.MoveTo(m.apply(num(el, "x1", 0.0)?, num(el, "y1", 0.0)?)), PathSeg.LineTo(m.apply(num(el, "x2", 0.0)?, num(el, "y2", 0.0)?))]
+    },
+    "circle" | "ellipse" => {
+      let center = m.shift(num(el, "cx", 0.0)?, num(el, "cy", 0.0)?)
+      let r = num(el, "r", 0.0)?
+      let a = num(el, "rx", r)?
+      let b = num(el, "ry", r)?
+      if a <= 0.0 || b <= 0.0 {
+        return Err("invalid ellipse")
+      }
+      remaining -= 14
+      oval_segs(center, a, b)
+    },
+    "polygon" => {
+      let coords = numbers(el.attr("points").ok_or("missing polygon points")?)?
+      if coords.len() < 6 || coords.len() % 2 != 0 {
+        return Err("invalid polygon")
+      }
+      let mut out = [PathSeg.MoveTo(m.apply(coords[0], coords[1]))]
+      let mut k = 2
+      while k < coords.len() {
+        out = out.push(PathSeg.LineTo(m.apply(coords[k], coords[k + 1])))
+        k += 2
+      }
+      remaining -= coords.len() / 2 + 1
+      out.push(PathSeg.Close)
+    },
+    "path" => {
+      let (parsed, _, cost) = parse_path_segs(m, el.attr("d").ok_or("missing path")?, remaining)?
+      remaining -= cost
+      parsed
+    },
+    _ => return Err("unsupported pattern element " + el.name),
+  }
+  if remaining < 0 {
+    return Err("SVG point limit exceeded")
+  }
+  let fill = if style.fill != "none" && el.name != "line" {
+    Some(color_value(style.fill, style.alpha * style.fa)?)
+  } else { None }
+  let has_stroke = style.stroke != "none" && style.width > 0.0
+  let (stroke, width, dash) = if has_stroke {
+    let k = pen_scale(m)?
+    (Some(color_value(style.stroke, style.alpha * style.sa)?), k * style.width, style.dash.iter().map(fn(d: F64) { k * d }).collect())
+  } else { (None, 0.0, []) }
+  Ok((PatternShape { segments: segs, fill, fill_rule: style.fill_rule, stroke, width, dash, cap: style.cap, join: style.join, miter_limit: style.miter_limit }, remaining))
+}
+
+fn read_root_size(tokens: Array[String]) -> Result[(F64, F64), String] {
+  for idx in 1..<tokens.len() {
+    let item = tokens[idx]
+    let end = item.find(">").ok_or("malformed tag")?
+    let tag = item.substring(0, end).unwrap_or("").trim()
+    if !tag_is(tag, "svg") { continue }
+    let leaf = tag.ends_with("/")
+    let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+    if el.name != "svg" { continue }
+    let v = numbers(el.attr("viewBox").ok_or("expected viewBox")?)?
+    if v.len() != 4 || v[0] != 0.0 || v[1] != 0.0 {
+      return Err("expected zero-origin viewBox")
+    }
+    return Ok((v[2], v[3]))
+  }
+  Ok((0.0, 0.0))
+}
+
+// First pass: collect all <clipPath>, <linearGradient>, <radialGradient>, and
+// <pattern> definitions in document order so forward url(#...) references work.
+fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result[Defs, String] {
   let mut clips: Array[ClipDef] = []
-  let mut in_clip = false
+  let mut lin_grads: Array[(String, LinearGradient)] = []
+  let mut rad_grads: Array[Gradient] = []
+  let mut patterns: Array[(String, TilePattern)] = []
+  let mut pat_refs: Array[(String, String)] = []
+  let mut mode = ""
   let mut clip_id = ""
   let mut clip_transform = plot.translate(0.0, 0.0)
   let mut clip_parent: Option[String] = None
   let mut clip_shapes: Array[(xml.Element, Option[String])] = []
+  let mut grad_id = ""
+  let mut grad_x1 = 0.0
+  let mut grad_y1 = 0.0
+  let mut grad_x2 = 1.0
+  let mut grad_y2 = 0.0
+  let mut grad_units = GradientUnits.ObjectBoundingBox
+  let mut grad_tf: Option[Matrix] = None
+  let mut lin_stops: Array[GradientStop] = []
+  let mut rad_stops: Array[(F64, Rgba)] = []
+  let mut pat_id = ""
+  let mut pat_w = 0.0
+  let mut pat_h = 0.0
+  let mut pat_tf: Option[Matrix] = None
+  let mut pat_shapes: Array[PatternShape] = []
+  let mut pat_has_ref = false
+  let mut pat_stack: Array[Paint] = []
+  let mut pat_limit = 65536
   let mut i = 1
   while i < tokens.len() {
     let item = tokens[i]
@@ -879,7 +1650,7 @@ fn collect_clip_defs(tokens: Array[String], initial: Paint) -> Result[Array[Clip
     let tag = item.substring(0, end).unwrap_or("").trim()
     let rest = item.substring(end + 1, item.len()).unwrap_or("")
     if tag.starts_with("/") {
-      if in_clip {
+      if mode == "clipPath" {
         if tag != "/clipPath" || !rest.trim().is_empty() {
           return Err("mismatched SVG tag")
         }
@@ -887,12 +1658,51 @@ fn collect_clip_defs(tokens: Array[String], initial: Paint) -> Result[Array[Clip
           return Err("empty clipPath")
         }
         clips = clips.push(ClipDef { name: clip_id, transform: clip_transform, parent_clip: clip_parent, shapes: clip_shapes })
-        in_clip = false
+        mode = ""
+      } else if mode == "linearGradient" {
+        if tag != "/linearGradient" || !rest.trim().is_empty() {
+          return Err("mismatched SVG tag")
+        }
+        if lin_stops.len() < 2 {
+          return Err("empty gradient")
+        }
+        lin_grads = lin_grads.push((grad_id, LinearGradient { x1: grad_x1, y1: grad_y1, x2: grad_x2, y2: grad_y2, units: grad_units, stops: lin_stops, transform: grad_tf }))
+        mode = ""
+      } else if mode == "radialGradient" {
+        if tag != "/radialGradient" || !rest.trim().is_empty() {
+          return Err("mismatched SVG tag")
+        }
+        if rad_stops.len() < 2 {
+          return Err("empty gradient")
+        }
+        rad_grads = rad_grads.push(Gradient { name: grad_id, stops: rad_stops })
+        mode = ""
+      } else if mode == "pattern" {
+        if !rest.trim().is_empty() {
+          return Err("mismatched SVG tag")
+        }
+        if tag == "/g" {
+          if pat_stack.len() <= 1 {
+            return Err("mismatched SVG tag")
+          }
+          pat_stack = pat_stack.slice(0, pat_stack.len() - 1).unwrap_or([])
+        } else if tag == "/pattern" {
+          if pat_stack.len() != 1 {
+            return Err("mismatched SVG tag")
+          }
+          if pat_shapes.is_empty() && !pat_has_ref {
+            return Err("empty pattern")
+          }
+          patterns = patterns.push((pat_id, TilePattern { width: pat_w, height: pat_h, shapes: pat_shapes, transform: pat_tf }))
+          mode = ""
+        } else {
+          return Err("mismatched SVG tag")
+        }
       }
       continue
     }
     let leaf = tag.ends_with("/")
-    if !in_clip {
+    if mode == "" {
       if !leaf && (tag_is(tag, "text") || tag_is(tag, "title")) {
         let name = if tag_is(tag, "text") { "text" } else { "title" }
         while i < tokens.len() {
@@ -902,28 +1712,98 @@ fn collect_clip_defs(tokens: Array[String], initial: Paint) -> Result[Array[Clip
         }
         continue
       }
-      if !tag_is(tag, "clipPath") { continue }
-      let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
-      if el.name != "clipPath" { continue }
-      if leaf {
-        return Err("empty clipPath")
-      }
-      let _style = paint(el, initial)?
-      check_clip_rule(el)?
-      if let Some(units_attr) = el.attr("clipPathUnits") {
-        if units_attr != "userSpaceOnUse" {
-          return Err("unsupported clipPathUnits: " + units_attr)
+      if tag_is(tag, "clipPath") {
+        let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+        if el.name != "clipPath" { continue }
+        if leaf {
+          return Err("empty clipPath")
         }
+        let _style = paint(el, initial)?
+        check_clip_rule(el)?
+        if let Some(units_attr) = el.attr("clipPathUnits") {
+          if units_attr != "userSpaceOnUse" {
+            return Err("unsupported clipPathUnits: " + units_attr)
+          }
+        }
+        clip_id = el.attr("id").ok_or("missing clipPath id")?
+        if clip_id.is_empty() || clips.iter().any(fn(c: ClipDef) { c.name == clip_id }) {
+          return Err("invalid clipPath id")
+        }
+        clip_transform = match el.attr("transform") { Some(t) => transform(plot.translate(0.0, 0.0), t)?, None => plot.translate(0.0, 0.0) }
+        clip_parent = element_clip(el)?
+        clip_shapes = []
+        mode = "clipPath"
+      } else if tag_is(tag, "linearGradient") {
+        let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+        if el.name != "linearGradient" { continue }
+        if leaf {
+          return Err("empty gradient")
+        }
+        let _style = paint(el, initial)?
+        grad_id = el.attr("id").ok_or("missing gradient id")?
+        if grad_id.is_empty() || has_paint_id(lin_grads, rad_grads, patterns, grad_id) {
+          return Err("invalid gradient id")
+        }
+        let user_space = match el.attr("gradientUnits") {
+          None | Some("objectBoundingBox") => false,
+          Some("userSpaceOnUse") => true,
+          Some(other) => return Err("unsupported gradientUnits: " + other),
+        }
+        grad_units = if user_space { GradientUnits.UserSpaceOnUse } else { GradientUnits.ObjectBoundingBox }
+        grad_x1 = grad_coord(el, "x1", 0.0, 0.0, user_space, w)?
+        grad_y1 = grad_coord(el, "y1", 0.0, 0.0, user_space, h)?
+        grad_x2 = grad_coord(el, "x2", 1.0, w, user_space, w)?
+        grad_y2 = grad_coord(el, "y2", 0.0, 0.0, user_space, h)?
+        grad_tf = match el.attr("gradientTransform") { Some(t) => Some(transform(plot.translate(0.0, 0.0), t)?), None => None }
+        lin_stops = []
+        mode = "linearGradient"
+      } else if tag_is(tag, "radialGradient") {
+        let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+        if el.name != "radialGradient" { continue }
+        if leaf {
+          return Err("empty gradient")
+        }
+        let _style = paint(el, initial)?
+        grad_id = el.attr("id").ok_or("missing gradient id")?
+        if grad_id.is_empty() || has_paint_id(lin_grads, rad_grads, patterns, grad_id) {
+          return Err("invalid gradient id")
+        }
+        rad_stops = []
+        mode = "radialGradient"
+      } else if tag_is(tag, "pattern") {
+        let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+        if el.name != "pattern" { continue }
+        if leaf {
+          return Err("empty pattern")
+        }
+        let _style = paint(el, initial)?
+        pat_id = el.attr("id").ok_or("missing pattern id")?
+        if pat_id.is_empty() || has_paint_id(lin_grads, rad_grads, patterns, pat_id) {
+          return Err("invalid pattern id")
+        }
+        if let Some(u) = el.attr("patternUnits") {
+          if u != "userSpaceOnUse" {
+            return Err("unsupported patternUnits: " + u)
+          }
+        }
+        pat_w = num(el, "width", 0.0)?
+        pat_h = num(el, "height", 0.0)?
+        if !(pat_w > 0.0 && pat_h > 0.0) {
+          return Err("invalid pattern tile size")
+        }
+        let px = num(el, "x", 0.0)?
+        let py = num(el, "y", 0.0)?
+        let base_tf = match el.attr("patternTransform") { Some(t) => Some(transform(plot.translate(0.0, 0.0), t)?), None => None }
+        pat_tf = if px != 0.0 || py != 0.0 {
+          Some(match base_tf { Some(m) => m.shift(px, py), None => plot.translate(px, py) })
+        } else { base_tf }
+        pat_shapes = []
+        pat_has_ref = false
+        pat_stack = [paint(el, initial)?]
+        pat_limit = 65536
+        mode = "pattern"
       }
-      clip_id = el.attr("id").ok_or("missing clipPath id")?
-      if clip_id.is_empty() || clips.iter().any(fn(c: ClipDef) { c.name == clip_id }) {
-        return Err("invalid clipPath id")
-      }
-      clip_transform = match el.attr("transform") { Some(t) => transform(plot.translate(0.0, 0.0), t)?, None => plot.translate(0.0, 0.0) }
-      clip_parent = element_clip(el)?
-      clip_shapes = []
-      in_clip = true
-    } else {
+    } else if mode == "clipPath" {
       if !leaf || !rest.trim().is_empty() {
         return Err("expected geometry element in clipPath")
       }
@@ -936,13 +1816,111 @@ fn collect_clip_defs(tokens: Array[String], initial: Paint) -> Result[Array[Clip
       }
       let child_clip = element_clip(el)?
       clip_shapes = clip_shapes.push((el, child_clip))
+    } else if mode == "linearGradient" {
+      if !leaf || !rest.trim().is_empty() {
+        return Err("expected gradient stop")
+      }
+      let el = xml.parse("<" + tag + ">")?
+      if el.name != "stop" {
+        return Err("expected gradient stop")
+      }
+      let offset = el.attr("offset").ok_or("missing gradient offset")?
+      let t = if offset.ends_with("%") { number(offset.substring(0, offset.len() - 1).unwrap_or(""))? / 100.0 } else { number(offset)? }
+      if t < 0.0 || t > 1.0 || (!lin_stops.is_empty() && lin_stops[lin_stops.len() - 1].offset > t) {
+        return Err("unordered gradient")
+      }
+      if lin_stops.len() >= 256 {
+        return Err("gradient requires 2 to 256 stops")
+      }
+      let sop = num(el, "stop-opacity", 1.0)?
+      if sop < 0.0 || sop > 1.0 {
+        return Err("invalid opacity")
+      }
+      lin_stops = lin_stops.push(GradientStop { offset: t, color: color_value(el.attr("stop-color").unwrap_or(""), sop)? })
+    } else if mode == "radialGradient" {
+      if !leaf || !rest.trim().is_empty() {
+        return Err("expected gradient stop")
+      }
+      let el = xml.parse("<" + tag + ">")?
+      if el.name != "stop" {
+        return Err("expected gradient stop")
+      }
+      let offset = el.attr("offset").ok_or("missing gradient offset")?
+      let t = if offset.ends_with("%") { number(offset.substring(0, offset.len() - 1).unwrap_or(""))? / 100.0 } else { number(offset)? }
+      if t < 0.0 || t > 1.0 || (!rad_stops.is_empty() && rad_stops[rad_stops.len() - 1].0 >= t) {
+        return Err("unordered gradient")
+      }
+      rad_stops = rad_stops.push((t, color_value(el.attr("stop-color").unwrap_or(""), 1.0)?))
+    } else if mode == "pattern" {
+      if !rest.trim().is_empty() {
+        return Err("unexpected SVG text")
+      }
+      let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+      let pstyle = paint(el, pat_stack[pat_stack.len() - 1])?
+      if let Some(ref_id) = parse_url_id(pstyle.fill)? {
+        if ref_id == pat_id {
+          return Err("cyclic pattern reference: " + ref_id)
+        }
+        pat_has_ref = true
+        pat_refs = pat_refs.push((pat_id, ref_id))
+        continue
+      }
+      if let Some(ref_id) = parse_url_id(pstyle.stroke)? {
+        if ref_id == pat_id {
+          return Err("cyclic pattern reference: " + ref_id)
+        }
+        pat_has_ref = true
+        pat_refs = pat_refs.push((pat_id, ref_id))
+        continue
+      }
+      if !leaf {
+        if el.name != "g" {
+          return Err("unsupported pattern container " + el.name)
+        }
+        if pat_stack.len() >= 16 {
+          return Err("pattern nesting too deep")
+        }
+        pat_stack = pat_stack.push(pstyle)
+      } else {
+        if pat_shapes.len() >= 256 {
+          return Err("pattern requires 1 to 256 shapes")
+        }
+        let (ps, rem) = pattern_leaf_shape(el, pstyle, pat_w, pat_h, pat_limit)?
+        pat_limit = rem
+        pat_shapes = pat_shapes.push(ps)
+      }
     }
   }
-  if in_clip {
+  if mode != "" {
     return Err("mismatched SVG tag")
   }
   validate_clip_defs(clips)?
-  Ok(clips)
+  for pair in pat_refs {
+    let (owner, target) = pair
+    if patterns.iter().any(fn(x: (String, TilePattern)) { x.0 == target }) {
+      // Check if target references owner (or any cycle), otherwise reject nested patterns cleanly.
+      let mut visiting = [owner]
+      let mut cur = target
+      for _ in 0..=patterns.len() {
+        if visiting.contains(cur) {
+          return Err("cyclic pattern reference: " + owner)
+        }
+        visiting = visiting.push(cur)
+        let mut next = ""
+        for edge in pat_refs {
+          if edge.0 == cur {
+            next = edge.1
+            break
+          }
+        }
+        if next == "" { break }
+        cur = next
+      }
+      return Err("nested pattern not supported: " + target)
+    }
+    return Err("unknown paint server: " + target)
+  }
+  Ok(Defs { clips, lin_grads, rad_grads, patterns })
 }
 
 /// Optional bounded physical-size SVG subset. No scripts, CSS or remote resources.
@@ -956,19 +1934,18 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
   if svg.byte_len() > 8388608 {
     return Err("SVG exceeds 8 MiB")
   }
-  let initial = Paint { matrix: plot.translate(0.0, 0.0), font: "Arial", fill: "black", stroke: "none", alpha: 1.0, fa: 1.0, sa: 1.0, width: 1.0, dash: [], size: 12.0, weight: false, italic: false, anchor: "start", dy: 0.0 }
+  let initial = Paint { matrix: plot.translate(0.0, 0.0), font: "Arial", fill: "black", stroke: "none", alpha: 1.0, fa: 1.0, sa: 1.0, width: 1.0, dash: [], size: 12.0, weight: false, italic: false, anchor: "start", dy: 0.0, cap: LineCap.Round, join: LineJoin.Round, miter_limit: 4.0, fill_rule: FillRule.NonZero }
   let tokens = svg.trim().split("<")
   if tokens[0] != "" {
     return Err("expected SVG")
   }
-  let clips = collect_clip_defs(tokens, initial)?
-  let mut stack = [("", initial, 0)]
+  let (root_w, root_h) = read_root_size(tokens)?
+  let defs = collect_defs(tokens, initial, root_w, root_h)?
+  let clips = defs.clips
+  let mut stack = [("", initial, 0, false)]
   let mut clip_depth = 0
   let mut w = 0.0
   let mut h = 0.0
-  let mut gradients: Array[Gradient] = []
-  let mut gradient_id = ""
-  let mut stops: Array[(F64, Rgba)] = []
   let mut marks: Array[Mark] = []
   let mut i = 1
   while i < tokens.len() {
@@ -982,12 +1959,6 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       if stack.len() == 1 || tag != "/" + parent.0 || !rest.trim().is_empty() {
         return Err("mismatched SVG tag")
       }
-      if tag == "/radialGradient" {
-        if stops.len() < 2 {
-          return Err("empty gradient")
-        }
-        gradients = gradients.push(Gradient { name: gradient_id, stops: stops })
-      }
       if parent.2 > 0 {
         if marks.len() + parent.2 > max_marks {
           return Err("SVG mark limit exceeded")
@@ -999,17 +1970,15 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       continue
     }
     let leaf = tag.ends_with("/")
-    if parent.0 == "clipPath" {
-      if !leaf || !rest.trim().is_empty() {
-        return Err("expected geometry element in clipPath")
+    if parent.3 {
+      if !leaf {
+        let el = xml.parse("<" + tag + "/>")?
+        stack = stack.push((el.name, parent.1, 0, true))
       }
       continue
     }
     let (parse_tag, href_override) = extract_image_href(tag)
     let el = xml.parse("<" + parse_tag + if leaf { ">" } else { "/>" })?
-    if parent.0 == "radialGradient" && (el.name != "stop" || !leaf) {
-      return Err("expected gradient stop")
-    }
     if !leaf && (el.name == "text" || el.name == "title") {
       if parent.0 == "" {
         return Err("missing SVG root")
@@ -1070,6 +2039,7 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
         return Err("SVG nesting too deep")
       }
       let mut opened_clips = 0
+      let mut skip_children = false
       match el.name {
         "svg" | "defs" => {
           if el.attr("clip-path").is_some() {
@@ -1088,26 +2058,16 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
             clip_depth += opened_clips
           }
         },
-        "clipPath" => (),
-        "radialGradient" => {
-          stops = []
-          gradient_id = el.attr("id").ok_or("missing gradient id")?
-          if gradient_id.is_empty() || gradients.iter().any(fn(g: Gradient) { g.name == gradient_id }) {
-            return Err("invalid gradient id")
-          }
-        },
+        "clipPath" | "linearGradient" | "radialGradient" | "pattern" => { skip_children = true },
         _ => return Err("unsupported container " + el.name),
       }
-      stack = stack.push((el.name, style, opened_clips))
+      stack = stack.push((el.name, style, opened_clips, skip_children))
     } else if el.name == "clipPath" {
       return Err("empty clipPath")
-    } else if el.name == "stop" && parent.0 == "radialGradient" {
-      let offset = el.attr("offset").ok_or("missing gradient offset")?
-      let t = if offset.ends_with("%") { number(offset.substring(0, offset.len() - 1).unwrap_or(""))? / 100.0 } else { number(offset)? }
-      if t < 0.0 || t > 1.0 || (!stops.is_empty() && stops[stops.len() - 1].0 >= t) {
-        return Err("unordered gradient")
-      }
-      stops = stops.push((t, color_value(el.attr("stop-color").unwrap_or(""), 1.0)?))
+    } else if el.name == "linearGradient" || el.name == "radialGradient" {
+      return Err("empty gradient")
+    } else if el.name == "pattern" {
+      return Err("empty pattern")
     } else {
       let cref = element_clip(el)?
       let mut cmarks: Array[Mark] = []
@@ -1116,7 +2076,7 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
         cmarks = resolved
         remaining = rem
       }
-      let (batch, left) = shape(el, style, w, h, gradients, remaining, href_override)?
+      let (batch, left) = shape(el, style, w, h, defs, remaining, href_override)?
       if marks.len() + batch.len() + 2 * cmarks.len() > max_marks {
         return Err("SVG mark limit exceeded")
       }

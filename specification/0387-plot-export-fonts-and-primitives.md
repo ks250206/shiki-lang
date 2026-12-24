@@ -1,6 +1,6 @@
 # ADR 0387: Fonts and drawing primitives for `std.plot.export`
 
-Accepted for fonts (#710), clipping (#711), and RGBA tiles, CMYK vector export and PDF compression (#713). Epic #709. Issue #712 will add its section here. Extends [ADR 0346](0346-std-plot-scene-ir-and-export.md).
+Accepted for fonts (#710), clipping (#711), Bezier paths, gradients and patterns (#712), and RGBA tiles, CMYK vector export and PDF compression (#713). Epic #709. Extends [ADR 0346](0346-std-plot-scene-ir-and-export.md).
 
 ## Text measurement, font families and fallback (#710)
 
@@ -301,3 +301,107 @@ matting, CMYK PDF (`k`/`K`/`/DeviceCMYK`) and EPS (`setcmykcolor`/`4 colorimage`
 with unchanged RGB defaults, and zlib compression shrinkage plus round-trip
 inflation for both normal and >512 KiB high-DPI raster PDFs. Both the
 interpreter and the native target must emit identical output.
+
+## Bezier curves, stroke styles, linear gradients and hatching patterns (#712)
+
+### Context
+
+`Shape` only represented straight polyline contours with round caps, round
+joins, non-zero winding, and solid colors. Scientific figures frequently need
+smooth spline and arc paths, crisp `butt`/`square` caps and `miter`/`bevel`
+joins, `evenodd` cutout polygons, continuous `<linearGradient>` colorbars and
+shading, and `<pattern>` hatching (diagonal, cross-hatch, horizontal/vertical
+stripes, dots) for monochrome print and colorblind-safe differentiation.
+
+### Scene IR and validation
+
+All additions are additive and leave `Shape` and every existing `Mark` variant
+untouched so existing unstyled SVG, PDF, EPS and raster output remains
+byte-identical:
+
+* `PathSeg`: `MoveTo(Point)`, `LineTo(Point)`, `QuadTo(Point, Point)`,
+  `CubicTo(Point, Point, Point)` and `Close`.
+* `LineCap`: `Butt`, `Round`, `Square`. `LineJoin`: `Miter`, `Round`, `Bevel`.
+  `FillRule`: `NonZero`, `EvenOdd`.
+* `GradientUnits` (`ObjectBoundingBox`, `UserSpaceOnUse`), `GradientStop {
+  offset, color }` and `LinearGradient { x1, y1, x2, y2, units, stops,
+  transform }`.
+* `HatchKind` (`Diagonal`, `BackDiagonal`, `Cross`, `Horizontal`, `Vertical`,
+  `Dots`), `HatchPattern { kind, spacing, stroke_width, ink, background }`,
+  `PatternShape`, `TilePattern { width, height, shapes, transform }` and
+  `PatternFill` (`Hatch`, `Tiled`). Because `PatternShape` allows only solid
+  fills and strokes, pattern graphs are acyclic by construction.
+* `FillPaint` (`Solid`, `Linear`, `Pattern`), `PathShape` (with optional fill,
+  fill rule, optional stroke, width, dash, cap, join and miter limit) and
+  `Mark.DrawPath(PathShape)`.
+* Shared helpers in `std.plot`: `Matrix.mul`, `Matrix.invert`, `hatch_to_tile`,
+  `flatten_segments` (bounded De Casteljau), `path_bounds`, `eval_gradient` and
+  `gradient_matrix`.
+
+`validate_scene` checks every `DrawPath`: non-empty path (at most 262,144
+segments) starting with `MoveTo`, no `Close` without an active subpath, all
+coordinates finite within `±1e7`, valid stroke width/dashes/`miter_limit >= 1`,
+2 to 256 monotonic gradient stops in `[0, 1]` with finite coordinates and
+non-singular transforms, and positive pattern tile dimensions with 1 to 256
+valid shapes.
+
+### Export backends
+
+* **SVG (`to_svg` / `scene_svg`)**: emits `<path d='…'>` with `C`/`Q`,
+  `fill-rule='evenodd'`, `stroke-linecap`, `stroke-linejoin` and
+  `stroke-miterlimit`, placing `<linearGradient>` and `<pattern
+  patternUnits='userSpaceOnUse'>` definitions into top-level `<defs>` and
+  referencing them via `fill='url(#…)'`.
+* **PDF (`vector.pdf` / `vector.pdf_cmyk`)**: emits native cubic Bezier `c`
+  operators (elevating `QuadTo` to exact cubic), `0/1/2 J`, `0/1/2 j`, `M`,
+  and `f`/`f*`/`B`/`B*`/`S` inside isolated `q … Q` states. `LinearGradient`
+  emits PDF Type 2 Axial Shading (`/ShadingType 2`) with Type 2 or stitched
+  Type 3 interpolation functions in `/DeviceRGB` or `/DeviceCMYK`, clipped to
+  the path (`W n` / `W* n`) with `/SMask` luminosity groups when stop opacity
+  varies. `PatternFill` emits real PDF Tiling Patterns (`/Type /Pattern`,
+  `/PatternType 1`, `/PaintType 1`, `/TilingType 1`) in RGB or CMYK, mapped to
+  default page space via `/Matrix`. Page `/Resources` adds `/Shading` and
+  `/Pattern` entries only when used.
+* **EPS (`vector.eps` / `vector.eps_cmyk`)**: emits native `curveto`,
+  `0/1/2 setlinecap`, `0/1/2 setlinejoin`, `setmiterlimit`, and `eofill` vs
+  `fill`. `LinearGradient` clips to the path (`clip` / `eoclip`) and paints
+  128 aligned axial bands in RGB or CMYK; `PatternFill` clips to the path and
+  tiles the vector pattern cell using a Level 2 PostScript `for` loop with
+  per-tile `rectclip`.
+* **Bitmap (`bitmap.rasterize`)**: flattens curves via bounded De Casteljau
+  subdivision (up to depth 10), supports `EvenOdd` and `NonZero` 4-subpixel
+  scanline fills, expands styled strokes into positively oriented quads,
+  `Butt`/`Round`/`Square` caps and `Miter` (with miter-limit bevel fallback),
+  `Round` and `Bevel` joins, interpolates multi-stop `LinearGradient`s per
+  pixel with alpha compositing and clip-mask attenuation, and rasterizes
+  `PatternFill` tiles once into an oversampled RGBA tile buffer sampled with
+  2×2 supersampling and modulo wrapping.
+
+### SVG importer (`std.plot.export.svg`)
+
+* Parses full SVG path grammar (`M`/`m`, `L`/`l`, `H`/`h`, `V`/`v`, `C`/`c`,
+  `S`/`s`, `Q`/`q`, `T`/`t`, `A`/`a`, `Z`/`z`), converting general rotated
+  elliptical `A`/`a` arcs to cubic Beziers via W3C SVG 1.1 Appendix F.6
+  endpoint-to-center parameterization.
+* Reads `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit` and
+  `fill-rule`, keeping plain polyline shapes on `Draw(Shape)` for backward
+  compatibility and emitting `DrawPath(PathShape)` when curves, `evenodd`,
+  non-round stroke styles, linear gradients or patterns are used.
+* Collects `<linearGradient>` (supporting forward references, `gradientUnits`,
+  percentage/decimal offsets, `stop-opacity`, `gradientTransform`) and
+  `<pattern>` (supporting forward references, `patternTransform`, nested `<g>`
+  up to depth 16, lines/rects/circles/ellipses/polygons/paths, rejecting empty,
+  zero-size, unknown or cyclic `url(#…)` references) in the first pass
+  alongside `<clipPath>`.
+* Applies `scale(...)` and `matrix(...)` transforms cleanly across curved
+  paths, `gradientTransform`, `patternTransform` and nested groups.
+
+### Verification (#712)
+
+`tests/plot-scene/bezier_patterns_gradients.shiki` verifies validation errors,
+cubic/quadratic curves, general elliptical arcs, caps, joins (including miter
+limit fallback), `EvenOdd` vs `NonZero` winding, multi-stop RGB and CMYK
+`LinearGradient`s (with varying stop alpha and forward SVG references), all six
+`HatchKind`s plus custom `TilePattern`s across SVG, PDF, EPS and Bitmap, full
+`scale`/`matrix` transform coverage, and exact SVG round-trips. Both the
+interpreter and native target must produce identical output.
