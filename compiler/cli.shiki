@@ -867,7 +867,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = ("<prelude>", await full_prelude()?)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
     } else { package }
-    let (checked, normalized, _) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
+    let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
       Ok(c) => c,
       Err(d) => {
         if await handoff("check", d, package) {
@@ -1234,7 +1234,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut pkg = pkg
   let mut checked = checked
   // The package without generated codecs, which another front end compiles.
-  let authored = pkg
+  let original_pkg = pkg
   // The way from the text of `pkg.sources`, which later passes check again.
   let mut before = origins.none()
   let chosen = if native { features.native() } else if wasi || backend == "wasm-gc" { features.wasm() } else { features.none() }
@@ -1376,7 +1376,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           match retry {
             Ok(value) => value,
             Err(e) => {
-              if await handoff("generate", e, authored) {
+              if await handoff("generate", e, original_pkg) {
                 return Ok(())
               }
               return Err(sourcemap.diagnostic(e, pkg.files, entry, json))
@@ -1384,7 +1384,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         },
         Err(d) => {
-          if await handoff("generate", d, authored) {
+          if await handoff("generate", d, original_pkg) {
             return Ok(())
           }
           return Err(sourcemap.diagnostic(d, pkg.files, entry, json))
@@ -1558,7 +1558,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         let mut result = [pipeline, json.to_string(), explain.to_string(), out, emit, ""]
         if explain {
           for (i, (file, source)) in pkg.files.iter().enumerate() {
-            let name = authored.sources.get(i).unwrap_or((file, source)).0
+            let name = original_pkg.sources.get(i).unwrap_or((file, source)).0
             let path = pkg.trace_files.get(i).unwrap_or((name, source)).0
             result = result.push(name).push(path).push(source)
           }

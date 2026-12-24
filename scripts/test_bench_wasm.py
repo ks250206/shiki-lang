@@ -879,24 +879,24 @@ if args[0] == "build" and target == "wasip2":
         self.assertEqual([rows[t]["status"] for t in ("wasm-gc", "wasm")], ["verified"] * 2)
 
     def test_real_gaps_pass(self):
-        rows = self.check("async_tasks")
+        rows = self.check("http")
         self.assertEqual({t: (r["status"], r["problems"]) for t, r in rows.items()}, {
-            "wasm-gc": ("host_generated", []), "wasm": ("unsupported", []), "wasip2": ("unsupported", [])})
+            "wasm-gc": ("unsupported", []), "wasm": ("unsupported", []), "wasip2": ("verified", [])})
 
     def test_real_refusal_that_crashes_fails(self):
-        rows = self.check("async_tasks", self.wrapper("""
+        rows = self.check("http", self.wrapper("""
 if args[0] == "build":
     code = real(args)
     if code == 1: os.abort()
     if target == "wasm": out.unlink(); sys.exit(1)
     sys.exit(code)"""))
-        for target in ("wasm", "wasip2"):
+        for target in ("wasm-gc", "wasm"):
             self.assertIn("core: build exited -6, its route record means 1", " ".join(rows[target]["problems"]))
         self.assertIn("auto: build exited 1, its route record means 0", " ".join(rows["wasm"]["problems"]))
-        self.assertEqual(rows["wasm-gc"]["status"], "host_generated")
+        self.assertEqual(rows["wasip2"]["status"], "verified")
 
     def test_real_refusal_with_a_new_host_reason_fails(self):
-        rows = self.check("async_direct", self.wrapper("""
+        rows = self.check("http", self.wrapper("""
 if args[0] == "build" and target == "wasm-gc":
     done = subprocess.run([CLI, *args], capture_output=True, encoding="utf-8")
     row = json.loads(trace.read_text(encoding="utf-8"))
@@ -908,17 +908,32 @@ if args[0] == "build" and target == "wasm-gc":
         problems = rows["wasm-gc"]["problems"]
         self.assertEqual([p.partition(" is ")[0] for p in problems], ["core rejections", "auto rejections"])
         self.assertIn("unverified Core IR", problems[0])
-        self.assertEqual([rows[t]["status"] for t in ("wasm", "wasip2")], ["verified"] * 2)
+        self.assertEqual(rows["wasip2"]["status"], "verified")
 
     def test_real_known_output_is_exact(self):
-        self.budgets["cases"]["async_tasks"]["wasm-gc"]["knownOutput"] = "5\n4\n"
-        problems = " ".join(self.check("async_tasks")["wasm-gc"]["problems"])
+        source = "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n"
+        entry = self.budgets["cases"]["hello"]["wasm-gc"]
+        entry.clear()
+        entry.update(
+            inputSha256=digest(source.encode()),
+            core=dict(route="core", exit=0, code=None, artifact="direct",
+                      events=["stage2:stage2_rejected", "stage2:handoff", "host:output"],
+                      rejections=[dict(code="SHK-B001", phase="requirement", feature="Simd",
+                                       span=dict(file="hello.shiki", startByte=42, endByte=46), line=2, column=11)]),
+            auto=dict(route="core", exit=0, code=None, artifact="direct",
+                      events=["stage2:stage2_rejected", "stage2:handoff", "host:output"],
+                      rejections=[dict(code="SHK-B001", phase="requirement", feature="Simd",
+                                       span=dict(file="hello.shiki", startByte=42, endByte=46), line=2, column=11)]),
+            issue=652,
+            knownOutput="5\n",
+        )
+        problems = " ".join(self.check("hello", source=source)["wasm-gc"]["problems"])
         self.assertIn("differs from the recorded", problems)
 
     def test_real_fallback_fails_when_direct_output_is_expected(self):
-        for target, entry in self.budgets["cases"]["async_tasks"].items():
+        for target, entry in self.budgets["cases"]["http"].items():
             entry.update(self.budgets["cases"]["hello"][target])
-        rows = self.check("async_tasks")
+        rows = self.check("http")
         self.assertIn("auto: route is legacy_fallback", " ".join(rows["wasm"]["problems"]))
         for target, r in rows.items():
             self.assertEqual(r["status"], "failed", target)

@@ -29,18 +29,18 @@
           ],
           "rejections": []
         },
-        "bytes": 362,
+        "bytes": 456,
         "sections": {
           "header": 8,
           "type": 39,
           "import": 59,
-          "function": 5,
+          "function": 6,
           "tag": 5,
-          "global": 3,
-          "export": 10,
+          "global": 27,
+          "export": 26,
           "element": 3,
           "data_count": 3,
-          "code": 138,
+          "code": 191,
           "data": 18,
           "custom.shiki.sites": 71
         }
@@ -67,7 +67,7 @@
           ],
           "rejections": []
         },
-        "bytes": 3787,
+        "bytes": 4401,
         "sections": {
           "header": 8,
           "type": 81,
@@ -75,11 +75,11 @@
           "function": 17,
           "memory": 5,
           "tag": 5,
-          "global": 9,
+          "global": 33,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 2205,
+          "code": 2795,
           "data": 1153,
           "custom.shiki.sites": 124
         }
@@ -108,7 +108,7 @@
           ],
           "rejections": []
         },
-        "bytes": 9105,
+        "bytes": 9719,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -121,11 +121,11 @@
           "main.function": 17,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 9,
+          "main.global": 33,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 2205,
+          "main.code": 2795,
           "main.data": 1153,
           "main.custom.shiki.sites": 124,
           "adapter": 1230,
@@ -163,18 +163,18 @@
           ],
           "rejections": []
         },
-        "bytes": 972,
+        "bytes": 1092,
         "sections": {
           "header": 8,
           "type": 37,
           "import": 59,
-          "function": 6,
+          "function": 7,
           "tag": 5,
-          "global": 3,
-          "export": 10,
+          "global": 27,
+          "export": 26,
           "element": 3,
           "data_count": 3,
-          "code": 484,
+          "code": 563,
           "data": 3,
           "custom.shiki.sites": 351
         }
@@ -201,7 +201,7 @@
           ],
           "rejections": []
         },
-        "bytes": 6288,
+        "bytes": 6929,
         "sections": {
           "header": 8,
           "type": 84,
@@ -209,11 +209,11 @@
           "function": 18,
           "memory": 5,
           "tag": 5,
-          "global": 9,
+          "global": 33,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 3025,
+          "code": 3642,
           "data": 2550,
           "custom.shiki.sites": 404
         }
@@ -242,7 +242,7 @@
           ],
           "rejections": []
         },
-        "bytes": 11606,
+        "bytes": 12247,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -255,11 +255,11 @@
           "main.function": 18,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 9,
+          "main.global": 33,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 3025,
+          "main.code": 3642,
           "main.data": 2550,
           "main.custom.shiki.sites": 404,
           "adapter": 1230,
@@ -297,18 +297,18 @@
           ],
           "rejections": []
         },
-        "bytes": 7074,
+        "bytes": 7446,
         "sections": {
           "header": 8,
           "type": 201,
           "import": 77,
-          "function": 24,
+          "function": 25,
           "tag": 5,
-          "global": 3,
-          "export": 10,
+          "global": 27,
+          "export": 26,
           "element": 3,
           "data_count": 3,
-          "code": 4163,
+          "code": 4494,
           "data": 31,
           "custom.shiki.sites": 2546
         }
@@ -335,7 +335,7 @@
           ],
           "rejections": []
         },
-        "bytes": 20612,
+        "bytes": 21507,
         "sections": {
           "header": 8,
           "type": 233,
@@ -343,11 +343,11 @@
           "function": 35,
           "memory": 5,
           "tag": 5,
-          "global": 9,
+          "global": 33,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 8745,
+          "code": 9616,
           "data": 8793,
           "custom.shiki.sites": 2599
         }
@@ -376,7 +376,7 @@
           ],
           "rejections": []
         },
-        "bytes": 25931,
+        "bytes": 26826,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -389,11 +389,11 @@
           "main.function": 35,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 9,
+          "main.global": 33,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 8745,
+          "main.code": 9616,
           "main.data": 8793,
           "main.custom.shiki.sites": 2599,
           "adapter": 1230,
@@ -431,18 +431,18 @@
           ],
           "rejections": []
         },
-        "bytes": 9138,
+        "bytes": 9536,
         "sections": {
           "header": 8,
           "type": 260,
           "import": 77,
-          "function": 21,
+          "function": 22,
           "tag": 5,
-          "global": 3,
-          "export": 10,
+          "global": 27,
+          "export": 26,
           "element": 3,
           "data_count": 3,
-          "code": 4875,
+          "code": 5232,
           "data": 73,
           "custom.shiki.sites": 3800
         }
@@ -469,7 +469,7 @@
           ],
           "rejections": []
         },
-        "bytes": 29916,
+        "bytes": 30837,
         "sections": {
           "header": 8,
           "type": 292,
@@ -477,11 +477,11 @@
           "function": 32,
           "memory": 5,
           "tag": 5,
-          "global": 9,
+          "global": 33,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 11714,
+          "code": 12611,
           "data": 13816,
           "custom.shiki.sites": 3855
         }
@@ -510,7 +510,7 @@
           ],
           "rejections": []
         },
-        "bytes": 35235,
+        "bytes": 36156,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -523,11 +523,11 @@
           "main.function": 32,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 9,
+          "main.global": 33,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 11714,
+          "main.code": 12611,
           "main.data": 13816,
           "main.custom.shiki.sites": 3855,
           "adapter": 1230,
@@ -546,80 +546,40 @@
       "wasm-gc": {
         "inputSha256": "3ceec4bb40c658dcf1870fb7526a25c9f93ddfc67338e054060a384356bb0682",
         "core": {
-          "route": "unsupported",
-          "exit": 1,
-          "code": "SHK-B001",
-          "artifact": null,
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
           "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:host_rejected"
+            "stage2:output"
           ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-              "span": {
-                "endByte": 347,
-                "file": "async_direct.shiki",
-                "startByte": 343
-              },
-              "line": 12,
-              "column": 10
-            },
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-              "span": {
-                "endByte": 347,
-                "file": "async_direct.shiki",
-                "startByte": 343
-              },
-              "line": 12,
-              "column": 10
-            }
-          ]
+          "rejections": []
         },
         "auto": {
-          "route": "unsupported",
-          "exit": 1,
-          "code": "SHK-B001",
-          "artifact": null,
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
           "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:host_rejected"
+            "stage2:output"
           ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-              "span": {
-                "endByte": 347,
-                "file": "async_direct.shiki",
-                "startByte": 343
-              },
-              "line": 12,
-              "column": 10
-            },
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-              "span": {
-                "endByte": 347,
-                "file": "async_direct.shiki",
-                "startByte": 343
-              },
-              "line": 12,
-              "column": 10
-            }
-          ]
+          "rejections": []
         },
-        "issue": 638
+        "bytes": 1113,
+        "sections": {
+          "header": 8,
+          "type": 47,
+          "import": 59,
+          "function": 9,
+          "tag": 5,
+          "global": 27,
+          "export": 26,
+          "element": 3,
+          "data_count": 3,
+          "code": 507,
+          "data": 3,
+          "custom.shiki.sites": 416
+        }
       },
       "wasm": {
         "inputSha256": "3ceec4bb40c658dcf1870fb7526a25c9f93ddfc67338e054060a384356bb0682",
@@ -643,7 +603,7 @@
           ],
           "rejections": []
         },
-        "bytes": 6405,
+        "bytes": 7097,
         "sections": {
           "header": 8,
           "type": 94,
@@ -651,11 +611,11 @@
           "function": 20,
           "memory": 5,
           "tag": 5,
-          "global": 9,
+          "global": 33,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 2936,
+          "code": 3604,
           "data": 2679,
           "custom.shiki.sites": 469
         }
@@ -684,7 +644,7 @@
           ],
           "rejections": []
         },
-        "bytes": 11723,
+        "bytes": 12415,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -697,11 +657,11 @@
           "main.function": 20,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 9,
+          "main.global": 33,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 2936,
+          "main.code": 3604,
           "main.data": 2679,
           "main.custom.shiki.sites": 469,
           "adapter": 1230,
@@ -725,24 +685,9 @@
           "code": null,
           "artifact": "direct",
           "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:output"
+            "stage2:output"
           ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-              "span": {
-                "endByte": 271,
-                "file": "async_tasks.shiki",
-                "startByte": 267
-              },
-              "line": 9,
-              "column": 10
-            }
-          ]
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -750,186 +695,120 @@
           "code": null,
           "artifact": "direct",
           "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:output"
+            "stage2:output"
           ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-              "span": {
-                "endByte": 271,
-                "file": "async_tasks.shiki",
-                "startByte": 267
-              },
-              "line": 9,
-              "column": 10
-            }
-          ]
+          "rejections": []
         },
-        "issue": 638,
-        "knownOutput": "5\n4\n[16, 25]\nErr(\"timeout\")\n",
+        "bytes": 12802,
+        "sections": {
+          "header": 8,
+          "type": 761,
+          "import": 77,
+          "function": 64,
+          "tag": 5,
+          "global": 112,
+          "export": 26,
+          "element": 16,
+          "data_count": 3,
+          "code": 8562,
+          "data": 700,
+          "custom.shiki.sites": 2468
+        },
         "note": "The host compiler's module prints the output of joined tasks in completion order. The interpreter keeps argument order."
       },
       "wasm": {
         "inputSha256": "196e589ddc3d7b0fee90584551ae5954574a918edb1d0ae1c1aff9bd2884756d",
         "core": {
-          "route": "unsupported",
-          "exit": 1,
-          "code": "SHK-B001",
-          "artifact": null,
-          "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:host_rejected"
-          ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            },
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            }
-          ]
-        },
-        "auto": {
-          "route": "legacy_fallback",
+          "route": "core",
           "exit": 0,
           "code": null,
-          "artifact": "bundled_runner",
+          "artifact": "direct",
           "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:host_rejected",
-            "host:fallback",
-            "host:output"
+            "stage2:output"
           ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            },
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            }
-          ]
+          "rejections": []
         },
-        "issue": 638
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 38183,
+        "sections": {
+          "header": 8,
+          "type": 794,
+          "import": 153,
+          "function": 74,
+          "memory": 5,
+          "tag": 5,
+          "global": 118,
+          "export": 21,
+          "element": 16,
+          "data_count": 4,
+          "code": 18931,
+          "data": 15195,
+          "custom.shiki.sites": 2859
+        }
       },
       "wasip2": {
         "inputSha256": "196e589ddc3d7b0fee90584551ae5954574a918edb1d0ae1c1aff9bd2884756d",
         "core": {
-          "route": "unsupported",
-          "exit": 1,
-          "code": "SHK-B001",
-          "artifact": null,
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
           "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:host_rejected"
+            "stage2:adapter_attached",
+            "stage2:output"
           ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            },
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            }
-          ]
+          "rejections": []
         },
         "auto": {
-          "route": "unsupported",
-          "exit": 1,
-          "code": "SHK-B001",
-          "artifact": null,
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
           "events": [
-            "stage2:stage2_rejected",
-            "stage2:handoff",
-            "host:host_rejected"
+            "stage2:adapter_attached",
+            "stage2:output"
           ],
-          "rejections": [
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            },
-            {
-              "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
-              "span": {
-                "endByte": 364,
-                "file": "async_tasks.shiki",
-                "startByte": 326
-              },
-              "line": 10,
-              "column": 17
-            }
-          ]
+          "rejections": []
         },
-        "issue": 638
+        "bytes": 43502,
+        "sections": {
+          "component.header": 8,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
+          "component.framing": 13,
+          "main.header": 8,
+          "main.type": 794,
+          "main.import": 153,
+          "main.function": 74,
+          "main.memory": 5,
+          "main.tag": 5,
+          "main.global": 118,
+          "main.export": 21,
+          "main.element": 16,
+          "main.data_count": 4,
+          "main.code": 18931,
+          "main.data": 15195,
+          "main.custom.shiki.sites": 2859,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
+          "component.component": 65,
+          "component.instance": 24,
+          "component.export": 26,
+          "component.custom.component-name": 1892,
+          "component.custom.producers": 49
+        }
       }
     },
     "http": {
@@ -1080,12 +959,12 @@
           ],
           "rejections": []
         },
-        "bytes": 22697,
+        "bytes": 26716,
         "sections": {
           "component.header": 8,
-          "component.type": 2973,
-          "component.import": 138,
-          "component.alias": 1377,
+          "component.type": 3283,
+          "component.import": 163,
+          "component.alias": 1692,
           "component.framing": 12,
           "main.header": 8,
           "main.type": 343,
@@ -1093,21 +972,21 @@
           "main.function": 40,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 9,
+          "main.global": 33,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 4661,
+          "main.code": 5454,
           "main.data": 377,
-          "main.custom.shiki.sites": 1660,
-          "adapter": 3603,
-          "glue": 804,
-          "component.core_instance": 1298,
-          "component.canon": 233,
+          "main.custom.shiki.sites": 1668,
+          "adapter": 4808,
+          "glue": 884,
+          "component.core_instance": 1659,
+          "component.canon": 299,
           "component.component": 309,
           "component.instance": 156,
           "component.export": 40,
-          "component.custom.component-name": 4330,
+          "component.custom.component-name": 5162,
           "component.custom.producers": 49
         },
         "note": "Generated directly. #649 adds other tasks, deadlines and cancellation while a request waits."

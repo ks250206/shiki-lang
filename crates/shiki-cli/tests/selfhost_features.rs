@@ -362,10 +362,7 @@ fn c_functions_stay_native() {
         // The emitter must not be the first to notice the function.
         let message = refused_wasi(name);
         assert!(!message.contains("shiki_emit"), "{name}: {message}");
-        assert!(
-            message.contains("extern C"),
-            "{name}: {message}"
-        );
+        assert!(message.contains("extern C"), "{name}: {message}");
     }
 }
 

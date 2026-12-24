@@ -766,8 +766,11 @@ fn environment_and_flag_select_the_same_route() {
     }
 }
 
-// Generators belong to the host, which only the interpreter can then run.
-const HANDOFF: &str = "generator fn count() -> Iterator[Int] {\n  yield 1\n}\nfn main() effects { Console } {\n  for x in count() { println(x) }\n}\n";
+// Simd belongs to the host, which falls back to the bundled runner on WASI.
+const HANDOFF: &str = "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
+
+// Async generators belong to the host and fail both WasmGC generators.
+const ASYNC_HANDOFF: &str = "async generator fn count() -> AsyncStream[Int] effects { Async } {\n  yield 1\n}\nasync fn main() effects { Async, Console } {\n  let s = count()\n  println(await s.next())\n}\n";
 
 #[test]
 fn a_handoff_keeps_the_first_reason_and_the_final_route() {
@@ -788,12 +791,12 @@ fn a_handoff_keeps_the_first_reason_and_the_final_route() {
     let first = event(&row, "stage2_rejected");
     assert_eq!(first["phase"], "requirement");
     assert_eq!(first["code"], "SHK-B001");
-    assert_eq!(first["feature"], "generator");
+    assert_eq!(first["feature"], "Simd");
     assert_eq!(
         first["span"],
-        json!({"file": "main.shiki", "startByte": 0, "endByte": 9})
+        json!({"file": "main.shiki", "startByte": 42, "endByte": 46})
     );
-    assert_eq!((&first["line"], &first["column"]), (&json!(1), &json!(1)));
+    assert_eq!((&first["line"], &first["column"]), (&json!(2), &json!(11)));
     assert_eq!(event(&row, "handoff")["to"], "host");
     let fallback = event(&row, "fallback");
     assert_eq!(fallback["to"], "bundled_runner");
@@ -812,7 +815,7 @@ fn a_handoff_keeps_the_first_reason_and_the_final_route() {
         ["stage2_rejected", "handoff", "host_rejected"],
         "{row}"
     );
-    assert_eq!(row["feature"], "generator");
+    assert_eq!(row["feature"], "Simd");
     assert_eq!(row["actualRoute"], "unsupported");
     assert_eq!(row["frontend"], "stage2");
 }
@@ -1040,9 +1043,9 @@ fn a_standalone_stage2_records_its_refusal() {
 /// on the imports. The second refusal must not hide the first.
 #[test]
 fn a_failed_numeric_retry_keeps_the_first_reason() {
-    const LOWERING: &str = "wasm-gc does not support function modifiers";
+    const LOWERING: &str = "wasm-gc does not support async state machine subset";
     for (import, order) in [("std.numpy", [true, false]), ("std.linalg", [false, true])] {
-        let source = format!("import {import}\n{HANDOFF}");
+        let source = format!("import {import}\n{ASYNC_HANDOFF}");
         let Some(lab) = Lab::new(&source) else { return };
         let (build, row) = lab.build("wasm-gc", &[]);
         assert_eq!(build.status, Some(1));

@@ -698,7 +698,7 @@ fn a_refusal_keeps_its_code_and_place() {
             .iter()
             .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
             .collect();
-        let d = placed(refusal(line).unwrap(), input, &sources);
+        let d = relocate(emitter_error(line).unwrap(), input, &sources);
         (d.code, d.span.file, d.span.start, d.span.end, d.message)
     };
     let sources = [
@@ -710,23 +710,19 @@ fn a_refusal_keeps_its_code_and_place() {
     let input = "@\0\0main.shiki\0ab cd\0c\0\0c.shiki\0xyz\0std.nn\0\0std.nn.shiki\0one\ntwo";
     let refuse = |line| refused(line, input, &sources);
     assert_eq!(
-        refuse("! SHK-B001 0:3:5 no good\n"),
+        refuse("0:3:5: error[SHK-B001]: no good\n"),
         ("SHK-B001", 0, 3, 5, "no good".into())
     );
     assert_eq!(
-        refuse("! SHK-T002 1:0:2 x"),
+        refuse("1:0:2: error[SHK-T002]: x\n"),
         ("SHK-T002", 2, 0, 2, "x".into())
     );
     assert_eq!(
-        refuse("! SHK-B001 2:5:6 x"),
-        ("SHK-B001", 0, 0, 0, "std.nn.shiki:2:2: x".into())
+        refuse("2:5:6: error[SHK-B001]: x\n"),
+        ("SHK-B001", 0, 0, 0, "x".into())
     );
-    assert_eq!(refuse("! SHK-B001 1:900:901 x").1, 2);
-    assert_eq!(
-        refused("! SHK-B001 0:1:2 x", "ab cd", &sources),
-        ("SHK-B001", 0, 1, 2, "x".into())
-    );
-    assert!(refusal("0061736d").is_none());
+    assert_eq!(refuse("1:900:901: error[SHK-B001]: x\n").1, 2);
+    assert!(emitter_error("0061736d").is_none());
 }
 
 /// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.

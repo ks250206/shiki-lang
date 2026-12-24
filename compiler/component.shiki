@@ -851,7 +851,7 @@ fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Ar
     let (next, value) = register(p, rows.push(handle("drop", k)), start, f.params[0], rows.len().to_string())?
     let (end, result) = register(p, rows, next, Ty.TyUnit, "-")?
     plan = end
-    imports = imports.push(Crossing { source: r.module_name, name: "[resource-drop]" + r.name, function, slots: [Val.I32], results: [], size: 4, alignment: 0, indirect: false, retptr: false, params: [(0, value)], result })
+    imports = imports.push(Crossing { source: r.module_name, name: "[resource-drop]" + r.name, source_function: r.drop, function, slots: [Val.I32], results: [], size: 4, alignment: 0, indirect: false, retptr: false, params: [(0, value)], result })
   }
   Ok((plan, exports, imports))
 }
@@ -1687,9 +1687,9 @@ fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: Arr
   h = Handle { slot, slots, global, ..h }
   let index = flat([raw_get(0), i32c(65535), [0x71]])
   let at = raw_get(1)
-  let table = wasmgc.gget(global)
-  let free = wasmgc.gget(global + 1)
-  let used = wasmgc.gget(global + 2)
+  let table = wasm_code.gget(global)
+  let free = wasm_code.gget(global + 1)
+  let used = wasm_code.gget(global + 2)
   let field = fn(k: Int) { read(slot, k) }
   let (next, locate) = helper(x, [i], [Val.Ref(true, slot)], [(1, Val.Ref(true, slot))], flat([
     raw_get(0), i32c(16), [0x76, 0x45], FAIL, index, used, [0x4f], FAIL, table, index, array_get(slots), ltee(1), field(SLOT_GENERATION), raw_get(0), i32c(16), [0x76, 0x47], FAIL, at, END]))
@@ -1703,14 +1703,14 @@ fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: Arr
   let count = raw_get(3)
   let larger = raw_get(4)
   let (next, give) = helper(next, [Val.Ref(false, cell)], [i], [(1, Val.Ref(true, slot)), (2, i), (1, Val.Ref(true, slots))], flat([
-    free, i32c(0), [0x4e], IF, free, lset(2), table, free, array_get(slots), ltee(1), field(SLOT_NEXT), wasmgc.gset(global + 1), [5],
+    free, i32c(0), [0x4e], IF, free, lset(2), table, free, array_get(slots), ltee(1), field(SLOT_NEXT), wasm_code.gset(global + 1), [5],
     used, ltee(2), i32c(MAX_SLOTS), [0x4f], FAIL,
     table, [0xd1, 4, 0x7f], i32c(0), [5], table, LENGTH, END, ltee(3), raw_get(2), [0x46], IF,
     // Twice the slots, from 8 up to the maximum.
     i32c(8), count, i32c(1), [0x74], count, [0x45, 0x1b], lset(3), count, i32c(MAX_SLOTS), count, i32c(MAX_SLOTS), [0x49, 0x1b], array_new_default(slots), lset(4),
-    raw_get(2), IF, larger, i32c(0), table, i32c(0), raw_get(2), wasmgc.array_copy(slots), END, larger, wasmgc.gset(global), END,
+    raw_get(2), IF, larger, i32c(0), table, i32c(0), raw_get(2), wasm_code.array_copy(slots), END, larger, wasm_code.gset(global), END,
     wasmgc.ref_null(cell), i32c(1), i32c(-1), i32c(0), struct_new(slot), lset(1), table, raw_get(2), at, array_set(slots),
-    raw_get(2), i32c(1), [0x6a], wasmgc.gset(global + 2), END,
+    raw_get(2), i32c(1), [0x6a], wasm_code.gset(global + 2), END,
     at, raw_get(0), wasmgc.write(slot, SLOT_STATE), raw_get(2), at, field(SLOT_GENERATION), i32c(16), [0x74, 0x72], call(intrinsic), END]))
   // The canonical drop enters the destructor, which sees MOVED and only frees
   // the slot, and that clears the mark. The state is an ordinary value now.

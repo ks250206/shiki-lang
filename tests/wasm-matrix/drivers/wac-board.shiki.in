@@ -1,0 +1,12 @@
+fn main() effects { Console, State } {
+  let log = log_new()
+  let a = counter_new("a", 3, log.handle)
+  let b = counter_new("b", 5, log.handle)
+  println(a.handle.add(2))
+  let joined = counter_join(a, b.handle)
+  match counter_split(joined, 4) {
+    Ok((x, y)) => println((x.handle.add(0), y.handle.add(0))),
+    Err(e) => println(e),
+  }
+  println(log.handle.lines().len())
+}

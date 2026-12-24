@@ -389,7 +389,7 @@ pub fn functions(h: Host) -> Array[Function] {
   let none = i32c(0)
   let outside = fn(low: Int) { flat([a, i64c(low), I64_LT_S, a, i64c(MOST), I64_GT_S, I32_OR]) }
   out = out.push(define([int], [int], [], [
-    when(outside(0), bad(wasm_tasks.CAPACITY)),
+    when(outside(0), bad(wasm_tasks.CHANNEL_CAPACITY)),
     assign(h, wasm_tasks.PAYLOAD, fresh(h, ring(flat([a, I32_WRAP, a, [0x50], I32_ADD])), none, a.push(0x50))), i64c(0),
   ]))
 

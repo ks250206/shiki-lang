@@ -1,0 +1,36 @@
+// Tensor autodiff training loop (#645 x #646): mixes reverse-mode derivatives
+// (`value_and_grad`) with non-AD tensor arithmetic (`-`, `*`, `matmul`,
+// `add_bias`) across iterations on Interpreter, Native, and all Wasm targets.
+struct Weights { w: Tensor[F64, 2, 2], b: Tensor[F64, 2] }
+
+fn forward(x: Tensor[F64, 2, 2], m: Weights) -> Tensor[F64, 2, 2] {
+  x.matmul(m.w).add_bias(m.b)
+}
+
+fn main() effects { Console } {
+  let x = Tensor[F64, 2, 2]([1.0, 0.5, -0.5, 1.0])
+  let target = Tensor[F64, 2, 2]([2.0, -1.0, 0.5, 1.5])
+  let mut w = Tensor[F64, 2, 2]([0.2, -0.1, 0.3, 0.4])
+  let mut b = Tensor[F64, 2]([0.0, 0.0])
+  let lr = 0.1
+  let mut prev = 1.0e9
+  for step in 0..<8 {
+    let m = Weights { w, b }
+    let (loss, g) = m.value_and_grad(fn(cur: Weights) -> F64 {
+      let diff = forward(x, cur) - target
+      (diff * diff).mean()
+    }).unwrap()
+    assert loss < prev
+    prev = loss
+    w = w - g.w * lr
+    b = b - g.b * lr
+    if step == 0 || step == 7 {
+      println((step, loss))
+    }
+  }
+  let pred = forward(x, Weights { w, b })
+  let final_diff = pred - target
+  let final_loss = (final_diff * final_diff).mean()
+  assert final_loss < prev
+  println((final_loss, w.data(), b.data()))
+}

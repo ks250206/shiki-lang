@@ -362,10 +362,6 @@ name = "selfhost_wasm_sync"
 path = "tests/selfhost_wasm_sync.rs"
 
 [[test]]
-name = "selfhost_basic"
-path = "tests/selfhost_basic.rs"
-
-[[test]]
 name = "selfhost_sync"
 path = "tests/selfhost_sync.rs"
 

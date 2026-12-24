@@ -12,6 +12,7 @@ import arguments
 import ast
 import lexer
 import origin
+import origins as origin_map
 import parser
 import places
 import upcast
@@ -69,10 +70,11 @@ pub fn prepare_with(sources: Array[(String, String)], parsed: Map[String, ast.Pr
       Problem { at: Loc { file: p.at.file, start: parser.unspecialize(moved, p.at.start, limit), end: parser.unspecialize(moved, p.at.end, limit) }, ..p }
     }
   }
+  let special = adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect())
   let modules = resolve.load_with(specialized, unchanged_trees).map_err(written)?
-  let g = resolve.globals(modules).map_err(written)?
+  let g = resolve.globals(origin_map.spelled(origin_map.from_adapted(special.origins), modules, specialized, sources)).map_err(written)?
   let checked = infer.check(g).map_err(written)?
-  finish(adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect()), checked)
+  finish(special, checked)
 }
 
 // The position in the source as written of a span in the checked program.

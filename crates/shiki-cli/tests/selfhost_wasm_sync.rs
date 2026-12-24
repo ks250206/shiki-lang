@@ -12,7 +12,7 @@ mod wasm;
 use std::fs;
 use wasm::*;
 
-const FULL: &str = "Err(\"expected a capacity of 1..1024\")\n";
+const CHANNEL_FULL: &str = "Err(\"expected a capacity of 0..1024\")\n";
 
 macro_rules! recorded {
     ($($name:literal),*) => {
@@ -99,8 +99,8 @@ fn broadcast_counts_every_subscription() {
     prints(name, source, stdout, None);
 }
 
-/// The programs of the other backends. Only a capacity of 0 has another
-/// answer: they refuse it (ADR 0181, ADR 0289).
+/// The programs of the other backends match the interpreter on every Wasm
+/// target, including capacity-0 rendezvous channels and `0..1024` bounds.
 #[test]
 fn shared_programs_print_the_same() {
     let sync = include_str!("fixtures/sync-445.shiki");
@@ -108,13 +108,14 @@ fn shared_programs_print_the_same() {
         same("sync-445", sync).stdout,
         include_str!("fixtures/sync-445.stdout")
     );
-    let source = include_str!("fixtures/channels.shiki");
-    let dir = project(source);
-    let mut expected = interpret(dir.path());
-    assert!(expected.success);
-    assert_eq!(expected.stdout.matches(FULL).count(), 3);
-    expected.stdout = expected.stdout.replacen(FULL, "Ok(<Channel>)\n", 1);
-    compare("channels", dir.path(), &expected);
+    let channels = include_str!("fixtures/channels.shiki");
+    let out = same("channels", channels);
+    assert_eq!(out.stdout.matches(CHANNEL_FULL).count(), 2);
+    let rendezvous = include_str!("fixtures/rendezvous.shiki");
+    assert_eq!(
+        same("rendezvous_shared", rendezvous).stdout,
+        include_str!("fixtures/rendezvous.stdout")
+    );
 }
 
 /// 3,000 rounds abandon a sender with a message of 48 KB, a receiver and a
@@ -139,7 +140,10 @@ fn abandoned_waiters_are_collected() {
 fn refuses(source: &str, call: &str, reason: &str, targets: &[&str]) {
     let dir = project(source);
     let start = source.find(call).unwrap();
-    let place = format!("SHK-B001 0:{start}:{} ", start + call.len());
+    let prefix = &source[..start];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+    let place = format!("main.shiki:{line}:{col}: error[SHK-B001]:");
     for target in targets {
         let text = refusal(dir.path(), target);
         assert!(text.contains(&place), "{target}: {text}");

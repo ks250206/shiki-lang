@@ -2,10 +2,7 @@
 fn exchange_formats(data: Bytes) -> Bytes { data }
 
 pub fn call_formats(op: String, fields: Array[Bytes]) -> Result[Bytes, String] {
-  let mut data = append_bytes(ByteBuf.new(), Bytes.from_utf8("formats"))?
-  data = append_bytes(data, Bytes.from_utf8(op))?
-  for field in fields { data = append_bytes(data, field)? }
-  let result = exchange_formats(data.to_bytes())
+  let result = exchange_formats(octets.packet("formats", op, fields))
   if result.is_empty() || result.at(0) != 0 {
     return Err("formats." + op + " failed")
   }

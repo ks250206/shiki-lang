@@ -3172,7 +3172,7 @@ fn specialize_module(
       }
     }
   }
-  if !has_codec_text(text) && codec_fns.is_empty() {
+  if !has_codec_text && codec_fns.is_empty() {
     return None
   }
   let src = lexer.source_of(text)

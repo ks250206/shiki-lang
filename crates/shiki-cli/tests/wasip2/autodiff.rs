@@ -18,10 +18,11 @@ macro_rules! program {
 }
 
 /// Programs that end normally, and the targets that support them.
-const PROGRAMS: [(&str, &str, &[&str]); 10] = [
+const PROGRAMS: [(&str, &str, &[&str]); 11] = [
     ("scalar", program!("scalar"), &TARGETS),
     ("second_order", program!("second_order"), &TARGETS),
     ("tensor", program!("tensor"), &TARGETS),
+    ("training", program!("training"), &TARGETS),
     ("scaled", program!("scaled"), &TARGETS),
     ("angles", program!("angles"), &TARGETS),
     ("callbacks", program!("callbacks"), &TARGETS),
@@ -139,6 +140,39 @@ fn second_order_and_nested_gradients() {
 #[test]
 fn tensor_gradients() {
     compare("tensor");
+}
+
+#[test]
+fn tensor_training_loop() {
+    // Full Tensor-in-AD training loop (#645 x #646) across Interpreter and all Wasm targets.
+    compare("training");
+    // Parameter-update loop mixing `value_and_grad` with non-AD Tensor ops (`p - g * 0.1`)
+    // across Interpreter, Native, and all Wasm targets.
+    let portable = r#"fn main() effects { Console } {
+  let mut p = Tensor[F64, 2]([0.0, 0.0])
+  let lr = 0.1
+  let mut prev = 1.0e9
+  for step in 0..<8 {
+    let cur = p.data()
+    let (loss, g) = match cur.value_and_grad(fn(v: Array[F64]) -> F64 {
+      let a = v[0] - 2.0
+      let b = v[1] + 1.5
+      a * a + b * b
+    }) {
+      Ok(pair) => pair,
+      Err(e) => { println(e); assert false; (0.0, [0.0, 0.0]) },
+    }
+    assert loss < prev
+    prev = loss
+    p = p - Tensor[F64, 2](g) * lr
+    if step == 0 || step == 7 {
+      println((step, loss))
+    }
+  }
+  println(p.data())
+}
+"#;
+    compare_source(portable, &["native", "wasm-gc", "wasm", "wasip2"]);
 }
 
 #[test]

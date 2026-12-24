@@ -2776,7 +2776,7 @@ fn named_trait_call(st: St, e: Expr, n: Name, base: Int, args: Array[Int], name:
   if !provides(st, t, name) {
     // The trait is no value, which the error says.
     let _ = expr(st, base)?
-  } else if let Some(found) = trait_method(st, e, n, t, args[1..<args.len()], Some(name), hint)? {
+  } else if let Some(found) = trait_method(st, e, n, t, args[1..<args.len()], Some(name), None, hint)? {
     return Ok(found)
   }
   Err(resolve.problem("SHK-X000", site, "unexpected trait method"))
@@ -3944,8 +3944,8 @@ fn index(st: St, base: Int, at: Int) -> Out {
     other => {
       if !operator_impls(st, "[]", other)?.is_empty() {
         let (st, i) = expr(st, at)?
-        return match trait_binary(st, "[]", other, i, at)? {
-          Some(found) => Ok(found),
+        return match trait_operand(st, "[]", other, i)? {
+          Some((rhs, output)) => Ok((unify_at(st, rhs, i, st.arena[at].span)?, output)),
           None => Err(fail(st, st.arena[at].span, "SHK-T007", types.show(other) + " does not implement Index[" + types.show(res(st, i)) + "]")),
         }
       }
@@ -4418,8 +4418,11 @@ fn task(st: St, v: Int) -> Out {
           ps = ps.push(Ty.TyString)
           for i in 2..<args.len() {
             let (next, t) = fresh(st)
-            st = next
+            st = St { conversions: next.conversions.push((n, t, false)), ..next }
             ps = ps.push(t)
+          }
+          if n.text == "Wit.call" {
+            st = St { conversions: st.conversions.push((n, data, true)), ..st }
           }
         } else {
           require_label(st, "Database", n.span)?
@@ -6252,6 +6255,14 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   for (n, data, decode) in st.conversions {
     let t = res(st, data)
     if types.has_var(t) { continue }
+    if n.text.starts_with("Wit.") {
+      if let Err(message) = codec.component_type(st.g, t, []) {
+        if !message.starts_with(codec.NO_CORE) {
+          return Err(fail(st, n.span, "SHK-T011", message))
+        }
+      }
+      continue
+    }
     let database = n.text.starts_with("Db.")
     let sql = database || n.text.starts_with("Sql.")
     if sql && !decode {

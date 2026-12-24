@@ -3,6 +3,8 @@
 // part when `to_f64` is correctly rounded there (ADR 0371).
 //
 // Naturals are little-endian limbs of 28 bits without leading zeros.
+fn byte(text: String, i: Int) -> Int { 0 }
+
 fn scaled(n: Array[Int], by: Int, add: Int) -> Array[Int] {
   let mut out: Array[Int] = []
   let mut carry = add

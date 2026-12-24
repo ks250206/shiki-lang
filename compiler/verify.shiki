@@ -1193,7 +1193,7 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
     for k in kinds { params = params.push(kind_ty(k, peek(c, args.get(1).unwrap_or(-1)).unwrap_or(ir.Ty.Unit))) }
     if kinds.contains("Next") {
       match params[1] {
-        ir.Ty.Function([], _, _) => (),
+        ir.Ty.Function([], _, _) | ir.Ty.Function([ir.Ty.Int, ir.Ty.Adt(_, [])], _, _) => (),
         _ => return uses(c, b, position, args).concat(shape(args.get(1), "pull function", params[1])),
       }
     }

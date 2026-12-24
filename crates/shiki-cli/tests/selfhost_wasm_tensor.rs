@@ -599,9 +599,6 @@ fn unsupported_operations_are_positioned() {
         "println(a.svd())",
         "println(a.to_csv())",
         "println(Tensor[F64, 2, 2].from_csv(\"1,2\\n3,5\"))",
-        "println(a.grad(fn(x: Tensor[F64, 2, 2]) { x.sum() }))",
-        "println(a.value_and_grad(fn(x: Tensor[F64, 2, 2]) { x.sum() }))",
-        "println(a.hvp(fn(x: Tensor[F64, 2, 2]) { x.sum() }, a))",
     ] {
         fs::write(dir.join("main.shiki"), source(body)).unwrap();
         each_target(|target| {

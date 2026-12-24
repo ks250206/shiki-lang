@@ -124,7 +124,7 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   }
   // Refinement constructors assign one synthetic span to the parameter,
   // checked record and Result arms. Use the signature for the outer nodes.
-  if cx.p.table.library || cx.p.table.language.records {
+  if cx.p.table.library || cx.p.table.language.records || cx.p.table.wasm {
     let f = cx.p.functions[cx.source]
     if f.name.ends_with("@try_from") && at.start == f.decl.start && at.end == f.decl.end {
       match cx.arena[id].kind {
@@ -248,7 +248,7 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool, at: ir.Span) -> 
     let (id, err, _) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
     if id < 0 && s.locals[-1 - id].key != TRAVERSAL {
-      if !fault { s = owners.release(cx.p, s, -1 - id, at)? }
+      s = owners.release(cx.p, s, -1 - id, at)?
     } else if fault || !err { s = cleanup(cx, s, id)? }
   }
   Ok(s)
@@ -262,7 +262,7 @@ fn open_traversal(cx: Context, s: State, at: ir.Span) -> Result[State, Problem] 
   Ok(State { cleanups: s.cleanups.push((-1 - s.locals.len(), false, s.locals.len() + 1)), locals: s.locals.push(hidden), ..s })
 }
 
-fn traverse(cx: Context, s: State, at: ir.Span, name: String, traversal: Int) -> Result[State, Problem] {
+fn traversal_step(cx: Context, s: State, at: ir.Span, name: String, traversal: Int) -> Result[State, Problem] {
   Ok(iter_op(cx, s, at, name, [s.locals[traversal].value], Ty.Unit)?.0)
 }
 
@@ -1100,6 +1100,42 @@ fn payloads(cx: Context, t: types.Ty) -> Array[types.Ty] {
     }
   }
   types.parts(t)
+}
+
+fn unsigned_within(cx: Context, t: types.Ty) -> Bool { unsigned_in(cx, t, [], []).0 }
+
+// `path` holds the declarations around `t`. The fields of one that contains
+// itself at other arguments, such as `Nest[Array[T]]`, are already being
+// checked, so only the arguments are new. Its instances have no end.
+fn unsigned_in(cx: Context, t: types.Ty, seen: Array[types.Ty], path: Array[String]) -> (Bool, Array[types.Ty]) {
+  // A native program holds a U64 in a record, which renders and compares itself.
+  if cx.p.table.native.numbers {
+    return (false, seen)
+  }
+  match t {
+    types.Ty.TyFixed("U64") => return (true, seen),
+    types.Ty.TyIter(_) | types.Ty.TyFn(_, _, _) => return (false, seen),
+    // A generic function converted its parameter to a trait object.
+    types.Ty.TyParam(_) => return (cx.p.types.values().any(fn(u: types.Ty) { u == types.Ty.TyFixed("U64") }), seen),
+    types.Ty.TyDyn(_) if !seen.contains(t) => (),
+    _ if types.parts(t).is_empty() && !cx.p.g.records.contains_key(types.show(t)) && !cx.p.g.enums.contains_key(types.show(t)) => return (false, seen),
+    _ if seen.contains(t) => return (false, seen),
+    _ => (),
+  }
+  let mut seen = seen.push(t)
+  let (parts, path) = match t {
+    types.Ty.TyNamed(q, args) if path.contains(q) => (args, path),
+    types.Ty.TyNamed(q, _) if q != types.TUPLE => (payloads(cx, t), path.push(q)),
+    _ => (payloads(cx, t), path),
+  }
+  for part in parts {
+    let (found, more) = unsigned_in(cx, part, seen, path)
+    if found {
+      return (true, more)
+    }
+    seen = more
+  }
+  (false, seen)
 }
 
 // Whether a value of `t` holds a U64 whose bits Core carries as an Int. The
@@ -1967,9 +2003,9 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [seq], ids)))
   let s = cfg.enter(s, header, ids, 1)
   let current = s.blocks[header].params[0].id
-  let s = if traversal < 0 { s } else { traverse(cx, s, extent, "enter", traversal)? }
+  let s = if traversal < 0 { s } else { traversal_step(cx, s, extent, "enter", traversal)? }
   let (s, opt) = prelude_apply(cx, s, extent, "iter_pull", [it], [current], types.Ty.TyOption(pair))?
-  let s = if traversal < 0 { s } else { traverse(cx, s, extent, "leave", traversal)? }
+  let s = if traversal < 0 { s } else { traversal_step(cx, s, extent, "leave", traversal)? }
   let run = s.blocks.len()
   let done = run + 1
   let s = cfg.join(cfg.join(s, at, Some(mono.close(cx.p, pair, at)?), []), at, None, ids)
@@ -3106,7 +3142,7 @@ fn counted(s: State, at: ir.Span, wide: Bool, counter: Int) -> (State, Int) {
 
 // The prelude function for a range whose items no Int carries, or "".
 fn stepped(cx: Context, bounds: Array[Int]) -> String {
-  if !cx.p.table.language.collections {
+  if !cx.p.table.language.collections && !cx.p.table.wasm {
     return ""
   }
   match inferred(cx, bounds[0]) {
@@ -4426,7 +4462,7 @@ fn prelude_apply(cx: Context, initial: State, at: ir.Span, name: String, args: A
   }
   let depth = initial.cleanups.len()
   let size = initial.locals.len()
-  let s = traverse(cx, open_traversal(cx, initial, at)?, at, "enter", size)?
+  let s = traversal_step(cx, open_traversal(cx, initial, at)?, at, "enter", size)?
   let (s, value) = prelude_target(cx, s, at, name, args, vs, result)?
   let s = unwind(cx, s, depth, false, at)?
   Ok((State { locals: s.locals[0..<size], ..s }, value))
@@ -5250,7 +5286,7 @@ fn displayed(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Res
   if t == types.Ty.TyNamed("std.octets.Bytes", []) {
     return Ok(Some(dispatch(cx, s, t, "render", [value], Ty.String, at)?))
   }
-  if cx.p.table.language.formatting && match t { types.Ty.TyNamed(_, _) => true, _ => false } {
+  if (cx.p.table.language.formatting || cx.p.table.wasm) && match t { types.Ty.TyNamed(_, _) => true, _ => false } {
     let owner = infer.trait_owner(t)
     if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == "to_string" && m.interface == "Display" && m.owner == owner }) {
       return Ok(Some(dispatch_in(cx, s, t, "to_string", "Display", any_method(), [value], Ty.String, at)?))
@@ -6858,7 +6894,7 @@ const TRAVERSAL: Int = -5
 const ARGUMENT: Int = -100
 const OPERAND: Int = -1000
 
-struct Gen { item: Ty, iter: Ty, option: Ty, pair: Ty, next: Ty, back: Ty, job: Int }
+struct Gen { item: Ty, iter: Ty, option: Ty, pair: Ty, next: Ty, back: Ty, state: Option[Ty], job: Int }
 
 // `gen` is None in an async frame.
 // The cursor is the handle of a generator in its traversal, or -1.
@@ -7216,8 +7252,9 @@ fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Spa
   if cx.p.table.host.services && async_sm.NETWORK.contains(name) {
     return network(cx, initial, id, name, output, at)
   }
+  let hosted = cx.p.table.wasi && async_sm.WASI_NETWORK.contains(name)
   let suspendable = match cx.co { Some(co) => co.gen.is_none(), None => false }
-  if cx.p.table.wasi && async_sm.WASI_NETWORK.contains(name) && (cx.cleanup || suspendable) {
+  if hosted && (cx.cleanup || suspendable) {
     return wasi_network(cx, initial, id, name, output, at)
   }
   let nested = cx.p.table.language.coroutines && name == "" && framed(cx, initial, id, at)
@@ -8265,6 +8302,12 @@ fn mk_iter(cx: Context, g: Gen, s: State, at: ir.Span, frame: Int) -> Out {
   let (s, env) = emit(cx, s, at, Ty.Environment(g.job), Op.Environment(g.job, [frame]))?
   let (s, next) = emit(cx, s, at, g.next, Op.Closure(g.job, env))?
   let (s, bound) = int_value(s, at, -1)
+  if let Some(st) = g.state {
+    let (s, zero) = int_value(s, at, 0)
+    let (s, state) = emit(cx, s, at, st, Op.Variant(0, [zero]))?
+    let (s, back) = int_value(s, at, 0)
+    return emit(cx, s, at, g.iter, Op.Record([(0, next), (1, state), (2, bound), (3, back)]))
+  }
   let (s, back) = emit(cx, s, at, g.back, Op.Variant(0, []))?
   emit(cx, s, at, g.iter, Op.Record([(0, next), (1, bound), (2, back)]))
 }
@@ -8288,8 +8331,12 @@ fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Re
   }
   let (s, packed) = pack(cx, co, s, at, s.points.len())?
   let (s, it) = mk_iter(cx, g, s, at, packed)?
-  let (s, pair) = emit(cx, s, at, g.pair, Op.Record([(0, v), (1, it)]))?
-  let (s, some) = emit(cx, s, at, g.option, Op.Variant(1, [pair]))?
+  let (s, some) = if g.state.is_some() {
+    emit(cx, s, at, g.option, Op.Variant(2, [v, it]))?
+  } else {
+    let (s, pair) = emit(cx, s, at, g.pair, Op.Record([(0, v), (1, it)]))?
+    emit(cx, s, at, g.option, Op.Variant(1, [pair]))?
+  }
   if co.cursor < 0 {
     return Ok(resume(co, cfg.finish(s, at, Exit.Return(some)), at))
   }
@@ -8332,10 +8379,15 @@ fn generator_types(cx: Context, iter: Ty, at: ir.Span) -> Result[Gen, Problem] {
   let (index, args) = match iter { Ty.Adt(i, a) => (i, a), _ => return Err(coro_reject(at, "generator result")) }
   let fields = match cx.p.table.items[index].shape { ir.Shape.Record(fs) => fs, _ => return Err(coro_reject(at, "generator result")) }
   let next = verify.subst(fields[0].ty, args)
-  let back = verify.subst(fields[2].ty, args)
   let option = match next { Ty.Function(_, r, _) => r, _ => return Err(coro_reject(at, "generator result")) }
+  if fields.len() == 4 {
+    let state = verify.subst(fields[1].ty, args)
+    let back = verify.subst(fields[3].ty, args)
+    return Ok(Gen { item: args[0], iter, option, pair: Ty.Unit, next, back, state: Some(state), job: -1 })
+  }
+  let back = verify.subst(fields[2].ty, args)
   let pair = match option { Ty.Adt(_, xs) if xs.len() == 1 => xs[0], _ => return Err(coro_reject(at, "generator result")) }
-  Ok(Gen { item: args[0], iter, option, pair, next, back, job: -1 })
+  Ok(Gen { item: args[0], iter, option, pair, next, back, state: None, job: -1 })
 }
 
 fn helper_job(jobs: Array[mono.Job], marker: Int, owner: Int, at: ir.Span) -> Result[(Array[mono.Job], Int), Problem] {
@@ -8860,7 +8912,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       // The synthetic self parameter of a refinement has the same
       // declaration span as its constructor. Prefer the lexical binding.
-      if (cx.p.table.library || cx.p.table.language.records) && n.text == "self" {
+      if (cx.p.table.library || cx.p.table.language.records || cx.p.table.wasm) && n.text == "self" {
         if let Ok(i) = lookup(cx, initial, n) {
           return Ok((owners.consume(initial, i, at), initial.locals[i].value))
         }
@@ -9297,7 +9349,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         let (s, value) = emit(cx, s, at, record, Op.Record(fields))?
         return emit(cx, s, at, t, Op.Variant(tag, [value]))
       }
-      if cx.p.table.language.records {
+      if cx.p.table.language.records || cx.p.table.wasm {
         return construct(cx, s, at, inferred(cx, id)?, t, fields)
       }
       if let (Ty.Adt(index, _), true) = (t, guarded(cx, inferred(cx, id)?)) {
@@ -9335,7 +9387,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Index if match inferred(cx, c[0])? { types.Ty.TyNamed(_, _) => true, _ => false } => {
       let receiver = inferred(cx, c[0])?
-      return dispatch_in(cx, s, receiver, "index", "Index", operator_pick(receiver, inferred(cx, c[1])?), vs, t, at)
+      return dispatch_in(cx, s, receiver, "index", "Index", Pick { given: [receiver, inferred(cx, c[1])?], ..any_method() }, vs, t, at)
     },
     ExprKind.Index => return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1])),
     // A bound or a trait object decides before any builtin or intrinsic
@@ -9647,8 +9699,9 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let generic = if tys.is_empty() { None } else { Some(ir.Instance { source: job.source, types: tys }) }
   if marker == NEXT {
     let g = Gen { job: index, ..generator_types(cx, result, at)? }
-    let row = match g.next { Ty.Function(_, _, e) => e, _ => ir.pure() }
-    let env = [ir.Param { item: ir.Named { name: "$env", span: at }, ty: Ty.Environment(index), is_local: false }]
+    let (row, extra) = match g.next { Ty.Function(ps, _, e) => (e, ps), _ => (ir.pure(), []) }
+    let mut env = [ir.Param { item: ir.Named { name: "$env", span: at }, ty: Ty.Environment(index), is_local: false }]
+    for ty in extra { env = env.push(ir.Param { item: ir.Named { name: "$_", span: at }, ty, is_local: false }) }
     let sig = ir.Signature { item: ir.Named { name: "<generator>", span: at }, params: env, result: g.option, row, ..signature }
     return coroutine(Context { posts: [], ..cx }, jobs, index, owner, sig, defs, locals, generic, Some(g), name, None)
   }
@@ -9742,7 +9795,7 @@ fn requested(p: hir.Package, jobs: Array[mono.Job], functions: Array[ir.Function
   let mut target = index
   while true {
     let in_prelude = p.g.modules.iter().any(fn(m: resolve.Module) { m.file == at.file && m.path == "<prelude>" })
-    let path = p.g.modules[p.functions[jobs[target].source].home].path
+    let path = if jobs[target].source >= 0 { p.g.modules[p.functions[jobs[target].source].home].path } else { "" }
     if !in_prelude && !(owners.any(p) && path.starts_with("std.")) {
       return Problem { at, ..d }
     }

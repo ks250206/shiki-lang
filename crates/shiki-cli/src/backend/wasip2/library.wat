@@ -14,6 +14,22 @@
   (func (export "fd_read") (param i32 i32 i32 i32) (result i32) i32.const 8)
   (func (export "fd_write") (param i32 i32 i32 i32) (result i32) i32.const 8)
 
+  ;; A library has no sockets or interruptible I/O scheduler (ADR 0364, #649).
+  (func $drop-addresses (param i32))
+  (func $drop-tcp (param i32))
+  (func $udp-abandon (param i32))
+  (func $tcp-step (param i32 i32) (result i32) unreachable)
+  (func $dns-step (param i32 i32) (result i32) unreachable)
+  (func $dns-finish (param i32) (result i32) unreachable)
+  (func $udp-step (param i32 i32) (result i32) unreachable)
+  (func $udp-finished (param i32) (result i32) unreachable)
+  (func (export "shiki_io_step") (param i32 i32) (result i32) unreachable)
+  (func (export "shiki_io_finish") (param i32 i32) (result i32) unreachable)
+  (func (export "shiki_io_release") (param i32 i32) (result i32) unreachable)
+  (func (export "shiki_io_cancel") (param i32 i32) (result i32) unreachable)
+  (func (export "shiki_io_wait") (param i32 i32 i64) (result i32) unreachable)
+  (func (export "shiki_io_now") (param i32 i32) (result i32) unreachable)
+
   ;; Whether the name of a preopen is `shiki-read`, `shiki-create` or
   ;; `shiki-modify` for the descriptors 3, 4 and 5.
   (func $preopen (param $fd i32) (param $p i32) (param $len i32) (result i32)

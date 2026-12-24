@@ -124,17 +124,14 @@ fn runner() -> &'static Path {
             let dir = tempfile::tempdir().unwrap();
             let backend = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/backend");
             for part in ["wasmgc", "javascript"] {
-                fs::create_dir(dir.path().join(part)).unwrap();
-            }
-            for file in [
-                "javascript/fmath.mjs",
-                "javascript/regex.mjs",
-                "wasmgc/host.mjs",
-                "wasmgc/crypto.mjs",
-                "wasmgc/json.mjs",
-                "wasmgc/regex.mjs",
-            ] {
-                fs::copy(backend.join(file), dir.path().join(file)).unwrap();
+                let dst = dir.path().join(part);
+                fs::create_dir(&dst).unwrap();
+                for entry in fs::read_dir(backend.join(part)).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("mjs") {
+                        fs::copy(&path, dst.join(path.file_name().unwrap())).unwrap();
+                    }
+                }
             }
             let run = dir.path().join("wasmgc/run.mjs");
             fs::copy(backend.join("wasmgc.js"), &run).unwrap();

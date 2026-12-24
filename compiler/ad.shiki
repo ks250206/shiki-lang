@@ -301,7 +301,7 @@ fn resolve_name(name: String) -> String { name.strip_prefix("@::").unwrap_or(nam
 // ---- building functions --------------------------------------------------------------
 
 fn empty_state() -> cfg.State {
-  cfg.State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs: [], blocks: [], current: 0, next: 0, locals: [], loops: [] }
+  cfg.State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs: [], blocks: [], current: 0, next: 0, locals: [], loops: [], known: Map.new(), owned: Map.new(), sites: [] }
 }
 
 fn definitions(from: Int, ts: Array[Ty], at: ir.Span) -> Array[ir.Definition] {

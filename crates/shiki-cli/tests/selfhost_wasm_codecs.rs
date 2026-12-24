@@ -306,18 +306,23 @@ fn a_type_without_a_codec_is_reported_at_the_call() {
     // The interpreter names the same place as line 3, column 32.
     let call = "Json.decode";
     let start = source.find(call).unwrap();
-    let span = format!(" 0:{start}:{} ", start + call.len());
+    let prefix = &source[..start];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+    let place = format!("unsupported_field.shiki:{line}:{col}: error[SHK-T011]:");
     for target in TARGETS {
         let dir = tempfile::tempdir().unwrap();
         let out = build(dir.path(), "unsupported_field", target);
         let (code, _, message) = seen(&out);
         assert_eq!(code, Some(1), "{target}: {message}");
-        assert!(message.starts_with("SHK-T011 "), "{target}: {message}");
+        assert!(
+            message.contains(&place),
+            "{target}: expected {place} in {message}"
+        );
         assert!(
             message.contains("unsupported data type fn(Int) -> Int"),
             "{target}: {message}"
         );
-        assert!(message.contains(&span), "{target}: {span} in {message}");
         assert!(!dir.path().join("app.wasm").exists());
     }
 }

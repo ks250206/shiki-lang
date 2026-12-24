@@ -421,34 +421,6 @@ fn long_traversals_stay_within_the_closure_budget() {
     assert_eq!(text(&parity(&path, 0).stdout), "80000\n");
 }
 
-/// ADR 0283: an instance makes at most 65,536 closures with captures. The
-/// Core VM of the interpreter has the same limit.
-#[test]
-fn closure_environments_are_limited() {
-    if !available() {
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    // Every closure stays reachable: 257 rows of 256.
-    let source = |rows: usize| {
-        format!(
-            "fn row(n: Int) -> Array[fn(Int) -> Int] {{\n  let mut fs: Array[fn(Int) -> Int] = []\n  \
-             for i in 0..<256 {{ let k = n * 256 + i\n    fs = fs.push(fn(x: Int) {{ x + k }}) }}\n  fs\n}}\n\
-             fn main() effects {{ Console }} {{\n  let mut rows: Array[Array[fn(Int) -> Int]] = []\n  \
-             for n in 0..<{rows} {{ rows = rows.push(row(n)) }}\n  println(rows[{rows} - 1][255](1))\n}}\n"
-        )
-    };
-    let path = tmp.path().join("closures.shiki");
-    fs::write(&path, source(256)).unwrap();
-    assert_eq!(text(&parity(&path, 0).stdout), "65536\n");
-    fs::write(&path, source(257)).unwrap();
-    let out = parity(&path, 1);
-    assert!(
-        text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
-        "{out:?}"
-    );
-}
-
 /// Core lowering turns these chains into loops (ADR 0362), so they make no
 /// closure for an element. A range is a source like an array.
 #[test]
@@ -508,6 +480,37 @@ fn closure_environments_are_limited() {
     let out = parity(&path, 1);
     assert!(
         text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
+        "{out:?}"
+    );
+}
+
+/// Generic struct invariants are enforced on every Wasm target as well as
+/// Interpreter and Native (Wave 4B regression).
+#[test]
+fn generic_struct_invariant_is_checked_on_wasm() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ok = tmp.path().join("generic_ok.shiki");
+    fs::write(
+        &ok,
+        "struct Pair[T] { lo: Int, hi: Int, tag: T, invariant lo <= hi }\n\
+         fn main() effects { Console } {\n  let p = Pair[Int] { lo: 1, hi: 2, tag: 0 }\n  println((p.lo, p.hi, p.tag))\n}\n",
+    )
+    .unwrap();
+    assert_eq!(text(&parity(&ok, 0).stdout), "(1, 2, 0)\n");
+
+    let bad = tmp.path().join("generic_bad.shiki");
+    fs::write(
+        &bad,
+        "struct Pair[T] { lo: Int, hi: Int, tag: T, invariant lo <= hi }\n\
+         fn main() effects { Console } {\n  let p = Pair[Int] { lo: 2, hi: 1, tag: 0 }\n  println((p.lo, p.hi, p.tag))\n}\n",
+    )
+    .unwrap();
+    let out = parity(&bad, 1);
+    assert!(
+        text(&out.stderr).contains("SHK-R004") && text(&out.stderr).contains("invariant"),
         "{out:?}"
     );
 }
