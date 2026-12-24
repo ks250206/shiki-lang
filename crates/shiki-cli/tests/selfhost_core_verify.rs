@@ -1086,9 +1086,8 @@ fn wasm_verifier_failures_are_loud() {
     for handoff in [false, true] {
         for (fault, name, targets) in [
             ("main-result", "sync", &["wasm-gc", "wasm", "wasip2"][..]),
-            ("main-result", "task", &["wasm", "wasip2"]),
-            ("machine-result", "task", &["wasm-gc"]),
-            ("machine-result", "channel", &["wasm-gc", "wasm", "wasip2"]),
+            ("main-result", "task", &["wasm-gc", "wasm", "wasip2"]),
+            ("main-result", "channel", &["wasm-gc", "wasm", "wasip2"]),
         ] {
             for target in targets {
                 loud(compiler(), fault, handoff, name, &build(target));
@@ -1101,7 +1100,7 @@ fn wasm_verifier_failures_are_loud() {
     for (fault, name, targets) in [
         ("main-result", "sync", &["wasm", "wasip2"][..]),
         ("main-result", "task", &["wasip2"]),
-        ("machine-result", "channel", &["wasip2"]),
+        ("main-result", "channel", &["wasip2"]),
         ("main-result", "lanes", &["wasm-gc"]),
         ("lowered-main-result", "sync", &["wasm-gc"]),
         ("lowered-main-result", "task", &["wasm-gc"]),
@@ -1118,17 +1117,18 @@ fn wasm_verifier_failures_are_loud() {
         let args = ["bench", "--target", target];
         loud(seed, "main-result", false, "sync", &args);
     }
-    // Each of these programs is fine without a fault. A missing feature still
-    // selects the state machine: `main-result` breaks only the other route.
+    // Each of these programs is fine without a fault. Channels now run on
+    // direct Core rather than the legacy state machine, so `machine-result`
+    // leaves them unaffected.
     for (exe, fault, name, target) in [
         (compiler(), "", "sync", "wasm-gc"),
         (compiler(), "", "task", "wasip2"),
         (compiler(), "", "task", "wasm-gc"),
-        (compiler(), "main-result", "channel", "wasip2"),
+        (compiler(), "machine-result", "channel", "wasip2"),
         (seed, "", "lanes", "wasm-gc"),
         (seed, "", "numpy", "wasm-gc"),
         (seed, "", "task", "wasip2"),
-        (seed, "main-result", "channel", "wasip2"),
+        (seed, "machine-result", "channel", "wasip2"),
     ] {
         let file = format!("{name}.shiki");
         let args = ["build", &file, "--target", target, "-o", "out.wasm"];

@@ -224,12 +224,13 @@ CORE_CONFORMANCE_CASES = [
 # any side effect (no "式probe" on stdout) and record "unsupported". When a target's Core path covers
 # this program, replace it with one using a feature still outside that path.
 CORE_UNSUPPORTED_PROBE = (
-    '\ufeffgenerator fn count() -> Iterator[Int] {\r\n'
-    '  yield 1\r\n'
+    '\ufeffasync generator fn count() -> AsyncStream[Int] effects { Async } {\r\n'
+    '  yield Simd.splat[Int, 4](1).reduce_add()\r\n'
     '}\r\n'
-    'fn main() effects { Console } {\r\n'
+    'async fn main() effects { Async, Console } {\r\n'
     '  println("式probe")\r\n'
-    '  for x in count() { println(x) }\r\n'
+    '  let s = count()\r\n'
+    '  println(await s.next())\r\n'
     '}\r\n'
 )
 
