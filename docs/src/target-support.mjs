@@ -342,7 +342,7 @@ const MODULE_OVERRIDES = {
     interpreter: full('完全対応（メモリ内解析/生成＋ストリーム読み込みは --policy 要）', 'Full support (in-memory CSV + streaming file I/O with --policy)'),
     native: full('完全対応（ファイル操作は --policy・同梱: files）', 'Full support (file helpers need --policy & bundled: files)'),
     wasm: partial('一部対応（メモリ内 Csv.decode/encode のみ。ファイル I/O は非対応）', 'Partial (in-memory Csv.decode/encode only; file I/O unavailable)'),
-    wasm_gc: WASM_GC_NO,
+    wasm_gc: partial('一部対応（メモリ内 Csv.decode/encode のみ）', 'Partial (in-memory Csv.decode/encode only)'),
     js: partial('一部対応（メモリ内 Csv.decode/encode のみ。Fs.csv / Fs.next_record は JS 未実装）', 'Partial (in-memory Csv.decode/encode only; Fs.csv / Fs.next_record not lowered to JS)'),
     playground: partial('一部対応（メモリ内 CSV 解析・生成のみ）', 'Partial (in-memory CSV parse & encode only)'),
     browser: NO_CARGO_LIB('files'),

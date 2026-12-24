@@ -1,0 +1,81 @@
+import std.csv as csv
+
+// Recursion through arrays, options, maps and generic arguments terminates.
+struct Comment { text: String, replies: Array[Comment], @serde(skip_if_none) pinned: Option[Comment] }
+enum Expr { Num(Int), Neg(Array[Expr]), Add(Array[Expr], Array[Expr]) }
+struct Page[T] { items: Array[T], next: Option[T], @serde(default) total: Int = 0 }
+struct Pair[A, B] { first: A, second: B }
+struct Rose[T] { value: T, @serde(default) children: Array[Rose[T]] = [] }
+
+fn twice(n: Int) -> Int { n * 2 }
+fn half(n: Int) -> Result[Int, String] { if n % 2 == 0 { Ok(n / 2) } else { Err("odd: " + n.to_string()) } }
+fn level() -> Int { 3 }
+
+@serde(rename_all = "kebab-case")
+struct Settings {
+  user_name: String,
+  @serde(rename = "Port", default) port: Int = 8080,
+  @serde(default = level) log_level: Int,
+  @serde(skip) cached: Int = 9,
+  @serde(skip_if_none) note: Option[String],
+  @serde(serialize = twice, deserialize = half) size: Int,
+  limits: Map[String, Int],
+  flags: (Bool, String),
+}
+
+struct Code { code: Int }
+
+@serde(tag = "type", rename_all = "snake_case")
+enum Event { Started, Finished(Code), Moved(Pair[Int, Int]) }
+
+struct Cell { @csv("the id") id: Int, text: String, ratio: Option[F64], on: Bool }
+
+fn json[T: Codec](text: String) -> Result[T, String] { Json.decode(text) }
+
+fn main() effects { Console } {
+  let thread: Comment = Json.decode("{\"text\":\"a\",\"replies\":[{\"text\":\"b\",\"replies\":[]},{\"text\":\"c\",\"replies\":[{\"text\":\"d\",\"replies\":[],\"pinned\":{\"text\":\"e\",\"replies\":[]}}]}]}").unwrap()
+  println(thread)
+  println(Json.encode(thread))
+  println(Yaml.encode(thread))
+  println(Toml.encode(thread))
+  let yaml: Result[Comment, String] = Yaml.decode(Yaml.encode(thread).unwrap())
+  let toml: Result[Comment, String] = Toml.decode(Toml.encode(thread).unwrap())
+  println(yaml == toml && yaml == Ok(thread))
+
+  let sum = Expr.Add([Expr.Num(1)], [Expr.Neg([Expr.Num(2)])])
+  let text = Json.encode(sum).unwrap()
+  let back: Result[Expr, String] = Json.decode(text)
+  println((text, back, Yaml.encode(sum)))
+
+  let page: Result[Page[Pair[Int, Option[String]]], String] = json("{\"items\":[{\"first\":1,\"second\":null},{\"first\":2,\"second\":\"x\"}],\"next\":null}")
+  println(page)
+  println(Json.encode_pretty(page.unwrap()))
+  let rose: Result[Rose[F64], String] = Yaml.decode("value: 1\nchildren:\n- value: 2.5\n- {value: -3, children: [{value: 1e3}]}\n")
+  println(rose)
+  println(Toml.encode(rose.unwrap()))
+
+  for source in ["{\"user-name\":\"a\",\"size\":4,\"limits\":{\"b\":2,\"a\":1},\"flags\":[true,\"x\"]}", "{\"user-name\":\"a\",\"Port\":1,\"log-level\":0,\"note\":\"n\",\"size\":3,\"limits\":{},\"flags\":[true,\"x\"]}", "{\"user-name\":\"a\",\"cached\":1,\"size\":4,\"limits\":{},\"flags\":[true,\"x\"]}"] {
+    let settings: Result[Settings, String] = Json.decode(source)
+    println(settings)
+    if let Ok(value) = settings {
+      println(Json.encode(value))
+      println(Toml.encode(value))
+      println(Yaml.encode(value))
+    }
+  }
+  let events: Result[Array[Event], String] = Json.decode("[{\"type\":\"started\"},{\"code\":2,\"type\":\"finished\"},{\"type\":\"moved\",\"first\":1,\"second\":2}]")
+  println(events)
+  println(Yaml.encode(events.unwrap()))
+
+  let cells: Result[Array[Cell], String] = Csv.decode("the id,text,ratio,on\r\n1,\"say \"\"hi\"\", then\r\nleave\",,true\r\n2,\"\",0.07,false\r\n3,  日本語 ,1e-7,true")
+  println(cells)
+  let rows = cells.unwrap()
+  println(Csv.encode(rows))
+  let options = csv.options().with_delimiter('\t').with_quote('\'')
+  let tabs = Csv.encode_options(rows, options).unwrap()
+  println(tabs)
+  let again: Result[Array[Cell], String] = Csv.decode_options(tabs, options)
+  println(again == Ok(rows))
+  let odd: Result[Array[Cell], String] = Csv.decode_options("a", csv.options().with_quote('q'))
+  println(odd)
+}

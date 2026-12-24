@@ -5,6 +5,10 @@
 //! the shared Core IR; until a target's Core path is wired, `auto` falls
 //! back to the existing backend and `core` refuses to run at all.
 //!
+//! `shiki build --target native` never falls back (ADR 0368, #591): `auto`
+//! refuses with `SHK-B001` what Stage 2 cannot lower, as `core` does, and only
+//! `legacy` bundles the evaluator.
+//!
 //! `shiki run --target interpreter` is wired (ADR 0263, #463): [`interpreter`]
 //! lowers, verifies and compiles the program for the Phase 0 VM before it
 //! runs anything. `core` and `auto` then run it there and only there; a
@@ -580,6 +584,7 @@ pub fn native_result(rejection: Option<&Rejection>, refused: bool, explain: bool
     } else if forced_legacy() && requested() == Requested::Core {
         ("legacy_fallback", Some(FORCED_REASON))
     } else if rejection.is_some() {
+        // No caller gets here (ADR 0368). A dispatch bug must not pass for Core.
         ("legacy_fallback", Some(CORE_UNSUPPORTED))
     } else {
         ("core", None)

@@ -1,0 +1,3 @@
+fn main() effects { Console } {
+  for n in [5, -9223372036854775807 - 1] { println(-n) }
+}

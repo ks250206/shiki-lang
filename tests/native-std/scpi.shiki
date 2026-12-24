@@ -1,0 +1,12 @@
+import std.scpi
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(scpi.parse_identity("ACME,DMM1,42,1.0\n")?)
+  println((scpi.parse_error("-113,\"Undefined header\"")?, scpi.parse_opc("1")?, scpi.parse_array("1.0,2.5e1")?))
+  println(scpi.parse_voltage("+1.25E+01")?.value())
+  let block = scpi.encode_binary_block([1, 2, 3])?
+  println((block, scpi.parse_binary_block(block)?, scpi.validate_command("*IDN?\n*RST")))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

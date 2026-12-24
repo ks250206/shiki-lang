@@ -23,8 +23,9 @@ pub fn handle(req: http.Request) -> http.Response {
 A second signature adds `scheme: String, authority: String` after the request.
 Either can return `Result[http.Response, String]`. An async handler can await
 outbound operations with `effects { Async, Network }`. A returned error or
-invalid response before publication yields an empty 500. A trap or a failed
-stream after publication requires host recovery. There is no second response.
+invalid response before publication yields an empty 500. A trap requires host
+recovery. If the body cannot be written after publication, for example because
+the client left, the adapter drops it and returns. There is no second response.
 
 The component exports only `wasi:http/incoming-handler@0.2.0` from the
 `wasi:http/proxy@0.2.0` world. Use `wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm`.
@@ -59,26 +60,29 @@ library ABI.
   packing. Text is checked for UTF-8. The scratch cursor returns to 128
   before console output. Zero signals failure, one signals denial and a
   larger return value points to a successful result.
-* The adapter starts each synchronous operation above the guest page
-  recorded at byte 120. Its arena is reused after lifting the result into
-  GC values. Request data is copied before Shiki code can make a nested
-  call. The handler receives the method, including extension methods,
+* The adapter starts each call above the guest page recorded at byte 120.
+  Its arena is reused by the next call. An operation that waits keeps its
+  state in GC values between two calls, see
+  [ADR 0367](0367-wasm-core-lowering-and-ownership.md). The handler receives the method, including extension methods,
   path with query, ordered header pairs and body bytes. Absent optional
   strings become empty strings. Header values must be UTF-8.
 * Read the stream returned by `incoming-body.stream` in blocks of up to
   32 KiB, drop the stream, finish the body and drop the future trailers.
   Input is buffered up to 16 MiB, subject to the host's memory budget.
   The Shiki response body is an array. Set the response outparam before
-  streaming writes of at most 4096 bytes using blocking-write-and-flush.
-  Drop the output stream before finishing the body. Starting the consumer
+  streaming. Write what `check-write` permits, wait for the stream when that
+  is nothing, and flush at the end. Drop the output stream before finishing
+  the body. A body that fails or is cancelled is dropped without finishing. Starting the consumer
   first also applies to `outgoing-handler.handle`, which takes ownership of
   the request before its body is written.
-* Each subscription blocks via `wasi:io/poll` and is dropped before its
-  parent. TCP writes UTF-8, shuts down the send side and reads until EOF.
-  UDP supports one open socket per synchronous instance. A generation
+* Operations never block their thread. `wasi:io/poll.poll` waits for the
+  subscriptions of all tasks and the next timer together (#649, ADR 0367).
+  Each subscription is dropped before its parent. TCP writes UTF-8, shuts down the send side and reads until EOF.
+  UDP supports one open socket per instance. A generation
   guards against using a closed handle after a new bind. Close drops both
   streams and the socket. Handler return also closes an outstanding bind.
-  There are no TCP listeners or background tasks inside the component.
+  There are no TCP listeners inside the component, and no task outlives the
+  entry point.
 
 ## Policy and operations
 
@@ -130,6 +134,9 @@ access to trusted compiler output.
 
 ## Verification
 
+[Interruption tests](../crates/shiki-cli/tests/wasip2_interruptible_net.rs)
+cover concurrent operations, deadlines, `Task.select`, disconnects and single
+responses in both worlds under a limit of 40 handles.
 [Network integration tests](../crates/shiki-cli/tests/wasi_http_sockets.rs)
 exercise real Wasmtime servers and commands with unavailable Rust tools,
 including nested requests, binary bodies, more than 2,000 sequential

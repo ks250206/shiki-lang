@@ -1,0 +1,12 @@
+import std.data
+import std.ui
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println((ui.slider("n", 0, 9, 3), ui.range("x", 0.0, 1.0, 0.1, 0.5), ui.select("k", ["a", "b"], "b"), ui.checkbox("c", true)))
+  println(ui.table(["a"], [["1"], ["<2>"]])?)
+  println(ui.frame(data.frame([data.Ints(data.series("id", [1, 2, 3]))])?, 2)?)
+  println((ui.markdown("**x**")?, ui.svg("<svg></svg>")?, ui.png([1, 2]).is_err()))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

@@ -1,0 +1,161 @@
+module wasm_iters
+
+// ADR 0367. The open traversals of a Wasm module, for `Language.closing`.
+//
+// An iterator is a value, and the frame of a generator is the closure that
+// pulls its rest. Dropping that closure runs nothing, so each consumer opens a
+// *traversal* and closes it when it ends. A generator that starts while a
+// traversal is pulled registers a *cursor* there. At a `yield` it stores its
+// pull function in the cursor. `closing_end` (lower.FORMAT_PRELUDE) takes the
+// suspended cursors of a traversal, the last registered first, and resumes
+// each once with the request to run its cleanups.
+//
+// Both kinds are nodes, which Core names by an Int handle: Core has no type
+// for them. A closed node is reused with its handle.
+
+import wasm_code.{Val, uleb, sleb, enc_val, func_type, i32c, i64c, call, call_ref, lset, raw_get, gget, gset, br, br_if, gc, read, array_get, array_set, array_new_default, array_copy, BLOCK, LOOP, END, RETURN, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_ADD, I32_WRAP, flat}
+import wasm_tasks.{Function, when, empty, nil, zero, new_default, store}
+
+const STATE: Int = 0
+const HANDLE: Int = 1
+// The newest cursor of a traversal, the next older one of a cursor, and the
+// next free node.
+const LINK: Int = 2
+// The traversal that was pulled when this one was entered.
+const OUTER: Int = 3
+const PULL: Int = 4
+const CLOSE: Int = 5
+
+// A traversal is idle or active (pulled now), a cursor is idle while its body
+// runs, active while it is suspended, and closing.
+const IDLE: Int = 0
+const ACTIVE: Int = 1
+const CLOSING: Int = 2
+
+const CURRENT: Int = 0
+const FREE: Int = 1
+const NODES: Int = 2
+const USED: Int = 3
+pub const GLOBALS: Int = 4
+
+pub struct Host { pub types: Int, pub globals: Int, pub helpers: Int }
+
+// `structref -> ()`: pull a suspended generator for the last time.
+pub fn closer(h: Host) -> Int { h.types }
+fn node(h: Host) -> Int { h.types + 1 }
+fn nodes(h: Host) -> Int { h.types + 2 }
+pub const TYPES: Int = 3
+
+pub fn types(h: Host) -> Array[Int] {
+  let link = enc_val(Val.Ref(true, node(h))).push(1)
+  let int = [0x7f, 1]
+  flat([
+    [0x4e], uleb(TYPES), func_type([Val.AnyStruct], []),
+    [0x5f, 6], int, int, link, link, enc_val(Val.AnyStruct), [1], enc_val(Val.Ref(true, closer(h))), [1],
+    [0x5e], link,
+  ])
+}
+
+pub fn globals(h: Host) -> Array[Int] {
+  let null_of = fn(i: Int) { flat([enc_val(Val.Ref(true, i)), [1], nil(i), END]) }
+  flat([null_of(node(h)), null_of(node(h)), null_of(nodes(h)), [0x7f, 1], i32c(0), END])
+}
+
+const NAMES: Array[String] = ["fresh", "free", "node", "open", "enter", "leave", "begin", "suspend", "resume", "last", "drop"]
+
+pub fn index(h: Host, name: String) -> Int {
+  for (i, known) in NAMES.iter().enumerate() {
+    if known == name {
+      return h.helpers + i
+    }
+  }
+  -1
+}
+
+// In the order of `NAMES`.
+pub fn functions(h: Host) -> Array[Function] {
+  let a = raw_get(0)
+  let b = raw_get(1)
+  let c = raw_get(2)
+  let some = Val.Ref(true, node(h))
+  let one = Val.Ref(false, node(h))
+  let int = Val.I64
+  let null_node = nil(node(h))
+  let global = fn(k: Int) { gget(h.globals + k) }
+  let assign = fn(k: Int, v: Array[Int]) { v.concat(gset(h.globals + k)) }
+  let field = fn(t: Array[Int], k: Int) { t.concat(read(node(h), k)) }
+  let set = fn(t: Array[Int], k: Int, v: Array[Int]) { flat([t, v, store(node(h), k)]) }
+  let run = fn(name: String, x: Array[Int]) { x.concat(call(index(h, name))) }
+  let handle = flat([field(a, HANDLE), [0xac]])
+  let define = fn(params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], ops: Array[Array[Int]]) {
+    Function { name: "", params, results, locals, code: flat(ops).concat(END) }
+  }
+  let is = fn(t: Array[Int], state: Int) { flat([field(t, STATE), i32c(state), I32_EQ]) }
+  let room = global(NODES)
+  [
+    // fresh: a closed node, or a new one with the next handle from 1.
+    define([], [one], [(1, some), (1, Val.Ref(true, nodes(h)))], [
+      when(zero(empty(global(FREE))), flat([
+        global(FREE), lset(0), assign(FREE, field(a, LINK)), set(a, LINK, null_node), a, AS_NON_NULL, RETURN,
+      ])),
+      when(empty(room), assign(NODES, flat([i32c(16), array_new_default(nodes(h))]))),
+      when(flat([global(USED), room, ARRAY_LEN, I32_EQ]), flat([
+        global(USED), global(USED), I32_ADD, array_new_default(nodes(h)), lset(1),
+        b, i32c(0), room, i32c(0), global(USED), array_copy(nodes(h)), assign(NODES, b),
+      ])),
+      new_default(node(h)), lset(0), room, global(USED), a, array_set(nodes(h)),
+      assign(USED, flat([global(USED), i32c(1), I32_ADD])), set(a, HANDLE, global(USED)), a, AS_NON_NULL,
+    ]),
+    // free: nothing refers to the node any more.
+    define([one], [], [], [
+      set(a, STATE, i32c(IDLE)), set(a, OUTER, null_node), set(a, PULL, [0xd0, 0x6b]), set(a, CLOSE, nil(closer(h))),
+      set(a, LINK, global(FREE)), assign(FREE, a),
+    ]),
+    // node: the node of a handle.
+    define([int], [one], [], [room, a, I32_WRAP, i32c(-1), I32_ADD, array_get(nodes(h)), AS_NON_NULL]),
+    // open: a traversal without cursors.
+    define([], [int], [(1, some)], [run("fresh", []), lset(0), handle]),
+    // enter: generators that start now belong to this traversal.
+    define([int], [], [(1, some)], [
+      run("node", a), lset(1), set(b, OUTER, global(CURRENT)), set(b, STATE, i32c(ACTIVE)), assign(CURRENT, b),
+    ]),
+    // leave: the pull ended or failed. Nothing happens the second time.
+    define([int], [], [(1, some)], [
+      run("node", a), lset(1),
+      when(is(b, ACTIVE), flat([assign(CURRENT, field(b, OUTER)), set(b, OUTER, null_node), set(b, STATE, i32c(IDLE))])),
+    ]),
+    // begin: the cursor of a generator that starts, or 0 outside a traversal.
+    define([], [int], [(1, some)], [
+      when(empty(global(CURRENT)), flat([i64c(0), RETURN])),
+      run("fresh", []), lset(0), set(a, LINK, field(global(CURRENT), LINK)), set(global(CURRENT), LINK, a), handle,
+    ]),
+    // suspend(cursor, pull, close): the generator yields.
+    define([int, Val.AnyStruct, Val.Ref(true, closer(h))], [], [(1, some)], [
+      when(flat([a, [0x50]]), RETURN),
+      run("node", a), lset(3), set(raw_get(3), PULL, b), set(raw_get(3), CLOSE, c), set(raw_get(3), STATE, i32c(ACTIVE)),
+    ]),
+    // resume: 0 to go on, -1 to run the cleanups, or 1 for a frame that was
+    // already resumed.
+    define([int], [int], [(1, some)], [
+      when(flat([a, [0x50]]), flat([i64c(0), RETURN])),
+      run("node", a), lset(1),
+      when(is(b, IDLE), flat([i64c(1), RETURN])),
+      when(is(b, CLOSING), flat([b, AS_NON_NULL, call(index(h, "free")), i64c(-1), RETURN])),
+      set(b, STATE, i32c(IDLE)), set(b, PULL, [0xd0, 0x6b]), i64c(0),
+    ]),
+    // last: leave the traversal and take its newest suspended cursor. The
+    // traversal without one is closed, and the result is 0.
+    define([int], [int], [(2, some)], [
+      a, call(index(h, "leave")), run("node", a), lset(1),
+      BLOCK, LOOP, field(b, LINK), lset(2), empty(c), br_if(1),
+      set(b, LINK, field(c, LINK)), set(c, LINK, null_node),
+      when(is(c, ACTIVE), flat([field(c, HANDLE), [0xac], RETURN])),
+      c, AS_NON_NULL, call(index(h, "free")), br(0), END, END,
+      b, AS_NON_NULL, call(index(h, "free")), i64c(0),
+    ]),
+    // drop: run the cleanups of a suspended generator.
+    define([int], [], [(1, some)], [
+      run("node", a), lset(1), set(b, STATE, i32c(CLOSING)), field(b, PULL), field(b, CLOSE), call_ref(closer(h)),
+    ]),
+  ]
+}

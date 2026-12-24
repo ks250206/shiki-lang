@@ -1,0 +1,34 @@
+// The quadrant and the sign of large arguments, by value and by derivative.
+fn near(a: F64, b: F64) -> Bool { (a - b).abs() <= 1.0e-14 }
+
+fn main() effects { Console } {
+  // (x, sin x, cos x) of the exact doubles, correctly rounded.
+  let table = [
+    (1000000.0, -0.34999350217129294, 0.9367521275331447),
+    (3294198.0, -0.6117971622964877, 0.7910146852024715),
+    (3294199.0, 0.33506048864245513, 0.942196619050758),
+    (4000000.0, -0.9901405464041472, 0.14007747273026017),
+    (3183098862.0, 0.9969108253841598, 0.07854174833725866),
+    (10000000000.0, -0.4875060250875107, 0.873119622676856),
+    (1000000000000000.0, 0.8582727931702359, -0.5131937377869702),
+    (6381956970095103.0, -0.5818037467964668, 0.813329207771117),
+    (1.0e22, -0.8522008497671888, 0.523214785395139),
+    (1.6e300, -0.8310105097581298, 0.5562567147204007),
+    (1.7976931348623157e308, 0.004961954789184062, -0.9999876894265599),
+  ]
+  for (x, s, c) in table {
+    assert near(x.sin(), s) && near(x.cos(), c)
+    assert near((-x).sin(), -s) && near((-x).cos(), c)
+    let (value, slope) = x.value_and_grad(fn(x: F64) { x.sin() }).unwrap()
+    let (other, fall) = x.value_and_grad(fn(x: F64) { x.cos() }).unwrap()
+    let curve = x.second_derivative(fn(x: F64) { x.sin() }).unwrap()
+    let bend = x.second_derivative(fn(x: F64) { x.cos() }).unwrap()
+    println((value, slope, other, fall, curve, bend))
+    assert near(value, s) && near(slope, c) && near(curve, -s)
+    assert near(other, c) && near(fall, -s) && near(bend, -c)
+    let tangent = x.grad(fn(x: F64) { x.tan() }).unwrap()
+    let square = 1.0 / (c * c)
+    println(tangent)
+    assert (tangent - square).abs() <= 1.0e-10 * square
+  }
+}

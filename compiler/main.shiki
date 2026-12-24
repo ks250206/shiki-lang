@@ -43,8 +43,10 @@ module main
 
 import lsp
 import cli
+import hir
 import lexer
 import origin
+import origins
 import link
 import verify
 import ast
@@ -59,16 +61,22 @@ import core_js
 import dump
 import features
 import wasmgc
+import wasm_code
 import component
 import testing
 import resolve
 
+// The files whose `dbg!` shows values.
+fn traced(args: Array[String], files: Array[(String, String)]) -> Array[(String, String)] {
+  if args.last() == Some("--no-dbg") { [] } else { files }
+}
+
 fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)], fault: String) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
     if args.get(2) == Some("--gc") {
-      return wasmgc.generate(sources, "", fault)
+      return wasmgc.generate_mode(sources, false, wasmgc.Written { files: [], trace_files: traced(args, files), origins: origins.none() }, "", false, fault)
     }
-    return wasmgc.generate_wasi(sources, files, files, "", fault)
+    return wasmgc.generate_wasi(sources, files, traced(args, files), "", fault)
   }
   testing.wasi_bench(check.check_package(sources)?, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
 }
@@ -155,7 +163,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       let local = parts[first + i * 3 + 1]
       sources = sources.push((if local == "" { key } else { key + "\0" + local }, parts[first + i * 3 + 2]))
     }
-    let checked = match check.check_package(sources) { Ok(c) => c, Err(d) => return await refuse(d) }
+    let checked = match check.check_package(sources) {
+      Ok(c) => c,
+      Err(d) if stage == "emit-outline" => return await refuse(component.refused_generator(sources, d)),
+      Err(d) => return await refuse(d),
+    }
     if stage == "emit-wit" {
       match component.describe(checked) {
         Ok(text) => print(text),
@@ -182,7 +194,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
         }
       }
       match result {
-        Ok(bytes) => print(wasmgc.hex(bytes)),
+        Ok(bytes) => print(wasm_code.hex(bytes)),
         Err(d) => return await refuse(d),
       }
     }
@@ -212,14 +224,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       files = files.push((parts[4 * i + 2], text))
     }
     if args.get(2) == Some("--core") {
-      // The formatting functions need the types of the prelude.
-      if prelude != "" {
-        let lib = ("<prelude>", prelude + "\n" + lower.FORMAT_PRELUDE)
-        sources = sources.push(lib)
-        files = files.push(lib)
-      }
-      match core_opt.faulty(lower.native_user(sources, []), fault == "main-result") {
-        Ok(program) => print(core_bin.request(program, files, false)),
+      // Without a prelude, only the errors of the modules themselves show.
+      let lib = ("<prelude>", if prelude == "" { "" } else { prelude + "\n" + lower.FORMAT_PRELUDE })
+      match core_opt.faulty(lower.native_user(sources.push(lib), traced(args, files)), fault == "main-result") {
+        Ok(program) => print(core_bin.request(program, files.push(lib), false)),
         Err(d) => return await refuse(d),
       }
       return Ok(())
@@ -232,7 +240,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       }
     }
     match result {
-      Ok(bytes) => print(wasmgc.hex(bytes)),
+      Ok(bytes) => print(wasm_code.hex(bytes)),
       Err(d) => return await refuse(d),
     }
     return Ok(())
@@ -281,11 +289,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       Err(d) if cli.needs_wasm_prelude(d) && args.get(2) == Some("--prelude") => {
         let prelude = cli.wasm_library((await cli.full_prelude()?, ""), sources, true, true)
         match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "", fault) {
-          Ok(bytes) => print(wasmgc.hex(bytes)),
+          Ok(bytes) => print(wasm_code.hex(bytes)),
           Err(e) => return await refuse(e),
         }
       },
-      Ok(bytes) => print(wasmgc.hex(bytes)),
+      Ok(bytes) => print(wasm_code.hex(bytes)),
       Err(d) => return await refuse(d),
     }
     return Ok(())

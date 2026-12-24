@@ -409,11 +409,11 @@ fn capability_imports() {
         &wat(r#"(component (import "v" (value string)))"#),
         "invalid",
     );
-    // Resource built-ins and asynchronous lifts are unknown to the check.
-    refused(
-        &wat(r#"(component (type $r (resource (rep i32))) (core func (canon resource.new $r)))"#),
-        "builtin",
-    );
+    // A resource that the component defines itself needs nobody's permission.
+    let own = r#"(component (type $r (resource (rep i32))) (core func (canon resource.new $r))
+        (core func (canon resource.rep $r)) (core func (canon resource.drop $r)))"#;
+    runtime().compile(&wat(own)).unwrap();
+    // Asynchronous built-ins are behind a feature that stays off.
     refused(
         &wat("(component (core func (canon task.cancel)))"),
         "invalid",

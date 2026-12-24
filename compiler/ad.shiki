@@ -1,0 +1,1500 @@
+module ad
+
+// Automatic differentiation as a transformation from Core to Core (ADR 0370).
+//
+// `transform` replaces every `ad.*` operation of an optimized program with
+// calls to ordinary functions. For each function that a differentiated
+// callback reaches it adds a tracked copy, in which
+//
+// - an F64 is an `AdScalar`, its value and the tape node that gave it, and a
+//   tensor is an `AdTensor` with one node per element;
+// - every type that contains one changes with it, and a function takes the
+//   tape as one more last parameter.
+//
+// The original functions stay as they are, so code outside a derivative pays
+// nothing. The tape is an argument and never a global: when the derivative
+// returns or a trap unwinds, nothing refers to it any more.
+//
+// The result uses three operations that only an emitter behind this pass has
+// to know, besides `ad.stop_gradient` of the lowering:
+//
+//   ad.buffer(n)     n zeros of the array type of the result
+//   ad.set(xs, i, v) writes xs in place and gives xs
+//   ad.lift(f)       the tracked copy of a function value, see `Output`
+
+import ir
+import ir.{Ty, Op}
+import ad_flow
+import ad_runtime
+import cfg
+import dump
+import lower
+import verify
+
+pub const MODULE: String = "<autodiff>"
+
+pub struct Failure { pub span: ir.Span, pub feature: String }
+
+// A function value of a type in `lifts` can be the callback of a derivative
+// or captured by one, so it needs a way to its tracked copy, whose type is
+// the value. `lifters` has, by function and type (`lifter_key`), a function
+// from the closure environment to that copy. A closure without one never
+// becomes a callback (`ad_flow`).
+pub struct Output {
+  pub program: ir.Program,
+  pub lifts: Map[String, Ty],
+  pub lifters: Map[String, Int],
+}
+
+pub fn lifter_key(function: Int, ty: Ty) -> String { function.to_string() + "#" + dump.ty(ty) }
+
+struct Cx {
+  // The program so far, which starts with the functions of the input. Copies
+  // are made from the input, where derivatives are still operations.
+  p: ir.Program,
+  input: Array[ir.Function],
+  module_id: Int,
+  // Functions of the input that differentiate, also through calls.
+  active: Set[Int],
+  // The tracked copy of each ADT, which is itself when nothing changes.
+  adts: Array[Int],
+  traits: Int,
+  scalar: Ty,
+  tensor: Ty,
+  tape: Ty,
+  runtime: Map[String, Int],
+  // Tracked copies by function, and those whose body is still missing.
+  copies: Map[Int, Int],
+  pending: Array[Int],
+  // Generated functions by purpose and type.
+  helpers: Map[String, Int],
+  // Every function value that the input creates.
+  closures: Array[(Int, Ty)],
+  flow: ad_flow.Flow,
+  lifts: Map[String, Ty],
+  lifters: Map[String, Int],
+}
+
+fn refuse[T](span: ir.Span, feature: String) -> Result[T, Failure] { Err(Failure { span, feature }) }
+
+// ---- tracked types ---------------------------------------------------------------
+
+fn tracked(cx: Cx, t: Ty) -> Ty {
+  match t {
+    Ty.F64 => cx.scalar,
+    Ty.Tensor(_, _) => cx.tensor,
+    Ty.Array(e) => Ty.Array(tracked(cx, e)),
+    Ty.Slice(e) => Ty.Slice(tracked(cx, e)),
+    Ty.Function(args, r, row) => Ty.Function(tracked_all(cx, args).push(cx.tape), tracked(cx, r), row),
+    Ty.Dyn(id, args) => Ty.Dyn(cx.traits + id, tracked_all(cx, args)),
+    Ty.Adt(id, args) => Ty.Adt(if id < cx.adts.len() { cx.adts[id] } else { id }, tracked_all(cx, args)),
+    Ty.Environment(id) => Ty.Environment(cx.copies.get(id).unwrap_or(id)),
+    _ => t,
+  }
+}
+
+fn tracked_all(cx: Cx, ts: Array[Ty]) -> Array[Ty] {
+  let mut out: Array[Ty] = []
+  for t in ts { out = out.push(tracked(cx, t)) }
+  out
+}
+
+fn changes(cx: Cx, t: Ty) -> Bool {
+  match t {
+    Ty.Environment(_) => true,
+    _ => tracked(cx, t) != t,
+  }
+}
+
+// Whether a declared type mentions something tracked besides its parameters.
+fn owns(marked: Array[Bool], t: Ty) -> Bool {
+  match t {
+    Ty.F64 | Ty.Tensor(_, _) | Ty.Function(_, _, _) | Ty.Dyn(_, _) => true,
+    Ty.Array(e) => owns(marked, e),
+    Ty.Slice(e) => owns(marked, e),
+    Ty.Adt(id, args) => marked[id] || args.iter().any(fn(a: Ty) { owns(marked, a) }),
+    _ => false,
+  }
+}
+
+fn field_lists(s: ir.Shape) -> Array[Array[ir.Field]] {
+  match s {
+    ir.Shape.Record(fs) => [fs],
+    ir.Shape.Enum(vs) => {
+      let mut out: Array[Array[ir.Field]] = []
+      for v in vs { out = out.push(v.fields) }
+      out
+    },
+  }
+}
+
+fn map_fields(cx: Cx, fs: Array[ir.Field]) -> Array[ir.Field] {
+  let mut out: Array[ir.Field] = []
+  for f in fs { out = out.push(ir.Field { ty: tracked(cx, f.ty), ..f }) }
+  out
+}
+
+fn copy_adts(start: Cx, originals: Array[ir.Adt]) -> Cx {
+  let mut marked: Array[Bool] = []
+  for _ in originals { marked = marked.push(false) }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (i, a) in originals.iter().enumerate() {
+      if marked[i] { continue }
+      for fs in field_lists(a.shape) {
+        for f in fs {
+          if !marked[i] && owns(marked, f.ty) {
+            marked[i] = true
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  let mut ids: Array[Int] = []
+  let mut next = start.p.adts.len()
+  for m in marked {
+    let id = if m { next } else { ids.len() }
+    ids = ids.push(id)
+    if m { next += 1 }
+  }
+  let cx = Cx { adts: ids, ..start }
+  let mut adts = cx.p.adts
+  for (i, a) in originals.iter().enumerate() {
+    if !marked[i] { continue }
+    let shape = match a.shape {
+      ir.Shape.Record(fs) => ir.Shape.Record(map_fields(cx, fs)),
+      ir.Shape.Enum(vs) => {
+        let mut out: Array[ir.Variant] = []
+        for v in vs { out = out.push(ir.Variant { fields: map_fields(cx, v.fields), ..v }) }
+        ir.Shape.Enum(out)
+      },
+    }
+    adts = adts.push(ir.Adt { shape, ..a })
+  }
+  Cx { p: ir.Program { adts, ..cx.p }, ..cx }
+}
+
+// ---- the runtime -------------------------------------------------------------------
+
+fn moved(t: Ty, adts: Int) -> Ty {
+  match t {
+    Ty.Adt(id, args) => {
+      let mut out: Array[Ty] = []
+      for a in args { out = out.push(moved(a, adts)) }
+      Ty.Adt(id + adts, out)
+    },
+    Ty.Array(e) => Ty.Array(moved(e, adts)),
+    Ty.Function(args, r, row) => {
+      let mut out: Array[Ty] = []
+      for a in args { out = out.push(moved(a, adts)) }
+      Ty.Function(out, moved(r, adts), row)
+    },
+    _ => t,
+  }
+}
+
+fn moved_definitions(ds: Array[ir.Definition], adts: Int, at: ir.Span) -> Array[ir.Definition] {
+  let mut out: Array[ir.Definition] = []
+  for d in ds { out = out.push(ir.Definition { id: d.id, ty: moved(d.ty, adts), span: at }) }
+  out
+}
+
+fn uses(f: ir.Function) -> Set[Int] {
+  let mut out: Set[Int] = Set.new()
+  for b in f.blocks {
+    for i in b.instructions {
+      for x in verify.operands(i.op) { out = out.insert(x) }
+    }
+    let ids = match b.terminator.unwrap().kind {
+      ir.Exit.Return(x) => [x],
+      ir.Exit.Jump(e) => e.args,
+      ir.Exit.TailJump(e) => e.args,
+      ir.Exit.Branch(c, yes, no) => [c].concat(yes.args).concat(no.args),
+      ir.Exit.Switch(v, cases, default) => {
+        let mut ids = [v]
+        for c in cases { ids = ids.concat(c.edge.args) }
+        if let Some(e) = default { ids = ids.concat(e.args) }
+        ids
+      },
+      _ => [],
+    }
+    for x in ids { out = out.insert(x) }
+  }
+  out
+}
+
+fn unused_read(i: ir.Instruction, used: Set[Int]) -> Bool {
+  match i.op {
+    Op.Index(_, _) | Op.Literal(_) => !used.contains(i.result.id),
+    _ => false,
+  }
+}
+
+fn runtime_op(names: Array[String], base: Int, op: Op) -> Op {
+  match op {
+    Op.Update(xs, i, v) => Op.Intrinsic("ad.set", [xs, i, v]),
+    Op.Call(ir.Callee.Direct(id), args, row) => if ["ad_floats", "ad_ints", "ad_bools", "ad_scalars", "ad_ops"].contains(names[id]) { Op.Intrinsic("ad.buffer", args) } else { Op.Call(ir.Callee.Direct(base + id), args, row) },
+    _ => op,
+  }
+}
+
+// Every trap in the runtime would be a defect, so all of it has one position.
+fn link_runtime(cx: Cx, at: ir.Span) -> Result[Cx, Failure] {
+  let rt = match lower.package([("@", ad_runtime.SOURCE)]) {
+    Ok(p) => p,
+    Err(e) => return refuse(at, "automatic differentiation runtime: " + e.message),
+  }
+  let adts = cx.p.adts.len()
+  let base = cx.p.functions.len()
+  let mut all = cx.p.adts
+  let mut found: Map[String, Ty] = Map.new()
+  for (i, a) in rt.adts.iter().enumerate() {
+    let name = resolve_name(a.item.name)
+    found = found.insert(name, Ty.Adt(adts + i, []))
+    let mut lists: Array[Array[ir.Field]] = []
+    for fs in field_lists(a.shape) {
+      let mut out: Array[ir.Field] = []
+      for f in fs { out = out.push(ir.Field { ty: moved(f.ty, adts), ..f }) }
+      lists = lists.push(out)
+    }
+    let shape = match a.shape {
+      ir.Shape.Record(_) => ir.Shape.Record(lists[0]),
+      ir.Shape.Enum(vs) => {
+        let mut out: Array[ir.Variant] = []
+        for (k, v) in vs.iter().enumerate() { out = out.push(ir.Variant { fields: lists[k], ..v }) }
+        ir.Shape.Enum(out)
+      },
+    }
+    all = all.push(ir.Adt { module_id: cx.module_id, item: ir.Named { name: MODULE + "::" + name, span: at }, params: a.params, shape })
+  }
+  let mut names: Array[String] = []
+  for f in rt.functions { names = names.push(resolve_name(f.signature.item.name)) }
+  let mut runtime: Map[String, Int] = Map.new()
+  let mut functions = cx.p.functions
+  for (i, f) in rt.functions.iter().enumerate() {
+    runtime = runtime.insert(names[i], base + i)
+    let mut params: Array[ir.Param] = []
+    for q in f.signature.params { params = params.push(ir.Param { ty: moved(q.ty, adts), ..q }) }
+    let used = uses(f)
+    let mut blocks: Array[ir.Block] = []
+    for b in f.blocks {
+      let mut instructions: Array[ir.Instruction] = []
+      for inst in b.instructions {
+        // An assignment first reads the element to check the index. The new
+        // buffers hold no objects yet, and Wasm checks the write itself.
+        if unused_read(inst, used) { continue }
+        instructions = instructions.push(ir.Instruction { result: moved_definitions([inst.result], adts, at)[0], op: runtime_op(names, base, inst.op) })
+      }
+      let terminator = b.terminator.map(fn(t: ir.Terminator) { ir.Terminator { span: at, ..t } })
+      blocks = blocks.push(ir.Block { span: at, params: moved_definitions(b.params, adts, at), instructions, terminator, unwind: b.unwind })
+    }
+    let signature = ir.Signature { module_id: cx.module_id, item: ir.Named { name: MODULE + "::" + names[i], span: at }, params, result: moved(f.signature.result, adts), row: f.signature.row }
+    functions = functions.push(ir.Function { instance: None, signature, blocks, ..f })
+  }
+  Ok(Cx { p: ir.Program { adts: all, functions, ..cx.p }, runtime, scalar: found.get("AdScalar").unwrap(), tensor: found.get("AdTensor").unwrap(), tape: found.get("AdTape").unwrap(), ..cx })
+}
+
+fn resolve_name(name: String) -> String { name.strip_prefix("@::").unwrap_or(name) }
+
+// ---- building functions --------------------------------------------------------------
+
+fn empty_state() -> cfg.State {
+  cfg.State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs: [], blocks: [], current: 0, next: 0, locals: [], loops: [], known: Map.new(), owned: Map.new(), sites: [] }
+}
+
+fn definitions(from: Int, ts: Array[Ty], at: ir.Span) -> Array[ir.Definition] {
+  let mut out: Array[ir.Definition] = []
+  for t in ts { out = out.push(ir.Definition { id: from + out.len(), ty: t, span: at }) }
+  out
+}
+
+fn add_block(s: cfg.State, at: ir.Span, ts: Array[Ty]) -> (cfg.State, Int) {
+  (cfg.block(s, at, definitions(s.next, ts, at)), s.blocks.len())
+}
+
+fn enter(s: cfg.State, block: Int) -> cfg.State { cfg.State { current: block, ..s } }
+
+fn body(at: ir.Span, params: Array[Ty]) -> cfg.State { add_block(empty_state(), at, params).0 }
+
+fn placeholder(cx: Cx, name: String, at: ir.Span, params: Array[Ty], result: Ty) -> ir.Function {
+  let mut ps: Array[ir.Param] = []
+  for (i, t) in params.iter().enumerate() { ps = ps.push(ir.Param { item: ir.Named { name: "a" + i.to_string(), span: at }, ty: t, is_local: false }) }
+  let signature = ir.Signature { module_id: cx.module_id, item: ir.Named { name: MODULE + "::" + name, span: at }, params: ps, result, row: ir.pure() }
+  ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks: [] }
+}
+
+fn add_function(cx: Cx, f: ir.Function) -> (Cx, Int) {
+  (Cx { p: ir.Program { functions: cx.p.functions.push(f), ..cx.p }, ..cx }, cx.p.functions.len())
+}
+
+fn set_blocks(cx: Cx, id: Int, blocks: Array[ir.Block]) -> Cx {
+  let f = cx.p.functions[id]
+  Cx { p: ir.Program { functions: ir.updated(cx.p.functions, id, ir.Function { blocks, ..f }), ..cx.p }, ..cx }
+}
+
+fn runtime_call(cx: Cx, name: String, args: Array[Int]) -> Op {
+  Op.Call(ir.Callee.Direct(cx.runtime.get(name).unwrap()), args, ir.pure())
+}
+
+fn int_literal(n: Int) -> Op { Op.Literal(ir.Literal.Int(n)) }
+fn bool_literal(b: Bool) -> Op { Op.Literal(ir.Literal.Bool(b)) }
+
+// ---- walking a type ------------------------------------------------------------------
+//
+// One function per type and purpose visits the numbers in a value:
+//
+//   lift   the plain value as constants
+//   drop   the plain value of a tracked one. When strict, a number that
+//          depends on the input is an unsupported use
+//   leaf   the numbers of a gradient input, for `ad_start`
+//   take   a value of the same shape with other numbers
+//
+// `extra` are the further arguments of that purpose.
+
+pub enum Walk { Lift, Drop, Leaf, Take }
+
+fn walk_name(w: Walk) -> String {
+  match w {
+    Walk.Lift => "lift",
+    Walk.Drop => "drop",
+    Walk.Leaf => "leaf",
+    Walk.Take => "take",
+  }
+}
+
+fn extra_types(cx: Cx, w: Walk) -> Array[Ty] {
+  let scope = fn(name: String) { cx.p.functions[cx.runtime.get(name).unwrap()].signature.params.last().unwrap().ty }
+  match w {
+    Walk.Lift => [],
+    Walk.Drop => [Ty.Bool, cx.tape],
+    Walk.Leaf => [scope("ad_leaf_one")],
+    Walk.Take => [scope("ad_take")],
+  }
+}
+
+fn source_type(cx: Cx, w: Walk, t: Ty) -> Ty { if w == Walk.Lift { t } else { tracked(cx, t) } }
+fn target_type(cx: Cx, w: Walk, t: Ty) -> Ty { if w == Walk.Drop { t } else { tracked(cx, t) } }
+
+fn narrow(at: ir.Span, t: Ty) -> Result[Bool, Failure] {
+  match t {
+    Ty.Tensor("F64", _) => Ok(false),
+    Ty.Tensor("F32", _) => Ok(true),
+    _ => refuse(at, "differentiation of a tensor of this element type"),
+  }
+}
+
+type Walked = Result[(Cx, cfg.State, Int), Failure]
+
+fn walk(start: Cx, state: cfg.State, at: ir.Span, w: Walk, t: Ty, x: Int, extra: Array[Int]) -> Walked {
+  let mut cx = start
+  let mut s = state
+  if !changes(cx, t) {
+    return Ok((cx, s, x))
+  }
+  let out = target_type(cx, w, t)
+  let args = [x].concat(extra)
+  let op = match t {
+    Ty.F64 => match w {
+      Walk.Lift => {
+        let (next, none) = cfg.emit(s, at, Ty.Int, int_literal(-1))
+        s = next
+        Op.Record([(0, x), (1, none)])
+      },
+      Walk.Drop => runtime_call(cx, "ad_drop", args),
+      Walk.Leaf => runtime_call(cx, "ad_leaf_one", args),
+      Walk.Take => runtime_call(cx, "ad_take", args),
+    },
+    Ty.Tensor(_, _) => {
+      let (next, half) = cfg.emit(s, at, Ty.Bool, bool_literal(narrow(at, t)?))
+      match w {
+        Walk.Lift => {
+          let (s1, data) = cfg.emit(s, at, Ty.Array(Ty.F64), Op.Intrinsic("tensor.data", [x]))
+          let (s2, nodes) = cfg.emit(s1, at, Ty.Array(Ty.Int), Op.Array([]))
+          s = s2
+          Op.Record([(0, data), (1, nodes)])
+        },
+        Walk.Drop => {
+          let (s1, data) = cfg.emit(s, at, Ty.Array(Ty.F64), runtime_call(cx, "ad_drop_dense", args))
+          s = s1
+          Op.Intrinsic("tensor.from_array", [data])
+        },
+        Walk.Leaf => {
+          s = next
+          runtime_call(cx, "ad_leaf_dense", [x, half].concat(extra))
+        },
+        Walk.Take => {
+          s = next
+          runtime_call(cx, "ad_take_dense", [x, half].concat(extra))
+        },
+      }
+    },
+    Ty.Array(Ty.F64) => runtime_call(cx, "ad_" + walk_name(w) + "_many", args),
+    Ty.Function(_, _, _) if w == Walk.Lift => {
+      cx = request_lift(cx, at, t)?
+      Op.Intrinsic("ad.lift", [x])
+    },
+    Ty.Function(_, _, _) => return refuse(at, "a function value in this use of a differentiated value"),
+    Ty.Dyn(_, _) => return refuse(at, "a trait object that a differentiated function captures"),
+    _ => {
+      let (next, id) = walker(cx, at, w, t)?
+      cx = next
+      Op.Call(ir.Callee.Direct(id), args, ir.pure())
+    },
+  }
+  let (s, y) = cfg.emit(s, at, out, op)
+  Ok((cx, s, y))
+}
+
+fn walker(start: Cx, at: ir.Span, w: Walk, t: Ty) -> Result[(Cx, Int), Failure] {
+  let key = walk_name(w) + ":" + dump.ty(t)
+  if let Some(id) = start.helpers.get(key) {
+    return Ok((start, id))
+  }
+  let from = source_type(start, w, t)
+  let to = target_type(start, w, t)
+  let params = [from].concat(extra_types(start, w))
+  let (added, id) = add_function(start, placeholder(start, walk_name(w), at, params, to))
+  let mut cx = Cx { helpers: added.helpers.insert(key, id), ..added }
+  let mut s = body(at, params)
+  let mut extra: Array[Int] = []
+  for i in 1..<params.len() { extra = extra.push(i) }
+  match t {
+    Ty.Array(e) => {
+      let (s1, n) = cfg.emit(s, at, Ty.Int, Op.Length(0))
+      let (s2, out) = cfg.emit(s1, at, to, Op.Intrinsic("ad.buffer", [n]))
+      let (s3, zero) = cfg.emit(s2, at, Ty.Int, int_literal(0))
+      let (s4, head) = add_block(s3, at, [Ty.Int])
+      let (s5, step) = add_block(s4, at, [])
+      let (s6, done) = add_block(s5, at, [])
+      let i = s6.blocks[head].params[0].id
+      s = enter(cfg.finish(s6, at, ir.Exit.Jump(ir.Edge { target: head, args: [zero] })), head)
+      let (s7, more) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", i, n))
+      s = enter(cfg.finish(s7, at, ir.Exit.Branch(more, cfg.plain(step), cfg.plain(done))), step)
+      let (s8, item) = cfg.emit(s, at, source_type(cx, w, e), Op.Index(0, i))
+      let (next, s9, value) = walk(cx, s8, at, w, e, item, extra)?
+      cx = next
+      let (s10, _) = cfg.emit(s9, at, to, Op.Intrinsic("ad.set", [out, i, value]))
+      let (s11, one) = cfg.emit(s10, at, Ty.Int, int_literal(1))
+      let (s12, following) = cfg.emit(s11, at, Ty.Int, Op.CheckedAdd(i, one))
+      s = enter(cfg.finish(s12, at, ir.Exit.Jump(ir.Edge { target: head, args: [following] })), done)
+      s = cfg.finish(s, at, ir.Exit.Return(out))
+    },
+    Ty.Slice(e) => {
+      let (s1, owned) = cfg.emit(s, at, source_type(cx, w, Ty.Array(e)), Op.Own(0))
+      let (next, s2, whole) = walk(cx, s1, at, w, Ty.Array(e), owned, extra)?
+      cx = next
+      let (s3, zero) = cfg.emit(s2, at, Ty.Int, int_literal(0))
+      let (s4, n) = cfg.emit(s3, at, Ty.Int, Op.Length(whole))
+      let (s5, view) = cfg.emit(s4, at, to, Op.View(whole, zero, n))
+      s = cfg.finish(s5, at, ir.Exit.Return(view))
+    },
+    Ty.Adt(a, args) => match cx.p.adts[a].shape {
+      ir.Shape.Record(fs) => {
+        let mut values: Array[(Int, Int)] = []
+        for (k, f) in fs.iter().enumerate() {
+          let ft = verify.subst(f.ty, args)
+          let (s1, v) = cfg.emit(s, at, source_type(cx, w, ft), Op.Field(0, k))
+          let (next, s2, y) = walk(cx, s1, at, w, ft, v, extra)?
+          cx = next
+          s = s2
+          values = values.push((k, y))
+        }
+        let (s1, y) = cfg.emit(s, at, to, Op.Record(values))
+        s = cfg.finish(s1, at, ir.Exit.Return(y))
+      },
+      ir.Shape.Enum(vs) => {
+        let mut cases: Array[ir.SwitchCase] = []
+        for (k, v) in vs.iter().enumerate() {
+          let mut ts: Array[Ty] = []
+          for f in v.fields { ts = ts.push(source_type(cx, w, verify.subst(f.ty, args))) }
+          let (s1, target) = add_block(s, at, ts)
+          s = s1
+          cases = cases.push(ir.SwitchCase { variant: k, edge: cfg.plain(target) })
+        }
+        s = cfg.finish(s, at, ir.Exit.Switch(0, cases, None))
+        for (k, v) in vs.iter().enumerate() {
+          let target = cases[k].edge.target
+          s = enter(s, target)
+          let mut ys: Array[Int] = []
+          for (j, f) in v.fields.iter().enumerate() {
+            let (next, s1, y) = walk(cx, s, at, w, verify.subst(f.ty, args), s.blocks[target].params[j].id, extra)?
+            cx = next
+            s = s1
+            ys = ys.push(y)
+          }
+          let (s1, y) = cfg.emit(s, at, to, Op.Variant(k, ys))
+          s = cfg.finish(s1, at, ir.Exit.Return(y))
+        }
+      },
+    },
+    _ => return refuse(at, "differentiation of a value of type " + dump.ty(t)),
+  }
+  Ok((set_blocks(cx, id, s.blocks), id))
+}
+
+// ---- tracked function values -----------------------------------------------------------
+
+fn request_lift(start: Cx, at: ir.Span, t: Ty) -> Result[Cx, Failure] {
+  let key = dump.ty(t)
+  if start.lifts.contains_key(key) {
+    return Ok(start)
+  }
+  let mut cx = Cx { lifts: start.lifts.insert(key, tracked(start, t)), ..start }
+  for (id, ty) in start.closures {
+    if ty == t && start.flow.lifted.contains(id) { cx = lifter(cx, id, t)?.0 }
+  }
+  Ok(cx)
+}
+
+// The function from the environment of the closure `id` to its tracked copy.
+fn lifter(start: Cx, id: Int, t: Ty) -> Result[(Cx, Int), Failure] {
+  if let Some(made) = start.lifters.get(lifter_key(id, t)) {
+    return Ok((start, made))
+  }
+  let f = start.input[id]
+  let span = f.signature.item.span
+  let (copied, copy) = request_copy(start, id)
+  let (added, made) = add_function(copied, placeholder(copied, "lift", span, [Ty.Environment(id)], tracked(copied, t)))
+  let mut cx = Cx { lifters: added.lifters.insert(lifter_key(id, t), made), ..added }
+  let mut s = body(span, [Ty.Environment(id)])
+  let mut values: Array[Int] = []
+  for (k, c) in f.captures.iter().enumerate() {
+    let (s1, v) = cfg.emit(s, span, c, Op.Capture(0, k))
+    let (next, s2, y) = walk(cx, s1, span, Walk.Lift, c, v, [])?
+    cx = next
+    s = s2
+    values = values.push(y)
+  }
+  let (s1, env) = cfg.emit(s, span, Ty.Environment(copy), Op.Environment(copy, values))
+  let (s2, closure) = cfg.emit(s1, span, tracked(cx, t), Op.Closure(copy, env))
+  Ok((set_blocks(cx, made, cfg.finish(s2, span, ir.Exit.Return(closure)).blocks), made))
+}
+
+fn tape_param(cx: Cx, at: ir.Span) -> ir.Param { ir.Param { item: ir.Named { name: "$tape", span: at }, ty: cx.tape, is_local: false } }
+
+// The body follows in `complete`, since two functions can call each other.
+fn request_copy(cx: Cx, id: Int) -> (Cx, Int) {
+  if let Some(copy) = cx.copies.get(id) {
+    return (cx, copy)
+  }
+  let copy = cx.p.functions.len()
+  let cx = Cx { copies: cx.copies.insert(id, copy), pending: cx.pending.push(id), ..cx }
+  let f = cx.p.functions[id]
+  let mut params: Array[ir.Param] = []
+  for q in f.signature.params { params = params.push(ir.Param { ty: tracked(cx, q.ty), ..q }) }
+  let signature = ir.Signature { params: params.push(tape_param(cx, f.signature.item.span)), result: tracked(cx, f.signature.result), ..f.signature }
+  // The emitter writes in place in functions of these names (ADR 0343),
+  // which is sound only for their plain bodies.
+  let name = f.signature.item.name
+  let signature = if name.starts_with("<prelude>::complex_") { ir.Signature { item: ir.Named { name: name + "$tracked", ..f.signature.item }, ..signature } } else { signature }
+  let declaration = f.declaration.map(fn(d: (Int, Int)) { (cx.traits + d.0, d.1) })
+  let (cx, _) = add_function(cx, ir.Function { instance: None, declaration, captures: tracked_all(cx, f.captures), signature, blocks: [], ..f })
+  (cx, copy)
+}
+
+// Whether a call inside a derivative can use the function as it is: no
+// tracked number can enter or leave it, and it starts no inner derivative.
+fn detached(cx: Cx, id: Int) -> Bool {
+  let f = cx.p.functions[id]
+  !cx.active.contains(id) && !changes(cx, f.signature.result) && !f.signature.params.iter().any(fn(q: ir.Param) { changes(cx, q.ty) })
+}
+
+// ---- a derivative -------------------------------------------------------------------------
+
+// `x.grad(f)` and its siblings on tracked values, with the tape around it as
+// the last argument. Its result is tracked in that tape.
+fn derivative(start: Cx, at: ir.Span, name: String, input: Ty, callback: Ty, result: Ty) -> Result[(Cx, Int), Failure] {
+  let key = name + ":" + dump.ty(input) + ":" + dump.ty(callback)
+  if let Some(id) = start.helpers.get(key) {
+    return Ok((start, id))
+  }
+  let mut cx = start
+  let hvp = name == "ad.hvp"
+  let second = hvp || name == "ad.second_derivative"
+  let pair = name == "ad.value_and_grad"
+  let point = tracked(cx, input)
+  let out = tracked(cx, result)
+  let params = [point, tracked(cx, callback)].concat(if hvp { [point] } else { [] }).push(cx.tape)
+  let parent = params.len() - 1
+  let (added, id) = add_function(cx, placeholder(cx, name.substring(3, name.len()).unwrap(), at, params, out))
+  cx = Cx { helpers: added.helpers.insert(key, id), ..added }
+  let leaves = extra_types(cx, Walk.Leaf)[0]
+  let source = extra_types(cx, Walk.Take)[0]
+  let mut s = body(at, params)
+  let (s1, xs) = cfg.emit(s, at, leaves, runtime_call(cx, "ad_leaves", []))
+  let (next, s2, _) = walk(cx, s1, at, Walk.Leaf, input, 0, [xs])?
+  let (s3, vs) = cfg.emit(s2, at, leaves, runtime_call(cx, "ad_leaves", []))
+  cx = next
+  s = s3
+  if hvp {
+    let (next, s4, _) = walk(cx, s, at, Walk.Leaf, input, 2, [vs])?
+    cx = next
+    s = s4
+  } else if second {
+    let (s4, one) = cfg.emit(s, at, Ty.F64, Op.Literal(ir.Literal.F64(4607182418800017408)))
+    let (next, s5, unit) = walk(cx, s4, at, Walk.Lift, Ty.F64, one, [])?
+    let (next, s6, _) = walk(next, s5, at, Walk.Leaf, Ty.F64, unit, [vs])?
+    cx = next
+    s = s6
+  }
+  let (s7, flag) = cfg.emit(s, at, Ty.Bool, bool_literal(second))
+  let (s8, tape) = cfg.emit(s7, at, cx.tape, runtime_call(cx, "ad_start", [xs, vs, flag, parent]))
+  let (s9, good) = cfg.emit(s8, at, Ty.Bool, runtime_call(cx, "ad_good", [tape]))
+  let (s10, run) = add_block(s9, at, [])
+  let (s11, finish) = add_block(s10, at, [])
+  let (s12, bad) = add_block(s11, at, [])
+  s = enter(cfg.finish(s12, at, ir.Exit.Branch(good, cfg.plain(run), cfg.plain(bad))), run)
+  let (s13, from) = cfg.emit(s, at, source, runtime_call(cx, "ad_point", [tape]))
+  let (next, s14, x) = walk(cx, s13, at, Walk.Take, input, 0, [from])?
+  cx = next
+  let (s15, y) = cfg.emit(s14, at, cx.scalar, Op.Call(ir.Callee.Closure(1), [x, tape], ir.pure()))
+  let (s16, paired) = cfg.emit(s15, at, Ty.Bool, bool_literal(pair))
+  let (s17, done) = cfg.emit(s16, at, Ty.Bool, runtime_call(cx, "ad_finish", [tape, y, paired, parent]))
+  s = enter(cfg.finish(s17, at, ir.Exit.Branch(done, cfg.plain(finish), cfg.plain(bad))), finish)
+  let (s18, slopes) = cfg.emit(s, at, source, runtime_call(cx, "ad_result", [tape, parent]))
+  let (next, s19, gradient) = walk(cx, s18, at, Walk.Take, input, 0, [slopes])?
+  cx = next
+  s = s19
+  let mut payload = gradient
+  if pair {
+    let tuple = match out { Ty.Adt(_, args) => args[0], _ => out }
+    let (s20, value) = cfg.emit(s, at, cx.scalar, runtime_call(cx, "ad_result_value", [y, tape, parent]))
+    let (s21, both) = cfg.emit(s20, at, tuple, Op.Record([(0, value), (1, gradient)]))
+    s = s21
+    payload = both
+  }
+  let (s22, ok) = cfg.emit(s, at, out, Op.Variant(0, [payload]))
+  s = enter(cfg.finish(s22, at, ir.Exit.Return(ok)), bad)
+  let (s23, message) = cfg.emit(s, at, Ty.String, runtime_call(cx, "ad_failure", [tape]))
+  let (s24, err) = cfg.emit(s23, at, out, Op.Variant(1, [message]))
+  Ok((set_blocks(cx, id, cfg.finish(s24, at, ir.Exit.Return(err)).blocks), id))
+}
+
+// Whether the number of scalars in a gradient input depends on its value.
+fn grows(cx: Cx, t: Ty) -> Bool {
+  match t {
+    Ty.Array(_) => true,
+    Ty.Adt(id, args) => field_lists(cx.p.adts[id].shape).iter().any(fn(fs: Array[ir.Field]) { fs.iter().any(fn(f: ir.Field) { grows(cx, verify.subst(f.ty, args)) }) }),
+    _ => false,
+  }
+}
+
+fn count(cx: Cx, state: cfg.State, at: ir.Span, t: Ty, x: Int) -> (cfg.State, Int) {
+  match t {
+    Ty.Array(_) => cfg.emit(state, at, Ty.Int, Op.Length(x)),
+    Ty.Tensor(_, axes) => cfg.emit(state, at, Ty.Int, int_literal(size(axes))),
+    Ty.Adt(id, args) => {
+      let (first, zero) = cfg.emit(state, at, Ty.Int, int_literal(0))
+      let mut s = first
+      let mut n = zero
+      for fs in field_lists(cx.p.adts[id].shape) {
+        for (k, f) in fs.iter().enumerate() {
+          let ft = verify.subst(f.ty, args)
+          let (s1, v) = cfg.emit(s, at, ft, Op.Field(x, k))
+          let (s2, part) = count(cx, s1, at, ft, v)
+          let (s3, total) = cfg.emit(s2, at, Ty.Int, Op.CheckedAdd(n, part))
+          s = s3
+          n = total
+        }
+      }
+      (s, n)
+    },
+    _ => cfg.emit(state, at, Ty.Int, int_literal(1)),
+  }
+}
+
+// The same from code outside every derivative, on plain values. When the
+// callback is the closure `known`, its environment replaces it, and the plain
+// function may turn out to have no other use.
+fn outermost(start: Cx, at: ir.Span, name: String, ts: Array[Ty], known: Option[Int], result: Ty) -> Result[(Cx, Int), Failure] {
+  let key = "plain:" + name + ":" + dump.ty(ts[0]) + ":" + dump.ty(ts[1]) + known.map(fn(id: Int) { "#" + id.to_string() }).unwrap_or("")
+  if let Some(id) = start.helpers.get(key) {
+    return Ok((start, id))
+  }
+  let params = match known {
+    Some(f) => ir.updated(ts, 1, Ty.Environment(f)),
+    None => ts,
+  }
+  let (added, id) = add_function(start, placeholder(start, name.substring(3, name.len()).unwrap(), at, params, result))
+  let mut cx = Cx { helpers: added.helpers.insert(key, id), ..added }
+  let mut s = body(at, params)
+  if grows(cx, ts[0]) {
+    // Refuse too many numbers before the lift allocates a node for each.
+    let (s1, n) = count(cx, s, at, ts[0], 0)
+    let (s2, limit) = cfg.emit(s1, at, Ty.Int, int_literal(65536))
+    let (s3, over) = cfg.emit(s2, at, Ty.Bool, Op.Compare("gt", n, limit))
+    let (s4, bad) = add_block(s3, at, [])
+    let (s5, run) = add_block(s4, at, [])
+    s = enter(cfg.finish(s5, at, ir.Exit.Branch(over, cfg.plain(bad), cfg.plain(run))), bad)
+    let (s6, code) = cfg.emit(s, at, Ty.Int, int_literal(6))
+    let (s7, message) = cfg.emit(s6, at, Ty.String, runtime_call(cx, "ad_message", [code]))
+    let (s8, err) = cfg.emit(s7, at, result, Op.Variant(1, [message]))
+    s = enter(cfg.finish(s8, at, ir.Exit.Return(err)), run)
+  }
+  let mut args: Array[Int] = []
+  for (i, t) in ts.iter().enumerate() {
+    if i == 1 {
+      if let Some(f) = known {
+        let (next, made) = lifter(cx, f, t)?
+        let (s1, x) = cfg.emit(s, at, tracked(next, t), Op.Call(ir.Callee.Direct(made), [i], ir.pure()))
+        cx = next
+        s = s1
+        args = args.push(x)
+        continue
+      }
+    }
+    let (next, s1, x) = walk(cx, s, at, Walk.Lift, t, i, [])?
+    cx = next
+    s = s1
+    args = args.push(x)
+  }
+  let (next, inner) = derivative(cx, at, name, ts[0], ts[1], result)?
+  cx = next
+  let (s1, root) = cfg.emit(s, at, cx.tape, runtime_call(cx, "ad_root", []))
+  let (s2, tracked_result) = cfg.emit(s1, at, tracked(cx, result), Op.Call(ir.Callee.Direct(inner), args.push(root), ir.pure()))
+  let (s3, strict) = cfg.emit(s2, at, Ty.Bool, bool_literal(false))
+  let (next, s4, out) = walk(cx, s3, at, Walk.Drop, result, tracked_result, [strict, root])?
+  Ok((set_blocks(next, id, cfg.finish(s4, at, ir.Exit.Return(out)).blocks), id))
+}
+
+// ---- tracked copies ------------------------------------------------------------------------
+
+// One function while it is copied. `s` holds the instructions of the current
+// block in its only block, `types` the original types.
+struct Edit {
+  cx: Cx,
+  s: cfg.State,
+  at: ir.Span,
+  tape: Int,
+  types: Map[Int, Ty],
+}
+
+type Edited = Result[(Edit, Op), Failure]
+
+fn put(e: Edit, ty: Ty, op: Op) -> (Edit, Int) {
+  let (s, id) = cfg.emit(e.s, e.at, ty, op)
+  (Edit { s, ..e }, id)
+}
+
+fn walked(e: Edit, w: Walk, t: Ty, x: Int, strict: Bool) -> Result[(Edit, Int), Failure] {
+  if !changes(e.cx, t) {
+    return Ok((e, x))
+  }
+  let mut e = e
+  let mut extra: Array[Int] = []
+  if w == Walk.Drop {
+    let (next, flag) = put(e, Ty.Bool, bool_literal(strict))
+    e = next
+    extra = [flag, e.tape]
+  }
+  let (cx, s, y) = walk(e.cx, e.s, e.at, w, t, x, extra)?
+  Ok((Edit { cx, s, ..e }, y))
+}
+
+// The original operation on plain operands, and its result as a constant.
+fn plainly(start: Edit, op: Op, ty: Ty, strict: Bool) -> Edited {
+  let mut e = start
+  let mut operands: Array[Int] = []
+  let names = match op {
+    Op.Intrinsic(_, xs) => xs,
+    Op.Perform(_, xs) => xs,
+    Op.Call(_, xs, _) => xs,
+    _ => [],
+  }
+  for x in names {
+    let (next, y) = walked(e, Walk.Drop, e.types.get(x).unwrap(), x, strict)?
+    e = next
+    operands = operands.push(y)
+  }
+  let plain = match op {
+    Op.Intrinsic(name, _) => Op.Intrinsic(name, operands),
+    Op.Perform(id, _) => Op.Perform(id, operands),
+    Op.Call(callee, _, row) => Op.Call(callee, operands, row),
+    _ => op,
+  }
+  if !changes(e.cx, ty) {
+    return Ok((e, plain))
+  }
+  let (next, y) = put(e, ty, plain)
+  Ok(last_op(walked(next, Walk.Lift, ty, y, false)?.0))
+}
+
+// Take back the last operation, which then defines the original result.
+fn last_op(e: Edit) -> (Edit, Op) {
+  let b = e.s.blocks[0]
+  let n = b.instructions.len() - 1
+  let kept = ir.Block { instructions: b.instructions.slice(0, n).unwrap(), ..b }
+  (Edit { s: cfg.put(e.s, kept), ..e }, b.instructions[n].op)
+}
+
+fn runtime_op_with(e: Edit, name: String, args: Array[Int]) -> Edited { Ok((e, runtime_call(e.cx, name, args.push(e.tape)))) }
+
+fn scalar_operand(e: Edit, x: Int) -> Result[(Edit, Int), Failure] {
+  if e.types.get(x) == Some(Ty.F32) { walked(e, Walk.Lift, Ty.F64, x, false) } else { Ok((e, x)) }
+}
+
+// Rounding steps, predicates and orderings are constant almost everywhere.
+fn detaches(name: String) -> Bool {
+  ["f64.floor", "f64.ceil", "f64.round", "f64.trunc", "f64.is_nan", "f64.is_finite", "f64.is_infinite", "value.eq", "value.cmp", "value.nests", "trap.text"].contains(name)
+}
+
+fn size(axes: Array[Int]) -> Int {
+  let mut n = 1
+  for a in axes { n *= a }
+  n
+}
+
+fn tensor_op(start: Edit, name: String, xs: Array[Int], ty: Ty) -> Edited {
+  let mut e = start
+  let first = if xs.is_empty() { ty } else { e.types.get(xs[0]).unwrap() }
+  let half = match ty {
+    Ty.Tensor(_, _) => narrow(e.at, ty)?,
+    _ => false,
+  }
+  for x in xs {
+    if let Ty.Tensor(_, _) = e.types.get(x).unwrap() {
+      let _ = narrow(e.at, e.types.get(x).unwrap())?
+    }
+  }
+  let axes = match first {
+    Ty.Tensor(_, axes) => axes,
+    _ => [],
+  }
+  let (e1, round) = put(e, Ty.Bool, bool_literal(half))
+  let number = fn(e: Edit, n: Int) { put(e, Ty.Int, int_literal(n)) }
+  let kinds = ["add", "sub", "mul", "div", "relu", "tanh", "exp", "log", "sqrt", "sum", "mean", "max", "softmax"]
+  let short = name.substring(7, name.len()).unwrap()
+  let row = short.strip_prefix("row_").unwrap_or(short)
+  let kind = kinds.iter().enumerate().find(fn(k: (Int, String)) { k.1 == row }).map(fn(k: (Int, String)) { k.0 }).unwrap_or(-1)
+  if kind >= 0 && kind < 4 {
+    let (e2, k) = number(e1, kind)
+    let left = first != Ty.F64
+    if left && e.types.get(xs[1]) != Some(Ty.F64) {
+      return runtime_op_with(e2, "ad_zip", [k, xs[0], xs[1], round])
+    }
+    return runtime_op_with(e2, "ad_scale", if left { [k, xs[0], xs[1], round] } else { [k, xs[1], xs[0], round] })
+  }
+  if kind >= 4 {
+    let whole = kind >= 9 && kind < 12 && row == short
+    let (e2, k) = number(e1, kind)
+    let (e3, width) = number(e2, if kind < 9 { 1 } else if whole { size(axes) } else { axes[axes.len() - 1] })
+    if !whole {
+      return runtime_op_with(e3, "ad_each", [k, xs[0], width, round])
+    }
+    let (e4, one) = put(e3, e.cx.tensor, runtime_call(e.cx, "ad_each", [k, xs[0], width, round, e.tape]))
+    return Ok((e4, runtime_call(e.cx, "ad_item", [one])))
+  }
+  match short {
+    "neg" => runtime_op_with(e, "ad_negate", [xs[0]]),
+    "add_bias" => runtime_op_with(e1, "ad_add_bias", [xs[0], xs[1], round]),
+    "map" => runtime_op_with(e1, "ad_map", [xs[0], xs[1], round]),
+    "matmul" => {
+      let columns = match ty {
+        Ty.Tensor(_, out) => out[1],
+        _ => 1,
+      }
+      let (e2, m) = number(e1, axes[0])
+      let (e3, k) = number(e2, axes[1])
+      let (e4, n) = number(e3, columns)
+      runtime_op_with(e4, "ad_matmul", [xs[0], xs[1], m, k, n, round])
+    },
+    "transpose" => {
+      let (e2, m) = number(e, axes[0])
+      let (e3, n) = number(e2, axes[1])
+      Ok((e3, runtime_call(e.cx, "ad_transpose", [xs[0], m, n])))
+    },
+    "item" => Ok((e, runtime_call(e.cx, "ad_item", xs))),
+    "data" => Ok((e, runtime_call(e.cx, "ad_elements", xs))),
+    "reshape" | "stop_gradient" => {
+      let floats = Ty.Array(Ty.F64)
+      let ints = Ty.Array(Ty.Int)
+      let (e2, data) = put(e, floats, Op.Field(xs[0], 0))
+      let (e3, nodes) = put(e2, ints, if short == "reshape" { Op.Field(xs[0], 1) } else { Op.Array([]) })
+      Ok((e3, Op.Record([(0, data), (1, nodes)])))
+    },
+    "shape" => {
+      let mut sizes: Array[Int] = []
+      for a in axes {
+        let (next, n) = number(e, a)
+        e = next
+        sizes = sizes.push(n)
+      }
+      Ok((e, Op.Array(sizes)))
+    },
+    "from_array" => {
+      // The plain construction checks the element count and traps here.
+      let (e2, values) = put(e1, Ty.Array(Ty.F64), runtime_call(e.cx, "ad_values", xs))
+      let (e3, _) = put(e2, ty, Op.Intrinsic(name, [values]))
+      runtime_op_with(e3, "ad_dense", [xs[0], round])
+    },
+    "zeros" | "ones" | "filled" => {
+      let axes = match ty {
+        Ty.Tensor(_, axes) => axes,
+        _ => [],
+      }
+      let (e2, n) = number(e1, size(axes))
+      if short == "filled" {
+        return runtime_op_with(e2, "ad_filled", [n, xs[0], round])
+      }
+      let (e3, x) = put(e2, Ty.F64, Op.Literal(ir.Literal.F64(if short == "ones" { 4607182418800017408 } else { 0 })))
+      let (e4, y) = walked(e3, Walk.Lift, Ty.F64, x, false)?
+      runtime_op_with(e4, "ad_filled", [n, y, round])
+    },
+    _ => refuse(e.at, "differentiation of " + name),
+  }
+}
+
+fn intrinsic_op(start: Edit, name: String, xs: Array[Int], ty: Ty) -> Edited {
+  let mut e = start
+  if name == "ad.stop_gradient" {
+    return Ok((e, runtime_call(e.cx, "ad_stop", xs)))
+  }
+  if name.starts_with("ad.") {
+    let (cx, id) = derivative(e.cx, e.at, name, e.types.get(xs[0]).unwrap(), e.types.get(xs[1]).unwrap(), ty)?
+    return Ok((Edit { cx, ..e }, Op.Call(ir.Callee.Direct(id), xs.push(e.tape), ir.pure())))
+  }
+  if name.starts_with("tensor.") {
+    return tensor_op(e, name, xs, ty)
+  }
+  if let Some(short) = name.strip_prefix("f64.") {
+    if ty == Ty.F64 && !detaches(name) && e.cx.runtime.contains_key("ad_" + short) {
+      let mut args: Array[Int] = []
+      for x in xs {
+        let (next, y) = scalar_operand(e, x)?
+        e = next
+        args = args.push(y)
+      }
+      return runtime_op_with(e, "ad_" + short, args)
+    }
+  }
+  plainly(e, Op.Intrinsic(name, xs), ty, !detaches(name))
+}
+
+// The F64 methods that the prelude writes in Shiki. A copy could differentiate
+// most of them, but the interpreter and Native reject all except `clamp`.
+fn undifferentiated(name: String) -> Bool {
+  (name.starts_with("<prelude>::f64_") || name.starts_with("std::wasmgc_prelude::f64_")) && !name.contains("::f64_clamp")
+}
+
+// The plain Fourier transform `id` as a function value for the runtime.
+fn transform_value(start: Edit, id: Int) -> (Edit, Int) {
+  let mut e = start
+  let at = e.at
+  let ty = e.cx.p.functions[e.cx.runtime.get("ad_spectrum").unwrap()].signature.params[2].ty
+  let made = match e.cx.helpers.get("spectrum") {
+    Some(made) => made,
+    None => {
+      let made = e.cx.p.functions.len()
+      let params = [Ty.Environment(made), Ty.Array(Ty.F64), Ty.Bool]
+      let (cx, _) = add_function(e.cx, placeholder(e.cx, "spectrum", at, params, Ty.Array(Ty.F64)))
+      let (s, y) = cfg.emit(body(at, params), at, Ty.Array(Ty.F64), Op.Call(ir.Callee.Direct(id), [1, 2], ir.pure()))
+      let filled = set_blocks(cx, made, cfg.finish(s, at, ir.Exit.Return(y)).blocks)
+      e = Edit { cx: Cx { helpers: filled.helpers.insert("spectrum", made), ..filled }, ..e }
+      made
+    },
+  }
+  let (e1, env) = put(e, Ty.Environment(made), Op.Environment(made, []))
+  put(e1, ty, Op.Closure(made, env))
+}
+
+fn tracked_op(start: Edit, op: Op, ty: Ty) -> Edited {
+  let mut e = start
+  match op {
+    Op.Literal(ir.Literal.F64(_)) if ty == Ty.F64 => {
+      let (e1, x) = put(e, Ty.F64, op)
+      let (e2, none) = put(e1, Ty.Int, int_literal(-1))
+      Ok((e2, Op.Record([(0, x), (1, none)])))
+    },
+    Op.Compare(c, x, y) => {
+      let mut sides: Array[Int] = []
+      for v in [x, y] {
+        if e.types.get(v) == Some(Ty.F64) {
+          let (next, plain) = put(e, Ty.F64, Op.Field(v, 0))
+          e = next
+          sides = sides.push(plain)
+        } else {
+          sides = sides.push(v)
+        }
+      }
+      Ok((e, Op.Compare(c, sides[0], sides[1])))
+    },
+    Op.Record(fields) => {
+      // A quantity of a tracked number is an unsupported use.
+      let united = match ty {
+        Ty.Adt(id, _) => e.cx.p.adts[id].item.name.starts_with("@quantity:") || e.cx.p.adts[id].item.name == "@ComplexQuantity",
+        _ => false,
+      }
+      if !united {
+        return Ok((e, op))
+      }
+      let mut out: Array[(Int, Int)] = []
+      for (k, x) in fields {
+        let t = e.types.get(x).unwrap()
+        let (e1, plain) = walked(e, Walk.Drop, t, x, true)?
+        let (e2, y) = walked(e1, Walk.Lift, t, plain, false)?
+        e = e2
+        out = out.push((k, y))
+      }
+      Ok((e, Op.Record(out)))
+    },
+    Op.Call(callee, args, row) => match callee {
+      ir.Callee.Direct(id) => {
+        if detached(e.cx, id) {
+          return Ok((e, op))
+        }
+        let name = e.cx.p.functions[id].signature.item.name
+        if undifferentiated(name) {
+          return plainly(e, op, ty, !name.ends_with("_signum") && !name.ends_with("_is_infinite"))
+        }
+        if name == "<prelude>::complex_spectrum" {
+          let (next, plain) = transform_value(e, id)
+          return runtime_op_with(next, "ad_spectrum", args.push(plain))
+        }
+        let (cx, copy) = request_copy(e.cx, id)
+        Ok((Edit { cx, ..e }, Op.Call(ir.Callee.Direct(copy), args.push(e.tape), row)))
+      },
+      ir.Callee.Closure(_) => Ok((e, Op.Call(callee, args.push(e.tape), row))),
+      ir.Callee.Dyn(x, method) => {
+        let (cx, copy) = request_copy(e.cx, method)
+        Ok((Edit { cx, ..e }, Op.Call(ir.Callee.Dyn(x, copy), args.push(e.tape), row)))
+      },
+    },
+    Op.Handle(_, _, _) => refuse(e.at, "an effect handler in a differentiated function"),
+    Op.Perform(_, _) => plainly(e, op, ty, false),
+    Op.Environment(id, xs) => {
+      let (cx, copy) = request_copy(e.cx, id)
+      Ok((Edit { cx, ..e }, Op.Environment(copy, xs)))
+    },
+    Op.Closure(id, env) => {
+      let (cx, copy) = request_copy(e.cx, id)
+      Ok((Edit { cx, ..e }, Op.Closure(copy, env)))
+    },
+    Op.MakeDyn(x, methods) => {
+      let mut copies: Array[Int] = []
+      for m in methods {
+        let (cx, copy) = request_copy(e.cx, m)
+        e = Edit { cx, ..e }
+        copies = copies.push(copy)
+      }
+      Ok((e, Op.MakeDyn(x, copies)))
+    },
+    Op.Intrinsic(name, xs) => intrinsic_op(e, name, xs, ty),
+    _ => Ok((e, op)),
+  }
+}
+
+fn with_tape(e: ir.Edge, tape: Int) -> ir.Edge { if e.target == 0 { ir.Edge { args: e.args.push(tape), ..e } } else { e } }
+
+fn tracked_exit(x: ir.Exit, tape: Int) -> ir.Exit {
+  match x {
+    ir.Exit.Jump(e) => ir.Exit.Jump(with_tape(e, tape)),
+    ir.Exit.TailJump(e) => ir.Exit.TailJump(with_tape(e, tape)),
+    ir.Exit.Branch(c, a, b) => ir.Exit.Branch(c, with_tape(a, tape), with_tape(b, tape)),
+    ir.Exit.Switch(v, cases, default) => {
+      let mut out: Array[ir.SwitchCase] = []
+      for c in cases { out = out.push(ir.SwitchCase { edge: with_tape(c.edge, tape), ..c }) }
+      ir.Exit.Switch(v, out, default.map(fn(e: ir.Edge) { with_tape(e, tape) }))
+    },
+    _ => x,
+  }
+}
+
+// Every value keeps its number, so the edges stay valid.
+fn complete(start: Cx, id: Int) -> Result[Cx, Failure] {
+  let f = start.input[id]
+  let copy = start.copies.get(id).unwrap()
+  if f.blocks.is_empty() {
+    return Ok(start)
+  }
+  let mut types: Map[Int, Ty] = Map.new()
+  let mut tape = 0
+  for b in f.blocks {
+    for d in b.params {
+      types = types.insert(d.id, d.ty)
+      tape = tape.max(d.id + 1)
+    }
+    for i in b.instructions {
+      types = types.insert(i.result.id, i.result.ty)
+      tape = tape.max(i.result.id + 1)
+    }
+  }
+  let mut e = Edit { cx: start, s: cfg.State { next: tape + 1, ..empty_state() }, at: f.signature.item.span, tape, types }
+  let mut blocks: Array[ir.Block] = []
+  for (k, b) in f.blocks.iter().enumerate() {
+    let mut params: Array[ir.Definition] = []
+    for d in b.params { params = params.push(ir.Definition { ty: tracked(e.cx, d.ty), ..d }) }
+    if k == 0 { params = params.push(ir.Definition { id: tape, ty: e.cx.tape, span: b.span }) }
+    e = Edit { s: cfg.State { blocks: [ir.Block { span: b.span, params, instructions: [], terminator: None, unwind: b.unwind }], current: 0, ..e.s }, ..e }
+    for i in b.instructions {
+      let (next, op) = tracked_op(Edit { at: i.result.span, ..e }, i.op, i.result.ty)?
+      let done = next.s.blocks[0]
+      let instruction = ir.Instruction { result: ir.Definition { ty: tracked(next.cx, i.result.ty), ..i.result }, op }
+      e = Edit { s: cfg.put(next.s, ir.Block { instructions: done.instructions.push(instruction), ..done }), ..next }
+    }
+    let terminator = b.terminator.map(fn(t: ir.Terminator) { ir.Terminator { kind: tracked_exit(t.kind, tape), ..t } })
+    blocks = blocks.push(ir.Block { terminator, ..e.s.blocks[0] })
+  }
+  Ok(set_blocks(e.cx, copy, blocks))
+}
+
+// ---- the pass ----------------------------------------------------------------------------------
+
+fn derivative_name(op: Op) -> Option[String] {
+  match op {
+    Op.Intrinsic(name, _) if ad_flow.callback(op).is_some() => Some(name),
+    _ => None,
+  }
+}
+
+fn first_use(p: ir.Program) -> Option[ir.Span] {
+  for f in p.functions {
+    for b in f.blocks {
+      for i in b.instructions {
+        if derivative_name(i.op).is_some() {
+          return Some(i.result.span)
+        }
+      }
+    }
+  }
+  None
+}
+
+fn referenced(op: Op) -> Array[Int] {
+  match op {
+    Op.Call(ir.Callee.Direct(id), _, _) => [id],
+    Op.Closure(id, _) => [id],
+    Op.MakeDyn(_, methods) => methods,
+    _ => [],
+  }
+}
+
+fn active(p: ir.Program) -> Set[Int] {
+  let mut out: Set[Int] = Set.new()
+  let mut callers: Map[Int, Array[Int]] = Map.new()
+  let mut work: Array[Int] = []
+  for (id, f) in p.functions.iter().enumerate() {
+    for b in f.blocks {
+      for i in b.instructions {
+        if derivative_name(i.op).is_some() && !out.contains(id) {
+          out = out.insert(id)
+          work = work.push(id)
+        }
+        for r in referenced(i.op) { callers = callers.insert(r, callers.get(r).unwrap_or([]).push(id)) }
+      }
+    }
+  }
+  let mut at = 0
+  while at < work.len() {
+    for c in callers.get(work[at]).unwrap_or([]) {
+      if !out.contains(c) {
+        out = out.insert(c)
+        work = work.push(c)
+      }
+    }
+    at += 1
+  }
+  out
+}
+
+fn closures(p: ir.Program) -> Array[(Int, Ty)] {
+  let mut out: Array[(Int, Ty)] = []
+  let mut seen: Set[String] = Set.new()
+  for f in p.functions {
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Closure(id, _) = i.op {
+          let key = lifter_key(id, i.result.ty)
+          if !seen.contains(key) {
+            seen = seen.insert(key)
+            out = out.push((id, i.result.ty))
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+// Trait objects inside a derivative dispatch to tracked methods.
+fn copy_traits(start: Cx, original: ir.Program) -> Cx {
+  let mut cx = Cx { p: ir.Program { traits: original.traits.concat(original.traits), ..start.p }, ..start }
+  for (id, f) in original.functions.iter().enumerate() {
+    if f.declaration.is_some() { cx = request_copy(cx, id).0 }
+  }
+  cx
+}
+
+fn replace_uses(start: Cx, id: Int) -> Result[Cx, Failure] {
+  let mut cx = start
+  let f = cx.p.functions[id]
+  let mut types: Map[Int, Ty] = Map.new()
+  let mut made: Map[Int, (Int, Int)] = Map.new()
+  for b in f.blocks {
+    for d in b.params { types = types.insert(d.id, d.ty) }
+    for i in b.instructions {
+      types = types.insert(i.result.id, i.result.ty)
+      if let Op.Closure(target, env) = i.op { made = made.insert(i.result.id, (target, env)) }
+    }
+  }
+  let mut blocks: Array[ir.Block] = []
+  for b in f.blocks {
+    let mut instructions: Array[ir.Instruction] = []
+    for i in b.instructions {
+      let op = match (derivative_name(i.op), i.op) {
+        (Some(name), Op.Intrinsic(_, xs)) => {
+          let mut ts: Array[Ty] = []
+          for x in xs { ts = ts.push(types.get(x).unwrap()) }
+          let known = made.get(xs[1])
+          let (next, site) = outermost(cx, i.result.span, name, ts, known.map(fn(c: (Int, Int)) { c.0 }), i.result.ty)?
+          cx = next
+          Op.Call(ir.Callee.Direct(site), match known {
+            Some((_, env)) => ir.updated(xs, 1, env),
+            None => xs,
+          }, ir.pure())
+        },
+        _ => i.op,
+      }
+      instructions = instructions.push(ir.Instruction { op, ..i })
+    }
+    blocks = blocks.push(ir.Block { instructions, ..b })
+  }
+  Ok(set_blocks(cx, id, without_closures(ir.Function { blocks, ..f })))
+}
+
+// Closures that only a derivative used are gone now.
+fn without_closures(f: ir.Function) -> Array[ir.Block] {
+  let used = uses(f)
+  let mut blocks: Array[ir.Block] = []
+  for b in f.blocks {
+    let kept = b.instructions.iter().filter(fn(i: ir.Instruction) {
+      match i.op {
+        Op.Closure(_, _) => used.contains(i.result.id),
+        _ => true,
+      }
+    }).collect()
+    blocks = blocks.push(ir.Block { instructions: kept, ..b })
+  }
+  blocks
+}
+
+// A type tells the function values of the tracked copies apart.
+fn call_key(t: Ty) -> Option[String] {
+  match t {
+    Ty.Function(args, result, _) => Some(dump.ty(Ty.Function(args, result, ir.pure()))),
+    _ => None,
+  }
+}
+
+// Keep the numbers of the functions that `roots` no longer reach, but not
+// their bodies, which may use what the target has only inside derivatives.
+// The body of a closure is reached when some code calls a value that can be
+// that closure: a callback that only derivatives use needs its tracked copy
+// alone.
+fn sealed(cx: Cx, roots: Array[Int]) -> ir.Program {
+  let mut seen: Set[Int] = Set.new()
+  let mut calls: Set[String] = Set.new()
+  let mut waiting: Map[String, Array[Int]] = Map.new()
+  let mut work = roots
+  let mut at = 0
+  while at < work.len() {
+    let id = work[at]
+    at += 1
+    if seen.contains(id) { continue }
+    seen = seen.insert(id)
+    let mut types: Map[Int, Ty] = Map.new()
+    for b in cx.p.functions[id].blocks {
+      for d in b.params { types = types.insert(d.id, d.ty) }
+      for i in b.instructions { types = types.insert(i.result.id, i.result.ty) }
+    }
+    for b in cx.p.functions[id].blocks {
+      for i in b.instructions {
+        if let Op.Closure(target, _) = i.op {
+          if id >= cx.input.len() {
+            let key = call_key(i.result.ty).unwrap()
+            if calls.contains(key) { work = work.push(target) } else { waiting = waiting.insert(key, waiting.get(key).unwrap_or([]).push(target)) }
+          }
+          if cx.lifts.contains_key(dump.ty(i.result.ty)) {
+            if let Some(made) = cx.lifters.get(lifter_key(target, i.result.ty)) { work = work.push(made) }
+          }
+        } else {
+          work = work.concat(referenced(i.op))
+        }
+        if id < cx.input.len() {
+          work = work.concat(ad_flow.entered(cx.flow, id, i.op, fn(x: Int) { types.get(x).unwrap() }))
+        } else if let Op.Call(ir.Callee.Closure(f), _, _) = i.op {
+          let key = call_key(types.get(f).unwrap()).unwrap()
+          if !calls.contains(key) {
+            calls = calls.insert(key)
+            work = work.concat(waiting.get(key).unwrap_or([]))
+          }
+        }
+      }
+    }
+  }
+  let mut functions: Array[ir.Function] = []
+  for (id, f) in cx.p.functions.iter().enumerate() {
+    if seen.contains(id) || f.blocks.is_empty() {
+      functions = functions.push(f)
+    } else {
+      let end = ir.Terminator { span: f.blocks[0].span, kind: ir.Exit.Unreachable }
+      functions = functions.push(ir.Function { blocks: [ir.Block { instructions: [], terminator: Some(end), unwind: None, ..f.blocks[0] }], ..f })
+    }
+  }
+  ir.Program { functions, ..cx.p }
+}
+
+// A loss is often evaluated outside of a derivative as well. The emitter has
+// no code for these functions, so they use the values of the runtime there.
+fn with_plain_math(cx: Cx) -> Cx {
+  let mut functions: Array[ir.Function] = []
+  for f in cx.p.functions {
+    let mut blocks: Array[ir.Block] = []
+    for b in f.blocks {
+      let mut instructions: Array[ir.Instruction] = []
+      for i in b.instructions {
+        let op = match i.op {
+          Op.Intrinsic(name, xs) => {
+            let value = name.strip_prefix("f64.").and_then(fn(n: String) { cx.runtime.get("ad_" + n + "_value") })
+            match value {
+              Some(id) => Op.Call(ir.Callee.Direct(id), xs, ir.pure()),
+              None => i.op,
+            }
+          },
+          _ => i.op,
+        }
+        instructions = instructions.push(ir.Instruction { op, ..i })
+      }
+      blocks = blocks.push(ir.Block { instructions, ..b })
+    }
+    functions = functions.push(ir.Function { blocks, ..f })
+  }
+  Cx { p: ir.Program { functions, ..cx.p }, ..cx }
+}
+
+fn unchanged(p: ir.Program) -> Output { Output { program: p, lifts: Map.new(), lifters: Map.new() } }
+
+// `roots` are the functions that the target enters, or empty when it can enter
+// any function of the program.
+pub fn transform(p: ir.Program, roots: Array[Int]) -> Result[Output, Failure] {
+  let at = match first_use(p) {
+    Some(at) => at,
+    None => return Ok(unchanged(p)),
+  }
+  let start = Cx {
+    p: ir.Program { modules: p.modules.push(ir.Named { name: MODULE, span: at }), ..p },
+    input: p.functions,
+    module_id: p.modules.len(),
+    active: active(p),
+    adts: [],
+    traits: p.traits.len(),
+    scalar: Ty.F64,
+    tensor: Ty.F64,
+    tape: Ty.F64,
+    runtime: Map.new(),
+    copies: Map.new(),
+    pending: [],
+    helpers: Map.new(),
+    closures: closures(p),
+    flow: ad_flow.analyze(p),
+    lifts: Map.new(),
+    lifters: Map.new(),
+  }
+  // The runtime first: tracked declarations mention its types.
+  let linked = link_runtime(start, at)?
+  let mut cx = copy_adts(linked, p.adts)
+  cx = copy_traits(cx, p)
+  for id in 0..<cx.input.len() {
+    if cx.active.contains(id) { cx = replace_uses(cx, id)? }
+  }
+  while !cx.pending.is_empty() {
+    let batch = cx.pending
+    cx = Cx { pending: [], ..cx }
+    for id in batch { cx = complete(cx, id)? }
+  }
+  cx = with_plain_math(cx)
+  Ok(Output { program: if roots.is_empty() { cx.p } else { sealed(cx, roots) }, lifts: cx.lifts, lifters: cx.lifters })
+}
+
+fn sample(callback: String) -> ir.Program {
+  let source = "fn main() effects { Console } {\n  let f = fn(x: F64) { " + callback + " }\n  println(2.0.grad(f))\n}\n"
+  lower.package([("@", source)]).unwrap()
+}
+
+fn entry(p: ir.Program) -> Int {
+  for (i, f) in p.functions.iter().enumerate() { if f.signature.item.name.ends_with("main") {
+    return i
+  }
+  }
+  -1
+}
+
+@test
+fn a_derivative_becomes_plain_calls() {
+  let p = sample("x * x")
+  assert first_use(p).is_some()
+  let out = transform(p, [entry(p)]).unwrap().program
+  assert first_use(out).is_none()
+  // Only the tracked copy of the callback is left.
+  let callback = closures(p)[0].0
+  assert !p.functions[callback].blocks[0].instructions.is_empty()
+  assert out.functions[callback].blocks[0].instructions.is_empty()
+}
+
+@test
+fn a_program_without_derivatives_stays_as_it_is() {
+  let p = lower.package([("@", "fn main() { let x = 1.0 }\n")]).unwrap()
+  assert transform(p, [entry(p)]).unwrap().program == p
+}
+
+// Fusion only runs for a GPU, so no source text gives these operations here.
+@test
+fn a_fused_tensor_operation_is_refused_at_its_place() {
+  let source = "fn main() effects { Console } {\n  let t = Tensor[F64, 1]([2.0])\n  match t.grad(fn(p: Tensor[F64, 1]) { (p * p).sum() }) {\n    Ok(g) => println(g.data()),\n    Err(e) => println(e),\n  }\n}\n"
+  let p = lower.package([("@", source)]).unwrap()
+  for name in ["mul_add", "matmul_bias_relu"] {
+    let mut functions = p.functions
+    let mut place = ir.synthetic()
+    for (i, f) in p.functions.iter().enumerate() {
+      let mut blocks = f.blocks
+      for (k, b) in f.blocks.iter().enumerate() {
+        let mut instructions = b.instructions
+        for (j, one) in b.instructions.iter().enumerate() {
+          if let Op.Intrinsic("tensor.mul", xs) = one.op {
+            let args = if name.starts_with("add_") { xs } else { xs.push(xs[0]) }
+            instructions[j] = ir.Instruction { op: Op.Intrinsic("tensor." + name, args), ..one }
+            place = one.result.span
+          }
+        }
+        blocks[k] = ir.Block { instructions, ..b }
+      }
+      functions[i] = ir.Function { blocks, ..f }
+    }
+    let fused = ir.Program { functions, ..p }
+    let failure = transform(fused, [entry(fused)]).err().unwrap()
+    assert failure.feature == "differentiation of tensor." + name
+    assert failure.span == place
+    assert source.substring(place.start, place.end) == Some("(p * p)")
+  }
+}
+
+@test
+fn only_closures_that_reach_a_derivative_get_a_lifter() {
+  let source = "fn slope(f: fn(F64) -> F64) -> Result[F64, String] { 2.0.grad(f) }\nfn apply(f: fn(F64) -> F64) -> F64 { f(2.0) }\nfn main() effects { Console } {\n  println(slope(fn(x: F64) { x * x }))\n  println(apply(fn(x: F64) { x + x }))\n}\n"
+  let p = lower.package([("@", source)]).unwrap()
+  let out = transform(p, [entry(p)]).unwrap()
+  let mut lifted = 0
+  for (id, ty) in closures(p) {
+    let plain = out.program.functions[id].blocks[0].instructions
+    // The one that a derivative runs loses its plain body, the other keeps it.
+    if out.lifters.contains_key(lifter_key(id, ty)) {
+      lifted += 1
+      assert plain.is_empty()
+    } else {
+      assert !plain.is_empty()
+    }
+  }
+  assert closures(p).len() == 2
+  assert lifted == 1
+}

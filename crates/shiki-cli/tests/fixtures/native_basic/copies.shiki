@@ -1,0 +1,76 @@
+// Traps in the bodies that a native build copies for each instance (#591).
+// Case n stops at the division after `n % 6 +`. The message must name its place
+// in this file, whatever the length of the types that the copy has for T. The
+// lines are long and uneven on purpose, so `shiki fmt` must not touch them.
+trait Line[T] {
+  fn make(self: Self) -> T
+  fn first(self: Self, zero: Int, x: T, y: T) -> Int { let kept: Array[T] = [x, y]; kept.len() + (0 + 100 / zero) }
+  fn second(self: Self, zero: Int, x: T) -> T { let y: T = x; let n = "式" + (1 + 100 / zero).to_string(); if n == "" { x } else { y } }
+}
+
+trait Lines[T] {
+  fn third(
+    self: Self, zero: Int, // Not a T.
+    x: T, y: T) -> Array[T] {
+    let kept: Array[T] = [x,
+      y]; let n: Array[T] = kept.take(2 + 100 / zero)
+    n
+  }
+  fn fourth(self: Self, zero: Int, x: T) -> T { let f = fn(a: T, b: T) -> Array[T] { [a, b] }
+    let n = f(x, x).len(); let m = if n > 5 { x } else { f(x, x)[3 + 100 / zero] }; m }
+}
+
+struct P { v: Int }
+
+impl Line[Array[Int]] for P {
+  fn make(self: Self) -> Array[Int] { [1] }
+}
+
+impl Line[(String, Option[Int])] for P {
+  fn make(self: Self) -> (String, Option[Int]) { ("a", None) }
+}
+
+impl Lines[Array[Int]] for P {}
+
+impl Lines[Map[String, Int]] for P {}
+
+trait Plain { fn plain(self: Self) -> Int }
+
+trait Wide { fn fifth(self: Self) -> Int
+  fn sixth(self: Self) -> Int }
+
+impl[T: Plain] Wide for T { fn fifth(self: T) -> Int { let kept: Array[T] = [self]; kept.len() + (4 + 100 / self.plain()) }
+  fn sixth(self: Self) -> Int { let kept: Array[T] = [self]; kept[0].plain() + (5 + 100 / self.plain()) }
+}
+
+struct LongerName { items: Array[Int] }
+
+impl Plain for LongerName { fn plain(self: Self) -> Int { self.items.len() } }
+
+impl Plain for P { fn plain(self: Self) -> Int { self.v } }
+
+fn trap(case: Int, p: P, none: LongerName) -> String {
+  let pair = ("a", Some(1))
+  let zero = p.v
+  match case {
+    0 => Line[Array[Int]].first(p, zero, [1], [2]).to_string(),
+    1 => Line[Array[Int]].second(p, zero, [1]).to_string(),
+    2 => Lines[Array[Int]].third(p, zero, [1], [2]).to_string(),
+    3 => Lines[Array[Int]].fourth(p, zero, [1]).to_string(),
+    4 => p.fifth().to_string(),
+    5 => p.sixth().to_string(),
+    6 => Line[(String, Option[Int])].first(p, zero, pair, pair).to_string(),
+    7 => Line[(String, Option[Int])].second(p, zero, pair).to_string(),
+    8 => Lines[Map[String, Int]].third(p, zero, Map.new(), Map.new()).len().to_string(),
+    9 => Lines[Map[String, Int]].fourth(p, zero, Map.new()).len().to_string(),
+    10 => none.fifth().to_string(),
+    11 => none.sixth().to_string(),
+    _ => "no such case",
+  }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await Cli.args()?
+  println(trap(args[0].to_int().unwrap_or(-1), P { v: 0 }, LongerName { items: [] }))
+  Ok(())
+}

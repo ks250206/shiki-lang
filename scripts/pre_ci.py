@@ -78,6 +78,7 @@ def main():
         "scripts/test_stage2_native.py",
         "scripts/test_native_coverage.py",
         "scripts/test_bench_regression.py",
+        "scripts/test_native_aot.py",
         "scripts/test_cleanroom_e2e.py",
         "scripts/test_stage0_freeze.py",
         "scripts/check_stage0_freeze.py",

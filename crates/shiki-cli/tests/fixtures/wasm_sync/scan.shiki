@@ -1,0 +1,70 @@
+// `select_from` looks at its channels in its own order each time it resumes,
+// also at a sender that waits at a channel of capacity 0.
+async fn put(ch: Channel[Int], n: Int) -> Result[Unit, String] effects { Async } { await Channel.send(ch, n) }
+
+async fn pair(first: Channel[Int], second: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  (await Channel.send(first, 1))?
+  await Channel.send(second, 2)
+}
+
+async fn after(ch: Channel[Int], n: Int, ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  await Channel.send(ch, n)
+}
+
+async fn get(ch: Channel[Int], ms: Int) -> Result[Option[Int], String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  await Channel.recv(ch)
+}
+
+async fn offer(ch: Channel[Int], n: Int) -> Result[Bool, String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  await Channel.try_send(ch, n)
+}
+
+async fn late(channels: Array[Channel[Int]], start: Int) -> Result[(Int, Option[Int]), String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  await Channel.select_from(channels, start)
+}
+
+async fn both(a: Channel[Int], b: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  let first = await Channel.try_send(b, 1)?
+  let second = await Channel.try_send(a, 2)?
+  if first && !second { Ok(()) } else { Err("unexpected") }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let a = await Channel.new[Int](1)?
+  let b = await Channel.new[Int](1)?
+  // The second channel wakes the task, the first is ready when it resumes.
+  println(await Task.zip(Channel.select_from([a, b], 0), pair(b, a)))
+  println((await Channel.len(a), await Channel.recv(b)))
+  println(await Task.zip(Channel.select_from([a, b], 1), pair(a, b)))
+  println((await Channel.recv(a), await Channel.len(b)))
+  // What a `select` leaves goes to the next receiver in the line.
+  println(await Task.zip(Channel.select([a, b]), Channel.recv(b), pair(b, a)))
+
+  let zero = await Channel.new[Int](0)?
+  (await Channel.send(b, 7))?
+  println(await Task.zip(put(zero, 5), late([zero, b], 0)))
+  println(await Channel.recv(b))
+  (await Channel.send(b, 8))?
+  println(await Task.zip(put(zero, 6), late([zero, b], 1), late([b, zero], 1)))
+  (await Channel.close(b))?
+  println(await Task.zip(put(zero, 3), late([zero, b], 0)))
+  println(await Task.zip(late([zero, b], 1), late([zero], 0), put(zero, 4)))
+  // Two senders of capacity 0 meet one `select`. The other one keeps waiting.
+  let other = await Channel.new[Int](0)?
+  println(await Task.zip(Channel.select([zero, other]), after(other, 1, 1), after(zero, 2, 1), get(other, 3)))
+  // `try_send` finds one receiver, not two.
+  println(await Task.zip(Channel.select([zero, other]), both(zero, other)))
+  println((await Channel.len(other), await Channel.try_recv(other)))
+  // It gave a message to a `select` that then takes another one. The message
+  // stays, and the channel is full until somebody receives it.
+  println(await Task.zip(Channel.select([zero, other]), offer(other, 7), after(zero, 6, 1)))
+  println((await Channel.len(other), await Task.zip(late([other], 0), offer(other, 8))))
+  println((await Channel.len(other), await Channel.try_recv(other)))
+  Ok(())
+}

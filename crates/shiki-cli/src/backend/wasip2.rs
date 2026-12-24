@@ -6,6 +6,9 @@ use wasmparser::{Parser, Payload};
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
 use wit_parser::Resolve;
 
+#[path = "wasip2/library.rs"]
+pub mod library;
+
 #[derive(Default)]
 pub(super) struct Services {
     proxy: bool,
@@ -109,33 +112,29 @@ impl Services {
         .unwrap();
         source.push_str(include_str!("wasip2/http.wat"));
         source.push_str(include_str!("wasip2/sockets.wat"));
+        // `shiki_io_step` and its neighbours serve every kind of operation.
+        // Without the arms of the others, a component imports no more than
+        // its own services need.
+        for (kind, used) in [
+            ("http", self.http),
+            ("body", self.http || self.proxy),
+            ("tcp", self.tcp),
+            ("dns", self.dns),
+            ("udp", self.udp),
+        ] {
+            if !used {
+                source = source
+                    .replace(&format!(";; Begin {kind}\n"), "(;\n")
+                    .replace(&format!(";; End {kind}\n"), ";)\n");
+            }
+        }
         if self.proxy && self.udp {
             source = source.replace(";; Release request-scoped sockets", "call $udp-cleanup");
         }
         // Adapters cannot have data segments. Materialize the validated
         // records in scratch. Only integer constants enter the WAT source.
-        let records = &network.records;
-        writeln!(
-            source,
-            "(func $policy (result i32) (local $p i32) i32.const {} call $space local.set $p",
-            records.len() + 8
-        )
-        .unwrap();
-        for (i, chunk) in records.as_chunks::<8>().0.iter().enumerate() {
-            let word = i64::from_le_bytes(*chunk);
-            writeln!(
-                source,
-                "local.get $p i64.const {word} i64.store offset={}",
-                i * 8
-            )
-            .unwrap();
-        }
-        writeln!(
-            source,
-            "local.get $p i64.const 0 i64.store offset={} local.get $p))",
-            records.len()
-        )
-        .unwrap();
+        source.push_str(&library::records(&network.records));
+        source.push(')');
         wat::parse_str(source).map_err(io::Error::other)
     }
 }

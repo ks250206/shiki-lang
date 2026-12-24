@@ -3,9 +3,12 @@
 //! its named types, and functions that declare the effect `Unsafe` and panic.
 //! Both frontends check calls against it without knowing about WIT, and
 //! `component.generate` replaces the bodies with import wrappers.
-use super::{Direction, FunctionRow, Item, Problem, Schema};
+use super::{Direction, FunctionRow, Interfaces, Item, Problem, Schema};
 use crate::{imports::parse_imports, lines::line_column};
-use shiki_interpreter::wit_schema::{Body, Named, Spelling, case_name, ident, type_name};
+use shiki_interpreter::wit_schema::{
+    Body, Definition, Named, Spelling, borrowed_name, callee, case_name, ident, resource_function,
+    type_name,
+};
 use shiki_syntax::{Kind as Token, Span};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -13,7 +16,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use wit_parser::Type;
+use wit_parser::{Type, WorldItem};
 
 /// Everything below this name belongs to the contract.
 pub const PREFIX: &str = "wit.";
@@ -35,9 +38,13 @@ pub fn modules(schema: &Schema) -> Result<BTreeMap<Item, String>, super::wit_sch
     Ok(modules)
 }
 
+/// The typed imports. Functions of `wasi:*` supply standard operations.
 pub fn rows(schema: &Schema) -> impl Iterator<Item = &FunctionRow> {
     let functions = schema.functions.iter();
-    functions.filter(|f| f.key.direction == Direction::Import)
+    functions.filter(|f| {
+        f.key.direction == Direction::Import
+            && !matches!(&f.key.item, Item::Interface(id) if is_wasi(id))
+    })
 }
 
 /// The Core module name of an import. The Canonical ABI reserves `$root` for
@@ -49,8 +56,54 @@ pub fn core_module(item: &Item) -> &str {
     }
 }
 
-fn is_wasi(interface: &str) -> bool {
+/// The resolved package decides, so no alias or `include` hides an interface.
+pub fn is_wasi(interface: &str) -> bool {
     interface.starts_with("wasi:")
+}
+
+/// The `wasi:*` interfaces that the world imports, also those that only
+/// supply the types of another one.
+pub fn wasi(schema: &Schema) -> Result<Interfaces, Vec<Problem>> {
+    let (resolve, world) = schema.original();
+    let mut out = Interfaces::new();
+    let mut problems = Vec::new();
+    for item in resolve.worlds[world].imports.values() {
+        let WorldItem::Interface { id, span, .. } = item else {
+            continue;
+        };
+        let interface = &resolve.interfaces[*id];
+        let (Some(package), Some(name)) = (interface.package, &interface.name) else {
+            continue;
+        };
+        let package = &resolve.packages[package].name;
+        if package.namespace != "wasi" {
+            continue;
+        }
+        let supported = package
+            .version
+            .as_ref()
+            .is_some_and(|v| (v.major, v.minor) == (0, 2) && v.pre.is_empty());
+        if let Some(version) = package.version.as_ref().filter(|_| supported) {
+            let versions = out.entry(format!("wasi:{}/{name}", package.name));
+            versions.or_default().insert(version.to_string());
+        } else {
+            // The import itself can lack a position. The interface has one.
+            let span = [*span, interface.span].into_iter().find(|s| s.is_known());
+            let location = span.map(|span| resolve.render_location(span));
+            problems.push(Problem::wit(
+                location,
+                format!(
+                    "unsupported WIT import {}: a library can only import wasi:*@0.2.x",
+                    resolve.id_of(*id).unwrap_or_else(|| name.clone())
+                ),
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(out)
+    } else {
+        Err(problems)
+    }
 }
 
 fn primitive(ty: Type) -> Option<&'static str> {
@@ -99,16 +152,10 @@ impl<'a> Search<'a> {
                         continue;
                     }
                     let definition = self.schema.definition(*named);
-                    if let Item::Interface(id) = &definition.owner
-                        && is_wasi(id)
-                    {
-                        return Some(format!(
-                            "{verb} the type '{}' of {id}, which only standard operations can use (#680)",
-                            definition.name
-                        ));
+                    if let Some(reason) = foreign(verb, &definition) {
+                        return Some(reason);
                     }
                     match &definition.body {
-                        Body::Resource => return Some(resource(verb, &definition.name)),
                         Body::Alias(ty) => {
                             stack.push((ty.clone(), verb));
                             continue;
@@ -123,9 +170,8 @@ impl<'a> Search<'a> {
                     }
                     definition.body.parts().into_iter().cloned().collect()
                 }
-                Spelling::Handle(named) => {
-                    return Some(resource(verb, &self.schema.definition(*named).name));
-                }
+                // Its place in the signature is checked by `misplaced`.
+                Spelling::Own(named) | Spelling::Borrow(named) => vec![Spelling::Named(*named)],
                 Spelling::Tuple(items) if !(2..=12).contains(&items.len()) => {
                     return Some(format!(
                         "{verb} a tuple of size {}, and a Shiki tuple has 2 to 12 elements",
@@ -144,12 +190,94 @@ impl<'a> Search<'a> {
     }
 }
 
-fn resource(verb: &str, name: &str) -> String {
-    format!("{verb} the resource '{name}', which cannot cross the boundary yet (#679)")
+/// ADR 0364, section 6. An owner can stand alone or directly inside an option,
+/// a result or a tuple. A borrow can only be a parameter. The result is the
+/// rest of a sentence about a parameter or result of the type `ty`.
+pub fn misplaced(schema: &Schema, ty: &Spelling) -> Option<String> {
+    let mut seen = HashSet::new();
+    // The type, whether it is the parameter itself, and what encloses it.
+    let mut stack = vec![(ty.clone(), true, None)];
+    while let Some((ty, whole, within)) = stack.pop() {
+        let (parts, within) = match &ty {
+            Spelling::Own(named) => {
+                let Some(within) = within else { continue };
+                let name = schema.definition(*named).name;
+                return Some(format!(
+                    "contains an owned '{name}' in a {within}; a resource can only be inside option, result and tuple"
+                ));
+            }
+            Spelling::Borrow(_) if whole => continue,
+            Spelling::Borrow(named) => {
+                let name = schema.definition(*named).name;
+                return Some(format!(
+                    "contains a borrowed '{name}' inside another type; a borrow can only be a parameter"
+                ));
+            }
+            Spelling::Named(named) => {
+                if !seen.insert((*named, whole, within)) {
+                    continue;
+                }
+                let body = schema.definition(*named).body;
+                if let Body::Alias(ty) = body {
+                    stack.push((ty, whole, within));
+                    continue;
+                }
+                let within = match &body {
+                    Body::Record(_) => Some("record"),
+                    _ => Some("variant"),
+                };
+                (body.parts().into_iter().cloned().collect(), within)
+            }
+            Spelling::List(ty) => (vec![(**ty).clone()], Some("list")),
+            ty => (ty.parts().into_iter().cloned().collect::<Vec<_>>(), within),
+        };
+        stack.extend(parts.into_iter().rev().map(|ty| (ty, false, within)));
+    }
+    None
 }
 
-/// Imports that this version cannot call. The world is rejected even if the
-/// program does not use them, so none is ever dropped without a message.
+/// The rest of a sentence about a type that WASI declares.
+fn foreign(verb: &str, definition: &Definition) -> Option<String> {
+    let Item::Interface(id) = &definition.owner else {
+        return None;
+    };
+    is_wasi(id).then(|| {
+        format!(
+            "{verb} the type '{}' of {id}, which only standard operations can use (#680)",
+            definition.name
+        )
+    })
+}
+
+/// The same for the signature of an export, at any depth. The comparison with
+/// the Shiki function reports everything else.
+fn wasi_origin(schema: &Schema, ty: Spelling) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![(ty, "has")];
+    while let Some((ty, verb)) = stack.pop() {
+        let (parts, verb): (Vec<_>, _) = match &ty {
+            Spelling::Named(named) | Spelling::Own(named) | Spelling::Borrow(named) => {
+                if !seen.insert(*named) {
+                    continue;
+                }
+                let definition = schema.definition(*named);
+                if let Some(reason) = foreign(verb, &definition) {
+                    return Some(reason);
+                }
+                let alias = matches!(definition.body, Body::Alias(_));
+                let parts = definition.body.parts().into_iter().cloned().collect();
+                (parts, if alias { verb } else { "contains" })
+            }
+            ty => (ty.parts().into_iter().cloned().collect(), "contains"),
+        };
+        stack.extend(parts.into_iter().rev().map(|ty| (ty, verb)));
+    }
+    None
+}
+
+/// Imports that this version cannot call, and exports with types of WASI. The
+/// world is rejected even if the program does not use an import, so none is
+/// ever dropped without a message.
 pub fn unsupported(schema: &Schema) -> Vec<Problem> {
     let mut problems = Vec::new();
     let mut search = Search::new(schema);
@@ -159,34 +287,42 @@ pub fn unsupported(schema: &Schema) -> Vec<Problem> {
             let message = format!("unsupported WIT {}: {text}", f.key);
             problems.push(Problem::wit(location, message));
         };
-        if matches!(&f.key.item, Item::Interface(id) if is_wasi(id)) {
-            report(
-                &None,
-                "WASI interfaces supply standard operations and are not callable (#680)".into(),
-            );
-            continue;
-        }
-        // The resource itself is reported as a type.
-        if f.resource.is_some() {
-            continue;
-        }
         let (params, result) = schema.spelled(f);
+        let mut obstacle = |ty: &Spelling| search.obstacle(ty).or_else(|| misplaced(schema, ty));
         for (p, ty) in f.params.iter().zip(&params) {
-            if let Some(reason) = search.obstacle(ty) {
+            if let Some(reason) = obstacle(ty) {
                 report(&p.location, format!("parameter '{}' {reason}", p.name));
             }
         }
-        if let Some(reason) = result.and_then(|ty| search.obstacle(&ty)) {
+        if let Some(reason) = result.and_then(|ty| obstacle(&ty)) {
             report(&None, format!("the result {reason}"));
         }
         let own = |name: &str| f.params.iter().any(|p| ident(&p.name) == name);
-        if own(&ident(&f.key.function)) && (own("panic") || declares(schema, &f.key.item, "panic"))
+        let (owner, name) = callee(&f.key.function);
+        if owner.is_none() && own(&name) && (own("panic") || declares(schema, &f.key.item, "panic"))
         {
             report(
                 &None,
                 "a parameter with the name of the function cannot appear beside the name 'panic'"
                     .into(),
             );
+        }
+    }
+    let exports = schema.functions.iter().filter(|f| {
+        f.key.direction == Direction::Export
+            && !matches!(&f.key.item, Item::Interface(id) if is_wasi(id))
+    });
+    for f in exports {
+        let (params, result) = schema.spelled(f);
+        let named = f.params.iter().zip(params);
+        let params = named.map(|(p, ty)| (&p.location, format!("parameter '{}'", p.name), ty));
+        for (location, what, ty) in params.chain(result.map(|ty| (&None, "the result".into(), ty)))
+        {
+            if let Some(reason) = wasi_origin(schema, ty) {
+                let location = location.clone().or_else(|| f.location.clone());
+                let message = format!("unsupported WIT {}: {what} {reason}", f.key);
+                problems.push(Problem::wit(location, message));
+            }
         }
     }
     problems
@@ -291,7 +427,7 @@ fn refinements(root: &Path) -> Result<Option<(Refinements, Declared)>, Vec<Probl
 }
 
 fn declares(schema: &Schema, item: &Item, name: &str) -> bool {
-    rows(schema).any(|f| f.key.item == *item && ident(&f.key.function) == name)
+    rows(schema).any(|f| f.key.item == *item && callee(&f.key.function) == (None, name.into()))
 }
 
 /// The source of each module that has functions or types, by its path. A local
@@ -333,7 +469,7 @@ pub fn sources(
             problems: Vec::new(),
         };
         let declarations = writer.types(&types);
-        let functions = writer.functions();
+        let functions = writer.functions(&types);
         writer.hidden(&types);
         let mut text = format!(
             "// Generated from the WIT world {}. Do not edit.\nmodule {module}\n\n",
@@ -375,6 +511,11 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    fn is_resource(&self, named: Named) -> bool {
+        let origin = self.schema.origin(named);
+        matches!(self.schema.definition(origin).body, Body::Resource)
+    }
+
     /// The declared name of a type, seen from this module.
     fn place(&mut self, named: Named) -> String {
         let definition = self.schema.definition(named);
@@ -429,7 +570,9 @@ impl Writer<'_> {
                 let items = items.iter().map(|ty| self.ty(ty)).collect::<Vec<_>>();
                 format!("({})", items.join(", "))
             }
-            Spelling::Handle(_) | Spelling::Unsupported => {
+            Spelling::Own(named) => self.place(*named),
+            Spelling::Borrow(named) => self.place(*named) + "Ref",
+            Spelling::Unsupported => {
                 unreachable!("an obstacle has no declaration")
             }
         }
@@ -441,6 +584,24 @@ impl Writer<'_> {
             let definition = self.schema.definition(*named);
             let name = type_name(&definition.name);
             let origin = self.schema.origin(*named);
+            // A resource has no value that a refinement could check.
+            if self.is_resource(*named) {
+                let reference = borrowed_name(&definition.name);
+                if origin == *named {
+                    self.builtins.insert("U32");
+                    writeln!(out, "pub struct {reference} {{ cell: U32 }}").unwrap();
+                    writeln!(
+                        out,
+                        "pub affine struct {name} {{ pub handle: {reference} }}"
+                    )
+                    .unwrap();
+                } else {
+                    let place = self.place(origin);
+                    writeln!(out, "pub type {reference} = {place}Ref").unwrap();
+                    writeln!(out, "pub type {name} = {place}").unwrap();
+                }
+                continue;
+            }
             if let Some((refined, _)) = self.refinement(origin) {
                 self.imports.insert(REFINED.into(), ALIAS.into());
                 writeln!(out, "pub type {name} = {ALIAS}.{refined}").unwrap();
@@ -471,7 +632,7 @@ impl Writer<'_> {
                 Body::Enum(cases) | Body::Flags(cases) => {
                     ("enum", cases.iter().map(|c| case_name(c)).collect())
                 }
-                Body::Resource => unreachable!("an obstacle has no declaration"),
+                Body::Resource => unreachable!("declared above"),
             };
             writeln!(out, "pub {keyword} {name} {{").unwrap();
             for member in members {
@@ -482,31 +643,70 @@ impl Writer<'_> {
         out
     }
 
-    fn functions(&mut self) -> String {
+    fn functions(&mut self, types: &[Named]) -> String {
         let (schema, item) = (self.schema, self.item);
         let mut out = String::new();
+        let mut methods = BTreeMap::<String, String>::new();
+        let panics = !declares(schema, item, "panic");
         for f in rows(schema).filter(|f| f.key.item == *item) {
-            let (params, result) = schema.spelled(f);
-            let name = ident(&f.key.function);
-            let names = f.params.iter().map(|p| ident(&p.name));
-            let names = names.collect::<Vec<_>>();
+            let (mut params, result) = schema.spelled(f);
+            let (owner, name) = callee(&f.key.function);
+            let mut names = f.params.iter().map(|p| ident(&p.name)).collect::<Vec<_>>();
+            if owner.is_some() {
+                // The receiver.
+                names.remove(0);
+                params.remove(0);
+            }
             // The body has the type of every result, and is never executed.
             // The WIT can hide the name that it needs.
             let hidden = |name: &str| names.iter().any(|n| n == name);
-            let body = if !hidden("panic") && !declares(schema, item, "panic") {
+            let receiver = owner.as_ref().map_or("", |_| "self.");
+            let body = if panics && !hidden("panic") {
                 "panic(\"import\")".into()
             } else {
-                format!("{name}({})", names.join(", "))
+                format!("{receiver}{name}({})", names.join(", "))
             };
-            let params = names.iter().zip(&params);
-            let params = params
-                .map(|(name, ty)| format!("{name}: {}", self.ty(ty)))
+            let mut params = names
+                .iter()
+                .zip(&params)
+                .map(|(name, ty)| {
+                    let local = matches!(self.schema.unaliased(ty), Spelling::Borrow(_));
+                    let local = if local { "local " } else { "" };
+                    format!("{local}{name}: {}", self.ty(ty))
+                })
                 .collect::<Vec<_>>();
+            if owner.is_some() {
+                params.insert(0, "local self: Self".into());
+            }
             let result = result.map_or("Unit".into(), |ty| self.ty(&ty));
+            let text = format!(
+                "pub fn {name}({}) -> {result} effects {{ Unsafe }} {{ {body} }}\n",
+                params.join(", ")
+            );
+            match owner {
+                Some(owner) => *methods.entry(owner).or_default() += &format!("  {text}"),
+                None => out.push_str(&text),
+            }
+        }
+        for named in types {
+            let definition = self.schema.definition(*named);
+            if !matches!(definition.body, Body::Resource) {
+                continue;
+            }
+            let reference = borrowed_name(&definition.name);
+            if let Some(methods) = methods.remove(&reference) {
+                write!(out, "impl {reference} {{\n{methods}}}\n").unwrap();
+            }
+            let name = resource_function(&definition.name, "drop");
+            let body = if panics {
+                "panic(\"import\")".into()
+            } else {
+                format!("{name}(b)")
+            };
             writeln!(
                 out,
-                "pub fn {name}({}) -> {result} effects {{ Unsafe }} {{ {body} }}",
-                params.join(", ")
+                "pub fn {name}(b: {}) -> Unit effects {{ Unsafe }} {{ {body} }}",
+                type_name(&definition.name)
             )
             .unwrap();
         }
@@ -564,8 +764,17 @@ fn missing(
     sources: &BTreeMap<String, String>,
     module: &str,
 ) -> String {
-    if module.starts_with("wit.wasi.") {
-        return "WASI interfaces are not callable modules; use a standard operation such as Clock or Random (#680)".into();
+    if let Some(name) = module.strip_prefix("wit.wasi.") {
+        let operation = match name.split('.').next().unwrap_or(name) {
+            "clocks" => "Clock.now_millis or Clock.monotonic_nanos",
+            "random" => "Random.bytes or Uuid.v4",
+            "http" => "Http.get, Http.post or Http.request",
+            "filesystem" | "io" => "Fs.read_text or Fs.write_text",
+            _ => "Clock.now_millis or Random.bytes",
+        };
+        return format!(
+            "WASI interfaces are not callable modules; use a standard operation such as {operation}"
+        );
     }
     if let Some((item, _)) = modules.iter().find(|(_, name)| *name == module) {
         return format!(

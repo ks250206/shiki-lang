@@ -1,0 +1,17 @@
+import std.bytes
+import std.email
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println((email.is_valid_address("\"Doe, J.\" <j@example.com>"), email.is_valid_address("a@b.com\r\nBcc: c@d.com")))
+  let from = email.address("山田 太郎", "taro@example.jp")?
+  let to = email.validate_address("Bob <bob@example.com>")?
+  let file = email.attachment("報告書.csv", "text/csv; charset=utf-8", bytes.utf8("a,b\n1,2\n")?)?
+  let m = email.message(from, [to], "【重要】件名").with_text("こんにちは\n.dot\n").with_html("<p>Hi</p>").with_attachment(file).with_date(email.format_date(1797132105, 540)?).with_message_id("<p1@example.jp>")
+  let raw = email.format_message(m)?
+  let p = email.parse_message(raw)?
+  println((p.subject, p.text, p.html, p.attachments[0].filename, p.from.unwrap().to_string()))
+  println(email.decode_header("=?iso-2022-jp?B?GyRCRnxLXDhsGyhC?= =?ISO-8859-1?Q?Andr=E9?="))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

@@ -1,0 +1,147 @@
+import std.csv as csv
+
+@serde(rename_all = "camelCase")
+struct Meta {
+  @serde(rename = "site-id") site_id: String,
+  batch: Int,
+}
+
+@serde(rename_all = "snake_case", unit = "string")
+enum Kind {
+  Voltage,
+  @serde(rename = "temp_c") Temperature,
+}
+
+@serde(tag = "type", rename_all = "snake_case")
+enum Event {
+  Ping,
+  Recorded(Meta),
+}
+
+@serde(tag = "k", content = "v")
+enum Adj { Empty, One(Int), Two(Int, String) }
+
+@serde(untagged, unit = "string")
+enum AnyVal { NoneTag, I(Int), S(String) }
+
+struct Patch {
+  name: Option[Option[String]],
+  age: Option[Int],
+}
+
+@serde(deny_unknown_fields)
+struct StrictRec { a: Int }
+
+@serde(allow_unknown_fields)
+struct LooseRec { a: Int }
+
+enum Tree { Leaf(Int), Node(Array[Tree]) }
+
+fn level_enc(n: Int) -> String { n.to_string() }
+fn level_dec(s: String) -> Result[Int, String] { s.parse[Int]() }
+fn default_retries() -> Int { 3 }
+
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct Reading {
+  @serde(flatten) meta: Meta,
+  kind: Kind,
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(unit = "°C") temp: Quantity[F64, Kelvin],
+  @serde(default = default_retries) retries: Int,
+  @serde(serialize = level_enc, deserialize = level_dec) level: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(skip) local_id: Int,
+}
+
+fn dec[T: Codec](s: String) -> Result[T, String] { Json.decode(s) }
+fn apply(f: fn(String) -> Result[Meta, String]) -> Result[Meta, String] {
+  f("{\"site-id\":\"fn\",\"batch\":9}")
+}
+
+struct CsvRow {
+  @csv("id/no") id: Int,
+  note: Option[String],
+  val: F64,
+}
+
+fn main() effects { Console } {
+  // Option[Option[T]] (ADR 0205)
+  for s in ["{}", "{\"name\":null}", "{\"name\":\"x\",\"age\":4}"] {
+    let p: Patch = Json.decode(s).unwrap()
+    println((p, Json.encode(p).unwrap()))
+  }
+  // Strict vs lenient & duplicate keys
+  let s1: Result[StrictRec, String] = Json.decode("{\"a\":1,\"b\":2}")
+  let s2: Result[StrictRec, String] = Json.decode_lenient("{\"a\":1,\"b\":2}")
+  let l1: Result[LooseRec, String] = Json.decode("{\"a\":1,\"b\":2}")
+  let dup: Result[LooseRec, String] = Json.decode_lenient("{\"a\":1,\"a\":2}")
+  let dup_ign: Result[LooseRec, String] = Json.decode_lenient("{\"a\":1,\"x\":1,\"x\":2}")
+  println((s1, s2, l1, dup, dup_ign))
+
+  // Flatten, unit, custom, default, skip, skip_if_none
+  let r = Reading {
+    meta: Meta { site_id: "lab-1", batch: 7 },
+    kind: Kind.Temperature,
+    latency: Quantity[F64, Second](0.025),
+    temp: Quantity[F64, Kelvin](298.15),
+    retries: 3,
+    level: 9,
+    note: None,
+    local_id: 0,
+  }
+  let j = Json.encode(r).unwrap()
+  let j_dec: Result[Reading, String] = Json.decode(j)
+  println((j, Json.encode_declared(r), j_dec))
+  println(Json.encode_pretty(r).unwrap())
+
+  // Enums: internal, adjacent, untagged
+  let ev1: Result[Event, String] = Json.decode("{\"type\":\"recorded\",\"site-id\":\"q\",\"batch\":5}")
+  let ev2: Result[Event, String] = Json.decode("{\"type\":\"ping\"}")
+  let adj1: Result[Adj, String] = Json.decode("{\"k\":\"Two\",\"v\":[1,\"ok\"]}")
+  let any1: Result[AnyVal, String] = Json.decode("\"NoneTag\"")
+  println((ev1, ev2, adj1, any1))
+
+  // Generic Codec function value
+  println(apply(dec))
+
+  // Recursive types & exact 128-level recursion limit
+  let mut deep = Tree.Leaf(0)
+  for _ in 0..<127 { deep = Tree.Node([deep]) }
+  println(Json.encode(deep).is_ok())
+  println(Json.encode(Tree.Node([deep])))
+  let mut nested = ""
+  for _ in 0..<135 { nested = nested + "{\"Node\":[[" }
+  let bad_tree: Result[Tree, String] = Json.decode(nested)
+  println(bad_tree)
+
+  // Large numbers & non-finite floats
+  println(Json.encode([Int.MIN, Int.MAX]))
+  let ovf: Result[Array[Int], String] = Json.decode("[9223372036854775808]")
+  let sub: Result[Array[F64], String] = Json.decode("[5e-324,1.7976931348623157e308,-0.0]")
+  println((ovf, sub, Json.encode([0.0 / 0.0])))
+
+  // CSV edge cases: empty vs quoted empty, embedded newlines, BOM, decimal comma, streaming
+  let csv_text = "\u{feff}id/no;note;val\r\n1;;1,25\r\n2;\"a\nb\"\"c\";-0,5\r\n3;\"\";0,0\r\n"
+  let opts = csv.options().with_delimiter(';').with_decimal(',')
+  let rows: Array[CsvRow] = Csv.decode_options(csv_text, opts).unwrap()
+  println(rows)
+  println(Csv.encode_options(rows, opts).unwrap())
+  let mut rd = csv.open_text("id/no,note,val\n1,,2.5\n2,\"\",3.0\n", csv.options()).unwrap()
+  loop {
+    match csv.next_text(rd).unwrap() {
+      None => break,
+      Some((cells, next)) => {
+        let row: CsvRow = Csv.decode_record(rd.header, cells, rd.options).unwrap()
+        println(row)
+        rd = next
+      },
+    }
+  }
+
+  // Size-limit boundaries (16 MiB JSON & CSV)
+  let mut s16 = "a".repeat(65536)
+  for _ in 0..<8 { s16 = s16 + s16 }
+  let bad_json: Result[String, String] = Json.decode("\"" + s16 + "\"")
+  let bad_csv: Result[Array[CsvRow], String] = Csv.decode("id/no,note,val\n1," + s16 + ",1\n")
+  println((bad_json, bad_csv))
+}

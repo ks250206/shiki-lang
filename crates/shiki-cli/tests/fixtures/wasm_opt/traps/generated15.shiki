@@ -1,0 +1,162 @@
+fn small(n: Int, len: Int) -> Int { if len == 0 { 0 } else { (n % len + len) % len } }
+fn f0(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  println((a0.len(), a0))
+  if (2 * n) == 100 && (n - 1) > n {
+    a0 = q
+    let mut a1 = [1, 2]
+    let mut i2 = 0
+    while i2 < a1.len() && i2 < 9 {
+      i2 += 1
+      for i3 in 0..<2 {
+        if a0.len() + a1.len() > 60 { break }
+        let mut a4 = a0
+      }
+    }
+  } else {
+    if (n % 3) != n { return a0 }
+    if n <= (7 * n) {
+      if a0[2] == (n + n) {
+        a0[2] = (n * n)
+      }
+      a0[2] = (n - 0)
+    } else {
+      a0[2] = n
+      if (7 + n) > n { return a0 }
+      if (5 - 0) != q.len() && (n / 7) > q.len() {
+        a0[small((n - n), a0.len())] = (n / 3)
+        a0 = a0.push((7 * n))
+      }
+      println(((-4 - n), q))
+    }
+    for i5 in 1..=4 {
+      if a0.len() + q.len() > 60 { break }
+      for i6 in 0..<7 {
+        if a0.len() + q.len() > 60 { break }
+        a0 = a0.push(3)
+      }
+      defer { println("d1") }
+    }
+  }
+  a0[0] = (0 + n)
+  println((n, s, o))
+  a0
+}
+fn f1(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  a0 = q.push(q[0])
+  a0[small(a0[2], a0.len())] = n
+  let mut a7 = a0
+  a0[1] = n
+  println(((100 - n), a0))
+  println(((n + n), q))
+  println((n, s, o))
+  a0
+}
+fn f2(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  println(((n - n), a0))
+  for i8 in 0..<2 {
+    if a0.len() + a0.len() > 60 { break }
+    let mut x9 = (a0[2] / 7)
+    a0[i8] = (x9 + i8)
+    if (x9 - i8) != (i8 - 100) {
+      a0 = a0.push(q.len())
+    } else {
+      o = o.push(a0)
+      a0 = a0.push(n)
+      let mut i10 = 0
+      while i10 < a0.len() && i10 < 9 {
+        i10 += 1
+        let mut x11 = ((2 * i8) * a0.len())
+      }
+      a0 = a0.push(n)
+    }
+  }
+  a0 = q.push((100 + n))
+  for i12 in 1..=5 {
+    if a0.len() + a0.len() > 60 { break }
+    let mut a13 = a0
+  }
+  a0 = a0.push((n * n))
+  if (-1 + -1) <= (n - n) || (4611686018427387904 + 4611686018427387904) > q[2] { return a0 }
+  println((n, s, o))
+  a0
+}
+fn f3(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  o = o.push(q)
+  if n != n { return a0 }
+  a0[small(0, a0.len())] = -1
+  if (n - n) < a0[small((2 - n), a0.len())] {
+    defer { println("d18") }
+    let mut i14 = 0
+    while i14 < q.len() && i14 < 9 {
+      i14 += 1
+      if (n + i14) == i14 { break }
+      a0 = q.push(3)
+    }
+    let mut a15 = a0
+  } else {
+    a0 = a0.push((n + n))
+    let mut a16 = q
+    a16[2] = n
+  }
+  if (n * n) < q.len() || (n - 4611686018427387904) > n {
+    if n > (0 % 7) {
+      a0[small((100 / 3), a0.len())] = (2 + 7)
+      a0[small((n - 100), a0.len())] = n
+      let mut x17 = 3
+    } else {
+      a0 = q
+      println((n, a0))
+      a0[small(q.len(), a0.len())] = (n / 3)
+      a0[1] = (-1 % (1 + 1 % 5))
+    }
+    let mut a18 = a0
+    a18[small((n * n), a18.len())] = (n * n)
+    a18[small(q[2], a18.len())] = (0 + n)
+  } else {
+    let mut a19 = [1, 2]
+    if (100 + 4611686018427387904) < a19.len() { return a0 }
+    for i20 in 0..<a19.len() {
+      if a0.len() + a19.len() > 60 { break }
+      a0 = a19
+      let mut x21 = 2
+      a0[i20 + 1] = (5 - n)
+    }
+  }
+  let mut i22 = 0
+  while i22 < q.len() && i22 < 9 {
+    i22 += 1
+    if (4611686018427387904 + 100) > (2 + i22) && (i22 - n) > (-1 + 5) { return a0 }
+    for i23 in 0..<7 {
+      if a0.len() + a0.len() > 60 { break }
+      if 0 >= q[i22] {
+        a0 = a0.push((i22 * n))
+      }
+      let mut a24 = a0
+    }
+    a0 = a0.push(n)
+    println(((i22 + i22), q))
+  }
+  println((n, s, o))
+  a0
+}
+fn main() effects { Console } {
+  let mut q = [3, 1, 2]
+  println(f0([], 6))
+  println(f1(q, 5))
+  println(f2(q, 8))
+  println(f3([], 4))
+  println(f0(q, 3))
+  println(f1(q, 4))
+}

@@ -296,7 +296,8 @@ pub fn compile(
     let parallel_prelude =
         sources.len() == 2 && sources[1].1 == shiki_interpreter::ir::prelude::PARALLEL;
     let numeric_package = target == "wasm"
-        && (sources.iter().any(|(p, _)| p == "<complex>")
+        && (differentiates(sources)
+            || sources.iter().any(|(p, _)| p == "<complex>")
             || modules
                 .iter()
                 .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy")));
@@ -525,6 +526,10 @@ pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
 
 pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     use std::{io::Write, process::Stdio};
+    // A package holds the original text, whose `dbg!` the emitter expands.
+    if crate::NO_DBG.get() == Some(&true) && command.get_args().any(|arg| arg == "--package") {
+        command.arg("--no-dbg");
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -543,7 +548,8 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
 }
 
 /// What `refuse` in compiler/main.shiki wrote. The place is in the snapshot,
-/// and the code must survive: SHK-B006 is final, SHK-B001 is not.
+/// and the code must survive: SHK-B006 and WIT resource checks (SHK-E001,
+/// SHK-T011, SHK-T013, SHK-T016) are final, SHK-B001 is not.
 fn emitter_error(stderr: &str) -> Option<Diagnostic> {
     let (position, rest) = stderr.split_once(": error[")?;
     let (code, message) = rest.split_once("]: ")?;
@@ -612,6 +618,19 @@ fn emitter_failures_keep_their_position() {
         end: 14,
     };
     assert_eq!((d.code, d.span, &*d.message), ("SHK-B006", at, "no tensor"));
+    let d2 = emitter_error("0:1:4: error[SHK-T016]: no borrow\n").unwrap();
+    assert_eq!(
+        (d2.code, d2.span, &*d2.message),
+        (
+            "SHK-T016",
+            Span {
+                file: 0,
+                start: 1,
+                end: 4,
+            },
+            "no borrow",
+        )
+    );
     for text in [
         "",
         "stack overflow in emitter",
@@ -622,7 +641,6 @@ fn emitter_failures_keep_their_position() {
         assert!(emitter_error(text).is_none(), "{text}");
     }
 }
-
 /// Const-generic shape witnesses require the Shiki monomorphizer. Pass a
 /// closed package, never paths which the emitter would have to reopen.
 pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible<Vec<u8>> {
@@ -633,6 +651,78 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     let hex = emit_package(command, &snapshot, sources)?;
     let bytes = shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)?;
     wasmgc::renumber_sites(&bytes, |file| source_file(&snapshot, sources, file))
+}
+
+/// Whether a source may take a derivative: a call `.grad(f)` or one of its
+/// siblings with an argument. A function or field of that name is none. Only
+/// the Shiki emitter transforms derivatives (ADR 0370), so another method of
+/// the same shape merely tries it as well.
+pub fn differentiates(sources: &[(String, String)]) -> bool {
+    use shiki_syntax::Kind;
+    const METHODS: [&str; 4] = ["grad", "value_and_grad", "hvp", "second_derivative"];
+    sources.iter().any(|(_, text)| {
+        if !METHODS.iter().any(|m| text.contains(m)) {
+            return false;
+        }
+        let tokens = shiki_syntax::lex_recovering(text).0;
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(text))
+            .collect();
+        words
+            .windows(4)
+            .any(|w| w[0] == "." && METHODS.contains(&w[1]) && w[2] == "(" && w[3] != ")")
+    })
+}
+
+#[test]
+fn only_a_method_call_with_an_argument_may_be_a_derivative() {
+    let differentiates = |text: &str| differentiates(&[("main.shiki".into(), text.into())]);
+    assert!(differentiates("fn main() { println(2.0.grad(f)) }"));
+    assert!(differentiates("fn g(p: Array[F64]) { p\n  .hvp(\n f, p) }"));
+    for other in [
+        "fn grad(x: F64) -> F64 { x }\nfn main() { println(grad(1.0)) }",
+        "struct P { grad: F64 }\nfn f(p: P) -> F64 { p.grad }",
+        "fn f(p: P) -> F64 { p.grad() }",
+        "// x.grad(f)\nfn main() { println(\"x.grad(f)\") }",
+    ] {
+        assert!(!differentiates(other), "{other}");
+    }
+}
+
+#[test]
+fn a_refusal_keeps_its_code_and_place() {
+    let refused = |line: &str, input: &str, sources: &[(&str, &str)]| {
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+            .collect();
+        let d = relocate(emitter_error(line).unwrap(), input, &sources);
+        (d.code, d.span.file, d.span.start, d.span.end, d.message)
+    };
+    let sources = [
+        ("main.shiki", "ab cd"),
+        ("b.shiki", "b"),
+        ("c.shiki", "xyz"),
+    ];
+    // The third module comes second in the input of the emitter.
+    let input = "@\0\0main.shiki\0ab cd\0c\0\0c.shiki\0xyz\0std.nn\0\0std.nn.shiki\0one\ntwo";
+    let refuse = |line| refused(line, input, &sources);
+    assert_eq!(
+        refuse("0:3:5: error[SHK-B001]: no good\n"),
+        ("SHK-B001", 0, 3, 5, "no good".into())
+    );
+    assert_eq!(
+        refuse("1:0:2: error[SHK-T002]: x\n"),
+        ("SHK-T002", 2, 0, 2, "x".into())
+    );
+    assert_eq!(
+        refuse("2:5:6: error[SHK-B001]: x\n"),
+        ("SHK-B001", 0, 0, 0, "x".into())
+    );
+    assert_eq!(refuse("1:900:901: error[SHK-B001]: x\n").1, 2);
+    assert!(emitter_error("0061736d").is_none());
 }
 
 /// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.

@@ -4,7 +4,6 @@ import ast
 import bench
 import core_opt
 import check
-import async_legacy
 import wasmgc
 import infer
 import core_json
@@ -86,14 +85,13 @@ pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: 
   for f in p.functions {
     let id = f.function.signature.name
     if (name == "" && id.text == "main" && f.home == 0) || (name == f.name && f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" })) {
-      let functions = p.functions.iter().map(fn(g: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..g.function }, ..g } }).collect()
-      let program = match core_opt.faulty(lower.reachable(hir.Package { functions, ..p }, f.name), fault == "main-result") {
-        Ok(core) => harness(core, f.decl.file, id.span.start),
-        // Preserve the direct lowering diagnostic for the CLI's prelude retry.
-        Err(d) if f.asynchronous && d.code == "SHK-B001" => async_legacy.specialize(checked, f, fault).map_err(fn(e: resolve.Problem) { if e.code == core_opt.INTERNAL { e } else { d } })?,
-        Err(d) => return Err(d),
-      }
-      return wasmgc.benchmark(core_opt.optimize(program, disabled)?, files, warmup, iterations).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
+      // The benchmark is `main`: a suspending one starts on the executor.
+      let functions = p.functions.iter().map(fn(g: resolve.FnSig) {
+        let name = if g.name == f.name { "main" } else if g.name == "main" || g.name == "@::main" { "#original" } else { g.name }
+        resolve.FnSig { name, function: ast.Function { test: false, ..g.function }, ..g }
+      }).collect()
+      let program = harness(core_opt.faulty(lower.reachable(hir.Package { functions, ..p }, "main"), fault == "main-result")?, f.decl.file, id.span.start)
+      return wasmgc.benchmark(core_opt.optimize(program, disabled)?, files, warmup, iterations, disabled).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
     }
   }
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "missing WASI benchmark " + name))

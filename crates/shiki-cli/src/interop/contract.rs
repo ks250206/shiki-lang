@@ -7,11 +7,17 @@
 //! The result is the row format of [`super::layout`]. A row here belongs to a
 //! pair of a Shiki type and a WIT type, and its members are in Shiki order. A
 //! record can therefore declare its fields in another order than the WIT.
+use super::super::{
+    wasi_policy::Library,
+    wasip2::library::{self, Interfaces},
+};
 use super::{Direction, FunctionRow, Item, Kind, Limits, Schema, TypeRef, slot};
 use crate::lines::line_column;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use shiki_interpreter::wit_schema::{self, case_name, ident, type_name};
+use shiki_interpreter::wit_schema::{
+    self, borrowed_name, callee, case_name, ident, resource_function, type_name,
+};
 use shiki_syntax::{Diagnostic, Span};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -157,6 +163,7 @@ enum Shape<'a> {
     Structural(&'a str, Vec<Ref<'a>>),
     Record {
         public: bool,
+        affine: bool,
         name: &'a str,
         /// Key, visibility and type.
         fields: Vec<(&'a str, bool, Ref<'a>)>,
@@ -185,12 +192,17 @@ struct Declared<'a> {
 
 #[derive(Default)]
 struct Outline<'a> {
+    /// What precedes a name of each module in the names of the compiler.
+    prefixes: HashMap<usize, &'a str>,
     /// The path of every import of the entry module, and the number of the
     /// module if a WIT interface could need it. The entry is not listed.
     imports: Vec<(&'a str, usize)>,
     /// The same for every generated module of the program, whoever imports it.
     stubs: Vec<(&'a str, usize)>,
     functions: Vec<Declared<'a>>,
+    /// The affine structs with a field `handle`, by the module and the name
+    /// that it has there.
+    owners: HashMap<(usize, &'a str), Ref<'a>>,
     /// The types that `wit_types` declares, by name.
     refined: BTreeMap<&'a str, Ref<'a>>,
     types: Vec<Row<'a>>,
@@ -208,7 +220,15 @@ impl<'a> Outline<'a> {
             let mut next = || parts.next();
             match next()? {
                 "import" => out.imports.push((next()?, next()?.parse().ok()?)),
+                "prefix" => {
+                    out.prefixes
+                        .insert(next()?.parse().ok()?, next().unwrap_or(""));
+                }
                 "stub" => out.stubs.push((next()?, next()?.parse().ok()?)),
+                "owner" => {
+                    let key = (next()?.parse().ok()?, next()?);
+                    out.owners.insert(key, Ref::parse(next()?));
+                }
                 "refined" => {
                     out.refined.insert(next()?, Ref::parse(next()?));
                 }
@@ -239,7 +259,7 @@ impl<'a> Outline<'a> {
                 "type" => {
                     let shape = match next()? {
                         "other" => Shape::Other,
-                        "record" => {
+                        kind @ ("record" | "affine") => {
                             let (public, name) = (next()? == "1", next()?);
                             let mut fields = Vec::new();
                             while let Some(key) = next() {
@@ -247,6 +267,7 @@ impl<'a> Outline<'a> {
                             }
                             Shape::Record {
                                 public,
+                                affine: kind == "affine",
                                 name,
                                 fields,
                             }
@@ -283,7 +304,7 @@ impl<'a> Outline<'a> {
             .functions
             .iter()
             .all(|f| known(&f.result) && f.params.iter().all(|p| known(&p.1)))
-            && out.refined.values().all(known)
+            && out.owners.values().chain(out.refined.values()).all(known)
             && out.types.iter().all(|t| match &t.shape {
                 Shape::Structural(_, parts) => parts.iter().all(known),
                 Shape::Record { fields, .. } => fields.iter().all(|f| known(&f.2)),
@@ -291,6 +312,28 @@ impl<'a> Outline<'a> {
                 Shape::Other => true,
             });
         complete.then_some(out)
+    }
+
+    /// The type of the field `handle` of an owner with the form that ADR 0364
+    /// demands. Its name is the name of the owner with `Ref`.
+    fn reference(&self, owner: Ref<'a>) -> Option<Ref<'a>> {
+        let record = |ty: Ref<'a>| match ty {
+            Ref::Id(id) => match &self.types[id].shape {
+                Shape::Record {
+                    affine,
+                    name,
+                    fields,
+                    ..
+                } => Some((*affine, *name, fields.as_slice())),
+                _ => None,
+            },
+            Ref::Atom(_) => None,
+        };
+        let (true, name, [("handle", true, ty)]) = record(owner)? else {
+            return None;
+        };
+        let (affine, reference, _) = record(*ty)?;
+        (!affine && reference.strip_suffix("Ref") == Some(name)).then_some(*ty)
     }
 
     fn show(&self, ty: Ref<'a>) -> &'a str {
@@ -314,11 +357,20 @@ pub struct Contract {
     refinements: Option<imports::Refinements>,
     /// Every WIT file that was read, without symbolic links.
     inputs: Vec<PathBuf>,
+    /// The `wasi:*` imports of the world. They supply standard operations.
+    wasi: Interfaces,
+    policy: Library,
 }
 
 impl Contract {
-    /// `packages` is the directory of the program's root modules.
-    pub fn open(path: &str, world: Option<&str>, packages: &Path) -> Result<Self, Vec<Problem>> {
+    /// `packages` is the directory of the program's root modules. `policy` is
+    /// the value of `--policy`, which the component embeds.
+    pub fn open(
+        path: &str,
+        world: Option<&str>,
+        packages: &Path,
+        policy: Option<&str>,
+    ) -> Result<Self, Vec<Problem>> {
         let resolved = |e: wit_schema::Error| {
             let code = if e.io { "SHK-B002" } else { "SHK-B001" };
             let problems = e.problems.into_iter().map(|p| Problem {
@@ -332,6 +384,23 @@ impl Contract {
         if !problems.is_empty() {
             return Err(problems);
         }
+        let wasi = imports::wasi(&schema)?;
+        let policy = match policy {
+            None => Library::default(),
+            Some(_) if wasi.is_empty() => {
+                let message = format!(
+                    "--policy needs a WIT world that imports wasi:*, and '{}' imports none",
+                    schema.world
+                );
+                return Err(vec![Problem::wit(None, message)]);
+            }
+            Some(path) => Library::load(path).map_err(|message| {
+                vec![Problem {
+                    code: "SHK-I005",
+                    ..Problem::wit(Some(path.to_owned()), message)
+                }]
+            })?,
+        };
         let modules = schema.modules(Direction::Export).map_err(resolved)?;
         let imported = imports::modules(&schema).map_err(resolved)?;
         let (sources, refinements) = imports::sources(&schema, &imported, packages)?;
@@ -354,6 +423,8 @@ impl Contract {
             sources,
             refinements,
             inputs,
+            wasi,
+            policy,
         })
     }
 
@@ -406,8 +477,10 @@ impl Contract {
         }
         let mut linker = Linker {
             schema,
+            wasi: &self.wasi,
             outline: &outline,
             named: HashMap::new(),
+            resources: Vec::new(),
             done: HashMap::new(),
             active: HashSet::new(),
             reported: HashSet::new(),
@@ -418,13 +491,40 @@ impl Contract {
         };
         let mut rows = String::new();
         let mut implemented = HashMap::new();
+        for (id, row) in schema.types.iter().enumerate() {
+            let (Kind::Resource, Some(name)) = (&row.kind, &row.name) else {
+                continue;
+            };
+            let module = match name.direction {
+                Direction::Import => self.imported.get(&name.owner).and_then(|path| {
+                    let found = outline.stubs.iter().find(|(stub, _)| stub == path)?;
+                    Some(found.1)
+                }),
+                Direction::Export => homes.get(&name.owner).map(|home| home.0),
+            };
+            // Another name of the same resource has a row of its own.
+            let used = schema.types.iter().any(|t| {
+                matches!(t.kind, Kind::Own(TypeRef::Id(r)) | Kind::Borrow(TypeRef::Id(r)) if r == id)
+            });
+            let Some(module) = module.filter(|_| used) else {
+                continue;
+            };
+            let drop = resource_function(&name.name, "drop");
+            let found = functions.get(&(module, drop.as_str())).copied();
+            implemented.insert((module, drop), ());
+            linker.resource(id, module, found);
+            problems.extend(linker.problems.drain(..).map(|m| match found {
+                Some(f) => Problem::shiki(f.span, m),
+                None => Problem::wit(row.location.clone(), m),
+            }));
+        }
         // Every import of a module that the program uses, in the order of the WIT.
         for row in self.functions(Direction::Import) {
             let module = &self.imported[&row.key.item];
             let Some((_, module)) = outline.stubs.iter().find(|(path, _)| path == module) else {
                 continue;
             };
-            let name = ident(&row.key.function);
+            let name = shiki_name(&row.key.function);
             let Some(f) = functions.get(&(*module, name.as_str())) else {
                 return Err(vec![Problem::wit(None, MALFORMED.into())]);
             };
@@ -441,7 +541,7 @@ impl Contract {
             let Some((module, shown)) = homes.get(&row.key.item) else {
                 continue;
             };
-            let name = ident(&row.key.function);
+            let name = shiki_name(&row.key.function);
             if row.key.item == Item::World && reserved(&row.key.function) {
                 problems.push(Problem::wit(
                     row.location.clone(),
@@ -456,8 +556,12 @@ impl Contract {
                 problems.push(Problem::wit(
                     row.location.clone(),
                     format!(
-                        "no Shiki function implements the WIT {}; expected 'pub fn {name}' in {shown}",
-                        row.key
+                        "no Shiki function implements the WIT {}; expected 'pub fn {}' in {shown}",
+                        row.key,
+                        match name.split_once('.') {
+                            Some((owner, name)) => format!("{name}' in 'impl {owner}"),
+                            None => name.clone(),
+                        }
                     ),
                 ));
                 continue;
@@ -468,7 +572,17 @@ impl Contract {
         }
         for (item, (module, shown)) in &homes {
             for f in outline.functions.iter().filter(|f| f.module == *module) {
-                if f.public && !implemented.contains_key(&(*module, f.name.to_owned())) {
+                // Only the methods of an exported resource belong to the WIT.
+                let foreign = f.name.split_once('.').is_some_and(|(owner, _)| {
+                    !schema.types.iter().any(|t| {
+                        matches!((&t.kind, &t.name), (Kind::Resource, Some(n))
+                            if n.direction == Direction::Export
+                                && n.owner == *item
+                                && borrowed_name(&n.name) == owner)
+                    })
+                });
+                if f.public && !foreign && !implemented.contains_key(&(*module, f.name.to_owned()))
+                {
                     let place = match item {
                         Item::World => format!("WIT world '{}'", schema.world),
                         _ => format!("WIT interface '{item}'"),
@@ -498,6 +612,21 @@ impl Contract {
         }
         // The first line selects WIT-first linking in `component.bind`.
         let mut text = String::from("wit\n");
+        // Its second line is the policy. The compiler checks each standard
+        // operation against the interfaces.
+        if !self.wasi.is_empty() {
+            let interfaces = self.wasi.keys().map(String::as_str).collect::<Vec<_>>();
+            writeln!(
+                text,
+                "wasi {} {}",
+                self.policy.settings(),
+                interfaces.join(" ")
+            )
+            .unwrap();
+        }
+        for resource in linker.resources {
+            text.push_str(&resource.row);
+        }
         for row in linker.rows {
             text.push_str(&row);
             text.push('\n');
@@ -610,8 +739,38 @@ impl Contract {
     /// Encode, validate and write the component. The result is the text for
     /// standard output.
     pub fn publish(&self, out: &str, hex: &str, json: bool) -> Result<String, Vec<Problem>> {
-        self.write(out, hex, json)
-            .map_err(|e| vec![Problem::output(&e)])
+        let output = |e| vec![Problem::output(&e)];
+        let core = super::super::decode_hex(hex).map_err(output)?;
+        let adapter = library::adapter(&core, &self.schema, &self.wasi, &self.policy)
+            .map_err(|message| vec![Problem::wit(None, message)])?;
+        self.write(out, core, adapter.as_deref(), json)
+            .map_err(output)
+    }
+
+    /// The part of the cache key that the policy decides.
+    fn policy_key(&self) -> [String; 2] {
+        let records = self.policy.records.iter();
+        [
+            self.policy.settings(),
+            records.map(|b| format!("{b:02x}")).collect(),
+        ]
+    }
+
+    /// Only the adapter imports `wasi:*`, and only what the world has.
+    fn check_imports(&self, component: &[u8]) -> io::Result<()> {
+        for name in super::imported(component)? {
+            let (interface, version) = name.split_once('@').unwrap_or((&name, ""));
+            let known = self
+                .wasi
+                .get(interface)
+                .is_some_and(|versions| versions.contains(version));
+            if imports::is_wasi(&name) && !(known && library::supports(interface)) {
+                return Err(io::Error::other(format!(
+                    "the component imports {name}, which the WIT world or the WASI adapter does not have"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The suffix of a WIT file is not enough. `--wit` accepts any name, and a
@@ -627,10 +786,17 @@ impl Contract {
         Ok(())
     }
 
-    fn write(&self, out: &str, hex: &str, json: bool) -> io::Result<String> {
+    fn write(
+        &self,
+        out: &str,
+        core: Vec<u8>,
+        adapter: Option<&[u8]>,
+        json: bool,
+    ) -> io::Result<String> {
         let path = Path::new(out);
         self.check_output(path)?;
-        let (_, component) = super::encode(&self.schema, hex)?;
+        let (_, component) = super::encode(&self.schema, core, adapter)?;
+        self.check_imports(&component)?;
         super::super::publish(path, &component)?;
         Ok(if json {
             format!(
@@ -730,30 +896,46 @@ fn reserved(name: &str) -> bool {
     matches!(name, "memory" | "cabi_realloc") || name.starts_with("cabi_post_")
 }
 
+/// The name of a WIT function in the outline. A method follows its type.
+fn shiki_name(function: &str) -> String {
+    match callee(function) {
+        (Some(owner), name) => format!("{owner}.{name}"),
+        (None, name) => name,
+    }
+}
+
 /// What a world can contain and this version cannot build.
 fn unsupported(schema: &Schema) -> Vec<Problem> {
     let mut problems = imports::unsupported(schema);
-    for row in &schema.types {
-        let (what, issue) = match &row.kind {
-            Kind::Resource => ("resource", "#679"),
-            _ => continue,
+    let functions = schema.functions.iter();
+    for f in functions.filter(|f| f.key.direction == Direction::Export) {
+        let (params, result) = schema.spelled(f);
+        let mut report = |location: &Option<String>, text: String| {
+            let location = location.clone().or_else(|| f.location.clone());
+            let message = format!("unsupported WIT {}: {text}", f.key);
+            problems.push(Problem::wit(location, message));
         };
-        // An alias such as `type a = r` repeats the row of its target.
-        let name = row.name.as_ref().map_or(String::new(), |n| format!(" {n}"));
-        problems.push(Problem::wit(
-            row.location.clone(),
-            format!("unsupported WIT {what}{name} ({issue})"),
-        ));
+        for (p, ty) in f.params.iter().zip(&params) {
+            if let Some(reason) = imports::misplaced(schema, ty) {
+                report(&p.location, format!("parameter '{}' {reason}", p.name));
+            }
+        }
+        if let Some(reason) = result.and_then(|ty| imports::misplaced(schema, &ty)) {
+            report(&None, format!("the result {reason}"));
+        }
     }
-    problems.dedup();
     problems
 }
 
 struct Linker<'a> {
     schema: &'a Schema,
+    wasi: &'a Interfaces,
     outline: &'a Outline<'a>,
     /// One WIT type stands for one Shiki type in the whole build.
     named: HashMap<usize, Ref<'a>>,
+    /// The resources of the program with their WIT types. A handle row refers
+    /// to one by its position.
+    resources: Vec<Resource<'a>>,
     /// The reference to the row of each pair that matches.
     done: HashMap<(Ref<'a>, String), String>,
     /// The pairs that contain the current one. Only a newtype keeps the WIT
@@ -769,6 +951,31 @@ struct Linker<'a> {
     rows: Vec<String>,
     /// Of the current function.
     problems: Vec<String>,
+}
+
+/// A WIT resource and the declarations that stand for it in Shiki.
+struct Resource<'a> {
+    wit: usize,
+    /// The full name that the owner has in its module.
+    expected: String,
+    /// The affine struct. It is missing if the module has none of that name.
+    owner: Option<Ref<'a>>,
+    /// The type of its one field `handle`, if it has the required form.
+    reference: Option<Ref<'a>>,
+    /// The line for `component.bind`.
+    row: String,
+}
+
+/// The WASI interfaces that supply the operations of an effect. Each operation
+/// is checked again with its own interface (`wasi_host.interfaces`).
+fn supplies(effect: &str) -> &'static [&'static str] {
+    match effect {
+        "Clock" => &["wasi:clocks/wall-clock", "wasi:clocks/monotonic-clock"],
+        "Random" => &["wasi:random/random"],
+        "FileSystem" => &["wasi:filesystem/preopens"],
+        "Network" => &["wasi:http/outgoing-handler"],
+        _ => &[],
+    }
 }
 
 /// The most differences in one function. Comparing a failed pair again counts
@@ -800,6 +1007,152 @@ impl<'a> Linker<'a> {
         self.failures >= self.limit
     }
 
+    /// A line that `component.bind` reads: `resource`, whether this component
+    /// defines it, the Core module of its intrinsics, the WIT name, the owner,
+    /// the borrowed type, and the function that ends it or `-`. A row with an
+    /// `own` or a `borrow` names the resource by the number of its line.
+    fn resource(&mut self, id: usize, module: usize, drop: Option<&Declared<'a>>) {
+        let row = &self.schema.types[id];
+        let name = row.name.as_ref().expect("a resource has a name");
+        let export = name.direction == Direction::Export;
+        self.limit = self.failures + MAX_FAILURES;
+        let owner = type_name(&name.name);
+        let outline = self.outline;
+        let prefix = outline.prefixes.get(&module).copied().unwrap_or("");
+        let expected = format!("{prefix}{owner}");
+        let declared = outline.owners.get(&(module, owner.as_str())).copied();
+        let reference = declared.and_then(|ty| outline.reference(ty));
+        let twin = self
+            .resources
+            .iter()
+            .find(|other| other.owner.is_some() && other.owner == declared);
+        if let (Some(ty), Some(twin)) = (declared, twin) {
+            self.problem(format!(
+                "Shiki type {} is already the resource {}; {name} needs a type of its own",
+                outline.show(ty),
+                self.schema.types[twin.wit]
+                    .name
+                    .as_ref()
+                    .expect("a named resource"),
+            ));
+        }
+        if let Some(f) = drop.filter(|_| export) {
+            let at = format!("Shiki function '{}', cleanup of {name}", f.name);
+            let own = match f.params.as_slice() {
+                [(_, ty)] => declared == Some(*ty),
+                _ => false,
+            };
+            if !own || f.result != Ref::Atom("Unit") {
+                self.problem(format!(
+                    "{at}: expected 'fn {}(value: {expected}) -> Unit'",
+                    f.name
+                ));
+            }
+            if f.generic || f.asynchronous || f.effects.contains(&"Async") {
+                self.problem(format!("{at}: a cleanup cannot be generic or async"));
+            }
+            self.effects(&at, f);
+        }
+        let module = imports::core_module(&name.owner);
+        // `handle` refuses every use of a resource without these types.
+        let shown = |ty: Option<Ref<'a>>| ty.map_or("-", |ty| outline.show(ty));
+        let row = format!(
+            "resource {} {}{module} {} {} {} {}\n",
+            u8::from(export),
+            if export { "[export]" } else { "" },
+            name.name,
+            shown(declared),
+            shown(reference),
+            drop.map_or("-", |f| f.key),
+        );
+        self.resources.push(Resource {
+            wit: id,
+            expected,
+            owner: declared,
+            reference,
+            row,
+        });
+    }
+
+    fn effects(&mut self, at: &str, f: &Declared<'a>) {
+        // ADR 0364, section 4. Host effects need a WASI import of the world.
+        // `State` belongs to the values of the component.
+        let mut host = Vec::new();
+        for effect in f.effects.iter().copied() {
+            if ["Async", "Unsafe", "State"].contains(&effect) {
+                continue;
+            }
+            let interfaces = supplies(effect);
+            if interfaces.is_empty() {
+                host.push(effect);
+            } else if !interfaces.iter().any(|i| self.wasi.contains_key(*i)) {
+                self.problem(format!(
+                    "{at}: the effect {effect} needs the WASI interface {}, which the WIT world does not import",
+                    interfaces.join(" or ")
+                ));
+            }
+        }
+        if !host.is_empty() {
+            self.problem(format!(
+                "{at}: an export of this world cannot declare the effects {}",
+                host.join(", ")
+            ));
+        }
+    }
+
+    /// A handle. The Shiki type is the owner with its one field `handle`, or
+    /// the type of that field. Another module can have a type with the same
+    /// name and form, so only the declaration counts.
+    fn handle(&mut self, at: &str, ty: Ref<'a>, wit: TypeRef, id: usize, own: bool) -> String {
+        let (schema, outline) = (self.schema, self.outline);
+        let name = schema.types[id].name.as_ref().expect("a named resource");
+        let Some(k) = self.resources.iter().position(|r| r.wit == id) else {
+            self.problem(format!(
+                "{at}: no module of the program has the resource '{}'",
+                name.name
+            ));
+            return "-".into();
+        };
+        let resource = &self.resources[k];
+        let (declared, reference) = (resource.owner, resource.reference);
+        let expected = match (own, declared, reference) {
+            (true, Some(ty), _) | (false, _, Some(ty)) => outline.show(ty).to_owned(),
+            (true, None, _) => resource.expected.clone(),
+            (false, _, None) => format!("{}Ref", resource.expected),
+        };
+        // An owner with a wrong form has no reference that could match.
+        let malformed = declared.is_some() && reference.is_none();
+        if (own || !malformed) && Some(ty) != if own { declared } else { reference } {
+            self.problem(format!(
+                "{at}: Shiki type {} does not match WIT type {}, which is '{expected}' in Shiki",
+                outline.show(ty),
+                schema.show(wit)
+            ));
+            return "-".into();
+        }
+        if malformed {
+            let owner = type_name(&name.name);
+            self.problem(format!(
+                "{at}: the owner of a resource must be 'pub affine struct {owner} {{ pub handle: {} }}'",
+                borrowed_name(&name.name)
+            ));
+        }
+        if let Ref::Id(id) = ty
+            && let Shape::Record {
+                public: false,
+                name,
+                ..
+            } = &outline.types[id].shape
+        {
+            self.problem(format!(
+                "{at}: Shiki type {name} is private; declare it with 'pub'"
+            ));
+        }
+        self.rows
+            .push(format!("{} {k}", if own { "own" } else { "borrow" }));
+        (self.rows.len() - 1).to_string()
+    }
+
     fn function(&mut self, f: &Declared<'a>, row: &FunctionRow) -> String {
         let at = format!("Shiki function '{}', WIT {}", f.name, row.key);
         self.limit = self.failures + MAX_FAILURES;
@@ -811,23 +1164,13 @@ impl<'a> Linker<'a> {
         if f.generic {
             self.problem(format!("{at}: an export cannot have type parameters"));
         }
-        if f.asynchronous || f.effects.contains(&"Async") {
+        // Stage 2 checks what such an export awaits (`component.qualified`).
+        if self.wasi.is_empty() && (f.asynchronous || f.effects.contains(&"Async")) {
             self.problem(format!(
                 "{at}: an export cannot be async or declare the effect Async, because the world imports no WASI interface"
             ));
         }
-        // ADR 0364, section 4. Host effects need a WASI import of the world.
-        let host = f
-            .effects
-            .iter()
-            .filter(|e| !["Async", "Unsafe"].contains(e));
-        let host = host.copied().collect::<Vec<_>>();
-        if !host.is_empty() {
-            self.problem(format!(
-                "{at}: an export of this world cannot declare the effects {}",
-                host.join(", ")
-            ));
-        }
+        self.effects(&at, f);
         let (values, signature) = self.values(&at, f, row, AbiVariant::GuestExport);
         format!(
             "fn {} {} {} {} {values}\n",
@@ -1038,6 +1381,11 @@ impl<'a> Linker<'a> {
             TypeRef::Id(id) => Some((id, &schema.types[id].kind)),
             TypeRef::Primitive(_) => None,
         };
+        if let Some((_, handle @ (Kind::Own(r) | Kind::Borrow(r)))) = kind
+            && let TypeRef::Id(r) = r
+        {
+            return self.handle(at, ty, wit, *r, matches!(handle, Kind::Own(_)));
+        }
         let area = self.area(wit);
         match (&outline.types[id].shape, kind) {
             (Shape::Record { name, fields, .. }, _)
@@ -1135,6 +1483,7 @@ impl<'a> Linker<'a> {
                 public,
                 name,
                 fields,
+                ..
             } => (*public, *name, fields.as_slice()),
             Shape::Enum { public, name, .. } => (*public, *name, &[][..]),
             _ => return,
@@ -1376,7 +1725,7 @@ impl Failure {
 
 /// The host calls of `compiler/cli.shiki`, in this order:
 ///
-/// * `open WIT WORLD JSON ROOT` gives the names of the modules that can
+/// * `open WIT WORLD JSON ROOT POLICY` gives the names of the modules that can
 ///   implement an interface as one line, then the path and the source of each
 ///   generated module.
 /// * `sources JSON (KEY PATH SOURCE)…` checks the imports of the program and
@@ -1392,9 +1741,10 @@ pub fn service(args: &[&str]) -> Result<String, Failure> {
         )
     };
     match args {
-        ["open", wit, world, json, root] => {
+        ["open", wit, world, json, root, policy] => {
             let world = (!world.is_empty()).then_some(*world);
-            let contract = Contract::open(wit, world, Path::new(root))
+            let policy = (!policy.is_empty()).then_some(*policy);
+            let contract = Contract::open(wit, world, Path::new(root), policy)
                 .map_err(|p| Failure::new(&p, &[], *json == "true"))?;
             let modules = contract.modules().collect::<Vec<_>>().join(" ");
             let mut fields = vec![modules.as_str()];
@@ -1420,8 +1770,14 @@ pub fn service(args: &[&str]) -> Result<String, Failure> {
             })?;
             let mut parts = vec!["library"];
             parts.extend(keyed.iter().flat_map(|(key, source)| [*key, *source]));
+            // The policy is embedded, so another one is another component.
+            let policy = session.contract.policy_key();
+            let mut options = vec!["component"];
+            if !session.contract.wasi.is_empty() {
+                options.extend(policy.iter().map(String::as_str));
+            }
             session.key = crate::incremental::key(&parts).and_then(|source| {
-                crate::incremental::wit_key(&source, session.contract.schema(), &["component"])
+                crate::incremental::wit_key(&source, session.contract.schema(), &options)
             });
             session.cached = session.key.as_deref().and_then(crate::incremental::read);
             if let Some(key) = &session.key {

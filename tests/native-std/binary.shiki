@@ -1,0 +1,19 @@
+import std.binary
+
+@packet
+struct Pair {
+  kind: U8,
+  length: U16Be,
+}
+
+fn main() effects { Console } {
+  let w = binary.writer().write_bytes(Pair { kind: 1, length: 3 }.to_bytes()).unwrap()
+  let w = w.write_u16_be(3).unwrap()
+  let bytes = w.to_bytes()
+  println(bytes)
+  let r = binary.reader(bytes).unwrap()
+  let (raw, r) = r.read_bytes(Pair.byte_len()).unwrap()
+  println(Pair.from_bytes(raw))
+  let (n, _) = r.read_u16_be().unwrap()
+  println(n)
+}

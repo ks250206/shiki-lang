@@ -1,0 +1,17 @@
+// A generator that ends early runs its cleanups.
+generator fn count(n: Int) -> Iterator[Int] {
+  defer {
+    assert n > 0
+  }
+  for i in 0..<n {
+    yield i
+  }
+}
+
+fn main() effects { Console } {
+  println(count(5).take(2).collect())
+  for x in count(9) {
+    if x == 3 { break }
+    println(x)
+  }
+}

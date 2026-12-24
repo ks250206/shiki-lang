@@ -1,0 +1,71 @@
+// Direction C: uses the Rust resource `bucket` and implements `teller`.
+import wit.acme.lab.store
+
+pub struct Outcome { pub value: Int, pub live: U32, pub events: Array[String] }
+
+fn early(n: Int) -> Int effects { Unsafe } {
+  let a = store.bucket_new("a")
+  a.handle.add(n)
+  for i in 0..<5 {
+    let b = store.bucket_new("b")
+    if i == 0 { continue }
+    if n > 1 {
+      return a.handle.add(b.handle.add(1))
+    }
+    break
+  }
+  let mut c = store.bucket_new("c")
+  c = store.bucket_new("d")
+  store.bucket_new("unused")
+  c.handle.add(1)
+}
+
+fn tried(n: Int) -> Result[Int, String] effects { Unsafe } {
+  let a = store.open("first")?
+  let b = store.open(if n > 0 { "second" } else { "" })?
+  Ok(store.close(a) + b.handle.add(n))
+}
+
+fn ordered(n: Int) -> Int effects { Unsafe } {
+  let a = store.bucket_new("a")
+  defer {
+    let _ = a.handle.add(100)
+  }
+  let b = store.bucket_new("b")
+  defer {
+    let _ = b.handle.add(a.handle.add(n))
+  }
+  store.bucket_new("c")
+  n
+}
+
+fn moved(n: Int) -> Int effects { Unsafe } {
+  let a = store.bucket_new("炉🌙")
+  let b = store.bucket_new("b")
+  a.handle.add(n)
+  b.handle.add(2 * n)
+  let c = store.bucket_merge(a, b.handle)
+  store.bucket_drop(b)
+  if c.handle.name() == "炉🌙" { c.handle.add(1) } else { -1 }
+}
+
+fn rounds(n: Int) -> Int effects { Unsafe } {
+  let mut sum = 0
+  for i in 0..<n {
+    let b = store.bucket_new("x")
+    sum += b.handle.add(i)
+  }
+  store.events()
+  sum
+}
+
+pub fn run(name: String, n: Int) -> Outcome effects { Unsafe } {
+  let value = match name {
+    "early" => early(n),
+    "tried" => match tried(n) { Ok(v) => v, Err(e) => -e.len() },
+    "ordered" => ordered(n),
+    "moved" => moved(n),
+    _ => rounds(n),
+  }
+  Outcome { value: value, live: store.live(), events: store.events() }
+}

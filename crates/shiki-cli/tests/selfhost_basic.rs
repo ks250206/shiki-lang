@@ -49,12 +49,16 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "compress",
     "dispatch",
     "priorities",
+    "user_traits",
+    "hash_values",
+    "parse",
+    "halves",
     "normalization",
     "numeric_normalization",
 ];
 
 /// Programs whose first argument selects a case. Every case stops.
-const TRAPS: &[(&str, &str)] = fixtures!["traps", "diverging", "interleaving"];
+const TRAPS: &[(&str, &str)] = fixtures!["traps", "diverging", "interleaving", "copies"];
 
 /// Named arguments are syntax that only the self-hosted frontend knows.
 const NAMED: &str = r#"import std.image as image
@@ -267,7 +271,7 @@ fn traps_report_the_same_message_and_position() {
             same(&format!("{name} {case}"), &native, &expected);
         }
     }
-    assert_eq!(counts, [52, 78, 17]);
+    assert_eq!(counts, [52, 78, 17, 12]);
 }
 
 #[test]
@@ -283,4 +287,118 @@ fn image_functions_take_named_arguments() {
         text(&output.stdout),
         format!("Err(\"invalid image format\")\n{limit}{limit}Ok([2, 2, 2, 5, 5, 5])\n")
     );
+}
+
+/// A failed build leaves the file of an earlier one as it was.
+fn refused(dir: &Path, name: &str, pipeline: &str, fault: &str) -> (Output, String) {
+    let trace = dir.join("refused.trace");
+    let _ = fs::remove_file(&trace);
+    let old = dir.join("refused.exe");
+    fs::write(&old, "old").unwrap();
+    let o = run(Command::new(compiler())
+        .current_dir(dir)
+        .args(["build", name, "--target", "native", "-o", "refused.exe"])
+        .args(["--pipeline", pipeline])
+        .env("SHIKI_NO_CACHE", "1")
+        .env("SHIKI_TEST_CORE_FAULT", fault)
+        .env("SHIKI_PIPELINE_TRACE", &trace));
+    assert_eq!(o.status.code(), Some(1), "{name} {pipeline}: {o:?}");
+    assert_eq!(fs::read(old).unwrap(), b"old", "{name} {pipeline}");
+    (o, fs::read_to_string(trace).unwrap_or_default())
+}
+
+/// The interpreter could be wrong too, so state the place itself.
+#[test]
+fn traps_in_copied_bodies_name_the_place_in_the_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (name, source) = TRAPS[3];
+    fs::write(dir.join("copies.shiki"), source).unwrap();
+    let exe = build(dir, name);
+    for case in 0..12 {
+        let marker = format!("({} + 100 / ", case % 6);
+        let marker = if source.contains(&marker) {
+            marker
+        } else {
+            format!("[{} + 100 / ", case % 6)
+        };
+        assert_eq!(source.matches(&marker).count(), 1, "{marker}");
+        let at = source.find(&marker).unwrap() + marker.find("100").unwrap();
+        let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line = source[..at].matches('\n').count() + 1;
+        let column = source[start..at].chars().count() + 1;
+        let native = run(Command::new(&exe).current_dir(dir).arg(case.to_string()));
+        let place = format!("copies.shiki:{line}:{column}: ");
+        assert!(
+            text(&native.stderr).starts_with(&place),
+            "{case}: expected {place}, found {}",
+            text(&native.stderr)
+        );
+    }
+}
+
+/// A native build copies blanket impls before the parser reports an error.
+#[test]
+fn a_blanket_impl_without_a_bound_is_a_syntax_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for bound in ["", " ", " +", " A +", " + A"] {
+        let head = format!("impl[T:{bound}] B for T");
+        let source = format!(
+            "trait A {{ fn a(self: Self) -> Int }}\ntrait B {{ fn b(self: Self) -> Int }}\n{head} {{ fn b(self: Self) -> Int {{ 1 }} }}\nimpl A for Int {{ fn a(self: Self) -> Int {{ self }} }}\nfn main() effects {{ Console }} {{ println(1.b()) }}\n"
+        );
+        fs::write(dir.join("bound.shiki"), source).unwrap();
+        for pipeline in ["core", "auto"] {
+            let (o, _) = refused(dir, "bound.shiki", pipeline, "");
+            let found = text(&o.stderr);
+            assert!(
+                found.starts_with("bound.shiki:3:") && found.contains("error[SHK-P"),
+                "{head} {pipeline}: {found}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_refusal_keeps_the_earlier_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("wide.shiki"),
+        "fn main() effects { Console } {\n  let x: I128 = 5i128\n  println(x)\n}\n",
+    )
+    .unwrap();
+    for pipeline in ["core", "auto"] {
+        let (o, trace) = refused(dir, "wide.shiki", pipeline, "");
+        let found = text(&o.stderr);
+        assert!(
+            found.starts_with("wide.shiki:2:17: error[SHK-B001]"),
+            "{pipeline}: {found}"
+        );
+        assert!(
+            trace.contains("\"actualRoute\":\"unsupported\""),
+            "{pipeline}: {trace}"
+        );
+    }
+}
+
+/// `parse` needs the prelude, but the first refusal does not say so. Invalid
+/// Core from the second attempt is a bug of the compiler, not a refusal.
+#[test]
+fn a_compiler_bug_in_the_prelude_retry_is_loud() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("retry.shiki"),
+        "fn main() effects { Console } {\n  println(\"42\".parse[Int]())\n}\n",
+    )
+    .unwrap();
+    build(dir, "retry");
+    for pipeline in ["core", "auto"] {
+        let (o, trace) = refused(dir, "retry.shiki", pipeline, "prelude-main-result");
+        let found = text(&o.stderr);
+        assert!(found.contains("error[SHK-B006]"), "{pipeline}: {found}");
+        assert!(!found.contains("SHK-B001"), "{pipeline}: {found}");
+        assert!(!trace.contains("unsupported"), "{pipeline}: {trace}");
+    }
 }

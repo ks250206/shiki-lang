@@ -1,0 +1,22 @@
+// std.env, std.fs, std.io, std.process and std.sys on this machine. The
+// policy grants the working directory, one variable and /bin/echo.
+import std.env
+import std.fs
+import std.io
+import std.process
+import std.sys
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Environment, FileSystem, Process } {
+  println((await env.get("SHIKI_ABSENT"), await env.get("HOME")))
+  let out = await Fs.create_writer("lines.txt")?
+  await io.write_line(out, "one")?
+  await io.write_line(out, "二")?
+  await Io.close(out)?
+  println(await Fs.read_text("lines.txt")?)
+  println(await fs.glob("*.txt"))
+  println(await process.run(process.command("/bin/echo").with_args(["done"]))?.stdout)
+  println(await process.run(process.command("/bin/ls")))
+  let p = await sys.platform()?
+  println((p.os, p.arch, sys.is_unix(p)))
+  Ok(())
+}

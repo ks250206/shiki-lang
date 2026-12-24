@@ -1,0 +1,30 @@
+struct Written { latency: Quantity[F64, Second], temp: Quantity[F64, Kelvin] }
+struct Reading {
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(unit = "°C") temp: Quantity[F64, Kelvin],
+}
+
+// Wasm cannot print a quantity, so print its text.
+fn show[T: Codec](row: Result[Array[T], String]) effects { Console } {
+  match row {
+    Ok(rows) => println((Json.encode(rows), Json.encode_declared(rows))),
+    Err(message) => println(message),
+  }
+}
+
+fn main() effects { Console } {
+  for cell in ["0.07 s", "70 ms", "\u{2003}1e3\u{a0}µs\u{3000}", "2 kilo[s]", "2 \u{212a}ilo[s]", "3 MILLI[s]", "7 mega[parsec]", "7 K\u{130}lo[s]", "4", "4 parsec-ish", "x s", "1 m", "1e999 s"] {
+    let reading: Result[Array[Written], String] = Csv.decode("latency,temp\n" + cell + ",25 °C\n")
+    show(reading)
+  }
+  for text in ["{\"latency\":25,\"temp\":1.15}", "{\"latency\":0.57,\"temp\":-300}"] {
+    let reading: Result[Array[Reading], String] = Json.decode("[" + text + "]")
+    show(reading)
+  }
+  for text in ["{\"latency\":{\"value\":0.57,\"unit\":\"s\"},\"temp\":{\"unit\":\" K \",\"value\":300}}", "{\"latency\":\"5 s\",\"temp\":1}", "{\"latency\":{\"value\":1,\"unit\":\"kg\"},\"temp\":1}"] {
+    let written: Result[Array[Written], String] = Json.decode("[" + text + "]")
+    show(written)
+  }
+  let yaml: Result[Array[Reading], String] = Yaml.decode("- {latency: 5, temp: -3.5}\n")
+  show(yaml)
+}

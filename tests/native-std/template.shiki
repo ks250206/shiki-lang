@@ -1,0 +1,12 @@
+import std.serde
+import std.template
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let ctx = serde.parse_json("{\"name\":\"<山>\",\"xs\":[1,2],\"on\":true}")?
+  let page = "{{ name }}:{% for x in xs %}[{{ x }}]{% endfor %}{% if on %}yes{% else %}no{% endif %}"
+  println((template.render_html(page, ctx)?, template.render_text(page, ctx)?))
+  println(template.render_text("{% if on %}", ctx))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

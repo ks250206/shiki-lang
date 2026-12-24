@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let xs = [3, 1]
+  for i in 0..<2 { assert xs[i] == 3 }
+}

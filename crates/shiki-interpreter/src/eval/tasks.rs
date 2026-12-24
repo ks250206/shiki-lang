@@ -239,6 +239,15 @@ impl Vm<'_> {
     }
 
     fn start(&mut self, t: Task) -> Fallible<Value> {
+        let mark = self.opened();
+        let result = self.start_task(t);
+        if result.is_err() {
+            self.abandon(mark);
+        }
+        result
+    }
+
+    fn start_task(&mut self, t: Task) -> Fallible<Value> {
         if self.control.cancelled() {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
@@ -396,6 +405,11 @@ impl Vm<'_> {
                 } else {
                     let schema = self.globals.codecs.get(&callee.span);
                     let result = self.policy.call(&self.control, &callee.text, &args, schema);
+                    if callee.text == "Wit.call"
+                        && let Ok(value) = &result
+                    {
+                        self.open(&args[1], value);
+                    }
                     crate::host::outcome(result, t.span)?
                 }
             }
@@ -420,9 +434,13 @@ impl Vm<'_> {
             // Unlike Task.select it does not consume an extra worker.
             let depth = self.depth;
             let measures = self.measures.len();
-            self.control.groups.push((stop.clone(), 1));
+            let scope = crate::host::Scope::new(stop.clone(), 1);
+            self.control.groups.push(scope.clone());
             let result = self.start(task);
             self.control.groups.pop();
+            if result.is_ok() {
+                scope.leave();
+            }
             self.depth = depth;
             self.measures.truncate(measures);
             let result = match result {
@@ -470,6 +488,7 @@ impl Vm<'_> {
                 if let Ok(value) = &value {
                     discard(signal, value);
                 }
+                deadline.end();
                 Err("timeout".into())
             }
             other => Ok(other?),
@@ -515,8 +534,7 @@ impl Vm<'_> {
         }
         let signals: Vec<bool> = tasks.iter().map(Task::waits_for_signal).collect();
         let stop = Arc::new(OnceLock::new());
-        let mut control = self.control.clone();
-        control.groups.push((stop.clone(), width));
+        let control = self.control.clone();
         let types = self.types;
         let (globals, captures, policy, depth) =
             (self.globals, self.captures, self.policy, self.depth);
@@ -541,6 +559,9 @@ impl Vm<'_> {
             .map(|_| crate::host::child_task_chain(&parent_chain))
             .collect();
         let run = |i: usize, t, out: &mut dyn Write| {
+            let scope = crate::host::Scope::new(stop.clone(), width);
+            let mut control = control.clone();
+            control.groups.push(scope.clone());
             let mut vm = Vm {
                 globals,
                 types,
@@ -552,13 +573,14 @@ impl Vm<'_> {
                 capture_stderr,
                 handlers: handlers.clone(),
                 measures: measures.clone(),
-                control: control.clone(),
+                control,
                 cells: None,
                 widgets: None,
                 out,
                 numeric_cache: Default::default(),
                 constants: Default::default(),
                 resolved: Default::default(),
+                owners: Default::default(),
                 envs: Vec::new(),
                 fuel: None,
                 call_stack: call_stack.clone(),
@@ -568,6 +590,9 @@ impl Vm<'_> {
                 crate::host::with_task_chain(chain, || vm.start(t))
             }))
             .unwrap_or_else(|_| Err(error()));
+            if res.is_ok() {
+                scope.leave();
+            }
             if select {
                 // Publish exactly one winner before cancelling its siblings.
                 if winner

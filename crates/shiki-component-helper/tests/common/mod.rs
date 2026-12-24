@@ -2,7 +2,7 @@
 use shiki_component_helper::{Call, Options, Outcome, Runtime, wasmtime::component::Component};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Output},
     sync::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -88,35 +88,89 @@ fn stage1() -> &'static Path {
 
 /// The output of `shiki build --target`. An unoptimized `shiki` interprets
 /// its component generator and needs most of a minute for that, so the result
-/// is kept for as long as neither the source nor `shiki` changes.
+/// is kept for as long as neither the source, the generator nor `shiki`
+/// changes.
 pub fn build(source: &str, target: &str) -> Vec<u8> {
+    let (built, output) = compile(source, target, None);
+    assert!(built.status.success(), "{built:?}");
+    output
+}
+
+/// A component for the only world of `wit`.
+pub fn component(source: &str, wit: &str) -> Vec<u8> {
+    let (built, output) = compile(source, "component", Some(wit));
+    assert!(built.status.success(), "{built:?}");
+    output
+}
+
+/// What `shiki` says about a program that it refuses.
+pub fn refused(source: &str, wit: &str) -> String {
+    let (built, _) = run_build(tmp(), source, "component", Some(wit));
+    assert!(!built.status.success(), "accepted:\n{source}");
+    String::from_utf8(built.stderr).unwrap()
+}
+
+/// The Core module of the internal stage that makes components, for the rows
+/// and the modules given here.
+pub fn emit_component(layout: &str, modules: &[(&str, &str)]) -> Vec<u8> {
+    use std::{io::Write, process::Stdio};
+    let mut input = format!("{layout}\0");
+    for (path, source) in modules {
+        input += &format!("\0{path}\0\0{source}");
+    }
+    let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
+    let mut child = Command::new(shiki())
+        .arg("run")
+        .arg(driver)
+        .args(["--target", "interpreter", "--stdin", "--", "emit-component"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let hex = out.stdout.trim_ascii();
+    let digits = |pair: &[u8]| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16);
+    hex.chunks(2).map(|pair| digits(pair).unwrap()).collect()
+}
+
+fn compile(source: &str, target: &str, wit: Option<&str>) -> (Output, Vec<u8>) {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let program = std::fs::metadata(shiki()).unwrap();
     let mut hash = DefaultHasher::new();
-    (source, target, program.len(), program.modified().unwrap()).hash(&mut hash);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{:016x}", hash.finish()));
+    (source, target, wit).hash(&mut hash);
+    (program.len(), program.modified().unwrap()).hash(&mut hash);
+    let generator = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler");
+    for file in std::fs::read_dir(generator).unwrap() {
+        let file = file.unwrap();
+        (
+            file.file_name(),
+            file.metadata().unwrap().modified().unwrap(),
+        )
+            .hash(&mut hash);
+    }
+    let dir = tmp().join(format!("{:016x}", hash.finish()));
     let kept = dir.join("out");
     // The threads of one binary build one file at a time, and only once.
     static BUILDING: Mutex<()> = Mutex::new(());
     let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Ok(bytes) = std::fs::read(&kept) {
-        return bytes;
+        let output = Output {
+            status: ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        return (output, bytes);
     }
     std::fs::create_dir_all(&dir).unwrap();
-    // Another test binary may build the same file now.
-    static BUILDS: AtomicU64 = AtomicU64::new(0);
-    let number = BUILDS.fetch_add(1, Ordering::Relaxed);
-    let part = |name: &str| dir.join(format!("{}-{number}-{name}", std::process::id()));
-    let (input, output) = (part("in.shiki"), part("out"));
-    std::fs::write(&input, source).unwrap();
-    let built = Command::new(shiki())
-        .arg("build")
-        .arg(&input)
-        .args(["--target", target, "-o"])
-        .arg(&output)
-        .output()
-        .unwrap();
-    assert!(built.status.success(), "{built:?}");
+    let (built, output) = run_build(&dir, source, target, wit);
+    if !built.status.success() {
+        return (built, Vec::new());
+    }
     let bytes = std::fs::read(&output).unwrap();
     // Windows refuses to replace a file that someone reads. It is complete
     // then, and has the same content.
@@ -124,7 +178,30 @@ pub fn build(source: &str, target: &str) -> Vec<u8> {
         assert!(kept.exists(), "{e}");
         let _ = std::fs::remove_file(output);
     }
-    bytes
+    (built, bytes)
+}
+
+fn tmp() -> &'static Path {
+    Path::new(env!("CARGO_TARGET_TMPDIR"))
+}
+
+/// Runs `shiki build` with files in `dir`. Another thread or test binary may
+/// build the same source there now.
+fn run_build(dir: &Path, source: &str, target: &str, wit: Option<&str>) -> (Output, PathBuf) {
+    static BUILDS: AtomicU64 = AtomicU64::new(0);
+    let number = BUILDS.fetch_add(1, Ordering::Relaxed);
+    let part = |name: &str| dir.join(format!("{}-{number}-{name}", std::process::id()));
+    let (input, output) = (part("in.shiki"), part("out"));
+    std::fs::write(&input, source).unwrap();
+    let mut command = Command::new(shiki());
+    command.arg("build").arg(&input);
+    command.args(["--target", target, "-o"]).arg(&output);
+    if let Some(text) = wit {
+        let path = part("api.wit");
+        std::fs::write(&path, text).unwrap();
+        command.arg("--wit").arg(path);
+    }
+    (command.output().unwrap(), output)
 }
 
 pub const SHAPES: &str = include_str!("../fixtures/shapes.shiki");
@@ -190,8 +267,12 @@ pub fn encode(mut module: Vec<u8>, wit: &str) -> Vec<u8> {
 
 /// The Core module that the Shiki compiler generated.
 pub fn shiki_core() -> Vec<u8> {
-    let component = shapes();
-    for payload in wasmparser::Parser::new(0).parse_all(&component) {
+    core_of(&shapes())
+}
+
+/// The first Core module of a component.
+pub fn core_of(component: &[u8]) -> Vec<u8> {
+    for payload in wasmparser::Parser::new(0).parse_all(component) {
         if let wasmparser::Payload::ModuleSection {
             unchecked_range, ..
         } = payload.unwrap()

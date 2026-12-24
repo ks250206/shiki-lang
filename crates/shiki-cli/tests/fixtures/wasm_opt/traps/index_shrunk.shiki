@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let mut xs = [1, 2, 3, 4]
+  let n = xs.len()
+  for i in 0..<n { println(xs[i])
+    xs = [xs[0], i] }
+}

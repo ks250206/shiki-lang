@@ -1,0 +1,55 @@
+package acme:lab@1.0.0;
+
+// Direction C (#679). Rust implements the resource `bucket`. Shiki imports it
+// and exports `teller`.
+interface store {
+  resource bucket {
+    constructor(name: string);
+    name: func() -> string;
+    add: func(amount: s64) -> s64;
+    // Moves the first bucket through Rust and borrows the second.
+    merge: static func(target: bucket, source: borrow<bucket>) -> bucket;
+  }
+  open: func(name: string) -> result<bucket, string>;
+  // Rust becomes the owner and drops the bucket.
+  close: func(bucket: bucket) -> s64;
+  live: func() -> u32;
+  // What happened since the last call.
+  events: func() -> list<string>;
+}
+
+interface teller {
+  record outcome { value: s64, live: u32, events: list<string> }
+  run: func(name: string, n: s64) -> outcome;
+}
+
+world store-library { export store; }
+world cashier { import store; export teller; }
+
+// Direction D (#679). Shiki implements two resources. Rust imports them and
+// exports `census`.
+interface board {
+  resource log {
+    constructor();
+    lines: func() -> list<string>;
+  }
+  resource counter {
+    // The cleanup of the counter adds a line to the log.
+    constructor(name: string, start: s64, log: borrow<log>);
+    add: func(amount: s64) -> s64;
+    join: static func(target: counter, source: borrow<counter>) -> counter;
+    split: static func(source: counter, at: s64) -> result<tuple<counter, counter>, string>;
+  }
+  total: func(first: borrow<counter>, second: borrow<counter>) -> s64;
+  finish: func(counter: counter) -> s64;
+}
+
+interface census {
+  // The events of one use of every function.
+  tour: func() -> list<string>;
+  // Creates and drops this many counters.
+  churn: func(rounds: u32) -> s64;
+}
+
+world board-library { export board; }
+world visitor { import board; export census; }

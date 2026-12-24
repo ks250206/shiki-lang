@@ -1,0 +1,2 @@
+module a
+pub fn go(n: Int) -> String { dbg!(Json.encode(Map.new().insert("é", [n, 1]))).unwrap() }

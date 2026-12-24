@@ -1,0 +1,19 @@
+// A trap inside a callback unwinds through the derivative. The cleanup then
+// differentiates again and must not see anything of the abandoned tape.
+fn checked(x: F64) -> F64 {
+  let y = x * x * x
+  assert y < 10.0
+  y
+}
+
+fn main() effects { Console } {
+  defer { println(1.0.value_and_grad(checked)) }
+  defer { println(2.0.grad(fn(x: F64) { x.grad(checked).unwrap_or(0.0) })) }
+  println(1.5.grad(checked))
+  println(3.0.grad(fn(x: F64) {
+    defer {
+      let _ = x * x
+    }
+    x * x.grad(checked).unwrap_or(0.0)
+  }))
+}

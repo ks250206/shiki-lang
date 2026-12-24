@@ -1,0 +1,8 @@
+import a
+import b
+fn main() effects { Console } {
+  let m = Map.new().insert("k", 1).insert("j", 0)
+  println(a.go(m.get("k").unwrap()))
+  println([3, 1].iter().map(fn(x: Int) { format("{:04}", x) }).collect().join(","))
+  println(b.div(1, m.get("j").unwrap()))
+}

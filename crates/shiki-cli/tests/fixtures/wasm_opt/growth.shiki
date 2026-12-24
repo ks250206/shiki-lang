@@ -1,0 +1,148 @@
+// Arrays and text that grow in loops (#652). An older value of a growing
+// array is a separate value, whatever the loop does to the newer one.
+struct Point { x: Int, name: String }
+enum Tree { Leaf, Node(Tree, Int, Tree) }
+
+fn ints(n: Int) -> Array[Int] {
+  let mut xs: Array[Int] = []
+  for i in 0..<n { xs = xs.push(i * i % 1009) }
+  xs
+}
+fn kept() -> Array[Array[Int]] {
+  let mut xs: Array[Int] = []
+  let mut old: Array[Array[Int]] = []
+  for i in 0..<9 {
+    if i % 2 == 0 { old = old.push(xs) }
+    xs = xs.push(i)
+    if i % 3 == 0 { xs = xs.push(100 + i) }
+  }
+  old.push(xs)
+}
+fn branches(n: Int) -> (Array[Int], Array[Int]) {
+  let mut a = [1, 2, 3]
+  let mut b = a
+  for i in 0..<n {
+    if i % 5 == 1 { b = a }
+    if i % 2 == 0 { a = a.push(i) } else { b = b.push(-i) }
+    if i % 7 == 6 {
+      let t = a
+      a = b
+      b = t
+    }
+  }
+  (a, b)
+}
+fn sieve(n: Int) -> Int {
+  let mut on = Array.filled(n + 1, true)
+  let mut count = 0
+  for i in 2..=n {
+    if on[i] {
+      count += 1
+      let mut j = i * i
+      while j <= n {
+        on[j] = false
+        j += i
+      }
+    }
+  }
+  count
+}
+fn updates() -> (Array[Int], Array[Int], Array[Int]) {
+  let first = [5, 6, 7, 8]
+  let mut xs = first
+  let mut seen = xs
+  for i in 0..<4 {
+    xs[i] = xs[(i + 1) % 4] * 10
+    if i == 1 { seen = xs }
+  }
+  (first, seen, xs)
+}
+fn points(n: Int) -> Array[Point] {
+  let mut ps: Array[Point] = []
+  for i in 0..<n { ps = ps.push(Point { x: i, name: f"p{i}" }) }
+  ps
+}
+fn floats(n: Int) -> F64 {
+  let mut xs: Array[F64] = []
+  for i in 0..<n { xs = xs.push(i.to_f64() / 4.0) }
+  let mut total = 0.0
+  for x in xs { total += x }
+  total
+}
+fn text(n: Int) -> String {
+  let mut s = ""
+  let mut half = ""
+  for i in 0..<n {
+    s += f"<{i}é>"
+    if i == n / 2 { half = s }
+  }
+  half + "|" + s
+}
+fn nested(rows: Int) -> Array[Array[Int]] {
+  let mut grid: Array[Array[Int]] = []
+  for r in 0..<rows {
+    let mut row: Array[Int] = []
+    for c in 0..<r { row = row.push(r * c) }
+    grid = grid.push(row)
+  }
+  grid
+}
+fn insert(t: Tree, n: Int) -> Tree {
+  match t {
+    Leaf => Tree.Node(Tree.Leaf, n, Tree.Leaf),
+    Node(l, m, r) => if n < m { Tree.Node(insert(l, n), m, r) } else { Tree.Node(l, m, insert(r, n)) },
+  }
+}
+fn walk(t: Tree) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut stack = [t]
+  while stack.len() > 0 {
+    let top = stack[stack.len() - 1]
+    stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+    if let Tree.Node(l, n, r) = top {
+      out = out.push(n)
+      stack = stack.push(l)
+      stack = stack.push(r)
+    }
+  }
+  out
+}
+fn passed(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in 0..<n { ys = ys.push(i) }
+  ys
+}
+fn escapes() -> Array[Int] {
+  let mut xs: Array[Int] = []
+  let mut fs: Array[fn() -> Int] = []
+  for i in 0..<6 {
+    xs = xs.push(i)
+    let now = xs
+    fs = fs.push(fn() { now.len() * 10 + now[now.len() - 1] })
+  }
+  fs.iter().map(fn(f: fn() -> Int) { f() }).collect()
+}
+
+fn main() effects { Console } {
+  println(ints(20))
+  println(kept())
+  println(branches(40))
+  println(sieve(5000))
+  println(updates())
+  println(points(5))
+  println(points(3000).iter().map(fn(p: Point) { p.x + p.name.len() }).sum())
+  println(floats(3000))
+  println(text(6))
+  println(text(3000).len())
+  println(nested(6))
+  let mut t = Tree.Leaf
+  for n in [5, 2, 8, 1, 9, 3] { t = insert(t, n) }
+  println(walk(t))
+  let base = [7]
+  println((passed(base, 3), passed(base, 2), base))
+  println(escapes())
+  let many = ints(10000)
+  let mut sum = 0
+  for x in many { sum += x }
+  println((many.len(), sum))
+}

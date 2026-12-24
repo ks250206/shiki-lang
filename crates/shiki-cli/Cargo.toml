@@ -257,6 +257,10 @@ name = "wasm_compute"
 path = "tests/wasm_compute.rs"
 
 [[test]]
+name = "wasm_opt"
+path = "tests/wasm_opt.rs"
+
+[[test]]
 name = "wasm_provider_contract"
 path = "tests/wasm_provider_contract.rs"
 
@@ -329,6 +333,10 @@ name = "selfhost_wasm_tensor"
 path = "tests/selfhost_wasm_tensor.rs"
 
 [[test]]
+name = "selfhost_wasm_codecs"
+path = "tests/selfhost_wasm_codecs.rs"
+
+[[test]]
 name = "selfhost_wasmgc"
 path = "tests/selfhost_wasmgc.rs"
 
@@ -339,6 +347,14 @@ path = "tests/selfhost_wasm_stack.rs"
 [[test]]
 name = "selfhost_async"
 path = "tests/selfhost_async.rs"
+
+[[test]]
+name = "selfhost_basic"
+path = "tests/selfhost_basic.rs"
+
+[[test]]
+name = "pipeline_fallback"
+path = "tests/pipeline_fallback.rs"
 
 [[test]]
 name = "selfhost_core_verify"
@@ -357,8 +373,12 @@ name = "selfhost_wasm_cells"
 path = "tests/selfhost_wasm_cells.rs"
 
 [[test]]
-name = "selfhost_basic"
-path = "tests/selfhost_basic.rs"
+name = "selfhost_wasm_async"
+path = "tests/selfhost_wasm_async.rs"
+
+[[test]]
+name = "selfhost_wasm_sync"
+path = "tests/selfhost_wasm_sync.rs"
 
 [[test]]
 name = "selfhost_process"
@@ -411,6 +431,10 @@ path = "tests/wasi_host.rs"
 [[test]]
 name = "wasi_http_sockets"
 path = "tests/wasi_http_sockets.rs"
+
+[[test]]
+name = "wasip2_interruptible_net"
+path = "tests/wasip2_interruptible_net.rs"
 
 [[test]]
 name = "webgpu_conformance"

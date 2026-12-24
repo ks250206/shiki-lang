@@ -1,0 +1,21 @@
+struct Row { id: Int }
+
+fn main() effects { Console } {
+  let none: Array[String] = []
+  let words = ["a", "é"]
+  println((none == [], words == ["a", "é"], words == ["a"], words == none, words != ["a", "e"]))
+  let nested: Array[Array[String]] = [[], ["a"], []]
+  println((nested == [[], ["a"], []], nested == [[], [], ["a"]], nested == [], nested[0] == nested[2]))
+  let rows = [Row { id: 1 }, Row { id: 2 }]
+  println((rows == [Row { id: 1 }, Row { id: 2 }], rows == [Row { id: 2 }, Row { id: 1 }]))
+  let deep: Array[Array[Array[Int]]] = [[[]], []]
+  println((deep == [[[]], []], deep == [[], [[]]]))
+  // UTF-16 code units would put U+10000 before U+E000.
+  let order = ["", "a", "é", "\u{d7ff}", "\u{e000}", "\u{ffff}", "\u{10000}", "\u{10ffff}"]
+  for i in 0..<order.len() {
+    for j in 0..<order.len() {
+      if (order[i] < order[j]) != (i < j) || (order[i] >= order[j]) != (i >= j) { println((i, j)) }
+    }
+  }
+  println(("\u{e000}" < "\u{10000}", "a\u{10000}" > "a\u{e000}b", "ab" < "a"))
+}

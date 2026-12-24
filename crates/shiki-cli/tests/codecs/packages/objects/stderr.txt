@@ -1,0 +1,5 @@
+[main.shiki:13] Json.encode(Row { id: use(one, 3) }) = Ok("{\"id\":3}")
+[other.shiki:2] 0 = 0
+[main.shiki:14] use(wrap(one), other.zero()) + { let q: dyn Id[Int] = one
+    use(q, 0) } = 0
+main.shiki:16:11: error[SHK-R002]: division by zero

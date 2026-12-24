@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let mut xs = [1]
+  for i in 0..<9 { xs = xs.push(i)
+    if i == 6 { println(xs[i + 2]) } else { println(xs[i + 1]) } }
+}

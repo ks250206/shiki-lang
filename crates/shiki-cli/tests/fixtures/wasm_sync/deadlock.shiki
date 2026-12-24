@@ -1,0 +1,63 @@
+// Every task waits and no timer is left: each operation fails with the text
+// of the interpreter, and the resources stay usable.
+async fn get(ch: Channel[Int]) -> Result[Option[Int], String] effects { Async, Console } {
+  defer { println("left get") }
+  await Channel.recv(ch)
+}
+
+async fn put(ch: Channel[Int]) -> Result[Unit, String] effects { Async } { await Channel.send(ch, 2) }
+
+async fn one() -> Int effects { Async } { 1 }
+
+fn flatten(r: Result[Result[Option[Int], String], String]) -> Result[Option[Int], String] {
+  match r {
+    Ok(inner) => inner,
+    Err(e) => Err(e),
+  }
+}
+
+async fn wait_never(never: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  await Channel.recv(never)
+}
+
+async fn hold_and_wait(ready: Channel[Int], never: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  let _ = await Channel.send(ready, 1)?
+  await Channel.recv(never)
+}
+
+async fn lock_holder(m: Mutex, ready: Channel[Int], never: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  flatten(await Mutex.with(m, hold_and_wait(ready, never)))
+}
+
+async fn lock_waiter(m: Mutex, ready: Channel[Int], never: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  let _ = await Channel.recv(ready)?
+  flatten(await Mutex.with(m, wait_never(never)))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let ch = await Channel.new[Int](1)?
+  println(await Channel.recv(ch))
+  println(await Channel.select([ch, ch]))
+  println(await Task.join(get(ch), get(ch)))
+  println(await Channel.try_send(ch, 1))
+  println(await Channel.send(ch, 2))
+  println(await put(ch))
+  println(await Channel.recv(ch))
+  println(await Channel.try_recv(ch))
+  let m = await Mutex.new()?
+  let ready = await Channel.new[Int](1)?
+  let never = await Channel.new[Int](1)?
+  println(await Task.join(lock_holder(m, ready, never), lock_waiter(m, ready, never)))
+  println(await Mutex.with(m, one()))
+  let w = await Watch.new(1)?
+  println(await Watch.changed(w, await Watch.version(w)?))
+  let bus = await Broadcast.new[Int](1)?
+  let r = await Broadcast.subscribe(bus)?
+  println(await Broadcast.recv(r))
+  println(await Broadcast.send(bus, 5))
+  println(await Broadcast.recv(r))
+  // A timer that is still pending is no deadlock.
+  println(await Task.timeout(5, get(ch)))
+  println(await Task.zip(get(ch), Task.sleep(3)))
+  Ok(())
+}

@@ -14,8 +14,12 @@ module features
 pub struct Language {
   // Frames for async functions and generators, `await`, async closures (#638).
   pub coroutines: Bool,
+  // `defer` across `yield`. An iterator that ends early closes its frames
+  // through the `iter.` intrinsics of the target (#638).
+  pub closing: Bool,
   // `Task`, `Channel` and `std.sync`, as the abstract operations of
-  // `shapes.TASK_OPERATIONS`. The target supplies the scheduler (#647).
+  // `shapes.TASK_OPERATIONS`. The target supplies the scheduler, on which a
+  // suspending `main` starts its frame (#638, #647).
   pub tasks: Bool,
   // Effects of trait object methods and of prelude callbacks (#639).
   pub effect_rows: Bool,
@@ -51,8 +55,6 @@ pub struct Native {
   pub c_calls: Bool,
   // The trap of a failed `assert` renders its scalar operands from Slots.
   pub slot_assertions: Bool,
-  // `main` starts its frame on the executor of the host provider.
-  pub executor_entry: Bool,
   // Integers below 64 bits as Int, U64 as a prelude record, F16 and BF16. The
   // Wasm targets have carriers of their own for every fixed width (#643).
   pub numbers: Bool,
@@ -69,17 +71,19 @@ pub struct Features { pub language: Language, pub native: Native, pub host: Host
 
 fn language(on: Bool) -> Language {
   Language {
-    coroutines: on, tasks: on, effect_rows: on, console_handlers: on, cells: on, operators: on, members: on,
+    coroutines: on, closing: on, tasks: on, effect_rows: on, console_handlers: on, cells: on, operators: on, members: on,
     conversions: on, formatting: on, collections: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
   }
 }
 
 // Native user programs. The compiler itself (`compiler-bootstrap`) uses `none`.
 // The Native backend has no console handlers yet and refuses such a program.
+// Native releases a dropped frame by reference count and cannot run its
+// cleanup there, so it rejects `defer` across `yield`.
 pub fn native() -> Features {
   Features {
-    language: Language { console_handlers: false, ..language(true) },
-    native: Native { c_calls: true, slot_assertions: true, executor_entry: true, numbers: true },
+    language: Language { closing: false, console_handlers: false, ..language(true) },
+    native: Native { c_calls: true, slot_assertions: true, numbers: true },
     host: Host { services: true, streams: true },
   }
 }
@@ -88,16 +92,20 @@ pub fn native() -> Features {
 pub fn portable(language: Language) -> Features {
   Features {
     language,
-    native: Native { c_calls: false, slot_assertions: false, executor_entry: false, numbers: false },
+    native: Native { c_calls: false, slot_assertions: false, numbers: false },
     host: Host { services: false, streams: false },
   }
 }
+
+// Everything that lowers without the Native host, to look at the types of a
+// program that a target refuses.
+pub fn complete() -> Features { portable(language(true)) }
 
 pub fn none() -> Features { portable(language(false)) }
 
 // wasm-gc, wasip1 and wasip2. The follow-up issues above turn fields on here.
 pub fn wasm() -> Features {
-  portable(Language { cells: true, effect_rows: true, console_handlers: true, ..language(false) })
+  portable(Language { coroutines: true, closing: true, tasks: true, cells: true, effect_rows: true, console_handlers: true, codecs: true, ..language(false) })
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
@@ -109,6 +117,7 @@ pub fn named(names: Array[String]) -> Option[Language] {
     out = match name {
       "" => out,
       "coroutines" => Language { coroutines: true, ..out },
+      "closing" => Language { closing: true, ..out },
       "tasks" => Language { tasks: true, ..out },
       "effect_rows" => Language { effect_rows: true, ..out },
       "console_handlers" => Language { console_handlers: true, ..out },

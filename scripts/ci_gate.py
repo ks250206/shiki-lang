@@ -27,6 +27,7 @@ REQUIRED_JOBS = {
     "linux-wasi-test-build": "selfhost",
     "selfhost": "selfhost",
     "native-coverage": "selfhost",
+    "native-aot": "selfhost",
     "selfhost-wasi": "selfhost",
     "backends": "selfhost",
     "portable": "selfhost",

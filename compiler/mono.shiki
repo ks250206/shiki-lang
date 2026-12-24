@@ -114,7 +114,14 @@ pub fn request(jobs: Array[Job], source: Int, f: resolve.FnSig, args: Array[Ty],
   env = bind(f.result, result, env)
   let mut values: Array[Ty] = []
   for name in parameters(f) {
-    let t = match env.get(name) { Some(t) => t, None => return Err(hir.reject(at, "open instance")) }
+    let t = match env.get(name) {
+      Some(t) => t,
+      // `Box.of(x)` leaves the parameter of its impl open. No value has that
+      // type if the signature does not name it, so any type will do.
+      None => if f.params.concat([f.result]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
+        return Err(hir.reject(at, "open instance"))
+      } else { Ty.TyUnit },
+    }
     values = values.push(t)
   }
   request_call(jobs, source, f, args, values, at)
@@ -168,7 +175,7 @@ fn enqueue(jobs: Array[Job], source: Int, values: Array[Ty], rows: Array[types.R
 }
 
 pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
-  if f.asynchronous && !p.table.bootstrap && !p.table.language.coroutines {
+  if f.asynchronous && !p.table.bootstrap && !p.table.language.coroutines && !shapes.hosted(p.table) {
     return Err(hir.reject(at, "effects"))
   }
   // An async function can await a synchronization primitive without
@@ -179,9 +186,17 @@ pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span
   if rows.len() != f.params.len() {
     return Err(hir.reject(at, "open effect instance"))
   }
-  // The fixed labels on a callback are discharged by the callee. Only
-  // additional labels instantiate the common tail (see infer.apply).
+  shapes.row(p.table, types.Row { labels: labels(f, rows), callback: f.asynchronous, ..types.pure() }, at)
+}
+
+// The effects of an instance in the source language. The fixed labels on a
+// callback are discharged by the callee. Only additional labels instantiate
+// the common tail (see infer.apply).
+pub fn labels(f: resolve.FnSig, rows: Array[types.Row]) -> Array[String] {
   let mut labels = f.row.labels
+  if f.row.tail.is_none() || rows.len() != f.params.len() {
+    return labels
+  }
   for (i, t) in f.params.iter().enumerate() {
     if let Ty.TyFn(_, _, limit) = t {
       if limit.tail == f.row.tail {
@@ -191,5 +206,5 @@ pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span
       }
     }
   }
-  shapes.row(p.table, types.Row { labels, callback: f.asynchronous, ..types.pure() }, at)
+  labels
 }

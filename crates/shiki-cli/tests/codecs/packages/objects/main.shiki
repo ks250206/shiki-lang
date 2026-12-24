@@ -1,0 +1,17 @@
+import other
+struct Row { id: Int }
+trait Id[T] { fn id(self, x: T) -> T
+  fn half(self, n: Int) -> Int { 10 / n } }
+struct One {}
+impl Id[Int] for One { fn id(self, x: Int) -> Int { x } }
+fn use(v: dyn Id[Int], n: Int) -> Int { v.id(n) }
+fn wrap(x: dyn Id[
+  Int]) -> dyn Id[Int] { x }
+
+fn main() effects { Console } {
+  let one: dyn Id[Int] = One {}
+  let _ = dbg!(Json.encode(Row { id: use(one, 3) }))
+  let k = dbg!(use(wrap(one), other.zero()) + { let q: dyn Id[Int] = one
+    use(q, 0) })
+  println(1 / k)
+}

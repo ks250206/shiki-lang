@@ -73,7 +73,11 @@ Stage 2 で同期ハンドラーを試すには、上の例を `price.shiki` に
 クロージャ、トレイトオブジェクト、入れ子の `Cell` は入れられないため、`Cell` が自分自身を保持することはありません。
 タスクを囲むハンドラーやホスト操作の差し替えは、この同期処理の対象外です。
 
-ここまでの同期の操作とハンドラーは、`--target native`・`wasm`・`js` でもインタプリタと同じ結果になります（[ADR 0154](https://github.com/ks250206/shiki-lang/blob/main/specification/0154-user-effects-on-every-backend.md)）。次の節のタスクを囲むハンドラーとホスト操作の差し替えは、インタプリタと `--target native`・`wasm` で同じ結果になります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。`Uuid.v4`・`Random.bytes` は、ネイティブと WASI でもハンドラーが囲む非同期関数の中で差し替わり、ハンドラーの外では `--policy` の `random` で OS の乱数を使います（[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。ネイティブと WASI に実装のない `Http.get`・`Http.request`（Stage 0 の WASI では `Fs` の操作も）は、`Http.handle(Http.get(...), get)` のようにハンドラーが囲むタスクの式に直接書いたときだけ使え、囲まれた非同期関数の中で呼ぶと `SHK-B001` になります。`Db.handle`、`--target js`、Playground では従来どおり `SHK-B001` です。
+ここまでの同期の操作とハンドラーは、`--target native`・`wasm`・`js` でもインタプリタと同じ結果になります（[ADR 0154](https://github.com/ks250206/shiki-lang/blob/main/specification/0154-user-effects-on-every-backend.md)）。
+
+次の節のタスクを囲むハンドラーとホスト操作の差し替えは、インタプリタと `--target wasm` で同じ結果になります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。ネイティブのビルドは、`await` を囲むハンドラーと、`Console.capture`・`Console.handle`・`Fs.handle_read`・`Http.handle`・`Db.handle`・`Random.handle` をまだ変換できず、`SHK-B001` で止まります（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）。これらを使うテストは `shiki test`、プログラムは `shiki run` で実行してください。
+
+`Uuid.v4`・`Random.bytes` は、WASI でもハンドラーが囲む非同期関数の中で差し替わります。ネイティブと WASI のどちらでも、ハンドラーの外では `--policy` の `random` で OS の乱数を使います（[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。WASI に実装のない `Http.get`・`Http.request`（Stage 0 の WASI では `Fs` の操作も）は、`Http.handle(Http.get(...), get)` のようにハンドラーが囲むタスクの式に直接書いたときだけ使え、囲まれた非同期関数の中で呼ぶと `SHK-B001` になります。`Db.handle`、`--target js`、Playground では従来どおり `SHK-B001` です。
 
 ## 非同期の処理に決まった値を渡す
 

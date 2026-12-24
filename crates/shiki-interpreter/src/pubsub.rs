@@ -11,9 +11,16 @@ use std::{
 pub(crate) trait Storage: Send + Sync + 'static {
     type Item: Send + Sync;
     fn id(&self) -> usize;
-    fn store(&self, value: &Value) -> Result<Self::Item, String>;
+    fn measure(value: &Value) -> Result<Self::Item, String>;
+    fn attach(&self, item: &Self::Item) -> Result<(), String>;
+    fn store(&self, value: &Value) -> Result<Self::Item, String> {
+        let item = Self::measure(value)?;
+        self.attach(&item)?;
+        Ok(item)
+    }
     fn remove(&self, item: &Self::Item);
     fn read(item: &Self::Item) -> (&Value, usize);
+    fn take(item: Self::Item) -> Value;
 }
 
 struct Topic<N: Storage> {

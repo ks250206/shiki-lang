@@ -1,0 +1,53 @@
+Ok(<Channel>)
+Ok(<Channel>)
+Err("expected a capacity of 0..1024")
+Err("expected a capacity of 0..1024")
+Err("expected a capacity of 1..1024")
+Err("expected a capacity of 1..1024")
+Err("expected a capacity of 1..1024")
+idle
+(Ok(0), Ok(false))
+Ok(false)
+Ok(None)
+either side first
+(Ok(()), Ok(Some(1)))
+(Ok(()), Ok(Some(2)))
+(Ok(()), Ok(()), Ok(()), Ok([1, 2, 3]))
+try
+(Ok(Some(3)), Ok(true), Ok(false))
+(Ok(()), Ok((0, Some(5))), Ok((0, None)))
+select
+(Ok(()), Ok(()), Ok((1, Some(1))), Ok((2, Some(2))))
+(Ok(()), Ok(()), Ok((2, Some(2))), Ok((1, Some(1))))
+(Ok((2, Some(7))), Ok(true), Ok(false))
+(Ok((0, Some(6))), Ok(()), Ok(true))
+Ok((1, Some(9)))
+cancelled
+Err("timeout")
+Ok(None)
+Err("timeout")
+Ok(false)
+(2, Ok((-1, None)))
+(Ok(false), Ok(false))
+(1, Ok(None))
+(Ok(()), Ok(Some(4)))
+deadlock
+[Err("deadlock: every task is waiting on a channel or lock"), Err("deadlock: every task is waiting on a channel or lock")]
+[Err("deadlock: every task is waiting on a channel or lock"), Err("deadlock: every task is waiting on a channel or lock")]
+(Err("deadlock: every task is waiting on a channel or lock"), Ok(()))
+Ok(Some(3))
+many
+(Ok(()), Ok(44850))
+9900
+(Ok(()), Ok(()), Ok(9900))
+limits
+Err("cyclic resource ownership")
+Err("message exceeds 64 KiB")
+(Ok(32769), Ok(32769), Ok(()), Ok(()))
+closed
+(Err("channel closed"), Err("channel closed"), Ok(()), Ok(None))
+Err("channel closed")
+Err("channel closed")
+Err("channel closed")
+(Ok(None), Ok((1, None)), Ok(()))
+(Ok(0), Ok(true))

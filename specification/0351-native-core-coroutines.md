@@ -108,7 +108,7 @@ free_count`、`release_count == retain_count + alloc_count` を示す。
 参照インタプリタと JS は破棄した反復子の `defer` も実行し、`defer { assert false }` は
 SHK-R003 で停止する。この差を残さないため、`yield` の時点で `defer` か `errdefer` が
 登録されている generator は SHK-B001（`defer across yield in a Native generator`）で
-拒否する。`yield` より後に登録して本体の中で抜ける `defer` は受け付ける。
+拒否する。Wasm は走査を閉じるときに後始末を実行するので、この制限がない（ADR 0367）。`yield` より後に登録して本体の中で抜ける `defer` は受け付ける。
 `Stream[T]` を返す `generator fn` は、自己ホストの型検査が SHK-T001 で拒否する。
 
 ## 拒否と既知の差

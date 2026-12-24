@@ -1,0 +1,40 @@
+// Many waits that end early. A place that stayed in a line would keep the
+// message and the frame of its task, more than the memory of this test holds.
+async fn get(ch: Channel[Array[Int]]) -> Result[Option[Array[Int]], String] effects { Async } {
+  await Channel.recv(ch)
+}
+
+async fn put(ch: Channel[Array[Int]], xs: Array[Int]) -> Result[Option[Array[Int]], String] effects { Async } {
+  await Channel.send(ch, xs)?
+  Ok(None)
+}
+
+async fn pick(a: Channel[Array[Int]], b: Channel[Array[Int]]) -> Result[Option[Array[Int]], String] effects { Async } {
+  Ok(await Channel.select([a, b])?.1)
+}
+
+async fn nap() -> Result[Option[Array[Int]], String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  Ok(None)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let empty = await Channel.new[Array[Int]](1)?
+  let other = await Channel.new[Array[Int]](1)?
+  let full = await Channel.new[Array[Int]](1)?
+  (await Channel.send(full, [0]))?
+  let base = Array.filled(6000, 7)
+  let mut lost = 0
+  for i in 0..<3000 {
+    let xs = base.push(i)
+    let (index, _) = await Task.select(nap(), put(full, xs), get(empty), pick(empty, other))
+    if index == 0 { lost += 1 }
+  }
+  println(lost)
+  println((await Channel.len(empty), await Channel.len(full)))
+  println(await Channel.recv(full))
+  println(await Channel.try_recv(full))
+  println(await Channel.try_send(empty, [1]))
+  println(await Channel.try_recv(empty))
+  Ok(())
+}

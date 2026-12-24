@@ -324,9 +324,10 @@ pub fn open_contract(
     wit: &str,
     world: Option<&str>,
     packages: &Path,
+    policy: Option<&str>,
     json: bool,
 ) -> Result<contract::Contract, ExitCode> {
-    contract::Contract::open(wit, world, packages)
+    contract::Contract::open(wit, world, packages, policy)
         .map_err(|problems| contract_failed(&problems, &[], json))
 }
 
@@ -364,11 +365,12 @@ pub fn contract(
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
         emit_snapshot(command, data).map_err(|mut d| {
-            crate::pipeline::unsupported("build", "component", &d);
-            // The caller has the other form of this module.
-            if text == Some(d.span.file) {
+            // The prelude follows the sources and has no text to show, and
+            // `text` holds the other form of the rewritten module.
+            if d.span.file >= sources.len() || text == Some(d.span.file) {
                 d.span = Span::default();
             }
+            crate::pipeline::unsupported("build", "component", &d);
             d
         })
     };

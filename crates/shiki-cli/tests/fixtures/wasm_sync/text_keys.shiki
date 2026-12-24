@@ -1,0 +1,40 @@
+// Like limits.shiki for collections with `String` keys, which `wasm-gc` does
+// not compare yet.
+async fn accepts[T: Send](ch: Channel[T], value: T) -> Bool effects { Async } {
+  let sent = await Channel.try_send(ch, value)
+  let _ = await Channel.try_recv(ch)
+  sent == Ok(true)
+}
+
+// Whether a message of size `n` passes, and one of the next size.
+async fn edge[T: Send](label: String, n: Int, make: fn(Int) -> T) -> Unit effects { Async, Console } {
+  match await Channel.new[T](1) {
+    Err(e) => println(e),
+    Ok(ch) => {
+      let fits = await accepts(ch, make(n))
+      println((label, n, fits, await accepts(ch, make(n + 1))))
+    },
+  }
+}
+
+fn text(n: Int) -> String { "x".repeat(n) }
+
+fn table(n: Int) -> Map[String, Array[Int]] {
+  let mut out: Map[String, Array[Int]] = Map.new()
+  for i in 0..<20 { out = out.insert("key" + i.to_string(), [i, i]) }
+  let mut last: Array[Int] = []
+  for i in 0..<n { last = last.push(i) }
+  out.insert("last", last)
+}
+
+fn names(n: Int) -> Set[String] {
+  let mut out: Set[String] = Set.new()
+  for i in 0..<9 { out = out.insert(text(i)) }
+  out.insert(text(n))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  await edge("Map String", 7229, table)
+  await edge("Set", 65490, names)
+  Ok(())
+}

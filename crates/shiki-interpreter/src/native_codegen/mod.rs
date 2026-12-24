@@ -368,6 +368,7 @@ pub const TASK_HOST: &[&str] = &[
     "Wit.char",
     "Wit.text",
     "Wit.size",
+    "Wit.end",
 ];
 
 /// Every operation a standalone program may import from its runtime.
@@ -742,7 +743,7 @@ fn task_signature(
                 );
         }
         "Wit.put_f32" => return *ty == IrTy::Unit && n == 1 && operand(0) == Some(&IrTy::F32),
-        "Wit.count" => return *ty == IrTy::Unit && n == 1 && int(0),
+        "Wit.count" | "Wit.end" => return *ty == IrTy::Unit && n == 1 && int(0),
         "Wit.f64" => return n == 0 && *ty == IrTy::F64,
         "Wit.f32" => return n == 0 && *ty == IrTy::F32,
         "Wit.bool" => return n == 0 && *ty == IrTy::Bool,

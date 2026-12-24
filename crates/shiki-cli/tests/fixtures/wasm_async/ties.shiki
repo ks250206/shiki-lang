@@ -1,0 +1,28 @@
+// Both branches are ready at the same time. The first argument wins, not the
+// timer that was set first (ADR 0289).
+async fn twice() -> Int effects { Async, Clock } {
+  await Task.sleep(1)
+  await Task.sleep(1)
+  1
+}
+async fn once() -> Int effects { Async, Clock } {
+  await Task.sleep(2)
+  2
+}
+async fn race(k: Int) -> Int effects { Async, Clock } {
+  let mut won = -1
+  for _ in 0..<k {
+    let (i, _) = await Task.select(twice(), once())
+    won = i
+  }
+  won
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.select(twice(), once()))
+  println(await Task.select(once(), twice()))
+  println(await Task.select(twice(), once(), twice()))
+  // The same below other tasks, and an outer deadline before an inner one.
+  println(await Task.join(race(1), race(3), race(2)))
+  println(await Task.timeout(2, Task.timeout(2, twice())))
+  println(await Task.timeout(3, Task.timeout(2, twice())))
+}

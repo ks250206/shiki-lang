@@ -1,0 +1,10 @@
+// The document host of wasm-gc (ADR 0371), with the packets of `call_bytes`.
+fn exchange_formats(data: Bytes) -> Bytes { data }
+
+pub fn call_formats(op: String, fields: Array[Bytes]) -> Result[Bytes, String] {
+  let result = exchange_formats(octets.packet("formats", op, fields))
+  if result.is_empty() || result.at(0) != 0 {
+    return Err("formats." + op + " failed")
+  }
+  result.slice(1, result.len())
+}

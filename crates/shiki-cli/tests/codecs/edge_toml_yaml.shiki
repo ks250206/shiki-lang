@@ -1,0 +1,33 @@
+import std.bytes as bytes
+
+struct Patch {
+  name: Option[Option[String]],
+  age: Option[Int],
+}
+struct Comment {
+  text: String,
+  replies: Array[Comment],
+}
+fn main() effects { Console } {
+  for s in ["{}", "{\"name\":null}", "{\"name\":\"x\",\"age\":4}"] {
+    let p: Patch = Json.decode(s).unwrap()
+    println((p, Yaml.encode(p).unwrap()))
+  }
+  println(Toml.encode(Patch { name: Some(None), age: None }))
+  println(Toml.encode(Patch { name: None, age: Some(1) }))
+  let y_null: Result[Patch, String] = Yaml.decode("name: ~\n")
+  let y_miss: Result[Patch, String] = Yaml.decode("age: 2\n")
+  let y_plain: Result[Comment, String] = Yaml.decode("text: 0123\nreplies:\n  - text: no\n    replies: []\n")
+  let t_dup: Result[Patch, String] = Toml.decode("age = 1\nage = 2\n")
+  let y_dup: Result[Patch, String] = Yaml.decode("age: 1\nage: 2\n")
+  println((y_null, y_miss, y_plain, t_dup.is_err(), y_dup.is_err()))
+
+  // 4 MiB TOML/YAML boundaries & invalid UTF-8
+  let mut s4 = "x".repeat(65536)
+  for _ in 0..<6 { s4 = s4 + s4 }
+  let over = s4 + "x"
+  let t_big: Result[Patch, String] = Toml.decode(over)
+  let y_big: Result[String, String] = Yaml.decode(over)
+  let bad_utf8 = bytes.from_utf8([255, 254])
+  println((t_big, y_big, bad_utf8.is_err()))
+}

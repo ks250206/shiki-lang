@@ -1,0 +1,12 @@
+import std.nn
+import std.safetensors as st
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let model = nn.sequential([1, 4, 4], [nn.Conv2d(2, 3, 1, 0), nn.Relu, nn.Flatten, nn.Linear(2)], 42)?
+  let saved = st.save_cnn(model)?
+  println((saved.len(), st.load_cnn(saved, 65536)? == model, st.load_cnn(saved, 5).is_err()))
+  println(st.load(saved, "missing").is_err())
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

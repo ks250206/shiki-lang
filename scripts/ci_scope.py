@@ -7,7 +7,7 @@ pass while a main merge fails.
 import os
 import subprocess
 
-from native_coverage import PAGES, page_examples
+from native_coverage import PAGES, fences, module_title, page_examples
 
 ALL_JOBS = (
     "rust",
@@ -79,13 +79,15 @@ def _is_benchmark_markdown(path):
 
 
 def compared_examples(path, text):
-    """The examples of a page that scripts/native_coverage.py compares, or None
-    for a page it cannot read."""
+    """The examples of a page that scripts/native_coverage.py compares, each with
+    the module that its fence declares for the later ones (`title="..."`), or
+    None for a page it cannot read."""
     parts = path.split(b"/")
     if parts[:-2] != [b"docs", b"src", b"content", b"docs"] or parts[-2].decode() not in PAGES:
         return []
     try:
-        return [e.id for e in page_examples(text, parts[-2].decode() + "/" + parts[-1].decode())]
+        found = page_examples(text, parts[-2].decode() + "/" + parts[-1].decode())
+        return [(e.id, module_title(opener)) for e, (_, opener, _) in zip(found, fences(text), strict=True)]
     except ValueError:
         return None
 

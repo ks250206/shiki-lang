@@ -98,7 +98,7 @@ Err("failed")
 - `break` and `continue` run only the `defer`s of the blocks inside the loop they leave. A loop body's `defer` runs once per iteration (including `continue` and `break`); a function-level `defer` once when the function exits.
 - A trap (`SHK-R001` overflow, `SHK-R002` division by zero, ...) runs every `defer` and `errdefer` in effect in reverse registration order before it reaches the caller. If a cleanup traps while a trap is in flight, only that cleanup is cut short: the rest still run and the first trap is reported, with its original span and backtrace.
 - `requires` runs before the body; when it fails, no cleanup of the body runs and the call stops with `SHK-R004`. `ensures` runs after all of the body's cleanups, with `result` bound for every `return`, `?` and tail value.
-- A cleanup should not exit with `return`, `?`, or a `break`/`continue` to an outer loop. The checker accepts such a cleanup, but Core lowering rejects it as unsupported (ADR 0269): `--pipeline core` refuses the program and `--pipeline auto` runs it on the evaluator, whose behaviour for it is not specified.
+- A cleanup should not exit with `return`, `?`, or a `break`/`continue` to an outer loop. The checker accepts such a cleanup, but Core lowering rejects it as unsupported (ADR 0269): `--pipeline core` refuses the program and `shiki run --pipeline auto` runs it on the evaluator, whose behaviour for it is not specified. A native build stops with `SHK-B001` under `auto` too.
 
 ```shiki
 fn step(n: Int) -> Result[Int, Int] effects { Console } {

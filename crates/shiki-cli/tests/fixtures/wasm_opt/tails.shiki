@@ -1,0 +1,57 @@
+// What `next()` leaves (#652). `zip` does not pull its left side past the
+// bound of its right side, and `rev()` runs a callback from the back only if
+// the source allows it. Each callback here fails on an item that must stay
+// untouched.
+fn upto(n: Int, last: Int) -> Int { [n][if n > last { 1 } else { 0 }] }
+fn inverse(x: Int) -> Int { 1 / x }
+
+fn main() effects { Console } {
+  let two = [1, 0]
+  let (_, range) = (0..<2).next()
+  println(two.iter().map(inverse).zip(range).collect())
+  let (_, closed) = (5..=6).next()
+  println(two.iter().map(inverse).zip(closed).collect())
+  let (_, down) = (0..<2).rev().next()
+  println(two.iter().map(inverse).zip(down).collect())
+  let (_, third) = (0..<4).next().1.next().1.next()
+  println(two.iter().map(inverse).zip(third).collect())
+  let (_, items) = [7, 8].iter().next()
+  println(two.iter().map(inverse).zip(items).collect())
+  let (_, back) = [7, 8].iter().rev().next()
+  println(two.iter().map(inverse).zip(back).collect())
+  let (_, mapped) = (0..<2).map(fn(x: Int) { x * 5 }).next()
+  println(two.iter().map(inverse).zip(mapped).collect())
+  let (_, taken) = (0..<9).take(2).next()
+  println(two.iter().map(inverse).zip(taken).collect())
+  let (_, skipped) = [1, 2, 3, 4].iter().skip(2).next()
+  println(two.iter().map(inverse).zip(skipped).collect())
+  let (_, stepped) = (0..<4).step_by(2).next()
+  println(two.iter().map(inverse).zip(stepped).collect())
+  let (_, numbered) = [7, 8].iter().enumerate().next()
+  println(two.iter().map(inverse).zip(numbered).collect())
+  let (_, spaced) = [7].iter().chain([8].iter()).next()
+  println([1, 1].iter().map(inverse).zip(spaced).collect())
+
+  // The bound of a filtered tail is one less than before, not the count.
+  let (_, kept) = [1, 9, 9].iter().filter(fn(x: Int) { x < 5 }).next()
+  println([1, 1, 0].iter().map(inverse).zip(kept).collect().len())
+
+  // A range or an array stays reversible, from either end.
+  let (_, up) = (3..<9).next()
+  println(up.map(fn(x: Int) { -upto(-x, -7) }).rev().take(2).collect())
+  println((up.rev().collect(), up.rev().next().1.collect(), up.next().1.rev().collect()))
+  let (_, rest) = [1, 2, 3, 4].iter().next()
+  println(rest.map(fn(x: Int) { -upto(-x, -3) }).rev().take(2).collect())
+  println((rest.rposition(fn(x: Int) { x == 3 }), up.rposition(fn(x: Int) { x < 6 })))
+
+  // Positions from the back, without the items of the source.
+  println((0..<1000000000).rposition(fn(x: Int) { x == 999999999 }))
+  println((0..<1000000000).next().1.rposition(fn(x: Int) { x == 999999999 }))
+  println((-5..=5).rposition(fn(x: Int) { x < 0 }))
+  println((0..<9).rposition(fn(x: Int) { x > 9 }))
+  println([4, 5, 4].iter().rposition(fn(x: Int) { x == 4 }))
+  println([1, 2, 3, 4].iter().filter(fn(x: Int) { x > 2 }).rposition(fn(x: Int) { x == 3 }))
+  println((0..<9).filter_map(fn(x: Int) { if x % 2 == 1 { Some(x) } else { None } }).rposition(fn(x: Int) { x == 5 }))
+  println((0..<9).skip(2).take(5).rposition(fn(x: Int) { x == 4 }))
+  println((0..<9).rev().rposition(fn(x: Int) { x == 4 }))
+}

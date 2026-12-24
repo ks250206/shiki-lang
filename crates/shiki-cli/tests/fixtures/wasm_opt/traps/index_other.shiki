@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let ys = [4]
+  for i in 0..<xs.len() { println(xs[i] * ys[i]) }
+}

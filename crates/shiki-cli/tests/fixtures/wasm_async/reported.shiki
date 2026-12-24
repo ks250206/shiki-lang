@@ -1,0 +1,24 @@
+// Losing and expired tasks fail in their cleanups, which nobody sees. The
+// failure that is reported comes later, from a task inside another one.
+async fn slow(n: Int) -> Int effects { Async, Clock, Console } {
+  defer {
+    println("cleanup")
+    assert n == 0
+  }
+  await Task.sleep(300)
+  n
+}
+async fn fails(ms: Int, n: Int) -> Int effects { Async, Clock } {
+  await Task.sleep(ms)
+  assert n == 1
+  n
+}
+async fn pair() -> Int effects { Async, Clock } {
+  let (a, b) = await Task.zip(fails(20, 1), fails(20, 40))
+  a + b
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.select(fails(20, 1), slow(2)))
+  println(await Task.timeout(60, slow(3)))
+  println(await Task.join(slow(4), pair()))
+}

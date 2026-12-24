@@ -1,0 +1,17 @@
+import std.columnar
+import std.data
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let table = data.frame([
+    data.Strings(data.series("station", ["海", "山"])),
+    data.Ints(data.series("id", [1, 2])),
+    data.Floats(data.nullable("temp", [Some(12.0), None])),
+  ])?
+  let packed = columnar.to_parquet(table)?
+  println(packed.len())
+  println(columnar.from_parquet(packed)? == table)
+  println(columnar.from_parquet([1, 2]).is_err())
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

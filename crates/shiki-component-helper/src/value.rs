@@ -2,10 +2,10 @@
 //! 64 KiB of ADR 0365: canonical bytes without alignment padding. Text and
 //! lists cost 8 for pointer and length plus their contents. A discriminant
 //! costs 1, 2 or 4 by the number of cases, `flags` as much by the number of
-//! labels, and a payload what is present.
-use crate::{Failure, wire};
+//! labels, and a payload what is present. A resource costs 4.
+use crate::{Failure, session::Resources, wire};
 use std::{cell::OnceCell, collections::HashMap};
-use wasmtime::component::{Type, Val};
+use wasmtime::component::{ResourceAny, Type, Val};
 
 /// Values of one type. Nested types are expanded when a value first reaches
 /// them, so a large type costs nothing by itself. Cases are found by hash, so
@@ -57,6 +57,28 @@ impl Budget {
             .checked_sub(n)
             .ok_or_else(|| Failure::new("data", wire::TOO_MUCH_DATA))?;
         Ok(())
+    }
+}
+
+/// The resources of a session, or `None` in a call that has no session. The
+/// parent lets no resource into such a call.
+#[derive(Default)]
+pub struct Handles<'a> {
+    pub table: Option<&'a mut Resources>,
+    /// What the arguments transfer and what they borrow.
+    pub owned: Vec<u64>,
+    pub lent: Vec<u64>,
+}
+
+/// Every resource that a result transfers to the caller.
+pub fn results(v: &Val, found: &mut Vec<ResourceAny>) {
+    match v {
+        Val::Resource(any) => found.push(*any),
+        Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => results(v, found),
+        Val::Variant(_, Some(v)) => results(v, found),
+        Val::Tuple(items) | Val::List(items) => items.iter().for_each(|v| results(v, found)),
+        Val::Record(fields) => fields.iter().for_each(|(_, v)| results(v, found)),
+        _ => {}
     }
 }
 
@@ -114,10 +136,15 @@ impl Codec {
         })
     }
 
-    pub fn decode(&self, input: &mut &[u8], budget: &mut Budget) -> Result<Val, Failure> {
-        let boxed = |ty: &Option<Self>, input: &mut &[u8], budget: &mut Budget| {
+    pub fn decode(
+        &self,
+        input: &mut &[u8],
+        budget: &mut Budget,
+        handles: &mut Handles<'_>,
+    ) -> Result<Val, Failure> {
+        let mut boxed = |ty: &Option<Self>, input: &mut &[u8], budget: &mut Budget| {
             ty.as_ref()
-                .map(|t| t.decode(input, budget).map(Box::new))
+                .map(|t| t.decode(input, budget, handles).map(Box::new))
                 .transpose()
         };
         macro_rules! number {
@@ -157,13 +184,13 @@ impl Codec {
             (Type::List(_), Inner::One(t)) => {
                 budget.spend(8)?;
                 let n = wire::count(input).ok_or_else(malformed)?;
-                let items = (0..n).map(|_| t.decode(input, budget));
+                let items = (0..n).map(|_| t.decode(input, budget, handles));
                 Val::List(items.collect::<Result<_, _>>()?)
             }
             (Type::Option(_), Inner::One(t)) => {
                 budget.spend(1)?;
                 Val::Option(if flag(input)? {
-                    Some(Box::new(t.decode(input, budget)?))
+                    Some(Box::new(t.decode(input, budget, handles)?))
                 } else {
                     None
                 })
@@ -171,13 +198,13 @@ impl Codec {
             (Type::Record(_), Inner::Fields(fields)) => Val::Record(
                 fields
                     .iter()
-                    .map(|(name, t)| Ok((name.clone(), t.decode(input, budget)?)))
+                    .map(|(name, t)| Ok((name.clone(), t.decode(input, budget, handles)?)))
                     .collect::<Result<_, Failure>>()?,
             ),
             (Type::Tuple(_), Inner::Fields(fields)) => Val::Tuple(
                 fields
                     .iter()
-                    .map(|(_, t)| t.decode(input, budget))
+                    .map(|(_, t)| t.decode(input, budget, handles))
                     .collect::<Result<_, _>>()?,
             ),
             (_, Inner::Cases { width, cases, .. }) => {
@@ -209,14 +236,32 @@ impl Codec {
                     Ok(boxed(&arms[0], input, budget)?)
                 })
             }
+            (Type::Own(ty) | Type::Borrow(ty), _) => {
+                budget.spend(4)?;
+                let kind = u32::from_le_bytes(wire::take(input).ok_or_else(malformed)?);
+                let id = u64::from_le_bytes(wire::take(input).ok_or_else(malformed)?);
+                let table = handles.table.as_ref().ok_or_else(unsupported)?;
+                let resource = table.find((kind, id), ty)?;
+                match &self.ty {
+                    Type::Own(_) => handles.owned.push(id),
+                    _ => handles.lent.push(id),
+                }
+                Val::Resource(resource)
+            }
             _ => return Err(unsupported()),
         })
     }
 
-    pub fn encode(&self, v: &Val, out: &mut Vec<u8>, budget: &mut Budget) -> Result<(), Failure> {
-        let boxed =
+    pub fn encode(
+        &self,
+        v: &Val,
+        out: &mut Vec<u8>,
+        budget: &mut Budget,
+        handles: &mut Handles<'_>,
+    ) -> Result<(), Failure> {
+        let mut boxed =
             |ty: &Option<Self>, v: &Option<Box<Val>>, out: &mut _, budget: &mut _| match (ty, v) {
-                (Some(t), Some(v)) => t.encode(v, out, budget),
+                (Some(t), Some(v)) => t.encode(v, out, budget, handles),
                 (None, None) => Ok(()),
                 _ => Err(unsupported()),
             };
@@ -250,24 +295,24 @@ impl Codec {
                 budget.spend(8)?;
                 out.extend((items.len() as u32).to_le_bytes());
                 for v in items {
-                    t.encode(v, out, budget)?;
+                    t.encode(v, out, budget, handles)?;
                 }
             }
             (Inner::One(t), Val::Option(v)) => {
                 budget.spend(1)?;
                 out.push(v.is_some().into());
                 if let Some(v) = v {
-                    t.encode(v, out, budget)?;
+                    t.encode(v, out, budget, handles)?;
                 }
             }
             (Inner::Fields(fields), Val::Record(items)) if fields.len() == items.len() => {
                 for ((_, t), (_, v)) in fields.iter().zip(items) {
-                    t.encode(v, out, budget)?;
+                    t.encode(v, out, budget, handles)?;
                 }
             }
             (Inner::Fields(fields), Val::Tuple(items)) if fields.len() == items.len() => {
                 for ((_, t), v) in fields.iter().zip(items) {
-                    t.encode(v, out, budget)?;
+                    t.encode(v, out, budget, handles)?;
                 }
             }
             (
@@ -305,6 +350,13 @@ impl Codec {
                 };
                 out.push(tag);
                 boxed(&arms[usize::from(tag)], payload, out, budget)?;
+            }
+            (_, Val::Resource(resource)) => {
+                budget.spend(4)?;
+                let table = handles.table.as_mut().ok_or_else(unsupported)?;
+                let (kind, id) = table.insert(*resource)?;
+                out.extend(kind.to_le_bytes());
+                out.extend(id.to_le_bytes());
             }
             _ => return Err(unsupported()),
         }

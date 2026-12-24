@@ -611,3 +611,85 @@ pub fn fill_bernoulli(state: Int, count: Int, probability: F64) -> Result[(Array
   let (values, at) = bools(data, 1)
   Ok((values, int(data, at)))
 }
+
+// Impedance circuits, sequential networks and Safetensors files.
+fn done(source: Packet, op: String) -> Result[Unit, String] {
+  send(source, op)?
+  Ok(())
+}
+fn gradients(source: Packet, op: String) -> Result[(F64, Array[F64], Array[F64]), String] {
+  let data = send(source, op)?
+  let (weights, at) = floats(data, 9)
+  Ok((float(data, 1), weights, floats(data, at).0))
+}
+fn trained(source: Packet, op: String) -> Result[(Array[F64], Array[F64], Array[F64]), String] {
+  let data = send(source, op)?
+  let (weights, at) = floats(data, 1)
+  let (losses, at) = floats(data, at)
+  Ok((weights, losses, floats(data, at).0))
+}
+pub fn eis_impedance(codes: Array[Int], values: Array[F64], frequency: F64) -> Result[(F64, F64), String] {
+  let data = send(packet().ints(codes).floats(values).float(frequency), "Eis.impedance")?
+  Ok((float(data, 1), float(data, 9)))
+}
+pub fn eis_fit(codes: Array[Int], values: Array[F64], frequencies: Array[F64], re: Array[F64], im: Array[F64], weights: Array[F64]) -> Result[(Array[F64], Array[F64], Array[F64], Array[F64], F64, Int), String] {
+  let data = send(packet().ints(codes).floats(values).floats(frequencies).floats(re).floats(im).floats(weights), "Eis.fit")?
+  let (fitted, at) = floats(data, 1)
+  let (errors, at) = floats(data, at)
+  let (left, at) = floats(data, at)
+  let (right, at) = floats(data, at)
+  Ok((fitted, errors, left, right, float(data, at), int(data, at + 8)))
+}
+pub fn cnn_softmax_fit(limit: Int, rows: Array[Array[F64]], labels: Array[Int], classes: Int, rate: F64, steps: Int) -> Result[Array[F64], String] {
+  let mut source = packet().int(limit).int(rows.len())
+  for row in rows { source = source.floats(row) }
+  solution(source.ints(labels).int(classes).float(rate).int(steps), "Cnn.softmax_fit")
+}
+pub fn cnn_initialize(limit: Int, input: Array[Int], codes: Array[Int], seed: Int) -> Result[Array[F64], String] {
+  solution(packet().int(limit).ints(input).ints(codes).int(seed), "Cnn.initialize")
+}
+pub fn cnn_validate(limit: Int, input: Array[Int], codes: Array[Int], weights: Array[F64]) -> Result[Unit, String] {
+  done(packet().int(limit).ints(input).ints(codes).floats(weights), "Cnn.validate")
+}
+pub fn cnn_forward(limit: Int, input: Array[Int], codes: Array[Int], weights: Array[F64], x: Array[F64]) -> Result[(Array[Int], Array[F64]), String] {
+  let data = send(packet().int(limit).ints(input).ints(codes).floats(weights).floats(x), "Cnn.forward")?
+  let (shape, at) = ints(data, 1)
+  Ok((shape, floats(data, at).0))
+}
+pub fn cnn_backward(limit: Int, input: Array[Int], codes: Array[Int], weights: Array[F64], x: Array[F64], labels: Array[Int]) -> Result[(F64, Array[F64], Array[F64]), String] {
+  gradients(packet().int(limit).ints(input).ints(codes).floats(weights).floats(x).ints(labels), "Cnn.backward")
+}
+pub fn cnn_backward_mse(limit: Int, input: Array[Int], codes: Array[Int], weights: Array[F64], x: Array[F64], targets: Array[F64]) -> Result[(F64, Array[F64], Array[F64]), String] {
+  gradients(packet().int(limit).ints(input).ints(codes).floats(weights).floats(x).floats(targets), "Cnn.backward_mse")
+}
+pub fn cnn_train(limit: Int, input: Array[Int], codes: Array[Int], weights: Array[F64], x: Array[F64], labels: Array[Int], test: Array[F64], test_labels: Array[Int], options: Array[Int], rate: F64) -> Result[(Array[F64], Array[F64], Array[F64]), String] {
+  trained(packet().int(limit).ints(input).ints(codes).floats(weights).floats(x).ints(labels).floats(test).ints(test_labels).ints(options).float(rate), "Cnn.train")
+}
+pub fn cnn_train_regression(limit: Int, input: Array[Int], codes: Array[Int], weights: Array[F64], x: Array[F64], targets: Array[F64], test: Array[F64], test_targets: Array[F64], options: Array[Int], rate: F64) -> Result[(Array[F64], Array[F64], Array[F64]), String] {
+  trained(packet().int(limit).ints(input).ints(codes).floats(weights).floats(x).floats(targets).floats(test).floats(test_targets).ints(options).float(rate), "Cnn.train_regression")
+}
+pub fn cnn_cross_entropy(limit: Int, shape: Array[Int], logits: Array[F64], labels: Array[Int]) -> Result[(F64, Array[F64]), String] {
+  let data = send(packet().int(limit).ints(shape).floats(logits).ints(labels), "Cnn.cross_entropy")?
+  Ok((float(data, 1), floats(data, 9).0))
+}
+pub fn cnn_onnx(limit: Int, model: Array[Int]) -> Result[(Array[Int], Array[Int], Array[F64], Int), String] {
+  let data = send(packet().int(limit).octets(model)?, "Cnn.onnx")?
+  let (shape, at) = ints(data, 1)
+  let (codes, at) = ints(data, at)
+  let (weights, at) = floats(data, at)
+  Ok((shape, codes, weights, int(data, at)))
+}
+pub fn safetensors_save_cnn(spec: String, weights: Array[F64]) -> Result[Array[Int], String] {
+  Ok(octets(send(packet().text(spec).floats(weights), "Safetensors.save_cnn")?, 1).0)
+}
+pub fn safetensors_load_cnn(source: Array[Int]) -> Result[(String, Array[F64]), String] {
+  let data = send(packet().octets(source)?, "Safetensors.load_cnn")?
+  let (spec, at) = text(data, 1)
+  Ok((spec, floats(data, at).0))
+}
+pub fn safetensors_load(source: Array[Int], name: String) -> Result[(String, Array[Int], Array[F64]), String] {
+  let data = send(packet().octets(source)?.text(name), "Safetensors.load")?
+  let (dtype, at) = text(data, 1)
+  let (shape, at) = ints(data, at)
+  Ok((dtype, shape, floats(data, at).0))
+}

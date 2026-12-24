@@ -219,7 +219,7 @@ pdffonts figure.pdf
 
 SVG は外部ツール不要です。PDF、EPS、PNG、TIFF は Inkscape 1.x、TIFF は加えて ImageMagick の `convert` を PATH に置きます。解像度は既定 600 dpi、指定範囲 72〜2400 dpi で、ラスター化は 6,400 万画素までです。PDF ではフォントを埋め込み、EPS では文字をアウトライン化します。指定書体が無いと代替されるため、投稿前に `pdffonts` の書体と `emb` 列を確認します。89 × 65 mm なら `pdfinfo` のページサイズは約 252.28 × 184.25 pt です。
 
-`plot.publication` の JSON は最大 32 MiB です（`shiki plot` の入力も同じ）。物理寸法を保持するためブラウザでは静止画として表示します。Playground は Wasm で動作します。JavaScript トランスパイラは図の JSON エンコードに未対応です。単体のネイティブ・WASI 出力には必要な実行系を同梱できます。
+`plot.publication` の JSON は最大 32 MiB です（`shiki plot` の入力も同じ）。物理寸法を保持するためブラウザでは静止画として表示します。Playground は Wasm で動作します。JavaScript トランスパイラは図の JSON エンコードに未対応です。WASI Preview 1 の出力には必要な実行系を同梱できます。ネイティブのビルドは、論文用の図（`plot.paper` など）を使うと `SHK-B001` で止まるので、`shiki run` か `shiki plot` を使ってください。
 
 ### 文字列の大きさを測る
 

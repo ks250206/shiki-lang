@@ -1,0 +1,18 @@
+package acme:count;
+interface meter {
+  resource counter {
+    constructor(start: s64);
+    add: func(n: s64) -> s64;
+    value: func() -> s64;
+    grow: func(to: s64) -> s64;
+    swap: func(n: s64) -> s64;
+    join: static func(a: counter, b: borrow<counter>) -> counter;
+    split: static func(a: counter, at: s64) -> result<counter, string>;
+  }
+  total: func(a: borrow<counter>, b: borrow<counter>) -> s64;
+  finish: func(c: counter) -> s64;
+}
+world app {
+  import note: func(s: string, n: s64);
+  export meter;
+}

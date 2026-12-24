@@ -394,6 +394,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B006" => {
             "The compiler generated invalid code. Report the whole message with the program; no other backend is tried in its place."
         }
+        "SHK-B007" => {
+            "Drop --pipeline legacy or SHIKI_PIPELINE=legacy. A native build then compiles the whole program, and reports SHK-B001 at what it cannot compile. shiki run uses the interpreter."
+        }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",

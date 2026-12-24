@@ -77,6 +77,19 @@ fn inline_esm_helper(src: &str) -> String {
     stripped.replace("\nexport ", "\n")
 }
 
+/// The `shiki:formats` host. The modules behind it go inside its function,
+/// where a program without TOML and YAML never evaluates them.
+fn formats_module() -> String {
+    let modules = [
+        include_str!("wasmgc/formatvalues.mjs"),
+        include_str!("javascript/documents.mjs"),
+        include_str!("javascript/yamlread.mjs"),
+    ]
+    .map(super::javascript::strip_esm_export)
+    .concat();
+    inline_esm_helper(include_str!("wasmgc/formats.mjs")).replace("  //@modules\n", &modules)
+}
+
 /// The portable, zero-Node-API ES module host glue for browsers, Cloudflare
 /// Workers, Deno, Bun, and Node.js 24+ (ADR 0290).
 ///
@@ -101,6 +114,8 @@ pub fn portable_host() -> String {
     out.push_str(&inline_esm_helper(include_str!("wasmgc/crypto.mjs")));
     out.push('\n');
     out.push_str(&inline_esm_helper(&compute::module()));
+    out.push('\n');
+    out.push_str(&formats_module());
     out.push('\n');
     out.push_str(&strip_relative_imports(include_str!("wasmgc/host.mjs")));
     out

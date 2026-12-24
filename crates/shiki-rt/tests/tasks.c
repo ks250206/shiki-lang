@@ -42,6 +42,8 @@ const __typeof__(shiki_program_frames) shiki_program_frames = {
 U shiki_program_main(Context *ctx, int64_t *out) { (void)ctx; (void)out; return 0; }
 
 static uint64_t now, released, offered, cost;
+static uint32_t reply = SHIKI_HOST_V2_BUSY;
+static void *kept; // The message of a waiting sender.
 uint32_t shiki_host_v2_check_abi(uint32_t v) { return v != SHIKI_HOST_V2_ABI_VERSION; }
 uint32_t shiki_host_v2_close(uint64_t h) { (void)h; return 0; }
 uint32_t shiki_host_v2_release(uint64_t h) { released = released * 100 + h; return 0; }
@@ -51,12 +53,23 @@ uint32_t shiki_host_v2_executor_open(const ShikiHostV2Callbacks *c, uint32_t n, 
 uint32_t shiki_host_v2_executor_close(uint64_t r) { (void)r; return 0; }
 uint32_t shiki_host_v2_counters(ShikiHostV2Counters *c) { memset(c, 0, sizeof *c); return 0; }
 uint64_t shiki_host_v2_now(void) { return now; }
-uint32_t shiki_host_v2_channel_new(int64_t n, uint64_t *out, const char **e) {
+// Only this constructor permits the provider to keep a message (OFFERED).
+uint32_t shiki_host_v2_rendezvous_channel_new(int64_t n, uint64_t *out, const char **e) {
     (void)n; (void)e; *out = 41; return 0;
 }
 uint32_t shiki_host_v2_channel_send(uint64_t t, uint64_t h, const ShikiHostV2Item *item, uint32_t wait, const char **e) {
-    (void)t; (void)wait; (void)e;
+    (void)t; (void)wait;
     assert(h == 41);
+    if (reply == SHIKI_HOST_V2_FAILED) *e = "channel closed";
+    // A sender whose message the provider has only asks for the result.
+    if (kept) {
+        assert(!item && wait);
+        return reply;
+    }
+    if (reply == SHIKI_HOST_V2_OFFERED) {
+        kept = item->data;
+        return reply;
+    }
     ++offered;
     cost = item->cost;
     return SHIKI_HOST_V2_BUSY; // The sender keeps the message.
@@ -65,6 +78,7 @@ uint32_t shiki_host_v2_atomic_new(int64_t bits, uint64_t *out) { (void)bits; *ou
 // The rest is linked, never called.
 #define UNUSED(name, ...) uint32_t name(__VA_ARGS__) { abort(); }
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+UNUSED(shiki_host_v2_channel_new, int64_t n, uint64_t *o, const char **e)
 UNUSED(shiki_host_v2_task_spawn, uint64_t p, void *d, uint32_t *c)
 UNUSED(shiki_host_v2_task_group, uint64_t p, uint32_t k, uint64_t w, uint64_t n, uint64_t g)
 UNUSED(shiki_host_v2_task_block, uint64_t t)
@@ -333,6 +347,48 @@ static void messages(void) {
     task_finish(NULL);
 }
 
+// At capacity 0 the provider owns the message while its sender waits. Each
+// message is released once, however the wait ends.
+static void rendezvous(void) {
+    Counts c = {0};
+    Context ctx = {.user = &c};
+    const Site params = {.imm = 3};
+    Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &c, &params);
+    assert(f);
+    f->slots[0] = (Slot){.kind = INTEGER, .word = 0};
+    assert(!perform(&ctx, f, CHANNEL_NEW, 1));
+    assert(!perform(&ctx, f, TASK_HANDLE, 0));
+    f->slots[0] = take(&f->slots[2]);
+    for (int round = 0; round < 3; ++round) {
+        f->slots[1] = record(f, "Box\0n\0", (Slot){.kind = INTEGER, .word = round});
+        Header *box = f->slots[1].owner;
+        reply = SHIKI_HOST_V2_OFFERED;
+        for (int wait = 0; wait < 2; ++wait) {
+            assert(!perform(&ctx, f, CHANNEL_SEND, 2));
+            assert(f->slots[2].word == BLOCKED_STATUS && current->offered && kept);
+            assert(((Slot *)kept)->owner == box);
+        }
+        if (round == 2) task_abandon(current); // A cancellation.
+        else {
+            reply = round ? SHIKI_HOST_V2_FAILED : SHIKI_HOST_V2_OK;
+            assert(!perform(&ctx, f, CHANNEL_SEND, 2));
+            assert(f->slots[2].word == (round ? FAILED_STATUS : 1));
+        }
+        assert(!current->offered);
+        task_release(kept);
+        kept = NULL;
+        release(f, &f->slots[1]);
+    }
+    reply = SHIKI_HOST_V2_BUSY;
+    release(f, &f->slots[0]);
+    shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+    merge_counts(&c, &residual);
+    residual = (Counts){0};
+    assert(c.alloc_count == c.free_count);
+    released = 0;
+    task_finish(NULL);
+}
+
 static void sleep_limits(void) {
     assert(!sleep_error(0) && !sleep_error(10000));
     assert(!strcmp(sleep_error(-1), "negative duration"));
@@ -445,6 +501,7 @@ int main(void) {
     sections();
     resumed_section();
     messages();
+    rendezvous();
     sharing();
     sleep_limits();
     host_finish();

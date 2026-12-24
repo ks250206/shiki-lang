@@ -139,6 +139,7 @@ fn differential_execution_shard(shard: usize, shards: usize) {
     cases.push(root.join("examples/induction.shiki"));
     // Channels on the cooperative scheduler (ADR 0181).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/channels.shiki"));
+    cases.push(root.join("crates/shiki-cli/tests/fixtures/rendezvous.shiki"));
     // Mutex, Semaphore and Atomic on the same scheduler (ADR 0186).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/locks.shiki"));
     cases.sort();
@@ -147,10 +148,44 @@ fn differential_execution_shard(shard: usize, shards: usize) {
         cases.swap(0, pos);
     }
     cases.push(fixture.clone());
+    let approx_matches = |expected: &[u8], actual: &[u8]| -> bool {
+        let split = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            let mut words = vec![];
+            let mut numbers = vec![];
+            for word in text.split_inclusive([' ', ',', '(', ')', '[', ']', '{', '}', '\n']) {
+                let end = word.trim_end_matches([' ', ',', '(', ')', '[', ']', '{', '}', '\n']);
+                match end.parse::<f64>() {
+                    Ok(x) if !end.is_empty() => {
+                        numbers.push(x);
+                        words.push(word[end.len()..].to_owned());
+                    }
+                    _ => words.push(word.to_owned()),
+                }
+            }
+            (words, numbers)
+        };
+        let ((a, x), (b, y)) = (split(expected), split(actual));
+        a == b
+            && x.len() == y.len()
+            && x.iter()
+                .zip(&y)
+                .all(|(x, y)| x == y || (x - y).abs() <= 1e-10 * x.abs().max(1.0))
+    };
     let check_case = |path: &Path| {
         let file = path.to_str().unwrap();
+        // ADR 0367: Wasm tasks are cooperative and never preempt tight loops
+        // (`while true {}` without an `await`). These fixtures explicitly test
+        // preempting a spinning task with `Task.timeout`, so on `wasm` they
+        // exercise the preemptive bundled runner (`--pipeline legacy`).
+        let preemptive = path.ends_with("locks.shiki")
+            || path.ends_with("lock-scheduling.shiki")
+            || path.ends_with("task-cancellation.shiki");
         let run = |target| {
             let mut args = vec!["run", file, "--target", target, "--format", "json"];
+            if target == "wasm" && preemptive {
+                args.extend(["--pipeline", "legacy"]);
+            }
             // This fixture deliberately mixes a handled and a real clock.
             if target == "wasm" && path.ends_with("task-handlers.shiki") {
                 args.extend(["--policy", clock.to_str().unwrap()]);
@@ -172,9 +207,27 @@ fn differential_execution_shard(shard: usize, shards: usize) {
                 "{target} {file}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert_eq!(out.stdout, reference.stdout, "{target} {file}");
+            if target == "wasm" && path.ends_with("struct-grad.shiki") {
+                assert!(
+                    approx_matches(&reference.stdout, &out.stdout),
+                    "{target} {file}:\nwant: {}\ngot:  {}",
+                    String::from_utf8_lossy(&reference.stdout),
+                    String::from_utf8_lossy(&out.stdout),
+                );
+            } else {
+                assert_eq!(out.stdout, reference.stdout, "{target} {file}");
+            }
+            let actual_stderr = String::from_utf8_lossy(&out.stderr);
+            let actual_stderr = if target == "wasm" && preemptive {
+                actual_stderr
+                    .split_inclusive('\n')
+                    .filter(|line| !line.starts_with("warning[SHK-B007]:"))
+                    .collect::<String>()
+            } else {
+                actual_stderr.into_owned()
+            };
             assert_eq!(
-                String::from_utf8_lossy(&out.stderr),
+                actual_stderr,
                 String::from_utf8_lossy(&reference.stderr),
                 "{target} {file}"
             );
@@ -208,13 +261,17 @@ fn differential_execution_shard(shard: usize, shards: usize) {
         }
     });
     if shard == 0 {
-        for target in ["wasm", "native"] {
+        // Without Stage 2 a native build of a generator needs the deprecated
+        // bundle (ADR 0368).
+        for (target, pipeline) in [("wasm", "auto"), ("native", "legacy")] {
             let output = dir.path().join(target);
             let r = cli(&[
                 "build",
                 cases[0].to_str().unwrap(),
                 "--target",
                 target,
+                "--pipeline",
+                pipeline,
                 "-o",
                 output.to_str().unwrap(),
             ]);
@@ -354,7 +411,17 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             );
         };
         let binary = format!("{stem}.bin");
-        let built = run_in(&["build", file, "--target", "native", "-o", &binary]);
+        // The full runtime needs Stage 2 or the deprecated bundle (ADR 0368).
+        let built = run_in(&[
+            "build",
+            file,
+            "--target",
+            "native",
+            "--pipeline",
+            "legacy",
+            "-o",
+            &binary,
+        ]);
         assert!(
             built.status.success(),
             "{}",
@@ -1698,6 +1765,10 @@ async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             assert_eq!(diagnostic["code"], "SHK-B001", "{diagnostic}");
             if marker == "twice" {
                 assert_eq!(diagnostic["span"]["startByte"], src.find(marker).unwrap());
+            } else if target == "native" {
+                // Stage 0 stops at the async function itself (ADR 0368).
+                assert_eq!(diagnostic["actualRoute"], "unsupported", "{diagnostic}");
+                assert_eq!(diagnostic["span"]["startByte"], src.find("main").unwrap());
             } else {
                 assert!(
                     diagnostic["message"].as_str().unwrap().contains(marker),

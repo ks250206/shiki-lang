@@ -1,0 +1,296 @@
+module wasm_code
+
+// The binary encoding of WebAssembly that wasmgc.shiki, wasm_tasks.shiki and
+// component.shiki share: numbers, sections, value and composite types, and the
+// instructions of the GC and exception proposals.
+
+// ---- binary encoding -------------------------------------------------------
+
+pub fn uleb(n: Int) -> Array[Int] {
+  let mut v = n
+  let mut out: Array[Int] = []
+  loop {
+    let byte = v % 128
+    v = v / 128
+    if v == 0 {
+      out = out.push(byte)
+      break
+    }
+    out = out.push(byte + 128)
+  }
+  out
+}
+
+pub fn sleb(n: Int) -> Array[Int] {
+  let mut v = n
+  let mut out: Array[Int] = []
+  loop {
+    let byte = (v % 128 + 128) % 128
+    v = (v - byte) / 128
+    let sign = byte >= 64
+    if v == 0 && !sign || v == -1 && sign {
+      out = out.push(byte)
+      break
+    }
+    out = out.push(byte + 128)
+  }
+  out
+}
+
+// The eight little-endian bytes of `bits`.
+pub fn le64(bits: Int) -> Array[Int] {
+  let mut v = bits
+  let mut out: Array[Int] = []
+  for _ in 0..<8 {
+    let byte = (v % 256 + 256) % 256
+    v = (v - byte) / 256
+    out = out.push(byte)
+  }
+  out
+}
+
+pub fn utf8(n: Int) -> Array[Int] {
+  if n < 0x80 {
+    [n]
+  } else if n < 0x800 {
+    [0xc0 + n / 64, 0x80 + n % 64]
+  } else if n < 0x10000 {
+    [0xe0 + n / 4096, 0x80 + n / 64 % 64, 0x80 + n % 64]
+  } else {
+    [0xf0 + n / 262144, 0x80 + n / 4096 % 64, 0x80 + n / 64 % 64, 0x80 + n % 64]
+  }
+}
+
+pub fn bytes(s: String) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for c in s.chars() {
+    out = out.concat(utf8(c.to_int()))
+  }
+  out
+}
+
+pub fn name(s: String) -> Array[Int] {
+  let b = bytes(s)
+  uleb(b.len()).concat(b)
+}
+
+pub fn vector(count: Int, body: Array[Int]) -> Array[Int] {
+  uleb(count).concat(body)
+}
+
+pub fn section(id: Int, body: Array[Int]) -> Array[Int] {
+  [id].concat(uleb(body.len())).concat(body)
+}
+
+pub fn hex(bs: Array[Int]) -> String {
+  let digits: Array[Char] = "0123456789abcdef".chars().collect()
+  let mut out = ""
+  for b in bs {
+    out += digits[b / 16].to_string() + digits[b % 16].to_string()
+  }
+  out
+}
+
+// ---- value and composite types ----------------------------------------------
+
+pub enum Val {
+  I32,
+  I64,
+  F32,
+  F64,
+  // Nullable, concrete type index.
+  Ref(Bool, Int),
+  // `(ref null struct)`, the closure environment.
+  AnyStruct,
+}
+
+pub fn enc_val(v: Val) -> Array[Int] {
+  match v {
+    Val.I32 => [0x7f],
+    Val.I64 => [0x7e],
+    Val.F32 => [0x7d],
+    Val.F64 => [0x7c],
+    Val.Ref(n, i) => [if n { 0x63 } else { 0x64 }].concat(sleb(i)),
+    Val.AnyStruct => [0x6b],
+  }
+}
+
+pub fn val_key(v: Val) -> String {
+  hex(enc_val(v))
+}
+
+pub fn is_ref(v: Val) -> Bool {
+  match v {
+    Val.Ref(_, _) => true,
+    Val.AnyStruct => true,
+    _ => false,
+  }
+}
+
+pub fn nullable(v: Val) -> Val {
+  match v {
+    Val.Ref(_, i) => Val.Ref(true, i),
+    _ => v,
+  }
+}
+
+pub fn reference(i: Int) -> Val {
+  Val.Ref(false, i)
+}
+
+pub enum Storage {
+  S8,
+  S16,
+  SVal(Val),
+}
+
+pub struct FieldType {
+  pub storage: Storage,
+  pub mutable: Bool,
+}
+
+pub enum Composite {
+  CStruct(Array[FieldType]),
+  CArray(FieldType),
+  CFunc(Array[Val], Array[Val]),
+}
+
+pub struct SubType {
+  pub is_final: Bool,
+  pub supertype: Option[Int],
+  pub composite: Composite,
+}
+
+pub fn field(v: Val) -> FieldType {
+  FieldType { storage: Storage.SVal(v), mutable: false }
+}
+
+pub fn record(fields: Array[Val]) -> Composite {
+  let mut fs: Array[FieldType] = []
+  for v in fields {
+    fs = fs.push(field(v))
+  }
+  Composite.CStruct(fs)
+}
+
+pub fn subtype(c: Composite) -> SubType {
+  SubType { is_final: true, supertype: None, composite: c }
+}
+
+pub fn enc_field(f: FieldType) -> Array[Int] {
+  let s = match f.storage {
+    Storage.S8 => [0x78],
+    Storage.S16 => [0x77],
+    Storage.SVal(v) => enc_val(v),
+  }
+  s.push(if f.mutable { 1 } else { 0 })
+}
+
+pub fn enc_vals(vs: Array[Val]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for v in vs {
+    out = out.concat(enc_val(v))
+  }
+  vector(vs.len(), out)
+}
+
+pub fn enc_composite(c: Composite) -> Array[Int] {
+  match c {
+    Composite.CStruct(fs) => {
+      let mut out: Array[Int] = []
+      for f in fs {
+        out = out.concat(enc_field(f))
+      }
+      [0x5f].concat(vector(fs.len(), out))
+    },
+    Composite.CArray(f) => [0x5e].concat(enc_field(f)),
+    Composite.CFunc(ps, rs) => [0x60].concat(enc_vals(ps)).concat(enc_vals(rs)),
+  }
+}
+
+pub fn enc_subtype(s: SubType) -> Array[Int] {
+  let mut out: Array[Int] = []
+  if s.supertype.is_some() || !s.is_final {
+    out = out.push(if s.is_final { 0x4f } else { 0x50 })
+    out = match s.supertype {
+      Some(i) => out.concat([1]).concat(uleb(i)),
+      None => out.push(0),
+    }
+  }
+  out.concat(enc_composite(s.composite))
+}
+
+pub fn func_type(params: Array[Val], results: Array[Val]) -> Array[Int] {
+  enc_composite(Composite.CFunc(params, results))
+}
+
+// ---- instructions ------------------------------------------------------------
+
+pub fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
+pub fn i64c(n: Int) -> Array[Int] { [0x42].concat(sleb(n)) }
+pub fn call(f: Int) -> Array[Int] { [0x10].concat(uleb(f)) }
+pub fn return_call(f: Int) -> Array[Int] { [0x12].concat(uleb(f)) }
+pub fn call_ref(t: Int) -> Array[Int] { [0x14].concat(uleb(t)) }
+pub fn lset(i: Int) -> Array[Int] { [0x21].concat(uleb(i)) }
+pub fn ltee(i: Int) -> Array[Int] { [0x22].concat(uleb(i)) }
+pub fn raw_get(i: Int) -> Array[Int] { [0x20].concat(uleb(i)) }
+pub fn gget(i: Int) -> Array[Int] { [0x23].concat(uleb(i)) }
+pub fn gset(i: Int) -> Array[Int] { [0x24].concat(uleb(i)) }
+pub fn br(d: Int) -> Array[Int] { [0x0c].concat(uleb(d)) }
+pub fn br_if(d: Int) -> Array[Int] { [0x0d].concat(uleb(d)) }
+pub fn gc(op: Int) -> Array[Int] { [0xfb].concat(uleb(op)) }
+pub fn read(t: Int, k: Int) -> Array[Int] { gc(2).concat(uleb(t)).concat(uleb(k)) }
+pub fn struct_new(t: Int) -> Array[Int] { gc(0).concat(uleb(t)) }
+pub fn cast(t: Int) -> Array[Int] { gc(0x16).concat(sleb(t)) }
+pub fn array_get(t: Int) -> Array[Int] { gc(0x0b).concat(uleb(t)) }
+pub fn array_get_u(t: Int) -> Array[Int] { gc(0x0d).concat(uleb(t)) }
+pub fn array_set(t: Int) -> Array[Int] { gc(0x0e).concat(uleb(t)) }
+pub fn array_new_default(t: Int) -> Array[Int] { gc(0x07).concat(uleb(t)) }
+pub fn array_copy(t: Int) -> Array[Int] { gc(0x11).concat(uleb(t)).concat(uleb(t)) }
+pub fn ref_func(f: Int) -> Array[Int] { [0xd2].concat(uleb(f)) }
+
+pub const BLOCK: Array[Int] = [0x02, 0x40]
+pub const LOOP: Array[Int] = [0x03, 0x40]
+pub const IF: Array[Int] = [0x04, 0x40]
+pub const IF_I32: Array[Int] = [0x04, 0x7f]
+pub const ELSE: Array[Int] = [0x05]
+pub const END: Array[Int] = [0x0b]
+pub const UNREACHABLE: Array[Int] = [0x00]
+pub const RETURN: Array[Int] = [0x0f]
+pub const DROP: Array[Int] = [0x1a]
+pub const THROW0: Array[Int] = [0x08, 0x00]
+pub const AS_NON_NULL: Array[Int] = [0xd4]
+pub const ARRAY_LEN: Array[Int] = [0xfb, 0x0f]
+pub const I32_EQZ: Array[Int] = [0x45]
+pub const I32_EQ: Array[Int] = [0x46]
+pub const I32_NE: Array[Int] = [0x47]
+pub const I32_LT_U: Array[Int] = [0x49]
+pub const I32_GT_U: Array[Int] = [0x4b]
+pub const I32_GE_U: Array[Int] = [0x4f]
+pub const I32_ADD: Array[Int] = [0x6a]
+pub const I32_SUB: Array[Int] = [0x6b]
+pub const I32_AND: Array[Int] = [0x71]
+pub const I32_OR: Array[Int] = [0x72]
+pub const I64_EQZ: Array[Int] = [0x50]
+pub const I64_EQ: Array[Int] = [0x51]
+pub const I64_NE: Array[Int] = [0x52]
+pub const I64_LT_S: Array[Int] = [0x53]
+pub const I64_GT_S: Array[Int] = [0x55]
+pub const I64_GT_U: Array[Int] = [0x56]
+pub const I64_GE_U: Array[Int] = [0x5a]
+pub const I64_ADD: Array[Int] = [0x7c]
+pub const I64_SUB: Array[Int] = [0x7d]
+pub const I64_MUL: Array[Int] = [0x7e]
+pub const I64_DIV_S: Array[Int] = [0x7f]
+pub const I64_REM_S: Array[Int] = [0x81]
+pub const I32_WRAP: Array[Int] = [0xa7]
+pub const I64_EXTEND_U: Array[Int] = [0xad]
+pub const I64_REINTERPRET: Array[Int] = [0xbd]
+
+pub fn flat(ops: Array[Array[Int]]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for o in ops {
+    out = out.concat(o)
+  }
+  out
+}

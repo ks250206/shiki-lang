@@ -1,0 +1,36 @@
+struct Row { x: F64 }
+
+// The text of a decoded number must name the nearest F64, not a neighbour.
+fn all(xs: Array[String]) effects { Console } {
+  let json: Result[Array[F64], String] = Json.decode("[" + xs.join(", ") + "]")
+  println(json)
+  let numbers = json.unwrap()
+  let csv: Array[Row] = Csv.decode("x\n" + xs.join("\n") + "\n").unwrap()
+  println(csv.iter().map(fn(row: Row) { row.x }).collect() == numbers)
+  println((Json.encode(numbers), Csv.encode(csv)))
+}
+
+fn main() effects { Console } {
+  all(["0.07", "0.57", "1.15", "4.35", "0.1", "0.3", "123.456", "6.02214076e23", "1.2345678901234568e20", "1e22", "1e23", "-2.5e-7"])
+  // Extremes, the subnormal range and signed zeros.
+  all(["1.7976931348623157e308", "2.2250738585072014e-308", "2.2250738585072011e-308", "5e-324", "4.9406564584124654e-324", "2.4703282292062328e-324", "2.4703282292062327e-324", "1e-400", "-0.0", "-1e-999", "0e999"])
+  // Midpoints: ties go to even, and one far digit decides.
+  let far = "0".repeat(900)
+  all(["9007199254740993", "9007199254740993.0", "9007199254740995.0", "9007199254740993." + far + "1", "9007199254740992." + "9".repeat(900), "0." + far + "5e900", "1" + far + "e-900"])
+  let half = "1.00000000000000011102230246251565404236316680908203125"
+  all([half, half + far + "1", "1.00000000000000011102230246251565404236316680908203124", "8.5899345920000001e9", "0.500000000000000166533453693773481063544750213623046875"])
+  for text in ["1e309", "-1.7976931348623159e308", "1e99999999999999999999"] {
+    let json: Result[F64, String] = Json.decode(text)
+    let csv: Result[Array[Row], String] = Csv.decode("x\n" + text + "\n")
+    println((json, csv))
+  }
+  // Hundredths, and seven places with more digits than an exact power of ten.
+  let mut wrong = 0
+  for i in 1..<2000 {
+    let short: F64 = Json.decode((i / 100).to_string() + "." + (if i % 100 < 10 { "0" } else { "" }) + (i % 100).to_string()).unwrap()
+    if short != i.to_f64() / 100.0 { wrong += 1 }
+    let long: F64 = Json.decode((i * 7919).to_string() + "e-7").unwrap()
+    if long != (i * 7919).to_f64() / 1.0e7 { wrong += 1 }
+  }
+  println(wrong)
+}

@@ -17,6 +17,7 @@ mod generator;
 #[cfg(not(target_family = "wasm"))]
 mod html;
 mod numeric;
+mod owners;
 mod parallel;
 pub(crate) use numeric::core_ir::CoreVm;
 
@@ -550,6 +551,7 @@ impl Checked<'_> {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),
@@ -715,6 +717,7 @@ impl Checked<'_> {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),
@@ -768,6 +771,7 @@ impl Checked<'_> {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
             call_stack: Vec::new(),
@@ -1034,6 +1038,7 @@ impl Checked<'_> {
                     numeric_cache: Default::default(),
                     constants: Default::default(),
                     resolved: Default::default(),
+                    owners: Default::default(),
                     envs: Vec::new(),
                     fuel: Some(std::cell::Cell::new(COMPTIME_STEP_BUDGET)),
                     call_stack: Vec::new(),
@@ -1539,6 +1544,7 @@ struct Vm<'a> {
     /// The value of each use of a name that no local binds (`Kind.Unit`,
     /// `F64.PI`, a function).
     resolved: crate::types::SpanMap<Value>,
+    owners: owners::Owners,
     envs: Vec<Env>,
     /// Deterministic step & size budget used during compile-time invariant
     /// validation on both native and wasm targets (ADR 0111).
@@ -2513,6 +2519,32 @@ impl Vm<'_> {
     }
 
     fn statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
+        if self.owning() {
+            return self.owning_statement(stmt, env);
+        }
+        self.plain_statement(stmt, env)
+    }
+
+    #[inline(never)]
+    fn owning_statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
+        let kept = self.kept();
+        let result = if matches!(stmt, Statement::Bind(..) | Statement::Let { .. }) {
+            env.push(ScopeFrame::new());
+            let result = self.plain_statement(stmt, env);
+            let new = env.pop().unwrap();
+            let frame = env.last_mut().unwrap();
+            self.keep_shadowed(&new, frame);
+            frame.extend_from(new);
+            result
+        } else {
+            self.plain_statement(stmt, env)
+        };
+        self.keep_borrowed(kept, env.last_mut().unwrap());
+        result
+    }
+
+    #[inline(always)]
+    fn plain_statement(&mut self, stmt: &Statement, env: &mut Env) -> Result<(), Exit> {
         match stmt {
             Statement::Bind(p, _, value) => {
                 let v = self.expr(value, env)?;
@@ -2964,6 +2996,7 @@ impl Vm<'_> {
         #[cfg(target_family = "wasm")]
         crate::portable::check(expr.span)?;
         self.expr_depth += 1;
+        let kept = self.kept();
         // Check on first entry (`expr_depth == 1`) and every 8 levels so
         // small-stack worker threads grow immediately without overflowing.
         let res = if (self.expr_depth & 7) == 1 {
@@ -2972,6 +3005,10 @@ impl Vm<'_> {
             self.eval(expr, env)
         };
         self.expr_depth -= 1;
+        // A field may borrow from its base for the expression around it.
+        if self.kept() > kept && !matches!(expr.kind, ExprKind::Field(..)) {
+            self.settle(kept);
+        }
         if self.fuel.is_some()
             && let Ok(ref value) = res
         {
@@ -3330,7 +3367,11 @@ impl Vm<'_> {
             Quantifier(..) => Ok(Value::Lit(Literal::Bool(true))),
             Lit(l) => Ok(Value::Lit(self.globals.literal(l, span))),
             Var(n) => {
-                if self.moves(n)
+                if self.owning()
+                    && let Some(v) = self.take_owner(env, n)
+                {
+                    Ok(v)
+                } else if self.moves(n)
                     && let Some(v) = take(env, n)
                 {
                     Ok(v)
@@ -3359,7 +3400,7 @@ impl Vm<'_> {
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
             Update(_, fields, base) => self.update_expr(fields, base, span, env),
-            Field(base, n) => self.field_expr(base, n, env),
+            Field(base, n) => self.field_expr(base, n, span, env),
             #[cfg(not(target_family = "wasm"))]
             Unary(op, v) if op == "await" => self.await_task(v, env),
             Unary(op, v) => self.unary_expr(op, v, span, env),
@@ -3779,7 +3820,10 @@ impl Vm<'_> {
                 for ((_, e), &slot) in fields.iter().zip(&layout.slots) {
                     values[slot] = self.expr(e, env)?;
                 }
-                let value = Value::record_from(layout, values, span)?;
+                let mut value = Value::record_from(layout, values, span)?;
+                if self.owning() {
+                    self.own(&mut value);
+                }
                 if checked && self.globals.guarded(&name.text) {
                     self.checked_record(value, span)?
                 } else {
@@ -3790,7 +3834,10 @@ impl Vm<'_> {
                 for (n, e) in fields {
                     values.insert(n.text.clone(), self.expr(e, env)?);
                 }
-                let value = Value::record(&name.text, values, span)?;
+                let mut value = Value::record(&name.text, values, span)?;
+                if self.owning() {
+                    self.own(&mut value);
+                }
                 if checked && self.globals.guarded(&name.text) {
                     self.checked_record(value, span)?
                 } else {
@@ -3819,8 +3866,13 @@ impl Vm<'_> {
     }
 
     #[inline(never)]
-    fn field_expr(&mut self, base: &Expr, n: &Name, env: &mut Env) -> Eval {
+    fn field_expr(&mut self, base: &Expr, n: &Name, span: Span, env: &mut Env) -> Eval {
         use ExprKind::Var;
+        if self.owning()
+            && let Some(value) = self.owned_field(base, n, span, env)?
+        {
+            return Ok(value);
+        }
         Ok({
             #[cfg(not(target_family = "wasm"))]
             let no_dbg = self.control.debugger.is_none();
@@ -4299,6 +4351,7 @@ impl Session {
             numeric_cache: Default::default(),
             constants: Default::default(),
             resolved: Default::default(),
+            owners: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),

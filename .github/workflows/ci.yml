@@ -50,6 +50,7 @@ jobs:
       - run: python3 -B scripts/test_bench_regression.py
       - run: python3 -B scripts/test_native_coverage.py
       - run: python3 -B scripts/test_core_parity.py
+      - run: python3 -B scripts/test_native_aot.py
       - run: python3 -B scripts/test_cleanroom_e2e.py
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py
@@ -96,7 +97,7 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
-      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
   # Build release Linux CLI, compiler bridge, native provider archives, and
@@ -136,7 +137,7 @@ jobs:
           mapfile -t test_args < <(python3 -c '
           import re, tomllib
           data = tomllib.load(open("crates/shiki-cli/Cargo.toml", "rb"))
-          pat = re.compile(r"^(selfhost_|backends$|numeric_targets$|portable_standard$|portable_simd$|parallel_array$|wasm_compute$|suite$)")
+          pat = re.compile(r"^(selfhost_|backends$|numeric_targets$|portable_standard$|portable_simd$|parallel_array$|wasm_compute$|wasm_opt$|suite$)")
           for t in data.get("test", []):
               if pat.match(t["name"]):
                   print("--test")
@@ -328,7 +329,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/nextest"
           cargo +stable nextest archive --locked --release -p shiki-cli \
-            --test wasip2 --test wasi_host --test wasi_http_sockets \
+            --test wasip2 --test wasi_host --test wasi_http_sockets --test wasip2_interruptible_net \
             --test wasm_provider_contract --test interop --test selfhost_routes \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-wasi-tests.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -389,13 +390,16 @@ jobs:
             --extract-to . \
             --extract-overwrite \
             --partition hash:${{ matrix.shard }} \
-            -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+            -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$|wasm_opt$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
           SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
           SHIKI_TEST_COMPILER_HOST_LIB: ${{ github.workspace }}/target/release/libshiki_compiler.so
 
-  # Documented example parity against Native Core (592 examples), parallelized independently of selfhost shards.
+  # Fails on any `legacy_fallback` of a default Native build (ADR 0368). All
+  # suites of the repository, with its proofs; the programs and proofs of
+  # benchmarks-shiki (--external) are checked by hand. Parallelized independently
+  # of selfhost shards.
   native-coverage:
     needs: [scope, selfhost-bootstrap, linux-test-build]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
@@ -410,6 +414,25 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - id: z3-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/z3-debs
+          key: z3-debs-${{ runner.os }}-${{ env.ImageOS }}-${{ env.ImageVersion }}-v1
+      - name: Install Z3
+        run: |
+          if [ "${{ steps.z3-cache.outputs.cache-hit }}" = "true" ] && sudo dpkg -i ~/.cache/z3-debs/*.deb; then
+            true
+          else
+            sudo apt-get update -qq
+            sudo apt-get -f install -y -qq
+            sudo apt-get clean
+            sudo apt-get install -y --download-only z3
+            mkdir -p ~/.cache/z3-debs
+            rm -f ~/.cache/z3-debs/*.deb
+            cp /var/cache/apt/archives/*.deb ~/.cache/z3-debs/
+            sudo dpkg -i ~/.cache/z3-debs/*.deb
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-linux-release-bin
@@ -419,19 +442,19 @@ jobs:
           name: shiki-stage2-standalone
           path: target/selfhost-bootstrap/standalone
       - run: chmod +x target/release/shiki target/selfhost-bootstrap/standalone/stage2
-      - name: Compare the documented examples with Native Core
+      - name: Check that default Native builds are pure AOT
         env:
           SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
           COVERAGE_SHARD: ${{ matrix.shard }}
         run: |
           ulimit -s 65536 || true
-          python3 -B scripts/native_coverage.py --shard "$COVERAGE_SHARD" --jobs 4 --report "target/native-coverage-${COVERAGE_SHARD%/*}.json"
+          python3 -B scripts/native_aot.py --shard "$COVERAGE_SHARD" --jobs 4 --report "target/native-aot-${COVERAGE_SHARD%/*}.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: shiki-native-coverage-${{ strategy.job-index }}
-          path: target/native-coverage-*.json
+          name: shiki-native-aot-${{ strategy.job-index }}
+          path: target/native-aot-*.json
           if-no-files-found: ignore
 
   # Embedded Stage 2 WASI 0.2 / component / route verification, parallelized independently of selfhost shards.
@@ -463,9 +486,15 @@ jobs:
         with:
           name: shiki-linux-wasi-tests
           path: ${{ runner.temp }}/nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
       - name: Exercise WASI 0.2 commands, HTTP, sockets and typed components with embedded Stage 2
         env:
           SHIKI_REQUIRE_WASI: '1'
+          SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
         run: |
           ulimit -s 65536 || true
           mkdir -p target/tmp
@@ -488,6 +517,24 @@ jobs:
           name: shiki-wasm-check
           path: target/wasm-check.json
           if-no-files-found: ignore
+
+  # A shard cannot tell that another one lost an input.
+  native-aot:
+    needs: [scope, native-coverage]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: shiki-native-aot-*
+          merge-multiple: true
+          path: target/native-aot
+      - run: python3 -B scripts/native_aot.py --combine target/native-aot/native-aot-[1-4].json
 
   # Designated writer for `linux-dev` rust-cache on main (shard 1/2 only).
   # Runs on Draft PRs as well for fast feedback.
@@ -536,7 +583,7 @@ jobs:
           path: target/wasm32-wasip1/release
       - name: Build native provider archives for development CLI tests
         run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
       - if: matrix.shard == '1/2'
         run: cargo +stable test --workspace --locked --doc
       - if: matrix.shard == '1/2'
@@ -731,6 +778,7 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
+      - uses: ./.github/actions/install-wasmtime
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pip
@@ -1480,6 +1528,7 @@ jobs:
       - linux-wasi-test-build
       - selfhost
       - native-coverage
+      - native-aot
       - selfhost-wasi
       - backends
       - portable

@@ -105,13 +105,15 @@ fn columnar_kernels_match_the_shiki_bodies_on_every_target() {
             .unwrap();
         check(target, out);
     }
-    // The published native bundle runs the embedded interpreter.
+    // The deprecated native bundle runs the embedded interpreter (ADR 0368).
     let built = shiki()
         .args([
             "build",
             "columnar.shiki",
             "--target",
             "native",
+            "--pipeline",
+            "legacy",
             "-o",
             "columnar.bin",
         ])

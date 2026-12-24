@@ -660,7 +660,11 @@ def server(artifact, precompiled=False):
                 reader.join(TIMEOUT)
             child.stderr.close()
         output.seek(0)
-        if text := b"".join(noise) + output.read():
+        stderr = b"".join(
+            line for line in b"".join(noise).splitlines(keepends=True)
+            if line.strip() != b"Waiting for child tasks to exit, ctrl-c again to quit sooner..."
+        )
+        if text := stderr + output.read():
             raise Failure(f"wasmtime serve printed {tail(text)}")
         if child.returncode not in (0, -signal.SIGTERM):
             raise Failure(f"wasmtime serve exited {child.returncode}")

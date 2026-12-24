@@ -1,0 +1,55 @@
+// The largest message with numbers of several lanes, whose fields cost no slots,
+// and with a view of bytes, whose items cost one byte. The search finds the same
+// size as in the interpreter.
+struct Q { c: Complex[F64], n: Int }
+
+async fn probe[T: Send](label: String, make: fn(Int) -> T) -> Unit effects { Async, Console } {
+  match await Channel.new[T](1) {
+    Err(e) => println(e),
+    Ok(ch) => {
+      let mut lo = 0
+      let mut hi = 70000
+      while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        let sent = await Channel.try_send(ch, make(mid))
+        let _ = await Channel.try_recv(ch)
+        if sent == Ok(true) { lo = mid } else { hi = mid }
+      }
+      println((label, lo))
+    },
+  }
+}
+
+fn repeated[T](n: Int, x: T) -> Array[T] {
+  let mut out: Array[T] = []
+  for i in 0..<n { out = out.push(x) }
+  out
+}
+
+fn data(n: Int) -> Bytes { Bytes.filled(n, 97).unwrap() }
+
+fn raw(n: Int) -> Array[Int] { data(n).to_array() }
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let z = Complex(1.0, 2.0)
+  await probe("Array[Complex]", fn(n: Int) { repeated(n, z) })
+  await probe("(String, Complex)", fn(n: Int) { ("x".repeat(n), z) })
+  await probe("(String, Q)", fn(n: Int) { ("x".repeat(n), Q { c: z, n: 1 }) })
+  await probe("(String, Array[Q])", fn(n: Int) { ("x".repeat(n), [Q { c: z, n: 1 }]) })
+  await probe("(String, Option)", fn(n: Int) { ("x".repeat(n), Some(z)) })
+  await probe("to_array", raw)
+  await probe("to_array push", fn(n: Int) { raw(n).push(1) })
+  await probe("to_array slice", fn(n: Int) { raw(n)[0..<n] })
+  await probe("Array[to_array]", fn(n: Int) { [raw(n), [1]] })
+  await probe("Bytes", fn(n: Int) { data(n) })
+  let q = Quantity[F64, Volt](1.5)
+  let w = Complex(q, q)
+  await probe("(String, Quantity)", fn(n: Int) { ("x".repeat(n), q) })
+  await probe("(String, ComplexQ)", fn(n: Int) { ("x".repeat(n), w) })
+  await probe("Array[Quantity]", fn(n: Int) { repeated(n, q) })
+  await probe("Array[ComplexQ]", fn(n: Int) { repeated(n, w) })
+  await probe("Array[literal ComplexQ]", fn(n: Int) { [("x".repeat(n), [w, w])] })
+  await probe("Array[literal Complex]", fn(n: Int) { [("x".repeat(n), [z, z])] })
+  await probe("Array[literal Quantity]", fn(n: Int) { [("x".repeat(n), [q, q])] })
+  Ok(())
+}

@@ -1,0 +1,24 @@
+// The number of inputs is checked before anything is allocated for them.
+fn ramp(n: Int) -> Array[F64] {
+  let mut p: Array[F64] = []
+  for i in 0..<n { p = p.push(1.0) }
+  p
+}
+
+fn first(p: Array[F64]) -> F64 { p[0] * p[0] }
+
+fn main() effects { Console } {
+  let most = ramp(65536)
+  let g = most.grad(first).unwrap()
+  println((g.len(), g[0], g[65535]))
+  assert g.len() == 65536 && g[0] == 2.0 && g[65535] == 0.0
+  let more = ramp(65537)
+  println(more.grad(first).err())
+  println(more.value_and_grad(first).err())
+  println(more.hvp(first, more).err())
+  println((most, 1.0).grad(fn(p: (Array[F64], F64)) { p.1 }).err())
+  assert more.grad(first).is_err()
+  assert more.value_and_grad(first).is_err()
+  assert more.hvp(first, more).is_err()
+  assert (most, 1.0).grad(fn(p: (Array[F64], F64)) { p.1 }).is_err()
+}

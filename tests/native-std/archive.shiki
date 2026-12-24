@@ -1,0 +1,16 @@
+import std.archive
+import std.bytes
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let files = [archive.entry("a.txt", bytes.utf8("hi")?)?, archive.entry("d/b.txt", bytes.utf8("日本")?)?]
+  let opts = archive.default_extract_options()
+  for made in [archive.from_tar(archive.to_tar(files)?, opts)?, archive.from_tar_gz(archive.to_tar_gz(files)?, opts)?, archive.from_zip(archive.to_zip(files)?, opts)?] {
+    println(made)
+    assert made == files
+  }
+  println(archive.entry("../x", []))
+  println(archive.from_zip([1, 2, 3], opts))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

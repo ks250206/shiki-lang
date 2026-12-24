@@ -1,6 +1,9 @@
 //! Regression tests for Batch 4 CLI, backend parity, lint, LSP, JS, and WIT fixes:
 //! #295, #322, #405, #407, #411, #417, #424, #430.
 
+// The CLI of these tests has no Stage 2, so their native builds ask for the
+// deprecated bundle of the interpreter (ADR 0368). Machine code is compared
+// with the interpreter by scripts/native_aot.py and the selfhost_* suites.
 use lsp_server::Message;
 use serde_json::{Value, json};
 use std::{
@@ -102,6 +105,8 @@ async fn main() effects { Async, Console } {
         "build",
         "--target",
         "native",
+        "--pipeline",
+        "legacy",
         "-o",
         native_bin.to_str().unwrap(),
         src.to_str().unwrap(),

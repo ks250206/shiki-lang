@@ -1,0 +1,73 @@
+// The lines of a channel: first come, first served, and no trace of a waiter
+// that lost, expired or was cancelled.
+async fn take(ch: Channel[Int], who: Int, ms: Int) -> Result[(Int, Option[Int]), String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  let got = await Channel.recv(ch)?
+  Ok((who, got))
+}
+
+async fn put(ch: Channel[Int], n: Int, ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  await Channel.send(ch, n)
+}
+
+async fn feed(ch: Channel[Int], ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  for n in [10, 20, 30] { await Channel.send(ch, n)? }
+  Ok(())
+}
+
+async fn drain(ch: Channel[Int], n: Int, ms: Int) -> Result[Array[Int], String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  let mut out: Array[Int] = []
+  for i in 0..<n {
+    if let Some(v) = await Channel.recv(ch)? { out = out.push(v) }
+  }
+  Ok(out)
+}
+
+async fn first(a: Channel[Int], b: Channel[Int]) -> Result[(Int, Option[Int]), String] effects { Async } {
+  await Channel.select([a, b])
+}
+
+async fn nap(ms: Int) -> Result[(Int, Option[Int]), String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  Ok((-1, None))
+}
+
+async fn takers(ch: Channel[Int]) -> Array[Result[(Int, Option[Int]), String]] effects { Async, Clock } {
+  await Task.join(take(ch, 1, 3), take(ch, 2, 1), take(ch, 3, 2))
+}
+
+async fn putters(ch: Channel[Int]) -> Array[Result[Unit, String]] effects { Async, Clock } {
+  await Task.join(put(ch, 1, 3), put(ch, 2, 1), put(ch, 3, 2))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let ch = await Channel.new[Int](1)?
+  // Receivers in the order they came, which is not the argument order.
+  println(await Task.zip(takers(ch), feed(ch, 5)))
+  // Senders of a full channel, likewise.
+  (await Channel.send(ch, 0))?
+  println(await Task.zip(putters(ch), drain(ch, 4, 5)))
+  // The first waiter expires. The message goes to the second.
+  println(await Task.zip(Task.timeout(3, take(ch, 1, 0)), take(ch, 2, 1), put(ch, 5, 6)))
+  // A sender that expires leaves its place, and its message never arrives.
+  (await Channel.send(ch, 0))?
+  println(await Task.zip(Task.timeout(3, put(ch, 1, 0)), put(ch, 2, 1), drain(ch, 2, 6)))
+  println(await Channel.try_recv(ch))
+  // The channel that `select` did not choose keeps its next message.
+  let other = await Channel.new[Int](1)?
+  println(await Task.zip(first(ch, other), put(other, 1, 1)))
+  println(await Channel.try_send(ch, 2))
+  println((await Channel.len(ch), await Channel.len(other)))
+  println(await Channel.recv(ch))
+  // A `select` that lost a race waits nowhere.
+  println(await Task.select(first(ch, other), nap(2)))
+  println(await Task.zip(put(ch, 3, 0), put(other, 4, 0)))
+  println((await Channel.recv(other), await Channel.recv(ch)))
+  // The same channel twice.
+  println(await Task.zip(first(ch, ch), put(ch, 6, 1)))
+  println(await Channel.try_recv(ch))
+  Ok(())
+}

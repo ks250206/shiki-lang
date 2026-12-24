@@ -70,15 +70,29 @@ pub const NETWORK: Array[String] = [
   "Ai.rerank", "Ai.stream", "Ai.next"
 ]
 
+// The operations of the WASI host that can wait for it. On a target with its
+// scheduler an await of one suspends like the operations above. `Udp.close`
+// never waits.
+pub const WASI_NETWORK: Array[String] = [
+  "Http.get", "Http.post", "Http.request", "Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from"
+]
+
+// Whether awaiting the operation `name` can suspend the caller.
+pub fn suspends(p: hir.Package, name: String) -> Bool {
+  SUSPENDING.contains(name) || p.table.host.services && NETWORK.contains(name) || p.table.wasi && p.table.language.tasks && WASI_NETWORK.contains(name)
+}
+
 // The coroutines of a package, as indices of `hir.Package.functions`:
 // `frames` use the frame protocol because they can suspend.
 pub struct Plan {
   pub frames: Set[Int],
   pub generators: Set[Int],
+  // Some generator has a cleanup, so every traversal closes its frames.
+  pub closing: Bool,
 }
 
 pub fn empty() -> Plan {
-  Plan { frames: Set.new(), generators: Set.new() }
+  Plan { frames: Set.new(), generators: Set.new(), closing: false }
 }
 
 pub fn is_coroutine(plan: Plan, source: Int) -> Bool {
@@ -152,14 +166,26 @@ pub fn is_generator(f: resolve.FnSig) -> Bool {
   }
 }
 
+fn is_cleanup(kind: Syntax) -> Bool {
+  match kind {
+    Syntax.Stmt(ast.Statement.Defer(_)) => true,
+    Syntax.Expr(ExprKind.Unary(op)) => op == "defer" || op == "errdefer",
+    _ => false,
+  }
+}
+
 pub fn plan(p: hir.Package) -> Plan {
   let mut awaits: Array[(Int, Array[Int])] = []
   let mut frames: Set[Int] = Set.new()
   let mut generators: Set[Int] = Set.new()
+  let mut closing = false
   for i in 0..<p.functions.len() {
     let f = p.functions[i]
     if is_generator(f) {
       generators = generators.insert(i)
+      if let Some(arena) = p.arenas.get(f.decl.file) {
+        if p.table.language.closing && nodes(arena, f.function.body).iter().any(fn(n: Int) { is_cleanup(arena[n].kind) }) { closing = true }
+      }
     }
     if !f.asynchronous { continue }
     let file = f.decl.file
@@ -172,7 +198,7 @@ pub fn plan(p: hir.Package) -> Plan {
       if arena[n].kind != Syntax.Expr(ExprKind.Unary("await")) { continue }
       let child = arena[n].children[0]
       match arena[child].kind {
-        Syntax.Expr(ExprKind.Call(name)) if SUSPENDING.contains(name.text) || NETWORK.contains(name.text) => { frames = frames.insert(i) },
+        Syntax.Expr(ExprKind.Call(name)) if suspends(p, name.text) => { frames = frames.insert(i) },
         _ => {
           for c in callees(p, file, arena, child) {
             if !targets.contains(c) { targets = targets.push(c) }
@@ -197,7 +223,7 @@ pub fn plan(p: hir.Package) -> Plan {
       }
     }
   }
-  Plan { frames, generators }
+  Plan { frames, generators, closing }
 }
 
 // Binding names for the saved-state report, by binding key.
@@ -413,20 +439,11 @@ fn intersect(idom: Array[Int], number: Array[Int], x: Int, y: Int) -> Int {
   a
 }
 
-// Immediate dominators by the Cooper-Harvey-Kennedy iteration; -1 marks an
-// unreachable block.
-pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
-  let n = succ.len()
+// The blocks that the entry reaches, each after its successors in the
+// depth-first tree.
+pub fn postorder(succ: Array[Array[Int]]) -> Array[Int] {
   let mut seen: Array[Bool] = []
-  let mut number: Array[Int] = []
-  let mut idom: Array[Int] = []
-  let mut preds: Array[Array[Int]] = []
-  for _ in 0..<n {
-    seen = seen.push(false)
-    number = number.push(-1)
-    idom = idom.push(-1)
-    preds = preds.push([])
-  }
+  for _ in succ { seen = seen.push(false) }
   let mut post: Array[Int] = []
   let mut stack: Array[(Int, Int)] = [(0, 0)]
   seen[0] = true
@@ -445,6 +462,22 @@ pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
       stack = stack[0..<top]
     }
   }
+  post
+}
+
+// Immediate dominators by the Cooper-Harvey-Kennedy iteration; -1 marks an
+// unreachable block.
+pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
+  let n = succ.len()
+  let mut number: Array[Int] = []
+  let mut idom: Array[Int] = []
+  let mut preds: Array[Array[Int]] = []
+  for _ in 0..<n {
+    number = number.push(-1)
+    idom = idom.push(-1)
+    preds = preds.push([])
+  }
+  let post = postorder(succ)
   for i in 0..<post.len() { number[post[i]] = i }
   for b in 0..<n {
     for c in succ[b] { preds[c] = preds[c].push(b) }
@@ -472,7 +505,7 @@ pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
   idom
 }
 
-fn dominates(idom: Array[Int], a: Int, b: Int) -> Bool {
+pub fn dominates(idom: Array[Int], a: Int, b: Int) -> Bool {
   if idom[b] < 0 {
     return true
   }

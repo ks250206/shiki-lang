@@ -98,6 +98,9 @@ pub fn report(
     {
         let _ = writeln!(file, "{event}");
     }
+    if route == "legacy" {
+        deprecated(json);
+    }
     let refused = route == "unsupported";
     if !refused && !explain {
         return;
@@ -113,12 +116,15 @@ pub fn report(
             "SHK-B001",
             "--pipeline core does not support this native build",
         ),
-        "unsupported" => ("error", "SHK-B001", "unsupported native build"),
+        "unsupported" => ("error", "SHK-B001", UNSUPPORTED),
         _ => ("note", "SHK-B004", "bundled runner (ADR 0314)"),
     };
     let mut message = format!("{frontend} {route}: {description}");
     if let Some(d) = rejection {
         message.push_str(&format!(": {}", d.message));
+    }
+    if refused && requested == "auto" {
+        message.push_str("; `shiki run` can still run this program");
     }
     if json {
         event["severity"] = json!(severity);
@@ -131,6 +137,28 @@ pub fn report(
             eprint!("{}:{}:{}: ", d.span.file, d.line, d.column);
         }
         eprintln!("{severity}[{code}]: {message}");
+    }
+}
+
+const UNSUPPORTED: &str = "unsupported native build";
+
+/// The deprecated way to get the bundled interpreter (ADR 0368). `requested`
+/// is explicit then, by the flag or by SHIKI_PIPELINE.
+pub const DEPRECATED: &str = "--pipeline legacy is deprecated for --target native and will be \
+    removed: it bundles the interpreter instead of compiling the program; \
+    drop the option to compile to machine code, or use `shiki run` during development";
+
+fn deprecated(json: bool) {
+    if json {
+        eprintln!(
+            "{}",
+            json!({
+                "schemaVersion": 1, "severity": "warning", "code": "SHK-B007",
+                "message": DEPRECATED, "suggestedFixes": [],
+            })
+        );
+    } else {
+        eprintln!("warning[SHK-B007]: {DEPRECATED}");
     }
 }
 
@@ -147,10 +175,10 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
     };
     // A prebuilt Stage 2 can load a newer bridge. Older drivers sent just
     // the (possibly empty) diagnostic here, with no explicit emit mode.
-    let (object, problem, files) = match result {
-        [emit @ ("obj" | "exe"), problem, files @ ..] => (*emit == "obj", *problem, files),
+    let (problem, files) = match result {
+        ["obj" | "exe", problem, files @ ..] => (*problem, files),
         [problem, files @ ..] if problem.is_empty() || problem.starts_with('{') => {
-            (false, *problem, files)
+            (*problem, files)
         }
         _ => return Err(io::Error::other("invalid native build result")),
     };
@@ -161,11 +189,15 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
         let rejection: Rejection = serde_json::from_str(problem)?;
         // The bootstrap checker can miss valid host declarations. Even Core
         // and object builds need a full check before classifying these errors.
-        let recheck = !matches!(rejection.code.as_str(), "SHK-B001" | "SHK-I002" | INTERNAL);
+        // A default build also rechecks an unsupported program if the host can
+        // read it: the cause may be a user error that Stage 2 does not find.
+        let recheck = !matches!(rejection.code.as_str(), "SHK-B001" | "SHK-I002" | INTERNAL)
+            || *requested == "auto" && *files == ["host"];
         // A compiler bug is final. Another backend would only hide it.
         let internal = rejection.code == INTERNAL;
-        let object = object || object_output(Path::new(out));
-        if recheck || (*requested == "auto" && !object && !internal) {
+        // The host only checks. It never compiles or bundles a refused program
+        // in place of Stage 2 (ADR 0368).
+        if recheck {
             if STAGE2_ARGS.with_borrow(Option::is_some) {
                 REJECTION.set(Some(rejection));
                 HOST_REQUIRED.set(true);
@@ -176,7 +208,7 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
                 return Ok(reply);
             }
         }
-        if recheck || internal {
+        if internal || recheck && rejection.code != "SHK-B001" {
             // Standalone compiler without a parent checker, or its own bug.
             if json {
                 eprintln!("{problem}");

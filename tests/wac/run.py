@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#678: Rust and Shiki components, composed with `wac` in both directions.
+"""#678, #679: Rust and Shiki components, composed with `wac` in both directions.
 
     python3 tests/wac/run.py --cli target/debug/shiki            # everything
     python3 tests/wac/run.py --cli target/debug/shiki build      # one step
@@ -83,6 +83,50 @@ DIRECTIONS = {
             ("repeat(2000)", "8589932740000"),
         ],
     },
+    # Resources (#679). Rust reports each drop, so the results show their order.
+    "rust-resource": {
+        "plug": "store",
+        "socket": "teller",
+        "world": [("export", "acme:lab/teller@1.0.0")],
+        "calls": [
+            (
+                'run("early", 0)',
+                '{value: 1, live: 0, events: ["new a", "new b", "drop b 0", "new b", "drop b 0", "new c", '
+                '"new d", "drop c 0", "new unused", "drop unused 0", "drop d 1", "drop a 0"]}',
+            ),
+            (
+                'run("early", 2)',
+                '{value: 3, live: 0, events: ["new a", "new b", "drop b 0", "new b", "drop b 1", "drop a 3"]}',
+            ),
+            (
+                'run("tried", 3)',
+                '{value: 3, live: 0, events: ["new first", "new second", "close", "drop first 0", "drop second 3"]}',
+            ),
+            ('run("tried", 0)', '{value: -7, live: 0, events: ["new first", "drop first 0"]}'),
+            (
+                'run("ordered", 7)',
+                '{value: 7, live: 0, events: ["new a", "new b", "new c", "drop c 0", "drop b 7", "drop a 107"]}',
+            ),
+            (
+                'run("moved", 5)',
+                '{value: 16, live: 0, events: ["new 炉🌙", "new b", "drop b 10", "drop 炉🌙 16"]}',
+            ),
+            ('run("rounds", 3000)', "{value: 4498500, live: 0, events: []}"),
+        ],
+    },
+    "shiki-resource": {
+        "plug": "board",
+        "socket": "census",
+        "world": [("export", "acme:lab/census@1.0.0")],
+        "calls": [
+            (
+                "tour()",
+                '["add 15 20", "total 17", "same 40", "join 17", "split 7 10", "refused only a part", "finish 10", '
+                '"drop below zero 月🌙", "drop north", "drop north\\\'", "late 2"]',
+            ),
+            ("churn(3000)", "45015001"),
+        ],
+    },
 }
 
 
@@ -111,11 +155,11 @@ def build(cli, out):
         raise SystemExit("build needs --cli")
     check_gc_instructions(out)
     run("cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown", cwd=HERE)
-    for name in ("sensors", "audit"):
+    for name in ("sensors", "audit", "store", "census"):
         core = HERE / f"target/wasm32-unknown-unknown/release/wac_{name}.wasm"
         run("wasm-tools", "component", "new", core, "-o", out / f"{name}.wasm")
     with ThreadPoolExecutor() as pool:
-        worlds = {"report": "reporter", "ledger": "ledger-library"}
+        worlds = {"report": "reporter", "ledger": "ledger-library", "teller": "cashier", "board": "board-library"}
         jobs = [pool.submit(build_shiki, cli, out, *item) for item in worlds.items()]
     for job in jobs:
         print(job.result())

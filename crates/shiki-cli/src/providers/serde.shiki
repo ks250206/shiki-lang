@@ -320,35 +320,36 @@ pub fn native_parse(text: String) -> Result[Value, String] {
 }
 
 pub fn native_quote(text: String) -> String {
-  let mut chunks: Array[String] = []
-  let mut start = 0
-  let mut i = 0
-  // char_byte_indices lowers to a streaming UTF-8 cursor. String ranges
-  // take scalar indices, so keep a separate counter for non-ASCII runs.
-  for (byte, c) in text.char_byte_indices() {
-    let n = c.to_int()
-    if n < 32 || c == '"' || c == '\\' {
-      let escaped = match n {
-        9 => "\\t", 10 => "\\n", 13 => "\\r",
-        34 => "\\\"", 92 => "\\\\",
-        _ => {
-          let hex = "0123456789abcdef"
-          "\\u00" + hex[n / 16..<n / 16 + 1] + hex[n % 16..<n % 16 + 1]
-        },
-      }
-      if start < i { chunks = chunks.push(text[start..<i]) }
-      chunks = chunks.push(escaped)
-      start = i + 1
-      if byte + 1 == text.byte_len() {
-        return "\"" + chunks.join("") + "\""
-      }
+  for (_, c) in text.char_byte_indices() {
+    if c.to_int() < 32 || c == '"' || c == '\\' {
+      return quote_escaped(octets.Bytes.from_utf8(text))
     }
-    i += 1
   }
-  if chunks.is_empty() {
-    return "\"" + text + "\""
+  "\"" + text + "\""
+}
+
+// Every range of a String counts characters from its start. A text with many
+// escapes needs byte ranges, and one buffer, to take linear time.
+fn quote_escaped(bytes: octets.Bytes) -> String {
+  let len = bytes.len()
+  let mut out = octets.ByteBuf.with_capacity(len + len / 8 + 8).push(34).unwrap()
+  let mut start = 0
+  for i in 0..<len {
+    let b = bytes.at(i)
+    if b >= 32 && b != 34 && b != 92 { continue }
+    if start < i { out = out.extend(bytes.slice(start, i).unwrap()) }
+    start = i + 1
+    out = out.push(92).unwrap()
+    let letter = match b { 9 => 116, 10 => 110, 13 => 114, 34 => 34, 92 => 92, _ => 117 }
+    out = out.push(letter).unwrap()
+    if letter == 117 {
+      let digit = b % 16
+      out = out.push(48).unwrap().push(48).unwrap().push(48 + b / 16).unwrap()
+      out = out.push(if digit < 10 { 48 + digit } else { 87 + digit }).unwrap()
+    }
   }
-  "\"" + chunks.push(text[start..<i]).join("") + "\""
+  if start < len { out = out.extend(bytes.slice(start, len).unwrap()) }
+  out.push(34).unwrap().to_bytes().to_utf8().unwrap()
 }
 
 fn native_encode(s: String) -> Result[String, String] { Ok(native_quote(s)) }
@@ -1594,6 +1595,16 @@ fn u_scale_pow(scale: F64, n: Int) -> F64 {
   if n < 0 { 1.0 / out } else { out }
 }
 
+// The names of the prefixes are ASCII, and so is the folding of the reference.
+fn u_lower(text: String) -> String {
+  let mut out = ""
+  for c in text.chars() {
+    let n = c.to_int()
+    out += if n >= 65 && n <= 90 { Char.from_int(n + 32).unwrap_or(c).to_string() } else { c.to_string() }
+  }
+  out
+}
+
 fn u_prefix_factor(name: String) -> Option[F64] {
   match name {
     "quecto" => Some(1e-30), "ronto" => Some(1e-27), "yocto" => Some(1e-24),
@@ -1737,7 +1748,7 @@ fn u_parse_atom(cs: Array[Char], pos: Int, depth: Int) -> Result[(String, F64, F
   }
   let token = slice(cs, start, end)
   if end < cs.len() && cs[end] == '[' {
-    let factor = match u_prefix_factor(token.to_lower()) {
+    let factor = match u_prefix_factor(u_lower(token)) {
       Some(f) => f,
       None => return Err("unknown SI prefix '" + token + "'"),
     }
@@ -2077,18 +2088,28 @@ fn unwrap_format_packet(data: octets.Bytes) -> Result[String, String] {
   if data.at(0) == 0 { Ok(body) } else { Err(body) }
 }
 
+// The limits of the document engine. A larger text fails here, before the
+// packet copies it for the provider or the host.
+fn document_input(text: String) -> Result[octets.Bytes, String] {
+  if text.byte_len() > 4194304 { Err("input exceeds 4 MiB") } else { Ok(octets.Bytes.from_utf8(text)) }
+}
+
+fn document_tree(json: String) -> Result[octets.Bytes, String] {
+  if json.byte_len() > 16777216 { Err("output exceeds 4 MiB") } else { Ok(octets.Bytes.from_utf8(json)) }
+}
+
 pub fn native_encode_toml(json: String) -> Result[String, String] {
-  let raw = wire.call_bytes("formats", "encode_toml", [octets.Bytes.from_utf8(json)])?
+  let raw = wire.call_bytes("formats", "encode_toml", [document_tree(json)?])?
   unwrap_format_packet(raw)
 }
 
 pub fn native_encode_yaml(json: String) -> Result[String, String] {
-  let raw = wire.call_bytes("formats", "encode_yaml", [octets.Bytes.from_utf8(json)])?
+  let raw = wire.call_bytes("formats", "encode_yaml", [document_tree(json)?])?
   unwrap_format_packet(raw)
 }
 
 pub fn native_decode_toml(text: String) -> Result[Value, String] {
-  let raw = wire.call_bytes("formats", "decode_toml", [octets.Bytes.from_utf8(text)])?
+  let raw = wire.call_bytes("formats", "decode_toml", [document_input(text)?])?
   let json = unwrap_format_packet(raw)?
   let (after, v) = parse_bridge_value(whole(json, false), 0)?
   let _ = after
@@ -2096,7 +2117,7 @@ pub fn native_decode_toml(text: String) -> Result[Value, String] {
 }
 
 pub fn native_decode_yaml(text: String, hint: String) -> Result[Value, String] {
-  let raw = wire.call_bytes("formats", "decode_yaml", [octets.Bytes.from_utf8(text), octets.Bytes.from_utf8(hint)])?
+  let raw = wire.call_bytes("formats", "decode_yaml", [document_input(text)?, octets.Bytes.from_utf8(hint)])?
   let json = unwrap_format_packet(raw)?
   let (after, v) = parse_bridge_value(whole(json, false), 0)?
   let _ = after

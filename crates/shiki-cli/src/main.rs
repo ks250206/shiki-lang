@@ -341,7 +341,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
        shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasip2|wasm-gc|native|gpu|js|wit|component|browser|core-ir] [-o FILE]
-       shiki build [file.shiki|directory] --target component --wit FILE.wit|directory [--world NAME] [-o FILE]
+       shiki build [file.shiki|directory] --target component --wit FILE.wit|directory [--world NAME] [--policy FILE] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
@@ -896,7 +896,9 @@ fn command() -> ExitCode {
     // and native and WASI programs their random grant (ADR 0188).
     let first = positional.first().map(String::as_str);
     // shiki check takes it to check the Db calls (ADR 0210).
+    // A component library embeds it (ADR 0364).
     if policy_file.is_some()
+        && !(first == Some("build") && target.as_deref() == Some("component") && wit.is_some())
         && !matches!(
             (first, target.as_deref()),
             (Some("run" | "profile"), None | Some("interpreter" | "js"))
@@ -906,7 +908,7 @@ fn command() -> ExitCode {
         )
     {
         return usage_error(
-            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, by shiki run --target native or wasm, and by shiki run or build --target wasip2",
+            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, by shiki run --target native or wasm, by shiki run or build --target wasip2, and by shiki build --target component with --wit",
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2728,7 +2730,7 @@ fn execute(
     let contract = match contract {
         Some((wit, world)) => {
             let packages = &project.packages[0].src;
-            match interop::open_contract(wit, world, packages, json) {
+            match interop::open_contract(wit, world, packages, policy_file, json) {
                 Ok(contract) => {
                     let _ = project.generated.set(contract.sources().clone());
                     Some(contract)
@@ -2997,7 +2999,8 @@ fn execute(
                         )
                 )
             });
-        let numeric = has_numeric_imports() || packed_lanes;
+        let numeric =
+            has_numeric_imports() || packed_lanes || backend::differentiates(&diagnostics.original);
         // Another emitter would only hide a compiler bug in this one.
         let bug = |d: &Diagnostic| d.code == shiki_interpreter::ir::INTERNAL;
         let bytes = if packed_lanes
@@ -3477,12 +3480,18 @@ fn execute(
         // The bundled runner has no files or environment (ADR 0358). Without
         // it, a wasip1 program takes the package route of wasip2, at once if
         // it has imports and otherwise if it needs the prelude.
+        // Derivatives always take the emitter for closed packages, as wasip2 does.
         #[cfg(not(target_family = "wasm"))]
         let direct = target.unwrap_or("wasm") == "wasm"
             && !pipeline::use_runner()
             && (pipeline::native_core() || checked.check_runner(true, cmd == "build").is_err());
         #[cfg(not(target_family = "wasm"))]
-        let result = match compile(target == Some("wasip2") || direct && sources.len() > 1) {
+        let result = match compile(
+            target == Some("wasip2")
+                || direct && sources.len() > 1
+                || matches!(target, Some("wasm") | None)
+                    && backend::differentiates(&diagnostics.original),
+        ) {
             Err(d)
                 if direct
                     && sources.len() == 1
@@ -3537,7 +3546,7 @@ fn execute(
             let error = result.unwrap_err();
             let mut rejection = None;
             if native {
-                if !pipeline::native_runner() || object {
+                if !pipeline::use_runner() || object {
                     let (path, text) = core_sources.get(error.span.file).unwrap_or(&sources[0]);
                     rejection = Some(shiki_compiler::compiler_host::native::Rejection::new(
                         &error.message,
@@ -3547,7 +3556,8 @@ fn execute(
                         error.span.end,
                     ));
                 }
-                if pipeline::native_core() || object {
+                // Only an explicit `legacy` bundles the runner (ADR 0368).
+                if !pipeline::use_runner() || object {
                     pipeline::native_result(rejection.as_ref(), true, explain, json);
                     return Ok(ExitCode::FAILURE);
                 }

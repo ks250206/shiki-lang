@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let mut n = 1
+  while true { println(n)
+    n = n * 1000003 }
+}

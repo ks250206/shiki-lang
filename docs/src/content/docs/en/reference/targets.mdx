@@ -13,7 +13,7 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | Target | CLI Flag | Artifact / Runtime | Supported OS / Host | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **Interpreter (CLI)** | `shiki run` (default) | Direct evaluating VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Full language & every host effect (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) |
-| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). Use `--pipeline core` to exclude the bundled runner. On Linux and macOS a standalone program can also use the network, database, instrument and AI modules. |
+| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). It never bundles the interpreter. On Linux and macOS a standalone program can also use the network, database, instrument and AI modules. |
 | **Cranelift JIT** | `--target jit` for `shiki run` / `shiki test` | In-process machine code | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Core IR including aggregates, views, closures, Console and plain tests. Unsupported inputs report `SHK-B001` ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)) |
 | **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Programs bundled with `shiki.wasm` also run in Node WASI. Direct commands can use granted directories and environment names. |
 | **WASI 0.2 component** | `--target wasip2` | Single `.wasm` Component | Wasmtime 51+ | AOT only. Commands and HTTP handlers can use `wasi:http` and `wasi:sockets` subject to policy. |
@@ -25,7 +25,7 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | **Browser / Component** | `--target browser` / `component` / `wit` | ES loader + Wasm, a component or its WIT | Modern browsers, Node.js 24+, Wasmtime 51+ | Direct Shiki Core Wasm and Canonical ABI. Builds offline without rustc or Cargo. |
 | **Native FFI** | `--bindings python \| rust \| csharp` | Native library and bindings | Python / Rust / .NET | Requires stable Rust and a native linker. |
 
-Stage 2 runs eight Core IR passes before generating native, JIT, Core JS, WasmGC or direct WASI code. Each pass must produce valid IR. Set `SHIKI_OPT_DISABLE=all` for a baseline, or name specific passes, for example `SHIKI_OPT_DISABLE=inline,const-fold`. Transformations preserve call-depth checks, checked arithmetic and cleanup order. [ADR 0332](https://github.com/ks250206/shiki-lang/blob/main/specification/0332-stage2-core-optimization-and-runtime-cache.md) records the safety conditions and measurements.
+Stage 2 runs eight Core IR passes before generating native, JIT, Core JS, WasmGC or direct WASI code. Each pass must produce valid IR. Set `SHIKI_OPT_DISABLE=all` for a baseline, or name specific passes, for example `SHIKI_OPT_DISABLE=inline,const-fold`. Transformations preserve call-depth checks, checked arithmetic and cleanup order. [ADR 0332](https://github.com/ks250206/shiki-lang/blob/main/specification/0332-stage2-core-optimization-and-runtime-cache.md) records the safety conditions and measurements. The three Wasm targets have four more: `array-growth`, `structured-control`, `range-facts` and `scalar-operands` ([ADR 0372](https://github.com/ks250206/shiki-lang/blob/main/specification/0372-wasm-gc-and-size-optimizations.md)). Other targets ignore these names.
 
 <Aside type="caution" title="Call Depth & Stack Limits (SHK-R005)">
   - **Interpreter / Native / JS (`shiki run --target js`)**: call depth limit **10,000**, value nesting limit **100,000** (1 GiB stack for CLI & native binaries; 256 MiB worker for `shiki run --target js`).
@@ -215,19 +215,19 @@ Epic #455 moves each backend onto the shared Core IR one target at a time. So th
 
 | Option | Behavior | Recorded `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend | `core` or `legacy_fallback` (with a `reason`) |
-| `--pipeline legacy` | Runs the existing evaluator or code generator | `legacy` |
+| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend. `build --target native` never falls back and exits with `SHK-B001` instead ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) | `core` or `legacy_fallback` (with a `reason`). For `build --target native`, `core` or `unsupported` |
+| `--pipeline legacy` | Runs the existing evaluator or code generator. Deprecated for `build --target native`, which prints the warning `SHK-B007` | `legacy` |
 | `--pipeline core` | Core IR only. When unsupported, exits with `SHK-B001` before any program side effect and never falls back | `core` or `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged. Neither the trace nor `--pipeline core` changes which frontend compiles the program.
 
 Records for targets other than `native` also have `frontend`, `stage2` and `events`. `stage2` is `embedded`, `external` or `absent`. `absent` means a development build without a Stage 2 compiler, so do not count its results as Stage 2 output. `events` lists, in order, each refusal, the handoff to the host compiler, provider linking, the WASI 0.2 adapter, a fallback that only `auto` permits, and the published file. The first refusal is also copied to `feature`, `span`, `line` and `column`. See [ADR 0262](https://github.com/ks250206/shiki-lang/blob/main/specification/0262-pipeline-route-accounting-and-fallback-detection.md) for every event.
 
-For Stage 2 native builds the trace also records `frontend` and `requestedRoute` (an alias of `requestedPipeline`). Typed `Json`, `Toml`, `Yaml`, and `Csv` serializers and deserializers are generated at compile time per concrete type in Stage 2 and run directly under `--target native --pipeline core` without runtime reflection or a bundled interpreter (`Toml` and `Yaml` link the prebuilt `formats` provider archive on demand). To measure execution, set `SHIKI_NATIVE_TIMINGS=1` when running a direct native executable. It writes the monotonic start and duration of the program entry point in nanoseconds to stderr. For a separate counter run, build with `SHIKI_NATIVE_INSTRUMENT=1` and run with `SHIKI_NATIVE_COUNTS=full`. The same flags work together on JIT runs. The extended line includes allocator requests, explicit copies, frame initialization, reference counts, and generated Slots operations. `inline_count` is the part of `alloc_count` whose header and contents share one request (structs, enums, closure environments, standalone complex numbers, most short strings and similar values); arrays and long strings use two requests. The ordinary `SHIKI_NATIVE_COUNTS=1` output is unchanged. Use a fresh build without instrumentation for timing. See [ADR 0333](https://github.com/ks250206/shiki-lang/blob/main/specification/0333-native-slots-hybrid-ssa.md) for units and scope.
+For Stage 2 native builds the trace also records `frontend` and `requestedRoute` (an alias of `requestedPipeline`). Typed `Json`, `Toml`, `Yaml`, and `Csv` serializers and deserializers are generated at compile time per concrete type in Stage 2 and run directly under `--target native --pipeline core` without runtime reflection or a bundled interpreter (`Toml` and `Yaml` link the prebuilt `formats` provider archive on demand). `wasm`, `wasip2`, and `wasm-gc` generate the same codecs. The `Toml` and `Yaml` grammars run in a provider linked into the module on WASI, and in the capability-gated `shiki:formats` host on `wasm-gc` ([ADR 0371](https://github.com/ks250206/shiki-lang/blob/main/specification/0371-wasm-static-codecs.md)). To measure execution, set `SHIKI_NATIVE_TIMINGS=1` when running a direct native executable. It writes the monotonic start and duration of the program entry point in nanoseconds to stderr. For a separate counter run, build with `SHIKI_NATIVE_INSTRUMENT=1` and run with `SHIKI_NATIVE_COUNTS=full`. The same flags work together on JIT runs. The extended line includes allocator requests, explicit copies, frame initialization, reference counts, and generated Slots operations. `inline_count` is the part of `alloc_count` whose header and contents share one request (structs, enums, closure environments, standalone complex numbers, most short strings and similar values); arrays and long strings use two requests. The ordinary `SHIKI_NATIVE_COUNTS=1` output is unchanged. Use a fresh build without instrumentation for timing. See [ADR 0333](https://github.com/ks250206/shiki-lang/blob/main/specification/0333-native-slots-hybrid-ssa.md) for units and scope.
 
 The interpreter executes verified Core on the Phase 0 VM (ADR 0263). Direct WASI commands lower reachable Core functions to WasmGC (ADRs 0311 and 0335), and JavaScript compiles verified Core to ES modules, including TypeScript packages (ADR 0271). All four paths support checked integer arithmetic, guarded matches, generic functions, closures, views and cleanup blocks. A trap after selection keeps the `core` route. Unsupported programs such as an `F64` comparison record `core_unsupported`. Interpreter runs with a policy use the legacy evaluator under auto. WIT, component and browser builds support strict Core. Non-JS bindings and MIR still report `core_pipeline_not_wired` under strict Core.
 
-The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Use `shiki build --target native --pipeline core` for this development backend; a program outside its range is built through the Core IR to Rust path (ADR 0270) instead. Default native builds and `--release` keep Rust/LLVM. WASI is unchanged. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
+The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. `shiki build --target native` takes the same route, and a program outside its range exits with `SHK-B001`. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
 
 `--target jit` (ADR 0274) is an explicit Core IR route: it records `core` or `unsupported` with `target: "jit"` and never falls back, even under `--pipeline auto`.
 
@@ -243,11 +243,11 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (Core) | ✅ | ✅ | ⚠️ (Core) |
 | `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (pure exports) |
-| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ⚠️ (await) | ❌ | ✅ | ✅ | ⚠️ (sync exports) |
-| `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
-| `Atomic` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
-| `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ⚠️ (`shiki:json`, dynamic `Value`) | ✅ | ✅ | ❌ |
-| `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ (`formats`) |
+| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (sync exports) |
+| `Channel` / `Mutex` / `Semaphore` / `Watch` / `Broadcast` (`std.sync`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `Atomic` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️ (calendar) | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo features) |
 | Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Unicode version of the runtime) | ✅ | ❌ |
@@ -264,6 +264,14 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
+
+On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combinators in turn. `Channel` and every function of `std.sync` work, and no operation is refused for lack of threads. These points differ from the other backends:
+
+- `Channel.new(0)` creates a channel that hands a value over when a sender and a receiver meet. The interpreter, Native and JavaScript return `Err("expected a capacity of 1..1024")`.
+- `Broadcast.send` returns how many times `Broadcast.subscribe` has succeeded so far. The number does not go down when a receiver is dropped.
+- A computation that never waits is not interrupted, so `Task.timeout` cannot stop `while true {}`.
+- `Task.sleep` and time limits follow a logical clock and do not take real time. On `wasip2` the clock follows the host while an HTTP or socket operation is in flight. Other tasks keep running meanwhile, and `Task.timeout`, `Task.select` or a failed sibling ends the operation at once.
+- Sending a trait object (`dyn`) is refused with `SHK-B001`. On `wasm-gc` so are a `Map` or `Set` with `String` keys and an `affine` record.
 
 ## Verifying JWTs
 

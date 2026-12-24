@@ -1,0 +1,8 @@
+struct Doc { items: Array[Int] }
+
+fn main() effects { Console } {
+  let mut text = "7,"
+  for _ in 0..<18 { text = text + text }
+  let doc: Result[Doc, String] = Toml.decode("items = [" + text + "]\n")
+  println(doc.map(fn(d: Doc) { d.items.len() }))
+}

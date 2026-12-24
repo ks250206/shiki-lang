@@ -16,8 +16,8 @@ pub enum Spelling {
     Option(Box<Self>),
     Result(Option<Box<Self>>, Option<Box<Self>>),
     Tuple(Vec<Self>),
-    /// `own<r>` or `borrow<r>`.
-    Handle(Named),
+    Own(Named),
+    Borrow(Named),
     /// The schema reports it as an unsupported row.
     Unsupported,
 }
@@ -83,7 +83,8 @@ fn structural(resolve: &Resolve, kind: &TypeDefKind) -> Spelling {
             Spelling::Result(r.ok.as_ref().map(boxed), r.err.as_ref().map(boxed))
         }
         TypeDefKind::Tuple(t) => Spelling::Tuple(t.types.iter().map(of).collect()),
-        TypeDefKind::Handle(Handle::Own(id) | Handle::Borrow(id)) => Spelling::Handle(Named(*id)),
+        TypeDefKind::Handle(Handle::Own(id)) => Spelling::Own(Named(*id)),
+        TypeDefKind::Handle(Handle::Borrow(id)) => Spelling::Borrow(Named(*id)),
         _ => Spelling::Unsupported,
     }
 }
@@ -173,6 +174,18 @@ impl Schema {
             named = next;
         }
         named
+    }
+
+    /// The type behind every `type a = b`.
+    pub fn unaliased(&self, ty: &Spelling) -> Spelling {
+        let mut ty = ty.clone();
+        while let Spelling::Named(Named(id)) = ty {
+            let Body::Alias(next) = body(&self.separated.0, &self.separated.0.types[id]) else {
+                break;
+            };
+            ty = next;
+        }
+        ty
     }
 
     /// The named types of an imported item, in the order of the WIT.

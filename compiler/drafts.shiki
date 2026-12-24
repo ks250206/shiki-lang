@@ -1,0 +1,77 @@
+module drafts
+
+// ADR 0371. Rewritten source text that remembers where it comes from.
+
+// Bytes `start..<end` of the new text. A copied part is `end - start` bytes
+// from `from`. Any other part was generated for all of `from..<to`.
+pub struct Part {
+  pub start: Int,
+  pub end: Int,
+  pub from: Int,
+  pub to: Int,
+  pub copied: Bool,
+}
+
+// A text under construction with its parts, which cover it in order.
+pub struct Draft {
+  pub pieces: Array[String],
+  pub parts: Array[Part],
+  pub size: Int,
+}
+
+pub fn empty() -> Draft { Draft { pieces: [], parts: [], size: 0 } }
+
+pub fn text(d: Draft) -> String { d.pieces.join("") }
+
+fn add(d: Draft, piece: String, from: Int, to: Int, copied: Bool) -> Draft {
+  if piece == "" {
+    return d
+  }
+  let end = d.size + piece.byte_len()
+  Draft { pieces: d.pieces.push(piece), parts: d.parts.push(Part { start: d.size, end, from, to, copied }), size: end }
+}
+
+pub fn copy(d: Draft, piece: String, from: Int) -> Draft { add(d, piece, from, from + piece.byte_len(), true) }
+
+pub fn generate(d: Draft, piece: String, site: (Int, Int)) -> Draft { add(d, piece, site.0, site.1, false) }
+
+pub fn append(d: Draft, next: Draft) -> Draft {
+  let mut parts = d.parts
+  for p in next.parts { parts = parts.push(Part { start: p.start + d.size, end: p.end + d.size, ..p }) }
+  Draft { pieces: d.pieces.concat(next.pieces), parts, size: d.size + next.size }
+}
+
+fn part_at(parts: Array[Part], byte: Int) -> Part {
+  let mut low = 0
+  let mut high = parts.len()
+  while low + 1 < high {
+    let mid = (low + high) / 2
+    if parts[mid].start <= byte { low = mid } else { high = mid }
+  }
+  parts[low]
+}
+
+// Where `start..<end` of the new text comes from. No parts mean no change.
+pub fn place(parts: Array[Part], start: Int, end: Int) -> (Int, Int) {
+  if parts.is_empty() {
+    return (start, end)
+  }
+  let first = part_at(parts, start)
+  let last = part_at(parts, if end > start { end - 1 } else { start })
+  let from = if first.copied { first.from + start - first.start } else { first.from }
+  let to = if last.copied { last.from + end - last.start } else { last.to }
+  (from, from.max(to))
+}
+
+@test
+fn a_place_leads_back_to_the_first_text() {
+  // "f(b: é, a: x)" with its arguments in the order of the parameters.
+  let d = generate(copy(empty(), "f(", 0), "", (0, 0))
+  let e = copy(generate(copy(d, "x", 12), ", ", (0, 14)), "é", 5)
+  assert text(e) == "f(x, é"
+  assert place(e.parts, 2, 3) == (12, 13)
+  assert place(e.parts, 5, 7) == (5, 7)
+  assert place(e.parts, 3, 5) == (0, 14)
+  assert place(append(copy(empty(), "ab", 7), e).parts, 4, 5) == (12, 13)
+  assert place([], 4, 9) == (4, 9)
+}

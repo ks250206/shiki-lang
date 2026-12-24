@@ -1,0 +1,11 @@
+import std.session
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let key = Array.filled(32, 7)
+  let signed = session.sign(key, "abc", 120)?
+  println((signed, session.verify(key, signed, 119)))
+  println((session.verify(key, signed, 120), session.verify(key, signed.replace(".120.", ".121."), 119)))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

@@ -1,0 +1,12 @@
+import std.ini
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let doc = ini.parse("; top\n[app]\nport = 8080\ndebug = yes\n[path]\nhome = /tmp\n")?
+  println((doc.sections(), doc.section("path"), doc.get("app", "none")))
+  println((doc.get_int("app", "port")?, doc.get_bool("app", "debug")?, doc.get_int("path", "home")))
+  println(doc.set("app", "port", "9090")?.to_string())
+  println(ini.parse("[app\n"))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

@@ -1,0 +1,6 @@
+struct Row { id: Int, name: String }
+fn main() effects { Console } {
+  let r: Result[Row, String] = Toml.decode("id = 4\nname = \"a\"\n")
+  println(r)
+  println(Toml.encode(r.unwrap()))
+}

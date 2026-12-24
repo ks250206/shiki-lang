@@ -228,7 +228,7 @@ mod tests {
         let stop = Arc::new(OnceLock::new());
         let ctrl = Control {
             host_timeout: Some(timeout),
-            groups: vec![(stop.clone(), 1)],
+            groups: vec![super::super::Scope::new(stop.clone(), 1)],
             ..Control::default()
         };
         (ctrl, stop)

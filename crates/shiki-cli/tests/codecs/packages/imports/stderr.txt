@@ -1,0 +1,3 @@
+[second.shiki:8] scale(by) = 1
+[second.shiki:8] scale(by) = 0
+second.shiki:8:12: error[SHK-R002]: division by zero

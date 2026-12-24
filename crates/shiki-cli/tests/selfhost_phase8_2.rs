@@ -59,7 +59,16 @@ fn virtual_deadline_during_stream_resume() {
     }
     // A host fallback for `run` can use the current VM. Exercise the
     // independently packaged VM too, with no original source available.
-    cli(&["build", "main.shiki", "--target", "native", "-o", "app.exe"]);
+    cli(&[
+        "build",
+        "main.shiki",
+        "--target",
+        "native",
+        "--pipeline",
+        "legacy",
+        "-o",
+        "app.exe",
+    ]);
     let wasi = cfg!(shiki_providers)
         || Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/wasm32-wasip1/release/shiki.wasm")

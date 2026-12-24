@@ -4,9 +4,486 @@ module compute_collections
 // order of its callbacks and the errors of the interpreter (`operations.rs`,
 // `cursor.rs`, `bulk.rs`, `graph.rs`).
 
-// cli.wasm_library leaves out the functions of the shared prelude that have
-// a name of this text. The shared ones build arrays with `push`, which copies
-// its prefix on Wasm, so they take quadratic time there.
+// cli.wasm_library leaves out the functions and structs of the shared prelude
+// that have a name in ITERATORS or SOURCE. The shared ones build arrays with
+// `push` (quadratic on Wasm) or allocate closures per iterator step.
+//
+// ADR 0372. The shared prelude makes one or two closures for each item and
+// stage. Here a stage makes one closure when it is built, and a position in
+// it is a plain value, so a traversal makes none.
+pub const ITERATORS: String = r"""
+
+// ---- Wasm: Iterator as a function of its position --------------------------
+
+pub enum WgState {
+  WgAt(Int),
+  WgWith(Int, WgState),
+  WgBoth(Int, WgState, WgState),
+}
+
+// `WgSame` is an item and the next position in the same iterator. `WgNew`
+// goes on with another iterator. `WgView` answers questions 1 and 2.
+pub enum WgStep[T] {
+  WgDone,
+  WgSame(T, WgState),
+  WgNew(T, WgIter[T]),
+  WgView(WgIter[T]),
+}
+
+// `run(0, s)` pulls the item at `s`. `run(1, s)`, only when `back`, is the
+// iterator of the items from `s` backwards. `run(2, s)` is the iterator that
+// is left at `s`, which a pull returned. Pulling never changes the iterator.
+// `bound` is the evaluator's upper bound of the items, -1 when it has none,
+// or -2 for a rest that only `run(2, ..)` can describe. `back` is 0 when the
+// evaluator reverses by buffering, 1 when it reverses lazily, and 2 when the
+// items are also those of an array or a range, so that `bound` counts them.
+pub struct WgIter[T] {
+  run: fn(Int, WgState) -> WgStep[T],
+  state: WgState,
+  bound: Int,
+  back: Int,
+}
+
+fn iter_run[T](it: WgIter[T], what: Int, s: WgState) -> WgStep[T] {
+  let run = it.run
+  run(what, s)
+}
+fn iter_at[T](it: WgIter[T], s: WgState) -> WgIter[T] { WgIter { run: it.run, state: s, bound: -2, back: 0 } }
+fn iter_view[T](it: WgIter[T], what: Int, s: WgState) -> WgIter[T] {
+  match iter_run(it, what, s) { WgView(v) => v, _ => iter_at(it, s) }
+}
+fn iter_known[T](it: WgIter[T]) -> WgIter[T] { if it.bound == -2 { iter_view(it, 2, it.state) } else { it } }
+
+pub fn iter_pull[T](it: WgIter[T]) -> Option[(T, WgIter[T])] {
+  match iter_run(it, 0, it.state) {
+    WgSame(x, s) => Some((x, iter_at(it, s))),
+    WgNew(x, rest) => Some((x, rest)),
+    _ => None,
+  }
+}
+fn iter_moved[T](pulled: Option[(T, WgIter[T])]) -> WgStep[T] {
+  match pulled { Some((x, rest)) => WgNew(x, rest), None => WgDone }
+}
+
+fn state_count(s: WgState) -> Int { match s { WgAt(n) => n, WgWith(n, _) => n, WgBoth(n, _, _) => n } }
+fn state_inner(s: WgState) -> WgState { match s { WgWith(_, t) => t, WgBoth(_, t, _) => t, WgAt(_) => s } }
+fn state_other(s: WgState) -> WgState { match s { WgBoth(_, _, t) => t, _ => s } }
+
+fn iter_empty[T]() -> WgIter[T] {
+  WgIter { run: fn(what: Int, s: WgState) -> WgStep[T] { WgDone }, state: WgAt(0), bound: 0, back: 0 }
+}
+
+fn iter_from[T](xs: Array[T], first: Int) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      let i = state_count(s)
+      if what == 0 {
+        if i < xs.len() { WgSame(xs[i], WgAt(i + 1)) } else { WgDone }
+      } else if what == 1 {
+        WgView(iter_from(array_reverse(range_of(xs, i, xs.len())), 0))
+      } else {
+        WgView(iter_from(xs, i))
+      }
+    },
+    state: WgAt(first),
+    bound: xs.len() - first,
+    back: 2,
+  }
+}
+
+// The items of a `Map` or `Set`, which the evaluator reverses by buffering.
+fn keyed[T](xs: Array[T]) -> WgIter[T] { WgIter { back: 0, ..array_iter(xs) } }
+
+pub fn iter_map[T, U](it: WgIter[T], f: fn(T) -> U) -> WgIter[U] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[U] {
+      match iter_run(it, what, s) {
+        WgSame(x, t) => WgSame(f(x), t),
+        WgNew(x, rest) => WgNew(f(x), iter_map(rest, f)),
+        WgView(v) => WgView(iter_map(v, f)),
+        WgDone => WgDone,
+      }
+    },
+    state: it.state,
+    bound: it.bound,
+    back: int_min(it.back, 1),
+  }
+}
+
+fn filter_next[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[(T, WgIter[T])] {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if f(x) { return Some((x, iter_filter(rest, f))) }
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+pub fn iter_filter[T](it: WgIter[T], f: fn(T) -> Bool) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      let mut at = s
+      while true {
+        match iter_run(it, what, at) {
+          WgSame(x, t) => {
+            if f(x) { return WgSame(x, t) }
+            at = t
+          },
+          WgNew(x, rest) => { return if f(x) { WgNew(x, iter_filter(rest, f)) } else { iter_moved(filter_next(rest, f)) } },
+          WgView(v) => { return WgView(iter_filter(v, f)) },
+          WgDone => { return WgDone },
+        }
+      }
+      WgDone
+    },
+    state: it.state,
+    bound: it.bound,
+    back: int_min(it.back, 1),
+  }
+}
+
+fn filter_map_next[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> Option[(U, WgIter[U])] {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        match f(x) {
+          Some(y) => { return Some((y, iter_filter_map(rest, f))) },
+          None => {},
+        }
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+pub fn iter_filter_map[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> WgIter[U] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[U] {
+      let mut at = s
+      while true {
+        match iter_run(it, what, at) {
+          WgSame(x, t) => {
+            match f(x) {
+              Some(y) => { return WgSame(y, t) },
+              None => {},
+            }
+            at = t
+          },
+          WgNew(x, rest) => {
+            match f(x) {
+              Some(y) => { return WgNew(y, iter_filter_map(rest, f)) },
+              None => { return iter_moved(filter_map_next(rest, f)) },
+            }
+          },
+          WgView(v) => { return WgView(iter_filter_map(v, f)) },
+          WgDone => { return WgDone },
+        }
+      }
+      WgDone
+    },
+    state: it.state,
+    bound: it.bound,
+    back: int_min(it.back, 1),
+  }
+}
+
+// The items of `inner`, then those of `f` over the rest of `outer`. It makes
+// one closure for each item of `outer`.
+fn flat_next[T, U](inner: WgIter[U], outer: WgIter[T], f: fn(T) -> WgIter[U]) -> Option[(U, WgIter[U])] {
+  let mut items = inner
+  let mut cur = outer
+  while true {
+    match iter_pull(items) {
+      Some((y, rest)) => { return Some((y, flat_from(rest, cur, f))) },
+      None => {},
+    }
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        items = f(x)
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+fn flat_from[T, U](inner: WgIter[U], outer: WgIter[T], f: fn(T) -> WgIter[U]) -> WgIter[U] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[U] {
+      if what != 0 { return WgView(flat_from(iter_at(inner, s), outer, f)) }
+      match iter_run(inner, 0, s) {
+        WgSame(y, t) => WgSame(y, t),
+        WgNew(y, rest) => WgNew(y, flat_from(rest, outer, f)),
+        _ => iter_moved(flat_next(iter_empty(), outer, f)),
+      }
+    },
+    state: inner.state,
+    bound: -1,
+    back: 0,
+  }
+}
+pub fn iter_flat_map[T, U](it: WgIter[T], f: fn(T) -> WgIter[U]) -> WgIter[U] { flat_from(iter_empty(), it, f) }
+
+// An adapter of `it` that keeps its upper bound and has no lazy reverse.
+fn iter_stage[T, U](it: WgIter[T], state: WgState, run: fn(Int, WgState) -> WgStep[U]) -> WgIter[U] {
+  WgIter { run: run, state: state, bound: it.bound, back: 0 }
+}
+
+fn enumerate_from[T](it: WgIter[T], first: Int) -> WgIter[(Int, T)] {
+  iter_stage(it, WgWith(first, it.state), fn(what: Int, s: WgState) -> WgStep[(Int, T)] {
+    let i = state_count(s)
+    match iter_run(it, what, state_inner(s)) {
+      WgSame(x, t) => WgSame((i, x), WgWith(i + 1, t)),
+      WgNew(x, rest) => WgNew((i, x), enumerate_from(rest, i + 1)),
+      WgView(v) => WgView(enumerate_from(v, i)),
+      WgDone => WgDone,
+    }
+  })
+}
+
+// `it` after `n` items, pulling them only when the result is pulled. The
+// rest is a rest of `it`.
+fn skip_step[T](it: WgIter[T], what: Int, s: WgState) -> WgStep[T] {
+  if what != 0 { return iter_run(it, what, state_inner(s)) }
+  let mut at = state_inner(s)
+  let mut left = state_count(s)
+  while true {
+    match iter_run(it, 0, at) {
+      WgSame(x, t) => {
+        if left <= 0 { return WgSame(x, WgWith(0, t)) }
+        at = t
+      },
+      WgNew(x, rest) => { return if left <= 0 { WgNew(x, rest) } else { iter_moved(skip_next(rest, left - 1)) } },
+      _ => { return WgDone },
+    }
+    left -= 1
+  }
+  WgDone
+}
+fn skip_next[T](it: WgIter[T], n: Int) -> Option[(T, WgIter[T])] {
+  let mut cur = it
+  let mut left = n
+  while left > 0 {
+    match iter_pull(cur) {
+      Some((_, rest)) => {
+        cur = rest
+        left -= 1
+      },
+      None => { return None },
+    }
+  }
+  iter_pull(cur)
+}
+pub fn iter_skip[T](it: WgIter[T], n: Int) -> WgOr[WgIter[T]] {
+  if n < 0 { return count_error("skip") }
+  WgOk(WgIter { run: fn(what: Int, s: WgState) -> WgStep[T] { skip_step(it, what, s) }, state: WgWith(n, it.state), bound: if it.bound == -2 { -2 } else { bound_skip(it.bound, n) }, back: 0 })
+}
+
+// `rev()` buffers the items on the first pull, unless the source reverses
+// lazily (ADR 0288, `cursor::Cursor::new`).
+pub fn iter_rev[T](it: WgIter[T]) -> WgIter[T] {
+  if it.back > 0 { return WgIter { bound: it.bound, back: 0, ..iter_view(it, 1, it.state) } }
+  iter_stage(it, WgAt(0), fn(what: Int, s: WgState) -> WgStep[T] { iter_moved(iter_pull(array_iter(array_reverse(iter_collect(it))))) })
+}
+
+fn take_from[T](it: WgIter[T], n: Int) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      let left = state_count(s)
+      if what == 0 && left <= 0 { return WgDone }
+      match iter_run(it, what, state_inner(s)) {
+        WgSame(x, t) => WgSame(x, WgWith(left - 1, t)),
+        WgNew(x, rest) => WgNew(x, take_from(rest, left - 1)),
+        WgView(v) => WgView(take_from(v, left)),
+        WgDone => WgDone,
+      }
+    },
+    state: WgWith(n, it.state),
+    bound: if it.bound == -2 { -2 } else { bound_take(it.bound, n) },
+    back: 0,
+  }
+}
+
+pub fn iter_take_while[T](it: WgIter[T], f: fn(T) -> Bool) -> WgIter[T] {
+  iter_stage(it, it.state, fn(what: Int, s: WgState) -> WgStep[T] {
+    match iter_run(it, what, s) {
+      WgSame(x, t) => if f(x) { WgSame(x, t) } else { WgDone },
+      WgNew(x, rest) => if f(x) { WgNew(x, iter_take_while(rest, f)) } else { WgDone },
+      WgView(v) => WgView(iter_take_while(v, f)),
+      WgDone => WgDone,
+    }
+  })
+}
+
+fn skip_while_next[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[(T, WgIter[T])] {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if !f(x) { return Some((x, rest)) }
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+// The count of the position is 1 until an item is kept.
+pub fn iter_skip_while[T](it: WgIter[T], f: fn(T) -> Bool) -> WgIter[T] {
+  iter_stage(it, WgWith(1, it.state), fn(what: Int, s: WgState) -> WgStep[T] {
+    let mut at = state_inner(s)
+    while true {
+      match iter_run(it, what, at) {
+        WgSame(x, t) => {
+          if state_count(s) == 0 || !f(x) { return WgSame(x, WgWith(0, t)) }
+          at = t
+        },
+        WgNew(x, rest) => { return if state_count(s) == 0 || !f(x) { WgNew(x, rest) } else { iter_moved(skip_while_next(rest, f)) } },
+        WgView(v) => { return WgView(v) },
+        WgDone => { return WgDone },
+      }
+    }
+    WgDone
+  })
+}
+
+// The count of the position is 0 in `it` and 1 in `other`.
+pub fn iter_chain[T](it: WgIter[T], other: WgIter[T]) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      let t = state_inner(s)
+      if what != 0 { return WgView(if state_count(s) == 0 { iter_chain(iter_at(it, t), other) } else { iter_view(other, 2, t) }) }
+      let mut from = t
+      if state_count(s) == 0 {
+        match iter_run(it, 0, t) {
+          WgSame(x, u) => { return WgSame(x, WgWith(0, u)) },
+          WgNew(x, rest) => { return WgNew(x, iter_chain(rest, other)) },
+          _ => { from = other.state },
+        }
+      }
+      match iter_run(other, 0, from) {
+        WgSame(x, u) => WgSame(x, WgWith(1, u)),
+        WgNew(x, rest) => WgNew(x, rest),
+        _ => WgDone,
+      }
+    },
+    state: WgWith(0, it.state),
+    bound: -1,
+    back: 0,
+  }
+}
+
+// At most `left` pairs when the right side has an upper bound: the left
+// side is never pulled past it (`cursor::upper_bound`).
+fn zip_from[T, U](it: WgIter[T], other: WgIter[U], left: Int) -> WgIter[(T, U)] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[(T, U)] {
+      let n = state_count(s)
+      let b = state_other(s)
+      if what != 0 { return WgView(zip_from(iter_at(it, state_inner(s)), iter_at(other, b), n)) }
+      if n == 0 { return WgDone }
+      let less = if n > 0 { n - 1 } else { n }
+      match iter_run(it, 0, state_inner(s)) {
+        WgSame(x, t) => match iter_run(other, 0, b) {
+          WgSame(y, u) => WgSame((x, y), WgBoth(less, t, u)),
+          WgNew(y, more) => WgNew((x, y), zip_from(iter_at(it, t), more, less)),
+          _ => WgDone,
+        },
+        WgNew(x, rest) => match iter_pull(iter_at(other, b)) {
+          Some((y, more)) => WgNew((x, y), zip_from(rest, more, less)),
+          None => WgDone,
+        },
+        _ => WgDone,
+      }
+    },
+    state: WgBoth(left, it.state, other.state),
+    bound: -1,
+    back: 0,
+  }
+}
+pub fn iter_zip[T, U](it: WgIter[T], other: WgIter[U]) -> WgIter[(T, U)] { zip_from(it, other, other.bound) }
+
+// `i..=hi` upward, or downward to `hi` when `down`, never stepping past it.
+// The position after the last item is not a plain number.
+fn range_walk(first: Int, hi: Int, down: Bool) -> WgIter[Int] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[Int] {
+      match s {
+        WgAt(i) => if what == 0 {
+          WgSame(i, if i == hi { WgWith(0, s) } else if down { WgAt(i - 1) } else { WgAt(i + 1) })
+        } else {
+          WgView(if what == 1 { range_walk(hi, i, true) } else { range_walk(i, hi, down) })
+        },
+        _ => if what == 0 { WgDone } else { WgView(iter_empty()) },
+      }
+    },
+    state: WgAt(first),
+    bound: if down { range_count(hi, first) } else { range_count(first, hi) },
+    back: if down { 0 } else { 2 },
+  }
+}
+
+// The items of `lo..=hi`, or -1 past `Int.MAX`.
+fn range_count(lo: Int, hi: Int) -> Int {
+  let fits = if lo >= 0 { hi - lo < 9223372036854775807 } else { hi < lo + 9223372036854775807 }
+  if fits { hi - lo + 1 } else { -1 }
+}
+
+// `lo..=hi`: empty when `lo > hi`.
+fn range_of_ints(lo: Int, hi: Int) -> WgIter[Int] {
+  if lo > hi { iter_empty() } else { range_walk(lo, hi, false) }
+}
+
+// ADR 0304. Keep the cursor on a UTF-8 boundary without materializing chars.
+fn byte_indices_from(text: String, first: Int) -> WgIter[(Int, Char)] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[(Int, Char)] {
+      let i = state_count(s)
+      if what != 0 { return WgView(byte_indices_from(text, i)) }
+      if i < text.byte_len() { WgSame((i, decode(text, i)), WgAt(next_boundary(text, i))) } else { WgDone }
+    },
+    state: WgAt(first),
+    bound: text.byte_len() - first,
+    back: 0,
+  }
+}
+
+fn iter_rest[T](next: fn() -> Option[(T, WgIter[T])]) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      if what != 0 { return WgView(iter_rest(next)) }
+      iter_moved(next())
+    },
+    state: WgAt(0),
+    bound: -1,
+    back: 0,
+  }
+}
+
+pub fn string_chars(s: String) -> WgIter[Char] {
+  WgIter { bound: -1, ..array_iter(char_list(s)) }
+}
+
+pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
+  if it.back > 0 { return iter_rev(it) }
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      if what != 0 { return WgView(closing_rev(it)) }
+      iter_moved(iter_pull(array_iter(array_reverse(closing_collect(it)))))
+    },
+    state: WgAt(0),
+    bound: it.bound,
+    back: 0,
+  }
+}
+"""
+
 pub const SOURCE: String = r"""
 
 // ---- Wasm: arrays filled in place ------------------------------------------
@@ -511,7 +988,16 @@ pub fn array_stencil2d(xs: Array[F64], nx: Int, weights: Array[F64], fill: F64) 
 // The count of an iterator whose bound is exact when it has one.
 pub fn iter_length[T](it: WgIter[T]) -> Int { if it.bound < 0 { iter_count(it) } else { it.bound } }
 pub fn iter_next[T](it: WgIter[T]) -> (Option[T], WgIter[T]) {
-  match iter_pull(it) { Some((x, rest)) => (Some(x), rest), None => (None, it) }
+  match iter_pull(it) {
+    Some((x, rest)) => {
+      // The evaluator's rest is `it` without one item: its bound is one less
+      // even after a filter, and only an array or a range stays reversible.
+      let left = iter_known(rest)
+      let bound = if it.bound > 0 { it.bound - 1 } else if it.back == 2 { left.bound } else { -1 }
+      (Some(x), WgIter { bound: bound, back: if it.back == 2 { left.back } else { 0 }, ..left })
+    },
+    None => (None, it),
+  }
 }
 pub fn iter_sum_whole(it: WgIter[Int]) -> WgOr[Int] { iter_sum_int(it, Int.MIN, Int.MAX) }
 pub fn iter_product_whole(it: WgIter[Int]) -> WgOr[Int] { iter_product_int(it, Int.MIN, Int.MAX) }
@@ -531,10 +1017,8 @@ pub fn iter_max_by[T](it: WgIter[T], f: fn(T, T) -> Int) -> Option[T] { iter_red
 
 pub fn iter_rfind[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[T] { iter_find(iter_rev(it), f) }
 pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
-  if let Some(back) = it.back {
-    if it.bound >= 0 {
-      return match iter_position(back(), f) { Some(i) => Some(it.bound - 1 - i), None => None }
-    }
+  if it.back == 2 && it.bound >= 0 {
+    return match iter_position(iter_rev(it), f) { Some(i) => Some(it.bound - 1 - i), None => None }
   }
   let xs = iter_collect(it)
   let mut i = xs.len() - 1
@@ -546,78 +1030,104 @@ pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
 }
 
 pub fn iter_map_while[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> WgIter[U] {
-  iter_stage(it, fn() {
-    match iter_pull(it) {
-      Some((x, rest)) => match f(x) { Some(y) => Some((y, iter_map_while(rest, f))), None => None },
-      None => None,
+  iter_stage(it, it.state, fn(what: Int, s: WgState) -> WgStep[U] {
+    match iter_run(it, what, s) {
+      WgSame(x, t) => match f(x) { Some(y) => WgSame(y, t), None => WgDone },
+      WgNew(x, rest) => match f(x) { Some(y) => WgNew(y, iter_map_while(rest, f)), None => WgDone },
+      WgView(v) => WgView(iter_map_while(v, f)),
+      WgDone => WgDone,
     }
   })
 }
+// The next closure holds the last result, so it makes one for each item.
 pub fn iter_scan[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U) -> WgIter[U] {
-  iter_stage(it, fn() {
-    match iter_pull(it) {
+  iter_stage(it, it.state, fn(what: Int, s: WgState) -> WgStep[U] {
+    if what != 0 { return WgView(iter_scan(iter_view(it, 2, s), init, f)) }
+    match iter_pull(iter_at(it, s)) {
       Some((x, rest)) => {
         let next = f(init, x)
-        Some((next, iter_scan(rest, next, f)))
+        WgNew(next, iter_scan(rest, next, f))
       },
-      None => None,
+      None => WgDone,
     }
   })
 }
 // Yields after `drop` items, then every `step`-th one.
-fn iter_stepped[T](it: WgIter[T], drop: Int, step: Int, bound: Int) -> WgIter[T] {
+fn step_from[T](it: WgIter[T], drop: Int, step: Int, bound: Int) -> WgIter[T] {
   WgIter {
-    next: fn() {
-      match skip_next(it, drop) {
-        Some((x, rest)) => Some((x, iter_stepped(rest, step - 1, step, -1))),
-        None => None,
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      if what != 0 { return WgView(step_from(iter_at(it, state_inner(s)), step - 1, step, -1)) }
+      match skip_step(it, 0, s) {
+        WgSame(x, t) => WgSame(x, WgWith(step - 1, state_inner(t))),
+        WgNew(x, rest) => WgNew(x, step_from(rest, step - 1, step, -1)),
+        _ => WgDone,
       }
     },
+    state: WgWith(drop, it.state),
     bound: bound,
-    back: None,
+    back: 0,
   }
 }
 pub fn iter_step_by[T](it: WgIter[T], step: Int) -> WgOr[WgIter[T]] {
   if step <= 0 { return count_error("step_by") }
-  WgOk(iter_stepped(it, 0, step, if it.bound > 0 { (it.bound - 1) / step + 1 } else { it.bound }))
+  WgOk(step_from(it, 0, step, if it.bound > 0 { (it.bound - 1) / step + 1 } else { it.bound }))
 }
-fn std_cycle_next[T](it: WgIter[T], all: WgIter[T]) -> Option[(T, WgIter[T])] {
-  match iter_pull(it) {
-    Some((x, rest)) => Some((x, iter_rest(fn() { std_cycle_next(rest, all) }))),
-    None => match iter_pull(all) {
-      Some((x, rest)) => Some((x, iter_rest(fn() { std_cycle_next(rest, all) }))),
-      None => None,
-    },
-  }
-}
-pub fn iter_cycle[T](it: WgIter[T]) -> WgIter[T] {
+// The count of the position is 0 before the first item: an empty iterator is
+// pulled once. `same` when `it` is `all` at another position.
+fn cycle_from[T](it: WgIter[T], all: WgIter[T], started: Int, same: Bool) -> WgIter[T] {
   WgIter {
-    next: fn() {
-      match iter_pull(it) {
-        Some((x, rest)) => Some((x, iter_rest(fn() { std_cycle_next(rest, it) }))),
-        None => None,
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      if what != 0 { return WgView(cycle_from(iter_at(it, state_inner(s)), all, 1, same)) }
+      match iter_run(it, 0, state_inner(s)) {
+        WgSame(x, t) => WgSame(x, WgWith(1, t)),
+        WgNew(x, rest) => WgNew(x, cycle_from(rest, all, 1, false)),
+        _ => if state_count(s) == 0 { WgDone } else {
+          match iter_run(all, 0, all.state) {
+            WgSame(x, t) => if same { WgSame(x, WgWith(1, t)) } else { WgNew(x, cycle_from(iter_at(all, t), all, 1, true)) },
+            WgNew(x, rest) => WgNew(x, cycle_from(rest, all, 1, false)),
+            _ => WgDone,
+          }
+        },
       }
     },
+    state: WgWith(started, it.state),
     bound: -1,
-    back: None,
+    back: 0,
   }
 }
-fn separated_next[T](it: WgIter[T], separator: T) -> Option[(T, WgIter[T])] {
-  match iter_pull(it) {
-    Some((x, rest)) => Some((separator, iter_rest(fn() { Some((x, iter_rest(fn() { separated_next(rest, separator) }))) }))),
-    None => None,
+pub fn iter_cycle[T](it: WgIter[T]) -> WgIter[T] { cycle_from(it, it, 0, true) }
+// `it` with a separator before each item. The separator comes after the item
+// was pulled, so a closure holds the item.
+fn separated[T](it: WgIter[T], separator: T) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      if what != 0 { return WgView(separated(iter_at(it, s), separator)) }
+      match iter_pull(iter_at(it, s)) {
+        Some((x, rest)) => WgNew(separator, WgIter {
+          run: fn(_: Int, _: WgState) -> WgStep[T] { WgNew(x, separated(rest, separator)) },
+          state: WgAt(0),
+          bound: -1,
+          back: 0,
+        }),
+        None => WgDone,
+      }
+    },
+    state: it.state,
+    bound: -1,
+    back: 0,
   }
 }
 pub fn iter_intersperse[T](it: WgIter[T], separator: T) -> WgIter[T] {
   WgIter {
-    next: fn() {
-      match iter_pull(it) {
-        Some((x, rest)) => Some((x, iter_rest(fn() { separated_next(rest, separator) }))),
-        None => None,
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      match iter_pull(iter_at(it, s)) {
+        Some((x, rest)) => WgNew(x, separated(rest, separator)),
+        None => WgDone,
       }
     },
+    state: it.state,
     bound: if it.bound > 0 && it.bound <= 4611686018427387904 { it.bound + (it.bound - 1) } else { it.bound },
-    back: None,
+    back: 0,
   }
 }
 
@@ -689,8 +1199,7 @@ fn tree_between[K, V](t: WgTree[K, V], lo: K, hi: K, last: Bool) -> Array[(K, V)
 }
 fn tree_order[K](a: K, b: K) -> Int { intrinsic_value_key(a, b) }
 fn iter_bounded[T](xs: Array[T], n: Int) -> WgIter[T] {
-  let it = array_iter(xs)
-  WgIter { next: it.next, bound: if xs.len() == 0 { 0 } else { n }, back: None }
+  WgIter { bound: if xs.len() == 0 { 0 } else { n }, back: 0, ..array_iter(xs) }
 }
 pub fn map_range[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { iter_bounded(tree_between(m.root, lo, hi, false), map_len(m)) }
 pub fn map_range_inclusive[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { iter_bounded(tree_between(m.root, lo, hi, true), map_len(m)) }

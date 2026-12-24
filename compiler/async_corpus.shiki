@@ -29,7 +29,7 @@ import native_abi as abi
 
 @test fn coroutine_await_in_cleanup_rejected() {
   let d = lower.native_user([("@", "async fn other() -> Int effects { Async, Clock } {\n  await Task.sleep(1)\n  1\n}\n\nasync fn work(n: Int) -> Int effects { Async, Clock, Console } {\n  defer {\n    let x = await other()\n    println(x.to_string())\n  }\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await work(1))\n}\n")], []).unwrap_err()
-  assert d.code == "SHK-B001" && d.message == "unsupported Core await in a cleanup in a Native coroutine"
+  assert d.code == "SHK-B001" && d.message == "unsupported Core await in a cleanup in a coroutine"
 }
 
 @test fn coroutine_nested_combinator() {

@@ -1,0 +1,30 @@
+struct Point { x: Int, y: F64 }
+struct Size { w: Int, h: Int }
+struct Named { name: String, tags: Array[String], at: Option[Point] }
+enum Shape { Dot, Line(Point, Point), Box(Size) }
+
+fn json(text: String) effects { Console } {
+  let named: Result[Named, String] = Json.decode(text)
+  let shape: Result[Shape, String] = Json.decode(text)
+  println((named, shape))
+}
+fn toml(text: String) effects { Console } {
+  let named: Result[Named, String] = Toml.decode(text)
+  println(named)
+}
+fn yaml(text: String) effects { Console } {
+  let named: Result[Named, String] = Yaml.decode(text)
+  let shape: Result[Shape, String] = Yaml.decode(text)
+  println((named, shape))
+}
+fn csv(text: String) effects { Console } {
+  let rows: Result[Array[Point], String] = Csv.decode(text)
+  println(rows)
+}
+
+fn main() effects { Console } {
+  for text in ["", " ", "{", "{}", "[]", "null", "\"Dot\"", "\"Dash\"", "{\"Line\":[]}", "{\"Line\":[{\"x\":1,\"y\":2},{\"x\":1}]}", "{\"Box\":[{\"w\":1,\"h\":\"2\"}]}", "{\"name\":\"é\\ud800\",\"tags\":[]}", "{\"name\":\"a\",\"tags\":[1]}", "{\"name\":\"a\",\"tags\":[\"b\",]}", "{\"name\":\"a\",\"tags\":[],\"at\":{\"x\":1.5,\"y\":0}}", "{\"name\":\"a\",\"tags\":[],\"at\":{\"x\":01,\"y\":0}}", "{\"name\":\"a\",\"tags\":[],\"extra\":0}", "{\"name\":\"a\",\"name\":\"b\",\"tags\":[]}", "{\"name\":\"a\",\"tags\":[]} x", "{\"name\":\"tab\there\",\"tags\":[]}", "{\"name\":\"\\u{1}\",\"tags\":[]}", "{\"name\":tru"] { json(text) }
+  for text in ["", "name", "name = ", "name = \"a\"", "name = \"a\"\ntags = [1]", "name = \"a\"\ntags = [\"b\"\n", "name = \"a\"\ntags = []\nat = 3", "name = \"a\"\ntags = []\n[at]\nx = 1\ny = \"q\"", "name = \"a\"\ntags = []\n[at]\nx = 9223372036854775808\ny = 1.0", "name = 'a'\nname = 'b'\ntags = []", "name = \"é\\q\"\ntags = []", "tags = []\nname = 1979-05-27"] { toml(text) }
+  for text in ["", "name: a", "name: [a", "name: a\ntags: b", "name: a\ntags: [1]", "name: a\n tags: []", "name: a\ntags: []\nat: {x: 1}", "name: a\ntags: []\nat: {x: q, y: 1}", "name: a\nname: b\ntags: []", "name: *nowhere\ntags: []", "name: !!int a\ntags: []", "Dot", "Dash", "Box: [{w: 1, h: x}]", "\tname: a", "name: \"é\\q\"\ntags: []", "--- a\n--- b"] { yaml(text) }
+  for text in ["", "x", "x,y", "x,y\n1", "x,y\n1,2,3", "x,z\n1,2", "x,x\n1,2", "x,y\n1,\"2", "x,y\n1,\"2\"3", "x,y\n1,2\"", "x,y\na,2", "x,y\n1,nan", "x,y\n1,inf", "x,y\n1,0x10", "x,y\n1,1_0", "x,y\n9223372036854775808,1", "y,x\n+.5e1,7\n-1.,-7\n", "x,y\r1,2", "x,y\n\n1,2"] { csv(text) }
+}

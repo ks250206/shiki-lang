@@ -82,10 +82,20 @@ fn audit(dir: &Path, edit: impl Fn(&str) -> String) -> String {
             fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
         }
     }
-    let prelude = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
+    // The native preludes, as `cli.full_prelude` joins them.
+    let prelude = concat!(
+        include_str!("../../shiki-interpreter/src/ir/prelude.shiki"),
+        "\n",
+        include_str!("../../shiki-interpreter/src/ir/complex.shiki"),
+        "\n",
+        include_str!("../../shiki-interpreter/src/ir/basic.shiki"),
+    );
     let driver = include_str!("selfhost/prelude_signatures.shiki").replace(
         "let source = PRELUDE",
-        &format!("let source = {}", serde_json::to_string(prelude).unwrap()),
+        &format!(
+            "let source = {} + \"\\n\" + lower.FORMAT_PRELUDE",
+            serde_json::to_string(prelude).unwrap()
+        ),
     );
     fs::write(dir.join("driver.shiki"), driver).unwrap();
     let table = dir.join("signatures.shiki");
@@ -544,7 +554,7 @@ fn main() effects { Console } {
         // A trait object promises no equality.
         (
             "SHK-T001",
-            "  let d: dyn Named = Bits { raw: 2.0.to_bits() }\n  println(«d == d)",
+            "  let d: dyn Named = Bits { raw: 2 }\n  println(«d == d)",
         ),
         // `v + w` is an array here, so it cannot be assigned to `v`.
         ("SHK-T001", "  let mut v = V { x: 1 }\n  v += «V { x: 2 }"),
@@ -552,7 +562,7 @@ fn main() effects { Console } {
         let (source, line, column) = mark(&format!(
             "trait Named {{ fn name(self: Self) -> String }}
 
-struct Bits {{ raw: U64 }}
+struct Bits {{ raw: Int }}
 
 impl Named for Bits {{ fn name(self: Bits) -> String {{ \"bits\" }} }}
 
@@ -581,6 +591,38 @@ impl Measure for V {{ fn measure(self: Self, local v: StrView) -> Int {{ v.len()
             located(&out, "refused.shiki", line, column, code, body);
         }
     }
+}
+
+/// A U64 keeps its unsigned order and its text inside of other values.
+#[test]
+fn u64_inside_values_matches_the_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = "trait Named { fn name(self: Self) -> String }
+
+struct Bits { raw: U64 }
+
+impl Named for Bits { fn name(self: Bits) -> String { \"bits\" } }
+
+fn main() effects { Console, State } {
+  let high = (-2.0).to_bits()
+  let low = 2.0.to_bits()
+  println([(high, 1), (low, 4)].sorted())
+  println(Set.new().insert((high, 1)).insert((low, 1)))
+  println(((high, 1) < (low, 1), (low, 1) < (high, 1)))
+  println([Some(high), None, Some(low)].sorted())
+  println([1, 2].sort_by_key(fn(x: Int) { Some(Some(if x == 1 { high } else { low })) }))
+  println([-2.0, 1.0, 0.5].sort_by_key(fn(x: F64) { [x.to_bits()] }))
+  println((low in 0.0.to_bits()..<high, high in 0.0.to_bits()..=low))
+  let d: dyn Named = Bits { raw: high }
+  println(d)
+  let _ = dbg!(d)
+}
+";
+    fs::write(dir.join("bits.shiki"), source).unwrap();
+    let (expected, out) = (interpret(dir, "bits.shiki"), native(dir, "bits.shiki"));
+    assert_eq!(text(&out.stderr), text(&expected.stderr));
+    assert_eq!(printed(out, "bits"), printed(expected, "bits"));
 }
 
 /// An iterator is opaque on every target.
@@ -1044,9 +1086,8 @@ fn wasm_verifier_failures_are_loud() {
     for handoff in [false, true] {
         for (fault, name, targets) in [
             ("main-result", "sync", &["wasm-gc", "wasm", "wasip2"][..]),
-            ("main-result", "task", &["wasm", "wasip2"]),
-            ("machine-result", "task", &["wasm-gc"]),
-            ("machine-result", "channel", &["wasm-gc", "wasm", "wasip2"]),
+            ("main-result", "task", &["wasm-gc", "wasm", "wasip2"]),
+            ("main-result", "channel", &["wasm-gc", "wasm", "wasip2"]),
         ] {
             for target in targets {
                 loud(compiler(), fault, handoff, name, &build(target));
@@ -1059,7 +1100,7 @@ fn wasm_verifier_failures_are_loud() {
     for (fault, name, targets) in [
         ("main-result", "sync", &["wasm", "wasip2"][..]),
         ("main-result", "task", &["wasip2"]),
-        ("machine-result", "channel", &["wasip2"]),
+        ("main-result", "channel", &["wasip2"]),
         ("main-result", "lanes", &["wasm-gc"]),
         ("lowered-main-result", "sync", &["wasm-gc"]),
         ("lowered-main-result", "task", &["wasm-gc"]),
@@ -1076,17 +1117,18 @@ fn wasm_verifier_failures_are_loud() {
         let args = ["bench", "--target", target];
         loud(seed, "main-result", false, "sync", &args);
     }
-    // Each of these programs is fine without a fault. A missing feature still
-    // selects the state machine: `main-result` breaks only the other route.
+    // Each of these programs is fine without a fault. Channels now run on
+    // direct Core rather than the legacy state machine, so `machine-result`
+    // leaves them unaffected.
     for (exe, fault, name, target) in [
         (compiler(), "", "sync", "wasm-gc"),
         (compiler(), "", "task", "wasip2"),
         (compiler(), "", "task", "wasm-gc"),
-        (compiler(), "main-result", "channel", "wasip2"),
+        (compiler(), "machine-result", "channel", "wasip2"),
         (seed, "", "lanes", "wasm-gc"),
         (seed, "", "numpy", "wasm-gc"),
         (seed, "", "task", "wasip2"),
-        (seed, "main-result", "channel", "wasip2"),
+        (seed, "machine-result", "channel", "wasip2"),
     ] {
         let file = format!("{name}.shiki");
         let args = ["build", &file, "--target", target, "-o", "out.wasm"];

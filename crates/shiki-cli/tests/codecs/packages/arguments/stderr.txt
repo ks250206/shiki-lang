@@ -1,0 +1,5 @@
+[main.shiki:12] 2 = 2
+[main.shiki:21] pick(y: 1,
+    x: 2) = 24
+[main.shiki:12] 2 = 2
+main.shiki:24:38: error[SHK-R007]: index 2 out of bounds for length 2

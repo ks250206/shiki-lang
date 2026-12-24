@@ -743,6 +743,7 @@ fn runtime_source(modules: &Modules) -> String {
         ("portable", include_str!("portable.rs")),
         ("ownership", include_str!("ownership.rs")),
         ("pubsub", include_str!("pubsub.rs")),
+        ("channels", include_str!("channels.rs")),
         ("atomic", include_str!("atomic.rs")),
         ("autodiff", include_str!("autodiff.rs")),
         ("basics", include_str!("basics.rs")),

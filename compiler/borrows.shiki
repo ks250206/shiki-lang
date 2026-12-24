@@ -1,0 +1,255 @@
+module borrows
+
+// ADR 0364, section 6. The borrow checks of a component with WIT resources.
+// The type of a borrowed resource, such as `BucketRef`, is an ordinary struct
+// for the checker. Here a value of that type can only be an argument or the
+// receiver of a call (SHK-T016), and the call that borrows `b.handle` cannot
+// move, drop or assign `b` (SHK-T013).
+import ast
+import ast.{ExprKind, Pattern, Statement, Syntax}
+import hir
+import resolve
+import resolve.{Loc, Problem}
+import types
+import types.{Ty}
+
+struct Body { p: hir.Package, file: Int, home: Int, arena: Array[ast.Expr] }
+
+fn borrowed(p: hir.Package, t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(n, _) => p.resources.iter().any(fn(r: hir.Resource) { r.reference == n }),
+    _ => false,
+  }
+}
+
+// Whether a value of the type `t` gives access to a borrowed resource. A
+// function only does through its result.
+fn mentions(p: hir.Package, t: Ty) -> Bool {
+  match t {
+    Ty.TyFn(_, r, _) => mentions(p, r),
+    _ => borrowed(p, t) || types.parts(t).iter().any(fn(part: Ty) { mentions(p, part) }),
+  }
+}
+
+fn escape(at: Loc, t: Ty, reason: String) -> Problem {
+  let name = types.show(t).split(".").last().unwrap()
+  resolve.problem("SHK-T016", at, reason + ": a borrowed resource (" + name + ") can only be an argument or the receiver of a call")
+}
+
+fn typed(b: Body, id: Int) -> Ty { b.p.types.get(hir.key(hir.span(b.file, b.arena[id].span))).unwrap_or(Ty.TyUnit) }
+
+fn declared(b: Body, n: ast.Name) -> Int { b.p.defs.get(hir.key(hir.span(b.file, n.span))).unwrap_or(-1) }
+
+fn variable(b: Body, id: Int) -> Option[ast.Name] {
+  match b.arena[id].kind {
+    Syntax.Expr(ExprKind.Var(n)) => Some(n),
+    _ => None,
+  }
+}
+
+fn owns(p: hir.Package, name: String) -> Bool { p.resources.iter().any(fn(r: hir.Resource) { r.owner == name }) }
+
+fn owner(b: Body, id: Int) -> Bool {
+  match typed(b, id) {
+    Ty.TyNamed(n, _) => owns(b.p, n),
+    _ => false,
+  }
+}
+
+// An owner ends as a whole. Its parts own nothing, so a pattern or an update
+// that takes it apart would lose the resource and the effects of its drop.
+fn apart(b: Body, e: ast.Expr, name: String, how: String) -> Problem {
+  let short = name.split(".").last().unwrap()
+  resolve.problem("SHK-T016", resolve.at(b.file, e.span), how + " cannot take '" + short + "' apart, because it owns a WIT resource; bind the whole value")
+}
+
+fn whole(b: Body, id: Int) -> Result[Unit, Problem] {
+  let e = b.arena[id]
+  if let Syntax.Pat(Pattern.Record(n, _, _)) = e.kind {
+    if let Some(name) = resolve.type_name(b.p.g, b.home, n.text) {
+      if owns(b.p, name) {
+        return Err(apart(b, e, name, "a pattern"))
+      }
+    }
+  }
+  for c in e.children { whole(b, c)? }
+  Ok(())
+}
+
+pub fn check(p: hir.Package) -> Result[Unit, Problem] {
+  if p.resources.is_empty() {
+    return Ok(())
+  }
+  for (name, r) in p.g.records.iter() {
+    for f in r.fields {
+      if !mentions(p, f.ty) { continue }
+      let handle = p.resources.iter().any(fn(x: hir.Resource) { x.owner == name && f.ty == Ty.TyNamed(x.reference, []) })
+      if !handle {
+        return Err(escape(f.decl, f.ty, "a field cannot store this value"))
+      }
+    }
+  }
+  for (name, v) in p.g.variants.iter() {
+    for t in v.fields {
+      if mentions(p, t) {
+        let e = p.g.enums.get(v.owner).unwrap()
+        return Err(escape(resolve.at(p.g.modules[e.home].file, e.source.name.span), t, "a variant cannot store this value"))
+      }
+    }
+  }
+  for f in p.functions {
+    let at = f.decl
+    if mentions(p, f.result) {
+      return Err(escape(at, f.result, "a function cannot return this value"))
+    }
+    let mut params: Array[Int] = []
+    let arena = match p.arenas.get(at.file) { Some(a) => a, None => continue }
+    for (i, t) in f.params.iter().enumerate() {
+      let name = f.function.signature.params[i].name
+      if mentions(p, t) && !borrowed(p, t) {
+        return Err(escape(resolve.at(at.file, name.span), t, "a parameter cannot contain this value"))
+      }
+      params = params.push(hir.key(hir.span(at.file, name.span)))
+    }
+    if f.function.extern_c { continue }
+    let mut home = 0
+    for (i, m) in p.g.modules.iter().enumerate() { if m.file == at.file { home = i } }
+    walk(Body { p, file: at.file, home, arena }, params, f.function.body, false)?
+  }
+  Ok(())
+}
+
+// `used` is true where the value is an argument, a receiver or the base of a
+// field. `params` are the parameters of the innermost function.
+fn walk(b: Body, params: Array[Int], id: Int, used: Bool) -> Result[Unit, Problem] {
+  let e = b.arena[id]
+  let at = resolve.at(b.file, e.span)
+  let k = match e.kind {
+    Syntax.Annotation(_) => return Ok(()),
+    Syntax.Pat(_) => return whole(b, id),
+    Syntax.Expr(k) => k,
+    _ => {
+      for c in e.children { walk(b, params, c, false)? }
+      return Ok(())
+    },
+  }
+  let t = typed(b, id)
+  if mentions(b.p, t) {
+    let fits = match k {
+      ExprKind.Field(_) => borrowed(b.p, t) && owner(b, e.children[0]),
+      ExprKind.Var(n) => match t {
+        // A function that takes a borrow is an ordinary value.
+        _ if borrowed(b.p, t) => params.contains(declared(b, n)),
+        _ => false,
+      },
+      _ => false,
+    }
+    if !used || !fits {
+      let reason = match k {
+        ExprKind.Var(n) if used && borrowed(b.p, t) => "a closure cannot capture '" + n.text + "'",
+        _ => "this value cannot be bound, stored, captured or returned",
+      }
+      return Err(escape(at, t, reason))
+    }
+  }
+  match k {
+    ExprKind.Closure(names, _, _, _, _, _) => {
+      let inner = names.iter().map(fn(n: ast.Name) { hir.key(hir.span(b.file, n.span)) }).collect()
+      walk(b, inner, e.children[e.children.len() - 1], false)
+    },
+    ExprKind.Field(_) => walk(b, params, e.children[0], true),
+    ExprKind.Call(_) | ExprKind.Method(_) | ExprKind.Apply => call(b, params, e, k),
+    ExprKind.Record(ast.RecordKind.Update, _, n, _) if owner(b, id) => Err(apart(b, e, n.text, "an update")),
+    // The state of a resource that this component defines.
+    ExprKind.Record(ast.RecordKind.Struct, _, _, _) if owner(b, id) => {
+      for c in e.children {
+        match b.arena[c].kind {
+          Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, _, _, _)) if borrowed(b.p, typed(b, c)) => {
+            for part in b.arena[c].children { walk(b, params, part, false)? }
+          },
+          _ => { walk(b, params, c, false)? },
+        }
+      }
+      Ok(())
+    },
+    _ => {
+      for c in e.children { walk(b, params, c, false)? }
+      Ok(())
+    },
+  }
+}
+
+fn call(b: Body, params: Array[Int], e: ast.Expr, k: ExprKind) -> Result[Unit, Problem] {
+  let c = e.children
+  // A generic parameter hides the type from the checks of the callee.
+  let mut expected: Array[Ty] = []
+  if let Some(n) = match k { ExprKind.Call(n) | ExprKind.Method(n) => Some(n), _ => None } {
+    if let Some(i) = b.p.by_decl.get(declared(b, n)) { expected = b.p.functions[i].params }
+  }
+  let mut held: Array[(Int, String)] = []
+  for (i, child) in c.iter().enumerate() {
+    if let Syntax.Annotation(_) = b.arena[child].kind { continue }
+    for (decl, name) in held { moves(b, child, decl, name)? }
+    walk(b, params, child, true)?
+    let t = typed(b, child)
+    if !borrowed(b.p, t) { continue }
+    if expected.len() == c.len() && expected[i] != t {
+      return Err(escape(resolve.at(b.file, b.arena[child].span), t, "a generic function cannot take this value"))
+    }
+    if let Syntax.Expr(ExprKind.Field(_)) = b.arena[child].kind {
+      if let Some(n) = variable(b, b.arena[child].children[0]) { held = held.push((declared(b, n), n.text)) }
+    }
+  }
+  Ok(())
+}
+
+// A later operand of the call that borrows the binding `decl`.
+fn moves(b: Body, id: Int, decl: Int, name: String) -> Result[Unit, Problem] {
+  let e = b.arena[id]
+  let mut children = e.children
+  match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) if declared(b, n) == decl => return Err(conflict(b, e, name)),
+    // A field that does not own a resource is read in place.
+    Syntax.Expr(ExprKind.Field(_)) if variable(b, children[0]).is_some() && !owned(b.p, typed(b, id), 0) => return Ok(()),
+    Syntax.Stmt(Statement.Assign(_)) => {
+      // The indices of the place run first, from the variable outwards.
+      let mut place = children[0]
+      let mut indices: Array[Int] = []
+      loop {
+        match b.arena[place].kind {
+          Syntax.PlaceIndex => { indices = [b.arena[place].children[1]].concat(indices) },
+          Syntax.PlaceField(_) => {},
+          _ => { break },
+        }
+        place = b.arena[place].children[0]
+      }
+      if let Some(n) = variable(b, place) {
+        if declared(b, n) == decl {
+          return Err(conflict(b, e, name))
+        }
+      }
+      children = indices.push(children[1])
+    },
+    _ => {},
+  }
+  for c in children { moves(b, c, decl, name)? }
+  Ok(())
+}
+
+fn owned(p: hir.Package, t: Ty, depth: Int) -> Bool {
+  match t {
+    Ty.TyNamed(n, args) => {
+      if n != types.TUPLE {
+        let affine = match p.g.records.get(n) { Some(r) => r.source.affine, None => match p.g.enums.get(n) { Some(e) => e.source.affine, None => false } }
+        return affine
+      }
+      depth < 32 && args.iter().any(fn(a: Ty) { owned(p, a, depth + 1) })
+    },
+    Ty.TyOption(_) | Ty.TyResult(_, _) => depth < 32 && types.parts(t).iter().any(fn(a: Ty) { owned(p, a, depth + 1) }),
+    _ => false,
+  }
+}
+
+fn conflict(b: Body, e: ast.Expr, name: String) -> Problem {
+  resolve.problem("SHK-T013", resolve.at(b.file, e.span), "'" + name + "' is borrowed by this call until it returns, so an operand cannot move or assign it")
+}

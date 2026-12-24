@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let m = -9223372036854775807 - 1
+  for d in [2, -1, 0] { println(m % d) }
+}

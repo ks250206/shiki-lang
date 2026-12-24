@@ -1,0 +1,16 @@
+import std.ai
+import std.numpy as np
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let t = ai.tokenizer(["a", "b", " "])?
+  println((ai.encode(t, "ab a")?, ai.decode(t, [1, 0])?))
+  let e = np.array([1.0, 0.0, 0.0, 1.0, 0.5, 0.5], [3, 2])?
+  println(ai.attention(e, e, e, true)?.to_values().len())
+  let m = ai.model(t, e, np.array([1.0, 0.0, 0.5, 0.0, 1.0, 0.5], [2, 3])?)?
+  println(ai.logits(m, [0, 1])?)
+  let q = ai.quantize(m)?
+  println((ai.packed_bytes(q), ai.quantized_logits(q, [0])?.len(), ai.sample_with([0.1, 2.0], ai.default_sample_options(1))?))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

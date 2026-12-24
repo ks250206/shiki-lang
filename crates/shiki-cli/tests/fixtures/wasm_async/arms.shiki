@@ -1,0 +1,47 @@
+// Each arm opens its own traversal, and each run of a cleanup binds its own
+// values. Neither may reuse the unwind handler of the other.
+fn close(n: Int) -> Unit {
+  assert n < 100
+}
+
+generator fn gen(n: Int) -> Iterator[Int] {
+  defer { close(n) }
+  yield n
+  yield n + 1
+}
+
+fn pick(flag: Bool) -> Option[Int] {
+  if flag { gen(1).first() } else { gen(2).first() }
+}
+
+fn match_arms(k: Int) -> Int {
+  match k {
+    0 => gen(10).fold(0, fn(a: Int, b: Int) { a + b }),
+    1 => gen(20).count(),
+    _ => {
+      let mut t = 0
+      for v in gen(30) { t += v }
+      t
+    },
+  }
+}
+
+fn bound(k: Int) -> Int { k + 1 }
+
+fn nested(k: Int) -> Int effects { Console } {
+  defer {
+    let x = bound(k)
+    defer { println(x) }
+    println("inner")
+  }
+  assert k > 0
+  k
+}
+
+fn main() effects { Console } {
+  println(pick(true))
+  println(pick(false))
+  println(match_arms(0) + match_arms(1) + match_arms(2))
+  println(nested(1))
+  println(nested(0))
+}

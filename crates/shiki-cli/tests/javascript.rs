@@ -177,6 +177,148 @@ fn main() effects { Console, State } {
     assert_eq!(success(out), expected);
 }
 
+/// Channels of capacity 0 in `sync.mjs` when the events of one turn meet: a
+/// cancelled task is not chosen any more, a receiver that is cancelled after a
+/// sender chose it passes the message on, and nothing stays registered
+/// (ADR 0181).
+#[test]
+fn a_cancelled_rendezvous_loses_no_message() {
+    let temp = tempdir().unwrap();
+    let source = [
+        // The parts of runtime.mjs that sync.mjs uses.
+        r#"
+import assert from "node:assert/strict";
+const threads = { workers: 0, joining: 0, progress() {}, reconsider() {} };
+const clock = () => performance.now();
+const limitOf = scope => scope.end ?? Infinity;
+const check = () => {}, share = value => value;
+const cancelled = ctx => ctx.scope !== undefined && clock() >= limitOf(ctx.scope);
+const utf8Length = text => text.length;
+const variant = (tag, fields) => ({ tag, fields });
+"#,
+        include_str!("../src/backend/javascript/sync.mjs"),
+        r#"
+const op = (name, ctx, ...args) => channelOp(ctx, name, undefined, args);
+const free = {}, open = { tag: "None", fields: [] };
+const some = value => ({ tag: "Some", fields: [value] });
+const turn = () => new Promise(resolve => setTimeout(resolve, 0));
+const idle = c => assert.deepEqual(
+  [c.size, c.bytes, c.offers.length, c.receivers.length, c.handoffs, sync.parked.size], [0, 0, 0, 0, 0, 0]);
+// A task that can be cancelled before its next turn.
+function task(name, ...args) {
+  const scope = { waiters: new Set(), end: undefined };
+  const result = op(name, { scope }, ...args).then(value => ({ value }), error => ({ error: error.message }));
+  return {
+    result,
+    cancel() { scope.end = 0; for (const wake of [...scope.waiters]) wake(); },
+    // Its deadline has passed, but no timer ran yet.
+    expire() { scope.end = 0; },
+  };
+}
+const stopped = { error: "timeout or cancellation" };
+threads.workers = 100; // No wait below is a deadlock.
+const c = await op("Channel.new", free, 0n), d = await op("Channel.new", free, 0n);
+
+// Cancelled after the transfer, before it resumed: the message stays.
+let r = task("Channel.select", [d, c]);
+await turn();
+let sent = op("Channel.try_send", free, c, 1n);
+r.cancel();
+assert.equal(await sent, true);
+assert.deepEqual(await r.result, stopped);
+assert.equal(c.size, 1);
+assert.equal(await op("Channel.try_send", free, c, 2n), false);
+assert.deepEqual(await op("Channel.try_recv", free, c), some(1n));
+idle(c); idle(d);
+
+// Cancelled after it resumed.
+r = task("Channel.select", [d, c]);
+await turn();
+sent = op("Channel.try_send", free, c, 1n);
+assert.deepEqual(await r.result, { value: { tag: "@tuple", fields: [1n, some(1n)] } });
+r.cancel();
+assert.equal(await sent, true);
+idle(c); idle(d);
+
+// Cancelled before the transfer: there is no receiver, also on the other
+// channel of the select.
+for (const end of ["cancel", "expire"]) {
+  r = task("Channel.select", [d, c]);
+  await turn();
+  r[end]();
+  assert.equal(await op("Channel.try_send", free, c, 2n), false);
+  assert.equal(await op("Channel.try_send", free, d, 2n), false);
+  r.cancel();
+  assert.deepEqual(await r.result, stopped);
+  idle(c); idle(d);
+}
+
+// The same for a sender. The one behind it is next.
+for (const end of ["cancel", "expire"]) {
+  const s = task("Channel.send", d, 5n);
+  await turn();
+  assert.equal(d.offers.length, 1);
+  s[end]();
+  assert.deepEqual(await op("Channel.try_recv", free, d), open);
+  const later = task("Channel.send", d, 6n);
+  await turn();
+  assert.deepEqual(await op("Channel.try_recv", free, d), some(6n));
+  s.cancel();
+  assert.deepEqual(await s.result, stopped);
+  assert.deepEqual(await later.result, { value: undefined });
+  idle(d);
+}
+
+// Taken first, cancelled afterwards: the sender has sent.
+let s = task("Channel.send", d, 7n);
+await turn();
+const took = op("Channel.try_recv", free, d);
+s.cancel();
+assert.deepEqual(await took, some(7n));
+assert.deepEqual(await s.result, { value: undefined });
+idle(d);
+
+// The next receiver gets a message that was on its way. The channel is not
+// drained before that.
+r = task("Channel.recv", c);
+const next = task("Channel.recv", c);
+await turn();
+sent = op("Channel.try_send", free, c, 4n);
+r.cancel();
+const closed = op("Channel.close", free, c), late = op("Channel.try_recv", free, c);
+assert.deepEqual(await late, open);
+assert.equal(await sent, true);
+await closed;
+assert.deepEqual(await r.result, stopped);
+assert.deepEqual(await next.result, { value: some(4n) });
+await assert.rejects(op("Channel.try_recv", free, c), { message: "channel closed" });
+idle(c);
+
+// The second message does not fit beside the first, which is on its way, so
+// its sender waits although a receiver does too. Later messages that fit stay
+// behind it.
+const [first, second] = [task("Channel.recv", d), task("Channel.recv", d)];
+await turn();
+const large = letter => letter.repeat(40000);
+const sends = [
+  op("Channel.send", free, d, large("a")),
+  op("Channel.send", free, d, large("b")),
+  op("Channel.try_send", free, d, "x"),
+  op("Channel.send", free, d, "c"),
+];
+assert.equal(await sends[2], false);
+assert.deepEqual(await first.result, { value: some(large("a")) });
+assert.deepEqual(await second.result, { value: some(large("b")) });
+assert.deepEqual(await op("Channel.recv", free, d), some("c"));
+await Promise.all(sends);
+idle(d);
+console.log("ok");
+"#,
+    ]
+    .concat();
+    assert_eq!(node(temp.path(), &source), "ok\n");
+}
+
 /// A module built with `shiki build` and run by plain `node` forgets the
 /// channels a program dropped, as `shiki run` does (issue #244, ADR 0175).
 #[test]
@@ -760,6 +902,11 @@ fn compare_execution_and_trap_spans() {
     compare(
         &root,
         "crates/shiki-cli/tests/fixtures/channels.shiki",
+        true,
+    );
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/rendezvous.shiki",
         true,
     );
     // Dropped channels leave the ownership graph (issue #244).

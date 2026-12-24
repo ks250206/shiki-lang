@@ -1,0 +1,18 @@
+import std.uuid
+import std.ulid
+import std.nanoid
+
+fn ids() -> Result[String, String] {
+  let user = uuid.v5_text(uuid.namespace_url(), "https://example.com/users/42")?
+  let random = [8, 247, 92, 11, 63, 141, 2, 77, 190, 16, 34, 85, 120, 201, 7, 66]
+  let session = uuid.v4_from(random)?
+  let generator = ulid.monotonic()
+  let (first, next) = generator.next(1767225600000, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?
+  let (second, _) = next.next(1767225600000, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+  let short = nanoid.from_random("0123456789abcdef", 8, random)?.unwrap_or("?")
+  Ok([user.to_string(), session.to_string(), first.to_string(), second.to_string(), short].join("\n"))
+}
+
+fn main() effects { Console } {
+  println(ids())
+}

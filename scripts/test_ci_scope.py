@@ -215,6 +215,12 @@ class Scope(unittest.TestCase):
         self.assertTrue(examples_changed(page, old, old.replace("{}", "{ () }")))
         self.assertTrue(examples_changed(page, "", old))
         self.assertTrue(examples_changed(page, old, "```shiki\nfn main() {}\n"))
+        # A title names the module that later examples import.
+        titled = 'Text\n```shiki title="geometry/src/lib.shiki"\npub fn area() -> Int { 2 }\n```\n' + old
+        for changed in (titled.replace("geometry", "shapes"), titled.replace(' title="geometry/src/lib.shiki"', "")):
+            self.assertTrue(examples_changed(page, titled, changed))
+        self.assertFalse(examples_changed(page, titled, titled.replace("Text", "Words")))
+        self.assertFalse(examples_changed(page, titled, titled.replace("```shiki title", "```shiki  showLineNumbers title")))
         # Only the Japanese pages are compared; the English ones repeat them.
         english = b"docs/src/content/docs/en/guide/loops.md"
         self.assertFalse(examples_changed(english, old, ""))

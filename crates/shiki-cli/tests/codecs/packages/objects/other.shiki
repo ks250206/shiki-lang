@@ -1,0 +1,2 @@
+module other
+pub fn zero() -> Int { dbg!(0) }

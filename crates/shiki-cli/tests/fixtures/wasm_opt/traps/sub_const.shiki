@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let mut n = -9223372036854775800
+  while true { println(n)
+    n = n - 5 }
+}

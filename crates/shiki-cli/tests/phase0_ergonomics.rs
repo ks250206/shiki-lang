@@ -1,3 +1,6 @@
+// The CLI of these tests has no Stage 2, so their native builds ask for the
+// deprecated bundle of the interpreter (ADR 0368). Machine code is compared
+// with the interpreter by scripts/native_aot.py and the selfhost_* suites.
 use std::{fs, process::Command};
 use tempfile::tempdir;
 
@@ -27,6 +30,8 @@ fn run_all_targets(source: &str) -> String {
         file.to_str().unwrap(),
         "--target",
         "native",
+        "--pipeline",
+        "legacy",
         "-o",
         native_bin.to_str().unwrap(),
     ]);
@@ -326,6 +331,8 @@ fn main() effects { Console } {
         main.to_str().unwrap(),
         "--target",
         "native",
+        "--pipeline",
+        "legacy",
         "-o",
         native_bin.to_str().unwrap(),
     ]);

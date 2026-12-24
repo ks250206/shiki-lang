@@ -39,13 +39,78 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
   (await Channel.close(b))?
   println(await Channel.select([a,b]))
   println(await Channel.send(b,"closed"))
-  println((await Channel.new(0)).is_err())
+  println((await Channel.new(-1)).is_err())
   println((await Channel.select([])).is_err())
   Ok(())
 }"#;
     assert_eq!(
         run(source, json!({})),
         "Err(\"timeout\")\nOk((0, Some(\"second\")))\nOk((0, Some(\"first\")))\nErr(\"timeout\")\nOk((1, None))\nErr(\"channel closed\")\ntrue\ntrue\n"
+    );
+}
+
+/// A channel of capacity 0 (ADR 0181). The CLI attaches `try_send` and
+/// `try_recv`: `rendezvous.shiki` covers them.
+#[test]
+fn a_rendezvous_channel_hands_over_without_storing() {
+    let source = r#"
+async fn put(c: Channel[Int], ms: Int, v: Int) -> Result[Unit,String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.send(c, v)
+}
+async fn get(c: Channel[Int], ms: Int) -> Result[Option[Int],String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.recv(c)
+}
+async fn choose(a: Channel[Int], b: Channel[Int], ms: Int) -> Result[(Int, Option[Int]),String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.select([a, b])
+}
+async fn end(c: Channel[Int], ms: Int) -> Result[Unit,String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.close(c)
+}
+async fn main() -> Result[Unit,String] effects { Async, Clock, Console } {
+  println(await Channel.new(-1))
+  println(await Channel.new(1025))
+  println(await Semaphore.new(0))
+  let a = (await Channel.new[Int](0))?
+  let b = (await Channel.new[Int](0))?
+  println(await Task.zip(put(a, 0, 1), get(a, 30)))
+  println(await Task.zip(put(a, 30, 2), get(a, 0)))
+  println(await Task.zip(put(b, 0, 3), choose(a, b, 30)))
+  println(await Task.zip(put(b, 30, 4), choose(a, b, 0)))
+  println(await Task.timeout(20, Channel.send(a, 5)))
+  println(await Task.timeout(20, choose(a, b, 0)))
+  println(await Task.zip(put(a, 0, 6), put(b, 0, 7), choose(a, b, 30), choose(a, b, 60)))
+  println(await Task.join(put(a, 0, 8), put(b, 0, 9)))
+  println(await Task.join(get(a, 0), get(b, 0)))
+  println(await Task.zip(put(a, 0, 10), end(a, 30)))
+  println(await Task.zip(choose(b, b, 0), end(b, 30)))
+  println(await Channel.recv(a))
+  Ok(())
+}"#;
+    let deadlock = r#"Err("deadlock: every task is waiting on a channel or lock")"#;
+    assert_eq!(
+        run(source, json!({})),
+        format!(
+            r#"Err("expected a capacity of 0..1024")
+Err("expected a capacity of 0..1024")
+Err("expected a capacity of 1..1024")
+(Ok(()), Ok(Some(1)))
+(Ok(()), Ok(Some(2)))
+(Ok(()), Ok((1, Some(3))))
+(Ok(()), Ok((1, Some(4))))
+Err("timeout")
+Err("timeout")
+(Ok(()), Ok(()), Ok((0, Some(6))), Ok((1, Some(7))))
+[{deadlock}, {deadlock}]
+[{deadlock}, {deadlock}]
+(Err("channel closed"), Ok(()))
+(Ok((0, None)), Ok(()))
+Ok(None)
+"#
+        )
     );
 }
 
