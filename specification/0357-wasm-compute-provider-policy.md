@@ -220,9 +220,6 @@ interpreter. A new operation is one line in each table.
   `Plot`, `Safetensors` and automatic differentiation belong to #645 and #646.
 - Newtypes, generators, bit fields and `E@B` records are missing from the Core
   language subset on Wasm. They are not standard library operations.
-- An f-string such as `f"{x:.2}"` traps when `x` is not finite. The interpreter
-  reports a column inside its translation of the f-string. Wasm reports the
-  start of the f-string.
 
 `crates/shiki-cli/tests/wasm_compute.rs` runs its fixtures on the interpreter
 and the three targets with `--pipeline core` and compares every byte. The
