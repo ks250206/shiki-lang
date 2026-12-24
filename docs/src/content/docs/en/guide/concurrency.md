@@ -76,14 +76,14 @@ read once
 Ok(1)
 ```
 
-- **Failure**: If `get_or_try_init` returns `Err`, the error is not cached. The next waiting or later caller retries initialization.
-- **Cancellation**: Initialization runs under a one-permit gate. If the initializing task is cancelled by `Task.timeout` or by losing `Task.select`, the permit is released and one waiting task takes over. A value committed before cancellation stays cached.
-- **Re-entrancy**: Requesting the same `Once` from inside its own initializer returns `Err("once: re-entrant initialization")` instead of hanging silently.
-- **Limits**: `T` must be `Send + Sync`, and the stored value follows the same 64 KiB and ownership graph rules as a `Watch` or `Channel` message. A successful value is cached permanently.
+- **Failure**: If `get_or_try_init` returns `Err`, the error is not cached. The next waiting or later caller retries initialization. Publication failure, such as exceeding the 64 KiB storage limit, also leaves the `Once` uninitialized and retryable.
+- **Cancellation**: Initialization runs under a one-permit gate. If the initializing task is cancelled by `Task.timeout` or by losing `Task.select`, the permit is released and one waiting task takes over. A branch cancelled before publication—including a losing `Task.select` branch—does not store a value. A value committed before cancellation stays cached. A queued waiter that is itself cancelled leaves the queue without consuming a permit.
+- **Re-entrancy**: Requesting the same `Once` from inside its own initializer, including from a child task started by `Task.all`, returns `Err("once: re-entrant initialization")` immediately, even while a sibling task is sleeping. After a re-entrancy error the same `Once` can be retried and initialized normally. An innocent waiter blocked on the gate while the initializer waits on something else receives the genuine deadlock error rather than a false re-entrancy claim.
+- **Limits**: `T` must be `Send + Sync`. The stored value is wrapped in `Option[T]` (`Some(v)`), whose variant tag adds one byte to the 64 KiB ownership limit: a `String` of 65,535 bytes succeeds and 65,536 bytes returns `Err("message exceeds 64 KiB")`, leaving the `Once` uninitialized for retry. A successful value is cached permanently.
 
 ## Waiting for a dynamic number of tasks
 
-`Task.all(items, limit, worker)` runs a worker for each array item with at most `limit` (1 to 32) concurrent tasks per batch. `worker` is a unary named `async fn`, an async closure, or a closure whose body is one async call. Results and output keep input order. `Err` values are collected without stopping sibling work; a trap or assertion failure cancels siblings. Use `Task.join` for a fixed number of differently typed calls and `Task.zip` when the results have different types.
+`Task.all(items, limit, worker)` runs a worker for each array item with at most `limit` (1 to 32) concurrent tasks per batch. `worker` is a unary named `async fn`, an async closure, or a closure whose body is one async call. Results and output keep input order. `Err` values are collected without stopping sibling work; a trap or assertion failure cancels siblings. `Task.join` takes 2 to 32 tasks with the same result type and returns an `Array` in argument order. `Task.zip` takes tasks whose result types may differ and returns a tuple in argument order.
 
 ## Limiting and updating shared state
 
@@ -104,7 +104,7 @@ For read-mostly state, publish immutable snapshots through `Watch` so readers ca
 
 ## Wait limits and deadlocks
 
-Channel operations, lock waits, `Task.sleep` and `Task.timeout` are bounded: by default a wait fails with `Err("timeout or cancellation")` after 10 seconds, or after `timeout_ms` when the policy raises it (up to 600000 ms). `Task.sleep` longer than the current limit fails immediately.
+Channel operations, lock waits, `Task.sleep` and `Task.timeout` are bounded. An implicit wait-limit expiry on a channel, lock or `Task.sleep` returns `Err("timeout or cancellation")` after 10 seconds by default, or after `timeout_ms` when the policy raises it (up to 600000 ms). `Task.sleep` longer than the current limit fails immediately with `Err("duration exceeds ...")`. An explicit `Task.timeout(ms, task)` expiry returns its own outer `Err("timeout")`, distinct from the implicit wait-limit error.
 
 When every task is waiting on a channel, a lock or child tasks and no transfer or lock release can make progress, the waits report `Err("deadlock: every task is waiting on a channel or lock")` instead of waiting for the timeout. Tasks sleeping, computing, or waiting inside a `Task.timeout` are considered able to make progress. On `--target native --pipeline core`, tasks run on multiple threads and there is no 10-second wait ceiling; use `Task.timeout` to bound waits, and set `SHIKI_ASYNC_WORKERS` (1 to 64) to control the worker count.
 

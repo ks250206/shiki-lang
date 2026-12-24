@@ -1,7 +1,9 @@
 import std.sync
 
 // One-time initialization: concurrent readers, an async/effectful initializer
-// (Clock + Console), failure retry, cancellation handoff, and re-entrancy.
+// (Clock + Console), failure retry, cancellation handoff, re-entrancy, and
+// boundary/edge cases.
+
 async fn slow_init(calls: Atomic[Int]) -> Result[Int, String] effects { Async, Clock, Console } {
   let n = await Atomic.fetch_add(calls, 1)?
   if n == 0 {
@@ -63,6 +65,44 @@ async fn waiting_caller(once: sync.Once[Int], calls: Atomic[Int], started: Chann
   })
 }
 
+async fn queued_init(calls: Atomic[Int], started: Channel[Int], release: Channel[Int]) -> Result[Int, String] effects { Async, Clock } {
+  let n = await Atomic.fetch_add(calls, 1)?
+  if n == 0 {
+    await Channel.send(started, 1)?
+    (await Channel.send(started, 1))?
+    let _ = await Channel.recv(release)?
+  }
+  Ok(41)
+}
+
+async fn queued_owner(once: sync.Once[Int], calls: Atomic[Int], started: Channel[Int], release: Channel[Int]) -> Result[Int, String] effects { Async, Clock } {
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async, Clock } {
+    await queued_init(calls, started, release)
+  })
+}
+
+async fn queued_waiter(once: sync.Once[Int], calls: Atomic[Int], started: Channel[Int], release: Channel[Int]) -> Result[Result[Int, String], String] effects { Async, Clock } {
+  let _ = await Channel.recv(started)?
+  await Task.timeout(30, sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async, Clock } {
+    await queued_init(calls, started, release)
+  }))
+}
+
+async fn queued_releaser(calls: Atomic[Int], started: Channel[Int], release: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  let _ = await Channel.recv(started)?
+  await Task.sleep(80)?
+  await Channel.send(release, 1)
+}
+
+async fn select_losing() -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(25)?
+  Ok(500)
+}
+
+async fn select_winner() -> Result[Int, String] effects { Async } {
+  Ok(9)
+}
+
 async fn value_init(calls: Atomic[Int]) -> Int effects { Async } {
   let n = match await Atomic.fetch_add(calls, 1) {
     Ok(v) => v,
@@ -77,10 +117,88 @@ async fn value_fetch(once: sync.Once[Int], calls: Atomic[Int], _item: Int) -> Re
   })
 }
 
+async fn boundary_max_init() -> Result[String, String] effects { Async } {
+  Ok("x".repeat(65535))
+}
+
+async fn boundary_init(calls: Atomic[Int]) -> Result[String, String] effects { Async } {
+  let n = await Atomic.fetch_add(calls, 1)?
+  if n == 0 {
+    Ok("x".repeat(65536))
+  } else {
+    Ok("ok")
+  }
+}
+
+async fn mixed_init_a(calls: Atomic[Int]) -> Result[Int, String] effects { Async } {
+  let _ = await Atomic.fetch_add(calls, 1)?
+  Ok(11)
+}
+
+async fn mixed_never(calls: Atomic[Int]) -> Int effects { Async } {
+  let _ = await Atomic.fetch_add(calls, 1)
+  999
+}
+
+async fn mixed_init_b(calls: Atomic[Int]) -> Int effects { Async } {
+  let _ = await Atomic.fetch_add(calls, 1)
+  22
+}
+
+async fn nested_inner(calls: Atomic[Int]) -> Result[Int, String] effects { Async } {
+  let _ = await Atomic.fetch_add(calls, 1)?
+  Ok(5)
+}
+
+async fn nested_outer(inner: sync.Once[Int], inner_calls: Atomic[Int], outer_calls: Atomic[Int]) -> Result[Int, String] effects { Async } {
+  let _ = await Atomic.fetch_add(outer_calls, 1)?
+  let value = await sync.once_get_or_try_init(inner, async fn() -> Result[Int, String] effects { Async } {
+    await nested_inner(inner_calls)
+  })
+  match value {
+    Ok(n) => Ok(n + 3),
+    Err(message) => Err(message),
+  }
+}
+
 async fn recursive_fetch(once: sync.Once[Int]) -> Result[Int, String] effects { Async } {
   await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async } {
     Ok(1)
   })
+}
+
+async fn sleeper() -> Result[Int, String] effects { Async, Clock } {
+  while true {
+    let _ = await Task.sleep(50)
+  }
+  Ok(0)
+}
+
+async fn innocent_a(once: sync.Once[Int], empty: Channel[Int], started: Channel[Int]) -> Result[Int, String] effects { Async, Clock } {
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async, Clock } {
+    let _ = await Channel.send(started, 1)?
+    await Task.sleep(20)?
+    let _ = await Channel.recv(empty)?
+    Ok(99)
+  })
+}
+
+async fn innocent_b(once: sync.Once[Int], started: Channel[Int]) -> Result[Int, String] effects { Async } {
+  let _ = await Channel.recv(started)?
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async } {
+    Ok(2)
+  })
+}
+
+async fn child_fetch(once: sync.Once[Int], _item: Int) -> Result[Int, String] effects { Async } {
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async } {
+    Ok(7)
+  })
+}
+
+async fn child_init(once: sync.Once[Int]) -> Result[Int, String] effects { Async } {
+  let results = await Task.all([1], 1, fn(item: Int) { child_fetch(once, item) })
+  results[0]
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
@@ -113,6 +231,36 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(handed)
   println(await Atomic.load(cancel_calls))
 
+  // A cancelled queued waiter leaves without consuming a permit; the owner
+  // still finishes, and a later call gets the cached value.
+  let queued = await sync.once[Int]()?
+  let queued_calls = await Atomic.new(0)?
+  let queued_started = await Channel.new[Int](2)?
+  let queued_release = await Channel.new[Int](1)?
+  let (owner, waiter, _releaser) = await Task.zip(
+    queued_owner(queued, queued_calls, queued_started, queued_release),
+    queued_waiter(queued, queued_calls, queued_started, queued_release),
+    queued_releaser(queued_calls, queued_started, queued_release),
+  )
+  println((owner, waiter))
+  println(await sync.once_get_or_try_init(queued, async fn() -> Result[Int, String] effects { Async, Clock } {
+    await queued_init(queued_calls, queued_started, queued_release)
+  }))
+  println(await Atomic.load(queued_calls))
+
+  // A Task.select losing branch does not publish a cached value.
+  let select_once = await sync.once[Int]()?
+  let selected = await Task.select(
+    sync.once_get_or_try_init(select_once, async fn() -> Result[Int, String] effects { Async, Clock } {
+      await select_losing()
+    }),
+    select_winner(),
+  )
+  println(selected)
+  println(await sync.once_get_or_try_init(select_once, async fn() -> Result[Int, String] effects { Async } {
+    Ok(600)
+  }))
+
   // Infallible get_or_init wrapper.
   let value_once = await sync.once[Int]()?
   let value_calls = await Atomic.new(0)?
@@ -120,10 +268,93 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(await value_fetch(value_once, value_calls, 0))
   println(await Atomic.load(value_calls))
 
-  // Re-entering the same Once from its initializer returns a clear error.
-  let reentrant = await sync.once[Int]()?
-  println(await sync.once_get_or_try_init(reentrant, async fn() -> Result[Int, String] effects { Async } {
-    await recursive_fetch(reentrant)
+  // The wrapped Option[T] adds one byte to the 64 KiB ownership limit.
+  let max_once = await sync.once[String]()?
+  let max_value = await sync.once_get_or_try_init(max_once, async fn() -> Result[String, String] effects { Async } {
+    await boundary_max_init()
+  })
+  match max_value {
+    Ok(text) => println(text.len()),
+    Err(message) => println("ERR " + message),
+  }
+  let boundary_once = await sync.once[String]()?
+  let boundary_calls = await Atomic.new(0)?
+  println(await sync.once_get_or_try_init(boundary_once, async fn() -> Result[String, String] effects { Async } {
+    await boundary_init(boundary_calls)
+  }))
+  println(await sync.once_get_or_try_init(boundary_once, async fn() -> Result[String, String] effects { Async } {
+    await boundary_init(boundary_calls)
+  }))
+  println(await Atomic.load(boundary_calls))
+
+  // Mixed get_or_init and get_or_try_init share the cached value.
+  let mixed_a = await sync.once[Int]()?
+  let mixed_a_calls = await Atomic.new(0)?
+  println(await sync.once_get_or_try_init(mixed_a, async fn() -> Result[Int, String] effects { Async } {
+    await mixed_init_a(mixed_a_calls)
+  }))
+  println(await sync.once_get_or_init(mixed_a, async fn() -> Int effects { Async } {
+    await mixed_never(mixed_a_calls)
+  }))
+  println(await Atomic.load(mixed_a_calls))
+  let mixed_b = await sync.once[Int]()?
+  let mixed_b_calls = await Atomic.new(0)?
+  println(await sync.once_get_or_init(mixed_b, async fn() -> Int effects { Async } {
+    await mixed_init_b(mixed_b_calls)
+  }))
+  println(await sync.once_get_or_try_init(mixed_b, async fn() -> Result[Int, String] effects { Async } {
+    await mixed_init_a(mixed_b_calls)
+  }))
+  println(await Atomic.load(mixed_b_calls))
+
+  // Nested independent Once instances initialize separately.
+  let inner_once = await sync.once[Int]()?
+  let outer_once = await sync.once[Int]()?
+  let inner_calls = await Atomic.new(0)?
+  let outer_calls = await Atomic.new(0)?
+  println(await sync.once_get_or_try_init(outer_once, async fn() -> Result[Int, String] effects { Async } {
+    await nested_outer(inner_once, inner_calls, outer_calls)
+  }))
+  println(await sync.once_get_or_try_init(outer_once, async fn() -> Result[Int, String] effects { Async } {
+    await nested_outer(inner_once, inner_calls, outer_calls)
+  }))
+  println(await Atomic.load(inner_calls))
+  println(await Atomic.load(outer_calls))
+
+  // Same-task re-entrancy is immediate even while a sibling keeps sleeping.
+  let sleeping = await sync.once[Int]()?
+  println(await Task.select(
+    sync.once_get_or_try_init(sleeping, async fn() -> Result[Int, String] effects { Async } {
+      await recursive_fetch(sleeping)
+    }),
+    sleeper(),
+  ))
+
+  // A losing re-entrant initializer leaves the Once retryable.
+  let retry = await sync.once[Int]()?
+  println(await sync.once_get_or_try_init(retry, async fn() -> Result[Int, String] effects { Async } {
+    await recursive_fetch(retry)
+  }))
+  println(await sync.once_get_or_try_init(retry, async fn() -> Result[Int, String] effects { Async } {
+    Ok(88)
+  }))
+
+  // An innocent waiter keeps the genuine deadlock error, not re-entrancy.
+  let innocent = await sync.once[Int]()?
+  let empty = await Channel.new[Int](1)?
+  let started = await Channel.new[Int](1)?
+  println(await Task.zip(
+    innocent_a(innocent, empty, started),
+    innocent_b(innocent, started),
+  ))
+
+  // A child task spawned inside the initializer is a descendant task.
+  let child_once = await sync.once[Int]()?
+  println(await sync.once_get_or_try_init(child_once, async fn() -> Result[Int, String] effects { Async } {
+    await child_init(child_once)
+  }))
+  println(await sync.once_get_or_try_init(child_once, async fn() -> Result[Int, String] effects { Async } {
+    Ok(88)
   }))
   Ok(())
 }

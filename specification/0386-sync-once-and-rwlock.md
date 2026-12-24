@@ -45,7 +45,11 @@ pub async fn once_get_or_init[T: Send + Sync](
 - **値の共有**: 値は型付き `Mutex[Option[T]]` に `None` で作り、初期化成功時に `Mutex.with` で
   `Some(v)` に置き換える。初期化済みの読み取りも `Mutex.with` で純粋な読み取り関数を呼ぶので、
   初期化の途中で止まることはない。`Ok` の値は `Mutex[T]` や `Channel` と同じ 64 KiB と所有権グラフの
-  検査を受ける。`T` は `Send + Sync` を要求し、読み取りと書き込みの両方で複製できることを型で表す。
+  検査を受ける。`Option[T]` の `Some(v)` はバリアントのタグに 1 バイトを追加で数えるため、
+  `String` では **65,535 バイトまで成功し、65,536 バイトは `Err("message exceeds 64 KiB")`** になる。
+  保存（公開）が失敗した場合は値を保存せず、`Err` を返して `Once` を未初期化のまま残すので、
+  次の呼び出しが初期化を再試行する。`T` は `Send + Sync` を要求し、読み取りと書き込みの両方で
+  複製できることを型で表す。
 - **1回だけの実行**: 初期化は1許可の `Semaphore` の内側で行う。ゲートを取ったタスクは
   `Mutex[Option[T]]` がまだ `None` であることを確かめてから `init` を呼び、成功なら値を保存する。
   同時に来たほかのタスクはゲートを待ち、先頭が成功して解放したら `Mutex.with` で同じ値を読む。
@@ -57,18 +61,36 @@ pub async fn once_get_or_init[T: Send + Sync](
   `Semaphore.with` が許可を返す（`defer` で await する必要はなく、Native Core の
   「`defer` の中では await できない」制約にもあわない）。待っていたタスクがゲートを取って初期化を引き継ぐ。
   値の保存が完了した後に中止されても保存済みの値は残り、完了前に中止された場合は次の呼び出しが再試行する。
-- **再入**: 初期化の途中で同じ `Once` を求める呼び出しは、そのタスクがすでに持っている1許可のゲートを
-  待つことになる。ほかに進めるタスクがなければランタイムのデッドロック検出が働き、
-  `Semaphore.with` の取得が `Err("deadlock: every task is waiting on a channel or lock")` で返る。
-  `std.sync` はゲート取得のこのエラーを `Err("once: re-entrant initialization")` に正規化する。
-  黙って止まることはない。
-  - この診断は純粋な Shiki の合成で得るため、タスク固有の識別子を公開しない。タスクIDや
-    タスクローカルな再入フラグを入れれば「別タスクではなく同じタスク」を即座に判定できるが、
-    そのためには新しいホスト操作を全ターゲットとコンパイラ、C ランタイム、ABI に追加する必要がある。
-    `Once` の利用で必要なのは通常の成功・失敗・中止経路の正しさであり、再入は誤用なので、
-    今回は実行先を増やさずに既存のデッドロック検出と正規化で明確なエラーを返す方を採る。
-  - 再入したタスクが `Task.timeout` の中にいる場合は、ランタイムの規則どおり `Err("timeout or cancellation")`
-    が先に返る可能性がある。失敗・中止・再入のいずれでも待ちが解放され、値は保存されない。
+  待っていたタスク自体が中止された場合は、その待ち行列の場所を離れて許可を消費せず、
+  初期化中のタスクはそのまま完了する。
+- **公開のコミット境界**: 初期化の値は、`Mutex.with` の純粋な更新関数が作った `Some(v)` を
+  所有権グラフへ結び付け、古い状態を切り離して `Mutex` の状態へ代入した時点で初めて公開される。
+  JavaScript 出力の `updateCell`（`sync.mjs`）は、更新後の値を `await linkItem` でグラフに結び付けた
+  直後、`cell.state` を書き換える**前**にキャンセルをもう一度確かめる。ここでキャンセルされていれば
+  追加したグラフの辺を `detach` で取り消し、`Err("task cancelled")` を返して値を公開しない。
+  したがって `Task.select` に負けた枝が公開直前に止められても、古い値や未初期化のまま残り、
+  次の呼び出しが再試行できる。`linkItem` の前の確認だけでは `linkItem` が収集のために await する間に
+  到着したキャンセルを取りこぼすため、前後両方で確認する。
+- **再入**: `Semaphore` は各実行先で、ゲートごとにタスクIDごとの保持許可数を数え、
+  ゲートを取ろうとしているタスクの**構造的な祖先タスクの連鎖**（親は子の終了と後始末を待つので、
+  祖先が保持した許可は子の実行中に解放されない）も含めて検査する。取得しようとして待つ必要があるとき、
+  その連鎖が全許可（1許可のゲートなら1、`Semaphore.new(n)` なら n）をすでに保持していれば、
+  待たずに即座に `Err("semaphore: re-entrant acquire")` を返す。`std.sync` はこの専用のエラーだけを
+  `Err("once: re-entrant initialization")` に変換し、`"deadlock: every task is waiting on a channel or lock"`
+  は変換しない。
+  - 同じタスクの再帰は、ほかの兄弟タスクが `Task.sleep` を繰り返してグローバルなデッドロック検出が
+    働かない間も即座に `Err("once: re-entrant initialization")` になる。
+  - 初期化中のタスクが別の理由（空のチャネルの受信など）で止まり、無関係な待ち手がゲートで待つ場合は、
+    待ち手は再入ではないので、グローバルなデッドロック検出が働いたときに本来の
+    `Err("deadlock: every task is waiting on a channel or lock")` を受け取る。初期化が失敗して
+    ゲートが解放された場合は、待ち手が通常どおり初期化を引き継ぐ。
+  - 初期化の中から `Task.all` などで子タスクを開始し、その子タスクが同じ `Once` を求める場合も、
+    子タスクの祖先連鎖に許可を保持した初期化タスクがいるので即座に再入エラーになる。
+  - 再入エラーで初期化が終わった場合も値は保存されない。待ち行列に並んだタスクや後の呼び出しは、
+    同じ `Once` を通常どおり再試行し、成功した値を得られる。
+  - 所有権の追跡はインタープリターの `host/sync.rs` と `eval/tasks.rs`、ネイティブの
+    `shiki-host-providers/src/exec.rs`、協調スケジューラーの `portable.rs`、JavaScript の
+    `runtime.mjs` と `sync.mjs` で行う。新しい操作、ABI、コンパイラ命令は追加しない。
 
 ### 2. 同期機能の対応表をガイドに追加する
 
@@ -94,12 +116,15 @@ pub async fn once_get_or_init[T: Send + Sync](
 #### `Watch` と `Mutex` で足りる場面
 
 1. **読み取りが多い設定やレジストリのスナップショット**: 書き手が新しい不変値を `Watch.send` し、
-   読み手は `Watch.get` で最新の値を読む。読み手は論理的な待ちをせず、世代も `Watch.version` で分かる。
-   書き込み同士の競合が必要なら、書き手側を `Mutex` で直列化するか `Atomic.compare_exchange` で CAS する。
+   読み手は `Watch.get` で最新の値を読む。読み手は利用者側で読み取りロックを管理せず、世代も
+   `Watch.version` で分かる。ただし `Watch.get` は内部で値を同期して複製するので、ロックを
+   まったく取らないわけではない。書き込み同士の競合が必要なら、書き手側を `Mutex` で直列化するか
+   `Atomic.compare_exchange` で CAS する。
 2. **まれな更新と多数の読み取り**: 不変のスナップショットを `Watch` に載せる copy-on-write 方式なら、
-   読み手はロックを取らず、書き手だけが新しいスナップショットを作って公開する。`Mutex[T]` は
-   読み書きを排他するが、読み手が `Mutex.with` で現在値を取り出してすぐ手放せば、更新がまれな間は
-   待ちは短い。複数フィールドの一貫した読み取りも、スナップショットなら1つの値として読める。
+   読み手は利用者側のロックを取らず、書き手だけが新しいスナップショットを作って公開する。
+   `Watch.get` の内部同期と複製は残る。`Mutex[T]` は読み書きを排他するが、読み手が `Mutex.with` で
+   現在値を取り出してすぐ手放せば、更新がまれな間は待ちは短い。複数フィールドの一貫した読み取りも、
+   スナップショットなら1つの値として読める。
 3. **短い排他更新と読み取り**: `Mutex.with(m, fn(s) { ... })` は現在値を読み、次の値と結果を返す。
    更新の途中で中止された場合も前の値を保つ。読み手も `Mutex.with(m, fn(s) { (s, value) })` で
    同じ不変条件の下で読める。`Mutex.with` の中では await できないが、非同期の準備や通信は
@@ -124,8 +149,9 @@ pub async fn once_get_or_init[T: Send + Sync](
 `RwLock` を追加すると、新しい共有ハンドル型、`Mutex`/`Semaphore` と同様の待ち・デッドロック・
 キャンセル規則をインタープリター、Native Core の C ランタイム、協調スケジューラー、JavaScript、
 Wasm の各実装に揃える必要があり、コンパイラの型検査と lowering にも手を入れることになる。
-`Watch` は読み取りに論理的なロックを取らず、`Mutex` は読み書きの相互排他と不変条件を守るので、
-現時点の用途では十分であり、費用に見合う性能差の証拠がない。**採用しない。**
+`Watch` は利用者側の読み取りロックを管理せずに済み（`Watch.get` 自体は内部で同期と複製を行う）、
+`Mutex` は読み書きの相互排他と不変条件を守るので、現時点の用途では十分であり、
+費用に見合う性能差の証拠がない。**採用しない。**
 
 次のいずれかに当てはまる具体的なプログラムと計測が出たときに再検討する。
 
@@ -149,10 +175,15 @@ Wasm の各実装に揃える必要があり、コンパイラの型検査と lo
 - `crates/shiki-interpreter/tests/concurrency.rs` の `once_initializes_once_and_handles_failure_cancellation_and_reentry`:
   インタープリターで、同時に呼ぶ複数タスクで初期化が1回だけ走ること、`Clock` と `Console` を含む
   非同期初期化、`Err` の後の再試行、`Task.timeout` で初期化タスクを中止したときの待ち手の引き継ぎ、
-  再入の `Err("once: re-entrant initialization")` を確認する。
+  中止された待ち手、`Task.select` の敗北枝が値を公開しないこと、64 KiB の境界、
+  `once_get_or_init` と `once_get_or_try_init` の混在、独立した入れ子の `Once`、再入と再試行、
+  再入と同時に眠る兄弟タスク、無関係な待ち手の本来のデッドロック、`Task.all` の子タスクからの再入を
+  確認する。
 - `crates/shiki-cli/tests/fixtures/native_sync/once.shiki` と
   `crates/shiki-cli/tests/selfhost_sync.rs`: 同じプログラムをインタープリターと Native Core
   （`--pipeline core`、ワーカー数1と4、ASan/UBSan 付きを含む）で比べ、出力と終了コードが一致し、
   タスク・待ち手・ハンドル・メッセージ・タイマーの残りがないことを確認する。
+- ネイティブ C ランタイムと協調スケジューラー、JavaScript の `Semaphore` 所有権追跡について、
+  再入の即時エラーと祖先タスクの検出を同じフィクスチャで照合する。
 - `crates/shiki-cli/tests/sync_channels_watch_broadcast.rs` の `once_initialization_edges_across_targets`:
   同じプログラムを `check`、インタープリター、ネイティブ、JavaScript、Wasm で比べる。

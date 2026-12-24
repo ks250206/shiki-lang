@@ -5,19 +5,43 @@ use crate::value::Value;
 use shiki_syntax::{Diagnostic, Fallible, Literal, Span, TUPLE};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     future::{Future, poll_fn},
     io::{self, Write},
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant, SystemTime},
 };
 
 pub type Job<'a> = Pin<Box<dyn Future<Output = Fallible<Value>> + 'a>>;
+
+static NEXT_TASK: AtomicU64 = AtomicU64::new(1);
+
+fn new_task_id() -> u64 {
+    NEXT_TASK.fetch_add(1, Ordering::Relaxed)
+}
+
+fn child_task_chain(parent: &[u64]) -> Vec<u64> {
+    let mut chain = Vec::with_capacity(parent.len() + 1);
+    chain.push(new_task_id());
+    chain.extend_from_slice(parent);
+    chain
+}
+
+fn current_task_chain() -> Vec<u64> {
+    CURRENT.with_borrow_mut(|state| {
+        if state.task_chain.is_empty() {
+            state.task_chain.push(new_task_id());
+        }
+        state.task_chain.clone()
+    })
+}
+
+const REENTRANT_ACQUIRE: &str = "semaphore: re-entrant acquire";
 
 #[derive(Default)]
 struct State {
@@ -35,6 +59,8 @@ struct State {
     output: Option<Vec<u8>>,
     output_breaks: Vec<usize>,
     measures: Vec<(&'static str, i64)>,
+    /// Current task id first, then its structured parents.
+    task_chain: Vec<u64>,
 }
 thread_local! {
     // Constant-initialized: every loop iteration of a compiled program
@@ -53,6 +79,7 @@ thread_local! {
             output: None,
             output_breaks: Vec::new(),
             measures: Vec::new(),
+            task_chain: Vec::new(),
         })
     };
     static CONSOLE_DEPTH: Cell<Option<fn() -> usize>> = const { Cell::new(None) };
@@ -911,6 +938,7 @@ fn run_parallel_batch(
     }
     let (limit, measures) = CURRENT.with_borrow(|s| (s.limit, s.measures.clone()));
     let parent_chain = CANCEL_CHAIN.with_borrow(|c| c.clone());
+    let task_parent = current_task_chain();
     let run_one = |f: fn(Vec<Value>, usize) -> Fallible<Value>,
                    args: Vec<Value>,
                    d: usize,
@@ -923,6 +951,7 @@ fn run_parallel_batch(
             limit,
             output: Some(Vec::new()),
             measures,
+            task_chain: child_task_chain(&task_parent),
             ..State::default()
         };
         let mut chain = Vec::with_capacity(parent_chain.len() + 1);
@@ -1203,6 +1232,7 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             ));
         }
         let parent_console_depth = CONSOLE_DEPTH.get().map_or(0, |f| f());
+        let task_parent = current_task_chain();
         let mut children: Vec<_> = jobs
             .into_iter()
             .map(|job| {
@@ -1214,6 +1244,7 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                     output: Some(Vec::new()),
                     output_breaks: Vec::new(),
                     measures: CURRENT.with_borrow(|s| s.measures.clone()),
+                    task_chain: child_task_chain(&task_parent),
                     ..State::default()
                 };
                 (job, state, None)
@@ -1635,16 +1666,40 @@ struct Gate(Mutex<Permits>);
 
 struct Permits {
     free: usize,
+    capacity: usize,
     waiters: VecDeque<u64>,
     next: u64,
+    holders: BTreeMap<u64, usize>,
+}
+
+impl Permits {
+    fn hold(&mut self, owner: u64) {
+        *self.holders.entry(owner).or_insert(0) += 1;
+    }
+    fn release(&mut self, owner: u64) {
+        if let Some(count) = self.holders.get_mut(&owner) {
+            *count -= 1;
+            if *count == 0 {
+                self.holders.remove(&owner);
+            }
+        }
+    }
+    fn held_by(&self, chain: &[u64]) -> usize {
+        chain
+            .iter()
+            .map(|id| self.holders.get(id).copied().unwrap_or(0))
+            .sum()
+    }
 }
 
 impl Gate {
     fn new(permits: usize) -> Self {
         Self(Mutex::new(Permits {
             free: permits,
+            capacity: permits,
             waiters: VecDeque::new(),
             next: 0,
+            holders: BTreeMap::new(),
         }))
     }
 
@@ -1657,10 +1712,14 @@ impl Gate {
 
 /// A held permit. Releasing it, even when its task fails or is
 /// cancelled, is progress: a waiter may take it next (ADR 0136).
-struct Permit(Arc<Gate>);
+struct Permit(Arc<Gate>, u64);
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.permits().free += 1;
+        {
+            let mut permits = self.0.permits();
+            permits.release(self.1);
+            permits.free += 1;
+        }
         progress();
     }
 }
@@ -1681,12 +1740,18 @@ impl Drop for Ticket {
 }
 
 async fn acquire(gate: Arc<Gate>) -> Result<Permit, String> {
+    let chain = current_task_chain();
+    let owner = chain[0];
     let id = {
         let mut permits = gate.permits();
         if permits.waiters.is_empty() && permits.free > 0 {
             permits.free -= 1;
+            permits.hold(owner);
             drop(permits);
-            return Ok(Permit(gate));
+            return Ok(Permit(gate, owner));
+        }
+        if permits.held_by(&chain) >= permits.capacity {
+            return Err(REENTRANT_ACQUIRE.into());
         }
         let id = permits.next;
         permits.next += 1;
@@ -1699,6 +1764,7 @@ async fn acquire(gate: Arc<Gate>) -> Result<Permit, String> {
         if permits.waiters.front() == Some(&id) && permits.free > 0 {
             permits.free -= 1;
             permits.waiters.pop_front();
+            permits.hold(owner);
             Ok(Some(()))
         } else {
             Ok(None)
@@ -1706,7 +1772,7 @@ async fn acquire(gate: Arc<Gate>) -> Result<Permit, String> {
     })
     .await?;
     ticket.1 = None;
-    Ok(Permit(gate))
+    Ok(Permit(gate, owner))
 }
 
 /// The state of a `Mutex[T]`, charged and linked like a channel message.

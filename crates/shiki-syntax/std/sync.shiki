@@ -18,7 +18,7 @@ pub async fn once[T: Send + Sync]() -> Result[Once[T], String] effects { Async }
 }
 
 fn once_gate_error(message: String) -> String {
-  if message == "deadlock: every task is waiting on a channel or lock" {
+  if message == "semaphore: re-entrant acquire" {
     "once: re-entrant initialization"
   } else {
     message
