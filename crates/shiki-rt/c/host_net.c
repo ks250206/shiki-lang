@@ -8,7 +8,7 @@
 // others with their libraries.
 #ifdef SHIKI_NET
 // The order of net_types.
-#define NET_HANDLES "TCUKVXWMDSA"
+#define NET_HANDLES "TCUKVXWMDSAL"
 
 typedef struct {
     const char *name;

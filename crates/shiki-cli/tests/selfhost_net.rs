@@ -546,6 +546,11 @@ fn an_invalid_policy_stops_the_program() {
         json!({"databases": {"app": {"driver": "other", "path": "x", "statements": {}}}}),
         json!({"tls_listen": [{"address": "127.0.0.1:1", "certificate": "no.der", "key": "no.der"}]}),
         json!({"body_limit": 0}),
+        json!({"tcp_listen": ["127.0.0.1:1"]}),
+        json!({"tcp_listen": [{"address": "127.0.0.1:1", "allow": []}]}),
+        json!({"tcp_listen": [{"address": "127.0.0.1:1", "allow": ["10.0.0.1/8"]}]}),
+        json!({"tcp_listen": [{"address": "127.0.0.1:1", "max_connections": 0}]}),
+        json!({"tcp_listen": [{"address": "127.0.0.1:1"}, {"address": "127.0.0.1:1"}]}),
     ] {
         fs::write(case.path("policy.json"), policy.to_string()).unwrap();
         let o = finish(spawn(case.native("app", 2, &["127.0.0.1:1"])));
@@ -607,6 +612,188 @@ fn cleanups_of_a_cancelled_wait_run_their_own_operations() {
         "failures 0\n",
     ] {
         assert!(out.contains(line), "{out}");
+    }
+}
+
+// TCP servers (#686, ADR 0377) -----------------------------------------------
+
+/// A Shiki server and a Shiki client exchange length-prefixed messages both
+/// ways, one of them in fragments.
+#[test]
+fn tcp_servers_match_the_interpreter() {
+    let [one, two] = [(); 2].map(|()| address());
+    let case = Case::new(
+        fixture!("server"),
+        &json!({
+            "clock": true, "network": [one, two],
+            "tcp_listen": [{"address": one}, {"address": two}],
+        }),
+    );
+    let out = case.compare(&[&one, &two], || {});
+    assert!(out.starts_with("(Ok(5), Ok(5))\ntrue\n"), "{out}");
+    assert!(
+        out.contains("Err(\"unexpected end of stream: 3 of 4 bytes\")"),
+        "{out}"
+    );
+    assert!(out.ends_with("Ok(\"done\")\n"), "{out}");
+}
+
+/// What a listener refuses, what ends its waits, and that nothing stays open.
+#[test]
+fn tcp_listeners_refuse_and_release_like_the_interpreter() {
+    let [denied, http, one, single, foreign] = [(); 5].map(|()| address());
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = held.local_addr().map(|a| (held, a.to_string())).unwrap();
+    let every = address().replace("127.0.0.1", "0.0.0.0");
+    let case = Case::new(
+        fixture!("refusals"),
+        &json!({
+            "clock": true, "timeout_ms": 300, "listen": [http],
+            "network": [http, one, single, foreign],
+            "tcp_listen": [
+                {"address": denied},
+                {"address": every},
+                {"address": held.1},
+                {"address": one},
+                {"address": single, "max_connections": 1},
+                {"address": foreign, "allow": ["192.0.2.0/24"]},
+                {"address": "127.0.0.1:0"},
+            ],
+        }),
+    );
+    let args = [&denied, &http, &every, &held.1, &one, &single, &foreign];
+    let out = case.compare(&args.map(String::as_str), || {});
+    let refused = "Some(\"permission denied: Tcp.listen\")\n".repeat(3);
+    assert!(out.contains(&refused), "{out}");
+    for line in [
+        "Address already in use",
+        "Some(\"permission denied: Tcp.connect\")\ntrue\n",
+        "Some(\"timeout\")\n1 Some(\"the timer won\")\nSome(\"timeout or cancellation\")\n",
+        "Err(\"unexpected end of stream: 3 of 8 bytes\")\nErr(\"stream closed\")\n",
+        "Some(\"listener closed\") Some(\"listener closed\") Ok(())\n",
+        "Some(\"TCP connection limit exceeded\")\ntrue\nSome(\"timeout\")\ntrue\n",
+        "14 TCP listener limit exceeded\ntrue\n",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    assert!(out.ends_with("wrong 0\n"), "{out}");
+}
+
+/// Exact reads beside other tasks, the place of a stream that closes while it
+/// is read, and a listener in a program with `Watch` and `Mutex`.
+#[test]
+fn tcp_exact_reads_match_the_interpreter_beside_other_tasks() {
+    let at = address();
+    let case = Case::new(
+        fixture!("exact"),
+        &json!({
+            "clock": true, "network": [at], "receive_limit": 4,
+            "tcp_listen": [{"address": at, "max_connections": 1}],
+        }),
+    );
+    let out = case.compare(&[&at], || {});
+    let full = "full Some(\"TCP connection limit exceeded\")\n";
+    assert_eq!(
+        out,
+        [
+            full,
+            "Err(\"unexpected end of stream: 0 of 8 bytes\") None\n",
+            full,
+            "Ok([1, 2])\n",
+            "Ok([1, 2, 3, 4, 5, 6, 7, 8]) Ok([])\n",
+            "true\nOk([1, 2, 3, 4])\nErr(\"expected a read size of 1..4\")\n",
+            "Ok([]) Ok([])\n",
+            "Err(\"stream closed\") Err(\"expected a byte count of 0..16777216\")\n",
+            "Ok(2)\nOk(0)\nOk(())\nSome(\"listener closed\")\nOk(Ok(Ok(())))\n",
+        ]
+        .concat()
+    );
+}
+
+/// `Tcp.close` takes a stream or a listener, whatever else a program uses.
+#[test]
+fn tcp_close_of_another_type_is_rejected() {
+    let close = |setup: &str, value: &str| {
+        format!(
+            "async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{\n  {setup}let l = await Tcp.listen(\"127.0.0.1:0\")?\n  (await Tcp.close(l))?\n  await Tcp.close({value})\n}}\n"
+        )
+    };
+    for setup in ["", "let w = await Watch.new(1)?\n  "] {
+        for (value, accepted) in [("1", false), ("l", true)] {
+            let case = Case::new(&close(setup, value), &json!({}));
+            for exe in [compiler(), Path::new(env!("CARGO_BIN_EXE_shiki"))] {
+                let mut cmd = Command::new(exe);
+                cmd.current_dir(&case.dir).args(["check", "main.shiki"]);
+                let o = finish(spawn(cmd));
+                let out = text(&o.stdout) + &text(&o.stderr);
+                assert_eq!(o.status.success(), accepted, "{setup}{value}: {out}");
+                assert_eq!(out.contains("SHK-T001"), !accepted, "{setup}{value}: {out}");
+            }
+        }
+    }
+}
+
+/// The program binds port 0 and prints its port, as a server that another
+/// process starts does. The client of the test sends one byte at a time.
+#[test]
+fn a_tcp_server_reports_the_port_that_the_system_chose() {
+    let v6 = TcpListener::bind("[::1]:0").is_ok();
+    let hosts: &[&str] = if v6 {
+        &["127.0.0.1", "[::1]"]
+    } else {
+        &["127.0.0.1"]
+    };
+    let grants: Vec<_> = hosts
+        .iter()
+        .map(|host| json!({"address": format!("{host}:0")}))
+        .collect();
+    let case = Case::new(
+        fixture!("chosen_port"),
+        &json!({"clock": true, "tcp_listen": grants}),
+    );
+    case.build("app", None);
+    for host in hosts {
+        let listen = format!("{host}:0");
+        let mut interpreter = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        interpreter.current_dir(&case.dir).args([
+            "run",
+            "main.shiki",
+            "--policy",
+            "policy.json",
+            "--",
+            &listen,
+        ]);
+        for mut cmd in [interpreter, case.native("app", 1, &[&listen])] {
+            let native = cmd.get_program() == case.path("app");
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut port = String::new();
+            std::io::BufRead::read_line(&mut out, &mut port).unwrap();
+            let port: u16 = port.trim().parse().unwrap();
+            assert_ne!(port, 0);
+            let mut peer = TcpStream::connect(format!("{host}:{port}")).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            peer.set_nodelay(true).unwrap();
+            for byte in [0, 0, 0, 3, 7, 8, 9] {
+                peer.write_all(&[byte]).unwrap();
+            }
+            let mut reply = vec![];
+            peer.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, [0, 0, 0, 3, 9, 8, 7]);
+            let mut rest = String::new();
+            out.read_to_string(&mut rest).unwrap();
+            assert_eq!(rest, "closed Ok(())\n");
+            child.stdout = Some(out.into_inner());
+            let o = finish(child);
+            assert_eq!(o.status.code(), Some(0), "{o:?}");
+            if native {
+                balanced(&text(&o.stderr));
+            }
+        }
     }
 }
 

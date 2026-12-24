@@ -131,7 +131,8 @@ pub fn user_operations() -> Array[(String, String)] {
 const NETWORK_OPERATIONS: Array[String] = [
   "Dns.resolve", "Tcp.exchange", "Tcp.connect", "Tcp.connect_tls", "Tcp.read", "Tcp.recv", "Tcp.recv_binary",
   "Tcp.recv_text", "Tcp.send", "Tcp.write", "Tcp.send_binary", "Tcp.send_text", "Tcp.chunks", "Tcp.next",
-  "Tcp.close", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.local_address", "Udp.close", "Http.get",
+  "Tcp.close", "Tcp.listen", "Tcp.accept", "Tcp.local_address", "Tcp.read_exact", "Udp.bind", "Udp.send_to",
+  "Udp.recv_from", "Udp.local_address", "Udp.close", "Http.get",
   "Http.request", "Http.connect", "Http.send", "Http.protocol", "Http.disconnect", "Http.listen",
   "Http.accept", "Http.respond", "Http.close", "Http.shutdown", "Http.drain", "Http.worker_limit",
   "Https.get", "Https.request", "Https.connect", "Https.listen", "WebSocket.exchange", "WebSocket.connect",
@@ -426,7 +427,7 @@ fn host_record(name: String) -> Array[(String, ir.Ty)] {
     // Opaque handles. std.csv.Reader carries one even when only the pure
     // column parsers are reachable. This does not enable file operations.
     "@host::FileReader" | "@host::FileWriter" | "@host::FileLines" | "@host::CsvRecords" | "@host::ByteBuffer" | "@host::Stdin" | "@host::Stdout" | "@host::Stderr" => [("handle", ir.Ty.Int)],
-    "@host::TcpStream" | "@host::TcpChunks" | "@host::UdpSocket" | "@host::HttpClient" | "@host::HttpServer" | "@host::HttpExchange" | "@host::WebSocket" | "@host::WebSocketMessages" | "@host::DbTransaction" | "@host::SerialPort" | "@host::AiStream" => [("handle", ir.Ty.Int)],
+    "@host::TcpStream" | "@host::TcpChunks" | "@host::TcpListener" | "@host::UdpSocket" | "@host::HttpClient" | "@host::HttpServer" | "@host::HttpExchange" | "@host::WebSocket" | "@host::WebSocketMessages" | "@host::DbTransaction" | "@host::SerialPort" | "@host::AiStream" => [("handle", ir.Ty.Int)],
     _ => [],
   }
 }

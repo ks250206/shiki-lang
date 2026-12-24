@@ -86,6 +86,10 @@ pub struct Policy {
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
     http_clients: network::HttpClients,
+    /// Addresses for `Tcp.listen`, their clients and connections (ADR 0377).
+    tcp_listen: network::TcpListeners,
+    #[serde(skip)]
+    tcp_listeners: OnceLock<Arc<tokio::sync::Semaphore>>,
     tls: Vec<network::Endpoint>,
     /// SMTP submission servers, their security and credential sources (ADR 0076).
     smtp: Vec<network::SmtpGrant>,

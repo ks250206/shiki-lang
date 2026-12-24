@@ -219,7 +219,11 @@ fn compute_always_answered(
         }
         match &e.kind {
             Call(n, args) => {
-                if !fn_by_name.contains_key(n.text.as_str()) {
+                // The signatures of the TCP server are declarations without an
+                // implementation (ADR 0377): report them as host operations.
+                if !fn_by_name.contains_key(n.text.as_str())
+                    || crate::sync_api::tcp_operation(&n.text).is_some()
+                {
                     (queue.visit)(&n.name, mask);
                 }
                 let bits = handler_op_bits(&n.text);
@@ -1000,6 +1004,7 @@ impl Checked<'_> {
         let mut failure = None;
         let reachable = compute_always_answered(self.program, self, |call, mask| {
             let name = call.text.as_str();
+            let name = crate::sync_api::tcp_operation(name).unwrap_or(name);
             if failure.is_some()
                 || mask & answered_op_bit(name) != 0
                 || crate::check::effects::substitutions(name).is_some()

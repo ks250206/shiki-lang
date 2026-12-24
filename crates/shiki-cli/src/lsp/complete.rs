@@ -520,6 +520,7 @@ impl Server {
                 "SerialPort",
                 "TcpStream",
                 "TcpChunks",
+                "TcpListener",
                 "WebSocket",
                 "WebSocketMessages",
                 "HttpClient",

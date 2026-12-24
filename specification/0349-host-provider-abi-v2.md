@@ -288,7 +288,7 @@ reach no other resource.
 | Feature | Operations | Crates | Policy keys | Handles and their owner |
 | --- | --- | --- | --- | --- |
 | `tasks` | Tasks, channels, locks (ADR 0352) | none | `timeout_ms` | Task, group, channel: the executor |
-| `net` | `Tcp`, `Udp`, `Dns`, `Io` on a `TcpStream` | tokio, socket2, ipnet, serde_json, rustls-pki-types | `network`, `dns`, `udp`, `timeout_ms` | `TcpStream`, `TcpChunks`, `UdpSocket`: the last reference closes the socket |
+| `net` | `Tcp`, `Udp`, `Dns`, `Io` on a `TcpStream` | tokio, socket2, ipnet, serde_json, rustls-pki-types | `network`, `dns`, `udp`, `tcp_listen` (ADR 0377), `timeout_ms` | `TcpStream`, `TcpChunks`, `UdpSocket`, `TcpListener`: the last reference closes the socket |
 | `http` | `Http` | `net`, hyper, hyper-util, http-body-util | `network`, `listen`, `http_clients`, `body_limit`, `receive_limit` | `HttpClient`: one connection. `HttpServer`: listener, connections and queue. `HttpExchange`: one reply, 500 if it is dropped unanswered |
 | `tls` | `Tcp.connect_tls` | `net`, tokio-rustls (aws-lc), webpki-roots | `tls`, `tls_listen` | as `net` |
 | `https` | `Https`, HTTP/2 by ALPN | `http`, `tls` | those of `http` and `tls` | as `http` |

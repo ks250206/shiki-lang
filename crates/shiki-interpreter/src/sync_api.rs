@@ -1,8 +1,21 @@
 //! ADR 0326. Give the frozen host checker ordinary generic signatures.
-//! The parser already recognizes Channel and Sys as qualified call owners.
+//! The parser already recognizes Channel, Sys and Tcp as qualified call
+//! owners. The TCP server of ADR 0377 takes the same way.
 use shiki_syntax::{Fallible, Function, Kind, Program};
 
 const API: &str = include_str!("sync_api.shiki");
+const TCP: &str = include_str!("tcp_api.shiki");
+const CLOSE: &str = "Tcp.close";
+const CLOSE_LISTENER: &str = "Tcp.close_listener";
+
+/// The host operation of a TCP server call that only this module declares.
+pub fn tcp_operation(name: &str) -> Option<&str> {
+    match name {
+        CLOSE_LISTENER => Some(CLOSE),
+        "Tcp.listen" | "Tcp.accept" | "Tcp.local_address" | "Tcp.read_exact" => Some(name),
+        _ => None,
+    }
+}
 
 pub fn operation(name: &str) -> Option<String> {
     let name = name.split_once("#move").map_or(name, |(base, _)| base);
@@ -29,13 +42,18 @@ pub struct Prelude {
     channel: bool,
     watch: bool,
     broadcast: bool,
+    user_listener: bool,
+    tcp: bool,
 }
 
 impl Prelude {
     // Scan the whole package before rewriting its first module. A caller
     // can import an associated function from a declaration visited later.
     pub fn declare(&mut self, source: &str) {
-        if !source.contains("Watch") && !source.contains("Broadcast") {
+        if !["Watch", "Broadcast", "TcpListener"]
+            .iter()
+            .any(|s| source.contains(s))
+        {
             return;
         }
         let mut previous = "";
@@ -46,6 +64,7 @@ impl Prelude {
             let word = token.text(source);
             if matches!(previous, "struct" | "enum" | "type") {
                 self.user_watch |= word == "Watch";
+                self.user_listener |= word == "TcpListener";
                 self.user_broadcast |=
                     matches!(word, "Broadcast" | "BroadcastReceiver" | "BroadcastRecv");
             }
@@ -55,7 +74,7 @@ impl Prelude {
 
     pub fn prepare(&mut self, source: &str) -> String {
         self.declare(source);
-        if !["Channel", "Watch", "Broadcast", "Sys"]
+        if !["Channel", "Watch", "Broadcast", "Sys", "Tcp"]
             .iter()
             .any(|s| source.contains(s))
         {
@@ -69,6 +88,7 @@ impl Prelude {
             .collect();
         for ts in tokens.windows(3) {
             let owner = ts[0].text(source);
+            self.tcp |= owner == "TcpListener";
             if (self.user_watch && owner == "Watch")
                 || (self.user_broadcast
                     && matches!(owner, "Broadcast" | "BroadcastReceiver" | "BroadcastRecv"))
@@ -83,6 +103,10 @@ impl Prelude {
                 }
             }
             if ts[1].text(source) != "." {
+                continue;
+            }
+            if owner == "Tcp" {
+                self.tcp |= tcp_operation(&format!("Tcp.{}", ts[2].text(source))).is_some();
                 continue;
             }
             let prefix = match owner {
@@ -121,6 +145,9 @@ impl Prelude {
     ) -> Fallible<()> {
         self.watch &= !self.user_watch;
         self.broadcast &= !self.user_broadcast;
+        if self.tcp {
+            install_tcp(program, sources, self.user_listener)?;
+        }
         if !(self.channel || self.watch || self.broadcast) {
             return Ok(());
         }
@@ -191,6 +218,104 @@ impl Prelude {
         }
         Ok(())
     }
+}
+
+fn install_tcp(
+    program: &mut Program,
+    sources: &mut Vec<(String, String)>,
+    shadowed: bool,
+) -> Fallible<()> {
+    let mut api = shiki_syntax::parse_file(TCP, sources.len())?;
+    sources.push(("<tcp>".into(), TCP.into()));
+    if shadowed {
+        // The program has a TcpListener of its own. The one of the host keeps
+        // its operations under a name that no source can spell.
+        const HIDDEN: &str = "TcpListener@host";
+        api.structs[0].name.text = HIDDEN.into();
+        for f in &mut api.functions {
+            let types = f.params.iter_mut().map(|(_, t)| t);
+            for t in types.chain(f.result.as_mut()) {
+                rename(t, HIDDEN);
+            }
+        }
+    }
+    // As for Watch: no equality, but Copy, Send and Sync.
+    api.structs[0].fields[0].0.text = "@tcp".into();
+    program.structs.extend(api.structs);
+    for f in &mut api.functions {
+        f.name.text = format!("Tcp.{}", f.name.text);
+    }
+    program.functions.extend(api.functions);
+    Ok(())
+}
+
+fn rename(t: &mut shiki_syntax::Type, to: &str) {
+    if let shiki_syntax::Type::Named(n, args) = t {
+        if n.text == "TcpListener" {
+            n.text = to.into();
+        }
+        args.iter_mut().for_each(|t| rename(t, to));
+    }
+}
+
+/// `Tcp.close` takes a stream or a listener, which the frozen checker cannot
+/// express. Check the program once with a declared `Tcp.close` that takes
+/// anything, then give the calls on a listener a name of their own and leave
+/// the others to the built-in operation.
+///
+/// Call this after [`Prelude::install`] and every other rewrite, on the program
+/// that is checked next. Before that the check can fail on a form that a later
+/// rewrite replaces. A program with an error of its own keeps the declaration:
+/// the check that follows fails on the same error and reports only that one.
+pub fn resolve_closes(program: &mut Program) {
+    use shiki_syntax::ExprKind;
+    if !program.functions.iter().any(|f| f.name.text == CLOSE) {
+        return;
+    }
+    let mut listeners = std::collections::HashSet::new();
+    match crate::check(program) {
+        Err(_) => return,
+        Ok(typed) => {
+            for (call, handle) in closes(program) {
+                if let Some(crate::Ty::Named(name, _)) = typed.type_at(handle)
+                    && name.starts_with("TcpListener")
+                {
+                    listeners.insert(call);
+                }
+            }
+        }
+    }
+    program.functions.retain(|f| f.name.text != CLOSE);
+    for f in functions_mut(program) {
+        walk(&mut f.body, &mut |e| {
+            if let ExprKind::Call(n, _) = &mut e.kind
+                && n.text == CLOSE
+                && listeners.contains(&n.span)
+            {
+                n.name.text = CLOSE_LISTENER.into();
+            }
+        });
+    }
+}
+
+/// The name and the argument of each `Tcp.close` call.
+fn closes(program: &Program) -> Vec<(shiki_syntax::Span, shiki_syntax::Span)> {
+    use shiki_syntax::ExprKind;
+    let mut calls = vec![];
+    let methods = program.impls.iter().flat_map(|i| &i.methods);
+    let defaults = program.traits.iter().flat_map(|t| &t.defaults);
+    for f in program.functions.iter().chain(methods).chain(defaults) {
+        f.body.any(&mut |e| {
+            if let ExprKind::Call(n, args) = &e.kind
+                && n.text == CLOSE
+                && let [handle] = args.as_slice()
+            {
+                calls.push((n.span, handle.span));
+            }
+            false
+        });
+    }
+    calls
 }
 
 fn functions_mut(program: &mut Program) -> impl Iterator<Item = &mut Function> {

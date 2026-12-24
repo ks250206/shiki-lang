@@ -515,6 +515,7 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"network", policy_provider, GRANT_LIST},
         {"listen", policy_provider, GRANT_LIST},
         {"http_clients", policy_provider, GRANT_LIST},
+        {"tcp_listen", policy_provider, GRANT_LIST},
         {"tls", policy_provider, GRANT_LIST},
         {"tls_listen", policy_provider, GRANT_LIST},
         {"dns", policy_provider, GRANT_LIST},

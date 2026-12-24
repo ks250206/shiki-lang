@@ -107,7 +107,11 @@ shiki run client.shiki --policy client.json
 | `Tcp.recv(stream, n)`、`Tcp.next(chunks)` | `Option[Array[Int]]`。最大 `n` バイト | 許可済みの接続 |
 | `Tcp.recv_text(stream, n)` | `Option[String]`。最大 `n` バイトの UTF-8 | 許可済みの接続 |
 | `Tcp.read(stream, n)` | 最大 `n` バイトの `Array[Int]`。空なら EOF | 許可済みの接続 |
+| `Tcp.read_exact(stream, n)` | ちょうど `n` バイトの `Array[Int]`。先に終われば `Err` | 許可済みの接続 |
 | `Tcp.write(stream, bytes)`、`Tcp.close(stream)` | `Unit` | 許可済みの接続 |
+| `Tcp.listen(address)` | `TcpListener`。[TCP サーバー](../../guide/concurrency/#tcp-サーバーを作る) | `tcp_listen` |
+| `Tcp.accept(listener)` | `TcpStream`。次の接続 | 許可済みの待ち受け |
+| `Tcp.local_address(listener)`、`Tcp.close(listener)` | `String`、`Unit` | 許可済みの待ち受け |
 | `Udp.bind(address)` | `UdpSocket` | `udp` の `bind` と完全に一致するアドレス |
 | `Udp.send_to(socket, address, data)` | `Unit`。1 データグラム 65,507 バイトまで | そのソケットの `peers` |
 | `Udp.recv_from(socket)`、`Udp.recv_from(socket, n)` | `(String, Array[Int])`。送信元とデータ | そのソケットの `peers` からのデータグラムだけを返す |

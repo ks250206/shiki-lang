@@ -1,0 +1,13 @@
+struct TcpListener { token: Channel[Int] }
+
+async fn listen(address: String) -> Result[TcpListener, String] effects { Async, Network } { Err("unavailable TCP operation") }
+
+async fn accept(listener: TcpListener) -> Result[TcpStream, String] effects { Async, Network } { Err("unavailable TCP operation") }
+
+async fn local_address(listener: TcpListener) -> Result[String, String] effects { Async, Network } { Err("unavailable TCP operation") }
+
+async fn close_listener(listener: TcpListener) -> Result[Unit, String] effects { Async, Network } { Err("unavailable TCP operation") }
+
+async fn close[T](handle: T) -> Result[Unit, String] effects { Async, Network } { Err("unavailable TCP operation") }
+
+async fn read_exact(stream: TcpStream, count: Int) -> Result[Array[Int], String] effects { Async, Network } { Err("unavailable TCP operation") }

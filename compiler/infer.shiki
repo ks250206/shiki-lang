@@ -1552,6 +1552,10 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Tcp.chunks" => ("Network", "fn(TcpStream, Int) -> TcpChunks"),
     "Tcp.next" => ("Network", "fn(TcpChunks) -> Option[Array[Int]]"),
     "Tcp.close" => ("Network", "fn(TcpStream) -> Unit"),
+    "Tcp.listen" => ("Network", "fn(String) -> TcpListener"),
+    "Tcp.accept" => ("Network", "fn(TcpListener) -> TcpStream"),
+    "Tcp.local_address" => ("Network", "fn(TcpListener) -> String"),
+    "Tcp.read_exact" => ("Network", "fn(TcpStream, Int) -> Array[Int]"),
     "WebSocket.connect" | "WebSocket.accept" | "WebSocket.accept_tls" => ("Network", "fn(String, String) -> WebSocket"),
     "WebSocket.connect_tls" => ("Network", "fn(String, String, String) -> WebSocket"),
     "WebSocket.recv" => ("Network", "fn(WebSocket) -> Option[(String, Array[Int])]"),
@@ -3154,7 +3158,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
         }
         return true
       }
-      return resolve.subscription_handle(q) || resolve.stream_handle(q) || ["Semaphore", "@host::AiStream", "@host::TcpStream", "@host::TcpChunks", "@host::HttpClient", "@host::HttpServer", "@host::HttpExchange", "@host::WebSocket", "@host::WebSocketMessages", "@host::FileMetadata", "@host::ProcessOutput", "@host::Platform", "@host::UdpSocket"].contains(q)
+      return resolve.subscription_handle(q) || resolve.stream_handle(q) || ["Semaphore", "@host::AiStream", "@host::TcpStream", "@host::TcpChunks", "@host::TcpListener", "@host::HttpClient", "@host::HttpServer", "@host::HttpExchange", "@host::WebSocket", "@host::WebSocketMessages", "@host::FileMetadata", "@host::ProcessOutput", "@host::Platform", "@host::UdpSocket"].contains(q)
     },
     _ => (),
   }
@@ -4387,6 +4391,14 @@ fn task(st: St, v: Int) -> Out {
         let (st, t) = expr(st, data)?
         let st = if res(st, t) == Ty.TyString { st } else { unify_at(st, Ty.TyArray(Ty.TyInt), t, st.arena[data].span)? }
         return Ok((st, Ty.TyResult(Ty.TyUnit, Ty.TyString)))
+      }
+      if n.text == "Tcp.close" && args.len() == 1 {
+        // A stream or a listener (ADR 0377).
+        require_label(st, "Network", n.span)?
+        let (next, t) = expr(st, args[0])?
+        let listener = types.named("TcpListener", [])
+        let next = if [listener, Ty.TyNever].contains(res(next, t)) { next } else { unify_at(next, types.named("TcpStream", []), t, next.arena[args[0]].span)? }
+        return Ok((next, Ty.TyResult(Ty.TyUnit, Ty.TyString)))
       }
       if ["Ai.generate", "Ai.chat", "Ai.tool", "Rpc.call", "Rpc.call_json"].contains(n.text) {
         require_label(st, "Network", n.span)?

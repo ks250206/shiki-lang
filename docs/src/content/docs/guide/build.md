@@ -319,6 +319,7 @@ shiki build server.shiki --target native --pipeline core -o server
 | --- | --- |
 | `network` | 接続先の `IP:ポート`。`Tcp`、`Http`、`WebSocket` のクライアント |
 | `listen`、`http_clients` | 待ち受けるアドレスと、接続を受け付けるクライアントの範囲 |
+| `tcp_listen` | `Tcp.listen` で待ち受けるアドレス、クライアントの範囲、同時接続数 |
 | `tls`、`tls_listen` | TLS で接続する相手の名前と証明書、サーバーの証明書と鍵 |
 | `dns`、`udp` | 調べてよい名前。UDP で使うアドレスと相手 |
 | `body_limit`、`receive_limit`、`timeout_ms` | 送信する本文と受信する本文の上限、1 回の操作の待ち時間 |

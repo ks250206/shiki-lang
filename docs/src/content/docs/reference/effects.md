@@ -25,7 +25,7 @@ description: 13 種類の組み込みエフェクトを型検査と実行権限�
 | `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |
 | `Environment` | `Env.get`、`Env.list`、`Sys.platform`、`Sys.cwd` | `Env` は `environment` に変数名を、`Sys` は [`system` に項目名](../../guide/system/)を列挙 |
 | `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove`、`Fs.create_temp_dir` | [`files` の `root` と許可（`read`・`create`・`modify`）](../../guide/files/)。一時項目には [`files.temp`](../../guide/system/) も必要 |
-| `Network` | `Http.get`、`Https.get`、`Http.serve_once`、`Http.shutdown`、`Smtp.send` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen`、`smtp` |
+| `Network` | `Http.get`、`Https.get`、`Http.serve_once`、`Http.shutdown`、`Smtp.send` | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen`、`tcp_listen`、`smtp` |
 | `Database` | `Sql.query_params`、`Sql.transaction_params`、`Db.query`、`Db.execute`、`Db.begin` | インメモリの `sqlite`、[永続データベースの database](../../guide/database/)、`databases`（SQLite・PostgreSQL、ADR 0102） |
 | `Process` | `Process.run`、`Process.spawn`、`Signal.next` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定。シグナルは [`signals`](../../guide/system/) に名前を列挙 |
 | `Serial` | `Serial.open`、`Serial.read`、`Serial.write` | [使用するポート名](../../guide/serial/)を `serial_ports` に列挙 |
