@@ -151,9 +151,126 @@ fn clipping() -> Result[Unit, String] effects { Console } {
   Ok(())
 }
 
+fn polygons(page: p.Scene) -> Array[Array[p.Point]] {
+  let mut out: Array[Array[p.Point]] = []
+  for mark in page.marks {
+    if let p.Draw(s) = mark {
+      if s.ink.a < 1.0 { out = out.concat(s.contours) }
+    }
+  }
+  out
+}
+
+fn frame(page: p.Scene) -> p.Rect {
+  for mark in page.marks {
+    if let p.Clip(r) = mark {
+      return r
+    }
+  }
+  p.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+// Infinity fails next to NaN too, and a dropped pair scales neither axis.
+fn pairs() -> Result[Unit, String] {
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let x = axis("x", 0.0, 4.0)
+  for (a, b) in [(nan, inf), (inf, nan), (nan, -inf), (-inf, 1.0)] {
+    let s = p.scatter("s", ("", [1.0, a]), ("", [1.0, b])).with_gaps().with_clip()
+    let error = "series 's': point 1 (" + a.to_string() + ", " + b.to_string() + ") is not finite"
+    assert p.panel(x, x, [s]) == Err(error)
+    assert p.auto_panel("x", "y", [s], false, false) == Err(error)
+    assert p.scene("", p.nature_single(), [p.tile(p.axes(x, x, [p.trace(s)]))]) == Err(error)
+  }
+  let open = p.band(p.line("b", ("", [1.0, nan]), ("", [1.0, 1.0])), [0.5, -inf], [1.5, 1.5])
+  assert p.scene("", p.nature_single(), [p.tile(p.axes(x, x, [open]).with_gaps())]) == Err("invalid uncertainty interval")
+  let s = p.scatter("s", ("", [-1.0, 1.0, 10.0]), ("", [1000.0, 2.0, 3.0])).with_clip()
+  let logged = p.auto_panel("x", "y", [s], true, false)?
+  assert logged.xlim() == (1.0, 10.0) && logged.ylim() == (2.0, 3.0)
+  let turned = p.auto_panel("x", "y", [p.scatter("s", s.y_data(), s.x_data()).with_clip()], false, true)?
+  assert turned.xlim() == (2.0, 3.0) && turned.ylim() == (1.0, 10.0)
+  assert p.auto_panel("x", "y", [p.scatter("s", s.x_data(), s.y_data()).with_gaps()], true, false) == Err("series 's': point 0 (-1, 1000) is not positive on a log axis")
+  // The tallest bin ends at -2 and has no place on a log axis.
+  let h = p.histogram("h", ("", [-10.0, -9.0, -8.0, 1.0, 6.0]), 2)?.with_clip()
+  assert p.auto_panel("x", "y", [h], true, false)?.ylim() == (0.0, 2.0)
+  Ok(())
+}
+
+// Only with_clip lifts the frame and baseline rules.
+fn gaps_only() -> Result[Unit, String] {
+  let style = p.nature_single()
+  let bar = p.bar("b", ("", [1.0]), ("", [1.5]))
+  let y = axis("y", 1.0, 2.0)
+  let bins = p.histogram("h", ("", [0.0, 0.5, 1.5, 2.0]), 2)?
+  let narrow = axis("x", 0.5, 1.5)
+  let counts = axis("n", 0.0, 4.0)
+  assert bins.bin_edges() == [0.0, 1.0, 2.0]
+  assert p.panel(counts, y, [bar.with_gaps()]) == Err("bar axis must contain zero")
+  assert p.scene("", style, [p.tile(p.axes(counts, y, [p.trace(bar.with_gaps())]))]).is_err()
+  assert p.panel(narrow, counts, [bins.with_gaps()]) == Err("histogram outside axis limits")
+  assert p.scene("", style, [p.tile(p.axes(narrow, counts, [p.trace(bins.with_gaps())]))]) == Err("histogram outside axis limits")
+  assert p.panel(counts, y, [bar.with_clip()]).is_ok() && p.panel(narrow, counts, [bins.with_clip()]).is_ok()
+  Ok(())
+}
+
+// Every count of grouped bar series up to the limit keeps bars apart.
+fn grouped_bars() -> Result[Unit, String] {
+  let x = axis("x", 0.0, 2.0)
+  let bar = p.bar("b", ("", [1.0]), ("", [1.0]))
+  for n in [1, 2, 8, 12, 16, 17, 20, 128] {
+    let rects = p.svg("bars", [p.panel(x, x, Array.filled(n, bar))?])?.split("<rect x='")
+    assert rects.len() == n + 1
+    let mut end = 0.0
+    for i in 1..=n {
+      let fields = rects[i].split("'")
+      let left = fields[0].to_f64().unwrap()
+      let width = fields[4].to_f64().unwrap()
+      assert width > 0.0 && left >= end
+      end = left + width
+    }
+    assert end <= 428.0
+  }
+  Ok(())
+}
+
+// The sum of a tile and its inset counts, also for points outside the frame.
+fn shared_limit() -> Result[Unit, String] {
+  let x = axis("x", 0.0, 4.0)
+  let block = Array.filled(262144, 9.0)
+  let away = p.trace(p.scatter("away", ("", block), ("", block)).with_clip())
+  let main = p.axes(x, x, Array.filled(5, away))
+  let inset = p.axes(x, x, Array.filled(4, away))
+  assert p.scene("", p.nature_single(), [p.Tile { axes: main, label: "", inset: Some(inset) }]) == Err("a panel holds at most 2097152 points in total")
+  Ok(())
+}
+
+// Band edges are straight in log space, so they are cut there.
+fn log_bands() -> Result[Unit, String] {
+  let x = axis("x", 0.0, 1.0)
+  let y = axis("y", 1.0, 100.0)
+  let draw = fn(b: p.Trace) { p.scene("", p.nature_single(), [p.tile(p.Axes { log_y: true, ..p.axes(x, y, [b.with_clip()]) })]) }
+  let s = p.line("s", ("", [0.0, 1.0]), ("", [20.0, 20.0]))
+  let page = draw(p.band(s, [0.1, 10.0], [50.0, 50.0]))?
+  let r = frame(page)
+  let floor = polygons(page)[0].iter().filter(fn(v: p.Point) { (v.y - r.y - r.h).abs() < 1e-6 }).collect()
+  // The lower edge meets y = 1 halfway. The left side of the frame closes it.
+  assert floor.iter().any(fn(v: p.Point) { (v.x - r.x - r.w / 2.0).abs() < 1e-6 })
+  assert !floor.iter().any(fn(v: p.Point) { v.x > r.x + r.w / 2.0 + 1e-6 })
+  // A bound at or below zero has no position and splits the band.
+  let line = p.line("s", ("", [0.0, 0.2, 0.5, 0.8, 1.0]), ("", [20.0, 20.0, 20.0, 20.0, 20.0]))
+  let split = draw(p.band(line, [10.0, 10.0, 0.0, 10.0, 10.0], [50.0, 50.0, 50.0, 50.0, 50.0]))?
+  assert polygons(split).len() == 2
+  Ok(())
+}
+
 fn main() effects { Console } {
   println(accessors())
   println(limits())
   println(gaps())
   println(clipping())
+  println(pairs())
+  println(gaps_only())
+  println(grouped_bars())
+  println(shared_limit())
+  println(log_bands())
 }

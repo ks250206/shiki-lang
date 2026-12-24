@@ -62,6 +62,9 @@ names need neither.
 | `parse_svg` path points | 1,048,576 | 4,194,304 |
 
 These are hard upper bounds. Beyond them every entry point returns `Err`.
+Samples are counted as given, before gaps and clipping drop any, and an inset
+counts toward the panel it lies in. `Plot.paper` sees only what is left after
+that step, so it repeats the bounds on the data it receives.
 They are not options, because an option could only lower a bound that costs
 nothing until it is reached. The total per panel is new. Without it, 128 full
 series would hold 33 million points. A `Scene` draws a circle marker with 24
@@ -73,6 +76,15 @@ legend row for every three series. The browser viewer and `Plot.paper` apply
 the same series, bin and point limits. The 2 MiB text limit of the viewer and
 the 32 MiB limit of `publication` JSON stay, and large figures reach those
 first. `scene` has no JSON step.
+
+The 32 MiB of `parse_svg` are for the document. It reads each tag, and each
+`<text>` element with its content, through `std.xml`, which accepts 256 KiB at
+a time. A single path with longer data still returns `Err`, so an exporter has
+to split it.
+
+Bars of grouped series share a slot of 16 units. The space between them is one
+unit, or half of a bar's share when that is smaller, so the width stays
+positive up to 128 series. Figures with up to eight bar series do not change.
 
 ## Gaps and clipping
 
@@ -93,13 +105,16 @@ point. They belong to a series and therefore work the same way in `panel`,
 | Bar | Not drawn | Omitted if x is outside. Its height stops at the limit |
 | Histogram | Cannot occur | Bins are cut at the x and y limits |
 | Error bar | Not drawn | The visible part is drawn. A cut end has no cap |
-| Band | Splits the polygon | The polygon is cut at the frame |
+| Band | Splits the polygon | The polygon is cut at the frame, on a log axis in log space |
 
 Infinity is an error in both modes, because it usually points to a division
-bug rather than to missing data. Without `with_gaps`, NaN is an error even
-when clipping. With clipping, a value `<= 0` on a log axis is missing, because
-it has no position. Automatic limits skip missing points and return `Err` when
-none remain. A panel with explicit limits may show nothing at all.
+bug rather than to missing data. That includes a point whose other coordinate
+is NaN. Without `with_gaps`, NaN is an error even when clipping. With clipping,
+a value `<= 0` on a log axis is missing, because it has no position. A band
+edge `<= 0` splits the band for the same reason. An error bar with such a lower
+end is drawn down to the frame. A point is missing as a whole, so its other
+coordinate does not affect automatic limits. They return `Err` when no point
+remains. A panel with explicit limits may show nothing at all.
 
 Segments use Liang–Barsky in the unit square of the axes after the log
 transform, so a cut is exact on the drawn straight line and works for reversed
@@ -109,11 +124,14 @@ applies the rules and returns finite data inside the limits. The renderers
 then keep their strict checks.
 
 When a clipped axis excludes zero, a bar starts at the nearest limit. Bars on
-log axes stay an error.
+log axes stay an error. `with_gaps` alone does not relax any rule about the
+frame. Bars still need an axis with zero, and histogram bins must lie inside
+the limits.
 
 `show` JSON of such a series adds `paths`, the visible polylines as
-`[x values, y values]`, and `values`, the original heights of cut bars, which
-the viewer shows in its readout. JSON of a strict figure does not change.
+`[x values, y values]`, `values`, the original heights of bars, which the
+viewer shows in its readout, and `clip`, since `paths` also occurs with gaps
+alone. JSON of a strict figure does not change.
 `publication` supports lines, scatter, bars and histograms with these rules.
 It returns `Err` for error bars and bands, which `scene` draws.
 
@@ -171,7 +189,10 @@ constructs.
 
 `mathtext` cannot place anything, since a `Span` has only a size and a rise.
 It writes a fraction as raised numerator, `/`, lowered denominator, and
-accents as combining characters. Adding an offset field to `Span` was
+accents as combining characters. A line marks each base character and an accent
+the middle one. Combining characters are never marked themselves, so nested
+accents grow by one character per level. The result is limited to 4,096
+characters, checked before the text is built. Adding an offset field to `Span` was
 rejected, because it would break every struct literal of `Span` outside
 `std.plot`.
 
@@ -200,10 +221,30 @@ the last page has closed. `std.plot.show` stays a pure function that returns
 JSON. A program cannot open a window, which would need a new effect and would
 block tests and batch jobs.
 
-It accepts `show` JSON for exploration and `publication` JSON for a check at
-print size. A `Scene` has no JSON form. Preview of a scene uses its SVG, which
-the server validates with `parse_svg` and rebuilds, so it never serves markup
-it did not write.
+What the page can do depends on what the figure still contains.
+
+| Input | Contains | Preview |
+| --- | --- | --- |
+| `show` JSON | Samples, limits and scales | Interactive: zoom, pan, readout, legend, export of the current view |
+| `publication` JSON | Finished paths and text, no samples | Static: the page at print size, magnified as an image, and export of the same page |
+| `Scene` | Finished marks, no samples | Static, after the work below |
+
+Everything under *Viewer* that needs data values applies to `show` JSON only.
+For the other two, the page disables the readout, the legend and changes of
+the limits, and says why. A series with clipping also carries only its visible
+part in `show` JSON, so its view cannot move beyond the limits of the program.
+
+A `Scene` has no JSON form, and its SVG cannot be read back today.
+`Scene.to_svg` writes text with `matrix(...)` transforms and clips the data
+with `<clipPath>`, and `parse_svg` rejects both. Preview of a scene therefore
+waits for one of two extensions:
+
+* the importer accepts `matrix(...)` (#710) and `clipPath` with `clip-path`
+  (#711). The server then validates the SVG with `parse_svg` and rebuilds it.
+* `Scene` gets a serialized form that the server decodes and checks with
+  `validate_scene`.
+
+In both cases the server never serves markup it did not write.
 
 ### Options considered
 
@@ -220,6 +261,8 @@ selection. The price is a tab instead of a window and the need for a browser.
 With `--no-open`, or when no browser starts, the printed URL is enough.
 
 ### Viewer
+
+This list is for `show` JSON.
 
 * **Zoom** by wheel around the cursor and by dragging a rectangle. Shift-drag,
   arrow keys and `+`/`-` do the same without a wheel. `Home` resets. Limits
@@ -241,12 +284,14 @@ ADR, so the page and `with_clip()` show the same figure at the same limits.
 
 ### Export
 
-The page posts the format (`svg`, `pdf`, `png`), the limits and the hidden
-series to `POST /api/export`. The server applies them to the figure it already
-holds and returns the bytes from `std.plot.export`, so a saved file equals
-`shiki run` output for those limits. The browser saves the file through its
-normal download. The server has no output path and never writes one. A **Copy
-limits** button copies `low`/`high` as Shiki source for the program.
+The page posts the format (`svg`, `pdf`, `png`) to `POST /api/export`, and for
+`show` JSON also the limits and the hidden series. The server applies them to
+the figure it already holds and returns the bytes from `std.plot.export`, so a
+saved file equals `shiki run` output for those limits. A `publication` figure
+goes through the exporter of `shiki plot` unchanged. The browser saves the file
+through its normal download. The server has no output path and never writes
+one. A **Copy limits** button copies `low`/`high` as Shiki source for the
+program.
 
 ### Security
 
@@ -285,6 +330,7 @@ system watcher crate this costs a few file reads per second.
 3. Per-axis zoom, cursor readout and the canvas path in `plot.mjs`, which the
    Playground and Notebook then also get.
 4. `--watch`.
+5. Preview of a `Scene`, once #710 and #711 or a serialized form allow it.
 
 Each step is useful alone. The tests are the request checks of
 `notebook serve`, a browser test that compares the readout with known samples,
@@ -297,9 +343,15 @@ and a comparison of an exported file with `shiki run` output.
 [`plot_mathtext.shiki`](../crates/shiki-cli/tests/fixtures/plot_mathtext.shiki)
 in the interpreter and with `--target native --pipeline core`, and requires
 equal output, including the SVG text and every error. `--test plot` reads an
-SVG of 67,200 marks and 1,680,000 points. Core has no lowering for
-`Json.encode` and `Plot.paper`, so `show` and `publication` already needed the
-older native path. The test checks them in the interpreter. A third
+SVG of 67,200 marks and 1,680,000 points. Native Core has no lowering
+for `Json.encode` and `Plot.paper`, so `show` and `publication` already needed
+the older native path, and the test checks them in the interpreter.
+
+The Core pipeline of the interpreter does run `show`, but its `Json.encode`
+takes plain records only. `Option` fields fail there and `@serde` rules do not
+apply. `std.plot` therefore keeps what gaps and clipping leave in an internal
+type and encodes separate plain records. The viewer test runs `show` with
+`--pipeline core` and draws its output with `plot.mjs`. A third
 program, [`plot_portable.shiki`](../crates/shiki-cli/tests/fixtures/plot_portable.shiki),
 must also agree on JavaScript and WasmGC. WasmGC has no struct update
 (`..base`), so `std.plot` spells copies out.

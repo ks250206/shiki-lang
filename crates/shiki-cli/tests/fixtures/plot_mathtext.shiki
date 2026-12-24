@@ -37,6 +37,16 @@ fn check() -> Result[Unit, String] {
   assert spans("\\overline{hk}") == "h" + 773.to_char().unwrap().to_string() + "k" + 773.to_char().unwrap().to_string() + "@10.000^0.000"
   assert spans("\\hat{k}") == "k" + 770.to_char().unwrap().to_string() + "@10.000^0.000"
   assert spans("\\dot{\\varepsilon}") == "ε" + 775.to_char().unwrap().to_string() + "@10.000^0.000"
+  // Nested lines mark each base character once per level, never a mark.
+  let line = 773.to_char().unwrap().to_string()
+  assert spans("\\bar{\\hat{x}\\bar{y}}") == "x" + 770.to_char().unwrap().to_string() + line + "@10.000^0.000 y" + line + line + "@10.000^0.000"
+  let nested = "\\overline{".repeat(16) + "ab" + "}".repeat(16)
+  assert spans(nested) == "a" + line.repeat(16) + "b" + line.repeat(16) + "@10.000^0.000"
+  // 928 characters under sixteen lines stop at the output limit.
+  let error = Err("math text: more than 4096 characters with accents")
+  assert p.mathtext("\\bar{".repeat(16) + "x".repeat(928) + "}".repeat(16), 10.0, false, ink()) == error
+  let part = "\\bar{".repeat(12) + "x".repeat(250) + "}".repeat(12)
+  assert p.mathtext(part, 10.0, false, ink()).is_ok() && p.mathtext(part + part, 10.0, false, ink()) == error
   // Linear text stays one label. Accents and fractions add drawn rules.
   assert marks("x^{2^{n}}").len() == 1 && marks("(\\bar{1}10)").len() == 2
   assert marks("\\hat{k}").len() == 2 && marks("\\ddot{x}").len() == 3 && marks("\\vec{r}").len() == 3

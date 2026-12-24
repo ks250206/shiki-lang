@@ -115,7 +115,7 @@ fn main() effects { Console } {
 [0, 1, 2, 3, 5]
 ```
 
-`plot.PanelOptions` には `log_x` と `log_y` も指定できます。系列ごとに選ぶには `series.with_gaps()` と `series.with_clip()` を使います。同じメソッドが `plot.trace` と `plot.axes` の戻り値にもあります。無限大はどちらの設定でも `Err` です。対数軸で `clip` を使うと、0 以下の値は欠損と同じ扱いになります。誤差棒や帯と組み合わせるときは、`plot.publication` ではなく `plot.scene` で描きます。
+`plot.PanelOptions` には `log_x` と `log_y` も指定できます。系列ごとに選ぶには `series.with_gaps()` と `series.with_clip()` を使います。同じメソッドが `plot.trace` と `plot.axes` の戻り値にもあります。無限大はどちらの設定でも `Err` です。対数軸で `clip` を使うと、0 以下の値は欠損と同じ扱いになります。`plot.publication` は誤差棒と帯を描けますが、欠損やクリップとの併用は `Err` です。併用するときは `plot.scene` で描きます。
 
 図や系列の中身は、`show` の JSON を読み直さずにメソッドで取り出せます。`x_data()` と `y_data()` は単位と値の組を返すので、そのまま `plot.line` に渡せます。値は渡したときのままで、欠損や範囲外の点も含みます。
 

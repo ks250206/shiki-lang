@@ -10,6 +10,7 @@ const MAX_POINTS: Int = 262144
 const MAX_PANEL_POINTS: Int = 2097152
 const MAX_SERIES: Int = 128
 const MAX_BINS: Int = 1024
+const MAX_MATH_OUTPUT: Int = 4096
 
 pub struct Series {
   name: String,
@@ -24,16 +25,10 @@ pub struct Series {
   gaps: Bool,
   @serde(skip)
   clip: Bool,
-  // Set by resolve() only. Polylines are [x values, y values] in data units;
-  // values keeps the heights of bars cut at an axis limit.
-  @serde(skip_if_none)
-  paths: Option[Array[Array[Array[F64]]]],
-  @serde(skip_if_none)
-  values: Option[Array[F64]],
 }
 
 fn series(kind: String, edges: Array[F64], name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
-  Series { edges: edges, name: name, kind: kind, x: x.1, y: y.1, x_unit: x.0, y_unit: y.0, gaps: false, clip: false, paths: None, values: None }
+  Series { edges: edges, name: name, kind: kind, x: x.1, y: y.1, x_unit: x.0, y_unit: y.0, gaps: false, clip: false }
 }
 
 pub fn line(name: String, x: (String, Array[F64]), y: (String, Array[F64])) -> Series {
@@ -107,17 +102,11 @@ pub struct Panel {
 
 // WasmGC has no struct update, so copies with a changed field are spelled out.
 fn remade(s: Series, name: String, gaps: Bool, clip: Bool) -> Series {
-  Series { name, kind: s.kind, x: s.x, y: s.y, x_unit: s.x_unit, y_unit: s.y_unit, edges: s.edges, gaps, clip, paths: s.paths, values: s.values }
+  Series { name, kind: s.kind, x: s.x, y: s.y, x_unit: s.x_unit, y_unit: s.y_unit, edges: s.edges, gaps, clip }
 }
 
 fn relabeled(a: Axis, label: String) -> Axis {
   Axis { label, low: a.low, high: a.high, intervals: a.intervals }
-}
-
-struct Figure {
-  shiki_plot: Int,
-  title: String,
-  panels: Array[Panel],
 }
 
 fn with_unit(a: Axis, unit: String) -> Axis {
@@ -129,7 +118,36 @@ pub fn panel(x: Axis, y: Axis, data: Array[Series]) -> Result[Panel, String] {
   panel_scaled(x, y, data, false, false)
 }
 
-fn extent(label: String, data: Array[Series], horizontal: Bool, log: Bool) -> Result[Axis, String] {
+fn point_error(s: Series, i: Int, reason: String) -> String {
+  "series '" + s.name + "': point " + i.to_string() + " (" + s.x[i].to_string() + ", " + s.y[i].to_string() + ") " + reason
+}
+
+fn uneven(s: Series) -> String {
+  "series '" + s.name + "' has " + s.x.len().to_string() + " x values but " + s.y.len().to_string() + " y values"
+}
+
+fn infinite(v: F64) -> Bool { !v.is_finite() && !v.is_nan() }
+
+// Whether point i of a series with gaps or clipping has a position. Infinity
+// is an error in either coordinate, also next to NaN.
+fn present(s: Series, i: Int, log_x: Bool, log_y: Bool) -> Result[Bool, String] {
+  let a = s.x[i]
+  let b = s.y[i]
+  let missing = a.is_nan() || b.is_nan()
+  if infinite(a) || infinite(b) || (missing && !s.gaps) {
+    return Err(point_error(s, i, "is not finite"))
+  }
+  if !missing && ((log_x && a <= 0.0) || (log_y && b <= 0.0)) {
+    if !s.clip {
+      return Err(point_error(s, i, "is not positive on a log axis"))
+    }
+    return Ok(false)
+  }
+  Ok(!missing)
+}
+
+fn extent(label: String, data: Array[Series], horizontal: Bool, log_x: Bool, log_y: Bool) -> Result[Axis, String] {
+  let log = if horizontal { log_x } else { log_y }
   let mut lo = 0.0
   let mut hi = 0.0
   let mut first = true
@@ -140,14 +158,19 @@ fn extent(label: String, data: Array[Series], horizontal: Bool, log: Bool) -> Re
       return Err("series '" + s.name + "' has " + values.len().to_string() + " coordinates; a series holds 1 to 262144 points")
     }
     let axis = if horizontal { "x" } else { "y" }
-    let partner = if horizontal { s.y } else { s.x }
-    let paired = s.gaps && !bins && s.x.len() == s.y.len()
+    let open = !bins && (s.gaps || s.clip)
+    if open && s.x.len() != s.y.len() {
+      return Err(uneven(s))
+    }
     for i in 0..<values.len() {
+      // The whole pair decides, so a dropped point scales neither axis.
+      if open && !present(s, i, log_x, log_y)? { continue }
       let v = values[i]
-      if (paired && (v.is_nan() || partner[i].is_nan())) || (s.clip && log && v <= 0.0) { continue }
       if !v.is_finite() {
         return Err("series '" + s.name + "': " + axis + " value " + i.to_string() + " (" + v.to_string() + ") is not finite")
       }
+      // A clipped log axis drops the edges and whole bins at or below zero.
+      if bins && s.clip && ((log && v <= 0.0) || (!horizontal && log_x && s.edges[i + 1] <= 0.0)) { continue }
       if log && v <= 0.0 {
         return Err("series '" + s.name + "': " + axis + " value " + i.to_string() + " (" + v.to_string() + ") is not positive on a log axis")
       }
@@ -180,8 +203,8 @@ pub fn auto_panel(x: String, y: String, data: Array[Series], log_x: Bool, log_y:
   if data.len() < 1 || data.len() > MAX_SERIES {
     return Err("expected 1 to 128 series")
   }
-  let a = extent(x, data, true, log_x)?
-  let b = extent(y, data, false, log_y)?
+  let a = extent(x, data, true, log_x, log_y)?
+  let b = extent(y, data, false, log_x, log_y)?
   panel_scaled(a, b, data, log_x, log_y)
 }
 
@@ -197,7 +220,7 @@ pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: B
       return Err("incompatible axis units")
     }
     if s.x.len() != s.y.len() {
-      return Err("series '" + s.name + "' has " + s.x.len().to_string() + " x values but " + s.y.len().to_string() + " y values")
+      return Err(uneven(s))
     }
     if s.x.is_empty() || s.x.len() > MAX_POINTS {
       return Err("series '" + s.name + "' has " + s.x.len().to_string() + " points; a series holds 1 to 262144 points")
@@ -287,24 +310,32 @@ fn value_at(a: Axis, u: F64, log: Bool) -> F64 {
   clamp_to(a, if log { (a.low.ln() + u * (a.high.ln() - a.low.ln())).exp() } else { a.low + u * (a.high - a.low) })
 }
 
-fn point_error(s: Series, i: Int, reason: String) -> String {
-  "series '" + s.name + "': point " + i.to_string() + " (" + s.x[i].to_string() + ", " + s.y[i].to_string() + ") " + reason
-}
+// What is left of a series for drawing. paths is None for a strict series.
+// Polylines are [x values, y values] in data units, and heights keeps the
+// values of bars cut at an axis limit.
+struct Resolved { data: Series, paths: Option[Array[Array[Array[F64]]]], heights: Array[F64] }
 
 // Apply gaps and clip once for all renderers. What is left is finite and
 // inside the limits, so the strict drawing code needs no second rule.
-fn resolve(s: Series, x: Axis, y: Axis, log_x: Bool, log_y: Bool) -> Result[Series, String] {
+fn resolve(s: Series, x: Axis, y: Axis, log_x: Bool, log_y: Bool) -> Result[Resolved, String] {
   if !s.gaps && !s.clip {
-    return Ok(s)
+    return Ok(Resolved { data: s, paths: None, heights: s.y })
   }
   let n = s.x.len()
   if n != s.y.len() {
-    return Err("series '" + s.name + "' has " + n.to_string() + " x values but " + s.y.len().to_string() + " y values")
+    return Err(uneven(s))
   }
   let bins = s.kind == "histogram"
   let bars = bins || s.kind == "bar"
   if bins && s.edges.len() != n + 1 {
     return Err("series '" + s.name + "': histogram edges do not match its bins")
+  }
+  // Gaps alone keep the strict rules for the frame and the baseline.
+  if bins && !s.clip && (!inside(x, s.edges[0]) || !inside(x, s.edges[n])) {
+    return Err("histogram outside axis limits")
+  }
+  if bars && !s.clip && !inside(y, 0.0) {
+    return Err("bar axis must contain zero")
   }
   let line = s.kind == "line"
   let mut xs: Array[F64] = []
@@ -320,18 +351,16 @@ fn resolve(s: Series, x: Axis, y: Axis, log_x: Bool, log_y: Bool) -> Result[Seri
   for i in 0..<n {
     let a = s.x[i]
     let b = s.y[i]
-    let missing = a.is_nan() || b.is_nan()
-    if (missing && !s.gaps) || (!missing && !(a.is_finite() && b.is_finite())) {
-      return Err(point_error(s, i, "is not finite"))
-    }
-    let within = !missing && inside(x, a) && inside(y, b)
-    if !missing && !within && !s.clip {
+    // The edges place a bin, so its center may lie at or below zero.
+    let drawable = present(s, i, log_x && !bins, log_y)?
+    let within = drawable && inside(x, a) && inside(y, b)
+    if drawable && !within && !s.clip {
       return Err(point_error(s, i, "lies outside the axis limits"))
     }
     if bins {
       let lo = s.edges[i].max(least(x))
       let hi = s.edges[i + 1].min(most(x))
-      if !missing && lo < hi {
+      if drawable && lo < hi {
         let cut = lo != s.edges[i] || hi != s.edges[i + 1]
         if edges.is_empty() { edges = edges.push(lo) }
         edges = edges.push(hi)
@@ -339,13 +368,12 @@ fn resolve(s: Series, x: Axis, y: Axis, log_x: Bool, log_y: Bool) -> Result[Seri
         ys = ys.push(clamp_to(y, b))
         heights = heights.push(b)
       }
-    } else if within || (bars && !missing && inside(x, a)) {
+    } else if within || (bars && drawable && inside(x, a)) {
       xs = xs.push(a)
       ys = ys.push(clamp_to(y, b))
       heights = heights.push(b)
     }
     if line {
-      let drawable = !missing && !(log_x && a <= 0.0) && !(log_y && b <= 0.0)
       let to = if drawable { Point { x: position(x, a, log_x), y: position(y, b, log_y) } } else { from }
       if drawable && connected {
         if from_inside && within {
@@ -380,31 +408,54 @@ fn resolve(s: Series, x: Axis, y: Axis, log_x: Bool, log_y: Bool) -> Result[Seri
     }
   }
   if run_x.len() > 1 { paths = paths.push([run_x, run_y]) }
-  let cut = bars && heights != ys
-  Ok(Series { name: s.name, kind: s.kind, x: xs, y: ys, x_unit: s.x_unit, y_unit: s.y_unit, edges, gaps: s.gaps, clip: s.clip, paths: Some(paths), values: if cut { Some(heights) } else { None } })
+  let data = Series { name: s.name, kind: s.kind, x: xs, y: ys, x_unit: s.x_unit, y_unit: s.y_unit, edges, gaps: s.gaps, clip: s.clip }
+  Ok(Resolved { data, paths: Some(paths), heights })
 }
 
-fn figure(title: String, panels: Array[Panel]) -> Result[Figure, String] {
+fn check_figure(title: String, panels: Array[Panel]) -> Result[Unit, String] {
   if title.len() > 128 || panels.is_empty() || panels.len() > 12 {
     return Err("expected a short title and one to twelve panels")
   }
-  Ok(Figure { shiki_plot: 1, title: title, panels: panels })
+  Ok(())
+}
+
+// Core encodes plain records only, without Option fields or @serde rules. A
+// strict series keeps the seven keys it always had.
+struct ShownSeries { name: String, kind: String, x: Array[F64], y: Array[F64], x_unit: String, y_unit: String, edges: Array[F64] }
+struct ShownOpenSeries { name: String, kind: String, x: Array[F64], y: Array[F64], x_unit: String, y_unit: String, edges: Array[F64], clip: Bool, paths: Array[Array[Array[F64]]], values: Array[F64] }
+
+fn series_json(s: Series, p: Panel) -> Result[String, String] {
+  let open = resolve(s, p.x, p.y, p.log_x, p.log_y)?
+  let d = open.data
+  let name = plain_label(s.name)?
+  match open.paths {
+    Some(paths) => {
+      let values = if d.kind == "bar" || d.kind == "histogram" { open.heights } else { [] }
+      Json.encode(ShownOpenSeries { name, kind: d.kind, x: d.x, y: d.y, x_unit: d.x_unit, y_unit: d.y_unit, edges: d.edges, clip: d.clip, paths, values })
+    },
+    None => Json.encode(ShownSeries { name, kind: d.kind, x: d.x, y: d.y, x_unit: d.x_unit, y_unit: d.y_unit, edges: d.edges }),
+  }
 }
 
 pub fn show(title: String, panels: Array[Panel]) -> Result[String, String] {
-  let checked = figure(title, panels)?
-  let mut items: Array[Panel] = []
+  check_figure(title, panels)?
+  let mut size = 0
+  let mut items: Array[String] = []
   for p in panels {
-    let mut data: Array[Series] = []
+    let mut data: Array[String] = []
     for s in p.series {
-      let open = resolve(s, p.x, p.y, p.log_x, p.log_y)?
-      data = data.push(remade(open, plain_label(s.name)?, open.gaps, open.clip))
+      let item = series_json(s, p)?
+      size += item.byte_len()
+      if size > 16777216 {
+        return Err("figure exceeds 16 MiB")
+      }
+      data = data.push(item)
     }
-    let x = relabeled(p.x, plain_label(p.x.label)?)
-    let y = relabeled(p.y, plain_label(p.y.label)?)
-    items = items.push(Panel { x, y, series: data, log_x: p.log_x, log_y: p.log_y })
+    let x = Json.encode(relabeled(p.x, plain_label(p.x.label)?))?
+    let y = Json.encode(relabeled(p.y, plain_label(p.y.label)?))?
+    items = items.push("{\"log_x\":" + p.log_x.to_string() + ",\"log_y\":" + p.log_y.to_string() + ",\"series\":[" + data.join(",") + "],\"x\":" + x + ",\"y\":" + y + "}")
   }
-  Json.encode(Figure { shiki_plot: checked.shiki_plot, title: plain_label(title)?, panels: items })
+  Ok("{\"panels\":[" + items.join(",") + "],\"shiki_plot\":1,\"title\":" + Json.encode(plain_label(title)?)? + "}")
 }
 
 fn label(s: String) -> String {
@@ -520,12 +571,13 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
     screen_label("<text x='420' y='296' text-anchor='middle'>" + label(p.x.label) + "</text>", 420.0, 296.0, 14.0, "middle", p.x.label, false, "#263548")?,
   ]
   for j in 0..<p.series.len() {
-    let s = resolve(p.series[j], p.x, p.y, p.log_x, p.log_y)?
+    let open = resolve(p.series[j], p.x, p.y, p.log_x, p.log_y)?
+    let s = open.data
     let sn = s.x.len()
     if sn != s.y.len() {
       return Err("series '" + s.name + "' has " + sn.to_string() + " x values but " + s.y.len().to_string() + " y values")
     }
-    if (sn == 0 && s.paths.is_none()) || sn > MAX_POINTS {
+    if (sn == 0 && open.paths.is_none()) || sn > MAX_POINTS {
       return Err("series '" + s.name + "' has " + sn.to_string() + " points; a series holds 1 to 262144 points")
     }
     let is_hist = s.kind == "histogram"
@@ -544,7 +596,7 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
     let radius = if s.kind == "line" { "3.5" } else { "5.5" }
     let mut points: Array[String] = []
     let mut marks: Array[String] = []
-    let heights = s.values.unwrap_or(s.y)
+    let heights = open.heights
     for i in 0..<sn {
       let sxi = s.x[i]
       let syi = s.y[i]
@@ -564,7 +616,8 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
           (94.0 + 652.0 * lo + bin_index.to_f64() * step, step)
         } else {
           let step = 16.0 / bars.to_f64()
-          (px - 8.0 + bar_index.to_f64() * step, step - 1.0)
+          // Half a slot at most, so 128 grouped series keep a positive width.
+          (px - 8.0 + bar_index.to_f64() * step, step - (step * 0.5).min(1.0))
         }
         let top = if py < bar_base { py } else { bar_base }
         // A reversed x axis gives bins a negative extent; SVG needs a positive width.
@@ -581,7 +634,7 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
     if s.kind == "line" {
       let dash = if j == 0 { "8 6" } else { "none" }
       let mut lines = [points]
-      if let Some(paths) = s.paths {
+      if let Some(paths) = open.paths {
         lines = []
         for run in paths {
           let mut vertices: Array[String] = []
@@ -601,12 +654,12 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
 }
 
 pub fn svg(title: String, panels: Array[Panel]) -> Result[String, String] {
-  let chart = figure(title, panels)?
+  check_figure(title, panels)?
   let mut extra = 0
   for p in panels { extra += legend_height(p) }
   let h = (90 + 310 * panels.len() + extra).to_string()
-  let safe_title = label(plain_label(chart.title)?)
-  let heading = screen_label("<text x='32' y='47' font-size='24' font-weight='700'>" + safe_title + "</text>", 32.0, 47.0, 24.0, "start", chart.title, true, "#263548")?
+  let safe_title = label(plain_label(title)?)
+  let heading = screen_label("<text x='32' y='47' font-size='24' font-weight='700'>" + safe_title + "</text>", 32.0, 47.0, 24.0, "start", title, true, "#263548")?
   let mut parts: Array[String] = [
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 " + h + "' width='800' height='" + h + "' fill='#263548' font-family='system-ui,sans-serif' font-size='14'>",
     "<title>" + safe_title + "</title><rect width='100%' height='100%' fill='#fffefa'/>" + heading,
@@ -740,32 +793,59 @@ pub fn tile(a: Axes) -> Tile {
   Tile { axes: a, label: "", inset: None }
 }
 
-struct Article {
-  title: String,
-  style: Style,
-  panels: Array[Tile],
+// The input of Plot.paper. open is set with gaps or clipping, and clip only
+// with clipping, which alone lifts the rules about the frame.
+struct PaperSeries { name: String, kind: String, x: Array[F64], y: Array[F64], x_unit: String, y_unit: String, edges: Array[F64], open: Bool, clip: Bool, paths: Array[Array[Array[F64]]] }
+struct PaperTrace { data: PaperSeries, bounds: String, lower: Array[F64], upper: Array[F64], right: Bool, width: F64, marker: String, dash: String }
+struct PaperAxes { x: Axis, y: Axis, right: Option[Axis], log_x: Bool, log_y: Bool, traces: Array[PaperTrace], field: Option[Field] }
+struct PaperTile { axes: PaperAxes, label: String, inset: Option[PaperAxes] }
+struct Article { title: String, style: Style, panels: Array[PaperTile] }
+
+// Count the samples as given, before gaps and clipping drop any. held is the
+// count of the axes that share the panel, so an inset adds to its tile.
+fn count_points(a: Axes, held: Int) -> Result[Int, String] {
+  let mut total = held
+  for t in a.traces {
+    let n = t.data.x.len().max(t.data.y.len())
+    if n < 1 || n > MAX_POINTS {
+      return Err("series '" + t.data.name + "' has " + n.to_string() + " points; a series holds 1 to 262144 points")
+    }
+    total += n
+    if total > MAX_PANEL_POINTS {
+      return Err("a panel holds at most 2097152 points in total")
+    }
+  }
+  Ok(total)
 }
 
-fn resolved_axes(a: Axes) -> Result[Axes, String] {
-  let mut traces: Array[Trace] = []
+fn count_tile(t: Tile) -> Result[Int, String] {
+  let held = count_points(t.axes, 0)?
+  match t.inset { Some(a) => count_points(a, held), None => Ok(held) }
+}
+
+fn resolved_axes(a: Axes) -> Result[PaperAxes, String] {
+  let mut traces: Array[PaperTrace] = []
   for t in a.traces {
     let s = t.data
     if (s.gaps || s.clip) && t.bounds != "none" {
       return Err("series '" + s.name + "': draw uncertainties with gaps or clipping through plot.scene")
     }
     let y = if t.right { a.right.unwrap_or(a.y) } else { a.y }
-    let data = resolve(s, a.x, y, a.log_x, a.log_y && !t.right)?
-    traces = traces.push(redraw(t, remade(data, paper_label(s.name)?, data.gaps, data.clip)))
+    let left = resolve(s, a.x, y, a.log_x, a.log_y && !t.right)?
+    let d = left.data
+    let data = PaperSeries { name: paper_label(s.name)?, kind: d.kind, x: d.x, y: d.y, x_unit: d.x_unit, y_unit: d.y_unit, edges: d.edges, open: left.paths.is_some(), clip: d.clip, paths: left.paths.unwrap_or([]) }
+    traces = traces.push(PaperTrace { data, bounds: t.bounds, lower: t.lower, upper: t.upper, right: t.right, width: t.width, marker: t.marker, dash: t.dash })
   }
   let right = match a.right { Some(b) => Some(paper_axis(b)?), None => None }
-  Ok(Axes { x: paper_axis(a.x)?, y: paper_axis(a.y)?, right, log_x: a.log_x, log_y: a.log_y, traces, field: a.field })
+  Ok(PaperAxes { x: paper_axis(a.x)?, y: paper_axis(a.y)?, right, log_x: a.log_x, log_y: a.log_y, traces, field: a.field })
 }
 
 pub fn publication(title: String, style: Style, panels: Array[Tile]) -> Result[String, String] {
-  let mut items: Array[Tile] = []
+  let mut items: Array[PaperTile] = []
   for t in panels {
+    let _points = count_tile(t)?
     let inset = match t.inset { Some(a) => Some(resolved_axes(a)?), None => None }
-    items = items.push(Tile { axes: resolved_axes(t.axes)?, inset, label: paper_label(t.label)? })
+    items = items.push(PaperTile { axes: resolved_axes(t.axes)?, inset, label: paper_label(t.label)? })
   }
   Plot.paper(Json.encode(Article { title: paper_label(title)?, style: style, panels: items })?)
 }
@@ -1051,11 +1131,16 @@ fn respan(s: Span, text: String, rise: F64) -> Span {
   Span { text, size: s.size, bold: s.bold, italic: s.italic, rise, ink: s.ink }
 }
 
+fn is_combining(c: Char) -> Bool {
+  let n = c.to_int()
+  (n >= 768 && n < 880) || (n >= 6832 && n < 6912) || (n >= 7616 && n < 7680) || (n >= 8400 && n < 8448) || (n >= 65056 && n < 65072)
+}
+
 fn math_advance(c: Char, pen: MathPen) -> F64 {
   let n = c.to_int()
   let units = if n >= 32 && n < 127 {
     return (if pen.bold { pen.strong } else { pen.regular })[n - 32].to_f64() / 2048.0
-  } else if (n >= 768 && n < 880) || (n >= 8400 && n < 8448) { 0 } else if n >= 11904 || (n >= 8592 && n < 8704) { 2048 } else if n >= 945 && n <= 969 {
+  } else if is_combining(c) { 0 } else if n >= 11904 || (n >= 8592 && n < 8704) { 2048 } else if n >= 945 && n <= 969 {
     [1184, 1178, 1024, 1140, 913, 903, 1139, 1139, 455, 1024, 1024, 1180, 1024, 917, 1139, 1413, 1165, 1139, 1264, 809, 1120, 1328, 1075, 1460, 1599][n - 945]
   } else if "ΓΔΛΣΞ".contains(c.to_string()) { 1300 } else if "ΘΠΦΨΩ∞∑ϖ".contains(c.to_string()) { 1540 } else if "·′ˈ".contains(c.to_string()) { 600 } else { 1160 }
   units.to_f64() * (if pen.bold { 1.07 } else { 1.0 }) / 2048.0
@@ -1127,26 +1212,46 @@ fn math_fraction(top: MathBox, bottom: MathBox, pen: MathPen) -> MathBox {
   MathBox { width: w, up: c.up, down: c.down, spans: c.spans, rules: a.rules.concat(b.rules).push(bar), flat: c.flat }
 }
 
-// A combining mark after every character (lines) or after the middle one.
-fn math_combine(b: MathBox, mark: String, every: Bool) -> MathBox {
-  let mut count = 0
-  for s in b.spans { count += s.span.text.len() }
-  let middle = (count - 1) / 2
+fn math_length(b: MathBox) -> Int {
+  let mut n = 0
+  for s in b.spans { n += s.span.text.len() }
+  n
+}
+
+// A combining mark on every base character (lines) or on the middle one. It
+// follows earlier marks, so nested accents stack without marking marks.
+fn math_combine(b: MathBox, mark: String, every: Bool) -> Result[MathBox, String] {
+  let mut bases = 0
+  for s in b.spans {
+    for c in s.span.text.chars() {
+      if !is_combining(c) { bases += 1 }
+    }
+  }
+  if math_length(b) + (if every { bases } else { 1 }) > MAX_MATH_OUTPUT {
+    return Err("math text: more than 4096 characters with accents")
+  }
+  let middle = (bases - 1) / 2
   let mut at = 0
   let mut spans: Array[MathSpan] = []
   for s in b.spans {
     let mut value = ""
+    let mut pending = false
     for c in s.span.text.chars() {
-      value += c.to_string() + if every || at == middle { mark } else { "" }
-      at += 1
+      if !is_combining(c) {
+        if pending { value += mark }
+        pending = every || at == middle
+        at += 1
+      }
+      value += c.to_string()
     }
+    if pending { value += mark }
     spans = spans.push(MathSpan { x: s.x, width: s.width, span: respan(s.span, value, s.span.rise) })
   }
-  MathBox { width: b.width, up: b.up, down: b.down, spans, rules: b.rules, flat: b.flat }
+  Ok(MathBox { width: b.width, up: b.up, down: b.down, spans, rules: b.rules, flat: b.flat })
 }
 
 // Accents are drawn, so every encoder shows them whatever its font covers.
-fn math_accent(name: String, b: MathBox, pen: MathPen) -> MathBox {
+fn math_accent(name: String, b: MathBox, pen: MathPen) -> Result[MathBox, String] {
   let line = name == "bar" || name == "overline"
   if pen.linear {
     let code = match name { "hat" => 770, "tilde" => 771, "dot" => 775, "ddot" => 776, "vec" => 8407, _ => 773 }
@@ -1187,7 +1292,7 @@ fn math_accent(name: String, b: MathBox, pen: MathPen) -> MathBox {
     }
     height = 0.12
   }
-  MathBox { width: b.width, up: y + height * s, down: b.down, spans: b.spans, rules: b.rules.concat(rules), flat: false }
+  Ok(MathBox { width: b.width, up: y + height * s, down: b.down, spans: b.spans, rules: b.rules.concat(rules), flat: false })
 }
 
 fn math_symbol(name: String) -> Option[String] {
@@ -1318,7 +1423,7 @@ fn math_row(chars: Array[Char], start: Int, group: Bool, pen: MathPen) -> Result
       _ => inner,
     }
     let (part, next) = math_argument(chars, after, name, style)?
-    row = math_join(row, if name.starts_with("math") { part } else { math_accent(name, part, pen) })
+    row = math_join(row, if name.starts_with("math") { part } else { math_accent(name, part, pen)? })
     i = next
   }
   if group {
@@ -1332,6 +1437,9 @@ fn math_layout(value: String, pen: MathPen) -> Result[MathBox, String] {
     return Err("math text: more than 1024 characters")
   }
   let (row, _end) = math_row(value.chars().collect(), 0, false, pen)?
+  if math_length(row) > MAX_MATH_OUTPUT {
+    return Err("math text: more than 4096 characters with accents")
+  }
   Ok(row)
 }
 
@@ -1552,7 +1660,7 @@ pub fn presentation() -> Style { journal_style(160.0, 105.0, 9.0, 1, false) }
 /// Reuse a checked Panel without serializing it or appending units twice.
 pub fn panel_axes(p: Panel) -> Axes {
   let mut traces: Array[Trace] = []
-  for s in p.series { traces = traces.push(trace(Series { name: s.name, kind: s.kind, x: s.x, y: s.y, x_unit: "", y_unit: "", edges: s.edges, gaps: s.gaps, clip: s.clip, paths: s.paths, values: s.values })) }
+  for s in p.series { traces = traces.push(trace(Series { name: s.name, kind: s.kind, x: s.x, y: s.y, x_unit: "", y_unit: "", edges: s.edges, gaps: s.gaps, clip: s.clip })) }
   Axes { x: p.x, y: p.y, traces, log_x: p.log_x, log_y: p.log_y, right: None, field: None }
 }
 fn fmt_fixed(x: F64, digits: Int) -> String {
@@ -1860,20 +1968,24 @@ fn open_bounds(t: Trace, x: Axis, y: Axis, log_x: Bool, log_y: Bool, r: Rect) ->
     if i < n {
       let lo = t.lower[i]
       let hi = t.upper[i]
+      if infinite(lo) || infinite(hi) {
+        return Err("invalid uncertainty interval")
+      }
       if s.x[i].is_nan() || s.y[i].is_nan() || lo.is_nan() || hi.is_nan() {
         if !s.gaps {
           return Err("invalid uncertainty interval")
         }
         open = false
-      } else if !(lo <= s.y[i] && s.y[i] <= hi && lo.is_finite() && hi.is_finite()) || (!s.clip && !(inside(y, lo) && inside(y, hi))) {
+      } else if !(lo <= s.y[i] && s.y[i] <= hi) || (!s.clip && !(inside(y, lo) && inside(y, hi))) {
         return Err("invalid uncertainty interval")
-      } else if (log_x && s.x[i] <= 0.0) || (log_y && hi <= 0.0) {
+      } else if (log_x && s.x[i] <= 0.0) || (log_y && (s.y[i] <= 0.0 || (band && lo <= 0.0))) {
+        // A band edge at or below zero has no position to interpolate from.
         open = false
       } else {
         let u = position(x, s.x[i], log_x)
         if band {
           upper = upper.push(Point { x: u, y: position(y, hi, log_y) })
-          lower = lower.push(Point { x: u, y: position(y, if log_y { lo.max(least(y)).min(hi) } else { lo }, log_y) })
+          lower = lower.push(Point { x: u, y: position(y, lo, log_y) })
         } else if inside(x, s.x[i]) && lo <= most(y) && hi >= least(y) {
           let a = place(Point { x: u, y: position(y, clamp_to(y, lo), log_y) })
           let b = place(Point { x: u, y: position(y, clamp_to(y, hi), log_y) })
@@ -1915,8 +2027,9 @@ fn trace_marks(a: Axes, r: Rect, t: Trace, c: Rgba, pt: F64) -> Result[Array[Mar
     "solid" => [], "dash" => [4.0, 2.0], "dot" => [0.5, 2.0], "dash-dot" => [4.0, 2.0, 0.5, 2.0],
     _ => return Err("invalid dash"),
   }
-  let d = resolve(source, a.x, y, a.log_x, log)?
-  let open = d.paths.is_some()
+  let left = resolve(source, a.x, y, a.log_x, log)?
+  let d = left.data
+  let open = left.paths.is_some()
   let sides = if n > 65536 { 8 } else { 24 }
   let mut upper: Array[Point] = []
   let mut lower: Array[Point] = []
@@ -1958,7 +2071,7 @@ fn trace_marks(a: Axes, r: Rect, t: Trace, c: Rgba, pt: F64) -> Result[Array[Mar
   }
   let mut out: Array[Mark] = []
   let mut lines = [line_pts]
-  if let Some(paths) = d.paths {
+  if let Some(paths) = left.paths {
     lines = []
     for run in paths {
       let mut pts: Array[Point] = []
@@ -1996,11 +2109,6 @@ fn axes_marks(a: Axes, s: Style, r: Rect, show_x: Bool, residual: Bool) -> Resul
   if residual && inside(a.y, 0.0) {
     let y = r.y + r.h * (1.0 - position(a.y, 0.0, false))
     out = out.push(segment(r.x, y, r.x + r.w, y, black()))
-  }
-  let mut total = 0
-  for t in a.traces { total += t.data.x.len() }
-  if total > MAX_PANEL_POINTS {
-    return Err("a panel holds at most 2097152 points in total")
   }
   let mut units: Array[Option[String]] = [None, None, None]
   let mut legend: Array[Mark] = []
@@ -2053,6 +2161,7 @@ fn compose(title: String, style: Style, panels: Array[Tile], residual: Option[Ax
   if !title.is_empty() { marks = marks.concat(label_marks(translate(w / 2.0, pt * 1.4), style.font, pt * 1.2, "middle", title, true, black())?) }
   for i in 0..<panels.len() {
     let panel = panels[i]
+    let _points = count_tile(panel)?
     let a = panel.axes
     let left = (i % cols).to_f64() * cw
     let y = top + (i / cols).to_f64() * ch + 1.6 * pt
@@ -2072,6 +2181,7 @@ fn compose(title: String, style: Style, panels: Array[Tile], residual: Option[Ax
     }
     marks = marks.concat(axes_marks(a, style, r, residual.is_none(), false)?)
     if let Some(b) = residual {
+      let _held = count_points(b, 0)?
       let strip = Rect { y: y + r.h + pt, h: extra - pt, x: r.x, w: r.w }
       marks = marks.concat(axes_marks(b, style, strip, true, true)?)
     }

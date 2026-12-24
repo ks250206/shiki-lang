@@ -50,7 +50,7 @@ fn main() effects { Console } {
 [0, 1, 2, 3, 5]
 ```
 
-`plot.PanelOptions` also has `log_x` and `log_y`. To choose per series, call `series.with_gaps()` or `series.with_clip()`. The results of `plot.trace` and `plot.axes` have the same methods. Infinity is always an `Err`. With `clip` on a log axis, values of 0 or less count as missing. If the series has error bars or a band, draw it with `plot.scene`, because `plot.publication` returns `Err`.
+`plot.PanelOptions` also has `log_x` and `log_y`. To choose per series, call `series.with_gaps()` or `series.with_clip()`. The results of `plot.trace` and `plot.axes` have the same methods. Infinity is always an `Err`, also next to a NaN. With `clip` on a log axis, values of 0 or less count as missing. `plot.publication` accepts error bars and bands, but not together with gaps or clipping. For that combination, use `plot.scene`.
 
 ## Read a figure back
 
