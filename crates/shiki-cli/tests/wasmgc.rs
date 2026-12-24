@@ -449,34 +449,61 @@ fn recursive_tree_and_large_reference_array() {
     );
 }
 
+fn check_pure_standard_library(rel_path: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+    for args in [&[][..], &["--format=json"][..]] {
+        let reference = invoke(&path, "run", "interpreter", args);
+        let gc = invoke(&path, "run", "wasm-gc", args);
+        assert!(!reference.stdout.is_empty(), "{path:?}: {reference:?}");
+        assert_eq!(
+            (gc.status.code(), &gc.stdout, &gc.stderr),
+            (
+                reference.status.code(),
+                &reference.stdout,
+                &reference.stderr
+            ),
+            "{path:?}: {gc:?} vs {reference:?}"
+        );
+    }
+}
+
 /// ADR 0288 + ADR 0290: unmodified programs over the standard library
 /// (including `std.schema`, which exercises `Json.parse_value` and
 /// `Regex.is_match`) print, exit and fail exactly as the default interpreter
 /// across native `wasm:js-string` ON, polyfill fallback, and UTF-8 bridge OFF.
 #[test]
-fn pure_standard_library() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut cases: Vec<_> = ["geometry", "graph", "units", "fsm", "markdown", "schema"]
-        .iter()
-        .map(|m| root.join(format!("tests/wasmgc/std/{m}.shiki")))
-        .collect();
-    cases.push(root.join("../../examples/units.shiki"));
-    for path in cases {
-        for args in [&[][..], &["--format=json"][..]] {
-            let reference = invoke(&path, "run", "interpreter", args);
-            let gc = invoke(&path, "run", "wasm-gc", args);
-            assert!(!reference.stdout.is_empty(), "{path:?}: {reference:?}");
-            assert_eq!(
-                (gc.status.code(), &gc.stdout, &gc.stderr),
-                (
-                    reference.status.code(),
-                    &reference.stdout,
-                    &reference.stderr
-                ),
-                "{path:?}: {gc:?} vs {reference:?}"
-            );
-        }
-    }
+fn pure_standard_library_geometry() {
+    check_pure_standard_library("tests/wasmgc/std/geometry.shiki");
+}
+
+#[test]
+fn pure_standard_library_graph() {
+    check_pure_standard_library("tests/wasmgc/std/graph.shiki");
+}
+
+#[test]
+fn pure_standard_library_units() {
+    check_pure_standard_library("tests/wasmgc/std/units.shiki");
+}
+
+#[test]
+fn pure_standard_library_fsm() {
+    check_pure_standard_library("tests/wasmgc/std/fsm.shiki");
+}
+
+#[test]
+fn pure_standard_library_markdown() {
+    check_pure_standard_library("tests/wasmgc/std/markdown.shiki");
+}
+
+#[test]
+fn pure_standard_library_schema() {
+    check_pure_standard_library("tests/wasmgc/std/schema.shiki");
+}
+
+#[test]
+fn pure_standard_library_examples_units() {
+    check_pure_standard_library("../../examples/units.shiki");
 }
 
 fn invoke_with_env(
