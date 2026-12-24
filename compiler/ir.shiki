@@ -635,6 +635,7 @@ fn compute_intrinsic(op: String) -> Option[(Array[String], String, Bool)] {
     "from_bits" => Some((["Int"], "F64", false)),
     "isqrt" | "ilog2" | "ilog10" | "clz" => Some((["Int"], "Int", false)),
     "abs_diff" | "gcd" | "lcm" | "ushr" | "add" | "sub" | "mul" => Some((["Int", "Int"], "Int", false)),
+    "eq_ignore_case" => Some((["String", "String"], "Bool", false)),
     _ => None,
   }
 }

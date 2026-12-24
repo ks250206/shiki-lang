@@ -86,6 +86,7 @@ fn compressed_sockets_match_the_interpreter() {
     let out = case.compare(&[&echo, &silent], || {});
     for line in [
         "Ok((25890, Some(\"line 2999\")))\n",
+        "Err(\"operation unavailable on a wrapped stream\")\nErr(\"expected an HTTP stream\")\nErr(\"expected an HTTP stream\")\n",
         "Err(\"timeout or cancellation\")\nErr(\"stream closed\")\ntrue\n",
     ] {
         assert!(out.contains(line), "{out}");

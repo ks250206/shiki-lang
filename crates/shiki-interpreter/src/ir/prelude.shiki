@@ -363,7 +363,19 @@ pub fn string_count(s: String, p: String) -> Int { matches(s, p).len() }
 // emitter puts its own number here (`wasmgc.limited`).
 fn text_limit() -> Int { 16777216 }
 
-fn nine_digits(n: Int) -> String { slice(int_to_string(1000000000 + n % 1000000000), 1, 10) }
+fn decimal(n: Int) -> String {
+  let mut rest = n
+  let mut out = ""
+  loop {
+    let d = rest % 10
+    out = slice("0123456789", d, d + 1) + out
+    rest = rest / 10
+    if rest == 0 { break }
+  }
+  out
+}
+
+fn nine_digits(n: Int) -> String { slice(decimal(1000000000 + n % 1000000000), 1, 10) }
 
 // `n + count * grow` in decimal: the size of a failed replacement can pass
 // `Int.MAX`. Limbs of nine digits keep it exact while each input is below 2^56.
@@ -373,11 +385,11 @@ fn replaced_size(n: Int, count: Int, grow: Int) -> String {
   let middle = n / limb + count / limb * (grow % limb) + count % limb * (grow / limb) + low / limb
   let high = count / limb * (grow / limb) + middle / limb
   if high > 0 {
-    int_to_string(high) + nine_digits(middle) + nine_digits(low)
+    decimal(high) + nine_digits(middle) + nine_digits(low)
   } else if middle > 0 {
-    int_to_string(middle) + nine_digits(low)
+    decimal(middle) + nine_digits(low)
   } else {
-    int_to_string(low)
+    decimal(low)
   }
 }
 
@@ -389,8 +401,8 @@ pub fn string_replace(s: String, from: String, to: String) -> WgOr[String] {
   // Divide the room that is left: `at.len() * grow` can overflow.
   let over = if grow > 0 { n > text_limit() || at.len() > (text_limit() - n) / grow } else { n + at.len() * grow > text_limit() }
   if over {
-    let size = if grow > 0 { replaced_size(n, at.len(), grow) } else { int_to_string(n + at.len() * grow) }
-    let limit = int_to_string(text_limit()) + " bytes (" + int_to_string(text_limit() / 1048576) + " MiB)"
+    let size = if grow > 0 { replaced_size(n, at.len(), grow) } else { decimal(n + at.len() * grow) }
+    let limit = decimal(text_limit()) + " bytes (" + decimal(text_limit() / 1048576) + " MiB)"
     return WgFail("SHK-R007 String.replace output is " + size + " bytes, over the limit of " + limit)
   }
   let mut out = ""

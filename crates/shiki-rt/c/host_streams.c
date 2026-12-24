@@ -168,6 +168,8 @@ static int stream_perform(Context *ctx, Frame *f, const Site *s, const char *nam
     Slot args[4] = {{0}, {0}, {0}, {0}}, v = {0};
     for (U i = 0; i < s->n && i < 4; ++i) args[i] = f->slots[s->ids[i]];
     int wrapped = stream_wrapped(args[0]), codec = !strncmp(name, "Compress.", 9);
+    if (wrapped && s->n == 1 && (!strcmp(name, "Http.stream_finish") || !strcmp(name, "Http.stream_abort")))
+        return (int)host_answer(ctx, f, s, v, "expected an HTTP stream");
     // Other operations, such as `Mutex.new`, only carry the handle.
     int stream = codec || !strncmp(name, "Io.", 3) || !strncmp(name, "Fs.", 3) ||
         !strncmp(name, "Tcp.", 4);

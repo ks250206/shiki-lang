@@ -3,6 +3,7 @@ module main
 import std.archive as archive
 import std.compress as compress
 import std.io as io
+import std.web as web
 
 // Compressed streams and archives over TCP (ADR 0382). Arguments: a peer that
 // returns what it receives, and one that never answers.
@@ -42,6 +43,15 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
   println(await lines(args[0], 3000))
   println(await Task.join(lines(args[0], 500), lines(args[0], 700), lines(args[0], 900)))
   println(await packed(args[0]))
+
+  // Wrapped TCP streams reject unwrapped-only TCP and HTTP stream operations.
+  let s = await Tcp.connect(args[0])?
+  let r = await compress.gzip_reader(s, 64)?
+  println(await Tcp.read_exact(r, 4))
+  println(await web.finish_upload(r))
+  println(await web.abort_stream(r))
+  await Io.close(r)?
+  await Io.close(s)?
 
   // An answer that never comes, and a task that stops waiting for it.
   let s = await Tcp.connect(args[1])?

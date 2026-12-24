@@ -992,17 +992,26 @@ pub fn string_splitn(s: String, n: Int, sep: String) -> WgOr[Array[String]] {
 
 pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[String] {
   if n < 0 { return count_error("replacen") }
-  let mut out = ""
-  let mut end = 0
-  let mut left = n
-  for i in matches(s, from) {
-    if left == 0 { break }
-    out = out + slice(s, end, i) + to
-    end = i + from.byte_len()
-    left -= 1
+  let at = matches(s, from)
+  let count = if at.len() < n { at.len() } else { n }
+  let len = s.byte_len()
+  let m = from.byte_len()
+  let grow = to.byte_len() - m
+  // Divide the room that is left: `count * grow` can overflow.
+  let over = if grow > 0 { len > text_limit() || count > (text_limit() - len) / grow } else { len + count * grow > text_limit() }
+  if over {
+    let size = if grow > 0 { replaced_size(len, count, grow) } else { decimal(len + count * grow) }
+    let limit = decimal(text_limit()) + " bytes (" + decimal(text_limit() / 1048576) + " MiB)"
+    return WgFail("SHK-R007 String.replacen output is " + size + " bytes, over the limit of " + limit)
   }
-  out = out + slice(s, end, s.byte_len())
-  if out.byte_len() > 1048576 { WgFail("SHK-R007 invalid string count or output exceeds 1 MiB") } else { WgOk(out) }
+  let mut out = ""
+  let mut last = 0
+  for k in 0..<count {
+    let i = at[k]
+    out = out + slice(s, last, i) + to
+    last = i + m
+  }
+  WgOk(out + slice(s, last, len))
 }
 
 fn relative_path(s: String) -> Bool {

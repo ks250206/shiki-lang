@@ -955,6 +955,143 @@ fn text_mapping_limits() {
     }
 }
 
+/// `String.replacen` enforces the 16 MiB native/interpreter limit and 1 MiB
+/// Wasm limit before allocating, respecting the requested match count.
+#[test]
+fn replacen_respects_count_and_target_limits() {
+    const MIB: usize = 1 << 20;
+    let cli = Cli::new();
+    let over = |size: u64, limit: usize| {
+        format!(
+            "String.replacen output is {size} bytes, over the limit of {limit} bytes ({} MiB)",
+            limit >> 20
+        )
+    };
+    let program = |mib: usize, call: &str| {
+        cli.source(&format!(
+            r#"fn main() effects {{ Console }} {{
+  let mb = "0123456789abcdef".repeat(65536)
+  let mut text = ""
+  for _ in 0..<{mib} {{ text = text + mb }}
+  println("before")
+  println({call}.byte_len())
+}}
+"#
+        ));
+    };
+    for target in ["interpreter", "native"] {
+        for (mib, call, expected) in [
+            (2, r#"text.replacen("0", "1", 5)"#, 2 * MIB),
+            (16, r#"text.replacen("0", "1", 5)"#, 16 * MIB),
+            (16, r#"text.replacen("0", "00", 0)"#, 16 * MIB),
+        ] {
+            program(mib, call);
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            assert_eq!(
+                text(out),
+                format!("before\n{expected}\n"),
+                "{target}: {call}"
+            );
+        }
+        program(16, r#"text.replacen("0", "00", 1)"#);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}: replacen +1");
+        assert_eq!(text_of(&out.stdout), "before\n", "{target}: replacen +1");
+        assert!(
+            error.contains("SHK-R007") && error.contains(&over((16 * MIB + 1) as u64, 16 * MIB)),
+            "{target}: {error}"
+        );
+        // Pre-allocation check rejects huge expansions (> 32-bit) without OOM.
+        cli.source(
+            r#"fn main() effects { Console } {
+  let s = "a".repeat(65536)
+  println("before")
+  println(s.replacen("a", s, 65536).byte_len())
+}
+"#,
+        );
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}: huge replacen");
+        assert_eq!(text_of(&out.stdout), "before\n", "{target}: huge replacen");
+        assert!(
+            error.contains("SHK-R007") && error.contains(&over(1u64 << 32, 16 * MIB)),
+            "{target}: {error}"
+        );
+    }
+    for target in targets() {
+        if !target.starts_with("wasm") && target != "wasip2" {
+            continue;
+        }
+        program(1, r#"text.replacen("0", "1", 5)"#);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), format!("before\n{MIB}\n"), "{target}");
+        program(1, r#"text.replacen("0", "00", 1)"#);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}: wasm replacen +1");
+        assert_eq!(text_of(&out.stdout), "before\n", "{target}");
+        assert!(
+            error.contains("SHK-R007") && error.contains(&over((MIB + 1) as u64, MIB)),
+            "{target}: {error}"
+        );
+    }
+}
+
+/// `String.eq_ignore_case` matches interpreter semantics on strings larger
+/// than 1 MiB without returning a false positive or leaving a stale diagnostic.
+#[test]
+fn eq_ignore_case_handles_oversized_strings_without_stale_diagnostics() {
+    let cli = Cli::new();
+    cli.source(
+        r#"fn main() effects { Console } {
+  let half_a = "a".repeat(600000)
+  let half_b = "b".repeat(600000)
+  let half_u = "A".repeat(600000)
+  let a = half_a + half_a
+  let b = half_b + half_b
+  let u = half_u + half_u
+  println(a.eq_ignore_case(b))
+  println(a.eq_ignore_case(u))
+  println(("é" + a).eq_ignore_case("é" + b))
+  println(("É" + a).eq_ignore_case("é" + u))
+  println((a + "İ").eq_ignore_case(u + "i\u{0307}"))
+  println((a + "İ").eq_ignore_case(u + "i"))
+  println((a + " ΟΔΥΣΣΕΥΣ").eq_ignore_case(u + " οδυσσευς"))
+  println((a + "\u{212A}").eq_ignore_case(u + "k"))
+}
+"#,
+    );
+    let expected = "false\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\n";
+    for target in targets() {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), expected, "{target}");
+    }
+    // Verify no stale diagnostic is recorded when comparing oversized strings.
+    cli.source(
+        r#"fn main() effects { Console } {
+  let half_a = "a".repeat(600000)
+  let half_b = "b".repeat(600000)
+  let a = half_a + half_a
+  let b = half_b + half_b
+  println(a.eq_ignore_case(b))
+  panic("clean")
+}
+"#,
+    );
+    for target in targets() {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}");
+        assert_eq!(text_of(&out.stdout), "false\n", "{target}");
+        assert!(
+            error.contains("clean") && !error.contains("SHK-R007") && !error.contains("to_lower"),
+            "{target}: {error}"
+        );
+    }
+}
+
 /// An unused conversion over the limit fails too, and a failed replacement
 /// reports a size of more than 32 bits, at the same position on every target.
 #[test]

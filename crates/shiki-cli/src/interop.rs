@@ -341,7 +341,6 @@ pub fn contract(
     json: bool,
 ) -> Fallible<ExitCode> {
     use crate::backend::{emit_snapshot, source_emitter};
-    use shiki_compiler::compiler_host::PRELUDE;
     let path = output.map_or_else(|| input.with_extension("component.wasm"), Into::into);
     if path == input {
         return Err(error("refusing to overwrite source"));
@@ -368,7 +367,10 @@ pub fn contract(
     };
     let hex = emit(
         "emit-component",
-        &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+        &format!(
+            "{layout}\0{}\0{snapshot}",
+            shiki_interpreter::ir::prelude::wasm_source()
+        ),
     )?;
     let report = match contract.publish(path, &hex, json) {
         Ok(report) => report,

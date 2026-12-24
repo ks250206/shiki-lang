@@ -177,9 +177,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       print(component.outline(checked, parts[0].split(" ")))
     } else {
       let mut result = component.generate(checked, parts[0])
+      let component_prelude = wasmgc.limited_prelude(parts[1] + "\n" + lower.FORMAT_PRELUDE)
       if let Err(d) = result {
         if cli.needs_prelude(d) && !cli.needs_enum_sets(d) {
-          result = match check.check_package(sources.push(("<prelude>", wasmgc.limited_prelude(parts[1] + "\n" + lower.FORMAT_PRELUDE)))) {
+          result = match check.check_package(sources.push(("<prelude>", component_prelude))) {
             Ok(c) => component.generate(c, parts[0]),
             Err(e) => Err(e),
           }
@@ -187,7 +188,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       }
       if let Err(d) = result {
         if cli.needs_enum_sets(d) {
-          result = match check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE + "\n" + lower.ENUM_SET_PRELUDE))) {
+          result = match check.check_package(sources.push(("<prelude>", component_prelude + "\n" + lower.ENUM_SET_PRELUDE))) {
             Ok(c) => component.generate(c, parts[0]),
             Err(e) => Err(e),
           }
@@ -263,12 +264,16 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       sources = sources.push((name, await Fs.read_text(path)?))
     }
     let wasi = stage.ends_with("-wasi")
+    let wasm = wasi || stage == "emit-wasmgc"
     let select = fn(all: Array[(String, String)]) { if wasi { wasmgc.wasi_selected(all, chosen) } else { lower.selected_sources(all, chosen) } }
     let mut result = select(sources)
     if let Err(d) = result {
       if wasi {
         if cli.needs_wasm_prelude(d) { result = select(sources.push(cli.wasm_library((await cli.full_prelude()?, ""), sources, wasi, true))) }
-      } else if cli.needs_prelude(d) { result = select(sources.push(("<prelude>", await cli.full_prelude()?))) }
+      } else if cli.needs_prelude(d) {
+        let prelude = await cli.full_prelude()?
+        result = select(sources.push(("<prelude>", if wasm { wasmgc.limited_prelude(prelude) } else { prelude })))
+      }
     }
     match result {
       Ok(p) => print(if stage.starts_with("lower") { dump.core(p) } else { wasmgc.describe_core(p, wasi) }),

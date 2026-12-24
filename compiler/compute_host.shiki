@@ -35,6 +35,7 @@ pub fn entry(name: String, wasi: Bool) -> Option[(String, String)] {
     "str" if ["upper", "lower"].contains(member) => Some(("unicode", member)),
     "compute" if extra.contains(member) => Some(("math", member)),
     "compute" if ["isqrt", "ilog2", "ilog10", "abs_diff", "gcd", "lcm"].contains(member) => Some(("integer", member)),
+    "compute" if member == "eq_ignore_case" => Some(("unicode", member)),
     _ => None,
   }
 }
@@ -795,6 +796,79 @@ fn lower(s: String) -> String {
     pass += 1
   }
   out
+}
+fn eq_ignore_case(a: String, b: String) -> Bool {
+  let na = a.byte_len()
+  let nb = b.byte_len()
+  if na == nb {
+    let mut i = 0
+    let mut ascii_only = true
+    while i < na {
+      let ca = byte(a, i)
+      let cb = byte(b, i)
+      if ca > 127 || cb > 127 {
+        ascii_only = false
+        break
+      }
+      let la = if letter(ca, 65) { ca | 32 } else { ca }
+      let lb = if letter(cb, 65) { cb | 32 } else { cb }
+      if la != lb { return false }
+      i += 1
+    }
+    if ascii_only { return true }
+  } else if all_ascii(a) && all_ascii(b) {
+    return false
+  }
+  let simple = table_lower()
+  let mut ia = 0
+  let mut ib = 0
+  let mut pa = 0
+  let mut pb = 0
+  while true {
+    let mut ca = -1
+    if pa != 0 {
+      ca = pa
+      pa = 0
+    } else if ia < na {
+      let c = scalar(a, ia)
+      if c == 304 {
+        ca = 105
+        pa = 775
+      } else if c == 931 {
+        ca = if final_sigma(a, ia) { 962 } else { 963 }
+      } else if letter(c, 65) {
+        ca = c + 32
+      } else if c < 128 {
+        ca = c
+      } else {
+        ca = mapped(simple, c)
+      }
+      ia += width(byte(a, ia))
+    }
+    let mut cb = -1
+    if pb != 0 {
+      cb = pb
+      pb = 0
+    } else if ib < nb {
+      let c = scalar(b, ib)
+      if c == 304 {
+        cb = 105
+        pb = 775
+      } else if c == 931 {
+        cb = if final_sigma(b, ib) { 962 } else { 963 }
+      } else if letter(c, 65) {
+        cb = c + 32
+      } else if c < 128 {
+        cb = c
+      } else {
+        cb = mapped(simple, c)
+      }
+      ib += width(byte(b, ib))
+    }
+    if ca != cb { return false }
+    if ca < 0 { return true }
+  }
+  true
 }
 """
 

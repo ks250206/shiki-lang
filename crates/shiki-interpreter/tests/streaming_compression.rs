@@ -30,8 +30,7 @@ fn run(base: &Path, mut policy: Value, source: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-const IMPORTS: &str =
-    "import std.archive as archive\nimport std.compress as compress\nimport std.io as io\n";
+const IMPORTS: &str = "import std.archive as archive\nimport std.compress as compress\nimport std.io as io\nimport std.web as web\n";
 
 fn body(effects: &str, body: &str) -> String {
     format!(
@@ -226,4 +225,38 @@ fn a_socket_carries_compressed_data_both_ways() {
         "Ok([\"one\", \"two\", \"one\", \"two\"])\nErr(\"compressed stream closed before finish\")\nOk(())\n"
     );
     assert_eq!(peer.join().unwrap(), (b"one\ntwo\n".to_vec(), true));
+}
+
+#[test]
+fn a_compressed_socket_rejects_tcp_read_exact_and_http_stream_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let peer = std::thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+    });
+    let out = run(
+        dir.path(),
+        json!({"network": [at], "clock": true}),
+        &body(
+            "Async, Clock, Console, Network",
+            &format!(
+                "  let s = await Tcp.connect(\"{at}\")?
+  let r = await compress.gzip_reader(s, 64)?
+  println(await Tcp.read_exact(r, 4))
+  println(await web.finish_upload(r))
+  println(await web.abort_stream(r))
+  await Io.close(r)?
+  await Io.close(s)?"
+            ),
+        ),
+    );
+    assert_eq!(
+        out,
+        "Err(\"operation unavailable on a wrapped stream\")\n\
+         Err(\"expected an HTTP stream\")\n\
+         Err(\"expected an HTTP stream\")\n\
+         Ok(())\n"
+    );
+    peer.join().unwrap();
 }

@@ -144,7 +144,7 @@ Stage 2 の生成コードが調べないのは以前からの差で、この AD
 | 操作 | インタプリタ・Native・JavaScript（WebGPU を含む） | Wasm（wasm-gc とその WebGPU、WASI） |
 | --- | ---: | ---: |
 | `replace` | 16 MiB | 1 MiB |
-| `replacen` | 16 MiB | 対象外（Core にない） |
+| `replacen` | 16 MiB | 1 MiB |
 | `to_upper`、`to_lower` | 16 MiB | 1 MiB |
 | `repeat`、`pad_start`、`pad_end` | 1 MiB（変更なし） | 1 MiB（変更なし） |
 | `format` | インタプリタだけ 1 MiB。Stage 2 の生成コードは調べない（変更なし） | 調べない（変更なし） |
@@ -154,7 +154,7 @@ Stage 2 の生成コードが調べないのは以前からの差で、この AD
 - 診断は操作の名前と両方の大きさを示し、どのターゲットでも同じ文言にする：`String.replace output is 17825792 bytes, over the limit of 16777216 bytes (16 MiB)`。大きさは打ち切った位置ではなく、作るはずだった結果全体のものである。積は 32 ビット、倍精度の 53 ビット、`Int.MAX` を超えることがあるので、インタプリタは `u128`、JavaScript は `BigInt`、prelude は 9 桁ずつの整数で計算し、常に正確な値を示す。prelude は掛ける前に割り算で上限と比べるので、`SHK-R001` にはならない。`repeat` などの文言は変えない。
 - 上限は prelude の `text_limit` に 1 か所で書く。Wasm の生成（`wasmgc.limited`、ホストでは `prelude::wasm_source`）は、同じ長さの別の値に置き換えるので、prelude の中の位置は変わらない。
 - Wasm の生成は、検査の前に必ずこの置き換えをする。数値の配列や `Complex` を使うプログラムのために最初から加える prelude、WebGPU、コンポーネントの prelude も同じである。
-- Core の大小文字変換は、Native では C ランタイム、JavaScript（WebGPU を含む）では `mapCase`、WasmGC ではホスト（[ADR 0288](0288-wasmgc-pure-standard-library.md) の `math` 34・35）が調べる。WASI の Core は大小文字変換に対応せず `SHK-B001` で拒否する。同梱のランナーで動かすときは、インタプリタと同じ検査が 1 MiB で働く。C ランタイムは上限を超えたら書き込みをやめて長さだけを数えるので、大きな入力でもメモリ不足にならない。
+- Core の大小文字変換は、Native では C ランタイム、JavaScript（WebGPU を含む）では `mapCase`、Stage 2 の Wasm（wasm-gc・wasm・wasip2）では `compute_host.shiki` と `lower.shiki` の `wasm_case`（Stage 0 WasmGC ではホスト [ADR 0288](0288-wasmgc-pure-standard-library.md) の `math` 34・35）が調べる。いずれも上限を超えたら割り当てずに長さだけを数えて `SHK-R007` を返すので、大きな入力でもメモリ不足にならない。`eq_ignore_case` は出力文字列を割り当てずスカラー単位で比較する。
 - `str.upper` と `str.lower` は、確保だけの命令ではなく意味のあるトラップを持つ命令に分類する。結果を使わなくても、最適化で消えない。
 - JavaScript の Core は、prelude が文字列を 1 バイト読むたびに全体を UTF-8 に変換していたので、1.1 MB の `replace` が終わらなかった。最後に読んだ長い文字列（256 文字以上）のバイト列を 1 つ保持し、この例は約 1 秒で終わる。一致が多い置換は、一致ごとに長さを数え直し、位置の配列を複製するので、JavaScript では今も二乗の時間になる。
 

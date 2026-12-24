@@ -236,6 +236,8 @@ int main(void) {
     number(1, 1);
     number(2, 1);
     err("Fs.read_at", 3, "operation unavailable on a wrapped stream");
+    err("Http.stream_finish", 1, "expected an HTTP stream");
+    err("Http.stream_abort", 1, "expected an HTTP stream");
 
     // Cancellation inside a nested stream stops the program without a value.
     cancel_after = 2;

@@ -112,6 +112,7 @@ pub fn intrinsic_compute_atanh(x: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_exp2(x: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_log(x: F64, y: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_fma(x: F64, y: F64, z: F64) -> F64 { 0.0 }
+pub fn intrinsic_compute_eq_ignore_case(a: String, b: String) -> Bool { false }
 // The carrier of a fixed-width value from its two's-complement words, and
 // back. The high word of a type of at most 64 bits repeats the sign.
 pub fn intrinsic_fixed_join[T](high: Int, low: Int, witness: T) -> T { witness }
@@ -412,7 +413,7 @@ pub fn string_rsplit(s: String, sep: String) -> Array[String] {
   out
 }
 
-pub fn string_eq_ignore_case(a: String, b: String) -> Bool { intrinsic_str_lower(a) == intrinsic_str_lower(b) }
+pub fn string_eq_ignore_case(a: String, b: String) -> Bool { intrinsic_compute_eq_ignore_case(a, b) }
 
 // Pad with whole copies of `pattern` and one cut copy, counted in scalars.
 pub fn string_pad_start_text(s: String, width: Int, pattern: String) -> WgOr[String] {

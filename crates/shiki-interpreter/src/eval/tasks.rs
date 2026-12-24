@@ -324,7 +324,8 @@ impl Vm<'_> {
                 {
                     crate::host::outcome(self.policy.call(&self.control, &op, &args, None), t.span)?
                 } else if let Some(op) = crate::sync_api::tcp_operation(&callee.text) {
-                    crate::host::outcome(self.policy.call(&self.control, op, &args, None), t.span)?
+                    let result = self.host_operation(op, &args);
+                    crate::host::outcome(result, t.span)?
                 } else if crate::sync_api::stub(&callee.text) {
                     let result = self.host_operation(&callee.text, &args);
                     crate::host::outcome(result, t.span)?
