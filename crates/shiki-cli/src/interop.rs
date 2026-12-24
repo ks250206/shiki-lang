@@ -294,10 +294,23 @@ pub fn component(
     if path == input {
         return Err(error("refusing to overwrite source"));
     }
+    // Stage 2 does not know the host operations of std.text. In the provider
+    // form, only a library that normalizes reaches a provider (ADR 0385).
+    let mut sources = sources.to_vec();
+    let text = sources.iter().position(|(key, _)| key == "std.text");
+    if let Some(index) = text {
+        use shiki_compiler::compiler_host::provider_source;
+        sources[index].1 = provider_source("std.text").unwrap().into();
+        for name in ["std.octets", "std.wire"] {
+            if !sources.iter().any(|(key, _)| key == name) {
+                sources.push((name.into(), provider_source(name).unwrap().into()));
+            }
+        }
+    }
     // Preserve the loader's qualified names, including implicit modules,
     // and the original text before host-only source transformations.
     let mut fields = Vec::new();
-    for (key, source) in sources {
+    for (key, source) in &sources {
         if source.contains('\0') {
             return Err(error("invalid library source"));
         }
@@ -306,10 +319,15 @@ pub fn component(
     }
     let snapshot = fields.join("\0");
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
-    let report = emit_component(&snapshot, target, path, json).inspect_err(|d| {
+    let report = emit_component(&snapshot, target, path, json).map_err(|mut d| {
         if d.code == "SHK-B001" {
-            crate::pipeline::unsupported("build", target, d);
+            crate::pipeline::unsupported("build", target, &d);
         }
+        // The caller has the other form of this module.
+        if text == Some(d.span.file) {
+            d.span = Span::default();
+        }
+        d
     })?;
     crate::pipeline::enter_direct("build", target);
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;

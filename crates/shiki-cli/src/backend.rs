@@ -695,6 +695,7 @@ fn wasi_snapshot(
                 | "std.nn"
                 | "std.science"
                 | "std.hash"
+                | "std.text"
                 | "std.time"
         );
         let facade = if providers || portable {

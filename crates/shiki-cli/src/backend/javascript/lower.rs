@@ -3840,6 +3840,11 @@ impl Lower<'_> {
                             self.bytes = true;
                             format!("byteMethod({}, {a}, {pos})", quote(name))
                         }
+                        // The host operations of std.text (ADR 0385).
+                        "Bytes.normalize" | "Bytes.is_normalized" => {
+                            self.bytes = true;
+                            format!("normalizeText({}, [{a}], {pos})", quote(name))
+                        }
                         "Bytes.f32_to_be" | "Bytes.f32_to_le" | "Bytes.f32_from_be"
                         | "Bytes.f32_from_le" | "Bytes.f64_to_be" | "Bytes.f64_to_le"
                         | "Bytes.f64_from_be" | "Bytes.f64_from_le" => {

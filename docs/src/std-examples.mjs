@@ -1269,6 +1269,17 @@ fn main() effects { Console } {
       output: `hello_world\nshiki-language-2026\nOk(3)`,
       runnable: true,
     },
+    {
+      title: '全角・半角の違いを無視する検索キー',
+      code: `import std.text
+
+fn main() effects { Console } {
+  println(text.nfkc("ＡＢＣ１２３ ｶﾞｽ"))
+  println(text.is_nfc("か\\u{3099}"))
+}`,
+      output: `Ok("ABC123 ガス")\nfalse`,
+      runnable: true,
+    },
   ],
   uncertain: [
     {

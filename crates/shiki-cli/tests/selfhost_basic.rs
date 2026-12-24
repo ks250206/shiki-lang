@@ -4,6 +4,8 @@
 //! report the same message at the same position. The bundled interpreter that
 //! `auto` can fall back to never counts: each build asserts its route.
 #![cfg(not(target_family = "wasm"))]
+#[path = "support/normalization.rs"]
+mod normalization;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
@@ -47,6 +49,7 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "compress",
     "dispatch",
     "priorities",
+    "normalization",
 ];
 
 /// Programs whose first argument selects a case. Every case stops.
@@ -126,6 +129,68 @@ fn programs_match_the_interpreter() {
         let exe = build(dir, name);
         same(name, &run(Command::new(exe).current_dir(dir)), &expected);
     }
+}
+
+/// Every row of the official conformance test, in chunks that print the number
+/// of wrong results (ADR 0385). The interpreter and native code share the
+/// tables, so there is no version to allow for.
+#[test]
+fn normalization_passes_the_official_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("rows.shiki"),
+        normalization::program(&normalization::rows()),
+    )
+    .unwrap();
+    let expected = interpreter(dir, "rows", &[]);
+    assert_eq!(text(&expected.stderr), "");
+    assert_eq!(text(&expected.stdout), "0\n");
+    let exe = build(dir, "rows");
+    same("rows", &run(Command::new(exe).current_dir(dir)), &expected);
+}
+
+/// Stage 2 writes the JavaScript of a package itself, and the provider call
+/// reaches the engine's `normalize` (ADR 0385).
+#[test]
+fn normalization_in_direct_javascript_matches_the_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let fixture = include_str!("fixtures/native_basic/normalization.shiki");
+    fs::write(dir.join("forms.shiki"), fixture).unwrap();
+    let expected = interpreter(dir, "forms", &[]);
+    let o = run(Command::new(compiler()).current_dir(dir).args([
+        "build",
+        "forms.shiki",
+        "--target",
+        "js",
+        "-o",
+        "forms.mjs",
+    ]));
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let node = run(Command::new("node").current_dir(dir).arg("forms.mjs"));
+    same("forms", &node, &expected);
+}
+
+/// The tables belong to a domain of their own in the archive.
+#[test]
+fn only_a_program_that_normalizes_links_the_tables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let linked = |name: &str, body: &str| {
+        let source = format!(
+            "import std.text\nimport std.bytes\nfn main() effects {{ Console }} {{ println({body}) }}\n"
+        );
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+        let binary = fs::read(build(dir, name)).unwrap();
+        let symbol = b"unicode_normalization";
+        binary.windows(symbol.len()).any(|w| w == symbol)
+    };
+    assert!(linked("used", r#"text.nfc("a").unwrap()"#));
+    assert!(!linked(
+        "other",
+        r#"bytes.base64([1]).unwrap() + text.to_snake_case("aB")"#
+    ));
 }
 
 #[test]

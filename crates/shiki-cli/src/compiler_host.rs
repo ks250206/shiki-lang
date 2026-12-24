@@ -522,6 +522,14 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 )
             })
         }
+        "std.text" => patched!(
+            "import std.octets\nimport std.wire\n",
+            &[
+                ("Bytes.normalize(", "native_normalize("),
+                ("Bytes.is_normalized(", "native_is_normalized("),
+            ],
+            include_str!("providers/text.shiki"),
+        ),
         "std.time" => patched!(SCIENCE, &[("Calendar.", "science.calendar_")], ""),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
@@ -623,6 +631,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     .unwrap_or_default()
                     .into(),
             ]
+        }
+        // Every target of Stage 2 takes the provider form of std.text. Its
+        // checker does not know the host operations of the other form, and
+        // a program that does not normalize reaches neither (ADR 0385).
+        "Fs.read_text" if arg(0)? == "\0std:std.text" => {
+            vec![provider_source("std.text").unwrap().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
             shiki_interpreter::standard_module(&arg(0)?[5..])

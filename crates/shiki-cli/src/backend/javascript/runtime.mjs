@@ -969,6 +969,45 @@ function byteArrayView(bytes) {
     has(target, key) { return index(key) || Reflect.has(target, key); },
   });
 }
+// Unicode normalization of std.text (ADR 0385). The tables are those of the
+// engine, whose Unicode version can differ from the other targets. One scalar
+// grows to at most 18, so the input limit also bounds the text built here.
+const NORMAL_FORMS = ["NFC", "NFD", "NFKC", "NFKD"];
+const ASCII_TEXT = /^[\0-\x7f]*$/;
+function isNormalized(s, form) { return ASCII_TEXT.test(s) || s.normalize(form) === s; }
+function normalized(s, form) {
+  const limit = 1048576;
+  const exceeds = x => x.length > limit || x.length > limit / 3 && new TextEncoder().encode(x).length > limit;
+  if (exceeds(s)) return null;
+  if (ASCII_TEXT.test(s)) return s;
+  const text = s.normalize(form);
+  return exceeds(text) ? null : text;
+}
+// The provider call of std.wire: fields with a little-endian u32 length, then
+// a reply with a status byte. JavaScript has only the unicode domain.
+function exchangePacket(input) {
+  const view = new DataView(input.buffer, input.byteOffset, input.length);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let at = 0;
+  const field = () => {
+    const start = at + 4;
+    at = start + view.getUint32(at, true);
+    return decoder.decode(input.subarray(start, at));
+  };
+  const domain = field();
+  if (domain !== "unicode") throw new Error("unsupported provider " + domain);
+  const op = field(), form = field(), s = field();
+  if (NORMAL_FORMS.includes(form)) {
+    if (op === "is_normalized") return Uint8Array.of(0, isNormalized(s, form) ? 1 : 0);
+    const text = op === "normalize" ? normalized(s, form) : null;
+    if (text !== null) {
+      const data = new TextEncoder().encode(text), reply = new Uint8Array(data.length + 1);
+      reply.set(data, 1);
+      return reply;
+    }
+  }
+  return Uint8Array.of(1);
+}
 // ADR 0342. A builder owns the suffix after the last published prefix.
 // A saved prefix can be extended independently of its descendants.
 function denseBytes(op, [a, b, c], span) {
@@ -1023,6 +1062,7 @@ function denseBytes(op, [a, b, c], span) {
     case "dense.text": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
     case "dense.array": return byteArrayView(a);
     case "dense.pack": return Uint8Array.from(a, Number);
+    case "dense.exchange": return exchangePacket(a);
     default: throw new Error("unsupported byte operation " + op);
   }
 }

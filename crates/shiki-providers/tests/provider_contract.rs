@@ -6,7 +6,7 @@ use shiki_providers::{
     shiki_provider_v1_binary, shiki_provider_v1_calendar, shiki_provider_v1_compress,
     shiki_provider_v1_crypto, shiki_provider_v1_exact, shiki_provider_v1_formats,
     shiki_provider_v1_free, shiki_provider_v1_pattern, shiki_provider_v1_raster,
-    shiki_provider_v1_science,
+    shiki_provider_v1_science, shiki_provider_v1_unicode,
 };
 use std::{ptr, slice};
 
@@ -685,4 +685,48 @@ fn freed_and_empty_descriptors_are_safe() {
     unsafe { shiki_provider_v1_free(&mut empty) };
     assert!(empty.data.is_null() && empty.len == 0);
     unsafe { shiki_provider_v1_free(ptr::null_mut()) };
+}
+
+/// ADR 0385. The form, the text and one status for every failure.
+#[test]
+fn unicode_normalization() {
+    let unicode = shiki_provider_v1_unicode;
+    for (form, expected) in [
+        ("NFC", "が\u{FDFA}"),
+        ("NFD", "か\u{3099}\u{FDFA}"),
+        ("NFKC", "が\u{635}\u{644}\u{649}"),
+        ("NFKD", "か\u{3099}\u{635}\u{644}\u{649}"),
+    ] {
+        let source = "か\u{3099}\u{FDFA}".as_bytes();
+        let result = ok(unicode, &[b"normalize", form.as_bytes(), source]);
+        assert!(
+            str::from_utf8(&result).unwrap().starts_with(expected),
+            "{form}"
+        );
+        let normal = ok(unicode, &[b"is_normalized", form.as_bytes(), &result]);
+        assert_eq!(normal, [1], "{form}");
+        let normal = ok(unicode, &[b"is_normalized", form.as_bytes(), source]);
+        assert_eq!(normal, [u8::from(form == "NFD")], "{form}");
+        assert!(ok(unicode, &[b"normalize", form.as_bytes(), b""]).is_empty());
+        assert_eq!(ok(unicode, &[b"is_normalized", form.as_bytes(), b""]), [1]);
+
+        let mut full = vec![b'a'; 1 << 20];
+        let args: &[&[u8]] = &[b"normalize", form.as_bytes(), &full];
+        assert_eq!(ok(unicode, args).len(), 1 << 20);
+        full.push(b'a');
+        err(unicode, &[b"normalize", form.as_bytes(), &full]);
+        // A check has no limit, since its result has one byte.
+        assert_eq!(
+            ok(unicode, &[b"is_normalized", form.as_bytes(), &full]),
+            [1]
+        );
+    }
+    let long = "\u{FDFA}".repeat(31776);
+    err(unicode, &[b"normalize", b"NFKD", long.as_bytes()]);
+    ok(unicode, &[b"normalize", b"NFD", long.as_bytes()]);
+
+    err(unicode, &[b"normalize", b"nfc", b"a"]);
+    err(unicode, &[b"normalize", b"NFC", b"\xff"]);
+    err(unicode, &[b"normalize", b"NFC"]);
+    err(unicode, &[b"casefold", b"NFC", b"a"]);
 }

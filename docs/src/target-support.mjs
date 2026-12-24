@@ -209,6 +209,15 @@ const MODULE_OVERRIDES = {
   webformat: purePortable({
     interpreter: full('完全対応（Shiki 実装。`WebFormat.*` は暗黙に import）', 'Full support (Shiki implementation; `WebFormat.*` imports it implicitly)'),
   }),
+  // Only the eight normalization functions need a provider (ADR 0385).
+  text: purePortable({
+    interpreter: full('完全対応（正規化の表は Unicode 18.0.0）', 'Full support (normalization uses Unicode 18.0.0 tables)'),
+    native: full('完全対応（正規化は同梱の unicode プロバイダ・Unicode 18.0.0）', 'Full support (normalization uses the bundled unicode provider, Unicode 18.0.0)'),
+    wasm: full('完全対応（正規化を呼ぶ場合だけプロバイダを同梱・Unicode 18.0.0）', 'Full support (bundles the provider only for programs that normalize; Unicode 18.0.0)'),
+    js: full('完全対応（正規化は実行環境の Unicode の版に従い、新しい文字の結果が異なる場合あり）', 'Full support (normalization follows the Unicode version of the JS runtime, so newer characters can differ)'),
+    playground: full('完全対応（正規化の表は Unicode 18.0.0）', 'Full support (normalization uses Unicode 18.0.0 tables)'),
+    browser: partial('一部対応（ホスト呼び出しのない Core と WIT 境界型。正規化は非対応）', 'Partial (freestanding Core and WIT boundary types; no normalization)'),
+  }),
   // Ident is std.ident, Shiki with no Cargo feature; uuid_name hashes with Digest.
   ident: purePortable({
     interpreter: full('完全対応（Shiki 実装。`Ident.*` は暗黙に import）', 'Full support (Shiki implementation; `Ident.*` imports it implicitly)'),

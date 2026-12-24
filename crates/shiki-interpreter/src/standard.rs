@@ -27,6 +27,7 @@ mod sciformat;
 mod serde;
 mod sparse;
 mod tiff;
+mod unicode;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use binary::TextEncoding;
@@ -103,6 +104,8 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "SciFormat" => "sciformat",
         "Digest" => "digest",
         "Bytes" if bytetext::member(member) => "bytetext",
+        // The host operations of `std.text` (ADR 0385).
+        "Bytes" if unicode::member(member) => "unicode",
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Compress" => "compress",
         "Regex" => "pattern",
@@ -364,6 +367,8 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         | "Regex.replace_all"
         | "Regex.replace_expand"
         | "Regex.replace_all_expand" => (vec![Str, Str, Str], Str),
+        "Bytes.normalize" => (vec![Str, Str], Str),
+        "Bytes.is_normalized" => (vec![Str, Str], Bool),
         "Bytes.utf8"
         | "Bytes.to_latin1"
         | "Bytes.to_windows1252"
@@ -602,6 +607,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "inference" => inference::call(name, args, span),
         "binary" => binary::call(name, args, span),
         "bytetext" => bytetext::call(name, args, span),
+        "unicode" => unicode::call(name, args, span),
         "compress" => compress::call(name, args, span),
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),

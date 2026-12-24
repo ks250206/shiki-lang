@@ -6,6 +6,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "support/normalization.rs"]
+mod normalization;
+
 fn cli(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shiki"))
         .current_dir(dir)
@@ -2695,4 +2698,40 @@ fn main() effects { Console } {
     let expected = success(cli(dir, &["run", direct_path, "--target", "interpreter"]));
     let actual = success(cli(dir, &["run", direct_path, "--target", "js"]));
     assert_eq!(actual, expected);
+}
+
+/// ADR 0385. The engine has its own tables. The stability policy of Unicode
+/// fixes the result for characters that its version has assigned.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn normalization_matches_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let fixture = include_str!("fixtures/native_basic/normalization.shiki");
+    fs::write(dir.join("forms.shiki"), fixture).unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "forms.shiki", "--target", "js"])),
+        success(cli(dir, &["run", "forms.shiki"]))
+    );
+
+    let rows = normalization::rows();
+    fs::write(dir.join("rows.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+    let known = node(
+        dir,
+        r#"import fs from "node:fs";
+const rows = JSON.parse(fs.readFileSync("rows.json", "utf8"));
+console.log(JSON.stringify(rows.map(row => !/\p{Cn}/u.test(row.join("")))));"#,
+    );
+    let known: Vec<bool> = serde_json::from_str(&known).unwrap();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .zip(known)
+        .filter_map(|(row, known)| known.then_some(row))
+        .collect();
+    assert!(rows.len() > 8000, "{}", rows.len());
+    fs::write(dir.join("rows.shiki"), normalization::program(&rows)).unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "rows.shiki", "--target", "js"])),
+        "0\n"
+    );
 }

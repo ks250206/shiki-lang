@@ -326,6 +326,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
                             | "raster"
                             | "exact"
                             | "science"
+                            | "unicode"
                     )
                 {
                     domains.insert(domain);

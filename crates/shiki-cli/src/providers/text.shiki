@@ -1,0 +1,16 @@
+// The provider returns only a status, and a String is always valid UTF-8, so
+// the size is the only cause of a failure (ADR 0385).
+fn native_normalize(s: String, form: String) -> Result[String, String] {
+  if s.byte_len() > 1048576 {
+    return Err("normalization input or output exceeds 1 MiB")
+  }
+  match wire.call_bytes("unicode", "normalize", [octets.Bytes.from_utf8(form), octets.Bytes.from_utf8(s)]) {
+    Ok(data) => Ok(octets.packet_text(data)),
+    Err(_) => Err("normalization input or output exceeds 1 MiB"),
+  }
+}
+
+fn native_is_normalized(s: String, form: String) -> Result[Bool, String] {
+  let data = wire.call_bytes("unicode", "is_normalized", [octets.Bytes.from_utf8(form), octets.Bytes.from_utf8(s)])?
+  Ok(data.at(0) == 1)
+}
