@@ -63,6 +63,9 @@ zeroize = { version = "1", optional = true }
 [dev-dependencies]
 # Tests read expected values with it under any set of features.
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+crc32fast = "1"
+hex = "0.4"
+uuid = "1"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libloading = { version = "0.8", optional = true }
@@ -70,11 +73,6 @@ serde = { version = "1", features = ["derive"], optional = true }
 
 # The builtins that only the Wasm reactor serves (science/builtins.txt).
 [target.'cfg(target_family = "wasm")'.dependencies]
-crc32fast = "1"
-hex = "0.4"
-uuid = "1"
-
-[dev-dependencies]
 crc32fast = "1"
 hex = "0.4"
 uuid = "1"
