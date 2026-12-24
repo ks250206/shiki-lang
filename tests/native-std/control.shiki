@@ -1,0 +1,17 @@
+import std.control
+import std.linalg
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let config = control.pid_config(1.0, 0.5, 0.1, -10.0, 10.0)?
+  let (u, state) = control.pid(config).step(2.0, 0.0, 0.5)?
+  println((u, state.step(2.0, 1.0, 0.5)?.0))
+  let one = linalg.from_rows([[0.5]])?
+  let plant = control.state_space(one, linalg.from_rows([[1.0]])?, linalg.from_rows([[2.0]])?, linalg.from_rows([[0.0]])?)?
+  println(plant.simulate([1.0], [[0.0], [1.0], [1.0]])?)
+  let k = control.kalman_1d(0.0, 1.0, 0.1, 0.5)?.predict(0.0)?.update(1.0)?
+  println(k)
+  println(control.pid_config(1.0, 0.0, 0.0, 1.0, -1.0))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

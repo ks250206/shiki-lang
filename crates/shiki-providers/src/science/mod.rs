@@ -24,6 +24,17 @@ pub(crate) fn round(dtype: shiki_syntax::Dtype, x: f64) -> f64 {
     dtype.round(x)
 }
 
+pub(crate) use linear::transpose;
+
+pub(crate) fn matmul(
+    _: shiki_syntax::Dtype,
+    a: &[f64],
+    b: &[f64],
+    dims: [usize; 3],
+) -> Result<Vec<f64>, &'static str> {
+    Ok(linear::matmul(a, b, dims))
+}
+
 fn arguments(name: &str) -> Option<&'static str> {
     Some(match name {
         "SciFormat.tiff_decode" | "SciFormat.tiff_decode_raw" => "yi",
@@ -72,6 +83,21 @@ fn arguments(name: &str) -> Option<&'static str> {
         | "Random.fill_poisson" => "iif",
         "Random.normal" | "Random.fill_normal" => "iiff",
         "Random.fill_weighted" => "ii[f]",
+        "Eis.impedance" => "[i][f]f",
+        "Eis.fit" => "[i][f][f][f][f][f]",
+        "Cnn.softmax_fit" => "i[[f]][i]ifi",
+        "Cnn.initialize" => "i[i][i]i",
+        "Cnn.validate" => "i[i][i][f]",
+        "Cnn.forward" => "i[i][i][f][f]",
+        "Cnn.backward" => "i[i][i][f][f][i]",
+        "Cnn.backward_mse" => "i[i][i][f][f][f]",
+        "Cnn.train" => "i[i][i][f][f][i][f][i][i]f",
+        "Cnn.train_regression" => "i[i][i][f][f][f][f][f][i]f",
+        "Cnn.cross_entropy" => "i[i][f][i]",
+        "Cnn.onnx" => "iy",
+        "Safetensors.save_cnn" => "s[f]",
+        "Safetensors.load_cnn" => "y",
+        "Safetensors.load" => "ys",
         _ => return builtin(name),
     })
 }
@@ -111,6 +137,9 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
         "Digest" => standard::digest::call,
         "Random" => standard::random::call,
         "Linear" => standard::discrete::call,
+        "Eis" => standard::eis::call,
+        "Cnn" => standard::cnn::call,
+        "Safetensors" => standard::safetensors::call,
         "SciFormat" => standard::sciformat::call,
         #[cfg(any(target_family = "wasm", test))]
         "Bytes" | "Hash" | "Uuid" => standard::binary::call,

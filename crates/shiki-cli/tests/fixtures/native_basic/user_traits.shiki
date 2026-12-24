@@ -1,0 +1,119 @@
+// Values of user types that implement the standard traits (#591).
+struct Up { n: Int, end: Int }
+
+impl Iterator for Up {
+  type Item = Int
+  fn next(self: Self) -> Option[(Int, Up)] {
+    if self.n >= self.end { None } else { Some((self.n, Up { n: self.n + 1, ..self })) }
+  }
+}
+
+struct Two[T] { a: T, b: T, at: Int }
+
+impl[T] Iterator for Two[T] {
+  type Item = T
+  fn next(self: Self) -> Option[(T, Two[T])] {
+    if self.at == 0 { Some((self.a, Two { at: 1, ..self })) } else if self.at == 1 { Some((self.b, Two { at: 2, ..self })) } else { None }
+  }
+}
+
+struct Bag { items: Array[String] }
+
+impl IntoIterator for Bag {
+  type Item = String
+  fn into_iter(self: Bag) -> Iterator[String] { self.items.iter() }
+}
+
+struct Grid { cells: Array[Int], width: Int }
+
+impl Index[(Int, Int)] for Grid {
+  type Output = Int
+  fn index(self: Grid, at: (Int, Int)) -> Int { self.cells[at.0 * self.width + at.1] }
+}
+
+impl Index[Int] for Grid {
+  type Output = Array[Int]
+  fn index(self: Grid, at: Int) -> Array[Int] { self.cells[at * self.width..<(at + 1) * self.width] }
+}
+
+struct Missing { key: String }
+
+impl Error for Missing {
+  fn message(self: Missing) -> String { "missing " + self.key }
+}
+
+struct Wrapped { inner: Missing }
+
+impl Error for Wrapped {
+  fn message(self: Wrapped) -> String { "wrapped" }
+  fn source(self: Wrapped) -> Option[String] { Some(self.inner.message()) }
+}
+
+struct Percent { value: Int }
+
+impl Parse for Percent {
+  type Error = String
+  fn parse(text: String) -> Result[Percent, String] {
+    match text.strip_suffix("%") {
+      Some(n) => Ok(Percent { value: n.parse[Int]()? }),
+      None => Err("no percent sign"),
+    }
+  }
+}
+
+// Each instance of a generic trait types an inherited body on its own.
+trait Size[T] {
+  fn size(self: Self, x: T) -> Int { x.len() + 1 }
+}
+
+impl Size[String] for Bag {}
+
+impl Size[Array[Int]] for Bag {}
+
+trait Named { fn name(self: Self) -> String }
+
+trait Framed { fn framed(self: Self) -> String }
+
+impl[T: Named] Framed for T {
+  fn framed(self: Self) -> String { "<" + self.name() + ">" }
+}
+
+impl Named for Bag { fn name(self: Self) -> String { "bag" } }
+
+impl Named for Grid { fn name(self: Self) -> String { "grid" } }
+
+fn main() effects { Console } {
+  let u = Up { n: 1, end: 6 }
+  for x in u { print(x) }
+  println("")
+  println(u.map(fn(x: Int) { x * 10 }).filter(fn(x: Int) { x != 20 }).collect())
+  println(u.zip(u).count())
+  println(["a", "b"].iter().zip(u).collect())
+  println([0].iter().chain(u).collect())
+  'outer: for i in u {
+    for j in u {
+      if j > i { continue 'outer }
+      if i == 4 { break 'outer }
+      print(i * j)
+      print(" ")
+    }
+  }
+  println("")
+  println(u)
+  for s in (Two { a: "x", b: "y", at: 0 }) { print(s) }
+  println(Two { a: 1.5, b: 2.5, at: 0 }.collect())
+  let bag = Bag { items: ["p", "q"] }
+  for s in bag { println(s) }
+  let g = Grid { cells: [1, 2, 3, 4], width: 2 }
+  println(g[(1, 0)])
+  println(g[1])
+  println(g[0][1])
+  let e = Wrapped { inner: Missing { key: "k" } }
+  println((e.message(), e.source(), e.inner.message(), e.inner.source()))
+  println(Percent.parse("12%"))
+  println(Percent.parse("12"))
+  println("7%".parse[Percent]())
+  println((Int.parse("4"), F64.parse("x").is_err()))
+  println(Size[String].size(bag, "abc") + Size[Array[Int]].size(bag, [1, 2]))
+  println(bag.framed() + g.framed())
+}

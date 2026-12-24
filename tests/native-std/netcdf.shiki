@@ -1,0 +1,15 @@
+import std.netcdf as nc
+import std.units
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let ds = nc.dataset().with_unlimited("time").with_dimension("station", 2)
+  let temp = nc.variable("temp", nc.NcFloat, ["time", "station"], [20.5, -9999.0, 21.0, 15.5])
+  let file = nc.encode(ds.with_variable(temp.with_units("degC").with_attribute(nc.number_attribute("_FillValue", nc.NcFloat, [-9999.0]))))?
+
+  let back = nc.decode(file)?.variable("temp")?
+  println(back.shape)
+  println(back.masked())
+  let kelvin = units.kelvins(back.unit()?, [back.values[0]])?
+  println(kelvin[0])
+  Ok(())
+}

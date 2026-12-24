@@ -1,0 +1,6 @@
+import std.bench
+
+fn main() effects { Console } {
+  println(bench.black_box(41) + 1)
+  println(bench.black_box(["a", "b"]))
+}

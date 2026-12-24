@@ -1,0 +1,18 @@
+import std.modbus
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let slave = modbus.mock_slave(1, [true, false], [], [1234, 2345], [7])
+  println(modbus.read_coils(slave, 1, 0, 2)?)
+  println(modbus.read_holding_registers(slave, 1, 0, 2)?)
+  println(modbus.read_holding_registers(slave, 1, 5, 9))
+  let (reply, _) = slave.execute_pdu(1, modbus.encode_write_single_register(1, 99)?)?
+  println(reply)
+  let frame = modbus.encode_rtu_frame(1, modbus.encode_read_coils(0, 2)?)?
+  println((frame, modbus.verify_crc16(frame)?, modbus.decode_rtu_frame(frame)?))
+  let (hi, lo) = modbus.f32_to_regs_be(-12.5)?
+  println((hi, lo, modbus.regs_to_f32_be(hi, lo)?, modbus.registers_to_u16([65535])?, modbus.reg_to_i16(65535)?))
+  println(modbus.exception_name(modbus.decode_exception_code(2)))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

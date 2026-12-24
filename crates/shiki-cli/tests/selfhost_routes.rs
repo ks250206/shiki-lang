@@ -268,22 +268,33 @@ fn compare_modes(name: &str, target: &str) -> Option<(Build, Value)> {
     let (default, row) = lab.build(target, &[]);
     assert!(default == auto.0, "{name} {target}: default is not auto");
     assert_eq!(row, auto.1);
-    if auto.1["actualRoute"] == "legacy_fallback" {
+    if target == "native" {
+        assert_ne!(auto.1["actualRoute"], "legacy_fallback", "{}", auto.1);
+    }
+    if target == "native" && auto.1["actualRoute"] == "unsupported" {
+        // Both refuse at the same place and name the same construct; only the
+        // advice differs (ADR 0368).
+        assert_eq!(outcome(&auto.1), outcome(&core.1));
+        let feature = auto.1["feature"].as_str().unwrap();
+        for (build, _) in [&auto, &core] {
+            assert_eq!((build.status, &build.artifact), (Some(1), &None));
+            assert!(build.stderr.contains("error[SHK-B001]"), "{build:?}");
+            assert!(build.stderr.contains(feature), "{build:?}");
+        }
+    } else if auto.1["actualRoute"] == "legacy_fallback" {
         // The one permitted difference. Both saw the same refusals first.
         assert_eq!(core.1["actualRoute"], "unsupported", "{}", core.1);
         assert_eq!(core.0.artifact, None);
         assert!(core.0.stderr.contains("SHK-B001"), "{}", core.0.stderr);
-        if target != "native" {
-            let shared = auto.1["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .take_while(|e| e["event"] != "fallback")
-                .cloned()
-                .collect::<Vec<_>>();
-            assert_eq!(core.1["events"], json!(shared));
-            assert_eq!(event(&auto.1, "fallback")["permittedBy"], "auto");
-        }
+        let shared = auto.1["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take_while(|e| e["event"] != "fallback")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(core.1["events"], json!(shared));
+        assert_eq!(event(&auto.1, "fallback")["permittedBy"], "auto");
     } else {
         assert!(auto.0 == core.0, "{name} {target}: {auto:?} {core:?}");
         assert_eq!(outcome(&auto.1), outcome(&core.1));

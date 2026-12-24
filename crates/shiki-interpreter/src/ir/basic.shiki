@@ -150,13 +150,21 @@ fn text_hash(text: String) -> Int {
   hash
 }
 
-pub fn int_hash(n: Int) -> Int { text_hash("i" + int_to_string(n) + ";") }
+pub fn int_hash_text(n: Int) -> String { "i" + int_to_string(n) + ";" }
 
-pub fn bool_hash(b: Bool) -> Int { text_hash(if b { "t;" } else { "f;" }) }
+pub fn int_hash(n: Int) -> Int { text_hash(int_hash_text(n)) }
 
-pub fn char_hash(c: Char) -> Int { text_hash("s1:" + char_to_string(c)) }
+pub fn bool_hash_text(b: Bool) -> String { if b { "t;" } else { "f;" } }
 
-pub fn string_hash(s: String) -> Int { text_hash("s" + int_to_string(s.len()) + ":" + s) }
+pub fn bool_hash(b: Bool) -> Int { text_hash(bool_hash_text(b)) }
+
+pub fn char_hash_text(c: Char) -> String { "s1:" + char_to_string(c) }
+
+pub fn char_hash(c: Char) -> Int { text_hash(char_hash_text(c)) }
+
+pub fn string_hash_text(s: String) -> String { "s" + int_to_string(s.len()) + ":" + s }
+
+pub fn string_hash(s: String) -> Int { text_hash(string_hash_text(s)) }
 
 // ---- integer bits ----------------------------------------------------------
 
@@ -353,10 +361,10 @@ pub fn iter_min[T](it: WgIter[T]) -> Option[T] { iter_min_by(it, fn(a: T, b: T) 
 pub fn iter_max[T](it: WgIter[T]) -> Option[T] { iter_max_by(it, fn(a: T, b: T) { order_of(a, b) }) }
 
 // Ties keep the earlier element in both directions.
-pub fn iter_min_by[T](it: WgIter[T], f: fn(T, T) -> Int) -> Option[T] { first_by(it, f, false) }
-pub fn iter_max_by[T](it: WgIter[T], f: fn(T, T) -> Int) -> Option[T] { first_by(it, f, true) }
+pub fn iter_min_by[T](it: WgIter[T], f: fn(T, T) -> Int effects { | e }) -> Option[T] effects { | e } { first_by(it, f, false) }
+pub fn iter_max_by[T](it: WgIter[T], f: fn(T, T) -> Int effects { | e }) -> Option[T] effects { | e } { first_by(it, f, true) }
 
-fn first_by[T](it: WgIter[T], f: fn(T, T) -> Int, top: Bool) -> Option[T] {
+fn first_by[T](it: WgIter[T], f: fn(T, T) -> Int effects { | e }, top: Bool) -> Option[T] effects { | e } {
   match iter_pull(it) {
     None => None,
     Some((first, rest)) => {
@@ -448,7 +456,7 @@ pub fn iter_flatten_iter[T](it: WgIter[WgIter[T]]) -> WgIter[T] { iter_flat_map(
 pub fn iter_flatten_option[T](it: WgIter[Option[T]]) -> WgIter[T] { iter_filter_map(it, fn(x: Option[T]) { x }) }
 pub fn iter_flatten_result[T, E](it: WgIter[Result[T, E]]) -> WgIter[T] { iter_filter_map(it, fn(x: Result[T, E]) { result_ok(x) }) }
 
-pub fn iter_try_fold[T, U, E](it: WgIter[T], init: U, f: fn(U, T) -> Result[U, E]) -> Result[U, E] {
+pub fn iter_try_fold[T, U, E](it: WgIter[T], init: U, f: fn(U, T) -> Result[U, E] effects { | e }) -> Result[U, E] effects { | e } {
   let mut acc = init
   let mut cur = it
   loop {
@@ -462,7 +470,7 @@ pub fn iter_try_fold[T, U, E](it: WgIter[T], init: U, f: fn(U, T) -> Result[U, E
   }
 }
 
-pub fn iter_try_for_each[T, E](it: WgIter[T], f: fn(T) -> Result[Unit, E]) -> Result[Unit, E] {
+pub fn iter_try_for_each[T, E](it: WgIter[T], f: fn(T) -> Result[Unit, E] effects { | e }) -> Result[Unit, E] effects { | e } {
   let mut cur = it
   loop {
     match iter_pull(cur) {
@@ -485,9 +493,9 @@ pub fn iter_unzip[K, V](it: WgIter[(K, V)]) -> (Array[K], Array[V]) {
   (left, right)
 }
 
-pub fn iter_rfind[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[T] { iter_find(iter_rev(it), f) }
+pub fn iter_rfind[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Option[T] effects { | e } { iter_find(iter_rev(it), f) }
 
-pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
+pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Option[Int] effects { | e } {
   let xs = iter_collect(it)
   let mut i = xs.len() - 1
   while i >= 0 {
@@ -497,7 +505,7 @@ pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
   None
 }
 
-pub fn iter_group_by_key[T, G](it: WgIter[T], f: fn(T) -> G) -> Array[(G, Array[T])] {
+pub fn iter_group_by_key[T, G](it: WgIter[T], f: fn(T) -> G effects { | e }) -> Array[(G, Array[T])] effects { | e } {
   let mut groups: WgGroups[T, G] = WgGroups { done: [], key: [], run: [] }
   let mut cur = it
   loop {
@@ -513,12 +521,12 @@ pub fn iter_group_by_key[T, G](it: WgIter[T], f: fn(T) -> G) -> Array[(G, Array[
 
 pub fn iter_top_k[T](it: WgIter[T], k: Int) -> WgOr[Array[T]] { best_iter(it, k, fn(x: T) { x }, true, "top_k") }
 pub fn iter_bottom_k[T](it: WgIter[T], k: Int) -> WgOr[Array[T]] { best_iter(it, k, fn(x: T) { x }, false, "bottom_k") }
-pub fn iter_top_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { best_iter(it, k, f, true, "top_k_by_key") }
-pub fn iter_bottom_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { best_iter(it, k, f, false, "bottom_k_by_key") }
+pub fn iter_top_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K effects { | e }) -> WgOr[Array[T]] effects { | e } { best_iter(it, k, f, true, "top_k_by_key") }
+pub fn iter_bottom_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K effects { | e }) -> WgOr[Array[T]] effects { | e } { best_iter(it, k, f, false, "bottom_k_by_key") }
 
 // k = 0 reads no input. Each key is computed before the next pull, and all
 // of them before a source `cmp` runs.
-fn best_iter[T, K](it: WgIter[T], k: Int, f: fn(T) -> K, top: Bool, op: String) -> WgOr[Array[T]] {
+fn best_iter[T, K](it: WgIter[T], k: Int, f: fn(T) -> K effects { | e }, top: Bool, op: String) -> WgOr[Array[T]] effects { | e } {
   let mut pairs: Array[(K, T)] = []
   let mut cur = it
   while k > 0 {
@@ -536,7 +544,7 @@ fn best_iter[T, K](it: WgIter[T], k: Int, f: fn(T) -> K, top: Bool, op: String) 
 // ---- Array -----------------------------------------------------------------
 
 // The k best elements, best first; equal keys keep their input order.
-fn best_of[T, K](xs: Array[T], k: Int, f: fn(T) -> K, top: Bool, op: String) -> WgOr[Array[T]] {
+fn best_of[T, K](xs: Array[T], k: Int, f: fn(T) -> K effects { | e }, top: Bool, op: String) -> WgOr[Array[T]] effects { | e } {
   let mut pairs: Array[(K, T)] = []
   if k > 0 { for x in xs { pairs = pairs.push((f(x), x)) } }
   best_pairs(pairs, k, top, op)
@@ -566,10 +574,10 @@ fn best_pairs[T, K](pairs: Array[(K, T)], k: Int, top: Bool, op: String) -> WgOr
 
 pub fn array_top_k[T](xs: Array[T], k: Int) -> WgOr[Array[T]] { best_of(xs, k, fn(x: T) { x }, true, "top_k") }
 pub fn array_bottom_k[T](xs: Array[T], k: Int) -> WgOr[Array[T]] { best_of(xs, k, fn(x: T) { x }, false, "bottom_k") }
-pub fn array_top_k_by_key[T, K](xs: Array[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { best_of(xs, k, f, true, "top_k_by_key") }
-pub fn array_bottom_k_by_key[T, K](xs: Array[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { best_of(xs, k, f, false, "bottom_k_by_key") }
+pub fn array_top_k_by_key[T, K](xs: Array[T], k: Int, f: fn(T) -> K effects { | e }) -> WgOr[Array[T]] effects { | e } { best_of(xs, k, f, true, "top_k_by_key") }
+pub fn array_bottom_k_by_key[T, K](xs: Array[T], k: Int, f: fn(T) -> K effects { | e }) -> WgOr[Array[T]] effects { | e } { best_of(xs, k, f, false, "bottom_k_by_key") }
 
-pub fn array_partition[T](xs: Array[T], f: fn(T) -> Bool) -> (Array[T], Array[T]) {
+pub fn array_partition[T](xs: Array[T], f: fn(T) -> Bool effects { | e }) -> (Array[T], Array[T]) effects { | e } {
   let mut yes: Array[T] = []
   let mut no: Array[T] = []
   for x in xs {
@@ -590,7 +598,7 @@ fn grouped_with[T, G](g: WgGroups[T, G], key: G, x: T) -> WgGroups[T, G] {
 
 fn groups_done[T, G](g: WgGroups[T, G]) -> Array[(G, Array[T])] { if g.key.len() == 0 { g.done } else { g.done.push((g.key[0], g.run)) } }
 
-pub fn array_group_by_key[T, G](xs: Array[T], f: fn(T) -> G) -> Array[(G, Array[T])] {
+pub fn array_group_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> Array[(G, Array[T])] effects { | e } {
   let mut groups: WgGroups[T, G] = WgGroups { done: [], key: [], run: [] }
   for x in xs { groups = grouped_with(groups, f(x), x) }
   groups_done(groups)
@@ -688,7 +696,7 @@ pub fn array_is_sorted[T](xs: Array[T]) -> Bool {
 
 pub fn array_dedup[T](xs: Array[T]) -> Array[T] { array_dedup_by_key(xs, fn(x: T) { x }) }
 
-pub fn array_dedup_by_key[T, G](xs: Array[T], f: fn(T) -> G) -> Array[T] {
+pub fn array_dedup_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> Array[T] effects { | e } {
   let mut out: Array[T] = []
   let mut last: Array[G] = []
   for x in xs {
@@ -700,7 +708,7 @@ pub fn array_dedup_by_key[T, G](xs: Array[T], f: fn(T) -> G) -> Array[T] {
 }
 
 // A key that is not equal to itself (NaN) is always distinct.
-pub fn array_unique_by_key[T, G](xs: Array[T], f: fn(T) -> G) -> Array[T] {
+pub fn array_unique_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> Array[T] effects { | e } {
   let mut seen: WgTree[G, Bool] = WgEmpty
   let mut out: Array[T] = []
   for x in xs {
@@ -1211,6 +1219,21 @@ fn general(x: F64, precision: Int, upper: Bool, keep: Bool) -> String {
   } else { trimmed_number(intrinsic_f64_fixed(x, int_max(digits - 1 - e, 0)), keep) }
 }
 
+pub fn intrinsic_f64_to_f16(x: F64) -> F64 { 0.0 }
+pub fn intrinsic_f64_to_bf16(x: F64) -> F64 { 0.0 }
+
+// The shortest decimal that rounds back to `x` (`Dtype::shortest`). The F64
+// nearest to it shows as that decimal.
+pub fn half_text(x: F64, brain: Bool) -> String {
+  if x.is_finite() && x != 0.0 {
+    for n in 0..<17 {
+      let y = intrinsic_f64_parse(intrinsic_f64_exp_fixed(x, n))
+      if (if brain { intrinsic_f64_to_bf16(y) } else { intrinsic_f64_to_f16(y) }) == x { return intrinsic_value_text(y) }
+    }
+  }
+  intrinsic_value_text(x)
+}
+
 fn trimmed_number(s: String, keep: Bool) -> String {
   if keep || !string_contains(s, ".") { return s }
   let mut end = s.byte_len()
@@ -1682,7 +1705,9 @@ pub fn u64_to_f64(n: WgU64) -> F64 {
 }
 pub fn intrinsic_int_unsigned_text(n: Int) -> String { "" }
 pub fn u64_to_string(n: WgU64) -> String { intrinsic_int_unsigned_text(word_of(n)) }
-pub fn u64_hash(n: WgU64) -> Int { text_hash("i" + u64_to_string(n) + ";") }
+pub fn u64_hash_text(n: WgU64) -> String { "i" + u64_to_string(n) + ";" }
+
+pub fn u64_hash(n: WgU64) -> Int { text_hash(u64_hash_text(n)) }
 
 fn unsigned_radix(n: WgU64, radix: Int) -> String {
   let mut rest = word_of(n)
@@ -1757,4 +1782,13 @@ pub fn char_range(lo: Char, hi: Char, closed: Bool) -> WgIter[Char] {
 }
 pub fn u64_range(lo: WgU64, hi: WgU64, closed: Bool) -> WgIter[WgU64] {
   iter_map(if closed { range_inclusive(lo.biased, hi.biased) } else { range_exclusive(lo.biased, hi.biased) }, fn(i: Int) { WgU64 { biased: i } })
+}
+// The items of a user type that implements Iterator.
+pub fn iter_unfold[S, T](from: S, next: fn(S) -> Option[(T, S)]) -> WgIter[T] {
+  iter_rest(fn() {
+    match next(from) {
+      Some((item, rest)) => Some((item, iter_unfold(rest, next))),
+      None => None,
+    }
+  })
 }

@@ -1,0 +1,13 @@
+import std.cli
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(await cli.args()?.len())
+  let parsed = cli.parse_flags(["-v", "--unit=mV", "--jobs", "2", "a"], ["jobs"])?
+  println((parsed.has_flag("v"), parsed.option("unit"), parsed.option("jobs")))
+  println(await cli.read_line()?)
+  println(cli.format_table(["番号", "line"], [["1", "x"], ["10", "山"]])?)
+  println((await cli.is_terminal("stdout"), await cli.color("x", "red")))
+  await cli.stderr("警告")?
+  await cli.exit(3)
+  Ok(())
+}

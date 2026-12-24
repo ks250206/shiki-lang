@@ -1,0 +1,11 @@
+import std.semver
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let v = semver.parse("1.2.3-rc.1+b5")?
+  println((v.to_string(), v.is_prerelease(), v.compare(semver.parse("1.2.3")?), v.bump_minor()?.to_string()))
+  println((semver.parse("1.4.0")?.satisfies(semver.parse_req("^1.2.0")?), semver.matches_req(semver.parse("2.0.0")?, semver.parse_req(">=1.0.0, <2.0.0")?)))
+  println(semver.parse("1.x"))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

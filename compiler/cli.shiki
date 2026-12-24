@@ -13,6 +13,7 @@ import bench
 import ast
 import incremental
 import infer
+import ir
 import check
 import async_legacy
 import core_json
@@ -49,12 +50,12 @@ fn requires_host(tree: ast.Program) -> Bool {
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  await gather(entry, docs, Map.new(), None, false, false, false, true)
+  await gather(entry, docs, Map.new(), None, "", false, false, true)
 }
 
 // `contract` has the generated modules of a WIT contract (ADR 0364). They
 // have no file, and nothing else can supply a module below `wit`.
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: Bool, wasm: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: String, wasm: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
   let cache = caching && await incremental.request(["enabled"]) == "yes"
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
@@ -92,8 +93,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
-      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key)
-      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text((if wasm { if providers { "\0wasi:" } else { "\0wasm:" } } else if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      let facade = if wasm { if providers != "" { "\0wasi:" } else { "\0wasm:" } } else if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
       if !bundled && !generated && !owners.contains(dir) { owners = owners.push(dir) }
@@ -398,9 +399,60 @@ fn native_problem(message: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
 }
 
-async fn rejected(d: resolve.Problem, pkg: Package, pipeline: String, out: String, emit: String, json: Bool) -> Result[Unit, String] effects { Async, Console, Process } {
+// A native build adds copies of generic bodies to the sources
+// (parser.instantiated). Users and the host see the sources as written.
+fn authored(d: resolve.Problem, pkg: Package) -> (resolve.Problem, Package) {
+  let file = d.at.file
+  let at = if file < 0 || file >= pkg.sources.len() { d.at } else {
+    let (start, end) = parser.written(parser.copies(pkg.sources[file].1), d.at.start, d.at.end)
+    resolve.Loc { file, start, end }
+  }
+  (resolve.Problem { at, ..d }, Package { sources: pkg.sources.iter().map(fn(s: (String, String)) { (s.0, parser.authored(s.1)) }).collect(), ..pkg })
+}
+
+fn instantiated(pkg: Package) -> Package {
+  let mut sources = pkg.sources
+  let mut parsed = pkg.parsed
+  for (i, (key, source)) in pkg.sources.iter().enumerate() {
+    let text = parser.instantiated(source)
+    if text == source { continue }
+    sources[i] = (key, text)
+    parsed = parsed.remove(key.split("\0")[0])
+  }
+  Package { sources, parsed, ..pkg }
+}
+
+fn authored_spans(p: ir.Program, sources: Array[(String, String)]) -> ir.Program {
+  let maps = sources.iter().map(fn(s: (String, String)) { parser.copies(s.1) }).collect()
+  if maps.iter().all(fn(m: Array[parser.Piece]) { m.is_empty() }) {
+    return p
+  }
+  let moved = fn(s: ir.Span) {
+    if ir.is_synthetic(s) || s.file >= maps.len() { s } else {
+      let (start, end) = parser.written(maps[s.file], s.start, s.end)
+      ir.Span { start, end, ..s }
+    }
+  }
+  let mut functions = p.functions
+  for (i, f) in p.functions.iter().enumerate() {
+    let mut blocks = f.blocks
+    for (j, b) in f.blocks.iter().enumerate() {
+      let instructions = b.instructions.iter().map(fn(n: ir.Instruction) { ir.Instruction { result: ir.Definition { span: moved(n.result.span), ..n.result }, ..n } }).collect()
+      let params = b.params.iter().map(fn(d: ir.Definition) { ir.Definition { span: moved(d.span), ..d } }).collect()
+      blocks[j] = ir.Block { params, instructions, span: moved(b.span), terminator: b.terminator.map(fn(t: ir.Terminator) { ir.Terminator { span: moved(t.span), ..t } }), ..b }
+    }
+    let params = f.signature.params.iter().map(fn(a: ir.Param) { ir.Param { item: ir.Named { span: moved(a.item.span), ..a.item }, ..a } }).collect()
+    functions[i] = ir.Function { blocks, signature: ir.Signature { params, item: ir.Named { span: moved(f.signature.item.span), ..f.signature.item }, ..f.signature }, ..f }
+  }
+  ir.Program { functions, ..p }
+}
+
+async fn rejected(d: resolve.Problem, pkg: Package, pipeline: String, out: String, emit: String, json: Bool) -> Result[Unit, String] effects { Async, Console, FileSystem, Process } {
   let detail = sourcemap.diagnostic(d, pkg.trace_files, pkg.trace_files[0].0, true)
-  await service("\0native", [pipeline, json.to_string(), "false", out, emit, detail])
+  // An unsupported construct can come from a user error that only the host
+  // checker finds. Tell the driver whether the host can read this package.
+  let host = pipeline == "auto" && d.code == "SHK-B001" && (await prepare_handoff(d, pkg))
+  await service("\0native", [pipeline, json.to_string(), "false", out, emit, detail].concat(if host { ["host"] } else { [] }))
 }
 
 fn numeric_type(t: types.Ty) -> Bool {
@@ -457,6 +509,9 @@ fn mentioned(name: String, sources: Array[(String, String)]) -> Bool {
   }
   if name == "char_range" {
     return sources.iter().any(fn(source: (String, String)) { source.1.contains("'..") })
+  }
+  if name == "iter_unfold" {
+    return sources.iter().any(fn(source: (String, String)) { source.1.contains("Iterator for") })
   }
   let words = name.split("_")
   let mut run = ""
@@ -582,6 +637,30 @@ async fn wasm_linked(prelude: (String, String), pkg: Package, wasi: Bool, attemp
     }
   }
   last
+}
+
+// The result of a second attempt with the prelude, after the refusal `first`.
+// Unless the prelude was expected to help, its own refusal says less about the
+// program than `first`. Any other error, above all invalid Core, stays.
+fn retried[T](first: resolve.Problem, retry: Result[T, resolve.Problem]) -> Result[T, resolve.Problem] {
+  match retry {
+    Err(d) if d.code == "SHK-B001" && !needs_prelude(first) => Err(first),
+    result => result,
+  }
+}
+
+@test
+fn a_retry_never_hides_a_compiler_bug() {
+  let problem = fn(code: String, message: String) { resolve.problem(code, resolve.Loc { file: 0, start: 0, end: 0 }, message) }
+  let first = problem("SHK-B001", "unsupported Core I128")
+  let missing = problem("SHK-B001", "unsupported Core Map")
+  let other = problem("SHK-B001", "unsupported Core F128")
+  let bug = problem(core_opt.INTERNAL, "internal compiler error")
+  let code = fn(r: Result[Int, resolve.Problem]) { match r { Ok(_) => "", Err(d) => d.code + d.message } }
+  assert code(retried(first, Ok(1))) == ""
+  assert code(retried(first, Err(other))) == code(Err(first))
+  assert code(retried(missing, Err(other))) == code(Err(other))
+  assert code(retried(first, Err(bug))) == code(Err(bug)) && code(retried(missing, Err(bug))) == code(Err(bug))
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
@@ -768,10 +847,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let source = await testing.directory(root, primary)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
-      await gather(entry, Map.new().insert(entry, source), graph.roots, None, false, false, false, true)?
+      await gather(entry, Map.new().insert(entry, source), graph.roots, None, "", false, false, true)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, None, false, false, false, true)?
+      await gather(graph.entry, Map.new(), graph.roots, None, "", false, false, true)?
     }
     if targets == "native" && (await extended_host(package)) {
       return Ok(())
@@ -988,8 +1067,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let root = sourcemap.parent(entry)
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
-    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, false, false, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, contract, (backend == "native" || wasi) && action != "check" && !bootstrap, (wasi || backend == "wasm-gc") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true)?
+  } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else if backend == "native" { "\0native:" } else if wasi { "\0provider:" } else { "" }, (wasi || backend == "wasm-gc") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
@@ -1079,12 +1158,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // host lowering at validation. Restore translations in each new process.
   let replay = saved.starts_with("host\0")
   let cached = if replay { saved.split_once("\0").unwrap().1 } else { saved }
+  let pkg = if native { instantiated(pkg) } else { pkg }
   let mut translated = false
   let mut bound = pkg.sources
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
       Ok((checked, normalized)) => {
-        if !device { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked))? }
+        if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked))? }
         bound = normalized.files
         if backend == "jit" && action == "run" {
           if let Some(main) = async_legacy.async_main(checked) {
@@ -1098,7 +1178,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Some(checked)
       },
       Err(d) => {
-        if native && (await prepare_handoff(d, pkg)) {
+        let (d, pkg) = if native { authored(d, pkg) } else { (d, pkg) }
+        if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
         if !native && !device && (await handoff("check", d, pkg)) {
@@ -1290,6 +1371,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut plan = ""
   if cached == "" {
     let mut files = initial.files
+    let direct = backend == "native" || backend == "jit" || device
     let lowered = if bootstrap {
       let prelude = await Fs.read_text("\0prelude")?
       files = files.push(("<prelude>", prelude))
@@ -1298,13 +1380,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Err(d) if d.code == "SHK-E002" => return Err(sourcemap.diagnostic(resolve.Problem { code: "SHK-B001", ..d }, files, entry, json)),
         Err(d) => return Err(sourcemap.diagnostic(d, files, entry, json)),
       }
-    } else { match if backend == "native" || backend == "jit" || device { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
+    } else { match if direct { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
       Ok(p) => Ok(p),
-      Err(d) if needs_prelude(d) => {
+      // The words of a refusal do not always tell that the prelude would
+      // help, so native code always tries it before it gives up.
+      Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
         let prelude = await prelude_parts()?
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
-        let direct = backend == "native" || backend == "jit" || device
-        linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { if direct { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) } })
+        let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { if direct { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) } })
+        retried(d, core_opt.faulty(retry, fault == "prelude-main-result"))
       },
       Err(d) => Err(d),
     }
@@ -1319,7 +1403,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) if bootstrap => return Err(sourcemap.diagnostic(d, files, entry, json)),
       Err(d) => {
         // ADR 0310: only before execution, never retry a user process.
-        if native && (await prepare_handoff(d, pkg)) {
+        let (d, pkg) = if native { authored(d, pkg) } else { (d, pkg) }
+        if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
         if !native && !device && (await handoff("generate", d, pkg)) {
@@ -1343,6 +1428,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       return await service("\0webgpu", [backend, out, wasmgc.hex(bytes), host, json.to_string(), pipeline])
     }
+    let program = if native { authored_spans(program, pkg.sources) } else { program }
     let program = if backend == "gpu" { core_opt.gpu(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })? } else { program }
     request = if emit == "core" { "" } else if emit == "core-json" { core_json.request(program, files, bootstrap) } else { core_bin.request(program, files, bootstrap) }
     if backend == "gpu" {
@@ -1379,6 +1465,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Ok(value) => value,
         Err(d) => {
           if native {
+            let (d, pkg) = authored(d, pkg)
             return await rejected(d, pkg, pipeline, out, emit, json)
           }
           if !bootstrap && (await Fs.read_text("\0host-backend")).is_ok() {
@@ -1434,7 +1521,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
         return await service("\0native", result)
       },
-      Err(d) if d.code == "SHK-B001" || d.code == core_opt.INTERNAL => return await rejected(d, pkg, pipeline, out, emit, json),
+      Err(d) if d.code == "SHK-B001" || d.code == core_opt.INTERNAL => {
+        let (d, pkg) = authored(d, pkg)
+        return await rejected(d, pkg, pipeline, out, emit, json)
+      },
       Err(d) if d.at.end > d.at.start => return Err(sourcemap.diagnostic(d, pkg.files, entry, json)),
       Err(d) => return Err(d.message),
     }

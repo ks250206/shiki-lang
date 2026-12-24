@@ -1,0 +1,34 @@
+// `hash` reads the same canonical text as the interpreter (ADR 0104, #591).
+@derive(Eq, Hash)
+struct Pair[T] { b: T, a: T }
+@derive(Eq, Hash)
+enum Suit { Hearts, Spades(Int, String), Named { y: Int, x: Bool } }
+@derive(Eq, Hash)
+struct Empty {}
+@derive(Eq, Hash)
+enum A { Same(Int), OnlyA, Rec { x: Int } }
+@derive(Eq, Hash)
+enum B { Same(Int), OnlyB, Rec { x: Int } }
+
+fn main() effects { Console } {
+  println(Pair { a: "x", b: "日本" }.hash())
+  println(Pair { a: 1, b: 2 }.hash())
+  println(Pair { a: 1u8, b: 2u8 }.hash())
+  println(Pair { a: 1u64, b: 18446744073709551615u64 }.hash())
+  println(Suit.Hearts.hash())
+  println(Suit.Spades(1, "a").hash())
+  println(Suit.Named { x: true, y: 3 }.hash())
+  println([1, 2, 3].hash())
+  println((1, 'c').hash())
+  println([Some(1), None].hash())
+  println([Pair { a: [1], b: [] }].hash())
+  println(Empty {}.hash())
+  println(true.hash());
+  println('x'.hash());
+  println("x".hash());
+  println(3.hash())
+  println(A.Same(1).hash())
+  println(B.Same(1).hash())
+  println(A.OnlyA.hash())
+  println(A.Rec { x: 1 }.hash())
+}

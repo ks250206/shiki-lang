@@ -19,12 +19,12 @@ raster = ["dep:image"]
 exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 formats = ["dep:serde", "dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 binary = ["dep:encoding_rs", "dep:base64"]
-science = ["dep:shiki-syntax", "dep:flate2"]
+science = ["dep:shiki-syntax", "dep:flate2", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 shiki-syntax = { workspace = true, optional = true }
 base64 = { version = "0.23", optional = true }
-serde = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 shiki-jose = { path = "../shiki-jose", optional = true }
 ruzstd = { version = "0.9.1", optional = true }
 encoding_rs = { version = "0.8", optional = true }

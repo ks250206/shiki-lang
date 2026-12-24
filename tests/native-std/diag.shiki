@@ -1,0 +1,13 @@
+import std.diag
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let source = "let 値 = 1\nfoo = 値"
+  let s = diag.span(14, 17)?
+  println((s.len(), s.slice(source), s.merge(diag.span(0, 3)?), diag.line_col(source, 14)?))
+  println(diag.render(source, diag.error("not declared", "t.shiki", s).with_code("E1").with_label("here").with_help("use let"))?)
+  println(diag.render(source, diag.warning("unused", "t.shiki", diag.span(0, 3)?))?)
+  println(diag.span(3, 1))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

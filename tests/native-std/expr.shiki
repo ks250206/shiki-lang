@@ -1,0 +1,12 @@
+import std.expr
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let f = expr.parse("x^2 + 3*x - sin(y)/2")?
+  println((f.to_string(), f.variables(), f.eval([("x", 4.0), ("y", 0.5)])?))
+  println(f.diff("x")?.simplify().to_string())
+  println(expr.parse("-x^2")?.eval([("x", 3.0)])?)
+  println((expr.parse("1 +"), f.eval([("x", 1.0)])))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

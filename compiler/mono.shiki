@@ -114,7 +114,14 @@ pub fn request(jobs: Array[Job], source: Int, f: resolve.FnSig, args: Array[Ty],
   env = bind(f.result, result, env)
   let mut values: Array[Ty] = []
   for name in parameters(f) {
-    let t = match env.get(name) { Some(t) => t, None => return Err(hir.reject(at, "open instance")) }
+    let t = match env.get(name) {
+      Some(t) => t,
+      // `Box.of(x)` leaves the parameter of its impl open. No value has that
+      // type if the signature does not name it, so any type will do.
+      None => if f.params.concat([f.result]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
+        return Err(hir.reject(at, "open instance"))
+      } else { Ty.TyUnit },
+    }
     values = values.push(t)
   }
   request_call(jobs, source, f, args, values, at)

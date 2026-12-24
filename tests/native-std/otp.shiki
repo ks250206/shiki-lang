@@ -1,0 +1,15 @@
+import std.bytes
+import std.otp
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let secret = bytes.utf8("12345678901234567890")?
+  println(otp.hotp(secret, 0, 6, otp.Sha1)?)
+  let opts = otp.TotpOptions.try_from(8, 30, 1, otp.Sha256)?
+  println(otp.totp(bytes.utf8("12345678901234567890123456789012")?, 59, opts)?)
+  println(otp.verify_totp(secret, "287082", 59, otp.default_totp_options()?)?)
+  let uri = otp.to_otpauth_uri("me@example.com", secret, Some("Lab"), otp.default_totp_options()?)?
+  println((uri, otp.from_otpauth_uri(uri)?.to_string()? == uri, otp.from_base32(otp.to_base32(secret)?)? == secret))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

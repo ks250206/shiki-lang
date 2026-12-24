@@ -1,0 +1,13 @@
+import std.html
+
+fn run() -> Result[Unit, String] effects { Console } {
+  println(html.escape("<a href=\"x\">'&'</a>"))
+  println(html.unescape("&lt;b&gt; &amp;amp; &#39;"))
+  println(html.render("<p>{}</p>", ["<b>"])?)
+  println(html.render_named("<p>{{name}}</p>", [("name", "山 & 海")])?)
+  println(html.tag("a", [("href", "/?a=1&b=\"2\"")], "x < y")? + html.raw_tag("p", [], "<b>x</b>")? + html.void_tag("br", [])?)
+  println(html.tag("a b", [], ""))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

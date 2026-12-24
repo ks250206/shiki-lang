@@ -1,0 +1,12 @@
+import std.ip
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let a = ip.parse_v4("10.0.0.200")?
+  println((a.to_u32(), a.to_string(), a.is_private(), a.is_loopback(), ip.from_u32(2130706433)?.to_string()))
+  let net = ip.parse_cidr4("10.0.0.5/24")?
+  println((net.contains(a), net.contains(ip.ipv4(10, 0, 1, 1)?)))
+  println((ip.parse_v4("256.0.0.1"), ip.parse_cidr4("10.0.0.0/33")))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

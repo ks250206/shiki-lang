@@ -1,0 +1,29 @@
+// The lemmas and ghost functions are proven and then erased.
+import std.proof.array as arrays
+import std.proof.int as ints
+
+fn midpoint(a: Int, b: Int) -> Int
+  requires 0 <= a && a <= 1000000 && 0 <= b && b <= 1000000
+  ensures ints.min(a, b) <= result && result <= ints.max(a, b)
+{
+  ints.min_max(a, b)
+  (a + b) / 2
+}
+
+fn largest(a: Array[Int]) -> Int
+  requires a.len() >= 1
+  ensures result == arrays.max_of(a, a.len())
+{
+  let mut best = a[0]
+  for i in 1..<a.len()
+    invariant best == arrays.max_of(a, i)
+  {
+    if a[i] > best {
+      best = a[i]
+    }
+  }
+  arrays.max_upper_bound(a, a.len())
+  best
+}
+
+fn main() effects { Console } { println((midpoint(3, 8), largest([4, 9, 2]))) }

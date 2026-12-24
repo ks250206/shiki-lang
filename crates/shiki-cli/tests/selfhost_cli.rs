@@ -286,7 +286,16 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         serde_json::from_slice::<Value>(&legacy.stdout).unwrap()["backend"],
         "native"
     );
-    let note: Value = serde_json::from_slice(&legacy.stderr).unwrap();
+    // One JSON object per line: the deprecation, then the route.
+    let lines: Vec<Value> = std::str::from_utf8(&legacy.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [warning, note] = &lines[..] else {
+        panic!("{lines:?}")
+    };
+    assert_eq!(warning["code"], "SHK-B007");
     assert_eq!(note["actualRoute"], "legacy");
     assert!(note["message"].as_str().unwrap().contains("bundled runner"));
     assert_eq!(
@@ -662,11 +671,16 @@ async fn main() effects { Async, Console } {
         "{row}"
     );
     assert_eq!(row["span"]["startByte"], input.find("defer").unwrap());
-    let fallback = success(build(&["--explain"], "auto", true));
-    let text = String::from_utf8(fallback.stderr).unwrap();
-    assert!(text.contains("plain.shiki:5:3: note[SHK-B004]"), "{text}");
-    assert!(text.contains("await in a cleanup") && text.contains("bundled runner"));
-    assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+    // The default never bundles the interpreter instead (ADR 0368).
+    let refused = build(&["--explain"], "auto", true);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let text = String::from_utf8(refused.stderr).unwrap();
+    assert!(text.contains("plain.shiki:5:3: error[SHK-B001]"), "{text}");
+    assert!(text.contains("await in a cleanup") && text.contains("shiki run"));
+    assert_eq!(event("auto", "unsupported")["span"], row["span"]);
+    let legacy = success(build(&[], "legacy", true));
+    assert!(String::from_utf8_lossy(&legacy.stderr).starts_with("warning[SHK-B007]: "));
+    event("legacy", "legacy");
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
         b"Ok([2, 3])\nOk(())\n"
@@ -831,17 +845,14 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
 
     // Runner validation can fail after the host has accepted a handoff.
     fs::write(&src, r#"async fn main() effects { Async, Network } { let _ = await Http.serve_once("127.0.0.1:1", fn(m: String, p: String, b: String) { p }) }"#).unwrap();
-    let denied = build_to(&explain, "auto", true, "failed.exe");
+    let denied = build_to(&explain, "legacy", true, "failed.exe");
     assert_eq!(denied.status.code(), Some(1), "{denied:?}");
-    let d: Value = serde_json::from_slice(&denied.stderr).unwrap();
-    assert_eq!(
-        d["message"],
-        "Http.serve_once requires the native interpreter"
+    assert!(
+        String::from_utf8_lossy(&denied.stderr)
+            .contains("Http.serve_once requires the native interpreter"),
+        "{denied:?}"
     );
-    assert_eq!(
-        event("auto", "legacy_fallback")["reason"],
-        "core_unsupported"
-    );
+    event("legacy", "legacy");
     assert!(!dir.join("failed.exe").exists());
 
     // Both calls are unsupported. The first call must determine the diagnostic.
@@ -853,13 +864,12 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
     // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
     let _ = fs::remove_file(&exe);
     fs::write(&exe, "untouched").unwrap();
-    for (pipeline, actual) in [("core", "unsupported"), ("auto", "legacy_fallback")] {
+    for pipeline in ["core", "auto"] {
         let output = build(&explain, pipeline, true);
-        let refused = pipeline == "core";
-        assert_eq!(output.status.success(), !refused, "{output:?}");
-        let row = event(pipeline, actual);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let row = event(pipeline, "unsupported");
         assert_eq!(row["reason"], "core_unsupported");
-        assert_eq!(row["feature"], "native intrinsic");
+        assert_eq!(row["feature"], "native intrinsic ad.second_derivative");
         assert_eq!(
             row["span"],
             json!({"file":"plain.shiki", "startByte":start, "endByte":start+SECOND_DERIVATIVE.len()})
@@ -879,27 +889,18 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
             assert_eq!(d[key], row[key], "{key}");
         }
         assert!(!d["message"].as_str().unwrap().contains("Cranelift"));
-        if refused {
-            assert_eq!(d["code"], "SHK-B001");
-            assert!(output.stdout.is_empty());
-            assert_eq!(fs::read(&exe).unwrap(), b"untouched");
-            let object = build_to(
-                &["--emit", "obj", "--explain", "--format", "json"],
-                "core",
-                true,
-                "plain-object",
-            );
-            assert_eq!(object.status.code(), Some(1));
-            assert_eq!(object.stderr, output.stderr);
-            assert_eq!(event("core", "unsupported"), row);
-        } else {
-            assert_eq!(d["code"], "SHK-B004");
-            assert_eq!(
-                serde_json::from_slice::<Value>(&output.stdout).unwrap()["backend"],
-                "native"
-            );
-            success(Command::new(&exe).output().unwrap());
-        }
+        assert_eq!(d["code"], "SHK-B001");
+        assert!(output.stdout.is_empty());
+        assert_eq!(fs::read(&exe).unwrap(), b"untouched");
+        let object = build_to(
+            &["--emit", "obj", "--explain", "--format", "json"],
+            pipeline,
+            true,
+            "plain-object",
+        );
+        assert_eq!(object.status.code(), Some(1));
+        assert_eq!(object.stderr, output.stderr);
+        assert_eq!(event(pipeline, "unsupported"), row);
     }
     let text = build(&["--pipeline", "core"], "auto", true);
     assert_eq!(text.status.code(), Some(1));
@@ -960,11 +961,12 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
         assert_eq!(retry.stderr, refused.stderr);
         assert_eq!(event("core", "unsupported"), row);
         assert_eq!(fs::read(&exe).unwrap(), b"untouched");
-        let fallback = success(build(&explain, "auto", true));
-        assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
-        let retry = success(build(&explain, "auto", true));
-        assert_eq!(retry.stderr, fallback.stderr);
-        assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+        let default = build(&explain, "auto", true);
+        assert_eq!(default.status.code(), Some(1), "{default:?}");
+        assert_eq!(event("auto", "unsupported")["span"], row["span"]);
+        assert_eq!(fs::read(&exe).unwrap(), b"untouched");
+        success(build(&[], "legacy", true));
+        event("legacy", "legacy");
         assert_eq!(
             success(Command::new(&exe).output().unwrap()).stdout,
             expected.as_bytes()
@@ -1673,7 +1675,7 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
     assert_eq!(
         String::from_utf8(failed.stderr).unwrap().trim_end(),
         format!(
-            "plan.shiki:1:{}: error[SHK-B001]: native intrinsic",
+            "plan.shiki:1:{}: error[SHK-B001]: native intrinsic ad.second_derivative",
             start + 1
         )
     );

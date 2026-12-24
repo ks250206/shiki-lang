@@ -1,0 +1,15 @@
+import std.color
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let c = color.from_hex("#3366cc")?
+  println((c.to_u8(), c.to_hex(), c.to_hsl(), c.luminance()))
+  println(color.from_oklab(c.to_oklab())?.to_hex())
+  println(c.contrast_ratio(color.rgb(1.0, 1.0, 1.0)?))
+  println(c.mix_oklab(color.from_hsl(120.0, 0.5, 0.5)?, 0.25)?.to_hex())
+  println((color.viridis(0.3)?.to_hex(), color.coolwarm(0.5)?.to_hex()))
+  println(c.to_rgba(0.5)?.over(color.rgba(1.0, 0.0, 0.0, 1.0)?).to_hex())
+  println(color.from_hex("#12"))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

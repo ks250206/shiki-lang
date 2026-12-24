@@ -208,13 +208,17 @@ fn differential_execution_shard(shard: usize, shards: usize) {
         }
     });
     if shard == 0 {
-        for target in ["wasm", "native"] {
+        // Without Stage 2 a native build of a generator needs the deprecated
+        // bundle (ADR 0368).
+        for (target, pipeline) in [("wasm", "auto"), ("native", "legacy")] {
             let output = dir.path().join(target);
             let r = cli(&[
                 "build",
                 cases[0].to_str().unwrap(),
                 "--target",
                 target,
+                "--pipeline",
+                pipeline,
                 "-o",
                 output.to_str().unwrap(),
             ]);
@@ -354,7 +358,17 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             );
         };
         let binary = format!("{stem}.bin");
-        let built = run_in(&["build", file, "--target", "native", "-o", &binary]);
+        // The full runtime needs Stage 2 or the deprecated bundle (ADR 0368).
+        let built = run_in(&[
+            "build",
+            file,
+            "--target",
+            "native",
+            "--pipeline",
+            "legacy",
+            "-o",
+            &binary,
+        ]);
         assert!(
             built.status.success(),
             "{}",
@@ -1698,6 +1712,10 @@ async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             assert_eq!(diagnostic["code"], "SHK-B001", "{diagnostic}");
             if marker == "twice" {
                 assert_eq!(diagnostic["span"]["startByte"], src.find(marker).unwrap());
+            } else if target == "native" {
+                // Stage 0 stops at the async function itself (ADR 0368).
+                assert_eq!(diagnostic["actualRoute"], "unsupported", "{diagnostic}");
+                assert_eq!(diagnostic["span"]["startByte"], src.find("main").unwrap());
             } else {
                 assert!(
                     diagnostic["message"].as_str().unwrap().contains(marker),

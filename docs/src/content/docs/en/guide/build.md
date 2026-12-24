@@ -21,7 +21,7 @@ The release CLI uses the self-hosted Stage 2 compiler for native builds. For dev
    │  ├─ wasip2  → WASI Preview 2 component
    │  └─ wasm-gc → WasmGC module + ES host
    ├─ js → transpile → standalone ES module (+ optional WebGPU)
-   └─ fallback (native / wasm) → runner + source
+   └─ fallback (wasm only) → runner + source
 ```
 
 For native AOT, the system linker combines Cranelift objects with the C99 runtime `shiki-rt`. When a program needs extended standard library providers, the CLI links `libshiki_providers.a` on Unix or `shiki_providers.lib` on MSVC. For direct Preview 1 output it links the `shiki_providers.wasm` reactor into the module as needed. These [prebuilt providers](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md) ship with the CLI. Direct Preview 1 modules require Wasmtime 51+ with GC, function references and exceptions enabled.
@@ -41,15 +41,40 @@ shiki build app.shiki --target native --pipeline auto --explain
 SHIKI_PIPELINE_TRACE=routes.jsonl shiki build app.shiki --target native --pipeline core
 ```
 
-For native executables and Preview 1 modules, `auto` tries direct output first. Only programs outside the direct emitter’s supported range can trigger the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md). Type errors still fail the build. `core` rejects fallback and `legacy` explicitly selects the runner. For native builds, `--explain` reports the route and `SHIKI_PIPELINE_TRACE` appends a JSON record to the named file. The trace works for every target and never changes the build.
+By default, `shiki build --target native` writes an executable of machine code only. It contains neither the interpreter nor your source text. If a program is outside the range of the direct emitter, the build stops with a positioned `SHK-B001` and writes no executable. ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) Errors in the program itself, such as type errors, also stop the build. `--pipeline core` names the same route explicitly. `--explain` prints the route, and `SHIKI_PIPELINE_TRACE` appends a JSON record of it to the named file. The trace works for every target and never changes the build.
+
+```text title="Outside the supported range"
+$ shiki build wide.shiki --target native
+wide.shiki:2:17: error[SHK-B001]: stage2 unsupported: unsupported native build: unsupported Core literal; `shiki run` can still run this program
+```
+
+A failed build leaves an executable from an earlier build at the `-o` path as it was. Check the exit code, not whether the file exists, to know if the build succeeded.
+
+Native builds use the Stage 2 checker. It reports most errors as `shiki check` does, but some have another message or position, and it does not find every error yet, such as a violation of `@no_alloc`. Run `shiki check` as well before you distribute a program. ADR 0368 lists the differences.
+
+Keep using `shiki run` and `shiki test` for development runs and `@test` functions. Both use the reference interpreter, so they also accept programs that report `SHK-B001`. `shiki prove` checks proofs with a solver such as Z3 and does not run the program.
+
+For Preview 1 modules (`--target wasm`), `auto` bundles the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md) when a program is outside the range of the direct emitter. `core` rejects that fallback and `legacy` explicitly selects the runner.
 
 Native Core specializes functions with explicit `const N: Nat` arguments and keeps distinct tensor dimensions. For `a ?? b`, it evaluates `a` once and runs `b` only for `None`. If both operands have type `Option[Int]`, the result keeps that type. If `a` is `Some(None)` of type `Option[Option[Int]]` and `b` has type `Option[Int]`, the result is `None` and `b` does not run. String prefixes, structs and named enum variants can be matched with guards. A false guard continues at the next arm without evaluating the subject again.
 
 The Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=true)` rejects reachable host calls such as `Fs`, `Http` and `Sql` that the program does not handle itself. Direct Preview 1 output can use granted directories. [Preview 2 and WasmGC](../../reference/targets/) are AOT-only and have no runner fallback.
 
-When distributing a runner bundle, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
+When distributing a runner bundle, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. Use `--pipeline core` to restrict a Preview 1 build to direct output. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
 
-[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) made Stage 2 the primary native build path and tuned its performance. The [measurements](https://github.com/ks250206/shiki-lang/blob/main/benchmarks/native/phase-12.md) compare it with the previous path, Go and CPython, and list what is still slower. [Phase 13](https://github.com/ks250206/shiki-lang/issues/582) aims to make native AOT fully interpreter-free and phase out automatic fallback.
+### Bundling the interpreter is deprecated
+
+`shiki build --target native --pipeline legacy` packs the interpreter and your source text into one executable, as earlier versions did. The next version will remove it, so every such build prints the warning `SHK-B007`. The same applies when `SHIKI_PIPELINE=legacy` is set.
+
+If a build now stops with `SHK-B001`:
+
+1. Replace the feature at the reported position with a supported one. For example, use `Int` or the `BigInt` of `std.exact` instead of `I128`, and `Set` instead of `EnumSet`.
+2. If you do not need to distribute the program, run it with `shiki run`.
+3. Only if you cannot change the program yet, add `--pipeline legacy` and [open an issue](https://github.com/ks250206/shiki-lang/issues) for the feature you need.
+
+Native and bundled executables both accept `--policy FILE`, `--format=json` and program arguments after `--`.
+
+[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) made Stage 2 the primary native build path and tuned its performance. The [measurements](https://github.com/ks250206/shiki-lang/blob/main/benchmarks/native/phase-12.md) compare it with the previous path, Go and CPython, and list what is still slower. [Phase 13](https://github.com/ks250206/shiki-lang/issues/582) removed the automatic switch to the interpreter from default native builds. [ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md) compares executable size, startup, build time and run time.
 
 ## Serve an HTTP handler with Wasmtime
 
@@ -113,7 +138,7 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 The JIT and development object generator support checked Int arithmetic, comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) Unsupported programs report SHK-B001. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
 
-With `--target native --pipeline core`, Stage 2 also compiles these basic operations. Results and diagnostics, including their positions, match the interpreter. ([ADR 0362](https://github.com/ks250206/shiki-lang/blob/main/specification/0362-native-basic-operations.md)) The order of a `Map` or `Set` whose keys contain records or enums differs. The interpreter compares record fields and enum variants in the order of their names, and native code in the order of their declaration. This affects `keys()`, `values()`, `for` loops and printed output. Use `Int` or `String` keys, or sort the result, if both must agree. ([#591](https://github.com/ks250206/shiki-lang/issues/591) tracks this.)
+In native builds, Stage 2 also compiles these basic operations. Results, the order of a `Map` or `Set`, and diagnostics with their positions match the interpreter. ([ADR 0362](https://github.com/ks250206/shiki-lang/blob/main/specification/0362-native-basic-operations.md))
 
 - `**`, `gcd`, `clamp` and the `checked_*` methods of `Int`, and the mathematical functions of `F64`.
 - Range-checked arithmetic on `U8` to `U64` and `I8` to `I32`, arithmetic on quantities and complex numbers, and the operators of `std.exact`.

@@ -1,0 +1,304 @@
+{
+  "std": {
+    "std.ai": "tests/native-std/ai.shiki",
+    "std.archive": "tests/native-std/archive.shiki",
+    "std.audio": "tests/native-std/audio.shiki",
+    "std.autodiff": "tests/science/autodiff.shiki",
+    "std.battery": "tests/native-std/battery.shiki",
+    "std.bench": "tests/native-std/bench.shiki",
+    "std.binary": "tests/native-std/binary.shiki",
+    "std.bytes": "tests/native-std/archive.shiki",
+    "std.cache": "tests/native-std/cache.shiki",
+    "std.cli": "tests/native-std/cli.shiki",
+    "std.collections": "tests/conformance/handed-values.shiki",
+    "std.color": "tests/native-std/color.shiki",
+    "std.columnar": "tests/native-std/columnar.shiki",
+    "std.compress": "crates/shiki-cli/tests/fixtures/native_basic/compress.shiki",
+    "std.constants": "tests/native-std/constants.shiki",
+    "std.control": "tests/native-std/control.shiki",
+    "std.cron": "tests/native-std/cron.shiki",
+    "std.crypto": "tests/conformance/crypto.shiki",
+    "std.crystal": "tests/native-std/crystal.shiki",
+    "std.csv": "tests/conformance/csv.shiki",
+    "std.data": "tests/science-core/data.shiki",
+    "std.db": "tests/native-std/database.shiki",
+    "std.diag": "tests/native-std/diag.shiki",
+    "std.dsp": "tests/native-std/audio.shiki",
+    "std.eis": "tests/native-std/eis.shiki",
+    "std.email": "tests/native-std/email.shiki",
+    "std.env": "tests/native-std/host.shiki",
+    "std.eventstore": "tests/native-std/database.shiki",
+    "std.exact": "crates/shiki-cli/tests/fixtures/native_basic/exact.shiki",
+    "std.expr": "tests/native-std/expr.shiki",
+    "std.fft": "tests/science/fft.shiki",
+    "std.fs": "tests/native-std/host.shiki",
+    "std.fsm": "crates/shiki-cli/tests/wasmgc/std/fsm.shiki",
+    "std.geo": "tests/native-std/geo.shiki",
+    "std.geometry": "tests/science-core/geometry.shiki",
+    "std.gp": "tests/science-core/gp.shiki",
+    "std.graph": "tests/science-core/graph.shiki",
+    "std.hash": "crates/shiki-cli/tests/fixtures/native_basic/hash.shiki",
+    "std.hdf5": "tests/native-std/hdf5.shiki",
+    "std.html": "tests/native-std/html.shiki",
+    "std.http": "tests/native-std/net.shiki",
+    "std.i18n": "tests/native-std/i18n.shiki",
+    "std.ident": "tests/native-std/codecs.shiki",
+    "std.image": "crates/shiki-cli/tests/fixtures/native_basic/image.shiki",
+    "std.ini": "tests/native-std/ini.shiki",
+    "std.integrate": "tests/science/integrate.shiki",
+    "std.interp": "tests/science-core/boundaries.shiki",
+    "std.io": "tests/native-std/host.shiki",
+    "std.ip": "tests/native-std/ip.shiki",
+    "std.jwt": "crates/shiki-cli/tests/fixtures/jwt.shiki",
+    "std.learn": "tests/science-core/learning.shiki",
+    "std.linalg": "tests/native-std/control.shiki",
+    "std.log": "tests/native-std/log.shiki",
+    "std.markdown": "crates/shiki-cli/tests/wasmgc/std/markdown.shiki",
+    "std.math": "tests/science/fft.shiki",
+    "std.mime": "tests/native-std/mime.shiki",
+    "std.ml": "tests/science-core/scaling.shiki",
+    "std.modbus": "tests/native-std/modbus.shiki",
+    "std.mqtt": "tests/native-std/mqtt.shiki",
+    "std.msgpack": "tests/native-std/wire.shiki",
+    "std.nanoid": "tests/native-std/ids.shiki",
+    "std.net": "tests/native-std/net.shiki",
+    "std.netcdf": "tests/native-std/netcdf.shiki",
+    "std.nn": "tests/native-std/safetensors.shiki",
+    "std.numeric": "tests/science-core/curve.shiki",
+    "std.numpy": "tests/native-std/ai.shiki",
+    "std.opcua": "tests/native-std/opcua.shiki",
+    "std.optimize": "tests/science-core/objectives.shiki",
+    "std.order": "crates/shiki-cli/tests/fixtures/native_basic/language.shiki",
+    "std.otp": "tests/native-std/otp.shiki",
+    "std.parquet": "tests/native-std/parquet.shiki",
+    "std.path": "tests/conformance/syntax-ergonomics.shiki",
+    "std.pde": "tests/native-std/pde.shiki",
+    "std.plot.export.bitmap": "tests/native-std/export.shiki",
+    "std.plot.export.bold": "tests/native-std/export.shiki",
+    "std.plot.export.flate": "tests/native-std/export.shiki",
+    "std.plot.export.fonts": "tests/native-std/export.shiki",
+    "std.plot.export.regular": "tests/native-std/export.shiki",
+    "std.plot.export.svg": "tests/native-std/export.shiki",
+    "std.plot.export.truetype": "tests/native-std/export.shiki",
+    "std.plot.export.vector": "tests/native-std/export.shiki",
+    "std.plot.export": "tests/native-std/export.shiki",
+    "std.plot": "tests/native-std/export.shiki",
+    "std.polynomial": "tests/native-std/polynomial.shiki",
+    "std.process": "tests/native-std/host.shiki",
+    "std.prompt": "tests/native-std/prompt.shiki",
+    "std.proof.array": "tests/native-std/proof.shiki",
+    "std.proof.int": "tests/native-std/proof.shiki",
+    "std.protobuf": "tests/native-std/wire.shiki",
+    "std.random": "tests/conformance/std-numeric-formats.shiki",
+    "std.regex": "crates/shiki-cli/tests/wasmgc/std/regex.shiki",
+    "std.retry": "crates/shiki-cli/tests/fixtures/native_sync/retry.shiki",
+    "std.safetensors": "tests/native-std/safetensors.shiki",
+    "std.schema": "crates/shiki-cli/tests/wasmgc/std/schema.shiki",
+    "std.scpi": "tests/native-std/scpi.shiki",
+    "std.semver": "tests/native-std/semver.shiki",
+    "std.serde": "tests/native-std/template.shiki",
+    "std.session": "tests/native-std/session.shiki",
+    "std.signal": "tests/science-core/signal.shiki",
+    "std.sparse": "tests/native-std/pde.shiki",
+    "std.special": "tests/science/special.shiki",
+    "std.spectroscopy": "tests/native-std/xps.shiki",
+    "std.sql": "tests/native-std/database.shiki",
+    "std.stats": "tests/science-core/statistics.shiki",
+    "std.sync": "crates/shiki-cli/tests/fixtures/native_sync/retry.shiki",
+    "std.sys": "tests/native-std/host.shiki",
+    "std.template": "tests/native-std/template.shiki",
+    "std.test": "tests/native-std/testing.shiki",
+    "std.text": "tests/conformance/std-text-unicode.shiki",
+    "std.tiff": "tests/native-std/tiff.shiki",
+    "std.time": "crates/shiki-cli/tests/fixtures/native_basic/time.shiki",
+    "std.ui": "tests/native-std/ui.shiki",
+    "std.ulid": "tests/native-std/ids.shiki",
+    "std.uncertain": "tests/science-core/uncertainty.shiki",
+    "std.units": "crates/shiki-cli/tests/wasmgc/std/units.shiki",
+    "std.url": "tests/conformance/std-url-forms.shiki",
+    "std.uuid": "tests/native-std/ids.shiki",
+    "std.vector": "tests/science-core/grids.shiki",
+    "std.web": "tests/native-std/net.shiki",
+    "std.webformat": "tests/native-std/codecs.shiki",
+    "std.xml": "tests/conformance/std-regex-json.shiki",
+    "std.xps": "tests/native-std/xps.shiki",
+    "std.zarr": "tests/native-std/zarr.shiki"
+  },
+  "inputs": {
+    "tests/native-std/cli.shiki": {
+      "format": "text",
+      "exit": 3
+    },
+    "tests/native-std/database.shiki": {
+      "policy": {
+        "sqlite": true,
+        "databases": {
+          "app": {
+            "driver": "sqlite",
+            "path": "app.db",
+            "statements": {
+              "add": "INSERT INTO item(id,name) VALUES(?1,?2)"
+            }
+          }
+        },
+        "event_store": "events.db"
+      },
+      "sqlite": {
+        "app.db": "CREATE TABLE item(id INTEGER PRIMARY KEY, name TEXT)"
+      }
+    },
+    "tests/native-std/host.shiki": {
+      "policy": {
+        "files": {
+          "root": ".",
+          "allow": [
+            "read",
+            "create",
+            "modify"
+          ]
+        },
+        "environment": [
+          "SHIKI_ABSENT"
+        ],
+        "system": [
+          "platform"
+        ],
+        "spawns": [
+          {
+            "argv": [
+              "/bin/echo",
+              "done"
+            ]
+          }
+        ]
+      }
+    },
+    "tests/native-std/net.shiki": {
+      "policy": {
+        "network": [
+          "{address}"
+        ],
+        "listen": [
+          "{address}"
+        ]
+      },
+      "args": [
+        "{address}"
+      ]
+    }
+  },
+  "traps": {
+    "crates/shiki-cli/tests/fixtures/native_basic/traps.shiki": 52,
+    "crates/shiki-cli/tests/fixtures/native_basic/diverging.shiki": 78,
+    "crates/shiki-cli/tests/fixtures/native_basic/interleaving.shiki": 17
+  },
+  "proofs": {
+    "examples/verified-stdlib.shiki": {
+      "proven": [
+        "@::midpoint",
+        "@::last_digit",
+        "@::largest",
+        "@::total",
+        "@::reduced_denominator",
+        "@::is_png"
+      ]
+    },
+    "tests/proof/overflow.shiki": {
+      "function": "next",
+      "violation": {
+        "kind": "overflow",
+        "line": 4,
+        "column": 3
+      },
+      "values": {
+        "x": "9223372036854775807"
+      }
+    }
+  },
+  "gaps": {
+    "diagnostics/builtin_trait_indistinct.shiki": {
+      "status": "assigned_issue",
+      "issue": "#591",
+      "reason": "the Stage 2 checker does not see that Char does not satisfy the bound",
+      "outcome": "mismatch",
+      "diagnostic": "auto: built",
+      "native": {
+        "exit": 0,
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stderr": ""
+      }
+    },
+    "diagnostics/derive_ord_float.shiki": {
+      "status": "assigned_issue",
+      "issue": "#591",
+      "reason": "the Stage 2 checker accepts derive(Ord) with an F64 field",
+      "outcome": "mismatch",
+      "diagnostic": "auto: built",
+      "native": {
+        "exit": 0,
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stderr": ""
+      }
+    },
+    "diagnostics/discarded_push.shiki": {
+      "status": "assigned_issue",
+      "issue": "#591",
+      "reason": "the Stage 2 checker does not report a discarded result",
+      "outcome": "mismatch",
+      "diagnostic": "auto: built",
+      "native": {
+        "exit": 0,
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stderr": ""
+      }
+    },
+    "diagnostics/hole.shiki": {
+      "status": "assigned_issue",
+      "issue": "#591",
+      "reason": "the self-hosted parser does not know typed holes",
+      "outcome": "mismatch",
+      "diagnostic": "auto: SHK-P001 expected expression",
+      "native": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "{\"code\":\"SHK-P001\",\"column\":32,\"endColumn\":33,\"endLine\":2,\"line\":2,\"message\":\"expected expression\",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":44,\"file\":\"hole.shiki\",\"startByte\":43},\"suggestedFixes\":[]}\n"
+      }
+    },
+    "diagnostics/no_alloc_callee.shiki": {
+      "status": "assigned_issue",
+      "issue": "#591",
+      "reason": "the Stage 2 checker does not check @no_alloc",
+      "outcome": "mismatch",
+      "diagnostic": "auto: built",
+      "native": {
+        "exit": 0,
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stderr": ""
+      }
+    },
+    "diagnostics/no_alloc_concat.shiki": {
+      "status": "assigned_issue",
+      "issue": "#591",
+      "reason": "the Stage 2 checker does not check @no_alloc",
+      "outcome": "mismatch",
+      "diagnostic": "auto: built",
+      "native": {
+        "exit": 0,
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stderr": ""
+      }
+    },
+    "diagnostics/unknown_label.shiki": {
+      "status": "assigned_issue",
+      "issue": "#591",
+      "reason": "Stage 2 reports an unknown loop label with other words",
+      "outcome": "mismatch",
+      "diagnostic": "auto: SHK-T005 unknown loop label 'row",
+      "native": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "{\"code\":\"SHK-T005\",\"column\":7,\"endColumn\":20,\"endLine\":5,\"line\":5,\"message\":\"unknown loop label 'row\",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":90,\"file\":\"unknown_label.shiki\",\"startByte\":77},\"suggestedFixes\":[]}\n"
+      }
+    }
+  }
+}

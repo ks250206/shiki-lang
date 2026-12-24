@@ -1,0 +1,12 @@
+import std.zarr
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let meta = zarr.array_v3([3, 4], [2, 2], "int16", zarr.GzipCodec)?.with_units("mm")
+  let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+  let store = zarr.write(zarr.store(), "rain", meta, values)?
+  println(store.keys())
+  let back = zarr.read(store, "rain")?
+  println(back.at([2, 3])?)
+  println(back.unit()?.scale)
+  Ok(())
+}

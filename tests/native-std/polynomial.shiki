@@ -1,0 +1,13 @@
+import std.polynomial
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let p = polynomial.from_coeffs([-6.0, 11.0, -6.0, 1.0])?
+  println((p.degree(), p.eval(4.0), polynomial.real_roots(p, 0.0, 4.0, 32)?.len()))
+  let (q, r) = p.divmod(polynomial.from_coeffs([-1.0, 1.0])?)?
+  println((q.to_coeffs(), r.to_coeffs(), p.mul(q)?.degree(), p.sub(p)?.to_coeffs()))
+  println(polynomial.fit([0.0, 1.0, 2.0], [1.0, 2.0, 5.0], 2)?.to_coeffs().iter().map(fn(x: F64) { x.round() }).collect())
+  println(polynomial.from_coeffs([]))
+  Ok(())
+}
+
+fn main() effects { Console } { println(run()) }

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """The coverage check must notice new refusals and mismatches, and must not
 take a bundled interpreter for Native Core (#657)."""
+import argparse
 import json
 import stat
 import sys
 import tempfile
 import textwrap
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -19,7 +21,7 @@ HELLO = "fn main() effects { Console } { println(1) }\n"
 # Stands in for the CLI. The program's first comment selects what it does.
 FAKE = """\
 #!{python}
-import json, os, sys
+import hashlib, json, os, sys
 import time
 source = open("example_main.shiki").read()
 mode = source.split()[1]
@@ -41,7 +43,10 @@ if sys.argv[1] == "run":
     if mode == "fields":
         print(diagnostic(span=dict(file="a.shiki", startByte=1, endByte=2)), file=sys.stderr)
     sys.exit(0)
-pipeline = sys.argv[sys.argv.index("--pipeline") + 1]
+# The gate must build with the plain command that users type.
+pipeline = sys.argv[sys.argv.index("--pipeline") + 1] if "--pipeline" in sys.argv else "auto"
+if "auto" in sys.argv:
+    sys.exit("the default build names no pipeline")
 route = dict(frontend="stage2", actualRoute="core")
 if mode == "gap" and pipeline == "core":
     route["actualRoute"] = "unsupported"
@@ -52,7 +57,8 @@ if mode == "bundled":
 if mode != "silent":
     open(os.environ["SHIKI_PIPELINE_TRACE"], "a").write(json.dumps(route) + "\\n")
 if route["actualRoute"] == "unsupported":
-    print(json.dumps(dict(code="SHK-B001", message="explicit core native build: unsupported Core U8")), file=sys.stderr)
+    print(json.dumps(dict(code="SHK-B001", message=pipeline + " native build: unsupported Core U8", feature="unsupported Core U8",
+                          line=1, column=2, span=dict(file="p.shiki", startByte=1, endByte=2))), file=sys.stderr)
     sys.exit(1)
 exe = sys.argv[sys.argv.index("-o") + 1]
 script = "echo " + ("2" if mode in ("wrong", "clock") else "1")
@@ -65,6 +71,8 @@ if mode == "fields":
 with open(exe, "w") as f:
     f.write("#!/bin/sh\\n" + script + "\\n")
 os.chmod(exe, 0o755)
+digest = hashlib.sha256(open(exe, "rb").read()).hexdigest()
+print(json.dumps(dict(abiVersion=3, backend="native", compilerVersion="0", features=[], schemaVersion=1, sha256=digest, target="{target}")))
 """
 
 
@@ -92,7 +100,8 @@ class Routes(unittest.TestCase):
 
     def test_mismatches(self):
         def error(start, code="SHK-R007"):
-            return json.dumps({"code": code, "message": "m", "span": {"startByte": start, "endByte": 9}})
+            return json.dumps({"code": code, "message": "m", "line": 1, "column": start,
+                               "span": {"file": "p.shiki", "startByte": start, "endByte": 9}})
 
         trap = {"exit": 1, "stdout": "", "stderr": error(3)}
         self.assertEqual(nc.judge(CORE, trap, trap)[0], "pass")
@@ -106,16 +115,18 @@ class Routes(unittest.TestCase):
             self.assertEqual(nc.judge(CORE, trap, native), ("mismatch", detail))
 
     def test_stderr_is_compared_whole(self):
+        span = {"file": "a", "startByte": 1, "endByte": 2}
+
         def line(**fields):
+            fields = {"code": "SHK-R001", "line": 1, "column": 2, "span": span, **fields}
             return {**OUT, "exit": 1, "stderr": json.dumps(fields) + "\n"}
 
-        span = {"startByte": 1, "endByte": 2}
         for a, b in (
             (line(a=1), line(a=2)),
-            (line(code="C", span={**span, "file": "a"}), line(code="C", span={**span, "file": "b"})),
-            (line(code="C", severity="error"), line(code="C", severity="warning")),
-            (line(code="C", suggestedFixes=[]), line(code="C", suggestedFixes=[1])),
-            (line(code="C"), {**line(code="C"), "stderr": "plain\n"}),
+            (line(), line(span={**span, "file": "b"})),
+            (line(severity="error"), line(severity="warning")),
+            (line(suggestedFixes=[]), line(suggestedFixes=[1])),
+            (line(), {**line(), "stderr": "plain\n"}),
             (OUT, {**OUT, "stderr": "\n"}),
             (OUT, {**OUT, "stdout": "1"}),
         ):
@@ -140,6 +151,35 @@ class Routes(unittest.TestCase):
                 self.assertEqual(nc.judge(core, reference, native), ("timeout", detail))
         self.assertEqual(nc.judge_check(late, late), ("timeout", "stage0, stage2"))
 
+    def test_two_equal_crashes_are_no_pass(self):
+        crash = {"exit": -11, "stdout": "", "stderr": ""}
+        panic = {"exit": 101, "stdout": "", "stderr": "thread 'main' panicked at src/main.rs:1:2:\n"}
+        gap = {**CORE, "exit": 1, "actualRoute": "unsupported"}
+        for core, reference, native, detail in (
+            (CORE, crash, crash, "interpreter: signal 11, native: signal 11"),
+            (CORE, OUT, crash, "native: signal 11"),
+            (CORE, panic, panic, "interpreter: panic, native: panic"),
+            ({**CORE, "exit": -6}, OUT, None, "build: signal 6"),
+            ({**CORE, "exit": 0xC0000005}, OUT, None, "build: status 0xc0000005"),
+            # A listed gap needs a sound reference too.
+            (gap, crash, None, "interpreter: signal 11"),
+        ):
+            with self.subTest(detail):
+                self.assertEqual(nc.judge(core, reference, native), ("crash", detail))
+        self.assertEqual(nc.judge_check(crash, crash), ("crash", "stage0: signal 11, stage2: signal 11"))
+        # A program may choose this exit code.
+        self.assertEqual(nc.abnormal({"exit": 101, "stdout": "", "stderr": ""}), "")
+
+    def test_the_reference_is_checked_before_the_gap(self):
+        gap = {**CORE, "exit": 1, "actualRoute": "unsupported"}
+        wrong = {"exit": 1, "stdout": "", "stderr": json.dumps({"code": "SHK-T001", "line": 1, "column": 1, "span": {"file": "p"}})}
+        loose = {"exit": 1, "stdout": "", "stderr": json.dumps({"code": "SHK-R001", "message": "m"})}
+        for core in (CORE, gap):
+            for reference in (wrong, loose, {**OUT, "exit": 3}):
+                self.assertEqual(nc.judge(core, reference, reference)[0], "invalid")
+        self.assertEqual(nc.judge(CORE, {**OUT, "exit": 3}, {**OUT, "exit": 3}, 3), ("pass", ""))
+        self.assertEqual(nc.judge(CORE, OUT, OUT, 3)[0], "invalid")
+
     def test_check_only_needs_two_acceptances(self):
         bad = {"exit": 1, "stdout": "", "stderr": json.dumps({"code": "SHK-N001", "message": "m"})}
         self.assertEqual(nc.judge_check(OUT, OUT), ("check_only", ""))
@@ -156,7 +196,7 @@ class EndToEnd(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.cli = self.root / "shiki"
-        self.cli.write_text(textwrap.dedent(FAKE).format(python=sys.executable))
+        self.cli.write_text(textwrap.dedent(FAKE).format(python=sys.executable, target=nc.host_target()))
         self.cli.chmod(self.cli.stat().st_mode | stat.S_IXUSR)
 
     def compare(self, mode, auto=False, kind="run"):
@@ -238,7 +278,7 @@ class Classification(unittest.TestCase):
             with self.subTest(wrong):
                 self.assertEqual(problems(stdout=wrong), ["changed"])
         self.assertEqual(problems(stderr="x"), ["changed"])
-        self.assertEqual(problems("timeout", "native", exit="timeout"), ["changed"] * 3)
+        self.assertEqual(problems("timeout", "native", exit="timeout"), ["timeout"])
         gone = {"outcome": "rejected", "detail": "stdout", "native": None}
         self.assertEqual(self.problems(gone, {"a": self.PINNED}), ["changed"] * 2)
 
@@ -246,9 +286,13 @@ class Classification(unittest.TestCase):
         entries = nc.load_manifest(nc.MANIFEST)["examples"]
         loose = [k for k, e in entries.items() if e["outcome"] != "rejected" and not e.get("native")]
         self.assertEqual(loose, [])
-        # conformance/map-set-from.shiki now matches the interpreter and was promoted out of the manifest.
-        enum_keys = [e for k, e in entries.items() if k.startswith("conformance/map-set-from.shiki#")]
-        self.assertEqual(enum_keys, [])
+        # ADR 0368: enum keys have the order of the interpreter.
+        self.assertEqual([k for k in entries if k.startswith("conformance/map-set-from.shiki#")], [])
+
+    def test_the_reviewed_number_of_gaps(self):
+        """ADR 0368 lists them. Another number is a decision."""
+        outcomes = Counter(e["outcome"] for e in nc.load_manifest(nc.MANIFEST)["examples"].values())
+        self.assertEqual(outcomes, {"rejected": 57, "mismatch": 1})
 
     def test_records_are_complete_and_unique(self):
         chosen = [example(HELLO, "a.md"), example(HELLO, "b.md")]
@@ -268,6 +312,50 @@ class Classification(unittest.TestCase):
                 path.write_text(json.dumps({"examples": {"a": {**self.ENTRY, **change}}}))
                 with self.assertRaises(ValueError):
                     nc.load_manifest(path)
+
+    def test_nothing_excuses_an_unsound_run(self):
+        pinned = {"exit": "timeout", "stdout": "", "stderr": ""}
+        for outcome in ("timeout", "crash", "invalid"):
+            entry = {**self.ENTRY, "outcome": outcome, "native": pinned}
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.json"
+                path.write_text(json.dumps({"examples": {"a": entry}}))
+                with self.assertRaises(ValueError):
+                    nc.load_manifest(path)
+            self.assertEqual(self.problems({"outcome": outcome, "detail": "d", "native": pinned}, {"a": entry}), [outcome])
+
+    def test_a_key_that_occurs_twice_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            entry = json.dumps(self.ENTRY)
+            path.write_text(f'{{"examples": {{"a": {entry}, "b": {entry}}}}}')
+            self.assertEqual(sorted(nc.load_manifest(path)["examples"]), ["a", "b"])
+            for text in (f'{{"examples": {{"a": {entry}, "a": {entry}}}}}', f'{{"examples": {{}}, "examples": {{"a": {entry}}}}}'):
+                path.write_text(text)
+                with self.assertRaisesRegex(ValueError, "twice"):
+                    nc.load_manifest(path)
+
+
+class Shards(unittest.TestCase):
+    def test_only_real_shards(self):
+        self.assertEqual([nc.shard(v) for v in ("1/1", "4/4", "2/12")], [(1, 1), (4, 4), (2, 12)])
+        for value in ("5/4", "0/4", "1/0", "0/0", "-1/4", "1", "1/4/4", "a/b", ""):
+            with self.subTest(value), self.assertRaises(argparse.ArgumentTypeError):
+                nc.shard(value)
+
+    def test_the_shards_are_the_whole_and_never_empty(self):
+        every = [["a", "b"], ["c"], ["d"], ["e"], ["f", "g"]]
+        for count in range(1, 6):
+            parts = [nc.select(every, (k, count), None, list) for k in range(1, count + 1)]
+            self.assertEqual(sorted(i for p in parts for e in p for i in e), list("abcdefg"))
+        self.assertEqual(nc.select(every, (1, 1), "g", list), [["f", "g"]])
+        for part, only in (((6, 6), None), ((1, 1), "none"), ((2, 5), "a")):
+            with self.assertRaises(SystemExit) as stopped:
+                nc.select(every, part, only, list)
+            self.assertNotIn(stopped.exception.code, (0, None))
+        # Two shards would not see an id that each of them has once.
+        with self.assertRaises(ValueError):
+            nc.select([["a"], ["a"]], (1, 2), None, list)
 
 
 class Extraction(unittest.TestCase):

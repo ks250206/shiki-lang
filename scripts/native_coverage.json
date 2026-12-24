@@ -1,12 +1,5 @@
 {
  "examples": {
-  "conformance/array-constants.shiki#17c75cb6e3": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "a default body that uses the type parameter of its trait",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unknown type 'T'"
-  },
   "conformance/async-methods.shiki#10bcfd078e": {
    "status": "assigned_issue",
    "issue": "#591",
@@ -21,26 +14,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core type Vector"
   },
-  "conformance/bitfields.shiki#d7a73be650": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "structs with a declared bit field layout",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core binary layout"
-  },
   "conformance/bits.shiki#6f64a31206": {
    "status": "assigned_issue",
    "issue": "#591",
    "reason": "I128 and U128 have no Core representation",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core I128"
-  },
-  "conformance/builtin-trait-impls.shiki#5d080243b7": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "a trait implemented for tuples of several lengths leaves an open instance",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core open instance"
   },
   "conformance/explicit-type-arguments-imported.shiki#1f7baa12da": {
    "status": "assigned_issue",
@@ -73,9 +52,9 @@
   "conformance/generic-traits.shiki#67bcca3481": {
    "status": "assigned_issue",
    "issue": "#591",
-   "reason": "a default body that uses the type parameter of its trait",
+   "reason": "a bound on two instances of one generic trait, each with its own associated type",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 expected String, found T"
+   "diagnostic": "SHK-B001 expected Int, found String"
   },
   "conformance/json-serde.shiki#f46cd5e487": {
    "status": "assigned_issue",
@@ -83,20 +62,6 @@
    "reason": "EnumSet and EnumMap have no Core representation",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core EnumSet[Perm]"
-  },
-  "conformance/language-fixes.shiki#4e53a59407": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "a value that implements Iterator as the argument of zip or chain",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core a user iterator as the argument of zip"
-  },
-  "conformance/lemmas.shiki#2dbdfa38b7": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "a call of a lemma fn, which the interpreter erases",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core function modifier"
   },
   "conformance/lossless-conversions.shiki#60aa8d575e": {
    "status": "assigned_issue",
@@ -129,9 +94,9 @@
   "conformance/standard-traits.shiki#4a05937d7a": {
    "status": "assigned_issue",
    "issue": "#591",
-   "reason": "the associated type T.Error of a bound",
+   "reason": "the associated type T.Output of an operator bound when T is String",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 expected T.Error, found String"
+   "diagnostic": "SHK-B001 unsupported Core String.Output"
   },
   "conformance/std-api-additions.shiki#b877e4d363": {
    "status": "assigned_issue",
@@ -147,26 +112,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core call Linear.solve"
   },
-  "conformance/struct-defaults.shiki#bde8cc2804": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "default() of a generic struct whose argument has no Default",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 expected Bag[NoDef], found Bag"
-  },
   "conformance/struct-grad.shiki#afe4e3123b": {
    "status": "assigned_issue",
    "issue": "#591",
    "reason": "gradients of a callback with Tensor operations",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 native object emission failed: unsupported feature: tensor operation in AD callback"
-  },
-  "conformance/supertraits.shiki#5c1e9892a6": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "an associated function whose result does not fix the type parameter of its impl, such as Box.of[U] in impl[T] Box[T]",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core open instance"
   },
   "conformance/task-handlers.shiki#ab4cfba9b1": {
    "status": "assigned_issue",
@@ -201,14 +152,14 @@
    "issue": "#591",
    "reason": "second derivatives and nested differentiation",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic"
+   "diagnostic": "SHK-B001 native intrinsic ad.second_derivative"
   },
   "guide/autodiff.mdx#59a8bf5dde": {
    "status": "assigned_issue",
    "issue": "#591",
    "reason": "second derivatives and nested differentiation",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic"
+   "diagnostic": "SHK-B001 native intrinsic ad.second_derivative"
   },
   "guide/autodiff.mdx#b57d0cda93": {
    "status": "assigned_issue",
@@ -217,40 +168,19 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method stop_gradient"
   },
-  "guide/bitfields.md#bba9b4bb18": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "structs with a declared bit field layout",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core binary layout"
-  },
-  "guide/bitfields.md#cbda26fc64": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "structs with a declared bit field layout",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core binary layout"
-  },
-  "guide/bitfields.md#f133cc0ac0": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "structs with a declared bit field layout",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core binary layout"
-  },
   "guide/classification.md#1c49e344bb": {
    "status": "assigned_issue",
    "issue": "#591",
-   "reason": "Cnn.softmax_fit has no provider",
+   "reason": "F64.stop_gradient has no Core method",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Cnn.softmax_fit"
+   "diagnostic": "SHK-B001 unsupported Core method stop_gradient"
   },
   "guide/classification.md#b7af0ed76e": {
    "status": "assigned_issue",
    "issue": "#591",
-   "reason": "Cnn.softmax_fit has no provider",
+   "reason": "F64.stop_gradient has no Core method",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Cnn.softmax_fit"
+   "diagnostic": "SHK-B001 unsupported Core method stop_gradient"
   },
   "guide/cli-tools.md#8c2c06a68b": {
    "status": "assigned_issue",
@@ -306,13 +236,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core call Console.capture"
   },
-  "guide/eis.mdx#de41569341": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "Eis.fit has no provider",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Eis.fit"
-  },
   "guide/email.md#57e2767a58": {
    "status": "assigned_issue",
    "issue": "#591",
@@ -347,13 +270,6 @@
    "reason": "GcHeap has no Core representation",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core type GcHeap"
-  },
-  "guide/getting-started.mdx#06b7d50550": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "a blanket impl such as impl[T: Reportable] Framed for T",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 no method 'framed' on Sample"
   },
   "guide/host-effects.md#4af5783096": {
    "status": "assigned_issue",
@@ -404,20 +320,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method inverse"
   },
-  "guide/neural.md#098a7ceea9": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "the training loop of std.nn calls primitives without a native intrinsic",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic"
-  },
-  "guide/neural.md#49bd289f2c": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "the training loop of std.nn calls primitives without a native intrinsic",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic"
-  },
   "guide/numerics.md#b09cb1d8b9": {
    "status": "assigned_issue",
    "issue": "#591",
@@ -438,13 +340,6 @@
    "reason": "coordinates() on an array of quantities",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method coordinates"
-  },
-  "guide/proof.md#4750dc1688": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "a call of a lemma fn, which the interpreter erases",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core function modifier"
   },
   "guide/science.md#2f2f2f4477": {
    "status": "assigned_issue",
@@ -508,20 +403,6 @@
    "reason": "Soa has no Core representation",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core type Soa"
-  },
-  "next/traits.md#3fb54d1716": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "iterating over a value that implements Iterator",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 cannot iterate over Countdown"
-  },
-  "next/traits.md#c3b47a8117": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "a trait instance used as the callee, Conv[Int].conv(p)",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core missing type"
   },
   "reference/http.md#d831b17305": {
    "status": "assigned_issue",

@@ -1,0 +1,14 @@
+import std.log
+
+fn run() -> Result[Unit, String] effects { Console } {
+  let rec = log.record(log.Warn, "svc", "low \"disk\"", [("free", "3 GB")]).with_field("host", "山")
+  println(rec.to_text())
+  println(rec.to_json())
+  println((log.parse_level("error")?.rank(), log.should_log(log.Debug, log.Info), log.parse_level("loud")))
+  log.emit(rec, log.Info)
+  log.emit_json(rec, log.Error)
+  log.info("svc", "started")
+  log.emit_with(rec, log.Debug, fn(line: String) { Err("sink: " + line.len().to_string()) })
+}
+
+fn main() effects { Console } { println(run()) }

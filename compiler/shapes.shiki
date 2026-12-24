@@ -552,7 +552,28 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   let mut names: Array[(String, Int)] = []
   for pair in table.ids.iter() { names = names.push(pair) }
   for (name, _) in names.sort_by_key(fn(x: (String, Int)) { x.1 }) {
-    table = Table { items: table.items.push(declaration(table, g, modules, name)?), ..table }
+    let shape = match declaration(table, g, modules, name) {
+      Ok(shape) => shape,
+      // A type without a declaration has no position of its own.
+      Err(d) if d.at.start == 0 && d.at.end == 0 => return Err(first_use(entries, name, d)),
+      Err(d) => return Err(d),
+    }
+    table = Table { items: table.items.push(shape), ..table }
   }
   Ok(table)
+}
+
+fn mentions(t: Ty, name: String) -> Bool {
+  key(t) == name || types.parts(t).iter().any(fn(a: Ty) { mentions(a, name) })
+}
+
+// Report a type at the first expression that has it.
+fn first_use(entries: Array[(resolve.Loc, Ty)], name: String, d: resolve.Problem) -> resolve.Problem {
+  let mut best: Option[resolve.Loc] = None
+  for (at, t) in entries {
+    if at.start >= at.end || at.start >= ir.SYNTHETIC || !mentions(t, name) { continue }
+    let first = match best { Some(b) => (at.file, at.start, at.end) < (b.file, b.start, b.end), None => true }
+    if first { best = Some(at) }
+  }
+  match best { Some(at) => resolve.problem(d.code, at, d.message), None => d }
 }

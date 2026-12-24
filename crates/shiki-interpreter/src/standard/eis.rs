@@ -360,7 +360,7 @@ fn floats(v: &V, max: usize) -> Data<Vec<f64>> {
             }
             Ok(out)
         }
-        _ => xs.iter().map(finite).collect(),
+        _ => xs[..].iter().map(finite).collect(),
     }
 }
 fn ints(v: &V, max: usize) -> Data<Vec<i64>> {
@@ -374,7 +374,7 @@ fn ints(v: &V, max: usize) -> Data<Vec<i64>> {
         crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
             Ok(p.data.iter().map(|&w| w as i64).collect())
         }
-        _ => Ok(xs.iter().map(V::integer).collect()),
+        _ => Ok(xs[..].iter().map(V::integer).collect()),
     }
 }
 fn finite(v: &V) -> Data<f64> {

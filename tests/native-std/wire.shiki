@@ -1,0 +1,15 @@
+import std.msgpack as mp
+import std.protobuf as pb
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let packed = mp.encode(mp.Dict([(mp.Str("id"), mp.Int(7)), (mp.Str("ok"), mp.Bool(true))]))?
+  println(packed)
+  println(mp.decode(packed)?.get("id"))
+
+  let schema = pb.parse_proto("syntax = \"proto3\"; message Reading { int64 id = 1; double volts = 2; repeated sint32 deltas = 3; }")?
+  let msg = pb.VMessage("Reading", [("id", pb.VInt(150)), ("volts", pb.VFloat(3.7)), ("deltas", pb.VList([pb.VInt(-1), pb.VInt(2)]))])
+  let wire = pb.encode_message(schema, msg)?
+  println(wire)
+  println(pb.decode_message(schema, "Reading", wire)?.get("deltas"))
+  Ok(())
+}

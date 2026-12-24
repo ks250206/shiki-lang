@@ -926,13 +926,21 @@ impl Plan {
     }
 }
 
-fn values(v: &V, limit: usize) -> Data<&[V]> {
+fn length(v: &V, limit: usize) -> Data<usize> {
     let V::Array(xs, _) = v else {
         unreachable!("checked array")
     };
     if xs.len() > limit {
         return Err("CNN element limit exceeded".into());
     }
+    Ok(xs.len())
+}
+// An array of arrays, which no buffer packs.
+fn values(v: &V, limit: usize) -> Data<&[V]> {
+    length(v, limit)?;
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
     Ok(xs)
 }
 fn scalar(v: &V) -> Data<f64> {
@@ -962,7 +970,7 @@ fn floats(v: &V, limit: usize) -> Data<Vec<f64>> {
             }
             Ok(res)
         }
-        _ => xs.iter().map(scalar).collect(),
+        _ => xs[..].iter().map(scalar).collect(),
     }
 }
 fn indices(v: &V, limit: usize) -> Data<Vec<usize>> {
@@ -1019,7 +1027,7 @@ fn softmax_fit(args: &[V], limit: usize) -> Data<V> {
     {
         return Err("invalid softmax settings".into());
     }
-    let d = values(&rows[0], limit)?.len();
+    let d = length(&rows[0], limit)?;
     if d < 2 || size(&[d, classes], 65536)? as u64 * n as u64 * steps as u64 > (1 << 33) {
         return Err("softmax training work limit exceeded".into());
     }
@@ -1080,12 +1088,10 @@ fn run(name: &str, args: &[V]) -> Data<V> {
     let shape = indices(&args[1], 4)?;
     let count = size(&shape, limit)?;
     if name == "Cnn.batch" {
-        if !matches!(shape.len(), 2 | 4) || values(&args[2], limit)?.len() != count {
+        if !matches!(shape.len(), 2 | 4) || length(&args[2], limit)? != count {
             return Err("expected [N,D] or [N,C,H,W] batch".into());
         }
-        for x in values(&args[2], limit)? {
-            scalar(x)?;
-        }
+        floats(&args[2], limit)?;
         return Ok(V::Lit(L::Unit));
     }
     if name == "Cnn.cross_entropy" {
