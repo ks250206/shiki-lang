@@ -1,0 +1,15 @@
+// I128 and U128 to F64 around the powers of two where every low bit is lost.
+fn main() effects { Console } {
+  for k in [52u128, 53u128, 62u128, 63u128, 64u128, 65u128, 115u128, 116u128, 122u128, 123u128, 124u128, 125u128, 126u128, 127u128] {
+    let x = 1u128 << k
+    // Half a unit in the last place, and one more bit.
+    let half = if k > 53u128 { 1u128 << (k - 53u128) } else { 0u128 }
+    println((k, x.to_f64().to_bits(), (x - 1u128).to_f64().to_bits(), (x + 1u128).to_f64().to_bits()))
+    println(((x + half).to_f64().to_bits(), (x + half + 1u128).to_f64().to_bits(), (x + 3u128 * half).to_f64().to_bits()))
+  }
+  for k in [62i128, 63i128, 64i128, 123i128, 124i128, 125i128, 126i128] {
+    let x = 1i128 << k
+    println((k, x.to_f64().to_bits(), (-x).to_f64().to_bits(), (-x - 1i128).to_f64().to_bits(), (1i128 - x).to_f64().to_bits()))
+  }
+  println((U128.MAX.to_f64(), I128.MAX.to_f64(), I128.MIN.to_f64(), (-(1i128 << 124i128)).to_f64()))
+}

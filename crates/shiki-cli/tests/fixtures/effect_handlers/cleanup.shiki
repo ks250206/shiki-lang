@@ -1,0 +1,30 @@
+// The cleanup of the body still sees the handler. The cleanup of the clause
+// runs before the body resumes.
+effect Ask(x: Int) -> Int
+
+fn leaf(x: Int) -> Int effects { Console, Ask } {
+  defer { println(Ask(60)) }
+  errdefer { println(5) }
+  println(1)
+  let y = Ask(x)
+  println(4)
+  x + y
+}
+
+fn body() -> Int effects { Console, Ask } {
+  defer { println(8) }
+  errdefer { println(7) }
+  leaf(10)
+}
+
+fn main() effects { Console } {
+  defer { println(11) }
+  errdefer { println(9) }
+  let delta = 2
+  println(Ask.handle(body, fn(x: Int) effects { Console } {
+    defer { println(3) }
+    errdefer { println(0) }
+    println(2)
+    x + delta
+  }))
+}

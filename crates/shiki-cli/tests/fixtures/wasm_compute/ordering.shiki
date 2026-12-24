@@ -1,0 +1,49 @@
+// `Ord` of a declared type and std.order.Reverse decide the order of values;
+// Map and Set keep the structural order of their keys (#643).
+import std.order
+
+@derive(Eq, Hash)
+struct P { a: Int, b: Int }
+
+impl Ord for P {
+  fn cmp(self: Self, other: Self) -> Int { other.b - self.b }
+}
+
+struct Holder { items: Deque[Int] }
+
+fn main() effects { Console } {
+  let x = P { a: 1, b: 1 }
+  let y = P { a: 2, b: 3 }
+  let z = P { a: 0, b: 3 }
+  println((x < y, x <= y, x > y, y >= z, y == z))
+  println([x, y, z].sorted())
+  println([(1, x), (1, y), (0, x)].sorted())
+  println([(1, x), (1, y), (0, x)].iter().max())
+  println([x, y].sort_by_key(fn(p: P) { p }))
+  println([x, y, z].iter().max_by_key(fn(p: P) { p }))
+  println([3, 1, 2].sort_by_key(fn(n: Int) { order.Reverse(n) }))
+  println([(1, "b"), (2, "a"), (1, "c")].sort_by_key(fn(p: (Int, String)) { (p.0, order.Reverse(p.1)) }))
+  println([1.0, 0.0 / 0.0, -1.0].sort_by_key(fn(v: F64) { order.Reverse(v) }))
+  println([Some(2), None, Some(1)].sorted())
+  println([[2, 1], [2], [1, 9]].sorted())
+  println([x, y].iter().to_max_heap())
+  println(Set.new().insert(y).insert(x).iter().collect())
+  println(Map.new().insert(y, 1).insert(x, 2))
+
+  println([3, 1, 2].iter().to_deque())
+  println(Holder { items: [3, 1].iter().to_deque() })
+  println(Some([1.5, 2.0].iter().to_deque()))
+  println([3, 1, 2].iter().to_max_heap())
+  println([3, 1, 2].iter().to_min_heap())
+  println([1, 2].iter())
+  let mut heap: BinaryHeap[(String, Int)] = BinaryHeap.max_by_key(fn(p: (String, Int)) { p.0 })
+  for p in [("b", 1), ("a", 2), ("b", 3)] { heap = heap.push(p) }
+  while let Some((top, rest)) = heap.pop() {
+    println(top)
+    heap = rest
+  }
+  let mut deque: Deque[String] = Deque.new()
+  deque = deque.push_back("a").push_front("b").push_back("c")
+  for s in deque { println(s) }
+  println((deque.len(), deque.front(), deque.pop_back()))
+}

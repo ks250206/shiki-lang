@@ -1,0 +1,127 @@
+// ADR 0148. Every copy of a Cell reaches one box, whatever holds the copy, and
+// the value inside keeps value semantics.
+type Step = fn() -> Int effects { State }
+
+struct Meter { name: String, hits: Cell[Int] }
+enum Slot { Empty, Full(Cell[Int]) }
+enum List { Nil, Cons(Int, List) }
+struct Point { x: Int, tags: Array[String] }
+struct Handle { add: fn(Int) -> Unit effects { State }, read: Step }
+
+impl Meter {
+  fn hit(self: Self) effects { State } { self.hits.update(fn(n: Int) { n + 1 }) }
+}
+
+fn bump(c: Cell[Int]) -> Cell[Int] effects { State } {
+  c.set(c.get() + 1)
+  c
+}
+
+fn swap[T: Send](c: Cell[T], next: T) -> T effects { State } { c.replace(next) }
+fn fill[T: Send](x: T) -> Cell[T] effects { State } { Cell.new(x) }
+
+fn counter(start: Int) -> Step effects { State } {
+  let n = Cell.new(start)
+  fn() effects { State } {
+    n.update(fn(x: Int) { x + 1 })
+    n.get()
+  }
+}
+
+fn handle(start: Int) -> Handle effects { State } {
+  let n = Cell.new(start)
+  Handle {
+    add: fn(k: Int) effects { State } { n.set(n.get() + k) },
+    read: fn() effects { State } { n.get() },
+  }
+}
+
+fn length(l: List) -> Int { match l { List.Nil => 0, List.Cons(_, rest) => 1 + length(rest) } }
+
+fn main() effects { Console, State } {
+  let a = Cell.new(1)
+  let b = a
+  let twin = Cell.new(1)
+  b.set(5)
+  println((a.get(), b.get(), twin.get()))
+  println((bump(bump(a)).get(), b.get()))
+
+  // Records, enums, tuples, arrays and an optional value.
+  let m = Meter { name: "door", hits: a }
+  let copy = m
+  let renamed = Meter { name: "gate", ..m }
+  m.hit()
+  copy.hit()
+  renamed.hit()
+  println((a.get(), m.hits.get(), renamed.name))
+  let cells = [a, twin, a]
+  cells[2].set(100)
+  let pair = (twin, a)
+  pair.0.set(7)
+  for c in cells { c.update(fn(n: Int) { n + 1 }) }
+  println((cells[0].get(), pair.0.get(), pair.1.get()))
+  match Slot.Full(a) {
+    Slot.Full(c) => c.set(-1),
+    Slot.Empty => {},
+  }
+  if let Some(c) = Some(a) { c.set(c.get() * 3) }
+  println(b.get())
+
+  // Closures share what they capture, also through the fields of a record.
+  let next = counter(10)
+  let same = next
+  let other = counter(0)
+  println((next(), same(), other(), next()))
+  let h = handle(1)
+  (h.add)(4)
+  (h.add)(5)
+  println((h.read)())
+
+  // One generic definition, and each representation of a value.
+  let n = fill(3)
+  let old = swap(n, 4)
+  println((old, n.get()))
+  let flag = fill(false)
+  flag.update(fn(x: Bool) { !x })
+  let letter = fill('a')
+  let ratio = fill(1.5)
+  ratio.update(fn(x: F64) { x * 2.0 })
+  println((flag.get(), letter.replace('雪'), letter.get(), ratio.get()))
+  let unit = fill(())
+  unit.set(())
+  println(unit.get())
+  let word = fill("snow")
+  word.update(fn(s: String) { s + "🌍" })
+  println((swap(word, ""), word.get().is_empty()))
+  let point = fill(Point { x: 1, tags: ["p"] })
+  point.update(fn(p: Point) { Point { x: p.x + 1, tags: p.tags.push("q") } })
+  println(point.get())
+  let maybe: Cell[Option[(Int, String)]] = Cell.new(None)
+  println(maybe.replace(Some((1, "one"))))
+  println(maybe.get())
+  let counts: Cell[Map[Int, Int]] = Cell.new(Map.new())
+  for k in [3, 1, 3] {
+    counts.update(fn(m: Map[Int, Int]) { m.insert(k, m.get(k).unwrap_or(0) + 1) })
+  }
+  println(counts.get())
+  let seen: Cell[Set[Int]] = Cell.new(Set.new())
+  seen.update(fn(s: Set[Int]) { s.insert(2).insert(1) })
+  println((seen.get(), seen.replace(Set.new()).len(), seen.get()))
+  let list = fill(List.Nil)
+  for i in 0..<1000 { list.update(fn(l: List) { List.Cons(i, l) }) }
+  println(length(list.get()))
+
+  // A value that was read does not follow the cell, and the reverse.
+  let xs: Cell[Array[Int]] = Cell.new([1])
+  let mut before = xs.get()
+  xs.update(fn(ys: Array[Int]) { ys.push(2) })
+  before[0] = 9
+  let mut after = xs.get()
+  after = after.push(3)
+  println((before, xs.get(), after))
+  let grid = Cell.new([[1], [2, 3]])
+  grid.update(fn(g: Array[Array[Int]]) { g.push([4]) })
+  println((grid.get().len(), grid.replace([])[2]))
+  println((grid.get(), xs, [xs], Meter { name: "z", hits: twin }))
+  println(xs.to_string())
+}

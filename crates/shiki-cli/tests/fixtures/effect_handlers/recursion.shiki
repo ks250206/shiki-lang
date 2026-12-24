@@ -1,0 +1,21 @@
+effect Step(n: Int) -> Int
+
+fn sum(n: Int) -> Int effects { Step } { if n == 0 { 0 } else { Step(n) + sum(n - 1) } }
+
+// Every level installs one more handler, which forwards to the one below.
+fn stack(n: Int) -> Int effects { Step } {
+  if n == 0 { Step(0) } else { Step.handle(fn() effects { Step } { stack(n - 1) }, fn(x: Int) effects { Step } { Step(x + 1) }) }
+}
+
+// A handler that stayed installed would make every later search longer.
+fn repeat(n: Int) -> Int {
+  let mut sum = 0
+  for i in 0..<n { sum += Step.handle(fn() effects { Step } { Step(i) }, fn(x: Int) { x % 2 }) }
+  sum
+}
+
+fn main() effects { Console } {
+  println(repeat(20000))
+  println(Step.handle(fn() effects { Step } { sum(1000) }, fn(n: Int) { n * 2 }))
+  println(Step.handle(fn() effects { Step } { stack(100) }, fn(n: Int) { n * 1000 }))
+}

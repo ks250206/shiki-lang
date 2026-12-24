@@ -1,0 +1,5 @@
+module std.csv
+
+pub fn native_columns(text: String, delimiter: Char) -> Result[Array[(String, Array[Option[String]])], String] {
+  if delimiter == ',' { Ok([(text, [None])]) } else { Err("delimiter") }
+}

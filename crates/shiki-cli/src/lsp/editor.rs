@@ -42,18 +42,18 @@ impl Server {
         let doc = self.docs.get(&path).ok_or("the document is not open")?;
         let cursor = offset(&doc.text, &params["position"]).ok_or("invalid position")?;
         let cursor = super::navigate::normalize(&doc.text, cursor);
+        let mut loaded = Loaded::default();
         let blocked =
             |d: Diagnostic| format!("cannot rename while the file has errors: {}", d.message);
-        let program = self.program(&path, &mut vec![]).map_err(blocked)?;
+        let program = self.program(&path, &mut loaded).map_err(blocked)?;
         let checked = shiki_interpreter::check(&program).map_err(blocked)?;
-        self.rename(&path, &program, &checked, cursor, method, params)
+        self.rename(&path, (&loaded, &program, &checked), cursor, method, params)
     }
 
     fn rename(
         &self,
         path: &Path,
-        program: &Program,
-        checked: &Checked<'_>,
+        (loaded, program, checked): (&Loaded, &Program, &Checked<'_>),
         cursor: usize,
         method: &str,
         params: &Value,
@@ -70,6 +70,8 @@ impl Server {
                 .iter()
                 .find(|t| t.kind == Kind::Ident && t.span.start <= cursor && cursor < t.span.end)?;
             let word = token.text(text);
+            // These spans are of the program. The tokens are of the document.
+            let written = |s: Span| loaded.written(s).filter(|s| s.file == 0);
             let decl = program
                 .structs
                 .iter()
@@ -78,12 +80,10 @@ impl Server {
                 .chain(program.declared_traits().map(|t| &t.name))
                 .chain(program.aliases.iter().map(|a| &a.name))
                 .chain(program.consts.iter().map(|c| &c.name))
-                .find(|n| {
-                    n.span.file == 0
-                        && !n.span.is_synthetic()
-                        && text.get(n.span.start..n.span.end) == Some(word)
-                })?
+                .filter(|n| n.span.file == 0 && !n.span.is_synthetic())
+                .find(|n| loaded.slice(n.span) == Some(word))?
                 .span;
+            let declared = written(decl)?;
             // Fields, variants and members share the spelling but not the
             // name: `w.Circle`, `Shape.Circle`, `W { Circle: 1 }` and the
             // declarations of fields and variants are left alone.
@@ -97,6 +97,8 @@ impl Server {
                         .iter()
                         .flat_map(|e| e.variants.iter().map(|(v, _)| v.span)),
                 )
+                .filter(|s| !s.is_synthetic())
+                .filter_map(written)
                 .collect();
             let symbol = |i: Option<usize>| {
                 i.and_then(|i| tokens.get(i))
@@ -113,27 +115,32 @@ impl Server {
                         && matches!(symbol(i.checked_sub(1)), Some("{" | "," | "(")))
             };
             let at = tokens.iter().position(|t| t.span == token.span)?;
-            if token.span != decl && !names_item(at) {
+            if token.span != declared && !names_item(at) {
                 return None;
             }
             let uses = (0..tokens.len())
-                .filter(|&i| names_item(i) && tokens[i].span != decl)
+                .filter(|&i| names_item(i) && tokens[i].span != declared)
                 .map(|i| tokens[i].span)
                 .collect::<Vec<_>>();
             Some((token.span, decl, uses))
         });
+        // An edit of text that only the frozen parser reads is impossible.
+        let written = |s: Span| loaded.written(s).ok_or_else(nothing);
         let symbol = checked
-            .symbol_at(0, cursor)
+            .symbol_at(0, loaded.checked_offset(cursor))
             .and_then(|(site, decl, _)| Some((site, decl?)));
         let (site, decl, uses) = match (symbol, spelled) {
-            (Some((site, decl)), _) => (site, decl, checked.references(decl)),
+            (Some((site, decl)), _) => {
+                let uses = checked.references(decl).into_iter().map(written);
+                (written(site)?, decl, uses.collect::<Result<_, _>>()?)
+            }
             (None, Some(spelled)) => spelled,
             (None, None) => return Err(nothing()),
         };
         if decl.file != 0 {
             return Err("only names declared in this file can be renamed".into());
         }
-        let name = text.get(decl.start..decl.end).ok_or_else(nothing)?;
+        let name = loaded.slice(decl).ok_or_else(nothing)?;
         let local = functions(program).any(|f| {
             f.name.span.file == 0 && f.name.span.end <= decl.start && decl.end <= f.body.span.end
         });
@@ -252,6 +259,11 @@ impl Server {
 
         // Map byte endpoints into the new source. Rechecking only the type
         // would miss a capture by an unrelated binding of the very same type.
+        let shorthands: std::collections::HashSet<Span> = shorthands
+            .into_iter()
+            .filter_map(|s| loaded.written(s))
+            .collect();
+        let decl = written(decl)?;
         let mut sites = uses;
         sites.push(decl);
         sites.sort_unstable();
@@ -302,17 +314,23 @@ impl Server {
         };
         let conflict =
             || format!("renaming '{name}' to '{replacement}' would change what names refer to");
+        let mut renamed = Loaded::default();
         let candidate = self
-            .program_source(path, &new, &mut vec![])
+            .program_source(path, &new, &mut renamed)
             .map_err(|_| conflict())?;
         let after = shiki_interpreter::check(&candidate).map_err(|_| conflict())?;
+        // Compare in the text of the client, because the host may rewrite the
+        // new text in another way.
+        let pair = |loaded: &Loaded, (s, d)| Some((loaded.written(s)?, loaded.written(d)?));
         let original = checked
             .resolved_bindings()
+            .filter_map(|p| pair(loaded, p))
             .map(|(s, d)| (shift(s), shift(d)))
             .collect::<BTreeMap<_, _>>();
         let shifted_decl = shift(decl);
         let after_bindings: BTreeMap<_, _> = after
             .resolved_bindings()
+            .filter_map(|p| pair(&renamed, p))
             .filter(|(s, d)| !(expanded_fields.contains(s) && *d != shifted_decl))
             .collect();
         if original != after_bindings {
@@ -350,14 +368,15 @@ impl Server {
     }
 }
 
-pub(super) fn hints(text: &str, checked: &Checked<'_>, requested: &Value) -> Option<Value> {
+pub(super) fn hints(loaded: &Loaded, checked: &Checked<'_>, requested: &Value) -> Option<Value> {
+    let text = loaded.text(0);
     let start = offset(text, &requested["start"])?;
     let end = offset(text, &requested["end"])?;
     let tokens = tokens(text)?;
     let mut hints = vec![];
     let lines = Positions::new(text);
     let mut hint = |name: Token| {
-        if let Some(ty) = checked.type_at(name.span) {
+        if let Some(ty) = checked.type_at(loaded.checked_span(name.span)) {
             hints.push(
                 json!({"kind":1,"position":lines.position(name.span.end),"label":format!(": {ty}")}),
             );
@@ -465,7 +484,7 @@ fn active_call(prefix: &str) -> Option<(Token, usize)> {
 fn help(
     f: &Function,
     checked: &Checked<'_>,
-    source: &str,
+    loaded: &Loaded,
     index: usize,
     method: bool,
 ) -> Option<Value> {
@@ -478,12 +497,11 @@ fn help(
         let name = f.name.text.rsplit("::").next().unwrap_or(&f.name.text);
         format!("fn {}", name.replace('@', "."))
     } else {
-        source
-            .get(f.name.span.start..f.body.span.start)?
-            .split_once('(')?
-            .0
-            .trim()
-            .to_owned()
+        let head = Span {
+            end: f.body.span.start,
+            ..f.name.span
+        };
+        loaded.slice(head)?.split_once('(')?.0.trim().to_owned()
     };
     let labels: Vec<_> = f
         .params
@@ -492,7 +510,13 @@ fn help(
         .skip(usize::from(method))
         // Generated parameters (ADR 0108) carry a `%` that keeps them apart
         // from user names; the label shows the plain name.
-        .map(|((n, _), ty)| format!("{}: {ty}", n.text.trim_start_matches('%')))
+        .map(|((n, _), ty)| {
+            let name = match loaded.slice(n.span) {
+                Some("_") => "_",
+                _ => n.text.trim_start_matches('%'),
+            };
+            format!("{name}: {ty}")
+        })
         .collect();
     let label = format!("{head}({}) -> {ret}{}", labels.join(", "), f.effects);
     let parameters = labels
@@ -511,11 +535,11 @@ impl Server {
     pub(super) fn signature_help(&self, path: &Path, text: &str, cursor: usize) -> Option<Value> {
         let prefix = &text[..cursor];
         let (name, index) = active_call(prefix)?;
-        let mut files = vec![];
-        if let Ok(program) = self.program(path, &mut files)
+        let mut loaded = Loaded::default();
+        if let Ok(program) = self.program(path, &mut loaded)
             && let Ok(checked) = shiki_interpreter::check(&program)
         {
-            let (_, decl, _) = checked.symbol_at(0, name.span.start)?;
+            let (_, decl, _) = checked.symbol_at(0, loaded.checked_offset(name.span.start))?;
             let target = decl?;
             let f = program
                 .functions
@@ -527,7 +551,7 @@ impl Server {
                 .iter()
                 .flat_map(|i| &i.methods)
                 .any(|m| m.name.span == target);
-            return help(f, &checked, &files[target.file].1, index, method);
+            return help(f, &checked, &loaded, index, method);
         }
 
         // A trailing comma and missing delimiters are normal while typing.
@@ -606,25 +630,25 @@ impl Server {
         {
             return None;
         }
-        let mut files = vec![];
         let program = self
-            .program_source(path, &prefix[..words[cut].span.start], &mut files)
+            .program_source(path, &prefix[..words[cut].span.start], &mut loaded)
             .ok()?;
         let checked = shiki_interpreter::check(&program).ok()?;
         let f = program
             .functions
             .iter()
             .find(|f| f.name.span.file == 0 && f.name.text.trim_start_matches("@::") == spelling)?;
-        help(f, &checked, text, index, false)
+        help(f, &checked, &loaded, index, false)
     }
 }
 
 pub(super) fn proof(
-    files: &Sources,
+    loaded: &Loaded,
     program: &Program,
     checked: &Checked<'_>,
     cursor: usize,
 ) -> Option<Value> {
+    let files = &loaded.files;
     let text = &files[0].1;
     let words = tokens(text)?;
     let f = functions(program).find(|f| {
@@ -646,8 +670,8 @@ pub(super) fn proof(
         for e in expressions {
             goals.push(json!({
                 "kind": kind,
-                "expression": &text[e.span.start..e.span.end],
-                "range": range(text, e.span)
+                "expression": loaded.slice(e.span)?,
+                "range": range(loaded.text(0), loaded.written(e.span)?)
             }));
         }
     }
@@ -658,9 +682,17 @@ pub(super) fn proof(
         for failure in violations {
             let file = usize::try_from(failure["file"].as_u64()?).ok()?;
             let at = usize::try_from(failure["startByte"].as_u64()?).ok()?;
-            let (uri, src) = files.get(file)?;
+            let uri = &files.get(file)?.0;
+            let at = Span {
+                file,
+                start: at,
+                end: at,
+            };
             failure["uri"] = json!(uri);
-            failure["position"] = position(src, at);
+            if let Some(at) = loaded.written(at) {
+                failure["startByte"] = json!(at.start);
+                failure["position"] = position(loaded.text(file), at.start);
+            }
         }
     }
     Some(report)

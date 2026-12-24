@@ -1,0 +1,18 @@
+// 22,369,624 digits are the longest base64 text, and one that decodes to
+// 16,777,218 bytes. Two of padding leave exactly 16 MiB.
+fn doubled(text: String, n: Int) -> String {
+  let mut out = text
+  for _ in 0..<n { out = out + out }
+  out
+}
+
+fn main() effects { Console } {
+  let part = doubled("A", 20)
+  let text = doubled(part, 4) + doubled(part, 2) + part + "A".repeat(349526)
+  for (name, end) in [("over", "AA"), ("one over", "A="), ("full", "=="), ("bad", "A*"), ("long", "AAA")] {
+    let whole = text + end
+    println((name, whole.byte_len(), Bytes.from_base64(whole).map(fn(x) { x.len() })))
+    println(Bytes.from_base64url(whole).map(fn(x) { x.len() }))
+  }
+  println(Bytes.from_base64url(text).map(fn(x) { x.len() }))
+}

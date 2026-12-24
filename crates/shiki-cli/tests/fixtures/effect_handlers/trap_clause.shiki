@@ -1,0 +1,21 @@
+// The clause traps. The cleanup of the paused body can use the handler again,
+// and the cleanup outside sees the outer one: each entry is removed once.
+effect Ask(x: Int) -> Int
+
+fn body() -> Int effects { Console, Ask } {
+  defer { println(Ask(2)) }
+  Ask(1)
+}
+
+fn middle() -> Int effects { Console, Ask } {
+  defer { println(Ask(3)) }
+  Ask.handle(body, fn(x: Int) effects { Console } {
+    defer { println("clause " + x.to_string()) }
+    10 / (x - 1)
+  })
+}
+
+fn main() effects { Console } {
+  defer { println("last") }
+  println(Ask.handle(middle, fn(x: Int) { x * 1000 }))
+}

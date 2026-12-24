@@ -1,0 +1,7 @@
+// The C bridge of the compiler, with the exact signature of link.shiki.
+extern "C" fn shiki_emit_v1(directory: Array[Int]) -> Int effects { Unsafe }
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  println(await shiki_emit_v1([47])?)
+  Ok(())
+}

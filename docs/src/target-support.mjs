@@ -59,8 +59,8 @@ export const TARGET_COLUMNS = [
 
 const WASM_GC_NO = {
   status: 'no',
-  ja: 'Wasm-GC の対応範囲外',
-  en: 'Outside the supported Wasm-GC subset',
+  ja: '未対応（Wasm-GC にホスト操作か provider がありません）',
+  en: 'Unsupported (no host operation or provider on Wasm-GC)',
 }
 
 const NO_CARGO_LIB = (feat) => ({
@@ -298,11 +298,11 @@ const MODULE_OVERRIDES = {
     playground: partial('一部対応（parse / 単調増加生成ヘルパーは動作）', 'Partial (parse & monotonic helpers work)'),
   }),
 
-  // ---- Crypto family (standard.rs:575-581 rejects wasm/Playground; JS has crypto.mjs!) ----
+  // ---- Crypto family (standard.rs:575-581 rejects Playground; JS has crypto.mjs!) ----
   crypto: {
     interpreter: full('完全対応（Random.bytes を使う鍵・ノンス生成は --policy random:true 要）', 'Full support (key/nonce generation via Random.bytes requires policy random:true)'),
     native: full('完全対応（同梱: crypto）', 'Full support (bundled: crypto)'),
-    wasm: partial('一部対応（直接出力で同梱の暗号プロバイダを使用）', 'Partial (bundled crypto provider on the direct backend)'),
+    wasm: full('完全対応（同梱の暗号プロバイダ）', 'Full support (bundled crypto provider)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（crypto.mjs で暗号プリミティブは動作。Random.bytes は非対応のため呼び出し側で鍵/ノンスを渡す）', 'Partial (crypto primitives work via crypto.mjs; Random.bytes unsupported so pass keys/nonces explicitly)'),
     playground: no('未対応（ブラウザ WASM ビルドでは std.crypto は利用不可）', 'Unsupported (std.crypto is disabled in the browser WASM build)'),
@@ -311,7 +311,7 @@ const MODULE_OVERRIDES = {
   jwt: {
     interpreter: full('完全対応', 'Full support'),
     native: full('完全対応（同梱: binary, crypto）', 'Full support (bundled: binary, crypto)'),
-    wasm: no('未対応（std.crypto 依存のため WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled on WASM)'),
+    wasm: full('完全対応（同梱の暗号プロバイダ）', 'Full support (bundled crypto provider)'),
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（crypto.mjs + bytes.mjs で HS256 署名・検証が動作）', 'Full support (HS256 signing & verification work via crypto.mjs + bytes.mjs)'),
     playground: no('未対応（std.crypto 依存のためブラウザ WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled in Playground WASM)'),
@@ -320,7 +320,7 @@ const MODULE_OVERRIDES = {
   session: {
     interpreter: full('完全対応', 'Full support'),
     native: full('完全対応（同梱: binary, crypto）', 'Full support (bundled: binary, crypto)'),
-    wasm: no('未対応（std.crypto 依存のため WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled on WASM)'),
+    wasm: full('完全対応（同梱の暗号プロバイダ）', 'Full support (bundled crypto provider)'),
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（crypto.mjs + bytes.mjs で署名付きセッションが動作）', 'Full support (signed sessions work via crypto.mjs + bytes.mjs)'),
     playground: no('未対応（std.crypto 依存のためブラウザ WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled in Playground WASM)'),
@@ -418,6 +418,25 @@ const MODULE_OVERRIDES = {
 
 // Direct commands have no bundled interpreter fallback. A module can
 // use the operations that the Core emitter and its provider facades lower.
+// Every public function of these modules lowers to Core on wasm, wasip2 and
+// wasm-gc without the interpreter (ADR 0357).
+const CORE_FULL = new Set(`archive audio autodiff battery binary bytes cache
+  bench collections color compress constants control cron crypto crystal data db diag
+  dsp exact expr fft fsm geo geometry gp graph hash html i18n ident ini
+  integrate interp ip jwt learn markdown math mime msgpack order otp path polynomial
+  prompt protobuf random regex schema semver serde session signal special
+  spectroscopy template test text units url webformat xml`.split(/\s+/))
+// These also need host operations, typed codecs or numerical providers.
+const CORE_PARTIAL = new Set(`ai columnar csv http image linalg log ml nanoid
+  netcdf nn numeric numpy optimize parquet plot retry sparse stats tiff time ui
+  ulid uncertain uuid vector xps zarr`.split(/\s+/))
+const CORE_NONE = new Set('eis email modbus mqtt opcua pde safetensors scpi'.split(' '))
+const CORE = full('完全対応（Core として直接生成）', 'Full support (generated directly from Core)')
+const CORE_SOME = partial(
+  '一部対応（計算だけの関数。型付きの直列化、ホスト操作、数値計算 provider は対象外）',
+  'Partial (compute-only functions, without typed codecs, host operations and numerical providers)',
+)
+const CORE_NOT = no('未対応（直接生成できない操作に依存）', 'Unsupported (depends on operations without direct lowering)')
 const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）', 'Partial (directly supported Core operations)')
 const COMMAND_MODULES = {
   net: no('std.net の代わりに Dns.resolve、Tcp.exchange、Udp の組み込み操作を直接呼び出します', 'Use the Dns.resolve, Tcp.exchange and Udp builtins directly. The std.net wrappers are unavailable.'),
@@ -425,20 +444,22 @@ const COMMAND_MODULES = {
   fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除）', 'Partial (read, create, list, rename and remove under granted roots)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
   cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
-  crypto: partial('一部対応（同梱の暗号プロバイダ）', 'Partial (bundled crypto provider)'),
 }
 
 export function moduleTargetSupport(slug) {
   const support = MODULE_OVERRIDES[slug] ?? purePortable()
-  const wasip2 = COMMAND_MODULES[slug] ?? (support.wasm.status === 'no' ? support.wasm : DIRECT_WASI)
-  return { ...support, wasip2 }
+  const core = CORE_FULL.has(slug) ? CORE : CORE_PARTIAL.has(slug) ? CORE_SOME : null
+  const wasip2 = COMMAND_MODULES[slug]
+    ?? core
+    ?? (CORE_NONE.has(slug) ? CORE_NOT : support.wasm.status === 'no' ? support.wasm : DIRECT_WASI)
+  const wasm_gc = core && support.wasm_gc.status !== 'partial' ? core : support.wasm_gc
+  return { ...support, wasm_gc, wasip2 }
 }
 
 export function builtinTargetSupport(typeName) {
-  const wasip2 = typeName === 'Tensor'
-    ? no('テンソルの GPU 実行には --target gpu または --webgpu を使います', 'Use --target gpu or --webgpu for GPU tensors.')
-    : DIRECT_WASI
-  return { ...builtinSupport(typeName), wasip2 }
+  const support = builtinSupport(typeName)
+  const wasm_gc = support.wasm_gc.status === 'no' && typeName !== 'Cell' ? DIRECT_WASI : support.wasm_gc
+  return { ...support, wasm_gc, wasip2: DIRECT_WASI }
 }
 
 function builtinSupport(typeName) {
@@ -447,7 +468,7 @@ function builtinSupport(typeName) {
       interpreter: full('完全対応（CPU / 自動微分対応）', 'Full support (CPU & autodiff)'),
       native: full('完全対応（BLAS / LLVM 最適化経路あり）', 'Full support (with optimized numeric kernels)'),
       wasm: full('完全対応（CPU WASI P1）', 'Full support (CPU WASI P1)'),
-      wasm_gc: partial('--webgpu で行列積・要素演算・行集約・自動微分に対応', 'Use --webgpu for matmul, elementwise ops, row reductions and autodiff.'),
+      wasm_gc: partial('CPU で基本演算・行列積・solve に対応。--webgpu で GPU 実行と自動微分に対応', 'Core operations, matmul and solve on the CPU. Use --webgpu for the GPU and autodiff.'),
       js: partial('基本演算・自動微分に対応。--webgpu で GPU 実行可。CNN・FFT などは対象外', 'Core tensor ops and autodiff, optionally with --webgpu. Excludes CNN and FFT.'),
       playground: full('完全対応（ブラウザ CPU Wasm で動作）', 'Full support (runs on browser CPU Wasm)'),
       browser: no('未対応（Tensor は WIT 境界型の対象外）', 'Unsupported (Tensor has no WIT representation)'),

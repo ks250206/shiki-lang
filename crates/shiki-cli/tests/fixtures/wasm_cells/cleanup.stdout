@@ -1,0 +1,20 @@
+2
+fall: inner c b body e a
+1
+return: d c b a
+Ok(0)
+mode 0: e c a
+Err("q")
+mode 1: e d! c b! a
+Err("q")
+mode 2: e d! c b! a
+Ok(3)
+mode 3: e c a
+Err("tail")
+mode 4: e f! c b! a
+(None, Some(2))
+option: a b a
+21
+loops: k1 k2 i0 i1 k1 k2 i2 l11 l21 end
+(21, 0)
+nested: small f1 f2 outer1 outer2

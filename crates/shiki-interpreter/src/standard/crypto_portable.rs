@@ -191,7 +191,7 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
         "Crypto.ed25519_public" | "Crypto.ed25519_sign" => {
             let mut seed = Zeroizing::new([0u8; 32]);
             fill_fixed(&a[0], &mut seed)?;
-            let pair = SigningKey::from_bytes(&*seed);
+            let pair = SigningKey::from_bytes(&seed);
             if name == "Crypto.ed25519_public" {
                 output(pair.verifying_key().as_bytes())
             } else {
@@ -206,8 +206,8 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
             let mut sig = Zeroizing::new([0u8; 64]);
             fill_fixed(&a[2], &mut sig)?;
             let valid = canonical_point(&public)
-                && VerifyingKey::from_bytes(&*public)
-                    .is_ok_and(|key| key.verify(&msg, &Signature::from_bytes(&*sig)).is_ok());
+                && VerifyingKey::from_bytes(&public)
+                    .is_ok_and(|key| key.verify(&msg, &Signature::from_bytes(&sig)).is_ok());
             Ok(V::Lit(L::Bool(valid)))
         }
         "Crypto.password_hash" | "Crypto.password_verify" => {

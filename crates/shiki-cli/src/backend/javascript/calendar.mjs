@@ -818,3 +818,7 @@ function calendarOp(name, args, span) {
     throw e;
   }
 }
+
+export { calendarOp };
+import { array, variant } from "../wasmgc/values.mjs";
+import { TZ_DATA_BLOB, TZ_DATA_NAMES, TZ_DATA_SPANS } from "../wasmgc/tzdata.mjs";

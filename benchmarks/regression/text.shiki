@@ -1,0 +1,21 @@
+// Issue #660. Indexing, len() and accumulation read and copy each byte a
+// bounded number of times. The second text leaves the ASCII path.
+fn scan(s: String) -> Int {
+  let mut score = 0
+  let mut i = 0
+  while i < s.len() {
+    if s[i..<i + 1] == "7" { score += i }
+    i += 1
+  }
+  score
+}
+
+fn main() effects { Console } {
+  let mut ascii = ""
+  let mut mixed = "雪"
+  for i in 0..<4000 {
+    ascii = f"{ascii}{i}"
+    mixed = f"{mixed}{i % 10}é"
+  }
+  println((ascii.len(), scan(ascii), mixed.len(), mixed.byte_len(), scan(mixed)))
+}

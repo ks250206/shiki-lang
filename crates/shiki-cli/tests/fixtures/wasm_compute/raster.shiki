@@ -1,0 +1,23 @@
+// The pixel operations of std.image, by CRC-32 of the result (#643).
+import std.image
+import std.hash
+fn show(r: Result[image.Image, String]) -> String {
+  match r { Ok(im) => im.width.to_string() + "x" + im.height.to_string() + " " + hash.crc32(im.pixels).to_string(), Err(e) => e }
+}
+fn main() effects { Console } {
+  let mut data: Array[Int] = []
+  for i in 0..<6000 { data = data.push((i * i / 7 + i % 13) % 256) }
+  for (w, h) in [(1, 1), (7, 5), (30, 30), (3, 200), (40, 11)] {
+    let im = image.rgb(w, h, data[0..<3 * w * h]).unwrap()
+    println(show(Ok(im)))
+    println(show(image.gray(im)))
+    for (a, b) in [(1, 1), (2, 3), (7, 5), (13, 60), (100, 99), (4096, 3), (5, 4096), (4096, 17), (0, 4), (-1, 2), (300, 300)] { println((w, h, a, b, show(image.resize(im, a, b)))) }
+    for k in [[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], [0.1, 0.2, -0.3, 0.4, 0.5, 0.06, 0.07, 0.8, -0.9], [0.5, 0.25, 0.125, 0.5, 0.5, 0.25, 0.0, 0.0, -0.5], [1e308, 1e308, 1e308, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [1.0]] { println(show(image.convolve(im, k))) }
+    for (x, y, a, b) in [(0, 0, 1, 1), (1, 2, 3, 3), (0, 0, w, h), (-1, 0, 1, 1), (0, 0, 0, 1), (6, 4, 1, 1), (6, 4, 2, 1)] { println(show(image.crop(im, x, y, a, b))) }
+  }
+  println(show(image.rgb(2, 2, [1, 2, 3])))
+  println(show(image.rgb(1, 1, [1, 2, 300])))
+  println(show(image.rgb(1, 1, [1, 2, 3, 4])))
+  println(show(image.decode([1, 2, 3, 4])))
+  println(show(image.decode([66, 77, 3, 4])))
+}

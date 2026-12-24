@@ -1,0 +1,9 @@
+// The effect row of a field names an operation that only WASI has.
+struct Source { next: fn(Int) -> Int effects { Clock } }
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let source = Source { next: fn(n: Int) effects { Clock } { n + 1 } }
+  println((source.next)(4))
+  println(await Clock.now_millis()? > 0)
+  Ok(())
+}

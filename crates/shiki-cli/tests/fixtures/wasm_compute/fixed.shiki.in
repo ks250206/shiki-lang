@@ -1,0 +1,28 @@
+// Every method, operator and format of the fixed-width type @W (#643).
+fn show(vs: Array[@W], one: @W, bits: Int) effects { Console } {
+  for a in vs {
+    println((a, "q", Some(a), [a]))
+    println(f"{a.to_string()} {a.wrapping_neg()} {a.checked_neg()} {a.checked_abs()} {a.signum()} {a.count_ones()} {a.count_zeros()} {a.leading_zeros()} {a.trailing_zeros()} {a.swap_bytes()} {a.to_int()} {a.to_f64()}")
+    println(f"{a.to_string_radix(16)} {a.to_string_radix(2)} {a.to_string_radix(36)} {a.to_i8()} {a.to_i16()} {a.to_i32()} {a.to_u8()} {a.to_u16()} {a.to_u32()} {a.to_u64()} {a.to_i128()} {a.to_u128()}")
+    println(f"{a:>50} {a:<5}|")
+    println(format("{0:+} {0:,} {0:#x} {0:X} {0:b} {0:o} {0:020} {0:?}", a))
+    println(f"{~a} {a & @W.MAX} {a | one} {a ^ 3@w} {a >> one}")
+    for k in [0, 1, 3, bits - 1, bits, bits + 1, -1, Int.MIN, Int.MAX] { println(f"{a.rotate_left(k)} {a.rotate_right(k)} {a.checked_pow(k)}") }
+    for k in [0, 1, bits / 2, bits - 1] { println(f"{a.bit(k)} {a.with_bit(k, true)} {a.with_bit(k, false)}") }
+    println(a.to_string().to_@w())
+    for b in vs {
+      println(f"{a.checked_add(b)} {a.checked_sub(b)} {a.checked_mul(b)} {a.checked_div(b)} {a.checked_rem(b)} {a.wrapping_add(b)} {a.wrapping_sub(b)} {a.wrapping_mul(b)} {a.saturating_add(b)} {a.saturating_sub(b)} {a.saturating_mul(b)}")
+      println(f"{a == b} {a < b} {a >= b} {a & b} {a | b} {a ^ b}")
+      if a.checked_div(b).is_some() { println(f"{a / b} {a % b} {a.rem_euclid(b)} {a.div_euclid(b)}") }
+    }
+  }
+  println(vs.sorted())
+}
+
+fn main() effects { Console } {
+  let one = 1@w
+  let zero = 0@w
+  show([@W.MIN, @W.MIN + one, zero.wrapping_sub(7@w), zero.wrapping_sub(2@w), zero.wrapping_sub(one), zero, one, 2@w, 3@w, 6@w, 7@w, 42@w, @W.MAX / 2@w, @W.MAX / 2@w + one, @W.MAX / 3@w, @W.MAX - one, @W.MAX], one, @B)
+  for s in ["", "+", "-", "+5", "-5", "-0", "05", "256", "65536", "4294967296", "18446744073709551616", "340282366920938463463374607431768211456", "340282366920938463463374607431768211455", "-170141183460469231731687303715884105728", "1x", " 1"] { println(s.to_@w()) }
+  println((3@w).pow(4))
+}

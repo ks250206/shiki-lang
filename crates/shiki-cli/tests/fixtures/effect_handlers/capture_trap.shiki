@@ -1,0 +1,27 @@
+// Traps inside captures. Cleanup outside each capture prints to the console
+// that was there before.
+effect Ask(x: Int) -> Int
+
+fn part(n: Int) -> Int effects { Console, Ask } {
+  defer { println("dropped") }
+  println("dropped too")
+  Ask(n)
+}
+
+fn middle() -> Int effects { Console, Ask } {
+  defer { println("middle " + Ask(4).to_string()) }
+  let (n, _) = Console.capture(fn() effects { Console, Ask } {
+    defer { print("outer capture") }
+    let (n, _) = Console.capture(fn() effects { Console, Ask } { part(0) })
+    n
+  })
+  n
+}
+
+fn main() effects { Console } {
+  defer { println("main") }
+  println(Ask.handle(middle, fn(x: Int) effects { Console } {
+    defer { println("clause " + x.to_string()) }
+    8 / x
+  }))
+}

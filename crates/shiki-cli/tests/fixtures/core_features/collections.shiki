@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  println(3 in [1, 2, 3])
+  println((1..=4).map(fn(n: Int) { n * n }).sum())
+  for c in 'a'..='c' { println(c) }
+  println([3, 4].iter().product())
+}

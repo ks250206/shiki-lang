@@ -1,0 +1,22 @@
+// ADR 0121. Nested characters and strings keep their escapes in a capture.
+struct Label { mark: Char, text: String }
+
+fn main() effects { Console } {
+  let show = fn(chars: Array[Char], texts: Array[String]) effects { Console } {
+    print(['\n', '\'', '\\', '\t'])
+    println(["\u{9f}"])
+    println(chars)
+    println(texts)
+    println(Label { mark: '\u{9f}', text: "\u{9f}" })
+    print('\n')
+    println("\u{9f}")
+  }
+  let chars = ['\r', '\0', '"', '\u{1}', '\u{1f}', ' ', '~', '\u{7f}', '\u{80}', '\u{9f}', '\u{a0}', 'é', '雪', '🎉']
+  let texts = ["\n'\"\\\t\r\0", "\u{1}\u{1f}\u{7f}", "\u{80}\u{9f}\u{a0}é雪🎉", "Â\u{85}Â"]
+  let (_, captured) = Console.capture(fn() effects { Console } { show(chars, texts) })
+  let (_, handled) = Console.capture(fn() effects { Console } {
+    Console.handle(fn() effects { Console } { show(chars, texts) }, fn(text: String) effects { Console } { print(text) })
+  })
+  assert captured == handled
+  print(captured)
+}

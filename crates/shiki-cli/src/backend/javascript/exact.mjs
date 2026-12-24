@@ -461,3 +461,6 @@ function exactBinary(kind, a, op, b, span) {
     return op === "<" ? value < 0n : op === "<=" ? value <= 0n : op === ">" ? value > 0n : value >= 0n;
   return record(a.name, { canonical: value }, span);
 }
+
+export { exactOp };
+import { fail, floatBits, record, textSize, variant } from "../wasmgc/values.mjs";

@@ -25,11 +25,7 @@ pub(super) fn result(value: Data<V>, span: Span) -> Fallible<V> {
 
 /// Bytes of one byte array that a standard operation reads or returns
 /// (ADR 0221): the subject limit of std.regex, 16 MiB, and 1 MiB on wasm.
-pub(crate) const BYTE_LIMIT: usize = if cfg!(target_family = "wasm") {
-    1 << 20
-} else {
-    16 << 20
-};
+pub(crate) const BYTE_LIMIT: usize = if super::PLAYGROUND { 1 << 20 } else { 16 << 20 };
 
 pub(crate) fn byte_view(v: &V) -> Data<std::borrow::Cow<'_, [u8]>> {
     if let V::Array(crate::array::Buffer::Bytes(d), _) = v {
