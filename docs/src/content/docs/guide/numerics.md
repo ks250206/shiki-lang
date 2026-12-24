@@ -352,6 +352,93 @@ base error 0
 
 標本数が可変パラメーター数以下、範囲が逆転している、モデルが使わないパラメーターがあり推定できない、上限回数で収束しない場合は `Err` です。複数ピークの連結（XPS の 2p₃/₂ と 2p₁/₂ の分裂幅や面積比など）は、モデルの中で一方のパラメーターからもう一方を計算して表します。
 
+## 評価に時間がかかる関数を最小化する
+
+`std.optimize` の `lbfgsb` は純粋な関数だけを受け取ります。目的関数が外部プログラムや通信、測定になる場合は `lbfgsb_with_value_and_grad` を使います。コールバックは値と勾配を同時に返し、どのエフェクトも使えます。値と勾配のために同じ点を 2 回評価することはありません。
+
+```shiki
+import std.optimize as opt
+
+fn energy(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Console } {
+  println(format("x = {:.4f}", x[0]))
+  let d = x[0] - 2.0
+  Ok((d * d * d * d + d * d, [4.0 * d * d * d + 2.0 * d]))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let opts = opt.LbfgsbOptions.try_from(1e-6, 3, 10)?
+  let r = opt.lbfgsb_with_value_and_grad(energy, [0.5], [0.0], [5.0], opts)?
+  println((r.converged(), r.stop_reason))
+  println(format("x = {:.4f}, value = {:.4f}, {} evaluations", r.x[0], r.value, r.evaluations))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+x = 0.5000
+x = 5.0000
+x = 4.6250
+x = 2.5625
+x = 2.3559
+x = 2.1608
+(false, Some("max_iter reached"))
+x = 2.1608, value = 0.0265, 6 evaluations
+```
+
+`max_iter` に達しても `Err` にはならず、最後に受け入れた点が返ります。受け入れた点の中では最も値の低い点です。値の減り方が足りずに退けた点が、それより低い値だったことはあります。`converged()` と `stop_reason` を必ず確かめてください。コールバックが途中で `Err` や長さの違う勾配を返したときも同じです。最初の評価の失敗は `Err` になります。計算できない点では、値に NaN を返すと刻みを縮めて続けます。
+
+### 1 回ずつ評価して途中で保存する
+
+`await` を使う場合や途中の状態を保存する場合は、評価を自分で行います。`lbfgsb_start` で状態を作り、`state.point()` の値と勾配を `lbfgsb_advance` に渡します。次の例は、評価のたびに状態を JSON にして読み戻します。
+
+```shiki
+import std.optimize as opt
+
+async fn measure(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Async, Clock } {
+  await Task.sleep(1)
+  let a = 1.0 - x[0]
+  let b = x[1] - x[0] * x[0]
+  Ok((a * a + 100.0 * b * b, [-2.0 * a - 400.0 * x[0] * b, 200.0 * b]))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let mut state = opt.lbfgsb_start([-1.2, 1.0], [-2.0, -2.0], [2.0, 2.0], opt.default_lbfgsb_options())?
+  while true {
+    let (value, grad) = await measure(state.point())?
+    match opt.lbfgsb_advance(state, value, grad)? {
+      opt.LbfgsbStep.Evaluate(_, next) => {
+        let saved = Json.encode(next.save())?
+        state = opt.lbfgsb_restore(Json.decode[opt.LbfgsbSnapshot](saved)?)?
+      },
+      opt.LbfgsbStep.Converged(r) => {
+        println(format("converged at ({:.5f}, {:.5f})", r.x[0], r.x[1]))
+        return Ok(())
+      },
+      opt.LbfgsbStep.Stopped(r, reason) => {
+        println((reason, r.x, r.value))
+        return Ok(())
+      },
+    }
+  }
+  Ok(())
+}
+```
+
+```text title="実行結果"
+converged at (1.00000, 1.00000)
+```
+
+保存した状態から再開した結果は、続けて実行した結果とビット単位で一致します。`Json.encode` の文字列をファイルに書けば、別の日に再開できます。評価に失敗したら、同じ `state` で評価をやり直せます。打ち切るときは `state.stop(理由)` で最後の解を取り出します。
+
+| 関数 | 変数の上限 | 未収束のとき |
+| --- | ---: | --- |
+| `bfgs` | 128 | `Err` |
+| `lbfgsb`、`lbfgsb_with_grad` | 65,536 | `Err` |
+| `lbfgsb_with_value_and_grad`、`lbfgsb_advance` | 65,536 | 最後の解と理由 |
+| `minimize_constrained` | 4,096 | `Err` |
+
+インタプリタとネイティブの実行ファイルは同じ点を同じ順に評価します。評価回数の規則と上限の根拠は [ADR 0374](https://github.com/ks250206/shiki-lang/blob/main/specification/0374-optimize-stateful-step.md) にあります。
+
 ## 測定値を要約して検定する
 
 `std.stats` は有限な `Array[F64]` の平均、分散、中央値、分位点、t 検定、相関、単回帰を計算します。p 値は両側です。結果は SciPy の `scipy.stats` と照合しています。

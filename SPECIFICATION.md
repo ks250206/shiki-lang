@@ -659,7 +659,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.proof.int, std.proof.array | `shiki prove` が証明した整数と配列の補題・ghost fn（[ADR 0094](specification/0094-verified-stdlib-contracts.md)） |
 | std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法・ステンシル・風上移流（[ADR 0090](specification/0090-fast-closures-and-stencils.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
-| std.optimize, std.gp, std.signal | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)）、ガウス過程回帰・ベイズ最適化、信号処理、画像の平滑化と連結成分のラベル付け |
+| std.optimize, std.gp, std.signal | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)。段階実行は [ADR 0374](specification/0374-optimize-stateful-step.md)）、ガウス過程回帰・ベイズ最適化、信号処理、画像の平滑化と連結成分のラベル付け |
 | std.geometry | 2 次元・3 次元の凸包、回転行列、四元数、剛体変換 |
 | std.data | DataFrame、Arrow、Parquet、HDF5 |
 | std.tiff, std.parquet, std.netcdf, std.zarr | 多ページ TIFF、Parquet（std.data と std.columnar に接続）、NetCDF classic、Zarr v2/v3 の純粋な読み書き（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
@@ -1031,6 +1031,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | ADR | 項目 |
 | --- | --- |
 | [ADR 0359](specification/0359-practical-syntax-and-stdlib-additions.md) | 実用で不足する小さな構文と標準 API |
+
+### 標準 API とホスト機能の拡張（#682）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0374](specification/0374-optimize-stateful-step.md) | `std.optimize` の段階実行と効果のある目的関数 |
 
 ## 15. 保留事項
 
