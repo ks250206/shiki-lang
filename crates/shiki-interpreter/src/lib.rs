@@ -120,7 +120,7 @@ pub use shiki_wit::wit_schema;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
 #[cfg(not(target_family = "wasm"))]
-pub use backend::{Lowered, runtime_library, source_table};
+pub use backend::{BootstrapCrate, Lowered, runtime_library, source_table};
 
 pub const ABI_VERSION: u32 = shiki_rt::SHIKI_RT_ABI_VERSION;
 
