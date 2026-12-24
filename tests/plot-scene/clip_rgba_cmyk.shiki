@@ -442,6 +442,15 @@ fn check_review_regressions() -> Result[Unit, String] {
   }
   assert ex.parse_svg(sheet("<defs>" + chain33 + "</defs><g clip-path='url(#c32)'><rect width='20' height='20'/></g>")) == Err("clip nesting too deep")
 
+  // Forward-ordered deep chain (c0 -> c1 -> ... -> c60) must fail cleanly at the
+  // 32-frame depth bound without descending all 60 frames.
+  let mut fwd_chain = ""
+  for k in 0..<60 {
+    fwd_chain += "<clipPath id='fc" + k.to_string() + "' clip-path='url(#fc" + (k + 1).to_string() + ")'><rect width='20' height='20'/></clipPath>"
+  }
+  fwd_chain += "<clipPath id='fc60'><rect width='20' height='20'/></clipPath>"
+  assert ex.parse_svg(sheet("<defs>" + fwd_chain + "</defs><rect width='20' height='20'/>")) == Err("clip nesting too deep")
+
   let mut chain20 = "<clipPath id='k0'><rect width='20' height='20'/></clipPath>"
   for k in 1..<20 {
     chain20 += "<clipPath id='k" + k.to_string() + "' clip-path='url(#k" + (k - 1).to_string() + ")'><rect width='20' height='20'/></clipPath>"
@@ -578,6 +587,23 @@ fn check_review_regressions() -> Result[Unit, String] {
     },
     _ => return Err("expected 4097x1 RGBA round-trip bitmap"),
   }
+
+  // Unclipped RGB8 tile emits the original per-scanline stored DEFLATE block layout
+  // (byte-identical PNG data URI compatibility).
+  let rgb2x2 = image.from_bytes(2, 2, image.Rgb8, bytes.from_array([255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30])?)?
+  let rgb2x2_svg = p.Scene { width_mm: 25.4, height_mm: 25.4, title: "", marks: [p.Bitmap(p.RasterTile { x: 0.0, y: 0.0, w: 10.0, h: 10.0, image: rgb2x2 })] }.to_svg()?
+  let uri_at = rgb2x2_svg.find("data:image/png;base64,").ok_or("missing data uri")? + 22
+  let uri_rest = rgb2x2_svg.substring(uri_at, rgb2x2_svg.len()).unwrap_or("")
+  let uri_end = uri_rest.find("'").ok_or("missing quote")?
+  let rgb_png = bytes.from_base64_bytes(uri_rest.substring(0, uri_end).unwrap_or(""))?
+  // Per-scanline stored blocks: zlib hdr [120,1], row0 block [0, 7, 0, 248, 255, 0, 255,0,0, 0,255,0],
+  // row1 final block [1, 7, 0, 248, 255, 0, 0,0,255, 10,20,30].
+  let idat_at = bytes.index_of(rgb_png.to_array(), bytes.utf8("IDAT")?).ok_or("missing IDAT")? + 4
+  assert rgb_png.slice(idat_at, idat_at + 26)?.to_array() == [
+    120, 1,
+    0, 7, 0, 248, 255, 0, 255, 0, 0, 0, 255, 0,
+    1, 7, 0, 248, 255, 0, 0, 0, 255, 10, 20, 30,
+  ]
 
   // B7: Forward <clipPath> references on <rect>, <g>, and <text> before <defs>.
   let fwd_svg = sheet(

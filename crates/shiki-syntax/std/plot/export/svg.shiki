@@ -534,14 +534,18 @@ fn lookup_height(memo: Array[(String, Int)], id: String) -> Option[Int] {
   None
 }
 
-// Validate every clipPath chain in O(N) via DAG memoization, rejecting cycles,
-// missing targets, unsupported multi-shape child clip-paths, and depth > 32.
+// Validate every clipPath chain via DAG memoization, rejecting cycles,
+// missing targets, unsupported multi-shape child clip-paths, and depth > 32
+// before descending deeper than 32 frames.
 fn check_clip_chain(clips: Array[ClipDef], id: String, visiting: Array[String], memo: Array[(String, Int)]) -> Result[(Int, Array[(String, Int)]), String] {
   if visiting.contains(id) {
     return Err("cyclic clipPath reference: " + id)
   }
   if let Some(h) = lookup_height(memo, id) {
     return Ok((h, memo))
+  }
+  if visiting.len() >= 32 {
+    return Err("clip nesting too deep")
   }
   let def = find_clip(clips, id).ok_or("unknown clipPath: " + id)?
   let next_visit = visiting.push(id)

@@ -217,10 +217,11 @@ flat display list as `Clip(Rect)`.
   windings form a union rather than cancelling (compound holes inside
   multi-shape `<clipPath>` return `Err`).
 * Rejects missing `clipPath` targets (`Err("unknown clipPath: …")`), direct or
-  indirect cycles (`Err("cyclic clipPath reference: …")`, validated in `O(N)`
-  via DAG memoization even if unreferenced), unsupported `clipPathUnits` values
-  other than `userSpaceOnUse`, `clip-rule` other than `nonzero` (including
-  `evenodd`), empty `clipPath` definitions, and clip chains deeper than 32.
+  indirect cycles (`Err("cyclic clipPath reference: …")`, validated via DAG
+  memoization with recursion bounded to 32 frames even if unreferenced),
+  unsupported `clipPathUnits` values other than `userSpaceOnUse`, `clip-rule`
+  other than `nonzero` (including `evenodd`), empty `clipPath` definitions, and
+  clip chains deeper than 32.
 * Scenes containing nested `Clip` and `ClipPath` marks round-trip cleanly from
   `to_svg()` through `parse_svg()`.
 
