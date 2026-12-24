@@ -1,0 +1,20 @@
+// Several parameters, heap values, and Err as a value that resumes the body.
+effect Read(key: String, times: Int) -> Result[Array[String], String]
+effect Tag() -> F64
+effect Flag(c: Char, b: Bool) -> Option[Int]
+
+fn body() -> Result[String, String] effects { Console, Read } {
+  let items = ["one", "two"]
+  defer { println(items) }
+  errdefer { println("early") }
+  let x = Read(items[1], 2)?
+  Ok(x[1] + "!")
+}
+
+fn main() effects { Console } {
+  let seen = ["seen"]
+  println(Read.handle(body, fn(s: String, n: Int) -> Result[Array[String], String] { Err("bad " + s + n.to_string()) }))
+  println(Read.handle(body, fn(s: String, n: Int) -> Result[Array[String], String] { Ok(seen.push(s)) }))
+  println(Tag.handle(fn() effects { Tag } { Tag() + Tag() }, fn() { 1.25 }))
+  println(Flag.handle(fn() effects { Flag } { (Flag('x', true), Flag('y', false)) }, fn(c: Char, b: Bool) { if b { Some(c.to_int()) } else { None } }))
+}

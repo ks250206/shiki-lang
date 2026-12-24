@@ -1,0 +1,33 @@
+// A pure `main`: the capture discharges Console. A clause runs with the
+// console of the operation, not with the one where it was installed.
+effect Note(text: String)
+
+fn report() -> Int effects { Console } {
+  print("count ")
+  println(3)
+  3
+}
+
+fn noted() -> String effects { Note } {
+  let (_, text) = Console.capture(fn() effects { Note, Console } { println("a");
+    Note("b")
+  })
+  text
+}
+
+fn main() {
+  let (count, text) = Console.capture(report)
+  assert count == 3
+  assert text == "count 3\n"
+  let (inner, outer) = Console.capture(fn() effects { Console } {
+    Note.handle(noted, fn(t: String) effects { Console } { print("[" + t + "]") })
+  })
+  assert inner == "a\n[b]"
+  assert outer == ""
+  let (used, seen) = {
+    use <- Console.capture()
+    println("used")
+    7
+  }
+  assert used == 7 && seen == "used\n"
+}

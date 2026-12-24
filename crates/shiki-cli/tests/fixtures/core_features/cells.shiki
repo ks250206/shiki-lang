@@ -1,0 +1,7 @@
+fn main() effects { State, Console } {
+  let c = Cell.new(1)
+  let same = c
+  same.set(c.get() + 1)
+  c.update(fn(n: Int) { n * 10 })
+  println(c.replace(0) + same.get())
+}

@@ -733,6 +733,58 @@ fn performed(c: Check, op: Int) -> Array[Report] {
   }
 }
 
+// `$console.capture(body)` and `$console.handle(body, handler)` run `body`
+// with its console output redirected (ADR 0280). The caller needs the row of
+// `body` without the operations of the Console label, and the handler's row.
+fn scoped_console(c: Check, b: Int, position: Int, capture: Bool, args: Array[Int], t: ir.Ty, r: Option[Int]) -> Array[Report] {
+  let count = if capture { 1 } else { 2 }
+  if args.len() != count {
+    return arity(r, count, args.len())
+  }
+  let mut out: Array[Report] = []
+  for (i, v) in args.iter().enumerate() {
+    let (found, rs) = use_value(c, b, position, v)
+    out = out.concat(rs)
+    match found {
+      Some(ir.Ty.Function(params, res, row)) => {
+        if i == 1 {
+          out = out.concat(arity(Some(v), 1, params.len())).concat(same(Some(v), ir.Ty.Unit, res))
+          if params.len() == 1 { out = out.concat(same(Some(v), ir.Ty.String, params[0])) }
+        } else {
+          out = out.concat(arity(Some(v), 0, params.len()))
+          if capture {
+            let (fields, more) = record_fields(c, r, t)
+            out = out.concat(more)
+            match fields {
+              Some(fs) if fs.len() == 2 => { out = out.concat(same(r, fs[0], res)).concat(same(r, fs[1], ir.Ty.String)) },
+              Some(fs) => { out = out.concat(arity(r, 2, fs.len())) },
+              None => {},
+            }
+          } else {
+            out = out.concat(same(r, res, t))
+          }
+        }
+        for op in ir.ascending(row.operations) {
+          if i == 1 || !console_label(c, op) { out = out.concat(declared_by_caller(c, op)) }
+        }
+      },
+      Some(other) => { out = out.concat(shape(Some(v), "function", other)) },
+      None => {},
+    }
+  }
+  out
+}
+
+// The host operations that `effects { Console }` grants. A user operation
+// has a signature and is never one of them.
+fn console_label(c: Check, op: Int) -> Bool {
+  if !ir.below(op, c.program.operations.len()) {
+    return false
+  }
+  let o = c.program.operations[op]
+  o.signature.is_none() && (o.item.name.starts_with("Console.") || o.item.name.starts_with("Cli."))
+}
+
 fn unknown_adt(c: Check, t: ir.Ty) -> Bool {
   match t {
     ir.Ty.Adt(id, _) => !ir.below(id, c.program.adts.len()),
@@ -1258,6 +1310,9 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
     },
     ir.Op.Perform(e, args) => {
       let sig = if ir.below(e, c.program.operations.len()) { c.program.operations[e].signature } else { None }
+      if sig.is_none() && ir.below(e, c.program.operations.len()) && c.program.operations[e].item.name.starts_with("$console.") {
+        return scoped_console(c, b, position, c.program.operations[e].item.name == "$console.capture", args, t, r)
+      }
       let rs = match sig {
         Some((params, ret)) => args_against(c, b, position, args, params, r).concat(same(r, ret, t)),
         None => uses(c, b, position, args),
@@ -2613,6 +2668,23 @@ pub fn describe(text: String) -> Array[String] {
   assert report_lines(ir.read(bad).unwrap()) == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)"]
   let good = header + "fn f0 m0 \"f\" @0:0..6 -> Unit !{e0}\n" + body
   assert report_lines(ir.read(good).unwrap()) == ["ok"]
+}
+
+@test fn console_scopes_discharge_only_console_operations() {
+  let header = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\neffect e0 \"Console.print\" @0:0..0\neffect e1 \"$console.handle\" @0:0..0\neffect e2 \"Ask\"() -> Unit @0:0..0\n"
+  let handled = fn(body: String, handler: String, caller: String) {
+    let start = "fn f0 m0 \"f\" @0:0..6 -> Unit !{" + caller + "}\n"
+    let params = "  param 0 \"b\" @0:0..0: fn() -> Unit !{" + body + "}\n  param 1 \"h\" @0:0..0: fn(String) -> " + handler + "\n"
+    let defs = "  b0 @0:0..5\n    v0: fn() -> Unit !{" + body + "} = param @0:0..0\n    v1: fn(String) -> " + handler + " = param @0:0..0\n"
+    let text = header + start + params + defs + "    v2: Unit = perform e1(v0, v1) [effect] @0:0..5\n    return v2 @0:0..5\nend f0\n"
+    report_lines(ir.read(text).unwrap())
+  }
+  assert handled("e0", "Unit !{}", "") == ["ok"]
+  assert handled("e0, e2", "Unit !{}", "e2") == ["ok"]
+  assert handled("e0, e2", "Unit !{}", "") == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e2)"]
+  // The handler itself prints to the next console outside.
+  assert handled("e0", "Unit !{e0}", "") == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)"]
+  assert handled("e0", "Int !{}", "") == ["f0 - b0 i0 v1 @0:0..5 TypeMismatch(Unit, Int)"]
 }
 
 @test

@@ -601,7 +601,29 @@ pub fn scientific(name: String) -> Option[Int] {
   }
 }
 
+// Private to the Wasm backends (#643): the compute runtime and the plain
+// instructions of compute_prelude.shiki. Int arithmetic wraps.
+fn compute_intrinsic(op: String) -> Option[(Array[String], String, Bool)] {
+  match op {
+    "expm1" | "log1p" | "asinh" | "acosh" | "atanh" | "exp2" => Some((["F64"], "F64", false)),
+    "log" => Some((["F64", "F64"], "F64", false)),
+    "fma" => Some((["F64", "F64", "F64"], "F64", false)),
+    "bits" => Some((["F64"], "Int", false)),
+    "from_bits" => Some((["Int"], "F64", false)),
+    "isqrt" | "ilog2" | "ilog10" | "clz" => Some((["Int"], "Int", false)),
+    "abs_diff" | "gcd" | "lcm" | "ushr" | "add" | "sub" | "mul" => Some((["Int", "Int"], "Int", false)),
+    _ => None,
+  }
+}
+
 pub fn intrinsic(name: String) -> Option[(Array[String], String, Bool)] {
+  if let Some(op) = name.strip_prefix("compute.") {
+    return compute_intrinsic(op)
+  }
+  // A host capability of `wasm-gc` (compute_std.shiki): packet in, reply out.
+  if name.starts_with("host.") {
+    return Some((["Bytes"], "Bytes", true))
+  }
   if let Some(n) = scientific(name) {
     return Some((Array.filled(n, "Dynamic"), "Dynamic", true))
   }

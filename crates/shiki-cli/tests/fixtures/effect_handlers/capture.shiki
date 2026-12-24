@@ -1,0 +1,64 @@
+// Console.capture and Console.handle, nested and with other effects.
+effect Log(message: String)
+effect Ask() -> Int
+
+struct Point { x: Int, name: String }
+
+fn noisy(n: Int) -> Int effects { Console } {
+  print("n = ")
+  println(n)
+  eprintln("warn")
+  n + 1
+}
+
+fn quiet() -> (Int, String) { Console.capture(fn() effects { Console } { noisy(1) }) }
+
+fn main() effects { Console } {
+  let (n, text) = quiet()
+  println((n, text))
+  println(Console.capture(fn() { 5 }))
+  println(Console.capture(fn() effects { Console } {
+    println(Point { x: 1, name: "a\"b" })
+    print([Some('x'), None])
+    print(2.5)
+    print("雪🌍")
+  }))
+  // The inner capture takes only its own output.
+  let ((a, inner), outer) = Console.capture(fn() effects { Console } {
+    println("before")
+    let r = Console.capture(fn() effects { Console } { println("inside");
+      [1, 2]
+    })
+    println("after")
+    r
+  })
+  println(a)
+  print(inner)
+  print(outer)
+  // The clause of Log prints into the capture that is innermost at the call.
+  let logged = Log.handle(fn() effects { Log, Console } {
+    Log("direct")
+    let (_, t) = Console.capture(fn() effects { Log, Console } { println("own");
+      Log("captured")
+    })
+    t
+  }, fn(m: String) effects { Console } { println("log " + m) })
+  print(logged)
+  // An operation passes through a capture. A clause that captures is over
+  // before the body prints again.
+  println(Ask.handle(fn() effects { Ask } { Console.capture(fn() effects { Ask, Console } { println(Ask());
+    println(Ask())
+  }) },
+    fn() { Console.capture(fn() effects { Console } { print("hidden") }).1.len() }))
+  // The handler of the console prints to the next one outside.
+  println(Console.capture(fn() effects { Console } {
+    Console.handle(fn() effects { Console } { print("a");
+      println("b");
+      noisy(7)
+    }, fn(t: String) effects { Console } { print("<" + t.len().to_string() + ">") })
+  }))
+  Console.handle(fn() effects { Console } { println("one");
+    println(2)
+  }, fn(t: String) effects { Console } { print("- " + t) })
+  println("end")
+}

@@ -2,7 +2,7 @@
 
 - **状態** 採択
 - **日付** 2026-12-22
-- **対象** [#657](https://github.com/ks250206/shiki-lang/issues/657)（Epic [#654](https://github.com/ks250206/shiki-lang/issues/654)）。[#591](https://github.com/ks250206/shiki-lang/issues/591) で `auto` の退避を外すための前提になる。
+- **対象** [#657](https://github.com/ks250206/shiki-lang/issues/657)（Epic [#654](https://github.com/ks250206/shiki-lang/issues/654)）。[#591](https://github.com/ks250206/shiki-lang/issues/591) で `auto` の退避を外すための前提になる。Native だけで有効だった lowering の選択は [ADR 0367](0367-wasm-core-lowering-and-ownership.md) が機能別に分けた。
 
 ## 目的と境界
 

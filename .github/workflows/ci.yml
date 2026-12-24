@@ -47,7 +47,9 @@ jobs:
       - run: python3 -B scripts/test_selfhost_bootstrap.py
       - run: python3 -B scripts/test_stage2_native.py
       - run: python3 -B scripts/test_bench_wasm.py
+      - run: python3 -B scripts/test_bench_regression.py
       - run: python3 -B scripts/test_native_coverage.py
+      - run: python3 -B scripts/test_core_parity.py
       - run: python3 -B scripts/test_cleanroom_e2e.py
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py
@@ -94,7 +96,7 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
-      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost-bootstrap:
@@ -156,6 +158,19 @@ jobs:
         with:
           name: shiki-native-baseline
           path: target/native-baseline.json
+          if-no-files-found: ignore
+      - name: Check native routes, output and structural budgets
+        env:
+          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          SHIKI_DATA_THREADS: 2
+        run: |
+          mkdir -p target/native-perf
+          python3 -B scripts/bench_regression.py check --json target/native-perf/check.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-native-check
+          path: target/native-perf/check.json
           if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -236,7 +251,7 @@ jobs:
       - run: chmod +x target/selfhost-bootstrap/stage1 target/selfhost-bootstrap/standalone/stage2
       - run: |
           ulimit -s 65536 || true
-          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^(selfhost_|portable_simd$|parallel_array$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
           SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
@@ -398,7 +413,7 @@ jobs:
           path: target/wasm32-wasip1/release
       - name: Build native provider archives for development CLI tests
         run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
       - if: matrix.shard == '1/2'
         run: cargo +stable test --workspace --locked --doc
       - if: matrix.shard == '1/2'

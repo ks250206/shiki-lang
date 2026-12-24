@@ -56,9 +56,10 @@ fn modules_and_the_prelude_reach_the_runtime() {
   println((await Fs.exists("f.txt")).is_ok())
   println((await Fs.read_text("nope")).unwrap_or("none").starts_with("no"))
 }"#;
-    let missing = "import std.fs as fs\nasync fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {\n  println(await fs.glob(\"*\")?)\n  Ok(())\n}";
+    let glob = "import std.fs as fs\nasync fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {\n  println(await fs.glob(\"{f,D}*\")?)\n  println(await fs.glob(\"**/*.txt\")?)\n  Ok(())\n}";
+    let missing = "import std.net as net\nasync fn main() effects { Async, Console, FileSystem, Network } {\n  println((await net.tcp_connect(\"127.0.0.1:1\")).is_ok())\n  println(await Fs.exists(\"f.txt\"))\n}";
     for guest in guests() {
-        for source in [include_str!("wasi_host/modules.shiki"), prelude] {
+        for source in [include_str!("wasi_host/modules.shiki"), prelude, glob] {
             let (expected, _) = parity(&guest, source, FULL, "");
             let expected = success(expected).stdout;
             for target in &TARGETS[1..] {
@@ -80,11 +81,11 @@ fn modules_and_the_prelude_reach_the_runtime() {
                 let out = cmd.output().unwrap();
                 let errors = String::from_utf8_lossy(&out.stderr);
                 assert!(
-                    !out.status.success() && errors.contains("str.lower"),
+                    !out.status.success() && errors.contains("Tcp.connect"),
                     "{out:?}"
                 );
                 assert!(
-                    errors.starts_with("main.shiki:3:17: error[SHK-B001]"),
+                    errors.starts_with("main.shiki:3:18: error[SHK-B001]"),
                     "{errors}"
                 );
             }

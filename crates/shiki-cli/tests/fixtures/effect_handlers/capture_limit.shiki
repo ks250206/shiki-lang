@@ -1,0 +1,12 @@
+fn main() effects { Console } {
+  let line = "x".repeat(1024)
+  let (_, full) = Console.capture(fn() effects { Console } {
+    for _ in 0..<64 { print(line) }
+  })
+  println(full.len())
+  println(Console.capture(fn() effects { Console } {
+    defer { println("lost") }
+    for _ in 0..<64 { print(line) }
+    println("")
+  }).1.len())
+}

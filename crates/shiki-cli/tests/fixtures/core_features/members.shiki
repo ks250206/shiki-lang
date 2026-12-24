@@ -1,0 +1,21 @@
+trait Named {
+  fn name() -> String
+  fn tag(self: Self) -> String
+}
+
+struct Cat { age: Int }
+
+impl Named for Cat {
+  fn name() -> String { "cat" }
+  fn tag(self: Self) -> String { "tag" }
+}
+
+fn label[T: Named](x: T) -> String { T.name() + Named.tag(x) }
+
+fn same[T](x: T) -> T { x }
+
+fn main() effects { Console } {
+  println(label(Cat { age: 3 }))
+  let f: fn(Int) -> Int = same
+  println(f(7))
+}

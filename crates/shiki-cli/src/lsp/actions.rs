@@ -29,6 +29,10 @@ fn title(f: &Finding, text: &str) -> String {
             Some((_, insert)) if insert.starts_with(':') => {
                 format!("Ignore '{name}' with '{name}{insert}'")
             }
+            // `P { mut x }` becomes `P { x: mut _x }`.
+            Some((_, insert)) if insert.ends_with(": ") => {
+                format!("Ignore '{name}' with '{insert}mut _{name}'")
+            }
             _ => format!("Prefix '{name}' with _"),
         },
     }
@@ -37,16 +41,24 @@ fn title(f: &Finding, text: &str) -> String {
 impl Server {
     /// The unsuppressed lint findings of an open document that checks.
     pub(super) fn lint(&self, path: &Path) -> Vec<Finding> {
-        let mut files = vec![];
-        let Ok(program) = self.program(path, &mut files) else {
+        let mut loaded = Loaded::default();
+        let Ok(program) = self.program(path, &mut loaded) else {
             return vec![];
         };
         let Ok(checked) = shiki_interpreter::check(&program) else {
             return vec![];
         };
-        findings(&files[0].1, &program, &checked)
+        findings(&loaded.files[0].1, &program, &checked)
             .into_iter()
             .filter(|f| f.suppressed.is_none())
+            .filter_map(|mut f| {
+                f.span = loaded.written(f.span)?;
+                // An edit of text that the user did not write is no fix.
+                for (span, _) in &mut f.fix {
+                    *span = loaded.written(*span)?;
+                }
+                Some(f)
+            })
             .collect()
     }
 

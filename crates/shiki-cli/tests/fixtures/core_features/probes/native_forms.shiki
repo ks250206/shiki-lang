@@ -1,0 +1,9 @@
+// A failed `assert` on strings and the frame of `main` have their own form in
+// Native.
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let ch = await Channel.new[String](1)?
+  await Channel.send(ch, "a")?
+  assert await Channel.recv(ch)? == Some("a")
+  println("sent")
+  Ok(())
+}

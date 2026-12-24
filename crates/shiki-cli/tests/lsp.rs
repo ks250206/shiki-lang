@@ -1878,3 +1878,131 @@ fn outline_tokens_and_lint_of_a_large_file_stay_linear() {
     assert_eq!(result[4]["contents"]["value"], "s: S0");
     assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
 }
+
+/// The adapters around the frozen front end rewrite `_` parameters, imported
+/// types and imported effects, which moves everything behind them. Positions
+/// that the editor sees must stay those of the text it sent.
+#[test]
+fn rewritten_names_do_not_move_positions() {
+    let src = "fn f(_: Int, _: Int, x: Int) -> Int { x }\n";
+    let param = loc(src, "x: Int");
+    let body = loc_at(src, "{ x }", 2);
+    let ignored = loc_at(src, ", _", 2);
+    let span = |at: &Value, n: u64| {
+        let mut end = at.clone();
+        end["character"] = json!(at["character"].as_u64().unwrap() + n);
+        json!({"start":at,"end":end})
+    };
+    let rename = |at: &Value| {
+        (
+            "textDocument/rename",
+            json!({"position":at,"newName":"value"}),
+        )
+    };
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            ("textDocument/definition", json!({"position":body})),
+            ("textDocument/hover", json!({"position":body})),
+            ("textDocument/hover", json!({"position":param})),
+            ("textDocument/prepareRename", json!({"position":body})),
+            rename(&body),
+            rename(&param),
+            (
+                "textDocument/references",
+                json!({"position":param,"context":{"includeDeclaration":true}}),
+            ),
+            // `_` has no name in the source, though the adapter gives it one.
+            rename(&ignored),
+            ("textDocument/prepareRename", json!({"position":ignored})),
+        ],
+    );
+    assert_eq!(result[1]["range"], span(&param, 1));
+    assert_eq!(result[2]["contents"]["value"], "x: Int");
+    assert_eq!(result[3]["contents"]["value"], "x: Int");
+    assert_eq!(result[4]["range"], span(&body, 1));
+    assert_eq!(result[4]["placeholder"], "x");
+    for renamed in &result[5..=6] {
+        let changes = renamed["changes"].as_object().unwrap();
+        let mut edits = changes.values().next().unwrap().as_array().unwrap().clone();
+        edits.sort_by_key(|e| e["range"]["start"]["character"].as_u64());
+        assert_eq!(
+            edits,
+            [&param, &body].map(|at| json!({"range":span(at, 1),"newText":"value"}))
+        );
+    }
+    let found: Vec<_> = result[7]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["range"].clone())
+        .collect();
+    assert_eq!(found, [span(&param, 1), span(&body, 1)]);
+    for refused in &result[8..=9] {
+        assert!(
+            refused["error"].is_object() || refused.is_null(),
+            "{refused}"
+        );
+        assert!(!refused.to_string().contains("_ignored"), "{refused}");
+    }
+}
+
+#[test]
+fn imported_names_keep_positions_in_every_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = |name: &str| {
+        Url::from_file_path(dir.path().join(name))
+            .unwrap()
+            .to_string()
+    };
+    let geo_text = "pub struct Cell { pub n: Int }\nimpl Cell { pub fn new(n: Int) -> Cell { Cell { n } } }\npub effect Ask(x: Int) -> Int\n";
+    std::fs::write(dir.path().join("geo.shiki"), geo_text).unwrap();
+    let (main, geo) = (uri("main.shiki"), uri("geo.shiki"));
+    let src = "import geo.{Cell, Ask}\nfn f(_: Int, _: Int) -> Int effects { Ask } { let c = Cell.new(1); let size = c.n; size }\n";
+    let wrong = src.replace("size }", "size + nope }");
+    let ugly = "import geo.{Ask}\nfn f()->Int effects { Ask } {\n1+2\n}\n";
+    let pretty = "import geo.{Ask}\nfn f() -> Int effects { Ask } {\n  1 + 2\n}\n";
+    let (other, broken) = (uri("ugly.shiki"), uri("wrong.shiki"));
+    let at = |needle: &str| json!({"textDocument":{"uri":main},"position":loc(src,needle)});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":src,"version":1}}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":other,"text":ugly,"version":1}}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":broken,"text":wrong,"version":1}}}),
+        json!({"id":2,"method":"textDocument/definition","params":at("new(1)")}),
+        json!({"id":3,"method":"textDocument/definition","params":at("size }")}),
+        json!({"id":4,"method":"textDocument/hover","params":at("size }")}),
+        json!({"id":5,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":main}}}),
+        json!({"id":6,"method":"textDocument/formatting","params":{"textDocument":{"uri":other},"options":{"tabSize":2,"insertSpaces":true}}}),
+        json!({"id":8,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| responses.iter().find(|r| r["id"] == id).unwrap()["result"].clone();
+    let place = |uri: &str, text: &str, needle: &str, n: u64| json!({"uri":uri,"range":{"start":loc(text,needle),"end":loc_at(text,needle,n)}});
+    assert_eq!(result(2), place(&geo, geo_text, "new(n", 3));
+    assert_eq!(result(3), place(&main, src, "size =", 4));
+    assert_eq!(result(4)["contents"]["value"], "size: Int");
+    // The range of `f` ends where its line does.
+    let symbols = result(5);
+    assert_eq!(symbols[0]["name"], "f", "{symbols}");
+    assert_eq!(
+        symbols[0]["selectionRange"]["start"],
+        loc_at(src, "fn f", 3)
+    );
+    assert_eq!(symbols[0]["range"]["end"], loc_at(src, "size }", 6));
+    let edits = result(6);
+    assert_eq!(edits[0]["newText"], pretty, "{edits}");
+    let report = |uri: &str| {
+        let found = responses.iter().find(|r| r["params"]["uri"] == uri);
+        errors(found.unwrap())
+    };
+    assert_eq!(report(&main), Vec::<Value>::new());
+    let found = report(&broken);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["code"], "SHK-N001");
+    assert_eq!(
+        found[0]["range"],
+        json!({"start":loc(&wrong,"nope"),"end":loc_at(&wrong,"nope",4)})
+    );
+}

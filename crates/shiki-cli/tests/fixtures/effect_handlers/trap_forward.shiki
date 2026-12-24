@@ -1,0 +1,14 @@
+// Two clauses are paused when the outermost one traps.
+effect Ask(x: Int) -> Int
+
+fn level(n: Int) -> Int effects { Console, Ask } {
+  defer { println(Ask(n)) }
+  if n == 0 { Ask(99) } else { Ask.handle(fn() effects { Console, Ask } { level(n - 1) }, fn(x: Int) effects { Ask } { Ask(x) + 1 }) }
+}
+
+fn main() effects { Console } {
+  println(Ask.handle(fn() effects { Console, Ask } { level(2) }, fn(x: Int) {
+    assert x != 99;
+    x * 10
+  }))
+}
