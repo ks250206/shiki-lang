@@ -968,6 +968,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("SHK-B001 --webgpu requires --target js or wasm-gc without --policy or program arguments")
   }
   let device = backend == "gpu" || webgpu
+  // `--webgpu` lowers like `--target gpu`. The Wasm library has no GPU calls.
+  let gc = backend == "wasm-gc" && !webgpu
   let project = entry != "-" && !entry.ends_with(".shiki")
   let graph = await packages.open(entry, locked)?
   if !library && project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
@@ -989,7 +991,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, false, false, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, contract, (backend == "native" || wasi) && action != "check" && !bootstrap, (wasi || backend == "wasm-gc") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+  } else { await gather(entry, Map.new(), graph.roots, contract, (backend == "native" || wasi) && action != "check" && !bootstrap, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
@@ -1141,7 +1143,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   let mut pkg = pkg
   let mut checked = checked
-  let chosen = if native { features.native() } else if wasi || backend == "wasm-gc" { features.wasm() } else { features.none() }
+  let chosen = if native { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
   if chosen.language.codecs && checked.is_some() && native_formats.needs_specialize(bound) {
     let mut cur_sources = bound
     let mut cur_checked = checked.unwrap()
@@ -1199,7 +1201,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   let initial = if numeric {
     let (shared, basic) = await prelude_parts()?
-    if wasi || backend == "wasm-gc" {
+    if wasi || gc {
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
