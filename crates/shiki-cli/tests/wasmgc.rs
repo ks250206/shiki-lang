@@ -542,6 +542,66 @@ fn host_boundaries_across_js_string_modes() {
 /// ADR 0290: `main() -> Result[T, E]` returning `Err(e)` or `main() -> Option[T]`
 /// returning `None` exits 1 with `SHK-R011` matching Interpreter byte-for-byte,
 /// never silently exiting 0.
+/// The Rust emitter converts case and checks the limit of 1 MiB through the
+/// same host operations as Stage 2 (#691). `repeat` would take 12 seconds.
+#[test]
+fn stage0_case_conversions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.shiki");
+    let run = |body: &str, mode: &str| {
+        fs::write(
+            &path,
+            format!("fn main() effects {{ Console }} {{\n  let mut mb = \"0123456789abcdef\"\n  while mb.byte_len() < 1048576 {{ mb = mb + mb }}\n  {body}\n}}\n"),
+        )
+        .unwrap();
+        invoke_with_env(
+            &path,
+            "run",
+            "wasm-gc",
+            &["--frontend", "stage0"],
+            &[("SHIKI_WASMGC_JS_STRING", mode)],
+        )
+    };
+    for mode in ["auto", "off", "polyfill"] {
+        let out = run(
+            r#"println(("abc".to_upper(), "XYZ".to_lower(), 'ß'.to_upper(), mb.to_upper().byte_len()))"#,
+            mode,
+        );
+        assert!(out.status.success(), "{mode}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            r#"("ABC", "xyz", "SS", 1048576)"#,
+            "{mode}"
+        );
+        for (body, column, op, size) in [
+            (
+                r#"println((mb + "a").to_upper().byte_len())"#,
+                11,
+                "to_upper",
+                1048577,
+            ),
+            (
+                r#"println((mb + "é").to_lower().byte_len())"#,
+                11,
+                "to_lower",
+                1048578,
+            ),
+            // An unused result fails too.
+            (r#"let _ = (mb + "a").to_upper()"#, 11, "to_upper", 1048577),
+        ] {
+            let out = run(body, mode);
+            assert!(!out.status.success(), "{mode}: {body}");
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.contains(&format!(
+                    "case.shiki:4:{column}: error[SHK-R007]: String.{op} output is {size} bytes, over the limit of 1048576 bytes (1 MiB)"
+                )),
+                "{mode}: {body}: {error}"
+            );
+        }
+    }
+}
+
 #[test]
 fn main_result_and_option_exit_codes() {
     for (src, expected) in [

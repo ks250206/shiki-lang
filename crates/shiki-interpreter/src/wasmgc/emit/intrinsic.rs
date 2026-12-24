@@ -29,6 +29,10 @@ pub(super) mod host {
     pub const PARSE: i32 = 32;
     /// 1 when the captured text parses, else 0.
     pub const PARSES: i32 = 33;
+    /// Convert the captured text in place. 1 over the text limit, with the
+    /// text of the next trap recorded (ADR 0354).
+    pub const UPPER: i32 = 34;
+    pub const LOWER: i32 = 35;
     /// Unicode properties of the scalar value `a`: 1 or 0.
     pub const WHITESPACE: i32 = 64;
     pub const XID_START: i32 = 70;
@@ -48,7 +52,6 @@ pub(super) const KIND_CHAR: i32 = 8;
 pub(super) const F64_MAGNITUDE: i32 = 32;
 const F64_EXP_FIXED: i32 = 64;
 const KIND_CAPTURE: i32 = 9;
-const KIND_CASE: i32 = 10;
 /// The captured text is the code and message of the next trap.
 const KIND_TRAP: i32 = 11;
 
@@ -196,6 +199,8 @@ pub(super) fn host_needs(
                                 | N::F64Hypot
                                 | N::F64Parse
                                 | N::F64Parses
+                                | N::StrUpper
+                                | N::StrLower
                         ) || unary_host(*k).is_some()
                             || char_host(*k).is_some();
                         uses_capture_take |= matches!(
@@ -402,15 +407,25 @@ impl Body<'_> {
             N::StrUpper | N::StrLower => {
                 self.put(capture());
                 let show = self.printer(&IrTy::String, span)?;
+                let op = if i == N::StrUpper {
+                    host::UPPER
+                } else {
+                    host::LOWER
+                };
                 self.put([
                     arg(self, 0),
                     I32Const(0),
                     Call(show),
-                    I32Const(i32::from(i == N::StrLower)),
-                    I32Const(KIND_CASE),
-                    I64Const(0),
-                    Call(PRINT),
+                    I32Const(op),
+                    F64Const(Ieee64::from(0.0)),
+                    F64Const(Ieee64::from(0.0)),
+                    Call(self.extra.host.math.unwrap()),
+                    F64Const(Ieee64::from(0.0)),
+                    F64Ne,
+                    If(Empty),
                 ]);
+                self.trap(span, "SHK-R007", "");
+                self.put([End]);
                 let take = self.take();
                 self.put([Call(take)]);
             }
