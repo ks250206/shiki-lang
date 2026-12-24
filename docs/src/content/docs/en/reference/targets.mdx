@@ -263,6 +263,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `extern "C"` calls ([output arrays, up to 8 parameters](../../guide/async/#calling-a-c-library-from-a-native-executable)) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Wit.call` ([limits for each module](../../guide/wit/#limits)) | ✅ (`--policy`) | ✅ (`--policy`, [fewer types](../../guide/wit/#call-from-a-native-program)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
 

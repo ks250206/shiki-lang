@@ -4,6 +4,8 @@
 #[path = "common/churn.rs"]
 mod churn;
 pub mod common;
+#[path = "common/module_limits.rs"]
+mod module_limits;
 use churn::{CHURN, RUN};
 use common::*;
 use serde_json::{Value, json};
@@ -107,12 +109,18 @@ impl Project {
     }
 
     fn output_with(&self, imports: &str, body: &str) -> Output {
-        let mut program = self.program(imports, body);
+        self.output_of(&mut self.program(imports, body))
+    }
+
+    /// Runs what `program` returned, with the policy of now.
+    fn output_of(&self, program: &mut Command) -> Output {
+        self.write_policy();
         let start = Instant::now();
         let out = program.output().unwrap();
         self.took.set(start.elapsed());
-        // A stand-in for the helper counts its starts.
-        if NATIVE && self.grant["helper"] == HELPER {
+        // A stand-in for the helper counts its starts. Wasmi has none.
+        let same = self.grant["helper"] == HELPER || self.grant["engine"] != "wasmtime";
+        if NATIVE && same {
             let expected = self.interpreter().output().unwrap();
             let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
             assert_eq!(text(&out.stdout), text(&expected.stdout));
@@ -121,7 +129,7 @@ impl Project {
         out
     }
 
-    pub fn program(&self, imports: &str, body: &str) -> Command {
+    fn write_policy(&self) {
         let mut policy = json!({
             "timeout_ms": self.timeout_ms,
             "read_root": ".",
@@ -134,6 +142,10 @@ impl Project {
             policy["wit_modules"][world] = grant.clone();
         }
         fs::write(self.path(self.policy), policy.to_string()).unwrap();
+    }
+
+    pub fn program(&self, imports: &str, body: &str) -> Command {
+        self.write_policy();
         let main = format!(
             "import api\n{imports}async fn main() effects {{ Async, Clock, FileSystem, Network, Process, Unsafe, Console }} {{\n{body}\n}}\n"
         );
@@ -203,7 +215,7 @@ fn traced(dir: &tempfile::TempDir) -> Vec<String> {
 }
 
 const TIMEOUT: &str = "WIT call timed out";
-const TOO_MUCH: &str = "WIT data exceeds 64 KiB";
+const TOO_MUCH: &str = "WIT input exceeds its transfer limit of 65536 bytes";
 
 #[test]
 fn shiki_gc_values_round_trip() {
@@ -593,7 +605,7 @@ fn components_that_ask_for_capabilities_or_start_code() {
     let e = Project::unit(&wat(r#"(module (func (export "f")))"#)).error("api.f()");
     assert_eq!(e, "expected a WIT component, not a core module");
     let e = Project::unit(&vec![0; (1 << 20) + 1]).error("api.f()");
-    assert_eq!(e, "WIT file too large");
+    assert_eq!(e, "WIT module exceeds its module limit of 1048576 bytes");
 }
 
 #[test]
@@ -610,7 +622,7 @@ fn data_limits() {
     assert_eq!(project.error(&over), TOO_MUCH);
     assert_eq!(
         project.error(&format!("api.twice({})", text(40_000))),
-        TOO_MUCH
+        TOO_MUCH.replace("input", "output")
     );
     let list = format!("api.sum([{}])", vec!["1"; 8192].join(", "));
     assert_eq!(project.error(&list), TOO_MUCH);
@@ -636,7 +648,7 @@ fn fuel_and_memory_limits() {
     );
     let e = project.error("api.hoard(1000000)");
     assert!(
-        e.starts_with("WIT guest exceeded its memory limit: "),
+        e.starts_with("WIT guest exceeded its memory limit of 33554432 bytes ("),
         "{e}"
     );
     // The session continues after a trap.
@@ -646,7 +658,7 @@ fn fuel_and_memory_limits() {
     let memory = core(r#"(memory 513) (func (export "f"))"#, RUN);
     let e = Project::unit(&memory).error("api.f()");
     assert!(
-        e.starts_with("WIT guest exceeded its memory limit: "),
+        e.starts_with("WIT guest exceeded its memory limit of 33554432 bytes ("),
         "{e}"
     );
 }
@@ -981,7 +993,7 @@ fn selection_and_location() {
     }
     refused(
         shapes().set("engine", "wasmi"),
-        "need \"engine\": \"wasmtime\"",
+        "needs \"engine\": \"wasmtime\"",
     );
     refused(shapes().set("engine", "v8"), "unknown variant `v8`");
     refused(shapes().set("fuel", 0), "expected 'fuel'");

@@ -183,12 +183,10 @@ static const char wit_error[] = "WIT";
 // OPEN of session.rs in shiki-wit.
 static const char wit_open[] = "[session-open]";
 
-// Text cannot be longer than this either, so one more value always fits.
-enum { WIT_ARGS = 1 << 20 };
-
 static int wit_put(Task *t, const void *data, size_t n) {
     if (t->wit.full) return 1;
-    if (n > WIT_ARGS) n = WIT_ARGS;
+    // Then one more value always fits.
+    if (n > wit_raw) n = wit_raw;
     if (n > t->wit.cap - t->wit.len) {
         size_t cap = t->wit.cap ? t->wit.cap : 256;
         while (n > cap - t->wit.len) cap *= 2;
@@ -199,7 +197,7 @@ static int wit_put(Task *t, const void *data, size_t n) {
     }
     if (n) memcpy(t->wit.args + t->wit.len, data, n);
     t->wit.len += n;
-    t->wit.full = t->wit.len >= WIT_ARGS;
+    t->wit.full = t->wit.len >= wit_raw;
     return 1;
 }
 

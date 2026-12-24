@@ -10,9 +10,7 @@ use crate::{
     guard, put,
 };
 use serde::Deserialize;
-use shiki_wit::{
-    Call, Cancel, Grant, MAX_CALLS, Owner, RAW_BYTES, Sessions, Type, Watch, denied, spawning,
-};
+use shiki_wit::{Call, Cancel, Grant, MAX_CALLS, Owner, Sessions, Type, Watch, denied, spawning};
 use std::{
     any::Any,
     collections::{BTreeMap, VecDeque},
@@ -273,9 +271,11 @@ pub unsafe extern "C" fn shiki_host_v2_component_begin(
         ) else {
             return ARGUMENT;
         };
-        let Some(provider) = pool(|pool| pool.provider.clone())
-            .filter(|provider| provider.grants.contains_key(&world))
-        else {
+        let provider = pool(|pool| pool.provider.clone());
+        let Some((provider, most)) = provider.and_then(|provider| {
+            let most = provider.grants.get(&world)?.raw_bytes();
+            Some((provider, most))
+        }) else {
             let refused = Err(denied(result.is_some()).into());
             let handle = register(Job::new(Outcome::Completed(refused)));
             // SAFETY: by this function's contract.
@@ -295,7 +295,7 @@ pub unsafe extern "C" fn shiki_host_v2_component_begin(
             params,
             result,
             // More cannot change the answer.
-            args: args[..args.len().min(RAW_BYTES + 8)].to_vec(),
+            args: args[..args.len().min(most + 8)].to_vec(),
         };
         work.ticket = register(work.job.clone());
         // SAFETY: by this function's contract.
@@ -883,6 +883,10 @@ mod tests {
             "",
             r#","engine":"wasmtime","max_sessions":32,"max_resources":65535"#,
             r#","engine":"wasmtime","max_sessions":0,"max_resources":null"#,
+            r#","fuel":1,"memory_limit":1,"transfer_limit":1,"module_limit":1"#,
+            r#","fuel":100000000000,"memory_limit":268435456,"transfer_limit":8388608,"module_limit":16777216"#,
+            r#","engine":"wasmtime","memory_limit":268435456,"transfer_limit":8388608,"module_limit":16777216"#,
+            r#","fuel":null,"memory_limit":null,"transfer_limit":null,"module_limit":null"#,
         ] {
             assert_eq!(open(&policy(good)), OK, "{good}");
         }
@@ -895,7 +899,20 @@ mod tests {
             r#","engine":"wasmtime","max_resources":65536"#,
             r#","engine":"wasmer""#,
             r#","helper":"/bin/x""#,
-            r#","fuel":1"#,
+            r#","fuel":0"#,
+            r#","fuel":100000000001"#,
+            r#","memory_limit":0"#,
+            r#","memory_limit":-1"#,
+            r#","memory_limit":65536.5"#,
+            r#","memory_limit":1e6"#,
+            r#","memory_limit":NaN"#,
+            r#","memory_limit":"1""#,
+            r#","memory_limit":268435457"#,
+            r#","transfer_limit":0"#,
+            r#","transfer_limit":8388609"#,
+            r#","transfer_limit":18446744073709551616"#,
+            r#","module_limit":0"#,
+            r#","engine":"wasmtime","module_limit":16777217"#,
             r#","engine":"wasmtime","fuel":0"#,
             r#","engine":"wasmtime","helper":"relative""#,
             r#","engine":"wasmtime","helper":"/bin/../x""#,

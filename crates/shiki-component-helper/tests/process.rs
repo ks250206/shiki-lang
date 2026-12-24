@@ -7,7 +7,7 @@ use common::*;
 use shiki_component_helper::{
     ENGINE,
     process::{Heap, MEMORY},
-    wire,
+    wire::{self, Limits},
 };
 use std::{
     io::Read,
@@ -52,7 +52,14 @@ impl Client {
     }
 
     fn load(&mut self, id: u64, exports: &str, bytes: &[u8]) -> Reply {
-        self.send(&[b"load", &id.to_le_bytes(), exports.as_bytes(), bytes]);
+        self.load_within(id, exports, wire::Limits::DEFAULT, bytes)
+    }
+
+    fn load_within(&mut self, id: u64, exports: &str, limits: Limits, bytes: &[u8]) -> Reply {
+        let [memory, transfer, module] = limits.fields();
+        let id = id.to_le_bytes();
+        let exports = exports.as_bytes();
+        self.send(&[b"load", &id, exports, &memory, &transfer, &module, bytes]);
         self.receive()
     }
 
@@ -159,6 +166,112 @@ fn protocol_errors_do_not_end_the_session() {
     let e = call(7, 4, "sum", &[1]).unwrap_err();
     assert!(e.contains("malformed"), "{e}");
     assert_eq!(call(7, 5, "sum", &one).unwrap(), [1i64.to_le_bytes()]);
+}
+
+/// The parent sends the limits with each component. The helper keeps them
+/// apart, and checks their range again.
+#[test]
+fn each_component_has_its_own_limits() {
+    let mut h = Client::start();
+    let bytes = shapes();
+    let small = Limits {
+        memory: 1 << 20,
+        transfer: 24,
+        module: bytes.len(),
+    };
+    h.load_within(0, "sum", small, &bytes).unwrap();
+    h.load_within(1, "sum", Limits::MAX, &bytes).unwrap();
+    h.load(2, "sum", &bytes).unwrap();
+    let mut number = 0;
+    let mut sum = |id, n: usize| {
+        number += 1;
+        h.begin(id, number, "sum", &list(n, &vec![0; 8 * n]), LONG);
+        h.receive()
+    };
+    // The list itself needs 8 bytes.
+    for (id, most, limit) in [(0, 2, 24), (2, 8191, 65_536), (0, 2, 24)] {
+        assert_eq!(sum(id, most).unwrap(), [0i64.to_le_bytes()]);
+        let e = sum(id, most + 1).unwrap_err();
+        assert_eq!(e, wire::too_much_data(wire::Side::Input, limit));
+        assert_eq!(sum(1, 9000).unwrap(), [0i64.to_le_bytes()]);
+    }
+
+    let tiny = Limits {
+        module: bytes.len() - 1,
+        ..small
+    };
+    let e = h.load_within(3, "sum", tiny, &bytes).unwrap_err();
+    assert_eq!(e, wire::module_too_large(bytes.len() - 1));
+    let max = Limits::MAX;
+    for bad in [
+        Limits { memory: 0, ..max },
+        Limits { transfer: 0, ..max },
+        Limits { module: 0, ..max },
+        Limits {
+            memory: max.memory + 1,
+            ..max
+        },
+        Limits {
+            transfer: max.transfer + 1,
+            ..max
+        },
+        Limits {
+            module: max.module + 1,
+            ..max
+        },
+    ] {
+        let e = h.load_within(4, "sum", bad, &bytes).unwrap_err();
+        assert_eq!(e, "WIT component helper: limit out of range");
+    }
+}
+
+/// The policy allows the same range. Every request with bounds checks them
+/// before it does anything, so an open session stays as it was.
+#[test]
+fn fuel_and_resource_limits_have_a_range() {
+    let mut h = Client::start();
+    h.load(0, "sum", &shapes()).unwrap();
+    let mut number = 0u64;
+    let mut ask = |op: &[u8], fuel: u64, rest: &[&[u8]]| {
+        number += 1;
+        let (call, fuel) = (number.to_le_bytes(), fuel.to_le_bytes());
+        let time = (LONG.as_micros() as u64).to_le_bytes();
+        let mut fields: Vec<&[u8]> = vec![op];
+        if matches!(op, b"call" | b"open") {
+            fields.push(&[0; 8]);
+        }
+        fields.extend([&call[..], &fuel, &time]);
+        fields.extend(rest);
+        h.send(&fields);
+        h.receive()
+    };
+    let one = list(1, &1i64.to_le_bytes());
+    let (most, some) = (65_535u64.to_le_bytes(), 1u64.to_le_bytes());
+    let sum = [1i64.to_le_bytes().to_vec()];
+    let bad_fuel = |mut ask: Box<dyn FnMut(u64) -> Reply + '_>| {
+        for fuel in [0, 100_000_000_001, u64::MAX] {
+            let e = ask(fuel).unwrap_err();
+            assert_eq!(e, "WIT component helper: fuel out of range", "{fuel}");
+        }
+    };
+    bad_fuel(Box::new(|fuel| ask(b"call", fuel, &[b"sum", &one])));
+    assert_eq!(ask(b"call", wire::MAX_FUEL, &[b"sum", &one]).unwrap(), sum);
+    let e = ask(b"call", 1, &[b"sum", &one]).unwrap_err();
+    assert_eq!(e, wire::out_of_fuel(1));
+
+    bad_fuel(Box::new(|fuel| ask(b"open", fuel, &[&some])));
+    for resources in [0, 65_536, 1 << 32, u64::MAX] {
+        let e = ask(b"open", FUEL, &[&resources.to_le_bytes()]).unwrap_err();
+        assert_eq!(e, "WIT component helper: limit out of range", "{resources}");
+    }
+    ask(b"open", wire::MAX_FUEL, &[&most]).unwrap();
+    bad_fuel(Box::new(|fuel| ask(b"enter", fuel, &[b"sum", &one])));
+    bad_fuel(Box::new(|fuel| ask(b"close", fuel, &[])));
+    let again = ask(b"enter", wire::MAX_FUEL, &[b"sum", &one]);
+    assert_eq!(again.unwrap(), sum);
+    ask(b"close", wire::MAX_FUEL, &[]).unwrap();
+    let e = ask(b"close", FUEL, &[]).unwrap_err();
+    assert_eq!(e, "WIT component helper: no session");
 }
 
 /// The cancellation races with the start of its call, and mostly arrives

@@ -437,7 +437,8 @@ fn wit_fixed_lists_count_bytes_and_check_alignment() {
         await make64(12u32, 1u32)
         await make8(524288u32, 1u32)
         await make64(8u32, 4294967295u32)";
-    let limit = "Err(\"WIT data exceeds 64 KiB\")";
+    let limit = "Err(\"WIT input exceeds its transfer limit of 65536 bytes\")";
+    let over = "Err(\"WIT output exceeds its transfer limit of 65536 bytes\")";
     assert_eq!(
         outputs(world, &funcs, body),
         [
@@ -454,22 +455,22 @@ fn wit_fixed_lists_count_bytes_and_check_alignment() {
             "Ok(8192)",
             limit,
             "Ok(65536)",
-            limit,
+            over,
             "Ok(32768)",
-            limit,
+            over,
             "Ok(16384)",
-            limit,
+            over,
             "Ok(16384)",
-            limit,
+            over,
             "Ok(32760)",
-            limit,
+            over,
             "Ok(8192)",
-            limit,
+            over,
             "Ok([0])",
             "Err(\"misaligned WIT pointer\")",
             "Err(\"misaligned WIT pointer\")",
             "Err(\"WIT data out of bounds\")",
-            limit,
+            over,
         ]
     );
 }

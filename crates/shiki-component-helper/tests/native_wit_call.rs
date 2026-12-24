@@ -58,7 +58,7 @@ fn values_do_not_leak() {
     assert_eq!(
         out,
         "true\ntrue\ntrue\nOk(Err(\"division by zero\"))\nOk(\"ab\")\n\
-         Err(\"WIT data exceeds 64 KiB\")\ntrue\nErr(\"permission denied: Wit.call\")\n\
+         Err(\"WIT output exceeds its transfer limit of 65536 bytes\")\ntrue\nErr(\"permission denied: Wit.call\")\n\
          Err(\"timeout\")\n(Ok(3), Ok(\"cd\"))\n"
     );
 }
@@ -351,7 +351,7 @@ async fn number(n: Int) -> Result[Int, String] effects { Async } { Ok(n) }
 fn programs_without_a_call_contain_no_code_for_it() {
     let project = Project::shapes(&["sum"]);
     let marks = [
-        "WIT data exceeds 64 KiB",
+        " exceeds its transfer limit of ",
         "WIT component helper",
         "wit_modules",
     ];
