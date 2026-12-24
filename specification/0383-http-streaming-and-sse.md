@@ -65,7 +65,7 @@ are one implementation.
 | --- | --- | --- | --- |
 | `stream_limit` | 64 MiB | 1 byte to 1 GiB | The bytes of one streamed body, each direction on its own |
 | `idle_timeout_ms` | 30000 | 1 to 600000 | One step of a streamed body: the next bytes arriving, or the peer taking more |
-| `timeout_ms` | 10000 | 1 to 600000 | As before, connecting and the arrival of a response head |
+| `timeout_ms` | 10000 | 1 to 600000 | As before, connecting and the arrival of a response head. For an upload the wait for the head begins once the transport took the last chunk |
 
 `StreamOptions { limit, idle_ms }` lowers the two stream values for one body.
 Zero stands for the policy's value. A larger one is an error, not a silent
@@ -81,12 +81,42 @@ chunk of at most 64 KiB and what its connection buffers.
   `http.format_comment` when it has nothing to say.
 * The time a program takes between two operations is not idle time. The other
   side's reader bounds it.
+* `finish_upload` waits twice, one after the other. The peer has
+  `idle_timeout_ms` to take the rest of the body, as for every write. It then
+  has `timeout_ms` to send the response head. A slow receiver therefore does
+  not use up the time of the response.
 * A streaming server answers 504 when a handler neither read its request nor
-  answered for `timeout_ms`. A buffered server keeps its deadline for the whole
-  exchange.
+  answered for `timeout_ms`. A read counts from its start to its end, also while
+  it waits for the client and while it hands out bytes that were buffered. So
+  only `idle_timeout_ms` bounds a handler that waits for a slow upload, and
+  `timeout_ms` starts again when the read returns. A buffered server keeps its
+  deadline for the whole exchange.
+* The tasks that accept from one server wait independently. Each has the whole
+  `timeout_ms`, and an idle one does not hold up or fail another.
 * `receive_limit` still bounds one `Io.read`, a line and a `read_until`.
 * An event of `event_source` is held until it is complete. It has a bound of
   its own, 64 KiB unless `event_source_limit` names another.
+
+## Which requests can stream a body
+
+`start_upload` and `upload` refuse GET and HEAD with
+`HTTP GET cannot stream a request body`, before anything is sent and over both
+versions. [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.1)
+gives content in these requests no meaning, and an HTTP/1.1 client does not
+announce a body of unknown length for them: hyper sends the head without
+`Transfer-Encoding` and loses the body. POST, PUT, PATCH, DELETE and OPTIONS
+stream alike over both versions. CONNECT and TRACE stay
+`unsupported HTTP method`, as for a buffered request. A buffered GET with a
+body, whose length is known, works as before.
+
+An upload is half-duplex for the program: `finish_upload` returns the response
+and its reader, and nothing returns them earlier. A server may answer while it
+still reads, and the transport buffers that answer only up to its flow-control
+window (over HTTP/1.1, up to the socket buffers). If both bodies are larger
+than these windows, the server stops reading because nobody takes its answer,
+both sides wait, and the idle timeout of either ends the exchange with an
+error. A program must not rely on large bodies that travel in both directions
+at once. It can send the body in several requests, or use a WebSocket.
 
 ## After the headers have left
 
@@ -99,17 +129,36 @@ error text enters the body.
 This happens when
 
 * a handler of `serve_stream` returns `Err` after `respond_stream`,
-* the writer is dropped without `Io.close`,
+* the writer is dropped without `Io.close`, at once and even if the handler
+  still uses the request,
+* a handler returns while the writer is still open, wherever it was kept,
 * `abort_stream` is called,
 * a write passes the limit, waits longer than the idle timeout, or is
   cancelled by `Task.timeout`, `Task.select` or a closing server.
 
 A handler that fails before it responds is answered with 500, as is one that
-returns `Ok` without responding. `Ok` completes a response that is still open.
+returns `Ok` without responding.
+
+**Only `Io.close` completes a response.** A handler that returns `Ok` and left
+its response unfinished has forgotten to close it, or gave up the writer in a
+branch. Completing it would present a partial body as a whole one, so the
+serving loop resets it and records `HTTP response was not completed` as that
+handler's failure. A response that the handler ended with `abort_stream` is
+reset too, but it is no failure, since the program asked for it.
+
+A dropped writer resets its response when the value goes away. The interpreter
+keeps a local value until its scope ends, and Native Core drops it after its
+last use, so a response that nobody will close may be reset earlier there. The
+outcome is the same, and a handler that closes its response later is not
+affected, because that close is a use.
+
+An abort ends the response for the server as well. The body of an aborted
+response no longer counts for `Http.drain`.
 
 The same rules hold for a request body. `upload` resets the request when its
 source fails. A reset may overtake a request that is still queued, which the
-server then never sees.
+server then never sees. It may equally overtake the last bytes of a response,
+or over HTTP/2 even its head. The client's request then fails itself.
 
 A peer that stopped reading keeps the transport from noticing an abort. The
 connection of HTTP/1.1, or the one stream of HTTP/2, is dropped 200 ms later.
@@ -160,15 +209,32 @@ dropped, data lines are joined by LF, an `id` with NUL is ignored, `retry`
 takes digits only, and an event that the end of the stream cuts off is not an
 event. Two points differ:
 
-* Invalid UTF-8 is an error instead of U+FFFD, as everywhere in Shiki.
+* Invalid UTF-8 is an error instead of U+FFFD, as everywhere in Shiki. This
+  covers every line, also a comment and a field with an unknown name.
 * The bytes of one event are bounded.
+
+The bound counts the bytes as they were received: field names, comments,
+ignored fields, a BOM and the line endings, up to and including the blank line
+that ends the event. An event of exactly the limit is accepted, and one byte
+more is `event exceeds N bytes`. A CR ends its line at once, since the LF that
+may follow it can be in a later chunk. The LF of a CRLF therefore counts after
+its line, and the LF of the ending blank line belongs to the next event. The
+count is the same however the text was cut.
+
+`retry` is accepted from 0 to the largest `Int`, with any number of leading
+zeros. A value above it is ignored, as is one that is not all digits. It never
+wraps.
 
 A chunk may end anywhere, also between CR and LF or inside a character. The
 parser of `Ai.stream` ([ADR 0082](0082-io-udp-glob.md)) stays as it is:
 it is a service protocol with a policy of its own.
 
 The client does not reconnect by itself. `last_event_id` and `retry` are there
-for a program that does.
+for a program that does. `last_event_id` is the id that was in force at the
+event `next_event` returned last. One chunk may hold several events, and the
+ids of those that were parsed but not returned yet do not count: a program
+that reconnects then would never see them. An `id` in a block without data
+sets the cursor once the event after it was returned.
 
 ## Targets
 

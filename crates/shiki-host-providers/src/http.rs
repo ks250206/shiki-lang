@@ -12,7 +12,7 @@ use crate::{
     op::{Args, Owned, Reply, Result, Work, entries},
     tcp::{Boxed as Step, Duplex, Scan, Stream},
 };
-use body::{Activity, Guard, HttpStream, Input, Limits, Output, killable};
+use body::{Activity, Guard, HttpStream, Input, Limits, Output, Queue, Written, killable};
 use http_body_util::{BodyExt, Limited};
 use hyper::{
     HeaderMap, Method, Request, Response, Uri,
@@ -22,7 +22,6 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
-    collections::VecDeque,
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -434,38 +433,6 @@ enum Content {
     Stream(Input),
 }
 
-/// At most 32 requests that no task has accepted. One arrival wakes one
-/// accepting task.
-#[derive(Default)]
-struct Queue {
-    items: Mutex<(VecDeque<Pending>, bool)>,
-    ready: Notify,
-}
-
-impl Queue {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (VecDeque<Pending>, bool)> {
-        self.items.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-    fn push(&self, item: Pending) -> bool {
-        let mut queue = self.lock();
-        if queue.1 || queue.0.len() == 32 {
-            return false;
-        }
-        queue.0.push_back(item);
-        drop(queue);
-        self.ready.notify_one();
-        true
-    }
-    fn pop(&self) -> Option<Pending> {
-        self.lock().0.pop_front()
-    }
-    /// The driver has ended, so nothing arrives any more.
-    fn end(&self) {
-        self.lock().1 = true;
-        self.ready.notify_waiters();
-    }
-}
-
 /// One accepted, unanswered request of a server (ADR 0081).
 struct Busy(Arc<AtomicUsize>);
 
@@ -494,7 +461,7 @@ struct Exchange {
 
 enum Answering {
     Waiting(oneshot::Sender<Response<Body>>, Busy),
-    Streaming(Arc<Stream>),
+    Streaming(Written),
     Done,
 }
 
@@ -516,7 +483,7 @@ impl Exchange {
 }
 
 struct Server {
-    queue: Arc<Queue>,
+    queue: Arc<Queue<Pending>>,
     stopped: AtomicBool,
     shutdown: watch::Sender<bool>,
     /// A hard close bounds how long the driver waits for open connections.
@@ -538,6 +505,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         // The driver sees that its sender is gone and stops as after a
         // shutdown: open exchanges still finish.
+        self.queue.discard();
         with(|state| state.release(self.event));
     }
 }
@@ -565,7 +533,7 @@ impl Server {
         secure: Option<Arc<dyn Secure>>,
         stream: Option<Limits>,
     ) -> Self {
-        let queue = Arc::<Queue>::default();
+        let queue = Arc::<Queue<Pending>>::default();
         let (shutdown, mut stop) = watch::channel(false);
         let (open, listening) = watch::channel(true);
         let inflight = Arc::<AtomicUsize>::default();
@@ -701,7 +669,7 @@ impl Server {
             if let Some(reply) = self.queued(stream)? {
                 return Ok(reply);
             }
-            if self.queue.lock().1 {
+            if self.queue.ended() {
                 return Err(CLOSED.into());
             }
             // A graceful shutdown keeps handing out requests while any is
@@ -793,13 +761,13 @@ fn respond_stream(args: &Args<'_>) -> Result<Work> {
     let mut response = Response::builder().status(status as u16).body(body)?;
     *response.headers_mut() = headers;
     reply.send(response).map_err(|_| "HTTP exchange closed")?;
-    let stream = wrap(HttpStream::writer(output));
-    *exchange.lock() = Answering::Streaming(stream.clone());
-    Ok(Work::Ready(Reply::share(stream)))
+    let stream = HttpStream::writer(output);
+    *exchange.lock() = Answering::Streaming(stream.written());
+    Ok(Work::Ready(Reply::share(wrap(stream))))
 }
 
-/// The end of a handler: a streamed answer is completed or reset, and a
-/// request without one is answered with 500.
+/// The end of a handler: a streamed answer that is still open is reset, and a
+/// request without an answer gets a 500.
 fn end(args: &Args<'_>) -> Result<Work> {
     let exchange = args.resource::<Exchange>(0)?;
     let complete = args.number(1)? != 0;
@@ -808,13 +776,14 @@ fn end(args: &Args<'_>) -> Result<Work> {
         Answering::Waiting(reply, _busy) => {
             let _ = reply.send(error(500));
         }
-        Answering::Streaming(stream) if complete => {
-            return Work::later(async move {
-                http_body(&stream)?.close().await?;
-                Ok(Reply::unit())
-            });
+        // The failure of a handler says more than its open response.
+        Answering::Streaming(stream) => {
+            if let Err(error) = stream.end()
+                && complete
+            {
+                return Err(error.into());
+            }
         }
-        Answering::Streaming(stream) => http_body(&stream)?.abort(),
         Answering::Done => {}
     }
     Ok(Work::Ready(Reply::unit()))
@@ -829,7 +798,7 @@ fn error(code: u16) -> Response<Body> {
 /// What a connection shares with its server.
 #[derive(Clone)]
 pub struct Link {
-    queue: Arc<Queue>,
+    queue: Arc<Queue<Pending>>,
     slots: Arc<Semaphore>,
     inflight: Arc<AtomicUsize>,
     stream: Option<Limits>,
@@ -1039,7 +1008,10 @@ entries! {
         let client = args.resource::<Client>(0)?;
         let limits = stream_limits(args, 4)?;
         let (output, body) = body::channel(limits, None, None);
-        let request = build(args, 1, &client.authority, client.whole_uri()?, || Ok(body))?;
+        let request = build(args, 1, &client.authority, client.whole_uri()?, || {
+            body::streams_body(args.text(1)?)?;
+            Ok(body)
+        })?;
         later(async move {
             let reply = client.sender.start(request).await?;
             let reply = Box::pin(async move { reply.await.map_err(|e| e.to_string()) });
@@ -1048,8 +1020,10 @@ entries! {
     };
     shiki_host_v2_http_stream_finish => |args| {
         let stream = args.resource::<Stream>(0)?;
-        later(async move {
-            let (parts, body) = http_body(&stream)?.finish().await?;
+        // The rest of the body has the idle timeout of the stream, and the
+        // response after it the policy's.
+        Work::later(async move {
+            let (parts, body) = http_body(&stream)?.finish(policy().timeout()).await?;
             arriving(&parts, body)
         })
     };

@@ -189,7 +189,8 @@ pub(super) fn response_value(response: Response<Vec<u8>>) -> Result<Value> {
 use super::{
     Control, Policy,
     http_stream::{
-        self, Activity, Body, Fallible, Guard, HttpStream, Input, Limits, Output, Streams, killable,
+        self, Activity, Body, Fallible, Guard, HttpStream, Input, Limits, Output, Queue, Streams,
+        Written, killable,
     },
     io,
     sync::handle,
@@ -343,7 +344,11 @@ impl Policy {
         // request is usually queued too. Only enter the reactor to wait.
         if matches!(
             op,
-            "Http.respond" | "Http.accept" | "Http.stream_respond" | "Http.stream_abort"
+            "Http.respond"
+                | "Http.accept"
+                | "Http.stream_respond"
+                | "Http.stream_end"
+                | "Http.stream_abort"
         ) {
             if ctrl.cancelled() {
                 return Err("timeout or cancellation".into());
@@ -351,6 +356,14 @@ impl Policy {
             if op == "Http.stream_abort" {
                 stream(&args[0])?.abort();
                 return Ok(io::unit());
+            }
+            if op == "Http.stream_end" {
+                let ended = handle::<Exchange>(&args[0]).end();
+                // The failure of a handler says more than its open response.
+                return match ended {
+                    Err(error) if args[1].integer() != 0 => Err(error.into()),
+                    _ => Ok(io::unit()),
+                };
             }
             if op == "Http.stream_respond" {
                 let limits = self.stream_limits(&args[3], &args[4])?;
@@ -362,9 +375,8 @@ impl Policy {
             }
             let server = handle::<Server>(&args[0]);
             server.accepts(None)?;
-            if let Ok(mut queue) = server.queue.try_lock()
-                && server.stop.get().is_none()
-                && let Ok(pending) = queue.try_recv()
+            if server.stop.get().is_none()
+                && let Some(pending) = server.queue.pop()
                 && let Some(request) = server.accept_pending(pending, None)?
             {
                 return Ok(request);
@@ -387,20 +399,14 @@ impl Policy {
                 }
             });
         }
-        if op == "Http.stream_end" {
-            let Some(stream) = handle::<Exchange>(&args[0]).end() else {
-                return Ok(io::unit());
-            };
-            if args[1].integer() == 0 {
-                stream.abort();
-                return Ok(io::unit());
-            }
-            // Bounded by the idle timeout of the stream.
+        if op == "Http.stream_finish" {
+            // The rest of the body has the idle timeout of the stream, and
+            // the response after it the policy's.
             return runtime.block_on(async {
                 tokio::select! {
                     biased;
                     _=ctrl.cancellation()=>Err("timeout or cancellation".into()),
-                    result=stream.close()=>Ok(result.map(|()|io::unit())?),
+                    result=self.web_op(op,args)=>result,
                 }
             });
         }
@@ -504,7 +510,10 @@ impl Policy {
                 let limits = self.stream_limits(&args[4], &args[5])?;
                 let (output, body) = http_stream::channel(limits, None, None);
                 let scheme = client.scheme()?;
-                let request = outgoing(&client.authority, &args[1..], scheme, || Ok(body))?;
+                let request = outgoing(&client.authority, &args[1..], scheme, || {
+                    http_stream::streams_body(text(&args[1]))?;
+                    Ok(body)
+                })?;
                 let reply = client.start(request).await?;
                 let reply = Box::pin(async move { reply.await.map_err(|e| e.to_string()) });
                 Ok(stream_value(HttpStream::upload(
@@ -514,7 +523,7 @@ impl Policy {
                 )))
             }
             "Http.stream_finish" => {
-                let (parts, body) = stream(&args[0])?.finish().await?;
+                let (parts, body) = stream(&args[0])?.finish(self.timeout()).await?;
                 stream_response(&parts, body)
             }
             "Http.close" => {
@@ -532,7 +541,7 @@ impl Policy {
 
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -550,7 +559,7 @@ struct Exchange {
 
 enum Answering {
     Waiting(oneshot::Sender<Reply>, Busy),
-    Streaming(Arc<HttpStream>),
+    Streaming(Written),
     Done,
 }
 
@@ -733,22 +742,22 @@ impl Exchange {
         let mut response = Response::builder().status(status as u16).body(body)?;
         *response.headers_mut() = headers;
         reply.send(response).map_err(|_| "HTTP exchange closed")?;
-        let stream = Arc::new(HttpStream::writer(output));
-        *self.state.lock().unwrap() = Answering::Streaming(stream.clone());
+        let stream = HttpStream::writer(output);
+        *self.state.lock().unwrap() = Answering::Streaming(stream.written());
         Ok(stream_value(stream))
     }
 
-    /// The end of a handler: a streamed answer is completed or reset, and a
-    /// request without one is answered with 500.
-    fn end(&self) -> Option<Arc<HttpStream>> {
+    /// The end of a handler: a streamed answer that is still open is reset,
+    /// and a request without an answer gets a 500.
+    fn end(&self) -> Fallible<()> {
         let state = std::mem::replace(&mut *self.state.lock().unwrap(), Answering::Done);
         match state {
             Answering::Waiting(reply, _busy) => {
                 let _ = reply.send(error(500));
-                None
+                Ok(())
             }
-            Answering::Streaming(stream) => Some(stream),
-            Answering::Done => None,
+            Answering::Streaming(stream) => stream.end(),
+            Answering::Done => Ok(()),
         }
     }
 }
@@ -782,7 +791,7 @@ pub(crate) fn server_stop(server: &Value) -> Arc<OnceLock<Instant>> {
 
 struct Server {
     stop: Arc<OnceLock<Instant>>,
-    queue: Mutex<mpsc::Receiver<Pending>>,
+    queue: Arc<Queue<Pending>>,
     shutdown: watch::Sender<bool>,
     // A hard close bounds how long the driver waits for open connections.
     hard: Arc<tokio::sync::Notify>,
@@ -799,6 +808,12 @@ struct Server {
     stream: Option<Limits>,
 }
 
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.queue.discard();
+    }
+}
+
 impl Server {
     async fn listen(
         addr: SocketAddr,
@@ -807,7 +822,8 @@ impl Server {
         limits: Accept,
     ) -> Result<Self> {
         let socket = TcpListener::bind(addr).await?;
-        let (tx, rx) = mpsc::channel(32);
+        let queue = Arc::<Queue<Pending>>::default();
+        let arrivals = queue.clone();
         let (shutdown, mut stop) = watch::channel(false);
         let (open, listening) = watch::channel(true);
         let inflight = Arc::new(AtomicUsize::new(0));
@@ -825,8 +841,8 @@ impl Server {
                     incoming=socket.accept(), if clients.len()<32=>{
                         let Ok((stream,peer))=incoming else {break};
                         if !peers.allows(peer.ip()) {continue;}
-                        let (tx,done,slots,tls)=(tx.clone(),stop.clone(),slots.clone(),tls.clone());
-                        let link=Link{tx,slots,inflight:requests.clone()};
+                        let (queue,done,slots,tls)=(arrivals.clone(),stop.clone(),slots.clone(),tls.clone());
+                        let link=Link{queue,slots,inflight:requests.clone()};
                         clients.spawn(async move {
                             if let Some(tls)=tls {
                                 let Ok(Ok(stream))=timeout(limits.deadline,tls.accept(stream)).await else {return};
@@ -840,7 +856,6 @@ impl Server {
                 }
             }
             drop(socket);
-            drop(tx);
             // The address can be bound again from here on (ADR 0081).
             open.send_replace(false);
             // Stop accepting first; let already submitted replies flush.
@@ -856,10 +871,11 @@ impl Server {
                     }
                 }
             }
+            arrivals.end();
         });
         Ok(Self {
             stop: Arc::default(),
-            queue: Mutex::new(rx),
+            queue,
             shutdown,
             hard,
             listening,
@@ -879,51 +895,41 @@ impl Server {
     /// The next request, with a streamed body when `stream` has its limits.
     async fn accept(&self, stream: Option<Limits>) -> Result<Value> {
         self.accepts(stream)?;
-        let mut queue = self.queue.lock().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut stopping = self.shutdown.subscribe();
         loop {
+            let mut until = deadline;
+            // Listen before looking: with several accepting tasks, requests
+            // that arrive in between would leave one permit for all of them.
+            // No lock is held while waiting, so every task has its own second.
+            let mut arrival = std::pin::pin!(self.queue.ready.notified());
+            arrival.as_mut().enable();
             // A hard close stops at once. A graceful shutdown keeps handing
             // out requests while any is still on its way; idle keep-alive
             // connections do not hold it up.
             if self.stop.get().is_some() {
                 return Err("HTTP server closed".into());
             }
-            let pending = if *stopping.borrow_and_update() {
-                match queue.try_recv() {
-                    Ok(item) => item,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        return Err("HTTP server closed".into());
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => {
-                        if self.inflight.load(Ordering::SeqCst) == 0 {
-                            return Err("HTTP server closed".into());
-                        }
-                        if tokio::time::Instant::now() >= deadline {
-                            return Ok(Value::none());
-                        }
-                        let soon =
-                            deadline.min(tokio::time::Instant::now() + Duration::from_millis(3));
-                        match tokio::time::timeout_at(soon, queue.recv()).await {
-                            Ok(Some(item)) => item,
-                            Ok(None) => return Err("HTTP server closed".into()),
-                            Err(_) => continue,
-                        }
-                    }
+            while let Some(pending) = self.queue.pop() {
+                if let Some(request) = self.accept_pending(pending, stream)? {
+                    return Ok(request);
                 }
-            } else {
-                tokio::select! {
-                    received = tokio::time::timeout_at(deadline, queue.recv()) => match received {
-                        Err(_) => return Ok(Value::none()),
-                        Ok(None) => return Err("HTTP server closed".into()),
-                        Ok(Some(item)) => item,
-                    },
-                    // Re-check in shutdown mode instead of waiting out the second.
-                    _ = stopping.changed() => continue,
-                }
-            };
-            if let Some(request) = self.accept_pending(pending, stream)? {
-                return Ok(request);
+            }
+            let ending = *stopping.borrow_and_update();
+            if self.queue.ended() || ending && self.inflight.load(Ordering::SeqCst) == 0 {
+                return Err("HTTP server closed".into());
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(Value::none());
+            }
+            if ending {
+                until = until.min(now + Duration::from_millis(3));
+            }
+            tokio::select! {
+                _ = tokio::time::timeout_at(until, arrival) => {}
+                // Re-check in shutdown mode instead of waiting out the second.
+                _ = stopping.changed(), if !ending => {}
             }
         }
     }
@@ -1025,7 +1031,7 @@ fn error(code: u16) -> Reply {
 /// What a connection shares with its server.
 #[derive(Clone)]
 struct Link {
-    tx: mpsc::Sender<Pending>,
+    queue: Arc<Queue<Pending>>,
     slots: Arc<Semaphore>,
     inflight: Arc<AtomicUsize>,
 }
@@ -1069,7 +1075,7 @@ async fn dispatch(request: Request<Incoming>, link: Link, limits: Accept) -> Rep
         body,
         reply,
     };
-    if link.tx.try_send(event).is_err() {
+    if !link.queue.push(event) {
         return error(503);
     }
     // A handler that is still reading its request is not late.

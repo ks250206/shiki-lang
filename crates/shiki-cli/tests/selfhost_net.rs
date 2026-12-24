@@ -510,6 +510,53 @@ fn http_streams_match_the_interpreter() {
     assert_eq!(lines[12], r#"Ok(["false", "200 ab", "true"])"#);
 }
 
+/// Who completes a response, which deadline runs when, and what an event
+/// source has delivered, alike over HTTP/1.1 and HTTP/2.
+#[test]
+fn http_stream_rules_match_the_interpreter() {
+    let (plain, secure) = (address(), address());
+    let both = json!([plain, secure]);
+    let mut policy = json!({
+        "clock": true, "network": both, "listen": both,
+        "timeout_ms": 1500, "idle_timeout_ms": 10000,
+    });
+    let case = Case::new(fixture!("streaming_rules"), &policy);
+    certificate(&case, &mut policy, &secure, &["localhost"]);
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    let out = case.compare(&[&plain, &secure], || {});
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 7, "{out}");
+    // Four tasks that wait at once all find an idle server, not an error.
+    assert_eq!(
+        lines[0],
+        r#"Ok(["none", "none", "none", "none", "one", "one", "/a", "/b"])"#
+    );
+    assert_eq!(lines[1..4], lines[4..7], "{out}");
+    assert_eq!(
+        lines[1],
+        r#"Ok(["7 then HTTP stream interrupted", "/abandoned true"])"#
+    );
+    let forgotten = "7 then HTTP stream interrupted, HTTP response was not completed";
+    for path in ["/forgotten", "/kept"] {
+        assert!(lines[2].contains(&format!("{path}: {forgotten}")), "{out}");
+    }
+    for ended in [
+        "/aborted: 7 then HTTP stream interrupted, served",
+        "/closed: 7 and the end, served",
+    ] {
+        assert!(lines[2].contains(ended), "{out}");
+    }
+    for part in [
+        r#"Ok(["HTTP GET cannot stream a request body", "HTTP HEAD cannot stream a request body""#,
+        r#""200 POST body", "200 PUT body", "200 PATCH body", "200 DELETE body", "200 OPTIONS body""#,
+        r#""before ", "a after 1", "b after 2", "c after 2", "d after ""#,
+        // A slow upload is answered. A handler that does nothing is not.
+        r#""200 4", "200 4", "504 "])"#,
+    ] {
+        assert!(lines[3].contains(part), "{out}");
+    }
+}
+
 #[test]
 fn server_sent_events_match_the_interpreter() {
     let case = Case::new(fixture!("server_events"), &json!({}));
@@ -532,7 +579,30 @@ fn server_sent_events_match_the_interpreter() {
         "{out}"
     );
     assert_eq!(lines.next(), Some("true"), "{out}");
-    assert_eq!(out.matches("event exceeds 11 bytes").count(), 2, "{out}");
+    // Every received byte counts, the line endings and comments too.
+    assert_eq!(out.matches("event exceeds 13 bytes").count(), 2, "{out}");
+    assert_eq!(out.matches("event exceeds 14 bytes").count(), 1, "{out}");
+    let cuts = "(9, false, true)\n(10, false, true)\n(11, true, true)\n(12, true, true)\n";
+    assert!(out.contains(cuts), "{out}");
+    assert_eq!(
+        out.matches("invalid UTF-8 in event stream").count(),
+        2,
+        "{out}"
+    );
+    let retries: Vec<&str> = lines.filter(|l| l.starts_with(r#"Ok(["last  "#)).collect();
+    assert_eq!(
+        retries[1..],
+        [
+            r#"Ok(["last  Some(1)"])"#,
+            r#"Ok(["last  Some(7)"])"#,
+            r#"Ok(["last  Some(9223372036854775807)"])"#,
+            r#"Ok(["last  None"])"#,
+            r#"Ok(["last  None"])"#,
+            r#"Ok(["last  None"])"#,
+            r#"Ok(["last  None"])"#,
+        ],
+        "{out}"
+    );
 }
 
 #[test]

@@ -65,7 +65,7 @@ async fn main() effects { Async, Clock, Console, FileSystem, Network } {
 }
 ```
 
-- `web.respond_stream` はステータスとヘッダーをすぐに送り、本文の書き込み先を返します。`Io.write`、`Io.flush`、`io.copy` で書き込み、`Io.close` で応答を完了します。
+- `web.respond_stream` はステータスとヘッダーをすぐに送り、本文の書き込み先を返します。`Io.write`、`Io.flush`、`io.copy` で書き込みます。応答は `Io.close` を呼んだときだけ完了します。
 - 本文を分けて送る必要がなければ `web.respond_whole`、要求の本文をまとめて受け取るなら `web.read_request(item, limit)` を使います。
 - `web.serve_stream` は `web.serve_concurrent` と同じく、最大 `limit` 個のハンドラーを同時に実行します。シグナルを受けて止めるには `web.serve_stream_until_signal` を使います。送信中の応答は、最後のバイトを送り終えるまで `grace_ms` の範囲で待ちます。
 - TLS と HTTP/2 で待ち受けるには `web.listen_stream_tls` を使います。証明書は[通常のサーバー](../http-server/#tls-を終端して-http2-で接続する)と同じく `tls_listen` で指定します。
@@ -136,7 +136,8 @@ Ok(())
 
 `tick` は 0.5 秒おきに 1 件ずつ表示されます。`curl -N http://127.0.0.1:8080/ticks` でも確認できます。
 
-- `web.upload` は `Reader` の内容を要求の本文として送ります。自分で書き込む場合は `web.start_upload` で書き込み先を受け取り、`web.finish_upload` で本文を終えて応答を待ちます。
+- `web.upload` は `Reader` の内容を要求の本文として送ります。自分で書き込む場合は `web.start_upload` で書き込み先を受け取り、`web.finish_upload` で本文を終えて応答を待ちます。GET と HEAD では使えず、送信前に `Err` になります。
+- `web.start_upload` で送る場合、応答を読めるのは `web.finish_upload` が戻った後です。大きな本文を双方向に同時に流す用途には使えません。サーバーが要求を読みながら大きな応答を返すと、両方の受信バッファー（フロー制御のウィンドウ）が埋まって止まり、`idle_timeout_ms` の経過後に失敗します。
 - 1 回だけ接続する場合は `web.request_stream(address, req, options)` または `web.https_stream(name, address, req, options)` を使います。
 - HTTP/1.1 の接続は、本文を最後まで読むと次の要求に使えます。途中で `Io.close` するか本文を手放すと、接続も閉じます。HTTP/2 ではそのストリームだけが終わり、接続は使い続けられます。
 
@@ -146,8 +147,8 @@ Ok(())
 
 - `http.ServerEvent` のフィールドは `event`、`data`、`id`、`retry` です。`event` を省いたイベントは、受信側で `"message"` になります。
 - 送るイベントがしばらくないときは、`http.format_comment("wait")?` の結果を `Io.write` で送ります。受信側はコメントを読み飛ばします。データが届くので、待ち時間の上限にも達しません。
-- 再接続は自動では行いません。`events.last_event_id()` の値を `last-event-id` ヘッダーに入れて、要求を送り直します。
-- 1 件の上限は 64 KiB です。変えるには `web.event_source_limit(body, limit)` を使います。
+- 再接続は自動では行いません。`events.last_event_id()` の値を `last-event-id` ヘッダーに入れて、要求を送り直します。この値は `web.next_event` が最後に返したイベントの時点の ID です。受信済みでも、まだ返していないイベントの ID は含みません。
+- 1 件の上限は 64 KiB です。コメントや改行も含めた受信バイト数で数えます。変えるには `web.event_source_limit(body, limit)` を使います。
 
 テキストの変換だけなら、通信せずに `http.format_event` と `http.parse_events` を使えます。`parse_events` には、行や文字の途中で切れたデータも渡せます。
 
@@ -177,15 +178,17 @@ fn main() -> Result[Unit, String] effects { Console } {
 | --- | --- | --- | --- |
 | `stream_limit` | 64 MiB | 1 GiB | 本文 1 つの合計サイズ。送信と受信で別々に数える |
 | `idle_timeout_ms` | 30000 | 600000 | 次のデータが届くまで、または相手が受け取るまでの時間 |
-| `timeout_ms` | 10000 | 600000 | 接続と、応答のヘッダーが届くまでの時間 |
+| `timeout_ms` | 10000 | 600000 | 接続と、応答のヘッダーが届くまでの時間。本文を送る場合は、送り終えてから数える |
 
 `web.StreamOptions { limit: 1048576, idle_ms: 5000 }` を渡すと、その本文だけ上限を小さくできます。`0` はポリシーの値です。ポリシーより大きい値は `Err` になります。
 
 本文全体にかかる時間は制限しません。`idle_timeout_ms` 以内に何かが届き続ければ、長い応答も受け取れます。受信側の読み取りが遅いと、送信側の `Io.write` は待たされます。先読みしてメモリにためることはありません。
 
+サーバーは、ハンドラーが要求の本文を読まず、応答も始めないまま `timeout_ms` が過ぎると 504 を返します。本文の到着を待っている間は数えません。
+
 ## 途中で失敗したとき
 
-ステータスとヘッダーを送った後は、500 に変更できません。ハンドラーが `Err` を返したとき、`Io.close` を呼ばずに書き込み先を手放したとき、上限や待ち時間を超えたときは、応答を中断します。HTTP/1.1 では接続を閉じ、HTTP/2 では `RST_STREAM` を送ります。受信側は届いた分を読んだ後に `Err("HTTP stream interrupted")` を受け取るので、途中までの本文を完全なものと取り違えません。
+ステータスとヘッダーを送った後は、500 に変更できません。ハンドラーが `Err` を返したとき、`Io.close` を呼ばずに書き込み先を手放したときや `Ok` を返したとき、上限や待ち時間を超えたときは、応答を中断します。HTTP/1.1 では接続を閉じ、HTTP/2 では `RST_STREAM` を送ります。受信側は届いた分を読んだ後に `Err("HTTP stream interrupted")` を受け取るので、途中までの本文を完全なものと取り違えません。
 
 | エラー | 意味 |
 | --- | --- |
@@ -193,6 +196,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 | `HTTP stream idle timeout` | `idle_timeout_ms` の間、進まなかった |
 | `HTTP stream exceeds N bytes` | 本文が上限を超えた |
 | `stream closed` | すでに閉じた、または失敗した本文を使った |
+| `HTTP response was not completed` | ハンドラーが `Io.close` を呼ばずに `Ok` を返した。`web.serve_stream` の失敗として記録される |
 
 応答を始める前にハンドラーが `Err` を返した場合は、本文が空の 500 を返します。`Task.timeout` などで読み書きを取り消すと、その本文は閉じます。送信中の本文をすぐに中断するには `web.abort_stream(body)` を使います。
 

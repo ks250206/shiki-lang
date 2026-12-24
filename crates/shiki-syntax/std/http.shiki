@@ -916,7 +916,9 @@ pub fn format_comment(text: String) -> Result[String, String] {
 // An incremental reader of `text/event-stream`. It takes chunks cut anywhere,
 // also inside a line ending or a UTF-8 character.
 pub struct EventParser {
-  // The `id` for a `Last-Event-ID` header when the stream is opened again.
+  // The last id among all events parsed so far. A program that has not
+  // handled all of them yet reconnects with the `id` of the last one it has,
+  // which each event carries.
   pub last_event_id: String,
   // The reconnection time the server asked for, in milliseconds.
   pub retry: Option[Int],
@@ -932,13 +934,16 @@ pub struct EventParser {
 }
 
 // `limit` bounds the bytes of one event, which is held until it is complete.
+// Every byte of the stream counts, also comments, unknown fields, line endings
+// and a byte order mark. The blank line that ends an event is its last byte;
+// the LF of a CRLF there belongs to the next event, which starts with it.
 pub fn event_parser(limit: Int) -> EventParser {
   EventParser { last_event_id: "", retry: None, limit: limit, line: [], size: 0, after_cr: false, start: true, id: "", name: "", data: [], wait: None }
 }
 
 fn retry_time(value: String) -> Option[Int] {
   let digits = bytes.utf8(value).unwrap_or([])
-  if digits.is_empty() || digits.len() > 15 {
+  if digits.is_empty() {
     return None
   }
   let mut ms = 0
@@ -946,20 +951,22 @@ fn retry_time(value: String) -> Option[Int] {
     if b < 48 || b > 57 {
       return None
     }
-    ms = ms * 10 + b - 48
+    // A time beyond Int is ignored like any other invalid one.
+    let digit = b - 48
+    if ms > (9223372036854775807 - digit) / 10 {
+      return None
+    }
+    ms = ms * 10 + digit
   }
   Some(ms)
 }
 
 fn event_line(parser: EventParser, raw: Array[Int]) -> Result[EventParser, String] {
-  // A line that starts with a colon is a comment.
-  if raw[0] == 58 {
-    return Ok(parser)
-  }
   let text = match bytes.from_utf8(raw) {
     Ok(text) => text,
     Err(_) => return Err("invalid UTF-8 in event stream"),
   }
+  // A line that starts with a colon is a comment: its field is empty.
   let (field, rest) = text.split_once(":").unwrap_or((text, ""))
   let value = if rest.starts_with(" ") { rest.substring(1, rest.len()).unwrap_or("") } else { rest }
   Ok(match field {
@@ -986,7 +993,11 @@ pub fn parse_events(parser: EventParser, chunk: Array[Int]) -> Result[(EventPars
   let mut line = parser.line
   let mut size = parser.size
   let mut after_cr = false
-  let mut i = if parser.after_cr && chunk[0] == 10 { 1 } else { 0 }
+  let mut i = 0
+  if parser.after_cr && chunk[0] == 10 {
+    i = 1
+    size += 1
+  }
   let mut from = i
   while i < chunk.len() {
     let b = chunk[i]
@@ -995,25 +1006,30 @@ pub fn parse_events(parser: EventParser, chunk: Array[Int]) -> Result[(EventPars
     let part = chunk.slice(from, i - 1).unwrap_or([])
     let mut raw = if line.is_empty() { part } else { line.concat(part) }
     line = []
-    if b == 13 {
-      if i == chunk.len() { after_cr = true } else if chunk[i] == 10 { i += 1 }
+    size += raw.len() + 1
+    if size > p.limit {
+      return Err("event exceeds " + p.limit.to_string() + " bytes")
     }
+    // The LF of a CRLF counts after its line, also when it comes with the
+    // next chunk: where a chunk ends changes nothing.
+    let mut feed = 0
+    if b == 13 {
+      if i == chunk.len() { after_cr = true } else if chunk[i] == 10 { feed = 1 }
+    }
+    i += feed
     from = i
     if p.start {
       if raw.len() >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191 { raw = raw.slice(3, raw.len()).unwrap_or([]) }
       p = EventParser { start: false, ..p }
     }
-    size += raw.len()
-    if size > p.limit {
-      return Err("event exceeds " + p.limit.to_string() + " bytes")
-    }
     if !raw.is_empty() {
       p = event_line(p, raw)?
+      size += feed
       continue
     }
     if !p.data.is_empty() { out = out.push(ServerEvent { event: if p.name.is_empty() { "message" } else { p.name }, data: p.data.join("\n"), id: p.id, retry: p.wait }) }
     p = EventParser { last_event_id: p.id, name: "", data: [], wait: None, ..p }
-    size = 0
+    size = feed
   }
   line = line.concat(chunk.slice(from, chunk.len()).unwrap_or([]))
   if size + line.len() > p.limit {

@@ -46,9 +46,26 @@ fn main() -> Unit effects { Console } {
   println(http.format_event(http.ServerEvent { id: "a\rb", .. }))
   println(http.format_event(http.ServerEvent { retry: Some(-1), .. }))
 
-  // The bound holds for finished lines and for one that never ends.
-  println(read(bytes.utf8("data: 12345\n\n").unwrap_or([]), 4, 11))
-  println(read(bytes.utf8("data: 123456\n\n").unwrap_or([]), 4, 11))
-  println(read(Array.filled(40, 120), 4, 11))
+  // The bound holds for finished lines and for one that never ends. Every
+  // byte counts, and where a chunk ends changes nothing.
+  println(read(bytes.utf8("data: 12345\n\n").unwrap_or([]), 4, 13))
+  println(read(bytes.utf8("data: 123456\n\n").unwrap_or([]), 4, 13))
+  println(read(Array.filled(40, 120), 4, 13))
+  let crlf = bytes.utf8("data: 1\r\n\r\ndata: 2\r\n\r\n").unwrap_or([])
+  for limit in 9..<13 {
+    let whole = read(crlf, crlf.len(), limit)
+    let mut same = true
+    for size in 1..<crlf.len() { same = same && read(crlf, size, limit).is_ok() == whole.is_ok() }
+    println((limit, whole.is_ok(), same))
+  }
+  // Comments take their share: three bytes each here.
+  let comments = (0..<5).map(fn(i: Int) { ":\r\n" }).collect().join("")
+  println(read(bytes.utf8(comments).unwrap_or([]), 4, 15))
+  println(read(bytes.utf8(comments).unwrap_or([]), 4, 14))
   println(read([100, 97, 116, 97, 58, 255, 10], 7, 100))
+  println(read([58, 255, 10], 1, 100))
+
+  for time in ["0000000000000001", "007", "9223372036854775807", "9223372036854775808", "1x", "-1", ""] {
+    println(read(bytes.utf8("retry: " + time + "\n\n").unwrap_or([]), 100, 100))
+  }
 }

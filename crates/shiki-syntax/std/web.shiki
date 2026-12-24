@@ -333,7 +333,10 @@ pub async fn https_stream(name: String, address: String, req: http.Request, opti
 
 // Send the head of a request and return the writer of its body. finish_upload
 // ends the body and waits for the response. A writer that is dropped before
-// that resets the request.
+// that resets the request. A GET or HEAD request cannot stream a body.
+// The response can be read only after finish_upload. A server that sends a
+// large one while the upload still runs waits, and so does the upload once the
+// server no longer reads.
 pub async fn start_upload(client: HttpClient, method: String, path: String, headers: Array[(String, String)], options: StreamOptions) -> Result[TcpStream, String] effects { Async, Network } {
   await native_stream_start(client, method, path, headers, options.limit, options.idle_ms)
 }
@@ -415,8 +418,9 @@ pub async fn read_request(item: StreamIncoming, limit: Int) -> Result[http.Reque
 }
 
 // Send the status and headers now and return the writer of the body. Io.close
-// completes the response. A writer that is dropped before that resets it: the
-// status has left, so a later failure cannot become a 500.
+// completes the response, and nothing else does. A writer that is dropped
+// before that resets it, also while `item` is still in use: the status has
+// left, so a later failure cannot become a 500.
 pub async fn respond_stream(item: StreamIncoming, status: Int, headers: Array[(String, String)], options: StreamOptions) -> Result[TcpStream, String] effects { Async, Network } {
   await native_stream_respond(item.exchange, status, headers, options.limit, options.idle_ms)
 }
@@ -449,6 +453,7 @@ pub struct EventSource {
   parser: http.EventParser,
   ready: Array[http.ServerEvent],
   at: Int,
+  last: String,
 }
 
 // Events of up to 64 KiB. event_source_limit takes another bound.
@@ -457,12 +462,14 @@ pub fn event_source(body: TcpStream) -> EventSource {
 }
 
 pub fn event_source_limit(body: TcpStream, limit: Int) -> EventSource {
-  EventSource { body: body, parser: http.event_parser(limit), ready: [], at: 0 }
+  EventSource { body: body, parser: http.event_parser(limit), ready: [], at: 0, last: "" }
 }
 
 impl EventSource {
-  // The value for a Last-Event-ID header when the stream is opened again.
-  pub fn last_event_id(self: Self) -> String { self.parser.last_event_id }
+  // The value for a Last-Event-ID header when the stream is opened again: the
+  // id in force at the event that next_event returned last. Events that have
+  // arrived but were not returned yet do not count, so none is skipped.
+  pub fn last_event_id(self: Self) -> String { self.last }
 }
 
 // The next event as soon as it is complete, and the source for the one after
@@ -474,17 +481,17 @@ pub async fn next_event(source: EventSource) -> Result[Option[(http.ServerEvent,
       None => return Ok(None),
       Some(chunk) => {
         let (parser, ready) = http.parse_events(now.parser, chunk)?
-        now = EventSource { body: now.body, parser: parser, ready: ready, at: 0 }
+        now = EventSource { body: now.body, parser: parser, ready: ready, at: 0, last: now.last }
       },
     }
   }
   let item = now.ready[now.at]
-  Ok(Some((item, EventSource { at: now.at + 1, ..now })))
+  Ok(Some((item, EventSource { at: now.at + 1, last: item.id, ..now })))
 }
 
-// The end of a handler. Ok completes a response that is still open. A failure
-// resets one that has begun and answers 500 in place of one that has not, as
-// does a handler that never answered.
+// The end of a handler. A response that is still open is reset, and a request
+// without one is answered with 500. A handler that returns Ok and left its
+// response unfinished has failed as well, unless it called abort_stream.
 async fn conclude(item: StreamIncoming, outcome: Result[Unit, String]) -> Option[String] effects { Async, Network } {
   let ended = await native_stream_end(item.exchange, if outcome.is_ok() { 1 } else { 0 })
   match outcome {
@@ -549,8 +556,8 @@ async fn stream_serving(server: HttpServer, handle: async fn(StreamIncoming) -> 
 }
 
 // serve_concurrent for handlers that read and answer the request themselves.
-// A handler that returns Ok ends its response; one that fails after
-// respond_stream resets it.
+// A handler completes a streamed response with Io.close. One that returns
+// before that resets it.
 pub async fn serve_stream(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, options: ServeOptions) -> Result[Unit, String] effects { Async, Network | e } {
   if options.count < 0 || options.limit < 1 || options.limit > 32 {
     return Err("invalid serve options: count must be >= 0 and limit in 1..32")

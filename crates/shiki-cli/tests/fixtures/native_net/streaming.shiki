@@ -7,7 +7,9 @@ import std.web
 // ADR 0383 over HTTP/1.1 and HTTP/2. Arguments: an address for each, and a
 // file of 3 MiB.
 struct Peers {
+  // From the client to a handler that waits, and back when an upload is here.
   gate: Channel[Int],
+  arrived: Channel[Int],
   seen: Channel[String],
 }
 
@@ -68,8 +70,7 @@ async fn handle(item: web.StreamIncoming, peers: Peers, file: String) -> Result[
         let _ = await Channel.recv(peers.gate)?
       }
       (await Io.write(out, http.format_comment("done")?))?
-      // The end of the handler completes the response.
-      Ok(())
+      await Io.close(out)
     },
     "/lines" => {
       let out = await web.respond_stream(item, 200, plain, web.stream_options())?
@@ -82,6 +83,9 @@ async fn handle(item: web.StreamIncoming, peers: Peers, file: String) -> Result[
       let out = await web.respond_stream(item, 200, plain, web.stream_options())?
       (await Io.write(out, "partial"))?
       let _ = await Channel.recv(peers.gate)?
+      // This use keeps the writer until the client has the first part. Native
+      // Core drops a value after its last use, and a reset may overtake data.
+      (await Io.flush(out))?
       Err("handler failed")
     },
     "/dropped" => {
@@ -96,6 +100,8 @@ async fn handle(item: web.StreamIncoming, peers: Peers, file: String) -> Result[
       let out = await web.respond_stream(item, 200, plain, web.stream_options())?
       (await Io.write(out, "a"))?
       let _ = await Channel.recv(peers.gate)?
+      // The client may be gone. This keeps the writer as in /broken.
+      let _ = await Io.close(out)
       Ok(())
     },
     "/slow" => {
@@ -114,7 +120,7 @@ async fn handle(item: web.StreamIncoming, peers: Peers, file: String) -> Result[
       Ok(())
     },
     "/request" => {
-      await Channel.send(peers.gate, 1)?
+      await Channel.send(peers.arrived, 1)?
       let read = await io.read_to_end(item.body, 100)
       (await Channel.send(peers.seen, read.err().unwrap_or("complete")))?
       Ok(())
@@ -237,12 +243,12 @@ async fn failures(at: Target, peers: Peers) -> Result[Array[String], String] eff
   // the request is there: a reset can overtake one that is still queued.
   let part = await web.start_upload(await open(at)?, "POST", "/request", [], web.stream_options())?
   (await Io.write(part, "partial"))?
-  let _ = await Channel.recv(peers.gate)?
+  let _ = await Channel.recv(peers.arrived)?
   (await web.abort_stream(part))?
   out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
   out = out.push((await web.finish_upload(part)).err().unwrap_or("finished"))
   let bounded = await web.start_upload(await open(at)?, "POST", "/request", [], options(4, 0))?
-  let _ = await Channel.recv(peers.gate)?
+  let _ = await Channel.recv(peers.arrived)?
   out = out.push((await Io.write(bounded, "12345")).err().unwrap_or("written"))
   out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
   Ok(out)
@@ -305,7 +311,7 @@ async fn script(at: Target, server: HttpServer, peers: Peers, file: String) -> R
 }
 
 async fn run(at: Target, file: String) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Network } {
-  let peers = Peers { gate: await Channel.new[Int](1)?, seen: await Channel.new[String](4)? }
+  let peers = Peers { gate: await Channel.new[Int](1)?, arrived: await Channel.new[Int](1)?, seen: await Channel.new[String](4)? }
   let server = if at.secure { await web.listen_stream_tls(at.address, web.stream_options())? } else { await web.listen_stream(at.address, web.stream_options())? }
   let (_, done) = await Task.zip(
     web.serve_stream(server, async fn(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, FileSystem, Network } {

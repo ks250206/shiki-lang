@@ -10,6 +10,7 @@ use hyper::{
 };
 use std::{
     any::Any,
+    collections::VecDeque,
     future::Future,
     io,
     pin::{Pin, pin},
@@ -73,23 +74,107 @@ impl Limits {
     }
 }
 
-/// When a request body last made progress. A server that streams requests
-/// answers 504 only after a handler was quiet for the policy's timeout.
-pub struct Activity(Mutex<Instant>);
+/// The reads of a request body. A server that streams requests answers 504
+/// only after a handler was quiet for the policy's timeout. While it reads, it
+/// is not quiet: the idle timeout of the stream bounds that wait.
+pub struct Activity {
+    /// Whether a read is running, and when the last one ended.
+    state: Mutex<(bool, Instant)>,
+    ended: Notify,
+}
 
 impl Activity {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Instant::now())))
+        Arc::new(Self {
+            state: Mutex::new((false, Instant::now())),
+            ended: Notify::new(),
+        })
     }
-    /// Resolves `wait` after the last progress.
+    /// A stream has one operation at a time, so one flag is enough.
+    fn reading(&self) -> Reading<'_> {
+        lock(&self.state).0 = true;
+        Reading(self)
+    }
+    /// Resolves `wait` after the last read ended.
     pub async fn quiet(&self, wait: Duration) {
         loop {
-            let end = *lock(&self.0) + wait;
+            let (reading, last) = *lock(&self.state);
+            if reading {
+                self.ended.notified().await;
+                continue;
+            }
+            let end = last + wait;
             if Instant::now() >= end {
                 return;
             }
             tokio::time::sleep_until(end).await;
         }
+    }
+}
+
+struct Reading<'a>(&'a Activity);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.state) = (false, Instant::now());
+        self.0.ended.notify_one();
+    }
+}
+
+/// A GET or HEAD request has no body to stream: HTTP/1.1 would drop the bytes
+/// without a word, since these methods carry none unless its length is known.
+pub fn streams_body(method: &str) -> Fallible<()> {
+    match method {
+        "GET" | "HEAD" => Err(format!("HTTP {method} cannot stream a request body")),
+        _ => Ok(()),
+    }
+}
+
+// ---- requests of a server ------------------------------------------------
+
+/// At most 32 requests that no task has accepted. Accepting tasks wait
+/// independently, and one arrival wakes one of them.
+pub struct Queue<T> {
+    items: Mutex<(VecDeque<T>, bool)>,
+    pub ready: Notify,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self {
+            items: Mutex::new((VecDeque::new(), false)),
+            ready: Notify::new(),
+        }
+    }
+}
+
+impl<T> Queue<T> {
+    pub fn push(&self, item: T) -> bool {
+        let mut queue = lock(&self.items);
+        if queue.1 || queue.0.len() == 32 {
+            return false;
+        }
+        queue.0.push_back(item);
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+    pub fn pop(&self) -> Option<T> {
+        lock(&self.items).0.pop_front()
+    }
+    /// Nothing arrives any more.
+    pub fn ended(&self) -> bool {
+        lock(&self.items).1
+    }
+    pub fn end(&self) {
+        lock(&self.items).1 = true;
+        self.ready.notify_waiters();
+    }
+    /// Nobody accepts any more: refuse what is queued and what follows.
+    pub fn discard(&self) {
+        self.end();
+        let items = std::mem::take(&mut lock(&self.items).0);
+        drop(items);
     }
 }
 
@@ -390,9 +475,6 @@ impl Input {
             }
         };
         let next = timeout(self.limits.idle, next).await.map_err(|_| IDLE)??;
-        if let Some(activity) = &self.activity {
-            *lock(&activity.0) = Instant::now();
-        }
         let Some(mut data) = next else {
             self.body = None;
             return Ok(false);
@@ -412,6 +494,8 @@ impl Input {
     }
 
     async fn read(&mut self, size: usize) -> Fallible<Option<Bytes>> {
+        let activity = self.activity.clone();
+        let _reading = activity.as_ref().map(|a| a.reading());
         if !self.fill().await? {
             return Ok(None);
         }
@@ -419,6 +503,8 @@ impl Input {
     }
 
     async fn scan(&mut self, delimiter: u8, cap: usize) -> Fallible<Scan> {
+        let activity = self.activity.clone();
+        let _reading = activity.as_ref().map(|a| a.reading());
         let mut out = Vec::new();
         while self.fill().await? {
             let window = self.ready.len().min(cap - out.len());
@@ -458,14 +544,56 @@ enum Slot {
 }
 
 /// A streamed body as `Io` sees it. An operation that fails or is cancelled
-/// halfway leaves an unknown position, so it closes the stream.
-pub struct HttpStream {
+/// halfway leaves an unknown position, so it closes the stream. The program
+/// owns this value alone: dropping it drops the body, which aborts a message
+/// that is not finished.
+pub struct HttpStream(Arc<Core>);
+
+struct Core {
     slot: Mutex<Slot>,
     stop: Notify,
+    /// The program ended the body itself, by closing or aborting it.
+    ended: AtomicBool,
+}
+
+impl Core {
+    /// Drops the body, also under a running operation.
+    fn clear(&self) {
+        let last = std::mem::replace(&mut *lock(&self.slot), Slot::Closed);
+        if matches!(last, Slot::Busy) {
+            self.stop.notify_one();
+        }
+        // The body goes away after the lock.
+        drop(last);
+    }
+}
+
+impl Drop for HttpStream {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// What the exchange of a request keeps of its streamed response. It does
+/// not keep the response alive.
+pub struct Written(Arc<Core>);
+
+impl Written {
+    /// The end of the handler. A response that is still open is reset, never
+    /// completed for the program. An error tells that the program did not end
+    /// the response itself.
+    pub fn end(&self) -> Fallible<()> {
+        self.0.clear();
+        if self.0.ended.load(SeqCst) {
+            Ok(())
+        } else {
+            Err("HTTP response was not completed".into())
+        }
+    }
 }
 
 struct Lease<'a> {
-    stream: &'a HttpStream,
+    stream: &'a Core,
     side: Side,
     keep: Option<Guard>,
 }
@@ -479,7 +607,7 @@ enum Need {
 }
 
 /// Marks the stream closed unless the operation put the body back.
-struct Close<'a>(Option<&'a HttpStream>);
+struct Close<'a>(Option<&'a Core>);
 
 impl Drop for Close<'_> {
     fn drop(&mut self) {
@@ -491,10 +619,14 @@ impl Drop for Close<'_> {
 
 impl HttpStream {
     fn new(side: Side, keep: Option<Guard>) -> Self {
-        Self {
+        Self(Arc::new(Core {
             slot: Mutex::new(Slot::Open(side, keep)),
             stop: Notify::new(),
-        }
+            ended: AtomicBool::new(false),
+        }))
+    }
+    pub fn written(&self) -> Written {
+        Written(self.0.clone())
     }
     pub fn reader(input: Input, keep: Option<Guard>) -> Self {
         Self::new(Side::Read(input), keep)
@@ -511,7 +643,7 @@ impl HttpStream {
     }
 
     fn take(&self, need: Need) -> Fallible<Lease<'_>> {
-        let mut slot = lock(&self.slot);
+        let mut slot = lock(&self.0.slot);
         let refused = match (&*slot, need) {
             (Slot::Closed, _) => Some(CLOSED),
             (Slot::Busy, _) => Some(BUSY),
@@ -530,7 +662,7 @@ impl HttpStream {
             unreachable!("checked above")
         };
         Ok(Lease {
-            stream: self,
+            stream: &self.0,
             side,
             keep,
         })
@@ -542,10 +674,10 @@ impl HttpStream {
         work: impl for<'b> FnOnce(&'b mut Side) -> Boxed<'b, Fallible<T>>,
     ) -> Fallible<T> {
         let mut lease = self.take(need)?;
-        let mut close = Close(Some(self));
+        let mut close = Close(Some(&self.0));
         let result = tokio::select! {
             biased;
-            () = self.stop.notified() => Err(CLOSED.into()),
+            () = self.0.stop.notified() => Err(CLOSED.into()),
             result = work(&mut lease.side) => result,
         };
         // A server may answer before it has read the whole request. Its
@@ -600,7 +732,7 @@ impl HttpStream {
     /// Ends a body that is written, and drops one that is read. Closing
     /// again does nothing. The body of a request keeps its answer.
     pub async fn close(&self) -> Fallible<()> {
-        if matches!(*lock(&self.slot), Slot::Closed) {
+        if matches!(*lock(&self.0.slot), Slot::Closed) {
             return Ok(());
         }
         let upload = self
@@ -620,10 +752,12 @@ impl HttpStream {
         Ok(())
     }
 
-    /// Ends the body of a request and waits for the head of its response.
-    pub async fn finish(&self) -> Fallible<(Parts, Self)> {
+    /// Ends the body of a request and waits for the head of its response. The
+    /// peer has the idle timeout to take the rest of the body. `wait` begins
+    /// after that.
+    pub async fn finish(&self, wait: Duration) -> Fallible<(Parts, Self)> {
         let lease = self.take(Need::Upload)?;
-        let _close = Close(Some(self));
+        let _close = Close(Some(&self.0));
         let Side::Upload(mut upload) = lease.side else {
             unreachable!("checked side")
         };
@@ -636,13 +770,14 @@ impl HttpStream {
                     _ => {}
                 }
             }
-            (&mut upload.reply)
-                .await
-                .map_err(|_| INTERRUPTED.to_owned())
+            match timeout(wait, &mut upload.reply).await {
+                Err(_) => Err("timeout or cancellation".to_owned()),
+                Ok(reply) => reply.map_err(|_| INTERRUPTED.to_owned()),
+            }
         };
         let response = tokio::select! {
             biased;
-            () = self.stop.notified() => Err(CLOSED.into()),
+            () = self.0.stop.notified() => Err(CLOSED.into()),
             response = work => response,
         }?;
         let (parts, body) = response.into_parts();
@@ -653,12 +788,8 @@ impl HttpStream {
     /// Drops the body at once, also under a running operation. An unfinished
     /// message is reset and never looks complete.
     pub fn abort(&self) {
-        let last = std::mem::replace(&mut *lock(&self.slot), Slot::Closed);
-        if matches!(last, Slot::Busy) {
-            self.stop.notify_one();
-        }
-        // The body goes away after the lock.
-        drop(last);
+        self.0.ended.store(true, SeqCst);
+        self.0.clear();
     }
 }
 
@@ -669,5 +800,95 @@ impl Lease<'_> {
         if matches!(*slot, Slot::Busy) {
             *slot = Slot::Open(self.side, self.keep);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+
+    fn run<T>(work: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    fn limits(idle: u64) -> Limits {
+        Limits::new(0, idle as i64, 1 << 20, 60_000).unwrap()
+    }
+
+    /// The last chunk may wait for the idle timeout, which is longer here than
+    /// the wait for the response that follows it.
+    #[test]
+    fn the_response_deadline_begins_after_the_body_was_taken() {
+        const HEAD: Duration = Duration::from_millis(50);
+        for (idle, error) in [(5000, "timeout or cancellation"), (100, IDLE)] {
+            run(async {
+                let (output, body) = channel(limits(idle), None, None);
+                let reply = Box::pin(std::future::pending());
+                let stream = HttpStream::upload(output, reply, Box::new(()));
+                stream.write(vec![1; 10]).await.unwrap();
+                let start = Instant::now();
+                let taken = Duration::from_millis(300);
+                let peer = async {
+                    tokio::time::sleep(taken).await;
+                    let mut body = body;
+                    while let Some(Ok(_)) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                    }
+                };
+                let (result, ()) = tokio::join!(stream.finish(HEAD), peer);
+                assert_eq!(result.err().unwrap(), error);
+                assert!(start.elapsed() >= taken);
+            });
+        }
+    }
+
+    /// A running read holds the deadline of the handler back, and its end
+    /// starts the deadline again.
+    #[test]
+    fn a_reading_handler_is_not_quiet() {
+        const WAIT: Duration = Duration::from_millis(100);
+        run(async {
+            let activity = Activity::new();
+            let start = Instant::now();
+            let read = async {
+                let _reading = activity.reading();
+                tokio::time::sleep(WAIT * 3).await;
+            };
+            tokio::join!(activity.quiet(WAIT), read);
+            assert!(start.elapsed() >= WAIT * 4);
+        });
+    }
+
+    /// The exchange knows its response without keeping it open.
+    #[test]
+    fn only_the_program_keeps_a_response_open() {
+        run(async {
+            for ending in ["drop", "close", "abort", "none"] {
+                let open = Arc::new(());
+                let (output, body) = channel(limits(1000), None, Some(Box::new(open.clone())));
+                let mut stream = Some(HttpStream::writer(output));
+                let written = stream.as_ref().unwrap().written();
+                match ending {
+                    "drop" => stream = None,
+                    "close" => stream.as_ref().unwrap().close().await.unwrap(),
+                    "abort" => stream.as_ref().unwrap().abort(),
+                    _ => assert_eq!(Arc::strong_count(&open), 2),
+                }
+                if ending != "none" {
+                    assert_eq!(Arc::strong_count(&open), 1, "{ending}");
+                }
+                let own = matches!(ending, "close" | "abort");
+                assert_eq!(written.end().is_ok(), own, "{ending}");
+                assert_eq!(Arc::strong_count(&open), 1, "{ending}");
+                let mut body = body;
+                let last = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+                assert_eq!(last.is_none(), ending == "close", "{ending}");
+                drop(stream);
+            }
+        });
     }
 }
