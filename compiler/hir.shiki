@@ -44,6 +44,8 @@ pub struct Package {
   // The affine types, if there are resources. No other type can hold one,
   // except as the argument of a generic type.
   pub affine: Set[Int],
+  // ADR 0364. The `wasi:*` interfaces of its WIT world, without versions.
+  pub interfaces: Array[String],
   pub method_module: Int,
   pub methods: Array[Method],
   pub traits: Array[ir.Named],
@@ -112,6 +114,12 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
 
 pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Package, resolve.Problem] {
   configured_with(c, bootstrap, false, library, false, features.none())
+}
+
+// A component library whose WIT world imports `interfaces`. Its standard
+// operations run in the WASI host runtime, as in a command.
+pub fn hosted(c: infer.Checked, interfaces: Array[String]) -> Result[Package, resolve.Problem] {
+  Ok(Package { interfaces, ..configured_with(c, false, true, true, false, features.none())? })
 }
 
 // `wasi` adds the operations of WASI and sequential `await`.
@@ -289,7 +297,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { stubs: [], resources: [], affine: Set.new(), trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, wasi, library, wasm, chosen, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, wasi, library, wasm, chosen, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

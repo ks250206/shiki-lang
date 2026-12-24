@@ -1,0 +1,8 @@
+pub async fn mix(parts: Array[String], path: String) -> Result[Array[String], String] effects { Async, FileSystem, Random, Unsafe } {
+  let joined = notes.join(parts, "-")
+  let id = await Uuid.v4()?
+  let again = notes.join([joined, joined], "+")
+  let code = (await Fs.read_text(path)).unwrap_or("none")
+  let last = notes.join([again, code], "=")
+  Ok([joined, again, last, id])
+}

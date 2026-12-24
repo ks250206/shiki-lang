@@ -215,6 +215,9 @@ pub fn provided(table: Table) -> Array[(String, String)] {
   user_operations().iter().filter(selected).collect()
 }
 
+// ADR 0364. Whether this is a component library whose WIT world imports WASI.
+pub fn hosted(table: Table) -> Bool { table.library && table.wasi }
+
 // The operations after the three of Console, in the order of their numbers.
 pub fn imports(table: Table) -> Array[(String, String)] {
   let own = provided(table)
@@ -234,7 +237,7 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
     // ADR 0364. A typed component import is an ordinary call to its stub.
     // A Cell belongs to the values of the component, so it needs no operation.
     if table.library && (label == "Unsafe" || label == "State") { continue }
-    if label == "Async" && (table.bootstrap || table.language.coroutines || table.language.tasks) { continue }
+    if label == "Async" && (table.bootstrap || table.language.coroutines || table.language.tasks || hosted(table)) { continue }
     // The operations of a language model are network operations.
     if label == "LLM" && table.host.services { continue }
     // WASI has no C function, so there the label grants nothing.
@@ -489,7 +492,8 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   }
   // The handles of the host provider are opaque to Core.
   let handle = if name == "@Mutex" { "Mutex" } else { name }
-  if (table.bootstrap || table.language.tasks) && ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle) {
+  // A hosted library rejects each use of them at its position.
+  if (table.bootstrap || table.language.tasks || hosted(table)) && ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle) {
     let plain = name == "Mutex" || name == "Semaphore"
     let params = if plain { [] } else { [generated("T")] }
     let fs = if plain { [] } else { [field("value", 0)] }

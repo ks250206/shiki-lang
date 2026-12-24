@@ -7,6 +7,10 @@
 //! The result is the row format of [`super::layout`]. A row here belongs to a
 //! pair of a Shiki type and a WIT type, and its members are in Shiki order. A
 //! record can therefore declare its fields in another order than the WIT.
+use super::super::{
+    wasi_policy::Library,
+    wasip2::library::{self, Interfaces},
+};
 use super::{Direction, FunctionRow, Item, Kind, Limits, Schema, TypeRef, slot};
 use crate::lines::line_column;
 use serde_json::{Value, json};
@@ -353,11 +357,20 @@ pub struct Contract {
     refinements: Option<imports::Refinements>,
     /// Every WIT file that was read, without symbolic links.
     inputs: Vec<PathBuf>,
+    /// The `wasi:*` imports of the world. They supply standard operations.
+    wasi: Interfaces,
+    policy: Library,
 }
 
 impl Contract {
-    /// `packages` is the directory of the program's root modules.
-    pub fn open(path: &str, world: Option<&str>, packages: &Path) -> Result<Self, Vec<Problem>> {
+    /// `packages` is the directory of the program's root modules. `policy` is
+    /// the value of `--policy`, which the component embeds.
+    pub fn open(
+        path: &str,
+        world: Option<&str>,
+        packages: &Path,
+        policy: Option<&str>,
+    ) -> Result<Self, Vec<Problem>> {
         let resolved = |e: wit_schema::Error| {
             let code = if e.io { "SHK-B002" } else { "SHK-B001" };
             let problems = e.problems.into_iter().map(|p| Problem {
@@ -371,6 +384,23 @@ impl Contract {
         if !problems.is_empty() {
             return Err(problems);
         }
+        let wasi = imports::wasi(&schema)?;
+        let policy = match policy {
+            None => Library::default(),
+            Some(_) if wasi.is_empty() => {
+                let message = format!(
+                    "--policy needs a WIT world that imports wasi:*, and '{}' imports none",
+                    schema.world
+                );
+                return Err(vec![Problem::wit(None, message)]);
+            }
+            Some(path) => Library::load(path).map_err(|message| {
+                vec![Problem {
+                    code: "SHK-I005",
+                    ..Problem::wit(Some(path.to_owned()), message)
+                }]
+            })?,
+        };
         let modules = schema.modules(Direction::Export).map_err(resolved)?;
         let imported = imports::modules(&schema).map_err(resolved)?;
         let (sources, refinements) = imports::sources(&schema, &imported, packages)?;
@@ -393,6 +423,8 @@ impl Contract {
             sources,
             refinements,
             inputs,
+            wasi,
+            policy,
         })
     }
 
@@ -445,6 +477,7 @@ impl Contract {
         }
         let mut linker = Linker {
             schema,
+            wasi: &self.wasi,
             outline: &outline,
             named: HashMap::new(),
             resources: Vec::new(),
@@ -579,6 +612,18 @@ impl Contract {
         }
         // The first line selects WIT-first linking in `component.bind`.
         let mut text = String::from("wit\n");
+        // Its second line is the policy. The compiler checks each standard
+        // operation against the interfaces.
+        if !self.wasi.is_empty() {
+            let interfaces = self.wasi.keys().map(String::as_str).collect::<Vec<_>>();
+            writeln!(
+                text,
+                "wasi {} {}",
+                self.policy.settings(),
+                interfaces.join(" ")
+            )
+            .unwrap();
+        }
         for resource in linker.resources {
             text.push_str(&resource.row);
         }
@@ -694,8 +739,38 @@ impl Contract {
     /// Encode, validate and write the component. The result is the text for
     /// standard output.
     pub fn publish(&self, out: &str, hex: &str, json: bool) -> Result<String, Vec<Problem>> {
-        self.write(out, hex, json)
-            .map_err(|e| vec![Problem::output(&e)])
+        let output = |e| vec![Problem::output(&e)];
+        let core = super::super::decode_hex(hex).map_err(output)?;
+        let adapter = library::adapter(&core, &self.schema, &self.wasi, &self.policy)
+            .map_err(|message| vec![Problem::wit(None, message)])?;
+        self.write(out, core, adapter.as_deref(), json)
+            .map_err(output)
+    }
+
+    /// The part of the cache key that the policy decides.
+    fn policy_key(&self) -> [String; 2] {
+        let records = self.policy.records.iter();
+        [
+            self.policy.settings(),
+            records.map(|b| format!("{b:02x}")).collect(),
+        ]
+    }
+
+    /// Only the adapter imports `wasi:*`, and only what the world has.
+    fn check_imports(&self, component: &[u8]) -> io::Result<()> {
+        for name in super::imported(component)? {
+            let (interface, version) = name.split_once('@').unwrap_or((&name, ""));
+            let known = self
+                .wasi
+                .get(interface)
+                .is_some_and(|versions| versions.contains(version));
+            if imports::is_wasi(&name) && !(known && library::supports(interface)) {
+                return Err(io::Error::other(format!(
+                    "the component imports {name}, which the WIT world or the WASI adapter does not have"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The suffix of a WIT file is not enough. `--wit` accepts any name, and a
@@ -711,10 +786,17 @@ impl Contract {
         Ok(())
     }
 
-    fn write(&self, out: &str, hex: &str, json: bool) -> io::Result<String> {
+    fn write(
+        &self,
+        out: &str,
+        core: Vec<u8>,
+        adapter: Option<&[u8]>,
+        json: bool,
+    ) -> io::Result<String> {
         let path = Path::new(out);
         self.check_output(path)?;
-        let (_, component) = super::encode(&self.schema, hex)?;
+        let (_, component) = super::encode(&self.schema, core, adapter)?;
+        self.check_imports(&component)?;
         super::super::publish(path, &component)?;
         Ok(if json {
             format!(
@@ -847,6 +929,7 @@ fn unsupported(schema: &Schema) -> Vec<Problem> {
 
 struct Linker<'a> {
     schema: &'a Schema,
+    wasi: &'a Interfaces,
     outline: &'a Outline<'a>,
     /// One WIT type stands for one Shiki type in the whole build.
     named: HashMap<usize, Ref<'a>>,
@@ -881,6 +964,18 @@ struct Resource<'a> {
     reference: Option<Ref<'a>>,
     /// The line for `component.bind`.
     row: String,
+}
+
+/// The WASI interfaces that supply the operations of an effect. Each operation
+/// is checked again with its own interface (`wasi_host.interfaces`).
+fn supplies(effect: &str) -> &'static [&'static str] {
+    match effect {
+        "Clock" => &["wasi:clocks/wall-clock", "wasi:clocks/monotonic-clock"],
+        "Random" => &["wasi:random/random"],
+        "FileSystem" => &["wasi:filesystem/preopens"],
+        "Network" => &["wasi:http/outgoing-handler"],
+        _ => &[],
+    }
 }
 
 /// The most differences in one function. Comparing a failed pair again counts
@@ -982,11 +1077,21 @@ impl<'a> Linker<'a> {
     fn effects(&mut self, at: &str, f: &Declared<'a>) {
         // ADR 0364, section 4. Host effects need a WASI import of the world.
         // `State` belongs to the values of the component.
-        let host = f
-            .effects
-            .iter()
-            .filter(|e| !["Async", "Unsafe", "State"].contains(e));
-        let host = host.copied().collect::<Vec<_>>();
+        let mut host = Vec::new();
+        for effect in f.effects.iter().copied() {
+            if ["Async", "Unsafe", "State"].contains(&effect) {
+                continue;
+            }
+            let interfaces = supplies(effect);
+            if interfaces.is_empty() {
+                host.push(effect);
+            } else if !interfaces.iter().any(|i| self.wasi.contains_key(*i)) {
+                self.problem(format!(
+                    "{at}: the effect {effect} needs the WASI interface {}, which the WIT world does not import",
+                    interfaces.join(" or ")
+                ));
+            }
+        }
         if !host.is_empty() {
             self.problem(format!(
                 "{at}: an export of this world cannot declare the effects {}",
@@ -1059,7 +1164,8 @@ impl<'a> Linker<'a> {
         if f.generic {
             self.problem(format!("{at}: an export cannot have type parameters"));
         }
-        if f.asynchronous || f.effects.contains(&"Async") {
+        // Stage 2 checks what such an export awaits (`component.qualified`).
+        if self.wasi.is_empty() && (f.asynchronous || f.effects.contains(&"Async")) {
             self.problem(format!(
                 "{at}: an export cannot be async or declare the effect Async, because the world imports no WASI interface"
             ));
@@ -1619,7 +1725,7 @@ impl Failure {
 
 /// The host calls of `compiler/cli.shiki`, in this order:
 ///
-/// * `open WIT WORLD JSON ROOT` gives the names of the modules that can
+/// * `open WIT WORLD JSON ROOT POLICY` gives the names of the modules that can
 ///   implement an interface as one line, then the path and the source of each
 ///   generated module.
 /// * `sources JSON (KEY PATH SOURCE)…` checks the imports of the program and
@@ -1635,9 +1741,10 @@ pub fn service(args: &[&str]) -> Result<String, Failure> {
         )
     };
     match args {
-        ["open", wit, world, json, root] => {
+        ["open", wit, world, json, root, policy] => {
             let world = (!world.is_empty()).then_some(*world);
-            let contract = Contract::open(wit, world, Path::new(root))
+            let policy = (!policy.is_empty()).then_some(*policy);
+            let contract = Contract::open(wit, world, Path::new(root), policy)
                 .map_err(|p| Failure::new(&p, &[], *json == "true"))?;
             let modules = contract.modules().collect::<Vec<_>>().join(" ");
             let mut fields = vec![modules.as_str()];
@@ -1663,8 +1770,14 @@ pub fn service(args: &[&str]) -> Result<String, Failure> {
             })?;
             let mut parts = vec!["library"];
             parts.extend(keyed.iter().flat_map(|(key, source)| [*key, *source]));
+            // The policy is embedded, so another one is another component.
+            let policy = session.contract.policy_key();
+            let mut options = vec!["component"];
+            if !session.contract.wasi.is_empty() {
+                options.extend(policy.iter().map(String::as_str));
+            }
             session.key = crate::incremental::key(&parts).and_then(|source| {
-                crate::incremental::wit_key(&source, session.contract.schema(), &["component"])
+                crate::incremental::wit_key(&source, session.contract.schema(), &options)
             });
             session.cached = session.key.as_deref().and_then(crate::incremental::read);
             if let Some(key) = &session.key {

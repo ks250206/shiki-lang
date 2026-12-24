@@ -540,6 +540,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     host |= (native_options || pipeline == Requested::Legacy) && !native_build;
     host |= policy
         && !(matches!(target, Some("wasm" | "wasip2"))
+            || wit > 0
             || matches!(cmd, "run" | "build") && target == Some("native"));
     // The distributed run command defaults to the interpreter.
     host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
@@ -762,6 +763,11 @@ mod tests {
             args.join(" "),
             "build --target component --wit wit --world a:b/c@1.0.0 lib.shiki"
         );
+        // The contract decides whether the world permits a policy.
+        let (args, preflight) =
+            route("build --target component --wit a.wit --policy p.json lib.shiki").unwrap();
+        assert!(!preflight);
+        assert_eq!(args[0], "build");
         for line in [
             "build --target wit --wit a.wit lib.shiki",
             "build --wit a.wit lib.shiki",

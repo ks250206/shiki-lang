@@ -143,7 +143,7 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 - **型**: 整数の幅と符号、フィールド、ケースまで一致させます。公開する構造体のフィールドにも `pub` が必要です。`newtype` は元の型として照合します。
 - **フラグ**: WIT の `flags` は `EnumSet[E]` です。`E` は `flags` と同じ名前で、ラベルと同じケースを持つ列挙型にします。
 - **制約**: `newtype` の `where` や構造体の `invariant` を満たさない引数を受け取ると、関数の本体を実行せずにトラップします。WIT の `Err` にはなりません。
-- **効果**: 関数は同期的に書きます。宣言できる効果は、[`import` した関数の呼び出し](#import-した関数を呼び出す)に必要な `Unsafe` と、`State` だけです。`Async` や `Console` は使えません。
+- **効果**: [`import` した関数の呼び出し](#import-した関数を呼び出す)に必要な `Unsafe` と `State` を宣言できます。`Async`、`Clock`、`FileSystem` などは、[world が WASI を `import` する場合](#wasi-で時計ファイルhttp-を使う)だけ使えます。`Console` は使えません。
 - **過不足**: WIT にない `pub fn` もエラーです。補助の関数からは `pub` を外します。ただし、公開する関数をすべてモジュールで実装し、入口のファイルでは何も実装しない場合、入口に別の `pub fn` があっても構いません。
 
 照合に失敗すると、問題をすべて位置付きで表示し、ファイルを書かずに終了コード1で終わります。読み込んだ WIT ファイルを出力先にした場合も、上書きせずに失敗します。たとえば `Age` を `U16` から作ると、次のように表示します。
@@ -197,7 +197,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 - **制約**: `percent` のような名前付きの型に制約を加えるには、入口のファイルと同じディレクトリの `wit_types.shiki` に `pub newtype Percent = U32 where self <= 100u32` のように書きます。`rates.discount` の戻り値は `Percent` になり、ホストが 101 を返すとトラップします。同じように、`record` を `invariant` 付きの構造体にもできます。制約は、リストなどの中にある値にも適用されます。その構造体に `percent` 型のフィールドがあるときは、`Percent` と書きます。ただの `U32` にすると制約が失われるため、ビルドはエラーで止まります。`wit_types.shiki` を使う場合、依存パッケージの別名や、プログラムが使う依存パッケージのモジュール名に `wit_types` は使えず、ビルドはエラーで止まります。
 - **失敗**: 呼び出しの結果は、失敗に備えた `Result` では包まれません。WIT の `result` は普通の `Result` になります。ホストの関数が失敗したとき、壊れた UTF-8 や存在しないケースのような不正な値を返したとき、同じインスタンスを呼び返したときはトラップし、そのインスタンスは以後使えなくなります。
 - **使わない import**: 完成したコンポーネントが `import` するのは、プログラムから呼ばれる関数だけです。
-- **WASI**: `wasi:*` の interface は、この方法では呼び出せません（[#680](https://github.com/ks250206/shiki-lang/issues/680)）。
+- **WASI**: `wasi:*` の interface は、この方法では呼び出せません。[Shiki の標準の操作](#wasi-で時計ファイルhttp-を使う)を通して使います。ほかの interface の関数の引数や結果にも、`import` か `export` かを問わず、`wasi:*` の型は使えません。
 
 interface のモジュールには、その型も入ります。
 
@@ -321,6 +321,50 @@ wac plug --plug library.component.wasm app.component.wasm -o composed.wasm
 wasmtime run -W gc=y,function-references=y,exceptions=y --invoke 'run()' composed.wasm
 ```
 
+### WASI で時計・ファイル・HTTP を使う
+
+world が WASI 0.2 の `wasi:*` を `import` していれば、公開する関数から、その interface に対応する標準の操作を使えます。WASI の WIT パッケージは `wit/deps/` に置きます。
+
+```text title="stamp.wit"
+package acme:stamp@1.0.0;
+
+world stamp {
+  import wasi:clocks/wall-clock@0.2.6;
+  import wasi:filesystem/preopens@0.2.6;
+  export stamp: func(path: string) -> result<tuple<s64, string>, string>;
+}
+```
+
+```shiki title="app.shiki"
+pub async fn stamp(path: String) -> Result[(Int, String), String] effects { Async, Clock, FileSystem } {
+  let now = (await Clock.now_millis())?
+  let text = (await Fs.read_text(path))?
+  Ok((now, text))
+}
+```
+
+```json title="policy.json"
+{ "clock": true, "read_root": "notes" }
+```
+
+```sh
+shiki build app.shiki --target component --wit wit --policy policy.json -o stamp.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y --dir notes::shiki-read --invoke 'stamp("today.txt")' stamp.wasm
+```
+
+| world にある WASI の interface | 使える操作 | ポリシー |
+| --- | --- | --- |
+| `wasi:clocks/wall-clock` | `Clock.now_millis` | `clock` |
+| `wasi:clocks/monotonic-clock` | `Clock.monotonic_nanos` | `clock` |
+| `wasi:random/random` | `Random.bytes`、`Uuid.v4` | `random` |
+| `wasi:filesystem/preopens` | 一時ファイルを除く `Fs.*` と、ファイルに対する `Io.*` | `read_root`・`create_root`・`modify_root` または `files` と、`file_limit` |
+| `wasi:http/outgoing-handler` | `Http.get`、`Http.post`、`Http.request` | `http`。数値のアドレスは `network` |
+
+- **許可**: `--policy` を付けなければ、時計と乱数を含むすべての操作が `Err("permission denied: …")` を返します。許可はビルド時に埋め込まれるため、ポリシーを変えたらビルドし直してください。ポリシーに書いたパスは埋め込まれず、ビルド時にディレクトリがなくても構いません。`environment` のようにライブラリで使えない項目はエラーです。`wasi:*` を `import` しない world に `--policy` を付けた場合もエラーになります。
+- **ディレクトリ**: ホストは `shiki-read`、`shiki-create`、`shiki-modify` という名前でディレクトリを渡します。渡されなかったディレクトリへの操作は拒否されます。`files` を使う場合は、許可した操作すべてに同じディレクトリを渡してください。`Fs.replace_text` と `Fs.replace_bytes` が存在しないファイルを作るのは、`files` が `create` を許可し、ホストが `shiki-create` も渡した場合だけです。
+- **`async`**: WIT では普通の同期的な `func` のままです。`await` は次の式に進む前に必ず完了するので、付けられるのは表の操作か、それを使う `async fn` の呼び出しだけです。`Task.*`、`Channel`、`Mutex`、`Semaphore`、非同期のクロージャやジェネレータはエラーになります。表の操作を一度も使わない関数に `async` を付けた場合も同じです。`Io.buffer` で作るメモリ上のバッファの操作は、表の操作に数えません。
+- **開いたままのファイル**: 公開した関数が終わるときに、書き込みを終えて閉じます。
+- **import**: 完成したコンポーネントが `import` するのは、プログラムが使う interface だけです。バージョンは world に合わせます。操作に必要な interface が world にないときは、その名前を示すエラーになります。
 ### Rust のコンポーネントと合成する
 
 `import` する関数は、ホストの代わりに別のコンポーネントからも渡せます。受け渡すのは Canonical ABI の値だけなので、相手の言語は問わず、相手側に Wasm GC は要りません。CI では Rust との合成を双方向とも `wac` 0.12.1 で行い、Wasmtime 51 で実行しています。次の例の `sensors.wasm` は、`report.wasm` が `import` する interface を公開する Rust のコンポーネントです。

@@ -1038,7 +1038,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("error: target does not accept arguments")
   }
   if has_policy {
-    if backend == "gpu" || backend == "jit" || backend == "interpreter" || backend == "wasm-gc" || action == "build" && !wasi && !(native && emit == "exe" && pipeline != "legacy") {
+    if backend == "gpu" || backend == "jit" || backend == "interpreter" || backend == "wasm-gc" || action == "build" && !wasi && wit == "" && !(native && emit == "exe" && pipeline != "legacy") {
       return Err("error: unsupported --policy")
     }
   }
@@ -1056,7 +1056,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut contract: Option[Map[String, String]] = None
   if library && wit != "" {
     let root = graph.roots.get("src:").unwrap_or(sourcemap.parent(entry))
-    let fields = (await answer("\0wit", ["open", wit, world, json.to_string(), root])?).split("\0")
+    let fields = (await answer("\0wit", ["open", wit, world, json.to_string(), root, policy])?).split("\0")
     modules = fields[0].split(" ")
     let mut generated: Map[String, String] = Map.new()
     for i in 0..<(fields.len() / 2) { generated = generated.insert(fields[2 * i + 1], fields[2 * i + 2]) }
@@ -1087,7 +1087,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     // Hashing the entire compiler for an import cache lookup costs more
     // than parsing a small library. Reuse the syntax from gather directly.
-    let checked = match component.checked(pkg.sources, pkg.parsed) { Ok(c) => c, Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    let checked = match component.checked(pkg.sources, pkg.parsed) {
+      Ok(c) => c,
+      Err(d) => {
+        let problem = if wit != "" { component.refused_generator(pkg.sources, d) } else { d }
+        return Err(await refused(problem, pkg, entry, json))
+      },
+    }
     let description = if wit != "" { component.outline(checked, modules) } else { match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) } }
     let mut hex = ""
     if backend != "wit" {

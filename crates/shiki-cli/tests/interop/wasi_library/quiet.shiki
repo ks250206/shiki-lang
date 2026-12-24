@@ -1,0 +1,109 @@
+pub async fn now() -> Result[Int, String] effects { Async, Clock } { await Clock.now_millis() }
+
+pub async fn tick() -> Result[Int, String] effects { Async, Clock } { await Clock.monotonic_nanos() }
+
+async fn noise(n: Int) -> Result[Array[Int], String] effects { Async, Random } { await Random.bytes(n) }
+
+pub async fn roll(n: Int) -> Result[Array[Int], String] effects { Async, Random } {
+  let first = await noise(n)?
+  let second = await noise(n)?
+  Ok(first.concat(second))
+}
+
+pub async fn uuid() -> Result[String, String] effects { Async, Random } { await Uuid.v4() }
+
+pub async fn copy(source: String, to: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let data = await Fs.read_bytes(source)?
+  (await Fs.write_bytes(to, data))?
+  Ok(data.len())
+}
+
+pub async fn read(path: String) -> Result[String, String] effects { Async, FileSystem } { await Fs.read_text(path) }
+
+pub async fn listing(path: String) -> Result[Array[String], String] effects { Async, FileSystem } { await Fs.list(path) }
+
+pub async fn measure(path: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let input = await Fs.lines(path)?
+  let mut n = 0
+  while let Some(line) = await Fs.next(input)? { n += line.len() }
+  (await Fs.close(input))?
+  Ok(n)
+}
+
+pub async fn create(path: String, texts: Array[String], close: Bool) -> Result[Unit, String] effects { Async, FileSystem } {
+  let out = await Fs.create_writer(path)?
+  for text in texts { await Io.write(out, text)? }
+  if close { await Io.close(out)? }
+  Ok(())
+}
+
+pub async fn change(path: String) -> Result[Bool, String] effects { Async, FileSystem } {
+  await Fs.append_text(path, "!")?
+  (await Fs.rename(path, path + ".old"))?
+  (await Fs.remove(path + ".old"))?
+  await Fs.exists(path)
+}
+
+pub async fn replace(path: String, text: String, bytes: Bool) -> Result[Unit, String] effects { Async, FileSystem } {
+  if bytes { await Fs.replace_bytes(path, [104, 105]) } else { await Fs.replace_text(path, text) }
+}
+
+pub async fn csv(path: String, separator: Char, quote: Char) -> Result[Array[Array[String]], String] effects { Async, FileSystem } {
+  let records = await Fs.csv(path, separator, quote)?
+  let mut out: Array[Array[String]] = []
+  while let Some(row) = await Fs.next_record(records)? {
+    let mut cells: Array[String] = []
+    for cell in row { cells = cells.push(cell.unwrap_or("none")) }
+    out = out.push(cells)
+  }
+  (await Fs.close_records(records))?
+  Ok(out)
+}
+
+// A buffer in memory is available beside a file.
+pub async fn buffered(path: String) -> Result[Array[Int], String] effects { Async, FileSystem } {
+  let buffer = await Io.buffer()?
+  (await Io.write(buffer, await Fs.read_text(path)?))?
+  (await Io.write(buffer, [33]))?
+  (await Io.flush(buffer))?
+  let all = await Io.contents(buffer)?
+  let first = (await Io.read(buffer, 2)?).unwrap()
+  let line = (await Io.read_line(buffer)?).unwrap()
+  let rest = (await Io.read_until(buffer, 33, 100)?).unwrap()
+  (await Io.close(buffer))?
+  Ok([all.len(), first.len(), line.byte_len(), rest.len()])
+}
+
+// The status, the size of the body and the sum of its bytes.
+fn summary(status: Int, body: Array[Int]) -> (Int, Int, Int) {
+  let mut n = 0
+  for x in body { n += x }
+  (status, body.len(), n)
+}
+
+pub async fn fetch(authority: String, path: String) -> Result[(Int, Int, Int), String] effects { Async, Network } {
+  let (status, _, body) = await Http.request(authority, "GET", path, [("x-a", "b")], [])?
+  Ok(summary(status, body))
+}
+
+pub async fn send(authority: String, size: Int) -> Result[(Int, Int, Int), String] effects { Async, Network } {
+  let (status, _, body) = await Http.post(authority, "/echo", [], Array.filled(size, 7))?
+  Ok(summary(status, body))
+}
+
+// Texts from the arena stay intact while scratch frames of growing size open
+// and close between their uses.
+pub async fn big(parts: Array[String], n: Int) -> Result[Array[String], String] effects { Async, Clock, Random } {
+  let mut out: Array[String] = []
+  for (i, part) in parts.iter().enumerate() {
+    let bytes = await Random.bytes(n * (i + 1))?
+    let _ = await Clock.monotonic_nanos()?
+    if bytes.len() != n * (i + 1) {
+      return Err("size")
+    }
+    out = out.push(part + ";")
+  }
+  Ok(out)
+}
+
+pub fn plain(text: String) -> String { text + "?" }

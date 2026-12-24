@@ -9,11 +9,13 @@ import parser
 import hir
 import infer
 import ir
+import lexer
 import lower
 import mono
 import resolve
 import types
 import types.{Ty}
+import wasi_host
 import wasmgc
 import wasmgc.{Extra}
 import wasm_code
@@ -251,6 +253,27 @@ pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program
     Ok(c) => Ok(check.finish(check.unchanged(sources), c)?.0),
     Err(_) => check.check_package(sources),
   }
+}
+
+// ADR 0364, section 4. A world can never use an async generator. Inference
+// has no type for one, so it fails there or at its first use. Name the
+// generator instead, unless the program has a syntax error.
+pub fn refused_generator(sources: Array[(String, String)], d: resolve.Problem) -> resolve.Problem {
+  if !sources.iter().any(fn(s: (String, String)) { s.1.contains("generator") }) || resolve.load(sources.iter().map(fn(s: (String, String)) { (s.0, parser.specialize_objects(s.1)) }).collect()).is_err() {
+    return d
+  }
+  for (file, (_, source)) in sources.iter().enumerate() {
+    let input = lexer.lex(source)
+    let tokens = input.tokens.iter().filter(fn(t: lexer.Token) { t.kind != lexer.Kind.Trivia && t.kind != lexer.Kind.Newline }).collect()
+    for i in 3..<tokens.len() {
+      let word = fn(at: Int) { lexer.text(input.source, tokens[at]) }
+      if word(i - 1) == "fn" && word(i - 2) == "generator" && word(i - 3) == "async" {
+        let at = resolve.Loc { file, start: tokens[i].start, end: tokens[i].end }
+        return resolve.Problem { code: "SHK-B001", at, message: lower.confinement("the async generator " + word(i)) }
+      }
+    }
+  }
+  d
 }
 
 // First line preserves the exact Shiki spellings for the browser loader.
@@ -621,7 +644,7 @@ fn slot(name: String) -> Val {
 // A function that crosses the boundary in either direction. `source` is the
 // Core module of an import and empty for an export.
 struct Crossing {
-  source: String, name: String, function: Int, slots: Array[Val], results: Array[Val],
+  source: String, name: String, function: Int, source_function: Int, slots: Array[Val], results: Array[Val],
   size: Int, alignment: Int, indirect: Bool, retptr: Bool,
   params: Array[(Int, Int)], result: Int,
 }
@@ -657,6 +680,112 @@ fn package(start: hir.Package, text: String) -> Result[hir.Package, resolve.Prob
 // imports, which the intrinsics of its own resources are as well.
 fn defines(p: hir.Package) -> Bool { p.resources.iter().any(fn(r: hir.Resource) { r.defined }) }
 
+// ADR 0364, section 7. The `wasi` line of a world that imports WASI: the file
+// limit, whether all file permissions share one root, one flag for each grant
+// word (random values, clocks, reading, creating and modifying files), and
+// the interfaces of the world. No path, name or secret of the policy is here.
+struct Host { limit: Int, unified: Bool, grants: Array[Bool], interfaces: Array[String] }
+
+fn host(text: String) -> Option[Host] {
+  for line in text.split("\n") {
+    if line.starts_with("wasi ") {
+      let row = line.split(" ")
+      let mut grants: Array[Bool] = []
+      for i in 3..<8 { grants = grants.push(row[i] == "1") }
+      return Some(Host { limit: row[1].to_int().unwrap(), unified: row[2] == "1", grants, interfaces: row.slice(8, row.len()).unwrap() })
+    }
+  }
+  None
+}
+
+// The grant words of the memory image. The adapter gives the descriptors 3, 4
+// and 5 to the preopens `shiki-read`, `shiki-create` and `shiki-modify`.
+fn grant_words(h: Host) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for (i, granted) in h.grants.iter().enumerate() {
+    out = out.concat([if !granted { 0 } else if i < 2 { 1 } else { i + 1 }, 0, 0, 0])
+  }
+  out
+}
+
+fn is_async(p: hir.Package) -> Set[Int] {
+  let mut out: Set[Int] = Set.new()
+  for f in p.functions { if f.asynchronous { out = out.insert(hir.key(hir.span(f.decl.file, f.function.signature.name.span))) } }
+  out
+}
+
+fn is_host(name: String) -> Bool { name.starts_with(wasi_host.PATH + "::") }
+
+// The functions of the host runtime that only use a buffer in memory.
+fn in_memory(name: String) -> Bool {
+  match name.strip_prefix(wasi_host.PATH + "::") {
+    Some(member) => member == "io_buffer" || member == "io_contents" || member.starts_with("buffer_"),
+    None => false,
+  }
+}
+
+// The Core functions that can execute a standard operation. Creating a
+// closure or a method table calls nothing, and `lower` rejects an `await` of
+// either, so only direct calls count.
+fn operating(program: ir.Program) -> Array[Bool] {
+  let mut found = program.functions.iter().map(fn(f: ir.Function) { is_host(f.signature.item.name) && !in_memory(f.signature.item.name) }).collect()
+  let mut callees: Array[Array[Int]] = []
+  for (k, f) in program.functions.iter().enumerate() {
+    let mut out: Array[Int] = []
+    for block in f.blocks {
+      for inst in block.instructions {
+        match inst.op {
+          ir.Op.Call(ir.Callee.Direct(id), _, _) => { out = out.push(id) },
+          ir.Op.Perform(id, _) => { if !wasi_host.interfaces(program.operations[id].item.name).is_empty() { found[k] = true } },
+          _ => {},
+        }
+      }
+    }
+    callees = callees.push(if in_memory(f.signature.item.name) { [] } else { out })
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (k, out) in callees.iter().enumerate() {
+      if !found[k] && out.iter().any(fn(id: Int) { found[id] }) {
+        found[k] = true
+        changed = true
+      }
+    }
+  }
+  found
+}
+
+// ADR 0364, section 4. `lower` has checked what each `await` applies to. A
+// task without a standard operation must not appear in an export either,
+// because `Async` would promise work that the world cannot supply.
+fn qualified(p: hir.Package, program: ir.Program, exports: Array[Crossing]) -> Result[Unit, resolve.Problem] {
+  let tasks = is_async(p)
+  let found = operating(program)
+  let none = "no permitted standard operation is reachable from "
+  for f in program.functions {
+    if is_host(f.signature.item.name) { continue }
+    for block in f.blocks {
+      for inst in block.instructions {
+        if let ir.Op.Call(ir.Callee.Direct(id), _, _) = inst.op {
+          let callee = program.functions[id].signature.item
+          if tasks.contains(hir.key(callee.span)) && !found[id] {
+            return Err(resolve.Problem { message: "cannot await " + callee.name + " in a component library: " + none + "it", ..hir.reject(inst.result.span, "") })
+          }
+        }
+      }
+    }
+  }
+  for f in exports {
+    let item = program.functions[f.function].signature.item
+    let declared = p.functions[f.source_function]
+    if (declared.asynchronous || declared.row.labels.contains("Async")) && !found[f.function] {
+      return Err(resolve.Problem { message: "the export " + item.name + " cannot declare Async: " + none + "it", ..hir.reject(item.span, "") })
+    }
+  }
+  Ok(())
+}
+
 // ADR 0364. An export row starts with `fn` and its name in the entry module,
 // or its full name if a WIT contract selected it (`wit` is the first line).
 // An import row starts with `import`, the Core module and the full name of
@@ -675,7 +804,7 @@ fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Ar
       plan = Plan { exact: true, ..plan }
       continue
     }
-    if row[0] == "resource" { continue }
+    if row[0] == "wasi" || row[0] == "resource" { continue }
     if ["own", "borrow"].contains(row[0]) {
       rows = rows.push(handle(row[0], row[1].to_int().unwrap()))
       continue
@@ -706,7 +835,7 @@ fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Ar
       for name in row[8].split(",") { slots = slots.push(slot(name)) }
     }
     let results = if row[7] == "-" { [] } else { [slot(row[7])] }
-    let crossing = Crossing { source, name: row[2], function, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result }
+    let crossing = Crossing { source, name: row[2], function, source_function: plan.jobs[function].source, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result }
     if imported { imports = imports.push(crossing) } else { exports = exports.push(crossing) }
   }
   for (k, r) in p.resources.iter().enumerate() {
@@ -1304,7 +1433,9 @@ fn direct(c: Context, id: Int) -> Array[Int] {
 // `fresh` starts the budgets of a new entry. It follows the check of the
 // state: a rejected entry must not refill the budgets of the calls that wait
 // for an import.
-fn wrapper(c: Context, f: Crossing, id: Int, fresh: Array[Int]) -> Array[Int] {
+// `finish_host` ends the WASI host runtime once the body has returned, while its
+// result is still a GC value.
+fn wrapper(c: Context, f: Crossing, id: Int, fresh: Array[Int], finish_host: Array[Int]) -> Array[Int] {
   let local = f.slots.len()
   let ptr = raw_get(local)
   let mut code = (if c.linked { transition(IDLE, RUNNING) } else { [] }).concat(fresh)
@@ -1335,7 +1466,7 @@ fn wrapper(c: Context, f: Crossing, id: Int, fresh: Array[Int]) -> Array[Int] {
     }
   }
   // The parameters are GC values now, so the arena is empty for the body.
-  code = code.concat(release(c)).concat(call(c.base + f.function))
+  code = code.concat(release(c)).concat(call(c.base + f.function)).concat(finish_host)
   if f.results.is_empty() {
     return flat([code, [0x1a], lent, finish, END])
   }
@@ -1612,7 +1743,12 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
 }
 
 fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
-  let p = package(hir.configured(checked, false, true)?, text)?
+  let world = host(text)
+  let base = match world {
+    Some(h) => wasmgc.library_package(checked, h.interfaces, h.limit, h.unified)?,
+    None => hir.configured(checked, false, true)?,
+  }
+  let p = package(base, text)?
   borrows.check(p)?
   let (start, outward, _) = bind(p, text, [])?
   let mut plan = start
@@ -1638,7 +1774,7 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
       if !used.contains(key) { used = used.push(key) }
     }
   }
-  let linked = !used.is_empty() || defines(p)
+  let mut linked = !used.is_empty() || defines(p)
   if linked {
     let (whole, outward, inward) = bind(p, text, used)?
     plan = whole
@@ -1646,8 +1782,11 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
     imports = inward
     program = lower.instances(p, plan.jobs)?
   } else if let Some(bytes) = text_library(program, exports) {
-    return Ok(bytes)
+    if world.is_none() || qualified(p, program, exports).is_ok() {
+      return Ok(bytes)
+    }
   }
+  if world.is_some() { qualified(p, program, exports)? }
   let mut core = imports.iter().map(fn(f: Crossing) { wasmgc.Import { function: f.function, module_name: f.source, name: f.name, params: f.slots, results: f.results } }).collect()
   for r in p.resources {
     if !r.defined { continue }
@@ -1657,6 +1796,8 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
   }
   program = cells(p, program)
   let obj = wasmgc.object(program, false, [], true, core, wasm_opt.raw()).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
+  // The WASI adapter is a runtime import too.
+  linked = linked || obj.x.hosted
   let i = Val.I32
   let params = if linked { [i, i, i, i, i] } else { [i, i, i, i] }
   let (a, shared) = helper(obj.x, params, [i], [(if linked { 3 } else { 2 }, Val.I64), (1, i)], if linked { linked_realloc() } else { realloc() })
@@ -1701,6 +1842,8 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
     }
     c = Context { lift: c.lift.push(lift), lower: c.lower.push(lower), taken: c.taken.push(taken), ..c }
   }
+  let (ready, finish_host) = wasmgc.end_host(obj, x)
+  x = ready
   let mut names = wasm_code.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", entry))
   let mut count = 2
   for (k, f) in exports.iter().enumerate() {
@@ -1709,7 +1852,7 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
     for (_, id) in f.params {
       if foreign_borrow(c, id) { locals = locals.push((1, Val.Ref(true, c.handles[plan.nodes[id].area.resource].cell))) }
     }
-    let (next, index) = helper(x, f.slots, f.results, locals, wrapper(c, f, k + 1, wasmgc.fresh(x)))
+    let (next, index) = helper(x, f.slots, f.results, locals, wrapper(c, f, k + 1, wasmgc.fresh(x), finish_host))
     x = next
     names = names.concat(export_bytes(f.name, index))
     count += 1
@@ -1738,5 +1881,5 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
       if f.function == i { bodies = bodies.push(import_body(c, f, k)) }
     }
   }
-  Ok(wasmgc.assemble(obj, x, [], [], 0, wasm_code.vector(count, names), bodies))
+  Ok(wasmgc.assemble(obj, x, [], [], 0, wasm_code.vector(count, names), bodies, match world { Some(h) => grant_words(h), None => [] }))
 }

@@ -332,3 +332,6 @@ mod scalar_imports;
 
 #[path = "interop/compound_imports.rs"]
 mod compound_imports;
+
+#[path = "interop/wasi_library.rs"]
+mod wasi_library;

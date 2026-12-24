@@ -143,7 +143,7 @@ shiki build app.shiki --target component --wit wit --world acme:app/service@1.0.
 - **Types**: Integer widths and signs, fields and cases must agree. The fields of an exported struct also need `pub`. A `newtype` matches its base type.
 - **Flags**: WIT `flags` is `EnumSet[E]`. `E` has the name of the `flags` and one case for each label.
 - **Refinements**: If an argument violates the `where` clause of a `newtype` or the `invariant` of a struct, the call traps before the function body runs. It does not return a WIT `Err`.
-- **Effects**: Functions must be synchronous. They can declare `Unsafe`, which [calls to imported functions](#calling-imported-functions) need, and `State`, but no other effect such as `Async` or `Console`.
+- **Effects**: Functions can declare `Unsafe`, which [calls to imported functions](#calling-imported-functions) need, and `State`. Other effects such as `Async`, `Clock` or `FileSystem` are possible only if [the world imports WASI](#using-clocks-files-and-http-through-wasi). `Console` is never possible.
 - **Extra functions**: A `pub fn` that the WIT does not contain is an error. Remove `pub` from helper functions. The entry file can have other `pub fn` declarations if it implements no part of the world, that is, if modules implement every exported function.
 
 If anything does not match, Shiki reports every problem with its position, writes no file and exits with status 1. It also refuses to write over a WIT file that it read. For example, this is the error if `Age` is based on `U16`:
@@ -197,7 +197,7 @@ pub fn price(base: U32) -> U32 effects { Unsafe } {
 - **Refinements**: To add a rule to a named type such as `percent`, declare it in the file `wit_types.shiki` next to the entry file, for example `pub newtype Percent = U32 where self <= 100u32`. `rates.discount` then returns `Percent`. If the host returns 101, the call traps. A `record` can become a struct with an `invariant` in the same way. The rules also apply to values inside lists and other types. If such a struct has a field of the type `percent`, that field must be `Percent`. With a plain `U32`, the build stops with an error, because the rule would be lost. If you use `wit_types.shiki`, no dependency can have the alias `wit_types` or a module with this name that the program uses: the build stops with an error.
 - **Failures**: A call has no `Result` of its own, but a WIT `result` is an ordinary `Result`. If the host function fails, returns invalid data such as broken UTF-8 or an unknown case, or calls the same component instance again, the component traps and cannot be used afterwards.
 - **Unused imports**: The component only imports the functions that the program can call.
-- **WASI**: `wasi:*` interfaces cannot be called this way ([#680](https://github.com/ks250206/shiki-lang/issues/680)).
+- **WASI**: `wasi:*` interfaces cannot be called this way. They supply [the standard operations of Shiki](#using-clocks-files-and-http-through-wasi). The signatures of other imported and exported interfaces cannot use their types either.
 
 The module of an interface also contains its types:
 
@@ -321,6 +321,50 @@ wac plug --plug library.component.wasm app.component.wasm -o composed.wasm
 wasmtime run -W gc=y,function-references=y,exceptions=y --invoke 'run()' composed.wasm
 ```
 
+### Using clocks, files and HTTP through WASI
+
+If the world imports `wasi:*` interfaces of WASI 0.2, exported functions can use the standard operations that these interfaces supply. `wit/deps/` needs the WIT packages of WASI.
+
+```text title="stamp.wit"
+package acme:stamp@1.0.0;
+
+world stamp {
+  import wasi:clocks/wall-clock@0.2.6;
+  import wasi:filesystem/preopens@0.2.6;
+  export stamp: func(path: string) -> result<tuple<s64, string>, string>;
+}
+```
+
+```shiki title="app.shiki"
+pub async fn stamp(path: String) -> Result[(Int, String), String] effects { Async, Clock, FileSystem } {
+  let now = (await Clock.now_millis())?
+  let text = (await Fs.read_text(path))?
+  Ok((now, text))
+}
+```
+
+```json title="policy.json"
+{ "clock": true, "read_root": "notes" }
+```
+
+```sh
+shiki build app.shiki --target component --wit wit --policy policy.json -o stamp.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y --dir notes::shiki-read --invoke 'stamp("today.txt")' stamp.wasm
+```
+
+| WASI interface in the world | Operations | Policy |
+| --- | --- | --- |
+| `wasi:clocks/wall-clock` | `Clock.now_millis` | `clock` |
+| `wasi:clocks/monotonic-clock` | `Clock.monotonic_nanos` | `clock` |
+| `wasi:random/random` | `Random.bytes`, `Uuid.v4` | `random` |
+| `wasi:filesystem/preopens` | `Fs.*` except temporary files, and `Io.*` for files | `read_root`, `create_root`, `modify_root` or `files`, and `file_limit` |
+| `wasi:http/outgoing-handler` | `Http.get`, `Http.post`, `Http.request` | `http`, and `network` for numeric addresses |
+
+- **Grants**: Without `--policy`, every operation returns `Err("permission denied: …")`, clocks and random values included. The build embeds the grants, so a changed policy needs a new build. Paths in the policy are never embedded, and the directories do not have to exist during the build. Fields that a library cannot use, such as `environment`, are errors. A world without `wasi:*` rejects `--policy`.
+- **Directories**: The host supplies the directories under the names `shiki-read`, `shiki-create` and `shiki-modify`. The operation is denied if its directory is missing. With `files`, give the same directory for every permission. `Fs.replace_text` and `Fs.replace_bytes` only create a missing file if `files` allows `create` and the host supplies `shiki-create` too.
+- **`async`**: The function is still a normal synchronous `func` in the WIT. Each `await` finishes before the next expression runs, so it can only apply to an operation of the table or to an `async fn` that uses one. `Task.*`, `Channel`, `Mutex`, `Semaphore`, async closures and async generators are errors. So is `async` in a function that calls no such operation. A buffer from `Io.buffer` stays in memory, so it does not count as one.
+- **Open files**: Files that are still open when the exported function returns are written and closed.
+- **Imports**: The component imports only the interfaces that the program uses, in the version of the world. An operation whose interface is missing in the world is an error that names the interface.
 ### Composing with a Rust component
 
 A component can get its imports from another component instead of the host. The other one can be written in any language, and it does not need Wasm GC, because only Canonical ABI values cross between them. CI composes Shiki with Rust in both directions with `wac` 0.12.1 and runs the results in Wasmtime 51. In these commands, `sensors.wasm` is a Rust component that exports the interface that `report.wasm` imports:
