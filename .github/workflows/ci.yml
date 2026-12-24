@@ -99,10 +99,66 @@ jobs:
       - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
+  # Build release Linux CLI, compiler bridge, native provider archives, and
+  # standard integration test binaries ONCE, in parallel with selfhost-bootstrap.
+  linux-test-build:
+    needs: scope
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-release
+          cache-bin: false
+          save-if: false
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        with:
+          tool: cargo-nextest
+      - name: Build release CLI, host compiler bridge, and native provider archives
+        run: |
+          cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
+          cargo +stable build --locked --release -p shiki-cli --lib --bin shiki
+          mkdir -p "$RUNNER_TEMP/release-bin"
+          cp target/release/shiki \
+             target/release/libshiki_compiler.so \
+             target/release/libshiki_providers.a \
+             target/release/libshiki_host_providers.a \
+             "$RUNNER_TEMP/release-bin/"
+      - name: Archive standard release test binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/nextest"
+          mapfile -t test_args < <(python3 -c '
+          import re, tomllib
+          data = tomllib.load(open("crates/shiki-cli/Cargo.toml", "rb"))
+          pat = re.compile(r"^(selfhost_|backends$|numeric_targets$|portable_standard$|portable_simd$|parallel_array$|wasm_compute$|suite$)")
+          for t in data.get("test", []):
+              if pat.match(t["name"]):
+                  print("--test")
+                  print(t["name"])
+          ')
+          test "${#test_args[@]}" -gt 0
+          cargo +stable nextest archive --locked --release -p shiki-cli "${test_args[@]}" \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-linux-release-bin
+          path: ${{ runner.temp }}/release-bin
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-linux-tests
+          path: ${{ runner.temp }}/nextest/shiki-linux-tests.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+
   selfhost-bootstrap:
-    permissions:
-      contents: read
-      actions: read
     needs: scope
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
@@ -127,51 +183,6 @@ jobs:
       - run: |
           ulimit -s 65536 || true
           python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2 --keep-stage2-standalone target/selfhost-bootstrap/standalone --keep-stage2-artifacts dist/stage2
-      # Non-blocking historical baseline lookup (main only; falls back to recording measurements).
-      - name: Get the last successful main baseline if available
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if previous=$(gh run list --workflow ci.yml --branch main --event push --status success \
-              --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
-              [[ -n "$previous" ]] &&
-              gh run download "$previous" --name shiki-native-baseline --dir "$RUNNER_TEMP/native-previous"; then
-            echo "Comparing with main run $previous"
-          else
-            echo "::notice::No previous main baseline available. Recording measurements only."
-          fi
-      - name: Verify Stage 2 native routes and outputs (measure on main)
-        env:
-          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
-        run: |
-          ulimit -s 65536 || true
-          mode=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            mode=(--check)
-          elif [[ -f "$RUNNER_TEMP/native-previous/native-baseline.json" ]]; then
-            mode=(--compare "$RUNNER_TEMP/native-previous/native-baseline.json")
-          fi
-          python3 -B scripts/bench_stage2_native.py "${mode[@]}" --json target/native-baseline.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-native-baseline
-          path: target/native-baseline.json
-          if-no-files-found: ignore
-      - name: Check native routes, output and structural budgets
-        env:
-          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
-          SHIKI_DATA_THREADS: 2
-        run: |
-          mkdir -p target/native-perf
-          python3 -B scripts/bench_regression.py check --json target/native-perf/check.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-native-check
-          path: target/native-perf/check.json
-          if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-stage1
@@ -205,65 +216,83 @@ jobs:
           path: target/selfhost-bootstrap/failure-repro
           if-no-files-found: ignore
 
-  selfhost:
-    needs: [scope, selfhost-bootstrap, wasi-artifacts]
+  # Decoupled from selfhost-bootstrap so downstream jobs start immediately after
+  # Stage 1/2 fixed-point verification and 4-stage conformance pass.
+  native-baseline:
+    permissions:
+      contents: read
+      actions: read
+    needs: [scope, selfhost-bootstrap, linux-test-build]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
     runs-on: ubuntu-latest
-    timeout-minutes: 75
-    env:
-      RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup toolchain install stable --profile minimal
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          node-version: 24
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-release
-          cache-bin: false
-          save-if: false
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
-        with:
-          tool: cargo-nextest
-      - uses: ./.github/actions/install-wasmtime
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: shiki-wasi-artifacts
-          path: target/wasm32-wasip1/release
-      - name: Build host compiler bridge and native provider archives
-        run: |
-          cargo +stable build --locked --release -p shiki-cli --lib
-          cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: shiki-stage1
-          path: target/selfhost-bootstrap
+          python-version: '3.13'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-stage2-standalone
           path: target/selfhost-bootstrap/standalone
-      - run: chmod +x target/selfhost-bootstrap/stage1 target/selfhost-bootstrap/standalone/stage2
-      - run: |
-          ulimit -s 65536 || true
-          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-release-bin
+          path: target/release
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2 target/release/shiki
+      # Non-blocking historical baseline lookup (main only; falls back to recording measurements).
+      - name: Get the last successful main baseline if available
+        if: github.event_name != 'pull_request'
         env:
-          SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
-          SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if previous=$(gh run list --workflow ci.yml --branch main --event push --status success \
+              --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
+              [[ -n "$previous" ]] &&
+              gh run download "$previous" --name shiki-native-baseline --dir "$RUNNER_TEMP/native-previous"; then
+            echo "Comparing with main run $previous"
+          else
+            echo "::notice::No previous main baseline available. Recording measurements only."
+          fi
+      - name: Verify Stage 2 native routes and outputs (measure on main)
+        env:
+          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
+        run: |
+          ulimit -s 65536 || true
+          mode=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            mode=(--check)
+          elif [[ -f "$RUNNER_TEMP/native-previous/native-baseline.json" ]]; then
+            mode=(--compare "$RUNNER_TEMP/native-previous/native-baseline.json")
+          fi
+          python3 -B scripts/bench_stage2_native.py "${mode[@]}" --json target/native-baseline.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-native-baseline
+          path: target/native-baseline.json
+          if-no-files-found: ignore
+      - name: Check native routes, output and structural budgets
+        env:
+          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
+          SHIKI_DATA_THREADS: 2
+        run: |
+          ulimit -s 65536 || true
+          mkdir -p target/native-perf
+          python3 -B scripts/bench_regression.py check --json target/native-perf/check.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-native-check
+          path: target/native-perf/check.json
+          if-no-files-found: ignore
 
-  # Documented example parity against Native Core (592 examples), parallelized independently of selfhost shards.
-  native-coverage:
-    needs: [scope, selfhost-bootstrap]
+  # Build embedded-Stage-2 WASI 0.2 / component / route test archive ONCE.
+  linux-wasi-test-build:
+    needs: [scope, selfhost-bootstrap, wasi-artifacts, linux-test-build]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -277,18 +306,118 @@ jobs:
           shared-key: linux-release
           cache-bin: false
           save-if: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
-          python-version: '3.13'
-      - name: Build native provider archives and CLI
+          tool: cargo-nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: target/wasm32-wasip1/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2
+          path: target/selfhost-bootstrap/stage2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-release-bin
+          path: target/release
+      - name: Archive embedded Stage 2 WASI test binaries
+        env:
+          SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
+          SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
         run: |
-          cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-          cargo +stable build --locked --release -p shiki-cli --bin shiki
+          mkdir -p "$RUNNER_TEMP/nextest"
+          cargo +stable nextest archive --locked --release -p shiki-cli \
+            --test wasip2 --test wasi_host --test wasi_http_sockets \
+            --test wasm_provider_contract --test interop --test selfhost_routes \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-wasi-tests.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-linux-wasi-tests
+          path: ${{ runner.temp }}/nextest/shiki-linux-wasi-tests.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+
+  selfhost:
+    needs: [scope, selfhost-bootstrap, wasi-artifacts, linux-test-build]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        with:
+          tool: cargo-nextest
+      - uses: ./.github/actions/install-wasmtime
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: target/wasm32-wasip1/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-release-bin
+          path: target/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-tests
+          path: ${{ runner.temp }}/nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage1
+          path: target/selfhost-bootstrap
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-stage2-standalone
           path: target/selfhost-bootstrap/standalone
-      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
+      - run: chmod +x target/selfhost-bootstrap/stage1 target/selfhost-bootstrap/standalone/stage2 target/release/shiki
+      - run: |
+          ulimit -s 65536 || true
+          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --partition hash:${{ matrix.shard }} \
+            -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+        env:
+          SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
+          SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          SHIKI_TEST_COMPILER_HOST_LIB: ${{ github.workspace }}/target/release/libshiki_compiler.so
+
+  # Documented example parity against Native Core (592 examples), parallelized independently of selfhost shards.
+  native-coverage:
+    needs: [scope, selfhost-bootstrap, linux-test-build]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-release-bin
+          path: target/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/release/shiki target/selfhost-bootstrap/standalone/stage2
       - name: Compare the documented examples with Native Core
         env:
           SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
@@ -306,7 +435,7 @@ jobs:
 
   # Embedded Stage 2 WASI 0.2 / component / route verification, parallelized independently of selfhost shards.
   selfhost-wasi:
-    needs: [scope, selfhost-bootstrap, wasi-artifacts]
+    needs: [scope, linux-wasi-test-build]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
@@ -316,18 +445,12 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-release
-          cache-bin: false
-          save-if: false
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
@@ -337,26 +460,24 @@ jobs:
       - uses: ./.github/actions/install-wasmtime
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: shiki-wasi-artifacts
-          path: target/wasm32-wasip1/release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: shiki-stage2
-          path: target/selfhost-bootstrap/stage2
-      - name: Build native provider archives
-        run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
+          name: shiki-linux-wasi-tests
+          path: ${{ runner.temp }}/nextest
       - name: Exercise WASI 0.2 commands, HTTP, sockets and typed components with embedded Stage 2
         env:
           SHIKI_REQUIRE_WASI: '1'
-          SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
-          SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
         run: |
           ulimit -s 65536 || true
-          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_host --test wasi_http_sockets --test wasm_provider_contract --test interop --test selfhost_routes
-      # Uses the CLI with Stage 2 that the step above built. Timing runs in wasm-perf.yml.
+          cargo +stable nextest run \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-wasi-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --partition hash:${{ matrix.shard }}
+      # Uses the CLI with embedded Stage 2 extracted from the test archive above. Timing runs in wasm-perf.yml.
       - name: Check Wasm routes, sizes and output against their budgets
         if: matrix.shard == '1/2'
         run: |
+          test -x target/release/shiki
           python3 -B scripts/bench_wasm.py --check --json target/wasm-check.json
           SHIKI_BENCH_WASM_CLI=target/release/shiki python3 -B scripts/test_bench_wasm.py Live
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -476,7 +597,7 @@ jobs:
           ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
 
   backends:
-    needs: [scope, package-linux]
+    needs: [scope, package-linux, linux-test-build]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
@@ -486,15 +607,9 @@ jobs:
     timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-release
-          cache-bin: false
-          save-if: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -503,6 +618,10 @@ jobs:
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
           path: target/candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-tests
+          path: ${{ runner.temp }}/nextest
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
@@ -513,10 +632,16 @@ jobs:
           test -x "$SHIKI_TEST_CLI"
           # Scope the missing toolchain to test processes, including discovery.
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo"
-          cargo +stable nextest run --locked --release -p shiki-cli --test backends --test numeric_targets --partition hash:${{ matrix.shard }}
+          cargo +stable nextest run \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --partition hash:${{ matrix.shard }} \
+            -E 'binary(/^(backends$|numeric_targets$)/)'
 
   portable:
-    needs: [scope, package-linux]
+    needs: [scope, package-linux, linux-test-build]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
@@ -526,15 +651,9 @@ jobs:
     timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-release
-          cache-bin: false
-          save-if: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -543,6 +662,10 @@ jobs:
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
           path: target/candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-tests
+          path: ${{ runner.temp }}/nextest
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
@@ -552,7 +675,13 @@ jobs:
           export SHIKI_TEST_CLI="$(find "$RUNNER_TEMP/dist" -type f -name shiki)"
           test -x "$SHIKI_TEST_CLI"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo"
-          cargo +stable nextest run --locked --release -p shiki-cli --test portable_standard --partition hash:${{ matrix.shard }}
+          cargo +stable nextest run \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --partition hash:${{ matrix.shard }} \
+            -E 'binary(/^portable_standard$/)'
 
   interop:
     needs: scope
@@ -609,7 +738,7 @@ jobs:
   # builds it. Its tests also run native programs, and `selfhost` covers every
   # path that those use.
   component-helper:
-    needs: [scope, selfhost-bootstrap]
+    needs: [scope, selfhost-bootstrap, linux-test-build]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -628,15 +757,16 @@ jobs:
       - run: cargo fmt --manifest-path "$MANIFEST" --check
       - run: cargo build --locked --release --manifest-path "$MANIFEST"
       - run: cargo clippy --locked --all-targets --manifest-path "$MANIFEST" -- -D warnings
-      # Reuse the bootstrapped standalone Stage 2 compiler and build the release CLI + native providers.
+      # Reuse the bootstrapped standalone Stage 2 compiler and prebuilt release CLI + native providers.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-stage2-standalone
           path: target/selfhost-bootstrap/standalone
-      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
-      - run: |
-          cargo build --locked --release -p shiki-providers -p shiki-host-providers
-          cargo build --locked --release -p shiki-cli --bin shiki
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-release-bin
+          path: target/release
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2 target/release/shiki
       - run: |
           ulimit -s 65536 || true
           cargo test --locked --manifest-path "$MANIFEST" -- --test-threads=1
@@ -648,23 +778,20 @@ jobs:
   # Rust and Shiki components in both directions (#678). The three checks have
   # separate results. jco is a reference and cannot fail the job.
   wac:
-    needs: scope
+    needs: [scope, linux-test-build]
     if: needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: |
           rustup toolchain install stable --profile minimal
           rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
-          shared-key: linux-release
-          cache-bin: false
-          save-if: false
+          tool: cargo-nextest
       - uses: ./.github/actions/install-wasmtime
       - name: Install wac and wasm-tools
         run: |
@@ -679,7 +806,15 @@ jobs:
           chmod +x wac
           tar -xzf wasm-tools.tar.gz --strip-components=1
           echo "$PWD" >> "$GITHUB_PATH"
-      - run: cargo build --locked --release -p shiki-cli --bin shiki
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-release-bin
+          path: target/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-linux-tests
+          path: ${{ runner.temp }}/nextest
+      - run: chmod +x target/release/shiki
       - name: Build the Rust and Shiki components
         id: components
         run: python3 -B tests/wac/run.py build --cli target/release/shiki
@@ -711,7 +846,13 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           SHIKI_REQUIRE_WASI: '1'
-        run: cargo test --locked --release -p shiki-cli --test suite -- wit_bindings
+        run: |
+          cargo +stable nextest run \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            -E 'binary(/^suite$/) and test(wit_bindings)'
 
   audit:
     runs-on: ubuntu-latest
@@ -885,9 +1026,11 @@ jobs:
           path: conformance.json
           if-no-files-found: error
 
-  # Designated writers for `mac-release` and `win-release` rust-cache on main.
-  candidate:
-    needs: [scope, wasi-artifacts, selfhost-bootstrap]
+  # Pre-build macOS/Windows native provider archives and compiler bridge in
+  # parallel with selfhost-bootstrap. Designated writers for `mac-release` and
+  # `win-release` rust-cache on main.
+  candidate-prepare:
+    needs: scope
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
@@ -913,9 +1056,45 @@ jobs:
           shared-key: ${{ matrix.cache-key }}
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
       - run: python -B scripts/test_cleanroom_e2e.py
+      - run: python scripts/candidate.py --prepare --target ${{ matrix.target }} --output dist/prepared
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-prepared-${{ matrix.target }}
+          path: dist/prepared
+          retention-days: 1
+          if-no-files-found: error
+
+  # Final embedded Stage 2 link, packaging, and offline cleanroom E2E.
+  candidate:
+    needs: [scope, wasi-artifacts, selfhost-bootstrap, candidate-prepare]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            cache-key: mac-release
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            cache-key: win-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.cache-key }}
+          cache-bin: false
+          save-if: false
+      - run: rustup component add rust-docs
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-wasi-artifacts
@@ -924,11 +1103,15 @@ jobs:
         with:
           name: shiki-stage2-artifacts
           path: dist/stage2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-prepared-${{ matrix.target }}
+          path: dist/prepared
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - uses: ./.github/actions/install-wasmtime
-      - run: python scripts/candidate.py --target ${{ matrix.target }} --wasi-dir dist/wasi --stage2-dir dist/stage2
+      - run: python scripts/candidate.py --target ${{ matrix.target }} --wasi-dir dist/wasi --stage2-dir dist/stage2 --prepared-dir dist/prepared
       - name: Test the ZIP offline
         shell: bash
         run: |
@@ -1248,7 +1431,10 @@ jobs:
       - wasi-artifacts
       - rust
       - release
+      - linux-test-build
       - selfhost-bootstrap
+      - native-baseline
+      - linux-wasi-test-build
       - selfhost
       - native-coverage
       - selfhost-wasi
@@ -1257,6 +1443,7 @@ jobs:
       - component-helper
       - package-linux
       - candidate-linux
+      - candidate-prepare
       - candidate
       - platform-native
       - interop

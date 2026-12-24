@@ -9,8 +9,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 
-from candidate import (EXE, build, main, notices, pack, prepare_stage2, reuse_stage2, smoke,
-                       stage_wasi, target_dependencies, unpack)
+from candidate import (CANDIDATE_PACKAGES, EXE, build, main, notices, pack, prepare_stage2,
+                       reuse_stage2, smoke, stage_prepared, stage_wasi, target_dependencies, unpack)
 
 
 class CandidateTest(unittest.TestCase):
@@ -38,7 +38,9 @@ class CandidateTest(unittest.TestCase):
             {"id": "provider-only", "source": "registry"},
         ]})
         cli, dependencies = build("host", {"normal", "provider-only"})
-        self.assertIn("gpu", cargo.call_args.args[0])
+        self.assertIn("shiki-cli/gpu", cargo.call_args.args[0])
+        for pkg in ("shiki-providers", "shiki-host-providers", "shiki-gpu", "shiki-cli"):
+            self.assertIn(pkg, cargo.call_args.args[0])
         self.assertEqual(cli, Path(EXE))
         self.assertEqual([p["id"] for p in dependencies], ["normal", "provider-only"])
 
@@ -89,7 +91,7 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(prepare_stage2(self.work), self.work / "stage2/artifacts")
         stage1 = "stage1" + Path(EXE).suffix
         self.assertEqual([c.args[0] for c in run.call_args_list], [
-            ["cargo", "build", "--release", "--locked", "-p", "shiki-cli", "--lib", "--example", "stage1"],
+            ["cargo", "build", "--release", "--locked", "-p", "shiki-cli", "--features", "gpu", "--lib", "--example", "stage1"],
             [self.work / "release/examples" / stage1, self.work / stage1],
         ])
         self.assertEqual(capture.call_args.args[0].compiler, self.work / stage1)
@@ -185,10 +187,15 @@ class Stage2Test(unittest.TestCase):
 
     @patch("sys.stderr")
     def test_reuse_flags_require_target(self, stderr):
-        for flags in (["--stage2-dir", "in"], ["--wasi-dir", "in"], ["--target", "host"],
-                      ["--export-wasi-dir", "out"]):
+        for flags in (["--stage2-dir", "in"], ["--wasi-dir", "in"], ["--prepared-dir", "in"],
+                      ["--prepare"], ["--target", "host"], ["--export-wasi-dir", "out"]):
             with self.subTest(flags=flags), patch("sys.argv", ["candidate.py", "--export-stage2-dir", "out",
                                                                *flags]), self.assertRaises(SystemExit):
+                main()
+        for conflict in (["--wasi-dir", "in"], ["--stage2-dir", "in"], ["--prepared-dir", "in"]):
+            with self.subTest(conflict=conflict), patch(
+                "sys.argv", ["candidate.py", "--target", "host", "--prepare", *conflict]
+            ), self.assertRaises(SystemExit):
                 main()
 
     @patch("candidate.emit_stage2")
@@ -228,7 +235,7 @@ class Stage2Test(unittest.TestCase):
                 (self.bundle / "host").write_bytes(self.host.encode())
                 output = reuse_stage2(self.bundle, self.root / "式 🧪" / platform, self.target, host)
                 self.assertEqual(cargo.call_args.args[0],
-                                 ["cargo", "build", "--release", "--locked", "-p", "shiki-cli", "--lib"])
+                                 ["cargo", "build", "--release", "--locked", "-p", *CANDIDATE_PACKAGES, "--lib"])
                 load.assert_called_with(str(self.target / "release" / library))
                 self.assertEqual(fn.argtypes, [ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t])
                 self.assertEqual(fn.restype, ctypes.c_int64)
@@ -282,7 +289,7 @@ class WasiTest(unittest.TestCase):
         self.package = dict(self.record, license="MIT", repository=None,
                             manifest_path=str(self.cache / "Cargo.toml"))
         self.enterContext(patch.dict(os.environ, GITHUB_SHA="revision", SHIKI_PREBUILT_WASI_DIR="",
-                                     SHIKI_PREBUILT_STAGE2_DIR=""))
+                                     SHIKI_PREBUILT_STAGE2_DIR="", SHIKI_PREBUILT_NATIVE_DIR=""))
 
     def write_bundle(self):
         self.bundle.mkdir()
@@ -367,14 +374,14 @@ class WasiTest(unittest.TestCase):
                                SHIKI_PREBUILT_STAGE2_DIR=stage2_default), \
                     patch("candidate.reuse_stage2", return_value=stage2) as reuse:
                 artifacts.reset_mock()
-                artifacts.side_effect = [[{"package_id": workspace}], [], [{"package_id": "windows-guest"}],
+                artifacts.side_effect = [[{"package_id": workspace}, {"package_id": "windows-guest"}],
                                          [{"package_id": workspace, "executable": str(self.root / EXE)}]]
                 main()
                 self.prepare.assert_not_called()
                 self.assertEqual(reuse.call_args.args[0], stage2)
                 self.assertEqual(artifacts.call_args_list, [
-                    call("shiki-providers"), call("shiki-host-providers"), call("shiki-gpu"),
-                    call("shiki-cli", "--features", "gpu")])
+                    call(*CANDIDATE_PACKAGES, "--lib"),
+                    call(*CANDIDATE_PACKAGES)])
                 self.assertEqual(os.environ["SHIKI_PROVIDERS_DIR"], str(self.target))
                 for name, data in self.modules.items():
                     self.assertEqual((self.release / name).read_bytes(), data)
@@ -397,7 +404,7 @@ class WasiTest(unittest.TestCase):
         packages = [dict(self.package, id="guest"), {"id": "cli", "source": None}]
         metadata = json.dumps({"target_directory": str(self.target), "packages": packages})
         run.side_effect = ["revision", metadata, "host: host", metadata, str(self.root), "rustc 1"]
-        artifacts.side_effect = [[], [], [], [], [{"package_id": "guest"}],
+        artifacts.side_effect = [[], [], [{"package_id": "guest"}],
                                  [{"package_id": "cli", "executable": str(self.root / EXE)}]]
         with patch("sys.argv", ["candidate.py", "--target", "host", "--output", str(self.root)]):
             main()
@@ -406,6 +413,120 @@ class WasiTest(unittest.TestCase):
             ("shiki-providers", "--target", "wasm32-wasip1"),
             ("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1"),
         ])
+        self.assertEqual([c.args for c in artifacts.call_args_list if "--target" not in c.args], [
+            (*CANDIDATE_PACKAGES, "--lib"),
+            CANDIDATE_PACKAGES,
+        ])
+
+    @patch("candidate.cargo_artifacts")
+    @patch("candidate.run")
+    def test_prepare_exports_unified_native_bundle_and_prepared_dir_skips_rebuild(self, run, artifacts):
+        self.prepare_checkout()
+        self.write_bundle()
+        self.cache.mkdir(parents=True)
+        (self.cache / "LICENSE").write_bytes(b"Guest license text")
+        bridge_name = {"darwin": "libshiki_compiler.dylib", "win32": "shiki_compiler.dll"}.get(
+            os.sys.platform, "libshiki_compiler.so"
+        )
+        (self.target / "release" / bridge_name).write_bytes(b"bridge-so")
+        workspace = "path+file:///work/shiki#shiki-cli@1"
+        packages = [{"id": workspace, "source": None}, dict(self.package, id="native-guest")]
+
+        def command(*args):
+            if args[:2] == ("cargo", "metadata"):
+                return json.dumps({"target_directory": str(self.target), "packages": packages})
+            return {("git", "rev-parse", "HEAD"): "revision", ("rustc", "-vV"): "host: host",
+                    ("rustc", "--version"): "rustc 1", ("rustc", "--print", "sysroot"): str(self.root)}[args]
+
+        run.side_effect = command
+        prepared = self.root / "dist/prepared"
+        artifacts.side_effect = [[{"package_id": workspace}, {"package_id": "native-guest"}]]
+        with patch("sys.argv", ["candidate.py", "--prepare", "--target", "host", "--output", str(prepared)]):
+            main()
+        self.assertEqual(artifacts.call_args_list, [call(*CANDIDATE_PACKAGES, "--lib")])
+        self.assertEqual((prepared / "host").read_text(encoding="utf-8"), "host")
+        self.assertEqual((prepared / bridge_name).read_bytes(), b"bridge-so")
+        self.assertEqual(json.loads((prepared / "native-packages.json").read_bytes()), [self.record])
+
+        # Now package using --prepared-dir: only the single final build runs, with isolated SHIKI_PROVIDERS_DIR
+        # and prebuilt bridge passed to reuse_stage2 (zero emit_stage2 cargo rebuild).
+        artifacts.reset_mock()
+        seen_env = {}
+
+        def capture_final(*args, **kwargs):
+            seen_env["SHIKI_PROVIDERS_DIR"] = os.environ.get("SHIKI_PROVIDERS_DIR")
+            seen_env["SHIKI_STAGE2_DIR"] = os.environ.get("SHIKI_STAGE2_DIR")
+            providers_dir = Path(seen_env["SHIKI_PROVIDERS_DIR"])
+            for name in ("providers", "host_providers", "gpu"):
+                self.assertEqual(
+                    (providers_dir / "release" / f"libshiki_{name}.a").read_bytes(),
+                    b"!<arch>\n" + name.encode(),
+                )
+            for name, data in self.modules.items():
+                self.assertEqual((providers_dir / "wasm32-wasip1/release" / name).read_bytes(), data)
+            return [{"package_id": workspace, "executable": str(self.root / EXE)}]
+
+        artifacts.side_effect = capture_final
+        stage2 = self.root / "stage2"
+        with patch("sys.argv", [
+            "candidate.py", "--target", "host",
+            "--wasi-dir", str(self.bundle),
+            "--stage2-dir", str(stage2),
+            "--prepared-dir", str(prepared),
+            "--output", str(self.root),
+        ]), patch("candidate.reuse_stage2", return_value=stage2) as reuse:
+            main()
+        self.assertEqual(artifacts.call_args_list, [call(*CANDIDATE_PACKAGES)])
+        self.assertEqual(reuse.call_args.kwargs["bridge"], prepared / bridge_name)
+        self.assertNotEqual(seen_env["SHIKI_PROVIDERS_DIR"], str(self.target))
+        self.assertEqual(seen_env["SHIKI_STAGE2_DIR"], str(stage2))
+        self.assertNotIn("SHIKI_PROVIDERS_DIR", os.environ)
+        self.assertNotIn("SHIKI_STAGE2_DIR", os.environ)
+
+    @patch("candidate.ctypes.CDLL")
+    @patch("candidate.subprocess.run")
+    def test_reuse_stage2_with_prebuilt_bridge_skips_cargo_build(self, cargo, load):
+        if os.name == "nt":
+            self.enterContext(patch("_ctypes.FreeLibrary"))
+        bundle = self.root / "stage2-foreign"
+        bundle.mkdir()
+        (bundle / "core.json").write_bytes(b'{"profile":"compiler-bootstrap","host_abi":1}')
+        (bundle / "target").write_bytes(b"linux")
+        (bundle / "host").write_bytes(b"x86_64-unknown-linux-gnu")
+        prebuilt = self.root / "prepared/shiki_compiler.dll"
+        prebuilt.parent.mkdir(parents=True)
+        prebuilt.write_bytes(b"bridge")
+
+        def emit(path, length):
+            output = Path("".join(chr(path[i]) for i in range(length)))
+            for name in ("program.o", "runtime.c", "compiler_host.c"):
+                (output / name).write_bytes(b"emitted-" + name.encode())
+            return 0
+
+        load.return_value.shiki_emit_v1.side_effect = emit
+        with patch("sys.platform", "win32"):
+            reuse_stage2(bundle, self.root / "work", self.target, "x86_64-pc-windows-msvc", bridge=prebuilt)
+        cargo.assert_not_called()
+        load.assert_called_once_with(str(prebuilt))
+
+    def test_stage_prepared_rejects_mismatched_host_or_invalid_artifacts(self):
+        prepared = self.root / "bad-prepared"
+        prepared.mkdir()
+        (prepared / "host").write_text("other-host", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "host mismatch"):
+            stage_prepared(prepared, self.root / "out", "host", {})
+        (prepared / "host").write_text("host", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "native package list"):
+            stage_prepared(prepared, self.root / "out", "host", {})
+        (prepared / "native-packages.json").write_text(json.dumps([self.record]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "compiler bridge"):
+            stage_prepared(prepared, self.root / "out", "host", {})
+        bridge_name = {"darwin": "libshiki_compiler.dylib", "win32": "shiki_compiler.dll"}.get(
+            os.sys.platform, "libshiki_compiler.so"
+        )
+        (prepared / bridge_name).write_bytes(b"bridge")
+        with self.assertRaisesRegex(ValueError, "native provider archive"):
+            stage_prepared(prepared, self.root / "out", "host", {})
 
     def test_rejects_incomplete_or_unmatched_bundle_before_staging(self):
         self.write_bundle()
