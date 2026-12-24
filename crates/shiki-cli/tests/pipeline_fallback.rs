@@ -1228,18 +1228,87 @@ fn wasip1_package_manifest_and_resolution_failure_clean_target_main_wasm() {
         "broken shiki.toml must remain untouched"
     );
 
-    // Package-resolution failure via `shiki build <dir>/src/main.shiki` with an import also cleans target/main.wasm.
+    // Host Stage 0 package-resolution failure via `shiki build <dir>/src/main.shiki` with an import
+    // also cleans target/main.wasm (exercises main.rs host error cleanup directly).
     fs::write(&target_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
     fs::write(
         &main_src,
         "import helper\nfn main() effects { Console } { println(1) }\n",
     )
     .unwrap();
-    let fail_file_resolve = shiki(root, &["build", main_src.to_str().unwrap()], &[]);
+    let fail_file_resolve = shiki(
+        root,
+        &["build", main_src.to_str().unwrap()],
+        &[("SHIKI_FRONTEND", "stage0")],
+    );
     assert_eq!(fail_file_resolve.status, 1, "{}", fail_file_resolve.stderr);
     assert!(
         !target_wasm.exists(),
-        "stale target/main.wasm must be removed on file package-resolution failure"
+        "stale target/main.wasm must be removed on host Stage 0 file package-resolution failure"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_explicit_shiki_file_vs_package_dir_cleanup_preserves_other_artifact() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+    let manifest = root.join("shiki.toml");
+    let main_src = root.join("src/main.shiki");
+    let sibling_wasm = root.join("src/main.wasm");
+    let target_wasm = root.join("target/main.wasm");
+
+    fs::write(
+        &manifest,
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let type_error = "fn main() { let x: Int = \"oops\" }\n";
+    fs::write(&main_src, type_error).unwrap();
+
+    // Seed both valid `\0asm` artifacts.
+    let wasm_magic = b"\0asm\x01\x00\x00\x00";
+
+    // Under embedded Stage 2, `shiki build src/main.shiki` writes sibling `src/main.wasm`
+    // (compiler/cli.shiki:1051,1230), so both a direct Stage 2 failure (parse error) and a
+    // Stage 2 -> Stage 0 handoff failure (type error) MUST remove ONLY `src/main.wasm` and
+    // preserve `target/main.wasm` untouched (B6).
+    if cfg!(shiki_embedded_stage2) {
+        for (label, source) in [("type-error", type_error), ("parse-error", "fn main( {\n")] {
+            fs::write(&main_src, source).unwrap();
+            fs::write(&sibling_wasm, wasm_magic).unwrap();
+            fs::write(&target_wasm, wasm_magic).unwrap();
+            let fail_file = shiki(root, &["build", main_src.to_str().unwrap()], &[]);
+            assert_eq!(fail_file.status, 1, "{label}: {}", fail_file.stderr);
+            assert!(
+                !sibling_wasm.exists(),
+                "{label}: failed `shiki build src/main.shiki` must remove stale sibling src/main.wasm"
+            );
+            assert_eq!(
+                fs::read(&target_wasm).unwrap(),
+                wasm_magic,
+                "{label}: failed `shiki build src/main.shiki` must preserve package target/main.wasm untouched"
+            );
+        }
+        fs::write(&main_src, type_error).unwrap();
+    }
+
+    // `shiki build <pkg-dir>` targets `target/main.wasm`, so a failure MUST remove ONLY
+    // `target/main.wasm` and preserve sibling `src/main.wasm` untouched (B6).
+    fs::write(&sibling_wasm, wasm_magic).unwrap();
+    fs::write(&target_wasm, wasm_magic).unwrap();
+    let fail_dir = shiki(root, &["build", root.to_str().unwrap()], &[]);
+    assert_eq!(fail_dir.status, 1, "{}", fail_dir.stderr);
+    assert!(
+        !target_wasm.exists(),
+        "failed `shiki build <pkg-dir>` must remove stale target/main.wasm"
+    );
+    assert_eq!(
+        fs::read(&sibling_wasm).unwrap(),
+        wasm_magic,
+        "failed `shiki build <pkg-dir>` must preserve sibling src/main.wasm untouched"
     );
 }
 

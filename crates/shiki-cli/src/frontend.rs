@@ -134,7 +134,16 @@ fn stale_wasm_build_target(flags: &[String]) -> Option<(std::path::PathBuf, Opti
         return None;
     }
     let entry_path = entry.map(Path::new);
-    let package_root = entry_path.and_then(find_manifest_root);
+    // Match `compiler/cli.shiki`: an explicit `.shiki` path (`!project`) writes
+    // a sibling `.wasm` even inside a package directory; only non-`.shiki`
+    // package targets (directories, `shiki.toml`, or omitted entry) write to
+    // `<package_root>/target/main.wasm`.
+    let explicit_shiki = entry_path.is_some_and(|p| p.extension().is_some_and(|e| e == "shiki"));
+    let package_root = if explicit_shiki {
+        None
+    } else {
+        entry_path.and_then(find_manifest_root)
+    };
     let dest = wasm_build_destination(entry_path, package_root.as_deref(), output);
     if dest
         .extension()
@@ -865,6 +874,48 @@ mod tests {
             assert!(!preflight, "{line}");
             assert_eq!(args[0], "build");
         }
+    }
+
+    #[test]
+    fn stage2_stale_wasm_target_matches_cli_shiki_output_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let manifest = root.join("shiki.toml");
+        let main_src = root.join("src/main.shiki");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(&main_src, "fn main() {}\n").unwrap();
+
+        let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // Explicit .shiki inside a package writes a sibling .wasm, NOT target/main.wasm.
+        let (dest, _) =
+            stale_wasm_build_target(&args(&["build", main_src.to_str().unwrap()])).unwrap();
+        assert_eq!(dest, root.join("src/main.wasm"));
+
+        // Package directory writes target/main.wasm.
+        let (dest, _) = stale_wasm_build_target(&args(&["build", root.to_str().unwrap()])).unwrap();
+        assert_eq!(dest, root.join("target/main.wasm"));
+
+        // Explicit shiki.toml writes target/main.wasm.
+        let (dest, _) =
+            stale_wasm_build_target(&args(&["build", manifest.to_str().unwrap()])).unwrap();
+        assert_eq!(dest, root.join("target/main.wasm"));
+
+        // Explicit -o always wins.
+        let custom = root.join("custom.wasm");
+        let (dest, _) = stale_wasm_build_target(&args(&[
+            "build",
+            main_src.to_str().unwrap(),
+            "-o",
+            custom.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert_eq!(dest, custom);
     }
 
     #[test]

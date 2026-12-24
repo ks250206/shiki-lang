@@ -1188,6 +1188,9 @@ fn command() -> ExitCode {
         return usage();
     }
     #[cfg(not(target_family = "wasm"))]
+    let stage2_explicit_shiki =
+        frontend::primary() == "stage2" && matches!(rest, [file] if file.ends_with(".shiki"));
+    #[cfg(not(target_family = "wasm"))]
     let cleanup_failed_wasm = |entry: Option<&Path>, pkg_root: Option<&Path>| {
         if *cmd == "build"
             && bindings.is_none()
@@ -1196,7 +1199,12 @@ fn command() -> ExitCode {
                 None | Some("wasm" | "wasip2" | "wasm-gc")
             )
         {
-            let dest = frontend::wasm_build_destination(entry, pkg_root, output.as_deref());
+            let root = if stage2_explicit_shiki {
+                None
+            } else {
+                pkg_root
+            };
+            let dest = frontend::wasm_build_destination(entry, root, output.as_deref());
             frontend::remove_stale_wasm_output(&dest, entry);
         }
     };
