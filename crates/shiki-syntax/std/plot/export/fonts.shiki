@@ -60,13 +60,16 @@ pub fn outline(run: Run) -> Array[Shape] {
 }
 /// `family` is sans, serif, mono or fallback with an index. A face without
 /// glyphs has length 0 and is not embedded. `flags` and `angle` go to the PDF.
+/// `plate` marks the bundled fonts.
 pub struct Face {
   pub name: String, pub packed: bytes.Bytes, pub length: Int, pub glyphs: Array[Glyph], pub bounds: String, pub ascent: F64, pub descent: F64,
-  pub family: String = "sans", pub bold: Bool = false, pub italic: Bool = false, pub flags: Int = 32, pub angle: F64 = 0.0,
+  pub family: String = "sans", pub bold: Bool = false, pub italic: Bool = false, pub flags: Int = 32, pub angle: F64 = 0.0, pub plate: Bool = false,
 }
 pub fn bundled(strong: Bool) -> Result[Face, String] {
   let data = bytes.from_base64_bytes(if strong { bold.font() } else { regular.font() })?
-  Ok(Face { name: if strong { "PlateSans-Bold" } else { "PlateSans-Regular" }, packed: data, length: compress.unzlib_bytes(data)?.len(), glyphs: alphabet(strong)?, bounds: "-550 -310 1400 1050", ascent: 905.0, descent: -212.0, bold: strong, .. })
+  // Both programs have 2048 units per em and hhea metrics 1854 and -434.
+  let units = 1000.0 / 2048.0
+  Ok(Face { name: if strong { "PlateSans-Bold" } else { "PlateSans-Regular" }, packed: data, length: compress.unzlib_bytes(data)?.len(), glyphs: alphabet(strong)?, bounds: "-550 -310 1400 1050", ascent: 1854.0 * units, descent: -434.0 * units, bold: strong, plate: true, .. })
 }
 
 pub fn defaults() -> Result[Array[Face], String] { Ok([bundled(false)?, bundled(true)?]) }
@@ -136,11 +139,12 @@ pub fn candidates(faces: Array[Face], css: String, bold: Bool, italic: Bool) -> 
 }
 
 fn missing(faces: Array[Face], code: Int) -> String {
-  let plate = faces.iter().all(fn(f: Face) { f.name.ends_with("PlateSans-Regular") || f.name.ends_with("PlateSans-Bold") })
+  let plate = faces.iter().all(fn(f: Face) { f.plate })
   "glyph not in " + (if plate { "Plate Sans" } else { "the supplied fonts" }) + ": " + code.to_char().unwrap_or('?').to_string()
 }
 
 /// Place a label. Every backend and the text metrics use these positions.
+/// No run is empty, so every face that a run names has glyphs.
 pub fn layout(t: StyledText, faces: Array[Face]) -> Result[Line, String] {
   let mut runs: Array[Run] = []
   let mut width = 0.0
@@ -177,7 +181,7 @@ pub fn layout(t: StyledText, faces: Array[Face]) -> Result[Line, String] {
       glyphs = glyphs.push(glyph)
       width += glyph.width * span.size
     }
-    runs = runs.push(run(at, current, glyphs))
+    if !glyphs.is_empty() { runs = runs.push(run(at, current, glyphs)) }
   }
   let dx = match t.anchor { "middle" => -0.5 * width, "end" => -width, _ => 0.0 }
   Ok(Line { runs: runs.iter().map(fn(r: Run) { Run { transform: r.transform.shift(dx, 0.0), ..r } }).collect(), width })

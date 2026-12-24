@@ -170,8 +170,8 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 - The name in `font-family` selects the family. `Times` and `STIX` are serif, `Courier` and `monospace` are mono, and `Arial` and unknown names are sans. Without `sans`, Plate Sans is used. Without `serif` or `mono`, that text is set in sans.
 - If there is no italic font, the upright face of the same weight is slanted.
 - Characters missing from the requested family are looked up in the `fallback` fonts in order, then in sans. If none has the character, the export returns `glyph not in the supplied fonts: …`.
-- To mix families in one label, use `plot.Styled(plot.StyledText { … })` and set `font` on each `StyledSpan`. `parse_svg` also reads `font-family`, `font-weight` and `font-style` from a `tspan`.
-- Fonts must be static `.ttf` files of at most 16 MiB. `.ttc`, CFF `.otf` and variable fonts are not supported. PDF embeds only the fonts it uses, but without subsetting, so a CJK font makes the file large.
+- To mix families in one label, use `plot.Styled(plot.StyledText { … })` and set `font` on each `StyledSpan`. `parse_svg` also reads `font-family`, `font-weight` and `font-style` from a `tspan`, also when nested.
+- Fonts must be static `.ttf` files of at most 16 MiB. `.ttc`, CFF `.otf` and variable fonts are not supported. PDF embeds only the fonts a page uses. Supplied fonts are embedded whole, so a CJK font makes the file large. Only the bundled Plate Sans is reduced to the characters used.
 - SVG only names the families and uses the viewer's fonts.
 
 ## Characters available in exported plots
@@ -185,9 +185,9 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 | Lowercase Greek | `α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω` |
 | Latin | `Å Ï Ö Ü ß à á ä æ è é ö ø ü` |
 | Superscripts and subscripts | `⁺ ⁻ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁿ º ₊ ₋ ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
-| Symbols | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
+| Symbols | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
 
-Any other character returns the error `glyph not in Plate Sans: …`. `Å` works as U+00C5 and as U+212B. Write negative exponents as `cm⁻¹` or `cm^{−1}`. `∥` (U+2225), `⟨` (U+27E8), `⟩` (U+27E9) and CJK characters are missing. Supply a TrueType font that has them as `fallback`. SVG uses the viewer's fonts and has no such limit.
+Any other character returns the error `glyph not in Plate Sans: …`. `Å` works as U+00C5 and as U+212B. `Ω` works as the letter U+03A9 and as the ohm sign U+2126. Write negative exponents as `cm⁻¹` or `cm^{−1}`. `∥` (U+2225), `⟨` (U+27E8), `⟩` (U+27E9) and CJK characters are missing. Supply a TrueType font that has them as `fallback`. SVG uses the viewer's fonts and has no such limit.
 
 ## Scientific Standard Library Highlights
 

@@ -179,8 +179,8 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 - 系統は `font-family` の名前で決まります。`Times` や `STIX` は Serif、`Courier` や `monospace` は Mono、`Arial` や不明な名前は Sans です。`sans` を省くと Plate Sans、`serif` や `mono` を省くと Sans で描きます。
 - 斜体のフォントがなければ、同じ太さの立体を傾けて描きます。
 - 指定した系統にない文字は、`fallback` の書体を先頭から順に探し、最後に Sans を探します。どこにもなければ `glyph not in the supplied fonts: …` のエラーです。
-- 1 つのラベルの中で系統を変えるには、`plot.Styled(plot.StyledText { … })` の各 `StyledSpan` に `font` を指定します。`parse_svg` も `tspan` の `font-family`・`font-weight`・`font-style` を読み取ります。
-- 使えるのは 16 MiB 以下の静的な `.ttf` です。`.ttc`、CFF の `.otf`、バリアブルフォントは使えません。PDF には使った書体だけをサブセット化せずに埋め込むため、日本語フォントを使うとファイルが大きくなります。
+- 1 つのラベルの中で系統を変えるには、`plot.Styled(plot.StyledText { … })` の各 `StyledSpan` に `font` を指定します。`parse_svg` も `tspan` の `font-family`・`font-weight`・`font-style` を、入れ子の場合も含めて読み取ります。
+- 使えるのは 16 MiB 以下の静的な `.ttf` です。`.ttc`、CFF の `.otf`、バリアブルフォントは使えません。PDF に埋め込むのは使った書体だけです。指定したフォントは丸ごと埋め込むので、日本語フォントを使うとファイルが大きくなります。使った文字だけに絞るのは内蔵の Plate Sans だけです。
 - SVG は書体の名前だけを出力し、表示側のフォントを使います。
 
 ### Scene の書き出しに使える文字
@@ -194,6 +194,6 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 | ギリシャ文字の小文字 | `α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω` |
 | ラテン文字 | `Å Ï Ö Ü ß à á ä æ è é ö ø ü` |
 | 上付き・下付き | `⁺ ⁻ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁿ º ₊ ₋ ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
-| 記号 | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
+| 記号 | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
 
-表にない文字は `glyph not in Plate Sans: …` のエラーになります。`Å` は U+00C5 と U+212B のどちらでも書けます。負の指数は `cm⁻¹` でも `cm^{−1}` でも書けます。`∥`（U+2225）、`⟨`（U+27E8）、`⟩`（U+27E9）と日本語はありません。必要なら、その文字を持つ TrueType フォントを `fallback` に指定してください。SVG は表示側の書体を使うので、この制限を受けません。
+表にない文字は `glyph not in Plate Sans: …` のエラーになります。`Å` は U+00C5 と U+212B、`Ω` はギリシャ文字の U+03A9 とオーム記号の U+2126 のどちらでも書けます。負の指数は `cm⁻¹` でも `cm^{−1}` でも書けます。`∥`（U+2225）、`⟨`（U+27E8）、`⟩`（U+27E9）と日本語はありません。必要なら、その文字を持つ TrueType フォントを `fallback` に指定してください。SVG は表示側の書体を使うので、この制限を受けません。

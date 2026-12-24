@@ -107,7 +107,8 @@ pub fn default_fonts() -> Result[Fonts, String] {
   Ok(Fonts { sources: [truetype.bundled(false)?, truetype.bundled(true)?] })
 }
 
-/// Check every program of a font set.
+/// Check the tables of every program in a font set. The outline of a
+/// character is checked when it is first used, by measuring and export alike.
 pub fn load_fonts(set: FontSet) -> Result[Fonts, String] {
   let mut families: Array[(String, FontFamily)] = []
   if let Some(f) = set.sans { families = families.push(("sans", f)) }
@@ -171,7 +172,6 @@ pub fn measure_label(text: plot.StyledText, set: Fonts) -> Result[TextMetrics, S
   let mut ascent = -1e9
   let mut descent = -1e9
   for run in placed.runs {
-    if run.glyphs.is_empty() { continue }
     let face = faces[run.face]
     ascent = ascent.max(face.ascent * run.size / 1000.0 - run.transform.y)
     descent = descent.max(run.transform.y - face.descent * run.size / 1000.0)

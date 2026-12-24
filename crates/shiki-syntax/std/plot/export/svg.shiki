@@ -45,7 +45,14 @@ fn transform(parent: Matrix, s: String) -> Result[Matrix, String] {
     }
     let op = parts[0].trim()
     let n = numbers(parts[1])?
-    if op == "translate" && (n.len() == 2 || n.len() == 1) {
+    let affine = match (op, n.len()) { ("matrix", 6) => n, ("scale", 2) => [n[0], 0.0, 0.0, n[1], 0.0, 0.0], ("scale", 1) => [n[0], 0.0, 0.0, n[0], 0.0, 0.0], _ => [] }
+    if !affine.is_empty() {
+      if affine[0] * affine[3] == affine[1] * affine[2] {
+        return Err("singular transform " + item)
+      }
+      let o = m.apply(affine[4], affine[5])
+      m = Matrix { x: o.x, y: o.y, a: m.a * affine[0] + m.c * affine[1], b: m.b * affine[0] + m.d * affine[1], c: m.a * affine[2] + m.c * affine[3], d: m.b * affine[2] + m.d * affine[3] }
+    } else if op == "translate" && (n.len() == 2 || n.len() == 1) {
       m = m.shift(n[0], n.get(1).unwrap_or(0.0))
     } else if op == "rotate" && (n.len() == 1 || n.len() == 3) {
       if n.len() == 3 { m = m.shift(n[1], n[2]) }
@@ -57,6 +64,24 @@ fn transform(parent: Matrix, s: String) -> Result[Matrix, String] {
     }
   }
   Ok(m)
+}
+// Lengths of the transformed unit vectors. Rounding noise of a plain rotation
+// must not change pen widths or sample counts.
+fn scales(m: Matrix) -> (F64, F64) {
+  let length = fn(x: F64, y: F64) -> F64 {
+    let v = (x * x + y * y).sqrt()
+    if (v - 1.0).abs() < 1e-9 { 1.0 } else { v }
+  }
+  (length(m.a, m.b), length(m.c, m.d))
+}
+// A scene pen is round, so its width has one scale. The tolerance admits
+// rotations written with three decimals.
+fn pen_scale(m: Matrix) -> Result[F64, String] {
+  let (u, v) = scales(m)
+  if (u - v).abs() > 0.002 * u.max(v) || (m.a * m.c + m.b * m.d).abs() > 0.002 * u * v {
+    return Err("stroke needs a transform with uniform scale")
+  }
+  Ok(u)
 }
 fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
   let mut style = parent
@@ -76,7 +101,7 @@ fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
       "font-style" => { style.italic = v == "italic" || v.starts_with("oblique") },
       "font-size" => { style.size = if v.ends_with("%") { parent.size * number(v.replace("%", ""))? / 100.0 } else { number(v)? } },
       "text-anchor" => { style.anchor = v },
-      "baseline-shift" => { style.dy = if v == "super" { -parent.size * 0.36 } else if v == "sub" { parent.size * 0.22 } else { -number(v)? } },
+      "baseline-shift" => { style.dy = if v == "super" { parent.dy - parent.size * 0.36 } else if v == "sub" { parent.dy + parent.size * 0.22 } else { parent.dy - number(v)? } },
       "href" => { if el.name != "image" || !v.starts_with("data:image/png;base64,") {
         return Err("external resources not supported")
       }
@@ -99,7 +124,9 @@ fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
   Ok(style)
 }
 fn oval(m: Matrix, rx: F64, ry: F64) -> Array[Point] {
-  let n = if rx.max(ry) < 3.0 { 24 } else if rx.max(ry) < 15.0 { 48 } else { 160 }
+  let (u, v) = scales(m)
+  let r = (u * rx).max(v * ry)
+  let n = if r < 3.0 { 24 } else if r < 15.0 { 48 } else { 160 }
   let mut pts: Array[Point] = []
   for i in 0..<n {
     let t = 6.283185307179586 * i.to_f64() / n.to_f64()
@@ -215,10 +242,11 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
       let im = image.decode(bytes.from_base64(src.substring(22, src.len()).ok_or("expected PNG")?)?)?
       let dx = num(el, "width", 0.0)?
       let dy = num(el, "height", 0.0)?
-      if m.a != 1.0 || m.b != 0.0 || dx <= 0.0 || dy <= 0.0 || el.attr("preserveAspectRatio") != Some("none") {
+      if m.a <= 0.0 || m.b != 0.0 || m.c != 0.0 || m.d <= 0.0 || dx <= 0.0 || dy <= 0.0 || el.attr("preserveAspectRatio") != Some("none") {
         return Err("expected axis-aligned image with explicit dimensions")
       }
-      return Ok(([plot.Bitmap(RasterTile { x: m.x + num(el, "x", 0.0)?, y: m.y + num(el, "y", 0.0)?, w: dx, h: dy, image: im })], remaining))
+      let at = m.apply(num(el, "x", 0.0)?, num(el, "y", 0.0)?)
+      return Ok(([plot.Bitmap(RasterTile { x: at.x, y: at.y, w: m.a * dx, h: m.d * dy, image: im })], remaining))
     },
     "circle" | "ellipse" => {
       let center = m.shift(num(el, "cx", 0.0)?, num(el, "cy", 0.0)?)
@@ -272,7 +300,8 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
     result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.fill, style.alpha * style.fa)?, width: 0.0, dash: [] }))
   }
   if stroke {
-    result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.stroke, style.alpha * style.sa)?, width: style.width, dash: style.dash }))
+    let k = pen_scale(m)?
+    result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.stroke, style.alpha * style.sa)?, width: k * style.width, dash: style.dash.iter().map(fn(d: F64) { k * d }).collect() }))
   }
   Ok((result, remaining))
 }
@@ -301,24 +330,31 @@ fn units(span: Span) -> Array[Span] {
   if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
   spans
 }
-fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
+// Spans of an element in reading order. A nested tspan inherits the paint of
+// its parent. `base` is the family of the label. The XML parser limits depth.
+fn text_spans(el: xml.Element, style: Paint, base: String) -> Result[Array[StyledSpan], String] {
   let mut spans: Array[StyledSpan] = []
-  let transform = style.matrix.shift(num(el, "x", 0.0)?, num(el, "y", 0.0)?)
   for child in el.children {
-    let (s, value) = match child {
-      xml.Text(v) => (style, v),
-      xml.El(span) => {
-        if span.name != "tspan" {
+    match child {
+      xml.Text(value) => {
+        if style.fill == "none" { continue }
+        let span = Span { text: value, size: style.size, bold: style.weight, italic: style.italic, ink: color_value(style.fill, style.fa * style.alpha)?, rise: -style.dy }
+        let font = if style.font == base { "" } else { style.font }
+        for part in units(span) { spans = spans.push(StyledSpan { span: part, font }) }
+      },
+      xml.El(inner) => {
+        if inner.name != "tspan" {
           return Err("expected tspan")
         }
-        (paint(span, style)?, span.text_content())
+        spans = spans.concat(text_spans(inner, paint(inner, style)?, base)?)
       },
     }
-    if s.fill == "none" { continue }
-    let span = Span { text: value, size: s.size, bold: s.weight, italic: s.italic, ink: color_value(s.fill, s.fa * s.alpha)?, rise: -s.dy }
-    let font = if s.font == style.font { "" } else { s.font }
-    for part in units(span) { spans = spans.push(StyledSpan { span: part, font }) }
   }
+  Ok(spans)
+}
+fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
+  let transform = style.matrix.shift(num(el, "x", 0.0)?, num(el, "y", 0.0)?)
+  let spans = text_spans(el, style, style.font)?
   // Labels in one family keep the plain mark.
   if spans.iter().all(fn(x: StyledSpan) { x.font == "" }) {
     return Ok(plot.Label(Text { transform, font: style.font, anchor: style.anchor, spans: spans.iter().map(fn(x: StyledSpan) { x.span }).collect() }))

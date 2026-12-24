@@ -67,7 +67,8 @@ fn check_metrics(plate: ex.Fonts) -> Result[Unit, String] {
   // H, e, l, l, o advance by 1479, 1139, 455, 455 and 1139 units.
   let hello = ex.measure_text([span("Hello", false, false)], plate)?
   assert near(hello.width, 46670.0 / 2048.0)
-  assert near(hello.ascent, 9.05) && near(hello.descent, 2.12) && near(hello.height(), 11.17)
+  // hhea has ascent 1854 and descent -434.
+  assert near(hello.ascent, 18540.0 / 2048.0) && near(hello.descent, 4340.0 / 2048.0) && near(hello.height(), 11.171875)
   assert ex.measure_text_default([span("Hello", false, false)])? == hello
   // Synthetic italics keep the advance. Bold has its own.
   assert ex.measure_text([span("Hello", false, true)], plate)? == hello
@@ -76,7 +77,7 @@ fn check_metrics(plate: ex.Fonts) -> Result[Unit, String] {
   let lowered = p.Span { size: 7.2, rise: -2.2, ..span("2", false, false) }
   let mixed = ex.measure_text([span("Hello", false, false), raised, lowered], plate)?
   assert near(mixed.width, hello.width + 2.0 * 7.2 * 1139.0 / 2048.0)
-  assert near(mixed.ascent, 3.6 + 0.905 * 7.2) && near(mixed.descent, 2.2 + 0.212 * 7.2)
+  assert near(mixed.ascent, 3.6 + 1854.0 / 2048.0 * 7.2) && near(mixed.descent, 2.2 + 434.0 / 2048.0 * 7.2)
   assert ex.measure_text([], plate)? == ex.TextMetrics { width: 0.0, ascent: 0.0, descent: 0.0 }
   assert ex.measure_text([span("", true, false)], plate)?.height() == 0.0
   assert ex.measure_text([span("⟨", false, false)], plate) == Err("glyph not in Plate Sans: ⟨")
@@ -144,6 +145,163 @@ fn has(data: bytes.Bytes, text: String) -> Bool {
   bytes.index_of(data.to_array(), bytes.utf8(text).unwrap()).is_some()
 }
 
+// The page content of a PDF from this writer, object 4.
+fn content(pdf: bytes.Bytes) -> Result[String, String] {
+  let head = "4 0 obj\n<< /Length "
+  let at = bytes.index_of(pdf.to_array(), bytes.utf8(head)?).ok_or("no content")? + head.len()
+  let size = pdf.slice(at, at + 8)?.to_array().iter().take_while(fn(c: Int) { c >= 48 && c <= 57 }).fold(0, fn(n: Int, c: Int) { 10 * n + c - 48 })
+  let start = at + bytes.index_of(pdf.slice(at, at + 80)?.to_array(), bytes.utf8("stream\n")?).ok_or("no stream")? + 7
+  compress.unzlib_bytes(pdf.slice(start, start + size)?)?.to_utf8()
+}
+
+// A span without text must leave no trace, such as a font that is not embedded.
+fn check_empty(set: ex.Fonts) -> Result[Unit, String] {
+  let plain = span("A", false, false)
+  let at = fn(spans: Array[p.Span]) { page([label(9.0, 20.0, "middle", spans.iter().map(fn(s: p.Span) { (s, "") }).collect())]) }
+  for (spans, same) in [
+    ([span("", false, false)], []),
+    ([span("", true, false), span("", true, true)], []),
+    ([plain, span("", true, false)], [plain]),
+    ([span("", true, true), plain, span("", true, false)], [plain]),
+  ] {
+    assert ex.measure_text(spans, set)? == ex.measure_text(same, set)?
+    for kind in [ex.Pdf, ex.Eps, ex.Png] {
+      assert ex.encode_with(at(spans), kind, 72, set)? == ex.encode_with(at(same), kind, 72, set)?
+    }
+    assert ex.pdf(at(spans))? == ex.pdf(at(same))?
+    let pdf = ex.encode_with(at(spans), ex.Pdf, 72, set)?
+    let drawn = content(pdf)?
+    assert !drawn.contains("/B ") && !has(pdf, "/B ") && drawn.contains(" Tf ") == !same.is_empty()
+  }
+  Ok(())
+}
+
+fn patch(font: bytes.Bytes, at: Int, values: Array[Int]) -> bytes.Bytes {
+  let mut out = font.to_buf()
+  for i in 0..<values.len() { out = out.set(at + i, values[i]).unwrap() }
+  out.to_bytes()
+}
+// The directory entry of a table.
+fn entry(font: bytes.Bytes, tag: String) -> Int {
+  let mut at = 12
+  while font.slice(at, at + 4).unwrap().to_utf8().unwrap() != tag { at += 16 }
+  at
+}
+
+fn check_damage(sans: bytes.Bytes) -> Result[Unit, String] {
+  let family = fn(data: bytes.Bytes) { ex.FontSet { sans: Some(ex.FontFamily { regular: data, .. }), .. } }
+  let text = span("a", false, false)
+  let one = page([label(9.0, 20.0, "start", [(text, "")])])
+  let hhea = table(sans, "hhea")
+  let count = word(sans, table(sans, "maxp") + 4)
+  // Byte 287 is the low byte of indexToLocFormat.
+  assert sans.at(287) == 0 && table(sans, "head") + 51 == 287
+  for (data, error) in [
+    (patch(sans, 287, [1]), "invalid loca length"),
+    (patch(sans, 287, [2]), "invalid loca format"),
+    (patch(sans, 286, [255, 255]), "invalid loca format"),
+    (patch(sans, entry(sans, "loca") + 14, [1, 216]), "invalid loca length"),
+    (patch(sans, table(sans, "loca") + 2 * count, [255, 255]), "invalid glyph offset"),
+    (patch(sans, hhea + 34, [0, 0]), "invalid horizontal metrics"),
+    (patch(sans, hhea + 34, [(count + 1) / 256, (count + 1) % 256]), "invalid horizontal metrics"),
+    (patch(sans, entry(sans, "hmtx") + 14, [3, 174]), "invalid horizontal metrics"),
+  ] {
+    match ex.load_fonts(family(data)) { Err(e) => {
+      assert e == error
+    }, Ok(_) => return Err("loaded a font with " + error)
+    }
+    assert ex.with_fonts(one, ex.Pdf, 72, data, sans) == Err(error)
+  }
+  // Damage to one glyph shows when the character is used, everywhere alike.
+  let id = fonts.alphabet(false)?.iter().find(fn(g: fonts.Glyph) { g.code == 97 }).unwrap().id
+  let offset = table(sans, "loca") + 2 * id
+  let outline = table(sans, "glyf") + 2 * word(sans, offset)
+  for (data, error) in [
+    (patch(sans, offset, [255, 255]), "invalid glyph offset"),
+    (patch(sans, offset + 2, [255, 255]), "invalid glyph offset"),
+    (patch(sans, outline, [8, 1]), "truncated font"),
+    (patch(sans, outline + 10, [255, 0]), "invalid outline"),
+    (patch(sans, outline, [255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 255, 255]), "truncated font"),
+  ] {
+    let set = ex.load_fonts(family(data))?
+    assert ex.measure_text([span("z", false, false)], set)?.width > 0.0
+    let message = match ex.measure_text([text], set) { Err(e) => e, Ok(_) => return Err("measured " + error) }
+    if message != error {
+      return Err("expected " + error + ", got " + message)
+    }
+    assert ex.label_bounds(label(0.0, 0.0, "start", [(text, "")]), set) == Err(error)
+    for kind in [ex.Pdf, ex.Eps, ex.Png] {
+      assert ex.encode_with(one, kind, 72, set) == Err(error)
+    }
+    assert ex.with_fonts(one, ex.Pdf, 72, data, sans) == Err(error)
+  }
+  Ok(())
+}
+
+fn sheet(body: String) -> String { "<svg width='25.4mm' height='25.4mm' viewBox='0 0 72 72'>" + body + "</svg>" }
+
+fn check_nested() -> Result[Unit, String] {
+  let read = fn(body: String) -> Result[p.StyledText, String] {
+    match ex.parse_svg(sheet(body))?.marks[0] { p.Styled(t) => Ok(t), p.Label(t) => Ok(t.styled()), _ => Err("expected a label") }
+  }
+  let t = read("<text font-family=\"Arial\"><tspan font-family=\"Times\">A<tspan font-family=\"monospace\" font-weight=\"700\" font-style=\"italic\">B</tspan>C</tspan></text>")?
+  let seen = t.spans.iter().map(fn(s: p.StyledSpan) { (s.span.text, s.font, s.span.bold, s.span.italic) }).collect()
+  assert t.font == "Arial" && seen == [("A", "Times", false, false), ("B", "monospace", true, true), ("C", "Times", false, false)]
+  // Size, color, opacity and raised baselines nest. An unpainted span hides
+  // only its own text.
+  let u = read("<text font-size='10' font-weight='bold'>a<tspan fill='#ff0000' opacity='0.5' baseline-shift='2'>b<tspan font-size='50%' opacity='0.5' baseline-shift='1' font-weight='400'>c</tspan></tspan><tspan fill='none'>d<tspan fill='white' font-family='Arial'>e</tspan></tspan></text>")?
+  let red = color.rgba(1.0, 0.0, 0.0, 0.5)?
+  assert u.spans.iter().map(fn(s: p.StyledSpan) { s.span }).collect() == [
+    span("a", true, false),
+    p.Span { ink: red, rise: 2.0, ..span("b", true, false) },
+    p.Span { ink: color.rgba(1.0, 0.0, 0.0, 0.25)?, rise: 3.0, size: 5.0, ..span("c", false, false) },
+    p.Span { ink: color.rgba(1.0, 1.0, 1.0, 1.0)?, ..span("e", true, false) },
+  ]
+  assert ex.parse_svg(sheet("<text>a<tspan>b<a>c</a></tspan></text>")) == Err("expected tspan")
+  Ok(())
+}
+
+// Exported pages can be imported again. Coordinates have three decimals.
+fn check_round_trip(rich: p.StyledText, set: ex.Fonts) -> Result[Unit, String] {
+  let turned = p.StyledText { transform: p.Matrix { a: 0.6, b: -0.8, c: 1.6, d: 1.2, x: 30.0, y: 60.5 }, anchor: "start", ..rich }
+  let line = p.Shape { contours: [[p.Point { x: 5.0, y: 5.0 }, p.Point { x: 9.0, y: 8.0 }]], ink: black(), width: 1.5, dash: [2.0, 1.0] }
+  let first = p.Scene { title: "", ..page([rich, turned]) }
+  let first = p.Scene { marks: first.marks.push(p.Draw(line)), ..first }
+  let svg = first.to_svg()?
+  let second = ex.parse_svg(svg)?
+  assert second.to_svg()? == svg && second.marks == first.marks
+  match (second.marks[0], second.marks[1]) {
+    (p.Styled(a), p.Styled(b)) => {
+      assert ex.measure_label(a, set)? == ex.measure_label(rich, set)?
+      assert ex.label_bounds(b, set)? == ex.label_bounds(turned, set)?
+    },
+    _ => return Err("expected styled labels"),
+  }
+
+  // Transforms compose from left to right and apply to every shape.
+  let body = "<g transform='translate(10,20) matrix(0,2,-2,0,1,1)'><rect x='1' y='2' width='3' height='4' fill='none' stroke='black' stroke-width='0.5' stroke-dasharray='1 2'/><text x='3' y='4' transform='scale(0.5) matrix(1 0 1 1 0 0)'>a</text></g>"
+  let moved = ex.parse_svg(sheet(body))?
+  match (moved.marks[0], moved.marks[1]) {
+    (p.Draw(s), p.Label(t)) => {
+      assert s.contours[0].iter().map(fn(q: p.Point) { (q.x, q.y) }).collect() == [(7.0, 23.0), (7.0, 29.0), (-1.0, 29.0), (-1.0, 23.0), (7.0, 23.0)]
+      assert s.width == 1.0 && s.dash == [2.0, 4.0]
+      assert t.transform == p.Matrix { a: 0.0, b: 1.0, c: -1.0, d: 1.0, x: 7.0, y: 28.0 }
+    },
+    _ => return Err("expected a shape and a label"),
+  }
+  // Fills take any transform. A round pen needs a uniform scale.
+  let square = "<rect transform='scale(2,3)' width='4' height='5' stroke-width='1'"
+  match ex.parse_svg(sheet(square + "/>"))?.marks[0] { p.Draw(s) => {
+    assert (s.contours[0][2].x, s.contours[0][2].y) == (8.0, 15.0)
+  }, _ => return Err("expected a shape")
+  }
+  assert ex.parse_svg(sheet(square + " stroke='black'/>")) == Err("stroke needs a transform with uniform scale")
+  for bad in ["matrix(1,0,0,1,0)", "matrix(1,2,2,4,0,0)", "scale(0)", "scale()", "skewX(3)"] {
+    assert ex.parse_svg(sheet("<text transform='" + bad + "'>a</text>")).is_err()
+  }
+  Ok(())
+}
+
 fn run() -> Result[Array[String], String] {
   assert fonts.family("Arial, Helvetica, Liberation Sans, sans-serif") == "sans"
   assert fonts.family("'Times New Roman', Arial") == "serif" && fonts.family("STIX Two Text") == "serif"
@@ -154,6 +312,12 @@ fn run() -> Result[Array[String], String] {
 
   let sans = compress.unzlib_bytes(fonts.bundled(false)?.packed)?
   let bold = compress.unzlib_bytes(fonts.bundled(true)?.packed)?
+  let two = ex.load_fonts(ex.FontSet { sans: Some(ex.FontFamily { regular: sans, bold: Some(bold), .. }), .. })?
+  assert ex.measure_text([span("Hello", false, false)], two)? == ex.measure_text_default([span("Hello", false, false)])?
+  check_empty(plate)?
+  check_empty(two)?
+  check_damage(sans)?
+  check_nested()?
   // One em is 2048 units, so 10 pt text advances by a tenth of these in pt.
   let kanji = cover(variant(sans, 2048, "KJ"), 26412)
   let set = ex.load_fonts(ex.FontSet {
@@ -196,6 +360,7 @@ fn run() -> Result[Array[String], String] {
   assert !has(pdf, "RegulSr") && !has(pdf, "RegulSi") && !has(pdf, "/B ")
   assert has(pdf, "/Flags 98 ") && has(pdf, "/Flags 33 ") && has(pdf, "<672c>")
 
+  check_round_trip(rich, set)?
   // SVG import keeps families per span and accepts numeric weights.
   let svg = page([rich]).to_svg()?
   assert svg.contains("font-size='10.000' font-family='serif' font-weight='bold' font-style='italic'>x本")
@@ -217,7 +382,6 @@ fn run() -> Result[Array[String], String] {
   // Two faces through the old and the new entry point give the same bytes.
   let plain = page([]).marks.push(p.text(p.translate(9.0, 20.0), "Times", 9.0, "start", "Li^{+} *{x}", false, black())).push(p.text(p.translate(9.0, 40.0), "Arial", 9.0, "start", "β_{2}", true, black()))
   let old = p.Scene { marks: plain, ..page([]) }
-  let two = ex.load_fonts(ex.FontSet { sans: Some(ex.FontFamily { regular: sans, bold: Some(bold), .. }), .. })?
   for kind in [ex.Pdf, ex.Eps, ex.Png] {
     assert ex.with_fonts(old, kind, 72, sans, bold)? == ex.encode_with(old, kind, 72, two)?
     if kind != ex.Svg {
@@ -229,7 +393,7 @@ fn run() -> Result[Array[String], String] {
   assert ex.with_fonts(gap, ex.Eps, 72, sans, cover(bold, 26412))?.len() > 0
   assert ex.with_fonts(gap, ex.Eps, 72, sans, variant(bold, 768, "Sb"))?.len() > 0
   let none = page([label(9.0, 20.0, "start", [(span("⟨", true, false), "")])])
-  assert ex.with_fonts(none, ex.Pdf, 72, sans, cover(bold, 26412)) == Err("glyph not in Plate Sans: ⟨")
+  assert ex.with_fonts(none, ex.Pdf, 72, sans, cover(bold, 26412)) == Err("glyph not in the supplied fonts: ⟨")
   assert ex.encode_with(old, ex.Svg, 72, two)? == ex.encode(old, ex.Svg, 72)?
   assert vector.eps(old, fonts.defaults()?)? == ex.eps(old)?
   assert ex.load_fonts(ex.FontSet { mono: Some(ex.FontFamily { regular: sans.slice(0, 200)?, .. }), .. }).is_err()
