@@ -168,3 +168,6 @@ function floatBytes(op, value, span) {
     return ok(Number.isNaN(x) ? NaN : x);
   } catch (e) { return err(e.message); }
 }
+
+export { byteMethod, checkedBytes };
+import { array, variant } from "../wasmgc/values.mjs";

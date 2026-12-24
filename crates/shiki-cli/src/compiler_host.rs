@@ -224,6 +224,94 @@ fn patched(key: &str, imports: &str, edits: &[(&str, &str)], helpers: &str) -> S
     format!("{header}\n{imports}{body}{helpers}")
 }
 
+/// The packet and the reply of `compute_std.shiki` for one `Bytes` argument
+/// and an optional limit.
+const PACKED_CODEC: &str = r#"
+fn word(out: ByteBuf, n: Int) -> Result[ByteBuf, String] {
+  let mut o = out
+  for k in 0..<8 { o = o.push(n >> (8 * k) & 255)? }
+  Ok(o)
+}
+
+fn packed(op: String, data: bytes.Bytes, limit: Option[Int]) -> Result[bytes.Bytes, String] {
+  let mut packet = word(ByteBuf.with_capacity(data.len() + 16), data.len())?.extend(data)
+  if let Some(n) = limit { packet = word(packet, n)? }
+  let reply = wire.call_bytes("science", op, [packet.to_bytes()]).map_err(fn(_: String) { op + " failed" })?
+  let body = reply.slice(9, reply.len())?
+  if reply.at(0) == 0 { Ok(body) } else { Err(body.to_utf8()?) }
+}
+"#;
+
+/// The standard module for `wasm`, `wasip2` and `wasm-gc` (#643). A module
+/// whose built-ins `compiler/compute_std.shiki` lowers keeps its own source,
+/// with the checks and errors of the interpreter; the others are as on native.
+pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
+    static PACKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static BYTES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static HTTP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static DATA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match key {
+        // `std.octets` holds the storage of `Bytes`.
+        "std.bytes" => Some(BYTES.get_or_init(|| {
+            let imports = "import std.octets\n\npub type Bytes = octets.Bytes\n\
+                           pub type ByteBuf = octets.ByteBuf\n\n\
+                           fn from_string(text: String) -> Bytes { octets.Bytes.from_utf8(text) }\n\
+                           fn buffer(width: Int) -> ByteBuf { octets.ByteBuf.with_capacity(width) }\n";
+            let source = patched(
+                key,
+                imports,
+                &[("checked_array(", "octets.Bytes.from_array(")],
+                "",
+            );
+            let (source, _) = source
+                .split_once("// ADR 0342. Shared byte prelude.")
+                .unwrap();
+            source.to_owned()
+        })),
+        // The interpreter also reads these from `std.webformat` (ADR 0291).
+        "std.url" | "std.http" => {
+            let slot = if key == "std.url" { &URL } else { &HTTP };
+            Some(slot.get_or_init(|| {
+                patched(
+                    key,
+                    "import std.webformat\n",
+                    &[("WebFormat.", "webformat.")],
+                    "",
+                )
+            }))
+        }
+        // `Csv.columns` lowers to the reader of `std.csv`.
+        "std.data" => Some(DATA.get_or_init(|| {
+            provider_source(key).unwrap().replacen(
+                "\nimport ",
+                "\nimport std.csv as native_csv\nimport ",
+                1,
+            )
+        })),
+        // A provider takes packed bytes, so `Bytes` never become an array.
+        "std.compress" if wasi => Some(PACKED.get_or_init(|| {
+            let mut edits = Vec::new();
+            for codec in ["gzip", "zstd", "zlib", "deflate"] {
+                edits.push((
+                    format!("bytes.from_array({codec}_compress(data.to_array())?)"),
+                    format!("packed(\"Compress.{codec}_compress\", data, None)"),
+                ));
+                edits.push((
+                    format!("bytes.from_array({codec}_decompress_limit(data.to_array(), max_bytes)?)"),
+                    format!("packed(\"Compress.{codec}_decompress\", data, Some(max_bytes))"),
+                ));
+            }
+            let edits: Vec<_> = edits.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            patched(key, "import std.wire\n", &edits, PACKED_CODEC)
+        })),
+        "std.compress" | "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image"
+        | "std.netcdf" | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time"
+        | "std.zarr" => shiki_interpreter::standard_module(key),
+        _ => provider_source(key).or_else(|| shiki_interpreter::standard_module(key)),
+    }
+}
+
 pub fn provider_source(key: &str) -> Option<&'static str> {
     macro_rules! patched {
         ($($argument:expr),* $(,)?) => {{
@@ -638,6 +726,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         // a program that does not normalize reaches neither (ADR 0385).
         "Fs.read_text" if arg(0)? == "\0std:std.text" => {
             vec![provider_source("std.text").unwrap().into()]
+        }
+        "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
+            vec![wasm_source(&arg(0)?[6..], false).unwrap_or_default().into()]
+        }
+        "Fs.read_text" if arg(0)?.starts_with("\0wasi:") => {
+            vec![wasm_source(&arg(0)?[6..], true).unwrap_or_default().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
             shiki_interpreter::standard_module(&arg(0)?[5..])
@@ -1165,8 +1259,14 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
     Ok(rows)
 }
 
+#[path = "bindings.rs"]
+#[allow(dead_code)]
+mod bindings;
 #[path = "builtin_args.rs"]
 mod builtin_args;
+#[path = "rewrite.rs"]
+#[allow(dead_code)]
+mod rewrite;
 
 fn verify(args: &[&str]) -> io::Result<bool> {
     let [ms, json, filter, vc, rest @ ..] = args else {
@@ -1204,33 +1304,50 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     // supplied snapshot, with no filesystem reload between check and solve.
     // Validate vc1 against the original offsets above, then reparse the
     // same Stage 2 translations as the interpreter, including imports.
+    let written = sources.clone();
+    let open = |(), module: &str| {
+        let id = keys
+            .iter()
+            .position(|k| k.split('\0').next() == Some(module))?;
+        Some(((), written[id].1.as_str()))
+    };
     for (path, source) in &mut sources {
         *source = host_source(std::mem::take(source));
-        builtin_args::translate(source).map_err(|d| io::Error::other(d.message))?;
+        let mut rewrite = rewrite::Rewrite::default();
+        bindings::adapt(source, &mut rewrite, |module, name| {
+            bindings::exports_effect(&open, (), module, name)
+        });
+        builtin_args::translate(source, &mut rewrite).map_err(|d| io::Error::other(d.message))?;
         *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
     }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
-    // Each qualified submodule keeps its package-local declaration.
-    // Use the snapshot index as its nonzero namespace in the Rust linker.
+    // A key of another package ends in `\0local#id`. Only the id tells which
+    // modules share `pub(pkg)` names.
+    let parts: Vec<(&str, usize, &str)> = keys
+        .iter()
+        .map(|key| {
+            let Some((name, local)) = key.split_once('\0') else {
+                return Ok((*key, 0, *key));
+            };
+            let (local, id) = local.split_once('#').ok_or_else(invalid)?;
+            Ok((name, id.parse().map_err(|_| invalid())?, local))
+        })
+        .collect::<io::Result<_>>()?;
     let program = shiki_syntax::load_package_with(
         &sources[0].1,
         &[],
         |_, name| {
-            for (id, key) in keys.iter().enumerate().skip(1) {
-                if let Some((qualified, local)) = key.split_once('\0')
-                    && qualified == name
-                {
-                    return (id, local.into());
-                }
-            }
-            (0, name.into())
+            parts
+                .iter()
+                .skip(1)
+                .find(|part| part.0 == name)
+                .map_or_else(|| (0, name.into()), |part| (part.1, part.2.into()))
         },
-        |namespace, name, _| {
-            let id = if namespace == 0 {
-                keys.iter().position(|k| *k == name).ok_or_else(invalid)?
-            } else {
-                namespace
-            };
+        |package, name, _| {
+            let id = parts
+                .iter()
+                .position(|part| (part.1, part.2) == (package, name))
+                .ok_or_else(invalid)?;
             ordered.push(sources[id].clone());
             Ok(sources[id].1.clone())
         },
@@ -1638,6 +1755,7 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                 asset!("wasmgc/crypto.mjs");
                 asset!("wasmgc/json.mjs");
                 asset!("wasmgc/regex.mjs");
+                fs::write(root.join("wasmgc/compute.mjs"), compute::module())?;
                 let runner = root.join("wasmgc/run.mjs");
                 fs::write(&runner, include_str!("backend/wasmgc.js"))?;
                 command
@@ -1676,6 +1794,8 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
     Ok(result)
 }
 
+#[path = "backend/wasmgc/compute.rs"]
+pub mod compute;
 #[path = "backend/wasmgc/sites.rs"]
 pub mod sites;
 

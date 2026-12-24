@@ -1,0 +1,7 @@
+struct Meters { n: Int }
+
+impl From[Int] for Meters {
+  fn from(n: Int) -> Meters { Meters { n } }
+}
+
+fn main() effects { Console } { println(Meters.from(5).n) }

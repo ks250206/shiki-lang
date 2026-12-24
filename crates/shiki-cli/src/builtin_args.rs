@@ -1,6 +1,7 @@
 //! ADR 0320. Adapt explicit builtin calls at the shared host package boundary.
 //! Insert typed blocks around calls and their inputs. Arguments stay in
 //! place, so nested calls, short circuiting and early returns keep their scope.
+use super::rewrite::Rewrite;
 use crate::origin::{self, Origin};
 use shiki_syntax::{Diagnostic, Fallible, Kind, Token, lex};
 
@@ -55,22 +56,11 @@ fn constructor_input(owner: &str, member: &str, ty: &str, comma: Option<usize>) 
     })
 }
 
-pub fn translate(source: &mut String) -> Fallible<Origin> {
+pub fn translate(source: &mut String, rewrite: &mut Rewrite) -> Fallible<Origin> {
     if !source.contains('.') {
         return Ok(Origin::same(source));
     }
-    let imported_soa = source.contains("Soa")
-        && source.contains("import")
-        && crate::imports::parse_imports(source).is_ok_and(|imports| {
-            imports
-                .iter()
-                .any(|i| i.names.iter().any(|n| n.text == "Soa"))
-        });
-    if !imported_soa
-        && !source.contains('[')
-        && !source.contains("post")
-        && !source.contains("Deque")
-    {
+    if !source.contains('[') && !source.contains("post") && !source.contains("Deque") {
         return Ok(Origin::same(source));
     }
     let Ok(tokens) = lex(source) else {
@@ -113,9 +103,12 @@ pub fn translate(source: &mut String) -> Fallible<Origin> {
     };
     // Like the parser, collect declarations before resolving calls, including
     // calls that precede the declaration in this module.
-    let declares_soa = tokens.windows(2).any(|pair| {
-        matches!(pair[0].text(source), "struct" | "enum" | "type") && pair[1].text(source) == "Soa"
-    });
+    let declares = |owner: &str| {
+        tokens.windows(2).any(|pair| {
+            matches!(pair[0].text(source), "struct" | "enum" | "type")
+                && pair[1].text(source) == owner
+        })
+    };
     let declares_deque = source.contains("Deque")
         && (tokens.windows(2).any(|pair| {
             matches!(pair[0].text(source), "struct" | "enum" | "type" | "trait")
@@ -138,9 +131,6 @@ pub fn translate(source: &mut String) -> Fallible<Origin> {
             continue;
         }
         let owner = word(i);
-        if owner == "Soa" && declares_soa {
-            continue;
-        }
         let member = word(dot + 1);
         // The frozen checker already knows the exact signature and effect
         // of Http.request. Expand the POST convenience call at its first comma.
@@ -150,10 +140,7 @@ pub fn translate(source: &mut String) -> Fallible<Origin> {
             && word(dot + 2) == "("
             && list_len(dot + 2) == 4
             && let Some(comma) = separators[dot + 2].1
-            && !tokens.windows(2).any(|p| {
-                matches!(p[0].text(source), "struct" | "enum" | "type")
-                    && p[1].text(source) == "Http"
-            })
+            && !declares(owner)
         {
             let method = tokens[dot + 1].span;
             let pos = tokens[comma].span.end;
@@ -191,13 +178,7 @@ pub fn translate(source: &mut String) -> Fallible<Origin> {
         let Some(kind) = annotation(owner, member) else {
             continue;
         };
-        if owner == "Soa" && imported_soa {
-            // The seed reserves Soa.new and its siblings. Parentheses
-            // leave a method receiver for the linker to resolve against
-            // the selected import.
-            if !receiver && word(dot + 2) == "(" {
-                edits.push((t.span.start, t.span.end, "(Soa)".to_owned()));
-            }
+        if declares(owner) {
             continue;
         }
         if receiver && !matches!(kind, Annotation::Constructor(_)) {
@@ -360,6 +341,11 @@ pub fn translate(source: &mut String) -> Fallible<Origin> {
     edits.reverse();
     edits.sort_by_key(|edit| edit.0);
     let (out, origin) = origin::apply(source, &edits);
-    *source = out;
+    let edits = edits
+        .into_iter()
+        .map(|(start, end, text)| (start..end, origin::plain(source, &text)))
+        .collect();
+    rewrite.apply(source, edits);
+    debug_assert_eq!(*source, out);
     Ok(origin)
 }

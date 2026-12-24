@@ -811,3 +811,7 @@ function digestOp(name, args, span) {
     throw e;
   }
 }
+
+export { dgDigest, dgHmac, digestOp };
+import { checkedBytes } from "./bytes.mjs";
+import { array, variant } from "../wasmgc/values.mjs";

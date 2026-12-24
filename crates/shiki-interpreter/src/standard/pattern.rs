@@ -10,17 +10,9 @@ use shiki_syntax::{Fallible, Literal, Span, TUPLE};
 use std::cell::RefCell;
 
 /// Subject, replacement and output size in bytes (16 MiB; 1 MiB on wasm).
-const LIMIT: usize = if cfg!(target_family = "wasm") {
-    1 << 20
-} else {
-    16 << 20
-};
+const LIMIT: usize = if super::PLAYGROUND { 1 << 20 } else { 16 << 20 };
 /// Matches, captures or split pieces one call returns.
-const MATCHES: usize = if cfg!(target_family = "wasm") {
-    65_536
-} else {
-    1 << 20
-};
+const MATCHES: usize = if super::PLAYGROUND { 65_536 } else { 1 << 20 };
 const CACHE_CAPACITY: usize = 64;
 
 thread_local! {

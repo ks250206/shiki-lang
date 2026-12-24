@@ -850,7 +850,7 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   // Not SHK-B001, which lets `--pipeline auto` try another backend.
   assert d.code == "SHK-B006"
   assert d.message.starts_with("internal compiler error: ")
-  assert d.message.ends_with(" b0 v0: TypeMismatch(Bool, Int))")
+  assert d.message.ends_with("(Core verifier: f b0 i1 v0 TypeMismatch(Bool, Int))")
   assert d.at.file == 0 && d.at.start < src.len() && d.at.end <= src.len()
 }
 

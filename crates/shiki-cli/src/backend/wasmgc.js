@@ -2,8 +2,12 @@ import { Worker, isMainThread, workerData } from "node:worker_threads";
 
 const STACK_MB = 256;
 
+// As in the JavaScript runner, neither thread opens `process.stdout` or
+// `process.stderr`: Node would make a pipe non-blocking.
 if (isMainThread) {
   new Worker(new URL(import.meta.url), {
+    stdout: true,
+    stderr: true,
     workerData: process.argv.slice(2),
     resourceLimits: { stackSizeMb: STACK_MB },
   });

@@ -1,0 +1,11 @@
+// A second assertion fails in cleanup. The report keeps the first one.
+fn main() effects { Console } {
+  defer { println("main") }
+  Console.handle(fn() effects { Console } {
+    defer { println("body") }
+    println("bad")
+  }, fn(t: String) effects { Console } {
+    print("saw " + t)
+    assert t == "never"
+  })
+}

@@ -311,6 +311,8 @@ R² = 0.99974
 
 戻り値の `CurveFit` には `params`、標準誤差 `errors`、共分散行列 `covariance`、残差 `residuals`（`y - model`）、重み付きの残差平方和 `chi_square`、自由度で割った `reduced_chi_square`、決定係数 `r_squared`、反復回数 `iterations` があります。共分散は SciPy の `curve_fit` の既定と同じく `reduced_chi_square` で尺度を合わせます。
 
+収束しなければ `Err` を返します。反復の上限に達したときは `fit did not converge within 200 iterations`、上限の前に、減衰を強めながら試したどのステップでも残差が減らなくなったときは `fit did not converge: no step reduces the residuals after 19 iterations` のように、止まった理由を示します。後者では上限を増やしても結果は変わりません。開始値、`sigma` の極端な差、モデルの不連続を見直してください。
+
 `curve_fit_with(model, x, y, initial, options)` では範囲、固定するパラメーター、測定誤差を指定できます。`fit_options(count)` は範囲なし、全パラメーター可変、重み 1 の設定を返します。変える項目だけを書き、残りは [`..base`](../data/#一部のフィールドだけ変えた値を作る) で既定値から写せます。
 
 ```shiki

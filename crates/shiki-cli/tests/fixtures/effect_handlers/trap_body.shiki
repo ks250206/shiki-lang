@@ -1,0 +1,19 @@
+// The body traps after a resume, below two handlers. The outer handlers and
+// the console are intact afterwards.
+effect Ask(x: Int) -> Int
+effect Other() -> Int
+
+fn body() -> Int effects { Console, Ask } {
+  defer { println(Ask(1)) }
+  let zero = Ask(0)
+  zero / zero
+}
+
+fn middle() -> Int effects { Console, Ask, Other } {
+  defer { println(Ask(5) + Other()) }
+  Other.handle(fn() effects { Console, Ask } { Ask.handle(body, fn(x: Int) { x }) }, fn() { 1 })
+}
+
+fn main() effects { Console } {
+  println(Other.handle(fn() effects { Console, Other } { Ask.handle(middle, fn(x: Int) { x * 100 }) }, fn() { 7 }))
+}

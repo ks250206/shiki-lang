@@ -67,3 +67,14 @@ serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libloading = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+
+# The builtins that only the Wasm reactor serves (science/builtins.txt).
+[target.'cfg(target_family = "wasm")'.dependencies]
+crc32fast = "1"
+hex = "0.4"
+uuid = "1"
+
+[dev-dependencies]
+crc32fast = "1"
+hex = "0.4"
+uuid = "1"

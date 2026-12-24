@@ -1,0 +1,20 @@
+// A hash of the properties and case mappings of each code point, by block of
+// 1,024 (#643). The context of U+03A3 is part of the lowercase text.
+fn bit(b: Bool) -> Int { if b { 1 } else { 0 } }
+fn main() effects { Console } {
+  for block in 0..<1088 {
+    let mut h = 7
+    for i in 0..<1024 {
+      match (block * 1024 + i).to_char() {
+        Some(c) => {
+          h = (h * 31 + bit(c.is_alphabetic()) + 2 * bit(c.is_numeric()) + 4 * bit(c.is_whitespace()) + 8 * bit(c.is_uppercase()) + 16 * bit(c.is_lowercase()) + 32 * bit(c.is_xid_start()) + 64 * bit(c.is_xid_continue()) + 128 * bit(c.is_alphanumeric())) % 1000000007
+          for d in c.to_upper().chars() { h = (h * 31 + d.to_int()) % 1000000007 }
+          for d in c.to_lower().chars() { h = (h * 33 + d.to_int()) % 1000000007 }
+          for d in ("A" + c.to_string() + "Σ").to_lower().chars() { h = (h * 37 + d.to_int()) % 1000000007 }
+        },
+        None => { h = h + 1 },
+      }
+    }
+    println(f"{block} {h}")
+  }
+}

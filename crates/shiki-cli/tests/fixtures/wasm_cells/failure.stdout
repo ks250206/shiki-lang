@@ -1,0 +1,10 @@
+(Err("bad x"), 3)
+(Ok(()), 8)
+(Err("bad "), 8)
+(Ok(8), 10)
+11
+Ok(3)
+Err("bad y")
+Err("bad y")
+Some(5)
+None

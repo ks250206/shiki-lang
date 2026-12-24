@@ -1,0 +1,121 @@
+// Tables: missing values, empty columns and tables, grouping, joins, filters,
+// sorting and size limits of std.data (#643).
+import std.data as d
+
+fn show(name: String, r: Result[d.DataFrame, String]) effects { Console } {
+  println(name + ":")
+  println(match r {
+    Ok(t) => match d.to_table(t, 5) { Ok(text) => text, Err(e) => e },
+    Err(e) => "error: " + e,
+  })
+}
+
+fn edges() -> Result[Unit, String] effects { Console } {
+  show("no columns", d.frame([]))
+  let bare = d.frame([d.Ints(d.series("k", [])), d.Floats(d.series("x", [])), d.Strings(d.series("s", [])), d.Bools(d.series("b", []))])?
+  show("no rows", Ok(bare))
+  show("no rows sorted", d.sort_by(bare, "x", false))
+  show("no rows filtered", d.filter(bare, []))
+  show("no rows joined", d.left_join(bare, d.rename(d.select(bare, ["k", "x"])?, "x", "y")?, "k"))
+  println((d.to_csv(bare), d.to_json(bare)))
+  let gone = d.frame([d.Ints(d.nullable("k", [None, None])), d.Floats(d.nullable("x", [None, None]))])?
+  let groups = d.group_by(gone, "k")?
+  for what in [d.Sum, d.Mean, d.Count, d.Min, d.Max] { show("all missing", d.agg(groups, [("x", what)])) }
+  show("missing sorted", d.sort_by(gone, "x", true))
+  for text in ["", "a", "a,b\n", "a,b\n1,\n,2.5\n", "a,a\n1,2\n", "a,b\n1\n", "a\n\"x\"\"y\"\n\"z\nw\"\n", "a;b\n1,5;2\n", "n,t,f\n9223372036854775807,true,1e400\n-1,false,nan\n", "n\n9223372036854775808\n", "a\n\"x\n", "\u{feff}a\r\n1\r\n"] {
+    show(text.replace("\n", "/"), d.read_csv(text))
+    show("semicolon", d.read_csv_with(text, ';', ','))
+  }
+  let wide = Array.from_fn(65, fn(i: Int) { d.Ints(d.series(f"c{i}", [i])) })
+  println(d.frame(wide).map(fn(t: d.DataFrame) { t.rows }))
+  let half = d.frame(wide[0..<40])?
+  let rest = d.frame([wide[0]].concat(wide[40..<65]))?
+  println(d.inner_join(half, rest, "c0").map(fn(t: d.DataFrame) { t.rows }))
+  let same = d.frame([d.Ints(d.series("k", Array.filled(1025, 1)))])?
+  println(d.inner_join(same, same, "k").map(fn(t: d.DataFrame) { t.rows }))
+  let table = d.frame([d.Ints(d.nullable("i", [Some(Int.MIN), None, Some(3)])), d.Floats(d.nullable("x", [Some(-0.0), Some(0.1 + 0.2), None])), d.Strings(d.nullable("s", [Some("é,\"😀\""), None, Some("")])), d.Bools(d.nullable("b", [Some(true), None, Some(false)]))])?
+  println(d.to_csv(table))
+  println(d.from_json(d.to_json(table)?)? == table)
+  // The reader of from_json has its own messages until typed JSON (#644).
+  for json in ["", "[]", "{}", "[1]", "[{\"Ints\": 1}]"] { println(d.from_json(json).is_err()) }
+  for op in [d.add, d.sub, d.mul, d.div] {
+    println(op(d.Ints(d.nullable("a", [Some(7), None, Some(0)])), d.Ints(d.series("b", [2, 3, 0])), "c"))
+    println(op(d.Ints(d.series("a", [Int.MAX])), d.Ints(d.series("b", [2])), "c"))
+    println(op(d.Floats(d.series("a", [1.5, -0.0])), d.Floats(d.series("b", [0.0, 2.0])), "c"))
+  }
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  edges()?
+  let k = d.nullable("k", [Some(3), None, Some(-1), Some(3), Some(7), Some(7)])
+  let v = d.nullable("v", [Some(4), Some(0), Some(-2), Some(1), None, None])
+  let x = d.nullable("x", [Some(1.0e308), None, Some(-0.0), Some(-1.0e308), None, None])
+  let t = d.series("t", ["a", "b", "c", "a", "b", "a"])
+  let df = d.frame([d.Ints(k), d.Ints(v), d.Floats(x), d.Strings(t)])?
+  let g = df.group_by("k")?
+  let a = g.agg([("v", d.Sum), ("v", d.Mean), ("v", d.Count), ("v", d.Min), ("v", d.Max), ("x", d.Mean), ("x", d.Count)])?
+  println(a.ints("k")?.values)
+  println(a.ints("v_sum")?.values)
+  println(a.floats("v_mean")?.values)
+  println(a.ints("v_count")?.values)
+  println(a.ints("v_min")?.values)
+  println(a.ints("v_max")?.values)
+  println(a.floats("x_mean")?.values)
+  println(a.ints("x_count")?.values)
+  println(g.count_rows("n")?.int_values("n")?)
+  let dim = d.frame([d.Ints(d.nullable("k", [Some(3), Some(-1), None, Some(3)])), d.Strings(d.series("w", ["a", "b", "c", "d"]))])?
+  println(df.inner_join(dim, "k")?.strings("w")?.values)
+  println(df.left_join(dim, "k")?.strings("w")?.values)
+  println(df.filter([true, false, true, true, false, false])?.ints("v")?.values)
+  println(df.head(0)?.group_by("k")?.sum("v")?.rows)
+  println(df.sort_by("v", true)?.strings("t")?.values)
+  println(df.filter([true]).map(fn(z: d.DataFrame) { z.rows }))
+  println(df.group_by("x").map(fn(z: d.Groups) { z.size }))
+  println(df.inner_join(df, "k").map(fn(z: d.DataFrame) { z.rows }))
+  let other = d.frame([d.Strings(d.series("k", ["3"]))])?
+  println(df.left_join(other, "k").map(fn(z: d.DataFrame) { z.rows }))
+  println(d.frame([d.Ints(k), d.Ints(k)]).map(fn(z: d.DataFrame) { z.rows }))
+  println(d.frame([d.Ints(k), d.Strings(d.series("z", ["x"]))]).map(fn(z: d.DataFrame) { z.rows }))
+  let overflow = d.frame([d.Ints(d.series("k", [1, 1, 1])), d.Ints(d.series("v", [9223372036854775807, 1, -1]))])?
+  println(overflow.group_by("k")?.sum("v").map(fn(z: d.DataFrame) { z.rows }))
+  let many = d.frame([d.Ints(d.series("k", Array.filled(1100, 1)))])?
+  println(many.left_join(many, "k").map(fn(z: d.DataFrame) { z.rows }))
+  let mut xs = x.values
+  xs[0] = None
+  println(xs.push(Some(2.5)))
+  println(x.values[0])
+  let mut ts = t.values
+  ts[0] = None
+  println(ts)
+  println(t.to_values()?)
+  let big = d.frame([d.Ints(d.nullable("k", Array.from_fn(9001, fn(i: Int) { if i % 67 == 0 { None } else { Some(i % 1001 - 20) } }))), d.Ints(d.series("v", Array.from_fn(9001, fn(i: Int) { i })))])?
+  let bg = big.group_by("k")?
+  println(bg.count_rows("n")?.int_values("n")?)
+  println(bg.sum("v")?.ints("v")?.values)
+  println(big.left_join(dim, "k")?.strings("w")?.null_count())
+  let names = d.nullable("name", Array.from_fn(3073, fn(i: Int) {
+    if i % 5 == 0 { None } else if i % 3 == 0 { Some("式") } else { Some("a") }
+  }))
+  let flags = d.nullable("flag", Array.from_fn(3073, fn(i: Int) {
+    if i % 9 == 0 { None } else { Some(i % 7 == 0) }
+  }))
+  let selected = d.frame([d.Strings(names), d.Bools(flags)])?.filter(Array.from_fn(3073, fn(i: Int) { i % 2 == 0 }))?
+  println(selected.group_by("name")?.count_rows("n")?.int_values("n")?)
+  println(selected.bools("flag")?.null_count())
+  println(selected.head(10)?.bools("flag")?.values)
+  let labels = d.frame([d.Strings(d.nullable("name", [Some("式"), Some("a"), None, Some("式")])), d.Ints(d.series("n", [1, 2, 3, 4]))])?
+  println(selected.head(12)?.left_join(labels, "name")?.ints("n")?.values)
+  println(selected.inner_join(labels, "name")?.rows)
+  let mut updated = selected.strings("name")?.values
+  updated[1] = Some("changed")
+  println(updated[1])
+  println(selected.strings("name")?.values[1])
+  println(d.frame([d.Floats(d.series("x", [0.0 / 0.0]))]).map(fn(z: d.DataFrame) { z.rows }))
+  println(d.frame([d.Ints(d.Series { name: "x", nullable: false, values: [Some(1), None] })]).map(fn(z: d.DataFrame) { z.rows }))
+  let texts = d.series("key", ["", "a", "\0a", "a\0", "1234567", "12345678", "123456789", "12345678", ""])
+  let words = d.frame([d.Strings(texts)])?
+  println(words.group_by("key")?.count_rows("n")?.int_values("n")?)
+  println(words.inner_join(words, "key")?.rows)
+  Ok(())
+}

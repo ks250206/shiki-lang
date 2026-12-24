@@ -6,7 +6,7 @@ type Call = unsafe extern "C" fn(*const Input, usize, *mut Buffer) -> u32;
 fn decode(
     bytes: &[u8],
     out: &mut Buffer,
-    select: impl FnOnce(&[u8]) -> Option<Call>,
+    select: impl FnOnce(&[u8], &[&[u8]]) -> Option<Call>,
 ) -> Option<u32> {
     let mut fields = Vec::new();
     let mut rest = bytes;
@@ -21,7 +21,7 @@ fn decode(
         rest = tail;
     }
     let (domain, args) = fields.split_first()?;
-    let call = select(domain)?;
+    let call = select(domain, args)?;
     let inputs = args
         .iter()
         .map(|x| Input {
@@ -33,9 +33,34 @@ fn decode(
     Some(unsafe { call(inputs.as_ptr(), inputs.len(), out) })
 }
 
+/// The byte limit of the standard library on the Wasm targets (ADR 0357).
+/// Native executables keep the 64 MiB of ADR 0313, so the limit belongs to
+/// this boundary and not to the codecs and hashes themselves.
+#[cfg(any(test, target_os = "wasi"))]
+const WASM_LIMIT: usize = 16 << 20;
+
+/// Whether `compress` and `crypto` may take these arguments on Wasm: each one
+/// is within the limit, and so is the output limit of a decompression.
+#[cfg(any(test, target_os = "wasi"))]
+fn within_limit(args: &[&[u8]]) -> bool {
+    let output = match args {
+        [op, _, limit] if op.ends_with(b"_decompress") => str::from_utf8(limit)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(usize::MAX),
+        _ => 0,
+    };
+    output <= WASM_LIMIT && args.iter().all(|x| x.len() <= WASM_LIMIT)
+}
+
 #[cfg(any(test, target_os = "wasi"))]
 fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
-    decode(bytes, out, |domain| {
+    let mut limited = false;
+    let status = decode(bytes, out, |domain, args| {
+        limited = matches!(domain, b"compress" | b"crypto");
+        if limited && !within_limit(args) {
+            return None;
+        }
         Some(match domain {
             #[cfg(feature = "crypto")]
             b"crypto" => shiki_provider_v1_crypto,
@@ -59,7 +84,13 @@ fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
             b"unicode" => shiki_provider_v1_unicode,
             _ => return None,
         })
-    })
+    })?;
+    if limited && out.len > WASM_LIMIT {
+        // SAFETY: the call above allocated this output and nothing else has it.
+        unsafe { shiki_provider_v1_free(out) };
+        return None;
+    }
+    Some(status)
 }
 
 #[cfg(target_os = "wasi")]
@@ -96,7 +127,7 @@ macro_rules! packet {
                 data: ptr::null_mut(),
                 len: 0,
             };
-            decode(bytes, out, |d| (d == $domain).then_some($call as Call)).unwrap_or(1)
+            decode(bytes, out, |d, _| (d == $domain).then_some($call as Call)).unwrap_or(1)
         }
     };
 }
@@ -261,6 +292,94 @@ mod tests {
                 shiki_provider_v1_free(&mut out);
             }
             assert!(out.data.is_null());
+        }
+    }
+
+    /// Status and output of one call through the Wasm dispatch.
+    fn call(parts: &[&[u8]]) -> Option<Vec<u8>> {
+        let mut out = Buffer {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        let status = dispatch(&packet(parts), &mut out);
+        if status != Some(0) {
+            assert!(out.data.is_null());
+            return None;
+        }
+        // SAFETY: a successful call owns its output until free.
+        unsafe {
+            let bytes = slice::from_raw_parts(out.data, out.len).to_vec();
+            shiki_provider_v1_free(&mut out);
+            Some(bytes)
+        }
+    }
+
+    #[test]
+    fn wasm_dispatch_limits_compress_and_crypto_to_16_mib() {
+        const LIMIT: usize = 16 << 20;
+        let over = vec![0; LIMIT + 1];
+        let full = &over[..LIMIT];
+        for op in ["sha256", "sha384", "sha512"] {
+            assert!(call(&[b"crypto", op.as_bytes(), full]).is_some(), "{op}");
+            assert!(call(&[b"crypto", op.as_bytes(), &over]).is_none(), "{op}");
+        }
+        for name in ["gzip", "deflate", "zlib", "zstd"] {
+            let pack = format!("{name}_compress");
+            let unpack = format!("{name}_decompress");
+            let run = |data: &[u8], limit: usize| {
+                let limit = limit.to_string();
+                call(&[b"compress", unpack.as_bytes(), data, limit.as_bytes()])
+            };
+            let packed = call(&[b"compress", pack.as_bytes(), full]).unwrap();
+            assert!(run(&packed, LIMIT).unwrap() == full, "{name}");
+            assert!(run(&packed, LIMIT - 1).is_none(), "{name}");
+            assert!(run(&packed, LIMIT + 1).is_none(), "{name}");
+            assert!(run(&over, LIMIT).is_none(), "{name}");
+            assert!(
+                call(&[b"compress", pack.as_bytes(), &over]).is_none(),
+                "{name}"
+            );
+        }
+        // The result of an incompressible input counts as well.
+        let mut state = 1u64;
+        let noise: Vec<u8> = (0..LIMIT)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        assert!(call(&[b"compress", b"deflate_compress", &noise]).is_none());
+        assert!(call(&[b"compress", b"deflate_compress", &noise[..LIMIT / 2]]).is_some());
+    }
+
+    /// The native entry point and its 64 MiB (ADR 0313) are unchanged.
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn native_packets_keep_their_limit() {
+        let over = vec![0; (16 << 20) + 1];
+        let limit = over.len().to_string();
+        let mut data = packet(&[b"compress", b"zlib_compress", &over]);
+        for expected in [None, Some(&over)] {
+            let mut out = Buffer {
+                data: ptr::null_mut(),
+                len: 0,
+            };
+            // SAFETY: the packet and the descriptor live across the call.
+            let status = unsafe {
+                native::shiki_provider_v1_packet_compress(data.as_ptr(), data.len(), &mut out)
+            };
+            assert_eq!(status, 0);
+            // SAFETY: a successful call owns its output until free.
+            let bytes = unsafe { slice::from_raw_parts(out.data, out.len) }.to_vec();
+            unsafe { shiki_provider_v1_free(&mut out) };
+            match expected {
+                None => {
+                    data = packet(&[b"compress", b"zlib_decompress", &bytes, limit.as_bytes()]);
+                }
+                Some(over) => assert!(bytes == *over),
+            }
         }
     }
 }

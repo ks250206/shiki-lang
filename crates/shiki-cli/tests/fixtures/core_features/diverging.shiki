@@ -1,0 +1,8 @@
+fn first(xs: Array[Int]) -> Result[Int, Never] { if xs.is_empty() { panic("empty") } else { Ok(xs[0]) } }
+
+fn main() effects { Console } {
+  match first([42]) {
+    Ok(x) => println(x),
+    Err(never) => match never {},
+  }
+}

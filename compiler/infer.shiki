@@ -1112,8 +1112,8 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
     },
     None => (),
   }
-  if let Some(op) = resolve.operation(st.g, st.m, n.text) {
-    return Ok((define(st, loc(st, n.span), loc(st, op.name.span)), op_type(st, op)?))
+  if let Some((home, op)) = resolve.effect_of(st.g, st.m, n.text) {
+    return Ok((define(st, loc(st, n.span), resolve.at(st.g.modules[home].file, op.name.span)), op_type(st, home, op)?))
   }
   // A `const` of another module, which comptime folds into a literal.
   match st.g.consts.get(q) {
@@ -1643,20 +1643,21 @@ fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
   Ok((st, Ty.TyResult(output, Ty.TyString)))
 }
 
-fn op_type(st: St, op: ast.Prototype) -> Result[Ty, Problem] {
+// `home` is the module that declares the effect.
+fn op_type(st: St, home: Int, op: ast.Prototype) -> Result[Ty, Problem] {
   let mut ps: Array[Ty] = []
-  for p in op.params { ps = ps.push(resolve.lower(st.g, st.m, [], p.annotation.unwrap())?) }
-  let r = match op.result { Some(t) => resolve.lower(st.g, st.m, [], t)?, None => Ty.TyUnit }
-  Ok(Ty.TyFn(ps, r, Row { labels: [op.name.text], ..types.pure() }))
+  for p in op.params { ps = ps.push(resolve.lower(st.g, home, [], p.annotation.unwrap())?) }
+  let r = match op.result { Some(t) => resolve.lower(st.g, home, [], t)?, None => Ty.TyUnit }
+  Ok(Ty.TyFn(ps, r, Row { labels: [st.g.modules[home].prefix + op.name.text], ..types.pure() }))
 }
 
 fn operation(st: St, n: Name, args: Array[Int], handled: Bool) -> Out {
-  let op = match resolve.operation(st.g, st.m, n.text) {
-    Some(op) => op,
+  let (home, op) = match resolve.effect_of(st.g, st.m, n.text) {
+    Some(found) => found,
     None => return Err(unknown_name(st, n)),
   }
-  let st = define(st, loc(st, n.span), loc(st, op.name.span))
-  let t = op_type(st, op)?
+  let st = define(st, loc(st, n.span), resolve.at(st.g.modules[home].file, op.name.span))
+  let t = op_type(st, home, op)?
   if !handled {
     return apply(st, n, t, args, true)
   }
@@ -1884,7 +1885,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if count == 0 && !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
     return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
   }
-  if n.text.starts_with("WebFormat.") {
+  if n.text.starts_with("WebFormat.") && !st.g.enums.contains_key(resolve.canonical(st.g, st.m, "WebFormat")) {
     let sig = match n.text {
       "WebFormat.encode" | "WebFormat.decode" => "fn(String) -> Result[String, String]",
       "WebFormat.query" => "fn(String) -> Result[Array[(String, String)], String]",
@@ -1957,7 +1958,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if n.text == "Console.handle" || n.text == "Console.capture" {
     return handler(st, n, Ty.TyFn([Ty.TyString], Ty.TyUnit, Row { labels: ["Console"], ..types.pure() }), args)
   }
-  match st.g.statics.get(n.text) {
+  // `Calendar.parse(…)` reads like the static method of a type.
+  let dotted = if n.text.contains("@") && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) { n.text.replace("@", ".") } else { n.text }
+  match st.g.statics.get(dotted) {
     Some(t) => match t {
       Ty.TyFn(_, _, _) => {
         let (st, signature) = instantiate_builtin(st, t, if values.is_empty() { [] } else { [("T", values[0])] })
@@ -2043,6 +2046,12 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       let (next, source) = expr(st, args[0])?
       if conversion(next, target, source, fallible) {
         return Ok((next, if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
+      }
+    }
+    if target == Ty.TyString && !fallible && args.len() == 1 {
+      let (next, source) = expr(st, args[0])?
+      if res(next, source) == Ty.TyChar {
+        return Ok((next, target))
       }
     }
     let scalar = types.is_numeric(target) || target == Ty.TyBool || target == Ty.TyChar
@@ -2372,7 +2381,7 @@ fn best_builtin(st: St, receiver: Ty, name: String) -> Option[(resolve.Builtin, 
 // `types::Ty::ordered`: a type whose values sort.
 fn ordered(t: Ty) -> Bool {
   match t {
-    Ty.TyNamed(name, args) => name == types.TUPLE && !args.is_empty() && args.iter().all(fn(a: Ty) { ordered(a) }),
+    Ty.TyNamed(name, args) => (name == types.TUPLE || name == "std.order.Reverse") && !args.is_empty() && args.iter().all(fn(a: Ty) { ordered(a) }),
     Ty.TyArray(item) => ordered(item),
     Ty.TyOption(item) => ordered(item),
     _ => types.is_numeric(t) || t == Ty.TyChar || t == Ty.TyBool || t == Ty.TyString || t == Ty.TyStrView,
@@ -3117,6 +3126,8 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyNamed(q, args) if tensor.sized(t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
     Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
     Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
+    // An ordered key (ADR 0091).
+    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
     Ty.TyNamed(q, _) if ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q) => comparable,
     Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, name),
     Ty.TyResult(x, y) => sequence && implemented(st, x, name) && implemented(st, y, name),
@@ -3163,7 +3174,7 @@ fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty,
     },
     None => Ty.TyUnit,
   }
-  Ok((st, Ty.TyFn(ps, result, resolve.row_of(req.effect_row))))
+  Ok((st, Ty.TyFn(ps, result, resolve.row_of(st.g, home, req.effect_row))))
 }
 
 fn matches_generic(t: Ty) -> Bool { match t { Ty.TyParam(_) | Ty.TyDyn(_) => true, _ => false } }
@@ -3614,6 +3625,9 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       match st.g.methods.get(record) {
         Some(table) => match table.get(n.text) {
           Some(sig) => {
+            if sig.visibility == ast.Visibility.Package && st.g.modules[sig.home].package != st.g.modules[st.m].package {
+              return Err(fail(st, n.span, "SHK-N004", "method '" + n.text + "' is private"))
+            }
             let st = define(st, loc(st, n.span), sig.decl)
             let values = match explicit {
               Some(written) => method_type_arguments(st, n, sig, written)?,
@@ -4022,7 +4036,7 @@ fn task(st: St, v: Int) -> Out {
             if names.len() != 1 {
               return Err(fail(st, worker.span, "SHK-T002", "Task.all expects a unary async worker"))
             }
-            if !types.is_empty_row(resolve.row_of(row)) {
+            if !types.is_empty_row(resolve.row_of(st.g, st.m, row)) {
               return Err(fail(st, worker.span, "SHK-E002", "a Task.all worker closure has no effects clause: the effects of the task it names count for the caller"))
             }
             let param = match annotations[0] { Some(t) => resolve.lower(st.g, st.m, st.generics, t)?, None => item }
@@ -5122,7 +5136,7 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
       for label in limit.labels { if !labels.contains(label) { labels = labels.push(label) } }
     }
     Row { labels: labels.sorted(), ..st.allowed }
-  } else { resolve.row_of(row) }
+  } else { resolve.row_of(st.g, st.m, row) }
   let st = St { chain: false, worker: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
   let (st, _) = expect(st, body, expected)?
   let st = leave(St { chain: outer_chain, worker: outer_worker, contract: outer_contract, allowed: outer_allowed, asynchronous: outer_async, result: outer_result, loops: outer_loops, closures: outer_closures, item: outer_item, ..st }, base)
@@ -6272,7 +6286,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
     for op in md.program.operations {
       let site = loc(st, op.name.span)
       st = define(st, site, site)
-      st.types = st.types.insert(resolve.packed(site), (site, op_type(st, op)?))
+      st.types = st.types.insert(resolve.packed(site), (site, op_type(st, m, op)?))
     }
     for tr in md.program.traits {
       for d in tr.defaults {

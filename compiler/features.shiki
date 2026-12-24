@@ -1,0 +1,130 @@
+module features
+
+// ADR 0367. What Core lowering may use for one output target.
+//
+// `Language` is independent of the target: each field opens lowering whose
+// result is ordinary Core that any emitter can implement. `Native` is what
+// only the C ABI of the Native backend can represent, and `Host` registers
+// the operations of the Native host provider. A Wasm target selects fields of
+// `Language` alone, through `portable`.
+//
+// Core itself has no reference counts, headers, slots or descriptors. The
+// Native backend adds them after lowering (ADR 0348), so no field names them.
+
+pub struct Language {
+  // Frames for async functions and generators, `await`, async closures (#638).
+  pub coroutines: Bool,
+  // `Task`, `Channel` and `std.sync`, as the abstract operations of
+  // `shapes.TASK_OPERATIONS`. The target supplies the scheduler (#647).
+  pub tasks: Bool,
+  // Effects of trait object methods and of prelude callbacks (#639).
+  pub effect_rows: Bool,
+  // `Console.capture` and `Console.handle`, as the abstract operations
+  // `$console.capture` and `$console.handle` (#639).
+  pub console_handlers: Bool,
+  // `Cell` and the three `$cell` operations (#640).
+  pub cells: Bool,
+  // Operators of declared types, elementwise arrays, `**`, `Ord` order (#643).
+  pub operators: Bool,
+  // Associated, trait-qualified and generic calls, function values, `a?.b` (#643).
+  pub members: Bool,
+  // `parse`, `from`, `try_from` and `into` (#643).
+  pub conversions: Bool,
+  // `Display` and every format specifier (#643).
+  pub formatting: Bool,
+  // Prelude methods chosen by element type, range values, `in` (#643).
+  pub collections: Bool,
+  // Refinements, newtypes and field defaults (#643).
+  pub records: Bool,
+  // Integer matches without a wildcard (#643).
+  pub matching: Bool,
+  // `Never`, `panic`, `todo` and `unreachable` (#643).
+  pub diverging: Bool,
+  // A `@test` function is an ordinary function (#643).
+  pub test_functions: Bool,
+  // Static Json, Toml, Yaml and Csv codecs (#644).
+  pub codecs: Bool,
+}
+
+pub struct Native {
+  // `extern "C"` functions as `$c.` operations, which `Unsafe` grants.
+  pub c_calls: Bool,
+  // The trap of a failed `assert` renders its scalar operands from Slots.
+  pub slot_assertions: Bool,
+  // `main` starts its frame on the executor of the host provider.
+  pub executor_entry: Bool,
+  // Integers below 64 bits as Int, U64 as a prelude record, F16 and BF16. The
+  // Wasm targets have carriers of their own for every fixed width (#643).
+  pub numbers: Bool,
+}
+
+pub struct Host {
+  // Files, processes, environment, terminal, clock and random numbers.
+  pub services: Bool,
+  // Streams, which every async function may await.
+  pub streams: Bool,
+}
+
+pub struct Features { pub language: Language, pub native: Native, pub host: Host }
+
+fn language(on: Bool) -> Language {
+  Language {
+    coroutines: on, tasks: on, effect_rows: on, console_handlers: on, cells: on, operators: on, members: on,
+    conversions: on, formatting: on, collections: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
+  }
+}
+
+// Native user programs. The compiler itself (`compiler-bootstrap`) uses `none`.
+// The Native backend has no console handlers yet and refuses such a program.
+pub fn native() -> Features {
+  Features {
+    language: Language { console_handlers: false, ..language(true) },
+    native: Native { c_calls: true, slot_assertions: true, executor_entry: true, numbers: true },
+    host: Host { services: true, streams: true },
+  }
+}
+
+// Language features for a target without the C ABI and the host provider.
+pub fn portable(language: Language) -> Features {
+  Features {
+    language,
+    native: Native { c_calls: false, slot_assertions: false, executor_entry: false, numbers: false },
+    host: Host { services: false, streams: false },
+  }
+}
+
+pub fn none() -> Features { portable(language(false)) }
+
+// wasm-gc, wasip1 and wasip2. The follow-up issues above turn fields on here.
+pub fn wasm() -> Features {
+  portable(Language { cells: true, effect_rows: true, console_handlers: true, ..language(false) })
+}
+
+// The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
+// of main.shiki. The empty name selects nothing, and any other name that is
+// not a language feature gives None.
+pub fn named(names: Array[String]) -> Option[Language] {
+  let mut out = language(false)
+  for name in names {
+    out = match name {
+      "" => out,
+      "coroutines" => Language { coroutines: true, ..out },
+      "tasks" => Language { tasks: true, ..out },
+      "effect_rows" => Language { effect_rows: true, ..out },
+      "console_handlers" => Language { console_handlers: true, ..out },
+      "cells" => Language { cells: true, ..out },
+      "operators" => Language { operators: true, ..out },
+      "members" => Language { members: true, ..out },
+      "conversions" => Language { conversions: true, ..out },
+      "formatting" => Language { formatting: true, ..out },
+      "collections" => Language { collections: true, ..out },
+      "records" => Language { records: true, ..out },
+      "matching" => Language { matching: true, ..out },
+      "diverging" => Language { diverging: true, ..out },
+      "test_functions" => Language { test_functions: true, ..out },
+      "codecs" => Language { codecs: true, ..out },
+      _ => return None,
+    }
+  }
+  Some(out)
+}

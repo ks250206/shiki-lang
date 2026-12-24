@@ -285,10 +285,16 @@ fn generate_mode(
         lower.module.code.push_str(include_str!("inference.mjs"));
     }
     if lower.random {
-        lower.module.code.push_str(include_str!("random.mjs"));
+        lower
+            .module
+            .code
+            .push_str(super::strip_esm_export(include_str!("random.mjs")));
     }
     if lower.bytes || lower.host {
-        lower.module.code.push_str(include_str!("bytes.mjs"));
+        lower
+            .module
+            .code
+            .push_str(super::strip_esm_export(include_str!("bytes.mjs")));
     }
     if lower.host {
         lower.module.code.push_str(include_str!("host.mjs"));
@@ -323,16 +329,25 @@ fn generate_mode(
         ("\"Toml.", include_str!("formats.mjs")),
         ("\"Yaml.", include_str!("formats.mjs")),
         ("\"Yaml.", include_str!("yamlread.mjs")),
-        ("calendarOp(", include_str!("calendar.mjs")),
+        (
+            "calendarOp(",
+            super::strip_esm_export(include_str!("calendar.mjs")),
+        ),
         (
             "regexOp(",
             super::strip_esm_export(include_str!("regex.mjs")),
         ),
         ("serdeParseJson(", include_str!("serde.mjs")),
-        ("digestOp(", include_str!("digest.mjs")),
+        (
+            "digestOp(",
+            super::strip_esm_export(include_str!("digest.mjs")),
+        ),
         ("tensorFactor(", include_str!("linalg.mjs")),
         ("linearOp(", include_str!("linalg.mjs")),
-        ("compressOp(", include_str!("compress.mjs")),
+        (
+            "compressOp(",
+            super::strip_esm_export(include_str!("compress.mjs")),
+        ),
     ] {
         if lower.module.code.contains(call) && !lower.module.code.contains(file) {
             lower.module.code.push_str(file);
@@ -357,7 +372,10 @@ fn generate_mode(
         .iter()
         .any(|s| s.name.text.starts_with("std::exact::"))
     {
-        lower.module.code.push_str(include_str!("exact.mjs"));
+        lower
+            .module
+            .code
+            .push_str(super::strip_esm_export(include_str!("exact.mjs")));
     }
     // std.crypto on node:crypto (ADR 0187), for the calls that were kept.
     if lower.module.code.contains("cryptoOp(") {

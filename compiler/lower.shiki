@@ -8,11 +8,13 @@ import lexer
 import cfg
 import cfg.{State, Binding}
 import hir
+import features
 import shapes
 import mono
 import types
 import tensor
 import units
+import compute_std
 import comptime
 import resolve
 import resolve.{Problem}
@@ -106,7 +108,7 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   }
   // Refinement constructors assign one synthetic span to the parameter,
   // checked record and Result arms. Use the signature for the outer nodes.
-  if cx.p.table.library || cx.p.table.native_user {
+  if cx.p.table.library || cx.p.table.language.records {
     let f = cx.p.functions[cx.source]
     if f.name.ends_with("@try_from") && at.start == f.decl.start && at.end == f.decl.end {
       match cx.arena[id].kind {
@@ -213,7 +215,7 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
   let mut s = initial
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
-    let (id, err) = s.cleanups[i]
+    let (id, err, _) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
     if fault || !err {
       let (next, _) = expr(cx, s, id)?
@@ -230,8 +232,7 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
   let mut s = initial
   let mut want: Option[Int] = None
   if !s.cleanups.is_empty() {
-    let mut snapshot: Array[Int] = []
-    for i in cfg.carried(s) { snapshot = snapshot.push(s.locals[i].value) }
+    let snapshot = cfg.visible(s)
     for (active, values, handler) in s.handlers {
       if active == s.cleanups && values == snapshot { want = Some(handler) }
     }
@@ -492,6 +493,17 @@ fn converted(cx: Context, initial: State, id: Int, c: Array[Int], format: Bool) 
   prelude_apply(cx, s, at, "quantity_format", [types.Ty.TyF64, types.Ty.TyString, types.Ty.TyInt], [value, symbol, digits], types.Ty.TyString)
 }
 
+// The evaluator's method `abs` is hypot, which rounds differently from
+// `complex_abs`, the one of Native and of the interpreter's Core VM.
+fn complex_length(cx: Context, s: State, at: ir.Span, z: Int) -> Out {
+  if !cx.p.table.fixed {
+    return prelude_apply(cx, s, at, "complex_abs", [units.complex(types.Ty.TyF64)], [z], types.Ty.TyF64)
+  }
+  let (s, re) = emit(cx, s, at, Ty.F64, Op.Field(z, 0))?
+  let (s, im) = emit(cx, s, at, Ty.F64, Op.Field(z, 1))?
+  emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.hypot", [re, im]))
+}
+
 fn complex_quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: String, source: Ty, vs: Array[Int]) -> Out {
   let complex = units.complex(types.Ty.TyF64)
   match name {
@@ -503,7 +515,7 @@ fn complex_quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: Stri
   let (s, z) = plain_complex(cx, s, at, source, vs[0])?
   match name {
     "abs" => {
-      let (s, x) = prelude_apply(cx, s, at, "complex_abs", [complex], [z], types.Ty.TyF64)?
+      let (s, x) = complex_length(cx, s, at, z)?
       with_unit(cx, s, at, t, x)
     },
     "arg" => prelude_apply(cx, s, at, "complex_arg", [complex], [z], types.Ty.TyF64),
@@ -704,6 +716,11 @@ fn assign_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, old: Int
 
 fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: Int) -> Out {
   if types.exact_operator(operand, "-") || operand == types.Ty.TyNamed("std.exact.BigFloat", []) {
+    if cx.p.table.fixed {
+      let (s, text) = cfg.emit(s, at, Ty.String, Op.Field(value, 0))
+      let (s, v) = prelude_apply(cx, s, at, "exact_neg", [types.Ty.TyString], [text], types.Ty.TyString)?
+      return emit(cx, s, at, t, Op.Record([(0, v)]))
+    }
     return exact_call(cx, s, at, operand, "neg", [value], operand)
   }
   if unit_kind(cx, t) != "" {
@@ -765,7 +782,7 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
       }
       return emit(cx, state, at, Ty.Bool, Op.Not(eq))
     }
-    if cx.p.table.native_user && ["<", ">", "<=", ">="].contains(op) && unordered(receiver) {
+    if cx.p.table.language.operators && ["<", ">", "<=", ">="].contains(op) && unordered(receiver) {
       return tuple_order(cx, s, at, op, types.parts(receiver), vs)
     }
     if ["<", ">", "<=", ">="].contains(op) {
@@ -802,10 +819,22 @@ fn lower_assert(cx: Context, initial: State, id: Int) -> Result[State, Problem] 
   }
   // Native Slots can report scalar comparisons directly (operation 31).
   // Only aggregate comparisons need the hidden assertion_message helper.
-  if cx.p.table.native_user && (op == "" || [types.Ty.TyInt, types.Ty.TyUnit, types.Ty.TyBool, types.Ty.TyF64].contains(inferred(cx, c[0])?)) {
+  if cx.p.table.native.slot_assertions && (op == "" || [types.Ty.TyInt, types.Ty.TyUnit, types.Ty.TyBool, types.Ty.TyF64].contains(inferred(cx, c[0])?)) {
     return contract(cx, initial, id, "assertion failed")
   }
   assertion(cx, initial, id, op)
+}
+
+// The module that formats the operands of a failed assertion: the slice
+// `portable` adds, or the full prelude when a Wasm program loads it.
+fn assertion_owner(cx: Context) -> Option[String] {
+  let owners = if cx.p.table.fixed { [hir.PRELUDE, "<prelude>"] } else { [hir.PRELUDE] }
+  for owner in owners {
+    if cx.p.by_name.contains_key(owner + ".assertion_message") {
+      return Some(owner)
+    }
+  }
+  None
 }
 
 // Portable assertions retain both comparison operands across the branch.
@@ -847,7 +876,7 @@ fn assertion(cx: Context, initial: State, id: Int, op: String) -> Result[State, 
   } else {
     let (start, symbol) = cfg.emit(failure, at, Ty.String, Op.Text(op))
     let args = [types.Ty.TyString, inferred(cx, c[0])?, inferred(cx, c[1])?]
-    let prefix = if cx.p.table.native_user { "<prelude>" } else { hir.PRELUDE }
+    let prefix = if cx.p.table.native.slot_assertions { "<prelude>" } else { assertion_owner(cx).unwrap_or(hir.PRELUDE) }
     let source = cx.p.by_name.get(prefix + ".assertion_message").unwrap_or(-1)
     if source < 0 {
       return Err(hir.reject(at, "prelude assertion_message"))
@@ -941,7 +970,7 @@ fn check_clauses(cx: Context, initial: State, k: Clauses) -> Result[State, Probl
 
 fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
   let tag = variant(cx, ty, "Err")
-  if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool)) { c.1 }) {
+  if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool, Int)) { c.1 }) {
     return unwind(cx, initial, depth, false)
   }
   let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
@@ -949,7 +978,7 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int,
   let mut s = start
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
-    let (id, err) = s.cleanups[i]
+    let (id, err, _) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
     if err {
       let extent = site(cx, id)
@@ -988,9 +1017,17 @@ fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, 
   Ok(cfg.finish(next, at, Exit.Jump(ir.Edge { target: next.ret, args: [value] })))
 }
 
+fn trap_if(cx: Context, s: State, at: ir.Span, bad: Int, code: String, message: String) -> Result[State, Problem] {
+  let fail = s.blocks.len()
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(bad, cfg.plain(fail), cfg.plain(fail + 1)))
+  let failed = protect(cx, State { current: fail, ..s }, at)?
+  Ok(State { current: fail + 1, locals: s.locals, cleanups: s.cleanups, ..cfg.finish(failed, at, Exit.Trap(code, message)) })
+}
+
 // Native code keeps the bits of a U64 in an Int. Whatever depends on the
-// sign of the Int must be selected from the source type.
-fn unsigned(cx: Context, t: types.Ty) -> Bool { !cx.p.table.library && !cx.p.table.native_user && t == types.Ty.TyFixed("U64") }
+// sign of the Int must be selected from the source type. The other targets
+// flip the sign bit, so that the order of the Ints is that of the numbers.
+fn unsigned(cx: Context, t: types.Ty) -> Bool { !cx.p.table.fixed && !cx.p.table.native.numbers && t == types.Ty.TyFixed("U64") }
 
 // The source types which one value of `t` directly contains. A trait object
 // contains any type which the program converts to it.
@@ -1020,7 +1057,7 @@ fn unsigned_within(cx: Context, t: types.Ty) -> Bool { unsigned_in(cx, t, [], []
 // checked, so only the arguments are new. Its instances have no end.
 fn unsigned_in(cx: Context, t: types.Ty, seen: Array[types.Ty], path: Array[String]) -> (Bool, Array[types.Ty]) {
   // A native program holds a U64 in a record, which renders and compares itself.
-  if cx.p.table.native_user {
+  if cx.p.table.native.numbers {
     return (false, seen)
   }
   match t {
@@ -1082,9 +1119,6 @@ fn unsigned_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int
   }
 }
 
-// Comparisons use the order-preserving carriers directly, including
-// structural comparison of the high-first wide tuple. Compound assignments
-// must apply the same checks and rounding as ordinary binary expressions.
 fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int, source: types.Ty) -> Out {
   if types.exact_operator(source, op) {
     let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "compare" }
@@ -1111,13 +1145,21 @@ fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b
     if t == Ty.F64 {
       return emit(cx, s, at, t, Op.Intrinsic("f64.pow", [a, b]))
     }
-    if t == Ty.Int && cx.p.table.native_user {
+    if t == Ty.Int && (cx.p.table.language.operators || cx.p.table.wasm) {
       return if has_basic(cx) { prelude_apply(cx, s, at, "int_pow", [source, source], [a, b], source) } else { Err(hir.reject(at, op)) }
     }
   }
-  if (cx.p.table.library || source == types.Ty.TyNarrow("F32")) && t != Ty.Bool {
+  if (cx.p.table.fixed || source == types.Ty.TyNarrow("F32")) && t != Ty.Bool {
     match source {
-      types.Ty.TyFixed(w) if w != "I64" => return emit(cx, s, at, t, Op.Intrinsic("component." + w + "." + op, [a, b])),
+      types.Ty.TyFixed(w) if w != "I64" => {
+        let mut s = s
+        if !cx.p.table.library && (op == "/" || op == "%") {
+          let (next, zero) = library_number(cx, s, at, w, "0")?
+          let (next, eq) = emit(cx, next, at, Ty.Bool, if w.ends_with("128") { Op.Intrinsic("value.eq", [b, zero]) } else { Op.Compare("eq", b, zero) })?
+          s = trap_if(cx, next, at, eq, "SHK-R002", "division by zero")?
+        }
+        return emit(cx, s, at, t, Op.Intrinsic("component." + w + "." + op, [a, b]))
+      },
       types.Ty.TyNarrow(w) => {
         let (next, value) = binary(cx, s, at, Ty.F64, op, a, b)?
         return emit(cx, next, at, t, Op.Intrinsic("f64.to_" + w.to_lower(), [value]))
@@ -1133,14 +1175,14 @@ fn has_basic(cx: Context) -> Bool { cx.p.by_name.contains_key("<prelude>.order_o
 // The width of a type that an Int carries in a native program (#657).
 fn carried_width(cx: Context, t: types.Ty) -> Option[String] {
   match t {
-    types.Ty.TyFixed(w) if cx.p.table.native_user && shapes.limits(w).is_some() => Some(w),
+    types.Ty.TyFixed(w) if cx.p.table.native.numbers && shapes.limits(w).is_some() => Some(w),
     _ => None,
   }
 }
 
 // A U64 of a native program is the record WgU64 of basic.shiki. A place of
 // that type has no source type, only the name of the record.
-fn is_u64(cx: Context, t: types.Ty) -> Bool { cx.p.table.native_user && (t == types.Ty.TyFixed("U64") || t == types.Ty.TyNamed(shapes.U64, [])) }
+fn is_u64(cx: Context, t: types.Ty) -> Bool { cx.p.table.native.numbers && (t == types.Ty.TyFixed("U64") || t == types.Ty.TyNamed(shapes.U64, [])) }
 
 fn u64_literal(cx: Context, s: State, at: ir.Span, text: String) -> Out {
   let bits = ir.unsigned(text).ok().ok_or(hir.reject(at, "integer literal"))?
@@ -1583,12 +1625,12 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Ok(State { locals, ..s })
     },
     Statement.Defer(_) if suspends_in(cx, s, id) => Err(coro_reject(at, "await in a cleanup")),
-    Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
+    Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err, s.locals.len())), ..s }),
     Statement.Yield => match cx.co {
       Some(co) => yield_point(cx, co, s, id, c[0]),
       None => Err(hir.reject(at, "statement")),
     },
-    Statement.Assert if cx.p.table.native_user || cx.p.g.modules.iter().any(fn(m: resolve.Module) { m.path == hir.PRELUDE }) => lower_assert(cx, s, c[0]),
+    Statement.Assert if cx.p.table.native.slot_assertions || assertion_owner(cx).is_some() => lower_assert(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, _) = expr(cx, s, c[0])?
@@ -1601,7 +1643,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
 // A cleanup runs while its frame unwinds or is cancelled. It can close a
 // channel or store an atomic, but it cannot wait.
 fn suspends_in(cx: Context, s: State, root: Int) -> Bool {
-  if !cx.p.table.native_user {
+  if !cx.p.table.language.coroutines {
     return false
   }
   for n in async_sm.nodes(cx.arena, root) {
@@ -1768,7 +1810,7 @@ fn latch(s: State, i: Int) -> State {
   }
   let mut loops = s.loops
   loops[i] = cfg.LoopFrame { header: s.blocks.len(), ..f }
-  cfg.join(State { loops, ..s }, s.blocks[f.done].span, None, f.carried)
+  cfg.join(State { loops, ..s }, f.at, None, f.carried)
 }
 
 // String cursors are byte offsets. Every Shiki String is valid UTF-8, so
@@ -1846,7 +1888,7 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.
   let cases = [ir.SwitchCase { variant: 0, edge: cfg.edge(s, done, [], ids) }, ir.SwitchCase { variant: 1, edge: cfg.plain(run) }]
   let s = cfg.finish(s, at, Exit.Switch(opt, cases, None))
   let payload = s.blocks[run].params[0].id
-  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label, header: -1, done, carried: ids }
+  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label: spec.label, header: -1, done, carried: ids }
   let k = s.loops.len()
   let ty = mono.close(cx.p, item, at)?
   let (state, x) = cfg.emit(State { current: run, loops: s.loops.push(frame), ..s }, at, ty, Op.Field(payload, 0))
@@ -2215,7 +2257,7 @@ fn traversable(cx: Context, id: Int) -> Bool {
   }
   let n = match cx.arena[id].kind {
     // Ranges are values only where the range prelude is (see `raw_expr`).
-    Syntax.Expr(ExprKind.Binary(op)) if op == "..<" || op == "..=" => return (cx.p.table.native_user || cx.p.g.modules[cx.file].path == "std.octets") && typed(cx, c[0], types.Ty.TyInt) && typed(cx, c[1], types.Ty.TyInt),
+    Syntax.Expr(ExprKind.Binary(op)) if op == "..<" || op == "..=" => return (cx.p.table.language.collections || cx.p.table.wasm || cx.p.g.modules[cx.file].path == "std.octets") && typed(cx, c[0], types.Ty.TyInt) && typed(cx, c[1], types.Ty.TyInt),
     Syntax.Expr(ExprKind.Method(n)) => n,
     _ => return false,
   }
@@ -2976,7 +3018,7 @@ fn counted(s: State, at: ir.Span, wide: Bool, counter: Int) -> (State, Int) {
 
 // The prelude function for a range whose items no Int carries, or "".
 fn stepped(cx: Context, bounds: Array[Int]) -> String {
-  if !cx.p.table.native_user {
+  if !cx.p.table.language.collections {
     return ""
   }
   match inferred(cx, bounds[0]) {
@@ -3056,7 +3098,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       types.Ty.TySet(_) => prelude_apply(cx, s, extent, "set_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TyDeque(_) => prelude_apply(cx, s, extent, "deque_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TyEnumSet(_) => prelude_apply(cx, s, extent, "enumset_items", [input], [seq], types.Ty.TyArray(item))?,
-      types.Ty.TyHeap(_) => prelude_apply(cx, s, extent, "binaryheap_for_items", [input], [seq], types.Ty.TyArray(item))?,
+      types.Ty.TyHeap(_) => prelude_apply(cx, s, extent, heap_method(cx, "for_items"), [input], [seq], types.Ty.TyArray(item))?,
       _ => (s, seq),
     }
     let item = mono.close(cx.p, item, extent)?
@@ -3230,6 +3272,28 @@ fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
   None
 }
 
+// `Options { tol: 1e-4, .. }`: the declared defaults of the other fields.
+fn defaulted(cx: Context, start: State, at: ir.Span, t: types.Ty, given: Array[String], values: Array[Int]) -> Result[(State, Array[String], Array[Int]), Problem] {
+  let mut s = start
+  let mut names = given
+  let mut vs = values
+  for md in cx.p.g.modules {
+    for r in md.program.structs {
+      if (match t { types.Ty.TyNamed(q, _) => md.prefix + r.name.text != q, _ => true }) { continue }
+      for f in r.fields {
+        if given.contains(f.name.text) { continue }
+        let id = f.default_value.ok_or(hir.reject(at, "default field " + f.name.text))?
+        let (next, v) = expr(Context { arena: md.program.arena, file: md.file, ..cx }, s, id)?
+        s = next
+        names = names.push(f.name.text)
+        vs = vs.push(v)
+      }
+      return Ok((s, names, vs))
+    }
+  }
+  Err(hir.reject(at, "default fields"))
+}
+
 fn field_index(cx: Context, ty: Ty, name: String, at: ir.Span) -> Result[Int, Problem] {
   if let Ty.Adt(index, _) = ty {
     if let ir.Shape.Record(fs) = cx.p.table.items[index].shape {
@@ -3241,6 +3305,84 @@ fn field_index(cx: Context, ty: Ty, name: String, at: ir.Span) -> Result[Int, Pr
     }
   }
   Err(hir.reject(at, "field " + name))
+}
+
+// `U8.from(x)` and `U8.try_from(x)` between the scalar types of ADR 0104,
+// with the source type `t` and the type `result` of the call.
+fn wasm_converted(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty, result: types.Ty) -> Option[Out] {
+  let (target, fallible) = match result { types.Ty.TyResult(inner, _) => (inner, true), _ => (result, false) }
+  let name = match (t, target) {
+    (types.Ty.TyChar, types.Ty.TyString) => return Some(emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))),
+    // An F16 or BF16 is kept as the F64 it stands for, and an F32 holds each
+    // of their values.
+    (types.Ty.TyNarrow("F32"), types.Ty.TyF64) => return Some(emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [value]))),
+    (types.Ty.TyNarrow(_), types.Ty.TyF64) => return Some(Ok((s, value))),
+    (types.Ty.TyNarrow("F16" | "BF16"), types.Ty.TyNarrow("F32")) => return Some(emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [value]))),
+    (types.Ty.TyFixed(w), types.Ty.TyF64) => return Some(prelude_apply(cx, s, at, w.to_lower() + "_to_f64", [t], [value], target)),
+    (types.Ty.TyInt, types.Ty.TyFixed(v)) => "int_to_" + v.to_lower(),
+    (types.Ty.TyFixed(w), types.Ty.TyInt) => w.to_lower() + "_to_int",
+    (types.Ty.TyFixed(w), types.Ty.TyFixed(v)) => w.to_lower() + "_to_" + v.to_lower(),
+    _ => return None,
+  }
+  Some(conversion(cx, s, at, name, value, t, target, fallible))
+}
+
+fn conversion(cx: Context, s: State, at: ir.Span, name: String, value: Int, t: types.Ty, target: types.Ty, fallible: Bool) -> Out {
+  let option = types.Ty.TyOption(target)
+  let (s, made) = prelude_apply(cx, s, at, name, [t], [value], option)?
+  if !fallible {
+    return prelude_apply(cx, s, at, "converted", [option], [made], target)
+  }
+  let (s, shown) = wasm_text(cx, s, at, value, t)?
+  let (s, head) = cfg.emit(s, at, Ty.String, Op.Text(types.show(target)))
+  let str = types.Ty.TyString
+  prelude_apply(cx, s, at, "converted_checked", [option, str, str], [made, shown, head], types.Ty.TyResult(target, str))
+}
+
+// An iterator whose length is known without running code of the program: a
+// range or the items of an array, and a part of them.
+fn wasm_counted(cx: Context, id: Int) -> Bool {
+  let e = cx.arena[id]
+  match e.kind {
+    Syntax.Expr(ExprKind.Binary(op)) => op == "..<" || op == "..=",
+    Syntax.Expr(ExprKind.Method(n)) => match n.text {
+      "take" | "skip" | "rev" | "enumerate" => wasm_counted(cx, e.children[0]),
+      "iter" => match inferred(cx, e.children[0]) { Ok(types.Ty.TyArray(_)) => true, _ => false },
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
+// The Wasm prelude function of a method that depends on the item type.
+fn typed_method(cx: Context, c: Array[Int], member: String) -> Result[String, Problem] {
+  match inferred(cx, c[0])? {
+    types.Ty.TyIter(item) if member == "sum" || member == "product" => Ok("iter_" + member + "_" + match item {
+      types.Ty.TyInt => "whole",
+      types.Ty.TyFixed(w) | types.Ty.TyNarrow(w) => w.to_lower(),
+      _ => types.show(item).to_lower(),
+    }),
+    types.Ty.TyArray(item) if member == "join" && item != types.Ty.TyString => Ok("array_join_text"),
+    types.Ty.TyIter(types.Ty.TyString) if member == "collect_string" => Ok("iter_collect_string_text"),
+    types.Ty.TyArray(item) if member == "unique" || member == "unique_by_key" || member == "is_permutation_of" => {
+      let key = if member == "unique_by_key" { match inferred(cx, c[1])? { types.Ty.TyFn(_, k, _) => k, _ => item } } else { item }
+      let suffix = if !holds_float(key) { "" } else if key != types.Ty.TyF64 { "_scan" } else if member == "is_permutation_of" { "" } else { "_float" }
+      Ok("array_" + member + suffix)
+    },
+    _ => Ok(""),
+  }
+}
+
+// Whether `==` and the order may disagree on a value of type `t`.
+fn holds_float(t: types.Ty) -> Bool {
+  match t {
+    types.Ty.TyF64 | types.Ty.TyNarrow(_) => true,
+    types.Ty.TyInt | types.Ty.TyBool | types.Ty.TyChar | types.Ty.TyString | types.Ty.TyUnit | types.Ty.TyFixed(_) => false,
+    types.Ty.TyNamed(q, args) if q == types.TUPLE => args.iter().any(fn(a: types.Ty) { holds_float(a) }),
+    types.Ty.TyArray(x) | types.Ty.TyOption(x) => holds_float(x),
+    // The fields of a declared type are not read: take the safe variant.
+    _ => true,
+  }
 }
 
 // The `from` or `try_from` that converts `given` to `wanted`. Compare the
@@ -3466,7 +3608,7 @@ fn trait_receiver(cx: Context, c: Array[Int]) -> String {
     }
     return match inferred(cx, c[1]) {
       Ok(types.Ty.TyDyn(_)) => q,
-      Ok(t) => if cx.p.table.native_user && cx.p.methods.iter().any(fn(m: hir.Method) { m.interface == q && (m.owner == infer.trait_owner(t) || m.owner == "") }) { q } else { "" },
+      Ok(t) => if cx.p.table.language.members && cx.p.methods.iter().any(fn(m: hir.Method) { m.interface == q && (m.owner == infer.trait_owner(t) || m.owner == "") }) { q } else { "" },
       _ => "",
     }
   }
@@ -3572,7 +3714,7 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
         return Err(hir.reject(at, "dynamic method with a local parameter"))
       }
       let (next, first) = declarations(cx, s, tr, at)?
-      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(slots[j].effect_row), at)?))
+      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(cx.p.g, cx.p.owners[tr][j].1, slots[j].effect_row), at)?))
     }
     return Err(hir.reject(at, "dynamic method"))
   }
@@ -3613,8 +3755,8 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let file = p.g.modules[home].file
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
-  let row = resolve.row_of(proto.effect_row)
-  if !p.table.native_user && !row.labels.is_empty() || row.tail != None || proto.asynchronous {
+  let row = resolve.row_of(p.g, home, proto.effect_row)
+  if !p.table.language.effect_rows && !row.labels.is_empty() || row.tail != None || proto.asynchronous {
     return Err(hir.reject(at, "method effects"))
   }
   let mut params: Array[ir.Param] = []
@@ -3733,7 +3875,7 @@ fn derived_impl(p: hir.Package, t: types.Ty) -> Option[Bool] {
 fn handwritten_order(p: hir.Package, t: types.Ty) -> Bool { derived_impl(p, t) == Some(false) }
 
 // JavaScript generated from Core, whose values have no declaration order.
-fn unordered_values(p: hir.Package) -> Bool { !p.table.bootstrap && !p.table.native_user && !p.table.queues }
+fn unordered_values(p: hir.Package) -> Bool { !p.table.bootstrap && !p.table.language.operators && !p.table.wasm }
 
 fn structural_order(p: hir.Package, t: types.Ty) -> Bool {
   let names = unordered_values(p)
@@ -3804,7 +3946,7 @@ fn structural_cmp(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int
     let (s, vs) = biased(s, at, vs)
     return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
   }
-  if !cx.p.table.library && unsigned_within(cx, t) {
+  if !cx.p.table.fixed && unsigned_within(cx, t) {
     return Err(hir.reject(at, "order of a value which holds U64"))
   }
   emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
@@ -3993,14 +4135,21 @@ fn number_read(cx: Context, s: State, id: Int, inner: types.Ty, parse: Bool, val
   Ok(Some(prelude_apply(cx, s, at, if parse { "number_parse" } else { "number_try_from" }, [option, types.Ty.TyString, types.Ty.TyString], [found, text, label], result)?))
 }
 
+// The heaps of the Wasm prelude also order items without a key.
+fn heap_method(cx: Context, member: String) -> String { (if cx.p.table.fixed { "orderheap_" } else { "binaryheap_" }) + member }
+
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
-  // The `u64_` functions take the record of a native program. Elsewhere a U64
-  // is an Int.
-  if !cx.p.table.native_user && t == types.Ty.TyFixed("U64") {
+  // The `u64_` functions take the record of a native program, and an Int in the
+  // prelude of a Wasm program. A library has a U64 as an Int, but no functions.
+  if !cx.p.table.native.numbers && !cx.p.table.wasm && t == types.Ty.TyFixed("U64") {
     return false
   }
-  let name = "<prelude>." + prelude_method(t, member)
+  let name = "<prelude>." + wasm_method(cx, t, member)
   cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && (cx.p.g.functions.contains_key(name) || cx.p.g.functions.contains_key(name + "_checked"))
+}
+
+fn wasm_method(cx: Context, t: types.Ty, member: String) -> String {
+  match t { types.Ty.TyHeap(_) => heap_method(cx, member), _ => prelude_method(t, member) }
 }
 
 fn prelude_call(cx: Context, s: State, id: Int, children: Array[Int], name: String, vs: Array[Int]) -> Out {
@@ -4046,7 +4195,7 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
       }
     }
   }
-  if !cx.p.table.native_user {
+  if !cx.p.table.language.collections {
     return Ok(None)
   }
   if member == "to_u64" && t != types.Ty.TyFixed("U64") {
@@ -4236,157 +4385,6 @@ pub const FORMAT_PRELUDE: String = r"""
     let right = if b < 0 { Int.MIN + (Int.MAX - (b - Int.MIN)) } else { b }
     if left < right { -1 } else if left > right { 1 } else { 0 }
   }
-
-  // Natural numbers with nine decimal digits in each item, lowest first.
-  fn format_times(xs: Array[Int], by: Int) -> Array[Int] {
-    let mut out: Array[Int] = []
-    let mut carry = 0
-    for x in xs {
-      let n = x * by + carry
-      out = out.push(n % 1000000000)
-      carry = n / 1000000000
-    }
-    if carry > 0 { out.push(carry) } else { out }
-  }
-
-  // The remainder of the division follows the quotient.
-  fn format_over(xs: Array[Int], by: Int) -> Array[Int] {
-    let mut out = xs
-    let mut rest = 0
-    let mut i = xs.len() - 1
-    while i >= 0 {
-      let n = rest * 1000000000 + xs[i]
-      out[i] = n / by
-      rest = n % by
-      i -= 1
-    }
-    out.push(rest)
-  }
-
-  // Round the exact binary value to `digits` places, ties to even, as the
-  // hosts with a formatter of their own do. WASI has none.
-  pub fn format_fixed(x: F64, digits: Int) -> String {
-    if x.is_nan() { return "NaN" }
-    let bits = intrinsic_f64_bits(x)
-    let sign = if bits < 0 { "-" } else { "" }
-    if !x.is_finite() { return sign + "inf" }
-    let size = if bits < 0 { bits - Int.MIN } else { bits }
-    let biased = size / 4503599627370496
-    let mantissa = size % 4503599627370496 + (if biased > 0 { 4503599627370496 } else { 0 })
-    let mut power = (if biased > 0 { biased } else { 1 }) - 1075
-    let mut xs = [mantissa % 1000000000, mantissa / 1000000000]
-    for i in 0..<digits { xs = format_times(xs, 10) }
-    while power > 0 {
-      let step = if power > 29 { 29 } else { power }
-      xs = format_times(xs, intrinsic_int_shl(1, step))
-      power -= step
-    }
-    let mut below = false
-    while power < 0 {
-      let step = if power < -30 { 29 } else if power < -1 { -1 - power } else { 1 }
-      let parts = format_over(xs, intrinsic_int_shl(1, step))
-      let n = parts.len() - 1
-      let rest = parts[n]
-      xs = []
-      for i in 0..<n { xs = xs.push(parts[i]) }
-      power += step
-      if power < 0 {
-        below = below || rest > 0
-      } else if rest > 0 && (below || xs[0] % 2 == 1) {
-        let mut i = 0
-        while i < n && xs[i] == 999999999 {
-          xs[i] = 0
-          i += 1
-        }
-        if i < n { xs[i] = xs[i] + 1 } else { xs = xs.push(1) }
-      }
-    }
-    let mut text = ""
-    for part in xs { text = format_zero(intrinsic_value_text(part), 9) + text }
-    text = format_zero(text, digits + 1)
-    let end = text.byte_len()
-    let mut start = 0
-    while start < end - digits - 1 && intrinsic_str_byte(text, start) == 48 { start += 1 }
-    let whole = intrinsic_str_bytes(text, start, end - digits)
-    if digits == 0 { return sign + whole }
-    sign + whole + "." + intrinsic_str_bytes(text, end - digits, end)
-  }
-
-  // `scale * 2^shift` times 5^-shift for a negative shift: every decimal
-  // digit of the value without its point.
-  fn format_exact(scale: Int, shift: Int) -> String {
-    let mut xs = [scale % 1000000000, scale / 1000000000]
-    let mut left = if shift < 0 { -shift } else { shift }
-    while left > 0 {
-      let step = if left > 12 { 12 } else { left }
-      let mut by = 1
-      for _ in 0..<step { by = by * (if shift < 0 { 5 } else { 2 }) }
-      xs = format_times(xs, by)
-      left -= step
-    }
-    let mut text = ""
-    for x in xs { text = format_zero(intrinsic_value_text(x), 9) + text }
-    text
-  }
-
-  // Whether every digit from `at` on is zero.
-  fn format_zeros(s: String, at: Int) -> Bool {
-    for i in at..<s.byte_len() { if intrinsic_str_byte(s, i) != 48 { return false } }
-    true
-  }
-
-  // The shortest decimal that reads back as `x`, and of those the closest,
-  // without an exponent: `value.text` of the hosts with a formatter of their
-  // own. WASI's stops after 16 digits. The decimals that read back as `x` lie
-  // between the middles of `x` and its neighbours, which count when the
-  // mantissa is even.
-  pub fn format_shortest(x: F64) -> String {
-    if x.is_nan() { return "NaN" }
-    let bits = intrinsic_f64_bits(x)
-    let sign = if bits < 0 { "-" } else { "" }
-    if !x.is_finite() { return sign + "inf" }
-    let size = if bits < 0 { bits - Int.MIN } else { bits }
-    if size == 0 { return sign + "0" }
-    let biased = size / 4503599627370496
-    let fraction = size % 4503599627370496
-    let mantissa = fraction + (if biased > 0 { 4503599627370496 } else { 0 })
-    let shift = (if biased > 0 { biased } else { 1 }) - 1077
-    let exact = format_exact(4 * mantissa, shift)
-    let high = format_exact(4 * mantissa + 2, shift)
-    let low = format_exact(4 * mantissa - (if fraction == 0 && biased > 1 { 1 } else { 2 }), shift)
-    // The same scale, so the same length after padding.
-    let end = high.byte_len()
-    let exact = format_zero(exact, end)
-    let low = format_zero(low, end)
-    let even = mantissa % 2 == 0
-    let mut i = 0
-    while intrinsic_str_byte(high, i) == 48 { i += 1 }
-    let mut a = 0
-    let mut v = 0
-    let mut b = 0
-    let mut digits = 0
-    while digits == 0 {
-      a = a * 10 + intrinsic_str_byte(low, i) - 48
-      v = v * 10 + intrinsic_str_byte(exact, i) - 48
-      b = b * 10 + intrinsic_str_byte(high, i) - 48
-      i += 1
-      let down = v > a || v == a && even && format_zeros(low, i)
-      let up = v + 1 < b || v + 1 == b && (even || !format_zeros(high, i))
-      let closer = i < end && intrinsic_str_byte(exact, i) >= 53
-      if up && (!down || closer) { digits = v + 1 } else if down { digits = v }
-    }
-    // `places` digits follow the point, or `-places` zeros the number.
-    let mut places = i - end - (if shift < 0 { shift } else { 0 })
-    while digits % 10 == 0 {
-      digits = digits / 10
-      places -= 1
-    }
-    let text = intrinsic_value_text(digits)
-    if places <= 0 { return sign + text + format_zero("", -places) }
-    let text = format_zero(text, places + 1)
-    let point = text.byte_len() - places
-    sign + intrinsic_str_bytes(text, 0, point) + "." + intrinsic_str_bytes(text, point, point + places)
-  }
   """
 
 // ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
@@ -4444,21 +4442,224 @@ fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
   emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [bits]))
 }
 
-fn fixed_text(cx: Context, s: State, at: ir.Span, vs: Array[Int]) -> Out {
-  if !cx.p.table.soft_fixed {
-    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", vs))
+// The carriers of U64, I128, U128, F16, BF16 and quantities on Wasm do not
+// show their type or unit, so the text of a value that holds one is built here from the source
+// types.
+fn coded(cx: Context, t: types.Ty) -> Bool { cx.p.table.fixed && coded_in(cx, t, []) }
+
+// `path` holds the declarations around `t`, as in `unsigned_in`.
+fn coded_in(cx: Context, t: types.Ty, path: Array[String]) -> Bool {
+  match t {
+    types.Ty.TyFixed(w) => w == "U64" || w.ends_with("128"),
+    types.Ty.TyNarrow(w) => w != "F32",
+    types.Ty.TyFn(_, _, _) | types.Ty.TyIter(_) => false,
+    // The carrier of a tensor names its element type.
+    types.Ty.TyNamed("Tensor", _) => false,
+    types.Ty.TyNamed("Quantity", _) if units.dim(t) != "" => true,
+    types.Ty.TyNamed("Complex", args) => args != [types.Ty.TyF64],
+    types.Ty.TyNamed(q, args) if q != types.TUPLE => {
+      if args.iter().any(fn(a: types.Ty) { coded_in(cx, a, path) }) {
+        return true
+      }
+      if path.contains(q) {
+        return false
+      }
+      let path = path.push(q)
+      let fields = variants_of(cx, q, args)
+      fields.iter().any(fn(f: (String, Array[(String, types.Ty)])) { f.1.iter().any(fn(x: (String, types.Ty)) { coded_in(cx, x.1, path) }) })
+    },
+    _ => types.parts(t).iter().any(fn(a: types.Ty) { coded_in(cx, a, path) }),
   }
-  if !cx.p.by_name.contains_key("<prelude>.format_fixed") {
-    return Err(hir.reject(at, "method to_fixed"))
-  }
-  prelude_apply(cx, s, at, "format_fixed", [types.Ty.TyF64, types.Ty.TyInt], vs, types.Ty.TyString)
 }
 
-fn shortest_text(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty) -> Out {
-  if t == types.Ty.TyF64 && cx.p.table.soft_fixed {
-    return prelude_apply(cx, s, at, "format_shortest", [t], [value], types.Ty.TyString)
+// The variants of an enum, or one nameless variant of a struct, with their
+// field names and source types.
+fn variants_of(cx: Context, q: String, args: Array[types.Ty]) -> Array[(String, Array[(String, types.Ty)])] {
+  if let Some(r) = cx.p.g.records.get(q) {
+    return [("", r.fields.iter().map(fn(f: resolve.FieldInfo) { (f.name, types.substitute(f.ty, r.generics, args)) }).collect())]
   }
-  value_text(cx, s, at, t, value)
+  match cx.p.g.enums.get(q) {
+    Some(e) => e.tags.iter().map(fn(tag: String) {
+      let fs = cx.p.g.variants.get(q + "." + tag).unwrap().fields
+      (tag, fs.iter().map(fn(t: types.Ty) { ("", types.substitute(t, e.generics, args)) }).collect())
+    }).collect(),
+    None => [],
+  }
+}
+
+fn wasm_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -> Out {
+  if !coded(cx, source) {
+    return value_text(cx, s, at, source, value)
+  }
+  match source {
+    types.Ty.TyFixed("U64") => unsigned_text(cx, s, at, value),
+    types.Ty.TyFixed(w) => prelude_apply(cx, s, at, w.to_lower() + "_to_string", [source], [value], types.Ty.TyString),
+    types.Ty.TyNarrow(w) => prelude_apply(cx, s, at, w.to_lower() + "_text", [source], [value], types.Ty.TyString),
+    _ => {
+      let name = match source {
+        types.Ty.TyOption(_) => "text_option",
+        types.Ty.TyResult(_, _) => "text_result",
+        types.Ty.TyArray(_) => "text_array",
+        types.Ty.TyMap(_, _) => "text_map",
+        types.Ty.TySet(_) => "text_set",
+        types.Ty.TyDeque(_) => "text_deque",
+        types.Ty.TyHeap(_) => "text_heap",
+        types.Ty.TyNamed(n, args) if n == types.TUPLE => {
+          let mut fields: Array[(Int, String, types.Ty)] = []
+          for (i, t) in args.iter().enumerate() { fields = fields.push((i, "", t)) }
+          return wasm_fields(cx, s, at, value, fields, "(", ")")
+        },
+        types.Ty.TyNamed("Quantity", _) => {
+          let (s, x) = cfg.emit(s, at, Ty.F64, Op.Field(value, 0))
+          let unit = units.dim(source)
+          let (s, u) = cfg.emit(s, at, Ty.String, Op.Text(if unit == "One" { "" } else { " " + unit }))
+          return prelude_apply(cx, s, at, "quantity_text", [types.Ty.TyF64, types.Ty.TyString], [x, u], types.Ty.TyString)
+        },
+        types.Ty.TyNamed("Complex", args) => {
+          let (s, z) = plain_complex(cx, s, at, mono.close(cx.p, source, at)?, value)?
+          let real = types.Ty.TyF64
+          return wasm_fields(cx, s, at, z, [(0, "", real), (1, "", real)], "Complex(", ") " + units.dim(args[0]))
+        },
+        // One instance of this function for every type ends the recursion of
+        // a type that holds itself.
+        types.Ty.TyNamed(_, _) => "text_named",
+        _ => return Err(hir.reject(at, "text of " + types.show(source))),
+      }
+      prelude_apply(cx, s, at, name, [source], [value], types.Ty.TyString)
+    },
+  }
+}
+
+// `open`, the named fields of a record value and `close`.
+fn wasm_fields(cx: Context, s: State, at: ir.Span, value: Int, fields: Array[(Int, String, types.Ty)], open: String, close: String) -> Out {
+  let (s, first) = cfg.emit(s, at, Ty.String, Op.Text(open))
+  let mut s = s
+  let mut out = first
+  for (n, (i, name, t)) in fields.iter().enumerate() {
+    let lead = (if n > 0 { ", " } else { "" }) + (if name == "" { "" } else { name + ": " })
+    if lead != "" {
+      let (s1, x) = cfg.emit(s, at, Ty.String, Op.Text(lead))
+      let (s2, y) = emit(cx, s1, at, Ty.String, Op.Concat(out, x))?
+      s = s2
+      out = y
+    }
+    let (s1, x) = emit(cx, s, at, mono.close(cx.p, t, at)?, Op.Field(value, i))?
+    let (s2, y) = wasm_nested(cx, s1, at, x, t)?
+    let (s3, z) = emit(cx, s2, at, Ty.String, Op.Concat(out, y))?
+    s = s3
+    out = z
+  }
+  let (s, last) = cfg.emit(s, at, Ty.String, Op.Text(close))
+  emit(cx, s, at, Ty.String, Op.Concat(out, last))
+}
+
+// The text of a declared struct or enum, as the printer of wasmgc.shiki
+// writes it.
+fn named_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -> Out {
+  let (q, args) = match source { types.Ty.TyNamed(q, args) => (q, args), _ => return Err(hir.reject(at, "text of " + types.show(source))) }
+  let variants = variants_of(cx, q, args)
+  if variants.is_empty() {
+    return Err(hir.reject(at, "text of " + types.show(source)))
+  }
+  if cx.p.g.records.contains_key(q) {
+    let fs = variants[0].1
+    let positional = !fs.is_empty() && (fs[0].0 == "0" || fs[0].0 == "@inner")
+    let mut fields: Array[(Int, String, types.Ty)] = []
+    for (i, f) in fs.iter().enumerate() { fields = fields.push((i, if positional { "" } else { f.0 }, f.1)) }
+    if !positional { fields = fields.sort_by_key(fn(f: (Int, String, types.Ty)) { f.1 }) }
+    let short = q.split(".").last().unwrap_or(q).split("@").last().unwrap_or(q)
+    return wasm_fields(cx, s, at, value, fields, short + if positional { "(" } else { " { " }, if positional { ")" } else { " }" })
+  }
+  let first = s.blocks.len()
+  let done = first + variants.len()
+  let mut s = s
+  let mut cases: Array[ir.SwitchCase] = []
+  let mut tuples: Array[Array[Int]] = []
+  let start = s.current
+  for (i, (_, fs)) in variants.iter().enumerate() {
+    let mut params: Array[ir.Definition] = []
+    for f in fs {
+      params = params.push(ir.Definition { id: s.next + params.len(), ty: mono.close(cx.p, f.1, at)?, span: at })
+    }
+    s = cfg.block(s, at, params)
+    cases = cases.push(ir.SwitchCase { variant: i, edge: cfg.plain(first + i) })
+    tuples = tuples.push(params.iter().map(fn(d: ir.Definition) { d.id }).collect())
+  }
+  s = cfg.join(s, at, Some(Ty.String), [])
+  s = cfg.finish(State { current: start, ..s }, at, Exit.Switch(value, cases, None))
+  for (i, (tag, fs)) in variants.iter().enumerate() {
+    // A record variant prints its payload, which carries the name.
+    let hidden = fs.len() == 1 && match fs[0].1 { types.Ty.TyNamed(n, _) => n.contains("@"), _ => false }
+    let (s1, x) = cfg.emit(State { current: first + i, ..s }, at, Ty.String, Op.Text(if hidden { "" } else if fs.is_empty() { tag } else { tag + "(" }))
+    s = s1
+    let mut out = x
+    for (j, f) in fs.iter().enumerate() {
+      if j > 0 {
+        let (s2, comma) = cfg.emit(s, at, Ty.String, Op.Text(", "))
+        let (s3, y) = emit(cx, s2, at, Ty.String, Op.Concat(out, comma))?
+        s = s3
+        out = y
+      }
+      let (s2, y) = wasm_nested(cx, s, at, tuples[i][j], f.1)?
+      let (s3, z) = emit(cx, s2, at, Ty.String, Op.Concat(out, y))?
+      s = s3
+      out = z
+    }
+    if !hidden && !fs.is_empty() {
+      let (s2, end) = cfg.emit(s, at, Ty.String, Op.Text(")"))
+      let (s3, y) = emit(cx, s2, at, Ty.String, Op.Concat(out, end))?
+      s = s3
+      out = y
+    }
+    s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: done, args: [out] }))
+  }
+  Ok((State { current: done, ..s }, s.blocks[done].params[0].id))
+}
+
+// The text of `value` inside a collection. A one-item array quotes its item;
+// drop the brackets.
+fn wasm_nested(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -> Out {
+  if coded(cx, source) || source != types.Ty.TyString && source != types.Ty.TyChar {
+    return wasm_text(cx, s, at, value, source)
+  }
+  let item = mono.close(cx.p, source, at)?
+  let (s, list) = emit(cx, s, at, Ty.Array(item), Op.Array([value]))?
+  let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [list]))?
+  let (s, size) = cfg.emit(s, at, Ty.Int, Op.ByteLength(text))
+  let (s, one) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(1)))
+  let (s, end) = emit(cx, s, at, Ty.Int, Op.CheckedSub(size, one))?
+  emit(cx, s, at, Ty.String, Op.Intrinsic("str.bytes", [text, one, end]))
+}
+
+// Specs beyond the interpolation subset (ADR 0123). The Wasm prelude reads
+// the text at run time, as the interpreter does.
+fn wasm_field(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty, spec: String, counts: Array[Int]) -> Out {
+  let (s, text) = cfg.emit(s, at, Ty.String, Op.Text(spec))
+  let args = [text].concat(counts)
+  let (int, str) = (types.Ty.TyInt, types.Ty.TyString)
+  let field = types.Ty.TyOption(str)
+  let (s, out) = match source {
+    types.Ty.TyF64 | types.Ty.TyNarrow(_) => {
+      // An F32 shows its own shortest digits, unlike the F64 it widens to.
+      let last = spec.substring(spec.len() - 1, spec.len()).unwrap_or("")
+      if source != types.Ty.TyF64 && !spec.contains(".") && !["f", "e", "E", "g", "G"].contains(last) {
+        return Err(hir.reject(at, "format specifier for " + types.show(source)))
+      }
+      prelude_apply(cx, s, at, "format_float", [types.Ty.TyF64, str, int, int], [value].concat(args), field)?
+    },
+    types.Ty.TyInt => prelude_apply(cx, s, at, "wasm_format_int", [int, str, int, int], [value].concat(args), field)?,
+    types.Ty.TyFixed(w) => prelude_apply(cx, s, at, w.to_lower() + "_format_field", [source, str, int, int], [value].concat(args), field)?,
+    _ => {
+      let (s, shown) = wasm_text(cx, s, at, value, source)?
+      let (s, nested) = wasm_nested(cx, s, at, value, source)?
+      prelude_apply(cx, s, at, "wasm_format_text", [str, str, str, int, int], [shown, nested].concat(args), field)?
+    },
+  }
+  prelude_apply(cx, s, at, "format_checked", [field], [out], str)
+}
+
+fn fixed_text(cx: Context, s: State, at: ir.Span, vs: Array[Int]) -> Out {
+  emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", vs))
 }
 
 fn append(cx: Context, s: State, at: ir.Span, out: Int, text: String) -> Out {
@@ -4482,6 +4683,9 @@ fn value_text(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Ou
 // built part by part, in the format of `value.text`. A part inside another
 // value quotes strings.
 fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: Bool, open: Array[types.Ty]) -> Out {
+  if coded(cx, t) && !verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?) {
+    return wasm_text(cx, s, at, value, t)
+  }
   if plain_text(cx, at, t)? {
     let quoted = nested && [types.Ty.TyString, types.Ty.TyChar].contains(t)
     if !quoted {
@@ -4658,6 +4862,10 @@ fn render_field(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty, spe
   if spec == "" {
     return value_text(cx, s, at, t, value)
   }
+  if cx.p.table.fixed && (match t { types.Ty.TyFixed(_) => true, _ => false }) {
+    let (s, none) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(-1)))
+    return wasm_field(cx, s, at, value, t, spec, [none, none])
+  }
   let f = lexer.format_spec(spec).unwrap()
   let padded = f.width > 0 || f.zero
   if (padded || f.group || f.radix != "") && !cx.p.table.ids.contains_key("<prelude>.WgOr") {
@@ -4677,7 +4885,7 @@ fn render_field(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty, spe
       let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
       fixed_text(cx, s, at, [value, n])?
     },
-    None => shortest_text(cx, s, at, value, t)?,
+    None => value_text(cx, s, at, t, value)?,
   }
   let (s, text) = if f.group {
     prelude_apply(cx, s, at, "format_group", [types.Ty.TyString], [text], types.Ty.TyString)?
@@ -4769,7 +4977,7 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
   match result {
     types.Ty.TyInt => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     types.Ty.TyF64 => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
-    types.Ty.TyNarrow(_) if cx.p.table.native_user => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
+    types.Ty.TyNarrow(_) if cx.p.table.native.numbers => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
     _ if carried_width(cx, result).is_some() => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     _ if is_u64(cx, result) => Ok(Some(u64_literal(cx, s, at, "0")?)),
     types.Ty.TyBool => Ok(Some(literal(s, at, lexer.Literal.Bool(false))?)),
@@ -4781,7 +4989,7 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
     types.Ty.TyMap(_, _) if cx.p.table.ids.contains_key("<prelude>.WgOr") => Ok(Some(prelude_apply(cx, s, at, "map_new", [], [], result)?)),
     types.Ty.TySet(_) if cx.p.table.ids.contains_key("<prelude>.WgOr") => Ok(Some(prelude_apply(cx, s, at, "set_new", [], [], result)?)),
     // A newtype over a tuple derives its Default from the parts.
-    types.Ty.TyNamed(q, parts) if q == types.TUPLE && cx.p.table.native_user => {
+    types.Ty.TyNamed(q, parts) if q == types.TUPLE && cx.p.table.language.records => {
       let mut next = s
       let mut fields: Array[(Int, Int)] = []
       for part in parts {
@@ -4824,7 +5032,7 @@ fn displayed(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Res
   if t == types.Ty.TyNamed("std.octets.Bytes", []) {
     return Ok(Some(dispatch(cx, s, t, "render", [value], Ty.String, at)?))
   }
-  if cx.p.table.native_user && match t { types.Ty.TyNamed(_, _) => true, _ => false } {
+  if cx.p.table.language.formatting && match t { types.Ty.TyNamed(_, _) => true, _ => false } {
     let owner = infer.trait_owner(t)
     if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == "to_string" && m.interface == "Display" && m.owner == owner }) {
       return Ok(Some(dispatch_in(cx, s, t, "to_string", "Display", any_method(), [value], Ty.String, at)?))
@@ -4842,6 +5050,28 @@ fn plain_spec(spec: String, parsed: template.Spec, t: types.Ty) -> Bool {
   let aligned = parsed.zero && !spec.starts_with("0")
   let precise = f.precision.is_none() || spec.starts_with(".") && !spec.ends_with("f") && t == types.Ty.TyF64
   f.radix == "" && !f.group && precise && !aligned
+}
+
+// The values of `N$` as width and precision, or -1.
+fn spec_counts(cx: Context, s: State, at: ir.Span, spec: String, vs: Array[Int]) -> Result[(State, Array[Int]), Problem] {
+  let (s, none) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(-1)))
+  let mut counts = [none, none]
+  let mut digits = ""
+  let mut slot = 0
+  for c in spec.chars() {
+    if c.is_ascii_digit() { digits += c.to_string() } else {
+      if c == '$' && digits != "" {
+        let i = digits.to_int().unwrap_or(-2) + 1
+        if i < 1 || i >= vs.len() || s.blocks.is_empty() {
+          return Err(hir.reject(at, "format placeholder"))
+        }
+        counts[slot] = vs[i]
+      }
+      if c == '.' { slot = 1 }
+      digits = ""
+    }
+  }
+  Ok((s, counts))
 }
 
 // Arguments are already SSA values. Repeated positional placeholders
@@ -4888,13 +5118,19 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
           prelude_apply(cx, s, at, "format_debug", [t], [vs[index]], types.Ty.TyString)?
         } else if let Some(found) = if spec == "" { displayed(cx, s, at, t, vs[index])? } else { None } {
           found
-        } else if spec != "" && cx.p.table.native_user && !((if interpolated { lexer.valid_spec(spec) } else { plain_spec(spec, parsed, t) }) && !named(t) && !is_u64(cx, t)) {
-          render_spec(cx, s, at, id, t, vs[index], spec, parsed, vs)?
+        } else if spec != "" && (cx.p.table.language.formatting || cx.p.table.wasm) && !((if interpolated { lexer.valid_spec(spec) } else { plain_spec(spec, parsed, t) }) && !named(t) && !is_u64(cx, t)) {
+          if cx.p.table.wasm {
+            if !cx.p.table.ids.contains_key("<prelude>.WgOr") {
+              return Err(hir.reject(at, "method format"))
+            }
+            let (b, counts) = spec_counts(cx, s, at, spec, vs)?
+            wasm_field(cx, b, at, vs[index], t, spec, counts)?
+          } else { render_spec(cx, s, at, id, t, vs[index], spec, parsed, vs)? }
         } else {
           if spec != "" && !lexer.valid_spec(spec) {
             return Err(hir.reject(at, "format specifier"))
           }
-          let ready = if cx.p.table.native_user && spec.starts_with(".") && !interpolated { finite(cx, s, at, vs[index])? } else { s }
+          let ready = if spec.starts_with(".") && !interpolated && (cx.p.table.language.formatting || cx.p.table.wasm) { finite(cx, s, at, vs[index])? } else { s }
           render_field(cx, ready, at, vs[index], t, spec)?
         }
         let (e, value) = append_text(cx, d, at, out, arg)?
@@ -4907,7 +5143,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
     let (end, suffix) = cfg.emit(s, at, Ty.String, Op.Text(part))
     append_text(cx, end, at, out, suffix)?
   }
-  if interpolated || !cx.p.table.native_user || size <= template.LIMIT {
+  if interpolated || !cx.p.table.language.formatting || size <= template.LIMIT {
     return Ok((end, whole))
   }
   let (end, length) = cfg.emit(end, at, Ty.Int, Op.ByteLength(whole))
@@ -4916,11 +5152,54 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
   Ok((formattable(cx, end, at, fits)?, whole))
 }
 
+// Convert between a fixed-width carrier and its two's-complement words. The
+// order-preserving carriers flip the sign bit of an unsigned word.
+fn fixed_words(cx: Context, s: State, at: ir.Span, op: String, source: types.Ty, ty: Ty, vs: Array[Int]) -> Out {
+  let w = match source { types.Ty.TyFixed(w) => w, _ => return Err(hir.reject(at, "fixed-width word of " + types.show(source))) }
+  let flip = fn(s: State, v: Int) -> Out {
+    let (s, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MIN)))
+    emit(cx, s, at, Ty.Int, Op.Intrinsic("int.bit_xor", [v, mask]))
+  }
+  let wide = w.ends_with("128")
+  if op == "join" {
+    if !wide {
+      return if w == "U64" { flip(s, vs[1]) } else { Ok((s, vs[1])) }
+    }
+    let (s, high) = if w == "U128" { flip(s, vs[0])? } else { (s, vs[0]) }
+    let (s, low) = flip(s, vs[1])?
+    return emit(cx, s, at, ty, Op.Record([(0, high), (1, low)]))
+  }
+  if wide {
+    let (s, word) = emit(cx, s, at, Ty.Int, Op.Field(vs[0], if op == "high" { 0 } else { 1 }))?
+    return if op == "high" && w == "I128" { Ok((s, word)) } else { flip(s, word) }
+  }
+  if op == "low" {
+    return if w == "U64" { flip(s, vs[0]) } else { Ok((s, vs[0])) }
+  }
+  if w.starts_with("U") {
+    return Ok(cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0))))
+  }
+  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(63)))
+  emit(cx, s, at, Ty.Int, Op.Intrinsic("int.shr", [vs[0], n]))
+}
+
+// The limit of a string operation that can grow its receiver.
+fn wasm_bounded(cx: Context, r: (State, Int), at: ir.Span) -> Out {
+  let (s, v) = r
+  if cx.p.by_name.contains_key("<prelude>.string_bounded") {
+    return prelude_apply(cx, s, at, "string_bounded", [types.Ty.TyString], [v], types.Ty.TyString)
+  }
+  let (s, size) = cfg.emit(s, at, Ty.Int, Op.ByteLength(v))
+  let (s, limit) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(1048576)))
+  let (s, big) = cfg.emit(s, at, Ty.Bool, Op.Compare("gt", size, limit))
+  Ok((trap_if(cx, s, at, big, "SHK-R007", "invalid string count or output exceeds 1 MiB")?, v))
+}
+
 fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
-  if cx.p.table.native_user {
+  if cx.p.table.language.codecs || cx.p.table.fixed {
     let hook = match n.text {
       "Csv.records" => "std.csv.native_records",
       "Csv.record_at" => "std.csv.native_record_at",
@@ -4936,6 +5215,14 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       }
     }
   }
+  if cx.p.table.fixed && (n.text.contains(".") || n.text.contains("@") && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span)))) {
+    // The packet wrappers of compute_std.shiki.
+    if let Some(i) = cx.p.by_name.get("<prelude>." + compute_std.member(n.text.replace("@", "."))) {
+      let f = cx.p.functions[i]
+      let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, at)?
+      return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+    }
+  }
   if ir.scientific(n.text).is_some() {
     return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
   }
@@ -4948,7 +5235,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       // The trace shows Core values, where a U64 is an Int. Build its text
       // here and make it a part of the label.
       let source = if vs.is_empty() { types.Ty.TyUnit } else { inferred(cx, cx.arena[id].children[0])? }
-      let (ready, shown) = if unsigned_within(cx, source) {
+      let (ready, shown) = if unsigned_within(cx, source) || coded(cx, source) {
         let (ready, text) = value_text(cx, ready, at, source, vs[0])?
         let (ready, line) = emit(cx, ready, at, Ty.String, Op.Concat(prefix, text))?
         (ready, [line])
@@ -5015,13 +5302,18 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   if let Some(tag) = variant(cx, ty, n.text) {
     return emit(cx, s, at, ty, Op.Variant(tag, vs))
   }
-  if cx.p.table.native_user && n.text == "F64.from_bits" && vs.len() == 1 {
+  if cx.p.table.fixed && n.text == "F64.from_bits" {
+    let (s, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MIN)))
+    let (s, word) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_xor", [vs[0], mask]))
+    return emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", [word]))
+  }
+  if cx.p.table.native.numbers && n.text == "F64.from_bits" && vs.len() == 1 {
     return u64_call(cx, s, at, "f64_bits", [types.Ty.TyFixed("U64")], vs, types.Ty.TyF64)
   }
-  if (cx.p.table.bootstrap || cx.p.table.native_user) && n.text == "F64.from_bits" {
+  if (cx.p.table.bootstrap || cx.p.table.native.numbers) && n.text == "F64.from_bits" {
     return emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", vs))
   }
-  if cx.p.table.native_user && n.text == "Cell.new" && vs.len() == 1 {
+  if cx.p.table.language.cells && n.text == "Cell.new" && vs.len() == 1 {
     if let types.Ty.TyCell(_) = result {
       return emit(cx, s, at, ty, Op.Record([(0, vs[0])]))
     }
@@ -5057,6 +5349,15 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     }
     if f.name.starts_with("<prelude>.intrinsic_") {
       let raw = f.function.signature.name.text
+      if cx.p.table.fixed && raw == "intrinsic_fixed_nested" {
+        return wasm_nested(cx, s, at, vs[0], inferred(cx, cx.arena[id].children[0])?)
+      }
+      if cx.p.table.fixed && raw == "intrinsic_fixed_named" {
+        return named_text(cx, s, at, vs[0], inferred(cx, cx.arena[id].children[0])?)
+      }
+      if cx.p.table.fixed && raw.starts_with("intrinsic_fixed_") {
+        return fixed_words(cx, s, at, raw.substring(16, raw.len()).unwrap(), if raw == "intrinsic_fixed_join" { result } else { inferred(cx, cx.arena[id].children[0])? }, ty, vs)
+      }
       if raw == "intrinsic_value_text" {
         return value_text(cx, s, at, inferred(cx, cx.arena[id].children[0])?, vs[0])
       }
@@ -5096,7 +5397,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     let row = mono.row(cx.p, f, jobs[index].rows, at)?
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, row))
   }
-  if cx.p.table.native_user && target.is_none() && vs.len() == 1 && (n.text == "@parse" || n.text.ends_with("@try_from")) {
+  if cx.p.table.language.conversions && target.is_none() && vs.len() == 1 && (n.text == "@parse" || n.text.ends_with("@try_from")) {
     if let types.Ty.TyResult(inner, types.Ty.TyString) = result {
       if let Some(value) = number_read(cx, s, id, inner, n.text == "@parse", vs[0], result)? {
         return Ok(value)
@@ -5172,7 +5473,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
 
     }
   }
-  if target.is_none() && cx.p.table.native_user && vs.len() == 1 && (n.text.ends_with("@from") || n.text.ends_with("@try_from")) {
+  if target.is_none() && cx.p.table.language.conversions && vs.len() == 1 && (n.text.ends_with("@from") || n.text.ends_with("@try_from")) {
     if let Some(source) = converter(cx, at, if n.text.ends_with("@from") { "from" } else { "try_from" }, inferred(cx, cx.arena[id].children[0])?, result)? {
       return convert_with(cx, s, at, source, vs[0])
     }
@@ -5188,8 +5489,18 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return Ok(value)
     }
   }
+  if target.is_none() && cx.p.table.fixed && vs.len() == 1 && (n.text.ends_with("@from") || n.text.ends_with("@try_from")) {
+    if let Some(out) = wasm_converted(cx, s, at, vs[0], inferred(cx, cx.arena[id].children[0])?, result) {
+      return out
+    }
+  }
   if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
     return formatted(cx, s, id, vs)
+  }
+  if target.is_none() && (n.text == "Console.capture" || n.text == "Console.handle") {
+    if let Some(i) = cx.p.table.operations.get("$console." + n.text.substring(8, n.text.len()).unwrap()) {
+      return emit(cx, s, at, ty, Op.Perform(i, vs))
+    }
   }
   let names = ["print", "println", "eprintln"]
   for i in 0..<names.len() {
@@ -5197,7 +5508,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       let arg = if vs.len() == 1 { inferred(cx, cx.arena[id].children[0])? } else { types.Ty.TyString }
       let (s, vs) = match if vs.len() == 1 { displayed(cx, s, at, arg, vs[0])? } else { None } {
         Some((s, text)) => (s, [text]),
-        None if vs.len() == 1 && unsigned_within(cx, arg) => {
+        None if vs.len() == 1 && (unsigned_within(cx, arg) || coded(cx, arg)) => {
           let (s, text) = value_text(cx, s, at, arg, vs[0])?
           (s, [text])
         },
@@ -5212,7 +5523,10 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         return every_case(cx, s, at, result)
       }
       let owner = if owner == "SortedMap" { "Map" } else if owner == "SortedSet" { "Set" } else { owner }
-      if ["Map", "Set", "EnumSet", "Deque", "Array", "Char", "String", "Int"].contains(owner) || cx.p.table.native_user && owner == "BinaryHeap" {
+      if cx.p.table.fixed && owner == "BinaryHeap" {
+        return prelude_call(cx, s, id, cx.arena[id].children, heap_method(cx, member), vs)
+      }
+      if ["Map", "Set", "EnumSet", "Deque", "Array", "Char", "String", "Int"].contains(owner) || cx.p.table.language.collections && owner == "BinaryHeap" {
         return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
     }
@@ -5361,7 +5675,7 @@ fn same_pattern(cx: Context, a: Int, b: Int) -> Bool {
 // Patterns compare the ordered word inside a U64.
 fn u64_word(cx: Context, s: State, at: ir.Span, d: ir.Definition) -> Result[Option[(State, Int)], Problem] {
   match d.ty {
-    Ty.Adt(i, _) if cx.p.table.native_user && cx.p.table.ids.get(shapes.U64) == Some(i) => Ok(Some(emit(cx, s, at, Ty.Int, Op.Field(d.id, 0))?)),
+    Ty.Adt(i, _) if cx.p.table.native.numbers && cx.p.table.ids.get(shapes.U64) == Some(i) => Ok(Some(emit(cx, s, at, Ty.Int, Op.Field(d.id, 0))?)),
     _ => Ok(None),
   }
 }
@@ -5391,7 +5705,7 @@ fn range_case(cx: Context, initial: State, tree: Tree, pending: Array[Row], d: i
     if let Some(n) = pattern_number(l) { ends = ends.push(match l { lexer.Literal.Int(_) if wide.is_some() => n ^ Int.MIN, _ => n }) }
     let (next, bound) = match l {
       _ if wide.is_some() => u64_bound(s, at, l)?,
-      lexer.Literal.Fixed(w, text) if cx.p.table.native_user && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+      lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
       _ => literal(s, at, l)?,
     }
     let (end, inside) = cfg.emit(next, at, Ty.Bool, if i == 0 { Op.Compare("le", bound, word) } else { Op.Compare(if inclusive { "le" } else { "lt" }, word, bound) })
@@ -5513,7 +5827,7 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
   if rows.is_empty() {
     // An uncovered constructor or a final guard failure must reach the
     // full coverage checker before a native executable can be emitted.
-    if cx.p.table.native_user && covered(tree) {
+    if cx.p.table.language.matching && covered(tree) {
       return Ok((cfg.finish(initial, tree.at, Exit.Unreachable), tree))
     }
     return Err(nonexhaustive(tree.at))
@@ -5622,7 +5936,7 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
   if let ast.Pattern.Lit(l) = head {
     let wide = u64_word(cx, s, at, d)?
     let mut cond = d.id
-    let width = if cx.p.table.library {
+    let width = if cx.p.table.fixed {
       match cx.p.types.get(hir.key(at)) { Some(types.Ty.TyFixed(w)) => w, _ => "" }
     } else { "" }
     if let Some((next, word)) = wide {
@@ -5632,9 +5946,9 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       cond = eq
     } else if d.ty == Ty.Int || d.ty == Ty.Char || d.ty == Ty.String || width != "" {
       let (next, v) = match l {
-        lexer.Literal.Fixed(w, text) if cx.p.table.native_user && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+        lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
         lexer.Literal.Int(n) if width != "" => library_number(cx, s, at, width, n.to_string())?,
-        lexer.Literal.Fixed(w, text) if cx.p.table.library => library_number(cx, s, at, w, text)?,
+        lexer.Literal.Fixed(w, text) if cx.p.table.fixed => library_number(cx, s, at, w, text)?,
         _ => literal(s, at, l)?,
       }
       let op = if d.ty == Ty.String || width.ends_with("128") { Op.Intrinsic("value.eq", [d.id, v]) } else { Op.Compare("eq", d.id, v) }
@@ -5957,6 +6271,18 @@ fn free(cx: Context, s: State, id: Int, seen: Array[Int]) -> Array[Int] {
   out
 }
 
+// The number of the effect that `text` names in this function, and the key of
+// its declaration. The table is keyed like the labels of a row, since two
+// modules may declare effects of the same name.
+fn user_operation(cx: Context, text: String) -> Option[(Int, Int)] {
+  if cx.p.g.operations.is_empty() {
+    return None
+  }
+  let (home, op) = resolve.effect_of(cx.p.g, cx.p.functions[cx.source].home, text)?
+  let m = cx.p.g.modules[home]
+  Some((cx.p.table.operations.get(m.prefix + op.name.text)?, hir.key(hir.span(m.file, op.name.span))))
+}
+
 fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
   let at = site(cx, id)
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
@@ -6137,7 +6463,7 @@ const THUNK: Int = -5
 const EACH: Int = -6
 const UPDATE: Int = -7
 // Hidden binding keys: the awaited child, the arguments of an operation that
-// is performed again, and the evaluated operands of a thunk by expression.
+// is performed again and the evaluated operands of a thunk by expression.
 const CHILD: Int = -4
 const ARGUMENT: Int = -100
 const OPERAND: Int = -1000
@@ -6455,7 +6781,7 @@ fn sync_kind(name: String) -> String {
 // The built-in operation or combinator of a task expression.
 fn task_name(cx: Context, id: Int) -> String {
   match cx.arena[id].kind {
-    Syntax.Expr(ExprKind.Call(n)) if cx.p.table.native_user && (sync_kind(n.text) != "" || async_sm.SUSPENDING.contains(n.text) || async_sm.NETWORK.contains(n.text)) => n.text,
+    Syntax.Expr(ExprKind.Call(n)) if (cx.p.table.language.tasks && (sync_kind(n.text) != "" || async_sm.SUSPENDING.contains(n.text)) || cx.p.table.host.services && async_sm.NETWORK.contains(n.text)) => n.text,
     _ => "",
   }
 }
@@ -6490,7 +6816,7 @@ fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Spa
   if async_sm.NETWORK.contains(name) {
     return network(cx, initial, id, name, output, at)
   }
-  let nested = cx.p.table.native_user && name == "" && framed(cx, initial, id, at)
+  let nested = cx.p.table.language.coroutines && name == "" && framed(cx, initial, id, at)
   if !nested && !async_sm.SUSPENDING.contains(name) {
     return await_direct(cx, initial, id, name, output, at)
   }
@@ -6521,7 +6847,7 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
   }
   let n = match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => n,
-    Syntax.Expr(ExprKind.Method(n)) if cx.p.table.native_user => {
+    Syntax.Expr(ExprKind.Method(n)) if cx.p.table.language.coroutines => {
       let receiver = inferred(cx, async_sm.values(cx.arena, id)[0])?
       if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
         for slot in cx.p.slots[tr] {
@@ -6567,9 +6893,12 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
   }
   let ty = mono.close(cx.p, output, at)?
   if let Some(source) = callee(cx, n) {
-    if cx.p.table.native_user {
+    if cx.p.table.native.c_calls {
       let index = cx.p.table.operations.get("$c." + cx.p.functions[source].name).ok_or(hir.reject(at, "extern C"))?
       return emit(cx, s, at, ty, Op.Perform(index, vs))
+    }
+    if !shapes.compiler(cx.p.table) {
+      return Err(hir.reject(at, "extern C"))
     }
   }
   if let Ok(i) = lookup(cx, s, n) {
@@ -6655,7 +6984,7 @@ fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], 
 fn wasi_finish(p: hir.Package, jobs: Array[mono.Job]) -> Option[Int] {
   let finish = p.by_name.get(wasi_host.PATH + ".finish")?
   let owns = [wasi_host.PATH + ".fresh", wasi_host.PATH + ".create_temporary"]
-  if !jobs.iter().any(fn(j: mono.Job) { owns.contains(p.functions[j.source].name) }) || jobs.iter().any(fn(j: mono.Job) { j.source == finish }) {
+  if !jobs.iter().any(fn(j: mono.Job) { j.source >= 0 && owns.contains(p.functions[j.source].name) }) || jobs.iter().any(fn(j: mono.Job) { j.source == finish }) {
     return None
   }
   Some(finish)
@@ -7438,7 +7767,7 @@ fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Re
   let g = match co.gen { Some(g) => g, None => return Err(coro_reject(at, "yield")) }
   // A dropped iterator never resumes its frame, so a registered cleanup
   // would be skipped silently (the interpreter runs it). Reject instead.
-  if let Some((c, _)) = initial.cleanups.get(0) {
+  if let Some((c, _, _)) = initial.cleanups.get(0) {
     return Err(hir.reject(site(cx, c), "defer across yield in a Native generator"))
   }
   let (s, v) = expr(cx, initial, value)?
@@ -7726,7 +8055,7 @@ fn slice_value(cx: Context, s: State, at: ir.Span, t: Ty, vs: Array[Int]) -> Out
 // `a?.b` where the function does not return an Option: the checker leaves
 // the `a?` part without a type.
 fn optional_access(cx: Context, id: Int) -> Bool {
-  if !cx.p.table.native_user {
+  if !cx.p.table.language.members {
     return false
   }
   let c = cx.arena[id].children
@@ -7813,7 +8142,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
 
 // The generic function that `id` or `id[String]` names, or -1.
 fn generic_function(cx: Context, id: Int) -> Int {
-  if !cx.p.table.native_user {
+  if !cx.p.table.language.members {
     return -1
   }
   let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return -1 }
@@ -7848,7 +8177,7 @@ fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
 // used the written types.
 fn explicit_method(cx: Context, c: Array[Int]) -> Option[(ast.Name, Array[Int])] {
   let f = cx.arena[c[0]]
-  if !cx.p.table.native_user || f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
+  if !cx.p.table.language.members || f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
     return None
   }
   match cx.arena[f.children[0]].kind {
@@ -7882,7 +8211,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     _ => {},
   }
   match k {
-    ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.native_user) => return awaited(cx, initial, id, c[0]),
+    ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.language.coroutines) => return awaited(cx, initial, id, c[0]),
     ExprKind.Unary("yield") if initial.coroutine => {
       let co = match cx.co { Some(co) => co, None => return Err(coro_reject(at, "yield")) }
       let s = yield_point(cx, co, initial, id, c[0])?
@@ -7903,21 +8232,21 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       return Ok((s, i))
     },
     ExprKind.Unary(op) if (op == "defer" || op == "errdefer") && suspends_in(cx, initial, id) => return Err(coro_reject(at, "await in a cleanup")),
-    ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
+    ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer", initial.locals.len())), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
-    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.library => return library_number(cx, initial, at, w, x),
-    ExprKind.Lit(lexer.Literal.Narrow(w, x)) if w != "F32" && cx.p.table.library => return literal(initial, at, lexer.Literal.Float(x)),
-    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.library => {
+    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.fixed => return library_number(cx, initial, at, w, x),
+    ExprKind.Lit(lexer.Literal.Narrow(w, x)) if w != "F32" && cx.p.table.fixed => return literal(initial, at, lexer.Literal.Float(x)),
+    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.fixed => {
       if let types.Ty.TyFixed(w) = inferred(cx, id)? {
         return library_number(cx, initial, at, w, x.to_string())
       }
       return literal(initial, at, lexer.Literal.Int(x))
     },
-    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.native_user && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
-    ExprKind.Lit(lexer.Literal.Fixed("U64", x)) if cx.p.table.native_user => return u64_literal(cx, initial, at, x),
-    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.native_user && is_u64(cx, inferred(cx, id)?) => return u64_literal(cx, initial, at, x.to_string()),
+    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.native.numbers && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
+    ExprKind.Lit(lexer.Literal.Fixed("U64", x)) if cx.p.table.native.numbers => return u64_literal(cx, initial, at, x),
+    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.native.numbers && is_u64(cx, inferred(cx, id)?) => return u64_literal(cx, initial, at, x.to_string()),
     ExprKind.Lit(l) => return literal(initial, at, l),
-    ExprKind.Closure(_, _, _, _, asynchronous, _) if !asynchronous || cx.p.table.native_user => return lift(cx, initial, id, mono.Target.Lambda),
+    ExprKind.Closure(_, _, _, _, asynchronous, _) if !asynchronous || cx.p.table.language.coroutines => return lift(cx, initial, id, mono.Target.Lambda),
     ExprKind.Method(n) if n.text == "@to" || n.text == "@format_unit" => return converted(cx, initial, id, c, n.text == "@format_unit"),
     // `Quantity[F64, Kilo[Meter]](x)` is `x * 1000.0` in SI units. The parser
     // gives both the same span, so only the outer type is known by position.
@@ -7931,16 +8260,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
       // Lift an operation item as a closure whose only instruction is
       // perform. Resolve by declaration so a lexical shadow stays local.
-      if let Some(op) = cx.p.table.operations.get(n.text) {
-        for decl in cx.p.g.modules[cx.p.functions[cx.source].home].program.operations {
-          if target == Some(hir.key(hir.span(cx.file, decl.name.span))) {
-            return lift(cx, initial, id, mono.Target.Operation(op))
-          }
+      if let Some((op, at)) = user_operation(cx, n.text) {
+        if target == Some(at) {
+          return lift(cx, initial, id, mono.Target.Operation(op))
         }
       }
       // The synthetic self parameter of a refinement has the same
       // declaration span as its constructor. Prefer the lexical binding.
-      if (cx.p.table.library || cx.p.table.native_user) && n.text == "self" {
+      if (cx.p.table.library || cx.p.table.language.records) && n.text == "self" {
         if let Ok(i) = lookup(cx, initial, n) {
           return Ok((initial, initial.locals[i].value))
         }
@@ -7968,7 +8295,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         }
       }
       if target.is_none() {
-        if cx.p.table.library {
+        if cx.p.table.fixed {
           if let Some((name, member)) = n.text.split_once(".") {
             if let Some(lexer.Literal.Fixed(w, x)) = lexer.fixed_bound(name, member) {
               return library_number(cx, initial, at, w, x)
@@ -7976,7 +8303,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           }
         }
         if let Some((name, member)) = n.text.split_once(".") {
-          if cx.p.table.native_user {
+          if cx.p.table.native.numbers {
             if let Some((lo, hi, _)) = shapes.limits(name) {
               if member == "MIN" || member == "MAX" {
                 return literal(initial, at, lexer.Literal.Int(if member == "MIN" { lo } else { hi }))
@@ -7990,13 +8317,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         if let Some(limit) = comptime.float_limit(n.text) {
           return literal(initial, at, lexer.Literal.Float(limit))
         }
-        if cx.p.table.native_user {
+        if cx.p.table.native.numbers {
           if let Some(limit) = narrow_limit(n.text) {
             let (s, wide) = literal(initial, at, lexer.Literal.Float(limit))?
             return emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Intrinsic("f64.to_f32", [wide]))
           }
         }
-        if cx.p.table.native_user && (n.text == "U64.MIN" || n.text == "U64.MAX") {
+        if cx.p.table.native.numbers && (n.text == "U64.MIN" || n.text == "U64.MAX") {
           return u64_literal(cx, initial, at, if n.text == "U64.MIN" { "0" } else { "18446744073709551615" })
         }
         if n.text == "Int.MIN" || n.text == "Int.MAX" {
@@ -8008,7 +8335,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
             for con in m.program.consts {
               if m.prefix + con.name.text != q { continue }
               if let Syntax.Expr(ExprKind.Lit(l)) = m.program.arena[con.value].kind {
-                if cx.p.table.library {
+                if cx.p.table.fixed {
                   if let lexer.Literal.Fixed(w, x) = l {
                     return library_number(cx, initial, at, w, x)
                   }
@@ -8020,7 +8347,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
                   }
                 }
                 if let lexer.Literal.Fixed("U64", x) = l {
-                  if cx.p.table.native_user {
+                  if cx.p.table.native.numbers {
                     return u64_literal(cx, initial, at, x)
                   }
                 }
@@ -8034,7 +8361,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Handle(_) if c.len() == 3 => {
       let n = match cx.arena[c[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "handler")) }
-      let index = match cx.p.table.operations.get(n.text) { Some(i) => i, None => return Err(hir.reject(at, "operation")) }
+      let index = match user_operation(cx, n.text) { Some((i, _)) => i, None => return Err(hir.reject(at, "operation")) }
       let (s, a) = expr(cx, initial, c[1])?
       let (s, b) = expr(cx, s, c[2])?
       if s.current < 0 {
@@ -8057,8 +8384,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return dispatch_in(cx, s, inferred(cx, c[1])?, n.text, owner, call_pick(cx, id, n, c[1..<c.len()]), vs, t, at)
     },
-    ExprKind.Call(n) if cx.p.table.native_user && ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return stop(cx, initial, at, n.text, c),
-    ExprKind.Field(n) if n.text == "@inner" && cx.p.table.native_user => {
+    ExprKind.Call(n) if cx.p.table.language.diverging && ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return stop(cx, initial, at, n.text, c),
+    ExprKind.Field(n) if n.text == "@inner" && cx.p.table.language.records => {
       // The getter's nodes share one span: take the types from its signature.
       let owner = mono.close(cx.p, parameter(cx, 0), at)?
       let i = field_index(cx, owner, n.text, at)?
@@ -8068,7 +8395,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return emit(cx, s, at, cx.result, Op.Field(v, i))
     },
-    ExprKind.Method(n) if cx.p.table.native_user && static_owner(cx, initial, id, c[0], n).is_some() => {
+    ExprKind.Method(n) if cx.p.table.language.members && static_owner(cx, initial, id, c[0], n).is_some() => {
       let owner = static_owner(cx, initial, id, c[0], n).unwrap()
       let mut s = initial
       let mut vs: Array[Int] = []
@@ -8085,7 +8412,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Method(n) if ["zip", "chain"].contains(n.text) && c.len() == 2 && match (inferred(cx, c[0]), inferred(cx, c[1])) { (Ok(types.Ty.TyIter(_)), Ok(types.Ty.TyNamed(_, _))) => true, _ => false } => return Err(hir.reject(at, "a user iterator as the argument of " + n.text)),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
-    ExprKind.Binary("in") if cx.p.table.native_user => return membership(cx, initial, id, c[0], c[1]),
+    ExprKind.Binary("in") if cx.p.table.language.collections => return membership(cx, initial, id, c[0], c[1]),
     ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => return branch(cx, initial, id, c, op),
     ExprKind.For(spec) if c.len() >= 3 => {
       // The clauses stand between the head and the body.
@@ -8171,7 +8498,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     s = state
     vs = vs.push(value)
   }
-  if cx.p.table.library {
+  if cx.p.table.fixed {
     if let ExprKind.Unary(u) = k {
       if let types.Ty.TyFixed(w) = inferred(cx, id)? {
         if w != "I64" && (u == "~" || u == "-") {
@@ -8194,7 +8521,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   if let ExprKind.Method(n) = k {
     // A bound or a trait object decides below, before any of these methods.
     if !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) && bound_trait(cx, c[0], n.text) == "" && !dynamic(cx, c[0], n.text, at)? {
-      if n.text == "into" && c.len() == 1 && cx.p.table.native_user {
+      if n.text == "into" && c.len() == 1 && cx.p.table.language.conversions {
         if let Some(value) = lossless(cx, s, at, inferred(cx, c[0])?, inferred(cx, id)?, vs[0])? {
           return Ok(value)
         }
@@ -8203,6 +8530,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         return convert_error(cx, s, at, inferred(cx, c[0])?, inferred(cx, id)?, vs[0])
       }
       if units.dim(inferred(cx, c[0])?) != "" {
+        if n.text == "to_string" && cx.p.table.fixed {
+          return wasm_text(cx, s, at, vs[0], inferred(cx, c[0])?)
+        }
         if let Some(value) = quantity_method(cx, s, at, t, n.text, mono.close(cx.p, inferred(cx, c[0])?, at)?, vs)? {
           return Ok(value)
         }
@@ -8222,7 +8552,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let (args, result) = if is_u64(cx, item) { (types.Ty.TyNamed(shapes.U64, []), types.Ty.TyIter(types.Ty.TyNamed(shapes.U64, []))) } else { (item, types.Ty.TyIter(item)) }
       return prelude_apply(cx, s, at, stepped(cx, c), [args, args, types.Ty.TyBool], vs.push(closed), result)
     },
-    ExprKind.Binary(op) if (cx.p.table.native_user || cx.p.g.modules[cx.file].path == "std.octets") && (op == "..<" || op == "..=") => {
+    ExprKind.Binary(op) if (cx.p.table.language.collections || cx.p.table.wasm || cx.p.g.modules[cx.file].path == "std.octets") && (op == "..<" || op == "..=") => {
       let name = if op == "..<" { "range_exclusive" } else { "range_inclusive" }
       if unsigned(cx, inferred(cx, c[0])?) {
         let int = types.Ty.TyInt
@@ -8241,7 +8571,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Unary("!") => Op.Not(vs[0]),
     ExprKind.Unary("-") => return negated(cx, s, at, t, inferred(cx, c[0])?, vs[0]),
-    ExprKind.Perform(n) if cx.p.table.operations.contains_key(n.text) => Op.Perform(cx.p.table.operations.get(n.text).unwrap(), vs),
+    ExprKind.Perform(n) if user_operation(cx, n.text).is_some() => Op.Perform(user_operation(cx, n.text).unwrap().0, vs),
     ExprKind.Call(n) => return invoke(cx, s, id, n, vs),
     ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
       Ty.Function(_, _, row) => Op.Call(ir.Callee.Closure(vs[0]), vs[1..<vs.len()], row),
@@ -8295,7 +8625,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return construct(cx, state, at, inferred(cx, id)?, t, fields)
     },
-    ExprKind.Record(ast.RecordKind.DefaultStruct, _, _, names) if cx.p.table.native_user => {
+    ExprKind.Record(ast.RecordKind.DefaultStruct, _, _, names) if cx.p.table.language.records => {
       let owner = inferred(cx, id)?
       let fs = match t { Ty.Adt(i, _) => match cx.p.table.items[i].shape { ir.Shape.Record(items) => items, _ => [] }, _ => [] }
       let mut state = s
@@ -8321,19 +8651,23 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, ty, names[i], at)?, vs[i])) }
       return emit(cx, s, at, ty, Op.Record(fields))
     },
-    ExprKind.Record(ast.RecordKind.Struct, _, _, names) if names.len() == vs.len() => {
+    ExprKind.Record(form, _, _, given) if form == ast.RecordKind.Struct && given.len() == vs.len() || form == ast.RecordKind.DefaultStruct && cx.p.table.fixed => {
+      let (s, names, vs) = if form == ast.RecordKind.Struct { (s, given, vs) } else { defaulted(cx, s, at, inferred(cx, id)?, given, vs)? }
       let mut fields: Array[(Int, Int)] = []
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, record, names[i], at)?, vs[i])) }
       if let Some(tag) = wrap {
         let (s, value) = emit(cx, s, at, record, Op.Record(fields))?
         return emit(cx, s, at, t, Op.Variant(tag, [value]))
       }
-      if cx.p.table.native_user {
+      if cx.p.table.language.records {
         return construct(cx, s, at, inferred(cx, id)?, t, fields)
       }
       if let (Ty.Adt(index, _), true) = (t, guarded(cx, inferred(cx, id)?)) {
         let name = cx.p.table.items[index].item.name
-        let constructor = fn(f: resolve.FnSig) { f.decl.file == cx.p.table.items[index].item.span.file && f.function.signature.name.text == name.split("::").last().unwrap() + "@try_from" }
+        // The generated constructor sits at the type's own name. A `try_from`
+        // that the module wrote has another place and other parameters.
+        let item = cx.p.table.items[index].item.span
+        let constructor = fn(f: resolve.FnSig) { f.decl.file == item.file && f.decl.start == item.start && f.function.signature.name.text == name.split("::").last().unwrap() + "@try_from" }
         for i in 0..<s.jobs.len() {
           let job = s.jobs[i]
           if job.source >= 0 && job.lifted.is_none() && constructor(cx.p.functions[job.source]) {
@@ -8348,7 +8682,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           }
         }
       }
-      Op.Record(fields)
+      return emit(cx, s, at, t, Op.Record(fields))
     },
     // The getter of a newtype has one synthetic span for `self` and the
     // field, so the recorded type is not the type of the record.
@@ -8365,7 +8699,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // A bound or a trait object decides before any builtin or intrinsic
     // method that has the same name.
     ExprKind.Method(n) if bound_trait(cx, c[0], n.text) != "" || dynamic(cx, c[0], n.text, at)? => {
-      if cx.p.table.native_user {
+      if cx.p.table.language.members {
         if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
           return Ok(value)
         }
@@ -8381,8 +8715,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let (s, half) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(n.text == "rfft")))
       return prelude_apply(cx, s, at, name, [xs, types.Ty.TyBool], vs.push(half), inferred(cx, id)?)
     },
+    ExprKind.Method(n) if n.text == "to_string" && units.is_complex(inferred(cx, c[0])?) && coded(cx, inferred(cx, c[0])?) => return wasm_text(cx, s, at, vs[0], inferred(cx, c[0])?),
     ExprKind.Method(n) if units.is_complex(inferred(cx, c[0])?) && inferred(cx, c[0])? != units.complex(types.Ty.TyF64) => return complex_quantity_method(cx, s, at, t, n.text, mono.close(cx.p, inferred(cx, c[0])?, at)?, vs),
     ExprKind.Method(n) if inferred(cx, c[0])? == units.complex(types.Ty.TyF64) => match n.text {
+      "abs" => return complex_length(cx, s, at, vs[0]),
       "real" => Op.Field(vs[0], 0),
       "imag" => Op.Field(vs[0], 1),
       "to_string" => Op.Intrinsic("value.text", vs),
@@ -8411,7 +8747,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Method(n) if ir.scientific("ad." + n.text).is_some() && !has_field(cx, inferred(cx, c[0])?, n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Intrinsic("ad." + n.text, vs),
     ExprKind.Method(n) if ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
-    ExprKind.Method(n) if cx.p.table.native_user && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
+    ExprKind.Method(n) if cx.p.table.language.cells && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
       let item = match inferred(cx, c[0])? {
         types.Ty.TyCell(a) => mono.close(cx.p, a, at)?,
         _ => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
@@ -8438,7 +8774,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       // The body of a derived `cmp` cannot be lowered (see value_order).
       "cmp" if vs.len() == 2 && derived_impl(cx.p, inferred(cx, c[0])?) == Some(true) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => {
-        if cx.p.table.native_user {
+        if cx.p.table.language.members {
           if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
             return Ok(value)
           }
@@ -8451,15 +8787,28 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
         return emit(cx, s, at, Ty.Bool, Op.Compare("eq", length, zero))
       },
+      "to_bits" if cx.p.table.fixed && inferred(cx, c[0])? == types.Ty.TyF64 => {
+        let (s, word) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("f64.bits", vs))
+        let (s, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MIN)))
+        return emit(cx, s, at, t, Op.Intrinsic("int.bit_xor", [word, mask]))
+      },
+      "repeat" if cx.p.by_name.contains_key("<prelude>.string_repeated") && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_apply(cx, s, at, "string_repeated", [types.Ty.TyString, types.Ty.TyInt], vs, types.Ty.TyString),
+      "replace" if cx.p.table.fixed && cx.p.by_name.contains_key("<prelude>.string_replacen") && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => {
+        let (str, int) = (types.Ty.TyString, types.Ty.TyInt)
+        let (s, all) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MAX)))
+        return prelude_apply(cx, s, at, "string_replacen", [str, str, str, int], vs.push(all), str)
+      },
       // The conversion is idempotent. Mark the result as widened
       // without adding an instruction to the Core wire protocol.
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyNarrow("F32") => Op.Intrinsic("f64.to_f32", vs),
-      "to_f64" if cx.p.table.library && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
-      "sort_by" if cx.p.table.native_user && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, "sort_between", vs),
+      "to_f64" if cx.p.table.fixed && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
+      "sort_by" if cx.p.table.language.collections && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, "sort_between", vs),
       // A JavaScript number has no stable NaN sign, which this order needs.
       "total_cmp" if unordered_values(cx.p) && inferred(cx, c[0])? == types.Ty.TyF64 => return Err(hir.reject(at, "method total_cmp")),
-      _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
-      "total_cmp" if (cx.p.table.native_user || cx.p.table.queues) && cx.p.by_name.contains_key("<prelude>.total_order") && inferred(cx, c[0])? == types.Ty.TyF64 => {
+      "count" if cx.p.table.fixed && c.len() == 1 && wasm_counted(cx, c[0]) => return prelude_apply(cx, s, at, "iter_length", [inferred(cx, c[0])?], vs, types.Ty.TyInt),
+      _ if cx.p.table.fixed && cx.p.by_name.contains_key("<prelude>." + typed_method(cx, c, n.text)?) && cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" => return prelude_call(cx, s, id, c, typed_method(cx, c, n.text)?, vs),
+      _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, wasm_method(cx, inferred(cx, c[0])?, n.text), vs),
+      "total_cmp" if (cx.p.table.language.collections || cx.p.table.wasm) && cx.p.by_name.contains_key("<prelude>.total_order") && inferred(cx, c[0])? == types.Ty.TyF64 => {
         return prelude_apply(cx, s, at, "total_order", [types.Ty.TyF64, types.Ty.TyF64], vs, types.Ty.TyInt)
       },
       "cmp" if vs.len() == 2 && !nominal(cx.p, inferred(cx, c[0])?) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
@@ -8474,22 +8823,23 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       "push" if vs.len() == 2 => Op.Push(vs[0], vs[1]),
       "view" if vs.len() == 3 => Op.View(vs[0], vs[1], vs[2]),
       "to_array" => Op.Own(vs[0]),
+      "to_upper" | "to_uppercase" | "to_lower" if cx.p.table.fixed && inferred(cx, c[0])? == types.Ty.TyString => return wasm_bounded(cx, emit(cx, s, at, t, Op.Intrinsic(if n.text == "to_lower" { "str.lower" } else { "str.upper" }, vs))?, at),
       "to_upper" | "to_uppercase" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
-      "to_bits" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
-      "to_f32" | "to_f16" | "to_bf16" if (n.text == "to_f32" || cx.p.table.bootstrap || cx.p.table.native_user) => Op.Intrinsic("f64." + n.text, vs),
+      "to_bits" if (cx.p.table.bootstrap || cx.p.table.native.numbers) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
+      "to_f32" | "to_f16" | "to_bf16" if (n.text == "to_f32" || cx.p.table.fixed || cx.p.table.bootstrap || cx.p.table.native.numbers) => Op.Intrinsic("f64." + n.text, vs),
       "is_infinite" | "is_finite" | "is_nan" if ["F32", "F16", "BF16"].iter().any(fn(w: String) { inferred(cx, c[0]) == Ok(types.Ty.TyNarrow(w)) }) => Op.Intrinsic("f64." + n.text, vs),
-      "is_infinite" if inferred(cx, c[0])? == types.Ty.TyF64 || cx.p.table.bootstrap || cx.p.table.native_user => Op.Intrinsic("f64.is_infinite", vs),
+      "is_infinite" if inferred(cx, c[0])? == types.Ty.TyF64 || cx.p.table.bootstrap || cx.p.table.native.numbers => Op.Intrinsic("f64.is_infinite", vs),
       "to_f64" if unsigned(cx, inferred(cx, c[0])?) => return prelude_apply(cx, s, at, "unsigned_to_f64", [types.Ty.TyInt], vs, types.Ty.TyF64),
-      "to_f64" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? != types.Ty.TyInt => return Ok((s, vs[0])),
+      "to_f64" if (cx.p.table.bootstrap || cx.p.table.native.numbers) && inferred(cx, c[0])? != types.Ty.TyInt && !(cx.p.table.fixed && (match inferred(cx, c[0])? { types.Ty.TyFixed(_) => true, _ => false })) => return Ok((s, vs[0])),
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyInt => Op.Intrinsic("int.to_f64", vs),
       _ if inferred(cx, c[0])? == types.Ty.TyChar && yields("char." + n.text, t) => Op.Intrinsic("char." + n.text, vs),
       _ if inferred(cx, c[0])? == types.Ty.TyF64 && yields("f64." + n.text, t) => Op.Intrinsic("f64." + n.text, vs),
       "to_string" if inferred(cx, c[0])? == types.Ty.TyStrView => Op.Own(vs[0]),
       "to_string" => return value_text(cx, s, at, inferred(cx, c[0])?, vs[0]),
       _ => {
-        if cx.p.table.native_user {
+        if cx.p.table.language.members {
           if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
             return Ok(value)
           }
@@ -8516,7 +8866,7 @@ fn forever(cx: Context, before: State, id: Int, body_id: Int, spec: ast.LoopSpec
   }
   let s = cfg.join(initial, at, None, ids)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [], ids)))
-  let frame = cfg.LoopFrame { at, result, depth: s.cleanups.len(), label, header, done: -1, carried: ids }
+  let frame = cfg.LoopFrame { at, result, depth: s.cleanups.len(), label: spec.label, header, done: -1, carried: ids }
   let start = cfg.enter(State { loops: s.loops.push(frame), ..s }, header, ids, 0)
   let (next, _) = expr(cx, measured(cx, check_clauses(cx, start, held)?, held, -1)?, body_id)?
   let extent = site(cx, body_id)
@@ -8570,7 +8920,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let file = f.decl.file
   let src = f.function
   let at = hir.span(file, src.signature.name.span)
-  if src.extern_c || src.test && !p.table.native_user || src.is_lemma {
+  if src.extern_c || src.test && !p.table.language.test_functions || src.is_lemma {
     return Err(hir.reject(at, "function modifier"))
   }
   let names = mono.parameters(f)
@@ -8645,7 +8995,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
     let sig = ir.Signature { item: ir.Named { name: "<generator>", span: at }, params: env, result: g.option, row, ..signature }
     return coroutine(Context { posts: [], ..cx }, jobs, index, owner, sig, defs, locals, generic, Some(g), name, None)
   }
-  if marker == POLL || owns_frame(plan, job) && !plan.generators.contains(job.source) && !(p.table.native_user && marker == 0 && (f.name == "main" || f.name == "@::main")) {
+  if marker == POLL || owns_frame(plan, job) && !plan.generators.contains(job.source) && !(p.table.native.executor_entry && marker == 0 && (f.name == "main" || f.name == "@::main")) {
     let frame = frame_ty(p, plan, jobs, owner)
     let label = if marker == POLL { name + "$poll" } else { name }
     let sig = ir.Signature { item: ir.Named { name: label, span: at }, params: poll_params(at, None, frame), result: frame, ..signature }
@@ -8700,7 +9050,7 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
     if p.table.bootstrap {
       if f.function.test { continue }
       if f.function.extern_c {
-        if f.function.signature.name.text != "shiki_emit_v1" || f.params != [types.Ty.TyArray(types.Ty.TyInt)] || f.result != types.Ty.TyResult(types.Ty.TyInt, types.Ty.TyString) {
+        if !shapes.compiler(p.table) || f.function.signature.name.text != "shiki_emit_v1" || f.params != [types.Ty.TyArray(types.Ty.TyInt)] || f.result != types.Ty.TyResult(types.Ty.TyInt, types.Ty.TyString) {
           return Err(hir.reject(hir.span(f.decl.file, f.function.signature.name.span), "extern C"))
         }
         continue
@@ -8766,10 +9116,8 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
       operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
     }
   }
-  if p.table.bootstrap || p.table.native_user {
-    for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
-  }
-  if p.table.native_user {
+  for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
+  if p.table.native.c_calls {
     for i in 0..<p.roots {
       let f = p.functions[i]
       if !f.function.extern_c { continue }
@@ -8787,14 +9135,14 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
       let mut ps: Array[Ty] = []
       for a in op.params { ps = ps.push(mono.close(p, resolve.lower(p.g, home, [], a.annotation.unwrap())?, at)?) }
       let result = match op.result { Some(t) => mono.close(p, resolve.lower(p.g, home, [], t)?, at)?, None => Ty.Unit }
-      operations = operations.push(ir.Operation { item: ir.Named { name: op.name.text, span: at }, signature: Some((ps, result)) })
+      operations = operations.push(ir.Operation { item: ir.Named { name: m.prefix + op.name.text, span: at }, signature: Some((ps, result)) })
     }
   }
   // During bootstrap, audit each independently queued function even
   // after a failed body. Never verify or emit an incomplete program.
   let mut errors: Array[Problem] = []
   let mut index = 0
-  let plan = if p.table.native_user { async_sm.plan(p) } else { async_sm.empty() }
+  let plan = if p.table.language.coroutines { async_sm.plan(p) } else { async_sm.empty() }
   // The frame enum of each coroutine owner, by owner job.
   let mut owners: Array[Int] = []
   let mut frames: Array[ir.Adt] = []
@@ -8881,27 +9229,37 @@ pub fn native_user(sources: Array[(String, String)], trace_files: Array[(String,
 }
 
 pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
-  let p = hir.native_package(c)?
+  selected(c, features.native(), trace_files)
+}
+
+// What `main` reaches, lowered with `chosen` and without compiler services.
+// The operation table holds only what `chosen` registers (ADR 0367).
+pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  let p = hir.selected(c, chosen)?
   let mut operations: Map[String, Int] = Map.new()
   // Keep IDs in the exact order emitted by instances, including the three
   // console operations. A duplicate must never alias another import.
-  for (i, op) in shapes.user_operations().iter().enumerate() { operations = operations.insert(op.1, i + 3) }
+  for (i, op) in shapes.provided(p.table).iter().enumerate() { operations = operations.insert(op.1, i + 3) }
   // C imports follow the fixed host table; shapes.row grants them to Unsafe.
   for i in 0..<p.roots {
     let f = p.functions[i]
-    if f.function.extern_c { operations = operations.insert("$c." + f.name, operations.len() + 3) }
+    if chosen.native.c_calls && f.function.extern_c { operations = operations.insert("$c." + f.name, operations.len() + 3) }
   }
   for home in p.order {
     let m = p.g.modules[home]
     for op in m.program.operations {
-      if operations.contains_key(op.name.text) {
+      if operations.contains_key(m.prefix + op.name.text) {
         return Err(hir.reject(hir.span(m.file, op.name.span), "duplicate operation " + op.name.text))
       }
-      operations = operations.insert(op.name.text, operations.len() + 3)
+      operations = operations.insert(m.prefix + op.name.text, operations.len() + 3)
     }
   }
-  let table = shapes.Table { bootstrap: false, native_user: true, operations, ..p.table }
+  let table = shapes.Table { bootstrap: false, operations, ..p.table }
   reachable(hir.Package { table, trace_files, ..p }, "main")
+}
+
+pub fn selected_sources(sources: Array[(String, String)], chosen: features.Features) -> Result[ir.Program, Problem] {
+  selected(check.check_package(sources)?, chosen, [])
 }
 
 fn uses_trace(functions: Array[ir.Function], trace: Int) -> Bool {

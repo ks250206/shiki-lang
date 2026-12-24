@@ -306,11 +306,11 @@ pub fn compile(
         let snapshot;
         let input_text = if numeric_package {
             command.arg("--package");
-            snapshot = numeric_snapshot(sources, modules)?;
+            snapshot = numeric_snapshot(sources, modules, Some(true))?;
             &snapshot
         } else if package {
             command.arg("--package");
-            snapshot = wasi_snapshot(sources, modules, true)?;
+            snapshot = wasm_snapshot(sources, modules)?;
             &snapshot
         } else {
             command.arg(&sources[0].0);
@@ -584,7 +584,7 @@ fn relocate(mut d: Diagnostic, snapshot: &str, sources: &[(String, String)]) -> 
     d
 }
 
-/// `emit_snapshot` for the packages of `wasi_snapshot`. The emitter counts
+/// `emit_snapshot` for the packages of `package_snapshot`. The emitter counts
 /// files in the snapshot's order, the caller in the order of `sources`.
 fn emit_package(
     command: Command,
@@ -629,7 +629,7 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
     command.args(["--package", "--gc"]);
-    let snapshot = numeric_snapshot(sources, keys)?;
+    let snapshot = numeric_snapshot(sources, keys, Some(false))?;
     let hex = emit_package(command, &snapshot, sources)?;
     let bytes = shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)?;
     wasmgc::renumber_sites(&bytes, |file| source_file(&snapshot, sources, file))
@@ -644,12 +644,16 @@ pub fn numeric_core(
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
     command.args(["--package", "--core"]);
-    let request = emit_package(command, &numeric_snapshot(sources, keys)?, sources)?;
+    let request = emit_package(command, &numeric_snapshot(sources, keys, None)?, sources)?;
     shiki_compiler::compiler_host::user_core(&request).map_err(io)?
 }
 
-fn numeric_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
-    let mut snapshot = wasi_snapshot(sources, keys, false)?;
+fn numeric_snapshot(
+    sources: &[(String, String)],
+    keys: &[String],
+    wasm: Option<bool>,
+) -> Fallible<String> {
+    let mut snapshot = package_snapshot(sources, keys, wasm)?;
     snapshot.push_str("\0<prelude>\0\0<prelude>\0");
     snapshot.push_str(shiki_interpreter::ir::prelude::SOURCE);
     snapshot.push('\n');
@@ -659,12 +663,25 @@ fn numeric_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<S
     Ok(snapshot)
 }
 
-fn wasi_snapshot(
+/// A package for the Wasm emitter, with the prelude it may need.
+fn wasm_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
+    let mut snapshot = package_snapshot(sources, keys, Some(true))?;
+    snapshot.push_str("\0<prelude>\0\0<prelude>\0");
+    snapshot.push_str(shiki_compiler::compiler_host::PRELUDE);
+    snapshot.push('\n');
+    snapshot.push_str(shiki_interpreter::ir::prelude::COMPLEX);
+    snapshot.push('\n');
+    snapshot.push_str(shiki_interpreter::ir::prelude::BASIC);
+    Ok(snapshot)
+}
+
+/// `wasm` selects the sources of the Wasm targets, and there WASI or not.
+fn package_snapshot(
     sources: &[(String, String)],
     keys: &[String],
-    providers: bool,
+    wasm: Option<bool>,
 ) -> Fallible<String> {
-    use shiki_compiler::compiler_host::provider_source;
+    use shiki_compiler::compiler_host::{provider_source, wasm_source};
     // Match cli.gather's preorder. The portable facades import std.science
     // and std.wire. Core file IDs must follow the reachable imports of these
     // sources, including the implicit std.octets import.
@@ -698,11 +715,15 @@ fn wasi_snapshot(
                 | "std.text"
                 | "std.time"
         );
-        let facade = if providers || portable {
+        let facade = if let Some(wasi) = wasm {
+            wasm_source(&module, wasi)
+        } else if portable {
             provider_source(&module)
         } else {
             None
         };
+        // A module with its own source keeps the path that errors name.
+        let facade = facade.filter(|text| inputs.get(module.as_str()).is_none_or(|i| i.2 != *text));
         let (local, path, text) = if let Some(text) = facade {
             ("", format!("{module}.shiki"), text)
         } else {
@@ -730,18 +751,6 @@ fn wasi_snapshot(
         );
         fields.extend([module, local.to_owned(), path, text.to_owned()]);
     }
-    if providers {
-        fields.extend([
-            "<prelude>".into(),
-            String::new(),
-            "<prelude>".into(),
-            format!(
-                "{}\n{}",
-                shiki_compiler::compiler_host::PRELUDE,
-                shiki_interpreter::ir::prelude::BASIC
-            ),
-        ]);
-    }
     Ok(fields.join("\0"))
 }
 
@@ -754,7 +763,7 @@ pub fn wasi_benchmark(
     warmup: usize,
     fixed: usize,
 ) -> Fallible<(usize, Vec<u64>)> {
-    let snapshot = wasi_snapshot(sources, modules, target == "wasip2")?;
+    let snapshot = wasm_snapshot(sources, modules)?;
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WASI emitter unavailable"))?;
     command

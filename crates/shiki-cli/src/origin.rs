@@ -155,6 +155,13 @@ pub fn apply(source: &str, edits: &[(usize, usize, String)]) -> (String, Origin)
     out.finish()
 }
 
+/// The `text` of an edit without the marks of its copied parts.
+pub fn plain(source: &str, text: &str) -> String {
+    let mut out = Rewrite::new(source);
+    out.replace(0..0, text);
+    out.out
+}
+
 impl Origin {
     /// A text that no pass changed.
     pub fn same(source: &str) -> Self {
@@ -269,6 +276,31 @@ impl Origin {
             }
         }
         Self(out)
+    }
+
+    /// The source range that `range` of this text is a copy of, if one piece
+    /// holds all of it.
+    pub fn copied_from(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let [p] = self.within(range.clone()) else {
+            return None;
+        };
+        let inside = p.kind == Kind::Copied
+            && !range.is_empty()
+            && p.at <= range.start
+            && range.end <= p.at + p.len;
+        inside.then(|| p.from + (range.start - p.at)..p.from + (range.end - p.at))
+    }
+
+    /// The first copy in this text of `range` of the source.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub fn copy_of(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let p = self.0.iter().find(|p| {
+            p.kind == Kind::Copied
+                && !range.is_empty()
+                && p.from <= range.start
+                && range.end <= p.from + p.len
+        })?;
+        Some(p.at + (range.start - p.from)..p.at + (range.end - p.from))
     }
 
     fn within(&self, range: Range<usize>) -> &[Piece] {

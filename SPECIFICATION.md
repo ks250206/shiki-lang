@@ -1033,6 +1033,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | --- | --- |
 | [ADR 0359](specification/0359-practical-syntax-and-stdlib-additions.md) | 実用で不足する小さな構文と標準 API |
 
+### Phase 15 の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0367](specification/0367-wasm-core-lowering-and-ownership.md) | 共通の Core lowering と Native 専用機能の境界・Wasm の所有権 |
+
 ### 原子シミュレーションの基盤（#682）の設計記録
 
 | ADR | 項目 |

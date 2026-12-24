@@ -1,0 +1,18 @@
+// Issue #661. Typed JSON, written and read back. The counters of the decoder
+// are the evidence: they do not depend on the clock.
+struct Item { id: Int, name: String, score: F64, tags: Array[String], parent: Option[Int] }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let items: Array[Item] = Array.from_fn(2000, fn(i: Int) {
+    Item {
+      id: i, name: "item " + i.to_string(), score: i.to_f64() / 4.0, tags: ["a", "b\n"],
+      parent: if i % 3 == 0 { None } else { Some(i / 3) },
+    }
+  })
+  let text = Json.encode(items)?
+  let back: Array[Item] = Json.decode(text)?
+  let mut sum = 0.0
+  for item in back { sum += item.score }
+  println((text.byte_len(), back.len(), sum, back[7].name, back[7].parent))
+  Ok(())
+}

@@ -1,0 +1,10 @@
+// The arms cover every Int, so no wildcard is needed.
+fn sign(n: Int) -> String {
+  match n {
+    -9223372036854775808..=-1 => "negative",
+    0 => "zero",
+    1..=9223372036854775807 => "positive",
+  }
+}
+
+fn main() effects { Console } { println(sign(-3) + " " + sign(0) + " " + sign(9)) }

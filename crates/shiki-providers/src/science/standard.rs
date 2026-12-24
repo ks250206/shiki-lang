@@ -1,6 +1,6 @@
 // The interpreter files of the same name. The legacy generated crate embeds
 // them in the same way.
-#[cfg(feature = "calendar")]
+#[cfg(any(feature = "calendar", target_family = "wasm", test))]
 #[path = "../../../shiki-interpreter/src/standard/calendar.rs"]
 pub(super) mod calendar;
 #[path = "../../../shiki-interpreter/src/standard/common.rs"]
@@ -19,7 +19,7 @@ pub(super) mod netcdf;
 pub(super) mod parquet;
 #[path = "../../../shiki-interpreter/src/standard/random.rs"]
 pub(super) mod random;
-#[cfg(feature = "raster")]
+#[cfg(any(feature = "raster", target_family = "wasm", test))]
 #[path = "../../../shiki-interpreter/src/standard/raster.rs"]
 pub(super) mod raster;
 #[path = "../../../shiki-interpreter/src/standard/sciformat.rs"]
@@ -28,4 +28,23 @@ pub(super) mod sciformat;
 mod sparse;
 #[path = "../../../shiki-interpreter/src/standard/tiff.rs"]
 pub(super) mod tiff;
+/// The other computing builtins, which only the Wasm targets call (#643).
+/// Native archives keep one provider per domain (ADR 0313).
+macro_rules! wasm_only {
+    ($($path:literal $name:ident)*) => {$(
+        #[cfg(any(target_family = "wasm", test))]
+        #[path = $path]
+        pub(super) mod $name;
+    )*};
+}
+wasm_only! {
+    "../../../shiki-interpreter/src/standard/binary.rs" binary
+    "../../../shiki-interpreter/src/standard/compress.rs" compress
+    "../../../shiki-interpreter/src/standard/crypto_portable.rs" crypto
+    "../../../shiki-interpreter/src/standard/exact.rs" exact
+    "../../../shiki-interpreter/src/standard/pattern.rs" pattern
+}
+#[cfg(any(target_family = "wasm", test))]
+use common::fixed_bytes;
 use common::{BYTE_LIMIT, Data, array, array_slice, bytes, int, result, string, text};
+const PLAYGROUND: bool = false;

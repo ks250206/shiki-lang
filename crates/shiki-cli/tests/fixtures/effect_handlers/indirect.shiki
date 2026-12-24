@@ -1,0 +1,32 @@
+// Closures, function items, operations as values, trait objects and prelude
+// callbacks. Each one takes the row of the callback.
+effect Log(message: String)
+effect Next(x: Int) -> Int
+
+trait Job { fn run(self: Self, x: Int) -> Int effects { Next } }
+
+struct Scale { by: Int }
+
+impl Job for Scale { fn run(self: Self, x: Int) -> Int effects { Next } { Next(x) * self.by } }
+
+fn twice[T](f: fn(T) -> T effects { | e }, x: T) -> T effects { | e } { f(f(x)) }
+
+fn both(f: fn(Int) -> Int effects { | e }, g: fn(Int) -> Int effects { | e }, x: Int) -> Int effects { | e } { g(f(x)) }
+
+fn dispatch(job: dyn Job) -> Int effects { Next } { job.run(4) }
+
+fn work() -> Int effects { Next, Log } {
+  let offset = 5
+  [1, 2, 3].iter().for_each(fn(x: Int) effects { Log } { Log("item " + (x + offset).to_string()) })
+  let total = [1, 2, 3].iter().fold(0, fn(sum: Int, x: Int) effects { Next } { sum + Next(x) + offset })
+  Log("total " + total.to_string())
+  twice(Next, 1) + both(fn(x: Int) { x + 1 }, fn(x: Int) effects { Log, Next } { Log("g");
+    Next(x)
+  }, 10) + dispatch(Scale { by: 3 })
+}
+
+fn main() effects { Console } {
+  let base = 100
+  let logged = fn() effects { Next, Console } { Log.handle(work, fn(m: String) effects { Console } { println("log " + m) }) }
+  println(Next.handle(logged, fn(x: Int) { x + base }))
+}
