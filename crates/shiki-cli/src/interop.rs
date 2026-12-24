@@ -415,8 +415,8 @@ pub fn component(
     }
     let (snapshot, text) = snapshot(sources)?;
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
-    let report =
-        emit_component(program, checked, &snapshot, target, path, json).map_err(|mut failure| {
+    let report = emit_component(program, checked, &snapshot, target, path, json).map_err(
+        |mut failure| {
             let problems = match &mut failure {
                 Failure::Checked(problems) => problems.as_mut_slice(),
                 Failure::Emitted(d) => std::slice::from_mut(d),
@@ -431,7 +431,8 @@ pub fn component(
                 d.span = Span::default();
             }
             failure
-        })?;
+        },
+    )?;
     crate::pipeline::enter_direct("build", target);
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
     crate::pipeline::published("direct", bytes.len() as usize);
