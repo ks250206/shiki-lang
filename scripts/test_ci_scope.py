@@ -58,12 +58,20 @@ class Scope(unittest.TestCase):
 
     def test_lone_adr_and_specification_md(self):
         adr = classify("pull_request", [b"specification/0349-host-provider-abi-v2.md"])
-        self.assertFalse(adr["docs_only"])
-        self.assertEqual(_enabled(adr), {"rust"})
+        self.assertTrue(adr["docs_only"])
+        self.assertEqual(_enabled(adr), {"guide"})
+
+        review = classify("pull_request", [b"specification/reviews/phase-13-2d-lowering.md"])
+        self.assertTrue(review["docs_only"])
+        self.assertEqual(_enabled(review), {"guide"})
 
         spec_index = classify("pull_request", [b"SPECIFICATION.md"])
-        self.assertFalse(spec_index["docs_only"])
-        self.assertEqual(_enabled(spec_index), {"rust", "guide"})
+        self.assertTrue(spec_index["docs_only"])
+        self.assertEqual(_enabled(spec_index), {"guide"})
+
+        changelog = classify("pull_request", [b"CHANGELOG.md"])
+        self.assertTrue(changelog["docs_only"])
+        self.assertEqual(_enabled(changelog), {"guide"})
 
     def test_providers_test_and_adr_and_docs_skips_selfhost(self):
         flags = classify(
@@ -78,10 +86,10 @@ class Scope(unittest.TestCase):
         self.assertFalse(flags["docs_only"])
         self.assertEqual(_enabled(flags), {"rust", "guide"})
 
-    def test_benchmark_markdown_only_runs_rust(self):
+    def test_benchmark_markdown_only_is_docs_only(self):
         flags = classify("pull_request", [b"benchmarks/data/native-columnar.md"])
-        self.assertFalse(flags["docs_only"])
-        self.assertEqual(_enabled(flags), {"rust"})
+        self.assertTrue(flags["docs_only"])
+        self.assertEqual(_enabled(flags), {"guide"})
 
     def test_compiler_only_covers_all_compiler_consumers(self):
         flags = classify(
@@ -91,7 +99,7 @@ class Scope(unittest.TestCase):
         self.assertFalse(flags["docs_only"])
         self.assertEqual(
             _enabled(flags),
-            {"rust", "selfhost", "gpu_check", "gpu", "interop", "guide"},
+            {"rust", "selfhost", "platform_native", "gpu", "interop", "guide"},
         )
 
     def test_shiki_rt_covers_all_runtime_consumers(self):
@@ -105,7 +113,7 @@ class Scope(unittest.TestCase):
             {
                 "rust",
                 "selfhost",
-                "gpu_check",
+                "platform_native",
                 "gpu",
                 "interop",
                 "transports",
@@ -126,7 +134,7 @@ class Scope(unittest.TestCase):
         self.assertFalse(flags["docs_only"])
         self.assertEqual(
             _enabled(flags),
-            {"rust", "selfhost", "gpu_check", "gpu", "guide"},
+            {"rust", "selfhost", "platform_native", "gpu", "guide"},
         )
 
     def test_formal_only_runs_core_proof_and_rust(self):
@@ -144,7 +152,7 @@ class Scope(unittest.TestCase):
         self.assertFalse(flags["docs_only"])
         self.assertEqual(
             _enabled(flags),
-            {"rust", "selfhost", "gpu_check", "gpu", "interop", "guide"},
+            {"rust", "selfhost", "platform_native", "gpu", "interop", "guide"},
         )
 
     def test_host_providers_run_native_consumers(self):
@@ -192,6 +200,7 @@ class Scope(unittest.TestCase):
             b"benchmarks/simd/dot.shiki",
             b"benchmarks/gpu/attention.shiki",
             b"unknown-dir/file.txt",
+            b"unknown-dir/README.md",
             b"compiler/../Cargo.toml",
             b"docs/src/content/docs/a.md\nCargo.toml",
         ]:

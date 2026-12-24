@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
@@ -15,11 +16,13 @@ permissions:
 jobs:
   scope:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
+      draft: ${{ steps.draft.outputs.draft }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
       rust: ${{ steps.scope.outputs.rust }}
       selfhost: ${{ steps.scope.outputs.selfhost }}
-      gpu_check: ${{ steps.scope.outputs.gpu_check }}
+      platform_native: ${{ steps.scope.outputs.platform_native }}
       gpu: ${{ steps.scope.outputs.gpu }}
       proof: ${{ steps.scope.outputs.proof }}
       core: ${{ steps.scope.outputs.core }}
@@ -31,7 +34,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
+      - id: draft
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+            echo "draft=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+          fi
       - run: python3 -B scripts/test_ci_scope.py
+      - run: python3 -B scripts/test_ci_workflow.py
       - run: python3 -B scripts/test_pre_ci.py
       - run: python3 -B scripts/test_selfhost_bootstrap.py
       - run: python3 -B scripts/test_stage2_native.py
@@ -43,6 +54,7 @@ jobs:
       - run: python3 -B scripts/test_cleanroom_e2e.py
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py
+      - run: python3 scripts/check_spec_links.py
       - run: python3 -B scripts/test_version_sync.py
       - run: python3 scripts/wasm_matrix.py check
       - run: python3 -B scripts/test_wasm_matrix.py
@@ -57,12 +69,14 @@ jobs:
       - id: scope
         run: python3 scripts/ci_scope.py >> "$GITHUB_OUTPUT"
 
+  # Designated writer for `linux-release` rust-cache on main.
   release:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.rust == 'true'
+    if: needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -72,15 +86,13 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
-      - name: Install Wasmtime
-        run: |
-          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
-          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-wasmtime
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-wasi-artifacts
@@ -93,7 +105,7 @@ jobs:
       contents: read
       actions: read
     needs: scope
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -107,14 +119,16 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-release
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
       - run: |
           ulimit -s 65536 || true
           python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2 --keep-stage2-standalone target/selfhost-bootstrap/standalone --keep-stage2-artifacts dist/stage2
+      # Non-blocking historical baseline lookup (main only; falls back to recording measurements).
       - name: Get the last successful main baseline if available
         if: github.event_name != 'pull_request'
         env:
@@ -194,13 +208,13 @@ jobs:
 
   selfhost:
     needs: [scope, selfhost-bootstrap, wasi-artifacts]
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
+        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -212,18 +226,13 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-release
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
-      - name: Install Wasmtime
-        run: |
-          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
-          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-wasmtime
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-wasi-artifacts
@@ -248,6 +257,33 @@ jobs:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
           SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
 
+  # Fails on any `legacy_fallback` of a default Native build (ADR 0368). All
+  # suites of the repository, with its proofs; the programs and proofs of
+  # benchmarks-shiki (--external) are checked by hand. Parallelized independently
+  # of selfhost shards.
+  native-coverage:
+    needs: [scope, selfhost-bootstrap]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-release
+          cache-bin: false
+          save-if: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - id: z3-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -267,9 +303,15 @@ jobs:
             cp /var/cache/apt/archives/*.deb ~/.cache/z3-debs/
             sudo dpkg -i ~/.cache/z3-debs/*.deb
           fi
-      # Fails on any `legacy_fallback` of a default Native build (ADR 0368). All
-      # suites of the repository, with its proofs; the programs and proofs of
-      # benchmarks-shiki (--external) are checked by hand.
+      - name: Build native provider archives and CLI
+        run: |
+          cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
+          cargo +stable build --locked --release -p shiki-cli --bin shiki
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
       - name: Check that default Native builds are pure AOT
         env:
           SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
@@ -277,7 +319,6 @@ jobs:
           COVERAGE_SHARD: ${{ matrix.shard }}
         run: |
           ulimit -s 65536 || true
-          cargo +stable build --locked --release -p shiki-cli --bin shiki
           python3 -B scripts/native_aot.py --shard "$COVERAGE_SHARD" --jobs 4 --report "target/native-aot-${COVERAGE_SHARD%/*}.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
@@ -286,25 +327,63 @@ jobs:
           path: target/native-aot-*.json
           if-no-files-found: ignore
 
+  # Embedded Stage 2 WASI 0.2 / component / route verification, parallelized independently of selfhost shards.
+  selfhost-wasi:
+    needs: [scope, selfhost-bootstrap, wasi-artifacts]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-release
+          cache-bin: false
+          save-if: false
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: ./.github/actions/install-wasmtime
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: target/wasm32-wasip1/release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-stage2
           path: target/selfhost-bootstrap/stage2
+      - name: Build native provider archives
+        run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
       - name: Exercise WASI 0.2 commands, HTTP, sockets and typed components with embedded Stage 2
         env:
           SHIKI_REQUIRE_WASI: '1'
           SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
           SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
         run: |
+          ulimit -s 65536 || true
           cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_host --test wasi_http_sockets --test wasm_provider_contract --test interop --test selfhost_routes
       # Uses the CLI with Stage 2 that the step above built. Timing runs in wasm-perf.yml.
       - name: Check Wasm routes, sizes and output against their budgets
-        if: matrix.shard == '1/4'
+        if: matrix.shard == '1/2'
         run: |
           python3 -B scripts/bench_wasm.py --check --json target/wasm-check.json
           SHIKI_BENCH_WASM_CLI=target/release/shiki python3 -B scripts/test_bench_wasm.py Live
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always() && matrix.shard == '1/4'
+        if: always() && matrix.shard == '1/2'
         with:
           name: shiki-wasm-check
           path: target/wasm-check.json
@@ -312,8 +391,8 @@ jobs:
 
   # A shard cannot tell that another one lost an input.
   native-aot:
-    needs: [scope, selfhost]
-    if: needs.scope.outputs.selfhost == 'true'
+    needs: [scope, native-coverage]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -328,44 +407,60 @@ jobs:
           path: target/native-aot
       - run: python3 -B scripts/native_aot.py --combine target/native-aot/native-aot-[1-4].json
 
+  # Designated writer for `linux-dev` rust-cache on main (shard 1/2 only).
+  # Runs on Draft PRs as well for fast feedback.
   rust:
     needs: [scope, wasi-artifacts]
     if: needs.scope.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Install stable toolchain with rustfmt and clippy
+        if: matrix.shard == '1/2'
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Install stable toolchain
+        if: matrix.shard != '1/2'
+        run: rustup toolchain install stable --profile minimal
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: linux-dev-debug0
+          shared-key: linux-dev
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo +stable fmt --all --check
-      - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == '1/2' }}
+      - if: matrix.shard == '1/2'
+        run: cargo +stable fmt --all --check
+      - if: matrix.shard == '1/2'
+        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
-      - name: Install Wasmtime
-        run: |
-          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
-          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-wasmtime
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
       - name: Build native provider archives for development CLI tests
         run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-      - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
-      - run: cargo +stable test --workspace --locked --doc
-      - run: cargo +stable test --locked -p shiki-rt --all-features
+      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
+      - if: matrix.shard == '1/2'
+        run: cargo +stable test --workspace --locked --doc
+      - if: matrix.shard == '1/2'
+        run: cargo +stable test --locked -p shiki-rt --all-features
       - name: Check Shiki formatting when proof job is skipped
-        if: needs.scope.outputs.proof != 'true'
+        if: matrix.shard == '1/2' && needs.scope.outputs.proof != 'true'
         run: |
           cargo +stable build --locked -p shiki-cli --bin shiki
           ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
@@ -374,14 +469,19 @@ jobs:
     needs: scope
     if: needs.scope.outputs.proof == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: linux-dev-debug0
+          shared-key: linux-dev
           cache-bin: false
           save-if: false
       - id: z3-cache
@@ -418,7 +518,7 @@ jobs:
 
   backends:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -426,21 +526,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-release
           cache-bin: false
           save-if: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - name: Install Wasmtime
-        run: |
-          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
-          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-wasmtime
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
@@ -459,7 +558,7 @@ jobs:
 
   portable:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -467,21 +566,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-release
           cache-bin: false
           save-if: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - name: Install Wasmtime
-        run: |
-          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
-          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-wasmtime
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
@@ -499,19 +597,26 @@ jobs:
 
   interop:
     needs: scope
-    if: needs.scope.outputs.interop == 'true'
+    if: needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-dev
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
@@ -546,12 +651,11 @@ jobs:
   # path that those use.
   component-helper:
     needs: [scope, selfhost-bootstrap]
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
       MANIFEST: crates/shiki-component-helper/Cargo.toml
     steps:
@@ -559,11 +663,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            .
-            crates/shiki-component-helper
+          shared-key: linux-release
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - run: cargo fmt --manifest-path "$MANIFEST" --check
       - run: cargo build --locked --release --manifest-path "$MANIFEST"
       - run: cargo clippy --locked --all-targets --manifest-path "$MANIFEST" -- -D warnings
@@ -588,36 +690,35 @@ jobs:
   # separate results. jco is a reference and cannot fail the job.
   wac:
     needs: scope
-    if: needs.scope.outputs.interop == 'true'
+    if: needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup target add wasm32-unknown-unknown
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            .
-            tests/wac
+          shared-key: linux-release
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install wac, wasm-tools and Wasmtime
+          save-if: false
+      - uses: ./.github/actions/install-wasmtime
+      - name: Install wac and wasm-tools
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           base=https://github.com/bytecodealliance
           curl -fsSL -o wac "$base/wac/releases/download/v0.12.1/wac-cli-x86_64-unknown-linux-musl"
           curl -fsSL -o wasm-tools.tar.gz "$base/wasm-tools/releases/download/v1.264.0/wasm-tools-1.264.0-x86_64-linux.tar.gz"
-          curl -fsSL -o wasmtime.tar.xz "$base/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz"
           sha256sum --check --strict <<'SUMS'
           44413a0362da713548f4d7e60aa83fc1b8053edfaaf62ddbcff3f26e6c4be308  wac
           cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  wasm-tools.tar.gz
-          a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32  wasmtime.tar.xz
           SUMS
           chmod +x wac
           tar -xzf wasm-tools.tar.gz --strip-components=1
-          tar -xJf wasmtime.tar.xz --strip-components=1
           echo "$PWD" >> "$GITHUB_PATH"
       - run: cargo build --locked --release -p shiki-cli --bin shiki
       - name: Build the Rust and Shiki components
@@ -655,6 +756,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -670,20 +772,27 @@ jobs:
           path: audit.json
           if-no-files-found: error
 
+  # Designated writer for `linux-wasi` rust-cache on main.
   wasi-artifacts:
     needs: scope
     if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-wasip1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-wasi
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: rustup target add wasm32-wasip1
       - run: python scripts/candidate.py --export-wasi-dir dist/wasi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -693,18 +802,23 @@ jobs:
 
   package-linux:
     needs: [scope, wasi-artifacts, selfhost-bootstrap]
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal --component rust-docs
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-release
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: rustup component add rust-docs
+          save-if: false
       - run: python -B scripts/test_candidate.py
       - run: python -B scripts/test_cleanroom_e2e.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -724,8 +838,9 @@ jobs:
 
   candidate-linux:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
@@ -762,10 +877,7 @@ jobs:
             cargo build --release --locked --manifest-path "$baseline/Cargo.toml" --target-dir "$PWD/target"
             cp target/release/shiki "$RUNNER_TEMP/shiki-$baseline"
           done
-      - name: Install Wasmtime
-        run: |
-          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
-          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-wasmtime
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
@@ -814,18 +926,22 @@ jobs:
           path: conformance.json
           if-no-files-found: error
 
+  # Designated writers for `mac-release` and `win-release` rust-cache on main.
   candidate:
     needs: [scope, wasi-artifacts, selfhost-bootstrap]
-    if: needs.scope.outputs.selfhost == 'true'
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
+            cache-key: mac-release
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+            cache-key: win-release
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
@@ -835,6 +951,7 @@ jobs:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: ${{ matrix.cache-key }}
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup component add rust-docs
@@ -851,21 +968,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - &install-desktop-wasmtime
-        name: Install Wasmtime
-        shell: bash
-        run: |
-          base=https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            name=wasmtime-v51.0.0-x86_64-windows
-            curl -fsSL "$base/$name.zip" -o wasmtime.zip
-            python -m zipfile -e wasmtime.zip .
-            cygpath -w "$PWD/$name" >> "$GITHUB_PATH"
-          else
-            name=wasmtime-v51.0.0-aarch64-macos
-            curl -fsSL "$base/$name.tar.xz" | tar -xJ
-            echo "$PWD/$name" >> "$GITHUB_PATH"
-          fi
+      - uses: ./.github/actions/install-wasmtime
       - run: python scripts/candidate.py --target ${{ matrix.target }} --wasi-dir dist/wasi --stage2-dir dist/stage2
       - name: Test the ZIP offline
         shell: bash
@@ -881,53 +984,71 @@ jobs:
           path: target/candidate
           if-no-files-found: error
 
-  gpu-check:
-    needs: scope
-    if: needs.scope.outputs.gpu_check == 'true'
+  # Required macOS/Windows platform verification (Native, JIT, WasmGC, object link,
+  # SIMD, parallel_array, and GPU feature compile check). Reuses `shiki-wasi-artifacts`
+  # instead of rebuilding wasm32-wasip1. Designated writers for `mac-dev` / `win-dev`.
+  # Non-blocking/optional checks (perf measurements in wasm-perf.yml, historical
+  # baseline comparison, real GPU hardware tests, and Pages deployment) are separate.
+  platform-native:
+    needs: [scope, wasi-artifacts]
+    if: needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2025]
+        include:
+          - os: macos-15
+            cache-key: mac-dev
+          - os: windows-2025
+            cache-key: win-dev
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: ${{ matrix.cache-key }}
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Validate WasmGC types and execute scalar and composite modules in Node
-        env:
-          CARGO_PROFILE_DEV_DEBUG: 0
         run: cargo test --locked -p shiki-interpreter -p shiki-cli --test wasmgc
       - run: cargo check --locked --features gpu
       - run: cargo test --locked -p shiki-interpreter --test native_clif --test native_jit --test native_tail_jump --test native_array_loops --test native_pass_interactions --test native_slots --test native_direct_calls --test native_value_ops --test native_slot_reuse --test native_reuse --test native_reuse_slots
       # shiki run/test --target jit and C99 object dev link on each host ABI (ADR 0274, ADR 0275).
       - run: cargo test --locked -p shiki-cli --test jit --test native_object --test native_value_ops --test selfhost_link
-      - *install-desktop-wasmtime
-      - name: Build the WASI runner for portable SIMD tests
-        shell: bash
-        run: |
-          rustup target add wasm32-wasip1
-          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
+      - uses: ./.github/actions/install-wasmtime
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: target/wasm32-wasip1/release
       - run: cargo test --locked -p shiki-cli --test portable_simd --test parallel_array
 
   transports:
     needs: scope
-    if: needs.scope.outputs.transports == 'true'
+    if: needs.scope.outputs.transports == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-dev
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pip
@@ -943,17 +1064,24 @@ jobs:
 
   gpu:
     needs: [scope, selfhost-bootstrap]
-    if: needs.scope.outputs.gpu == 'true'
+    if: needs.scope.outputs.gpu == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal --component clippy
       - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-dev
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -980,34 +1108,36 @@ jobs:
           jq -e '.target == "cpu,gpu" and [.benchmarks[].target] == ["cpu","gpu"] and all(.benchmarks[]; .samples == 10 and .medianNs > 0)' comparison.json
       - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 
+  # Lean formal build and independent arithmetic proof-term checks (wasmgc runs in `release`).
   core:
     needs: scope
-    if: needs.scope.outputs.core == 'true'
+    if: needs.scope.outputs.core == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
       - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
         with:
           lake-package-directory: formal
           build: "true"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: linux-dev
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 24
-      - name: Validate WasmGC types and execute scalar and composite modules in Node
-        env:
-          CARGO_PROFILE_DEV_DEBUG: 0
-        run: cargo test --locked -p shiki-interpreter -p shiki-cli --test wasmgc
+          save-if: false
       - name: Check independently generated arithmetic proofs with Lean
-        env:
-          CARGO_PROFILE_DEV_DEBUG: 0
         run: cargo test --locked -p shiki-cli --test proof_terms -- --ignored
 
   editor:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: editors/vscode
@@ -1035,10 +1165,12 @@ jobs:
       && needs.audit.result == 'success'
       && needs.scope.outputs.guide == 'true'
       && (needs.scope.outputs.selfhost != 'true'
+          || needs.scope.outputs.draft == 'true'
           || (needs.package-linux.result == 'success' && needs.candidate-linux.result == 'success'))
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: docs
@@ -1056,13 +1188,13 @@ jobs:
           save-if: false
       - run: rustup target add wasm32-wasip1
       - name: Check guide examples
-        if: needs.scope.outputs.selfhost != 'true'
+        if: needs.scope.outputs.selfhost != 'true' || needs.scope.outputs.draft == 'true'
         working-directory: .
         run: |
           cargo test --locked -p shiki-interpreter --test guide
       - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.scope.outputs.selfhost == 'true'
+        if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
         with:
           name: shiki-conformance
           path: docs/public
@@ -1071,7 +1203,7 @@ jobs:
           name: shiki-audit
           path: docs/public
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.scope.outputs.selfhost == 'true'
+        if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
           path: docs/public/downloads
@@ -1083,10 +1215,12 @@ jobs:
           name: shiki-vscode
           path: docs/dist
       - run: node --test scripts/links.test.mjs
-        if: needs.scope.outputs.selfhost == 'true'
+        if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
       - run: node --test --test-name-pattern="^(Pages links|guide contains every feature|current CLI labels)" scripts/links.test.mjs
-        if: needs.scope.outputs.selfhost != 'true'
+        if: needs.scope.outputs.selfhost != 'true' || needs.scope.outputs.draft == 'true'
 
+  # Non-gating Pages build and deployment artifact job (excluded from `ci-required`).
+  # Designated writer for `docs-pages` rust-cache on main.
   pages:
     needs: [scope, editor, package-linux, candidate-linux, candidate, audit]
     if: >-
@@ -1098,6 +1232,7 @@ jobs:
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: docs
@@ -1143,3 +1278,44 @@ jobs:
           path: docs/dist
           retention-days: 1
           if-no-files-found: error
+
+  # Single required status check for branch protection / repository ruleset.
+  # Fails on Draft PRs so Draft PRs can never merge before running the full matrix.
+  ci-required:
+    needs:
+      - scope
+      - audit
+      - editor
+      - wasi-artifacts
+      - rust
+      - release
+      - selfhost-bootstrap
+      - selfhost
+      - native-coverage
+      - native-aot
+      - selfhost-wasi
+      - backends
+      - portable
+      - component-helper
+      - package-linux
+      - candidate-linux
+      - candidate
+      - platform-native
+      - interop
+      - wac
+      - transports
+      - gpu
+      - core
+      - proof
+      - guide
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Evaluate required CI gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft || false }}
+        run: python3 -B scripts/ci_gate.py

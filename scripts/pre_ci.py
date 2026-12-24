@@ -72,6 +72,7 @@ def main():
 
     for script in (
         "scripts/test_ci_scope.py",
+        "scripts/test_ci_workflow.py",
         "scripts/test_pre_ci.py",
         "scripts/test_selfhost_bootstrap.py",
         "scripts/test_stage2_native.py",

@@ -12,7 +12,7 @@ from native_coverage import PAGES, fences, module_title, page_examples
 ALL_JOBS = (
     "rust",
     "selfhost",
-    "gpu_check",
+    "platform_native",
     "gpu",
     "proof",
     "core",
@@ -21,8 +21,13 @@ ALL_JOBS = (
     "guide",
 )
 
-_ROOT_DOCS = {b"README.md", b"README.ja.md", b"SECURITY.md"}
-_SPEC_ROOT_DOCS = _ROOT_DOCS | {b"SPECIFICATION.md"}
+_ROOT_DOCS = {
+    b"README.md",
+    b"README.ja.md",
+    b"SECURITY.md",
+    b"CHANGELOG.md",
+    b"SPECIFICATION.md",
+}
 # Docs pages rendered with Candidate/conformance/status artifacts or asserted by
 # the artifact-dependent tests in docs/scripts/links.test.mjs.
 _ARTIFACT_SENSITIVE_DOCS = {
@@ -63,6 +68,16 @@ def _is_guide_markdown(path):
     )
 
 
+def _is_spec_markdown(path):
+    # ADR & review markdown under specification/; specification/*.json and other files fail open.
+    return path.startswith(b"specification/") and path.endswith(b".md")
+
+
+def _is_benchmark_markdown(path):
+    # Markdown benchmark reports only; executable benchmarks fail open.
+    return path.startswith(b"benchmarks/") and path.endswith(b".md")
+
+
 def compared_examples(path, text):
     """The examples of a page that scripts/native_coverage.py compares, each with
     the module that its fence declares for the later ones (`title="..."`), or
@@ -85,7 +100,12 @@ def examples_changed(path, old, new):
 def docs_only(event, paths, examples=frozenset()):
     return event == "pull_request" and bool(paths) and not examples and all(
         _is_safe_path(path)
-        and (path in _ROOT_DOCS or _is_guide_markdown(path))
+        and (
+            path in _ROOT_DOCS
+            or _is_guide_markdown(path)
+            or _is_spec_markdown(path)
+            or _is_benchmark_markdown(path)
+        )
         for path in paths
     )
 
@@ -119,16 +139,12 @@ def classify(event, paths, examples=frozenset()):
         if not _is_safe_path(path) or _is_build_config(path):
             return _full()
 
-        if path in _SPEC_ROOT_DOCS or _is_guide_markdown(path):
+        if path in _ROOT_DOCS or _is_guide_markdown(path):
             flags["guide"] = True
             if path in examples:
                 flags["selfhost"] = True
-        elif (
-            path.startswith(b"specification/")
-            and path.endswith(b".md")
-            and b"/" not in path[len(b"specification/"):]
-        ):
-            # Top-level ADR markdown only; specification/*.json and subdirs fall through.
+        elif _is_spec_markdown(path):
+            # ADR/review markdown only; specification/*.json and other files fall through.
             pass
         elif path.startswith(b"editors/"):
             flags["guide"] = True
@@ -141,25 +157,25 @@ def classify(event, paths, examples=frozenset()):
         ):
             # Test-only fixtures & headers are exercised by rust + release; never linked into CLI.
             pass
-        elif path.startswith(b"benchmarks/") and path.endswith(b".md"):
+        elif _is_benchmark_markdown(path):
             # Markdown benchmark reports only; executable benchmarks fail open.
             pass
         elif path.startswith(b"compiler/"):
             # Compiler changes affect Stage 2, macOS/Windows selfhost_link, gpu_core_stage2,
             # interop dev CLI (wit/component/browser/wasip2), and guide oracle/signatures.
             flags["selfhost"] = True
-            flags["gpu_check"] = True
+            flags["platform_native"] = True
             flags["gpu"] = True
             flags["interop"] = True
         elif path.startswith(b"crates/shiki-rt/"):
             flags["selfhost"] = True
-            flags["gpu_check"] = True
+            flags["platform_native"] = True
             flags["gpu"] = True
             flags["interop"] = True
             flags["transports"] = True
         elif path.startswith(b"crates/shiki-gpu/"):
             flags["selfhost"] = True
-            flags["gpu_check"] = True
+            flags["platform_native"] = True
             flags["gpu"] = True
         elif path.startswith(
             (b"crates/shiki-host-providers/src/", b"crates/shiki-host-providers/include/")
@@ -169,7 +185,7 @@ def classify(event, paths, examples=frozenset()):
             flags["guide"] = True
         elif path.startswith(b"crates/shiki-providers/src/"):
             flags["selfhost"] = True
-            flags["gpu_check"] = True
+            flags["platform_native"] = True
             flags["gpu"] = True
             flags["interop"] = True
             flags["guide"] = True
@@ -182,12 +198,15 @@ def classify(event, paths, examples=frozenset()):
 
     # Enforce DAG & main-parity invariants:
     # - gpu depends on selfhost-bootstrap.
+    # - platform_native depends on wasi-artifacts (which runs when rust=true).
     # - selfhost/runtime changes can affect conformance.json & docs/scripts/links.test.mjs
     #   (checkBackendOracle & compiler/signatures.shiki) enforced by pages on main.
     if flags["gpu"]:
         flags["selfhost"] = True
     if flags["selfhost"]:
         flags["guide"] = True
+    if flags["platform_native"]:
+        flags["rust"] = True
     return flags
 
 
