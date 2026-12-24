@@ -1,0 +1,44 @@
+// Streams over files (ADR 0382), without `Io.buffer`: also for the builds that
+// bundle the interpreter.
+import std.archive
+import std.compress
+async fn main() -> Result[Unit, String] effects { Console, Async, FileSystem } {
+  let w = await compress.gzip_writer(await Fs.create_writer("a.gz")?)?
+  await Io.write(w, "one\ntwo\n")?
+  await compress.finish(w)?
+  let r = await compress.gzip_reader(await Fs.open_reader("a.gz")?, 100)?
+  println(await Io.read_line(r)?)
+  println(await Io.read_line(r)?)
+  let small = await compress.gzip_reader(await Fs.open_reader("a.gz")?, 5)?
+  println(await Io.read(small, 100))
+  let cut = await compress.zstd_writer(await Fs.create_writer("cut.zst")?)?
+  await Io.write(cut, "lost")?
+  println(await Io.close(cut))
+  let back = await compress.zstd_reader(await Fs.open_reader("cut.zst")?, 100)?
+  println(await Io.read(back, 100))
+  let t = await archive.tar_gz_writer(await Fs.create_writer("a.tar.gz")?)?
+  let entry = await archive.tar_create(t, archive.tar_header("in/a.txt", 5))?
+  await Io.write(entry, "hello")?
+  await Io.close(entry)?
+  await archive.tar_finish(t)?
+  let limits = archive.StreamLimits { max_entries: 10, max_entry_bytes: 100, max_total_bytes: 10000 }
+  let tr = await archive.tar_gz_reader(await Fs.open_reader("a.tar.gz")?, limits)?
+  match await archive.tar_next(tr)? {
+    Some(e) => { println(e.name);
+      println(await Io.read(e.reader, 100)?)
+    }
+    None => println("empty"),
+  }
+  let z = await archive.zip_writer(await Fs.create_writer("a.zip")?)?
+  let one = await archive.zip_create(z, archive.zip_header("in/b.txt"))?
+  await Io.write(one, "zipped")?
+  match await archive.zip_create(z, archive.zip_header("../b")) {
+    Ok(_) => println("accepted"),
+    Err(e) => println(e),
+  }
+  await archive.zip_finish(z)?
+  let zr = await archive.zip_reader(await Fs.open_reader("a.zip")?, limits)?
+  println(zr.entries.len())
+  println(await Io.read(await archive.zip_open(zr, zr.entries[0])?, 100)?)
+  Ok(())
+}

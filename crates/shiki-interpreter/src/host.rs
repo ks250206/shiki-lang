@@ -11,10 +11,12 @@ mod files;
 mod gc;
 mod io;
 pub(crate) use io::stdout as io_stdout;
+pub(crate) use stream::wraps;
 mod network;
 mod process;
 mod rpc;
 mod serial;
+mod stream;
 mod structured;
 mod sync;
 mod system;
@@ -888,7 +890,8 @@ impl Policy {
             | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
             | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" | "Fs.csv"
             | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes"
-            | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" => {
+            | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" | "Fs.read_at"
+            | "Fs.seek" | "Fs.position" | "Fs.write_at" => {
                 return self
                     .files
                     .call(name, a, self.file_limit.0)

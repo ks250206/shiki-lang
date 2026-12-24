@@ -1293,6 +1293,164 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
     }
 }
 
+/// ADR 0381. A target without random file access says so at build time, also
+/// when a program reaches the operation through std.io or std.fs.
+#[test]
+fn random_file_access_is_rejected_on_other_targets() {
+    let reader = "let r = await Fs.open_reader(\"f\")?\n  ";
+    for (op, body) in [
+        (
+            "read_at",
+            format!("{reader}println(await io.read_at(r, 0, 1)?)"),
+        ),
+        (
+            "seek",
+            format!("{reader}println(await io.seek(r, io.SeekFrom.End(0))?)"),
+        ),
+        (
+            "position",
+            format!("{reader}println(await Fs.position(r)?)"),
+        ),
+        ("write_at", "await fs.write_at(\"f\", 0, [1])?".into()),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("main.shiki"),
+            format!(
+                "import std.io\nimport std.fs\nasync fn main() -> Result[Unit, String] effects {{ Console, Async, FileSystem }} {{\n  {body}\n  Ok(())\n}}\n"
+            ),
+        )
+        .unwrap();
+        // The compiler rejects the operations together, by name. Two of them
+        // cover both modules on the targets that it generates.
+        let targets: &[&str] = match op {
+            "seek" | "write_at" => &["js", "wasm", "wasip2", "wasm-gc"],
+            _ => &["js"],
+        };
+        for target in targets {
+            let output = shiki_command()
+                .current_dir(dir.path())
+                .args(["build", "main.shiki", "--target", target, "--format=json"])
+                .args(["-o", "out"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{op} {target}");
+            let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(
+                diagnostic["code"], "SHK-B001",
+                "{op} {target}: {diagnostic}"
+            );
+            // A program that opens a reader stops there on JS, and Wasm-GC has
+            // no async functions.
+            let expected = match *target {
+                "wasm-gc" => "async",
+                "js" if op != "write_at" => "Fs.open_reader",
+                _ => &format!("Fs.{op}"),
+            };
+            let message = diagnostic["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{op} {target}: {diagnostic}");
+            assert!(!dir.path().join("out").exists(), "{op} {target}");
+        }
+    }
+}
+
+/// ADR 0382. `--pipeline legacy` bundles the interpreter for programs that use
+/// files, so their streams work there.
+#[test]
+fn streaming_compression_over_files_agrees_in_bundled_builds() {
+    let dir = tempdir().unwrap();
+    let main = include_str!("fixtures/host/streaming_files.shiki");
+    fs::write(dir.path().join("main.shiki"), main).unwrap();
+    for name in ["run", "native"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+        fs::write(
+            dir.path().join(format!("{name}.json")),
+            format!(r#"{{"files":{{"root":"{name}","allow":["read","create","modify"]}}}}"#),
+        )
+        .unwrap();
+    }
+    let run = shiki_command()
+        .current_dir(dir.path())
+        .args(["run", "main.shiki", "--policy", "run.json"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let build = shiki_command()
+        .current_dir(dir.path())
+        .args(["build", "main.shiki", "--target", "native"])
+        .args(["--pipeline", "legacy", "-o", "out"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let native = std::process::Command::new(dir.path().join("out"))
+        .current_dir(dir.path())
+        .args(["--policy", "native.json"])
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&run.stdout)
+    );
+    for file in ["a.gz", "cut.zst", "a.tar.gz", "a.zip"] {
+        assert_eq!(
+            fs::read(dir.path().join("native").join(file)).unwrap(),
+            fs::read(dir.path().join("run").join(file)).unwrap(),
+            "{file}"
+        );
+    }
+}
+
+/// ADR 0382. Generated code has no streaming codecs. The buffered functions of
+/// the same modules still build; `wasm_provider_contract` covers them on Wasm.
+#[test]
+fn streaming_compression_is_rejected_on_other_targets() {
+    let dir = tempdir().unwrap();
+    let build = |source: &str, target: &[&str], out: &str| {
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        shiki_command()
+            .current_dir(dir.path())
+            .args(["build", "main.shiki", "--format=json", "-o", out])
+            .arg("--target")
+            .args(target)
+            .output()
+            .unwrap()
+    };
+    for (op, body) in [
+        (
+            "Compress.open_reader",
+            "let r = await compress.gzip_reader(await Fs.open_reader(\"f\")?, 10)?\n  println(await Io.read(r, 1)?)",
+        ),
+        (
+            "Compress.open_writer",
+            "let t = await archive.tar_writer(await Fs.create_writer(\"f\")?)?\n  await archive.tar_finish(t)?",
+        ),
+    ] {
+        let source = format!(
+            "import std.archive\nimport std.compress\nasync fn main() -> Result[Unit, String] effects {{ Console, Async, FileSystem }} {{\n  {body}\n  Ok(())\n}}\n"
+        );
+        for target in [&["js"][..], &["wasm"], &["wasip2"], &["wasm-gc"]] {
+            let output = build(&source, target, "out");
+            assert!(!output.status.success(), "{op} {target:?}");
+            let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr)
+                .unwrap_or_else(|e| panic!("{op} {target:?}: {e} {output:?}"));
+            assert_eq!(diagnostic["code"], "SHK-B001", "{target:?}: {diagnostic}");
+            // JavaScript has no file streams and Wasm-GC no async functions.
+            let expected = match target[0] {
+                "wasm-gc" => "async",
+                "js" => "",
+                _ => op,
+            };
+            let message = diagnostic["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{op} {target:?}: {diagnostic}");
+            assert!(!dir.path().join("out").exists(), "{op} {target:?}");
+        }
+    }
+    let buffered = "import std.archive\nfn main() effects { Console } {\n  println(archive.to_tar([]).map(fn(b: Array[Int]) { b.len() }))\n}\n";
+    let output = build(buffered, &["js"], "out.js");
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn portable_nn_regression_agrees_bit_for_bit() {
     // Issue #133: MSE training shares the CNN runtime, so a ReLU network trains

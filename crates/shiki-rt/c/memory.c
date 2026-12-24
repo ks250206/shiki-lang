@@ -18,6 +18,9 @@ U shiki_rt_check_abi(U expected) { return expected == SHIKI_RT_ABI_VERSION; }
 #ifdef SHIKI_NET
 #include <shiki_host_net.h>
 #endif
+#ifdef SHIKI_STREAMS
+#include <shiki_providers.h>
+#endif
 typedef struct Header Header;
 typedef struct Slot Slot;
 struct Slot {
@@ -112,6 +115,19 @@ static const char net_types[][24] = {
 static int net_kind(const Header *h) {
   uintptr_t at = (uintptr_t)h->descriptor - (uintptr_t)net_types;
   return at < sizeof net_types ? (int)(at / sizeof net_types[0]) : -1;
+}
+#endif
+
+#ifdef SHIKI_STREAMS
+// Wrapped streams of host_streams.c (ADR 0382). They display like the handle
+// inside them, but every operation tells them apart by the address.
+enum { STREAM_TYPES = 7 };
+static const char stream_types[STREAM_TYPES][16] = {
+  "<FileReader>", "<FileWriter>", "<ByteBuffer>", "<Stdin>", "<Stdout>",
+  "<Stderr>", "<TcpStream>"
+};
+static int stream_owned(const Header *h) {
+  return (uintptr_t)h->descriptor - (uintptr_t)stream_types < sizeof stream_types;
 }
 #endif
 
@@ -348,6 +364,10 @@ static void release(Frame *f, Slot *v) {
 #endif
 #ifdef SHIKI_NET
     if (net_kind(h) >= 0) shiki_host_v2_resource_release((uint64_t)h->fields[0].word);
+#endif
+#ifdef SHIKI_STREAMS
+    // The loop above released the stream inside. The codec writes nothing.
+    if (stream_owned(h)) shiki_provider_v1_stream_drop((ShikiProviderStream *)(uintptr_t)h->fields[0].word);
 #endif
     switch (h->layout) {
     case PAYLOAD_SEPARATE: free(h->fields); break;

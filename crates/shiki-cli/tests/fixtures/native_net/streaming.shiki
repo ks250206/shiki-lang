@@ -1,0 +1,55 @@
+module main
+
+import std.archive as archive
+import std.compress as compress
+import std.io as io
+
+// Compressed streams and archives over TCP (ADR 0382). Arguments: a peer that
+// returns what it receives, and one that never answers.
+async fn lines(at: String, n: Int) -> Result[(Int, Option[String]), String] effects { Async, Network } {
+  let s = await Tcp.connect(at)?
+  let w = await compress.gzip_writer(s)?
+  for i in 0..<n { await io.write_line(w, format("line {}", i))? }
+  await compress.finish(w)?
+  let r = await compress.gzip_reader(s, 100000)?
+  let mut last: Option[String] = None
+  let mut size = 0
+  // The peer keeps the connection open, so stop before its end.
+  for _ in 0..<n {
+    last = await io.read_line(r)?
+    size += last.unwrap().len()
+  }
+  await Io.close(r)?
+  await Io.close(s)?
+  Ok((size, last))
+}
+
+async fn packed(at: String) -> Result[Unit, String] effects { Async, Console, Network } {
+  let s = await Tcp.connect(at)?
+  let t = await archive.tar_writer(await compress.deflate_writer(s)?)?
+  println(await Io.write(s, "raw"))
+  println(await Io.read(s, 3))
+  await archive.tar_add(t, archive.entry("a", [1, 2, 3])?)?
+  await archive.tar_finish(t)?
+  await Io.close(s)?
+  println(await Io.write(s, "x"))
+  println(await archive.tar_add(t, archive.entry("b", [])?))
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  println(await lines(args[0], 3000))
+  println(await Task.join(lines(args[0], 500), lines(args[0], 700), lines(args[0], 900)))
+  println(await packed(args[0]))
+
+  // An answer that never comes, and a task that stops waiting for it.
+  let s = await Tcp.connect(args[1])?
+  let r = await compress.zstd_reader(s, 10)?
+  println(await Io.read(r, 1))
+  println(await Io.read(r, 1))
+  let s = await Tcp.connect(args[1])?
+  let r = await compress.gzip_reader(s, 10)?
+  println((await Task.timeout(30, io.read_line(r))).is_err())
+  Ok(())
+}

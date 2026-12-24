@@ -365,6 +365,13 @@ impl<'a> Vm<'a> {
                         }
                     })
                 }
+                s if crate::sync_api::file_operation(s) || crate::sync_api::stream_operation(s) => {
+                    return Err(Diagnostic::new(
+                        "SHK-B001",
+                        span,
+                        format!("{s} requires the native interpreter"),
+                    ));
+                }
                 s if crate::sync_api::operation(s).is_some() => portable::channel(
                     &crate::sync_api::operation(s).unwrap(),
                     self.arguments(args, env).await?,

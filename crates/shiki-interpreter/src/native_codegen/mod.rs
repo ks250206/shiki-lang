@@ -328,11 +328,20 @@ pub const USER_HOST: &[&str] = &[
     "Fs.rename",
     "Fs.append_text",
     "Fs.append_writer",
+    "Fs.read_at",
+    "Fs.seek",
+    "Fs.position",
+    "Fs.write_at",
     "Fs.replace_text",
     "Fs.replace_bytes",
     "Fs.create_temp_dir",
     "Fs.create_temp_file",
     "Fs.remove_temp",
+    "Compress.open_reader",
+    "Compress.open_writer",
+    "Compress.finish",
+    "Compress.read_frame",
+    "Compress.write_frame",
     "Io.stdin",
     "Io.stdout",
     "Io.stderr",
@@ -447,6 +456,9 @@ fn posix_host(name: &str) -> bool {
                 | "csv"
                 | "next_record"
                 | "close_records"
+                | "read_at"
+                | "seek"
+                | "position"
         ),
         _ => false,
     }
@@ -464,6 +476,11 @@ pub fn uses_process(core: &ir::Program<ir::core::Function>) -> bool {
 /// the client of the component helper (ADR 0365).
 pub fn uses_wit(core: &ir::Program<ir::core::Function>) -> bool {
     performs(core, |name| name.starts_with("Wit."))
+}
+
+/// Whether the runtime must include wrapped streams and their codecs.
+pub fn uses_streams(core: &ir::Program<ir::core::Function>) -> bool {
+    performs(core, crate::sync_api::stream_operation)
 }
 
 fn performs(core: &ir::Program<ir::core::Function>, mut wanted: impl FnMut(&str) -> bool) -> bool {
@@ -525,6 +542,10 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
         "Cli.read_line" | "Sys.home_dir" => (0, option(ok, &text)),
         "Env.get" | "Fs.next" | "Io.read_line" => (1, option(ok, &text)),
         "Fs.read_bytes" | "Random.bytes" | "Io.contents" => (1, bytes(ok)),
+        "Fs.read_at" => (3, bytes(ok)),
+        "Fs.seek" => (3, *ok == IrTy::Int),
+        "Fs.position" => (1, *ok == IrTy::Int),
+        "Fs.write_at" => (3, *ok == IrTy::Unit),
         "Io.read" => (2, option(ok, &bytes)),
         "Io.read_until" => (3, option(ok, &bytes)),
         "Fs.next_record" => (
@@ -546,6 +567,21 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
         "Io.write" | "Fs.write_text" | "Fs.write_bytes" | "Fs.replace_text"
         | "Fs.replace_bytes" | "Fs.append_text" | "Fs.rename" => (2, *ok == IrTy::Unit),
         "Cli.progress" => (3, *ok == IrTy::Unit),
+        // The result is the type of the handle inside.
+        "Compress.open_reader" => (
+            3,
+            ["FileReader", "ByteBuffer", "Stdin", "TcpStream"]
+                .into_iter()
+                .any(handle),
+        ),
+        "Compress.open_writer" => (
+            3,
+            ["FileWriter", "ByteBuffer", "Stdout", "Stderr", "TcpStream"]
+                .into_iter()
+                .any(handle),
+        ),
+        "Compress.finish" => (1, *ok == IrTy::Unit),
+        "Compress.read_frame" | "Compress.write_frame" => (3, bytes(ok)),
         "Fs.open_reader" => (1, handle("FileReader")),
         "Fs.create_writer" | "Fs.append_writer" => (1, handle("FileWriter")),
         "Fs.lines" => (1, handle("FileLines")),

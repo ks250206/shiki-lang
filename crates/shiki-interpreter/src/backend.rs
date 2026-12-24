@@ -219,10 +219,11 @@ fn compute_always_answered(
         }
         match &e.kind {
             Call(n, args) => {
-                // The signatures of the TCP server are declarations without an
-                // implementation (ADR 0377): report them as host operations.
+                // Declarations without an implementation (ADR 0377, ADR 0381):
+                // report them as host operations.
                 if !fn_by_name.contains_key(n.text.as_str())
                     || crate::sync_api::tcp_operation(&n.text).is_some()
+                    || crate::sync_api::file_operation(&n.text)
                 {
                     (queue.visit)(&n.name, mask);
                 }
@@ -450,6 +451,8 @@ struct Lower<'a> {
     coop_sync: HashSet<usize>,
     /// A WASI module, which has no file access (ADR 0183).
     wasm: bool,
+    /// Whether the program uses file access, so its streams are files.
+    files: bool,
     /// Host operations that an enclosing handler of the task being lowered
     /// answers, as in `Http.handle(Http.get(..), get)` (ADR 0183).
     answered: Vec<&'static str>,
@@ -1203,11 +1206,40 @@ impl Checked<'_> {
         Ok(out)
     }
 
+    /// Whether the program uses file access. The checker records the `Fs`
+    /// operations it knows. Those of [`crate::sync_api::file_operation`] are
+    /// declarations to it, so their calls are found here (ADR 0381).
+    fn uses_files(&self) -> bool {
+        let found = |f: &Function| {
+            f.body.any(&mut |e: &Expr| {
+                let name = match &e.kind {
+                    ExprKind::Call(n, _) => &n.text,
+                    ExprKind::Var(n) => &n.text,
+                    _ => return false,
+                };
+                crate::sync_api::file_operation(name)
+            })
+        };
+        self.runtime.contains("files")
+            || self.program.functions.iter().any(found)
+            || self
+                .program
+                .impls
+                .iter()
+                .flat_map(|i| &i.methods)
+                .any(found)
+            || self.globals.inherited.iter().any(|(_, _, f)| found(f))
+    }
+
     /// The runtime modules a program carries: the standard modules it uses,
     /// the codec runtime and file access (ADR 0183).
     fn runtime_modules(&self, wasm: bool) -> Modules {
-        let files = self.runtime.contains("files") && !wasm;
+        let uses_files = self.uses_files();
+        let files = uses_files && !wasm;
         let mut standard = self.runtime.clone();
+        if uses_files {
+            standard.insert("files");
+        }
         // Scene imports the byte and image types even for the Edition 2026
         // plotting APIs. Retain their host codecs only for reachable calls.
         // Library builds without an entry must keep all exported roots.
@@ -1332,7 +1364,7 @@ impl Checked<'_> {
                 .enumerate()
                 .filter(|(_, f)| {
                     f.asynchronous
-                        && crate::sync_api::operation(&f.name.text).is_none()
+                        && !crate::sync_api::stub(&f.name.text)
                         && !f.generator
                         && !crate::is_c_import(f)
                         && !f.ghost
@@ -1347,6 +1379,7 @@ impl Checked<'_> {
                 .collect(),
             coop_sync: HashSet::new(),
             wasm,
+            files: self.uses_files(),
             answered: Vec::new(),
             always_answered: compute_always_answered(self.program, self, |_, _| {}),
             current_always_answered: 0,
@@ -3857,6 +3890,11 @@ impl Lower<'_> {
             writeln!(out,"pub(crate) fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{crate::bytes::run({:?},&args,{:?})}}",op.name(),f.name.span).unwrap();
             return;
         }
+        // Reached when the operation is passed as a function value.
+        if self.files && !self.wasm && crate::sync_api::file_operation(&f.name.text) {
+            writeln!(out,"pub(crate) async fn {id}(args:Vec<V>,_:usize)->Fallible<V>{{host::fs({:?},args,{:?}).await}}",f.name.text,f.name.span).unwrap();
+            return;
+        }
         self.current_always_answered = self
             .always_answered
             .get(&(std::ptr::from_ref(f) as usize))
@@ -4303,6 +4341,18 @@ impl Lower<'_> {
                 {
                     format!("bootstrap_host({name:?},{},{span:?})", self.args(args))
                 }
+                // Only the interpreter and the runtime of Native Core link
+                // the codecs of wrapped streams (ADR 0382).
+                _ if crate::sync_api::stream_operation(name) => {
+                    self.unsupported.get_or_insert_with(|| {
+                        Diagnostic::new(
+                            "SHK-B001",
+                            n.span,
+                            format!("{name} requires the native interpreter or --target native with --pipeline core"),
+                        )
+                    });
+                    String::new()
+                }
                 "Task.join" | "Task.select" | "Task.zip" => {
                     if name != "Task.select"
                         && !self.wasm
@@ -4407,7 +4457,7 @@ impl Lower<'_> {
                 "Io.read" | "Io.read_line" | "Io.read_until" | "Io.write" | "Io.flush"
                 | "Io.close"
                     if !self.wasm
-                        && self.checked.runtime.contains("files")
+                        && self.files
                         && !self.checked.globals.functions.contains_key(name)
                         && !self.locals.contains(name) =>
                 {
@@ -4430,7 +4480,8 @@ impl Lower<'_> {
                 // File access of native programs (ADR 0183).
                 _ if name.starts_with("Fs.")
                     && crate::check::effects::substitutions(name).is_none()
-                    && !self.checked.globals.functions.contains_key(name)
+                    && (!self.checked.globals.functions.contains_key(name)
+                        || crate::sync_api::file_operation(name))
                     && !self.locals.contains(name)
                     && !self.wasm =>
                 {
@@ -4453,7 +4504,8 @@ impl Lower<'_> {
                 }
                 _ if name.starts_with("Fs.")
                     && crate::check::effects::substitutions(name).is_none()
-                    && !self.checked.globals.functions.contains_key(name)
+                    && (!self.checked.globals.functions.contains_key(name)
+                        || crate::sync_api::file_operation(name))
                     && !self.locals.contains(name) =>
                 {
                     self.unsupported.get_or_insert_with(|| {

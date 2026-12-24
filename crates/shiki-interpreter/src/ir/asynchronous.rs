@@ -419,7 +419,7 @@ impl<'a> Machine<'a> {
         let E::Call(n, args) = &e.kind else {
             return None;
         };
-        let resource = crate::sync_api::operation(&n.text).is_some();
+        let resource = crate::sync_api::stub(&n.text);
         if !resource && let Some(sig) = self.checked.globals.functions.get(&n.text) {
             let args = args
                 .iter()

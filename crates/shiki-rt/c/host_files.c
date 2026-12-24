@@ -325,6 +325,39 @@ static const char *files_call(Frame *f, const char *name, int root, char *path,
     return error;
 }
 
+// Fs.write_at. The offset is one of the file's own positions, so a write may
+// run past the end but never leaves a gap, and only growth meets the limit.
+static const char *files_patch(char *path, const char *shown, int64_t offset, Slot arg) {
+    const unsigned char *data;
+    size_t n;
+    unsigned char *owned;
+    int fd = -1;
+    struct stat st;
+    Place p;
+    const char *error = host_data(arg, &data, &n, &owned);
+    if (error) return error;
+    if (n > grants.limit) error = "byte limit exceeded";
+    else if (!(error = place_open(roots[MODIFY_ROOT], path, shown, &p))) {
+        uint64_t at = 0, size;
+        if (!strcmp(p.leaf, ".")) error = "cannot modify the granted root";
+        else if (!(error = place_regular(&p, O_WRONLY, &fd, &st))) {
+            size = (uint64_t)st.st_size;
+            error = host_position(0, offset, size, &at);
+            if (!error && at+n > size && at+n > grants.limit)
+                error = host_error("file would exceed %zu bytes", (size_t)grants.limit);
+            for (size_t done = 0; !error && done < n;) {
+                ssize_t put = pwrite(fd, data+done, n-done, (off_t)(at+done));
+                if (put > 0) done += (size_t)put;
+                else if (!put || errno != EINTR) error = host_os(put ? errno : EIO, shown);
+            }
+            if (close(fd) && !error) error = host_os(errno, shown);
+        }
+        place_close(&p);
+    }
+    free(owned);
+    return error;
+}
+
 static const char *files_replacement(const char *name, char *path, const char *shown, Slot arg) {
     const unsigned char *data;
     size_t n, len = strlen(path);
@@ -659,6 +692,7 @@ static const char *host_file(Context *ctx, Frame *f, const char *name, int root,
     }
 #ifndef _WIN32
     else if (!strncmp(name, "Fs.replace_", 11)) error = files_replacement(name, path, shown, args[1]);
+    else if (!strcmp(name, "Fs.write_at")) error = files_patch(path, shown, args[1].word, args[2]);
     else error = files_call(f, name, root, path, shown, args[1], v);
 #else
     (void)root;

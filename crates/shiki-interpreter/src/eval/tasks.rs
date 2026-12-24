@@ -323,6 +323,9 @@ impl Vm<'_> {
                     crate::host::outcome(self.policy.call(&self.control, &op, &args, None), t.span)?
                 } else if let Some(op) = crate::sync_api::tcp_operation(&callee.text) {
                     crate::host::outcome(self.policy.call(&self.control, op, &args, None), t.span)?
+                } else if crate::sync_api::stub(&callee.text) {
+                    let result = self.host_operation(&callee.text, &args);
+                    crate::host::outcome(result, t.span)?
                 } else if let Some(sig) = self.globals.functions.get(&callee.text) {
                     self.invoke_at(sig.function, args, t.span)?
                 } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {
@@ -397,13 +400,9 @@ impl Vm<'_> {
                         return Err(error);
                     }
                     crate::host::outcome(response, t.span)?
-                } else if callee.text.starts_with("Io.")
-                    && matches!(args.first(), Some(Value::Handle("Stdout", _)))
+                } else if callee.text.starts_with("Io.") || crate::host::wraps(&callee.text, &args)
                 {
-                    // `Io` operations on Stdout share the sink of println
-                    // (ADR 0082). Other tasks, such as `Mutex.new(out)`,
-                    // only carry the handle.
-                    let result = crate::host::io_stdout(self.out, &callee.text, &args);
+                    let result = self.host_operation(&callee.text, &args);
                     crate::host::outcome(result, t.span)?
                 } else {
                     let schema = self.globals.codecs.get(&callee.span);
@@ -424,6 +423,24 @@ impl Vm<'_> {
             return Err(Diagnostic::new("SHK-R009", t.span, "task cancelled"));
         }
         Ok(value)
+    }
+
+    /// An operation on a stream. The wrapped stream of ADR 0382 performs the
+    /// operations on its own stream through this function too.
+    fn host_operation(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        if crate::sync_api::stream_operation(name) || crate::host::wraps(name, args) {
+            let policy = self.policy;
+            return policy.wrapped_stream(name, args, &mut |name, args| {
+                self.host_operation(name, args)
+            });
+        }
+        if name.starts_with("Io.") && matches!(args.first(), Some(Value::Handle("Stdout", _))) {
+            // `Io` operations on Stdout share the sink of println
+            // (ADR 0082). Other tasks, such as `Mutex.new(out)`,
+            // only carry the handle.
+            return crate::host::io_stdout(self.out, name, args);
+        }
+        self.policy.call(&self.control, name, args, None)
     }
 
     pub(super) fn await_task(&mut self, expr: &Expr, env: &mut Env) -> Eval {

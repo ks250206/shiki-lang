@@ -1,6 +1,8 @@
 //! Consolidated integration test binary (autotests = false in Cargo.toml).
 //! Keeps every test file at its original path while avoiding per-file linking.
 
+#[path = "support/extended.rs"]
+mod support_extended;
 #[path = "support/http.rs"]
 mod support_http;
 
@@ -60,6 +62,8 @@ mod exact_arithmetic;
 mod fft;
 #[path = "file_lines.rs"]
 mod file_lines;
+#[path = "file_random_access.rs"]
+mod file_random_access;
 #[path = "file_root.rs"]
 mod file_root;
 #[path = "fitting.rs"]
@@ -168,6 +172,8 @@ mod stdlib_tier2;
 mod stdlib_tier3;
 #[path = "stiff.rs"]
 mod stiff;
+#[path = "streaming_compression.rs"]
+mod streaming_compression;
 #[path = "struct_defaults.rs"]
 mod struct_defaults;
 #[path = "system.rs"]

@@ -1,8 +1,11 @@
 //! Named modules in preceding fences are available to later examples on the page.
 //! Compare output blocks byte for byte, including line endings.
-use shiki_interpreter::{check, with_standard_module};
-use shiki_syntax::load;
+use extended::load_extended;
+use shiki_interpreter::check;
 use std::{fs, path::Path};
+
+#[path = "support/extended.rs"]
+mod extended;
 
 /// C declarations (ADR 0375) and portable SIMD types (ADR 0328) are lowered
 /// after loading, as `shiki` does; the kernels get a file id past every
@@ -38,30 +41,9 @@ fn verify_page(path: &Path, fence: &str) -> usize {
             source.push_str(s);
             source.push('\n');
         }
-        // The declarations that `shiki` adds before the frozen checker runs
-        // (ADR 0326, ADR 0377).
-        let mut sync = shiki_interpreter::sync_api::Prelude::default();
-        let mut sources = vec![(location.clone(), source.clone())];
-        let entry = sync.prepare(&source);
-        let mut program = load(&entry, |path, _| {
-            let mut text = with_standard_module(
-                path,
-                modules
-                    .get(path)
-                    .cloned()
-                    .ok_or(std::io::ErrorKind::NotFound.into()),
-            )?;
-            if path == "std.net" {
-                text.push_str(include_str!("../../shiki-cli/src/net_extensions.shiki.in"));
-            }
-            sources.push((path.to_owned(), text.clone()));
-            Ok(sync.prepare(&text))
-        })
-        .unwrap_or_else(|e| panic!("{location}: {e:?}"));
-        sync.install(&mut program, &mut sources)
+        let mut program = load_extended(&source, |path| modules.get(path).cloned())
             .unwrap_or_else(|e| panic!("{location}: {e:?}"));
         lower(&mut program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
-        shiki_interpreter::sync_api::resolve_closes(&mut program);
         // A fence titled "<package>/src/lib.shiki" defines that package's entry point.
         let library = opener
             .strip_prefix(opener_tag.as_str())
@@ -215,10 +197,8 @@ fn std_reference_examples() {
             continue;
         }
         let title = code.lines().next().unwrap_or_default().to_owned();
-        let mut program = load(&code, |path, _| {
-            with_standard_module(path, Err(std::io::ErrorKind::NotFound.into()))
-        })
-        .unwrap_or_else(|e| panic!("{title}: {e:?}"));
+        let mut program =
+            load_extended(&code, |_| None).unwrap_or_else(|e| panic!("{title}: {e:?}"));
         lower(&mut program).unwrap_or_else(|e| panic!("{title}: {e:?}"));
         let checked = check(&program).unwrap_or_else(|e| panic!("{code}\n{e:?}"));
         let mut output = vec![];

@@ -32,6 +32,8 @@ macro_rules! fixture {
 // After the macro it uses.
 #[path = "selfhost/protocols.rs"]
 mod protocols;
+#[path = "selfhost/streaming.rs"]
+mod streaming;
 
 fn compiler() -> &'static Path {
     static STAGE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();

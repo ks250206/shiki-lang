@@ -487,34 +487,39 @@ static uint32_t net_until(uint64_t id, Slot v) {
 
 // ---- operations ----------------------------------------------------------
 
-static const NetRow *net_find(Frame *f, const Site *s, const char *name, Slot a) {
+static const NetRow *net_find(const char *name, const Slot *args, U count) {
     int known = 0;
     for (size_t i = 0; i < sizeof net_table / sizeof *net_table; ++i) {
         const NetRow *row = &net_table[i];
         if (*name != *row->name || strcmp(name, row->name)) continue;
-        if (*name == 'I' && !net_accepts('T', a)) return NULL;
+        if (*name == 'I' && !net_accepts('T', args[0])) return NULL;
         const char *p = row->args;
         int optional = 0, valid = 1;
         U n = 0;
-        for (; *p && valid && n < s->n; ++p) {
+        for (; *p && valid && n < count; ++p) {
             if (*p == '?') { optional = 1; continue; }
-            valid = net_accepts(*p, f->slots[s->ids[n++]]);
+            valid = net_accepts(*p, args[n++]);
         }
-        if (valid && n == s->n && (!*p || optional || *p == '?')) return row;
+        if (valid && n == count && (!*p || optional || *p == '?')) return row;
         known = 1;
     }
     static const NetRow invalid = {NULL, NULL, 0, 0, NULL};
     return known ? &invalid : NULL;
 }
 
-static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, Slot a) {
-    const NetRow *row = net_find(f, s, name, a);
+// Returns -1 for an operation of another module, 0 with a value or an error,
+// 1 after a trap or a cancellation, and 2 when the task has to wait.
+static int net_call(Context *ctx, Frame *f, const Site *s, const char *name, const Slot *args,
+                    U count, int resumable, Slot *v, const char **error) {
+    const NetRow *row = net_find(name, args, count);
+    *error = NULL;
     if (!row) return -1;
     if (!row->begin) return (int)report(ctx, s, 9, "invalid native host call");
     ShikiHostV2Op *op = NULL;
     uint64_t task = 0;
     U *cancel = NULL;
-    const char *error = NULL, *schema = name + strlen(name) + 1;
+    // Only a site with a schema has a row of that result.
+    const char *schema = name + strlen(name) + 1;
 #ifdef SHIKI_TASKS
     if (row->waits && !current && !task_open(ctx))
         return (int)report(ctx, s, 7, "cannot start the task executor");
@@ -523,7 +528,7 @@ static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, 
     if (t) {
         task = t->id;
         cancel = &t->cancel;
-        suspend = t->suspend && !t->cancelling;
+        suspend = resumable && t->suspend && !t->cancelling;
         t->suspend = 0;
         // Only the await that suspended continues its operation. A call of a
         // cleanup starts its own, whatever the task was waiting for.
@@ -536,8 +541,8 @@ static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, 
     if (!op) {
         NetCall call = {.counts = f->counts};
         U n = 0;
-        for (const char *p = row->args; *p && n < s->n; ++p)
-            if (*p != '?') net_argument(&call, *p, f->slots[s->ids[n++]]);
+        for (const char *p = row->args; *p && n < count; ++p)
+            if (*p != '?') net_argument(&call, *p, args[n++]);
         if (row->result == 't')
             call.args[call.count++] = (ShikiHostV2Arg){.text = {(const uint8_t *)schema, strlen(schema)}};
         uint32_t status = call.failed ? 0 : row->begin(task, cancel, call.args, call.count, &op);
@@ -552,13 +557,13 @@ static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, 
             // The coroutine suspends and performs the operation again.
             t->op = op;
             t->blocked = 1;
-            f->slots[s->dst] = (Slot){0};
-            return 0;
+            return 2;
         }
         if (status == SHIKI_HOST_V2_CLOSED) {
             shiki_host_v2_op_drop(op);
             if (shiki_rt_poll(ctx)) return 1;
-            return (int)host_answer(ctx, f, s, (Slot){0}, "timeout or cancellation");
+            *error = "timeout or cancellation";
+            return 0;
         }
         if (status) {
             shiki_host_v2_op_drop(op);
@@ -568,12 +573,21 @@ static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, 
 #endif
     ShikiHostV2Reply reply;
     ShikiHostV2Text text;
-    Slot v = {0};
     uint32_t status = shiki_host_v2_op_reply(op, &reply, &text);
     if (status == SHIKI_HOST_V2_FAILED)
-        error = host_error("%.*s", (int)text.len, (const char *)text.data);
-    else if (status || !net_result(f, op, row->result, schema, &reply, &v)) error = "allocation failed";
+        *error = host_error("%.*s", (int)text.len, (const char *)text.data);
+    else if (status || !net_result(f, op, row->result, schema, &reply, v)) *error = "allocation failed";
     shiki_host_v2_op_drop(op);
+    return 0;
+}
+
+static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name) {
+    Slot args[8] = {{0}}, v = {0};
+    for (U i = 0; i < s->n && i < 8; ++i) args[i] = f->slots[s->ids[i]];
+    const char *error;
+    int status = net_call(ctx, f, s, name, args, s->n, 1, &v, &error);
+    if (status == 2) f->slots[s->dst] = (Slot){0};
+    if (status) return status == 2 ? 0 : status;
     return (int)host_answer(ctx, f, s, v, error);
 }
 #endif

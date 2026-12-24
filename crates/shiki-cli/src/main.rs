@@ -1541,22 +1541,11 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
     }
     shiki_interpreter::all_standard_modules()
         .find(|(name, text)| {
-            source
-                .strip_prefix(text)
-                .is_some_and(|rest| rest.is_empty() || Some(rest) == standard_extension(name))
+            source.strip_prefix(text).is_some_and(|rest| {
+                rest.is_empty() || shiki_interpreter::standard_extension(name) == Some(rest)
+            })
         })
         .map(|(name, _)| name)
-}
-
-/// Wrappers that need the extended prelude (ADR 0326, ADR 0377). The frozen
-/// syntax library must also load these modules on its own, so they are
-/// linked after it.
-fn standard_extension(module: &str) -> Option<&'static str> {
-    match module {
-        "std.sync" => Some(include_str!("sync_extensions.shiki.in")),
-        "std.net" => Some(include_str!("net_extensions.shiki.in")),
-        _ => None,
-    }
 }
 
 /// A backend limit met inside a bundled standard module (SHK-B001) is
@@ -2615,9 +2604,11 @@ fn load_snapshot(
                     .read_module(package, module, || read(&path))
                     .map_err(|e| project.not_found(package, module, &path, e))?
             };
-            let standard = shiki_interpreter::standard_module(module) == Some(content.as_str());
-            if standard && let Some(more) = standard_extension(module) {
-                content.push_str(more);
+            let bundled = shiki_interpreter::standard_module(module) == Some(content.as_str());
+            // The frozen syntax library must also load these modules on its
+            // own. Link the wrappers that require the extended prelude here.
+            if bundled && let Some(extension) = shiki_interpreter::standard_extension(module) {
+                content.push_str(extension);
             }
             if let Some(r) = report.as_deref_mut() {
                 r.modules.push(
@@ -2626,7 +2617,7 @@ fn load_snapshot(
                         .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
                 );
                 #[cfg(not(target_family = "wasm"))]
-                if project.packages[package].registry || standard {
+                if project.packages[package].registry || bundled {
                     r.virtual_files.insert(id);
                 }
                 r.original

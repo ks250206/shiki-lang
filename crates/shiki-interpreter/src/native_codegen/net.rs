@@ -222,7 +222,11 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
         .map(|(policy, module)| (policy, any(&|n| n.starts_with(module)))),
     );
     if any(&|n| n.starts_with("Tcp.")) {
-        rows.extend(STREAM.iter().filter(|row| names.contains(row.0)));
+        // A wrapped stream reads, writes and flushes the one inside it.
+        let wrapped = super::uses_streams(core);
+        rows.extend(STREAM.iter().filter(|row| {
+            names.contains(row.0) || wrapped && ["Io.read", "Io.write", "Io.flush"].contains(&row.0)
+        }));
     }
     let mut out = String::from("#define SHIKI_NET 1\n");
     if network {
