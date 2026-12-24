@@ -2,6 +2,7 @@
 // linear gradients, hatching/tiled patterns, and full SVG scale/matrix transforms.
 import std.plot as p
 import std.plot.export as ex
+import std.plot.export.svg as svg_reader
 import std.bytes
 import std.color
 import std.compress
@@ -81,22 +82,30 @@ fn check_validation() -> Result[Unit, String] {
   let sing_grad = p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: [p.GradientStop { offset: 0.0, color: red }, p.GradientStop { offset: 1.0, color: blue }], transform: Some(sing_tf), .. }
   assert p.validate_scene(p.Scene { marks: [p.DrawPath(p.PathShape { segments: valid_segs, fill: Some(p.FillPaint.Linear(sing_grad)), .. })], ..base }) == Err("singular gradient transform")
 
-  // Pattern validation: zero tile size, empty shapes, singular pattern transform.
+  // Pattern validation: zero/sub-minimum tile size, empty shapes, singular pattern transform.
   let zero_hatch = p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Diagonal, spacing: 0.0, ink: red, .. })
   assert p.validate_scene(p.Scene { marks: [p.DrawPath(p.PathShape { segments: valid_segs, fill: Some(p.FillPaint.Pattern(zero_hatch)), .. })], ..base }) == Err("invalid pattern tile size")
+  let tiny_hatch = p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Diagonal, spacing: 0.00001, ink: red, .. })
+  assert p.validate_scene(p.Scene { marks: [p.DrawPath(p.PathShape { segments: valid_segs, fill: Some(p.FillPaint.Pattern(tiny_hatch)), .. })], ..base }) == Err("invalid pattern tile size")
   let zero_tile = p.PatternFill.Tiled(p.TilePattern { width: 6.0, height: 0.0, shapes: [p.PatternShape { segments: valid_segs, fill: Some(red), .. }], .. })
   assert p.validate_scene(p.Scene { marks: [p.DrawPath(p.PathShape { segments: valid_segs, fill: Some(p.FillPaint.Pattern(zero_tile)), .. })], ..base }) == Err("invalid pattern tile size")
+  let tiny_tile = p.PatternFill.Tiled(p.TilePattern { width: 0.00001, height: 0.00001, shapes: [p.PatternShape { segments: valid_segs, fill: Some(red), .. }], .. })
+  assert p.validate_scene(p.Scene { marks: [p.DrawPath(p.PathShape { segments: valid_segs, fill: Some(p.FillPaint.Pattern(tiny_tile)), .. })], ..base }) == Err("invalid pattern tile size")
   let empty_tile = p.PatternFill.Tiled(p.TilePattern { width: 6.0, height: 6.0, shapes: [], .. })
   assert p.validate_scene(p.Scene { marks: [p.DrawPath(p.PathShape { segments: valid_segs, fill: Some(p.FillPaint.Pattern(empty_tile)), .. })], ..base }) == Err("pattern requires 1 to 256 shapes")
-  let sing_tile = p.PatternFill.Tiled(p.TilePattern { width: 6.0, height: 6.0, shapes: [p.PatternShape { segments: valid_segs, fill: Some(red), .. }], transform: Some(sing_tf) })
+  let sing_tile = p.PatternFill.Tiled(p.TilePattern { width: 6.0, height: 6.0, shapes: [p.PatternShape { segments: valid_segs, fill: Some(red), .. }], transform: Some(sing_tf), .. })
   assert p.validate_scene(p.Scene { marks: [p.DrawPath(p.PathShape { segments: valid_segs, fill: Some(p.FillPaint.Pattern(sing_tile)), .. })], ..base }) == Err("singular pattern transform")
 
-  // SVG import rejections: unknown url(#...), cyclic patterns, zero pattern size, bad stops, bad cap/join/fill-rule.
+  // SVG import rejections: unknown url(#...), cyclic patterns, missing/bad patternUnits & patternContentUnits,
+  // zero/tiny pattern size, empty pattern, bad stops, bad cap/join/fill-rule.
   assert ex.parse_svg(sheet("<rect width='10' height='10' fill='url(#missing)'/>")) == Err("unknown paint server: missing")
-  assert ex.parse_svg(sheet("<defs><pattern id='p' width='6' height='6'><rect width='6' height='6' fill='url(#p)'/></pattern></defs><rect width='10' height='10' fill='url(#p)'/>")) == Err("cyclic pattern reference: p")
-  assert ex.parse_svg(sheet("<defs><pattern id='a' width='6' height='6'><rect width='6' height='6' fill='url(#b)'/></pattern><pattern id='b' width='6' height='6'><rect width='6' height='6' fill='url(#a)'/></pattern></defs><rect width='10' height='10' fill='url(#a)'/>")) == Err("cyclic pattern reference: a")
-  assert ex.parse_svg(sheet("<defs><pattern id='z' width='0' height='6'><line x1='0' y1='0' x2='6' y2='6' stroke='black'/></pattern></defs><rect width='10' height='10' fill='url(#z)'/>")) == Err("invalid pattern tile size")
-  assert ex.parse_svg(sheet("<defs><pattern id='e' width='6' height='6'></pattern></defs><rect width='10' height='10' fill='url(#e)'/>")) == Err("empty pattern")
+  assert ex.parse_svg(sheet("<defs><pattern id='p' patternUnits='userSpaceOnUse' width='6' height='6'><rect width='6' height='6' fill='url(#p)'/></pattern></defs><rect width='10' height='10' fill='url(#p)'/>")) == Err("cyclic pattern reference: p")
+  assert ex.parse_svg(sheet("<defs><pattern id='a' patternUnits='userSpaceOnUse' width='6' height='6'><rect width='6' height='6' fill='url(#b)'/></pattern><pattern id='b' patternUnits='userSpaceOnUse' width='6' height='6'><rect width='6' height='6' fill='url(#a)'/></pattern></defs><rect width='10' height='10' fill='url(#a)'/>")) == Err("cyclic pattern reference: a")
+  assert ex.parse_svg(sheet("<defs><pattern id='ou' width='6' height='6'><rect width='6' height='6' fill='#000000'/></pattern></defs><rect width='10' height='10' fill='url(#ou)'/>")) == Err("unsupported patternUnits: objectBoundingBox")
+  assert ex.parse_svg(sheet("<defs><pattern id='cu' patternUnits='userSpaceOnUse' patternContentUnits='objectBoundingBox' width='6' height='6'><rect width='1' height='1' fill='#000000'/></pattern></defs><rect width='10' height='10' fill='url(#cu)'/>")) == Err("unsupported patternContentUnits: objectBoundingBox")
+  assert ex.parse_svg(sheet("<defs><pattern id='z' patternUnits='userSpaceOnUse' width='0' height='6'><line x1='0' y1='0' x2='6' y2='6' stroke='black'/></pattern></defs><rect width='10' height='10' fill='url(#z)'/>")) == Err("invalid pattern tile size")
+  assert ex.parse_svg(sheet("<defs><pattern id='t' patternUnits='userSpaceOnUse' width='0.00001' height='6'><line x1='0' y1='0' x2='6' y2='6' stroke='black'/></pattern></defs><rect width='10' height='10' fill='url(#t)'/>")) == Err("invalid pattern tile size")
+  assert ex.parse_svg(sheet("<defs><pattern id='e' patternUnits='userSpaceOnUse' width='6' height='6'></pattern></defs><rect width='10' height='10' fill='url(#e)'/>")) == Err("empty pattern")
   assert ex.parse_svg(sheet("<defs><linearGradient id='g'><stop offset='0.8' stop-color='#ff0000'/><stop offset='0.2' stop-color='#0000ff'/></linearGradient></defs><rect width='10' height='10' fill='url(#g)'/>")) == Err("unordered gradient")
   assert ex.parse_svg(sheet("<defs><linearGradient id='g'><stop offset='0.5' stop-color='#ff0000'/></linearGradient></defs><rect width='10' height='10' fill='url(#g)'/>")) == Err("empty gradient")
   assert ex.parse_svg(sheet("<path d='M0 0 L10 10' stroke='black' stroke-linecap='triangle'/>")).is_err()
@@ -236,10 +245,12 @@ fn check_beziers_caps_joins_fillrule() -> Result[(bytes.Bytes, bytes.Bytes, byte
   assert pixel(arc_im, 30, 36) == (255, 0, 0)
   // Large-arc rotated wedge (large_arc=1, sweep=0) fills upper-left interior near (42, 50)!
   assert pixel(arc_im, 42, 50) == (170, 0, 170)
-  // Smooth S reflection reaches down around (26, 16) -> blue stroke!
-  assert pixel(arc_im, 26, 16).2 > 180
-  // Smooth T reflection reaches down around (58, 17) -> green stroke!
-  assert pixel(arc_im, 58, 17).1 > 100
+  // Smooth S reflection apex is at (26, 18) -> blue stroke (non-white)!
+  assert pixel(arc_im, 26, 18).0 < 80 && pixel(arc_im, 26, 18).1 < 80 && pixel(arc_im, 26, 18).2 > 180
+  assert pixel(arc_im, 26, 14) == (255, 255, 255)
+  // Smooth T reflection apex is at (58, 17) -> green stroke (non-white)!
+  assert pixel(arc_im, 58, 17).0 < 80 && pixel(arc_im, 58, 17).1 > 100 && pixel(arc_im, 58, 17).2 < 80
+  assert pixel(arc_im, 58, 14) == (255, 255, 255)
   // Round-trip imported arcs through PDF and SVG.
   assert ex.pdf(parsed_arcs)?.len() > 0
   let arc_rt_svg = parsed_arcs.to_svg()?
@@ -507,13 +518,241 @@ fn check_transforms() -> Result[bytes.Bytes, String] {
   ex.png(scene, 72)
 }
 
+fn check_review_regressions() -> Result[bytes.Bytes, String] {
+  let red = rgba(1.0, 0.0, 0.0, 1.0)
+  let green = rgba(0.0, 1.0, 0.0, 1.0)
+  let blue = rgba(0.0, 0.0, 1.0, 1.0)
+  let black = rgba(0.0, 0.0, 0.0, 1.0)
+
+  // B1: PDF gradient stitching /Bounds rounding collapse on [0, 0.5, 0.50001, 1] and [0, 0.5, 0.5000001, 1]
+  // (including varying-alpha luminosity /SMask).
+  let close_stops = [
+    p.GradientStop { offset: 0.0, color: rgba(1.0, 0.0, 0.0, 1.0) },
+    p.GradientStop { offset: 0.5, color: rgba(0.0, 1.0, 0.0, 0.7) },
+    p.GradientStop { offset: 0.50001, color: rgba(0.0, 0.0, 1.0, 0.4) },
+    p.GradientStop { offset: 1.0, color: rgba(0.0, 0.0, 0.0, 0.1) },
+  ]
+  let ultra_close_stops = [
+    p.GradientStop { offset: 0.0, color: red },
+    p.GradientStop { offset: 0.5, color: red },
+    p.GradientStop { offset: 0.5000001, color: blue },
+    p.GradientStop { offset: 1.0, color: blue },
+  ]
+  let b1_scene = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B1",
+    marks: [
+      p.DrawPath(p.PathShape { segments: rect_segs(4.0, 4.0, 60.0, 25.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: close_stops, .. })), .. }),
+      p.DrawPath(p.PathShape { segments: rect_segs(4.0, 35.0, 60.0, 25.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: ultra_close_stops, .. })), .. }),
+    ],
+  }
+  let b1_pdf = ex.pdf(b1_scene)?
+  assert has(b1_pdf, "/Bounds [0.500000 0.500010]")
+  assert !has(b1_pdf, "/Bounds [0.500000 0.500000]")
+  assert !has(b1_pdf, "/Bounds [0.5000 0.5000]")
+
+  // B2: Minimum positive 0.001 tile serializes strictly > 0 across SVG/PDF/EPS, and
+  // off-page +/-1e6 patterned shape has EPS tiling bounds clamped to the visible page & active clip.
+  let min_tile = p.PatternFill.Tiled(p.TilePattern {
+    width: 0.001,
+    height: 0.001,
+    shapes: [p.PatternShape { segments: rect_segs(0.0, 0.0, 0.001, 0.001), fill: Some(black), .. }],
+    transform: Some(p.Matrix { a: 6000.0, b: 0.0, c: 0.0, d: 6000.0, x: 0.0, y: 0.0 }),
+    ..,
+  })
+  let b2_min_scene = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B2min",
+    marks: [p.DrawPath(p.PathShape { segments: rect_segs(10.0, 10.0, 20.0, 20.0), fill: Some(p.FillPaint.Pattern(min_tile)), .. })],
+  }
+  assert b2_min_scene.to_svg()?.contains("width='0.001' height='0.001'")
+  assert has(ex.pdf(b2_min_scene)?, "/XStep 0.0010 /YStep 0.0010")
+  assert ex.eps(b2_min_scene)?.to_utf8()?.contains("0.0010")
+  let huge_pat_scene = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B2clip",
+    marks: [
+      p.Clip(p.Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 }),
+      p.DrawPath(p.PathShape {
+        segments: rect_segs(-1000000.0, -1000000.0, 2000000.0, 2000000.0),
+        fill: Some(p.FillPaint.Pattern(p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Diagonal, spacing: 6.0, stroke_width: 1.0, ink: black, .. }))),
+        ..,
+      }),
+      p.EndClip,
+    ],
+  }
+  let huge_eps = ex.eps(huge_pat_scene)?.to_utf8()?
+  // Tiling loop must stay clamped to clip [10..30] (tile indices 1..5 -> 6.0000..24.0600), never +/-1e6!
+  assert huge_eps.contains("6.0000 6.0000 24.0600 {")
+  assert !huge_eps.contains("-1000000.0000 6.0000")
+
+  // B3: Coincident duplicate stops semantics: last stop with offset <= t governs [offset, next].
+  let hard_stops = [
+    p.GradientStop { offset: 0.0, color: red },
+    p.GradientStop { offset: 0.5, color: red },
+    p.GradientStop { offset: 0.5, color: blue },
+    p.GradientStop { offset: 1.0, color: blue },
+  ]
+  let dup0_stops = [
+    p.GradientStop { offset: 0.0, color: red },
+    p.GradientStop { offset: 0.0, color: blue },
+    p.GradientStop { offset: 1.0, color: green },
+  ]
+  assert p.eval_gradient(hard_stops, 0.49) == red
+  assert p.eval_gradient(hard_stops, 0.5) == blue
+  assert p.eval_gradient(dup0_stops, 0.0) == blue
+  let b3_scene = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B3",
+    marks: [
+      p.DrawPath(p.PathShape { segments: rect_segs(0.0, 0.0, 60.0, 30.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: hard_stops, .. })), .. }),
+      p.DrawPath(p.PathShape { segments: rect_segs(0.0, 36.0, 60.0, 30.0), fill: Some(p.FillPaint.Linear(p.LinearGradient { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, stops: dup0_stops, .. })), .. }),
+    ],
+  }
+  let b3_im = ex.rasterize(b3_scene, 72)?
+  // Hard stop at x=30 (t=0.5): left of 30 is pure red, right of 30 is pure blue!
+  assert pixel(b3_im, 29, 15) == (255, 0, 0) && pixel(b3_im, 30, 15) == (0, 0, 255)
+  // Duplicate 0 stop (red, blue -> green): pixel at x=0 (t ~ 0.008) is blue, NOT red!
+  assert pixel(b3_im, 0, 50).0 == 0 && pixel(b3_im, 0, 50).2 > 240
+  let b3_pdf = ex.pdf(b3_scene)?
+  assert has(b3_pdf, "/Bounds [0.500000]")
+  // dup0 collapses [0, 0] to a single Type 2 function starting at blue (0, 0, 1) -> green (0, 1, 0)!
+  assert has(b3_pdf, "/C0 [0.0000 0.0000 1.0000] /C1 [0.0000 1.0000 0.0000]")
+
+  // B4: Closed dashed strokes preserve starting corner miter join (both uninterrupted and seam-wrapping dashes).
+  let sq = rect_segs(10.0, 10.0, 20.0, 20.0)
+  let b4_uninterrupted = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B4a",
+    marks: [p.DrawPath(p.PathShape { segments: sq, stroke: Some(black), width: 6.0, dash: [100.0, 10.0], cap: p.LineCap.Butt, join: p.LineJoin.Miter, .. })],
+  }
+  let b4_im_a = ex.rasterize(b4_uninterrupted, 72)?
+  assert pixel(b4_im_a, 8, 8) == (0, 0, 0)
+  let b4_wrap = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B4b",
+    marks: [p.DrawPath(p.PathShape { segments: sq, stroke: Some(black), width: 6.0, dash: [25.0, 10.0], cap: p.LineCap.Butt, join: p.LineJoin.Miter, .. })],
+  }
+  let b4_im_b = ex.rasterize(b4_wrap, 72)?
+  assert pixel(b4_im_b, 8, 8) == (0, 0, 0)
+
+  // B5: Round join on 180-degree reversal M10 10 L30 10 L20 10 sweeps outward (31, 10 is black).
+  let rev_segs = [p.PathSeg.MoveTo(pt(10.0, 10.0)), p.PathSeg.LineTo(pt(30.0, 10.0)), p.PathSeg.LineTo(pt(20.0, 10.0))]
+  let b5_scene = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "B5",
+    marks: [p.DrawPath(p.PathShape { segments: rev_segs, stroke: Some(black), width: 6.0, cap: p.LineCap.Butt, join: p.LineJoin.Round, .. })],
+  }
+  let b5_im = ex.rasterize(b5_scene, 72)?
+  assert pixel(b5_im, 31, 10) == (0, 0, 0)
+  assert pixel(b5_im, 8, 10) == (255, 255, 255)
+
+  // B6: Open SVG path ending at start without Z stays open (LineTo, no Close, butt caps at (10,10)).
+  let open_svg = sheet("<path d='M10 10 H30 V30 H10 L10 10' fill='none' stroke='#000000' stroke-width='6' stroke-linecap='butt' stroke-linejoin='miter'/>")
+  let open_scene = ex.parse_svg(open_svg)?
+  match open_scene.marks[0] {
+    p.DrawPath(ps) => {
+      assert ps.segments[ps.segments.len() - 1] == p.PathSeg.LineTo(pt(10.0, 10.0))
+    },
+    _ => return Err("expected DrawPath for open loop"),
+  }
+  assert !open_scene.to_svg()?.contains("Z")
+  let open_im = ex.rasterize(open_scene, 72)?
+  // Open butt caps at (10, 10) leave outer corner (8, 8) white, while miter corner (32, 8) is black!
+  assert pixel(open_im, 8, 8) == (255, 255, 255)
+  assert pixel(open_im, 32, 8) == (0, 0, 0)
+
+  // B7: Overlapping opaque pattern children with fill-opacity="0.5" composite ONCE at 50% (not 75% purple!).
+  let b7_svg = sheet(
+    "<defs><pattern id='ov' patternUnits='userSpaceOnUse' width='10' height='10'>"
+    + "<rect x='0' y='0' width='10' height='10' fill='#ff0000'/>"
+    + "<rect x='0' y='0' width='10' height='10' fill='#0000ff'/>"
+    + "</pattern></defs>"
+    + "<rect x='6' y='6' width='40' height='40' fill='url(#ov)' fill-opacity='0.5'/>"
+  )
+  let b7_scene = ex.parse_svg(b7_svg)?
+  let b7_im = ex.rasterize(b7_scene, 72)?
+  // Top opaque blue hides red completely; 50% over white -> (128, 128, 255)!
+  assert pixel(b7_im, 20, 20) == (128, 128, 255)
+  let b7_pdf = ex.pdf(b7_scene)?
+  let (_, b7_p4) = pdf_stream(b7_pdf, 4, 65536)?
+  assert b7_p4.to_utf8()?.contains("/A500 gs")
+  assert b7_scene.to_svg()?.contains("fill-opacity='0.500'")
+  assert ex.rasterize(ex.parse_svg(b7_scene.to_svg()?)?, 72)?.data == b7_im.data
+
+  // B8: Document-wide max_points budget includes <pattern> geometry.
+  let b8_svg = sheet(
+    "<defs><pattern id='bp' patternUnits='userSpaceOnUse' width='6' height='6'><rect width='6' height='6' fill='#000000'/></pattern></defs>"
+    + "<rect width='10' height='10' fill='url(#bp)'/>"
+  )
+  assert svg_reader.parse_limited(b8_svg, 10, 10)?.marks.len() == 1
+  assert svg_reader.parse_limited(b8_svg, 10, 9) == Err("SVG point limit exceeded")
+  assert svg_reader.parse_limited(b8_svg, 10, 5) == Err("SVG point limit exceeded")
+
+  // B9: Analytical quadratic & cubic extrema for path_bounds and scaled objectBoundingBox gradients.
+  let b9_svg = sheet(
+    "<defs><linearGradient id='qg' x1='0' y1='0' x2='0' y2='1'>"
+    + "<stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/>"
+    + "</linearGradient></defs>"
+    + "<g transform='translate(0 20) scale(1000)'>"
+    + "<path d='M0 0 Q.03 .10 .06 0 L.06 -.01 L0 -.01 Z' fill='url(#qg)'/>"
+    + "</g>"
+  )
+  let b9_scene = ex.parse_svg(b9_svg)?
+  let b9_im = ex.rasterize(b9_scene, 72)?
+  // Exact Y span is [10, 70] (height 60): top (30, 12) red, mid (30, 40) ~50/50 purple, apex (30, 66) blue!
+  assert pixel(b9_im, 30, 12).0 > 230 && pixel(b9_im, 30, 12).2 < 25
+  assert pixel(b9_im, 30, 40).0 > 110 && pixel(b9_im, 30, 40).0 < 145 && pixel(b9_im, 30, 40).2 > 110 && pixel(b9_im, 30, 40).2 < 145
+  assert pixel(b9_im, 30, 66).2 > 220 && pixel(b9_im, 30, 66).0 < 35
+  // Direct cubic analytical extrema check: y(t) for (0,0)-(0,10)-(10,10)-(10,0) peaks at t=0.5 -> y=7.5.
+  let cb = p.path_bounds([p.PathSeg.MoveTo(pt(0.0, 0.0)), p.PathSeg.CubicTo(pt(0.0, 10.0), pt(10.0, 10.0), pt(10.0, 0.0))]).unwrap()
+  assert (cb.h - 7.5).abs() < 1e-9
+
+  // Polish: long 64-entry EPS dash array stays <= 255 bytes per line.
+  let mut dash64: Array[F64] = []
+  for _ in 0..<64 { dash64 = dash64.push(1.25) }
+  let dash_scene = p.Scene {
+    width_mm: 25.4,
+    height_mm: 25.4,
+    title: "Dash64",
+    marks: [p.DrawPath(p.PathShape { segments: [p.PathSeg.MoveTo(pt(4.0, 10.0)), p.PathSeg.LineTo(pt(68.0, 10.0))], stroke: Some(black), width: 1.0, dash: dash64, cap: p.LineCap.Butt, .. })],
+  }
+  let dash_eps = ex.eps(dash_scene)?.to_utf8()?
+  for line in dash_eps.split("\n") {
+    assert line.byte_len() <= 255
+  }
+
+  // Polish: lowercase path commands (m/l/h/v/c/s/q/t/a/z), packed arc flags (a5 5 0 0110 0),
+  // smooth reflection resets after L, and degenerate zero-radius arc A0 10 0 0 1 20 20.
+  let lower_svg = sheet(
+    "<path d='m6,20 l6,0 h6 v6 c0,6 10,6 10,0 l4,0 s6,-8 10,0 l4,0 q4,-8 8,0 l2,0 t6,0 a5 5 0 0110 0 A0 10 0 0 1 60,40 z' fill='none' stroke='#000000' stroke-width='2'/>"
+  )
+  let lower_scene = ex.parse_svg(lower_svg)?
+  let lower_im = ex.rasterize(lower_scene, 72)?
+  // Verify multiple distinct dark pixels along the lower-case curve/arc path,
+  // including (59, 26) on the straight t6,0 segment after L reset the prior q reflection.
+  assert pixel(lower_im, 9, 20).0 < 40
+  assert pixel(lower_im, 23, 30).0 < 40
+  assert pixel(lower_im, 59, 26).0 < 40
+
+  ex.png(b9_scene, 72)
+}
+
 fn main() effects { Console } {
   check_validation().unwrap()
   let (b_pdf, b_eps, b_png) = check_beziers_caps_joins_fillrule().unwrap()
   let (g_pdf, g_pdf_cmyk, g_eps, g_eps_cmyk) = check_linear_gradients().unwrap()
   let (p_pdf, p_pdf_cmyk, p_eps, p_eps_cmyk) = check_patterns().unwrap()
   let t_png = check_transforms().unwrap()
-  for blob in [b_pdf, b_eps, b_png, g_pdf, g_pdf_cmyk, g_eps, g_eps_cmyk, p_pdf, p_pdf_cmyk, p_eps, p_eps_cmyk, t_png] {
+  let r_png = check_review_regressions().unwrap()
+  for blob in [b_pdf, b_eps, b_png, g_pdf, g_pdf_cmyk, g_eps, g_eps_cmyk, p_pdf, p_pdf_cmyk, p_eps, p_eps_cmyk, t_png, r_png] {
     println(bytes.hex_bytes(blob).unwrap())
   }
   println("ok")

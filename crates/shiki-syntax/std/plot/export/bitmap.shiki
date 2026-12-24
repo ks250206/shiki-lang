@@ -61,15 +61,32 @@ pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[im
   // Expand the glyphs once. Restrict mutable sample storage to a strip:
   // updating an Array[Int] view may widen it on a copy-on-write backend.
   let mut marks: Array[s.Mark] = []
+  let mut tiles: Array[Option[(Int, Int, Array[Int])]] = []
   for mark in page.marks {
     let label = match mark { s.Label(t) => Some(t.styled()), s.Styled(t) => Some(t), _ => None }
     match label {
       Some(t) => {
         for run in fonts.layout(t, faces)?.runs {
-          for shape in fonts.outline(run) { marks = marks.push(s.Draw(shape)) }
+          for shape in fonts.outline(run) {
+            marks = marks.push(s.Draw(shape))
+            tiles = tiles.push(None)
+          }
         }
       },
-      None => { marks = marks.push(mark) },
+      None => {
+        let cached = match mark {
+          s.DrawPath(ps) => match ps.fill {
+            Some(s.FillPaint.Pattern(pat)) => {
+              let tile = match pat { s.PatternFill.Hatch(h) => s.hatch_to_tile(h), s.PatternFill.Tiled(tp) => tp }
+              Some(rasterize_pattern_tile(tile, scale)?)
+            },
+            _ => None,
+          },
+          _ => None,
+        }
+        marks = marks.push(mark)
+        tiles = tiles.push(cached)
+      },
     }
   }
   let rows = (1048576 / (3 * w)).max(1)
@@ -77,7 +94,7 @@ pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[im
   let mut start = 0
   while start < h {
     let end = (start + rows).min(h)
-    data = data.extend(strip(marks, scale, w, start, end)?)
+    data = data.extend(strip(marks, tiles, scale, w, start, end)?)
     start = end
   }
   image.from_bytes(w, h, image.Rgb8, data.to_bytes())?.with_dpi(dpi.to_f64(), dpi.to_f64())
@@ -142,10 +159,13 @@ fn dash_subpaths(subpaths: Array[(Array[s.Point], Bool)], dash: Array[F64]) -> R
   let mut out: Array[(Array[s.Point], Bool)] = []
   for item in subpaths {
     let pts = item.0
+    let is_closed = item.1
     if pts.len() < 2 { continue }
     let mut index = 0
     let mut left = dash[0]
     let mut cur: Array[s.Point] = []
+    let mut sub_out: Array[Array[s.Point]] = []
+    let mut saw_gap = false
     for i in 1..<pts.len() {
       let a = pts[i - 1]
       let b = pts[i]
@@ -160,15 +180,17 @@ fn dash_subpaths(subpaths: Array[(Array[s.Point], Bool)], dash: Array[F64]) -> R
         let p1 = s.Point { x: a.x + dx * (pos + step) / len, y: a.y + dy * (pos + step) / len }
         if index % 2 == 0 {
           if cur.is_empty() { cur = [p0, p1] } else { cur = cur.push(p1) }
+        } else {
+          saw_gap = true
         }
         pos += step
         left -= step
         if left < 1e-9 {
           if index % 2 == 0 && cur.len() >= 2 {
-            if out.len() > 100000 {
+            if out.len() + sub_out.len() > 100000 {
               return Err("too many dash segments")
             }
-            out = out.push((cur, false))
+            sub_out = sub_out.push(cur)
             cur = []
           }
           index += 1
@@ -176,11 +198,26 @@ fn dash_subpaths(subpaths: Array[(Array[s.Point], Bool)], dash: Array[F64]) -> R
         }
       }
     }
-    if cur.len() >= 2 {
-      if out.len() > 100000 {
-        return Err("too many dash segments")
+    if is_closed && !saw_gap && sub_out.is_empty() && cur.len() >= 2 {
+      // Entire closed contour fits uninterrupted inside the first ON dash.
+      out = out.push((cur, true))
+    } else if is_closed && cur.len() >= 2 && !sub_out.is_empty() {
+      // Closing seam falls inside an ON dash: merge trailing piece with the
+      // leading piece so the starting vertex receives a proper line join.
+      let first = sub_out[0]
+      let merged = cur.concat(first.slice(1, first.len()).unwrap_or([]))
+      out = out.push((merged, false))
+      for k in 1..<sub_out.len() {
+        out = out.push((sub_out[k], false))
       }
-      out = out.push((cur, false))
+    } else {
+      for piece in sub_out { out = out.push((piece, false)) }
+      if cur.len() >= 2 {
+        if out.len() > 100000 {
+          return Err("too many dash segments")
+        }
+        out = out.push((cur, false))
+      }
     }
   }
   Ok(out)
@@ -296,16 +333,17 @@ fn expand_stroke(subpaths: Array[(Array[s.Point], Bool)], width: F64, dash: Arra
           out = push_positive(out, [b, q1, q2])
         },
         s.LineJoin.Round => {
-          let a1 = (sign * ny1).atan2(sign * nx1)
-          let a2 = (sign * ny2).atan2(sign * nx2)
-          let mut da = a2 - a1
           if dot < -0.999999 {
-            da = 3.141592653589793
+            // 180-degree reversal: sweep outward semicircle around incoming direction T1.
+            out = add_arc_fan(out, b, hw, (-ny1).atan2(-nx1), 3.141592653589793)
           } else {
+            let a1 = (sign * ny1).atan2(sign * nx1)
+            let a2 = (sign * ny2).atan2(sign * nx2)
+            let mut da = a2 - a1
             while da > 3.141592653589793 { da -= 6.283185307179586 }
             while da < -3.141592653589793 { da += 6.283185307179586 }
+            out = add_arc_fan(out, b, hw, a1, da)
           }
-          out = add_arc_fan(out, b, hw, a1, da)
         },
         s.LineJoin.Miter => {
           let half_sin = ((1.0 + dot) * 0.5).max(0.0).sqrt()
@@ -509,7 +547,7 @@ fn rasterize_mask(contours: Array[Array[s.Point]], scale: F64, w: Int, start: In
   Ok(mask)
 }
 
-fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Result[bytes.Bytes, String] {
+fn strip(marks: Array[s.Mark], tiles: Array[Option[(Int, Int, Array[Int])]], scale: F64, w: Int, start: Int, end: Int) -> Result[bytes.Bytes, String] {
   let mut pixels = bytes.Bytes.filled(w * (end - start) * 3, 255)?.to_array()
   let mut left = 0
   let mut right = w
@@ -518,7 +556,8 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
   let mut mask: Option[Array[Int]] = None
   let mut clip_stack: Array[ClipState] = []
   let mut first = true
-  for mark in marks {
+  for mark_idx in 0..<marks.len() {
+    let mark = marks[mark_idx]
     let shapes = match mark {
       s.Draw(shape) => [shape],
       s.DrawPath(ps) => {
@@ -624,7 +663,7 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
               let tile = match pat { s.PatternFill.Hatch(h) => s.hatch_to_tile(h), s.PatternFill.Tiled(tp) => tp }
               let tf = tile.transform.unwrap_or(s.translate(0.0, 0.0))
               if let Some(inv) = tf.invert() {
-                let (tw, th, tbuf) = rasterize_pattern_tile(tile, scale)?
+                let (tw, th, tbuf) = match tiles[mark_idx] { Some(cached) => cached, None => rasterize_pattern_tile(tile, scale)? }
                 let sx_t = tw.to_f64() / tile.width
                 let sy_t = th.to_f64() / tile.height
                 let inv_scale = 1.0 / scale
@@ -632,7 +671,7 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
                   let mut coverage = 0.0
                   let mut x = 0
                   for change in scanline_changes(edges, j, left, right, eo) {
-                    let cov = clamp(coverage)
+                    let cov = clamp(coverage) * tile.opacity
                     if cov > 0.0001 {
                       for i in x.max(left)..<change.0.min(right) {
                         let mut eff_cov = cov

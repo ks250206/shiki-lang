@@ -1224,6 +1224,46 @@ fn element_local_bounds(el: xml.Element, w: F64, h: F64) -> Result[Option[plot.R
   }
 }
 
+fn has_open_loop(segs: Array[PathSeg]) -> Bool {
+  let mut start = Point { x: 0.0, y: 0.0 }
+  let mut cur = start
+  let mut count = 0
+  let mut closed = true
+  for seg in segs {
+    match seg {
+      PathSeg.MoveTo(p) => {
+        if !closed && count >= 2 && cur == start {
+          return true
+        }
+        start = p
+        cur = p
+        count = 1
+        closed = false
+      },
+      PathSeg.LineTo(p) => {
+        cur = p
+        count += 1
+        closed = false
+      },
+      PathSeg.QuadTo(_, p) => {
+        cur = p
+        count += 1
+        closed = false
+      },
+      PathSeg.CubicTo(_, _, p) => {
+        cur = p
+        count += 1
+        closed = false
+      },
+      PathSeg.Close => {
+        cur = start
+        closed = true
+      },
+    }
+  }
+  !closed && count >= 2 && cur == start
+}
+
 fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, href_override: Option[String]) -> Result[(Array[Mark], Int), String] {
   let mut remaining = limit
   let mut result: Array[Mark] = []
@@ -1257,6 +1297,7 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, 
   }
   let mut contours: Array[Array[Point]] = []
   let mut segs: Array[PathSeg] = []
+  let mut has_segs = false
   let mut has_curves = false
   let mut seg_cost = 0
   match el.name {
@@ -1299,6 +1340,7 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, 
         }
       } else if paint_server_fill {
         segs = oval_segs(center, a, b)
+        has_segs = true
         has_curves = true
         seg_cost = 14
       } else {
@@ -1332,11 +1374,11 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, 
     "line" => { contours = [[m.apply(num(el, "x1", 0.0)?, num(el, "y1", 0.0)?), m.apply(num(el, "x2", 0.0)?, num(el, "y2", 0.0)?)]] },
     "path" => {
       let (parsed_segs, curves, cost) = parse_path_segs(m, el.attr("d").ok_or("missing path")?, remaining / copies)?
-      if curves {
-        segs = parsed_segs
-        has_curves = true
-        seg_cost = cost
-      } else {
+      segs = parsed_segs
+      has_segs = true
+      has_curves = curves
+      seg_cost = cost
+      if !curves {
         contours = segs_to_contours(parsed_segs)
       }
     },
@@ -1351,10 +1393,11 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, 
     return Err("SVG point limit exceeded")
   }
   let non_default_stroke = style.cap != LineCap.Round || style.join != LineJoin.Round || (style.miter_limit - 4.0).abs() > 1e-6
+  let open_loop = has_segs && has_open_loop(segs)
   let use_path_fill = has_curves || paint_server_fill || style.fill_rule == FillRule.EvenOdd
-  let use_path_stroke = has_curves || non_default_stroke
+  let use_path_stroke = has_curves || non_default_stroke || open_loop
   if fill {
-    let path_segs = if has_curves { segs } else { contours_to_segs(contours) }
+    let path_segs = if has_segs { segs } else { contours_to_segs(contours) }
     if let Some(lg) = lin_fill {
       let eff_a = style.alpha * style.fa
       let stops = if eff_a < 1.0 {
@@ -1389,21 +1432,12 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, 
       result = result.push(plot.DrawPath(PathShape { segments: path_segs, fill: Some(FillPaint.Linear(g_final)), fill_rule: style.fill_rule, .. }))
     } else if let Some(tp) = pat_fill {
       let eff_a = style.alpha * style.fa
-      let shapes = if eff_a < 1.0 {
-        tp.shapes.iter().map(fn(ps: PatternShape) {
-          PatternShape {
-            fill: ps.fill.map(fn(c: Rgba) { Rgba { r: c.r, g: c.g, b: c.b, a: c.a * eff_a } }),
-            stroke: ps.stroke.map(fn(c: Rgba) { Rgba { r: c.r, g: c.g, b: c.b, a: c.a * eff_a } }),
-            ..ps,
-          }
-        }).collect()
-      } else { tp.shapes }
       let tf = if is_identity(m) { tp.transform } else {
         Some(match tp.transform { Some(t) => mul(m, t), None => m })
       }
       result = result.push(plot.DrawPath(PathShape {
         segments: path_segs,
-        fill: Some(FillPaint.Pattern(PatternFill.Tiled(TilePattern { shapes, transform: tf, ..tp }))),
+        fill: Some(FillPaint.Pattern(PatternFill.Tiled(TilePattern { opacity: tp.opacity * eff_a, transform: tf, ..tp }))),
         fill_rule: style.fill_rule,
         ..,
       }))
@@ -1423,7 +1457,7 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, defs: Defs, limit: Int, 
     let sc = color_value(style.stroke, style.alpha * style.sa)?
     let scaled_dash = style.dash.iter().map(fn(d: F64) { k * d }).collect()
     if use_path_stroke {
-      let path_segs = if has_curves { segs } else { contours_to_segs(contours) }
+      let path_segs = if has_segs { segs } else { contours_to_segs(contours) }
       result = result.push(plot.DrawPath(PathShape {
         segments: path_segs,
         stroke: Some(sc),
@@ -1614,7 +1648,9 @@ fn read_root_size(tokens: Array[String]) -> Result[(F64, F64), String] {
 
 // First pass: collect all <clipPath>, <linearGradient>, <radialGradient>, and
 // <pattern> definitions in document order so forward url(#...) references work.
-fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result[Defs, String] {
+// Pattern geometry shares the document-wide point budget.
+fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64, limit: Int) -> Result[(Defs, Int), String] {
+  let mut remaining = limit
   let mut clips: Array[ClipDef] = []
   let mut lin_grads: Array[(String, LinearGradient)] = []
   let mut rad_grads: Array[Gradient] = []
@@ -1641,7 +1677,6 @@ fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result
   let mut pat_shapes: Array[PatternShape] = []
   let mut pat_has_ref = false
   let mut pat_stack: Array[Paint] = []
-  let mut pat_limit = 65536
   let mut i = 1
   while i < tokens.len() {
     let item = tokens[i]
@@ -1693,7 +1728,7 @@ fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result
           if pat_shapes.is_empty() && !pat_has_ref {
             return Err("empty pattern")
           }
-          patterns = patterns.push((pat_id, TilePattern { width: pat_w, height: pat_h, shapes: pat_shapes, transform: pat_tf }))
+          patterns = patterns.push((pat_id, TilePattern { width: pat_w, height: pat_h, shapes: pat_shapes, transform: pat_tf, opacity: 1.0 }))
           mode = ""
         } else {
           return Err("mismatched SVG tag")
@@ -1781,14 +1816,19 @@ fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result
         if pat_id.is_empty() || has_paint_id(lin_grads, rad_grads, patterns, pat_id) {
           return Err("invalid pattern id")
         }
-        if let Some(u) = el.attr("patternUnits") {
-          if u != "userSpaceOnUse" {
-            return Err("unsupported patternUnits: " + u)
+        match el.attr("patternUnits") {
+          Some("userSpaceOnUse") => (),
+          Some(u) => return Err("unsupported patternUnits: " + u),
+          None => return Err("unsupported patternUnits: objectBoundingBox"),
+        }
+        if let Some(cu) = el.attr("patternContentUnits") {
+          if cu != "userSpaceOnUse" {
+            return Err("unsupported patternContentUnits: " + cu)
           }
         }
         pat_w = num(el, "width", 0.0)?
         pat_h = num(el, "height", 0.0)?
-        if !(pat_w > 0.0 && pat_h > 0.0) {
+        if !(pat_w >= 1e-3 && pat_h >= 1e-3) {
           return Err("invalid pattern tile size")
         }
         let px = num(el, "x", 0.0)?
@@ -1800,7 +1840,6 @@ fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result
         pat_shapes = []
         pat_has_ref = false
         pat_stack = [paint(el, initial)?]
-        pat_limit = 65536
         mode = "pattern"
       }
     } else if mode == "clipPath" {
@@ -1885,8 +1924,8 @@ fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result
         if pat_shapes.len() >= 256 {
           return Err("pattern requires 1 to 256 shapes")
         }
-        let (ps, rem) = pattern_leaf_shape(el, pstyle, pat_w, pat_h, pat_limit)?
-        pat_limit = rem
+        let (ps, rem) = pattern_leaf_shape(el, pstyle, pat_w, pat_h, remaining)?
+        remaining = rem
         pat_shapes = pat_shapes.push(ps)
       }
     }
@@ -1920,7 +1959,7 @@ fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64) -> Result
     }
     return Err("unknown paint server: " + target)
   }
-  Ok(Defs { clips, lin_grads, rad_grads, patterns })
+  Ok((Defs { clips, lin_grads, rad_grads, patterns }, remaining))
 }
 
 /// Optional bounded physical-size SVG subset. No scripts, CSS or remote resources.
@@ -1940,7 +1979,8 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
     return Err("expected SVG")
   }
   let (root_w, root_h) = read_root_size(tokens)?
-  let defs = collect_defs(tokens, initial, root_w, root_h)?
+  let (defs, rem_after_defs) = collect_defs(tokens, initial, root_w, root_h, remaining)?
+  remaining = rem_after_defs
   let clips = defs.clips
   let mut stack = [("", initial, 0, false)]
   let mut clip_depth = 0

@@ -328,22 +328,24 @@ byte-identical:
   transform }`.
 * `HatchKind` (`Diagonal`, `BackDiagonal`, `Cross`, `Horizontal`, `Vertical`,
   `Dots`), `HatchPattern { kind, spacing, stroke_width, ink, background }`,
-  `PatternShape`, `TilePattern { width, height, shapes, transform }` and
-  `PatternFill` (`Hatch`, `Tiled`). Because `PatternShape` allows only solid
+  `PatternShape`, `TilePattern { width, height, shapes, transform, opacity }`
+  and `PatternFill` (`Hatch`, `Tiled`). Because `PatternShape` allows only solid
   fills and strokes, pattern graphs are acyclic by construction.
 * `FillPaint` (`Solid`, `Linear`, `Pattern`), `PathShape` (with optional fill,
   fill rule, optional stroke, width, dash, cap, join and miter limit) and
   `Mark.DrawPath(PathShape)`.
 * Shared helpers in `std.plot`: `Matrix.mul`, `Matrix.invert`, `hatch_to_tile`,
-  `flatten_segments` (bounded De Casteljau), `path_bounds`, `eval_gradient` and
-  `gradient_matrix`.
+  `flatten_segments` (bounded De Casteljau), `path_bounds` (exact analytical
+  quadratic and cubic curve extrema), `eval_gradient` (coincident stops
+  resolved by the last stop at `offset <= t`) and `gradient_matrix`.
 
 `validate_scene` checks every `DrawPath`: non-empty path (at most 262,144
 segments) starting with `MoveTo`, no `Close` without an active subpath, all
 coordinates finite within `±1e7`, valid stroke width/dashes/`miter_limit >= 1`,
 2 to 256 monotonic gradient stops in `[0, 1]` with finite coordinates and
-non-singular transforms, and positive pattern tile dimensions with 1 to 256
-valid shapes.
+non-singular transforms, and pattern tile dimensions in `[0.001, 1e7]` (so
+serialized SVG/PDF/EPS dimensions and steps stay strictly positive) with
+`opacity` in `[0, 1]` and 1 to 256 valid shapes.
 
 ### Export backends
 
@@ -351,50 +353,63 @@ valid shapes.
   `fill-rule='evenodd'`, `stroke-linecap`, `stroke-linejoin` and
   `stroke-miterlimit`, placing `<linearGradient>` and `<pattern
   patternUnits='userSpaceOnUse'>` definitions into top-level `<defs>` and
-  referencing them via `fill='url(#…)'`.
+  referencing them via `fill='url(#…)'` (with `fill-opacity` when
+  `TilePattern.opacity < 1`).
 * **PDF (`vector.pdf` / `vector.pdf_cmyk`)**: emits native cubic Bezier `c`
   operators (elevating `QuadTo` to exact cubic), `0/1/2 J`, `0/1/2 j`, `M`,
   and `f`/`f*`/`B`/`B*`/`S` inside isolated `q … Q` states. `LinearGradient`
   emits PDF Type 2 Axial Shading (`/ShadingType 2`) with Type 2 or stitched
-  Type 3 interpolation functions in `/DeviceRGB` or `/DeviceCMYK`, clipped to
-  the path (`W n` / `W* n`) with `/SMask` luminosity groups when stop opacity
-  varies. `PatternFill` emits real PDF Tiling Patterns (`/Type /Pattern`,
+  Type 3 interpolation functions (normalized on 10⁻⁶ ticks matching 6-decimal
+  `/Bounds` so bounds are strictly increasing and coincident stops match
+  `eval_gradient`) in `/DeviceRGB` or `/DeviceCMYK`, clipped to the path (`W n`
+  / `W* n`) with `/SMask` luminosity groups when stop opacity varies.
+  `PatternFill` emits real PDF Tiling Patterns (`/Type /Pattern`,
   `/PatternType 1`, `/PaintType 1`, `/TilingType 1`) in RGB or CMYK, mapped to
-  default page space via `/Matrix`. Page `/Resources` adds `/Shading` and
-  `/Pattern` entries only when used.
+  default page space via `/Matrix`, applying `TilePattern.opacity` once via
+  `/ExtGState` on the fill. Page `/Resources` adds `/Shading` and `/Pattern`
+  entries only when used.
 * **EPS (`vector.eps` / `vector.eps_cmyk`)**: emits native `curveto`,
-  `0/1/2 setlinecap`, `0/1/2 setlinejoin`, `setmiterlimit`, and `eofill` vs
-  `fill`. `LinearGradient` clips to the path (`clip` / `eoclip`) and paints
-  128 aligned axial bands in RGB or CMYK; `PatternFill` clips to the path and
-  tiles the vector pattern cell using a Level 2 PostScript `for` loop with
-  per-tile `rectclip`.
+  `0/1/2 setlinecap`, `0/1/2 setlinejoin`, `setmiterlimit`, wrapped dash arrays
+  (keeping lines ≤ 255 bytes), and `eofill` vs `fill`. `LinearGradient` clips
+  to the path (`clip` / `eoclip`) and paints 128 aligned axial bands clipped to
+  the visible page and active clip box in RGB or CMYK; `PatternFill` clips to
+  the path and tiles the vector pattern cell across the visible page/clip
+  intersection using a Level 2 PostScript `for` loop with per-tile `rectclip`.
 * **Bitmap (`bitmap.rasterize`)**: flattens curves via bounded De Casteljau
   subdivision (up to depth 10), supports `EvenOdd` and `NonZero` 4-subpixel
-  scanline fills, expands styled strokes into positively oriented quads,
-  `Butt`/`Round`/`Square` caps and `Miter` (with miter-limit bevel fallback),
-  `Round` and `Bevel` joins, interpolates multi-stop `LinearGradient`s per
-  pixel with alpha compositing and clip-mask attenuation, and rasterizes
-  `PatternFill` tiles once into an oversampled RGBA tile buffer sampled with
-  2×2 supersampling and modulo wrapping.
+  scanline fills, expands styled strokes (preserving closed joins across
+  uninterrupted or seam-wrapping dashes and outward semicircles on 180°
+  reversals) into positively oriented quads, `Butt`/`Round`/`Square` caps and
+  `Miter` (with miter-limit bevel fallback), `Round` and `Bevel` joins,
+  interpolates multi-stop `LinearGradient`s per pixel with alpha compositing
+  and clip-mask attenuation, and rasterizes each `PatternFill` tile once per
+  page before strip rendering into an oversampled RGBA tile buffer sampled with
+  2×2 supersampling, modulo wrapping, and a single `TilePattern.opacity` pass.
 
 ### SVG importer (`std.plot.export.svg`)
 
 * Parses full SVG path grammar (`M`/`m`, `L`/`l`, `H`/`h`, `V`/`v`, `C`/`c`,
-  `S`/`s`, `Q`/`q`, `T`/`t`, `A`/`a`, `Z`/`z`), converting general rotated
-  elliptical `A`/`a` arcs to cubic Beziers via W3C SVG 1.1 Appendix F.6
-  endpoint-to-center parameterization.
+  `S`/`s`, `Q`/`q`, `T`/`t`, `A`/`a` including packed flags and zero-radius
+  line fallback, `Z`/`z`), converting general rotated elliptical `A`/`a` arcs
+  to cubic Beziers via W3C SVG 1.1 Appendix F.6 endpoint-to-center
+  parameterization and preserving open paths ending at their start point
+  without synthesizing `Close`.
 * Reads `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit` and
   `fill-rule`, keeping plain polyline shapes on `Draw(Shape)` for backward
   compatibility and emitting `DrawPath(PathShape)` when curves, `evenodd`,
-  non-round stroke styles, linear gradients or patterns are used.
+  non-round stroke styles, open loops, linear gradients or patterns are used.
 * Collects `<linearGradient>` (supporting forward references, `gradientUnits`,
   percentage/decimal offsets, `stop-opacity`, `gradientTransform`) and
-  `<pattern>` (supporting forward references, `patternTransform`, nested `<g>`
-  up to depth 16, lines/rects/circles/ellipses/polygons/paths, rejecting empty,
-  zero-size, unknown or cyclic `url(#…)` references) in the first pass
+  `<pattern>` (requiring explicit `patternUnits='userSpaceOnUse'`, rejecting
+  `patternContentUnits` other than `userSpaceOnUse`, supporting forward
+  references, `patternTransform`, nested `<g>` up to depth 16,
+  lines/rects/circles/ellipses/polygons/paths, charging all pattern geometry
+  against the document-wide `max_points` budget, and rejecting empty,
+  sub-0.001, unknown or cyclic `url(#…)` references) in the first pass
   alongside `<clipPath>`.
 * Applies `scale(...)` and `matrix(...)` transforms cleanly across curved
-  paths, `gradientTransform`, `patternTransform` and nested groups.
+  paths, `gradientTransform`, `patternTransform` and nested groups (uniform
+  scaling remains required for strokes).
 
 ### Verification (#712)
 

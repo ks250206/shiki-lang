@@ -7,6 +7,7 @@ import std.image
 import std.plot.export.flate
 
 fn n(x: F64) -> String { x.to_fixed(4).unwrap_or("0") }
+fn n6(x: F64) -> String { x.to_fixed(6).unwrap_or("0") }
 fn hex(i: Int) -> String { bytes.hex([i / 256, i % 256]).unwrap_or("0000") }
 /// UTF-16BE for a ToUnicode map.
 fn utf16(code: Int) -> String {
@@ -98,27 +99,66 @@ fn mat_str(m: s.Matrix) -> String {
 }
 fn eps_stroke_style(width: F64, dash: Array[F64], cap: s.LineCap, join: s.LineJoin, miter_limit: F64) -> String {
   let miter = if join == s.LineJoin.Miter { " " + n(miter_limit) + " setmiterlimit" } else { "" }
-  let dash_s = dash.iter().map(n).collect().join(" ")
+  let dash_s = dash.iter().map(n).collect().join("\n")
   cap_code(cap) + " setlinecap " + join_code(join) + " setlinejoin" + miter + "\n" + n(width) + " w [" + dash_s + "] 0 d"
 }
-fn eps_pattern_shape(ps: s.PatternShape, cmyk: Bool) -> String {
+fn intersect_rect(a_opt: Option[s.Rect], b_opt: Option[s.Rect]) -> Option[s.Rect] {
+  let a = match a_opt { Some(r) => r, None => return None }
+  let b = match b_opt { Some(r) => r, None => return None }
+  let x0 = a.x.max(b.x)
+  let y0 = a.y.max(b.y)
+  let x1 = (a.x + a.w).min(b.x + b.w)
+  let y1 = (a.y + a.h).min(b.y + b.h)
+  if x1 <= x0 || y1 <= y0 {
+    return None
+  }
+  Some(s.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+fn contours_rect(contours: Array[Array[s.Point]]) -> Option[s.Rect] {
+  let mut has = false
+  let mut min_x = 0.0
+  let mut min_y = 0.0
+  let mut max_x = 0.0
+  let mut max_y = 0.0
+  for path in contours {
+    for p in path {
+      if !has {
+        min_x = p.x
+        max_x = p.x
+        min_y = p.y
+        max_y = p.y
+        has = true
+      } else {
+        min_x = min_x.min(p.x)
+        max_x = max_x.max(p.x)
+        min_y = min_y.min(p.y)
+        max_y = max_y.max(p.y)
+      }
+    }
+  }
+  if !has {
+    return None
+  }
+  Some(s.Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y })
+}
+fn eps_pattern_shape(ps: s.PatternShape, tile_opacity: F64, cmyk: Bool) -> String {
   let col_op = if cmyk { " setcmykcolor" } else { " setrgbcolor" }
   let path = path_seg_ops(ps.segments, true).join("\n")
   let mut parts: Array[String] = []
   if let Some(fc) = ps.fill {
     let fop = if ps.fill_rule == s.FillRule.EvenOdd { "eofill" } else { "f" }
-    parts = parts.push("gsave\n" + paint_color(fc, fc.a, cmyk) + col_op + "\nnewpath\n" + path + "\n" + fop + "\ngrestore")
+    parts = parts.push("gsave\n" + paint_color(fc, fc.a * tile_opacity, cmyk) + col_op + "\nnewpath\n" + path + "\n" + fop + "\ngrestore")
   }
   if let Some(sc) = ps.stroke {
     if ps.width > 0.0 {
-      parts = parts.push("gsave\n" + paint_color(sc, sc.a, cmyk) + col_op + "\n" + eps_stroke_style(ps.width, ps.dash, ps.cap, ps.join, ps.miter_limit) + "\nnewpath\n" + path + "\nS\ngrestore")
+      parts = parts.push("gsave\n" + paint_color(sc, sc.a * tile_opacity, cmyk) + col_op + "\n" + eps_stroke_style(ps.width, ps.dash, ps.cap, ps.join, ps.miter_limit) + "\nnewpath\n" + path + "\nS\ngrestore")
     }
   }
   parts.join("\n")
 }
-fn eps_linear_gradient(g: s.LinearGradient, bounds: Option[s.Rect], cmyk: Bool) -> String {
+fn eps_linear_gradient(g: s.LinearGradient, bounds: Option[s.Rect], vis: Option[s.Rect], cmyk: Bool) -> String {
   let col_op = if cmyk { " setcmykcolor" } else { " setrgbcolor" }
-  let r = match bounds {
+  let r = match intersect_rect(bounds, vis) {
     Some(b) => b,
     None => return "",
   }
@@ -180,8 +220,8 @@ fn eps_linear_gradient(g: s.LinearGradient, bounds: Option[s.Rect], cmyk: Bool) 
   }
   ops.join("\n")
 }
-fn eps_pattern_fill(pat: s.PatternFill, bounds: Option[s.Rect], cmyk: Bool) -> String {
-  let r = match bounds { Some(b) => b, None => return "" }
+fn eps_pattern_fill(pat: s.PatternFill, bounds: Option[s.Rect], vis: Option[s.Rect], cmyk: Bool) -> String {
+  let r = match intersect_rect(bounds, vis) { Some(b) => b, None => return "" }
   let tile = match pat { s.PatternFill.Hatch(h) => s.hatch_to_tile(h), s.PatternFill.Tiled(tp) => tp }
   let tf = tile.transform.unwrap_or(s.translate(0.0, 0.0))
   let inv = match tf.invert() { Some(im) => im, None => return "" }
@@ -210,7 +250,7 @@ fn eps_pattern_fill(pat: s.PatternFill, bounds: Option[s.Rect], cmyk: Bool) -> S
   let y0 = iy0.to_f64() * tile.height
   let y1 = (iy1 - 1).max(iy0).to_f64() * tile.height + tile.height * 0.01
   let mut body: Array[String] = []
-  for item in tile.shapes { body = body.push(eps_pattern_shape(item, cmyk)) }
+  for item in tile.shapes { body = body.push(eps_pattern_shape(item, tile.opacity, cmyk)) }
   let mut ops: Array[String] = []
   if tile.transform.is_some() { ops = ops.push("[" + mat_str(tf) + "] concat") }
   ops = ops.push(n(y0) + " " + n(tile.height) + " " + n(y1) + " {")
@@ -224,7 +264,7 @@ fn eps_pattern_fill(pat: s.PatternFill, bounds: Option[s.Rect], cmyk: Bool) -> S
   ops = ops.push("} for")
   ops.join("\n")
 }
-fn eps_draw_path(ps: s.PathShape, cmyk: Bool) -> String {
+fn eps_draw_path(ps: s.PathShape, vis: Option[s.Rect], cmyk: Bool) -> String {
   let col_op = if cmyk { " setcmykcolor" } else { " setrgbcolor" }
   let path = path_seg_ops(ps.segments, true).join("\n")
   let mut parts: Array[String] = []
@@ -236,13 +276,17 @@ fn eps_draw_path(ps: s.PathShape, cmyk: Bool) -> String {
       },
       s.FillPaint.Linear(g) => {
         let clip_op = if ps.fill_rule == s.FillRule.EvenOdd { "eoclip newpath" } else { "clip newpath" }
-        let grad_ops = eps_linear_gradient(g, s.path_bounds(ps.segments), cmyk)
-        parts = parts.push("gsave newpath\n" + path + "\n" + clip_op + "\n" + grad_ops + "\ngrestore")
+        let grad_ops = eps_linear_gradient(g, s.path_bounds(ps.segments), vis, cmyk)
+        if !grad_ops.is_empty() {
+          parts = parts.push("gsave newpath\n" + path + "\n" + clip_op + "\n" + grad_ops + "\ngrestore")
+        }
       },
       s.FillPaint.Pattern(pat) => {
         let clip_op = if ps.fill_rule == s.FillRule.EvenOdd { "eoclip newpath" } else { "clip newpath" }
-        let pat_ops = eps_pattern_fill(pat, s.path_bounds(ps.segments), cmyk)
-        parts = parts.push("gsave newpath\n" + path + "\n" + clip_op + "\n" + pat_ops + "\ngrestore")
+        let pat_ops = eps_pattern_fill(pat, s.path_bounds(ps.segments), vis, cmyk)
+        if !pat_ops.is_empty() {
+          parts = parts.push("gsave newpath\n" + path + "\n" + clip_op + "\n" + pat_ops + "\ngrestore")
+        }
       },
     }
   }
@@ -315,20 +359,31 @@ fn eps_with_color(page: s.Scene, faces: Array[fonts.Face], cmyk: Bool) -> Result
     }
     Ok(out)
   }
+  let mut vis: Option[s.Rect] = Some(s.Rect { x: 0.0, y: 0.0, w: page.width_pt(), h: page.height_pt() })
+  let mut vis_stack: Array[Option[s.Rect]] = []
   for mark in page.marks {
     match mark {
       s.Bitmap(t) => { ops = ops.push(eps_tile(t, cmyk)?) },
       s.Draw(shape) => { ops = ops.push(draw(shape, true, cmyk)) },
-      s.DrawPath(ps) => { ops = ops.push(eps_draw_path(ps, cmyk)) },
+      s.DrawPath(ps) => {
+        let rendered = eps_draw_path(ps, vis, cmyk)
+        if !rendered.is_empty() { ops = ops.push(rendered) }
+      },
       s.Label(t) => { ops = ops.concat(glyphs(t.styled())?) },
       s.Styled(t) => { ops = ops.concat(glyphs(t)?) },
       s.Clip(r) => {
+        vis_stack = vis_stack.push(vis)
+        vis = intersect_rect(vis, Some(r))
         ops = ops.push("gsave " + n(r.x) + " " + n(r.y) + " " + n(r.w) + " " + n(r.h) + " rectclip")
       },
       s.ClipPath(contours) => {
+        vis_stack = vis_stack.push(vis)
+        vis = intersect_rect(vis, contours_rect(contours))
         ops = ops.push("gsave newpath\n" + contour_ops(contours, true).join("\n") + "\nclip newpath")
       },
       s.EndClip => {
+        vis = vis_stack[vis_stack.len() - 1]
+        vis_stack = vis_stack.slice(0, vis_stack.len() - 1).unwrap_or([])
         ops = ops.push("grestore")
       },
     }
@@ -412,28 +467,36 @@ fn pdf_stop_vec(c: color.Rgba, cmyk: Bool, alpha_only: Bool) -> String {
   }
   paint_color(c, 1.0, cmyk)
 }
+fn stop_tick(x: F64) -> Int {
+  (x.max(0.0).min(1.0) * 1000000.0).round().to_int().unwrap_or(0)
+}
 fn pdf_gradient_func(stops: Array[s.GradientStop], cmyk: Bool, alpha_only: Bool) -> String {
-  let mut segs: Array[(F64, F64, String, String)] = []
-  let first = stops[0]
-  if first.offset > 1e-9 {
-    let v = pdf_stop_vec(first.color, cmyk, alpha_only)
-    segs = segs.push((0.0, first.offset, v, v))
+  // Collapse stops on integer 1e-6 ticks matching n6() formatting so /Bounds
+  // is always strictly increasing and coincident stops use the later stop for >= offset.
+  let mut segs: Array[(Int, Int, String, String)] = []
+  let first_tick = stop_tick(stops[0].offset)
+  if first_tick > 0 {
+    let v = pdf_stop_vec(stops[0].color, cmyk, alpha_only)
+    segs = segs.push((0, first_tick, v, v))
   }
   for i in 1..<stops.len() {
     let a = stops[i - 1]
     let b = stops[i]
-    if b.offset > a.offset + 1e-9 {
-      segs = segs.push((a.offset, b.offset, pdf_stop_vec(a.color, cmyk, alpha_only), pdf_stop_vec(b.color, cmyk, alpha_only)))
+    let ta = stop_tick(a.offset)
+    let tb = stop_tick(b.offset)
+    if tb > ta {
+      segs = segs.push((ta, tb, pdf_stop_vec(a.color, cmyk, alpha_only), pdf_stop_vec(b.color, cmyk, alpha_only)))
     }
   }
   let last = stops[stops.len() - 1]
-  if last.offset < 1.0 - 1e-9 {
+  let last_tick = stop_tick(last.offset)
+  if last_tick < 1000000 {
     let v = pdf_stop_vec(last.color, cmyk, alpha_only)
-    segs = segs.push((last.offset, 1.0, v, v))
+    segs = segs.push((last_tick, 1000000, v, v))
   }
   if segs.is_empty() {
     let v = pdf_stop_vec(last.color, cmyk, alpha_only)
-    segs = segs.push((0.0, 1.0, v, v))
+    segs = segs.push((0, 1000000, v, v))
   }
   if segs.len() == 1 {
     return "<< /FunctionType 2 /Domain [0 1] /C0 [" + segs[0].2 + "] /C1 [" + segs[0].3 + "] /N 1 >>"
@@ -443,7 +506,7 @@ fn pdf_gradient_func(stops: Array[s.GradientStop], cmyk: Bool, alpha_only: Bool)
   let mut encode: Array[String] = []
   for i in 0..<segs.len() {
     funcs = funcs.push("<< /FunctionType 2 /Domain [0 1] /C0 [" + segs[i].2 + "] /C1 [" + segs[i].3 + "] /N 1 >>")
-    if i + 1 < segs.len() { bounds = bounds.push(n(segs[i].1)) }
+    if i + 1 < segs.len() { bounds = bounds.push(n6(segs[i].1.to_f64() / 1000000.0)) }
     encode = encode.push("0 1")
   }
   "<< /FunctionType 3 /Domain [0 1] /Functions [" + funcs.join(" ") + "] /Bounds [" + bounds.join(" ") + "] /Encode [" + encode.join(" ") + "] >>"
@@ -595,7 +658,7 @@ fn pdf_with_color(page: s.Scene, faces: Array[fonts.Face], cmyk: Bool) -> Result
                 extras = extras.push(pdf_pattern_stream(tile, page.height_pt(), cmyk)?)
                 patterns = patterns.push(pat_key + " " + pat_id.to_string() + " 0 R")
                 let fop = if ps.fill_rule == s.FillRule.EvenOdd { "f*" } else { "f" }
-                ops = ops.push("q\n/Pattern cs " + pat_key + " scn\n" + path + "\n" + fop + "\nQ")
+                commands = commands.push((tile.opacity, "q\n/Pattern cs " + pat_key + " scn\n" + path + "\n" + fop + "\nQ"))
               },
             }
           }
