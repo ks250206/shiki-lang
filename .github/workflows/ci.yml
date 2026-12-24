@@ -382,6 +382,7 @@ jobs:
       - run: chmod +x target/selfhost-bootstrap/stage1 target/selfhost-bootstrap/standalone/stage2 target/release/shiki
       - run: |
           ulimit -s 65536 || true
+          mkdir -p target/tmp
           SHIKI_REQUIRE_WASI=1 cargo +stable nextest run \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \
@@ -467,6 +468,7 @@ jobs:
           SHIKI_REQUIRE_WASI: '1'
         run: |
           ulimit -s 65536 || true
+          mkdir -p target/tmp
           cargo +stable nextest run \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-wasi-tests.tar.zst" \
             --workspace-remap . \
@@ -642,6 +644,7 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/cleanroom-runner.sh"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/cleanroom-runner.sh"
+          mkdir -p target/tmp
           cargo +stable nextest run \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \
@@ -694,6 +697,7 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/cleanroom-runner.sh"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/cleanroom-runner.sh"
+          mkdir -p target/tmp
           cargo +stable nextest run \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \
@@ -866,6 +870,7 @@ jobs:
         env:
           SHIKI_REQUIRE_WASI: '1'
         run: |
+          mkdir -p target/tmp
           cargo +stable nextest run \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \

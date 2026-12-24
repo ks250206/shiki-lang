@@ -41,7 +41,10 @@ fn stage2() -> &'static Path {
     &STAGE
         .get_or_init(|| {
             // A static is never dropped, so the directory lies under `target`.
-            let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            // Archived nextest runs extract onto a fresh workspace without `target/tmp`.
+            let tmp = env!("CARGO_TARGET_TMPDIR");
+            fs::create_dir_all(tmp).unwrap();
+            let dir = tempfile::tempdir_in(tmp).unwrap();
             let stage = dir.path().join("stage/app.exe");
             let seed = dir.path().join("seed.exe");
             if std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
