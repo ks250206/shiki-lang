@@ -97,7 +97,7 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
-      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost-bootstrap:
@@ -252,7 +252,7 @@ jobs:
       - run: chmod +x target/selfhost-bootstrap/stage1 target/selfhost-bootstrap/standalone/stage2
       - run: |
           ulimit -s 65536 || true
-          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$|wasm_opt$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
           SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
@@ -375,7 +375,7 @@ jobs:
           SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
         run: |
           ulimit -s 65536 || true
-          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_host --test wasi_http_sockets --test wasm_provider_contract --test interop --test selfhost_routes
+          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_host --test wasi_http_sockets --test wasip2_interruptible_net --test wasm_provider_contract --test interop --test selfhost_routes
       # Uses the CLI with Stage 2 that the step above built. Timing runs in wasm-perf.yml.
       - name: Check Wasm routes, sizes and output against their budgets
         if: matrix.shard == '1/2'
@@ -454,7 +454,7 @@ jobs:
           path: target/wasm32-wasip1/release
       - name: Build native provider archives for development CLI tests
         run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasm_provider_contract$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
       - if: matrix.shard == '1/2'
         run: cargo +stable test --workspace --locked --doc
       - if: matrix.shard == '1/2'
