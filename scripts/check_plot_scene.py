@@ -26,7 +26,7 @@ FIXTURES = ROOT / "tests/plot-scene"
 def check_vectors(out):
     svg = ET.parse(out / "wide.svg").getroot()
     assert svg.get("width") == "183.000mm" and svg.get("height") == "88.000mm"
-    assert svg.find("{*}clipPath") is not None and svg.find("{*}text") is not None
+    assert svg.find(".//{*}clipPath") is not None and svg.find("{*}text") is not None
     tiles = []
     for element in svg.iterfind(".//{*}image"):
         data = base64.b64decode(element.attrib["href"].split(",", 1)[1], validate=True)
@@ -174,6 +174,16 @@ def main():
 
         check_package(shiki, work)
         print("Both frontends, four targets and font isolation OK", flush=True)
+        for name in ("greek", "fonts", "clip_rgba_cmyk", "bezier_patterns_gradients"):
+            rows = [
+                shiki("run", FIXTURES / f"{name}.shiki", "--no-cache", *extra)
+                for extra in (
+                    ["--target", "native"],
+                    ["--target", "interpreter", "--frontend", "stage0"],
+                )
+            ]
+            assert rows[0] == rows[1] and rows[0].endswith("ok\n")
+        print("Greek, text metrics and font sets in PDF, EPS and PNG OK", flush=True)
         out = work / "out"
         out.mkdir()
         (work / "policy.json").write_text('{"create_root":"out"}')

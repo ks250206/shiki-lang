@@ -565,16 +565,131 @@ impl Matrix {
     let q = self.apply(x, y)
     Matrix { x: q.x, y: q.y, a: self.a, b: self.b, c: self.c, d: self.d }
   }
+  pub fn mul(self: Self, other: Self) -> Self {
+    let o = self.apply(other.x, other.y)
+    Matrix {
+      x: o.x,
+      y: o.y,
+      a: self.a * other.a + self.c * other.b,
+      b: self.b * other.a + self.d * other.b,
+      c: self.a * other.c + self.c * other.d,
+      d: self.b * other.c + self.d * other.d,
+    }
+  }
+  pub fn invert(self: Self) -> Option[Self] {
+    let det = self.a * self.d - self.b * self.c
+    if !(det.abs() > 1e-12 && det.is_finite()) {
+      return None
+    }
+    let inv = 1.0 / det
+    let a = self.d * inv
+    let b = -self.b * inv
+    let c = -self.c * inv
+    let d = self.a * inv
+    Some(Matrix {
+      a,
+      b,
+      c,
+      d,
+      x: -(a * self.x + c * self.y),
+      y: -(b * self.x + d * self.y),
+    })
+  }
 }
 
 pub struct Rect { pub x: F64, pub y: F64, pub w: F64, pub h: F64 }
 /// Width zero fills using non-zero winding. A repeated first point closes a contour.
 pub struct Shape { pub contours: Array[Array[Point]], pub ink: Rgba, pub width: F64, pub dash: Array[F64] }
+/// Segment of a curved vector path (ADR 0387).
+pub enum PathSeg {
+  MoveTo(Point),
+  LineTo(Point),
+  QuadTo(Point, Point),
+  CubicTo(Point, Point, Point),
+  Close,
+}
+/// Stroke endpoint cap style.
+pub enum LineCap { Butt, Round, Square }
+/// Stroke corner join style.
+pub enum LineJoin { Miter, Round, Bevel }
+/// Interior fill rule for closed paths.
+pub enum FillRule { NonZero, EvenOdd }
+/// Coordinate system for a linear gradient vector.
+pub enum GradientUnits { ObjectBoundingBox, UserSpaceOnUse }
+/// Color stop along a gradient in [0, 1].
+pub struct GradientStop { pub offset: F64, pub color: Rgba }
+/// Linear axial gradient from (x1, y1) to (x2, y2).
+pub struct LinearGradient {
+  pub x1: F64,
+  pub y1: F64,
+  pub x2: F64,
+  pub y2: F64,
+  pub units: GradientUnits = GradientUnits.ObjectBoundingBox,
+  pub stops: Array[GradientStop],
+  pub transform: Option[Matrix] = None,
+}
+/// Built-in scientific hatching pattern kinds.
+pub enum HatchKind { Diagonal, BackDiagonal, Cross, Horizontal, Vertical, Dots }
+/// Periodic hatching pattern for B&W print and colorblind-safe fills.
+pub struct HatchPattern {
+  pub kind: HatchKind,
+  pub spacing: F64 = 6.0,
+  pub stroke_width: F64 = 0.8,
+  pub ink: Rgba,
+  pub background: Option[Rgba] = None,
+}
+/// Single solid-painted primitive inside a tiled pattern.
+pub struct PatternShape {
+  pub segments: Array[PathSeg],
+  pub fill: Option[Rgba] = None,
+  pub fill_rule: FillRule = FillRule.NonZero,
+  pub stroke: Option[Rgba] = None,
+  pub width: F64 = 0.0,
+  pub dash: Array[F64] = [],
+  pub cap: LineCap = LineCap.Round,
+  pub join: LineJoin = LineJoin.Round,
+  pub miter_limit: F64 = 4.0,
+}
+/// General user-space tiled vector pattern.
+pub struct TilePattern {
+  pub width: F64,
+  pub height: F64,
+  pub shapes: Array[PatternShape],
+  pub transform: Option[Matrix] = None,
+  pub opacity: F64 = 1.0,
+}
+/// Repeating pattern fill: either a built-in hatch or a general tile.
+pub enum PatternFill { Hatch(HatchPattern), Tiled(TilePattern) }
+/// Fill paint for a styled vector path.
+pub enum FillPaint { Solid(Rgba), Linear(LinearGradient), Pattern(PatternFill) }
+/// Curved and styled vector path with optional fill, stroke, caps, joins and fill rule.
+pub struct PathShape {
+  pub segments: Array[PathSeg],
+  pub fill: Option[FillPaint] = None,
+  pub fill_rule: FillRule = FillRule.NonZero,
+  pub stroke: Option[Rgba] = None,
+  pub width: F64 = 0.0,
+  pub dash: Array[F64] = [],
+  pub cap: LineCap = LineCap.Round,
+  pub join: LineJoin = LineJoin.Round,
+  pub miter_limit: F64 = 4.0,
+}
 pub struct Span { pub text: String, pub size: F64, pub bold: Bool, pub italic: Bool, pub rise: F64, pub ink: Rgba }
 pub struct Text { pub transform: Matrix, pub font: String, pub anchor: String, pub spans: Array[Span] }
+/// A span with its own CSS font-family list. An empty font uses the label's.
+pub struct StyledSpan { pub span: Span, pub font: String }
+/// A label whose spans may use different font families.
+pub struct StyledText { pub transform: Matrix, pub font: String, pub anchor: String, pub spans: Array[StyledSpan] }
 pub struct RasterTile { pub x: F64, pub y: F64, pub w: F64, pub h: F64, pub image: image.Image }
-pub enum Mark { Draw(Shape), Label(Text), Bitmap(RasterTile), Clip(Rect), EndClip }
+pub enum Mark { Draw(Shape), Label(Text), Bitmap(RasterTile), Clip(Rect), EndClip, Styled(StyledText), ClipPath(Array[Array[Point]]), DrawPath(PathShape) }
 pub struct Scene { pub width_mm: F64, pub height_mm: F64, pub title: String, pub marks: Array[Mark] }
+
+impl Text {
+  /// The same label in the form that takes a font family per span.
+  pub fn styled(self: Self) -> StyledText {
+    StyledText { transform: self.transform, font: self.font, anchor: self.anchor, spans: self.spans.iter().map(fn(span: Span) { StyledSpan { span, font: "" } }).collect() }
+  }
+}
 
 impl Scene {
   pub fn width_pt(self: Self) -> F64 { self.width_mm * 72.0 / 25.4 }
@@ -586,30 +701,578 @@ fn safe_rect(r: Rect) -> Bool {
   r.x.abs() <= 1e7 && r.y.abs() <= 1e7 && r.w > 0.0 && r.w <= 1e7 && r.h > 0.0 && r.h <= 1e7
 }
 
+fn safe_point(p: Point) -> Bool {
+  p.x.abs() <= 1e7 && p.y.abs() <= 1e7
+}
+
+fn safe_color(c: Rgba) -> Bool {
+  c.r >= 0.0 && c.r <= 1.0 && c.g >= 0.0 && c.g <= 1.0 && c.b >= 0.0 && c.b <= 1.0 && c.a >= 0.0 && c.a <= 1.0
+}
+
+fn safe_matrix(m: Matrix) -> Bool {
+  m.a.abs() <= 1e7 && m.b.abs() <= 1e7 && m.c.abs() <= 1e7 && m.d.abs() <= 1e7 && m.x.abs() <= 1e7 && m.y.abs() <= 1e7 && (m.a * m.d - m.b * m.c).abs() > 1e-12
+}
+
+fn validate_segments(segments: Array[PathSeg]) -> Result[Unit, String] {
+  if segments.is_empty() {
+    return Err("empty path")
+  }
+  if segments.len() > 262144 {
+    return Err("path segment limit exceeded")
+  }
+  let mut has_point = false
+  let mut active = false
+  for seg in segments {
+    match seg {
+      PathSeg.MoveTo(p) => {
+        if !safe_point(p) {
+          return Err("invalid path coordinate")
+        }
+        has_point = true
+        active = true
+      },
+      PathSeg.LineTo(p) => {
+        if !has_point {
+          return Err("path must start with MoveTo")
+        }
+        if !safe_point(p) {
+          return Err("invalid path coordinate")
+        }
+        active = true
+      },
+      PathSeg.QuadTo(q, p) => {
+        if !has_point {
+          return Err("path must start with MoveTo")
+        }
+        if !safe_point(q) || !safe_point(p) {
+          return Err("invalid path coordinate")
+        }
+        active = true
+      },
+      PathSeg.CubicTo(c1, c2, p) => {
+        if !has_point {
+          return Err("path must start with MoveTo")
+        }
+        if !safe_point(c1) || !safe_point(c2) || !safe_point(p) {
+          return Err("invalid path coordinate")
+        }
+        active = true
+      },
+      PathSeg.Close => {
+        if !active {
+          return Err("close without active subpath")
+        }
+        active = false
+      },
+    }
+  }
+  Ok(())
+}
+
+fn validate_stroke_style(width: F64, dash: Array[F64], miter_limit: F64) -> Result[Unit, String] {
+  if !(width >= 0.0 && width <= 3402.0) || dash.len() > 64 {
+    return Err("invalid pen")
+  }
+  for v in dash {
+    if !(v >= 0.05 && v <= 1e7) {
+      return Err("invalid dash length")
+    }
+  }
+  if !(miter_limit >= 1.0 && miter_limit <= 1e7) {
+    return Err("invalid miter limit")
+  }
+  Ok(())
+}
+
+fn validate_gradient(g: LinearGradient) -> Result[Unit, String] {
+  if !(g.x1.abs() <= 1e7 && g.y1.abs() <= 1e7 && g.x2.abs() <= 1e7 && g.y2.abs() <= 1e7) {
+    return Err("invalid gradient coordinates")
+  }
+  if g.stops.len() < 2 || g.stops.len() > 256 {
+    return Err("gradient requires 2 to 256 stops")
+  }
+  for i in 0..<g.stops.len() {
+    let stop = g.stops[i]
+    if !(stop.offset >= 0.0 && stop.offset <= 1.0) {
+      return Err("invalid gradient stop offset")
+    }
+    if i > 0 && stop.offset < g.stops[i - 1].offset {
+      return Err("unordered gradient stops")
+    }
+    if !safe_color(stop.color) {
+      return Err("invalid gradient stop color")
+    }
+  }
+  if let Some(m) = g.transform {
+    if !safe_matrix(m) {
+      return Err("singular gradient transform")
+    }
+  }
+  Ok(())
+}
+
+fn validate_pattern(pat: PatternFill) -> Result[Unit, String] {
+  match pat {
+    PatternFill.Hatch(h) => {
+      if !(h.spacing >= 1e-3 && h.spacing <= 1e7) {
+        return Err("invalid pattern tile size")
+      }
+      if !(h.stroke_width > 0.0 && h.stroke_width <= 3402.0) {
+        return Err("invalid pattern stroke width")
+      }
+      if !safe_color(h.ink) {
+        return Err("invalid pattern color")
+      }
+      if let Some(bg) = h.background {
+        if !safe_color(bg) {
+          return Err("invalid pattern color")
+        }
+      }
+      Ok(())
+    },
+    PatternFill.Tiled(tp) => {
+      if !(tp.width >= 1e-3 && tp.width <= 1e7 && tp.height >= 1e-3 && tp.height <= 1e7) {
+        return Err("invalid pattern tile size")
+      }
+      if !(tp.opacity >= 0.0 && tp.opacity <= 1.0) {
+        return Err("invalid pattern opacity")
+      }
+      if tp.shapes.is_empty() || tp.shapes.len() > 256 {
+        return Err("pattern requires 1 to 256 shapes")
+      }
+      if let Some(m) = tp.transform {
+        if !safe_matrix(m) {
+          return Err("singular pattern transform")
+        }
+      }
+      for ps in tp.shapes {
+        validate_segments(ps.segments)?
+        validate_stroke_style(ps.width, ps.dash, ps.miter_limit)?
+        if let Some(fc) = ps.fill {
+          if !safe_color(fc) {
+            return Err("invalid pattern color")
+          }
+        }
+        if let Some(sc) = ps.stroke {
+          if !safe_color(sc) {
+            return Err("invalid pattern color")
+          }
+        }
+      }
+      Ok(())
+    },
+  }
+}
+
+/// Expand a built-in HatchPattern into a seamless periodic TilePattern.
+pub fn hatch_to_tile(h: HatchPattern) -> TilePattern {
+  let s = h.spacing
+  let mut shapes: Array[PatternShape] = []
+  let make_fill = fn(segs: Array[PathSeg], color: Rgba) -> PatternShape {
+    PatternShape { segments: segs, fill: Some(color), fill_rule: FillRule.NonZero, stroke: None, width: 0.0, dash: [], cap: LineCap.Round, join: LineJoin.Round, miter_limit: 4.0 }
+  }
+  let make_stroke = fn(segs: Array[PathSeg]) -> PatternShape {
+    PatternShape { segments: segs, fill: None, fill_rule: FillRule.NonZero, stroke: Some(h.ink), width: h.stroke_width, dash: [], cap: LineCap.Butt, join: LineJoin.Round, miter_limit: 4.0 }
+  }
+  if let Some(bg) = h.background {
+    let rect_segs = [
+      PathSeg.MoveTo(Point { x: 0.0, y: 0.0 }),
+      PathSeg.LineTo(Point { x: s, y: 0.0 }),
+      PathSeg.LineTo(Point { x: s, y: s }),
+      PathSeg.LineTo(Point { x: 0.0, y: s }),
+      PathSeg.Close,
+    ]
+    shapes = shapes.push(make_fill(rect_segs, bg))
+  }
+  let diag_segs = [
+    PathSeg.MoveTo(Point { x: -s, y: s }),
+    PathSeg.LineTo(Point { x: s, y: -s }),
+    PathSeg.MoveTo(Point { x: -s, y: 2.0 * s }),
+    PathSeg.LineTo(Point { x: 2.0 * s, y: -s }),
+    PathSeg.MoveTo(Point { x: 0.0, y: 2.0 * s }),
+    PathSeg.LineTo(Point { x: 2.0 * s, y: 0.0 }),
+  ]
+  let back_segs = [
+    PathSeg.MoveTo(Point { x: 0.0, y: -s }),
+    PathSeg.LineTo(Point { x: 2.0 * s, y: s }),
+    PathSeg.MoveTo(Point { x: -s, y: -s }),
+    PathSeg.LineTo(Point { x: 2.0 * s, y: 2.0 * s }),
+    PathSeg.MoveTo(Point { x: -s, y: 0.0 }),
+    PathSeg.LineTo(Point { x: s, y: 2.0 * s }),
+  ]
+  match h.kind {
+    HatchKind.Diagonal => {
+      shapes = shapes.push(make_stroke(diag_segs))
+    },
+    HatchKind.BackDiagonal => {
+      shapes = shapes.push(make_stroke(back_segs))
+    },
+    HatchKind.Cross => {
+      shapes = shapes.push(make_stroke(diag_segs.concat(back_segs)))
+    },
+    HatchKind.Horizontal => {
+      let segs = [PathSeg.MoveTo(Point { x: -s, y: s * 0.5 }), PathSeg.LineTo(Point { x: 2.0 * s, y: s * 0.5 })]
+      shapes = shapes.push(make_stroke(segs))
+    },
+    HatchKind.Vertical => {
+      let segs = [PathSeg.MoveTo(Point { x: s * 0.5, y: -s }), PathSeg.LineTo(Point { x: s * 0.5, y: 2.0 * s })]
+      shapes = shapes.push(make_stroke(segs))
+    },
+    HatchKind.Dots => {
+      let cx = s * 0.5
+      let cy = s * 0.5
+      let r = (h.stroke_width * 0.5).min(s * 0.45)
+      let k = 0.5522847498307936 * r
+      let segs = [
+        PathSeg.MoveTo(Point { x: cx + r, y: cy }),
+        PathSeg.CubicTo(Point { x: cx + r, y: cy + k }, Point { x: cx + k, y: cy + r }, Point { x: cx, y: cy + r }),
+        PathSeg.CubicTo(Point { x: cx - k, y: cy + r }, Point { x: cx - r, y: cy + k }, Point { x: cx - r, y: cy }),
+        PathSeg.CubicTo(Point { x: cx - r, y: cy - k }, Point { x: cx - k, y: cy - r }, Point { x: cx, y: cy - r }),
+        PathSeg.CubicTo(Point { x: cx + k, y: cy - r }, Point { x: cx + r, y: cy - k }, Point { x: cx + r, y: cy }),
+        PathSeg.Close,
+      ]
+      shapes = shapes.push(make_fill(segs, h.ink))
+    },
+  }
+  TilePattern { width: s, height: s, shapes, transform: None, opacity: 1.0 }
+}
+
+/// Flatten cubic/quadratic Bezier segments to polylines via bounded De Casteljau.
+/// Returns `(points, is_closed)` for each subpath.
+pub fn flatten_segments(segments: Array[PathSeg], tolerance: F64) -> Array[(Array[Point], Bool)] {
+  let tol = tolerance.max(1e-4)
+  let limit = 16.0 * tol * tol
+  let mut subpaths: Array[(Array[Point], Bool)] = []
+  let mut pts: Array[Point] = []
+  let mut start = Point { x: 0.0, y: 0.0 }
+  let mut cur = Point { x: 0.0, y: 0.0 }
+  let flatten_cubic = fn(p0: Point, p1: Point, p2: Point, p3: Point) -> Array[Point] {
+    let mut out: Array[Point] = []
+    let mut stack: Array[(Point, Point, Point, Point, Int)] = [(p0, p1, p2, p3, 0)]
+    while !stack.is_empty() {
+      let item = stack[stack.len() - 1]
+      stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+      let (a, b, c, d, depth) = item
+      let ux = 3.0 * b.x - 2.0 * a.x - d.x
+      let uy = 3.0 * b.y - 2.0 * a.y - d.y
+      let vx = 3.0 * c.x - 2.0 * d.x - a.x
+      let vy = 3.0 * c.y - 2.0 * d.y - a.y
+      let err2 = (ux * ux).max(vx * vx) + (uy * uy).max(vy * vy)
+      if err2 <= limit || depth >= 10 {
+        out = out.push(d)
+      } else {
+        let ab = Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+        let bc = Point { x: (b.x + c.x) * 0.5, y: (b.y + c.y) * 0.5 }
+        let cd = Point { x: (c.x + d.x) * 0.5, y: (c.y + d.y) * 0.5 }
+        let abc = Point { x: (ab.x + bc.x) * 0.5, y: (ab.y + bc.y) * 0.5 }
+        let bcd = Point { x: (bc.x + cd.x) * 0.5, y: (bc.y + cd.y) * 0.5 }
+        let mid = Point { x: (abc.x + bcd.x) * 0.5, y: (abc.y + bcd.y) * 0.5 }
+        stack = stack.push((mid, bcd, cd, d, depth + 1)).push((a, ab, abc, mid, depth + 1))
+      }
+    }
+    out
+  }
+  for seg in segments {
+    match seg {
+      PathSeg.MoveTo(p) => {
+        if !pts.is_empty() { subpaths = subpaths.push((pts, false)) }
+        pts = [p]
+        start = p
+        cur = p
+      },
+      PathSeg.LineTo(p) => {
+        if pts.is_empty() { pts = [cur] }
+        pts = pts.push(p)
+        cur = p
+      },
+      PathSeg.QuadTo(q, p) => {
+        if pts.is_empty() { pts = [cur] }
+        let c1 = Point { x: cur.x + (q.x - cur.x) * 2.0 / 3.0, y: cur.y + (q.y - cur.y) * 2.0 / 3.0 }
+        let c2 = Point { x: p.x + (q.x - p.x) * 2.0 / 3.0, y: p.y + (q.y - p.y) * 2.0 / 3.0 }
+        for pt in flatten_cubic(cur, c1, c2, p) { pts = pts.push(pt) }
+        cur = p
+      },
+      PathSeg.CubicTo(c1, c2, p) => {
+        if pts.is_empty() { pts = [cur] }
+        for pt in flatten_cubic(cur, c1, c2, p) { pts = pts.push(pt) }
+        cur = p
+      },
+      PathSeg.Close => {
+        if !pts.is_empty() {
+          if pts[pts.len() - 1] != start { pts = pts.push(start) }
+          subpaths = subpaths.push((pts, true))
+          pts = []
+        }
+        cur = start
+      },
+    }
+  }
+  if !pts.is_empty() { subpaths = subpaths.push((pts, false)) }
+  subpaths
+}
+
+fn quad_extrema_1d(p0: F64, p1: F64, p2: F64, lo: F64, hi: F64) -> (F64, F64) {
+  let mut mn = lo.min(p0).min(p2)
+  let mut mx = hi.max(p0).max(p2)
+  let scale = p0.abs().max(p1.abs()).max(p2.abs()).max(1.0)
+  let denom = p0 - 2.0 * p1 + p2
+  if denom.abs() > 1e-12 * scale {
+    let t = (p0 - p1) / denom
+    if t > 0.0 && t < 1.0 {
+      let u = 1.0 - t
+      let v = u * u * p0 + 2.0 * u * t * p1 + t * t * p2
+      mn = mn.min(v)
+      mx = mx.max(v)
+    }
+  }
+  (mn, mx)
+}
+
+fn cubic_eval_1d(p0: F64, p1: F64, p2: F64, p3: F64, t: F64) -> F64 {
+  let u = 1.0 - t
+  u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+fn cubic_extrema_1d(p0: F64, p1: F64, p2: F64, p3: F64, lo: F64, hi: F64) -> (F64, F64) {
+  let mut mn = lo.min(p0).min(p3)
+  let mut mx = hi.max(p0).max(p3)
+  let scale = p0.abs().max(p1.abs()).max(p2.abs()).max(p3.abs()).max(1.0)
+  // Solve B'(t)/3 = a*t^2 + b*t + c = 0 with relative degeneracy check and Citardauq's formula.
+  let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3
+  let b = 2.0 * (p0 - 2.0 * p1 + p2)
+  let c = p1 - p0
+  if a.abs() <= 1e-12 * scale {
+    if b.abs() > 1e-12 * scale {
+      let t = -c / b
+      if t > 0.0 && t < 1.0 {
+        let v = cubic_eval_1d(p0, p1, p2, p3, t)
+        mn = mn.min(v)
+        mx = mx.max(v)
+      }
+    }
+  } else {
+    let disc = b * b - 4.0 * a * c
+    if disc >= 0.0 {
+      let s = disc.sqrt()
+      let q = -0.5 * (b + (if b >= 0.0 { s } else { -s }))
+      let t1 = q / a
+      if t1 > 0.0 && t1 < 1.0 {
+        let v = cubic_eval_1d(p0, p1, p2, p3, t1)
+        mn = mn.min(v)
+        mx = mx.max(v)
+      }
+      if q.abs() > 1e-30 {
+        let t2 = c / q
+        if t2 > 0.0 && t2 < 1.0 {
+          let v = cubic_eval_1d(p0, p1, p2, p3, t2)
+          mn = mn.min(v)
+          mx = mx.max(v)
+        }
+      }
+    }
+  }
+  (mn, mx)
+}
+
+/// Exact analytical bounding box of a path, including quadratic and cubic curve extrema.
+pub fn path_bounds(segments: Array[PathSeg]) -> Option[Rect] {
+  let mut has = false
+  let mut min_x = 0.0
+  let mut min_y = 0.0
+  let mut max_x = 0.0
+  let mut max_y = 0.0
+  let mut cur = Point { x: 0.0, y: 0.0 }
+  let mut start = cur
+  for seg in segments {
+    match seg {
+      PathSeg.MoveTo(p) => {
+        if !has {
+          min_x = p.x
+          max_x = p.x
+          min_y = p.y
+          max_y = p.y
+          has = true
+        } else {
+          min_x = min_x.min(p.x)
+          max_x = max_x.max(p.x)
+          min_y = min_y.min(p.y)
+          max_y = max_y.max(p.y)
+        }
+        cur = p
+        start = p
+      },
+      PathSeg.LineTo(p) => {
+        if !has {
+          min_x = p.x
+          max_x = p.x
+          min_y = p.y
+          max_y = p.y
+          has = true
+        } else {
+          min_x = min_x.min(p.x)
+          max_x = max_x.max(p.x)
+          min_y = min_y.min(p.y)
+          max_y = max_y.max(p.y)
+        }
+        cur = p
+      },
+      PathSeg.QuadTo(q, p) => {
+        if !has {
+          min_x = cur.x
+          max_x = cur.x
+          min_y = cur.y
+          max_y = cur.y
+          has = true
+        }
+        let (nx0, nx1) = quad_extrema_1d(cur.x, q.x, p.x, min_x, max_x)
+        let (ny0, ny1) = quad_extrema_1d(cur.y, q.y, p.y, min_y, max_y)
+        min_x = nx0
+        max_x = nx1
+        min_y = ny0
+        max_y = ny1
+        cur = p
+      },
+      PathSeg.CubicTo(c1, c2, p) => {
+        if !has {
+          min_x = cur.x
+          max_x = cur.x
+          min_y = cur.y
+          max_y = cur.y
+          has = true
+        }
+        let (nx0, nx1) = cubic_extrema_1d(cur.x, c1.x, c2.x, p.x, min_x, max_x)
+        let (ny0, ny1) = cubic_extrema_1d(cur.y, c1.y, c2.y, p.y, min_y, max_y)
+        min_x = nx0
+        max_x = nx1
+        min_y = ny0
+        max_y = ny1
+        cur = p
+      },
+      PathSeg.Close => {
+        cur = start
+      },
+    }
+  }
+  if !has {
+    return None
+  }
+  Some(Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y })
+}
+
+/// Evaluate a linear gradient's color (including alpha) at parameter t.
+/// Follows SVG/CSS pad-extension: t < 0 (or < first offset) yields stops[0],
+/// t > 1 (or > last offset) yields stops[last], and coincident interior stops
+/// use the last stop with offset <= t for [offset, next].
+pub fn eval_gradient(stops: Array[GradientStop], t: F64) -> Rgba {
+  let first = stops[0]
+  if t < 0.0 || t < first.offset {
+    return first.color
+  }
+  let last = stops[stops.len() - 1]
+  if t > 1.0 || t > last.offset {
+    return last.color
+  }
+  let mut lo = 0
+  for i in 1..<stops.len() {
+    if stops[i].offset <= t { lo = i } else { break }
+  }
+  if lo + 1 >= stops.len() {
+    return stops[lo].color
+  }
+  let a = stops[lo]
+  let b = stops[lo + 1]
+  let span = b.offset - a.offset
+  if span <= 1e-18 {
+    return b.color
+  }
+  let f = (t - a.offset) / span
+  Rgba {
+    r: a.color.r + (b.color.r - a.color.r) * f,
+    g: a.color.g + (b.color.g - a.color.g) * f,
+    b: a.color.b + (b.color.b - a.color.b) * f,
+    a: a.color.a + (b.color.a - a.color.a) * f,
+  }
+}
+
+/// Gradient-space to page-space transform matrix for a LinearGradient.
+pub fn gradient_matrix(g: LinearGradient, bounds: Option[Rect]) -> Option[Matrix] {
+  match g.units {
+    GradientUnits.UserSpaceOnUse => Some(g.transform.unwrap_or(translate(0.0, 0.0))),
+    GradientUnits.ObjectBoundingBox => {
+      let r = match bounds { Some(b) => b, None => return None }
+      if r.w <= 1e-12 || r.h <= 1e-12 {
+        return None
+      }
+      let bbox = Matrix { a: r.w, b: 0.0, c: 0.0, d: r.h, x: r.x, y: r.y }
+      Some(match g.transform { Some(t) => bbox.mul(t), None => bbox })
+    },
+  }
+}
+
+/// Check the numbers of a label. Scene export and text measurement share it.
+pub fn validate_text(t: StyledText) -> Result[Unit, String] {
+  let m = t.transform
+  for v in [m.x, m.y, m.a, m.b, m.c, m.d] {
+    if !(v.abs() <= 1e7) {
+      return Err("invalid text transform")
+    }
+  }
+  for item in t.spans {
+    let r = item.span
+    if !(r.size > 0.0 && r.size <= 3402.0 && r.rise.abs() <= 3402.0) {
+      return Err("invalid text size or rise")
+    }
+  }
+  Ok(())
+}
+
 /// Validate public primitives even for hand-built scenes.
 pub fn validate_scene(page: Scene) -> Result[Unit, String] {
   if !(page.width_mm > 0.0 && page.width_mm <= 1200.0 && page.height_mm > 0.0 && page.height_mm <= 1200.0) {
     return Err("invalid page dimensions")
   }
-  let mut clipped = false
+  let mut clip_depth = 0
   for mark in page.marks {
     match mark {
       Clip(r) => {
-        if clipped || !safe_rect(r) {
-          return Err("expected a non-nested positive clip")
+        if !safe_rect(r) {
+          return Err("expected a positive finite clip rectangle")
         }
-        clipped = true
+        if clip_depth >= 32 {
+          return Err("clip nesting too deep")
+        }
+        clip_depth += 1
+      },
+      ClipPath(contours) => {
+        if contours.is_empty() {
+          return Err("empty clip path")
+        }
+        if clip_depth >= 32 {
+          return Err("clip nesting too deep")
+        }
+        for path in contours {
+          if path.len() < 3 {
+            return Err("clip contour needs at least 3 points")
+          }
+          for p in path {
+            if !(p.x.abs() <= 1e7 && p.y.abs() <= 1e7) {
+              return Err("invalid path coordinate")
+            }
+          }
+        }
+        clip_depth += 1
       },
       EndClip => {
-        if !clipped {
+        if clip_depth == 0 {
           return Err("unmatched clip end")
         }
-        clipped = false
+        clip_depth -= 1
       },
       Bitmap(t) => {
         let im = t.image
-        if !safe_rect(Rect { x: t.x, y: t.y, w: t.w, h: t.h }) || im.format != image.Rgb8 || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * 3 {
-          return Err("expected a complete RGB8 tile")
+        let bpp = if im.format == image.Rgb8 { 3 } else if im.format == image.Rgba8 { 4 } else { 0 }
+        if !safe_rect(Rect { x: t.x, y: t.y, w: t.w, h: t.h }) || bpp == 0 || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * bpp {
+          return Err("expected a complete RGB8 or RGBA8 tile")
         }
       },
       Draw(s) => {
@@ -631,25 +1294,42 @@ pub fn validate_scene(page: Scene) -> Result[Unit, String] {
           }
         }
       },
-      Label(t) => {
-        let m = t.transform
-        for v in [m.x, m.y, m.a, m.b, m.c, m.d] {
-          if !(v.abs() <= 1e7) {
-            return Err("invalid text transform")
+      Label(t) => { validate_text(t.styled())? },
+      Styled(t) => { validate_text(t)? },
+      DrawPath(ps) => {
+        validate_segments(ps.segments)?
+        validate_stroke_style(ps.width, ps.dash, ps.miter_limit)?
+        if let Some(fill) = ps.fill {
+          match fill {
+            FillPaint.Solid(c) => {
+              if !safe_color(c) {
+                return Err("invalid fill color")
+              }
+            },
+            FillPaint.Linear(g) => { validate_gradient(g)? },
+            FillPaint.Pattern(pat) => { validate_pattern(pat)? },
           }
         }
-        for r in t.spans {
-          if !(r.size > 0.0 && r.size <= 3402.0 && r.rise.abs() <= 3402.0) {
-            return Err("invalid text size or rise")
+        if let Some(sc) = ps.stroke {
+          if !safe_color(sc) {
+            return Err("invalid stroke color")
           }
         }
       },
     }
   }
-  if clipped {
+  if clip_depth != 0 {
     return Err("unclosed clip")
   }
   Ok(())
+}
+
+/// Preserve straight alpha of an RGBA8 image as a transparent raster tile.
+pub fn rgba_tile(box: Rect, im: image.Image) -> Result[Mark, String] {
+  if !safe_rect(box) || im.format != image.Rgba8 || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * 4 {
+    return Err("expected a complete RGBA8 tile")
+  }
+  Ok(Bitmap(RasterTile { x: box.x, y: box.y, w: box.w, h: box.h, image: im }))
 }
 
 /// Composite straight alpha against the white paper once for all backends.
@@ -738,23 +1418,47 @@ fn tile_uri(im: image.Image) -> Result[String, String] {
     for _ in 0..<8 { c = if (c & 1) == 1 { (c >> 1) ^ 3988292384 } else { c >> 1 } }
     table = table.push(c)
   }
-  let header = bytes.u32_to_be_bytes(im.width)?.concat(bytes.u32_to_be_bytes(im.height)?).to_buf().extend_array([8, 2, 0, 0, 0])?.to_bytes()
+  let rgba = im.format == image.Rgba8
+  let color_type = if rgba { 6 } else { 2 }
+  let bpp = if rgba { 4 } else { 3 }
+  let header = bytes.u32_to_be_bytes(im.width)?.concat(bytes.u32_to_be_bytes(im.height)?).to_buf().extend_array([8, color_type, 0, 0, 0])?.to_bytes()
   let mut png = bytes.ByteBuf.new().extend_array([137, 80, 78, 71, 13, 10, 26, 10])?.extend(svg_chunk("IHDR", header, table)?)
-  let stride = im.width * 3
+  let stride = im.width * bpp
   let mut stream = bytes.ByteBuf.new().extend_array([120, 1])?
   let mut a = 1
   let mut b = 0
-  for y in 0..<im.height {
-    let row = bytes.Bytes.filled(1, 0)?.concat(im.data.slice(y * stride, (y + 1) * stride)?)
+  if !rgba {
+    // Keep the exact per-scanline stored DEFLATE block layout for RGB8 so
+    // unclipped SVG output stays byte-identical to prior releases.
+    for y in 0..<im.height {
+      let row = bytes.Bytes.filled(1, 0)?.concat(im.data.slice(y * stride, (y + 1) * stride)?)
+      let mut pos = 0
+      while pos < row.len() {
+        let n = (row.len() - pos).min(65535)
+        let last = pos + n == row.len() && y + 1 == im.height
+        stream = stream.push(if last { 1 } else { 0 })?.extend(bytes.u16_to_le_bytes(n)?).extend(bytes.u16_to_le_bytes(65535 - n)?).extend(row.slice(pos, pos + n)?)
+        pos += n
+      }
+      for i in 0..<row.len() {
+        a = (a + row.at(i)) % 65521
+        b = (b + a) % 65521
+      }
+    }
+  } else {
+    let mut raw_rows = bytes.ByteBuf.with_capacity(im.height * (stride + 1))
+    for y in 0..<im.height {
+      raw_rows = raw_rows.push(0)?.extend(im.data.slice(y * stride, (y + 1) * stride)?)
+    }
+    let rows_bytes = raw_rows.to_bytes()
     let mut pos = 0
-    while pos < row.len() {
-      let n = (row.len() - pos).min(65535)
-      let last = pos + n == row.len() && y + 1 == im.height
-      stream = stream.push(if last { 1 } else { 0 })?.extend(bytes.u16_to_le_bytes(n)?).extend(bytes.u16_to_le_bytes(65535 - n)?).extend(row.slice(pos, pos + n)?)
+    while pos < rows_bytes.len() {
+      let n = (rows_bytes.len() - pos).min(65535)
+      let last = pos + n == rows_bytes.len()
+      stream = stream.push(if last { 1 } else { 0 })?.extend(bytes.u16_to_le_bytes(n)?).extend(bytes.u16_to_le_bytes(65535 - n)?).extend(rows_bytes.slice(pos, pos + n)?)
       pos += n
     }
-    for i in 0..<row.len() {
-      a = (a + row.at(i)) % 65521
+    for i in 0..<rows_bytes.len() {
+      a = (a + rows_bytes.at(i)) % 65521
       b = (b + a) % 65521
     }
   }
@@ -776,45 +1480,160 @@ fn tile_uri(im: image.Image) -> Result[String, String] {
 
 fn coord(v: F64) -> String { fmt_fixed(v, 3) }
 
-fn path_svg(s: Shape) -> String {
+fn contours_d(contours: Array[Array[Point]], close: Bool) -> String {
   let mut d: Array[String] = []
-  for path in s.contours {
+  for path in contours {
+    let mut closed = false
     for i in 0..<path.len() {
-      if i > 0 && i == path.len() - 1 && path[i] == path[0] { d = d.push("Z") }
-      else { d = d.push((if i == 0 { "M" } else { "L" }) + coord(path[i].x) + " " + coord(path[i].y)) }
+      if i > 0 && i == path.len() - 1 && path[i] == path[0] {
+        d = d.push("Z")
+        closed = true
+      } else { d = d.push((if i == 0 { "M" } else { "L" }) + coord(path[i].x) + " " + coord(path[i].y)) }
     }
+    if close && !closed && !path.is_empty() { d = d.push("Z") }
   }
+  d.join("")
+}
+
+fn path_svg(s: Shape) -> String {
   let paint = if s.width == 0.0 { "fill='" + s.ink.to_rgb().to_hex() + "'" } else {
     let dash = if s.dash.is_empty() { "" } else { " stroke-dasharray='" + s.dash.iter().map(coord).collect().join(" ") + "'" }
     "fill='none' stroke='" + s.ink.to_rgb().to_hex() + "' stroke-width='" + coord(s.width) + "'" + dash
   }
-  "<path d='" + d.join("") + "' " + paint + " opacity='" + coord(s.ink.a) + "'/>"
+  "<path d='" + contours_d(s.contours, false) + "' " + paint + " opacity='" + coord(s.ink.a) + "'/>"
 }
 
-fn text_svg(t: Text) -> String {
+fn text_svg(t: StyledText) -> String {
   let m = t.transform
   let matrix = [m.a, m.b, m.c, m.d, m.x, m.y].iter().map(coord).collect().join(" ")
   let mut out = "<text transform='matrix(" + matrix + ")' text-anchor='" + xml_escape(t.anchor) + "' font-family='" + xml_escape(t.font) + "'>"
-  for r in t.spans {
+  for item in t.spans {
+    let r = item.span
+    let family = if item.font == "" || item.font == t.font { "" } else { " font-family='" + xml_escape(item.font) + "'" }
     let weight = if r.bold { " font-weight='bold'" } else { "" }
     let italic = if r.italic { " font-style='italic'" } else { "" }
     let rise = if r.rise == 0.0 { "" } else { " baseline-shift='" + coord(r.rise) + "'" }
-    out += "<tspan fill='" + r.ink.to_rgb().to_hex() + "' opacity='" + coord(r.ink.a) + "' font-size='" + coord(r.size) + "'" + weight + italic + rise + ">" + xml_escape(r.text) + "</tspan>"
+    out += "<tspan fill='" + r.ink.to_rgb().to_hex() + "' opacity='" + coord(r.ink.a) + "' font-size='" + coord(r.size) + "'" + family + weight + italic + rise + ">" + xml_escape(r.text) + "</tspan>"
   }
   out + "</text>"
+}
+
+fn segments_d(segments: Array[PathSeg]) -> String {
+  let mut d: Array[String] = []
+  for seg in segments {
+    let op = match seg {
+      PathSeg.MoveTo(p) => "M" + coord(p.x) + " " + coord(p.y),
+      PathSeg.LineTo(p) => "L" + coord(p.x) + " " + coord(p.y),
+      PathSeg.QuadTo(q, p) => "Q" + coord(q.x) + " " + coord(q.y) + " " + coord(p.x) + " " + coord(p.y),
+      PathSeg.CubicTo(c1, c2, p) => "C" + coord(c1.x) + " " + coord(c1.y) + " " + coord(c2.x) + " " + coord(c2.y) + " " + coord(p.x) + " " + coord(p.y),
+      PathSeg.Close => "Z",
+    }
+    d = d.push(op)
+  }
+  d.join("")
+}
+
+fn matrix_svg(m: Matrix) -> String {
+  "matrix(" + [m.a, m.b, m.c, m.d, m.x, m.y].iter().map(fn(v: F64) { fmt_fixed(v, 6) }).collect().join(" ") + ")"
+}
+
+fn stroke_attrs_svg(stroke: Option[Rgba], width: F64, dash: Array[F64], cap: LineCap, join: LineJoin, miter_limit: F64) -> String {
+  match stroke {
+    None => "",
+    Some(sc) => {
+      if width <= 0.0 {
+        return ""
+      }
+      let opacity = if sc.a < 1.0 { " stroke-opacity='" + coord(sc.a) + "'" } else { "" }
+      let dash_attr = if dash.is_empty() { "" } else { " stroke-dasharray='" + dash.iter().map(coord).collect().join(" ") + "'" }
+      let cap_attr = match cap {
+        LineCap.Butt => " stroke-linecap='butt'",
+        LineCap.Square => " stroke-linecap='square'",
+        LineCap.Round => "",
+      }
+      let join_attr = match join {
+        LineJoin.Miter => {
+          let ml = if (miter_limit - 4.0).abs() > 1e-6 { " stroke-miterlimit='" + coord(miter_limit) + "'" } else { "" }
+          " stroke-linejoin='miter'" + ml
+        },
+        LineJoin.Bevel => " stroke-linejoin='bevel'",
+        LineJoin.Round => "",
+      }
+      " stroke='" + sc.to_rgb().to_hex() + "' stroke-width='" + coord(width) + "'" + opacity + dash_attr + cap_attr + join_attr
+    },
+  }
+}
+
+fn pattern_shape_svg(ps: PatternShape) -> String {
+  let fill_attr = match ps.fill {
+    None => "fill='none'",
+    Some(c) => "fill='" + c.to_rgb().to_hex() + "'" + if c.a < 1.0 { " fill-opacity='" + coord(c.a) + "'" } else { "" },
+  }
+  let rule_attr = match ps.fill_rule { FillRule.EvenOdd => " fill-rule='evenodd'", FillRule.NonZero => "" }
+  let stroke_attr = stroke_attrs_svg(ps.stroke, ps.width, ps.dash, ps.cap, ps.join, ps.miter_limit)
+  "<path d='" + segments_d(ps.segments) + "' " + fill_attr + rule_attr + stroke_attr + "/>"
+}
+
+fn path_shape_svg(ps: PathShape, index: Int) -> (Array[String], String) {
+  let mut new_defs: Array[String] = []
+  let fill_attr = match ps.fill {
+    None => "fill='none'",
+    Some(FillPaint.Solid(c)) => {
+      "fill='" + c.to_rgb().to_hex() + "'" + if c.a < 1.0 { " fill-opacity='" + coord(c.a) + "'" } else { "" }
+    },
+    Some(FillPaint.Linear(g)) => {
+      let key = "grad" + index.to_string()
+      let units = match g.units { GradientUnits.UserSpaceOnUse => "userSpaceOnUse", GradientUnits.ObjectBoundingBox => "objectBoundingBox" }
+      let tf = match g.transform { Some(m) => " gradientTransform='" + matrix_svg(m) + "'", None => "" }
+      let mut stops_s: Array[String] = []
+      for st in g.stops {
+        let sop = if st.color.a < 1.0 { " stop-opacity='" + coord(st.color.a) + "'" } else { "" }
+        stops_s = stops_s.push("<stop offset='" + coord(st.offset) + "' stop-color='" + st.color.to_rgb().to_hex() + "'" + sop + "/>")
+      }
+      new_defs = new_defs.push("<linearGradient id='" + key + "' x1='" + coord(g.x1) + "' y1='" + coord(g.y1) + "' x2='" + coord(g.x2) + "' y2='" + coord(g.y2) + "' gradientUnits='" + units + "'" + tf + ">" + stops_s.join("") + "</linearGradient>")
+      "fill='url(#" + key + ")'"
+    },
+    Some(FillPaint.Pattern(pat)) => {
+      let key = "pat" + index.to_string()
+      let tile = match pat { PatternFill.Hatch(h) => hatch_to_tile(h), PatternFill.Tiled(tp) => tp }
+      let tf = match tile.transform { Some(m) => " patternTransform='" + matrix_svg(m) + "'", None => "" }
+      let mut inner: Array[String] = []
+      for item in tile.shapes { inner = inner.push(pattern_shape_svg(item)) }
+      new_defs = new_defs.push("<pattern id='" + key + "' patternUnits='userSpaceOnUse' width='" + coord(tile.width) + "' height='" + coord(tile.height) + "'" + tf + ">" + inner.join("") + "</pattern>")
+      let op_attr = if tile.opacity < 1.0 { " fill-opacity='" + coord(tile.opacity) + "'" } else { "" }
+      "fill='url(#" + key + ")'" + op_attr
+    },
+  }
+  let rule_attr = match ps.fill_rule { FillRule.EvenOdd => " fill-rule='evenodd'", FillRule.NonZero => "" }
+  let stroke_attr = stroke_attrs_svg(ps.stroke, ps.width, ps.dash, ps.cap, ps.join, ps.miter_limit)
+  (new_defs, "<path d='" + segments_d(ps.segments) + "' " + fill_attr + rule_attr + stroke_attr + "/>")
 }
 
 /// Editable physical-size SVG, directly from the display list.
 pub fn scene_svg(page: Scene) -> Result[String, String] {
   validate_scene(page)?
-  let mut parts = ["<svg xmlns='http://www.w3.org/2000/svg' width='" + coord(page.width_mm) + "mm' height='" + coord(page.height_mm) + "mm' viewBox='0 0 " + coord(page.width_pt()) + " " + coord(page.height_pt()) + "' stroke-linecap='round' stroke-linejoin='round'><title>" + xml_escape(page.title) + "</title>"]
+  let header = "<svg xmlns='http://www.w3.org/2000/svg' width='" + coord(page.width_mm) + "mm' height='" + coord(page.height_mm) + "mm' viewBox='0 0 " + coord(page.width_pt()) + " " + coord(page.height_pt()) + "' stroke-linecap='round' stroke-linejoin='round'><title>" + xml_escape(page.title) + "</title>"
+  let mut defs: Array[String] = []
+  let mut body: Array[String] = []
   for i in 0..<page.marks.len() {
     let item = match page.marks[i] {
       Draw(s) => path_svg(s),
-      Label(t) => text_svg(t),
+      DrawPath(ps) => {
+        let (extra_defs, el) = path_shape_svg(ps, i)
+        defs = defs.concat(extra_defs)
+        el
+      },
+      Label(t) => text_svg(t.styled()),
+      Styled(t) => text_svg(t),
       Clip(r) => {
         let key = "clip" + i.to_string()
-        "<clipPath id='" + key + "'><rect x='" + coord(r.x) + "' y='" + coord(r.y) + "' width='" + coord(r.w) + "' height='" + coord(r.h) + "'/></clipPath><g clip-path='url(#" + key + ")'>"
+        defs = defs.push("<clipPath id='" + key + "'><rect x='" + coord(r.x) + "' y='" + coord(r.y) + "' width='" + coord(r.w) + "' height='" + coord(r.h) + "'/></clipPath>")
+        "<g clip-path='url(#" + key + ")'>"
+      },
+      ClipPath(contours) => {
+        let key = "clip" + i.to_string()
+        defs = defs.push("<clipPath id='" + key + "'><path d='" + contours_d(contours, true) + "'/></clipPath>")
+        "<g clip-path='url(#" + key + ")'>"
       },
       EndClip => "</g>",
       Bitmap(t) => {
@@ -822,9 +1641,11 @@ pub fn scene_svg(page: Scene) -> Result[String, String] {
         "<image x='" + coord(t.x) + "' y='" + coord(t.y) + "' width='" + coord(t.w) + "' height='" + coord(t.h) + "' preserveAspectRatio='none' href='data:image/png;base64," + data + "'/>"
       },
     }
-    parts = parts.push(item)
+    body = body.push(item)
   }
-  Ok(parts.push("</svg>").join(""))
+  let mut parts = [header]
+  if !defs.is_empty() { parts = parts.push("<defs>" + defs.join("") + "</defs>") }
+  Ok(parts.concat(body).push("</svg>").join(""))
 }
 
 // Journal sheet sizes. Keep the Edition 2026 nature() and nature_wide()

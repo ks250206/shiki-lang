@@ -237,6 +237,99 @@ Writing is not supported yet. [ADR 0379](https://github.com/ks250206/shiki-lang/
 
 A NetCDF-4 file is an HDF5 file. Read it with `std.hdf5` instead of `std.netcdf`. Its variables and dimensions are both datasets.
 
+## Eigenvalues of symmetric and Hermitian matrices
+
+| Function | Input | Result | Eigenvalue order |
+| --- | --- | --- | --- |
+| `linalg.eigh(a)` | real symmetric `Matrix` | `Eigen` with `values`, `vectors` and `iterations` | ascending |
+| `linalg.eigvalsh(a)` | real symmetric `Matrix` | `Array[F64]` | ascending |
+| `linalg.eigh_complex(a)` | Hermitian `ComplexMatrix` | `HermitianEigen` with `values`, `vectors` and `iterations` | ascending |
+| `linalg.eigvalsh_complex(a)` | Hermitian `ComplexMatrix` | `Array[F64]` | ascending |
+| `linalg.jacobi_eigen(a, max_iter, tol)` | real symmetric `Matrix` | `Eigen` | **descending** |
+
+Column k of `vectors` is the eigenvector of `values[k]`, and the columns are orthonormal. Their signs and phases are unspecified, as is the basis chosen for a repeated eigenvalue. The order is reversed when you move from `jacobi_eigen`.
+
+`eigvalsh` and `eigvalsh_complex` skip the eigenvectors. Matrices may have up to 65,536 elements (256 × 256). Non-square input, non-finite entries and matrices that are not symmetric or Hermitian return `Err`. Opposite entries may differ by 10⁻¹⁰ of the largest entry in their two rows and columns, in which case their mean is used. See [ADR 0380](https://github.com/ks250206/shiki-lang/blob/main/specification/0380-symmetric-and-hermitian-eigensolvers.md) for the algorithm.
+
+## Measuring text in plots
+
+`measure_text` in [`std.plot.export`](../../reference/std/plot.export/) returns the width of a text and the distances from its baseline to the top (ascent) and bottom (descent), all in points. It uses the same positions as PDF, EPS and raster output, so margins and legends can match the drawn text.
+
+```shiki
+import std.plot
+import std.plot.export as ex
+
+fn sizes(label: plot.Text) -> Result[Unit, String] effects { Console } {
+  let fonts = ex.default_fonts()?
+  let size = ex.measure_text(label.spans, fonts)?
+  println((size.width, size.ascent, size.descent))
+  match ex.label_bounds(label.styled(), fonts)? {
+    Some(box) => println((box.x, box.y, box.w, box.h)),
+    None => println("blank"),
+  }
+  Ok(())
+}
+```
+
+- `width` is the sum of the glyph advances. `ascent` and `descent` come from the font and include raised and lowered spans. They do not depend on the letters. `size.height()` adds the two.
+- `label_bounds` returns the area that is actually drawn, in page coordinates, after rotation and `anchor`. Use it to check whether labels overlap. It is `None` for blank text.
+- Loading fonts takes much longer than measuring. Reuse the result of `default_fonts()`. `measure_text_default(spans)` is a shortcut for a single measurement.
+
+## Choosing fonts for exported plots
+
+`load_fonts` takes TrueType fonts for three families, sans, serif and mono, and for fallback. Each family can have regular, bold, italic and bold italic faces.
+
+```shiki
+import std.plot
+import std.plot.export as ex
+import std.bytes
+
+fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  let serif = ex.FontFamily { regular: times[0], bold: Some(times[1]), italic: Some(times[2]), bold_italic: Some(times[3]) }
+  let fonts = ex.load_fonts(ex.FontSet { serif: Some(serif), fallback: [ex.FontFamily { regular: cjk, .. }], .. })?
+  ex.encode_with(page, ex.Pdf, 600, fonts)
+}
+```
+
+- The name in `font-family` selects the family. `Times` and `STIX` are serif, `Courier` and `monospace` are mono, and `Arial` and unknown names are sans. Without `sans`, Plate Sans is used. Without `serif` or `mono`, that text is set in sans.
+- If there is no italic font, the upright face of the same weight is slanted.
+- Characters missing from the requested family are looked up in the `fallback` fonts in order, then in sans. If none has the character, the export returns `glyph not in the supplied fonts: …`.
+- To mix families in one label, use `plot.Styled(plot.StyledText { … })` and set `font` on each `StyledSpan`. `parse_svg` also reads `font-family`, `font-weight` and `font-style` from a `tspan`, also when nested.
+- Fonts must be static `.ttf` files of at most 16 MiB. `.ttc`, CFF `.otf` and variable fonts are not supported. PDF embeds only the fonts a page uses. Supplied fonts are embedded whole, so a CJK font makes the file large. Only the bundled Plate Sans is reduced to the characters used.
+- SVG only names the families and uses the viewer's fonts.
+
+## Clipping, RGBA rasters and CMYK output in plots
+
+[`std.plot`](../../reference/std/plot/) and [`std.plot.export`](../../reference/std/plot.export/) support nested and non-rectangular clips, transparent `Rgba8` tiles and CMYK print output.
+
+- **Nested and path clips**: `plot.Clip(rect)` and `plot.ClipPath(contours)` can be nested up to 32 levels deep and close with `plot.EndClip`. All active clips intersect across SVG (`<defs><clipPath>`), PDF (`W n`), EPS (`clip`) and raster output. `parse_svg` imports `<clipPath>` (`rect`, `polygon`, `circle`, `ellipse`, `path` with transforms) and `clip-path="url(#…)"`, rejecting missing or cyclic references.
+- **Transparent raster tiles**: `plot.Bitmap(plot.RasterTile { …, image })` and `plot.rgba_tile(box, im)` accept `image.Rgba8` with straight alpha. Bitmap output composites over existing shapes with Porter-Duff source-over, PDF writes a `/SMask` soft-mask XObject, SVG embeds an RGBA PNG data URI (preserved on `parse_svg` round-trip), and EPS mattes against white. `plot.image_tile` keeps matting to opaque `Rgb8` for compatibility.
+- **CMYK PDF and EPS**: use `ex.pdf_cmyk(page)`, `ex.eps_cmyk(page)`, or `ex.encode_options(page, ex.Pdf, ex.ExportOptions { color_space: ex.Cmyk, .. })` to emit `/DeviceCMYK` (`k`/`K`) in PDF and `setcmykcolor` / 4-channel `colorimage` in EPS. PDF content, image and `/SMask` streams are compressed with zlib (`/Filter /FlateDecode`).
+
+## Bezier curves, linear gradients and hatching patterns
+
+`plot.DrawPath(plot.PathShape { … })` adds curved paths, stroke styles, linear gradients and repeating hatch/tile patterns across SVG, PDF, EPS and bitmap export while keeping existing `plot.Draw(plot.Shape { … })` output unchanged.
+
+- **Bezier curves, caps, joins and fill rules**: `PathSeg` (`MoveTo`, `LineTo`, `QuadTo`, `CubicTo`, `Close`), `LineCap` (`Butt`, `Round`, `Square`), `LineJoin` (`Miter`, `Round`, `Bevel`, with `miter_limit`) and `FillRule` (`NonZero`, `EvenOdd`) emit native cubic Beziers (`c` / `curveto`), `J`/`j`/`M` and `setlinecap`/`setlinejoin`/`setmiterlimit`, and `f*`/`B*`/`eofill` in PDF and EPS, with bounded De Casteljau flattening and cap/join expansion in bitmap output.
+- **Linear gradients**: `FillPaint.Linear(LinearGradient { … })` supports 2 to 256 `GradientStop`s (with alpha), `ObjectBoundingBox` or `UserSpaceOnUse` units, and optional `transform`. PDF emits Type 2 axial shading with Type 3 stitched functions (in `/DeviceRGB` or `/DeviceCMYK`), EPS clips smooth axial bands, bitmap interpolates per pixel, and SVG writes `<defs><linearGradient>`.
+- **Hatching and tiled patterns**: `FillPaint.Pattern` offers `HatchPattern` (`Diagonal`, `BackDiagonal`, `Cross`, `Horizontal`, `Vertical`, `Dots` with spacing, stroke width and optional background) for B&W print and colorblind-safe figures, plus general `TilePattern` tiles. PDF emits `/PatternType 1` tiling patterns (RGB and CMYK), EPS tiles vector marks inside `clip`, bitmap rasterizes oversampled tiles, and SVG writes `<defs><pattern>`.
+- **SVG import (`parse_svg`)**: parses `C`/`c`/`S`/`s`/`Q`/`q`/`T`/`t` and general elliptical `A`/`a` arcs, `stroke-linecap`/`stroke-linejoin`/`stroke-miterlimit`/`fill-rule`, forward-referenced `<linearGradient>` and `<pattern patternUnits='userSpaceOnUse'>` definitions (with `gradientTransform`, `patternTransform` and nested groups), and full `scale`/`matrix` transforms (uniform scaling remains required for strokes), rejecting invalid stops, cyclic or unknown `url(#…)` references and non-finite coordinates.
+
+## Characters available in exported plots
+
+[`std.plot.export`](../../reference/std/plot.export/) uses Plate Sans for PDF, EPS and raster output unless you supply fonts. It is a subset of Liberation Sans 2.1.5 with these characters in regular and bold.
+
+| Group | Characters |
+| --- | --- |
+| ASCII | everything from U+0020 to U+007E |
+| Uppercase Greek | `Α Β Γ Δ Ε Ζ Η Θ Ι Κ Λ Μ Ν Ξ Ο Π Ρ Σ Τ Υ Φ Χ Ψ Ω` |
+| Lowercase Greek | `α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω` |
+| Latin | `Å Ï Ö Ü ß à á ä æ è é ö ø ü` |
+| Superscripts and subscripts | `⁺ ⁻ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁿ º ₊ ₋ ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
+| Symbols | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
+
+Any other character returns the error `glyph not in Plate Sans: …`. `Å` works as U+00C5 and as U+212B. `Ω` works as the letter U+03A9 and as the ohm sign U+2126. Write negative exponents as `cm⁻¹` or `cm^{−1}`. `∥` (U+2225), `⟨` (U+27E8), `⟩` (U+27E9) and CJK characters are missing. Supply a TrueType font that has them as `fallback`. SVG uses the viewer's fonts and has no such limit.
+
 ## Scientific Standard Library Highlights
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)

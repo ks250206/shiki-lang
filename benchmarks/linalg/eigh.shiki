@@ -1,0 +1,67 @@
+// Dense symmetric and Hermitian eigensolvers against cyclic Jacobi (ADR 0380).
+// shiki run benchmarks/linalg/eigh.shiki --target interpreter
+import std.linalg
+
+fn symmetric(n: Int, seed: Int) -> Result[linalg.Matrix, String] {
+  let mut state = seed
+  let mut a = Array.filled(n * n, 0.0)
+  for i in 0..<n {
+    for j in 0..=i {
+      state = (state * 1103515245 + 12345) % 2147483648
+      let x = state.to_f64() / 1073741824.0 - 1.0
+      a[i * n + j] = x
+      a[j * n + i] = x
+    }
+  }
+  linalg.from_flat(n, n, a)
+}
+
+// H = B + i C with C antisymmetric, and its real form [[B, -C], [C, B]].
+fn hermitian(n: Int) -> Result[(linalg.ComplexMatrix, linalg.Matrix), String] {
+  let b = symmetric(n, 1)?.to_flat()
+  let c = symmetric(n, 2)?.to_flat()
+  let mut im = Array.filled(n * n, 0.0)
+  let mut big = Array.filled(4 * n * n, 0.0)
+  for i in 0..<n {
+    for j in 0..<n {
+      let y = if i > j { c[i * n + j] } else if i < j { -c[i * n + j] } else { 0.0 }
+      im[i * n + j] = y
+      big[2 * n * i + j] = b[i * n + j]
+      big[2 * n * i + n + j] = -y
+      big[2 * n * (n + i) + j] = y
+      big[2 * n * (n + i) + n + j] = b[i * n + j]
+    }
+  }
+  let h = linalg.complex_from_real_imag(linalg.from_flat(n, n, b)?, linalg.from_flat(n, n, im)?)?
+  Ok((h, linalg.from_flat(2 * n, 2 * n, big)?))
+}
+
+async fn time(name: String, f: fn() -> Result[F64, String]) -> Result[Unit, String] effects { Async, Clock, Console } {
+  let mut runs: Array[Int] = []
+  for _ in 0..<7 {
+    let start = await Clock.monotonic_nanos()?
+    let value = f()?
+    let stop = await Clock.monotonic_nanos()?
+    assert value.is_finite()
+    runs = runs.push(stop - start)
+  }
+  let sorted = runs.sort_by_key(fn(x: Int) { x })
+  let ms = fn(x: Int) { (x.to_f64() / 1.0e6).to_fixed(3).unwrap() }
+  println(name + "  median " + ms(sorted[3]) + " ms  min " + ms(sorted[0]) + " ms")
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  for n in [24, 48, 96] {
+    let a = symmetric(n, 1)?
+    let label = n.to_string() + "x" + n.to_string()
+    (await time("jacobi_eigen     " + label, fn() { Ok(linalg.jacobi_eigen(a, 100 * n * n, 1.0e-12)?.values[0]) }))?
+    (await time("eigh             " + label, fn() { Ok(linalg.eigh(a)?.values[0]) }))?
+    (await time("eigvalsh         " + label, fn() { Ok(linalg.eigvalsh(a)?[0]) }))?
+  }
+  let (h, big) = hermitian(48)?
+  (await time("jacobi_eigen     48x48 Hermitian as 96x96 real", fn() { Ok(linalg.jacobi_eigen(big, 1000000, 1.0e-12)?.values[0]) }))?
+  (await time("eigh_complex     48x48", fn() { Ok(linalg.eigh_complex(h)?.values[0]) }))?
+  (await time("eigvalsh_complex 48x48", fn() { Ok(linalg.eigvalsh_complex(h)?[0]) }))?
+  Ok(())
+}

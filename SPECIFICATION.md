@@ -658,7 +658,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.math, std.units, std.stats | 数値、単位（ファイルの単位文字列の解析と Quantity への変換、[ADR 0100](specification/0100-scientific-and-binary-formats.md)）、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.proof.int, std.proof.array | `shiki prove` が証明した整数と配列の補題・ghost fn（[ADR 0094](specification/0094-verified-stdlib-contracts.md)） |
 | std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
-| std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法・ステンシル・風上移流（[ADR 0090](specification/0090-fast-closures-and-stencils.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
+| std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（対称・エルミート行列の昇順の固有値〔[ADR 0380](specification/0380-symmetric-and-hermitian-eigensolvers.md)〕、非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法・ステンシル・風上移流（[ADR 0090](specification/0090-fast-closures-and-stencils.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.optimize, std.gp, std.signal | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)。段階実行は [ADR 0374](specification/0374-optimize-stateful-step.md)）、ガウス過程回帰・ベイズ最適化、信号処理、画像の平滑化と連結成分のラベル付け |
 | std.geometry | 2 次元・3 次元の凸包、回転行列、四元数、剛体変換 |
 | std.data | DataFrame、Arrow、Parquet、HDF5 |
@@ -672,7 +672,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.vector | ベクトル演算、厳密・HNSW 近似検索、チャンク分割、BM25、RRF（[ADR 0077](specification/0077-vector-search.md)） |
 | std.special, std.fft | 特殊関数・Voigt 分布・直交多項式、実数・複素数の多次元 FFT、周波数軸と Hilbert 変換 |
 | std.integrate, std.autodiff | 標本列の積分（座標 x、値 y の順）、Gauss 求積、球面積分、双対数の前進モード、ヤコビ行列と疎な微分 |
-| std.plot, std.plot.export | 単位付き座標軸、論文用レイアウト、パス・テキスト・画像・クリップを保持する共通の `Scene`。用紙寸法は mm、描画座標は pt。`encode(scene, kind, dpi)` は SVG・PDF・EPS・PNG・TIFF・JPEG・BMP を `Result[bytes.Bytes, String]` で返す |
+| std.plot, std.plot.export | 単位付き座標軸、論文用レイアウト、パス・テキスト・画像・クリップを保持する共通の `Scene`。用紙寸法は mm、描画座標は pt。`encode(scene, kind, dpi)` は SVG・PDF・EPS・PNG・TIFF・JPEG・BMP を `Result[bytes.Bytes, String]` で返す。`measure_text` は出力と同じ配置計算で文字列の幅・ascent・descent を返し、`encode_with` は Sans・Serif・Mono と代替書体を 4 スタイルで埋め込む（[ADR 0387](specification/0387-plot-export-fonts-and-primitives.md)） |
 | std.crystal, std.xps, std.eis, std.battery, std.spectroscopy | 0.9.0 で非推奨。Edition 2026 では維持し、各分野の解析は [shiki-ext/matlib](https://github.com/ks250206/shiki-ext/tree/main/matlib) に移行する（[ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md)） |
 | std.image, std.color | 共通の `Image` が Gray8・Gray16・Rgb8・Rgba8・F32 の画素形式、バイト列と DPI を保持する。`Rgba` は各成分が 0〜1 の sRGB と非乗算アルファを表す |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
@@ -1039,6 +1039,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | --- | --- |
 | [ADR 0374](specification/0374-optimize-stateful-step.md) | `std.optimize` の段階実行と効果のある目的関数 |
 | [ADR 0379](specification/0379-hdf5-pure-rust-reader.md) | Python なしの HDF5 読み込み |
+
+### 科学作図基盤（#709）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0387](specification/0387-plot-export-fonts-and-primitives.md) | `std.plot.export` の文字列の実測・複数書体・代替書体 |
 
 ## 15. 保留事項
 

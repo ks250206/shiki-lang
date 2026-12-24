@@ -175,7 +175,7 @@ const MODULE_OVERRIDES = {
   uncertain: bundledPortable(),
   optimize: bundledPortable(),
   linalg: bundledPortable({
-    js: full('完全対応（Linear.svd / Linear.eig は JS linalg.mjs で実装）', 'Full support (Linear.svd / Linear.eig implemented in JS linalg.mjs)'),
+    js: full('完全対応（Linear.svd / Linear.eig は JS linalg.mjs で実装。eigh / eigh_complex 系は全ターゲット共通の Shiki 実装）', 'Full support (Linear.svd / Linear.eig implemented in JS linalg.mjs; eigh / eigh_complex and their eigenvalue-only forms are the same Shiki code on every target)'),
   }),
   numpy: bundledPortable({
     js: full('完全対応（Linear.solve / Linear.least_squares は JS linalg.mjs で実装）', 'Full support (Linear.solve / Linear.least_squares implemented in JS linalg.mjs)'),
