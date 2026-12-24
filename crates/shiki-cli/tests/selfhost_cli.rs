@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
@@ -73,13 +73,122 @@ fn session(exe: &Path) -> Vec<Value> {
 
 // CI supplies either a standalone or an embedded compiler. When a local
 // run needs to bootstrap one, unified_cli exercises the same cases below.
-#[test]
-fn native_routes() {
+fn with_native_routes_stage(f: impl FnOnce(&Path, Option<&Path>)) {
     let tmp = tempfile::tempdir().unwrap();
     if cfg!(shiki_embedded_stage2) {
-        check_native_routes(tmp.path(), None);
+        f(tmp.path(), None);
     } else if let Some(stage) = std::env::var_os("SHIKI_TEST_STAGE2") {
-        check_native_routes(tmp.path(), Some(Path::new(&stage)));
+        f(tmp.path(), Some(Path::new(&stage)));
+    }
+}
+
+#[test]
+fn native_routes_macros_and_pipelines() {
+    with_native_routes_stage(check_native_routes_macros_and_pipelines);
+}
+
+#[test]
+fn native_routes_user_effects() {
+    with_native_routes_stage(check_native_routes_user_effects);
+}
+
+#[test]
+fn native_routes_host_and_langarena() {
+    with_native_routes_stage(check_native_routes_host_and_langarena);
+}
+
+#[test]
+fn native_routes_async_and_patterns() {
+    with_native_routes_stage(check_native_routes_async_and_patterns);
+}
+
+#[test]
+fn native_routes_ad_and_exact() {
+    with_native_routes_stage(check_native_routes_ad_and_exact);
+}
+
+#[test]
+fn native_routes_containers_and_kernels() {
+    with_native_routes_stage(check_native_routes_containers_and_kernels);
+}
+
+fn check_native_routes(dir: &Path, stage: Option<&Path>) {
+    check_native_routes_macros_and_pipelines(dir, stage);
+    check_native_routes_user_effects(dir, stage);
+    check_native_routes_host_and_langarena(dir, stage);
+    check_native_routes_async_and_patterns(dir, stage);
+    check_native_routes_ad_and_exact(dir, stage);
+    check_native_routes_containers_and_kernels(dir, stage);
+}
+
+struct RouteLab<'a> {
+    dir: PathBuf,
+    trace: PathBuf,
+    src: PathBuf,
+    exe: PathBuf,
+    stage: Option<&'a Path>,
+}
+
+impl<'a> RouteLab<'a> {
+    fn new(parent: &Path, name: &str, stage: Option<&'a Path>) -> Self {
+        let dir = parent.join(format!("native-routes-{name}"));
+        fs::create_dir(&dir).unwrap();
+        let trace = dir.join("trace.jsonl");
+        let src = dir.join("plain.shiki");
+        let exe = dir.join("plain.exe");
+        Self {
+            dir,
+            trace,
+            src,
+            exe,
+            stage,
+        }
+    }
+
+    fn build_to(&self, extra: &[&str], pipeline: &str, traced: bool, output: &str) -> Output {
+        let _ = fs::remove_file(&self.trace);
+        let mut c = Command::new(RUST);
+        c.current_dir(&self.dir)
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env("SHIKI_CACHE_DIR", self.dir.join("cache"))
+            .env_remove("SHIKI_NO_CACHE")
+            .env("SHIKI_PIPELINE", pipeline)
+            .env_remove("SHIKI_PIPELINE_TRACE")
+            .args(["build", "plain.shiki", "--target=native", "-o", output])
+            .args(extra);
+        if let Some(stage) = self.stage {
+            c.env("SHIKI_STAGE2_BIN", stage);
+        }
+        if traced {
+            c.env("SHIKI_PIPELINE_TRACE", &self.trace);
+        }
+        c.output().unwrap()
+    }
+
+    fn build(&self, extra: &[&str], pipeline: &str, traced: bool) -> Output {
+        self.build_to(extra, pipeline, traced, "plain.exe")
+    }
+
+    fn paths(&self) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        (
+            self.dir.clone(),
+            self.trace.clone(),
+            self.src.clone(),
+            self.exe.clone(),
+        )
+    }
+
+    fn event(&self, requested: &str, actual: &str) -> Value {
+        let data = fs::read_to_string(&self.trace).unwrap();
+        let row: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(row["frontend"], "stage2", "{row}");
+        assert_eq!(row["requestedPipeline"], requested);
+        assert_eq!(row["actualRoute"], actual, "{row}");
+        assert_eq!(row["command"], "build");
+        assert_eq!(row["target"], "native");
+        row
     }
 }
 
@@ -103,46 +212,14 @@ fn check_effect_counts(stderr: &[u8]) {
     assert_eq!(alloc + retain, release, "{report}");
 }
 
-fn check_native_routes(dir: &Path, stage: Option<&Path>) {
-    let dir = dir.join("native-routes");
-    fs::create_dir(&dir).unwrap();
-    let trace = dir.join("trace.jsonl");
-    let src = dir.join("plain.shiki");
-    let exe = dir.join("plain.exe");
+fn check_native_routes_macros_and_pipelines(parent: &Path, stage: Option<&Path>) {
+    let lab = RouteLab::new(parent, "macros-pipelines", stage);
+    let (dir, trace, src, exe) = lab.paths();
     let build_to = |extra: &[&str], pipeline: &str, traced: bool, output: &str| {
-        let _ = fs::remove_file(&trace);
-        let mut c = Command::new(RUST);
-        c.current_dir(&dir)
-            .env_remove("SHIKI_STAGE2_BIN")
-            .env_remove("SHIKI_FRONTEND")
-            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
-            .env("SHIKI_CACHE_DIR", dir.join("cache"))
-            .env_remove("SHIKI_NO_CACHE")
-            .env("SHIKI_PIPELINE", pipeline)
-            .env_remove("SHIKI_PIPELINE_TRACE")
-            .args(["build", "plain.shiki", "--target=native", "-o", output])
-            .args(extra);
-        if let Some(stage) = stage {
-            c.env("SHIKI_STAGE2_BIN", stage);
-        }
-        if traced {
-            c.env("SHIKI_PIPELINE_TRACE", &trace);
-        }
-        c.output().unwrap()
+        lab.build_to(extra, pipeline, traced, output)
     };
-    let build = |extra: &[&str], pipeline: &str, traced: bool| {
-        build_to(extra, pipeline, traced, "plain.exe")
-    };
-    let event = |requested: &str, actual: &str| {
-        let data = fs::read_to_string(&trace).unwrap();
-        let row: Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(row["frontend"], "stage2", "{row}");
-        assert_eq!(row["requestedPipeline"], requested);
-        assert_eq!(row["actualRoute"], actual, "{row}");
-        assert_eq!(row["command"], "build");
-        assert_eq!(row["target"], "native");
-        row
-    };
+    let build = |extra: &[&str], pipeline: &str, traced: bool| lab.build(extra, pipeline, traced);
+    let event = |requested: &str, actual: &str| lab.event(requested, actual);
     // The checker must reject a macro re-export at the selected name.
     fs::write(
         dir.join("dep.shiki"),
@@ -301,6 +378,14 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         success(Command::new(&exe).output().unwrap()).stdout,
         b"1\n1\n0\n0\n"
     );
+}
+
+fn check_native_routes_user_effects(parent: &Path, stage: Option<&Path>) {
+    let lab = RouteLab::new(parent, "user-effects", stage);
+    let (dir, _, src, exe) = lab.paths();
+    let build = |extra: &[&str], pipeline: &str, traced: bool| lab.build(extra, pipeline, traced);
+    let event = |requested: &str, actual: &str| lab.event(requested, actual);
+    let explain = ["--explain", "--format", "json"];
 
     // Force Stage 2 + Native Core without the bundled runner. Check the
     // process contract against the evaluator and check ownership separately.
@@ -457,6 +542,13 @@ fn main() effects { Console } {
     assert_eq!(notes[0]["code"], "SHK-B004");
     assert_eq!(notes[1]["code"], "SHK-B005");
     assert_eq!(notes[1]["copy"]["reason"], "used-later");
+}
+
+fn check_native_routes_host_and_langarena(parent: &Path, stage: Option<&Path>) {
+    let lab = RouteLab::new(parent, "host-langarena", stage);
+    let (dir, trace, src, exe) = lab.paths();
+    let build = |extra: &[&str], pipeline: &str, traced: bool| lab.build(extra, pipeline, traced);
+    let event = |requested: &str, actual: &str| lab.event(requested, actual);
 
     // A checkout with the native provider archive can exercise the full
     // workloads too. The smaller parity suites always run.
@@ -586,6 +678,23 @@ async fn main() effects { Async, Console } {
             assert!(lines.next().is_none());
         }
     }
+}
+
+fn check_native_routes_async_and_patterns(parent: &Path, stage: Option<&Path>) {
+    let lab = RouteLab::new(parent, "async-patterns", stage);
+    let (dir, trace, src, exe) = lab.paths();
+    let build_to = |extra: &[&str], pipeline: &str, traced: bool, output: &str| {
+        lab.build_to(extra, pipeline, traced, output)
+    };
+    let build = |extra: &[&str], pipeline: &str, traced: bool| lab.build(extra, pipeline, traced);
+    let event = |requested: &str, actual: &str| lab.event(requested, actual);
+    let explain = ["--explain", "--format", "json"];
+    let object = dir.join("plain-object");
+    fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
+    success(build_to(&["--emit", "obj"], "auto", true, "plain-object"));
+    event("auto", "core");
+    let bytes = fs::read(&object).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("shiki_program_frames"));
 
     fs::write(
         &src,
@@ -843,6 +952,17 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
         "core_unsupported"
     );
     assert!(!dir.join("failed.exe").exists());
+}
+
+fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
+    let lab = RouteLab::new(parent, "ad-exact", stage);
+    let (dir, _, src, exe) = lab.paths();
+    let build_to = |extra: &[&str], pipeline: &str, traced: bool, output: &str| {
+        lab.build_to(extra, pipeline, traced, output)
+    };
+    let build = |extra: &[&str], pipeline: &str, traced: bool| lab.build(extra, pipeline, traced);
+    let event = |requested: &str, actual: &str| lab.event(requested, actual);
+    let explain = ["--explain", "--format", "json"];
 
     // Both calls are unsupported. The first call must determine the diagnostic.
     let source = format!(
@@ -1025,6 +1145,13 @@ fn main() effects { Console } {
         String::from_utf8(actual).unwrap(),
         String::from_utf8(reference.stdout).unwrap()
     );
+}
+
+fn check_native_routes_containers_and_kernels(parent: &Path, stage: Option<&Path>) {
+    let lab = RouteLab::new(parent, "containers-kernels", stage);
+    let (_, _, src, exe) = lab.paths();
+    let build = |extra: &[&str], pipeline: &str, traced: bool| lab.build(extra, pipeline, traced);
+    let event = |requested: &str, actual: &str| lab.event(requested, actual);
 
     // #580: writing through a record path must not copy the array it holds.
     // Only the write after `old = o` shares its array with another owner.

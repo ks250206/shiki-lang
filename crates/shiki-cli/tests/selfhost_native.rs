@@ -244,12 +244,41 @@ fn persistent_trees(dir: &Path, stage: &Path) {
 }
 
 // Also run by itself while working on updates in place (#659).
-#[test]
-fn updates_in_place() {
+fn run_updates_in_place(f: impl FnOnce(&Path, &Path)) {
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("stage1.exe");
     stage1::build(&stage);
-    moves::compare(tmp.path(), &stage);
+    f(tmp.path(), &stage);
+}
+
+#[test]
+fn updates_in_place_core_and_diagnostics() {
+    run_updates_in_place(moves::compare_core_and_diagnostics);
+}
+
+#[test]
+fn updates_in_place_order() {
+    run_updates_in_place(moves::compare_order);
+}
+
+#[test]
+fn updates_in_place_failures() {
+    run_updates_in_place(moves::compare_failures);
+}
+
+#[test]
+fn updates_in_place_handlers_and_async() {
+    run_updates_in_place(moves::compare_handlers_and_async);
+}
+
+#[test]
+fn updates_in_place_linear_structs_arrays() {
+    run_updates_in_place(moves::compare_linear_first_half);
+}
+
+#[test]
+fn updates_in_place_linear_maps_cells() {
+    run_updates_in_place(moves::compare_linear_second_half);
 }
 
 #[test]

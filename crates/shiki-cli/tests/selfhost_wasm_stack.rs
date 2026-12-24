@@ -206,16 +206,9 @@ fn recursion_traps_match_the_interpreter() {
 }
 
 #[test]
-fn checked_traps_match_the_interpreter() {
+fn checked_traps_match_the_interpreter_arithmetic() {
     let min = "  let m = say(-9223372036854775807) - 1\n  let k = say(-1)\n";
     let int = |name, expr: &str| case(name, "", &format!("{min}  println({expr})"));
-    let index = |name, i: &str| {
-        case(
-            name,
-            "",
-            &format!("  let a = [1, 2, 3]\n  println(a[say({i})])"),
-        )
-    };
     parity(&[
         case(
             "max + 1",
@@ -234,6 +227,19 @@ fn checked_traps_match_the_interpreter() {
         int("-min", "-m"),
         case("/ 0", "", "  println(say(7) / say(0))"),
         case("% 0", "", "  println(say(7) % say(0))"),
+    ]);
+}
+
+#[test]
+fn checked_traps_match_the_interpreter_indexing() {
+    let index = |name, i: &str| {
+        case(
+            name,
+            "",
+            &format!("  let a = [1, 2, 3]\n  println(a[say({i})])"),
+        )
+    };
+    parity(&[
         index("index at the length", "3"),
         index("negative index", "-1"),
         index("index above 32 bits", "4294967296"),
@@ -247,6 +253,12 @@ fn checked_traps_match_the_interpreter() {
             "",
             "  let a = [1, 2, 3]\n  let local v = a.view(say(2), say(9))\n  println(v.len())",
         ),
+    ]);
+}
+
+#[test]
+fn checked_traps_match_the_interpreter_contracts_and_panics() {
+    parity(&[
         case("assert comparison", "", "  assert say(1) == 2"),
         case("assert", "", "  let b = say(1) > 2\n  assert b"),
         case(

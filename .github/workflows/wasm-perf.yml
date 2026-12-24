@@ -21,6 +21,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      # Install Wasmtime from the current workflow checkout first so the composite
+      # action is always available even if the last successful main run predates it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/install-wasmtime
       - name: Find the packaged CLI of the last successful main run
         id: ci
         run: |
@@ -37,10 +41,6 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-      - name: Install Wasmtime
-        run: |
-          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
       - name: Get the previous report if there is one
         run: |
           previous=$(gh run list --workflow wasm-perf.yml --branch main --status success --limit 1 \
