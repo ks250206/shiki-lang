@@ -902,6 +902,23 @@ pub struct Lowered {
     pub linked: Option<String>,
 }
 
+struct ProgramParts {
+    code: String,
+    runtime: usize,
+    modules: Vec<(String, String)>,
+}
+
+/// A trusted Stage 1 bootstrap crate split into a root file and balanced
+/// submodule files (`chunk_{i}.rs`) so `rustc` avoids single-file AST-lowering
+/// and quadratic glob-import resolution overhead while keeping full CGU
+/// parallelism.
+pub struct BootstrapCrate {
+    /// Root `stage1.rs` source (declaring `mod chunk_i; use chunk_i::*;`).
+    pub root: String,
+    /// Submodule files `(filename, source)` written beside `stage1.rs`.
+    pub modules: Vec<(String, String)>,
+}
+
 /// The source of the runtime library that full-runtime programs link
 /// (ADR 0220): every runtime module that needs no Cargo dependency, those
 /// of the Cargo `features` (ADR 0230), and the entry points through which
@@ -1238,15 +1255,32 @@ impl Checked<'_> {
     /// The generated code and the length of its leading runtime part, which
     /// depends only on the runtime modules (ADR 0220).
     fn lower_parts(&self, main: Option<&str>, wasm: bool) -> Fallible<(String, usize)> {
-        self.program_parts(main, wasm, false)
+        let parts = self.program_parts(main, wasm, false, None)?;
+        Ok((parts.code, parts.runtime))
     }
 
     /// Trusted compiler bootstrap only. The caller supplies bootstrap_host.
     pub fn lower_bootstrap(&self) -> Fallible<String> {
-        let (mut code, _) = self.program_parts(Some(self.entry()?), false, true)?;
+        let mut code = self
+            .program_parts(Some(self.entry()?), false, true, None)?
+            .code;
         code.push_str("fn link(){}\n");
         locate(&mut code, "", &self.program.shifted);
         Ok(code)
+    }
+
+    /// Trusted compiler bootstrap split into balanced submodule files.
+    /// The caller supplies `bootstrap_host` in the root file and writes each
+    /// `(filename, source)` module beside it.
+    pub fn lower_bootstrap_modules(&self, target_chunks: usize) -> Fallible<BootstrapCrate> {
+        let mut parts =
+            self.program_parts(Some(self.entry()?), false, true, Some(target_chunks.max(1)))?;
+        parts.code.push_str("fn link(){}\n");
+        locate(&mut parts.code, "", &self.program.shifted);
+        Ok(BootstrapCrate {
+            root: parts.code,
+            modules: parts.modules,
+        })
     }
 
     fn program_parts(
@@ -1254,7 +1288,8 @@ impl Checked<'_> {
         main: Option<&str>,
         wasm: bool,
         bootstrap: bool,
-    ) -> Fallible<(String, usize)> {
+        chunk_modules: Option<usize>,
+    ) -> Fallible<ProgramParts> {
         let mut modules = self.runtime_modules(wasm);
         if bootstrap {
             modules.files = false;
@@ -1373,7 +1408,13 @@ impl Checked<'_> {
                 }
             }
         }
-        lower.coop_sync = compute_coop_sync(self.program, self, &lower.synchronous);
+        // The trusted bootstrap compiler is single-threaded CLI code without
+        // concurrent `Task.select`/`Task.join` scheduling, so generating
+        // cooperative async mirrors (`f{i}_a`) for every looping compiler
+        // function nearly doubles generated Rust size and explodes rustc time.
+        if !bootstrap {
+            lower.coop_sync = compute_coop_sync(self.program, self, &lower.synchronous);
+        }
         // Impl methods and inherited trait defaults are lowered only once
         // emitted code can reach them (#225), like functions (ADR 0211).
         // A library keeps every one.
@@ -1537,6 +1578,8 @@ impl Checked<'_> {
         // functions it names (ADR 0211), then the methods whose names, hook
         // names or units it mentions (#225).
         let mut scanned = runtime;
+        let mut chunked_units: Vec<String> = Vec::new();
+        let mut scanned_unit = 0usize;
         loop {
             while let Some(i) = lower.pending.pop() {
                 let f = &self.program.functions[i];
@@ -1561,14 +1604,26 @@ impl Checked<'_> {
                     .unwrap();
                 }
                 let producer = f.generator.then_some(i);
-                lower.unit(&mut out, &format!("f{i}"), f, producer);
+                let id = format!("f{i}");
+                if chunk_modules.is_some() {
+                    let mut body = String::new();
+                    lower.unit_body(&mut body, &id, f, producer);
+                    chunked_units.push(body);
+                } else {
+                    lower.unit(&mut out, &id, f, producer);
+                }
             }
             let text = &out[scanned..];
+            let new_units = &chunked_units[scanned_unit..];
             let mut reached = Vec::new();
             for (k, unit) in candidates.iter_mut().enumerate() {
                 if !unit.live
                     && (mentions_id(text, &unit.id)
-                        || unit.names.iter().any(|n| mentions_name(text, n)))
+                        || unit.names.iter().any(|n| mentions_name(text, n))
+                        || new_units.iter().any(|body| {
+                            mentions_id(body, &unit.id)
+                                || unit.names.iter().any(|n| mentions_name(body, n))
+                        }))
                 {
                     unit.live = true;
                 }
@@ -1578,12 +1633,44 @@ impl Checked<'_> {
                 }
             }
             scanned = out.len();
+            scanned_unit = chunked_units.len();
             if reached.is_empty() {
                 break;
             }
             for k in reached {
                 let (id, f) = (candidates[k].id.clone(), candidates[k].function);
-                lower.unit(&mut out, &id, f, None);
+                if chunk_modules.is_some() {
+                    let mut body = String::new();
+                    lower.unit_body(&mut body, &id, f, None);
+                    chunked_units.push(body);
+                } else {
+                    lower.unit(&mut out, &id, f, None);
+                }
+            }
+        }
+        let mut external_modules: Vec<(String, String)> = Vec::new();
+        if let Some(chunk_count) = chunk_modules {
+            let total_bytes: usize = chunked_units.iter().map(String::len).sum();
+            let target_size = (total_bytes / chunk_count).max(1);
+            let mut chunk_buf = String::from("use super::*;\n");
+            let mut chunk_bytes = 0usize;
+            for body in chunked_units {
+                chunk_bytes += body.len();
+                chunk_buf.push_str(&body);
+                if chunk_bytes >= target_size && external_modules.len() + 1 < chunk_count {
+                    let idx = external_modules.len();
+                    writeln!(out, "mod chunk_{idx};use chunk_{idx}::*;").unwrap();
+                    external_modules.push((
+                        format!("chunk_{idx}.rs"),
+                        std::mem::replace(&mut chunk_buf, String::from("use super::*;\n")),
+                    ));
+                    chunk_bytes = 0;
+                }
+            }
+            if chunk_bytes > 0 {
+                let idx = external_modules.len();
+                writeln!(out, "mod chunk_{idx};use chunk_{idx}::*;").unwrap();
+                external_modules.push((format!("chunk_{idx}.rs"), chunk_buf));
             }
         }
         // The arms of the methods lowered, in declaration order: specific
@@ -1654,7 +1741,11 @@ fn method_task(v:V,n:&str,mut a:Vec<V>,d:usize)->portable::Job<'static>{{
 }}
 "#).unwrap();
         let Some(main) = main else {
-            return Ok((out, runtime));
+            return Ok(ProgramParts {
+                code: out,
+                runtime,
+                modules: external_modules,
+            });
         };
         out.push_str(
             r#"
@@ -1737,7 +1828,11 @@ fn stack_trap(site: Span) -> ! {
             out.push_str("let _=value;");
         }
         out.push_str("}\n");
-        Ok((out, runtime))
+        Ok(ProgramParts {
+            code: out,
+            runtime,
+            modules: external_modules,
+        })
     }
 }
 /// Rust source for the table of an executable's sources (ADR 0128): each
@@ -3822,15 +3917,19 @@ impl Lower<'_> {
         }
     }
 
+    fn unit_body(&mut self, out: &mut String, id: &str, f: &Function, producer: Option<usize>) {
+        if let Some(i) = producer {
+            self.producer(out, i, f);
+        }
+        self.function(out, id, f);
+    }
+
     /// A function, and the producer of a generator, in a module of its own:
     /// rustc puts the items of one module in one codegen unit, so a large
     /// program's functions are optimized in parallel (ADR 0231).
     fn unit(&mut self, out: &mut String, id: &str, f: &Function, producer: Option<usize>) {
         writeln!(out, "mod unit_{id}{{use super::*;").unwrap();
-        if let Some(i) = producer {
-            self.producer(out, i, f);
-        }
-        self.function(out, id, f);
+        self.unit_body(out, id, f, producer);
         writeln!(out, "}}use unit_{id}::*;").unwrap();
     }
 
