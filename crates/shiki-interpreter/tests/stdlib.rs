@@ -582,12 +582,13 @@ fn run() -> Result[Bool,String] {
   let long = p.scatter("long",("",a),("",a))
   assert p.auto_panel("x","y",[long],false,false).is_ok()
   assert p.auto_panel("x","y",[s,s,s,s,s,s,s,s,s,s,s,s],true,false).is_ok()
-  assert p.auto_panel("x","y",[s,s,s,s,s,s,s,s,s,s,s,s,s],true,false).is_err()
-  // A series holds up to 65,536 points (ADR 0134).
+  assert p.auto_panel("x","y",(0..<128).map(fn(_i: Int){ s }).collect(),true,false).is_ok()
+  assert p.auto_panel("x","y",(0..<129).map(fn(_i: Int){ s }).collect(),true,false) == Err("expected 1 to 128 series")
+  // A series holds up to 262,144 points (ADR 0388).
   let more = a.push(0.0)
   assert p.auto_panel("x","y",[p.scatter("ok",("",more),("",more))],false,false).is_ok()
-  let huge = (0..<65537).map(fn(i: Int){ i.to_f64() }).collect()
-  assert p.auto_panel("x","y",[p.scatter("bad",("",huge),("",huge))],false,false) == Err("series 'bad' has 65537 coordinates; a series holds 1 to 65536 points")
+  let huge = (0..<262145).map(fn(i: Int){ i.to_f64() }).collect()
+  assert p.auto_panel("x","y",[p.scatter("bad",("",huge),("",huge))],false,false) == Err("series 'bad' has 262145 coordinates; a series holds 1 to 262144 points")
   Ok(true)
 }
 fn main() { assert run().unwrap_or(false) }

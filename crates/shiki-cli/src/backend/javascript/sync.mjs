@@ -544,6 +544,8 @@ class ShikiGate {
   constructor(handle, permits) {
     this.handle = handle;
     this.permits = permits;
+    this.capacity = permits;
+    this.holders = new Map();
     this.queue = [];
   }
 }
@@ -562,26 +564,51 @@ class ShikiAtomic {
     this.value = value;
   }
 }
+function gateHold(gate, taskId) {
+  gate.holders.set(taskId, (gate.holders.get(taskId) ?? 0) + 1);
+}
+function gateRelease(gate, taskId) {
+  const count = gate.holders.get(taskId) ?? 0;
+  if (count <= 1) gate.holders.delete(taskId);
+  else gate.holders.set(taskId, count - 1);
+}
+function gateHeldByChain(gate, task) {
+  let held = 0;
+  for (let t = task; t !== undefined && t !== null; t = t.parent) {
+    held += gate.holders.get(t.id) ?? 0;
+  }
+  return held;
+}
 async function acquirePermit(ctx, gate, until) {
+  const task = ctx.task ?? (ctx.task = newTask(null));
   if (gate.permits > 0 && !gate.queue.length) {
     gate.permits--;
-    return;
+    gateHold(gate, task.id);
+    return task.id;
   }
-  const ticket = { granted: false };
+  if (gate.permits === 0 && gateHeldByChain(gate, task) >= gate.capacity) {
+    syncError("semaphore: re-entrant acquire");
+  }
+  const ticket = { granted: false, owner: task.id };
   gate.queue.push(ticket);
   try {
     while (!ticket.granted) await parked(ctx, until);
   } catch (e) {
-    if (ticket.granted) return;
-    gate.queue.splice(gate.queue.indexOf(ticket), 1);
+    if (ticket.granted) return ticket.owner;
+    const at = gate.queue.indexOf(ticket);
+    if (at >= 0) gate.queue.splice(at, 1);
     throw e;
   }
+  return ticket.owner;
 }
 // Releasing a permit is progress (ADR 0136).
-function releasePermit(gate) {
+function releasePermit(gate, owner) {
+  gateRelease(gate, owner);
   const next = gate.queue.shift();
-  if (next !== undefined) next.granted = true;
-  else gate.permits++;
+  if (next !== undefined) {
+    next.granted = true;
+    gateHold(gate, next.owner);
+  } else gate.permits++;
   syncProgress();
 }
 // Link `item` under `node`, collecting once when the graph would become
@@ -644,19 +671,21 @@ async function lockTask(op, span, shape, ctx, ...args) {
 // the task run under a permit), or Err when no permit came.
 async function guarded(ctx, gate, job, span) {
   check(ctx, span);
-  try { await acquirePermit(ctx, gate, waitLimit(ctx)); }
+  let owner;
+  try { owner = await acquirePermit(ctx, gate, waitLimit(ctx)); }
   catch (e) {
     if (e instanceof SyncError) return variant("Err", [e.message], span);
     throw e;
   }
   try { return variant("Ok", [await runJob(ctx, job, span)], span); }
-  finally { releasePermit(gate); }
+  finally { releasePermit(gate, owner); }
 }
 // `Mutex.with(m, update)` on `Mutex[T]`: `update(state)` returns the next
 // state and the result. A trap or an error keeps the prior state.
 async function updateCell(ctx, cell, update, shape, span) {
   check(ctx, span);
-  try { await acquirePermit(ctx, cell, waitLimit(ctx)); }
+  let owner;
+  try { owner = await acquirePermit(ctx, cell, waitLimit(ctx)); }
   catch (e) {
     if (e instanceof SyncError) return variant("Err", [e.message], span);
     throw e;
@@ -666,11 +695,17 @@ async function updateCell(ctx, cell, update, shape, span) {
     const item = transferItem(share(next), shape);
     if (ctx.scope !== undefined && clock() >= limitOf(ctx.scope)) syncError("task cancelled");
     await linkItem(cell, item);
+    // Cancellation may arrive while the graph link awaits a collection.
+    // Check again before publishing, and roll the new edges back if lost.
+    if (ctx.scope !== undefined && clock() >= limitOf(ctx.scope)) {
+      detach(cell, item);
+      syncError("task cancelled");
+    }
     detach(cell, cell.state);
     cell.state = item;
     return variant("Ok", [result], span);
   } catch (e) {
     if (e instanceof SyncError) return variant("Err", [e.message], span);
     throw e;
-  } finally { releasePermit(cell); }
+  } finally { releasePermit(cell, owner); }
 }

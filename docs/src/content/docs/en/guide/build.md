@@ -240,6 +240,7 @@ The run writes `data/report.txt` and removes the temporary directory on exit.
 | `file_limit` | Maximum bytes for one read or write, 4 MiB by default |
 | `environment` | Variable names visible to `Env.get` and `Env.list` |
 | `processes`, `spawns` | `Process.run` and `Process.spawn`. The full argument list, environment, working directory and use of standard input must match |
+| `starts` | [`start` of `std.process`](../process/): grants per directory, output to files and deadlines of up to 7 days |
 | `timeout_ms` | Time to wait for a child process, and the longest `Task.sleep` if it exceeds 10 seconds |
 | `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
 | `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |
@@ -253,7 +254,7 @@ Copies of a handle such as `FileReader`, `FileWriter` or `FileLines` share one p
 - Environment variables, OS randomness, child processes, `Sys.*`, `Signal.*` and `Fs` operations other than reading files require Linux or macOS. Windows builds report `SHK-B001`.
 - `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding, `std.sys.with_temp_dir` and test handlers are not available. With `--pipeline core` they report `SHK-B001`.
 - Native file operations never follow symbolic links. `cpu_count` is the number of usable CPUs and ignores cgroup quotas.
-- `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. `std.columnar` and `std.hdf5` still run their Python scripts as child processes.
+- `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. So do `inspect` and `decode` of `std.hdf5`. `std.columnar` and the `Bridge` of `std.hdf5` still run their Python scripts as child processes.
 
 ## Native servers and databases
 

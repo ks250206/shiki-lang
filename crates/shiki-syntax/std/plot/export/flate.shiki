@@ -24,8 +24,9 @@ fn block(z: bytes.Bytes, raw: bytes.Bytes) -> Result[bytes.Bytes, String] {
   Ok(bytes.from_array([0])?.concat(bytes.u16_to_le_bytes(n)?).concat(bytes.u16_to_le_bytes(65535 - n)?).concat(raw))
 }
 
-/// Write a zlib stream. Positive stride inserts a PNG filter byte per row.
-/// Raw PDF image and content streams have no row separators.
+/// Write a zlib-compressed stream (default DEFLATE compression via `std.compress.zlib_bytes`).
+/// Positive `stride` inserts a PNG filter-type-0 byte before each scanline;
+/// `stride == 0` compresses raw PDF image, mask, or content streams without row separators.
 pub fn encode(data: bytes.Bytes, stride: Int) -> Result[bytes.Bytes, String] {
   if stride < 0 || (stride > 0 && data.len() % stride != 0) {
     return Err("invalid scanline stride")
@@ -58,4 +59,10 @@ pub fn encode(data: bytes.Bytes, stride: Int) -> Result[bytes.Bytes, String] {
     }
   }
   Ok(out.extend_array([1, 0, 0, 255, 255])?.extend(bytes.u16_to_be_bytes(b)?).extend(bytes.u16_to_be_bytes(a)?).to_bytes())
+}
+
+/// Compress a raw byte stream (such as a PDF content, image, or `/SMask` stream)
+/// with default zlib compression and no PNG row filter bytes.
+pub fn encode_raw(data: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  encode(data, 0)
 }

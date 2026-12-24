@@ -113,8 +113,226 @@ Native executables run `F64`, `Int` and `Bool` lane operations as batch loops in
 
 In [`std.data`](../../reference/std/data/), `Series[T].values` is an `Array[Option[T]]`. Use `None` for a missing value. The interpreter, native and WASI runtimes can store values separately from a validity bitmap and omit the bitmap when all values are present. Missing keys never form groups or match in joins. JavaScript follows the same rules ([ADR 0329](https://github.com/ks250206/shiki-lang/blob/main/specification/0329-packed-nullable-arrays-and-columnar-std-data.md)).
 
+## Minimize an expensive objective
+
+`lbfgsb` in [`std.optimize`](../../reference/std/optimize/) takes pure functions only. When the objective runs a program, calls a service or takes a measurement, use `lbfgsb_with_value_and_grad`. Its callback returns the value and the gradient together and may have any effect. No point is evaluated twice just to get both.
+
+```shiki
+import std.optimize as opt
+
+fn energy(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Console } {
+  println(format("x = {:.4f}", x[0]))
+  let d = x[0] - 2.0
+  Ok((d * d * d * d + d * d, [4.0 * d * d * d + 2.0 * d]))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let opts = opt.LbfgsbOptions.try_from(1e-6, 3, 10)?
+  let r = opt.lbfgsb_with_value_and_grad(energy, [0.5], [0.0], [5.0], opts)?
+  println((r.converged(), r.stop_reason))
+  println(format("x = {:.4f}, value = {:.4f}, {} evaluations", r.x[0], r.value, r.evaluations))
+  Ok(())
+}
+```
+
+```text title="Output"
+x = 0.5000
+x = 5.0000
+x = 4.6250
+x = 2.5625
+x = 2.3559
+x = 2.1608
+(false, Some("max_iter reached"))
+x = 2.1608, value = 0.0265, 6 evaluations
+```
+
+Reaching `max_iter` is not an `Err`. You get the last accepted point, so always check `converged()` and `stop_reason`. Its value is the lowest of all accepted points. A point that was turned down for too small a decrease may have had a lower value. The same holds when the callback returns `Err` or a gradient of the wrong length partway. A failure of the first evaluation is an `Err`. For a point that cannot be computed, return NaN as the value: the solver shortens the step and goes on.
+
+### Evaluate one point at a time and save the run
+
+To `await` an evaluation or to save the run, do the evaluations yourself. Create a state with `lbfgsb_start`, then give the value and gradient at `state.point()` to `lbfgsb_advance`. This example turns the state into JSON and back before every evaluation.
+
+```shiki
+import std.optimize as opt
+
+async fn measure(x: Array[F64]) -> Result[(F64, Array[F64]), String] effects { Async, Clock } {
+  await Task.sleep(1)
+  let a = 1.0 - x[0]
+  let b = x[1] - x[0] * x[0]
+  Ok((a * a + 100.0 * b * b, [-2.0 * a - 400.0 * x[0] * b, 200.0 * b]))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let mut state = opt.lbfgsb_start([-1.2, 1.0], [-2.0, -2.0], [2.0, 2.0], opt.default_lbfgsb_options())?
+  while true {
+    let (value, grad) = await measure(state.point())?
+    match opt.lbfgsb_advance(state, value, grad)? {
+      opt.LbfgsbStep.Evaluate(_, next) => {
+        let saved = Json.encode(next.save())?
+        let snap: opt.LbfgsbSnapshot = Json.decode(saved)?
+        state = opt.lbfgsb_restore(snap)?
+      },
+      opt.LbfgsbStep.Converged(r) => {
+        println(format("converged at ({:.5f}, {:.5f})", r.x[0], r.x[1]))
+        return Ok(())
+      },
+      opt.LbfgsbStep.Stopped(r, reason) => {
+        println((reason, r.x, r.value))
+        return Ok(())
+      },
+    }
+  }
+  Ok(())
+}
+```
+
+```text title="Output"
+converged at (1.00000, 1.00000)
+```
+
+A resumed run gives the same result, bit for bit, as one that never stopped. Write the `Json.encode` text to a file to resume another day. If an evaluation fails, evaluate again with the same `state`. To give up, `state.stop(reason)` returns the last accepted point.
+
+| Function | Most variables | When it does not converge |
+| --- | ---: | --- |
+| `bfgs` | 128 | `Err` |
+| `lbfgsb`, `lbfgsb_with_grad` | 65,536 | `Err` |
+| `lbfgsb_with_value_and_grad`, `lbfgsb_advance` | 65,536 | The last point and the reason |
+| `minimize_constrained` | 4,096 | `Err` |
+
+The interpreter and native executables evaluate the same points in the same order. [ADR 0374](https://github.com/ks250206/shiki-lang/blob/main/specification/0374-optimize-stateful-step.md) has the rules for evaluation counts and the reasons for the limits.
+
+## Read HDF5 files
+
+[`std.hdf5`](../../reference/std/hdf5/) reads groups, datasets and attributes without Python or libhdf5. `hdf5.inspect_file` lists what a file contains, and `hdf5.read_dataset` reads one dataset by its path. `hdf5.inspect` and `hdf5.decode` take bytes and need no permission.
+
+```shiki
+import std.hdf5
+
+async fn read_run(path: String) -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let file = await hdf5.inspect_file(path)?
+  for d in file.datasets {
+    println(d.path + " " + d.shape.to_string() + " " + d.unsupported)
+  }
+  let x = await hdf5.read_dataset(path, "/run/positions")?
+  println(x.at([0, 0, 2])?)
+  if let Some(units) = x.attribute("units") { println(units.text()) }
+  Ok(())
+}
+```
+
+`values` is a row-major `Array[F64]`. For integers, `integers` has the exact values, and text is in `texts`.
+
+- **Read:** integers of 8 to 64 bits, floats of 16, 32 and 64 bits in both byte orders, and UTF-8 text of fixed or variable length. Contiguous, compact and chunked layouts, with the gzip, shuffle and fletcher32 filters. Files from the default settings of h5py and from `libver="latest"` both work.
+- **Listed only:** compound types, references, variable-length numbers, compression with lzf, szip, Blosc or Zstandard, virtual datasets and external files. `unsupported` gives the reason, and reading returns it as `Err`. Soft and external links are in `links` and are not followed.
+- **Limits:** a file of 16 MiB, and a dataset of 1,048,576 elements and 8 MiB.
+
+Writing is not supported yet. [ADR 0379](https://github.com/ks250206/shiki-lang/blob/main/specification/0379-hdf5-pure-rust-reader.md) has the complete list.
+
+### HDF5, NetCDF or Zarr
+
+| Task | Format | Reason |
+| --- | --- | --- |
+| Read `.h5` files of instruments and simulation codes | HDF5 | Keeps the hierarchy and attributes. Shiki cannot write it |
+| Exchange one file, with named dimensions and CF units | NetCDF classic | Reads and writes, and `units` converts to `Quantity`. No compression |
+| Compress, or rewrite a part later | Zarr | One file per chunk, reads and writes |
+
+A NetCDF-4 file is an HDF5 file. Read it with `std.hdf5` instead of `std.netcdf`. Its variables and dimensions are both datasets.
+
+## Eigenvalues of symmetric and Hermitian matrices
+
+| Function | Input | Result | Eigenvalue order |
+| --- | --- | --- | --- |
+| `linalg.eigh(a)` | real symmetric `Matrix` | `Eigen` with `values`, `vectors` and `iterations` | ascending |
+| `linalg.eigvalsh(a)` | real symmetric `Matrix` | `Array[F64]` | ascending |
+| `linalg.eigh_complex(a)` | Hermitian `ComplexMatrix` | `HermitianEigen` with `values`, `vectors` and `iterations` | ascending |
+| `linalg.eigvalsh_complex(a)` | Hermitian `ComplexMatrix` | `Array[F64]` | ascending |
+| `linalg.jacobi_eigen(a, max_iter, tol)` | real symmetric `Matrix` | `Eigen` | **descending** |
+
+Column k of `vectors` is the eigenvector of `values[k]`, and the columns are orthonormal. Their signs and phases are unspecified, as is the basis chosen for a repeated eigenvalue. The order is reversed when you move from `jacobi_eigen`.
+
+`eigvalsh` and `eigvalsh_complex` skip the eigenvectors. Matrices may have up to 65,536 elements (256 × 256). Non-square input, non-finite entries and matrices that are not symmetric or Hermitian return `Err`. Opposite entries may differ by 10⁻¹⁰ of the largest entry in their two rows and columns, in which case their mean is used. See [ADR 0380](https://github.com/ks250206/shiki-lang/blob/main/specification/0380-symmetric-and-hermitian-eigensolvers.md) for the algorithm.
+
+## Measuring text in plots
+
+`measure_text` in [`std.plot.export`](../../reference/std/plot.export/) returns the width of a text and the distances from its baseline to the top (ascent) and bottom (descent), all in points. It uses the same positions as PDF, EPS and raster output, so margins and legends can match the drawn text.
+
+```shiki
+import std.plot
+import std.plot.export as ex
+
+fn sizes(label: plot.Text) -> Result[Unit, String] effects { Console } {
+  let fonts = ex.default_fonts()?
+  let size = ex.measure_text(label.spans, fonts)?
+  println((size.width, size.ascent, size.descent))
+  match ex.label_bounds(label.styled(), fonts)? {
+    Some(box) => println((box.x, box.y, box.w, box.h)),
+    None => println("blank"),
+  }
+  Ok(())
+}
+```
+
+- `width` is the sum of the glyph advances. `ascent` and `descent` come from the font and include raised and lowered spans. They do not depend on the letters. `size.height()` adds the two.
+- `label_bounds` returns the area that is actually drawn, in page coordinates, after rotation and `anchor`. Use it to check whether labels overlap. It is `None` for blank text.
+- Loading fonts takes much longer than measuring. Reuse the result of `default_fonts()`. `measure_text_default(spans)` is a shortcut for a single measurement.
+
+## Choosing fonts for exported plots
+
+`load_fonts` takes TrueType fonts for three families, sans, serif and mono, and for fallback. Each family can have regular, bold, italic and bold italic faces.
+
+```shiki
+import std.plot
+import std.plot.export as ex
+import std.bytes
+
+fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  let serif = ex.FontFamily { regular: times[0], bold: Some(times[1]), italic: Some(times[2]), bold_italic: Some(times[3]) }
+  let fonts = ex.load_fonts(ex.FontSet { serif: Some(serif), fallback: [ex.FontFamily { regular: cjk, .. }], .. })?
+  ex.encode_with(page, ex.Pdf, 600, fonts)
+}
+```
+
+- The name in `font-family` selects the family. `Times` and `STIX` are serif, `Courier` and `monospace` are mono, and `Arial` and unknown names are sans. Without `sans`, Plate Sans is used. Without `serif` or `mono`, that text is set in sans.
+- If there is no italic font, the upright face of the same weight is slanted.
+- Characters missing from the requested family are looked up in the `fallback` fonts in order, then in sans. If none has the character, the export returns `glyph not in the supplied fonts: …`.
+- To mix families in one label, use `plot.Styled(plot.StyledText { … })` and set `font` on each `StyledSpan`. `parse_svg` also reads `font-family`, `font-weight` and `font-style` from a `tspan`, also when nested.
+- Fonts must be static `.ttf` files of at most 16 MiB. `.ttc`, CFF `.otf` and variable fonts are not supported. PDF embeds only the fonts a page uses. Supplied fonts are embedded whole, so a CJK font makes the file large. Only the bundled Plate Sans is reduced to the characters used.
+- SVG only names the families and uses the viewer's fonts.
+
+## Clipping, RGBA rasters and CMYK output in plots
+
+[`std.plot`](../../reference/std/plot/) and [`std.plot.export`](../../reference/std/plot.export/) support nested and non-rectangular clips, transparent `Rgba8` tiles and CMYK print output.
+
+- **Nested and path clips**: `plot.Clip(rect)` and `plot.ClipPath(contours)` can be nested up to 32 levels deep and close with `plot.EndClip`. All active clips intersect across SVG (`<defs><clipPath>`), PDF (`W n`), EPS (`clip`) and raster output. `parse_svg` imports `<clipPath>` (`rect`, `polygon`, `circle`, `ellipse`, `path` with transforms) and `clip-path="url(#…)"`, rejecting missing or cyclic references.
+- **Transparent raster tiles**: `plot.Bitmap(plot.RasterTile { …, image })` and `plot.rgba_tile(box, im)` accept `image.Rgba8` with straight alpha. Bitmap output composites over existing shapes with Porter-Duff source-over, PDF writes a `/SMask` soft-mask XObject, SVG embeds an RGBA PNG data URI (preserved on `parse_svg` round-trip), and EPS mattes against white. `plot.image_tile` keeps matting to opaque `Rgb8` for compatibility.
+- **CMYK PDF and EPS**: use `ex.pdf_cmyk(page)`, `ex.eps_cmyk(page)`, or `ex.encode_options(page, ex.Pdf, ex.ExportOptions { color_space: ex.Cmyk, .. })` to emit `/DeviceCMYK` (`k`/`K`) in PDF and `setcmykcolor` / 4-channel `colorimage` in EPS. PDF content, image and `/SMask` streams are compressed with zlib (`/Filter /FlateDecode`).
+
+## Bezier curves, linear gradients and hatching patterns
+
+`plot.DrawPath(plot.PathShape { … })` adds curved paths, stroke styles, linear gradients and repeating hatch/tile patterns across SVG, PDF, EPS and bitmap export while keeping existing `plot.Draw(plot.Shape { … })` output unchanged.
+
+- **Bezier curves, caps, joins and fill rules**: `PathSeg` (`MoveTo`, `LineTo`, `QuadTo`, `CubicTo`, `Close`), `LineCap` (`Butt`, `Round`, `Square`), `LineJoin` (`Miter`, `Round`, `Bevel`, with `miter_limit`) and `FillRule` (`NonZero`, `EvenOdd`) emit native cubic Beziers (`c` / `curveto`), `J`/`j`/`M` and `setlinecap`/`setlinejoin`/`setmiterlimit`, and `f*`/`B*`/`eofill` in PDF and EPS, with bounded De Casteljau flattening and cap/join expansion in bitmap output.
+- **Linear gradients**: `FillPaint.Linear(LinearGradient { … })` supports 2 to 256 `GradientStop`s (with alpha), `ObjectBoundingBox` or `UserSpaceOnUse` units, and optional `transform`. PDF emits Type 2 axial shading with Type 3 stitched functions (in `/DeviceRGB` or `/DeviceCMYK`), EPS clips smooth axial bands, bitmap interpolates per pixel, and SVG writes `<defs><linearGradient>`.
+- **Hatching and tiled patterns**: `FillPaint.Pattern` offers `HatchPattern` (`Diagonal`, `BackDiagonal`, `Cross`, `Horizontal`, `Vertical`, `Dots` with spacing, stroke width and optional background) for B&W print and colorblind-safe figures, plus general `TilePattern` tiles. PDF emits `/PatternType 1` tiling patterns (RGB and CMYK), EPS tiles vector marks inside `clip`, bitmap rasterizes oversampled tiles, and SVG writes `<defs><pattern>`.
+- **SVG import (`parse_svg`)**: parses `C`/`c`/`S`/`s`/`Q`/`q`/`T`/`t` and general elliptical `A`/`a` arcs, `stroke-linecap`/`stroke-linejoin`/`stroke-miterlimit`/`fill-rule`, forward-referenced `<linearGradient>` and `<pattern patternUnits='userSpaceOnUse'>` definitions (with `gradientTransform`, `patternTransform` and nested groups), and full `scale`/`matrix` transforms (uniform scaling remains required for strokes), rejecting invalid stops, cyclic or unknown `url(#…)` references and non-finite coordinates.
+
+## Characters available in exported plots
+
+[`std.plot.export`](../../reference/std/plot.export/) uses Plate Sans for PDF, EPS and raster output unless you supply fonts. It is a subset of Liberation Sans 2.1.5 with these characters in regular and bold.
+
+| Group | Characters |
+| --- | --- |
+| ASCII | everything from U+0020 to U+007E |
+| Uppercase Greek | `Α Β Γ Δ Ε Ζ Η Θ Ι Κ Λ Μ Ν Ξ Ο Π Ρ Σ Τ Υ Φ Χ Ψ Ω` |
+| Lowercase Greek | `α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω` |
+| Latin | `Å Ï Ö Ü ß à á ä æ è é ö ø ü` |
+| Superscripts and subscripts | `⁺ ⁻ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁿ º ₊ ₋ ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
+| Symbols | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
+
+Any other character returns the error `glyph not in Plate Sans: …`. `Å` works as U+00C5 and as U+212B. `Ω` works as the letter U+03A9 and as the ohm sign U+2126. Write negative exponents as `cm⁻¹` or `cm^{−1}`. `∥` (U+2225), `⟨` (U+27E8), `⟩` (U+27E9) and CJK characters are missing. Supply a TrueType font that has them as `fallback`. SVG uses the viewer's fonts and has no such limit.
+
 ## Scientific Standard Library Highlights
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)
 - **Materials, Spectroscopy & Signal**: [`std.crystal`](../../reference/std/crystal/), [`std.eis`](../../reference/std/eis/), [`std.xps`](../../reference/std/xps/), [`std.spectroscopy`](../../reference/std/spectroscopy/), [`std.dsp`](../../reference/std/dsp/), [`std.signal`](../../reference/std/signal/), [`std.battery`](../../reference/std/battery/)
-- **Data Formats & Visualization**: [`std.data`](../../reference/std/data/), [`std.parquet`](../../reference/std/parquet/), [`std.netcdf`](../../reference/std/netcdf/), [`std.zarr`](../../reference/std/zarr/), [`std.tiff`](../../reference/std/tiff/), [`std.plot`](../../reference/std/plot/)
+- **Data Formats & Visualization**: [`std.data`](../../reference/std/data/), [`std.parquet`](../../reference/std/parquet/), [`std.netcdf`](../../reference/std/netcdf/), [`std.hdf5`](../../reference/std/hdf5/), [`std.zarr`](../../reference/std/zarr/), [`std.tiff`](../../reference/std/tiff/), [`std.plot`](../../reference/std/plot/) ([guide](../plot/))

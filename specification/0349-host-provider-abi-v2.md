@@ -174,8 +174,10 @@ operation and adds the operations to its row.
 of a table naming its reader, so a new grant adds a row without changing the
 others. The native runtime accepts `files`, `read_root`, `create_root`,
 `modify_root`, `file_limit`, `clock`, `random`, `environment`, `system`,
-`signals`, `processes`, `spawns`, `timeout_ms`, `receive_limit` and
-`c_functions`, whose grants belong to [ADR 0350](0350-user-extern-c-ffi.md).
+`signals`, `processes`, `spawns`, `starts`, `timeout_ms`, `receive_limit` and
+`c_functions`. The grants of the last belong to
+[ADR 0350](0350-user-extern-c-ffi.md), those of `starts` to
+[ADR 0376](0376-process-long-running-and-scoped-policy.md).
 Unknown or duplicate keys and invalid values exit with status 2. Unlike the
 interpreter, the parser also rejects `null` for an optional field and a JSON
 array as the document.

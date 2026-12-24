@@ -431,16 +431,158 @@ class WorkflowStructureTests(unittest.TestCase):
 
     def test_selfhost_sharding_and_independent_parallel_jobs(self):
         self.assertGreaterEqual(len(self.jobs["selfhost"]["strategy"]["matrix"]["shard"]), 6)
+        self.assertIn("linux-test-build", self.jobs)
+        self.assertIn("linux-wasi-test-build", self.jobs)
+        self.assertIn("native-baseline", self.jobs)
         self.assertIn("native-coverage", self.jobs)
         self.assertIn("selfhost-wasi", self.jobs)
         self.assertEqual(
             set(self.jobs["native-coverage"]["needs"]),
-            {"scope", "selfhost-bootstrap"},
+            {"scope", "selfhost-bootstrap", "linux-test-build"},
+        )
+        self.assertEqual(
+            set(self.jobs["linux-wasi-test-build"]["needs"]),
+            {"scope", "selfhost-bootstrap", "wasi-artifacts", "linux-test-build"},
         )
         self.assertEqual(
             set(self.jobs["selfhost-wasi"]["needs"]),
-            {"scope", "selfhost-bootstrap", "wasi-artifacts"},
+            {"scope", "linux-wasi-test-build"},
         )
+        self.assertEqual(
+            set(self.jobs["native-baseline"]["needs"]),
+            {"scope", "selfhost-bootstrap", "linux-test-build"},
+        )
+        for step in self.jobs["selfhost-bootstrap"]["steps"]:
+            self.assertNotIn("bench_stage2_native.py", step.get("run", ""))
+        self.assertTrue(
+            any("bench_stage2_native.py" in step.get("run", "") for step in self.jobs["native-baseline"]["steps"])
+        )
+
+    def test_nextest_archive_build_once_and_zero_compile_shards(self):
+        build_runs = "\n".join(s.get("run", "") for s in self.jobs["linux-test-build"]["steps"])
+        self.assertIn("nextest archive", build_runs)
+        self.assertIn("shiki-linux-tests.tar.zst", build_runs)
+        self.assertIn("libshiki_compiler.so", build_runs)
+        self.assertIn("libshiki_providers.a", build_runs)
+        self.assertIn("libshiki_host_providers.a", build_runs)
+
+        wasi_build_runs = "\n".join(s.get("run", "") for s in self.jobs["linux-wasi-test-build"]["steps"])
+        self.assertIn("nextest archive", wasi_build_runs)
+        self.assertIn("shiki-linux-wasi-tests.tar.zst", wasi_build_runs)
+
+        for job_name, archive in (
+            ("selfhost", "shiki-linux-tests.tar.zst"),
+            ("backends", "shiki-linux-tests.tar.zst"),
+            ("portable", "shiki-linux-tests.tar.zst"),
+            ("wac", "shiki-linux-tests.tar.zst"),
+            ("selfhost-wasi", "shiki-linux-wasi-tests.tar.zst"),
+        ):
+            steps = self.jobs[job_name]["steps"]
+            runs = "\n".join(s.get("run", "") for s in steps)
+            self.assertIn(f"--archive-file", runs, job_name)
+            self.assertIn(archive, runs, job_name)
+            self.assertIn("--workspace-remap .", runs, job_name)
+            self.assertIn("--extract-to .", runs, job_name)
+            self.assertIn("--extract-overwrite", runs, job_name)
+            # Zero Rust compilation inside archived shard/consumer jobs.
+            self.assertNotIn("cargo +stable build", runs, job_name)
+            self.assertNotIn("cargo build", runs, job_name)
+            self.assertNotIn("cargo test", runs, job_name)
+            for line in runs.splitlines():
+                if "--archive-file" in line:
+                    self.assertNotIn("--release", line, job_name)
+                    self.assertNotIn("--locked", line, job_name)
+            self.assertFalse(
+                any(s.get("uses", "").startswith("Swatinem/rust-cache@") for s in steps),
+                f"{job_name} should not restore rust-cache when using archives",
+            )
+
+        selfhost_envs = [s.get("env") or {} for s in self.jobs["selfhost"]["steps"]]
+        self.assertTrue(
+            any("libshiki_compiler.so" in str(e.get("SHIKI_TEST_COMPILER_HOST_LIB", "")) for e in selfhost_envs),
+            "selfhost must pass prebuilt SHIKI_TEST_COMPILER_HOST_LIB",
+        )
+
+    def test_cleanroom_isolation_in_backends_portable_and_candidates(self):
+        for job_name in ("backends", "portable"):
+            steps = self.jobs[job_name]["steps"]
+            self.assertTrue(
+                any(s.get("with", {}).get("name") == "shiki-cli-x86_64-unknown-linux-gnu" for s in steps),
+                f"{job_name} must download the packaged CLI",
+            )
+            self.assertFalse(
+                any(s.get("with", {}).get("name") == "shiki-linux-release-bin" for s in steps),
+                f"{job_name} must not download unpackaged release binaries",
+            )
+            runs = "\n".join(s.get("run", "") for s in steps)
+            self.assertIn("SHIKI_TEST_CLI=", runs, job_name)
+            self.assertIn('rm -f "$GITHUB_WORKSPACE/target/release/shiki"', runs, job_name)
+            self.assertIn('test ! -e "$GITHUB_WORKSPACE/target/release/shiki"', runs, job_name)
+            self.assertIn("-u CARGO_BIN_EXE_shiki -u NEXTEST_BIN_EXE_shiki", runs, job_name)
+            self.assertIn("RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo", runs, job_name)
+            self.assertIn('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/cleanroom-runner.sh"', runs, job_name)
+
+        # Ensure packaged-CLI test suites never invoke Command::new(env!("CARGO_BIN_EXE_shiki")) directly.
+        for rel in (
+            "crates/shiki-cli/tests/backends.rs",
+            "crates/shiki-cli/tests/numeric_targets.rs",
+            "crates/shiki-cli/tests/portable_standard.rs",
+        ):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn('Command::new(env!("CARGO_BIN_EXE_shiki"))', src, rel)
+
+        for job_name in ("candidate-linux", "candidate-windows", "candidate-macos"):
+            steps = self.jobs[job_name]["steps"]
+            runs = "\n".join(s.get("run", "") for s in steps)
+            self.assertNotIn("--archive-file", runs, job_name)
+            self.assertIn("cleanroom_e2e.py", runs, job_name)
+            for s in steps:
+                self.assertNotIn(
+                    s.get("with", {}).get("name"),
+                    {"shiki-linux-tests", "shiki-linux-wasi-tests"},
+                    f"{job_name} must never use nextest test archives",
+                )
+
+    def test_release_cli_and_provider_sharing_in_consumers(self):
+        for job_name in ("native-coverage", "component-helper", "wac", "native-baseline"):
+            steps = self.jobs[job_name]["steps"]
+            self.assertTrue(
+                any(
+                    s.get("with", {}).get("name") == "shiki-linux-release-bin"
+                    and s.get("with", {}).get("path") == "target/release"
+                    for s in steps
+                ),
+                f"{job_name} must reuse shiki-linux-release-bin",
+            )
+            runs = "\n".join(s.get("run", "") for s in steps)
+            self.assertNotIn("-p shiki-providers", runs, job_name)
+            self.assertNotIn("-p shiki-host-providers", runs, job_name)
+            self.assertNotIn("-p shiki-cli", runs, job_name)
+
+    def test_candidate_prepare_dag_and_prepared_dir_reuse(self):
+        self.assertNotIn("candidate-prepare", self.jobs)
+        self.assertNotIn("candidate", self.jobs)
+        prep = self.jobs["candidate-prepare-windows"]
+        win = self.jobs["candidate-windows"]
+        mac = self.jobs["candidate-macos"]
+        self.assertEqual(prep["runs-on"], "windows-2025")
+        self.assertEqual(prep["needs"], "scope")
+        self.assertEqual(win["runs-on"], "windows-2025")
+        self.assertIn("candidate-prepare-windows", win["needs"])
+        self.assertEqual(mac["runs-on"], "macos-15")
+        self.assertEqual(set(mac["needs"]), {"scope", "wasi-artifacts", "selfhost-bootstrap"})
+        prep_runs = "\n".join(s.get("run", "") for s in prep["steps"])
+        self.assertIn("candidate.py --prepare --target x86_64-pc-windows-msvc", prep_runs)
+        self.assertTrue(
+            any(s.get("with", {}).get("name") == "shiki-prepared-x86_64-pc-windows-msvc" for s in prep["steps"])
+        )
+        win_runs = "\n".join(s.get("run", "") for s in win["steps"])
+        self.assertIn("--prepared-dir dist/prepared", win_runs)
+        self.assertTrue(
+            any(s.get("with", {}).get("name") == "shiki-prepared-x86_64-pc-windows-msvc" for s in win["steps"])
+        )
+        self.assertIn("candidate-macos", self.jobs["pages"]["needs"])
+        self.assertIn("candidate-windows", self.jobs["pages"]["needs"])
 
     def test_platform_native_rename_and_wasi_artifact_reuse(self):
         self.assertNotIn("gpu-check", self.jobs)
@@ -546,15 +688,11 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertEqual(set(writers_by_key), keys_seen)
 
         for reader in (
+            "linux-test-build",
+            "linux-wasi-test-build",
             "selfhost-bootstrap",
-            "selfhost",
-            "native-coverage",
-            "selfhost-wasi",
-            "backends",
-            "portable",
             "package-linux",
             "component-helper",
-            "wac",
         ):
             cache_steps = [
                 s for s in self.jobs[reader]["steps"]
@@ -563,6 +701,16 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertEqual(len(cache_steps), 1, reader)
             self.assertEqual(cache_steps[0]["with"]["shared-key"], "linux-release", reader)
             self.assertIs(cache_steps[0]["with"]["save-if"], False, reader)
+
+        self.assertEqual(writers_by_key["mac-release"], ["candidate-macos"])
+        self.assertEqual(writers_by_key["win-release"], ["candidate-prepare-windows"])
+        win_cache = [
+            s for s in self.jobs["candidate-windows"]["steps"]
+            if s.get("uses", "").startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(len(win_cache), 1)
+        self.assertEqual(win_cache[0]["with"]["shared-key"], "win-release")
+        self.assertIs(win_cache[0]["with"]["save-if"], False)
 
     def test_rust_cache_shared_key_cargo_env_parity(self):
         """Every job sharing a rust-cache `shared-key` must expose identical `CARGO_*` env vars."""
@@ -667,10 +815,10 @@ class CiGateTests(unittest.TestCase):
         self.assertTrue(any("Draft PR" in e for e in errors))
 
     def test_unexpected_skip_fails_gate(self):
-        needs = self._make_needs(self._full_outputs(), {"candidate": "skipped"})
+        needs = self._make_needs(self._full_outputs(), {"candidate-windows": "skipped"})
         passed, errors = ci_gate.evaluate(needs, "pull_request", is_draft=False)
         self.assertFalse(passed)
-        self.assertTrue(any("candidate: skipped unexpectedly" in e for e in errors))
+        self.assertTrue(any("candidate-windows: skipped unexpectedly" in e for e in errors))
 
     def test_guide_skipped_on_pr_when_enabled_fails_gate(self):
         needs = self._make_needs(self._full_outputs(), {"guide": "skipped"})

@@ -9,7 +9,7 @@ publish.workspace = true
 crate-type = ["staticlib", "rlib", "cdylib"]
 
 [features]
-default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary", "c-ffi", "science"]
+default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary", "c-ffi", "science", "unicode"]
 c-ffi = ["dep:libloading", "dep:serde", "dep:serde_json"]
 crypto = ["dep:shiki-jose", "dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
 pattern = ["dep:regex", "dep:serde_json"]
@@ -20,6 +20,20 @@ exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 formats = ["dep:serde", "dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 binary = ["dep:encoding_rs", "dep:base64"]
 science = ["dep:shiki-syntax", "dep:flate2", "dep:serde", "dep:serde_json"]
+unicode = ["dep:shiki-syntax"]
+
+# The first nine domains share these tests. The unicode domain has its own.
+[[test]]
+name = "provider_contract"
+required-features = ["crypto", "pattern", "formats", "calendar", "compress", "raster", "exact", "binary", "science"]
+
+[[test]]
+name = "provider_release"
+required-features = ["crypto", "pattern", "formats", "calendar", "compress", "raster", "exact", "binary", "science"]
+
+[[test]]
+name = "unicode"
+required-features = ["unicode"]
 
 [dependencies]
 shiki-syntax = { workspace = true, optional = true }
@@ -46,17 +60,19 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], opti
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize", "fast", "signature"], optional = true }
 zeroize = { version = "1", optional = true }
 
+[dev-dependencies]
+# Tests read expected values with it under any set of features.
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+crc32fast = "1"
+hex = "0.4"
+uuid = "1"
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libloading = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 
 # The builtins that only the Wasm reactor serves (science/builtins.txt).
 [target.'cfg(target_family = "wasm")'.dependencies]
-crc32fast = "1"
-hex = "0.4"
-uuid = "1"
-
-[dev-dependencies]
 crc32fast = "1"
 hex = "0.4"
 uuid = "1"

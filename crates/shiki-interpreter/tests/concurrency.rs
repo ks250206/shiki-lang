@@ -728,6 +728,53 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
 }
 
 #[test]
+fn once_initializes_once_and_handles_failure_cancellation_and_reentry() {
+    let source = include_str!("../../shiki-cli/tests/fixtures/native_sync/once.shiki");
+    assert_eq!(
+        run(source, json!({})),
+        r#"init start
+init done
+[Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100)]
+Ok(1)
+(Err("first"), Ok(42))
+Ok(2)
+cancel first
+cancel retry
+(Err("timeout"), Ok(77))
+Ok(2)
+(Ok(41), Err("timeout"))
+Ok(41)
+Ok(1)
+(1, Ok(9))
+Ok(600)
+Ok(105)
+Ok(105)
+Ok(1)
+65535
+Err("message exceeds 64 KiB")
+Ok("ok")
+Ok(2)
+Ok(11)
+Ok(11)
+Ok(1)
+Ok(22)
+Ok(22)
+Ok(1)
+Ok(8)
+Ok(8)
+Ok(1)
+Ok(1)
+(0, Err("once: re-entrant initialization"))
+Err("once: re-entrant initialization")
+Ok(88)
+(Err("deadlock: every task is waiting on a channel or lock"), Err("deadlock: every task is waiting on a channel or lock"))
+Err("once: re-entrant initialization")
+Ok(88)
+"#
+    );
+}
+
+#[test]
 fn the_policy_timeout_raises_the_sleep_limit() {
     let source = r#"
 async fn main() effects { Async, Clock, Console } {

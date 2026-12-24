@@ -2,6 +2,11 @@
 //! smaller edit distance wins, then a word-prefix relation, then the
 //! lexicographically smaller candidate. Unrelated names are never offered.
 
+// The frozen lib.rs (ADR 0310) declares only this module as public, and only
+// this crate depends on `unicode-normalization` in the lockfile (ADR 0385).
+#[path = "normalization.rs"]
+pub mod normalization;
+
 /// Optimal string alignment distance over Unicode scalar values, so a
 /// transposition such as `lenght` -> `length` costs one edit.
 pub fn edit_distance(a: &str, b: &str) -> usize {

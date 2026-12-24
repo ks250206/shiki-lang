@@ -6,6 +6,7 @@
 #define SHIKI_HOST_PROCESS
 #define SHIKI_TLS
 #include <time.h>
+#include <poll.h>
 #include <unistd.h>
 #include "../c/shiki_rt.h"
 #include "../c/memory.c"
@@ -19,12 +20,18 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/maps.c"
 
 static int host_exit = -1;
-U shiki_rt_poll(Context *ctx) { return ctx->cancel && *ctx->cancel; }
+// As in production, a cancellation is reported once.
+U shiki_rt_poll(Context *ctx) {
+    if (!ctx->cancel || !*ctx->cancel) return 0;
+    *(U *)ctx->cancel = 0;
+    return 1;
+}
 U shiki_rt_trap(Context *ctx, const Trap *trap) {
     (void)ctx; (void)trap;
     abort();
 }
 #include "../c/host_policy.c"
+#include "../c/jobs.c"
 #include "../c/host_resources.c"
 #include "../c/host_files.c"
 #include "../c/host_process.c"
@@ -196,7 +203,8 @@ static void files(void) {
     assert(metadata.u.len == 3 && metadata.owner->layout == PAYLOAD_INLINE);
     set(0, TEXT, ".");
     Slot names = ok("Fs.list", 1);
-    assert(names.u.len == 2 && is_text(array_item(names, 0), "b") && is_text(array_item(names, 1), "dir"));
+    assert(names.u.len == 3 && is_text(array_item(names, 0), "b") && is_text(array_item(names, 1), "dir") &&
+           is_text(array_item(names, 2), "jobs"));
     err("Fs.remove", 1, "cannot modify the granted root");
     set(0, TEXT, "../a");
     err("Fs.exists", 1, "expected a relative path inside the granted directory");
@@ -244,7 +252,8 @@ static void files(void) {
     }
     set(0, TEXT, ".");
     names = ok("Fs.list", 1);
-    assert(names.u.len == 2 && is_text(array_item(names, 0), "b") && is_text(array_item(names, 1), "dir"));
+    assert(names.u.len == 3 && is_text(array_item(names, 0), "b") && is_text(array_item(names, 1), "dir") &&
+           is_text(array_item(names, 2), "jobs"));
     set(0, TEXT, "b");
     bytes = ok("Fs.read_bytes", 1);
     assert(bytes.u.len == 3 && !memcmp(bytes.ptr, gap, 3));
@@ -367,6 +376,286 @@ static void processes(void) {
     assert(is_text(ok("Signal.next", 0), "terminate") && is_text(ok("Signal.next", 0), "hangup"));
 }
 
+// Fill the arguments of a start and perform it on the handle in slot 9.
+static U start(const char *directory, const char *output, const char *script, const char *path) {
+    char id[24];
+    snprintf(id, sizeof id, "%" PRIu64, (uint64_t)frame->slots[9].owner->fields[0].word);
+    const char *const args[] = {id, output, output, "/bin/sh", "-c", script, path};
+    set(0, TEXT, "");
+    release(frame, &frame->slots[0]);
+    assert(host_bytes(frame, &frame->slots[0], TEXT, "\0start", 6));
+    text_array(1, args, path ? 7 : 6);
+    set(2, TEXT, "");
+    text_array(3, NULL, 0);
+    set(4, TEXT, directory);
+    return perform("Process.spawn", 5);
+}
+static void handle(void) {
+    release(frame, &frame->slots[0]);
+    assert(host_bytes(frame, &frame->slots[0], TEXT, "\0process", 8));
+    ok("Fs.open_reader", 1);
+    keep(9);
+}
+static void started(const char *directory, const char *output, const char *script, const char *path) {
+    handle();
+    assert(!start(directory, output, script, path));
+    if (frame->slots[OUT].word) {
+        Slot e = project(frame->slots[OUT], 0);
+        fprintf(stderr, "start: %.*s\n", (int)e.u.len, (const char *)e.ptr);
+        abort();
+    }
+}
+static void refused(const char *directory, const char *output, const char *script, const char *path, const char *message) {
+    handle();
+    assert(!start(directory, output, script, path) && frame->slots[OUT].word == 1);
+    Slot e = project(frame->slots[OUT], 0);
+    if (!is_text(e, message)) {
+        fprintf(stderr, "start: %.*s, expected %s\n", (int)e.u.len, (const char *)e.ptr, message);
+        abort();
+    }
+}
+static void use(void) {
+    release(frame, &frame->slots[0]);
+    frame->slots[0] = retain(frame, frame->slots[9]);
+    number(1, 0);
+    number(2, 1);
+}
+static int exit_code(void) {
+    use();
+    Slot v = project(ok("Io.read_until", 3), 0);
+    return (int)array_item(v, 0).word;
+}
+
+static void cancel_now(int number) { (void)number; cancel = 1; }
+static void alarm_cancel(void) {
+    signal(SIGALRM, cancel_now);
+    alarm(1);
+}
+
+// The system reaps the guard on macOS, soon after it has left.
+static int gone(pid_t pid) {
+    for (int i = 0; i < 5000 && !kill(pid, 0); ++i) shiki_job_pause(1);
+    return kill(pid, 0) && errno == ESRCH;
+}
+// A guard that has left by itself. On Linux it is a child, so it stays a zombie.
+static int left(pid_t guard) {
+    for (int i = 0; i < 5000 && !job_look(guard); ++i) shiki_job_pause(1);
+    return job_look(guard) == 1 || gone(guard);
+}
+static Job *script(const char *text, int64_t timeout_ms) {
+    char sh[] = "/bin/sh", c[] = "-c", *argv[] = {sh, c, host_copy(text, strlen(text)), NULL}, *envp[] = {NULL};
+    int code = 0;
+    Job *job = shiki_job_start(argv, envp, -1, -1, -1, timeout_ms, &code);
+    assert(job && !code);
+    free(argv[2]);
+    return job;
+}
+static int job_state(Job *job) {
+    int code, state;
+    while ((state = shiki_job_poll(job, &code)) == JOB_RUNNING) shiki_job_pause(1);
+    return state;
+}
+static void job_signals(void) {
+    // How the child ended does not depend on when someone looks.
+    Job *job = script("kill -KILL $$", 50);
+    shiki_job_pause(300);
+    assert(job_state(job) == JOB_SIGNALED);
+    shiki_job_free(job);
+    job = script("exit 3", 50);
+    shiki_job_pause(300);
+    assert(job_state(job) == JOB_EXITED && job->code == 3);
+    shiki_job_free(job);
+    job = script("exec sleep 30", 50); // here the guard acts, not the parent
+    shiki_job_pause(300);
+    assert(job_state(job) == JOB_EXPIRED);
+    shiki_job_free(job);
+    // Someone else reaped the child, so its id is free. The rest of the group
+    // stands for a foreign process that now has it. The guard signals it
+    // neither at the deadline nor later, whether the child is reaped long
+    // before the deadline, before it or after it.
+    for (int i = 0; i < 3; ++i) {
+        job = script("sleep 30 & exit 0", i ? 500 : 60000);
+        pid_t group = job->pid, guard = job->guard;
+        if (i == 2) shiki_job_pause(900);
+        assert(waitpid(group, NULL, 0) == group);
+        if (i == 1) shiki_job_pause(900);
+        assert(left(guard)); // before anyone asks for the state
+        shiki_job_pause(50);
+        assert(!kill(-group, 0) && job_state(job) == JOB_SIGNALED);
+        shiki_job_free(job);
+        assert(gone(guard));
+        shiki_job_pause(50);
+        assert(!kill(-group, 0));
+        kill(-group, SIGKILL);
+    }
+    // An ignored SIGCHLD would reap every child at once.
+    signal(SIGCHLD, SIG_IGN);
+    job = script("exit 4", 60000);
+    assert(job_state(job) == JOB_EXITED && job->code == 4);
+    shiki_job_free(job);
+}
+// Every process but the guard holds the pipe, so its end shows that no child
+// is left.
+static void childless(int life[2]) {
+    char byte;
+    struct pollfd p = {.fd = life[0], .events = POLLIN};
+    close(life[1]);
+    assert(poll(&p, 1, 10000) == 1 && read(life[0], &byte, 1) == 0);
+    close(life[0]);
+}
+static void job_orphans(void) {
+    int life[2], alive[2], note[2];
+    // Kill a parent, alone or with its group, at any moment of a start.
+    for (int i = 0; i < 120; ++i) {
+        assert(!pipe(life));
+        pid_t parent = fork();
+        assert(parent >= 0);
+        if (!parent) {
+            setpgid(0, 0);
+            for (;;) script("sleep 30", 60000);
+        }
+        setpgid(parent, parent);
+        struct timespec t = {0, (long)(i / 2) * 150000};
+        nanosleep(&t, NULL);
+        assert(!kill(i & 1 ? parent : -parent, SIGKILL) && waitpid(parent, NULL, 0) == parent);
+        childless(life);
+    }
+    // The parent dies right after the fork, long before the child tells its
+    // id. The guard still waits for it.
+    assert(!pipe(life));
+    pid_t parent = fork();
+    assert(parent >= 0);
+    if (!parent) {
+        JobReady ready;
+        pid_t self = getpid();
+        if (job_pipe(alive) || job_pipe(note)) _exit(1);
+        pid_t guard = fork();
+        if (!guard) job_guard(alive[0], note[1], self, job_now() + 60000, 1024);
+        close(alive[0]);
+        close(note[1]);
+        if (read(note[0], &ready, sizeof ready) != (ssize_t)sizeof ready || ready.code) _exit(2);
+        if (fork()) _exit(0);
+        signal(SIGPIPE, SIG_IGN);
+        close(note[0]);
+        sleep(2); // much longer than the guard waits between two looks
+        self = getpid();
+        // Stay when nobody listens, so the test sees it.
+        if (setpgid(0, 0) || write(alive[1], &self, sizeof self) < 0) sleep(15);
+        sleep(15);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(parent, &status, 0) == parent && !status);
+    childless(life);
+    // It also ends what an ended child has left, if the parent dies before
+    // it looks.
+    assert(!pipe(life));
+    assert((parent = fork()) >= 0);
+    if (!parent) {
+        Job *job = script("sleep 30 & exit 0", 60000);
+        while (!job_look(job->pid)) shiki_job_pause(1);
+        shiki_job_pause(300);
+        _exit(0);
+    }
+    assert(waitpid(parent, &status, 0) == parent && !status);
+    childless(life);
+}
+static void job_rollback(void) {
+    int root = open("jobs", O_RDONLY | O_DIRECTORY), fd;
+    struct stat st;
+    assert(root >= 0 && !shiki_job_output(root, "log", &fd));
+    shiki_job_forget(root, "log", fd);
+    close(fd);
+    assert(stat("jobs/log", &st) && !shiki_job_output(root, "log", &fd));
+    // Another task rotates the new file before the start fails.
+    assert(!rename("jobs/log", "jobs/log.1"));
+    FILE *file = fopen("jobs/log", "w");
+    assert(file && fputs("new", file) >= 0 && !fclose(file));
+    shiki_job_forget(root, "log", fd);
+    assert(!stat("jobs/log", &st) && st.st_size == 3 && !stat("jobs/log.1", &st));
+    close(fd);
+    close(root);
+    assert(!remove("jobs/log") && !remove("jobs/log.1"));
+}
+
+// Child handles of std.process (ADR 0376).
+static void jobs(void) {
+    job_signals();
+    job_orphans();
+    job_rollback();
+    const char *big = "i=0; while [ $i -lt 10240 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789; i=$((i+1)); done";
+    const char *leave = "test \"$PWD\" = \"$0\" || exit 9; echo here > made; exit 5";
+    struct stat st;
+    assert(!mkdir("jobs/one", 0777) && !symlink("..", "jobs/up"));
+    started("", "jobs.log", big, NULL);
+    assert(exit_code() == 0 && exit_code() == 0);
+    assert(!stat("jobs/jobs.log", &st) && st.st_size == 1034240);
+    use();
+    assert(array_item(project(ok("Io.read", 2), 0), 0).word == 0);
+    // The argument is relative to its directory and arrives as a full path.
+    started("one", "", leave, "one");
+    assert(exit_code() == 5 && !stat("jobs/one/made", &st));
+    const char *const outside = "expected a relative path inside the permitted directory";
+    static const char *const bad[] = {"", ".", "..", "one/..", "one/../one", "one/", "/tmp", "./one", "one//x", "a\\b"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        refused(bad[i], "", leave, "one", outside);
+        refused("one", "", leave, bad[i], outside);
+        if (*bad[i]) refused("", bad[i], big, NULL, outside);
+    }
+    refused("up", "", leave, "one", "path contains a symbolic link: up");
+    refused("up/jobs", "", leave, "one", "path contains a symbolic link: up/jobs");
+    refused("one", "", leave, "up", "path contains a symbolic link: up");
+    refused("one", "", leave, "up/x", "path contains a symbolic link: up/x");
+    refused("", "up", big, NULL, "path contains a symbolic link: up");
+    refused("none", "", leave, "one", "none: No such file or directory (os error 2)");
+    refused("", "jobs.log", big, NULL, "jobs.log: File exists (os error 17)");
+    refused("one", "x.log", leave, "one", "permission denied: Process.start");
+    refused("", "", "exit 1", NULL, "permission denied: Process.start");
+    // The handle is used once, polled, stopped and released.
+    started("", "", "sleep 30 & sleep 30", NULL);
+    Resource *r;
+    assert(host_lookup((uint64_t)frame->slots[9].owner->fields[0].word, &r) == HOST_OK);
+    pid_t pid = r->job->pid, guard = r->job->guard;
+    assert(!start("", "", "sleep 30 & sleep 30", NULL) && frame->slots[OUT].word == 1);
+    assert(is_text(project(frame->slots[OUT], 0), "process handle already used"));
+    use();
+    assert(!ok("Io.read", 2).owner);
+    err("Io.flush", 1, "process handle is not a stream");
+    ok("Io.close", 1);
+    ok("Io.close", 1);
+    err("Io.read", 2, "process killed");
+    assert(gone(guard));
+    started("", "", "sleep 30 & sleep 30", NULL);
+    assert(host_lookup((uint64_t)frame->slots[9].owner->fields[0].word, &r) == HOST_OK);
+    pid = r->job->pid, guard = r->job->guard;
+    release(frame, &frame->slots[0]);
+    release(frame, &frame->slots[9]);
+    assert(kill(pid, 0) && errno == ESRCH && gone(guard));
+    // The grant's own deadline, and a cancelled wait.
+    started("", "", "sleep 31", NULL);
+    use();
+    err("Io.read_until", 3, "process deadline exceeded");
+    started("", "", "sleep 30 & sleep 30", NULL);
+    assert(host_lookup((uint64_t)frame->slots[9].owner->fields[0].word, &r) == HOST_OK);
+    pid = r->job->pid;
+    use();
+    cancel = 0;
+    alarm_cancel();
+    // The flag is used up. The operation still unwinds and answers nothing.
+    assert(perform("Io.read_until", 3) == 1 && !cancel && !frame->slots[OUT].kind);
+    assert(kill(pid, 0) && errno == ESRCH);
+    started("", "", "kill -TERM $$", NULL);
+    use();
+    err("Io.read_until", 3, "process terminated without exit code");
+    handle();
+    use();
+    err("Io.read", 2, "process not started");
+    release(frame, &frame->slots[0]);
+    release(frame, &frame->slots[9]);
+    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+    assert(!remove("jobs/jobs.log") && !remove("jobs/one/made") && !rmdir("jobs/one") && !remove("jobs/up"));
+}
+
 static const char policy[] =
     "{\"files\":{\"root\":\".\",\"allow\":[\"read\",\"create\",\"modify\"],\"temp\":\"./tmp/area\"},"
     "\"file_limit\":32,\"random\":true,\"environment\":[\"SHIKI_B\",\"SHIKI_A\",\"SHIKI_B\"],"
@@ -374,7 +663,14 @@ static const char policy[] =
     "\"receive_limit\":1024,\"processes\":[[\"/bin/sh\",\"-c\",\"yes 0123456789\"],[\"/bin/sleep\",\"5\"],"
     "[\"/bin/sh\",\"-c\",\"cat; echo x >&2 && echo ok\"],"
     "[\"/shiki/missing\"]],\"spawns\":[{\"argv\":[\"/bin/sh\",\"-c\",\"cat; echo $K >&2; exit 3\"],"
-    "\"stdin\":true,\"env\":{\"K\":\"v\"}}]}";
+    "\"stdin\":true,\"env\":{\"K\":\"v\"}}],\"starts\":["
+    "{\"argv\":[\"/bin/sh\",\"-c\",\"i=0; while [ $i -lt 10240 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789; i=$((i+1)); done\"],"
+    "\"output\":{\"within\":\"jobs\"},\"timeout_ms\":604800000},"
+    "{\"argv\":[\"/bin/sh\",\"-c\",\"test \\\"$PWD\\\" = \\\"$0\\\" || exit 9; echo here > made; exit 5\",{\"within\":\"jobs\"}],"
+    "\"cwd\":{\"within\":\"jobs\"},\"timeout_ms\":60000},"
+    "{\"argv\":[\"/bin/sh\",\"-c\",\"sleep 30 & sleep 30\"],\"timeout_ms\":3600000},"
+    "{\"argv\":[\"/bin/sh\",\"-c\",\"kill -TERM $$\"]},"
+    "{\"argv\":[\"/bin/sh\",\"-c\",\"sleep 31\"],\"timeout_ms\":100}]}";
 
 static int accepts(const char *text) {
     FILE *file = fopen("policy.json", "w");
@@ -416,7 +712,7 @@ int main(int argc, char **argv) {
     assert(argc == 2 && !chdir(argv[1]));
     assert(host_start(0, NULL));
     assert(host_argc == 0 && !host_argv);
-    frame = calloc(1, sizeof(Frame) + (OUT + 1) * sizeof(Slot));
+    frame = calloc(1, sizeof(Frame) + (OUT + 2) * sizeof(Slot));
     assert(frame);
     frame->counts = &counts;
     handles();
@@ -438,8 +734,24 @@ int main(int argc, char **argv) {
     // The host provider reads these grants. Here only their shape matters.
     assert(accepts("{\"network\":[\"127.0.0.1:1\"],\"udp\":[{\"bind\":\"127.0.0.1:0\",\"peers\":[]}],"
                    "\"sqlite\":true,\"body_limit\":null,\"databases\":{\"a\":{\"rows\":1}},\"database\":null}"));
+    host_finish();
     assert(accepts("{\"http3\":[],\"webrtc\":[],\"smtp\":[],\"serial_ports\":[\"/dev/a\"],\"event_store\":\"a.db\","
                    "\"ai\":null,\"ai_embed\":{},\"ai_rerank\":{},\"ai_stream\":{},\"ai_tools\":{\"a\":[-1.5e+3,0.5]}}"));
+    host_finish();
+    // A directory of a start grant must exist, and only a value may vary.
+    assert(!accepts(policy) && !mkdir("jobs", 0777));
+    static const char *const starts[] = {
+        "{\"starts\":{}}", "{\"starts\":[{}]}", "{\"starts\":[{\"argv\":[]}]}", "{\"starts\":[{\"argv\":[{\"within\":\"jobs\"}]}]}",
+        "{\"starts\":[{\"argv\":[\"a\"]}]}", "{\"starts\":[{\"argv\":[\"/a\"],\"cwd\":\"jobs\"}]}",
+        "{\"starts\":[{\"argv\":[\"/a\"],\"output\":[\"jobs\"]}]}", "{\"starts\":[{\"argv\":[\"/a\"],\"timeout_ms\":null}]}",
+        "{\"starts\":[{\"argv\":[\"/a\",{}]}]}", "{\"starts\":[{\"argv\":[\"/a\",{\"within\":1}]}]}",
+        "{\"starts\":[{\"argv\":[\"/a\",{\"within\":\"jobs\",\"glob\":\"*\"}]}]}",
+        "{\"starts\":[{\"argv\":[\"/a\"],\"output\":\"jobs\"}]}", "{\"starts\":[{\"argv\":[\"/a\"],\"stdin\":true}]}",
+        "{\"starts\":[{\"argv\":[\"/a\"],\"timeout_ms\":0}]}", "{\"starts\":[{\"argv\":[\"/a\"],\"timeout_ms\":604800001}]}",
+        "{\"starts\":[{\"argv\":[\"/a\"],\"cwd\":{\"within\":\"policy.json\"}}]}", "{\"timeout_ms\":600001}",
+        "{\"spawns\":[{\"argv\":[\"/a\"],\"timeout_ms\":1}]}", "{\"spawns\":[{\"argv\":[\"/a\",{\"within\":\"jobs\"}]}]}"
+    };
+    for (size_t i = 0; i < sizeof starts / sizeof *starts; ++i) assert(!accepts(starts[i]));
     host_finish();
     assert(accepts(policy));
     files();
@@ -449,9 +761,11 @@ int main(int argc, char **argv) {
     text_array(1, NULL, 0);
     set(0, TEXT, "relative");
     processes();
+    jobs();
     for (int i = 0; i <= OUT; ++i) release(frame, &frame->slots[i]);
     assert(resources.opened == resources.dropped);
     host_finish();
+    assert(!rmdir("jobs"));
     assert(!rmdir("tmp/area") && !rmdir("tmp"));
     assert(counts.alloc_count == counts.free_count);
     free(frame);
