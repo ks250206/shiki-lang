@@ -199,13 +199,18 @@ static int stream_perform(Context *ctx, Frame *f, const Site *s, const char *nam
     if (!error) {
         ProviderBuffer out = {0};
         uint32_t kind = stream_request(&io, args[0], name, args[1].word, args[2].word, data, view, &out);
-        error = stream_value(f, name, kind, &out, &v);
+        if (!io.stopped) error = stream_value(f, name, kind, &out, &v);
         shiki_provider_v1_free(&out);
     }
     release(f, &io.reply);
     free(owned);
     free(ints);
-    if (io.stopped) { release(f, &v); return 1; }
+    if (io.stopped) {
+        free(host_message);
+        host_message = NULL;
+        release(f, &v);
+        return 1;
+    }
     return (int)host_answer(ctx, f, s, v, error);
 }
 #endif

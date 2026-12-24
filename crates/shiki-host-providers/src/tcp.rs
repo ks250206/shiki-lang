@@ -441,6 +441,9 @@ fn size(args: &Args<'_>, i: usize) -> Result<usize> {
 /// closes the connection unless every byte arrived.
 fn exact(args: &Args<'_>) -> Result<Work> {
     let stream = args.resource::<Stream>(0)?;
+    if matches!(&*stream, Stream::Body(_)) {
+        return Err(FOREIGN.into());
+    }
     let count = usize::try_from(args.number(1)?)
         .ok()
         .filter(|n| *n <= TCP_EXACT)
@@ -452,6 +455,7 @@ fn exact(args: &Args<'_>) -> Result<Work> {
     let limit = policy().receive_limit();
     later(async move {
         let data = match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
                 let mut socket = stream.half()?;

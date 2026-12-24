@@ -9566,11 +9566,6 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         return emit(cx, s, at, t, Op.Intrinsic("int.bit_xor", [word, mask]))
       },
       "repeat" if cx.p.by_name.contains_key("<prelude>.string_repeated") && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_apply(cx, s, at, "string_repeated", [types.Ty.TyString, types.Ty.TyInt], vs, types.Ty.TyString),
-      "replace" if cx.p.table.fixed && cx.p.by_name.contains_key("<prelude>.string_replacen") && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => {
-        let (str, int) = (types.Ty.TyString, types.Ty.TyInt)
-        let (s, all) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MAX)))
-        return prelude_apply(cx, s, at, "string_replacen", [str, str, str, int], vs.push(all), str)
-      },
       // The conversion is idempotent. Mark the result as widened
       // without adding an instruction to the Core wire protocol.
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyNarrow("F32") => Op.Intrinsic("f64.to_f32", vs),

@@ -1269,11 +1269,9 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
             &["run", "main.shiki", "--target", "wasm", "--format=json"],
             &["build", "main.shiki", "--target", "js", "--format=json"],
         ] {
-            // Native builds run file streams (ADR 0183), and WASI runs every
-            // stream but a socket (ADR 0358).
-            if op == "Fs.create_writer" && args[3] == "native"
-                || op != "Udp.bind" && args[3] == "wasm"
-            {
+            // Native builds run file and buffer streams (ADR 0183), and WASI
+            // runs every stream but a socket (ADR 0358).
+            if op != "Udp.bind" && (args[3] == "native" || args[3] == "wasm") {
                 continue;
             }
             let output = shiki_command()
@@ -1328,10 +1326,11 @@ fn random_file_access_is_rejected_on_other_targets() {
             _ => &["js"],
         };
         for target in targets {
+            let out = if *target == "js" { "out.js" } else { "out" };
             let output = shiki_command()
                 .current_dir(dir.path())
                 .args(["build", "main.shiki", "--target", target, "--format=json"])
-                .args(["-o", "out"])
+                .args(["-o", out])
                 .output()
                 .unwrap();
             assert!(!output.status.success(), "{op} {target}");
@@ -1349,7 +1348,7 @@ fn random_file_access_is_rejected_on_other_targets() {
             };
             let message = diagnostic["message"].as_str().unwrap();
             assert!(message.contains(expected), "{op} {target}: {diagnostic}");
-            assert!(!dir.path().join("out").exists(), "{op} {target}");
+            assert!(!dir.path().join(out).exists(), "{op} {target}");
         }
     }
 }
@@ -1430,7 +1429,8 @@ fn streaming_compression_is_rejected_on_other_targets() {
             "import std.archive\nimport std.compress\nasync fn main() -> Result[Unit, String] effects {{ Console, Async, FileSystem }} {{\n  {body}\n  Ok(())\n}}\n"
         );
         for target in [&["js"][..], &["wasm"], &["wasip2"], &["wasm-gc"]] {
-            let output = build(&source, target, "out");
+            let out = if target[0] == "js" { "out.js" } else { "out" };
+            let output = build(&source, target, out);
             assert!(!output.status.success(), "{op} {target:?}");
             let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr)
                 .unwrap_or_else(|e| panic!("{op} {target:?}: {e} {output:?}"));
@@ -1443,7 +1443,7 @@ fn streaming_compression_is_rejected_on_other_targets() {
             };
             let message = diagnostic["message"].as_str().unwrap();
             assert!(message.contains(expected), "{op} {target:?}: {diagnostic}");
-            assert!(!dir.path().join("out").exists(), "{op} {target:?}");
+            assert!(!dir.path().join(out).exists(), "{op} {target:?}");
         }
     }
     let buffered = "import std.archive\nfn main() effects { Console } {\n  println(archive.to_tar([]).map(fn(b: Array[Int]) { b.len() }))\n}\n";

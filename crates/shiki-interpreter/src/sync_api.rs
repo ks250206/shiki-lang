@@ -107,9 +107,17 @@ impl Prelude {
 
     pub fn prepare(&mut self, source: &str) -> String {
         self.declare(source);
-        if !["Channel", "Watch", "Broadcast", "Sys", "Tcp", "Fs", "Compress"]
-            .iter()
-            .any(|s| source.contains(s))
+        if ![
+            "Channel",
+            "Watch",
+            "Broadcast",
+            "Sys",
+            "Tcp",
+            "Fs",
+            "Compress",
+        ]
+        .iter()
+        .any(|s| source.contains(s))
         {
             return source.into();
         }
