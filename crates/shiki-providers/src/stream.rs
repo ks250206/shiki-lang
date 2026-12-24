@@ -17,6 +17,9 @@ use std::io::{BufRead, ErrorKind, Read, Write};
 pub const CHUNK: usize = 64 * 1024;
 /// Encoded bytes collected before they are passed on.
 const SPILL: usize = 16 * 1024;
+/// Encoded bytes that may arrive without any decoded byte, such as empty gzip
+/// members or blocks. A zstd decoder may also hold back its window.
+const IDLE: u64 = 1024 * 1024;
 /// The largest zstd block, and the piece this encoder compresses at once.
 pub const BLOCK: usize = 128 * 1024;
 
@@ -26,6 +29,7 @@ pub const UNAVAILABLE: &str = "operation unavailable on a wrapped stream";
 pub const INVALID: &str = "invalid compressed data";
 pub const EXCEEDED: &str = "decompressed data exceeds limit";
 pub const TRAILING: &str = "trailing compressed data";
+pub const CONTENTLESS: &str = "too much compressed data without content";
 pub const UNFINISHED: &str = "compressed stream closed before finish";
 const STALE: &str = "archive entry is no longer current";
 const TRUNCATED: &str = "truncated tar entry payload";
@@ -97,7 +101,7 @@ impl Stream {
                     offset,
                     size: packed,
                 },
-                decoder: (method == 8).then(|| Decoder::inflate(false, size.max(1) as u64)),
+                decoder: (method == 8).then(|| Decoder::inflate(false, size as u64)),
                 crc: Crc::new(),
                 expected: crc as u32,
                 size: size as u64,
@@ -121,6 +125,7 @@ impl Stream {
             source,
             data: Vec::new(),
             start: 0,
+            piece: CHUNK,
             state: State::Open,
         }))
     }
@@ -146,7 +151,15 @@ pub struct Reader {
     // Decoded bytes that no operation has taken yet, from `start` on.
     data: Vec<u8>,
     start: usize,
+    // The largest `Fs.read_at`, which the policy bounds and does not shorten.
+    piece: usize,
     state: State,
+}
+
+enum Take {
+    Some(usize),
+    Until(u8, usize),
+    Line,
 }
 
 enum Source {
@@ -163,11 +176,10 @@ impl Reader {
             self.end(State::Closed);
             return Ok(Reply::Unit);
         }
-        match self.state {
-            State::Closed => return Err(CLOSED.into()),
-            State::End => return Ok(Reply::None),
-            State::Open => {}
+        if matches!(self.state, State::Closed) {
+            return Err(CLOSED.into());
         }
+        self.piece = r.chunk.clamp(1, CHUNK);
         if let Source::Archive(archive) = &mut self.source {
             return match archive.call(r, io) {
                 Ok(reply) => Ok(reply),
@@ -179,14 +191,15 @@ impl Reader {
                 }
             };
         }
-        let result = match r.name {
-            // An argument outside its range leaves the stream open.
+        // Only a read has an end of the stream as its result. An argument
+        // outside its range leaves the stream open.
+        let take = match r.name {
             "Io.read" => {
                 let size = usize::try_from(r.a)
                     .ok()
                     .filter(|n| *n >= 1)
                     .ok_or("expected a positive read size")?;
-                self.read(size.min(r.chunk), io)
+                Take::Some(size.min(r.chunk))
             }
             "Io.read_until" => {
                 let delimiter =
@@ -195,10 +208,18 @@ impl Reader {
                     .ok()
                     .filter(|n| (1..=r.chunk).contains(n))
                     .ok_or_else(|| format!("expected a read size of 1..{}", r.chunk))?;
-                self.read_until(delimiter, limit, io)
+                Take::Until(delimiter, limit)
             }
-            "Io.read_line" => self.read_line(r.line, io),
+            "Io.read_line" => Take::Line,
             _ => return Err(UNAVAILABLE.into()),
+        };
+        if matches!(self.state, State::End) {
+            return Ok(Reply::None);
+        }
+        let result = match take {
+            Take::Some(size) => self.read(size, io),
+            Take::Until(delimiter, limit) => self.read_until(delimiter, limit, io),
+            Take::Line => self.read_line(r.line, io),
         };
         match &result {
             Ok(Reply::None) => self.end(State::End),
@@ -221,11 +242,12 @@ impl Reader {
         if self.start == self.data.len() {
             self.data.clear();
             self.start = 0;
+            let piece = self.piece;
             match &mut self.source {
                 Source::Codec(decoder) => decoder.step(&mut || io.read(CHUNK), &mut self.data)?,
-                Source::Zip(entry) => entry.step(io, &mut self.data)?,
+                Source::Zip(entry) => entry.step(io, piece, &mut self.data)?,
                 Source::Range(range) => {
-                    if let Some(data) = range.next(io, "unexpected end of file")? {
+                    if let Some(data) = range.next(io, piece, "unexpected end of file")? {
                         self.data = data;
                     }
                 }
@@ -312,6 +334,10 @@ struct Feed {
     data: Vec<u8>,
     start: usize,
     eof: bool,
+    /// Bytes that arrived since the last decoded one, and how many more than
+    /// [`IDLE`] may do so.
+    idle: u64,
+    held: u64,
 }
 
 type Pull<'a> = dyn FnMut() -> Result<Option<Vec<u8>>> + 'a;
@@ -322,7 +348,12 @@ impl Feed {
     }
     /// Append one more piece or record the end of the input.
     fn pull(&mut self, input: &mut Pull) -> Result<()> {
-        match input()? {
+        let piece = input()?;
+        self.idle += piece.as_ref().map_or(0, Vec::len) as u64;
+        if self.idle > IDLE + self.held {
+            return Err(CONTENTLESS.into());
+        }
+        match piece {
             None => self.eof = true,
             Some(data) if self.start == self.data.len() => {
                 self.data = data;
@@ -369,7 +400,17 @@ enum Decode {
     Gzip(Box<MultiGzDecoder<Feed>>),
     /// The flag records that the end marker was read.
     Inflate(Decompress, Feed, bool),
-    Zstd(Box<ruzstd::decoding::FrameDecoder>, Feed, bool),
+    Zstd(Box<Zstd>),
+}
+
+#[derive(Default)]
+struct Zstd {
+    decoder: ruzstd::decoding::FrameDecoder,
+    feed: Feed,
+    started: bool,
+    /// The size that the header of the frame declares, if any.
+    content: Option<u64>,
+    total: u64,
 }
 
 impl Decoder {
@@ -378,7 +419,7 @@ impl Decoder {
             "gzip" => Decode::Gzip(Box::new(MultiGzDecoder::new(Feed::default()))),
             "zlib" => return Some(Self::inflate(true, limit)),
             "deflate" => return Some(Self::inflate(false, limit)),
-            "zstd" => Decode::Zstd(Box::default(), Feed::default(), false),
+            "zstd" => Decode::Zstd(Box::default()),
             _ => return None,
         };
         Some(Self {
@@ -401,6 +442,7 @@ impl Decoder {
         // One byte more than allowed tells an exact fit from an excess.
         let room = usize::try_from(left).map_or(CHUNK, |n| n.saturating_add(1).min(CHUNK));
         out.resize(room, 0);
+        self.codec.feed().idle = 0;
         let result = self.codec.decode(input, out);
         out.truncate(*result.as_ref().unwrap_or(&0));
         result?;
@@ -416,6 +458,14 @@ impl Decoder {
 }
 
 impl Decode {
+    fn feed(&mut self) -> &mut Feed {
+        match self {
+            Self::Gzip(decoder) => decoder.get_mut(),
+            Self::Inflate(_, feed, _) => feed,
+            Self::Zstd(zstd) => &mut zstd.feed,
+        }
+    }
+
     /// The next decoded bytes. Zero means the verified end.
     fn decode(&mut self, input: &mut Pull, out: &mut [u8]) -> Result<usize> {
         match self {
@@ -451,48 +501,68 @@ impl Decode {
                     feed.pull(input)?;
                 }
             },
-            Self::Zstd(decoder, feed, started) => {
-                if !*started {
-                    need(feed, input, 5)?;
-                    if feed.rest().len() >= 5 {
-                        need(feed, input, frame_header(feed.rest()[4]))?;
-                    }
-                    decoder.init(&mut *feed).map_err(|_| INVALID)?;
-                    *started = true;
-                }
-                loop {
-                    if decoder.can_collect() > 0 {
-                        return decoder.read(out).map_err(|_| INVALID.into());
-                    }
-                    if decoder.is_finished() {
-                        let expected = decoder.get_checksum_from_data();
-                        if expected.is_some() && expected != decoder.get_calculated_checksum() {
-                            return Err(INVALID.into());
-                        }
-                        need(feed, input, 1)?;
-                        if !feed.rest().is_empty() {
-                            return Err(TRAILING.into());
-                        }
-                        return Ok(0);
-                    }
-                    // The frame decoder cannot resume inside a block.
-                    need(feed, input, 3)?;
-                    let &[a, b, c, ..] = feed.rest() else {
-                        return Err(INVALID.into());
-                    };
-                    let header = u32::from_le_bytes([a, b, c, 0]);
-                    let body = if header >> 1 & 3 == 1 { 1 } else { header >> 3 };
-                    // A checksum of 4 bytes may follow the last block.
-                    let checksum = if header & 1 == 1 { 4 } else { 0 };
-                    need(feed, input, 3 + body as usize + checksum)?;
-                    decoder
-                        .decode_blocks(
-                            &mut *feed,
-                            ruzstd::decoding::BlockDecodingStrategy::UptoBlocks(1),
-                        )
-                        .map_err(|_| INVALID)?;
-                }
+            Self::Zstd(zstd) => zstd.decode(input, out),
+        }
+    }
+}
+
+impl Zstd {
+    fn decode(&mut self, input: &mut Pull, out: &mut [u8]) -> Result<usize> {
+        let (decoder, feed) = (&mut self.decoder, &mut self.feed);
+        if !self.started {
+            need(feed, input, 5)?;
+            if feed.rest().len() >= 5 {
+                need(feed, input, frame_header(feed.rest()[4]))?;
             }
+            let (content, window) = frame_sizes(feed.rest()).ok_or(INVALID)?;
+            decoder.init(&mut *feed).map_err(|_| INVALID)?;
+            self.content = content;
+            // A block of one byte takes four, and all of the window is held.
+            feed.held = window.saturating_mul(4).min(1 << 40);
+            self.started = true;
+        }
+        loop {
+            if decoder.can_collect() > 0 {
+                let n = decoder.read(out).map_err(|_| INVALID)?;
+                self.total += n as u64;
+                if self.content.is_some_and(|size| self.total > size) {
+                    return Err(INVALID.into());
+                }
+                return Ok(n);
+            }
+            if decoder.is_finished() {
+                let expected = decoder.get_checksum_from_data();
+                if expected.is_some() && expected != decoder.get_calculated_checksum()
+                    || self.content.is_some_and(|size| self.total != size)
+                {
+                    return Err(INVALID.into());
+                }
+                need(feed, input, 1)?;
+                if !feed.rest().is_empty() {
+                    return Err(TRAILING.into());
+                }
+                return Ok(0);
+            }
+            // The frame decoder cannot resume inside a block, so all of it
+            // has to be here: up to 128 KiB.
+            need(feed, input, 3)?;
+            let &[a, b, c, ..] = feed.rest() else {
+                return Err(INVALID.into());
+            };
+            let header = u32::from_le_bytes([a, b, c, 0]);
+            let body = if header >> 1 & 3 == 1 { 1 } else { header >> 3 };
+            if body as usize > BLOCK {
+                return Err(INVALID.into());
+            }
+            // A checksum of 4 bytes may follow the last block.
+            let checksum = if header & 1 == 1 { 4 } else { 0 };
+            need(feed, input, 3 + body as usize + checksum)?;
+            decoder
+                .decode_blocks(
+                    &mut *feed,
+                    ruzstd::decoding::BlockDecodingStrategy::UptoBlocks(1),
+                )
+                .map_err(|_| INVALID)?;
         }
     }
 }
@@ -513,6 +583,27 @@ fn frame_header(descriptor: u8) -> usize {
     5 + usize::from(!single) + dictionary + content
 }
 
+/// The content size, if the header declares one, and the window of a frame.
+fn frame_sizes(header: &[u8]) -> Option<(Option<u64>, u64)> {
+    let descriptor = *header.get(4)?;
+    let header = header.get(..frame_header(descriptor))?;
+    let single = descriptor & 32 != 0;
+    let bytes = [usize::from(single), 2, 4, 8][usize::from(descriptor >> 6)];
+    let content = (bytes > 0).then(|| {
+        let field = header[header.len() - bytes..].iter().rev();
+        let size = field.fold(0, |n: u64, byte| n << 8 | u64::from(*byte));
+        size + if bytes == 2 { 256 } else { 0 }
+    });
+    let window = match content {
+        Some(size) if single => size,
+        _ => {
+            let base = 1 << (10 + (header[5] >> 3));
+            base + base / 8 * u64::from(header[5] & 7)
+        }
+    };
+    Some((content, window))
+}
+
 /// A part of a file. It has a position of its own, so several ranges of one
 /// FileReader can be read in turns.
 struct Range {
@@ -521,11 +612,16 @@ struct Range {
 }
 
 impl Range {
-    fn next(&mut self, io: &mut dyn Inner, truncated: &str) -> Result<Option<Vec<u8>>> {
+    fn next(
+        &mut self,
+        io: &mut dyn Inner,
+        piece: usize,
+        truncated: &str,
+    ) -> Result<Option<Vec<u8>>> {
         if self.size <= 0 {
             return Ok(None);
         }
-        let data = io.read_at(self.offset, self.size.min(CHUNK as i64) as usize)?;
+        let data = io.read_at(self.offset, self.size.min(piece as i64) as usize)?;
         if data.is_empty() {
             return Err(truncated.into());
         }
@@ -546,9 +642,9 @@ struct ZipEntry {
 }
 
 impl ZipEntry {
-    fn step(&mut self, io: &mut dyn Inner, out: &mut Vec<u8>) -> Result<()> {
+    fn step(&mut self, io: &mut dyn Inner, piece: usize, out: &mut Vec<u8>) -> Result<()> {
         let range = &mut self.range;
-        let mut input = || range.next(io, "truncated zip entry payload");
+        let mut input = || range.next(io, piece, "truncated zip entry payload");
         match &mut self.decoder {
             Some(decoder) => decoder.step(&mut input, out)?,
             None => *out = input()?.unwrap_or_default(),
@@ -561,6 +657,11 @@ impl ZipEntry {
             }
             if self.crc.sum() != self.expected {
                 return Err("zip entry CRC-32 mismatch".into());
+            }
+            // The compressed data has to fill its part of the file.
+            let rest = self.decoder.as_mut().map(|d| d.codec.feed().rest().len());
+            if self.range.size > 0 || rest.is_some_and(|n| n > 0) {
+                return Err(TRAILING.into());
             }
         }
         Ok(())
@@ -712,7 +813,8 @@ impl Writer {
             Sink::Entry(generation) => {
                 return match r.name {
                     "Io.write" => io.write_window(*generation, r.data),
-                    "Io.flush" => io.flush(),
+                    // An empty write tells whether the entry is current.
+                    "Io.flush" => io.write_window(*generation, &[]).and_then(|()| io.flush()),
                     _ => Err(UNAVAILABLE.into()),
                 }
                 .map(|()| Reply::Unit);
@@ -1006,6 +1108,16 @@ impl ArchiveWriter {
         emit(data, io)
     }
 
+    /// Pass on everything written to the current entry.
+    fn flush(&mut self, io: &mut dyn Inner) -> Result<()> {
+        if let Some(OpenEntry::Deflate(encoder, ..)) = &mut self.entry {
+            encoder.flush().map_err(|_| "compression failed")?;
+            let mut data = std::mem::take(encoder.get_mut());
+            self.put(&mut data, io)?;
+        }
+        io.flush()
+    }
+
     /// An error with `true` leaves the stream open.
     fn call(
         &mut self,
@@ -1022,7 +1134,7 @@ impl ArchiveWriter {
                 self.write(r.data, io)?;
                 return Ok(Reply::Unit);
             }
-            "Io.flush" => return io.flush().map(|()| Reply::Unit).map_err(fatal),
+            "Io.flush" => return self.flush(io).map(|()| Reply::Unit).map_err(fatal),
             "Compress.write_frame" => {}
             _ => return keep(UNAVAILABLE),
         }

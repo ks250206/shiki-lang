@@ -54,8 +54,9 @@ pub async fn tar_reader[R: Reader](r: R, limits: StreamLimits) -> Result[TarRead
 // The archive inside gzip data. Its end also verifies the end of the gzip data.
 pub async fn tar_gz_reader[R: Reader](r: R, limits: StreamLimits) -> Result[TarReader[R], String] effects { Async } {
   check_limits(limits)?
-  // Headers and padding, as in `from_tar_gz`, and the zeros after the end.
-  let raw = limits.max_total_bytes + limits.max_entries * 2560 + 65536
+  // An entry needs a header, a PAX header with up to 4 KiB of path in whole
+  // blocks, and padding: less than 6 KiB. The rest is for the end marker.
+  let raw = limits.max_total_bytes + limits.max_entries * 6144 + 65536
   let unpacked = await Compress.open_reader(r, "gzip", [raw])?
   let stream = await Compress.open_reader(unpacked, "archive", [])?
   Ok(TarReader { stream: stream, limits: limits, drain: true })
@@ -372,14 +373,20 @@ pub struct ZipEntry {
   offset: Int,
   packed: Int,
   method: Int,
+  flags: Int,
   crc: Int,
 }
 
 pub struct ZipReader {
   pub entries: Array[ZipEntry],
   file: FileReader,
+  // The offsets of all records in ascending order, and of the directory.
+  starts: Array[Int],
   end: Int,
 }
+
+// Traditional, strong or header encryption: bits 0, 6 and 13.
+fn zip_encrypted(flags: Int) -> Bool { (flags & 8257) != 0 }
 
 // The bytes of a part of the file, which has to be complete.
 async fn read_part[R: Reader](r: R, n: Int, message: String) -> Result[Array[Int], String] effects { Async } {
@@ -423,6 +430,10 @@ pub async fn zip_reader(file: FileReader, limits: StreamLimits) -> Result[ZipRea
   let total_entries = read_u16_le(tail, at + 10)
   let cd_size = read_u32_le(tail, at + 12)
   let cd_offset = read_u32_le(tail, at + 16)
+  // These values say that the real ones are in a ZIP64 record.
+  if [4, 6, 8, 10].iter().any(fn(i: Int) { read_u16_le(tail, at + i) == 65535 }) || cd_size == 4294967295 || cd_offset == 4294967295 {
+    return Err("ZIP64 archives are unsupported")
+  }
   if read_u32_le(tail, at + 4) != 0 || read_u16_le(tail, at + 8) != total_entries {
     return Err("multi-disk zip archives are unsupported")
   }
@@ -435,6 +446,7 @@ pub async fn zip_reader(file: FileReader, limits: StreamLimits) -> Result[ZipRea
 
   let directory = await Compress.open_reader(file, "range", [cd_offset, cd_size])?
   let mut entries: Deque[ZipEntry] = Deque.new()
+  let mut records: Deque[(Int, Int)] = Deque.new()
   let mut total = 0
   for _ in 0..<total_entries {
     let cd = await read_part(directory, 46, "truncated zip central directory header")?
@@ -444,16 +456,23 @@ pub async fn zip_reader(file: FileReader, limits: StreamLimits) -> Result[ZipRea
     let packed = read_u32_le(cd, 20)
     let size = read_u32_le(cd, 24)
     let offset = read_u32_le(cd, 42)
-    if (cd[8] & 1) != 0 {
+    let flags = read_u16_le(cd, 8)
+    if zip_encrypted(flags) {
       return Err("encrypted zip entries are unsupported")
     }
-    if packed == 4294967295 || size == 4294967295 || offset == 4294967295 {
+    let disk = read_u16_le(cd, 34)
+    if packed == 4294967295 || size == 4294967295 || offset == 4294967295 || disk == 65535 {
       return Err("ZIP64 entries are unsupported")
+    }
+    if disk != 0 {
+      return Err("multi-disk zip archives are unsupported")
     }
     let name_len = read_u16_le(cd, 28)
     let rest_len = read_u16_le(cd, 30) + read_u16_le(cd, 32)
     let rest = await read_part(directory, name_len + rest_len, "truncated zip central directory entry")?
     let name = bytes.from_utf8(rest.slice(0, name_len).ok_or("invalid zip entry name")?)?
+    // At least these bytes belong to the entry. `zip_open` knows the rest.
+    records = records.push_back((offset, offset + 30 + name_len + packed))
     if name.ends_with("/") {
       validate_dir_path(name, 4096)?
       if size != 0 {
@@ -480,13 +499,52 @@ pub async fn zip_reader(file: FileReader, limits: StreamLimits) -> Result[ZipRea
     }
     let mode = if (unix_mode & 511) != 0 { unix_mode & 511 } else { 420 }
     let mtime = dos_to_unix_datetime(read_u16_le(cd, 12), read_u16_le(cd, 14))
-    entries = entries.push_back(ZipEntry { name: name, size: size, mode: mode, mtime: mtime, offset: offset, packed: packed, method: read_u16_le(cd, 10), crc: read_u32_le(cd, 16) })
+    entries = entries.push_back(ZipEntry { name: name, size: size, mode: mode, mtime: mtime, offset: offset, packed: packed, method: read_u16_le(cd, 10), flags: flags, crc: read_u32_le(cd, 16) })
   }
-  Ok(ZipReader { entries: entries.iter().collect(), file: file, end: cd_offset })
+  // Two entries with the same data would multiply what a small file unpacks to.
+  let mut starts: Deque[Int] = Deque.new()
+  let mut end = 0
+  for record in records.iter().collect().sort_by_key(fn(r: (Int, Int)) { r.0 }) {
+    if record.0 < end {
+      return Err("zip entries overlap")
+    }
+    end = record.1
+    starts = starts.push_back(record.0)
+  }
+  Ok(ZipReader { entries: entries.iter().collect(), file: file, starts: starts.push_back(cd_offset).iter().collect(), end: cd_offset })
+}
+
+// Where the record after the one at `offset` starts.
+fn zip_next(z: ZipReader, offset: Int) -> Int {
+  let mut low = 0
+  let mut high = z.starts.len() - 1
+  while low < high {
+    let mid = (low + high) / 2
+    if z.starts[mid] > offset { high = mid } else { low = mid + 1 }
+  }
+  z.starts[low]
+}
+
+// The length of the data descriptor at `at`, whose signature is optional. It
+// has to repeat what the directory says.
+async fn zip_descriptor(z: ZipReader, e: ZipEntry, at: Int) -> Result[Int, String] effects { Async, FileSystem } {
+  let n = (z.end - at).min(16)
+  if n >= 12 {
+    let found = await read_part(await Compress.open_reader(z.file, "range", [at, n])?, n, "zip data descriptor mismatch")?
+    let expected = Some(push_u32_le(push_u32_le(push_u32_le([], e.crc), e.packed), e.size))
+    if n == 16 && found.slice(0, 4) == Some([80, 75, 7, 8]) && found.slice(4, 16) == expected {
+      return Ok(16)
+    }
+    if found.slice(0, 12) == expected {
+      return Ok(12)
+    }
+  }
+  Err("zip data descriptor mismatch")
 }
 
 // A reader of one entry. Several can be open at the same time and need no
-// order. Its last read fails if the size or CRC-32 is wrong.
+// order. Its last read fails if the size or CRC-32 is wrong, or if the
+// compressed data ends early.
 pub async fn zip_open(z: ZipReader, e: ZipEntry) -> Result[FileReader, String] effects { Async, FileSystem } {
   if e.offset + 30 > z.end {
     return Err("truncated zip local file header")
@@ -496,6 +554,10 @@ pub async fn zip_open(z: ZipReader, e: ZipEntry) -> Result[FileReader, String] e
   if lh[0] != 80 || lh[1] != 75 || lh[2] != 3 || lh[3] != 4 {
     return Err("invalid zip local file header signature")
   }
+  let flags = read_u16_le(lh, 6)
+  if zip_encrypted(flags) {
+    return Err("encrypted zip entries are unsupported")
+  }
   let name_len = read_u16_le(lh, 26)
   let name = await read_part(header, name_len, "truncated zip local file header name")?
   if name != bytes.utf8(e.name)? {
@@ -504,12 +566,24 @@ pub async fn zip_open(z: ZipReader, e: ZipEntry) -> Result[FileReader, String] e
   if read_u16_le(lh, 8) != e.method {
     return Err("zip local/central compression method mismatch")
   }
-  if (lh[6] & 8) == 0 && (read_u32_le(lh, 14) != e.crc || read_u32_le(lh, 18) != e.packed || read_u32_le(lh, 22) != e.size) {
+  // Bit 3 is the data descriptor and bit 5 compressed patched data.
+  if ((flags ^ e.flags) & 40) != 0 {
+    return Err("zip local/central flag mismatch")
+  }
+  if (flags & 32) != 0 {
+    return Err("patched zip entries are unsupported")
+  }
+  if (flags & 8) == 0 && (read_u32_le(lh, 14) != e.crc || read_u32_le(lh, 18) != e.packed || read_u32_le(lh, 22) != e.size) {
     return Err("zip local/central header metadata mismatch")
   }
   let start = e.offset + 30 + name_len + read_u16_le(lh, 28)
-  if start + e.packed > z.end {
+  let end = start + e.packed
+  if end > z.end {
     return Err("truncated zip entry payload")
+  }
+  let tail = if (flags & 8) != 0 { await zip_descriptor(z, e, end)? } else { 0 }
+  if end + tail > zip_next(z, e.offset) {
+    return Err("zip entries overlap")
   }
   if e.method == 0 && e.packed != e.size {
     return Err("stored zip entry size mismatch")

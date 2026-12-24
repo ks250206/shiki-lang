@@ -3,34 +3,30 @@ use super::*;
 
 const LOCAL: &str = include_str!("../fixtures/host/streaming.shiki");
 
-/// More than 16 MiB, every format, damaged input and unsafe paths. The
-/// interpreter prints the same text (`streaming_compression.rs`).
-#[test]
-fn streams_print_what_the_interpreter_prints() {
-    let case = Case::new(LOCAL, &json!({}));
-    for (limit, expected) in [
-        (None, Some(include_str!("../fixtures/host/streaming.out"))),
-        // Every piece and line follows the limit of one file operation.
-        (Some(5000), None),
-    ] {
-        let mut policy = json!({"files": {"root": "files", "allow": ["read", "create", "modify"]}});
-        if let Some(limit) = limit {
-            policy["file_limit"] = limit.into();
+/// Runs `source` with each limit in the same directory, first in the
+/// interpreter and then as a native program that has to release everything.
+fn compare(source: &str, limits: &[Option<i64>], expected: &str) {
+    let case = Case::new(source, &json!({}));
+    let runs = |run: &mut dyn FnMut(usize)| {
+        let _ = fs::remove_dir_all(case.path("files"));
+        fs::create_dir(case.path("files")).unwrap();
+        for (i, limit) in limits.iter().enumerate() {
+            let mut policy =
+                json!({"files": {"root": "files", "allow": ["read", "create", "modify"]}});
+            if let Some(limit) = limit {
+                policy["file_limit"] = (*limit).into();
+            }
+            fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+            run(i);
         }
-        fs::write(case.path("policy.json"), policy.to_string()).unwrap();
-        let reset = || {
-            let _ = fs::remove_dir_all(case.path("files"));
-            fs::create_dir(case.path("files")).unwrap();
-        };
-        reset();
-        let wanted = text(&case.interpreter(&[]).stdout);
-        if let Some(expected) = expected {
-            assert_eq!(wanted, expected);
-        }
-        case.build("app", None);
-        reset();
+    };
+    let mut wanted = vec![];
+    runs(&mut |_| wanted.push(text(&case.interpreter(&[]).stdout)));
+    assert_eq!(wanted[0], expected);
+    case.build("app", None);
+    runs(&mut |i| {
         let o = finish(spawn(case.native("app", 1, &[])));
-        assert_eq!(text(&o.stdout), wanted, "{o:?}");
+        assert_eq!(text(&o.stdout), wanted[i], "{o:?}");
         assert!(o.status.success(), "{o:?}");
         let stderr = text(&o.stderr);
         for (made, gone) in [
@@ -40,7 +36,40 @@ fn streams_print_what_the_interpreter_prints() {
             assert!(count(&stderr, made).is_some_and(|n| n > 0), "{stderr}");
             assert_eq!(count(&stderr, made), count(&stderr, gone), "{stderr}");
         }
-    }
+    });
+}
+
+/// More than 16 MiB, every format, damaged input and unsafe paths. The
+/// interpreter prints the same text (`streaming_compression.rs`).
+#[test]
+fn streams_print_what_the_interpreter_prints() {
+    let expected = include_str!("../fixtures/host/streaming.out");
+    compare(LOCAL, &[None], expected);
+}
+
+/// Every piece and line follows the limit of one file operation.
+#[test]
+fn a_small_file_limit_gives_the_same_results() {
+    let source = include_str!("../fixtures/host/streaming_hostile.shiki");
+    let expected = include_str!("../fixtures/host/streaming_hostile.out");
+    compare(source, &[None, Some(4096)], expected);
+}
+
+/// The same limit, with lines and buffers that exceed it.
+#[test]
+fn errors_of_a_small_file_limit_agree() {
+    let case = Case::new(LOCAL, &json!({}));
+    let policy = json!({"file_limit": 5000,
+        "files": {"root": "files", "allow": ["read", "create", "modify"]}});
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    fs::create_dir(case.path("files")).unwrap();
+    let wanted = text(&case.interpreter(&[]).stdout);
+    case.build("app", None);
+    fs::remove_dir_all(case.path("files")).unwrap();
+    fs::create_dir(case.path("files")).unwrap();
+    let o = finish(spawn(case.native("app", 1, &[])));
+    assert_eq!(text(&o.stdout), wanted, "{o:?}");
+    assert!(o.status.success(), "{o:?}");
 }
 
 #[test]

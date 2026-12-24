@@ -197,6 +197,7 @@ async fn main() effects { Async, FileSystem, Console } {
 - **Call `finish` when all data is written.** A writer that was dropped, cancelled or closed before it leaves an incomplete stream, which every reader rejects. `Io.close` reports `Err("compressed stream closed before finish")`.
 - **Only a read that returns `None` proves that the data is complete.** Truncated or corrupt input returns the valid bytes before it, then `Err("invalid compressed data")`. Do not commit a result before the end.
 - Data beyond the limit is `Err("decompressed data exceeds limit")` after the bytes up to it.
+- Input that yields nothing for 1 MiB, such as endless empty gzip members, is `Err("too much compressed data without content")`.
 - Concatenated gzip members are one stream. gzip and zstd reject other bytes after the end, while zlib and deflate ignore them, as the buffered functions do.
 - gzip and zstd look for more data after the end. On a socket that stays open, stop after the last expected line and close the reader.
 - `Io.flush` makes the written bytes readable on the other side, except with zstd, whose decoder holds back up to 128 KiB until the end.
@@ -208,16 +209,20 @@ async fn main() effects { Async, FileSystem, Console } {
 
 ```shiki title="unpack.shiki"
 import std.archive
+import std.fs
 import std.io
+import std.path
 
-async fn unpack(path: String, dir: String) -> Result[Int, String] effects { Async, FileSystem } {
-  let file = await Fs.open_reader(path)?
+async fn unpack(source: String, dir: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(source)?
   defer { let _ = await Io.close(file) }
   let limits = archive.StreamLimits { max_entries: 100, max_entry_bytes: 64 * 1024 * 1024, max_total_bytes: 256 * 1024 * 1024 }
   let t = await archive.tar_gz_reader(file, limits)?
   let mut n = 0
   while let Some(e) = await archive.tar_next(t)? {
-    let out = await Fs.create_writer(dir + "/" + e.name.replace("/", "_"))?
+    let target = path.join(dir, e.name)
+    await fs.create_dir_all(path.parent(target).unwrap_or(dir))?
+    let out = await Fs.create_writer(target)?
     await io.copy(e.reader, out, e.size.max(1))?
     await Io.close(out)?
     n += 1
@@ -243,5 +248,19 @@ async fn main() effects { Async, FileSystem, Console } {
 - An archive without its end, for example from a writer that was never finished, is an error.
 - `zip_reader` needs a `FileReader`, because the list of entries is at the end of the file. It does not change the position of the reader.
 - ZIP64, encryption, links and other special files are not supported.
+- `zip_reader` is stricter than `from_zip`: entries that share bytes, a wrong data descriptor and bytes after the end of the compressed data are errors.
+- An archive can contain one name twice. The readers return both entries in order. In the program above, `Fs.create_writer` refuses the second one.
 
-Streaming works in the interpreter and in Native Core (`--target native --pipeline core`), and in builds that bundle the interpreter (`--pipeline legacy`, or `auto` as its fallback) for programs that use files. WebAssembly, JavaScript and browser builds report `SHK-B001`. The buffered functions of both modules work there as before. [ADR 0382](https://github.com/ks250206/shiki-lang/blob/main/specification/0382-streaming-compress-and-archive.md) explains the design.
+The streaming functions work on fewer targets than the buffered ones:
+
+| Target | Streaming | Buffered |
+| --- | --- | --- |
+| Interpreter | yes | yes |
+| Native Core (`--target native --pipeline core`) on Linux and macOS | yes | yes |
+| Native Core on Windows | only reading files; a program that writes files reports `SHK-B001` | yes |
+| Native builds that bundle the interpreter (`--pipeline legacy`, or `auto` as its fallback) | in programs that use files | yes |
+| `wasm`, `wasip2` | `SHK-B001` | yes |
+| `js` | `SHK-B001` | tar without compression |
+| `wasm-gc`, `component`, `browser` | `SHK-B001` | no |
+
+[ADR 0382](https://github.com/ks250206/shiki-lang/blob/main/specification/0382-streaming-compress-and-archive.md) explains the design.

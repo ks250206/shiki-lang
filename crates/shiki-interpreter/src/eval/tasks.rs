@@ -388,7 +388,8 @@ impl Vm<'_> {
                         return Err(error);
                     }
                     crate::host::outcome(response, t.span)?
-                } else if callee.text.starts_with("Io.") || crate::host::wraps(&args) {
+                } else if callee.text.starts_with("Io.") || crate::host::wraps(&callee.text, &args)
+                {
                     let result = self.host_operation(&callee.text, &args);
                     crate::host::outcome(result, t.span)?
                 } else {
@@ -410,7 +411,7 @@ impl Vm<'_> {
     /// An operation on a stream. The wrapped stream of ADR 0382 performs the
     /// operations on its own stream through this function too.
     fn host_operation(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
-        if crate::sync_api::stream_operation(name) || crate::host::wraps(args) {
+        if crate::sync_api::stream_operation(name) || crate::host::wraps(name, args) {
             let policy = self.policy;
             return policy.wrapped_stream(name, args, &mut |name, args| {
                 self.host_operation(name, args)

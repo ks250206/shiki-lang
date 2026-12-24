@@ -21,9 +21,11 @@ fn wrapped(args: &[Value]) -> Option<&Wrapped> {
     }
 }
 
-/// Whether the first argument is a wrapped stream.
-pub(crate) fn wraps(args: &[Value]) -> bool {
-    wrapped(args).is_some()
+/// Whether `name` is an operation on a stream and its stream is a wrapped one.
+/// Other operations, such as `Mutex.new`, only carry the handle.
+pub(crate) fn wraps(name: &str, args: &[Value]) -> bool {
+    let module = name.split_once('.').map(|(module, _)| module);
+    matches!(module, Some("Io" | "Fs" | "Tcp" | "Compress")) && wrapped(args).is_some()
 }
 
 /// Performs an operation on the handle inside a wrapped stream.

@@ -46,6 +46,23 @@ fn every_format_agrees_with_the_buffered_functions() {
     assert_eq!(run(dir.path(), json!({}), FIXTURE), EXPECTED);
 }
 
+/// Operations after the end of a stream, a wrapped stream in a mutex, and
+/// archives that are damaged, misleading or as large as the writer makes them.
+/// The second policy is smaller than the directory and an entry of the zip.
+#[test]
+fn hostile_and_large_archives_follow_the_limits() {
+    let source = include_str!("../../shiki-cli/tests/fixtures/host/streaming_hostile.shiki");
+    let expected = include_str!("../../shiki-cli/tests/fixtures/host/streaming_hostile.out");
+    let dir = tempfile::tempdir().unwrap();
+    for policy in [json!({}), json!({"file_limit": 4096})] {
+        assert_eq!(
+            run(dir.path(), policy.clone(), source),
+            expected,
+            "{policy}"
+        );
+    }
+}
+
 /// The result has the type of the handle inside, so the checker asks for the
 /// same trait and effect as for a plain handle.
 #[test]

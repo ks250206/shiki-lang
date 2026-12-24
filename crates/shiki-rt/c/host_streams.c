@@ -168,14 +168,21 @@ static int stream_perform(Context *ctx, Frame *f, const Site *s, const char *nam
     Slot args[4] = {{0}, {0}, {0}, {0}}, v = {0};
     for (U i = 0; i < s->n && i < 4; ++i) args[i] = f->slots[s->ids[i]];
     int wrapped = stream_wrapped(args[0]), codec = !strncmp(name, "Compress.", 9);
-    if (!wrapped && !codec) return -1;
+    // Other operations, such as `Mutex.new`, only carry the handle.
+    int stream = codec || !strncmp(name, "Io.", 3) || !strncmp(name, "Fs.", 3) ||
+        !strncmp(name, "Tcp.", 4);
+    if (!codec && !(wrapped && stream)) return -1;
     int opens = !strncmp(name, "Compress.open_", 14), frame = codec && strstr(name, "_frame") != NULL;
     int numbers = args[2].kind == ARRAY || args[2].kind == BYTE_ARRAY;
     if (args[0].kind != RECORD || !args[0].owner || s->n > 4 ||
         (codec && s->n != (opens || frame ? 3u : 1u)) ||
         ((opens || frame) && (args[1].kind != TEXT || !numbers)))
         return (int)report(ctx, s, 9, "invalid native host call");
-    if (opens) return (int)host_answer(ctx, f, s, v, stream_open(f, name, args, &v));
+    if (opens) {
+        // `v` is an argument by value, so it has to be complete before the call.
+        const char *error = stream_open(f, name, args, &v);
+        return (int)host_answer(ctx, f, s, v, error);
+    }
     if (!wrapped)
         return (int)host_answer(ctx, f, s, v, "expected a stream from std.compress or std.archive");
     const char *error = NULL;

@@ -50,7 +50,9 @@ all sources, would lose the effect.
 The price is that a type no longer says which operations exist. `Fs.read_at`,
 `Fs.seek`, `Fs.position` and `Io.contents` on a wrapped handle, a read on a
 writer over a `TcpStream` or `ByteBuffer`, and the reverse are
-`Err("operation unavailable on a wrapped stream")`.
+`Err("operation unavailable on a wrapped stream")`, also after the end of the
+stream: only the three reads answer `None` there. Operations of other modules,
+such as `Mutex.new`, carry a wrapped handle like any other value.
 
 Wrappers nest: `zstd_reader(gzip_reader(file, n)?, m)` reads through both.
 
@@ -77,13 +79,19 @@ This is what the buffered functions do since issue #353. gzip and zstd have to
 read to the end of the wrapped stream to know it. On a socket that stays open,
 stop after the last expected byte or line and close the reader.
 
-There is one difference: a streaming zstd reader verifies the content checksum
-of a frame that has one. The buffered function does not, and keeps accepting
-such data. A frame may ask for a window of at most 128 MiB.
+There are two differences. A streaming zstd reader verifies the content checksum
+and the content size of a frame that declares them. The buffered function does
+not, and keeps accepting such data. And input that never yields a byte is an
+error: after 1 MiB of it, for example of empty gzip members, every format is
+`Err("too much compressed data without content")`. For zstd, four times the
+window is added, because the decoder holds one window back. A frame may ask for
+a window of at most 128 MiB.
 
-Memory is the state of the codec and at most 64 KiB of input and one step of
-output: below 2 MiB for data that this module wrote, and up to the window of
-the frame for other zstd data. `stream_tests.rs` measures it with 32 MiB.
+Memory is the state of the codec, one step of output and the input that waits:
+at most 64 KiB, or for zstd a whole block of at most 128 KiB and the 64 KiB
+piece that completed it. That is below 2 MiB for data that this module wrote,
+and up to the window of the frame for other zstd data. `stream_tests.rs`
+measures it with 32 MiB.
 
 The zstd decoder keeps one window back until the frame ends. After a flush on
 the other side, the last 128 KiB are therefore not yet readable. The other
@@ -102,7 +110,8 @@ dropped, when its task is cancelled or traps, and when it is closed.
 rejects what is left. Finishing in `Io.close` or on drop would turn an aborted
 export into a file that looks complete.
 
-`Io.flush` passes on all bytes written so far. It ends no stream.
+`Io.flush` passes on all bytes written so far. It ends no stream. On the writer
+of a zip entry it flushes the compressor of the entry first.
 
 ## tar
 
@@ -125,6 +134,11 @@ without an entry, and the path rules (no `..`, `.`, empty segment, leading `/`,
   not, because this is exactly what an unfinished writer leaves.
 - An entry of 8 GiB or more is `Err("value exceeds tar octal field width")`
   for the writer. The reader follows a PAX size.
+- `tar_gz_reader` limits the unpacked archive to `max_total_bytes` plus 6,144
+  bytes for each of `max_entries` and 65,536 for the end. The longest path needs
+  5,632 bytes (a header, a PAX header and nine blocks of path) and the padding at
+  most 511, so every archive of `tar_gz_writer` fits limits that match its
+  entries. `from_tar_gz` keeps its 2,560.
 - `tar_gz_reader` reads the rest of the gzip data after the end marker, so
   `None` also proves the gzip trailer. With another codec, read the wrapped
   reader until `None` after `tar_next` returned `None`.
@@ -139,10 +153,36 @@ descriptor (flag bit 3), and the central directory is kept in memory until
 finds it with `Fs.seek` (and restores the position) and reads it and all
 entries by offset, without touching the position. `zip_open` compares the local
 header, then decodes one entry and checks its size and CRC-32 at its end.
-Entries can be opened in any order and at the same time. The messages are those
-of `from_zip`. ZIP64, encryption, several disks and other methods than stored
-and deflate stay unsupported: at most 65,534 entries, and sizes and offsets
-below 4 GiB - 1.
+Entries can be opened in any order and at the same time. ZIP64, encryption,
+several disks and other methods than stored and deflate stay unsupported: at
+most 65,534 entries, and sizes and offsets below 4 GiB - 1.
+
+The messages are those of `from_zip`. The reader is stricter where the archive
+contradicts itself. `from_zip` is unchanged and accepts such archives, except
+bit 0 in the directory and the end record of ZIP64, which it rejects with
+another message:
+
+| Archive | Result |
+| --- | --- |
+| Flag bit 0, 6 or 13 in either header | `encrypted zip entries are unsupported` |
+| Bit 3 or 5 differs between the headers | `zip local/central flag mismatch` |
+| Bit 3, but no data descriptor after the data, or one with another CRC-32 or size | `zip data descriptor mismatch`. The signature is optional |
+| Records that share bytes, or use one offset twice | `zip entries overlap` |
+| Packed data that goes on after its end marker | `trailing compressed data`, at the end of the entry |
+| 0xFFFF or 0xFFFFFFFF in the end record | `ZIP64 archives are unsupported` |
+
+`zip_reader` compares the offsets, names and packed sizes of all records of the
+directory. The extra field of a local header is known only to `zip_open`, which
+therefore checks once more that the entry ends before the next record.
+
+An entry whose data is larger than declared delivers the declared bytes and then
+`Err("decompressed data exceeds limit")`. A declared size of 0 delivers none.
+No read of the file is larger than the `file_limit` of the policy.
+
+Names may repeat, in tar and zip and as in the buffered functions. The readers
+return every entry in the order of the archive, and the writers do not compare
+names. A program that extracts decides what a second entry of one name means;
+`Fs.create_writer` refuses to replace the first.
 
 The zip functions take a plain `FileReader`. A wrapped one has no position and
 is an error.
@@ -166,7 +206,7 @@ no entry reader delivers more than its declared size.
 
 `crates/shiki-providers/src/stream.rs` has the codecs and the framing of
 archives. It does no I/O: it asks the host to read, write or flush the stream
-inside, at most 64 KiB at a time. The interpreter compiles the file, and native
+inside, at most 64 KiB at a time, and less if the `file_limit` is smaller. The interpreter compiles the file, and native
 programs link it from the provider archive. Results, limits and messages can
 therefore not differ. Path rules and headers are Shiki code in
 `std_extensions/archive.shiki.in` that calls the helpers of `std.archive`.
@@ -196,7 +236,7 @@ one of the five operations. Only then does it link the codecs.
 | --- | --- |
 | Interpreter | yes |
 | Native Core, Linux and macOS | yes |
-| Native Core, Windows | reading. A `FileWriter` is SHK-B001 there, as before |
+| Native Core, Windows | reading files. A program that writes one is SHK-B001 there, as before. Not tested |
 | Native, `--pipeline legacy` | yes for programs that it bundles with the interpreter, such as those that use files |
 | WASI P1, WASI P2, Wasm-GC, JavaScript, component, browser | SHK-B001 |
 
@@ -204,7 +244,7 @@ The buffered functions keep their targets. A program that uses only those does
 not contain the new operations. The legacy pipeline bundles the interpreter for
 programs that use files. The code that it generates itself has no streams, and
 it still rejects `Io.buffer`. WASI can follow once its streams (ADR 0358) can
-call a provider that reads from them. Nothing here was run on Windows.
+call a provider that reads from them.
 
 ## Verification
 
@@ -216,6 +256,9 @@ call a provider that reads from them. Nothing here was run on Windows.
   each next to the buffered function. The interpreter
   (`crates/shiki-interpreter/tests/streaming_compression.rs`) and Native Core
   (`crates/shiki-cli/tests/selfhost/streaming.rs`) print the same text.
+- `crates/shiki-cli/tests/fixtures/host/streaming_hostile.shiki`: operations
+  after the end, a mutex, contradictory zip archives, 4 KiB paths, and all of it
+  again with a `file_limit` of 4 KiB, in both hosts.
 - The same files check effects and traits, compressed sockets in both hosts,
   and that the resident memory of a native program does not follow the size of
   the data.

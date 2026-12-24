@@ -361,6 +361,7 @@ async fn main() effects { Async, FileSystem, Console } {
 - **すべて書き終えたら `finish` を呼びます。** その前に破棄・キャンセル・クローズした Writer は未完成のデータを残し、どの Reader もそれを拒否します。`Io.close` は `Err("compressed stream closed before finish")` を返します。
 - **データが最後まで正しいと分かるのは、読み取りが `None` を返したときだけです。** 途中で切れた入力や壊れた入力では、その手前の正しいバイトを返した後に `Err("invalid compressed data")` になります。終わりに達する前の結果を確定させないでください。
 - 上限を超えるデータは、上限までのバイトを返した後に `Err("decompressed data exceeds limit")` になります。
+- 空の gzip が延々と続くなど、1 MiB 読んでも中身が出てこない入力は `Err("too much compressed data without content")` になります。
 - 連結した gzip は 1 つのデータとして読みます。終わりの後の余分なバイトは、gzip と zstd では拒否し、zlib と deflate では無視します。一括で展開する関数と同じです。
 - gzip と zstd は、終わりの後に続きがあるかを確かめます。開いたままのソケットから読むときは、最後の行を読んだところで止めて Reader を閉じてください。
 - `Io.flush` までに書いたバイトは相手側で読めます。ただし zstd の展開は、終わりまで最大 128 KiB を保留します。
@@ -372,16 +373,20 @@ async fn main() effects { Async, FileSystem, Console } {
 
 ```shiki title="unpack.shiki"
 import std.archive
+import std.fs
 import std.io
+import std.path
 
-async fn unpack(path: String, dir: String) -> Result[Int, String] effects { Async, FileSystem } {
-  let file = await Fs.open_reader(path)?
+async fn unpack(source: String, dir: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(source)?
   defer { let _ = await Io.close(file) }
   let limits = archive.StreamLimits { max_entries: 100, max_entry_bytes: 64 * 1024 * 1024, max_total_bytes: 256 * 1024 * 1024 }
   let t = await archive.tar_gz_reader(file, limits)?
   let mut n = 0
   while let Some(e) = await archive.tar_next(t)? {
-    let out = await Fs.create_writer(dir + "/" + e.name.replace("/", "_"))?
+    let target = path.join(dir, e.name)
+    await fs.create_dir_all(path.parent(target).unwrap_or(dir))?
+    let out = await Fs.create_writer(target)?
     await io.copy(e.reader, out, e.size.max(1))?
     await Io.close(out)?
     n += 1
@@ -407,8 +412,22 @@ async fn main() effects { Async, FileSystem, Console } {
 - 終わりのないアーカイブはエラーです。`finish` しなかった Writer が残したものも同じです。
 - エントリの一覧はファイルの末尾にあるため、`zip_reader` には `FileReader` が必要です。Reader の位置は変わりません。
 - ZIP64・暗号化・リンクなどの特殊なファイルには対応していません。
+- `zip_reader` は `from_zip` より厳密です。同じバイトを共有するエントリ、誤ったデータ記述子、圧縮データの終わりの後の余分なバイトはエラーになります。
+- アーカイブには同じ名前が 2 回入っていることがあります。Reader は両方を順番どおりに返します。上のプログラムでは、2 つ目を `Fs.create_writer` が拒否します。
 
-ストリームで使えるのは、インタプリタと Native Core（`--target native --pipeline core`）です。ファイルを使うプログラムなら、インタプリタを同梱するビルド（`--pipeline legacy`、またはそこへ切り替わった `auto`）でも使えます。WebAssembly・JavaScript・ブラウザでは `SHK-B001` になります。両モジュールの一括処理の関数は、これまでどおり使えます。設計は [ADR 0382](https://github.com/ks250206/shiki-lang/blob/main/specification/0382-streaming-compress-and-archive.md) を参照してください。
+ストリームの関数が動くターゲットは、一括処理の関数より少なくなります。
+
+| ターゲット | ストリーム | 一括処理 |
+| --- | --- | --- |
+| インタプリタ | ○ | ○ |
+| Linux と macOS の Native Core（`--target native --pipeline core`） | ○ | ○ |
+| Windows の Native Core | ファイルの読み取りのみ。ファイルに書くプログラムは `SHK-B001` | ○ |
+| インタプリタを同梱するネイティブビルド（`--pipeline legacy`、またはそこへ切り替わった `auto`） | ファイルを使うプログラムのみ | ○ |
+| `wasm`・`wasip2` | `SHK-B001` | ○ |
+| `js` | `SHK-B001` | 非圧縮の tar のみ |
+| `wasm-gc`・`component`・`browser` | `SHK-B001` | × |
+
+設計は [ADR 0382](https://github.com/ks250206/shiki-lang/blob/main/specification/0382-streaming-compress-and-archive.md) を参照してください。
 
 ## パターンでファイルを探す
 

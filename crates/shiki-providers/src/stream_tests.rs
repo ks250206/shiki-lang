@@ -445,3 +445,188 @@ fn memory_is_bounded() {
     assert_eq!(io.left, TOTAL - 512);
     assert!(entries < 1 << 20, "{entries}");
 }
+
+#[test]
+fn only_a_read_reports_the_end() {
+    let mut io = Memory {
+        input: encode("gzip", &[b"x"], true),
+        step: 9,
+        ..Memory::default()
+    };
+    let mut stream = Stream::open("Compress.open_reader", "gzip", &[1]).unwrap();
+    let mut call = |name: &str, a| stream.call(&request(name, a, &[]), &mut io);
+    assert_eq!(call("Io.read", 9), Ok(Reply::Bytes(b"x".to_vec())));
+    assert_eq!(call("Io.read", 9), Ok(Reply::None));
+    for name in [
+        "Fs.position",
+        "Fs.seek",
+        "Fs.read_at",
+        "Io.write",
+        "Io.flush",
+        "Io.contents",
+        "Compress.finish",
+        "Compress.window",
+        "Compress.read_frame",
+    ] {
+        assert_eq!(call(name, 1), Err(UNAVAILABLE.into()), "{name}");
+    }
+    assert_eq!(
+        call("Io.read", 0),
+        Err("expected a positive read size".into())
+    );
+    assert_eq!(call("Io.read_line", 0), Ok(Reply::None));
+    assert_eq!(call("Io.close", 0), Ok(Reply::Unit));
+    assert_eq!(call("Io.read", 9), Err(CLOSED.into()));
+}
+
+/// The bytes and the last error of a zip entry whose packed data is `input`,
+/// with a policy that allows 7 bytes in one operation.
+fn entry(input: &[u8], method: i64, data: &[u8], size: i64) -> (Vec<u8>, Option<String>) {
+    struct Strict(Memory);
+    impl Inner for Strict {
+        fn read(&mut self, _: usize) -> Result<Option<Vec<u8>>> {
+            unreachable!()
+        }
+        fn read_at(&mut self, offset: i64, n: usize) -> Result<Vec<u8>> {
+            // As in both hosts, a larger request is an error.
+            assert!((1..=7).contains(&n), "{n}");
+            self.0.read_at(offset, n)
+        }
+        fn read_window(&mut self, _: i64, _: usize) -> Result<Option<Vec<u8>>> {
+            unreachable!()
+        }
+        fn write_window(&mut self, _: i64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn write(&mut self, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn flush(&mut self) -> Result<()> {
+            unreachable!()
+        }
+    }
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    let mut io = Strict(Memory {
+        input: [b"##", input].concat(),
+        step: 100,
+        ..Memory::default()
+    });
+    let params = [2, input.len() as i64, method, crc.sum().into(), size];
+    let mut stream = Stream::open("Compress.open_reader", "zip", &params).unwrap();
+    let mut out = vec![];
+    loop {
+        let mut r = request("Io.read", 1 << 20, &[]);
+        r.chunk = 7;
+        match stream.call(&r, &mut io) {
+            Ok(Reply::Bytes(data)) => out.extend(data),
+            Ok(Reply::None) => return (out, None),
+            Err(error) => return (out, Some(error)),
+            Ok(other) => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_zip_entry_has_exactly_its_declared_size() {
+    let data = sample(3000);
+    let packed = encode("deflate", &[&data], true);
+    let size = data.len() as i64;
+    assert_eq!(entry(&packed, 8, &data, size), (data.clone(), None));
+    assert_eq!(entry(&data, 0, &data, size), (data.clone(), None));
+    let (out, error) = entry(&packed, 8, &data, size - 1);
+    assert_eq!(out, data[..data.len() - 1]);
+    assert_eq!(error.as_deref(), Some(EXCEEDED));
+    let (_, error) = entry(&packed, 8, &data, size + 1);
+    assert_eq!(
+        error.as_deref(),
+        Some("zip entry uncompressed size mismatch")
+    );
+    for actual in [&b"A"[..], b"AB"] {
+        let packed = encode("deflate", &[actual], true);
+        assert_eq!(
+            entry(&packed, 8, b"", 0),
+            (vec![], Some(EXCEEDED.to_owned()))
+        );
+    }
+    let empty = encode("deflate", &[], true);
+    assert_eq!(entry(&empty, 8, b"", 0), (vec![], None));
+    // Bytes after the end marker, seen by the decoder or not yet read.
+    for rest in [1, 100] {
+        let long = [&packed[..], &vec![0; rest]].concat();
+        let (out, error) = entry(&long, 8, &data, size);
+        assert_eq!((out, error.as_deref()), (data.clone(), Some(TRAILING)));
+    }
+}
+
+#[test]
+fn data_without_content_is_bounded() {
+    let empty = encode("gzip", &[], true);
+    let end = encode("gzip", &[b"end"], true);
+    let members = |n: usize| [&empty.repeat(n)[..], &end].concat();
+    assert_eq!(
+        decode("gzip", &members(1000), 4096, 9),
+        (b"end".to_vec(), None)
+    );
+    let many = members((3 << 20) / empty.len());
+    assert_eq!(
+        decode("gzip", &many, 4096, 9),
+        (vec![], Some(CONTENTLESS.into()))
+    );
+    // Empty stored blocks, and empty raw blocks after a zstd header.
+    let blocks = [0, 0, 0, 0xff, 0xff].repeat(1 << 19);
+    assert_eq!(
+        decode("deflate", &blocks, 4096, 9),
+        (vec![], Some(CONTENTLESS.into()))
+    );
+    let blocks = [&ZSTD_HEADER[..], &[0; 3 << 19]].concat();
+    assert_eq!(
+        decode("zstd", &blocks, 4096, 9),
+        (vec![], Some(CONTENTLESS.into()))
+    );
+    // Content that arrives byte by byte is not idle, with any window.
+    let mut slow = ZSTD_HEADER.to_vec();
+    slow[4] = 0;
+    slow[5] = 13 << 3; // 8 MiB
+    for _ in 0..1 << 20 {
+        slow.extend([1 << 3, 0, 0, b'x']);
+    }
+    slow.extend([1, 0, 0]);
+    let (out, error) = decode("zstd", &slow, 4096, 1 << 20);
+    assert_eq!((out.len(), error), (1 << 20, None));
+}
+
+#[test]
+fn a_zstd_frame_has_its_declared_size() {
+    // One raw block of `abc`, with every width of the content size. A single
+    // segment has no window byte, and two bytes start at 256.
+    let block = |n: usize| {
+        let header = (n as u32) << 3 | 1;
+        [&header.to_le_bytes()[..3], &vec![b'a'; n]].concat()
+    };
+    let frame = |descriptor: u8, window: &[u8], size: &[u8], n: usize| {
+        [&ZSTD_HEADER[..4], &[descriptor], window, size, &block(n)].concat()
+    };
+    for (descriptor, window, size, n) in [
+        (0x20, &[][..], &[3][..], 3),
+        (0x40, &[7 << 3], &[44, 0], 300),
+        (0x60, &[], &[44, 0], 300),
+        (0x80, &[7 << 3], &[3, 0, 0, 0], 3),
+        (0xc0, &[7 << 3], &[3, 0, 0, 0, 0, 0, 0, 0], 3),
+    ] {
+        let whole = frame(descriptor, window, size, n);
+        assert_eq!(
+            decode("zstd", &whole, 1, 999),
+            (vec![b'a'; n], None),
+            "{descriptor}"
+        );
+        for wrong in [n - 1, n + 1] {
+            let (_, error) = decode("zstd", &frame(descriptor, window, size, wrong), 1, 999);
+            assert_eq!(error.as_deref(), Some(INVALID), "{descriptor} {n} {wrong}");
+        }
+    }
+    assert_eq!(
+        decode("zstd", &frame(0, &[7 << 3], &[], 5), 1, 9),
+        (vec![b'a'; 5], None)
+    );
+}
