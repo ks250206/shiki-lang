@@ -43,6 +43,7 @@ module main
 
 import lsp
 import cli
+import hir
 import lexer
 import origin
 import link

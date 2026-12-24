@@ -78,7 +78,7 @@ shiki run examples/concurrency.shiki --pipeline core
 shiki run examples/concurrency.shiki --target wasm-gc
 ```
 
-The compiler expands straight-line async functions into at most 32 frames and 128 temporary slots. It supports direct await, join, select, timeout, Channel.new with a literal capacity of 1–1024 and `?`, send, recv and close. Structured calls start children. There is no standalone Task.spawn. An empty channel with a waiting peer transfers directly and marks both frames ready together. Zero capacity remains outside this subset. Cancellation removes pending waits and runs registered defer and errdefer actions in reverse order.
+The compiler expands straight-line async functions into at most 32 frames and 128 temporary slots. It supports direct await, join, select, timeout, Channel.new with a literal capacity of 1–1024 and `?`, send, recv and close. Structured calls start children. There is no standalone Task.spawn. An empty channel with a waiting peer transfers directly and marks both frames ready together. Capacity 0 is unsupported in the Core VM. On `wasm-gc`, `wasm` and `wasip2` it hands a value over when a sender and a receiver meet. Cancellation removes pending waits and runs registered defer and errdefer actions in reverse order.
 
 Core VM and WasmGC support nested timeouts in a closed task tree and synchronization with statically known handles and capacities. Their logical clock advances to the next deadline when all tasks wait. Use the regular CLI for dynamic host handlers and resumable streams.
 

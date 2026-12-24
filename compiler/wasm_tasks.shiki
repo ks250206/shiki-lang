@@ -10,12 +10,13 @@ module wasm_tasks
 // `structref`, plus one adapter for each type of frame (`step`). A frame that
 // returns pending has registered the task with a timer, a channel or a group
 // of children. `turn` runs one ready task. When none is ready, `idle` advances
-// to the next event.
+// to the next event. The operations of `Channel` and `std.sync` are in
+// wasm_sync.shiki, and a module without them omits both the functions and
+// their hooks here (`Host.sync`).
 //
 // `idle` is the only place that waits. Time is logical (ADR 0289): it moves
 // to the earliest timer. A target that can block (#649) waits there for its
-// pollables or the timer, whichever is first, and calls `ready`. An operation
-// of #647 parks with `park` and is woken by `notify`, like a channel.
+// pollables or the timer, whichever is first, and calls `ready`.
 
 import wasm_code.{Val, uleb, sleb, le64, enc_val, enc_vals, func_type, i32c, i64c, call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, array_get, array_set, array_new_default, array_copy, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQ, I64_GE_U, I64_LT_S, I64_GT_S, I64_ADD, I32_WRAP, flat}
 
@@ -24,9 +25,9 @@ import wasm_code.{Val, uleb, sleb, le64, enc_val, enc_vals, func_type, i32c, i64
 pub const POLL: Int = 0
 pub const STATE: Int = 1
 const STEP: Int = 2
-const PARENT: Int = 3
+pub const PARENT: Int = 3
 const INDEX: Int = 4
-const STATUS: Int = 5
+pub const STATUS: Int = 5
 const STARTED: Int = 6
 const CANCELLED: Int = 7
 // Links of the ready queue and of the timers.
@@ -53,9 +54,10 @@ const DEADLINE: Int = 25
 // Output held back until the task leads its group.
 const FIRST: Int = 26
 const LAST: Int = 27
-// The channel it waits for, and whether the deadlock detector resumed it.
-const WAITS: Int = 28
-const DEAD: Int = 29
+// Its places in the lines of resources, and whether the deadlock detector
+// resumed it.
+pub const WAITS: Int = 28
+pub const DEAD: Int = 29
 // A group of its children was started, and has ended.
 const WAITING: Int = 30
 const SETTLED: Int = 31
@@ -63,10 +65,16 @@ const DEPTH: Int = 32
 // What it trapped with: on WASI a `fault`, and in the JavaScript host the
 // number of one, or 0. Only a parent that fails with it reports it.
 const FAULT: Int = 33
+// A receiver took the message with which it waited (capacity 0).
+pub const GIVEN: Int = 34
+// The lock of its group, and whether the group holds a permit of it.
+pub const GATE: Int = 35
+const PERMIT: Int = 36
+const FIELDS: Int = 37
 
 const HELD: Int = 0
 const READY: Int = 1
-const PARKED: Int = 2
+pub const PARKED: Int = 2
 const RUNNING: Int = 3
 // It waits for its group inside a synchronous call.
 const BLOCKED: Int = 4
@@ -76,23 +84,38 @@ const COLLECTING: Int = 0
 const STARTED_PHASE: Int = 1
 const SETTLED_PHASE: Int = 2
 
-// `lower.SELECT`, `lower.TIMEOUT` and `lower.BATCH`.
+// `lower.SELECT`, `lower.TIMEOUT` and `lower.BATCH`. A guard starts its child
+// when it holds a permit.
 const SELECT: Int = 1
 const TIMEOUT: Int = 2
 const BATCH: Int = 3
+const GUARD: Int = 4
 
 // Texts of `Task.error` by number.
 pub const TEXTS: Array[String] = [
   "", "timeout", "negative timeout", "deadlock: every task is waiting on a channel or lock", "negative duration",
-  "duration exceeds 10 seconds; raise timeout_ms in the policy", "channel closed", "expected a capacity of 1..1024"
+  "duration exceeds 10 seconds; raise timeout_ms in the policy", "channel closed", "expected a capacity of 1..1024",
+  "message exceeds 64 KiB", "value cannot be transferred", "expected 1..32 channels", "broadcast capacity must be positive",
+  "watch closed", "broadcast closed", "atomic integer overflow", "cyclic resource ownership", "resource ownership is too deep",
+  "sequence exhausted"
 ]
 const TIMED_OUT: Int = 1
 const NEGATIVE_TIMEOUT: Int = 2
-const DEADLOCK: Int = 3
+pub const DEADLOCK: Int = 3
 const NEGATIVE_DURATION: Int = 4
 const LONG_DURATION: Int = 5
-const CLOSED: Int = 6
-const CAPACITY: Int = 7
+pub const CLOSED: Int = 6
+pub const CAPACITY: Int = 7
+pub const TOO_LARGE: Int = 8
+pub const OPAQUE: Int = 9
+pub const CHANNELS: Int = 10
+pub const NOT_POSITIVE: Int = 11
+pub const WATCH_CLOSED: Int = 12
+pub const BROADCAST_CLOSED: Int = 13
+pub const OVERFLOW: Int = 14
+pub const CYCLE: Int = 15
+pub const TOO_DEEP: Int = 16
+pub const EXHAUSTED: Int = 17
 
 // Requests to the `trap` import of the JavaScript host. A poll starts without
 // a recorded trap (BEGIN) and leaves the one from before it (END). Between
@@ -115,25 +138,48 @@ const QUEUE: Int = 1
 const QUEUE_END: Int = 2
 const TIMERS: Int = 3
 const NOW: Int = 4
-const PROBLEM: Int = 5
+pub const PROBLEM: Int = 5
 pub const NUMBER: Int = 6
 pub const PAYLOAD: Int = 7
 // The last number given to a fault.
 const FAULTS: Int = 8
-pub const GLOBALS: Int = 9
+// The message that is being measured, and the number of the last search of
+// the ownership graph.
+pub const COST: Int = 9
+pub const REFUSED: Int = 10
+pub const EDGES: Int = 11
+pub const EPOCH: Int = 12
+pub const GLOBALS: Int = 13
 
-// The fields of a channel and of one of its waiters.
-const ITEMS: Int = 0
-const START: Int = 1
+// The fields of a resource: a channel, the ring of a `Watch` or `Broadcast`,
+// or a lock. A task waits in one of two lines, each from oldest to newest.
+pub const ITEMS: Int = 0
+pub const START: Int = 1
 pub const LENGTH: Int = 2
 pub const OPEN: Int = 3
-const WAITERS: Int = 4
-const LINK: Int = 1
+pub const RECEIVERS: Int = 4
+pub const RECEIVERS_END: Int = 5
+pub const SENDERS: Int = 6
+pub const SENDERS_END: Int = 7
+pub const BYTES: Int = 8
+pub const PERMITS: Int = 9
+// The number of messages sent so far, and of subscriptions.
+pub const VERSION: Int = 10
+pub const COUNTED: Int = 11
+// The value of a `Mutex[T]`.
+pub const HELD_VALUE: Int = 12
+// Whether it is a channel of capacity 0.
+pub const DIRECT: Int = 13
+// Its height in the ownership graph as of search `SEEN`.
+pub const SEEN: Int = 14
+pub const HEIGHT: Int = 15
 
 // What the module around the executor supplies: function indices of the host
 // protocol, the GC string type, the first type, global and helper.
 pub struct Host {
   pub wasi: Bool,
+  // Whether the module performs an operation of `Channel` or `std.sync`.
+  pub sync: Bool,
   pub frame: Int,
   pub trap: Int,
   pub print: Int,
@@ -152,32 +198,65 @@ fn kids(h: Host) -> Int { h.types + 1 }
 fn chunk(h: Host) -> Int { h.types + 2 }
 pub fn step(h: Host) -> Int { h.types + 3 }
 pub fn channel(h: Host) -> Int { h.types + 4 }
-fn slots(h: Host) -> Int { h.types + 5 }
-fn waiter(h: Host) -> Int { h.types + 6 }
+pub fn slots(h: Host) -> Int { h.types + 5 }
+pub fn waiter(h: Host) -> Int { h.types + 6 }
 fn fault(h: Host) -> Int { h.types + 7 }
-pub const TYPES: Int = 8
+pub fn message(h: Host) -> Int { h.types + 8 }
+pub fn edge(h: Host) -> Int { h.types + 9 }
+pub fn receiver(h: Host) -> Int { h.types + 10 }
+pub fn atomic(h: Host) -> Int { h.types + 11 }
+pub fn channels(h: Host) -> Int { h.types + 12 }
+pub const TYPES: Int = 13
+
+pub fn live(h: Host) -> Val { Val.Ref(false, task(h)) }
 
 fn mutable(v: Val) -> Array[Int] { enc_val(v).push(1) }
 
 // The recursive group of the types above.
 pub fn types(h: Host) -> Array[Int] {
   let some = Val.Ref(true, task(h))
+  let place = Val.Ref(true, waiter(h))
+  let at = Val.Ref(true, channel(h))
+  let sent = Val.Ref(true, message(h))
   let mut fields: Array[Array[Int]] = []
-  for k in 0..=FAULT {
-    let v = if k == POLL || k == STATE { Val.AnyStruct } else if k == STEP { Val.Ref(true, step(h)) } else if [PARENT, NEXT, LATER].contains(k) { some } else if k == FAULT && h.wasi { Val.Ref(true, fault(h)) } else if [AT, UNTIL, DEADLINE, FAULT].contains(k) { Val.I64 } else if k == KIDS { Val.Ref(true, kids(h)) } else if k == FIRST || k == LAST { Val.Ref(true, chunk(h)) } else if k == WAITS { Val.Ref(true, channel(h)) } else { Val.I32 }
+  for k in 0..<FIELDS {
+    let v = match k {
+      POLL | STATE => Val.AnyStruct,
+      STEP => Val.Ref(true, step(h)),
+      PARENT | NEXT | LATER => some,
+      AT | UNTIL | DEADLINE => Val.I64,
+      FAULT => if h.wasi { Val.Ref(true, fault(h)) } else { Val.I64 },
+      KIDS => Val.Ref(true, kids(h)),
+      FIRST | LAST => Val.Ref(true, chunk(h)),
+      WAITS => place,
+      GATE => at,
+      _ => Val.I32,
+    }
     fields = fields.push(mutable(v))
   }
   let i = mutable(Val.I32)
+  let line = mutable(place)
+  let fixed = fn(v: Val) { enc_val(v).push(0) }
   flat([
     [0x4e], uleb(TYPES),
     [0x5f], uleb(fields.len()), flat(fields),
     [0x5e], mutable(some),
     [0x5f, 2], enc_val(Val.Ref(false, h.string)), [0], mutable(Val.Ref(true, chunk(h))),
     func_type([Val.Ref(false, task(h)), Val.I64], [Val.I32]),
-    [0x5f, 5], mutable(Val.Ref(true, slots(h))), i, i, i, mutable(Val.Ref(true, waiter(h))),
-    [0x5e], mutable(Val.AnyStruct),
-    [0x5f, 2], enc_val(some), [0], mutable(Val.Ref(true, waiter(h))),
+    [0x5f, 16], mutable(Val.Ref(true, slots(h))), i, i, i, line, line, line, line, i, i, mutable(Val.I64), mutable(Val.I64), mutable(sent), i, i, i,
+    [0x5e], mutable(sent),
+    // A place in a line: the task, the resource, whether it sends, the index
+    // of the channel or -1 for another resource, the message, the neighbours,
+    // the task's next place.
+    [0x5f, 8], fixed(live(h)), fixed(at), fixed(Val.I32), fixed(Val.I32), fixed(sent), line, line, line,
     [0x5f, 5], mutable(Val.I32), mutable(Val.I64), mutable(Val.I64), mutable(Val.I64), mutable(Val.Ref(true, h.string)),
+    // A message: the value in a box, its bytes, the resources in it.
+    [0x5f, 3], fixed(Val.AnyStruct), fixed(Val.I32), fixed(Val.Ref(true, edge(h))),
+    [0x5f, 3], fixed(at), fixed(Val.I32), fixed(Val.Ref(true, edge(h))),
+    // A subscription: the resource and the number of the next message.
+    [0x5f, 2], fixed(at), mutable(Val.I64),
+    [0x5f, 1], mutable(Val.I64),
+    [0x5e], mutable(at),
   ])
 }
 
@@ -185,41 +264,73 @@ pub fn globals(h: Host) -> Array[Int] {
   let nil = fn(i: Int) { flat([enc_val(Val.Ref(true, i)), [1, 0xd0], sleb(i), END]) }
   let link = nil(task(h))
   let int = flat([[0x7e, 1], i64c(0), END])
-  flat([link, link, link, link, int, [0x7f, 1], i32c(0), END, int, [0x6b, 1, 0xd0, 0x6b], END, int])
+  let zero = flat([[0x7f, 1], i32c(0), END])
+  flat([link, link, link, link, int, zero, int, [0x6b, 1, 0xd0, 0x6b], END, int, zero, zero, nil(edge(h)), zero])
 }
 
 // ---- instructions ----------------------------------------------------------
 
 pub const IS_NULL: Array[Int] = [0xd1]
-const REF_EQ: Array[Int] = [0xd3]
+pub const REF_EQ: Array[Int] = [0xd3]
 const I32_MUL: Array[Int] = [0x6c]
-const I32_REM_U: Array[Int] = [0x70]
-const I64_EXTEND_S: Array[Int] = [0xac]
+pub const I32_REM_U: Array[Int] = [0x70]
+pub const I64_EXTEND_S: Array[Int] = [0xac]
 
 pub fn nil(i: Int) -> Array[Int] { [0xd0].concat(sleb(i)) }
 pub fn store(t: Int, k: Int) -> Array[Int] { gc(5).concat(uleb(t)).concat(uleb(k)) }
 pub fn new_default(t: Int) -> Array[Int] { gc(1).concat(uleb(t)) }
 pub fn when(cond: Array[Int], yes: Array[Int]) -> Array[Int] { flat([cond, IF, yes, END]) }
-fn choose(cond: Array[Int], yes: Array[Int], no: Array[Int]) -> Array[Int] { flat([cond, IF, yes, ELSE, no, END]) }
+pub fn choose(cond: Array[Int], yes: Array[Int], no: Array[Int]) -> Array[Int] { flat([cond, IF, yes, ELSE, no, END]) }
 // The body runs while `cond` holds. A branch out of it leaves one more label.
 pub fn while_(cond: Array[Int], body: Array[Int]) -> Array[Int] { flat([BLOCK, LOOP, cond, I32_EQZ, br_if(1), body, br(0), END, END]) }
 pub fn zero(cond: Array[Int]) -> Array[Int] { cond.concat(I32_EQZ) }
-fn equal(value: Array[Int], n: Int) -> Array[Int] { flat([value, i32c(n), I32_EQ]) }
+pub fn equal(value: Array[Int], n: Int) -> Array[Int] { flat([value, i32c(n), I32_EQ]) }
 pub fn empty(value: Array[Int]) -> Array[Int] { value.concat(IS_NULL) }
-fn plus(value: Array[Int], n: Int) -> Array[Int] { flat([value, i32c(n), I32_ADD]) }
+pub fn plus(value: Array[Int], n: Int) -> Array[Int] { flat([value, i32c(n), I32_ADD]) }
 
-fn field(h: Host, t: Array[Int], k: Int) -> Array[Int] { t.concat(read(task(h), k)) }
-fn set(h: Host, t: Array[Int], k: Int, v: Array[Int]) -> Array[Int] { flat([t, v, store(task(h), k)]) }
-fn mark(h: Host, t: Array[Int], k: Int, n: Int) -> Array[Int] { set(h, t, k, i32c(n)) }
+pub fn field(h: Host, t: Array[Int], k: Int) -> Array[Int] { t.concat(read(task(h), k)) }
+pub fn set(h: Host, t: Array[Int], k: Int, v: Array[Int]) -> Array[Int] { flat([t, v, store(task(h), k)]) }
+pub fn mark(h: Host, t: Array[Int], k: Int, n: Int) -> Array[Int] { set(h, t, k, i32c(n)) }
 pub fn global(h: Host, k: Int) -> Array[Int] { gget(h.globals + k) }
 pub fn assign(h: Host, k: Int, v: Array[Int]) -> Array[Int] { v.concat(gset(h.globals + k)) }
 fn child(h: Host, t: Array[Int], i: Array[Int]) -> Array[Int] {
   flat([field(h, t, KIDS), field(h, t, BASE), i, I32_ADD, array_get(kids(h))])
 }
+// A group of `t` that has yet to start.
+fn open(h: Host, t: Array[Int]) -> Array[Int] {
+  flat([
+    mark(h, t, PHASE, COLLECTING), mark(h, t, LAUNCHED, 0), mark(h, t, LIVE, 0), mark(h, t, HEAD, 0), mark(h, t, WINNER, 0),
+    mark(h, t, STOPPED, 0), mark(h, t, FAILED, -1), mark(h, t, ERROR, 0), mark(h, t, WAITING, 1),
+  ])
+}
+
+// guard(lock) -> status: the group of the current task starts when the lock
+// has a permit for it.
+pub fn guard(h: Host) -> Function {
+  let a = raw_get(0)
+  let b = raw_get(1)
+  define([Val.Ref(false, channel(h))], [Val.I64], [(1, Val.Ref(true, task(h)))], [
+    call(index(h, "current")), lset(1),
+    when(field(h, b, WAITING), on(h, "outcome", b).concat(RETURN)),
+    mark(h, b, KIND, GUARD), mark(h, b, WIDTH, 1), set(h, b, GATE, a), open(h, b), i64c(-2),
+  ])
+}
+
+// unlock(lock): hand the permit to the group that waited longest.
+pub fn unlock(h: Host) -> Function {
+  let a = raw_get(0)
+  let b = raw_get(1)
+  let first = a.concat(read(channel(h), RECEIVERS))
+  define([Val.Ref(false, channel(h))], [], [(1, Val.Ref(true, task(h)))], [
+    when(empty(first), flat([a, plus(a.concat(read(channel(h), PERMITS)), 1), store(channel(h), PERMITS), RETURN])),
+    first, read(waiter(h), 0), lset(1), on(h, "leave", b), mark(h, b, PERMIT, 1), on(h, "launch", b),
+  ])
+}
+
 fn size(h: Host, t: Array[Int]) -> Array[Int] { flat([field(h, t, COUNT), field(h, t, BASE), I32_SUB]) }
 
 pub fn index(h: Host, name: String) -> Int {
-  for (i, known) in NAMES.iter().enumerate() {
+  for (i, known) in NAMES.concat(SYNC).iter().enumerate() {
     if known == name {
       return h.helpers + i
     }
@@ -227,18 +338,27 @@ pub fn index(h: Host, name: String) -> Int {
   -1
 }
 
-fn run(h: Host, name: String, args: Array[Array[Int]]) -> Array[Int] { flat(args).concat(call(index(h, name))) }
-fn on(h: Host, name: String, t: Array[Int]) -> Array[Int] { run(h, name, [t, AS_NON_NULL]) }
+pub fn run(h: Host, name: String, args: Array[Array[Int]]) -> Array[Int] { flat(args).concat(call(index(h, name))) }
+pub fn on(h: Host, name: String, t: Array[Int]) -> Array[Int] { run(h, name, [t, AS_NON_NULL]) }
 
 // ---- the functions ---------------------------------------------------------
 
 // In the order of `functions`.
 const NAMES: Array[String] = [
-  "fresh", "current", "clear", "spawn", "each", "ready", "disarm", "precedes", "arm", "unregister", "start", "launch",
-  "stop", "cancel", "finish", "complete", "advance", "sink", "write", "show", "run", "suspended", "fire",
-  "idle", "wake", "turn", "outcome", "wait", "block", "sleep", "state", "error", "before", "after",
-  "park", "notify", "channel", "send", "recv", "close"
+  "fresh", "current", "clear", "spawn", "each", "ready", "disarm", "precedes", "arm", "start", "launch",
+  "enqueue", "stop", "cancel", "finish", "complete", "advance", "sink", "write", "show", "run", "suspended", "fire",
+  "idle", "wake", "turn", "outcome", "wait", "block", "sleep", "state", "error", "before", "after"
 ]
+// In the order of `wasm_sync.functions`, after the ones above.
+const SYNC: Array[String] = [
+  "unlink", "enlist", "dead", "patient", "claim", "nudge", "leave", "detach", "notify", "take", "free", "recv", "select",
+  "send", "close", "charge", "note", "pack", "height", "accept", "store", "channel", "topic", "publish", "watch", "subscribe", "listen",
+  "gate", "hold", "read", "guard", "unlock", "add"
+]
+
+pub fn define(params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], ops: Array[Array[Int]]) -> Function {
+  Function { name: "", params, results, locals, code: flat(ops).concat(END) }
+}
 
 pub fn functions(h: Host) -> Array[Function] {
   let a = raw_get(0)
@@ -246,12 +366,15 @@ pub fn functions(h: Host) -> Array[Function] {
   let c = raw_get(2)
   let d = raw_get(3)
   let some = Val.Ref(true, task(h))
-  let one = Val.Ref(false, task(h))
+  let one = live(h)
+  // An action on `task` of wasm_sync.shiki, for a program that has it.
+  let sync = fn(name: String, task: Array[Int]) { if h.sync { on(h, name, task) } else { [] } }
   let i = Val.I32
   let int = Val.I64
   let null_task = nil(task(h))
   let me = flat([call(index(h, "current"))])
   let now = global(h, NOW)
+  let gate = fn(k: Int) { field(h, a, GATE).concat(read(channel(h), k)) }
   let ended = fn(t: Array[Int]) { equal(field(h, t, PHASE), SETTLED_PHASE) }
   // A time that would not fit is the end of time.
   let later = fn(ms: Array[Int]) {
@@ -270,9 +393,6 @@ pub fn functions(h: Host) -> Array[Function] {
     report = request(REPORT_TRAP, field(h, b, FAULT))
   }
   let mut out: Array[Function] = []
-  let define = fn(params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], ops: Array[Array[Int]]) {
-    Function { name: "", params, results, locals, code: flat(ops).concat(END) }
-  }
 
   // fresh: a task that was never started.
   out = out.push(define([], [one], [(1, some)], [
@@ -315,9 +435,7 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // ready: append to the queue, no longer waiting for anything.
   out = out.push(define([one], [], [], [
-    on(h, "unregister", a), on(h, "disarm", a), mark(h, a, STATUS, READY), set(h, a, NEXT, null_task),
-    choose(empty(global(h, QUEUE)), assign(h, QUEUE, a), set(h, global(h, QUEUE_END), NEXT, a)),
-    assign(h, QUEUE_END, a),
+    sync("leave", a), on(h, "disarm", a), on(h, "enqueue", a),
   ]))
 
   // disarm: take the task out of the timers.
@@ -356,25 +474,16 @@ pub fn functions(h: Host) -> Array[Function] {
     choose(empty(d), assign(h, TIMERS, a), set(h, d, LATER, a)),
   ]))
 
-  // unregister: leave the waiters of a channel.
-  let waiting = Val.Ref(true, waiter(h))
-  let line = flat([field(h, a, WAITS)])
-  out = out.push(define([one], [], [(2, waiting)], [
-    when(empty(line), RETURN),
-    line, read(channel(h), WAITERS), lset(1),
-    BLOCK, LOOP, empty(b), br_if(1),
-    when(flat([b, read(waiter(h), 0), a, REF_EQ]), flat([
-      choose(empty(c), flat([line, b, read(waiter(h), LINK), store(channel(h), WAITERS)]), flat([c, b, read(waiter(h), LINK), store(waiter(h), LINK)])),
-      br(2),
-    ])),
-    b, lset(2), b, read(waiter(h), LINK), lset(1), br(0), END, END,
-    set(h, a, WAITS, nil(channel(h))),
-  ]))
-
   // start: begin the group that the task waits for.
   out = out.push(define([one], [], [], [
     mark(h, a, PHASE, STARTED_PHASE),
     when(zero(size(h, a)), on(h, "finish", a).concat(RETURN)),
+    if h.sync {
+      let permits = gate(PERMITS)
+      when(equal(field(h, a, KIND), GUARD), choose(permits,
+        flat([field(h, a, GATE), plus(permits, -1), store(channel(h), PERMITS), mark(h, a, PERMIT, 1)]),
+        run(h, "enlist", [a, AS_NON_NULL, field(h, a, GATE), AS_NON_NULL, nil(message(h)), i32c(-1), i32c(0)]).concat(RETURN)))
+    } else { [] },
     when(equal(field(h, a, KIND), TIMEOUT), flat([
       when(flat([field(h, a, DEADLINE), i64c(1), I64_LT_S]), flat([
         mark(h, a, ERROR, TIMED_OUT),
@@ -396,11 +505,18 @@ pub fn functions(h: Host) -> Array[Function] {
     while_(flat([b, c, I32_LT_U]), flat([on(h, "ready", child(h, a, b)), plus(b, 1), lset(1)])),
   ]))
 
+  // enqueue: append to the ready tasks.
+  out = out.push(define([one], [], [], [
+    mark(h, a, STATUS, READY), set(h, a, NEXT, null_task),
+    choose(empty(global(h, QUEUE)), assign(h, QUEUE, a), set(h, global(h, QUEUE_END), NEXT, a)),
+    assign(h, QUEUE_END, a),
+  ]))
+
   // stop: children that never started are dropped, the others are cancelled
   // in argument order. The group ends when the last of them has unwound.
   out = out.push(define([one], [], [(2, i)], [
     when(ended(a), RETURN),
-    mark(h, a, STOPPED, 1), field(h, a, LAUNCHED), lset(1), set(h, a, LAUNCHED, size(h, a)), on(h, "disarm", a),
+    mark(h, a, STOPPED, 1), field(h, a, LAUNCHED), lset(1), set(h, a, LAUNCHED, size(h, a)), on(h, "disarm", a), sync("leave", a),
     b, lset(2),
     while_(flat([c, size(h, a), I32_LT_U]), flat([mark(h, child(h, a, c), STATUS, DONE), plus(c, 1), lset(2)])),
     i32c(0), lset(2),
@@ -413,14 +529,21 @@ pub fn functions(h: Host) -> Array[Function] {
   // stops its own group first and unwinds after its children.
   out = out.push(define([one], [], [], [
     when(flat([field(h, a, CANCELLED), equal(field(h, a, STATUS), DONE), I32_OR]), RETURN),
-    mark(h, a, CANCELLED, 1),
+    mark(h, a, CANCELLED, 1), sync("detach", a),
     when(equal(field(h, a, STATUS), BLOCKED), on(h, "stop", a).concat(RETURN)),
     when(equal(field(h, a, STATUS), PARKED), choose(flat([field(h, a, WAITING), zero(ended(a)), I32_AND]), on(h, "stop", a), on(h, "ready", a))),
   ]))
 
-  // finish: the last child has ended.
+  // finish: the last child has ended. The permit goes to the next waiter
+  // before the parent resumes.
   out = out.push(define([one], [], [], [
     on(h, "disarm", a), mark(h, a, PHASE, SETTLED_PHASE),
+    if h.sync {
+      flat([
+        when(field(h, a, PERMIT), mark(h, a, PERMIT, 0).concat(run(h, "unlock", [field(h, a, GATE), AS_NON_NULL]))),
+        set(h, a, GATE, nil(channel(h))),
+      ])
+    } else { [] },
     when(equal(field(h, a, STATUS), PARKED), on(h, "ready", a)),
   ]))
 
@@ -524,7 +647,7 @@ pub fn functions(h: Host) -> Array[Function] {
     assign(h, CURRENT, b), mark(h, a, DEAD, 0),
     when(flat([failed, field(h, a, CANCELLED), I32_EQZ, I32_AND]), keep), restore,
     when(flat([asked, failed, I32_OR, tag, i32c(2), I32_LT_U, I32_OR]), flat([
-      on(h, "unregister", a), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
+      sync("leave", a), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
     ])),
     on(h, "suspended", a),
   ]))
@@ -559,9 +682,11 @@ pub fn functions(h: Host) -> Array[Function] {
     when(empty(global(h, QUEUE)), UNREACHABLE),
   ]))
 
-  // wake: resume every task below `task` that waits for a channel.
+  // wake: resume every task below `task` that waits for a resource. Its
+  // operation fails unless it can continue now.
   out = out.push(define([one], [], [(1, i)], [
-    when(flat([equal(field(h, a, STATUS), PARKED), zero(empty(field(h, a, WAITS))), I32_AND]), mark(h, a, DEAD, 1).concat(on(h, "ready", a))),
+    when(flat([equal(field(h, a, STATUS), PARKED), zero(empty(field(h, a, WAITS))), I32_AND]),
+      choose(field(h, a, WAITING), mark(h, a, ERROR, DEADLOCK).concat(on(h, "stop", a)), mark(h, a, DEAD, 1).concat(on(h, "ready", a)))),
     while_(flat([b, size(h, a), I32_LT_U]), flat([on(h, "wake", child(h, a, b)), plus(b, 1), lset(1)])),
   ]))
 
@@ -586,9 +711,7 @@ pub fn functions(h: Host) -> Array[Function] {
   // wait(kind, x) -> status: `x` is a time limit or a number of children.
   let limit = flat([b, i64c(1), I64_LT_S, b, i64c(1000000), I64_GT_S, I32_OR, IF_I32, i32c(1000000000), ELSE, b, I32_WRAP, END])
   let configure = flat([
-    set(h, c, KIND, a.concat(I32_WRAP)), set(h, c, DEADLINE, b), set(h, c, WIDTH, limit),
-    mark(h, c, PHASE, COLLECTING), mark(h, c, LAUNCHED, 0), mark(h, c, LIVE, 0), mark(h, c, HEAD, 0), mark(h, c, WINNER, 0),
-    mark(h, c, STOPPED, 0), mark(h, c, FAILED, -1), mark(h, c, ERROR, 0), mark(h, c, WAITING, 1),
+    set(h, c, KIND, a.concat(I32_WRAP)), set(h, c, DEADLINE, b), set(h, c, WIDTH, limit), open(h, c),
   ])
   let batch = flat([a, i64c(BATCH), [0x51]])
   out = out.push(define([int, int], [int], [(1, some)], [
@@ -655,59 +778,5 @@ pub fn functions(h: Host) -> Array[Function] {
     me, call(h.take), call(index(h, "write")),
   ]))
 
-  // park(channel) -> 1 when the task may wait. A root task, and one that the
-  // deadlock detector resumed, may not.
-  let q = Val.Ref(false, channel(h))
-  out = out.push(define([q], [i], [(1, some), (2, waiting)], [
-    me, lset(1),
-    when(flat([empty(field(h, b, PARENT)), field(h, b, DEAD), I32_OR]), flat([mark(h, b, DEAD, 0), assign(h, PROBLEM, i32c(DEADLOCK)), i32c(0), RETURN])),
-    set(h, b, WAITS, a),
-    b, nil(waiter(h)), struct_new(waiter(h)), lset(3),
-    a, read(channel(h), WAITERS), lset(2),
-    choose(empty(c), flat([a, d, store(channel(h), WAITERS)]), flat([
-      while_(zero(empty(c.concat(read(waiter(h), LINK)))), flat([c, read(waiter(h), LINK), lset(2)])), c, d, store(waiter(h), LINK),
-    ])),
-    i32c(1),
-  ]))
-
-  // notify: every waiter tries its operation again, in the order it came.
-  out = out.push(define([q], [], [(1, waiting)], [
-    a, read(channel(h), WAITERS), lset(1), a, nil(waiter(h)), store(channel(h), WAITERS),
-    while_(zero(empty(b)), flat([on(h, "ready", b.concat(read(waiter(h), 0))), b, read(waiter(h), LINK), lset(1)])),
-  ]))
-
-  // channel(capacity) -> status, with the channel as the payload.
-  out = out.push(define([int], [int], [], [
-    when(flat([a, i64c(1), I64_LT_S, a, i64c(1024), I64_GT_S, I32_OR]), fail(CAPACITY)),
-    assign(h, PAYLOAD, flat([a, I32_WRAP, array_new_default(slots(h)), i32c(0), i32c(0), i32c(1), nil(waiter(h)), struct_new(channel(h))])), i64c(0),
-  ]))
-
-  let of = fn(k: Int) { a.concat(read(channel(h), k)) }
-  let open = of(OPEN)
-  let place = fn(at: Array[Int]) { flat([of(ITEMS), at, of(ITEMS), ARRAY_LEN, I32_REM_U]) }
-  let blocked = fn(e: Array[Int]) { flat([a, call(index(h, "park")), [0x04, 0x7e], i64c(-2), ELSE, i64c(-1), END, RETURN]).concat(e) }
-  // send(channel, value, wait) -> 1 sent, 0 full, -2 blocked, -1 error
-  out = out.push(define([q, Val.AnyStruct, i], [int], [], [
-    when(zero(open), fail(CLOSED)),
-    when(flat([of(LENGTH), of(ITEMS), ARRAY_LEN, I32_EQ]), flat([when(c, blocked([])), i64c(0), RETURN])),
-    place(flat([of(START), of(LENGTH), I32_ADD])), b, array_set(slots(h)),
-    a, plus(of(LENGTH), 1), store(channel(h), LENGTH), a, call(index(h, "notify")), i64c(1),
-  ]))
-
-  // recv(channel, wait) -> 1 with the payload, 0 when closed or empty
-  out = out.push(define([q, i], [int], [], [
-    when(of(LENGTH), flat([
-      assign(h, PAYLOAD, flat([of(ITEMS), of(START), array_get(slots(h))])),
-      of(ITEMS), of(START), [0xd0, 0x6b], array_set(slots(h)),
-      a, plus(of(START), 1), of(ITEMS), ARRAY_LEN, I32_REM_U, store(channel(h), START),
-      a, plus(of(LENGTH), -1), store(channel(h), LENGTH), a, call(index(h, "notify")), i64c(1), RETURN,
-    ])),
-    when(flat([open, b, I32_AND]), blocked([])),
-    when(flat([open, b, I32_OR, I32_EQZ]), fail(CLOSED)),
-    i64c(0),
-  ]))
-
-  // close: receivers still get what was sent before.
-  out = out.push(define([q], [int], [], [a, i32c(0), store(channel(h), OPEN), a, call(index(h, "notify")), i64c(0)]))
   out
 }

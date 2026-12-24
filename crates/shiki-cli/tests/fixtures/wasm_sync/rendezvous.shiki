@@ -1,0 +1,80 @@
+// Capacity 0: a message passes only while a sender and a receiver meet.
+async fn produce(ch: Channel[Int], n: Int) -> Result[Unit, String] effects { Async, Console } {
+  for i in 0..<n {
+    await Channel.send(ch, i)?
+    println(format("sent {}", i))
+  }
+  await Channel.close(ch)
+}
+
+async fn consume(ch: Channel[Int]) -> Result[Int, String] effects { Async } {
+  let mut sum = 0
+  while true {
+    match await Channel.recv(ch)? {
+      Some(v) => { sum = sum + v },
+      None => return Ok(sum),
+    }
+  }
+  Ok(sum)
+}
+
+async fn put(ch: Channel[Int], n: Int) -> Result[Unit, String] effects { Async } { await Channel.send(ch, n) }
+
+async fn later(ch: Channel[Int], n: Int, ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  await Channel.send(ch, n)
+}
+
+async fn get(ch: Channel[Int], ms: Int) -> Result[Option[Int], String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  await Channel.recv(ch)
+}
+
+// The state of the channel while a sender waits.
+async fn inspect(ch: Channel[Int]) -> Result[(Int, Bool, Option[Int], Option[Int]), String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  let waiting = await Channel.len(ch)?
+  let refused = await Channel.try_send(ch, 99)?
+  let got = await Channel.try_recv(ch)?
+  Ok((waiting, refused, got, await Channel.try_recv(ch)?))
+}
+
+async fn offer(ch: Channel[Int]) -> Result[(Bool, Bool), String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  let first = await Channel.try_send(ch, 7)?
+  Ok((first, await Channel.try_send(ch, 8)?))
+}
+
+async fn shut(ch: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  await Channel.close(ch)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let ch = await Channel.new[Int](0)?
+  println(await Channel.try_send(ch, 1))
+  println(await Channel.try_recv(ch))
+  println(await Task.zip(produce(ch, 3), consume(ch)))
+  println(await Channel.send(ch, 1))
+  println(await Channel.recv(ch))
+  println(await Channel.try_recv(ch))
+
+  let a = await Channel.new[Int](0)?
+  println(await Task.zip(put(a, 5), inspect(a)))
+  println(await Task.zip(offer(a), Channel.recv(a)))
+  // A sender that gave up delivers nothing, and the next one is not hurt.
+  println(await Task.timeout(5, put(a, 1)))
+  println(await Channel.try_recv(a))
+  println(await Task.zip(Task.timeout(5, put(a, 2)), later(a, 3, 20), get(a, 10)))
+  println(await Task.join(put(a, 1), put(a, 2), put(a, 3), shut(a)))
+
+  // `select` meets a sender, and leaves the other channel at once.
+  let b = await Channel.new[Int](0)?
+  let c = await Channel.new[Int](0)?
+  println(await Task.zip(Channel.select([b, c]), later(c, 6, 2)))
+  println(await Channel.try_send(b, 1))
+  println(await Task.zip(put(b, 8), put(c, 9), Channel.select([c, b]), Channel.select([c, b])))
+  println(await Task.zip(shut(b), Channel.select([c, b])))
+  println(await Channel.recv(c))
+  Ok(())
+}

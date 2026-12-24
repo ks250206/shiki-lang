@@ -1,0 +1,19 @@
+// `Broadcast.send` returns the number of subscriptions so far. The collector
+// of a Wasm module tells nobody that a receiver is gone (ADR 0367).
+async fn once(bus: Broadcast[Int]) -> Result[Int, String] effects { Async } {
+  let _ = await Broadcast.subscribe(bus)?
+  await Broadcast.send(bus, 1)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let bus = await Broadcast.new[Int](2)?
+  println(await Broadcast.send(bus, 0))
+  println(await once(bus))
+  println(await Broadcast.send(bus, 2))
+  let rx = await Broadcast.subscribe(bus)?
+  let copy = rx
+  println(await Broadcast.send(bus, 3))
+  println((await Broadcast.recv(copy), await Broadcast.try_recv(rx)))
+  println(await once(bus))
+  Ok(())
+}

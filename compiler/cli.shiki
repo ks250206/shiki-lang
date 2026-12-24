@@ -22,6 +22,7 @@ import core_bin
 import dump
 import features
 import format as fmt
+import hir
 import link
 import lexer
 import origin
@@ -247,21 +248,20 @@ fn stage2_syntax(source: String) -> Bool {
   false
 }
 
-// ADR 0326. Outside Native Core, the host owns the nominal subscription
-// prelude and the move analysis for affine channel payloads. Match
-// identifier tokens so a comment or string in the compiler itself cannot
-// request a handoff. Native Core lowers `generator fn` (ADR 0351) and the
-// synchronization primitives (ADR 0352) itself: only `Simd` and the stream of
-// an async generator have no Core type. `coroutines` says that the target
-// lowers `generator fn`, as Wasm does too (ADR 0367).
-fn host_requirement(pkg: Package, native: Bool, coroutines: Bool) -> Option[resolve.Problem] {
-  let generators = pkg.host_syntax && !coroutines
-  let streams = pkg.host_syntax && coroutines
+// ADR 0326. Without `tasks` the host owns `generator fn`, the nominal
+// subscription prelude and the move analysis for affine channel payloads.
+// Match identifier tokens so a comment or string in the compiler itself cannot
+// request a handoff. Native and Wasm lower `generator fn` (ADR 0351) and the
+// synchronization primitives (ADR 0352, ADR 0367) themselves: only `Simd` and
+// the stream of an async generator have no Core type.
+fn host_requirement(pkg: Package, tasks: Bool) -> Option[resolve.Problem] {
+  let generators = pkg.host_syntax && !tasks
+  let streams = pkg.host_syntax && tasks
   let mut used: Map[String, resolve.Loc] = Map.new()
   let mut declared: Set[String] = Set.new()
-  let names = if native { ["Simd"] } else { ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"] }
+  let names = if tasks { ["Simd"] } else { ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"] }
   for (file, (name, source)) in pkg.sources.iter().enumerate() {
-    if name == "std.sync" && !native {
+    if name == "std.sync" && !tasks {
       return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
     if !generators && !streams && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
@@ -342,8 +342,8 @@ async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) ->
 
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
-async fn extended_host(pkg: Package, coroutines: Bool) -> Bool effects { Async, FileSystem } {
-  let d = match host_requirement(pkg, false, coroutines) {
+async fn extended_host(pkg: Package, tasks: Bool) -> Bool effects { Async, FileSystem } {
+  let d = match host_requirement(pkg, tasks) {
     Some(d) => d,
     None => return false,
   }
@@ -371,6 +371,10 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   // The full checker resolves traits, host effects and generic decoders that
   // the bootstrap checker cannot yet model. The host rechecks the whole
   // package before compiling it or considering a runner.
+  // A limit that ADR 0367 states for messages on Wasm is the final answer.
+  if wasmgc.limit(d) {
+    return false
+  }
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002" || d.code == "SHK-M001"
   if d.code == "SHK-I002" && d.message.contains("imported constants") { host = true }
   if !host {
@@ -665,15 +669,7 @@ fn a_retry_never_hides_a_compiler_bug() {
   assert code(retried(first, Err(bug))) == code(Err(bug)) && code(retried(missing, Err(bug))) == code(Err(bug))
 }
 
-pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  // A program that needs no prelude is rejected with one of these. Try it
-  // again with the prelude, which then either lowers or explains the reason.
-  let prefixes = ["prelude ", "<prelude>.", "BinaryHeap", "Deque", "Map", "Set", "Iterator[", "method ", "call Array.", "call Map", "call Set", "call SortedMap", "call SortedSet", "call Deque", "call BinaryHeap", "call Int.", "**", "fixed ", "format specifier", "Complex["]
-  d.code == "SHK-B001" && match d.message.strip_prefix("unsupported Core ") {
-    Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }),
-    None => false,
-  }
-}
+pub fn needs_prelude(d: resolve.Problem) -> Bool { hir.needs_prelude(d) }
 
 async fn service(name: String, flags: Array[String]) -> Result[Unit, String] effects { Async, Console, Process } {
   print(await answer(name, flags)?)
@@ -1139,7 +1135,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
-    if let Some(d) = host_requirement(pkg, true, true) {
+    if let Some(d) = host_requirement(pkg, true) {
       let _ = await translate_host(pkg.sources)?
       return await rejected(d, pkg, pipeline, out, emit, json)
     }
@@ -1313,7 +1309,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
         Ok(pair) => pair,
-        Err(d) if needs_prelude(d) => {
+        Err(d) if hir.needs_prelude(d) => {
           let prelude = await prelude_parts()?
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
           match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.configured(sources, files, file, lines, trace_files, disabled) }) {

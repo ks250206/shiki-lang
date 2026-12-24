@@ -1,0 +1,36 @@
+enter third
+leave third
+enter first
+leave first
+enter second
+leave second
+[Ok("third"), Ok("first"), Ok("second")]
+enter late
+leave late
+enter next
+leave next
+(Err("timeout"), Ok("next"))
+enter long
+leave long
+enter patient
+leave patient
+(Ok("long"), Err("timeout"), Ok("patient"))
+enter busy
+leave busy
+(Ok("busy"), (1, Ok("nap")))
+enter a
+leave a
+enter b
+leave b
+enter c
+leave c
+enter d
+leave d
+[Ok("a"), Ok("b"), Ok("c"), Ok("d")]
+[Ok(Ok(())), Ok(Ok(())), Ok(Ok(()))]
+Ok(3)
+Err("message exceeds 64 KiB")
+Ok("prior")
+Ok("prior!")
+Err("cyclic resource ownership")
+Ok(true)

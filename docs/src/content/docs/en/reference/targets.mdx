@@ -243,9 +243,9 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (Core) | ✅ | ✅ | ⚠️ (Core) |
 | `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (pure exports) |
-| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ⚠️ (await) | ❌ | ✅ | ✅ | ⚠️ (sync exports) |
-| `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
-| `Atomic` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (sync exports) |
+| `Channel` / `Mutex` / `Semaphore` / `Watch` / `Broadcast` (`std.sync`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `Atomic` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ⚠️ (`shiki:json`, dynamic `Value`) | ✅ | ✅ | ❌ |
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️ (calendar) | ✅ | ✅ | ❌ (`calendar`) |
@@ -263,6 +263,14 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
+
+On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combinators in turn. `Channel` and every function of `std.sync` work, and no operation is refused for lack of threads. These points differ from the other backends:
+
+- `Channel.new(0)` creates a channel that hands a value over when a sender and a receiver meet. The interpreter, Native and JavaScript return `Err("expected a capacity of 1..1024")`.
+- `Broadcast.send` returns how many times `Broadcast.subscribe` has succeeded so far. The number does not go down when a receiver is dropped.
+- A computation that never waits is not interrupted, so `Task.timeout` cannot stop `while true {}`.
+- `Task.sleep` and time limits follow a logical clock and do not take real time.
+- Sending a trait object (`dyn`) is refused with `SHK-B001`. On `wasm-gc` so are a `Map` or `Set` with `String` keys and an `affine` record.
 
 ## Verifying JWTs
 

@@ -1,0 +1,62 @@
+// Every function of `std.sync`.
+import std.sync
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let a: Channel[Int] = await sync.channel[Int](2)?
+  let b: Channel[Int] = await sync.channel[Int](2)?
+  println(await sync.send(a, 1))
+  println(await sync.try_send(b, 2))
+  println(await sync.len(a))
+  println(await sync.select([a, b]))
+  println(await sync.select_from([a, b], -1))
+  println(await sync.try_recv(a))
+  println(await Task.zip(sync.recv(a), sync.send(a, 3)))
+  println(await sync.close(a))
+  println(await sync.is_closed(a))
+  println(await sync.recv(a))
+
+  let text = await sync.mutex("state")?
+  println(await sync.mutex_update(text, fn(v: String) { (v + "!", v.len()) }))
+  println(await sync.mutex_update(text, fn(v: String) { (v, v) }))
+  let gate = await sync.semaphore(2)?
+  println(await Semaphore.with(gate, sync.len(b)))
+  println(await sync.semaphore(0))
+
+  let i = await sync.atomic_int(5)?
+  println(await sync.atomic_store_int(i, 6))
+  println(await sync.atomic_add_int(i, 4))
+  println(await sync.atomic_cas_int(i, 10, 11))
+  println(await sync.atomic_load_int(i))
+  println(await sync.atomic_add_int(i, Int.MAX))
+  let flag = await sync.atomic_bool(false)?
+  println(await sync.atomic_store_bool(flag, true))
+  println(await sync.atomic_cas_bool(flag, false, true))
+  println(await sync.atomic_load_bool(flag))
+  // `std.sync` has no comparison for F64, and `Atomic` compares bits.
+  let real = await sync.atomic_f64(0.0)?
+  println(await Atomic.compare_exchange(real, -0.0, 1.0))
+  println(await sync.atomic_store_f64(real, F64.NAN))
+  println(await Atomic.compare_exchange(real, F64.NAN, 2.5))
+  println(await sync.atomic_load_f64(real))
+
+  let w = await sync.watch([1])?
+  let seen = await sync.watch_version(w)?
+  println(await sync.watch_send(w, [1, 2]))
+  println(await sync.watch_get(w))
+  println(await sync.watch_changed(w, seen))
+  println(await sync.watch_close(w))
+  println(await sync.watch_is_closed(w))
+  println(await sync.watch_send(w, []))
+
+  let bus = await sync.broadcast[String](1)?
+  let rx = await sync.broadcast_subscribe(bus)?
+  println(await sync.broadcast_try_recv(rx))
+  println(await sync.broadcast_send(bus, "one"))
+  println(await sync.broadcast_send(bus, "two"))
+  println(await sync.broadcast_recv(rx))
+  println(await sync.broadcast_recv(rx))
+  println(await sync.broadcast_close(bus))
+  println(await sync.broadcast_recv(rx))
+  println((a, text, gate, i, w, bus, rx))
+  Ok(())
+}

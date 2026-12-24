@@ -269,7 +269,6 @@ fn fold(defs: Ops, op: Op) -> Option[Literal] {
 fn const_fold(f: Function) -> Function {
   let mut defs = definitions(f)
   let mut blocks: Array[Block] = []
-  let mut decided = false
   for b in f.blocks {
     let mut instructions: Array[Instruction] = []
     for i in b.instructions {
@@ -293,7 +292,7 @@ fn const_fold(f: Function) -> Function {
     blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
   }
   let folded = Function { blocks, ..f }
-  if stranded(folded) { unreachable_blocks(folded) } else { folded }
+  if decided || stranded(folded) { unreachable_blocks(folded) } else { folded }
 }
 
 // Whether no path reaches a `resume`: a cleanup such as

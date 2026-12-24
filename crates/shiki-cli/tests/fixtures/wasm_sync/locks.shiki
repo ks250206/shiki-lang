@@ -1,0 +1,53 @@
+// Permits go to the waiter that came first. An expired or cancelled holder or
+// waiter leaves the lock free.
+struct Holder { child: Option[Mutex[Holder]] }
+
+async fn hold(label: String, ms: Int) -> String effects { Async, Clock, Console } {
+  println("enter " + label)
+  defer { println("leave " + label) }
+  let _ = await Task.sleep(ms)
+  label
+}
+
+async fn after(ms: Int, m: Mutex, label: String) -> Result[String, String] effects { Async, Clock, Console } {
+  await Task.sleep(ms)?
+  await Mutex.with(m, hold(label, 5))
+}
+
+async fn change(counter: Atomic) -> Result[Unit, String] effects { Async, Clock } {
+  let old = await Atomic.load(counter)?
+  (await Task.sleep(4))?
+  assert await Atomic.compare_exchange(counter, old, old + 1)?
+  Ok(())
+}
+
+async fn nap(ms: Int) -> Result[String, String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  Ok("nap")
+}
+
+async fn race(m: Mutex) -> (Int, Result[String, String]) effects { Async, Clock, Console } {
+  await Task.select(after(1, m, "loser"), nap(3))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let m = await Mutex.new()?
+  println(await Task.join(after(2, m, "third"), after(0, m, "first"), after(1, m, "second")))
+  // The holder expires, then a waiter does.
+  println(await Task.zip(Task.timeout(3, Mutex.with(m, hold("late", 50))), after(1, m, "next")))
+  println(await Task.zip(Mutex.with(m, hold("long", 10)), Task.timeout(3, after(1, m, "never")), after(2, m, "patient")))
+  println(await Task.zip(Mutex.with(m, hold("busy", 6)), race(m)))
+  let s = await Semaphore.new(2)?
+  println(await Task.join(Semaphore.with(s, hold("a", 4)), Semaphore.with(s, hold("b", 2)), Semaphore.with(s, hold("c", 1)), Semaphore.with(s, hold("d", 1))))
+  let counter = await Atomic.new(0)?
+  println(await Task.join(Mutex.with(m, change(counter)), Mutex.with(m, change(counter)), Mutex.with(m, change(counter))))
+  println(await Atomic.load(counter))
+  let text = await Mutex.new("prior")?
+  println(await Mutex.with(text, fn(v: String) { ("x".repeat(65537), ()) }))
+  println(await Mutex.with(text, fn(v: String) { (v + "!", v) }))
+  println(await Mutex.with(text, fn(v: String) { (v, v) }))
+  let cell = await Mutex.new(Holder { child: None })?
+  println(await Mutex.with(cell, fn(c: Holder) { (Holder { child: Some(cell) }, ()) }))
+  println(await Mutex.with(cell, fn(c: Holder) { (c, c.child.is_none()) }))
+  Ok(())
+}

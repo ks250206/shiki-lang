@@ -167,12 +167,17 @@ pub const TASK_OPERATIONS: Array[String] = [
   "Wit.count", "Wit.int", "Wit.f64", "Wit.f32", "Wit.bool", "Wit.char", "Wit.text", "Wit.size"
 ]
 
-pub fn uses_tasks(p: ir.Program) -> Bool {
+pub fn uses_tasks(p: ir.Program) -> Bool { performs(p, fn(name: String) { true }) }
+
+// Whether the program performs an operation of the task runtime that `wanted`
+// names.
+pub fn performs(p: ir.Program, wanted: fn(String) -> Bool) -> Bool {
   for f in p.functions {
     for b in f.blocks {
       for i in b.instructions {
         if let ir.Op.Perform(k, _) = i.op {
-          if TASK_OPERATIONS.contains(p.operations[k].item.name) {
+          let name = p.operations[k].item.name
+          if TASK_OPERATIONS.contains(name) && wanted(name) {
             return true
           }
         }

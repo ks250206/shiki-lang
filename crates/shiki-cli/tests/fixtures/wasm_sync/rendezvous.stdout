@@ -1,0 +1,20 @@
+Ok(false)
+Ok(None)
+sent 0
+sent 1
+sent 2
+(Ok(()), Ok(3))
+Err("channel closed")
+Ok(None)
+Err("channel closed")
+(Ok(()), Ok((0, false, Some(5), None)))
+(Ok((true, false)), Ok(Some(7)))
+Err("timeout")
+Ok(None)
+(Err("timeout"), Ok(()), Ok(Some(3)))
+[Err("channel closed"), Err("channel closed"), Err("channel closed"), Ok(())]
+(Ok((1, Some(6))), Ok(()))
+Ok(false)
+(Ok(()), Ok(()), Ok((0, Some(9))), Ok((1, Some(8))))
+(Ok(()), Ok((1, None)))
+Err("deadlock: every task is waiting on a channel or lock")

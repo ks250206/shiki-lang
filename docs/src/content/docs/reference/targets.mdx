@@ -243,9 +243,9 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 純粋計算・全 29 組み込み型・自動微分 | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (Core) | ✅ | ✅ | ⚠️ (Core) |
 | `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (ライブラリ純粋) |
-| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ⚠️ (await) | ❌ | ✅ | ✅ | ⚠️ (同期エクスポート) |
-| `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
-| `Atomic` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (同期エクスポート) |
+| `Channel` / `Mutex` / `Semaphore` / `Watch` / `Broadcast` (`std.sync`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `Atomic` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ⚠️ (`shiki:json`, 動的 `Value`) | ✅ | ✅ | ❌ |
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️（暦計算） | ✅ | ✅ | ❌ (`calendar`) |
@@ -263,6 +263,14 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Simd` と `Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。
+
+`wasm-gc`・`wasm`・`wasip2` では、1 本のスレッドが `Task` の子を順に進めます。`Channel` と `std.sync` のすべての関数が動き、スレッドを理由に使えない操作はありません。ほかの実行方法と異なるのは次の点です。
+
+- `Channel.new(0)` は、送信側と受信側が揃ったときに値を渡すチャネルを作ります。インタプリタ・ネイティブ・JavaScript では `Err("expected a capacity of 1..1024")` です。
+- `Broadcast.send` は、それまでに `Broadcast.subscribe` が成功した回数を返します。受信側を捨てても数は減りません。
+- 待機を含まない計算は途中で止まりません。`while true {}` を `Task.timeout` で打ち切ることはできません。
+- `Task.sleep` と期限は論理時計で進み、実時間は待ちません。
+- トレイトオブジェクト（`dyn`）を値として送ると `SHK-B001` になります。`wasm-gc` では、`String` をキーに持つ `Map` と `Set`、`affine` なレコードも送れません。
 
 ## JWT の検証
 
