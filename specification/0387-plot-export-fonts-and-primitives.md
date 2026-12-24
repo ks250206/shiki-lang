@@ -1,7 +1,6 @@
 # ADR 0387: Fonts and drawing primitives for `std.plot.export`
 
-Accepted for the font section (issue #710). Epic #709. Issues #711, #712 and
-#713 will add their sections here. Extends [ADR 0346](0346-std-plot-scene-ir-and-export.md).
+Accepted for fonts (#710), clipping (#711), and RGBA tiles, CMYK vector export and PDF compression (#713). Epic #709. Issue #712 will add its section here. Extends [ADR 0346](0346-std-plot-scene-ir-and-export.md).
 
 ## Text measurement, font families and fallback (#710)
 
@@ -155,3 +154,139 @@ EPS outlines and with the painted pixels at 144 dpi. The CLI suite requires the
 same PDF, EPS and PNG bytes from the interpreter and the native target. With a
 Stage 2 compiler the native target is Native Core. `scripts/check_plot_scene.py`
 runs the same comparison there.
+
+## Nested clips, non-rectangular clip paths and SVG `clipPath` (#711)
+
+### Context
+
+`validate_scene` rejected nested `Clip(Rect)` marks, limiting every scene to a
+single active clip rectangle, and could not express non-rectangular clip shapes
+such as circular polar plots or polygonal masks. `std.plot.export.svg` rejected
+the `clip-path` attribute, so clipped scenes could not survive SVG import or
+round-trip through `to_svg` and `parse_svg`.
+
+### Scene IR and validation
+
+`Mark` gains `ClipPath(Array[Array[Point]])`, paired with `EndClip` in the same
+flat display list as `Clip(Rect)`.
+
+* `Clip(Rect)` and `ClipPath(contours)` nest freely up to depth 32 (`Err("clip
+  nesting too deep")` above that). Nested clips intersect all active regions on
+  the clip stack.
+* `ClipPath` requires at least one contour, at least three finite points per
+  contour (coordinates within `±1e7`), and balanced `EndClip` marks. Contours
+  are implicitly closed and use the non-zero winding rule across every backend.
+* `Clip(Rect)` keeps its existing signature and behavior for single-level clips.
+
+### Export backends
+
+* **SVG (`to_svg` / `scene_svg`)**: collects all clip definitions into a
+  top-level `<defs><clipPath id='clip…'>…</clipPath></defs>` block (`<rect>`
+  for `Clip`, `<path d='…Z'/>` for `ClipPath`) and emits `<g
+  clip-path='url(#clip…)'>` … `</g>`. Unclipped scenes omit `<defs>` and remain
+  byte-identical.
+* **PDF (`vector.pdf`)**: emits `q x y w h re W n` for `Clip`, `q` + contour
+  path (`m`/`l`/`h`) + `W n` for `ClipPath`, and `Q` for `EndClip`. Because PDF
+  `W n` intersects with the current clipping path and `q`/`Q` saves and restores
+  graphics state, arbitrary nesting intersects directly.
+* **EPS (`vector.eps`)**: emits `gsave x y w h rectclip` for `Clip`, `gsave
+  newpath` + contour path + `clip newpath` for `ClipPath`, and `grestore` for
+  `EndClip`.
+* **Bitmap (`bitmap.rasterize`)**: maintains a clip stack of intersected pixel
+  bounding boxes plus an optional per-strip 8-bit coverage mask (`0..=255`).
+  Rectangular clips only narrow the bounding box, keeping zero extra overhead
+  for unmasked scenes. `ClipPath` rasterizes its contours with the same
+  four-subpixel non-zero winding scanline as filled shapes and multiplies its
+  coverage with any parent mask; strokes, fills and raster tiles attenuate by
+  the active mask and leave pixels outside the intersection untouched.
+
+### SVG importer (`std.plot.export.svg`)
+
+* Parses `<clipPath id='…'>` inside `<defs>` (or at top level) containing
+  `<rect>`, `<polygon>`, `<circle>`, `<ellipse>` and `<path>` elements, with
+  transforms on `<clipPath>`, its child shapes, and the referencing element.
+  `<polygon>` is also accepted as a regular SVG shape.
+* Supports `clip-path='url(#…)'` (and `clip-path='none'`) on `<g>`, leaf shapes,
+  `<image>`, `<text>`, and chained `<clipPath>` definitions, including nested
+  groups. A single axis-aligned positive-scale `<rect>` clip imports back as
+  `Clip(Rect)`; rotated rectangles, paths, polygons, circles, ellipses and
+  multi-shape `clipPath` definitions import as `ClipPath(contours)`.
+* Rejects missing `clipPath` targets (`Err("unknown clipPath: …")`), direct or
+  indirect cycles (`Err("cyclic clipPath reference: …")`, even if unreferenced),
+  unsupported `clipPathUnits` values other than `userSpaceOnUse`, empty
+  `clipPath` definitions, and clip chains deeper than 32.
+* Scenes containing nested `Clip` and `ClipPath` marks round-trip cleanly from
+  `to_svg()` through `parse_svg()`.
+
+## RGBA raster tiles, CMYK vector output and PDF compression (#713)
+
+### Context
+
+`RasterTile` accepted only opaque `image.Rgb8`, preventing transparent missing
+cells (`NaN`) or semi-transparent heatmap overlays. Vector PDF and EPS writers
+emitted RGB only, and PDF image/content stream compression needed explicit
+verification and clarity around `flate.encode_raw`.
+
+### RGBA transparent `RasterTile`
+
+* `validate_scene` accepts both `image.Rgb8` and `image.Rgba8` (straight alpha)
+  in `Bitmap(RasterTile)`. `plot.image_tile` keeps flattening alpha against
+  white to `Rgb8` for backward compatibility; `plot.rgba_tile(box, im)` builds
+  a validated `Rgba8` tile without flattening.
+* **PDF**: splits `Rgba8` into a color stream (`/DeviceRGB` or `/DeviceCMYK`)
+  and an 8-bit `/DeviceGray` soft-mask Image XObject referenced via `/SMask <id>
+  0 R` on the parent Image XObject (omitting `/Matte` so straight-alpha samples
+  composite over arbitrary page backdrops per PDF 1.4 §7.5.4).
+* **EPS**: PostScript Level 2 has no native image soft-mask operator, so
+  `Rgba8` tiles are composited over opaque white before encoding as 3-channel
+  RGB or 4-channel CMYK `colorimage`, matching EPS matting of translucent vector
+  paints.
+* **Bitmap**: performs Porter-Duff source-over compositing (`out = a * src + (1
+  - a) * dst`) for `Rgba8` tiles over whatever shapes or background already
+  exist on the canvas, leaving fully transparent pixels (`alpha == 0`) untouched.
+* **SVG**: `tile_uri` writes color-type 6 (RGBA8) PNG data URIs without host
+  codecs. `std.plot.export.svg` decodes 8-bit RGB and RGBA PNG data URIs
+  (including PNG filters 0–4) directly via `std.compress.unzlib_bytes_limit` so
+  `Rgba8` tiles preserve their alpha channel on round-trip.
+
+### CMYK color space for PDF and EPS
+
+| Symbol | Purpose |
+| --- | --- |
+| `ColorSpace` | `Rgb` (default) or `Cmyk` |
+| `ExportOptions` | `dpi: Int = 600`, `color_space: ColorSpace = Rgb`, `fonts: Option[Fonts] = None` |
+| `encode_options(page, kind, opts)` | Export with color space and optional loaded fonts |
+| `pdf_cmyk(page)` / `eps_cmyk(page)` | Shortcuts for CMYK PDF and EPS with bundled Plate Sans |
+
+* Default `encode`, `encode_with`, `pdf` and `eps` remain RGB and byte-identical
+  to prior releases. Requesting `ColorSpace.Cmyk` for SVG or bitmap formats
+  returns `Err`.
+* RGB channels `(r, g, b)` convert to CMYK via `max = max(r, g, b)`, `K = 1 -
+  max`, and for `max > 0`: `C = (max - r) / max`, `M = (max - g) / max`, `Y =
+  (max - b) / max`; pure black `(0, 0, 0)` maps cleanly to `(0, 0, 0, 1)`.
+* **PDF CMYK**: emits `k` / `K` fill and stroke operators (for shapes and text)
+  and `/ColorSpace /DeviceCMYK` on Image XObjects (still paired with `/SMask`
+  when the source tile is `Rgba8`).
+* **EPS CMYK**: emits `setcmykcolor` for shapes and text outlines and 4-channel
+  `false 4 colorimage` for raster tiles.
+
+### PDF zlib compression
+
+`std.plot.export.flate.encode_raw(data)` (wrapping `encode(data, 0)`, where `0`
+is the PNG scanline stride, not compression level) compresses PDF page content
+streams, RGB/CMYK Image XObject streams, and `/SMask` streams with
+`std.compress.zlib_bytes` (DEFLATE default compression level 6) and emits
+`/Filter /FlateDecode`. Streams larger than 512 KiB are compressed in 16 KiB
+blocks joined with byte-aligned sync markers so high-DPI rasters remain
+compressed without exceeding the Wasm byte limit.
+
+### Verification (#711 & #713)
+
+`tests/plot-scene/clip_rgba_cmyk.shiki` checks nested `Clip` + `ClipPath`
+intersections across SVG, PDF, EPS and Bitmap (including pixel checks outside
+and inside the intersection and SVG round-trip), missing and cyclic `clipPath`
+rejections, `Rgba8` compositing over colored backdrops, PDF `/SMask`, EPS white
+matting, CMYK PDF (`k`/`K`/`/DeviceCMYK`) and EPS (`setcmykcolor`/`4 colorimage`)
+with unchanged RGB defaults, and zlib compression shrinkage plus round-trip
+inflation for both normal and >512 KiB high-DPI raster PDFs. Both the
+interpreter and the native target must emit identical output.

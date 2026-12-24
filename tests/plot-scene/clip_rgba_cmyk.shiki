@@ -1,0 +1,381 @@
+// Issues #711 & #713, ADR 0387. Nested/path clips, SVG clipPath, RGBA tiles,
+// CMYK vector export, and PDF zlib compression.
+import std.plot as p
+import std.plot.export as ex
+import std.plot.export.svg as svg_reader
+import std.bytes
+import std.color
+import std.compress
+import std.image
+
+fn pt(x: F64, y: F64) -> p.Point { p.Point { x, y } }
+fn rect_pts(x: F64, y: F64, w: F64, h: F64) -> Array[p.Point] {
+  [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h), pt(x, y)]
+}
+fn rgba(r: F64, g: F64, b: F64, a: F64) -> color.Rgba { color.rgba(r, g, b, a).unwrap() }
+fn has(data: bytes.Bytes, text: String) -> Bool {
+  bytes.index_of(data.to_array(), bytes.utf8(text).unwrap()).is_some()
+}
+fn pixel(im: image.Image, x: Int, y: Int) -> (Int, Int, Int) {
+  let k = (y * im.width + x) * 3
+  (im.data.at(k), im.data.at(k + 1), im.data.at(k + 2))
+}
+
+// Extract and inflate a numbered PDF stream object (e.g. "4 0 obj\n").
+fn pdf_stream(pdf: bytes.Bytes, obj_num: Int, limit: Int) -> Result[(String, bytes.Bytes, Int), String] {
+  let marker = obj_num.to_string() + " 0 obj\n"
+  let at = bytes.index_of(pdf.to_array(), bytes.utf8(marker)?).ok_or("missing object " + obj_num.to_string())? + marker.len()
+  let window = pdf.slice(at, (at + 320).min(pdf.len()))?
+  let s_off = bytes.index_of(window.to_array(), bytes.utf8("stream\n")?).ok_or("missing stream")?
+  let dict = window.slice(0, s_off)?.to_utf8()?
+  let len_pos = dict.find("/Length ").ok_or("missing /Length")? + 8
+  let mut size = 0
+  for ch in dict.substring(len_pos, dict.len()).unwrap_or("").chars() {
+    let code = ch.to_int()
+    if code >= 48 && code <= 57 { size = 10 * size + code - 48 } else { break }
+  }
+  let start = at + s_off + 7
+  let raw = pdf.slice(start, start + size)?
+  let body = if dict.contains("/FlateDecode") { compress.unzlib_bytes_limit(raw, limit)? } else { raw }
+  Ok((dict, body, size))
+}
+
+fn check_clip_validation() -> Result[Unit, String] {
+  let base = p.Scene { width_mm: 25.4, height_mm: 25.4, title: "", marks: [] }
+  let r = p.Rect { x: 1.0, y: 1.0, w: 10.0, h: 10.0 }
+  let tri = [pt(0.0, 0.0), pt(10.0, 0.0), pt(5.0, 10.0), pt(0.0, 0.0)]
+
+  // Balanced nesting up to 32 levels succeeds; 33 levels fails cleanly.
+  let mut deep32: Array[p.Mark] = []
+  for i in 0..<32 {
+    deep32 = deep32.push(if i % 2 == 0 { p.Clip(r) } else { p.ClipPath([tri]) })
+  }
+  for _ in 0..<32 { deep32 = deep32.push(p.EndClip) }
+  p.validate_scene(p.Scene { marks: deep32, ..base })?
+
+  let mut deep33: Array[p.Mark] = [p.Clip(r)]
+  deep33 = deep33.concat(deep32).push(p.EndClip)
+  assert p.validate_scene(p.Scene { marks: deep33, ..base }) == Err("clip nesting too deep")
+
+  // Malformed clips are rejected.
+  assert p.validate_scene(p.Scene { marks: [p.ClipPath([])], ..base }) == Err("empty clip path")
+  assert p.validate_scene(p.Scene { marks: [p.ClipPath([[pt(0.0, 0.0), pt(1.0, 1.0)]]), p.EndClip], ..base }) == Err("clip contour needs at least 3 points")
+  assert p.validate_scene(p.Scene { marks: [p.ClipPath([[pt(0.0, 0.0), pt(1e9, 0.0), pt(0.0, 1.0)]]), p.EndClip], ..base }) == Err("invalid path coordinate")
+  assert p.validate_scene(p.Scene { marks: [p.ClipPath([tri])], ..base }) == Err("unclosed clip")
+  assert p.validate_scene(p.Scene { marks: [p.EndClip], ..base }) == Err("unmatched clip end")
+  assert p.validate_scene(p.Scene { marks: [p.Clip(p.Rect { x: 0.0, y: 0.0, w: 0.0, h: 5.0 }), p.EndClip], ..base }) == Err("expected a positive finite clip rectangle")
+  Ok(())
+}
+
+fn check_nested_and_path_clips() -> Result[(bytes.Bytes, bytes.Bytes, bytes.Bytes), String] {
+  // 72x72 pt page (1 pt == 1 px at 72 dpi).
+  let outer = p.Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0 }
+  let triangle = [pt(20.0, 5.0), pt(65.0, 55.0), pt(5.0, 55.0), pt(20.0, 5.0)]
+  let full = rect_pts(0.0, 0.0, 72.0, 72.0)
+  let green_im = image.from_bytes(1, 1, image.Rgb8, bytes.from_array([0, 200, 0])?)?
+  let marks: Array[p.Mark] = [
+    p.Clip(outer),
+    p.ClipPath([triangle]),
+    p.Draw(p.Shape { contours: [full], ink: rgba(1.0, 0.0, 0.0, 1.0), width: 0.0, dash: [] }),
+    p.Draw(p.Shape { contours: [[pt(0.0, 40.0), pt(72.0, 40.0)]], ink: rgba(0.0, 0.0, 1.0, 1.0), width: 4.0, dash: [] }),
+    p.Bitmap(p.RasterTile { x: 35.0, y: 45.0, w: 30.0, h: 20.0, image: green_im }),
+    p.EndClip,
+    // Inside outer rect only (restored after popping triangle):
+    p.Draw(p.Shape { contours: [rect_pts(12.0, 12.0, 6.0, 6.0)], ink: color.from_hex("#800080")?.to_rgba(1.0)?, width: 0.0, dash: [] }),
+    // Outside outer rect (must be clipped away):
+    p.Draw(p.Shape { contours: [rect_pts(1.0, 1.0, 5.0, 5.0)], ink: rgba(1.0, 1.0, 0.0, 1.0), width: 0.0, dash: [] }),
+    p.EndClip,
+    // Unclipped again:
+    p.Draw(p.Shape { contours: [rect_pts(2.0, 64.0, 6.0, 6.0)], ink: rgba(0.0, 1.0, 1.0, 1.0), width: 0.0, dash: [] }),
+  ]
+  let scene = p.Scene { width_mm: 25.4, height_mm: 25.4, title: "Clips", marks }
+
+  // Bitmap pixel checks at 72 dpi.
+  let im = ex.rasterize(scene, 72)?
+  assert im.width == 72 && im.height == 72
+  // Inside both outer rect and triangle -> red (away from blue stroke & green tile).
+  assert pixel(im, 25, 30) == (255, 0, 0)
+  // Blue stroke inside intersection.
+  assert pixel(im, 25, 40) == (0, 0, 255)
+  // Green tile inside intersection (35..60 x 45..55, inside triangle).
+  assert pixel(im, 45, 50) == (0, 200, 0)
+  // Green tile outside outer rect (x=62) must stay white!
+  assert pixel(im, 62, 50) == (255, 255, 255)
+  // Inside outer rect [10..60] but outside triangle -> untouched white!
+  assert pixel(im, 55, 15) == (255, 255, 255)
+  assert pixel(im, 55, 58) == (255, 255, 255)
+  // Inside triangle but outside outer rect -> untouched white!
+  assert pixel(im, 20, 8) == (255, 255, 255)
+  // Purple box drawn after popping inner triangle (inside outer rect).
+  assert pixel(im, 15, 15) == (128, 0, 128)
+  // Yellow box outside outer rect was clipped.
+  assert pixel(im, 3, 3) == (255, 255, 255)
+  // Cyan box drawn after popping outer rect.
+  assert pixel(im, 5, 67) == (0, 255, 255)
+
+  // PDF structure checks.
+  let pdf = ex.pdf(scene)?
+  let (_, body_bytes, _) = pdf_stream(pdf, 4, 65536)?
+  let pdf_ops = body_bytes.to_utf8()?
+  assert pdf_ops.contains("10.0000 10.0000 50.0000 50.0000 re W n")
+  assert pdf_ops.contains("20.0000 5.0000 m\n65.0000 55.0000 l\n5.0000 55.0000 l\nh\nW n")
+  assert pdf_ops.contains("\nQ\n")
+
+  // EPS structure checks.
+  let eps = ex.eps(scene)?
+  let eps_text = eps.to_utf8()?
+  assert eps_text.contains("gsave 10.0000 10.0000 50.0000 50.0000 rectclip")
+  assert eps_text.contains("gsave newpath\n20.0000 5.0000 m\n65.0000 55.0000 l\n5.0000 55.0000 l\nh\nclip newpath")
+  assert eps_text.split("gsave").len() == eps_text.split("grestore").len()
+
+  // SVG export & round-trip checks.
+  let svg = scene.to_svg()?
+  assert svg.contains("<defs><clipPath id='clip0'><rect ")
+  assert svg.contains("<clipPath id='clip1'><path d='M20.000 5.000L65.000 55.000L5.000 55.000Z'/></clipPath></defs>")
+  assert svg.contains("<g clip-path='url(#clip0)'><g clip-path='url(#clip1)'>")
+  let imported = ex.parse_svg(svg)?
+  assert imported.marks == scene.marks
+  assert imported.to_svg()? == svg.replace("<title>Clips</title>", "<title></title>")
+  let im2 = ex.rasterize(imported, 72)?
+  assert im2.data == im.data
+
+  Ok((pdf, eps, ex.png(scene, 72)?))
+}
+
+fn sheet(body: String) -> String {
+  "<svg width='25.4mm' height='25.4mm' viewBox='0 0 72 72'>" + body + "</svg>"
+}
+
+fn check_svg_clip_import() -> Result[Unit, String] {
+  // Supported shapes inside clipPath: rect, polygon, circle, ellipse, path + transforms.
+  let rich = sheet(
+    "<defs>"
+    + "<clipPath id='c_poly' transform='translate(5,5)'><polygon points='0,0 40,0 20,40'/></clipPath>"
+    + "<clipPath id='c_circ'><circle cx='30' cy='30' r='20'/></clipPath>"
+    + "<clipPath id='c_ell'><ellipse cx='36' cy='36' rx='24' ry='12'/></clipPath>"
+    + "<clipPath id='c_rot'><rect x='10' y='10' width='20' height='20' transform='rotate(45,20,20)'/></clipPath>"
+    + "<clipPath id='c_chain' clip-path='url(#c_circ)'><rect x='20' y='20' width='30' height='30'/></clipPath>"
+    + "</defs>"
+    + "<g transform='translate(2,0)' clip-path='url(#c_poly)'><rect width='72' height='72' fill='#ff0000'/></g>"
+    + "<rect width='72' height='72' fill='#00ff00' clip-path='url(#c_chain)'/>"
+    + "<g clip-path='url(#c_ell)'><g clip-path='url(#c_rot)'><rect width='72' height='72' fill='#0000ff'/></g></g>"
+    + "<text x='10' y='30' clip-path='url(#c_circ)'>A</text>"
+    + "<rect x='0' y='0' width='2' height='2' fill='black' clip-path='none'/>"
+  )
+  let parsed = ex.parse_svg(rich)?
+  let im = ex.rasterize(parsed, 72)?
+  // Red polygon translated by (2,0) + (5,5) = (7,5) -> vertices (7,5), (47,5), (27,45).
+  // (27, 10) is inside the polygon and outside c_chain (y >= 20) -> pure red!
+  assert pixel(im, 27, 10) == (255, 0, 0)
+  // (60, 10) is outside all clips -> white!
+  assert pixel(im, 60, 10) == (255, 255, 255)
+  // (35, 35) is inside c_chain (c_circ intersect [20..50]^2) -> green (blue is inside rotated rect centered at 20,20)!
+  assert pixel(im, 42, 35) == (0, 255, 0)
+  // (48, 48) is inside [20..50]^2 but outside circle center (30,30) r=20 (dist ~25.4 > 20) -> NOT green!
+  assert pixel(im, 48, 48) == (255, 255, 255)
+  // Round-trip imported clipped SVG back through to_svg -> parse_svg.
+  let exported = parsed.to_svg()?
+  let rt = ex.parse_svg(exported)?
+  assert rt.to_svg()? == exported
+  let im_rt = ex.rasterize(rt, 72)?
+  assert pixel(im_rt, 27, 10) == (255, 0, 0) && pixel(im_rt, 60, 10) == (255, 255, 255)
+  assert pixel(im_rt, 42, 35) == (0, 255, 0) && pixel(im_rt, 48, 48) == (255, 255, 255)
+
+  // Missing clipPath reference.
+  assert ex.parse_svg(sheet("<g clip-path='url(#missing)'><rect width='10' height='10'/></g>")) == Err("unknown clipPath: missing")
+  assert ex.parse_svg(sheet("<rect width='10' height='10' clip-path='url(#missing)'/>")) == Err("unknown clipPath: missing")
+
+  // Direct and indirect cyclic clipPath references (even unreferenced).
+  assert ex.parse_svg(sheet("<defs><clipPath id='a' clip-path='url(#a)'><rect width='10' height='10'/></clipPath></defs><rect width='10' height='10'/>")) == Err("cyclic clipPath reference: a")
+  assert ex.parse_svg(sheet("<defs><clipPath id='a' clip-path='url(#b)'><rect width='10' height='10'/></clipPath><clipPath id='b' clip-path='url(#a)'><rect width='10' height='10'/></clipPath></defs><rect width='10' height='10'/>")) == Err("cyclic clipPath reference: a")
+  assert ex.parse_svg(sheet("<defs><clipPath id='a'><rect width='10' height='10' clip-path='url(#a)'/></clipPath></defs><g clip-path='url(#a)'><rect width='10' height='10'/></g>")) == Err("cyclic clipPath reference: a")
+
+  // Empty clipPath, bad clipPathUnits, bad clip-path syntax, clip-path on tspan.
+  assert ex.parse_svg(sheet("<defs><clipPath id='e'></clipPath></defs><rect width='10' height='10'/>")) == Err("empty clipPath")
+  assert ex.parse_svg(sheet("<defs><clipPath id='e'/></defs><rect width='10' height='10'/>")) == Err("empty clipPath")
+  assert ex.parse_svg(sheet("<defs><clipPath id='u' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath></defs><rect width='10' height='10'/>")).is_err()
+  assert ex.parse_svg(sheet("<g clip-path='invalid'><rect width='10' height='10'/></g>")).is_err()
+  assert ex.parse_svg(sheet("<defs><clipPath id='c'><rect width='10' height='10'/></clipPath></defs><text><tspan clip-path='url(#c)'>x</tspan></text>")).is_err()
+
+  // Budget accounting includes clip + EndClip marks.
+  let clipped = sheet("<defs><clipPath id='c'><rect width='10' height='10'/></clipPath></defs><g clip-path='url(#c)'><rect width='10' height='10'/></g>")
+  assert svg_reader.parse_limited(clipped, 3, 100)?.marks.len() == 3
+  assert svg_reader.parse_limited(clipped, 2, 100) == Err("SVG mark limit exceeded")
+  Ok(())
+}
+
+fn check_rgba_and_cmyk() -> Result[(bytes.Bytes, bytes.Bytes, bytes.Bytes, bytes.Bytes), String] {
+  // 2x2 RGBA8 tile: transparent red, 50% red, opaque green, ~25% yellow.
+  let raw_rgba = bytes.from_array([
+    255, 0, 0, 0,
+    255, 0, 0, 128,
+    0, 255, 0, 255,
+    255, 255, 0, 64,
+  ])?
+  let rgba_im = image.from_bytes(2, 2, image.Rgba8, raw_rgba)?
+  let rgb_im = image.from_bytes(2, 1, image.Rgb8, bytes.from_array([255, 0, 0, 0, 0, 0])?)?
+
+  // Backward compatibility: image_tile still mattes alpha against white to RGB8.
+  let matted = p.image_tile(p.Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, rgba_im)?
+  match matted {
+    p.Bitmap(t) => {
+      assert t.image.format == image.Rgb8
+      assert t.image.data.to_array() == [255, 255, 255, 255, 127, 127, 0, 255, 0, 255, 255, 191]
+    },
+    _ => return Err("expected bitmap"),
+  }
+
+  // Invalid tile formats are rejected.
+  let gray = image.from_bytes(1, 1, image.Gray8, bytes.from_array([42])?)?
+  assert p.validate_scene(p.Scene { width_mm: 25.4, height_mm: 25.4, title: "", marks: [p.Bitmap(p.RasterTile { x: 0.0, y: 0.0, w: 10.0, h: 10.0, image: gray })] }).is_err()
+
+  let marks: Array[p.Mark] = [
+    // Solid blue backdrop covering page.
+    p.Draw(p.Shape { contours: [rect_pts(0.0, 0.0, 72.0, 72.0)], ink: rgba(0.0, 0.0, 1.0, 1.0), width: 0.0, dash: [] }),
+    // Transparent RGBA8 tile over the blue backdrop.
+    p.rgba_tile(p.Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 }, rgba_im)?,
+    // Opaque RGB8 tile.
+    p.Bitmap(p.RasterTile { x: 44.0, y: 4.0, w: 20.0, h: 10.0, image: rgb_im }),
+    // Red fill, blue stroke, pure black text.
+    p.Draw(p.Shape { contours: [rect_pts(44.0, 20.0, 20.0, 10.0)], ink: rgba(1.0, 0.0, 0.0, 1.0), width: 0.0, dash: [] }),
+    p.Draw(p.Shape { contours: [[pt(44.0, 36.0), pt(64.0, 36.0)]], ink: rgba(0.0, 0.0, 1.0, 1.0), width: 2.0, dash: [] }),
+    p.text(p.translate(10.0, 60.0), "Arial", 10.0, "start", "CMYK", false, rgba(0.0, 0.0, 0.0, 1.0)),
+  ]
+  let scene = p.Scene { width_mm: 25.4, height_mm: 25.4, title: "RGBA+CMYK", marks }
+
+  // Bitmap Porter-Duff source-over compositing over blue (0, 0, 255).
+  let im = ex.rasterize(scene, 72)?
+  // (10, 10): top-left cell (alpha 0) -> pure blue backdrop untouched.
+  assert pixel(im, 10, 10) == (0, 0, 255)
+  // (30, 10): top-right cell (red 128/255 over blue) -> (128, 0, 127).
+  assert pixel(im, 30, 10) == (128, 0, 127)
+  // (10, 30): bottom-left cell (opaque green) -> (0, 255, 0).
+  assert pixel(im, 10, 30) == (0, 255, 0)
+  // (30, 30): bottom-right cell (yellow 64/255 over blue) -> (64, 64, 191).
+  assert pixel(im, 30, 30) == (64, 64, 191)
+
+  // SVG RGBA data URI round-trip preserves exact RGBA8 bytes.
+  let svg = scene.to_svg()?
+  let imported = ex.parse_svg(svg)?
+  match imported.marks[1] {
+    p.Bitmap(t) => {
+      assert t.image.format == image.Rgba8 && t.image.data == raw_rgba
+    },
+    _ => return Err("expected imported RGBA bitmap"),
+  }
+  assert ex.rasterize(imported, 72)?.data == im.data
+
+  // RGB PDF checks: /SMask present, exact RGB & alpha streams, /DeviceRGB only.
+  let pdf_rgb = ex.pdf(scene)?
+  assert pdf_rgb == ex.encode(scene, ex.Pdf, 72)?
+  assert pdf_rgb == ex.encode_options(scene, ex.Pdf, ex.ExportOptions { .. })?
+  assert has(pdf_rgb, "/ColorSpace /DeviceRGB") && !has(pdf_rgb, "/DeviceCMYK")
+  assert has(pdf_rgb, "/SMask 16 0 R") && has(pdf_rgb, "/ColorSpace /DeviceGray")
+  // Objects: 1..4 doc/page/content, 5..9 regular font, 10..14 bold font, 15 Im0, 16 SMask, 17 Im1.
+  let (d15, b15, _) = pdf_stream(pdf_rgb, 15, 65536)?
+  let (d16, b16, _) = pdf_stream(pdf_rgb, 16, 65536)?
+  assert d15.contains("/ColorSpace /DeviceRGB") && d15.contains("/SMask 16 0 R")
+  assert b15.to_array() == [255, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 0]
+  assert d16.contains("/ColorSpace /DeviceGray") && b16.to_array() == [0, 128, 255, 64]
+
+  // RGB EPS checks: white-matted hex for RGBA tile.
+  let eps_rgb = ex.eps(scene)?
+  assert eps_rgb == ex.encode_options(scene, ex.Eps, ex.ExportOptions { .. })?
+  let eps_rgb_text = eps_rgb.to_utf8()?
+  assert eps_rgb_text.contains("setrgbcolor") && !eps_rgb_text.contains("setcmykcolor")
+  assert eps_rgb_text.contains("false 3 colorimage") && eps_rgb_text.contains("ffffff ff7f7f 00ff00 ffffbf".replace(" ", ""))
+
+  // CMYK PDF checks.
+  let pdf_cmyk = ex.pdf_cmyk(scene)?
+  assert pdf_cmyk == ex.encode_options(scene, ex.Pdf, ex.ExportOptions { color_space: ex.Cmyk, .. })?
+  assert has(pdf_cmyk, "/ColorSpace /DeviceCMYK") && !has(pdf_cmyk, "/DeviceRGB")
+  assert has(pdf_cmyk, "/SMask 16 0 R") && has(pdf_cmyk, "/ColorSpace /DeviceGray")
+  let (_, c4, _) = pdf_stream(pdf_cmyk, 4, 65536)?
+  let cmyk_ops = c4.to_utf8()?
+  // Red fill: (0, 1, 1, 0) k; blue stroke: (1, 1, 0, 0) K; pure black text: (0, 0, 0, 1) k.
+  assert cmyk_ops.contains("0.0000 1.0000 1.0000 0.0000 k")
+  assert cmyk_ops.contains("1.0000 1.0000 0.0000 0.0000 K")
+  assert cmyk_ops.contains("0.0000 0.0000 0.0000 1.0000 k BT")
+  assert !cmyk_ops.contains(" rg") && !cmyk_ops.contains(" RG")
+  // Im1 (red + pure black RGB8) -> CMYK bytes [0, 255, 255, 0, 0, 0, 0, 255].
+  let (d17, b17, _) = pdf_stream(pdf_cmyk, 17, 65536)?
+  assert d17.contains("/ColorSpace /DeviceCMYK")
+  assert b17.to_array() == [0, 255, 255, 0, 0, 0, 0, 255]
+
+  // CMYK EPS checks.
+  let eps_cmyk = ex.eps_cmyk(scene)?
+  assert eps_cmyk == ex.encode_options(scene, ex.Eps, ex.ExportOptions { color_space: ex.Cmyk, .. })?
+  let eps_cmyk_text = eps_cmyk.to_utf8()?
+  assert eps_cmyk_text.contains("setcmykcolor") && !eps_cmyk_text.contains("setrgbcolor")
+  assert eps_cmyk_text.contains("false 4 colorimage") && !eps_cmyk_text.contains("false 3 colorimage")
+  assert eps_cmyk_text.contains("0.0000 0.0000 0.0000 1.0000 setcmykcolor")
+  assert eps_cmyk_text.contains("00ffff00000000ff")
+
+  // CMYK option rejected for non-vector formats.
+  assert ex.encode_options(scene, ex.Png, ex.ExportOptions { color_space: ex.Cmyk, .. }).is_err()
+  assert ex.encode_options(scene, ex.Svg, ex.ExportOptions { color_space: ex.Cmyk, .. }).is_err()
+
+  Ok((pdf_rgb, pdf_cmyk, eps_rgb, eps_cmyk))
+}
+
+fn check_pdf_compression() -> Result[(Int, Int, Int), String] {
+  // 1. Medium compressible raster (200x200 RGB = 120,000 raw bytes, single zlib call).
+  let mut med_buf = bytes.ByteBuf.with_capacity(120000)
+  for y in 0..<200 {
+    let band = (y / 20) * 25
+    for _x in 0..<200 {
+      med_buf = med_buf.push(band)?.push(128)?.push(255 - band)?
+    }
+  }
+  let med_raw = med_buf.to_bytes()
+  let med_im = image.from_bytes(200, 200, image.Rgb8, med_raw)?
+  let med_scene = p.Scene { width_mm: 50.8, height_mm: 50.8, title: "", marks: [p.Bitmap(p.RasterTile { x: 0.0, y: 0.0, w: 144.0, h: 144.0, image: med_im })] }
+  let med_pdf = ex.pdf(med_scene)?
+  assert med_pdf.len() < 10000
+  let (_, med_inflated, med_stream_len) = pdf_stream(med_pdf, 15, 130000)?
+  assert med_stream_len < 3000 && med_inflated == med_raw
+
+  // 2. Large high-DPI raster (> 512 KiB threshold: 500x400 RGB = 600,000 raw bytes,
+  //    exercises chunked DEFLATE compression in flate.encode_raw).
+  let mut big_buf = bytes.ByteBuf.with_capacity(600000)
+  for y in 0..<400 {
+    let v = (y / 40) * 25
+    for _x in 0..<500 {
+      big_buf = big_buf.push(v)?.push(v)?.push(255)?
+    }
+  }
+  let big_raw = big_buf.to_bytes()
+  let big_im = image.from_bytes(500, 400, image.Rgb8, big_raw)?
+  let big_scene = p.Scene { width_mm: 50.8, height_mm: 50.8, title: "", marks: [p.Bitmap(p.RasterTile { x: 0.0, y: 0.0, w: 144.0, h: 144.0, image: big_im })] }
+  let big_pdf = ex.pdf(big_scene)?
+  assert big_pdf.len() < 20000
+  let (_, big_inflated, big_stream_len) = pdf_stream(big_pdf, 15, 620000)?
+  assert big_stream_len < 10000 && big_inflated == big_raw
+
+  // 3. Compressible PDF content stream (300 repeated lines).
+  let mut line_marks: Array[p.Mark] = []
+  for i in 0..<300 {
+    let y = 1.0 + i.to_f64() * 0.4
+    line_marks = line_marks.push(p.Draw(p.Shape { contours: [[pt(2.0, y), pt(140.0, y)]], ink: rgba(0.1, 0.2, 0.3, 1.0), width: 0.5, dash: [] }))
+  }
+  let lines_scene = p.Scene { width_mm: 50.8, height_mm: 50.8, title: "", marks: line_marks }
+  let lines_pdf = ex.pdf(lines_scene)?
+  let (cdict, cinflated, clen) = pdf_stream(lines_pdf, 4, 200000)?
+  assert cdict.contains("/FlateDecode") && clen * 4 < cinflated.len()
+
+  Ok((med_stream_len, big_stream_len, clen))
+}
+
+fn main() effects { Console } {
+  check_clip_validation().unwrap()
+  let (clip_pdf, clip_eps, clip_png) = check_nested_and_path_clips().unwrap()
+  check_svg_clip_import().unwrap()
+  let (pdf_rgb, pdf_cmyk, eps_rgb, eps_cmyk) = check_rgba_and_cmyk().unwrap()
+  let (med_len, big_len, content_len) = check_pdf_compression().unwrap()
+  // Emit full deterministic outputs so interpreter and native core compare byte-for-byte.
+  for blob in [clip_pdf, clip_eps, clip_png, pdf_rgb, pdf_cmyk, eps_rgb, eps_cmyk] {
+    println(bytes.hex_bytes(blob).unwrap())
+  }
+  println((med_len, big_len, content_len))
+  println("ok")
+}

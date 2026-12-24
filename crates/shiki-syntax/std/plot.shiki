@@ -577,7 +577,7 @@ pub struct StyledSpan { pub span: Span, pub font: String }
 /// A label whose spans may use different font families.
 pub struct StyledText { pub transform: Matrix, pub font: String, pub anchor: String, pub spans: Array[StyledSpan] }
 pub struct RasterTile { pub x: F64, pub y: F64, pub w: F64, pub h: F64, pub image: image.Image }
-pub enum Mark { Draw(Shape), Label(Text), Bitmap(RasterTile), Clip(Rect), EndClip, Styled(StyledText) }
+pub enum Mark { Draw(Shape), Label(Text), Bitmap(RasterTile), Clip(Rect), EndClip, Styled(StyledText), ClipPath(Array[Array[Point]]) }
 pub struct Scene { pub width_mm: F64, pub height_mm: F64, pub title: String, pub marks: Array[Mark] }
 
 impl Text {
@@ -619,25 +619,48 @@ pub fn validate_scene(page: Scene) -> Result[Unit, String] {
   if !(page.width_mm > 0.0 && page.width_mm <= 1200.0 && page.height_mm > 0.0 && page.height_mm <= 1200.0) {
     return Err("invalid page dimensions")
   }
-  let mut clipped = false
+  let mut clip_depth = 0
   for mark in page.marks {
     match mark {
       Clip(r) => {
-        if clipped || !safe_rect(r) {
-          return Err("expected a non-nested positive clip")
+        if !safe_rect(r) {
+          return Err("expected a positive finite clip rectangle")
         }
-        clipped = true
+        if clip_depth >= 32 {
+          return Err("clip nesting too deep")
+        }
+        clip_depth += 1
+      },
+      ClipPath(contours) => {
+        if contours.is_empty() {
+          return Err("empty clip path")
+        }
+        if clip_depth >= 32 {
+          return Err("clip nesting too deep")
+        }
+        for path in contours {
+          if path.len() < 3 {
+            return Err("clip contour needs at least 3 points")
+          }
+          for p in path {
+            if !(p.x.abs() <= 1e7 && p.y.abs() <= 1e7) {
+              return Err("invalid path coordinate")
+            }
+          }
+        }
+        clip_depth += 1
       },
       EndClip => {
-        if !clipped {
+        if clip_depth == 0 {
           return Err("unmatched clip end")
         }
-        clipped = false
+        clip_depth -= 1
       },
       Bitmap(t) => {
         let im = t.image
-        if !safe_rect(Rect { x: t.x, y: t.y, w: t.w, h: t.h }) || im.format != image.Rgb8 || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * 3 {
-          return Err("expected a complete RGB8 tile")
+        let bpp = if im.format == image.Rgb8 { 3 } else if im.format == image.Rgba8 { 4 } else { 0 }
+        if !safe_rect(Rect { x: t.x, y: t.y, w: t.w, h: t.h }) || bpp == 0 || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * bpp {
+          return Err("expected a complete RGB8 or RGBA8 tile")
         }
       },
       Draw(s) => {
@@ -663,10 +686,18 @@ pub fn validate_scene(page: Scene) -> Result[Unit, String] {
       Styled(t) => { validate_text(t)? },
     }
   }
-  if clipped {
+  if clip_depth != 0 {
     return Err("unclosed clip")
   }
   Ok(())
+}
+
+/// Preserve straight alpha of an RGBA8 image as a transparent raster tile.
+pub fn rgba_tile(box: Rect, im: image.Image) -> Result[Mark, String] {
+  if !safe_rect(box) || im.format != image.Rgba8 || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * 4 {
+    return Err("expected a complete RGBA8 tile")
+  }
+  Ok(Bitmap(RasterTile { x: box.x, y: box.y, w: box.w, h: box.h, image: im }))
 }
 
 /// Composite straight alpha against the white paper once for all backends.
@@ -755,9 +786,12 @@ fn tile_uri(im: image.Image) -> Result[String, String] {
     for _ in 0..<8 { c = if (c & 1) == 1 { (c >> 1) ^ 3988292384 } else { c >> 1 } }
     table = table.push(c)
   }
-  let header = bytes.u32_to_be_bytes(im.width)?.concat(bytes.u32_to_be_bytes(im.height)?).to_buf().extend_array([8, 2, 0, 0, 0])?.to_bytes()
+  let rgba = im.format == image.Rgba8
+  let color_type = if rgba { 6 } else { 2 }
+  let bpp = if rgba { 4 } else { 3 }
+  let header = bytes.u32_to_be_bytes(im.width)?.concat(bytes.u32_to_be_bytes(im.height)?).to_buf().extend_array([8, color_type, 0, 0, 0])?.to_bytes()
   let mut png = bytes.ByteBuf.new().extend_array([137, 80, 78, 71, 13, 10, 26, 10])?.extend(svg_chunk("IHDR", header, table)?)
-  let stride = im.width * 3
+  let stride = im.width * bpp
   let mut stream = bytes.ByteBuf.new().extend_array([120, 1])?
   let mut a = 1
   let mut b = 0
@@ -793,19 +827,27 @@ fn tile_uri(im: image.Image) -> Result[String, String] {
 
 fn coord(v: F64) -> String { fmt_fixed(v, 3) }
 
-fn path_svg(s: Shape) -> String {
+fn contours_d(contours: Array[Array[Point]], close: Bool) -> String {
   let mut d: Array[String] = []
-  for path in s.contours {
+  for path in contours {
+    let mut closed = false
     for i in 0..<path.len() {
-      if i > 0 && i == path.len() - 1 && path[i] == path[0] { d = d.push("Z") }
-      else { d = d.push((if i == 0 { "M" } else { "L" }) + coord(path[i].x) + " " + coord(path[i].y)) }
+      if i > 0 && i == path.len() - 1 && path[i] == path[0] {
+        d = d.push("Z")
+        closed = true
+      } else { d = d.push((if i == 0 { "M" } else { "L" }) + coord(path[i].x) + " " + coord(path[i].y)) }
     }
+    if close && !closed && !path.is_empty() { d = d.push("Z") }
   }
+  d.join("")
+}
+
+fn path_svg(s: Shape) -> String {
   let paint = if s.width == 0.0 { "fill='" + s.ink.to_rgb().to_hex() + "'" } else {
     let dash = if s.dash.is_empty() { "" } else { " stroke-dasharray='" + s.dash.iter().map(coord).collect().join(" ") + "'" }
     "fill='none' stroke='" + s.ink.to_rgb().to_hex() + "' stroke-width='" + coord(s.width) + "'" + dash
   }
-  "<path d='" + d.join("") + "' " + paint + " opacity='" + coord(s.ink.a) + "'/>"
+  "<path d='" + contours_d(s.contours, false) + "' " + paint + " opacity='" + coord(s.ink.a) + "'/>"
 }
 
 fn text_svg(t: StyledText) -> String {
@@ -826,7 +868,9 @@ fn text_svg(t: StyledText) -> String {
 /// Editable physical-size SVG, directly from the display list.
 pub fn scene_svg(page: Scene) -> Result[String, String] {
   validate_scene(page)?
-  let mut parts = ["<svg xmlns='http://www.w3.org/2000/svg' width='" + coord(page.width_mm) + "mm' height='" + coord(page.height_mm) + "mm' viewBox='0 0 " + coord(page.width_pt()) + " " + coord(page.height_pt()) + "' stroke-linecap='round' stroke-linejoin='round'><title>" + xml_escape(page.title) + "</title>"]
+  let header = "<svg xmlns='http://www.w3.org/2000/svg' width='" + coord(page.width_mm) + "mm' height='" + coord(page.height_mm) + "mm' viewBox='0 0 " + coord(page.width_pt()) + " " + coord(page.height_pt()) + "' stroke-linecap='round' stroke-linejoin='round'><title>" + xml_escape(page.title) + "</title>"
+  let mut defs: Array[String] = []
+  let mut body: Array[String] = []
   for i in 0..<page.marks.len() {
     let item = match page.marks[i] {
       Draw(s) => path_svg(s),
@@ -834,7 +878,13 @@ pub fn scene_svg(page: Scene) -> Result[String, String] {
       Styled(t) => text_svg(t),
       Clip(r) => {
         let key = "clip" + i.to_string()
-        "<clipPath id='" + key + "'><rect x='" + coord(r.x) + "' y='" + coord(r.y) + "' width='" + coord(r.w) + "' height='" + coord(r.h) + "'/></clipPath><g clip-path='url(#" + key + ")'>"
+        defs = defs.push("<clipPath id='" + key + "'><rect x='" + coord(r.x) + "' y='" + coord(r.y) + "' width='" + coord(r.w) + "' height='" + coord(r.h) + "'/></clipPath>")
+        "<g clip-path='url(#" + key + ")'>"
+      },
+      ClipPath(contours) => {
+        let key = "clip" + i.to_string()
+        defs = defs.push("<clipPath id='" + key + "'><path d='" + contours_d(contours, true) + "'/></clipPath>")
+        "<g clip-path='url(#" + key + ")'>"
       },
       EndClip => "</g>",
       Bitmap(t) => {
@@ -842,9 +892,11 @@ pub fn scene_svg(page: Scene) -> Result[String, String] {
         "<image x='" + coord(t.x) + "' y='" + coord(t.y) + "' width='" + coord(t.w) + "' height='" + coord(t.h) + "' preserveAspectRatio='none' href='data:image/png;base64," + data + "'/>"
       },
     }
-    parts = parts.push(item)
+    body = body.push(item)
   }
-  Ok(parts.push("</svg>").join(""))
+  let mut parts = [header]
+  if !defs.is_empty() { parts = parts.push("<defs>" + defs.join("") + "</defs>") }
+  Ok(parts.concat(body).push("</svg>").join(""))
 }
 
 // Journal sheet sizes. Keep the Edition 2026 nature() and nature_wide()

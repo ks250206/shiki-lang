@@ -600,3 +600,11 @@ fn plot_fonts_metrics_styles_and_fallback_710() {
     let native = repo_fixture("plot-scene/fonts.shiki", &["--target", "native"]);
     assert_eq!(interpreted, native);
 }
+
+#[test]
+fn plot_clips_rgba_cmyk_and_compression_711_713() {
+    let interpreted = repo_fixture("plot-scene/clip_rgba_cmyk.shiki", INTERPRETER);
+    assert!(interpreted.ends_with("ok\n"));
+    let native = repo_fixture("plot-scene/clip_rgba_cmyk.shiki", &["--target", "native"]);
+    assert_eq!(interpreted, native);
+}

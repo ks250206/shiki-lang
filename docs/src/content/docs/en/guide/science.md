@@ -174,6 +174,14 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 - Fonts must be static `.ttf` files of at most 16 MiB. `.ttc`, CFF `.otf` and variable fonts are not supported. PDF embeds only the fonts a page uses. Supplied fonts are embedded whole, so a CJK font makes the file large. Only the bundled Plate Sans is reduced to the characters used.
 - SVG only names the families and uses the viewer's fonts.
 
+## Clipping, RGBA rasters and CMYK output in plots
+
+[`std.plot`](../../reference/std/plot/) and [`std.plot.export`](../../reference/std/plot.export/) support nested and non-rectangular clips, transparent `Rgba8` tiles and CMYK print output.
+
+- **Nested and path clips**: `plot.Clip(rect)` and `plot.ClipPath(contours)` can be nested up to 32 levels deep and close with `plot.EndClip`. All active clips intersect across SVG (`<defs><clipPath>`), PDF (`W n`), EPS (`clip`) and raster output. `parse_svg` imports `<clipPath>` (`rect`, `polygon`, `circle`, `ellipse`, `path` with transforms) and `clip-path="url(#…)"`, rejecting missing or cyclic references.
+- **Transparent raster tiles**: `plot.Bitmap(plot.RasterTile { …, image })` and `plot.rgba_tile(box, im)` accept `image.Rgba8` with straight alpha. Bitmap output composites over existing shapes with Porter-Duff source-over, PDF writes a `/SMask` soft-mask XObject, SVG embeds an RGBA PNG data URI (preserved on `parse_svg` round-trip), and EPS mattes against white. `plot.image_tile` keeps matting to opaque `Rgb8` for compatibility.
+- **CMYK PDF and EPS**: use `ex.pdf_cmyk(page)`, `ex.eps_cmyk(page)`, or `ex.encode_options(page, ex.Pdf, ex.ExportOptions { color_space: ex.Cmyk, .. })` to emit `/DeviceCMYK` (`k`/`K`) in PDF and `setcmykcolor` / 4-channel `colorimage` in EPS. PDF content, image and `/SMask` streams are compressed with zlib (`/Filter /FlateDecode`).
+
 ## Characters available in exported plots
 
 [`std.plot.export`](../../reference/std/plot.export/) uses Plate Sans for PDF, EPS and raster output unless you supply fonts. It is a subset of Liberation Sans 2.1.5 with these characters in regular and bold.

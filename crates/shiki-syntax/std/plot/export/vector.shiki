@@ -3,6 +3,7 @@ import std.plot as s
 import std.plot.export.fonts
 import std.color
 import std.bytes
+import std.image
 import std.plot.export.flate
 
 fn n(x: F64) -> String { x.to_fixed(4).unwrap_or("0") }
@@ -15,60 +16,114 @@ fn utf16(code: Int) -> String {
 fn resource(k: Int) -> String { match k { 0 => "R", 1 => "B", _ => "F" + k.to_string() } }
 fn ascii(x: String) -> bytes.Bytes { bytes.ByteBuf.new().extend_utf8(x).to_bytes() }
 fn rgb(c: color.Rgba, a: F64) -> String { n(1.0 - a * (1.0 - c.r)) + " " + n(1.0 - a * (1.0 - c.g)) + " " + n(1.0 - a * (1.0 - c.b)) }
-fn draw(shape: s.Shape, eps: Bool) -> String {
+fn rgb_to_cmyk(r: F64, g: F64, b: F64) -> (F64, F64, F64, F64) {
+  let max_c = r.max(g).max(b)
+  if max_c <= 0.0 {
+    return (0.0, 0.0, 0.0, 1.0)
+  }
+  ((max_c - r) / max_c, (max_c - g) / max_c, (max_c - b) / max_c, 1.0 - max_c)
+}
+fn rgb_u8_to_cmyk(r8: Int, g8: Int, b8: Int) -> (Int, Int, Int, Int) {
+  let m = r8.max(g8).max(b8)
+  if m == 0 {
+    return (0, 0, 0, 255)
+  }
+  (((m - r8) * 255 + m / 2) / m, ((m - g8) * 255 + m / 2) / m, ((m - b8) * 255 + m / 2) / m, 255 - m)
+}
+fn paint_color(c: color.Rgba, a: F64, cmyk: Bool) -> String {
+  if !cmyk {
+    return rgb(c, a)
+  }
+  let (cc, mm, yy, kk) = rgb_to_cmyk(1.0 - a * (1.0 - c.r), 1.0 - a * (1.0 - c.g), 1.0 - a * (1.0 - c.b))
+  n(cc) + " " + n(mm) + " " + n(yy) + " " + n(kk)
+}
+fn contour_ops(contours: Array[Array[s.Point]], close: Bool) -> Array[String] {
+  let mut ops: Array[String] = []
+  for path in contours {
+    let mut closed = false
+    for i in 0..<path.len() {
+      if i > 0 && i == path.len() - 1 && path[i] == path[0] {
+        ops = ops.push("h")
+        closed = true
+      } else { ops = ops.push(n(path[i].x) + " " + n(path[i].y) + if i == 0 { " m" } else { " l" }) }
+    }
+    if close && !closed && !path.is_empty() { ops = ops.push("h") }
+  }
+  ops
+}
+fn draw(shape: s.Shape, eps: Bool, cmyk: Bool) -> String {
   let mut ops: Array[String] = []
   let stroke = shape.width > 0.0
   let c = shape.ink
-  let op = if eps { " setrgbcolor" } else if stroke { " RG" } else { " rg" }
-  ops = ops.push(rgb(c, if eps { c.a } else { 1.0 }) + op)
+  let op = if eps { if cmyk { " setcmykcolor" } else { " setrgbcolor" } } else if stroke { if cmyk { " K" } else { " RG" } } else if cmyk { " k" } else { " rg" }
+  ops = ops.push(paint_color(c, if eps { c.a } else { 1.0 }, cmyk) + op)
   if stroke {
     let dash = shape.dash.iter().map(n).collect().join("\n")
     ops = ops.push(n(shape.width) + " w [" + dash + "] 0 d")
   }
-  for path in shape.contours {
-    for i in 0..<path.len() {
-      if i > 0 && i == path.len() - 1 && path[i] == path[0] { ops = ops.push("h") }
-      else { ops = ops.push(n(path[i].x) + " " + n(path[i].y) + if i == 0 { " m" } else { " l" }) }
-    }
-  }
+  ops = ops.concat(contour_ops(shape.contours, false))
   ops = ops.push(if stroke { "S" } else { "f" })
   ops.join("\n")
 }
-fn eps_tile(t: s.RasterTile) -> Result[String, String] {
+fn eps_tile(t: s.RasterTile, cmyk: Bool) -> Result[String, String] {
   let w = t.image.width.to_string()
   let h = t.image.height.to_string()
+  let rgba = t.image.format == image.Rgba8
+  let raw = if !cmyk && !rgba { t.image.data } else {
+    let bpp = if rgba { 4 } else { 3 }
+    let comps = if cmyk { 4 } else { 3 }
+    let count = t.image.width * t.image.height
+    let mut buf = bytes.ByteBuf.with_capacity(count * comps)
+    for idx in 0..<count {
+      let k = idx * bpp
+      let (r, g, b) = if rgba {
+        let a = t.image.data.at(k + 3)
+        (255 - ((255 - t.image.data.at(k)) * a + 127) / 255, 255 - ((255 - t.image.data.at(k + 1)) * a + 127) / 255, 255 - ((255 - t.image.data.at(k + 2)) * a + 127) / 255)
+      } else { (t.image.data.at(k), t.image.data.at(k + 1), t.image.data.at(k + 2)) }
+      if cmyk {
+        let (cc, mm, yy, kk) = rgb_u8_to_cmyk(r, g, b)
+        buf = buf.push(cc)?.push(mm)?.push(yy)?.push(kk)?
+      } else {
+        buf = buf.push(r)?.push(g)?.push(b)?
+      }
+    }
+    buf.to_bytes()
+  }
   let mut lines: Array[String] = []
   let mut i = 0
-  while i < t.image.data.len() {
-    let end = (i + 36).min(t.image.data.len())
-    lines = lines.push(bytes.hex_bytes(t.image.data.slice(i, end)?)?)
+  while i < raw.len() {
+    let end = (i + 36).min(raw.len())
+    lines = lines.push(bytes.hex_bytes(raw.slice(i, end)?)?)
     i = end
   }
   // A Level 2 PostScript string holds at most 65535 bytes.
-  let chunk = if t.image.width > 21845 { 3 } else { 3 * t.image.width }
-  Ok("gsave " + n(t.x) + " " + n(t.y) + " translate " + n(t.w) + " " + n(t.h) + " scale " + w + " " + h + " 8 [" + w + " 0 0 " + h + " 0 0] {currentfile " + chunk.to_string() + " string readhexstring pop} false 3 colorimage\n" + lines.join("\n") + "\ngrestore")
+  let ncomp = if cmyk { 4 } else { 3 }
+  let max_w = if cmyk { 16383 } else { 21845 }
+  let chunk = if t.image.width > max_w { ncomp } else { ncomp * t.image.width }
+  Ok("gsave " + n(t.x) + " " + n(t.y) + " translate " + n(t.w) + " " + n(t.h) + " scale " + w + " " + h + " 8 [" + w + " 0 0 " + h + " 0 0] {currentfile " + chunk.to_string() + " string readhexstring pop} false " + ncomp.to_string() + " colorimage\n" + lines.join("\n") + "\ngrestore")
 }
-/// PostScript has no alpha channel. Translucent colors are matted against
-/// white. Text uses the same outlines as the bitmap renderer.
-pub fn eps(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+fn eps_with_color(page: s.Scene, faces: Array[fonts.Face], cmyk: Bool) -> Result[bytes.Bytes, String] {
   s.validate_scene(page)?
   let box = n(page.width_pt()) + " " + n(page.height_pt())
   let mut ops = ["%!PS-Adobe-3.0 EPSF-3.0", "%%BoundingBox: 0 0 " + page.width_pt().ceil().to_int().unwrap_or(0).to_string() + " " + page.height_pt().ceil().to_int().unwrap_or(0).to_string(), "%%HiResBoundingBox: 0 0 " + box, "%%LanguageLevel: 2\n%%EndComments", "save 15 dict begin", "/m {moveto} bind def /l {lineto} bind def /h {closepath} bind def", "/f {fill} bind def /S {stroke} bind def /w {setlinewidth} bind def /d {setdash} bind def", "0 " + n(page.height_pt()) + " translate 1 -1 scale 1 setlinecap 1 setlinejoin newpath"]
   let glyphs = fn(t: s.StyledText) -> Result[Array[String], String] {
     let mut out: Array[String] = []
     for run in fonts.layout(t, faces)?.runs {
-      for glyph in fonts.outline(run) { out = out.push(draw(glyph, true)) }
+      for glyph in fonts.outline(run) { out = out.push(draw(glyph, true, cmyk)) }
     }
     Ok(out)
   }
   for mark in page.marks {
     match mark {
-      s.Bitmap(t) => { ops = ops.push(eps_tile(t)?) },
-      s.Draw(shape) => { ops = ops.push(draw(shape, true)) },
+      s.Bitmap(t) => { ops = ops.push(eps_tile(t, cmyk)?) },
+      s.Draw(shape) => { ops = ops.push(draw(shape, true, cmyk)) },
       s.Label(t) => { ops = ops.concat(glyphs(t.styled())?) },
       s.Styled(t) => { ops = ops.concat(glyphs(t)?) },
       s.Clip(r) => {
         ops = ops.push("gsave " + n(r.x) + " " + n(r.y) + " " + n(r.w) + " " + n(r.h) + " rectclip")
+      },
+      s.ClipPath(contours) => {
+        ops = ops.push("gsave newpath\n" + contour_ops(contours, true).join("\n") + "\nclip newpath")
       },
       s.EndClip => {
         ops = ops.push("grestore")
@@ -76,6 +131,15 @@ pub fn eps(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, Strin
     }
   }
   Ok(ascii(ops.join("\n") + "\nend restore showpage\n%%EOF\n"))
+}
+/// PostScript has no alpha channel. Translucent colors and RGBA tiles are
+/// matted against white. Text uses the same outlines as the bitmap renderer.
+pub fn eps(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+  eps_with_color(page, faces, false)
+}
+/// EPS Level 2 in CMYK color space (`setcmykcolor` and 4-channel `colorimage`).
+pub fn eps_cmyk(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+  eps_with_color(page, faces, true)
 }
 fn stream(data: bytes.Bytes, props: String) -> bytes.Bytes {
   ascii("<< /Length " + data.len().to_string() + " " + props + " >>\nstream\n").concat(data).concat(ascii("\nendstream"))
@@ -102,19 +166,42 @@ fn font_objects(face: fonts.Face, base: Int, suffix: String) -> Result[Array[byt
   let desc = ascii("<< /Type /FontDescriptor /FontName " + name + " /Flags " + face.flags.to_string() + " /FontBBox [" + face.bounds + "] /ItalicAngle " + (if face.angle == 0.0 { "0" } else { n(face.angle) }) + " /Ascent " + n(face.ascent) + " /Descent " + n(face.descent) + " /CapHeight " + n(face.ascent) + " /StemV 90 /FontFile2 " + ref(4) + " >>")
   Ok([font, cid, stream(ascii(cmap.join("\n")), ""), desc, stream(face.packed, "/Filter /FlateDecode /Length1 " + face.length.to_string())])
 }
-fn show(run: fonts.Run) -> String {
+fn show(run: fonts.Run, cmyk: Bool) -> String {
   let m = run.transform
   let slant = if run.slant { 0.2 } else { 0.0 }
   let tm = [m.a, m.b, -m.c + slant * m.a, -m.d + slant * m.b, m.x, m.y].iter().map(n).collect().join(" ")
   let ids = run.glyphs.iter().map(fn(g: fonts.Glyph) { hex(g.id) }).collect().join("")
-  rgb(run.ink, 1.0) + " rg BT /" + resource(run.face) + " " + n(run.size) + " Tf " + tm + " Tm <" + ids + "> Tj ET"
+  paint_color(run.ink, 1.0, cmyk) + (if cmyk { " k" } else { " rg" }) + " BT /" + resource(run.face) + " " + n(run.size) + " Tf " + tm + " Tm <" + ids + "> Tj ET"
 }
-/// PDF 1.4 with embedded CID TrueType fonts, Unicode maps, transparency and
-/// point coordinates. Xref offsets count bytes including binary streams.
-pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+fn pdf_tile(t: s.RasterTile, cmyk: Bool) -> Result[(bytes.Bytes, Option[bytes.Bytes]), String] {
+  let rgba = t.image.format == image.Rgba8
+  if !cmyk && !rgba {
+    return Ok((t.image.data, None))
+  }
+  let bpp = if rgba { 4 } else { 3 }
+  let comps = if cmyk { 4 } else { 3 }
+  let count = t.image.width * t.image.height
+  let mut color_buf = bytes.ByteBuf.with_capacity(count * comps)
+  let mut alpha_buf = bytes.ByteBuf.with_capacity(if rgba { count } else { 0 })
+  for i in 0..<count {
+    let k = i * bpp
+    let r = t.image.data.at(k)
+    let g = t.image.data.at(k + 1)
+    let b = t.image.data.at(k + 2)
+    if cmyk {
+      let (cc, mm, yy, kk) = rgb_u8_to_cmyk(r, g, b)
+      color_buf = color_buf.push(cc)?.push(mm)?.push(yy)?.push(kk)?
+    } else {
+      color_buf = color_buf.push(r)?.push(g)?.push(b)?
+    }
+    if rgba { alpha_buf = alpha_buf.push(t.image.data.at(k + 3))? }
+  }
+  Ok((color_buf.to_bytes(), if rgba { Some(alpha_buf.to_bytes()) } else { None }))
+}
+fn pdf_with_color(page: s.Scene, faces: Array[fonts.Face], cmyk: Bool) -> Result[bytes.Bytes, String] {
   s.validate_scene(page)?
   // Objects 1 to 4 are the document and its page. Each embedded face takes
-  // five more, and the images follow.
+  // five more, and the images (with optional /SMask soft masks) follow.
   let mut programs: Array[bytes.Bytes] = []
   let mut names: Array[String] = []
   for k in 0..<faces.len() {
@@ -129,23 +216,34 @@ pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, Strin
   let mut alphas: Array[Int] = []
   let mut images: Array[bytes.Bytes] = []
   let mut resources: Array[String] = []
+  let mut tile_count = 0
   for mark in page.marks {
     let mut commands: Array[(F64, String)] = []
     match mark {
-      s.Draw(item) => { commands = commands.push((item.ink.a, draw(item, false))) },
+      s.Draw(item) => { commands = commands.push((item.ink.a, draw(item, false, cmyk))) },
       s.Label(t) => {
-        for run in fonts.layout(t.styled(), faces)?.runs { commands = commands.push((run.ink.a, show(run))) }
+        for run in fonts.layout(t.styled(), faces)?.runs { commands = commands.push((run.ink.a, show(run, cmyk))) }
       },
       s.Styled(t) => {
-        for run in fonts.layout(t, faces)?.runs { commands = commands.push((run.ink.a, show(run))) }
+        for run in fonts.layout(t, faces)?.runs { commands = commands.push((run.ink.a, show(run, cmyk))) }
       },
       s.Clip(r) => { ops = ops.push("q " + n(r.x) + " " + n(r.y) + " " + n(r.w) + " " + n(r.h) + " re W n") },
+      s.ClipPath(contours) => { ops = ops.push("q\n" + contour_ops(contours, true).join("\n") + "\nW n") },
       s.EndClip => { ops = ops.push("Q") },
       s.Bitmap(t) => {
-        let key = "/Im" + images.len().to_string()
-        resources = resources.push(key + " " + (image_base + images.len()).to_string() + " 0 R")
-        let props = "/Type /XObject /Subtype /Image /Width " + t.image.width.to_string() + " /Height " + t.image.height.to_string() + " /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /FlateDecode"
-        images = images.push(stream(flate.encode(t.image.data, 0)?, props))
+        let (color_data, smask_opt) = pdf_tile(t, cmyk)?
+        let key = "/Im" + tile_count.to_string()
+        tile_count += 1
+        let obj_id = image_base + images.len()
+        resources = resources.push(key + " " + obj_id.to_string() + " 0 R")
+        let cs = if cmyk { "/DeviceCMYK" } else { "/DeviceRGB" }
+        let smask_prop = match smask_opt { Some(_) => " /SMask " + (obj_id + 1).to_string() + " 0 R", None => "" }
+        let props = "/Type /XObject /Subtype /Image /Width " + t.image.width.to_string() + " /Height " + t.image.height.to_string() + " /BitsPerComponent 8 /ColorSpace " + cs + smask_prop + " /Filter /FlateDecode"
+        images = images.push(stream(flate.encode_raw(color_data)?, props))
+        if let Some(alpha_data) = smask_opt {
+          let mask_props = "/Type /XObject /Subtype /Image /Width " + t.image.width.to_string() + " /Height " + t.image.height.to_string() + " /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /FlateDecode"
+          images = images.push(stream(flate.encode_raw(alpha_data)?, mask_props))
+        }
         ops = ops.push("q " + n(t.w) + " 0 0 " + n(-t.h) + " " + n(t.x) + " " + n(t.y + t.h) + " cm " + key + " Do Q")
       },
     }
@@ -163,7 +261,7 @@ pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, Strin
       }
     }
   }
-  let content = flate.encode(ascii(ops.join("\n")), 0)?
+  let content = flate.encode_raw(ascii(ops.join("\n")))?
   let mut objects = [ascii("<< /Type /Catalog /Pages 2 0 R >>"), ascii("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"), ascii("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + n(page.width_pt()) + " " + n(page.height_pt()) + "] /Resources << /Font << " + names.join(" ") + " >> /XObject << " + resources.join(" ") + " >> /ExtGState << " + states.join(" ") + " >> >> /Contents 4 0 R >>"), stream(content, "/Filter /FlateDecode")]
   objects = objects.concat(programs).concat(images)
   let size = (objects.len() + 1).to_string()
@@ -176,4 +274,13 @@ pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, Strin
   }
   let offset = out.len().to_string()
   Ok(out.extend_utf8(table.join("\n") + "\ntrailer\n<< /Size " + size + " /Root 1 0 R >>\nstartxref\n" + offset + "\n%%EOF\n").to_bytes())
+}
+/// PDF 1.4 with embedded CID TrueType fonts, Unicode maps, transparency and
+/// point coordinates. Xref offsets count bytes including binary streams.
+pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+  pdf_with_color(page, faces, false)
+}
+/// PDF 1.4 in `/DeviceCMYK` color space with `/SMask` support for RGBA tiles.
+pub fn pdf_cmyk(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+  pdf_with_color(page, faces, true)
 }

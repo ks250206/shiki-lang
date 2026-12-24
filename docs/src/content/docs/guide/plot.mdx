@@ -183,6 +183,14 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 - 使えるのは 16 MiB 以下の静的な `.ttf` です。`.ttc`、CFF の `.otf`、バリアブルフォントは使えません。PDF に埋め込むのは使った書体だけです。指定したフォントは丸ごと埋め込むので、日本語フォントを使うとファイルが大きくなります。使った文字だけに絞るのは内蔵の Plate Sans だけです。
 - SVG は書体の名前だけを出力し、表示側のフォントを使います。
 
+### 入れ子クリップ・RGBA ラスタ・CMYK 出力
+
+[`std.plot`](../../reference/std/plot/) と [`std.plot.export`](../../reference/std/plot.export/) は、入れ子および非矩形クリップ、透過 `Rgba8` タイル、印刷向け CMYK 出力に対応しています。
+
+- **入れ子・非矩形クリップ**: `plot.Clip(rect)` と `plot.ClipPath(contours)` は最大 32 段まで入れ子にでき、`plot.EndClip` で閉じます。SVG（`<defs><clipPath>`）、PDF（`W n`）、EPS（`clip`）、ラスター出力のすべてで有効な領域の共通部分だけを描画します。`parse_svg` は `<clipPath>`（`rect`・`polygon`・`circle`・`ellipse`・`path` と座標変換）と `clip-path="url(#…)"` を読み込み、存在しない参照や循環参照は `Err` を返します。
+- **透過ラスタタイル**: `plot.Bitmap(plot.RasterTile { …, image })` と `plot.rgba_tile(box, im)` はストレートアルファの `image.Rgba8` をそのまま受け付けます。ラスター出力は背景との Porter-Duff アルファ合成、PDF は `/SMask` ソフトマスク、SVG は透過 PNG のデータ URI（`parse_svg` での往復も保持）として書き出します。EPS は PostScript Level 2 に透過マスクがないため白背景に合成します（既存の `plot.image_tile` は従来どおり白合成の `Rgb8` を返します）。
+- **CMYK PDF / EPS と PDF 圧縮**: `ex.pdf_cmyk(page)`、`ex.eps_cmyk(page)`、または `ex.encode_options(page, ex.Pdf, ex.ExportOptions { color_space: ex.Cmyk, .. })` で、PDF は `/DeviceCMYK`（`k` / `K`）、EPS は `setcmykcolor` と 4 チャネル `colorimage` を出力します。既定の `encode`・`pdf`・`eps` は従来どおり RGB です。PDF のコンテンツ・画像・`/SMask` ストリームは zlib（`/Filter /FlateDecode`）で圧縮されます。
+
 ### Scene の書き出しに使える文字
 
 [`std.plot.export`](../../reference/std/plot.export/) は、書体を指定しなければ PDF・EPS・ラスター画像に Plate Sans を使います。Plate Sans は Liberation Sans 2.1.5 のサブセットで、標準体と太字に次の文字があります。

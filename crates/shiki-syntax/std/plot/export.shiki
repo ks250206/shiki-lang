@@ -9,6 +9,15 @@ import std.image
 import std.bytes
 
 pub enum ExportFormat { Svg, Pdf, Eps, Png, Tiff, Jpeg, Bmp }
+/// Color space for vector PDF and EPS export.
+pub enum ColorSpace { Rgb, Cmyk }
+
+/// Options for `encode_options`. Defaults match `encode`.
+pub struct ExportOptions {
+  pub dpi: Int = 600,
+  pub color_space: ColorSpace = Rgb,
+  pub fonts: Option[Fonts] = None,
+}
 pub fn format(path: String) -> Result[ExportFormat, String] {
   let components = path.to_lower().split("/")
   let parts = components[components.len() - 1].split(".")
@@ -134,6 +143,39 @@ pub fn encode_with(page: plot.Scene, kind: ExportFormat, dpi: Int, set: Fonts) -
   render(page, kind, dpi, truetype.select(set.sources, fonts.labels(page), kind != Pdf, kind == Pdf)?)
 }
 
+/// Export with explicit options such as CMYK vector output and loaded fonts.
+pub fn encode_options(page: plot.Scene, kind: ExportFormat, opts: ExportOptions) -> Result[bytes.Bytes, String] {
+  let cmyk = opts.color_space == Cmyk
+  if cmyk && kind != Pdf && kind != Eps {
+    return Err("CMYK color space is only supported for PDF and EPS")
+  }
+  if kind == Svg {
+    return encode(page, Svg, opts.dpi)
+  }
+  plot.validate_scene(page)?
+  match (kind, opts.fonts) {
+    (Pdf, Some(set)) => {
+      let faces = truetype.select(set.sources, fonts.labels(page), false, true)?
+      if cmyk { vector.pdf_cmyk(page, faces) } else { vector.pdf(page, faces) }
+    },
+    (Pdf, None) => {
+      let regular = truetype.subset(false, fonts.characters(page, false))?
+      let bold = truetype.subset(true, fonts.characters(page, true))?
+      if cmyk { vector.pdf_cmyk(page, [regular, bold]) } else { vector.pdf(page, [regular, bold]) }
+    },
+    (Eps, Some(set)) => {
+      let faces = truetype.select(set.sources, fonts.labels(page), true, false)?
+      if cmyk { vector.eps_cmyk(page, faces) } else { vector.eps(page, faces) }
+    },
+    (Eps, None) => {
+      let faces = fonts.defaults()?
+      if cmyk { vector.eps_cmyk(page, faces) } else { vector.eps(page, faces) }
+    },
+    (_, Some(set)) => encode_with(page, kind, opts.dpi, set),
+    (_, None) => encode(page, kind, opts.dpi),
+  }
+}
+
 /// `rasterize` with loaded fonts.
 pub fn rasterize_with(page: plot.Scene, dpi: Int, set: Fonts) -> Result[image.Image, String] {
   plot.validate_scene(page)?
@@ -203,7 +245,15 @@ pub fn pdf(page: plot.Scene) -> Result[bytes.Bytes, String] {
   let bold = truetype.subset(true, fonts.characters(page, true))?
   vector.pdf(page, [regular, bold])
 }
+/// PDF 1.4 in `/DeviceCMYK` color space with bundled Plate Sans.
+pub fn pdf_cmyk(page: plot.Scene) -> Result[bytes.Bytes, String] {
+  encode_options(page, Pdf, ExportOptions { color_space: Cmyk, .. })
+}
 pub fn eps(page: plot.Scene) -> Result[bytes.Bytes, String] { vector.eps(page, fonts.defaults()?) }
+/// EPS Level 2 in CMYK color space (`setcmykcolor` and 4-channel `colorimage`).
+pub fn eps_cmyk(page: plot.Scene) -> Result[bytes.Bytes, String] {
+  encode_options(page, Eps, ExportOptions { color_space: Cmyk, .. })
+}
 pub fn png(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.png(rasterize(page, dpi)?, dpi) }
 pub fn tiff(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.tif(rasterize(page, dpi)?, dpi) }
 pub fn jpeg(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.jpeg(rasterize(page, dpi)?, dpi) }

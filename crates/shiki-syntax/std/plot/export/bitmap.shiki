@@ -82,12 +82,70 @@ pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[im
   image.from_bytes(w, h, image.Rgb8, data.to_bytes())?.with_dpi(dpi.to_f64(), dpi.to_f64())
 }
 
+struct ClipState { left: Int, top: Int, right: Int, bottom: Int, mask: Option[Array[Int]] }
+
+fn rasterize_mask(contours: Array[Array[s.Point]], scale: F64, w: Int, start: Int, end: Int, left: Int, top: Int, right: Int, bottom: Int, parent: Option[Array[Int]]) -> Result[Array[Int], String] {
+  let mut mask = bytes.Bytes.filled(w * (end - start), 0)?.to_array()
+  let mut edges: Array[(F64, F64, F64, F64, Int)] = []
+  let mut ymin = end
+  let mut ymax = 0
+  for path in contours {
+    for i in 0..<path.len() {
+      let a = path[i]
+      let b = path[(i + 1) % path.len()]
+      if a.y == b.y { continue }
+      let up = a.y < b.y
+      let low = a.y.min(b.y) * scale
+      let high = a.y.max(b.y) * scale
+      ymin = ymin.min(floor(low))
+      ymax = ymax.max(floor(high))
+      edges = edges.push((low, high, (if up { a.x } else { b.x }) * scale, (b.x - a.x) / (b.y - a.y), if up { 1 } else { -1 }))
+    }
+  }
+  for j in ymin.max(top)..=ymax.min(bottom - 1) {
+    let mut changes: Array[(Int, F64)] = []
+    for sub in 0..<4 {
+      let y = j.to_f64() + (sub.to_f64() + 0.5) * 0.25
+      let mut hits: Array[(F64, Int)] = []
+      for e in edges { if y >= e.0 && y < e.1 { hits = hits.push((e.2 + (y - e.0) * e.3, e.4)) } }
+      let mut winding = 0
+      for hit in hits.sort_by_key(fn(z: (F64, Int)) { z.0 }) {
+        let before = winding
+        winding += hit.1
+        if before != 0 && winding != 0 { continue }
+        let x = hit.0.max(left.to_f64()).min(right.to_f64())
+        let ix = floor(x)
+        let delta = if winding == 0 { -0.25 } else { 0.25 }
+        let frac = x - ix.to_f64()
+        changes = changes.push((ix, delta * (1.0 - frac))).push((ix + 1, delta * frac))
+      }
+    }
+    let mut coverage = 0.0
+    let mut x = 0
+    for change in changes.sort_by_key(fn(z: (Int, F64)) { z.0 }) {
+      let c = floor(clamp(coverage) * 255.0 + 0.5)
+      if c > 0 {
+        for i in x..<change.0.min(right) {
+          if i < left { continue }
+          let idx = (j - start) * w + i
+          mask[idx] = match parent { Some(p) => (p[idx] * c + 127) / 255, None => c }
+        }
+      }
+      x = change.0
+      coverage += change.1
+    }
+  }
+  Ok(mask)
+}
+
 fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Result[bytes.Bytes, String] {
   let mut pixels = bytes.Bytes.filled(w * (end - start) * 3, 255)?.to_array()
   let mut left = 0
   let mut right = w
   let mut top = start
   let mut bottom = end
+  let mut mask: Option[Array[Int]] = None
+  let mut clip_stack: Array[ClipState] = []
   let mut first = true
   for mark in marks {
     let shapes = match mark {
@@ -95,21 +153,60 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
       s.Label(_) => return Err("expected outlined glyphs"),
       s.Styled(_) => return Err("expected outlined glyphs"),
       s.Clip(r) => {
-        left = floor(r.x * scale + 0.5).max(0).min(w)
-        top = floor(r.y * scale + 0.5).max(start).min(end)
-        right = floor((r.x + r.w) * scale + 0.5).max(0).min(w)
-        bottom = floor((r.y + r.h) * scale + 0.5).max(start).min(end)
+        clip_stack = clip_stack.push(ClipState { left, top, right, bottom, mask })
+        let nl = floor(r.x * scale + 0.5).max(left).min(right)
+        let nt = floor(r.y * scale + 0.5).max(top).min(bottom)
+        let nr = floor((r.x + r.w) * scale + 0.5).max(left).min(right)
+        let nb = floor((r.y + r.h) * scale + 0.5).max(top).min(bottom)
+        left = nl
+        top = nt
+        right = nr
+        bottom = nb
+        []
+      },
+      s.ClipPath(contours) => {
+        clip_stack = clip_stack.push(ClipState { left, top, right, bottom, mask })
+        let mut min_x = 1e30
+        let mut min_y = 1e30
+        let mut max_x = -1e30
+        let mut max_y = -1e30
+        for path in contours {
+          for p in path {
+            min_x = min_x.min(p.x)
+            min_y = min_y.min(p.y)
+            max_x = max_x.max(p.x)
+            max_y = max_y.max(p.y)
+          }
+        }
+        let nl = floor(min_x * scale).max(left).min(right)
+        let nt = floor(min_y * scale).max(top).min(bottom)
+        let nr = floor((max_x * scale).ceil()).max(left).min(right)
+        let nb = floor((max_y * scale).ceil()).max(top).min(bottom)
+        left = nl
+        top = nt
+        right = nr
+        bottom = nb
+        if left < right && top < bottom {
+          mask = Some(rasterize_mask(contours, scale, w, start, end, left, top, right, bottom, mask)?)
+        } else {
+          mask = None
+        }
         []
       },
       s.EndClip => {
-        left = 0
-        top = start
-        right = w
-        bottom = end
+        let prev = clip_stack[clip_stack.len() - 1]
+        clip_stack = clip_stack.slice(0, clip_stack.len() - 1).unwrap_or([])
+        left = prev.left
+        top = prev.top
+        right = prev.right
+        bottom = prev.bottom
+        mask = prev.mask
         []
       },
       s.Bitmap(t) => {
         first = false
+        let rgba = t.image.format == image.Rgba8
+        let bpp = if rgba { 4 } else { 3 }
         let sx = t.image.width.to_f64() / (t.w * scale)
         let sy = t.image.height.to_f64() / (t.h * scale)
         let x0 = t.x * scale
@@ -122,16 +219,29 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
           let dy = (y.to_f64() + 1.0).min(y1) - y.to_f64().max(y0)
           let j = floor((y.to_f64() + 0.5 - t.y * scale) * sy).max(0).min(t.image.height - 1)
           for x in first_x..<end_x {
-            let i = floor((x.to_f64() + 0.5 - t.x * scale) * sx).max(0).min(t.image.width - 1)
+            let src = (j * t.image.width + floor((x.to_f64() + 0.5 - t.x * scale) * sx).max(0).min(t.image.width - 1)) * bpp
+            let src_a = if rgba {
+              let av = t.image.data.at(src + 3)
+              if av == 0 { continue }
+              av.to_f64() / 255.0
+            } else { 1.0 }
+            let clip_a = match mask {
+              Some(m) => {
+                let cm = m[(y - start) * w + x]
+                if cm == 0 { continue }
+                cm.to_f64() / 255.0
+              },
+              None => 1.0,
+            }
             let dst = ((y - start) * w + x) * 3
-            let src = (j * t.image.width + i) * 3
-            if x > first_x && x + 1 < end_x && dy == 1.0 {
+            let edge_cov = if x > first_x && x + 1 < end_x && dy == 1.0 { 1.0 } else { dy * ((x.to_f64() + 1.0).min(x1) - x.to_f64().max(x0)) }
+            let alpha = edge_cov * src_a * clip_a
+            if alpha >= 1.0 {
               for c in 0..<3 { pixels[dst + c] = t.image.data.at(src + c) }
-            } else {
-              let coverage = dy * ((x.to_f64() + 1.0).min(x1) - x.to_f64().max(x0))
+            } else if alpha > 0.0 {
               for c in 0..<3 {
                 let old = pixels[dst + c].to_f64()
-                pixels[dst + c] = floor(old + coverage * (t.image.data.at(src + c).to_f64() - old) + 0.5)
+                pixels[dst + c] = floor(old + alpha * (t.image.data.at(src + c).to_f64() - old) + 0.5)
               }
             }
           }
@@ -178,8 +288,13 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
               let a = px - t * dx
               let b = py - t * dy
               let dist = (a * a + b * b).sqrt()
-              let opacity = ink.a * clamp(bound - dist).min(2.0 * radius)
+              let mut opacity = ink.a * clamp(bound - dist).min(2.0 * radius)
               if opacity <= 0.0 { continue }
+              if let Some(m) = mask {
+                let cm = m[(j - start) * w + i]
+                if cm == 0 { continue }
+                opacity = opacity * cm.to_f64() / 255.0
+              }
               let k = ((j - start) * w + i) * 3
               if opacity >= 1.0 {
                 pixels[k] = rr
@@ -232,20 +347,42 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
           let mut coverage = 0.0
           let mut x = 0
           for change in changes.sort_by_key(fn(z: (Int, F64)) { z.0 }) {
-            let opacity = ink.a * clamp(coverage)
-            if opacity > 0.0001 {
-              let inva = 1.0 - opacity
-              for i in x..<change.0.min(w) {
-                let k = ((j - start) * w + i) * 3
-                if opacity >= 0.9999 {
-                  pixels[k] = rr
-                  pixels[k + 1] = gg
-                  pixels[k + 2] = bb
-                } else {
-                  pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
-                  pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
-                  pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
-                }
+            let base_opacity = ink.a * clamp(coverage)
+            if base_opacity > 0.0001 {
+              match mask {
+                None => {
+                  let inva = 1.0 - base_opacity
+                  for i in x..<change.0.min(w) {
+                    let k = ((j - start) * w + i) * 3
+                    if base_opacity >= 0.9999 {
+                      pixels[k] = rr
+                      pixels[k + 1] = gg
+                      pixels[k + 2] = bb
+                    } else {
+                      pixels[k] = floor(inva * pixels[k].to_f64() + base_opacity * red + 0.5)
+                      pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + base_opacity * green + 0.5)
+                      pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + base_opacity * blue + 0.5)
+                    }
+                  }
+                },
+                Some(m) => {
+                  for i in x..<change.0.min(w) {
+                    let cm = m[(j - start) * w + i]
+                    if cm == 0 { continue }
+                    let opacity = base_opacity * cm.to_f64() / 255.0
+                    let k = ((j - start) * w + i) * 3
+                    if opacity >= 0.9999 {
+                      pixels[k] = rr
+                      pixels[k + 1] = gg
+                      pixels[k + 2] = bb
+                    } else {
+                      let inva = 1.0 - opacity
+                      pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
+                      pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
+                      pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
+                    }
+                  }
+                },
               }
             }
             x = change.0
