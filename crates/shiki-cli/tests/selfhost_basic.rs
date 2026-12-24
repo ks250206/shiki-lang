@@ -210,6 +210,7 @@ fn the_jit_refuses_a_program_that_normalizes() {
 /// The tables belong to a domain of their own in the archive.
 #[test]
 fn only_a_program_that_normalizes_links_the_tables() {
+    use object::{Object, ObjectSymbol, SymbolKind};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let linked = |name: &str, body: &str| {
@@ -218,6 +219,22 @@ fn only_a_program_that_normalizes_links_the_tables() {
         );
         fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
         let binary = fs::read(build(dir, name)).unwrap();
+        // GNU ld --gc-sections removes every unreferenced section but can leave
+        // a zero-byte STT_FILE entry in .symtab/.strtab when another symbol in
+        // the same archive CGU is pulled in. Check live defined symbols when a
+        // symbol table is present, and fall back to scanning raw bytes on PE.
+        if let Ok(parsed) = object::File::parse(&*binary)
+            && parsed.symbols().next().is_some()
+        {
+            return parsed.symbols().any(|s| {
+                s.section_index().is_some()
+                    && s.kind() != SymbolKind::File
+                    && s.name().is_ok_and(|n| {
+                        n.contains("unicode_normalization")
+                            || n.contains("shiki_provider_v1_packet_unicode")
+                    })
+            });
+        }
         let symbol = b"unicode_normalization";
         binary.windows(symbol.len()).any(|w| w == symbol)
     };
