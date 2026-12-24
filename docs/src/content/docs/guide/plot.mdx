@@ -45,9 +45,9 @@ fn main() effects { Console } {
 ```
 
 - `plot.line` は入力順に点を結び、`plot.scatter` は点だけを描きます。`plot.bar` の縦軸には 0 を含めます。
-- `plot.histogram("標本", values.coordinates(), 4)` は最小値から最大値までを 4 等分します。各区間は左端を含み、最後の区間だけ右端も含みます。区間数は 1〜32 で、すべて同じ値のときは `Err` です。横軸に区間の両端を含めます。複数のヒストグラムを並べるときは、区間の境界をそろえると棒が区間内で等幅に並びます。
+- `plot.histogram("標本", values.coordinates(), 4)` は最小値から最大値までを 4 等分します。各区間は左端を含み、最後の区間だけ右端も含みます。区間数は 1〜1,024 で、すべて同じ値のときは `Err` です。横軸に区間の両端を含めます。複数のヒストグラムを並べるときは、区間の境界をそろえると棒が区間内で等幅に並びます。
 - `Axis` の `low` が左端（縦軸では下端）、`high` が右端（上端）です。`low` を `high` より大きくすると軸が反転します。XPS の結合エネルギーのように右へ行くほど値が小さい軸は `plot.Axis { label: "Binding energy", low: 805.0, high: 775.0, intervals: 6 }` と書きます。`plot.svg`、`plot.show` の対話表示、`plot.publication` による論文用の出力のいずれでも同じ向きになります。対数軸も反転できます。`low` と `high` が等しい軸は `Err` です。
-- 1 枚の図に最大 12 段、各段に最大 12 系列、各系列に最大 65,536 点を指定できます（`plot.publication` も同じ）。座標数の不一致、範囲外、非有限値、同じ軸に異なる単位の系列を置く場合は `Err` です。エラー文は系列名と原因を示します（例：`series 'signal' has 70000 points; a series holds 1 to 65536 points`、`series 'L': unknown line style 'dashed'; use solid, dash, dot or dash-dot`、`series 'L': point 6 (6, 0.06) lies outside the axis limits: ...`）。点数の多い時系列は、上限に収まるよう間引いてから渡してください。
+- 1 枚の図に最大 12 段、各段に最大 128 系列、各系列に最大 262,144 点を指定できます（`plot.publication` も同じ）。1 段の点は全系列の合計で 2,097,152 点までです。座標数の不一致、範囲外、非有限値、同じ軸に異なる単位の系列を置く場合は `Err` です。エラー文は系列名と原因を示します（例：`series 'signal' has 300000 points; a series holds 1 to 262144 points`、`series 'L': unknown line style 'dashed'; use solid, dash, dot or dash-dot`、`series 'L': point 6 (6, 0.06) lies outside the axis limits: ...`）。点数の多い時系列は、上限に収まるよう間引いてから渡してください。範囲外の点や NaN を許すには [gaps と clip](#欠損値と軸の範囲外の点を扱う) を使います。
 
 ## 操作と保存
 
@@ -78,6 +78,91 @@ echo '{"files":{"root":"figures","allow":["create"]}}' > plot-policy.json
 対数軸には正の有限値が必要です。棒とヒストグラムはゼロを基準にするため、縦軸は線形にします。SVG、Playground、Notebook の表示は同じ軸設定を使います。
 
 Playground のプログラム出力は 64 KiB、ブラウザ版 Notebook のセルの応答は合計 2 MiB までです。系列数や桁数によっては、点数の上限に達する前にこの制限にかかります。大きな図は CLI から SVG に保存できます。
+
+## 欠損値と軸の範囲外の点を扱う
+
+既定では、NaN や軸の範囲外の点が 1 つでもあると `Err` になります。測定の抜けやバンド図の拡大では、系列か図の全体で次の扱いを選べます。
+
+- **gaps** NaN を欠損として扱います。線はそこで途切れ、散布図の点は描きません。
+- **clip** 軸の枠で切ります。線は枠との交点まで描き、範囲外の点は描きません。棒とヒストグラムも枠で止まります。
+
+```shiki
+import std.plot as plot
+
+fn panel() -> Result[plot.Panel, String] {
+  let nan = 0.0 / 0.0
+  let x = plot.Axis { label: "k", low: 0.0, high: 4.0, intervals: 4 }
+  let y = plot.Axis { label: "E", low: 0.0, high: 2.0, intervals: 4 }
+  let band = plot.line("band 1", ("", [0.0, 1.0, 2.0, 3.0, 5.0]), ("eV", [0.5, 1.0, nan, 1.0, 3.0]))
+  plot.panel_with(x, y, [band], plot.PanelOptions { gaps: true, clip: true, .. })
+}
+
+fn main() effects { Console } {
+  let p = panel().unwrap()
+  println((p.x_label(), p.xlim()))
+  println((p.y_label(), p.ylim()))
+  for s in p.series_list() {
+    println((s.label(), s.plot_kind(), s.len()))
+    println(s.x_values())
+  }
+}
+```
+
+```text title="実行結果"
+("k", (0, 4))
+("E (eV)", (0, 2))
+("band 1", "line", 5)
+[0, 1, 2, 3, 5]
+```
+
+`plot.PanelOptions` には `log_x` と `log_y` も指定できます。系列ごとに選ぶには `series.with_gaps()` と `series.with_clip()` を使います。同じメソッドが `plot.trace` と `plot.axes` の戻り値にもあります。無限大はどちらの設定でも `Err` です。対数軸で `clip` を使うと、0 以下の値は欠損と同じ扱いになります。誤差棒や帯と組み合わせるときは、`plot.publication` ではなく `plot.scene` で描きます。
+
+図や系列の中身は、`show` の JSON を読み直さずにメソッドで取り出せます。`x_data()` と `y_data()` は単位と値の組を返すので、そのまま `plot.line` に渡せます。値は渡したときのままで、欠損や範囲外の点も含みます。
+
+| 型 | メソッド |
+| --- | --- |
+| `Series` | `label`、`plot_kind`、`x_values`、`y_values`、`x_data`、`y_data`、`bin_edges`、`len`、`has_gaps`、`has_clip` |
+| `Panel` | `x_axis`、`y_axis`、`x_label`、`y_label`、`xlim`、`ylim`、`is_log_x`、`is_log_y`、`series_list` |
+| `Axes` | `x_label`、`y_label`、`xlim`、`ylim`、`series_list` |
+| `Trace` | `series`、`label`、`bounds_kind`、`lower_bounds`、`upper_bounds`、`is_secondary`、`stroke_options` |
+
+## ラベルに数式を書く
+
+軸ラベル、系列名、図の題名には、分数、上線、アクセント、入れ子の上付き・下付きを書けます。Shiki の文字列では `\` を `\\` と書きます。
+
+```shiki
+import std.plot as plot
+
+fn figure() -> Result[String, String] {
+  let x = plot.Axis { label: "k along [\\bar{1}10]", low: 0.0, high: 1.0, intervals: 2 }
+  let y = plot.Axis { label: "\\frac{\\Delta E}{k_{B}T}", low: 0.0, high: 1.0, intervals: 2 }
+  let band = plot.line("\\varepsilon_{n_{1}}", ("", [0.0, 1.0]), ("", [0.2, 0.8]))
+  let page = plot.scene("", plot.nature_single(), [plot.tile(plot.axes(x, y, [plot.trace(band)]))])?
+  page.to_svg()
+}
+
+fn main() effects { Console } {
+  println(figure().unwrap().contains("ε"))
+}
+```
+
+```text title="実行結果"
+true
+```
+
+| 書き方 | 表示 |
+| --- | --- |
+| `_{…}`、`^{…}`、`*{…}` | 下付き、上付き、斜体。入れ子にできる |
+| `A_{i}^{j}` | 下付きと上付き。マクロか入れ子を含むラベルでは縦にそろう |
+| `\frac{a}{b}` | 分数 |
+| `\bar{1}`、`\overline{hkl}` | 上線。ミラー指数に使う |
+| `\hat`、`\dot`、`\ddot`、`\vec`、`\tilde` | 波括弧の中身に付くアクセント |
+| `\alpha`、`\Delta`、`\varepsilon` など | ギリシャ文字 |
+| `\times`、`\pm`、`\le`、`\approx`、`\to`、`\AA`、`\deg` など | 記号と単位 |
+
+数式として読むのは、既知のマクロか入れ子の上付き・下付きを含むラベルだけです。`Li^{+}` のような従来の書き方の表示は変わりません。分数やアクセントを重ねて描くのは `plot.scene` と `plot.svg` です。`plot.show` は `a/b` のような 1 行の文字にし、`plot.publication` は 1 段の上付き・下付きにします。
+
+自分で組む `Scene` では `plot.math_marks` がラベルの描画要素を、`plot.mathtext` が `Span` の配列を返します。書き間違いは原因を示す `Err` になります。対応するマクロの全体は [ADR 0388](https://github.com/ks250206/shiki-lang/blob/main/specification/0388-plot-accessors-limits-mathtext-preview.md) にあります。
 
 ## 論文用の図を作る
 

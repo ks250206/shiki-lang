@@ -1,0 +1,159 @@
+// ADR 0388: accessors, limits, NaN gaps and clipping. The test compares the
+// output of the interpreter with Native Core.
+import std.plot as p
+
+fn axis(label: String, low: F64, high: F64) -> p.Axis {
+  p.Axis { label, low, high, intervals: 4 }
+}
+
+fn accessors() -> Result[Unit, String] {
+  let s = p.line("Fit", ("s", [0.0, 1.0]), ("V", [1.0, 2.0]))
+  assert s.label() == "Fit" && s.plot_kind() == "line" && s.len() == 2
+  assert s.x_values() == [0.0, 1.0] && s.y_values() == [1.0, 2.0]
+  assert s.bin_edges().is_empty() && !s.has_gaps() && !s.has_clip()
+  // x_data and y_data go straight back into a constructor.
+  assert p.line(s.label(), s.x_data(), s.y_data()) == s
+  let bins = p.histogram("h", ("eV", [0.0, 1.0, 4.0]), 2)?
+  assert bins.bin_edges() == [0.0, 2.0, 4.0] && bins.y_values() == [2.0, 1.0]
+  let shown = p.panel_scaled(axis("t", 10.0, 0.1), axis("U", 0.0, 4.0), [p.line("Fit", ("s", [1.0]), ("V", [2.0]))], true, false)?
+  assert shown.x_label() == "t (s)" && shown.y_label() == "U (V)"
+  assert shown.xlim() == (10.0, 0.1) && shown.ylim() == (0.0, 4.0)
+  assert shown.is_log_x() && !shown.is_log_y() && shown.series_list().len() == 1
+  assert shown.x_axis().intervals == 4 && shown.y_axis().high == 4.0
+  let t = s.to_error_bars([0.5, 1.5], [1.5, 2.5]).with_stroke(p.StrokeOptions { width_pt: 1.5, marker: "square", dash: "dot" }).on_secondary_axis()
+  assert t.series() == s && t.label() == "Fit" && t.bounds_kind() == "error" && t.is_secondary()
+  assert t.lower_bounds() == [0.5, 1.5] && t.upper_bounds() == [1.5, 2.5]
+  assert t.stroke_options() == p.StrokeOptions { width_pt: 1.5, marker: "square", dash: "dot" }
+  let a = p.axes(axis("t", 0.0, 1.0), axis("U", 3.0, 0.0), [t])
+  assert a.x_label() == "t" && a.y_label() == "U" && a.xlim() == (0.0, 1.0) && a.ylim() == (3.0, 0.0)
+  assert a.series_list() == [s] && a.with_gaps().with_clip().series_list()[0].has_clip()
+  Ok(())
+}
+
+fn limits() -> Result[Unit, String] {
+  let x = axis("x", 0.0, 100.0)
+  let samples = (0..<2048).map(fn(i: Int) { i.to_f64() }).collect()
+  assert p.histogram("h", ("", samples), 1024)?.y_values() == Array.filled(1024, 2.0)
+  assert p.histogram("h", ("", samples), 1025) == Err("expected 1..1024 bins and 1..262144 samples")
+  let one = p.scatter("s", ("", [1.0]), ("", [2.0]))
+  let many = Array.filled(128, one)
+  let full = p.panel(x, x, many)?
+  let page = p.svg("many", [full])?
+  // Forty-three legend rows push the plot down instead of covering it.
+  assert page.contains("viewBox='0 0 800 1261'") && !page.contains("<circle cx='94.000' cy='-")
+  assert p.scene("", p.nature_single(), [p.tile(p.panel_axes(full))]).is_ok()
+  assert p.panel(x, x, many.push(one)) == Err("expected valid axes and 1 to 128 series")
+  assert p.auto_panel("x", "y", many.push(one), false, false) == Err("expected 1 to 128 series")
+  let ones = Array.filled(262145, 1.0)
+  assert p.panel(x, x, [p.line("big", ("", ones), ("", ones))]) == Err("series 'big' has 262145 points; a series holds 1 to 262144 points")
+  let block = Array.filled(262144, 1.0)
+  let long = p.scatter("big", ("", block), ("", block))
+  assert p.panel(x, x, Array.filled(9, long)) == Err("a panel holds at most 2097152 points in total")
+  Ok(())
+}
+
+fn gaps() -> Result[Unit, String] effects { Console } {
+  let nan = 0.0 / 0.0
+  let x = axis("x", 0.0, 4.0)
+  let y = axis("y", 0.0, 2.0)
+  let broken = p.line("k", ("", [0.0, 1.0, nan, 2.0, 3.0, 4.0]), ("", [0.0, 1.0, 1.0, 1.0, 2.0, nan]))
+  assert p.panel(x, y, [broken]) == Err("series 'k': point 2 (NaN, 1) is not finite or lies outside the axis limits")
+  assert p.scene("", p.nature_single(), [p.tile(p.axes(x, y, [p.trace(broken)]))]).is_err()
+  let open = p.panel(x, y, [broken.with_gaps()])?
+  let svg = p.svg("gaps", [open])?
+  assert svg.contains("points='94.000,244.000 257.000,151.000'") && svg.contains("points='420.000,151.000 583.000,58.000'")
+  assert svg.split("<polyline").len() == 3 && svg.split("<circle cx=").len() == 5 && !svg.contains("NaN")
+  // The accessor still returns the samples as given.
+  assert open.series_list()[0].len() == 6 && open.series_list()[0].x_values()[2].is_nan()
+  let dots = p.panel_with(x, y, [p.scatter("d", ("", [1.0, nan]), ("", [nan, 1.0])), p.scatter("e", ("", [1.0]), ("", [1.0]))], p.PanelOptions { gaps: true, .. })?
+  assert p.svg("dots", [dots])?.split("<circle cx=").len() == 2
+  assert p.panel(x, y, [p.line("far", ("", [1.0, 9.0]), ("", [1.0, 1.0])).with_gaps()]) == Err("series 'far': point 1 (9, 1) lies outside the axis limits")
+  let inf = p.line("inf", ("", [1.0, 1.0 / 0.0]), ("", [1.0, 1.0])).with_gaps().with_clip()
+  assert p.panel(x, y, [inf]) == Err("series 'inf': point 1 (inf, 1) is not finite")
+  // Automatic limits skip the gaps.
+  let auto = p.auto_panel("x", "y", [broken.with_gaps()], false, false)?
+  assert auto.xlim() == (0.0, 3.0) && auto.ylim() == (0.0, 2.0)
+  assert p.auto_panel("x", "y", [p.scatter("none", ("", [nan]), ("", [1.0])).with_gaps()], false, false) == Err("the series hold no points to scale the axis 'x'")
+  // A band splits into one polygon per run.
+  let band = p.band(p.line("b", ("", [0.0, 1.0, 2.0, 3.0, 4.0]), ("", [1.0, 1.0, nan, 1.0, 1.0])), [0.5, 0.5, 0.5, 0.5, 0.5], [1.5, 1.5, 1.5, 1.5, 1.5])
+  let page = p.scene("", p.nature_single(), [p.tile(p.axes(x, y, [band]).with_gaps())])?
+  let mut polygons = 0
+  for mark in page.marks {
+    if let p.Draw(s) = mark {
+      if s.ink.a < 1.0 { polygons += s.contours.len() }
+    }
+  }
+  assert polygons == 2
+  println(svg)
+  println(page.to_svg()?)
+  Ok(())
+}
+
+fn clipping() -> Result[Unit, String] effects { Console } {
+  let x = axis("x", 0.0, 4.0)
+  let y = axis("y", 0.0, 2.0)
+  let zoom = p.PanelOptions { clip: true, .. }
+  // Enters at the left edge, leaves through the top and crosses a corner.
+  let data = p.line("L", ("", [-2.0, 2.0, 4.0, 6.0]), ("", [0.0, 1.0, 3.0, 1.0]))
+  assert p.panel(x, y, [data]) == Err("series 'L': point 0 (-2, 0) is not finite or lies outside the axis limits")
+  let svg = p.svg("zoom", [p.panel_with(x, y, [data], zoom)?])?
+  assert svg.contains("points='94.000,197.500 420.000,151.000 583.000,58.000'")
+  assert svg.split("<polyline").len() == 2 && svg.split("<circle cx=").len() == 2
+  // A segment whose ends both lie outside still crosses the window.
+  let across = p.svg("across", [p.panel_with(x, y, [p.line("L", ("", [-4.0, 8.0]), ("", [1.0, 1.0]))], zoom)?])?
+  assert across.contains("points='94.000,151.000 746.000,151.000'")
+  // Clipping is geometric on a log axis and drops values <= 0.
+  let decades = axis("f", 1.0, 100.0)
+  let log = p.svg("log", [p.panel_with(decades, y, [p.line("L", ("", [0.01, 100.0, 0.0, 10.0, 1000.0]), ("", [0.0, 2.0, 1.0, 1.0, 1.0]))], p.PanelOptions { log_x: true, clip: true, .. })?])?
+  assert log.contains("points='94.000,151.000 746.000,58.000'") && log.contains("points='420.000,151.000 746.000,151.000'")
+  // The same window on reversed axes.
+  let mirror = p.svg("rev", [p.panel_with(axis("x", 4.0, 0.0), y, [data], zoom)?])?
+  assert mirror.contains("points='746.000,197.500 420.000,151.000 257.000,58.000'")
+  // Bars stop at the limit, start at the visible baseline and keep their value.
+  let bars = p.svg("bars", [p.panel_with(x, axis("y", 1.0, 2.0), [p.bar("b", ("", [1.0, 2.0, 9.0]), ("", [5.0, 1.5, 1.0]))], zoom)?])?
+  assert bars.contains("y='58.000' width='15.000' rx='2' height='186.000'") && bars.contains("5.000</title>")
+  assert bars.split("<rect x=").len() == 3
+  let h = p.histogram("h", ("", [0.0, 1.0, 2.0, 3.0, 8.0]), 4)?
+  let cut = p.svg("bins", [p.panel_with(axis("x", 1.0, 5.0), y, [h], zoom)?])?
+  assert cut.split("<rect x=").len() == 4 && cut.contains("x='94.000' y='58.000' width='163.000'")
+  // Everything outside leaves an empty frame, not an error.
+  let empty = p.panel_with(x, y, [p.scatter("out", ("", [9.0]), ("", [9.0]))], zoom)?
+  assert !p.svg("empty", [empty])?.contains("<circle cx=")
+  let s = p.line("S", ("", [-1.0, 1.0, 3.0, 5.0]), ("", [1.0, 1.0, 3.0, 1.0]))
+  let fit = p.axes(x, y, [p.band(s, [0.5, 0.5, 2.5, 0.5], [1.5, 1.5, 3.5, 1.5]), p.error_bars(p.scatter("e", ("", [1.0, 2.0, 7.0]), ("", [1.0, 3.0, 1.0])), [-1.0, 1.0, 0.0], [1.5, 4.0, 2.0])])
+  assert p.scene("", p.nature_single(), [p.tile(fit)]).is_err()
+  let page = p.scene("", p.nature_single(), [p.tile(fit.with_clip())])?
+  // Every data coordinate stays inside the frame. Error caps extend 2 pt.
+  let mut frame = p.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+  let mut clipped = false
+  for mark in page.marks {
+    match mark {
+      p.Clip(r) => { frame = r
+        clipped = true
+      },
+      p.EndClip => { clipped = false },
+      p.Draw(shape) => {
+        if clipped {
+          for path in shape.contours {
+            for v in path {
+              assert v.x >= frame.x - 2.0 && v.x <= frame.x + frame.w + 2.0 && v.y >= frame.y - 2.0 && v.y <= frame.y + frame.h + 2.0
+            }
+          }
+        }
+      },
+      _ => (),
+    }
+  }
+  let bad = p.axes(x, y, [p.band(s, [0.5, 1.5, 2.5, 0.5], [1.5, 1.6, 3.5, 1.5])]).with_clip()
+  assert p.scene("", p.nature_single(), [p.tile(bad)]) == Err("invalid uncertainty interval")
+  println(svg)
+  println(page.to_svg()?)
+  Ok(())
+}
+
+fn main() effects { Console } {
+  println(accessors())
+  println(limits())
+  println(gaps())
+  println(clipping())
+}

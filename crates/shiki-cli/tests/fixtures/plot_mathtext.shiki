@@ -1,0 +1,87 @@
+// ADR 0388: MathText spans, marks, labels and errors.
+import std.plot as p
+import std.color
+import std.color.{Rgba}
+
+fn ink() -> Rgba { color.rgba(0.0, 0.0, 0.0, 1.0).unwrap() }
+
+fn spans(value: String) -> String {
+  match p.mathtext(value, 10.0, false, ink()) {
+    Ok(items) => items.iter().map(fn(s: p.Span) { s.text + "@" + s.size.to_fixed(3).unwrap() + "^" + s.rise.to_fixed(3).unwrap() }).collect().join(" "),
+    Err(e) => e,
+  }
+}
+
+fn marks(value: String) -> Array[p.Mark] {
+  p.math_marks(p.translate(0.0, 0.0), "Arial", 10.0, "start", value, false, ink()).unwrap()
+}
+
+fn legacy(value: String) -> Bool {
+  p.text(p.translate(0.0, 0.0), "Arial", 10.0, "start", value, false, ink()) == p.Label(p.Text { transform: p.translate(0.0, 0.0), font: "Arial", anchor: "start", spans: p.mathtext(value, 10.0, false, ink()).unwrap() })
+}
+
+fn check() -> Result[Unit, String] {
+  // One-level markup gives the spans it always gave.
+  for value in ["Li^{+}", "O_{2} plain", "*{k} (S cm^{-1})", "σ_{ion}", "a_b ^ c * d", ""] {
+    assert legacy(value)
+  }
+  assert spans("a_{i_{1}}") == "a@10.000^0.000 i@7.200^-2.200 1@5.184^-3.784"
+  assert spans("x^{2^{n}}") == "x@10.000^0.000 2@7.200^3.600 n@5.184^6.192"
+  assert spans("A_{i}^{j}") == "A@10.000^0.000 i@7.200^-2.200 j@7.200^3.600"
+  assert spans("\\alpha\\beta\\gamma\\omega \\Gamma\\Theta\\Omega \\varepsilon\\varphi\\vartheta") == "αβγω ΓΘΩ εφϑ@10.000^0.000"
+  assert spans("\\pm\\times\\cdot\\infty\\partial\\nabla\\approx\\le\\ge\\to\\AA\\deg") == "±×·∞∂∇≈≤≥→Å°@10.000^0.000"
+  assert spans("2\\theta (\\deg)") == "2θ (°)@10.000^0.000"
+  assert spans("\\{\\_\\\\\\}") == "{_\\}@10.000^0.000"
+  assert spans("\\frac{a}{b}") == "a@7.200^3.600 /@10.000^0.000 b@7.200^-2.200"
+  // Spans carry accents as combining marks: U+0305, U+0302 and U+0307.
+  assert spans("\\overline{hk}") == "h" + 773.to_char().unwrap().to_string() + "k" + 773.to_char().unwrap().to_string() + "@10.000^0.000"
+  assert spans("\\hat{k}") == "k" + 770.to_char().unwrap().to_string() + "@10.000^0.000"
+  assert spans("\\dot{\\varepsilon}") == "ε" + 775.to_char().unwrap().to_string() + "@10.000^0.000"
+  // Linear text stays one label. Accents and fractions add drawn rules.
+  assert marks("x^{2^{n}}").len() == 1 && marks("(\\bar{1}10)").len() == 2
+  assert marks("\\hat{k}").len() == 2 && marks("\\ddot{x}").len() == 3 && marks("\\vec{r}").len() == 3
+  assert marks("\\frac{a}{b}").len() == 3 && marks("A_{i}^{j}").len() == 2
+  // The bar of \bar{1} covers the digit alone, above its cap height.
+  if let p.Draw(bar) = marks("(\\bar{1}10)")[1] {
+    let a = bar.contours[0][0]
+    let b = bar.contours[0][1]
+    assert a.x > 3.33 && b.x < 8.9 && a.y == b.y && a.y < -7.3
+  } else {
+    return Err("missing bar")
+  }
+  // The superscript of A_{i}^{j} goes back to where A ends (1366/2048 em).
+  if let p.Label(sup) = marks("A_{i}^{j}")[1] {
+    assert (sup.transform.x - 6.669921875).abs() < 1e-9
+  } else {
+    return Err("missing superscript")
+  }
+  for value in ["\\foo", "\\frac{a}", "\\hat", "\\hat k", "a}", "\\bar{x", "x\\", "\\!", "{".repeat(20), "x".repeat(1025)] {
+    assert p.mathtext(value, 10.0, false, ink()).is_err()
+  }
+  let x = p.Axis { label: "\\frac{\\Delta E}{k_{B}T} [\\bar{1}10]", low: 0.0, high: 2.0, intervals: 2 }
+  let y = p.Axis { label: "\\dot{\\varepsilon} (s^{-1})", low: 0.0, high: 2.0, intervals: 2 }
+  let s = p.line("\\hat{k}", ("", [0.0, 1.0]), ("", [0.0, 1.0]))
+  let bad = p.Axis { label: "\\frac{1}", ..x }
+  assert p.scene("", p.nature_single(), [p.tile(p.axes(bad, y, [p.trace(s)]))]) == Err("math text: \\frac expects {...} at character 9")
+  assert p.svg("", [p.panel(bad, y, [s])?]).is_err()
+  // A lone backslash word is not MathText, so old labels keep their text.
+  assert p.svg("C:\\data", [p.panel(y, y, [s])?])?.contains(">C:\\data</text>")
+  Ok(())
+}
+
+fn figures() -> Result[Unit, String] effects { Console } {
+  let x = p.Axis { label: "\\frac{\\Delta E}{k_{B}T} along [\\bar{1}10]", low: 0.0, high: 2.0, intervals: 2 }
+  let y = p.Axis { label: "\\dot{\\varepsilon} (s^{-1})", low: 0.0, high: 2.0, intervals: 2 }
+  let s = p.line("\\hat{k}\\cdot\\vec{r}, A_{i_{1}}", ("", [0.0, 1.0]), ("", [0.0, 1.0]))
+  let page = p.scene("x^{2^{n}} \\tilde{E}", p.nature_single(), [p.tile(p.axes(x, y, [p.trace(s)]))])?
+  assert !page.to_svg()?.contains("\\") && page.title.starts_with("x2n E")
+  println(page.to_svg()?)
+  println(p.svg("\\Omega_{i}^{j}", [p.panel(x, y, [s])?])?)
+  Ok(())
+}
+
+fn main() effects { Console } {
+  for value in ["\\foo", "\\frac{a}", "\\hat k", "a}", "\\bar{x", "x\\", "\\!", "{".repeat(20)] { println(spans(value)) }
+  println(check())
+  println(figures())
+}
