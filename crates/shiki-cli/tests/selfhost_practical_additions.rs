@@ -928,6 +928,126 @@ fn text_mapping_limits() {
         let call = r#"(text + "a").replace("0", "1")"#;
         mapped(call, 1);
         fails(target, call, &over("replace", MIB + 1, MIB));
+        // A program with float arrays takes another prelude, also over WASI.
+        cli.source(
+            r#"fn main() effects { Console } {
+  let samples: Array[F32] = [1.0f32]
+  let mb = "0123456789abcdef".repeat(65536)
+  println("before")
+  println("ab".replace("a", mb).byte_len() + samples.len())
+}
+"#,
+        );
+        fails(target, "Array[F32]", &over("replace", MIB + 1, MIB));
+        // Core has no case conversion for WASI.
+        if target != "wasm-gc" {
+            mapped("text.to_upper()", 1);
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}");
+            assert!(error.contains("SHK-B001"), "{target}: {error}");
+            continue;
+        }
+        mapped("text.to_upper()", 1);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), format!("before\n{MIB}\n"), "{target}");
+        for (call, op, size) in [
+            (r#"(text + "a").to_upper()"#, "to_upper", MIB + 1),
+            (r#"(text + "é").to_lower()"#, "to_lower", MIB + 2),
+            // Each "ŉ" has two bytes and becomes "ʼN", which has three.
+            (r#""ŉ".repeat(400000).to_upper()"#, "to_upper", 1200000),
+        ] {
+            mapped(call, 1);
+            fails(target, call, &over(op, size, MIB));
+        }
+    }
+}
+
+/// An unused conversion over the limit fails too, and a failed replacement
+/// reports a size of more than 32 bits, at the same position on every target.
+#[test]
+fn text_limits_hold_for_unused_and_huge_results() {
+    let cli = Cli::new();
+    for (doublings, body, op, size) in [
+        (
+            24,
+            r#"let _ = (s + "a").to_upper()"#,
+            "to_upper",
+            16777217usize,
+        ),
+        (24, r#"let _ = (s + "a").to_lower()"#, "to_lower", 16777217),
+        (
+            16,
+            r#"println(s.replace("a", s).len())"#,
+            "replace",
+            1 << 32,
+        ),
+    ] {
+        cli.source(&format!(
+            "fn double(s: String, n: Int) -> String {{ if n == 0 {{ s }} else {{ double(s + s, n - 1) }} }}\nfn main() effects {{ Console }} {{\n  let s = double(\"a\", {doublings})\n  {body}\n  println(\"after\")\n}}\n"
+        ));
+        for target in targets() {
+            if target == "wasip2" && op != "replace" {
+                continue;
+            }
+            let out = cli.finish(&["run", "main.shiki", "--target", target]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}: {body}");
+            assert_eq!(text_of(&out.stdout), "", "{target}: {body}");
+            assert!(
+                error.contains("main.shiki:4:")
+                    && error.contains(&format!(
+                        "String.{op} output is {size} bytes, over the limit of"
+                    )),
+                "{target}: {body}: {error}"
+            );
+        }
+    }
+}
+
+/// Both hosts of `--webgpu` check a case conversion and a replacement, each
+/// with the limit of its target.
+#[test]
+fn webgpu_hosts_check_text_limits() {
+    const MIB: usize = 1 << 20;
+    let cli = Cli::new();
+    let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/webgpu/adapter.mjs");
+    let adapter = url::Url::from_file_path(adapter).unwrap();
+    for (target, limit) in [("js", 16 * MIB), ("wasm-gc", MIB)] {
+        for (call, op, size) in [
+            ("s.to_upper()", "to_upper", limit),
+            (r#"(s + "a").to_upper()"#, "to_upper", limit + 1),
+            (r#"(s + "é").to_lower()"#, "to_lower", limit + 2),
+            (r#""ab".replace("a", s)"#, "replace", limit + 1),
+        ] {
+            cli.source(&format!(
+                r#"fn main() effects {{ Console }} {{
+  let mut s = "a"
+  while s.byte_len() < {limit} {{ s = s + s }}
+  println("before")
+  println({call}.byte_len())
+}}
+"#
+            ));
+            let out = cli
+                .command(&["run", "main.shiki", "--target", target, "--webgpu"])
+                .env("NODE_OPTIONS", format!("--import={adapter}"))
+                .env("SHIKI_TEST_WEBGPU", "text")
+                .output()
+                .unwrap();
+            if size == limit {
+                assert_eq!(text(out), format!("before\n{size}\n"), "{target}");
+                continue;
+            }
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}: {call}");
+            assert_eq!(text_of(&out.stdout), "before\n", "{target}: {call}");
+            let message = format!(
+                "SHK-R007]: String.{op} output is {size} bytes, over the limit of {limit} bytes ({} MiB)",
+                limit / MIB
+            );
+            assert!(error.contains(&message), "{target}: {call}: {error}");
+        }
     }
 }
 

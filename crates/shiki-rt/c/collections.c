@@ -1719,13 +1719,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 49:
   case 50: {
     Sink sink = {.counts = f->counts, .ctx = ctx};
-    int ok = op == 48 ? show(&sink, a) : change_case(&sink, a, op == 49);
     /* A case conversion makes at most 16 MiB, as in the interpreter. */
     const size_t limit = (size_t)16 << 20;
-    if (op != 48 && ok && !sink.failed && sink.used > limit) {
+    size_t size = 0;
+    int ok = op == 48 ? show(&sink, a) : change_case(&sink, a, op == 49, limit, &size);
+    if (ok && !sink.failed && size > limit) {
       free(sink.buffer);
       snprintf(msg, sizeof msg, "String.%s output is %zu bytes, over the limit of %zu bytes (%zu MiB)",
-               op == 49 ? "to_upper" : "to_lower", sink.used, limit, limit >> 20);
+               op == 49 ? "to_upper" : "to_lower", size, limit, limit >> 20);
       return report(ctx, s, 3, msg);
     }
     h = ok && !sink.failed ? allocate_text(f, sink.used) : NULL;

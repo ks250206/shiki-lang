@@ -24,7 +24,7 @@ fn text(s: String) -> V {
 }
 /// `String.op` would make, or made, `size` bytes, over `TEXT_LIMIT`. Every
 /// target words it alike.
-fn too_large(op: &str, size: usize, span: Span) -> Diagnostic {
+fn too_large(op: &str, size: u128, span: Span) -> Diagnostic {
     invalid(
         span,
         &format!(
@@ -36,9 +36,9 @@ fn too_large(op: &str, size: usize, span: Span) -> Diagnostic {
 
 /// `s.to_upper()` and `s.to_lower()`.
 pub(crate) fn case_mapping(s: &str, op: &str, span: Span) -> Fallible<String> {
-    let check = |size| {
+    let check = |size: usize| {
         if size > TEXT_LIMIT {
-            return Err(too_large(op, size, span));
+            return Err(too_large(op, size as u128, span));
         }
         Ok(())
     };
@@ -56,12 +56,19 @@ pub(crate) fn case_mapping(s: &str, op: &str, span: Span) -> Fallible<String> {
     Ok(out)
 }
 
+/// The bytes of a text of `len` bytes after `count` replacements of `from`
+/// bytes by `to`. The product can pass 32 bits on wasm, and 64 elsewhere.
+fn replaced_size(len: usize, count: usize, from: usize, to: usize) -> u128 {
+    let [len, count, from, to] = [len, count, from, to].map(|n| n as u128);
+    len - count * from + count * to
+}
+
 /// `s` with the first `limit` matches of `from` replaced by `to`.
 fn replaced(s: &str, from: &str, to: &str, limit: usize, op: &str, span: Span) -> Fallible<String> {
     // Only a failure counts the remaining matches.
     let size = || {
         let count = s.match_indices(from).take(limit).count();
-        (s.len() - count * from.len()).saturating_add(count.saturating_mul(to.len()))
+        replaced_size(s.len(), count, from.len(), to.len())
     };
     let mut out = String::with_capacity(s.len().min(TEXT_LIMIT));
     let mut end = 0;
@@ -1078,4 +1085,29 @@ pub fn static_builtin<M: crate::operations::Operations>(
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_size_does_not_overflow() {
+        assert_eq!(replaced_size(65_536, 65_536, 1, 65_536), 1 << 32);
+        assert_eq!(replaced_size(10, 2, 3, 1), 6);
+        let n = 100_000_001;
+        assert_eq!(replaced_size(n, n, 1, n), 10_000_000_200_000_001);
+        let max = usize::MAX;
+        assert_eq!(
+            replaced_size(max, max, 1, max),
+            (max as u128) * (max as u128)
+        );
+        let error = too_large("replace", u128::MAX, Span::default());
+        assert_eq!(error.code, "SHK-R007");
+        assert!(
+            error
+                .message
+                .contains(&format!("output is {} bytes", u128::MAX))
+        );
+    }
 }

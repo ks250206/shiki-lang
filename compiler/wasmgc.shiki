@@ -1633,8 +1633,11 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         if name == "trap.text" {
           return Ok(put(printed, [i32c(0), i32c(11), i64c(0), call(runtime_index(b.x, PRINT)), i32c(0)]))
         }
+        // The host converts the captured text in place. It answers 1 over the
+        // limit of 1 MiB, and has then recorded the text of this trap.
         let converted = if name == "str.upper" || name == "str.lower" {
-          put(printed, [i32c(if name == "str.lower" { 1 } else { 0 }), i32c(10), i64c(0), call(runtime_index(b.x, PRINT))])
+          let over = put(printed, [i32c(if name == "str.lower" { 35 } else { 34 }), double(0), double(0), call(3), double(0), compare_op("ne", true), IF])
+          put(trap(over, span, "SHK-R007", ""), [END])
         } else { printed }
         let (ready, take) = string_helper(converted, "take")
         return Ok(put(ready, [call(take), if b.x.wasi { assign_word(16, 128) } else { [] }]))
@@ -3970,7 +3973,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
         if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
         if let ir.Op.Intrinsic(name, _) = inst.op {
-          if name == "char.is_whitespace" || (!wasi && (name == "f64.parse" || name == "f64.parses")) { math = true }
+          if name == "char.is_whitespace" || (!wasi && ["f64.parse", "f64.parses", "str.upper", "str.lower"].contains(name)) { math = true }
           if name == "value.text" || name == "str.upper" || name == "str.lower" || name == "f64.fixed" || name == "f64.text" { take = true }
         }
         if let ir.Op.Intrinsic(n, _) = inst.op && (n == "provider.call" || n == "dense.exchange") {
@@ -4172,8 +4175,8 @@ fn assertion_prelude() -> String {
   source += " ".repeat(8471 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
   source += " ".repeat(8988 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
   source += " ".repeat(9817 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
-  source += " ".repeat(15397 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(54869 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(16404 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
+  source += " ".repeat(55876 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 
@@ -4231,10 +4234,12 @@ pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, Str
 
 // The prelude lets one replacement make 16 MiB, and 1 MiB on Wasm. Both
 // spellings have the same length, so positions in the prelude do not move.
+pub fn limited_prelude(text: String) -> String {
+  text.replace("fn text_limit() -> Int { 16777216 }", "fn text_limit() -> Int { 1048576  }")
+}
+
 pub fn limited(sources: Array[(String, String)]) -> Array[(String, String)] {
-  sources.iter().map(fn(s: (String, String)) {
-    if s.0 == "<prelude>" { (s.0, s.1.replace("fn text_limit() -> Int { 16777216 }", "fn text_limit() -> Int { 1048576  }")) } else { s }
-  }).collect()
+  sources.iter().map(fn(s: (String, String)) { if s.0 == "<prelude>" { (s.0, limited_prelude(s.1)) } else { s } }).collect()
 }
 
 pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {

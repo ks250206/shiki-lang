@@ -392,8 +392,10 @@ fn numeric_type(t: types.Ty) -> Bool {
     types.parts(t).iter().any(numeric_type)
 }
 
-async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } {
-  Ok(await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")?)
+// `wasm` selects the smaller text limit of the Wasm targets.
+async fn full_prelude(wasm: Bool) -> Result[String, String] effects { Async, FileSystem } {
+  let text = await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")?
+  Ok(if wasm { wasmgc.limited_prelude(text) } else { text })
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
@@ -622,7 +624,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     // Tests lower once, without the build/run prelude retry. Include the
     // collection and Result methods used by byte APIs and parallel kernels.
     let package = if package.sources.iter().any(fn(pair: (String, String)) { pair.0 == "std.octets" || testing.uses_parallel(pair.1) }) {
-      let lib = ("<prelude>", await full_prelude()?)
+      let lib = ("<prelude>", await full_prelude(false)?)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
     } else { package }
     let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
@@ -815,12 +817,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           // Try the collection primitives first. Other methods can still
           // require the full prelude, including its formatting extension.
           let iter = d.message.starts_with("unsupported Core Iterator[") || d.message == "unsupported Core method iter"
-          let small = ("<prelude>", await Fs.read_text(if iter { "\0iterator-prelude" } else { "\0library-prelude" })?)
+          let small = ("<prelude>", wasmgc.limited_prelude(await Fs.read_text(if iter { "\0iterator-prelude" } else { "\0library-prelude" })?))
           if let Ok(c) = component.checked(pkg.sources.push(small), pkg.parsed) {
             result = component.generate(c, layout.stdout)
           }
           if result.is_err() {
-            let prelude = ("<prelude>", await full_prelude()?)
+            let prelude = ("<prelude>", await full_prelude(true)?)
             let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
             result = component.generate(c, layout.stdout)
           }
@@ -896,7 +898,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
       Ok(bs) => bs,
       Err(d) if needs_prelude(d) => {
-        let prelude = ("<prelude>", await full_prelude()?)
+        let prelude = ("<prelude>", await full_prelude(true)?)
         testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
       Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
@@ -973,8 +975,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     Some(c) => c.types.iter().any(fn(entry: (resolve.Loc, types.Ty)) { numeric_type(entry.1) }),
     None => false,
   }
+  let wasm = wasi || backend == "wasm-gc"
   let initial = if numeric {
-    let lib = ("<prelude>", await full_prelude()?)
+    let lib = ("<prelude>", await full_prelude(wasm)?)
     Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
     let lib = ("<prelude>", await Fs.read_text("\0parallel-prelude")?)
@@ -1002,7 +1005,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await full_prelude()?)
+          let prelude = ("<prelude>", await full_prelude(false)?)
           match core_js.configured(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, trace_files, disabled) {
             Ok(value) => value,
             Err(e) => {
@@ -1027,7 +1030,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_wasm_prelude(d) => {
-          let prelude = ("<prelude>", await full_prelude()?)
+          let prelude = ("<prelude>", await full_prelude(true)?)
           let retry = wasmgc.generate_mode(pkg.sources.push(prelude), wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled, backend == "wasm")
           match retry {
             Ok(value) => value,
@@ -1070,7 +1073,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     } else { match if backend == "native" || backend == "jit" || device { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
       Ok(p) => Ok(p),
       Err(d) if needs_prelude(d) => {
-        let prelude = await full_prelude()?
+        let prelude = await full_prelude(wasm)?
         files = pkg.files.push(("<prelude>", prelude))
         let sources = pkg.sources.push(("<prelude>", prelude))
         if backend == "native" || backend == "jit" || device { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) }

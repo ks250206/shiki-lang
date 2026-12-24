@@ -140,7 +140,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       let mut result = component.generate(checked, parts[0])
       if let Err(d) = result {
         if cli.needs_prelude(d) {
-          let c = check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE))).map_err(fn(e) { e.message })?
+          let c = check.check_package(sources.push(("<prelude>", wasmgc.limited_prelude(parts[1] + "\n" + lower.FORMAT_PRELUDE)))).map_err(fn(e) { e.message })?
           result = component.generate(c, parts[0])
         }
       }

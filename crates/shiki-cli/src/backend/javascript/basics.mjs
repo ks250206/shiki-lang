@@ -1,7 +1,8 @@
 // The Rust scalar/text runtime limits each newly produced string to 1 MiB.
 const textLimit = 1048576;
 // A replacement or a case conversion follows its input (ADR 0221): 16 MiB.
-const mappedLimit = 16777216;
+// The WasmGC host of WebGPU sets 1 MiB.
+let mappedLimit = 16777216;
 // The UTF-8 length of s, as TextEncoder would encode it (a lone surrogate
 // becomes U+FFFD, three bytes), without allocating the encoding.
 function textSize(s) {
@@ -270,7 +271,8 @@ function replaceText(s, op, from, to, n, span) {
       if (count >= n) break;
       count++;
     }
-    tooLarge(op, textSize(s) + count * (toSize - textSize(from)), span);
+    // The size can pass 2^53.
+    tooLarge(op, BigInt(textSize(s)) + BigInt(count) * BigInt(toSize - textSize(from)), span);
   };
   let size = 0, start = 0, count = 0;
   const pieces = [];

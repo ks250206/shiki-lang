@@ -11,7 +11,8 @@
 //! - Nonempty records and variants require the field depth proof in SROA.
 //! - `Behavior::MayTrap(TrapClass::Semantic)` (`CheckedAdd`, `CheckedSub`,
 //!   `CheckedMul`, `CheckedDiv`, `CheckedRem`, `CheckedNeg`, `Index`, `View`,
-//!   `Update`, pure `Call`) -> **never** deleted even when unused.
+//!   `Update`, `str.upper`, `str.lower`, pure `Call`) -> **never** deleted even
+//!   when unused.
 //! - `Behavior::Effectful` (`Perform`, effectful `Call`) -> **never** deleted.
 //!
 //! Entry block parameters (`BlockId(0)`) and implicit `SwitchCase` payload

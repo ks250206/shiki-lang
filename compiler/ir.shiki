@@ -370,7 +370,9 @@ pub fn behavior(op: Op) -> Behavior {
     Op.MakeDyn(_, _) => Behavior.Resource,
     // `trap.text` records the text of the trap that follows it.
     Op.Intrinsic(name, _) => {
-      if name.starts_with("component.") {
+      // A case conversion over the text limit is SHK-R007 (ADR 0354), also
+      // when its result is unused.
+      if name.starts_with("component.") || name == "str.upper" || name == "str.lower" {
         return Behavior.Trap
       }
       if name == "trap.text" || scientific(name).is_some() {

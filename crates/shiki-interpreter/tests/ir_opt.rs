@@ -147,6 +147,41 @@ fn assert_report_invariants(report: &opt::OptReport, config: &OptConfig) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn an_unused_oversized_case_conversion_still_traps() {
+    // `s` is 16 MiB. One byte more is SHK-R007, also in a result that dead
+    // value elimination would otherwise remove (#691).
+    for (method, bytes) in [("to_upper", 16777217), ("to_lower", 16777217)] {
+        let src = format!(
+            "fn double(s: String, n: Int) -> String {{ if n == 0 {{ s }} else {{ double(s + s, n - 1) }} }}\nfn main() effects {{ Console }} {{\n  let s = double(\"a\", 24)\n  let _ = (s + \"a\").{method}()\n  println(\"after\")\n}}\n"
+        );
+        let base = lowered(&src);
+        let verified = verify(&base).unwrap();
+        let expected = legacy_trap_main(&src);
+        assert_eq!(expected.code, "SHK-R007");
+        assert_eq!(
+            expected.message.to_string(),
+            format!(
+                "String.{method} output is {bytes} bytes, over the limit of 16777216 bytes (16 MiB)"
+            )
+        );
+        for config in [OptConfig::none(), OptConfig::default()] {
+            let (program, _) = optimize(&verified, &config).unwrap();
+            let program = verify(&program).unwrap();
+            let exe = compile(&program).unwrap();
+            let mut out = String::new();
+            let trap = exe
+                .call_with(exe.function("main").unwrap(), &[], &mut |_, s| {
+                    out.push_str(s);
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_same_diagnostic(&expected, &trap);
+            assert_eq!(out, "", "{method}");
+        }
+    }
+}
+
+#[test]
 fn unused_semantic_traps_and_effects_are_preserved() {
     // 1a. Unused overflow (`let _unused = Int.MAX + 1; 42`) with BOM + CRLF + JA comment.
     let overflow_src = "\u{feff}// 未使用でも溢れる加算は残す\r\nfn f() -> Int {\r\n  let unused = Int.MAX + 1\r\n  42\r\n}\r\nfn main() {\r\n  let r = f()\r\n}\r\n";
@@ -616,6 +651,8 @@ fn dead_total_and_resource_allocations_are_eliminated_and_toggleable() {
             effects: Effects::default(),
         },
         &Op::Perform(EffectOpId(0), vec![]),
+        &Op::Intrinsic(intrinsic::Intrinsic::StrUpper, vec![ValueId(0)]),
+        &Op::Intrinsic(intrinsic::Intrinsic::StrLower, vec![ValueId(0)]),
     ] {
         assert!(
             !is_deletable_when_unused(op),

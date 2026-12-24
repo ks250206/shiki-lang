@@ -214,32 +214,40 @@ fn main() effects { Console } {
 #[test]
 fn a_chain_enforces_the_value_depth_limit_before_later_items() {
     // The deepest value fits a variable but no array: its own push fails,
-    // before the next item divides by zero.
-    let src = r#"
+    // before the next item divides by zero. An empty array takes the first
+    // item alone; one that has items grows in place.
+    for start in ["[]", "[Leaf, Node([Leaf])]"] {
+        let src = r#"
 enum Tree { Leaf, Node(Array[Tree]) }
 fn main() effects { Console } {
   let mut deep = Node([])
   for _ in 0..<ROUNDS { deep = Node([deep]) }
   println("built")
-  let mut xs: Array[Tree] = []
+  let mut xs: Array[Tree] = START
   for i in 0..<1 { xs = xs.push(deep).push([Leaf][1 / i]) }
   println(xs.len())
 }
 "#
-    .replace(
-        "ROUNDS",
-        &(shiki_interpreter::VALUE_DEPTH_LIMIT / 2 - 1).to_string(),
-    );
-    let (out, code) = std::thread::Builder::new()
-        .stack_size(1 << 30)
-        .spawn(move || {
-            let program = parse(&src).unwrap();
-            let mut out = vec![];
-            let error = check(&program).unwrap().run(&mut out).unwrap_err();
-            (String::from_utf8(out).unwrap(), error.code.to_string())
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-    assert_eq!((out.as_str(), code.as_str()), ("built\n", "SHK-R005"));
+        .replace("START", start)
+        .replace(
+            "ROUNDS",
+            &(shiki_interpreter::VALUE_DEPTH_LIMIT / 2 - 1).to_string(),
+        );
+        let (out, code) = std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn(move || {
+                let program = parse(&src).unwrap();
+                let mut out = vec![];
+                let error = check(&program).unwrap().run(&mut out).unwrap_err();
+                (String::from_utf8(out).unwrap(), error.code.to_string())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            (out.as_str(), code.as_str()),
+            ("built\n", "SHK-R005"),
+            "{start}"
+        );
+    }
 }

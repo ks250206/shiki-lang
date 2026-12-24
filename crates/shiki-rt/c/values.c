@@ -60,8 +60,11 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
   return 1;
 }
 
-static int change_case(Sink *sink, Slot a, int upper) {
+/* Write at most `limit` bytes, but count the whole result in `size`: an
+   oversized conversion reports it without the memory for it. */
+static int change_case(Sink *sink, Slot a, int upper, size_t limit, size_t *size) {
   const unsigned char *p = a.ptr;
+  *size = 0;
   for (size_t i = 0; i < a.u.len;) {
     size_t start = i;
     U c = p[i++];
@@ -77,10 +80,14 @@ static int change_case(Sink *sink, Slot a, int upper) {
       if (case_map[m].code < c) lo = m+1;
       else hi = m;
     }
-    if (lo < sizeof case_map / sizeof *case_map && case_map[lo].code == c)
-      put_string(upper ? case_map[lo].upper : case_map[lo].lower, sink);
-    else
-      write_bytes(sink, p + start, i - start);
+    const void *part = p + start;
+    size_t len = i - start;
+    if (lo < sizeof case_map / sizeof *case_map && case_map[lo].code == c) {
+      part = upper ? case_map[lo].upper : case_map[lo].lower;
+      len = strlen(part);
+    }
+    *size += len;
+    if (*size <= limit) write_bytes(sink, part, len);
   }
   return 1;
 }

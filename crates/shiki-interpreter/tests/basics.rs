@@ -237,6 +237,8 @@ fn replacements_and_case_conversions_make_up_to_16_mib() {
         (r#"(text + "a").replace("0", "1")"#, "replace", 16777217),
         (r#"text.replacen("0", "00", 1)"#, "replacen", 16777217),
         (r#"text.replace("", "ab")"#, "replace", 50331650),
+        // The size needs more than 32 bits.
+        (r#"mb.replace("0", mb)"#, "replace", 68720459776u64),
         (r#"(text + "a").to_upper()"#, "to_upper", 16777217),
         (r#"(text + "é").to_lower()"#, "to_lower", 16777218),
     ] {
