@@ -62,9 +62,16 @@ static int above_standard(int raw, int *fd) {
     close(raw);
     return code;
 }
+#ifdef __linux__
+extern int pipe2(int [2], int); // strict POSIX modes hide it
+#endif
 static int open_pipe(int fds[2]) {
     int raw[2];
+#ifdef __linux__
+    if (pipe2(raw, O_CLOEXEC)) return errno;
+#else
     if (pipe(raw)) return errno;
+#endif
     int code = above_standard(raw[0], &fds[0]), second = above_standard(raw[1], &fds[1]);
     return code ? code : second;
 }
@@ -82,7 +89,11 @@ typedef struct {
 // come back through a pipe that a successful exec closes.
 static const char *child_start(char **argv, char **envp, const char *cwd, int detailed, Child *c) {
     int in[2] = {-1,-1}, out[2] = {-1,-1}, err[2] = {-1,-1}, status[2] = {-1,-1};
-    // No other child may be forked while a pipe is still inherited by it.
+    // No other child may be forked while a pipe is still inherited by it. The
+    // helpers of Wit.call live long and would keep it open for as long.
+#ifdef SHIKI_WIT
+    if (shiki_host_v2_component_spawn_begin((uint64_t)grants.timeout_ms)) return "timeout or cancellation";
+#endif
     host_lock();
     int code = open_pipe(status);
     if (!code) code = open_pipe(out);
@@ -102,6 +113,9 @@ static const char *child_start(char **argv, char **envp, const char *cwd, int de
         _exit(127);
     }
     host_unlock();
+#ifdef SHIKI_WIT
+    shiki_host_v2_component_spawn_end();
+#endif
     close_end(&status[1]);
     if (!code) {
         int failed = 0;

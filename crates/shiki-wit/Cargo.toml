@@ -1,0 +1,23 @@
+[package]
+name = "shiki-wit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# `Wit.call` for the interpreter and for native programs. Wasmtime is only in
+# the component helper, which is a separate program (ADR 0365).
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+shiki-syntax.workspace = true
+stacker.workspace = true
+wasmi = "0.46"
+wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
+wit-parser = "0.245"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

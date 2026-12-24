@@ -1,0 +1,9 @@
+package acme:geo@1.0.0;
+
+interface area {
+  record size {
+    width: f64,
+    height: f64,
+  }
+  measure: func(s: size) -> f64;
+}

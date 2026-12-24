@@ -865,11 +865,11 @@ fn host_field(spec: String) -> (String, String) {
 
 fn padding(f: FormatSpec) -> String { (if f.left { ".pad_end(" } else { ".pad_start(" }) + f.width.to_string() + ", ' ')" }
 
-pub fn host_source(source: String) -> Result[String, Diagnostic] { host_source_marked(source, false) }
+pub fn host_source(source: String) -> Result[String, Diagnostic] { host_source_marked(source, origin.unmarked()) }
 
-// With `on`, the result carries the marks of `origin`.
-pub fn host_source_marked(source: String, on: Bool) -> Result[String, Diagnostic] {
-  let same = origin.copied(on, 0, source)
+// The result carries the marks `by`.
+pub fn host_source_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] {
+  let same = origin.copied(by, 0, source)
   if !source.contains("f\"") {
     return Ok(same)
   }
@@ -888,11 +888,11 @@ pub fn host_source_marked(source: String, on: Bool) -> Result[String, Diagnostic
   let mut start = 0
   for t in l.tokens {
     if t.kind != Kind.FStart && t.kind != Kind.FPlain && t.kind != Kind.FMiddle && t.kind != Kind.FEnd { continue }
-    parts = parts.push(origin.copied(on, start, slice(l.source.chars, first, t.first)))
+    parts = parts.push(origin.copied(by, start, slice(l.source.chars, first, t.first)))
     first = t.last
     start = t.end
     let (spec, part) = interpolation_part(l.source, t)?
-    let literal = origin.replaced(on, t.start, t.end, "\"" + escape(part).replace("\"", "\\\"") + "\"")
+    let literal = origin.replaced(by, t.start, t.end, "\"" + escape(part).replace("\"", "\\\"") + "\"")
     if t.kind == Kind.FPlain {
       parts = parts.push(literal)
     } else if t.kind == Kind.FStart {
@@ -913,7 +913,7 @@ pub fn host_source_marked(source: String, on: Bool) -> Result[String, Diagnostic
       }
     }
   }
-  parts = parts.push(origin.copied(on, start, slice(l.source.chars, first, l.source.chars.len())))
+  parts = parts.push(origin.copied(by, start, slice(l.source.chars, first, l.source.chars.len())))
   Ok(parts.join(""))
 }
 

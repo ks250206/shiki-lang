@@ -1,0 +1,7 @@
+module unsigned
+import wit.acme.app.unsigned as host
+
+pub fn echo_u8(x: U8) -> U8 effects { Unsafe } { host.echo_u8(x) }
+pub fn echo_u16(x: U16) -> U16 effects { Unsafe } { host.echo_u16(x) }
+pub fn echo_u32(x: U32) -> U32 effects { Unsafe } { host.echo_u32(x) }
+pub fn echo_u64(x: U64) -> U64 effects { Unsafe } { host.echo_u64(x) }

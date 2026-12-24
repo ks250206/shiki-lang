@@ -1424,14 +1424,22 @@ fn main() effects {{ Console }} {{
         let out = run(compiler(), dir, &["run", "marks.shiki", "--target", "jit"]);
         assert_eq!(printed(out, "jit"), expected);
         printed(run(compiler(), dir, &["check", "marks.shiki"]), "check");
-        // The library snapshot keeps them too, and tells that it has no
-        // record of its own.
+        // The library snapshot keeps them too, picking unused mark characters
+        // so it preserves exact piece records instead of falling back to `?`.
         let plain = format!("fn f() -> String {{ \"{mark}\" }} // {mark}\n");
-        assert_eq!(library_source(&plain), (plain.clone(), String::new()));
+        let plain_copy = format!("c{}:0", plain.len());
+        assert_eq!(library_source(&plain), (plain.clone(), plain_copy.clone()));
         let (text, pieces) =
             library_source(&format!("{plain}fn g(n: Int) -> String {{ f\"{{n}}\" }}\n"));
         assert!(text.starts_with(&plain), "{text:?}");
-        assert_eq!(pieces, "?");
+        assert!(
+            !pieces.is_empty() && !pieces.contains('?'),
+            "expected exact pieces, got {pieces:?}"
+        );
+        assert!(
+            pieces.starts_with("c"),
+            "expected leading copy piece, got {pieces:?}"
+        );
         // An error still names its line and column.
         let wrong = source.replace("Sq { a: 3 }", "Sq { a: true }");
         fs::write(dir.join("wrong.shiki"), &wrong).unwrap();

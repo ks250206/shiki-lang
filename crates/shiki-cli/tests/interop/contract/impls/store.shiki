@@ -1,0 +1,31 @@
+module impls.store
+
+import types.{Entry, Level, Shape}
+
+fn sample(key: String) -> Entry { Entry { scores: [0.5, -2.0], delta: -7i8, key, count: 4000000000u32 } }
+
+pub fn describe(shape: Shape) -> String {
+  match shape {
+    Shape.Dot => "dot"
+    Shape.Circle(r) => if r == 1.5 { "circle 1.5" } else { "circle" }
+    Shape.Box(w, h) => if w == 2.5 && h == 65535u16 { "box 2.5 65535" } else { "box" }
+    Shape.Named(e) => "named " + e.key + if e.delta == -128i8 && e.scores.len() == 3 { " -128 3" } else { "" }
+  }
+}
+
+pub fn get(key: String) -> Option[Entry] { if key == "" { None } else { Some(sample(key)) } }
+
+pub fn put(items: Array[Entry], level: Level) -> Result[U32, String] {
+  if level == Level.High {
+    return Err("too high: " + items[0].key)
+  }
+  let mut n = if level == Level.MidRange { 100u32 } else { 0u32 }
+  for item in items { n += item.count }
+  Ok(n)
+}
+
+pub fn longest(a: Entry, b: Entry, c: Entry, d: Entry) -> Entry {
+  let mut best = a
+  for e in [b, c, d] { if e.key.len() > best.key.len() { best = e } }
+  best
+}

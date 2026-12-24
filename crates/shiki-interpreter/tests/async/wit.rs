@@ -319,8 +319,250 @@ fn wit_lifted_variants_preserve_qualified_and_disambiguated_tags() {
 fn wit_rejects_unavailable_profiles() {
     for wit in [
         "package x:y; world w { import anything: func(); export ok: func(); }",
-        "package x:y; world w { export big: func() -> u64; }",
+        "package x:y; world w { resource r; export big: func() -> r; }",
     ] {
         assert!(wit_bindings(wit).is_err());
     }
+}
+
+const STORE: &str = "package acme:app;
+package acme:store@1.2.0 { interface kv { record entry { n: s64 } get: func(e: entry) -> s64; } }
+package acme:store@2.0.0 { interface kv { record entry { n: s64 } get: func(e: entry) -> s64; } }
+package acme:types { interface t { record size { n: s64 } } }
+world other { export get: func() -> s64; }
+world app {
+  use acme:types/t.{size};
+  export acme:store/kv@1.2.0;
+  export acme:store/kv@2.0.0;
+  export ops: interface { get: func() -> s64; }
+  export measure: func(s: size) -> s64;
+}";
+
+const STORE_WAT: &str = r#"(module
+    (func (export "acme:store/kv@1.2.0#get") (param i64) (result i64) local.get 0 i64.const 1 i64.add)
+    (func (export "acme:store/kv@2.0.0#get") (param i64) (result i64) local.get 0 i64.const 2 i64.add)
+    (func (export "ops#get") (result i64) i64.const 7)
+    (func (export "measure") (param i64) (result i64) local.get 0)
+    (func (export "get") (result i64) i64.const 99))"#;
+
+#[test]
+fn wit_interface_functions_need_a_grant_for_their_interface_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // One package as a directory with several worlds.
+    fs::create_dir(path.join("wit")).unwrap();
+    fs::write(path.join("wit/app.wit"), STORE).unwrap();
+    fs::write(path.join("guest.wat"), STORE_WAT).unwrap();
+    let e = shiki_interpreter::wit_bindings_from(&path.join("wit"), None).unwrap_err();
+    assert!(
+        e.contains("acme:app/app") && e.contains("acme:app/other"),
+        "{e}"
+    );
+    let bindings = shiki_interpreter::wit_bindings_from(&path.join("wit"), Some("app")).unwrap();
+    // The two versions of `entry` are different types.
+    assert!(
+        bindings.contains("pub struct KvV1_2_0Entry {"),
+        "{bindings}"
+    );
+    assert!(
+        bindings.contains("pub async fn kv_v2_0_0_get(e: KvV2_0_0Entry)"),
+        "{bindings}"
+    );
+    let run = |exports: &[&str]| {
+        let grants = json!({"wit_modules":{"acme:app/app":{
+            "module":path.join("guest.wat"), "interface":path.join("wit"), "exports":exports
+        }}});
+        let source = format!(
+            "{bindings}
+async fn main() effects {{ Async, Console, Unsafe }} {{
+  println(await kv_v1_2_0_get(KvV1_2_0Entry {{ n: 10 }}))
+  println(await kv_v2_0_0_get(KvV2_0_0Entry {{ n: 10 }}))
+  println(await ops_get())
+  println(await measure(Size {{ n: 5 }}))
+}}"
+        );
+        let mut out = vec![];
+        check(&parse(&source).unwrap())
+            .unwrap()
+            .run_with(&mut out, &serde_json::from_value(grants).unwrap())
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let denied = "Err(\"permission denied: Wit.call\")";
+    assert_eq!(
+        run(&[
+            "acme:store/kv@1.2.0#get",
+            "acme:store/kv@2.0.0#get",
+            "ops#get",
+            "measure"
+        ]),
+        "Ok(11)\nOk(12)\nOk(7)\nOk(5)\n"
+    );
+    // A grant names one version, and a bare name grants no interface.
+    assert_eq!(
+        run(&[
+            "acme:store/kv@2.0.0#get",
+            "acme:store/kv#get",
+            "get",
+            "kv#get"
+        ]),
+        format!("{denied}\nOk(12)\n{denied}\n{denied}\n")
+    );
+}
+
+#[test]
+fn a_policy_names_the_exact_world() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("store.wit"),
+        "package acme:store@2.0.0; world service { export get: func() -> s64; }",
+    )
+    .unwrap();
+    fs::write(
+        path.join("guest.wat"),
+        r#"(module (func (export "get") (result i64) i64.const 7))"#,
+    )
+    .unwrap();
+    let call = |world: &str| {
+        let policy = json!({"wit_modules":{world:{
+            "module":path.join("guest.wat"), "interface":path.join("store.wit"), "exports":["get"]
+        }}});
+        run(
+            &format!("let r: Result[Int, String] = await Wit.call({world:?}, \"get\")\nprintln(r)"),
+            policy,
+        )
+    };
+    assert_eq!(call("acme:store/service@2.0.0"), "Ok(7)\n");
+    // The grant and the call agree on these names, but they would also match
+    // another package or version later.
+    for world in ["service", "acme:store/service", "acme:store/service@1.0.0"] {
+        let out = call(world);
+        assert!(
+            out.starts_with("Err(") && out.contains(&format!("unknown WIT world '{world}'")),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn wit_errors_have_positions_and_distinct_types_do_not_merge() {
+    let error = |body: &str| wit_bindings(&format!("package a:b;\n{body}")).unwrap_err();
+    for (body, parts) in [
+        (
+            "world w { resource r; export f: func(x: list<borrow<r>>); }",
+            ["library.wit:2:", "unsupported WIT resource"],
+        ),
+        (
+            "world w { import g: func(); export f: func(); }",
+            ["library.wit:2:", "WIT imports are not supported"],
+        ),
+        (
+            "world w { export i: interface { resource r; } export f: func(); export j: interface { resource s; f: func(x: s); } }",
+            ["library.wit:2:", "#679"],
+        ),
+        (
+            "world w { export kv: interface { get: func(); } export kv-get: func(); }",
+            [
+                "library.wit:2:34: colliding WIT function names: 'export kv#get' and 'export kv-get' (library.wit:2:56)",
+                "both become 'kv_get'",
+            ],
+        ),
+        (
+            "world w { export kv-get: func(); export kv: interface { get: func(); } }",
+            [
+                "library.wit:2:57: colliding WIT function names: 'export kv#get' and 'export kv-get' (library.wit:2:18)",
+                "both become 'kv_get'",
+            ],
+        ),
+        (
+            "world w { record int { n: s64 } record wit-int { m: s64 } export f: func(a: int, b: wit-int); }",
+            [
+                "library.wit:2:40: colliding WIT type names: 'wit-int' of import world a:b/w and 'int' of import world a:b/w (library.wit:2:18)",
+                "both become 'WitInt'",
+            ],
+        ),
+    ] {
+        let e = error(body);
+        for part in parts {
+            assert!(e.contains(part), "{e}");
+        }
+    }
+}
+
+/// The checks that come before the component helper starts.
+#[test]
+fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
+    let grant = |extra: serde_json::Value| {
+        let mut grant = json!({"module":"m.wasm", "interface":"w.wit", "exports":["f"]});
+        grant
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value::<Policy>(json!({"wit_modules":{"a:b/w":grant}}))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let absolute = std::env::temp_dir().join("helper");
+    for ok in [
+        json!({}),
+        json!({"engine":"wasmi"}),
+        json!({"engine":"wasmtime"}),
+        json!({"engine":"wasmtime", "helper":absolute, "fuel":100_000_000_000u64}),
+    ] {
+        grant(ok).unwrap();
+    }
+    for (bad, want) in [
+        (json!({"engine":"auto"}), "unknown variant `auto`"),
+        (json!({"helper":absolute}), "need \"engine\": \"wasmtime\""),
+        (
+            json!({"engine":"wasmi", "fuel":1}),
+            "need \"engine\": \"wasmtime\"",
+        ),
+        (
+            json!({"engine":"wasmtime", "helper":"helper"}),
+            "absolute path",
+        ),
+        (
+            json!({"engine":"wasmtime", "helper":std::env::temp_dir().join("a").join("..").join("helper")}),
+            "must not contain '..'",
+        ),
+        (json!({"engine":"wasmtime", "fuel":0}), "expected 'fuel'"),
+        (
+            json!({"engine":"wasmtime", "fuel":100_000_000_001u64}),
+            "expected 'fuel'",
+        ),
+        (json!({"engin":"wasmtime"}), "unknown field `engin`"),
+    ] {
+        let e = grant(bad).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let wit = "package a:b; world w { enum e { x, y } export f: func(s: string, e: e) -> s64; }";
+    fs::write(dir.path().join("w.wit"), wit).unwrap();
+    let call = |n: usize| {
+        // No module exists, so an error about the data comes before it is read.
+        let policy = json!({"wit_modules":{"a:b/w":{
+            "module":dir.path().join("none.wasm"), "interface":dir.path().join("w.wit"),
+            "exports":["f"], "engine":"wasmtime", "helper":absolute,
+        }}});
+        let text = "a".repeat(n);
+        let source = format!(
+            "{}\nasync fn main() effects {{ Async, Console, Unsafe }} {{ println(await f({text:?}, E.Y)) }}",
+            wit_bindings(wit).unwrap()
+        );
+        let mut out = vec![];
+        check(&parse(&source).unwrap())
+            .unwrap()
+            .run_with(&mut out, &serde_json::from_value(policy).unwrap())
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    // 8 for the string and 1 for the enum.
+    let limit = 65_536 - 9;
+    let too_much = "Err(\"WIT data exceeds 64 KiB\")\n";
+    assert_eq!(call(limit + 1), too_much);
+    let e = call(limit);
+    assert!(e.starts_with("Err(") && e != too_much, "{e}");
 }

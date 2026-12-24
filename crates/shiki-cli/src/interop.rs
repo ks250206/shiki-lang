@@ -1,6 +1,7 @@
 //! Typed library outputs, separate from the ABI 3 command targets.
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use shiki_compiler::compiler_host::component::contract;
 use shiki_interpreter::{Checked, Ty};
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Function, Numeric, Program, Span, TUPLE, Width};
 use std::{
@@ -8,7 +9,7 @@ use std::{
     fs,
     io::Write,
     path::Path,
-    process::Command,
+    process::{Command, ExitCode},
 };
 mod adt;
 use adt::*;
@@ -276,26 +277,24 @@ fn binary_name(bytes: &[u8], extension: &str) -> String {
     format!("shiki-{:x}.{extension}", Sha256::digest(bytes))
 }
 
-// A source checkout interprets the same two Shiki passes. No consumer
-// manifest or compiler process is involved in the embedded Stage 2 path.
-pub fn component(
-    sources: &[(String, String)],
-    input: &Path,
-    target: &str,
-    output: Option<&str>,
-    json: bool,
-) -> Fallible<()> {
-    let ext = match target {
-        "wit" => "wit",
-        "browser" => "mjs",
-        _ => "component.wasm",
-    };
-    let path = output.map_or_else(|| input.with_extension(ext), Into::into);
-    if path == input {
-        return Err(error("refusing to overwrite source"));
+/// Why a library was not built, by the files that the places are in.
+pub enum Failure {
+    /// The files of the program. Each declaration that does not match its WIT
+    /// has its own diagnostic. The list is not empty.
+    Checked(Vec<Diagnostic>),
+    /// An emitter's error, in the modules of the snapshot that it read.
+    Emitted(Diagnostic),
+}
+
+impl From<Diagnostic> for Failure {
+    fn from(d: Diagnostic) -> Self {
+        Self::Checked(vec![d])
     }
-    // Preserve the loader's qualified names, including implicit modules,
-    // and the original text before host-only source transformations.
+}
+
+/// Preserve the loader's qualified names, including implicit modules, and the
+/// original text before host-only source transformations.
+fn snapshot(sources: &[(String, String)]) -> Fallible<String> {
     let mut fields = Vec::new();
     for (key, source) in sources {
         if source.contains('\0') {
@@ -304,13 +303,110 @@ pub fn component(
         let (name, local) = key.split_once('\0').unwrap_or((key, ""));
         fields.extend([name, local, source]);
     }
-    let snapshot = fields.join("\0");
+    Ok(fields.join("\0"))
+}
+
+/// Read the contract before the program, whose imports can need it.
+pub fn open_contract(
+    wit: &str,
+    world: Option<&str>,
+    packages: &Path,
+    json: bool,
+) -> Result<contract::Contract, ExitCode> {
+    contract::Contract::open(wit, world, packages)
+        .map_err(|problems| contract_failed(&problems, &[], json))
+}
+
+pub fn contract_failed(
+    problems: &[contract::Problem],
+    files: &[(&str, &str)],
+    json: bool,
+) -> ExitCode {
+    eprint!("{}", contract::report(problems, files, json));
+    crate::pipeline::unsupported("build", "component", &problems[0].diagnostic());
+    ExitCode::FAILURE
+}
+
+/// `--target component --wit` in a source checkout (ADR 0364). Stage 2 makes
+/// the same calls in `compiler/cli.shiki`. Nothing is cached here, because the
+/// cache key does not cover the Shiki sources of an interpreted compiler.
+/// An error has its place in `sources`.
+pub fn contract(
+    contract: &contract::Contract,
+    sources: &[(String, String)],
+    files: &[(&str, &str)],
+    input: &Path,
+    output: Option<&str>,
+    json: bool,
+) -> Fallible<ExitCode> {
+    use crate::backend::{emit_snapshot, source_emitter};
+    use shiki_compiler::compiler_host::PRELUDE;
+    let path = output.map_or_else(|| input.with_extension("component.wasm"), Into::into);
+    if path == input {
+        return Err(error("refusing to overwrite source"));
+    }
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
-    let report = emit_component(&snapshot, target, path, json).inspect_err(|d| {
-        if d.code == "SHK-B001" {
-            crate::pipeline::unsupported("build", target, d);
-        }
-    })?;
+    let failed = |problems: Vec<_>| Ok(contract_failed(&problems, files, json));
+    let snapshot = snapshot(sources)?;
+    let emit = |stage: &str, data: &str| {
+        let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
+        emit_snapshot(command, data).inspect_err(|d| {
+            crate::pipeline::unsupported("build", "component", d);
+        })
+    };
+    let modules = contract.modules().collect::<Vec<_>>().join(" ");
+    let outline = emit("emit-outline", &format!("{modules}\0{snapshot}"))?;
+    let layout = match contract.link(&outline) {
+        Ok(layout) => layout,
+        Err(problems) => return failed(problems),
+    };
+    let hex = emit(
+        "emit-component",
+        &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+    )?;
+    let report = match contract.publish(path, &hex, json) {
+        Ok(report) => report,
+        Err(problems) => return failed(problems),
+    };
+    crate::pipeline::enter_direct("build", "component");
+    let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
+    crate::pipeline::published("direct", bytes.len() as usize);
+    print!("{report}");
+    Ok(ExitCode::SUCCESS)
+}
+
+// A source checkout interprets the same two Shiki passes. No consumer
+// manifest or compiler process is involved in the embedded Stage 2 path.
+pub fn component(
+    program: &Program,
+    checked: &Checked<'_>,
+    sources: &[(String, String)],
+    input: &Path,
+    target: &str,
+    output: Option<&str>,
+    json: bool,
+) -> Result<(), Failure> {
+    let ext = match target {
+        "wit" => "wit",
+        "browser" => "mjs",
+        _ => "component.wasm",
+    };
+    let path = output.map_or_else(|| input.with_extension(ext), Into::into);
+    if path == input {
+        return Err(error("refusing to overwrite source").into());
+    }
+    let snapshot = snapshot(sources)?;
+    let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
+    let report =
+        emit_component(program, checked, &snapshot, target, path, json).inspect_err(|failure| {
+            let problems = match failure {
+                Failure::Checked(problems) => problems.as_slice(),
+                Failure::Emitted(d) => std::slice::from_ref(d),
+            };
+            if let Some(d) = problems.iter().find(|d| d.code == "SHK-B001") {
+                crate::pipeline::unsupported("build", target, d);
+            }
+        })?;
     crate::pipeline::enter_direct("build", target);
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
     crate::pipeline::published("direct", bytes.len() as usize);
@@ -318,16 +414,46 @@ pub fn component(
     Ok(())
 }
 
-fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Fallible<String> {
+fn emit_component(
+    program: &Program,
+    checked: &Checked<'_>,
+    snapshot: &str,
+    target: &str,
+    path: &str,
+    json: bool,
+) -> Result<String, Failure> {
     use crate::backend::{emit_snapshot, source_emitter};
     use shiki_compiler::compiler_host::{PRELUDE, component};
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
-        emit_snapshot(command, data)
+        // `emit_snapshot` keeps the code of an error and its place in `snapshot`.
+        emit_snapshot(command, data).map_err(Failure::Emitted)
     };
-    // `emit_snapshot` keeps the code of an error and its place in `sources`.
     let description = emit("emit-wit", snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
+    // The WIT comes from the Shiki passes, and these types from the Rust
+    // checker. An embedded Stage 2 has only the first of the two.
+    let api = exports(program, checked)?;
+    let declarations = api
+        .iter()
+        .map(|e| component::declared::Declaration {
+            name: e.name,
+            span: e.function.name.span,
+            params: e
+                .function
+                .params
+                .iter()
+                .map(|p| p.0.text.as_str())
+                .zip(e.params)
+                .collect(),
+            result: e.result,
+        })
+        .collect::<Vec<_>>();
+    component::declared::check(checked, &declarations, &description).map_err(|problems| {
+        let located =
+            |p: component::declared::Problem| unsupported(p.span.unwrap_or_default(), p.message);
+        Failure::Checked(problems.into_iter().map(located).collect())
+    })?;
     let hex = if target == "wit" {
         String::new()
     } else {
@@ -337,9 +463,6 @@ fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Falli
             &format!("{layout}\0{PRELUDE}\0{snapshot}"),
         )?
     };
-    component::publish_library(target, path, &description, &hex, json).map_err(if target == "wit" {
-        invalid
-    } else {
-        error
-    })
+    let report = component::publish_library(target, path, &description, &hex, json);
+    Ok(report.map_err(if target == "wit" { invalid } else { error })?)
 }

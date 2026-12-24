@@ -485,6 +485,118 @@ jobs:
           npm ci --no-audit
           node --test scripts/interop.test.mjs
 
+  # The Wasmtime engine of `Wit.call` is a workspace of its own, so no other job
+  # builds it. Its tests also run native programs, and `selfhost` covers every
+  # path that those use.
+  component-helper:
+    needs: [scope, selfhost-bootstrap]
+    if: needs.scope.outputs.selfhost == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+      MANIFEST: crates/shiki-component-helper/Cargo.toml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            crates/shiki-component-helper
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --manifest-path "$MANIFEST" --check
+      - run: cargo build --locked --release --manifest-path "$MANIFEST"
+      - run: cargo clippy --locked --all-targets --manifest-path "$MANIFEST" -- -D warnings
+      # Reuse the bootstrapped standalone Stage 2 compiler and build the release CLI + native providers.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
+      - run: |
+          cargo build --locked --release -p shiki-providers -p shiki-host-providers
+          cargo build --locked --release -p shiki-cli --bin shiki
+      - run: |
+          ulimit -s 65536 || true
+          cargo test --locked --manifest-path "$MANIFEST" -- --test-threads=1
+        env:
+          SHIKI_BIN: ${{ github.workspace }}/target/release/shiki
+          SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
+
+  # Rust and Shiki components in both directions (#678). The three checks have
+  # separate results. jco is a reference and cannot fail the job.
+  wac:
+    needs: scope
+    if: needs.scope.outputs.interop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            tests/wac
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install wac, wasm-tools and Wasmtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          base=https://github.com/bytecodealliance
+          curl -fsSL -o wac "$base/wac/releases/download/v0.12.1/wac-cli-x86_64-unknown-linux-musl"
+          curl -fsSL -o wasm-tools.tar.gz "$base/wasm-tools/releases/download/v1.264.0/wasm-tools-1.264.0-x86_64-linux.tar.gz"
+          curl -fsSL -o wasmtime.tar.xz "$base/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz"
+          sha256sum --check --strict <<'SUMS'
+          44413a0362da713548f4d7e60aa83fc1b8053edfaaf62ddbcff3f26e6c4be308  wac
+          cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  wasm-tools.tar.gz
+          a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32  wasmtime.tar.xz
+          SUMS
+          chmod +x wac
+          tar -xzf wasm-tools.tar.gz --strip-components=1
+          tar -xJf wasmtime.tar.xz --strip-components=1
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: cargo build --locked --release -p shiki-cli --bin shiki
+      - name: Build the Rust and Shiki components
+        id: components
+        run: python3 -B tests/wac/run.py build --cli target/release/shiki
+      - name: Compose with wac
+        run: python3 -B tests/wac/run.py wac
+      - name: Execute in Wasmtime
+        if: ${{ !cancelled() && steps.components.outcome == 'success' }}
+        run: python3 -B tests/wac/run.py wasmtime
+      # Only jco needs Node.js, so its setup comes last and cannot fail the job.
+      - name: Set up Node.js for jco (reference)
+        id: setup_node
+        if: ${{ !cancelled() && steps.components.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - name: Transpile with jco and execute in Node.js (reference)
+        if: ${{ !cancelled() && steps.setup_node.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          npm install --prefix "$RUNNER_TEMP/jco" --ignore-scripts --no-audit --no-fund @bytecodealliance/jco@1.44.0
+          PATH="$RUNNER_TEMP/jco/node_modules/.bin:$PATH" python3 -B tests/wac/run.py jco
+      - name: Report the three results
+        if: ${{ !cancelled() && steps.components.outcome == 'success' }}
+        run: python3 -B tests/wac/run.py report | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Exercise records and lists of a GC component through generated bindings
+        if: ${{ !cancelled() }}
+        env:
+          SHIKI_REQUIRE_WASI: '1'
+        run: cargo test --locked --release -p shiki-cli --test suite -- wit_bindings
+
   audit:
     runs-on: ubuntu-latest
     steps:

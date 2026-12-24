@@ -1,0 +1,29 @@
+module driver
+import wit.acme.app.rates
+import wit.acme.clock.now_v1_0_0 as first
+import wit.acme.clock.now_v2_0_0 as second
+import wit.world as host
+import wit.world.tools
+import wit_types
+
+pub fn every(a: U8, b: U16, c: U32, d: U64, e: I8, f: I16, g: I32, h: Int, i: F32, j: F64, k: Bool, l: Char) -> Bool effects { Unsafe } {
+  host.every(a, b, c, d, e, f, g, h, i, j, k, l)
+}
+pub fn sixteen(x: U8) -> Int effects { Unsafe } {
+  host.sixteen(x, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8)
+}
+pub fn nothing() -> Unit effects { Unsafe } {
+  host.tick()
+  host.tick()
+}
+pub fn seed() -> U64 effects { Unsafe } { host.seed() }
+pub fn both() -> Int effects { Unsafe } { 1000 * first.now() + second.now() }
+pub fn inline(x: I32) -> I32 effects { Unsafe } { tools.flip(x) }
+pub fn halved(p: U8) -> U8 effects { Unsafe } {
+  match wit_types.Percent.try_from(p) {
+    Ok(p) => rates.half(p).value(),
+    Err(_) => 255u8,
+  }
+}
+pub fn capped() -> U8 effects { Unsafe } { host.wit_types().value() }
+pub fn safe() -> Bool { true }

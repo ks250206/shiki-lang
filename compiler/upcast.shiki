@@ -242,7 +242,7 @@ fn import_site(source: String) -> Int {
 // The result carries the marks of `origin`.
 pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> String {
   let source = files[file].1
-  let on = origin.markable(source)
+  let by = origin.marks(source)
   let mut prefix = "ShikiProjection"
   while source.contains(prefix) { prefix += "X" }
   let mut aliases = "shiki_upcast_"
@@ -284,7 +284,7 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
     }
   }
   if extra == "" {
-    return origin.copied(on, 0, source)
+    return origin.copied(by, 0, source)
   }
   if !scope.imports.is_empty() {
     let at = import_site(source)
@@ -301,10 +301,10 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
   let mut start = 0
   for i in 0..<src.chars.len() {
     if let Some(edit) = edits.get(src.offsets[i]) {
-      out += origin.copied(on, start, lexer.slice(src.chars, first, i)) + edit
+      out += origin.copied(by, start, lexer.slice(src.chars, first, i)) + edit
       first = i
       start = src.offsets[i]
     }
   }
-  out + origin.copied(on, start, lexer.slice(src.chars, first, src.chars.len())) + edits.get(source.byte_len()).unwrap_or("") + extra
+  out + origin.copied(by, start, lexer.slice(src.chars, first, src.chars.len())) + edits.get(source.byte_len()).unwrap_or("") + extra
 }

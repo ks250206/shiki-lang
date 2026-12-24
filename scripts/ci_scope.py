@@ -135,7 +135,7 @@ def classify(event, paths, examples=frozenset()):
             flags["proof"] = True
         elif path.startswith(
             (b"crates/shiki-providers/tests/", b"crates/shiki-providers/include/",
-             b"crates/shiki-host-providers/tests/", b"crates/shiki-host-providers/include/")
+             b"crates/shiki-host-providers/tests/")
         ):
             # Test-only fixtures & headers are exercised by rust + release; never linked into CLI.
             pass
@@ -159,8 +159,10 @@ def classify(event, paths, examples=frozenset()):
             flags["selfhost"] = True
             flags["gpu_check"] = True
             flags["gpu"] = True
-        elif path.startswith(b"crates/shiki-host-providers/src/"):
-            # Linked by Native task programs only.
+        elif path.startswith(
+            (b"crates/shiki-host-providers/src/", b"crates/shiki-host-providers/include/")
+        ):
+            # Linked by Native task programs only. The CLI embeds the headers in their C runtime.
             flags["selfhost"] = True
             flags["guide"] = True
         elif path.startswith(b"crates/shiki-providers/src/"):

@@ -1,0 +1,55 @@
+package acme:app@1.0.0;
+
+/// Only types. The component exports no instance for it.
+interface types {
+  record entry {
+    key: string,
+    count: u32,
+    delta: s8,
+    scores: list<f64>,
+  }
+  enum level {
+    low,
+    mid-range,
+    high,
+  }
+  variant shape {
+    dot,
+    circle(f64),
+    box(tuple<f64, u16>),
+    named(entry),
+  }
+}
+
+interface store {
+  use types.{entry as item, level, shape};
+  type items = list<item>;
+
+  get: func(key: string) -> option<item>;
+  put: func(items: items, level: level) -> result<u32, string>;
+  describe: func(shape: shape) -> string;
+  /// More than 16 flat values, so the parameters are indirect.
+  longest: func(a: item, b: item, c: item, d: item) -> item;
+}
+
+world service {
+  use types.{entry};
+
+  record person {
+    name: string,
+    age: u8,
+  }
+
+  export store;
+  export ops: interface {
+    add: func(a: u8, b: u8) -> u8;
+    widen: func(a: s16, b: s32, c: u64) -> tuple<s16, s32, u64>;
+    parse: func(text: string) -> result<s64>;
+  }
+  export acme:geo/area@1.0.0;
+  export acme:geo/area@2.0.0;
+  export total: func(values: list<s64>) -> s64;
+  export birthday: func(who: person) -> person;
+  export older: func(age: u8, by: u8) -> u8;
+  export rename: func(e: entry, %type: string) -> entry;
+}

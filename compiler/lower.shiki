@@ -22,6 +22,7 @@ import template
 import verify
 import dump
 import async_sm
+import codec
 import wasi_host
 import core_opt
 
@@ -3040,6 +3041,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       types.Ty.TyArray(t) => t,
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
+      types.Ty.TyEnumSet(t) => t,
       types.Ty.TyMap(t, _) => t,
       types.Ty.TyDeque(t) => t,
       types.Ty.TyHeap(t) => t,
@@ -3053,6 +3055,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       types.Ty.TyMap(_, _) => prelude_apply(cx, s, extent, "map_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TySet(_) => prelude_apply(cx, s, extent, "set_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TyDeque(_) => prelude_apply(cx, s, extent, "deque_for_items", [input], [seq], types.Ty.TyArray(item))?,
+      types.Ty.TyEnumSet(_) => prelude_apply(cx, s, extent, "enumset_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TyHeap(_) => prelude_apply(cx, s, extent, "binaryheap_for_items", [input], [seq], types.Ty.TyArray(item))?,
       _ => (s, seq),
     }
@@ -3991,6 +3994,11 @@ fn number_read(cx: Context, s: State, id: Int, inner: types.Ty, parse: Bool, val
 }
 
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
+  // The `u64_` functions take the record of a native program. Elsewhere a U64
+  // is an Int.
+  if !cx.p.table.native_user && t == types.Ty.TyFixed("U64") {
+    return false
+  }
   let name = "<prelude>." + prelude_method(t, member)
   cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && (cx.p.g.functions.contains_key(name) || cx.p.g.functions.contains_key(name + "_checked"))
 }
@@ -4380,6 +4388,55 @@ pub const FORMAT_PRELUDE: String = r"""
     sign + intrinsic_str_bytes(text, 0, point) + "." + intrinsic_str_bytes(text, point, point + places)
   }
   """
+
+// ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
+// declaration order. Linked only after a library needs it, so the output of
+// every other program stays the same.
+pub const ENUM_SET_PRELUDE: String = r"""
+  pub struct WgEnumSet[T] { root: WgTree[T, Bool] }
+
+  fn enumset_set[T](s: WgEnumSet[T]) -> WgSet[T] { WgSet { root: s.root } }
+  fn enumset_of[T](s: WgSet[T]) -> WgEnumSet[T] { WgEnumSet { root: s.root } }
+
+  pub fn enumset_empty[T]() -> WgEnumSet[T] { WgEnumSet { root: WgEmpty } }
+  pub fn enumset_single[T](x: T) -> WgEnumSet[T] { enumset_insert(enumset_empty(), x) }
+  pub fn enumset_from_array[T](xs: Array[T]) -> WgEnumSet[T] {
+    let mut out: WgEnumSet[T] = enumset_empty()
+    for x in xs { out = enumset_insert(out, x) }
+    out
+  }
+  pub fn enumset_insert[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: tree_put(s.root, x, true) } }
+  pub fn enumset_remove[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: tree_remove(s.root, x) } }
+  pub fn enumset_items[T](s: WgEnumSet[T]) -> Array[T] { tree_keys(s.root, []) }
+  pub fn enumset_to_array[T](s: WgEnumSet[T]) -> Array[T] { enumset_items(s) }
+  pub fn enumset_iter[T](s: WgEnumSet[T]) -> WgIter[T] { set_iter(enumset_set(s)) }
+  pub fn enumset_len[T](s: WgEnumSet[T]) -> Int { set_len(enumset_set(s)) }
+  pub fn enumset_is_empty[T](s: WgEnumSet[T]) -> Bool { enumset_len(s) == 0 }
+  pub fn enumset_contains[T](s: WgEnumSet[T], x: T) -> Bool { set_contains(enumset_set(s), x) }
+  pub fn enumset_is_subset[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> Bool { set_is_subset(enumset_set(s), enumset_set(t)) }
+  pub fn enumset_is_superset[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> Bool { enumset_is_subset(t, s) }
+  pub fn enumset_union[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_union(enumset_set(s), enumset_set(t))) }
+  pub fn enumset_intersection[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_intersection(enumset_set(s), enumset_set(t))) }
+  pub fn enumset_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_difference(enumset_set(s), enumset_set(t))) }
+  pub fn enumset_symmetric_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_symmetric_difference(enumset_set(s), enumset_set(t))) }
+  """
+
+// Every case of the enum, in declaration order.
+fn every_case(cx: Context, initial: State, at: ir.Span, result: types.Ty) -> Out {
+  let key = types.parts(result)[0]
+  let ty = mono.close(cx.p, key, at)?
+  let mut count = 0
+  if let types.Ty.TyNamed(name, _) = key { if let Some(e) = cx.p.g.enums.get(name) { count = e.tags.len() } }
+  let mut s = initial
+  let mut cases: Array[Int] = []
+  for i in 0..<count {
+    let (next, value) = emit(cx, s, at, ty, Op.Variant(i, []))?
+    s = next
+    cases = cases.push(value)
+  }
+  let (ready, all) = emit(cx, s, at, Ty.Array(ty), Op.Array(cases))?
+  prelude_apply(cx, ready, at, "enumset_from_array", [types.Ty.TyArray(key)], [all], result)
+}
 
 fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
   let (s, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MIN)))
@@ -5151,8 +5208,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   }
   if cx.p.table.ids.contains_key("<prelude>.WgOr") && target.is_none() {
     if let Some((owner, member)) = n.text.split_once(".") {
+      if n.text == "EnumSet.all" && cx.p.by_name.contains_key("<prelude>.enumset_from_array") {
+        return every_case(cx, s, at, result)
+      }
       let owner = if owner == "SortedMap" { "Map" } else if owner == "SortedSet" { "Set" } else { owner }
-      if ["Map", "Set", "Deque", "Array", "Char", "String", "Int"].contains(owner) || cx.p.table.native_user && owner == "BinaryHeap" {
+      if ["Map", "Set", "EnumSet", "Deque", "Array", "Char", "String", "Int"].contains(owner) || cx.p.table.native_user && owner == "BinaryHeap" {
         return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
     }
@@ -6387,6 +6447,7 @@ fn sync_kind(name: String) -> String {
     "Watch.changed" => "changed",
     "Broadcast.recv" => "event",
     "Broadcast.try_recv" => "try_event",
+    "Wit.call" | "Wit.call_unit" => "wit",
     _ => "",
   }
 }
@@ -6490,7 +6551,7 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
     }
   }
   let handler = n.text.contains(".handle") || n.text == "Console.capture"
-  if cx.p.table.wasi && n.text != "Task.sleep" && (handler || async_sm.SUSPENDING.contains(n.text)) {
+  if cx.p.table.wasi && n.text != "Task.sleep" && !n.text.starts_with("Wit.") && (handler || async_sm.SUSPENDING.contains(n.text)) {
     // Only the state machine of async_legacy.shiki has a WASI scheduler.
     return Err(hir.reject(site(cx, id), n.text + ": the WASI scheduler only runs tasks, channels and Task.sleep"))
   }
@@ -6702,6 +6763,9 @@ fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.
   let mut s = start
   let mut vs = inputs
   let mut tys = input_tys
+  if sync_kind(written) == "wit" {
+    return wit_call(cx, s, id, vs, output, at)
+  }
   let mut name = written
   if name == "Channel.select" {
     let (next, zero) = int_value(s, at, 0)
@@ -6735,6 +6799,223 @@ fn sync_op(cx: Context, initial: State, id: Int, written: String, output: types.
     kind => optional(cx, s, at, kind, status, args[0], item)?,
   }
   succeed(cx, s, at, m, ty, v)
+}
+
+// ---- WIT components (ADR 0365) ----------------------------------------------
+//
+// The arguments go to the host provider one scalar at a time, and the result
+// comes back the same way, so only compiled code knows how a value is stored.
+// `data.rs` of shiki-wit describes the bytes. The provider compares the
+// types with the WIT before it reads them.
+
+fn wit_call(cx: Context, initial: State, id: Int, vs: Array[Int], output: types.Ty, at: ir.Span) -> Out {
+  let mut s = initial
+  let args = async_sm.values(cx.arena, id)
+  let mut signature = (args.len() - 2).to_string() + ":"
+  for i in 2..<args.len() {
+    let t = types.substitute(inferred(cx, args[i])?, cx.names, cx.args)
+    let (text, known) = wit_text(cx, t, at)?
+    signature += text
+    if known { s = wit_put(cx, s, at, t, vs[i])? }
+  }
+  let result = types.substitute(types.parts(output)[0], cx.names, cx.args)
+  let returns = task_name(cx, id) == "Wit.call"
+  let (text, known) = if returns { wit_text(cx, result, at)? } else { ("", true) }
+  let (s, signature) = emit(cx, s, at, Ty.String, Op.Text(signature + if returns { "+" + text } else { "-" }))?
+  let operands = [vs[0], vs[1], signature]
+  let (s, status) = match cx.co {
+    Some(co) => {
+      let (s, status, _) = blocking(cx, co, s, at, "Wit.call", operands, [Ty.String, Ty.String, Ty.String])?
+      (s, status)
+    },
+    None => perform(cx, s, at, "Wit.call", operands, Ty.Int)?,
+  }
+  let ty = mono.close(cx.p, output, at)?
+  let (s, m) = fallible(cx, s, at, status, ty)?
+  if !known {
+    // No WIT type matches, so the call has failed.
+    return Ok(merged(cfg.finish(s, at, Exit.Unreachable), m))
+  }
+  let (s, v) = if returns { wit_take(cx, s, at, result)? } else { unit_value(s, at)? }
+  succeed(cx, s, at, m, ty, v)
+}
+
+fn wit_text(cx: Context, t: types.Ty, at: ir.Span) -> Result[(String, Bool), Problem] {
+  match codec.component_type(cx.p.g, t, []) {
+    Ok(x) => Ok(x),
+    Err(message) => {
+      let code = if message.starts_with(codec.NO_CORE) { "SHK-B001" } else { "SHK-T011" }
+      Err(Problem { code, message, ..hir.reject(at, "") })
+    },
+  }
+}
+
+// Fields in declaration order, with the type arguments of `t`.
+fn wit_fields(cx: Context, t: types.Ty) -> Array[types.Ty] {
+  let args = types.parts(t)
+  if let types.Ty.TyNamed(q, _) = t {
+    if let Some(r) = cx.p.g.records.get(q) {
+      return r.fields.iter().map(fn(f: resolve.FieldInfo) { types.substitute(f.ty, r.generics, args) }).collect()
+    }
+  }
+  args
+}
+
+// The payloads of each case in the order of the Core variants.
+fn wit_cases(cx: Context, t: types.Ty) -> Array[Array[types.Ty]] {
+  let args = types.parts(t)
+  match t {
+    types.Ty.TyOption(x) => [[], [x]],
+    types.Ty.TyResult(x, e) => [[x], [e]],
+    types.Ty.TyNamed(q, _) => match cx.p.g.enums.get(q) {
+      Some(e) => {
+        let mut out: Array[Array[types.Ty]] = []
+        for tag in e.tags {
+          let mut fields: Array[types.Ty] = []
+          for f in cx.p.g.variants.get(q + "." + tag).unwrap().fields { fields = fields.push(types.substitute(f, e.generics, args)) }
+          out = out.push(fields)
+        }
+        out
+      },
+      None => [],
+    },
+    _ => [],
+  }
+}
+
+// The operation that reads a scalar.
+fn wit_scalar(t: types.Ty) -> String {
+  match t {
+    types.Ty.TyInt => "Wit.int",
+    types.Ty.TyF64 => "Wit.f64",
+    types.Ty.TyNarrow(_) => "Wit.f32",
+    types.Ty.TyBool => "Wit.bool",
+    types.Ty.TyChar => "Wit.char",
+    types.Ty.TyString => "Wit.text",
+    _ => "",
+  }
+}
+
+fn wit_put(cx: Context, initial: State, at: ir.Span, t: types.Ty, v: Int) -> Result[State, Problem] {
+  if wit_scalar(t) != "" {
+    let name = if wit_scalar(t) == "Wit.f32" { "Wit.put_f32" } else { "Wit.put" }
+    return Ok(perform(cx, initial, at, name, [v], Ty.Unit)?.0)
+  }
+  if t == types.Ty.TyUnit {
+    return Ok(initial)
+  }
+  if let types.Ty.TyArray(item) = t {
+    let (s, len) = cfg.emit(initial, at, Ty.Int, Op.Length(v))
+    let (s, _) = perform(cx, s, at, "Wit.count", [len], Ty.Unit)?
+    let (s, zero) = int_value(s, at, 0)
+    let (s, one) = int_value(s, at, 1)
+    let head = s.blocks.len()
+    let i = s.next
+    let s = cfg.block(s, at, [ir.Definition { id: i, ty: Ty.Int, span: at }])
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [zero] }))
+    let (s, more) = cfg.emit(State { current: head, ..s }, at, Ty.Bool, Op.Compare("lt", i, len))
+    let (s, done) = when(s, at, more)
+    let (s, element) = emit(cx, s, at, mono.close(cx.p, item, at)?, Op.Index(v, i))?
+    let s = wit_put(cx, s, at, item, element)?
+    let (s, next) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(i, one))?
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [next] }))
+    return Ok(State { current: done, ..s })
+  }
+  let cases = wit_cases(cx, t)
+  if cases.is_empty() {
+    let mut s = initial
+    for (i, field) in wit_fields(cx, t).iter().enumerate() {
+      let (next, x) = emit(cx, s, at, mono.close(cx.p, field, at)?, Op.Field(v, i))?
+      s = wit_put(cx, next, at, field, x)?
+    }
+    return Ok(s)
+  }
+  let builtin = wit_builtin(t)
+  let done = initial.blocks.len()
+  let mut s = cfg.block(initial, at, [])
+  let mut edges: Array[ir.SwitchCase] = []
+  for (k, fields) in cases.iter().enumerate() {
+    edges = edges.push(ir.SwitchCase { variant: k, edge: cfg.plain(s.blocks.len()) })
+    let mut params: Array[ir.Definition] = []
+    for f in fields { params = params.push(ir.Definition { id: s.next + params.len(), ty: mono.close(cx.p, f, at)?, span: at }) }
+    s = cfg.block(s, at, params)
+  }
+  s = cfg.finish(s, at, Exit.Switch(v, edges, None))
+  for (k, fields) in cases.iter().enumerate() {
+    s = State { current: done + 1 + k, ..s }
+    let (next, tag) = if builtin { cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(k == 1))) } else { int_value(s, at, k) }
+    let (next, _) = perform(cx, next, at, if builtin { "Wit.put" } else { "Wit.count" }, [tag], Ty.Unit)?
+    s = next
+    for (i, f) in fields.iter().enumerate() { s = wit_put(cx, s, at, f, s.blocks[done + 1 + k].params[i].id)? }
+    s = cfg.finish(s, at, Exit.Jump(cfg.plain(done)))
+  }
+  Ok(State { current: done, ..s })
+}
+
+// Whether one Bool selects the case: `Some` and `Err` are true.
+fn wit_builtin(t: types.Ty) -> Bool {
+  match t { types.Ty.TyOption(_) | types.Ty.TyResult(_, _) => true, _ => false }
+}
+
+fn wit_take(cx: Context, initial: State, at: ir.Span, t: types.Ty) -> Out {
+  let ty = mono.close(cx.p, t, at)?
+  if wit_scalar(t) != "" {
+    return perform(cx, initial, at, wit_scalar(t), [], ty)
+  }
+  if t == types.Ty.TyUnit {
+    return unit_value(initial, at)
+  }
+  if let types.Ty.TyArray(item) = t {
+    let (s, len) = perform(cx, initial, at, "Wit.size", [], Ty.Int)?
+    let (s, zero) = int_value(s, at, 0)
+    let (s, one) = int_value(s, at, 1)
+    let (s, empty) = emit(cx, s, at, ty, Op.Array([]))?
+    let head = s.blocks.len()
+    let (i, items) = (s.next, s.next + 1)
+    let s = cfg.block(s, at, [ir.Definition { id: i, ty: Ty.Int, span: at }, ir.Definition { id: items, ty, span: at }])
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [zero, empty] }))
+    let (s, more) = cfg.emit(State { current: head, ..s }, at, Ty.Bool, Op.Compare("lt", i, len))
+    let (s, done) = when(s, at, more)
+    let (s, element) = wit_take(cx, s, at, item)?
+    let (s, updated) = emit(cx, s, at, ty, Op.Push(items, element))?
+    let (s, next) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(i, one))?
+    let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [next, updated] }))
+    return Ok((State { current: done, locals: initial.locals, ..s }, items))
+  }
+  let cases = wit_cases(cx, t)
+  if cases.is_empty() {
+    let mut s = initial
+    let mut fields: Array[(Int, Int)] = []
+    for (i, field) in wit_fields(cx, t).iter().enumerate() {
+      let (next, v) = wit_take(cx, s, at, field)?
+      s = next
+      fields = fields.push((i, v))
+    }
+    return emit(cx, s, at, ty, Op.Record(fields))
+  }
+  let builtin = wit_builtin(t)
+  let (s, tag) = if builtin { perform(cx, initial, at, "Wit.bool", [], Ty.Bool)? } else { perform(cx, initial, at, "Wit.size", [], Ty.Int)? }
+  let (start, m) = merge(s, at, ty)
+  let mut s = start
+  for k in 0..<cases.len() {
+    let mut next = -1
+    // The provider has checked the index, so the last case needs no test.
+    if k + 1 < cases.len() {
+      let (tested, hit) = if builtin { cfg.emit(s, at, Ty.Bool, Op.Not(tag)) } else { equals(s, at, tag, k) }
+      let (hit, other) = when(tested, at, hit)
+      s = hit
+      next = other
+    }
+    let mut payload: Array[Int] = []
+    for f in cases[k] {
+      let (read, v) = wit_take(cx, s, at, f)?
+      s = read
+      payload = payload.push(v)
+    }
+    let (made, v) = emit(cx, s, at, ty, Op.Variant(k, payload))?
+    s = State { current: next, locals: start.locals, ..supply(made, at, m, v) }
+  }
+  Ok(merged(s, m))
 }
 
 // `Err(text)` for the failure status -1. The state continues otherwise.
@@ -8069,6 +8350,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       Op.Record(fields)
     },
+    // The getter of a newtype has one synthetic span for `self` and the
+    // field, so the recorded type is not the type of the record.
+    ExprKind.Field(n) if n.text == "@inner" => Op.Field(vs[0], 0),
     ExprKind.Field(n) => Op.Field(vs[0], field_index(cx, mono.close(cx.p, inferred(cx, c[0])?, at)?, n.text, at)?),
     ExprKind.Index if inferred(cx, c[0])? == types.Ty.TyNamed("std.octets.Bytes", []) => {
       let (s, f) = method(cx, s, inferred(cx, c[0])?, "at", "", any_method(), site(cx, id))?
@@ -8376,6 +8660,10 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)
   let mut entry = cfg.block(start, extent, defs)
+  if p.stubs.contains(f.name) {
+    let blocks = cfg.finish(entry, extent, Exit.Unreachable).blocks
+    return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
+  }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
   let (s, value) = expr(cx, entry, src.body)?
   let mut end = leave(cx, s, extent, value)?

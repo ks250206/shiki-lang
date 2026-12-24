@@ -67,6 +67,9 @@ struct Project {
     /// The modules of the entry's package that `check` and `test` load
     /// besides those its imports reach.
     extra: Vec<String>,
+    /// The generated modules of `--wit` (ADR 0364) by path. They have no file,
+    /// and nothing else supplies a module below `wit`.
+    generated: std::cell::OnceCell<BTreeMap<String, String>>,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -84,6 +87,7 @@ impl Project {
             source: None,
             loose: true,
             extra: vec![],
+            generated: Default::default(),
         }
     }
 
@@ -215,7 +219,18 @@ impl Project {
         out
     }
 
+    /// The generated modules, if `module` of `package` can only be one of them.
+    /// They belong to the root package. `import help.wit.util` still leads to
+    /// a file of the dependency `help`.
+    fn generated(&self, package: usize, module: &str) -> Option<&BTreeMap<String, String>> {
+        let generated = self.generated.get();
+        generated.filter(|_| package == 0 && module.starts_with("wit."))
+    }
+
     fn module_file(&self, package: usize, module: &str) -> PathBuf {
+        if self.generated(package, module).is_some() {
+            return PathBuf::from(module.replace('.', "/")).with_extension("shiki");
+        }
         self.packages[package]
             .src
             .join(module.replace('.', "/"))
@@ -228,6 +243,10 @@ impl Project {
         module: &str,
         fallback: impl FnOnce() -> io::Result<String>,
     ) -> io::Result<String> {
+        if let Some(generated) = self.generated(package, module) {
+            let source = generated.get(module).cloned();
+            return source.ok_or_else(|| io::ErrorKind::NotFound.into());
+        }
         let result = if let Some(sources) = &self.packages[package].snapshot {
             let key = format!("{}.shiki", module.replace('.', "/"));
             sources
@@ -279,6 +298,10 @@ impl Project {
     }
 
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {
+        // Every package names them without a prefix.
+        if self.generated(0, import).is_some() {
+            return (0, import.into());
+        }
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
         match self.packages[from].deps.get(prefix) {
             Some(&dep) => (dep, module.into()),
@@ -314,10 +337,11 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
        shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasip2|wasm-gc|native|gpu|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] --target component --wit FILE.wit|directory [--world NAME] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
-       shiki wit-bindings FILE.wit [-o FILE.shiki]
+       shiki wit-bindings FILE.wit|directory [--world NAME] [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
@@ -591,6 +615,7 @@ fn command() -> ExitCode {
     let mut explain = false;
     let mut tests = testing::Options::default();
     let (mut target, mut bindings, mut output) = (None, None, None);
+    let (mut wit, mut world): (Option<String>, Option<String>) = (None, None);
     let mut pipeline_flag: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -755,6 +780,17 @@ fn command() -> ExitCode {
                 };
                 bindings = Some(b);
             }
+            "--wit" | "--world" => {
+                let slot = if arg == "--wit" { &mut wit } else { &mut world };
+                match args.next() {
+                    Some(value) if !value.is_empty() && !value.starts_with('-') => {
+                        if slot.replace(value).is_some() {
+                            return usage_error(&format!("duplicate option '{arg}'"));
+                        }
+                    }
+                    _ => return usage_error(&format!("missing value for '{arg}'")),
+                }
+            }
             "-o" if output.is_none() => {
                 let Some(o) = args.next() else { return usage() };
                 output = Some(o);
@@ -821,6 +857,17 @@ fn command() -> ExitCode {
     {
         let entry = positional.get(1).unwrap_or(cmd);
         return report(entry, "", pipeline::reject_legacy(cmd, target), json);
+    }
+    // ADR 0364, section 1.
+    if world.is_some() && wit.is_none() {
+        return usage_error("--world requires --wit");
+    }
+    if wit.is_some()
+        && (positional.first().is_none_or(|cmd| cmd != "build")
+            || target.as_deref() != Some("component")
+            || bindings.is_some())
+    {
+        return usage_error("--wit is only supported by shiki build --target component");
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
@@ -1195,7 +1242,7 @@ fn command() -> ExitCode {
                 &project,
                 &mut sources,
                 json,
-                (None, None, None),
+                (None, None, None, None),
                 options,
                 &tests,
             ) {
@@ -1222,7 +1269,12 @@ fn command() -> ExitCode {
         &project,
         &mut sources,
         json,
-        (target.as_deref(), bindings.as_deref(), output.as_deref()),
+        (
+            target.as_deref(),
+            bindings.as_deref(),
+            output.as_deref(),
+            wit.as_deref().map(|wit| (wit, world.as_deref())),
+        ),
         (
             timeout.unwrap_or(5000),
             policy_file.as_deref(),
@@ -1393,10 +1445,14 @@ fn located_json(path: &str, source: &str, d: &Diagnostic) -> serde_json::Value {
     located_json_in(path, &Lines::new(source), d)
 }
 
+/// Whether a span is a place in the text of `lines`.
+fn has_position(lines: &Lines<'_>, span: Span) -> bool {
+    !(lines.text.is_empty() && span == Span::default() || span.is_synthetic())
+}
+
 fn located_json_in(path: &str, lines: &Lines<'_>, d: &Diagnostic) -> serde_json::Value {
-    let source = lines.text;
     let mut value = diagnostic_json(path, d);
-    if !(source.is_empty() && d.span == Span::default() || d.span.is_synthetic()) {
+    if has_position(lines, d.span) {
         let (line, column) = lines.line_column(d.span.start);
         let (end_line, end_column) = lines.line_column(d.span.end.max(d.span.start));
         value["line"] = json!(line);
@@ -1674,6 +1730,52 @@ pub(crate) fn print_backtrace_text(
     }
 }
 
+/// The text form of a diagnostic, with the final line break.
+fn located_text_in(path: &str, lines: &Lines<'_>, d: &Diagnostic) -> String {
+    if !has_position(lines, d.span) {
+        // A manifest, lock, policy or directory: no source position. Nor
+        // has generated code that no record claims (ADR 0108): a line
+        // past the end of the file would point at nothing (#247).
+        return format!("{path}: error[{}]: {}\n", d.code, d.message);
+    }
+    let (line, column) = lines.line_column(d.span.start);
+    format!(
+        "{path}:{line}:{column}: error[{}]: {}\n{}",
+        d.code,
+        d.message,
+        excerpt_in(lines, d.span)
+    )
+}
+
+/// The diagnostics to report for the problems of one failed build. Text has
+/// one for each problem. JSON has one for the whole build (ADR 0036), at the
+/// first problem. Its message has one line for each other problem, which
+/// starts with the `file:line:column: ` of that problem.
+#[cfg(not(target_family = "wasm"))]
+fn one_failure(
+    sources: &[(String, String)],
+    problems: Vec<Diagnostic>,
+    json: bool,
+) -> Vec<Diagnostic> {
+    if !json {
+        return problems;
+    }
+    let mut problems = problems.into_iter();
+    let mut first = problems.next();
+    for d in problems {
+        let message = &mut first.as_mut().expect("this is a later problem").message;
+        message.push('\n');
+        // A problem of the WIT alone has its WIT position in the message.
+        if d.span != Span::default() && !d.span.is_synthetic() {
+            let (path, source) = &sources[d.span.file];
+            let (path, line, column) = frame_location(path, source, Some(sources), d.span);
+            message.push_str(&format!("{path}:{line}:{column}: "));
+        }
+        message.push_str(&d.message);
+    }
+    first.into_iter().collect()
+}
+
 fn report_inner(
     path: &str,
     lines: &Lines<'_>,
@@ -1709,20 +1811,11 @@ fn report_inner(
         let mut value = located_json_in(path, lines, &d);
         attach_backtrace_json(&mut value, path, generated, sources, &d);
         eprintln!("{value}");
-    } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
-        // A manifest, lock, policy or directory: no source position. Nor
-        // has generated code that no record claims (ADR 0108): a line
-        // past the end of the file would point at nothing (#247).
-        eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
-        let (line, column) = lines.line_column(d.span.start);
-        eprint!(
-            "{path}:{line}:{column}: error[{}]: {}\n{}",
-            d.code,
-            d.message,
-            excerpt_in(lines, d.span)
-        );
-        print_backtrace_text(path, generated, sources, &d);
+        eprint!("{}", located_text_in(path, lines, &d));
+        if has_position(lines, d.span) {
+            print_backtrace_text(path, generated, sources, &d);
+        }
     }
     ExitCode::FAILURE
 }
@@ -1912,6 +2005,8 @@ const OPTIONS: &[&str] = &[
     "--target",
     "--pipeline",
     "--bindings",
+    "--wit",
+    "--world",
     "--format",
     "--help",
     "--version",
@@ -2246,6 +2341,8 @@ struct LoadReport {
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
+    // The path of each module in `library`.
+    paths: Vec<String>,
     original: Vec<(String, String)>,
     #[cfg(not(target_family = "wasm"))]
     virtual_files: std::collections::BTreeSet<usize>,
@@ -2296,6 +2393,7 @@ fn load_snapshot(
     // reopen a file between declaration discovery and translation.
     let mut sync = shiki_interpreter::sync_api::Prelude::default();
     let mut inputs = vec![("@".to_owned(), source.clone())];
+    let mut paths = vec![sources[0].0.clone()];
     let mut modules = BTreeMap::new();
     let mut pending: Vec<_> = project
         .extra
@@ -2313,6 +2411,13 @@ fn load_snapshot(
         let Some((id, name, module)) =
             std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
                 let (id, module) = project.resolve(from, &name);
+                // The contract reports an import that it does not have.
+                if project
+                    .generated(id, &module)
+                    .is_some_and(|generated| !generated.contains_key(&module))
+                {
+                    return None;
+                }
                 (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
             })
         else {
@@ -2328,6 +2433,7 @@ fn load_snapshot(
         };
         modules.insert((id, module), inputs.len());
         inputs.push((key, content));
+        paths.push(path.display().to_string());
         package = id;
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2468,6 +2574,7 @@ fn load_snapshot(
         && r.library.is_some()
     {
         r.library = Some(inputs);
+        r.paths = paths;
     }
     let additional = report.map(|r| &mut r.additional);
     let mut program = translation_error.map_or(result, Err)?;
@@ -2495,12 +2602,20 @@ fn load_snapshot(
     Ok(program)
 }
 
+/// The values of `--wit` and `--world`.
+type WitContract<'a> = (&'a str, Option<&'a str>);
+
 fn execute(
     cmd: &str,
     project: &Project,
     sources: &mut Vec<(String, String)>,
     json: bool,
-    (target, bindings, output): (Option<&str>, Option<&str>, Option<&str>),
+    (target, bindings, output, contract): (
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        Option<WitContract>,
+    ),
     (timeout, policy_file, input, all, proof, explain): (
         u32,
         Option<&str>,
@@ -2539,6 +2654,20 @@ fn execute(
     let watching = tests.watch;
     #[cfg(target_family = "wasm")]
     let watching = false;
+    #[cfg(not(target_family = "wasm"))]
+    let contract = match contract {
+        Some((wit, world)) => {
+            let packages = &project.packages[0].src;
+            match interop::open_contract(wit, world, packages, json) {
+                Ok(contract) => {
+                    let _ = project.generated.set(contract.sources().clone());
+                    Some(contract)
+                }
+                Err(code) => return Ok(code),
+            }
+        }
+        None => None,
+    };
     let result = load_entry(
         project,
         sources,
@@ -2559,6 +2688,22 @@ fn execute(
             || (cmd == "build" && matches!(target, Some("native" | "js"))))
         .then_some(&mut diagnostics),
     );
+    #[cfg(not(target_family = "wasm"))]
+    let snapshot = diagnostics.library.as_ref().map(|inputs| {
+        let inputs = inputs.iter().zip(&diagnostics.paths);
+        inputs
+            .map(|((_, source), path)| (path.as_str(), source.as_str()))
+            .collect::<Vec<_>>()
+    });
+    #[cfg(not(target_family = "wasm"))]
+    if let (Some(contract), Some(inputs), Some(files)) =
+        (&contract, &diagnostics.library, &snapshot)
+    {
+        let keyed = inputs.iter().map(|(k, s)| (k.as_str(), s.as_str()));
+        if let Err(problems) = contract.check(&keyed.collect::<Vec<_>>()) {
+            return Ok(interop::contract_failed(&problems, files, json));
+        }
+    }
     // Keep only physical inputs in the polling set. Hidden prelude
     // modules and generated default helpers do not exist on disk.
     let mut translated;
@@ -3091,19 +3236,44 @@ fn execute(
         if cmd == "build"
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
-            if let Some(inputs) = diagnostics.library {
-                return match interop::component(&inputs, &named, target.unwrap(), output, json) {
-                    Ok(()) => Ok(ExitCode::SUCCESS),
-                    // The snapshot has the modules in the order of `inputs`.
-                    Err(mut d) => {
-                        let text = inputs.get(d.span.file).map(|i| &i.1);
-                        match sources.iter().position(|s| Some(&s.1) == text) {
-                            Some(file) => d.span.file = file,
-                            None => d.span = Span::default(),
-                        }
-                        Err(d)
-                    }
+            // An emitter counts the modules of its snapshot and reads them as
+            // written. `sources` has the files in the linker's order, some of
+            // them rewritten, so report its errors in the snapshot itself.
+            let refused = |mut d: Diagnostic, files: &[(&str, &str)]| {
+                if d.span.file >= files.len() {
+                    d.span = Span::default();
+                }
+                let files = files.iter().map(|&(path, text)| (path.into(), text.into()));
+                report_project_diagnostic(project, &files.collect::<Vec<_>>(), d, json)
+            };
+            if let (Some(contract), Some(inputs), Some(files)) =
+                (&contract, &diagnostics.library, &snapshot)
+            {
+                return interop::contract(contract, inputs, files, &named, output, json)
+                    .or_else(|d| Ok(refused(d, files)));
+            }
+            if let (Some(inputs), Some(files)) = (&diagnostics.library, &snapshot) {
+                let result = interop::component(
+                    &program,
+                    &checked,
+                    inputs,
+                    &named,
+                    target.unwrap(),
+                    output,
+                    json,
+                );
+                let problems = match result {
+                    Ok(()) => return Ok(ExitCode::SUCCESS),
+                    Err(interop::Failure::Emitted(d)) => return Ok(refused(d, files)),
+                    Err(interop::Failure::Checked(problems)) => problems,
                 };
+                let problems = problems.into_iter().map(located).collect();
+                let mut reports = one_failure(sources, problems, json);
+                let last = reports.pop().expect("a failure has a problem");
+                for d in reports {
+                    let _ = report_project_diagnostic(project, sources, d, json);
+                }
+                return Err(last);
             }
             return interop::build(
                 &program,
@@ -3583,4 +3753,52 @@ fn science(target: &str, seed: u64, json_output: bool) -> Fallible<()> {
         return Err(err("kernel error exceeds tolerance".into()));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_problem_of_a_failed_library_has_its_position_in_text_and_json() {
+        let source = "pub fn first() -> Int { 1 }\n\n  pub fn second() -> Int { 2 }\npub fn third() -> Int { 3 }\n";
+        let sources = [
+            ("other.shiki".to_owned(), String::new()),
+            ("src/library.shiki".to_owned(), source.to_owned()),
+        ];
+        let problem = |name: &str| {
+            let start = source.find(name).unwrap();
+            let mut span = Span::default();
+            (span.file, span.start, span.end) = (1, start, start + name.len());
+            Diagnostic::new("SHK-B001", span, format!("problem of {name}"))
+        };
+        let problems = || {
+            let wit = Diagnostic::new("SHK-B001", Span::default(), "library.wit:5:10: no function");
+            vec![problem("second"), problem("third"), wit]
+        };
+        let (path, lines) = (&sources[1].0, Lines::new(source));
+
+        let text = one_failure(&sources, problems(), false);
+        assert_eq!(text.len(), 3);
+        for (d, start) in text.iter().zip([
+            "src/library.shiki:3:10: error[SHK-B001]: problem of second\n",
+            "src/library.shiki:4:8: error[SHK-B001]: problem of third\n",
+        ]) {
+            let text = located_text_in(path, &lines, d);
+            assert!(text.starts_with(start), "{text}");
+        }
+
+        let json = one_failure(&sources, problems(), true);
+        assert_eq!(json.len(), 1);
+        let value = located_json_in(path, &lines, &json[0]);
+        assert_eq!(
+            value["message"],
+            "problem of second\nsrc/library.shiki:4:8: problem of third\nlibrary.wit:5:10: no function"
+        );
+        // The other fields are those of the first problem alone.
+        let mut first = located_json_in(path, &lines, &problems()[0]);
+        assert_eq!((&first["line"], &first["column"]), (&json!(3), &json!(10)));
+        first["message"] = value["message"].clone();
+        assert_eq!(value, first);
+    }
 }

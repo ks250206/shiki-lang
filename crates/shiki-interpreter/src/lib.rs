@@ -62,13 +62,17 @@ pub use testing::Probes;
 pub use testing::TestCase;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
-pub use host::{Policy, wit::wit_bindings};
+pub use host::{
+    Policy,
+    wit::{wit_bindings, wit_bindings_from},
+};
 pub use standard::plot::render_plot_json;
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 pub struct Policy;
 mod hooks;
 pub use hooks::{is_hook, qualified as is_qualified};
+pub use schema::Boundary;
 mod atomic;
 mod byte_storage;
 pub mod bytes;
@@ -110,6 +114,8 @@ pub use eval::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use eval::{CliOutcome, Debugger, FunctionStats};
+#[cfg(not(target_family = "wasm"))]
+pub use shiki_wit::wit_schema;
 
 #[cfg(not(target_family = "wasm"))]
 mod backend;

@@ -77,11 +77,12 @@ http-body-util = "0.1"
 rusqlite = {version = "0.44", features = ["bundled", "hooks", "limits"]}
 wasmi = "0.46"
 libloading = "0.8"
-wit-parser = "0.245"
+shiki-wit.workspace = true
 
 [dev-dependencies]
 rcgen = {version="0.14", default-features=false, features=["aws_lc_rs"]}
 tempfile = "3"
+wit-parser = "0.245"
 
 [[test]]
 name = "suite"

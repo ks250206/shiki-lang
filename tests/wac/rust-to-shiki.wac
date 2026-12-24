@@ -1,0 +1,8 @@
+package lab:composed;
+
+let library = new lab:plug { ... };
+let program = new lab:socket {
+  "acme:lab/sensors@1.0.0": library["acme:lab/sensors@1.0.0"],
+  ...
+};
+export program["acme:lab/report@1.0.0"];

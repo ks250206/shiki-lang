@@ -17,6 +17,7 @@ extern "C" {
 #define SHIKI_HOST_V2_INVALID 3u
 #define SHIKI_HOST_V2_CLOSED 4u
 #define SHIKI_HOST_V2_BUSY 5u   /* the task is registered as a waiter: suspend */
+#define SHIKI_HOST_V2_FINISHED 6u
 #define SHIKI_HOST_V2_FAILED 8u
 
 /* What one poll of a task did. */
@@ -113,6 +114,49 @@ uint32_t shiki_host_v2_atomic_load(uint64_t handle, int64_t *bits);
 uint32_t shiki_host_v2_atomic_store(uint64_t handle, int64_t bits);
 uint32_t shiki_host_v2_atomic_add(uint64_t handle, int64_t delta, int64_t *prior, const char **error);
 uint32_t shiki_host_v2_atomic_exchange(uint64_t handle, int64_t current, int64_t next, uint32_t *changed);
+
+/* WIT components (ADR 0365). Only a program that performs `Wit.call` or
+ * `Wit.call_unit` refers to these.
+ *
+ * ARGUMENT refuses a null pointer and a text that cannot be read: `data` may
+ * be null only if `len` is 0, and `len` is at most INT64_MAX (on a 32-bit
+ * system INT32_MAX). Nothing has happened then, and an output is empty. */
+#ifndef SHIKI_HOST_V2_TEXT
+#define SHIKI_HOST_V2_TEXT
+/* Both headers define it, because each can be used alone. */
+typedef struct { const uint8_t *data; uint64_t len; } ShikiHostV2Text;
+#endif
+typedef struct {
+    /* `types` is the signature of component.rs in shiki-host-providers.
+     * `args` has the values of the arguments as data.rs in shiki-wit
+     * describes them. The provider copies all of them. */
+    ShikiHostV2Text world, function, types, args;
+} ShikiHostV2ComponentCall;
+/* The caller releases the bytes with `release(data, len)`. */
+typedef struct {
+    uint8_t *data;
+    uint64_t len;
+    void (*release)(uint8_t *, uint64_t);
+} ShikiHostV2Bytes;
+/* Reads `wit_modules` of the policy `document`, whose directory is that of
+ * `path`, which is UTF-8 on Windows. ARGUMENT refuses the policy. Without a
+ * policy every call fails. */
+uint32_t shiki_host_v2_component_open(const ShikiHostV2Text *document, const ShikiHostV2Text *path, uint64_t timeout_ms);
+/* The time limit begins here. The ticket is a handle: its release cancels
+ * the call. So does the cancellation of a task that waits for it, at once and
+ * not only when the cleanup of the task releases the ticket. */
+uint32_t shiki_host_v2_component_begin(const ShikiHostV2ComponentCall *call, uint64_t *ticket);
+/* OK and the result, FAILED and the text of the error, or BUSY. One poll gets
+ * the result, and every later one FINISHED. */
+uint32_t shiki_host_v2_component_poll(uint64_t task, uint64_t ticket, ShikiHostV2Bytes *out);
+/* Stops every call and ends the helpers, after the last task. */
+uint32_t shiki_host_v2_component_close(void);
+/* The provider starts processes, and not every system can make a pipe that
+ * no other new process inherits. A program that starts some as well does so
+ * between these two. BUSY means that the provider needed longer than
+ * `timeout_ms`; `end` does not follow then. */
+uint32_t shiki_host_v2_component_spawn_begin(uint64_t timeout_ms);
+uint32_t shiki_host_v2_component_spawn_end(void);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,84 @@
+package acme:compound@1.0.0;
+
+interface types {
+  type percent = u8;
+  type code = string;
+  type words = list<string>;
+  record span { low: u32, high: u32 }
+  record report { parts: list<percent>, area: option<span>, name: code }
+  record point { x: s32, y: f64, on: bool }
+  record single { only: s16 }
+  record line { label: string, points: list<point>, next: option<point> }
+  enum only { one }
+  enum color { red, green, blue }
+  flags small { a, b, c }
+  variant shape {
+    empty, dot(point), tag(string), half(f32), many(list<u16>),
+    pair(tuple<s64, string>), maybe(option<u64>), sign(bool), color(color),
+  }
+  record every {
+    first: u8, text: string, second: u16, shape: shape, third: u8, set: small, big: u64,
+    rows: list<line>, outcome: result<words, shape>, last: tuple<bool, char, f32>,
+  }
+  // GENERATED TYPES
+}
+
+interface api {
+  use types.{words, percent, point, single, line as row, shape, every, only, color, small, report};
+  // GENERATED USE
+  // GENERATED API
+  wide: func(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string, i: string) -> string;
+  eight: func(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string) -> color;
+  seventeen: func(a: u8, b: s16, c: u8, d: u64, e: u8, f: f32, g: u8, h: f64, i: u8, j: bool, k: u8, l: char, m: u8, n: s8, o: u8, p: u32, q: u8) -> s64;
+  many: func(a: every, b: row, c: option<point>);
+  share: func(x: percent) -> percent;
+  shares: func(x: list<percent>) -> list<percent>;
+  reports: func() -> result<list<report>, tuple<percent, string>>;
+}
+
+world service {
+  import api;
+  use types.{words, point, single, line, shape, every, only, color, small};
+  // GENERATED USE
+  // GENERATED WORLD
+  import give-text: func() -> string;
+  import give-words: func() -> words;
+  import give-numbers: func() -> list<u32>;
+  import give-longs: func() -> list<u64>;
+  import give-chars: func() -> list<char>;
+  import give-bools: func() -> list<bool>;
+  import give-shape: func() -> shape;
+  import give-color: func() -> color;
+  import give-small: func() -> small;
+  import give-smalls: func() -> list<small>;
+  import give-colors: func() -> list<color>;
+  import give-maybe: func() -> option<u8>;
+  import give-result: func() -> result<u8, u8>;
+  import give-point: func() -> point;
+  import take: func(x: string, y: list<string>) -> string;
+
+  export text: func() -> s64;
+  export words: func() -> s64;
+  export numbers: func() -> u32;
+  export longs: func() -> s64;
+  export chars: func() -> s64;
+  export bools: func() -> s64;
+  export shape: func() -> s64;
+  export color: func() -> s64;
+  export small: func() -> s64;
+  export smalls: func() -> s64;
+  export colors: func() -> s64;
+  export maybe: func() -> u8;
+  export outcome: func() -> u8;
+  export point: func() -> s64;
+
+  export wide: func(x: string) -> string;
+  export eight: func(x: string) -> color;
+  export seventeen: func(x: u8) -> s64;
+  export many: func(a: every) -> every;
+  export share: func(x: u8) -> u8;
+  export shares: func() -> u8;
+  export reports: func() -> string;
+  export stress: func(n: u32, keep: list<string>) -> list<string>;
+  export safe: func() -> s64;
+}

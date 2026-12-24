@@ -1,0 +1,65 @@
+# Issue #670 / ADR 0365. This package is deliberately its own workspace: the
+# root Cargo.toml and Cargo.lock do not know Wasmtime exists.
+[workspace]
+
+[package]
+name = "component-helper-eval"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "component_helper_eval"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shiki-component-helper"
+path = "src/main.rs"
+
+[features]
+# Option C of ADR 0365: a C entry point for `cargo rustc --crate-type cdylib`.
+cabi = []
+
+# No `async`, `cache`, `wat`, `backtrace`, `profiling`, `component-model-async`
+# or `pooling-allocator`: each adds code or authority that a one-call helper
+# does not use.
+[dependencies]
+wasmtime = { version = "=52.0.1", default-features = false, features = [
+    "component-model", "cranelift", "gc", "gc-copying", "gc-drc",
+    "parallel-compilation", "runtime", "std", "wave",
+] }
+wasmparser = { version = "0.264.0", default-features = false, features = [
+    "std", "validate", "component-model", "features", "simd",
+] }
+
+[dev-dependencies]
+wat = { version = "1.264.0", features = ["component-model"] }
+wit-component = "0.264.0"
+wit-parser = "0.264.0"
+wac-graph = "=0.12.1"
+serde_json = "1"
+semver = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus", "Win32_System_Threading",
+] }
+
+# Plain `cargo test` must not take minutes to compile Wasm.
+[profile.dev]
+opt-level = 3
+debug = false
+debug-assertions = false
+incremental = false
+
+[profile.release]
+debug = false
+
+[profile.small]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

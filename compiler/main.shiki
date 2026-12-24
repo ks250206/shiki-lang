@@ -90,7 +90,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
   }
   if stage == "emit-library-source" {
     let source = await Cli.stdin()?
-    let marked = match lexer.host_source_marked(source, origin.markable(source)) {
+    let marked = match lexer.host_source_marked(source, origin.marks(source)) {
       Ok(s) => s,
       Err(d) => return await refuse(resolve.problem(d.code, resolve.Loc { file: 0, start: d.start, end: d.end }, d.message)),
     }
@@ -128,15 +128,15 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     return Ok(())
   }
-  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc", "emit-wasi", "emit-wit", "emit-component"].contains(stage) {
+  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc", "emit-wasi", "emit-wit", "emit-outline", "emit-component"].contains(stage) {
     await Cli.stderr("error: unknown command " + stage + "\n")?
     await Cli.exit(2)
     return Ok(())
   }
   let source = await Cli.stdin()?
-  if stage == "emit-wit" || stage == "emit-component" {
+  if stage == "emit-wit" || stage == "emit-outline" || stage == "emit-component" {
     let parts = source.split("\0")
-    let first = if stage == "emit-wit" { 0 } else { 2 }
+    let first = if stage == "emit-wit" { 0 } else if stage == "emit-outline" { 1 } else { 2 }
     if parts.len() <= first || (parts.len() - first) % 3 != 0 {
       return Err("invalid library snapshot")
     }
@@ -152,11 +152,21 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
         Ok(text) => print(text),
         Err(d) => return await refuse(d),
       }
+    } else if stage == "emit-outline" {
+      print(component.outline(checked, parts[0].split(" ")))
     } else {
       let mut result = component.generate(checked, parts[0])
       if let Err(d) = result {
-        if cli.needs_prelude(d) {
+        if cli.needs_prelude(d) && !cli.needs_enum_sets(d) {
           result = match check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE))) {
+            Ok(c) => component.generate(c, parts[0]),
+            Err(e) => Err(e),
+          }
+        }
+      }
+      if let Err(d) = result {
+        if cli.needs_enum_sets(d) {
+          result = match check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE + "\n" + lower.ENUM_SET_PRELUDE))) {
             Ok(c) => component.generate(c, parts[0]),
             Err(e) => Err(e),
           }
