@@ -332,6 +332,7 @@ async fn main() effects { Async, Process, Console } {
 - [時計を差し替える](../host-effects/)と、成功した `Task.sleep(n)` で仮想時間を進められます。JavaScript でも `Clock.handle`、`Random.handle`、ファイル読み取り、HTTP、データベースのハンドラーを使えます。
 - [ジェネレータ](../generator/)から一度ずつ受け取るには `Stream[T]`、待機を伴う場合は `AsyncStream[T]` と `await s.next()` を使います。
 - [チャネル](../concurrency/)の空きを待たずに試すには `Channel.try_send`、最新値の共有には `Watch`、購読者ごとに順番に届けるには `Broadcast` を使います。
+- `Task.sleep` や I/O など効果のある初期化を1回だけ行うには [`std.sync` の `Once`](../concurrency/#1回だけ初期化する) を使います。
 
 ## Core VM と WasmGC の待機とキャンセル
 

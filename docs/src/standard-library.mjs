@@ -133,7 +133,7 @@ const descriptions = {
   fs: ['files', '権限付き Fs 操作の標準ラッパーに加え、再帰探索、glob 検索、行一括読込とファイル複製を提供します。fs.glob は {a,b} を展開し、一致し得ないディレクトリに入りません。'],
   io: ['files', 'ファイル・標準入出力・TCP・メモリ上のバッファに共通の Reader / Writer。上限付きの読み取り、行と区切りによる読み取り、バッファ付きのファイル書き込みと copy。'],
   net: ['reference/http', '権限付き DNS 解決、TCP ストリーム、WebSocket 接続の型付き標準ラッパー。'],
-  sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数の標準ラッパー。'],
+  sync: ['concurrency', 'Send 制約付きチャネル、Mutex、セマフォ、アトミック変数と1回だけの非同期初期化 Once の標準ラッパー。'],
   sql: ['database', 'SQLite の型付きクエリと 1 行取得・厳密 1 行検証のヘルパー。'],
   db: ['database', 'SQLite と PostgreSQL に共通の Db 操作の誤りを分類する DbError、SQLSTATE の取り出し、再試行の判定、Db.handle で使う模擬応答の組み立て。'],
   uncertain: ['numerics', 'GUM 準拠の標準不確かさと誤差伝播（独立・相関・自動微分・モンテカルロ）。'],

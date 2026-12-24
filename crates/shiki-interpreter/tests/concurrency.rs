@@ -663,6 +663,24 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
 }
 
 #[test]
+fn once_initializes_once_and_handles_failure_cancellation_and_reentry() {
+    let source = include_str!("../../shiki-cli/tests/fixtures/native_sync/once.shiki");
+    assert_eq!(
+        run(source, json!({})),
+        "init start\ninit done\n\
+         [Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100)]\n\
+         Ok(1)\n\
+         (Err(\"first\"), Ok(42))\n\
+         Ok(2)\n\
+         cancel first\ncancel retry\n\
+         (Err(\"timeout\"), Ok(77))\n\
+         Ok(2)\n\
+         Ok(105)\nOk(105)\nOk(1)\n\
+         Err(\"once: re-entrant initialization\")\n"
+    );
+}
+
+#[test]
 fn the_policy_timeout_raises_the_sleep_limit() {
     let source = r#"
 async fn main() effects { Async, Clock, Console } {

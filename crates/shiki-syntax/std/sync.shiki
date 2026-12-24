@@ -1,5 +1,103 @@
 module std.sync
 
+// One-time initialization shared by tasks. The Option value lives in a typed
+// Mutex and a one-permit Semaphore serializes attempts. Cancellation of the
+// initializing task releases the gate permit, so the next waiter takes over.
+// An Err result is never cached and the next caller retries.
+pub struct Once[T] {
+  value: Mutex[Option[T]],
+  gate: Semaphore,
+}
+
+// Create an uninitialized Once[T]. T must be transferable between tasks and
+// shareable without mutation.
+pub async fn once[T: Send + Sync]() -> Result[Once[T], String] effects { Async } {
+  let value: Mutex[Option[T]] = await Mutex.new[Option[T]](None)?
+  let gate = await Semaphore.new(1)?
+  Ok(Once { value: value, gate: gate })
+}
+
+fn once_gate_error(message: String) -> String {
+  if message == "deadlock: every task is waiting on a channel or lock" {
+    "once: re-entrant initialization"
+  } else {
+    message
+  }
+}
+
+async fn once_get_ready[T: Send + Sync](once: Once[T]) -> Result[Option[T], String] effects { Async } {
+  await Mutex.with(once.value, fn(old: Option[T]) { (old, old) })
+}
+
+async fn once_store[T: Send + Sync](once: Once[T], v: T) -> Result[T, String] effects { Async } {
+  await Mutex.with(once.value, fn(_old: Option[T]) { (Some(v), v) })
+}
+
+async fn once_run_try[T: Send + Sync](
+  once: Once[T],
+  init: async fn() -> Result[T, String] effects { Async | e },
+) -> Result[T, String] effects { Async | e } {
+  match await once_get_ready(once)? {
+    Some(v) => Ok(v),
+    None => {
+      match await init() {
+        Ok(v) => Ok(await once_store(once, v)?),
+        Err(message) => Err(message),
+      }
+    },
+  }
+}
+
+// Return the initialized value, or run `init` once and cache its Ok result.
+// If `init` returns Err, the error is returned and a later caller retries.
+// Concurrent callers wait for the running initialization and receive the same
+// value. Cancellation of the initializing task wakes the next waiter, which
+// takes over initialization. Re-entering the same Once from inside `init`
+// returns Err("once: re-entrant initialization").
+pub async fn once_get_or_try_init[T: Send + Sync](
+  once: Once[T],
+  init: async fn() -> Result[T, String] effects { Async | e },
+) -> Result[T, String] effects { Async | e } {
+  match await once_get_ready(once)? {
+    Some(v) => Ok(v),
+    None => {
+      match await Semaphore.with(once.gate, once_run_try(once, init)) {
+        Ok(result) => result,
+        Err(message) => Err(once_gate_error(message)),
+      }
+    },
+  }
+}
+
+async fn once_run_value[T: Send + Sync](
+  once: Once[T],
+  init: async fn() -> T effects { Async | e },
+) -> Result[T, String] effects { Async | e } {
+  match await once_get_ready(once)? {
+    Some(v) => Ok(v),
+    None => {
+      let v = await init()
+      Ok(await once_store(once, v)?)
+    },
+  }
+}
+
+// Infallible initializer variant of once_get_or_try_init.
+pub async fn once_get_or_init[T: Send + Sync](
+  once: Once[T],
+  init: async fn() -> T effects { Async | e },
+) -> Result[T, String] effects { Async | e } {
+  match await once_get_ready(once)? {
+    Some(v) => Ok(v),
+    None => {
+      match await Semaphore.with(once.gate, once_run_value(once, init)) {
+        Ok(result) => result,
+        Err(message) => Err(once_gate_error(message)),
+      }
+    },
+  }
+}
+
 pub async fn channel[T: Send](capacity: Int) -> Result[Channel[T], String] effects { Async } {
   await Channel.new[T](capacity)
 }

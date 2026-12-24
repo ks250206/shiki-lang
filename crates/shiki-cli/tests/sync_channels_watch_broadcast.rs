@@ -208,6 +208,23 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 }
 
 #[test]
+fn once_initialization_edges_across_targets() {
+    run_source_across_targets(
+        include_str!("fixtures/native_sync/once.shiki"),
+        "init start\ninit done\n\
+         [Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100), Ok(100)]\n\
+         Ok(1)\n\
+         (Err(\"first\"), Ok(42))\n\
+         Ok(2)\n\
+         cancel first\ncancel retry\n\
+         (Err(\"timeout\"), Ok(77))\n\
+         Ok(2)\n\
+         Ok(105)\nOk(105)\nOk(1)\n\
+         Err(\"once: re-entrant initialization\")\n",
+    );
+}
+
+#[test]
 fn affine_channel_operations_in_methods() {
     run_source_across_targets(
         r#"affine struct Unique { n: Int }

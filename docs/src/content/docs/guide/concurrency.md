@@ -380,6 +380,57 @@ Ok(1.25)
 
 `Atomic` は `Atomic[Int]` の略です。各アトミック操作は逐次一貫性を持ちます。`Atomic[F64]` の比較交換はビット列が一致したときだけ成功するため、`0.0` と `-0.0` を区別します。
 
+## 1回だけ初期化する
+
+`sync.once[T]()` は `sync.Once[T]` を作ります。`sync.once_get_or_try_init(once, init)` は、まだ初期化されていなければ `init` を1回だけ実行して `Ok` の値を保存し、初期化済みなら保存した値を返します。`init` は `async fn() -> Result[T, String] effects { Async | e }` で、`Task.sleep` やファイル読み込み、`Console` など効果を含められます。`sync.once_get_or_init` は `T` を返す効果付きの非同期関数を渡す版です。`T` はタスク間で共有できる `Send + Sync` の値で、サイズは `Watch` や `Channel` の1件と同じく 64 KiB までです。
+
+```shiki
+import std.sync
+
+async fn load(calls: Atomic) -> Result[Int, String] effects { Async, Clock, Console } {
+  let n = (await Atomic.fetch_add(calls, 1))?
+  await Task.sleep(20)?
+  println("read once")
+  Ok(42)
+}
+
+async fn get(o: sync.Once[Int], calls: Atomic, _i: Int) -> Result[Int, String] effects { Async, Clock, Console } {
+  await sync.once_get_or_try_init(o, async fn() -> Result[Int, String] effects { Async, Clock, Console } {
+    await load(calls)
+  })
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let o = (await sync.once[Int]())?
+  let calls = (await Atomic.new(0))?
+  println(await Task.all([1, 2, 3, 4], 4, fn(i: Int) { get(o, calls, i) }))
+  println(await Atomic.load(calls))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+read once
+[Ok(42), Ok(42), Ok(42), Ok(42)]
+Ok(1)
+```
+
+- **失敗**: `get_or_try_init` の `init` が `Err` を返した場合、そのエラーは保存されません。待っていたタスクは順に引き継いで初期化を再試行し、その後の呼び出しも再試行できます。
+- **中止**: 初期化は1許可のゲートの内側で動きます。初期化中のタスクが `Task.timeout` や `Task.select` で中止されるとゲートが解放され、待っていたタスクが引き継いで初期化します。`Ok` を保存した後は、呼び出し側が中止されても保存済みの値は残ります。
+- **再入**: 初期化の中から同じ `Once` をもう一度求めると、`Err("once: re-entrant initialization")` を返します。`Ok` と失敗のどちらの場合も初期化が静かに止まることはありません。
+- 初期化済みの値は、その後の呼び出しすべてに同じものが返ります。初期化は同時に呼ばれても成功時は1回だけ実行されます。
+
+## ほかの言語の同期機能との対応
+
+| ほかの言語の機能 | Shiki での書き方 | 使いどころ |
+| --- | --- | --- |
+| `sync.Once`・`OnceLock` | `sync.once` と `sync.once_get_or_try_init` / `sync.once_get_or_init` | 効果のある非同期初期化を1回だけ行い、結果をタスク間で共有する |
+| `RwLock` | 読み取り専用の共有値は `Watch` と `Watch.get`、更新と読み取りは `Mutex[T]` と `Mutex.with` | 専用の `RwLock` は今は持たない。読み取りの並行性が必要かを [ADR 0386](https://github.com/ks250206/shiki-lang/blob/main/specification/0386-sync-once-and-rwlock.md) で評価した |
+| `WaitGroup` | `Task.all(items, limit, worker)` または `Task.join(...)` | 構造化されたタスクの完了を待つ。親が子の終了と後始末を待つ |
+| `Condvar` | `Channel` の `send` / `recv`、最新値の変化待ちは `Watch.changed(w, seen)` | 条件を満たすまで待つ。状態と通知は `Watch` や `Channel` で明示する |
+
+`RwLock` の代わりに、読み取りが多い共有値は `Watch` に置くと、読者はロックを取らずに `Watch.get` で最新の値を読めます。複数のフィールドを一貫して更新したり、読み取りと更新を互いに排他したりする場合は `Mutex[T]` と `Mutex.with` を使います。読み取り専用のタスクを多数並行させたときに `Mutex` の待ちが測定できるほど性能の妨げになる場合や、世代付きのスナップショットでは要件を表せない場合が、`RwLock` を再検討する条件です（[ADR 0386](https://github.com/ks250206/shiki-lang/blob/main/specification/0386-sync-once-and-rwlock.md)）。
+
 ## 待ち時間の上限とデッドロック
 
 `Channel.send`・`Channel.recv`・`Channel.select`・`Mutex`・`Semaphore` の待ちと `Task.sleep` には上限があります。既定は 10 秒で、ポリシーの `timeout_ms`（[実行時間と受信量を調整する](../async/#実行時間と受信量を調整する)）を 10000 より大きくすると、その値（最大 600000 ミリ秒）まで延びます。10000 より小さい `timeout_ms` は通信や子プロセスの待ちを短くしますが、この上限は 10 秒のままです。上限を超えた待ちは `Err("timeout or cancellation")`、上限より長い `Task.sleep` はすぐに `Err("duration exceeds 10 seconds; raise timeout_ms in the policy")` を返します。
@@ -398,7 +449,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 Err("deadlock: every task is waiting on a channel or lock")
 ```
 
-チャネル・`Mutex`・`Semaphore`・`Atomic` はネイティブ CLI の標準インタプリタで使えます。ネイティブと WASI の生成コード、Playground でも同じ結果と待ちの規則で使えます（[ADR 0186](https://github.com/ks250206/shiki-lang/blob/main/specification/0186-aot-locks-and-atomics.md)）。これらは JavaScript の出力でも使え、待ちの上限と `deadlock` の報告もインタプリタと同じです。JavaScript の `Task.sleep`、チャネル・`Mutex`・`Semaphore` の待ちも同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
+チャネル・`Mutex`・`Semaphore`・`Atomic`・`std.sync` の `Once` はネイティブ CLI の標準インタプリタで使えます。ネイティブと WASI の生成コード、Playground でも同じ結果と待ちの規則で使えます（[ADR 0186](https://github.com/ks250206/shiki-lang/blob/main/specification/0186-aot-locks-and-atomics.md)、[ADR 0386](https://github.com/ks250206/shiki-lang/blob/main/specification/0386-sync-once-and-rwlock.md)）。これらは JavaScript の出力でも使え、待ちの上限と `deadlock` の報告もインタプリタと同じです。JavaScript の `Task.sleep`、チャネル・`Mutex`・`Semaphore` の待ちも同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
 
 `shiki build --target native --pipeline core` で作った実行ファイルでは、タスクが複数のスレッドで動きます。チャネルやロックの待ちに 10 秒の上限はなく、デッドロックは猶予を置かずに報告します。待ちを区切るには `Task.timeout` を使います。同時に動くタスクの数は[環境変数で変えられます](../async/)。値の所有権と競合の規則は [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) にあります。
 

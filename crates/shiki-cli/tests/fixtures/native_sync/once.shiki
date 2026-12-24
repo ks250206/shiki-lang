@@ -1,0 +1,129 @@
+import std.sync
+
+// One-time initialization: concurrent readers, an async/effectful initializer
+// (Clock + Console), failure retry, cancellation handoff, and re-entrancy.
+async fn slow_init(calls: Atomic[Int]) -> Result[Int, String] effects { Async, Clock, Console } {
+  let n = await Atomic.fetch_add(calls, 1)?
+  if n == 0 {
+    println("init start")
+    await Task.sleep(20)?
+    println("init done")
+  }
+  Ok(100)
+}
+
+async fn shared_fetch(once: sync.Once[Int], calls: Atomic[Int], _item: Int) -> Result[Int, String] effects { Async, Clock, Console } {
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async, Clock, Console } {
+    await slow_init(calls)
+  })
+}
+
+async fn transient_init(calls: Atomic[Int], started: Channel[Int]) -> Result[Int, String] effects { Async, Clock } {
+  let n = await Atomic.fetch_add(calls, 1)?
+  if n == 0 {
+    await Channel.send(started, 1)?
+    await Task.sleep(30)?
+    Err("first")
+  } else {
+    Ok(42)
+  }
+}
+
+async fn transient_caller(once: sync.Once[Int], calls: Atomic[Int], started: Channel[Int], id: Int) -> Result[Int, String] effects { Async, Clock } {
+  if id == 1 {
+    let _ = await Channel.recv(started)?
+  }
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async, Clock } {
+    await transient_init(calls, started)
+  })
+}
+
+async fn cancelled_init(calls: Atomic[Int], started: Channel[Int]) -> Result[Int, String] effects { Async, Clock, Console } {
+  let n = await Atomic.fetch_add(calls, 1)?
+  if n == 0 {
+    println("cancel first")
+    (await Channel.send(started, 1))?
+    await Task.sleep(5000)?
+  } else {
+    println("cancel retry")
+  }
+  Ok(77)
+}
+
+async fn timed_caller(once: sync.Once[Int], calls: Atomic[Int], started: Channel[Int]) -> Result[Result[Int, String], String] effects { Async, Clock, Console } {
+  await Task.timeout(80, sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async, Clock, Console } {
+    await cancelled_init(calls, started)
+  }))
+}
+
+async fn waiting_caller(once: sync.Once[Int], calls: Atomic[Int], started: Channel[Int]) -> Result[Int, String] effects { Async, Clock, Console } {
+  let _ = await Channel.recv(started)?
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async, Clock, Console } {
+    await cancelled_init(calls, started)
+  })
+}
+
+async fn value_init(calls: Atomic[Int]) -> Int effects { Async } {
+  let n = match await Atomic.fetch_add(calls, 1) {
+    Ok(v) => v,
+    Err(_) => -1,
+  }
+  n + 105
+}
+
+async fn value_fetch(once: sync.Once[Int], calls: Atomic[Int], _item: Int) -> Result[Int, String] effects { Async } {
+  await sync.once_get_or_init(once, async fn() -> Int effects { Async } {
+    await value_init(calls)
+  })
+}
+
+async fn recursive_fetch(once: sync.Once[Int]) -> Result[Int, String] effects { Async } {
+  await sync.once_get_or_try_init(once, async fn() -> Result[Int, String] effects { Async } {
+    Ok(1)
+  })
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  // Many tasks request the same Once at once: the initializer runs once.
+  let shared = await sync.once[Int]()?
+  let shared_calls = await Atomic.new(0)?
+  let fetched = await Task.all([1, 2, 3, 4, 5, 6, 7, 8], 8, fn(item: Int) { shared_fetch(shared, shared_calls, item) })
+  println(fetched)
+  println(await Atomic.load(shared_calls))
+
+  // An Err does not poison: the first caller fails, the waiting caller retries.
+  let transient = await sync.once[Int]()?
+  let transient_calls = await Atomic.new(0)?
+  let transient_started = await Channel.new[Int](1)?
+  let retried = await Task.zip(
+    transient_caller(transient, transient_calls, transient_started, 0),
+    transient_caller(transient, transient_calls, transient_started, 1),
+  )
+  println(retried)
+  println(await Atomic.load(transient_calls))
+
+  // Cancelling the initializing task releases the gate and wakes a waiter.
+  let cancelled = await sync.once[Int]()?
+  let cancel_calls = await Atomic.new(0)?
+  let cancel_started = await Channel.new[Int](1)?
+  let handed = await Task.zip(
+    timed_caller(cancelled, cancel_calls, cancel_started),
+    waiting_caller(cancelled, cancel_calls, cancel_started),
+  )
+  println(handed)
+  println(await Atomic.load(cancel_calls))
+
+  // Infallible get_or_init wrapper.
+  let value_once = await sync.once[Int]()?
+  let value_calls = await Atomic.new(0)?
+  println(await value_fetch(value_once, value_calls, 0))
+  println(await value_fetch(value_once, value_calls, 0))
+  println(await Atomic.load(value_calls))
+
+  // Re-entering the same Once from its initializer returns a clear error.
+  let reentrant = await sync.once[Int]()?
+  println(await sync.once_get_or_try_init(reentrant, async fn() -> Result[Int, String] effects { Async } {
+    await recursive_fetch(reentrant)
+  }))
+  Ok(())
+}
