@@ -486,9 +486,15 @@ jobs:
         with:
           name: shiki-linux-wasi-tests
           path: ${{ runner.temp }}/nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
       - name: Exercise WASI 0.2 commands, HTTP, sockets and typed components with embedded Stage 2
         env:
           SHIKI_REQUIRE_WASI: '1'
+          SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
         run: |
           ulimit -s 65536 || true
           mkdir -p target/tmp
