@@ -209,8 +209,8 @@ def verify_gpu(work, cli, env):
         print("GPU native: adapter unavailable, verified SHK-B002", flush=True)
 
 
-def verify_offline_isolation(env, node):
-    """When SHIKI_OFFLINE_VERIFY=1, assert outbound non-loopback TCP fails for Python and Node."""
+def verify_offline_isolation(env, node, work=None):
+    """When SHIKI_OFFLINE_VERIFY=1, assert outbound non-loopback TCP fails for Python, Node, and dynamic binaries."""
     if os.environ.get("SHIKI_OFFLINE_VERIFY") != "1":
         return
     try:
@@ -230,6 +230,19 @@ def verify_offline_isolation(env, node):
     )
     result = subprocess.run([node, "-e", probe], env=env, capture_output=True, timeout=10)
     require(result.returncode != 0, "offline isolation breach: Node opened an outbound connection to 1.1.1.1:443")
+
+    if work is not None:
+        dynamic_probe = Path(work) / ("dynamic-offline-probe.exe" if WINDOWS else "dynamic-offline-probe")
+        shutil.copy2(Path(node).resolve(), dynamic_probe)
+        try:
+            dynamic_probe.chmod(0o755)
+            dyn_result = subprocess.run([dynamic_probe, "-e", probe], env=env, capture_output=True, timeout=10)
+            require(
+                dyn_result.returncode != 0,
+                "offline isolation breach: dynamically created executable opened an outbound connection to 1.1.1.1:443",
+            )
+        finally:
+            dynamic_probe.unlink(missing_ok=True)
 
 
 def exercise(work, cli, version, revision=None):
@@ -315,7 +328,7 @@ def exercise(work, cli, version, revision=None):
     node = shutil.which("node", path=env["PATH"])
     wasmtime = shutil.which("wasmtime", path=env["PATH"])
     require(node and wasmtime, "Node 24+ and Wasmtime are required for shiki run")
-    verify_offline_isolation(env, node)
+    verify_offline_isolation(env, node, work)
     expect("Hello, Shiki!\n", cli, "run", cli.parent / "examples/hello.shiki")
     expect("42\n", cli, "run", sample, "--target", "jit")
     policy = work / "policy.json"

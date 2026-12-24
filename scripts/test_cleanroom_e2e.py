@@ -104,26 +104,42 @@ class Cleanroom(unittest.TestCase):
 
     def test_verify_offline_isolation(self):
         env = {}
+        fake_node = self.work / ("node.exe" if WINDOWS else "node")
+        fake_node.write_bytes(b"node")
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SHIKI_OFFLINE_VERIFY", None)
-            verify_offline_isolation(env, "node")
+            verify_offline_isolation(env, str(fake_node), self.work)
 
         with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
                 patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
                 patch("cleanroom_e2e.subprocess.run", return_value=subprocess.CompletedProcess([], 3)):
-            verify_offline_isolation(env, "node")
+            verify_offline_isolation(env, str(fake_node), self.work)
+        self.assertFalse((self.work / ("dynamic-offline-probe.exe" if WINDOWS else "dynamic-offline-probe")).exists())
 
         fake_sock = type("Sock", (), {"close": lambda self: None})()
         with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
                 patch("cleanroom_e2e.socket.create_connection", return_value=fake_sock), \
                 self.assertRaisesRegex(ValueError, "Python opened an outbound connection"):
-            verify_offline_isolation(env, "node")
+            verify_offline_isolation(env, str(fake_node), self.work)
 
         with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
                 patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
                 patch("cleanroom_e2e.subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
                 self.assertRaisesRegex(ValueError, "Node opened an outbound connection"):
-            verify_offline_isolation(env, "node")
+            verify_offline_isolation(env, str(fake_node), self.work)
+
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
+                patch(
+                    "cleanroom_e2e.subprocess.run",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 3),
+                        subprocess.CompletedProcess([], 0),
+                    ],
+                ), \
+                self.assertRaisesRegex(ValueError, "dynamically created executable"):
+            verify_offline_isolation(env, str(fake_node), self.work)
+        self.assertFalse((self.work / ("dynamic-offline-probe.exe" if WINDOWS else "dynamic-offline-probe")).exists())
 
 
 if __name__ == "__main__":

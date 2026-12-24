@@ -1136,11 +1136,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
         win_cleanroom = next(s for s in win_steps if "cleanroom_e2e.py" in s.get("run", ""))
         self.assertEqual(win_cleanroom.get("env", {}).get("SHIKI_OFFLINE_VERIFY"), "1")
         win_run = win_cleanroom["run"]
-        self.assertIn("New-NetFirewallRule", win_run)
+        self.assertIn("Get-NetFirewallProfile -Name Domain,Public,Private", win_run)
+        self.assertIn("Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -DefaultOutboundAction Block", win_run)
+        self.assertIn("Runner.Worker", win_run)
+        self.assertIn("Runner.Listener", win_run)
+        self.assertIn("Runner.PluginHost", win_run)
+        self.assertNotIn("pwsh.exe", win_run)
+        self.assertIn("127.0.0.0/8", win_run)
+        self.assertIn("::1", win_run)
+        self.assertIn("-DefaultOutboundAction $p.DefaultOutboundAction", win_run)
         self.assertIn("Remove-NetFirewallRule", win_run)
-        self.assertIn("-RemoteAddress", win_run)
-        for tool in ("$pythonExe", "$nodeExe", "$wasmtimeExe", "$cliExe", "calendar.exe", "main-app.exe"):
-            self.assertIn(tool, win_run)
         self.assertIn("--work-dir", win_run)
 
 

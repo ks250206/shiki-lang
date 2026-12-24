@@ -361,58 +361,61 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $zip = (Get-Item target\candidate\shiki-*.zip).FullName
-          $stem = [System.IO.Path]::GetFileNameWithoutExtension($zip)
           $work = Join-Path $env:RUNNER_TEMP "shiki-win-cleanroom-$env:GITHUB_RUN_ID"
           if (Test-Path $work) { Remove-Item -Recurse -Force $work }
           New-Item -ItemType Directory -Path $work | Out-Null
 
-          $pythonExe = (Get-Command python).Source
-          $nodeExe = (Get-Command node).Source
-          $wasmtimeExe = (Get-Command wasmtime).Source
-          $cliExe = Join-Path (Join-Path $work $stem) "shiki.exe"
-          $blockedPrograms = @(
-            $pythonExe,
-            $nodeExe,
-            $wasmtimeExe,
-            $cliExe,
-            (Join-Path $work "calendar.exe"),
-            (Join-Path $work "gpu model.exe"),
-            (Join-Path $work "main-app.exe"),
-            (Join-Path $work "providers-app.exe"),
-            (Join-Path $work "typed-app.exe")
+          $runnerProgs = @(
+            Get-Process -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.ProcessName -in @('Runner.Worker', 'Runner.Listener', 'Runner.PluginHost') -and $_.Path
+              } |
+              Select-Object -ExpandProperty Path -Unique
           )
-          foreach ($tool in @("clang", "clang++")) {
-            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
-            if ($cmd) { $blockedPrograms += $cmd.Source }
-          }
-          $blockedPrograms = $blockedPrograms | Sort-Object -Unique
-          foreach ($prog in $blockedPrograms) {
-            if ($prog -like "*\actions-runner\*" -or $prog -like "*\externals\*") {
-              throw "Refusing to add firewall rule for GitHub Actions runner binary: $prog"
-            }
+          if ($runnerProgs.Count -eq 0) {
+            throw "Could not locate GitHub Actions Runner agent binaries for firewall allowlist"
           }
 
-          $externalRanges = @(
-            '0.0.0.0-126.255.255.255',
-            '128.0.0.0-255.255.255.255',
-            '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+          $savedProfiles = @(
+            Get-NetFirewallProfile -Name Domain,Public,Private | ForEach-Object {
+              [PSCustomObject]@{
+                Name = $_.Name
+                Enabled = $_.Enabled
+                DefaultOutboundAction = $_.DefaultOutboundAction
+              }
+            }
           )
           $rulePrefix = "ShikiCleanroomOffline-$env:GITHUB_RUN_ID"
           try {
+            New-NetFirewallRule `
+              -DisplayName "$rulePrefix-Loopback" `
+              -Direction Outbound `
+              -Action Allow `
+              -RemoteAddress @('127.0.0.0/8', '::1') `
+              -Profile Any | Out-Null
+
             $idx = 0
-            foreach ($prog in $blockedPrograms) {
+            foreach ($prog in $runnerProgs) {
               $idx += 1
               New-NetFirewallRule `
-                -DisplayName "$rulePrefix-$idx" `
+                -DisplayName "$rulePrefix-Runner-$idx" `
                 -Direction Outbound `
-                -Action Block `
+                -Action Allow `
                 -Program $prog `
-                -RemoteAddress $externalRanges `
                 -Profile Any | Out-Null
             }
+
+            Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -DefaultOutboundAction Block
             python scripts/cleanroom_e2e.py --zip $zip --target x86_64-pc-windows-msvc --revision $env:RELEASE_SHA --work-dir $work
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
+            foreach ($p in $savedProfiles) {
+              Set-NetFirewallProfile `
+                -Name $p.Name `
+                -Enabled $p.Enabled `
+                -DefaultOutboundAction $p.DefaultOutboundAction `
+                -ErrorAction SilentlyContinue
+            }
             Get-NetFirewallRule -DisplayName "$rulePrefix-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
             Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
           }
