@@ -161,8 +161,8 @@ async fn prepare_host(sources: Array[(String, String)], adapted: check.Adapted) 
   for (i, (_, source)) in sources.iter().enumerate() {
     // Leave malformed input to check_package for original byte spans and JSON.
     let text = adapted.files[i].1
-    let (plain, first) = match parser.host_syntax_marked(text, origin.markable(text)) { Ok(s) => origin.collect(text, s), Err(_) => continue }
-    let (translated, second) = match lexer.host_source_marked(plain, origin.markable(plain)) { Ok(s) => origin.collect(plain, s), Err(_) => continue }
+    let (plain, first) = match parser.host_syntax_marked(text, origin.marks(text)) { Ok(s) => origin.collect(text, s), Err(_) => continue }
+    let (translated, second) = match lexer.host_source_marked(plain, origin.marks(plain)) { Ok(s) => origin.collect(plain, s), Err(_) => continue }
     if translated != source && (await Fs.read_text("\0version")).is_ok() {
       changed = true
       await Fs.write_text("\0host-source:" + source, translated + "\0" + adapted.origins[i] + "|" + first + "|" + second)?

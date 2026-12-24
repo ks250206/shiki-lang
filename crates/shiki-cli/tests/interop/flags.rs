@@ -305,6 +305,24 @@ fn code_first_flags_have_positioned_errors() {
         text,
         "types.shiki:2:10: error[SHK-B001]: WIT flags Access has 40 labels, expected 1 to 32\n"
     );
+    // The host rewrites `to_uppercase` for the frozen seed, and the first of
+    // two equal modules is not the one with the error.
+    let module = format!(
+        "pub fn loud(s: String) -> String {{ s.to_uppercase() }}\npub enum Access {{ {} }}\n",
+        labels(33)
+    );
+    let text = rejected(&[
+        (
+            "app.shiki",
+            "import first\nimport second\npub fn f(x: EnumSet[second.Access]) -> Int { x.len() + first.loud(\"a\").len() }\n",
+        ),
+        ("first.shiki", &module),
+        ("second.shiki", &module),
+    ]);
+    assert_eq!(
+        text,
+        "second.shiki:2:10: error[SHK-B001]: WIT flags Access has 33 labels, expected 1 to 32\n"
+    );
     // One name cannot be both an enum and flags, in either order.
     for params in [
         "x: Access, y: EnumSet[Access]",
@@ -457,20 +475,34 @@ fn flags_need_an_enum_without_payloads() {
     }
 }
 
-/// Filling in default arguments moves the declarations after them. An error
-/// still has the position in the source as written.
+/// Filling in default arguments moves the declarations after them and adds a
+/// function at the end. An error still has the position in the source as
+/// written, also in a source which holds the marks of `compiler/origin.shiki`.
 #[test]
 fn errors_have_written_positions_after_default_arguments() {
-    let source = "fn helper(n: Int = 1) -> Int { n }
-enum Access { Read, Write }
-pub fn echo(x: EnumSet[Access]) -> EnumSet[Access] { x }
-";
+    for first in ["// plain", "// \u{fdd0}7\u{fdd1}x\u{fdd2} \u{fdd4}"] {
+        written_positions(first);
+    }
+}
+
+fn written_positions(first: &str) {
+    let source = format!(
+        "{first}
+fn helper(n: Int = 1) -> Int {{ n + 1 }}
+enum Access {{ Read, Write }}
+pub fn echo(x: EnumSet[Access]) -> EnumSet[Access] {{ x }}
+pub fn two() -> Int {{ helper() }}
+"
+    );
+    let source = source.as_str();
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
-    let want = "app.shiki:2:6: error[SHK-B001]: private boundary enum Access\n";
+    let want = "app.shiki:3:6: error[SHK-B001]: private boundary enum Access\n";
     // The frozen seed has no default arguments. It reports the same position
     // for a source with the same layout.
-    let plain = source.replace(" = 1", "    ");
+    let plain = source
+        .replace(" = 1", "    ")
+        .replace("helper()", "helper(1)");
     write(dir, &[("app.shiki", &plain)]);
     for route in routes() {
         assert_eq!(refused(dir, &route, "component", &[]), want);
@@ -484,7 +516,7 @@ export echo: func(x: access) -> access; }";
             let json = refused(dir, route, target, &["--format", "json"]);
             let json: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
             let start = source.find("Access").unwrap();
-            assert_eq!(json["line"], 2);
+            assert_eq!(json["line"], 3);
             assert_eq!(json["column"], 6);
             assert_eq!(json["endColumn"], 12);
             assert_eq!(json["span"]["startByte"], start);
@@ -493,7 +525,7 @@ export echo: func(x: access) -> access; }";
         // A contract error points to the function.
         let text = refused(dir, route, "component", &["--wit", "a.wit"]);
         assert!(
-            text.starts_with("app.shiki:3:8: error[SHK-B001]: Shiki function 'echo'"),
+            text.starts_with("app.shiki:4:8: error[SHK-B001]: Shiki function 'echo'"),
             "{text}"
         );
     }

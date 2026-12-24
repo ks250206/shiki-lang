@@ -568,6 +568,8 @@
 {"path": "tests/science/fft.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/science/integrate.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/science/special.shiki", "category": "required_ok", "mode": "command"},
+{"path": "tests/wac/shiki/ledger/app.shiki", "category": "required_ok", "mode": "command", "driver": "tests/wasm-matrix/drivers/wac-ledger.shiki.in"},
+{"path": "tests/wac/shiki/report/app.shiki", "category": "expected_compile_error", "mode": "command", "diagnostic": "SHK-I002"},
 {"path": "tests/wasm-matrix/capability/clock.shiki", "category": "required_ok", "mode": "command", "grants": {"clock": true}},
 {"path": "tests/wasm-matrix/capability/clock.shiki", "variant": "denied", "category": "required_runtime_error", "mode": "command", "diagnostic": "SHK-R011", "grants": {"clock": false}},
 {"path": "tests/wasm-matrix/capability/environment.shiki", "category": "required_ok", "mode": "command", "grants": {"environment": ["SHIKI_MATRIX_VISIBLE"]}},

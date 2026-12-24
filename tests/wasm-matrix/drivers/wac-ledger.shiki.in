@@ -1,0 +1,15 @@
+fn main() effects { Console } {
+  let entries = [
+    Entry { account: "bank", amount: 5, marks: EnumSet.single(Marks.Checked) },
+    Entry { account: "atm", amount: 9, marks: EnumSet.empty() },
+    Entry { account: "bank", amount: -2, marks: EnumSet.single(Marks.Disputed) },
+  ]
+  for order in [Order.ByName, Order.ByTotal, Order.First(1)] {
+    match settle(entries, order) {
+      Ok(balances) => for b in balances { println((b.account, b.total, b.history, b.marks.len())) },
+      Err(e) => println(e),
+    }
+  }
+  println(match settle(entries.push(Entry { account: "old", amount: 1, marks: EnumSet.all() }), Order.ByName) { Ok(_) => "open", Err(e) => e })
+  println((mean([1.0, 2.5]), mean([])))
+}

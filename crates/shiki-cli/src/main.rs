@@ -3236,38 +3236,36 @@ fn execute(
         if cmd == "build"
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
-            // An emitter counts the modules of its snapshot, which has them in
-            // the order of `library`.
-            let library = diagnostics.library.iter().flatten();
-            let files: Vec<_> = library
-                .map(|(_, text)| sources.iter().position(|s| s.1 == *text))
-                .collect();
-            let placed = |mut d: Diagnostic| {
-                match files.get(d.span.file) {
-                    Some(Some(file)) => d.span.file = *file,
-                    _ => d.span = Span::default(),
+            // An emitter counts the modules of its snapshot and reads them as
+            // written. `sources` has the files in the linker's order, some of
+            // them rewritten, so report its errors in the snapshot itself.
+            let refused = |mut d: Diagnostic, files: &[(&str, &str)]| {
+                if d.span.file >= files.len() {
+                    d.span = Span::default();
                 }
-                d
+                let files = files.iter().map(|&(path, text)| (path.into(), text.into()));
+                report_project_diagnostic(project, &files.collect::<Vec<_>>(), d, json)
             };
             if let (Some(contract), Some(inputs), Some(files)) =
                 (&contract, &diagnostics.library, &snapshot)
             {
                 return interop::contract(contract, inputs, files, &named, output, json)
-                    .map_err(placed);
+                    .or_else(|d| Ok(refused(d, files)));
             }
-            if let Some(inputs) = diagnostics.library {
+            if let (Some(inputs), Some(files)) = (&diagnostics.library, &snapshot) {
                 let result = interop::component(
                     &program,
                     &checked,
-                    &inputs,
-                    &placed,
+                    inputs,
                     &named,
                     target.unwrap(),
                     output,
                     json,
                 );
-                let Err(interop::Problems(problems)) = result else {
-                    return Ok(ExitCode::SUCCESS);
+                let problems = match result {
+                    Ok(()) => return Ok(ExitCode::SUCCESS),
+                    Err(interop::Failure::Emitted(d)) => return Ok(refused(d, files)),
+                    Err(interop::Failure::Checked(problems)) => problems,
                 };
                 let problems = problems.into_iter().map(located).collect();
                 let mut reports = one_failure(sources, problems, json);

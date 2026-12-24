@@ -90,7 +90,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
   }
   if stage == "emit-library-source" {
     let source = await Cli.stdin()?
-    let marked = match lexer.host_source_marked(source, origin.markable(source)) {
+    let marked = match lexer.host_source_marked(source, origin.marks(source)) {
       Ok(s) => s,
       Err(d) => return await refuse(resolve.problem(d.code, resolve.Loc { file: 0, start: d.start, end: d.end }, d.message)),
     }

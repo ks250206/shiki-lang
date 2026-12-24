@@ -277,13 +277,18 @@ fn binary_name(bytes: &[u8], extension: &str) -> String {
     format!("shiki-{:x}.{extension}", Sha256::digest(bytes))
 }
 
-/// Why a library was not built. Each declaration that does not match its WIT
-/// has its own diagnostic. The list is not empty.
-pub struct Problems(pub Vec<Diagnostic>);
+/// Why a library was not built, by the files that the places are in.
+pub enum Failure {
+    /// The files of the program. Each declaration that does not match its WIT
+    /// has its own diagnostic. The list is not empty.
+    Checked(Vec<Diagnostic>),
+    /// An emitter's error, in the modules of the snapshot that it read.
+    Emitted(Diagnostic),
+}
 
-impl From<Diagnostic> for Problems {
+impl From<Diagnostic> for Failure {
     fn from(d: Diagnostic) -> Self {
-        Self(vec![d])
+        Self::Checked(vec![d])
     }
 }
 
@@ -325,6 +330,7 @@ pub fn contract_failed(
 /// `--target component --wit` in a source checkout (ADR 0364). Stage 2 makes
 /// the same calls in `compiler/cli.shiki`. Nothing is cached here, because the
 /// cache key does not cover the Shiki sources of an interpreted compiler.
+/// An error has its place in `sources`.
 pub fn contract(
     contract: &contract::Contract,
     sources: &[(String, String)],
@@ -371,18 +377,15 @@ pub fn contract(
 
 // A source checkout interprets the same two Shiki passes. No consumer
 // manifest or compiler process is involved in the embedded Stage 2 path.
-// `placed` finds the file of an emitter's error among those of `program`.
-#[allow(clippy::too_many_arguments)]
 pub fn component(
     program: &Program,
     checked: &Checked<'_>,
     sources: &[(String, String)],
-    placed: &dyn Fn(Diagnostic) -> Diagnostic,
     input: &Path,
     target: &str,
     output: Option<&str>,
     json: bool,
-) -> Result<(), Problems> {
+) -> Result<(), Failure> {
     let ext = match target {
         "wit" => "wit",
         "browser" => "mjs",
@@ -394,9 +397,13 @@ pub fn component(
     }
     let snapshot = snapshot(sources)?;
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
-    let report = emit_component(program, checked, &snapshot, placed, target, path, json)
-        .inspect_err(|p| {
-            if let Some(d) = p.0.iter().find(|d| d.code == "SHK-B001") {
+    let report =
+        emit_component(program, checked, &snapshot, target, path, json).inspect_err(|failure| {
+            let problems = match failure {
+                Failure::Checked(problems) => problems.as_slice(),
+                Failure::Emitted(d) => std::slice::from_ref(d),
+            };
+            if let Some(d) = problems.iter().find(|d| d.code == "SHK-B001") {
                 crate::pipeline::unsupported("build", target, d);
             }
         })?;
@@ -411,17 +418,16 @@ fn emit_component(
     program: &Program,
     checked: &Checked<'_>,
     snapshot: &str,
-    placed: &dyn Fn(Diagnostic) -> Diagnostic,
     target: &str,
     path: &str,
     json: bool,
-) -> Result<String, Problems> {
+) -> Result<String, Failure> {
     use crate::backend::{emit_snapshot, source_emitter};
     use shiki_compiler::compiler_host::{PRELUDE, component};
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
         // `emit_snapshot` keeps the code of an error and its place in `snapshot`.
-        emit_snapshot(command, data).map_err(placed)
+        emit_snapshot(command, data).map_err(Failure::Emitted)
     };
     let description = emit("emit-wit", snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
@@ -446,7 +452,7 @@ fn emit_component(
     component::declared::check(checked, &declarations, &description).map_err(|problems| {
         let located =
             |p: component::declared::Problem| unsupported(p.span.unwrap_or_default(), p.message);
-        Problems(problems.into_iter().map(located).collect())
+        Failure::Checked(problems.into_iter().map(located).collect())
     })?;
     let hex = if target == "wit" {
         String::new()

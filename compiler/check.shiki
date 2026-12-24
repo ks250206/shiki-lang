@@ -22,9 +22,8 @@ import infer
 import solver
 
 // A rewritten package. `origins` has the pieces of each pass for a file,
-// joined by `|` in the order of the passes. `sources` are the files before
-// the first pass.
-pub struct Adapted { pub sources: Array[(String, String)], pub files: Array[(String, String)], pub origins: Array[String], pub problems: Array[Problem] }
+// joined by `|` in the order of the passes.
+pub struct Adapted { pub files: Array[(String, String)], pub origins: Array[String], pub problems: Array[Problem] }
 
 fn adapt(before: Adapted, marked: Array[(String, String)]) -> Adapted {
   let mut files: Array[(String, String)] = []
@@ -40,13 +39,7 @@ fn adapt(before: Adapted, marked: Array[(String, String)]) -> Adapted {
 }
 
 pub fn unchanged(sources: Array[(String, String)]) -> Adapted {
-  Adapted { sources, files: sources, origins: sources.iter().map(fn(_: (String, String)) { "" }).collect(), problems: [] }
-}
-
-// The record of each file. A pass that could not mark its source left none,
-// so compare the texts as the host does.
-fn known(a: Adapted) -> Array[String] {
-  a.origins.iter().enumerate().map(fn(o: (Int, String)) { if o.1.contains(origin.UNKNOWN) { origin.between(a.sources[o.0].1, a.files[o.0].1) } else { o.1 } }).collect()
+  Adapted { files: sources, origins: sources.iter().map(fn(_: (String, String)) { "" }).collect(), problems: [] }
 }
 
 pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
@@ -103,7 +96,7 @@ pub fn finish(special: Adapted, checked: infer.Checked) -> Result[(infer.Checked
   let bound = if normalized.files == special.files { checked } else { recheck(normalized.files, checked)? }
   let result = adapt(normalized, projected(normalized.files, bound))
   let c = if result.files == normalized.files { bound } else { recheck(result.files, bound)? }
-  Ok((infer.Checked { origins: known(result), ..c }, result))
+  Ok((infer.Checked { origins: result.origins, ..c }, result))
 }
 
 // Explicit arguments stay in evaluation order. Default expressions move
@@ -158,7 +151,7 @@ fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[
 // The projections with the marks of `origin`.
 fn projected(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
   if !c.coercions.entries().any(fn(e: (Int, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
-    return files.iter().map(fn(f: (String, String)) { (f.0, origin.copied(origin.markable(f.1), 0, f.1)) }).collect()
+    return files.iter().map(fn(f: (String, String)) { (f.0, origin.copied(origin.marks(f.1), 0, f.1)) }).collect()
   }
   let mut result: Array[(String, String)] = []
   for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
@@ -396,7 +389,9 @@ fn declarations_keep_their_written_positions() {
   let head = "import lib\ntrait Named { fn name(self) -> String }\ntrait Loud: Named { }\n"
   let body = "fn helper(n: Int = 1, s: String = \"é\") -> Int { n }\nfn narrow(x: dyn Loud) -> dyn Named { x }\nfn g() -> Int { helper() + helper(s: \"b\", n: 2) + lib.k() }\nenum Access { Read, Write }\n"
   let lib = ("lib", "pub fn k(n: Int = 3) -> Int { n }\npub enum Late { A }\n")
-  for source in ["import lib\n" + body.replace("fn narrow(x: dyn Loud) -> dyn Named { x }\n", ""), head + body] {
+  // The first characters that `origin.marks` would choose.
+  let marks = "// \u{FDD0}7\u{FDD1}x\u{FDD2} \u{FDD4}\n"
+  for source in ["import lib\n" + body.replace("fn narrow(x: dyn Loud) -> dyn Named { x }\n", ""), head + body, marks + head + body] {
     let c = check_package([("@", source), lib]).unwrap()
     for m in c.g.modules {
       let text = if m.file == 0 { source } else { lib.1 }

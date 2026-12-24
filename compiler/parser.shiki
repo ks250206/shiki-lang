@@ -5615,7 +5615,7 @@ fn closed(args: Array[String], open: Set[String]) -> Bool {
   true
 }
 
-fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String, on: Bool) -> (String, Array[Instance], Array[(Int, Int, Int)]) {
+fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String, by: origin.Marks) -> (String, Array[Instance], Array[(Int, Int, Int)]) {
   let mut instances = known
   let mut sites: Array[(Int, Int, Int)] = []
   let mut out = ""
@@ -5634,19 +5634,19 @@ fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[Stri
         symbol = prefix + instances.len().to_string()
         instances = instances.push(Instance { head: word, args, symbol })
       }
-      out += origin.copied(on, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(on, p.ts[i].start, p.ts[p.close[i + 1]].end, symbol)
+      out += origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(by, p.ts[i].start, p.ts[p.close[i + 1]].end, symbol)
       sites = sites.push((p.ts[i].start, p.ts[p.close[i + 1]].end, symbol.byte_len()))
       i = p.close[i + 1]
       pos = p.ts[i].last
       start = p.ts[i].end
     } else if bindings.contains_key(word) {
-      out += origin.copied(on, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(on, p.ts[i].start, p.ts[i].end, bindings.get(word).unwrap())
+      out += origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(by, p.ts[i].start, p.ts[i].end, bindings.get(word).unwrap())
       pos = p.ts[i].last
       start = p.ts[i].end
     }
     i += 1
   }
-  (out + origin.copied(on, start, lexer.slice(p.source.chars, pos, p.ts[b].first)), instances, sites)
+  (out + origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[b].first)), instances, sites)
 }
 
 pub fn specialize_objects(source: String) -> String { specialize_mapped(source).0 }
@@ -5667,13 +5667,13 @@ pub fn unspecialize(sites: Array[(Int, Int, Int)], at: Int, limit: Int) -> Int {
   if at - delta > limit { limit } else { at - delta }
 }
 
-pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) { specialize_with(source, false) }
+pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) { specialize_with(source, origin.unmarked()) }
 
 // The specialized source with the marks of `origin`.
-pub fn specialize_marked(source: String) -> String { specialize_with(source, origin.markable(source)).0 }
+pub fn specialize_marked(source: String) -> String { specialize_with(source, origin.marks(source)).0 }
 
-fn specialize_with(source: String, on: Bool) -> (String, Array[(Int, Int, Int)]) {
-  let same = origin.copied(on, 0, source)
+fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int, Int)]) {
+  let same = origin.copied(by, 0, source)
   if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
     return (same, [])
   }
@@ -5723,7 +5723,7 @@ fn specialize_with(source: String, on: Bool) -> (String, Array[(Int, Int, Int)])
   while source.contains(prefix) { prefix += "X" }
   // A reached declaration the parser cannot take as written, with a bound
   // on a parameter or a supertrait, is dropped; its lines stay.
-  let mut out = origin.copied(on, 0, lexer.slice(p.source.chars, 0, p.ts[0].first))
+  let mut out = origin.copied(by, 0, lexer.slice(p.source.chars, 0, p.ts[0].first))
   let mut sites: Array[(Int, Int, Int)] = []
   let mut instances: Array[Instance] = []
   let mut pos = 0
@@ -5733,18 +5733,18 @@ fn specialize_with(source: String, on: Bool) -> (String, Array[(Int, Int, Int)])
     let bounded = instance_args(p, i + 2, Map.new()).iter().any(fn(a: String) { a.contains(":") })
     if !bounded && p.w[p.close[i + 2] + 1] != ":" { continue }
     let start = if i > 0 && p.w[i - 1] == "pub" { i - 1 } else { i }
-    let (part, next, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, prefix, on)
+    let (part, next, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, prefix, by)
     instances = next
     sites = sites.concat(moved)
     let mut lines = ""
     for ch in p.source.chars[p.ts[start].first..<p.ts[after].first] {
       if ch == '\n' { lines += "\n" }
     }
-    out += part + origin.replaced(on, p.ts[start].start, p.ts[after].start, lines)
+    out += part + origin.replaced(by, p.ts[start].start, p.ts[after].start, lines)
     sites = sites.push((p.ts[start].start, p.ts[after].start, lines.byte_len()))
     pos = after
   }
-  let (part, initial, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, prefix, on)
+  let (part, initial, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, prefix, by)
   out += part
   sites = sites.concat(moved)
   instances = initial
@@ -5761,7 +5761,7 @@ fn specialize_with(source: String, on: Bool) -> (String, Array[(Int, Int, Int)])
     }
     let mut bindings: Map[String, String] = Map.new()
     for j in 0..<params.len() { bindings = bindings.insert(params[j], inst.args[j]) }
-    let (body, next, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, prefix, on)
+    let (body, next, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, prefix, by)
     instances = next
     out += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
     index += 1
@@ -5776,11 +5776,11 @@ fn specialize_with(source: String, on: Bool) -> (String, Array[(Int, Int, Int)])
 // host parses a module. Edits hold character offsets, inner forms first.
 struct Edit { from: Int, to: Int, text: String }
 
-// With `on`, the copied text carries the marks of `origin`.
-struct Host { p: Input, edits: Array[Edit], prefix: String, serial: Int, on: Bool }
+// The copied text carries the marks `by`.
+struct Host { p: Input, edits: Array[Edit], prefix: String, serial: Int, by: origin.Marks }
 
 fn source_text(h: Host, from: Int, to: Int) -> String {
-  let copy = fn(a: Int, b: Int) { origin.copied(h.on, h.p.source.offsets[a], lexer.slice(h.p.source.chars, a, b)) }
+  let copy = fn(a: Int, b: Int) { origin.copied(h.by, h.p.source.offsets[a], lexer.slice(h.p.source.chars, a, b)) }
   let mut out = ""
   let mut pos = from
   for e in h.edits {
@@ -5917,10 +5917,10 @@ fn host_array(h: Host, a: Int) -> Host {
   rewrite(h, a, p.close[a] + 1, out, "")
 }
 
-pub fn host_syntax(source: String) -> Result[String, Diagnostic] { host_syntax_marked(source, false) }
+pub fn host_syntax(source: String) -> Result[String, Diagnostic] { host_syntax_marked(source, origin.unmarked()) }
 
-// With `on`, the result carries the marks of `origin`.
-pub fn host_syntax_marked(source: String, on: Bool) -> Result[String, Diagnostic] {
+// The result carries the marks `by`.
+pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] {
   let l = lexer.lex(source)
   let p = prepare(l)
   let mut used = false
@@ -5933,12 +5933,12 @@ pub fn host_syntax_marked(source: String, on: Bool) -> Result[String, Diagnostic
     }
   }
   if !used {
-    return Ok(origin.copied(on, 0, source))
+    return Ok(origin.copied(by, 0, source))
   }
   let tree = checked(inspect_input(l, p))?
   let mut prefix = "__shikiSet"
   while source.contains(prefix) { prefix += "_" }
-  let mut h = Host { p, edits: [], prefix, serial: 0, on }
+  let mut h = Host { p, edits: [], prefix, serial: 0, by }
   let mut done: Set[Int] = Set.new()
   // A nested function loses its tags, so read the forms from the tokens.
   for n in tree.nodes {

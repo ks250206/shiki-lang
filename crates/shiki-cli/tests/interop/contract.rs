@@ -677,6 +677,32 @@ fn an_input_is_never_overwritten() {
     }
 }
 
+/// The place of an emitter's error is in the module as written. The host
+/// rewrites `to_uppercase` for the frozen seed, and two modules can be equal.
+#[test]
+fn an_emitter_error_is_reported_in_its_module() {
+    let module =
+        "pub fn g(s: String) -> String {\n  f\"{fn(x: Int) { x }}\" + s.to_uppercase()\n}\n";
+    let app =
+        "import first\nimport second\npub fn g(s: String) -> String { second.g(s) + first.g(s) }\n";
+    let wit = "package a:b; world w { export g: func(s: string) -> string; }";
+    let fine = module.replace("f\"{fn(x: Int) { x }}\"", "f\"{1}\"");
+    for (first, second, name) in [(module, module, "first"), (fine.as_str(), module, "second")] {
+        let files = [
+            ("app.shiki", app),
+            ("first.shiki", first),
+            ("second.shiki", second),
+            ("a.wit", wit),
+        ];
+        assert_eq!(
+            case(&files, &["--wit", "a.wit"]),
+            format!(
+                "{name}.shiki:2:6: error[SHK-T007]: fn(Int) -> Int does not implement Display\n"
+            )
+        );
+    }
+}
+
 /// The route trace has the code and position of the diagnostic.
 #[test]
 fn a_trace_keeps_the_code_and_position_of_a_rejection() {
