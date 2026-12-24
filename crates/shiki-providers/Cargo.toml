@@ -22,6 +22,19 @@ binary = ["dep:encoding_rs", "dep:base64"]
 science = ["dep:shiki-syntax", "dep:flate2"]
 unicode = ["dep:shiki-syntax"]
 
+# The first nine domains share these tests. The unicode domain has its own.
+[[test]]
+name = "provider_contract"
+required-features = ["crypto", "pattern", "formats", "calendar", "compress", "raster", "exact", "binary", "science"]
+
+[[test]]
+name = "provider_release"
+required-features = ["crypto", "pattern", "formats", "calendar", "compress", "raster", "exact", "binary", "science"]
+
+[[test]]
+name = "unicode"
+required-features = ["unicode"]
+
 [dependencies]
 shiki-syntax = { workspace = true, optional = true }
 base64 = { version = "0.23", optional = true }

@@ -228,16 +228,20 @@ pub extern "C" fn shiki_provider_v1_alloc(len: usize) -> *mut u8 {
     Box::into_raw(bytes.into_boxed_slice()).cast()
 }
 
-#[cfg(all(
-    feature = "crypto",
-    feature = "pattern",
-    feature = "formats",
-    feature = "calendar",
-    feature = "compress",
-    feature = "raster",
-    feature = "exact",
-    feature = "binary",
-    feature = "science",
-    feature = "unicode"
+// The packets of the nine first domains need all of them, as before the
+// `unicode` domain, which stands alone.
+#[cfg(any(
+    feature = "unicode",
+    all(
+        feature = "crypto",
+        feature = "pattern",
+        feature = "formats",
+        feature = "calendar",
+        feature = "compress",
+        feature = "raster",
+        feature = "exact",
+        feature = "binary",
+        feature = "science"
+    )
 ))]
 mod packet;

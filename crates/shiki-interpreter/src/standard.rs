@@ -38,6 +38,7 @@ use common::*;
 pub(crate) use common::{BYTE_LIMIT, array, bytes};
 pub(crate) use formats::convert;
 use shiki_syntax::{Fallible, Span, TUPLE};
+pub(crate) use unicode::packet as normalization_packet;
 
 /// The linked name of `std.serde.Value`, the result of `Json.parse_value`.
 pub const JSON_VALUE: &str = "std::serde::Value";

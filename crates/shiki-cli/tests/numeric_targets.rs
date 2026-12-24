@@ -290,3 +290,66 @@ fn native_columnar_matches_interpreter() {
         assert_eq!(allocated, freed);
     }
 }
+
+/// ADR 0385. The numerical route checks a package with Stage 2, so `std.text`
+/// and the like have their provider form there. The Core VM normalizes text,
+/// `auto` hands other providers to the evaluator, and nothing runs twice.
+#[test]
+fn numeric_programs_can_use_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    std::fs::write(
+        dir.join("helper.shiki"),
+        "pub fn third(xs: Array[Int]) -> Int { xs[3] }\n",
+    )
+    .unwrap();
+    let run = |module: &str, body: &str, options: &[&str]| {
+        let source = format!(
+            "import std.numpy\nimport {module}\nimport helper\n\nfn main() effects {{ Console }} {{\n  println(Tensor[F64, 2]([1.0, 2.0]).sum())\n{body}  println(helper.third([1]))\n}}\n"
+        );
+        std::fs::write(dir.join("main.shiki"), source).unwrap();
+        // Every run appends a line.
+        let trace = dir.join("trace.json");
+        let _ = std::fs::remove_file(&trace);
+        let out = shiki_command()
+            .current_dir(dir)
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args(["run", "main.shiki", "--no-cache"])
+            .args(options)
+            .output()
+            .unwrap();
+        let route: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+            route["actualRoute"].as_str().unwrap().to_owned(),
+        )
+    };
+    let normalize = "  println(text.is_nfc(\"が\"))\n  println(text.nfc(\"か\\u{3099}\"))\n  println(text.nfkd(\"\\u{FDFA}\".repeat(31776)))\n";
+    let hash = "  println(bytes.base64([1, 2, 3]))\n";
+    for (module, body, expected, taken) in [
+        (
+            "std.text",
+            normalize,
+            "3\ntrue\nOk(\"が\")\nErr(\"normalization input or output exceeds 1 MiB\")\n",
+            "core",
+        ),
+        ("std.bytes", hash, "3\nOk(\"AQID\")\n", "legacy_fallback"),
+    ] {
+        let (out, err, route) = run(module, body, &[]);
+        assert_eq!((&*out, &*route), (expected, taken), "{module}: {err}");
+        // The provider form adds files. A trap still names the user's.
+        assert!(err.starts_with("helper.shiki:1:"), "{module}: {err}");
+        assert!(err.contains("SHK-R007"), "{module}: {err}");
+    }
+    // Refused before the first line is printed.
+    for (module, body, options) in [
+        ("std.bytes", hash, ["--pipeline", "core"]),
+        ("std.text", normalize, ["--target", "jit"]),
+    ] {
+        let (out, err, route) = run(module, body, &options);
+        assert_eq!((&*out, &*route), ("", "unsupported"), "{options:?}: {err}");
+        assert!(err.contains("SHK-B001"), "{options:?}: {err}");
+        assert!(err.contains("provider call"), "{options:?}: {err}");
+    }
+}

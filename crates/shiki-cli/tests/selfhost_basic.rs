@@ -50,6 +50,7 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "dispatch",
     "priorities",
     "normalization",
+    "numeric_normalization",
 ];
 
 /// Programs whose first argument selects a case. Every case stops.
@@ -131,9 +132,9 @@ fn programs_match_the_interpreter() {
     }
 }
 
-/// Every row of the official conformance test, in chunks that print the number
-/// of wrong results (ADR 0385). The interpreter and native code share the
-/// tables, so there is no version to allow for.
+/// All 20,171 rows of the official conformance test, Hangul included, in a
+/// program that prints the number of wrong results (ADR 0385). The interpreter
+/// and native code share the tables, so there is no version to allow for.
 #[test]
 fn normalization_passes_the_official_rows() {
     let tmp = tempfile::tempdir().unwrap();

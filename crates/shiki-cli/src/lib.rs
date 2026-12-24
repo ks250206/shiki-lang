@@ -276,22 +276,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     }
     write(dir, "target", target.as_bytes())?;
     write(dir, "program.o", &bytes)?;
-    let providers = input
-        .core
-        .functions
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.instructions)
-        .any(|i| {
-            matches!(
-                i.op,
-                ir::core::Op::Intrinsic(
-                    ir::intrinsic::Intrinsic::ProviderCall
-                        | ir::intrinsic::Intrinsic::DenseExchange,
-                    _
-                )
-            )
-        });
+    let providers = input.core.provider_call().is_some();
     let mut prefix = String::new();
     let adapter = user_c::stage(dir, &input.core, policy).map_err(|(span, message)| {
         location(span);
@@ -300,42 +285,10 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     let mut dispatch = String::new();
     let mut needs_archive = !adapter.is_empty();
     if providers {
-        // Inlining can move a provider literal into user code. Its span still
-        // identifies the facade. Ignore std.wire's own domain checks and
-        // unrelated strings in user code so unused providers stay unlinked.
-        let facades: std::collections::BTreeSet<_> = input
-            .core
-            .modules
-            .iter()
-            .filter(|m| m.name.starts_with("std.") && m.name != "std.wire")
-            .map(|m| m.span.file)
-            .collect();
-        let mut domains = std::collections::BTreeSet::new();
-        for f in &input.core.functions {
-            for i in f.blocks.iter().flat_map(|b| &b.instructions) {
-                if let ir::core::Op::Text(domain) = &i.op
-                    && facades.contains(&i.result.span.file)
-                    && matches!(
-                        domain.as_str(),
-                        "crypto"
-                            | "calendar"
-                            | "pattern"
-                            | "formats"
-                            | "compress"
-                            | "binary"
-                            | "raster"
-                            | "exact"
-                            | "science"
-                            | "unicode"
-                    )
-                {
-                    domains.insert(domain);
-                }
-            }
-        }
+        let domains = input.core.provider_domains();
         dispatch.push_str("\nstatic U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuffer *out) {\n");
         for domain in &domains {
-            if domain.as_str() == "exact" {
+            if *domain == "exact" {
                 prefix.push_str("#define SHIKI_EXACT 1\n");
             }
             let len = domain.len();

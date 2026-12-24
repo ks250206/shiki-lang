@@ -1870,6 +1870,7 @@ mod tests {
         "std.serde",
         "std.sparse",
         "std.sync",
+        "std.text",
         "std.tiff",
         "std.time",
         "std.ui",

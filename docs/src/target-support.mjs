@@ -215,6 +215,7 @@ const MODULE_OVERRIDES = {
     native: full('完全対応（正規化は同梱の unicode プロバイダ・Unicode 18.0.0）', 'Full support (normalization uses the bundled unicode provider, Unicode 18.0.0)'),
     wasm: full('完全対応（正規化を呼ぶ場合だけプロバイダを同梱・Unicode 18.0.0）', 'Full support (bundles the provider only for programs that normalize; Unicode 18.0.0)'),
     js: full('完全対応（正規化は実行環境の Unicode の版に従い、新しい文字の結果が異なる場合あり）', 'Full support (normalization follows the Unicode version of the JS runtime, so newer characters can differ)'),
+    wasm_gc: partial('一部対応（`natural_compare`・`display_width` など、ホスト呼び出しのない関数。正規化は SHK-B001）', 'Partial (functions without host calls, such as natural_compare and display_width; normalization reports SHK-B001)'),
     playground: full('完全対応（正規化の表は Unicode 18.0.0）', 'Full support (normalization uses Unicode 18.0.0 tables)'),
     browser: partial('一部対応（ホスト呼び出しのない Core と WIT 境界型。正規化は非対応）', 'Partial (freestanding Core and WIT boundary types; no normalization)'),
   }),
@@ -435,6 +436,7 @@ const COMMAND_MODULES = {
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
   cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
   crypto: partial('一部対応（同梱の暗号プロバイダ）', 'Partial (bundled crypto provider)'),
+  text: partial('一部対応（直接出力できる Core 演算と、同梱プロバイダによる正規化。Unicode 18.0.0）', 'Partial (directly supported Core operations, and normalization with the bundled provider, Unicode 18.0.0)'),
 }
 
 export function moduleTargetSupport(slug) {

@@ -2,8 +2,9 @@
 const FIXTURE: &str =
     include_str!("../../../shiki-syntax/tests/fixtures/NormalizationTest.compact.txt");
 
-/// Source, NFC, NFD, NFKC and NFKD, apart from the algorithmic Hangul rows,
-/// which `shiki-syntax` tests in full.
+/// Source, NFC, NFD, NFKC and NFKD of all 20,171 official rows. The fixture
+/// leaves out the 11,172 rows of Part 1 for the Hangul syllables, which follow
+/// from the arithmetic of the Unicode standard.
 pub fn rows() -> Vec<[String; 5]> {
     let text = |column: &str| -> String {
         column
@@ -25,7 +26,17 @@ pub fn rows() -> Vec<[String; 5]> {
         }
         rows.push(row.try_into().unwrap());
     }
-    assert!(rows.len() > 8000);
+    for s in 0..11172 {
+        let part = |base: u32, n: u32| char::from_u32(base + n).unwrap();
+        let mut jamo = String::from_iter([part(0x1100, s / 588), part(0x1161, s % 588 / 28)]);
+        if s % 28 > 0 {
+            jamo.push(part(0x11a7, s % 28));
+        }
+        let syllable = part(0xac00, s).to_string();
+        let [a, b, c] = [(); 3].map(|()| syllable.clone());
+        rows.push([a, b, jamo.clone(), c, jamo]);
+    }
+    assert_eq!(rows.len(), 20171);
     rows
 }
 
